@@ -6,6 +6,139 @@ export const CLIENT_AUDIT = `
     if (run) run.addEventListener('click', function () { runAudit(); });
   }
 
+  function bindSync() {
+    var exportBtn = $('sync-export');
+    if (exportBtn) exportBtn.addEventListener('click', function () { previewSync(); });
+    var importBtn = $('sync-import');
+    if (importBtn) importBtn.addEventListener('click', function () { importSync(); });
+  }
+
+  function syncCounts(entries) {
+    var strip = el('div', 'sync-counts');
+    entries.forEach(function (entry) {
+      var stat = el('div', 'stat');
+      stat.appendChild(el('div', 'stat__label', entry[0]));
+      stat.appendChild(el('div', 'stat__value', entry[1]));
+      strip.appendChild(stat);
+    });
+    return strip;
+  }
+
+  function countOf(value) {
+    return Array.isArray(value) ? value.length : 0;
+  }
+
+  function previewSync() {
+    var host = $('sync-export-result');
+    if (!host) return;
+    clear(host);
+    host.appendChild(loading('EXPORTING SIGNED SYNC BUNDLE'));
+    var sinceInput = $('sync-since');
+    var since = Math.max(0, Math.trunc(Number((sinceInput && sinceInput.value) || 0) || 0));
+    var path = '/v1/sync/export?scope=' + enc(scopeValue()) + '&sinceSeq=' + since;
+    settle(path).then(function (result) {
+      clear(host);
+      if (!result.ok) {
+        host.appendChild(errorPanel('EXPORT UNAVAILABLE', result.error));
+        notify('error', 'SYNC EXPORT FAILED · ' + (result.error && result.error.message ? result.error.message : 'daemon did not answer'));
+        return;
+      }
+      var data = result.data || {};
+      host.appendChild(syncCounts([
+        ['EVIDENCE', countOf(data.evidence)],
+        ['BELIEFS', countOf(data.beliefs)],
+        ['TOMBSTONES', countOf(data.tombstones)],
+        ['ENTITIES', countOf(data.entities)],
+        ['RELATIONS', countOf(data.relations)],
+        ['DERIVATIONS', countOf(data.derivations)]
+      ]));
+      host.appendChild(kv([
+        ['SCOPE', data.scopeId],
+        ['SINCE SEQ', since],
+        ['EXPORTED AT', formatTime(data.exportedAt)],
+        ['EXPORTED BY', data.exportedBy ? shortId(data.exportedBy) : '—'],
+        ['SIGNATURE', data.signature ? 'SIGNED' : 'UNSIGNED'],
+        ['BI-TEMPORAL', 'VALID AT EXPORT']
+      ]));
+      host.appendChild(el('p', 'result-card__meta', data.signature
+        ? 'BUNDLE SIGNED · TOMBSTONE-PRECEDENCE READY · PASTE INTO A PEER /v1/sync/import'
+        : 'UNSIGNED BUNDLE · TRUST DEPENDS ON THE PEER TRANSPORT'));
+      notify('ok', 'SYNC EXPORT READY · ' + countOf(data.evidence) + ' evidence · ' + countOf(data.tombstones) + ' tombstones');
+    });
+  }
+
+  function importSync() {
+    var host = $('sync-import-result');
+    var input = $('sync-bundle');
+    if (!host || !input) return;
+    clear(host);
+    var text = String(input.value || '').trim();
+    if (!text) {
+      host.appendChild(el('div', 'empty', 'PASTE A PEER SYNCBUNDLE JSON FIRST'));
+      notify('error', 'PEER BUNDLE IS EMPTY');
+      return;
+    }
+    var payload;
+    try {
+      payload = JSON.parse(text);
+    } catch (err) {
+      host.appendChild(el('div', 'empty', 'BUNDLE IS NOT VALID JSON'));
+      notify('error', 'PEER BUNDLE IS NOT VALID JSON');
+      return;
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      host.appendChild(el('div', 'empty', 'BUNDLE MUST BE A JSON OBJECT'));
+      notify('error', 'PEER BUNDLE MUST BE A JSON OBJECT');
+      return;
+    }
+    var submit = $('sync-import');
+    if (submit) submit.disabled = true;
+    host.appendChild(loading('IMPORTING · TOMBSTONES APPLIED BEFORE RECORDS'));
+    setStatus('busy', 'SYNCING');
+    settle('/v1/sync/import', { body: payload }).then(function (result) {
+      clear(host);
+      if (submit) submit.disabled = false;
+      setStatus('online', 'CONNECTED');
+      if (!result.ok) {
+        host.appendChild(errorPanel('IMPORT REJECTED', result.error));
+        notify('error', 'SYNC IMPORT FAILED · ' + (result.error && result.error.message ? result.error.message : 'daemon rejected the bundle'));
+        return;
+      }
+      var data = result.data || {};
+      var retracted = data.evidenceRetractedByTombstone || [];
+      host.appendChild(syncCounts([
+        ['EVIDENCE', data.evidenceImported || 0],
+        ['BELIEFS', data.beliefsImported || 0],
+        ['TOMBSTONES', data.tombstonesImported || 0],
+        ['BLOCKED', data.tombstoneBlocked || 0],
+        ['SKIPPED', data.skipped || 0]
+      ]));
+      host.appendChild(kv([
+        ['SCOPE', data.scopeId],
+        ['SIGNATURE', data.signatureValid ? 'VALID' : 'NOT VERIFIED'],
+        ['PEER REGISTERED', String(Boolean(data.peerRegistered)).toUpperCase()],
+        ['PROPAGATED DELETIONS', retracted.length]
+      ]));
+      host.appendChild(el('h3', 'section-label', 'TOMBSTONE PRECEDENCE · ' + retracted.length));
+      if (!retracted.length) {
+        host.appendChild(el('div', 'empty', 'NO PROPAGATED DELETIONS IN THIS BUNDLE'));
+      } else {
+        retracted.slice(0, 24).forEach(function (evidenceId) {
+          var line = el('div', 'result-card');
+          var top = el('div', 'result-card__top');
+          top.appendChild(el('span', 'badge', 'RETRACTED'));
+          top.appendChild(mono(shortId(evidenceId)));
+          line.appendChild(top);
+          line.appendChild(el('p', 'result-card__meta', 'DELETED ON THIS REPLICA BY PEER TOMBSTONE · DEPENDENTS CASCADED'));
+          host.appendChild(line);
+        });
+      }
+      state.graph = null;
+      state.auditRan = false;
+      notify('ok', 'SYNC COMPLETE · ' + (data.evidenceImported || 0) + ' evidence · ' + retracted.length + ' deletions propagated');
+    });
+  }
+
   function runAudit() {
     var host = $('audit-results');
     if (!host) return;
@@ -28,6 +161,7 @@ export const CLIENT_AUDIT = `
       var work = results[2];
       var watch = results[3];
 
+      if (health.ok) renderModelTier(health.data && health.data.models);
       host.appendChild(renderVerifyHero(verify));
       var grid = el('div', 'card-grid');
       grid.appendChild(renderVerifyDetail(verify));

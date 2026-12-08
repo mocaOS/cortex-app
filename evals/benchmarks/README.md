@@ -130,7 +130,7 @@ It records `deltaPoints = S_current − S_previous`, the bootstrap `ci95Delta`
 **Stopping rule (`convergedSub1Pct`):** stop iterating when
 
 ```
-|ΔS| < 1.0 percentage point  AND  ΔS ≥ 0  AND  hardRegressions === 0
+|ΔS| < 0.3 percentage points  AND  ΔS ≥ 0  AND  hardRegressions === 0
 ```
 
 i.e. the wave is at least not worse and the composite has flattened inside the
@@ -161,7 +161,7 @@ Hermetic coverage:
 3. `bun run src/runner.ts --split both --wave wave-0 --label baseline --record`
    — establishes the baseline and freezes the test manifest.
 4. Change the engine, then record `wave-1` with the same mode + split.
-5. Read `results/waves-report.md`: stop when the wave shows `< 1.0%` ΔS with no
+5. Read `results/waves-report.md`: stop when the wave shows `< 0.3%` ΔS with no
    hard regressions; otherwise keep iterating on the worst DEV failure modes.
 
 ## Layout

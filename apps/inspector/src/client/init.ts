@@ -10,6 +10,8 @@ export const CLIENT_INIT = `
     bindGraphControls();
     bindRecallForm();
     bindAudit();
+    bindSync();
+    renderClusterSummary();
     var apiLabel = $('api-base-label');
     if (apiLabel) apiLabel.textContent = apiBase() || 'same origin';
     pingHealth();

@@ -19,6 +19,7 @@ import {
   verifySignature,
 } from "./crypto.ts";
 import { ZERO_HASH, WriteGateway } from "./gateway.ts";
+import { extractAutoEntities } from "./auto-graph.ts";
 import {
   bytesToFloat32,
   bytesToInt8,
@@ -125,18 +126,82 @@ const RRF_WEIGHT_FTS = 2;
 const RRF_WEIGHT_VECTOR = 0.2;
 const RRF_WEIGHT_VECTOR_CALIBRATED = 1;
 const RRF_WEIGHT_PPR = 1.4;
+/** Graph-echo contribution for items the lexical/dense legs already ranked. */
+const RRF_WEIGHT_PPR_ECHO = 0.5;
+
 const VECTOR_MIN_COSINE = 0.15;
-const PPR_DAMPING = 0.5;
+/**
+ * PPR damping. A raw-corpus multi-hop answer can sit three or four bipartite
+ * hops away from the query entity (`query -> passage -> bridge -> passage`), so
+ * the walk needs a high damping to carry mass that far; the seed set below is
+ * what keeps it from flattening into a degree ranking.
+ */
+const PPR_DAMPING = 0.85;
 const PPR_TOLERANCE = 1e-6;
-const PPR_MAX_ITERATIONS = 20;
+const PPR_MAX_ITERATIONS = 30;
 /** 2-hop ego-graph caps keep PPR bounded on 10k–100k row scopes (<2 ms). */
 const PPR_MAX_SEED_ITEMS = 24;
 const PPR_MAX_SEED_ENTITIES = 8;
 const PPR_MAX_EXPAND_ENTITIES = 24;
-const PPR_MAX_NODES = 180;
-const PPR_MAX_EDGES = 480;
+const PPR_MAX_NODES = 450;
+const PPR_MAX_EDGES = 1600;
 const PPR_MAX_LINK_ROWS = 120;
 const PPR_SQL_CHUNK = 200;
+
+/**
+ * Multi-hop bridge expansion over automatically extracted entity links.
+ *
+ * `auto_entity_links` turns every raw passage into a bipartite
+ * `passage <-> entity` graph, so a bridge entity shared by two passages is
+ * exactly the 2-hop edge a multi-hop question needs. Every bound below keeps
+ * hop-2/hop-3 expansion a handful of indexed lookups, even on a BEIR-sized
+ * scope:
+ *
+ * - a query-matched entity is seeded at `1 / log2(2 + docFreq)` — the rarer
+ *   the name, the more specific its graph signal;
+ * - a hub entity (`docFreq > max(30, 25% of scope)`, absolute ceiling 200) is
+ *   never a seed, and a single generic word must be seen by at most two
+ *   passages: `"count"` is a word, not an entity;
+ * - bridges must be genuinely co-occurring-but-not-universal
+ *   (`2 <= docFreq <= max(20, 20% of scope)`, absolute ceiling 64), and hop-3
+ *   only follows the rarest ones (`2 <= docFreq <= min(12, 50% of scope)`);
+ * - document frequency is read from the incrementally maintained
+ *   `auto_entity_stats` table, never counted over a hub name's posting list.
+ */
+const AUTO_SEED_LIMIT = 8;
+const AUTO_HOP1_SEED_LIMIT = 24;
+const AUTO_QUERY_MAX_PHRASE_TERMS = 5;
+const AUTO_QUERY_SCAN_LIMIT = 200;
+/** Candidate names whose document frequency is resolved per query. */
+const AUTO_QUERY_SCORE_CANDIDATES = 48;
+/** Scopes at or below this size may run an infix auto-entity name scan. */
+const AUTO_QUERY_INFIX_SCOPE_MAX = 500;
+const AUTO_HUB_DOC_FREQ_FLOOR = 30;
+/** Single-word names must be this rare to seed: generic words are not entities. */
+const AUTO_SINGLE_WORD_SEED_MAX_DOC_FREQ = 2;
+const AUTO_HUB_DOC_FREQ_RATIO = 0.25;
+const AUTO_BRIDGE_DOC_FREQ_FLOOR = 20;
+const AUTO_BRIDGE_DOC_FREQ_RATIO = 0.2;
+const AUTO_BRIDGE_LIMIT = 16;
+/** Bridge candidates whose global document frequency is resolved per hop. */
+const AUTO_BRIDGE_NAME_LIMIT = 160;
+/** Absolute ceiling on a bridge's reach, so one hub name cannot scan a scope. */
+const AUTO_BRIDGE_MAX_DOC_FREQ = 64;
+/** Absolute ceiling on a query seed's reach (BEIR-sized scopes). */
+const AUTO_QUERY_SEED_MAX_DOC_FREQ = 200;
+const AUTO_ENTITY_ROW_LIMIT = 600;
+const AUTO_HOP2_PASSAGE_LIMIT = 120;
+const AUTO_HOP3_SEED_PASSAGES = 20;
+const AUTO_HOP3_MAX_DOC_FREQ = 12;
+const AUTO_HOP3_DOC_FREQ_RATIO = 0.5;
+const AUTO_HOP3_BRIDGE_LIMIT = 8;
+const AUTO_HOP3_PASSAGE_LIMIT = 60;
+/** A titled passage is *about* its title: structural bridge boost. */
+const AUTO_TITLE_EDGE_BOOST = 2.4;
+/** Hop-1 passage seeds so PPR diffuses mass out of the lexical head. */
+const AUTO_HOP1_SEED_WEIGHT = 0.1;
+/** Prefix that keeps auto-entity nodes disjoint from curated entity ids. */
+const AUTO_NODE_PREFIX = "autoent:";
 const RERANK_MAX_CANDIDATES = 30;
 /**
  * Post-rerank fusion: a single-passage cross-encoder only ever sees
@@ -153,6 +218,10 @@ const PPR_BRIDGE_TOP_RANK = 3;
 /** Secondary PPR band: mild support, never enough to override direct evidence. */
 const PPR_BRIDGE_SUPPORT_RANK = 8;
 const PPR_BRIDGE_SUPPORT_WEIGHT = 0.1;
+/** PPR candidates must carry this share of the top PPR mass to count. */
+const PPR_MIN_RELATIVE_SCORE = 0.02;
+/** Same bar for passages only reachable through a graph bridge. */
+const PPR_MIN_RELATIVE_SCORE_DISCOVERED = 0.004;
 
 export interface CreateScopeInput {
   id?: string;
@@ -244,6 +313,34 @@ interface FusedCandidate {
   id: string;
   type: "evidence" | "belief";
   score: number;
+}
+
+/** One query-matched auto-extracted entity, with graph-native specificity. */
+interface AutoQuerySeed {
+  normalizedName: string;
+  displayName: string;
+  weight: number;
+  isTitle: boolean;
+  docFreq: number;
+  specificity: number;
+}
+
+/** One `passage <-> entity` row of the derived bipartite graph. */
+interface AutoEntityLinkRow {
+  normalized_name: string;
+  display_name: string;
+  owner_id: string;
+  weight: number;
+  is_title: number;
+}
+
+/** Aggregated auto entity along with how many passages mention it. */
+interface AutoEntityStatRow {
+  normalized_name: string;
+  display_name: string;
+  weight: number;
+  is_title: number;
+  doc_freq: number;
 }
 
 /**
@@ -433,6 +530,14 @@ const ENTITY_MATCH_MIN_COVERAGE = 0.5;
 
 function entityNameTerms(normalizedName: string): string[] {
   return normalizedName.split(" ").filter((term) => term.length > 0);
+}
+
+/**
+ * Graph-native specificity of an auto entity: a name mentioned by 2 passages
+ * carries far more bridge signal than one mentioned by 2,000.
+ */
+function autoEntitySpecificity(docFreq: number): number {
+  return 1 / Math.log2(2 + Math.max(0, docFreq));
 }
 
 /**
@@ -1066,11 +1171,13 @@ export class CortexEngine {
     };
     record.signature = signPayload(canonicalize(evidenceSigningBody(record)), signer.privateKeyPem);
     await this.storeVector("evidence", id, scope.id, content, input.media);
+    const autoEntities = extractAutoEntities(content);
 
     const seq = this.writeGateway.transaction(() => {
       const nextSeq = this.writeGateway.nextSeq("evidence", scope.id);
       record.seq = nextSeq;
       this.writeGateway.insertEvidence(record, content, !cryptoShred);
+      this.writeGateway.insertAutoEntityLinks(scope.id, id, autoEntities);
       if (encrypted && keyId) {
         this.writeGateway.run(
           `INSERT INTO encryption_keys
@@ -1904,6 +2011,7 @@ export class CortexEngine {
       this.writeGateway.deleteVector(beliefId);
       this.writeGateway.deleteEntityLinksBySubject(scopeId, "belief", beliefId);
       this.writeGateway.deleteRelationsByBelief(beliefId);
+      this.writeGateway.deleteAutoEntityLinksForOwner(beliefId);
       retracted.push(beliefId);
     }
     return retracted;
@@ -1975,6 +2083,7 @@ export class CortexEngine {
         this.writeGateway.setEvidenceRetracted(targetEvidence.id, now);
         this.writeGateway.deleteEvidenceFts(targetEvidence.id);
         this.writeGateway.deleteVector(targetEvidence.id);
+        this.writeGateway.deleteAutoEntityLinksForOwner(targetEvidence.id);
         result.retractedEvidenceIds.push(targetEvidence.id);
       }
       if (targetBelief) {
@@ -1994,6 +2103,7 @@ export class CortexEngine {
         this.writeGateway.deleteVector(targetBelief.id);
         this.writeGateway.deleteEntityLinksBySubject(scope.id, "belief", targetBelief.id);
         this.writeGateway.deleteRelationsByBelief(targetBelief.id);
+        this.writeGateway.deleteAutoEntityLinksForOwner(targetBelief.id);
         result.retractedBeliefIds.push(targetBelief.id);
       }
 
@@ -2134,6 +2244,11 @@ export class CortexEngine {
           scope.id,
           content,
         ]);
+        this.writeGateway.insertAutoEntityLinks(
+          scope.id,
+          row.id,
+          extractAutoEntities(content),
+        );
         await this.storeVector("evidence", row.id, scope.id, content, decoded.media);
         totals.evidenceIndexed += 1;
         totals.vectorsIndexed += 1;
@@ -2353,6 +2468,166 @@ export class CortexEngine {
   }
 
   /**
+   * Resolves the auto-extracted entity names a query mentions.
+   *
+   * Two lookups, both index-backed and bounded:
+   *  1. every contiguous 1–5 term phrase of the query matched exactly against
+   *     `auto_entity_links.normalized_name`;
+   *  2. a capped `LIKE` scan over the query's distinctive terms, so
+   *     stem-inflected and partial mentions still resolve.
+   *
+   * Scoring reuses {@link entityNameMentionScore} (≥50% name coverage through a
+   * distinctive term), then multiplies by graph-native specificity
+   * `1 / log2(2 + docFreq)`. Entities mentioned by more than
+   * `max(30, 25% of scope)` passages are hubs and never seed: on a 5,183-doc
+   * BEIR scope that is what keeps PPR sharp and fast.
+   */
+  private matchQueryAutoEntities(
+    scopeId: string,
+    normalizedQuery: string,
+    totalEvidence: number,
+  ): AutoQuerySeed[] {
+    if (normalizedQuery.length === 0) return [];
+    const queryTerms = entityNameTerms(normalizedQuery);
+    if (queryTerms.length === 0) return [];
+
+    type Candidate = { displayName: string; weight: number; isTitle: boolean };
+    const candidates = new Map<string, Candidate>();
+    const note = (name: string, displayName: string, weight: number, isTitle: number): void => {
+      if (!name || name.length < 2) return;
+      const existing = candidates.get(name);
+      if (!existing) {
+        candidates.set(name, { displayName, weight, isTitle: isTitle === 1 });
+        return;
+      }
+      existing.weight = Math.max(existing.weight, weight);
+      existing.isTitle = existing.isTitle || isTitle === 1;
+    };
+
+    // 1) Every contiguous 1–5 term phrase of the query, matched exactly
+    //    against the stored normalized name. Rows are folded in JS: a
+    //    `GROUP BY` over the scope index makes SQLite scan the whole scope on
+    //    a BEIR-sized corpus.
+    const phrases = new Set<string>();
+    const maxPhrase = Math.min(AUTO_QUERY_MAX_PHRASE_TERMS, queryTerms.length);
+    for (let size = 1; size <= maxPhrase; size += 1) {
+      for (let start = 0; start + size <= queryTerms.length; start += 1) {
+        phrases.add(queryTerms.slice(start, start + size).join(" "));
+      }
+    }
+    for (const row of this.queryIn<{
+      normalized_name: string;
+      display_name: string;
+      weight: number;
+      is_title: number;
+    }>(
+      `SELECT normalized_name, display_name, weight, is_title FROM auto_entity_links
+        WHERE scope_id = ? AND normalized_name IN (__IDS__)`,
+      [...phrases],
+      [scopeId],
+    )) {
+      note(row.normalized_name, row.display_name, row.weight, row.is_title);
+    }
+
+    // 2) A partial / stem-inflected scan is a small-scope affordance. On a
+    //    5,183-document scope an infix scan over `normalized_name` is the
+    //    dominant recall cost, and the exact phrase pass already covers the
+    //    query's own names.
+    const scanned = [...new Set(queryTerms)]
+      .filter(
+        (term) =>
+          term.length >= ENTITY_MATCH_MIN_TERM_CHARS + 1 && !ENTITY_MATCH_STOPWORDS.has(term),
+      )
+      .sort((a, b) => b.length - a.length || (a < b ? -1 : 1))
+      .slice(0, ENTITY_MATCH_QUERY_TERMS);
+    if (scanned.length > 0 && totalEvidence <= AUTO_QUERY_INFIX_SCOPE_MAX) {
+      const likeClauses = scanned.map(() => "normalized_name LIKE ?").join(" OR ");
+      for (const row of this.writeGateway.all<{
+        normalized_name: string;
+        display_name: string;
+        weight: number;
+        is_title: number;
+      }>(
+        `SELECT normalized_name, display_name, weight, is_title FROM auto_entity_links
+          WHERE scope_id = ? AND (${likeClauses})
+          ORDER BY weight DESC LIMIT ${AUTO_QUERY_SCAN_LIMIT}`,
+        [scopeId, ...scanned.map((term) => `%${term}%`)],
+      )) {
+        note(row.normalized_name, row.display_name, row.weight, row.is_title);
+      }
+    }
+
+    // 3) Score the candidate names by how strongly the query mentions them.
+    const termSet = new Set(queryTerms);
+    const scored = [...candidates.entries()]
+      .map(([name, candidate]) => ({
+        name,
+        candidate,
+        score: entityNameMentionScore(normalizedQuery, termSet, name),
+      }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score || (a.name < b.name ? -1 : 1))
+      .slice(0, AUTO_QUERY_SCORE_CANDIDATES);
+    if (scored.length === 0) return [];
+
+    // 4) Document frequency comes from the incrementally maintained stats
+    //    table, resolved for the bounded candidate head only.
+    const docFreq = this.autoEntityDocFreqs(
+      scopeId,
+      scored.map((entry) => entry.name),
+    );
+    const hubLimit = Math.min(
+      AUTO_QUERY_SEED_MAX_DOC_FREQ,
+      Math.max(AUTO_HUB_DOC_FREQ_FLOOR, AUTO_HUB_DOC_FREQ_RATIO * totalEvidence),
+    );
+    return scored
+      .map((entry) => {
+        const documentFreq = docFreq.get(entry.name) ?? 1;
+        return {
+          normalizedName: entry.name,
+          displayName: entry.candidate.displayName,
+          weight: entry.candidate.weight,
+          isTitle: entry.candidate.isTitle,
+          docFreq: documentFreq,
+          specificity: autoEntitySpecificity(documentFreq),
+          score: entry.score * autoEntitySpecificity(documentFreq),
+        };
+      })
+      .filter((entry) => entry.docFreq <= hubLimit)
+      // A single generic word ("count", "region") that appears in most of a
+      // small scope is not an entity seed: it would make PPR re-rank documents
+      // that merely repeat a query word above documents that match all of them.
+      // Multi-word names, titles and genuinely rare names are always eligible.
+      .filter((entry) => {
+        if (entry.isTitle) return true;
+        if (entityNameTerms(entry.normalizedName).length > 1) return true;
+        return entry.docFreq <= AUTO_SINGLE_WORD_SEED_MAX_DOC_FREQ;
+      })
+      .sort(
+        (a, b) =>
+          b.score - a.score ||
+          a.docFreq - b.docFreq ||
+          (a.normalizedName < b.normalizedName ? -1 : 1),
+      )
+      .slice(0, AUTO_SEED_LIMIT);
+  }
+
+  /** Document frequency per auto entity name inside one scope. */
+  private autoEntityDocFreqs(scopeId: string, names: string[]): Map<string, number> {
+    const frequencies = new Map<string, number>();
+    if (names.length === 0) return frequencies;
+    for (const row of this.queryIn<{ normalized_name: string; doc_freq: number }>(
+      `SELECT normalized_name, doc_freq FROM auto_entity_stats
+        WHERE scope_id = ? AND normalized_name IN (__IDS__)`,
+      names,
+      [scopeId],
+    )) {
+      frequencies.set(row.normalized_name, row.doc_freq);
+    }
+    return frequencies;
+  }
+
+  /**
    * Builds the bounded 2-hop ego-graph around query-matched entities and the
    * top FTS/vector candidate items. Only indexed lookups on `entity_links`,
    * `relations` and `derivations` run, and the graph is capped at
@@ -2360,12 +2635,13 @@ export class CortexEngine {
    */
   private buildEgoGraph(
     scopeId: string,
-    query: string,
-    tokens: string[],
     seedItems: Array<{ id: string; type: "evidence" | "belief" }>,
     denseScores: Map<string, number>,
     evidenceVisible: Map<string, EvidenceRow>,
     beliefsVisible: Map<string, BeliefRow>,
+    matchedEntities: Array<{ id: string; name: string; normalized_name: string }>,
+    autoSeeds: AutoQuerySeed[],
+    itemSeedScores: Map<string, number>,
   ): {
     nodes: PprGraphNode[];
     edges: PprGraphEdge[];
@@ -2395,9 +2671,6 @@ export class CortexEngine {
       edgeKeys.add(key);
       edges.push({ source, target, weight });
     };
-
-    const normalizedQuery = normalizeValueText(query);
-    const matchedEntities = this.matchQueryEntities(scopeId, normalizedQuery, tokens);
 
     for (const seed of seedItems) addItem(seed.id, seed.type);
     for (const entity of matchedEntities) addNode(entity.id, "entity");
@@ -2518,16 +2791,297 @@ export class CortexEngine {
       }
     }
 
+    // 3) Zero-LLM bipartite graph over automatically extracted entity links.
+    //
+    //    Nothing above exists on a raw corpus: no curated `entities`, no
+    //    `relations`. The derived `auto_entity_links` graph supplies the
+    //    structural edges instead — query entity seeds, then the hop-1
+    //    passages' *bridge* entities, then the hop-2 and hop-3 passages those
+    //    bridges connect to. A titled passage is a strong bridge (`2.4×`),
+    //    which is exactly the "paragraph about X" node a multi-hop question
+    //    needs but a cross-encoder cannot see.
+    const autoSeedsOut = new Map<string, number>();
+    const queryEntityNames = new Set<string>();
+    // Passages discovered *beyond* the hop-1 head: only then is there a
+    // hop-2/3 layer for the hop-1 seeds to diffuse into.
+    let autoExpandedPassages = 0;
+    const hop1Ids = seedItems.slice(0, AUTO_HOP1_SEED_LIMIT)
+      .filter((seed) => seed.type === "evidence" && evidenceVisible.has(seed.id))
+      .map((seed) => seed.id);
+    const hop1Set = new Set(hop1Ids);
+    const totalEvidence = evidenceVisible.size;
+    const autoNodeId = (normalizedName: string): string => `${AUTO_NODE_PREFIX}${normalizedName}`;
+
+    const autoLinkSelect =
+      "SELECT normalized_name, display_name, owner_id, weight, is_title FROM auto_entity_links WHERE scope_id = ?";
+
+    const linkPassage = (
+      row: AutoEntityLinkRow,
+      specificity: number,
+    ): { nodeId: string; edgeWeight: number } | null => {
+      if (!evidenceVisible.has(row.owner_id)) return null;
+      if (!addItem(row.owner_id, "evidence")) return null;
+      const nodeId = autoNodeId(row.normalized_name);
+      if (!addNode(nodeId, "autoentity")) return null;
+      const boost = row.is_title === 1 ? AUTO_TITLE_EDGE_BOOST : 1;
+      const edgeWeight = row.weight * specificity * boost;
+      addEdge(nodeId, row.owner_id, edgeWeight);
+      return { nodeId, edgeWeight };
+    };
+
+    /** Passages discovered beyond the hop-1 head, scored by their edges. */
+    const frontier = new Map<string, number>();
+    const noteFrontier = (passageId: string, score: number): void => {
+      if (hop1Set.has(passageId)) return;
+      frontier.set(passageId, (frontier.get(passageId) ?? 0) + score);
+    };
+
+    // 3a) Query-matched entities seed PPR and expose their own passages.
+    for (const seed of autoSeeds) {
+      if (!addNode(autoNodeId(seed.normalizedName), "autoentity")) continue;
+      queryEntityNames.add(seed.normalizedName);
+      autoSeedsOut.set(
+        autoNodeId(seed.normalizedName),
+        (autoSeedsOut.get(autoNodeId(seed.normalizedName)) ?? 0) + seed.specificity,
+      );
+    }
+    if (autoSeeds.length > 0 && edges.length < PPR_MAX_EDGES) {
+      const specificityByName = new Map(autoSeeds.map((seed) => [seed.normalizedName, seed.specificity]));
+      for (const row of this.queryIn<AutoEntityLinkRow>(
+        `${autoLinkSelect} AND normalized_name IN (__IDS__) ORDER BY weight DESC, owner_id ASC
+         LIMIT ${AUTO_ENTITY_ROW_LIMIT}`,
+        autoSeeds.map((seed) => seed.normalizedName),
+        [scopeId],
+      )) {
+        const specificity = specificityByName.get(row.normalized_name);
+        if (specificity === undefined) continue;
+        const linked = linkPassage(row, specificity);
+        if (linked) noteFrontier(row.owner_id, linked.edgeWeight);
+      }
+    }
+
+    const bridgePassageLimit = Math.min(
+      AUTO_BRIDGE_MAX_DOC_FREQ,
+      Math.max(AUTO_BRIDGE_DOC_FREQ_FLOOR, AUTO_BRIDGE_DOC_FREQ_RATIO * totalEvidence),
+    );
+    const hop3DocFreqLimit = Math.max(
+      2,
+      Math.min(AUTO_HOP3_MAX_DOC_FREQ, AUTO_HOP3_DOC_FREQ_RATIO * totalEvidence),
+    );
+
+    /**
+     * Expands a bounded set of bridge entities into the passages that mention
+     * them, scoring each passage by the summed `base * specificity * title`
+     * edge weight of its bridges.
+     */
+    const expandBridges = (
+      entries: Array<{ name: string; specificity: number }>,
+      passageLimit: number,
+    ): Map<string, number> => {
+      const passageScores = new Map<string, number>();
+      if (entries.length === 0) return passageScores;
+      const specificityByName = new Map(entries.map((entry) => [entry.name, entry.specificity]));
+      const rows = this.queryIn<AutoEntityLinkRow>(
+        `${autoLinkSelect} AND normalized_name IN (__IDS__) ORDER BY weight DESC, owner_id ASC
+         LIMIT ${AUTO_ENTITY_ROW_LIMIT}`,
+        entries.map((entry) => entry.name),
+        [scopeId],
+      );
+      for (const row of rows) {
+        if (passageScores.size >= passageLimit) break;
+        if (hop1Set.has(row.owner_id)) continue;
+        const specificity = specificityByName.get(row.normalized_name);
+        if (specificity === undefined) continue;
+        const alreadyKnown = nodes.has(row.owner_id);
+        const linked = linkPassage(row, specificity);
+        if (!linked) continue;
+        if (!alreadyKnown) autoExpandedPassages += 1;
+        passageScores.set(
+          row.owner_id,
+          (passageScores.get(row.owner_id) ?? 0) + linked.edgeWeight,
+        );
+        noteFrontier(row.owner_id, linked.edgeWeight);
+      }
+      return passageScores;
+    };
+
+    /**
+     * Bridge entities co-occurring inside a set of passages.
+     *
+     * The per-passage rows are aggregated in JS: a `GROUP BY` over
+     * `auto_entity_links` with an `owner_id IN (...)` filter makes SQLite scan
+     * the whole scope index on a BEIR-sized corpus, which cost ~60 ms per
+     * query. Eight passages carry at most a few hundred rows, so the JS fold is
+     * both faster and exact.
+     */
+    const bridgeCandidates = (
+      passageIds: string[],
+    ): Array<{ name: string; specificity: number; bridgeWeight: number; documentFreq: number }> => {
+      if (passageIds.length === 0) return [];
+      const rows = this.queryIn<AutoEntityLinkRow>(
+        `SELECT normalized_name, display_name, owner_id, weight, is_title
+           FROM auto_entity_links WHERE scope_id = ? AND owner_id IN (__IDS__)`,
+        passageIds,
+        [scopeId],
+      );
+      if (rows.length === 0) return [];
+      const aggregated = new Map<
+        string,
+        { displayName: string; weight: number; isTitle: boolean; owners: Set<string> }
+      >();
+      for (const row of rows) {
+        const current = aggregated.get(row.normalized_name);
+        if (current) {
+          current.weight = Math.max(current.weight, row.weight);
+          current.isTitle = current.isTitle || row.is_title === 1;
+          current.owners.add(row.owner_id);
+        } else {
+          aggregated.set(row.normalized_name, {
+            displayName: row.display_name,
+            weight: row.weight,
+            isTitle: row.is_title === 1,
+            owners: new Set([row.owner_id]),
+          });
+        }
+      }
+      const stats = [...aggregated.entries()]
+        .map(([normalizedName, entry]) => ({
+          normalized_name: normalizedName,
+          display_name: entry.displayName,
+          weight: entry.weight,
+          is_title: entry.isTitle ? 1 : 0,
+          doc_freq: entry.owners.size,
+        }))
+        .sort(
+          (a, b) =>
+            b.doc_freq - a.doc_freq ||
+            b.is_title - a.is_title ||
+            b.weight - a.weight,
+        )
+        .slice(0, AUTO_BRIDGE_NAME_LIMIT);
+      // Global document frequency is an index-only lookup per name, but a name
+      // can be mentioned by thousands of passages: resolve it for the bounded
+      // candidate head only.
+      const globalFreq = this.autoEntityDocFreqs(
+        scopeId,
+        stats.map((row) => row.normalized_name),
+      );
+      return stats
+        .filter((row) => !queryEntityNames.has(row.normalized_name))
+        .map((row) => {
+          const documentFreq = globalFreq.get(row.normalized_name) ?? row.doc_freq;
+          const specificity = autoEntitySpecificity(documentFreq);
+          const titleBoost = row.is_title === 1 ? AUTO_TITLE_EDGE_BOOST : 1;
+          return {
+            name: row.normalized_name,
+            specificity: documentFreq === 1 ? specificity : specificity * titleBoost,
+            documentFreq,
+            // Co-occurrence inside the hop-1 head is the bridge strength;
+            // rarity is what makes it worth following, and a title mention
+            // means the passage is *about* the name.
+            bridgeWeight: row.doc_freq * specificity * titleBoost * row.weight,
+          };
+        });
+    };
+
+    const topFrontier = (limit: number): string[] =>
+      [...frontier.entries()]
+        .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+        .slice(0, limit)
+        .map(([id]) => id);
+
+    // 3b) Hop-1 passages -> their bridge entities -> hop-2 passages.
+    const usedBridgeNames = new Set<string>();
+    if (hop1Ids.length > 0 && nodes.size < PPR_MAX_NODES && edges.length < PPR_MAX_EDGES) {
+      // The hop-1 head must be wired into the bipartite graph, otherwise the
+      // bridge entities it mentions are isolated nodes and PPR can never
+      // diffuse out of the lexical head.
+      for (const row of this.queryIn<AutoEntityLinkRow>(
+        `${autoLinkSelect} AND owner_id IN (__IDS__) ORDER BY weight DESC, normalized_name ASC
+         LIMIT ${AUTO_ENTITY_ROW_LIMIT}`,
+        hop1Ids,
+        [scopeId],
+      )) {
+        linkPassage(row, 1);
+      }
+
+      const bridges = bridgeCandidates(hop1Ids)
+        .filter(
+          (entry) =>
+            entry.documentFreq >= 2 &&
+            entry.documentFreq <= bridgePassageLimit,
+        )
+        .sort(
+          (a, b) =>
+            b.bridgeWeight - a.bridgeWeight ||
+            (a.name < b.name ? -1 : 1),
+        )
+        .slice(0, AUTO_BRIDGE_LIMIT);
+      for (const bridge of bridges) usedBridgeNames.add(bridge.name);
+
+      expandBridges(bridges, AUTO_HOP2_PASSAGE_LIMIT);
+    }
+
+    // 3c) One more hop for 3-hop / 4-hop chains: the rarest bridges inside the
+    //     strongest passages discovered so far (bridge-expanded hop-2 and the
+    //     query entity's own passages both feed this frontier).
+    if (nodes.size < PPR_MAX_NODES && edges.length < PPR_MAX_EDGES) {
+      const hop3Seeds = topFrontier(AUTO_HOP3_SEED_PASSAGES);
+      if (hop3Seeds.length > 0) {
+        const rare = bridgeCandidates(hop3Seeds)
+          .filter(
+            (entry) =>
+              !usedBridgeNames.has(entry.name) &&
+              entry.documentFreq >= 2 &&
+              entry.documentFreq <= hop3DocFreqLimit,
+          )
+          // Hop-3 follows the *rarest* bridge, not the most repeated one:
+          // a name shared by exactly two passages is what a 3-hop chain
+          // hinges on, while a name repeated across a dozen passages is
+          // usually just topical vocabulary.
+          .sort(
+            (a, b) =>
+              a.documentFreq - b.documentFreq ||
+              b.bridgeWeight - a.bridgeWeight ||
+              (a.name < b.name ? -1 : 1),
+          )
+          .slice(0, AUTO_HOP3_BRIDGE_LIMIT);
+        expandBridges(rare, AUTO_HOP3_PASSAGE_LIMIT);
+      }
+    }
+
     const seeds = new Map<string, number>();
     for (const entity of matchedEntities) {
       if (!nodes.has(entity.id)) continue;
       seeds.set(entity.id, specificitySeed(entityDegree.get(entity.id) ?? 0));
     }
+    for (const [nodeId, weight] of autoSeedsOut) {
+      if (!nodes.has(nodeId)) continue;
+      seeds.set(nodeId, (seeds.get(nodeId) ?? 0) + weight);
+    }
     for (const [evidenceId, dense] of denseScores) {
       if (!nodes.has(evidenceId) || !evidenceVisible.has(evidenceId)) continue;
       seeds.set(evidenceId, (seeds.get(evidenceId) ?? 0) + 0.05 * dense);
     }
-    return { nodes: [...nodes.values()], edges, seeds, entityDegree };
+    // Hop-1 lexical/dense seeds keep PPR mass anchored where the query already
+    // has evidence, so diffusion reaches hop-2/3 instead of drifting. They are
+    // applied only when the derived graph actually contributed an edge:
+    // otherwise there is no hop-2/3 to reach and the extra seeds would just
+    // dilute the curated graph's bridge signal.
+    for (const [itemId, normalizedScore] of
+      autoExpandedPassages > 0 ? itemSeedScores : []) {
+      if (!nodes.has(itemId) || !evidenceVisible.has(itemId)) continue;
+      seeds.set(
+        itemId,
+        (seeds.get(itemId) ?? 0) + AUTO_HOP1_SEED_WEIGHT * normalizedScore,
+      );
+    }
+    return {
+      nodes: [...nodes.values()],
+      edges,
+      seeds,
+      entityDegree,
+    };
   }
 
   /**
@@ -2730,7 +3284,27 @@ export class CortexEngine {
       seedSeen.add(hit.id);
       seedItems.push({ id: hit.id, type: hit.type });
     }
-    if (seedItems.length > 0 || tokens.length > 0) {
+
+    const lexicalIds = new Set<string>([
+      ...ftsEvidence.map((hit) => hit.id),
+      ...ftsBeliefs.map((hit) => hit.id),
+    ]);
+    const normalizedQuery = normalizeValueText(query);
+    const matchedEntities =
+      tokens.length > 0 ? this.matchQueryEntities(scope.id, normalizedQuery, tokens) : [];
+    const autoSeeds =
+      tokens.length > 0
+        ? this.matchQueryAutoEntities(scope.id, normalizedQuery, evidenceVisible.size)
+        : [];
+    // Honest abstention is a hard invariant: with no lexical, dense or entity
+    // signal at all, PPR must not manufacture a neighbourhood.
+    const hasSignal =
+      ftsEvidence.length > 0 ||
+      ftsBeliefs.length > 0 ||
+      vectorHits.length > 0 ||
+      matchedEntities.length > 0 ||
+      autoSeeds.length > 0;
+    if (hasSignal) {
       // Dense-only seeds expand a whole graph neighbourhood from a single
       // uncalibrated cosine, which turned one hash collision into a confident
       // PPR answer on topics the corpus never mentions. Without lexical
@@ -2739,14 +3313,38 @@ export class CortexEngine {
       const lexicalSupport = ftsEvidence.length + ftsBeliefs.length > 0;
       const pprDenseSeeds =
         lexicalSupport || this.embedder.minCosine !== undefined ? denseScores : new Map<string, number>();
+      // Per-leg normalised scores (0..1) anchor PPR mass on the passages the
+      // query already matched, so diffusion reaches hop-2/3 instead of
+      // drifting through the scope.
+      const itemSeedScores = new Map<string, number>();
+      const normalizeLeg = (
+        hits: Array<{ id: string; type: "evidence" | "belief"; score: number }>,
+      ): void => {
+        const best = hits.reduce((max, hit) => Math.max(max, hit.score), 0);
+        if (best <= 0) return;
+        for (const hit of hits.slice(0, AUTO_HOP1_SEED_LIMIT)) {
+          const normalizedScore = hit.score / best;
+          if (normalizedScore <= 0) continue;
+          itemSeedScores.set(
+            hit.id,
+            Math.max(itemSeedScores.get(hit.id) ?? 0, normalizedScore),
+          );
+        }
+      };
+      normalizeLeg(ftsEvidence);
+      normalizeLeg(ftsBeliefs);
+      // Same calibration rule as `pprDenseSeeds`: an uncalibrated dense leg
+      // may rank hits but must not seed graph diffusion.
+      if (lexicalSupport || this.embedder.minCosine !== undefined) normalizeLeg(vectorHits);
       const ego = this.buildEgoGraph(
         scope.id,
-        query,
-        tokens,
         seedItems,
         pprDenseSeeds,
         evidenceVisible,
         beliefsVisible,
+        matchedEntities,
+        autoSeeds,
+        itemSeedScores,
       );
       if (ego.seeds.size > 0 && ego.edges.length > 0) {
         const ppr = personalizedPageRank(ego.nodes, ego.edges, ego.seeds, {
@@ -2765,6 +3363,27 @@ export class CortexEngine {
           }
         }
         pprHits.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+        // Only items carrying a meaningful share of the diffused mass are graph
+        // candidates. The PPR tail is dominated by passages that happen to
+        // share one hub name with the seeds; on a 5,183-doc scope that tail is
+        // both slow and noisy.
+        const bestPpr = pprHits[0]?.score ?? 0;
+        if (bestPpr > 0) {
+          // Two floors: a passage the lexical legs already rank has to be a
+          // strong graph neighbour to earn an echo term, while a passage
+          // discovered only through a bridge keeps a much lower bar — that
+          // tail is exactly the multi-hop support candidate.
+          const keptHits = pprHits.filter(
+            (hit) =>
+              hit.score >=
+              bestPpr *
+                (lexicalIds.has(hit.id)
+                  ? PPR_MIN_RELATIVE_SCORE
+                  : PPR_MIN_RELATIVE_SCORE_DISCOVERED),
+          );
+          pprHits.length = 0;
+          pprHits.push(...keptHits);
+        }
         legPpr.candidates = pprHits.length;
       }
     }
@@ -2782,13 +3401,34 @@ export class CortexEngine {
     };
     addLeg(ftsEvidence, RRF_WEIGHT_FTS);
     addLeg(ftsBeliefs, RRF_WEIGHT_FTS);
+    // PPR echo vs. graph discovery.
+    //
+    // - A passage only reachable through a bridge is what multi-hop recall
+    //   needs: full weight.
+    // - A passage that is *both* a lexical head hit and a top PPR node is the
+    //   graph confirming a lexical match: strong agreement, strong boost.
+    // - A weaker lexical hit that PPR merely agrees with stays a supporting
+    //   signal, so the fused top-k is not concentrated on one theme.
+    const lexicalRank = new Map<string, number>();
+    for (const hits of [ftsEvidence, ftsBeliefs]) {
+      hits.forEach((hit, rank) => {
+        if (!lexicalRank.has(hit.id)) lexicalRank.set(hit.id, rank);
+      });
+    }
+    addLeg(
+      pprHits.filter((hit) => !lexicalIds.has(hit.id)),
+      RRF_WEIGHT_PPR,
+    );
+    addLeg(
+      pprHits.filter((hit) => lexicalIds.has(hit.id)),
+      RRF_WEIGHT_PPR_ECHO,
+    );
     // An embedder that publishes `minCosine` only emits calibrated-similarity
     // hits, so its dense leg ranks as a peer. The built-in hashed n-gram
     // embedder does not, and stays a supporting signal.
     const vectorWeight =
       this.embedder.minCosine === undefined ? RRF_WEIGHT_VECTOR : RRF_WEIGHT_VECTOR_CALIBRATED;
     addLeg(vectorHits, vectorWeight);
-    addLeg(pprHits, RRF_WEIGHT_PPR);
 
     // PPR rank per item, kept for Graph-Bridge-Aware Rank Fusion below.
     const pprRankById = new Map<string, number>();
@@ -3755,6 +4395,7 @@ export class CortexEngine {
         this.writeGateway.setEvidenceRetracted(row.id, this.nowFn());
         this.writeGateway.deleteEvidenceFts(row.id);
         this.writeGateway.deleteVector(row.id);
+        this.writeGateway.deleteAutoEntityLinksForOwner(row.id);
         result.evidenceRetractedByTombstone.push(row.id);
       }
     }
@@ -3852,6 +4493,11 @@ export class CortexEngine {
         );
       }
       await this.storeVector("evidence", record.id, scope.id, content, record.media);
+      this.writeGateway.insertAutoEntityLinks(
+        scope.id,
+        record.id,
+        extractAutoEntities(content),
+      );
       result.evidenceImported += 1;
       maxSeq = Math.max(maxSeq, seq);
     }

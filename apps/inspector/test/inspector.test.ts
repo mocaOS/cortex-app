@@ -16,6 +16,12 @@ import {
   renderInspectorHtml,
   serializeInspectorConfig,
 } from "../src/index.ts";
+import {
+  buildClusters,
+  isLocalModelId,
+  modelTierSummary,
+  sanitizeModelId,
+} from "../src/telemetry.ts";
 
 function scriptTags(html: string): string[] {
   return html.match(/<script/gu) ?? [];
@@ -64,6 +70,8 @@ describe("renderInspectorHtml", () => {
       "/v1/approve",
       "/v1/curator/pending",
       "/v1/watch",
+      "/v1/sync/export",
+      "/v1/sync/import",
     ]) {
       expect(html).toContain(route);
     }
@@ -271,5 +279,162 @@ describe("createInspectorHandler", () => {
     const handler = createInspectorHandler({ nonce: "pinned-nonce-value" });
     const html = await (await handler(new Request("http://localhost/ui"))).text();
     expect(nonceOf(html)).toBe("pinned-nonce-value");
+  });
+});
+
+describe("community cluster highlighting", () => {
+  test("ships the Group by Community toggle and sidebar summary", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-clusters" });
+    expect(html).toContain('id="graph-communities"');
+    expect(html).toContain("Group by community / cluster");
+    expect(html).toContain('id="cluster-panel"');
+    expect(html).toContain('id="cluster-summary"');
+    expect(html).toContain('id="cluster-mode-badge"');
+    expect(html).toContain("computeClusters");
+    expect(html).toContain("renderClusterSummary");
+    expect(html).toContain("fitCluster");
+  });
+
+  test("connected components become clusters and isolates stay singleton", () => {
+    const nodes = [
+      { id: "b1", type: "belief" },
+      { id: "e1", type: "evidence" },
+      { id: "b2", type: "belief" },
+      { id: "b3", type: "belief" },
+      { id: "e2", type: "evidence" },
+      { id: "x", type: "evidence" },
+    ];
+    const edges = [
+      { source: "b1", target: "e1" },
+      { source: "b2", target: "b1" },
+      { source: { id: "b3" }, target: { id: "b2" } },
+    ];
+    const clusters = buildClusters(nodes, edges);
+    expect(clusters).toHaveLength(3);
+    expect(clusters[0]?.size).toBe(4);
+    expect(clusters[0]?.nodeIds.slice().sort()).toEqual(["b1", "b2", "b3", "e1"]);
+    expect(clusters[0]?.dominantType).toBe("belief");
+    expect(clusters.slice(1).map((cluster) => cluster.nodeIds)).toEqual([["e2"], ["x"]]);
+    expect(clusters.map((cluster) => cluster.id)).toEqual([1, 2, 3]);
+    expect(clusters[0]?.label).toBe("Cluster 1");
+  });
+
+  test("honours communities from /v1/graph when present", () => {
+    const nodes = [
+      { id: "b1", type: "belief" },
+      { id: "e1", type: "evidence" },
+      { id: "b2", type: "belief" },
+      { id: "e2", type: "evidence" },
+      { id: "x", type: "evidence" },
+    ];
+    const edges = [
+      { source: "b1", target: "e1" },
+      { source: "b2", target: "b1" },
+    ];
+    const clusters = buildClusters(nodes, edges, [
+      { id: "alpha", label: "Alpha Cluster", members: ["b1", "e1"] },
+      { id: "beta", members: ["b2", "e2"] },
+    ]);
+    const byLabel = new Map(clusters.map((cluster) => [cluster.label, cluster.nodeIds.slice().sort()]));
+    expect(byLabel.get("Alpha Cluster")).toEqual(["b1", "e1"]);
+    expect(byLabel.get("Community beta")).toEqual(["b2", "e2"]);
+    expect(clusters).toHaveLength(3);
+  });
+
+  test("falls back to components when communities are unrecognized", () => {
+    const clusters = buildClusters(
+      [
+        { id: "a", type: "belief" },
+        { id: "b", type: "evidence" },
+      ],
+      [{ source: "a", target: "b" }],
+      "not-a-community-map",
+    );
+    expect(clusters).toHaveLength(1);
+    expect(clusters[0]?.nodeIds.slice().sort()).toEqual(["a", "b"]);
+  });
+});
+
+describe("replica sync panel", () => {
+  test("renders export preview and import controls inside Audit & Swarm", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-sync" });
+    expect(html).toContain('id="sync-panel"');
+    expect(html).toContain('id="sync-export"');
+    expect(html).toContain('id="sync-import"');
+    expect(html).toContain('id="sync-bundle"');
+    expect(html).toContain('id="sync-since"');
+    expect(html).toContain('id="sync-export-result"');
+    expect(html).toContain('id="sync-import-result"');
+    expect(html).toContain("Replica sync · signed bundles");
+  });
+
+  test("surfaces tombstone precedence and imported counts without innerHTML", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-sync-js" });
+    expect(html).toContain("evidenceRetractedByTombstone");
+    expect(html).toContain("tombstonesImported");
+    expect(html).toContain("tombstoneBlocked");
+    expect(html).toContain("PROPAGATED DELETIONS");
+    expect(html).toContain("TOMBSTONE PRECEDENCE");
+    expect(html).toContain("signatureValid");
+    expect(html).not.toContain("innerHTML");
+    expect(html).not.toContain("document.write");
+  });
+});
+
+describe("model tier telemetry", () => {
+  test("classifies the local deterministic stack as Tier 0", () => {
+    const summary = modelTierSummary({
+      embedder: "cortex-ngram-hash-v2@256",
+      reranker: null,
+      decisionModel: null,
+    });
+    expect(summary.label).toBe("Tier 0 Local");
+    expect(summary.tier).toBe(0);
+    expect(summary.local).toBe(true);
+    expect(summary.configured).toBe(1);
+    expect(summary.remote).toBe(0);
+    expect(summary.slots[0]?.id).toBe("cortex-ngram-hash-v2@256");
+    expect(summary.slots[1]?.configured).toBe(false);
+  });
+
+  test("classifies a full remote stack without leaking URLs or keys", () => {
+    const summary = modelTierSummary({
+      embedder: "https://user:pass@llm.internal.test/v1/text-embedding-3-small?key=sk-live-1234567890",
+      reranker: "rerank:bge-reranker-v2",
+      decisionModel: "decision:qwen2.5-7b",
+    });
+    expect(summary.label).toBe("4-Model Stack");
+    expect(summary.remote).toBe(3);
+    expect(summary.local).toBe(false);
+    expect(summary.slots.map((slot) => slot.id)).toEqual([
+      "text-embedding-3-small",
+      "bge-reranker-v2",
+      "qwen2.5-7b",
+    ]);
+    const rendered = summary.detail + summary.label + summary.slots.map((slot) => slot.id).join(" ");
+    expect(rendered).not.toContain("http");
+    expect(rendered).not.toContain("user:pass");
+    expect(rendered).not.toContain("llm.internal");
+    expect(rendered).not.toContain("sk-live");
+  });
+
+  test("sanitizes hostile model ids and detects local prefixes", () => {
+    expect(sanitizeModelId(null)).toBe("—");
+    expect(sanitizeModelId("openai-compatible:gpt-4o-mini")).toBe("gpt-4o-mini");
+    expect(sanitizeModelId("https://host.test/v1/models/m1?widget=1")).toBe("m1");
+    expect(sanitizeModelId("x".repeat(80)).length).toBeLessThanOrEqual(32);
+    expect(isLocalModelId("cortex-ngram-hash-v2@256")).toBe(true);
+    expect(isLocalModelId("local:mini")).toBe(true);
+    expect(isLocalModelId("openai-compatible:text-embedding-3-small")).toBe(false);
+  });
+
+  test("header badge renders tiers from /health.models", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-tier" });
+    expect(html).toContain('id="model-tier"');
+    expect(html).toContain('id="model-tier-label"');
+    expect(html).toContain("renderModelTier");
+    expect(html).toContain("modelTierSummary");
+    expect(html).toContain("decisionModel");
+    expect(html).toContain("Tier 0 Local");
   });
 });

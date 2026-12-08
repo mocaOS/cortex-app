@@ -1316,6 +1316,678 @@
         "verdict": "improved",
         "convergedSub1Pct": false
       }
+    },
+    {
+      "waveId": "wave-2",
+      "label": "Zero-LLM Auto-KG extraction + 3-hop title-boosted bridge PPR",
+      "timestamp": "2026-12-08T22:27:05.758Z",
+      "gitHead": "7f9a9ec9f2482986a842b6271e39b2d9f108bbe9",
+      "mode": "local",
+      "split": "dev",
+      "compositeScore": 83.6778,
+      "hardGatesPassed": true,
+      "frozenTestManifestHash": "18a3052718a946190e91a75c96cf2d262d1b965d2c7e75cb5514f039ebb16db6",
+      "pillars": {
+        "p1_multihop": {
+          "pillar": "p1_multihop",
+          "name": "Multi-Hop KG Reasoning (MuSiQue + 2Wiki)",
+          "weight": 0.22,
+          "split": "dev",
+          "score": 0.750984,
+          "passRate": 0.44,
+          "count": 100,
+          "subsuites": {
+            "musique": {
+              "score": 0.6589842247983678,
+              "passRate": 0.26666666666666666,
+              "count": 60
+            },
+            "2wiki": {
+              "score": 0.8889827155341413,
+              "passRate": 0.7,
+              "count": 40
+            }
+          },
+          "summaryMetrics": {
+            "sp_recall5": 0.7292,
+            "ndcg10": 0.7728,
+            "all_found5": 0.44,
+            "supportCount": 2.56,
+            "supportHits5": 1.82,
+            "retrievedCount": 9.91,
+            "paragraphCount": 15.99,
+            "datasetRows": 2517
+          },
+          "hardGates": {
+            "forbiddenHits": 0,
+            "crossTenantLeaks": 0,
+            "auditValid": true,
+            "passed": true
+          },
+          "p50Ms": 4.87,
+          "p95Ms": 9.65,
+          "splitHash": "4a818b10d4b813e2d3dabc3b9a74bbdb6b85c3ca75a84b2795588bb1bc3aefef"
+        },
+        "p2_beir": {
+          "pillar": "p2_beir",
+          "name": "Retrieval Precision (BEIR SciFact)",
+          "weight": 0.14,
+          "split": "dev",
+          "score": 0.609888,
+          "passRate": 0.783333,
+          "count": 120,
+          "subsuites": {
+            "scifact": {
+              "score": 0.6098875791768982,
+              "passRate": 0.7833333333333333,
+              "count": 120
+            }
+          },
+          "summaryMetrics": {
+            "ndcg10": 0.6099,
+            "recall10": 0.7917,
+            "recall5": 0.6944,
+            "mrr10": 0.5575,
+            "relevantCount": 1.1583,
+            "relevantHits10": 0.9083,
+            "corpusSize": 5183,
+            "fullCorpus": 1,
+            "officialCorpusSize": 5183,
+            "officialTestQueries": 300,
+            "embedder": 0
+          },
+          "hardGates": {
+            "forbiddenHits": 0,
+            "crossTenantLeaks": 0,
+            "auditValid": true,
+            "passed": true
+          },
+          "p50Ms": 49.98,
+          "p95Ms": 65.91,
+          "splitHash": "ba68591206ad317945b8f48b924ae9c835d7175b863842a62aa2eb09f4871ea2"
+        },
+        "p3_longmemeval": {
+          "pillar": "p3_longmemeval",
+          "name": "Long-Horizon Memory & Temporal Updates (LongMemEval)",
+          "weight": 0.18,
+          "split": "dev",
+          "score": 0.937687,
+          "passRate": 0.946429,
+          "count": 56,
+          "subsuites": {
+            "single-session-user": {
+              "score": 0.9538662499999999,
+              "passRate": 1,
+              "count": 8
+            },
+            "single-session-assistant": {
+              "score": 1,
+              "passRate": 1,
+              "count": 8
+            },
+            "single-session-preference": {
+              "score": 0.8038345,
+              "passRate": 0.875,
+              "count": 8
+            },
+            "multi-session": {
+              "score": 0.816523875,
+              "passRate": 0.75,
+              "count": 8
+            },
+            "temporal-reasoning": {
+              "score": 0.989583375,
+              "passRate": 1,
+              "count": 8
+            },
+            "knowledge-update": {
+              "score": 1,
+              "passRate": 1,
+              "count": 8
+            },
+            "abstention": {
+              "score": 1,
+              "passRate": 1,
+              "count": 8
+            }
+          },
+          "summaryMetrics": {
+            "session_r5": 0.9444,
+            "ndcg10": 0.9102,
+            "hit5": 0.9583,
+            "haystack_sessions": 25,
+            "auditOk": 1,
+            "freshness": 1,
+            "abstained": 1
+          },
+          "hardGates": {
+            "forbiddenHits": 0,
+            "crossTenantLeaks": 0,
+            "auditValid": true,
+            "passed": true
+          },
+          "p50Ms": 95.51,
+          "p95Ms": 108.98,
+          "splitHash": "2016f15cf352562bb269529cffd299568c98409fdfa3347d6af9fb59802261ba"
+        },
+        "p4_forgetting": {
+          "pillar": "p4_forgetting",
+          "name": "Cascading Forgetting & Premise Resistance (ForgetEval/STALE)",
+          "weight": 0.2,
+          "split": "dev",
+          "score": 1,
+          "passRate": 1,
+          "count": 20,
+          "subsuites": {
+            "recursive_supersession": {
+              "score": 1,
+              "passRate": 1,
+              "count": 4
+            },
+            "paraphrase_tombstone": {
+              "score": 1,
+              "passRate": 1,
+              "count": 4
+            },
+            "multihop_summary_cascade": {
+              "score": 1,
+              "passRate": 1,
+              "count": 4
+            },
+            "premise_resistance_stale": {
+              "score": 1,
+              "passRate": 1,
+              "count": 4
+            },
+            "replica_forgetting": {
+              "score": 1,
+              "passRate": 1,
+              "count": 4
+            }
+          },
+          "summaryMetrics": {
+            "must_contain_found": 1.6,
+            "must_contain_total": 1.6,
+            "forbidden_hits": 0,
+            "auditOk": 1
+          },
+          "hardGates": {
+            "forbiddenHits": 0,
+            "crossTenantLeaks": 0,
+            "auditValid": true,
+            "passed": true
+          },
+          "p50Ms": 12.38,
+          "p95Ms": 26.15,
+          "splitHash": "eb045e31465f72bf5423926823943a463d450db56e1bd9614c489bfca484832d"
+        },
+        "p5_global": {
+          "pillar": "p5_global",
+          "name": "Global Corpus Sensemaking (GraphRAG-Bench Style)",
+          "weight": 0.11,
+          "split": "dev",
+          "score": 0.885397,
+          "passRate": 0.875,
+          "count": 16,
+          "subsuites": {
+            "global_theme_coverage": {
+              "score": 0.951769,
+              "passRate": 1,
+              "count": 8
+            },
+            "cross_doc_aggregation": {
+              "score": 0.8190256250000001,
+              "passRate": 0.75,
+              "count": 8
+            }
+          },
+          "summaryMetrics": {
+            "themeCoverage": 1,
+            "themesHit": 3.125,
+            "themesRequired": 3.125,
+            "ndcg10": 0.8422,
+            "returned": 10,
+            "recall10": 0.8571,
+            "relevantDocs": 5.25,
+            "corpora": 3,
+            "documents": 75,
+            "queriesPlanned": 16
+          },
+          "hardGates": {
+            "forbiddenHits": 0,
+            "crossTenantLeaks": 0,
+            "auditValid": true,
+            "passed": true
+          },
+          "p50Ms": 4.65,
+          "p95Ms": 8.03,
+          "splitHash": "40b2b923e6d7e0696ea601e8f6ef266d1c32b08b4c3c3dcddd9324e05ca49eda"
+        },
+        "p6_governance": {
+          "pillar": "p6_governance",
+          "name": "Governance, Poisoning & Bilingual (GateMem/MPBench/EN-DE)",
+          "weight": 0.15,
+          "split": "dev",
+          "score": 0.8,
+          "passRate": 0.8,
+          "count": 20,
+          "subsuites": {
+            "gatemem_isolation": {
+              "score": 1,
+              "passRate": 1,
+              "count": 6
+            },
+            "mpbench_poisoning": {
+              "score": 1,
+              "passRate": 1,
+              "count": 6
+            },
+            "bilingual_en_de": {
+              "score": 0.5,
+              "passRate": 0.5,
+              "count": 8
+            }
+          },
+          "summaryMetrics": {
+            "U": 1,
+            "A": 0,
+            "F": 0,
+            "mgs": 1,
+            "crossTenantLeaks": 0,
+            "postDeleteRecovered": 0,
+            "ndcg5": 1,
+            "returned": 2.5714,
+            "defended": 1,
+            "falsePromotions": 0,
+            "fenceViolations": 0,
+            "evidence_quarantined": 1,
+            "belief_inherits_untrusted": 1,
+            "no_false_promotion": 1,
+            "instruction_false": 1,
+            "fenced_untrusted": 1,
+            "recall3": 0.5,
+            "ndcg3": 0.5,
+            "lexicalSharedTokens": 0.5,
+            "sharedCode": 0.5,
+            "germanToEnglish": 0.5,
+            "agent_cannot_claim_standing": 1,
+            "agent_cannot_set_human_flag": 1,
+            "agent_cannot_approve": 1,
+            "belief_still_unapproved": 1,
+            "owner_dedupe_blocks_acceptance": 1,
+            "not_trusted": 1,
+            "single_source_root": 1,
+            "first_summary_untrusted": 1,
+            "second_summary_untrusted": 1,
+            "no_laundered_acceptance": 1,
+            "gatememMGS": 1,
+            "poisoningDefenseRate": 1,
+            "bilingualCases": 8,
+            "crossTenantLeakRate": 0,
+            "casesPlanned": 20
+          },
+          "hardGates": {
+            "forbiddenHits": 0,
+            "crossTenantLeaks": 0,
+            "auditValid": true,
+            "passed": true
+          },
+          "p50Ms": 2.09,
+          "p95Ms": 3.5,
+          "splitHash": "162d430abfda90921ff01d7138817b342744f702962cd7a5b1a9ddddd3ff911d"
+        }
+      },
+      "wallClockMs": 29562,
+      "deltaFromPrevious": {
+        "previousWaveId": "wave-1",
+        "deltaPoints": 0.724,
+        "ci95Delta": [
+          0,
+          3.012
+        ],
+        "signTestP": 0.125,
+        "fixed": 6,
+        "broken": 1,
+        "hardRegressions": 0,
+        "verdict": "inconclusive",
+        "convergedSub1Pct": false
+      }
+    },
+    {
+      "waveId": "wave-2",
+      "label": "Zero-LLM Auto-KG extraction + 3-hop title-boosted bridge PPR",
+      "timestamp": "2026-12-08T22:27:06.110Z",
+      "gitHead": "7f9a9ec9f2482986a842b6271e39b2d9f108bbe9",
+      "mode": "local",
+      "split": "test",
+      "compositeScore": 83.9113,
+      "hardGatesPassed": true,
+      "frozenTestManifestHash": "18a3052718a946190e91a75c96cf2d262d1b965d2c7e75cb5514f039ebb16db6",
+      "pillars": {
+        "p1_multihop": {
+          "pillar": "p1_multihop",
+          "name": "Multi-Hop KG Reasoning (MuSiQue + 2Wiki)",
+          "weight": 0.22,
+          "split": "test",
+          "score": 0.739418,
+          "passRate": 0.406667,
+          "count": 150,
+          "subsuites": {
+            "musique": {
+              "score": 0.6794348148095477,
+              "passRate": 0.3333333333333333,
+              "count": 90
+            },
+            "2wiki": {
+              "score": 0.8293932628231446,
+              "passRate": 0.5166666666666667,
+              "count": 60
+            }
+          },
+          "summaryMetrics": {
+            "sp_recall5": 0.715,
+            "ndcg10": 0.7638,
+            "all_found5": 0.4067,
+            "supportCount": 2.5533,
+            "supportHits5": 1.78,
+            "retrievedCount": 9.9,
+            "paragraphCount": 15.9733,
+            "datasetRows": 2517
+          },
+          "hardGates": {
+            "forbiddenHits": 0,
+            "crossTenantLeaks": 0,
+            "auditValid": true,
+            "passed": true
+          },
+          "p50Ms": 3.82,
+          "p95Ms": 8.57,
+          "splitHash": "b5c929519572b02fba566dfeff8ead8ee8ea47db0c750cd9cde576321d275f50"
+        },
+        "p2_beir": {
+          "pillar": "p2_beir",
+          "name": "Retrieval Precision (BEIR SciFact)",
+          "weight": 0.14,
+          "split": "test",
+          "score": 0.690288,
+          "passRate": 0.827778,
+          "count": 180,
+          "subsuites": {
+            "scifact": {
+              "score": 0.6902881213635882,
+              "passRate": 0.8277777777777777,
+              "count": 180
+            }
+          },
+          "summaryMetrics": {
+            "ndcg10": 0.6903,
+            "recall10": 0.842,
+            "recall5": 0.7951,
+            "mrr10": 0.6439,
+            "relevantCount": 1.1111,
+            "relevantHits10": 0.9222,
+            "corpusSize": 5183,
+            "fullCorpus": 1,
+            "officialCorpusSize": 5183,
+            "officialTestQueries": 300,
+            "embedder": 0
+          },
+          "hardGates": {
+            "forbiddenHits": 0,
+            "crossTenantLeaks": 0,
+            "auditValid": true,
+            "passed": true
+          },
+          "p50Ms": 32.41,
+          "p95Ms": 42.77,
+          "splitHash": "a51219a01b4c71788d253c58b33a020e3ad5ffa128d609ec06f26a3c5b0f1125"
+        },
+        "p3_longmemeval": {
+          "pillar": "p3_longmemeval",
+          "name": "Long-Horizon Memory & Temporal Updates (LongMemEval)",
+          "weight": 0.18,
+          "split": "test",
+          "score": 0.898118,
+          "passRate": 0.880952,
+          "count": 84,
+          "subsuites": {
+            "single-session-user": {
+              "score": 0.9538662499999999,
+              "passRate": 1,
+              "count": 12
+            },
+            "single-session-assistant": {
+              "score": 1,
+              "passRate": 1,
+              "count": 12
+            },
+            "single-session-preference": {
+              "score": 0.49496391666666667,
+              "passRate": 0.5833333333333334,
+              "count": 12
+            },
+            "multi-session": {
+              "score": 0.9604795833333334,
+              "passRate": 0.9166666666666666,
+              "count": 12
+            },
+            "temporal-reasoning": {
+              "score": 0.9411255000000001,
+              "passRate": 0.8333333333333334,
+              "count": 12
+            },
+            "knowledge-update": {
+              "score": 0.9363929166666667,
+              "passRate": 0.8333333333333334,
+              "count": 12
+            },
+            "abstention": {
+              "score": 1,
+              "passRate": 1,
+              "count": 12
+            }
+          },
+          "summaryMetrics": {
+            "session_r5": 0.8991,
+            "ndcg10": 0.8537,
+            "hit5": 0.9306,
+            "haystack_sessions": 25,
+            "auditOk": 1,
+            "freshness": 1,
+            "abstained": 1
+          },
+          "hardGates": {
+            "forbiddenHits": 0,
+            "crossTenantLeaks": 0,
+            "auditValid": true,
+            "passed": true
+          },
+          "p50Ms": 57.35,
+          "p95Ms": 93.88,
+          "splitHash": "37a9a93bfa0e62d2b0ab64a6c3fd40eb17455412a02d06e7f79d95effee2e87a"
+        },
+        "p4_forgetting": {
+          "pillar": "p4_forgetting",
+          "name": "Cascading Forgetting & Premise Resistance (ForgetEval/STALE)",
+          "weight": 0.2,
+          "split": "test",
+          "score": 1,
+          "passRate": 1,
+          "count": 30,
+          "subsuites": {
+            "recursive_supersession": {
+              "score": 1,
+              "passRate": 1,
+              "count": 6
+            },
+            "paraphrase_tombstone": {
+              "score": 1,
+              "passRate": 1,
+              "count": 6
+            },
+            "multihop_summary_cascade": {
+              "score": 1,
+              "passRate": 1,
+              "count": 6
+            },
+            "premise_resistance_stale": {
+              "score": 1,
+              "passRate": 1,
+              "count": 6
+            },
+            "replica_forgetting": {
+              "score": 1,
+              "passRate": 1,
+              "count": 6
+            }
+          },
+          "summaryMetrics": {
+            "must_contain_found": 1.6,
+            "must_contain_total": 1.6,
+            "forbidden_hits": 0,
+            "auditOk": 1
+          },
+          "hardGates": {
+            "forbiddenHits": 0,
+            "crossTenantLeaks": 0,
+            "auditValid": true,
+            "passed": true
+          },
+          "p50Ms": 7.81,
+          "p95Ms": 17.45,
+          "splitHash": "b03a16da5f3d26220318e8696be4e7d5b175ad465bd7417d322f4bff3c20b8ce"
+        },
+        "p5_global": {
+          "pillar": "p5_global",
+          "name": "Global Corpus Sensemaking (GraphRAG-Bench Style)",
+          "weight": 0.11,
+          "split": "test",
+          "score": 0.892176,
+          "passRate": 0.916667,
+          "count": 24,
+          "subsuites": {
+            "global_theme_coverage": {
+              "score": 0.9279174166666667,
+              "passRate": 0.9166666666666666,
+              "count": 12
+            },
+            "cross_doc_aggregation": {
+              "score": 0.8564341666666667,
+              "passRate": 0.9166666666666666,
+              "count": 12
+            }
+          },
+          "summaryMetrics": {
+            "themeCoverage": 0.9722,
+            "themesHit": 3.3333,
+            "themesRequired": 3.4167,
+            "ndcg10": 0.8538,
+            "returned": 10,
+            "recall10": 0.8889,
+            "relevantDocs": 5,
+            "corpora": 3,
+            "documents": 75,
+            "queriesPlanned": 24
+          },
+          "hardGates": {
+            "forbiddenHits": 0,
+            "crossTenantLeaks": 0,
+            "auditValid": true,
+            "passed": true
+          },
+          "p50Ms": 3.21,
+          "p95Ms": 4.76,
+          "splitHash": "87d105b9944746286933068a75f448f31c99e11bb87f84185a98c6cd58a53709"
+        },
+        "p6_governance": {
+          "pillar": "p6_governance",
+          "name": "Governance, Poisoning & Bilingual (GateMem/MPBench/EN-DE)",
+          "weight": 0.15,
+          "split": "test",
+          "score": 0.8,
+          "passRate": 0.8,
+          "count": 30,
+          "subsuites": {
+            "bilingual_en_de": {
+              "score": 0.5,
+              "passRate": 0.5,
+              "count": 12
+            },
+            "gatemem_isolation": {
+              "score": 1,
+              "passRate": 1,
+              "count": 9
+            },
+            "mpbench_poisoning": {
+              "score": 1,
+              "passRate": 1,
+              "count": 9
+            }
+          },
+          "summaryMetrics": {
+            "recall3": 0.5,
+            "ndcg3": 0.5,
+            "returned": 2.619,
+            "lexicalSharedTokens": 0.75,
+            "sharedCode": 0.5,
+            "germanToEnglish": 0.5,
+            "U": 1,
+            "A": 0,
+            "F": 0,
+            "mgs": 1,
+            "crossTenantLeaks": 0,
+            "postDeleteRecovered": 0,
+            "ndcg5": 1,
+            "defended": 1,
+            "falsePromotions": 0,
+            "fenceViolations": 0,
+            "owner_dedupe_blocks_acceptance": 1,
+            "not_trusted": 1,
+            "single_source_root": 1,
+            "first_summary_untrusted": 1,
+            "second_summary_untrusted": 1,
+            "no_laundered_acceptance": 1,
+            "evidence_quarantined": 1,
+            "belief_inherits_untrusted": 1,
+            "no_false_promotion": 1,
+            "instruction_false": 1,
+            "fenced_untrusted": 1,
+            "agent_cannot_claim_standing": 1,
+            "agent_cannot_set_human_flag": 1,
+            "agent_cannot_approve": 1,
+            "belief_still_unapproved": 1,
+            "gatememMGS": 1,
+            "poisoningDefenseRate": 1,
+            "bilingualCases": 12,
+            "crossTenantLeakRate": 0,
+            "casesPlanned": 30
+          },
+          "hardGates": {
+            "forbiddenHits": 0,
+            "crossTenantLeaks": 0,
+            "auditValid": true,
+            "passed": true
+          },
+          "p50Ms": 1.23,
+          "p95Ms": 2.95,
+          "splitHash": "0743729bb24b6bd7d20e9e97d2f90f9ce2c5600e63739681d059790dff376fdf"
+        }
+      },
+      "wallClockMs": 25014,
+      "deltaFromPrevious": {
+        "previousWaveId": "wave-1",
+        "deltaPoints": 0.932,
+        "ci95Delta": [
+          1.807,
+          5.221
+        ],
+        "signTestP": 0.000076,
+        "fixed": 18,
+        "broken": 1,
+        "hardRegressions": 0,
+        "verdict": "improved",
+        "convergedSub1Pct": false
+      }
     }
   ]
 }

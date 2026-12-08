@@ -93,6 +93,28 @@ textarea.input { resize: vertical; line-height: 1.5; }
   text-transform: uppercase; color: var(--muted); white-space: nowrap;
 }
 .status__dot { width: 7px; height: 7px; background: var(--muted); flex: none; }
+.tier-badge {
+  display: inline-flex; align-items: center; gap: 8px; height: 38px;
+  padding: 0 12px; border: 1px solid var(--line-strong);
+  font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.12em;
+  text-transform: uppercase; color: var(--muted); white-space: nowrap;
+}
+.tier-badge__dot { width: 7px; height: 7px; background: var(--muted); flex: none; }
+.tier-badge[data-tier="local"] { color: var(--ok); border-color: rgba(34,197,94,0.45); }
+.tier-badge[data-tier="local"] .tier-badge__dot { background: var(--ok); }
+.tier-badge[data-tier="hybrid"] { color: var(--sky); border-color: rgba(56,189,248,0.45); }
+.tier-badge[data-tier="hybrid"] .tier-badge__dot { background: var(--sky); }
+.tier-badge[data-tier="stack"] { color: var(--accent); border-color: rgba(249,115,22,0.5); }
+.tier-badge[data-tier="stack"] .tier-badge__dot { background: var(--accent); }
+.toggle {
+  display: inline-flex; align-items: center; gap: 9px; height: 38px;
+  border: 1px dashed var(--line-strong); padding: 0 12px; cursor: pointer;
+  font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.1em;
+  text-transform: uppercase; color: var(--muted);
+}
+.toggle:hover { border-color: var(--accent); color: var(--ink-dim); }
+.toggle input { accent-color: var(--accent); width: 14px; height: 14px; margin: 0; }
+.toggle:has(input:checked) { border-style: solid; border-color: var(--accent); color: var(--accent); }
 .status[data-state="online"] { color: var(--ok); border-color: rgba(34,197,94,0.45); }
 .status[data-state="online"] .status__dot { background: var(--ok); }
 .status[data-state="offline"] { color: var(--danger); border-color: rgba(239,68,68,0.5); }
@@ -173,6 +195,22 @@ textarea.input { resize: vertical; line-height: 1.5; }
 .inspector { display: flex; flex-direction: column; background: var(--panel); min-height: 0; max-height: min(66vh, 760px); }
 .inspector__head { padding: 14px 16px; border-bottom: 1px solid var(--line); background: #0d0d0f; display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; }
 .inspector__body { padding: 16px; overflow: auto; display: flex; flex-direction: column; gap: 16px; }
+.cluster-panel { border-bottom: 1px solid var(--line); background: #0c0c0e; padding: 12px 16px; max-height: 42%; overflow: auto; }
+.cluster-panel__head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.cluster-panel__head .section-label { margin: 0; }
+.cluster-list { display: flex; flex-direction: column; gap: 1px; background: var(--line); border: 1px solid var(--line); }
+.cluster-row { display: flex; align-items: center; gap: 10px; background: var(--panel); padding: 9px 11px; min-width: 0; }
+.cluster-swatch { width: 9px; height: 24px; flex: none; background: var(--muted); }
+.cluster-row__body { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.cluster-row__title { font-family: var(--mono); font-size: 0.68rem; color: var(--ink); letter-spacing: 0.03em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cluster-row__meta { font-family: var(--mono); font-size: 0.56rem; color: var(--muted); letter-spacing: 0.08em; text-transform: uppercase; }
+.cluster-row .btn { padding: 4px 7px; font-size: 0.56rem; }
+.sync-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; align-items: start; }
+.sync-col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.sync-col .toolbar { gap: 10px; }
+.sync-result:empty { display: none; }
+.sync-result { border-top: 1px solid var(--line); padding-top: 10px; }
+.sync-counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); margin-bottom: 10px; }
 .inspector__empty { margin: auto; padding: 32px 20px; text-align: center; color: var(--muted); font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.12em; line-height: 1.9; }
 .badge {
   display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line-strong);

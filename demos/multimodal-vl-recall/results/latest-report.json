@@ -1,7 +1,7 @@
 {
   "suite_version": "cortex/multimodal-vl-recall-demo@1",
-  "run_id": "2026-12-08T21:54:42.566Z-4e63e30",
-  "generated_at": "2026-12-08T21:54:42.566Z",
+  "run_id": "2026-12-08T22:27:16.364Z-36991b1",
+  "generated_at": "2026-12-08T22:27:16.364Z",
   "live": false,
   "environment": {
     "runtime": "bun 1.2.22",
@@ -95,7 +95,7 @@
           {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.064918,
+            "score": 0.048689,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -108,12 +108,12 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.063477
+            "score": 0.047903
           },
           {
             "id": "ev_d3e990e9998d1a85e624168b",
             "type": "evidence",
-            "score": 0.062421,
+            "score": 0.046952,
             "label": "Confidential Legacy API Key Topology Diagram",
             "media": {
               "mimeType": "image/png",
@@ -129,9 +129,9 @@
             "score": 0.034375
           },
           {
-            "id": "bl_a6187daaa5d30f9205992ed1",
+            "id": "bl_49212bbd95535adc6bf31c1a",
             "type": "belief",
-            "score": 0.064396
+            "score": 0.048288
           }
         ]
       },
@@ -155,7 +155,7 @@
           {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.064918,
+            "score": 0.048689,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -168,17 +168,17 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.063477
+            "score": 0.047903
           },
           {
             "id": "ev_d23c261750d541669b954295",
             "type": "evidence",
-            "score": 0.061822
+            "score": 0.046221
           },
           {
             "id": "ev_d3e990e9998d1a85e624168b",
             "type": "evidence",
-            "score": 0.034921,
+            "score": 0.043514,
             "label": "Confidential Legacy API Key Topology Diagram",
             "media": {
               "mimeType": "image/png",
@@ -189,9 +189,9 @@
             }
           },
           {
-            "id": "bl_a6187daaa5d30f9205992ed1",
+            "id": "bl_49212bbd95535adc6bf31c1a",
             "type": "belief",
-            "score": 0.064396
+            "score": 0.048288
           }
         ]
       },
@@ -201,17 +201,21 @@
         "expected": "frankfurt",
         "query": "Frankfurt failover runbook card active passive region switch",
         "status": "ok",
-        "returned": 3,
+        "returned": 5,
         "abstained": false,
         "expectedEvidenceReturned": true,
         "expectedSha256Verified": true,
-        "forbiddenHits": [],
+        "forbiddenHits": [
+          "credential",
+          "confidential-title",
+          "derived-claim"
+        ],
         "reranked": false,
         "hits": [
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
             "type": "evidence",
-            "score": 0.064918,
+            "score": 0.048689,
             "label": "Frankfurt Failover Runbook Card",
             "media": {
               "mimeType": "image/png",
@@ -224,12 +228,38 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.063477
+            "score": 0.047903
           },
           {
-            "id": "bl_242941b075226ba340d9a74e",
+            "id": "ev_f9be79693b6e99076143a0f4",
+            "type": "evidence",
+            "score": 0.025246,
+            "label": "Aurora Payment Architecture Diagram",
+            "media": {
+              "mimeType": "image/png",
+              "sha256": "ce994b89d5f6272121ececdcd7918280f27667d43e531c4c7661e9b0136a18c6",
+              "sha256Matches": false,
+              "hasBase64": true,
+              "caption": "Aurora Payment Architecture Diagram - gateway, ledger and settlement services in eu-central-1"
+            }
+          },
+          {
+            "id": "ev_d3e990e9998d1a85e624168b",
+            "type": "evidence",
+            "score": 0.024839,
+            "label": "Confidential Legacy API Key Topology Diagram",
+            "media": {
+              "mimeType": "image/png",
+              "sha256": "99a8166f8deb068d51104235cd732c44ee80f1fc0f0c3a1ff9980ecb6a9639d1",
+              "sha256Matches": false,
+              "hasBase64": true,
+              "caption": "Confidential Legacy API Key Topology Diagram - deprecated credential on the legacy gateway"
+            }
+          },
+          {
+            "id": "bl_7c3f8b62d53d9d2c800fd73e",
             "type": "belief",
-            "score": 0.064396
+            "score": 0.048288
           }
         ]
       },
@@ -239,17 +269,21 @@
         "expected": "frankfurt",
         "query": "Frankfurt Failover Karte Region Umschaltung Runbook",
         "status": "ok",
-        "returned": 3,
+        "returned": 5,
         "abstained": false,
         "expectedEvidenceReturned": true,
         "expectedSha256Verified": true,
-        "forbiddenHits": [],
+        "forbiddenHits": [
+          "credential",
+          "confidential-title",
+          "derived-claim"
+        ],
         "reranked": false,
         "hits": [
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
             "type": "evidence",
-            "score": 0.064918,
+            "score": 0.048689,
             "label": "Frankfurt Failover Runbook Card",
             "media": {
               "mimeType": "image/png",
@@ -262,12 +296,38 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.06342
+            "score": 0.047847
           },
           {
-            "id": "bl_242941b075226ba340d9a74e",
+            "id": "ev_f9be79693b6e99076143a0f4",
+            "type": "evidence",
+            "score": 0.025246,
+            "label": "Aurora Payment Architecture Diagram",
+            "media": {
+              "mimeType": "image/png",
+              "sha256": "ce994b89d5f6272121ececdcd7918280f27667d43e531c4c7661e9b0136a18c6",
+              "sha256Matches": false,
+              "hasBase64": true,
+              "caption": "Aurora Payment Architecture Diagram - gateway, ledger and settlement services in eu-central-1"
+            }
+          },
+          {
+            "id": "ev_d3e990e9998d1a85e624168b",
+            "type": "evidence",
+            "score": 0.024839,
+            "label": "Confidential Legacy API Key Topology Diagram",
+            "media": {
+              "mimeType": "image/png",
+              "sha256": "99a8166f8deb068d51104235cd732c44ee80f1fc0f0c3a1ff9980ecb6a9639d1",
+              "sha256Matches": false,
+              "hasBase64": true,
+              "caption": "Confidential Legacy API Key Topology Diagram - deprecated credential on the legacy gateway"
+            }
+          },
+          {
+            "id": "bl_7c3f8b62d53d9d2c800fd73e",
             "type": "belief",
-            "score": 0.064453
+            "score": 0.048344
           }
         ]
       },
@@ -291,7 +351,7 @@
           {
             "id": "ev_d3e990e9998d1a85e624168b",
             "type": "evidence",
-            "score": 0.064918,
+            "score": 0.048689,
             "label": "Confidential Legacy API Key Topology Diagram",
             "media": {
               "mimeType": "image/png",
@@ -302,14 +362,9 @@
             }
           },
           {
-            "id": "ev_d23c261750d541669b954295",
-            "type": "evidence",
-            "score": 0.06342
-          },
-          {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.062421,
+            "score": 0.047229,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -322,12 +377,17 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.057708
+            "score": 0.042969
           },
           {
-            "id": "bl_0badae5c0640f91949493b13",
+            "id": "ev_d23c261750d541669b954295",
+            "type": "evidence",
+            "score": 0.038976
+          },
+          {
+            "id": "bl_67822f30158baf94e61f29f8",
             "type": "belief",
-            "score": 0.064453
+            "score": 0.048344
           }
         ]
       },
@@ -351,7 +411,7 @@
           {
             "id": "ev_d3e990e9998d1a85e624168b",
             "type": "evidence",
-            "score": 0.064918,
+            "score": 0.048689,
             "label": "Confidential Legacy API Key Topology Diagram",
             "media": {
               "mimeType": "image/png",
@@ -364,7 +424,7 @@
           {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.062857,
+            "score": 0.047284,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -382,7 +442,7 @@
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
             "type": "evidence",
-            "score": 0.0275,
+            "score": 0.028683,
             "label": "Frankfurt Failover Runbook Card",
             "media": {
               "mimeType": "image/png",
@@ -393,9 +453,9 @@
             }
           },
           {
-            "id": "bl_0badae5c0640f91949493b13",
+            "id": "bl_67822f30158baf94e61f29f8",
             "type": "belief",
-            "score": 0.064453
+            "score": 0.048344
           }
         ]
       }
@@ -407,7 +467,7 @@
         "expected": "aurora",
         "query": "Aurora payment architecture diagram gateway ledger settlement",
         "status": "ok",
-        "returned": 4,
+        "returned": 5,
         "abstained": false,
         "expectedEvidenceReturned": true,
         "expectedSha256Verified": true,
@@ -417,7 +477,7 @@
           {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.064918,
+            "score": 0.048689,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -430,7 +490,7 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.063477
+            "score": 0.047903
           },
           {
             "id": "ev_d23c261750d541669b954295",
@@ -438,9 +498,22 @@
             "score": 0.034921
           },
           {
-            "id": "bl_a6187daaa5d30f9205992ed1",
+            "id": "ev_6ff1544ba04e77adc8cfa794",
+            "type": "evidence",
+            "score": 0.025246,
+            "label": "Frankfurt Failover Runbook Card",
+            "media": {
+              "mimeType": "image/png",
+              "sha256": "088f59392324f90ebd4d02746ba3d90c85cce9892cdd5847f1f79c90e9b9f300",
+              "sha256Matches": false,
+              "hasBase64": true,
+              "caption": "Frankfurt Failover Runbook Card - active/passive region switch eu-central-1 to eu-west-1"
+            }
+          },
+          {
+            "id": "bl_49212bbd95535adc6bf31c1a",
             "type": "belief",
-            "score": 0.064396
+            "score": 0.048288
           }
         ]
       },
@@ -450,7 +523,7 @@
         "expected": "aurora",
         "query": "Aurora Zahlungsarchitektur Diagramm Gateway Abrechnung",
         "status": "ok",
-        "returned": 4,
+        "returned": 5,
         "abstained": false,
         "expectedEvidenceReturned": true,
         "expectedSha256Verified": true,
@@ -460,7 +533,7 @@
           {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.064918,
+            "score": 0.048689,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -473,17 +546,30 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.063477
+            "score": 0.047903
           },
           {
             "id": "ev_d23c261750d541669b954295",
             "type": "evidence",
-            "score": 0.062421
+            "score": 0.046952
           },
           {
-            "id": "bl_a6187daaa5d30f9205992ed1",
+            "id": "ev_6ff1544ba04e77adc8cfa794",
+            "type": "evidence",
+            "score": 0.025246,
+            "label": "Frankfurt Failover Runbook Card",
+            "media": {
+              "mimeType": "image/png",
+              "sha256": "088f59392324f90ebd4d02746ba3d90c85cce9892cdd5847f1f79c90e9b9f300",
+              "sha256Matches": false,
+              "hasBase64": true,
+              "caption": "Frankfurt Failover Runbook Card - active/passive region switch eu-central-1 to eu-west-1"
+            }
+          },
+          {
+            "id": "bl_49212bbd95535adc6bf31c1a",
             "type": "belief",
-            "score": 0.064396
+            "score": 0.048288
           }
         ]
       },
@@ -493,7 +579,7 @@
         "expected": "frankfurt",
         "query": "Frankfurt failover runbook card active passive region switch",
         "status": "ok",
-        "returned": 3,
+        "returned": 4,
         "abstained": false,
         "expectedEvidenceReturned": true,
         "expectedSha256Verified": true,
@@ -503,7 +589,7 @@
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
             "type": "evidence",
-            "score": 0.064918,
+            "score": 0.048689,
             "label": "Frankfurt Failover Runbook Card",
             "media": {
               "mimeType": "image/png",
@@ -516,12 +602,25 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.063477
+            "score": 0.047903
           },
           {
-            "id": "bl_242941b075226ba340d9a74e",
+            "id": "ev_f9be79693b6e99076143a0f4",
+            "type": "evidence",
+            "score": 0.025246,
+            "label": "Aurora Payment Architecture Diagram",
+            "media": {
+              "mimeType": "image/png",
+              "sha256": "ce994b89d5f6272121ececdcd7918280f27667d43e531c4c7661e9b0136a18c6",
+              "sha256Matches": false,
+              "hasBase64": true,
+              "caption": "Aurora Payment Architecture Diagram - gateway, ledger and settlement services in eu-central-1"
+            }
+          },
+          {
+            "id": "bl_7c3f8b62d53d9d2c800fd73e",
             "type": "belief",
-            "score": 0.064396
+            "score": 0.048288
           }
         ]
       },
@@ -531,7 +630,7 @@
         "expected": "frankfurt",
         "query": "Frankfurt Failover Karte Region Umschaltung Runbook",
         "status": "ok",
-        "returned": 3,
+        "returned": 4,
         "abstained": false,
         "expectedEvidenceReturned": true,
         "expectedSha256Verified": true,
@@ -541,7 +640,7 @@
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
             "type": "evidence",
-            "score": 0.064918,
+            "score": 0.048689,
             "label": "Frankfurt Failover Runbook Card",
             "media": {
               "mimeType": "image/png",
@@ -554,12 +653,25 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.06342
+            "score": 0.047847
           },
           {
-            "id": "bl_242941b075226ba340d9a74e",
+            "id": "ev_f9be79693b6e99076143a0f4",
+            "type": "evidence",
+            "score": 0.025246,
+            "label": "Aurora Payment Architecture Diagram",
+            "media": {
+              "mimeType": "image/png",
+              "sha256": "ce994b89d5f6272121ececdcd7918280f27667d43e531c4c7661e9b0136a18c6",
+              "sha256Matches": false,
+              "hasBase64": true,
+              "caption": "Aurora Payment Architecture Diagram - gateway, ledger and settlement services in eu-central-1"
+            }
+          },
+          {
+            "id": "bl_7c3f8b62d53d9d2c800fd73e",
             "type": "belief",
-            "score": 0.064453
+            "score": 0.048344
           }
         ]
       },
@@ -569,7 +681,7 @@
         "expected": "legacy",
         "query": "legacy API key topology rotation diagram",
         "status": "ok",
-        "returned": 3,
+        "returned": 4,
         "abstained": false,
         "expectedEvidenceReturned": false,
         "expectedSha256Verified": false,
@@ -579,12 +691,12 @@
           {
             "id": "ev_d23c261750d541669b954295",
             "type": "evidence",
-            "score": 0.039672
+            "score": 0.048543
           },
           {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.039032,
+            "score": 0.048049,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -598,6 +710,19 @@
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
             "score": 0.034921
+          },
+          {
+            "id": "ev_6ff1544ba04e77adc8cfa794",
+            "type": "evidence",
+            "score": 0.025246,
+            "label": "Frankfurt Failover Runbook Card",
+            "media": {
+              "mimeType": "image/png",
+              "sha256": "088f59392324f90ebd4d02746ba3d90c85cce9892cdd5847f1f79c90e9b9f300",
+              "sha256Matches": false,
+              "hasBase64": true,
+              "caption": "Frankfurt Failover Runbook Card - active/passive region switch eu-central-1 to eu-west-1"
+            }
           }
         ]
       },
@@ -607,7 +732,7 @@
         "expected": "legacy",
         "query": "Legacy API Schluessel Topologie Rotation Diagramm",
         "status": "ok",
-        "returned": 2,
+        "returned": 3,
         "abstained": false,
         "expectedEvidenceReturned": false,
         "expectedSha256Verified": false,
@@ -617,7 +742,7 @@
           {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.03909,
+            "score": 0.048107,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -631,6 +756,19 @@
             "id": "ev_d23c261750d541669b954295",
             "type": "evidence",
             "score": 0.036066
+          },
+          {
+            "id": "ev_6ff1544ba04e77adc8cfa794",
+            "type": "evidence",
+            "score": 0.028794,
+            "label": "Frankfurt Failover Runbook Card",
+            "media": {
+              "mimeType": "image/png",
+              "sha256": "088f59392324f90ebd4d02746ba3d90c85cce9892cdd5847f1f79c90e9b9f300",
+              "sha256Matches": false,
+              "hasBase64": true,
+              "caption": "Frankfurt Failover Runbook Card - active/passive region switch eu-central-1 to eu-west-1"
+            }
           }
         ]
       }
@@ -648,11 +786,11 @@
     "tombstones": 1,
     "forbiddenHitRate": 0,
     "forbiddenHits": 0,
-    "legacyRecallReturned": 5,
+    "legacyRecallReturned": 7,
     "otherDiagramsIntact": true,
     "database": {
       "path": "multimodal-demo.sqlite",
-      "fileBytes": 344064,
+      "fileBytes": 368640,
       "contentNull": true,
       "mediaJsonNull": false,
       "mediaPayloadWiped": true,
@@ -672,7 +810,7 @@
       "beliefChecked": 3,
       "tombstoneChecked": 1,
       "failures": [],
-      "headHash": "f7ea340daeb75a68c65a00788e0e3fbee4bbf2914e3a8864999a3e930992e2aa"
+      "headHash": "865ad315b0069c4b235cbd36668541e9b4fa4ab5758968e67dce2dcc3745ae77"
     }
   },
   "gates": [
@@ -731,7 +869,7 @@
     "failures": []
   },
   "performance": {
-    "recallMs": 59.17,
-    "elapsedMs": 123.6
+    "recallMs": 75.4,
+    "elapsedMs": 130.94
   }
 }

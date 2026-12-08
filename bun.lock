@@ -91,6 +91,17 @@
         "@mocaos/cortex-worker": "workspace:*",
       },
     },
+    "packages/adapters/openclaw": {
+      "name": "@mocaos/cortex-openclaw",
+      "version": "2.0.0-alpha.1",
+    },
+    "packages/adapters/opencode": {
+      "name": "@mocaos/cortex-opencode",
+      "version": "2.0.0-alpha.1",
+      "dependencies": {
+        "@mocaos/cortex-core": "workspace:*",
+      },
+    },
     "packages/adapters/pi": {
       "name": "@mocaos/cortex-pi",
       "version": "2.0.0-alpha.1",
@@ -362,6 +373,10 @@
     "@mocaos/cortex-live-benchmark": ["@mocaos/cortex-live-benchmark@workspace:evals/live-benchmark"],
 
     "@mocaos/cortex-mcp": ["@mocaos/cortex-mcp@workspace:packages/mcp"],
+
+    "@mocaos/cortex-openclaw": ["@mocaos/cortex-openclaw@workspace:packages/adapters/openclaw"],
+
+    "@mocaos/cortex-opencode": ["@mocaos/cortex-opencode@workspace:packages/adapters/opencode"],
 
     "@mocaos/cortex-pi": ["@mocaos/cortex-pi@workspace:packages/adapters/pi"],
 

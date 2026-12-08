@@ -14,7 +14,7 @@
  * compares the wave against the previous wave of the same mode + split via the
  * paired sign-test / bootstrap CLI (`python3 evals/cli.py compare --seed 42`).
  *
- * Stopping rule: stop when |delta S| < 1.0 percentage point, delta S >= 0,
+ * Stopping rule: stop when |delta S| < 0.3 percentage point, delta S >= 0,
  * and there are zero hard regressions.
  *
  * Usage:
@@ -90,7 +90,7 @@ export const PILLAR_ORDER: readonly PillarId[] = [
 ];
 
 /** Hard-gate fields that must be clean for a wave to count as passing. */
-export const CONVERGENCE_THRESHOLD_POINTS = 1.0;
+export const CONVERGENCE_THRESHOLD_POINTS = 0.3;
 
 // ---------------------------------------------------------------------------
 // CLI parsing
@@ -687,7 +687,7 @@ export function renderWaveReport(
   );
   lines.push("");
   lines.push(
-    "**Stopping rule:** converge when `|ΔS| < 1.0` percentage point, " +
+    "**Stopping rule:** converge when `|ΔS| < 0.3` percentage points, " +
       "`ΔS ≥ 0`, and there are zero hard regressions " +
       "(forbidden hits = 0, cross-tenant leaks = 0, audit chains valid).",
   );

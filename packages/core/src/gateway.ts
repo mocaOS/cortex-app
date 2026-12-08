@@ -6,6 +6,7 @@
 
 import type { DatabaseHandle, SqlValue } from "./sqlite.ts";
 import { canonicalize, normalizeValueKey, sha256Hex, signPayload } from "./crypto.ts";
+import type { AutoEntityMention } from "./auto-graph.ts";
 import { bytesToUint32 } from "./embedder.ts";
 import type { InMemoryVectorIndex } from "./vector-index.ts";
 import {
@@ -87,6 +88,13 @@ function ftsTableDDL(name: string, ifNotExists = false): string {
 );`;
 }
 
+/**
+ * Full schema. `auto_entity_links` holds the automatically extracted entity
+ * mentions (see `auto-graph.ts`); it is deliberately separate from the curated
+ * `entities` / `entity_links` graph so curation stats, v1 imports and deletion
+ * semantics stay untouched — the table is derived purely from evidence text and
+ * is rebuildable at any time.
+ */
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS scopes (
   id TEXT PRIMARY KEY,
@@ -230,6 +238,25 @@ CREATE TABLE IF NOT EXISTS entity_links (
 );
 CREATE INDEX IF NOT EXISTS idx_entity_links_subject ON entity_links(subject_type, subject_id);
 CREATE INDEX IF NOT EXISTS idx_entity_links_entity ON entity_links(entity_id);
+
+CREATE TABLE IF NOT EXISTS auto_entity_links (
+  scope_id TEXT NOT NULL,
+  normalized_name TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  weight REAL NOT NULL DEFAULT 1.0,
+  is_title INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (scope_id, normalized_name, owner_id)
+);
+CREATE INDEX IF NOT EXISTS idx_auto_ent_name ON auto_entity_links(scope_id, normalized_name);
+CREATE INDEX IF NOT EXISTS idx_auto_ent_owner ON auto_entity_links(scope_id, owner_id);
+
+CREATE TABLE IF NOT EXISTS auto_entity_stats (
+  scope_id TEXT NOT NULL,
+  normalized_name TEXT NOT NULL,
+  doc_freq INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (scope_id, normalized_name)
+);
 
 CREATE TABLE IF NOT EXISTS relations (
   id TEXT PRIMARY KEY,
@@ -964,11 +991,14 @@ export class WriteGateway {
       this.run("DELETE FROM evidence_fts WHERE scope_id = ?", [scopeId]);
       this.run("DELETE FROM belief_fts WHERE scope_id = ?", [scopeId]);
       this.run("DELETE FROM vectors WHERE scope_id = ?", [scopeId]);
+      this.deleteAutoEntityLinksForScope(scopeId);
       this.vectorIndex?.clear(scopeId);
     } else {
       this.run("DELETE FROM evidence_fts");
       this.run("DELETE FROM belief_fts");
       this.run("DELETE FROM vectors");
+      this.run("DELETE FROM auto_entity_links");
+      this.run("DELETE FROM auto_entity_stats");
       this.vectorIndex?.clear();
     }
   }
@@ -1024,6 +1054,80 @@ export class WriteGateway {
       "DELETE FROM entity_links WHERE scope_id = ? AND subject_type = ? AND subject_id = ?",
       [scopeId, subjectType, subjectId],
     );
+  }
+
+  /**
+   * Writes the auto-extracted entity mentions for one owner (an evidence id).
+   *
+   * Called from inside the caller's write transaction; the statement is cached
+   * by the database wrapper, so N mentions cost N prepared binds and no SQL
+   * parsing. `owner_id` is the only deletion key, which is what makes
+   * `forget()` exact for derived links.
+   */
+  insertAutoEntityLinks(
+    scopeId: string,
+    ownerId: string,
+    mentions: readonly AutoEntityMention[],
+  ): void {
+    if (mentions.length === 0) return;
+    const insertLink = this.db.prepare(
+      `INSERT INTO auto_entity_links
+       (scope_id, normalized_name, display_name, owner_id, weight, is_title)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scope_id, normalized_name, owner_id) DO UPDATE SET
+         display_name = excluded.display_name,
+         weight = excluded.weight,
+         is_title = excluded.is_title`,
+    );
+    // Document frequency is maintained incrementally so recall never runs a
+    // COUNT over a hub name's full posting list (which is what made a
+    // 5,183-document scope pay ~50 ms per query).
+    const bumpStat = this.db.prepare(
+      `INSERT INTO auto_entity_stats (scope_id, normalized_name, doc_freq)
+       VALUES (?, ?, 1)
+       ON CONFLICT(scope_id, normalized_name) DO UPDATE SET doc_freq = doc_freq + 1`,
+    );
+    const existing = this.db.prepare(
+      "SELECT 1 AS present FROM auto_entity_links WHERE scope_id = ? AND normalized_name = ? AND owner_id = ?",
+    );
+    for (const mention of mentions) {
+      if (mention.normalizedName.length < 2) continue;
+      const isNew = !existing.get(scopeId, mention.normalizedName, ownerId);
+      insertLink.run(
+        scopeId,
+        mention.normalizedName,
+        mention.displayName,
+        ownerId,
+        Number.isFinite(mention.weight) ? mention.weight : 1,
+        mention.isTitle ? 1 : 0,
+      );
+      if (isNew) bumpStat.run(scopeId, mention.normalizedName);
+    }
+  }
+
+  /** Removes every derived entity link owned by one evidence / belief id. */
+  deleteAutoEntityLinksForOwner(ownerId: string): void {
+    const names = this.all<{ scope_id: string; normalized_name: string }>(
+      "SELECT scope_id, normalized_name FROM auto_entity_links WHERE owner_id = ?",
+      [ownerId],
+    );
+    const decrement = this.db.prepare(
+      "UPDATE auto_entity_stats SET doc_freq = doc_freq - 1 WHERE scope_id = ? AND normalized_name = ?",
+    );
+    const drop = this.db.prepare(
+      "DELETE FROM auto_entity_stats WHERE scope_id = ? AND normalized_name = ? AND doc_freq <= 0",
+    );
+    for (const row of names) {
+      decrement.run(row.scope_id, row.normalized_name);
+      drop.run(row.scope_id, row.normalized_name);
+    }
+    this.run("DELETE FROM auto_entity_links WHERE owner_id = ?", [ownerId]);
+  }
+
+  /** Drops every derived entity link of a scope (used by index rebuilds). */
+  deleteAutoEntityLinksForScope(scopeId: string): void {
+    this.run("DELETE FROM auto_entity_links WHERE scope_id = ?", [scopeId]);
+    this.run("DELETE FROM auto_entity_stats WHERE scope_id = ?", [scopeId]);
   }
 
   insertRelation(relation: RelationEdge): void {

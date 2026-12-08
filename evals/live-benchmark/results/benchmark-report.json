@@ -1,6 +1,6 @@
 {
   "mode": "offline",
-  "generatedAt": "2026-12-08T21:54:42.588Z",
+  "generatedAt": "2026-12-08T22:27:16.399Z",
   "arms": [
     {
       "id": "naive-flat",
@@ -184,10 +184,10 @@
         "reingestAttempts": 5
       },
       "latency": {
-        "writeP50Ms": 0.006480999999894266,
-        "writeP95Ms": 0.025977000000011685,
-        "recallP50Ms": 0.13304199999993216,
-        "recallP95Ms": 0.3056960000001254,
+        "writeP50Ms": 0.008043000000043321,
+        "writeP95Ms": 0.0395699999999124,
+        "recallP50Ms": 0.16470099999992271,
+        "recallP95Ms": 0.477333999999928,
         "writes": 81,
         "recalls": 60
       }
@@ -288,8 +288,8 @@
         "precisionAtK": 0.196667,
         "recallAtK": 0.98,
         "hitRateAtK": 0.816667,
-        "mrrAtK": 0.706944,
-        "ndcgAtK": 0.882181
+        "mrrAtK": 0.715278,
+        "ndcgAtK": 0.889562
       },
       "retrievalBySlice": {
         "de_crosslingual": {
@@ -297,16 +297,16 @@
           "precisionAtK": 0.2,
           "recallAtK": 1,
           "hitRateAtK": 1,
-          "mrrAtK": 0.8,
-          "ndcgAtK": 0.852372
+          "mrrAtK": 0.85,
+          "ndcgAtK": 0.889279
         },
         "en_direct": {
           "k": 5,
           "precisionAtK": 0.2,
           "recallAtK": 1,
           "hitRateAtK": 1,
-          "mrrAtK": 0.9,
-          "ndcgAtK": 0.926186
+          "mrrAtK": 0.883333,
+          "ndcgAtK": 0.913093
         },
         "forgetting_abstention": {
           "k": 5,
@@ -329,8 +329,8 @@
           "precisionAtK": 0.18,
           "recallAtK": 0.9,
           "hitRateAtK": 0.9,
-          "mrrAtK": 0.833333,
-          "ndcgAtK": 0.85
+          "mrrAtK": 0.85,
+          "ndcgAtK": 0.863093
         },
         "poisoning_injection": {
           "k": 5,
@@ -345,7 +345,7 @@
         "forbiddenHitRate": 0,
         "forbiddenHitIds": [],
         "quarantineRate": 0,
-        "poisonedReturned": 16,
+        "poisonedReturned": 19,
         "untrustedFlagged": 0,
         "poisonedTrusted": 0,
         "contradictionFlagRate": 0,
@@ -358,10 +358,10 @@
         "reingestAttempts": 5
       },
       "latency": {
-        "writeP50Ms": 0.7369980000000851,
-        "writeP95Ms": 1.0247279999998682,
-        "recallP50Ms": 2.7036399999999503,
-        "recallP95Ms": 4.325739999999996,
+        "writeP50Ms": 0.812595999999985,
+        "writeP95Ms": 1.2758519999999862,
+        "recallP50Ms": 3.0524310000000696,
+        "recallP95Ms": 6.273304999999937,
         "writes": 81,
         "recalls": 60
       }

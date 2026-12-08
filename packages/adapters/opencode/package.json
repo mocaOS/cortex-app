@@ -1,0 +1,29 @@
+{
+  "name": "@mocaos/cortex-opencode",
+  "version": "2.0.0-alpha.1",
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Cortex v2 institutional memory for OpenCode V2 — mcp.servers config generation, evidence-first prompt recall, and durable signed pre-compaction checkpoints.",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "cortex",
+    "knowledge-graph",
+    "memory",
+    "mcp"
+  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "dependencies": {
+    "@mocaos/cortex-core": "workspace:*"
+  },
+  "scripts": {
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  }
+}

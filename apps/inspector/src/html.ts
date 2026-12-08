@@ -167,6 +167,10 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       <span class="field__label">Curator token</span>
       <input id="curator-token" class="input input--mono input--token" type="password" autocomplete="off" spellcheck="false" placeholder="human / curator key" aria-label="Curator token, separate from agent API keys" />
     </label>
+    <div class="tier-badge" id="model-tier" data-tier="unknown" role="status" aria-live="polite">
+      <span class="tier-badge__dot" aria-hidden="true"></span>
+      <span id="model-tier-label">MODELS · SYNCING</span>
+    </div>
     <div class="status" id="connection-status" data-state="idle" role="status">
       <span class="status__dot" aria-hidden="true"></span>
       <span id="connection-text">DISCONNECTED</span>
@@ -193,6 +197,10 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
         <label class="field">
           <span class="field__label">Focus entity / term</span>
           <input id="entity-search" class="input input--mono" placeholder="entity or search term" autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="toggle">
+          <input id="graph-communities" type="checkbox" />
+          <span class="toggle__label">Group by community / cluster</span>
         </label>
         <button class="btn" type="button" id="graph-reload">Reload graph</button>
       </div>
@@ -223,6 +231,13 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
         <div class="inspector__head">
           <h2 class="panel__title">Provenance inspector</h2>
           <span class="badge badge--type">WHY()</span>
+        </div>
+        <div class="cluster-panel" id="cluster-panel" hidden>
+          <div class="cluster-panel__head">
+            <h3 class="section-label">Clusters · community overview</h3>
+            <span class="badge badge--type" id="cluster-mode-badge">LOCAL COMPONENTS</span>
+          </div>
+          <div class="cluster-list" id="cluster-summary"></div>
         </div>
         <div class="inspector__body" id="provenance-body"></div>
       </aside>
@@ -301,6 +316,38 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
         <button class="btn btn--accent" type="button" id="verify-btn">Verify audit chain</button>
       </div>
     </div>
+    <section class="panel" id="sync-panel" aria-labelledby="sync-panel-title">
+      <div class="panel__head">
+        <h2 class="panel__title" id="sync-panel-title">Replica sync · signed bundles</h2>
+        <span class="badge badge--type">GET /v1/sync/export · POST /v1/sync/import</span>
+      </div>
+      <div class="panel__body sync-grid">
+        <div class="sync-col">
+          <h3 class="section-label">01 · Export preview</h3>
+          <p class="small muted">Signed <span class="mono">SyncBundle</span> for the active scope. Record and tombstone counts are shown, never endpoint URLs or keys.</p>
+          <div class="toolbar">
+            <label class="field">
+              <span class="field__label">Since seq</span>
+              <input id="sync-since" class="input input--mono" type="number" min="0" step="1" value="0" />
+            </label>
+            <button class="btn" type="button" id="sync-export">Preview export bundle</button>
+          </div>
+          <div id="sync-export-result" class="sync-result"></div>
+        </div>
+        <div class="sync-col">
+          <h3 class="section-label">02 · Import peer bundle</h3>
+          <p class="small muted">Paste a <span class="mono">SyncBundle</span> from a peer replica. Tombstones win: deletions propagate before new records are accepted.</p>
+          <label class="field">
+            <span class="field__label">Peer bundle JSON</span>
+            <textarea id="sync-bundle" class="input input--mono" rows="7" spellcheck="false" placeholder='{"scopeId":"scope:private","evidence":[],"beliefs":[],"tombstones":[]}'></textarea>
+          </label>
+          <div class="toolbar">
+            <button class="btn btn--accent" type="button" id="sync-import">Import &amp; merge bundle</button>
+          </div>
+          <div id="sync-import-result" class="sync-result"></div>
+        </div>
+      </div>
+    </section>
     <div id="audit-results"></div>
   </section>
 </main>

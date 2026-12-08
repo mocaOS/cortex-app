@@ -11,7 +11,7 @@ export const CLIENT_CORE = `
   'use strict';
 
   var cfg = readConfig();
-  var state = { scope: cfg.defaultScope || 'scope:private', view: 'graph', graph: null, recall: null, pending: null, selected: null, busy: false };
+  var state = { scope: cfg.defaultScope || 'scope:private', view: 'graph', graph: null, recall: null, pending: null, selected: null, busy: false, clusterMode: false, modelTier: null };
   var els = {};
   var tabs = [];
   var views = [];
@@ -89,6 +89,61 @@ export const CLIENT_CORE = `
     var label = $('connection-text');
     if (box) box.setAttribute('data-state', kind);
     if (label) label.textContent = text;
+  }
+
+  function sanitizeModelId(value) {
+    if (value === undefined || value === null) return '—';
+    var text = String(value).trim();
+    if (!text) return '—';
+    text = text.replace(/^[a-z][a-z0-9+.-]*:\\/\\//i, '');
+    text = text.replace(/[?#].*$/, '');
+    text = text.replace(/\\b(?:sk|pk|key|token)[-_][A-Za-z0-9_-]{8,}\\b/gi, 'redacted');
+    text = text.replace(/\\b[A-Za-z0-9_-]{32,}\\b/g, 'redacted');
+    var segments = text.split(/[\\/\\\\]/).filter(Boolean);
+    var tail = segments.length ? segments[segments.length - 1] : text;
+    var colon = tail.lastIndexOf(':');
+    var cleaned = (colon >= 0 ? tail.slice(colon + 1) : tail) || tail;
+    if (cleaned.charAt(0) === '@') cleaned = cleaned.slice(1);
+    if (!cleaned) return '—';
+    return cleaned.length <= 32 ? cleaned : cleaned.slice(0, 31) + '…';
+  }
+
+  function modelTierSummary(models) {
+    var source = models || {};
+    var slots = [
+      { key: 'embedder', label: 'EMBEDDER' },
+      { key: 'reranker', label: 'RERANKER' },
+      { key: 'decisionModel', label: 'DECISION' }
+    ].map(function (slot) {
+      var raw = source[slot.key];
+      var configured = typeof raw === 'string' && raw.trim().length > 0;
+      var id = configured ? sanitizeModelId(raw) : 'off';
+      var local = !configured || /^(cortex[-_:]|local[-_:]?|deterministic|hash[-_:])/i.test(String(raw || ''));
+      return { key: slot.key, label: slot.label, id: id, configured: configured, local: local };
+    });
+    var configured = slots.filter(function (slot) { return slot.configured; }).length;
+    var remote = slots.filter(function (slot) { return slot.configured && !slot.local; }).length;
+    var label = remote === 0 ? 'Tier 0 Local' : remote === 1 ? 'Tier 1 Hybrid' : remote === 2 ? 'Tier 2 Stack' : '4-Model Stack';
+    return {
+      tier: remote,
+      label: label,
+      local: remote === 0,
+      configured: configured,
+      remote: remote,
+      slots: slots,
+      detail: slots.map(function (slot) { return slot.label + ' ' + slot.id; }).join(' · ')
+    };
+  }
+
+  function renderModelTier(models) {
+    var summary = modelTierSummary(models);
+    state.modelTier = summary;
+    var box = $('model-tier');
+    var label = $('model-tier-label');
+    if (!box || !label) return;
+    box.setAttribute('data-tier', summary.local ? 'local' : summary.remote === 1 ? 'hybrid' : 'stack');
+    label.textContent = 'MODELS · ' + summary.label.toUpperCase();
+    box.title = summary.detail;
   }
 
   function notify(kind, message) {
@@ -336,6 +391,7 @@ export const CLIENT_CORE = `
   function pingHealth() {
     request('/health').then(function (data) {
       setStatus('online', 'CONNECTED · ' + (data.version || 'cortex') + ' · ' + (data.driver || 'sqlite'));
+      renderModelTier(data && data.models);
     }).catch(function (error) {
       setStatus('offline', error && error.status ? 'HTTP ' + error.status : 'OFFLINE');
     });

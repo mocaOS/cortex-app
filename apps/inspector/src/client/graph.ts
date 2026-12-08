@@ -127,6 +127,194 @@ export const CLIENT_GRAPH = `
     return { nodes: nodes, links: links, stats: (graphResult && graphResult.stats) || null };
   }
 
+  var CLUSTER_COLORS = ['#38bdf8', '#f97316', '#a78bfa', '#22c55e', '#fbbf24', '#f472b6', '#2dd4bf', '#facc15', '#818cf8', '#fb7185'];
+
+  function clusterColor(index) {
+    return CLUSTER_COLORS[index % CLUSTER_COLORS.length];
+  }
+
+  function communityLabel(value) {
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number') return String(value);
+    if (value && typeof value === 'object') {
+      var keys = ['label', 'name', 'title', 'id'];
+      for (var i = 0; i < keys.length; i += 1) {
+        var candidate = value[keys[i]];
+        if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+        if (typeof candidate === 'number') return String(candidate);
+      }
+    }
+    return '';
+  }
+
+  function communityMembers(entry) {
+    var out = [];
+    var buckets = ['members', 'nodeIds', 'nodes', 'entities'];
+    for (var b = 0; b < buckets.length; b += 1) {
+      var bucket = entry[buckets[b]];
+      if (!Array.isArray(bucket)) continue;
+      for (var i = 0; i < bucket.length; i += 1) {
+        var member = bucket[i];
+        var id = typeof member === 'string' ? member : (member && typeof member === 'object' && typeof member.id === 'string' ? member.id : '');
+        if (id && out.indexOf(id) === -1) out.push(id);
+      }
+    }
+    return out;
+  }
+
+  function computeClusters(nodes, links, communities) {
+    var known = {};
+    var parent = {};
+    var byNode = {};
+    var labels = {};
+    var i;
+
+    function find(id) {
+      var root = id;
+      while (parent[root] !== undefined && parent[root] !== root) root = parent[root];
+      while (id !== root) {
+        var next = parent[id];
+        parent[id] = root;
+        id = next;
+      }
+      return root;
+    }
+
+    function union(a, b) {
+      var ra = find(a);
+      var rb = find(b);
+      if (ra !== rb) parent[rb] = ra;
+    }
+
+    nodes.forEach(function (node) {
+      known[node.id] = true;
+      parent[node.id] = node.id;
+    });
+
+    if (Array.isArray(communities)) {
+      communities.forEach(function (entry, index) {
+        if (typeof entry === 'string') {
+          if (nodes[index]) { byNode[nodes[index].id] = entry; labels[entry] = entry; }
+          return;
+        }
+        if (!entry || typeof entry !== 'object') return;
+        var clusterId = communityLabel(entry.id) || ('community-' + (index + 1));
+        var label = communityLabel(entry.label) || communityLabel(entry.name);
+        communityMembers(entry).forEach(function (nodeId) {
+          if (!known[nodeId]) return;
+          byNode[nodeId] = clusterId;
+          if (label) labels[clusterId] = label;
+        });
+      });
+    } else if (communities && typeof communities === 'object') {
+      Object.keys(communities).forEach(function (nodeId) {
+        var resolved = communityLabel(communities[nodeId]);
+        if (known[nodeId] && resolved) { byNode[nodeId] = resolved; labels[resolved] = resolved; }
+      });
+    }
+
+    var useCommunities = Object.keys(byNode).length > 0;
+    (links || []).forEach(function (link) {
+      var source = link.source && typeof link.source === 'object' ? link.source.id : link.source;
+      var target = link.target && typeof link.target === 'object' ? link.target.id : link.target;
+      if (!known[source] || !known[target]) return;
+      if (useCommunities && (byNode[source] || byNode[target])) return;
+      union(source, target);
+    });
+
+    var groups = {};
+    nodes.forEach(function (node) {
+      var assigned = byNode[node.id];
+      var key = assigned ? 'community:' + assigned : 'component:' + find(node.id);
+      if (!groups[key]) groups[key] = { label: assigned ? (labels[assigned] || ('Community ' + assigned)) : '', nodeIds: [] };
+      groups[key].nodeIds.push(node.id);
+    });
+
+    var byId = {};
+    nodes.forEach(function (node) { byId[node.id] = node; });
+
+    var clusters = Object.keys(groups).map(function (key) {
+      var group = groups[key];
+      var typeCounts = {};
+      group.nodeIds.forEach(function (nodeId) {
+        var type = String((byId[nodeId] && byId[nodeId].type) || 'belief').toLowerCase();
+        typeCounts[type] = (typeCounts[type] || 0) + 1;
+      });
+      var dominantType = 'belief';
+      var best = -1;
+      Object.keys(typeCounts).forEach(function (type) {
+        if (typeCounts[type] > best) { dominantType = type; best = typeCounts[type]; }
+      });
+      return { id: 0, label: group.label, nodeIds: group.nodeIds, size: group.nodeIds.length, dominantType: dominantType, typeCounts: typeCounts };
+    });
+
+    clusters.sort(function (a, b) { return b.size - a.size || String(a.nodeIds[0]).localeCompare(String(b.nodeIds[0])); });
+    return clusters.map(function (cluster, index) {
+      cluster.id = index + 1;
+      cluster.label = cluster.label || ('Cluster ' + (index + 1));
+      return cluster;
+    });
+  }
+
+  function clusterBounds(cluster) {
+    if (!state.graph || !cluster) return null;
+    var parts = cluster.nodeIds
+      .map(function (id) { return state.graph.nodes.filter(function (node) { return node.id === id; })[0]; })
+      .filter(Boolean);
+    if (!parts.length) return null;
+    var minX = Infinity; var minY = Infinity; var maxX = -Infinity; var maxY = -Infinity;
+    parts.forEach(function (node) {
+      minX = Math.min(minX, node.x); minY = Math.min(minY, node.y);
+      maxX = Math.max(maxX, node.x); maxY = Math.max(maxY, node.y);
+    });
+    return { minX: minX, minY: minY, maxX: maxX, maxY: maxY, cx: (minX + maxX) / 2, cy: (minY + maxY) / 2 };
+  }
+
+  function fitCluster(cluster) {
+    var bounds = clusterBounds(cluster);
+    var canvas = $('graph-canvas');
+    if (!bounds || !canvas) return;
+    var width = canvas.clientWidth || 800;
+    var height = canvas.clientHeight || 560;
+    var spanX = Math.max(140, bounds.maxX - bounds.minX + 160);
+    var spanY = Math.max(140, bounds.maxY - bounds.minY + 160);
+    var scale = Math.min(2.2, Math.min(width / spanX, height / spanY));
+    graphView.scale = Math.max(0.35, scale);
+    graphView.x = width / 2 - bounds.cx * graphView.scale;
+    graphView.y = height / 2 - bounds.cy * graphView.scale;
+    drawGraph();
+  }
+
+  function renderClusterSummary() {
+    var panelNode = $('cluster-panel');
+    var host = $('cluster-summary');
+    var modeBadge = $('cluster-mode-badge');
+    if (!panelNode || !host) return;
+    panelNode.hidden = !state.clusterMode;
+    if (!state.clusterMode) return;
+    clear(host);
+    var clusters = (state.graph && state.graph.clusters) || [];
+    if (modeBadge) modeBadge.textContent = (state.graph && state.graph.communitySource) || 'LOCAL COMPONENTS';
+    if (!clusters.length) {
+      host.appendChild(el('div', 'empty', 'NO CLUSTERS IN THE DISPLAYED GRAPH'));
+      return;
+    }
+    clusters.forEach(function (cluster, index) {
+      var row = el('div', 'cluster-row');
+      var swatch = el('span', 'cluster-swatch');
+      swatch.style.background = clusterColor(index);
+      row.appendChild(swatch);
+      var body = el('div', 'cluster-row__body');
+      var title = el('div', 'cluster-row__title', 'C' + cluster.id + ' · ' + String(cluster.label).slice(0, 34));
+      body.appendChild(title);
+      var types = Object.keys(cluster.typeCounts || {}).map(function (type) { return type + ' ' + cluster.typeCounts[type]; }).join(' · ');
+      body.appendChild(el('div', 'cluster-row__meta', cluster.size + ' nodes · ' + (types || cluster.dominantType)));
+      row.appendChild(body);
+      row.appendChild(button('FIT', 'btn--small', function () { fitCluster(cluster); }));
+      host.appendChild(row);
+    });
+  }
+
   function renderGraphStats(graphResult, recallResult) {
     var host = $('graph-stats');
     if (!host) return;
@@ -285,6 +473,36 @@ export const CLIENT_GRAPH = `
     ctx.translate(graphView.x, graphView.y);
     ctx.scale(graphView.scale, graphView.scale);
 
+    if (state.clusterMode && graph.clusters && graph.clusters.length) {
+      var uiScale = Math.max(0.6, graphView.scale);
+      graph.clusters.forEach(function (cluster, index) {
+        if (cluster.size < 2) return;
+        var bounds = clusterBounds(cluster);
+        if (!bounds) return;
+        var color = clusterColor(index);
+        var pad = 30;
+        var x = bounds.minX - pad;
+        var y = bounds.minY - pad;
+        var w = Math.max(60, bounds.maxX - bounds.minX + pad * 2);
+        var h = Math.max(60, bounds.maxY - bounds.minY + pad * 2);
+        ctx.globalAlpha = 0.055;
+        ctx.fillStyle = color;
+        ctx.fillRect(x, y, w, h);
+        ctx.globalAlpha = 0.5;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1 / uiScale;
+        ctx.setLineDash([7 / uiScale, 5 / uiScale]);
+        ctx.strokeRect(x, y, w, h);
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 0.9;
+        ctx.fillStyle = color;
+        ctx.font = '600 ' + Math.round(11 / uiScale) + 'px "JetBrains Mono", monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText('C' + cluster.id + ' · ' + cluster.size + ' NODES', x + 8 / uiScale, y - 7 / uiScale);
+        ctx.globalAlpha = 1;
+      });
+    }
+
     graph.links.forEach(function (link) {
       ctx.beginPath();
       ctx.strokeStyle = edgeColor(link.kind);
@@ -432,6 +650,15 @@ export const CLIENT_GRAPH = `
     if (zoomOut) zoomOut.addEventListener('click', function () { graphView.scale = Math.max(0.35, graphView.scale / 1.2); drawGraph(); });
     if (zoomReset) zoomReset.addEventListener('click', function () { graphView = { scale: 1, x: 0, y: 0 }; drawGraph(); });
 
+    var communityToggle = $('graph-communities');
+    if (communityToggle) {
+      communityToggle.checked = Boolean(state.clusterMode);
+      communityToggle.addEventListener('change', function () {
+        state.clusterMode = Boolean(communityToggle.checked);
+        renderClusterSummary();
+        drawGraph();
+      });
+    }
     var search = $('entity-search');
     if (search) search.addEventListener('keydown', function (event) { if (event.key === 'Enter') { event.preventDefault(); focusEntity(search.value.trim()); } });
     var reload = $('graph-reload');
@@ -499,7 +726,12 @@ export const CLIENT_GRAPH = `
   function finishGraph(graphResult, recallResult, whyNodes) {
     state.graph = buildGraph(graphResult, recallResult, whyNodes || []);
     state.selected = null;
+    var communities = graphResult && graphResult.communities;
+    var hasRemote = Array.isArray(communities) ? communities.length > 0 : Boolean(communities && Object.keys(communities).length);
+    state.graph.communitySource = hasRemote ? 'REMOTE COMMUNITIES' : 'LOCAL COMPONENTS';
+    state.graph.clusters = computeClusters(state.graph.nodes, state.graph.links, communities);
     renderGraphStats(graphResult, recallResult);
+    renderClusterSummary();
     resizeCanvas();
     seedPositions(state.graph.nodes);
     var hint = $('graph-hint');
