@@ -1,0 +1,183 @@
+---
+title: Sync and replicas
+description: Record-level sync between replicas — tombstones travel ahead of content, every bundle is signed, and erasure receipts make deletion auditable per copy.
+---
+
+Sync exchanges signed records between peers. It is set union with per-author sequence chains, and deletion always wins: tombstones are applied before any content in the bundle, so a correction cannot be un-corrected by an older copy arriving late.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as Author
+  participant B as Replica
+
+  A->>A: record evidence ev_1 and assert belief bl_1
+  Note over A: seq 7, prevHash, Ed25519 signature
+  A->>B: POST /v1/sync/import with tombstones empty, then evidence and beliefs
+
+  B->>B: verify bundle signature and per-author sequence
+  B->>B: apply tombstones first, then evidence and beliefs
+  B-->>A: evidenceImported, beliefsImported, skipped, signatureValid
+
+  A->>A: forget ev_1, cascade
+  A->>A: insert tombstone ts_1 at seq 8, signed and scoped
+  A->>B: POST /v1/sync/import with tombstones ts_1, no new content
+
+  B->>B: 1 verify signature and chain link
+  B->>B: 2 apply ts_1 before any content
+  B->>B: 3 content hash or value in denylist, reject and never store
+  B->>B: 4 bl_1 was already live locally, retract and cascade
+  B->>B: 5 content arriving later is tombstone_blocked
+  B-->>A: tombstonesImported, tombstoneBlocked, evidenceRetractedByTombstone
+
+  B->>B: emit erasure receipt for the tombstone, roadmap
+  B-->>A: receipt with targets, normalized keys, audit leaf, signature
+
+  A->>B: re-offer the original content, the resurrection case
+  B-->>A: tombstoneBlocked 1
+```
+
+## What sync is, and is not
+
+**Is:** record-level exchange of signed, content-addressed records; set union; tombstones that take precedence; a hash denylist consulted on ingest; signed per-replica erasure receipts; an optional hub-only compliance mode.
+
+**Is not:** a CRDT as source of truth (value-level merge loses attribution), git (file-level, no record identity), or a promise that an offline hostile replica can be forced to forget.
+
+## Bundle shape
+
+```ts
+interface SyncBundle {
+  scopeId: string;
+  sinceSeq: number;
+  exportedAt: number;
+  exportedBy?: string;
+  evidence: EvidenceRecord[];
+  beliefs: BeliefRecord[];
+  derivations: DerivationEdge[];
+  entities: EntityNode[];
+  entityLinks: EntityLink[];
+  relations: RelationEdge[];
+  tombstones: TombstoneRecord[];
+  signature?: string;
+}
+```
+
+The bundle is signed over its canonical body. On import, an unknown exporter is recorded as `signatureValid: false`; a present-but-wrong signature throws `sync.invalid_signature` before anything is written.
+
+## The import order is the safety property
+
+```text
+1. verify bundle signature; resolve scope
+2. apply every tombstone FIRST, advancing the scope tombstone sequence
+3. sweep live local evidence and beliefs against the denylist:
+   normalised value and content hash → retract, drop FTS, drop vectors
+4. cascade unsupported beliefs
+5. import entities, entity links, relations
+6. import evidence and beliefs, skipping anything the denylist now rejects
+7. import derivations; cascade beliefs whose support did not arrive
+```
+
+Why this exact order: ingesting content before the denylist is how deletion fails to follow a share. A tombstone that arrives second still wins **if its sequence is higher**; tombstones are monotonic per scope, so an older tombstone never un-deletes newer content.
+
+Re-offered content is not resurrected. It is counted as `tombstoneBlocked` and reported, which is the observable proof that the import path consulted the ledger rather than the payload.
+
+## Running a two-node sync
+
+Node B is just another `cortex serve` on a different directory and port.
+
+```bash
+# node B
+cortex init --dir /srv/replica-b
+cortex serve --dir /srv/replica-b --port 8788
+
+# node A pulls and pushes in one command
+cortex sync --peer http://127.0.0.1:8788 --scope team_platform
+```
+
+```text
+Synced team_platform with http://127.0.0.1:8788 (both)
+  pushed: 4 evidence, 3 beliefs, 2 entities, 1 relations, 5 derivations; 1 tombstones (0 evidence retracted, 0 blocked)
+  pulled: 2 evidence, 1 beliefs, 0 entities, 0 relations, 2 derivations; 0 tombstones (0 evidence retracted, 0 blocked)
+  tombstones propagated: 1
+```
+
+Directional variants, useful behind one-way network policy:
+
+```bash
+cortex sync --peer http://127.0.0.1:8788 --scope team_platform --direction push
+cortex sync --peer http://127.0.0.1:8788 --scope team_platform --direction pull --since-seq 120
+```
+
+Over raw HTTP the same two operations are:
+
+```bash
+curl -s "http://127.0.0.1:8787/v1/sync/export?scope=team_platform&sinceSeq=0" \
+  -H "X-API-Key: $CORTEX_API_KEY" > bundle.json
+curl -sX POST "http://127.0.0.1:8788/v1/sync/import" \
+  -H "X-API-Key: $CORTEX_API_KEY" \
+  -H "content-type: application/json" --data @bundle.json
+```
+
+Sync is idempotent by record id: a second run with the same bundle reports everything as `skipped`.
+
+## Standing is a signed record, acceptance is local
+
+A belief imports with the standing it was signed with. Acceptance still belongs to the local scope:
+
+- an `org`-scope promotion needs the **local** curator token, because approval is bound to the payload hash and to a principal the local store knows;
+- a peer's approval is not a local approval event, so a scope that requires human approval keeps requiring it after an import;
+- conflicting values are not merged. They coexist and surface as `contested`, with both authors preserved.
+
+## Equivocation (roadmap)
+
+Two different record hashes at the same `(author, seq)` in one scope is equivocation — a signed author claiming two histories. The record shape already carries the per-author `seq`, which is the precondition: with exchanged heads, a peer that skips a record leaves a hole and a peer that rewrites one breaks the link. Head exchange and automatic quarantine are staged behind the hub work; today an import is idempotent by record id and reports `skipped`.
+
+## Erasure receipts (roadmap)
+
+The target contract is a signed receipt **per replica that held the record**; deletion is complete when every one verifies. Today the shipped deletion artefacts are the tombstone, the cascade report and the audit hash, and the receipt shape below is what the sync work converges on.
+
+```json
+{
+  "receipt_version": "cortex/erasure-receipt@1",
+  "scope_id": "scope:org-finance",
+  "requested_by": "human:dpo",
+  "subject": "data-subject:42",
+  "targets": [{ "kind": "evidence", "id": "ev_01H…", "content_hash": "9f2…" }],
+  "normalized_keys": ["sha256:…"],
+  "tombstones": ["ts_01H…"],
+  "retracted": ["bl_01H…", "bl_01J…"],
+  "survivors": ["bl_01K…"],
+  "crypto_shredded": true,
+  "audit_leaf": { "seq": 91822, "entry_hash": "ab…" },
+  "replica": "hub-eu-1",
+  "at": "2026-12-08T10:11:12.000Z",
+  "signature": "…"
+}
+```
+
+The honest phrasing is **“signed receipt per replica that held the record”** — never “guaranteed on every copy everywhere”. A hostile or fully offline device can withhold acknowledgement; that is a contractual and operational matter, and the receipt trail makes it visible rather than assumed.
+
+## Hub-only compliance mode (roadmap)
+
+For regulated deployments (`org` scopes with a residency or compliance pin):
+
+- only the hub accepts writes; replicas are read-only caches that pull and verify;
+- erasure is enforceable because no peer is authoritative;
+- sync direction is hub → replica for content, replica → hub only for requests and receipts;
+- an offline write on a replica is queued as an `intent`, not applied locally.
+
+The intended rule is residency per scope, enforced **at sync**: a bundle whose `scope.policy.residency = "eu"` is refused by a non-EU replica with `residency_violation`. It is a policy at the boundary, not a property of the binary.
+
+## Honest limits
+
+| Limit | Consequence |
+| --- | --- |
+| Tombstones are never compacted while a registered replica may be offline | the ledger grows; a retired device is an explicit `replica.retire` event |
+| Tombstone retention while a replica is offline | the ledger grows; a retired device is an explicit, auditable event |
+| No value-level merge | contradictory beliefs coexist as `contested` |
+| Not E2EE group-key revocation | deferred; per-scope keys are distributed out of band |
+| Tail truncation | a store can drop its last audit entries and still verify internally; a peer-held head hash is the external witness (roadmap) |
+
+Hub scale — Postgres + pgvector + FTS, encrypted sync segments, the `cortexd` Rust core — is roadmap, staged behind the same `Storage` contract. See [Deployment](/guides/deployment) for the current single-node and two-node shapes.
+
+Next: [Security and erasure](/concepts/security-and-erasure) for crypto-shredding and the audit chain in detail.

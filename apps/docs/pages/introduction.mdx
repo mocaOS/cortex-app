@@ -1,0 +1,116 @@
+---
+title: Introduction
+description: Cortex v2 is an accountable institutional knowledge graph for agent swarms — signed evidence, explicit standing, cascading correction.
+---
+
+<picture>
+  <source srcSet="/banner-dark.svg" media="(prefers-color-scheme: dark)" />
+  <img src="/banner.svg" alt="Cortex v2 — accountable institutional knowledge graph" width="757" height="270" />
+</picture>
+
+**Cortex v2 is the memory an organization can check: every belief traces to signed, immutable evidence, every acceptance names the principal and the policy that allowed it, and every correction cascades deterministically through every derived artifact and every shared copy — offline, in milliseconds.**
+
+Most memory layers store what an agent said. Cortex stores what an organization is willing to stand behind: an Ed25519-signed evidence record underneath every belief, a six-state standing, a named human behind every org-level acceptance, and a deletion path that provably reaches every summary, vector, edge, replica and projection derived from it.
+
+## Start here
+
+| | |
+| --- | --- |
+| **Zero-key quickstart** | [Initialize, record, recall, serve](/quickstart) in four commands |
+| **Install** | [Requirements, state directory, upgrading](/installation) |
+| **Wire a harness** | [Pi, Hermes, OpenClaw, OpenCode V2, Claude Code](/harness-wiring) |
+| **One governed write path** | [The record model](/concepts/record-model) |
+
+```bash
+npx @mocaos/cortex init      # creates ./.cortex — scope db + principal keys
+npx @mocaos/cortex serve     # MCP + HTTP + /ui on http://127.0.0.1:8787
+```
+
+There is no Docker, no Neo4j, no mandatory server-side model and no API key on loopback.
+
+## Architecture
+
+Everything runs in one process over one embedded SQLite file. Five layers, one direction of dependency: a layer reads the one below it and writes it only through the accountability plane.
+
+```mermaid
+flowchart TB
+  subgraph H["Harnesses and builders"]
+    PI["Pi"]
+    HE["Hermes"]
+    OC["OpenClaw"]
+    OP["OpenCode V2"]
+    CC["Claude Code"]
+    APP["Your app: SDK / HTTP / CLI"]
+  end
+
+  subgraph S["Surface: MCP 2026-07-28 + stdio"]
+    MCP["8 tools: recall, record, assert, forget, graph, work, watch, scopes"]
+  end
+
+  H --> S --> GW
+
+  subgraph CORE["packages/core — one embedded engine"]
+    GW["WriteGateway — the only door"]
+    EV["Evidence: content-addressed, signed, encrypted"]
+    BE["Beliefs: 6 standings, two clocks, citations"]
+    DAG["Derivation DAG: derived_from strict / weak"]
+    CA["Barrier-first cascade: withdraw, rebuild, republish"]
+    RC["Recall: 5-arm hybrid + PPR + rerank"]
+    AU["Audit chain: content-free, offline-verifiable"]
+    GW --> EV --> BE --> DAG
+    DAG --> CA
+    EV --> RC
+    CA --> AU
+  end
+
+  GW --> TB["Tombstones and rejection ledger"]
+  CA --> SY["Signed replica sync"]
+  RC --> OUT["Evidence-first answer, instruction: false"]
+  AU --> V["cortex verify: PASS / FAIL"]
+```
+
+The through-line: **models may demote, the gateway promotes, humans approve, replicas converge, and nothing bypasses the door.**
+
+## The showcase surface
+
+Two things are worth seeing before writing code, because they are the product shape rather than a demo reel.
+
+### `demos/cortex-chat` — the forkable frontend
+
+A complete chat UI in a single Bun process, built on the Pi SDK and the Cortex client. Cited answers, visible standing, a `why()` lineage panel, contested claims side by side, and a `forget()` button that crypto-shreds and shows the erasure receipt. Fork it, rename it, ship it inside your own product:
+
+```bash
+bun run demos/cortex-chat/src/server.ts
+```
+
+It is ~one server file plus static assets — no build step, no app host, no framework lock-in. Point it at your scope, or copy the recall rendering and provenance panel into the app you already have.
+
+### `cortex showcase` — Graph Explorer and Curator Workbench
+
+Seed a coherent institutional swarm (nodes, bilingual runbooks, a contested claim, a curator queue, watches, intents and handoffs) and open the built-in inspector:
+
+```bash
+npx @mocaos/cortex showcase
+# seeds ~/.cortex-showcase, starts the daemon, prints the UI URL and curator token
+# open http://127.0.0.1:8787/ui
+```
+
+`GET /ui` is one self-contained HTML document with a strict CSP: a graph and lineage view, live counters, the pending and contested approval queue, and an offline Ed25519 audit badge. Promotions in an `org` scope go through a curator token bound to the belief's payload hash — the agent API key is rejected there by construction. The UI is not a destination: delete `apps/inspector` and the engine, MCP and SDK keep working.
+
+## What Cortex refuses to do
+
+The scope is as deliberate as the feature list.
+
+- **No server-side generative model is required.** With no endpoint configured, the engine opens zero sockets. Compilation is work your agents do, priced on your terms and stamped on every belief as `builder.model` + `builder.endpoint`.
+- **No silent overwrite.** Beliefs are superseded, contested or retracted; history stays queryable and dissent stays visible.
+- **No confident guess.** An empty scope returns `status: "nothing_known"` with a reason code, not a low-similarity hallucination.
+- **No app host.** Builders vibecode around the API; the eight tools are the whole runtime surface.
+
+## Where to go next
+
+- [Why Cortex v2 exists](/why-cortex-v2) — the v1 post-mortem and the eight-element wedge, stated so it can be attacked.
+- [Quickstart](/quickstart) — evidence in, cited beliefs out, in four commands.
+- [The record model](/concepts/record-model) — what persists, and what is merely rebuildable.
+- [Retrieval](/concepts/retrieval) — the five arms, the PPR reset vector and the abstention gates.
+- [CLI reference](/guides/cli) · [MCP tools](/guides/mcp-server) · [REST API](/guides/rest-api) · [TypeScript SDK](/guides/sdk)
+- [Specifications](/reference/specifications) — the normative v2 suite these pages are distilled from.

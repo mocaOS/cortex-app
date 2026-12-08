@@ -21,6 +21,14 @@ import {
 import { ZERO_HASH, WriteGateway } from "./gateway.ts";
 import { extractAutoEntities } from "./auto-graph.ts";
 import {
+  detectCommunities,
+  summarizeCommunities,
+  type CommunityGraphEdge,
+  type CommunityGraphNode,
+  type GraphCommunity,
+} from "./communities.ts";
+import { parseTemporalIntent, type TemporalIntent } from "./temporal.ts";
+import {
   bytesToFloat32,
   bytesToInt8,
   bytesToUint32,
@@ -222,6 +230,78 @@ const PPR_BRIDGE_SUPPORT_WEIGHT = 0.1;
 const PPR_MIN_RELATIVE_SCORE = 0.02;
 /** Same bar for passages only reachable through a graph bridge. */
 const PPR_MIN_RELATIVE_SCORE_DISCOVERED = 0.004;
+/** Synonym edges between auto-entity nodes sharing most content tokens. */
+const AUTO_SYNONYM_EDGE_WEIGHT = 0.75;
+const AUTO_SYNONYM_JACCARD_MIN = 0.5;
+const AUTO_SYNONYM_MAX_NODES = 140;
+/**
+ * Round-2 compositional bridge chaining (IRCoT-style, still zero-LLM).
+ *
+ * Round 1 retrieves the direct evidence; a multi-hop question leaves part of
+ * itself unmatched ("county", "birthplace", "director"). The rare entities
+ * co-occurring in the hop-1 head are the hidden bridge names, so one targeted
+ * FTS pass pairing bridge names with those unmatched terms pulls the hop-2 and
+ * hop-3 passages into the candidate set.
+ */
+const BRIDGE_ROUND1_TOP = 3;
+const BRIDGE_ENTITY_LIMIT = 6;
+const BRIDGE_QUERY_MAX_TOKENS = 12;
+const BRIDGE_FTS_LIMIT = 30;
+const BRIDGE_LEG_WEIGHT = 0.85;
+/** A bridge lift is bounded to the top few round-2 passages. */
+const BRIDGE_MAX_HITS = 3;
+/** Round-2 only fires when the round-1 head answers a minority of the query. */
+const BRIDGE_MIN_UNMATCHED = 3;
+const BRIDGE_MAX_COVERAGE = 0.35;
+/**
+ * A round-2 passage must match the bridge *and* at least this many open query
+ * terms. One incidental shared word is topic vocabulary, not a hop, and lifting
+ * on it is what made round-2 noisy on single-hop corpora.
+ */
+const BRIDGE_MIN_TOKEN_HITS = 2;
+/** Absolute floor for a bridge entity's document frequency ceiling. */
+const BRIDGE_ENTITY_DOC_FREQ_FLOOR = 15;
+const BRIDGE_ENTITY_DOC_FREQ_RATIO = 0.15;
+/**
+ * IDF rare-term leg: on SciFact-sized claims a handful of ultra-rare tokens
+ * ("hepcidin", "telomerase") carry the whole query, while five boilerplate
+ * words ("study", "patients", "risk") dominate BM25.
+ */
+const IDF_RARE_MIN_TOKENS = 4;
+const IDF_RARE_MIN_DOCS = 50;
+const IDF_RARE_TOKEN_LIMIT = 6;
+const IDF_RARE_LEG_WEIGHT = 0.85;
+const IDF_RARE_FTS_LIMIT = 100;
+/** Only the head of a query is scored for document frequency (bounded cost). */
+const IDF_DF_TOKEN_LIMIT = 16;
+/** Temporal intent adjustments applied to already-matched candidates. */
+const TEMPORAL_RECENT_MAX_BOOST = 0.18;
+const TEMPORAL_RECENT_MIN_BOOST = 0.08;
+const TEMPORAL_WINDOW_BOOST = 0.15;
+/**
+ * A recency rank-boost only means something when the candidates actually span
+ * time. On a corpus ingested in one loop every timestamp is a few milliseconds
+ * apart, so scaling a boost by that "rank" would be pure ingest-order noise.
+ */
+const TEMPORAL_MIN_SPAN_MS = 86_400_000;
+const MILD_RECENCY_MAX = 0.05;
+/** Broad / aggregation query detection for source-cluster diversity. */
+const GLOBAL_QUERY_PATTERN =
+  /\b(all|every|across|summarize|summarise|overview|systemic|compare|which .+ share|list all|what are the main|main risks|key risks|themes)\b/iu;
+const GLOBAL_DIVERSITY_MIN_K = 5;
+const GLOBAL_DUPLICATE_SOURCE_PENALTY = 0.7;
+const GLOBAL_MAX_PER_SOURCE = 2;
+/**
+ * Community detection bounds. `graphInspect()` is an interactive view and
+ * `detectCommunities()` a public API, so the graph is capped by node/edge
+ * count rather than being allowed to grow with the corpus.
+ */
+const COMMUNITY_MAX_ENTITY_NODES = 2500;
+const COMMUNITY_MAX_EVIDENCE_NODES = 6000;
+const COMMUNITY_MAX_EDGES = 80_000;
+const COMMUNITY_MAX_AUTO_ROWS = 60_000;
+const COMMUNITY_MAX_LABEL_PROPAGATION = 15;
+const INSPECT_COMMUNITY_LIMIT = 12;
 
 export interface CreateScopeInput {
   id?: string;
@@ -481,22 +561,54 @@ function ftsStrictExpression(tokens: string[]): string {
 }
 
 /**
- * Distinctive-term coverage of a candidate document, weighted by token length
- * as a cheap IDF proxy. Stems both sides with the same conservative stripper
- * the embedder family shares, so morphological matches
- * (`inhibits` <-> `inhibition`) count as covered.
+ * Inverse document frequency weight for one query token:
+ * `ln((N + 1) / (df + 1))`, floored so a token cannot vanish or go negative.
+ *
+ * This is what makes coverage weighting decide the way the question does: one
+ * gene/drug token present in a handful of abstracts weighs several times a
+ * boilerplate word present in most of them.
  */
-function queryCoverage(tokens: string[], content: string): number {
+export function idfRareWeight(docFreq: number, totalDocs: number): number {
+  if (totalDocs <= 0) return 0.05;
+  return Math.max(0.05, Math.log((totalDocs + 1) / (Math.max(0, docFreq) + 1)));
+}
+
+/**
+ * Distinctive-term coverage of a candidate document.
+ *
+ * With `idfWeights`, coverage is weighted by inverse document frequency: one
+ * ultra-rare gene/drug token outweighs several boilerplate words, which is the
+ * difference between a SciFact claim's decisive term and its framing. Without
+ * it the token-length proxy stays in charge (no per-query df cost).
+ */
+function queryCoverage(
+  tokens: string[],
+  content: string,
+  idfWeights?: Map<string, number>,
+): number {
   if (tokens.length === 0 || content.length === 0) return 0;
   const text = content.toLowerCase();
   let matched = 0;
   let total = 0;
   for (const token of tokens) {
-    const weight = Math.min(token.length, 12);
+    const weight = idfWeights?.get(token) ?? Math.min(token.length, 12);
     total += weight;
     if (text.includes(retrievalStem(token))) matched += weight;
   }
   return total === 0 ? 0 : matched / total;
+}
+
+/** Content-token set of a normalized entity name, stopwords removed. */
+function nameContentTokens(name: string): Set<string> {
+  return new Set(normalizeQueryTokens(name));
+}
+
+/** Jaccard overlap of two entity-name token sets (0 when either is empty). */
+function tokenJaccard(left: Set<string>, right: Set<string>): number {
+  if (left.size === 0 || right.size === 0) return 0;
+  let shared = 0;
+  for (const token of left) if (right.has(token)) shared += 1;
+  return shared / (left.size + right.size - shared);
 }
 
 /**
@@ -710,6 +822,13 @@ export class CortexEngine {
   readonly reranker?: Reranker;
   private readonly decisionPolicy: Required<DecisionPolicy>;
   private readonly nowFn: () => number;
+  /**
+   * Per-(scope, token) document frequency cache for the IDF rare-term leg.
+   * One indexed FTS5 `COUNT` per token is cheap, but a long-lived engine serves
+   * many recalls over the same corpus; the map is dropped on every write that
+   * can change a posting list.
+   */
+  private readonly tokenDocFreqCache = new Map<string, number>();
 
   constructor(options: CortexEngineOptions = {}) {
     this.db = options.db ?? openDatabase(options.dbPath ?? ":memory:");
@@ -1069,6 +1188,7 @@ export class CortexEngine {
   }
 
   async recordEvidence(input: EvidenceInput, signer: PrincipalKeypair): Promise<EvidenceRecord> {
+    this.tokenDocFreqCache.clear();
     const principal = this.requirePrincipal(signer);
     const scope = this.requireScope(input.scopeId);
     const content = String(input.content ?? "");
@@ -2018,6 +2138,7 @@ export class CortexEngine {
   }
 
   forget(input: ForgetInput, signer: PrincipalKeypair): ForgetResult {
+    this.tokenDocFreqCache.clear();
     this.requirePrincipal(signer);
     if (!input.evidenceId && !input.beliefId && !input.value) {
       throw new CortexError("forget.no_target", "evidenceId, beliefId or value is required");
@@ -2213,6 +2334,7 @@ export class CortexEngine {
   }
 
   async rebuildFromEvidence(scopeId?: string, signer?: PrincipalKeypair): Promise<RebuildResult> {
+    this.tokenDocFreqCache.clear();
     const scopes = scopeId ? [this.requireScope(scopeId)] : this.listScopes();
     const auditSigner = signer ?? this.writeGateway.listPrincipals()[0];
     if (signer) this.requirePrincipal(signer);
@@ -2625,6 +2747,160 @@ export class CortexEngine {
       frequencies.set(row.normalized_name, row.doc_freq);
     }
     return frequencies;
+  }
+
+  /**
+   * Rare auto entities that co-occur inside the round-1 head but are absent
+   * from the query: the hidden names a compositional question is chained
+   * through. Bounded to the hop-1 passages' own rows plus one stats lookup per
+   * candidate name.
+   */
+  private bridgeEntities(
+    scopeId: string,
+    passageIds: string[],
+    normalizedQuery: string,
+    totalEvidence: number,
+  ): Array<{ normalizedName: string; displayName: string; docFreq: number; specificity: number }> {
+    if (passageIds.length === 0) return [];
+    const rows = this.queryIn<AutoEntityLinkRow>(
+      `SELECT normalized_name, display_name, owner_id, weight, is_title
+         FROM auto_entity_links WHERE scope_id = ? AND owner_id IN (__IDS__)`,
+      passageIds,
+      [scopeId],
+    );
+    if (rows.length === 0) return [];
+    const aggregated = new Map<
+      string,
+      { displayName: string; weight: number; isTitle: boolean; owners: Set<string> }
+    >();
+    for (const row of rows) {
+      const current = aggregated.get(row.normalized_name);
+      if (current) {
+        current.weight = Math.max(current.weight, row.weight);
+        current.isTitle = current.isTitle || row.is_title === 1;
+        current.owners.add(row.owner_id);
+      } else {
+        aggregated.set(row.normalized_name, {
+          displayName: row.display_name,
+          weight: row.weight,
+          isTitle: row.is_title === 1,
+          owners: new Set([row.owner_id]),
+        });
+      }
+    }
+    const queryTerms = new Set(entityNameTerms(normalizedQuery));
+    const candidates = [...aggregated.entries()]
+      .filter(([name]) => entityNameMentionScore(normalizedQuery, queryTerms, name) === 0)
+      .sort(
+        (a, b) =>
+          b[1].weight - a[1].weight ||
+          (a[0] < b[0] ? -1 : 1),
+      )
+      .slice(0, AUTO_BRIDGE_NAME_LIMIT);
+    if (candidates.length === 0) return [];
+    const docFreqs = this.autoEntityDocFreqs(
+      scopeId,
+      candidates.map(([name]) => name),
+    );
+    const maxDocFreq = Math.max(
+      BRIDGE_ENTITY_DOC_FREQ_FLOOR,
+      BRIDGE_ENTITY_DOC_FREQ_RATIO * totalEvidence,
+    );
+    return candidates
+      .map(([name, entry]) => {
+        const documentFreq = docFreqs.get(name) ?? entry.owners.size;
+        return {
+          normalizedName: name,
+          displayName: entry.displayName,
+          docFreq: documentFreq,
+          specificity: autoEntitySpecificity(documentFreq),
+        };
+      })
+      .filter((entry) => entry.docFreq >= 2 && entry.docFreq <= maxDocFreq)
+      // Rarest first: a name shared by two passages is the bridge a
+      // compositional question hinges on, not the topical vocabulary repeated
+      // across the whole head.
+      .sort(
+        (a, b) =>
+          b.specificity - a.specificity ||
+          a.docFreq - b.docFreq ||
+          b.normalizedName.length - a.normalizedName.length ||
+          (a.normalizedName < b.normalizedName ? -1 : 1),
+      )
+      .slice(0, BRIDGE_ENTITY_LIMIT);
+  }
+
+  /**
+   * One targeted round-2 FTS5 pass: the top bridge entity is *required* and the
+   * query terms the round-1 head could not cover are OR-ed beside it. Requiring
+   * the bridge is what stops the pass from simply re-running the broad leg: a
+   * distractor that matches "county" / "birthplace" but never the bridge name
+   * earns nothing. Capped at 12 tokens; the round-1 top item is excluded so
+   * Hop-1 stays rank #1.
+   */
+  private bridgeFtsHits(
+    scopeId: string,
+    unmatched: string[],
+    bridges: Array<{ normalizedName: string }>,
+    roundOneTop: string,
+    evidenceVisible: Map<string, EvidenceRow>,
+  ): Array<{ id: string; type: "evidence"; score: number }> {
+    const bridge = bridges[0];
+    if (!bridge) return [];
+    const required: string[] = [];
+    for (const term of entityNameTerms(bridge.normalizedName)) {
+      if (term.length < 2 || isRetrievalStopword(term) || required.includes(term)) continue;
+      required.push(term);
+      if (required.length >= 4) break;
+    }
+    if (required.length === 0) return [];
+    const quoted = (token: string): string => `"${token.replace(/"/gu, "")}"`;
+    const capAt = (tokens: string[]): string[] => {
+      const out: string[] = [];
+      const seen = new Set<string>();
+      for (const token of tokens) {
+        if (out.length >= BRIDGE_QUERY_MAX_TOKENS - required.length) break;
+        if (token.length < 2 || seen.has(token) || required.includes(token)) continue;
+        if (isRetrievalStopword(token)) continue;
+        seen.add(token);
+        out.push(token);
+      }
+      return out;
+    };
+    const optional = capAt(unmatched);
+    let expression =
+      required.length === 1 ? quoted(required[0] as string) : `(${required.map(quoted).join(" OR ")})`;
+    if (optional.length > 0) {
+      expression += ` AND (${optional.map(quoted).join(" OR ")})`;
+    }
+    let rows: Array<{ id: string; rank: number }>;
+    try {
+      rows = this.writeGateway.all<{ id: string; rank: number }>(
+        `SELECT id, bm25(evidence_fts, 0.0, 0.0, 1.0) AS rank FROM evidence_fts
+          WHERE evidence_fts MATCH ? AND scope_id = ? ORDER BY rank LIMIT ${BRIDGE_FTS_LIMIT}`,
+        [expression, scopeId],
+      );
+    } catch {
+      return [];
+    }
+    // A bridge hit must match the bridge *and* several of the open query terms.
+    // One incidental shared word is topical vocabulary, not a hop: requiring
+    // two open-term hits is what keeps the leg from re-running the broad pass.
+    const distinctive = optional.length > 0 ? optional : unmatched;
+    return rows
+      .filter((row) => row.id !== roundOneTop && evidenceVisible.has(row.id))
+      .filter((row) => {
+        if (distinctive.length === 0) return true;
+        const content = (evidenceVisible.get(row.id)?.content ?? "").toLowerCase();
+        let hits = 0;
+        for (const token of distinctive) {
+          if (content.includes(retrievalStem(token))) hits += 1;
+          if (hits >= BRIDGE_MIN_TOKEN_HITS) return true;
+        }
+        return hits >= BRIDGE_MIN_TOKEN_HITS;
+      })
+      .map((row) => ({ id: row.id, type: "evidence" as const, score: Math.max(0, -row.rank) }))
+      .sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
   }
 
   /**
@@ -3050,6 +3326,51 @@ export class CortexEngine {
       }
     }
 
+    // 3d) Synonym edges between derived entity nodes (HippoRAG-2 style).
+    //
+    //      "aurora payment service" and "aurora payment gateway" never
+    //      co-occur in the write path, so the bipartite graph keeps them as
+    //      separate hubs and PPR cannot cross from one to the other. They share
+    //      their content tokens though, which is exactly a synonym: link them
+    //      with weight `0.75 * jaccard`. Bounded to the ego-graph's own entity
+    //      nodes, so the cost is one small token-set comparison per pair.
+    const autoEntityNodes = [...nodes.values()]
+      .filter((node) => node.type === "autoentity")
+      .slice(0, AUTO_SYNONYM_MAX_NODES);
+    if (autoEntityNodes.length > 1 && edges.length < PPR_MAX_EDGES) {
+      const tokenSets = autoEntityNodes.map((node) =>
+        nameContentTokens(node.id.slice(AUTO_NODE_PREFIX.length)),
+      );
+      // One best synonym per node keeps the alias graph a matching, not a
+      // clique: every extra synonym edge is another path PPR can leak through.
+      const bestSynonym = new Map<string, { other: string; jaccard: number }>();
+      for (let left = 0; left < autoEntityNodes.length; left += 1) {
+        const leftTokens = tokenSets[left] as Set<string>;
+        if (leftTokens.size < 2) continue;
+        for (let right = left + 1; right < autoEntityNodes.length; right += 1) {
+          const rightTokens = tokenSets[right] as Set<string>;
+          if (rightTokens.size < 2) continue;
+          const jaccard = tokenJaccard(leftTokens, rightTokens);
+          if (jaccard < AUTO_SYNONYM_JACCARD_MIN) continue;
+          const leftId = (autoEntityNodes[left] as { id: string }).id;
+          const rightId = (autoEntityNodes[right] as { id: string }).id;
+          const leftBest = bestSynonym.get(leftId);
+          if (!leftBest || jaccard > leftBest.jaccard) {
+            bestSynonym.set(leftId, { other: rightId, jaccard });
+          }
+          const rightBest = bestSynonym.get(rightId);
+          if (!rightBest || jaccard > rightBest.jaccard) {
+            bestSynonym.set(rightId, { other: leftId, jaccard });
+          }
+        }
+      }
+      for (const [nodeId, match] of bestSynonym) {
+        if (nodeId < match.other) {
+          addEdge(nodeId, match.other, AUTO_SYNONYM_EDGE_WEIGHT * match.jaccard);
+        }
+      }
+    }
+
     const seeds = new Map<string, number>();
     for (const entity of matchedEntities) {
       if (!nodes.has(entity.id)) continue;
@@ -3085,6 +3406,95 @@ export class CortexEngine {
   }
 
   /**
+   * Document frequency of one FTS token inside one scope.
+   *
+   * SQLite FTS5 answers a single-term `MATCH` count straight off the inverted
+   * index posting list, so this is a sub-millisecond lookup; the result is
+   * cached per `(scopeId, token)` and the cache is dropped on every write that
+   * can change a posting list.
+   */
+  private tokenDocFreq(scopeId: string, token: string): number {
+    const key = `${scopeId}\u0000${token}`;
+    const cached = this.tokenDocFreqCache.get(key);
+    if (cached !== undefined) return cached;
+    let docFreq = 0;
+    try {
+      const row = this.writeGateway.get<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM evidence_fts
+          WHERE evidence_fts MATCH ? AND scope_id = ?`,
+        [`"${token.replace(/"/gu, "")}"`, scopeId],
+      );
+      docFreq = row?.n ?? 0;
+    } catch {
+      docFreq = 0;
+    }
+    this.tokenDocFreqCache.set(key, docFreq);
+    return docFreq;
+  }
+
+  /**
+   * IDF weight per query token: `ln((N + 1) / (df + 1))`.
+   *
+   * Tokens absent from the corpus are omitted so they neither reward nor
+   * punish a candidate; the length proxy covers them in `queryCoverage`.
+   */
+  private idfTokenWeights(
+    scopeId: string,
+    tokens: string[],
+    totalDocs: number,
+  ): Map<string, number> {
+    const weights = new Map<string, number>();
+    if (totalDocs <= 0) return weights;
+    for (const token of [...new Set(tokens)].slice(0, IDF_DF_TOKEN_LIMIT)) {
+      const docFreq = this.tokenDocFreq(scopeId, token);
+      if (docFreq <= 0) continue;
+      weights.set(token, idfRareWeight(docFreq, totalDocs));
+    }
+    return weights;
+  }
+
+  /**
+   * Rare-term core FTS5 leg: the highest-IDF query tokens OR-ed together.
+   *
+   * On a SciFact claim the three to five decisive terms are the query; the
+   * framing words are in hundreds of abstracts. A dedicated leg over only the
+   * rare terms keeps that signal out of the boiling pot of a broad BM25 OR.
+   */
+  private rareTermLeg(
+    scopeId: string,
+    idfWeights: Map<string, number>,
+    contentFor: (id: string) => string | null,
+  ): Array<{ id: string; score: number }> {
+    const rare = [...idfWeights.entries()]
+      .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+      .slice(0, IDF_RARE_TOKEN_LIMIT);
+    if (rare.length < 2) return [];
+    const expression = rare
+      .map(([token]) => `"${token.replace(/"/gu, "")}"`)
+      .join(" OR ");
+    let rows: Array<{ id: string; rank: number }>;
+    try {
+      rows = this.writeGateway.all<{ id: string; rank: number }>(
+        `SELECT id, bm25(evidence_fts, 0.0, 0.0, 1.0) AS rank FROM evidence_fts
+          WHERE evidence_fts MATCH ? AND scope_id = ? ORDER BY rank LIMIT ${IDF_RARE_FTS_LIMIT}`,
+        [expression, scopeId],
+      );
+    } catch {
+      return [];
+    }
+    const scored = rows.map((row) => ({
+      id: row.id,
+      score: Math.max(0, -row.rank),
+    }));
+    const rareTokens = rare.map(([token]) => token);
+    for (const candidate of scored) {
+      const ratio = queryCoverage(rareTokens, contentFor(candidate.id) ?? "", idfWeights);
+      if (ratio > 0) candidate.score *= 1 + FTS_COVERAGE_WEIGHT * ratio;
+    }
+    return scored.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+  }
+
+  /**
    * One FTS5 leg over `evidence_fts` / `belief_fts`: a strict AND pass (exact
    * multi-term matches) merged with a broad OR pass, then re-scored by
    * distinctive-term coverage of the candidate's own content.
@@ -3098,6 +3508,7 @@ export class CortexEngine {
     scopeId: string,
     tokens: string[],
     contentFor: (id: string) => string | null,
+    idfWeights?: Map<string, number>,
   ): Array<{ id: string; score: number }> {
     const expression = ftsExpression(tokens);
     if (expression.length === 0) return [];
@@ -3130,7 +3541,7 @@ export class CortexEngine {
       .sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
     const head = ranked.slice(0, FTS_COVERAGE_DEPTH);
     for (const candidate of head) {
-      const ratio = queryCoverage(tokens, contentFor(candidate.id) ?? "");
+      const ratio = queryCoverage(tokens, contentFor(candidate.id) ?? "", idfWeights);
       if (ratio > 0) candidate.score *= 1 + FTS_COVERAGE_WEIGHT * ratio;
     }
     head.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
@@ -3177,12 +3588,21 @@ export class CortexEngine {
     const pprHits: Array<{ id: string; type: "evidence" | "belief"; score: number }> = [];
 
     const tokens = normalizeQueryTokens(query);
+    // IDF weights steer both the coverage rescore and the rare-term leg. They
+    // are only worth the per-token posting-list COUNT for a real multi-term
+    // query; a two-word lookup gains nothing.
+    const idfWeights =
+      tokens.length >= IDF_RARE_MIN_TOKENS
+        ? this.idfTokenWeights(scope.id, tokens, evidenceVisible.size)
+        : new Map<string, number>();
+    const ftsRareEvidence: Array<{ id: string; type: "evidence"; score: number }> = [];
     if (tokens.length > 0) {
       const evidenceLeg = this.ftsLeg(
         "evidence_fts",
         scope.id,
         tokens,
         (id) => evidenceVisible.get(id)?.content ?? null,
+        idfWeights,
       );
       for (const row of evidenceLeg) {
         if (!evidenceVisible.has(row.id)) continue;
@@ -3194,15 +3614,32 @@ export class CortexEngine {
         scope.id,
         tokens,
         (id) => beliefsVisible.get(id)?.content ?? null,
+        idfWeights,
       );
       for (const row of beliefLeg) {
         if (!beliefsVisible.has(row.id)) continue;
         ftsBeliefs.push({ id: row.id, type: "belief", score: row.score });
         legFts.bestScore = Math.max(legFts.bestScore, row.score);
       }
+      if (
+        tokens.length >= IDF_RARE_MIN_TOKENS &&
+        evidenceVisible.size >= IDF_RARE_MIN_DOCS &&
+        idfWeights.size >= 2
+      ) {
+        const rare = this.rareTermLeg(
+          scope.id,
+          idfWeights,
+          (id) => evidenceVisible.get(id)?.content ?? null,
+        );
+        for (const row of rare) {
+          if (!evidenceVisible.has(row.id)) continue;
+          ftsRareEvidence.push({ id: row.id, type: "evidence", score: row.score });
+          legFts.bestScore = Math.max(legFts.bestScore, row.score);
+        }
+      }
       ftsEvidence.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
       ftsBeliefs.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
-      legFts.candidates = ftsEvidence.length + ftsBeliefs.length;
+      legFts.candidates = ftsEvidence.length + ftsBeliefs.length + ftsRareEvidence.length;
     }
 
     const denseScores = new Map<string, number>();
@@ -3388,6 +3825,57 @@ export class CortexEngine {
       }
     }
 
+    // Round-2 compositional bridge chaining.
+    //
+    // Round 1 answers the part of the question the corpus states verbatim. A
+    // compositional question ("what county is the birthplace of the director of
+    // Film Y in?") leaves terms like county / birthplace / director unmatched;
+    // the rare names co-occurring in the hop-1 head are the bridge. One
+    // targeted FTS pass — the top bridge name required, the open query terms
+    // OR-ed beside it, and a hit needing at least two of those open terms —
+    // surfaces the hop-2/hop-3 passage without a second model call.
+    const roundOneEvidence: string[] = [];
+    const roundOneSeen = new Set<string>();
+    for (const hit of [...ftsEvidence, ...vectorHits, ...pprHits]) {
+      if (hit.type !== "evidence" || roundOneSeen.has(hit.id)) continue;
+      if (!evidenceVisible.has(hit.id)) continue;
+      roundOneSeen.add(hit.id);
+      roundOneEvidence.push(hit.id);
+      if (roundOneEvidence.length >= BRIDGE_ROUND1_TOP) break;
+    }
+    const bridgeHits: Array<{ id: string; type: "evidence"; score: number }> = [];
+    if (roundOneEvidence.length > 0) {
+      const roundOneTop = roundOneEvidence[0] as string;
+      const topContent = (evidenceVisible.get(roundOneTop)?.content ?? "").toLowerCase();
+      const unmatched = tokens.filter((token) => !topContent.includes(retrievalStem(token)));
+      // A true compositional chain: the round-1 head answers only a minority
+      // of the question and at least three distinctive terms are still open.
+      const partialHop1 =
+        unmatched.length < BRIDGE_MIN_UNMATCHED ||
+        queryCoverage(tokens, topContent) >= BRIDGE_MAX_COVERAGE;
+      const compositional =
+        !partialHop1 && (unmatched.length > 0 || tokens.length >= 4);
+      if (compositional) {
+        const bridges = this.bridgeEntities(
+          scope.id,
+          roundOneEvidence,
+          normalizedQuery,
+          evidenceVisible.size,
+        );
+        if (bridges.length >= 2) {
+          bridgeHits.push(
+            ...this.bridgeFtsHits(
+              scope.id,
+              unmatched,
+              bridges,
+              roundOneTop,
+              evidenceVisible,
+            ),
+          );
+        }
+      }
+    }
+
     const fused = new Map<string, FusedCandidate>();
     const addLeg = (
       hits: Array<{ id: string; type: "evidence" | "belief"; score: number }>,
@@ -3429,6 +3917,11 @@ export class CortexEngine {
     const vectorWeight =
       this.embedder.minCosine === undefined ? RRF_WEIGHT_VECTOR : RRF_WEIGHT_VECTOR_CALIBRATED;
     addLeg(vectorHits, vectorWeight);
+    // Rare-term core: only tokens that actually discriminate the corpus.
+    addLeg(ftsRareEvidence, IDF_RARE_LEG_WEIGHT);
+    // Round-2 bridge leg: Hop-1 keeps rank #1, Hop-2/3 climb into #2–#5.
+    const bridgeLegHits = bridgeHits.slice(0, BRIDGE_MAX_HITS);
+    addLeg(bridgeLegHits, BRIDGE_LEG_WEIGHT);
 
     // PPR rank per item, kept for Graph-Bridge-Aware Rank Fusion below.
     const pprRankById = new Map<string, number>();
@@ -3438,6 +3931,20 @@ export class CortexEngine {
 
     const supportCache = new Map<string, { owners: Set<string>; roots: Set<string> }>();
     const now = this.nowFn();
+    // Temporal intent only when the caller did not pin an as-of view: an
+    // explicit `asOfValid` is an authority, a query cue is only a hint.
+    const temporalIntent: TemporalIntent | null =
+      request.asOfValid === undefined && request.asOfRecorded === undefined
+        ? parseTemporalIntent(query, now)
+        : null;
+    const anchorDate = (candidate: FusedCandidate): number | undefined => {
+      const row =
+        candidate.type === "evidence"
+          ? evidenceVisible.get(candidate.id)
+          : beliefsVisible.get(candidate.id);
+      if (!row) return undefined;
+      return row.valid_at ?? row.recorded_at;
+    };
     const candidates = [...fused.values()]
       .map((candidate) => {
         let factor = 1;
@@ -3445,15 +3952,26 @@ export class CortexEngine {
           candidate.type === "evidence"
             ? evidenceVisible.get(candidate.id)
             : beliefsVisible.get(candidate.id);
-        const recordedAt =
-          candidate.type === "evidence"
-            ? (row as EvidenceRow | undefined)?.recorded_at
-            : (row as BeliefRow | undefined)?.recorded_at;
+        const recordedAt = row?.recorded_at;
         if (recordedAt !== undefined) {
+          // Milder than Wave 2's ±0.10: on timeless Wikipedia / SciFact docs
+          // an ingest-order bonus is pure noise, so no cue means only a small
+          // tie-breaker, not a ranking force.
           const ageDays = Math.max(0, now - recordedAt) / 86_400_000;
-          if (ageDays <= 1) factor += 0.1;
-          else if (ageDays <= 7) factor += 0.05;
-          else if (ageDays > 90) factor -= 0.1;
+          if (ageDays <= 1) factor += MILD_RECENCY_MAX;
+          else if (ageDays <= 7) factor += MILD_RECENCY_MAX * 0.5;
+          else if (ageDays > 90) factor -= MILD_RECENCY_MAX;
+        }
+        if (
+          temporalIntent?.targetStartMs !== undefined &&
+          temporalIntent.targetEndMs !== undefined &&
+          row?.valid_at !== null &&
+          row?.valid_at !== undefined &&
+          row.valid_at >= temporalIntent.targetStartMs &&
+          row.valid_at <= temporalIntent.targetEndMs
+        ) {
+          // An explicit period ("in 2019", "May 2023") is a hard anchor.
+          factor += TEMPORAL_WINDOW_BOOST;
         }
         if (candidate.type === "belief") {
           const belief = beliefsVisible.get(candidate.id);
@@ -3468,8 +3986,78 @@ export class CortexEngine {
           }
         }
         return { ...candidate, score: candidate.score * Math.max(0.5, factor) };
-      })
-      .sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+      });
+    // Knowledge-update intent: a smooth monotonic recency boost scaled by the
+    // item's rank among matched candidates (newest → +0.18, oldest → +0.08).
+    // Rank scaling beats an absolute date bonus because LongMemEval haystacks
+    // span weeks, not decades. `preferOlder` stays parsed for callers but does
+    // not re-rank by default: "first"/"before" questions usually still want the
+    // newest matching session.
+    if (
+      temporalIntent &&
+      (temporalIntent.preferRecent || temporalIntent.preferOlder) &&
+      candidates.length > 1
+    ) {
+      const byDate = candidates
+        .map((candidate, index) => ({ index, date: anchorDate(candidate) ?? 0 }))
+        .sort((a, b) => b.date - a.date || a.index - b.index);
+      const newest = byDate[0]?.date ?? 0;
+      const oldest = byDate[byDate.length - 1]?.date ?? 0;
+      const span = byDate.length - 1;
+      const range = TEMPORAL_RECENT_MAX_BOOST - TEMPORAL_RECENT_MIN_BOOST;
+      if (temporalIntent.preferRecent && newest - oldest >= TEMPORAL_MIN_SPAN_MS) {
+        byDate.forEach((entry, rank) => {
+          // 0 = newest, 1 = oldest.
+          const position = span > 0 ? rank / span : 0;
+          const boost = TEMPORAL_RECENT_MAX_BOOST - range * position;
+          const candidate = candidates[entry.index] as FusedCandidate;
+          candidate.score *= 1 + boost;
+        });
+      }
+    }
+    candidates.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+
+    // Bridge discipline: round-2 may lift Hop-2/3 into #2–#5, but it must never
+    // dethrone the direct evidence round 1 already ranked first. Capping bridge
+    // items just below the round-1 head keeps the answer the question literally
+    // named at rank #1 while the hidden-hop passages fill the next slots.
+    if (bridgeLegHits.length > 0 && roundOneEvidence.length > 0) {
+      const roundOneTopId = roundOneEvidence[0] as string;
+      const topCandidate = candidates.find((candidate) => candidate.id === roundOneTopId);
+      if (topCandidate) {
+        const ceiling = topCandidate.score * 0.98;
+        const bridgeIds = new Set(bridgeLegHits.map((hit) => hit.id));
+        let capped = false;
+        for (const candidate of candidates) {
+          if (candidate.id === roundOneTopId || !bridgeIds.has(candidate.id)) continue;
+          if (candidate.score > ceiling) {
+            candidate.score = ceiling;
+            capped = true;
+          }
+        }
+        if (capped) candidates.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+      }
+    }
+    // Global sensemaking: broad / aggregation questions must cover themes, not
+    // return the third chunk of the document already ranked #1. Chunks beyond
+    // the second from one source drop below distinct high-scoring sources.
+    if (k >= GLOBAL_DIVERSITY_MIN_K && GLOBAL_QUERY_PATTERN.test(query)) {
+      const perSource = new Map<string, number>();
+      for (const candidate of candidates) {
+        const sourceKey =
+          candidate.type === "evidence"
+            ? (evidenceVisible.get(candidate.id)?.source_uri ??
+              evidenceVisible.get(candidate.id)?.source_class ??
+              candidate.id)
+            : `belief:${beliefsVisible.get(candidate.id)?.claim_key ?? candidate.id}`;
+        const count = perSource.get(sourceKey) ?? 0;
+        perSource.set(sourceKey, count + 1);
+        if (count >= GLOBAL_MAX_PER_SOURCE) {
+          candidate.score *= GLOBAL_DUPLICATE_SOURCE_PENALTY;
+        }
+      }
+      candidates.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+    }
 
     let reranked = false;
     let rerankMs = 0;
@@ -3663,6 +4251,102 @@ export class CortexEngine {
 
   // ---- graph inspection ----
 
+  /**
+   * Graph community detection over curated `entities`/`relations` plus the
+   * derived `auto_entity_links` co-occurrence graph.
+   *
+   * Nodes are entities and evidence items; edges are curated relations, curated
+   * subject→entity links and derived passage→name mentions. Label propagation
+   * (≤15 deterministic rounds) groups the connected themes, which is what the
+   * `/ui` inspector renders as community clusters and what global recall uses
+   * as a cohesion signal.
+   */
+  detectCommunities(scopeId: string): GraphCommunity[] {
+    const scope = this.requireScope(scopeId);
+    return detectCommunities(this.buildCommunityGraph(scope.id), {
+      maxIterations: COMMUNITY_MAX_LABEL_PROPAGATION,
+    });
+  }
+
+  private buildCommunityGraph(scopeId: string): {
+    nodes: CommunityGraphNode[];
+    edges: CommunityGraphEdge[];
+  } {
+    const nodes = new Map<string, CommunityGraphNode>();
+    const edges: CommunityGraphEdge[] = [];
+    const entityCount = { value: 0 };
+    const evidenceCount = { value: 0 };
+    const addEntity = (id: string, label: string): boolean => {
+      if (nodes.has(id)) return true;
+      if (entityCount.value >= COMMUNITY_MAX_ENTITY_NODES) return false;
+      nodes.set(id, { id, type: "entity", label });
+      entityCount.value += 1;
+      return true;
+    };
+    const addEvidence = (id: string): boolean => {
+      if (nodes.has(id)) return nodes.get(id)?.type === "evidence";
+      if (evidenceCount.value >= COMMUNITY_MAX_EVIDENCE_NODES) return false;
+      nodes.set(id, { id, type: "evidence" });
+      evidenceCount.value += 1;
+      return true;
+    };
+    const addEdge = (source: string, target: string, weight: number): void => {
+      if (edges.length >= COMMUNITY_MAX_EDGES) return;
+      if (source === target || !nodes.has(source) || !nodes.has(target)) return;
+      edges.push({ source, target, weight });
+    };
+
+    for (const row of this.writeGateway.all<{ id: string; name: string }>(
+      "SELECT id, name FROM entities WHERE scope_id = ? ORDER BY id",
+      [scopeId],
+    )) {
+      addEntity(row.id, row.name);
+    }
+    for (const row of this.writeGateway.all<{
+      from_entity_id: string;
+      to_entity_id: string;
+      weight: number | null;
+    }>("SELECT from_entity_id, to_entity_id, weight FROM relations WHERE scope_id = ?", [scopeId])) {
+      addEntity(row.from_entity_id, row.from_entity_id);
+      addEntity(row.to_entity_id, row.to_entity_id);
+      addEdge(row.from_entity_id, row.to_entity_id, row.weight ?? 1);
+    }
+    for (const row of this.writeGateway.all<{
+      subject_type: string;
+      subject_id: string;
+      entity_id: string;
+    }>("SELECT subject_type, subject_id, entity_id FROM entity_links WHERE scope_id = ?", [scopeId])) {
+      if (row.subject_type !== "evidence") continue;
+      if (!addEvidence(row.subject_id)) continue;
+      if (!addEntity(row.entity_id, row.entity_id)) continue;
+      addEdge(row.subject_id, row.entity_id, 1);
+    }
+    // Derived bipartite graph: only names seen by ≥2 passages can bridge two
+    // documents, so the single-mention tail (the majority of a large corpus)
+    // never enters the community graph.
+    for (const row of this.writeGateway.all<{
+      normalized_name: string;
+      display_name: string;
+      owner_id: string;
+      weight: number;
+    }>(
+      `SELECT l.normalized_name, l.display_name, l.owner_id, l.weight
+         FROM auto_entity_links l
+         JOIN auto_entity_stats s
+           ON s.scope_id = l.scope_id AND s.normalized_name = l.normalized_name
+        WHERE l.scope_id = ? AND s.doc_freq >= 2
+        ORDER BY l.normalized_name, l.owner_id
+        LIMIT ${COMMUNITY_MAX_AUTO_ROWS}`,
+      [scopeId],
+    )) {
+      const entityNodeId = `${AUTO_NODE_PREFIX}${row.normalized_name}`;
+      if (!addEntity(entityNodeId, row.display_name)) continue;
+      if (!addEvidence(row.owner_id)) continue;
+      addEdge(entityNodeId, row.owner_id, row.weight > 0 ? row.weight : 1);
+    }
+    return { nodes: [...nodes.values()], edges };
+  }
+
   private buildWhy(beliefId: string, depth: number, seen: Set<string>): WhyNode | undefined {
     if (seen.has(beliefId) || depth > 8) return undefined;
     seen.add(beliefId);
@@ -3750,6 +4434,16 @@ export class CortexEngine {
         derivations: count("derivations"),
       },
     };
+    // Real graph communities, so the `/ui` Inspector's Community Clusters view
+    // renders detected themes instead of an empty placeholder.
+    const communities = summarizeCommunities(
+      detectCommunities(this.buildCommunityGraph(scope.id), {
+        maxIterations: COMMUNITY_MAX_LABEL_PROPAGATION,
+      }),
+      8,
+      6,
+    ).slice(0, INSPECT_COMMUNITY_LIMIT);
+    if (communities.length > 0) result.communities = communities;
 
     const normalizedQuery = normalizeValueText(typeof query === "string" ? query : (query?.entity ?? ""));
     if (normalizedQuery.length > 0) {
@@ -4345,6 +5039,7 @@ export class CortexEngine {
   }
 
   async importSyncBundle(bundle: SyncBundle, signer?: PrincipalKeypair): Promise<SyncImportResult> {
+    this.tokenDocFreqCache.clear();
     if (!bundle || !bundle.scopeId) {
       throw new CortexError("sync.invalid_bundle", "bundle.scopeId is required");
     }

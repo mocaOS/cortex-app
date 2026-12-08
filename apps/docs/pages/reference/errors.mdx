@@ -1,0 +1,129 @@
+---
+title: Errors
+description: The stable tool error codes, the REST/CLI envelope, how engine codes map to tool codes and how status codes are chosen.
+---
+
+Cortex has one failure vocabulary across MCP, REST and the CLI. Every error
+carries a stable machine `code`, a one-line human `reason`, a `retryable` flag and
+structured `details`. The code is the contract; the message is for humans and may
+be reworded.
+
+## The envelope
+
+REST and CLI failures:
+
+```json
+{
+  "success": false,
+  "error": "one of evidence, belief or value is required",
+  "code": "forget.no_target"
+}
+```
+
+MCP tool failures are a successful JSON-RPC response with `isError: true`:
+
+```json
+{
+  "code": "forget.no_target",
+  "reason": "one of evidence, belief or value is required",
+  "retryable": false,
+  "details": {}
+}
+```
+
+## Tool error codes
+
+These are the normalised codes returned by MCP tools, as published in
+`packages/mcp/TOOLS.md`.
+
+| Code | Meaning | Retryable |
+| --- | --- | --- |
+| `tombstone_blocked` | The value was forgotten and re-ingestion cannot revive it | no |
+| `citations_unresolved` | A cited parent is missing or retracted | no |
+| `cross_scope_parent` | A derivation crosses a scope boundary | no |
+| `scope_unknown` | The scope id does not exist | no |
+| `scope_violation` | A model, endpoint or principal is not allowed in this scope | no |
+| `authority_violation` | A model principal tried to claim human authority | no |
+| `integrity_downgrade_refused` | A write would lower integrity | no |
+| `claim_conflict` | A work order is already claimed | no |
+| `lease_expired` | The caller no longer owns the lease | no |
+| `not_found` | The target does not exist | no |
+| `invalid_argument` | Missing, malformed or contradictory input | no |
+| `conflict_unresolved` | A conflicting belief must be reconciled first | no |
+| `budget_exceeded` | A token, order or scope budget is exhausted | no |
+| `embedder_mismatch` | Query vector space differs from the stored space | no |
+| `equivocation` | The signer asserted incompatible statements | no |
+| `unsupported_action` | The action is not implemented for this record | no |
+| `internal_error` | Unexpected failure | yes |
+
+`internal_error` is the seventeenth, retryable fallback; the sixteen above are
+the published tool contract.
+
+## Engine codes map onto tool codes
+
+The engine raises finer-grained codes. MCP normalises them; REST and the CLI pass
+them through, so an operator can act on the exact cause.
+
+| Engine code | Tool code |
+| --- | --- |
+| `scope.not_found` | `scope_unknown` |
+| `scope.invalid_name`, `belief.empty_claim_key`, `belief.empty_content`, `evidence.empty`, `forget.no_target`, `intent.invalid` | `invalid_argument` |
+| `scope.model_not_allowed`, `scope.endpoint_not_allowed`, `forget.scope_mismatch` | `scope_violation` |
+| `gateway.model_cannot_claim_human_authority` | `authority_violation` |
+| `evidence.invalid_metadata`, `intent.invalid_ttl`, `principal.invalid`, `supersede.no_target`, `supersede.not_later` | `invalid_argument` |
+| `forget.evidence_not_found`, `forget.belief_not_found`, `work_order.not_found`, `derivation.missing_parent` | `not_found` |
+| `work_order.already_claimed` | `claim_conflict` |
+| `work_order.not_lease_owner` | `lease_expired` |
+| `quote.not_found`, `derivation.retracted_parent` | `citations_unresolved` |
+| `derivation.cross_scope` | `cross_scope_parent` |
+| `integrity.downgrade` | `integrity_downgrade_refused` |
+| `conflict.unresolved` | `conflict_unresolved` |
+| `tombstone_blocked` | `tombstone_blocked` |
+
+Any other engine code maps to `invalid_argument` with the original
+`cortex_code` preserved in `details`; a non-Cortex exception becomes
+`internal_error`.
+
+## HTTP status
+
+One function maps codes to status so the CLI and the daemon cannot disagree.
+
+| Status | Codes |
+| --- | --- |
+| `400` | `invalid_*`, `invalid_request`, `invalid_json`, `*.invalid`, `*.empty`, `*.no_target`, `*.no_scope`, `*.invalid_name` |
+| `401` | `unauthorized`, `invalid_api_key` |
+| `403` | Anything starting `approval.`, `gateway.` or `principal.` |
+| `404` | `not_found`, `*.not_found`, `quote_not_found` |
+| `405` | `method_not_allowed` |
+| `409` | `tombstone_blocked`, `work_order.already_claimed`, `work_order.not_lease_owner`, `supersede.*`, `sync.invalid_signature` |
+| `413` | `payload_too_large` |
+| `422` | Every remaining domain error |
+| `500` | `internal_error` |
+| `429` | Reserved for per-scope rate limiting |
+| `501` | Reserved for an unconfigured role |
+
+`nothing_known` is not an error. An unsupported question returns HTTP `200` with
+`status: "nothing_known"`, because abstention is a correct answer.
+
+## CLI exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | Runtime or engine failure |
+| `2` | Usage error (`invalid_request`): bad flag, unknown verb, missing argument |
+
+## What a caller should do
+
+- `scope_violation` and `authority_violation` are policy, not transport: change
+  the principal or the scope policy, do not retry.
+- `claim_conflict` and `lease_expired` are coordination: re-list work orders and
+  claim again with a fresh lease.
+- `embedder_mismatch` is a stored-space problem: re-embed with the configured
+  embedder or recall with the matching `embedderId`.
+- `tombstone_blocked` is intentional: the value was forgotten and must not
+  reappear.
+- `internal_error` is the only code safe to retry blindly.
+
+See [REST API](/guides/rest-api) for the route table and the
+[API reference](/api) for per-operation response codes.

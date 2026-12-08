@@ -1,0 +1,128 @@
+---
+title: Provenance graph
+description: why() walks a belief back to signed evidence, neighbourhood exposes the graph around an entity, and every edge is scope-filtered.
+---
+
+Retrieval answers “what do we know”. Provenance answers “**why should we believe it, and what else does that touch**”. Both are read-only, both are scope-filtered, and both are backed by the same stored rows — no second index, no inferred lineage.
+
+## `cortex_graph` modes
+
+| Mode | Question it answers | Key inputs |
+| --- | --- | --- |
+| `entity` | What is this thing, and what is attached? | `entity`, `kind`, `min_standing` |
+| `neighborhood` | What is around it, one to three hops out? | `entity`, `depth` 1–3 |
+| `why` | Which evidence and beliefs does this belief rest on? | `belief_id` |
+| `contested` | Where do live beliefs disagree, and since when? | `limit` |
+| `stats` | How big is this scope, and how is it shaped? | — |
+| `audit` | Does the chain verify, and from which entries? | `limit` |
+
+All modes accept `scope_id`, `as_of_valid` and `limit`. The response is a graph shape — `nodes[]`, `edges[]` — with each node carrying its `standing` and `integrity_level`, and each edge its relation:
+
+```json
+{
+  "mode": "why",
+  "scope": { "id": "scope:team-platform", "kind": "team" },
+  "truncated": false,
+  "nodes": [
+    { "id": "bl_91c0…", "type": "belief", "label": "Aurora runs on PostgreSQL 16",
+      "standing": "accepted", "integrity_level": "verified_internal" },
+    { "id": "bl_4a71…", "type": "belief", "label": "PostgreSQL 16 is supported until 2028",
+      "standing": "corroborated", "integrity_level": "verified_internal" },
+    { "id": "ev_3f2a…", "type": "evidence", "label": "adr-014-aurora.md",
+      "integrity_level": "verified_internal" }
+  ],
+  "edges": [
+    { "from": "bl_91c0…", "to": "ev_3f2a…", "rel": "asserted_from", "strength": "strict" },
+    { "from": "bl_91c0…", "to": "bl_4a71…", "rel": "derived_from", "strength": "weak" }
+  ]
+}
+```
+
+## `why()` in detail
+
+`why(beliefId)` returns the full derivation tree, not one hop. That is the difference between “this belief cites a document” and “this summary is reproducible from these four evidence records without them”.
+
+```text
+summary bl_91c0  standing=accepted  builder=claude-sonnet/eu-endpoint
+├── strict  belief bl_4a71  PostgreSQL 16 lifecycle
+│    └── strict evidence ev_3f2a  adr-014-aurora.md  quote ✓
+├── strict  evidence ev_7d1e  release-notes-pg16.md  quote ✓
+└── weak    belief bl_0c92  vendor support policy
+     └── strict evidence ev_9b10  vendor-page.html  (integrity=untrusted_external)
+```
+
+Three properties make that tree usable:
+
+1. **Every leaf is evidence, and every quote is checked verbatim.** A tree that cannot reach a live evidence record is not a valid explanation.
+2. **Edge strength is visible.** You can see which parent would invalidate the child (`strict`) and which merely informed it (`weak`).
+3. **Integrity is monotonic down the tree.** The summary cannot be `trusted_human` if the vendor page underneath it is `untrusted_external`.
+
+After a correction, the same call either finds a live support path or shows the severed edge. That is the deterministic check the cascade leaves behind.
+
+## Neighbourhood and bridge detection
+
+`neighborhood` returns the ego-graph around an entity, bounded to depth 3. Behind it sits the same graph the PPR arm walks, so the view and the retrieval cannot disagree:
+
+| Edge | Meaning |
+| --- | --- |
+| `mentions` | evidence or belief names the entity |
+| `relation` | typed, weighted relation between two entities |
+| `derived_from` | belief depends on a belief or evidence |
+| `asserted_from` | belief's quote-bearing evidence |
+| `corroborates` / `contests` | two beliefs share or split a `claimKey` |
+
+Entities are not a single flat table of “things”. The graph is multi-layer on purpose: mention edges (who names what), relatedness edges (PMI-gated co-occurrence), alias edges (`Reisekosten` = “travel expenses”), typed relations, claim edges, and community membership. Each sub-layer carries a provenance stamp — the extractor id, the belief id, or the builder model — so a merged entity can always be traced back to the merge that created it.
+
+Bridge detection is the practical payoff: for a question that needs two entities joined by a hidden hop, a candidate that sits on a short path between two query seeds is boosted inside the existing `0.90–1.15` clamp. It reorders, it cannot admit a candidate, and it cannot beat the abstention floor. See [Retrieval](/concepts/retrieval).
+
+## Entity resolution without a model
+
+The write path runs a deterministic, bilingual extractor over:
+
+- the document title or Markdown heading (weight 2.0 — a titled passage is almost always *about* that name);
+- contiguous proper-noun phrases with interior connectors (`of`, `the`, `von`, `van`);
+- acronyms and hyphenated or alphanumeric identifiers (`GDPR`, `IL-6`, `SARS-CoV-2`, `eu-central-1`).
+
+Mentions are normalised (NFC, casefold, whitespace collapse, homoglyph fold), deduplicated by normalised name, and capped at 24 per document so one hub word cannot inflate a row count. Resolution is exact key → alias bucket → edit distance ≤ 1 on keys of six characters or more. No model, no network, no extraction bill — and it runs for every ingested document, which is why the graph is useful before curation starts.
+
+When a merge changes identity, it is recorded as a `merge_entities` belief with its own `derived_from` edges. A bad merge is therefore a belief you can retract, not an invisible mutation you have to discover.
+
+## Contested, not collapsed
+
+`contested` lists every `claimKey` with more than one live belief, both authors, both quotes and the date the split appeared:
+
+```json
+{
+  "mode": "contested",
+  "contested": [
+    { "claim_key": "deploy-freeze", "belief_ids": ["bl_a1…", "bl_b2…"],
+      "since": "2026-11-30T09:12:00Z" }
+  ]
+}
+```
+
+Two contradictory beliefs coexist. Neither is silently preferred. `recall` returns the accepted view *and* the dissent in `contestedAlternatives`, so a reader sees the disagreement rather than a confident average of it. Superseding requires a later `valid_at`, and the superseded version stays queryable with history enabled.
+
+## Scope is the outer boundary of the graph
+
+Every mode applies the scope predicate before it builds anything:
+
+- a read scope may include its ancestry only where the principal holds a grant on each ancestor;
+- `neighborhood` and `why` never traverse into a scope the caller cannot read — a parent outside the boundary is rejected as `derivation.cross_scope` at write time rather than leaking at read time;
+- `stats` counts only the bound scope.
+
+Background jobs — cascade, rebuild, community summaries — use the same predicate. A consolidation that summarises across a boundary retrieval enforces is a failure, tested as `scope.background_respects_boundary`.
+
+## Reading the inspector
+
+`GET /ui` renders the same graph without a build step: lineage view, live counters, contested claims, and an audit badge. It is read-only by default; approve, retire and forget are explicit human actions behind the curator token.
+
+Try it on seeded data:
+
+```bash
+npx @mocaos/cortex showcase
+# seeds ~/.cortex-showcase, serves it on 127.0.0.1:8787
+# http://127.0.0.1:8787/ui
+```
+
+Next: [Approval and standing](/concepts/approval-and-standing) explains how a node earns `accepted`, and [The record model](/concepts/record-model) defines the edges shown here.

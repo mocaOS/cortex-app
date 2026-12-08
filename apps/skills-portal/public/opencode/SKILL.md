@@ -101,6 +101,33 @@ OpenCode reads `.opencode/skills/<id>/SKILL.md`, `.claude/skills`, `.agents/skil
 The HTTP catalog shape is `index.json` plus `<base>/<name>/<file>`, which is exactly what
 `cortexskills.org` serves.
 
+### Adapter helpers — `@mocaos/cortex-opencode`
+
+Generate the config, the commands and the recall/checkpoint plugin from one package:
+
+```bash
+npm i @mocaos/cortex-opencode
+```
+
+```ts
+import {
+  buildOpenCodeConfig,
+  mergeOpenCodeConfig,
+  buildOpenCodeInstallCommands,
+  createOpenCodeCortexPlugin,
+} from "@mocaos/cortex-opencode";
+
+const config = buildOpenCodeConfig({ transport: "both", codemode: false });
+const merged = mergeOpenCodeConfig(existingOpencodeJson, config); // providers/agents survive
+console.log(buildOpenCodeInstallCommands({ baseUrl: "http://127.0.0.1:8787" }).commands);
+
+export const CortexMemory = createOpenCodeCortexPlugin({ dbPath: ".cortex/scope.db" });
+```
+
+`npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a opencode` is the verified
+one-command skill install; `opencode mcp add cortex --url http://127.0.0.1:8787/mcp --header
+'X-API-Key={env:CORTEX_API_KEY}'` is the verified one-command MCP install.
+
 Hide a skill from auto-selection while keeping it invocable:
 
 ```yaml

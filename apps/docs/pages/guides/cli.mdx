@@ -1,0 +1,192 @@
+---
+title: CLI reference
+description: Every cortex verb, its flags and exit codes — init, serve, record, recall, assert, forget, governance, feeders and sync.
+---
+
+The `cortex` binary is the whole product in one executable: onboarding, the local
+daemon, the write and read paths, governance, background compilation, feeders and
+replication. Every verb prints human text by default and one JSON object with
+`--json`. The same handlers back the HTTP daemon, so the CLI and the API can
+never disagree.
+
+```bash
+cortex --help
+cortex --version
+```
+
+## Global options
+
+| Option | Meaning |
+| --- | --- |
+| `--json` | Machine-readable JSON on stdout |
+| `--dir <dataDir>` | Data directory (default `~/.cortex`, or `CORTEX_DATA_DIR`) |
+| `--db <path>` | Explicit SQLite database path (default `<dataDir>/cortex.db`) |
+| `--scope <id>` | Scope id (default `scope:private`) |
+| `--principal <id>` | Principal id used on first `init` |
+| `-h`, `--help` | Usage |
+| `-V`, `--version` | Version |
+
+Non-JSON stdin is ignored; JSON on stdin is merged under explicit flags, which is
+how harnesses hand Cortex a structured payload.
+
+## Verbs
+
+| Verb | What it does | Main flags |
+| --- | --- | --- |
+| `init` | Create `identity.json`, `cortex.db` and `scope:private` | `--principal`, `--dir`, `--json` |
+| `serve` | Start the local HTTP + MCP daemon and the `/ui` Inspector | `--port`, `--host`, `--api-key`, `--curator-token`, `--curator-id` |
+| `showcase` | Seed a rich demo swarm and launch the Inspector | `--port`, `--host`, `--seed-only`, `--curator-token` |
+| `record <text>` | Record immutable, signed Evidence | `--source-uri`, `--source-class`, `--idempotency-key`, `--valid-at`, `--metadata`, `--integrity` |
+| `recall <query>` | Evidence-first, fenced recall | `--k`, `--max-tokens`, `--min-standing`, `--as-of`, `--include-history` |
+| `assert` | Assert, corroborate, supersede or contest a belief | `--claim-key`, `--content`, `--kind`, `--operation`, `--derived-from`, `--quote`, `--entity`, `--relation` |
+| `forget` | Retract with a value-keyed tombstone | `--evidence`, `--belief`, `--value`, `--reason`, `--shred` |
+| `graph [query]` | Inspect entities, contested beliefs and `why` lineage | positional query, `--entity`, `--belief-id`, `--depth`, `--scope` |
+| `work [list\|add\|claim\|submit]` | Coordinate work orders and knowledge leases | `--status`, `--kind`, `--lease-owner`, `--operation`, `--ttl-ms`, `--result` |
+| `watch [list\|add\|intent\|handoff]` | Local watches, intents and handoffs | `--since-seq`, `--query`, `--subject`, `--content`, `--ttl-ms`, `--to`, `--note`, `--belief` |
+| `scopes [list\|create]` | Inspect or create scopes and policies | `--name`, `--kind`, `--id` |
+| `verify` | Verify the Ed25519 audit hash chain offline | `--scope` |
+| `approve <beliefId>` | Off-agent human approval of one exact `payloadHash` | `--curator-id` |
+| `worker` | Drain governed work orders with `CORTEX_BUILDER_*` | `--concurrency`, `--max-tokens`, `--max-orders` |
+| `ingest-git <repoPath>` | Feed a git repository into signed evidence | `--work-orders` |
+| `watch-dir <dirPath>` | Feed a directory once or continuously | `--once`, `--work-orders` |
+| `export-md <outDir>` | Export the scope as an OKF v0.2 Markdown vault | `--scope` |
+| `import-v1 <zipOrDir>` | Import a Cortex v1 library losslessly | `--dry-run`, `--include-collections` |
+| `sync` | Live bidirectional HTTP sync with a peer daemon | `--peer`, `--direction`, `--since-seq`, `--api-key` |
+| `health` | One-shot daemon health check | `--json` |
+
+`export` is accepted as an alias for `export-md` by the dispatcher.
+
+### `init` and `serve`
+
+```bash
+cortex init --dir ./.cortex
+cortex serve --dir ./.cortex --port 8787 --host 127.0.0.1
+```
+
+`serve` binds loopback by default. `--api-key` makes the key mandatory on every
+route except the Inspector and the curator queue; without it, loopback requests
+are the implicit owner. The `--curator-token` credential protects only
+`POST /v1/approve` and the curator queue, never the agent write path.
+
+### `record`
+
+```bash
+cortex record "Deploys happen on Fridays." \
+  --source-uri docs://runbook/deploy \
+  --source-class docs \
+  --idempotency-key runbook-deploy-1
+```
+
+Repeating an `--idempotency-key` returns the stored response with
+`"deduplicated": true` and writes nothing.
+
+### `recall`
+
+```bash
+cortex recall "when do deploys happen?" --k 8 --max-tokens 2000
+cortex recall "deploy day" --as-of 2026-01-01T00:00:00Z --include-history
+```
+
+Recall is evidence-first: `items[]` lists evidence before beliefs, belief items
+carry `standing` and `citations`, every item has `score` and `instruction:
+false`, and the answer is fenced in `fencedContext`. When nothing clears the
+relevance floor the status is `nothing_known` rather than filler.
+
+### `assert`
+
+```bash
+cortex assert --claim-key deploy.day --content "Deploys happen on Fridays." \
+  --kind fact --derived-from <evidenceId> \
+  --quote "Deploys happen on Fridays."
+```
+
+Operations are `add` (default), `corroborate`, `supersede` and `contest`. A
+supersede keeps the same claim key and a later `--valid-at`; the earlier version
+stays queryable with `--as-of`.
+
+### `forget`
+
+```bash
+cortex forget --evidence <evidenceId> --reason "deploy day moved" --shred
+```
+
+Forget retracts the target, cascades through beliefs that depend on it,
+tombstones the normalised value so re-extraction cannot smuggle it back, and —
+with `--shred` — destroys the encryption key. Beliefs with independent support
+survive.
+
+### `graph`
+
+```bash
+cortex graph deploy.day
+cortex graph why --belief-id <beliefId> --depth 3
+```
+
+### `work`, `watch`, `scopes`
+
+```bash
+cortex work list --status open
+cortex work add --kind compile_summary --operation '{"scope":"team:docs"}'
+cortex work claim <workOrderId> --ttl-ms 600000
+cortex work submit <workOrderId> --result @result.json
+cortex watch add "deploy freeze" --since-seq 42
+cortex watch intent "release checklist" --ttl-ms 3600000
+cortex scopes create "Team docs" --kind team --id team:docs
+```
+
+### Governance
+
+```bash
+cortex approve <beliefId> --curator-id human:rene
+cortex verify --scope team:docs
+```
+
+`approve` signs with the separate curator keypair at `<dataDir>/curator.json`, so
+the agent principal can never claim human authority. `verify` recomputes the
+hash chain offline.
+
+### Feeders, export and sync
+
+```bash
+cortex ingest-git /path/to/repo --work-orders
+cortex watch-dir /path/to/vault --once --work-orders
+cortex export-md ./knowledge-vault
+cortex sync --peer http://127.0.0.1:8788 --direction both
+```
+
+The feeders chunk structurally, diff by deterministic chunk id, and retract
+evidence for content that disappeared. See
+[git and folder feeding](/examples/git-and-folder-feeding).
+
+### `worker`
+
+```bash
+CORTEX_BUILDER_BASE_URL=http://localhost:11434/v1 \
+CORTEX_BUILDER_MODEL=qwen3-coder \
+cortex worker --concurrency 2 --max-tokens 64000 --max-orders 20
+```
+
+`worker` stops before dispatching the next order when a budget is exhausted and
+reports `stopReason: "budget_exhausted"`. Without builder variables it is a
+Tier 0 no-op by design, not an error at startup.
+
+### `showcase`
+
+```bash
+cortex showcase --port 8787
+```
+
+Seeds a multilingual demo swarm — evidence, beliefs, contested claims, entities,
+relations, watches, intents, handoffs, work orders and an audit chain — then
+serves the Inspector at `/ui` with a printed curator token.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success (warnings allowed) |
+| `1` | Runtime failure |
+| `2` | Usage error: bad flag, unknown verb, missing argument |
+
+Every failure is a single `{success:false, error, code}` envelope with `--json`;
+see [errors](/reference/errors).

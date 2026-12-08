@@ -1,0 +1,26 @@
+# Nixpacks build configuration for the Cortex v2 docs site (Coolify → docs.cortex.eco).
+#
+# Why this file exists
+# --------------------
+# Nixpacks' Node provider installs npm from railwayapp/nix-npm-overlay, which it
+# fetches UNPINNED from that overlay's `main` branch at build time. On 2026-07-07
+# the overlay's `npm-9.9.4` derivation began failing to build — it dies in
+# `installPhase` with no error and exit code 255, aborting every deploy even
+# though nothing in this repository changed.
+#
+# nixpacks' default setup packages for a Node app are:
+#     ["nodejs_18", "npm-9_x", "openssl"]   (Node forced to 22 via Coolify env)
+# The `npm-9_x` entry is the broken overlay build. Overriding `nixPkgs` REPLACES
+# the whole array (a bare list replaces; only the "..." spread preserves), so we
+# restate the set WITHOUT the overlay npm. The full `nodejs_22` package already
+# bundles npm 10.x, which runs the auto-detected install.
+#
+# `nodejs_22` (not 18) matches zudoku's `engines.node >= 22.22.0` and the v2 CI
+# `NODE_VERSION=22`. The install / build / start phases are left to nixpacks'
+# auto-detection; this app builds from `apps/docs` with `bun install` in the
+# workspace root and `bun run --cwd apps/docs build` (see README).
+#
+# Build env for the deploy: DOCS_URL=https://docs.cortex.eco so llms.txt links
+# are absolute and pagefind/sitemap URLs are not localhost.
+[phases.setup]
+nixPkgs = ["nodejs_22", "openssl"]

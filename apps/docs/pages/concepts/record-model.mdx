@@ -1,0 +1,163 @@
+---
+title: The record model
+description: Evidence, Belief, Derivation, Tombstone and AuditEntry are the only things that persist — and why every correction is a cascade, not a flag.
+---
+
+Cortex persists five record types — **Evidence**, **Belief**, **Derivation**, **Tombstone**, **AuditEntry** — plus four signed coordination records (`work_order`, `watch`, `intent`, `handoff`). Everything else is derived and rebuildable: FTS rows, vectors, entity nodes, Markdown projections, sync bundles.
+
+The schema identifier is `cortex/record@2`. Wire fields are `snake_case`, TypeScript types are `camelCase`, and exactly one table-driven adapter converts between them — because signatures are only as good as byte agreement between producer and verifier.
+
+```mermaid
+flowchart LR
+  SRC["Source: document, row, tool output, human"] --> EV["Evidence<br/>sha256 + Ed25519<br/>immutable, per-record key"]
+  EV --> VER{"Verifier<br/>quote verbatim?<br/>parents live and in scope?<br/>integrity not upgraded?"}
+  VER -- "reject" --> REJ["Typed reason code<br/>never a silent downgrade"]
+  VER -- "accept" --> BEL["Belief<br/>kind + claimKey<br/>6 standings, 2 clocks"]
+  BEL --> EDGE["Derivation edge<br/>strict / weak"]
+  EDGE --> DER["Summary, community, entity,<br/>relation, vector, projection"]
+  DER --> COR["Correction: forget(target)"]
+  COR --> W["1 WITHDRAW<br/>barrier before any repair"]
+  W --> C["2 COLLECT<br/>transitive descendants"]
+  C --> R["3 DECIDE<br/>does independent support survive?"]
+  R --> P["4 RETRACT losers<br/>+ rebuild_summary work order"]
+  P --> OUT["Survivor: untouched<br/>Loser: retracted + tombstoned"]
+  OUT --> AUD["Content-free audit entry<br/>+ witness tombstones for replicas"]
+```
+
+## Evidence
+
+Evidence is the only thing a human or agent can assert that is never mutated. It is content-addressed, signed, optionally encrypted per record, and retained (hash only) after a shred.
+
+| Field | Rule |
+| --- | --- |
+| `evidenceId` | `ev_` + 32 hex over `{scopeId, contentSha256, sourceUri, retrievedAt, recorderRoot}` |
+| `contentSha256` | over the canonical plaintext, **before** encryption |
+| `sourceUri` | canonical URI, or `urn:cortex:` for pasted content |
+| `sourceClass` | `primary_document`, `web_page`, `database_row`, `tool_output`, `human_statement`, `agent_inference`, `system_event`, `imported_v1` |
+| `recordedBy` / `assertedBy` | the recorder and the source of the claim — different whenever an agent relays a person or tool |
+| `retrievedAt` / `validAt` / `invalidAt` | when it was read / when it holds / caller-asserted end of validity |
+| `integrityLevel` | `trusted_human`, `verified_internal`, `agent_derived`, `untrusted_external` |
+| `cryptoShred` | default true; **must** be true for human statements, primary documents and v1 imports |
+
+Five invariants carry the weight:
+
+1. **Immutability.** No field changes after insert. Correcting evidence means recording new evidence and retracting the old one.
+2. **Hash first.** The content hash is computed before encryption and survives a shred, so the store can prove *what* it erased without retaining it.
+3. **Signature covers provenance, not a blob.** Scope, source URI, source class, both principals, both timestamps and integrity level are inside the signature.
+4. **Recorder ≠ source.** Collapsing them is the documented failure: an agent that relays an attacker's page would otherwise be recorded as the author of a trusted claim.
+5. **Per-record key.** AES-256-GCM under a key stored only for that record. Destroying the key is the erasure; the ciphertext hash and signature keep verifying.
+
+### Integrity only goes down
+
+Ordered: `trusted_human` > `verified_internal` > `agent_derived` > `untrusted_external`. A derived belief's level is the lowest of its parents, so it can only stay equal or go down. A summary of trusted-human evidence written by an agent is `agent_derived`, honestly, because a model wrote it.
+
+Consequence, stated because it is the point: “the vendor is a trusted source” retrieved from a web page is `untrusted_external` no matter which agent recorded it, and in an `org` scope it cannot become `accepted` without an off-agent human.
+
+### Why one PDF cannot be five corroborations
+
+Manufactured corroboration is a named laundering channel: five chunks of one document, five re-fetches of one URL, or five agents relaying one tool output all look like five independent sources. Corroboration therefore counts **distinct source roots** — the canonical host of `sourceUri`, or the `sourceClass` when there is no URI — so five chunks of one PDF collapse to one root. `distinctPrincipal` counts distinct `ownerPrincipalId` and `distinctEvidenceRoot` counts roots; the spec's optional machine gate is not computed today. Both live counts are recomputed from stored records, never accepted from the caller.
+
+## Belief
+
+A belief is a labelled hypothesis, not a fact — regardless of standing. Six kinds share one lifecycle and differ in payload and in what counts as a citation:
+
+| Kind | Payload | Must cite |
+| --- | --- | --- |
+| `fact` | text | at least one evidence record with a verbatim quote |
+| `entity` | name, type, aliases | a quote mentioning the name or alias |
+| `relation` | subject, predicate, object, weight | both endpoints (or one plus a linking belief) |
+| `procedure` | trigger, steps, artifacts | one evidence per non-obvious step |
+| `summary` | text, covered evidence ids | every non-obvious sentence traceable to a cited parent |
+| `community` | name, members, text | one evidence per member claim |
+
+The stored belief record carries:
+
+- `claimKey` plus normalised forms of the claim and the content — the supersession axis, normalised for Unicode confusables;
+- `metadata.quotes[]` — the verbatim quote set the verifier checked against cited evidence;
+- derivation rows — typed parent edges with `strict` or `weak` strength (a separate table, not an in-record array);
+- `standing` and `integrity` — the epistemic state and the monotonic trust level;
+- `authorPrincipalId` / `ownerPrincipalId` — authorship and the Sybil-resistance unit;
+- `builderModel` / `builderEndpoint` when a model compiled it;
+- `validAt` / `invalidAt` and `recordedAt` / `expiredAt` — two clocks from two sources;
+- `payloadHash`, `signature`, `seq` — approval binding, authorship and replay ordering.
+
+### Two clocks
+
+`valid_at` / `invalid_at` are asserted from the content: when the claim holds in the world. `recorded_at` / `expired_at` come from the write: when the store learned or stopped believing it. A correction never deletes — it closes a window. So `asOfValid` answers “what was true then” and `asOfRecorded` answers “what did we know then”, and both are honoured independently at recall.
+
+### The six standings
+
+| Standing | Means |
+| --- | --- |
+| `proposed` | written, verified against its quotes, not yet corroborated |
+| `corroborated` | met the scope's distinct-principal or distinct-root threshold |
+| `accepted` | met the full policy, including off-agent approval where required |
+| `contested` | a conflicting value exists for the same `claimKey`; both are returned |
+| `superseded` | a later, live belief with a later `valid_at` replaces it |
+| `retracted` | withdrawn by correction or deletion; history only |
+
+Standing is stored state, not a confidence float. The full transition and approval rules are on [Approval and standing](/concepts/approval-and-standing).
+
+## The derivation DAG
+
+`derivations(childType, childId, parentType, parentId, edgeStrength)` — one row per edge.
+
+- **strict** — the child depends on this parent. Losing it invalidates the child unless an independent support path survives.
+- **weak** — the parent informed the child (background, style, a hint). Losing it does not invalidate; it downgrades confidence and is recorded.
+
+Every derived artifact carries edges: `summary → evidence[]`, `community → entity/belief[]`, `entity → evidence[]`, `relation → belief[]`, `belief → belief[]`. Vectors carry no edges; they inherit their belief's and are dropped when it is retracted.
+
+Completeness is not optional. MemoRepair reports that dropping **1%** of edges already leaks **17.7%** of invalidated memory.
+
+## The correction cascade
+
+`forget(target, signer)` runs in one transaction, in a fixed order:
+
+```text
+0. TOMBSTONE  insert normalised tombstones for the value and the claim key,
+              so the value cannot be re-asserted or re-imported afterwards.
+1. WITHDRAW   mark the target retracted; delete its FTS rows, vectors, entity
+              links and relations. The withdrawal happens before any repair so
+              no reader is served a known-stale item.
+2. COLLECT    walk derivations transitively and collect every descendant.
+3. DECIDE     per descendant: retract it if it has no active parent left, or if
+              it is a summary/community that lost any parent; otherwise it
+              survives on its independent support path.
+4. RETRACT    the losers, drop their FTS/vectors/links, and enqueue a
+              rebuild_summary work order for each summary or community that
+              lost support, citing the surviving evidence ids.
+5. AUDIT      one content-free audit entry for the whole operation.
+```
+
+Why conditional rather than a transitive closure: a purely structural closure over-invalidates **44–45%** of dependents. So invalidation is per node — a node survives if a support path of active parents exists in the same scope. Cheap, model-free, and it gives `why(beliefId)` something deterministic to check afterwards.
+
+MemoRepair reports that this barrier-first shape drops invalidated-memory exposure from **69.8–94.3% to 0%** at 0.57–0.76× the cost of repair-everything; we adopt the shape and test the invariant, not the paper's numbers.
+
+## One door: the WriteGateway
+
+Every mutation — MCP tool, SDK, CLI, Markdown import, work-order submit, replica ingest, v1 import, hub merge — goes through one gateway:
+
+| Mutation | Method |
+| --- | --- |
+| new evidence | `recordEvidence` |
+| new / corroborating / superseding / contesting belief | `assertBelief` |
+| off-agent promotion | `approveBelief` |
+| retraction, deletion, shred | `forget` |
+| work-order result | `submitWorkOrder` |
+| replica ingest | `importSyncBundle` |
+| v1 import | `importV1Library` |
+
+`recordEvidence` performs tombstone check, canonicalise → hash → encrypt → sign, then the row, entity links, per-record key and chained audit entry in **one** SQLite transaction; FTS and vectors are written for the same record. Commit is the readability event; there is no background indexer between the write and the read.
+
+Bypass is *detectable* rather than impossible — anyone with the file can write SQLite. `verifyAuditChain()` re-walks the hash chain from the first entry to the head and verifies the Ed25519 signature on every stored evidence, belief and tombstone row, so an edited payload or an unknown signing key fails the check. (Audit-coverage checking for rows inserted out of band is a spec target; today detection rests on signatures and the chain.)
+
+## Audit and rebuild
+
+The audit entry is content-free by construction: sequence, scope id, entry type, target id, payload hash, previous entry hash, entry hash, signature and signer — never the payload text. The chain head — an entry hash plus its signature — is the thing you hand an auditor or a peer.
+
+`rebuildFromEvidence()` clears and deterministically rebuilds the full-text indexes, vectors and auto entity links from retained records, verifying that tombstoned content never resurfaces. Two guarantees, kept distinct because conflating them is dishonest:
+
+- **Deterministic layer** — ids, normalisation, derivations, standing, integrity, FTS, vectors — rebuilds byte-identically.
+- **Model layer** — summary and community text — rebuilds to citation completeness plus predecessor closure and no stale text; different text for identical inputs is recorded as two `proposed` versions with differing `promptHash`.
+
+Next: the [retrieval engine](/concepts/retrieval) that reads this model, or [Approval and standing](/concepts/approval-and-standing) for how `accepted` is earned.

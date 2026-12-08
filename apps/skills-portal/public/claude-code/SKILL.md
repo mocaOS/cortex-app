@@ -99,6 +99,38 @@ Claude Code walks parent directories to the repo root, so a project install cove
 subdirectories. Plugin skills are namespaced (`/plugin-name:skill-name`); plain skill
 directories are not.
 
+### Adapter helpers — `@mocaos/cortex-claude-code`
+
+Generate `.mcp.json`, the Claude Code hooks and the exact CLI lines instead of hand-editing:
+
+```bash
+npm i @mocaos/cortex-claude-code
+```
+
+```ts
+import {
+  buildClaudeMcpJson,
+  mergeClaudeMcpJson,
+  buildClaudeHooksSettings,
+  buildClaudeInstallCommands,
+} from "@mocaos/cortex-claude-code";
+
+const mcpJson = buildClaudeMcpJson({ transport: "both" }); // URL entries always carry type: "http"
+const merged = mergeClaudeMcpJson(existingMcpJson, mcpJson); // unrelated project servers survive
+
+const settings = buildClaudeHooksSettings({
+  recall: true,       // UserPromptSubmit → fenced `cortex recall --json`
+  checkpoint: true,   // PreCompact → signed `cortex record` before compaction
+});
+
+const commands = buildClaudeInstallCommands({ baseUrl: "http://127.0.0.1:8787" });
+console.log(commands); // claude mcp add --transport http, stdio install, npx skills add
+```
+
+`npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a claude-code` is the verified
+one-command skill install; `claude mcp add --transport http cortex http://127.0.0.1:8787/mcp
+--header "X-API-Key: ${CORTEX_API_KEY}"` is the verified one-command MCP install.
+
 Skill frontmatter fields that matter for Cortex skills: `name`, `description`,
 `when_to_use`, `disable-model-invocation`, `allowed-tools`, `disallowed-tools`, `model`,
 `context: fork`.

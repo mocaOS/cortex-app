@@ -1,0 +1,213 @@
+---
+title: Harness wiring
+description: Verified one-command installs for Pi, Hermes, OpenClaw, OpenCode V2 and Claude Code — one MCP endpoint, one credential contract.
+---
+
+Cortex is a memory layer, not a destination. Every harness below talks to the same eight MCP tools over the same endpoint, and every install is one command plus a config entry.
+
+Start the server once:
+
+```bash
+npx @mocaos/cortex serve
+# MCP  http://127.0.0.1:8787/mcp
+# UI   http://127.0.0.1:8787/ui
+# REST http://127.0.0.1:8787/v1/*
+```
+
+## The credential contract
+
+Identical everywhere. Nothing else is invented per harness.
+
+```bash
+CORTEX_URL=http://127.0.0.1:8787    # default; or https://cortex.example.com
+CORTEX_API_KEY=cortex_rw_…          # optional on loopback, scoped key otherwise
+CORTEX_SCOPE=team_platform          # optional default scope
+```
+
+| Rule | Detail |
+| --- | --- |
+| Remote endpoint | always `{CORTEX_URL}/mcp`, Streamable HTTP, protocol `2026-07-28` |
+| Local endpoint | always `npx -y @mocaos/cortex-mcp`, stdio |
+| Auth header | `X-API-Key`, or `Authorization: Bearer …`; the server accepts either |
+| Loopback | **no key required** — first run must work with `init` and nothing else |
+| Key scopes | `read` / `write` / `manage` × scope; a read key cannot record, a write key cannot approve |
+
+Verify what the server sees before debugging anything else:
+
+```text
+cortex_scopes { "action": "whoami" }
+```
+
+## Pi
+
+Pi is the primary measurable reference harness. The package `@mocaos/cortex-pi` ships the extension (native tools, session brief, pre-compaction checkpoint) and the skills.
+
+```bash
+pi install npm:@mocaos/cortex-pi
+```
+
+Try it without installing:
+
+```bash
+pi -e npm:@mocaos/cortex-pi     # or: pi -e ./packages/adapters/pi
+```
+
+MCP-only wiring, if you prefer the server's tool names:
+
+```json
+// mcp.json
+{
+  "mcpServers": {
+    "cortex": { "url": "http://127.0.0.1:8787/mcp" }
+  }
+}
+```
+
+Lifecycle: `session_start` registers the principal and records a signed `pi_session_start`; `before_agent_start` injects a fenced brief; `turn_end` records the primary turn (subagents and cron skipped); `session_before_compact` writes a durable checkpoint before Pi drops the transcript. State lives in `.cortex/scope.db` beside the project, keys in `.cortex/principals/pi-ed25519.json` (mode `0600`). Override with `CORTEX_DB_PATH` and `CORTEX_SCOPE_ID`.
+
+## Hermes
+
+Hermes is the P0 wedge: a native Python `MemoryProvider` with a **fail-closed** pre-compression checkpoint. Zero Python dependencies — stdlib `urllib` only.
+
+```bash
+D="${HERMES_HOME:-$HOME/.hermes}/plugins/cortex"
+mkdir -p "$D"
+cp packages/adapters/hermes/{__init__.py,client.py,plugin.yaml,README.md} "$D/"
+hermes memory setup     # choose "cortex"
+hermes memory status    # expect: provider=cortex, available
+```
+
+The loader discovers directory providers at `$HERMES_HOME/plugins/cortex/` — **not** `plugins/memory/cortex/`. Then:
+
+```yaml
+# ~/.hermes/config.yaml
+memory:
+  provider: cortex
+
+compression:
+  checkpoint_required: true    # arms fail-closed checkpoints (default: false)
+```
+
+With the gate armed, `on_pre_compress` (`pre_compress_checkpoint_api_version = 2`) either commits the transcript to Cortex or raises `BLOCKED_MISSING_PREREQUISITE: …` — Hermes then keeps the uncompressed transcript and the compaction is retried. Checkpoints are idempotent: the idempotency key is a SHA-256 digest over normalized user/assistant rows, so a retry upserts instead of duplicating.
+
+```bash
+export CORTEX_URL="http://127.0.0.1:8787"
+export CORTEX_SCOPE="private"
+export CORTEX_API_KEY="cortex_rw_…"   # only if the server enforces auth
+```
+
+Non-secret settings may live in the provider sidecar `$HERMES_HOME/cortex.json` (`url`, `scope`, `cli`, `timeout_s`); secrets stay in `~/.hermes/.env`. When the HTTP server is unreachable the provider falls back to the local `cortex` CLI; disable with `CORTEX_ALLOW_CLI=0`.
+
+## OpenClaw
+
+OpenClaw has no native memory-provider plugin, so Cortex ships the OpenClaw-native shape: a skill, an MCP server in the `mcp.servers` registry, and a cron heartbeat.
+
+```bash
+# 1. skill
+openclaw skills install ./apps/skills-portal/public/openclaw --as cortex
+
+# 2. remote hub, saved under mcp.servers.cortex
+openclaw mcp set cortex '{"transport":"streamable-http","url":"http://127.0.0.1:8787/mcp","headers":{"X-API-Key":"${CORTEX_API_KEY}"},"requestTimeoutMs":60000,"connectionTimeoutMs":15000}'
+
+# 3. prove it starts and lists tools
+openclaw mcp doctor cortex --probe
+```
+
+Offline twin, for an agent that must work without a server:
+
+```bash
+openclaw mcp add cortex --command npx --arg -y --arg @mocaos/cortex-mcp \
+  --env CORTEX_URL=http://127.0.0.1:8787 \
+  --env 'CORTEX_API_KEY=${CORTEX_API_KEY}' \
+  --env CORTEX_SCOPE=private
+openclaw mcp doctor cortex --probe
+```
+
+Config lives in `~/.openclaw/openclaw.json`; merge the generated patch rather than overwriting it so providers, agents, channels and other MCP servers survive. `toolFilter` can hide `forget` from a specific agent.
+
+## OpenCode V2
+
+OpenCode V2 reads `mcp.servers` — never `mcp.<name>` — and `{env:VAR}` references, because `$VAR` stays a literal string.
+
+```bash
+opencode mcp add cortex --url http://127.0.0.1:8787/mcp --header 'X-API-Key={env:CORTEX_API_KEY}'
+opencode mcp list
+```
+
+Equivalent `opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "cortex": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8787/mcp",
+        "oauth": false,
+        "headers": { "X-API-Key": "{env:CORTEX_API_KEY}" },
+        "codemode": false,
+        "timeout": 60000
+      }
+    }
+  }
+}
+```
+
+`codemode: false` keeps `cortex_recall` and friends directly on the tool list instead of behind code-mode dispatch. Add the skill bundle with `npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a opencode`.
+
+## Claude Code
+
+The one rule that breaks an install: a `url` entry in `.mcp.json` **must** carry `"type": "http"`. Without it Claude Code reads the entry as stdio, skips it, and `/mcp` shows a server that never connects.
+
+```bash
+claude mcp add --transport http cortex http://127.0.0.1:8787/mcp
+```
+
+Equivalent project `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "cortex": {
+      "type": "http",
+      "url": "http://127.0.0.1:8787/mcp",
+      "headers": { "X-API-Key": "${CORTEX_API_KEY}" },
+      "timeout": 600000
+    },
+    "cortex-local": {
+      "command": "npx",
+      "args": ["-y", "@mocaos/cortex-mcp"],
+      "env": {
+        "CORTEX_URL": "${CORTEX_URL:-http://127.0.0.1:8787}",
+        "CORTEX_SCOPE": "private"
+      }
+    }
+  }
+}
+```
+
+`${VAR}` and `${VAR:-default}` expand in `command`, `args`, `env`, `url` and `headers`; a bare `$VAR` does not. So committed config keeps `${CORTEX_API_KEY}` as a placeholder. Lifecycle hooks go in `.claude/settings.json` and are pure config — Cortex never rewrites `MEMORY.md`.
+
+## The four lifecycle moments
+
+Every adapter maps the same four events, with the same budgets, because that is what makes shared memory usable instead of noisy.
+
+| Moment | Harness event | Cortex call | Budget |
+| --- | --- | --- | --- |
+| Session start | `session_start`, Hermes `initialize` | `cortex_scopes whoami` + cached brief (counts, contested claims, open work orders) | < 100 ms, ≤ 400 tokens |
+| Pre-turn | `before_agent_start`, Hermes `prefetch` | `cortex_recall`, fenced | < 150 ms, ≤ 2k tokens |
+| Post-turn | `turn_end`, Hermes `sync_turn` | `cortex_record` (primary context only) | < 10 ms, non-blocking |
+| Pre-compaction | `session_before_compact`, Hermes `on_pre_compress` v2 | durable checkpoint, fail closed | must finish before the lossy rewrite |
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Claude Code lists the server but it never connects | missing `"type": "http"` | add it; `streamable-http` is also accepted |
+| Hermes says provider unavailable | provider copied to `plugins/memory/cortex/` | copy to `$HERMES_HOME/plugins/cortex/` |
+| OpenCode tools missing | `mcp.<name>` instead of `mcp.servers.<name>` | use the V2 shape, keep `codemode: false` |
+| `401` from a remote harness | loopback exemption does not apply off-host | set `CORTEX_API_KEY` and the `X-API-Key` header |
+| Health is fine but recall is empty | empty scope, not a bug | expect `nothing_known`; record first |
+
+Next: [MCP tools](/guides/mcp-server) for the exact eight verbs, or [Examples](/examples/mcp-client) for a runnable client.

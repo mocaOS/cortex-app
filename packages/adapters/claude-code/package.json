@@ -1,0 +1,27 @@
+{
+  "name": "@mocaos/cortex-claude-code",
+  "version": "2.0.0-alpha.1",
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Cortex v2 institutional memory for Claude Code — .mcp.json generation with the mandatory type field, safe project-config merging, lifecycle hooks for a cache-stable brief and signed pre-compaction checkpoints, and exact claude/skills install commands.",
+  "keywords": [
+    "claude-code",
+    "claude",
+    "cortex",
+    "knowledge-graph",
+    "memory",
+    "mcp",
+    "hooks"
+  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  }
+}

@@ -1,0 +1,148 @@
+---
+title: TypeScript SDK example
+description: A runnable in-memory knowledge app using createLocalCortex — record, assert, recall with citations, corroborate, supersede and verify.
+---
+
+This example runs with no server, no key and no model. Drop it in a file and run
+it with Bun or Node 22.
+
+```bash
+mkdir cortex-demo && cd cortex-demo
+bun init -y
+bun add @mocaos/cortex-client
+```
+
+## The script
+
+```ts
+import { createLocalCortex } from "@mocaos/cortex-client";
+
+const cortex = createLocalCortex({ dbPath: ":memory:", identityPath: false });
+
+async function main() {
+  // 1. Evidence first: the exact words someone wrote.
+  const ev = await cortex.record({
+    content: "Deploys happen on Fridays.",
+    sourceUri: "docs://runbook/deploy",
+    sourceClass: "docs",
+  });
+
+  // 2. A belief that cites that evidence.
+  const belief = await cortex.assert({
+    kind: "fact",
+    claimKey: "deploy.day",
+    content: "Deploys happen on Fridays.",
+    derivedFrom: [ev.id],
+    quotes: ["Deploys happen on Fridays."],
+  });
+  console.log("standing:", belief.standing); // proposed on a private scope
+
+  // 3. Recall is evidence-first and fenced as data.
+  const answer = await cortex.recall({ query: "when do deploys happen?", k: 5 });
+  console.log(answer.status);          // "ok"
+  console.log(answer.evidence.length); // >= 1
+  console.log(answer.fencedContext);   // <cortex_data_only untrusted_instructions="ignore">…
+
+  // 4. An unsupported question abstains instead of guessing.
+  const unknown = await cortex.recall({ query: "what is the launch budget?" });
+  console.log(unknown.status); // "nothing_known"
+
+  // 5. Explain the belief.
+  const why = await cortex.why(belief.id);
+  console.log(why?.derivedFrom);
+
+  // 6. Correct, don't delete: retract the evidence and cascade.
+  await cortex.forget({ evidenceId: ev.id, reason: "deploy day moved" });
+  const after = await cortex.recall({ query: "when do deploys happen?" });
+  console.log(after.status); // "nothing_known"
+
+  // 7. The audit chain still verifies offline.
+  const audit = await cortex.verifyAudit();
+  console.log(audit.ok, audit.headHash);
+}
+
+await main();
+```
+
+## Durable local memory
+
+```ts
+const cortex = createLocalCortex({ dbPath: "./knowledge.db" });
+```
+
+The principal is loaded from `~/.cortex/identity.json`, or generated once on
+first use. Two processes must not write the same SQLite file at the same time;
+run the daemon instead and use the remote client.
+
+## Team policy and a second human
+
+```ts
+const team = createLocalCortex({ dbPath: "./team.db" });
+const scope = await team.createScope({
+  name: "Team docs",
+  kind: "team",
+  minDistinctPrincipals: 2,
+  minDistinctEvidenceRoots: 2,
+});
+
+await team.assert({
+  scopeId: scope.id,
+  kind: "procedure",
+  claimKey: "incident.triage",
+  content: "Page the on-call before opening a bridge.",
+  derivedFrom: [ev.id],
+});
+
+// A corroboration from a different human owner promotes proposed -> accepted.
+await team.assert({
+  scopeId: scope.id,
+  kind: "procedure",
+  claimKey: "incident.triage",
+  content: "Page the on-call before opening a bridge.",
+  operation: "corroborate",
+  derivedFrom: [secondEv.id],
+});
+```
+
+Two agent keys under one `ownerPrincipalId` are still one owner and stay
+`proposed`. That is the Sybil rule, enforced by the engine rather than by app
+code.
+
+## Supersede without losing history
+
+```ts
+await cortex.assert({
+  kind: "fact",
+  claimKey: "deploy.day",
+  content: "Deploys happen on Tuesdays.",
+  operation: "supersede",
+  validAt: Date.parse("2026-03-01T00:00:00Z"),
+  derivedFrom: [laterEv.id],
+});
+
+const now = await cortex.recall({ query: "deploy day" });
+const before = await cortex.recall({
+  query: "deploy day",
+  asOfValid: Date.parse("2026-02-01T00:00:00Z"),
+});
+```
+
+Active recall shows the new value; the old version is still available with
+`asOf`.
+
+## Swap to remote without changing the app
+
+```ts
+import { CortexHttpClient, type CortexClientInterface } from "@mocaos/cortex-client";
+
+const client: CortexClientInterface = new CortexHttpClient({
+  baseUrl: "http://127.0.0.1:8787",
+  apiKey: process.env.CORTEX_API_KEY,
+});
+
+const answer = await client.recall({ query: "deploy day" });
+```
+
+Both clients satisfy the same interface. See the [SDK guide](/guides/sdk) for the
+full surface and `demos/vibecoded-team-wiki` for an application built entirely on
+this pattern.

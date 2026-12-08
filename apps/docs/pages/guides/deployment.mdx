@@ -1,0 +1,157 @@
+---
+title: Deployment
+description: Run Cortex as a local daemon or a team replica — serve flags, state layout, backups, reverse proxy, and the hub and cortexd roadmap.
+---
+
+Cortex deploys as one process over one SQLite file. There is no external
+database, message broker or model service to operate at Tier 0. The deployment
+question is therefore not "which cluster" but "who shares this scope, and where
+does the file live".
+
+## Local daemon
+
+```bash
+cortex init --dir /srv/cortex
+cortex serve --dir /srv/cortex --host 127.0.0.1 --port 8787
+```
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--host` | `127.0.0.1` | Bind address; loopback keeps the implicit-owner model |
+| `--port` | `8787` | HTTP and MCP port |
+| `--dir` | `~/.cortex` | Data directory |
+| `--db` | `<dir>/cortex.db` | Explicit SQLite path |
+| `--api-key` | unset | Require `X-API-Key` on every `/v1/*` route |
+| `--curator-token` | unset | Separate credential for `POST /v1/approve` |
+| `--curator-id` | `human:curator` | Principal recorded as the approver |
+
+Data-directory layout:
+
+```text
+/srv/cortex/
+  identity.json     # Ed25519 principal, mode 0600
+  curator.json      # separate human/curator keypair, mode 0600
+  cortex.db         # SQLite WAL: evidence, beliefs, audit, vectors
+  cortex.db-wal
+  cortex.db-shm
+```
+
+Back up by copying the directory after a checkpoint, or use SQLite's online
+backup. Restoring the identity alongside the database preserves every signature
+and the audit head.
+
+## Loopback versus network
+
+With no `--api-key`, requests from loopback are the implicit owner. Exposing the
+port past the host is a deliberate act, and it must come with a key:
+
+```bash
+CORTEX_API_KEY=$(openssl rand -hex 32) \
+cortex serve --host 0.0.0.0 --api-key "$CORTEX_API_KEY"
+```
+
+A keyed daemon returns `401` for a missing key and `403` for a wrong one. The
+curator token is separate, so an agent key can never approve its own belief.
+`/ui` is mounted before key enforcement for browser access; the approval action
+inside it still requires the curator credential.
+
+## Reverse proxy
+
+Terminate TLS in front of the daemon and forward the MCP and API paths
+unchanged. A minimal Caddy example:
+
+```text
+cortex.example.com {
+  reverse_proxy 127.0.0.1:8787 {
+    header_up X-Forwarded-For {remote_host}
+  }
+}
+```
+
+nginx equivalent:
+
+```nginx
+server {
+  listen 443 ssl;
+  server_name cortex.example.com;
+  client_max_body_size 32m;
+
+  location / {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_set_header Host $host;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+  }
+}
+```
+
+Notes that avoid support tickets:
+
+- Do not buffer `POST /mcp` responses; streaming and long-running tools behave
+  better with `proxy_buffering off`.
+- Raise the body limit for media-bearing `/v1/record` calls; the transport
+  ceiling is 32 MiB.
+- Preserve `X-API-Key` and `X-Curator-Token`; do not rewrite them into a shared
+  header.
+- Keep the `/ui` path reachable if humans are expected to use the Curator
+  Workbench.
+
+## Replication between replicas
+
+Two daemons exchange signed bundles; they do not share a database file.
+
+```bash
+cortex sync --peer http://127.0.0.1:8788 --direction both --api-key "$PEER_KEY"
+```
+
+Push exports since a sequence number and imports the peer's response; pull does
+the same in the opposite direction. The first contact pins the peer key, so a
+later key swap is refused rather than silently trusted. Scopes, principals,
+tombstones and the audit chain move with the bundle; a deletion propagates as a
+tombstone and is re-applied on import.
+See [sync and replicas](/concepts/sync-and-replicas).
+
+## Upgrade and verify
+
+```bash
+cortex verify --scope team:docs
+cortex health --json
+```
+
+`verify` recomputes the audit hash chain offline; `health` reports counts, scope
+count, principal, model ids and uptime. A schema migration is additive: older
+readers keep working, newer readers rebuild derived tables from retained
+evidence.
+
+## Roadmap: Team Hub and `cortexd`
+
+The always-on hub is the same engine with a different storage adapter, not a
+fourth product.
+
+| Mode | Storage | Ceiling (facts per scope) |
+| --- | --- | --- |
+| `embedded` | local SQLite + WAL | about 1 M |
+| `hub` (SQLite) | one directory on an always-on host | about 2 M |
+| `hub` (Postgres) | PostgreSQL 16+, pgvector, FTS | 100 M |
+| `cortexd` | SQLite, Rust binary | same as its storage |
+
+The hub owns write authority in compliance mode, scope policy, principal binding
+via OIDC, erasure receipts and audit checkpoints. It deliberately does not become
+a hosted multi-tenant SaaS, an ACL mirror, a mandatory hop for solo users, a chat
+runtime or a semantic index in its trust domain — those are named anti-goals, not
+implementation details.
+
+`cortexd` is a static Rust binary that passes the same conformance suite with no
+Node or Bun at runtime. Default target is at most 15 MB stripped, idle RSS at
+most 45 MB and cold start to first recall under 100 ms. It is roadmap, not a
+shipping download today; the contract is that it passes all 40 conformance checks
+before anything else is claimed.
+
+## Definition of done for a deployment
+
+- `cortex health --json` reports the expected scope and model ids.
+- `cortex verify` passes on every scope that serves traffic.
+- A keyed daemon rejects an unkeyed request with `401`.
+- An agent principal cannot approve its own belief.
+- A backup restore reproduces the audit head.
+- Egress hosts are empty at Tier 0, and only the configured origins otherwise.

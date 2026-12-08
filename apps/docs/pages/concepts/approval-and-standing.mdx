@@ -1,0 +1,157 @@
+---
+title: Approval and standing
+description: How a belief earns accepted — scope policies, distinct-principal thresholds, off-agent curator approval and the rejection ledger.
+---
+
+Standing is stored state with a policy snapshot, not a confidence float. A belief is a labelled hypothesis; `accepted` means *this scope's policy was satisfied by these named principals*, and the store can prove which ones.
+
+## The six states
+
+| Standing | Entered when | Still recallable |
+| --- | --- | --- |
+| `proposed` | write verified against quotes, thresholds not met | yes |
+| `corroborated` | partial support: distinct principals or distinct evidence roots, not both required by policy | yes |
+| `accepted` | full policy satisfied, including off-agent approval where required | yes |
+| `contested` | a conflicting value exists for the same `claimKey` | yes, both sides |
+| `superseded` | a later, live belief with a later `validAt` replaces it | history only |
+| `retracted` | withdrawn by correction or deletion | audit only |
+
+Two transitions are one-way by construction and worth spelling out:
+
+- **A model may only demote.** An optional decision model can quarantine a write or mark a cross-`claimKey` pair `contested`. It can never accept, retract or supersede. Only the gateway promotes.
+- **An agent may not approve itself.** `standing: "accepted"` or `approvedByHuman: true` from an agent caller is a `gateway.model_cannot_claim_human_authority` error, not a hint.
+
+## Scope policies
+
+A scope is not a tag; it is a policy plus an isolation boundary. Defaults:
+
+| Setting | `private` | `team:<id>` | `org:<id>` |
+| --- | --- | --- | --- |
+| `minDistinctPrincipals` | 1 | 2 | 2 |
+| `minDistinctEvidenceRoots` | 1 | 2 | 2 |
+| `requireHumanApproval` | false | false | **true** |
+| `autoAcceptCorroborated` | true | true | false |
+
+Resulting behaviour, as implemented:
+
+```text
+private  → accepted on write (there is one owner; asking them to approve themselves is theatre)
+team     → accepted when 2 distinct owners OR 2 distinct evidence roots support the claim;
+           otherwise corroborated (2 supports, one gate) or proposed
+org      → corroborated at best from agent support; accepted only after off-agent approval
+```
+
+A team scope **must have an explicit policy**. Creating one applies the team defaults — two distinct principals, two distinct evidence roots — rather than an implicit "anything goes", because a team-wide default with no threshold is the documented way to reproduce the garbage-dump failure with better metadata.
+
+### Why distinctness is three different counts
+
+| Predicate | Computed as | Blocks |
+| --- | --- | --- |
+| `distinctPrincipal` | `count(distinct coalesce(ownerPrincipalId, principalId))` | five agents under one human counting as five supporters |
+| `distinctEvidenceRoot` | distinct source roots (canonical host, else `sourceClass`) | five chunks of one PDF counting as five sources |
+| `distinctMachine` | `count(distinct machineId)` | optional third gate for org scopes |
+
+A corroborating write from the same `ownerPrincipalId` **adds support but does not raise standing**. That is the Sybil defence: a quorum of agents is not a quorum of principals. Five agents under one human stay `proposed` in a team scope until an independent principal or an independent evidence root arrives.
+
+## Off-agent approval
+
+Promotion to `accepted` in an `org` scope is a human or curator action, bound to the belief's payload hash:
+
+```bash
+cortex approve bl_01H… --curator-id human:curator
+```
+
+```text
+Approved bl_01H… by human:curator → standing=accepted
+```
+
+Over HTTP:
+
+```bash
+curl -sX POST http://127.0.0.1:8787/v1/approve \
+  -H "X-Curator-Token: $CORTEX_CURATOR_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{"beliefId":"bl_01H…","payloadHash":"…"}'
+```
+
+Four rules make that approval mean something:
+
+1. **Separate credential.** `/v1/approve` requires `X-Curator-Token`; the agent `X-API-Key` is rejected with an explicit message.
+2. **Bound to the payload, not the id.** The approval hash covers `{scopeId, claimKeyNorm, valueHash, validAt, derivedFrom}`. Change the content after approval and the approval no longer matches.
+3. **The producer cannot approve itself.** If the curator key is the agent principal it is `approval.same_principal`; an agent-kind signer is `approval.not_curator`.
+4. **`approveBelief` is deliberately not an MCP tool.** The eight tools do not include it, so an agent cannot promote itself by asking nicely. The `/ui` queue and the CLI use the same off-agent path.
+
+The approval appends a signed `belief.approve` audit entry, and `cortex verify` checks it like any other entry.
+
+## Contested
+
+A conflict is stored, not resolved by recency:
+
+```text
+claimKey "deploy-freeze"
+├── bl_a1  "Deploy freeze is active until Monday"   accepted   2026-11-28
+└── bl_b2  "Deploy freeze lifted on Friday"         contested  2026-11-30
+```
+
+`recall` returns the accepted view first and appends the dissent with both authors and both quotes. Superseding — as opposed to contesting — requires a later `validAt`; `supersede_without_later_valid_at` is a write error, because “newer” without a validity claim is just whoever wrote last.
+
+Implicit contradictions detected by an optional decision model are marked `contested` on both sides. A model can flag; only a human decision or a later validity window resolves.
+
+## The rejection ledger
+
+Deleted values must not return. A tombstone is a signed, scoped, monotonically sequenced refusal, and it is a **denylist consulted on every write and every ingest** — not a `deleted_at` column.
+
+What a tombstone blocks:
+
+- re-recording the same content hash;
+- re-asserting the same normalised value for the same `claimKey`;
+- re-importing the same content through a sync bundle, a Markdown projection or a v1 import;
+- re-extraction producing the same claim from a re-fetched source.
+
+Normalisation is a fixed pipeline — NFC, casefold, whitespace collapse, homoglyph fold — so a claim spelled with Cyrillic look-alikes still collides with the original. The ledger itself is never recallable and survives TTL pruning, reindex and restart. That is tested, including a laundering sequence: reject, supersede, restate.
+
+```bash
+cortex forget --value "Deploy freeze is active until Monday" --reason superseded
+cortex forget --belief bl_b2 --shred            # crypto-shred the belief payload too
+```
+
+`forget` returns a cascade report, not a boolean: retracted evidence and beliefs, surviving independent supports, rebuild work orders, the tombstone ids and the audit hash.
+
+## Related rejections
+
+Not every refusal is a tombstone. The write verifier returns typed codes, and the useful ones to know:
+
+| Code | Meaning |
+| --- | --- |
+| `quote_not_found` / `quote.no_evidence_parent` | the quote is not verbatim in the cited evidence, or has no evidence parent |
+| `derivation.unknown_parent` / `derivation.cross_scope` / `derivation.parent_retracted` | a `derivedFrom` id is absent, outside the scope, or dead |
+| `belief.missing_derivation` | a belief was asserted with no `derivedFrom` |
+| `supersede.not_later` / `supersede.no_target` | a supersede without a later `validAt`, or with a missing target |
+| `gateway.model_cannot_claim_human_authority` | an agent supplied `accepted` standing or human approval |
+| `tombstone_blocked` | the value or content hash is under an active tombstone |
+
+The full list with HTTP mappings is on [Errors](/reference/errors).
+
+## Try the whole loop
+
+```bash
+cortex scopes create team:platform --kind team   # team defaults: 2 principals, 2 evidence roots
+cortex assert --scope team:platform --claim-key release-window \
+  --content "Releases ship Friday" --derived-from ev_… --quote "…"
+# → corroborated with one principal, two roots
+
+cortex approve bl_… --curator-id human:curator
+# → accepted, signed, audited, payload-hash-bound
+
+cortex forget --value "Releases ship Friday" --reason retracted
+# → tombstone inserted, dependents cascaded, re-assertion now blocked
+```
+
+Seeded demo of the same governance shape, including a contested claim and a pending curator queue:
+
+```bash
+npx @mocaos/cortex showcase
+# seeds ~/.cortex-showcase, serves it on 127.0.0.1:8787, prints the curator token
+```
+
+Next: [Sync and replicas](/concepts/sync-and-replicas) for how acceptance and tombstones travel, or [Security and erasure](/concepts/security-and-erasure) for the threat model behind these rules.

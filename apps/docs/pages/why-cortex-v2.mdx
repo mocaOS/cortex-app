@@ -1,0 +1,71 @@
+---
+title: Why Cortex v2
+description: What v1 actually was, which failure each v2 decision fixes, and the eight-element wedge with the test that proves it.
+---
+
+Cortex v1 worked, and it is the reason v2 exists. The post-mortem has to be specific or the same mistakes come back under new names.
+
+## The honest state of v1
+
+v1 was a mandatory multi-service stack: Neo4j (~9 GB amd64 image), Next.js, nginx, an in-instance apps platform, a chat harness, and a server-side extraction bill that grew with every document. One `main.py` held roughly 9.9k lines and 157 route decorators. The graph and provenance were real; the packaging was a product to adopt instead of a memory to embed.
+
+The uncomfortable lesson, written down because it drives every decision below: **v1 had more features than any competitor and less defensibility than a git repository of Markdown files — because it had no mechanism for "this belief is wrong now, and here is everything that changed with it."**
+
+## Every change is a named failure
+
+| v1 failure | Evidence from v1 | v2 decision |
+| --- | --- | --- |
+| Wrong layer: an app host, not a memory slice | 13 route decorators for apps, app storage, grants, a bundled chat harness | Delete the app host and chat UI. Own records, retrieval and sync; builders vibecode around MCP/SDK/HTTP/CLI. |
+| Wrong cost structure | LLM extraction on the write path, agent loops inside the server | The engine runs no generative model. Compilation is caller-side work, recorded as `builder.model` + `builder.endpoint`. |
+| Wrong truth model | Document → Chunk → Entity → Community, no belief lifecycle, no per-claim retraction | Evidence + Belief, six standings, two clocks, `derived_from[]`, verbatim quotes. |
+| Wrong correction model | Re-processing reset curation; deleting a document dropped derived links but could not rebuild a summary | Barrier-first cascade: withdraw → rebuild from retained support → republish predecessor-closed, with counterfactual survival. |
+| Wrong tenancy | `collection_id` was a filter; graph legs still leaked global metadata | Scope is a schema key with an acceptance policy, enforced before `k` on every arm including PPR and background jobs. |
+| No authorship | API-key identity plus client-set `source:`/`harness:` tags | Ed25519 per principal, `recorded_by` × `asserted_by` kept distinct, approval bound to a payload hash. |
+| Wrong export | A knowledge-only ZIP with no manifest and no dry run | Lossless signed record export + OKF v0.2 Markdown projection + a `v1-import` that verifies dimensions and refuses rather than corrupts. |
+| Wrong surface | 13 tools including `ask_question` and `upload_document` — the server did the thinking | 8 composable tools: recall, record, assert, forget, graph, work, watch, scopes. |
+
+## The eight-element wedge
+
+Each element names its nearest occupant in the Dec-2026 field and the proof we publish. This is the claim ledger: it is meant to be attacked.
+
+| # | Element | Nearest occupant | Our proof |
+| --- | --- | --- | --- |
+| 1 | **One governed write gateway** for every mutation | Eleven systems carry all seven epistemic marks; zero have one door | `gateway.no_bypass_path` + an in-process module-graph scan and an out-of-band-insert detection test |
+| 2 | **Value-keyed rejection ledger** — scoped, normalised, consulted on write and ingest | 74 systems have some tombstone; none document normalisation or ledger durability | Five tombstone tests including a Unicode look-alike attack and a reject → supersede → restate laundering sequence |
+| 3 | **Dependency edges on every derived artifact** — fact, relation, entity, summary, community, vector, projection, replicated copy | Zep stops at one hop; RisuAI stores one message-id set per summary | `evidence.source_delete_reaches_derived` + rebuild equality + a cascade trace from summary back to quote |
+| 4 | **Cascading correction that survives reindex and re-ingestion** (A→B→A in five shapes) and retraction without replacement | Multi-hop selective forgetting sits at 28% or less for every measured method | The conformance matrix, which names exactly these two cases |
+| 5 | **Contested as stored state**, with visible dissent, never a silent overwrite | Hindsight merges contradictions into one narrative; Lore flags conflicts read-only | `recall` returns the accepted view, the dissent, both authors and both quotes |
+| 6 | **Sybil-resistant acceptance** — distinct principals, evidence roots, machines | Nobody: a quorum of agents is not a quorum of principals | Five agents under one human stay `proposed` in a team scope |
+| 7 | **Deletion that follows a share** — monotonic signed tombstones ahead of content, hash denylist, per-replica receipts | No measured system passes "0 have deletion that follows a share" | `deletion.absent_from_shared_copies` on a real second replica, then re-feed the source |
+| 8 | **Offline-verifiable audit trail** — content-free, hash-chained, signed | Lethe proves one deletion in one store; 0/6 audited products export with provenance | `cortex verify --db ... --keys ...` prints PASS/FAIL and the first divergence index |
+
+Plus the cost element that makes 1–8 adoptable: **zero mandatory server LLM bill**, and the price falls when the caller brings a better model — the inverse of every vendor that runs models inside and bills per token.
+
+## What is not the wedge
+
+Stated plainly, because over-claiming is how this category loses credibility.
+
+| Illusion | Why it dies |
+| --- | --- |
+| "Our file format is the moat" | SQLite's format is public domain; MCP and Agent Skills were both donated to foundations |
+| "Accumulated memory creates data gravity" | Records export cleanly and buyers price portability in; the switching cost is re-deriving trust, not moving bytes |
+| "Benchmark leadership" | The same dataset name has spread 30–45 points between runs; vendor numbers are vendor-run |
+| "A marketplace of knowledge, paid per query" | Organic paid-agent volume is a rounding error and 87% of it sits in ten wallets |
+| "MCP distribution" | 37,000+ servers, 95% free, no ranking by installs — being entrant 37,620 is not distribution |
+| "Feature parity with the leaders" | 796 catalogued systems; parity is the definition of a commodity |
+
+So we lead with the three claims a buyer can test in an afternoon: **correct once, corrected everywhere**, **delete the source and the derivatives are gone**, and **an acceptance an auditor can re-verify without us**.
+
+## What we do not claim
+
+- Not "GDPR compliant" — Cortex is software; it is designed to make Art. 17/16/5(1)(e) *demonstrable*.
+- Not "erasure guaranteed on every replica" — a hostile or offline device can withhold acknowledgement; we ship signed per-replica receipts and a hub-only compliance mode.
+- Not "embeddings are anonymous" — embeddings are derived personal data and are deleted and rebuilt with the payload.
+- Not "more accurate answers" — conflict-preserving memory has been measured to tie collapsed baselines on accuracy; we claim zero stale dependents and auditable dissent.
+- Not "no model involved" — the *server* runs none; the caller's agents do the thinking.
+
+## The buyer
+
+Not a hobbyist who wants a search box. The buyer is the team that already has three or more agents writing into a shared store, one compliance question, and one incident where two agents believed contradictory things for a week.
+
+Ready to test the claims? Start with the [quickstart](/quickstart), then run the record model end to end in [Concepts](/concepts/record-model). The full normative suite is indexed in [Specifications](/reference/specifications).

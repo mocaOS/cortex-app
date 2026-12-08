@@ -1,0 +1,118 @@
+---
+title: Git and folder feeding
+description: Turn a repository or a Markdown vault into signed, incrementally synced evidence — with automatic retraction when content disappears.
+---
+
+Feeders are how existing knowledge enters Cortex without a human retyping it.
+They chunk structurally, sign every chunk as evidence, diff by deterministic
+chunk id on later runs, and retract what disappeared. They work at Tier 0 with
+no model and no network.
+
+## Git repository
+
+```bash
+cortex init --dir ./.cortex
+cortex ingest-git /path/to/repo --scope team:docs --dir ./.cortex
+```
+
+The first run ingests the working tree; later runs diff `lastCommit..HEAD` and
+touch only changed chunks. Enable graph-compilation work orders for a Tier 2
+worker:
+
+```bash
+cortex ingest-git /path/to/repo --work-orders --scope team:docs
+```
+
+State lives at `<git-dir>/cortex-feeders/git-feeder.json`: the last commit and a
+`chunkId -> evidenceId` map. Deleting the state file causes a full re-sync;
+Cortex deduplicates identical content rather than writing duplicates.
+
+## Markdown or Obsidian vault
+
+One incremental sync, then exit:
+
+```bash
+cortex watch-dir /path/to/vault --once --scope team:docs
+```
+
+Continuous, debounced watching until `SIGINT`:
+
+```bash
+cortex watch-dir /path/to/vault --scope team:docs
+```
+
+State lives at `<root>/.cortex/folder-feeder.json`. Add `--work-orders` to enqueue
+`extract_graph` orders while feeding.
+
+## What a chunk is
+
+- Markdown headings and blank-line paragraphs define chunks.
+- Fenced code blocks are atomic: a code sample never splits mid-block.
+- Chunk ids are deterministic hashes of `sourceUri`, the heading breadcrumb and
+  the content.
+
+That determinism is what makes sync cheap: an unchanged chunk keeps its evidence
+id, so no write, no re-embed and no audit entry. Only new or changed chunks are
+signed and embedded.
+
+## Retraction, not amnesia
+
+When a chunk disappears, a file is deleted or a rename removes a source, the
+feeder calls `forget` for the affected evidence. Cortex tombstone the
+normalised value and cascades through beliefs, summaries and graph edges derived
+from it. A fact that merely *mentions* the deleted text does not vanish; a belief
+whose only support was that chunk does. A belief with independent support
+survives.
+
+## From the SDK
+
+```ts
+import { CortexEngine, generateKeypair } from "@mocaos/cortex-core";
+import { FolderFeeder, GitFeeder } from "@mocaos/cortex-feeders";
+
+const engine = new CortexEngine({ dbPath: "./cortex.db" });
+const signer = generateKeypair("service:docs-feeder", "service");
+engine.registerPrincipal(signer);
+
+const notes = new FolderFeeder({
+  root: "/path/to/vault",
+  engine,
+  signer,
+  scopeId: "team:docs",
+  enqueueWorkOrders: true,
+});
+
+await notes.sync();            // initial ingest
+await notes.sync();            // unchanged files: zero writes
+const watcher = notes.watch(); // debounced live sync
+
+const repo = new GitFeeder({
+  repoDir: "/path/to/repo",
+  engine,
+  signer,
+  scopeId: "team:docs",
+});
+
+await repo.sync(); // HEAD, then only git diff <lastCommit>..HEAD
+```
+
+Both feeders have zero dependencies beyond `@mocaos/cortex-core` and `node:*
+builtins. `statePath` overrides the default state file location for hosts that
+keep state outside the watched tree.
+
+## Operating notes
+
+- Feed a scope, not the world. A feeder's `scopeId` is the boundary its evidence
+  can never escape; a cross-scope derivation is refused.
+- Use a service principal (`kind: "service"`) for the feeder so provenance says
+  which automation wrote the record.
+- Keep `sourceUri` stable. It is how a rename is recognised as a move rather than
+  a delete plus an unrelated insert.
+- Run one feeder per directory. Two feeders over the same tree produce competing
+  chunk maps.
+- The feeder does not decide truth. It records evidence; acceptance is a separate
+  governed act.
+
+See the [CLI reference](/guides/cli) for every feeder flag and
+[provenance and graph](/concepts/provenance-graph) for what the derivations
+enable.

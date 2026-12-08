@@ -41,8 +41,8 @@
       "files": [
         {
           "path": "/claude-code/SKILL.md",
-          "sha256": "69265bdd77918f971edf05020193fa13caaa724beca475fa469eaf39a75ad409",
-          "bytes": 5256
+          "sha256": "931c1d58454a1df4d89b31647643af716d1bb8ae89ec3d2166ad031de41c88f4",
+          "bytes": 6459
         }
       ]
     },
@@ -194,8 +194,8 @@
       "files": [
         {
           "path": "/openclaw/SKILL.md",
-          "sha256": "3df690aa0658953e2eb5efc7270e198718d64af3be20ddfbfeb2484eae41ae91",
-          "bytes": 6124
+          "sha256": "2a5af7d27d32a1c9c7556a0af01b07ab5d6b0d57c0184df37882a8dfa371db2e",
+          "bytes": 7292
         }
       ]
     },
@@ -211,8 +211,8 @@
       "files": [
         {
           "path": "/opencode/SKILL.md",
-          "sha256": "ece71cb873d24a5b883817ba9d880a1d7add5f3d166a78207c3b60b0458d753e",
-          "bytes": 5207
+          "sha256": "eb69f7cd64df31ea2e1aa461a74e2d3c168b7824ab271b6bce6695ee7701cfbd",
+          "bytes": 6161
         }
       ]
     },
@@ -353,6 +353,6 @@
     "active": 16,
     "archived": 4,
     "files": 21,
-    "bytes": 177307
+    "bytes": 180632
   }
 }

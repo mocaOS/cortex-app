@@ -1,0 +1,149 @@
+---
+title: Configuration
+description: Every CORTEX_* environment variable Cortex reads — identity, access, embedder, reranker, decision model, builder and retrieval knobs.
+---
+
+Cortex is configured by environment and flags, never by a config file or a
+database row that names an endpoint. Unset means absent: there is no vendor
+default URL, and a Tier 0 install reads only the storage and identity variables.
+
+Every name below is read by the shipped code in `packages/core/src`,
+`packages/cli/src` or `packages/mcp/src`. Variables marked *spec-only* are
+normative in `docs/v2` but not wired into the current binary; they are listed so
+an operator can see the intended surface without guessing.
+
+## Identity and storage
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CORTEX_DATA_DIR` | `~/.cortex` | Data directory: identity, curator key, database |
+| `CORTEX_DB` | `<dataDir>/cortex.db` | Explicit SQLite path; also read by the stdio MCP server |
+| `CORTEX_PRINCIPAL_ID` | `human:<hostname>` | Principal id used when `init` generates an identity |
+| `CORTEX_PRINCIPAL_KIND` | `human` | One of `human`, `agent`, `curator`, `service` |
+| `CORTEX_SCOPE` | `scope:private` | Default scope for CLI calls that omit `--scope` |
+| `CORTEX_SHOWCASE_DIR` | `~/.cortex-showcase` | Data directory used by `cortex showcase` |
+
+The data directory is created with mode `0700`; `identity.json` and
+`curator.json` are written with mode `0600`. An existing identity is never
+silently replaced — a corrupt file is an error to restore, not regenerate.
+
+## Access credentials
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CORTEX_API_KEY` | unset | Key required by `cortex serve --api-key`; also the peer key for `cortex sync` |
+| `CORTEX_CURATOR_TOKEN` | unset | Separate human/curator credential for `POST /v1/approve` |
+| `CORTEX_CURATOR_ID` | `human:curator` | Principal recorded as the approver for `approve` and `showcase` |
+
+The two credentials are deliberately distinct: an agent key can write evidence
+and assertions but can never approve a belief. On loopback with no key, the
+request is the implicit owner; binding past loopback without a key is an operator
+choice, not a default.
+
+## Embedder
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CORTEX_EMBEDDING_ONNX_PRESET` | unset | Local CPU ONNX preset: `granite-97m` (384-d) or `mozilla-en-de` (256-d) |
+| `CORTEX_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embedding base URL; client appends `/embeddings` |
+| `CORTEX_EMBEDDING_MODEL` | unset | Wire `model` field; required with the base URL |
+| `CORTEX_EMBEDDING_DIM` | endpoint width | Expected dimension; omit to accept the endpoint's width, a mismatch is an error |
+| `CORTEX_EMBEDDING_API_KEY` | unset | Bearer token for the embedding endpoint |
+| `CORTEX_EMBEDDING_MULTIMODAL` | `false` | Send media payloads to a vision-language embedder |
+
+`CORTEX_EMBEDDING_BASE_URL` and `CORTEX_EMBEDDING_MODEL` must be set together;
+one without the other is a startup error. An unknown preset lists the known ones
+rather than silently falling back.
+
+## Reranker
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CORTEX_RERANK` | `off` | `on` requires the base URL and model; `off` disables the arm |
+| `CORTEX_RERANK_BASE_URL` | unset | Rerank endpoint; client appends `/rerank` |
+| `CORTEX_RERANK_MODEL` | unset | Wire `model` field |
+| `CORTEX_RERANK_API_KEY` | unset | Bearer token for the rerank endpoint |
+
+Rerank is also opt-in per call (`recall({ rerank: true })`). Configuring a
+reranker never makes default recall slower.
+
+## Decision model
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CORTEX_DECISION_BASE_URL` | unset | Decision endpoint; client appends `/decisions` |
+| `CORTEX_DECISION_MODEL` | unset | Wire `model` field |
+| `CORTEX_DECISION_API_KEY` | unset | Bearer token for the decision endpoint |
+
+The decision model must return a probability or a label. A response that reports
+completion tokens is treated as a builder wearing a decision costume and cannot
+demote a record. Base URL and model are required together.
+
+## Builder model
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CORTEX_BUILDER_BASE_URL` | unset | OpenAI-compatible base URL; client appends `/chat/completions` |
+| `CORTEX_BUILDER_MODEL` | unset | Wire `model` field |
+| `CORTEX_BUILDER_API_KEY` | unset | Bearer token for the builder endpoint |
+
+`cortex worker` requires the base URL and model and uses the API key when set.
+Without them it is a Tier 0 no-op, not a crash. The endpoint origin, not a URL
+with query parameters, is stamped onto every derived belief.
+
+## Recall and retrieval knobs
+
+These switch retrieval arms inside `packages/core/src`. Unset means enabled;
+`off` disables one arm without changing stored records.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CORTEX_W3_BRIDGE` | on | Bridge-leg retrieval from unmatched query terms; `off` disables |
+| `CORTEX_W3_BRIDGE_MINHITS` | `1` | Minimum hits before the bridge leg contributes |
+| `CORTEX_W3_BRIDGE_MINUNMATCHED` | `2` | Unmatched terms required to open a bridge leg |
+| `CORTEX_W3_BRIDGE_COV` | `0.6` | Maximum coverage ratio for a bridge candidate |
+| `CORTEX_W3_BRIDGE_GATE` | unset | `strict` requires the coverage gate in addition to hit counts |
+| `CORTEX_W3_BRIDGE_SKIPGLOBAL` | unset | `on` skips the bridge leg for global-summary queries |
+| `CORTEX_W3_BRIDGE_EXCL` | on | Exclude already-fused ids from the bridge leg; `off` allows overlap |
+| `CORTEX_W3_BRIDGE_MAX` | `3` | Maximum bridge hits added |
+| `CORTEX_W3_BRIDGE_WEIGHT` | engine constant | Fusion weight for the bridge leg |
+| `CORTEX_W3_SYN` | on | Auto entity/synonym graph expansion; `off` disables |
+| `CORTEX_W3_ALIAS` | on | Alias expansion when an entity has two or more kept aliases; `off` disables |
+| `CORTEX_W3_IDFCOV` | on | IDF-weighted coverage scoring; `off` falls back to flat coverage |
+| `CORTEX_W3_RARE` | on | Rare-term emphasis; `off` disables |
+| `CORTEX_W3_TEMP` | on | Temporal intent handling; `off` disables both clocks' preference |
+| `CORTEX_W3_TEMP_WINDOW` | on | Time-window filter for temporal queries; `off` ignores the window |
+| `CORTEX_W3_TEMP_RECENT` | on | Prefer recent records when the query implies "latest"; `off` disables |
+| `CORTEX_W3_TEMP_OLDER` | on | Prefer older records when the query implies history; `off` disables |
+| `CORTEX_W3_DIV` | on | Diversity cap for global queries at large `k`; `off` disables |
+
+Changing a knob changes ranking, never records. Two replicas with different
+knobs still exchange the same bundles.
+
+## Spec-only variables
+
+Documented in `docs/v2/09` and `docs/v2/07` but not read by the current binary:
+
+| Variable | Intended meaning |
+| --- | --- |
+| `CORTEX_EMBEDDER` | Local model id selector in the spec; the binary uses `CORTEX_EMBEDDING_ONNX_PRESET` |
+| `CORTEX_MODEL_TIMEOUT_MS` | Per-call timeout, default 4000 |
+| `CORTEX_MODEL_MAX_RETRIES` | Retries on 5xx, default 1 |
+| `CORTEX_MEDIA_MAX_BYTES` | Per-blob cap, default 8 MiB |
+| `CORTEX_MEDIA_STRIP_EXIF` | Strip image metadata, default true |
+| `CORTEX_RECALL_DEADLINE_MS` | Recall deadline, default 2000 |
+| `CORTEX_CHUNKING` | `structural` (default) or `legacy` |
+
+## Precedence and safety
+
+1. Explicit CLI flags win over environment.
+2. Scope policy outranks environment: an endpoint or model outside
+   `allowedEndpoints` / `allowedModels` is rejected, never widened.
+3. Secrets are read once per process and never written to a record, audit entry,
+   `stats`, error message or log line.
+4. Egress is reported as origins only. With no endpoint variables set, the list
+   is empty.
+
+See [models and tiers](/guides/models-and-tiers) for the ladder these variables
+enable, and [errors](/reference/errors) for the codes raised on bad
+configuration.

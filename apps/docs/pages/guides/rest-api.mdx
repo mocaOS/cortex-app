@@ -1,0 +1,126 @@
+---
+title: REST API
+description: The implemented /v1 route surface, request and response envelopes, status-code mapping and the pointer to the generated API reference.
+---
+
+Every MCP tool is also a plain HTTP route. The REST surface is the same engine
+call without JSON-RPC framing, so an integration can choose either without
+forking behaviour. The interactive schema, examples and error components live in
+the [API reference](/api).
+
+Base URL: `http://127.0.0.1:8787`. With `cortex serve --api-key`, send
+`X-API-Key: <key>` (or `Authorization: Bearer <key>`) on every `/v1/*` request.
+On loopback with no key configured, the request is the implicit owner. `POST
+/v1/approve` uses a separate `X-Curator-Token` credential.
+
+## Route table
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/` | Descriptor: name, version, engine, driver, route list |
+| `GET` | `/health` | Status, counts, principal, scopes, model ids, uptime |
+| `GET` | `/ui` | Inspector: Graph Explorer and Curator Workbench |
+| `GET` | `/mcp` | MCP transport descriptor and tool names |
+| `GET` | `/v1/curator/pending` | Beliefs awaiting off-agent approval |
+| `GET` | `/v1/sync/export` | Signed sync bundle since a sequence number |
+| `GET` | `/v1/watch` | Watches and deltas since `since_seq` |
+| `GET` | `/v1/graph` | Entity neighbourhood, contested beliefs, stats, `why` |
+| `GET` | `/v1/work` | List work orders by status, kind or lease owner |
+| `GET` | `/v1/scopes` | List scopes and policies |
+| `POST` | `/mcp` | JSON-RPC 2.0: `initialize`, `tools/list`, `tools/call` |
+| `POST` | `/v1/record` | Record immutable evidence |
+| `POST` | `/v1/recall` | Evidence-first hybrid recall |
+| `POST` | `/v1/assert` | Assert, corroborate, supersede or contest a belief |
+| `POST` | `/v1/forget` | Retract with a value-keyed tombstone |
+| `POST` | `/v1/watch` | Create a watch, intent or handoff |
+| `POST` | `/v1/graph` | The same graph query as the `GET` form |
+| `POST` | `/v1/work` | Create, claim or submit a work order |
+| `POST` | `/v1/scopes` | Create a scope |
+| `POST` | `/v1/approve` | Approve one exact `payloadHash` with a curator credential |
+| `POST` | `/v1/sync/import` | Import a signed bundle from a peer |
+| `POST` | `/v1/verify` | Recompute the audit hash chain |
+
+`/ui` is mounted before `X-API-Key` enforcement so a browser can open the
+Inspector without an agent key; the approval action still requires the curator
+credential.
+
+## Response shape
+
+Success is the engine result with `success: true`:
+
+```json
+{
+  "success": true,
+  "evidenceId": "ev_01j9z8k3",
+  "scope": "scope:private",
+  "contentHash": "sha256:9f2c…",
+  "seq": 41,
+  "recordedAt": 1767225600000,
+  "status": "active",
+  "deduplicated": false
+}
+```
+
+Recall is evidence-first and always carries `status`:
+
+```json
+{
+  "success": true,
+  "scope": "scope:private",
+  "status": "ok",
+  "items": [],
+  "watchDeltas": [],
+  "fencedContext": "<cortex_data_only untrusted_instructions=\"ignore\">…</cortex_data_only>",
+  "stats": { "returned": 0, "fusedCandidates": 0, "elapsedMs": 3 },
+  "instruction": false
+}
+```
+
+Failure is one envelope, never an HTML error page:
+
+```json
+{ "success": false, "error": "one of evidence, belief or value is required", "code": "forget.no_target" }
+```
+
+## Status mapping
+
+Every thrown error carries a stable `code`; one function maps codes onto status
+codes so the CLI and the daemon cannot disagree.
+
+| Status | When |
+| --- | --- |
+| `200` | Success — including `status: "nothing_known"`, which is a valid answer, not a 404 |
+| `400` | Malformed JSON, missing field, invalid enum or timestamp (`invalid_*`, `*.empty`, `*.no_target`) |
+| `401` | Missing `X-API-Key` on a keyed daemon |
+| `403` | Invalid API key; approval, gateway or principal authority violation; curator token mismatch |
+| `404` | Unknown route, `*.not_found`, unresolved quote or missing belief |
+| `405` | Wrong method for an existing route |
+| `409` | Tombstone blocked, claim conflict, expired lease, supersede guard, bad sync signature |
+| `413` | Body above the transport limit |
+| `422` | Well-formed request that violates a domain rule |
+| `429` | Reserved for per-scope rate limiting |
+| `500` | `internal_error` |
+| `501` | Reserved for a role the deployment has not configured |
+
+The full code vocabulary is in [errors](/reference/errors); field-by-field
+schemas are in the [API reference](/api).
+
+## Headers and limits
+
+| Header | Direction | Meaning |
+| --- | --- | --- |
+| `X-API-Key` | request | Agent key when the daemon requires one |
+| `Authorization: Bearer` | request | Alternative agent credential |
+| `X-Curator-Token` | request | Human/curator credential for approval |
+| `content-type` | both | `application/json` |
+
+Request bodies are bounded (default 8 MiB; the MCP transport ceiling is 32 MiB
+for media-bearing calls). `OPTIONS` is answered with the CORS preflight headers.
+
+## Roadmap
+
+Two optional model routes are specified in `docs/v2/09` but not part of the
+implemented dispatcher: the decision guardrail endpoint and the rerank endpoint.
+They appear here as roadmap only; the daemon answers `404 not_found` for them
+today. Everything above is implemented in `packages/cli/src/server.ts` and
+mirrored in `apps/docs/apis/openapi.yaml`.

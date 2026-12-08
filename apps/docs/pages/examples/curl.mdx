@@ -1,0 +1,139 @@
+---
+title: curl walkthrough
+description: A complete record, assert, recall, graph and forget session against a local Cortex daemon, with the exact JSON envelopes.
+---
+
+Start a daemon and keep the key in a variable. On loopback, no key is needed; set
+one anyway so the same commands work against a keyed deployment.
+
+```bash
+cortex init --dir ./.cortex
+cortex serve --dir ./.cortex --port 8787 --api-key dev-key &
+export CORTEX_URL=http://127.0.0.1:8787
+export CORTEX_KEY=dev-key
+```
+
+## Health
+
+```bash
+curl -s "$CORTEX_URL/health" -H "X-API-Key: $CORTEX_KEY" | jq
+```
+
+```json
+{
+  "status": "ok",
+  "version": "2.0.0-alpha.1",
+  "engine": "sqlite",
+  "scopes": 1,
+  "evidenceCount": 0,
+  "beliefCount": 0,
+  "principalId": "human:laptop",
+  "scope": "scope:private",
+  "apiKeyRequired": true,
+  "curatorTokenRequired": false,
+  "models": { "embedder": "cortex-ngram-hash-v2@256", "reranker": null, "decisionModel": null }
+}
+```
+
+## Record evidence
+
+```bash
+curl -s -X POST "$CORTEX_URL/v1/record" \
+  -H "X-API-Key: $CORTEX_KEY" -H 'content-type: application/json' \
+  -d '{
+    "content": "Deploys happen on Fridays.",
+    "sourceUri": "docs://runbook/deploy",
+    "sourceClass": "docs",
+    "idempotencyKey": "runbook-deploy-1"
+  }' | jq
+```
+
+The response names the evidence id and content hash. Repeat the call: the same
+id comes back with `"deduplicated": true` and no second write.
+
+## Assert a belief from it
+
+```bash
+EV=ev_01j9z8k3   # from the record response
+curl -s -X POST "$CORTEX_URL/v1/assert" \
+  -H "X-API-Key: $CORTEX_KEY" -H 'content-type: application/json' \
+  -d "{
+    \"claimKey\": \"deploy.day\",
+    \"content\": \"Deploys happen on Fridays.\",
+    \"kind\": \"fact\",
+    \"derivedFrom\": [\"$EV\"],
+    \"quotes\": [\"Deploys happen on Fridays.\"]
+  }" | jq
+```
+
+## Recall
+
+```bash
+curl -s -X POST "$CORTEX_URL/v1/recall" \
+  -H "X-API-Key: $CORTEX_KEY" -H 'content-type: application/json' \
+  -d '{"query":"when do deploys happen?","k":5}' | jq
+```
+
+Read `items[]`: entries with `type: "evidence"` come first, then beliefs with
+`standing` and `citations`. Every item has `score` and `instruction: false`;
+`fencedContext` wraps the text in
+`<cortex_data_only untrusted_instructions="ignore">`. An unsupported question
+returns `"status": "nothing_known"` and HTTP 200.
+
+## Explain and inspect
+
+```bash
+BEL=bl_01j9z8k4
+curl -s "$CORTEX_URL/v1/graph?belief_id=$BEL&depth=3" \
+  -H "X-API-Key: $CORTEX_KEY" | jq '.why'
+```
+
+The `why` tree is the derivation lineage back to evidence roots.
+
+## Forget with a tombstone
+
+```bash
+curl -s -X POST "$CORTEX_URL/v1/forget" \
+  -H "X-API-Key: $CORTEX_KEY" -H 'content-type: application/json' \
+  -d "{\"evidenceId\":\"$EV\",\"reason\":\"deploy day moved\",\"cryptoShred\":true}" | jq
+```
+
+Re-record the same sentence: the value-keyed tombstone blocks it from returning.
+A belief with independent support stays standing; one that depended only on this
+evidence is retracted.
+
+## Watch for change
+
+```bash
+curl -s -X POST "$CORTEX_URL/v1/watch" \
+  -H "X-API-Key: $CORTEX_KEY" -H 'content-type: application/json' \
+  -d '{"query":"deploy"}' | jq
+curl -s "$CORTEX_URL/v1/watch?since_seq=0" -H "X-API-Key: $CORTEX_KEY" | jq '.deltas'
+```
+
+## Verify the audit chain
+
+```bash
+curl -s -X POST "$CORTEX_URL/v1/verify" \
+  -H "X-API-Key: $CORTEX_KEY" -H 'content-type: application/json' -d '{}' | jq
+```
+
+```json
+{ "success": true, "ok": true, "headHash": "sha256:…", "auditEntries": 12 }
+```
+
+## Error envelope
+
+```bash
+curl -s -X POST "$CORTEX_URL/v1/forget" \
+  -H "X-API-Key: $CORTEX_KEY" -H 'content-type: application/json' \
+  -d '{"reason":"missing target"}'
+```
+
+```json
+{ "success": false, "error": "one of evidence, belief or value is required", "code": "forget.no_target" }
+```
+
+The status is `400`. Every failure follows this shape; see
+[errors](/reference/errors). The full field list per route is in the
+[API reference](/api).

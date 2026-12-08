@@ -1,0 +1,120 @@
+---
+title: Installation
+description: Requirements, the state directory, backup and restore, and how to pin an alpha safely on Bun or Node.
+---
+
+Cortex v2 is one embedded engine in one process. There is no Docker requirement, no graph server, no mandatory model download and no build step for the inspector.
+
+## Requirements
+
+| Component | Requirement | Notes |
+| --- | --- | --- |
+| Bun | **1.4+** | Recommended. `bun:sqlite` is built in. |
+| Node.js | **22+** | `node:sqlite` is used on Node. The docs site itself needs Node ≥ 22.22. |
+| Python | **3.11+** | Optional — only for the Python test suites and the Hermes adapter. |
+| Disk | ~10 MB | Engine and default embedder. No native addons, no model weights. |
+| Network | none | Offline by default; sockets open only when you configure a model endpoint. |
+
+```bash
+bun --version    # 1.4 or newer
+node --version   # v22 or newer
+```
+
+## Install
+
+The CLI is published as `@mocaos/cortex` and installs the `cortex` binary.
+
+```bash
+# one-off, no global state
+npx @mocaos/cortex --version
+
+# or install the binary
+bun add -g @mocaos/cortex
+# npm i -g @mocaos/cortex
+cortex --version
+```
+
+As a library, use the SDK and the engine directly:
+
+```bash
+bun add @mocaos/cortex-client
+bun add @mocaos/cortex-core     # embedded engine, same types
+```
+
+Pin an exact alpha in CI. `2.0.0-alpha.1` is an alpha: APIs may move between alphas, so a lockfile plus a commit hash is the honest deployment unit.
+
+## Initialize a state directory
+
+```bash
+cortex init                 # → ./.cortex
+cortex init --dir ~/.cortex # explicit location
+```
+
+```text
+.cortex/
+├── cortex.db          # scopes, evidence, beliefs, derivations, tombstones, audit chain
+├── cortex.db-wal      # write-ahead log
+├── cortex.db-shm      # shared-memory index
+├── identity.json      # Ed25519 agent keypair (mode 0600)
+└── curator.json       # separate off-agent curator keypair, created on serve/approve
+```
+
+Three things to know about that layout:
+
+1. **It is not "one file".** SQLite means the database plus `-wal` and `-shm`. Back up all three, or back up through `cortex export`.
+2. **Keys live beside the data.** Losing `identity.json` loses the ability to sign new records as that principal; existing signatures still verify.
+3. **The master key is load-bearing.** Shredded payloads are unrecoverable without it, and the audit chain is not. Back it up like a signing key.
+
+## Configuration
+
+The CLI and daemon read a small set of environment variables. The complete, validator-checked table lives in [Configuration](/reference/configuration).
+
+| Variable | Purpose |
+| --- | --- |
+| `CORTEX_DATA_DIR` | state directory (default `./.cortex`) |
+| `CORTEX_DB` | explicit database path, overrides the data dir |
+| `CORTEX_SCOPE` | default scope for CLI and MCP calls |
+| `CORTEX_API_KEY` | bearer credential for non-loopback HTTP and MCP |
+| `CORTEX_CURATOR_TOKEN` | curator credential for `/v1/approve` and the `/ui` queue |
+| `CORTEX_PRINCIPAL_ID` | reuse an existing principal instead of creating one |
+
+Model roles (`CORTEX_EMBEDDING_*`, `CORTEX_RERANK_*`, `CORTEX_DECISION_*`, `CORTEX_BUILDER_*`) are optional. Unset means Tier 0: zero sockets opened. See [Models and tiers](/guides/models-and-tiers).
+
+## Backup and restore
+
+```bash
+# logical backup: one Markdown file per evidence and live belief
+cortex export ./backup-vault
+
+# or, with the server stopped, copy the whole directory
+cp -a .cortex .cortex.bak
+```
+
+Restore by putting the directory back and running `cortex health`. Then prove the chain:
+
+```bash
+cortex verify --dir .cortex
+# Audit chain OK: 1284 entries, … (head 9f3c…)
+```
+
+`verify` needs no network, no model and no cooperation from the server beyond the files — that is the point of the audit chain.
+
+## Upgrading
+
+```bash
+bun add -g @mocaos/cortex@2.0.0-alpha.2
+cortex health
+cortex verify --dir .cortex
+```
+
+Record schema version is `cortex/record@2`. An engine refuses a record whose `schemaVersion` it does not understand instead of silently coercing it, so a downgrade is a loud failure, not a corrupt store.
+
+## Uninstall
+
+Deleting the binary leaves your data untouched. Delete `.cortex/` only when you mean it — and export first if any of it must survive.
+
+## Next
+
+- [Quickstart](/quickstart) — four commands to cited recall.
+- [Harness wiring](/harness-wiring) — Pi, Hermes, OpenClaw, OpenCode V2, Claude Code.
+- [Deployment](/guides/deployment) — serve flags, reverse proxy, hub mode.

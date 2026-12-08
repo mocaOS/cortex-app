@@ -1,0 +1,122 @@
+---
+title: Migrating from v1
+description: Import a Cortex v1 library losslessly — record mapping, embeddings, guards, the operator runbook and what v1 never exported.
+---
+
+Cortex v2 keeps the mental model of v1 — collections, documents, chunks,
+entities, relations and communities — and re-homes it in one embedded SQLite
+database with signed evidence at the root. `cortex import-v1` is lossless for
+content and additive for provenance: nothing is overwritten, every imported
+record names the v1 export it came from, and a re-run of the same archive is
+idempotent.
+
+## The archive
+
+A v1 export is a ZIP with a `manifest.json` and NDJSON sections. Import never
+trusts it: the archive is checked for zip-slip entries, traversal and
+decompression bombs before a single row is written.
+
+```bash
+cortex import-v1 /backups/cortex-v1-export.zip \
+  --scope sc_team --dry-run --json
+```
+
+Implemented flags:
+
+| Flag | Behaviour |
+| --- | --- |
+| `--dry-run` | Plan and report: counts, mapping, warnings, sample rows. No writes |
+| `--include-collections` | Import v1 collections as v2 scopes |
+| `--scope <id>` / `--dir` / `--db` | Target scope and data directory |
+| `--json` | Machine-readable summary |
+
+## Record mapping
+
+| v1 record | v2 record |
+| --- | --- |
+| Collection | Scope + `ScopePolicy` |
+| Document root | Evidence with `source_uri` and the document hash |
+| Chunk | Evidence plus a strict derivation from the document root, then vectors |
+| Entity | Entity node plus an entity belief |
+| Retired entity | Retracted belief, revivable, no tombstone |
+| Relationship | Relation belief with claim sets |
+| Chunk mention | Weak entity-to-chunk derivation |
+| Community | Community belief plus weak member edges |
+| Merge history | Superseded beliefs, audited |
+| System meta, skills, files | `metadata.v1_*` fields preserved |
+
+Standing and integrity are mapped, not invented: a v1 record that was never
+accepted imports as `proposed`; a curated v1 fact keeps its support and can be
+accepted only through the ordinary v2 policy.
+
+## Embeddings: re-embed by default
+
+Vectors are never mixed across spaces. v1 stored a 768-d space; the v2 default is
+the 256-d n-gram space. Import re-embeds by default and stamps the new
+`embedder_id`. If you keep v1 vectors instead, the import is refused with an
+explicit dimension message rather than comparing incompatible vectors.
+
+## Operator runbook
+
+```bash
+# 0. freeze v1 writes and back up
+docker compose -f cortex-v1.yml stop backend
+cp cortex-v1-export.zip /backups/
+
+# 1. plan — no writes
+cortex import-v1 /backups/cortex-v1-export.zip --scope team:scratch --dry-run --json > plan.json
+
+# 2. import into a scratch scope
+cortex import-v1 /backups/cortex-v1-export.zip --scope team:scratch
+
+# 3. acceptance on the scratch scope
+cortex recall "an exact phrase from a known chunk" --scope team:scratch --k 5
+cortex graph --scope team:scratch
+cortex verify --scope team:scratch
+
+# 4. promote — re-import into the real scope (idempotent)
+cortex import-v1 /backups/cortex-v1-export.zip --scope team:docs
+
+# 5. verify and cut over
+cortex verify --scope team:docs
+cortex export-md ./v2-export-$(date -u +%F)
+```
+
+The acceptance questions are exact: a phrase you know is in the archive must
+return the chunk that contains it, a forget must list the affected beliefs, and
+`verify` must pass before the scope serves traffic.
+
+## Environment mapping
+
+| v1 | v2 |
+| --- | --- |
+| `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD` | dropped; embedded SQLite |
+| `ENABLE_REMOTE_MCP` | always on via `cortex serve` |
+| `ENABLE_APPS`, `/apps/*` | dropped |
+| `EMBEDDING_MODEL`, `EMBEDDING_DIMENSION` | local preset via `CORTEX_EMBEDDING_ONNX_PRESET`, or a remote `CORTEX_EMBEDDING_*` endpoint |
+| `RERANKER_SERVICE_URL` | off by default; `CORTEX_RERANK=on` |
+| `ASK_DEADLINE_SECONDS` | local recall deadline (`CORTEX_RECALL_DEADLINE_MS` in the spec) |
+| Shared admin `API_KEY` | per-principal keys plus the curator credential |
+| `COLLECTION_*` | scopes and policies |
+
+## What v1 did not export
+
+Chat transcripts, tool-call traces and derived summaries with no support were
+never records in v1. v2 treats them as absent; it does not synthesize evidence to
+make a count look complete. A summary that mattered is rebuilt from retained
+evidence at Tier 2, or left missing.
+
+## Failure modes
+
+| Situation | Behaviour |
+| --- | --- |
+| No manifest | Import fails: `manifest.json missing` |
+| Unknown version | Import proceeds with a warning |
+| Duplicate v1 ids | First wins, warning names the duplicate |
+| Archive traversal entry | Refused before writes |
+| Dimension mismatch with keep-vectors | Refused with an explicit message |
+| Re-run same archive | `already_imported: true`, no writes |
+
+For the normative mapping and the full phase order, see
+`docs/v2/07-MIGRATION-V1-TO-V2.md`. For the portable v2 export format, see
+[sync and replicas](/concepts/sync-and-replicas).

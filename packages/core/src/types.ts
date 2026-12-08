@@ -547,6 +547,18 @@ export interface GraphInspectResult {
   };
   why?: WhyNode;
   contested: BeliefRecord[];
+  /**
+   * Compact graph communities (largest first) detected over the curated graph
+   * plus the derived auto-entity co-occurrence graph.
+   */
+  communities?: Array<{
+    id: string;
+    label: string;
+    size: number;
+    cohesion: number;
+    entityNames: string[];
+    evidenceIds: string[];
+  }>;
   stats: {
     evidence: number;
     beliefs: number;

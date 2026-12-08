@@ -1,0 +1,148 @@
+---
+title: MCP client example
+description: Talk to Cortex over JSON-RPC — initialize, tools/list, tools/call, plus a minimal stdio and harness configuration.
+---
+
+Cortex speaks the Model Context Protocol at `/mcp`. `2026-07-28` is stateless
+Streamable HTTP: send a complete JSON-RPC request with `POST`, read the result.
+`GET /mcp` returns the descriptor. Older clients may open with `initialize` and
+are negotiated down to `2025-11-25` or `2025-06-18`.
+
+```bash
+cortex init --dir ./.cortex
+cortex serve --dir ./.cortex
+export MCP=http://127.0.0.1:8787/mcp
+```
+
+## Discover the surface
+
+```bash
+curl -s "$MCP" | jq '.protocolVersion, .tools'
+```
+
+```json
+"2026-07-28"
+["cortex_assert","cortex_forget","cortex_graph","cortex_recall",
+ "cortex_record","cortex_scopes","cortex_watch","cortex_work"]
+```
+
+With a keyed daemon, add `-H "X-API-Key: $CORTEX_KEY"` to every request.
+
+## tools/list
+
+```bash
+curl -s -X POST "$MCP" -H 'content-type: application/json' -d '{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/list"
+}' | jq '.result.tools[].name'
+```
+
+## tools/call — record, then recall
+
+```bash
+curl -s -X POST "$MCP" -H 'content-type: application/json' -d '{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": {
+    "name": "cortex_record",
+    "arguments": {
+      "content": "The staging cluster is rebuilt every Sunday.",
+      "sourceUri": "docs://infra/staging",
+      "sourceClass": "docs"
+    }
+  }
+}'
+```
+
+```bash
+curl -s -X POST "$MCP" -H 'content-type: application/json' -d '{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "tools/call",
+  "params": {
+    "name": "cortex_recall",
+    "arguments": { "query": "when is staging rebuilt?", "k": 5 }
+  }
+}'
+```
+
+The result is the same evidence-first `items[]` payload as `POST /v1/recall`:
+evidence entries first, then beliefs with `standing` and `citations`, every item
+with `instruction: false`, and a fenced `fenced_context` wrapped in
+`<cortex_data_only untrusted_instructions="ignore">`.
+
+## From TypeScript
+
+```ts
+const res = await fetch("http://127.0.0.1:8787/mcp", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: {
+      name: "cortex_assert",
+      arguments: {
+        claimKey: "staging.rebuild",
+        content: "The staging cluster is rebuilt every Sunday.",
+        kind: "fact",
+        derivedFrom: [evidenceId],
+        quotes: ["The staging cluster is rebuilt every Sunday."],
+      },
+    },
+  }),
+});
+
+const { result, error } = await res.json();
+if (error) throw new Error(`${error.code}: ${error.message}`);
+console.log(result.content);
+```
+
+## Errors
+
+A tool failure is a successful JSON-RPC response with `isError: true`:
+
+```json
+{
+  "code": "forget.no_target",
+  "reason": "one of evidence, belief or value is required",
+  "retryable": false,
+  "details": {}
+}
+```
+
+Protocol failures (bad JSON, unknown method, unsupported protocol version) use
+JSON-RPC error objects. The code vocabulary is shared with REST; see
+[errors](/reference/errors).
+
+## stdio mode
+
+For a client that launches a child process instead of a URL, run
+`@mocaos/cortex-mcp` with `CORTEX_DB` set:
+
+```bash
+CORTEX_DB=/srv/cortex/cortex.db npx @mocaos/cortex-mcp
+```
+
+The tool list and payloads are identical to the HTTP transport; only the framing
+changes.
+
+## Harness configuration
+
+```json
+{
+  "mcpServers": {
+    "cortex": {
+      "url": "http://127.0.0.1:8787/mcp",
+      "headers": { "X-API-Key": "dev-key" }
+    }
+  }
+}
+```
+
+The same entry works for Pi, Hermes, OpenClaw, OpenCode and Claude Code. See
+[MCP server](/guides/mcp-server) for tool contracts and
+[harness wiring](/harness-wiring) for per-client placement.

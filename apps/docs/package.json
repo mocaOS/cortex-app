@@ -1,0 +1,28 @@
+{
+  "name": "@mocaos/cortex-docs",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "description": "Cortex v2 documentation site (Zudoku)",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.22.0"
+  },
+  "scripts": {
+    "dev": "zudoku dev",
+    "build": "zudoku build",
+    "preview": "zudoku preview",
+    "validate": "node scripts/validate-docs.mjs --root ../..",
+    "validate:live": "node scripts/validate-docs.mjs --live --root ../..",
+    "test": "node --test scripts/validate-docs.test.mjs"
+  },
+  "dependencies": {
+    "mermaid": "^11",
+    "react": "^19.3.0",
+    "react-dom": "^19.3.0",
+    "zudoku": "0.94.1"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  }
+}

@@ -47,6 +47,53 @@ const ACRONYM_WEIGHT = 1.15;
 const CODE_WEIGHT = 1.15;
 const PHRASE_BASE_WEIGHT = 1.0;
 const PHRASE_WORD_WEIGHT = 0.15;
+/**
+ * Synonym alias weight relative to the full name. A surname alias is a weaker
+ * mention than the full multi-word name but still a real bridge: a later
+ * passage that only says "Zemeckis" must reach the "Robert Zemeckis" node.
+ */
+const ALIAS_WEIGHT_PENALTY = 0.2;
+/** Trailing name tokens too generic to stand as their own entity alias. */
+const GENERIC_NAME_TAILS = new Set([
+  "group",
+  "company",
+  "corporation",
+  "university",
+  "institute",
+  "state",
+  "city",
+  "town",
+  "river",
+  "county",
+  "national",
+  "international",
+  "department",
+  "service",
+  "services",
+  "system",
+  "systems",
+  "school",
+  "college",
+  "agency",
+  "council",
+  "committee",
+  "district",
+  "region",
+  "province",
+  "republic",
+  "kingdom",
+  "empire",
+  "party",
+  "league",
+  "team",
+  "club",
+  "bank",
+  "station",
+  "airport",
+  "road",
+  "street",
+  "park",
+]);
 
 /** Interior connectors that may join two capitalized words into one name. */
 const CONNECTOR_WORDS = new Set([
@@ -264,6 +311,23 @@ export function extractAutoEntities(content: string): AutoEntityMention[] {
     candidates += 1;
     const weight = PHRASE_BASE_WEIGHT + PHRASE_WORD_WEIGHT * Math.min(3, kept.length - 1);
     consider(phrase, weight, false);
+    // HippoRAG-style synonym alias: "Robert Zemeckis" also links "zemeckis",
+    // so a second passage that mentions only the surname still shares a node
+    // with the first. Only distinctive tails qualify; "New York City" must not
+    // alias the generic word "city".
+    if (kept.length === 2) {
+      const tail = (kept[kept.length - 1] as string).toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+      const head = (kept[0] as string).toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+      if (
+        tail.length >= 5 &&
+        head.length >= 2 &&
+        !GENERIC_NAME_TAILS.has(tail) &&
+        !GENERIC_NAME_TAILS.has(head) &&
+        !isRetrievalStopword(tail)
+      ) {
+        consider(kept[kept.length - 1] as string, Math.max(0.5, weight - ALIAS_WEIGHT_PENALTY), false);
+      }
+    }
   }
 
   // 3) Acronyms and hyphenated / alphanumeric identifiers.

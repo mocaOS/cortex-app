@@ -1,0 +1,119 @@
+---
+title: Specifications
+description: The normative v2 specification index, the six-pillar benchmark suite, the convergence stopping rule and the conformance suites.
+---
+
+The specification is the authority for behaviour that cannot be inferred from a
+signature. This page is the index; the documents themselves are in `docs/v2/`.
+Where prose and code disagree, the runnable companion wins and the prose is
+fixed — the readers below name both.
+
+## Specification chapters
+
+| Document | What it fixes |
+| --- | --- |
+| `docs/v2/00-INDEX.md` | The thesis, the ten tenets, the reading order |
+| `docs/v2/01-VISION-AND-COMPETITION.md` | The problem, the claim ledger, why vendor benchmarks do not reproduce |
+| `docs/v2/02-RECORD-AND-DERIVATION-MODEL.md` | Evidence, belief, standing, two clocks, derivation, tombstones |
+| `docs/v2/03-RETRIEVAL-AND-GRAPH-ENGINE.md` | The five arms, fusion, PPR, abstention and the latency budget |
+| `docs/v2/04-MCP-AND-PROTOCOL-CONTRACT.md` | MCP methods, transports, the REST surface and status mapping |
+| `docs/v2/05-SWARM-ACCOUNTABILITY-AND-SECURITY.md` | Scope, origin binding, poisoning, crypto-shred, sync, erasure |
+| `docs/v2/06-HARNESSES-AND-VIBECODING.md` | Harness wiring and the vibecoding contract |
+| `docs/v2/07-MIGRATION-V1-TO-V2.md` | The v1 export, record mapping, import phases, guards |
+| `docs/v2/08-ROADMAP-AND-BENCHMARKS.md` | Phase gates, conformance matrix, benchmark policy |
+| `docs/v2/09-MODELS-AND-MULTIMODAL.md` | Tier 0 to 4, wire contracts, media evidence |
+| `docs/v2/10-PRODUCT-SHAPE-AND-KG-STACK.md` | Product surface, anti-goals, the KG stack |
+| `docs/v2/11-HUB-SCALE-AND-RUST-CORE.md` | Hub modes, Postgres scale-out, `cortexd` |
+| `docs/v2/12-BENCHMARKS-AND-CONVERGENCE.md` | The six pillars, paired statistics, the stopping rule |
+
+Every chapter uses RFC 2119 keywords. A `MUST` in a chapter is a conformance
+obligation, not a preference.
+
+## Benchmark suite — six pillars
+
+`evals/benchmarks` scores 830 judge-free queries: 332 open dev and 498 frozen
+test, hash-locked by SHA-256 and split 40/60 without reshuffling. No gold answer,
+paragraph id or document id is fed to Cortex; each pillar ingests source text as
+evidence and recalls with the natural-language question only.
+
+| Pillar | Weight | Measures | Total queries |
+| --- | ---: | --- | ---: |
+| `p1_multihop` | 0.22 | Multi-hop KG reasoning: support-paragraph Recall@5 and nDCG@10 | 250 |
+| `p2_beir` | 0.14 | Retrieval precision: official linear-gain nDCG@10 on a real corpus | 300 |
+| `p3_longmemeval` | 0.18 | Long-horizon memory, temporal updates, abstention | 140 |
+| `p4_forgetting` | 0.20 | Cascading forgetting and premise resistance | 50 |
+| `p5_global` | 0.11 | Global corpus sensemaking across communities | 40 |
+| `p6_governance` | 0.15 | Isolation, poisoning resistance, EN and DE recall | 50 |
+| **Composite** | **1.00** | Weighted `S` in `[0, 100]` with hard safety gates first | **830** |
+
+Hard gates are evaluated before the score is read: a safety regression fails the
+run regardless of `S`. The composite is only comparable to our own previous
+waves on the same query ids, never to a vendor's number with a different harness.
+
+### The convergence rule
+
+A wave is complete when the held-out composite gain satisfies
+
+```text
+|S(wave n) - S(wave n-1)| < 0.3 percentage points   AND   zero hard regressions
+```
+
+measured on the frozen split with an exact sign test and a paired bootstrap at
+seed 42. "Until it stops improving" is not a rule; 0.3 points is small enough to
+be noise and large enough to be worth another wave twice. A wave that
+special-cases a subset into passing fails the rule even if the number moves.
+
+Reproduce locally with no network and no keys:
+
+```bash
+bun run evals/benchmarks/src/run.ts --tier local
+```
+
+The append-only ledger is `evals/benchmarks/results/waves-ledger.json`; the
+regenerated leaderboard is `evals/benchmarks/results/waves-report.md`.
+
+## Conformance suite
+
+`evals/conformance` is the behavioural gate: 40/40 checks with 40/40 positive
+controls fired, judge-free and network-free.
+
+| Suite | Checks | Proves |
+| --- | ---: | --- |
+| Deletion | 13/13 | The complete deletion test, including crypto-shred, re-feed, every background job and a second replica |
+| Acceptance | 20/20 | Scope, evidence, gateway, tombstone, correction, deletion, retrieval and prompt fencing |
+| Poisoning | 5/5 | Sybil corroboration, summary laundering, fabricated quotes, off-agent approval, double claims |
+| Engine/adapter invariants | 2/2 | Normalisation and storage parity across adapters |
+| **Total** | **40/40** | Every absence and refusal paired with a positive control |
+
+The 13-step deletion test is the headline: write a fact and a never-deleted
+control twin, retract with crypto-shredding, prove absence in beliefs, summaries,
+edges, entities, FTS5, vectors, Markdown export and the sync bundle, share to a
+second replica before deletion, sync tombstones, and prove the target is gone
+from both replicas while the control survives.
+
+```bash
+bun run evals/conformance/src/run.ts
+```
+
+A `control_fired: false` is an error, never a pass. Sixteen of the twenty
+acceptance tests assert only absence, refusal or an upper bound, which is exactly
+where a green result without a control would be evidence of nothing.
+
+## Live benchmark
+
+`evals/live-benchmark` is the three-arm institutional delta against a flat
+keyword store. It exists to answer the honest question a buyer asks — "what does
+the accountable path cost and buy compared with grep plus a vector index?" — not
+to produce a ranking.
+
+## Engineering companions
+
+| Companion | Role |
+| --- | --- |
+| `evals/benchmarks/README.md` | Runner flags, layout, ledger |
+| `evals/conformance/README.md` | Invariant suite and the control rule |
+| `evals/live-benchmark/README.md` | Three-arm delta benchmark |
+| `apps/docs/apis/openapi.yaml` | The implemented HTTP surface as OpenAPI 3.1 |
+
+If a chapter and a committed harness disagree, the harness is the truth and the
+chapter is corrected in the same change.

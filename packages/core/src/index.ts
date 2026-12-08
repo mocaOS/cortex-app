@@ -16,6 +16,8 @@ export * from "./onnx-embedder.ts";
 export * from "./ppr.ts";
 export * from "./gateway.ts";
 export * from "./auto-graph.ts";
+export * from "./communities.ts";
+export * from "./temporal.ts";
 export * from "./engine.ts";
 export * from "./okf.ts";
 export * from "./v1.ts";

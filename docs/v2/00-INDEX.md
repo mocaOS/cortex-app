@@ -21,11 +21,16 @@ The one-sentence thesis, which every document below must be able to falsify: **e
 | 07 | [`07-MIGRATION-V1-TO-V2.md`](./07-MIGRATION-V1-TO-V2.md) | Lossless `v1-import` of the 1.0 NDJSON ZIP, gap handling, portable v2 export | Import/export contract |
 | 08 | [`08-ROADMAP-AND-BENCHMARKS.md`](./08-ROADMAP-AND-BENCHMARKS.md) | Public conformance suite (13-step deletion, 20 acceptance tests, poison, rebuild, convergence), phased plan and stop conditions | Test names + pass gates |
 | 09 | [`09-MODELS-AND-MULTIMODAL.md`](./09-MODELS-AND-MULTIMODAL.md) | The 4-role optional model stack (embedding, rerank, typed decision, compilation), the Tier 0→4 ladder, `/v1/decisions`, multimodal `EvidenceMedia`, 2048-d binary cache, footprint and latency | `cortex/model-stack@2`, `cortex/decision@2`, `cortex/media@2` |
+| 10 | [`10-PRODUCT-SHAPE-AND-KG-STACK.md`](./10-PRODUCT-SHAPE-AND-KG-STACK.md) | What Cortex v2 is as a product, in the order a user meets it: the minute-1 → month-1 journey, the anti-scope contract, the five-layer knowledge-graph stack, what remains to build, and the release definition of done | Product scope, packaging, layer boundaries, G8/G9 gates |
+| 11 | [`11-HUB-SCALE-AND-RUST-CORE.md`](./11-HUB-SCALE-AND-RUST-CORE.md) | How the frozen engine boundary scales from one SQLite file to a Team Hub, Postgres + pgvector + FTS, hub-only compliance, encrypted sync segments and the `cortexd` Rust binary — and the exact metrics that start or kill each project | `cortex/storage-adapter@2`, `cortex/hub-policy@1`, `cortex/sync-segment@1`, `cortex/dist@1` |
+| 12 | [`12-BENCHMARKS-AND-CONVERGENCE.md`](./12-BENCHMARKS-AND-CONVERGENCE.md) | The six-pillar judge-free suite (830 queries, 40/60 dev/test split), hard safety gates, paired statistics, anti-leakage discipline and the `< 0.3%` convergence stopping rule | Six-pillar suite, split discipline + stopping rule |
 
 Engineering doctrine lives in `docs/engineering/`; `CLAUDE.md` is the operating contract for the repository; `AGENTS.md` is the thin read-adapter.
 
 Read `01 → 02 → 03` for the model, `04 → 05` for the trust boundary, `06 → 07 → 08` for
 delivery and proof, and `09` for the optional model stack that every tier above 0 buys into.
+Read `10` for the product shape and stack, `11` for hub scale and the native core, and `12`
+for the public benchmark suite that decides when to stop iterating.
 
 ---
 
@@ -39,18 +44,23 @@ packages/sdk               @mocaos/cortex-client    TypeScript client, embedded 
 packages/cli               @mocaos/cortex-cli       init, serve (+/ui), recall, record, approve, worker, ingest-git, watch-dir, verify
 packages/worker            @mocaos/cortex-worker    headless agent-as-compiler: drains work orders against any OpenAI-compatible endpoint
 packages/feeders           @mocaos/cortex-feeders   Git + folder delta feeders: structural chunking, dedupe, retraction-aware sync
-packages/adapters/pi       @mocaos/cortex-pi        Pi SDK extension (tools + session brief + compaction checkpoint)
-packages/adapters/hermes   cortex (Python)          MemoryProvider: $HERMES_HOME/plugins/cortex/, checkpoint API v2
+packages/adapters/pi        @mocaos/cortex-pi           Pi SDK extension (tools + session brief + compaction checkpoint)
+packages/adapters/hermes    cortex (Python)             MemoryProvider: $HERMES_HOME/plugins/cortex/, checkpoint API v2
+packages/adapters/openclaw  @mocaos/cortex-openclaw     skill + mcp.servers registry + skills.entries env + cron heartbeat
+packages/adapters/opencode  @mocaos/cortex-opencode     V2 opencode.json generation + prompt/compaction plugin
+packages/adapters/claude-code  @mocaos/cortex-claude-code  .mcp.json (mandatory type http) + settings hooks + install commands
 apps/inspector             @mocaos/cortex-inspector zero-build HTML/CSS/JS Graph Explorer + Human Curator Workbench, mounted at GET /ui
 apps/skills-portal         @mocaos/cortex-skills-portal  cortexskills.org, SKILL.md sources, /vibecode, /mcp
 demos/pi-institutional-swarm                        measurable two-agent, two-harness, one-contested-fact demo
+demos/multimodal-vl-recall                          real PNG/diagram evidence, EN+DE recall, crypto-shredding proof
 demos/vibecoded-team-wiki                           ~250-line ADR tracker built purely on @mocaos/cortex-client
 evals/conformance          the pass/fail matrix of doc 08, runnable with no API key
+evals/benchmarks           six-pillar judge-free suite of doc 12: dev/frozen splits, ledger, convergence report
 evals/live-benchmark       60-query bilingual EN+DE 3-arm institutional benchmark (Cortex vs naive RAG vs model stack)
 evals/lib/stats.py         judge-free statistics: Rogan–Gladen, bootstrap CIs, paired comparisons
 evals/tests, ops/execution/tests        stdlib `unittest` suites (zero third-party dependencies)
 ops/execution/graph_runner.py                       bounded multi-agent compile graphs, CG-01..CG-11
-docs/v2                                             this suite
+docs/v2                                             this suite (docs 01–12)
 ```
 
 Dependency rule: `core` depends on nothing but an embedder and a SQLite driver. `mcp`, `sdk`,
