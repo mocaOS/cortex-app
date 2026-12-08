@@ -15,6 +15,9 @@
   "dependencies": {
     "@mocaos/cortex-core": "workspace:*"
   },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.8.0"
+  },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"
   },

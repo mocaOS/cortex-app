@@ -1,6 +1,6 @@
 # Cortex v2 — Pi institutional swarm demo
 
-Run `2026-12-08T21:16:35.016Z-be86fd8` · 2026-12-08T21:16:35.016Z · offline replay · seed 42
+Run `2026-12-08T21:30:09.170Z-1d2f281` · 2026-12-08T21:30:09.170Z · offline replay · seed 42
 
 6 principals · 17 documents · 18 derived beliefs · 12 graded queries · 8 institutional cases.
 
@@ -89,9 +89,9 @@ Re-feeding the byte-identical postmortem is rejected: `tombstone_blocked: conten
 
 | Measurement | Value |
 | --- | --- |
-| Seed write p50 / p95 (42 ops) | 1.107 ms / 7.985 ms |
-| Pi hook write p50 / p95 (2 ops) | 1.249 ms / 1.414 ms |
-| Recall p50 / p95 (12 queries) | 4.148 ms / 11.492 ms |
+| Seed write p50 / p95 (42 ops) | 0.726 ms / 3.502 ms |
+| Pi hook write p50 / p95 (2 ops) | 0.815 ms / 0.887 ms |
+| Recall p50 / p95 (12 queries) | 1.47 ms / 8.993 ms |
 | SQLite database | 428 KB (replica 404 KB) |
 | NaiveFlatMemory in-memory corpus | 2.9 KB |
 | Indexed items (cortex / baseline) | 32 / 36 |
@@ -114,7 +114,7 @@ Re-feeding the byte-identical postmortem is rejected: `tombstone_blocked: conten
 | G-cascade — Correction retracts derived belief and summary, enqueues rebuild | evidence+2 beliefs retracted, crypto-shredded, rebuild queued | 1 evidence, 2 beliefs, rebuild=1 | PASS |
 | G-deletion — Re-ingestion rejected and tombstone follows the replica | tombstone_blocked + replica retracted | blocked=true, replicaRetracted=1 | PASS |
 | G-audit — Offline audit chain verifies every signature | ok, all entries signed and verified | ok=true, entries=43, verified=43 | PASS |
-| G-latency — In-harness hook latency | recall p95 < 150 ms, post-turn record p95 < 10 ms | recall p95 11.492 ms, hook record p95 1.414 ms | PASS |
+| G-latency — In-harness hook latency | recall p95 < 150 ms, post-turn record p95 < 10 ms | recall p95 8.993 ms, hook record p95 0.887 ms | PASS |
 
 ## Reproduce
 

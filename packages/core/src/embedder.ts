@@ -169,29 +169,50 @@ export class HttpOpenAIEmbedder implements Embedder {
   }
 
   /**
-   * Multimodal embedding via OpenAI/vLLM content parts. Falls back to
-   * `text + caption` whenever the server is text-only or no media is present.
+   * Multimodal embedding via OpenAI/vLLM multimodal `messages` embeddings API.
+   * Falls back to `text + caption` when no image data/URL is present or if a
+   * text-only endpoint rejects multimodal payloads.
    */
   async embedMultimodal(input: { text?: string; media?: EvidenceMedia }): Promise<Float32Array> {
     const text = input.text ?? "";
     const media = input.media;
     const fallbackText = media?.caption ? `${text}\n${media.caption}`.trim() : text;
-    if (!this.multimodal || !media || (!media.dataBase64 && !media.uri)) {
+    const validUri =
+      media?.uri && /^(https?:|data:)/i.test(media.uri) ? media.uri : undefined;
+    const url = media?.dataBase64
+      ? `data:${media.mimeType};base64,${media.dataBase64}`
+      : validUri;
+    if (!this.multimodal || !media || !url) {
       const [vector] = await this.embedBatch([fallbackText]);
       if (!vector) throw new Error("HttpOpenAIEmbedder: empty response");
       return vector;
     }
-    const url = media.uri ?? `data:${media.mimeType};base64,${media.dataBase64 ?? ""}`;
     const parts: Array<Record<string, unknown>> = [];
     const visibleText = [text, media.caption].filter((part): part is string => Boolean(part)).join("\n");
     if (visibleText.length > 0) parts.push({ type: "text", text: visibleText });
     parts.push({ type: "image_url", image_url: { url } });
-    const [vector] = await this.requestEmbeddings([{ content: parts }], 1);
+    try {
+      const [vector] = await this.requestPayload(
+        { model: this.model, messages: [{ role: "user", content: parts }] },
+        1,
+      );
+      if (vector) return vector;
+    } catch {
+      // Fallback to text + caption when an upstream endpoint only serves text embeddings.
+    }
+    const [vector] = await this.embedBatch([fallbackText]);
     if (!vector) throw new Error("HttpOpenAIEmbedder: empty response");
     return vector;
   }
 
   private async requestEmbeddings(input: unknown, expected: number): Promise<Float32Array[]> {
+    return this.requestPayload({ model: this.model, input }, expected);
+  }
+
+  private async requestPayload(
+    body: Record<string, unknown>,
+    expected: number,
+  ): Promise<Float32Array[]> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -203,7 +224,7 @@ export class HttpOpenAIEmbedder implements Embedder {
       const response = await fetch(this.endpoint, {
         method: "POST",
         headers,
-        body: JSON.stringify({ model: this.model, input }),
+        body: JSON.stringify(body),
         signal: controller.signal,
       });
       if (!response.ok) {

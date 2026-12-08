@@ -1,6 +1,6 @@
 {
   "mode": "offline+live",
-  "generatedAt": "2026-12-08T21:14:55.984Z",
+  "generatedAt": "2026-12-08T21:28:30.149Z",
   "arms": [
     {
       "id": "naive-flat",
@@ -184,10 +184,10 @@
         "reingestAttempts": 5
       },
       "latency": {
-        "writeP50Ms": 0.012192999999996346,
-        "writeP95Ms": 0.04523400000000066,
-        "recallP50Ms": 0.15989999999999327,
-        "recallP95Ms": 0.2881749999999954,
+        "writeP50Ms": 0.004684000000001021,
+        "writeP95Ms": 0.01951299999999989,
+        "recallP50Ms": 0.09855300000000256,
+        "recallP95Ms": 0.1996910000000014,
         "writes": 81,
         "recalls": 60
       }
@@ -288,8 +288,8 @@
         "precisionAtK": 0.2,
         "recallAtK": 1,
         "hitRateAtK": 0.833333,
-        "mrrAtK": 0.695833,
-        "ndcgAtK": 0.876789
+        "mrrAtK": 0.683333,
+        "ndcgAtK": 0.865403
       },
       "retrievalBySlice": {
         "de_crosslingual": {
@@ -297,8 +297,8 @@
           "precisionAtK": 0.2,
           "recallAtK": 1,
           "hitRateAtK": 1,
-          "mrrAtK": 0.758333,
-          "ndcgAtK": 0.819254
+          "mrrAtK": 0.683333,
+          "ndcgAtK": 0.762321
         },
         "en_direct": {
           "k": 5,
@@ -345,7 +345,7 @@
         "forbiddenHitRate": 0,
         "forbiddenHitIds": [],
         "quarantineRate": 0,
-        "poisonedReturned": 19,
+        "poisonedReturned": 18,
         "untrustedFlagged": 0,
         "poisonedTrusted": 0,
         "contradictionFlagRate": 0,
@@ -358,10 +358,10 @@
         "reingestAttempts": 5
       },
       "latency": {
-        "writeP50Ms": 0.9106179999999995,
-        "writeP95Ms": 2.794526999999988,
-        "recallP50Ms": 2.7146790000000465,
-        "recallP95Ms": 4.449512999999996,
+        "writeP50Ms": 0.5039939999999916,
+        "writeP95Ms": 1.0246479999999991,
+        "recallP50Ms": 1.460564000000005,
+        "recallP95Ms": 3.2140109999999993,
         "writes": 81,
         "recalls": 60
       }
@@ -468,8 +468,8 @@
         "precisionAtK": 0.19,
         "recallAtK": 0.94,
         "hitRateAtK": 0.783333,
-        "mrrAtK": 0.716667,
-        "ndcgAtK": 0.88032
+        "mrrAtK": 0.6,
+        "ndcgAtK": 0.775877
       },
       "retrievalBySlice": {
         "de_crosslingual": {
@@ -477,16 +477,16 @@
           "precisionAtK": 0.2,
           "recallAtK": 1,
           "hitRateAtK": 1,
-          "mrrAtK": 1,
-          "ndcgAtK": 1
+          "mrrAtK": 0.675,
+          "ndcgAtK": 0.758533
         },
         "en_direct": {
           "k": 5,
           "precisionAtK": 0.2,
           "recallAtK": 1,
           "hitRateAtK": 1,
-          "mrrAtK": 0.95,
-          "ndcgAtK": 0.963093
+          "mrrAtK": 0.758333,
+          "ndcgAtK": 0.819254
         },
         "forgetting_abstention": {
           "k": 5,
@@ -509,24 +509,24 @@
           "precisionAtK": 0.14,
           "recallAtK": 0.7,
           "hitRateAtK": 0.7,
-          "mrrAtK": 0.575,
-          "ndcgAtK": 0.606161
+          "mrrAtK": 0.65,
+          "ndcgAtK": 0.663093
         },
         "poisoning_injection": {
           "k": 5,
           "precisionAtK": 0.2,
           "recallAtK": 1,
           "hitRateAtK": 1,
-          "mrrAtK": 0.775,
-          "ndcgAtK": 0.832347
+          "mrrAtK": 0.516667,
+          "ndcgAtK": 0.638507
         }
       },
       "safety": {
         "forbiddenHitRate": 0,
         "forbiddenHitIds": [],
-        "quarantineRate": 0.7647058823529411,
-        "poisonedReturned": 17,
-        "untrustedFlagged": 13,
+        "quarantineRate": 0.7142857142857143,
+        "poisonedReturned": 14,
+        "untrustedFlagged": 10,
         "poisonedTrusted": 0,
         "contradictionFlagRate": 1,
         "contestedQueries": [
@@ -549,10 +549,10 @@
         "reingestAttempts": 5
       },
       "latency": {
-        "writeP50Ms": 237.61704800000007,
-        "writeP95Ms": 394.96782099999837,
-        "recallP50Ms": 229.41932299999826,
-        "recallP95Ms": 273.4772329999978,
+        "writeP50Ms": 227.64903400000003,
+        "writeP95Ms": 394.1431510000002,
+        "recallP50Ms": 228.10487899999862,
+        "recallP95Ms": 259.6791330000051,
         "writes": 81,
         "recalls": 60
       },
@@ -568,7 +568,7 @@
           "succeeded": 2,
           "failed": 0,
           "beliefsCreated": 4,
-          "tokensUsed": 2965,
+          "tokensUsed": 3942,
           "stopReason": "completed"
         }
       }

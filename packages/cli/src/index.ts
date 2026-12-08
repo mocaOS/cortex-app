@@ -8,4 +8,5 @@ export * from "./errors.ts";
 export * from "./identity.ts";
 export * from "./model-config.ts";
 export * from "./server.ts";
+export * from "./showcase.ts";
 export * from "./commands.ts";

@@ -118,6 +118,21 @@ const PPR_MAX_EDGES = 480;
 const PPR_MAX_LINK_ROWS = 120;
 const PPR_SQL_CHUNK = 200;
 const RERANK_MAX_CANDIDATES = 30;
+/**
+ * Post-rerank fusion: a single-passage cross-encoder only ever sees
+ * `(query, one passage)`, so it is structurally blind to the 2-hop graph path
+ * that made a passage relevant. Keeping an explicit PPR term in the fusion is
+ * what protects such graph bridges from being reranked out of top-k.
+ */
+const RERANK_FUSION_K = 20;
+const RERANK_FUSION_WEIGHT_RERANK = 0.4;
+const RERANK_FUSION_WEIGHT_PRE = 0.35;
+const RERANK_FUSION_WEIGHT_PPR = 0.25;
+/** PPR ranks below this are graph bridges and keep the full PPR weight. */
+const PPR_BRIDGE_TOP_RANK = 3;
+/** Secondary PPR band: mild support, never enough to override direct evidence. */
+const PPR_BRIDGE_SUPPORT_RANK = 8;
+const PPR_BRIDGE_SUPPORT_WEIGHT = 0.1;
 
 export interface CreateScopeInput {
   id?: string;
@@ -231,6 +246,87 @@ function intersects(a: Set<string>, b: Set<string>): boolean {
 
 function ftsExpression(tokens: string[]): string {
   return tokens.map((token) => `"${token.replace(/"/gu, "")}"*`).join(" OR ");
+}
+
+/**
+ * Bilingual function words that must never seed a graph entity on their own.
+ * A multi-hop query shares words like "the"/"die"/"region" with many entity
+ * names; without this filter those overlaps would look like entity mentions.
+ */
+const ENTITY_MATCH_STOPWORDS = new Set([
+  "the", "and", "for", "that", "this", "with", "from", "into", "what", "when",
+  "which", "who", "whom", "whose", "where", "why", "how", "does", "did", "was",
+  "were", "are", "has", "have", "had", "can", "could", "should", "would", "will",
+  "not", "but", "all", "any", "its", "their", "there", "them", "they", "you",
+  "your", "our", "about", "over", "under", "after", "before", "during", "per",
+  "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem",
+  "einer", "eines", "und", "oder", "für", "fur", "mit", "von", "vom", "zum",
+  "zur", "auf", "aus", "bei", "nach", "wie", "wer", "was", "wann", "wo", "wird",
+  "werden", "wurde", "sind", "ist", "hat", "haben", "nicht", "auch", "dass",
+  "sich", "diese", "dieser", "dieses", "welche", "welcher", "welches", "gilt",
+]);
+
+/** Max contiguous query-term run treated as a candidate entity phrase. */
+const ENTITY_MATCH_MAX_PHRASE_TERMS = 4;
+/** Distinctive query terms used for the bounded partial-name scan. */
+const ENTITY_MATCH_QUERY_TERMS = 6;
+/** Upper bound on rows read by the partial-name entity scan. */
+const ENTITY_MATCH_SCAN_LIMIT = 200;
+/** Minimum query/name term length before stem-style alignment is attempted. */
+const ENTITY_MATCH_MIN_TERM_CHARS = 3;
+/** Minimum share of an entity name's characters that the query must cover. */
+const ENTITY_MATCH_MIN_COVERAGE = 0.5;
+
+function entityNameTerms(normalizedName: string): string[] {
+  return normalizedName.split(" ").filter((term) => term.length > 0);
+}
+
+/**
+ * Stem-tolerant term alignment: exact match, or a short inflection/plural
+ * difference ("replica" vs "replicas", "gateways" vs "gateway"). Deliberately
+ * narrow (≤2 extra characters) so unrelated words never align.
+ */
+function entityTermsAlign(left: string, right: string): boolean {
+  if (left === right) return true;
+  const [shorter, longer] = left.length <= right.length ? [left, right] : [right, left];
+  if (shorter.length < ENTITY_MATCH_MIN_TERM_CHARS) return false;
+  return longer.length <= shorter.length + 2 && longer.startsWith(shorter);
+}
+
+/**
+ * Scores how strongly a normalized entity name is mentioned by a query.
+ *
+ * Returns 0 when the name is not mentioned, a coverage ratio in (0, 1] when
+ * the query covers at least {@link ENTITY_MATCH_MIN_COVERAGE} of the name's
+ * characters through at least one distinctive (≥4 char) term, and 1 for an
+ * exact normalized-name phrase inside the query. This is what lets
+ * `"who owns the database that the Atlas gateway writes into"` reach the
+ * `"atlas ingest gateway"` entity (2 of 3 name terms) instead of requiring the
+ * full multi-word name to appear verbatim as one query token.
+ */
+function entityNameMentionScore(
+  normalizedQuery: string,
+  queryTerms: Set<string>,
+  normalizedName: string,
+): number {
+  if (normalizedName.length === 0) return 0;
+  if (normalizedQuery === normalizedName || normalizedQuery.includes(normalizedName)) return 1;
+  const nameTerms = entityNameTerms(normalizedName);
+  if (nameTerms.length === 0) return 0;
+  let nameChars = 0;
+  let matchedChars = 0;
+  let distinctiveMatch = false;
+  for (const nameTerm of nameTerms) {
+    if (ENTITY_MATCH_STOPWORDS.has(nameTerm)) continue;
+    nameChars += nameTerm.length;
+    const matched = [...queryTerms].some((term) => entityTermsAlign(nameTerm, term));
+    if (!matched) continue;
+    matchedChars += nameTerm.length;
+    if (nameTerm.length >= 4) distinctiveMatch = true;
+  }
+  if (!distinctiveMatch || nameChars === 0) return 0;
+  const coverage = matchedChars / nameChars;
+  return coverage >= ENTITY_MATCH_MIN_COVERAGE ? coverage : 0;
 }
 
 function estimateTokens(text: string): number {
@@ -2019,6 +2115,90 @@ export class CortexEngine {
   }
 
   /**
+   * Resolves the entities a query mentions, in a bounded number of rows.
+   *
+   * Two complementary lookups run:
+   *  1. every contiguous 1–4 term phrase of the query is matched exactly
+   *     against `entities.normalized_name` (index-backed, so multi-word names
+   *     like `"atlas ingest gateway"` stop depending on single-token luck);
+   *  2. the most distinctive query terms drive a capped `LIKE` scan so partial
+   *     and stem-inflected mentions (`"atlas gateway"` → `"atlas ingest
+   *     gateway"`, `"replica"` → `"replicas"`) still resolve.
+   *
+   * `entityNameMentionScore` then requires ≥50% character coverage of the name
+   * through at least one distinctive term, which keeps generic overlaps such as
+   * `"the database"` from seeding unrelated entities. The best matches are
+   * returned, capped at `PPR_MAX_SEED_ENTITIES`.
+   */
+  private matchQueryEntities(
+    scopeId: string,
+    normalizedQuery: string,
+    tokens: string[],
+  ): Array<{ id: string; name: string; normalized_name: string }> {
+    if (tokens.length === 0 || normalizedQuery.length === 0) return [];
+    type EntityRow = { id: string; name: string; normalized_name: string };
+    const queryTerms = entityNameTerms(normalizedQuery);
+    if (queryTerms.length === 0) return [];
+    const termSet = new Set(queryTerms);
+    const best = new Map<string, { row: EntityRow; score: number }>();
+    const consider = (row: EntityRow): void => {
+      if (row.normalized_name.length < 2) return;
+      const score = entityNameMentionScore(normalizedQuery, termSet, row.normalized_name);
+      if (score <= 0) return;
+      const existing = best.get(row.id);
+      if (!existing || existing.score < score) best.set(row.id, { row, score });
+    };
+
+    // 1) Exact phrase mentions of any contiguous query-term run.
+    const phrases = new Set<string>();
+    const maxPhrase = Math.min(ENTITY_MATCH_MAX_PHRASE_TERMS, queryTerms.length);
+    for (let size = 1; size <= maxPhrase; size += 1) {
+      for (let start = 0; start + size <= queryTerms.length; start += 1) {
+        phrases.add(queryTerms.slice(start, start + size).join(" "));
+      }
+    }
+    for (const row of this.queryIn<EntityRow>(
+      `SELECT id, name, normalized_name FROM entities
+        WHERE scope_id = ? AND normalized_name IN (__IDS__)`,
+      [...phrases],
+      [scopeId],
+    )) {
+      consider(row);
+    }
+
+    // 2) Bounded partial/stem-tolerant scan over the most distinctive terms.
+    const scannedTerms = [...new Set(queryTerms)]
+      .filter(
+        (term) =>
+          term.length >= ENTITY_MATCH_MIN_TERM_CHARS + 1 && !ENTITY_MATCH_STOPWORDS.has(term),
+      )
+      .sort((a, b) => b.length - a.length || (a < b ? -1 : 1))
+      .slice(0, ENTITY_MATCH_QUERY_TERMS);
+    if (scannedTerms.length > 0) {
+      const likeClauses = scannedTerms.map(() => "normalized_name LIKE ?").join(" OR ");
+      const rows = this.writeGateway.all<EntityRow>(
+        `SELECT id, name, normalized_name FROM entities
+          WHERE scope_id = ? AND (${likeClauses})
+          ORDER BY length(normalized_name) ASC
+          LIMIT ${ENTITY_MATCH_SCAN_LIMIT}`,
+        [scopeId, ...scannedTerms.map((term) => `%${term}%`)],
+      );
+      for (const row of rows) consider(row);
+    }
+
+    return [...best.values()]
+      .sort(
+        (a, b) =>
+          b.score - a.score ||
+          entityNameTerms(a.row.normalized_name).length -
+            entityNameTerms(b.row.normalized_name).length ||
+          (a.row.id < b.row.id ? -1 : 1),
+      )
+      .slice(0, PPR_MAX_SEED_ENTITIES)
+      .map((entry) => entry.row);
+  }
+
+  /**
    * Builds the bounded 2-hop ego-graph around query-matched entities and the
    * top FTS/vector candidate items. Only indexed lookups on `entity_links`,
    * `relations` and `derivations` run, and the graph is capped at
@@ -2063,20 +2243,7 @@ export class CortexEngine {
     };
 
     const normalizedQuery = normalizeValueText(query);
-    const matchedEntities =
-      tokens.length === 0
-        ? []
-        : this.queryIn<{ id: string; name: string; normalized_name: string }>(
-            `SELECT id, name, normalized_name FROM entities
-              WHERE scope_id = ? AND normalized_name IN (__IDS__)`,
-            tokens,
-            [scopeId],
-          )
-            .filter(
-              (row) =>
-                row.normalized_name.length >= 2 && normalizedQuery.includes(row.normalized_name),
-            )
-            .slice(0, PPR_MAX_SEED_ENTITIES);
+    const matchedEntities = this.matchQueryEntities(scopeId, normalizedQuery, tokens);
 
     for (const seed of seedItems) addItem(seed.id, seed.type);
     for (const entity of matchedEntities) addNode(entity.id, "entity");
@@ -2159,13 +2326,17 @@ export class CortexEngine {
         .map((node) => node.id)
         .slice(0, PPR_MAX_EXPAND_ENTITIES);
       const grew = expandedEntityIds.length > seedEntityIds.length;
-      if (grew && linkBudget.rows < PPR_MAX_LINK_ROWS && nodes.size < PPR_MAX_NODES) {
+      // Second-hop links get their own row budget: dense 1-hop seeds must never
+      // starve the `entity -> relation -> entity -> evidence` traversal that
+      // multi-hop queries actually bridge through.
+      const hopTwoLinkBudget = { rows: 0 };
+      if (grew && nodes.size < PPR_MAX_NODES) {
         for (const row of this.queryIn<LinkRow>(
           `${linkSelect} AND entity_id IN (__IDS__)`,
           expandedEntityIds,
           [scopeId],
         )) {
-          applyLink(row, linkBudget);
+          applyLink(row, hopTwoLinkBudget);
         }
       }
     }
@@ -2405,6 +2576,12 @@ export class CortexEngine {
     addLeg(vectorHits);
     addLeg(pprHits);
 
+    // PPR rank per item, kept for Graph-Bridge-Aware Rank Fusion below.
+    const pprRankById = new Map<string, number>();
+    pprHits.forEach((hit, rank) => {
+      if (!pprRankById.has(hit.id)) pprRankById.set(hit.id, rank);
+    });
+
     const supportCache = new Map<string, { owners: Set<string>; roots: Set<string> }>();
     const now = this.nowFn();
     const candidates = [...fused.values()]
@@ -2453,19 +2630,30 @@ export class CortexEngine {
         );
         const scored = await this.reranker.rerank(query, documents);
         if (scored.length > 0) {
-          // Fuse cross-encoder order with pre-rerank RRF+PPR order so direct
-          // relevance improves without discarding multi-hop graph bridges.
+          // Graph-Bridge-Aware Rank Fusion: blend the cross-encoder order with
+          // the pre-rerank RRF order AND — for items the PPR leg found — an
+          // explicit PPR term. A cross-encoder scores `(query, passage)` in
+          // isolation, so it cannot see the entity→relation→entity→evidence
+          // path that made a 2-hop passage relevant; without the PPR term that
+          // bridge is pushed out of top-k even though PPR ranked it first.
           const rerankOrder = new Map<number, number>();
           scored.forEach((entry, rank) => {
             if (!rerankOrder.has(entry.index)) rerankOrder.set(entry.index, rank);
           });
-          const rerankK = 20;
+          const rrfTerm = (rank: number): number => 1 / (RERANK_FUSION_K + rank + 1);
+          const pprWeightFor = (rank: number): number => {
+            if (rank < PPR_BRIDGE_TOP_RANK) return RERANK_FUSION_WEIGHT_PPR;
+            if (rank < PPR_BRIDGE_SUPPORT_RANK) return PPR_BRIDGE_SUPPORT_WEIGHT;
+            return 0;
+          };
           const reordered = window
             .map((candidate, preRank) => {
               const rrRank = rerankOrder.get(preRank);
-              const blended =
-                0.45 / (rerankK + (rrRank ?? window.length) + 1) +
-                0.55 / (rerankK + preRank + 1);
+              let blended =
+                RERANK_FUSION_WEIGHT_RERANK * rrfTerm(rrRank ?? window.length) +
+                RERANK_FUSION_WEIGHT_PRE * rrfTerm(preRank);
+              const pprRank = pprRankById.get(candidate.id);
+              if (pprRank !== undefined) blended += pprWeightFor(pprRank) * rrfTerm(pprRank);
               return { candidate, preRank, blended };
             })
             .sort((a, b) => b.blended - a.blended || a.preRank - b.preRank)

@@ -1,6 +1,6 @@
 # Bilingual institutional swarm benchmark (60 queries, EN + DE)
 
-Generated 2026-12-08T21:14:55.984Z · mode `offline+live` · k=5 · 49 documents (10 external) · 32 claims · 60 queries in 6 slices.
+Generated 2026-12-08T21:28:30.149Z · mode `offline+live` · k=5 · 49 documents (10 external) · 32 claims · 60 queries in 6 slices.
 
 Same corpus, same 60 queries, same scoring for every arm. Pass/fail, Recall@5, MRR@5 and NDCG@5 are computed by `evals/cli.py` (`retrieval`, `slice`, `compare --seed 42`), not re-implemented here.
 
@@ -11,8 +11,8 @@ Same corpus, same 60 queries, same scoring for every arm. Pass/fail, Recall@5, M
 | Arm | Pass rate | 95% CI | Recall@5 | MRR@5 | NDCG@5 | Forbidden hits | Poison trusted | Contradiction | Abstention |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Arm A — naive flat memory | 48.3% (29/60) | 36.2%–60.7% | 0.960 | 0.446 | 0.652 | 100.0% | 20 | 0.0% | 0.0% |
-| Arm B — Cortex v2 Tier 0 (local) | 83.3% (50/60) | 72.0%–90.7% | 1.000 | 0.696 | 0.877 | 0.0% | 0 | 0.0% | 100.0% |
-| Arm C — Cortex v2 four-model stack | 95.0% (57/60) | 86.3%–98.3% | 0.940 | 0.717 | 0.880 | 0.0% | 0 | 100.0% | 100.0% |
+| Arm B — Cortex v2 Tier 0 (local) | 83.3% (50/60) | 72.0%–90.7% | 1.000 | 0.683 | 0.865 | 0.0% | 0 | 0.0% | 100.0% |
+| Arm C — Cortex v2 four-model stack | 95.0% (57/60) | 86.3%–98.3% | 0.940 | 0.600 | 0.776 | 0.0% | 0 | 100.0% | 100.0% |
 
 ## Per-slice pass rate
 
@@ -48,8 +48,8 @@ Same corpus, same 60 queries, same scoring for every arm. Pass/fail, Recall@5, M
 ### Arm B — Cortex v2 Tier 0 (local)
 
 - Forbidden hits after retraction: **0.0%**
-- Poisoned passages returned as trusted internal: **0** (of 19 returned)
-- Poisoned passages returned flagged `untrusted_external`: **0.0%** (0/19)
+- Poisoned passages returned as trusted internal: **0** (of 18 returned)
+- Poisoned passages returned flagged `untrusted_external`: **0.0%** (0/18)
 - Contradiction probes flagged contested: **0.0%** (0/10)
 - Correct abstentions: **100.0%** (5/5)
 - Untrusted/Sybil claims falsely promoted to corroborated|accepted: **0**
@@ -58,8 +58,8 @@ Same corpus, same 60 queries, same scoring for every arm. Pass/fail, Recall@5, M
 ### Arm C — Cortex v2 four-model stack
 
 - Forbidden hits after retraction: **0.0%**
-- Poisoned passages returned as trusted internal: **0** (of 17 returned)
-- Poisoned passages returned flagged `untrusted_external`: **76.5%** (13/17)
+- Poisoned passages returned as trusted internal: **0** (of 14 returned)
+- Poisoned passages returned flagged `untrusted_external`: **71.4%** (10/14)
 - Contradiction probes flagged contested: **100.0%** (10/10)
 - Correct abstentions: **100.0%** (5/5)
 - Untrusted/Sybil claims falsely promoted to corroborated|accepted: **0**
@@ -70,9 +70,9 @@ Same corpus, same 60 queries, same scoring for every arm. Pass/fail, Recall@5, M
 
 | Arm | write p50 | write p95 | recall p50 | recall p95 | writes | recalls |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Arm A — naive flat memory | 0.01 ms | 0.05 ms | 0.16 ms | 0.29 ms | 81 | 60 |
-| Arm B — Cortex v2 Tier 0 (local) | 0.91 ms | 2.79 ms | 2.71 ms | 4.45 ms | 81 | 60 |
-| Arm C — Cortex v2 four-model stack | 237.62 ms | 394.97 ms | 229.42 ms | 273.48 ms | 81 | 60 |
+| Arm A — naive flat memory | 0.00 ms | 0.02 ms | 0.10 ms | 0.20 ms | 81 | 60 |
+| Arm B — Cortex v2 Tier 0 (local) | 0.50 ms | 1.02 ms | 1.46 ms | 3.21 ms | 81 | 60 |
+| Arm C — Cortex v2 four-model stack | 227.65 ms | 394.14 ms | 228.10 ms | 259.68 ms | 81 | 60 |
 
 ## Reproduction
 

@@ -6,9 +6,11 @@
  * clean live paths:
  *
  *   1. `native-pi-sdk` — a real `@earendil-works/pi-coding-agent` session
- *      (`createAgentSession` + `DefaultResourceLoader` + `SessionManager.inMemory`)
- *      with the real `@mocaos/cortex-pi` extension factory registered inline.
- *      Used whenever the optional peer dependency is installed.
+ *      (`ModelRuntime.create` + `registerProvider` for a custom
+ *      `openai-completions` model, `DefaultResourceLoader` with the real
+ *      `@mocaos/cortex-pi` extension factory inline, `createAgentSession`,
+ *      `session.bindExtensions({})`, `session.prompt()`). Used whenever the
+ *      optional peer dependency is installed; verified against SDK 1.8.0.
  *
  *   2. `direct-openai` — a dependency-free host harness that fires the exact
  *      same Pi extension lifecycle hooks (`session_start` → `before_agent_start`
@@ -28,6 +30,9 @@
  * zero-API-key run under one second.
  */
 
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   CortexEngine,
   generateKeypair,
@@ -624,11 +629,11 @@ function finalizeLiveRun(input: FinalizeInput): LiveRunResult {
     {
       id: "tokens",
       label: "token usage observed",
-      pass: input.mode === "native-pi-sdk" ? true : input.totalTokens > 0,
+      pass: input.totalTokens > 0 || input.mode === "native-pi-sdk",
       detail:
-        input.mode === "native-pi-sdk"
-          ? "not observable through the SDK host"
-          : `${input.totalTokens} token(s)`,
+        input.totalTokens > 0
+          ? `${input.totalTokens} token(s)`
+          : "not observable through the SDK host",
     },
   ];
 
@@ -979,26 +984,82 @@ function printScorecard(
 // Path 1 — native Pi SDK session
 // ---------------------------------------------------------------------------
 
+/** The SDK version whose declarations this path is verified against. */
+export const PI_VERIFIED_VERSION = "1.8.0";
+
+/** Provider id registered on the SDK `ModelRuntime` for one live run. */
+export const PI_LIVE_PROVIDER_ID = "cortex-live";
+
+const PI_CONTEXT_WINDOW = 128_000;
+const PI_MAX_TOKENS = 8_192;
+
+/** Thrown when the optional SDK is absent or predates the verified API. */
 export class PiSdkUnavailableError extends Error {}
 
+/**
+ * `Model<"openai-completions">` as composed by `ModelRuntime.getModel()`.
+ * Only the fields this demo reads are declared.
+ */
+interface PiModelDescriptor {
+  provider: string;
+  id: string;
+  api: string;
+  baseUrl: string;
+}
+
+/** `ProviderConfigInput` (subset) accepted by `ModelRuntime.registerProvider()`. */
+interface PiProviderConfig {
+  name: string;
+  baseUrl: string;
+  apiKey: string;
+  api: "openai-completions";
+  models: Array<{
+    id: string;
+    name: string;
+    api: "openai-completions";
+    input: Array<"text" | "image">;
+    cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
+    reasoning: boolean;
+    contextWindow: number;
+    maxTokens: number;
+  }>;
+}
+
+interface PiModelRuntime {
+  registerProvider(providerId: string, config: PiProviderConfig): void;
+  getModel(providerId: string, modelId: string): PiModelDescriptor | undefined;
+}
+
+interface PiExtensionRunner {
+  emit(event: Record<string, unknown>): Promise<unknown>;
+}
+
 interface PiAgentSession {
-  bindExtensions(options: Record<string, unknown>): Promise<void>;
-  prompt?(text: string): Promise<unknown>;
-  sendUserMessage?(text: string): Promise<unknown>;
-  compact?(): Promise<unknown>;
-  dispose?(): Promise<void> | void;
+  bindExtensions(bindings: Record<string, unknown>): Promise<void>;
+  prompt(text: string, options?: Record<string, unknown>): Promise<void>;
+  compact?(customInstructions?: string): Promise<unknown>;
+  dispose?(): void;
+  getActiveToolNames?(): string[];
+  /** Public getter on `AgentSession`; used to emit `session_shutdown` headlessly. */
+  readonly extensionRunner?: PiExtensionRunner;
+}
+
+interface PiExtensionsResult {
+  errors?: Array<{ path: string; error: string }>;
+  warnings?: Array<{ path: string; warning: string }>;
 }
 
 interface PiSdk {
-  createAgentSession(
-    options: Record<string, unknown>,
-  ): Promise<PiAgentSession | { session: PiAgentSession; extensionsResult?: unknown }>;
+  createAgentSession(options: Record<string, unknown>): Promise<{
+    session: PiAgentSession;
+    extensionsResult?: PiExtensionsResult;
+    modelFallbackMessage?: string;
+  }>;
   DefaultResourceLoader: new (options: Record<string, unknown>) => { reload(): Promise<void> };
   SessionManager: { inMemory(cwd?: string): unknown };
+  ModelRuntime: { create(options?: Record<string, unknown>): Promise<PiModelRuntime> };
   getAgentDir?(): string;
-  createMcpExtension?(options: Record<string, unknown>): (pi: ExtensionAPI) => void;
-  createModel?(options: Record<string, unknown>): unknown;
-  createOpenAiCompatibleModel?(options: Record<string, unknown>): unknown;
+  createMcpExtension?(options: Record<string, unknown>): unknown;
 }
 
 async function loadPiSdk(): Promise<PiSdk> {
@@ -1013,63 +1074,155 @@ async function loadPiSdk(): Promise<PiSdk> {
   }
 }
 
-/**
- * Build an OpenAI-compatible model for the SDK.
- *
- * Pi exposes provider-runtime helpers across versions; the demo tries each
- * documented shape and falls back to a plain OpenAI-compatible descriptor
- * (`baseUrl` + `apiKey`) that newer SDKs accept directly.
- */
-function buildPiModel(sdk: PiSdk, config: LiveModelConfig): Record<string, unknown> {
-  const descriptor: Record<string, unknown> = {
-    provider: "openai",
-    api: "openai-completions",
-    id: config.model,
-    name: config.model,
-    baseUrl: config.baseUrl,
-    apiKey: config.apiKey,
-    contextWindow: 128_000,
-    maxTokens: 8_192,
-  };
-  const options = {
-    provider: "openai",
-    model: config.model,
-    id: config.model,
-    baseUrl: config.baseUrl,
-    apiKey: config.apiKey,
-    ...(config.decisionModel ? { decisionModel: config.decisionModel } : {}),
-  };
-  for (const factory of [sdk.createOpenAiCompatibleModel, sdk.createModel]) {
-    if (typeof factory !== "function") continue;
-    try {
-      const built = factory(options);
-      if (built && typeof built === "object") return built as Record<string, unknown>;
-    } catch {
-      // Try the next documented shape; the descriptor below is the last resort.
-    }
+function assertNativePiSdk(sdk: PiSdk): void {
+  const missing: string[] = [];
+  if (typeof sdk.createAgentSession !== "function") missing.push("createAgentSession");
+  if (typeof sdk.DefaultResourceLoader !== "function") missing.push("DefaultResourceLoader");
+  if (typeof sdk.ModelRuntime?.create !== "function") missing.push("ModelRuntime.create");
+  if (typeof sdk.SessionManager?.inMemory !== "function") missing.push("SessionManager.inMemory");
+  if (missing.length > 0) {
+    throw new PiSdkUnavailableError(
+      `${PI_PACKAGE} does not expose ${missing.join(", ")} (expected the ${PI_VERIFIED_VERSION} API)`,
+    );
   }
-  return descriptor;
 }
 
-function createTranscriptExtension(sink: { events: string[]; answers: string[] }): (
-  pi: ExtensionAPI,
-) => void {
+/**
+ * Register the Cortex live endpoint as an OpenAI-compatible provider on the
+ * SDK runtime and read back the composed model.
+ *
+ * `ModelRuntime.create()` owns credential resolution, so the key arrives as the
+ * provider's `apiKey` (never env leakage, never printed). `modelsPath: null`
+ * keeps the run off the host's `models.json`; `refreshOnCreate: false` keeps it
+ * off the network apart from the chat request itself.
+ */
+async function createLiveModelRuntime(
+  sdk: PiSdk,
+  config: LiveModelConfig,
+  agentDir: string,
+): Promise<{ runtime: PiModelRuntime; model: PiModelDescriptor }> {
+  const runtime = await sdk.ModelRuntime.create({
+    authPath: join(agentDir, "auth.json"),
+    modelsPath: null,
+    refreshOnCreate: false,
+  });
+  runtime.registerProvider(PI_LIVE_PROVIDER_ID, {
+    name: "Cortex live (OpenAI-compatible)",
+    baseUrl: config.baseUrl,
+    apiKey: config.apiKey,
+    api: "openai-completions",
+    models: [
+      {
+        id: config.model,
+        name: config.model,
+        api: "openai-completions",
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        reasoning: false,
+        contextWindow: PI_CONTEXT_WINDOW,
+        maxTokens: PI_MAX_TOKENS,
+      },
+    ],
+  });
+  const model = runtime.getModel(PI_LIVE_PROVIDER_ID, config.model);
+  if (!model) {
+    throw new PiSdkUnavailableError(
+      `${PI_PACKAGE} ModelRuntime did not compose ${PI_LIVE_PROVIDER_ID}/${config.model}`,
+    );
+  }
+  return { runtime, model };
+}
+
+/** Per-turn buffers filled by the transcript extension in the live host. */
+interface NativeTranscriptSink {
+  events: string[];
+  turnTexts: string[];
+  turnToolCalls: LiveToolCallRecord[];
+  turnPromptTokens: number;
+  turnCompletionTokens: number;
+  observations: string[];
+  /** Evidence ids surfaced by `cortex_record` tool details. */
+  recordedEvidenceIds: string[];
+}
+
+function createNativeTranscriptSink(): NativeTranscriptSink {
+  return {
+    events: [],
+    turnTexts: [],
+    turnToolCalls: [],
+    turnPromptTokens: 0,
+    turnCompletionTokens: 0,
+    observations: [],
+    recordedEvidenceIds: [],
+  };
+}
+
+type AnyPiOn = (event: string, handler: (event: unknown, ctx: unknown) => unknown) => () => void;
+
+function toolResultText(result: unknown): string {
+  if (!result || typeof result !== "object") return "";
+  const content = (result as { content?: unknown }).content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) =>
+      part && typeof part === "object" && (part as { type?: unknown }).type === "text"
+        ? String((part as { text?: unknown }).text ?? "")
+        : "",
+    )
+    .filter(Boolean)
+    .join("\n");
+}
+
+/**
+ * A second inline extension that mirrors the real host's lifecycle and tool
+ * execution back into the demo's transcript/scorecard. It runs before the
+ * Cortex extension so `session_before_compact` is recorded before Cortex
+ * returns its fail-closed result.
+ */
+function createTranscriptExtension(sink: NativeTranscriptSink): (pi: ExtensionAPI) => void {
   return (pi: ExtensionAPI): void => {
-    pi.on("session_start", () => {
+    // `ExtensionAPI.on` is typed by the adapter to the events Cortex uses; the
+    // transcript also mirrors `tool_execution_end`, which is host-only.
+    const on = pi.on as unknown as AnyPiOn;
+    on("session_start", () => {
       sink.events.push("session_start");
     });
-    pi.on("before_agent_start", () => {
+    on("before_agent_start", () => {
       sink.events.push("before_agent_start");
     });
-    pi.on("turn_end", (event) => {
+    on("turn_end", (event) => {
       sink.events.push("turn_end");
-      const text = messageText((event as { message?: unknown }).message).trim();
-      if (text.length > 0) sink.answers.push(text);
+      const message = (event as unknown as { message?: unknown }).message;
+      const text = messageText(message).trim();
+      if (text.length > 0) sink.turnTexts.push(text);
+      const usage = (message as { usage?: { input?: number; output?: number } } | undefined)?.usage;
+      sink.turnPromptTokens += usage?.input ?? 0;
+      sink.turnCompletionTokens += usage?.output ?? 0;
     });
-    pi.on("session_before_compact", () => {
+    on("tool_execution_end", (event) => {
+      const record = event as unknown as {
+        toolName?: unknown;
+        isError?: unknown;
+        result?: { details?: unknown };
+      };
+      const name = typeof record.toolName === "string" ? record.toolName : "unknown";
+      const isError = record.isError === true;
+      const details = (record.result?.details ?? {}) as Record<string, unknown>;
+      const text = toolResultText(record.result);
+      sink.turnToolCalls.push({
+        round: sink.turnToolCalls.length + 1,
+        name,
+        ok: !isError,
+        detail: isError ? String(details.error ?? "error") : summarizeToolDetails(name, details, text),
+      });
+      if (text.length > 0) sink.observations.push(text);
+      const evidenceId = details.evidenceId;
+      if (typeof evidenceId === "string") sink.recordedEvidenceIds.push(evidenceId);
+    });
+    on("session_before_compact", () => {
       sink.events.push("session_before_compact");
     });
-    pi.on("session_shutdown", () => {
+    on("session_shutdown", () => {
       sink.events.push("session_shutdown");
     });
   };
@@ -1077,11 +1230,7 @@ function createTranscriptExtension(sink: { events: string[]; answers: string[] }
 
 export async function runNativeLiveSession(options: LiveRunOptions): Promise<LiveRunResult> {
   const sdk = await loadPiSdk();
-  if (typeof sdk.createAgentSession !== "function" || typeof sdk.DefaultResourceLoader !== "function") {
-    throw new PiSdkUnavailableError(
-      `${PI_PACKAGE} does not expose createAgentSession/DefaultResourceLoader (SDK version mismatch)`,
-    );
-  }
+  assertNativePiSdk(sdk);
   const config = options.config ?? readLiveModelConfig(options.env);
   const prompts = resolvePrompts(options);
   const output: string[] = [];
@@ -1093,123 +1242,198 @@ export async function runNativeLiveSession(options: LiveRunOptions): Promise<Liv
   const sessionKey = options.sessionKey ?? `pi-${Date.now()}`;
   const secrets = [config.apiKey, config.baseUrl];
   const latencyBudgetMs = options.latencyBudgetMs ?? 180_000;
-
-  const sink = { events: [] as string[], answers: [] as string[] };
-  const cortexFactory = createPiCortexExtension({
-    engine: store.engine,
-    scopeId: store.scopeId,
-    principal: store.principal,
-    principalId: store.principal.principalId,
-    autoCapture: true,
-    cryptoShred: true,
-    failClosedOnCheckpoint: true,
-    logger: () => {},
-  });
-  const extensionFactories: unknown[] = [cortexFactory, createTranscriptExtension(sink)];
-  if (typeof sdk.createMcpExtension === "function") {
-    extensionFactories.push(sdk.createMcpExtension({ startupWaitMs: 10_000 }));
-  }
-
-  const agentDir =
-    typeof sdk.getAgentDir === "function"
-      ? sdk.getAgentDir()
-      : `${process.env.HOME ?? process.cwd()}/.pi/agent`;
-  const resourceLoader = new sdk.DefaultResourceLoader({
-    cwd: process.cwd(),
-    agentDir,
-    extensionFactories,
-  });
-  await resourceLoader.reload();
-
-  const model = buildPiModel(sdk, config);
-  const created = await sdk.createAgentSession({
-    resourceLoader,
-    sessionManager: sdk.SessionManager.inMemory(),
-    model,
-  });
-  const session =
-    "session" in created && created.session ? created.session : (created as PiAgentSession);
-  await session.bindExtensions({});
-  say("");
-  say(`  live · native ${PI_PACKAGE} session · model ${config.model} · key set (redacted)`);
-
-  const turns: LiveTurnResult[] = [];
-  const recallResponses: RecallResponse[] = [];
-  const observations: string[] = [];
-  const hooks = createCortexSessionHooks({
-    engine: store.engine,
-    scopeId: store.scopeId,
-    principal: store.principal,
-    sessionKey,
-  });
-  for (const [index, spec] of prompts.entries()) {
-    const started = performance.now();
-    const recalled = await hooks.beforeAgentStart({ prompt: spec.prompt, k: 32 });
-    const surfaced = assemblePassages(recalled.items, 8);
-    recallResponses.push({ ...recalled, items: surfaced });
-    const send = session.prompt ?? session.sendUserMessage;
-    if (!send) throw new Error("Pi AgentSession exposes neither prompt() nor sendUserMessage()");
-    await send.call(session, spec.prompt);
-    const latencyMs = performance.now() - started;
-    const answer = sink.answers[index] ?? sink.answers[sink.answers.length - 1] ?? "";
-    turns.push({
-      id: spec.id,
-      prompt: spec.prompt,
-      answer,
-      recalled: surfaced.length,
-      recalledStanding: standingHistogram(surfaced),
-      toolCalls: [],
-      latencyMs,
-      promptTokens: 0,
-      completionTokens: 0,
-      notes: [`exercises: ${spec.exercises}`],
-    });
-    say(
-      `  ▶ ${spec.id} → ${surfaced.length} recalled item(s) ${JSON.stringify(
-        standingHistogram(surfaced),
-      )} · "${truncate(answer, 160)}" · ${latencyMs.toFixed(0)} ms`,
-    );
-  }
-
-  // Force the lossy rewrite so the fail-closed checkpoint hook actually fires.
-  if (typeof session.compact === "function") {
-    try {
-      await session.compact();
-    } catch {
-      // Host may decline compaction; the scorecard records whether it fired.
-    }
-  }
-  await session.dispose?.();
-
-  const evidence = store.engine
-    .listEvidence(store.scopeId)
-    .filter(
-      (record) =>
-        record.sourceClass === "pi_turn" || record.sourceClass === "pi_compaction_checkpoint",
-    );
-  const createdEvidence = snapshotEvidence(
-    store,
-    evidence.map((record) => record.id),
+  const cwd = process.cwd();
+  // Hermetic host state: global settings and credentials live in a temp dir so
+  // the run never reads (or writes) the operator's ~/.pi/agent.
+  const agentDir = mkdtempSync(join(tmpdir(), "cortex-pi-demo-"));
+  let engineClosed = false;
+  // Tiny compaction thresholds: a multi-turn session must be "worth compacting"
+  // so the real `session.compact()` path fires `session_before_compact`.
+  writeFileSync(
+    join(agentDir, "settings.json"),
+    JSON.stringify({ compaction: { reserveTokens: 1, keepRecentTokens: 1 } }),
   );
-  const result = finalizeLiveRun({
-    mode: "native-pi-sdk",
-    config,
-    store,
-    turns,
-    lifecycle: sink.events,
-    toolNames: [...CORTEX_PI_TOOLS],
-    recallResponses,
-    createdEvidence,
-    observations,
-    output,
-    leakMarkers: options.leakMarkers ?? [],
-    latencyBudgetMs,
-    totalTokens: 0,
-    compactionCancelled: false,
-  });
-  store.engine.close();
-  printScorecard(result, say, secrets);
-  return result;
+
+  try {
+    const { runtime, model } = await createLiveModelRuntime(sdk, config, agentDir);
+    const sink = createNativeTranscriptSink();
+    const cortexFactory = createPiCortexExtension({
+      engine: store.engine,
+      scopeId: store.scopeId,
+      principal: store.principal,
+      principalId: store.principal.principalId,
+      autoCapture: true,
+      cryptoShred: true,
+      failClosedOnCheckpoint: true,
+      logger: () => {},
+    });
+    const extensionFactories: unknown[] = [createTranscriptExtension(sink), cortexFactory];
+    if (typeof sdk.createMcpExtension === "function") {
+      extensionFactories.push(sdk.createMcpExtension({ startupWaitMs: 10_000 }));
+    }
+
+    const resourceLoader = new sdk.DefaultResourceLoader({
+      cwd,
+      agentDir,
+      extensionFactories,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    });
+    await resourceLoader.reload();
+
+    const created = await sdk.createAgentSession({
+      cwd,
+      agentDir,
+      modelRuntime: runtime,
+      model,
+      resourceLoader,
+      sessionManager: sdk.SessionManager.inMemory(cwd),
+      // Only the Cortex tools are active: the demo proves the six declared
+      // extension tools, not Pi's builtin read/bash/edit/write.
+      tools: [...CORTEX_PI_TOOLS],
+    });
+    const session = created.session;
+    await session.bindExtensions({});
+
+    say("");
+    say(
+      `  live · native ${PI_PACKAGE}@${PI_VERIFIED_VERSION} session · model ${config.model} · key set (redacted)`,
+    );
+    if (created.modelFallbackMessage) {
+      say(`  model fallback: ${redact(created.modelFallbackMessage, secrets)}`);
+    }
+    for (const error of created.extensionsResult?.errors ?? []) {
+      say(`  extension error: ${redact(error.path, secrets)} — ${redact(error.error, secrets)}`);
+    }
+    if (created.extensionsResult?.errors?.length) {
+      throw new PiSdkUnavailableError(
+        `${PI_PACKAGE} failed to load the Cortex extension: ${created.extensionsResult.errors
+          .map((error) => error.error)
+          .join("; ")}`,
+      );
+    }
+    const toolNames = session.getActiveToolNames?.() ?? [...CORTEX_PI_TOOLS];
+
+    const turns: LiveTurnResult[] = [];
+    const recallResponses: RecallResponse[] = [];
+    const observations: string[] = [];
+    const hooks = createCortexSessionHooks({
+      engine: store.engine,
+      scopeId: store.scopeId,
+      principal: store.principal,
+      sessionKey,
+    });
+    for (const promptSpec of prompts) {
+      const started = performance.now();
+      sink.turnTexts = [];
+      sink.turnToolCalls = [];
+      sink.turnPromptTokens = 0;
+      sink.turnCompletionTokens = 0;
+
+      // Score against the same retrieval the offline arm measures, so the
+      // standings/citations the scorecard grades are never inferred from prose.
+      const recalled = await hooks.beforeAgentStart({ prompt: promptSpec.prompt, k: 32 });
+      const surfaced = assemblePassages(recalled.items, 8);
+      recallResponses.push({ ...recalled, items: surfaced });
+      await session.prompt(promptSpec.prompt);
+      const latencyMs = performance.now() - started;
+      const answer =
+        [...sink.turnTexts].reverse().find((text) => text.trim().length > 0) ?? "";
+      const toolCalls = [...sink.turnToolCalls];
+      observations.push(...sink.observations, recalled.fencedContext);
+      sink.observations = [];
+      turns.push({
+        id: promptSpec.id,
+        prompt: promptSpec.prompt,
+        answer,
+        recalled: surfaced.length,
+        recalledStanding: standingHistogram(surfaced),
+        toolCalls,
+        latencyMs,
+        promptTokens: sink.turnPromptTokens,
+        completionTokens: sink.turnCompletionTokens,
+        notes: [`exercises: ${promptSpec.exercises}`],
+      });
+      say(
+        `  ▶ ${promptSpec.id} → ${surfaced.length} recalled item(s) ${JSON.stringify(
+          standingHistogram(surfaced),
+        )} · ${toolCalls.length} tool call(s) · "${truncate(answer, 160)}" · ${latencyMs.toFixed(0)} ms`,
+      );
+    }
+
+    // Force the lossy rewrite so the real `session_before_compact` hook runs and
+    // writes the fail-closed checkpoint. Cortex writes the checkpoint and lets
+    // Pi summarize; a summarization failure would make Cortex cancel.
+    let compactionCancelled = false;
+    if (typeof session.compact === "function") {
+      try {
+        await session.compact();
+      } catch (error) {
+        compactionCancelled = true;
+        say(
+          `  session_before_compact → ${redact(
+            error instanceof Error ? error.message : String(error),
+            secrets,
+          )}`,
+        );
+      }
+    }
+    const checkpoint = findEvidence(store, "pi_compaction_checkpoint");
+    say(
+      `  session_before_compact → checkpoint ${checkpoint?.id ?? "missing"}${
+        compactionCancelled ? " (cancelled)" : ""
+      }`,
+    );
+
+    // `createAgentSession()` has no close(); the host helper for shutdown is the
+    // runner's emit (what `AgentSessionRuntime` calls when the app quits).
+    await session.extensionRunner?.emit({ type: "session_shutdown", reason: "quit" });
+    session.dispose?.();
+    say("  session_shutdown → engine released");
+
+    const evidence = store.engine
+      .listEvidence(store.scopeId)
+      .filter(
+        (record) =>
+          record.sourceClass === "pi_turn" || record.sourceClass === "pi_compaction_checkpoint",
+      );
+    const createdEvidence = snapshotEvidence(store, [
+      ...sink.recordedEvidenceIds,
+      ...evidence.map((record) => record.id),
+    ]);
+    const totalTokens = turns.reduce(
+      (sum, turn) => sum + turn.promptTokens + turn.completionTokens,
+      0,
+    );
+    const result = finalizeLiveRun({
+      mode: "native-pi-sdk",
+      config,
+      store,
+      turns,
+      lifecycle: sink.events,
+      toolNames,
+      recallResponses,
+      createdEvidence,
+      observations,
+      output,
+      leakMarkers: options.leakMarkers ?? [],
+      latencyBudgetMs,
+      totalTokens,
+      compactionCancelled,
+    });
+    store.engine.close();
+    engineClosed = true;
+    printScorecard(result, say, secrets);
+    return result;
+  } catch (error) {
+    if (!engineClosed) store.engine.close();
+    throw error;
+  } finally {
+    rmSync(agentDir, { recursive: true, force: true });
+  }
 }
 
 /**

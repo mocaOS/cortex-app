@@ -7,13 +7,17 @@
  * stdin) relies on.
  */
 
-import { resolve } from "node:path";
+import { randomBytes } from "node:crypto";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 
 import {
   CortexEngine,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   type PrincipalKind,
+  type SyncBundle,
+  type SyncImportResult,
 } from "@mocaos/cortex-core";
 import { FolderFeeder, GitFeeder } from "@mocaos/cortex-feeders";
 import {
@@ -35,6 +39,7 @@ import {
   type ModelStack,
 } from "./model-config.ts";
 import {
+  coerceSyncBundle,
   createCortexHttpServer,
   createScopeFromPayload,
   createWatchFromPayload,
@@ -46,12 +51,19 @@ import {
   listWorkFromPayload,
   recallFromPayload,
   recordFromPayload,
+  registerSyncExporter,
   resolveScopeId,
   assertFromPayload,
+  syncExporterDescriptor,
   workFromPayload,
   type CortexHttpContext,
   type CortexHttpOptions,
 } from "./server.ts";
+import {
+  SHOWCASE_ORG_SCOPE_ID,
+  seedShowcase,
+  type ShowcaseSeedSummary,
+} from "./showcase.ts";
 import { CORTEX_VERSION, DEFAULT_HOST, DEFAULT_PORT } from "./version.ts";
 
 type JsonObject = Record<string, unknown>;
@@ -72,6 +84,7 @@ const BOOLEAN_FLAGS = new Set([
   "pretty",
   "once",
   "work-orders",
+  "seed-only",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -360,6 +373,8 @@ Commands:
   watch-dir <dirPath>         Feed a directory once (--once) or continuously
   export-md <outDir>          Export the scope as an OKF v0.2 Markdown vault
   import-v1 <zipOrDir>        Import a Cortex v1 library losslessly
+  sync --peer <url>           Live bidirectional HTTP sync with a peer daemon
+  showcase                    Seed a rich demo swarm and launch the Inspector
 
 Global options:
   --json                      Machine-readable JSON output
@@ -401,6 +416,17 @@ Worker / feeder options:
 
 Import options:
   --dry-run --include-collections
+
+Sync options:
+  --peer <http://host:port>    Peer daemon base URL (required)
+  --direction push|pull|both  Sync direction (default both)
+  --since-seq <n>             Export only records after this sequence
+  --api-key <key>             Peer X-API-Key (or CORTEX_API_KEY)
+
+Showcase options:
+  --port <n> --host <addr>    Launcher bind address (default 127.0.0.1:8787)
+  --seed-only                 Seed the database and exit (no daemon)
+  --curator-token <token>     Curator token for the Inspector workbench
 `;
 
 function jsonPayloadFromStdin(stdin: string | undefined): JsonObject {
@@ -815,6 +841,355 @@ async function commandImport(
       (summary.warnings.length > 0 ? `\nwarnings: ${summary.warnings.join("; ")}` : "") +
       (summary.errors.length > 0 ? `\nerrors: ${summary.errors.join("; ")}` : ""),
   };
+}
+
+// ---------------------------------------------------------------------------
+// live peer sync and showcase launcher
+// ---------------------------------------------------------------------------
+
+const SYNC_DIRECTIONS = ["push", "pull", "both"] as const;
+type SyncDirection = (typeof SYNC_DIRECTIONS)[number];
+
+function normalizePeerUrl(raw: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new UsageError("--peer must be an absolute http(s) URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new UsageError("--peer must use http:// or https://");
+  }
+  return parsed.toString().replace(/\/+$/u, "");
+}
+
+function syncSummary(result: SyncImportResult): JsonObject {
+  return {
+    evidenceImported: result.evidenceImported,
+    beliefsImported: result.beliefsImported,
+    derivationsImported: result.derivationsImported,
+    entitiesImported: result.entitiesImported,
+    relationsImported: result.relationsImported,
+    tombstonesImported: result.tombstonesImported,
+    tombstoneBlocked: result.tombstoneBlocked,
+    evidenceRetractedByTombstone: result.evidenceRetractedByTombstone,
+    skipped: result.skipped,
+    signatureValid: result.signatureValid,
+  };
+}
+
+function syncLine(label: string, result: SyncImportResult): string {
+  const propagated = result.tombstonesImported;
+  const retracted = result.evidenceRetractedByTombstone.length;
+  return (
+    `  ${label}: ${result.evidenceImported} evidence, ${result.beliefsImported} beliefs, ` +
+    `${result.entitiesImported} entities, ${result.relationsImported} relations, ` +
+    `${result.derivationsImported} derivations; ${propagated} tombstones ` +
+    `(${retracted} evidence retracted, ${result.tombstoneBlocked} blocked)` +
+    (result.signatureValid ? "" : " [peer signature unverified]")
+  );
+}
+
+async function peerJson(
+  url: string,
+  init: RequestInit,
+  label: string,
+): Promise<JsonObject> {
+  let response: Response;
+  try {
+    response = await fetch(url, init);
+  } catch (error) {
+    throw new CortexError(
+      "sync.peer_unreachable",
+      `cannot reach peer ${url}: ${(error as Error).message}`,
+    );
+  }
+  const text = await response.text();
+  let body: unknown;
+  try {
+    body = text.length > 0 ? (JSON.parse(text) as unknown) : {};
+  } catch {
+    throw new CortexError("sync.peer_invalid_json", `peer ${label} returned non-JSON`);
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new CortexError("sync.peer_invalid_json", `peer ${label} returned a non-object`);
+  }
+  const record = body as JsonObject;
+  if (!response.ok) {
+    const message = textFrom(record["error"]) || `HTTP ${response.status}`;
+    throw new CortexError(
+      "sync.peer_error",
+      `peer ${label} rejected the request: ${message}`,
+    );
+  }
+  return record;
+}
+
+/**
+ * `cortex sync --peer <url>` — live bidirectional HTTP replication.
+ *
+ * Push: export the local scope as a signed `SyncBundle` and POST it to the
+ * peer's `/v1/sync/import` (tombstones included, so deletions cascade).
+ * Pull: GET the peer's `/v1/sync/export` and import it locally. Both legs
+ * verify Ed25519 bundle/record signatures whenever the peer principal is
+ * known, and pin a peer key on first contact.
+ */
+async function commandSync(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  stdin: JsonObject,
+): Promise<CommandOutcome> {
+  const peerRaw = flag(args, "peer", "remote", "hub") ?? textFrom(stdin["peer"]);
+  if (!peerRaw) throw new UsageError("sync requires --peer <http://host:port>");
+  const peer = normalizePeerUrl(peerRaw);
+  const rawDirection = (flag(args, "direction") ?? "both").toLowerCase();
+  if (!SYNC_DIRECTIONS.includes(rawDirection as SyncDirection)) {
+    throw new UsageError("--direction must be push, pull or both");
+  }
+  const direction = rawDirection as SyncDirection;
+  const scopeId = resolveScopeId(
+    ctx.engine,
+    flag(args, "scope") ?? ctx.scopeId,
+    ctx.scopeId,
+  );
+  const sinceSeq = Math.max(0, integerFlag(args, "since-seq") ?? 0);
+  const apiKey = flag(args, "api-key", "apiKey") ?? ctx.env.CORTEX_API_KEY;
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "application/json",
+    ...(apiKey ? { "x-api-key": apiKey } : {}),
+  };
+
+  let pushed: SyncImportResult | undefined;
+  let pulled: SyncImportResult | undefined;
+
+  if (direction === "push" || direction === "both") {
+    const bundle: SyncBundle = ctx.engine.exportSyncBundle(scopeId, sinceSeq, ctx.identity);
+    const body = await peerJson(
+      `${peer}/v1/sync/import`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          ...bundle,
+          exporter: syncExporterDescriptor(ctx.identity),
+        }),
+      },
+      "/v1/sync/import",
+    );
+    pushed = body as unknown as SyncImportResult;
+  }
+
+  if (direction === "pull" || direction === "both") {
+    const query = `scope=${encodeURIComponent(scopeId)}&sinceSeq=${sinceSeq}`;
+    const body = await peerJson(
+      `${peer}/v1/sync/export?${query}`,
+      { method: "GET", headers },
+      "/v1/sync/export",
+    );
+    const bundle = coerceSyncBundle(body);
+    registerSyncExporter(ctx.engine, bundle, body["exporter"]);
+    pulled = await ctx.engine.importSyncBundle(bundle, ctx.identity);
+  }
+
+  const lines = [`Synced ${scopeId} with ${peer} (${direction})`];
+  if (pushed) lines.push(syncLine("pushed", pushed));
+  if (pulled) lines.push(syncLine("pulled", pulled));
+  const tombstonesPropagated =
+    (pushed?.tombstonesImported ?? 0) + (pulled?.tombstonesImported ?? 0);
+  if (tombstonesPropagated > 0) {
+    lines.push(`  tombstones propagated: ${tombstonesPropagated}`);
+  }
+
+  return {
+    data: {
+      command: "sync",
+      peer,
+      scopeId,
+      direction,
+      sinceSeq,
+      pushed: pushed ? syncSummary(pushed) : null,
+      pulled: pulled ? syncSummary(pulled) : null,
+      tombstonesPropagated,
+      signaturesValid: [pushed, pulled]
+        .filter((result): result is SyncImportResult => Boolean(result))
+        .every((result) => result.signatureValid),
+    },
+    text: lines.join("\n"),
+  };
+}
+
+function showcaseSample(
+  baseUrl: string,
+  curatorToken: string,
+  seed: ShowcaseSeedSummary,
+): { curl: string[]; mcp: string[]; approve?: string[] } {
+  const scope = seed.scopeId;
+  const curl = [
+    `curl -s ${baseUrl}/health`,
+    `curl -s -X POST ${baseUrl}/v1/recall -H 'content-type: application/json' ` +
+      `-d '{"scope":"${scope}","query":"Aurora failover runbook"}'`,
+    `curl -s ${baseUrl}/v1/curator/pending?scope=${encodeURIComponent(scope)} ` +
+      `-H 'X-Curator-Token: ${curatorToken}'`,
+    `curl -s -X GET '${baseUrl}/v1/sync/export?scope=${encodeURIComponent(scope)}' ` +
+      `-H 'X-API-Key: <your-api-key>'`,
+  ];
+  const mcp = [
+    `curl -s -X POST ${baseUrl}/mcp -H 'content-type: application/json' ` +
+      `-d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'`,
+    `curl -s -X POST ${baseUrl}/mcp -H 'content-type: application/json' ` +
+      `-d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cortex_recall","arguments":{"query":"deploy freeze"}}}'`,
+  ];
+  const approve = seed.approvalSample
+    ? [
+        `curl -s -X POST ${baseUrl}/v1/approve -H 'content-type: application/json' ` +
+          `-H 'X-Curator-Token: ${curatorToken}' ` +
+          `-d '{"beliefId":"${seed.approvalSample.beliefId}","payloadHash":"${seed.approvalSample.payloadHash}"}'`,
+      ]
+    : [];
+  return { curl, mcp, ...(approve.length > 0 ? { approve } : {}) };
+}
+
+function showcaseText(
+  dataDir: string,
+  baseUrl: string | null,
+  curatorToken: string,
+  seed: ShowcaseSeedSummary,
+  sample: { curl: string[]; mcp: string[]; approve?: string[] },
+): string {
+  const lines = [
+    `Cortex showcase ${seed.seeded ? "seeded" : "already seeded"} at ${dataDir}`,
+    baseUrl
+      ? `  Inspector UI : ${baseUrl}/ui`
+      : `  Seed only    : start the daemon with \`cortex serve --dir ${dataDir}\``,
+    ...(baseUrl
+      ? [
+          `  MCP endpoint : ${baseUrl}/mcp (streamable HTTP)`,
+          `  Curator token: ${curatorToken}`,
+        ]
+      : [`  Curator token: ${curatorToken}`]),
+    `  Scope        : ${seed.scopeId} — ${seed.scopeName}`,
+    `  Graph        : ${seed.evidenceCount} evidence, ${seed.beliefCount} beliefs ` +
+      `(${seed.contested} contested), ${seed.entityCount} entities, ` +
+      `${seed.relationCount} relations, ${seed.derivationCount} derivations`,
+    `  Curator queue: ${seed.pending.total} pending ` +
+      `(${seed.pending.proposed} proposed, ${seed.pending.corroborated} corroborated, ` +
+      `${seed.pending.contested} contested)`,
+    `  Coordination : ${seed.watches} watches, ${seed.intents} intents, ` +
+      `${seed.handoffs} handoffs, ${seed.workOrders} work orders`,
+    `  Languages    : ${seed.languages.join(", ").toUpperCase()}`,
+    `  Audit chain  : ${seed.audit.ok ? "OK" : "FAILED"} ` +
+      `(${seed.audit.auditEntries} entries, head ${seed.audit.headHash.slice(0, 16)}…)`,
+  ];
+  if (baseUrl) {
+    lines.push("", "Try it:");
+    for (const command of sample.curl) lines.push(`  ${command}`);
+    for (const command of sample.mcp) lines.push(`  ${command}`);
+    if (sample.approve) {
+      lines.push("", "Approve the pending contested claim (off-agent curator):");
+      for (const command of sample.approve) lines.push(`  ${command}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+/**
+ * `cortex showcase` — one command from an empty directory to a clickable,
+ * pre-seeded institutional swarm with a live Inspector and curator queue.
+ */
+async function commandShowcase(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+  io: CliRunIO,
+  wantsJson: boolean,
+): Promise<CommandOutcome> {
+  const explicitDir = flag(args, "dir", "data-dir") ?? env.CORTEX_SHOWCASE_DIR;
+  const dataDir = explicitDir
+    ? resolveDataDir(explicitDir, env)
+    : join(homedir(), ".cortex-showcase");
+  const ctx = openCliContext({ dataDir, env });
+  const curatorId = flag(args, "curator-id") ?? env.CORTEX_CURATOR_ID ?? "human:curator";
+  const curator = loadOrCreateCuratorKeypair(ctx.dataDir, {
+    principalId: curatorId,
+    kind: "curator",
+  });
+  const seed = await seedShowcase({
+    engine: ctx.engine,
+    identity: ctx.identity,
+    curator,
+  });
+  const curatorToken =
+    flag(args, "curator-token") ?? env.CORTEX_CURATOR_TOKEN ?? randomBytes(24).toString("hex");
+
+  if (bool(args, "seed-only")) {
+    const expectedUrl = `http://${flag(args, "host") ?? "127.0.0.1"}:${
+      integerFlag(args, "port") ?? 8787
+    }`;
+    const sample = showcaseSample(expectedUrl, curatorToken, seed);
+    return {
+      data: {
+        command: "showcase",
+        mode: "seed-only",
+        running: false,
+        dataDir: ctx.dataDir,
+        dbPath: ctx.dbPath,
+        url: null,
+        ui: null,
+        curatorId: curator.principalId,
+        curatorToken,
+        seed,
+        sample,
+      },
+      text: showcaseText(ctx.dataDir, null, curatorToken, seed, sample),
+    };
+  }
+
+  const port = integerFlag(args, "port") ?? 8787;
+  const host = flag(args, "host") ?? "127.0.0.1";
+  const apiKey = flag(args, "api-key", "apiKey") ?? env.CORTEX_API_KEY;
+  const server = createCortexHttpServer(ctx.engine, ctx.identity, {
+    ...(apiKey ? { apiKey } : {}),
+    curatorToken,
+    curatorSigner: curator,
+    defaultScopeId: SHOWCASE_ORG_SCOPE_ID,
+    port,
+    host,
+    onRequest: bool(args, "quiet")
+      ? undefined
+      : (info) => {
+          io.stderr?.(`${info.method} ${info.path} ${info.status} ${info.elapsedMs}ms\n`);
+        },
+  });
+  const info = await server.listen(port, host);
+  const sample = showcaseSample(info.url, curatorToken, seed);
+  const body = {
+    command: "showcase",
+    mode: "serve",
+    running: true,
+    dataDir: ctx.dataDir,
+    dbPath: ctx.dbPath,
+    url: info.url,
+    ui: `${info.url}/ui`,
+    mcp: `${info.url}/mcp`,
+    curatorId: curator.principalId,
+    curatorToken,
+    apiKeyRequired: Boolean(apiKey),
+    seed,
+    sample,
+  };
+  io.stdout?.(
+    wantsJson ? `${JSON.stringify({ success: true, ...body })}\n` : `${showcaseText(ctx.dataDir, info.url, curatorToken, seed, sample)}\n`,
+  );
+  await new Promise<void>((resolvePromise) => {
+    const shutdown = (): void => {
+      process.off("SIGINT", shutdown);
+      process.off("SIGTERM", shutdown);
+      void server.close().finally(() => resolvePromise());
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  });
+  return { data: { ...body }, text: "", silent: true };
 }
 
 // ---------------------------------------------------------------------------
@@ -1262,6 +1637,12 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
         ctx = openCliContext(contextOptions);
         return output(await commandImport(args, ctx));
       }
+      case "sync": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandSync(args, ctx, stdin));
+      }
+      case "showcase":
+        return output(await commandShowcase(args, env, io, wantsJson));
       case "health": {
         ctx = openCliContext(contextOptions);
         const body = healthBody(httpContext(ctx));

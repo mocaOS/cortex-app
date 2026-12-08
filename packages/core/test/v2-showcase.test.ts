@@ -527,9 +527,13 @@ describe("multimodal evidence", () => {
         media: { mimeType: "image/png", dataBase64: "YWJj", caption: "chart" },
       });
       expect(vector).toHaveLength(4);
-      const input = mock.calls[0]?.body.input as Array<{ content: Array<Record<string, unknown>> }>;
-      expect(input[0]?.content?.[0]).toMatchObject({ type: "text" });
-      expect(input[0]?.content?.[1]).toMatchObject({
+      const messages = mock.calls[0]?.body.messages as Array<{
+        role: string;
+        content: Array<Record<string, unknown>>;
+      }>;
+      expect(messages[0]?.role).toBe("user");
+      expect(messages[0]?.content?.[0]).toMatchObject({ type: "text" });
+      expect(messages[0]?.content?.[1]).toMatchObject({
         type: "image_url",
         image_url: { url: "data:image/png;base64,YWJj" },
       });
@@ -673,5 +677,111 @@ describe("PPR ego-graph", () => {
     expect(response.items.length).toBeGreaterThan(0);
     expect(response.items.every((item) => item.scopeId === scopeId)).toBe(true);
     expect(response.stats.elapsedMs).toBeLessThan(NOW + 10_000);
+  });
+
+  test("keeps a 2-hop PPR bridge in top-5 even when the cross-encoder demotes it, and still lets the reranker win on direct single-hop queries", async () => {
+    const documentsSeen: string[][] = [];
+    // Synthetic single-passage cross-encoder: it only ever sees `(query, one
+    // passage)`, so it rewards surface overlap and is structurally blind to the
+    // entity path that made the 2-hop passage relevant.
+    const reranker: Reranker = {
+      id: "rerank:graph-bridge",
+      async rerank(_query, documents) {
+        documentsSeen.push(documents);
+        const score = (document: string): number => {
+          const text = document.toLowerCase();
+          if (text.includes("dsgvo")) return 0.02; // 2-hop target: zero lexical overlap
+          if (text.includes("compliance rule")) return 0.95; // 1-hop surface bait
+          if (text.includes("refund cap per order is 500")) return 0.95;
+          return 0.1; // everything else: mediocre but above the bridge
+        };
+        return documents
+          .map((document, index) => ({ index, score: score(document) }))
+          .sort((a, b) => b.score - a.score);
+      },
+    };
+    // High dense threshold mirrors the neural-embedding configuration in which
+    // the multi-hop slice regressed: vectors cannot rescue the bridge either.
+    const embedder = Object.assign(new DeterministicMultilingualEmbedder(), { minCosine: 0.5 });
+    const { engine, human, scopeId } = setup({ engine: { reranker, embedder } });
+
+    // 2-hop target: the query never mentions Frankfurt or DSGVO, so neither FTS
+    // nor the cross-encoder can reach it; only `Meridian database ->
+    // replicates_to -> Frankfurt cluster -> belief -> evidence` does.
+    const bridge = await engine.recordEvidence(
+      {
+        scopeId,
+        content: "Erasure requests for data stored in Frankfurt follow DSGVO Art. 17.",
+      },
+      human,
+    );
+    await engine.assertBelief(
+      {
+        scopeId,
+        kind: "fact",
+        claimKey: "frankfurt.residency",
+        content: "Data stored in Frankfurt is governed by DSGVO Art. 17.",
+        derivedFrom: [bridge.id],
+        entities: ["Frankfurt cluster", "DSGVO Art. 17"],
+        relations: [
+          { from: "Meridian database", predicate: "replicates_to", to: "Frankfurt cluster" },
+          { from: "Frankfurt cluster", predicate: "governed_by", to: "DSGVO Art. 17" },
+        ],
+      },
+      human,
+    );
+
+    // 1-hop keyword bait: shares the query's words without being the answer.
+    for (const content of [
+      "The compliance rule template applies to every region release.",
+      "A compliance rule review applies to region naming.",
+      "Which compliance rule applies to a region is decided by the board.",
+    ]) {
+      await engine.recordEvidence({ scopeId, content }, human);
+    }
+    // Mediocre 1-hop filler: the reranker prefers these over the graph bridge,
+    // so without an explicit PPR term they would crowd it out of top-k.
+    for (const content of [
+      "Region compliance checklist for release candidates.",
+      "Region compliance review notes for the rollout.",
+      "Region compliance sign-off applies before release.",
+      "Region compliance archive keeps every release note.",
+    ]) {
+      await engine.recordEvidence({ scopeId, content }, human);
+    }
+
+    const multiHop = await engine.recall({
+      scopeId,
+      query: "Which compliance rule applies to the region that receives Meridian replicas?",
+      k: 5,
+      rerank: true,
+    });
+    expect(multiHop.stats.reranked).toBe(true);
+    // The reranker did see the bridge and scored it near-zero (a real demotion).
+    expect(documentsSeen.some((docs) => docs.some((doc) => doc.includes("DSGVO")))).toBe(true);
+    const multiHopIds = multiHop.items.map((item) => item.id);
+    expect(multiHopIds.slice(0, 5)).toContain(bridge.id);
+
+    // Direct single-hop queries: the reranker still wins and the PPR term does
+    // not override unambiguous lexical relevance.
+    const refund = await engine.recordEvidence(
+      { scopeId, content: "The refund cap per order is 500 for every customer." },
+      human,
+    );
+    await engine.recordEvidence(
+      {
+        scopeId,
+        content: "The compliance rule workflow covers refund reviews per customer.",
+      },
+      human,
+    );
+    const direct = await engine.recall({
+      scopeId,
+      query: "What is the refund cap per order?",
+      k: 5,
+      rerank: true,
+    });
+    expect(direct.stats.reranked).toBe(true);
+    expect(direct.items[0]?.id).toBe(refund.id);
   });
 });

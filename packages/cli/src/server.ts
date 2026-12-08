@@ -11,23 +11,34 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
 import {
+  canonicalize,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
+  verifySignature,
   type BeliefInput,
   type BeliefKind,
   type BeliefOperation,
+  type BeliefRecord,
   type CortexEngine,
   type CreateWorkOrderInput,
+  type DerivationEdge,
   type EntityInput,
+  type EntityLink,
+  type EntityNode,
   type EvidenceInput,
   type EvidenceMedia,
+  type EvidenceRecord,
   type ForgetInput,
   type IntegrityLevel,
   type PrincipalKeypair,
+  type PrincipalKind,
   type RecallRequest,
+  type RelationEdge,
   type RelationInput,
   type ScopeKind,
   type Standing,
+  type SyncBundle,
+  type TombstoneRecord,
   type WorkOrderStatus,
 } from "@mocaos/cortex-core";
 
@@ -239,6 +250,7 @@ const BELIEF_KINDS: readonly BeliefKind[] = [
 ];
 const BELIEF_OPERATIONS: readonly BeliefOperation[] = ["add", "corroborate", "supersede", "contest"];
 const SCOPE_KINDS: readonly ScopeKind[] = ["private", "team", "org"];
+const PRINCIPAL_KINDS: readonly PrincipalKind[] = ["human", "agent", "curator", "service"];
 const INTEGRITY_LEVELS: readonly IntegrityLevel[] = [
   "trusted_human",
   "verified_internal",
@@ -1416,6 +1428,122 @@ async function handleMcp(request: Request, ctx: CortexHttpContext, limit: number
 }
 
 // ---------------------------------------------------------------------------
+// replica sync (live peer/hub HTTP)
+// ---------------------------------------------------------------------------
+
+/**
+ * Public half of a signing principal, exchanged alongside a `SyncBundle` so a
+ * fresh peer can pin the exporter's Ed25519 key (trust-on-first-use) and verify
+ * the bundle, the evidence records and the belief records it receives.
+ */
+export interface SyncExporterDescriptor {
+  principalId: string;
+  kind: PrincipalKind;
+  publicKeyPem: string;
+  keyId: string;
+  machineId?: string;
+  ownerPrincipalId?: string;
+}
+
+/** Strip a signer down to the fields a peer may safely learn. */
+export function syncExporterDescriptor(signer: PrincipalKeypair): SyncExporterDescriptor {
+  return {
+    principalId: signer.principalId,
+    kind: signer.kind,
+    publicKeyPem: signer.publicKeyPem,
+    keyId: signer.keyId,
+    ...(signer.machineId ? { machineId: signer.machineId } : {}),
+    ...(signer.ownerPrincipalId ? { ownerPrincipalId: signer.ownerPrincipalId } : {}),
+  };
+}
+
+function finiteNumber(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function recordArray<T>(value: unknown): T[] {
+  return Array.isArray(value) ? (value as T[]) : [];
+}
+
+/**
+ * Project an untrusted JSON payload onto the exact `SyncBundle` shape. Peer
+ * envelopes carry extra metadata (`exporter`); keeping only the documented
+ * fields preserves the exporter's canonical signature.
+ */
+export function coerceSyncBundle(value: unknown): SyncBundle {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new CortexError("sync.invalid_bundle", "sync bundle must be a JSON object");
+  }
+  const record = value as JsonObject;
+  const scopeId = stringValue(record["scopeId"]);
+  if (!scopeId) {
+    throw new CortexError("sync.invalid_bundle", "bundle.scopeId is required");
+  }
+  const exportedBy = stringValue(record["exportedBy"]);
+  const signature = stringValue(record["signature"]);
+  return {
+    scopeId,
+    sinceSeq: Math.max(0, Math.trunc(finiteNumber(record["sinceSeq"], 0))),
+    exportedAt: finiteNumber(record["exportedAt"], Date.now()),
+    ...(exportedBy ? { exportedBy } : {}),
+    evidence: recordArray<EvidenceRecord>(record["evidence"]),
+    beliefs: recordArray<BeliefRecord>(record["beliefs"]),
+    derivations: recordArray<DerivationEdge>(record["derivations"]),
+    entities: recordArray<EntityNode>(record["entities"]),
+    entityLinks: recordArray<EntityLink>(record["entityLinks"]),
+    relations: recordArray<RelationEdge>(record["relations"]),
+    tombstones: recordArray<TombstoneRecord>(record["tombstones"]),
+    ...(signature ? { signature } : {}),
+  };
+}
+
+/**
+ * Verify a bundle's Ed25519 signature against the peer-provided public key and
+ * pin that key locally (trust-on-first-use). Returns true when a new principal
+ * was registered. A known principal whose key differs is left untouched so the
+ * normal import path reports `signatureValid: false` / a key mismatch.
+ */
+export function registerSyncExporter(
+  engine: CortexEngine,
+  bundle: SyncBundle,
+  descriptor: unknown,
+): boolean {
+  if (typeof descriptor !== "object" || descriptor === null || Array.isArray(descriptor)) {
+    return false;
+  }
+  const record = descriptor as JsonObject;
+  const principalId = stringValue(record["principalId"]);
+  const publicKeyPem = stringValue(record["publicKeyPem"]);
+  const keyId = stringValue(record["keyId"]);
+  const kind = stringValue(record["kind"]);
+  if (!principalId || !publicKeyPem || !keyId || !kind) return false;
+  if (!PRINCIPAL_KINDS.includes(kind as PrincipalKind)) return false;
+  if (bundle.exportedBy && bundle.exportedBy !== principalId) return false;
+  if (!bundle.signature) return false;
+  const { signature, ...body } = bundle;
+  if (!verifySignature(canonicalize(body), signature, publicKeyPem)) {
+    throw new CortexError(
+      "sync.invalid_signature",
+      `bundle signature does not verify for exporter ${principalId}`,
+    );
+  }
+  if (engine.getPrincipal(principalId)) return false;
+  engine.registerPrincipal({
+    principalId,
+    kind: kind as PrincipalKind,
+    publicKeyPem,
+    // Public-only registry entry: a peer can verify, never sign for us.
+    privateKeyPem: "",
+    keyId,
+    ...(stringValue(record["machineId"]) ? { machineId: stringValue(record["machineId"]) } : {}),
+    ...(stringValue(record["ownerPrincipalId"])
+      ? { ownerPrincipalId: stringValue(record["ownerPrincipalId"]) }
+      : {}),
+  });
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // HTTP router
 // ---------------------------------------------------------------------------
 
@@ -1515,6 +1643,8 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
         "POST /v1/scopes",
         "GET /v1/curator/pending",
         "POST /v1/approve",
+        "GET /v1/sync/export",
+        "POST /v1/sync/import",
         "POST /v1/verify",
         "POST /mcp",
       ],
@@ -1619,6 +1749,31 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
       return jsonResponse(createScopeFromPayload(await readJsonBody(request, limit), ctx));
     }
     return methodNotAllowed(path, method);
+  }
+
+  if (path === "/v1/sync/export") {
+    if (method !== "GET") return methodNotAllowed(path, method);
+    const scopeId = resolveScopeId(
+      ctx.engine,
+      url.searchParams.get("scope") ?? url.searchParams.get("scope_id"),
+      options.defaultScopeId,
+    );
+    const sinceRaw = url.searchParams.get("sinceSeq") ?? url.searchParams.get("since_seq");
+    const sinceSeq = Math.max(0, Math.trunc(Number(sinceRaw ?? 0) || 0));
+    const bundle = ctx.engine.exportSyncBundle(scopeId, sinceSeq, ctx.signer);
+    return jsonResponse({
+      ...bundle,
+      exporter: syncExporterDescriptor(ctx.signer),
+    });
+  }
+
+  if (path === "/v1/sync/import") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const payload = await readJsonBody(request, limit);
+    const bundle = coerceSyncBundle(payload);
+    const peerRegistered = registerSyncExporter(ctx.engine, bundle, payload["exporter"]);
+    const result = await ctx.engine.importSyncBundle(bundle, ctx.signer);
+    return jsonResponse({ success: true, ...result, peerRegistered });
   }
 
   if (path === "/v1/verify") {

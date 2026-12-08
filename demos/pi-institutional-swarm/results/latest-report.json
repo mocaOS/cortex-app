@@ -1,7 +1,7 @@
 {
   "suite_version": "cortex/pi-swarm-demo@1",
-  "run_id": "2026-12-08T21:16:35.016Z-be86fd8",
-  "generated_at": "2026-12-08T21:16:35.016Z",
+  "run_id": "2026-12-08T21:30:09.170Z-1d2f281",
+  "generated_at": "2026-12-08T21:30:09.170Z",
   "live": false,
   "scenario": {
     "name": "Acme Engineering",
@@ -381,21 +381,21 @@
   "performance": {
     "seedWrite": {
       "count": 42,
-      "p50Ms": 1.107,
-      "p95Ms": 7.985,
-      "maxMs": 27.509
+      "p50Ms": 0.726,
+      "p95Ms": 3.502,
+      "maxMs": 13.122
     },
     "hookWrite": {
       "count": 2,
-      "p50Ms": 1.249,
-      "p95Ms": 1.414,
-      "maxMs": 1.414
+      "p50Ms": 0.815,
+      "p95Ms": 0.887,
+      "maxMs": 0.887
     },
     "recall": {
       "count": 12,
-      "p50Ms": 4.148,
-      "p95Ms": 11.492,
-      "maxMs": 11.492
+      "p50Ms": 1.47,
+      "p95Ms": 8.993,
+      "maxMs": 8.993
     }
   },
   "footprint": {
@@ -1789,7 +1789,7 @@
       "id": "G-latency",
       "name": "In-harness hook latency",
       "threshold": "recall p95 < 150 ms, post-turn record p95 < 10 ms",
-      "observed": "recall p95 11.492 ms, hook record p95 1.414 ms",
+      "observed": "recall p95 8.993 ms, hook record p95 0.887 ms",
       "pass": true
     }
   ],

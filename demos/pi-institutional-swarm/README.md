@@ -161,12 +161,19 @@ Two harness decisions are worth naming because they are visible in the numbers:
 `src/pi-live.ts` ships **two live paths** over the same store, both driving the
 real `@mocaos/cortex-pi` extension:
 
-1. **`native-pi-sdk`** (default `--live` when the SDK is installed) — a real
-   `@earendil-works/pi-coding-agent` session: `createAgentSession` +
-   `DefaultResourceLoader({ extensionFactories: [createCortexExtension({ engine,
-   principal, scopeId })] })` + `SessionManager.inMemory()` +
-   `session.bindExtensions({})`, with an OpenAI-compatible model built from
-   `CORTEX_LIVE_BASE_URL` / `CORTEX_LIVE_MODEL` / `CORTEX_LIVE_API_KEY`.
+1. **`native-pi-sdk`** (default `--live`; the SDK is a devDependency here) — a real
+   `@earendil-works/pi-coding-agent@1.8.0` session: an
+   `OpenAI-compatible provider` registered on the SDK `ModelRuntime`
+   (`registerProvider(provider, { api: "openai-completions", baseUrl:
+   CORTEX_LIVE_BASE_URL, apiKey: CORTEX_LIVE_API_KEY, models: [{ id:
+   CORTEX_LIVE_MODEL, ... }] })`), then `createAgentSession({ modelRuntime,
+   model, resourceLoader, sessionManager: SessionManager.inMemory(), tools: [the
+   six cortex_* tools] })` + `DefaultResourceLoader({ extensionFactories:
+   [createCortexExtension({ engine, principal, scopeId })] })` +
+   `session.bindExtensions({})` + `session.prompt(...)`. The run uses a temp
+   `agentDir` and tiny compaction thresholds so `session.compact()` really fires
+   the fail-closed checkpoint; shutdown is `session.extensionRunner.emit({
+   type: "session_shutdown" })`, the same helper the SDK runtime calls on quit.
 2. **`direct-openai`** (`--live-direct`, or automatic fallback when the SDK is
    absent) — a dependency-free host harness that fires the *same* extension
    lifecycle (`session_start` → `before_agent_start` → an OpenAI tool-calling
@@ -185,7 +192,7 @@ API key and base URL are never printed.
 export CORTEX_LIVE_BASE_URL=https://your-openai-compatible-endpoint/v1
 export CORTEX_LIVE_API_KEY=...
 export CORTEX_LIVE_MODEL=DeepSeek-V4.1-Flash
-bun run demo --live          # native Pi SDK if installed
+bun run demo --live          # native Pi SDK (devDependency, installed by bun install)
 bun run demo --live-direct   # direct tool-calling loop
 ```
 
@@ -205,7 +212,8 @@ demos/pi-institutional-swarm/
   src/evaluate.ts      judge, metrics, evals/cli.py bridge
   src/report.ts        scoreboard, gates, Markdown/JSON report
   src/run.ts           orchestration (`bun run demo [--live|--live-direct]`)
-  test/demo.test.ts    measured-run gates + hermetic live-loop tests
+  test/demo.test.ts    measured-run gates + hermetic direct-loop live tests
+  test/native-sdk.test.ts  hermetic native Pi SDK tests (real createAgentSession, SSE endpoint)
   results/             latest-report.{json,md}
 ```
 
@@ -223,13 +231,15 @@ demos/pi-institutional-swarm/
 - **Latency is in-process.** Recall and hook writes are measured against an
   embedded SQLite file on the same machine — no network, no model call. A live
   `--live` run adds the host's model latency, not this layer's.
-- **`--live` needs a model; the SDK is optional.** `--live` uses the native Pi
-  SDK when installed and otherwise falls back to the direct OpenAI-compatible
-  tool-calling loop; `--live-direct` forces that loop. Both need
-  `CORTEX_LIVE_BASE_URL`, `CORTEX_LIVE_API_KEY` and `CORTEX_LIVE_MODEL`, and
-  exit non-zero with an env-var hint when they are missing. The direct loop is
-  covered by tests against a hermetic mock server, including record/forget and
-  the zero-leak check.
+- **`--live` needs a model; the SDK is optional at runtime.** `--live` uses the
+  native Pi SDK (`@earendil-works/pi-coding-agent`, a devDependency of this demo)
+  and otherwise falls back to the direct OpenAI-compatible tool-calling loop;
+  `--live-direct` forces that loop. Both need `CORTEX_LIVE_BASE_URL`,
+  `CORTEX_LIVE_API_KEY` and `CORTEX_LIVE_MODEL`, and exit non-zero with an
+  env-var hint when they are missing. Both loops are covered by tests against
+  hermetic OpenAI-compatible mock servers — the native tests drive the real
+  `createAgentSession()` through streaming chat completions, including
+  record/forget, the compaction summary and the zero-leak check.
 - **Python 3 is required** for the statistics (`evals/cli.py` is stdlib-only,
   offline). Everything else is Bun and the embedded engine.
 
