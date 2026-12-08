@@ -27,6 +27,7 @@ export type {
   EntityLink,
   EntityNode,
   EvidenceInput,
+  EvidenceMedia,
   EvidenceRecord,
   ForgetInput,
   ForgetResult,
@@ -81,6 +82,7 @@ export type { DatabaseHandle } from "@mocaos/cortex-core";
 export type { Embedder } from "@mocaos/cortex-core";
 
 import type {
+  ApprovalResult,
   BeliefInput,
   BeliefRecord,
   CreateScopeInput,
@@ -97,6 +99,7 @@ import type {
   PrincipalKind,
   RecallRequest,
   RecallResponse,
+  Reranker,
   ScopeRecord,
   VerifyAuditResult,
   WatchRecord,
@@ -139,6 +142,8 @@ export interface LocalCortexOptions {
   ownerPrincipalId?: string;
   /** Curator principal allowed to approve beliefs. */
   curatorPrincipalId?: string;
+  /** Optional cross-encoder reranker for opt-in `recall({ rerank: true })`. */
+  reranker?: Reranker;
   /** Clock injection. Defaults to `Date.now`. */
   now?: () => number;
   /** Default scope for calls that omit one. Defaults to `"scope:private"`. */
@@ -196,6 +201,16 @@ export type WatchInput = Omit<CreateWatchInput, "scopeId"> & { scopeId?: string 
 export type WorkOrderInput = Omit<CreateWorkOrderInput, "scopeId"> & { scopeId?: string };
 
 /**
+ * Curator credential for `approveBelief()`.
+ *
+ * Embedded clients need the human/curator *keypair* (approval is signed and
+ * audited, never an agent-key write). Remote clients pass the curator *token*
+ * the daemon expects in `X-Curator-Token` — a separate credential from the
+ * agent API key, because approval is deliberately off the agent surface.
+ */
+export type CuratorCredential = PrincipalKeypair | string;
+
+/**
  * The shared surface of both clients, so application code can accept
  * `CortexClientInterface` and run embedded locally or remotely unchanged.
  */
@@ -216,6 +231,15 @@ export interface CortexClientInterface {
 
   createWatch(input: WatchInput, signer?: PrincipalKeypair): Promise<WatchRecord>;
   listWatches(scopeId?: string): Promise<WatchRecord[]>;
+
+  /** Beliefs awaiting human approval (proposed/corroborated in approver-gated scopes). */
+  listPendingApprovals(scopeId?: string): Promise<BeliefRecord[]>;
+  /** Human/curator approval of exactly one `payloadHash`; never an agent-key write. */
+  approveBelief(
+    beliefId: string,
+    payloadHash: string,
+    curator: CuratorCredential,
+  ): Promise<ApprovalResult>;
 
   listWorkOrders(scopeId?: string, filter?: WorkOrderListFilter): Promise<WorkOrder[]>;
   createWorkOrder(input: WorkOrderInput, signer?: PrincipalKeypair): Promise<WorkOrder>;

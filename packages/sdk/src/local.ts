@@ -12,10 +12,12 @@ import { dirname, join } from "node:path";
 
 import {
   CortexEngine,
+  CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   generateKeypair,
 } from "@mocaos/cortex-core";
 import type {
+  ApprovalResult,
   BeliefInput,
   BeliefRecord,
   CreateHandoffInput,
@@ -52,6 +54,7 @@ import {
   type AssertInput,
   type CortexClientInterface,
   type CortexHealth,
+  type CuratorCredential,
   type ForgetRequest,
   type LocalCortexOptions,
   type RecallInput,
@@ -159,6 +162,7 @@ export class LocalCortexClient implements CortexClientInterface {
       ...(options.curatorPrincipalId !== undefined
         ? { curatorPrincipalId: options.curatorPrincipalId }
         : {}),
+      ...(options.reranker !== undefined ? { reranker: options.reranker } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
     });
 
@@ -258,6 +262,48 @@ export class LocalCortexClient implements CortexClientInterface {
 
   async listWatches(scopeId?: string): Promise<WatchRecord[]> {
     return this.engine.listWatches(scopeId ?? this.defaultScopeId);
+  }
+
+  // ---- curator approval (off the agent write path) ----
+
+  /**
+   * Beliefs awaiting human approval: proposed/corroborated claims in scopes
+   * whose policy sets `requireHumanApproval`. Mirrors the MCP
+   * `cortex_scopes action="pending_approvals"` surface.
+   */
+  async listPendingApprovals(scopeId?: string): Promise<BeliefRecord[]> {
+    const scopes = scopeId
+      ? [this.engine.getScope(scopeId)].filter((scope): scope is ScopeRecord => Boolean(scope))
+      : this.engine.listScopes();
+    const pending: BeliefRecord[] = [];
+    for (const scope of scopes) {
+      if (!scope.requireHumanApproval) continue;
+      for (const belief of this.engine.listBeliefs(scope.id)) {
+        if (belief.standing === "proposed" || belief.standing === "corroborated") {
+          pending.push(belief);
+        }
+      }
+    }
+    return pending;
+  }
+
+  /**
+   * Approve exactly one `payloadHash` under a human/curator keypair. The
+   * embedded client cannot approve with an agent key or a token — approval is
+   * signed and audited by the curator principal, separate from the agent key.
+   */
+  async approveBelief(
+    beliefId: string,
+    payloadHash: string,
+    curator: CuratorCredential,
+  ): Promise<ApprovalResult> {
+    if (typeof curator === "string") {
+      throw new CortexError(
+        "approval.requires_curator_signer",
+        "embedded approval needs a human or curator keypair, not a token",
+      );
+    }
+    return this.engine.approveBelief(beliefId, payloadHash, curator);
   }
 
   // ---- intents & handoffs ----

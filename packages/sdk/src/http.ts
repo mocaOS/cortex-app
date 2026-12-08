@@ -10,6 +10,7 @@ import {
   DEFAULT_PRIVATE_SCOPE_ID,
 } from "@mocaos/cortex-core";
 import type {
+  ApprovalResult,
   BeliefRecord,
   CreateScopeInput,
   EvidenceRecord,
@@ -32,6 +33,7 @@ import {
   type CortexClientInterface,
   type CortexHealth,
   type CortexHttpOptions,
+  type CuratorCredential,
   type ForgetRequest,
   type HttpFetch,
   type RecallInput,
@@ -190,6 +192,7 @@ export class CortexHttpClient implements CortexClientInterface {
       crypto_shred: input.cryptoShred,
       integrity: input.integrity,
       evidence_id: input.evidenceId,
+      media: input.media,
     });
     const payload = await this.request<unknown>("POST", "/v1/record", body);
     return unwrapOne<EvidenceRecord>(payload, ["evidence", "record", "result"]);
@@ -207,6 +210,7 @@ export class CortexHttpClient implements CortexClientInterface {
       as_of_recorded: request.asOfRecorded,
       embedder_id: request.embedderId,
       min_relevance: request.minRelevance,
+      rerank: request.rerank,
     });
     const payload = await this.request<unknown>("POST", "/v1/recall", body);
     return unwrapOne<RecallResponse>(payload, ["recall", "result"]);
@@ -321,6 +325,41 @@ export class CortexHttpClient implements CortexClientInterface {
     return unwrapList<WatchRecord>(payload, ["watches", "items", "result"]);
   }
 
+  // ---- curator approval (off the agent surface) ----
+
+  /** `GET /v1/curator/pending` — the human review queue, optionally per scope. */
+  async listPendingApprovals(scopeId?: string): Promise<BeliefRecord[]> {
+    const query = scopeId ? queryString({ scope: scopeId }) : "";
+    const payload = await this.request<unknown>("GET", `/v1/curator/pending${query}`);
+    return unwrapList<BeliefRecord>(payload, ["pending", "beliefs", "items", "result"]);
+  }
+
+  /**
+   * `POST /v1/approve` with `X-Curator-Token` — a credential separate from the
+   * agent API key. The payload hash binds the approval to the exact claim.
+   */
+  async approveBelief(
+    beliefId: string,
+    payloadHash: string,
+    curator: CuratorCredential,
+  ): Promise<ApprovalResult> {
+    if (typeof curator !== "string" || curator.length === 0) {
+      throw new CortexHttpError(
+        "remote approval requires a curator token, not an agent keypair",
+        { code: "invalid_options", method: "POST", path: "/v1/approve" },
+      );
+    }
+    const body = withoutUndefined({
+      scope: this.defaultScopeId,
+      belief_id: beliefId,
+      payload_hash: payloadHash,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/approve", body, {
+      "X-Curator-Token": curator,
+    });
+    return unwrapOne<ApprovalResult>(payload, ["approval", "result"]);
+  }
+
   // ---- work orders ----
 
   async listWorkOrders(scopeId?: string, filter?: WorkOrderListFilter): Promise<WorkOrder[]> {
@@ -395,12 +434,13 @@ export class CortexHttpClient implements CortexClientInterface {
     method: string,
     path: string,
     body?: Record<string, unknown>,
+    extraHeaders?: Record<string, string>,
   ): Promise<T> {
     let lastError: CortexHttpError | undefined;
     for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
       if (attempt > 0) await delay(this.retryBaseDelayMs * 2 ** (attempt - 1));
       try {
-        return await this.attempt<T>(method, path, body);
+        return await this.attempt<T>(method, path, body, extraHeaders);
       } catch (error) {
         const httpError =
           error instanceof CortexHttpError
@@ -425,6 +465,7 @@ export class CortexHttpClient implements CortexClientInterface {
     method: string,
     path: string,
     body?: Record<string, unknown>,
+    extraHeaders?: Record<string, string>,
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
     const controller = new AbortController();
@@ -446,7 +487,7 @@ export class CortexHttpClient implements CortexClientInterface {
     try {
       const init: RequestInit = {
         method,
-        headers: this.headers(body !== undefined),
+        headers: this.headers(body !== undefined, extraHeaders),
         signal: controller.signal,
       };
       if (body !== undefined) init.body = JSON.stringify(body);
@@ -502,7 +543,7 @@ export class CortexHttpClient implements CortexClientInterface {
     }
   }
 
-  private headers(hasBody: boolean): Record<string, string> {
+  private headers(hasBody: boolean, extraHeaders?: Record<string, string>): Record<string, string> {
     const headers: Record<string, string> = {
       Accept: "application/json",
       "User-Agent": `cortex-sdk/${SDK_VERSION}`,
@@ -510,6 +551,9 @@ export class CortexHttpClient implements CortexClientInterface {
     if (hasBody) headers["Content-Type"] = "application/json";
     if (this.apiKey) headers["X-API-Key"] = this.apiKey;
     for (const [key, value] of Object.entries(this.extraHeaders)) {
+      headers[key] = value;
+    }
+    for (const [key, value] of Object.entries(extraHeaders ?? {})) {
       headers[key] = value;
     }
     return headers;

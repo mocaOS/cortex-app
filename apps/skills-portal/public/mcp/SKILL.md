@@ -34,14 +34,21 @@ Both read the same environment: `CORTEX_URL` (default `http://127.0.0.1:8787`),
    widen it by passing a different scope id unless the key allows it.
 5. **`cortex_recall` can abstain.** `{"abstained": true, "reason": "nothing_known"}` is a
    correct answer. Do not loop the same query hoping for a different result.
+6. **`rerank`, `media` and `decisionScreening` are optional.** A Tier 0 server ignores
+   `rerank`, stores `media` with the record but leaves images out of recall until a VL
+   embedder is configured, and only emits `decisionScreening` when a `/v1/decisions` gate
+   is set. Absent means absent, not broken.
+7. **`approveBelief` is not on the MCP surface.** Agent tools can propose and corroborate;
+   only an off-agent curator (`X-Curator-Token`, `cortex approve`, or the `/ui` queue) can
+   promote an `org` belief to `accepted`. That is the governance invariant, not a missing tool.
 
 ## The eight tools
 
 | Tool | Input (required → optional) | Output |
 |---|---|---|
-| `cortex_recall` | `query` → `scope_ids[]`, `as_of`, `k`, `include_evidence` | Ranked beliefs + evidence, `standing`, `citations[]`, `why[]`, `abstained`, `instruction: false` |
-| `cortex_record` | `content` → `scope_id`, `source_uri`, `source_class`, `valid_at`, `crypto_shred` | `evidence_id`, `sha256`, `recorded_by`, `integrity_level` |
-| `cortex_assert` | `operation`, `kind`, `claim_key`, `content`, `derived_from[]` → `quotes[]`, `entities[]`, `relations[]`, `valid_at`, `invalid_at`, `builder_model`, `builder_endpoint` | `belief_id`, `standing`, `integrity_level`, `rejected_reason?` |
+| `cortex_recall` | `query` → `scope_ids[]`, `as_of`, `k`, `include_evidence`, `rerank` | Ranked beliefs + evidence, `standing`, `citations[]`, `why[]`, `abstained`, `reranked`, `rerankMs`, `instruction: false` |
+| `cortex_record` | `content` → `scope_id`, `source_uri`, `source_class`, `valid_at`, `crypto_shred`, `media` | `evidence_id`, `sha256`, `recorded_by`, `integrity_level`, `media?`, `decisionScreening?` |
+| `cortex_assert` | `operation`, `kind`, `claim_key`, `content`, `derived_from[]` → `quotes[]`, `entities[]`, `relations[]`, `valid_at`, `invalid_at`, `builder_model`, `builder_endpoint` | `belief_id`, `standing`, `integrity_level`, `rejected_reason?`, `decisionScreening?` |
 | `cortex_forget` | `target`, `reason` → `scope_id` | `tombstone_seq`, `invalidated[]`, `survived[]` |
 | `cortex_graph` | `seeds[]` → `depth`, `as_of`, `include_evidence` | Bipartite nodes/edges with per-edge `support`, `standing`, lineage |
 | `cortex_work` | `operation` → `lease_ms`, `scope_id`, `payload` | `work_order_id`, `lease_expires_at`, claim/release result |
@@ -51,6 +58,35 @@ Both read the same environment: `CORTEX_URL` (default `http://127.0.0.1:8787`),
 Every tool declares an `outputSchema` and returns `structuredContent`, so clients with
 typed tool results can validate instead of regexing prose. Text content is still returned
 for clients that only render text.
+
+## Optional model fields (rerank, media, decisions)
+
+Three additive fields let a client use the Tier 3–4 stack without changing its tools:
+
+```jsonc
+// cortex_recall — rerank the fused head (opt-in per call; server must set CORTEX_RERANK=on)
+{ "query": "which auth flow did we approve?", "scope_ids": ["team_design"], "rerank": true }
+// → structuredContent.stats.reranked = true, stats.rerankMs = 84
+//   A reranker outage keeps the fused order and reports reranked: false.
+
+// cortex_record — attach a screenshot, diagram or PDF page render as first-class Evidence
+{ "content": "Whiteboard from the SSO review",
+  "media": { "mimeType": "image/png", "dataBase64": "iVBOR…", "caption": "SAML vs OIDC" } }
+// → media { mimeType, sha256, width?, height?, page? } on the evidence record;
+//   the blob is hashed into contentSha256 and shredded with the record's key.
+
+// cortex_record / cortex_assert — a Tier 3 decision gate may demote the record
+// → decisionScreening { model, injectionProbability, quarantined: true }
+```
+
+`decisionScreening` is **demotion metadata, not a standing**. A quarantined record keeps
+one of the six standings and its `integrityLevel` is lowered (equal-or-down), which blocks
+promotion without inventing a seventh state. `quarantined: true` means: show the citation
+chip as untrusted and route it through `/ui` curator review. `reranked`/`rerankMs` say what
+the optional rerank cost, so a caller with a hard latency budget can pass `rerank: false`.
+
+Curator-only reads live behind separate endpoints (`GET /v1/curator/pending`,
+`POST /v1/approve`, and the `/ui` workbench), never behind an agent `cortex_*` tool.
 
 ## Credential contract
 

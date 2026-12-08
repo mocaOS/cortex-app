@@ -158,12 +158,40 @@ Two harness decisions are worth naming because they are visible in the numbers:
    This is a token-budget decision, not a re-ranker: the engine's fused score
    still decides the order.
 
-`src/pi-live.ts` shows the real SDK embedding:
-`createAgentSession` + `DefaultResourceLoader({ extensionFactories:
-[createCortexExtension(...), createMcpExtension(...)] })` +
-`session.bindExtensions({})`, with the eight `cortex_*` MCP tools allow-listed.
-It imports `@earendil-works/pi-coding-agent` dynamically, so the offline demo
-never needs it.
+`src/pi-live.ts` ships **two live paths** over the same store, both driving the
+real `@mocaos/cortex-pi` extension:
+
+1. **`native-pi-sdk`** (default `--live` when the SDK is installed) — a real
+   `@earendil-works/pi-coding-agent` session: `createAgentSession` +
+   `DefaultResourceLoader({ extensionFactories: [createCortexExtension({ engine,
+   principal, scopeId })] })` + `SessionManager.inMemory()` +
+   `session.bindExtensions({})`, with an OpenAI-compatible model built from
+   `CORTEX_LIVE_BASE_URL` / `CORTEX_LIVE_MODEL` / `CORTEX_LIVE_API_KEY`.
+2. **`direct-openai`** (`--live-direct`, or automatic fallback when the SDK is
+   absent) — a dependency-free host harness that fires the *same* extension
+   lifecycle (`session_start` → `before_agent_start` → an OpenAI tool-calling
+   loop over the six registered `cortex_*` tools → `turn_end` →
+   `session_before_compact` → `session_shutdown`) straight against any
+   OpenAI-compatible endpoint.
+
+Both paths run three multi-turn probes over the seeded store — bilingual +
+multi-hop recall, contested claims with evidence standing, and post-retraction
+verification of the crypto-shredded token policy — then print a transcript and a
+verification scorecard: zero leak of the forgotten secret, citation accuracy
+against signed evidence, contested-claim detection, latency and token usage. The
+API key and base URL are never printed.
+
+```bash
+export CORTEX_LIVE_BASE_URL=https://your-openai-compatible-endpoint/v1
+export CORTEX_LIVE_API_KEY=...
+export CORTEX_LIVE_MODEL=DeepSeek-V4.1-Flash
+bun run demo --live          # native Pi SDK if installed
+bun run demo --live-direct   # direct tool-calling loop
+```
+
+Optional env vars: `CORTEX_LIVE_EMBED_MODEL`, `CORTEX_LIVE_RERANK_MODEL`,
+`CORTEX_LIVE_DECISION_MODEL`. The offline demo never imports the SDK, so
+`bun run demo` stays a zero-network, zero-API-key run under one second.
 
 ## 6. Files
 
@@ -173,11 +201,11 @@ demos/pi-institutional-swarm/
   src/naive.ts         NaiveFlatMemory (baseline)
   src/baseline-arm.ts  replay of the scenario on the baseline
   src/cortex-arm.ts    CortexEngine + Pi hooks + context assembly + invariants
-  src/pi-live.ts       real Pi SDK session (--live)
+  src/pi-live.ts       live paths: native Pi SDK + direct OpenAI tool-calling loop
   src/evaluate.ts      judge, metrics, evals/cli.py bridge
   src/report.ts        scoreboard, gates, Markdown/JSON report
-  src/run.ts           orchestration (`bun run demo [--live]`)
-  test/demo.test.ts    end-to-end assertions on one measured run
+  src/run.ts           orchestration (`bun run demo [--live|--live-direct]`)
+  test/demo.test.ts    measured-run gates + hermetic live-loop tests
   results/             latest-report.{json,md}
 ```
 
@@ -195,9 +223,13 @@ demos/pi-institutional-swarm/
 - **Latency is in-process.** Recall and hook writes are measured against an
   embedded SQLite file on the same machine — no network, no model call. A live
   `--live` run adds the host's model latency, not this layer's.
-- **`--live` needs the host and a model.** `@earendil-works/pi-coding-agent`
-  plus credentials. Without them the offline run still works and `--live`
-  exits non-zero with the install hint.
+- **`--live` needs a model; the SDK is optional.** `--live` uses the native Pi
+  SDK when installed and otherwise falls back to the direct OpenAI-compatible
+  tool-calling loop; `--live-direct` forces that loop. Both need
+  `CORTEX_LIVE_BASE_URL`, `CORTEX_LIVE_API_KEY` and `CORTEX_LIVE_MODEL`, and
+  exit non-zero with an env-var hint when they are missing. The direct loop is
+  covered by tests against a hermetic mock server, including record/forget and
+  the zero-leak check.
 - **Python 3 is required** for the statistics (`evals/cli.py` is stdlib-only,
   offline). Everything else is Bun and the embedded engine.
 

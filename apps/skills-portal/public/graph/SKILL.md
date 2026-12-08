@@ -34,7 +34,9 @@ Evidence ──mentions──▶ Entity ◀──mentions── Evidence
    this over-retract or under-correct.
 3. **PageRank here is HippoRAG-2 personalized PageRank, undirected, damping 0.5**, with
    specificity-weighted entity seeds (`1 / max(1, evidenceDegree)`) and passage seeds at
-   `0.05 × denseScore`. It is a recall arm, not a "graph score" you can tune freely.
+   `0.05 × denseScore`. It runs over a **bounded 2-hop ego-graph** (≤ 24 seed items, ≤ 8
+   seed entities, ≤ 24 expanded entities, ≤ 180 nodes, ≤ 480 edges), not the whole store.
+   It is a recall arm, not a "graph score" you can tune freely.
 4. **Standing is a property of a belief, never of a node type.** The same entity can be
    mentioned by accepted and contested beliefs.
 5. **`as_of` is bi-temporal.** `valid_at` is when the claim was true in the world;
@@ -135,12 +137,84 @@ The graph arm runs only during recall, fused with the other four arms:
 1. Seed entities come from the query's resolved mentions, weighted by specificity
    `1 / max(1, evidenceDegree)` so a hub entity cannot dominate.
 2. Passage seeds are the top dense hits, weighted `0.05 × denseScore`.
-3. Power iteration runs undirected with `d = 0.5`, tolerance `1e-6`, max 30 iterations —
-   sub-millisecond on local graphs.
+3. Power iteration runs undirected with `d = 0.5`, tolerance `1e-6`, max 20–30 iterations —
+   sub-millisecond on the bounded ego-graph.
 4. Scores are fused with RRF (`k = 60`) alongside BM25, dense, temporal, and scope arms.
 
-Do not call PPR as a standalone ranking and expect comparable scores across queries. It
-is a per-query propagation over a specific seed set.
+### Why the ego-graph is pruned, and how
+
+The graph arm never walks the full scope. It expands **two hops** from the matched entities
+and the top FTS/vector candidates, using only indexed lookups on `entity_links`,
+`relations` and `derivations`, under hard caps:
+
+```
+seed items ≤ 24        seed entities ≤ 8       expanded entities ≤ 24
+nodes ≤ 180            edges ≤ 480            link rows per query ≤ 120
+```
+
+That bound is what keeps PPR under ~2 ms even at 100k rows and makes it deterministic: the
+same scope and query always produce the same seed set, the same graph and the same scores.
+Two agents asking the same question get the same ranking. A dense scope degrades by
+*omitting* distant nodes, never by timing out. The `depth` you pass to `cortex_graph` is a
+separate read knob; it does not widen these recall caps.
+
+The entity side of the graph is backed by the **in-memory binary-quantized bit-vector
+index** (`packages/core/src/vector-index.ts`): every vector is packed to sign bits
+(`ceil(dim/32)` `u32` words, 32 B per 256-d row) and scanned with an XOR+popcount Hamming
+loop, then the shortlist is re-scored in exact float32/int8 cosine. Graph seeds and dense
+seeds therefore come from the same scope-partitioned cache, and the cache is a pure cache —
+SQLite remains authoritative and every write/eviction updates it.
+
+## Optional `/v1/rerank` on the fused head
+
+When a server is configured with `CORTEX_RERANK=on`, a recall request may pass
+`rerank: true`. The reranker sees the fused head only (≤ 30 candidates), reorders it, and
+can change which items clear the relevance floor — it cannot add, drop or change `k`:
+
+```json
+{ "query": "which auth flow did we approve?", "rerank": true }
+```
+
+The result reports `stats.reranked` and `stats.rerankMs`. A timeout, 429 or malformed
+response keeps the fused order and reports `reranked: false`: rerank is a quality knob, not
+a correctness dependency. Rerank is off by default because the fused order is inside the
+50 ms envelope and a cross-encoder is not.
+
+## Implicit contradictions via `/v1/decisions`
+
+The graph detects **same-`claimKey`** conflicts deterministically (two live beliefs, same
+key, different value). It cannot see the pair that actually poisons a store: "we ship on
+the 3rd" (`release/date`) and "the release is Thursday the 5th" (`release/plan`) share no
+key, token or alias.
+
+With a Tier 3 decision model configured (`CORTEX_DECISION_*`), `cortex_assert` closes that
+gap at write time, before the commit:
+
+```
+candidates = vectorIndex.search({ scope, embedder, topK: 8, shortlistK: 48,
+                                  minCosine: 0.35, filter: live beliefs })
+questions  = up to 3 × predicate("Do these two statements make incompatible factual claims?")
+answer     = ONE batched POST /v1/decisions   (probability, 0 output tokens)
+conflicts  = candidates with p ≥ 0.75
+if conflicts: new belief → contested; conflicting live beliefs → contested (sticky, curator-resolvable)
+```
+
+Design points to trust:
+
+- **The prefilter is vector, not `claim_key`.** Meaning, not tokens, is why the detector
+  exists. Cosine 0.35 and ≤ 3 candidates cap the cost at one small call per write.
+- **A model may only demote.** It can mark `contested`; it can never retract, supersede or
+  accept. There is no seventh standing and no model in the approval path.
+- **Never second-guessed.** An explicit `supersede`, or a same-key conflict that already
+  contested the write, skips the model.
+- **Explained after the fact.** `why(beliefId)` returns
+  `decision: { model, contradictionProbability, contradictsBeliefIds }`, and the audit
+  entry carries the same object.
+- **Fail-open.** A decision outage lands the write unscreened and counts
+  `stats.models.decision.errors`; it never blocks a write.
+
+A `contested` belief stays recallable and labelled; `/ui` shows it in the curator queue.
+Resolution is a human supersede or approval, never a model opinion.
 
 ## Lineage ("why")
 
@@ -202,7 +276,10 @@ a key with both scopes and an explicit `scope_ids` list.
 | `include_evidence` | true for `why`, false otherwise | Payload size |
 | `k` (recall) | 8 | Seeds and fused result count |
 | PPR `d` | 0.5 | Fixed by the recall contract |
-| PPR iterations | 30 max, `1e-6` tolerance | Deterministic |
+| PPR iterations | 20–30 max, `1e-6` tolerance | Deterministic |
+| PPR ego-graph caps | 24 seeds / 8 entities / 180 nodes / 480 edges | Bounds the arm at ~2 ms |
+| `rerank` (recall) | false | Opt-in fused-head rerank; reports `rerankMs` |
+| `detectImplicitConflicts` | true when `CORTEX_DECISION_*` is set | Demotion-only contradiction gate |
 
 ## Failure modes
 
@@ -213,3 +290,5 @@ a key with both scopes and an explicit `scope_ids` list.
 | `derivation_scope_mismatch` | Cross-scope assert | Record the parent evidence in the same scope |
 | Duplicate entities | No alias set, or merge needed | Add aliases at assert time, or curator merge |
 | PPR arm absent | No entity mentions resolved | Add `entities[]` to asserts so seeds exist |
+| Same-key conflict shows `contested`, cross-key one does not | No decision model configured | Set `CORTEX_DECISION_*`; the vector prefilter needs an embedder |
+| `reranked: false` with a configured reranker | Timeout, 429 or malformed output | Fused order is intact; check `stats.rerankMs` and the endpoint |

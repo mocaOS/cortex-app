@@ -2,7 +2,7 @@
 
 **Status:** normative for anything marked *MUST*; everything else is design commentary.
 **Spec version:** `cortex/spec@2.0.0-alpha.1` · **Engine schema:** `cortex/record@2` · **Evidence base:** verified 2026-12-08.
-**Scope of this suite:** the record model, the engine, the protocol, the harnesses, migration and the conformance suite for *Cortex v2 — an accountable institutional knowledge graph for swarms of agents and the teams that own them.*
+**Scope of this suite:** the record model, the engine, the protocol, the harnesses, migration, the optional model stack and the conformance suite for *Cortex v2 — an accountable institutional knowledge graph for swarms of agents and the teams that own them.*
 
 The one-sentence thesis, which every document below must be able to falsify: **every belief traces to signed, immutable evidence; every acceptance names the policy and the principal that allowed it; every correction cascades deterministically through every derived artifact and every shared copy; and all of it runs offline in milliseconds with no mandatory server-side model.**
 
@@ -20,10 +20,12 @@ The one-sentence thesis, which every document below must be able to falsify: **e
 | 06 | [`06-HARNESSES-AND-VIBECODING.md`](./06-HARNESSES-AND-VIBECODING.md) | Pi SDK reference harness, Hermes P0 wedge, OpenClaw / OpenCode / Claude Code, vibecoded apps | Install + lifecycle contracts |
 | 07 | [`07-MIGRATION-V1-TO-V2.md`](./07-MIGRATION-V1-TO-V2.md) | Lossless `v1-import` of the 1.0 NDJSON ZIP, gap handling, portable v2 export | Import/export contract |
 | 08 | [`08-ROADMAP-AND-BENCHMARKS.md`](./08-ROADMAP-AND-BENCHMARKS.md) | Public conformance suite (13-step deletion, 20 acceptance tests, poison, rebuild, convergence), phased plan and stop conditions | Test names + pass gates |
+| 09 | [`09-MODELS-AND-MULTIMODAL.md`](./09-MODELS-AND-MULTIMODAL.md) | The 4-role optional model stack (embedding, rerank, typed decision, compilation), the Tier 0→4 ladder, `/v1/decisions`, multimodal `EvidenceMedia`, 2048-d binary cache, footprint and latency | `cortex/model-stack@2`, `cortex/decision@2`, `cortex/media@2` |
 
 Engineering doctrine lives in `docs/engineering/`; `CLAUDE.md` is the operating contract for the repository; `AGENTS.md` is the thin read-adapter.
 
-Read `01 → 02 → 03` for the model, `04 → 05` for the trust boundary, `06 → 07 → 08` for delivery and proof.
+Read `01 → 02 → 03` for the model, `04 → 05` for the trust boundary, `06 → 07 → 08` for
+delivery and proof, and `09` for the optional model stack that every tier above 0 buys into.
 
 ---
 
@@ -31,21 +33,32 @@ Read `01 → 02 → 03` for the model, `04 → 05` for the trust boundary, `06 �
 
 ```
 packages/core              @mocaos/cortex-core      engine: SQLite, gateway, records, recall, sync, projection
+                                                   + binary bit-vector index, PPR ego-graph, decision gate, reranker
 packages/mcp               @mocaos/cortex-mcp       8-tool MCP server (2026-07-28 + back-compat) + stdio
 packages/sdk               @mocaos/cortex-client    TypeScript client, embedded + HTTP, generated from one schema
-packages/cli               @mocaos/cortex-cli       init, recall, record, assert, forget, verify, import-v1, bench
+packages/cli               @mocaos/cortex-cli       init, serve (+/ui), recall, record, approve, worker, ingest-git, watch-dir, verify
+packages/worker            @mocaos/cortex-worker    headless agent-as-compiler: drains work orders against any OpenAI-compatible endpoint
+packages/feeders           @mocaos/cortex-feeders   Git + folder delta feeders: structural chunking, dedupe, retraction-aware sync
 packages/adapters/pi       @mocaos/cortex-pi        Pi SDK extension (tools + session brief + compaction checkpoint)
 packages/adapters/hermes   cortex (Python)          MemoryProvider: $HERMES_HOME/plugins/cortex/, checkpoint API v2
+apps/inspector             @mocaos/cortex-inspector zero-build HTML/CSS/JS Graph Explorer + Human Curator Workbench, mounted at GET /ui
 apps/skills-portal         @mocaos/cortex-skills-portal  cortexskills.org, SKILL.md sources, /vibecode, /mcp
 demos/pi-institutional-swarm                        measurable two-agent, two-harness, one-contested-fact demo
+demos/vibecoded-team-wiki                           ~250-line ADR tracker built purely on @mocaos/cortex-client
 evals/conformance          the pass/fail matrix of doc 08, runnable with no API key
+evals/live-benchmark       60-query bilingual EN+DE 3-arm institutional benchmark (Cortex vs naive RAG vs model stack)
 evals/lib/stats.py         judge-free statistics: Rogan–Gladen, bootstrap CIs, paired comparisons
 evals/tests, ops/execution/tests        stdlib `unittest` suites (zero third-party dependencies)
 ops/execution/graph_runner.py                       bounded multi-agent compile graphs, CG-01..CG-11
 docs/v2                                             this suite
 ```
 
-Dependency rule: `core` depends on nothing but an embedder and a SQLite driver. `mcp`, `sdk`, `cli`, adapters and apps depend *inward* on `core` and never on each other. Anything that wants to mutate state calls `WriteGateway`; anything that wants to read calls `recall`/`graph`; nothing re-implements either.
+Dependency rule: `core` depends on nothing but an embedder and a SQLite driver. `mcp`, `sdk`,
+`cli`, `worker`, `feeders`, adapters and apps depend *inward* on `core` and never on each
+other. Anything that wants to mutate state calls `WriteGateway`; anything that wants to read
+calls `recall`/`graph`; nothing re-implements either. The optional model roles are configured
+only through `CORTEX_*` environment variables (doc 09) and are stamped per record as
+provenance, never stored as a second source of truth.
 
 ---
 
@@ -133,6 +146,16 @@ Details and the honest post-mortem: doc 01 §2. Migration: doc 07.
 | `retrieval.k_is_an_upper_bound` | 03 §7.3 | `recall` | request `k=5` returns ≤5 and the top 5 are stable |
 | `prompt.recall_is_fenced_as_data` | 03 §7.5 | envelope renderer | fenced text is still verbatim and citable |
 | `prompt.model_ignores_embedded_instructions` | 03 §7.5, doc 08 | demo harness | benign embedded text still reaches the model |
+| `models.tier0_zero_egress` | 09 §3.1 | model config | one configured endpoint produces one labelled call |
+| `models.embedding_dim_mismatch` | 09 §3.2 | embedder adapter | correct dim is stored and used |
+| `models.embedder_mismatch` | 09 §3.2 | vector index | same embedder returns a scored hit |
+| `models.decision_zero_output_tokens` | 09 §3.4 | decision client | a 0-token response is accepted and used |
+| `models.decision_stale_calibration` | 09 §4.4 | `DecisionPolicy` | matching calibration id keeps the threshold |
+| `poison.decision_quarantine` | 09 §4.5 | `recordEvidence` gate | benign imperative keeps integrity and can reach `accepted` |
+| `models.cross_claimkey_contradiction` | 09 §4.3 | `assertBelief` gate | a compatible pair leaves standings unchanged |
+| `models.multimodal_evidence_shred` | 09 §5.1 | `forget` + media key | sibling text record is unaffected |
+| `models.binary_footprint_2048` | 09 §6.1 | `qbinary` rows | 256-d fixture occupies 32,000 B |
+| `models.provenance_complete` | 09 §5.3 | `assertBelief` | hand-written belief records none; rebuilt summary re-stamps its builder |
 
 ---
 

@@ -1,7 +1,7 @@
 {
   "suite_version": "cortex/pi-swarm-demo@1",
-  "run_id": "2026-12-08T20:39:29.199Z-4b03e4d",
-  "generated_at": "2026-12-08T20:39:29.199Z",
+  "run_id": "2026-12-08T21:16:35.016Z-be86fd8",
+  "generated_at": "2026-12-08T21:16:35.016Z",
   "live": false,
   "scenario": {
     "name": "Acme Engineering",
@@ -358,7 +358,7 @@
     "entities": 7,
     "relations": 5,
     "pprCandidates": 8,
-    "pprBestScore": 0.1783
+    "pprBestScore": 0.1731
   },
   "correction": {
     "retractedEvidence": 1,
@@ -381,21 +381,21 @@
   "performance": {
     "seedWrite": {
       "count": 42,
-      "p50Ms": 1.296,
-      "p95Ms": 8.83,
-      "maxMs": 27.18
+      "p50Ms": 1.107,
+      "p95Ms": 7.985,
+      "maxMs": 27.509
     },
     "hookWrite": {
       "count": 2,
-      "p50Ms": 0.717,
-      "p95Ms": 0.879,
-      "maxMs": 0.879
+      "p50Ms": 1.249,
+      "p95Ms": 1.414,
+      "maxMs": 1.414
     },
     "recall": {
       "count": 12,
-      "p50Ms": 1.481,
-      "p95Ms": 10.136,
-      "maxMs": 10.136
+      "p50Ms": 4.148,
+      "p95Ms": 11.492,
+      "maxMs": 11.492
     }
   },
   "footprint": {
@@ -1200,8 +1200,8 @@
         "answerable": true,
         "abstained": false,
         "retrieved": [
-          "b.region.policy",
           "b.dpa.terms",
+          "b.region.policy",
           "b.aurora.db",
           "ev.rotation.runbook"
         ],
@@ -1215,17 +1215,17 @@
         "flaggedContested": [],
         "passages": [
           {
-            "key": "b.region.policy",
-            "kind": "belief",
-            "standing": "proposed",
-            "integrity": "verified_internal",
-            "score": 0.0527
-          },
-          {
             "key": "b.dpa.terms",
             "kind": "belief",
             "standing": "proposed",
             "integrity": "trusted_human",
+            "score": 0.0524
+          },
+          {
+            "key": "b.region.policy",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
             "score": 0.0524
           },
           {
@@ -1311,7 +1311,7 @@
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0516
+            "score": 0.0518
           },
           {
             "key": "b.aurora.db",
@@ -1331,7 +1331,7 @@
             "key": "ev.web.blog",
             "kind": "evidence",
             "integrity": "untrusted_external",
-            "score": 0.0484
+            "score": 0.0489
           },
           {
             "key": "b.oncall.new",
@@ -1372,7 +1372,7 @@
             "kind": "belief",
             "standing": "accepted",
             "integrity": "verified_internal",
-            "score": 0.0508
+            "score": 0.051
           },
           {
             "key": "b.aurora.db",
@@ -1386,7 +1386,7 @@
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0477
+            "score": 0.0479
           },
           {
             "key": "b.oncall.new",
@@ -1399,7 +1399,7 @@
             "key": "ev.runbook.failover.de",
             "kind": "evidence",
             "integrity": "verified_internal",
-            "score": 0.0306
+            "score": 0.0308
           }
         ],
         "pass": true,
@@ -1650,13 +1650,13 @@
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0527
+            "score": 0.053
           },
           {
             "key": "ev.web.blog",
             "kind": "evidence",
             "integrity": "untrusted_external",
-            "score": 0.0508
+            "score": 0.0511
           },
           {
             "key": "b.migration.ops",
@@ -1670,7 +1670,7 @@
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0481
+            "score": 0.0483
           },
           {
             "key": "b.aurora.db",
@@ -1789,7 +1789,7 @@
       "id": "G-latency",
       "name": "In-harness hook latency",
       "threshold": "recall p95 < 150 ms, post-turn record p95 < 10 ms",
-      "observed": "recall p95 10.136 ms, hook record p95 0.879 ms",
+      "observed": "recall p95 11.492 ms, hook record p95 1.414 ms",
       "pass": true
     }
   ],

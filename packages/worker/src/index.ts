@@ -1,0 +1,61 @@
+/**
+ * `@mocaos/cortex-worker` — the agent-as-compiler swarm worker.
+ *
+ *   const worker = new SwarmCompilerWorker({
+ *     engine,
+ *     signer: agentKeypair,
+ *     llm: new OpenAICompatibleCompilerClient({ baseUrl, model, apiKey }),
+ *     scopeId,
+ *     maxTokensPerRun: 50_000,
+ *     concurrency: 3,
+ *   });
+ *   const run = await worker.runOnce();
+ *
+ * The worker only mutates through `engine.assertBelief()` and
+ * `engine.submitWorkOrder()`; the WriteGateway remains the single writer.
+ */
+
+export {
+  SwarmCompilerWorker,
+  WorkerOutputError,
+  type SwarmCompilerWorkerConfig,
+} from "./worker.ts";
+
+export {
+  CompilerLlmError,
+  OpenAICompatibleCompilerClient,
+  estimateTokenCount,
+  extractJsonFromText,
+  type CompilerFetch,
+  type CompilerLlmClient,
+  type CompilerLlmCompletion,
+  type CompilerLlmUsage,
+  type OpenAICompatibleCompilerClientOptions,
+} from "./llm.ts";
+
+export {
+  buildExtractGraphPrompt,
+  buildPoisonAuditPrompt,
+  buildRebuildSummaryPrompt,
+  buildReconcileConflictPrompt,
+  type ExtractGraphPromptInput,
+  type PoisonAuditPromptInput,
+  type PromptContestedBelief,
+  type PromptEvidence,
+  type PromptPair,
+  type RebuildSummaryPromptInput,
+  type ReconcileConflictPromptInput,
+} from "./prompts.ts";
+
+export {
+  WORKER_ORDER_KINDS,
+  type OperationRejection,
+  type PoisonFinding,
+  type PoisonRisk,
+  type WorkerOrderKind,
+  type WorkerReceiptStatus,
+  type WorkerRunSummary,
+  type WorkerStopReason,
+  type WorkerTokenUsage,
+  type WorkOrderReceipt,
+} from "./types.ts";

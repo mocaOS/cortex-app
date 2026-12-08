@@ -31,6 +31,8 @@ export interface RunDemoOptions {
   dbPath?: string;
   retainDatabase?: boolean;
   live?: boolean;
+  /** Force the dependency-free direct OpenAI-compatible live loop. */
+  liveDirect?: boolean;
 }
 
 export interface RunDemoResult {
@@ -236,14 +238,17 @@ export async function runDemo(options: RunDemoOptions = {}): Promise<RunDemoResu
     try {
       const live = await runLiveSession({
         dbPath,
-        prompt: "Which data-processing agreement governs the region hosting the Aurora database?",
         sessionKey: "demo-live",
+        liveDirect: options.liveDirect,
       });
       liveRan = true;
-      console.log("");
-      console.log(`  live Pi session · recalled ${live.recalledItems} item(s) ${JSON.stringify(live.recalledStanding)}`);
-      console.log(`  tools: ${live.toolNames.join(", ")}`);
-      console.log(`  checkpoint evidence: ${live.compactionCheckpointId}`);
+      report.live = true;
+      console.log(
+        `  live ${live.mode} · ${live.passed ? "PASS" : "FAIL"} · ` +
+          `${live.turns.length} turn(s) · ${live.latency.totalMs.toFixed(0)} ms · ` +
+          `leaks ${live.leak.hits}`,
+      );
+      console.log(`  checkpoint evidence: ${live.compactionCheckpointId || "n/a"}`);
       console.log(`  turn evidence: ${turnEvidence?.id ?? "n/a"}, ${checkpoint.id}`);
     } catch (error) {
       console.error(`\n  live: ${error instanceof Error ? error.message : String(error)}`);
@@ -268,7 +273,8 @@ export async function runDemo(options: RunDemoOptions = {}): Promise<RunDemoResu
 }
 
 if (import.meta.main) {
-  const live = process.argv.includes("--live");
+  const liveDirect = process.argv.includes("--live-direct");
+  const live = process.argv.includes("--live") || liveDirect;
   const keep = process.argv.includes("--keep");
-  await runDemo({ live, retainDatabase: keep });
+  await runDemo({ live, liveDirect, retainDatabase: keep });
 }

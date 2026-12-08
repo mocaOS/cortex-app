@@ -1,7 +1,7 @@
 ---
 name: setup
 version: "2.0.0"
-description: Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, multilingual CPU embeddings, zero API key, plus optional hub mode and backup/restore.
+description: Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier 0 engine, an optional env-driven Tier 1–4 model ladder (ONNX, builder worker, /v1/decisions, multimodal VL + /v1/rerank), the /ui inspector, curator approval, delta feeders, plus optional hub mode and backup/restore.
 category: core
 status: active
 license: Apache-2.0
@@ -78,13 +78,44 @@ or a different database. Check `status` for both.
 ## Run as a service
 
 ```bash
-cortex serve                 # http://127.0.0.1:8787 — REST + /mcp
+cortex serve                 # http://127.0.0.1:8787 — REST + /mcp + /ui
 cortex serve --port 8788 --host 127.0.0.1
 ```
 
 Endpoints: `/health`, `/v1/recall`, `/v1/record`, `/v1/assert`, `/v1/forget`,
-`/v1/graph`, `/v1/work`, `/v1/watch`, `/v1/scopes`, and `/mcp` (streamable HTTP,
-MCP `2026-07-28`). Set `CORTEX_API_KEY` before binding to anything other than loopback.
+`/v1/graph`, `/v1/work`, `/v1/watch`, `/v1/scopes`, `/mcp` (streamable HTTP,
+MCP `2026-07-28`), and the zero-build inspector at `GET /ui`.
+
+`/ui` is the **Graph Explorer & Human Curator Workbench**: one self-contained HTML
+document from `@mocaos/cortex-inspector` with a graph/lineage view, live counters, a
+pending + contested approval queue, and an offline audit badge. It is mounted before
+`X-API-Key` auth so a browser can load it; writes still go through the curator token.
+`CORTEX_CURATOR_TOKEN` protects `GET /v1/curator/pending` and `POST /v1/approve`, and
+that token is never accepted on the agent `X-API-Key` routes.
+
+Set `CORTEX_API_KEY` before binding to anything other than loopback.
+
+## Curator approval, git and folder ingest
+
+```bash
+# off-agent human approval of one belief, bound to its payload hash
+cortex approve blf_01H --curator-id human:curator --json
+
+# ingest a repository as signed evidence (delta-aware, retraction-aware)
+cortex ingest-git ../my-repo --scope team_platform --work-orders
+
+# watch a folder (Markdown/Obsidian vault), or sync it once in CI
+cortex watch-dir ./notes --scope team_docs --once
+```
+
+`approve` loads or creates a **separate** curator keypair at `<dataDir>/curator.json`,
+reads the belief's exact `payloadHash`, and calls `engine.approveBelief` — the only path
+to `accepted` in an `org` scope. An agent key can never call it.
+
+`ingest-git` and `watch-dir` run the `GitFeeder` / `FolderFeeder` from
+`@mocaos/cortex-feeders`: structural chunking, content-hash deduplication, deletion and
+rename detection, and signed evidence on every change. `--work-orders` queues
+compilation work instead of writing beliefs directly.
 
 ## Connect a harness
 
@@ -99,30 +130,57 @@ MCP `2026-07-28`). Set `CORTEX_API_KEY` before binding to anything other than lo
 Full configs: `/mcp/SKILL.md`. Per-harness detail: `/pi`, `/hermes`, `/openclaw`,
 `/opencode`, `/claude-code`.
 
-## Embeddings
+## The optional model ladder (Tier 0 → Tier 4)
 
-Default: `cortex-ngram-hash-v2@256` — deterministic, 256 dimensions, char 3–5-gram plus
-word-token feature hashing, L2-normalized. Zero downloads, zero network.
+The shipped engine is **Tier 0**: zero keys, zero network, zero model files. Better models
+are opt-in **roles**, configured only through `CORTEX_*` environment variables, and every
+role is stamped per record as provenance. A model **proposes**; the `WriteGateway`
+**decides** — no role can set `standing`, raise `integrityLevel`, or approve.
 
-Optional, for better semantic recall:
+| Tier | You add | What it buys | Config |
+|---|---|---|---|
+| **0** | nothing (default) | full recall, five arms, abstention, correction, tombstones, audit | deterministic `cortex-ngram-hash-v2@256` |
+| **1** | local ONNX multilingual embedder (CPU) | paraphrase recall in EN + DE; ~31.6 MB (Mozilla en-de q8) or ~98 MB (granite-97m q8), no socket | `CORTEX_EMBEDDER`, `CORTEX_EMBEDDING_ONNX_PRESET=granite-97m\|mozilla-en-de` |
+| **2** | agent-as-compiler: a harness agent or `cortex worker` | summaries, communities, entity merge, graph extraction, poison audit | `CORTEX_BUILDER_BASE_URL`, `CORTEX_BUILDER_MODEL`, `CORTEX_BUILDER_API_KEY` |
+| **3** | typed decision guardrail | write-time injection quarantine and implicit cross-`claimKey` contradiction detection; **0 output tokens** | `CORTEX_DECISION_BASE_URL`, `CORTEX_DECISION_MODEL`, `CORTEX_DECISION_API_KEY` |
+| **4** | VL embedder (2048-d) + `/v1/rerank` + media evidence | screenshots, diagrams and PDF page renders as first-class signed evidence | `CORTEX_EMBEDDING_MULTIMODAL=1`, `CORTEX_RERANK=on` + `CORTEX_RERANK_BASE_URL` / `_MODEL` / `_API_KEY` |
 
 ```bash
-# Local ONNX multilingual model (English + German), CPU
-CORTEX_EMBEDDER=onnx CORTEX_EMBEDDER_MODEL=granite-embedding-97m-multilingual-r2 \
+# Tier 1 — local ONNX multilingual embedder, no network
+CORTEX_EMBEDDING_ONNX_PRESET=granite-97m npx @mocaos/cortex init --reembed
+
+# Tier 1 — remote OpenAI-shaped embedder
+CORTEX_EMBEDDING_BASE_URL=http://127.0.0.1:11434/v1 \
+CORTEX_EMBEDDING_MODEL=granite-embedding-97m-multilingual-r2 \
+CORTEX_EMBEDDING_DIM=384 \
   npx @mocaos/cortex init --reembed
 
-# HTTP OpenAI-compatible embedding server
-CORTEX_EMBEDDER=http CORTEX_EMBEDDER_URL=http://127.0.0.1:11434/v1 \
-  CORTEX_EMBEDDER_MODEL=nomic-embed-text npx @mocaos/cortex init --reembed
+# Tier 2 — drain work orders headlessly against any OpenAI-compatible endpoint
+CORTEX_BUILDER_BASE_URL=http://127.0.0.1:4000/v1 \
+CORTEX_BUILDER_MODEL=deepseek-v4.1-flash \
+  cortex worker --scope team_platform --concurrency 2 --max-tokens 50000
+
+# Tier 3 + 4 — guardrail and opt-in rerank
+CORTEX_DECISION_BASE_URL=http://127.0.0.1:4000/v1 CORTEX_DECISION_MODEL=cortex-decide-1 \
+CORTEX_RERANK=on CORTEX_RERANK_BASE_URL=http://127.0.0.1:4000/v1 CORTEX_RERANK_MODEL=qwen3-vl-reranker-2b \
+  cortex serve
 ```
 
 Rules:
 
-- Every stored vector is stamped with `embedder_id` and `dim`. Changing embedders
-  requires `--reembed`; cross-embedder comparison is refused.
-- The vector dimension is fixed at first use. Changing it means a full re-embed.
-- Binary quantization stores 32 bytes per 256-dim vector; float32 rescoring reads the
-  original values from the same table.
+- **Unset means absent, not "default endpoint".** No fallback URL, no vendor default; Tier 0
+  opens no socket and `stats.models.egress.hosts` is `[]`.
+- Every stored vector is stamped with `embedder_id` and `dim`, including the quantisation
+  (`…@384:q8`). Changing embedders requires `--reembed`; cross-embedder comparison is
+  refused (`embedder_mismatch`).
+- The decision gate and rerank **fail open**: an outage leaves the write and the fused
+  recall order exactly as they were, and reports `stats.models.decision.errors` /
+  `stats.reranked = false`. A model never wedges a write or a query.
+- **Rerank is per-call opt-in** (`rerank: true` on the recall request) even when the
+  provider is configured, which is what keeps Tier 3 recall inside the 50 ms envelope.
+- `GET /health` reports the configured roles and tier with host labels only — never URLs or
+  keys — and recall/graph `stats.models` carries the per-role detail. Full contract:
+  `docs/v2/09-MODELS-AND-MULTIMODAL.md`.
 
 ## Zero-Docker footprint
 
@@ -203,3 +261,5 @@ required. There is no automatic destructive migration.
 | Port already in use | Another local server | `cortex serve --port 8788` |
 | Slow recall after bulk import | Stale FTS/vector stats | `cortex reindex` |
 | Restored copy fails signature checks | Principal key not backed up | Restore `principal.key` alongside the db |
+| `model_auth_failed` on a write | `CORTEX_*_API_KEY` missing or wrong for that role | Set the role's key; a 4xx is never retried |
+| Writes slower than 5 ms with Tier 3 on | The decision gate is inline and pre-commit | Expected (5–60 ms); set `screenWrites: false` or rely on `review_poison` |

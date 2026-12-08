@@ -3,12 +3,13 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { CortexEngine, PrincipalKeypair } from "@mocaos/cortex-core";
+import type { CortexEngine, PrincipalKeypair, Reranker } from "@mocaos/cortex-core";
 import {
   CortexHttpClient,
   CortexHttpError,
   createLocalCortex,
   DEFAULT_PRIVATE_SCOPE_ID,
+  generateKeypair,
   type CortexHealth,
   type HttpFetch,
   type LocalCortexClient,
@@ -308,6 +309,102 @@ describe("createLocalCortex", () => {
     expect(why?.derivedFrom[0]?.parentId).toBe(evidence.id);
     expect(why?.derivedFrom[0]?.evidence?.sourceUri).toBe("https://docs.example.com/security");
   });
+
+  test("records multimodal media, reranks on request and keeps approval off the agent key", async () => {
+    const documentsSeen: string[][] = [];
+    const reranker: Reranker = {
+      id: "rerank:test",
+      async rerank(_query, documents) {
+        documentsSeen.push(documents);
+        return documents
+          .map((document, index) => ({
+            index,
+            score: document.toLowerCase().includes("zebra") ? 0.95 : 0.1,
+          }))
+          .sort((a, b) => b.score - a.score);
+      },
+    };
+    const local = newLocal({ now: makeClock().now, reranker });
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]).toString("base64");
+
+    const image = await local.record({
+      content: "Whiteboard photo from the planning offsite.",
+      sourceClass: "agent_artifact",
+      cryptoShred: false,
+      media: { mimeType: "image/png", dataBase64: bytes, caption: "offsite whiteboard" },
+    });
+    expect(image.media).toEqual({
+      mimeType: "image/png",
+      dataBase64: bytes,
+      caption: "offsite whiteboard",
+    });
+    expect(image.content).toBe("Whiteboard photo from the planning offsite.");
+
+    await local.record({ content: "Budget baseline stays flat for Q4.", cryptoShred: false });
+    await local.record({ content: "Budget zebra planning note for finance.", cryptoShred: false });
+
+    const plain = await local.recall({ query: "budget zebra planning", k: 5 });
+    expect(plain.stats.reranked).toBe(false);
+    expect(documentsSeen).toHaveLength(0);
+
+    const reranked = await local.recall({ query: "budget zebra planning", k: 5, rerank: true });
+    expect(reranked.stats.reranked).toBe(true);
+    expect(reranked.stats.rerankMs).toBeGreaterThanOrEqual(0);
+    expect(documentsSeen).toHaveLength(1);
+    expect(reranked.items[0]?.content.toLowerCase()).toContain("zebra");
+
+    // ---- curator approval: separate human keypair, never the agent key ----
+    const scope = await local.createScope({
+      name: "Pricing review",
+      kind: "team",
+      requireHumanApproval: true,
+    });
+    const evidence = await local.record({
+      scopeId: scope.id,
+      content: "Tier C pricing is under review.",
+      cryptoShred: false,
+    });
+    const belief = await local.assert({
+      scopeId: scope.id,
+      kind: "fact",
+      claimKey: "price.tier_c",
+      content: "Tier C pricing is under review.",
+      derivedFrom: [evidence.id],
+    });
+    expect(belief.standing).toBe("proposed");
+
+    const pending = await local.listPendingApprovals(scope.id);
+    expect(pending.map((entry) => entry.id)).toContain(belief.id);
+    expect((await local.listPendingApprovals()).map((entry) => entry.id)).toContain(belief.id);
+    // a scope without an approval gate is not a pending queue
+    expect(
+      (await local.listPendingApprovals(DEFAULT_PRIVATE_SCOPE_ID)).map((entry) => entry.id),
+    ).not.toContain(belief.id);
+
+    const tokenError = await caught(
+      local.approveBelief(belief.id, belief.payloadHash, "curator-token"),
+    );
+    expect((tokenError as { code?: string }).code).toBe("approval.requires_curator_signer");
+
+    const agentError = await caught(local.approveBelief(belief.id, belief.payloadHash, local.identity));
+    expect((agentError as { code?: string }).code).toBe(
+      "gateway.model_cannot_claim_human_authority",
+    );
+
+    const curator = generateKeypair("human:curator", "human");
+    local.registerPrincipal(curator);
+    const mismatch = await caught(local.approveBelief(belief.id, "0".repeat(64), curator));
+    expect((mismatch as { code?: string }).code).toBe("approval.hash_mismatch");
+
+    const approval = await local.approveBelief(belief.id, belief.payloadHash, curator);
+    expect(approval.approvedBy).toBe("human:curator");
+    expect(approval.belief.standing).toBe("accepted");
+    expect(approval.auditHash.length).toBeGreaterThan(0);
+    expect((await local.listPendingApprovals(scope.id)).map((entry) => entry.id)).not.toContain(
+      belief.id,
+    );
+    expect((await local.verifyAudit()).ok).toBe(true);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -329,7 +426,11 @@ function jsonResponse(value: unknown, status = 200): Response {
   });
 }
 
-function createMockCortex(engine: CortexEngine, signer: PrincipalKeypair) {
+function createMockCortex(
+  engine: CortexEngine,
+  signer: PrincipalKeypair,
+  curator: PrincipalKeypair = signer,
+) {
   const calls: Call[] = [];
   const fetchImpl: HttpFetch = async (input, init) => {
     const url = new URL(input);
@@ -356,6 +457,7 @@ function createMockCortex(engine: CortexEngine, signer: PrincipalKeypair) {
             sourceClass: body?.source_class,
             metadata: body?.metadata,
             cryptoShred: body?.crypto_shred,
+            media: body?.media,
           },
           signer,
         );
@@ -368,6 +470,7 @@ function createMockCortex(engine: CortexEngine, signer: PrincipalKeypair) {
           k: body?.k,
           maxTokens: body?.max_tokens,
           minStanding: body?.min_standing,
+          rerank: body?.rerank,
         });
         return jsonResponse(recall);
       }
@@ -419,6 +522,25 @@ function createMockCortex(engine: CortexEngine, signer: PrincipalKeypair) {
         return jsonResponse({
           watch: engine.createWatch({ scopeId: scope, query: body?.query }, signer),
         });
+      case "GET /v1/curator/pending": {
+        const pending = engine
+          .listBeliefs(scope)
+          .filter((belief) => belief.standing === "proposed" || belief.standing === "corroborated");
+        return jsonResponse({ pending });
+      }
+      case "POST /v1/approve": {
+        const token = new Headers(init?.headers).get("x-curator-token");
+        if (!token) {
+          return jsonResponse({ error: "curator token required", code: "unauthorized" }, 401);
+        }
+        return jsonResponse(
+          engine.approveBelief(
+            String(body?.belief_id),
+            String(body?.payload_hash),
+            curator,
+          ),
+        );
+      }
       case "GET /v1/work":
         return jsonResponse({ workOrders: engine.listWorkOrders(scope) });
       case "POST /v1/work": {
@@ -563,6 +685,102 @@ describe("CortexHttpClient", () => {
       (call) => call.path === "/v1/watch" && call.method === "GET",
     );
     expect(watchList?.search).toContain("scope=scope%3Aprivate");
+  });
+
+  test("forwards media, rerank and curator approval over the /v1 routes", async () => {
+    const documentsSeen: string[][] = [];
+    const reranker: Reranker = {
+      id: "rerank:test",
+      async rerank(_query, documents) {
+        documentsSeen.push(documents);
+        return documents
+          .map((document, index) => ({
+            index,
+            score: document.toLowerCase().includes("zebra") ? 0.95 : 0.1,
+          }))
+          .sort((a, b) => b.score - a.score);
+      },
+    };
+    const local = newLocal({ now: makeClock().now, reranker });
+    const curator = generateKeypair("human:curator", "human");
+    local.registerPrincipal(curator);
+    const server = createMockCortex(local.engine, local.identity, curator);
+    const http = new CortexHttpClient({
+      baseUrl: "http://cortex.test",
+      apiKey: "agent-key",
+      fetch: server.fetch,
+      retryBaseDelayMs: 1,
+    });
+
+    // ---- multimodal media forwarded verbatim on POST /v1/record ----
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
+    const image = await http.record({
+      content: "Scan of the signed vendor contract, page 3.",
+      sourceClass: "human_document",
+      cryptoShred: false,
+      media: { mimeType: "image/png", dataBase64: bytes, caption: "contract page 3" },
+    });
+    expect(image.media).toMatchObject({ mimeType: "image/png", caption: "contract page 3" });
+    const recordCall = server.calls.find((call) => call.path === "/v1/record");
+    expect(recordCall?.body?.media).toMatchObject({ mimeType: "image/png", dataBase64: bytes });
+    expect(recordCall?.headers.get("x-api-key")).toBe("agent-key");
+
+    // ---- rerank flag forwarded on POST /v1/recall ----
+    await http.record({ content: "Budget baseline stays flat for Q4.", cryptoShred: false });
+    await http.record({ content: "Budget zebra planning note for finance.", cryptoShred: false });
+    const plain = await http.recall({ query: "budget zebra planning", k: 5 });
+    expect(plain.stats.reranked).toBe(false);
+    expect(documentsSeen).toHaveLength(0);
+
+    const reranked = await http.recall({ query: "budget zebra planning", k: 5, rerank: true });
+    expect(reranked.stats.reranked).toBe(true);
+    expect(documentsSeen).toHaveLength(1);
+    const recallCalls = server.calls.filter((call) => call.path === "/v1/recall");
+    expect(recallCalls[recallCalls.length - 1]?.body?.rerank).toBe(true);
+
+    // ---- curator queue + token approval on GET /v1/curator/pending & POST /v1/approve ----
+    const scope = await local.createScope({
+      name: "Remote pricing review",
+      kind: "team",
+      requireHumanApproval: true,
+    });
+    const evidence = await local.record({
+      scopeId: scope.id,
+      content: "Tier C pricing is under review.",
+      cryptoShred: false,
+    });
+    const belief = await local.assert({
+      scopeId: scope.id,
+      kind: "fact",
+      claimKey: "price.tier_c",
+      content: "Tier C pricing is under review.",
+      derivedFrom: [evidence.id],
+    });
+
+    const pending = await http.listPendingApprovals(scope.id);
+    expect(pending.map((entry) => entry.id)).toContain(belief.id);
+    const pendingCall = server.calls.find((call) => call.path === "/v1/curator/pending");
+    expect(pendingCall?.method).toBe("GET");
+    expect(pendingCall?.search).toContain(`scope=${encodeURIComponent(scope.id)}`);
+
+    const approval = await http.approveBelief(belief.id, belief.payloadHash, "curator-token");
+    expect(approval.approvedBy).toBe("human:curator");
+    expect(approval.belief.standing).toBe("accepted");
+    const approveCall = server.calls.find((call) => call.path === "/v1/approve");
+    expect(approveCall?.method).toBe("POST");
+    expect(approveCall?.headers.get("x-curator-token")).toBe("curator-token");
+    expect(approveCall?.headers.get("x-api-key")).toBe("agent-key");
+    expect(approveCall?.body?.belief_id).toBe(belief.id);
+    expect(approveCall?.body?.payload_hash).toBe(belief.payloadHash);
+    expect((await http.listPendingApprovals(scope.id)).map((entry) => entry.id)).not.toContain(
+      belief.id,
+    );
+
+    // a keypair is not a remote curator credential: refusal is typed and local.
+    const keyError = await caught(
+      http.approveBelief(belief.id, belief.payloadHash, local.identity),
+    );
+    expect((keyError as CortexHttpError).code).toBe("invalid_options");
   });
 
   test("aborts hangs with a typed timeout error", async () => {

@@ -83,6 +83,21 @@ export interface PrincipalRecord extends PrincipalKeypair {
   createdAt: number;
 }
 
+/**
+ * Optional first-class multimodal payload attached to evidence.
+ *
+ * `dataBase64` carries the bytes inline (small images, page renders);
+ * `uri` references externally stored media. Both `caption` and `text` feed
+ * the embedder when a multimodal embedding model is unavailable.
+ */
+export interface EvidenceMedia {
+  mimeType: string;
+  dataBase64?: string;
+  uri?: string;
+  caption?: string;
+  sha256?: string;
+}
+
 export interface EvidenceInput {
   scopeId: string;
   content: string;
@@ -97,6 +112,8 @@ export interface EvidenceInput {
   cryptoShred?: boolean;
   integrity?: IntegrityLevel;
   evidenceId?: string;
+  /** Optional image/PDF-render/audio payload stored encrypted with the text. */
+  media?: EvidenceMedia;
 }
 
 export interface EvidenceRecord {
@@ -122,6 +139,8 @@ export interface EvidenceRecord {
   signature: string;
   seq: number;
   metadata?: Record<string, unknown>;
+  /** Present when the evidence carries a multimodal payload. */
+  media?: EvidenceMedia;
 }
 
 export type BeliefOperation = "add" | "corroborate" | "supersede" | "contest";
@@ -339,6 +358,11 @@ export interface RecallRequest {
   embedderId?: string;
   /** Minimum fused relevance required before abstaining honestly. */
   minRelevance?: number;
+  /**
+   * Opt-in cross-encoder rerank of the top fused candidates. Off by default so
+   * default recall stays ultra-fast; requires a configured `reranker`.
+   */
+  rerank?: boolean;
 }
 
 export interface RecallCitation {
@@ -392,6 +416,10 @@ export interface RecallStats {
   returned: number;
   abstained: boolean;
   elapsedMs: number;
+  /** True when a cross-encoder reranker reordered the fused candidates. */
+  reranked?: boolean;
+  /** Wall-clock time spent in the reranker, when it ran. */
+  rerankMs?: number;
 }
 
 export interface RecallResponse {
@@ -600,6 +628,14 @@ export interface CortexEngineOptions {
   curatorPrincipalId?: string;
   /** Clock injection for deterministic tests. */
   now?: () => number;
+  /** Optional decision model for write-time injection/contradiction screening. */
+  decisionModel?: import("./decision.ts").DecisionModel;
+  /** Policy knobs for the decision model; ignored when no model is set. */
+  decisionPolicy?: import("./decision.ts").DecisionPolicy;
+  /** Optional cross-encoder reranker for opt-in `recall({ rerank: true })`. */
+  reranker?: import("./reranker.ts").Reranker;
+  /** Optional pre-warmed vector index (one is built on open when omitted). */
+  vectorIndex?: import("./vector-index.ts").InMemoryVectorIndex;
 }
 
 /** Structured, machine-readable engine failure. */

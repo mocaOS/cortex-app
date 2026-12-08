@@ -20,6 +20,7 @@ import {
   type CreateWorkOrderInput,
   type EntityInput,
   type EvidenceInput,
+  type EvidenceMedia,
   type ForgetInput,
   type IntegrityLevel,
   type PrincipalKeypair,
@@ -29,6 +30,8 @@ import {
   type Standing,
   type WorkOrderStatus,
 } from "@mocaos/cortex-core";
+
+import { createInspectorHandler } from "@mocaos/cortex-inspector";
 
 import {
   errorCode,
@@ -48,6 +51,16 @@ type JsonObject = Record<string, unknown>;
 export interface CortexHttpOptions {
   /** When set, every request must present a matching `X-API-Key`. */
   apiKey?: string;
+  /**
+   * Separate off-agent human/curator credential. `POST /v1/approve` requires
+   * this `X-Curator-Token`; a valid agent `X-API-Key` is never accepted there.
+   */
+  curatorToken?: string;
+  /**
+   * Off-agent human/curator signer used for approvals. Must not be the daemon's
+   * agent principal; it is registered on first approval.
+   */
+  curatorSigner?: PrincipalKeypair;
   /** Scope used when a payload omits one. Defaults to `scope:private`. */
   defaultScopeId?: string;
   /** Body limit in bytes. */
@@ -79,9 +92,13 @@ export interface CortexHttpServer {
 const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, OPTIONS",
-  "access-control-allow-headers": "content-type, x-api-key, authorization",
+  "access-control-allow-headers":
+    "content-type, x-api-key, authorization, x-curator-token",
   "access-control-max-age": "86400",
 };
+
+/** Inspector surface paths; `/` stays the daemon's JSON root. */
+const INSPECTOR_PATHS = new Set(["/ui", "/ui/", "/ui/index.html"]);
 
 const DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024;
 const AUX_SCHEMA_READY = new WeakSet<CortexEngine>();
@@ -155,6 +172,29 @@ function pickObject(payload: JsonObject, keys: string[]): JsonObject | undefined
     }
   }
   throw new CortexError("invalid_request", `"${keys[0]}" must be a JSON object`);
+}
+
+function pickMedia(payload: JsonObject): EvidenceMedia | undefined {
+  const raw = pickObject(payload, ["media"]);
+  if (!raw) return undefined;
+  const mimeType = pickString(raw, ["mimeType", "mime_type"]);
+  if (!mimeType) {
+    throw new CortexError("invalid_request", "media.mimeType is required");
+  }
+  const dataBase64 = pickString(raw, ["dataBase64", "data_base64", "data"]);
+  const uri = pickString(raw, ["uri", "url"]);
+  if (!dataBase64 && !uri) {
+    throw new CortexError("invalid_request", "media requires dataBase64 or uri");
+  }
+  const caption = pickString(raw, ["caption", "text"]);
+  const sha256 = pickString(raw, ["sha256"]);
+  return {
+    mimeType,
+    ...(dataBase64 ? { dataBase64 } : {}),
+    ...(uri ? { uri } : {}),
+    ...(caption ? { caption } : {}),
+    ...(sha256 ? { sha256 } : {}),
+  };
 }
 
 /** Epoch milliseconds from a number or ISO-8601 string. */
@@ -337,6 +377,7 @@ export async function recordFromPayload(
   }
 
   const metadata = pickObject(payload, ["metadata"]);
+  const media = pickMedia(payload);
   const integrity = pickEnum(
     pickString(payload, ["integrity"]),
     INTEGRITY_LEVELS,
@@ -362,6 +403,7 @@ export async function recordFromPayload(
     ...(metadata ? { metadata } : {}),
     ...(integrity ? { integrity } : {}),
     ...(cryptoShred !== undefined ? { cryptoShred } : {}),
+    ...(media ? { media } : {}),
   };
   const record = await engine.recordEvidence(input, ctx.signer);
   const body: JsonObject = {
@@ -525,6 +567,7 @@ export async function recallFromPayload(
     ...(pickNumber(payload, ["minRelevance", "min_relevance"]) !== undefined
       ? { minRelevance: pickNumber(payload, ["minRelevance", "min_relevance"]) }
       : {}),
+    rerank: pickBoolean(payload, ["rerank"]) ?? false,
   };
   const response = await engine.recall(request);
   return { success: true, scope: scopeId, ...response };
@@ -848,7 +891,297 @@ export function healthBody(ctx: CortexHttpContext): JsonObject {
     principalId: ctx.signer.principalId,
     scope: ctx.options?.defaultScopeId ?? DEFAULT_PRIVATE_SCOPE_ID,
     apiKeyRequired: Boolean(ctx.options?.apiKey),
+    curatorTokenRequired: Boolean(ctx.options?.curatorToken),
+    // Model space ids only — never endpoint URLs, API keys or key paths.
+    models: {
+      embedder: engine.embedder.id,
+      reranker: engine.reranker?.id ?? null,
+      decisionModel: engine.decisionModel?.id ?? null,
+    },
     uptimeMs: Math.max(0, Date.now() - startedAt),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// curator queue (off-agent human governance)
+// ---------------------------------------------------------------------------
+
+const REVIEWABLE_STANDINGS: readonly Standing[] = ["proposed", "corroborated", "contested"];
+
+interface DerivationParentRow {
+  parent_type: string;
+  parent_id: string;
+}
+
+interface EvidenceCuratorRow {
+  id: string;
+  content: string | null;
+  content_hash: string;
+  source_uri: string | null;
+  asserted_by: string;
+  status: string;
+}
+
+interface CuratorCitation {
+  parentType: "evidence" | "belief";
+  parentId: string;
+  evidenceId: string;
+  contentHash?: string;
+  sourceUri?: string;
+  assertedBy?: string;
+  quote?: string;
+}
+
+interface CuratorSupport {
+  citations: CuratorCitation[];
+  quotes: string[];
+  principals: string[];
+  evidenceRoots: string[];
+}
+
+function evidenceRow(engine: CortexEngine, id: string): EvidenceCuratorRow | undefined {
+  return engine.db
+    .prepare(
+      `SELECT id, content, content_hash, source_uri, asserted_by, status
+         FROM evidence WHERE id = ?`,
+    )
+    .get<EvidenceCuratorRow>(id);
+}
+
+function stringQuotes(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
+    : [];
+}
+
+/**
+ * Walks the derivation graph to the evidence roots that back one belief.
+ * Depth-bounded, cycle-safe and read-only; the engine stays authoritative.
+ */
+function collectCuratorSupport(
+  engine: CortexEngine,
+  beliefId: string,
+  authorPrincipalId: string,
+): CuratorSupport {
+  const principals = new Set<string>([authorPrincipalId]);
+  const evidenceRoots = new Set<string>();
+  const citations: CuratorCitation[] = [];
+  const seenCitations = new Set<string>();
+  const seenBeliefs = new Set<string>([beliefId]);
+  let frontier: string[] = [beliefId];
+
+  for (let depth = 0; depth < 8 && frontier.length > 0; depth += 1) {
+    const next: string[] = [];
+    for (const childId of frontier) {
+      const parents = engine.db
+        .prepare("SELECT parent_type, parent_id FROM derivations WHERE child_id = ?")
+        .all<DerivationParentRow>(childId);
+      for (const parent of parents) {
+        if (seenCitations.has(parent.parent_id)) continue;
+        seenCitations.add(parent.parent_id);
+        if (parent.parent_type === "evidence") {
+          const evidence = evidenceRow(engine, parent.parent_id);
+          if (!evidence) continue;
+          evidenceRoots.add(evidence.id);
+          principals.add(evidence.asserted_by);
+          citations.push({
+            parentType: "evidence",
+            parentId: evidence.id,
+            evidenceId: evidence.id,
+            contentHash: evidence.content_hash,
+            ...(evidence.source_uri ? { sourceUri: evidence.source_uri } : {}),
+            assertedBy: evidence.asserted_by,
+          });
+          continue;
+        }
+        const parentBelief = engine.getBelief(parent.parent_id);
+        if (!parentBelief) continue;
+        principals.add(parentBelief.authorPrincipalId);
+        citations.push({
+          parentType: "belief",
+          parentId: parentBelief.id,
+          evidenceId: parentBelief.id,
+          contentHash: parentBelief.contentHash,
+          assertedBy: parentBelief.authorPrincipalId,
+        });
+        if (!seenBeliefs.has(parentBelief.id)) {
+          seenBeliefs.add(parentBelief.id);
+          next.push(parentBelief.id);
+        }
+      }
+    }
+    frontier = next;
+  }
+
+  const belief = engine.getBelief(beliefId);
+  const quotes = stringQuotes(belief?.metadata?.["quotes"]);
+  for (const quote of quotes) {
+    const target = citations.find((citation) => {
+      if (citation.quote) return false;
+      const evidence = engine.getEvidence(citation.parentId);
+      return typeof evidence?.content === "string" && evidence.content.includes(quote.trim());
+    });
+    if (target) target.quote = quote;
+  }
+
+  return {
+    citations,
+    quotes,
+    principals: [...principals].sort(),
+    evidenceRoots: [...evidenceRoots].sort(),
+  };
+}
+
+/**
+ * `GET /v1/curator/pending` — every proposed/corroborated/contested belief
+ * across scopes with the evidence needed for an off-agent human to decide:
+ * exact `payloadHash`, citations, quotes and corroboration counters.
+ *
+ * Read-only by design: it leaks no secret and mutates nothing, so a browser
+ * can load the Curator Workbench without holding the mutation token.
+ */
+export function curatorPendingBody(engine: CortexEngine, scopeFilter?: string): JsonObject {
+  const scopeIds = scopeFilter
+    ? [scopeFilter]
+    : engine.listScopes().map((scope) => scope.id);
+  const counts: Record<"proposed" | "corroborated" | "contested", number> = {
+    proposed: 0,
+    corroborated: 0,
+    contested: 0,
+  };
+  const pending: JsonObject[] = [];
+
+  for (const scopeId of scopeIds) {
+    for (const belief of engine.listBeliefs(scopeId)) {
+      if (!REVIEWABLE_STANDINGS.includes(belief.standing)) continue;
+      counts[belief.standing as keyof typeof counts] += 1;
+      const support = collectCuratorSupport(engine, belief.id, belief.authorPrincipalId);
+      pending.push({
+        id: belief.id,
+        beliefId: belief.id,
+        scope: belief.scopeId,
+        scopeId: belief.scopeId,
+        kind: belief.kind,
+        claimKey: belief.claimKey,
+        content: belief.content,
+        standing: belief.standing,
+        integrity: belief.integrity,
+        authorPrincipalId: belief.authorPrincipalId,
+        ownerPrincipalId: belief.ownerPrincipalId,
+        payloadHash: belief.payloadHash,
+        recordedAt: belief.recordedAt,
+        seq: belief.seq,
+        ...(belief.validAt !== undefined ? { validAt: belief.validAt } : {}),
+        ...(belief.invalidAt !== undefined ? { invalidAt: belief.invalidAt } : {}),
+        ...(belief.builderModel ? { builderModel: belief.builderModel } : {}),
+        ...(belief.builderEndpoint ? { builderEndpoint: belief.builderEndpoint } : {}),
+        citations: support.citations,
+        quotes: support.quotes,
+        distinctPrincipals: support.principals.length,
+        distinctEvidenceRoots: support.evidenceRoots.length,
+        principalIds: support.principals,
+        evidenceRootIds: support.evidenceRoots,
+      });
+    }
+  }
+
+  pending.sort(
+    (a, b) =>
+      Number(a["recordedAt"] ?? 0) - Number(b["recordedAt"] ?? 0) ||
+      String(a["id"]).localeCompare(String(b["id"])),
+  );
+
+  return {
+    success: true,
+    pending,
+    items: pending,
+    beliefs: pending,
+    counts,
+    total: pending.length,
+    scopes: scopeIds.length,
+  };
+}
+
+/**
+ * `POST /v1/approve` — off-agent human approval of one exact payload hash.
+ *
+ * Authentication is deliberately separate from the agent API key: the caller
+ * presents `X-Curator-Token` (timing-safe comparison). When no token is
+ * configured the local `curatorId` must name the configured curator signer.
+ * A valid `X-API-Key` alone is never sufficient.
+ */
+export function approveFromPayload(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  providedToken: string | null,
+): JsonObject {
+  const options = ctx.options ?? {};
+  if (options.curatorToken) {
+    if (!providedToken || !safeEqual(providedToken, options.curatorToken)) {
+      throw new CortexError(
+        "approval.token_required",
+        "POST /v1/approve requires a valid X-Curator-Token (the agent X-API-Key is not accepted)",
+      );
+    }
+  } else {
+    const expected = options.curatorSigner?.principalId;
+    if (!expected) {
+      throw new CortexError(
+        "approval.curator_not_configured",
+        "no curator signer configured; start the daemon with an off-agent curator keypair",
+      );
+    }
+    const curatorId = pickString(payload, ["curatorId", "curator_id"]);
+    if (!curatorId || !safeEqual(curatorId, expected)) {
+      throw new CortexError(
+        "approval.token_required",
+        `approval requires curatorId "${expected}" when no X-Curator-Token is configured`,
+      );
+    }
+  }
+
+  const beliefId = pickString(payload, ["beliefId", "belief_id", "id"]);
+  if (!beliefId) throw new CortexError("invalid_request", "beliefId is required");
+  const belief = ctx.engine.getBelief(beliefId);
+  if (!belief) throw new CortexError("belief.not_found", `belief ${beliefId} does not exist`);
+  const payloadHash = pickString(payload, ["payloadHash", "payload_hash"]);
+  if (!payloadHash) {
+    throw new CortexError(
+      "approval.hash_required",
+      "payloadHash is required: approval must bind to the exact payload the curator reviewed",
+    );
+  }
+
+  const curatorSigner = options.curatorSigner;
+  if (!curatorSigner) {
+    throw new CortexError(
+      "approval.curator_not_configured",
+      "no curator signer configured; cannot sign an off-agent human approval",
+    );
+  }
+  if (curatorSigner.principalId === ctx.signer.principalId) {
+    throw new CortexError(
+      "approval.same_principal",
+      "the agent principal and the curator principal must be different keys",
+    );
+  }
+  if (curatorSigner.kind !== "human" && curatorSigner.kind !== "curator") {
+    throw new CortexError("approval.not_curator", "only human or curator principals may approve");
+  }
+
+  // Registered idempotently so an engine opened before the curator key existed
+  // can still verify the signature on first approval.
+  ctx.engine.registerPrincipal(curatorSigner);
+  const result = ctx.engine.approveBelief(beliefId, payloadHash, curatorSigner);
+  return {
+    success: true,
+    beliefId,
+    belief_id: beliefId,
+    standing: result.belief.standing,
+    approvedBy: result.approvedBy,
+    auditHash: result.auditHash,
+    payloadHash,
+    belief: result.belief,
   };
 }
 
@@ -1109,6 +1442,38 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
     return new Response(null, { status: 204, headers: corsHeaders() });
   }
 
+  // The Inspector surface is mounted BEFORE X-API-Key auth so a browser can
+  // load the Graph Explorer / Curator Workbench without an agent key. `POST
+  // /v1/approve` carries its own separate curator credential.
+  if (INSPECTOR_PATHS.has(path)) {
+    const inspector = createInspectorHandler({
+      ...(options.defaultScopeId ? { defaultScope: options.defaultScopeId } : {}),
+    });
+    const uiResponse = await inspector(request);
+    if (uiResponse.status !== 404) return uiResponse;
+  }
+
+  if (path === "/v1/curator/pending") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    const providedToken = request.headers.get("x-curator-token");
+    if (options.curatorToken && providedToken && !safeEqual(providedToken, options.curatorToken)) {
+      throw new CortexError("approval.token_required", "invalid X-Curator-Token");
+    }
+    const rawScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+    const scopeFilter = rawScope
+      ? resolveScopeId(ctx.engine, rawScope, options.defaultScopeId)
+      : undefined;
+    return jsonResponse(curatorPendingBody(ctx.engine, scopeFilter));
+  }
+
+  if (path === "/v1/approve") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const payload = await readJsonBody(request, limit);
+    return jsonResponse(
+      approveFromPayload(payload, ctx, request.headers.get("x-curator-token")),
+    );
+  }
+
   if (options.apiKey) {
     const provided =
       request.headers.get("x-api-key") ??
@@ -1135,6 +1500,7 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
       driver: ctx.engine.db.driver,
       routes: [
         "GET /health",
+        "GET /ui",
         "POST /v1/record",
         "POST /v1/recall",
         "POST /v1/assert",
@@ -1147,6 +1513,8 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
         "POST /v1/work",
         "GET /v1/scopes",
         "POST /v1/scopes",
+        "GET /v1/curator/pending",
+        "POST /v1/approve",
         "POST /v1/verify",
         "POST /mcp",
       ],

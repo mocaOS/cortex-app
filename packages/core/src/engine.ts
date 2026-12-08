@@ -35,7 +35,17 @@ import {
 } from "./embedder.ts";
 import { beliefFileName, evidenceFileName, renderBeliefMarkdown, renderEvidenceMarkdown, writeMarkdownFile } from "./okf.ts";
 import { personalizedPageRank, specificitySeed, type PprGraphEdge, type PprGraphNode } from "./ppr.ts";
+import {
+  answerProbability,
+  contradictionQuestion,
+  promptInjectionQuestion,
+  resolveDecisionPolicy,
+  type DecisionModel,
+  type DecisionPolicy,
+} from "./decision.ts";
+import type { Reranker } from "./reranker.ts";
 import { openDatabase, type DatabaseHandle } from "./sqlite.ts";
+import { InMemoryVectorIndex } from "./vector-index.ts";
 import {
   CortexError,
   integrityRank,
@@ -56,6 +66,7 @@ import {
   type EntityLink,
   type EntityNode,
   type EvidenceInput,
+  type EvidenceMedia,
   type EvidenceRecord,
   type ForgetInput,
   type ForgetResult,
@@ -97,7 +108,16 @@ const RRF_MIN_RELEVANCE = 0.01;
 const VECTOR_MIN_COSINE = 0.15;
 const PPR_DAMPING = 0.5;
 const PPR_TOLERANCE = 1e-6;
-const PPR_MAX_ITERATIONS = 30;
+const PPR_MAX_ITERATIONS = 20;
+/** 2-hop ego-graph caps keep PPR bounded on 10k–100k row scopes (<2 ms). */
+const PPR_MAX_SEED_ITEMS = 24;
+const PPR_MAX_SEED_ENTITIES = 8;
+const PPR_MAX_EXPAND_ENTITIES = 24;
+const PPR_MAX_NODES = 180;
+const PPR_MAX_EDGES = 480;
+const PPR_MAX_LINK_ROWS = 120;
+const PPR_SQL_CHUNK = 200;
+const RERANK_MAX_CANDIDATES = 30;
 
 export interface CreateScopeInput {
   id?: string;
@@ -138,6 +158,7 @@ interface EvidenceRow {
   signature: string;
   seq: number;
   metadata_json: string | null;
+  media_json: string | null;
 }
 
 interface BeliefRow {
@@ -229,6 +250,12 @@ function domainRoot(sourceUri: string | null | undefined, sourceClass: string): 
   return sourceClass;
 }
 
+function mediaSigningBody(media: EvidenceMedia): { mimeType: string; sha256: string } {
+  const digest =
+    media.sha256 ?? sha256Hex(`${media.mimeType}:${media.dataBase64 ?? media.uri ?? media.caption ?? ""}`);
+  return { mimeType: media.mimeType, sha256: digest };
+}
+
 function evidenceSigningBody(record: EvidenceRecord): Record<string, unknown> {
   return {
     id: record.id,
@@ -245,6 +272,7 @@ function evidenceSigningBody(record: EvidenceRecord): Record<string, unknown> {
     embedderId: record.embedderId,
     dim: record.dim,
     cryptoShred: record.cryptoShred,
+    ...(record.media ? { media: mediaSigningBody(record.media) } : {}),
   };
 }
 
@@ -322,15 +350,24 @@ export class CortexEngine {
   readonly db: DatabaseHandle;
   readonly writeGateway: WriteGateway;
   readonly embedder: Embedder;
+  readonly vectorIndex: InMemoryVectorIndex;
+  readonly decisionModel?: DecisionModel;
+  readonly reranker?: Reranker;
+  private readonly decisionPolicy: Required<DecisionPolicy>;
   private readonly nowFn: () => number;
 
   constructor(options: CortexEngineOptions = {}) {
     this.db = options.db ?? openDatabase(options.dbPath ?? ":memory:");
     this.embedder = options.embedder ?? new DeterministicMultilingualEmbedder(256);
     this.nowFn = options.now ?? (() => Date.now());
-    this.writeGateway = new WriteGateway({ db: this.db, now: this.nowFn });
+    this.vectorIndex = options.vectorIndex ?? new InMemoryVectorIndex();
+    this.decisionModel = options.decisionModel;
+    this.reranker = options.reranker;
+    this.decisionPolicy = resolveDecisionPolicy(options.decisionPolicy);
+    this.writeGateway = new WriteGateway({ db: this.db, now: this.nowFn, vectorIndex: this.vectorIndex });
     this.writeGateway.initSchema();
     this.ensureDefaultScope();
+    this.hydrateVectorIndex();
   }
 
   now(): number {
@@ -354,6 +391,57 @@ export class CortexEngine {
       createdBy: "system",
     };
     this.writeGateway.insertScope(scope);
+  }
+
+  /**
+   * Hydrates the in-memory bit-vector cache once from SQLite, keeping only
+   * active, non-retracted evidence and beliefs. SQLite stays authoritative;
+   * this is a read-through cache that every gateway write keeps in sync.
+   */
+  private hydrateVectorIndex(): void {
+    const rows = this.writeGateway.all<{
+      owner_id: string;
+      owner_type: "evidence" | "belief";
+      scope_id: string;
+      embedder_id: string;
+      dim: number;
+      binary: Uint8Array;
+      int8: Uint8Array;
+    }>(
+      `SELECT v.owner_id, v.owner_type, v.scope_id, v.embedder_id, v.dim, v.binary, v.int8
+         FROM vectors v
+         LEFT JOIN evidence e ON e.id = v.owner_id AND v.owner_type = 'evidence'
+         LEFT JOIN beliefs b ON b.id = v.owner_id AND v.owner_type = 'belief'
+        WHERE (v.owner_type = 'evidence' AND e.status = 'active' AND e.expired_at IS NULL)
+           OR (v.owner_type = 'belief' AND b.standing NOT IN ('retracted','superseded')
+               AND b.expired_at IS NULL)`,
+    );
+    for (const row of rows) {
+      this.vectorIndex.upsert({
+        ownerId: row.owner_id,
+        ownerType: row.owner_type,
+        scopeId: row.scope_id,
+        embedderId: row.embedder_id,
+        dim: row.dim,
+        binary: bytesToUint32(row.binary),
+        int8: row.int8,
+      });
+    }
+  }
+
+  /** Runs one indexed query per chunk of ids, keeping parameter counts sane. */
+  private queryIn<T>(sql: string, ids: string[], leading: unknown[] = []): T[] {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return [];
+    const out: T[] = [];
+    for (let i = 0; i < unique.length; i += PPR_SQL_CHUNK) {
+      const chunk = unique.slice(i, i + PPR_SQL_CHUNK);
+      const placeholders = chunk.map(() => "?").join(",");
+      out.push(
+        ...this.writeGateway.all<T>(sql.replace("__IDS__", placeholders), [...leading, ...chunk]),
+      );
+    }
+    return out;
   }
 
   // ---- scopes & principals ----
@@ -504,6 +592,9 @@ export class CortexEngine {
 
   private evidenceFromRow(row: EvidenceRow): EvidenceRecord {
     let content = row.content;
+    let media: EvidenceMedia | undefined = row.media_json
+      ? (JSON.parse(row.media_json) as EvidenceMedia)
+      : undefined;
     if (content === null && row.crypto_shred) {
       const keyRow = this.writeGateway.get<{
         key_hex: string;
@@ -520,8 +611,9 @@ export class CortexEngine {
               ivB64: keyRow.iv_b64,
               tagB64: keyRow.tag_b64,
             }),
-          ) as { content?: string };
+          ) as { content?: string; media?: EvidenceMedia };
           content = decrypted.content ?? null;
+          if (decrypted.media) media = decrypted.media;
         } catch {
           content = null;
         }
@@ -551,6 +643,7 @@ export class CortexEngine {
       ...(row.metadata_json
         ? { metadata: JSON.parse(row.metadata_json) as Record<string, unknown> }
         : {}),
+      ...(media ? { media } : {}),
     };
   }
 
@@ -580,13 +673,28 @@ export class CortexEngine {
     return this.embedder.embed(text);
   }
 
+  private async embedEvidenceVector(
+    content: string,
+    media?: EvidenceMedia,
+  ): Promise<Float32Array> {
+    if (media && this.embedder.embedMultimodal) {
+      return this.embedder.embedMultimodal({ text: content, media });
+    }
+    const fallback = media?.caption ? `${content}\n${media.caption}`.trim() : content;
+    return this.embedOne(fallback);
+  }
+
   private async storeVector(
     ownerType: "evidence" | "belief",
     ownerId: string,
     scopeId: string,
     content: string,
+    media?: EvidenceMedia,
   ): Promise<void> {
-    const vector = await this.embedOne(content);
+    const vector =
+      ownerType === "evidence" && media
+        ? await this.embedEvidenceVector(content, media)
+        : await this.embedOne(content);
     if (vector.length !== this.embedder.dim) {
       throw new CortexError(
         "embedder.dim_mismatch",
@@ -641,9 +749,44 @@ export class CortexEngine {
     const existing = this.getEvidence(id);
     if (existing) return existing;
 
+    let integrity: IntegrityLevel =
+      input.integrity ?? (principal.kind === "human" ? "verified_internal" : "agent_derived");
+    let metadata = input.metadata;
+    let screening: Record<string, unknown> | undefined;
+    if (
+      this.decisionModel &&
+      this.decisionPolicy.screenWrites &&
+      integrity !== "trusted_human"
+    ) {
+      try {
+        const decision = await this.decisionModel.decide({
+          input: content,
+          questions: [promptInjectionQuestion(content)],
+        });
+        const injectionProbability = answerProbability(decision, 0);
+        if (injectionProbability >= this.decisionPolicy.injectionThreshold) {
+          integrity = "untrusted_external";
+          screening = {
+            model: this.decisionModel.id,
+            injectionProbability,
+            quarantined: true,
+          };
+          metadata = { ...(metadata ?? {}), decisionScreening: screening };
+        }
+      } catch {
+        // Screening never blocks an otherwise valid write; integrity is unchanged.
+      }
+    }
+
     const cryptoShred = input.cryptoShred ?? true;
     const encrypted = cryptoShred
-      ? encryptPayload(JSON.stringify({ content, metadata: input.metadata ?? {} }))
+      ? encryptPayload(
+          JSON.stringify({
+            content,
+            metadata: metadata ?? {},
+            ...(input.media ? { media: input.media } : {}),
+          }),
+        )
       : undefined;
     const keyId = encrypted
       ? `aes256gcm:${sha256Hex(encrypted.keyHex).slice(0, 16)}`
@@ -661,22 +804,23 @@ export class CortexEngine {
       ...(input.validAt !== undefined ? { validAt: input.validAt } : {}),
       recordedAt,
       status: "active",
-      integrity: input.integrity ?? (principal.kind === "human" ? "verified_internal" : "agent_derived"),
+      integrity,
       embedderId: this.embedder.id,
       dim: this.embedder.dim,
       cryptoShred,
       ...(keyId ? { keyId } : {}),
       signature: "",
       seq: 0,
-      ...(input.metadata ? { metadata: input.metadata } : {}),
+      ...(metadata ? { metadata } : {}),
+      ...(input.media ? { media: input.media } : {}),
     };
     record.signature = signPayload(canonicalize(evidenceSigningBody(record)), signer.privateKeyPem);
-    await this.storeVector("evidence", id, scope.id, content);
+    await this.storeVector("evidence", id, scope.id, content, input.media);
 
     const seq = this.writeGateway.transaction(() => {
       const nextSeq = this.writeGateway.nextSeq("evidence", scope.id);
       record.seq = nextSeq;
-      this.writeGateway.insertEvidence(record, content);
+      this.writeGateway.insertEvidence(record, content, !cryptoShred);
       if (encrypted && keyId) {
         this.writeGateway.run(
           `INSERT INTO encryption_keys
@@ -699,6 +843,7 @@ export class CortexEngine {
         entryType: "evidence.record",
         targetId: id,
         payloadHash: contentHash,
+        ...(screening ? { metadata: { decisionScreening: screening } } : {}),
       });
       this.recordWatchEvents(scope.id, content, "evidence.recorded", id, nextSeq, now);
       return nextSeq;
@@ -1042,6 +1187,71 @@ export class CortexEngine {
     }
   }
 
+  /**
+   * Implicit cross-`claimKey` contradiction check: find the top-3 active
+   * beliefs in the scope by vector similarity, then ask ONE batched decision
+   * call. Returns the beliefs the model says are contradicted. Zero external
+   * calls when no `decisionModel` is configured.
+   */
+  private async detectImplicitConflicts(
+    scopeId: string,
+    content: string,
+    excludeIds: Set<string>,
+  ): Promise<{ conflicts: BeliefRecord[]; probability: number; model: string } | undefined> {
+    if (!this.decisionModel) return undefined;
+    let queryVector: Float32Array;
+    try {
+      queryVector = await this.embedOne(content);
+    } catch {
+      return undefined;
+    }
+    const result = this.vectorIndex.search({
+      scopeId,
+      embedderId: this.embedder.id,
+      dim: queryVector.length,
+      itemType: "belief",
+      vector: queryVector,
+      topK: 10,
+      shortlistK: 64,
+      minCosine: this.decisionPolicy.minConflictSimilarity,
+      exactVectors: (candidates) => this.loadExactVectors(candidates),
+    });
+    const candidates: BeliefRecord[] = [];
+    for (const hit of result.hits) {
+      if (hit.itemType !== "belief") continue;
+      if (excludeIds.has(hit.itemId)) continue;
+      const row = this.getBeliefRow(hit.itemId);
+      if (!row || row.scope_id !== scopeId) continue;
+      if (row.standing === "retracted" || row.standing === "superseded" || row.expired_at !== null) {
+        continue;
+      }
+      candidates.push(this.beliefFromRow(row));
+      if (candidates.length >= 5) break;
+    }
+    if (candidates.length === 0) return undefined;
+    try {
+      const response = await this.decisionModel.decide({
+        input: content,
+        questions: candidates.map((candidate) =>
+          contradictionQuestion({ id: "new", content }, candidate),
+        ),
+      });
+      const conflicts: BeliefRecord[] = [];
+      let probability = 0;
+      candidates.forEach((candidate, index) => {
+        const p = answerProbability(response, index);
+        if (p >= this.decisionPolicy.contradictionThreshold) {
+          conflicts.push(candidate);
+          probability = Math.max(probability, p);
+        }
+      });
+      if (conflicts.length === 0) return undefined;
+      return { conflicts, probability, model: this.decisionModel.id };
+    } catch {
+      return undefined;
+    }
+  }
+
   async assertBelief(input: BeliefInput, signer: PrincipalKeypair): Promise<BeliefRecord> {
     const principal = this.requirePrincipal(signer);
     const scope = this.requireScope(input.scopeId);
@@ -1121,6 +1331,30 @@ export class CortexEngine {
       contested = true;
     }
 
+    let implicitConflicts: BeliefRecord[] = [];
+    let conflictDecision: Record<string, unknown> | undefined;
+    if (
+      this.decisionModel &&
+      this.decisionPolicy.detectImplicitConflicts &&
+      !supersedeTarget &&
+      !contested
+    ) {
+      const detected = await this.detectImplicitConflicts(
+        scope.id,
+        content,
+        new Set(sameContent.map((belief) => belief.id)),
+      );
+      if (detected) {
+        implicitConflicts = detected.conflicts;
+        contested = true;
+        conflictDecision = {
+          model: detected.model,
+          contradictionProbability: detected.probability,
+          contradictsBeliefIds: detected.conflicts.map((conflict) => conflict.id),
+        };
+      }
+    }
+
     const integrity = lowestIntegrity(parents.map((parent) => parent.integrity));
     const id =
       input.beliefId ??
@@ -1160,7 +1394,18 @@ export class CortexEngine {
       for (const root of support.roots) roots.add(root);
     }
     const groupStanding = this.computeGroupStanding(scope, contested, owners, roots);
-    const metadata = { ...(input.metadata ?? {}), ...(quotes.length > 0 ? { quotes } : {}) };
+    const metadata: Record<string, unknown> = {
+      ...(input.metadata ?? {}),
+      ...(quotes.length > 0 ? { quotes } : {}),
+    };
+    if (implicitConflicts.length > 0) {
+      const declared = Array.isArray(input.metadata?.contradictsBeliefIds)
+        ? (input.metadata?.contradictsBeliefIds as string[])
+        : [];
+      metadata.contradictsBeliefIds = [
+        ...new Set([...declared, ...implicitConflicts.map((conflict) => conflict.id)]),
+      ];
+    }
 
     const belief: BeliefRecord = {
       id,
@@ -1223,7 +1468,10 @@ export class CortexEngine {
           metadata: { reason: "superseded", supersededBy: id },
         });
       } else if (contested) {
-        for (const conflict of conflicts) {
+        const marked = new Set<string>();
+        for (const conflict of [...conflicts, ...implicitConflicts]) {
+          if (marked.has(conflict.id)) continue;
+          marked.add(conflict.id);
           this.writeGateway.updateBelief(conflict.id, { standing: "contested" });
         }
       }
@@ -1238,7 +1486,11 @@ export class CortexEngine {
         entryType: "belief.assert",
         targetId: id,
         payloadHash,
-        metadata: { operation, claimKey },
+        metadata: {
+          operation,
+          claimKey,
+          ...(conflictDecision ? { decision: conflictDecision } : {}),
+        },
       });
       this.recordWatchEvents(scope.id, content, "belief.asserted", id, nextSeq, now);
       return nextSeq;
@@ -1619,7 +1871,8 @@ export class CortexEngine {
         [scope.id],
       );
       for (const row of evidenceRows) {
-        const content = this.evidenceFromRow(row).content;
+        const decoded = this.evidenceFromRow(row);
+        const content = decoded.content;
         if (content === null) continue;
         if (this.writeGateway.tombstoneForValue(scope.id, content)) {
           this.writeGateway.setEvidenceRetracted(row.id, this.nowFn());
@@ -1631,7 +1884,7 @@ export class CortexEngine {
           scope.id,
           content,
         ]);
-        await this.storeVector("evidence", row.id, scope.id, content);
+        await this.storeVector("evidence", row.id, scope.id, content, decoded.media);
         totals.evidenceIndexed += 1;
         totals.vectorsIndexed += 1;
       }
@@ -1685,6 +1938,38 @@ export class CortexEngine {
 
   // ---- recall ----
 
+  /** Fetches exact Float32 vectors for a stage-1 shortlist in one query per chunk. */
+  private loadExactVectors(
+    candidates: Array<{ itemType: "evidence" | "belief"; itemId: string }>,
+  ): Map<string, Float32Array> {
+    const map = new Map<string, Float32Array>();
+    if (candidates.length === 0) return map;
+    const rows = this.queryIn<{ owner_id: string; float: Uint8Array }>(
+      "SELECT owner_id, float FROM vectors WHERE owner_id IN (__IDS__)",
+      candidates.map((candidate) => candidate.itemId),
+    );
+    const byOwner = new Map<string, Float32Array>();
+    for (const row of rows) byOwner.set(row.owner_id, bytesToFloat32(row.float));
+    for (const candidate of candidates) {
+      const vector = byOwner.get(candidate.itemId);
+      if (vector) map.set(`${candidate.itemType}:${candidate.itemId}`, vector);
+    }
+    return map;
+  }
+
+  private candidateContent(
+    candidate: FusedCandidate,
+    evidenceVisible: Map<string, EvidenceRow>,
+    beliefsVisible: Map<string, BeliefRow>,
+  ): string | null {
+    if (candidate.type === "evidence") {
+      const row = evidenceVisible.get(candidate.id);
+      return row ? this.evidenceFromRow(row).content : null;
+    }
+    const row = beliefsVisible.get(candidate.id);
+    return row ? row.content : null;
+  }
+
   private standingAllowed(standing: Standing, minStanding?: Standing): boolean {
     if (!minStanding) return true;
     const rank: Record<Standing, number> = {
@@ -1731,6 +2016,193 @@ export class CortexEngine {
       }
     }
     return deltas;
+  }
+
+  /**
+   * Builds the bounded 2-hop ego-graph around query-matched entities and the
+   * top FTS/vector candidate items. Only indexed lookups on `entity_links`,
+   * `relations` and `derivations` run, and the graph is capped at
+   * `PPR_MAX_NODES` nodes so PPR stays under ~2 ms even on 100k-row scopes.
+   */
+  private buildEgoGraph(
+    scopeId: string,
+    query: string,
+    tokens: string[],
+    seedItems: Array<{ id: string; type: "evidence" | "belief" }>,
+    denseScores: Map<string, number>,
+    evidenceVisible: Map<string, EvidenceRow>,
+    beliefsVisible: Map<string, BeliefRow>,
+  ): {
+    nodes: PprGraphNode[];
+    edges: PprGraphEdge[];
+    seeds: Map<string, number>;
+    entityDegree: Map<string, number>;
+  } {
+    const nodes = new Map<string, PprGraphNode>();
+    const edges: PprGraphEdge[] = [];
+    const edgeKeys = new Set<string>();
+    const entityDegree = new Map<string, number>();
+    const addNode = (id: string, type: string): boolean => {
+      if (nodes.has(id)) return true;
+      if (nodes.size >= PPR_MAX_NODES) return false;
+      nodes.set(id, { id, type });
+      return true;
+    };
+    const visible = (type: "evidence" | "belief", id: string): boolean =>
+      type === "evidence" ? evidenceVisible.has(id) : beliefsVisible.has(id);
+    const addItem = (id: string, type: "evidence" | "belief"): boolean =>
+      visible(type, id) ? addNode(id, type) : false;
+    const addEdge = (source: string, target: string, weight: number): void => {
+      if (source === target) return;
+      if (!nodes.has(source) || !nodes.has(target)) return;
+      if (edges.length >= PPR_MAX_EDGES) return;
+      const key = source < target ? `${source}|${target}` : `${target}|${source}`;
+      if (edgeKeys.has(key)) return;
+      edgeKeys.add(key);
+      edges.push({ source, target, weight });
+    };
+
+    const normalizedQuery = normalizeValueText(query);
+    const matchedEntities =
+      tokens.length === 0
+        ? []
+        : this.queryIn<{ id: string; name: string; normalized_name: string }>(
+            `SELECT id, name, normalized_name FROM entities
+              WHERE scope_id = ? AND normalized_name IN (__IDS__)`,
+            tokens,
+            [scopeId],
+          )
+            .filter(
+              (row) =>
+                row.normalized_name.length >= 2 && normalizedQuery.includes(row.normalized_name),
+            )
+            .slice(0, PPR_MAX_SEED_ENTITIES);
+
+    for (const seed of seedItems) addItem(seed.id, seed.type);
+    for (const entity of matchedEntities) addNode(entity.id, "entity");
+
+    type LinkRow = {
+      subject_type: string;
+      subject_id: string;
+      entity_id: string;
+    };
+    type RelationRow = {
+      from_entity_id: string;
+      to_entity_id: string;
+      weight: number | null;
+    };
+    const linkSelect =
+      "SELECT subject_type, subject_id, entity_id FROM entity_links WHERE scope_id = ?";
+
+    const applyLink = (row: LinkRow, budget: { rows: number }): void => {
+      if (nodes.size >= PPR_MAX_NODES || budget.rows >= PPR_MAX_LINK_ROWS) return;
+      budget.rows += 1;
+      const type: "evidence" | "belief" = row.subject_type === "evidence" ? "evidence" : "belief";
+      const subjectOk = addItem(row.subject_id, type);
+      const entityOk = addNode(row.entity_id, "entity");
+      if (subjectOk && entityOk) {
+        addEdge(row.subject_id, row.entity_id, 1);
+        entityDegree.set(row.entity_id, (entityDegree.get(row.entity_id) ?? 0) + 1);
+      }
+    };
+    const applyRelation = (row: RelationRow): void => {
+      if (!addNode(row.from_entity_id, "entity")) return;
+      if (!addNode(row.to_entity_id, "entity")) return;
+      addEdge(row.from_entity_id, row.to_entity_id, row.weight ?? 1);
+    };
+    const applyDerivation = (row: DerivationRow): void => {
+      if (!visible(row.parent_type, row.parent_id)) return;
+      if (!beliefsVisible.has(row.child_id)) return;
+      if (!addNode(row.child_id, "belief")) return;
+      if (!addNode(row.parent_id, row.parent_type)) return;
+      addEdge(row.child_id, row.parent_id, 1);
+    };
+
+    // 1 hop: links from the seed items and links about query-matched entities.
+    const linkBudget = { rows: 0 };
+    for (const row of this.queryIn<LinkRow>(
+      `${linkSelect} AND subject_id IN (__IDS__)`,
+      seedItems.map((seed) => seed.id),
+      [scopeId],
+    )) {
+      applyLink(row, linkBudget);
+    }
+    for (const row of this.queryIn<LinkRow>(
+      `${linkSelect} AND entity_id IN (__IDS__)`,
+      matchedEntities.map((entity) => entity.id),
+      [scopeId],
+    )) {
+      applyLink(row, linkBudget);
+    }
+
+    // 2 hop: entity relations among a bounded set of entities seen so far.
+    const seedEntityIds = [...nodes.values()]
+      .filter((node) => node.type === "entity")
+      .map((node) => node.id)
+      .slice(0, PPR_MAX_EXPAND_ENTITIES);
+    if (seedEntityIds.length > 0) {
+      const placeholders = seedEntityIds.map(() => "?").join(",");
+      const rows = this.writeGateway.all<RelationRow>(
+        `SELECT from_entity_id, to_entity_id, weight FROM relations
+          WHERE scope_id = ? AND (from_entity_id IN (${placeholders}) OR to_entity_id IN (${placeholders}))`,
+        [scopeId, ...seedEntityIds, ...seedEntityIds],
+      );
+      const relationSeen = new Set<string>();
+      for (const row of rows) {
+        const key = `${row.from_entity_id}|${row.to_entity_id}`;
+        if (relationSeen.has(key)) continue;
+        relationSeen.add(key);
+        applyRelation(row);
+      }
+      const expandedEntityIds = [...nodes.values()]
+        .filter((node) => node.type === "entity")
+        .map((node) => node.id)
+        .slice(0, PPR_MAX_EXPAND_ENTITIES);
+      const grew = expandedEntityIds.length > seedEntityIds.length;
+      if (grew && linkBudget.rows < PPR_MAX_LINK_ROWS && nodes.size < PPR_MAX_NODES) {
+        for (const row of this.queryIn<LinkRow>(
+          `${linkSelect} AND entity_id IN (__IDS__)`,
+          expandedEntityIds,
+          [scopeId],
+        )) {
+          applyLink(row, linkBudget);
+        }
+      }
+    }
+
+    // Derivation edges: only beliefs can be children, and only when a belief
+    // is already part of the ego-graph.
+    const beliefItemIds = [...nodes.values()]
+      .filter((node) => node.type === "belief")
+      .map((node) => node.id);
+    const itemIds = [...nodes.values()].filter((node) => node.type !== "entity").map((node) => node.id);
+    if (beliefItemIds.length > 0) {
+      for (const row of this.queryIn<DerivationRow>(
+        "SELECT child_id, parent_type, parent_id, edge_strength, scope_id, created_at FROM derivations WHERE scope_id = ? AND child_id IN (__IDS__)",
+        beliefItemIds,
+        [scopeId],
+      )) {
+        applyDerivation(row);
+      }
+      for (const row of this.queryIn<DerivationRow>(
+        "SELECT child_id, parent_type, parent_id, edge_strength, scope_id, created_at FROM derivations WHERE scope_id = ? AND parent_id IN (__IDS__)",
+        itemIds,
+        [scopeId],
+      )) {
+        applyDerivation(row);
+      }
+    }
+
+    const seeds = new Map<string, number>();
+    for (const entity of matchedEntities) {
+      if (!nodes.has(entity.id)) continue;
+      seeds.set(entity.id, specificitySeed(entityDegree.get(entity.id) ?? 0));
+    }
+    for (const [evidenceId, dense] of denseScores) {
+      if (!nodes.has(evidenceId) || !evidenceVisible.has(evidenceId)) continue;
+      seeds.set(evidenceId, (seeds.get(evidenceId) ?? 0) + 0.05 * dense);
+    }
+    return { nodes: [...nodes.values()], edges, seeds, entityDegree };
   }
 
   async recall(request: RecallRequest): Promise<RecallResponse> {
@@ -1811,128 +2283,96 @@ export class CortexEngine {
     }
 
     const denseScores = new Map<string, number>();
+    const vectorMinCosine = this.embedder.minCosine ?? VECTOR_MIN_COSINE;
     if (!request.embedderId || request.embedderId === this.embedder.id) {
       const queryVector = await this.embedOne(query);
-      const queryBinary = quantizeBinary(queryVector);
-      const rows = this.writeGateway.all<{
-        owner_id: string;
-        owner_type: "evidence" | "belief";
-        embedder_id: string;
-        dim: number;
-        binary: Uint8Array;
-        float: Uint8Array;
-      }>(
-        `SELECT owner_id, owner_type, embedder_id, dim, binary, float FROM vectors
-         WHERE scope_id = ? AND embedder_id = ? AND dim = ?`,
-        [scope.id, this.embedder.id, queryVector.length],
-      );
-      const shortlist: Array<{
-        id: string;
-        type: "evidence" | "belief";
-        distance: number;
-        vector: Float32Array;
-      }> = [];
-      for (const row of rows) {
-        const binary = bytesToUint32(row.binary);
-        const distance = hammingDistance(queryBinary, binary);
-        shortlist.push({
-          id: row.owner_id,
-          type: row.owner_type,
-          distance,
-          vector: bytesToFloat32(row.float),
-        });
-      }
-      shortlist.sort((a, b) => a.distance - b.distance || (a.id < b.id ? -1 : 1));
-      for (const hit of shortlist.slice(0, 64)) {
-        const visible = hit.type === "evidence" ? evidenceVisible.has(hit.id) : beliefsVisible.has(hit.id);
-        if (!visible) continue;
-        const cosine = cosineFloat32(queryVector, hit.vector);
-        if (cosine < VECTOR_MIN_COSINE) continue;
-        vectorHits.push({ id: hit.id, type: hit.type, score: cosine });
-        if (hit.type === "evidence") denseScores.set(hit.id, cosine);
-        legVector.bestScore = Math.max(legVector.bestScore, cosine);
+      const shortlistK = Math.max(64, k * 12);
+      const scanned = this.vectorIndex.search({
+        scopeId: scope.id,
+        embedderId: this.embedder.id,
+        dim: queryVector.length,
+        vector: queryVector,
+        topK: shortlistK,
+        shortlistK,
+        minCosine: vectorMinCosine,
+        exactVectors: (candidates) => this.loadExactVectors(candidates),
+      });
+      if (scanned.scanned > 0) {
+        for (const hit of scanned.hits) {
+          const visible =
+            hit.itemType === "evidence"
+              ? evidenceVisible.has(hit.itemId)
+              : beliefsVisible.has(hit.itemId);
+          if (!visible) continue;
+          vectorHits.push({ id: hit.itemId, type: hit.itemType, score: hit.score });
+          if (hit.itemType === "evidence") denseScores.set(hit.itemId, hit.score);
+          legVector.bestScore = Math.max(legVector.bestScore, hit.score);
+        }
+      } else {
+        // Fallback for vectors written outside the gateway (foreign replicas).
+        const rows = this.writeGateway.all<{
+          owner_id: string;
+          owner_type: "evidence" | "belief";
+          embedder_id: string;
+          dim: number;
+          binary: Uint8Array;
+          float: Uint8Array;
+        }>(
+          `SELECT owner_id, owner_type, embedder_id, dim, binary, float FROM vectors
+           WHERE scope_id = ? AND embedder_id = ? AND dim = ?`,
+          [scope.id, this.embedder.id, queryVector.length],
+        );
+        const queryBinary = quantizeBinary(queryVector);
+        const shortlist: Array<{
+          id: string;
+          type: "evidence" | "belief";
+          distance: number;
+          vector: Float32Array;
+        }> = [];
+        for (const row of rows) {
+          shortlist.push({
+            id: row.owner_id,
+            type: row.owner_type,
+            distance: hammingDistance(queryBinary, bytesToUint32(row.binary)),
+            vector: bytesToFloat32(row.float),
+          });
+        }
+        shortlist.sort((a, b) => a.distance - b.distance || (a.id < b.id ? -1 : 1));
+        for (const hit of shortlist.slice(0, shortlistK)) {
+          const visible =
+            hit.type === "evidence" ? evidenceVisible.has(hit.id) : beliefsVisible.has(hit.id);
+          if (!visible) continue;
+          const cosine = cosineFloat32(queryVector, hit.vector);
+          if (cosine < vectorMinCosine) continue;
+          vectorHits.push({ id: hit.id, type: hit.type, score: cosine });
+          if (hit.type === "evidence") denseScores.set(hit.id, cosine);
+          legVector.bestScore = Math.max(legVector.bestScore, cosine);
+        }
       }
       vectorHits.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
       legVector.candidates = vectorHits.length;
     }
 
-    const entities = this.writeGateway.all<{
-      id: string;
-      name: string;
-      normalized_name: string;
-    }>("SELECT id, name, normalized_name FROM entities WHERE scope_id = ?", [scope.id]);
-    if (entities.length > 0 && (tokens.length > 0 || denseScores.size > 0)) {
-      const links = this.writeGateway
-        .all<{
-          id: string;
-          scope_id: string;
-          subject_type: string;
-          subject_id: string;
-          entity_id: string;
-          relation: string;
-          created_at: number;
-        }>("SELECT * FROM entity_links WHERE scope_id = ?", [scope.id])
-        .map((row) => this.mapEntityLink(row));
-      const relations = this.writeGateway
-        .all<{
-          id: string;
-          scope_id: string;
-          from_entity_id: string;
-          to_entity_id: string;
-          predicate: string;
-          belief_id: string | null;
-          weight: number | null;
-          created_at: number;
-        }>("SELECT * FROM relations WHERE scope_id = ?", [scope.id])
-        .map((row) => this.mapRelation(row));
-      const derivations = this.writeGateway.all<DerivationRow>(
-        "SELECT * FROM derivations WHERE scope_id = ?",
-        [scope.id],
+    const seedItems: Array<{ id: string; type: "evidence" | "belief" }> = [];
+    const seedSeen = new Set<string>();
+    for (const hit of [...ftsEvidence, ...ftsBeliefs, ...vectorHits]) {
+      if (seedItems.length >= PPR_MAX_SEED_ITEMS) break;
+      if (seedSeen.has(hit.id)) continue;
+      seedSeen.add(hit.id);
+      seedItems.push({ id: hit.id, type: hit.type });
+    }
+    if (seedItems.length > 0 || tokens.length > 0) {
+      const ego = this.buildEgoGraph(
+        scope.id,
+        query,
+        tokens,
+        seedItems,
+        denseScores,
+        evidenceVisible,
+        beliefsVisible,
       );
-      const nodes: PprGraphNode[] = [];
-      for (const id of evidenceVisible.keys()) nodes.push({ id, type: "evidence" });
-      for (const id of beliefsVisible.keys()) nodes.push({ id, type: "belief" });
-      for (const entity of entities) nodes.push({ id: entity.id, type: "entity" });
-      const edges: PprGraphEdge[] = [];
-      for (const edge of derivations) {
-        const childVisible = beliefsVisible.has(edge.child_id);
-        const parentVisible =
-          edge.parent_type === "evidence"
-            ? evidenceVisible.has(edge.parent_id)
-            : beliefsVisible.has(edge.parent_id);
-        if (childVisible && parentVisible) {
-          edges.push({ source: edge.child_id, target: edge.parent_id, weight: 1 });
-        }
-      }
-      const entityDegree = new Map<string, number>();
-      for (const link of links) {
-        const subjectVisible =
-          link.subjectType === "evidence"
-            ? evidenceVisible.has(link.subjectId)
-            : beliefsVisible.has(link.subjectId);
-        if (!subjectVisible) continue;
-        edges.push({ source: link.subjectId, target: link.entityId, weight: 1 });
-        entityDegree.set(link.entityId, (entityDegree.get(link.entityId) ?? 0) + 1);
-      }
-      for (const relation of relations) {
-        edges.push({
-          source: relation.fromEntityId,
-          target: relation.toEntityId,
-          weight: relation.weight ?? 1,
-        });
-      }
-      const normalizedQuery = normalizeValueText(query);
-      const seeds = new Map<string, number>();
-      for (const entity of entities) {
-        if (entity.normalized_name.length < 2) continue;
-        if (!normalizedQuery.includes(entity.normalized_name)) continue;
-        seeds.set(entity.id, specificitySeed(entityDegree.get(entity.id) ?? 0));
-      }
-      for (const [evidenceId, dense] of denseScores) {
-        seeds.set(evidenceId, (seeds.get(evidenceId) ?? 0) + 0.05 * dense);
-      }
-      if (seeds.size > 0) {
-        const ppr = personalizedPageRank(nodes, edges, seeds, {
+      if (ego.seeds.size > 0 && ego.edges.length > 0) {
+        const ppr = personalizedPageRank(ego.nodes, ego.edges, ego.seeds, {
           damping: PPR_DAMPING,
           tolerance: PPR_TOLERANCE,
           maxIterations: PPR_MAX_ITERATIONS,
@@ -2000,8 +2440,49 @@ export class CortexEngine {
       })
       .sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
 
+    let reranked = false;
+    let rerankMs = 0;
+    let orderedCandidates = candidates;
+    if (request.rerank === true && this.reranker && candidates.length > 0) {
+      const rerankStart = performance.now();
+      try {
+        const windowSize = Math.min(RERANK_MAX_CANDIDATES, candidates.length);
+        const window = candidates.slice(0, windowSize);
+        const documents = window.map(
+          (candidate) => this.candidateContent(candidate, evidenceVisible, beliefsVisible) ?? "",
+        );
+        const scored = await this.reranker.rerank(query, documents);
+        if (scored.length > 0) {
+          // Fuse cross-encoder order with pre-rerank RRF+PPR order so direct
+          // relevance improves without discarding multi-hop graph bridges.
+          const rerankOrder = new Map<number, number>();
+          scored.forEach((entry, rank) => {
+            if (!rerankOrder.has(entry.index)) rerankOrder.set(entry.index, rank);
+          });
+          const rerankK = 20;
+          const reordered = window
+            .map((candidate, preRank) => {
+              const rrRank = rerankOrder.get(preRank);
+              const blended =
+                0.45 / (rerankK + (rrRank ?? window.length) + 1) +
+                0.55 / (rerankK + preRank + 1);
+              return { candidate, preRank, blended };
+            })
+            .sort((a, b) => b.blended - a.blended || a.preRank - b.preRank)
+            .map((entry) => entry.candidate);
+          orderedCandidates = [...reordered, ...candidates.slice(windowSize)];
+          reranked = true;
+        }
+      } catch {
+        // A reranker outage must never change recall correctness.
+        reranked = false;
+      } finally {
+        rerankMs = performance.now() - rerankStart;
+      }
+    }
+
     const minRelevance = request.minRelevance ?? RRF_MIN_RELEVANCE;
-    const relevant = candidates.filter((candidate) => candidate.score >= minRelevance);
+    const relevant = orderedCandidates.filter((candidate) => candidate.score >= minRelevance);
     const abstained = relevant.length === 0;
 
     const items: RecallItem[] = [];
@@ -2009,7 +2490,28 @@ export class CortexEngine {
     if (!abstained) {
       const evidenceCandidates = relevant.filter((candidate) => candidate.type === "evidence");
       const beliefCandidates = relevant.filter((candidate) => candidate.type === "belief");
-      for (const candidate of [...evidenceCandidates, ...beliefCandidates]) {
+      // Evidence-first, belief-augmented: keep verbatim evidence first (k-1 slots
+      // at k>=2), reserving 1 slot for the highest-signal belief (preferring an
+      // active contested belief among the top relevant beliefs so visible dissent
+      // is never buried by dense evidence volume).
+      let orderedBeliefs = beliefCandidates;
+      const contestedTopIdx = beliefCandidates
+        .slice(0, Math.max(5, k))
+        .findIndex((candidate) => beliefsVisible.get(candidate.id)?.standing === "contested");
+      if (contestedTopIdx > 0) {
+        const contested = beliefCandidates[contestedTopIdx]!;
+        orderedBeliefs = [
+          contested,
+          ...beliefCandidates.slice(0, contestedTopIdx),
+          ...beliefCandidates.slice(contestedTopIdx + 1),
+        ];
+      }
+      const beliefReserve =
+        k >= 2 && evidenceCandidates.length > 0 && orderedBeliefs.length > 0 ? 1 : 0;
+      const primaryEvidence = evidenceCandidates.slice(0, Math.max(0, k - beliefReserve));
+      const overflowEvidence = evidenceCandidates.slice(primaryEvidence.length);
+      const selectedCandidates = [...primaryEvidence, ...orderedBeliefs, ...overflowEvidence];
+      for (const candidate of selectedCandidates) {
         if (items.length >= k) break;
         let item: RecallItem | undefined;
         if (candidate.type === "evidence") {
@@ -2107,6 +2609,8 @@ export class CortexEngine {
         returned: abstained ? 0 : items.length,
         abstained,
         elapsedMs: this.nowFn() - startedAt,
+        reranked,
+        rerankMs,
       },
       instruction: false,
     };
@@ -2908,7 +3412,11 @@ export class CortexEngine {
       const now = this.nowFn();
       const encrypted = record.cryptoShred
         ? encryptPayload(
-            JSON.stringify({ content, metadata: record.metadata ?? {} }),
+            JSON.stringify({
+              content,
+              metadata: record.metadata ?? {},
+              ...(record.media ? { media: record.media } : {}),
+            }),
           )
         : undefined;
       const keyId = encrypted ? `aes256gcm:${sha256Hex(encrypted.keyHex).slice(0, 16)}` : undefined;
@@ -2920,7 +3428,7 @@ export class CortexEngine {
         ...(keyId ? { keyId } : {}),
         seq,
       };
-      this.writeGateway.insertEvidence(imported, content);
+      this.writeGateway.insertEvidence(imported, content, !record.cryptoShred);
       if (encrypted && keyId) {
         this.writeGateway.run(
           `INSERT INTO encryption_keys
@@ -2938,7 +3446,7 @@ export class CortexEngine {
           ],
         );
       }
-      await this.storeVector("evidence", record.id, scope.id, content);
+      await this.storeVector("evidence", record.id, scope.id, content, record.media);
       result.evidenceImported += 1;
       maxSeq = Math.max(maxSeq, seq);
     }

@@ -108,7 +108,18 @@ async function ask(cortex: CortexClientInterface, question: string) {
 | `listScopes()` / `createScope()` | in-process | `GET /v1/scopes`, `POST /v1/scopes` |
 | `listWatches()` / `createWatch()` | in-process | `GET /v1/watch`, `POST /v1/watch` |
 | `listWorkOrders()` / `createWorkOrder()` / `claimWorkOrder()` / `submitWorkOrder()` | in-process | `GET /v1/work`, `POST /v1/work` |
+| `listPendingApprovals()` / `approveBelief()` | in-process (`engine.approveBelief`) | `GET /v1/curator/pending`, `POST /v1/approve` |
 | `verifyAudit()` | in-process | `POST /v1/verify` |
+
+`record()` accepts an optional `media` payload (image, PDF render, audio) —
+`{ mimeType, dataBase64?, uri?, caption?, sha256? }` — stored encrypted with the
+evidence. `recall({ rerank: true })` opts into a cross-encoder rerank and reports
+`stats.reranked` / `stats.rerankMs`; it is off unless the server has a reranker.
+
+Approval is deliberately off the agent write path: `approveBelief()` needs the
+exact `payloadHash` and a curator credential — a human/curator **keypair** for
+the embedded client, or a **token** sent as `X-Curator-Token` (separate from the
+agent API key) for the remote client.
 
 Embedded clients additionally expose `createIntent()`, `listIntents()`,
 `createHandoff()`, `listHandoffs()`, `exportMarkdown()`, `exportSync()`, `importSync()`,

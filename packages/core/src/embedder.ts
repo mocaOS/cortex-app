@@ -5,13 +5,22 @@
  * embedders are never compared (stamped-embedder rule).
  */
 
+import type { EvidenceMedia } from "./types.ts";
+
 export interface Embedder {
   id: string;
   dim: number;
+  /** Minimum cosine similarity for a standalone dense vector hit (higher for neural embedders). */
+  minCosine?: number;
   embed(text: string): Promise<Float32Array>;
   embedBatch(texts: string[]): Promise<Float32Array[]>;
   /** Optional synchronous fast-path used by write-heavy callers. */
   embedSync?(text: string): Float32Array;
+  /**
+   * Optional multimodal embedding. Embedders that cannot see media should omit
+   * it; the engine then falls back to `text + caption`.
+   */
+  embedMultimodal?(input: { text?: string; media?: EvidenceMedia }): Promise<Float32Array>;
 }
 
 const WORD_WEIGHT = 1;
@@ -108,8 +117,15 @@ export interface HttpEmbedderOptions {
   apiKey?: string;
   id?: string;
   dim?: number;
+  /** Minimum cosine similarity floor for dense hits (default 0.50 for neural embedders). */
+  minCosine?: number;
   timeoutMs?: number;
   headers?: Record<string, string>;
+  /**
+   * Send OpenAI/vLLM multimodal embedding content parts when evidence carries
+   * media. Text-only inputs and falsey values use the plain text path.
+   */
+  multimodal?: boolean;
 }
 
 /**
@@ -120,11 +136,13 @@ export interface HttpEmbedderOptions {
 export class HttpOpenAIEmbedder implements Embedder {
   readonly id: string;
   dim: number;
+  readonly minCosine: number;
   private readonly endpoint: string;
   private readonly model: string;
   private readonly apiKey?: string;
   private readonly timeoutMs: number;
   private readonly extraHeaders: Record<string, string>;
+  private readonly multimodal: boolean;
 
   constructor(options: HttpEmbedderOptions) {
     if (!options.baseUrl) throw new Error("HttpOpenAIEmbedder: baseUrl required");
@@ -133,8 +151,10 @@ export class HttpOpenAIEmbedder implements Embedder {
     this.model = options.model;
     this.apiKey = options.apiKey;
     this.dim = options.dim ?? 0;
+    this.minCosine = options.minCosine ?? 0.5;
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.extraHeaders = options.headers ?? {};
+    this.multimodal = options.multimodal ?? false;
     this.id = options.id ?? `openai-compatible:${options.model}`;
   }
 
@@ -145,6 +165,33 @@ export class HttpOpenAIEmbedder implements Embedder {
   }
 
   async embedBatch(texts: string[]): Promise<Float32Array[]> {
+    return this.requestEmbeddings(texts, texts.length);
+  }
+
+  /**
+   * Multimodal embedding via OpenAI/vLLM content parts. Falls back to
+   * `text + caption` whenever the server is text-only or no media is present.
+   */
+  async embedMultimodal(input: { text?: string; media?: EvidenceMedia }): Promise<Float32Array> {
+    const text = input.text ?? "";
+    const media = input.media;
+    const fallbackText = media?.caption ? `${text}\n${media.caption}`.trim() : text;
+    if (!this.multimodal || !media || (!media.dataBase64 && !media.uri)) {
+      const [vector] = await this.embedBatch([fallbackText]);
+      if (!vector) throw new Error("HttpOpenAIEmbedder: empty response");
+      return vector;
+    }
+    const url = media.uri ?? `data:${media.mimeType};base64,${media.dataBase64 ?? ""}`;
+    const parts: Array<Record<string, unknown>> = [];
+    const visibleText = [text, media.caption].filter((part): part is string => Boolean(part)).join("\n");
+    if (visibleText.length > 0) parts.push({ type: "text", text: visibleText });
+    parts.push({ type: "image_url", image_url: { url } });
+    const [vector] = await this.requestEmbeddings([{ content: parts }], 1);
+    if (!vector) throw new Error("HttpOpenAIEmbedder: empty response");
+    return vector;
+  }
+
+  private async requestEmbeddings(input: unknown, expected: number): Promise<Float32Array[]> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -156,7 +203,7 @@ export class HttpOpenAIEmbedder implements Embedder {
       const response = await fetch(this.endpoint, {
         method: "POST",
         headers,
-        body: JSON.stringify({ model: this.model, input: texts }),
+        body: JSON.stringify({ model: this.model, input }),
         signal: controller.signal,
       });
       if (!response.ok) {
@@ -166,9 +213,9 @@ export class HttpOpenAIEmbedder implements Embedder {
         data?: Array<{ index?: number; embedding?: number[] }>;
       };
       const rows = payload.data ?? [];
-      if (rows.length !== texts.length) {
+      if (rows.length !== expected) {
         throw new Error(
-          `HttpOpenAIEmbedder: expected ${texts.length} embeddings, received ${rows.length}`,
+          `HttpOpenAIEmbedder: expected ${expected} embeddings, received ${rows.length}`,
         );
       }
       const sorted = [...rows].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));

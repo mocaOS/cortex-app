@@ -6,6 +6,8 @@
 
 import type { DatabaseHandle, SqlValue } from "./sqlite.ts";
 import { canonicalize, normalizeValueKey, sha256Hex, signPayload } from "./crypto.ts";
+import { bytesToUint32 } from "./embedder.ts";
+import type { InMemoryVectorIndex } from "./vector-index.ts";
 import {
   type AuditEntry,
   type AuditEntryType,
@@ -33,6 +35,11 @@ export const ZERO_HASH = "0".repeat(64);
 export interface GatewayOptions {
   db: DatabaseHandle;
   now?: () => number;
+  /**
+   * Optional in-memory bit-vector cache kept in sync by every vector write,
+   * eviction and clear performed through this gateway.
+   */
+  vectorIndex?: InMemoryVectorIndex;
 }
 
 export interface AuditInput {
@@ -107,6 +114,7 @@ CREATE TABLE IF NOT EXISTS evidence (
   signature TEXT NOT NULL,
   seq INTEGER NOT NULL,
   metadata_json TEXT,
+  media_json TEXT,
   UNIQUE(scope_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_evidence_scope_seq ON evidence(scope_id, seq);
@@ -330,11 +338,13 @@ CREATE TABLE IF NOT EXISTS replica_heads (
 export class WriteGateway {
   readonly db: DatabaseHandle;
   private readonly nowFn: () => number;
+  private readonly vectorIndex?: InMemoryVectorIndex;
   private schemaReady = false;
 
   constructor(options: GatewayOptions) {
     this.db = options.db;
     this.nowFn = options.now ?? (() => Date.now());
+    this.vectorIndex = options.vectorIndex;
   }
 
   now(): number {
@@ -344,7 +354,16 @@ export class WriteGateway {
   initSchema(): void {
     if (this.schemaReady) return;
     this.db.exec(SCHEMA);
+    // Additive, migration-safe columns for databases created before v2.
+    this.ensureColumn("evidence", "media_json", "TEXT");
     this.schemaReady = true;
+  }
+
+  /** Adds a nullable column when an older database file lacks it. */
+  private ensureColumn(table: string, column: string, type: string): void {
+    const rows = this.all<{ name: string }>(`PRAGMA table_info(${table})`);
+    if (rows.some((row) => row.name === column)) return;
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
   }
 
   transaction<T>(fn: () => T): T {
@@ -737,13 +756,13 @@ export class WriteGateway {
     return (row?.seq ?? 0) + 1;
   }
 
-  insertEvidence(record: EvidenceRecord, ftsContent: string): void {
+  insertEvidence(record: EvidenceRecord, ftsContent: string, persistMedia = true): void {
     this.run(
       `INSERT INTO evidence
        (id, scope_id, content_hash, content, source_uri, source_class, recorded_by, asserted_by,
         retrieved_at, valid_at, recorded_at, expired_at, status, integrity, embedder_id, dim,
-        crypto_shred, key_id, signature, seq, metadata_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        crypto_shred, key_id, signature, seq, metadata_json, media_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         record.id,
         record.scopeId,
@@ -766,6 +785,7 @@ export class WriteGateway {
         record.signature,
         record.seq,
         record.metadata ? JSON.stringify(record.metadata) : null,
+        persistMedia && record.media ? JSON.stringify(record.media) : null,
       ],
     );
     this.run("INSERT INTO evidence_fts (id, scope_id, content) VALUES (?, ?, ?)", [
@@ -784,7 +804,7 @@ export class WriteGateway {
 
   wipeEvidencePayload(evidenceId: string): void {
     this.run(
-      "UPDATE evidence SET content = NULL, expired_at = COALESCE(expired_at, ?) WHERE id = ?",
+      "UPDATE evidence SET content = NULL, media_json = NULL, expired_at = COALESCE(expired_at, ?) WHERE id = ?",
       [this.now(), evidenceId],
     );
     this.run("DELETE FROM encryption_keys WHERE evidence_id = ?", [evidenceId]);
@@ -890,10 +910,20 @@ export class WriteGateway {
         input.float,
       ],
     );
+    this.vectorIndex?.upsert({
+      ownerId: input.ownerId,
+      ownerType: input.ownerType,
+      scopeId: input.scopeId,
+      embedderId: input.embedderId,
+      dim: input.dim,
+      binary: bytesToUint32(input.binary),
+      int8: input.int8,
+    });
   }
 
   deleteVector(ownerId: string): void {
     this.run("DELETE FROM vectors WHERE owner_id = ?", [ownerId]);
+    this.vectorIndex?.remove(ownerId);
   }
 
   clearIndexes(scopeId?: string): void {
@@ -901,10 +931,12 @@ export class WriteGateway {
       this.run("DELETE FROM evidence_fts WHERE scope_id = ?", [scopeId]);
       this.run("DELETE FROM belief_fts WHERE scope_id = ?", [scopeId]);
       this.run("DELETE FROM vectors WHERE scope_id = ?", [scopeId]);
+      this.vectorIndex?.clear(scopeId);
     } else {
       this.run("DELETE FROM evidence_fts");
       this.run("DELETE FROM belief_fts");
       this.run("DELETE FROM vectors");
+      this.vectorIndex?.clear();
     }
   }
 

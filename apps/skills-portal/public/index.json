@@ -109,8 +109,8 @@
       "files": [
         {
           "path": "/graph/SKILL.md",
-          "sha256": "8a8a9058dbb9c1acaf5a037abdd5cafc8d77d7b3e4fd0d9f0b325c774ba88bfc",
-          "bytes": 8203
+          "sha256": "cdd13c03407ffdd1b8042b8add34f38f249a7ddef4e21e6e3fe3b3690a230123",
+          "bytes": 12788
         }
       ]
     },
@@ -143,8 +143,8 @@
       "files": [
         {
           "path": "/mcp/SKILL.md",
-          "sha256": "611dcfeed14b6c15e8bc89bdee34adf6fcae54c89778cf6b3c39416585215004",
-          "bytes": 8345
+          "sha256": "dbc4d2ff37790404ad905e936ec4c7c77286c650d76d5084c92fe58284ffdbc2",
+          "bytes": 10687
         }
       ]
     },
@@ -245,15 +245,15 @@
       "files": [
         {
           "path": "/search/SKILL.md",
-          "sha256": "0ad5462c55e4765b40ff4f0e964d4fdb2c3676a10fbef31b5a1ddd21d6de286a",
-          "bytes": 8310
+          "sha256": "f38a16538b3023e9111be049ddeec016f05e07fdf7b2e57675da53ff5a454ecc",
+          "bytes": 11977
         }
       ]
     },
     {
       "slug": "setup",
       "name": "setup",
-      "description": "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, multilingual CPU embeddings, zero API key, plus optional hub mode and backup/restore.",
+      "description": "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier 0 engine, an optional env-driven Tier 1–4 model ladder (ONNX, builder worker, /v1/decisions, multimodal VL + /v1/rerank), the /ui inspector, curator approval, delta feeders, plus optional hub mode and backup/restore.",
       "version": "2.0.0",
       "category": "core",
       "status": "active",
@@ -262,8 +262,8 @@
       "files": [
         {
           "path": "/setup/SKILL.md",
-          "sha256": "613f5c998e89d0a71ed35c2237f5da162b25edf22fd5255d7b5d0cf469e7d9af",
-          "bytes": 7668
+          "sha256": "9bfe94d7e6de9ad079942acb8c95979b8e4a3c7f2ca0b27d631ff84cf67f95ec",
+          "bytes": 12066
         }
       ]
     },
@@ -279,8 +279,8 @@
       "files": [
         {
           "path": "/vibecode/SKILL.md",
-          "sha256": "41e89c87524d3a8653d63cbe7d7b7c4d40000bc4c471d8a220c590b2dfb206dd",
-          "bytes": 7710
+          "sha256": "d288b859fc258264030f9fa3054837c0840313fb78f5593889863c97f6b24760",
+          "bytes": 9075
         }
       ]
     },
@@ -353,6 +353,6 @@
     "active": 16,
     "archived": 4,
     "files": 21,
-    "bytes": 160950
+    "bytes": 177307
   }
 }

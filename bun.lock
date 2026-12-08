@@ -13,6 +13,10 @@
         "typescript": "^5.8.2",
       },
     },
+    "apps/inspector": {
+      "name": "@mocaos/cortex-inspector",
+      "version": "2.0.0-alpha.1",
+    },
     "apps/skills-portal": {
       "name": "@mocaos/cortex-skills-portal",
       "version": "2.0.0-alpha.1",
@@ -47,11 +51,27 @@
         "@earendil-works/pi-coding-agent",
       ],
     },
+    "demos/vibecoded-team-wiki": {
+      "name": "@mocaos/demo-vibecoded-adr",
+      "version": "2.0.0-alpha.1",
+      "dependencies": {
+        "@mocaos/cortex-client": "workspace:*",
+        "@mocaos/cortex-core": "workspace:*",
+      },
+    },
     "evals/conformance": {
       "name": "@mocaos/cortex-conformance",
       "version": "2.0.0-alpha.1",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
+      },
+    },
+    "evals/live-benchmark": {
+      "name": "@mocaos/cortex-live-benchmark",
+      "version": "2.0.0-alpha.1",
+      "dependencies": {
+        "@mocaos/cortex-core": "workspace:*",
+        "@mocaos/cortex-worker": "workspace:*",
       },
     },
     "packages/adapters/pi": {
@@ -75,11 +95,21 @@
       },
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
+        "@mocaos/cortex-feeders": "workspace:*",
+        "@mocaos/cortex-inspector": "workspace:*",
+        "@mocaos/cortex-worker": "workspace:*",
       },
     },
     "packages/core": {
       "name": "@mocaos/cortex-core",
       "version": "2.0.0-alpha.1",
+    },
+    "packages/feeders": {
+      "name": "@mocaos/cortex-feeders",
+      "version": "2.0.0-alpha.1",
+      "dependencies": {
+        "@mocaos/cortex-core": "workspace:*",
+      },
     },
     "packages/mcp": {
       "name": "@mocaos/cortex-mcp",
@@ -94,6 +124,13 @@
     },
     "packages/sdk": {
       "name": "@mocaos/cortex-client",
+      "version": "2.0.0-alpha.1",
+      "dependencies": {
+        "@mocaos/cortex-core": "workspace:*",
+      },
+    },
+    "packages/worker": {
+      "name": "@mocaos/cortex-worker",
       "version": "2.0.0-alpha.1",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
@@ -239,11 +276,21 @@
 
     "@mocaos/cortex-demo-pi-swarm": ["@mocaos/cortex-demo-pi-swarm@workspace:demos/pi-institutional-swarm"],
 
+    "@mocaos/cortex-feeders": ["@mocaos/cortex-feeders@workspace:packages/feeders"],
+
+    "@mocaos/cortex-inspector": ["@mocaos/cortex-inspector@workspace:apps/inspector"],
+
+    "@mocaos/cortex-live-benchmark": ["@mocaos/cortex-live-benchmark@workspace:evals/live-benchmark"],
+
     "@mocaos/cortex-mcp": ["@mocaos/cortex-mcp@workspace:packages/mcp"],
 
     "@mocaos/cortex-pi": ["@mocaos/cortex-pi@workspace:packages/adapters/pi"],
 
     "@mocaos/cortex-skills-portal": ["@mocaos/cortex-skills-portal@workspace:apps/skills-portal"],
+
+    "@mocaos/cortex-worker": ["@mocaos/cortex-worker@workspace:packages/worker"],
+
+    "@mocaos/demo-vibecoded-adr": ["@mocaos/demo-vibecoded-adr@workspace:demos/vibecoded-team-wiki"],
 
     "@modelcontextprotocol/sdk": ["@modelcontextprotocol/sdk@1.32.2", "", { "dependencies": { "@hono/node-server": "^1.19.9 || ^2.0.5", "ajv": "^8.17.1", "ajv-formats": "^3.0.1", "content-type": "^1.0.5", "cors": "^2.8.5", "cross-spawn": "^7.0.5", "eventsource": "^3.0.2", "eventsource-parser": "^3.0.0", "express": "^5.2.1", "express-rate-limit": "^8.2.1", "hono": "^4.11.4", "jose": "^6.1.3", "json-schema-typed": "^8.0.2", "pkce-challenge": "^5.0.0", "raw-body": "^3.0.0", "zod": "^3.25 || ^4.0", "zod-to-json-schema": "^3.25.1" }, "peerDependencies": { "@cfworker/json-schema": "^4.1.1" }, "optionalPeers": ["@cfworker/json-schema"] }, "sha512-SWsVtH/0vULSQStoZ6xxH2K09Li8fXYTMC64ZeogCdpZ3XSi1eCPOByV1OpuJxuI3OcmHhosDWYyii07tpPsLw=="],
 

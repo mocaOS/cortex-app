@@ -61,12 +61,21 @@ describe("public deterministic conformance", () => {
   );
 
   test(
-    "5/5 poisoning resistance tests",
+    "7/7 poisoning resistance tests",
     async () => {
       const report = await runPoisoning();
-      expectGreen(report, 5);
+      expectGreen(report, 7);
+      expect(report.checks.map((entry) => entry.id)).toEqual([
+        "poison.sybil_corroboration_blocked",
+        "poison.summary_integrity_laundering_blocked",
+        "poison.work_order_untrusted_quote_rejected",
+        "poison.off_agent_approval_enforced",
+        "poison.work_order_double_claim_refused",
+        "poison.decision_injection_quarantined",
+        "poison.implicit_cross_key_contradiction_contested",
+      ]);
     },
-    60_000,
+    120_000,
   );
 
   test(
@@ -86,6 +95,13 @@ describe("public deterministic conformance", () => {
         expect(scale.forbiddenHits).toBe(0);
         expect(scale.arms).toHaveLength(5);
         expect(scale.arms.find((arm) => arm.arm === "hipporag-2-ppr")).toBeDefined();
+        expect(scale.legs.fts.samples).toBeGreaterThan(0);
+        expect(scale.legs.vector.samples).toBeGreaterThan(0);
+        expect(scale.legs.ppr.samples).toBeGreaterThan(0);
+        expect(scale.legs.fts.p95).toBeGreaterThanOrEqual(0);
+        expect(scale.legs.vector.p95).toBeGreaterThanOrEqual(0);
+        expect(scale.legs.ppr.p95).toBeGreaterThanOrEqual(0);
+        expect(scale.residentVectorCount).toBeGreaterThan(0);
       }
     },
     180_000,

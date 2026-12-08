@@ -9,6 +9,7 @@ Memory an organization can check: every belief traces to signed evidence, every 
 ![TypeScript](https://img.shields.io/badge/TypeScript-Bun%20%2F%20Node%2022%2B-3178C6)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 ![Storage](https://img.shields.io/badge/Storage-embedded%20SQLite%20%2B%20FTS5-003B57)
+![Conformance](https://img.shields.io/badge/conformance-38%2F38-brightgreen)
 ![License](https://img.shields.io/badge/License-Apache--2.0-D22128)
 
 [Specification](docs/v2/00-INDEX.md) · [Quickstart](#60-second-quickstart) · [Monorepo map](#monorepo-map) · [How it compares](#how-cortex-v2-compares-honestly) · [Skills](https://cortexskills.org)
@@ -48,6 +49,27 @@ Cortex v2 drops the platform and keeps the accountability. The engine is a singl
 
 The through-line: v1 asked you to run our product. v2 asks you to own your memory.
 
+## The full showcase surface
+
+Everything below is in this tree and runnable today — no paid tier, no hosted service, no
+API key required for the default path.
+
+| Surface | What it does | Where |
+|---|---|---|
+| **Embedded engine** | One SQLite file (WAL + FTS5), five recall arms, signed evidence, six standings, tombstones, audit chain | `packages/core` |
+| **In-memory bit-vector + PPR** | Sign-bit vectors scanned by XOR+popcount, then exact rescore; bounded 2-hop PPR ego-graph (≤ 180 nodes / ≤ 480 edges) — **recall p95 well under 30 ms at 10k rows** on laptop-class CPUs | `packages/core/src/{vector-index,engine}.ts` |
+| **`/ui` Graph Explorer & Curator Workbench** | Zero-build, self-contained HTML: graph/lineage view, live counters, pending + contested approval queue, offline Ed25519 audit badge; mounted at `GET /ui` before agent auth | `apps/inspector` |
+| **4-role model ladder** | Tier 0 zero-key local → Tier 1 local ONNX → Tier 2 `cortex worker` → Tier 3 `/v1/decisions` guardrail → Tier 4 VL embeddings + optional `/v1/rerank`; every role env-driven and stamped per record | `docs/v2/09-MODELS-AND-MULTIMODAL.md` |
+| **Git + folder delta feeders** | Structural chunking, content-hash dedupe, rename/delete detection, signed evidence per change; `--work-orders` queues compilation instead of writing beliefs | `packages/feeders`, `cortex ingest-git`, `cortex watch-dir` |
+| **Vibecoded ADR tracker** | A working team decision log in ~250 lines of application code, built purely on `@mocaos/cortex-client` — no database, auth layer or search engine of its own | `demos/vibecoded-team-wiki` |
+| **Pi SDK reference demo** | Two agents, two harnesses, one contested fact, one correction — reported and scored, not screenshotted | `demos/pi-institutional-swarm` |
+| **Hermes fail-closed v2 checkpoint** | Native `MemoryProvider` that archives before compression and raises `BLOCKED_MISSING_PREREQUISITE` instead of losing memory | `packages/adapters/hermes` |
+| **Conformance suite** | 13-step deletion + 20 acceptance tests + poison, rebuild and convergence, each with a positive control — **deterministic 38/38**, zero API key | `evals/conformance` |
+
+The point of the list is not feature count. It is that the accountability claims, the
+retrieval path, the model stack, the UI, the ingest path and the demos all run offline in
+one `bun install`, and the conformance suite is the same one anyone can re-run.
+
 ## 60-second quickstart
 
 Requirements: [Bun](https://bun.sh) 1.4+ (Node 22+ also works for the engine), Python 3.11+ only for the Python test suites.
@@ -60,7 +82,7 @@ git checkout v2
 bun install            # ~15 s, no native build addons
 bun run demo           # Pi SDK swarm: evidence in, accountable beliefs out
 bun run test:ts        # core + mcp + sdk + cli + pi adapter + conformance
-bun run test:conformance
+bun run test:conformance   # deterministic 38/38, no API key
 ```
 
 `bun run demo` runs `demos/pi-institutional-swarm` end to end: agents record signed evidence, assert beliefs, a scripted human curator accepts what policy requires, a correction cascades through summaries, and the run prints the audit chain verification. No API keys, no network, no model download — the built-in deterministic multilingual embedder is enough.
@@ -69,8 +91,26 @@ Then start the local server and point a harness at it:
 
 ```bash
 npx @mocaos/cortex init      # creates ./.cortex/cortex.db and a principal keypair
-npx @mocaos/cortex serve     # MCP + HTTP on http://127.0.0.1:8787
+npx @mocaos/cortex serve     # MCP + HTTP + /ui on http://127.0.0.1:8787
 ```
+
+Open `http://127.0.0.1:8787/ui` for the Graph Explorer and Curator Workbench. It needs no
+build step and no separate frontend process: the server returns one self-contained HTML
+document with a strict CSP, and the curator queue talks to separate endpoints protected by
+`X-Curator-Token` — never the agent `X-API-Key`.
+
+The same binary drains compilation work, ingests repositories and watches folders:
+
+```bash
+cortex worker --scope team_platform --concurrency 2          # Tier 2, CORTEX_BUILDER_*
+cortex ingest-git ../my-repo --scope team_platform --work-orders
+cortex watch-dir ./notes --scope team_docs --once
+cortex approve blf_01H --curator-id human:curator            # off-agent promotion
+```
+
+`cortex worker` needs `CORTEX_BUILDER_*` and stops with an actionable message when unset;
+`ingest-git` and `watch-dir` need no key at all. With no model endpoint configured, the
+engine stays at Tier 0 and opens zero sockets.
 
 ### Connect a harness
 
@@ -142,33 +182,44 @@ Every harness, SDK and HTTP client gets exactly the same surface. No tool explos
 
 | Tool | Does | Returns |
 |---|---|---|
-| `cortex_recall` | Evidence-first hybrid recall in one scope | Verbatim evidence first, labelled beliefs second, `instruction: false` envelope, or `"nothing_known"` |
-| `cortex_record` | Immutable signed evidence | SHA-256 + Ed25519 signature, optional crypto-shred key |
-| `cortex_assert` | Belief with citations, entities, relations | Verified belief, standing computed against scope policy |
+| `cortex_recall` | Evidence-first hybrid recall in one scope; optional `rerank` | Verbatim evidence first, labelled beliefs second, `instruction: false` envelope, `reranked`/`rerankMs`, or `"nothing_known"` |
+| `cortex_record` | Immutable signed evidence; optional multimodal `media` | SHA-256 + Ed25519 signature, optional crypto-shred key, media hash, `decisionScreening` when a Tier 3 gate is on |
+| `cortex_assert` | Belief with citations, entities, relations | Verified belief, standing computed against scope policy, `decisionScreening` on demotion |
 | `cortex_forget` | Deletion by evidence, belief or value | Cascade report, tombstone, audit hash |
 | `cortex_graph` | Entities, multi-hop neighbors, `why(beliefId)` | Derivation tree back to signed evidence |
 | `cortex_work` | Work orders (atomic lease), intents, handoffs | Leased state, operation JSON, cited beliefs |
 | `cortex_watch` | Local change deltas at recall time | What changed, why, since when |
 | `cortex_scopes` | Scopes and policies | Membership, thresholds, approval mode |
 
+`approveBelief` is deliberately **not** one of the eight. Promotion of an `org` belief to
+`accepted` is off-agent: `cortex approve`, `POST /v1/approve` with a curator token, or the
+`/ui` queue. That is a governance invariant, not a missing endpoint.
+
 ## Monorepo map
 
 ```
 cortex-app/
 ├── packages/
-│   ├── core/                  # @mocaos/cortex-core — engine, WriteGateway, SQLite, PPR, TMS, sync
+│   ├── core/                  # @mocaos/cortex-core — engine, WriteGateway, SQLite, bit-vector index, PPR, TMS, sync
 │   ├── mcp/                   # @mocaos/cortex-mcp — the 8 tools, stdio + stateless HTTP
-│   ├── sdk/                   # @mocaos/cortex-client — typed client over HTTP
-│   ├── cli/                   # @mocaos/cortex-cli — init, serve, import-v1, verify-audit
+│   ├── sdk/                   # @mocaos/cortex-client — typed client over HTTP or embedded
+│   ├── cli/                   # @mocaos/cortex-cli — init, serve (+/ui), approve, worker, ingest-git, watch-dir
+│   ├── worker/                # @mocaos/cortex-worker — headless agent-as-compiler over any OpenAI-compatible endpoint
+│   ├── feeders/               # @mocaos/cortex-feeders — Git + folder delta ingest with dedupe and retractions
 │   └── adapters/
 │       ├── pi/                # @mocaos/cortex-pi — Pi SDK extension
-│       └── hermes/            # Hermes MemoryProvider plugin (stdlib Python)
-├── apps/skills-portal/        # Skills content + portal, served at cortexskills.org
-├── demos/pi-institutional-swarm/  # Measurable reference demo (Pi SDK)
+│       └── hermes/            # Hermes MemoryProvider plugin (stdlib Python, fail-closed checkpoint)
+├── apps/
+│   ├── inspector/             # @mocaos/cortex-inspector — Graph Explorer + Curator Workbench at GET /ui
+│   └── skills-portal/         # Skills content + portal, served at cortexskills.org
+├── demos/
+│   ├── pi-institutional-swarm/    # Measurable reference demo (Pi SDK)
+│   └── vibecoded-team-wiki/       # ~250-line ADR tracker built only on @mocaos/cortex-client
 ├── evals/
 │   ├── lib/                   # Zero-dependency statistics: kappa, judge calibration, retrieval
 │   ├── cli.py                 # 12 evals subcommands, --json, honest exit codes
-│   ├── conformance/           # The public conformance suite
+│   ├── conformance/           # The public 38/38 conformance suite
+│   ├── live-benchmark/        # 60-query bilingual EN+DE 3-arm institutional benchmark
 │   └── tests/
 ├── ops/execution/             # Bounded multi-agent execution graphs (cortex/*@1 schemas)
 ├── skills/archive/            # v1-only skills, kept visible and marked archived
@@ -186,6 +237,8 @@ cortex-app/
 - **Deletion is provable.** Value-keyed tombstones are normalized against Unicode confusables, so re-ingesting the same claim under a look-alike spelling still fails. Crypto-shredding destroys the per-record AES-256-GCM key: the signed hash and audit chain remain, the plaintext does not.
 - **The audit chain verifies offline.** `verifyAuditChain()` checks every signature and the SHA-256 chain without a server, a network, or us.
 - **Recall is fenced.** Every returned item carries `instruction: false` and is wrapped as data, so a poisoned memory can be read without being obeyed. Empty scope returns `"nothing_known"`, not a confident hallucination.
+- **A model may only demote.** Optional embedding, rerank, decision and builder roles propose candidates, order and flags; only the `WriteGateway` promotes. A decision model can quarantine a write or mark a cross-`claimKey` pair `contested`, and it can never accept, retract or supersede. With no endpoint configured, it runs zero models and opens zero sockets.
+- **The review surface is human, not agent.** `/ui` is the Graph Explorer and Curator Workbench; promotion to `accepted` in an `org` scope goes through a curator token bound to the belief's payload hash. Agent keys are rejected there by construction.
 
 ## How Cortex v2 compares honestly
 
@@ -203,6 +256,7 @@ We are not claiming better recall scores. Vendor benchmarks are vendor-run; we c
 
 - **13-step deletion test** — evidence, belief, summary, vector, entity link, relation, FTS row, replica copy, audit entry, tombstone, rebuild, restart, reimport.
 - **20 acceptance tests** — each with a mandatory positive-control pair, so a policy that rejects everything cannot pass by accident.
+- **Deterministic 38/38** — the public suite runs the deletion, acceptance and poison matrices plus rebuild and convergence checks, with no API key and no network.
 - **Poison containment** — summary laundering, tool echo, corroboration laundering, and re-extraction resurrection all attempt to reach `accepted`; none do.
 - **Rebuild equality** — `rebuildFromEvidence()` reproduces the index exactly, and tombstoned content never resurrects.
 - **Offline audit verification** — every signature and hash-chain link checks without the server running.
@@ -220,6 +274,19 @@ npx skills add https://cortexskills.org/vibecode -a claude-code
 
 `/vibecode/SKILL.md` teaches an agent to read `/mcp/SKILL.md`, wire the SDK or HTTP client into a fresh Next.js/Vite app, keep recall evidence-first in the UI, and use Cortex design tokens so a dashboard, graph inspector or approval queue looks native in minutes. The same skills serve Pi, Hermes, OpenClaw, OpenCode and Claude Code, and the manifest at `https://cortexskills.org/index.json` is deterministic and SHA-256 hashed, so update detection is an exact byte comparison.
 
+### The vibecoded reference app: an ADR tracker in ~250 lines
+
+`demos/vibecoded-team-wiki` is a runnable engineering decision log with **no database, no auth layer and no search engine of its own**. Every write, recall, standing change, cascade and audit check goes through `@mocaos/cortex-client`:
+
+```bash
+bun run demos/vibecoded-team-wiki/src/run.ts
+bun test demos/vibecoded-team-wiki/test
+```
+
+It exercises the whole governance model in application code: an ADR is proposed with signed evidence and a verbatim quote; two agents sharing one owner id stay `proposed`; an independent human promotes it to `accepted`; a supersede keeps the old version queryable with `asOf`; a retraction cascades into the derived executive summary; an unknown topic returns `nothing_known`; and the Markdown brief carries an offline Ed25519 audit badge. Swap `createLocalCortex()` for `new CortexHttpClient()` and the same domain API runs against a team hub. The README ships the exact five-minute prompt to hand your coding agent.
+
+If you want the review surface too, `apps/inspector` is the same bet applied to the UI: one self-contained document, mounted at `/ui`, with a graph view and a curator queue — no build step, no frontend process, no app host.
+
 ### Pi SDK: the measurable reference harness
 
 `demos/pi-institutional-swarm` is not a screenshot. It creates a Pi agent session with `@mocaos/cortex-pi`, runs a small swarm through evidence ingest, parallel entity/relation/conflict lenses, a deterministic join, a verifier, and a governed write, then reports what the run actually did. `evals/lib/stats.py` scores it with paired comparisons and Rogan-Gladen judge calibration, so "the swarm got better" is a confidence interval, not a vibe.
@@ -234,14 +301,19 @@ Hermes compresses long sessions, and every naive memory plugin loses data exactl
 bun run typecheck
 bun run test:ts
 bun run test:py
-bun run bench            # conformance latency and footprint numbers on your machine
+bun run test:conformance   # deterministic 38/38, no API key, no network
+bun run bench              # conformance latency and footprint numbers on your machine
 ```
 
-The engine targets sub-5 ms signed evidence writes, sub-50 ms p95 recall at 100k–1M rows, and write-to-readable lag under 10 ms on laptop-class CPUs. `bun run bench` prints the real numbers for your hardware, including when they miss.
+The engine targets sub-5 ms signed evidence writes, well under 30 ms p95 recall at 10k rows
+and sub-50 ms p95 at 100k–1M rows, and write-to-readable lag under 10 ms on laptop-class
+CPUs. `bun run bench` prints the real numbers for your hardware, including when they miss.
+The conformance report is written to `evals/conformance/results/conformance-report.md`
+(git-committed), so a diff in that file is a change in what the suite claims.
 
 ## Status
 
-`2.0.0-alpha.1`. The core engine, MCP surface, Pi adapter, Hermes plugin, conformance suite, skills portal and specifications are in this tree. Hub mode, replica sync across machines, and the optional native core are staged behind the roadmap in [docs/v2/08-ROADMAP-AND-BENCHMARKS.md](docs/v2/08-ROADMAP-AND-BENCHMARKS.md). Pin a commit; APIs may move between alphas.
+`2.0.0-alpha.1`. The core engine, the optional model ladder (ONNX, worker, `/v1/decisions`, rerank, multimodal VL), the MCP surface, the `/ui` inspector and curator workbench, the Git/folder feeders, the vibecoded ADR demo, the Pi and Hermes adapters, the 38/38 conformance suite, the skills portal and the specifications are all in this tree. `evals/live-benchmark` adds the reproducible bilingual EN+DE three-arm comparison. Hub mode, replica sync across machines, and the optional native core are staged behind the roadmap in [docs/v2/08-ROADMAP-AND-BENCHMARKS.md](docs/v2/08-ROADMAP-AND-BENCHMARKS.md). Pin a commit; APIs may move between alphas.
 
 ## License and attribution
 

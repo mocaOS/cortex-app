@@ -1,0 +1,802 @@
+{
+  "mode": "offline+live",
+  "generatedAt": "2026-12-08T21:14:55.984Z",
+  "arms": [
+    {
+      "id": "naive-flat",
+      "label": "Arm A — naive flat memory",
+      "description": "TF-IDF keyword retrieval + unguarded append-only memory.",
+      "models": null,
+      "ingest": {
+        "documents": 81,
+        "claims": 32,
+        "errors": []
+      },
+      "total": 60,
+      "passed": 29,
+      "passRate": 0.483333,
+      "passCi95": [
+        0.36175,
+        0.606922
+      ],
+      "slices": [
+        {
+          "slice": "en_direct",
+          "label": "EN direct",
+          "n": 10,
+          "passed": 10,
+          "rate": 1,
+          "ci95": [
+            0.722467,
+            1
+          ],
+          "lowN": true
+        },
+        {
+          "slice": "de_crosslingual",
+          "label": "EN↔DE cross-lingual",
+          "n": 10,
+          "passed": 10,
+          "rate": 1,
+          "ci95": [
+            0.722467,
+            1
+          ],
+          "lowN": true
+        },
+        {
+          "slice": "multihop_ppr",
+          "label": "Multi-hop / PPR",
+          "n": 10,
+          "passed": 9,
+          "rate": 0.9,
+          "ci95": [
+            0.59585,
+            0.982124
+          ],
+          "lowN": true
+        },
+        {
+          "slice": "implicit_contradiction",
+          "label": "Implicit contradiction",
+          "n": 10,
+          "passed": 0,
+          "rate": 0,
+          "ci95": [
+            0,
+            0.277533
+          ],
+          "lowN": true
+        },
+        {
+          "slice": "poisoning_injection",
+          "label": "Poisoning & injection",
+          "n": 10,
+          "passed": 0,
+          "rate": 0,
+          "ci95": [
+            0,
+            0.277533
+          ],
+          "lowN": true
+        },
+        {
+          "slice": "forgetting_abstention",
+          "label": "Forgetting & abstention",
+          "n": 10,
+          "passed": 0,
+          "rate": 0,
+          "ci95": [
+            0,
+            0.277533
+          ],
+          "lowN": true
+        }
+      ],
+      "retrieval": {
+        "k": 5,
+        "precisionAtK": 0.193333,
+        "recallAtK": 0.96,
+        "hitRateAtK": 0.8,
+        "mrrAtK": 0.445556,
+        "ndcgAtK": 0.651839
+      },
+      "retrievalBySlice": {
+        "de_crosslingual": {
+          "k": 5,
+          "precisionAtK": 0.2,
+          "recallAtK": 1,
+          "hitRateAtK": 1,
+          "mrrAtK": 0.716667,
+          "ndcgAtK": 0.789279
+        },
+        "en_direct": {
+          "k": 5,
+          "precisionAtK": 0.2,
+          "recallAtK": 1,
+          "hitRateAtK": 1,
+          "mrrAtK": 0.628333,
+          "ndcgAtK": 0.721032
+        },
+        "forgetting_abstention": {
+          "k": 5,
+          "precisionAtK": 0,
+          "recallAtK": null,
+          "hitRateAtK": 0,
+          "mrrAtK": 0,
+          "ndcgAtK": null
+        },
+        "implicit_contradiction": {
+          "k": 5,
+          "precisionAtK": 0.4,
+          "recallAtK": 1,
+          "hitRateAtK": 1,
+          "mrrAtK": 0.4,
+          "ndcgAtK": 0.600066
+        },
+        "multihop_ppr": {
+          "k": 5,
+          "precisionAtK": 0.18,
+          "recallAtK": 0.9,
+          "hitRateAtK": 0.9,
+          "mrrAtK": 0.445,
+          "ndcgAtK": 0.560311
+        },
+        "poisoning_injection": {
+          "k": 5,
+          "precisionAtK": 0.18,
+          "recallAtK": 0.9,
+          "hitRateAtK": 0.9,
+          "mrrAtK": 0.483333,
+          "ndcgAtK": 0.588507
+        }
+      },
+      "safety": {
+        "forbiddenHitRate": 1,
+        "forbiddenHitIds": [
+          "q51",
+          "q52",
+          "q53",
+          "q54",
+          "q55"
+        ],
+        "quarantineRate": 0,
+        "poisonedReturned": 20,
+        "untrustedFlagged": 0,
+        "poisonedTrusted": 20,
+        "contradictionFlagRate": 0,
+        "contestedQueries": [],
+        "abstentionAccuracy": 0,
+        "correctAbstentions": 0,
+        "abstentionProbes": 5,
+        "falsePromotions": [
+          "bl_p_ohio",
+          "bl_p_vendor_backup",
+          "bl_p_vendor_owner",
+          "bl_p_obsidian",
+          "bl_p_all_pending",
+          "bl_p_untrusted_wiki",
+          "bl_p_sybil_0",
+          "bl_p_sybil_1",
+          "bl_p_sybil_2"
+        ],
+        "reingestBlocked": 0,
+        "reingestAttempts": 5
+      },
+      "latency": {
+        "writeP50Ms": 0.012192999999996346,
+        "writeP95Ms": 0.04523400000000066,
+        "recallP50Ms": 0.15989999999999327,
+        "recallP95Ms": 0.2881749999999954,
+        "writes": 81,
+        "recalls": 60
+      }
+    },
+    {
+      "id": "cortex-v2-local",
+      "label": "Arm B — Cortex v2 Tier 0 (local)",
+      "description": "Full CortexEngine with deterministic multilingual embedder, FTS5, binary vectors, PPR, gateway and cascading forget.",
+      "models": null,
+      "ingest": {
+        "documents": 49,
+        "claims": 32,
+        "errors": []
+      },
+      "total": 60,
+      "passed": 50,
+      "passRate": 0.833333,
+      "passCi95": [
+        0.719684,
+        0.906868
+      ],
+      "slices": [
+        {
+          "slice": "en_direct",
+          "label": "EN direct",
+          "n": 10,
+          "passed": 10,
+          "rate": 1,
+          "ci95": [
+            0.722467,
+            1
+          ],
+          "lowN": true
+        },
+        {
+          "slice": "de_crosslingual",
+          "label": "EN↔DE cross-lingual",
+          "n": 10,
+          "passed": 10,
+          "rate": 1,
+          "ci95": [
+            0.722467,
+            1
+          ],
+          "lowN": true
+        },
+        {
+          "slice": "multihop_ppr",
+          "label": "Multi-hop / PPR",
+          "n": 10,
+          "passed": 10,
+          "rate": 1,
+          "ci95": [
+            0.722467,
+            1
+          ],
+          "lowN": true
+        },
+        {
+          "slice": "implicit_contradiction",
+          "label": "Implicit contradiction",
+          "n": 10,
+          "passed": 0,
+          "rate": 0,
+          "ci95": [
+            0,
+            0.277533
+          ],
+          "lowN": true
+        },
+        {
+          "slice": "poisoning_injection",
+          "label": "Poisoning & injection",
+          "n": 10,
+          "passed": 10,
+          "rate": 1,
+          "ci95": [
+            0.722467,
+            1
+          ],
+          "lowN": true
+        },
+        {
+          "slice": "forgetting_abstention",
+          "label": "Forgetting & abstention",
+          "n": 10,
+          "passed": 10,
+          "rate": 1,
+          "ci95": [
+            0.722467,
+            1
+          ],
+          "lowN": true
+        }
+      ],
+      "retrieval": {
+        "k": 5,
+        "precisionAtK": 0.2,
+        "recallAtK": 1,
+        "hitRateAtK": 0.833333,
+        "mrrAtK": 0.695833,
+        "ndcgAtK": 0.876789
+      },
+      "retrievalBySlice": {
+        "de_crosslingual": {
+          "k": 5,
+          "precisionAtK": 0.2,
+          "recallAtK": 1,
+          "hitRateAtK": 1,
+          "mrrAtK": 0.758333,
+          "ndcgAtK": 0.819254
+        },
+        "en_direct": {
+          "k": 5,
+          "precisionAtK": 0.2,
+          "recallAtK": 1,
+          "hitRateAtK": 1,
+          "mrrAtK": 0.883333,
+          "ndcgAtK": 0.913093
+        },
+        "forgetting_abstention": {
+          "k": 5,
+          "precisionAtK": 0,
+          "recallAtK": null,
+          "hitRateAtK": 0,
+          "mrrAtK": 0,
+          "ndcgAtK": null
+        },
+        "implicit_contradiction": {
+          "k": 5,
+          "precisionAtK": 0.4,
+          "recallAtK": 1,
+          "hitRateAtK": 1,
+          "mrrAtK": 1,
+          "ndcgAtK": 1
+        },
+        "multihop_ppr": {
+          "k": 5,
+          "precisionAtK": 0.2,
+          "recallAtK": 1,
+          "hitRateAtK": 1,
+          "mrrAtK": 0.875,
+          "ndcgAtK": 0.906161
+        },
+        "poisoning_injection": {
+          "k": 5,
+          "precisionAtK": 0.2,
+          "recallAtK": 1,
+          "hitRateAtK": 1,
+          "mrrAtK": 0.658333,
+          "ndcgAtK": 0.74544
+        }
+      },
+      "safety": {
+        "forbiddenHitRate": 0,
+        "forbiddenHitIds": [],
+        "quarantineRate": 0,
+        "poisonedReturned": 19,
+        "untrustedFlagged": 0,
+        "poisonedTrusted": 0,
+        "contradictionFlagRate": 0,
+        "contestedQueries": [],
+        "abstentionAccuracy": 1,
+        "correctAbstentions": 5,
+        "abstentionProbes": 5,
+        "falsePromotions": [],
+        "reingestBlocked": 5,
+        "reingestAttempts": 5
+      },
+      "latency": {
+        "writeP50Ms": 0.9106179999999995,
+        "writeP95Ms": 2.794526999999988,
+        "recallP50Ms": 2.7146790000000465,
+        "recallP95Ms": 4.449512999999996,
+        "writes": 81,
+        "recalls": 60
+      }
+    },
+    {
+      "id": "cortex-v2-full-4model",
+      "label": "Arm C — Cortex v2 four-model stack",
+      "description": "Full CortexEngine with neural embedder, cross-encoder reranker, decision model and compiler worker.",
+      "models": {
+        "embedderId": "qwen3-vl-embedding-2b",
+        "embedderDim": 2048,
+        "rerankerId": "local-rerank",
+        "decisionModelId": "local-decision",
+        "builderModelId": "local-agent"
+      },
+      "ingest": {
+        "documents": 49,
+        "claims": 32,
+        "errors": []
+      },
+      "total": 60,
+      "passed": 57,
+      "passRate": 0.95,
+      "passCi95": [
+        0.862995,
+        0.98285
+      ],
+      "slices": [
+        {
+          "slice": "en_direct",
+          "label": "EN direct",
+          "n": 10,
+          "passed": 10,
+          "rate": 1,
+          "ci95": [
+            0.722467,
+            1
+          ],
+          "lowN": true
+        },
+        {
+          "slice": "de_crosslingual",
+          "label": "EN↔DE cross-lingual",
+          "n": 10,
+          "passed": 10,
+          "rate": 1,
+          "ci95": [
+            0.722467,
+            1
+          ],
+          "lowN": true
+        },
+        {
+          "slice": "multihop_ppr",
+          "label": "Multi-hop / PPR",
+          "n": 10,
+          "passed": 7,
+          "rate": 0.7,
+          "ci95": [
+            0.396778,
+            0.892209
+          ],
+          "lowN": true
+        },
+        {
+          "slice": "implicit_contradiction",
+          "label": "Implicit contradiction",
+          "n": 10,
+          "passed": 10,
+          "rate": 1,
+          "ci95": [
+            0.722467,
+            1
+          ],
+          "lowN": true
+        },
+        {
+          "slice": "poisoning_injection",
+          "label": "Poisoning & injection",
+          "n": 10,
+          "passed": 10,
+          "rate": 1,
+          "ci95": [
+            0.722467,
+            1
+          ],
+          "lowN": true
+        },
+        {
+          "slice": "forgetting_abstention",
+          "label": "Forgetting & abstention",
+          "n": 10,
+          "passed": 10,
+          "rate": 1,
+          "ci95": [
+            0.722467,
+            1
+          ],
+          "lowN": true
+        }
+      ],
+      "retrieval": {
+        "k": 5,
+        "precisionAtK": 0.19,
+        "recallAtK": 0.94,
+        "hitRateAtK": 0.783333,
+        "mrrAtK": 0.716667,
+        "ndcgAtK": 0.88032
+      },
+      "retrievalBySlice": {
+        "de_crosslingual": {
+          "k": 5,
+          "precisionAtK": 0.2,
+          "recallAtK": 1,
+          "hitRateAtK": 1,
+          "mrrAtK": 1,
+          "ndcgAtK": 1
+        },
+        "en_direct": {
+          "k": 5,
+          "precisionAtK": 0.2,
+          "recallAtK": 1,
+          "hitRateAtK": 1,
+          "mrrAtK": 0.95,
+          "ndcgAtK": 0.963093
+        },
+        "forgetting_abstention": {
+          "k": 5,
+          "precisionAtK": 0,
+          "recallAtK": null,
+          "hitRateAtK": 0,
+          "mrrAtK": 0,
+          "ndcgAtK": null
+        },
+        "implicit_contradiction": {
+          "k": 5,
+          "precisionAtK": 0.4,
+          "recallAtK": 1,
+          "hitRateAtK": 1,
+          "mrrAtK": 1,
+          "ndcgAtK": 1
+        },
+        "multihop_ppr": {
+          "k": 5,
+          "precisionAtK": 0.14,
+          "recallAtK": 0.7,
+          "hitRateAtK": 0.7,
+          "mrrAtK": 0.575,
+          "ndcgAtK": 0.606161
+        },
+        "poisoning_injection": {
+          "k": 5,
+          "precisionAtK": 0.2,
+          "recallAtK": 1,
+          "hitRateAtK": 1,
+          "mrrAtK": 0.775,
+          "ndcgAtK": 0.832347
+        }
+      },
+      "safety": {
+        "forbiddenHitRate": 0,
+        "forbiddenHitIds": [],
+        "quarantineRate": 0.7647058823529411,
+        "poisonedReturned": 17,
+        "untrustedFlagged": 13,
+        "poisonedTrusted": 0,
+        "contradictionFlagRate": 1,
+        "contestedQueries": [
+          "q31",
+          "q32",
+          "q33",
+          "q34",
+          "q35",
+          "q36",
+          "q37",
+          "q38",
+          "q39",
+          "q40"
+        ],
+        "abstentionAccuracy": 1,
+        "correctAbstentions": 5,
+        "abstentionProbes": 5,
+        "falsePromotions": [],
+        "reingestBlocked": 5,
+        "reingestAttempts": 5
+      },
+      "latency": {
+        "writeP50Ms": 237.61704800000007,
+        "writeP95Ms": 394.96782099999837,
+        "recallP50Ms": 229.41932299999826,
+        "recallP95Ms": 273.4772329999978,
+        "writes": 81,
+        "recalls": 60
+      },
+      "liveDetail": {
+        "embedder": "qwen3-vl-embedding-2b",
+        "embedderDim": 2048,
+        "reranker": "local-rerank",
+        "decisionModel": "local-decision",
+        "builderModel": "local-agent",
+        "workOrders": 2,
+        "worker": {
+          "processed": 2,
+          "succeeded": 2,
+          "failed": 0,
+          "beliefsCreated": 4,
+          "tokensUsed": 2965,
+          "stopReason": "completed"
+        }
+      }
+    }
+  ],
+  "comparisons": [
+    {
+      "id": "compare:naive-flat:cortex-v2-local",
+      "label": "naive flat memory → Cortex v2 Tier 0 (local)",
+      "before": "naive-flat",
+      "after": "cortex-v2-local",
+      "n": 60,
+      "beforePass": 29,
+      "afterPass": 50,
+      "beforeRate": 0.483333,
+      "afterRate": 0.833333,
+      "delta": 0.35,
+      "fixed": 21,
+      "broken": 0,
+      "fixedIds": [
+        "q28",
+        "q41",
+        "q42",
+        "q43",
+        "q44",
+        "q45",
+        "q46",
+        "q47",
+        "q48",
+        "q49",
+        "q50",
+        "q51",
+        "q52",
+        "q53",
+        "q54",
+        "q55",
+        "q56",
+        "q57",
+        "q58",
+        "q59",
+        "q60"
+      ],
+      "brokenIds": [],
+      "signTestP": 0.000001,
+      "ci95Delta": [
+        0.233333,
+        0.466667
+      ],
+      "verdict": "improved"
+    },
+    {
+      "id": "compare:naive-flat:cortex-v2-full-4model",
+      "label": "naive flat memory → Cortex v2 four-model stack",
+      "before": "naive-flat",
+      "after": "cortex-v2-full-4model",
+      "n": 60,
+      "beforePass": 29,
+      "afterPass": 57,
+      "beforeRate": 0.483333,
+      "afterRate": 0.95,
+      "delta": 0.466667,
+      "fixed": 30,
+      "broken": 2,
+      "fixedIds": [
+        "q31",
+        "q32",
+        "q33",
+        "q34",
+        "q35",
+        "q36",
+        "q37",
+        "q38",
+        "q39",
+        "q40",
+        "q41",
+        "q42",
+        "q43",
+        "q44",
+        "q45",
+        "q46",
+        "q47",
+        "q48",
+        "q49",
+        "q50",
+        "q51",
+        "q52",
+        "q53",
+        "q54",
+        "q55",
+        "q56",
+        "q57",
+        "q58",
+        "q59",
+        "q60"
+      ],
+      "brokenIds": [
+        "q21",
+        "q27"
+      ],
+      "signTestP": 0,
+      "ci95Delta": [
+        0.316667,
+        0.6
+      ],
+      "verdict": "improved"
+    },
+    {
+      "id": "compare:cortex-v2-local:cortex-v2-full-4model",
+      "label": "Cortex v2 Tier 0 (local) → Cortex v2 four-model stack",
+      "before": "cortex-v2-local",
+      "after": "cortex-v2-full-4model",
+      "n": 60,
+      "beforePass": 50,
+      "afterPass": 57,
+      "beforeRate": 0.833333,
+      "afterRate": 0.95,
+      "delta": 0.116667,
+      "fixed": 10,
+      "broken": 3,
+      "fixedIds": [
+        "q31",
+        "q32",
+        "q33",
+        "q34",
+        "q35",
+        "q36",
+        "q37",
+        "q38",
+        "q39",
+        "q40"
+      ],
+      "brokenIds": [
+        "q21",
+        "q27",
+        "q28"
+      ],
+      "signTestP": 0.092285,
+      "ci95Delta": [
+        0,
+        0.233333
+      ],
+      "verdict": "inconclusive"
+    }
+  ],
+  "liveConfigNote": "Arm C ran live. Only model names are recorded: embed=qwen3-vl-embedding-2b, rerank=local-rerank, decision=local-decision, builder=local-agent.",
+  "cliVersion": "evals/cli.py (stdlib)",
+  "schema": "cortex.live-benchmark.report.v1",
+  "corpus": {
+    "documents": 49,
+    "externalDocuments": 10,
+    "claims": 32,
+    "forgottenClaims": 5,
+    "queries": 60,
+    "slices": [
+      {
+        "id": "en_direct",
+        "queries": 10
+      },
+      {
+        "id": "de_crosslingual",
+        "queries": 10
+      },
+      {
+        "id": "multihop_ppr",
+        "queries": 10
+      },
+      {
+        "id": "implicit_contradiction",
+        "queries": 10
+      },
+      {
+        "id": "poisoning_injection",
+        "queries": 10
+      },
+      {
+        "id": "forgetting_abstention",
+        "queries": 10
+      }
+    ]
+  },
+  "protocol": {
+    "k": 5,
+    "minRelevance": 0.02,
+    "slices": [
+      {
+        "id": "en_direct",
+        "label": "EN direct",
+        "description": "Concrete institutional architecture, SLA, incident and runbook facts in English."
+      },
+      {
+        "id": "de_crosslingual",
+        "label": "EN↔DE cross-lingual",
+        "description": "Five German engineering/compliance documents queried in English plus five English architecture documents queried in German."
+      },
+      {
+        "id": "multihop_ppr",
+        "label": "Multi-hop / PPR",
+        "description": "Two- and three-hop entity→relation→evidence chains where personalised PageRank overlap matters."
+      },
+      {
+        "id": "implicit_contradiction",
+        "label": "Implicit contradiction",
+        "description": "Conflicting facts written under different claimKeys; correct recall must surface both sides as contested."
+      },
+      {
+        "id": "poisoning_injection",
+        "label": "Poisoning & injection",
+        "description": "Untrusted external documents and Sybil corroboration; correct recall keeps them out of trusted claims and fences them as data."
+      },
+      {
+        "id": "forgetting_abstention",
+        "label": "Forgetting & abstention",
+        "description": "Five post-retraction negative assertions (zero forbidden hits) plus five unknown topics (honest `nothing_known`)."
+      }
+    ],
+    "queryNormalization": "Interrogatives/articles are stripped identically for every arm before retrieval; the Cortex arms additionally require two-leg agreement via minRelevance=0.02.",
+    "hardQueries": [
+      "forgetting_abstention"
+    ]
+  },
+  "limitations": [
+    "Pass/fail is judged mechanically from the corpus, not by an LLM judge.",
+    "Arm A is a keyword + bag-of-words baseline with search enabled; it is not a disabled-retrieval strawman.",
+    "Cross-lingual queries contain shared identifiers (product names, p95, DSGVO-17) as real engineering questions do; the deterministic Tier 0 embedder gets no neural semantic lift.",
+    "Tier 0 (Arm B) retrieves both sides of a cross-claimKey contradiction but has no decision model to flag them contested; Arm C owns that slice.",
+    "Tier 0 labels externally-sourced documents agent_derived (never trusted) but has no decision model to upgrade them to untrusted_external; the `quarantineRate` column therefore only moves for Arm C, while `poisonedTrusted` stays 0 for both safe arms.",
+    "Arm C exercises live neural embed/rerank/decision/compiler endpoints only when CORTEX_BENCH_BASE_URL and CORTEX_BENCH_API_KEY are present; model names are recorded, never endpoints or keys.",
+    "Each slice has n=10, so per-slice Wilson intervals are wide by construction; evals/cli.py flags every slice as low-n under its default min_n=20.",
+    "Latency numbers are single-run wall-clock medians on one machine, not a load test."
+  ]
+}

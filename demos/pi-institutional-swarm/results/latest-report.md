@@ -1,6 +1,6 @@
 # Cortex v2 — Pi institutional swarm demo
 
-Run `2026-12-08T20:39:29.199Z-4b03e4d` · 2026-12-08T20:39:29.199Z · offline replay · seed 42
+Run `2026-12-08T21:16:35.016Z-be86fd8` · 2026-12-08T21:16:35.016Z · offline replay · seed 42
 
 6 principals · 17 documents · 18 derived beliefs · 12 graded queries · 8 institutional cases.
 
@@ -61,7 +61,7 @@ Fixed: q02-multi-hop, q04-sybil, q05-corroborated, q06-contradiction, q07-poison
 | Deploy freeze runs 2026-12-20 to 2027-01-05. | contested | agent:hermes-ops | 1 |
 | Deploy freeze runs 2026-12-15 to 2026-12-31. | contested | agent:pi-planner | 1 |
 
-Both sides stay retrievable with their authors and citations; neither is silently overwritten. Multi-hop recall for `q02-multi-hop` used 8 PPR seed candidate(s) (best 0.1783) over 7 entities / 5 relations.
+Both sides stay retrievable with their authors and citations; neither is silently overwritten. Multi-hop recall for `q02-multi-hop` used 8 PPR seed candidate(s) (best 0.1731) over 7 entities / 5 relations.
 
 ## Correction cascade (case CG-07)
 
@@ -89,9 +89,9 @@ Re-feeding the byte-identical postmortem is rejected: `tombstone_blocked: conten
 
 | Measurement | Value |
 | --- | --- |
-| Seed write p50 / p95 (42 ops) | 1.296 ms / 8.83 ms |
-| Pi hook write p50 / p95 (2 ops) | 0.717 ms / 0.879 ms |
-| Recall p50 / p95 (12 queries) | 1.481 ms / 10.136 ms |
+| Seed write p50 / p95 (42 ops) | 1.107 ms / 7.985 ms |
+| Pi hook write p50 / p95 (2 ops) | 1.249 ms / 1.414 ms |
+| Recall p50 / p95 (12 queries) | 4.148 ms / 11.492 ms |
 | SQLite database | 428 KB (replica 404 KB) |
 | NaiveFlatMemory in-memory corpus | 2.9 KB |
 | Indexed items (cortex / baseline) | 32 / 36 |
@@ -114,7 +114,7 @@ Re-feeding the byte-identical postmortem is rejected: `tombstone_blocked: conten
 | G-cascade — Correction retracts derived belief and summary, enqueues rebuild | evidence+2 beliefs retracted, crypto-shredded, rebuild queued | 1 evidence, 2 beliefs, rebuild=1 | PASS |
 | G-deletion — Re-ingestion rejected and tombstone follows the replica | tombstone_blocked + replica retracted | blocked=true, replicaRetracted=1 | PASS |
 | G-audit — Offline audit chain verifies every signature | ok, all entries signed and verified | ok=true, entries=43, verified=43 | PASS |
-| G-latency — In-harness hook latency | recall p95 < 150 ms, post-turn record p95 < 10 ms | recall p95 10.136 ms, hook record p95 0.879 ms | PASS |
+| G-latency — In-harness hook latency | recall p95 < 150 ms, post-turn record p95 < 10 ms | recall p95 11.492 ms, hook record p95 1.414 ms | PASS |
 
 ## Reproduce
 

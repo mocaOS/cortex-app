@@ -63,6 +63,30 @@ export const SHARED_DEFS: JsonSchema = {
   IntegrityLevel: { enum: [...INTEGRITY_LEVELS] },
   Standing: { enum: [...STANDING_VALUES] },
   BeliefKind: { enum: [...BELIEF_KINDS] },
+  EvidenceMedia: {
+    type: "object",
+    required: ["mime_type"],
+    additionalProperties: false,
+    properties: {
+      mime_type: { type: "string" },
+      uri: { type: ["string", "null"] },
+      caption: { type: ["string", "null"] },
+      sha256: { type: ["string", "null"] },
+      bytes_base64: { type: "integer", minimum: 0 },
+      inline: { type: "boolean" },
+    },
+  },
+  DecisionScreening: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      model: { type: "string" },
+      quarantined: { type: "boolean" },
+      injection_probability: { type: "number", minimum: 0, maximum: 1 },
+      contradiction_probability: { type: "number", minimum: 0, maximum: 1 },
+      contradicts_belief_ids: { type: "array", items: { type: "string" } },
+    },
+  },
   ScopeRef: {
     type: "object",
     required: ["id"],
@@ -191,6 +215,10 @@ export const SHARED_DEFS: JsonSchema = {
         ],
       },
       latency_ms: { type: "number", minimum: 0 },
+      /** True when a cross-encoder reranker reordered the fused candidates. */
+      reranked: { type: "boolean" },
+      /** Wall-clock time spent in the reranker, when it ran. */
+      rerank_ms: { type: "number", minimum: 0 },
       embedder_id: { type: "string" },
       embedder_ids: { type: "array", items: { type: "string" } },
       as_of: {
@@ -366,12 +394,28 @@ const recallInput = z
     include_beliefs: z.boolean().optional(),
     watch_cursor: z.string().optional(),
     explain: z.boolean().optional(),
+    rerank: z.boolean().optional(),
   })
   .strict();
 
 // ---------------------------------------------------------------------------
 // cortex_record
 // ---------------------------------------------------------------------------
+
+const mediaInput = z
+  .object({
+    mime_type: z.string().min(1).max(200).optional(),
+    mimeType: z.string().min(1).max(200).optional(),
+    data_base64: z.string().max(16_777_216).optional(),
+    dataBase64: z.string().max(16_777_216).optional(),
+    uri: z.string().max(2048).optional(),
+    caption: z.string().max(4000).optional(),
+    sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  })
+  .strict()
+  .refine((value) => Boolean(value.mime_type ?? value.mimeType), {
+    message: "media.mime_type is required",
+  });
 
 const recordInput = z
   .object({
@@ -388,6 +432,7 @@ const recordInput = z
     integrity_level: z.enum(INTEGRITY_LEVELS).optional(),
     crypto_shred: z.boolean().optional(),
     media_type: z.string().optional(),
+    media: mediaInput.optional(),
     tags: z.array(z.string().max(64)).max(32).optional(),
     metadata: z.record(z.union([z.string(), z.number(), z.boolean()])).optional(),
     idempotency_key: z.string().max(128).optional(),
@@ -646,6 +691,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         distinct_machines: { type: "integer", minimum: 0 },
         rebuild_work_order_id: { type: ["string", "null"] },
         audit_hash: { type: "string" },
+        decision_screening: { $ref: "#/$defs/DecisionScreening" },
       },
     }),
     input: assertInput,
@@ -856,6 +902,12 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         include_beliefs: { type: "boolean", default: true },
         watch_cursor: { type: "string" },
         explain: { type: "boolean", default: false },
+        rerank: {
+          type: "boolean",
+          default: false,
+          description:
+            "Opt-in cross-encoder rerank of the top fused candidates; off by default and only effective when the server has a reranker configured.",
+        },
       },
     },
     outputSchema: output({
@@ -911,6 +963,21 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         integrity_level: { $ref: "#/$defs/IntegrityLevel", default: "untrusted_external" },
         crypto_shred: { type: "boolean", default: true },
         media_type: { type: "string", default: "text/plain" },
+        media: {
+          type: "object",
+          description:
+            "Optional multimodal payload (image, PDF render, audio) stored encrypted alongside the text evidence. Accepts the wire snake_case spelling and the core EvidenceMedia camelCase spelling.",
+          additionalProperties: false,
+          properties: {
+            mime_type: { type: "string", minLength: 1, maxLength: 200 },
+            mimeType: { type: "string", minLength: 1, maxLength: 200 },
+            data_base64: { type: "string", maxLength: 16777216 },
+            dataBase64: { type: "string", maxLength: 16777216 },
+            uri: { type: "string", maxLength: 2048 },
+            caption: { type: "string", maxLength: 4000 },
+            sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
+          },
+        },
         tags: { type: "array", items: { type: "string", maxLength: 64 }, maxItems: 32 },
         metadata: { type: "object", additionalProperties: { type: ["string", "number", "boolean"] } },
         idempotency_key: { type: "string", maxLength: 128 },
@@ -929,6 +996,8 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         seq: { type: "integer", minimum: 1 },
         inserted: { type: "boolean" },
         encrypted: { type: "boolean" },
+        media: { $ref: "#/$defs/EvidenceMedia" },
+        decision_screening: { $ref: "#/$defs/DecisionScreening" },
         tombstone_blocked: { type: "boolean", default: false },
         matched_watches: { type: "array", items: { type: "string" } },
         audit_hash: { type: "string", pattern: "^[0-9a-f]{64}$" },

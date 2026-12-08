@@ -9,7 +9,8 @@
     "demo": "bun run src/run.ts",
     "demo:live": "bun run src/run.ts --live",
     "test": "bun test test",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "demo:live:direct": "bun run src/run.ts --live-direct"
   },
   "dependencies": {
     "@mocaos/cortex-core": "workspace:*"

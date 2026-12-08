@@ -14,15 +14,17 @@ query, fuse with Reciprocal Rank Fusion, and either return a grounded, cited res
 abstain honestly.
 
 ```
-cortex_recall({ query, scope_ids, as_of, k })
+cortex_recall({ query, scope_ids, as_of, k, rerank })
         │
         ├─ 1. FTS5 BM25 over evidence + belief text
-        ├─ 2. Dense vector: binary-quantized shortlist → float32/int8 rescore
-        ├─ 3. HippoRAG-2 personalized PageRank over evidence↔entity↔belief
+        ├─ 2. Dense vector: in-memory binary bit-vector shortlist → float32/int8 rescore
+        ├─ 3. HippoRAG-2 personalized PageRank over a bounded 2-hop ego-graph
         ├─ 4. Temporal filter (valid_at / recorded_at window)
         └─ 5. Scope boundary (filter BEFORE top-k)
                  │
             RRF (k = 60) + bounded boosts
+                 │
+          optional /v1/rerank of the fused head (≤ 30, opt-in)
                  │
       grounded items  ──or──  { abstained: true, reason: "nothing_known" }
 ```
@@ -30,9 +32,9 @@ cortex_recall({ query, scope_ids, as_of, k })
 ## What you probably got wrong
 
 1. **This is not vector search with a lexical fallback.** All five arms are first-class;
-   the vector arm's shortlist is binary-quantized for speed and rescored in float32 (or
-   int8) for accuracy. Comparing raw arm scores across queries is meaningless — only the
-   fused order is.
+   the vector arm scans an **in-memory binary (sign-bit) cache** for speed, then rescores
+   a bounded shortlist in float32 (or int8) for accuracy. Comparing raw arm scores across
+   queries is meaningless — only the fused order is.
 2. **Scope is applied before top-k.** A query restricted to one scope does not "filter
    afterwards"; the dense arm over-fetches within the scope. Passing the wrong scope
    silently narrows everything, so verify the scope list first.
@@ -48,6 +50,12 @@ cortex_recall({ query, scope_ids, as_of, k })
    Returning 50 does not make the answer better; it makes the context bigger.
 7. **Abstention is a result, not an error.** `{"abstained": true, "reason":
    "nothing_known"}` means no arm cleared the grounding threshold. Report it.
+8. **Rerank is optional and per-call.** `rerank: true` reorders the fused head only when
+   the server has `CORTEX_RERANK=on`. It cannot add or drop a candidate and cannot change
+   `k`; `stats.reranked` / `stats.rerankMs` tell you whether it ran and what it cost.
+9. **Contradiction detection is a write-time gate, not a recall arm.** A configured
+   `/v1/decisions` model marks two live beliefs `contested` when they share meaning but not
+   a `claim_key`, and it may only demote — never accept or retract.
 
 ## Request
 
@@ -57,7 +65,8 @@ cortex_recall({ query, scope_ids, as_of, k })
   "scope_ids": ["team_product"],
   "as_of": "2026-12-01T00:00:00Z",
   "k": 8,
-  "include_evidence": true
+  "include_evidence": true,
+  "rerank": false
 }
 ```
 
@@ -68,6 +77,7 @@ cortex_recall({ query, scope_ids, as_of, k })
 | `as_of` | no | now | Bi-temporal snapshot on `valid_at` |
 | `k` | no | 8 | 1–50, fused result count |
 | `include_evidence` | no | true | Set false for belief-only payloads |
+| `rerank` | no | false | Opt-in `/v1/rerank` of the fused head; server must be configured |
 
 ## Response
 
@@ -100,7 +110,18 @@ cortex_recall({ query, scope_ids, as_of, k })
     }
   ],
   "abstained": false,
-  "debug": { "arms": { "bm25": 12, "dense": 40, "ppr": 9, "temporal_rejected": 2, "scope_rejected": 31 } }
+  "stats": {
+    "scopeId": "team_product",
+    "k": 8,
+    "fts": { "candidates": 12, "bestScore": -8.9 },
+    "vector": { "candidates": 40, "bestScore": 0.62 },
+    "ppr": { "candidates": 9, "bestScore": 0.08 },
+    "fusedCandidates": 44,
+    "returned": 6,
+    "abstained": false,
+    "elapsedMs": 7.4,
+    "reranked": false
+  }
 }
 ```
 
@@ -121,18 +142,31 @@ the query. This arm is why "ERR_CONNECTION_REFUSED" still finds the incident not
 
 ### 2. Dense vectors
 
-A binary-quantized shortlist runs first (32 bytes per 256-dim vector, Hamming distance),
-then candidates are rescored with float32 or int8 cosine. The default local embedder is
-`cortex-ngram-hash-v2@256`, a deterministic multilingual char/word feature-hash model for
-English and German that needs no download. Optional HTTP embedders must share
-`embedder_id` with the stored vectors; mismatches are refused.
+An **in-memory, scope-partitioned binary bit-vector index** runs first (`packages/core/src/vector-index.ts`):
+every vector is packed to one sign bit per dimension (`ceil(dim/32)` `u32` words — 32 bytes
+per 256-d row, 48 per 384-d, 256 per 2048-d), partitioned by `(scopeId, embedderId, dim)`,
+and scanned with a tight XOR+popcount Hamming loop. A bounded shortlist is then rescored
+with exact float32 or int8 cosine from SQLite. The index is a pure cache: SQLite is
+authoritative, and every write/eviction keeps both in sync — so a restart never changes a
+ranking, it only re-warms the cache.
+
+The default local embedder is `cortex-ngram-hash-v2@256`, a deterministic multilingual
+char/word feature-hash model for English and German that needs no download. A local ONNX
+multilingual embedder, or an HTTP embedder, is opt-in (see `/setup/SKILL.md`). Every vector
+carries `embedder_id` and `dim`; a query vector from a different space is refused
+(`embedder_mismatch`) instead of being compared.
 
 ### 3. Personalized PageRank
 
 Undirected HippoRAG-2 PPR, `d = 0.5`, specificity-weighted entity seeds, `0.05 × dense`
-passage seeds. It surfaces evidence that shares resolved entities with the query even when
-wording differs. Empty entity resolution means an absent PPR arm — not an error, but a
-missing recall path.
+passage seeds. It runs over a **bounded 2-hop ego-graph** rather than the whole scope —
+≤ 24 seed items, ≤ 8 seed entities, ≤ 24 expanded entities, ≤ 180 nodes, ≤ 480 edges — using
+indexed lookups on `entity_links`, `relations` and `derivations`. That is what keeps the arm
+under ~2 ms at 100k rows and deterministic across agents.
+
+It surfaces evidence that shares resolved entities with the query even when wording
+differs. Empty entity resolution means an absent PPR arm — not an error, but a missing
+recall path. The caps mean a very dense scope omits distant nodes instead of timing out.
 
 ### 4. Temporal
 
@@ -154,8 +188,31 @@ Then bounded multiplicative boosts:
 - **Distinct-principal standing:** up to ±5%, based on how many independent principals
   support the belief.
 
-Nothing else reorders results. No LLM reranker is required, and none is applied by
-default — which is why recall is cheap and deterministic.
+Nothing else reorders results by default. No LLM reranker is required and none is applied
+unless you ask: with `CORTEX_RERANK=on` on the server, passing `rerank: true` sends the
+fused head (≤ 30 candidates) to `/v1/rerank`. It reorders that head only, cannot add or
+drop a candidate or change `k`, and reports `stats.reranked` / `stats.rerankMs`. A reranker
+timeout or 429 keeps the fused order — recall correctness never depends on it.
+
+## Contradictions at write time (`/v1/decisions`)
+
+Recall preserves conflict; it does not create it. Same-`claim_key` conflicts are detected
+deterministically at assert time. The pair that slips through — "we ship on the 3rd"
+(`release/date`) vs "the release is Thursday the 5th" (`release/plan`) — has no shared key,
+token or alias, so a Tier 3 decision model can catch it:
+
+```
+vector prefilter (cosine ≥ 0.35, ≤ 3 live neighbours)
+  → one batched predicate per candidate: "Do these two statements make
+    incompatible factual claims?"
+  → p ≥ 0.75 ⇒ new belief and conflicting live beliefs become `contested`
+```
+
+A decision model **only demotes**. It returns a probability (0 output tokens), never text,
+and can never accept, retract or supersede. A contested pair stays recallable and labelled;
+`why(beliefId)` returns `decision: { model, contradictionProbability, contradictsBeliefIds }`
+and the `/ui` curator queue resolves it by supersede or human approval. Unconfigured means
+no call, no socket, and `stats.models.tier` reports what you actually ran.
 
 ## Abstention thresholds
 
@@ -192,6 +249,8 @@ The reason string is stable: `nothing_known`. Treat it as a first-class outcome:
 | `embedder_mismatch` | Vectors stamped with another embedder | Re-embed, see `/setup/SKILL.md` |
 | Scores look tiny | RRF scores are `1/(60+rank)` sums | Compare ranks, not absolute values |
 | Dense arm ranked a look-alike first | Quantized shortlist is coarse by design | Increase `k`, or quote an identifier |
+| `rerank: true` but `reranked: false` | Server has no reranker, or it timed out | Check `CORTEX_RERANK=on` + base URL; fused order is intact |
+| Two contradicting beliefs both look active | No decision model configured for cross-key detection | Set `CORTEX_DECISION_*`; resolve existing pairs in `/ui` |
 
 ## Related
 

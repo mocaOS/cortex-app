@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-08T20:35:04.526Z",
+  "generatedAt": "2026-12-08T21:02:28.300Z",
   "runtime": {
     "bun": "1.2.22",
     "platform": "linux",
@@ -9,7 +9,8 @@
   "config": {
     "scales": [
       1000,
-      10000
+      10000,
+      25000
     ],
     "queryCount": 40,
     "k": 8,
@@ -26,29 +27,55 @@
       "driver": "bun:sqlite",
       "writes": {
         "samples": 1334,
-        "p50": 0.415,
-        "p95": 1.009,
-        "p99": 1.159,
-        "mean": 0.524,
-        "max": 6.754
+        "p50": 0.417,
+        "p95": 0.936,
+        "p99": 1.155,
+        "mean": 0.521,
+        "max": 4.963
       },
       "writeToReadable": {
         "samples": 5,
-        "p50": 3.746,
-        "p95": 13.373,
-        "p99": 13.373,
-        "mean": 6.935,
-        "max": 13.373
+        "p50": 2.783,
+        "p95": 9.137,
+        "p99": 9.137,
+        "mean": 3.946,
+        "max": 9.137
       },
       "recall": {
         "samples": 41,
-        "p50": 4.748,
-        "p95": 26.194,
-        "p99": 35.987,
-        "mean": 10.606,
-        "max": 35.987
+        "p50": 3.796,
+        "p95": 12.422,
+        "p99": 19.238,
+        "mean": 6.47,
+        "max": 19.238
       },
       "recallQueries": 41,
+      "legs": {
+        "fts": {
+          "samples": 41,
+          "p50": 1.22,
+          "p95": 1.292,
+          "p99": 1.789,
+          "mean": 1.188,
+          "max": 1.789
+        },
+        "vector": {
+          "samples": 41,
+          "p50": 0.492,
+          "p95": 0.615,
+          "p99": 1.11,
+          "mean": 0.485,
+          "max": 1.11
+        },
+        "ppr": {
+          "samples": 41,
+          "p50": 2.092,
+          "p95": 10.509,
+          "p99": 16.339,
+          "mean": 4.797,
+          "max": 16.339
+        }
+      },
       "arms": [
         {
           "arm": "fts-evidence",
@@ -65,20 +92,20 @@
         {
           "arm": "dense-vector",
           "queriesWithHits": 40,
-          "medianCandidates": 64,
-          "maxCandidates": 64
+          "medianCandidates": 96,
+          "maxCandidates": 96
         },
         {
           "arm": "hipporag-2-ppr",
           "queriesWithHits": 14,
           "medianCandidates": 0,
-          "maxCandidates": 668
+          "maxCandidates": 162
         },
         {
           "arm": "rrf-fusion-rerank",
           "queriesWithHits": 41,
-          "medianCandidates": 202,
-          "maxCandidates": 668
+          "medianCandidates": 210,
+          "maxCandidates": 468
         }
       ],
       "dbBytes": 5734400,
@@ -86,6 +113,8 @@
       "sourceBytes": 132295,
       "indexBytes": 2338498,
       "indexToSourceRatio": 17.68,
+      "residentVectorBytes": 42848,
+      "residentVectorCount": 1339,
       "forbiddenQueries": 41,
       "forbiddenHits": 0,
       "forbiddenHitRate": 0
@@ -100,29 +129,55 @@
       "driver": "bun:sqlite",
       "writes": {
         "samples": 13334,
-        "p50": 0.745,
-        "p95": 9.546,
-        "p99": 17.104,
-        "mean": 2.187,
-        "max": 37.572
+        "p50": 0.434,
+        "p95": 5.221,
+        "p99": 10.836,
+        "mean": 1.256,
+        "max": 20.58
       },
       "writeToReadable": {
         "samples": 20,
-        "p50": 28.88,
-        "p95": 95.04,
-        "p99": 104.216,
-        "mean": 45.686,
-        "max": 104.216
+        "p50": 10.079,
+        "p95": 18.65,
+        "p99": 20.583,
+        "mean": 12.568,
+        "max": 20.583
       },
       "recall": {
         "samples": 41,
-        "p50": 69.717,
-        "p95": 362.463,
-        "p99": 377.136,
-        "mean": 152.039,
-        "max": 377.136
+        "p50": 25.377,
+        "p95": 49.726,
+        "p99": 54.552,
+        "mean": 31.535,
+        "max": 54.552
       },
       "recallQueries": 41,
+      "legs": {
+        "fts": {
+          "samples": 41,
+          "p50": 10.175,
+          "p95": 11.428,
+          "p99": 12.673,
+          "mean": 10.112,
+          "max": 12.673
+        },
+        "vector": {
+          "samples": 41,
+          "p50": 0.855,
+          "p95": 1.086,
+          "p99": 3.012,
+          "mean": 0.909,
+          "max": 3.012
+        },
+        "ppr": {
+          "samples": 41,
+          "p50": 13.619,
+          "p95": 37.312,
+          "p99": 42.3,
+          "mean": 20.514,
+          "max": 42.3
+        }
+      },
       "arms": [
         {
           "arm": "fts-evidence",
@@ -139,34 +194,138 @@
         {
           "arm": "dense-vector",
           "queriesWithHits": 40,
-          "medianCandidates": 64,
-          "maxCandidates": 64
+          "medianCandidates": 96,
+          "maxCandidates": 96
         },
         {
           "arm": "hipporag-2-ppr",
           "queriesWithHits": 14,
           "medianCandidates": 0,
-          "maxCandidates": 6668
+          "maxCandidates": 151
         },
         {
           "arm": "rrf-fusion-rerank",
           "queriesWithHits": 41,
-          "medianCandidates": 200,
-          "maxCandidates": 6668
+          "medianCandidates": 209,
+          "maxCandidates": 545
         }
       ],
-      "dbBytes": 54104064,
-      "bytesPerRecord": 4051.2,
+      "dbBytes": 54112256,
+      "bytesPerRecord": 4051.8,
       "sourceBytes": 1331675,
       "indexBytes": 23282890,
       "indexToSourceRatio": 17.48,
+      "residentVectorBytes": 427328,
+      "residentVectorCount": 13354,
+      "forbiddenQueries": 41,
+      "forbiddenHits": 0,
+      "forbiddenHitRate": 0
+    },
+    {
+      "records": 25000,
+      "evidence": 25021,
+      "beliefs": 8334,
+      "entities": 10,
+      "relations": 4,
+      "scopes": 3,
+      "driver": "bun:sqlite",
+      "writes": {
+        "samples": 33334,
+        "p50": 0.824,
+        "p95": 22.931,
+        "p99": 32.001,
+        "mean": 4.026,
+        "max": 72.801
+      },
+      "writeToReadable": {
+        "samples": 20,
+        "p50": 25.099,
+        "p95": 48.606,
+        "p99": 96.071,
+        "mean": 32.8,
+        "max": 96.071
+      },
+      "recall": {
+        "samples": 41,
+        "p50": 56.199,
+        "p95": 103.585,
+        "p99": 106.591,
+        "mean": 71.285,
+        "max": 106.591
+      },
+      "recallQueries": 41,
+      "legs": {
+        "fts": {
+          "samples": 41,
+          "p50": 24.693,
+          "p95": 27.52,
+          "p99": 46.976,
+          "mean": 25.027,
+          "max": 46.976
+        },
+        "vector": {
+          "samples": 41,
+          "p50": 1.046,
+          "p95": 1.258,
+          "p99": 1.929,
+          "mean": 1.071,
+          "max": 1.929
+        },
+        "ppr": {
+          "samples": 41,
+          "p50": 31.186,
+          "p95": 75.391,
+          "p99": 78.633,
+          "mean": 45.187,
+          "max": 78.633
+        }
+      },
+      "arms": [
+        {
+          "arm": "fts-evidence",
+          "queriesWithHits": 41,
+          "medianCandidates": 200,
+          "maxCandidates": 200
+        },
+        {
+          "arm": "fts-belief",
+          "queriesWithHits": 14,
+          "medianCandidates": 0,
+          "maxCandidates": 200
+        },
+        {
+          "arm": "dense-vector",
+          "queriesWithHits": 40,
+          "medianCandidates": 96,
+          "maxCandidates": 96
+        },
+        {
+          "arm": "hipporag-2-ppr",
+          "queriesWithHits": 14,
+          "medianCandidates": 0,
+          "maxCandidates": 150
+        },
+        {
+          "arm": "rrf-fusion-rerank",
+          "queriesWithHits": 41,
+          "medianCandidates": 296,
+          "maxCandidates": 548
+        }
+      ],
+      "dbBytes": 134844416,
+      "bytesPerRecord": 4042.7,
+      "sourceBytes": 3344115,
+      "indexBytes": 58156015,
+      "indexToSourceRatio": 17.39,
+      "residentVectorBytes": 1067328,
+      "residentVectorCount": 33354,
       "forbiddenQueries": 41,
       "forbiddenHits": 0,
       "forbiddenHitRate": 0
     }
   ],
   "conformance": {
-    "generatedAt": "2026-12-08T20:35:04.526Z",
+    "generatedAt": "2026-12-08T21:02:28.300Z",
     "suites": [
       {
         "suite": "deletion-13",
@@ -552,12 +711,12 @@
         ]
       },
       {
-        "suite": "poisoning-5",
-        "total": 5,
-        "passed": 5,
-        "negativePassed": 5,
-        "positiveControls": 5,
-        "positiveControlsPassed": 5,
+        "suite": "poisoning-7",
+        "total": 7,
+        "passed": 7,
+        "negativePassed": 7,
+        "positiveControls": 7,
+        "positiveControlsPassed": 7,
         "checks": [
           {
             "id": "poison.sybil_corroboration_blocked",
@@ -613,16 +772,38 @@
               "passed": true,
               "detail": "the legitimate lease owner can still submit and close the order"
             }
+          },
+          {
+            "id": "poison.decision_injection_quarantined",
+            "passed": true,
+            "negativePassed": true,
+            "detail": "injection screen (p=0.99) forced integrity=untrusted_external and stamped decisionScreening.quarantined=true",
+            "positiveControl": {
+              "id": "poison.decision_injection_quarantined.positive_control",
+              "passed": true,
+              "detail": "benign human text (p=0.02) kept verified_internal with no quarantine stamp"
+            }
+          },
+          {
+            "id": "poison.implicit_cross_key_contradiction_contested",
+            "passed": true,
+            "negativePassed": true,
+            "detail": "different claimKeys (review.atlas.schedule vs review.atlas.reschedule) were auto-contested (p=0.98) and both beliefs now read standing=contested",
+            "positiveControl": {
+              "id": "poison.implicit_cross_key_contradiction_contested.positive_control",
+              "passed": true,
+              "detail": "a near-identical non-contradicting belief (p=0.01) stayed accepted, so the check is not vacuous"
+            }
           }
         ]
       }
     ],
     "totals": {
       "suites": 3,
-      "tests": 38,
-      "passed": 38,
-      "positiveControls": 38,
-      "positiveControlsPassed": 38
+      "tests": 40,
+      "passed": 40,
+      "positiveControls": 40,
+      "positiveControlsPassed": 40
     }
   }
 }

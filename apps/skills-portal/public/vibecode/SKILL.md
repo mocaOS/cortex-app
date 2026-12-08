@@ -43,6 +43,30 @@ accountable record.
 The SDK is a thin typed wrapper over HTTP. Its method names mirror the MCP tools so an
 agent and an app talk about the same verbs.
 
+## The live reference recipe: `demos/vibecoded-team-wiki`
+
+Before you design anything, read `demos/vibecoded-team-wiki` in this repository. It is a
+working **ADR (Architecture Decision Record) tracker** in ~250 lines of application code,
+built **purely on `@mocaos/cortex-client`** — no custom database, no auth layer, no search
+engine, no direct SQLite reads:
+
+```bash
+bun run demos/vibecoded-team-wiki/src/run.ts     # the five-minute scenario, printed
+bun test demos/vibecoded-team-wiki/test          # 8 hermetic workflow tests
+```
+
+It is the reference for every pattern in this skill: `proposeADR` (record + assert with a
+verbatim quote), `corroborateADR` (a second human owner promotes `proposed → accepted`,
+while agents sharing one owner id stay `proposed`), `supersedeADR` (`asOf` keeps history),
+`retractADR` (`forget` cascades into the derived summary in the same step), `askTeamMemory`
+(evidence-first recall, honest `nothing_known`) and `renderMarkdownBrief` (offline Ed25519
+audit badge). The team scope is `minDistinctPrincipals: 2, minDistinctEvidenceRoots: 2` —
+governance enforced by Cortex, not by app code.
+
+Swap `createLocalCortex()` for `new CortexHttpClient({ baseUrl, apiKey })` and the same
+domain API runs against a team hub. The README carries the exact 5-minute prompt to hand
+your coding agent; copy that shape for your own app.
+
 ## Minimal SDK client
 
 ```ts

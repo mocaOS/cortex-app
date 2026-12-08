@@ -346,6 +346,9 @@ Propose a belief derived from existing evidence or beliefs. The server verifies 
     },
     "audit_hash": {
       "type": "string"
+    },
+    "decision_screening": {
+      "$ref": "#/$defs/DecisionScreening"
     }
   },
   "$defs": {
@@ -396,6 +399,71 @@ Propose a belief derived from existing evidence or beliefs. The server verifies 
         "summary",
         "community"
       ]
+    },
+    "EvidenceMedia": {
+      "type": "object",
+      "required": [
+        "mime_type"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "mime_type": {
+          "type": "string"
+        },
+        "uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "caption": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bytes_base64": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inline": {
+          "type": "boolean"
+        }
+      }
+    },
+    "DecisionScreening": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "quarantined": {
+          "type": "boolean"
+        },
+        "injection_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradiction_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradicts_belief_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     },
     "ScopeRef": {
       "type": "object",
@@ -721,6 +789,13 @@ Propose a belief derived from existing evidence or beliefs. The server verifies 
           "type": "number",
           "minimum": 0
         },
+        "reranked": {
+          "type": "boolean"
+        },
+        "rerank_ms": {
+          "type": "number",
+          "minimum": 0
+        },
         "embedder_id": {
           "type": "string"
         },
@@ -975,6 +1050,71 @@ Retract an evidence record or belief by id, or reject a value in a scope. Cascad
         "summary",
         "community"
       ]
+    },
+    "EvidenceMedia": {
+      "type": "object",
+      "required": [
+        "mime_type"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "mime_type": {
+          "type": "string"
+        },
+        "uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "caption": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bytes_base64": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inline": {
+          "type": "boolean"
+        }
+      }
+    },
+    "DecisionScreening": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "quarantined": {
+          "type": "boolean"
+        },
+        "injection_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradiction_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradicts_belief_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     },
     "ScopeRef": {
       "type": "object",
@@ -1297,6 +1437,13 @@ Retract an evidence record or belief by id, or reject a value in a scope. Cascad
           ]
         },
         "latency_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "reranked": {
+          "type": "boolean"
+        },
+        "rerank_ms": {
           "type": "number",
           "minimum": 0
         },
@@ -1684,6 +1831,71 @@ Entity lookup, multi-hop neighbourhood, full derivation tree (why), contested be
         "community"
       ]
     },
+    "EvidenceMedia": {
+      "type": "object",
+      "required": [
+        "mime_type"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "mime_type": {
+          "type": "string"
+        },
+        "uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "caption": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bytes_base64": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inline": {
+          "type": "boolean"
+        }
+      }
+    },
+    "DecisionScreening": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "quarantined": {
+          "type": "boolean"
+        },
+        "injection_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradiction_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradicts_belief_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "ScopeRef": {
       "type": "object",
       "required": [
@@ -2005,6 +2217,13 @@ Entity lookup, multi-hop neighbourhood, full derivation tree (why), contested be
           ]
         },
         "latency_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "reranked": {
+          "type": "boolean"
+        },
+        "rerank_ms": {
           "type": "number",
           "minimum": 0
         },
@@ -2174,6 +2393,11 @@ Evidence-first hybrid recall over one scope. Returns verbatim evidence first, th
     "explain": {
       "type": "boolean",
       "default": false
+    },
+    "rerank": {
+      "type": "boolean",
+      "default": false,
+      "description": "Opt-in cross-encoder rerank of the top fused candidates; off by default and only effective when the server has a reranker configured."
     }
   }
 }
@@ -2286,6 +2510,71 @@ Evidence-first hybrid recall over one scope. Returns verbatim evidence first, th
         "summary",
         "community"
       ]
+    },
+    "EvidenceMedia": {
+      "type": "object",
+      "required": [
+        "mime_type"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "mime_type": {
+          "type": "string"
+        },
+        "uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "caption": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bytes_base64": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inline": {
+          "type": "boolean"
+        }
+      }
+    },
+    "DecisionScreening": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "quarantined": {
+          "type": "boolean"
+        },
+        "injection_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradiction_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradicts_belief_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     },
     "ScopeRef": {
       "type": "object",
@@ -2611,6 +2900,13 @@ Evidence-first hybrid recall over one scope. Returns verbatim evidence first, th
           "type": "number",
           "minimum": 0
         },
+        "reranked": {
+          "type": "boolean"
+        },
+        "rerank_ms": {
+          "type": "number",
+          "minimum": 0
+        },
         "embedder_id": {
           "type": "string"
         },
@@ -2763,6 +3059,43 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
       "type": "string",
       "default": "text/plain"
     },
+    "media": {
+      "type": "object",
+      "description": "Optional multimodal payload (image, PDF render, audio) stored encrypted alongside the text evidence. Accepts the wire snake_case spelling and the core EvidenceMedia camelCase spelling.",
+      "additionalProperties": false,
+      "properties": {
+        "mime_type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "data_base64": {
+          "type": "string",
+          "maxLength": 16777216
+        },
+        "dataBase64": {
+          "type": "string",
+          "maxLength": 16777216
+        },
+        "uri": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "caption": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
     "tags": {
       "type": "array",
       "items": {
@@ -2833,6 +3166,12 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
     "encrypted": {
       "type": "boolean"
     },
+    "media": {
+      "$ref": "#/$defs/EvidenceMedia"
+    },
+    "decision_screening": {
+      "$ref": "#/$defs/DecisionScreening"
+    },
     "tombstone_blocked": {
       "type": "boolean",
       "default": false
@@ -2896,6 +3235,71 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         "summary",
         "community"
       ]
+    },
+    "EvidenceMedia": {
+      "type": "object",
+      "required": [
+        "mime_type"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "mime_type": {
+          "type": "string"
+        },
+        "uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "caption": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bytes_base64": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inline": {
+          "type": "boolean"
+        }
+      }
+    },
+    "DecisionScreening": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "quarantined": {
+          "type": "boolean"
+        },
+        "injection_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradiction_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradicts_belief_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     },
     "ScopeRef": {
       "type": "object",
@@ -3218,6 +3622,13 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
           ]
         },
         "latency_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "reranked": {
+          "type": "boolean"
+        },
+        "rerank_ms": {
           "type": "number",
           "minimum": 0
         },
@@ -3635,6 +4046,71 @@ List, get and create scopes, set an acceptance policy, register a principal, rep
         "community"
       ]
     },
+    "EvidenceMedia": {
+      "type": "object",
+      "required": [
+        "mime_type"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "mime_type": {
+          "type": "string"
+        },
+        "uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "caption": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bytes_base64": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inline": {
+          "type": "boolean"
+        }
+      }
+    },
+    "DecisionScreening": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "quarantined": {
+          "type": "boolean"
+        },
+        "injection_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradiction_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradicts_belief_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "ScopeRef": {
       "type": "object",
       "required": [
@@ -3956,6 +4432,13 @@ List, get and create scopes, set an acceptance policy, register a principal, rep
           ]
         },
         "latency_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "reranked": {
+          "type": "boolean"
+        },
+        "rerank_ms": {
           "type": "number",
           "minimum": 0
         },
@@ -4311,6 +4794,71 @@ Create a watch over a query or claim key, list watches, poll for deltas since a 
         "community"
       ]
     },
+    "EvidenceMedia": {
+      "type": "object",
+      "required": [
+        "mime_type"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "mime_type": {
+          "type": "string"
+        },
+        "uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "caption": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bytes_base64": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inline": {
+          "type": "boolean"
+        }
+      }
+    },
+    "DecisionScreening": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "quarantined": {
+          "type": "boolean"
+        },
+        "injection_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradiction_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradicts_belief_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "ScopeRef": {
       "type": "object",
       "required": [
@@ -4635,6 +5183,13 @@ Create a watch over a query or claim key, list watches, poll for deltas since a 
           "type": "number",
           "minimum": 0
         },
+        "reranked": {
+          "type": "boolean"
+        },
+        "rerank_ms": {
+          "type": "number",
+          "minimum": 0
+        },
         "embedder_id": {
           "type": "string"
         },
@@ -4951,6 +5506,71 @@ Create, list, get, atomically claim, release and submit work orders. A claim is 
         "summary",
         "community"
       ]
+    },
+    "EvidenceMedia": {
+      "type": "object",
+      "required": [
+        "mime_type"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "mime_type": {
+          "type": "string"
+        },
+        "uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "caption": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bytes_base64": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inline": {
+          "type": "boolean"
+        }
+      }
+    },
+    "DecisionScreening": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "quarantined": {
+          "type": "boolean"
+        },
+        "injection_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradiction_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "contradicts_belief_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     },
     "ScopeRef": {
       "type": "object",
@@ -5273,6 +5893,13 @@ Create, list, get, atomically claim, release and submit work orders. A claim is 
           ]
         },
         "latency_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "reranked": {
+          "type": "boolean"
+        },
+        "rerank_ms": {
           "type": "number",
           "minimum": 0
         },

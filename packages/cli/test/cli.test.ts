@@ -6,6 +6,7 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -34,6 +35,7 @@ import {
   type CliRunResult,
   type CortexHttpServer,
 } from "../src/index.ts";
+import { loadModelStackFromEnv } from "../src/model-config.ts";
 
 type Json = Record<string, any>;
 
@@ -88,8 +90,11 @@ function makeEngine(): { engine: CortexEngine; signer: ReturnType<typeof generat
   return { engine, signer };
 }
 
-async function startServer(options: Record<string, unknown> = {}) {
-  const { engine, signer } = makeEngine();
+async function startServer(
+  options: Record<string, unknown> = {},
+  runtime?: { engine: CortexEngine; signer: ReturnType<typeof generateKeypair> },
+) {
+  const { engine, signer } = runtime ?? makeEngine();
   const server = createCortexHttpServer(engine, signer, { port: 0, ...options });
   servers.push(server);
   const info = await server.listen(0, "127.0.0.1");
@@ -906,6 +911,367 @@ describe("http daemon", () => {
 // exported helpers
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// v2 model stack, inspector UI and off-agent curator governance
+// ---------------------------------------------------------------------------
+
+describe("model stack from env", () => {
+  test("unset env stays Tier 0 with zero configured models", () => {
+    const stack = loadModelStackFromEnv({});
+    expect(stack.embedder).toBeUndefined();
+    expect(stack.reranker).toBeUndefined();
+    expect(stack.decisionModel).toBeUndefined();
+    expect(stack.builderLlm).toBeUndefined();
+    expect(stack.summary.mode).toBe("local-deterministic");
+    expect(stack.summary.roles).toEqual([]);
+    expect(stack.summary.egressHosts).toEqual([]);
+  });
+
+  test("four model roles are built from env without leaking keys or URLs in ids", () => {
+    const stack = loadModelStackFromEnv({
+      CORTEX_EMBEDDING_BASE_URL: "http://localhost:4000/v1",
+      CORTEX_EMBEDDING_MODEL: "qwen3-vl-embedding-2b",
+      CORTEX_EMBEDDING_DIM: "2048",
+      CORTEX_EMBEDDING_API_KEY: "embedding-secret",
+      CORTEX_EMBEDDING_MULTIMODAL: "on",
+      CORTEX_RERANK_BASE_URL: "http://localhost:4000/v1",
+      CORTEX_RERANK_MODEL: "qwen3-vl-reranker-2b",
+      CORTEX_RERANK_API_KEY: "rerank-secret",
+      CORTEX_DECISION_BASE_URL: "http://localhost:4000/v1",
+      CORTEX_DECISION_MODEL: "cortex-decide-1",
+      CORTEX_DECISION_API_KEY: "decision-secret",
+      CORTEX_BUILDER_BASE_URL: "http://localhost:4000/v1",
+      CORTEX_BUILDER_MODEL: "deepseek-v4.1-flash",
+      CORTEX_BUILDER_API_KEY: "builder-secret",
+    });
+    expect(stack.embedder?.id).toBe("openai-compatible:qwen3-vl-embedding-2b");
+    expect(stack.reranker?.id).toBe("rerank:qwen3-vl-reranker-2b");
+    expect(stack.decisionModel?.id).toBe("decision:cortex-decide-1");
+    expect(stack.builderLlm).toMatchObject({
+      baseUrl: "http://localhost:4000/v1",
+      model: "deepseek-v4.1-flash",
+      endpointLabel: "http://localhost:4000",
+    });
+    expect(stack.summary.roles).toEqual([
+      "embedder",
+      "reranker",
+      "decisionModel",
+      "builderLlm",
+    ]);
+    expect(stack.summary.egressHosts).toEqual(["http://localhost:4000"]);
+    const summary = JSON.stringify(stack.summary);
+    expect(summary).not.toContain("secret");
+    expect(summary).not.toContain("/v1");
+    expect(() =>
+      loadModelStackFromEnv({ CORTEX_EMBEDDING_BASE_URL: "http://localhost:4000/v1" }),
+    ).toThrow(/CORTEX_EMBEDDING_MODEL/);
+  });
+});
+
+describe("inspector UI mounting", () => {
+  test("GET/HEAD /ui serves HTML with CSP even when /v1 requires an API key", async () => {
+    const { info } = await startServer({ apiKey: "agent-key" });
+
+    for (const path of ["/ui", "/ui/", "/ui/index.html"]) {
+      const response = await fetch(`${info.url}${path}`);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toContain("text/html");
+      const csp = response.headers.get("content-security-policy") ?? "";
+      expect(csp).toContain("script-src");
+      expect(csp).toContain("nonce-");
+      const html = await response.text();
+      expect(html).toContain("Cortex Inspector");
+    }
+
+    const head = await fetch(`${info.url}/ui`, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("content-security-policy")).toContain("script-src");
+
+    // The API surface still enforces the agent key.
+    const noKey = await fetch(`${info.url}/v1/scopes`);
+    expect(noKey.status).toBe(401);
+    const withKey = await fetch(`${info.url}/v1/scopes`, {
+      headers: { "x-api-key": "agent-key" },
+    });
+    expect(withKey.status).toBe(200);
+
+    // `/` stays the daemon's JSON root, not the inspector.
+    const root = await fetch(`${info.url}/`);
+    expect(root.headers.get("content-type")).toContain("application/json");
+  });
+});
+
+describe("curator governance", () => {
+  test("GET /v1/curator/pending lists reviewable beliefs with citations and payloadHash", async () => {
+    const { engine, signer, call } = await startServer();
+    const scope = engine.createScope(
+      {
+        name: "Team Alpha",
+        kind: "team",
+        minDistinctPrincipals: 2,
+        minDistinctEvidenceRoots: 2,
+      },
+      signer,
+    );
+
+    const recorded = await call("POST", "/v1/record", {
+      scope: scope.id,
+      content: "Team Alpha deploys on Tuesday mornings.",
+      sourceUri: "note://deploy-day",
+    });
+    const evidenceId = recorded.json?.evidenceId as string;
+    const asserted = await call("POST", "/v1/assert", {
+      scope: scope.id,
+      content: "Deployments happen Tuesday morning.",
+      claimKey: "deploy-day",
+      derivedFrom: [evidenceId],
+      quotes: ["Team Alpha deploys on Tuesday mornings."],
+    });
+    expect(asserted.json?.standing).toBe("proposed");
+    const beliefId = asserted.json?.beliefId as string;
+    const payloadHash = asserted.json?.belief.payloadHash as string;
+    expect(payloadHash).toMatch(/^[a-f0-9]{64}$/);
+
+    const pending = await call("GET", "/v1/curator/pending");
+    expect(pending.status).toBe(200);
+    expect(pending.json?.counts.proposed).toBeGreaterThanOrEqual(1);
+    const entry = (pending.json?.pending as Json[]).find((item) => item.id === beliefId);
+    expect(entry).toBeDefined();
+    expect(entry?.payloadHash).toBe(payloadHash);
+    expect(entry?.claimKey).toBe("deploy-day");
+    expect(entry?.scopeId).toBe(scope.id);
+    expect(entry?.distinctPrincipals).toBe(1);
+    expect(entry?.distinctEvidenceRoots).toBe(1);
+    const citation = (entry?.citations as Json[])[0] as Json;
+    expect(citation).toMatchObject({
+      evidenceId,
+      parentType: "evidence",
+      sourceUri: "note://deploy-day",
+    });
+    expect(citation.quote).toBe("Team Alpha deploys on Tuesday mornings.");
+
+    const scoped = await call(
+      "GET",
+      `/v1/curator/pending?scope=${encodeURIComponent(scope.id)}`,
+    );
+    expect((scoped.json?.pending as Json[]).length).toBe(1);
+  });
+
+  test("POST /v1/approve rejects the agent API key and accepts the curator token", async () => {
+    const curator = generateKeypair("human:curator", "curator");
+    const { engine, signer, call } = await startServer({
+      apiKey: "agent-key",
+      curatorToken: "curator-secret",
+      curatorSigner: curator,
+    });
+    const recorded = await call(
+      "POST",
+      "/v1/record",
+      { content: "Ledger approvals require a human signer." },
+      { "x-api-key": "agent-key" },
+    );
+    const asserted = await call(
+      "POST",
+      "/v1/assert",
+      {
+        content: "A human signs ledger approvals.",
+        claimKey: "ledger-approval",
+        derivedFrom: [recorded.json?.evidenceId],
+      },
+      { "x-api-key": "agent-key" },
+    );
+    const beliefId = asserted.json?.beliefId as string;
+    const payloadHash = asserted.json?.belief.payloadHash as string;
+
+    const agentOnly = await call("POST", "/v1/approve", {
+      beliefId,
+      payloadHash,
+    }, { "x-api-key": "agent-key" });
+    expect(agentOnly.status).toBe(403);
+    expect(agentOnly.json?.code).toBe("approval.token_required");
+
+    const wrongToken = await call("POST", "/v1/approve", {
+      beliefId,
+      payloadHash,
+    }, { "x-curator-token": "not-the-token" });
+    expect(wrongToken.status).toBe(403);
+
+    const approved = await call("POST", "/v1/approve", {
+      beliefId,
+      payloadHash,
+    }, { "x-curator-token": "curator-secret" });
+    expect(approved.status).toBe(200);
+    expect(approved.json?.approvedBy).toBe(curator.principalId);
+    expect(approved.json?.standing).toBe("accepted");
+    expect(engine.getBelief(beliefId)?.standing).toBe("accepted");
+    expect(signer.principalId).not.toBe(curator.principalId);
+    expect(engine.verifyAuditChain().ok).toBe(true);
+
+    // A hash that is not this payload is refused by the engine.
+    const mismatch = await call("POST", "/v1/approve", {
+      beliefId,
+      payloadHash: "0".repeat(64),
+    }, { "x-curator-token": "curator-secret" });
+    expect(mismatch.status).toBe(403);
+    expect(mismatch.json?.code).toBe("approval.hash_mismatch");
+  });
+
+  test("POST /v1/record carries media and recall honours the rerank flag", async () => {
+    const rerankCalls: Array<{ query: string; documents: string[] }> = [];
+    const engine = new CortexEngine({
+      reranker: {
+        id: "test:cross-encoder",
+        async rerank(query, documents) {
+          rerankCalls.push({ query, documents });
+          return documents.map((_document, index) => ({ index, score: index }));
+        },
+      },
+    });
+    engines.push(engine);
+    const signer = generateKeypair("human:test", "human");
+    engine.registerPrincipal(signer);
+    const { call } = await startServer({}, { engine, signer });
+
+    const recorded = await call("POST", "/v1/record", {
+      content: "Architecture diagram of the partner portal auth flow.",
+      media: {
+        mimeType: "image/png",
+        dataBase64: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64"),
+        caption: "auth flow diagram",
+      },
+    });
+    expect(recorded.status).toBe(200);
+    expect(recorded.json?.evidence.media).toMatchObject({
+      mimeType: "image/png",
+      caption: "auth flow diagram",
+    });
+
+    const reranked = await call("POST", "/v1/recall", {
+      query: "partner portal auth flow diagram",
+      k: 5,
+      rerank: true,
+    });
+    expect(reranked.status).toBe(200);
+    expect(reranked.json?.stats.reranked).toBe(true);
+    expect(rerankCalls.length).toBeGreaterThan(0);
+    expect(rerankCalls[0]?.query).toContain("auth flow");
+
+    const plain = await call("POST", "/v1/recall", {
+      query: "partner portal auth flow diagram",
+      k: 5,
+    });
+    expect(plain.json?.stats.reranked).toBe(false);
+
+    const health = await call("GET", "/health");
+    expect(health.json?.models).toMatchObject({
+      embedder: expect.any(String),
+      reranker: "test:cross-encoder",
+      decisionModel: null,
+    });
+    expect(JSON.stringify(health.json)).not.toContain("http://");
+  });
+});
+
+describe("cli approve, worker and feeders", () => {
+  test("cortex approve promotes a belief with a separate curator keypair", async () => {
+    const dir = tempDir();
+    await cliJson(["init", "--dir", dir]);
+    const evidence = await cliJson([
+      "record",
+      "Human approval is required for ledger changes.",
+      "--dir",
+      dir,
+    ]);
+    const belief = await cliJson([
+      "assert",
+      "--dir",
+      dir,
+      "--claim-key",
+      "ledger-human",
+      "--content",
+      "Ledger changes need a human approver.",
+      "--derived-from",
+      evidence.data.evidenceId as string,
+    ]);
+    const beliefId = belief.data.beliefId as string;
+
+    const approved = await cliJson(["approve", beliefId, "--dir", dir]);
+    expect(approved.result.exitCode).toBe(0);
+    expect(approved.data.approvedBy).toBe("human:curator");
+    expect(approved.data.standing).toBe("accepted");
+    expect(approved.data.payloadHash).toMatch(/^[a-f0-9]{64}$/);
+
+    const curatorFile = join(dir, "curator.json");
+    expect(existsSync(curatorFile)).toBe(true);
+    expect(statSync(curatorFile).mode & 0o777).toBe(0o600);
+    const curator = JSON.parse(readFileSync(curatorFile, "utf8")) as Json;
+    expect(curator.kind).toBe("curator");
+    expect(curator.principalId).toBe("human:curator");
+  });
+
+  test("cortex worker fails cleanly without CORTEX_BUILDER_*", async () => {
+    const dir = tempDir();
+    await cliJson(["init", "--dir", dir]);
+    const result = await runCli(["worker", "--dir", dir, "--json"], {
+      env: { ...process.env, CORTEX_BUILDER_BASE_URL: "", CORTEX_BUILDER_MODEL: "" },
+    });
+    expect(result.exitCode).toBe(2);
+    const envelope = JSON.parse(result.stdout.trim()) as Json;
+    expect(envelope.code).toBe("invalid_request");
+    expect(envelope.error).toContain("CORTEX_BUILDER_BASE_URL");
+  });
+
+  test("cortex ingest-git feeds a committed repository", async () => {
+    const dir = tempDir();
+    await cliJson(["init", "--dir", dir]);
+    const repo = join(tempDir(), "repo");
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(
+      join(repo, "README.md"),
+      "# Cortex\n\nIncremental git ingestion keeps evidence signed and auditable.\n",
+    );
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=Cortex Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "init",
+      ],
+      { cwd: repo },
+    );
+
+    const fed = await cliJson(["ingest-git", repo, "--dir", dir]);
+    expect(fed.result.exitCode).toBe(0);
+    expect(fed.data.initialSync).toBe(true);
+    expect(fed.data.filesAdded).toBeGreaterThanOrEqual(1);
+    expect(fed.data.chunksAdded).toBeGreaterThanOrEqual(1);
+    expect(fed.data.commit).toMatch(/^[a-f0-9]{40}$/);
+  });
+
+  test("cortex watch-dir --once feeds a directory exactly once", async () => {
+    const dir = tempDir();
+    await cliJson(["init", "--dir", dir]);
+    const docs = tempDir();
+    writeFileSync(
+      join(docs, "note.md"),
+      "# Release notes\n\nThe Friday release train is still the default.\n",
+    );
+
+    const fed = await cliJson(["watch-dir", docs, "--dir", dir, "--once"]);
+    expect(fed.result.exitCode).toBe(0);
+    expect(fed.data.mode).toBe("once");
+    expect(fed.data.filesAdded).toBe(1);
+    expect(fed.data.chunksAdded).toBeGreaterThanOrEqual(1);
+  });
+});
+
 describe("cli context", () => {
   test("openCliContext auto-initializes and resolves scope aliases", () => {
     const dir = tempDir();
@@ -915,6 +1281,7 @@ describe("cli context", () => {
       expect(ctx.dbPath).toBe(join(dir, "cortex.db"));
       expect(ctx.engine.getScope(DEFAULT_PRIVATE_SCOPE_ID)).toBeDefined();
       expect(ctx.identity.principalId).toMatch(/^human:/);
+      expect(ctx.models.summary.mode).toBe("local-deterministic");
     } finally {
       ctx.close();
     }

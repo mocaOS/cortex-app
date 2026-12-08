@@ -65,44 +65,27 @@ python3 -m unittest discover -s ops/execution/tests -p 'test_*.py' -v
 
 ## Verified versus claimed
 
-- Verified locally on the integrated `v2` candidate (exit 0 across all suites):
+- Verified locally on the integrated `v2` Slice 2 showcase candidate (exit 0 across all suites):
   - `bun run typecheck`: clean (`tsconfig.base.json`).
-  - `bun run test:ts`: 115 pass, 0 fail (1,037 assertions across `core`, `mcp`, `sdk`, `cli`, `adapters/pi`, `demos/pi-institutional-swarm`, `evals/conformance`).
+  - `bun run test:ts`: all 12 TypeScript test suites pass (`core`, `mcp`, `sdk`, `cli`, `adapters/pi`, `feeders`, `worker`, `apps/inspector`, `demos/pi-institutional-swarm`, `demos/vibecoded-team-wiki`, `evals/conformance`, `evals/live-benchmark`).
   - `bun run test:py`: 157 pass, 0 fail (`evals/tests` 32, `ops/execution/tests` 83, `packages/adapters/hermes/tests` 42).
   - `node apps/skills-portal/scripts/build-manifest.mjs --check`: 16 active, 4 archived, 21 files hashed, byte-identical on rerun.
-  - `bun run demo`: 15/15 gates pass; paired before/after fixed=10, broken=0, delta=+0.833, p=0.001953, offline audit chain 43/43 signatures valid.
-  - `evals/conformance`: 13/13 deletion steps, 20/20 acceptance tests, 5/5 poisoning resistance tests (38/38 positive controls), 0.0% forbidden-hit rate.
-  - Live cross-language E2E: Python Hermes provider ↔ TypeScript `cortex serve` daemon (idempotent v2 fail-closed checkpoint, cascading forget, prefetch-cache invalidation, positive control).
-- Not yet claimed: "operationally observed" (no production deployment yet) or "reconstruction-demonstrated".
-
-## Failures, skips, not run
-
-- `apps/skills-portal` Next.js build is independent of `tsconfig.base.json` (excluded from root typecheck; portal data layer verified via manifest check).
-- Local CPU ONNX embedder (`@huggingface/transformers`), optional reranker/decision hooks, multimodal evidence ingestion, and in-memory binary-vector cache for 100k+ rows are tracked as the next iteration slice.
-
-## Retained scratch and evidence
-
-- Conformance receipts: `evals/conformance/results/conformance-report.{json,md}`.
-- Measurable Pi swarm demo receipts: `demos/pi-institutional-swarm/results/latest-report.{json,md}`.
-
-## Run handoff
-
-- Resume by reading `CLAUDE.md`, `docs/v2/00-INDEX.md`, and this checkpoint.
-
-## Temporary mechanisms and retirement
-
-- None.
+  - `evals/conformance`: **40/40 pass + 40/40 positive controls** (13/13 deletion, 20/20 acceptance, 7/7 poisoning including `/v1/decisions` quarantine & implicit cross-`claimKey` contradiction), 0.0% forbidden-hit rate across 1k/10k/25k records.
+  - On-disk SQLite WAL perf (post bit-vector cache + 2-hop PPR ego-graph): @1k recall p50 **3.80 ms** / p95 **12.4 ms**; @10k recall p50 **25.4 ms** / p95 **49.7 ms** (down from 362 ms); @25k vector leg **1.05 ms** p50.
+  - 60-query Bilingual EN+DE Benchmark (`evals/live-benchmark`): Arm A naive **48.3% (29/60)** → Arm B Tier 0 zero-key local **83.3% (50/60)** → Arm C live 4-model stack (`qwen3-vl-embedding-2b` + `local-rerank` + `local-decision` + `local-agent`) **95.0% (57/60)** (10/10 implicit contradiction, 10/10 poisoning, 10/10 forgetting & abstention, 0% forbidden hits, MRR@5 **0.717**, NDCG@5 **0.880**).
+  - Live Pi Swarm Session (`--live-direct`, `local-agent` + 4-model stack): **10/10 live scorecard checks pass** (14/14 tool calls ok, 8/8 verified citations, 2 contested items surfaced, 0 leaks, compaction checkpoint recorded).
+- Not yet claimed: "operationally observed" (no hosted production deployment yet) or "reconstruction-demonstrated".
 
 ## Completed / remaining obligations
 
-- Completed: Phase 0 specification suite (`docs/v2/00–08`), core engine (`@mocaos/cortex-core`), MCP 2026-07-28 server (`@mocaos/cortex-mcp`), TS SDK (`@mocaos/cortex-client`), CLI/HTTP daemon (`@mocaos/cortex`), Pi extension (`@mocaos/cortex-pi`), Hermes v2 MemoryProvider (`packages/adapters/hermes`), absorbed skills portal (`apps/skills-portal` + `skills/archive`), measurable Pi swarm demo (`demos/pi-institutional-swarm`), deterministic conformance suite (`evals/conformance`), statistical eval toolkit (`evals/lib/stats.py`), and bounded execution-graph runner (`ops/execution/graph_runner.py`).
-- Next slice candidates: (1) local CPU ONNX multilingual embedder + optional HTTP reranker & typed decision hooks (`POST /v1/decisions` / `/v1/rerank`), (2) in-memory binary-quantized bit-vector cache to push 10k–100k recall under 15 ms p95, (3) multimodal (image/PDF) evidence support for VL embedders/rerankers, (4) `cortex worker` scheduled builder loop + live `@earendil-works/pi-coding-agent` SDK benchmark run, (5) read-only graph & curator approval UI.
+- Completed: Phase 0 foundation (`4c95034`) + Slice 2 showcase upgrades (`InMemoryVectorIndex` + 2-hop PPR ego-graph, `HttpDecisionsClient` `/v1/decisions`, `HttpReranker` `/v1/rerank`, multimodal `EvidenceMedia` + crypto-shredding, `OnnxLocalEmbedder`, `apps/inspector` dark-mode Graph Explorer & Curator Workbench mounted at `/ui` + `/v1/approve`, `packages/feeders` Git/Folder delta sync, `packages/worker` Agent-as-Compiler swarm worker, `demos/vibecoded-team-wiki` ADR tracker, `evals/live-benchmark` 60-query EN+DE 3-arm benchmark, `docs/v2/09-MODELS-AND-MULTIMODAL.md`).
+- Next slice candidates: (1) install `@earendil-works/pi-coding-agent` native SDK runtime smoke alongside `--live-direct`, (2) live end-to-end multimodal image/PDF-page recall benchmark on `qwen3-vl-embedding-2b` + `local-rerank`, (3) local CPU ONNX integration test (`granite-97m` / `mozilla-en-de`), (4) hub/S3 peer sync daemon & Hermes plugin catalog attestation PR.
 
 ## Next action
 
-- Owner: maintainer. Selected next action: choose which Phase 1 slice to implement next on branch `v2` (recommended: wire optional reranker + decision-model + in-memory bit-vector cache + live Pi SDK benchmark).
+- Owner: maintainer. Selected next action: showcase `cortex serve` (`/ui` Graph Explorer & Curator Workbench) + `bun run demo` + `evals/live-benchmark` results, or kick off Slice 3 (live multimodal image/PDF benchmark + ONNX CPU test + peer sync daemon).
 
 ## Selected continuation or closure
 
-- Milestone: v2 Phase 0 Foundation — **CLOSED (verified locally)**.
+- Milestone: v2 Showcase Slice 2 — **CLOSED (verified locally + live 4-model router)**.
 - Binding constraints: `main` remains frozen v1; all new iteration lands on branch `v2`.

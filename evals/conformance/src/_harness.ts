@@ -15,6 +15,7 @@ import {
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   generateKeypair,
+  type DecisionModel,
   type PrincipalKeypair,
   type RecallResponse,
   type RebuildResult,
@@ -155,12 +156,15 @@ export interface FixtureOptions {
   kind?: ScopeKind;
   scopeId?: string;
   clock?: Clock;
+  /** Deterministic write-time decision model (injection screen / conflicts). */
+  decisionModel?: DecisionModel;
 }
 
 export function createFixture(options: FixtureOptions = {}): Fixture {
   const clock = options.clock ?? makeClock();
   const engine = new CortexEngine({
     ...(options.dbPath ? { dbPath: options.dbPath } : {}),
+    ...(options.decisionModel ? { decisionModel: options.decisionModel } : {}),
     now: clock.now,
   });
   const human = generateKeypair("human:conformance", "human");

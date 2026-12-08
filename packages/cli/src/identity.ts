@@ -8,7 +8,7 @@
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import {
   generateKeypair,
@@ -18,7 +18,12 @@ import {
   type PrincipalKind,
 } from "@mocaos/cortex-core";
 
-import { DEFAULT_DATA_DIR_NAME, DEFAULT_DB_FILE, DEFAULT_IDENTITY_FILE } from "./version.ts";
+import {
+  DEFAULT_CURATOR_FILE,
+  DEFAULT_DATA_DIR_NAME,
+  DEFAULT_DB_FILE,
+  DEFAULT_IDENTITY_FILE,
+} from "./version.ts";
 
 export interface CortexIdentity extends PrincipalKeypair {
   createdAt: number;
@@ -64,6 +69,11 @@ export function resolveDbPath(
 
 export function identityPath(dataDir: string): string {
   return join(dataDir, DEFAULT_IDENTITY_FILE);
+}
+
+/** Off-agent human/curator keypair path; separate from the agent identity. */
+export function curatorPath(dataDir: string): string {
+  return join(dataDir, DEFAULT_CURATOR_FILE);
 }
 
 export function ensureDataDir(dataDir: string): string {
@@ -121,7 +131,11 @@ function assertIdentity(value: unknown, path: string): CortexIdentity {
 }
 
 export function readIdentity(dataDir: string): CortexIdentity | undefined {
-  const path = identityPath(dataDir);
+  return readKeypairFile(identityPath(dataDir));
+}
+
+/** Read and self-test any `<dataDir>/*.json` principal keypair file. */
+export function readKeypairFile(path: string): CortexIdentity | undefined {
   if (!existsSync(path)) return undefined;
   let parsed: unknown;
   try {
@@ -132,14 +146,18 @@ export function readIdentity(dataDir: string): CortexIdentity | undefined {
   return assertIdentity(parsed, path);
 }
 
-function writeIdentity(dataDir: string, identity: CortexIdentity): void {
-  ensureDataDir(dataDir);
-  const path = identityPath(dataDir);
+function writeKeypairFile(path: string, identity: CortexIdentity): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(identity, null, 2)}\n`, { mode: 0o600 });
   chmodSync(tmp, 0o600);
   renameSync(tmp, path);
   chmodSync(path, 0o600);
+}
+
+function writeIdentity(dataDir: string, identity: CortexIdentity): void {
+  ensureDataDir(dataDir);
+  writeKeypairFile(identityPath(dataDir), identity);
 }
 
 /**
@@ -178,5 +196,41 @@ export function loadOrCreateIdentity(
     createdAt: Date.now(),
   };
   writeIdentity(dataDir, identity);
+  return identity;
+}
+
+/**
+ * Load (or generate once) the off-agent human/curator keypair at
+ * `<dataDir>/curator.json`. It is deliberately separate from `identity.json`:
+ * `cortex approve` signs with this key so the agent principal can never claim
+ * human authority, even when both run on the same machine.
+ */
+export function loadOrCreateCuratorKeypair(
+  dataDir: string,
+  options: IdentityOptions = {},
+): CortexIdentity {
+  ensureDataDir(dataDir);
+  const path = curatorPath(dataDir);
+  if (existsSync(path)) {
+    const existing = readKeypairFile(path) as CortexIdentity;
+    try {
+      chmodSync(path, 0o600);
+    } catch {
+      /* best effort on exotic filesystems */
+    }
+    return existing;
+  }
+  const kind = options.kind ?? "curator";
+  if (!PRINCIPAL_KINDS.includes(kind)) {
+    throw new Error(`unsupported curator principal kind "${kind}"`);
+  }
+  const keypair = generateKeypair(
+    options.principalId?.trim() || "human:curator",
+    kind,
+    options.machineId ?? hostname(),
+    options.ownerPrincipalId,
+  );
+  const identity: CortexIdentity = { ...keypair, createdAt: Date.now() };
+  writeKeypairFile(path, identity);
   return identity;
 }

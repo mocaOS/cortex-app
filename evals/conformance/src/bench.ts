@@ -9,7 +9,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { join } from "node:path";
 
-import { CortexEngine, generateKeypair, type PrincipalKeypair } from "@mocaos/cortex-core";
+import { CortexEngine, bytesToFloat32, generateKeypair, type PrincipalKeypair } from "@mocaos/cortex-core";
 
 import {
   fileSize,
@@ -38,6 +38,17 @@ export interface ArmResult {
   maxCandidates: number;
 }
 
+/**
+ * Per-leg latency. `fts` and `vector` are measured directly on the same
+ * engine, scope and query; `ppr` is the remaining recall wall time and is
+ * documented as such in the method section.
+ */
+export interface LegLatencyStats {
+  fts: LatencyStats;
+  vector: LatencyStats;
+  ppr: LatencyStats;
+}
+
 export interface ScaleResult {
   records: number;
   evidence: number;
@@ -50,12 +61,16 @@ export interface ScaleResult {
   writeToReadable: LatencyStats;
   recall: LatencyStats;
   recallQueries: number;
+  legs: LegLatencyStats;
   arms: ArmResult[];
   dbBytes: number;
   bytesPerRecord: number;
   sourceBytes: number;
   indexBytes: number;
   indexToSourceRatio: number;
+  /** Resident bytes of the in-memory binary vector cache (a pure cache). */
+  residentVectorBytes: number;
+  residentVectorCount: number;
   forbiddenQueries: number;
   forbiddenHits: number;
   forbiddenHitRate: number;
@@ -105,6 +120,9 @@ const SUBJECTS = [
 const PREDICATES = ["owns", "reviews", "operates", "secures", "forecasts"];
 const REGIONS = ["emea", "apac", "amer"];
 const DAYS = ["07", "11", "14", "19", "23", "28"];
+
+/** Mirrors the engine's dense-leg cosine floor so timings match real recall. */
+const VECTOR_MIN_COSINE = 0.15;
 
 function mulberry32(seed: number): () => number {
   let value = seed >>> 0;
@@ -162,7 +180,7 @@ interface ArmAccumulator {
 }
 
 export async function runBenchmark(options: BenchmarkOptions = {}): Promise<BenchmarkReport> {
-  const scales = options.scales ?? [1_000, 10_000];
+  const scales = options.scales ?? [1_000, 10_000, 25_000];
   const queryCount = options.queryCount ?? 40;
   const k = options.k ?? 8;
   const seed = options.seed ?? 0xc0def00d;
@@ -300,6 +318,9 @@ async function runScale(records: number, queryCount: number, k: number, seed: nu
 
     // Recall latency across scopes and the five retrieval arms.
     const recallLatencies: number[] = [];
+    const ftsLatencies: number[] = [];
+    const vectorLatencies: number[] = [];
+    const pprLatencies: number[] = [];
     let forbiddenHits = 0;
     let forbiddenQueries = 0;
     const generalQueries: Array<{ scopeId: string; query: string }> = [];
@@ -315,7 +336,8 @@ async function runScale(records: number, queryCount: number, k: number, seed: nu
     for (const { scopeId, query } of generalQueries) {
       const startedAt = performance.now();
       const response = await engine.recall({ scopeId, query, k });
-      recallLatencies.push(performance.now() - startedAt);
+      const recallMs = performance.now() - startedAt;
+      recallLatencies.push(recallMs);
       const leaked = response.items.some(
         (item) =>
           item.content.toLowerCase().includes("zephyrquill") ||
@@ -324,9 +346,37 @@ async function runScale(records: number, queryCount: number, k: number, seed: nu
       );
       if (leaked) forbiddenHits += 1;
       forbiddenQueries += 1;
+
+      // Leg-isolated timings on the same engine, scope and query.
+      const ftsStartedAt = performance.now();
+      const ftsCounts = ftsLegCounts(engine, scopeId, query);
+      const ftsMs = performance.now() - ftsStartedAt;
+      ftsLatencies.push(ftsMs);
+
+      const vectorStartedAt = performance.now();
+      const shortlistK = Math.max(64, k * 12);
+      const queryVector = engine.embedder.embedSync
+        ? engine.embedder.embedSync(query)
+        : await engine.embedder.embed(query);
+      engine.vectorIndex.search({
+        scopeId,
+        embedderId: engine.embedder.id,
+        dim: queryVector.length,
+        vector: queryVector,
+        topK: shortlistK,
+        shortlistK,
+        minCosine: VECTOR_MIN_COSINE,
+        exactVectors: (candidates) => loadExactVectors(engine, candidates),
+      });
+      const vectorMs = performance.now() - vectorStartedAt;
+      vectorLatencies.push(vectorMs);
+
+      // Remainder of the recall wall time: ego-graph build + PageRank + fusion.
+      pprLatencies.push(Math.max(0, recallMs - ftsMs - vectorMs));
+
       const legCandidates: Array<[string, number]> = [
-        ["fts-evidence", ftsMatches(engine, scopeId, query, "evidence_fts")],
-        ["fts-belief", ftsMatches(engine, scopeId, query, "belief_fts")],
+        ["fts-evidence", ftsCounts.evidence],
+        ["fts-belief", ftsCounts.beliefs],
         ["dense-vector", response.stats.vector.candidates],
         ["hipporag-2-ppr", response.stats.ppr.candidates],
         ["rrf-fusion-rerank", response.stats.fusedCandidates],
@@ -366,6 +416,7 @@ async function runScale(records: number, queryCount: number, k: number, seed: nu
         "SELECT COALESCE(SUM(LENGTH(child_id) + LENGTH(parent_id)), 0) AS n FROM derivations",
       );
     const storedRecords = Math.max(1, counts.evidence + counts.beliefs);
+    const resident = engine.vectorIndex.stats();
     const armResults: ArmResult[] = [...arms.values()].map((accumulator) => ({
       arm: accumulator.arm,
       queriesWithHits: accumulator.queriesWithHits,
@@ -385,12 +436,19 @@ async function runScale(records: number, queryCount: number, k: number, seed: nu
       writeToReadable: latencyStats(writeToReadable),
       recall: latencyStats(recallLatencies),
       recallQueries: forbiddenQueries,
+      legs: {
+        fts: latencyStats(ftsLatencies),
+        vector: latencyStats(vectorLatencies),
+        ppr: latencyStats(pprLatencies),
+      },
       arms: armResults,
       dbBytes,
       bytesPerRecord: round(dbBytes / storedRecords, 1),
       sourceBytes,
       indexBytes,
       indexToSourceRatio: sourceBytes === 0 ? 0 : round(indexBytes / sourceBytes, 2),
+      residentVectorBytes: resident.binaryBytes,
+      residentVectorCount: resident.vectors,
       forbiddenQueries,
       forbiddenHits,
       forbiddenHitRate: forbiddenQueries === 0 ? 0 : round((forbiddenHits / forbiddenQueries) * 100, 1),
@@ -409,7 +467,44 @@ function scalar(engine: CortexEngine, sql: string): number {
   }
 }
 
-/** Raw FTS match count for one arm, capped at the engine's per-leg limit. */
+/** Raw FTS match counts for both FTS legs, capped at the engine's per-leg limit. */
+function ftsLegCounts(
+  engine: CortexEngine,
+  scopeId: string,
+  query: string,
+): { evidence: number; beliefs: number } {
+  return {
+    evidence: ftsMatches(engine, scopeId, query, "evidence_fts"),
+    beliefs: ftsMatches(engine, scopeId, query, "belief_fts"),
+  };
+}
+
+/** Batch exact-vector read, mirroring the engine's dense stage-2 rescore. */
+function loadExactVectors(
+  engine: CortexEngine,
+  candidates: Array<{ itemType: "evidence" | "belief"; itemId: string }>,
+): Map<string, Float32Array> {
+  const map = new Map<string, Float32Array>();
+  const ids = [...new Set(candidates.map((candidate) => candidate.itemId))];
+  if (ids.length === 0) return map;
+  try {
+    const placeholders = ids.map(() => "?").join(", ");
+    const rows = engine.db
+      .prepare(`SELECT owner_id, float FROM vectors WHERE owner_id IN (${placeholders})`)
+      .all<{ owner_id: string; float: Uint8Array }>(...ids);
+    const byOwner = new Map<string, Float32Array>();
+    for (const row of rows) byOwner.set(row.owner_id, bytesToFloat32(row.float));
+    for (const candidate of candidates) {
+      const vector = byOwner.get(candidate.itemId);
+      if (vector) map.set(`${candidate.itemType}:${candidate.itemId}`, vector);
+    }
+  } catch {
+    // A missing exact copy falls back to the cached Int8 rescore.
+  }
+  return map;
+}
+
+/** Raw FTS match count for one FTS table. */
 function ftsMatches(
   engine: CortexEngine,
   scopeId: string,
@@ -460,6 +555,19 @@ export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
     );
   }
   lines.push("");
+  lines.push("### Per-leg recall latency");
+  lines.push("");
+  lines.push(
+    "| Records | FTS p50/p95/p99 (ms) | Vector p50/p95/p99 (ms) | PPR p50/p95/p99 (ms) | Total recall p50/p95/p99 (ms) |",
+  );
+  lines.push("| ---: | ---: | ---: | ---: | ---: |");
+  for (const scale of report.scales) {
+    const { fts, vector, ppr } = scale.legs;
+    lines.push(
+      `| ${scale.records} | ${fts.p50}/${fts.p95}/${fts.p99} | ${vector.p50}/${vector.p95}/${vector.p99} | ${ppr.p50}/${ppr.p95}/${ppr.p99} | ${scale.recall.p50}/${scale.recall.p95}/${scale.recall.p99} |`,
+    );
+  }
+  lines.push("");
   for (const scale of report.scales) {
     lines.push(`## Retrieval arms at ${scale.records} records (${scale.recallQueries} queries)`);
     lines.push("");
@@ -482,6 +590,9 @@ export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
     "- Five retrieval arms are the engine's own legs: FTS evidence, FTS belief, dense vector shortlist, HippoRAG-2 personalized PageRank, and RRF fusion/rerank.",
   );
   lines.push(
+    "- Per-leg milliseconds are leg-isolated on the same engine, scope and query: FTS = the two bm25 `MATCH` queries; vector = query embedding + binary-bit shortlist scan + exact Float32 rescore via the in-memory `InMemoryVectorIndex`; PPR = the recall wall remainder (2-hop ego-graph build + personalized PageRank + RRF fusion + payload assembly).",
+  );
+  lines.push(
     "- `write→readable` is measured from write start until the first recall that serves the new row. `forbidden-hit rate` counts any recall query that returns the shredded record.",
   );
   lines.push("");
@@ -489,7 +600,7 @@ export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
 }
 
 if (import.meta.main) {
-  const report = await runBenchmark({ scales: [1_000, 10_000], queryCount: 40, includeConformance: true });
+  const report = await runBenchmark({ scales: [1_000, 10_000, 25_000], queryCount: 40, includeConformance: true });
   const markdown = renderBenchmarkMarkdown(report);
   const resultsDir = join(import.meta.dir, "..", "results");
   mkdirSync(resultsDir, { recursive: true });

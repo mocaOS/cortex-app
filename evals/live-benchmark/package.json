@@ -1,0 +1,17 @@
+{
+  "name": "@mocaos/cortex-live-benchmark",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "description": "60-query bilingual (EN+DE) institutional swarm benchmark: naive flat memory vs Cortex v2 Tier 0 vs Cortex v2 full four-model stack.",
+  "license": "Apache-2.0",
+  "scripts": {
+    "start": "bun run src/runner.ts",
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@mocaos/cortex-core": "workspace:*",
+    "@mocaos/cortex-worker": "workspace:*"
+  }
+}

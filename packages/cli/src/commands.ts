@@ -11,18 +11,29 @@ import { resolve } from "node:path";
 
 import {
   CortexEngine,
+  CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   type PrincipalKind,
 } from "@mocaos/cortex-core";
+import { FolderFeeder, GitFeeder } from "@mocaos/cortex-feeders";
+import {
+  OpenAICompatibleCompilerClient,
+  SwarmCompilerWorker,
+} from "@mocaos/cortex-worker";
 
 import { UsageError, toErrorEnvelope } from "./errors.ts";
 import {
   ensureDataDir,
+  loadOrCreateCuratorKeypair,
   loadOrCreateIdentity,
   resolveDataDir,
   resolveDbPath,
   type CortexIdentity,
 } from "./identity.ts";
+import {
+  loadModelStackFromEnv,
+  type ModelStack,
+} from "./model-config.ts";
 import {
   createCortexHttpServer,
   createScopeFromPayload,
@@ -59,6 +70,8 @@ const BOOLEAN_FLAGS = new Set([
   "include-collections",
   "quiet",
   "pretty",
+  "once",
+  "work-orders",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -202,6 +215,8 @@ export interface CliContext {
   identity: CortexIdentity;
   engine: CortexEngine;
   scopeId: string;
+  env: Record<string, string | undefined>;
+  models: ModelStack;
   close(): void;
 }
 
@@ -218,7 +233,13 @@ export function openCliContext(options: CliContextOptions = {}): CliContext {
     principalId: options.principalId ?? env.CORTEX_PRINCIPAL_ID,
     kind: (env.CORTEX_PRINCIPAL_KIND as PrincipalKind | undefined) ?? undefined,
   });
-  const engine = new CortexEngine({ dbPath });
+  const models = loadModelStackFromEnv(env);
+  const engine = new CortexEngine({
+    dbPath,
+    ...(models.embedder ? { embedder: models.embedder } : {}),
+    ...(models.reranker ? { reranker: models.reranker } : {}),
+    ...(models.decisionModel ? { decisionModel: models.decisionModel } : {}),
+  });
   engine.registerPrincipal(identity);
   const scopeId = resolveScopeId(
     engine,
@@ -231,6 +252,8 @@ export function openCliContext(options: CliContextOptions = {}): CliContext {
     identity,
     engine,
     scopeId,
+    env,
+    models,
     close: () => engine.close(),
   };
 }
@@ -331,6 +354,10 @@ Commands:
   watch [list|add|intent|handoff] Local watches, intents and handoffs
   scopes [list|create]        Inspect or create scopes
   verify                      Verify the Ed25519 audit hash chain offline
+  approve <beliefId>          Off-agent human approval of one exact payloadHash
+  worker                      Drain governed work orders with CORTEX_BUILDER_*
+  ingest-git <repoPath>       Feed a git repository into signed evidence
+  watch-dir <dirPath>         Feed a directory once (--once) or continuously
   export-md <outDir>          Export the scope as an OKF v0.2 Markdown vault
   import-v1 <zipOrDir>        Import a Cortex v1 library losslessly
 
@@ -362,6 +389,15 @@ Forget options:
 
 Serve options:
   --port <n> --host <addr> --api-key <key>
+  --curator-token <token> --curator-id <principal>   (off-agent approval)
+
+Approve options:
+  --curator-id <principal>    Curator principal id (default human:curator)
+
+Worker / feeder options:
+  --concurrency <n> --max-tokens <n> --max-orders <n>
+  --work-orders               Enqueue extract_graph work orders while feeding
+  --once                      Run one folder sync instead of watching
 
 Import options:
   --dry-run --include-collections
@@ -782,6 +818,211 @@ async function commandImport(
 }
 
 // ---------------------------------------------------------------------------
+// curator approval, swarm worker and feeders
+// ---------------------------------------------------------------------------
+
+/**
+ * `cortex approve <beliefId>` — off-agent human approval.
+ *
+ * Loads (or generates once) the separate curator keypair at
+ * `<dataDir>/curator.json`, binds the approval to the belief's exact
+ * `payloadHash`, and appends a signed `belief.approve` audit entry. The agent
+ * identity is never used as the approver.
+ */
+async function commandApprove(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  stdin: JsonObject,
+): Promise<CommandOutcome> {
+  const beliefId =
+    args.positionals[0] ??
+    flag(args, "belief", "belief-id") ??
+    (textFrom(stdin["beliefId"]) || textFrom(stdin["belief_id"]) || undefined);
+  if (!beliefId) throw new UsageError("approve requires <beliefId>");
+  const curatorId =
+    flag(args, "curator-id", "curatorId") ??
+    ctx.env.CORTEX_CURATOR_ID?.trim() ??
+    "human:curator";
+
+  const belief = ctx.engine.getBelief(beliefId);
+  if (!belief) throw new CortexError("belief.not_found", `belief ${beliefId} does not exist`);
+  const curator = loadOrCreateCuratorKeypair(ctx.dataDir, {
+    principalId: curatorId,
+    kind: "curator",
+  });
+  ctx.engine.registerPrincipal(curator);
+  const approved = ctx.engine.approveBelief(beliefId, belief.payloadHash, curator);
+  return {
+    data: {
+      command: "approve",
+      beliefId,
+      scopeId: belief.scopeId,
+      standing: approved.belief.standing,
+      approvedBy: approved.approvedBy,
+      payloadHash: belief.payloadHash,
+      auditHash: approved.auditHash,
+    },
+    text: `Approved ${beliefId} by ${approved.approvedBy} → standing=${approved.belief.standing}`,
+  };
+}
+
+/**
+ * `cortex worker` — run one bounded swarm-compiler pass over governed work
+ * orders using the env-configured builder model (`CORTEX_BUILDER_*`).
+ */
+async function commandWorker(
+  args: ParsedInvocation,
+  ctx: CliContext,
+): Promise<CommandOutcome> {
+  const builder = ctx.models.builderLlm;
+  if (!builder) {
+    throw new UsageError(
+      "cortex worker requires CORTEX_BUILDER_BASE_URL and CORTEX_BUILDER_MODEL " +
+        "(optionally CORTEX_BUILDER_API_KEY); unset means Tier 0 with no builder model",
+    );
+  }
+  const llm = new OpenAICompatibleCompilerClient({
+    baseUrl: builder.baseUrl,
+    model: builder.model,
+    ...(builder.apiKey ? { apiKey: builder.apiKey } : {}),
+    endpointLabel: builder.endpointLabel,
+  });
+  const worker = new SwarmCompilerWorker({
+    engine: ctx.engine,
+    signer: ctx.identity,
+    llm,
+    scopeId: ctx.scopeId,
+    concurrency: integerFlag(args, "concurrency") ?? 2,
+    maxTokensPerRun: integerFlag(args, "max-tokens") ?? 50_000,
+    maxOrdersPerRun: integerFlag(args, "max-orders") ?? 20,
+  });
+  const summary = await worker.runOnce();
+  return {
+    data: { command: "worker", ...summary },
+    text:
+      `Worker ${summary.stopReason} in ${ctx.scopeId}: ${summary.processed} orders, ` +
+      `${summary.beliefsCreated} beliefs, ${summary.tokensUsed} tokens ` +
+      `(model ${summary.builderModel} @ ${summary.builderEndpoint})`,
+  };
+}
+
+function formatFolderStats(stats: {
+  root: string;
+  filesScanned: number;
+  chunksAdded: number;
+  chunksForgotten: number;
+  workOrdersCreated: number;
+  elapsedMs: number;
+}): string {
+  return (
+    `Synced ${stats.root}: ${stats.chunksAdded} chunks added, ` +
+    `${stats.chunksForgotten} forgotten (${stats.filesScanned} files scanned, ` +
+    `${stats.workOrdersCreated} work orders, ${stats.elapsedMs}ms)`
+  );
+}
+
+function formatGitStats(stats: {
+  repoDir: string;
+  repoName: string;
+  commit: string | null;
+  initialSync: boolean;
+  commitUnchanged: boolean;
+  filesScanned: number;
+  chunksAdded: number;
+  chunksForgotten: number;
+  workOrdersCreated: number;
+  elapsedMs: number;
+}): string {
+  const commit = stats.commit ? stats.commit.slice(0, 12) : "no-commit";
+  const mode = stats.initialSync
+    ? "initial"
+    : stats.commitUnchanged
+      ? "unchanged"
+      : "delta";
+  return (
+    `Synced git://${stats.repoName}@${commit} (${mode}): ${stats.chunksAdded} chunks added, ` +
+    `${stats.chunksForgotten} forgotten (${stats.filesScanned} files, ` +
+    `${stats.workOrdersCreated} work orders, ${stats.elapsedMs}ms)`
+  );
+}
+
+/** `cortex ingest-git <repoPath>` — incremental, retraction-aware git feeder. */
+async function commandIngestGit(
+  args: ParsedInvocation,
+  ctx: CliContext,
+): Promise<CommandOutcome> {
+  const repoPath = args.positionals[0] ?? flag(args, "repo", "path", "repo-path");
+  if (!repoPath) throw new UsageError("ingest-git requires <repoPath>");
+  const feeder = new GitFeeder({
+    repoDir: resolve(repoPath),
+    engine: ctx.engine,
+    signer: ctx.identity,
+    scopeId: ctx.scopeId,
+    enqueueWorkOrders: bool(args, "work-orders"),
+  });
+  const stats = await feeder.sync();
+  return {
+    data: { command: "ingest-git", scopeId: ctx.scopeId, ...stats },
+    text: formatGitStats(stats),
+  };
+}
+
+/**
+ * `cortex watch-dir <dirPath>` — one incremental folder sync (`--once`) or a
+ * debounced watcher that keeps the scope current until SIGINT/SIGTERM.
+ */
+async function commandWatchDir(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  io: CliRunIO,
+  wantsJson: boolean,
+): Promise<CommandOutcome> {
+  const dirPath = args.positionals[0] ?? flag(args, "path", "dir-path");
+  if (!dirPath) throw new UsageError("watch-dir requires <dirPath>");
+  const feeder = new FolderFeeder({
+    root: resolve(dirPath),
+    engine: ctx.engine,
+    signer: ctx.identity,
+    scopeId: ctx.scopeId,
+    enqueueWorkOrders: bool(args, "work-orders"),
+  });
+
+  if (bool(args, "once")) {
+    const stats = await feeder.sync();
+    return {
+      data: { command: "watch-dir", scopeId: ctx.scopeId, mode: "once", ...stats },
+      text: formatFolderStats(stats),
+    };
+  }
+
+  const emit = (stats: Awaited<ReturnType<FolderFeeder["sync"]>>): void => {
+    const data = { success: true, command: "watch-dir", scopeId: ctx.scopeId, mode: "watch", ...stats };
+    io.stdout?.(wantsJson ? `${JSON.stringify(data)}\n` : `${formatFolderStats(stats)}\n`);
+  };
+  const watcher = feeder.watch({
+    onSync: emit,
+    onError: (error) => io.stderr?.(`cortex: watch-dir ${String(error)}\n`),
+  });
+  const first = await feeder.sync();
+  emit(first);
+  await new Promise<void>((resolvePromise) => {
+    const shutdown = (): void => {
+      process.off("SIGINT", shutdown);
+      process.off("SIGTERM", shutdown);
+      watcher.close();
+      resolvePromise();
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  });
+  return {
+    data: { command: "watch-dir", scopeId: ctx.scopeId, mode: "watch", stopped: true },
+    text: "",
+    silent: true,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // runner
 // ---------------------------------------------------------------------------
 
@@ -840,8 +1081,19 @@ async function commandServe(
   const port = integerFlag(args, "port") ?? DEFAULT_PORT;
   const host = flag(args, "host") ?? DEFAULT_HOST;
   const apiKey = flag(args, "api-key", "apiKey") ?? env.CORTEX_API_KEY;
+  // Off-agent human governance: a separate curator keypair + separate token.
+  // The agent X-API-Key is never accepted on POST /v1/approve.
+  const curatorId = flag(args, "curator-id") ?? env.CORTEX_CURATOR_ID ?? "human:curator";
+  const curator = loadOrCreateCuratorKeypair(ctx.dataDir, {
+    principalId: curatorId,
+    kind: "curator",
+  });
+  ctx.engine.registerPrincipal(curator);
+  const curatorToken = flag(args, "curator-token") ?? env.CORTEX_CURATOR_TOKEN;
   const server = createCortexHttpServer(ctx.engine, ctx.identity, {
     ...(apiKey ? { apiKey } : {}),
+    ...(curatorToken ? { curatorToken } : {}),
+    curatorSigner: curator,
     defaultScopeId: ctx.scopeId,
     port,
     host,
@@ -858,14 +1110,18 @@ async function commandServe(
     url: info.url,
     host: info.host,
     port: info.port,
+    ui: `${info.url}/ui`,
     scopeId: ctx.scopeId,
     principalId: ctx.identity.principalId,
+    curatorId: curator.principalId,
+    curatorTokenRequired: Boolean(curatorToken),
+    models: ctx.models.summary,
     health: healthBody(httpContext(ctx)),
   };
   io.stdout?.(
     wantsJson
       ? `${JSON.stringify(body)}\n`
-      : `Cortex daemon listening on ${info.url} (scope ${ctx.scopeId})\n`,
+      : `Cortex daemon listening on ${info.url} (scope ${ctx.scopeId}, UI ${info.url}/ui)\n`,
   );
   await new Promise<void>((resolvePromise) => {
     const shutdown = (): void => {
@@ -980,6 +1236,22 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       case "verify": {
         ctx = openCliContext(contextOptions);
         return output(commandVerify(ctx));
+      }
+      case "approve": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandApprove(args, ctx, stdin));
+      }
+      case "worker": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandWorker(args, ctx));
+      }
+      case "ingest-git": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandIngestGit(args, ctx));
+      }
+      case "watch-dir": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandWatchDir(args, ctx, io, wantsJson));
       }
       case "export-md":
       case "export": {

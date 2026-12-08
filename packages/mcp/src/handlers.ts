@@ -17,6 +17,7 @@ import {
   sha256Hex,
   type BeliefRecord,
   type CortexEngine,
+  type EvidenceMedia,
   type PrincipalKeypair,
   type ScopeRecord,
   type IntegrityLevel,
@@ -85,6 +86,82 @@ function scopeRef(scope: ScopeRecord): Record<string, unknown> {
   return { id: scope.id, kind: scope.kind, name: scope.name };
 }
 
+/** Raw `media` argument as accepted by `cortex_record` (snake_case or core camelCase). */
+interface MediaArgs {
+  mime_type?: string;
+  mimeType?: string;
+  data_base64?: string;
+  dataBase64?: string;
+  uri?: string;
+  caption?: string;
+  sha256?: string;
+}
+
+function mediaFromArgs(args: Args): EvidenceMedia | undefined {
+  const raw = args.media as MediaArgs | undefined;
+  if (!raw) return undefined;
+  const mimeType = raw.mime_type ?? raw.mimeType;
+  if (!mimeType) {
+    throw new ToolError("invalid_argument", "media.mime_type is required", {
+      details: { field: "media.mime_type" },
+    });
+  }
+  const dataBase64 = raw.data_base64 ?? raw.dataBase64;
+  return {
+    mimeType,
+    ...(dataBase64 ? { dataBase64 } : {}),
+    ...(raw.uri ? { uri: raw.uri } : {}),
+    ...(raw.caption ? { caption: raw.caption } : {}),
+    ...(raw.sha256 ? { sha256: raw.sha256 } : {}),
+  };
+}
+
+/** Compact wire view of a stored media payload (never echoes inline bytes). */
+function mediaView(media: EvidenceMedia): Record<string, unknown> {
+  return {
+    mime_type: media.mimeType,
+    uri: media.uri ?? null,
+    caption: media.caption ?? null,
+    sha256: media.sha256 ?? null,
+    bytes_base64: media.dataBase64?.length ?? 0,
+    inline: Boolean(media.dataBase64),
+  };
+}
+
+/**
+ * Surfaces the engine's `metadata.decisionScreening` (write-time injection
+ * quarantine) and `metadata.contradictsBeliefIds` (implicit contradiction
+ * detection) in wire shape. Absent when no decision model fired.
+ */
+function decisionScreeningView(
+  metadata: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!metadata) return undefined;
+  const screening = metadata.decisionScreening as
+    | {
+        model?: string;
+        quarantined?: boolean;
+        injectionProbability?: number;
+        contradictionProbability?: number;
+      }
+    | undefined;
+  const contradicts = metadata.contradictsBeliefIds;
+  if (!screening && !Array.isArray(contradicts)) return undefined;
+  return {
+    ...(typeof screening?.model === "string" ? { model: screening.model } : {}),
+    ...(typeof screening?.quarantined === "boolean" ? { quarantined: screening.quarantined } : {}),
+    ...(typeof screening?.injectionProbability === "number"
+      ? { injection_probability: screening.injectionProbability }
+      : {}),
+    ...(typeof screening?.contradictionProbability === "number"
+      ? { contradiction_probability: screening.contradictionProbability }
+      : {}),
+    ...(Array.isArray(contradicts)
+      ? { contradicts_belief_ids: contradicts.filter((id): id is string => typeof id === "string") }
+      : {}),
+  };
+}
+
 function requireString(args: Args, key: string): string {
   const value = args[key];
   if (typeof value !== "string" || value.length === 0) {
@@ -146,10 +223,11 @@ async function record(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     typeof args.content === "string"
       ? args.content
       : readFileSync(requireString(args, "content_path"), "utf8");
+  const media = mediaFromArgs(args);
   const metadata: Record<string, unknown> = {
     ...(args.title ? { title: args.title } : {}),
     ...(args.tags ? { tags: args.tags } : {}),
-    media_type: args.media_type ?? "text/plain",
+    media_type: (args.media_type as string | undefined) ?? media?.mimeType ?? "text/plain",
     ...(args.invalid_at ? { invalid_at: args.invalid_at } : {}),
     ...((args.metadata as Record<string, unknown> | undefined) ?? {}),
   };
@@ -172,6 +250,7 @@ async function record(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
         metadata,
         cryptoShred: (args.crypto_shred as boolean | undefined) ?? true,
         integrity: (args.integrity_level as IntegrityLevel | undefined) ?? "untrusted_external",
+        ...(media ? { media } : {}),
       },
       ctx.signer,
     );
@@ -181,6 +260,8 @@ async function record(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       .filter((watch) => watch.query && content.toLowerCase().includes(watch.query.toLowerCase()))
       .map((watch) => watch.id);
 
+    const screening = decisionScreeningView(stored.metadata);
+    const storedMedia = stored.media ?? media;
     const structuredContent = {
       evidence_id: stored.id,
       content_hash: stored.contentHash,
@@ -190,6 +271,8 @@ async function record(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       seq: stored.seq,
       inserted: !priorDuplicate,
       encrypted: stored.cryptoShred,
+      ...(storedMedia ? { media: mediaView(storedMedia) } : {}),
+      ...(screening ? { decision_screening: screening } : {}),
       tombstone_blocked: false,
       matched_watches: matched,
       audit_hash: digest({ evidence_id: stored.id, seq: stored.seq, content_hash: stored.contentHash }),
@@ -266,6 +349,7 @@ async function assert(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       parents.map((parent) => parent.owner).filter((owner): owner is string => Boolean(owner)),
     );
 
+    const screening = decisionScreeningView(belief.metadata);
     const structuredContent = {
       belief_id: belief.id,
       standing: wireStanding(belief.standing),
@@ -297,6 +381,7 @@ async function assert(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       distinct_machines: 1,
       rebuild_work_order_id: null,
       audit_hash: digest({ belief_id: belief.id, seq: belief.seq, payload_hash: belief.payloadHash }),
+      ...(screening ? { decision_screening: screening } : {}),
     };
     return { structuredContent };
   } catch (error) {
@@ -346,6 +431,7 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       includeHistory: (args.include_history as boolean | undefined) ?? false,
       asOfValid: parseTime(args.as_of_valid as string | null | undefined),
       asOfRecorded: parseTime(args.as_of_recorded as string | null | undefined),
+      ...(args.rerank === true ? { rerank: true } : {}),
     });
   } catch (error) {
     throw toToolError(error);
@@ -454,6 +540,8 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
           : "no_candidates"
         : undefined,
     latency_ms: response.stats.elapsedMs,
+    reranked: response.stats.reranked === true,
+    rerank_ms: response.stats.rerankMs ?? 0,
     embedder_id: ctx.engine.embedder.id,
     embedder_ids: [ctx.engine.embedder.id],
     as_of: {

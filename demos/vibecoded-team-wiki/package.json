@@ -1,0 +1,17 @@
+{
+  "name": "@mocaos/demo-vibecoded-adr",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "description": "Vibecoded engineering ADR & team knowledge tracker built only on @mocaos/cortex-client",
+  "license": "Apache-2.0",
+  "scripts": {
+    "demo": "bun run src/run.ts",
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@mocaos/cortex-client": "workspace:*",
+    "@mocaos/cortex-core": "workspace:*"
+  }
+}
