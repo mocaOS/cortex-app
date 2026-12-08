@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cortex/tiers@1",
+  "title": "Project tier binding",
+  "description": "Which concrete model each tier name means in one project and harness. Kept by the project (for example .cortex/tiers.json), read by `python3 -m ops.execution.graph_runner plan --tiers`. A binding names what the project configured; it is not proof that the harness runs it, which the NodeResult `model` records.",
+  "type": "object",
+  "required": ["schema", "tiers"],
+  "properties": {
+    "schema": { "const": "cortex/tiers@1" },
+    "harness": { "type": "string", "description": "the harness this binding was written for" },
+    "orchestrator": {
+      "type": "object",
+      "required": ["model"],
+      "properties": {
+        "model": { "type": "string", "minLength": 1 },
+        "context_window": { "type": "integer", "minimum": 1000, "description": "used to compute the harness compaction setting from the graph's context budget" }
+      }
+    },
+    "tiers": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "enum": ["cheap", "standard", "strong"] },
+      "additionalProperties": {
+        "type": "object",
+        "required": ["model"],
+        "properties": {
+          "model": { "type": "string", "minLength": 1, "description": "model id in the harness's own format, e.g. provider/model for OpenCode" },
+          "agent": { "type": "string", "description": "the configured agent or subagent that carries this model in the harness" },
+          "cost": { "type": "string", "description": "free text, e.g. 'local, no per-token cost' or a price note with its date" },
+          "context_window": { "type": "integer", "minimum": 1000 },
+          "data": { "type": "string", "description": "where data sent to this model goes, e.g. 'stays on the local network'" }
+        }
+      }
+    }
+  }
+}

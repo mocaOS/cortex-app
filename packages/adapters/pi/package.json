@@ -1,0 +1,41 @@
+{
+  "name": "@mocaos/cortex-pi",
+  "version": "2.0.0-alpha.1",
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Cortex v2 institutional memory for Pi — signed evidence, evidence-first recall, watch deltas, and durable pre-compaction checkpoints.",
+  "keywords": [
+    "pi-package",
+    "cortex",
+    "knowledge-graph",
+    "memory",
+    "mcp"
+  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  },
+  "dependencies": {
+    "@mocaos/cortex-core": "workspace:*"
+  },
+  "scripts": {
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  }
+}

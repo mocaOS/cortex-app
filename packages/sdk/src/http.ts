@@ -1,0 +1,526 @@
+/**
+ * Remote Cortex client over plain `fetch`.
+ *
+ * Zero dependencies beyond the platform. Works against a local daemon or a
+ * shared team hub and speaks the same `/v1/*` JSON surface the MCP server and
+ * the Python adapter expose, so a route implemented once is callable everywhere.
+ */
+
+import {
+  DEFAULT_PRIVATE_SCOPE_ID,
+} from "@mocaos/cortex-core";
+import type {
+  BeliefRecord,
+  CreateScopeInput,
+  EvidenceRecord,
+  ForgetResult,
+  GraphInspectQuery,
+  GraphInspectResult,
+  PrincipalKeypair,
+  RecallResponse,
+  ScopeRecord,
+  VerifyAuditResult,
+  WatchRecord,
+  WhyNode,
+  WorkOrder,
+  WorkOrderListFilter,
+} from "@mocaos/cortex-core";
+
+import {
+  SDK_VERSION,
+  type AssertInput,
+  type CortexClientInterface,
+  type CortexHealth,
+  type CortexHttpOptions,
+  type ForgetRequest,
+  type HttpFetch,
+  type RecallInput,
+  type RecordInput,
+  type WatchInput,
+  type WorkOrderInput,
+} from "./types.ts";
+
+/** Typed failure raised by the remote client. */
+export class CortexHttpError extends Error {
+  readonly code: string;
+  readonly status?: number;
+  readonly method: string;
+  readonly path: string;
+  readonly detail?: string;
+  readonly retryable: boolean;
+
+  constructor(
+    message: string,
+    init: {
+      code: string;
+      method: string;
+      path: string;
+      status?: number;
+      detail?: string;
+      retryable?: boolean;
+      cause?: unknown;
+    },
+  ) {
+    super(message, init.cause !== undefined ? { cause: init.cause } : undefined);
+    this.name = "CortexHttpError";
+    this.code = init.code;
+    this.method = init.method;
+    this.path = init.path;
+    this.retryable = init.retryable ?? false;
+    if (init.status !== undefined) this.status = init.status;
+    if (init.detail !== undefined) this.detail = init.detail;
+  }
+}
+
+const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_MAX_RETRIES = 2;
+const DEFAULT_RETRY_BASE_DELAY_MS = 100;
+const MAX_DETAIL_CHARS = 400;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function asObject(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function unwrapList<T>(payload: unknown, keys: string[]): T[] {
+  if (Array.isArray(payload)) return payload as T[];
+  const obj = asObject(payload);
+  if (obj) {
+    for (const key of keys) {
+      const value = obj[key];
+      if (Array.isArray(value)) return value as T[];
+    }
+  }
+  return [];
+}
+
+function unwrapOne<T>(payload: unknown, keys: string[]): T {
+  const obj = asObject(payload);
+  if (obj) {
+    for (const key of keys) {
+      const value = obj[key];
+      if (value !== undefined) return value as T;
+    }
+  }
+  return payload as T;
+}
+
+function withoutUndefined(record: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (value !== undefined) out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * Remote Cortex client. Create with `new CortexHttpClient({ baseUrl })`.
+ */
+export class CortexHttpClient implements CortexClientInterface {
+  readonly mode = "http" as const;
+  readonly baseUrl: string;
+
+  private readonly apiKey?: string;
+  private readonly fetchImpl: HttpFetch;
+  private readonly timeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly retryBaseDelayMs: number;
+  private readonly extraHeaders: Record<string, string>;
+  private readonly defaultScopeId: string;
+
+  constructor(options: CortexHttpOptions) {
+    if (!options || !options.baseUrl) {
+      throw new CortexHttpError("CortexHttpClient requires a baseUrl", {
+        code: "invalid_options",
+        method: "CONSTRUCTOR",
+        path: "",
+      });
+    }
+    this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.apiKey = options.apiKey;
+    const globalFetch = (globalThis as { fetch?: HttpFetch }).fetch;
+    const impl = options.fetch ?? globalFetch;
+    if (!impl) {
+      throw new CortexHttpError("no fetch implementation available", {
+        code: "invalid_options",
+        method: "CONSTRUCTOR",
+        path: "",
+      });
+    }
+    this.fetchImpl = impl;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.maxRetries = Math.max(0, options.maxRetries ?? DEFAULT_MAX_RETRIES);
+    this.retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+    this.extraHeaders = options.headers ?? {};
+    this.defaultScopeId = options.scopeId ?? DEFAULT_PRIVATE_SCOPE_ID;
+  }
+
+  // ---- introspection ----
+
+  async health(): Promise<CortexHealth> {
+    const payload = await this.request<Record<string, unknown>>("GET", "/health");
+    return {
+      ...payload,
+      ok: payload.ok !== false,
+      mode: "http",
+      version: typeof payload.version === "string" ? payload.version : SDK_VERSION,
+    } as CortexHealth;
+  }
+
+  // ---- evidence & beliefs ----
+
+  async record(input: RecordInput, _signer?: PrincipalKeypair): Promise<EvidenceRecord> {
+    const body = withoutUndefined({
+      scope: input.scopeId ?? this.defaultScopeId,
+      content: input.content,
+      source_uri: input.sourceUri,
+      source_class: input.sourceClass,
+      asserted_by: input.assertedBy,
+      valid_at: input.validAt,
+      retrieved_at: input.retrievedAt,
+      recorded_at: input.recordedAt,
+      metadata: input.metadata,
+      crypto_shred: input.cryptoShred,
+      integrity: input.integrity,
+      evidence_id: input.evidenceId,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/record", body);
+    return unwrapOne<EvidenceRecord>(payload, ["evidence", "record", "result"]);
+  }
+
+  async recall(request: RecallInput): Promise<RecallResponse> {
+    const body = withoutUndefined({
+      scope: request.scopeId ?? this.defaultScopeId,
+      query: request.query,
+      k: request.k,
+      max_tokens: request.maxTokens,
+      min_standing: request.minStanding,
+      include_history: request.includeHistory,
+      as_of_valid: request.asOfValid,
+      as_of_recorded: request.asOfRecorded,
+      embedder_id: request.embedderId,
+      min_relevance: request.minRelevance,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/recall", body);
+    return unwrapOne<RecallResponse>(payload, ["recall", "result"]);
+  }
+
+  async assert(input: AssertInput, _signer?: PrincipalKeypair): Promise<BeliefRecord> {
+    const body = withoutUndefined({
+      scope: input.scopeId ?? this.defaultScopeId,
+      content: input.content,
+      kind: input.kind,
+      operation: input.operation,
+      claim_key: input.claimKey,
+      derived_from: input.derivedFrom,
+      quotes: input.quotes,
+      entities: input.entities,
+      relations: input.relations,
+      valid_at: input.validAt,
+      invalid_at: input.invalidAt,
+      builder_model: input.builderModel,
+      builder_endpoint: input.builderEndpoint,
+      approved_by_human: input.approvedByHuman,
+      metadata: input.metadata,
+      belief_id: input.beliefId,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/assert", body);
+    return unwrapOne<BeliefRecord>(payload, ["belief", "result"]);
+  }
+
+  async forget(input: ForgetRequest, _signer?: PrincipalKeypair): Promise<ForgetResult> {
+    const body = withoutUndefined({
+      scope: input.scopeId ?? this.defaultScopeId,
+      evidence_id: input.evidenceId,
+      belief_id: input.beliefId,
+      value: input.value,
+      reason: input.reason,
+      crypto_shred: input.cryptoShred,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/forget", body);
+    return unwrapOne<ForgetResult>(payload, ["forget", "result"]);
+  }
+
+  // ---- graph ----
+
+  async graph(scopeId?: string, query?: GraphInspectQuery): Promise<GraphInspectResult> {
+    const params: Record<string, string | number | undefined> = {
+      scope: scopeId ?? this.defaultScopeId,
+      entity: query?.entity,
+      belief_id: query?.beliefId,
+      depth: query?.depth,
+    };
+    const payload = await this.request<unknown>("GET", `/v1/graph${queryString(params)}`);
+    return unwrapOne<GraphInspectResult>(payload, ["graph", "result"]);
+  }
+
+  /** Same inspection over `POST /v1/graph`, for servers that prefer bodies. */
+  async graphPost(scopeId?: string, query?: GraphInspectQuery): Promise<GraphInspectResult> {
+    const body = withoutUndefined({
+      scope: scopeId ?? this.defaultScopeId,
+      entity: query?.entity,
+      belief_id: query?.beliefId,
+      depth: query?.depth,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/graph", body);
+    return unwrapOne<GraphInspectResult>(payload, ["graph", "result"]);
+  }
+
+  async why(beliefId: string, scopeId?: string): Promise<WhyNode | undefined> {
+    const result = await this.graph(scopeId, { beliefId });
+    return result.why;
+  }
+
+  // ---- scopes ----
+
+  async listScopes(): Promise<ScopeRecord[]> {
+    const payload = await this.request<unknown>("GET", "/v1/scopes");
+    return unwrapList<ScopeRecord>(payload, ["scopes", "items", "result"]);
+  }
+
+  async createScope(input: CreateScopeInput, _signer?: PrincipalKeypair): Promise<ScopeRecord> {
+    const body = withoutUndefined({
+      id: input.id,
+      name: input.name,
+      kind: input.kind,
+      min_distinct_principals: input.minDistinctPrincipals,
+      min_distinct_evidence_roots: input.minDistinctEvidenceRoots,
+      require_human_approval: input.requireHumanApproval,
+      allowed_models: input.allowedModels,
+      allowed_endpoints: input.allowedEndpoints,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/scopes", body);
+    return unwrapOne<ScopeRecord>(payload, ["scope", "result"]);
+  }
+
+  // ---- watches ----
+
+  async createWatch(input: WatchInput, _signer?: PrincipalKeypair): Promise<WatchRecord> {
+    const body = withoutUndefined({
+      scope: input.scopeId ?? this.defaultScopeId,
+      query: input.query,
+      active: input.active,
+      watch_id: input.watchId,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/watch", body);
+    return unwrapOne<WatchRecord>(payload, ["watch", "result"]);
+  }
+
+  async listWatches(scopeId?: string): Promise<WatchRecord[]> {
+    const payload = await this.request<unknown>(
+      "GET",
+      `/v1/watch${queryString({ scope: scopeId ?? this.defaultScopeId })}`,
+    );
+    return unwrapList<WatchRecord>(payload, ["watches", "items", "result"]);
+  }
+
+  // ---- work orders ----
+
+  async listWorkOrders(scopeId?: string, filter?: WorkOrderListFilter): Promise<WorkOrder[]> {
+    const payload = await this.request<unknown>(
+      "GET",
+      `/v1/work${queryString({
+        scope: scopeId ?? this.defaultScopeId,
+        status: filter?.status,
+        kind: filter?.kind,
+        lease_owner: filter?.leaseOwner,
+      })}`,
+    );
+    return unwrapList<WorkOrder>(payload, ["workOrders", "work_orders", "items", "result"]);
+  }
+
+  async createWorkOrder(input: WorkOrderInput, _signer?: PrincipalKeypair): Promise<WorkOrder> {
+    const body = withoutUndefined({
+      action: "create",
+      scope: input.scopeId ?? this.defaultScopeId,
+      kind: input.kind,
+      operation: input.operation,
+      work_order_id: input.workOrderId,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/work", body);
+    return unwrapOne<WorkOrder>(payload, ["workOrder", "work_order", "result"]);
+  }
+
+  async claimWorkOrder(
+    workOrderId: string,
+    ttlMs?: number,
+    _signer?: PrincipalKeypair,
+  ): Promise<WorkOrder> {
+    const body = withoutUndefined({
+      action: "claim",
+      scope: this.defaultScopeId,
+      work_order_id: workOrderId,
+      ttl_ms: ttlMs,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/work", body);
+    return unwrapOne<WorkOrder>(payload, ["workOrder", "work_order", "result"]);
+  }
+
+  async submitWorkOrder(
+    workOrderId: string,
+    result: Record<string, unknown> = {},
+    _signer?: PrincipalKeypair,
+  ): Promise<WorkOrder> {
+    const body = {
+      action: "submit",
+      scope: this.defaultScopeId,
+      work_order_id: workOrderId,
+      result,
+    };
+    const payload = await this.request<unknown>("POST", "/v1/work", body);
+    return unwrapOne<WorkOrder>(payload, ["workOrder", "work_order", "result"]);
+  }
+
+  // ---- integrity ----
+
+  async verifyAudit(): Promise<VerifyAuditResult> {
+    const payload = await this.request<unknown>("POST", "/v1/verify", {});
+    return unwrapOne<VerifyAuditResult>(payload, ["verify", "result"]);
+  }
+
+  close(): void {
+    // Stateless HTTP client: nothing to release.
+  }
+
+  // ---- transport ----
+
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: Record<string, unknown>,
+  ): Promise<T> {
+    let lastError: CortexHttpError | undefined;
+    for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
+      if (attempt > 0) await delay(this.retryBaseDelayMs * 2 ** (attempt - 1));
+      try {
+        return await this.attempt<T>(method, path, body);
+      } catch (error) {
+        const httpError =
+          error instanceof CortexHttpError
+            ? error
+            : new CortexHttpError(`Cortex request failed: ${String(error)}`, {
+                code: "request_failed",
+                method,
+                path,
+                cause: error,
+              });
+        if (!httpError.retryable || attempt === this.maxRetries) throw httpError;
+        lastError = httpError;
+      }
+    }
+    throw (
+      lastError ??
+      new CortexHttpError("Cortex request failed", { code: "request_failed", method, path })
+    );
+  }
+
+  private async attempt<T>(
+    method: string,
+    path: string,
+    body?: Record<string, unknown>,
+  ): Promise<T> {
+    const url = `${this.baseUrl}${path}`;
+    const controller = new AbortController();
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timeoutHandle = setTimeout(() => {
+        controller.abort();
+        reject(
+          new CortexHttpError(`Cortex ${method} ${path} timed out after ${this.timeoutMs}ms`, {
+            code: "timeout",
+            method,
+            path,
+          }),
+        );
+      }, this.timeoutMs);
+    });
+
+    let response: Response;
+    try {
+      const init: RequestInit = {
+        method,
+        headers: this.headers(body !== undefined),
+        signal: controller.signal,
+      };
+      if (body !== undefined) init.body = JSON.stringify(body);
+      response = await Promise.race([this.fetchImpl(url, init), timeout]);
+    } catch (error) {
+      if (error instanceof CortexHttpError) throw error;
+      throw new CortexHttpError(`Cortex ${method} ${path} unreachable`, {
+        code: controller.signal.aborted ? "timeout" : "network_error",
+        method,
+        path,
+        retryable: !controller.signal.aborted,
+        cause: error,
+      });
+    } finally {
+      if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+    }
+
+    const text = await response.text();
+    if (response.status >= 500) {
+      throw new CortexHttpError(`Cortex ${method} ${path} returned HTTP ${response.status}`, {
+        code: "server_error",
+        method,
+        path,
+        status: response.status,
+        detail: text.slice(0, MAX_DETAIL_CHARS),
+        retryable: true,
+      });
+    }
+    if (!response.ok) {
+      throw new CortexHttpError(
+        `Cortex ${method} ${path} failed with HTTP ${response.status}`,
+        {
+          code: "http_error",
+          method,
+          path,
+          status: response.status,
+          detail: text.slice(0, MAX_DETAIL_CHARS),
+          retryable: false,
+        },
+      );
+    }
+    if (text.trim().length === 0) return {} as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch (error) {
+      throw new CortexHttpError(`Cortex ${method} ${path} returned non-JSON`, {
+        code: "invalid_json",
+        method,
+        path,
+        detail: text.slice(0, MAX_DETAIL_CHARS),
+        cause: error,
+      });
+    }
+  }
+
+  private headers(hasBody: boolean): Record<string, string> {
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "User-Agent": `cortex-sdk/${SDK_VERSION}`,
+    };
+    if (hasBody) headers["Content-Type"] = "application/json";
+    if (this.apiKey) headers["X-API-Key"] = this.apiKey;
+    for (const [key, value] of Object.entries(this.extraHeaders)) {
+      headers[key] = value;
+    }
+    return headers;
+  }
+}
+
+function queryString(params: Record<string, string | number | undefined>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) search.set(key, String(value));
+  }
+  const encoded = search.toString();
+  return encoded ? `?${encoded}` : "";
+}

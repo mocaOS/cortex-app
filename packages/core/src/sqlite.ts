@@ -1,0 +1,198 @@
+/**
+ * Universal embedded SQLite wrapper.
+ *
+ * Uses `bun:sqlite` when running on Bun and `node:sqlite` (`DatabaseSync`) on
+ * Node 22+. No native npm build addons, no Docker, no external service.
+ */
+
+import { createRequire } from "node:module";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+
+export type SqlValue = null | number | string | bigint | Uint8Array;
+
+export interface RunResult {
+  changes: number;
+  lastInsertRowid: number | bigint;
+}
+
+export interface Statement {
+  run(...params: SqlValue[]): RunResult;
+  get<T = Record<string, unknown>>(...params: SqlValue[]): T | undefined;
+  all<T = Record<string, unknown>>(...params: SqlValue[]): T[];
+  finalize(): void;
+}
+
+export type SqliteDriver = "bun:sqlite" | "node:sqlite";
+
+export interface DatabaseHandle {
+  readonly driver: SqliteDriver;
+  readonly path: string;
+  exec(sql: string): void;
+  prepare(sql: string): Statement;
+  transaction<T>(fn: () => T): T;
+  close(): void;
+}
+
+type DatabaseCtor = new (path: string) => {
+  exec(sql: string): void;
+  prepare(sql: string): {
+    run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint };
+    get(...params: unknown[]): unknown;
+    all(...params: unknown[]): unknown[];
+    finalize?(): void;
+  };
+  close(): void;
+};
+
+const requireFromHere = createRequire(import.meta.url);
+
+function isBunRuntime(): boolean {
+  return typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
+}
+
+function loadDatabaseCtor(): { ctor: DatabaseCtor; driver: SqliteDriver } {
+  const errors: string[] = [];
+  if (isBunRuntime()) {
+    try {
+      const mod = requireFromHere("bun:sqlite") as { Database: DatabaseCtor };
+      return { ctor: mod.Database, driver: "bun:sqlite" };
+    } catch (err) {
+      errors.push(`bun:sqlite: ${(err as Error).message}`);
+    }
+  }
+  try {
+    const mod = requireFromHere("node:sqlite") as { DatabaseSync: DatabaseCtor };
+    return { ctor: mod.DatabaseSync, driver: "node:sqlite" };
+  } catch (err) {
+    errors.push(`node:sqlite: ${(err as Error).message}`);
+  }
+  if (!isBunRuntime()) {
+    try {
+      const mod = requireFromHere("bun:sqlite") as { Database: DatabaseCtor };
+      return { ctor: mod.Database, driver: "bun:sqlite" };
+    } catch (err) {
+      errors.push(`bun:sqlite: ${(err as Error).message}`);
+    }
+  }
+  throw new Error(
+    `Cortex core requires Bun (bun:sqlite) or Node 22+ (node:sqlite): ${errors.join("; ")}`,
+  );
+}
+
+function normalizeValue(value: unknown): SqlValue {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new TypeError("Cannot bind non-finite number to SQLite");
+    return value;
+  }
+  if (typeof value === "string" || typeof value === "bigint") return value;
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "object") return JSON.stringify(value);
+  throw new TypeError(`Cannot bind value of type ${typeof value} to SQLite`);
+}
+
+class UniversalDatabase implements DatabaseHandle {
+  readonly driver: SqliteDriver;
+  readonly path: string;
+  private readonly db: InstanceType<DatabaseCtor>;
+  private readonly cache = new Map<string, Statement>();
+  private depth = 0;
+  private closed = false;
+
+  constructor(path: string) {
+    const { ctor, driver } = loadDatabaseCtor();
+    if (path !== ":memory:" && !path.startsWith("file:")) {
+      mkdirSync(dirname(path), { recursive: true });
+    }
+    this.driver = driver;
+    this.path = path;
+    this.db = new ctor(path);
+    this.exec("PRAGMA journal_mode = WAL");
+    this.exec("PRAGMA foreign_keys = ON");
+    this.exec("PRAGMA busy_timeout = 5000");
+    this.exec("PRAGMA synchronous = NORMAL");
+    this.exec("PRAGMA temp_store = MEMORY");
+  }
+
+  exec(sql: string): void {
+    this.db.exec(sql);
+  }
+
+  prepare(sql: string): Statement {
+    const cached = this.cache.get(sql);
+    if (cached) return cached;
+    const raw = this.db.prepare(sql);
+    const stmt: Statement = {
+      run: (...params: SqlValue[]) => {
+        const result = raw.run(...params);
+        return { changes: Number(result.changes), lastInsertRowid: result.lastInsertRowid };
+      },
+      get: <T = Record<string, unknown>>(...params: SqlValue[]) => {
+        return raw.get(...params) as T | undefined;
+      },
+      all: <T = Record<string, unknown>>(...params: SqlValue[]) => {
+        return raw.all(...params) as T[];
+      },
+      finalize: () => {
+        raw.finalize?.();
+      },
+    };
+    this.cache.set(sql, stmt);
+    return stmt;
+  }
+
+  transaction<T>(fn: () => T): T {
+    if (this.depth > 0) {
+      const savepoint = `cortex_sp_${this.depth}`;
+      this.exec(`SAVEPOINT ${savepoint}`);
+      this.depth += 1;
+      try {
+        const result = fn();
+        this.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        return result;
+      } catch (err) {
+        this.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+        this.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        throw err;
+      } finally {
+        this.depth -= 1;
+      }
+    }
+    this.exec("BEGIN IMMEDIATE");
+    this.depth = 1;
+    try {
+      const result = fn();
+      this.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        this.exec("ROLLBACK");
+      } catch {
+        // transaction may already be rolled back by SQLite
+      }
+      throw err;
+    } finally {
+      this.depth = 0;
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const stmt of this.cache.values()) stmt.finalize();
+    this.cache.clear();
+    this.db.close();
+  }
+}
+
+export function openDatabase(path = ":memory:"): DatabaseHandle {
+  return new UniversalDatabase(path);
+}
+
+/** Bind helper that turns undefined/boolean/Date/object into legal SQLite values. */
+export function bindParams(params: unknown[]): SqlValue[] {
+  return params.map(normalizeValue);
+}

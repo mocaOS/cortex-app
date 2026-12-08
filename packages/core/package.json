@@ -1,0 +1,17 @@
+{
+  "name": "@mocaos/cortex-core",
+  "version": "2.0.0-alpha.1",
+  "type": "module",
+  "description": "Cortex v2 core engine — accountable institutional knowledge graph on embedded SQLite",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit"
+  }
+}

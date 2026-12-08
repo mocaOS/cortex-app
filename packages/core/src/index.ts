@@ -1,0 +1,16 @@
+/**
+ * @mocaos/cortex-core — public surface.
+ *
+ * One governed write gateway, embedded SQLite, signed evidence, cascading
+ * correction, scope-filtered hybrid recall, replica sync and OKF projection.
+ */
+
+export * from "./types.ts";
+export * from "./sqlite.ts";
+export * from "./crypto.ts";
+export * from "./embedder.ts";
+export * from "./ppr.ts";
+export * from "./gateway.ts";
+export * from "./engine.ts";
+export * from "./okf.ts";
+export * from "./v1.ts";

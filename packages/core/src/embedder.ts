@@ -1,0 +1,291 @@
+/**
+ * Pluggable embeddings with a zero-download deterministic multilingual default.
+ *
+ * Every stored vector records `embedder_id` + `dim`; vectors from different
+ * embedders are never compared (stamped-embedder rule).
+ */
+
+export interface Embedder {
+  id: string;
+  dim: number;
+  embed(text: string): Promise<Float32Array>;
+  embedBatch(texts: string[]): Promise<Float32Array[]>;
+  /** Optional synchronous fast-path used by write-heavy callers. */
+  embedSync?(text: string): Float32Array;
+}
+
+const WORD_WEIGHT = 1;
+const GRAM_WEIGHT = 0.45;
+const MIN_GRAM = 3;
+const MAX_GRAM = 5;
+
+function fnv1a(input: string, seed = 0x811c9dc5): number {
+  let hash = seed >>> 0;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function l2Normalize(vec: Float32Array): Float32Array {
+  let sum = 0;
+  for (let i = 0; i < vec.length; i += 1) {
+    const v = vec[i] ?? 0;
+    sum += v * v;
+  }
+  if (sum === 0) return vec;
+  const inv = 1 / Math.sqrt(sum);
+  for (let i = 0; i < vec.length; i += 1) {
+    vec[i] = (vec[i] ?? 0) * inv;
+  }
+  return vec;
+}
+
+/**
+ * Deterministic char 3-5 gram + word token feature hashing.
+ * Works offline for English and German (umlauts folded by NFKC/casefold),
+ * runs in well under 0.2ms for typical passages, dim=256 => 32-byte binary code.
+ */
+export class DeterministicMultilingualEmbedder implements Embedder {
+  readonly id = "cortex-ngram-hash-v2@256";
+  readonly dim: number = 256;
+
+  constructor(dim = 256) {
+    if (!Number.isInteger(dim) || dim <= 0 || dim % 32 !== 0) {
+      throw new Error("DeterministicMultilingualEmbedder: dim must be a positive multiple of 32");
+    }
+    this.dim = dim;
+  }
+
+  embedSync(text: string): Float32Array {
+    const vec = new Float32Array(this.dim);
+    const normalized = String(text ?? "")
+      .normalize("NFKC")
+      .toLowerCase();
+    const words = normalized.match(/[\p{L}\p{N}]+/gu) ?? [];
+
+    const add = (feature: string, weight: number, salt: string): void => {
+      const h1 = fnv1a(`${salt}:${feature}`);
+      const h2 = fnv1a(`${salt}:${feature}`, 0x9e3779b9);
+      const index = h1 % this.dim;
+      const signum = (h2 & 0x10000) === 0 ? 1 : -1;
+      vec[index] = (vec[index] ?? 0) + signum * weight;
+    };
+
+    for (const word of words) {
+      add(`w:${word}`, WORD_WEIGHT, "word");
+      const padded = `_${word}_`;
+      const max = Math.min(MAX_GRAM, padded.length);
+      for (let n = MIN_GRAM; n <= max; n += 1) {
+        for (let i = 0; i + n <= padded.length; i += 1) {
+          add(padded.slice(i, i + n), GRAM_WEIGHT / (n - 2), "gram");
+        }
+      }
+    }
+
+    // Light global shape signal for very short inputs.
+    if (words.length > 0) {
+      add(`len:${Math.min(words.length, 64)}`, 0.15, "shape");
+      add(`first:${words[0]}`, 0.2, "shape");
+    }
+
+    return l2Normalize(vec);
+  }
+
+  async embed(text: string): Promise<Float32Array> {
+    return this.embedSync(text);
+  }
+
+  async embedBatch(texts: string[]): Promise<Float32Array[]> {
+    return texts.map((text) => this.embedSync(text));
+  }
+}
+
+export interface HttpEmbedderOptions {
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+  id?: string;
+  dim?: number;
+  timeoutMs?: number;
+  headers?: Record<string, string>;
+}
+
+/**
+ * Adapter for any OpenAI-compatible embedding server (local or remote),
+ * including ONNX/candle sidecars. Records a distinct `id` so its vectors are
+ * never mixed with the built-in deterministic embedder.
+ */
+export class HttpOpenAIEmbedder implements Embedder {
+  readonly id: string;
+  dim: number;
+  private readonly endpoint: string;
+  private readonly model: string;
+  private readonly apiKey?: string;
+  private readonly timeoutMs: number;
+  private readonly extraHeaders: Record<string, string>;
+
+  constructor(options: HttpEmbedderOptions) {
+    if (!options.baseUrl) throw new Error("HttpOpenAIEmbedder: baseUrl required");
+    if (!options.model) throw new Error("HttpOpenAIEmbedder: model required");
+    this.endpoint = options.baseUrl.replace(/\/+$/u, "") + "/embeddings";
+    this.model = options.model;
+    this.apiKey = options.apiKey;
+    this.dim = options.dim ?? 0;
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.extraHeaders = options.headers ?? {};
+    this.id = options.id ?? `openai-compatible:${options.model}`;
+  }
+
+  async embed(text: string): Promise<Float32Array> {
+    const [vector] = await this.embedBatch([text]);
+    if (!vector) throw new Error("HttpOpenAIEmbedder: empty response");
+    return vector;
+  }
+
+  async embedBatch(texts: string[]): Promise<Float32Array[]> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        ...this.extraHeaders,
+      };
+      if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
+      const response = await fetch(this.endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model: this.model, input: texts }),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        throw new Error(`HttpOpenAIEmbedder: HTTP ${response.status} ${await response.text()}`);
+      }
+      const payload = (await response.json()) as {
+        data?: Array<{ index?: number; embedding?: number[] }>;
+      };
+      const rows = payload.data ?? [];
+      if (rows.length !== texts.length) {
+        throw new Error(
+          `HttpOpenAIEmbedder: expected ${texts.length} embeddings, received ${rows.length}`,
+        );
+      }
+      const sorted = [...rows].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+      const vectors = sorted.map((row) => l2Normalize(Float32Array.from(row.embedding ?? [])));
+      const first = vectors[0];
+      if (first) this.dim = first.length;
+      return vectors;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/** Binary quantization: 256 dims => 8 uint32s => 32 bytes. */
+export function quantizeBinary(vec: Float32Array): Uint32Array {
+  const words = Math.ceil(vec.length / 32);
+  const out = new Uint32Array(words);
+  for (let i = 0; i < vec.length; i += 1) {
+    if ((vec[i] ?? 0) > 0) {
+      const word = i >>> 5;
+      out[word] = ((out[word] ?? 0) | (1 << (i & 31))) >>> 0;
+    }
+  }
+  return out;
+}
+
+export function popcount32(value: number): number {
+  let x = value >>> 0;
+  x -= (x >>> 1) & 0x55555555;
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  x = (x + (x >>> 4)) & 0x0f0f0f0f;
+  return Math.imul(x, 0x01010101) >>> 24;
+}
+
+export function hammingDistance(a: Uint32Array, b: Uint32Array): number {
+  const len = Math.min(a.length, b.length);
+  let distance = 0;
+  for (let i = 0; i < len; i += 1) {
+    distance += popcount32((a[i] ?? 0) ^ (b[i] ?? 0));
+  }
+  return distance;
+}
+
+export function quantizeInt8(vec: Float32Array): Int8Array {
+  const out = new Int8Array(vec.length);
+  let maxAbs = 0;
+  for (let i = 0; i < vec.length; i += 1) {
+    const abs = Math.abs(vec[i] ?? 0);
+    if (abs > maxAbs) maxAbs = abs;
+  }
+  if (maxAbs === 0) return out;
+  const scale = 127 / maxAbs;
+  for (let i = 0; i < vec.length; i += 1) {
+    const scaled = Math.round((vec[i] ?? 0) * scale);
+    out[i] = Math.max(-127, Math.min(127, scaled));
+  }
+  return out;
+}
+
+export function cosineInt8(a: Int8Array, b: Int8Array): number {
+  const len = Math.min(a.length, b.length);
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < len; i += 1) {
+    const x = a[i] ?? 0;
+    const y = b[i] ?? 0;
+    dot += x * y;
+    na += x * x;
+    nb += y * y;
+  }
+  if (na === 0 || nb === 0) return 0;
+  return dot / Math.sqrt(na * nb);
+}
+
+export function cosineFloat32(a: Float32Array, b: Float32Array): number {
+  if (a.length !== b.length) return 0;
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i] ?? 0;
+    const y = b[i] ?? 0;
+    dot += x * y;
+    na += x * x;
+    nb += y * y;
+  }
+  if (na === 0 || nb === 0) return 0;
+  return dot / Math.sqrt(na * nb);
+}
+
+export function float32ToBytes(vec: Float32Array): Uint8Array {
+  return new Uint8Array(vec.buffer.slice(vec.byteOffset, vec.byteOffset + vec.byteLength));
+}
+
+export function bytesToFloat32(bytes: Uint8Array): Float32Array {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Float32Array(copy.buffer, 0, Math.floor(copy.byteLength / 4));
+}
+
+export function uint32ToBytes(words: Uint32Array): Uint8Array {
+  return new Uint8Array(words.buffer.slice(words.byteOffset, words.byteOffset + words.byteLength));
+}
+
+export function bytesToUint32(bytes: Uint8Array): Uint32Array {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Uint32Array(copy.buffer, 0, Math.floor(copy.byteLength / 4));
+}
+
+export function int8ToBytes(vec: Int8Array): Uint8Array {
+  return new Uint8Array(vec.buffer.slice(vec.byteOffset, vec.byteOffset + vec.byteLength));
+}
+
+export function bytesToInt8(bytes: Uint8Array): Int8Array {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Int8Array(copy.buffer, 0, copy.byteLength);
+}

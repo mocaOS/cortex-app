@@ -1,0 +1,472 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #0a0a0a;
+  --fg: #fafafa;
+  --dim: #737373;
+  --accent: #ff9500;
+  --border: #262626;
+  --border-hover: #404040;
+  --card: #0f0f0f;
+  --hover: #1a1a1a;
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: "Inter Tight", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    "Liberation Mono", monospace;
+  line-height: 1.6;
+  padding: 2.5rem 1.5rem 4rem;
+  max-width: 62rem;
+  margin: 0 auto;
+}
+
+h1,
+h2,
+h3 {
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border-width: 0;
+}
+
+.site-header {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 2rem;
+  margin-bottom: 2.5rem;
+}
+
+.site-header h1 {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  font-size: clamp(2rem, 5vw, 3rem);
+  margin: 0.5rem 0 1rem;
+}
+
+.eyebrow {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.7rem;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+
+.lede {
+  color: var(--dim);
+  max-width: 48rem;
+  margin-bottom: 0.75rem;
+}
+
+.lede strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.meta-line {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.75rem;
+  color: var(--dim);
+  margin-top: 0.75rem;
+}
+
+.hero-logo {
+  width: 1.75rem;
+  height: 1.75rem;
+  flex-shrink: 0;
+  display: block;
+}
+
+.hero-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1.25rem;
+  margin-bottom: 2.5rem;
+}
+
+.skill-card {
+  border: 1px solid var(--border);
+  background: var(--card);
+  padding: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.hero-card {
+  border-color: var(--accent);
+}
+
+.hero-card-alt {
+  border-color: var(--border-hover);
+}
+
+.card-label {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.65rem;
+  letter-spacing: 0.2em;
+  color: var(--dim);
+}
+
+.card-title {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 1.25rem;
+}
+
+.skill-desc {
+  color: var(--dim);
+  font-size: 0.9rem;
+}
+
+.card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: auto;
+  padding-top: 0.5rem;
+}
+
+.ghost-button,
+.copy-button {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.72rem;
+  letter-spacing: 0.04em;
+  background: transparent;
+  cursor: pointer;
+  padding: 0.4rem 0.65rem;
+  border: 1px solid var(--border-hover);
+  color: var(--fg);
+}
+
+.ghost-button {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.ghost-button:hover {
+  background: var(--accent);
+  color: var(--bg);
+}
+
+.copy-button {
+  color: var(--dim);
+}
+
+.copy-button:hover {
+  color: var(--fg);
+  border-color: var(--fg);
+}
+
+.skill-section {
+  margin-bottom: 2.5rem;
+}
+
+.section-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.section-heading h2 {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.75rem;
+  letter-spacing: 0.2em;
+  color: var(--accent);
+}
+
+.section-heading p {
+  font-size: 0.75rem;
+  color: var(--dim);
+  text-align: right;
+}
+
+.skill-list {
+  list-style: none;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.skill-item {
+  border: 1px solid var(--border);
+  background: var(--card);
+  padding: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  transition: border-color 0.15s;
+}
+
+.skill-item:hover {
+  border-color: var(--border-hover);
+}
+
+.skill-open {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  background: none;
+  border: none;
+  padding: 0;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.skill-title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.skill-name {
+  font-weight: 700;
+  font-size: 1rem;
+  letter-spacing: -0.01em;
+}
+
+.version-badge {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.62rem;
+  letter-spacing: 0.1em;
+  color: var(--accent);
+  border: 1px solid var(--border);
+  padding: 0.05rem 0.35rem;
+}
+
+.muted-badge {
+  color: var(--dim);
+  text-transform: uppercase;
+}
+
+.archived-section .section-heading h2 {
+  color: var(--dim);
+}
+
+.archived-item {
+  background: transparent;
+}
+
+.archive-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.72rem;
+  color: var(--dim);
+}
+
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.85);
+  z-index: 100;
+  padding: 2rem;
+  overflow: auto;
+}
+
+.modal-content {
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  max-width: 820px;
+  margin: 0 auto;
+  padding: 2rem;
+  position: relative;
+}
+
+.modal-close {
+  position: absolute;
+  top: 0.5rem;
+  right: 0.75rem;
+  background: none;
+  border: none;
+  color: var(--accent);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 1rem;
+  padding: 0.5rem;
+}
+
+.mono-dim {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--dim);
+  font-size: 0.85rem;
+}
+
+.error-line {
+  color: #ef4444;
+  font-size: 0.85rem;
+}
+
+.site-footer {
+  border-top: 1px solid var(--border);
+  margin-top: 3rem;
+  padding-top: 1.5rem;
+  font-size: 0.85rem;
+  color: var(--dim);
+}
+
+/* Markdown rendering inside the modal. */
+.markdown-body h1 {
+  color: var(--accent);
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.5rem;
+  margin: 1rem 0;
+  font-size: 1.25rem;
+}
+
+.markdown-body h2 {
+  margin: 2rem 0 0.75rem;
+  font-size: 1.05rem;
+}
+
+.markdown-body h3 {
+  margin: 1.5rem 0 0.5rem;
+  font-size: 0.95rem;
+}
+
+.markdown-body p {
+  margin-bottom: 1rem;
+  color: var(--dim);
+}
+
+.markdown-body p strong,
+.markdown-body li strong {
+  color: var(--fg);
+}
+
+.markdown-body pre {
+  background: #000;
+  padding: 1rem;
+  overflow-x: auto;
+  margin: 1rem 0;
+  border: 1px solid var(--border);
+}
+
+.markdown-body code {
+  font-family: inherit;
+  color: var(--accent);
+}
+
+.markdown-body pre code {
+  color: var(--fg);
+}
+
+.markdown-body ul,
+.markdown-body ol {
+  margin: 0 0 1rem 1.5rem;
+  color: var(--dim);
+}
+
+.markdown-body ul {
+  list-style: disc;
+}
+
+.markdown-body ol {
+  list-style: decimal;
+}
+
+.markdown-body li {
+  margin-bottom: 0.5rem;
+}
+
+.markdown-body li > ul,
+.markdown-body li > ol {
+  margin-top: 0.25rem;
+  margin-bottom: 0;
+}
+
+.markdown-body blockquote {
+  border-left: 2px solid var(--accent);
+  padding-left: 1rem;
+  margin: 1rem 0;
+  color: var(--dim);
+}
+
+.markdown-body .md-table-wrap {
+  overflow-x: auto;
+  margin: 1rem 0;
+}
+
+.markdown-body table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.8rem;
+}
+
+.markdown-body th,
+.markdown-body td {
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  color: var(--dim);
+  text-align: left;
+}
+
+.markdown-body th {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+@media (max-width: 720px) {
+  body {
+    padding: 1.25rem 1rem 3rem;
+  }
+
+  .hero-row {
+    grid-template-columns: 1fr;
+  }
+
+  .section-heading {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.25rem;
+  }
+
+  .section-heading p {
+    text-align: left;
+  }
+
+  .modal-overlay {
+    padding: 0.75rem;
+  }
+
+  .modal-content {
+    padding: 1.25rem;
+  }
+}

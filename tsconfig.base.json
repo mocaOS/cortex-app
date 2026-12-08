@@ -9,10 +9,12 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
-    "declaration": true,
-    "declarationMap": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "declaration": false,
     "sourceMap": true,
     "isolatedModules": true,
     "types": ["node", "bun"]
-  }
+  },
+  "exclude": ["node_modules", "apps/skills-portal", "dist", ".next"]
 }

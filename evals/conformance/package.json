@@ -1,0 +1,17 @@
+{
+  "name": "@mocaos/cortex-conformance",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "description": "Public, judge-free, deterministic conformance, poisoning and performance suite for Cortex.",
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "bun test test",
+    "bench": "bun run src/bench.ts",
+    "report": "bun run src/run-all.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@mocaos/cortex-core": "workspace:*"
+  }
+}

@@ -1,0 +1,135 @@
+---
+name: opencode
+version: "2.0.0"
+description: Use this skill to connect OpenCode V2 to Cortex — mcp.servers with {env:VAR} substitution, codemode false for direct tools, project and global skill installs, and permission wiring.
+category: harnesses
+status: active
+license: Apache-2.0
+---
+
+# OpenCode — Cortex v2 Setup (V2 config)
+
+OpenCode V2 puts MCP servers under `mcp.servers`, not `mcp.<name>`. Older builds still
+accept the V1 shape; pick one form per machine and do not mix them.
+
+## What you probably got wrong
+
+1. **`mcp.servers` is the V2 shape.** A config that nests server names directly under
+   `mcp` is V1 and will not load on current builds.
+2. **`{env:NAME}` is the only substitution.** `$NAME` stays a literal string, so a header
+   of `"X-API-Key": "$CORTEX_API_KEY"` sends four characters and a dollar sign.
+3. **`codemode` defaults to true.** Cortex's eight tools then live behind Code Mode
+   grouping instead of appearing directly on the provider tool list. Set
+   `"codemode": false` when you want direct tool names and direct permission rules.
+4. **Tool names are normalized to `<server>_<tool>`.** A Cortex server registered as
+   `cortex` exposes `cortex_cortex_recall`-style names via normalization of
+   `cortex_recall`; write permission rules against the actual `<server>_*` prefix you
+   see in `/mcp`, not the name you expected.
+5. **Skills are discovered by path, not by frontmatter `name`.** The directory name is
+   the skill id; treating `name` as the id gives you a phantom `/skill` command.
+
+## Configure MCP
+
+`opencode.json` (project) or `~/.config/opencode/opencode.json` (global):
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "cortex": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8787/mcp",
+        "oauth": false,
+        "headers": { "X-API-Key": "{env:CORTEX_API_KEY}" },
+        "codemode": false,
+        "timeout": 60000
+      },
+      "cortex-local": {
+        "type": "local",
+        "command": ["npx", "-y", "@mocaos/cortex-mcp"],
+        "environment": {
+          "CORTEX_URL": "{env:CORTEX_URL}",
+          "CORTEX_SCOPE": "{env:CORTEX_SCOPE}",
+          "CORTEX_API_KEY": "{env:CORTEX_API_KEY}"
+        },
+        "codemode": false
+      }
+    }
+  },
+  "permissions": [
+    { "action": "tool", "resource": "cortex_*", "effect": "allow" },
+    { "action": "tool", "resource": "cortex_cortex_forget", "effect": "ask" }
+  ]
+}
+```
+
+Field notes: local servers take `command`, `cwd`, `environment`, `disabled`, `codemode`,
+`timeout`, `protocol`, `pool`; remote servers take `url`, `headers`, `oauth`,
+`disabled`, `codemode`, `timeout`, `protocol`, `pool`. `codemode: true` (the default)
+groups tools as `tools.<server>.<tool>` inside Code Mode.
+
+CLI equivalents:
+
+```bash
+opencode mcp add cortex --url http://127.0.0.1:8787/mcp \
+  --header 'X-API-Key={env:CORTEX_API_KEY}'
+opencode mcp add cortex-local --env CORTEX_SCOPE=private -- npx -y @mocaos/cortex-mcp
+opencode mcp list
+opencode mcp auth cortex
+```
+
+## Install the skills
+
+```bash
+# Project skills → .agents/skills/ (or .opencode/skills/)
+npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a opencode
+
+# Global → ~/.config/opencode/skills/
+npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a opencode -g
+```
+
+Or copy a directory manually:
+
+```bash
+mkdir -p .opencode/skills/cortex
+curl -fsSL https://cortexskills.org/cortex/SKILL.md -o .opencode/skills/cortex/SKILL.md
+```
+
+OpenCode reads `.opencode/skills/<id>/SKILL.md`, `.claude/skills`, `.agents/skills`, and
+`~/.config/opencode/skills`. Extra sources go in `"skills": ["./dir", "~/dir", "https://…/index.json"]`.
+The HTTP catalog shape is `index.json` plus `<base>/<name>/<file>`, which is exactly what
+`cortexskills.org` serves.
+
+Hide a skill from auto-selection while keeping it invocable:
+
+```yaml
+metadata:
+  opencode:
+    autoinvoke: false
+```
+
+## Prompt pattern
+
+With direct tools enabled, OpenCode sees `cortex_recall`, `cortex_record`,
+`cortex_assert`, `cortex_forget`, `cortex_graph`, `cortex_work`, `cortex_watch`, and
+`cortex_scopes` prefixed by the server name. Work in verbs:
+
+- "Recall the deployment constraints for `team_platform` and cite the evidence."
+- "Record this diff summary as evidence, source class `agent_derived`."
+- "Assert the release date, quoting the two evidence records you just wrote."
+- "What changed in this scope since my last watch cursor?"
+
+If the answer says `nothing_known`, that is the correct output — do not fill the gap from
+the model's memory and present it as institutional knowledge.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `mcp.servers` ignored | Running a V1 build | Upgrade OpenCode, or use `mcp.<name>` on V1 only |
+| Header is literally `$CORTEX_API_KEY` | Wrong substitution syntax | Use `{env:CORTEX_API_KEY}` |
+| Tools absent | `codemode` left true | Set `"codemode": false` |
+| Permission never matches | Rule uses the un-prefixed name | Match `<server>_*` as shown in `/mcp` |
+| Skill not found | Directory name vs frontmatter `name` | Use the directory id |
+| `ECONNREFUSED` | Local server down | `npx @mocaos/cortex serve` or use the local stdio server |

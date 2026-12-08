@@ -1,0 +1,358 @@
+{
+  "$schema": "https://cortexskills.org/index.json",
+  "manifest_version": 2,
+  "root": {
+    "name": "cortex-skills",
+    "version": "2.0.0",
+    "status": "active",
+    "entry": "/SKILL.md",
+    "url": "https://cortexskills.org/SKILL.md",
+    "path": "/SKILL.md",
+    "sha256": "217846570d94b9e6a2b661e6259830ed65111237eda3e2aeb9b7c59fb1b3ed0a",
+    "bytes": 7760
+  },
+  "skills": [
+    {
+      "slug": "auth",
+      "name": "auth",
+      "description": "Use this skill when securing Cortex v2 — Ed25519 principal keys, scoped API keys for hub mode, off-agent curator approvals bound to payload hashes, integrity levels, GDPR crypto-shredding, and prompt-injection defences.",
+      "version": "2.0.0",
+      "category": "core",
+      "status": "active",
+      "entry": "/auth/SKILL.md",
+      "url": "https://cortexskills.org/auth/SKILL.md",
+      "files": [
+        {
+          "path": "/auth/SKILL.md",
+          "sha256": "d14748c28f1ccba8e0b63ebd8eb39a134b562520da5f6775f45ed80d43db95ac",
+          "bytes": 8442
+        }
+      ]
+    },
+    {
+      "slug": "claude-code",
+      "name": "claude-code",
+      "description": "Use this skill to connect Claude Code to Cortex v2 — .mcp.json entries with the mandatory type http field, claude mcp add/remove flows, scopes and approvals, timeouts, and skill installation.",
+      "version": "2.0.0",
+      "category": "harnesses",
+      "status": "active",
+      "entry": "/claude-code/SKILL.md",
+      "url": "https://cortexskills.org/claude-code/SKILL.md",
+      "files": [
+        {
+          "path": "/claude-code/SKILL.md",
+          "sha256": "69265bdd77918f971edf05020193fa13caaa724beca475fa469eaf39a75ad409",
+          "bytes": 5256
+        }
+      ]
+    },
+    {
+      "slug": "collections",
+      "name": "collections",
+      "description": "Use this skill when designing or operating Cortex v2 scopes — private, team, and org boundaries, Sybil-resistant acceptance policies based on distinct principals and evidence roots, promotion, quotas, and scope-aware retrieval.",
+      "version": "2.0.0",
+      "category": "core",
+      "status": "active",
+      "entry": "/collections/SKILL.md",
+      "url": "https://cortexskills.org/collections/SKILL.md",
+      "files": [
+        {
+          "path": "/collections/SKILL.md",
+          "sha256": "e1467e74ab4e033e26a2a9eae38063c7b14764492d43d2cc8cc067a02614a828",
+          "bytes": 7858
+        }
+      ]
+    },
+    {
+      "slug": "cortex",
+      "name": "cortex",
+      "description": "Use this skill for everyday work against a Cortex v2 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, and reading standing honestly.",
+      "version": "2.0.0",
+      "category": "core",
+      "status": "active",
+      "entry": "/cortex/SKILL.md",
+      "url": "https://cortexskills.org/cortex/SKILL.md",
+      "files": [
+        {
+          "path": "/cortex/SKILL.md",
+          "sha256": "b62b9c53c5ebebfc573409721333a669a1aa97c08cce26738f1b9e466f9dd147",
+          "bytes": 8434
+        }
+      ]
+    },
+    {
+      "slug": "cortex-design",
+      "name": "cortex-design",
+      "description": "Use this skill when generating UI for the Cortex v2 ecosystem — Bold Typography tokens, evidence-first components (standing badges, citation chips, abstention panels, as_of controls, lineage drawers), motion, and accessibility rules.",
+      "version": "2.0.0",
+      "category": "design",
+      "status": "active",
+      "entry": "/cortex-design/SKILL.md",
+      "url": "https://cortexskills.org/cortex-design/SKILL.md",
+      "files": [
+        {
+          "path": "/cortex-design/SKILL.md",
+          "sha256": "833863194014e4e34c07e2c84a87d32d4e69953f6c917f090db0f9a28ade635d",
+          "bytes": 8532
+        }
+      ]
+    },
+    {
+      "slug": "graph",
+      "name": "graph",
+      "description": "Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, bi-temporal as_of, derivation lineage, and MemoRepair cascades.",
+      "version": "2.0.0",
+      "category": "features",
+      "status": "active",
+      "entry": "/graph/SKILL.md",
+      "url": "https://cortexskills.org/graph/SKILL.md",
+      "files": [
+        {
+          "path": "/graph/SKILL.md",
+          "sha256": "8a8a9058dbb9c1acaf5a037abdd5cafc8d77d7b3e4fd0d9f0b325c774ba88bfc",
+          "bytes": 8203
+        }
+      ]
+    },
+    {
+      "slug": "hermes",
+      "name": "hermes",
+      "description": "Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — correct plugin path, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, and multi-profile swarms.",
+      "version": "2.0.0",
+      "category": "harnesses",
+      "status": "active",
+      "entry": "/hermes/SKILL.md",
+      "url": "https://cortexskills.org/hermes/SKILL.md",
+      "files": [
+        {
+          "path": "/hermes/SKILL.md",
+          "sha256": "0397252255b26cc8299950c631e6b841aa3da938580420d089f7de37bb3ef050",
+          "bytes": 8187
+        }
+      ]
+    },
+    {
+      "slug": "mcp",
+      "name": "mcp",
+      "description": "Use this skill when connecting any MCP client to Cortex v2 — protocol 2026-07-28 over Streamable HTTP or stdio, the eight-tool surface, and exact verified configs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.",
+      "version": "2.0.0",
+      "category": "core",
+      "status": "active",
+      "entry": "/mcp/SKILL.md",
+      "url": "https://cortexskills.org/mcp/SKILL.md",
+      "files": [
+        {
+          "path": "/mcp/SKILL.md",
+          "sha256": "611dcfeed14b6c15e8bc89bdee34adf6fcae54c89778cf6b3c39416585215004",
+          "bytes": 8345
+        }
+      ]
+    },
+    {
+      "slug": "memory-hygiene",
+      "name": "memory-hygiene",
+      "description": "Use this skill when an agent's local memory file is full — sorting router facts from episodic knowledge, migrating into private-by-default Cortex v2 scopes, verifying recall before deletion, tombstone hygiene, and governed promotion to team scopes.",
+      "version": "2.0.0",
+      "category": "features",
+      "status": "active",
+      "entry": "/memory-hygiene/SKILL.md",
+      "url": "https://cortexskills.org/memory-hygiene/SKILL.md",
+      "files": [
+        {
+          "path": "/memory-hygiene/SKILL.md",
+          "sha256": "2af27d7099c85e0639daeb79a2e51b2585b82f00b3f72cc992bc9068750a2b5a",
+          "bytes": 6840
+        }
+      ]
+    },
+    {
+      "slug": "migrate-v1",
+      "name": "migrate-v1",
+      "description": "Use this skill to move a Cortex v1 corpus into v2 — prepare the Neo4j/FastAPI ZIP export, run cortex import-v1, resolve embedding and dimension mismatches, re-provision credentials, and verify the result.",
+      "version": "2.0.0",
+      "category": "features",
+      "status": "active",
+      "entry": "/migrate-v1/SKILL.md",
+      "url": "https://cortexskills.org/migrate-v1/SKILL.md",
+      "files": [
+        {
+          "path": "/migrate-v1/SKILL.md",
+          "sha256": "3890e55df83b22eee25b30c9a73f6af9fe7532f5882e083b390ab1f16a7451b5",
+          "bytes": 8458
+        }
+      ]
+    },
+    {
+      "slug": "openclaw",
+      "name": "openclaw",
+      "description": "Use this skill to give OpenClaw durable institutional memory — install the Cortex skill, register the MCP server with openclaw mcp add, inject scoped env, and run a cron heartbeat instead of a native provider.",
+      "version": "2.0.0",
+      "category": "harnesses",
+      "status": "active",
+      "entry": "/openclaw/SKILL.md",
+      "url": "https://cortexskills.org/openclaw/SKILL.md",
+      "files": [
+        {
+          "path": "/openclaw/SKILL.md",
+          "sha256": "3df690aa0658953e2eb5efc7270e198718d64af3be20ddfbfeb2484eae41ae91",
+          "bytes": 6124
+        }
+      ]
+    },
+    {
+      "slug": "opencode",
+      "name": "opencode",
+      "description": "Use this skill to connect OpenCode V2 to Cortex — mcp.servers with {env:VAR} substitution, codemode false for direct tools, project and global skill installs, and permission wiring.",
+      "version": "2.0.0",
+      "category": "harnesses",
+      "status": "active",
+      "entry": "/opencode/SKILL.md",
+      "url": "https://cortexskills.org/opencode/SKILL.md",
+      "files": [
+        {
+          "path": "/opencode/SKILL.md",
+          "sha256": "ece71cb873d24a5b883817ba9d880a1d7add5f3d166a78207c3b60b0458d753e",
+          "bytes": 5207
+        }
+      ]
+    },
+    {
+      "slug": "pi",
+      "name": "pi",
+      "description": "Use this skill to give a Pi agent institutional memory — install @mocaos/cortex-pi, embed the Cortex extension through createAgentSession and DefaultResourceLoader, or run the measurable Pi swarm demo.",
+      "version": "2.0.0",
+      "category": "harnesses",
+      "status": "active",
+      "entry": "/pi/SKILL.md",
+      "url": "https://cortexskills.org/pi/SKILL.md",
+      "files": [
+        {
+          "path": "/pi/SKILL.md",
+          "sha256": "b3b365222bfc555452f07dd125e89376b34456ce8390fe1f08df525c91f97c67",
+          "bytes": 7246
+        }
+      ]
+    },
+    {
+      "slug": "search",
+      "name": "search",
+      "description": "Use this skill when retrieving knowledge from Cortex v2 — the evidence-first five-arm hybrid recall, scope filter before top-k, RRF k=60, bounded boosts, and honest nothing_known abstention.",
+      "version": "2.0.0",
+      "category": "features",
+      "status": "active",
+      "entry": "/search/SKILL.md",
+      "url": "https://cortexskills.org/search/SKILL.md",
+      "files": [
+        {
+          "path": "/search/SKILL.md",
+          "sha256": "0ad5462c55e4765b40ff4f0e964d4fdb2c3676a10fbef31b5a1ddd21d6de286a",
+          "bytes": 8310
+        }
+      ]
+    },
+    {
+      "slug": "setup",
+      "name": "setup",
+      "description": "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, multilingual CPU embeddings, zero API key, plus optional hub mode and backup/restore.",
+      "version": "2.0.0",
+      "category": "core",
+      "status": "active",
+      "entry": "/setup/SKILL.md",
+      "url": "https://cortexskills.org/setup/SKILL.md",
+      "files": [
+        {
+          "path": "/setup/SKILL.md",
+          "sha256": "613f5c998e89d0a71ed35c2237f5da162b25edf22fd5255d7b5d0cf469e7d9af",
+          "bytes": 7668
+        }
+      ]
+    },
+    {
+      "slug": "vibecode",
+      "name": "vibecode",
+      "description": "Use this skill when building a custom app around Cortex v2 instead of inside an app host — SDK, HTTP, or MCP surface selection, scoped keys, read-your-writes, evidence-first UI patterns, and Cortex design tokens.",
+      "version": "2.0.0",
+      "category": "ecosystem",
+      "status": "active",
+      "entry": "/vibecode/SKILL.md",
+      "url": "https://cortexskills.org/vibecode/SKILL.md",
+      "files": [
+        {
+          "path": "/vibecode/SKILL.md",
+          "sha256": "41e89c87524d3a8653d63cbe7d7b7c4d40000bc4c471d8a220c590b2dfb206dd",
+          "bytes": 7710
+        }
+      ]
+    },
+    {
+      "slug": "apps",
+      "name": "apps",
+      "description": "Archived v1-only skill for the in-instance apps platform that Cortex v2 dropped — registry installs, sandbox and proxy model, platform capabilities, and first-party app catalog.",
+      "version": "1.0.0",
+      "category": "ecosystem",
+      "status": "archived",
+      "entry": "skills/archive/apps/SKILL.md",
+      "files": [
+        {
+          "path": "skills/archive/apps/SKILL.md",
+          "sha256": "f336f231b193395e1ef0e3c378565d862023cb3c6e511d58ccba69cbba12db15",
+          "bytes": 7876
+        }
+      ]
+    },
+    {
+      "slug": "trainings",
+      "name": "trainings",
+      "description": "Archived v1-only skill for the standalone Cortex Trainings app — researched curriculum, generated media, and an offline HTML course artifact.",
+      "version": "1.0.0",
+      "category": "ecosystem",
+      "status": "archived",
+      "entry": "skills/archive/trainings/SKILL.md",
+      "files": [
+        {
+          "path": "skills/archive/trainings/SKILL.md",
+          "sha256": "22871faebeb97a56e1e3c99b889eecad91e05ee5e2abaf78bfc5bdaf6a513198",
+          "bytes": 9089
+        }
+      ]
+    },
+    {
+      "slug": "videogen",
+      "name": "videogen",
+      "description": "Archived v1-only skill for the standalone Cortex Videogen app — 16:9 and 9:16 marketing videos generated from a Cortex instance.",
+      "version": "1.0.0",
+      "category": "ecosystem",
+      "status": "archived",
+      "entry": "skills/archive/videogen/SKILL.md",
+      "files": [
+        {
+          "path": "skills/archive/videogen/SKILL.md",
+          "sha256": "e11869429156939310d651340e45a0916efe377f59c96d92ebbe6ff0fb702d2b",
+          "bytes": 4436
+        }
+      ]
+    },
+    {
+      "slug": "x402",
+      "name": "x402",
+      "description": "Archived v1-only skill for x402 pay-per-query micropayments — the 402 to EIP-3009 to receipt handshake, operator configuration, verification, and earnings.",
+      "version": "1.0.0",
+      "category": "ecosystem",
+      "status": "archived",
+      "entry": "skills/archive/x402/SKILL.md",
+      "files": [
+        {
+          "path": "skills/archive/x402/SKILL.md",
+          "sha256": "1c81d47fb3086a8dce44e858badb64bd34ce8bb97ce804ad0b1c93d115104245",
+          "bytes": 10969
+        }
+      ]
+    }
+  ],
+  "totals": {
+    "active": 16,
+    "archived": 4,
+    "files": 21,
+    "bytes": 160950
+  }
+}

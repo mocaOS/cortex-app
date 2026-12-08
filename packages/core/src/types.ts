@@ -1,0 +1,648 @@
+/**
+ * Cortex v2 core domain contracts.
+ *
+ * Every type in this file is part of the public `@mocaos/cortex-core` surface.
+ * The engine implements all mutations through a single internal WriteGateway so
+ * no adapter can bypass signing, tombstone checks or the audit hash chain.
+ */
+
+export type ScopeKind = "private" | "team" | "org";
+
+export interface ScopePolicy {
+  id: string;
+  name: string;
+  kind: ScopeKind;
+  minDistinctPrincipals: number;
+  minDistinctEvidenceRoots: number;
+  requireHumanApproval: boolean;
+  allowedModels?: string[];
+  allowedEndpoints?: string[];
+}
+
+export interface ScopeRecord extends ScopePolicy {
+  createdAt: number;
+  createdBy: string;
+}
+
+/**
+ * Integrity ordering. Index order is the strict ranking used for
+ * equal-or-down propagation through derivations.
+ */
+export type IntegrityLevel =
+  | "trusted_human"
+  | "verified_internal"
+  | "agent_derived"
+  | "untrusted_external";
+
+export const INTEGRITY_ORDER: readonly IntegrityLevel[] = [
+  "trusted_human",
+  "verified_internal",
+  "agent_derived",
+  "untrusted_external",
+] as const;
+
+export type Standing =
+  | "proposed"
+  | "corroborated"
+  | "accepted"
+  | "contested"
+  | "superseded"
+  | "retracted";
+
+/** Ordered from weakest to strongest for `minStanding` filters. */
+export const STANDING_ORDER: readonly Standing[] = [
+  "retracted",
+  "proposed",
+  "corroborated",
+  "accepted",
+  "contested",
+  "superseded",
+] as const;
+
+export type BeliefKind =
+  | "fact"
+  | "entity"
+  | "relation"
+  | "procedure"
+  | "summary"
+  | "community";
+
+export type PrincipalKind = "human" | "agent" | "curator" | "service";
+
+export interface PrincipalKeypair {
+  principalId: string;
+  kind: PrincipalKind;
+  publicKeyPem: string;
+  privateKeyPem: string;
+  keyId: string;
+  machineId?: string;
+  ownerPrincipalId?: string;
+}
+
+export interface PrincipalRecord extends PrincipalKeypair {
+  createdAt: number;
+}
+
+export interface EvidenceInput {
+  scopeId: string;
+  content: string;
+  sourceUri?: string;
+  sourceClass?: string;
+  assertedBy?: string;
+  validAt?: number;
+  retrievedAt?: number;
+  recordedAt?: number;
+  metadata?: Record<string, unknown>;
+  /** Defaults to true. Per-record AES-256-GCM key enables crypto-shredding. */
+  cryptoShred?: boolean;
+  integrity?: IntegrityLevel;
+  evidenceId?: string;
+}
+
+export interface EvidenceRecord {
+  id: string;
+  scopeId: string;
+  /** Plaintext when retained; null once crypto-shredded. */
+  content: string | null;
+  contentHash: string;
+  sourceUri?: string;
+  sourceClass: string;
+  recordedBy: string;
+  assertedBy: string;
+  retrievedAt: number;
+  validAt?: number;
+  recordedAt: number;
+  expiredAt?: number;
+  status: "active" | "retracted";
+  integrity: IntegrityLevel;
+  embedderId: string;
+  dim: number;
+  cryptoShred: boolean;
+  keyId?: string;
+  signature: string;
+  seq: number;
+  metadata?: Record<string, unknown>;
+}
+
+export type BeliefOperation = "add" | "corroborate" | "supersede" | "contest";
+
+export interface RelationInput {
+  from: string;
+  predicate: string;
+  to: string;
+  weight?: number;
+}
+
+export interface EntityInput {
+  name: string;
+  kind?: string;
+}
+
+export interface BeliefInput {
+  scopeId: string;
+  operation?: BeliefOperation;
+  kind: BeliefKind;
+  claimKey: string;
+  content: string;
+  derivedFrom?: string[];
+  quotes?: string[];
+  entities?: Array<string | EntityInput>;
+  relations?: RelationInput[];
+  validAt?: number;
+  invalidAt?: number;
+  builderModel?: string;
+  builderEndpoint?: string;
+  /** Caller-supplied standing is refused for agent callers. */
+  standing?: Standing;
+  approvedByHuman?: boolean;
+  metadata?: Record<string, unknown>;
+  beliefId?: string;
+}
+
+export interface BeliefRecord {
+  id: string;
+  scopeId: string;
+  kind: BeliefKind;
+  claimKey: string;
+  content: string;
+  contentHash: string;
+  normalizedContent: string;
+  normalizedClaim: string;
+  integrity: IntegrityLevel;
+  standing: Standing;
+  authorPrincipalId: string;
+  ownerPrincipalId: string;
+  builderModel?: string;
+  builderEndpoint?: string;
+  validAt?: number;
+  invalidAt?: number;
+  recordedAt: number;
+  expiredAt?: number;
+  supersededBy?: string;
+  payloadHash: string;
+  signature: string;
+  seq: number;
+  metadata?: Record<string, unknown>;
+}
+
+export interface EntityNode {
+  id: string;
+  scopeId: string;
+  name: string;
+  normalizedName: string;
+  kind?: string;
+  createdAt: number;
+  createdBy: string;
+}
+
+export interface EntityLink {
+  id: string;
+  scopeId: string;
+  subjectType: "evidence" | "belief";
+  subjectId: string;
+  entityId: string;
+  relation: string;
+  createdAt: number;
+}
+
+export interface RelationEdge {
+  id: string;
+  scopeId: string;
+  fromEntityId: string;
+  toEntityId: string;
+  predicate: string;
+  beliefId?: string;
+  weight?: number;
+  createdAt: number;
+}
+
+export interface DerivationEdge {
+  childId: string;
+  parentType: "evidence" | "belief";
+  parentId: string;
+  edgeStrength: "strict" | "weak";
+  scopeId: string;
+  createdAt: number;
+}
+
+export interface TombstoneRecord {
+  id: string;
+  scopeId: string;
+  valueHash: string;
+  targetId?: string;
+  reason: string;
+  signedBy: string;
+  signature: string;
+  createdAt: number;
+  seq: number;
+}
+
+export type AuditEntryType =
+  | "scope.create"
+  | "principal.register"
+  | "evidence.record"
+  | "belief.assert"
+  | "belief.approve"
+  | "belief.retract"
+  | "forget"
+  | "tombstone"
+  | "work_order.create"
+  | "work_order.claim"
+  | "work_order.submit"
+  | "watch.create"
+  | "intent.create"
+  | "handoff.create"
+  | "sync.import"
+  | "rebuild";
+
+export interface AuditEntry {
+  seq: number;
+  scopeId: string;
+  entryType: AuditEntryType;
+  targetId?: string;
+  payloadHash: string;
+  prevHash: string;
+  entryHash: string;
+  signature: string;
+  signedBy: string;
+  createdAt: number;
+  metadata?: Record<string, unknown>;
+}
+
+export type WorkOrderStatus = "open" | "claimed" | "done" | "cancelled" | "failed";
+
+export interface WorkOrder {
+  id: string;
+  scopeId: string;
+  kind: string;
+  operation: Record<string, unknown>;
+  status: WorkOrderStatus;
+  createdBy: string;
+  createdAt: number;
+  leaseOwner?: string;
+  leaseExpiresAt?: number;
+  result?: Record<string, unknown>;
+  updatedAt: number;
+}
+
+export interface WatchRecord {
+  id: string;
+  scopeId: string;
+  query: string;
+  active: boolean;
+  createdBy: string;
+  createdAt: number;
+  lastSeenSeq: number;
+}
+
+export interface WatchDelta {
+  watchId: string;
+  scopeId: string;
+  eventType: string;
+  targetId: string;
+  summary: string;
+  seq: number;
+  createdAt: number;
+}
+
+export interface IntentRecord {
+  id: string;
+  scopeId: string;
+  subject: string;
+  content: string;
+  createdBy: string;
+  createdAt: number;
+  expiresAt: number;
+  active: boolean;
+}
+
+export interface HandoffRecord {
+  id: string;
+  scopeId: string;
+  fromPrincipal: string;
+  toPrincipal: string;
+  beliefIds: string[];
+  note?: string;
+  createdAt: number;
+  signature: string;
+}
+
+export interface RecallRequest {
+  scopeId: string;
+  query: string;
+  k?: number;
+  maxTokens?: number;
+  minStanding?: Standing;
+  includeHistory?: boolean;
+  asOfValid?: number;
+  asOfRecorded?: number;
+  embedderId?: string;
+  /** Minimum fused relevance required before abstaining honestly. */
+  minRelevance?: number;
+}
+
+export interface RecallCitation {
+  evidenceId: string;
+  contentHash: string;
+  quote?: string;
+  sourceUri?: string;
+}
+
+export interface ContestedAlternative {
+  beliefId: string;
+  content: string;
+  standing: Standing;
+  authorPrincipalId: string;
+}
+
+export interface RecallItem {
+  id: string;
+  type: "evidence" | "belief";
+  scopeId: string;
+  score: number;
+  content: string;
+  instruction: false;
+  contentHash: string;
+  integrity: IntegrityLevel;
+  recordedAt: number;
+  sourceUri?: string;
+  kind?: BeliefKind;
+  claimKey?: string;
+  standing?: Standing;
+  validAt?: number;
+  invalidAt?: number;
+  citations?: RecallCitation[];
+  contestedAlternatives?: ContestedAlternative[];
+  derivedFrom?: string[];
+}
+
+export interface RecallLegStats {
+  candidates: number;
+  bestScore: number;
+}
+
+export interface RecallStats {
+  scopeId: string;
+  query: string;
+  k: number;
+  fts: RecallLegStats;
+  vector: RecallLegStats;
+  ppr: RecallLegStats;
+  fusedCandidates: number;
+  returned: number;
+  abstained: boolean;
+  elapsedMs: number;
+}
+
+export interface RecallResponse {
+  status: "ok" | "nothing_known";
+  items: RecallItem[];
+  watchDeltas: WatchDelta[];
+  fencedContext: string;
+  stats: RecallStats;
+  instruction: false;
+}
+
+export interface ForgetInput {
+  scopeId?: string;
+  evidenceId?: string;
+  beliefId?: string;
+  value?: string;
+  reason: string;
+  cryptoShred?: boolean;
+}
+
+export interface ForgetResult {
+  scopeId: string;
+  tombstoneId?: string;
+  tombstoneIds: string[];
+  retractedEvidenceIds: string[];
+  retractedBeliefIds: string[];
+  survivingIndependentIds: string[];
+  rebuildWorkOrderIds: string[];
+  cryptoShredded: boolean;
+  auditHash: string;
+  signature: string;
+}
+
+export interface ApprovalResult {
+  belief: BeliefRecord;
+  approvedBy: string;
+  auditHash: string;
+}
+
+export interface VerifyAuditResult {
+  ok: boolean;
+  auditEntries: number;
+  evidenceChecked: number;
+  beliefChecked: number;
+  tombstoneChecked: number;
+  failures: string[];
+  headHash: string;
+}
+
+export interface RebuildResult {
+  scopeId: string;
+  evidenceIndexed: number;
+  beliefsIndexed: number;
+  tombstoneBlocked: number;
+  vectorsIndexed: number;
+  auditHash: string;
+}
+
+export interface SyncBundle {
+  scopeId: string;
+  sinceSeq: number;
+  exportedAt: number;
+  exportedBy?: string;
+  evidence: EvidenceRecord[];
+  beliefs: BeliefRecord[];
+  derivations: DerivationEdge[];
+  entities: EntityNode[];
+  entityLinks: EntityLink[];
+  relations: RelationEdge[];
+  tombstones: TombstoneRecord[];
+  signature?: string;
+}
+
+export interface SyncImportResult {
+  scopeId: string;
+  evidenceImported: number;
+  beliefsImported: number;
+  derivationsImported: number;
+  entitiesImported: number;
+  relationsImported: number;
+  tombstonesImported: number;
+  tombstoneBlocked: number;
+  evidenceRetractedByTombstone: string[];
+  skipped: number;
+  signatureValid: boolean;
+}
+
+export interface MarkdownExportResult {
+  scopeId: string;
+  outDir: string;
+  files: string[];
+  evidenceCount: number;
+  beliefCount: number;
+}
+
+export interface WhyNode {
+  beliefId: string;
+  claimKey: string;
+  standing: Standing;
+  content: string;
+  derivedFrom: Array<{
+    parentType: "evidence" | "belief";
+    parentId: string;
+    edgeStrength: "strict" | "weak";
+    active: boolean;
+    node?: WhyNode;
+    evidence?: {
+      sourceUri?: string;
+      contentHash: string;
+      status: string;
+      quoteVerified: boolean;
+    };
+  }>;
+}
+
+export interface GraphInspectResult {
+  scopeId: string;
+  entities: EntityNode[];
+  neighborhood?: {
+    entityId: string;
+    depth: number;
+    entityIds: string[];
+    relationIds: string[];
+    beliefIds: string[];
+  };
+  why?: WhyNode;
+  contested: BeliefRecord[];
+  stats: {
+    evidence: number;
+    beliefs: number;
+    entities: number;
+    relations: number;
+    tombstones: number;
+    derivations: number;
+  };
+}
+
+export interface V1ImportOptions {
+  dryRun?: boolean;
+  includeCollections?: boolean;
+}
+
+export interface V1ImportSummary {
+  sourcePath: string;
+  scopeId: string;
+  dryRun: boolean;
+  collections: number;
+  documents: number;
+  chunks: number;
+  entities: number;
+  retiredEntities: number;
+  relationships: number;
+  communities: number;
+  evidenceCreated: number;
+  beliefsCreated: number;
+  relationsCreated: number;
+  scopesCreated: number;
+  skipped: number;
+  embeddingCompatible: boolean;
+  warnings: string[];
+  errors: string[];
+  evidenceIds: string[];
+  beliefIds: string[];
+}
+
+export type WorkOrderListFilter = {
+  status?: WorkOrderStatus;
+  kind?: string;
+  leaseOwner?: string;
+};
+
+export interface CreateWorkOrderInput {
+  scopeId: string;
+  kind: string;
+  operation?: Record<string, unknown>;
+  workOrderId?: string;
+}
+
+export interface CreateWatchInput {
+  scopeId: string;
+  query: string;
+  active?: boolean;
+  watchId?: string;
+}
+
+export interface CreateIntentInput {
+  scopeId: string;
+  subject: string;
+  content: string;
+  ttlMs: number;
+  intentId?: string;
+}
+
+export interface CreateHandoffInput {
+  scopeId: string;
+  toPrincipal: string;
+  beliefIds: string[];
+  note?: string;
+  handoffId?: string;
+}
+
+export interface CortexEngineOptions {
+  dbPath?: string;
+  db?: import("./sqlite.ts").DatabaseHandle;
+  embedder?: import("./embedder.ts").Embedder;
+  curatorPrincipalId?: string;
+  /** Clock injection for deterministic tests. */
+  now?: () => number;
+}
+
+/** Structured, machine-readable engine failure. */
+export class CortexError extends Error {
+  readonly code: string;
+  readonly details?: Record<string, unknown>;
+
+  constructor(code: string, message: string, details?: Record<string, unknown>) {
+    super(`${code}: ${message}`);
+    this.name = "CortexError";
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export function integrityRank(level: IntegrityLevel): number {
+  const idx = INTEGRITY_ORDER.indexOf(level);
+  return idx === -1 ? INTEGRITY_ORDER.length : idx;
+}
+
+/** Equal-or-down propagation: the weakest parent wins. */
+export function lowestIntegrity(levels: IntegrityLevel[]): IntegrityLevel {
+  if (levels.length === 0) return "agent_derived";
+  let lowest = levels[0] as IntegrityLevel;
+  for (const level of levels) {
+    if (integrityRank(level) > integrityRank(lowest)) lowest = level;
+  }
+  return lowest;
+}
+
+export function standingRank(standing: Standing): number {
+  const idx = STANDING_ORDER.indexOf(standing);
+  return idx === -1 ? 0 : idx;
+}
+
+export function normalizeStandingRank(standing: Standing): number {
+  const rank: Record<Standing, number> = {
+    retracted: 0,
+    proposed: 1,
+    corroborated: 2,
+    contested: 2,
+    accepted: 3,
+    superseded: 0,
+  };
+  return rank[standing] ?? 0;
+}

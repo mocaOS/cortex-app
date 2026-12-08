@@ -1,0 +1,1029 @@
+/**
+ * `cortex` command line: a zero-dependency argument parser plus thin commands
+ * over the same engine operations the local daemon exposes.
+ *
+ * Every command supports `--json` for machine-readable output, which is also
+ * what the Hermes CLI fallback (`cortex <op> --json` with a JSON payload on
+ * stdin) relies on.
+ */
+
+import { resolve } from "node:path";
+
+import {
+  CortexEngine,
+  DEFAULT_PRIVATE_SCOPE_ID,
+  type PrincipalKind,
+} from "@mocaos/cortex-core";
+
+import { UsageError, toErrorEnvelope } from "./errors.ts";
+import {
+  ensureDataDir,
+  loadOrCreateIdentity,
+  resolveDataDir,
+  resolveDbPath,
+  type CortexIdentity,
+} from "./identity.ts";
+import {
+  createCortexHttpServer,
+  createScopeFromPayload,
+  createWatchFromPayload,
+  forgetFromPayload,
+  graphFromPayload,
+  healthBody,
+  listScopesFromPayload,
+  listWatchState,
+  listWorkFromPayload,
+  recallFromPayload,
+  recordFromPayload,
+  resolveScopeId,
+  assertFromPayload,
+  workFromPayload,
+  type CortexHttpContext,
+  type CortexHttpOptions,
+} from "./server.ts";
+import { CORTEX_VERSION, DEFAULT_HOST, DEFAULT_PORT } from "./version.ts";
+
+type JsonObject = Record<string, unknown>;
+
+// ---------------------------------------------------------------------------
+// argument parsing
+// ---------------------------------------------------------------------------
+
+const BOOLEAN_FLAGS = new Set([
+  "json",
+  "help",
+  "version",
+  "shred",
+  "dry-run",
+  "include-history",
+  "include-collections",
+  "quiet",
+  "pretty",
+]);
+
+const SHORT_FLAGS: Record<string, string> = {
+  h: "help",
+  V: "version",
+  j: "json",
+};
+
+export interface ParsedInvocation {
+  command: string;
+  positionals: string[];
+  flags: Map<string, string[]>;
+  booleans: Set<string>;
+}
+
+export function normalizeFlagName(name: string): string {
+  return name
+    .replace(/^--/u, "")
+    .replace(/([a-z0-9])([A-Z])/gu, "$1-$2")
+    .toLowerCase();
+}
+
+export function parseArgv(argv: string[]): ParsedInvocation {
+  const flags = new Map<string, string[]>();
+  const booleans = new Set<string>();
+  const positionals: string[] = [];
+  let stopParsing = false;
+
+  const addFlag = (name: string, value: string): void => {
+    const key = normalizeFlagName(name);
+    const existing = flags.get(key) ?? [];
+    existing.push(value);
+    flags.set(key, existing);
+  };
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index] as string;
+    if (stopParsing) {
+      positionals.push(token);
+      continue;
+    }
+    if (token === "--") {
+      stopParsing = true;
+      continue;
+    }
+    if (token.startsWith("--")) {
+      const body = token.slice(2);
+      const eq = body.indexOf("=");
+      if (eq >= 0) {
+        addFlag(body.slice(0, eq), body.slice(eq + 1));
+        continue;
+      }
+      const name = normalizeFlagName(body);
+      if (BOOLEAN_FLAGS.has(name)) {
+        booleans.add(name);
+        continue;
+      }
+      const next = argv[index + 1];
+      if (next === undefined || next.startsWith("--")) {
+        throw new UsageError(`option --${name} requires a value`);
+      }
+      addFlag(name, next);
+      index += 1;
+      continue;
+    }
+    if (token.startsWith("-") && token.length > 1 && !/^-\d/u.test(token)) {
+      const short = SHORT_FLAGS[token.slice(1)];
+      if (!short) throw new UsageError(`unknown option ${token}`);
+      if (BOOLEAN_FLAGS.has(short)) booleans.add(short);
+      continue;
+    }
+    positionals.push(token);
+  }
+
+  const command = positionals.shift() ?? "";
+  return { command, positionals, flags, booleans };
+}
+
+function flag(args: ParsedInvocation, ...names: string[]): string | undefined {
+  for (const name of names) {
+    const values = args.flags.get(normalizeFlagName(name));
+    const last = values?.[values.length - 1];
+    if (last !== undefined) return last;
+  }
+  return undefined;
+}
+
+function flagAll(args: ParsedInvocation, ...names: string[]): string[] {
+  const collected: string[] = [];
+  for (const name of names) {
+    const values = args.flags.get(normalizeFlagName(name));
+    if (values) collected.push(...values);
+  }
+  return collected;
+}
+
+function bool(args: ParsedInvocation, ...names: string[]): boolean {
+  return names.some((name) => args.booleans.has(normalizeFlagName(name)));
+}
+
+function integerFlag(args: ParsedInvocation, name: string): number | undefined {
+  const raw = flag(args, name);
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) throw new UsageError(`--${name} must be a number`);
+  return Math.trunc(value);
+}
+
+function jsonFlag(args: ParsedInvocation, name: string): JsonObject | undefined {
+  const raw = flag(args, name);
+  if (raw === undefined) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as JsonObject;
+    }
+  } catch {
+    /* fall through */
+  }
+  throw new UsageError(`--${name} must be a JSON object`);
+}
+
+// ---------------------------------------------------------------------------
+// context
+// ---------------------------------------------------------------------------
+
+export interface CliEnvironment {
+  env?: Record<string, string | undefined>;
+}
+
+export interface CliContextOptions extends CliEnvironment {
+  dataDir?: string;
+  dbPath?: string;
+  scopeId?: string;
+  principalId?: string;
+}
+
+export interface CliContext {
+  dataDir: string;
+  dbPath: string;
+  identity: CortexIdentity;
+  engine: CortexEngine;
+  scopeId: string;
+  close(): void;
+}
+
+function environment(options: CliContextOptions): Record<string, string | undefined> {
+  return options.env ?? process.env;
+}
+
+/** Open (auto-initializing) the local store plus the persistent principal. */
+export function openCliContext(options: CliContextOptions = {}): CliContext {
+  const env = environment(options);
+  const dataDir = resolveDataDir(options.dataDir ?? env.CORTEX_DATA_DIR, env);
+  const dbPath = resolveDbPath(dataDir, options.dbPath ?? env.CORTEX_DB, env);
+  const identity = loadOrCreateIdentity(dataDir, {
+    principalId: options.principalId ?? env.CORTEX_PRINCIPAL_ID,
+    kind: (env.CORTEX_PRINCIPAL_KIND as PrincipalKind | undefined) ?? undefined,
+  });
+  const engine = new CortexEngine({ dbPath });
+  engine.registerPrincipal(identity);
+  const scopeId = resolveScopeId(
+    engine,
+    options.scopeId ?? env.CORTEX_SCOPE,
+    DEFAULT_PRIVATE_SCOPE_ID,
+  );
+  return {
+    dataDir,
+    dbPath,
+    identity,
+    engine,
+    scopeId,
+    close: () => engine.close(),
+  };
+}
+
+export interface InitResult {
+  dataDir: string;
+  dbPath: string;
+  identity: CortexIdentity;
+  scopeId: string;
+  scopes: Array<{ id: string; name: string; kind: string; createdAt: number; createdBy: string }>;
+}
+
+/** `cortex init`: identity + database + default private scope, no network. */
+export function initCortex(options: CliContextOptions = {}): InitResult {
+  const env = environment(options);
+  const dataDir = resolveDataDir(options.dataDir ?? env.CORTEX_DATA_DIR, env);
+  const dbPath = resolveDbPath(dataDir, options.dbPath ?? env.CORTEX_DB, env);
+  ensureDataDir(dataDir);
+  const identity = loadOrCreateIdentity(dataDir, {
+    principalId: options.principalId ?? env.CORTEX_PRINCIPAL_ID,
+    kind: (env.CORTEX_PRINCIPAL_KIND as PrincipalKind | undefined) ?? undefined,
+  });
+  const engine = new CortexEngine({ dbPath });
+  try {
+    engine.registerPrincipal(identity);
+    const scopeId = DEFAULT_PRIVATE_SCOPE_ID;
+    if (!engine.getScope(scopeId)) {
+      engine.createScope(
+        { id: scopeId, name: "Private", kind: "private" },
+        identity,
+      );
+    }
+    return {
+      dataDir,
+      dbPath,
+      identity,
+      scopeId,
+      scopes: engine.listScopes().map((scope) => ({
+        id: scope.id,
+        name: scope.name,
+        kind: scope.kind,
+        createdAt: scope.createdAt,
+        createdBy: scope.createdBy,
+      })),
+    };
+  } finally {
+    engine.close();
+  }
+}
+
+function httpContext(ctx: CliContext, options: CortexHttpOptions = {}): CortexHttpContext {
+  return {
+    engine: ctx.engine,
+    signer: ctx.identity,
+    options: { defaultScopeId: ctx.scopeId, ...options },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// commands
+// ---------------------------------------------------------------------------
+
+interface CommandOutcome {
+  data: JsonObject;
+  text: string;
+  exitCode?: number;
+  /** Serve keeps running; it emits its own startup line instead of a final one. */
+  silent?: boolean;
+}
+
+export interface CliRunIO {
+  stdin?: string;
+  env?: Record<string, string | undefined>;
+  stdout?: (chunk: string) => void;
+  stderr?: (chunk: string) => void;
+}
+
+export interface CliRunResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  result?: unknown;
+}
+
+const HELP_TEXT = `cortex ${CORTEX_VERSION} — accountable local knowledge graph
+
+Usage: cortex <command> [options]
+
+Commands:
+  init                        Create identity.json + cortex.db + scope:private
+  serve                       Start the local HTTP/MCP daemon
+  record <text>               Record immutable evidence
+  recall <query>              Evidence-first, fenced recall
+  assert                      Assert a belief from evidence or beliefs
+  forget                      Retract with a value-keyed tombstone
+  graph [query]               Inspect entities, contested beliefs and why lineage
+  work [list|add|claim|submit] Coordinate work orders
+  watch [list|add|intent|handoff] Local watches, intents and handoffs
+  scopes [list|create]        Inspect or create scopes
+  verify                      Verify the Ed25519 audit hash chain offline
+  export-md <outDir>          Export the scope as an OKF v0.2 Markdown vault
+  import-v1 <zipOrDir>        Import a Cortex v1 library losslessly
+
+Global options:
+  --json                      Machine-readable JSON output
+  --dir <dataDir>             Data directory (default ~/.cortex)
+  --db <path>                 Explicit SQLite database path
+  --scope <id>                Scope id (default scope:private)
+  --principal <id>            Principal id used on first init
+  -h, --help                  Show this help
+  -V, --version               Print the version
+
+Record options:
+  --source-uri <uri> --source-class <class> --idempotency-key <key>
+  --valid-at <iso> --metadata <json> --integrity <level>
+
+Recall options:
+  --k <n> --max-tokens <n> --min-standing <standing> --as-of <iso>
+  --include-history
+
+Assert options:
+  --claim-key <key> --content <text> --derived-from <id> (repeatable)
+  --quote <q> (repeatable) --kind <fact|entity|relation|procedure|summary|community>
+  --operation <add|corroborate|supersede|contest> --entity <name> (repeatable)
+  --relation <from:predicate:to> (repeatable)
+
+Forget options:
+  --evidence <id> | --belief <id> | --value <text> --reason <text> --shred
+
+Serve options:
+  --port <n> --host <addr> --api-key <key>
+
+Import options:
+  --dry-run --include-collections
+`;
+
+function jsonPayloadFromStdin(stdin: string | undefined): JsonObject {
+  if (!stdin || stdin.trim().length === 0) return {};
+  try {
+    const parsed = JSON.parse(stdin) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as JsonObject;
+    }
+  } catch {
+    /* non-JSON stdin is ignored; explicit flags still apply */
+  }
+  return {};
+}
+
+function payloadFromFlags(
+  stdin: JsonObject,
+  values: Record<string, unknown>,
+): JsonObject {
+  const payload: JsonObject = { ...stdin };
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined) continue;
+    payload[key] = Array.isArray(value) && value.length === 0 ? undefined : value;
+  }
+  return payload;
+}
+
+function textFrom(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function stringField(payload: JsonObject, key: string): string {
+  return textFrom(payload[key]);
+}
+
+function relationFlag(value: string): JsonObject {
+  const parts = value.split(":");
+  const [from, predicate, ...rest] = parts;
+  const to = rest.join(":");
+  if (!from || !predicate || !to) {
+    throw new UsageError("--relation must be <from:predicate:to>");
+  }
+  return { from, predicate, to };
+}
+
+async function commandRecord(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  stdin: JsonObject,
+): Promise<CommandOutcome> {
+  const text = args.positionals.join(" ").trim() || flag(args, "content", "text");
+  const payload = payloadFromFlags(stdin, {
+    content: text,
+    scope: flag(args, "scope"),
+    source_uri: flag(args, "source-uri"),
+    source_class:
+      flag(args, "source-class") || stringField(stdin, "source_class") || "cli",
+    valid_at: flag(args, "valid-at"),
+    idempotency_key: flag(args, "idempotency-key"),
+    integrity: flag(args, "integrity"),
+    metadata: jsonFlag(args, "metadata"),
+  });
+  if (!stringField(payload, "content")) throw new UsageError("record requires <text>");
+  const body = await recordFromPayload(payload, httpContext(ctx));
+  const evidenceId = stringField(body, "evidenceId");
+  const deduplicated = body["deduplicated"] === true;
+  return {
+    data: { command: "record", ...body },
+    text: `Recorded ${evidenceId} in ${ctx.scopeId}${deduplicated ? " (deduplicated)" : ""}`,
+  };
+}
+
+async function commandRecall(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  stdin: JsonObject,
+): Promise<CommandOutcome> {
+  const query =
+    args.positionals.join(" ").trim() ||
+    flag(args, "query", "q") ||
+    stringField(stdin, "query");
+  const payload = payloadFromFlags(stdin, {
+    query,
+    scope: flag(args, "scope"),
+    k: integerFlag(args, "k"),
+    max_tokens: integerFlag(args, "max-tokens"),
+    min_standing: flag(args, "min-standing"),
+    as_of: flag(args, "as-of"),
+    include_history: bool(args, "include-history") ? true : undefined,
+  });
+  const body = await recallFromPayload(payload, httpContext(ctx));
+  const items = Array.isArray(body["items"]) ? (body["items"] as unknown[]) : [];
+  const stats = (body["stats"] ?? {}) as JsonObject;
+  const status = stringField(body, "status");
+  const text =
+    status === "nothing_known" || items.length === 0
+      ? `Nothing known in ${ctx.scopeId}.`
+      : `${stringField(body, "fencedContext")}\n(${items.length} items, ${String(
+          stats["returned"] ?? items.length,
+        )}/${String(stats["fusedCandidates"] ?? items.length)} candidates, ${String(
+          stats["elapsedMs"] ?? 0,
+        )}ms)`;
+  return { data: { command: "recall", ...body }, text };
+}
+
+async function commandAssert(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  stdin: JsonObject,
+): Promise<CommandOutcome> {
+  const claimKey =
+    flag(args, "claim-key", "claimKey") ||
+    textFrom(stdin["claimKey"]) ||
+    textFrom(stdin["claim_key"]);
+  const content =
+    flag(args, "content") ||
+    args.positionals.join(" ").trim() ||
+    textFrom(stdin["content"]);
+  if (!claimKey) throw new UsageError("assert requires --claim-key <key>");
+  if (!content) throw new UsageError("assert requires --content <text>");
+  const derivedFrom = flagAll(args, "derived-from", "derivedFrom");
+  const relations = flagAll(args, "relation").map(relationFlag);
+  const payload = payloadFromFlags(stdin, {
+    claim_key: claimKey,
+    content,
+    scope: flag(args, "scope"),
+    kind: flag(args, "kind"),
+    operation: flag(args, "operation"),
+    derived_from: derivedFrom.length > 0 ? derivedFrom : undefined,
+    quotes: flagAll(args, "quote", "quotes"),
+    entities: flagAll(args, "entity", "entities"),
+    relations: relations.length > 0 ? relations : undefined,
+    valid_at: flag(args, "valid-at"),
+    builder_model: flag(args, "builder-model"),
+    builder_endpoint: flag(args, "builder-endpoint"),
+    metadata: jsonFlag(args, "metadata"),
+  });
+  const body = await assertFromPayload(payload, httpContext(ctx));
+  return {
+    data: { command: "assert", ...body },
+    text: `Asserted ${stringField(body, "beliefId")} standing=${stringField(
+      body,
+      "standing",
+    )} in ${ctx.scopeId}`,
+  };
+}
+
+async function commandForget(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  stdin: JsonObject,
+): Promise<CommandOutcome> {
+  const payload = payloadFromFlags(stdin, {
+    evidence_id: flag(args, "evidence", "evidence-id"),
+    belief_id: flag(args, "belief", "belief-id"),
+    value: flag(args, "value"),
+    reason: flag(args, "reason"),
+    scope: flag(args, "scope"),
+    crypto_shred: bool(args, "shred") ? true : undefined,
+  });
+  if (
+    payload["scope"] === undefined &&
+    payload["evidence_id"] === undefined &&
+    payload["belief_id"] === undefined
+  ) {
+    payload["scope"] = ctx.scopeId;
+  }
+  const body = await forgetFromPayload(payload, httpContext(ctx));
+  const evidence = Array.isArray(body["retractedEvidenceIds"])
+    ? (body["retractedEvidenceIds"] as unknown[]).length
+    : 0;
+  const beliefs = Array.isArray(body["retractedBeliefIds"])
+    ? (body["retractedBeliefIds"] as unknown[]).length
+    : 0;
+  const tombstones = Array.isArray(body["tombstoneIds"])
+    ? (body["tombstoneIds"] as unknown[]).length
+    : 0;
+  return {
+    data: { command: "forget", ...body },
+    text: `Forgot ${evidence} evidence and ${beliefs} beliefs (${tombstones} tombstones) in ${ctx.scopeId}`,
+  };
+}
+
+async function commandGraph(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  stdin: JsonObject,
+): Promise<CommandOutcome> {
+  const entity =
+    args.positionals.join(" ").trim() || flag(args, "entity") || stringField(stdin, "entity");
+  const beliefId = flag(args, "why", "belief", "belief-id");
+  const payload = payloadFromFlags(stdin, {
+    entity,
+    belief_id: beliefId,
+    depth: integerFlag(args, "depth"),
+    scope: flag(args, "scope"),
+  });
+  const body = await graphFromPayload(payload, httpContext(ctx));
+  const stats = (body["stats"] ?? {}) as JsonObject;
+  const contested = Array.isArray(body["contested"]) ? (body["contested"] as unknown[]) : [];
+  const text = [
+    `Graph ${ctx.scopeId}: ${String(stats["evidence"] ?? 0)} evidence, ${String(
+      stats["beliefs"] ?? 0,
+    )} beliefs, ${String(stats["entities"] ?? 0)} entities, ${String(
+      stats["relations"] ?? 0,
+    )} relations`,
+    `Contested beliefs: ${contested.length}`,
+  ];
+  if (body["why"]) text.push(`Why ${beliefId}: ${JSON.stringify(body["why"], null, 2)}`);
+  return { data: { command: "graph", ...body }, text: text.join("\n") };
+}
+
+async function commandWork(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  stdin: JsonObject,
+): Promise<CommandOutcome> {
+  const action = (args.positionals[0] ?? flag(args, "action") ?? "list").toLowerCase();
+  const id = args.positionals[1] ?? flag(args, "id", "work-order-id");
+  if (action === "list") {
+    const payload = payloadFromFlags(stdin, {
+      scope: flag(args, "scope"),
+      status: flag(args, "status"),
+      kind: flag(args, "kind"),
+      lease_owner: flag(args, "lease-owner"),
+    });
+    const body = listWorkFromPayload(payload, httpContext(ctx));
+    const orders = Array.isArray(body["workOrders"]) ? (body["workOrders"] as JsonObject[]) : [];
+    const text =
+      orders.length === 0
+        ? `No work orders in ${ctx.scopeId}.`
+        : orders
+            .map(
+              (order) =>
+                `- ${String(order["id"])} [${String(order["status"])}] ${String(order["kind"])}`,
+            )
+            .join("\n");
+    return { data: { command: "work", action, ...body }, text };
+  }
+  if (action === "add" || action === "create") {
+    const kind = flag(args, "kind");
+    if (!kind) throw new UsageError(`work ${action} requires --kind <kind>`);
+    const payload = payloadFromFlags(stdin, {
+      action: "create",
+      scope: flag(args, "scope"),
+      kind,
+      operation: jsonFlag(args, "operation"),
+    });
+    const body = workFromPayload(payload, httpContext(ctx));
+    return {
+      data: { command: "work", action, ...body },
+      text: `Created work order ${String((body["workOrder"] as JsonObject | undefined)?.["id"])} (${kind})`,
+    };
+  }
+  if (action === "claim" || action === "submit") {
+    if (!id) throw new UsageError(`work ${action} requires a work order id`);
+    const payload = payloadFromFlags(stdin, {
+      action,
+      scope: flag(args, "scope"),
+      workOrderId: id,
+      ttl_ms: integerFlag(args, "ttl-ms"),
+      result: jsonFlag(args, "result"),
+    });
+    const body = workFromPayload(payload, httpContext(ctx));
+    const order = (body["workOrder"] ?? {}) as JsonObject;
+    return {
+      data: { command: "work", action, ...body },
+      text: `Work order ${String(order["id"])} is ${String(order["status"])}`,
+    };
+  }
+  throw new UsageError(`unknown work action "${action}"`);
+}
+
+async function commandWatch(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  stdin: JsonObject,
+): Promise<CommandOutcome> {
+  const action = (args.positionals[0] ?? flag(args, "action") ?? "list").toLowerCase();
+  if (action === "list") {
+    const since = integerFlag(args, "since-seq") ?? 0;
+    const body = listWatchState(ctx.engine, ctx.scopeId, Math.max(0, since));
+    const watches = Array.isArray(body["watches"]) ? (body["watches"] as JsonObject[]) : [];
+    const deltas = Array.isArray(body["deltas"]) ? (body["deltas"] as JsonObject[]) : [];
+    const lines = [
+      ...watches.map(
+        (watch) =>
+          `- ${String(watch["id"])}: "${String(watch["query"])}" (last seen seq ${String(
+            watch["lastSeenSeq"],
+          )})`,
+      ),
+      ...deltas.map(
+        (delta) =>
+          `  delta ${String(delta["eventType"])} ${String(delta["targetId"])} @${String(
+            delta["seq"],
+          )}: ${String(delta["summary"])}`,
+      ),
+    ];
+    return {
+      data: { command: "watch", action, ...body },
+      text: lines.length === 0 ? `No watches in ${ctx.scopeId}.` : lines.join("\n"),
+    };
+  }
+  if (action === "add" || action === "create") {
+    const query = args.positionals.slice(1).join(" ").trim() || flag(args, "query");
+    if (!query) throw new UsageError("watch add requires a query");
+    const payload = payloadFromFlags(stdin, { action: "create", query, scope: flag(args, "scope") });
+    const body = createWatchFromPayload(payload, httpContext(ctx));
+    return {
+      data: { command: "watch", action, ...body },
+      text: `Watching "${query}" in ${ctx.scopeId}`,
+    };
+  }
+  if (action === "intent" || action === "handoff") {
+    const payload = payloadFromFlags(stdin, {
+      action,
+      scope: flag(args, "scope"),
+      subject: flag(args, "subject") ?? args.positionals.slice(1).join(" ").trim(),
+      content: flag(args, "content"),
+      ttl_ms: integerFlag(args, "ttl-ms"),
+      to_principal: flag(args, "to"),
+      note: flag(args, "note"),
+      belief_ids: flagAll(args, "belief"),
+    });
+    const body = createWatchFromPayload(payload, httpContext(ctx));
+    return {
+      data: { command: "watch", action, ...body },
+      text: `Created ${action} in ${ctx.scopeId}`,
+    };
+  }
+  throw new UsageError(`unknown watch action "${action}"`);
+}
+
+async function commandScopes(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  stdin: JsonObject,
+): Promise<CommandOutcome> {
+  const action = (args.positionals[0] ?? "list").toLowerCase();
+  if (action === "list") {
+    const body = listScopesFromPayload(ctx.engine);
+    const scopes = Array.isArray(body["scopes"]) ? (body["scopes"] as JsonObject[]) : [];
+    return {
+      data: { command: "scopes", action, ...body },
+      text: scopes
+        .map((scope) => `- ${String(scope["id"])} [${String(scope["kind"])}] ${String(scope["name"])}`)
+        .join("\n"),
+    };
+  }
+  if (action === "create") {
+    const name = args.positionals.slice(1).join(" ").trim() || flag(args, "name");
+    if (!name) throw new UsageError("scopes create requires a name");
+    const payload = payloadFromFlags(stdin, {
+      name,
+      kind: flag(args, "kind"),
+      id: flag(args, "id"),
+    });
+    const body = createScopeFromPayload(payload, httpContext(ctx));
+    const scope = (body["scope"] ?? {}) as JsonObject;
+    return {
+      data: { command: "scopes", action, ...body },
+      text: `Created scope ${String(scope["id"])} (${String(scope["kind"])})`,
+    };
+  }
+  throw new UsageError(`unknown scopes action "${action}"`);
+}
+
+function commandVerify(ctx: CliContext): CommandOutcome {
+  const result = ctx.engine.verifyAuditChain();
+  const failures = result.failures;
+  const text = result.ok
+    ? `Audit chain OK: ${result.auditEntries} entries, ${result.evidenceChecked} evidence, ${result.beliefChecked} beliefs, ${result.tombstoneChecked} tombstones (head ${result.headHash.slice(0, 16)}…)`
+    : `Audit chain FAILED (${failures.length}):\n${failures.join("\n")}`;
+  return {
+    data: { command: "verify", success: result.ok, ...result },
+    text,
+    exitCode: result.ok ? 0 : 1,
+  };
+}
+
+function commandExport(
+  args: ParsedInvocation,
+  ctx: CliContext,
+): CommandOutcome {
+  const outDir = args.positionals.join(" ").trim() || flag(args, "out", "out-dir");
+  if (!outDir) throw new UsageError("export-md requires <outDir>");
+  const resolved = resolve(outDir);
+  const result = ctx.engine.exportMarkdownVault(ctx.scopeId, resolved);
+  return {
+    data: { command: "export-md", ...result },
+    text: `Exported ${result.evidenceCount} evidence and ${result.beliefCount} beliefs (${result.files.length} files) to ${resolved}`,
+  };
+}
+
+async function commandImport(
+  args: ParsedInvocation,
+  ctx: CliContext,
+): Promise<CommandOutcome> {
+  const source = args.positionals.join(" ").trim() || flag(args, "path");
+  if (!source) throw new UsageError("import-v1 requires <zipOrDir>");
+  const summary = await ctx.engine.importV1Library(source, ctx.scopeId, ctx.identity, {
+    dryRun: bool(args, "dry-run"),
+    includeCollections: bool(args, "include-collections"),
+  });
+  const prefix = summary.dryRun ? "Dry run: " : "Imported ";
+  return {
+    data: { command: "import-v1", ...summary },
+    text:
+      `${prefix}${summary.evidenceCreated} evidence, ${summary.beliefsCreated} beliefs, ` +
+      `${summary.relationsCreated} relations from ${summary.sourcePath}` +
+      (summary.skipped > 0 ? ` (${summary.skipped} skipped)` : "") +
+      (summary.warnings.length > 0 ? `\nwarnings: ${summary.warnings.join("; ")}` : "") +
+      (summary.errors.length > 0 ? `\nerrors: ${summary.errors.join("; ")}` : ""),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// runner
+// ---------------------------------------------------------------------------
+
+function contextOptionsFromArgs(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+): CliContextOptions {
+  return {
+    dataDir: flag(args, "dir", "data-dir"),
+    dbPath: flag(args, "db"),
+    scopeId: flag(args, "scope"),
+    principalId: flag(args, "principal"),
+    env,
+  };
+}
+
+function redactIdentity(identity: CortexIdentity): JsonObject {
+  return {
+    principalId: identity.principalId,
+    kind: identity.kind,
+    keyId: identity.keyId,
+    machineId: identity.machineId ?? null,
+    ownerPrincipalId: identity.ownerPrincipalId ?? null,
+    publicKeyPem: identity.publicKeyPem,
+    createdAt: identity.createdAt,
+  };
+}
+
+async function commandInit(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+): Promise<CommandOutcome> {
+  const result = initCortex(contextOptionsFromArgs(args, env));
+  return {
+    data: {
+      command: "init",
+      version: CORTEX_VERSION,
+      dataDir: result.dataDir,
+      dbPath: result.dbPath,
+      principalId: result.identity.principalId,
+      principal: redactIdentity(result.identity),
+      scopeId: result.scopeId,
+      scopes: result.scopes,
+    },
+    text: `Cortex ${CORTEX_VERSION} initialized at ${result.dataDir}\n  principal: ${result.identity.principalId} (${result.identity.keyId})\n  database:  ${result.dbPath}\n  scope:     ${result.scopeId}`,
+  };
+}
+
+async function commandServe(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+  io: CliRunIO,
+  wantsJson: boolean,
+): Promise<CommandOutcome> {
+  const ctx = openCliContext({ ...contextOptionsFromArgs(args, env), env });
+  const port = integerFlag(args, "port") ?? DEFAULT_PORT;
+  const host = flag(args, "host") ?? DEFAULT_HOST;
+  const apiKey = flag(args, "api-key", "apiKey") ?? env.CORTEX_API_KEY;
+  const server = createCortexHttpServer(ctx.engine, ctx.identity, {
+    ...(apiKey ? { apiKey } : {}),
+    defaultScopeId: ctx.scopeId,
+    port,
+    host,
+    onRequest: bool(args, "quiet")
+      ? undefined
+      : (info) => {
+          io.stderr?.(`${info.method} ${info.path} ${info.status} ${info.elapsedMs}ms\n`);
+        },
+  });
+  const info = await server.listen(port, host);
+  const body = {
+    success: true,
+    command: "serve",
+    url: info.url,
+    host: info.host,
+    port: info.port,
+    scopeId: ctx.scopeId,
+    principalId: ctx.identity.principalId,
+    health: healthBody(httpContext(ctx)),
+  };
+  io.stdout?.(
+    wantsJson
+      ? `${JSON.stringify(body)}\n`
+      : `Cortex daemon listening on ${info.url} (scope ${ctx.scopeId})\n`,
+  );
+  await new Promise<void>((resolvePromise) => {
+    const shutdown = (): void => {
+      process.off("SIGINT", shutdown);
+      process.off("SIGTERM", shutdown);
+      void server.close().finally(() => {
+        ctx.close();
+        resolvePromise();
+      });
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  });
+  return { data: { ...body }, text: "", silent: true };
+}
+
+/**
+ * Run the CLI. Returns captured output instead of printing so callers (and
+ * tests) can assert on it; `bin.ts` forwards the capture to stdio.
+ */
+export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunResult> {
+  let stdout = "";
+  let stderr = "";
+  const writeOut = (chunk: string): void => {
+    stdout += chunk;
+    io.stdout?.(chunk);
+  };
+  const writeErr = (chunk: string): void => {
+    stderr += chunk;
+    io.stderr?.(chunk);
+  };
+  const wantsJson = argv.includes("--json") || argv.includes("-j");
+  const env = io.env ?? process.env;
+
+  let args: ParsedInvocation;
+  try {
+    args = parseArgv(argv);
+  } catch (error) {
+    const envelope = toErrorEnvelope(error);
+    if (wantsJson) writeOut(`${JSON.stringify(envelope)}\n`);
+    else writeErr(`cortex: ${envelope.error}\n`);
+    return { exitCode: 2, stdout, stderr, result: envelope };
+  }
+
+  if (bool(args, "version") || args.command === "version") {
+    const data = { success: true, name: "cortex", version: CORTEX_VERSION };
+    writeOut(wantsJson ? `${JSON.stringify(data)}\n` : `cortex ${CORTEX_VERSION}\n`);
+    return { exitCode: 0, stdout, stderr, result: data };
+  }
+
+  if (bool(args, "help") || args.command === "help" || args.command === "") {
+    const data = { success: true, name: "cortex", version: CORTEX_VERSION, usage: HELP_TEXT };
+    writeOut(wantsJson ? `${JSON.stringify(data)}\n` : HELP_TEXT);
+    return { exitCode: 0, stdout, stderr, result: data };
+  }
+
+  const stdin = jsonPayloadFromStdin(io.stdin);
+  const output = (outcome: CommandOutcome): CliRunResult => {
+    const data = { success: true, ...outcome.data };
+    if (outcome.silent) {
+      /* startup output already emitted by the command */
+    } else if (wantsJson) writeOut(`${JSON.stringify(data)}\n`);
+    else if (outcome.text.length > 0) writeOut(`${outcome.text}\n`);
+    return {
+      exitCode: outcome.exitCode ?? 0,
+      stdout,
+      stderr,
+      result: data,
+    };
+  };
+
+  let ctx: CliContext | undefined;
+  try {
+    const contextOptions = contextOptionsFromArgs(args, env);
+    switch (args.command) {
+      case "init":
+        return output(await commandInit(args, env));
+      case "serve":
+        return output(await commandServe(args, env, io, wantsJson));
+      case "record": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandRecord(args, ctx, stdin));
+      }
+      case "recall": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandRecall(args, ctx, stdin));
+      }
+      case "assert": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandAssert(args, ctx, stdin));
+      }
+      case "forget": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandForget(args, ctx, stdin));
+      }
+      case "graph": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandGraph(args, ctx, stdin));
+      }
+      case "work": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandWork(args, ctx, stdin));
+      }
+      case "watch": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandWatch(args, ctx, stdin));
+      }
+      case "scopes": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandScopes(args, ctx, stdin));
+      }
+      case "verify": {
+        ctx = openCliContext(contextOptions);
+        return output(commandVerify(ctx));
+      }
+      case "export-md":
+      case "export": {
+        ctx = openCliContext(contextOptions);
+        return output(commandExport(args, ctx));
+      }
+      case "import-v1": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandImport(args, ctx));
+      }
+      case "health": {
+        ctx = openCliContext(contextOptions);
+        const body = healthBody(httpContext(ctx));
+        return output({
+          data: { command: "health", ...body },
+          text: `status: ${String(body["status"])}\nversion: ${String(
+            body["version"],
+          )}\nscope: ${ctx.scopeId}\nscopes: ${String(body["scopes"])}\nevidence: ${String(
+            body["evidenceCount"],
+          )}\nbeliefs: ${String(body["beliefCount"])}`,
+        });
+      }
+      default: {
+        const unknown = toErrorEnvelope(
+          new UsageError(`unknown command "${args.command}" (try --help)`),
+        );
+        if (wantsJson) writeOut(`${JSON.stringify(unknown)}\n`);
+        else writeErr(`cortex: ${unknown.error}\n`);
+        return { exitCode: 2, stdout, stderr, result: unknown };
+      }
+    }
+  } catch (error) {
+    const envelope = toErrorEnvelope(error);
+    if (wantsJson) writeOut(`${JSON.stringify(envelope)}\n`);
+    else writeErr(`cortex: ${envelope.error}\n`);
+    return {
+      exitCode: error instanceof UsageError ? 2 : 1,
+      stdout,
+      stderr,
+      result: envelope,
+    };
+  } finally {
+    ctx?.close();
+  }
+}
+
+export { HELP_TEXT };

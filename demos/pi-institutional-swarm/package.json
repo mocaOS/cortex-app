@@ -1,0 +1,25 @@
+{
+  "name": "@mocaos/cortex-demo-pi-swarm",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "description": "Measurable reference demo: an institutional multi-agent swarm on Cortex v2 through the Pi harness",
+  "license": "Apache-2.0",
+  "scripts": {
+    "demo": "bun run src/run.ts",
+    "demo:live": "bun run src/run.ts --live",
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@mocaos/cortex-core": "workspace:*"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  }
+}

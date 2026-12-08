@@ -1,0 +1,38 @@
+name: cortex
+version: 2.0.0-alpha.1
+description: >-
+  Cortex v2 institutional memory for Hermes Agent — accountable, evidence-first
+  recall with standing and citations, fail-closed pre-compress checkpoints that
+  archive the transcript as signed evidence before any lossy rewrite, and native
+  recall/record/assert/forget/watch tools backed by a local Cortex v2 server.
+requires_hermes: ">=0.9.0"
+entry: __init__.py
+hooks:
+  - system_prompt_block
+  - prefetch
+  - queue_prefetch
+  - sync_turn
+  - on_pre_compress
+  - on_session_switch
+  - on_session_end
+  - shutdown
+capabilities:
+  pre_compress_checkpoint_api_version: 2
+  network:
+    - "http://127.0.0.1:8787"
+  tools:
+    - cortex_recall
+    - cortex_record
+    - cortex_assert
+    - cortex_forget
+    - cortex_watch
+  env:
+    - CORTEX_URL
+    - CORTEX_API_KEY
+    - CORTEX_SCOPE
+    - CORTEX_CLI
+    - CORTEX_ALLOW_CLI
+  files:
+    - "$HERMES_HOME/cortex.json"
+    - "$HERMES_HOME/cortex/checkpoints.json"
+  python_dependencies: []

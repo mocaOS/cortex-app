@@ -1,0 +1,1118 @@
+/**
+ * The single WriteGateway. Every mutation in Cortex v2 flows through this
+ * class: signed records, value-keyed tombstones, vectors, FTS rows and the
+ * append-only hash-chained audit log. Reads may use `db` directly.
+ */
+
+import type { DatabaseHandle, SqlValue } from "./sqlite.ts";
+import { canonicalize, normalizeValueKey, sha256Hex, signPayload } from "./crypto.ts";
+import {
+  type AuditEntry,
+  type AuditEntryType,
+  type BeliefRecord,
+  type DerivationEdge,
+  type EntityLink,
+  type EntityNode,
+  type EvidenceRecord,
+  type HandoffRecord,
+  type IntentRecord,
+  type PrincipalKeypair,
+  type PrincipalRecord,
+  type RelationEdge,
+  type ScopePolicy,
+  type ScopeRecord,
+  type TombstoneRecord,
+  type WatchDelta,
+  type WatchRecord,
+  type WorkOrder,
+  type WorkOrderStatus,
+} from "./types.ts";
+
+export const ZERO_HASH = "0".repeat(64);
+
+export interface GatewayOptions {
+  db: DatabaseHandle;
+  now?: () => number;
+}
+
+export interface AuditInput {
+  scopeId: string;
+  entryType: AuditEntryType;
+  targetId?: string;
+  payloadHash: string;
+  metadata?: Record<string, unknown>;
+  createdAt?: number;
+}
+
+export interface TombstoneInput {
+  scopeId: string;
+  valueText?: string;
+  valueHash?: string;
+  targetId?: string;
+  reason: string;
+  createdAt?: number;
+}
+
+export interface VectorInput {
+  ownerType: "evidence" | "belief";
+  ownerId: string;
+  scopeId: string;
+  embedderId: string;
+  dim: number;
+  binary: Uint8Array;
+  int8: Uint8Array;
+  float: Uint8Array;
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS scopes (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  policy_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS principals (
+  principal_id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  public_key_pem TEXT NOT NULL,
+  private_key_pem TEXT NOT NULL,
+  key_id TEXT NOT NULL,
+  machine_id TEXT,
+  owner_principal_id TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS evidence (
+  id TEXT PRIMARY KEY,
+  scope_id TEXT NOT NULL REFERENCES scopes(id),
+  content_hash TEXT NOT NULL,
+  content TEXT,
+  source_uri TEXT,
+  source_class TEXT NOT NULL,
+  recorded_by TEXT NOT NULL,
+  asserted_by TEXT NOT NULL,
+  retrieved_at INTEGER NOT NULL,
+  valid_at INTEGER,
+  recorded_at INTEGER NOT NULL,
+  expired_at INTEGER,
+  status TEXT NOT NULL DEFAULT 'active',
+  integrity TEXT NOT NULL,
+  embedder_id TEXT NOT NULL,
+  dim INTEGER NOT NULL,
+  crypto_shred INTEGER NOT NULL DEFAULT 1,
+  key_id TEXT,
+  signature TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  metadata_json TEXT,
+  UNIQUE(scope_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_scope_seq ON evidence(scope_id, seq);
+CREATE INDEX IF NOT EXISTS idx_evidence_scope_status ON evidence(scope_id, status);
+
+CREATE TABLE IF NOT EXISTS encryption_keys (
+  key_id TEXT PRIMARY KEY,
+  scope_id TEXT NOT NULL,
+  evidence_id TEXT NOT NULL,
+  key_hex TEXT NOT NULL,
+  ciphertext_b64 TEXT NOT NULL,
+  iv_b64 TEXT NOT NULL,
+  tag_b64 TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_encryption_evidence ON encryption_keys(evidence_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(
+  id UNINDEXED,
+  scope_id UNINDEXED,
+  content,
+  tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE IF NOT EXISTS vectors (
+  owner_id TEXT PRIMARY KEY,
+  owner_type TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  embedder_id TEXT NOT NULL,
+  dim INTEGER NOT NULL,
+  binary BLOB NOT NULL,
+  int8 BLOB NOT NULL,
+  float BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vectors_scope_embedder ON vectors(scope_id, embedder_id);
+
+CREATE TABLE IF NOT EXISTS beliefs (
+  id TEXT PRIMARY KEY,
+  scope_id TEXT NOT NULL REFERENCES scopes(id),
+  kind TEXT NOT NULL,
+  claim_key TEXT NOT NULL,
+  content TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  normalized_content TEXT NOT NULL,
+  normalized_claim TEXT NOT NULL,
+  integrity TEXT NOT NULL,
+  standing TEXT NOT NULL,
+  author_principal_id TEXT NOT NULL,
+  owner_principal_id TEXT NOT NULL,
+  builder_model TEXT,
+  builder_endpoint TEXT,
+  valid_at INTEGER,
+  invalid_at INTEGER,
+  recorded_at INTEGER NOT NULL,
+  expired_at INTEGER,
+  superseded_by TEXT,
+  payload_hash TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  metadata_json TEXT,
+  UNIQUE(scope_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_beliefs_scope_claim ON beliefs(scope_id, claim_key);
+CREATE INDEX IF NOT EXISTS idx_beliefs_scope_status ON beliefs(scope_id, standing);
+CREATE INDEX IF NOT EXISTS idx_beliefs_scope_seq ON beliefs(scope_id, seq);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS belief_fts USING fts5(
+  id UNINDEXED,
+  scope_id UNINDEXED,
+  content,
+  tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE IF NOT EXISTS derivations (
+  child_id TEXT NOT NULL,
+  parent_type TEXT NOT NULL,
+  parent_id TEXT NOT NULL,
+  edge_strength TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(child_id, parent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_derivations_parent ON derivations(parent_type, parent_id);
+CREATE INDEX IF NOT EXISTS idx_derivations_child ON derivations(child_id);
+
+CREATE TABLE IF NOT EXISTS entities (
+  id TEXT PRIMARY KEY,
+  scope_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  normalized_name TEXT NOT NULL,
+  kind TEXT,
+  created_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL,
+  UNIQUE(scope_id, normalized_name, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_entities_scope_name ON entities(scope_id, normalized_name);
+
+CREATE TABLE IF NOT EXISTS entity_links (
+  id TEXT PRIMARY KEY,
+  scope_id TEXT NOT NULL,
+  subject_type TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  relation TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE(scope_id, subject_id, entity_id, relation)
+);
+CREATE INDEX IF NOT EXISTS idx_entity_links_subject ON entity_links(subject_type, subject_id);
+CREATE INDEX IF NOT EXISTS idx_entity_links_entity ON entity_links(entity_id);
+
+CREATE TABLE IF NOT EXISTS relations (
+  id TEXT PRIMARY KEY,
+  scope_id TEXT NOT NULL,
+  from_entity_id TEXT NOT NULL,
+  to_entity_id TEXT NOT NULL,
+  predicate TEXT NOT NULL,
+  belief_id TEXT,
+  weight REAL,
+  created_at INTEGER NOT NULL,
+  UNIQUE(scope_id, from_entity_id, to_entity_id, predicate)
+);
+CREATE INDEX IF NOT EXISTS idx_relations_scope_from ON relations(scope_id, from_entity_id);
+CREATE INDEX IF NOT EXISTS idx_relations_belief ON relations(belief_id);
+
+CREATE TABLE IF NOT EXISTS tombstones (
+  id TEXT PRIMARY KEY,
+  scope_id TEXT NOT NULL,
+  value_hash TEXT NOT NULL,
+  target_id TEXT,
+  reason TEXT NOT NULL,
+  signed_by TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  seq INTEGER NOT NULL,
+  UNIQUE(scope_id, value_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_tombstones_scope ON tombstones(scope_id);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope_id TEXT NOT NULL,
+  entry_type TEXT NOT NULL,
+  target_id TEXT,
+  payload_hash TEXT NOT NULL,
+  prev_hash TEXT NOT NULL,
+  entry_hash TEXT NOT NULL UNIQUE,
+  signature TEXT NOT NULL,
+  signed_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  metadata_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS work_orders (
+  id TEXT PRIMARY KEY,
+  scope_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  operation_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  lease_owner TEXT,
+  lease_expires_at INTEGER,
+  result_json TEXT,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_work_orders_scope ON work_orders(scope_id, status);
+
+CREATE TABLE IF NOT EXISTS watches (
+  id TEXT PRIMARY KEY,
+  scope_id TEXT NOT NULL,
+  query TEXT NOT NULL,
+  active INTEGER NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_seen_seq INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_watches_scope ON watches(scope_id, active);
+
+CREATE TABLE IF NOT EXISTS watch_events (
+  id TEXT PRIMARY KEY,
+  watch_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_watch_events_watch ON watch_events(watch_id, seq);
+
+CREATE TABLE IF NOT EXISTS intents (
+  id TEXT PRIMARY KEY,
+  scope_id TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  content TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  active INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_intents_scope ON intents(scope_id, active);
+
+CREATE TABLE IF NOT EXISTS handoffs (
+  id TEXT PRIMARY KEY,
+  scope_id TEXT NOT NULL,
+  from_principal TEXT NOT NULL,
+  to_principal TEXT NOT NULL,
+  belief_ids_json TEXT NOT NULL,
+  note TEXT,
+  created_at INTEGER NOT NULL,
+  signature TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS replica_heads (
+  scope_id TEXT PRIMARY KEY,
+  last_seq INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`;
+
+export class WriteGateway {
+  readonly db: DatabaseHandle;
+  private readonly nowFn: () => number;
+  private schemaReady = false;
+
+  constructor(options: GatewayOptions) {
+    this.db = options.db;
+    this.nowFn = options.now ?? (() => Date.now());
+  }
+
+  now(): number {
+    return this.nowFn();
+  }
+
+  initSchema(): void {
+    if (this.schemaReady) return;
+    this.db.exec(SCHEMA);
+    this.schemaReady = true;
+  }
+
+  transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn);
+  }
+
+  // ---- low-level helpers (reads + bound mutation runner) ----
+
+  get<T = Record<string, unknown>>(sql: string, params: unknown[] = []): T | undefined {
+    return this.db.prepare(sql).get<T>(...this.bind(params));
+  }
+
+  all<T = Record<string, unknown>>(sql: string, params: unknown[] = []): T[] {
+    return this.db.prepare(sql).all<T>(...this.bind(params));
+  }
+
+  run(sql: string, params: unknown[] = []): { changes: number; lastInsertRowid: number | bigint } {
+    return this.db.prepare(sql).run(...this.bind(params));
+  }
+
+  private bind(params: unknown[]): SqlValue[] {
+    return params.map((value) => {
+      if (value === undefined || value === null) return null;
+      if (typeof value === "boolean") return value ? 1 : 0;
+      if (typeof value === "number" || typeof value === "string" || typeof value === "bigint") {
+        return value;
+      }
+      if (value instanceof Uint8Array) return value;
+      if (value instanceof Date) return value.getTime();
+      return JSON.stringify(value);
+    });
+  }
+
+  // ---- scopes & principals ----
+
+  insertScope(scope: ScopeRecord): void {
+    this.run(
+      `INSERT INTO scopes (id, name, kind, policy_json, created_at, created_by)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        scope.id,
+        scope.name,
+        scope.kind,
+        canonicalize(scope),
+        scope.createdAt,
+        scope.createdBy,
+      ],
+    );
+  }
+
+  getScope(id: string): ScopeRecord | undefined {
+    const row = this.get<{
+      id: string;
+      name: string;
+      kind: string;
+      policy_json: string;
+      created_at: number;
+      created_by: string;
+    }>("SELECT * FROM scopes WHERE id = ?", [id]);
+    if (!row) return undefined;
+    const parsed = JSON.parse(row.policy_json) as ScopeRecord;
+    return { ...parsed, createdAt: row.created_at, createdBy: row.created_by };
+  }
+
+  listScopes(): ScopeRecord[] {
+    return this.all<{ policy_json: string; created_at: number; created_by: string }>(
+      "SELECT * FROM scopes ORDER BY created_at ASC, id ASC",
+    ).map((row) => {
+      const parsed = JSON.parse(row.policy_json) as ScopeRecord;
+      return { ...parsed, createdAt: row.created_at, createdBy: row.created_by };
+    });
+  }
+
+  insertPrincipal(principal: PrincipalRecord): void {
+    this.run(
+      `INSERT OR REPLACE INTO principals
+       (principal_id, kind, public_key_pem, private_key_pem, key_id, machine_id, owner_principal_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        principal.principalId,
+        principal.kind,
+        principal.publicKeyPem,
+        principal.privateKeyPem,
+        principal.keyId,
+        principal.machineId ?? null,
+        principal.ownerPrincipalId ?? null,
+        principal.createdAt,
+      ],
+    );
+  }
+
+  getPrincipal(principalId: string): PrincipalRecord | undefined {
+    const row = this.get<{
+      principal_id: string;
+      kind: string;
+      public_key_pem: string;
+      private_key_pem: string;
+      key_id: string;
+      machine_id: string | null;
+      owner_principal_id: string | null;
+      created_at: number;
+    }>("SELECT * FROM principals WHERE principal_id = ?", [principalId]);
+    if (!row) return undefined;
+    return {
+      principalId: row.principal_id,
+      kind: row.kind as PrincipalRecord["kind"],
+      publicKeyPem: row.public_key_pem,
+      privateKeyPem: row.private_key_pem,
+      keyId: row.key_id,
+      ...(row.machine_id ? { machineId: row.machine_id } : {}),
+      ...(row.owner_principal_id ? { ownerPrincipalId: row.owner_principal_id } : {}),
+      createdAt: row.created_at,
+    };
+  }
+
+  listPrincipals(): PrincipalRecord[] {
+    return this.all<{ principal_id: string }>(
+      "SELECT principal_id FROM principals ORDER BY principal_id",
+    )
+      .map((row) => this.getPrincipal(row.principal_id))
+      .filter((row): row is PrincipalRecord => Boolean(row));
+  }
+
+  /** Resolve the accountable human/owner principal (Sybil resistance). */
+  resolveOwnerPrincipal(principal: PrincipalKeypair | PrincipalRecord): string {
+    return principal.ownerPrincipalId ?? principal.principalId;
+  }
+
+  // ---- audit chain ----
+
+  lastAudit(): AuditEntry | undefined {
+    const row = this.get<{
+      seq: number;
+      scope_id: string;
+      entry_type: string;
+      target_id: string | null;
+      payload_hash: string;
+      prev_hash: string;
+      entry_hash: string;
+      signature: string;
+      signed_by: string;
+      created_at: number;
+      metadata_json: string | null;
+    }>("SELECT * FROM audit_log ORDER BY seq DESC LIMIT 1");
+    if (!row) return undefined;
+    return {
+      seq: row.seq,
+      scopeId: row.scope_id,
+      entryType: row.entry_type as AuditEntryType,
+      ...(row.target_id ? { targetId: row.target_id } : {}),
+      payloadHash: row.payload_hash,
+      prevHash: row.prev_hash,
+      entryHash: row.entry_hash,
+      signature: row.signature,
+      signedBy: row.signed_by,
+      createdAt: row.created_at,
+      ...(row.metadata_json
+        ? { metadata: JSON.parse(row.metadata_json) as Record<string, unknown> }
+        : {}),
+    };
+  }
+
+  appendAudit(signer: PrincipalKeypair, input: AuditInput): AuditEntry {
+    const previous = this.lastAudit();
+    const prevHash = previous?.entryHash ?? ZERO_HASH;
+    const createdAt = input.createdAt ?? this.now();
+    const nextSeq = (previous?.seq ?? 0) + 1;
+    const body = {
+      seq: nextSeq,
+      scopeId: input.scopeId,
+      entryType: input.entryType,
+      targetId: input.targetId ?? null,
+      payloadHash: input.payloadHash,
+      prevHash,
+      signedBy: signer.principalId,
+      createdAt,
+    };
+    const entryHash = sha256Hex(canonicalize(body));
+    const signature = signPayload(entryHash, signer.privateKeyPem);
+    this.run(
+      `INSERT INTO audit_log
+       (scope_id, entry_type, target_id, payload_hash, prev_hash, entry_hash, signature, signed_by, created_at, metadata_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        input.scopeId,
+        input.entryType,
+        input.targetId ?? null,
+        input.payloadHash,
+        prevHash,
+        entryHash,
+        signature,
+        signer.principalId,
+        createdAt,
+        input.metadata ? JSON.stringify(input.metadata) : null,
+      ],
+    );
+    return {
+      seq: nextSeq,
+      scopeId: input.scopeId,
+      entryType: input.entryType,
+      ...(input.targetId ? { targetId: input.targetId } : {}),
+      payloadHash: input.payloadHash,
+      prevHash,
+      entryHash,
+      signature,
+      signedBy: signer.principalId,
+      createdAt,
+      ...(input.metadata ? { metadata: input.metadata } : {}),
+    };
+  }
+
+  auditEntries(scopeId?: string): AuditEntry[] {
+    const rows = scopeId
+      ? this.all<Record<string, unknown>>(
+          "SELECT * FROM audit_log WHERE scope_id = ? ORDER BY seq ASC",
+          [scopeId],
+        )
+      : this.all<Record<string, unknown>>("SELECT * FROM audit_log ORDER BY seq ASC");
+    return rows.map((row) => ({
+      seq: Number(row.seq),
+      scopeId: String(row.scope_id),
+      entryType: String(row.entry_type) as AuditEntryType,
+      ...(row.target_id ? { targetId: String(row.target_id) } : {}),
+      payloadHash: String(row.payload_hash),
+      prevHash: String(row.prev_hash),
+      entryHash: String(row.entry_hash),
+      signature: String(row.signature),
+      signedBy: String(row.signed_by),
+      createdAt: Number(row.created_at),
+      ...(row.metadata_json
+        ? { metadata: JSON.parse(String(row.metadata_json)) as Record<string, unknown> }
+        : {}),
+    }));
+  }
+
+  // ---- tombstones ----
+
+  insertTombstone(signer: PrincipalKeypair, input: TombstoneInput): TombstoneRecord {
+    const createdAt = input.createdAt ?? this.now();
+    const valueHash =
+      input.valueHash ?? normalizeValueKey(input.valueText ?? input.targetId ?? "");
+    const existing = this.get<{ seq: number; id: string }>(
+      "SELECT seq, id FROM tombstones WHERE scope_id = ? AND value_hash = ?",
+      [input.scopeId, valueHash],
+    );
+    const maxRow = this.get<{ seq: number | null }>(
+      "SELECT MAX(seq) AS seq FROM tombstones WHERE scope_id = ?",
+      [input.scopeId],
+    );
+    const requestedSeq = (maxRow?.seq ?? 0) + 1;
+    const seq = existing ? Math.max(existing.seq + 1, requestedSeq) : requestedSeq;
+    const id =
+      existing?.id ??
+      `ts_${sha256Hex(`${input.scopeId}:${valueHash}:${seq}`).slice(0, 24)}`;
+    const body = {
+      id,
+      scopeId: input.scopeId,
+      valueHash,
+      targetId: input.targetId ?? null,
+      reason: input.reason,
+      signedBy: signer.principalId,
+      createdAt,
+      seq,
+    };
+    const signature = signPayload(canonicalize(body), signer.privateKeyPem);
+    this.run(
+      `INSERT INTO tombstones (id, scope_id, value_hash, target_id, reason, signed_by, signature, created_at, seq)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scope_id, value_hash) DO UPDATE SET
+         target_id = excluded.target_id,
+         reason = excluded.reason,
+         signed_by = excluded.signed_by,
+         signature = excluded.signature,
+         created_at = excluded.created_at,
+         seq = excluded.seq`,
+      [
+        id,
+        input.scopeId,
+        valueHash,
+        input.targetId ?? null,
+        input.reason,
+        signer.principalId,
+        signature,
+        createdAt,
+        seq,
+      ],
+    );
+    return {
+      id,
+      scopeId: input.scopeId,
+      valueHash,
+      ...(input.targetId ? { targetId: input.targetId } : {}),
+      reason: input.reason,
+      signedBy: signer.principalId,
+      signature,
+      createdAt,
+      seq,
+    };
+  }
+
+  findTombstone(scopeId: string, valueHash: string): TombstoneRecord | undefined {
+    const row = this.get<{
+      id: string;
+      scope_id: string;
+      value_hash: string;
+      target_id: string | null;
+      reason: string;
+      signed_by: string;
+      signature: string;
+      created_at: number;
+      seq: number;
+    }>("SELECT * FROM tombstones WHERE scope_id = ? AND value_hash = ?", [scopeId, valueHash]);
+    if (!row) return undefined;
+    return {
+      id: row.id,
+      scopeId: row.scope_id,
+      valueHash: row.value_hash,
+      ...(row.target_id ? { targetId: row.target_id } : {}),
+      reason: row.reason,
+      signedBy: row.signed_by,
+      signature: row.signature,
+      createdAt: row.created_at,
+      seq: row.seq,
+    };
+  }
+
+  tombstoneForValue(scopeId: string, value: string): TombstoneRecord | undefined {
+    return this.findTombstone(scopeId, normalizeValueKey(value));
+  }
+
+  listTombstones(scopeId: string): TombstoneRecord[] {
+    return this.all<{
+      id: string;
+      scope_id: string;
+      value_hash: string;
+      target_id: string | null;
+      reason: string;
+      signed_by: string;
+      signature: string;
+      created_at: number;
+      seq: number;
+    }>("SELECT * FROM tombstones WHERE scope_id = ? ORDER BY seq ASC", [scopeId]).map((row) => ({
+      id: row.id,
+      scopeId: row.scope_id,
+      valueHash: row.value_hash,
+      ...(row.target_id ? { targetId: row.target_id } : {}),
+      reason: row.reason,
+      signedBy: row.signed_by,
+      signature: row.signature,
+      createdAt: row.created_at,
+      seq: row.seq,
+    }));
+  }
+
+  upsertImportedTombstone(record: TombstoneRecord): boolean {
+    const existing = this.get<{ seq: number }>(
+      "SELECT seq FROM tombstones WHERE scope_id = ? AND value_hash = ?",
+      [record.scopeId, record.valueHash],
+    );
+    if (existing && existing.seq >= record.seq) return false;
+    this.run(
+      `INSERT INTO tombstones (id, scope_id, value_hash, target_id, reason, signed_by, signature, created_at, seq)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scope_id, value_hash) DO UPDATE SET
+         id = excluded.id, target_id = excluded.target_id, reason = excluded.reason,
+         signed_by = excluded.signed_by, signature = excluded.signature,
+         created_at = excluded.created_at, seq = excluded.seq`,
+      [
+        record.id,
+        record.scopeId,
+        record.valueHash,
+        record.targetId ?? null,
+        record.reason,
+        record.signedBy,
+        record.signature,
+        record.createdAt,
+        record.seq,
+      ],
+    );
+    return true;
+  }
+
+  // ---- evidence / beliefs / vectors / fts ----
+
+  nextSeq(table: "evidence" | "beliefs", scopeId: string): number {
+    const row = this.get<{ seq: number | null }>(
+      `SELECT MAX(seq) AS seq FROM ${table} WHERE scope_id = ?`,
+      [scopeId],
+    );
+    return (row?.seq ?? 0) + 1;
+  }
+
+  insertEvidence(record: EvidenceRecord, ftsContent: string): void {
+    this.run(
+      `INSERT INTO evidence
+       (id, scope_id, content_hash, content, source_uri, source_class, recorded_by, asserted_by,
+        retrieved_at, valid_at, recorded_at, expired_at, status, integrity, embedder_id, dim,
+        crypto_shred, key_id, signature, seq, metadata_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        record.id,
+        record.scopeId,
+        record.contentHash,
+        record.content,
+        record.sourceUri ?? null,
+        record.sourceClass,
+        record.recordedBy,
+        record.assertedBy,
+        record.retrievedAt,
+        record.validAt ?? null,
+        record.recordedAt,
+        record.expiredAt ?? null,
+        record.status,
+        record.integrity,
+        record.embedderId,
+        record.dim,
+        record.cryptoShred,
+        record.keyId ?? null,
+        record.signature,
+        record.seq,
+        record.metadata ? JSON.stringify(record.metadata) : null,
+      ],
+    );
+    this.run("INSERT INTO evidence_fts (id, scope_id, content) VALUES (?, ?, ?)", [
+      record.id,
+      record.scopeId,
+      ftsContent,
+    ]);
+  }
+
+  setEvidenceRetracted(evidenceId: string, expiredAt: number): void {
+    this.run("UPDATE evidence SET status = 'retracted', expired_at = ? WHERE id = ?", [
+      expiredAt,
+      evidenceId,
+    ]);
+  }
+
+  wipeEvidencePayload(evidenceId: string): void {
+    this.run(
+      "UPDATE evidence SET content = NULL, expired_at = COALESCE(expired_at, ?) WHERE id = ?",
+      [this.now(), evidenceId],
+    );
+    this.run("DELETE FROM encryption_keys WHERE evidence_id = ?", [evidenceId]);
+  }
+
+  deleteEvidenceFts(evidenceId: string): void {
+    this.run("DELETE FROM evidence_fts WHERE id = ?", [evidenceId]);
+  }
+
+  insertBelief(record: BeliefRecord): void {
+    this.run(
+      `INSERT INTO beliefs
+       (id, scope_id, kind, claim_key, content, content_hash, normalized_content, normalized_claim,
+        integrity, standing, author_principal_id, owner_principal_id, builder_model, builder_endpoint,
+        valid_at, invalid_at, recorded_at, expired_at, superseded_by, payload_hash, signature, seq, metadata_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        record.id,
+        record.scopeId,
+        record.kind,
+        record.claimKey,
+        record.content,
+        record.contentHash,
+        record.normalizedContent,
+        record.normalizedClaim,
+        record.integrity,
+        record.standing,
+        record.authorPrincipalId,
+        record.ownerPrincipalId,
+        record.builderModel ?? null,
+        record.builderEndpoint ?? null,
+        record.validAt ?? null,
+        record.invalidAt ?? null,
+        record.recordedAt,
+        record.expiredAt ?? null,
+        record.supersededBy ?? null,
+        record.payloadHash,
+        record.signature,
+        record.seq,
+        record.metadata ? JSON.stringify(record.metadata) : null,
+      ],
+    );
+    this.run("INSERT INTO belief_fts (id, scope_id, content) VALUES (?, ?, ?)", [
+      record.id,
+      record.scopeId,
+      record.content,
+    ]);
+  }
+
+  updateBelief(
+    beliefId: string,
+    patch: Partial<
+      Pick<
+        BeliefRecord,
+        "standing" | "invalidAt" | "expiredAt" | "supersededBy" | "integrity"
+      >
+    >,
+  ): void {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (patch.standing !== undefined) {
+      sets.push("standing = ?");
+      params.push(patch.standing);
+    }
+    if (patch.invalidAt !== undefined) {
+      sets.push("invalid_at = ?");
+      params.push(patch.invalidAt);
+    }
+    if (patch.expiredAt !== undefined) {
+      sets.push("expired_at = ?");
+      params.push(patch.expiredAt);
+    }
+    if (patch.supersededBy !== undefined) {
+      sets.push("superseded_by = ?");
+      params.push(patch.supersededBy);
+    }
+    if (patch.integrity !== undefined) {
+      sets.push("integrity = ?");
+      params.push(patch.integrity);
+    }
+    if (sets.length === 0) return;
+    params.push(beliefId);
+    this.run(`UPDATE beliefs SET ${sets.join(", ")} WHERE id = ?`, params);
+  }
+
+  deleteBeliefFts(beliefId: string): void {
+    this.run("DELETE FROM belief_fts WHERE id = ?", [beliefId]);
+  }
+
+  insertVector(input: VectorInput): void {
+    this.run(
+      `INSERT OR REPLACE INTO vectors
+       (owner_id, owner_type, scope_id, embedder_id, dim, binary, int8, float)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        input.ownerId,
+        input.ownerType,
+        input.scopeId,
+        input.embedderId,
+        input.dim,
+        input.binary,
+        input.int8,
+        input.float,
+      ],
+    );
+  }
+
+  deleteVector(ownerId: string): void {
+    this.run("DELETE FROM vectors WHERE owner_id = ?", [ownerId]);
+  }
+
+  clearIndexes(scopeId?: string): void {
+    if (scopeId) {
+      this.run("DELETE FROM evidence_fts WHERE scope_id = ?", [scopeId]);
+      this.run("DELETE FROM belief_fts WHERE scope_id = ?", [scopeId]);
+      this.run("DELETE FROM vectors WHERE scope_id = ?", [scopeId]);
+    } else {
+      this.run("DELETE FROM evidence_fts");
+      this.run("DELETE FROM belief_fts");
+      this.run("DELETE FROM vectors");
+    }
+  }
+
+  insertDerivation(edge: DerivationEdge): void {
+    this.run(
+      `INSERT OR REPLACE INTO derivations
+       (child_id, parent_type, parent_id, edge_strength, scope_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [edge.childId, edge.parentType, edge.parentId, edge.edgeStrength, edge.scopeId, edge.createdAt],
+    );
+  }
+
+  deleteDerivationsByChild(childId: string): void {
+    this.run("DELETE FROM derivations WHERE child_id = ?", [childId]);
+  }
+
+  upsertEntity(entity: EntityNode): EntityNode {
+    const existing = this.get<{ id: string }>(
+      "SELECT id FROM entities WHERE scope_id = ? AND normalized_name = ? AND COALESCE(kind, '') = ?",
+      [entity.scopeId, entity.normalizedName, entity.kind ?? ""],
+    );
+    if (existing) {
+      return { ...entity, id: existing.id };
+    }
+    this.run(
+      `INSERT INTO entities (id, scope_id, name, normalized_name, kind, created_at, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        entity.id,
+        entity.scopeId,
+        entity.name,
+        entity.normalizedName,
+        entity.kind ?? null,
+        entity.createdAt,
+        entity.createdBy,
+      ],
+    );
+    return entity;
+  }
+
+  insertEntityLink(link: EntityLink): void {
+    this.run(
+      `INSERT OR IGNORE INTO entity_links
+       (id, scope_id, subject_type, subject_id, entity_id, relation, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [link.id, link.scopeId, link.subjectType, link.subjectId, link.entityId, link.relation, link.createdAt],
+    );
+  }
+
+  deleteEntityLinksBySubject(scopeId: string, subjectType: string, subjectId: string): void {
+    this.run(
+      "DELETE FROM entity_links WHERE scope_id = ? AND subject_type = ? AND subject_id = ?",
+      [scopeId, subjectType, subjectId],
+    );
+  }
+
+  insertRelation(relation: RelationEdge): void {
+    this.run(
+      `INSERT OR IGNORE INTO relations
+       (id, scope_id, from_entity_id, to_entity_id, predicate, belief_id, weight, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        relation.id,
+        relation.scopeId,
+        relation.fromEntityId,
+        relation.toEntityId,
+        relation.predicate,
+        relation.beliefId ?? null,
+        relation.weight ?? 1,
+        relation.createdAt,
+      ],
+    );
+  }
+
+  deleteRelationsByBelief(beliefId: string): void {
+    this.run("DELETE FROM relations WHERE belief_id = ?", [beliefId]);
+  }
+
+  // ---- coordination ----
+
+  insertWorkOrder(order: WorkOrder): void {
+    this.run(
+      `INSERT INTO work_orders
+       (id, scope_id, kind, operation_json, status, created_by, created_at,
+        lease_owner, lease_expires_at, result_json, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        order.id,
+        order.scopeId,
+        order.kind,
+        JSON.stringify(order.operation),
+        order.status,
+        order.createdBy,
+        order.createdAt,
+        order.leaseOwner ?? null,
+        order.leaseExpiresAt ?? null,
+        order.result ? JSON.stringify(order.result) : null,
+        order.updatedAt,
+      ],
+    );
+  }
+
+  tryClaimWorkOrder(
+    workOrderId: string,
+    scopeId: string,
+    leaseOwner: string,
+    leaseExpiresAt: number,
+    now: number,
+  ): boolean {
+    const result = this.run(
+      `UPDATE work_orders
+       SET status = 'claimed', lease_owner = ?, lease_expires_at = ?, updated_at = ?
+       WHERE id = ? AND scope_id = ? AND status = 'open'
+         AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`,
+      [leaseOwner, leaseExpiresAt, now, workOrderId, scopeId, now],
+    );
+    return result.changes === 1;
+  }
+
+  updateWorkOrderStatus(
+    workOrderId: string,
+    patch: {
+      status: WorkOrderStatus;
+      result?: Record<string, unknown>;
+      updatedAt: number;
+    },
+  ): void {
+    this.run(
+      `UPDATE work_orders
+       SET status = ?, result_json = ?, updated_at = ?
+       WHERE id = ?`,
+      [
+        patch.status,
+        patch.result ? JSON.stringify(patch.result) : null,
+        patch.updatedAt,
+        workOrderId,
+      ],
+    );
+  }
+
+  insertWatch(watch: WatchRecord): void {
+    this.run(
+      `INSERT INTO watches (id, scope_id, query, active, created_by, created_at, last_seen_seq)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [watch.id, watch.scopeId, watch.query, watch.active, watch.createdBy, watch.createdAt, watch.lastSeenSeq],
+    );
+  }
+
+  insertWatchEvent(delta: WatchDelta): void {
+    this.run(
+      `INSERT INTO watch_events (id, watch_id, scope_id, event_type, target_id, summary, seq, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        `we_${sha256Hex(`${delta.watchId}:${delta.targetId}:${delta.seq}`).slice(0, 24)}`,
+        delta.watchId,
+        delta.scopeId,
+        delta.eventType,
+        delta.targetId,
+        delta.summary,
+        delta.seq,
+        delta.createdAt,
+      ],
+    );
+  }
+
+  updateWatchLastSeen(watchId: string, seq: number): void {
+    this.run("UPDATE watches SET last_seen_seq = ? WHERE id = ?", [seq, watchId]);
+  }
+
+  insertIntent(intent: IntentRecord): void {
+    this.run(
+      `INSERT INTO intents (id, scope_id, subject, content, created_by, created_at, expires_at, active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        intent.id,
+        intent.scopeId,
+        intent.subject,
+        intent.content,
+        intent.createdBy,
+        intent.createdAt,
+        intent.expiresAt,
+        intent.active,
+      ],
+    );
+  }
+
+  insertHandoff(handoff: HandoffRecord): void {
+    this.run(
+      `INSERT INTO handoffs (id, scope_id, from_principal, to_principal, belief_ids_json, note, created_at, signature)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        handoff.id,
+        handoff.scopeId,
+        handoff.fromPrincipal,
+        handoff.toPrincipal,
+        JSON.stringify(handoff.beliefIds),
+        handoff.note ?? null,
+        handoff.createdAt,
+        handoff.signature,
+      ],
+    );
+  }
+
+  setReplicaHead(scopeId: string, lastSeq: number, now: number): void {
+    this.run(
+      `INSERT INTO replica_heads (scope_id, last_seq, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(scope_id) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq), updated_at = excluded.updated_at`,
+      [scopeId, lastSeq, now],
+    );
+  }
+}

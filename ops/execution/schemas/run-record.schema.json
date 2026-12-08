@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cortex/run-record@1",
+  "title": "Run record",
+  "description": "run.json in the run directory: the machine-readable part of the record. Documentation schema; graph_runner.py validate --run reads it and warns when the orchestrator did leaf work without a recorded reason (docs/engineering/EXECUTION-GRAPHS.md#run-records).",
+  "type": "object",
+  "required": ["schema", "run", "graph"],
+  "properties": {
+    "schema": { "const": "cortex/run-record@1" },
+    "run": { "type": "string", "minLength": 1 },
+    "graph": { "type": "string", "minLength": 1 },
+    "tiers": {
+      "type": "object",
+      "description": "the tiers this run had, as the project bound them (tier name -> model); a run with a cheaper capable tier delegates to it by default",
+      "additionalProperties": { "type": "string" }
+    },
+    "sessions": {
+      "type": "array",
+      "description": "the orchestrator's sessions: started at node, ended after node, why, peak context",
+      "items": { "type": "object" }
+    },
+    "nodes": {
+      "type": "array",
+      "description": "the per-node token ledger: what each node cost, from the harness or the orchestrator's counters (docs/engineering/EXECUTION-GRAPHS.md#cost)",
+      "items": {
+        "type": "object",
+        "required": ["node"],
+        "properties": {
+          "node": { "type": "string", "description": "the node id" },
+          "model": { "type": "string", "description": "the model that ran it, as the harness reports it" },
+          "calls": { "type": "number", "minimum": 0, "description": "assistant calls the node made" },
+          "input_tokens": { "type": "number", "minimum": 0 },
+          "cache_read_tokens": { "type": "number", "minimum": 0 },
+          "output_tokens": { "type": "number", "minimum": 0 },
+          "context_peak": { "type": "number", "minimum": 0, "description": "largest context the node carried, against its budget" }
+        }
+      }
+    },
+    "orchestratorShare": {
+      "type": "object",
+      "description": "what the orchestrator did itself against its children; measured from the harness or the orchestrator's counters, never estimated by an agent",
+      "properties": {
+        "tool_calls": { "$ref": "#/$defs/split" },
+        "tokens": { "$ref": "#/$defs/split", "description": "the figure to count the share on where the harness exposes it: the same call costs ten times as much at 300 k context as at 30 k" },
+        "cost": { "$ref": "#/$defs/split" },
+        "share": { "type": "number", "minimum": 0, "maximum": 1, "description": "the orchestrator's part of the total, counted in tokens where the run measured them" },
+        "reason": { "type": "string", "description": "one reason for all leaf work the orchestrator did itself, e.g. a harness without a delegation primitive" },
+        "leaf_work": {
+          "type": "array",
+          "description": "each piece of work the orchestrator did in its own context; leaf work is an escalation and carries a reason",
+          "items": {
+            "type": "object",
+            "required": ["node"],
+            "properties": {
+              "node": { "type": "string", "description": "the node id whose work ran in the orchestrator's context" },
+              "work": { "type": "string", "description": "what it did: implementation, bulk reading, survey, tooling" },
+              "reason": { "type": "string", "description": "why the cheapest capable tier could not do it" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "split": {
+      "type": "object",
+      "properties": {
+        "orchestrator": { "type": "number", "minimum": 0 },
+        "children": { "type": "number", "minimum": 0 }
+      }
+    }
+  }
+}

@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cortex/graph@1",
+  "title": "Cortex execution graph",
+  "description": "Documentation schema; ops/execution/graph_runner.py validate enforces these rules plus graph-level checks (bounded cycles, single writer, join branches). The prose contract is docs/engineering/EXECUTION-GRAPHS.md#contract.",
+  "type": "object",
+  "required": ["schema", "id", "outcome", "finish_condition", "nodes"],
+  "properties": {
+    "schema": { "const": "cortex/graph@1" },
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+    "pattern": { "type": "string", "pattern": "^(baseline|CG-(0[1-9]|1[01]))$" },
+    "outcome": { "type": "string", "minLength": 1 },
+    "finish_condition": { "type": "string", "minLength": 1 },
+    "escalation_reason": { "type": ["string", "null"] },
+    "run_dir": { "type": "string", "description": "run directory for this graph, e.g. .cortex/runs/<run-id>" },
+    "orchestrator": {
+      "type": "object",
+      "description": "The orchestrator's own context is a budget like any node's: checkpoint at node boundaries, continue with fresh context past the budget (docs/engineering/EXECUTION-GRAPHS.md#cost).",
+      "required": ["context_budget"],
+      "properties": {
+        "context_budget": { "type": "integer", "minimum": 1000, "description": "tokens of conversation context the orchestrator may carry before it continues fresh from the checkpoint" },
+        "fresh_after": { "type": "array", "items": { "type": "string" }, "description": "node ids after which the orchestrator always continues in a fresh session" },
+        "model": { "type": "string", "minLength": 1 }
+      }
+    },
+    "write_domains": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "paths"],
+        "properties": {
+          "id": { "type": "string" },
+          "writer": { "type": ["string", "null"] },
+          "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+          "read_only": { "type": "boolean" }
+        }
+      }
+    },
+    "nodes": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/node" } },
+    "edges": { "type": "array", "items": { "$ref": "#/$defs/edge" } }
+  },
+  "$defs": {
+    "capability": {
+      "type": "string",
+      "pattern": "^(spawn-subagent|parallel|write-isolation|permission-enforcement|structured-output|session-resume|cancellation|subprocess|(mcp|tool):[a-z0-9][a-z0-9._-]*)$"
+    },
+    "node": {
+      "type": "object",
+      "required": ["id", "kind"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+        "kind": { "enum": ["code", "tool", "llm", "check", "human", "store"] },
+        "role": { "type": "string" },
+        "context": { "enum": ["fresh", "shared", "none"] },
+        "model": { "type": "string", "minLength": 1, "description": "tier (cheap, standard, strong, orchestrator) or a model id; a shared-context node runs on the orchestrator's model" },
+        "model_reason": { "type": "string", "description": "evidence that the chosen tier holds, required in spirit for judgment on the cheap tier" },
+        "required": { "type": "boolean" },
+        "inputs": { "type": "array", "items": { "type": "string" } },
+        "outputs": { "type": "array", "items": { "type": "string" } },
+        "writes": { "type": "string" },
+        "requires": { "type": "array", "items": { "$ref": "#/$defs/capability" } },
+        "prefers": { "type": "array", "items": { "$ref": "#/$defs/capability" } },
+        "budget": {
+          "type": "object",
+          "properties": {
+            "retry_cap": { "type": "integer", "minimum": 0 },
+            "deadline_s": { "type": "number", "exclusiveMinimum": 0 },
+            "max_steps": { "type": "integer", "minimum": 1, "description": "cap on the node's assistant calls; past it the node stops with a handoff and a fresh child continues the same write paths (docs/engineering/EXECUTION-GRAPHS.md#cost)" },
+            "max_tokens": { "type": "integer", "minimum": 1, "description": "cap on the node's carried context; past it the node stops with a handoff (docs/engineering/EXECUTION-GRAPHS.md#cost)" }
+          }
+        },
+        "run": { "type": "array", "items": { "type": "array", "items": { "type": "string" }, "minItems": 1 } },
+        "criteria": { "type": "string" },
+        "join": {
+          "type": "object",
+          "required": ["policy", "over", "deadline_s"],
+          "properties": {
+            "policy": { "enum": ["ALL_REQUIRED", "COLLECT_ALL", "QUORUM", "FIRST_SUCCESS"] },
+            "over": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+            "deadline_s": { "type": "number", "exclusiveMinimum": 0 },
+            "quorum": { "type": "integer", "minimum": 1 },
+            "activated_by": { "type": "string" }
+          }
+        }
+      }
+    },
+    "edge": {
+      "type": "object",
+      "required": ["from", "to"],
+      "properties": {
+        "from": { "type": "string" },
+        "to": { "type": "string" },
+        "when": { "type": "string" },
+        "loop": {
+          "type": "object",
+          "required": ["cap", "stop"],
+          "properties": {
+            "cap": { "type": "integer", "minimum": 1 },
+            "stop": { "type": "array", "minItems": 1, "items": { "enum": ["dry_round", "max_iterations", "budget", "no_progress", "human"] } }
+          }
+        }
+      }
+    }
+  }
+}

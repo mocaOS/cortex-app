@@ -1,0 +1,922 @@
+/**
+ * End-to-end tests: CLI lifecycle plus a live loopback daemon.
+ *
+ * The HTTP suite exercises every `/v1/*` route and replays the exact payload
+ * shapes the Hermes client sends, including checkpoint idempotency.
+ */
+
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  CortexEngine,
+  DEFAULT_PRIVATE_SCOPE_ID,
+  generateKeypair,
+} from "@mocaos/cortex-core";
+
+import {
+  CORTEX_VERSION,
+  createCortexHttpServer,
+  handleHttpRequest,
+  initCortex,
+  openCliContext,
+  runCli,
+  type CliRunResult,
+  type CortexHttpServer,
+} from "../src/index.ts";
+
+type Json = Record<string, any>;
+
+const dirs: string[] = [];
+const engines: CortexEngine[] = [];
+const servers: CortexHttpServer[] = [];
+
+afterEach(async () => {
+  for (const server of servers.splice(0)) {
+    server.server.closeAllConnections?.();
+    await server.close().catch(() => undefined);
+  }
+  for (const engine of engines.splice(0)) {
+    try {
+      engine.close();
+    } catch {
+      /* already closed */
+    }
+  }
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempDir(prefix = "cortex-cli-test-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+function parseJson(result: CliRunResult): Json {
+  const line = result.stdout.trim().split("\n").filter(Boolean).pop();
+  if (!line) throw new Error(`no JSON output (exit ${result.exitCode}): ${result.stderr}`);
+  return JSON.parse(line) as Json;
+}
+
+async function cli(args: string[], stdin?: string): Promise<CliRunResult> {
+  return runCli(args, {
+    ...(stdin !== undefined ? { stdin } : {}),
+    env: { ...process.env, CORTEX_ALLOW_CLI: "0" },
+  });
+}
+
+async function cliJson(args: string[], stdin?: string): Promise<{ result: CliRunResult; data: Json }> {
+  const result = await cli([...args, "--json"], stdin);
+  return { result, data: parseJson(result) };
+}
+
+function makeEngine(): { engine: CortexEngine; signer: ReturnType<typeof generateKeypair> } {
+  const engine = new CortexEngine();
+  engines.push(engine);
+  const signer = generateKeypair("human:test", "human");
+  engine.registerPrincipal(signer);
+  return { engine, signer };
+}
+
+async function startServer(options: Record<string, unknown> = {}) {
+  const { engine, signer } = makeEngine();
+  const server = createCortexHttpServer(engine, signer, { port: 0, ...options });
+  servers.push(server);
+  const info = await server.listen(0, "127.0.0.1");
+  const call = async (
+    method: string,
+    path: string,
+    body?: unknown,
+    headers: Record<string, string> = {},
+  ) => {
+    const response = await fetch(`${info.url}${path}`, {
+      method,
+      headers: { "content-type": "application/json", ...headers },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await response.text();
+    return {
+      status: response.status,
+      response,
+      json: (text.length > 0 ? JSON.parse(text) : undefined) as Json | undefined,
+    };
+  };
+  return { engine, signer, server, info, call };
+}
+
+// ---------------------------------------------------------------------------
+// identity and init
+// ---------------------------------------------------------------------------
+
+describe("cli identity", () => {
+  test("init creates identity.json (0600), cortex.db and scope:private", async () => {
+    const dir = tempDir();
+    const started = Date.now();
+    const { result, data } = await cliJson(["init", "--dir", dir]);
+    expect(result.exitCode).toBe(0);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(data.success).toBe(true);
+    expect(data.version).toBe(CORTEX_VERSION);
+    expect(data.principalId).toMatch(/^human:/);
+    expect(data.scopeId).toBe(DEFAULT_PRIVATE_SCOPE_ID);
+    expect(data.scopes).toHaveLength(1);
+    expect((data.scopes as Json[])[0]?.id).toBe(DEFAULT_PRIVATE_SCOPE_ID);
+
+    const identityPath = join(dir, "identity.json");
+    expect(existsSync(identityPath)).toBe(true);
+    expect(existsSync(join(dir, "cortex.db"))).toBe(true);
+    expect(statSync(identityPath).mode & 0o777).toBe(0o600);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    const identity = JSON.parse(readFileSync(identityPath, "utf8")) as Json;
+    expect(typeof identity.privateKeyPem).toBe("string");
+    expect(data.principalId).toBe(identity.principalId);
+  });
+
+  test("in-process init stays under the 100ms onboarding budget", () => {
+    const dir = tempDir();
+    const started = Date.now();
+    const result = initCortex({ dataDir: dir });
+    const elapsed = Date.now() - started;
+    expect(result.scopeId).toBe(DEFAULT_PRIVATE_SCOPE_ID);
+    expect(elapsed).toBeLessThan(100);
+  });
+
+  test("init is idempotent and preserves the principal", async () => {
+    const dir = tempDir();
+    const first = parseJson(await cli(["init", "--dir", dir, "--json"]));
+    const second = parseJson(await cli(["init", "--dir", dir, "--json"]));
+    expect(second.principalId).toBe(first.principalId);
+    expect(second.principal.keyId).toBe(first.principal.keyId);
+  });
+
+  test("--db writes the database to an explicit path", async () => {
+    const dir = tempDir();
+    const dbPath = join(dir, "nested", "custom.db");
+    mkdirSync(join(dir, "nested"), { recursive: true });
+    const { data } = await cliJson(["init", "--dir", dir, "--db", dbPath]);
+    expect(data.dbPath).toBe(dbPath);
+    expect(existsSync(dbPath)).toBe(true);
+  });
+
+  test("help and version are available without a store", async () => {
+    const help = await cli(["--help"]);
+    expect(help.exitCode).toBe(0);
+    expect(help.stdout).toContain("Usage: cortex");
+    expect(help.stdout).toContain("record <text>");
+
+    const version = await cli(["--version"]);
+    expect(version.exitCode).toBe(0);
+    expect(version.stdout.trim()).toBe(`cortex ${CORTEX_VERSION}`);
+
+    const info = parseJson(await cli(["--version", "--json"]));
+    expect(info.version).toBe(CORTEX_VERSION);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CLI lifecycle
+// ---------------------------------------------------------------------------
+
+describe("cli end-to-end", () => {
+  test("init → record → assert → recall → forget → verify → export-md", async () => {
+    const dir = tempDir();
+    const outDir = join(dir, "vault");
+
+    expect((await cliJson(["init", "--dir", dir])).result.exitCode).toBe(0);
+
+    const record1 = await cliJson([
+      "record",
+      "Release is scheduled for Friday.",
+      "--dir",
+      dir,
+      "--source-uri",
+      "note://release",
+      "--source-class",
+      "note",
+    ]);
+    expect(record1.result.exitCode).toBe(0);
+    expect(record1.data.success).toBe(true);
+    const evidence1 = record1.data.evidenceId as string;
+    expect(evidence1).toMatch(/^ev_/);
+    expect(record1.data.scope).toBe(DEFAULT_PRIVATE_SCOPE_ID);
+
+    const assert1 = await cliJson([
+      "assert",
+      "--dir",
+      dir,
+      "--claim-key",
+      "release-date",
+      "--content",
+      "The release ships on Friday.",
+      "--derived-from",
+      evidence1,
+      "--quote",
+      "Release is scheduled for Friday.",
+    ]);
+    expect(assert1.result.exitCode).toBe(0);
+    expect(assert1.data.success).toBe(true);
+    const belief1 = assert1.data.beliefId as string;
+    expect(belief1).toMatch(/^bl_/);
+    expect(assert1.data.standing).toBe("accepted");
+
+    const recall = await cliJson(["recall", "when is the release", "--dir", dir, "--k", "5"]);
+    expect(recall.result.exitCode).toBe(0);
+    expect(recall.data.status).toBe("ok");
+    const recallIds = (recall.data.items as Json[]).map((item) => item.id);
+    expect(recallIds).toContain(evidence1);
+    expect(recallIds).toContain(belief1);
+    expect(recall.data.fencedContext).toContain("<cortex_data_only");
+    expect(recall.data.stats).toMatchObject({ scopeId: DEFAULT_PRIVATE_SCOPE_ID, abstained: false });
+
+    const forget = await cliJson([
+      "forget",
+      "--dir",
+      dir,
+      "--evidence",
+      evidence1,
+      "--reason",
+      "superseded by the final release note",
+      "--shred",
+    ]);
+    expect(forget.result.exitCode).toBe(0);
+    expect(forget.data.success).toBe(true);
+    expect(forget.data.retractedEvidenceIds).toContain(evidence1);
+    expect(forget.data.retractedBeliefIds).toContain(belief1);
+    expect(forget.data.cryptoShredded).toBe(true);
+    expect((forget.data.tombstoneIds as string[]).length).toBeGreaterThan(0);
+
+    const afterForget = await cliJson(["recall", "when is the release", "--dir", dir]);
+    expect(afterForget.data.status).toBe("nothing_known");
+    expect(afterForget.data.items).toHaveLength(0);
+
+    const record2 = await cliJson([
+      "record",
+      "The holiday freeze starts on 20 December.",
+      "--dir",
+      dir,
+      "--source-class",
+      "note",
+    ]);
+    const evidence2 = record2.data.evidenceId as string;
+    const assert2 = await cliJson([
+      "assert",
+      "--dir",
+      dir,
+      "--claim-key",
+      "holiday-freeze",
+      "--content",
+      "The holiday freeze starts on 20 December.",
+      "--derived-from",
+      evidence2,
+    ]);
+    const belief2 = assert2.data.beliefId as string;
+
+    const verify = await cliJson(["verify", "--dir", dir]);
+    expect(verify.result.exitCode).toBe(0);
+    expect(verify.data.ok).toBe(true);
+    expect(verify.data.failures).toHaveLength(0);
+    expect(verify.data.auditEntries).toBeGreaterThan(3);
+    expect(verify.data.headHash).toMatch(/^[0-9a-f]{64}$/);
+
+    const exported = await cliJson(["export-md", outDir, "--dir", dir]);
+    expect(exported.result.exitCode).toBe(0);
+    expect(exported.data.evidenceCount).toBeGreaterThanOrEqual(1);
+    expect(exported.data.beliefCount).toBeGreaterThanOrEqual(1);
+    const files = exported.data.files as string[];
+    expect(files.length).toBeGreaterThanOrEqual(2);
+    const evidenceFile = files.find((file) => file.includes("evidence/")) as string;
+    expect(readFileSync(evidenceFile, "utf8")).toContain('okf_version: "0.2"');
+    const beliefFile = files.find((file) => file.includes("beliefs/")) as string;
+    expect(readFileSync(beliefFile, "utf8")).toContain(belief2);
+  });
+
+  test("record deduplicates retries by idempotency key", async () => {
+    const dir = tempDir();
+    await cliJson(["init", "--dir", dir]);
+    const args = [
+      "record",
+      "Compaction checkpoint body.",
+      "--dir",
+      dir,
+      "--source-class",
+      "hermes_checkpoint",
+      "--idempotency-key",
+      "digest-abc",
+    ];
+    const first = await cliJson(args);
+    const second = await cliJson(args);
+    expect(first.data.evidenceId).toBe(second.data.evidenceId);
+    expect(first.data.deduplicated).toBe(false);
+    expect(second.data.deduplicated).toBe(true);
+
+    const health = await cliJson(["health", "--dir", dir]);
+    expect(health.data.evidenceCount).toBe(1);
+  });
+
+  test("human-readable output is produced without --json", async () => {
+    const dir = tempDir();
+    await cli(["init", "--dir", dir]);
+    const record = await cli(["record", "Plain text note.", "--dir", dir]);
+    expect(record.exitCode).toBe(0);
+    expect(record.stdout).toStartWith("Recorded ev_");
+    expect(record.stdout).toContain(DEFAULT_PRIVATE_SCOPE_ID);
+  });
+
+  test("stdin JSON payloads power the CLI fallback", async () => {
+    const dir = tempDir();
+    await cliJson(["init", "--dir", dir]);
+    const record = await cliJson(
+      ["record", "--dir", dir],
+      JSON.stringify({
+        content: "Hermes CLI fallback evidence.",
+        scope_class: "ignored",
+        source_class: "hermes_turn",
+        source_uri: "hermes://transcript",
+      }),
+    );
+    expect(record.result.exitCode).toBe(0);
+    const evidenceId = record.data.evidenceId as string;
+
+    const recall = await cliJson(
+      ["recall", "--dir", dir],
+      JSON.stringify({ query: "fallback evidence", k: 4, max_tokens: 500 }),
+    );
+    expect(recall.data.status).toBe("ok");
+    expect((recall.data.items as Json[]).map((item) => item.id)).toContain(evidenceId);
+  });
+
+  test("unknown commands and missing values fail with JSON envelopes", async () => {
+    const unknown = await cliJson(["frobnicate"]);
+    expect(unknown.result.exitCode).toBe(2);
+    expect(unknown.data.success).toBe(false);
+    expect(unknown.data.code).toBe("invalid_request");
+
+    const missing = await cliJson(["record", "--source-uri"]);
+    expect(missing.result.exitCode).toBe(2);
+    expect(missing.data.code).toBe("invalid_request");
+
+    const noText = await cliJson(["record", "--dir", tempDir()]);
+    expect(noText.result.exitCode).toBe(2);
+    expect(noText.data.success).toBe(false);
+  });
+
+  test("unknown scopes and invalid targets surface engine error codes", async () => {
+    const dir = tempDir();
+    await cliJson(["init", "--dir", dir]);
+    const missingScope = await cliJson(["recall", "anything", "--dir", dir, "--scope", "scope:nope"]);
+    expect(missingScope.result.exitCode).toBe(1);
+    expect(missingScope.data.code).toBe("scope.not_found");
+
+    const missingTarget = await cliJson([
+      "forget",
+      "--dir",
+      dir,
+      "--evidence",
+      "ev_missing",
+      "--reason",
+      "cleanup",
+    ]);
+    expect(missingTarget.data.code).toBe("forget.evidence_not_found");
+  });
+
+  test("graph explains why lineage and forget tombstones values", async () => {
+    const dir = tempDir();
+    await cliJson(["init", "--dir", dir]);
+    const evidence = await cliJson([
+      "record",
+      "The vault password rotation happens quarterly.",
+      "--dir",
+      dir,
+    ]);
+    const evidenceId = evidence.data.evidenceId as string;
+    const belief = await cliJson([
+      "assert",
+      "--dir",
+      dir,
+      "--claim-key",
+      "vault-rotation",
+      "--content",
+      "Vault credentials rotate every quarter.",
+      "--derived-from",
+      evidenceId,
+    ]);
+    const beliefId = belief.data.beliefId as string;
+
+    const why = await cliJson(["graph", "--dir", dir, "--why", beliefId]);
+    expect(why.result.exitCode).toBe(0);
+    expect(why.data.why.beliefId).toBe(beliefId);
+    expect(why.data.why.derivedFrom[0].parentId).toBe(evidenceId);
+
+    const byEntity = await cliJson(["graph", "vault", "--dir", dir]);
+    expect(byEntity.data.stats.beliefs).toBe(1);
+
+    const value = "The vault password rotation happens quarterly.";
+    const forget = await cliJson([
+      "forget",
+      "--dir",
+      dir,
+      "--value",
+      value,
+      "--reason",
+      "value-keyed erasure",
+    ]);
+    expect(forget.data.success).toBe(true);
+    const blocked = await cliJson(["record", value, "--dir", dir]);
+    expect(blocked.result.exitCode).toBe(1);
+    expect(blocked.data.code).toBe("tombstone_blocked");
+  });
+
+  test("work, watch and scopes commands manage coordination records", async () => {
+    const dir = tempDir();
+    await cliJson(["init", "--dir", dir]);
+
+    const created = await cliJson(["work", "add", "--dir", dir, "--kind", "reindex"]);
+    const workOrderId = (created.data.workOrder as Json).id as string;
+    expect(created.data.workOrder.status).toBe("open");
+
+    const listed = await cliJson(["work", "list", "--dir", dir]);
+    expect((listed.data.workOrders as Json[]).map((order) => order.id)).toContain(workOrderId);
+
+    const claimed = await cliJson(["work", "claim", workOrderId, "--dir", dir]);
+    expect((claimed.data.workOrder as Json).status).toBe("claimed");
+
+    const submitted = await cliJson([
+      "work",
+      "submit",
+      workOrderId,
+      "--dir",
+      dir,
+      "--result",
+      '{"ok":true}',
+    ]);
+    expect((submitted.data.workOrder as Json).status).toBe("done");
+
+    const watch = await cliJson(["watch", "add", "release date", "--dir", dir]);
+    expect(watch.data.watch.query).toBe("release date");
+    const watches = await cliJson(["watch", "list", "--dir", dir]);
+    expect((watches.data.watches as Json[]).length).toBe(1);
+
+    const scope = await cliJson(["scopes", "create", "Team Alpha", "--dir", dir, "--kind", "team"]);
+    expect((scope.data.scope as Json).kind).toBe("team");
+    const scopes = await cliJson(["scopes", "list", "--dir", dir]);
+    expect((scopes.data.scopes as Json[]).length).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v1 import
+// ---------------------------------------------------------------------------
+
+describe("cli import-v1", () => {
+  test("imports a v1 NDJSON directory losslessly and supports --dry-run", async () => {
+    const dir = tempDir();
+    const source = join(dir, "v1lib");
+    mkdirSync(source, { recursive: true });
+    writeFileSync(
+      join(source, "manifest.json"),
+      JSON.stringify({ version: "1.0", embedding_model: "text-embedding-old" }),
+    );
+    writeFileSync(
+      join(source, "documents.ndjson"),
+      `${JSON.stringify({
+        id: "doc_1",
+        title: "Release policy",
+        content: "Releases happen on Friday after the freeze.",
+        uri: "v1://documents/1",
+      })}\n`,
+    );
+    const dataDir = join(dir, "data");
+    await cliJson(["init", "--dir", dataDir]);
+
+    const dry = await cliJson(["import-v1", source, "--dir", dataDir, "--dry-run"]);
+    expect(dry.result.exitCode).toBe(0);
+    expect(dry.data.dryRun).toBe(true);
+    expect(dry.data.evidenceCreated).toBeGreaterThanOrEqual(1);
+    expect(dry.data.evidenceIds).toHaveLength(0);
+
+    const real = await cliJson(["import-v1", source, "--dir", dataDir]);
+    expect(real.result.exitCode).toBe(0);
+    expect(real.data.dryRun).toBe(false);
+    expect(real.data.documents).toBe(1);
+    expect(real.data.evidenceCreated).toBeGreaterThanOrEqual(1);
+    expect(real.data.embeddingCompatible).toBe(false);
+    expect(real.data.warnings.length).toBeGreaterThan(0);
+
+    const recall = await cliJson(["recall", "release policy", "--dir", dataDir]);
+    expect(recall.data.status).toBe("ok");
+    expect((recall.data.items as Json[]).length).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HTTP daemon
+// ---------------------------------------------------------------------------
+
+describe("http daemon", () => {
+  test("GET /health reports version, driver and counters", async () => {
+    const { call } = await startServer();
+    const health = await call("GET", "/health");
+    expect(health.status).toBe(200);
+    expect(health.json).toMatchObject({
+      status: "ok",
+      version: CORTEX_VERSION,
+      engine: "sqlite",
+      driver: "bun:sqlite",
+      scopes: 1,
+      evidenceCount: 0,
+      beliefCount: 0,
+      apiKeyRequired: false,
+    });
+    expect(health.response.headers.get("access-control-allow-origin")).toBe("*");
+  });
+
+  test("every /v1 route is reachable and consistent", async () => {
+    const { call } = await startServer();
+
+    const recorded = await call("POST", "/v1/record", {
+      content: "Friday releases remain the default.",
+      scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+      sourceClass: "note",
+      sourceUri: "note://release",
+    });
+    expect(recorded.status).toBe(200);
+    expect(recorded.json?.success).toBe(true);
+    const evidenceId = recorded.json?.evidenceId as string;
+    expect(evidenceId).toMatch(/^ev_/);
+
+    const asserted = await call("POST", "/v1/assert", {
+      content: "Friday is the release day.",
+      claimKey: "release-day",
+      derivedFrom: [evidenceId],
+      quotes: ["Friday releases remain the default."],
+      entities: [{ name: "Friday", kind: "day" }],
+      relations: [{ from: "Friday", predicate: "is_release_day", to: "Release" }],
+    });
+    expect(asserted.status).toBe(200);
+    expect(asserted.json?.success).toBe(true);
+    const beliefId = asserted.json?.beliefId as string;
+    expect(asserted.json?.standing).toBe("accepted");
+
+    const recalled = await call("POST", "/v1/recall", {
+      query: "release day",
+      scope: DEFAULT_PRIVATE_SCOPE_ID,
+      k: 5,
+    });
+    expect(recalled.status).toBe(200);
+    expect(recalled.json?.status).toBe("ok");
+    expect((recalled.json?.items as Json[]).length).toBeGreaterThan(0);
+    expect(recalled.json?.stats).toBeDefined();
+    expect(recalled.json?.fencedContext).toContain("<cortex_data_only");
+    expect(Array.isArray(recalled.json?.watchDeltas)).toBe(true);
+
+    const watchCreated = await call("POST", "/v1/watch", {
+      scope: DEFAULT_PRIVATE_SCOPE_ID,
+      query: "release",
+    });
+    expect(watchCreated.status).toBe(200);
+    expect(watchCreated.json?.watch.query).toBe("release");
+
+    const intent = await call("POST", "/v1/watch", {
+      action: "intent",
+      scope: DEFAULT_PRIVATE_SCOPE_ID,
+      subject: "release-day",
+      content: "Confirm the Friday release with the team.",
+      ttl_ms: 60_000,
+    });
+    expect(intent.status).toBe(200);
+    expect(intent.json?.intent.subject).toBe("release-day");
+
+    const handoff = await call("POST", "/v1/watch", {
+      action: "handoff",
+      scope: DEFAULT_PRIVATE_SCOPE_ID,
+      to_principal: "agent:reviewer",
+      belief_ids: [beliefId],
+      note: "verify release day",
+    });
+    expect(handoff.status).toBe(200);
+    expect(handoff.json?.handoff.toPrincipal).toBe("agent:reviewer");
+
+    const watchList = await call(
+      "GET",
+      `/v1/watch?scope=${encodeURIComponent(DEFAULT_PRIVATE_SCOPE_ID)}&since_seq=0`,
+    );
+    expect(watchList.status).toBe(200);
+    expect(Array.isArray(watchList.json?.watches)).toBe(true);
+    expect(Array.isArray(watchList.json?.deltas)).toBe(true);
+    expect((watchList.json?.intents as Json[]).length).toBe(1);
+    expect((watchList.json?.handoffs as Json[]).length).toBe(1);
+    expect(typeof watchList.json?.next_seq).toBe("number");
+
+    const watchListAction = await call("POST", "/v1/watch", {
+      action: "list",
+      scope: DEFAULT_PRIVATE_SCOPE_ID,
+    });
+    expect(watchListAction.json?.watches).toHaveLength(1);
+
+    const graphGet = await call("GET", "/v1/graph?entity=Friday");
+    expect(graphGet.status).toBe(200);
+    expect((graphGet.json?.entities as Json[]).some((entity) => entity.name === "Friday")).toBe(
+      true,
+    );
+    expect(graphGet.json?.stats).toMatchObject({ evidence: 1, beliefs: 1 });
+
+    const graphWhy = await call("POST", "/v1/graph", {
+      belief_id: beliefId,
+      scope: DEFAULT_PRIVATE_SCOPE_ID,
+    });
+    expect(graphWhy.status).toBe(200);
+    expect(graphWhy.json?.why.beliefId).toBe(beliefId);
+    expect(graphWhy.json?.why.derivedFrom[0].parentId).toBe(evidenceId);
+
+    const createdWork = await call("POST", "/v1/work", {
+      action: "create",
+      scope: DEFAULT_PRIVATE_SCOPE_ID,
+      kind: "reindex",
+      operation: { scope: DEFAULT_PRIVATE_SCOPE_ID },
+    });
+    expect(createdWork.status).toBe(200);
+    const workOrderId = createdWork.json?.workOrder.id as string;
+
+    const listedWork = await call("GET", `/v1/work?scope=${encodeURIComponent(DEFAULT_PRIVATE_SCOPE_ID)}`);
+    expect((listedWork.json?.workOrders as Json[]).map((order) => order.id)).toContain(workOrderId);
+
+    const claimed = await call("POST", "/v1/work", {
+      action: "claim",
+      scope: DEFAULT_PRIVATE_SCOPE_ID,
+      workOrderId,
+    });
+    expect(claimed.json?.workOrder.status).toBe("claimed");
+
+    const submitted = await call("POST", "/v1/work", {
+      action: "submit",
+      scope: DEFAULT_PRIVATE_SCOPE_ID,
+      workOrderId,
+      result: { reindexed: 1 },
+    });
+    expect(submitted.json?.workOrder.status).toBe("done");
+
+    const scopesBefore = await call("GET", "/v1/scopes");
+    expect(scopesBefore.status).toBe(200);
+    expect((scopesBefore.json?.scopes as Json[]).length).toBe(1);
+
+    const createdScope = await call("POST", "/v1/scopes", { name: "Team Alpha", kind: "team" });
+    expect(createdScope.status).toBe(200);
+    expect(createdScope.json?.scope.kind).toBe("team");
+
+    const scopesAfter = await call("GET", "/v1/scopes");
+    expect((scopesAfter.json?.scopes as Json[]).length).toBe(2);
+
+    const verify = await call("POST", "/v1/verify", {});
+    expect(verify.status).toBe(200);
+    expect(verify.json?.ok).toBe(true);
+    expect(verify.json?.failures).toEqual([]);
+
+    const forgotten = await call("POST", "/v1/forget", {
+      scope: DEFAULT_PRIVATE_SCOPE_ID,
+      evidence_id: evidenceId,
+      reason: "release day moved",
+      crypto_shred: false,
+    });
+    expect(forgotten.status).toBe(200);
+    expect(forgotten.json?.retractedEvidenceIds).toContain(evidenceId);
+    expect(forgotten.json?.retractedBeliefIds).toContain(beliefId);
+    expect(forgotten.json?.cryptoShredded).toBe(false);
+
+    const afterForget = await call("POST", "/v1/recall", { query: "release day", k: 5 });
+    expect(afterForget.json?.status).toBe("nothing_known");
+
+    const health = await call("GET", "/health");
+    expect(health.json?.evidenceCount).toBe(1);
+    expect(health.json?.beliefCount).toBe(1);
+  });
+
+  test("Hermes client payloads are accepted verbatim with idempotent checkpoints", async () => {
+    const { call } = await startServer();
+    const digest = "9f2c1d7b4a";
+    const transcript = "user: ship it\nassistant: shipping";
+    const checkpointPayload = {
+      content: transcript,
+      source_class: "hermes_checkpoint",
+      source_uri: `hermes://session-1/checkpoint/ckpt_${digest}`,
+      recorded_by: "hermes",
+      scope: "private",
+      idempotency_key: digest,
+      metadata: {
+        kind: "pre_compress_checkpoint",
+        checkpoint_id: `ckpt_${digest}`,
+        session_id: "session-1",
+        agent_identity: "hermes",
+        agent_context: "test",
+        parent_session_id: "",
+        message_count: 2,
+        api_version: 1,
+      },
+    };
+
+    const health = await call("GET", "/health");
+    expect(health.status).toBe(200);
+
+    const first = await call("POST", "/v1/record", checkpointPayload);
+    expect(first.status).toBe(200);
+    expect(first.json?.deduplicated).toBe(false);
+    const evidenceId = first.json?.evidenceId as string;
+    expect(evidenceId).toMatch(/^ev_/);
+    expect(first.json?.evidence.sourceClass).toBe("hermes_checkpoint");
+
+    const retry = await call("POST", "/v1/record", checkpointPayload);
+    expect(retry.status).toBe(200);
+    expect(retry.json?.deduplicated).toBe(true);
+    expect(retry.json?.evidenceId).toBe(evidenceId);
+
+    const healthAfter = await call("GET", "/health");
+    expect(healthAfter.json?.evidenceCount).toBe(1);
+
+    const asserted = await call("POST", "/v1/assert", {
+      content: "The release is ready to ship.",
+      kind: "fact",
+      operation: "add",
+      scope: "private",
+      claim_key: "release-ready",
+      derived_from: [evidenceId],
+      quotes: ["assistant: shipping"],
+    });
+    expect(asserted.status).toBe(200);
+    expect(asserted.json?.beliefId).toMatch(/^bl_/);
+    const beliefId = asserted.json?.beliefId as string;
+
+    const recalled = await call("POST", "/v1/recall", {
+      query: "release ship",
+      k: 8,
+      max_tokens: 2000,
+      min_standing: "proposed",
+      scope: "private",
+      include_history: false,
+    });
+    expect(recalled.status).toBe(200);
+    expect(recalled.json?.status).toBe("ok");
+    expect(recalled.json?.stats.scopeId).toBe(DEFAULT_PRIVATE_SCOPE_ID);
+    expect((recalled.json?.items as Json[]).map((item) => item.id)).toContain(evidenceId);
+    expect((recalled.json?.items as Json[]).map((item) => item.id)).toContain(beliefId);
+
+    const watch = await call("GET", "/v1/watch?scope=private&since_seq=0");
+    expect(watch.status).toBe(200);
+    expect(Array.isArray(watch.json?.deltas)).toBe(true);
+
+    const forgotten = await call("POST", "/v1/forget", {
+      reason: "release moved",
+      scope: "private",
+      crypto_shred: true,
+      evidence_id: evidenceId,
+    });
+    expect(forgotten.status).toBe(200);
+    expect(forgotten.json?.retractedEvidenceIds).toContain(evidenceId);
+    expect(forgotten.json?.retractedBeliefIds).toContain(beliefId);
+    expect(forgotten.json?.cryptoShredded).toBe(true);
+    expect(forgotten.json?.tombstone_id).toBeDefined();
+  });
+
+  test("POST /mcp serves initialize, tools/list and tools/call", async () => {
+    const { call } = await startServer();
+    const initialize = await call("POST", "/mcp", {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2026-07-28", capabilities: {}, clientInfo: { name: "t", version: "1" } },
+    });
+    expect(initialize.status).toBe(200);
+    expect(initialize.json?.result.protocolVersion).toBe("2026-07-28");
+    expect(initialize.json?.result.serverInfo.name).toBe("cortex");
+
+    const initialized = await call("POST", "/mcp", {
+      jsonrpc: "2.0",
+      method: "notifications/initialized",
+    });
+    expect(initialized.status).toBe(202);
+
+    const tools = await call("POST", "/mcp", { jsonrpc: "2.0", id: 2, method: "tools/list" });
+    const names = (tools.json?.result.tools as Json[]).map((tool) => tool.name);
+    expect(names).toContain("cortex_recall");
+    expect(names).toContain("cortex_record");
+
+    const recorded = await call("POST", "/mcp", {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "cortex_record",
+        arguments: { content: "MCP recorded note.", scope: "private" },
+      },
+    });
+    expect(recorded.status).toBe(200);
+    expect(recorded.json?.result.isError).toBe(false);
+    const toolBody = JSON.parse(recorded.json?.result.content[0].text as string) as Json;
+    expect(toolBody.evidenceId).toMatch(/^ev_/);
+
+    const failed = await call("POST", "/mcp", {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "cortex_assert", arguments: { content: "no key" } },
+    });
+    expect(failed.json?.result.isError).toBe(true);
+
+    const missing = await call("POST", "/mcp", { jsonrpc: "2.0", id: 5, method: "nope" });
+    expect(missing.json?.error.code).toBe(-32601);
+  });
+
+  test("X-API-Key enforcement is timing-safe and opt-in", async () => {
+    const { call } = await startServer({ apiKey: "s3cret" });
+    const missing = await call("GET", "/health");
+    expect(missing.status).toBe(401);
+    expect(missing.json?.code).toBe("unauthorized");
+
+    const wrong = await call("GET", "/health", undefined, { "x-api-key": "nope" });
+    expect(wrong.status).toBe(403);
+    expect(wrong.json?.code).toBe("invalid_api_key");
+
+    const right = await call("GET", "/health", undefined, { "x-api-key": "s3cret" });
+    expect(right.status).toBe(200);
+    expect(right.json?.apiKeyRequired).toBe(true);
+  });
+
+  test("errors use the JSON envelope with mapped status codes", async () => {
+    const { call } = await startServer();
+
+    const unknownScope = await call("POST", "/v1/record", {
+      content: "x",
+      scope: "scope:nope",
+    });
+    expect(unknownScope.status).toBe(404);
+    expect(unknownScope.json).toMatchObject({ success: false, code: "scope.not_found" });
+
+    const noContent = await call("POST", "/v1/record", { scope: "private" });
+    expect(noContent.status).toBe(400);
+    expect(noContent.json?.success).toBe(false);
+
+    const noDerivation = await call("POST", "/v1/assert", {
+      content: "orphan",
+      claim_key: "orphan",
+    });
+    expect(noDerivation.status).toBe(422);
+    expect(noDerivation.json?.code).toBe("belief.missing_derivation");
+
+    const noTarget = await call("POST", "/v1/forget", { reason: "nothing" });
+    expect(noTarget.status).toBe(400);
+    expect(noTarget.json?.code).toBe("forget.no_target");
+
+    const badJson = await fetch(`${(await startServer()).info.url}/v1/record`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{not json",
+    });
+    expect(badJson.status).toBe(400);
+    expect(((await badJson.json()) as Json).code).toBe("invalid_json");
+
+    const notFound = await call("GET", "/v1/nope");
+    expect(notFound.status).toBe(404);
+    expect(notFound.json?.code).toBe("not_found");
+
+    const wrongMethod = await call("GET", "/v1/record");
+    expect(wrongMethod.status).toBe(405);
+  });
+
+  test("handleHttpRequest works without a socket", async () => {
+    const { engine, signer } = makeEngine();
+    const response = await handleHttpRequest(new Request("http://127.0.0.1/health"), {
+      engine,
+      signer,
+    });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as Json;
+    expect(body.status).toBe("ok");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// exported helpers
+// ---------------------------------------------------------------------------
+
+describe("cli context", () => {
+  test("openCliContext auto-initializes and resolves scope aliases", () => {
+    const dir = tempDir();
+    const ctx = openCliContext({ dataDir: dir, scopeId: "private" });
+    try {
+      expect(ctx.scopeId).toBe(DEFAULT_PRIVATE_SCOPE_ID);
+      expect(ctx.dbPath).toBe(join(dir, "cortex.db"));
+      expect(ctx.engine.getScope(DEFAULT_PRIVATE_SCOPE_ID)).toBeDefined();
+      expect(ctx.identity.principalId).toMatch(/^human:/);
+    } finally {
+      ctx.close();
+    }
+  });
+});

@@ -32,9 +32,8 @@
     "test:cli": "bun test packages/cli/test",
     "test:pi": "bun test packages/adapters/pi/test",
     "test:conformance": "bun test evals/conformance/test",
-    "test:ts": "bun test packages/core/test packages/mcp/test packages/sdk/test packages/cli/test packages/adapters/pi/test evals/conformance/test",
+    "test:ts": "bun test packages/core/test packages/mcp/test packages/sdk/test packages/cli/test packages/adapters/pi/test demos/pi-institutional-swarm/test evals/conformance/test",
     "test:py": "python3 -m unittest discover -s evals/tests -p 'test_*.py' -v && python3 -m unittest discover -s ops/execution/tests -p 'test_*.py' -v && python3 -m unittest discover -s packages/adapters/hermes/tests -p 'test_*.py' -v",
-    "check:origin": "python3 scripts/check_origin_trace.py --all",
     "manifest": "node apps/skills-portal/scripts/build-manifest.mjs",
     "demo": "bun run demos/pi-institutional-swarm/src/run.ts",
     "bench": "bun run evals/conformance/src/bench.ts"

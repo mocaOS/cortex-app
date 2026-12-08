@@ -1,0 +1,370 @@
+/**
+ * Embedded, zero-server Cortex client.
+ *
+ * `createLocalCortex()` opens an in-process `CortexEngine`, loads or generates a
+ * durable Ed25519 principal and exposes the same ergonomic async methods as the
+ * remote client. Nothing listens on a port, nothing leaves the machine.
+ */
+
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
+import {
+  CortexEngine,
+  DEFAULT_PRIVATE_SCOPE_ID,
+  generateKeypair,
+} from "@mocaos/cortex-core";
+import type {
+  BeliefInput,
+  BeliefRecord,
+  CreateHandoffInput,
+  CreateIntentInput,
+  CreateScopeInput,
+  CreateWatchInput,
+  CreateWorkOrderInput,
+  EvidenceRecord,
+  ForgetInput,
+  ForgetResult,
+  GraphInspectQuery,
+  GraphInspectResult,
+  HandoffRecord,
+  IntentRecord,
+  MarkdownExportResult,
+  PrincipalKeypair,
+  RecallRequest,
+  RecallResponse,
+  RebuildResult,
+  ScopeRecord,
+  SyncBundle,
+  SyncImportResult,
+  V1ImportOptions,
+  V1ImportSummary,
+  VerifyAuditResult,
+  WatchRecord,
+  WhyNode,
+  WorkOrder,
+  WorkOrderListFilter,
+} from "@mocaos/cortex-core";
+
+import {
+  SDK_VERSION,
+  type AssertInput,
+  type CortexClientInterface,
+  type CortexHealth,
+  type ForgetRequest,
+  type LocalCortexOptions,
+  type RecallInput,
+  type RecordInput,
+  type WatchInput,
+} from "./types.ts";
+
+const IDENTITY_VERSION = 1;
+const DEFAULT_IDENTITY_PATH = join(homedir(), ".cortex", "identity.json");
+const DEFAULT_MARKDOWN_DIR = join(homedir(), ".cortex", "export");
+
+interface StoredIdentity {
+  version: number;
+  identity: PrincipalKeypair;
+}
+
+function loadIdentity(path: string): PrincipalKeypair {
+  const raw = readFileSync(path, "utf8");
+  const parsed = JSON.parse(raw) as Partial<StoredIdentity> & Partial<PrincipalKeypair>;
+  const candidate = parsed.identity ?? (parsed as Partial<PrincipalKeypair>);
+  if (
+    !candidate ||
+    typeof candidate.principalId !== "string" ||
+    typeof candidate.privateKeyPem !== "string" ||
+    typeof candidate.publicKeyPem !== "string"
+  ) {
+    throw new Error(`invalid Cortex identity at ${path}`);
+  }
+  return {
+    principalId: candidate.principalId,
+    kind: candidate.kind ?? "agent",
+    publicKeyPem: candidate.publicKeyPem,
+    privateKeyPem: candidate.privateKeyPem,
+    keyId: candidate.keyId ?? "",
+    ...(candidate.machineId !== undefined ? { machineId: candidate.machineId } : {}),
+    ...(candidate.ownerPrincipalId !== undefined
+      ? { ownerPrincipalId: candidate.ownerPrincipalId }
+      : {}),
+  };
+}
+
+function saveIdentity(path: string, identity: PrincipalKeypair): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const payload: StoredIdentity = { version: IDENTITY_VERSION, identity };
+  writeFileSync(path, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+  try {
+    chmodSync(path, 0o600);
+  } catch {
+    // Best effort on filesystems without POSIX modes.
+  }
+}
+
+function resolveIdentity(options: LocalCortexOptions): {
+  identity: PrincipalKeypair;
+  identityPath?: string;
+} {
+  if (options.identity) return { identity: options.identity };
+  if (options.identityPath === false) {
+    return {
+      identity: generateKeypair(
+        options.principalId ?? "agent:cortex-sdk",
+        options.principalKind ?? "agent",
+        options.machineId,
+        options.ownerPrincipalId,
+      ),
+    };
+  }
+  const identityPath = options.identityPath ?? DEFAULT_IDENTITY_PATH;
+  if (existsSync(identityPath)) {
+    return { identity: loadIdentity(identityPath), identityPath };
+  }
+  const identity = generateKeypair(
+    options.principalId ?? "agent:cortex-sdk",
+    options.principalKind ?? "agent",
+    options.machineId,
+    options.ownerPrincipalId,
+  );
+  saveIdentity(identityPath, identity);
+  return { identity, identityPath };
+}
+
+/**
+ * In-process Cortex client. Create it with `createLocalCortex()`.
+ */
+export class LocalCortexClient implements CortexClientInterface {
+  readonly mode = "local" as const;
+  readonly engine: CortexEngine;
+  readonly identity: PrincipalKeypair;
+  readonly identityPath?: string;
+  readonly defaultScopeId: string;
+
+  private readonly dbPath: string;
+  private readonly markdownDir: string;
+  private closed = false;
+
+  constructor(options: LocalCortexOptions = {}) {
+    const resolved = resolveIdentity(options);
+    this.identity = resolved.identity;
+    this.identityPath = resolved.identityPath;
+
+    this.engine = new CortexEngine({
+      ...(options.dbPath !== undefined ? { dbPath: options.dbPath } : {}),
+      ...(options.db !== undefined ? { db: options.db } : {}),
+      ...(options.embedder !== undefined ? { embedder: options.embedder } : {}),
+      ...(options.curatorPrincipalId !== undefined
+        ? { curatorPrincipalId: options.curatorPrincipalId }
+        : {}),
+      ...(options.now !== undefined ? { now: options.now } : {}),
+    });
+
+    this.engine.registerPrincipal(this.identity);
+    for (const principal of options.trustedPrincipals ?? []) {
+      if (!this.engine.getPrincipal(principal.principalId)) {
+        this.engine.registerPrincipal(principal);
+      }
+    }
+    this.defaultScopeId = options.scopeId ?? DEFAULT_PRIVATE_SCOPE_ID;
+    this.markdownDir = options.markdownDir ?? DEFAULT_MARKDOWN_DIR;
+    this.dbPath = options.dbPath ?? ":memory:";
+  }
+
+  // ---- introspection ----
+
+  async health(): Promise<CortexHealth> {
+    return {
+      ok: true,
+      mode: "local",
+      version: SDK_VERSION,
+      principalId: this.identity.principalId,
+      scopeId: this.defaultScopeId,
+      dbPath: this.dbPath,
+      scopes: this.engine.listScopes().length,
+    };
+  }
+
+  /** Register another principal, e.g. a sync peer whose bundles must verify. */
+  registerPrincipal(principal: PrincipalKeypair): PrincipalKeypair {
+    this.engine.registerPrincipal(principal);
+    return principal;
+  }
+
+  // ---- evidence & beliefs ----
+
+  async record(input: RecordInput, signer?: PrincipalKeypair): Promise<EvidenceRecord> {
+    return this.engine.recordEvidence(
+      { ...input, scopeId: input.scopeId ?? this.defaultScopeId },
+      this.signer(signer),
+    );
+  }
+
+  async assert(input: AssertInput, signer?: PrincipalKeypair): Promise<BeliefRecord> {
+    return this.engine.assertBelief(
+      { ...input, scopeId: input.scopeId ?? this.defaultScopeId },
+      this.signer(signer),
+    );
+  }
+
+  async recall(request: RecallInput): Promise<RecallResponse> {
+    return this.engine.recall({
+      ...request,
+      scopeId: request.scopeId ?? this.defaultScopeId,
+    });
+  }
+
+  async forget(input: ForgetRequest, signer?: PrincipalKeypair): Promise<ForgetResult> {
+    return this.engine.forget(
+      { ...input, scopeId: input.scopeId ?? this.defaultScopeId },
+      this.signer(signer),
+    );
+  }
+
+  async rebuild(scopeId?: string, signer?: PrincipalKeypair): Promise<RebuildResult> {
+    return this.engine.rebuildFromEvidence(scopeId, this.signer(signer));
+  }
+
+  // ---- graph ----
+
+  async graph(scopeId?: string, query?: GraphInspectQuery): Promise<GraphInspectResult> {
+    return this.engine.graphInspect(scopeId ?? this.defaultScopeId, query);
+  }
+
+  async why(beliefId: string, scopeId?: string): Promise<WhyNode | undefined> {
+    return this.engine.graphInspect(scopeId ?? this.defaultScopeId, { beliefId }).why;
+  }
+
+  // ---- scopes ----
+
+  async listScopes(): Promise<ScopeRecord[]> {
+    return this.engine.listScopes();
+  }
+
+  async createScope(input: CreateScopeInput, signer?: PrincipalKeypair): Promise<ScopeRecord> {
+    return this.engine.createScope(input, this.signer(signer));
+  }
+
+  // ---- watches ----
+
+  async createWatch(input: WatchInput, signer?: PrincipalKeypair): Promise<WatchRecord> {
+    return this.engine.createWatch(
+      { ...input, scopeId: input.scopeId ?? this.defaultScopeId },
+      this.signer(signer),
+    );
+  }
+
+  async listWatches(scopeId?: string): Promise<WatchRecord[]> {
+    return this.engine.listWatches(scopeId ?? this.defaultScopeId);
+  }
+
+  // ---- intents & handoffs ----
+
+  async createIntent(
+    input: Omit<CreateIntentInput, "scopeId"> & { scopeId?: string },
+    signer?: PrincipalKeypair,
+  ): Promise<IntentRecord> {
+    return this.engine.createIntent(
+      { ...input, scopeId: input.scopeId ?? this.defaultScopeId },
+      this.signer(signer),
+    );
+  }
+
+  async listIntents(scopeId?: string): Promise<IntentRecord[]> {
+    return this.engine.listIntents(scopeId ?? this.defaultScopeId);
+  }
+
+  async createHandoff(
+    input: Omit<CreateHandoffInput, "scopeId"> & { scopeId?: string },
+    signer?: PrincipalKeypair,
+  ): Promise<HandoffRecord> {
+    return this.engine.createHandoff(
+      { ...input, scopeId: input.scopeId ?? this.defaultScopeId },
+      this.signer(signer),
+    );
+  }
+
+  async listHandoffs(scopeId?: string): Promise<HandoffRecord[]> {
+    return this.engine.listHandoffs(scopeId ?? this.defaultScopeId);
+  }
+
+  // ---- work orders ----
+
+  async createWorkOrder(
+    input: Omit<CreateWorkOrderInput, "scopeId"> & { scopeId?: string },
+    signer?: PrincipalKeypair,
+  ): Promise<WorkOrder> {
+    return this.engine.createWorkOrder(
+      { ...input, scopeId: input.scopeId ?? this.defaultScopeId },
+      this.signer(signer),
+    );
+  }
+
+  async listWorkOrders(scopeId?: string, filter?: WorkOrderListFilter): Promise<WorkOrder[]> {
+    return this.engine.listWorkOrders(scopeId ?? this.defaultScopeId, filter);
+  }
+
+  async claimWorkOrder(
+    workOrderId: string,
+    ttlMs?: number,
+    signer?: PrincipalKeypair,
+  ): Promise<WorkOrder> {
+    return this.engine.claimWorkOrder(workOrderId, this.signer(signer), ttlMs);
+  }
+
+  async submitWorkOrder(
+    workOrderId: string,
+    result: Record<string, unknown> = {},
+    signer?: PrincipalKeypair,
+  ): Promise<WorkOrder> {
+    return this.engine.submitWorkOrder(workOrderId, this.signer(signer), result);
+  }
+
+  // ---- integrity & export ----
+
+  async verifyAudit(): Promise<VerifyAuditResult> {
+    return this.engine.verifyAuditChain();
+  }
+
+  async exportMarkdown(scopeId?: string, outDir?: string): Promise<MarkdownExportResult> {
+    return this.engine.exportMarkdownVault(scopeId ?? this.defaultScopeId, outDir ?? this.markdownDir);
+  }
+
+  async exportSync(scopeId?: string, sinceSeq = 0): Promise<SyncBundle> {
+    return this.engine.exportSyncBundle(scopeId ?? this.defaultScopeId, sinceSeq, this.identity);
+  }
+
+  async importSync(bundle: SyncBundle, signer?: PrincipalKeypair): Promise<SyncImportResult> {
+    return this.engine.importSyncBundle(bundle, this.signer(signer));
+  }
+
+  async importV1(
+    pathOrZip: string,
+    scopeId?: string,
+    options: V1ImportOptions = {},
+  ): Promise<V1ImportSummary> {
+    return this.engine.importV1Library(
+      pathOrZip,
+      scopeId ?? this.defaultScopeId,
+      this.identity,
+      options,
+    );
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.engine.close();
+  }
+
+  private signer(signer?: PrincipalKeypair): PrincipalKeypair {
+    return signer ?? this.identity;
+  }
+}
+
+/** Create the embedded client. Synchronous: no network, no server, no waiting. */
+export function createLocalCortex(options: LocalCortexOptions = {}): LocalCortexClient {
+  return new LocalCortexClient(options);
+}

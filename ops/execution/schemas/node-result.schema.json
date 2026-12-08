@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cortex/node-result@1",
+  "title": "NodeResult",
+  "description": "One file per executed node: <node-id>.result.json in the run directory (docs/engineering/EXECUTION-GRAPHS.md#run-records).",
+  "type": "object",
+  "required": ["schema", "node", "status"],
+  "properties": {
+    "schema": { "const": "cortex/node-result@1" },
+    "node": { "type": "string" },
+    "status": { "enum": ["succeeded", "failed", "skipped", "not_applicable", "timed_out", "blocked", "no_capability"] },
+    "attempt": { "type": "integer", "minimum": 1 },
+    "dispatch": { "type": "string" },
+    "model": { "type": "string", "description": "provider/model that executed the node, read from the harness (a child may run on another model than its parent)" },
+    "activated": { "type": "array", "items": { "type": "string" }, "description": "router nodes only: selected branch ids" },
+    "artifacts": {
+      "type": "array",
+      "items": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" }, "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" } } }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["target", "verdict"],
+        "properties": { "target": { "type": "string" }, "subject": { "type": "string", "description": "the rule, promise or issue; joins compare findings by subject when present, else by target" }, "verdict": { "type": "string" }, "summary": { "type": "string" } }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["argv"],
+        "properties": { "argv": { "type": "array", "items": { "type": "string" } }, "exit_code": { "type": ["integer", "null"] }, "not_run_reason": { "type": "string" } }
+      }
+    },
+    "reason": { "type": "string" },
+    "budget_used": { "type": "object", "description": "measured by the orchestrator's clock or the harness's session data, never an agent's self-report" }
+  },
+  "allOf": [
+    { "if": { "properties": { "status": { "not": { "enum": ["succeeded"] } } } }, "then": { "required": ["reason"] } }
+  ]
+}

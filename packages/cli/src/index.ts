@@ -1,0 +1,10 @@
+/**
+ * `@mocaos/cortex` public surface: CLI, identity layout and local HTTP/MCP
+ * daemon, all over the `@mocaos/cortex-core` engine.
+ */
+
+export * from "./version.ts";
+export * from "./errors.ts";
+export * from "./identity.ts";
+export * from "./server.ts";
+export * from "./commands.ts";

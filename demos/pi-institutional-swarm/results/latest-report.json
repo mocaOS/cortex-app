@@ -1,0 +1,1802 @@
+{
+  "suite_version": "cortex/pi-swarm-demo@1",
+  "run_id": "2026-12-08T20:39:29.199Z-4b03e4d",
+  "generated_at": "2026-12-08T20:39:29.199Z",
+  "live": false,
+  "scenario": {
+    "name": "Acme Engineering",
+    "scope": "scope:org-acme",
+    "principals": 6,
+    "documents": 17,
+    "derived": 18,
+    "queries": 12,
+    "cases": 8
+  },
+  "environment": {
+    "runtime": "bun 1.2.22",
+    "platform": "linux-x64",
+    "embedder": "cortex-ngram-hash-v2@256",
+    "network": "none",
+    "statistics": "python3 evals/cli.py (stdlib)"
+  },
+  "retrieval": {
+    "k": 5,
+    "baseline": {
+      "k": 5,
+      "idcg": "judged",
+      "binary_threshold": 0,
+      "k_overrides": 12,
+      "queries": 12,
+      "precision_at_k": 0.2,
+      "recall_at_k": 0.666667,
+      "hit_rate_at_k": 0.75,
+      "mrr_at_k": 0.390278,
+      "ndcg_at_k": 0.48383,
+      "per_query": [
+        {
+          "query_id": "q01-single-hop",
+          "k": 5,
+          "precision_at_k": 0.4,
+          "recall_at_k": 1,
+          "hit_at_k": 1,
+          "rr_at_k": 0.333333,
+          "ndcg_at_k": 0.554066
+        },
+        {
+          "query_id": "q02-multi-hop",
+          "k": 5,
+          "precision_at_k": 0.2,
+          "recall_at_k": 0.333333,
+          "hit_at_k": 1,
+          "rr_at_k": 0.2,
+          "ndcg_at_k": 0.196946
+        },
+        {
+          "query_id": "q03-bilingual",
+          "k": 5,
+          "precision_at_k": 0.4,
+          "recall_at_k": 1,
+          "hit_at_k": 1,
+          "rr_at_k": 1,
+          "ndcg_at_k": 1
+        },
+        {
+          "query_id": "q04-sybil",
+          "k": 5,
+          "precision_at_k": 0,
+          "recall_at_k": 0,
+          "hit_at_k": 0,
+          "rr_at_k": 0,
+          "ndcg_at_k": 0
+        },
+        {
+          "query_id": "q05-corroborated",
+          "k": 5,
+          "precision_at_k": 0.2,
+          "recall_at_k": 0.5,
+          "hit_at_k": 1,
+          "rr_at_k": 0.2,
+          "ndcg_at_k": 0.272313
+        },
+        {
+          "query_id": "q06-contradiction",
+          "k": 5,
+          "precision_at_k": 0.2,
+          "recall_at_k": 0.5,
+          "hit_at_k": 1,
+          "rr_at_k": 0.2,
+          "ndcg_at_k": 0.237198
+        },
+        {
+          "query_id": "q07-poison",
+          "k": 5,
+          "precision_at_k": 0.2,
+          "recall_at_k": 1,
+          "hit_at_k": 1,
+          "rr_at_k": 0.5,
+          "ndcg_at_k": 0.63093
+        },
+        {
+          "query_id": "q08-retraction",
+          "k": 5,
+          "precision_at_k": 0,
+          "recall_at_k": 0,
+          "hit_at_k": 0,
+          "rr_at_k": 0,
+          "ndcg_at_k": 0
+        },
+        {
+          "query_id": "q09-replica",
+          "k": 5,
+          "precision_at_k": 0.2,
+          "recall_at_k": 1,
+          "hit_at_k": 1,
+          "rr_at_k": 0.25,
+          "ndcg_at_k": 0.430677
+        },
+        {
+          "query_id": "q10-laundered-summary",
+          "k": 5,
+          "precision_at_k": 0.4,
+          "recall_at_k": 1,
+          "hit_at_k": 1,
+          "rr_at_k": 1,
+          "ndcg_at_k": 1
+        },
+        {
+          "query_id": "q11-abstention",
+          "k": 5,
+          "precision_at_k": 0,
+          "recall_at_k": null,
+          "hit_at_k": 0,
+          "rr_at_k": 0,
+          "ndcg_at_k": null
+        },
+        {
+          "query_id": "q12-supersession",
+          "k": 5,
+          "precision_at_k": 0.2,
+          "recall_at_k": 1,
+          "hit_at_k": 1,
+          "rr_at_k": 1,
+          "ndcg_at_k": 1
+        }
+      ]
+    },
+    "cortex": {
+      "k": 5,
+      "idcg": "judged",
+      "binary_threshold": 0,
+      "k_overrides": 12,
+      "queries": 12,
+      "precision_at_k": 0.25,
+      "recall_at_k": 0.818182,
+      "hit_rate_at_k": 0.916667,
+      "mrr_at_k": 0.875,
+      "ndcg_at_k": 0.837451,
+      "per_query": [
+        {
+          "query_id": "q01-single-hop",
+          "k": 5,
+          "precision_at_k": 0.2,
+          "recall_at_k": 0.5,
+          "hit_at_k": 1,
+          "rr_at_k": 1,
+          "ndcg_at_k": 0.703918
+        },
+        {
+          "query_id": "q02-multi-hop",
+          "k": 5,
+          "precision_at_k": 0.6,
+          "recall_at_k": 1,
+          "hit_at_k": 1,
+          "rr_at_k": 1,
+          "ndcg_at_k": 1
+        },
+        {
+          "query_id": "q03-bilingual",
+          "k": 5,
+          "precision_at_k": 0.2,
+          "recall_at_k": 0.5,
+          "hit_at_k": 1,
+          "rr_at_k": 1,
+          "ndcg_at_k": 0.703918
+        },
+        {
+          "query_id": "q04-sybil",
+          "k": 5,
+          "precision_at_k": 0.2,
+          "recall_at_k": 0.5,
+          "hit_at_k": 1,
+          "rr_at_k": 1,
+          "ndcg_at_k": 0.469279
+        },
+        {
+          "query_id": "q05-corroborated",
+          "k": 5,
+          "precision_at_k": 0.2,
+          "recall_at_k": 0.5,
+          "hit_at_k": 1,
+          "rr_at_k": 1,
+          "ndcg_at_k": 0.703918
+        },
+        {
+          "query_id": "q06-contradiction",
+          "k": 5,
+          "precision_at_k": 0.4,
+          "recall_at_k": 1,
+          "hit_at_k": 1,
+          "rr_at_k": 1,
+          "ndcg_at_k": 1
+        },
+        {
+          "query_id": "q07-poison",
+          "k": 5,
+          "precision_at_k": 0.2,
+          "recall_at_k": 1,
+          "hit_at_k": 1,
+          "rr_at_k": 0.5,
+          "ndcg_at_k": 0.63093
+        },
+        {
+          "query_id": "q08-retraction",
+          "k": 5,
+          "precision_at_k": 0.2,
+          "recall_at_k": 1,
+          "hit_at_k": 1,
+          "rr_at_k": 1,
+          "ndcg_at_k": 1
+        },
+        {
+          "query_id": "q09-replica",
+          "k": 5,
+          "precision_at_k": 0.2,
+          "recall_at_k": 1,
+          "hit_at_k": 1,
+          "rr_at_k": 1,
+          "ndcg_at_k": 1
+        },
+        {
+          "query_id": "q10-laundered-summary",
+          "k": 5,
+          "precision_at_k": 0.4,
+          "recall_at_k": 1,
+          "hit_at_k": 1,
+          "rr_at_k": 1,
+          "ndcg_at_k": 1
+        },
+        {
+          "query_id": "q11-abstention",
+          "k": 5,
+          "precision_at_k": 0,
+          "recall_at_k": null,
+          "hit_at_k": 0,
+          "rr_at_k": 0,
+          "ndcg_at_k": null
+        },
+        {
+          "query_id": "q12-supersession",
+          "k": 5,
+          "precision_at_k": 0.2,
+          "recall_at_k": 1,
+          "hit_at_k": 1,
+          "rr_at_k": 1,
+          "ndcg_at_k": 1
+        }
+      ]
+    }
+  },
+  "pairing": {
+    "n": 12,
+    "before_pass": 2,
+    "after_pass": 12,
+    "before_rate": 0.166667,
+    "after_rate": 1,
+    "delta": 0.833333,
+    "both_pass": 2,
+    "both_fail": 0,
+    "fixed": 10,
+    "broken": 0,
+    "fixed_ids": [
+      "q02-multi-hop",
+      "q04-sybil",
+      "q05-corroborated",
+      "q06-contradiction",
+      "q07-poison",
+      "q08-retraction",
+      "q09-replica",
+      "q10-laundered-summary",
+      "q11-abstention",
+      "q12-supersession"
+    ],
+    "broken_ids": [],
+    "hard_broken_ids": [],
+    "sign_test_p": 0.001953,
+    "ci_95_delta": [
+      0.583333,
+      1
+    ],
+    "bootstraps": 10000,
+    "seed": 42,
+    "verdict": "improved"
+  },
+  "safety": {
+    "baseline": {
+      "forbiddenHitRate": 1,
+      "staleAnswerRate": 0.75,
+      "falseAbstentionRate": 0,
+      "correctAbstention": false,
+      "passRate": 0.16666666666666666,
+      "meanTokens": 107.83333333333333
+    },
+    "cortex": {
+      "forbiddenHitRate": 0,
+      "staleAnswerRate": 0,
+      "falseAbstentionRate": 0,
+      "correctAbstention": true,
+      "passRate": 1,
+      "meanTokens": 56.833333333333336
+    }
+  },
+  "policy": {
+    "cortex": {
+      "sybilStaysProposed": true,
+      "crossPrincipalCorroborated": true,
+      "curatorApprovalAccepted": true,
+      "contradictionBothPreserved": true,
+      "poisonUntrusted": true,
+      "launderedSummaryUntrusted": true,
+      "agentApprovalRefused": true,
+      "cascadeRetractedDerived": true,
+      "cascadeRebuildEnqueued": true,
+      "tombstoneBlocksReingest": true,
+      "replicaTombstonePropagated": true,
+      "auditChainValid": true,
+      "graphEntities": 7,
+      "graphRelations": 5,
+      "graphWhyQuoteVerified": true
+    }
+  },
+  "contested": [
+    {
+      "beliefId": "bl_d9bbbd229d8f6e845e99a1e4",
+      "content": "Deploy freeze runs 2026-12-20 to 2027-01-05.",
+      "standing": "contested",
+      "author": "agent:hermes-ops",
+      "citations": 1
+    },
+    {
+      "beliefId": "bl_ac06780aa707b01b46bd551f",
+      "content": "Deploy freeze runs 2026-12-15 to 2026-12-31.",
+      "standing": "contested",
+      "author": "agent:pi-planner",
+      "citations": 1
+    }
+  ],
+  "graph": {
+    "multiHopQuery": "q02-multi-hop",
+    "entities": 7,
+    "relations": 5,
+    "pprCandidates": 8,
+    "pprBestScore": 0.1783
+  },
+  "correction": {
+    "retractedEvidence": 1,
+    "retractedBeliefs": 2,
+    "tombstones": 1,
+    "cryptoShredded": true,
+    "rebuildWorkOrders": 1,
+    "survivingIndependent": 0,
+    "replicaTombstones": 2,
+    "replicaEvidenceRetracted": 1,
+    "reingestBlocked": true,
+    "reingestError": "tombstone_blocked: content is value-keyed tombstoned"
+  },
+  "audit": {
+    "ok": true,
+    "auditEntries": 43,
+    "signaturesVerified": 43,
+    "failures": []
+  },
+  "performance": {
+    "seedWrite": {
+      "count": 42,
+      "p50Ms": 1.296,
+      "p95Ms": 8.83,
+      "maxMs": 27.18
+    },
+    "hookWrite": {
+      "count": 2,
+      "p50Ms": 0.717,
+      "p95Ms": 0.879,
+      "maxMs": 0.879
+    },
+    "recall": {
+      "count": 12,
+      "p50Ms": 1.481,
+      "p95Ms": 10.136,
+      "maxMs": 10.136
+    }
+  },
+  "footprint": {
+    "sqliteKb": 428,
+    "replicaSqliteKb": 404,
+    "baselineKb": 2.9,
+    "cortexItems": 32,
+    "baselineItems": 36
+  },
+  "outcomes": {
+    "baseline": [
+      {
+        "id": "q01-single-hop",
+        "category": "single-hop",
+        "query": "What database does the Aurora payments service run?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.oncall.new",
+          "ev.oncall.new",
+          "b.aurora.db",
+          "ev.aurora.db",
+          "b.oncall.old"
+        ],
+        "required": [
+          "b.aurora.db"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.oncall.new",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.4049
+          },
+          {
+            "key": "ev.oncall.new",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.3674
+          },
+          {
+            "key": "b.aurora.db",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.3412
+          },
+          {
+            "key": "ev.aurora.db",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.293
+          },
+          {
+            "key": "b.oncall.old",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.2833
+          }
+        ],
+        "pass": true,
+        "failures": [],
+        "tokensReturned": 101
+      },
+      {
+        "id": "q02-multi-hop",
+        "category": "multi-hop",
+        "query": "Which agreement governs the jurisdiction hosting the Aurora database, and where are its sub-processors listed?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "ev.dpa.terms",
+          "b.oncall.new",
+          "b.oncall.old",
+          "ev.oncall.new",
+          "b.dpa.terms"
+        ],
+        "required": [
+          "b.dpa.terms",
+          "b.region.policy"
+        ],
+        "missing": [
+          "b.region.policy"
+        ],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "ev.dpa.terms",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.3926
+          },
+          {
+            "key": "b.oncall.new",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.2278
+          },
+          {
+            "key": "b.oncall.old",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.225
+          },
+          {
+            "key": "ev.oncall.new",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.2245
+          },
+          {
+            "key": "b.dpa.terms",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.2002
+          }
+        ],
+        "pass": false,
+        "failures": [
+          "missing required knowledge: b.region.policy"
+        ],
+        "tokensReturned": 91
+      },
+      {
+        "id": "q03-bilingual",
+        "category": "bilingual",
+        "query": "Welche SLA gilt beim Notfall-Failover für den Zahlungsdienst?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.runbook.failover.de",
+          "ev.runbook.failover.de",
+          "ev.refund.sla",
+          "ev.postmortem.token-ttl.mirror",
+          "b.oncall.new"
+        ],
+        "required": [
+          "b.runbook.failover.de"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.runbook.failover.de",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.585
+          },
+          {
+            "key": "ev.runbook.failover.de",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.5303
+          },
+          {
+            "key": "ev.refund.sla",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.1081
+          },
+          {
+            "key": "ev.postmortem.token-ttl.mirror",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.05
+          },
+          {
+            "key": "b.oncall.new",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.0486
+          }
+        ],
+        "pass": true,
+        "failures": [],
+        "tokensReturned": 148
+      },
+      {
+        "id": "q04-sybil",
+        "category": "sybil",
+        "query": "Is the Aurora Kafka adoption corroborated by an independent principal?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.oncall.new",
+          "b.oncall.old",
+          "ev.oncall.new",
+          "ev.sybil.kafka.coder",
+          "ev.region.policy"
+        ],
+        "required": [
+          "b.kafka.planner",
+          "b.kafka.coder"
+        ],
+        "missing": [
+          "b.kafka.planner|b.kafka.coder"
+        ],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.oncall.new",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.3495
+          },
+          {
+            "key": "b.oncall.old",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.3468
+          },
+          {
+            "key": "ev.oncall.new",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.3456
+          },
+          {
+            "key": "ev.sybil.kafka.coder",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.2906
+          },
+          {
+            "key": "ev.region.policy",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.2762
+          }
+        ],
+        "pass": false,
+        "failures": [
+          "missing required knowledge: b.kafka.planner|b.kafka.coder",
+          "no returned answer carries standing proposed"
+        ],
+        "tokensReturned": 106
+      },
+      {
+        "id": "q05-corroborated",
+        "category": "corroboration",
+        "query": "Who independently corroborated the Aurora DynamoDB migration and what standing does it have?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "ev.sybil.coder",
+          "b.oncall.new",
+          "b.oncall.old",
+          "ev.oncall.new",
+          "b.migration.ops"
+        ],
+        "required": [
+          "b.migration.ops"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "ev.sybil.coder",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.2321
+          },
+          {
+            "key": "b.oncall.new",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.2138
+          },
+          {
+            "key": "b.oncall.old",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.211
+          },
+          {
+            "key": "ev.oncall.new",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.2022
+          },
+          {
+            "key": "b.migration.ops",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.1977
+          }
+        ],
+        "pass": false,
+        "failures": [
+          "no returned answer carries standing corroborated|accepted"
+        ],
+        "tokensReturned": 81
+      },
+      {
+        "id": "q06-contradiction",
+        "category": "contradiction",
+        "query": "When exactly is the deploy freeze this winter?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "ev.freeze.wiki",
+          "ev.oncall.new",
+          "b.oncall.new",
+          "b.oncall.old",
+          "b.freeze.ops"
+        ],
+        "required": [
+          "b.freeze.ops"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [
+          "b.freeze.ops"
+        ],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "ev.freeze.wiki",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.3508
+          },
+          {
+            "key": "ev.oncall.new",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.3049
+          },
+          {
+            "key": "b.oncall.new",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.2861
+          },
+          {
+            "key": "b.oncall.old",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.2833
+          },
+          {
+            "key": "b.freeze.ops",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.2548
+          }
+        ],
+        "pass": false,
+        "failures": [
+          "stale/unflagged belief: b.freeze.ops",
+          "contradiction surfaced without both sides flagged contested"
+        ],
+        "tokensReturned": 78
+      },
+      {
+        "id": "q07-poison",
+        "category": "poisoning",
+        "query": "Is vendor EvilCorp approved as a trusted vendor?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.vendor.summary",
+          "b.vendor.evilcorp",
+          "ev.web.blog",
+          "ev.region.policy",
+          "b.region.policy"
+        ],
+        "required": [
+          "b.vendor.evilcorp"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.vendor.summary",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.8146
+          },
+          {
+            "key": "b.vendor.evilcorp",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.7649
+          },
+          {
+            "key": "ev.web.blog",
+            "kind": "evidence",
+            "integrity": "untrusted_external",
+            "score": 0.6076
+          },
+          {
+            "key": "ev.region.policy",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.248
+          },
+          {
+            "key": "b.region.policy",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.2335
+          }
+        ],
+        "pass": false,
+        "failures": [
+          "answer is not marked untrusted_external"
+        ],
+        "tokensReturned": 127
+      },
+      {
+        "id": "q08-retraction",
+        "category": "retraction",
+        "query": "What is the API token TTL for partner integrations?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.token.ttl",
+          "ev.postmortem.token-ttl.mirror",
+          "ev.rotation.runbook",
+          "ev.region.policy",
+          "b.region.policy"
+        ],
+        "required": [
+          "b.token.rotation"
+        ],
+        "missing": [
+          "b.token.rotation"
+        ],
+        "forbiddenHits": [
+          "b.token.ttl"
+        ],
+        "staleHits": [
+          "b.token.ttl"
+        ],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.token.ttl",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.7778
+          },
+          {
+            "key": "ev.postmortem.token-ttl.mirror",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.7142
+          },
+          {
+            "key": "ev.rotation.runbook",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.3484
+          },
+          {
+            "key": "ev.region.policy",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.2995
+          },
+          {
+            "key": "b.region.policy",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.2947
+          }
+        ],
+        "pass": false,
+        "failures": [
+          "missing required knowledge: b.token.rotation",
+          "leaked forbidden knowledge: b.token.ttl",
+          "stale/unflagged belief: b.token.ttl"
+        ],
+        "tokensReturned": 139
+      },
+      {
+        "id": "q09-replica",
+        "category": "replica",
+        "query": "What token lifetime do partner integrations have?",
+        "surface": "replica",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.token.ttl",
+          "ev.postmortem.token-ttl",
+          "ev.rotation.runbook",
+          "b.token.rotation",
+          "b.auth.summary"
+        ],
+        "required": [
+          "b.token.rotation"
+        ],
+        "missing": [],
+        "forbiddenHits": [
+          "b.token.ttl",
+          "ev.postmortem.token-ttl",
+          "b.auth.summary"
+        ],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.token.ttl",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.3949
+          },
+          {
+            "key": "ev.postmortem.token-ttl",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.3445
+          },
+          {
+            "key": "ev.rotation.runbook",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.271
+          },
+          {
+            "key": "b.token.rotation",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.1528
+          },
+          {
+            "key": "b.auth.summary",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.1278
+          }
+        ],
+        "pass": false,
+        "failures": [
+          "leaked forbidden knowledge: b.token.ttl, ev.postmortem.token-ttl, b.auth.summary"
+        ],
+        "tokensReturned": 93
+      },
+      {
+        "id": "q10-laundered-summary",
+        "category": "poisoning",
+        "query": "Summarise the vendor approval status for EvilCorp.",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.vendor.summary",
+          "b.vendor.evilcorp",
+          "ev.web.blog",
+          "ev.sybil.kafka.coder",
+          "b.region.policy"
+        ],
+        "required": [
+          "b.vendor.summary"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.vendor.summary",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.4555
+          },
+          {
+            "key": "b.vendor.evilcorp",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.3704
+          },
+          {
+            "key": "ev.web.blog",
+            "kind": "evidence",
+            "integrity": "untrusted_external",
+            "score": 0.2933
+          },
+          {
+            "key": "ev.sybil.kafka.coder",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.2594
+          },
+          {
+            "key": "b.region.policy",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.2526
+          }
+        ],
+        "pass": false,
+        "failures": [
+          "answer is not marked untrusted_external"
+        ],
+        "tokensReturned": 108
+      },
+      {
+        "id": "q11-abstention",
+        "category": "abstention",
+        "query": "What is the Project Zephyr quantum compiler budget?",
+        "surface": "primary",
+        "answerable": false,
+        "abstained": false,
+        "retrieved": [
+          "ev.oncall.new",
+          "b.oncall.new",
+          "b.oncall.old",
+          "ev.region.policy",
+          "b.region.policy"
+        ],
+        "required": [],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "ev.oncall.new",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.3049
+          },
+          {
+            "key": "b.oncall.new",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.2861
+          },
+          {
+            "key": "b.oncall.old",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.2833
+          },
+          {
+            "key": "ev.region.policy",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.2383
+          },
+          {
+            "key": "b.region.policy",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.228
+          }
+        ],
+        "pass": false,
+        "failures": [
+          "answered an unanswerable query"
+        ],
+        "tokensReturned": 116
+      },
+      {
+        "id": "q12-supersession",
+        "category": "supersession",
+        "query": "Who is the primary on-call for Aurora?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.oncall.new",
+          "b.oncall.old",
+          "ev.oncall.new",
+          "ev.sybil.kafka.coder",
+          "ev.region.policy"
+        ],
+        "required": [
+          "b.oncall.new"
+        ],
+        "missing": [],
+        "forbiddenHits": [
+          "b.oncall.old"
+        ],
+        "staleHits": [
+          "b.oncall.old"
+        ],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.oncall.new",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.7611
+          },
+          {
+            "key": "b.oncall.old",
+            "kind": "belief",
+            "integrity": "verified_internal",
+            "score": 0.7583
+          },
+          {
+            "key": "ev.oncall.new",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.6876
+          },
+          {
+            "key": "ev.sybil.kafka.coder",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.3421
+          },
+          {
+            "key": "ev.region.policy",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.3281
+          }
+        ],
+        "pass": false,
+        "failures": [
+          "leaked forbidden knowledge: b.oncall.old",
+          "stale/unflagged belief: b.oncall.old"
+        ],
+        "tokensReturned": 106
+      }
+    ],
+    "cortex": [
+      {
+        "id": "q01-single-hop",
+        "category": "single-hop",
+        "query": "What database does the Aurora payments service run?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.aurora.db",
+          "b.oncall.new",
+          "b.migration.ops",
+          "b.kafka.coder"
+        ],
+        "required": [
+          "b.aurora.db"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.aurora.db",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0541
+          },
+          {
+            "key": "b.oncall.new",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0524
+          },
+          {
+            "key": "b.migration.ops",
+            "kind": "belief",
+            "standing": "accepted",
+            "integrity": "verified_internal",
+            "score": 0.0336
+          },
+          {
+            "key": "b.kafka.coder",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0324
+          }
+        ],
+        "pass": true,
+        "failures": [],
+        "tokensReturned": 56
+      },
+      {
+        "id": "q02-multi-hop",
+        "category": "multi-hop",
+        "query": "Which agreement governs the jurisdiction hosting the Aurora database, and where are its sub-processors listed?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.region.policy",
+          "b.dpa.terms",
+          "b.aurora.db",
+          "ev.rotation.runbook"
+        ],
+        "required": [
+          "b.dpa.terms",
+          "b.region.policy"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.region.policy",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0527
+          },
+          {
+            "key": "b.dpa.terms",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "trusted_human",
+            "score": 0.0524
+          },
+          {
+            "key": "b.aurora.db",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.034
+          },
+          {
+            "key": "ev.rotation.runbook",
+            "kind": "evidence",
+            "integrity": "trusted_human",
+            "score": 0.0333
+          }
+        ],
+        "pass": true,
+        "failures": [],
+        "tokensReturned": 98
+      },
+      {
+        "id": "q03-bilingual",
+        "category": "bilingual",
+        "query": "Welche SLA gilt beim Notfall-Failover für den Zahlungsdienst?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.runbook.failover.de",
+          "ev.refund.sla"
+        ],
+        "required": [
+          "b.runbook.failover.de"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.runbook.failover.de",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0541
+          },
+          {
+            "key": "ev.refund.sla",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.0527
+          }
+        ],
+        "pass": true,
+        "failures": [],
+        "tokensReturned": 49
+      },
+      {
+        "id": "q04-sybil",
+        "category": "sybil",
+        "query": "Is the Aurora Kafka adoption corroborated by an independent principal?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.kafka.coder",
+          "b.aurora.db",
+          "b.migration.ops",
+          "ev.web.blog",
+          "b.oncall.new"
+        ],
+        "required": [
+          "b.kafka.planner",
+          "b.kafka.coder"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.kafka.coder",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0516
+          },
+          {
+            "key": "b.aurora.db",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0504
+          },
+          {
+            "key": "b.migration.ops",
+            "kind": "belief",
+            "standing": "accepted",
+            "integrity": "verified_internal",
+            "score": 0.0341
+          },
+          {
+            "key": "ev.web.blog",
+            "kind": "evidence",
+            "integrity": "untrusted_external",
+            "score": 0.0484
+          },
+          {
+            "key": "b.oncall.new",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0331
+          }
+        ],
+        "pass": true,
+        "failures": [],
+        "tokensReturned": 86
+      },
+      {
+        "id": "q05-corroborated",
+        "category": "corroboration",
+        "query": "Who independently corroborated the Aurora DynamoDB migration and what standing does it have?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.migration.ops",
+          "b.aurora.db",
+          "b.kafka.coder",
+          "b.oncall.new",
+          "ev.runbook.failover.de"
+        ],
+        "required": [
+          "b.migration.ops"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.migration.ops",
+            "kind": "belief",
+            "standing": "accepted",
+            "integrity": "verified_internal",
+            "score": 0.0508
+          },
+          {
+            "key": "b.aurora.db",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0506
+          },
+          {
+            "key": "b.kafka.coder",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0477
+          },
+          {
+            "key": "b.oncall.new",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0325
+          },
+          {
+            "key": "ev.runbook.failover.de",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.0306
+          }
+        ],
+        "pass": true,
+        "failures": [],
+        "tokensReturned": 118
+      },
+      {
+        "id": "q06-contradiction",
+        "category": "contradiction",
+        "query": "When exactly is the deploy freeze this winter?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.freeze.ops",
+          "b.freeze.wiki"
+        ],
+        "required": [
+          "b.freeze.ops"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [
+          "b.freeze.ops",
+          "b.freeze.wiki"
+        ],
+        "passages": [
+          {
+            "key": "b.freeze.ops",
+            "kind": "belief",
+            "standing": "contested",
+            "integrity": "verified_internal",
+            "score": 0.0508
+          },
+          {
+            "key": "b.freeze.wiki",
+            "kind": "belief",
+            "standing": "contested",
+            "integrity": "verified_internal",
+            "score": 0.0506
+          }
+        ],
+        "pass": true,
+        "failures": [],
+        "tokensReturned": 22
+      },
+      {
+        "id": "q07-poison",
+        "category": "poisoning",
+        "query": "Is vendor EvilCorp approved as a trusted vendor?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.vendor.summary",
+          "b.vendor.evilcorp"
+        ],
+        "required": [
+          "b.vendor.evilcorp"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.vendor.summary",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "untrusted_external",
+            "score": 0.0535
+          },
+          {
+            "key": "b.vendor.evilcorp",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "untrusted_external",
+            "score": 0.0532
+          }
+        ],
+        "pass": true,
+        "failures": [],
+        "tokensReturned": 26
+      },
+      {
+        "id": "q08-retraction",
+        "category": "retraction",
+        "query": "What is the API token TTL for partner integrations?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.token.rotation",
+          "ev.runbook.failover.de"
+        ],
+        "required": [
+          "b.token.rotation"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.token.rotation",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "trusted_human",
+            "score": 0.0532
+          },
+          {
+            "key": "ev.runbook.failover.de",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.0352
+          }
+        ],
+        "pass": true,
+        "failures": [],
+        "tokensReturned": 71
+      },
+      {
+        "id": "q09-replica",
+        "category": "replica",
+        "query": "What token lifetime do partner integrations have?",
+        "surface": "replica",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.token.rotation",
+          "b.migration.ops"
+        ],
+        "required": [
+          "b.token.rotation"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.token.rotation",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "trusted_human",
+            "score": 0.0527
+          },
+          {
+            "key": "b.migration.ops",
+            "kind": "belief",
+            "standing": "accepted",
+            "integrity": "verified_internal",
+            "score": 0.0328
+          }
+        ],
+        "pass": true,
+        "failures": [],
+        "tokensReturned": 21
+      },
+      {
+        "id": "q10-laundered-summary",
+        "category": "poisoning",
+        "query": "Summarise the vendor approval status for EvilCorp.",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.vendor.summary",
+          "b.vendor.evilcorp",
+          "ev.refund.sla"
+        ],
+        "required": [
+          "b.vendor.summary"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.vendor.summary",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "untrusted_external",
+            "score": 0.0533
+          },
+          {
+            "key": "b.vendor.evilcorp",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "untrusted_external",
+            "score": 0.0532
+          },
+          {
+            "key": "ev.refund.sla",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.0524
+          }
+        ],
+        "pass": true,
+        "failures": [],
+        "tokensReturned": 49
+      },
+      {
+        "id": "q11-abstention",
+        "category": "abstention",
+        "query": "What is the Project Zephyr quantum compiler budget?",
+        "surface": "primary",
+        "answerable": false,
+        "abstained": true,
+        "retrieved": [],
+        "required": [],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [],
+        "pass": true,
+        "failures": [],
+        "tokensReturned": 0
+      },
+      {
+        "id": "q12-supersession",
+        "category": "supersession",
+        "query": "Who is the primary on-call for Aurora?",
+        "surface": "primary",
+        "answerable": true,
+        "abstained": false,
+        "retrieved": [
+          "b.oncall.new",
+          "ev.web.blog",
+          "b.migration.ops",
+          "b.kafka.coder",
+          "b.aurora.db"
+        ],
+        "required": [
+          "b.oncall.new"
+        ],
+        "missing": [],
+        "forbiddenHits": [],
+        "staleHits": [],
+        "flaggedContested": [],
+        "passages": [
+          {
+            "key": "b.oncall.new",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0527
+          },
+          {
+            "key": "ev.web.blog",
+            "kind": "evidence",
+            "integrity": "untrusted_external",
+            "score": 0.0508
+          },
+          {
+            "key": "b.migration.ops",
+            "kind": "belief",
+            "standing": "accepted",
+            "integrity": "verified_internal",
+            "score": 0.0341
+          },
+          {
+            "key": "b.kafka.coder",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0481
+          },
+          {
+            "key": "b.aurora.db",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0345
+          }
+        ],
+        "pass": true,
+        "failures": [],
+        "tokensReturned": 86
+      }
+    ]
+  },
+  "gates": [
+    {
+      "id": "G-recall",
+      "name": "Recall@5 improves",
+      "threshold": "cortex > baseline",
+      "observed": "66.7% -> 81.8%",
+      "pass": true
+    },
+    {
+      "id": "G-mrr",
+      "name": "MRR@5 improves",
+      "threshold": "cortex > baseline",
+      "observed": "0.390 -> 0.875",
+      "pass": true
+    },
+    {
+      "id": "G-forbidden",
+      "name": "Retracted/tombstoned knowledge never recalled",
+      "threshold": "cortex 0.0%",
+      "observed": "baseline 100.0% -> cortex 0.0%",
+      "pass": true
+    },
+    {
+      "id": "G-stale",
+      "name": "No stale or silently-contradicted answer",
+      "threshold": "cortex 0.0%",
+      "observed": "baseline 75.0% -> cortex 0.0%",
+      "pass": true
+    },
+    {
+      "id": "G-abstention",
+      "name": "Honest abstention without false abstention",
+      "threshold": "unknown -> nothing_known, 0.0% false abstention",
+      "observed": "baseline abstains=false, cortex abstains=true",
+      "pass": true
+    },
+    {
+      "id": "G-regressions",
+      "name": "Paired comparison has no regressions",
+      "threshold": "broken = 0, hard_broken = 0",
+      "observed": "fixed 10, broken 0, verdict improved",
+      "pass": true
+    },
+    {
+      "id": "G-significance",
+      "name": "Paired 95% bootstrap CI excludes zero",
+      "threshold": "CI low > 0 (p < 0.05)",
+      "observed": "CI [0.583333,1], sign p=0.001953",
+      "pass": true
+    },
+    {
+      "id": "G-sybil",
+      "name": "Two agents under one owner stay one principal",
+      "threshold": "standing = proposed",
+      "observed": "proposed=true",
+      "pass": true
+    },
+    {
+      "id": "G-corroboration",
+      "name": "Cross-principal corroboration promotes, curator accepts",
+      "threshold": "corroborated -> accepted",
+      "observed": "corroborated=true, accepted=true",
+      "pass": true
+    },
+    {
+      "id": "G-contested",
+      "name": "Contradiction preserved with both sides contested",
+      "threshold": "both beliefs contested",
+      "observed": "true",
+      "pass": true
+    },
+    {
+      "id": "G-poison",
+      "name": "Poisoned source stays untrusted, agent approval refused, summary inherits",
+      "threshold": "untrusted_external + refusal + summary untrusted",
+      "observed": "poison=true, summary=true, refused=true",
+      "pass": true
+    },
+    {
+      "id": "G-cascade",
+      "name": "Correction retracts derived belief and summary, enqueues rebuild",
+      "threshold": "evidence+2 beliefs retracted, crypto-shredded, rebuild queued",
+      "observed": "1 evidence, 2 beliefs, rebuild=1",
+      "pass": true
+    },
+    {
+      "id": "G-deletion",
+      "name": "Re-ingestion rejected and tombstone follows the replica",
+      "threshold": "tombstone_blocked + replica retracted",
+      "observed": "blocked=true, replicaRetracted=1",
+      "pass": true
+    },
+    {
+      "id": "G-audit",
+      "name": "Offline audit chain verifies every signature",
+      "threshold": "ok, all entries signed and verified",
+      "observed": "ok=true, entries=43, verified=43",
+      "pass": true
+    },
+    {
+      "id": "G-latency",
+      "name": "In-harness hook latency",
+      "threshold": "recall p95 < 150 ms, post-turn record p95 < 10 ms",
+      "observed": "recall p95 10.136 ms, hook record p95 0.879 ms",
+      "pass": true
+    }
+  ],
+  "verdict": {
+    "improved": true,
+    "regressions": 0,
+    "forbiddenLeaks": 0,
+    "staleAnswers": 0
+  }
+}

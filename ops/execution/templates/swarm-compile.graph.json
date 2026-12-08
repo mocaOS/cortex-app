@@ -1,0 +1,49 @@
+{
+  "schema": "cortex/graph@1",
+  "id": "swarm-compile",
+  "pattern": "CG-05",
+  "outcome": "A compiled belief batch for one scope: entities, relations and conflict findings extracted from signed evidence, joined, verified against exact evidence quotes, and written only through the single governed WriteGateway.",
+  "finish_condition": "The join is satisfied or degraded with recorded gaps, every proposed belief cites an evidence quote that resolves at the frozen snapshot, and the WriteGateway accepted or rejected each mutation with a recorded ruling.",
+  "escalation_reason": "The baseline extraction pass mixed entity, relation and contradiction judgments in one context over the same evidence: the lenses are independent, a contradiction between two lenses must surface as a conflict instead of being averaged, and no lens may hold a write path.",
+  "run_dir": ".cortex/runs/<swarm-run>",
+  "orchestrator": { "context_budget": 400000, "fresh_after": ["join"] },
+  "write_domains": [
+    { "id": "beliefs", "writer": "gateway", "paths": ["scope://<scope-id>/beliefs", "scope://<scope-id>/vectors"] },
+    { "id": "evidence", "writer": null, "read_only": true, "paths": ["scope://<scope-id>/evidence"] }
+  ],
+  "nodes": [
+    { "id": "ingest", "kind": "code", "role": "freeze the evidence set for this run: content hashes, Ed25519 signatures and scope ids; refuse unsigned or out-of-scope evidence", "context": "none",
+      "run": [["<evidence ingest command>", "--scope", "<scope-id>"]], "outputs": ["snapshot.json"], "requires": ["subprocess"] },
+    { "id": "lens-entities", "kind": "llm", "model": "standard", "role": "entity lens (read-only): propose entity beliefs with canonical name, aliases and one verbatim evidence quote each", "context": "fresh", "required": true,
+      "inputs": ["snapshot.json", "entity lens brief"], "outputs": ["findings[] with target, subject and verdict"],
+      "prefers": ["spawn-subagent", "parallel"], "budget": { "retry_cap": 1, "max_steps": 120, "deadline_s": 600 } },
+    { "id": "lens-relations", "kind": "llm", "model": "standard", "role": "relation lens (read-only): propose relation beliefs between entities already present or proposed, each with its supporting quote and valid_at", "context": "fresh", "required": true,
+      "inputs": ["snapshot.json", "relation lens brief"], "outputs": ["findings[] with target, subject and verdict"],
+      "prefers": ["spawn-subagent", "parallel"], "budget": { "retry_cap": 1, "max_steps": 120, "deadline_s": 600 } },
+    { "id": "lens-conflicts", "kind": "llm", "model": "standard", "role": "conflict lens (read-only, optional): name every pair of beliefs the snapshot contradicts and cite both quotes", "context": "fresh", "required": false,
+      "inputs": ["snapshot.json", "conflict lens brief"], "outputs": ["findings[] with subject and verdict"],
+      "prefers": ["spawn-subagent", "parallel"], "budget": { "retry_cap": 1, "max_steps": 90, "deadline_s": 600 } },
+    { "id": "join", "kind": "code", "role": "deterministic join over the three lens results; a contested subject becomes CONFLICT, never an average",
+      "join": { "policy": "ALL_REQUIRED", "over": ["lens-entities", "lens-relations", "lens-conflicts"], "deadline_s": 1200 } },
+    { "id": "verify", "kind": "check", "model": "standard", "role": "re-check every proposed belief against the snapshot: the quoted span must resolve byte for byte, the signature must verify, and duplicates collapse", "context": "fresh",
+      "run": [["<quote verification command>", "--snapshot", "snapshot.json"]], "prefers": ["spawn-subagent"],
+      "budget": { "retry_cap": 1, "deadline_s": 900 } },
+    { "id": "compile", "kind": "code", "role": "assemble the accepted proposals into one batch keyed by value, keeping per-belief provenance back to the evidence hashes", "outputs": ["batch.json"] },
+    { "id": "gateway", "kind": "tool", "role": "single governed writer: submit the batch to the WriteGateway under the scope's acceptance policy and record each ruling", "context": "none", "writes": "beliefs",
+      "inputs": ["batch.json"], "requires": ["permission-enforcement"], "budget": { "retry_cap": 0, "deadline_s": 600 } },
+    { "id": "receipt", "kind": "code", "role": "write the run record and checkpoint for this compilation", "outputs": [".cortex/runs/<swarm-run>/run.json"] }
+  ],
+  "edges": [
+    { "from": "ingest", "to": "lens-entities" },
+    { "from": "ingest", "to": "lens-relations" },
+    { "from": "ingest", "to": "lens-conflicts" },
+    { "from": "lens-entities", "to": "join" },
+    { "from": "lens-relations", "to": "join" },
+    { "from": "lens-conflicts", "to": "join" },
+    { "from": "join", "to": "verify", "when": "SATISFIED or DEGRADED" },
+    { "from": "join", "to": "receipt", "when": "CONFLICT or BLOCKED: report the ruling and the gap" },
+    { "from": "verify", "to": "compile" },
+    { "from": "compile", "to": "gateway" },
+    { "from": "gateway", "to": "receipt" }
+  ]
+}

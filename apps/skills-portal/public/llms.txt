@@ -1,0 +1,58 @@
+# Cortex Skills (v2)
+
+Markdown skill files that teach AI agents to record, recall, assert, and correct
+institutional knowledge on Cortex v2 — an accountable knowledge graph for agent swarms and
+human teams. Fetch the root skill for the map, then fetch only the sub-skill you need.
+
+> Entry point: https://cortexskills.org/SKILL.md
+> Manifest: https://cortexskills.org/index.json — manifest_version 2, status + version +
+> sha256 + bytes for every file (update detection, integrity, complete installs)
+
+Cortex v2 is local-first: `npx @mocaos/cortex init` gives you SQLite + FTS5 + multilingual
+CPU embeddings with no Docker and no API key. Every belief traces to Ed25519-signed
+evidence, every acceptance names an authorized principal, and every correction cascades
+through derived artifacts. Recall abstains with `nothing_known` instead of guessing.
+
+## Core
+- `cortexskills.org/cortex/SKILL.md` — daily surface: recall, record, assert, forget,
+  six-state standing, citations, honest abstention.
+- `cortexskills.org/setup/SKILL.md` — zero-Docker 1-minute install, local embeddings,
+  optional hub mode, backup/restore.
+- `cortexskills.org/mcp/SKILL.md` — MCP 2026-07-28 over stdio and Streamable HTTP, exact
+  configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code, and the eight-tool table.
+- `cortexskills.org/auth/SKILL.md` — Ed25519 principal keys, scoped API keys, off-agent
+  curator approvals, GDPR crypto-shredding.
+- `cortexskills.org/collections/SKILL.md` — scopes (`private`, `team`, `org`) and
+  Sybil-resistant acceptance policies.
+
+## Features
+- `cortexskills.org/graph/SKILL.md` — bipartite Evidence↔Entity↔Belief graph, HippoRAG-2
+  PPR, bi-temporal `as_of`, derivation lineage (`why`), MemoRepair cascades.
+- `cortexskills.org/search/SKILL.md` — evidence-first 5-arm hybrid recall (BM25,
+  quantized vector, PPR, temporal, scope), RRF `k=60`, bounded boosts, abstention.
+- `cortexskills.org/migrate-v1/SKILL.md` — `cortex import-v1` from a v1 Neo4j/FastAPI ZIP
+  export, embedding verification, credential re-provisioning.
+- `cortexskills.org/memory-hygiene/SKILL.md` — migrate local `MEMORY.md` into
+  private-by-default scopes, verify-before-delete, tombstone hygiene, team promotion.
+
+## Harnesses
+- `cortexskills.org/pi/SKILL.md` — `@mocaos/cortex-pi` install, SDK embedding, measurable
+  Pi swarm demo.
+- `cortexskills.org/hermes/SKILL.md` — `$HERMES_HOME/plugins/cortex/`, fail-closed
+  pre-compress checkpoint, `hermes memory setup`, multi-profile swarms.
+- `cortexskills.org/openclaw/SKILL.md` — `openclaw skills install`, `openclaw mcp add`,
+  cron/heartbeat builder pattern.
+- `cortexskills.org/opencode/SKILL.md` — V2 `mcp.servers`, `{env:VAR}`, `codemode: false`,
+  `npx skills add … -a opencode`.
+- `cortexskills.org/claude-code/SKILL.md` — `.mcp.json` with mandatory `"type": "http"`,
+  `claude mcp add`, `npx skills add … -a claude-code`.
+
+## Ecosystem and design
+- `cortexskills.org/vibecode/SKILL.md` — build dynamic custom apps around Cortex v2 with
+  the SDK, MCP, scoped keys, evidence-first UI patterns, and Cortex design tokens.
+- `cortexskills.org/cortex-design/SKILL.md` — Bold Typography tokens and components for
+  vibecoded dashboards and graph inspectors.
+
+## Archived
+`apps`, `x402`, `trainings`, `videogen` — v1-only skills, kept at
+`skills/archive/<slug>/SKILL.md` and listed in `/index.json` with `"status": "archived"`.

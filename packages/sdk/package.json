@@ -1,0 +1,21 @@
+{
+  "name": "@mocaos/cortex-client",
+  "version": "2.0.0-alpha.1",
+  "type": "module",
+  "description": "Cortex v2 TypeScript SDK — one client, embedded or remote, for accountable agent memory",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "dependencies": {
+    "@mocaos/cortex-core": "workspace:*"
+  },
+  "scripts": {
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit"
+  }
+}

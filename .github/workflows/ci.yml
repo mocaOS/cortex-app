@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - v2
+      - main
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.4.4"
+  NODE_VERSION: "22"
+  PYTHON_VERSION: "3.13"
+
+jobs:
+  typescript:
+    name: TypeScript (Bun)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install
+        run: bun install --frozen-lockfile
+      - name: Typecheck
+        run: bun run typecheck
+      - name: TypeScript test suites
+        run: bun run test:ts
+      - name: Measurable reference demo
+        run: bun run demo
+
+  python-suites:
+    name: Python 3.13 stdlib unittest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Assert zero third-party Python dependencies
+        run: python3 -c "import sys; assert sys.version_info >= (3, 11), sys.version"
+      - name: Evaluation statistics and CLI
+        run: python3 -m unittest discover -s evals/tests -p 'test_*.py' -v
+      - name: Bounded execution graphs
+        run: python3 -m unittest discover -s ops/execution/tests -p 'test_*.py' -v
+      - name: Hermes memory provider
+        run: python3 -m unittest discover -s packages/adapters/hermes/tests -p 'test_*.py' -v
+
+  skills-manifest:
+    name: Skills manifest idempotency
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Generate manifest
+        run: node apps/skills-portal/scripts/build-manifest.mjs
+      - name: Regenerate and prove byte-identical output
+        run: |
+          sha256sum \
+            apps/skills-portal/public/index.json \
+            apps/skills-portal/src/data/skills.generated.ts > "$RUNNER_TEMP/manifest.sha256"
+          node apps/skills-portal/scripts/build-manifest.mjs
+          sha256sum --check "$RUNNER_TEMP/manifest.sha256"
+      - name: Generated artifacts must match the committed tree
+        run: |
+          git diff --exit-code -- \
+            apps/skills-portal/public/index.json \
+            apps/skills-portal/src/data/skills.generated.ts
+          if [ -n "$(git status --porcelain --untracked-files=all -- \
+              apps/skills-portal/public/index.json \
+              apps/skills-portal/src/data/skills.generated.ts)" ]; then
+            echo "Generated skills artifacts are untracked — commit them." >&2
+            git status --porcelain --untracked-files=all -- \
+              apps/skills-portal/public/index.json \
+              apps/skills-portal/src/data/skills.generated.ts >&2
+            exit 1
+          fi

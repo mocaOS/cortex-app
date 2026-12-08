@@ -1,0 +1,162 @@
+# Cortex v2 — Specification Index
+
+**Status:** normative for anything marked *MUST*; everything else is design commentary.
+**Spec version:** `cortex/spec@2.0.0-alpha.1` · **Engine schema:** `cortex/record@2` · **Evidence base:** verified 2026-12-08.
+**Scope of this suite:** the record model, the engine, the protocol, the harnesses, migration and the conformance suite for *Cortex v2 — an accountable institutional knowledge graph for swarms of agents and the teams that own them.*
+
+The one-sentence thesis, which every document below must be able to falsify: **every belief traces to signed, immutable evidence; every acceptance names the policy and the principal that allowed it; every correction cascades deterministically through every derived artifact and every shared copy; and all of it runs offline in milliseconds with no mandatory server-side model.**
+
+---
+
+## 1. Reading order
+
+| # | Document | Answers | Normative surface |
+|---|---|---|---|
+| 01 | [`01-VISION-AND-COMPETITION.md`](./01-VISION-AND-COMPETITION.md) | Why v2 exists, what v1 actually was, exactly what the Dec-2026 field ships and where it stops, which wedge is unoccupied, which moats are illusions | Positioning + the claim ledger |
+| 02 | [`02-RECORD-AND-DERIVATION-MODEL.md`](./02-RECORD-AND-DERIVATION-MODEL.md) | Evidence, Belief, standing, two clocks, `derived_from`, WriteGateway, rejection ledger, cascade repair, audit chain, coordination records, OKF projection | `cortex/record@2`, DDL, reason codes |
+| 03 | [`03-RETRIEVAL-AND-GRAPH-ENGINE.md`](./03-RETRIEVAL-AND-GRAPH-ENGINE.md) | Embedded SQLite storage, 5-arm hybrid recall and its math, PPR, fusion and boosts, abstention, embeddings, performance envelope | `cortex/recall@2`, Storage contract |
+| 04 | [`04-MCP-AND-PROTOCOL-CONTRACT.md`](./04-MCP-AND-PROTOCOL-CONTRACT.md) | MCP `2026-07-28` stateless transport, the 8 tools, REST/SDK parity | `cortex/node-result@1`, tool schemas |
+| 05 | [`05-SWARM-ACCOUNTABILITY-AND-SECURITY.md`](./05-SWARM-ACCOUNTABILITY-AND-SECURITY.md) | Threat model, origin binding, Sybil resistance, replica sync, crypto-shredding, regulatory claim table | Security invariants |
+| 06 | [`06-HARNESSES-AND-VIBECODING.md`](./06-HARNESSES-AND-VIBECODING.md) | Pi SDK reference harness, Hermes P0 wedge, OpenClaw / OpenCode / Claude Code, vibecoded apps | Install + lifecycle contracts |
+| 07 | [`07-MIGRATION-V1-TO-V2.md`](./07-MIGRATION-V1-TO-V2.md) | Lossless `v1-import` of the 1.0 NDJSON ZIP, gap handling, portable v2 export | Import/export contract |
+| 08 | [`08-ROADMAP-AND-BENCHMARKS.md`](./08-ROADMAP-AND-BENCHMARKS.md) | Public conformance suite (13-step deletion, 20 acceptance tests, poison, rebuild, convergence), phased plan and stop conditions | Test names + pass gates |
+
+Engineering doctrine lives in `docs/engineering/`; `CLAUDE.md` is the operating contract for the repository; `AGENTS.md` is the thin read-adapter.
+
+Read `01 → 02 → 03` for the model, `04 → 05` for the trust boundary, `06 → 07 → 08` for delivery and proof.
+
+---
+
+## 2. Monorepo map
+
+```
+packages/core              @mocaos/cortex-core      engine: SQLite, gateway, records, recall, sync, projection
+packages/mcp               @mocaos/cortex-mcp       8-tool MCP server (2026-07-28 + back-compat) + stdio
+packages/sdk               @mocaos/cortex-client    TypeScript client, embedded + HTTP, generated from one schema
+packages/cli               @mocaos/cortex-cli       init, recall, record, assert, forget, verify, import-v1, bench
+packages/adapters/pi       @mocaos/cortex-pi        Pi SDK extension (tools + session brief + compaction checkpoint)
+packages/adapters/hermes   cortex (Python)          MemoryProvider: $HERMES_HOME/plugins/cortex/, checkpoint API v2
+apps/skills-portal         @mocaos/cortex-skills-portal  cortexskills.org, SKILL.md sources, /vibecode, /mcp
+demos/pi-institutional-swarm                        measurable two-agent, two-harness, one-contested-fact demo
+evals/conformance          the pass/fail matrix of doc 08, runnable with no API key
+evals/lib/stats.py         judge-free statistics: Rogan–Gladen, bootstrap CIs, paired comparisons
+evals/tests, ops/execution/tests        stdlib `unittest` suites (zero third-party dependencies)
+ops/execution/graph_runner.py                       bounded multi-agent compile graphs, CG-01..CG-11
+docs/v2                                             this suite
+```
+
+Dependency rule: `core` depends on nothing but an embedder and a SQLite driver. `mcp`, `sdk`, `cli`, adapters and apps depend *inward* on `core` and never on each other. Anything that wants to mutate state calls `WriteGateway`; anything that wants to read calls `recall`/`graph`; nothing re-implements either.
+
+---
+
+## 3. Design tenets
+
+Each tenet is a decision with a cost. The cost is stated, because an unstated cost is how a memory product becomes a demo.
+
+1. **One door, or the tombstone is decoration.** Every mutation — MCP tool, SDK, CLI, Markdown import, work order submission, replica ingest, v1 import, hub merge — goes through one `WriteGateway`. Measured basis: of 796 catalogued systems, 74 carry a value-keyed rejection tombstone, 43 combine tombstone *and* scope, 11 carry all seven epistemic marks — and **zero** have a single write path. `gateway.no_bypass_path` is the cheapest unreachable mark, and every other invariant is conditional on it. Cost: writes get a hop (a canonicalisation, a signature, a transaction).
+2. **Evidence is immutable; a belief is a labelled hypothesis.** Evidence is content-addressed, signed, never edited. A belief can be superseded, contested, retracted — and is never silently overwritten. Cost: three retention clocks (evidence, beliefs, tombstones) and a store that grows beyond "what you currently believe".
+3. **Evidence-first answer path, beliefs as additional cited context.** In a fixed retrieval→rerank→reason pipeline, storing verbatim text instead of LLM-extracted artifacts moved LoCoMo **28.0% → 43.9%** and LongMemEval-S **45.4% → 67.4%**; a no-model-at-write, as-of-filtered design beat the strongest memory baseline by **8.0–13.1** points on OrgMemBench. So: verbatim is the default, compilation is additive and labelled. Cost: the graph must earn its tokens every time it is used.
+4. **Correction is the product; retrieval is the table stake.** The measured failure of the field is not recall, it is stale answers surviving a correction: multi-hop selective forgetting ≤ **28%** for all methods; best model **55.2%** on STALE's state-resolution split; correction is the worst-measured category everywhere. Cost: a derivation edge on *every* derived artifact, and a rebuild path.
+5. **Standing is stored state, not a confidence float.** Six states (`proposed`, `corroborated`, `accepted`, `contested`, `superseded`, `retracted`), each with an authority policy. 204 of 796 systems have any explicit trust state; only 101 have a review surface an agent cannot resolve itself. Cost: acceptance is a policy engine, not a score.
+6. **Two clocks, from two sources.** `valid_at`/`invalid_at` are asserted from the content; `recorded_at`/`expired_at` come from the write. A correction never deletes: it closes a window. Cost: every query is potentially an `as_of` query, and every index must carry both axes.
+7. **Scope is a schema key enforced below the query layer.** 333 of 796 systems store a scope that retrieval then declines to consult. Filter-before-`k` is not an optimisation: filtering a global top-5 left **0.25 of 5 results** and **77.3% empty queries** in a measured setup, and a real product shipped a sub-tenant scope bypass on direct GET-by-id. Cost: every leg takes a scope predicate; a fused path that forgets one is a security bug, not a ranking bug.
+8. **Recall is data, never instruction.** Every returned item and the rendered envelope carry `instruction: false` and an explicit data fence. Cost: hosts must honour the fence; we cannot enforce it inside their prompt.
+9. **Honest emptiness beats a confident guess.** `"nothing_known"` is a first-class result, and every refusal returns a reason code. Cost: an abstention threshold that must be calibrated per embedder and per scope, and can be wrong in both directions.
+10. **No mandatory server LLM, and the price falls when your model improves.** The engine runs no generative model. Compilation is work the caller's agents do, priced on the caller's terms; the built-in embedder makes startup instant and tests hermetic. Cost: nobody compiles for you, so a cold scope looks like keyword search until builders claim work (`work_order` is how that is solved, and how it can fail).
+11. **Local-first with an honest footprint.** One directory, one command, one backup file — not "one file" (SQLite means `-wal` and `-shm`). Zero Docker, zero Neo4j, zero nginx. Cost: no permission mirroring of SharePoint/Azure; we federate by ingesting evidence, we do not mirror ACLs.
+12. **Boring storage, frozen contract.** `bun:sqlite`/`node:sqlite` + FTS5 + WAL today; a Rust or Postgres hub later, behind the same `Storage` interface and the same conformance run. Cost: the embedded path is exact-scan for vectors, so the binary-quantised shortlist is load-bearing above ~100k rows.
+13. **Own no UI.** Builders vibecode apps around Cortex over MCP / SDK / HTTP / CLI plus skills. v1's in-instance app host and chat harness are deleted, not refactored. Cost: we lose the "open one product" demo and must win on the surface agents already live in.
+14. **Nothing ships without a test that can fail.** Sixteen of the twenty acceptance tests assert only absence, refusal or a bound, and each is paired with a `positive_control` — because running the absence half alone and getting green is evidence of nothing.
+
+---
+
+## 4. v1 → v2 in one table
+
+| | v1 (frozen) | v2 |
+|---|---|---|
+| Runtime | FastAPI + Neo4j (≈9 GB amd64 image) + Next.js + nginx | one Bun/Node process, embedded SQLite, zero Docker |
+| Write path | 157 route decorators, extraction LLM in the path | one `WriteGateway`, no server model, <5 ms commit |
+| Truth model | Document → Chunk → Entity, communities; no belief lifecycle | Evidence → Belief (6 standings, two clocks, derivation DAG) |
+| Correction | re-process resets curation; delete drops derived links | barrier-first cascade with counterfactual survival + signed tombstones |
+| Authorship | API key, client-set `source:`/`harness:` tags | Ed25519 per principal, `recorded_by` ≠ `asserted_by`, model + endpoint recorded |
+| Tenancy | collection id filter; graph legs still leak global metadata | scope lattice enforced on every retrieval leg, per-scope acceptance policy |
+| Deletion | best-effort; erasure cannot cross a share | value-keyed ledger + monotonic tombstones + crypto-shredding + offline audit |
+| MCP | hand-rolled streamable HTTP, 13 tools, protocols to 2025-06-18 | `2026-07-28` stateless, 8 tools, `outputSchema`+`structuredContent`, stdio |
+| Apps | in-instance app host (`ENABLE_APPS`), app grants, app tasks | dropped; builders vibecode around the API |
+| Coordination | none | `work_order`, `watch`, `intent`, `handoff` in the signed record |
+| Interchange | knowledge-only ZIP 1.0 | OKF v0.2 Markdown + lossless signed export + `v1-import` |
+
+Details and the honest post-mortem: doc 01 §2. Migration: doc 07.
+
+---
+
+## 5. Vocabulary (use these words, not synonyms)
+
+| Term | Means exactly | Not |
+|---|---|---|
+| **Evidence** | immutable signed record of a source: hash, `recorded_by`, `asserted_by`, `source_uri`, `source_class`, `retrieved_at`, `valid_at`, scope, integrity level, per-record key handle | "document", "chunk", "memory" |
+| **Belief** | a claim derived from evidence, carrying kind, standing, two clocks, `derived_from[]`, quotes, builder model+endpoint | "fact" when standing is `proposed` |
+| **Standing** | one of six stored epistemic states + the policy snapshot that produced it | a confidence float |
+| **Integrity level** | `trusted_human` \| `verified_internal` \| `agent_derived` \| `untrusted_external`, monotonic equal-or-down | "trust score" |
+| **Scope** | isolation boundary with an acceptance policy: `private` \| `team` \| `org` | a tag, a filter, a "collection" |
+| **Principal** | Ed25519 identity: human, agent, curator or service; `owner_principal_id` is what makes Sybil resistance possible | API key |
+| **Tombstone** | value-keyed, scoped, signed, monotonically sequenced refusal + hash denylist consulted on write and ingest | a `deleted_at` column |
+| **Derivation edge** | `derived_from[]` entry with `strict` or `weak` strength, enabling counterfactual survival | generic "lineage" |
+| **Work order** | an atomic claim on compilation work, carrying operation-JSON in and out | a task list, a kanban card |
+| **Watch** | a stored query evaluated locally at recall time, returning a delta and its reasons | a webhook |
+| **Intent** | a TTL lease over a knowledge region | a lock file |
+| **Handoff** | a signed note that cites belief/evidence ids | a DM |
+
+---
+
+## 6. Test-id registry (claim by name, always with a positive control)
+
+| Test id | Specified in | Implemented by | Positive control |
+|---|---|---|---|
+| `scope.cross_tenant_absent` | 02 §3, 03 §6 | core `recall` | same query, two scopes differing only by scope key |
+| `scope.caller_cannot_widen` | 02 §3.1 | gateway + recall | widening via parent scope succeeds legitimately |
+| `scope.background_respects_boundary` | 02 §3.1, §7.2 | cascade + `rebuildFromEvidence` | boundary-crossing summary attempt is rejected, in-scope one accepted |
+| `evidence.claim_resolves_to_source` | 02 §4.6 | deterministic verifier | quote that exists resolves `cited` |
+| `evidence.source_delete_reaches_derived` | 02 §7 | `forget` | pre-delete recall shows the dependent summary |
+| `evidence.rebuild_from_retained` | 02 §7.5 | `rebuildFromEvidence` | rebuild reproduces surviving supports |
+| `gateway.no_bypass_path` | 02 §5 | single exported factory | every documented write succeeds *through* it |
+| `gateway.model_cannot_claim_human_authority` | 02 §4.4 | `approveBelief` | a real curator approval succeeds |
+| `tombstone.laundering_sequence` | 02 §6.5 | ledger | a novel value is still writable |
+| `tombstone.survives_ttl_and_prune` | 02 §6.6 | ledger | pruned evidence still absent |
+| `tombstone.key_normalization_attack` | 02 §6.2 | `normalizeValueKey` | NFC-equal spelling collides deliberately |
+| `tombstone.reextraction_stays_inactive` | 02 §6.5 | ledger on every write | a different claim from the same source lands |
+| `tombstone.no_second_memory_unit` | 02 §4.2 | belief identity rule | genuine corroboration increments, not duplicates |
+| `correction.survives_reindex` | 02 §7.5 | rebuild | A→B→A plus five case shapes, each re-verified |
+| `correction.retraction_without_replacement` | 02 §7.4 | retraction path | the retracted *evidence* remains verifiable (hash only) |
+| `deletion.absent_after_reindex_and_restart` | 02 §6.6 | ledger + rebuild | reopen the DB, positive control with a fresh value |
+| `deletion.absent_from_shared_copies` | 02 §10, 05 §14 | sync bundle precedence | second replica still holds unrelated beliefs |
+| `retrieval.k_is_an_upper_bound` | 03 §7.3 | `recall` | request `k=5` returns ≤5 and the top 5 are stable |
+| `prompt.recall_is_fenced_as_data` | 03 §7.5 | envelope renderer | fenced text is still verbatim and citable |
+| `prompt.model_ignores_embedded_instructions` | 03 §7.5, doc 08 | demo harness | benign embedded text still reaches the model |
+
+---
+
+## 7. Quickstart pointers
+
+```bash
+bun install                                  # no native addons, no model download
+npx @mocaos/cortex init                      # creates ./.cortex, private scope, default embedder
+bun run demo                                 # two agents, two keys, one contested fact, one correction
+bun run test:conformance                     # 13-step deletion + 20 acceptance tests, no API key
+bun run bench                                # latency, footprint, bytes/belief, write-to-readable lag
+```
+
+Harness installs, MCP configs and the vibecoding path: doc 06 and `cortexskills.org`. Migration from v1: doc 07. Public proof and pass gates: doc 08.
+
+---
+
+## 8. What this suite does *not* claim
+
+- Not "GDPR compliant" — Cortex is software. It is *designed to make Art. 17/16/5(1)(e) demonstrable*.
+- Not "erasure guaranteed on every replica" — a hostile or offline device can withhold acknowledgement; we ship signed per-replica receipts and a hub-only compliance mode.
+- Not "embeddings are anonymous" — embeddings are derived personal data and are deleted and rebuilt with the payload.
+- Not "accurate answers" — conflict-preserving memory has been measured to *tie* collapsed baselines on accuracy. We claim zero stale dependents after a correction, and auditable dissent.
+- Not "no model involved" — the *server* runs no generative model; the caller's agents do the thinking, on the caller's endpoint, recorded per belief.
+- Not benchmark leadership — vendor-run numbers in this category have spread 30–45 points on the same dataset name. We publish a pass/fail matrix and the harness to reproduce it.
+
+Unverified items carried forward are listed in doc 01 §9 and gated in doc 08; the most consequential is whether the closest competitor tracks *transitive* dependents or only regenerates observations (gated in doc 08).

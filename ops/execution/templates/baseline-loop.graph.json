@@ -1,0 +1,28 @@
+{
+  "schema": "cortex/graph@1",
+  "id": "baseline-loop",
+  "pattern": "baseline",
+  "outcome": "Replace with the observable outcome of this piece of work.",
+  "finish_condition": "Replace with the condition that ends the run, e.g. all required checks pass.",
+  "escalation_reason": null,
+  "run_dir": ".cortex/runs/<run-id>",
+  "orchestrator": { "context_budget": 400000 },
+  "write_domains": [
+    { "id": "workspace", "writer": "implement", "paths": ["<paths this work may change>"] }
+  ],
+  "nodes": [
+    { "id": "plan", "kind": "llm", "role": "state outcome, constraints, required checks and the next small step", "context": "shared",
+      "outputs": ["plan.md"], "budget": { "retry_cap": 0, "max_steps": 20 } },
+    { "id": "implement", "kind": "llm", "role": "make the change for the current step", "context": "shared", "writes": "workspace",
+      "inputs": ["plan.md", "check findings from the previous round"], "budget": { "retry_cap": 0, "max_steps": 60 } },
+    { "id": "check", "kind": "check", "role": "run the project's required checks", "context": "none",
+      "run": [["<test command>"], ["<lint or type-check command>"]], "requires": ["subprocess"], "budget": { "retry_cap": 1, "deadline_s": 900 } },
+    { "id": "report", "kind": "code", "role": "write the run record and summary", "outputs": ["run-checkpoint.md"] }
+  ],
+  "edges": [
+    { "from": "plan", "to": "implement" },
+    { "from": "implement", "to": "check" },
+    { "from": "check", "to": "implement", "when": "failed", "loop": { "cap": 2, "stop": ["dry_round", "max_iterations"] } },
+    { "from": "check", "to": "report" }
+  ]
+}
