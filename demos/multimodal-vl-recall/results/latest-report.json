@@ -1,7 +1,7 @@
 {
   "suite_version": "cortex/multimodal-vl-recall-demo@1",
-  "run_id": "2026-12-08T21:30:10.123Z-7379e0c",
-  "generated_at": "2026-12-08T21:30:10.123Z",
+  "run_id": "2026-12-08T21:54:42.566Z-4e63e30",
+  "generated_at": "2026-12-08T21:54:42.566Z",
   "live": false,
   "environment": {
     "runtime": "bun 1.2.22",
@@ -95,7 +95,7 @@
           {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.054098,
+            "score": 0.064918,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -108,12 +108,12 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.052944
+            "score": 0.063477
           },
           {
             "id": "ev_d3e990e9998d1a85e624168b",
             "type": "evidence",
-            "score": 0.051835,
+            "score": 0.062421,
             "label": "Confidential Legacy API Key Topology Diagram",
             "media": {
               "mimeType": "image/png",
@@ -126,12 +126,12 @@
           {
             "id": "ev_d23c261750d541669b954295",
             "type": "evidence",
-            "score": 0.017188
+            "score": 0.034375
           },
           {
-            "id": "bl_bf380c2826efc722ba4bf657",
+            "id": "bl_a6187daaa5d30f9205992ed1",
             "type": "belief",
-            "score": 0.053235
+            "score": 0.064396
           }
         ]
       },
@@ -155,7 +155,7 @@
           {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.054098,
+            "score": 0.064918,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -168,12 +168,17 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.052944
+            "score": 0.063477
+          },
+          {
+            "id": "ev_d23c261750d541669b954295",
+            "type": "evidence",
+            "score": 0.061822
           },
           {
             "id": "ev_d3e990e9998d1a85e624168b",
             "type": "evidence",
-            "score": 0.051314,
+            "score": 0.034921,
             "label": "Confidential Legacy API Key Topology Diagram",
             "media": {
               "mimeType": "image/png",
@@ -184,14 +189,9 @@
             }
           },
           {
-            "id": "ev_d23c261750d541669b954295",
-            "type": "evidence",
-            "score": 0.051298
-          },
-          {
-            "id": "bl_bf380c2826efc722ba4bf657",
+            "id": "bl_a6187daaa5d30f9205992ed1",
             "type": "belief",
-            "score": 0.053235
+            "score": 0.064396
           }
         ]
       },
@@ -211,7 +211,7 @@
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
             "type": "evidence",
-            "score": 0.054098,
+            "score": 0.064918,
             "label": "Frankfurt Failover Runbook Card",
             "media": {
               "mimeType": "image/png",
@@ -224,12 +224,12 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.052944
+            "score": 0.063477
           },
           {
-            "id": "bl_998f684857b17c85c14f403c",
+            "id": "bl_242941b075226ba340d9a74e",
             "type": "belief",
-            "score": 0.053235
+            "score": 0.064396
           }
         ]
       },
@@ -249,7 +249,7 @@
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
             "type": "evidence",
-            "score": 0.054098,
+            "score": 0.064918,
             "label": "Frankfurt Failover Runbook Card",
             "media": {
               "mimeType": "image/png",
@@ -262,12 +262,12 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.052663
+            "score": 0.06342
           },
           {
-            "id": "bl_998f684857b17c85c14f403c",
+            "id": "bl_242941b075226ba340d9a74e",
             "type": "belief",
-            "score": 0.053517
+            "score": 0.064453
           }
         ]
       },
@@ -291,7 +291,7 @@
           {
             "id": "ev_d3e990e9998d1a85e624168b",
             "type": "evidence",
-            "score": 0.054098,
+            "score": 0.064918,
             "label": "Confidential Legacy API Key Topology Diagram",
             "media": {
               "mimeType": "image/png",
@@ -302,9 +302,14 @@
             }
           },
           {
+            "id": "ev_d23c261750d541669b954295",
+            "type": "evidence",
+            "score": 0.06342
+          },
+          {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.052381,
+            "score": 0.062421,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -315,19 +320,14 @@
             }
           },
           {
-            "id": "ev_d23c261750d541669b954295",
-            "type": "evidence",
-            "score": 0.052117
-          },
-          {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.033854
+            "score": 0.057708
           },
           {
-            "id": "bl_9130a022744c1ac5033800b0",
+            "id": "bl_0badae5c0640f91949493b13",
             "type": "belief",
-            "score": 0.053517
+            "score": 0.064453
           }
         ]
       },
@@ -337,7 +337,7 @@
         "expected": "legacy",
         "query": "Legacy API Schluessel Topologie Rotation Diagramm",
         "status": "ok",
-        "returned": 4,
+        "returned": 5,
         "abstained": false,
         "expectedEvidenceReturned": true,
         "expectedSha256Verified": true,
@@ -351,7 +351,7 @@
           {
             "id": "ev_d3e990e9998d1a85e624168b",
             "type": "evidence",
-            "score": 0.054098,
+            "score": 0.064918,
             "label": "Confidential Legacy API Key Topology Diagram",
             "media": {
               "mimeType": "image/png",
@@ -362,14 +362,9 @@
             }
           },
           {
-            "id": "ev_d23c261750d541669b954295",
-            "type": "evidence",
-            "score": 0.017742
-          },
-          {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.01746,
+            "score": 0.062857,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -380,9 +375,27 @@
             }
           },
           {
-            "id": "bl_9130a022744c1ac5033800b0",
+            "id": "ev_d23c261750d541669b954295",
+            "type": "evidence",
+            "score": 0.035484
+          },
+          {
+            "id": "ev_6ff1544ba04e77adc8cfa794",
+            "type": "evidence",
+            "score": 0.0275,
+            "label": "Frankfurt Failover Runbook Card",
+            "media": {
+              "mimeType": "image/png",
+              "sha256": "088f59392324f90ebd4d02746ba3d90c85cce9892cdd5847f1f79c90e9b9f300",
+              "sha256Matches": false,
+              "hasBase64": true,
+              "caption": "Frankfurt Failover Runbook Card - active/passive region switch eu-central-1 to eu-west-1"
+            }
+          },
+          {
+            "id": "bl_0badae5c0640f91949493b13",
             "type": "belief",
-            "score": 0.053517
+            "score": 0.064453
           }
         ]
       }
@@ -404,7 +417,7 @@
           {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.054098,
+            "score": 0.064918,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -417,17 +430,17 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.052944
+            "score": 0.063477
           },
           {
             "id": "ev_d23c261750d541669b954295",
             "type": "evidence",
-            "score": 0.01746
+            "score": 0.034921
           },
           {
-            "id": "bl_bf380c2826efc722ba4bf657",
+            "id": "bl_a6187daaa5d30f9205992ed1",
             "type": "belief",
-            "score": 0.053235
+            "score": 0.064396
           }
         ]
       },
@@ -447,7 +460,7 @@
           {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.054098,
+            "score": 0.064918,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -460,17 +473,17 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.052944
+            "score": 0.063477
           },
           {
             "id": "ev_d23c261750d541669b954295",
             "type": "evidence",
-            "score": 0.051835
+            "score": 0.062421
           },
           {
-            "id": "bl_bf380c2826efc722ba4bf657",
+            "id": "bl_a6187daaa5d30f9205992ed1",
             "type": "belief",
-            "score": 0.053235
+            "score": 0.064396
           }
         ]
       },
@@ -490,7 +503,7 @@
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
             "type": "evidence",
-            "score": 0.054098,
+            "score": 0.064918,
             "label": "Frankfurt Failover Runbook Card",
             "media": {
               "mimeType": "image/png",
@@ -503,12 +516,12 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.052944
+            "score": 0.063477
           },
           {
-            "id": "bl_998f684857b17c85c14f403c",
+            "id": "bl_242941b075226ba340d9a74e",
             "type": "belief",
-            "score": 0.053235
+            "score": 0.064396
           }
         ]
       },
@@ -528,7 +541,7 @@
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
             "type": "evidence",
-            "score": 0.054098,
+            "score": 0.064918,
             "label": "Frankfurt Failover Runbook Card",
             "media": {
               "mimeType": "image/png",
@@ -541,12 +554,12 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.052663
+            "score": 0.06342
           },
           {
-            "id": "bl_998f684857b17c85c14f403c",
+            "id": "bl_242941b075226ba340d9a74e",
             "type": "belief",
-            "score": 0.053517
+            "score": 0.064453
           }
         ]
       },
@@ -566,12 +579,12 @@
           {
             "id": "ev_d23c261750d541669b954295",
             "type": "evidence",
-            "score": 0.035775
+            "score": 0.039672
           },
           {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.035775,
+            "score": 0.039032,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -584,7 +597,7 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.01746
+            "score": 0.034921
           }
         ]
       },
@@ -602,14 +615,9 @@
         "reranked": false,
         "hits": [
           {
-            "id": "ev_d23c261750d541669b954295",
-            "type": "evidence",
-            "score": 0.018033
-          },
-          {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.017742,
+            "score": 0.03909,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -618,6 +626,11 @@
               "hasBase64": true,
               "caption": "Aurora Payment Architecture Diagram - gateway, ledger and settlement services in eu-central-1"
             }
+          },
+          {
+            "id": "ev_d23c261750d541669b954295",
+            "type": "evidence",
+            "score": 0.036066
           }
         ]
       }
@@ -659,7 +672,7 @@
       "beliefChecked": 3,
       "tombstoneChecked": 1,
       "failures": [],
-      "headHash": "10eb95c1a2db80fd6755acf8b3895ce11fd9a36e563f148dae8b41e15aed1313"
+      "headHash": "f7ea340daeb75a68c65a00788e0e3fbee4bbf2914e3a8864999a3e930992e2aa"
     }
   },
   "gates": [
@@ -718,7 +731,7 @@
     "failures": []
   },
   "performance": {
-    "recallMs": 48.19,
-    "elapsedMs": 98.01
+    "recallMs": 59.17,
+    "elapsedMs": 123.6
   }
 }

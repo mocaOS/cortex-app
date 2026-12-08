@@ -6,6 +6,7 @@
  */
 
 import type { EvidenceMedia } from "./types.ts";
+import { isRetrievalStopword } from "./stopwords.ts";
 
 export interface Embedder {
   id: string;
@@ -23,8 +24,16 @@ export interface Embedder {
   embedMultimodal?(input: { text?: string; media?: EvidenceMedia }): Promise<Float32Array>;
 }
 
-const WORD_WEIGHT = 1;
-const GRAM_WEIGHT = 0.45;
+/**
+ * Feature weights for the deterministic embedder. Distinctive content words
+ * dominate, adjacent content-word pairs carry phrase signal, and short char
+ * grams stay deliberately light: in a hashed 256-dim space, shared ngrams
+ * (`ing`, `ion`) are what made unrelated passages look similar, which is
+ * exactly what broke honest abstention.
+ */
+const WORD_WEIGHT = 1.2;
+const BIGRAM_WEIGHT = 0.8;
+const GRAM_WEIGHT = 0.35;
 const MIN_GRAM = 3;
 const MAX_GRAM = 5;
 
@@ -52,9 +61,13 @@ function l2Normalize(vec: Float32Array): Float32Array {
 }
 
 /**
- * Deterministic char 3-5 gram + word token feature hashing.
+ * Deterministic content-word + bigram + char 3-5 gram feature hashing.
  * Works offline for English and German (umlauts folded by NFKC/casefold),
- * runs in well under 0.2ms for typical passages, dim=256 => 32-byte binary code.
+ * runs in well under 0.3ms for typical passages, dim=256 => 32-byte binary code.
+ *
+ * Function words are filtered before hashing (with a stopword-only fallback) so
+ * that two unrelated passages do not look alike merely because both say "the of
+ * and is". Content-word bigrams give phrase-level precision without a model.
  */
 export class DeterministicMultilingualEmbedder implements Embedder {
   readonly id = "cortex-ngram-hash-v2@256";
@@ -72,7 +85,16 @@ export class DeterministicMultilingualEmbedder implements Embedder {
     const normalized = String(text ?? "")
       .normalize("NFKC")
       .toLowerCase();
-    const words = normalized.match(/[\p{L}\p{N}]+/gu) ?? [];
+    const rawWords = normalized.match(/[\p{L}\p{N}]+/gu) ?? [];
+    // Content words keep their original positions so bigrams never bridge a
+    // dropped function word ("budget of finance" !== "budget finance").
+    const contentIndexes: number[] = [];
+    for (let i = 0; i < rawWords.length; i += 1) {
+      const word = rawWords[i]!;
+      if (!isRetrievalStopword(word)) contentIndexes.push(i);
+    }
+    const filtered = contentIndexes.length > 0;
+    const featureWords = filtered ? contentIndexes.map((index) => rawWords[index]!) : rawWords;
 
     const add = (feature: string, weight: number, salt: string): void => {
       const h1 = fnv1a(`${salt}:${feature}`);
@@ -82,7 +104,7 @@ export class DeterministicMultilingualEmbedder implements Embedder {
       vec[index] = (vec[index] ?? 0) + signum * weight;
     };
 
-    for (const word of words) {
+    for (const word of featureWords) {
       add(`w:${word}`, WORD_WEIGHT, "word");
       const padded = `_${word}_`;
       const max = Math.min(MAX_GRAM, padded.length);
@@ -93,10 +115,17 @@ export class DeterministicMultilingualEmbedder implements Embedder {
       }
     }
 
+    if (filtered) {
+      for (let i = 1; i < contentIndexes.length; i += 1) {
+        if (contentIndexes[i]! !== contentIndexes[i - 1]! + 1) continue;
+        add(`b:${rawWords[contentIndexes[i - 1]!]}_${rawWords[contentIndexes[i]!]}`, BIGRAM_WEIGHT, "bigram");
+      }
+    }
+
     // Light global shape signal for very short inputs.
-    if (words.length > 0) {
-      add(`len:${Math.min(words.length, 64)}`, 0.15, "shape");
-      add(`first:${words[0]}`, 0.2, "shape");
+    if (featureWords.length > 0) {
+      add(`len:${Math.min(featureWords.length, 64)}`, 0.1, "shape");
+      add(`first:${featureWords[0]}`, 0.15, "shape");
     }
 
     return l2Normalize(vec);

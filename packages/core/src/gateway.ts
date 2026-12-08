@@ -71,6 +71,22 @@ export interface VectorInput {
   float: Uint8Array;
 }
 
+/**
+ * FTS5 tables for the two lexical legs. `porter unicode61` is 100% built into
+ * SQLite's FTS5 extension (both `bun:sqlite` and `node:sqlite`): it stems the
+ * index *and* the query, so `inhibits` matches `inhibition` without wildcards.
+ * `id` / `scope_id` stay UNINDEXED so BM25 IDF and length normalisation see
+ * document text only.
+ */
+function ftsTableDDL(name: string, ifNotExists = false): string {
+  return `CREATE VIRTUAL TABLE ${ifNotExists ? "IF NOT EXISTS " : ""}${name} USING fts5(
+  id UNINDEXED,
+  scope_id UNINDEXED,
+  content,
+  tokenize = 'porter unicode61 remove_diacritics 2'
+);`;
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS scopes (
   id TEXT PRIMARY KEY,
@@ -132,12 +148,7 @@ CREATE TABLE IF NOT EXISTS encryption_keys (
 );
 CREATE INDEX IF NOT EXISTS idx_encryption_evidence ON encryption_keys(evidence_id);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(
-  id UNINDEXED,
-  scope_id UNINDEXED,
-  content,
-  tokenize = 'unicode61 remove_diacritics 2'
-);
+${ftsTableDDL("evidence_fts", true)}
 
 CREATE TABLE IF NOT EXISTS vectors (
   owner_id TEXT PRIMARY KEY,
@@ -181,12 +192,7 @@ CREATE INDEX IF NOT EXISTS idx_beliefs_scope_claim ON beliefs(scope_id, claim_ke
 CREATE INDEX IF NOT EXISTS idx_beliefs_scope_status ON beliefs(scope_id, standing);
 CREATE INDEX IF NOT EXISTS idx_beliefs_scope_seq ON beliefs(scope_id, seq);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS belief_fts USING fts5(
-  id UNINDEXED,
-  scope_id UNINDEXED,
-  content,
-  tokenize = 'unicode61 remove_diacritics 2'
-);
+${ftsTableDDL("belief_fts", true)}
 
 CREATE TABLE IF NOT EXISTS derivations (
   child_id TEXT NOT NULL,
@@ -356,7 +362,34 @@ export class WriteGateway {
     this.db.exec(SCHEMA);
     // Additive, migration-safe columns for databases created before v2.
     this.ensureColumn("evidence", "media_json", "TEXT");
+    this.ensureFtsTokenizer();
     this.schemaReady = true;
+  }
+
+  /**
+   * Rebuild FTS5 tables that predate the `porter` tokenizer. Stemming must be
+   * part of the index, and SQLite has no `ALTER` for a tokenizer. Rows are
+   * copied straight from the legacy table — never re-derived from the source
+   * tables — so crypto-shredded evidence keeps the lexical index it was
+   * recorded with while its plaintext column stays NULL.
+   */
+  private ensureFtsTokenizer(): void {
+    for (const name of ["evidence_fts", "belief_fts"] as const) {
+      const row = this.get<{ sql: string | null }>(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        [name],
+      );
+      if (!row?.sql || row.sql.includes("porter")) continue;
+      const staging = `${name}_porter_staging`;
+      this.db.exec(`DROP TABLE IF EXISTS ${staging}`);
+      this.db.exec(ftsTableDDL(staging));
+      this.run(
+        `INSERT INTO ${staging} (id, scope_id, content)
+         SELECT id, scope_id, content FROM ${name}`,
+      );
+      this.db.exec(`DROP TABLE ${name}`);
+      this.db.exec(`ALTER TABLE ${staging} RENAME TO ${name}`);
+    }
   }
 
   /** Adds a nullable column when an older database file lacks it. */

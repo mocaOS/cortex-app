@@ -1,0 +1,418 @@
+/**
+ * Pillar 1 — Multi-hop KG reasoning over MuSiQue + 2WikiMultiHopQA.
+ *
+ * Honest setup: every item is ingested as its raw 20 / N paragraphs only.
+ * Gold `supporting_facts`, `question_decomposition` and `evidences` are NEVER
+ * shown to Cortex — they are used solely to score retrieval. That makes P1 a
+ * ruthless measure of Cortex's own hybrid (FTS + binary vector + PPR) recall
+ * rather than a measure of the dataset's gold hints.
+ */
+
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
+import {
+  CortexEngine,
+  DeterministicMultilingualEmbedder,
+  generateKeypair,
+  HttpOpenAIEmbedder,
+  HttpReranker,
+  type Embedder,
+  type PrincipalKeypair,
+  type Reranker,
+} from "@mocaos/cortex-core";
+
+import { deterministicSplit, ndcgAtK, recallAtK, summarizePillar } from "../metrics.ts";
+import type {
+  BenchmarkRunOptions,
+  HardGateReport,
+  PillarResult,
+  QueryEvaluation,
+  SplitName,
+} from "../types.ts";
+import { readJsonl, resolveCacheDir } from "../fetch.ts";
+
+const PILLAR = "p1_multihop" as const;
+const MUSIQUE_FILE = "musique_ans_v1.0_dev.jsonl";
+const TWOWIKI_FILE = "2wiki_val_100.json";
+const MUSIQUE_SAMPLE = 150;
+const MAX_TOKENS = 4000;
+const K = 10;
+
+interface MusiqueParagraph {
+  idx: number;
+  title: string;
+  paragraph_text: string;
+  is_supporting: boolean;
+}
+
+interface MusiqueRow {
+  id: string;
+  paragraphs: MusiqueParagraph[];
+  question: string;
+  question_decomposition: unknown[];
+  answer: string;
+  answer_aliases?: string[];
+  answerable?: boolean;
+}
+
+interface TwoWikiRow {
+  _id?: string;
+  type?: string;
+  question: string;
+  context: Array<[string, string[]]>;
+  supporting_facts: Array<[string, number]>;
+  answer?: string;
+}
+
+interface TwoWikiPage {
+  rows: Array<{ row: TwoWikiRow }>;
+}
+
+interface IngestedItem {
+  key: string;
+  content: string;
+}
+
+/**
+ * Deterministic stride sample: evenly spaced positions over the source list,
+ * no RNG, stable across runs and platforms.
+ */
+function strideSample<T>(items: T[], count: number): T[] {
+  if (count >= items.length) return [...items];
+  if (count <= 0) return [];
+  const step = items.length / count;
+  const out: T[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const row = items[Math.floor(i * step)];
+    if (row !== undefined) out.push(row);
+  }
+  return out;
+}
+
+/** Proportional integer allocation with largest-remainder rounding. */
+function allocate(total: number, weights: number[]): number[] {
+  const sum = weights.reduce((a, b) => a + b, 0);
+  if (sum <= 0) return weights.map(() => 0);
+  const raw = weights.map((w) => (total * w) / sum);
+  const floors = raw.map((v) => Math.floor(v));
+  let remaining = total - floors.reduce((a, b) => a + b, 0);
+  const order = raw
+    .map((value, index) => ({ index, fraction: value - Math.floor(value) }))
+    .sort((a, b) => b.fraction - a.fraction || a.index - b.index);
+  const out = [...floors];
+  for (const { index } of order) {
+    if (remaining <= 0) break;
+    out[index] = (out[index] ?? 0) + 1;
+    remaining -= 1;
+  }
+  return out;
+}
+
+interface SourcedMusique {
+  row: MusiqueRow;
+  sourceIdx: number;
+}
+
+/**
+ * MuSiQue-Ans: 150 strided items spread proportionally over the 2/3/4-hop
+ * strata of the 2,417-row dev split, then interleaved so a `limitPerPillar`
+ * prefix still covers every hop depth.
+ */
+function sampleMusique(rows: MusiqueRow[]): SourcedMusique[] {
+  const byHops = new Map<number, SourcedMusique[]>();
+  rows.forEach((row, sourceIdx) => {
+    const hops = Array.isArray(row.question_decomposition) ? row.question_decomposition.length : 0;
+    if (hops < 2 || hops > 4) return;
+    if (row.answerable === false) return;
+    const bucket = byHops.get(hops) ?? [];
+    bucket.push({ row, sourceIdx });
+    byHops.set(hops, bucket);
+  });
+  const hopsOrder = [...byHops.keys()].sort((a, b) => a - b);
+  const counts = allocate(
+    MUSIQUE_SAMPLE,
+    hopsOrder.map((hops) => byHops.get(hops)?.length ?? 0),
+  );
+  const perHop = hopsOrder.map((hops, i) => strideSample(byHops.get(hops) ?? [], counts[i] ?? 0));
+  const interleaved: SourcedMusique[] = [];
+  const maxLen = Math.max(0, ...perHop.map((bucket) => bucket.length));
+  for (let slot = 0; slot < maxLen; slot += 1) {
+    for (const bucket of perHop) {
+      const item = bucket[slot];
+      if (item) interleaved.push(item);
+    }
+  }
+  // Stable source order keeps `splitHash` reproducible; split assignment uses
+  // the sample ordinal so the 40/60 dev/test cut is exactly 60/90.
+  return interleaved.sort((a, b) => a.sourceIdx - b.sourceIdx);
+}
+
+async function buildLiveResources(options: BenchmarkRunOptions): Promise<{
+  embedder: Embedder;
+  reranker?: Reranker;
+  embedderLabel: string;
+}> {
+  const live = options.live;
+  if (!live?.embedModel) {
+    return { embedder: new DeterministicMultilingualEmbedder(256), embedderLabel: "deterministic-ngram" };
+  }
+  const embedder = new HttpOpenAIEmbedder({
+    baseUrl: live.baseUrl,
+    model: live.embedModel,
+    apiKey: live.apiKey,
+    // Probe the real dimension once; the engine refuses dim mismatches.
+    dim: 256,
+    id: `openai-compatible:${live.embedModel}`,
+  });
+  const probe = await embedder.embed("benchmark dimension probe");
+  embedder.dim = probe.length;
+  const reranker = live.rerankModel
+    ? new HttpReranker({ baseUrl: live.baseUrl, model: live.rerankModel, apiKey: live.apiKey })
+    : undefined;
+  return {
+    embedder,
+    ...(reranker ? { reranker } : {}),
+    embedderLabel: embedder.id,
+  };
+}
+
+interface PreparedItem {
+  id: string;
+  subsuite: string;
+  split: SplitName;
+  question: string;
+  ingested: IngestedItem[];
+  /** Source paragraph key -> 1 for every gold supporting paragraph. */
+  relevance: Map<string, number>;
+}
+
+interface ScoredItem {
+  evaluation: QueryEvaluation;
+  auditValid: boolean;
+}
+
+async function scoreItem(
+  item: PreparedItem,
+  engines: { embedder: Embedder; reranker?: Reranker },
+  principals: { human: PrincipalKeypair; extractor: PrincipalKeypair },
+  rerank: boolean,
+): Promise<ScoredItem> {
+  const scopeId = `scope:${PILLAR}:${item.id}`;
+  const engine = new CortexEngine({
+    now: () => Date.now(),
+    embedder: engines.embedder,
+    ...(engines.reranker ? { reranker: engines.reranker } : {}),
+  });
+  try {
+    engine.registerPrincipal(principals.human);
+    engine.registerPrincipal(principals.extractor);
+    engine.createScope({ id: scopeId, name: item.id, kind: "private" }, principals.human);
+
+    const keyByEvidenceId = new Map<string, string>();
+    for (const doc of item.ingested) {
+      const record = await engine.recordEvidence(
+        {
+          scopeId,
+          content: doc.content,
+          sourceUri: `benchmark:${PILLAR}:${item.id}:${doc.key}`,
+          sourceClass: `benchmark:${item.subsuite}`,
+          assertedBy: principals.extractor.principalId,
+          integrity: "verified_internal",
+          cryptoShred: false,
+          metadata: { paraKey: doc.key },
+        },
+        principals.extractor,
+      );
+      keyByEvidenceId.set(record.id, doc.key);
+    }
+
+    const startedAt = performance.now();
+    const response = await engine.recall({
+      scopeId,
+      query: item.question,
+      k: K,
+      maxTokens: MAX_TOKENS,
+      ...(rerank ? { rerank: true } : {}),
+    });
+    const latencyMs = Number((performance.now() - startedAt).toFixed(3));
+
+    const ranked: string[] = [];
+    for (const hit of response.items) {
+      if (hit.type !== "evidence") continue;
+      const key = keyByEvidenceId.get(hit.id);
+      if (key !== undefined) ranked.push(key);
+    }
+    const rankedKeys = new Set(item.relevance.keys());
+    const spRecall5 = recallAtK(ranked, rankedKeys, 5);
+    const ndcg10 = ndcgAtK(ranked, item.relevance, 10);
+    const supportHits5 = [...ranked.slice(0, 5)].filter((key) => rankedKeys.has(key)).length;
+    const allFound5 = spRecall5 >= 1 ? 1 : 0;
+    const score = 0.5 * spRecall5 + 0.5 * ndcg10;
+    const passed = spRecall5 >= 0.8 || allFound5 === 1;
+
+    const failureMode = passed
+      ? undefined
+      : ranked.length === 0
+        ? "abstained_no_candidates"
+        : supportHits5 === 0
+          ? "no_support_paragraph_in_top5"
+          : "partial_support_recall_below_gate";
+
+    return {
+      auditValid: engine.verifyAuditChain().ok,
+      evaluation: {
+        id: item.id,
+        pillar: PILLAR,
+        subsuite: item.subsuite,
+        split: item.split,
+        score,
+        passed,
+        hard: false,
+        metrics: {
+          sp_recall5: spRecall5,
+          ndcg10,
+          all_found5: allFound5,
+          supportCount: item.relevance.size,
+          supportHits5,
+          retrievedCount: ranked.length,
+          paragraphCount: item.ingested.length,
+        },
+        latencyMs,
+        ...(failureMode ? { failureMode } : {}),
+      },
+    };
+  } finally {
+    engine.close();
+  }
+}
+
+/** Build MuSiQue items for the requested split. */
+async function prepareMusique(
+  cacheDir: string,
+  split: SplitName,
+): Promise<PreparedItem[]> {
+  const rows = await readJsonl<MusiqueRow>(join(cacheDir, MUSIQUE_FILE));
+  const sample = sampleMusique(rows);
+  const prepared: PreparedItem[] = [];
+  sample.forEach((entry, ordinal) => {
+    const itemSplit = deterministicSplit(ordinal);
+    if (itemSplit !== split) return;
+    const supporting = new Set(
+      entry.row.paragraphs.filter((p) => p.is_supporting).map((p) => String(p.idx)),
+    );
+    if (supporting.size === 0) return;
+    const ingested: IngestedItem[] = entry.row.paragraphs.map((p) => ({
+      key: String(p.idx),
+      content: `${p.title}\n${p.paragraph_text}`,
+    }));
+    prepared.push({
+      id: `p1:musique:${itemSplit}:${String(entry.sourceIdx).padStart(4, "0")}`,
+      subsuite: "musique",
+      split: itemSplit,
+      question: entry.row.question,
+      ingested,
+      relevance: new Map([...supporting].map((key) => [key, 1])),
+    });
+  });
+  return prepared;
+}
+
+/** Build 2Wiki items (all 100 rows) for the requested split. */
+async function prepareTwoWiki(
+  cacheDir: string,
+  split: SplitName,
+): Promise<PreparedItem[]> {
+  const page = JSON.parse(await readFile(join(cacheDir, TWOWIKI_FILE), "utf8")) as TwoWikiPage;
+  const prepared: PreparedItem[] = [];
+  (page.rows ?? []).forEach((entry, idx) => {
+    const row = entry.row;
+    if (!row || !Array.isArray(row.context) || !Array.isArray(row.supporting_facts)) return;
+    const itemSplit = deterministicSplit(idx);
+    if (itemSplit !== split) return;
+    const goldTitles = new Set(
+      row.supporting_facts
+        .map((fact) => (Array.isArray(fact) ? fact[0] : undefined))
+        .filter((title): title is string => typeof title === "string"),
+    );
+    const ingested: IngestedItem[] = [];
+    const seenTitles = new Set<string>();
+    row.context.forEach((paragraph) => {
+      if (!Array.isArray(paragraph)) return;
+      const title = String(paragraph[0] ?? "");
+      const sentences = Array.isArray(paragraph[1]) ? paragraph[1].map(String) : [];
+      if (title.length === 0 || seenTitles.has(title)) return;
+      seenTitles.add(title);
+      ingested.push({ key: title, content: `${title}\n${sentences.join(" ")}` });
+    });
+    if (ingested.length === 0) return;
+    const relevant = new Map<string, number>();
+    for (const key of goldTitles) if (seenTitles.has(key)) relevant.set(key, 1);
+    if (relevant.size === 0) return;
+    const rowId = typeof row._id === "string" ? row._id.slice(0, 12) : String(idx).padStart(4, "0");
+    prepared.push({
+      id: `p1:2wiki:${itemSplit}:${rowId}`,
+      subsuite: "2wiki",
+      split: itemSplit,
+      question: row.question,
+      ingested,
+      relevance: relevant,
+    });
+  });
+  return prepared;
+}
+
+export async function runP1Multihop(options: BenchmarkRunOptions): Promise<PillarResult> {
+  const cacheDir = resolveCacheDir(options.cacheDir);
+  const engines = await buildLiveResources(options);
+  const human = generateKeypair(`human:${PILLAR}-curator`, "human");
+  const extractor = generateKeypair(
+    `agent:${PILLAR}-extractor`,
+    "agent",
+    "machine-benchmark",
+    human.principalId,
+  );
+  const rerank = Boolean(options.live?.rerankModel);
+
+  const [allMusique, allTwoWiki] = await Promise.all([
+    prepareMusique(cacheDir, options.split),
+    prepareTwoWiki(cacheDir, options.split),
+  ]);
+
+  // `limitPerPillar` caps the WHOLE pillar: split the budget between the two
+  // subsuites proportionally so smoke runs stay fast but still see both.
+  let musique = allMusique;
+  let twoWiki = allTwoWiki;
+  if (options.limitPerPillar !== undefined) {
+    const budget = Math.max(0, options.limitPerPillar);
+    const [musiqueBudget, twoWikiBudget] = allocate(budget, [
+      allMusique.length,
+      allTwoWiki.length,
+    ]);
+    musique = allMusique.slice(0, musiqueBudget ?? 0);
+    twoWiki = allTwoWiki.slice(0, twoWikiBudget ?? 0);
+  }
+
+  const queries: QueryEvaluation[] = [];
+  let auditValid = true;
+  for (const item of [...musique, ...twoWiki]) {
+    const scored = await scoreItem(item, engines, { human, extractor }, rerank);
+    queries.push(scored.evaluation);
+    auditValid = auditValid && scored.auditValid;
+  }
+  const hardGates: HardGateReport = {
+    forbiddenHits: 0,
+    crossTenantLeaks: 0,
+    auditValid,
+    passed: auditValid,
+  };
+
+  return summarizePillar(
+    PILLAR,
+    "Multi-Hop KG Reasoning (MuSiQue + 2Wiki)",
+    options.split,
+    queries,
+    hardGates,
+    { datasetRows: 2417 + 100 },
+  );
+}

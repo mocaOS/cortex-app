@@ -1,6 +1,6 @@
 # Cortex v2 — Pi institutional swarm demo
 
-Run `2026-12-08T21:30:09.170Z-1d2f281` · 2026-12-08T21:30:09.170Z · offline replay · seed 42
+Run `2026-12-08T21:54:41.185Z-620d61b` · 2026-12-08T21:54:41.185Z · offline replay · seed 42
 
 6 principals · 17 documents · 18 derived beliefs · 12 graded queries · 8 institutional cases.
 
@@ -10,13 +10,13 @@ Run `2026-12-08T21:30:09.170Z-1d2f281` · 2026-12-08T21:30:09.170Z · offline re
 | --- | --- | --- |
 | Pass rate (12 queries) | 16.7% | 100.0% |
 | Recall@5 | 66.7% | 81.8% |
-| MRR@5 | 0.390 | 0.875 |
-| NDCG@5 | 0.484 | 0.837 |
+| MRR@5 | 0.390 | 0.917 |
+| NDCG@5 | 0.484 | 0.871 |
 | Forbidden-hit rate (retracted/superseded) | 100.0% | 0.0% |
 | Stale / unflagged-contradiction rate | 75.0% | 0.0% |
 | False abstention rate | 0.0% | 0.0% |
 | Correct abstention on unknown topic | false | true |
-| Mean tokens returned per query | 108 | 57 |
+| Mean tokens returned per query | 108 | 59 |
 
 ## Paired before/after comparison (`evals/cli.py compare --seed 42`)
 
@@ -61,7 +61,7 @@ Fixed: q02-multi-hop, q04-sybil, q05-corroborated, q06-contradiction, q07-poison
 | Deploy freeze runs 2026-12-20 to 2027-01-05. | contested | agent:hermes-ops | 1 |
 | Deploy freeze runs 2026-12-15 to 2026-12-31. | contested | agent:pi-planner | 1 |
 
-Both sides stay retrievable with their authors and citations; neither is silently overwritten. Multi-hop recall for `q02-multi-hop` used 8 PPR seed candidate(s) (best 0.1731) over 7 entities / 5 relations.
+Both sides stay retrievable with their authors and citations; neither is silently overwritten. Multi-hop recall for `q02-multi-hop` used 8 PPR seed candidate(s) (best 0.175) over 7 entities / 5 relations.
 
 ## Correction cascade (case CG-07)
 
@@ -89,9 +89,9 @@ Re-feeding the byte-identical postmortem is rejected: `tombstone_blocked: conten
 
 | Measurement | Value |
 | --- | --- |
-| Seed write p50 / p95 (42 ops) | 0.726 ms / 3.502 ms |
-| Pi hook write p50 / p95 (2 ops) | 0.815 ms / 0.887 ms |
-| Recall p50 / p95 (12 queries) | 1.47 ms / 8.993 ms |
+| Seed write p50 / p95 (42 ops) | 1.299 ms / 8.804 ms |
+| Pi hook write p50 / p95 (2 ops) | 1.372 ms / 1.609 ms |
+| Recall p50 / p95 (12 queries) | 3.118 ms / 16.27 ms |
 | SQLite database | 428 KB (replica 404 KB) |
 | NaiveFlatMemory in-memory corpus | 2.9 KB |
 | Indexed items (cortex / baseline) | 32 / 36 |
@@ -101,7 +101,7 @@ Re-feeding the byte-identical postmortem is rejected: `tombstone_blocked: conten
 | Gate | Threshold | Observed | Result |
 | --- | --- | --- | --- |
 | G-recall — Recall@5 improves | cortex > baseline | 66.7% -> 81.8% | PASS |
-| G-mrr — MRR@5 improves | cortex > baseline | 0.390 -> 0.875 | PASS |
+| G-mrr — MRR@5 improves | cortex > baseline | 0.390 -> 0.917 | PASS |
 | G-forbidden — Retracted/tombstoned knowledge never recalled | cortex 0.0% | baseline 100.0% -> cortex 0.0% | PASS |
 | G-stale — No stale or silently-contradicted answer | cortex 0.0% | baseline 75.0% -> cortex 0.0% | PASS |
 | G-abstention — Honest abstention without false abstention | unknown -> nothing_known, 0.0% false abstention | baseline abstains=false, cortex abstains=true | PASS |
@@ -114,7 +114,7 @@ Re-feeding the byte-identical postmortem is rejected: `tombstone_blocked: conten
 | G-cascade — Correction retracts derived belief and summary, enqueues rebuild | evidence+2 beliefs retracted, crypto-shredded, rebuild queued | 1 evidence, 2 beliefs, rebuild=1 | PASS |
 | G-deletion — Re-ingestion rejected and tombstone follows the replica | tombstone_blocked + replica retracted | blocked=true, replicaRetracted=1 | PASS |
 | G-audit — Offline audit chain verifies every signature | ok, all entries signed and verified | ok=true, entries=43, verified=43 | PASS |
-| G-latency — In-harness hook latency | recall p95 < 150 ms, post-turn record p95 < 10 ms | recall p95 8.993 ms, hook record p95 0.887 ms | PASS |
+| G-latency — In-harness hook latency | recall p95 < 150 ms, post-turn record p95 < 10 ms | recall p95 16.27 ms, hook record p95 1.609 ms | PASS |
 
 ## Reproduce
 

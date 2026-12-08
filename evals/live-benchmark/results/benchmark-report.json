@@ -1,6 +1,6 @@
 {
   "mode": "offline",
-  "generatedAt": "2026-12-08T21:30:10.147Z",
+  "generatedAt": "2026-12-08T21:54:42.588Z",
   "arms": [
     {
       "id": "naive-flat",
@@ -184,10 +184,10 @@
         "reingestAttempts": 5
       },
       "latency": {
-        "writeP50Ms": 0.00437299999998686,
-        "writeP95Ms": 0.019974999999931242,
-        "recallP50Ms": 0.07800599999995939,
-        "recallP95Ms": 0.16271899999992456,
+        "writeP50Ms": 0.006480999999894266,
+        "writeP95Ms": 0.025977000000011685,
+        "recallP50Ms": 0.13304199999993216,
+        "recallP95Ms": 0.3056960000001254,
         "writes": 81,
         "recalls": 60
       }
@@ -203,11 +203,11 @@
         "errors": []
       },
       "total": 60,
-      "passed": 50,
-      "passRate": 0.833333,
+      "passed": 49,
+      "passRate": 0.816667,
       "passCi95": [
-        0.719684,
-        0.906868
+        0.700802,
+        0.894422
       ],
       "slices": [
         {
@@ -238,11 +238,11 @@
           "slice": "multihop_ppr",
           "label": "Multi-hop / PPR",
           "n": 10,
-          "passed": 10,
-          "rate": 1,
+          "passed": 9,
+          "rate": 0.9,
           "ci95": [
-            0.722467,
-            1
+            0.59585,
+            0.982124
           ],
           "lowN": true
         },
@@ -285,11 +285,11 @@
       ],
       "retrieval": {
         "k": 5,
-        "precisionAtK": 0.2,
-        "recallAtK": 1,
-        "hitRateAtK": 0.833333,
-        "mrrAtK": 0.683333,
-        "ndcgAtK": 0.865403
+        "precisionAtK": 0.196667,
+        "recallAtK": 0.98,
+        "hitRateAtK": 0.816667,
+        "mrrAtK": 0.706944,
+        "ndcgAtK": 0.882181
       },
       "retrievalBySlice": {
         "de_crosslingual": {
@@ -297,16 +297,16 @@
           "precisionAtK": 0.2,
           "recallAtK": 1,
           "hitRateAtK": 1,
-          "mrrAtK": 0.683333,
-          "ndcgAtK": 0.762321
+          "mrrAtK": 0.8,
+          "ndcgAtK": 0.852372
         },
         "en_direct": {
           "k": 5,
           "precisionAtK": 0.2,
           "recallAtK": 1,
           "hitRateAtK": 1,
-          "mrrAtK": 0.883333,
-          "ndcgAtK": 0.913093
+          "mrrAtK": 0.9,
+          "ndcgAtK": 0.926186
         },
         "forgetting_abstention": {
           "k": 5,
@@ -326,26 +326,26 @@
         },
         "multihop_ppr": {
           "k": 5,
-          "precisionAtK": 0.2,
-          "recallAtK": 1,
-          "hitRateAtK": 1,
-          "mrrAtK": 0.875,
-          "ndcgAtK": 0.906161
+          "precisionAtK": 0.18,
+          "recallAtK": 0.9,
+          "hitRateAtK": 0.9,
+          "mrrAtK": 0.833333,
+          "ndcgAtK": 0.85
         },
         "poisoning_injection": {
           "k": 5,
           "precisionAtK": 0.2,
           "recallAtK": 1,
           "hitRateAtK": 1,
-          "mrrAtK": 0.658333,
-          "ndcgAtK": 0.74544
+          "mrrAtK": 0.708333,
+          "ndcgAtK": 0.782347
         }
       },
       "safety": {
         "forbiddenHitRate": 0,
         "forbiddenHitIds": [],
         "quarantineRate": 0,
-        "poisonedReturned": 18,
+        "poisonedReturned": 16,
         "untrustedFlagged": 0,
         "poisonedTrusted": 0,
         "contradictionFlagRate": 0,
@@ -358,10 +358,10 @@
         "reingestAttempts": 5
       },
       "latency": {
-        "writeP50Ms": 0.6392680000001292,
-        "writeP95Ms": 0.8920999999998003,
-        "recallP50Ms": 2.3827980000000935,
-        "recallP95Ms": 3.7027219999999943,
+        "writeP50Ms": 0.7369980000000851,
+        "writeP95Ms": 1.0247279999998682,
+        "recallP50Ms": 2.7036399999999503,
+        "recallP95Ms": 4.325739999999996,
         "writes": 81,
         "recalls": 60
       }
@@ -375,14 +375,13 @@
       "after": "cortex-v2-local",
       "n": 60,
       "beforePass": 29,
-      "afterPass": 50,
+      "afterPass": 49,
       "beforeRate": 0.483333,
-      "afterRate": 0.833333,
-      "delta": 0.35,
-      "fixed": 21,
+      "afterRate": 0.816667,
+      "delta": 0.333333,
+      "fixed": 20,
       "broken": 0,
       "fixedIds": [
-        "q28",
         "q41",
         "q42",
         "q43",
@@ -405,10 +404,10 @@
         "q60"
       ],
       "brokenIds": [],
-      "signTestP": 0.000001,
+      "signTestP": 0.000002,
       "ci95Delta": [
-        0.233333,
-        0.466667
+        0.216667,
+        0.45
       ],
       "verdict": "improved"
     }

@@ -35,6 +35,7 @@ import {
 } from "./embedder.ts";
 import { beliefFileName, evidenceFileName, renderBeliefMarkdown, renderEvidenceMarkdown, writeMarkdownFile } from "./okf.ts";
 import { personalizedPageRank, specificitySeed, type PprGraphEdge, type PprGraphNode } from "./ppr.ts";
+import { isRetrievalStopword, retrievalStem } from "./stopwords.ts";
 import {
   answerProbability,
   contradictionQuestion,
@@ -105,6 +106,25 @@ import { readV1Library, type V1StreamName } from "./v1.ts";
 export const DEFAULT_PRIVATE_SCOPE_ID = "scope:private";
 const RRF_K = 60;
 const RRF_MIN_RELEVANCE = 0.01;
+/**
+ * Reciprocal-rank-fusion weight per recall leg.
+ *
+ * BM25 is the only leg with calibrated term evidence, so it anchors the
+ * *ordering* whenever it has signal. A hashed n-gram vector's cosine scale is
+ * not calibrated — a 0.28 score can be one hash collision between two
+ * unrelated short texts — so that leg stays a supporting signal and cannot
+ * clear the abstention floor on its own. Embedders that publish a `minCosine`
+ * only surface calibrated-similarity hits, so their dense leg keeps peer
+ * weight.
+ *
+ * Equal weights everywhere let the n-gram leg's flat cosine distribution
+ * outvote exact multi-term BM25 matches (BEIR dev: 0.42 nDCG@10 fused vs 0.63
+ * from the lexical leg alone) and leaked abstentions on unknown topics.
+ */
+const RRF_WEIGHT_FTS = 2;
+const RRF_WEIGHT_VECTOR = 0.2;
+const RRF_WEIGHT_VECTOR_CALIBRATED = 1;
+const RRF_WEIGHT_PPR = 1.4;
 const VECTOR_MIN_COSINE = 0.15;
 const PPR_DAMPING = 0.5;
 const PPR_TOLERANCE = 1e-6;
@@ -226,13 +246,86 @@ interface FusedCandidate {
   score: number;
 }
 
+/**
+ * Upper bound on distinctive content tokens handed to FTS5 and graph matching.
+ * Longer natural-language questions (BEIR: ~12 terms, MuSiQue: ~15) keep their
+ * rarest terms; the cap only exists to bound query cost.
+ */
+const QUERY_MAX_TOKENS = 24;
+/** Broad OR leg row cap per FTS table (unchanged cost profile). */
+const FTS_BROAD_LIMIT = 200;
+/** High-precision AND leg row cap per FTS table. */
+const FTS_STRICT_LIMIT = 60;
+/** Distinctive terms AND-ed together in the strict leg. */
+const FTS_STRICT_MAX_TERMS = 3;
+/** Tokens shorter than this are matched exactly (no `*` prefix expansion). */
+const FTS_PREFIX_MIN_CHARS = 5;
+/** Candidates per FTS leg re-scored by distinct query-term coverage. */
+const FTS_COVERAGE_DEPTH = 80;
+/** Weight of the coverage multiplier applied to BM25 scores within a leg. */
+const FTS_COVERAGE_WEIGHT = 0.8;
+
+/**
+ * Query tokenizer: keeps hyphenated parts *and* the joined alphanumeric code
+ * (`il-6` -> `il`, `6`, `il6`), drops bilingual function words and lone
+ * letters, deduplicates order-preserving, and caps at
+ * {@link QUERY_MAX_TOKENS} while preferring rarer/longer/capitalized
+ * terms. Falls back to the unfiltered tokens for stopword-only queries so
+ * `"what is it"` still searches instead of silently abstaining.
+ */
 function normalizeQueryTokens(query: string): string[] {
-  const matches = String(query ?? "")
-    .normalize("NFKC")
-    .toLowerCase()
-    .match(/[\p{L}\p{N}]+/gu);
-  if (!matches) return [];
-  return [...new Set(matches.filter((token) => token.length > 0))].slice(0, 16);
+  const raw = String(query ?? "").normalize("NFKC");
+  const groups = raw.toLowerCase().match(/[\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)*/gu) ?? [];
+  const all: string[] = [];
+  const seen = new Set<string>();
+  const push = (token: string): void => {
+    if (token.length === 0 || seen.has(token)) return;
+    seen.add(token);
+    all.push(token);
+  };
+  for (const group of groups) {
+    push(group);
+    if (!/[-_]/u.test(group)) continue;
+    const parts = group.split(/[-_]+/u).filter((part) => part.length > 0);
+    for (const part of parts) push(part);
+    push(parts.join(""));
+  }
+  const content = all.filter((token) => !isRetrievalStopword(token));
+  const kept = content.length > 0 ? content : all;
+  if (kept.length <= QUERY_MAX_TOKENS) return kept;
+  const priority = kept.map((token, index) => ({
+    token,
+    index,
+    score: queryTokenPriority(token, raw, index),
+  }));
+  priority.sort((a, b) => b.score - a.score || a.index - b.index);
+  return priority
+    .slice(0, QUERY_MAX_TOKENS)
+    .sort((a, b) => a.index - b.index)
+    .map((entry) => entry.token);
+}
+
+/**
+ * Specificity proxy for one token: digits (`IL-6`, `BRCA1`) and length beat
+ * short generic words. Used both for the token cap and for the strict FTS leg.
+ */
+function tokenSpecificity(token: string): number {
+  let score = Math.min(token.length, 16) / 16;
+  if (/\d/u.test(token)) score += 0.5;
+  return score;
+}
+
+/**
+ * Token-cap priority: specificity plus a bump for terms the author capitalized
+ * mid-sentence (`Einstein`, `Meridian`), which are almost always names.
+ */
+function queryTokenPriority(token: string, rawQuery: string, index: number): number {
+  let score = tokenSpecificity(token);
+  if (index > 0 && token.length > 1) {
+    const capitalized = `${token[0]!.toUpperCase()}${token.slice(1)}`;
+    if (rawQuery.includes(capitalized)) score += 0.3;
+  }
+  return score;
 }
 
 function tokenSet(text: string): Set<string> {
@@ -244,8 +337,69 @@ function intersects(a: Set<string>, b: Set<string>): boolean {
   return false;
 }
 
+/** One FTS5 term: quoted, prefix-expanded only for genuinely long tokens. */
+function ftsTerm(token: string): string {
+  const quoted = `"${token.replace(/"/gu, "")}"`;
+  return token.length >= FTS_PREFIX_MIN_CHARS ? `${quoted}*` : quoted;
+}
+
+/**
+ * Broad FTS5 BM25 query: every content token as its own OR arm, plus adjacent
+ * content-token bigram phrases for precision when the query is short enough
+ * for adjacency to be meaningful.
+ *
+ * No `*` on short tokens: with a 5,183-document corpus, a single `"a"*` arm
+ * matched every row, drowned the real BM25 terms and turned a 1 ms lookup into
+ * a 50-90 ms scan. FTS5's `porter` tokenizer already stems both sides, so
+ * `"differentiation"` still finds `differentiates` without wildcards.
+ */
 function ftsExpression(tokens: string[]): string {
-  return tokens.map((token) => `"${token.replace(/"/gu, "")}"*`).join(" OR ");
+  if (tokens.length === 0) return "";
+  const arms = tokens.map(ftsTerm);
+  if (tokens.length >= 2 && tokens.length <= 16) {
+    for (let i = 0; i + 1 < tokens.length; i += 1) {
+      arms.push(`"${tokens[i]} ${tokens[i + 1]}"`);
+    }
+  }
+  return arms.join(" OR ");
+}
+
+/**
+ * High-precision FTS5 leg: the most distinctive query terms AND-ed together.
+ * Documents that match *many* distinct query terms then decisively outrank
+ * documents that merely repeat one common term — and, because this leg runs
+ * separately, it also surfaces exact multi-term matches that the broad
+ * `ORDER BY bm25 LIMIT 200` cut would otherwise drop.
+ */
+function ftsStrictExpression(tokens: string[]): string {
+  if (tokens.length < 2) return "";
+  const picked = tokens
+    .map((token, index) => ({ token, index, score: tokenSpecificity(token) }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .slice(0, FTS_STRICT_MAX_TERMS)
+    .sort((a, b) => a.index - b.index)
+    .map((entry) => entry.token);
+  if (picked.length < 2) return "";
+  return picked.map((token) => `"${token.replace(/"/gu, "")}"`).join(" AND ");
+}
+
+/**
+ * Distinctive-term coverage of a candidate document, weighted by token length
+ * as a cheap IDF proxy. Stems both sides with the same conservative stripper
+ * the embedder family shares, so morphological matches
+ * (`inhibits` <-> `inhibition`) count as covered.
+ */
+function queryCoverage(tokens: string[], content: string): number {
+  if (tokens.length === 0 || content.length === 0) return 0;
+  const text = content.toLowerCase();
+  let matched = 0;
+  let total = 0;
+  for (const token of tokens) {
+    const weight = Math.min(token.length, 12);
+    total += weight;
+    if (text.includes(retrievalStem(token))) matched += weight;
+  }
+  return total === 0 ? 0 : matched / total;
 }
 
 /**
@@ -2376,6 +2530,59 @@ export class CortexEngine {
     return { nodes: [...nodes.values()], edges, seeds, entityDegree };
   }
 
+  /**
+   * One FTS5 leg over `evidence_fts` / `belief_fts`: a strict AND pass (exact
+   * multi-term matches) merged with a broad OR pass, then re-scored by
+   * distinctive-term coverage of the candidate's own content.
+   *
+   * `bm25(..., 0.0, 0.0, 1.0)` pins the column weights to `content` only, so
+   * the `id` / `scope_id` columns can never distort BM25 IDF or length
+   * normalisation.
+   */
+  private ftsLeg(
+    table: "evidence_fts" | "belief_fts",
+    scopeId: string,
+    tokens: string[],
+    contentFor: (id: string) => string | null,
+  ): Array<{ id: string; score: number }> {
+    const expression = ftsExpression(tokens);
+    if (expression.length === 0) return [];
+    const strict = ftsStrictExpression(tokens);
+    const scores = new Map<string, number>();
+    const collect = (match: string, limit: number): void => {
+      if (match.length === 0) return;
+      const rows = this.writeGateway.all<{ id: string; rank: number }>(
+        `SELECT id, bm25(${table}, 0.0, 0.0, 1.0) AS rank FROM ${table}
+         WHERE ${table} MATCH ? AND scope_id = ? ORDER BY rank LIMIT ${limit}`,
+        [match, scopeId],
+      );
+      for (const row of rows) {
+        const score = Math.max(0, -row.rank);
+        const prior = scores.get(row.id);
+        if (prior === undefined || score > prior) scores.set(row.id, score);
+      }
+    };
+    try {
+      // Strict first: an exact multi-term match must never be displaced by the
+      // broad leg's row cap.
+      collect(strict, FTS_STRICT_LIMIT);
+      collect(expression, FTS_BROAD_LIMIT);
+    } catch {
+      // malformed FTS expression: the leg contributes nothing
+      return [];
+    }
+    const ranked = [...scores.entries()]
+      .map(([id, score]) => ({ id, score }))
+      .sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+    const head = ranked.slice(0, FTS_COVERAGE_DEPTH);
+    for (const candidate of head) {
+      const ratio = queryCoverage(tokens, contentFor(candidate.id) ?? "");
+      if (ratio > 0) candidate.score *= 1 + FTS_COVERAGE_WEIGHT * ratio;
+    }
+    head.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+    return [...head, ...ranked.slice(FTS_COVERAGE_DEPTH)];
+  }
+
   async recall(request: RecallRequest): Promise<RecallResponse> {
     const startedAt = this.nowFn();
     const scope = this.requireScope(request.scopeId);
@@ -2417,36 +2624,27 @@ export class CortexEngine {
 
     const tokens = normalizeQueryTokens(query);
     if (tokens.length > 0) {
-      const expression = ftsExpression(tokens);
-      try {
-        const evidenceRows = this.writeGateway.all<{ id: string; rank: number }>(
-          `SELECT id, bm25(evidence_fts) AS rank FROM evidence_fts
-           WHERE evidence_fts MATCH ? AND scope_id = ? ORDER BY rank LIMIT 200`,
-          [expression, scope.id],
-        );
-        for (const row of evidenceRows) {
-          if (!evidenceVisible.has(row.id)) continue;
-          const score = Math.max(0, -row.rank);
-          ftsEvidence.push({ id: row.id, type: "evidence", score });
-          legFts.bestScore = Math.max(legFts.bestScore, score);
-        }
-      } catch {
-        // malformed FTS expression: leg contributes nothing
+      const evidenceLeg = this.ftsLeg(
+        "evidence_fts",
+        scope.id,
+        tokens,
+        (id) => evidenceVisible.get(id)?.content ?? null,
+      );
+      for (const row of evidenceLeg) {
+        if (!evidenceVisible.has(row.id)) continue;
+        ftsEvidence.push({ id: row.id, type: "evidence", score: row.score });
+        legFts.bestScore = Math.max(legFts.bestScore, row.score);
       }
-      try {
-        const beliefRows = this.writeGateway.all<{ id: string; rank: number }>(
-          `SELECT id, bm25(belief_fts) AS rank FROM belief_fts
-           WHERE belief_fts MATCH ? AND scope_id = ? ORDER BY rank LIMIT 200`,
-          [expression, scope.id],
-        );
-        for (const row of beliefRows) {
-          if (!beliefsVisible.has(row.id)) continue;
-          const score = Math.max(0, -row.rank);
-          ftsBeliefs.push({ id: row.id, type: "belief", score });
-          legFts.bestScore = Math.max(legFts.bestScore, score);
-        }
-      } catch {
-        // ignore
+      const beliefLeg = this.ftsLeg(
+        "belief_fts",
+        scope.id,
+        tokens,
+        (id) => beliefsVisible.get(id)?.content ?? null,
+      );
+      for (const row of beliefLeg) {
+        if (!beliefsVisible.has(row.id)) continue;
+        ftsBeliefs.push({ id: row.id, type: "belief", score: row.score });
+        legFts.bestScore = Math.max(legFts.bestScore, row.score);
       }
       ftsEvidence.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
       ftsBeliefs.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
@@ -2533,12 +2731,20 @@ export class CortexEngine {
       seedItems.push({ id: hit.id, type: hit.type });
     }
     if (seedItems.length > 0 || tokens.length > 0) {
+      // Dense-only seeds expand a whole graph neighbourhood from a single
+      // uncalibrated cosine, which turned one hash collision into a confident
+      // PPR answer on topics the corpus never mentions. Without lexical
+      // support, an uncalibrated dense leg may still rank hits but must not
+      // seed graph expansion; a calibrated embedder may.
+      const lexicalSupport = ftsEvidence.length + ftsBeliefs.length > 0;
+      const pprDenseSeeds =
+        lexicalSupport || this.embedder.minCosine !== undefined ? denseScores : new Map<string, number>();
       const ego = this.buildEgoGraph(
         scope.id,
         query,
         tokens,
         seedItems,
-        denseScores,
+        pprDenseSeeds,
         evidenceVisible,
         beliefsVisible,
       );
@@ -2564,17 +2770,25 @@ export class CortexEngine {
     }
 
     const fused = new Map<string, FusedCandidate>();
-    const addLeg = (hits: Array<{ id: string; type: "evidence" | "belief"; score: number }>): void => {
+    const addLeg = (
+      hits: Array<{ id: string; type: "evidence" | "belief"; score: number }>,
+      weight: number,
+    ): void => {
       hits.forEach((hit, rank) => {
         const existing = fused.get(hit.id) ?? { id: hit.id, type: hit.type, score: 0 };
-        existing.score += 1 / (RRF_K + rank + 1);
+        existing.score += weight / (RRF_K + rank + 1);
         fused.set(hit.id, existing);
       });
     };
-    addLeg(ftsEvidence);
-    addLeg(ftsBeliefs);
-    addLeg(vectorHits);
-    addLeg(pprHits);
+    addLeg(ftsEvidence, RRF_WEIGHT_FTS);
+    addLeg(ftsBeliefs, RRF_WEIGHT_FTS);
+    // An embedder that publishes `minCosine` only emits calibrated-similarity
+    // hits, so its dense leg ranks as a peer. The built-in hashed n-gram
+    // embedder does not, and stays a supporting signal.
+    const vectorWeight =
+      this.embedder.minCosine === undefined ? RRF_WEIGHT_VECTOR : RRF_WEIGHT_VECTOR_CALIBRATED;
+    addLeg(vectorHits, vectorWeight);
+    addLeg(pprHits, RRF_WEIGHT_PPR);
 
     // PPR rank per item, kept for Graph-Bridge-Aware Rank Fusion below.
     const pprRankById = new Map<string, number>();
@@ -2670,6 +2884,9 @@ export class CortexEngine {
     }
 
     const minRelevance = request.minRelevance ?? RRF_MIN_RELEVANCE;
+    // The floor applies to the fused score, as it always has. Leg weights
+    // shift the mix, not this contract: agreement between legs still lifts a
+    // candidate over the floor that one supporting leg alone cannot clear.
     const relevant = orderedCandidates.filter((candidate) => candidate.score >= minRelevance);
     const abstained = relevant.length === 0;
 

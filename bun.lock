@@ -69,6 +69,13 @@
         "@mocaos/cortex-core": "workspace:*",
       },
     },
+    "evals/benchmarks": {
+      "name": "@mocaos/cortex-benchmarks",
+      "version": "2.0.0-alpha.1",
+      "dependencies": {
+        "@mocaos/cortex-core": "workspace:*",
+      },
+    },
     "evals/conformance": {
       "name": "@mocaos/cortex-conformance",
       "version": "2.0.0-alpha.1",
@@ -337,6 +344,8 @@
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
 
     "@mocaos/cortex": ["@mocaos/cortex@workspace:packages/cli"],
+
+    "@mocaos/cortex-benchmarks": ["@mocaos/cortex-benchmarks@workspace:evals/benchmarks"],
 
     "@mocaos/cortex-client": ["@mocaos/cortex-client@workspace:packages/sdk"],
 
