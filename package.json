@@ -1,0 +1,51 @@
+{
+  "name": "cortex-v2",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "description": "Cortex v2 — Accountable Institutional Knowledge Graph for Agent Swarms",
+  "license": "Apache-2.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "packages/adapters/*",
+    "demos/*",
+    "evals/*",
+    "apps/*"
+  ],
+  "pi": {
+    "extensions": [
+      "./packages/adapters/pi/src/index.ts"
+    ],
+    "skills": [
+      "./apps/skills-portal/public/cortex",
+      "./apps/skills-portal/public/pi",
+      "./apps/skills-portal/public/mcp",
+      "./apps/skills-portal/public/vibecode",
+      "./apps/skills-portal/public/memory-hygiene"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.base.json",
+    "test:core": "bun test packages/core/test",
+    "test:mcp": "bun test packages/mcp/test",
+    "test:sdk": "bun test packages/sdk/test",
+    "test:cli": "bun test packages/cli/test",
+    "test:pi": "bun test packages/adapters/pi/test",
+    "test:conformance": "bun test evals/conformance/test",
+    "test:ts": "bun test packages/core/test packages/mcp/test packages/sdk/test packages/cli/test packages/adapters/pi/test evals/conformance/test",
+    "test:py": "python3 -m unittest discover -s evals/tests -p 'test_*.py' -v && python3 -m unittest discover -s ops/execution/tests -p 'test_*.py' -v && python3 -m unittest discover -s packages/adapters/hermes/tests -p 'test_*.py' -v",
+    "check:origin": "python3 scripts/check_origin_trace.py --all",
+    "manifest": "node apps/skills-portal/scripts/build-manifest.mjs",
+    "demo": "bun run demos/pi-institutional-swarm/src/run.ts",
+    "bench": "bun run evals/conformance/src/bench.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.22",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.8.2"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^3.24.2"
+  }
+}
