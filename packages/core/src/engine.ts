@@ -39,6 +39,12 @@ import {
   type ScopeDocumentsOptions,
   type ScopeDocumentsResult,
 } from "./graph-queries.ts";
+import { EnrichmentStore, type CommunitySummaryRecord } from "./enrichment-store.ts";
+import {
+  reembedScopeVectors,
+  type ReembedOptions,
+  type ReembedProgress,
+} from "./reembed.ts";
 import { parseTemporalIntent, type TemporalIntent } from "./temporal.ts";
 import {
   bytesToFloat32,
@@ -59,6 +65,7 @@ import { personalizedPageRank, specificitySeed, type PprGraphEdge, type PprGraph
 import { isRetrievalStopword, retrievalStem, splitGermanCompound } from "./stopwords.ts";
 import {
   decomposeQuery,
+  isFirstPersonPersonal,
   type QueryDecomposer,
   type QueryDecomposition,
   type QueryExpansion,
@@ -1118,9 +1125,12 @@ export class CortexEngine {
   readonly writeGateway: WriteGateway;
   readonly embedder: Embedder;
   readonly vectorIndex: InMemoryVectorIndex;
+  /** Additive enriched-graph store: descriptions, aliases, provenance, summaries. */
+  readonly enrichmentStore: EnrichmentStore;
   readonly decisionModel?: DecisionModel;
   readonly reranker?: Reranker;
   readonly queryDecomposer?: QueryDecomposer;
+  private readonly embedConcurrency: number;
   private readonly decisionPolicy: Required<DecisionPolicy>;
   private readonly nowFn: () => number;
   /**
@@ -1159,9 +1169,16 @@ export class CortexEngine {
     this.decisionModel = options.decisionModel;
     this.reranker = options.reranker;
     this.queryDecomposer = options.queryDecomposer;
+    const rawEmbedConcurrency = options.embedConcurrency;
+    this.embedConcurrency =
+      typeof rawEmbedConcurrency === "number" && Number.isFinite(rawEmbedConcurrency)
+        ? Math.max(1, Math.min(64, Math.floor(rawEmbedConcurrency)))
+        : 4;
     this.decisionPolicy = resolveDecisionPolicy(options.decisionPolicy);
     this.writeGateway = new WriteGateway({ db: this.db, now: this.nowFn, vectorIndex: this.vectorIndex });
     this.writeGateway.initSchema();
+    // Runs `ensureEnrichmentSchema()` and adds the additive enrichment tables.
+    this.enrichmentStore = new EnrichmentStore(this.db, { now: this.nowFn });
     this.ensureDefaultScope();
     this.hydrateVectorIndex();
   }
@@ -1835,8 +1852,8 @@ export class CortexEngine {
       });
     }
 
-    // One embedBatch call per 32-text chunk for every text-only item; media
-    // items with a multimodal embedder fall back to their own call.
+    // Embed 32-text slices in bounded parallel waves (`embedConcurrency`, default 4)
+    // so remote GPU embedders stay saturated without unbounded in-flight sockets.
     const batchable = prepared.filter(
       (entry) => !(entry.input.media && this.embedder.embedMultimodal),
     );
@@ -1844,27 +1861,41 @@ export class CortexEngine {
       const caption = entry.input.media?.caption;
       return caption ? `${entry.content}\n${caption}`.trim() : entry.content;
     });
+    const slices: Array<{ start: number; chunk: string[] }> = [];
     for (let start = 0; start < texts.length; start += BATCH_EMBED_CHUNK) {
-      const chunk = texts.slice(start, start + BATCH_EMBED_CHUNK);
-      const vectors = await this.embedder.embedBatch(chunk);
-      result.embedBatches += 1;
-      if (vectors.length !== chunk.length) {
-        throw new CortexError(
-          "embedder.batch_mismatch",
-          `embedder ${this.embedder.id} returned ${vectors.length} vectors for ${chunk.length} texts`,
-        );
-      }
-      vectors.forEach((vector, index) => {
-        const entry = batchable[start + index];
-        if (!entry) return;
-        if (vector.length !== this.embedder.dim) {
-          throw new CortexError(
-            "embedder.dim_mismatch",
-            `embedder ${this.embedder.id} returned ${vector.length} dims, expected ${this.embedder.dim}`,
-          );
+      slices.push({ start, chunk: texts.slice(start, start + BATCH_EMBED_CHUNK) });
+    }
+    if (slices.length > 0) {
+      const workerCount = Math.min(this.embedConcurrency, slices.length);
+      let cursor = 0;
+      const runWorker = async (): Promise<void> => {
+        while (cursor < slices.length) {
+          const sliceIndex = cursor;
+          cursor += 1;
+          const slice = slices[sliceIndex];
+          if (!slice) break;
+          const vectors = await this.embedder.embedBatch(slice.chunk);
+          result.embedBatches += 1;
+          if (vectors.length !== slice.chunk.length) {
+            throw new CortexError(
+              "embedder.batch_mismatch",
+              `embedder ${this.embedder.id} returned ${vectors.length} vectors for ${slice.chunk.length} texts`,
+            );
+          }
+          vectors.forEach((vector, index) => {
+            const entry = batchable[slice.start + index];
+            if (!entry) return;
+            if (vector.length !== this.embedder.dim) {
+              throw new CortexError(
+                "embedder.dim_mismatch",
+                `embedder ${this.embedder.id} returned ${vector.length} dims, expected ${this.embedder.dim}`,
+              );
+            }
+            entry.vector = vector;
+          });
         }
-        entry.vector = vector;
-      });
+      };
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
     }
     for (const entry of prepared) {
       if (entry.vector) continue;
@@ -2956,6 +2987,13 @@ export class CortexEngine {
         }
       }
 
+      // Provenance conservation: deleting evidence scrubs its id from every
+      // enriched claim set in the same transaction. Shared entities/relations
+      // survive with clean provenance; only orphaned LLM rows are removed.
+      if (result.retractedEvidenceIds.length > 0) {
+        this.enrichmentStore.scrubEvidenceProvenance(scope.id, result.retractedEvidenceIds);
+      }
+
       result.tombstoneIds = tombstoneIds;
       const body = {
         scopeId: scope.id,
@@ -3171,6 +3209,9 @@ export class CortexEngine {
    *  2. the most distinctive query terms drive a capped `LIKE` scan so partial
    *     and stem-inflected mentions (`"atlas gateway"` → `"atlas ingest
    *     gateway"`, `"replica"` → `"replicas"`) still resolve.
+   *  3. the same phrase/LIKE passes over `entity_aliases`, so a surface form
+   *     ("MOCA") seeds its canonical entity and its connected relations and
+   *     evidence links feed PPR alongside `auto_entity_links`.
    *
    * `entityNameMentionScore` then requires ≥50% character coverage of the name
    * through at least one distinctive term, which keeps generic overlaps such as
@@ -3184,13 +3225,14 @@ export class CortexEngine {
   ): Array<{ id: string; name: string; normalized_name: string }> {
     if (tokens.length === 0 || normalizedQuery.length === 0) return [];
     type EntityRow = { id: string; name: string; normalized_name: string };
+    type AliasRow = EntityRow & { normalized_alias: string };
     const queryTerms = entityNameTerms(normalizedQuery);
     if (queryTerms.length === 0) return [];
     const termSet = new Set(queryTerms);
     const best = new Map<string, { row: EntityRow; score: number }>();
-    const consider = (row: EntityRow): void => {
-      if (row.normalized_name.length < 2) return;
-      const score = entityNameMentionScore(normalizedQuery, termSet, row.normalized_name);
+    const consider = (row: EntityRow, surface = row.normalized_name): void => {
+      if (surface.length < 2 || row.normalized_name.length < 2) return;
+      const score = entityNameMentionScore(normalizedQuery, termSet, surface);
       if (score <= 0) return;
       const existing = best.get(row.id);
       if (!existing || existing.score < score) best.set(row.id, { row, score });
@@ -3213,6 +3255,21 @@ export class CortexEngine {
       consider(row);
     }
 
+    // 1b) Exact alias phrases: "MOCA" must seed "Museum of Crypto Art" so its
+    //     relations and evidence links participate in PPR exactly like a
+    //     canonical-name hit. Empty alias tables leave recall unchanged.
+    for (const row of this.queryIn<AliasRow>(
+      `SELECT e.id AS id, e.name AS name, e.normalized_name AS normalized_name,
+              a.normalized_alias AS normalized_alias
+         FROM entity_aliases a
+         JOIN entities e ON e.id = a.entity_id AND e.scope_id = a.scope_id
+        WHERE a.scope_id = ? AND a.normalized_alias IN (__IDS__)`,
+      [...phrases],
+      [scopeId],
+    )) {
+      consider(row, row.normalized_alias);
+    }
+
     // 2) Bounded partial/stem-tolerant scan over the most distinctive terms.
     const scannedTerms = [...new Set(queryTerms)]
       .filter(
@@ -3231,6 +3288,22 @@ export class CortexEngine {
         [scopeId, ...scannedTerms.map((term) => `%${term}%`)],
       );
       for (const row of rows) consider(row);
+    }
+
+    // 2b) Bounded alias scan for stem-inflected / partial alias mentions.
+    if (scannedTerms.length > 0) {
+      const aliasLikeClauses = scannedTerms.map(() => "a.normalized_alias LIKE ?").join(" OR ");
+      const aliasRows = this.writeGateway.all<AliasRow>(
+        `SELECT e.id AS id, e.name AS name, e.normalized_name AS normalized_name,
+                a.normalized_alias AS normalized_alias
+           FROM entity_aliases a
+           JOIN entities e ON e.id = a.entity_id AND e.scope_id = a.scope_id
+          WHERE a.scope_id = ? AND (${aliasLikeClauses})
+          ORDER BY length(a.normalized_alias) ASC
+          LIMIT ${ENTITY_MATCH_SCAN_LIMIT}`,
+        [scopeId, ...scannedTerms.map((term) => `%${term}%`)],
+      );
+      for (const row of aliasRows) consider(row, row.normalized_alias);
     }
 
     return [...best.values()]
@@ -5242,7 +5315,16 @@ export class CortexEngine {
       !/^(who|what|which|where|when|how|why|compare|summarize|list|find|explain|describe|wer|was|welche|wo|wann|wie|warum)\b/iu.test(
         query.trim(),
       );
-    if (this.queryDecomposer && hasSignal && request.useDecomposer === true && !isDeclarativeClaim) {
+    // First-person episodic recall ("How much did I spend on my coworkers' mugs?")
+    // is a single conversational episode, never a multi-hop entity chain — keep
+    // the exact same guard here that `decomposeQuery()` already enforces.
+    if (
+      this.queryDecomposer &&
+      hasSignal &&
+      request.useDecomposer === true &&
+      !isDeclarativeClaim &&
+      !isFirstPersonPersonal(query)
+    ) {
       const decomposer = this.queryDecomposer;
       try {
         const expansion: QueryExpansion = decomposer.expand
@@ -5296,9 +5378,11 @@ export class CortexEngine {
         if (chainedHits.length > 0) {
           addLeg(chainedHits, RRF_WEIGHT_DECOMPOSED, MULTIHOP_CHAIN_RRF_K);
         }
-        // Follow-up discoveries are evidence-phrased answers, so they keep the
-        // head of the hop-discovery rank ordering the rerank fusion protects.
-        [...followUpHits, ...chainedHits, ...hopHits].forEach((hit, rank) => {
+        // Only true multi-hop bridge discoveries (`followUpHits` and
+        // `chainedHits`) get post-rerank pin protection: a single-passage
+        // cross-encoder already scores 1st-hop direct passages accurately and
+        // must not be overridden by raw 1st-hop FTS hits.
+        [...followUpHits, ...chainedHits].forEach((hit, rank) => {
           if (!hopDiscoveryRank.has(hit.id)) hopDiscoveryRank.set(hit.id, rank);
         });
         // Synonym-Augmented FTS5: exact lexical equivalence ("myocardial
@@ -6040,20 +6124,49 @@ export class CortexEngine {
       name: string;
       normalized_name: string;
       kind: string | null;
+      description: string | null;
+      aliases_json: string | null;
       doc_freq: number;
     }>(
-      `SELECT e.id, e.name, e.normalized_name, e.kind,
+      `SELECT e.id, e.name, e.normalized_name, e.kind, e.description, e.aliases_json,
               COALESCE(s.doc_freq, 0) AS doc_freq
        FROM entities e
        LEFT JOIN auto_entity_stats s
          ON s.scope_id = e.scope_id AND s.normalized_name = e.normalized_name
        WHERE e.scope_id = ?
-         AND (e.normalized_name = ? OR e.normalized_name LIKE ? ESCAPE '\\')
-       ORDER BY CASE WHEN e.normalized_name = ? THEN 0 ELSE 1 END ASC,
+         AND (
+           e.normalized_name = ?
+           OR e.id IN (
+             SELECT entity_id FROM entity_aliases WHERE scope_id = ? AND normalized_alias = ?
+           )
+           OR e.normalized_name LIKE ? ESCAPE '\\'
+           OR e.id IN (
+             SELECT entity_id FROM entity_aliases
+             WHERE scope_id = ? AND normalized_alias LIKE ? ESCAPE '\\'
+           )
+         )
+       ORDER BY CASE WHEN e.normalized_name = ?
+                       OR e.id IN (
+                         SELECT entity_id FROM entity_aliases
+                         WHERE scope_id = ? AND normalized_alias = ?
+                       )
+                     THEN 0 ELSE 1 END ASC,
                 COALESCE(s.doc_freq, 0) DESC,
                 LENGTH(e.normalized_name) ASC
        LIMIT ?`,
-      [scope.id, normalized, likePattern, normalized, limit],
+      [
+        scope.id,
+        normalized,
+        scope.id,
+        normalized,
+        likePattern,
+        scope.id,
+        likePattern,
+        normalized,
+        scope.id,
+        normalized,
+        limit,
+      ],
     );
 
     const matches: EntityLookupMatch[] = [];
@@ -6075,9 +6188,10 @@ export class CortexEngine {
                 kind: string | null;
                 predicate: string;
                 weight: number | null;
+                description: string | null;
               }>(
                 `SELECT other.id, other.name, other.normalized_name, other.kind,
-                        r.predicate, r.weight
+                        r.predicate, r.weight, r.description
                  FROM relations r
                  JOIN entities other
                    ON other.id = CASE
@@ -6099,6 +6213,7 @@ export class CortexEngine {
                 ...(neighbor.kind ? { kind: neighbor.kind } : {}),
                 predicate: neighbor.predicate,
                 weight: neighbor.weight ?? 1,
+                ...(neighbor.description ? { description: neighbor.description } : {}),
               }))
           : [];
 
@@ -6156,11 +6271,28 @@ export class CortexEngine {
         }
       }
 
+      const aliases: string[] = [];
+      if (row.aliases_json) {
+        try {
+          const parsed = JSON.parse(row.aliases_json) as unknown;
+          if (Array.isArray(parsed)) {
+            for (const value of parsed) {
+              if (typeof value === "string" && value.trim().length > 0) aliases.push(value);
+            }
+          }
+        } catch {
+          // A malformed alias blob never hides the entity itself.
+        }
+      }
+      const description = typeof row.description === "string" ? row.description.trim() : "";
+
       matches.push({
         id: row.id,
         name: row.name,
         normalizedName: row.normalized_name,
         ...(row.kind ? { kind: row.kind } : {}),
+        ...(description ? { description } : {}),
+        ...(aliases.length > 0 ? { aliases } : {}),
         docFreq: row.doc_freq,
         relationCount,
         neighbors,
@@ -6172,8 +6304,79 @@ export class CortexEngine {
   }
 
   /**
+   * Resolves stored LLM community summaries onto detected communities.
+   *
+   * The durable key is `community_id`, but community detection is label
+   * propagation over a graph that shifts as evidence arrives, so a stored
+   * summary may outlive the exact id it was written for. The fallback matches on
+   * the normalized hub title or overlapping entity names, which keeps a summary
+   * attached to "the same theme" after a small reshape.
+   */
+  private communitySummaryOverlay(
+    scopeId: string,
+    communities: ReadonlyArray<{ id: string; label: string; entityNames: readonly string[] }>,
+  ): {
+    byCommunityId: Map<string, CommunitySummaryRecord>;
+    records: CommunitySummaryRecord[];
+    usedCommunityIds: Set<string>;
+  } {
+    const byCommunityId = new Map<string, CommunitySummaryRecord>();
+    const usedCommunityIds = new Set<string>();
+    const records = this.enrichmentStore.listCommunitySummaries(scopeId, { limit: 500 });
+    if (records.length === 0) return { byCommunityId, records, usedCommunityIds };
+
+    for (const community of communities) {
+      const record = records.find((entry) => entry.communityId === community.id);
+      if (!record) continue;
+      byCommunityId.set(community.id, record);
+      usedCommunityIds.add(record.communityId);
+    }
+
+    for (const record of records) {
+      if (usedCommunityIds.has(record.communityId)) continue;
+      const normalizedTitle = normalizeValueText(record.title);
+      const recordNames = new Set(
+        record.entityNames.map((name) => normalizeValueText(name)).filter((name) => name.length > 0),
+      );
+      let bestCommunityId: string | undefined;
+      let bestScore = 0;
+      for (const community of communities) {
+        if (byCommunityId.has(community.id)) continue;
+        const normalizedLabel = normalizeValueText(community.label);
+        let score = 0;
+        if (
+          normalizedTitle.length > 0 &&
+          normalizedLabel.length > 0 &&
+          (normalizedTitle === normalizedLabel ||
+            normalizedLabel.includes(normalizedTitle) ||
+            normalizedTitle.includes(normalizedLabel))
+        ) {
+          score += 2;
+        }
+        let overlap = 0;
+        for (const name of community.entityNames) {
+          const key = normalizeValueText(name);
+          if (key.length > 0 && recordNames.has(key)) overlap += 1;
+        }
+        if (overlap > 0) score += Math.min(overlap, 4);
+        if (score > bestScore) {
+          bestScore = score;
+          bestCommunityId = community.id;
+        }
+      }
+      if (bestCommunityId) {
+        byCommunityId.set(bestCommunityId, record);
+        usedCommunityIds.add(record.communityId);
+      }
+    }
+
+    return { byCommunityId, records, usedCommunityIds };
+  }
+
+  /**
    * Searches detected thematic communities for clusters matching a query.
-   * Reuses the memoized community partition so repeated calls cost <5 ms.
+   * Reuses the memoized community partition so repeated calls cost <5 ms, then
+   * scores the stored human-readable summary prose at a discount to the label.
    */
   searchCommunities(scopeId: string, query: string, limit = 8): CommunitySearchResult {
     const scope = this.requireScope(scopeId);
@@ -6200,23 +6403,86 @@ export class CortexEngine {
       ),
     ];
     const capped = Math.max(1, Math.min(Math.trunc(limit), 50));
+    const overlay = this.communitySummaryOverlay(scope.id, view.summaries);
     const scored: CommunitySearchHit[] = [];
-    for (const summary of view.summaries) {
-      if (tokens.length === 0) {
-        scored.push({ ...summary, score: summary.size });
-        continue;
-      }
-      const labelLower = summary.label.toLowerCase();
-      const entitiesLower = summary.entityNames.join(" ").toLowerCase();
+    const scoreText = (
+      label: string,
+      entityNames: readonly string[],
+      summary: string,
+    ): number => {
+      const labelLower = label.toLowerCase();
+      const entitiesLower = entityNames.join(" ").toLowerCase();
+      const summaryLower = summary.toLowerCase();
       let score = 0;
       for (const token of tokens) {
         if (labelLower.includes(token)) score += 3;
         if (entitiesLower.includes(token)) score += 1;
+        // Summary prose is the human description of the theme: it earns a
+        // matching hit even when no entity name contains the query word.
+        if (summaryLower.includes(token)) score += 1.5;
       }
+      return score;
+    };
+    for (const summary of view.summaries) {
+      const stored = overlay.byCommunityId.get(summary.id);
+      const label = stored && stored.title.trim().length > 0 ? stored.title : summary.label;
+      const summaryText = stored?.summary ?? "";
+      if (tokens.length === 0) {
+        scored.push({
+          id: summary.id,
+          label,
+          size: summary.size,
+          cohesion: summary.cohesion,
+          entityNames: summary.entityNames,
+          evidenceIds: summary.evidenceIds,
+          ...(summaryText ? { summary: summaryText } : {}),
+          score: summary.size,
+        });
+        continue;
+      }
+      const score = scoreText(label, summary.entityNames, summaryText);
       if (score > 0) {
         scored.push({
-          ...summary,
+          id: summary.id,
+          label,
+          size: summary.size,
+          cohesion: summary.cohesion,
+          entityNames: summary.entityNames,
+          evidenceIds: summary.evidenceIds,
+          ...(summaryText ? { summary: summaryText } : {}),
           score: score + Math.log10(summary.size + 1) * 0.25,
+        });
+      }
+    }
+    // Stored summaries whose cluster is absent from the detected head are still
+    // searchable directly: dropping them would make a curated summary vanish
+    // whenever detection reshapes the top communities.
+    for (const record of overlay.records) {
+      if (overlay.usedCommunityIds.has(record.communityId)) continue;
+      if (tokens.length === 0) {
+        scored.push({
+          id: record.communityId,
+          label: record.title,
+          size: record.size,
+          cohesion: record.cohesion,
+          entityNames: record.entityNames,
+          evidenceIds: record.evidenceIds,
+          summary: record.summary,
+          score: Math.max(record.size, 1),
+        });
+        continue;
+      }
+      const score = scoreText(record.title, record.entityNames, record.summary);
+      if (score > 0) {
+        scored.push({
+          id: record.communityId,
+          label: record.title,
+          size: record.size,
+          cohesion: record.cohesion,
+          entityNames: record.entityNames,
+          evidenceIds: record.evidenceIds,
+          summary: record.summary,
+          score: score + Math.log10(record.size + 1) * 0.25,
         });
       }
     }
@@ -6527,6 +6793,25 @@ export class CortexEngine {
     });
   }
 
+  /**
+   * Backfills binary/int8/float32 vectors for one scope in parallel batches.
+   *
+   * Delegates to {@link reembedScopeVectors}; the engine borrows its write
+   * gateway (so the in-memory vector cache stays in sync) and its evidence
+   * decryptor (so crypto-shredded rows whose plaintext column is NULL still
+   * embed).
+   */
+  async reembedScope(scopeId: string, options: ReembedOptions = {}): Promise<ReembedProgress> {
+    const scope = this.requireScope(scopeId);
+    return reembedScopeVectors({
+      gateway: this.writeGateway,
+      embedder: this.embedder,
+      scopeId: scope.id,
+      resolveEvidenceContent: (id, raw) => raw ?? this.getEvidence(id)?.content ?? null,
+      ...options,
+    });
+  }
+
   /** Paginated, searchable list of distinct active source documents in a scope. */
   listDocuments(scopeId: string, options: ScopeDocumentsOptions = {}): ScopeDocumentsResult {
     const scope = this.requireScope(scopeId);
@@ -6615,7 +6900,22 @@ export class CortexEngine {
       }
       result.stats.communities = view.total;
       const communities = view.summaries.slice(0, INSPECT_COMMUNITY_LIMIT);
-      if (communities.length > 0) result.communities = communities;
+      if (communities.length > 0) {
+        // Overlay stored human-readable title/summary prose onto the detected
+        // clusters without mutating the memoized cache entries.
+        const overlay = this.communitySummaryOverlay(scope.id, communities);
+        result.communities = communities.map((community) => {
+          const stored = overlay.byCommunityId.get(community.id);
+          if (!stored) return { ...community };
+          const title = stored.title.trim();
+          const summary = stored.summary.trim();
+          return {
+            ...community,
+            ...(title.length > 0 ? { label: title } : {}),
+            ...(summary.length > 0 ? { summary } : {}),
+          };
+        });
+      }
     } catch {
       // Community detection is an optional view signal; the graph still renders.
     }

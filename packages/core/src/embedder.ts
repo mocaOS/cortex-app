@@ -157,7 +157,25 @@ export interface HttpEmbedderOptions {
   model: string;
   apiKey?: string;
   id?: string;
+  /**
+   * Expected output width. When `sendDimensions` is on this is the Matryoshka
+   * truncation target; otherwise it is only a hint and the actual width of the
+   * first returned vector wins (some models have a fixed output width).
+   */
   dim?: number;
+  /**
+   * Send `dimensions: dim` in the request body (default `false`). Fixed-width
+   * servers such as `qwen3-vl-embedding-2b` (2048-d on vLLM/LiteLLM) answer
+   * HTTP 400 when `dimensions` is present, so this is opt-in and only for
+   * Matryoshka-capable endpoints.
+   */
+  sendDimensions?: boolean;
+  /**
+   * Hard character clamp per input (default `20_000`). Provider tokenizers can
+   * count 1.3-1.4x higher on punctuation/URL-heavy Markdown and reject inputs
+   * above their token ceiling, so each string is sliced before posting.
+   */
+  maxInputChars?: number;
   /** Minimum cosine similarity floor for dense hits (default 0.50 for neural embedders). */
   minCosine?: number;
   timeoutMs?: number;
@@ -167,6 +185,17 @@ export interface HttpEmbedderOptions {
    * media. Text-only inputs and falsey values use the plain text path.
    */
   multimodal?: boolean;
+}
+
+const DEFAULT_MAX_INPUT_CHARS = 20_000;
+
+/** Clamps one input string to the provider char budget without splitting a surrogate pair. */
+function clampInputChars(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const clamped = text.slice(0, maxChars);
+  const last = clamped.charCodeAt(clamped.length - 1);
+  // A lone high surrogate at the cut point becomes U+FFFD upstream; drop it.
+  return last >= 0xd800 && last <= 0xdbff ? clamped.slice(0, -1) : clamped;
 }
 
 /**
@@ -184,6 +213,8 @@ export class HttpOpenAIEmbedder implements Embedder {
   private readonly timeoutMs: number;
   private readonly extraHeaders: Record<string, string>;
   private readonly multimodal: boolean;
+  private readonly sendDimensions: boolean;
+  private readonly maxInputChars: number;
 
   constructor(options: HttpEmbedderOptions) {
     if (!options.baseUrl) throw new Error("HttpOpenAIEmbedder: baseUrl required");
@@ -196,6 +227,11 @@ export class HttpOpenAIEmbedder implements Embedder {
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.extraHeaders = options.headers ?? {};
     this.multimodal = options.multimodal ?? false;
+    this.sendDimensions = options.sendDimensions ?? false;
+    this.maxInputChars =
+      typeof options.maxInputChars === "number" && options.maxInputChars > 0
+        ? Math.floor(options.maxInputChars)
+        : DEFAULT_MAX_INPUT_CHARS;
     this.id = options.id ?? `openai-compatible:${options.model}`;
   }
 
@@ -229,7 +265,10 @@ export class HttpOpenAIEmbedder implements Embedder {
       return vector;
     }
     const parts: Array<Record<string, unknown>> = [];
-    const visibleText = [text, media.caption].filter((part): part is string => Boolean(part)).join("\n");
+    const visibleText = clampInputChars(
+      [text, media.caption].filter((part): part is string => Boolean(part)).join("\n"),
+      this.maxInputChars,
+    );
     if (visibleText.length > 0) parts.push({ type: "text", text: visibleText });
     parts.push({ type: "image_url", image_url: { url } });
     try {
@@ -246,8 +285,11 @@ export class HttpOpenAIEmbedder implements Embedder {
     return vector;
   }
 
-  private async requestEmbeddings(input: unknown, expected: number): Promise<Float32Array[]> {
-    return this.requestPayload({ model: this.model, input }, expected);
+  private async requestEmbeddings(texts: string[], expected: number): Promise<Float32Array[]> {
+    const input = texts.map((text) => clampInputChars(String(text ?? ""), this.maxInputChars));
+    const body: Record<string, unknown> = { model: this.model, input };
+    if (this.sendDimensions && this.dim > 0) body.dimensions = this.dim;
+    return this.requestPayload(body, expected);
   }
 
   private async requestPayload(
@@ -281,9 +323,26 @@ export class HttpOpenAIEmbedder implements Embedder {
         );
       }
       const sorted = [...rows].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
-      const vectors = sorted.map((row) => l2Normalize(Float32Array.from(row.embedding ?? [])));
+      const vectors = sorted.map((row) => Float32Array.from(row.embedding ?? []));
+      if (this.sendDimensions && this.dim > 0) {
+        // Matryoshka endpoint: validate the server honoured the requested width
+        // and truncate defensively if it returned a wider vector.
+        for (let i = 0; i < vectors.length; i += 1) {
+          const vector = vectors[i] as Float32Array;
+          if (vector.length < this.dim) {
+            throw new Error(
+              `HttpOpenAIEmbedder: requested ${this.dim}-d, received ${vector.length}-d`,
+            );
+          }
+          if (vector.length > this.dim) vectors[i] = vector.slice(0, this.dim);
+        }
+      }
+      for (const vector of vectors) l2Normalize(vector);
+      // Without an explicit `dimensions` request the model owns its width:
+      // always stamp the actual returned length so a fixed-dim server such as
+      // qwen3-vl-embedding-2b (2048-d) is recorded correctly.
       const first = vectors[0];
-      if (first) this.dim = first.length;
+      if (first && first.length > 0) this.dim = first.length;
       return vectors;
     } finally {
       clearTimeout(timer);

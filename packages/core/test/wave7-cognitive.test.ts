@@ -570,4 +570,100 @@ describe("bulk batch ingest", () => {
       engine.close();
     }
   });
+
+  test("recordEvidenceBatch runs concurrent embedBatch waves bounded by embedConcurrency", async () => {
+    let active = 0;
+    let peak = 0;
+    const base = new CountingEmbedder();
+    const embedder: Embedder = {
+      id: "test:parallel-embedder",
+      dim: base.dim,
+      embed: (text) => base.embed(text),
+      embedBatch: async (texts) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        const vectors = await base.embedBatch(texts);
+        active -= 1;
+        return vectors;
+      },
+    };
+    const { engine, human, scopeId } = setup({ embedder, embedConcurrency: 3 });
+    try {
+      // 130 inputs → 5 slices of 32/32/32/32/2; concurrency=3 should peak at 3 (never 5).
+      const inputs = Array.from({ length: 130 }, (_, i) => ({
+        scopeId,
+        content: `Parallel batch note ${i} covering subsystem alpha-${i}.`,
+        assertedBy: human.principalId,
+        cryptoShred: false,
+      }));
+      const res = await engine.recordEvidenceBatch(inputs, human);
+      expect(res.records.length).toBe(130);
+      expect(res.embedBatches).toBe(5);
+      expect(peak).toBe(3);
+    } finally {
+      engine.close();
+    }
+  });
+});
+
+describe("queryDecomposer safety guards", () => {
+  test("first-person episodic memory queries skip queryDecomposer even when useDecomposer is true", async () => {
+    const expander = new StubExpander({
+      subQueries: ["unrelated bridge A", "unrelated bridge B"],
+      synonyms: ["mug"],
+    });
+    const { engine, human, scopeId } = setup({ queryDecomposer: expander });
+    try {
+      const gold = await add(
+        engine,
+        human,
+        scopeId,
+        "Session 1\nUser: I bought three ceramic coffee mugs for my coworkers at $15 each.",
+      );
+      await add(
+        engine,
+        human,
+        scopeId,
+        "Session 2\nUnrelated bridge A and unrelated bridge B discussion about quarterly shipping.",
+      );
+      const res = await engine.recall({
+        scopeId,
+        query: "How much did I spend on each coffee mug for my coworkers?",
+        k: 5,
+        useDecomposer: true,
+        ...FTS_ONLY,
+      });
+      expect(expander.expandCalls).toBe(0);
+      expect(expander.decomposeCalls).toBe(0);
+      expect(res.items[0]?.id).toBe(gold.id);
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("HttpQueryDecomposer strips <think> blocks and returns empty sub_queries for single-hop prompts", async () => {
+    const fakeFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content:
+                  '<think>single hop question</think>\n```json\n{"sub_queries":[],"synonyms":["acquisition budget","procurement cost"]}\n```',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as unknown as typeof fetch;
+    const decomposer = new HttpQueryDecomposer({
+      baseUrl: "http://127.0.0.1:9/v1",
+      model: "test-think-model",
+      fetch: fakeFetch,
+    });
+    const expansion = await decomposer.expand("What was the acquisition budget for the panel?");
+    expect(expansion.subQueries).toEqual([]);
+    expect(expansion.synonyms).toEqual(["acquisition budget", "procurement cost"]);
+  });
 });

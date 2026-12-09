@@ -22,6 +22,10 @@ export interface GraphCoreNode {
   name: string;
   normalizedName: string;
   kind?: string;
+  /** Enriched entity description, when stored by the LLM layer. */
+  description?: string;
+  /** Known surface-form aliases for the entity, when enriched. */
+  aliases?: string[];
   degree: number;
   docFreq: number;
 }
@@ -32,6 +36,8 @@ export interface GraphCoreEdge {
   target: string;
   predicate: string;
   weight: number;
+  /** Human-readable relation description, when enriched. */
+  description?: string;
 }
 
 export interface GraphCoreStats {
@@ -154,6 +160,8 @@ interface NodeRow {
   name: string;
   normalized_name: string;
   kind: string | null;
+  description: string | null;
+  aliases_json: string | null;
   degree: number | null;
   doc_freq: number | null;
 }
@@ -164,6 +172,7 @@ interface EdgeRow {
   target: string;
   predicate: string;
   weight: number | null;
+  description: string | null;
 }
 
 interface EvidenceDocRow {
@@ -209,24 +218,41 @@ function placeholders(count: number): string {
   return new Array(count).fill("?").join(", ");
 }
 
+function parseAliases(raw: string | null): string[] {
+  if (typeof raw !== "string" || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
 function mapNode(row: NodeRow): GraphCoreNode {
+  const aliases = parseAliases(row.aliases_json);
+  const description = typeof row.description === "string" ? row.description.trim() : "";
   return {
     id: row.id,
     name: row.name,
     normalizedName: row.normalized_name,
     ...(row.kind ? { kind: row.kind } : {}),
+    ...(description ? { description } : {}),
+    ...(aliases.length > 0 ? { aliases } : {}),
     degree: row.degree ?? 0,
     docFreq: row.doc_freq ?? 0,
   };
 }
 
 function mapEdge(row: EdgeRow): GraphCoreEdge {
+  const description = typeof row.description === "string" ? row.description.trim() : "";
   return {
     id: row.id,
     source: row.source,
     target: row.target,
     predicate: row.predicate,
     weight: typeof row.weight === "number" && Number.isFinite(row.weight) ? row.weight : 1,
+    ...(description ? { description } : {}),
   };
 }
 
@@ -299,6 +325,8 @@ export function queryGraphCore(
             e.name AS name,
             e.normalized_name AS normalized_name,
             e.kind AS kind,
+            e.description AS description,
+            e.aliases_json AS aliases_json,
             COALESCE(d.degree, 0) AS degree,
             COALESCE(s.doc_freq, 0) AS doc_freq
      FROM entities e
@@ -326,7 +354,8 @@ export function queryGraphCore(
             from_entity_id AS source,
             to_entity_id AS target,
             predicate AS predicate,
-            COALESCE(weight, 1) AS weight
+            COALESCE(weight, 1) AS weight,
+            description AS description
      FROM relations
      WHERE scope_id = ?
        AND from_entity_id IN (${idList})
@@ -355,6 +384,8 @@ function resolveCenterEntity(
                        e.name AS name,
                        e.normalized_name AS normalized_name,
                        e.kind AS kind,
+                       e.description AS description,
+                       e.aliases_json AS aliases_json,
                        COALESCE(s.doc_freq, 0) AS doc_freq
                 FROM entities e
                 LEFT JOIN auto_entity_stats s
@@ -373,6 +404,23 @@ function resolveCenterEntity(
     normalized,
   ]);
   if (exact) return exact;
+  // Alias surface forms resolve to their canonical entity before the substring
+  // fallback, so "MOCA" lands on "Museum of Crypto Art" instead of a name stub.
+  let aliased: NodeRow | undefined;
+  try {
+    aliased = queryOne<NodeRow>(
+      db,
+      `${base} AND e.id IN (
+         SELECT entity_id FROM entity_aliases WHERE scope_id = ? AND normalized_alias = ?
+       )
+       ORDER BY doc_freq DESC LIMIT 1`,
+      [scopeId, scopeId, normalized],
+    );
+  } catch {
+    // A legacy database may predate the additive enrichment schema.
+    aliased = undefined;
+  }
+  if (aliased) return aliased;
   const pattern = `%${normalized.replace(/[\\%_]/gu, "\\$&")}%`;
   return queryOne<NodeRow>(
     db,
@@ -407,6 +455,8 @@ function neighborRows(
             e.name AS name,
             e.normalized_name AS normalized_name,
             e.kind AS kind,
+            e.description AS description,
+            e.aliases_json AS aliases_json,
             COALESCE(s.doc_freq, 0) AS doc_freq,
             agg.curated AS curated,
             agg.neighbor_weight AS neighbor_weight
@@ -590,7 +640,8 @@ export function queryGraphNeighborhood(
             from_entity_id AS source,
             to_entity_id AS target,
             predicate AS predicate,
-            COALESCE(weight, 1) AS weight
+            COALESCE(weight, 1) AS weight,
+            description AS description
      FROM relations
      WHERE scope_id = ?
        AND (

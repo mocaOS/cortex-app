@@ -482,27 +482,32 @@ function decomposePossessive(query: string): QueryDecomposition | null {
  * Only an explicit two-arm comparison may still decompose a personal query.
  */
 const FIRST_PERSON_SUBJECT = /(?:\bI\b|\b[Ww]e\b|\b[Mm]e\b|\bus\b)/u;
-const FIRST_PERSON_POSSESSIVE = /\b(?:[Mm]y|mine|[Oo]ur|ours)\b/u;
+const FIRST_PERSON_POSSESSIVE = /\b(?:my|mine|our|ours)\b/u;
 const EXPLICIT_COMPARISON_PATTERN =
-  /\b(?:compare|contrast|versus|vs\.?|differences?)\b|\bor\b/iu;
+  /\b(?:compare|contrast|versus|vs\.?)\b|\b[A-Z][A-Za-z0-9'-]*\s+or\s+[A-Z][A-Za-z0-9'-]*\b/u;
 
 /**
  * Conversational recall cues: a recall question either opens with the speaker
- * ("I was looking back at …") or asks what the assistant was told
- * ("What did I bake …", "What do we know about …"). Those, unlike a bare
- * pronoun inside a title, are the shape of a remembered episode.
+ * ("I was looking back at …"), asks what the assistant was told ("What did I
+ * bake …", "What do we know about …"), uses a lowercase first-person
+ * possessive ("What is the name of my cat?"), or uses subject "I" before a
+ * lowercase verb ("playlist I created"). Matching lowercase avoids title
+ * collisions like "How I Met Your Mother" or "My Fair Lady".
  */
-const FIRST_PERSON_OPENING = /^(?:I\b|I['’]m\b|I['’]ve\b|I['’]d\b|I['’]ll\b|[Ww]e\b)/u;
-const FIRST_PERSON_AUX = /\b(?:do|did|does|have|has|had|am|was|were|will|would|can|could|should|know)\s+(?:I|we|me|us)\b/u;
+const FIRST_PERSON_OPENING = /^(?:I\b|I['’](?:m|ve|d|ll)\b|We\b)/u;
+const FIRST_PERSON_AUX = /\b(?:do|did|does|have|has|had|am|was|were|will|would|can|could|should|know|takes?)\s+(?:I|we|me|us)\b/u;
+const FIRST_PERSON_VERB = /\bI\s+[a-z]{2,}\b/u;
 
 /** True for a personal memory question with no explicit two-arm structure. */
-function isFirstPersonPersonal(text: string): boolean {
-  if (EXPLICIT_COMPARISON_PATTERN.test(text)) return false;
-  if (!FIRST_PERSON_SUBJECT.test(text)) return false;
+export function isFirstPersonPersonal(text: string): boolean {
+  const unquoted = text.replace(/["“][^"”]{1,120}["”]/gu, "");
+  if (EXPLICIT_COMPARISON_PATTERN.test(unquoted)) return false;
+  if (FIRST_PERSON_POSSESSIVE.test(unquoted)) return true;
+  if (!FIRST_PERSON_SUBJECT.test(unquoted)) return false;
   return (
-    FIRST_PERSON_POSSESSIVE.test(text) ||
-    FIRST_PERSON_OPENING.test(text) ||
-    FIRST_PERSON_AUX.test(text)
+    FIRST_PERSON_OPENING.test(unquoted) ||
+    FIRST_PERSON_AUX.test(unquoted) ||
+    FIRST_PERSON_VERB.test(unquoted)
   );
 }
 
@@ -630,10 +635,13 @@ export class HttpQueryDecomposer implements QueryDecomposer {
     const text = clampText(query);
     if (text.length === 0) return { subQueries: [], synonyms: [] };
     const content = await this.completeJson(
-      "Decompose the user's question into 2-3 atomic retrieval sub-queries " +
-        "ordered innermost concrete clause first, outer relations next, and list " +
-        "3-5 key technical or bilingual synonym terms that would retrieve the " +
-        "same claim (e.g. \"heart attack\" for \"myocardial infarction\"). " +
+      "Only if the user's question requires multi-hop reasoning across multiple documents " +
+        "or comparing multiple distinct entities, decompose it into 2-3 atomic retrieval " +
+        "sub-queries ordered innermost concrete clause first, outer relations next. If it is " +
+        "a direct single-hop factual, temporal, or thematic question answerable without " +
+        "chaining an intermediate entity, return an empty sub_queries list []. In both cases, " +
+        "list 3-5 key technical or bilingual synonym terms that would retrieve the same claim " +
+        '(e.g. "heart attack" for "myocardial infarction"). ' +
         'Reply as JSON: {"sub_queries": ["..."], "synonyms": ["..."]}.',
       text,
     );
@@ -723,8 +731,14 @@ export class HttpQueryDecomposer implements QueryDecomposer {
         throw new Error(`HttpQueryDecomposer: HTTP ${response.status} ${await response.text()}`);
       }
       const payload = (await response.json()) as ChatCompletionPayload;
-      const content = payload.choices?.[0]?.message?.content ?? "";
-      return typeof content === "string" ? content : "";
+      const raw = payload.choices?.[0]?.message?.content ?? "";
+      if (typeof raw !== "string") return "";
+      return raw
+        .replace(/<think>[\s\S]*?<\/think>/giu, "")
+        .trim()
+        .replace(/^```(?:json)?\s*/iu, "")
+        .replace(/\s*```\s*$/u, "")
+        .trim();
     } finally {
       clearTimeout(timer);
     }

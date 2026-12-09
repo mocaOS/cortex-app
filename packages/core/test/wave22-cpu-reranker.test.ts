@@ -1,0 +1,269 @@
+/**
+ * Wave 22B — built-in CPU reranker and optional local ONNX cross-encoder.
+ *
+ * The CPU reranker is exercised on a realistic "who is this person?" mix: a
+ * substantive biography, a scattered distant mention, a tiny image caption and
+ * garbled symbol soup. The ONNX reranker runs with an injected mock pipeline
+ * (zero network downloads) plus the missing-dependency fallback paths.
+ */
+
+import { describe, expect, test } from "bun:test";
+
+import {
+  CpuCrossFeatureReranker,
+  isCpuRerankerId,
+  ONNX_RERANKER_PRESETS,
+  OnnxLocalReranker,
+  type OnnxRerankerPipelineFactory,
+} from "../src/cpu-reranker.ts";
+import { extractQueryFocusedExcerpt, HttpReranker } from "../src/reranker.ts";
+
+const QUERY = "Colborn Bell founder of the Museum of Crypto Art";
+
+const BIOGRAPHY =
+  "## Colborn Bell\n\n" +
+  "Colborn Bell is the founder and director of the Museum of Crypto Art (MOCA), " +
+  "a digital museum that curates and exhibits crypto art. He has spent more than " +
+  "a decade building a public collection and writing about the cultural value of " +
+  "on-chain art.";
+
+const FILLER =
+  "The panel drifted through scheduling, catering, travel logistics and seating. ".repeat(20);
+
+const SCATTERED =
+  "## Meeting notes\n\n" +
+  "Colborn Bell appears once at the very top of these notes. " +
+  FILLER +
+  "Much later the notes mention the Museum of Crypto Art and its founder, " +
+  "without any further context about the person behind it.";
+
+const CAPTION = "*SHITTY ART, courtesy of Colborn Bell*";
+
+const SOUP =
+  "@@@ ### !!! $$$ %%% ^^^ &&& *** ".repeat(10) +
+  " colborn " +
+  "@@@ ### !!! $$$ ".repeat(2) +
+  " bell museum crypto art founder " +
+  "^^^ &&& *** ??? ".repeat(2);
+
+function docs(): string[] {
+  return [BIOGRAPHY, SCATTERED, CAPTION, SOUP];
+}
+
+describe("CpuCrossFeatureReranker", () => {
+  test("ranks the exact-phrase, tight-proximity biography above scattered mentions and captions", async () => {
+    const reranker = new CpuCrossFeatureReranker();
+    const results = await reranker.rerank(QUERY, docs());
+
+    expect(results).toHaveLength(4);
+    // Bio first; scattered and caption both strictly below it.
+    expect(results[0]?.index).toBe(0);
+    const score = (index: number): number =>
+      results.find((result) => result.index === index)?.score ?? 0;
+    expect(score(0)).toBeGreaterThan(score(1));
+    expect(score(0)).toBeGreaterThan(score(2));
+    // Garbled symbol soup is demoted to the bottom.
+    expect(results.at(-1)?.index).toBe(3);
+    expect(score(3)).toBeLessThan(score(2));
+  });
+
+  test("is deterministic and honors topN", async () => {
+    const reranker = new CpuCrossFeatureReranker();
+    const first = await reranker.rerank(QUERY, docs());
+    const second = await reranker.rerank(QUERY, docs());
+    expect(second).toEqual(first);
+
+    const topTwo = await reranker.rerank(QUERY, docs(), 2);
+    expect(topTwo).toHaveLength(2);
+    expect(topTwo).toEqual(first.slice(0, 2));
+  });
+
+  test("returns an empty result for no documents and stable scores for a stopword-only query", async () => {
+    const reranker = new CpuCrossFeatureReranker();
+    expect(await reranker.rerank(QUERY, [])).toEqual([]);
+
+    const results = await reranker.rerank("what is it?", ["first", "second"]);
+    expect(results.map((result) => result.index)).toEqual([0, 1]);
+    expect(results.every((result) => result.score === 0)).toBe(true);
+  });
+
+  test("reranks 40 realistic 1,200-char passages in under 50 ms", async () => {
+    const words = [
+      "policy",
+      "governance",
+      "registry",
+      "evidence",
+      "citation",
+      "decision",
+      "meeting",
+      "approval",
+      "ownership",
+      "timeline",
+      "context",
+      "artifact",
+      "review",
+      "scope",
+      "audit",
+    ];
+    const passages: string[] = [];
+    for (let index = 0; index < 40; index += 1) {
+      let text = `## Passage ${index}\n\n`;
+      let cursor = index;
+      while (text.length < 1_200) {
+        cursor = (cursor * 7 + 11 + text.length) % words.length;
+        text += `${words[cursor] ?? "evidence"} `;
+      }
+      passages.push(text.slice(0, 1_200));
+    }
+
+    const reranker = new CpuCrossFeatureReranker();
+    const started = performance.now();
+    const results = await reranker.rerank(QUERY, passages);
+    const elapsed = performance.now() - started;
+
+    expect(results).toHaveLength(40);
+    expect(elapsed).toBeLessThan(50);
+  });
+});
+
+function overlapPipeline(): OnnxRerankerPipelineFactory {
+  return async () =>
+    async (pairs) =>
+      pairs.map(([query, document]) => {
+        const queryTokens = new Set(query.toLowerCase().split(/\s+/u).filter(Boolean));
+        const hits = document
+          .toLowerCase()
+          .split(/\s+/u)
+          .filter((token) => queryTokens.has(token)).length;
+        const relevance = Math.min(1, hits / Math.max(1, queryTokens.size));
+        return [
+          { label: "LABEL_0", score: 1 - relevance },
+          { label: "LABEL_1", score: relevance },
+        ];
+      });
+}
+
+describe("OnnxLocalReranker", () => {
+  test("scores through an injected mock pipeline and respects topN", async () => {
+    const reranker = new OnnxLocalReranker({
+      preset: "ms-marco-minilm",
+      pipelineFactory: overlapPipeline(),
+    });
+    expect(reranker.id).toBe("onnx-rerank:Xenova/ms-marco-MiniLM-L-6-v2");
+    expect(ONNX_RERANKER_PRESETS["ms-marco-minilm"]?.model).toBe(
+      "Xenova/ms-marco-MiniLM-L-6-v2",
+    );
+
+    const documents = ["alpha beta gamma", "alpha", "beta", "unrelated"];
+    const all = await reranker.rerank("alpha beta gamma", documents);
+    expect(all[0]?.index).toBe(0);
+    expect(all.map((result) => result.score)).toEqual([...all.map((result) => result.score)].sort((a, b) => b - a));
+
+    const topTwo = await reranker.rerank("alpha beta gamma", documents, 2);
+    expect(topTwo).toHaveLength(2);
+    expect(topTwo[0]?.index).toBe(0);
+  });
+
+  test("falls back to the CPU reranker when @huggingface/transformers is missing", async () => {
+    const reranker = new OnnxLocalReranker({
+      preset: "ms-marco-minilm",
+      loadModule: async () => {
+        throw new Error("Cannot find module '@huggingface/transformers'");
+      },
+    });
+    const cpu = new CpuCrossFeatureReranker();
+    const [onnxResults, cpuResults] = await Promise.all([
+      reranker.rerank(QUERY, docs()),
+      cpu.rerank(QUERY, docs()),
+    ]);
+    expect(onnxResults).toEqual(cpuResults);
+    expect(onnxResults[0]?.index).toBe(0);
+  });
+
+  test("throws one actionable error when fallbackToCpu is disabled", async () => {
+    const reranker = new OnnxLocalReranker({
+      preset: "ms-marco-minilm",
+      fallbackToCpu: false,
+      loadModule: async () => {
+        throw new Error("Cannot find module '@huggingface/transformers'");
+      },
+    });
+    try {
+      await reranker.rerank(QUERY, docs());
+      throw new Error("expected rerank to reject");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      expect(message).toContain("@huggingface/transformers");
+      expect(message).toContain("fallbackToCpu");
+    }
+  });
+
+  test("requires a preset or model id", () => {
+    expect(() => new OnnxLocalReranker()).toThrow(/preset or model id/u);
+  });
+});
+
+describe("isCpuRerankerId", () => {
+  test("recognizes local CPU and ONNX reranker ids only", () => {
+    expect(isCpuRerankerId("rerank:cpu-cross-v1")).toBe(true);
+    expect(isCpuRerankerId("onnx-rerank:Xenova/ms-marco-MiniLM-L-6-v2")).toBe(true);
+    expect(isCpuRerankerId("rerank:cross-encoder/ms-marco")).toBe(false);
+    expect(isCpuRerankerId("")).toBe(false);
+    expect(isCpuRerankerId(null)).toBe(false);
+    expect(isCpuRerankerId(undefined)).toBe(false);
+  });
+});
+
+describe("HttpReranker length guard & query-focused excerpt", () => {
+  test("extractQueryFocusedExcerpt preserves header and surfaces a late-session match", () => {
+    const header = "Session 2023-05-21 — coworker birthday planning.\n";
+    const filler = "General unrelated chit-chat about weather and errands. ".repeat(220);
+    const needle = "I bought four stoneware coffee mugs for my coworkers at $18 each.";
+    const longDoc = `${header}${filler}${needle} ${filler.slice(0, 1000)}`;
+    expect(longDoc.length).toBeGreaterThan(10_000);
+
+    const excerpt = extractQueryFocusedExcerpt(
+      "How much did I spend on each coffee mug for my coworkers?",
+      longDoc,
+      3_200,
+    );
+    expect(excerpt.length).toBeLessThanOrEqual(3_200);
+    expect(excerpt).toContain("Session 2023-05-21");
+    expect(excerpt).toContain("$18 each");
+  });
+
+  test("HttpReranker clamps oversized docs and retries once tighter on 502/400", async () => {
+    const sentLengths: number[][] = [];
+    let attempt = 0;
+    const fakeFetch = (async (_url: string, init: RequestInit) => {
+      attempt += 1;
+      const body = JSON.parse(String(init.body)) as { documents: string[] };
+      sentLengths.push(body.documents.map((doc) => doc.length));
+      if (attempt === 1) {
+        return new Response("context overflow", { status: 502 });
+      }
+      return new Response(
+        JSON.stringify({
+          results: [
+            { index: 1, relevance_score: 0.91 },
+            { index: 0, relevance_score: 0.22 },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const reranker = new HttpReranker({
+      baseUrl: "http://127.0.0.1:9/v1",
+      model: "test-rerank",
+      maxDocChars: 3_200,
+      fetch: fakeFetch,
+    });
+    const docsIn = ["short filler ".repeat(1_000), "coffee mug price $18 ".repeat(500)];
+    const results = await reranker.rerank("coffee mug price", docsIn);
+    expect(attempt).toBe(2);
+    expect(sentLengths[0]!.every((len) => len <= 3_200)).toBe(true);
+    expect(sentLengths[1]!.every((len) => len <= 1_600)).toBe(true);
+    expect(results[0]?.index).toBe(1);
+  });
+});

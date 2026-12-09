@@ -1,0 +1,290 @@
+/**
+ * High-throughput parallel vector re-embedder for one scope.
+ *
+ * Backfills the `vectors` table (binary + int8 + float32) for active evidence
+ * and beliefs, resumable and incremental: unless `force` is set, rows that
+ * already carry a vector for the current `embedder.id` (and dimension) are
+ * skipped, so a second run is instant. Embedding runs in batches with several
+ * `embedBatch()` requests in flight; each resolved batch is written through the
+ * `WriteGateway` transaction, which also keeps the `InMemoryVectorIndex` cache
+ * in sync. Every embedded row is stamped with `embedder_id` / `dim` so `/v1/recall`
+ * knows its exact vector space.
+ *
+ * Crypto-shredded evidence has a NULL plaintext column; pass
+ * `resolveEvidenceContent` (usually `engine.getEvidence(id)?.content`) to
+ * decrypt it. Rows that stay unresolved are counted as `skipped`.
+ *
+ * Media-bearing evidence is embedded from its text (and caption when the
+ * resolved content includes it); multimodal embedding stays on the write path.
+ */
+
+import {
+  float32ToBytes,
+  int8ToBytes,
+  quantizeBinary,
+  quantizeInt8,
+  uint32ToBytes,
+  type Embedder,
+} from "./embedder.ts";
+import type { WriteGateway } from "./gateway.ts";
+
+export interface ReembedProgress {
+  scopeId: string;
+  total: number;
+  processed: number;
+  embedded: number;
+  skipped: number;
+  failed: number;
+  embedderId: string;
+  dim: number;
+  elapsedMs: number;
+}
+
+export interface ReembedOptions {
+  /** Batch size per embedBatch() call (default 32, clamped 1..128). */
+  batchSize?: number;
+  /** Concurrent in-flight embedBatch() requests (default 4, clamped 1..64). */
+  concurrency?: number;
+  /** Re-embed even rows that already have a vector for the current embedderId (default false). */
+  force?: boolean;
+  /** Optional decryption resolver for evidence rows whose plaintext content column is NULL. */
+  resolveEvidenceContent?: (id: string, rawContent: string | null) => string | null;
+  onProgress?: (progress: ReembedProgress) => void;
+  signal?: AbortSignal;
+}
+
+export interface ReembedRequest extends ReembedOptions {
+  gateway: WriteGateway;
+  embedder: Embedder;
+  scopeId: string;
+}
+
+const DEFAULT_BATCH_SIZE = 32;
+const MAX_BATCH_SIZE = 128;
+const DEFAULT_CONCURRENCY = 4;
+const MAX_CONCURRENCY = 64;
+
+type OwnerType = "evidence" | "belief";
+
+interface ReembedItem {
+  ownerType: OwnerType;
+  ownerId: string;
+  text: string;
+}
+
+interface EvidenceScanRow {
+  id: string;
+  content: string | null;
+  crypto_shred: number;
+}
+
+interface BeliefScanRow {
+  id: string;
+  content: string;
+}
+
+function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+/**
+ * `beliefs` predates the stamped-embedder columns, and `reembed.ts` must not
+ * edit the gateway schema; add them once, additively, before stamping beliefs.
+ */
+function ensureBeliefStampColumns(gateway: WriteGateway): void {
+  const columns = new Set(
+    gateway.all<{ name: string }>("PRAGMA table_info(beliefs)").map((row) => row.name),
+  );
+  if (!columns.has("embedder_id")) gateway.run("ALTER TABLE beliefs ADD COLUMN embedder_id TEXT");
+  if (!columns.has("dim")) gateway.run("ALTER TABLE beliefs ADD COLUMN dim INTEGER");
+}
+
+export async function reembedScopeVectors(request: ReembedRequest): Promise<ReembedProgress> {
+  const { gateway, embedder, scopeId } = request;
+  const initiatedAt = Date.now();
+  const batchSize = clampInt(request.batchSize, DEFAULT_BATCH_SIZE, 1, MAX_BATCH_SIZE);
+  const concurrency = clampInt(request.concurrency, DEFAULT_CONCURRENCY, 1, MAX_CONCURRENCY);
+  const force = request.force === true;
+  const signal = request.signal;
+
+  ensureBeliefStampColumns(gateway);
+
+  const evidenceRows = gateway.all<EvidenceScanRow>(
+    `SELECT id, content, crypto_shred FROM evidence
+      WHERE scope_id = ? AND status = 'active' AND expired_at IS NULL
+      ORDER BY seq`,
+    [scopeId],
+  );
+  const beliefRows = gateway.all<BeliefScanRow>(
+    `SELECT id, content FROM beliefs
+      WHERE scope_id = ? AND standing NOT IN ('retracted','superseded') AND expired_at IS NULL
+      ORDER BY seq`,
+    [scopeId],
+  );
+  const total = evidenceRows.length + beliefRows.length;
+
+  // One query for the whole scope: resume is a map lookup, not a per-row read.
+  const existing = new Map<string, { embedderId: string; dim: number }>();
+  if (!force) {
+    for (const row of gateway.all<{ owner_id: string; embedder_id: string; dim: number }>(
+      "SELECT owner_id, embedder_id, dim FROM vectors WHERE scope_id = ?",
+      [scopeId],
+    )) {
+      existing.set(row.owner_id, { embedderId: row.embedder_id, dim: row.dim });
+    }
+  }
+
+  const queue: ReembedItem[] = [];
+  let skipped = 0;
+
+  const isAlreadyEmbedded = (ownerId: string): boolean => {
+    const prior = existing.get(ownerId);
+    if (!prior) return false;
+    if (force) return false;
+    if (prior.embedderId !== embedder.id) return false;
+    // A stamped id with a different width is a stale space; re-embed it.
+    return embedder.dim <= 0 || prior.dim === embedder.dim;
+  };
+
+  for (const row of evidenceRows) {
+    if (isAlreadyEmbedded(row.id)) {
+      skipped += 1;
+      continue;
+    }
+    let text: string | null = row.content;
+    if (text === null && request.resolveEvidenceContent) {
+      try {
+        text = request.resolveEvidenceContent(row.id, row.content);
+      } catch {
+        text = null;
+      }
+    }
+    if (text === null || text.length === 0) {
+      skipped += 1;
+      continue;
+    }
+    queue.push({ ownerType: "evidence", ownerId: row.id, text });
+  }
+  for (const row of beliefRows) {
+    if (isAlreadyEmbedded(row.id)) {
+      skipped += 1;
+      continue;
+    }
+    if (row.content === null || row.content.length === 0) {
+      skipped += 1;
+      continue;
+    }
+    queue.push({ ownerType: "belief", ownerId: row.id, text: row.content });
+  }
+
+  let processed = 0;
+  let embedded = 0;
+  let failed = 0;
+  let resolvedDim = embedder.dim;
+  let lastSignature = "";
+
+  const snapshot = (): ReembedProgress => ({
+    scopeId,
+    total,
+    processed,
+    embedded,
+    skipped,
+    failed,
+    embedderId: embedder.id,
+    dim: resolvedDim,
+    elapsedMs: Date.now() - initiatedAt,
+  });
+
+  const emit = (forceEmit = false): void => {
+    const signature = `${processed}|${embedded}|${skipped}|${failed}`;
+    if (!forceEmit && signature === lastSignature) return;
+    lastSignature = signature;
+    request.onProgress?.(snapshot());
+  };
+
+  const runBatch = async (batch: ReembedItem[]): Promise<void> => {
+    let vectors: Float32Array[];
+    try {
+      vectors = await embedder.embedBatch(batch.map((item) => item.text));
+    } catch {
+      processed += batch.length;
+      failed += batch.length;
+      emit();
+      return;
+    }
+    if (vectors.length !== batch.length) {
+      processed += batch.length;
+      failed += batch.length;
+      emit();
+      return;
+    }
+    const written: Array<{ item: ReembedItem; vector: Float32Array }> = [];
+    for (let i = 0; i < batch.length; i += 1) {
+      const item = batch[i] as ReembedItem;
+      const vector = vectors[i];
+      if (!vector || vector.length === 0) continue;
+      if (embedder.dim > 0 && vector.length !== embedder.dim) continue;
+      written.push({ item, vector });
+    }
+    failed += batch.length - written.length;
+    if (written.length > 0) {
+      try {
+        gateway.transaction(() => {
+          for (const { item, vector } of written) {
+            const dim = vector.length;
+            // `insertVector` is the gateway's INSERT OR REPLACE upsert and also
+            // updates the in-memory bit-vector cache atomically.
+            gateway.insertVector({
+              ownerType: item.ownerType,
+              ownerId: item.ownerId,
+              scopeId,
+              embedderId: embedder.id,
+              dim,
+              binary: uint32ToBytes(quantizeBinary(vector)),
+              int8: int8ToBytes(quantizeInt8(vector)),
+              float: float32ToBytes(vector),
+            });
+            const table = item.ownerType === "evidence" ? "evidence" : "beliefs";
+            gateway.run(`UPDATE ${table} SET embedder_id = ?, dim = ? WHERE id = ?`, [
+              embedder.id,
+              dim,
+              item.ownerId,
+            ]);
+            resolvedDim = dim;
+          }
+        });
+        embedded += written.length;
+      } catch {
+        failed += written.length;
+      }
+    }
+    processed += batch.length;
+    emit();
+  };
+
+  const batches: ReembedItem[][] = [];
+  for (let i = 0; i < queue.length; i += batchSize) {
+    batches.push(queue.slice(i, i + batchSize));
+  }
+
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      if (signal?.aborted) return;
+      const index = cursor;
+      cursor += 1;
+      const batch = batches[index];
+      if (!batch) return;
+      await runBatch(batch);
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, Math.max(1, batches.length)) }, () => worker()),
+  );
+
+  const final = snapshot();
+  emit(true);
+  return final;
+}

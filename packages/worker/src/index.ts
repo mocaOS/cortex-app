@@ -22,10 +22,22 @@ export {
 } from "./worker.ts";
 
 export {
+  COMMUNITY_SUMMARY_SYSTEM_PROMPT,
+  GRAPH_EXTRACT_SYSTEM_PROMPT,
+  GraphEnrichmentWorker,
+  ensureGraphEnrichmentSchema,
+  type GraphEnrichmentOptions,
+  type GraphEnrichmentPhase,
+  type GraphEnrichmentProgress,
+  type GraphEnrichmentResult,
+} from "./enricher.ts";
+
+export {
   CompilerLlmError,
   OpenAICompatibleCompilerClient,
   estimateTokenCount,
   extractJsonFromText,
+  stripThinkingBlocks,
   type CompilerFetch,
   type CompilerLlmClient,
   type CompilerLlmCompletion,

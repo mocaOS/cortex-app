@@ -635,6 +635,8 @@ export interface GraphInspectResult {
     cohesion: number;
     entityNames: string[];
     evidenceIds: string[];
+    /** Human-readable LLM community summary, when one was stored for this cluster. */
+    summary?: string;
   }>;
   stats: {
     evidence: number;
@@ -681,6 +683,8 @@ export interface EntityLookupNeighbor {
   kind?: string;
   predicate: string;
   weight: number;
+  /** Human-readable description of the connecting relation, when enriched. */
+  description?: string;
 }
 
 export interface EntityLookupEvidence {
@@ -697,6 +701,10 @@ export interface EntityLookupMatch {
   name: string;
   normalizedName: string;
   kind?: string;
+  /** Enriched entity description, when one was stored by the LLM layer. */
+  description?: string;
+  /** Known surface-form aliases, when the entity was enriched. */
+  aliases?: string[];
   docFreq: number;
   relationCount: number;
   neighbors: EntityLookupNeighbor[];
@@ -717,6 +725,8 @@ export interface CommunitySearchHit {
   score: number;
   entityNames: string[];
   evidenceIds: string[];
+  /** Human-readable LLM community summary, when one was stored for this cluster. */
+  summary?: string;
 }
 
 export interface CommunitySearchResult {
@@ -811,6 +821,11 @@ export interface CortexEngineOptions {
   queryDecomposer?: import("./decompose.ts").QueryDecomposer;
   /** Optional pre-warmed vector index (one is built on open when omitted). */
   vectorIndex?: import("./vector-index.ts").InMemoryVectorIndex;
+  /**
+   * Concurrent in-flight `embedBatch()` calls during `recordEvidenceBatch()`
+   * (default 4, clamped 1–64).
+   */
+  embedConcurrency?: number;
 }
 
 /** Structured, machine-readable engine failure. */

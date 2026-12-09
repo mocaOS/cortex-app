@@ -65,6 +65,32 @@ export interface OpenAICompatibleCompilerClientOptions {
   /** Injectable fetch for tests and for runtimes with a custom dispatcher. */
   fetch?: CompilerFetch;
   headers?: Record<string, string>;
+  /**
+   * Ask a hybrid-reasoning model (Qwen3, DeepSeek-R1, GLM, …) to skip its
+   * thinking phase for structured extraction. Sent as
+   * `chat_template_kwargs: { enable_thinking: false }`; an endpoint that
+   * rejects the parameter is retried once without it and the client remembers
+   * the rejection. Default `true`.
+   */
+  disableThinking?: boolean;
+}
+
+/**
+ * Drops `<think>…</think>` / `<thinking>…</thinking>` reasoning blocks that
+ * hybrid models prepend to a JSON answer, so the structured parse sees only
+ * the payload.
+ */
+export function stripThinkingBlocks(text: string): string {
+  return text
+    .replace(/<think(?:ing)?(?:\s[^>]*)?>[\s\S]*?<\/think(?:ing)?>/gi, "")
+    .trim();
+}
+
+/** True when a 400/422 body names the optional thinking parameter. */
+function rejectsChatTemplateKwargs(status: number, body: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  const lower = body.toLowerCase();
+  return lower.includes("chat_template_kwargs") || lower.includes("enable_thinking");
 }
 
 /** Rough, deliberately conservative token estimate used for budget reservations. */
@@ -186,6 +212,12 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
   private readonly temperature: number;
   private readonly fetchImpl: CompilerFetch;
   private readonly extraHeaders: Record<string, string>;
+  private readonly disableThinking: boolean;
+  /**
+   * `null` until the endpoint has answered once; `false` once it rejected
+   * `chat_template_kwargs`, so later calls skip the doomed parameter.
+   */
+  private thinkingFlagAccepted: boolean | null = null;
 
   constructor(options: OpenAICompatibleCompilerClientOptions) {
     if (!options || typeof options.baseUrl !== "string" || options.baseUrl.trim().length === 0) {
@@ -216,6 +248,7 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
     this.temperature = options.temperature ?? 0;
     this.fetchImpl = options.fetch ?? globalThis.fetch;
     this.extraHeaders = options.headers ?? {};
+    this.disableThinking = options.disableThinking !== false;
 
     if (typeof this.fetchImpl !== "function") {
       throw new CompilerLlmError(
@@ -230,9 +263,6 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
     userPrompt: string,
     maxTokens = 1_024,
   ): Promise<CompilerLlmCompletion> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-
     const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: "application/json",
@@ -242,31 +272,66 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
       headers.authorization = `Bearer ${this.apiKey}`;
     }
 
-    try {
-      const response = await this.fetchImpl(this.url, {
-        method: "POST",
-        headers,
-        signal: controller.signal,
-        body: JSON.stringify({
-          model: this.model,
-          temperature: this.temperature,
-          max_tokens: Math.max(1, Math.floor(maxTokens)),
-          response_format: { type: "json_object" },
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-        }),
-      });
+    // First attempt carries the thinking-off flag unless this endpoint already
+    // rejected it; the fallback retry runs exactly once.
+    let includeThinkingFlag = this.disableThinking && this.thinkingFlagAccepted !== false;
 
-      const text = await response.text();
-      if (!response.ok) {
+    for (let attempt = 0; ; attempt += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      let text: string;
+      let status: number;
+      try {
+        const response = await this.fetchImpl(this.url, {
+          method: "POST",
+          headers,
+          signal: controller.signal,
+          body: JSON.stringify({
+            model: this.model,
+            temperature: this.temperature,
+            max_tokens: Math.max(1, Math.floor(maxTokens)),
+            response_format: { type: "json_object" },
+            ...(includeThinkingFlag
+              ? { chat_template_kwargs: { enable_thinking: false } }
+              : {}),
+            messages: [
+              { role: "system", content: systemPrompt },
+              { role: "user", content: userPrompt },
+            ],
+          }),
+        });
+        status = response.status;
+        text = await response.text();
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") {
+          throw new CompilerLlmError(
+            "llm.timeout",
+            `compiler endpoint timed out after ${this.timeoutMs}ms`,
+            { endpoint: this.endpointLabel, model: this.model },
+          );
+        }
+        throw new CompilerLlmError(
+          "llm.transport_error",
+          error instanceof Error ? error.message : String(error),
+          { endpoint: this.endpointLabel, model: this.model },
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (status < 200 || status >= 300) {
+        if (includeThinkingFlag && attempt === 0 && rejectsChatTemplateKwargs(status, text)) {
+          this.thinkingFlagAccepted = false;
+          includeThinkingFlag = false;
+          continue;
+        }
         throw new CompilerLlmError(
           "llm.http_error",
-          `compiler endpoint answered HTTP ${response.status}`,
-          { status: response.status, body: text.slice(0, 500) },
+          `compiler endpoint answered HTTP ${status}`,
+          { status, body: text.slice(0, 500) },
         );
       }
+      if (includeThinkingFlag) this.thinkingFlagAccepted = true;
 
       const payload = tryParseJson(text);
       if (!payload.ok) {
@@ -275,26 +340,10 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
         });
       }
 
-      const content = extractMessageContent(payload.value);
+      const content = stripThinkingBlocks(extractMessageContent(payload.value));
       const json = extractJsonFromText(content);
       const usage = normalizeUsage(payload.value, `${systemPrompt}\n${userPrompt}`, content);
       return { json, usage };
-    } catch (error) {
-      if (error instanceof CompilerLlmError) throw error;
-      if (error instanceof Error && error.name === "AbortError") {
-        throw new CompilerLlmError(
-          "llm.timeout",
-          `compiler endpoint timed out after ${this.timeoutMs}ms`,
-          { endpoint: this.endpointLabel, model: this.model },
-        );
-      }
-      throw new CompilerLlmError(
-        "llm.transport_error",
-        error instanceof Error ? error.message : String(error),
-        { endpoint: this.endpointLabel, model: this.model },
-      );
-    } finally {
-      clearTimeout(timer);
     }
   }
 }
