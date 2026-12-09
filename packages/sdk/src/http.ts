@@ -10,16 +10,26 @@ import {
   DEFAULT_PRIVATE_SCOPE_ID,
 } from "@mocaos/cortex-core";
 import type {
+  ApiKeyRecord,
   ApprovalResult,
   BeliefRecord,
+  CommunitySearchResult,
+  CreateApiKeyInput,
+  CreateApiKeyResult,
   CreateScopeInput,
+  EntityLookupResult,
   EvidenceRecord,
+  ForgetBySourceResult,
   ForgetResult,
+  GraphCoreResult,
   GraphInspectQuery,
   GraphInspectResult,
+  GraphNeighborhoodResult,
   PrincipalKeypair,
   RecallResponse,
+  ScopeDocumentsResult,
   ScopeRecord,
+  UpdateApiKeyInput,
   VerifyAuditResult,
   WatchRecord,
   WhyNode,
@@ -30,12 +40,21 @@ import type {
 import {
   SDK_VERSION,
   type AssertInput,
+  type CommunitySearchOptions,
+  type ConnectGithubSourceInput,
   type CortexClientInterface,
   type CortexHealth,
   type CortexHttpOptions,
   type CuratorCredential,
+  type DeleteDocumentOptions,
   type ForgetRequest,
+  type GithubSourceRecord,
+  type GraphCoreInput,
+  type GraphNeighborhoodInput,
   type HttpFetch,
+  type ListApiKeysOptions,
+  type ListDocumentsOptions,
+  type LookupEntityOptions,
   type RecallInput,
   type RecordInput,
   type WatchInput,
@@ -282,6 +301,105 @@ export class CortexHttpClient implements CortexClientInterface {
     return result.why;
   }
 
+  /** `GET /v1/graph/core` — highest-degree connected entities plus real edges. */
+  async graphCore(options: GraphCoreInput = {}): Promise<GraphCoreResult> {
+    const params: Record<string, string | number | boolean | undefined> = {
+      scope: options.scope ?? this.defaultScopeId,
+      limit: options.limit,
+      connectedOnly: options.connectedOnly,
+    };
+    const payload = await this.request<unknown>("GET", `/v1/graph/core${queryString(params)}`);
+    return unwrapOne<GraphCoreResult>(payload, ["core", "result"]);
+  }
+
+  /** `GET /v1/graph/neighborhood` — lazy one-hop expansion around one entity. */
+  async graphNeighborhood(options: GraphNeighborhoodInput = {}): Promise<GraphNeighborhoodResult> {
+    const params: Record<string, string | number | boolean | undefined> = {
+      scope: options.scope ?? this.defaultScopeId,
+      entityId: options.entityId,
+      entity: options.entity,
+      limit: options.limit,
+      existingIds:
+        options.existingIds && options.existingIds.length > 0
+          ? options.existingIds.join(",")
+          : undefined,
+    };
+    const payload = await this.request<unknown>(
+      "GET",
+      `/v1/graph/neighborhood${queryString(params)}`,
+    );
+    return unwrapOne<GraphNeighborhoodResult>(payload, ["neighborhood", "result"]);
+  }
+
+  /** `GET /v1/graph/entity?q=` — indexed entity lookup with evidence passages. */
+  async lookupEntity(query: string, options: LookupEntityOptions = {}): Promise<EntityLookupResult> {
+    const params: Record<string, string | number | boolean | undefined> = {
+      scope: options.scope ?? this.defaultScopeId,
+      q: query,
+      limit: options.limit,
+      neighborLimit: options.neighborLimit,
+      evidenceLimit: options.evidenceLimit,
+    };
+    const payload = await this.request<unknown>("GET", `/v1/graph/entity${queryString(params)}`);
+    return unwrapOne<EntityLookupResult>(payload, ["entity", "result"]);
+  }
+
+  /** `GET /v1/graph/communities/search?q=` — thematic community search. */
+  async searchCommunities(
+    query: string,
+    options: CommunitySearchOptions = {},
+  ): Promise<CommunitySearchResult> {
+    const params: Record<string, string | number | boolean | undefined> = {
+      scope: options.scope ?? this.defaultScopeId,
+      q: query,
+      limit: options.limit,
+    };
+    const payload = await this.request<unknown>(
+      "GET",
+      `/v1/graph/communities/search${queryString(params)}`,
+    );
+    return unwrapOne<CommunitySearchResult>(payload, ["communities", "result"]);
+  }
+
+  // ---- documents ----
+
+  /** `GET /v1/documents` — one row per distinct active source document. */
+  async listDocuments(options: ListDocumentsOptions = {}): Promise<ScopeDocumentsResult> {
+    const params: Record<string, string | number | boolean | undefined> = {
+      scope: options.scope ?? this.defaultScopeId,
+      q: options.query,
+      sourceType: options.sourceType,
+      limit: options.limit,
+      offset: options.offset,
+    };
+    const payload = await this.request<unknown>("GET", `/v1/documents${queryString(params)}`);
+    const obj = asObject(payload);
+    if (obj && Array.isArray(obj.documents)) {
+      return {
+        scopeId: typeof obj.scopeId === "string" ? obj.scopeId : (options.scope ?? this.defaultScopeId),
+        total: typeof obj.total === "number" ? obj.total : obj.documents.length,
+        offset: typeof obj.offset === "number" ? obj.offset : (options.offset ?? 0),
+        limit: typeof obj.limit === "number" ? obj.limit : (options.limit ?? obj.documents.length),
+        documents: obj.documents as ScopeDocumentsResult["documents"],
+      };
+    }
+    return unwrapOne<ScopeDocumentsResult>(payload, ["result"]);
+  }
+
+  /** `DELETE /v1/documents` — retracts every chunk of one document. */
+  async deleteDocument(
+    sourceUri: string,
+    options: DeleteDocumentOptions = {},
+  ): Promise<ForgetBySourceResult> {
+    const body = withoutUndefined({
+      scopeId: options.scope ?? this.defaultScopeId,
+      sourceUri,
+      reason: options.reason,
+    });
+    const payload = await this.request<unknown>("DELETE", "/v1/documents", body);
+    return unwrapOne<ForgetBySourceResult>(payload, ["forget", "result"]);
+  }
+
   // ---- scopes ----
 
   async listScopes(): Promise<ScopeRecord[]> {
@@ -415,6 +533,106 @@ export class CortexHttpClient implements CortexClientInterface {
     };
     const payload = await this.request<unknown>("POST", "/v1/work", body);
     return unwrapOne<WorkOrder>(payload, ["workOrder", "work_order", "result"]);
+  }
+
+  // ---- scoped API keys (admin surface) ----
+
+  /** `GET /v1/keys` — key metadata only; raw secrets are never returned. */
+  async listApiKeys(options: ListApiKeysOptions = {}): Promise<ApiKeyRecord[]> {
+    const query = options.includeRevoked
+      ? queryString({ includeRevoked: true })
+      : "";
+    const payload = await this.request<unknown>("GET", `/v1/keys${query}`);
+    return unwrapList<ApiKeyRecord>(payload, ["keys", "items", "result"]);
+  }
+
+  /** `POST /v1/keys` — returns the raw key exactly once. */
+  async createApiKey(input: CreateApiKeyInput): Promise<CreateApiKeyResult> {
+    const body = withoutUndefined({
+      name: input.name,
+      role: input.role,
+      scopes: input.scopes,
+      principalId: input.principalId,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/keys", body);
+    const obj = asObject(payload);
+    if (obj && typeof obj.key === "string" && obj.record !== undefined) {
+      return {
+        key: obj.key,
+        record: obj.record as CreateApiKeyResult["record"],
+      };
+    }
+    return unwrapOne<CreateApiKeyResult>(payload, ["result"]);
+  }
+
+  /** `PATCH /v1/keys/:id` — rename, re-role, re-scope or enable/disable. */
+  async updateApiKey(id: string, patch: UpdateApiKeyInput): Promise<ApiKeyRecord> {
+    const body = withoutUndefined({
+      name: patch.name,
+      role: patch.role,
+      scopes: patch.scopes,
+      isActive: patch.isActive,
+    });
+    const payload = await this.request<unknown>(
+      "PATCH",
+      `/v1/keys/${encodeURIComponent(id)}`,
+      body,
+    );
+    return unwrapOne<ApiKeyRecord>(payload, ["record", "key", "result"]);
+  }
+
+  /** `DELETE /v1/keys/:id` — revoke (and remove) one key. */
+  async deleteApiKey(id: string): Promise<{ deleted: boolean }> {
+    const payload = await this.request<unknown>(
+      "DELETE",
+      `/v1/keys/${encodeURIComponent(id)}`,
+    );
+    const obj = asObject(payload);
+    return { deleted: obj !== undefined && obj.deleted !== false };
+  }
+
+  // ---- GitHub / git sources (admin surface) ----
+
+  /** `GET /v1/sources/github?scope=` — configured repository connections. */
+  async listGithubSources(scope?: string): Promise<GithubSourceRecord[]> {
+    const query = queryString({ scope: scope ?? this.defaultScopeId });
+    const payload = await this.request<unknown>("GET", `/v1/sources/github${query}`);
+    return unwrapList<GithubSourceRecord>(payload, ["connections", "sources", "items", "result"]);
+  }
+
+  /** `POST /v1/sources/github` — connect a repository for auto-ingest. */
+  async connectGithubSource(input: ConnectGithubSourceInput): Promise<GithubSourceRecord> {
+    const body = withoutUndefined({
+      scopeId: input.scopeId ?? this.defaultScopeId,
+      name: input.name,
+      repoUrl: input.repoUrl,
+      branch: input.branch,
+      globs: input.globs,
+      token: input.token,
+      autoSyncMinutes: input.autoSyncMinutes,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/sources/github", body);
+    return unwrapOne<GithubSourceRecord>(payload, ["connection", "source", "result"]);
+  }
+
+  /** `POST /v1/sources/github/:id/sync` — run one incremental sync now. */
+  async syncGithubSource(id: string): Promise<GithubSourceRecord> {
+    const payload = await this.request<unknown>(
+      "POST",
+      `/v1/sources/github/${encodeURIComponent(id)}/sync`,
+      {},
+    );
+    return unwrapOne<GithubSourceRecord>(payload, ["result", "connection", "sync"]);
+  }
+
+  /** `DELETE /v1/sources/github/:id` — remove a connection and its clone. */
+  async deleteGithubSource(id: string): Promise<{ deleted: boolean }> {
+    const payload = await this.request<unknown>(
+      "DELETE",
+      `/v1/sources/github/${encodeURIComponent(id)}`,
+    );
+    const obj = asObject(payload);
+    return { deleted: obj !== undefined && obj.deleted !== false };
   }
 
   // ---- integrity ----
@@ -560,7 +778,7 @@ export class CortexHttpClient implements CortexClientInterface {
   }
 }
 
-function queryString(params: Record<string, string | number | undefined>): string {
+function queryString(params: Record<string, string | number | boolean | undefined>): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (value !== undefined) search.set(key, String(value));

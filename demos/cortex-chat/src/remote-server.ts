@@ -19,13 +19,10 @@ import {
   createChatNonce,
   renderChatHtml,
 } from "./ui/html.ts";
-import {
-  selectGrounded,
-  type ChatFrame,
-  type SourceRef,
-} from "./pi-bridge.ts";
-import type { RecallItem, RecallResponse } from "@mocaos/cortex-core";
+import type { ChatFrame } from "./pi-bridge.ts";
+import type { RecallItem } from "@mocaos/cortex-core";
 import type { Preset, SuggestedQuestion } from "./ui/presets.ts";
+import { runRemoteResearch, type HistoryMessage } from "./researcher.ts";
 
 export const REMOTE_CHAT_VERSION = "2.0.0-alpha.1";
 
@@ -99,7 +96,7 @@ const REMOTE_SUGGESTIONS: SuggestedQuestion[] = [
 
 type Json = Record<string, unknown>;
 
-interface RemoteOptions {
+export interface RemoteOptions {
   cortexUrl: string;
   cortexApiKey?: string;
   defaultScopeId: string;
@@ -270,402 +267,21 @@ function titleOf(item: RecallItem): string {
 }
 
 /**
- * Chunked evidence carries its heading path as a breadcrumb before the body
- * (`H1 > H2 > H3\n\nbody`). Breadcrumbs repeat the query terms and otherwise
- * dominate ranking and prose, so the chat grounds on the body when one exists.
+ * Conversation history that `/api/ask` accepts. Entries are validated and the
+ * list is capped at 12 messages so a stale browser cannot grow the prompt.
  */
-function bodyOf(content: string): string {
-  const marker = content.indexOf("\n\n");
-  if (marker < 0) return content;
-  const head = content.slice(0, marker);
-  const body = content.slice(marker + 2).trim();
-  if (body.length >= 40 && (head.includes(" > ") || /^URL:/mu.test(body))) return body;
-  return content;
-}
-
-function toSource(item: RecallItem, index: number): SourceRef {
-  const content = item.content ?? "";
-  return {
-    index,
-    id: item.id,
-    type: item.type === "belief" ? "belief" : "evidence",
-    title: titleOf(item),
-    scopeId: item.scopeId,
-    integrity: item.integrity ?? "verified_internal",
-    score: item.score ?? 0,
-    contentHash: item.contentHash ?? "",
-    recordedAt: item.recordedAt ?? Date.now(),
-    content,
-    snippet: content.replace(/\s+/gu, " ").slice(0, 260),
-    ...(item.sourceUri ? { sourceUri: item.sourceUri } : {}),
-    ...(item.standing ? { standing: item.standing } : {}),
-    ...(item.claimKey ? { claimKey: item.claimKey } : {}),
-  };
-}
-
-function citation(index: number): string {
-  return ` [${index}]`;
-}
-
-function extractiveAnswer(
-  query: string,
-  scopeName: string,
-  sources: SourceRef[],
-  deep: boolean,
-): string {
-  if (sources.length === 0) {
-    return `**Nothing known.** The scope **${scopeName}** has no passage that grounds this question. Cortex abstains instead of inventing an answer.`;
+function parseHistory(value: unknown): HistoryMessage[] {
+  if (!Array.isArray(value)) return [];
+  const history: HistoryMessage[] = [];
+  for (const entry of value.slice(-12)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const row = entry as Json;
+    const role = row.role === "user" || row.role === "assistant" ? row.role : null;
+    const content = typeof row.content === "string" ? row.content.trim() : "";
+    if (!role || !content) continue;
+    history.push({ role, content: content.slice(0, 4_000) });
   }
-  const lead = sources[0] as SourceRef;
-  const lines: string[] = [];
-  lines.push(
-    `**Short answer.** The strongest grounded passage for “${query}” is from ${lead.sourceUri ? `\`${lead.sourceUri}\`` : "the corpus"}: ${lead.snippet}${citation(1)}`,
-  );
-  if (deep) {
-    lines.push("");
-    lines.push(
-      `**Deep pass.** Two retrieval passes (question + distilled question) were merged before grounding, so lower-ranked but relevant passages are included below.`,
-    );
-  }
-  lines.push("");
-  lines.push("**Evidence.**");
-  sources.slice(0, 6).forEach((source, index) => {
-    const label = source.sourceUri ? `\`${source.sourceUri}\`` : source.title;
-    lines.push(`${index + 1}. ${label} — ${source.snippet}${citation(index + 1)}`);
-  });
-  lines.push("");
-  lines.push(
-    `_${sources.length} cited passage${sources.length === 1 ? "" : "s"} · scope \`${sources[0]?.scopeId ?? ""}\` · no claim outside the evidence._`,
-  );
-  return lines.join("\n");
-}
-
-async function modelAnswer(
-  options: RemoteOptions,
-  query: string,
-  scopeName: string,
-  sources: SourceRef[],
-): Promise<string | null> {
-  const baseUrl = (options.env.CORTEX_CHAT_BASE_URL ?? "").trim().replace(/\/+$/u, "");
-  const apiKey = (options.env.CORTEX_CHAT_API_KEY ?? "").trim();
-  const model = (options.env.CORTEX_CHAT_MODEL ?? "").trim();
-  if (!baseUrl || !apiKey || !model || sources.length === 0) return null;
-  const context = sources
-    .slice(0, 10)
-    .map((source, index) => `[${index + 1}] ${source.title}\n${source.content.slice(0, 2000)}`)
-    .join("\n\n");
-  try {
-    const response = await fetch(`${baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        temperature: 0.2,
-        messages: [
-          {
-            role: "system",
-            content:
-              "You answer only from the supplied Cortex evidence. Cite every factual sentence with [n]. If the evidence cannot answer the question, start with **Nothing known.** and explain what is missing. Never use outside knowledge.",
-          },
-          {
-            role: "user",
-            content: `Question: ${query}\n\nScope: ${scopeName}\n\nEvidence:\n${context}`,
-          },
-        ],
-      }),
-      signal: AbortSignal.timeout(45_000),
-    });
-    if (!response.ok) return null;
-    const data = (await response.json()) as Json;
-    const choices = Array.isArray(data.choices) ? (data.choices as Json[]) : [];
-    const message = choices[0]?.message as Json | undefined;
-    const content = typeof message?.content === "string" ? message.content.trim() : "";
-    return content.length > 0 ? content : null;
-  } catch {
-    return null;
-  }
-}
-
-function queryTerms(query: string): string[] {
-  return [
-    ...new Set(
-      query
-        .toLowerCase()
-        .split(/[^a-z0-9äöüß]+/u)
-        .filter((term) => term.length >= 3),
-    ),
-  ];
-}
-
-/**
- * Deep research reads the documents the first pass pointed at. Recall often
- * ranks breadcrumb-only chunks above body text; fetching every active chunk of
- * the top sources and keeping the substantive ones that match the question
- * turns "a document exists" into "here is what it says".
- */
-async function expandDeepSources(
-  options: RemoteOptions,
-  recall: RecallResponse,
-  query: string,
-  scopeId: string,
-): Promise<RecallItem[]> {
-  const counts = new Map<string, number>();
-  for (const item of recall.items) {
-    if (item.sourceUri) counts.set(item.sourceUri, (counts.get(item.sourceUri) ?? 0) + 1);
-  }
-  const top = [...counts.entries()]
-    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
-    .slice(0, 2)
-    .map(([uri]) => uri);
-  const terms = queryTerms(query);
-  const seen = new Set(recall.items.map((item) => item.id));
-  const added: RecallItem[] = [];
-  for (const sourceUri of top) {
-    try {
-      const data = await cortexFetch(
-        options,
-        `/v1/evidence/by-source?scope=${encodeURIComponent(scopeId)}&sourceUri=${encodeURIComponent(sourceUri)}&limit=200`,
-      );
-      const rows = Array.isArray(data.items) ? (data.items as Json[]) : [];
-      const candidates = rows
-        .map((row) => {
-          const content = bodyOf(String(row.content ?? ""));
-          const lower = content.toLowerCase();
-          const hits = terms.reduce((sum, term) => sum + (lower.includes(term) ? 1 : 0), 0);
-          return { row, content, hits };
-        })
-        .filter((candidate) => candidate.hits > 0 && candidate.content.length >= 200)
-        .sort((a, b) => b.hits - a.hits || b.content.length - a.content.length)
-        .slice(0, 4);
-      for (const candidate of candidates) {
-        const id = String(candidate.row.id ?? "");
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        const item: RecallItem = {
-          id,
-          type: "evidence",
-          scopeId,
-          score: 0.01,
-          content: candidate.content,
-          instruction: false,
-          contentHash: String(candidate.row.contentHash ?? ""),
-          integrity: String(candidate.row.integrity ?? "verified_internal"),
-          recordedAt: Number(candidate.row.recordedAt ?? Date.now()),
-          ...(candidate.row.sourceUri
-            ? { sourceUri: String(candidate.row.sourceUri) }
-            : {}),
-        } as RecallItem;
-        recall.items.push(item);
-        added.push(item);
-      }
-    } catch {
-      // Deep expansion is a best-effort second read; recall still answers.
-    }
-  }
-  return added;
-}
-
-function chunkText(markdown: string): string[] {
-  const chunks: string[] = [];
-  const parts = markdown.split(/(\s+)/u);
-  let buffer = "";
-  for (const part of parts) {
-    buffer += part;
-    if (buffer.length >= 28) {
-      chunks.push(buffer);
-      buffer = "";
-    }
-  }
-  if (buffer.length > 0) chunks.push(buffer);
-  return chunks;
-}
-
-const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
-
-async function* askRemote(
-  options: RemoteOptions,
-  input: { query: string; scopeId: string; scopeName: string; deep: boolean; asOfValid?: number },
-): AsyncGenerator<ChatFrame> {
-  const started = performance.now();
-  const requestId = `req_${randomBytes(8).toString("hex")}`;
-  const k = input.deep ? 14 : 8;
-  yield { status: { stage: "connecting", message: "Connecting to the Cortex daemon…" } };
-  await tick();
-  yield { status: { stage: "searching", message: "Searching memory (5-arm recall + HippoRAG-2 PPR)…" } };
-  await tick();
-  yield {
-    thinking: `Scope locked to ${input.scopeName} (${input.scopeId}); recall blast radius cannot leak across scopes.`,
-  };
-
-  const start = performance.now();
-  let recall: RecallResponse;
-  try {
-    recall = (await cortexFetch(options, "/v1/recall", {
-      method: "POST",
-      body: JSON.stringify({
-        scopeId: input.scopeId,
-        query: input.query,
-        k,
-        minRelevance: 0.02,
-        ...(input.asOfValid !== undefined ? { asOfValid: input.asOfValid } : {}),
-      }),
-    })) as unknown as RecallResponse;
-  } catch (error) {
-    yield {
-      error: {
-        code: "remote_recall_failed",
-        message: error instanceof Error ? error.message : String(error),
-      },
-    };
-    yield {
-      done: {
-        requestId,
-        mode: "remote",
-        refused: true,
-        elapsedMs: Number((performance.now() - started).toFixed(1)),
-      },
-    };
-    return;
-  }
-  const recallMs = performance.now() - start;
-  yield {
-    tool_call: {
-      tool: "cortex_recall",
-      args: { scope_id: input.scopeId, query: input.query, k, min_relevance: 0.02 },
-      summary: `${recall.items.length} active item(s)`,
-    },
-  };
-  await tick();
-  yield {
-    thinking: `cortex_recall returned ${recall.items.length} active item(s) in ${recallMs.toFixed(1)} ms.`,
-  };
-
-  let deepItems: RecallItem[] = [];
-  if (input.deep) {
-    yield {
-      status: {
-        stage: "searching",
-        message: "Deep research: re-querying the graph with the distilled question…",
-      },
-    };
-    const distilled = input.query
-      .replace(/^(what|which|who|how|why|when|where|is|are|does|do|did)\b/iu, "")
-      .trim();
-    if (distilled.length > 0 && distilled !== input.query) {
-      try {
-        const second = (await cortexFetch(options, "/v1/recall", {
-          method: "POST",
-          body: JSON.stringify({
-            scopeId: input.scopeId,
-            query: distilled,
-            k: 10,
-            minRelevance: 0.02,
-            ...(input.asOfValid !== undefined ? { asOfValid: input.asOfValid } : {}),
-          }),
-        })) as unknown as RecallResponse;
-        const seen = new Set(recall.items.map((item) => item.id));
-        let added = 0;
-        for (const item of second.items) {
-          if (!seen.has(item.id)) {
-            recall.items.push(item);
-            seen.add(item.id);
-            added += 1;
-          }
-        }
-        yield {
-          thinking: `Deep pass added ${added} unique candidate(s); merged before grounding.`,
-        };
-      } catch (error) {
-        yield {
-          thinking: `Deep pass failed (${error instanceof Error ? error.message : String(error)}); continuing with the first pass.`,
-        };
-      }
-    }
-    deepItems = await expandDeepSources(options, recall, input.query, input.scopeId);
-    if (deepItems.length > 0) {
-      yield {
-        thinking: `Deep pass read ${deepItems.length} substantive body chunk(s) from the top source documents.`,
-      };
-    }
-  }
-
-  const groundedItems = recall.items.map((item) => ({
-    ...item,
-    content: bodyOf(item.content ?? ""),
-  }));
-  const { selected } = selectGrounded(groundedItems, input.query, {
-    corpus: groundedItems,
-    maxItems: 6,
-  });
-  const sources = selected.map(({ item }, index) => toSource(item, index + 1));
-  for (const item of deepItems) {
-    if (sources.length >= 10) break;
-    if (sources.some((source) => source.id === item.id)) continue;
-    sources.push(toSource(item, sources.length + 1));
-  }
-  const composed =
-    sources.length > 0
-      ? ((await modelAnswer(options, input.query, input.scopeName, sources)) ??
-        extractiveAnswer(input.query, input.scopeName, sources, input.deep))
-      : extractiveAnswer(input.query, input.scopeName, sources, input.deep);
-
-  yield {
-    cortex_trace: {
-      verb: "cortex_recall",
-      ms: Number(recallMs.toFixed(1)),
-      evidenceCount: recall.items.filter((item) => item.type === "evidence").length,
-      beliefCount: recall.items.filter((item) => item.type === "belief").length,
-      contestedCount: recall.items.filter((item) => item.standing === "contested").length,
-      scopeId: input.scopeId,
-    },
-  };
-  await tick();
-
-  if (sources.length > 0) {
-    yield { sources };
-    yield {
-      evidence: {
-        items: sources
-          .filter((source) => source.type === "evidence")
-          .map((source) => ({
-            id: source.id,
-            title: source.title,
-            integrity: source.integrity,
-            contentHash: source.contentHash,
-            quoteVerified: false,
-            ...(source.sourceUri ? { sourceUri: source.sourceUri } : {}),
-          })),
-      },
-    };
-  }
-
-  yield {
-    status: {
-      stage: "composing",
-      message:
-        sources.length === 0
-          ? "Nothing matched — composing an honest abstention…"
-          : "Composing a grounded answer…",
-    },
-  };
-  await tick();
-
-  for (const chunk of chunkText(composed)) {
-    yield { content: chunk };
-    await tick();
-  }
-
-  yield {
-    done: {
-      requestId,
-      mode: "remote",
-      ...(sources.length === 0 ? { nothingKnown: true, refused: true } : {}),
-      elapsedMs: Number((performance.now() - started).toFixed(1)),
-    },
-  };
+  return history;
 }
 
 function sse(frames: AsyncGenerator<ChatFrame>): Response {
@@ -703,9 +319,14 @@ function sse(frames: AsyncGenerator<ChatFrame>): Response {
   });
 }
 
-export async function startRemoteChatServer(): Promise<void> {
-  const options = optionsFromEnv();
-  const port = Number(process.env.PORT ?? 3030);
+/**
+ * Build the Web-Standards fetch handler for the remote chat. Exported so unit
+ * tests can drive the real handler (including `/api/ask` history parsing)
+ * without binding a socket.
+ */
+export function createRemoteChatHandler(
+  options: RemoteOptions,
+): (req: Request) => Promise<Response> {
   let scopes: RemoteScope[] = [];
   let scopesLoadedAt = 0;
   let verifyCache: { at: number; body: Json } | undefined;
@@ -859,13 +480,18 @@ export async function startRemoteChatServer(): Promise<void> {
       } catch {
         // Recall below reports the real connectivity error.
       }
+      const history = parseHistory(body.history);
       return sse(
-        askRemote(options, {
-          query,
+        runRemoteResearch({
+          cortexUrl: options.cortexUrl,
+          ...(options.cortexApiKey ? { cortexApiKey: options.cortexApiKey } : {}),
           scopeId,
           scopeName,
-          deep,
+          query,
+          mode: deep ? "deep" : "chat",
+          history,
           ...(asOfValid !== undefined ? { asOfValid } : {}),
+          env: options.env,
         }),
       );
     }
@@ -995,6 +621,14 @@ export async function startRemoteChatServer(): Promise<void> {
 
     return errorJson("route.not_found", `no route for ${req.method} ${path}`, 404);
   };
+
+  return handler;
+}
+
+export async function startRemoteChatServer(): Promise<void> {
+  const options = optionsFromEnv();
+  const port = Number(process.env.PORT ?? 3030);
+  const handler = createRemoteChatHandler(options);
 
   const server = Bun.serve({
     port,

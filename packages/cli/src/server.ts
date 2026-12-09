@@ -14,17 +14,21 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  rmSync,
   statSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import {
+  API_KEY_ROLES,
+  ApiKeyStore,
   canonicalize,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   verifySignature,
+  type ApiKeyRole,
   type BeliefInput,
   type BeliefKind,
   type BeliefOperation,
@@ -53,7 +57,13 @@ import {
 } from "@mocaos/cortex-core";
 
 import { createInspectorHandler } from "@mocaos/cortex-inspector";
-import { chunkMarkdown } from "@mocaos/cortex-feeders";
+import {
+  chunkMarkdown,
+  GitConnectionStore,
+  syncGitConnection,
+  type GitConnectionRecord,
+  type GitSyncResult,
+} from "@mocaos/cortex-feeders";
 import { parseDocument } from "@mocaos/cortex-parsers";
 import {
   deletionReceiptId,
@@ -68,6 +78,13 @@ import {
   toErrorEnvelope,
   type ErrorEnvelope,
 } from "./errors.ts";
+import {
+  authenticateRequest,
+  authorizeMcpCall,
+  presentedApiKey,
+  requiredRoleForHttp,
+  type RequestAuth,
+} from "./auth.ts";
 import {
   CORTEX_VERSION,
   DEFAULT_HOST,
@@ -114,6 +131,21 @@ export interface CortexHttpOptions {
    * allowed; this option exists for local tests and custom deployments.
    */
   ingestDirs?: string[];
+  /**
+   * Refuse unauthenticated `/v1/*` requests once at least one active scoped
+   * key exists. Also enabled by `CORTEX_REQUIRE_API_KEY=on`.
+   */
+  requireApiKey?: boolean;
+  /**
+   * Accept local filesystem paths / `file://` repository URLs. Reserved for
+   * hermetic tests: production callers must never hand the daemon an arbitrary
+   * local path over HTTP.
+   */
+  allowLocalRepos?: boolean;
+  /** Where GitHub clone worktrees live. Defaults to `<dataDir or tmp>/repos`. */
+  reposDir?: string;
+  /** Data directory used for default storage locations (repos, receipts). */
+  dataDir?: string;
 }
 
 export interface CortexHttpContext {
@@ -849,6 +881,286 @@ export function analyzeCommunitiesFromPayload(
   return { success: true, scope: scopeId, ...result };
 }
 
+/**
+ * `GET /v1/graph/core` — fast SQL-driven core subgraph.
+ *
+ * The community total comes from the memoized community view
+ * (`searchCommunities(..., "")`), so it is free on a cached scope and honest
+ * everywhere else: the count is of *detected* communities, not of the page.
+ */
+export function graphCoreFromPayload(payload: JsonObject, ctx: CortexHttpContext): JsonObject {
+  const engine = ctx.engine;
+  const scopeId = resolveScopeId(
+    engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  const limit = pickNumber(payload, ["limit"]);
+  const connectedOnly = pickBoolean(payload, ["connectedOnly", "connected_only"]);
+  const result = engine.graphCore(scopeId, {
+    ...(limit !== undefined ? { limit } : {}),
+    ...(connectedOnly !== undefined ? { connectedOnly } : {}),
+  });
+  let communities = 0;
+  try {
+    communities = engine.searchCommunities(scopeId, "", 1).totalCommunities;
+  } catch {
+    communities = 0;
+  }
+  return { success: true, ...result, communities };
+}
+
+/** `GET /v1/graph/neighborhood` — lazy one-hop expansion around one entity. */
+export function graphNeighborhoodFromPayload(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+): JsonObject {
+  const engine = ctx.engine;
+  const scopeId = resolveScopeId(
+    engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  const entityId = pickString(payload, ["entityId", "entity_id", "id"]);
+  const entity = pickString(payload, ["entity", "name", "q", "query"]);
+  if (!entityId && !entity) {
+    throw new CortexError("invalid_request", "entityId or entity is required");
+  }
+  const limit = pickNumber(payload, ["limit"]);
+  const existingIds = pickStringArray(payload, ["existingIds", "existing_ids"]);
+  const result = engine.graphNeighborhood(scopeId, {
+    ...(entityId ? { entityId } : {}),
+    ...(entity ? { entity } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(existingIds.length > 0 ? { existingIds } : {}),
+  });
+  return { success: true, ...result };
+}
+
+/** `GET|POST /v1/graph/entity` — indexed entity lookup with neighbors + evidence. */
+export function entityLookupFromPayload(payload: JsonObject, ctx: CortexHttpContext): JsonObject {
+  const engine = ctx.engine;
+  const scopeId = resolveScopeId(
+    engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  const query = pickString(payload, ["query", "q", "name", "entity", "entityName"]);
+  if (!query) throw new CortexError("invalid_request", "query is required");
+  const limit = pickNumber(payload, ["limit"]);
+  const neighborLimit = pickNumber(payload, ["neighborLimit", "neighbor_limit"]);
+  const evidenceLimit = pickNumber(payload, ["evidenceLimit", "evidence_limit"]);
+  const result = engine.lookupEntity(scopeId, query, {
+    ...(limit !== undefined ? { limit } : {}),
+    ...(neighborLimit !== undefined ? { neighborLimit } : {}),
+    ...(evidenceLimit !== undefined ? { evidenceLimit } : {}),
+  });
+  return { success: true, ...result };
+}
+
+/** `GET|POST /v1/graph/communities/search` — memoized community search. */
+export function communitySearchFromPayload(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+): JsonObject {
+  const engine = ctx.engine;
+  const scopeId = resolveScopeId(
+    engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  const query = pickString(payload, ["query", "q"]) ?? "";
+  const limit = pickNumber(payload, ["limit"]) ?? 8;
+  const result = engine.searchCommunities(scopeId, query, limit);
+  return { success: true, ...result };
+}
+
+/** `GET /v1/documents` — paginated, grouped, searchable source documents. */
+export function listDocumentsFromPayload(payload: JsonObject, ctx: CortexHttpContext): JsonObject {
+  const engine = ctx.engine;
+  const scopeId = resolveScopeId(
+    engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  const query = pickString(payload, ["query", "q"]);
+  const sourceType = pickString(payload, ["sourceType", "source_type"]);
+  const limit = pickNumber(payload, ["limit"]);
+  const offset = pickNumber(payload, ["offset"]);
+  const result = engine.listDocuments(scopeId, {
+    ...(query ? { query } : {}),
+    ...(sourceType ? { sourceType } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(offset !== undefined ? { offset } : {}),
+  });
+  return { success: true, ...result };
+}
+
+/** `DELETE /v1/documents` — retract every active chunk of one source document. */
+export function deleteDocumentFromPayload(payload: JsonObject, ctx: CortexHttpContext): JsonObject {
+  const engine = ctx.engine;
+  const scopeId = resolveScopeId(
+    engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  const sourceUri = pickString(payload, ["sourceUri", "source_uri", "sourcePrefix", "source_prefix"]);
+  if (!sourceUri) throw new CortexError("invalid_request", "sourceUri is required");
+  const reason = pickString(payload, ["reason"]) ?? `document deleted: ${sourceUri}`;
+  const result = engine.forgetBySourcePrefix(scopeId, sourceUri, ctx.signer, { reason });
+  return { success: true, ...result };
+}
+
+// ---------------------------------------------------------------------------
+// GitHub / git repository connections
+// ---------------------------------------------------------------------------
+
+interface GitRuntime {
+  store: GitConnectionStore;
+  reposDir: string;
+}
+
+const GIT_RUNTIMES = new WeakMap<CortexEngine, GitRuntime>();
+
+/**
+ * Token encryption key for repository credentials. `CORTEX_DATA_KEY` wins when
+ * set (so restarts with a rotated identity can still decrypt tokens); otherwise
+ * the daemon's signing key material seeds a 32-byte key. Never hardcoded.
+ */
+function gitMasterKey(ctx: CortexHttpContext): Buffer {
+  const configured = process.env.CORTEX_DATA_KEY?.trim();
+  const material =
+    configured && configured.length > 0 ? configured : ctx.signer.privateKeyPem || ctx.signer.principalId;
+  return createHash("sha256").update(material).digest();
+}
+
+function gitRuntime(ctx: CortexHttpContext): GitRuntime {
+  const existing = GIT_RUNTIMES.get(ctx.engine);
+  if (existing) return existing;
+  const reposDir = ctx.options?.reposDir ?? join(ctx.options?.dataDir ?? tmpdir(), "repos");
+  const runtime: GitRuntime = {
+    store: new GitConnectionStore(ctx.engine.db, gitMasterKey(ctx)),
+    reposDir,
+  };
+  GIT_RUNTIMES.set(ctx.engine, runtime);
+  return runtime;
+}
+
+function resolveGithubScope(
+  engine: CortexEngine,
+  raw: unknown,
+  fallback: string | undefined,
+): string {
+  return resolveScopeId(engine, raw, fallback);
+}
+
+/**
+ * Run one repository sync and promote the freshly written Auto-KG layer so the
+ * new files are immediately visible in `/v1/graph` and `/v1/documents`.
+ * A promotion failure must never fail the (already committed) evidence ingest.
+ */
+async function runGitSyncForConnection(
+  ctx: CortexHttpContext,
+  connectionId: string,
+): Promise<GitSyncResult> {
+  const runtime = gitRuntime(ctx);
+  const result = await syncGitConnection({
+    engine: ctx.engine,
+    signer: ctx.signer,
+    store: runtime.store,
+    connectionId,
+    reposDir: runtime.reposDir,
+    allowLocalRepo: ctx.options?.allowLocalRepos === true,
+    parseFile: async (bytes, filename) =>
+      (await parseDocument(bytes, filename, { maxBytes: 10_000_000 })).markdown,
+  });
+  if (result.filesIngested > 0 || result.filesForgotten > 0) {
+    try {
+      ctx.engine.promoteAutoGraph(result.scopeId, { preserveHead: true });
+    } catch {
+      /* promotion is derived; the evidence commit already succeeded */
+    }
+  }
+  return result;
+}
+
+/** Remove one clone directory, never touching anything outside `reposDir`. */
+function removeCloneDir(runtime: GitRuntime, connectionId: string): void {
+  const repoDir = resolve(join(runtime.reposDir, connectionId));
+  const root = resolve(runtime.reposDir);
+  if (repoDir !== root && repoDir.startsWith(root + sep) && existsSync(repoDir)) {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+}
+
+function createGithubConnectionFromPayload(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+): { connection: GitConnectionRecord; status: number } {
+  const runtime = gitRuntime(ctx);
+  const scopeId = resolveGithubScope(
+    ctx.engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  const repoUrl = pickString(payload, ["repoUrl", "repo_url", "url"]);
+  if (!repoUrl) throw new CortexError("invalid_request", "repoUrl is required");
+  const branch = pickString(payload, ["branch"]);
+  const globs = pickStringArray(payload, ["globs", "globs_json"]);
+  const token = pickString(payload, ["token"]);
+  const name = pickString(payload, ["name"]);
+  const autoSyncMinutes = pickNumber(payload, ["autoSyncMinutes", "auto_sync_minutes"]);
+  // Local paths are only honoured when the operator opted in on the server;
+  // an untrusted HTTP caller can never turn arbitrary paths into git clones.
+  const allowLocalRepo =
+    ctx.options?.allowLocalRepos === true &&
+    (pickBoolean(payload, ["allowLocalRepo", "allow_local_repo"]) ?? false);
+  const connection = runtime.store.create({
+    scopeId,
+    ...(name ? { name } : {}),
+    repoUrl,
+    ...(branch ? { branch } : {}),
+    ...(globs.length > 0 ? { globs } : {}),
+    ...(token ? { token } : {}),
+    ...(autoSyncMinutes !== undefined ? { autoSyncMinutes } : {}),
+    allowLocalRepo,
+  });
+  return { connection, status: 201 };
+}
+
+function updateGithubConnectionFromPayload(
+  payload: JsonObject,
+  connectionId: string,
+  ctx: CortexHttpContext,
+): GitConnectionRecord {
+  const runtime = gitRuntime(ctx);
+  if (!runtime.store.get(connectionId)) {
+    throw new CortexError("not_found", `git connection ${connectionId} not found`);
+  }
+  const patch: {
+    name?: string;
+    branch?: string;
+    globs?: string[];
+    token?: string | null;
+    autoSyncMinutes?: number;
+  } = {};
+  const name = pickString(payload, ["name"]);
+  if (name) patch.name = name;
+  const branch = pickString(payload, ["branch"]);
+  if (branch) patch.branch = branch;
+  const globs = pickStringArray(payload, ["globs"]);
+  if (globs.length > 0) patch.globs = globs;
+  if (Object.prototype.hasOwnProperty.call(payload, "token")) {
+    const token = pickString(payload, ["token"]);
+    patch.token = token ?? null;
+  }
+  const autoSyncMinutes = pickNumber(payload, ["autoSyncMinutes", "auto_sync_minutes"]);
+  if (autoSyncMinutes !== undefined) patch.autoSyncMinutes = autoSyncMinutes;
+  const updated = runtime.store.update(connectionId, patch);
+  if (!updated) throw new CortexError("not_found", `git connection ${connectionId} not found`);
+  return updated;
+}
+
 export function listWorkFromPayload(payload: JsonObject, ctx: CortexHttpContext): JsonObject {
   const engine = ctx.engine;
   const scopeId = resolveScopeId(
@@ -1322,6 +1634,7 @@ const MCP_TOOLS = [
         min_standing: { type: "string" },
         include_history: { type: "boolean" },
         as_of: { type: "string" },
+        rerank: { type: "boolean" },
       },
       required: ["query"],
     },
@@ -1397,6 +1710,45 @@ const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "cortex_graph_core",
+    description: "Fast core subgraph: highest-degree entities and the real edges between them.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string" },
+        limit: { type: "number" },
+        connected_only: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "cortex_entity_lookup",
+    description: "Indexed entity lookup returning connected neighbors and substantive evidence.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string" },
+        query: { type: "string" },
+        limit: { type: "number" },
+        neighbor_limit: { type: "number" },
+        evidence_limit: { type: "number" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "cortex_community_search",
+    description: "Search detected thematic communities by label or member entity names.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string" },
+        query: { type: "string" },
+        limit: { type: "number" },
+      },
+    },
+  },
 ] as const;
 
 interface McpToolResult {
@@ -1461,13 +1813,35 @@ async function callMcpTool(
         isError: false,
       };
     }
+    case "cortex_graph_core": {
+      return {
+        content: [{ type: "text", text: JSON.stringify(graphCoreFromPayload(args, ctx)) }],
+        isError: false,
+      };
+    }
+    case "cortex_entity_lookup": {
+      return {
+        content: [{ type: "text", text: JSON.stringify(entityLookupFromPayload(args, ctx)) }],
+        isError: false,
+      };
+    }
+    case "cortex_community_search": {
+      return {
+        content: [{ type: "text", text: JSON.stringify(communitySearchFromPayload(args, ctx)) }],
+        isError: false,
+      };
+    }
     default: {
       throw new CortexError("invalid_request", `unknown tool ${name}`);
     }
   }
 }
 
-async function handleMcpMessage(message: JsonObject, ctx: CortexHttpContext): Promise<JsonObject | null> {
+async function handleMcpMessage(
+  message: JsonObject,
+  ctx: CortexHttpContext,
+  auth: RequestAuth,
+): Promise<JsonObject | null> {
   const method = pickString(message, ["method"]) ?? "";
   const id = message["id"];
   const isNotification = id === undefined && method.startsWith("notifications/");
@@ -1503,6 +1877,9 @@ async function handleMcpMessage(message: JsonObject, ctx: CortexHttpContext): Pr
         ? (params["arguments"] as JsonObject)
         : {};
     try {
+      const scopeArg =
+        pickString(args, ["scope", "scopeId", "scope_id"]) ?? ctx.options?.defaultScopeId;
+      authorizeMcpCall(auth, name, scopeArg);
       return result(await callMcpTool(name, args, ctx));
     } catch (error) {
       const envelope: ErrorEnvelope = toErrorEnvelope(error);
@@ -1515,7 +1892,12 @@ async function handleMcpMessage(message: JsonObject, ctx: CortexHttpContext): Pr
   return failure(-32601, `method not found: ${method}`);
 }
 
-async function handleMcp(request: Request, ctx: CortexHttpContext, limit: number): Promise<Response> {
+async function handleMcp(
+  request: Request,
+  ctx: CortexHttpContext,
+  limit: number,
+  auth: RequestAuth,
+): Promise<Response> {
   const value = await readJsonValue(request, limit);
   const messages = Array.isArray(value) ? value : [value];
   const responses: JsonObject[] = [];
@@ -1523,7 +1905,7 @@ async function handleMcp(request: Request, ctx: CortexHttpContext, limit: number
     if (typeof message !== "object" || message === null || Array.isArray(message)) {
       throw new CortexError("invalid_request", "MCP message must be a JSON-RPC object");
     }
-    const response = await handleMcpMessage(message as JsonObject, ctx);
+    const response = await handleMcpMessage(message as JsonObject, ctx, auth);
     if (response) responses.push(response);
   }
   if (responses.length === 0) {
@@ -2012,6 +2394,9 @@ async function evidenceInputsForFile(
   }
   const chunks = chunkMarkdown(sourceUri, parsed.markdown, {
     maxChars: INGEST_CHUNK_THRESHOLD,
+    // Coalesce tiny captions, separators and lone headings into full prose
+    // chunks so bulk uploads produce substantive retrieval passages.
+    minChars: 450,
   });
   if (chunks.length === 0) {
     return [
@@ -2301,6 +2686,48 @@ function methodNotAllowed(path: string, method: string): Response {
   );
 }
 
+/** Collect non-empty query parameters into a payload for the shared helpers. */
+function queryPayload(url: URL, keys: string[]): JsonObject {
+  const out: JsonObject = {};
+  for (const key of keys) {
+    const value = url.searchParams.get(key);
+    if (value !== null && value.length > 0) out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * Scope a request targets, for scoped-key allowlist enforcement.
+ *
+ * Query string wins; otherwise a small JSON body is inspected through
+ * `Request.clone()` so the route handler still sees the untouched stream.
+ * Multipart bodies (bulk upload) and oversized bodies fall back to `undefined`
+ * — role enforcement still applies, only the scope hint is unknown there.
+ */
+async function requestScopeHint(
+  request: Request,
+  method: string,
+  url: URL,
+): Promise<string | undefined> {
+  const fromQuery = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+  if (fromQuery && fromQuery.trim().length > 0) return fromQuery.trim();
+  if (method === "GET" || method === "HEAD") return undefined;
+  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
+  if (!contentType.includes("application/json")) return undefined;
+  const lengthHeader = request.headers.get("content-length");
+  if (lengthHeader && Number(lengthHeader) > 1_000_000) return undefined;
+  try {
+    const parsed: unknown = await request.clone().json();
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      const hint = firstDefined(parsed as JsonObject, ["scope", "scopeId", "scope_id"]);
+      if (typeof hint === "string" && hint.trim().length > 0) return hint.trim();
+    }
+  } catch {
+    /* a malformed body is answered by the route itself */
+  }
+  return undefined;
+}
+
 async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Response> {
   STARTED_AT.set(ctx.engine, STARTED_AT.get(ctx.engine) ?? Date.now());
   const options = ctx.options ?? {};
@@ -2313,8 +2740,8 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
     return new Response(null, { status: 204, headers: corsHeaders() });
   }
 
-  // The Inspector surface is mounted BEFORE X-API-Key auth so a browser can
-  // load the Graph Explorer / Curator Workbench without an agent key. `POST
+  // The Inspector surface is mounted BEFORE auth so a browser can load the
+  // Graph Explorer / Curator Workbench without an agent key. `POST
   // /v1/approve` carries its own separate curator credential.
   if (INSPECTOR_PATHS.has(path)) {
     const inspector = createInspectorHandler({
@@ -2345,22 +2772,32 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
     );
   }
 
-  if (options.apiKey) {
-    const provided =
-      request.headers.get("x-api-key") ??
-      (request.headers.get("authorization")?.replace(/^Bearer\s+/iu, "") || "");
-    if (!provided) {
+  // -------------------------------------------------------------------------
+  // scoped API-key auth (legacy CORTEX_API_KEY stays a first-class admin)
+  // -------------------------------------------------------------------------
+  const keyStore = new ApiKeyStore(ctx.engine.db);
+  let requestAuth: RequestAuth = { mode: "open" };
+  const rootDescriptor = path === "/" && method === "GET";
+  if (!rootDescriptor) {
+    const scopeHint =
+      path === "/mcp" ? undefined : await requestScopeHint(request, method, url);
+    const result = authenticateRequest(
+      request,
+      {
+        ...(options.apiKey ? { apiKey: options.apiKey } : {}),
+        ...(options.requireApiKey === true ? { requireApiKey: true } : {}),
+      },
+      keyStore,
+      requiredRoleForHttp(method, path),
+      scopeHint,
+    );
+    if (!result.ok) {
       return jsonResponse(
-        { success: false, error: "missing X-API-Key", code: "unauthorized" },
-        401,
+        { success: false, error: result.message, code: result.code },
+        result.status,
       );
     }
-    if (!safeEqual(provided, options.apiKey)) {
-      return jsonResponse(
-        { success: false, error: "invalid X-API-Key", code: "invalid_api_key" },
-        403,
-      );
-    }
+    requestAuth = result.auth;
   }
 
   if (path === "/" && method === "GET") {
@@ -2382,7 +2819,25 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
         "GET /v1/graph",
         "POST /v1/graph",
         "POST /v1/graph/build",
+        "GET /v1/graph/core",
+        "GET /v1/graph/neighborhood",
+        "GET /v1/graph/entity",
+        "POST /v1/graph/entity",
+        "GET /v1/graph/communities/search",
+        "POST /v1/graph/communities/search",
         "POST /v1/graph/communities/analyze",
+        "GET /v1/documents",
+        "DELETE /v1/documents",
+        "GET /v1/keys",
+        "POST /v1/keys",
+        "PATCH /v1/keys/:id",
+        "DELETE /v1/keys/:id",
+        "GET /v1/sources/github",
+        "POST /v1/sources/github",
+        "GET /v1/sources/github/:id",
+        "PATCH /v1/sources/github/:id",
+        "POST /v1/sources/github/:id/sync",
+        "DELETE /v1/sources/github/:id",
         "GET /v1/work",
         "POST /v1/work",
         "GET /v1/scopes",
@@ -2412,7 +2867,7 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
   }
 
   if (path === "/mcp") {
-    if (method === "POST") return handleMcp(request, ctx, limit);
+    if (method === "POST") return handleMcp(request, ctx, limit, requestAuth);
     if (method === "GET") {
       return jsonResponse({
         success: true,
@@ -2421,6 +2876,139 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
         endpoint: "/mcp",
         tools: MCP_TOOLS.map((tool) => tool.name),
       });
+    }
+    return methodNotAllowed(path, method);
+  }
+
+  if (path === "/v1/keys") {
+    if (method === "GET") {
+      const includeRevoked =
+        (url.searchParams.get("includeRevoked") ??
+          url.searchParams.get("include_revoked")) === "true";
+      return jsonResponse({ success: true, keys: keyStore.list({ includeRevoked }) });
+    }
+    if (method === "POST") {
+      const payload = await readJsonBody(request, limit);
+      const name = pickString(payload, ["name"]);
+      const role = pickString(payload, ["role"]);
+      if (!name) throw new CortexError("invalid_request", "name is required");
+      if (!role || !API_KEY_ROLES.includes(role as ApiKeyRole)) {
+        throw new CortexError(
+          "invalid_request",
+          `role must be one of ${API_KEY_ROLES.join(", ")}`,
+        );
+      }
+      const scopes = pickStringArray(payload, ["scopes"]);
+      const principalId = pickString(payload, ["principalId", "principal_id"]);
+      const created = keyStore.create({
+        name,
+        role: role as ApiKeyRole,
+        ...(scopes.length > 0 ? { scopes } : {}),
+        ...(principalId ? { principalId } : {}),
+      });
+      return jsonResponse({ success: true, key: created.key, record: created.record }, 201);
+    }
+    return methodNotAllowed(path, method);
+  }
+
+  if (path.startsWith("/v1/keys/")) {
+    const keyId = decodeURIComponent(path.slice("/v1/keys/".length));
+    if (!keyId) throw new CortexError("not_found", "api key id is required");
+    if (method === "PATCH") {
+      const payload = await readJsonBody(request, limit);
+      const patch: {
+        name?: string;
+        role?: ApiKeyRole;
+        scopes?: string[];
+        isActive?: boolean;
+      } = {};
+      const name = pickString(payload, ["name"]);
+      if (name) patch.name = name;
+      const role = pickString(payload, ["role"]);
+      if (role) {
+        if (!API_KEY_ROLES.includes(role as ApiKeyRole)) {
+          throw new CortexError(
+            "invalid_request",
+            `role must be one of ${API_KEY_ROLES.join(", ")}`,
+          );
+        }
+        patch.role = role as ApiKeyRole;
+      }
+      if (Array.isArray(payload["scopes"])) patch.scopes = pickStringArray(payload, ["scopes"]);
+      const isActive = pickBoolean(payload, ["isActive", "is_active", "active"]);
+      if (isActive !== undefined) patch.isActive = isActive;
+      const updated = keyStore.update(keyId, patch);
+      if (!updated) throw new CortexError("not_found", `api key ${keyId} not found`);
+      return jsonResponse({ success: true, record: updated });
+    }
+    if (method === "DELETE") {
+      if (!keyStore.get(keyId)) throw new CortexError("not_found", `api key ${keyId} not found`);
+      keyStore.revoke(keyId);
+      return jsonResponse({ success: true, deleted: true });
+    }
+    if (method === "GET") {
+      const record = keyStore.get(keyId);
+      if (!record) throw new CortexError("not_found", `api key ${keyId} not found`);
+      return jsonResponse({ success: true, record });
+    }
+    return methodNotAllowed(path, method);
+  }
+
+  if (path === "/v1/sources/github") {
+    if (method === "GET") {
+      const runtime = gitRuntime(ctx);
+      const rawScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+      const scopeId = rawScope
+        ? resolveScopeId(ctx.engine, rawScope, options.defaultScopeId)
+        : undefined;
+      return jsonResponse({ success: true, connections: runtime.store.list(scopeId) });
+    }
+    if (method === "POST") {
+      const payload = await readJsonBody(request, limit);
+      const created = createGithubConnectionFromPayload(payload, ctx);
+      return jsonResponse({ success: true, connection: created.connection }, created.status);
+    }
+    return methodNotAllowed(path, method);
+  }
+
+  const githubConnectionMatch = /^\/v1\/sources\/github\/([^/]+)(\/sync)?$/u.exec(path);
+  if (githubConnectionMatch) {
+    const connectionId = decodeURIComponent(githubConnectionMatch[1] as string);
+    const runtime = gitRuntime(ctx);
+    if (githubConnectionMatch[2] === "/sync") {
+      if (method !== "POST") return methodNotAllowed(path, method);
+      if (!runtime.store.get(connectionId)) {
+        throw new CortexError("not_found", `git connection ${connectionId} not found`);
+      }
+      const result = await runGitSyncForConnection(ctx, connectionId);
+      return jsonResponse({
+        success: true,
+        result,
+        connection: runtime.store.get(connectionId),
+      });
+    }
+    if (method === "GET") {
+      const connection = runtime.store.get(connectionId);
+      if (!connection) {
+        throw new CortexError("not_found", `git connection ${connectionId} not found`);
+      }
+      return jsonResponse({ success: true, connection });
+    }
+    if (method === "PATCH") {
+      const updated = updateGithubConnectionFromPayload(
+        await readJsonBody(request, limit),
+        connectionId,
+        ctx,
+      );
+      return jsonResponse({ success: true, connection: updated });
+    }
+    if (method === "DELETE") {
+      if (!runtime.store.get(connectionId)) {
+        throw new CortexError("not_found", `git connection ${connectionId} not found`);
+      }
+      runtime.store.delete(connectionId);
+      removeCloneDir(runtime, connectionId);
+      return jsonResponse({ success: true, deleted: true });
     }
     return methodNotAllowed(path, method);
   }
@@ -2463,6 +3051,80 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
     }
     if (method === "POST") {
       return jsonResponse(createWatchFromPayload(await readJsonBody(request, limit), ctx));
+    }
+    return methodNotAllowed(path, method);
+  }
+
+  if (path === "/v1/graph/core") {
+    if (method !== "GET") return methodNotAllowed(path, method);
+    return jsonResponse(
+      graphCoreFromPayload(
+        queryPayload(url, ["scope", "scope_id", "limit", "connectedOnly", "connected_only"]),
+        ctx,
+      ),
+    );
+  }
+
+  if (path === "/v1/graph/neighborhood") {
+    if (method !== "GET") return methodNotAllowed(path, method);
+    const payload = queryPayload(url, [
+      "scope",
+      "scope_id",
+      "entityId",
+      "entity_id",
+      "entity",
+      "name",
+      "limit",
+    ]);
+    const existingIds =
+      url.searchParams.get("existingIds") ?? url.searchParams.get("existing_ids");
+    if (existingIds) {
+      payload["existingIds"] = existingIds
+        .split(",")
+        .map((entry) => entry.trim())
+        .filter((entry) => entry.length > 0);
+    }
+    return jsonResponse(graphNeighborhoodFromPayload(payload, ctx));
+  }
+
+  if (path === "/v1/graph/entity") {
+    if (method === "GET") {
+      return jsonResponse(
+        entityLookupFromPayload(
+          queryPayload(url, [
+            "scope",
+            "scope_id",
+            "q",
+            "query",
+            "name",
+            "entity",
+            "limit",
+            "neighborLimit",
+            "neighbor_limit",
+            "evidenceLimit",
+            "evidence_limit",
+          ]),
+          ctx,
+        ),
+      );
+    }
+    if (method === "POST") {
+      return jsonResponse(entityLookupFromPayload(await readJsonBody(request, limit), ctx));
+    }
+    return methodNotAllowed(path, method);
+  }
+
+  if (path === "/v1/graph/communities/search") {
+    if (method === "GET") {
+      return jsonResponse(
+        communitySearchFromPayload(
+          queryPayload(url, ["scope", "scope_id", "q", "query", "limit"]),
+          ctx,
+        ),
+      );
+    }
+    if (method === "POST") {
+      return jsonResponse(communitySearchFromPayload(await readJsonBody(request, limit), ctx));
     }
     return methodNotAllowed(path, method);
   }
@@ -2551,6 +3213,30 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
       Number.isFinite(limitRaw) ? limitRaw : 200,
     );
     return jsonResponse({ success: true, scope: scopeId, sourceUri, items });
+  }
+
+  if (path === "/v1/documents") {
+    if (method === "GET") {
+      return jsonResponse(
+        listDocumentsFromPayload(
+          queryPayload(url, [
+            "scope",
+            "scope_id",
+            "q",
+            "query",
+            "sourceType",
+            "source_type",
+            "limit",
+            "offset",
+          ]),
+          ctx,
+        ),
+      );
+    }
+    if (method === "DELETE") {
+      return jsonResponse(deleteDocumentFromPayload(await readJsonBody(request, limit), ctx));
+    }
+    return methodNotAllowed(path, method);
   }
 
   if (path === "/v1/sync/export") {
@@ -2778,6 +3464,36 @@ export function createCortexHttpServer(
     void handleNodeRequest(request, response, ctx);
   });
 
+  // Background repository auto-sync. One lightweight tick per minute; an
+  // in-flight guard means a slow clone can never overlap itself, and every
+  // failure is already recorded on the connection row by `syncGitConnection`.
+  const autoSyncInFlight = new Set<string>();
+  const autoSyncTick = async (): Promise<void> => {
+    try {
+      const runtime = gitRuntime(ctx);
+      const now = Date.now();
+      for (const connection of runtime.store.list()) {
+        if (!(connection.autoSyncMinutes > 0)) continue;
+        if (autoSyncInFlight.has(connection.id)) continue;
+        if (now - (connection.lastSyncedAt ?? 0) < connection.autoSyncMinutes * 60_000) continue;
+        autoSyncInFlight.add(connection.id);
+        try {
+          await runGitSyncForConnection(ctx, connection.id);
+        } catch {
+          /* status + sanitized error live on the connection row */
+        } finally {
+          autoSyncInFlight.delete(connection.id);
+        }
+      }
+    } catch {
+      /* a scheduler tick must never take the daemon down */
+    }
+  };
+  const autoSyncTimer = setInterval(() => {
+    void autoSyncTick();
+  }, 60_000);
+  autoSyncTimer.unref?.();
+
   const listen = (port = options.port ?? DEFAULT_PORT, host = options.host ?? DEFAULT_HOST) =>
     new Promise<{ url: string; host: string; port: number }>((resolvePromise, reject) => {
       const onError = (error: Error): void => {
@@ -2798,6 +3514,7 @@ export function createCortexHttpServer(
 
   const close = (): Promise<void> =>
     new Promise((resolvePromise, reject) => {
+      clearInterval(autoSyncTimer);
       if (!server.listening) {
         resolvePromise();
         return;

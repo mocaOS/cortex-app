@@ -63,6 +63,9 @@ export function toErrorEnvelope(error: unknown): ErrorEnvelope {
 /** Deterministic Cortex code → HTTP status mapping. */
 export function httpStatusForCode(code: string): number {
   if (code === "unauthorized" || code === "invalid_api_key") return 401;
+  if (code === "forbidden" || code === "insufficient_role" || code === "scope_forbidden") {
+    return 403;
+  }
   if (code === "payload_too_large") return 413;
   if (code === "method_not_allowed") return 405;
   if (code === "not_found") return 404;

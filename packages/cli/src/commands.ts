@@ -1342,6 +1342,7 @@ async function commandShowcase(
     curatorToken,
     curatorSigner: curator,
     defaultScopeId: SHOWCASE_ORG_SCOPE_ID,
+    dataDir: ctx.dataDir,
     port,
     host,
     onRequest: bool(args, "quiet")
@@ -2019,6 +2020,7 @@ async function commandServe(
     ...(curatorToken ? { curatorToken } : {}),
     curatorSigner: curator,
     defaultScopeId: ctx.scopeId,
+    dataDir: ctx.dataDir,
     port,
     host,
     onRequest: bool(args, "quiet")

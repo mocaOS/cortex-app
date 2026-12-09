@@ -9,6 +9,7 @@
 import { randomBytes } from "node:crypto";
 
 import { CLIENT_JS } from "./client.ts";
+import { CORTEX_BANNER_WHITE_DATA_URI } from "./logo.ts";
 import { PRESETS, SUGGESTED_QUESTIONS } from "./presets.ts";
 import { CHAT_CSS } from "./styles.ts";
 
@@ -134,11 +135,8 @@ export function renderChatHtml(options: RenderChatOptions = {}): string {
       <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" stroke-linecap="round"/></svg>
     </button>
     <div class="brand">
-      <span class="brand__mark" aria-hidden="true"></span>
-      <div>
-        <div class="brand__title">Cortex</div>
-        <div class="brand__sub">Institutional memory</div>
-      </div>
+      <img class="brand__logo" src="${CORTEX_BANNER_WHITE_DATA_URI}" alt="Cortex" />
+      <div class="brand__sub">Institutional memory</div>
     </div>
     <div class="header__spacer"></div>
     <div class="header__cluster">

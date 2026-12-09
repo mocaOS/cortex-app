@@ -563,6 +563,14 @@ export const CLIENT_JS = String.raw`
     if (!query || state.streaming) return;
     var session = ensureSession();
     state.lastQuestion = query;
+    // Recent completed turns carry the subject of follow-up questions ("him",
+    // "that project"); the Researcher resolves those references server-side.
+    var recentHistory = (session.messages || []).filter(function (m) {
+      return (m.role === "user" || m.role === "assistant") &&
+        typeof m.content === "string" && m.content.trim().length > 0 && !m.error;
+    }).slice(-10).map(function (m) {
+      return { role: m.role, content: m.content.slice(0, 1200) };
+    });
     $("empty").hidden = true;
     session.messages.push({ id: uid("msg"), role: "user", content: query, ts: Date.now() });
     if (session.messages.filter(function (m) { return m.role === "user"; }).length === 1) {
@@ -600,7 +608,7 @@ export const CLIENT_JS = String.raw`
 
     function startRequest(attempt) {
       assistant.reconnecting = false;
-      var payload = { query: query, scopeId: state.scopeId, mode: state.askMode };
+      var payload = { query: query, scopeId: state.scopeId, mode: state.askMode, history: recentHistory };
       if (state.asOf) { payload.asOfValid = state.asOf; payload.asOfIso = state.asOfIso; }
       if (assistant.requestId) payload.requestId = assistant.requestId;
       fetch("/api/ask", {

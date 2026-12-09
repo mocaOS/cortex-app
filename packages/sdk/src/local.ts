@@ -20,16 +20,21 @@ import type {
   ApprovalResult,
   BeliefInput,
   BeliefRecord,
+  CommunitySearchResult,
   CreateHandoffInput,
   CreateIntentInput,
   CreateScopeInput,
   CreateWatchInput,
   CreateWorkOrderInput,
+  EntityLookupResult,
   EvidenceRecord,
+  ForgetBySourceResult,
   ForgetInput,
   ForgetResult,
+  GraphCoreResult,
   GraphInspectQuery,
   GraphInspectResult,
+  GraphNeighborhoodResult,
   HandoffRecord,
   IntentRecord,
   MarkdownExportResult,
@@ -37,6 +42,7 @@ import type {
   RecallRequest,
   RecallResponse,
   RebuildResult,
+  ScopeDocumentsResult,
   ScopeRecord,
   SyncBundle,
   SyncImportResult,
@@ -52,11 +58,17 @@ import type {
 import {
   SDK_VERSION,
   type AssertInput,
+  type CommunitySearchOptions,
   type CortexClientInterface,
   type CortexHealth,
   type CuratorCredential,
+  type DeleteDocumentOptions,
   type ForgetRequest,
+  type GraphCoreInput,
+  type GraphNeighborhoodInput,
+  type ListDocumentsOptions,
   type LocalCortexOptions,
+  type LookupEntityOptions,
   type RecallInput,
   type RecordInput,
   type WatchInput,
@@ -235,6 +247,55 @@ export class LocalCortexClient implements CortexClientInterface {
 
   async graph(scopeId?: string, query?: GraphInspectQuery): Promise<GraphInspectResult> {
     return this.engine.graphInspect(scopeId ?? this.defaultScopeId, query);
+  }
+
+  /** Fast core subgraph: highest-degree connected entities plus their real edges. */
+  async graphCore(options: GraphCoreInput = {}): Promise<GraphCoreResult> {
+    const { scope, ...rest } = options;
+    return this.engine.graphCore(scope ?? this.defaultScopeId, rest);
+  }
+
+  /** One-hop expansion around an entity id or name, with cross-edges and documents. */
+  async graphNeighborhood(options: GraphNeighborhoodInput = {}): Promise<GraphNeighborhoodResult> {
+    const { scope, ...rest } = options;
+    return this.engine.graphNeighborhood(scope ?? this.defaultScopeId, rest);
+  }
+
+  /** Indexed entity lookup with neighbours and diverse evidence passages. */
+  async lookupEntity(query: string, options: LookupEntityOptions = {}): Promise<EntityLookupResult> {
+    const { scope, ...rest } = options;
+    return this.engine.lookupEntity(scope ?? this.defaultScopeId, query, rest);
+  }
+
+  /** Search detected thematic communities by label or member name. */
+  async searchCommunities(
+    query: string,
+    options: CommunitySearchOptions = {},
+  ): Promise<CommunitySearchResult> {
+    const { scope, limit } = options;
+    return this.engine.searchCommunities(scope ?? this.defaultScopeId, query, limit);
+  }
+
+  // ---- documents ----
+
+  /** Paginated list of distinct active source documents (one row per source). */
+  async listDocuments(options: ListDocumentsOptions = {}): Promise<ScopeDocumentsResult> {
+    const { scope, ...rest } = options;
+    return this.engine.listDocuments(scope ?? this.defaultScopeId, rest);
+  }
+
+  /** Retract every active chunk of one document through the normal forget cascade. */
+  async deleteDocument(
+    sourceUri: string,
+    options: DeleteDocumentOptions = {},
+  ): Promise<ForgetBySourceResult> {
+    const { scope, reason } = options;
+    return this.engine.forgetBySourcePrefix(
+      scope ?? this.defaultScopeId,
+      sourceUri,
+      this.identity,
+      reason !== undefined ? { reason } : {},
+    );
   }
 
   async why(beliefId: string, scopeId?: string): Promise<WhyNode | undefined> {

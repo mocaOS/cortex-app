@@ -13,6 +13,8 @@ demos/cortex-chat
 ├── src/server.ts        Web-Standard handler + Bun.serve on PORT || 3030
 ├── src/seed.ts          2 scopes, 8 signed evidence docs, 6 beliefs, 4 standings
 ├── src/pi-bridge.ts     answer engine + SSE frame contract (local & live Pi SDK)
+├── src/remote-server.ts same UI over a live daemon's /v1/* (CORTEX_CHAT_CORTEX_URL)
+├── src/researcher.ts    two-stage Researcher + Streaming Writer loop
 ├── src/ui/styles.ts     OKLCh tokens, mono-caps eyebrows, --ui-scale: 1.125
 ├── src/ui/html.ts       one self-contained document under a CSP nonce
 ├── src/ui/client.ts     dependency-free client JS (SSE parser, inspector, drawer)
@@ -80,6 +82,58 @@ The server then spins up `@earendil-works/pi-coding-agent` `createAgentSession()
 frames, and the header badge flips to `PI SDK LIVE`. If the SDK is missing, the stream reports
 `pi_sdk_unavailable` instead of pretending. See `.env.example`; no key is ever printed or sent
 to the client.
+
+## Remote daemon & agentic research mode
+
+The same UI runs against a real Cortex daemon instead of the in-memory seed. Set
+one variable and `src/server.ts` boots `src/remote-server.ts`:
+
+```bash
+export CORTEX_CHAT_CORTEX_URL="http://your-cortex-host:8787"
+export CORTEX_CHAT_CORTEX_API_KEY="cortex_ro_…"   # cortex_rw_ if you record/assert/forget
+export CORTEX_CHAT_DEFAULT_SCOPE="scope:team"      # optional; defaults to scope:private
+bun run dev
+```
+
+| Variable | Required | What it does |
+|---|---|---|
+| `CORTEX_CHAT_CORTEX_URL` | yes, to enter remote mode | daemon base URL; the chat reads its `/v1/*` API |
+| `CORTEX_CHAT_CORTEX_API_KEY` | no, unless the daemon requires it | sent as `X-API-Key` on every `/v1/*` call and the proxied `/mcp` |
+| `CORTEX_CHAT_DEFAULT_SCOPE` | no | scope the UI opens on (`scope:private` by default) |
+
+Remote mode keeps the same SSE frames and HTTP surface with three differences:
+`/health` reports `mode: "remote"`, **Reset demo seed** is disabled so a click
+can never wipe a real institution, and `/mcp` is proxied to the daemon, so an
+MCP client on the chat port reads the same graph the chat reads. Scope stats,
+documents and the audit badge come from live counters instead of the seed.
+
+### Multi-turn research
+
+Every `POST /api/ask` carries the last 10 completed turns, so follow-ups such as
+*"what does it say about him?"* resolve against the conversation instead of a
+lonely keyword search. The server re-validates history, caps it at 12 messages
+and 4,000 characters each.
+
+When `CORTEX_CHAT_BASE_URL` / `CORTEX_CHAT_API_KEY` / `CORTEX_CHAT_MODEL` are
+also set, the daemon-backed chat runs a two-stage function-calling loop:
+
+1. **Researcher** — a tool-calling model over the history + question, choosing
+   `knowledge_search(queries, entities)` (parallel `/v1/recall` with rerank),
+   `entity_lookup(names)`, `read_document(source_uri, focus)` and
+   `community_search(query)`, then `done(summary)` when the evidence bank is rich
+   enough. **Chat** runs up to 2 rounds and 10 diverse sources; **Deep research**
+   runs up to 6 rounds across angles and 18 sources, with at most 2–3 chunks from
+   any single document.
+2. **Streaming Writer** — a grounded synthesis pass that streams markdown tokens
+   with inline `[n]` citations from the deduplicated, filename-labelled evidence
+   bank plus entity-graph context. Source chips show clean filenames
+   (`fortune.com (7).md`), not section breadcrumbs.
+
+Every step streams over the same SSE contract (`status`, `thinking`,
+`tool_call`, `sources`, `content`, `done`), so the UI needs no remote-specific
+mode. Without the LLM endpoint, the same researcher tools run deterministically
+as a direct-retrieval fallback and an extractive composer writes the answer —
+still cited, still scope-fenced, still honest when nothing matches.
 
 ## HTTP surface
 

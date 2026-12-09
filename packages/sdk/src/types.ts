@@ -8,6 +8,8 @@
  */
 
 export type {
+  ApiKeyRecord,
+  ApiKeyRole,
   ApprovalResult,
   AuditEntry,
   AuditEntryType,
@@ -15,8 +17,12 @@ export type {
   BeliefKind,
   BeliefOperation,
   BeliefRecord,
+  CommunitySearchHit,
+  CommunitySearchResult,
   ContestedAlternative,
   CortexEngineOptions,
+  CreateApiKeyInput,
+  CreateApiKeyResult,
   CreateHandoffInput,
   CreateIntentInput,
   CreateScopeInput,
@@ -25,14 +31,27 @@ export type {
   DerivationEdge,
   EntityInput,
   EntityLink,
+  EntityLookupEvidence,
+  EntityLookupMatch,
+  EntityLookupNeighbor,
+  EntityLookupResult,
   EntityNode,
   EvidenceInput,
   EvidenceMedia,
   EvidenceRecord,
+  ForgetBySourceResult,
   ForgetInput,
   ForgetResult,
+  GraphCoreEdge,
+  GraphCoreNode,
+  GraphCoreOptions,
+  GraphCoreResult,
+  GraphCoreStats,
   GraphInspectQuery,
   GraphInspectResult,
+  GraphNeighborhoodDoc,
+  GraphNeighborhoodOptions,
+  GraphNeighborhoodResult,
   HandoffRecord,
   IntegrityLevel,
   IntentRecord,
@@ -49,6 +68,10 @@ export type {
   RecallStats,
   RelationEdge,
   RelationInput,
+  ScopeDocumentSourceType,
+  ScopeDocumentSummary,
+  ScopeDocumentsOptions,
+  ScopeDocumentsResult,
   ScopeKind,
   ScopePolicy,
   ScopeRecord,
@@ -56,6 +79,7 @@ export type {
   SyncBundle,
   SyncImportResult,
   TombstoneRecord,
+  UpdateApiKeyInput,
   V1ImportOptions,
   V1ImportSummary,
   VerifyAuditResult,
@@ -85,21 +109,30 @@ import type {
   ApprovalResult,
   BeliefInput,
   BeliefRecord,
+  CommunitySearchResult,
   CreateScopeInput,
   CreateWatchInput,
   CreateWorkOrderInput,
   Embedder,
+  EntityLookupResult,
   EvidenceInput,
   EvidenceRecord,
+  ForgetBySourceResult,
   ForgetInput,
   ForgetResult,
+  GraphCoreOptions,
+  GraphCoreResult,
   GraphInspectQuery,
   GraphInspectResult,
+  GraphNeighborhoodOptions,
+  GraphNeighborhoodResult,
   PrincipalKeypair,
   PrincipalKind,
   RecallRequest,
   RecallResponse,
   Reranker,
+  ScopeDocumentsOptions,
+  ScopeDocumentsResult,
   ScopeRecord,
   VerifyAuditResult,
   WatchRecord,
@@ -200,6 +233,49 @@ export type WatchInput = Omit<CreateWatchInput, "scopeId"> & { scopeId?: string 
 /** Work-order input with an optional scope that falls back to the client default. */
 export type WorkOrderInput = Omit<CreateWorkOrderInput, "scopeId"> & { scopeId?: string };
 
+/** Scope-aware options for `graphCore()`. */
+export type GraphCoreInput = GraphCoreOptions & { scope?: string };
+/** Scope-aware options for `graphNeighborhood()`. */
+export type GraphNeighborhoodInput = GraphNeighborhoodOptions & { scope?: string };
+/** Scope-aware options for `lookupEntity()`. */
+export interface LookupEntityOptions {
+  scope?: string;
+  limit?: number;
+  neighborLimit?: number;
+  evidenceLimit?: number;
+}
+/** Scope-aware options for `searchCommunities()`. */
+export interface CommunitySearchOptions {
+  scope?: string;
+  limit?: number;
+}
+/** Scope-aware options for `listDocuments()`. */
+export type ListDocumentsOptions = ScopeDocumentsOptions & { scope?: string };
+/** Scope-aware options for `deleteDocument()`. */
+export interface DeleteDocumentOptions {
+  scope?: string;
+  reason?: string;
+}
+
+/** Options for `CortexHttpClient.listApiKeys()`. */
+export interface ListApiKeysOptions {
+  includeRevoked?: boolean;
+}
+
+/** Body for `CortexHttpClient.connectGithubSource()`. */
+export interface ConnectGithubSourceInput {
+  scopeId?: string;
+  name?: string;
+  repoUrl: string;
+  branch?: string;
+  globs?: string[];
+  token?: string;
+  autoSyncMinutes?: number;
+}
+
+/** Loose record for GitHub source responses (connections are daemon-shaped). */
+export type GithubSourceRecord = Record<string, unknown>;
+
 /**
  * Curator credential for `approveBelief()`.
  *
@@ -225,6 +301,20 @@ export interface CortexClientInterface {
 
   graph(scopeId?: string, query?: GraphInspectQuery): Promise<GraphInspectResult>;
   why(beliefId: string, scopeId?: string): Promise<WhyNode | undefined>;
+
+  /** Fast SQL-driven core subgraph: highest-degree nodes and the real edges between them. */
+  graphCore(options?: GraphCoreInput): Promise<GraphCoreResult>;
+  /** One-hop neighborhood around `entityId` or `entity`, plus cross-edges and source docs. */
+  graphNeighborhood(options?: GraphNeighborhoodInput): Promise<GraphNeighborhoodResult>;
+  /** Indexed entity lookup with neighbour and evidence passage previews. */
+  lookupEntity(query: string, options?: LookupEntityOptions): Promise<EntityLookupResult>;
+  /** Search detected thematic communities by label/member query. */
+  searchCommunities(query: string, options?: CommunitySearchOptions): Promise<CommunitySearchResult>;
+
+  /** Paginated, searchable list of distinct active source documents in a scope. */
+  listDocuments(options?: ListDocumentsOptions): Promise<ScopeDocumentsResult>;
+  /** Retract every active chunk of one source document through the `forget` cascade. */
+  deleteDocument(sourceUri: string, options?: DeleteDocumentOptions): Promise<ForgetBySourceResult>;
 
   listScopes(): Promise<ScopeRecord[]>;
   createScope(input: CreateScopeInput, signer?: PrincipalKeypair): Promise<ScopeRecord>;

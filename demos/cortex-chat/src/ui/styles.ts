@@ -167,6 +167,7 @@ a { color: var(--accent); text-decoration: underline dotted; text-underline-offs
 }
 .icon-btn:hover { background: var(--muted); color: var(--fg1); border-color: var(--border); }
 .brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.brand__logo { height: 24px; width: auto; display: block; flex: 0 0 auto; }
 .brand__mark, .mark {
   width: 22px; height: 22px; flex: 0 0 auto;
   background: var(--accent);
