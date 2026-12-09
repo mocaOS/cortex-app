@@ -31,7 +31,7 @@ services:
       - CORTEX_BUILDER_BASE_URL=${CORTEX_BUILDER_BASE_URL:-}
       - CORTEX_BUILDER_MODEL=${CORTEX_BUILDER_MODEL:-}
       - CORTEX_BUILDER_API_KEY=${CORTEX_BUILDER_API_KEY:-}
-      - DOCLING_SERVICE_URL=${DOCLING_SERVICE_URL:-}
+      - DOCLING_SERVICE_URL=${DOCLING_SERVICE_URL:-http://docling:5001/v1/convert/file}
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8787/health || exit 1"]
       interval: 10s
@@ -39,5 +39,24 @@ services:
       retries: 10
       start_period: 20s
 
+  # Official Docling document-conversion sidecar. CPU inference warms its model
+  # cache on first use; `cortex` deliberately does not wait for its healthcheck
+  # so the API still boots in seconds and requests retry Docling later.
+  docling:
+    image: quay.io/docling-project/docling-serve-cpu:latest
+    restart: unless-stopped
+    environment:
+      - DOCLING_SERVE_ENABLE_UI=0
+      - OMP_NUM_THREADS=${DOCLING_OMP_THREADS:-4}
+    volumes:
+      - docling-models:/root/.cache
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/health', timeout=5)\" || curl -fsS http://127.0.0.1:5001/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
 volumes:
   cortex-v2-data:
+  docling-models:

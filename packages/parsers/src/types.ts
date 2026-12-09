@@ -40,7 +40,7 @@ export interface ParsedDocument {
 export interface ParseOptions {
   /** Optional HTTP Docling sidecar used for scanned / image-only PDFs. */
   doclingUrl?: string;
-  /** Docling request timeout in milliseconds (default 30_000). */
+  /** Docling request timeout in milliseconds (default 120_000). */
   doclingTimeoutMs?: number;
   /** Input size ceiling in bytes (default 64 MiB). Larger inputs are cut. */
   maxBytes?: number;

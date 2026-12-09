@@ -5,9 +5,12 @@
  * `FlateDecode` content streams and reads the `BT … ET` text operators
  * (`Tj`, `TJ`, `'`, `"`, including literal, hex and UTF-16BE strings).
  *
- * Scanned / image-only PDFs yield little text; when a Docling sidecar is
+ * The pure-JS extractor cannot resolve CID-encoded fonts without ToUnicode
+ * CMaps, so real-world PDFs often yield gibberish. When a Docling service is
  * configured (`doclingUrl` or `DOCLING_SERVICE_URL`) the original bytes are
- * posted there for OCR, and the returned Markdown is used instead.
+ * posted there first, and the returned Markdown is used instead. Both the
+ * official `docling-serve` (`POST /v1/convert/file`, multipart field `files`)
+ * and custom sidecars (multipart field `file`) are supported.
  */
 
 import { inflateRawSync, inflateSync } from "node:zlib";
@@ -22,6 +25,18 @@ export interface PdfResult {
 }
 
 const MIN_TEXT_LENGTH = 24;
+const DEFAULT_DOCLING_TIMEOUT_MS = 120_000;
+
+/**
+ * Heuristic for CID-encoded / garbled PDF extraction: long enough to be real
+ * text, but with too few actual letters to be readable prose.
+ */
+export function looksGarbledPdfText(text: string): boolean {
+  const compact = text.replace(/\s+/g, "");
+  if (compact.length < 40) return false;
+  const letters = compact.match(/\p{L}/gu)?.length ?? 0;
+  return letters / compact.length < 0.35;
+}
 
 const CP1252_HIGH: Record<number, string> = {
   0x80: "€",
@@ -280,31 +295,67 @@ function pdfMetadataTitle(raw: string): string {
   return decoded;
 }
 
+interface DoclingTarget {
+  /** URL the request is actually posted to. */
+  endpoint: string;
+  /** True for the official `docling-serve` API (`/v1/convert/file`). */
+  official: boolean;
+}
+
 /**
- * Optional Docling sidecar fallback. POSTs the PDF as multipart/form-data and
- * accepts `{ markdown }`, `{ md }`, `{ text }` or `{ content }` JSON, or a
- * plain-text response.
+ * Resolve the configured Docling URL into a concrete endpoint.
+ *
+ * - URLs whose path contains `/v1/convert` are treated as official
+ *   `docling-serve` endpoints (a trailing `/file` is appended if missing).
+ * - Bare origins and `:5001` services default to `/v1/convert/file`.
+ * - Everything else is a custom sidecar and is posted to verbatim.
+ */
+function resolveDoclingTarget(url: string): DoclingTarget {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { endpoint: url, official: false };
+  }
+  const path = parsed.pathname.replace(/\/+$/, "");
+  if (path.includes("/v1/convert")) {
+    const endpoint = path.endsWith("/file") ? `${parsed.origin}${path}` : `${parsed.origin}${path}/file`;
+    return { endpoint, official: true };
+  }
+  if (path === "" || parsed.port === "5001") {
+    return { endpoint: `${parsed.origin}/v1/convert/file`, official: true };
+  }
+  return { endpoint: url, official: false };
+}
+
+/**
+ * Optional Docling conversion. POSTs the PDF as multipart/form-data and
+ * accepts the official `docling-serve` shape (`{ document: { md_content } }`)
+ * as well as `{ markdown }`, `{ md }`, `{ text }` or `{ content }` JSON from
+ * custom sidecars, or a plain-text response.
  */
 export async function doclingConvert(
   bytes: Uint8Array,
   filename: string,
   options: ParseOptions,
 ): Promise<{ markdown: string; title: string; warnings: string[] }> {
-  const url = options.doclingUrl ?? process.env.DOCLING_SERVICE_URL;
-  if (url === undefined || url.trim().length === 0) {
+  const url = (options.doclingUrl ?? process.env.DOCLING_SERVICE_URL)?.trim();
+  if (url === undefined || url.length === 0) {
     return {
       markdown: "",
       title: "",
       warnings: ["PDF appears to be scanned; set doclingUrl or DOCLING_SERVICE_URL for OCR"],
     };
   }
-  const timeoutMs = options.doclingTimeoutMs ?? 30_000;
+  const target = resolveDoclingTarget(url);
+  const timeoutMs = options.doclingTimeoutMs ?? DEFAULT_DOCLING_TIMEOUT_MS;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const form = new FormData();
-    form.append("file", new Blob([bytes], { type: "application/pdf" }), filename);
-    const response = await fetch(url, { method: "POST", body: form, signal: controller.signal });
+    form.append(target.official ? "files" : "file", new Blob([bytes], { type: "application/pdf" }), filename);
+    if (target.official) form.append("to_formats", "md");
+    const response = await fetch(target.endpoint, { method: "POST", body: form, signal: controller.signal });
     if (!response.ok) {
       return {
         markdown: "",
@@ -318,7 +369,11 @@ export async function doclingConvert(
       return { markdown: text.trim(), title: "", warnings: [] };
     }
     const payload = (await response.json()) as Record<string, unknown>;
-    const markdownCandidate = payload.markdown ?? payload.md ?? payload.text ?? payload.content;
+    const document = payload.document;
+    const officialDocument =
+      typeof document === "object" && document !== null ? (document as Record<string, unknown>) : undefined;
+    const markdownCandidate =
+      officialDocument?.md_content ?? payload.markdown ?? payload.md ?? payload.text ?? payload.content;
     const markdown = typeof markdownCandidate === "string" ? markdownCandidate.trim() : "";
     const title = typeof payload.title === "string" ? payload.title.trim() : "";
     if (markdown.length === 0) {
@@ -337,15 +392,16 @@ export async function doclingConvert(
   }
 }
 
-/** Extract a PDF into Markdown, with Docling OCR fallback for scanned files. */
+/** Extract a PDF into Markdown, preferring Docling when it is configured. */
 export async function pdfToMarkdown(
   bytes: Uint8Array,
   filename: string,
   options: ParseOptions = {},
 ): Promise<PdfResult> {
   const { streams, warnings } = extractContentStreams(bytes);
-  const pages = (Buffer.from(bytes).toString("latin1").match(/\/Type\s*\/Page[^s]/g) ?? []).length;
-  const metadataTitle = pdfMetadataTitle(Buffer.from(bytes).toString("latin1"));
+  const raw = Buffer.from(bytes).toString("latin1");
+  const pages = (raw.match(/\/Type\s*\/Page[^s]/g) ?? []).length;
+  const metadataTitle = pdfMetadataTitle(raw);
 
   let text = "";
   for (const stream of streams) {
@@ -355,7 +411,26 @@ export async function pdfToMarkdown(
   text = text.trim();
 
   const sourceWarnings = [...warnings];
-  if (text.replace(/\s/g, "").length < MIN_TEXT_LENGTH) {
+  const thinText = text.replace(/\s/g, "").length < MIN_TEXT_LENGTH;
+  const configuredDoclingUrl = (options.doclingUrl ?? process.env.DOCLING_SERVICE_URL)?.trim() ?? "";
+
+  // Docling runs FIRST whenever it is configured: pure-JS extraction can
+  // silently produce CID-encoded gibberish that is longer than MIN_TEXT_LENGTH.
+  if (configuredDoclingUrl.length > 0) {
+    if (thinText) sourceWarnings.push("PDF has little or no extractable text (possibly scanned)");
+    const docling = await doclingConvert(bytes, filename, options);
+    sourceWarnings.push(...docling.warnings);
+    if (docling.markdown.length > 0) {
+      const title = docling.title || metadataTitle || firstLineTitle(docling.markdown) || filename.replace(/\.[^.]+$/, "");
+      const markdown = `# ${title}\n\n${docling.markdown}`.trim();
+      return {
+        title,
+        markdown,
+        warnings: sourceWarnings,
+        metadata: { pages, scanned: thinText, docling: true, streams: streams.length },
+      };
+    }
+  } else if (thinText) {
     sourceWarnings.push("PDF has little or no extractable text (possibly scanned)");
     const docling = await doclingConvert(bytes, filename, options);
     sourceWarnings.push(...docling.warnings);
@@ -371,6 +446,10 @@ export async function pdfToMarkdown(
     }
   }
 
+  if (looksGarbledPdfText(text)) {
+    sourceWarnings.push("PDF text appears CID-encoded/garbled; configure DOCLING_SERVICE_URL for accurate extraction");
+  }
+
   const firstLine = text.split("\n").find((line) => line.trim().length > 0) ?? "";
   const title = metadataTitle || firstLine.trim().slice(0, 120) || filename.replace(/\.[^.]+$/, "") || "Untitled PDF";
   const body = text.length > 0 ? text : "_No extractable text._";
@@ -378,7 +457,7 @@ export async function pdfToMarkdown(
     title,
     markdown: `# ${title}\n\n${body}`.trim(),
     warnings: sourceWarnings,
-    metadata: { pages, scanned: text.length === 0, docling: false, streams: streams.length },
+    metadata: { pages, scanned: thinText, docling: false, streams: streams.length },
   };
 }
 
