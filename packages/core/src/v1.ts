@@ -7,6 +7,8 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { inflateRawSync } from "node:zlib";
 
+import { CortexError } from "./types.ts";
+
 export const V1_STREAMS = [
   "collections",
   "documents",
@@ -176,6 +178,14 @@ export function readV1Library(sourcePath: string): V1Library {
     files.get("manifest.json") ??
     [...files.entries()].find(([name]) => name.endsWith("/manifest.json"))?.[1] ??
     "";
+  if (manifestEntry.trim().length === 0) {
+    // v1.0 contract: a ZIP export always carries manifest.json (version,
+    // embedding model, stats). Fail closed instead of importing blind.
+    throw new CortexError(
+      "v1_import.missing_manifest",
+      `v1.0 ZIP export ${sourcePath} has no manifest.json`,
+    );
+  }
   return assemble(sourcePath, manifestEntry, files);
 }
 

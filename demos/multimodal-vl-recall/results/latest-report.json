@@ -1,7 +1,7 @@
 {
   "suite_version": "cortex/multimodal-vl-recall-demo@1",
-  "run_id": "2026-12-09T02:19:43.915Z-8823328",
-  "generated_at": "2026-12-09T02:19:43.915Z",
+  "run_id": "2026-12-09T02:43:23.200Z-bec1ad8",
+  "generated_at": "2026-12-09T02:43:23.200Z",
   "live": false,
   "environment": {
     "runtime": "bun 1.2.22",
@@ -129,7 +129,7 @@
             "score": 0.032813
           },
           {
-            "id": "bl_150e9506e79f80eb4a9909be",
+            "id": "bl_b1fdcb8b2d9ebcb094a976b4",
             "type": "belief",
             "score": 0.046093
           }
@@ -189,7 +189,7 @@
             }
           },
           {
-            "id": "bl_150e9506e79f80eb4a9909be",
+            "id": "bl_b1fdcb8b2d9ebcb094a976b4",
             "type": "belief",
             "score": 0.046093
           }
@@ -257,7 +257,7 @@
             }
           },
           {
-            "id": "bl_df486d601a87905fb62f3756",
+            "id": "bl_a95ce7dde76b284376f61d0c",
             "type": "belief",
             "score": 0.046093
           }
@@ -325,7 +325,7 @@
             }
           },
           {
-            "id": "bl_df486d601a87905fb62f3756",
+            "id": "bl_a95ce7dde76b284376f61d0c",
             "type": "belief",
             "score": 0.046147
           }
@@ -385,7 +385,7 @@
             "score": 0.037204
           },
           {
-            "id": "bl_17f41ebd0da66ebd1945be0b",
+            "id": "bl_d57a826e45f5fa6234e9e2b5",
             "type": "belief",
             "score": 0.046147
           }
@@ -453,7 +453,7 @@
             }
           },
           {
-            "id": "bl_17f41ebd0da66ebd1945be0b",
+            "id": "bl_d57a826e45f5fa6234e9e2b5",
             "type": "belief",
             "score": 0.046147
           }
@@ -511,7 +511,7 @@
             }
           },
           {
-            "id": "bl_150e9506e79f80eb4a9909be",
+            "id": "bl_b1fdcb8b2d9ebcb094a976b4",
             "type": "belief",
             "score": 0.046093
           }
@@ -567,7 +567,7 @@
             }
           },
           {
-            "id": "bl_150e9506e79f80eb4a9909be",
+            "id": "bl_b1fdcb8b2d9ebcb094a976b4",
             "type": "belief",
             "score": 0.046093
           }
@@ -618,7 +618,7 @@
             }
           },
           {
-            "id": "bl_df486d601a87905fb62f3756",
+            "id": "bl_a95ce7dde76b284376f61d0c",
             "type": "belief",
             "score": 0.046093
           }
@@ -669,7 +669,7 @@
             }
           },
           {
-            "id": "bl_df486d601a87905fb62f3756",
+            "id": "bl_a95ce7dde76b284376f61d0c",
             "type": "belief",
             "score": 0.046147
           }
@@ -810,7 +810,7 @@
       "beliefChecked": 3,
       "tombstoneChecked": 1,
       "failures": [],
-      "headHash": "78362ef86cd85fe354b6506ffd6130dcf6b1adb4fb736a3526a8b5389058bea4"
+      "headHash": "9ff6231472c203632636f1e0daec83d2a9f60e7f468e4737b3ffccdadf392de3"
     }
   },
   "gates": [
@@ -869,7 +869,7 @@
     "failures": []
   },
   "performance": {
-    "recallMs": 97.63,
-    "elapsedMs": 156.97
+    "recallMs": 108.11,
+    "elapsedMs": 170.06
   }
 }

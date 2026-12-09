@@ -21,6 +21,20 @@ pub enum ReasonCode {
     EmbedderMismatch,
     InternalError,
     ParseError,
+    /// An agent/machine principal tried to claim human approval authority.
+    GatewayModelCannotClaimHumanAuthority,
+    ApprovalSelf,
+    ApprovalHashMismatch,
+    ApprovalNotCurator,
+    HandoffCrossScope,
+    QuoteNotFound,
+    QuoteNoEvidenceParent,
+    BeliefNotFound,
+    EvidenceEmpty,
+    PrincipalNotRegistered,
+    SupersedeNoTarget,
+    SyncInvalidBundle,
+    SyncInvalidSignature,
 }
 
 impl ReasonCode {
@@ -36,6 +50,21 @@ impl ReasonCode {
             ReasonCode::EmbedderMismatch => "embedder_mismatch",
             ReasonCode::InternalError => "internal_error",
             ReasonCode::ParseError => "parse_error",
+            ReasonCode::GatewayModelCannotClaimHumanAuthority => {
+                "gateway.model_cannot_claim_human_authority"
+            }
+            ReasonCode::ApprovalSelf => "approval.self",
+            ReasonCode::ApprovalHashMismatch => "approval.hash_mismatch",
+            ReasonCode::ApprovalNotCurator => "approval.not_curator",
+            ReasonCode::HandoffCrossScope => "handoff.cross_scope",
+            ReasonCode::QuoteNotFound => "quote_not_found",
+            ReasonCode::QuoteNoEvidenceParent => "quote.no_evidence_parent",
+            ReasonCode::BeliefNotFound => "belief.not_found",
+            ReasonCode::EvidenceEmpty => "evidence.empty",
+            ReasonCode::PrincipalNotRegistered => "principal.not_registered",
+            ReasonCode::SupersedeNoTarget => "supersede.no_target",
+            ReasonCode::SyncInvalidBundle => "sync.invalid_bundle",
+            ReasonCode::SyncInvalidSignature => "sync.invalid_signature",
         }
     }
 }

@@ -1,0 +1,16 @@
+{
+  "name": "@mocaos/cortex-accountability-compare",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "description": "Open, judge-free, reproducible 20-probe institutional memory accountability benchmark with pluggable adapters.",
+  "license": "Apache-2.0",
+  "scripts": {
+    "start": "bun run src/run.ts",
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@mocaos/cortex-core": "workspace:*"
+  }
+}

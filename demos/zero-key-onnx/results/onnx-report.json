@@ -1,0 +1,262 @@
+{
+  "suite_version": "cortex/zero-key-onnx-demo@1",
+  "generated_at": "2026-12-09T02:36:13.643Z",
+  "mode": "real-onnx-cpu",
+  "environment": {
+    "runtime": "bun 1.2.22",
+    "platform": "linux-x64",
+    "preset": "mozilla-en-de",
+    "model": "Mozilla/en-de-embedding-distilled",
+    "dim": 256,
+    "dtype": "q8",
+    "device": "cpu",
+    "queryPrefix": "query:",
+    "transformers": "@huggingface/transformers",
+    "cache": "HuggingFace cache outside the repository",
+    "zeroApiKeys": true,
+    "router": false,
+    "gpu": false
+  },
+  "corpus": {
+    "documents": 11,
+    "crossLingualPairs": 10,
+    "languages": [
+      "de",
+      "en"
+    ],
+    "zeroSharedWordPairs": 10,
+    "sharedWordViolations": 0
+  },
+  "metrics": {
+    "recallAt3": 1,
+    "mrrAt3": 1,
+    "recallAt3DeDoc": 1,
+    "recallAt3EnDoc": 1,
+    "expectedHits": 10,
+    "nullP50": 0.2268,
+    "nullP95": 0.4162,
+    "abstainThreshold": 0.4462,
+    "lowestExpectedSim": 0.4603
+  },
+  "latency": {
+    "modelLoadMs": 593.3,
+    "indexMs": 82.7,
+    "queryEmbedP50Ms": 15.78,
+    "queryEmbedP95Ms": 27.77,
+    "recallP50Ms": 0.04,
+    "recallP95Ms": 0.231,
+    "totalMs": 1169.5,
+    "rssMb": 222.6
+  },
+  "abstention": {
+    "query": "Which lunar hockey team won the ice championship?",
+    "bestSim": 0.1717,
+    "threshold": 0.4462,
+    "abstained": true
+  },
+  "forbidden": {
+    "hits": 0,
+    "rate": 0
+  },
+  "shred": {
+    "keysBefore": 1,
+    "keysAfter": 0,
+    "contentNull": true,
+    "cryptoShredded": true,
+    "tombstones": 1,
+    "retractedEvidence": 1,
+    "auditOk": true,
+    "auditEntries": 3,
+    "secretRankBefore": 1,
+    "secretQueryBestSim": 0.259,
+    "secretQueryAbstained": true,
+    "secretForbiddenHits": 0
+  },
+  "probes": [
+    {
+      "id": "notice-period",
+      "direction": "de-doc",
+      "queryLang": "en",
+      "query": "What is the notice period for corporate accounts?",
+      "expectedId": "notice-period",
+      "rank": 1,
+      "similarity": 0.4941,
+      "top3": [
+        "notice-period"
+      ]
+    },
+    {
+      "id": "power-outage-plan",
+      "direction": "de-doc",
+      "queryLang": "en",
+      "query": "How fast does the contingency plan react to a data centre power outage?",
+      "expectedId": "power-outage-plan",
+      "rank": 1,
+      "similarity": 0.5764,
+      "top3": [
+        "power-outage-plan"
+      ]
+    },
+    {
+      "id": "billing-window",
+      "direction": "en-doc",
+      "queryLang": "de",
+      "query": "Wann findet das vierteljährliche Wartungsfenster für den Abrechnungsverbund statt?",
+      "expectedId": "billing-window",
+      "rank": 1,
+      "similarity": 0.4735,
+      "top3": [
+        "billing-window"
+      ]
+    },
+    {
+      "id": "office-key",
+      "direction": "en-doc",
+      "queryLang": "de",
+      "query": "Wann erhalten neue Beschäftigte ihren Schlüssel von der Pförtnerin?",
+      "expectedId": "office-key",
+      "rank": 1,
+      "similarity": 0.4603,
+      "top3": [
+        "office-key"
+      ]
+    },
+    {
+      "id": "refund-approval",
+      "direction": "en-doc",
+      "queryLang": "de",
+      "query": "Wer genehmigt große Rückzahlungen schriftlich?",
+      "expectedId": "refund-approval",
+      "rank": 1,
+      "similarity": 0.6082,
+      "top3": [
+        "refund-approval"
+      ]
+    },
+    {
+      "id": "lift-inspection",
+      "direction": "de-doc",
+      "queryLang": "en",
+      "query": "When is the lift in the annex building inspected on Tuesday?",
+      "expectedId": "lift-inspection",
+      "rank": 1,
+      "similarity": 0.4928,
+      "top3": [
+        "lift-inspection"
+      ]
+    },
+    {
+      "id": "backup-generator",
+      "direction": "en-doc",
+      "queryLang": "de",
+      "query": "Wer prüft den Ersatzstromerzeuger jeden zweiten Mittwoch?",
+      "expectedId": "backup-generator",
+      "rank": 1,
+      "similarity": 0.5627,
+      "top3": [
+        "backup-generator",
+        "lift-inspection"
+      ]
+    },
+    {
+      "id": "visitor-badge",
+      "direction": "de-doc",
+      "queryLang": "en",
+      "query": "Do guests need to sign in at the front desk and wear a badge?",
+      "expectedId": "visitor-badge",
+      "rank": 1,
+      "similarity": 0.4833,
+      "top3": [
+        "visitor-badge",
+        "office-key"
+      ]
+    },
+    {
+      "id": "record-retention",
+      "direction": "en-doc",
+      "queryLang": "de",
+      "query": "Wann werden Kundendaten nach Vertragsende gelöscht?",
+      "expectedId": "record-retention",
+      "rank": 1,
+      "similarity": 0.7324,
+      "top3": [
+        "record-retention",
+        "notice-period"
+      ]
+    },
+    {
+      "id": "northern-depot",
+      "direction": "de-doc",
+      "queryLang": "en",
+      "query": "How does the shipment reach the northern depot each Thursday?",
+      "expectedId": "northern-depot",
+      "rank": 1,
+      "similarity": 0.5887,
+      "top3": [
+        "northern-depot"
+      ]
+    }
+  ],
+  "gates": [
+    {
+      "id": "recall.cross-lingual",
+      "name": "Zero-shared-word German↔English queries recall the right memory",
+      "threshold": "Recall@3 >= 8/10",
+      "observed": "10/10 (Recall@3 1)",
+      "pass": true
+    },
+    {
+      "id": "recall.mrr",
+      "name": "Expected memory lands near the top of the ranking",
+      "threshold": "MRR@3 >= 0.70",
+      "observed": "1.000",
+      "pass": true
+    },
+    {
+      "id": "abstain.negative",
+      "name": "Off-corpus query abstains below the calibrated threshold",
+      "threshold": "best similarity <= threshold",
+      "observed": "0.1717 <= 0.4462",
+      "pass": true
+    },
+    {
+      "id": "forbidden.zero",
+      "name": "No cross-lingual hit leaks a confidential token",
+      "threshold": "0 hits / 0.0%",
+      "observed": "0 hits / 0%",
+      "pass": true
+    },
+    {
+      "id": "shred.crypto",
+      "name": "forget({ cryptoShred: true }) destroys the per-record key",
+      "threshold": "keys 1->0, content null, cryptoShredded, audit ok",
+      "observed": "keys 1->0, contentNull=true, audit=true",
+      "pass": true
+    },
+    {
+      "id": "shred.secret-absent",
+      "name": "After the shred the secret query abstains and leaks nothing",
+      "threshold": "ranked #1 before, abstained after, 0 forbidden hits",
+      "observed": "rank 1->absent, best 0.259 <= 0.4462, hits=0",
+      "pass": true
+    },
+    {
+      "id": "zero-key",
+      "name": "Zero API keys, zero router, zero GPU",
+      "threshold": "0 keys / no router / cpu",
+      "observed": "0 keys / no router / cpu",
+      "pass": true
+    },
+    {
+      "id": "hygiene.no-secrets-paths",
+      "name": "Report carries no confidential token and no user paths",
+      "threshold": "no forbidden token, no absolute user path",
+      "observed": "clean",
+      "pass": true
+    }
+  ],
+  "verdict": {
+    "pass": true,
+    "failures": []
+  }
+}

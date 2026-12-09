@@ -1,0 +1,19 @@
+{
+  "name": "@mocaos/cortex-recovery",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "description": "Quiesced slow-layer backup, fail-closed restore and crash-recovery rehearsal for Cortex data directories",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@mocaos/cortex-core": "workspace:*"
+  },
+  "scripts": {
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "rehearsal": "bun run src/rehearsal.ts"
+  }
+}

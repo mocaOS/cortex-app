@@ -455,6 +455,19 @@ impl WriteGateway {
         self.find_tombstone(scope_id, &normalize_value_key(value))
     }
 
+    /// Every tombstone, across scopes, ordered by scope then seq.
+    pub fn list_tombstones_all(&self) -> Result<Vec<TombstoneRecord>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT * FROM tombstones ORDER BY scope_id ASC, seq ASC")?;
+        let rows = statement.query_map([], tombstone_from_row)?;
+        let mut tombstones = Vec::new();
+        for row in rows {
+            tombstones.push(row?);
+        }
+        Ok(tombstones)
+    }
+
     pub fn list_tombstones(&self, scope_id: &str) -> Result<Vec<TombstoneRecord>> {
         let mut statement = self
             .conn
@@ -1236,6 +1249,11 @@ fn tombstone_from_row(row: &Row<'_>) -> rusqlite::Result<TombstoneRecord> {
     })
 }
 
+/// Public wrapper over [`audit_from_row`] for the engine façade.
+pub fn audit_from_row_public(row: &Row<'_>) -> rusqlite::Result<AuditEntry> {
+    audit_from_row(row)
+}
+
 fn audit_from_row(row: &Row<'_>) -> rusqlite::Result<AuditEntry> {
     let metadata_json: Option<String> = row.get("metadata_json")?;
     Ok(AuditEntry {
@@ -1799,6 +1817,681 @@ fn insert_rebuild_summary(
         params![id, scope_id, operation, created_by, now],
     )?;
     Ok(id)
+}
+
+// ---------------------------------------------------------------------------
+// Signed replica sync, decryption and content-free verification
+// ---------------------------------------------------------------------------
+
+/// The canonical bytes an evidence record's signature covers. Shared by the
+/// writer, `verifyAuditChain` and `importSyncBundle`, so a record signed in
+/// either engine verifies in the other.
+pub fn evidence_signature_body(record: &EvidenceRecord) -> serde_json::Value {
+    let mut body = json!({
+        "id": &record.id,
+        "scopeId": &record.scope_id,
+        "contentHash": &record.content_hash,
+        "sourceUri": &record.source_uri,
+        "sourceClass": &record.source_class,
+        "recordedBy": &record.recorded_by,
+        "assertedBy": &record.asserted_by,
+        "retrievedAt": record.retrieved_at,
+        "validAt": &record.valid_at,
+        "recordedAt": record.recorded_at,
+        "integrity": &record.integrity,
+        "embedderId": &record.embedder_id,
+        "dim": record.dim,
+        "cryptoShred": record.crypto_shred,
+        "media": &record.media,
+    });
+    if let Some(object) = body.as_object_mut() {
+        if object.get("media") == Some(&serde_json::Value::Null) {
+            object.remove("media");
+        }
+    }
+    body
+}
+
+/// One tombstone's canonical signing body.
+pub fn tombstone_signature_body(record: &TombstoneRecord) -> serde_json::Value {
+    json!({
+        "id": &record.id,
+        "scopeId": &record.scope_id,
+        "valueHash": &record.value_hash,
+        "targetId": &record.target_id,
+        "reason": &record.reason,
+        "signedBy": &record.signed_by,
+        "createdAt": record.created_at,
+        "seq": record.seq,
+    })
+}
+
+impl WriteGateway {
+    /// Decrypt the plaintext of an evidence row, or `None` when the record was
+    /// crypto-shredded (its key is gone). Mirrors `evidenceFromRow` in TS.
+    pub fn decrypt_evidence_content(&self, record: &EvidenceRecord) -> Result<Option<String>> {
+        if let Some(content) = &record.content {
+            return Ok(Some(content.clone()));
+        }
+        if !record.crypto_shred {
+            return Ok(None);
+        }
+        let row: Option<(String, String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT key_hex, ciphertext_b64, iv_b64, tag_b64 FROM encryption_keys WHERE evidence_id = ?1",
+                [record.id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((key_hex, ciphertext_b64, iv_b64, tag_b64)) = row else {
+            return Ok(None);
+        };
+        let text = crypto::decrypt_text(&crypto::DecryptInput {
+            ciphertext_b64,
+            iv_b64,
+            tag_b64,
+            key_hex,
+        })?;
+        let parsed: serde_json::Value = serde_json::from_str(&text)?;
+        Ok(parsed
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string))
+    }
+
+    /// Signed export of one scope. Same field set as `exportSyncBundle` in
+    /// `packages/core/src/engine.ts`.
+    pub fn export_sync_bundle(
+        &self,
+        scope_id: &str,
+        since_seq: i64,
+        signer: Option<&PrincipalKeypair>,
+    ) -> Result<serde_json::Value> {
+        let mut evidence = Vec::new();
+        {
+            let mut statement = self.conn.prepare(
+                "SELECT * FROM evidence WHERE scope_id = ?1 AND seq > ?2 ORDER BY seq ASC",
+            )?;
+            let rows = statement.query_map(params![scope_id, since_seq], evidence_from_row)?;
+            for row in rows {
+                let mut record = row?;
+                record.content = self.decrypt_evidence_content(&record)?;
+                evidence.push(serde_json::to_value(record)?);
+            }
+        }
+        let mut beliefs = Vec::new();
+        {
+            let mut statement = self.conn.prepare(
+                "SELECT * FROM beliefs WHERE scope_id = ?1 AND seq > ?2 ORDER BY seq ASC",
+            )?;
+            let rows = statement.query_map(params![scope_id, since_seq], belief_from_row)?;
+            for row in rows {
+                beliefs.push(serde_json::to_value(row?)?);
+            }
+        }
+        let derivations = query_rows(
+            &self.conn,
+            "SELECT child_id, parent_type, parent_id, edge_strength, scope_id, created_at FROM derivations WHERE scope_id = ?1",
+            scope_id,
+        )?
+        .into_iter()
+        .map(|row| {
+            json!({
+                "childId": row[0], "parentType": row[1], "parentId": row[2],
+                "edgeStrength": row[3], "scopeId": row[4], "createdAt": row[5],
+            })
+        })
+        .collect::<Vec<_>>();
+        let entities = query_rows(
+            &self.conn,
+            "SELECT id, name, normalized_name, kind, created_at, created_by FROM entities WHERE scope_id = ?1",
+            scope_id,
+        )?
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row[0], "scopeId": scope_id, "name": row[1], "normalizedName": row[2],
+                "kind": row[3], "createdAt": row[4], "createdBy": row[5],
+            })
+        })
+        .collect::<Vec<_>>();
+        let entity_links = query_rows(
+            &self.conn,
+            "SELECT id, subject_type, subject_id, entity_id, relation, created_at FROM entity_links WHERE scope_id = ?1",
+            scope_id,
+        )?
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row[0], "scopeId": scope_id, "subjectType": row[1],
+                "subjectId": row[2], "entityId": row[3], "relation": row[4],
+                "createdAt": row[5],
+            })
+        })
+        .collect::<Vec<_>>();
+        let relations = query_rows(
+            &self.conn,
+            "SELECT id, from_entity_id, to_entity_id, predicate, belief_id, weight, created_at FROM relations WHERE scope_id = ?1",
+            scope_id,
+        )?
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row[0], "scopeId": scope_id, "fromEntityId": row[1], "toEntityId": row[2],
+                "predicate": row[3], "beliefId": row[4], "weight": row[5],
+                "createdAt": row[6],
+            })
+        })
+        .collect::<Vec<_>>();
+        let tombstones: Vec<serde_json::Value> = self
+            .list_tombstones(scope_id)?
+            .into_iter()
+            .map(|record| serde_json::to_value(record).unwrap_or(serde_json::Value::Null))
+            .collect();
+        let mut bundle = json!({
+            "scopeId": scope_id,
+            "sinceSeq": since_seq,
+            "exportedAt": self.now(),
+            "evidence": evidence,
+            "beliefs": beliefs,
+            "derivations": derivations,
+            "entities": entities,
+            "entityLinks": entity_links,
+            "relations": relations,
+            "tombstones": tombstones,
+        });
+        if let Some(signer) = signer {
+            bundle["exportedBy"] = json!(signer.principal_id);
+            let body = bundle.clone();
+            bundle["signature"] =
+                json!(sign_payload(canonicalize(&body)?.as_bytes(), &signer.private_key_pem)?);
+        }
+        Ok(bundle)
+    }
+
+    /// Import a signed sync bundle with monotonic tombstone precedence: a
+    /// tombstone first retracts every local copy that carries the value, then
+    /// new records are admitted only if they are not tombstoned. Deletion
+    /// therefore follows shared copies and can never be undone by re-import.
+    pub fn import_sync_bundle(
+        &mut self,
+        bundle: &serde_json::Value,
+        signer: Option<&PrincipalKeypair>,
+    ) -> Result<serde_json::Value> {
+        let scope_id = bundle
+            .get("scopeId")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                CortexError::reason(ReasonCode::SyncInvalidBundle, "bundle.scopeId is required")
+            })?
+            .to_string();
+        let now = self.now();
+        if self.get_scope(&scope_id)?.is_none() {
+            self.insert_scope(&ScopeRecord {
+                id: scope_id.clone(),
+                name: scope_id.clone(),
+                kind: "private".to_string(),
+                policy: json!({"compliance": false, "residency": "any"}),
+                created_at: now,
+                created_by: signer
+                    .map(|kp| kp.principal_id.clone())
+                    .unwrap_or_else(|| "pr_sync".to_string()),
+            })?;
+        }
+
+        let mut signature_valid = true;
+        if let Some(signature) = bundle.get("signature").and_then(serde_json::Value::as_str) {
+            let exported_by = bundle
+                .get("exportedBy")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            match self.get_principal(exported_by)? {
+                Some(principal) => {
+                    let mut body = bundle.clone();
+                    if let Some(object) = body.as_object_mut() {
+                        object.remove("signature");
+                    }
+                    if !crypto::verify_signature(
+                        canonicalize(&body)?.as_bytes(),
+                        signature,
+                        &principal.public_key_pem,
+                    ) {
+                        return Err(CortexError::reason(
+                            ReasonCode::SyncInvalidSignature,
+                            "bundle signature is invalid",
+                        ));
+                    }
+                }
+                None => signature_valid = false,
+            }
+        }
+
+        let mut result = json!({
+            "scopeId": scope_id,
+            "evidenceImported": 0,
+            "beliefsImported": 0,
+            "derivationsImported": 0,
+            "entitiesImported": 0,
+            "relationsImported": 0,
+            "tombstonesImported": 0,
+            "tombstoneBlocked": 0,
+            "evidenceRetractedByTombstone": [],
+            "skipped": 0,
+            "signatureValid": signature_valid,
+        });
+
+        // 1. Tombstones first, monotonic seq precedence.
+        for raw in array_field(bundle, "tombstones") {
+            let mut record: TombstoneRecord = serde_json::from_value(raw.clone()).map_err(|err| {
+                CortexError::reason(ReasonCode::SyncInvalidBundle, format!("tombstone: {err}"))
+            })?;
+            record.scope_id = scope_id.clone();
+            if self.upsert_imported_tombstone(&record)? {
+                bump(&mut result, "tombstonesImported", 1);
+            }
+        }
+
+        // 2. Retract every local servable copy that a tombstone now covers.
+        let mut retracted_ids: Vec<String> = Vec::new();
+        let mut evidence_rows: Vec<EvidenceRecord> = Vec::new();
+        {
+            let mut statement = self.conn.prepare(
+                "SELECT * FROM evidence WHERE scope_id = ?1 AND status = 'active' ORDER BY seq",
+            )?;
+            let rows = statement.query_map([scope_id.as_str()], evidence_from_row)?;
+            for row in rows {
+                evidence_rows.push(row?);
+            }
+        }
+        for record in &evidence_rows {
+            let Some(content) = self.decrypt_evidence_content(record)? else {
+                continue;
+            };
+            if self.tombstone_for_value(&scope_id, &content)?.is_some() {
+                self.set_evidence_retracted(&record.id, now)?;
+                self.delete_evidence_fts(&record.id)?;
+                self.delete_vector(&record.id)?;
+                retracted_ids.push(record.id.clone());
+            }
+        }
+        result["evidenceRetractedByTombstone"] = json!(retracted_ids);
+
+        let mut belief_rows: Vec<BeliefRecord> = Vec::new();
+        {
+            let mut statement = self.conn.prepare(
+                "SELECT * FROM beliefs WHERE scope_id = ?1 AND standing NOT IN ('retracted','superseded') ORDER BY seq",
+            )?;
+            let rows = statement.query_map([scope_id.as_str()], belief_from_row)?;
+            for row in rows {
+                belief_rows.push(row?);
+            }
+        }
+        for belief in &belief_rows {
+            let content_hit = self
+                .tombstone_for_value(&scope_id, &belief.content)?
+                .is_some();
+            let claim_hit = self
+                .find_tombstone(
+                    &scope_id,
+                    &crypto::normalize_claim_value_key(&belief.claim_key, &belief.content),
+                )?
+                .is_some();
+            if content_hit || claim_hit {
+                self.update_belief_standing(&belief.id, "retracted", Some(now))?;
+                self.delete_belief_fts(&belief.id)?;
+                self.delete_vector(&belief.id)?;
+            }
+        }
+        self.cascade_unsupported_beliefs(&scope_id, now)?;
+
+        // 3. Entities then records then edges.
+        for raw in array_field(bundle, "entities") {
+            let id = raw.get("id").and_then(serde_json::Value::as_str).unwrap_or("");
+            let name = raw.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+            let normalized = raw
+                .get("normalizedName")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let kind = raw.get("kind").and_then(serde_json::Value::as_str);
+            let created_at = raw
+                .get("createdAt")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(now);
+            let created_by = raw
+                .get("createdBy")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("sync");
+            self.conn.execute(
+                "INSERT OR IGNORE INTO entities (id, scope_id, name, normalized_name, kind, created_at, created_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, scope_id, name, normalized, kind, created_at, created_by],
+            )?;
+            bump(&mut result, "entitiesImported", 1);
+        }
+
+        for raw in array_field(bundle, "evidence") {
+            let record: EvidenceRecord = serde_json::from_value(raw.clone()).map_err(|err| {
+                CortexError::reason(ReasonCode::SyncInvalidBundle, format!("evidence: {err}"))
+            })?;
+            if self.get_evidence(&record.id)?.is_some() {
+                bump(&mut result, "skipped", 1);
+                continue;
+            }
+            let Some(content) = record.content.clone() else {
+                bump(&mut result, "skipped", 1);
+                continue;
+            };
+            if self.tombstone_for_value(&scope_id, &content)?.is_some() {
+                bump(&mut result, "tombstoneBlocked", 1);
+                continue;
+            }
+            if let Some(principal) = self.get_principal(&record.recorded_by)? {
+                if !crypto::verify_signature(
+                    canonicalize(&evidence_signature_body(&record))?.as_bytes(),
+                    &record.signature,
+                    &principal.public_key_pem,
+                ) {
+                    return Err(CortexError::reason(
+                        ReasonCode::SyncInvalidSignature,
+                        format!("evidence {} signature invalid", record.id),
+                    ));
+                }
+            }
+            let seq = self.next_seq(SequenceTable::Evidence, &scope_id)?;
+            let mut imported = record.clone();
+            imported.scope_id = scope_id.clone();
+            imported.seq = seq;
+            if record.crypto_shred {
+                imported.content = None;
+                imported.key_id = Some(self.encrypt_evidence_payload(
+                    &scope_id,
+                    &record.id,
+                    &content,
+                    record.metadata.as_ref(),
+                    record.media.as_ref(),
+                    now,
+                )?);
+            }
+            self.insert_evidence(&imported, &content, true)?;
+            self.insert_vector(&synthetic_vector(
+                OwnerType::Evidence,
+                &imported.id,
+                &imported.scope_id,
+                &imported.embedder_id,
+                &content,
+            ))?;
+            bump(&mut result, "evidenceImported", 1);
+        }
+
+        for raw in array_field(bundle, "beliefs") {
+            let record: BeliefRecord = serde_json::from_value(raw.clone()).map_err(|err| {
+                CortexError::reason(ReasonCode::SyncInvalidBundle, format!("belief: {err}"))
+            })?;
+            if self.get_belief(&record.id)?.is_some() {
+                bump(&mut result, "skipped", 1);
+                continue;
+            }
+            let content_hit = self
+                .tombstone_for_value(&scope_id, &record.content)?
+                .is_some();
+            let claim_hit = self
+                .find_tombstone(
+                    &scope_id,
+                    &crypto::normalize_claim_value_key(&record.claim_key, &record.content),
+                )?
+                .is_some();
+            if content_hit || claim_hit {
+                bump(&mut result, "tombstoneBlocked", 1);
+                continue;
+            }
+            if let Some(principal) = self.get_principal(&record.author_principal_id)? {
+                if !crypto::verify_signature(
+                    record.payload_hash.as_bytes(),
+                    &record.signature,
+                    &principal.public_key_pem,
+                ) {
+                    return Err(CortexError::reason(
+                        ReasonCode::SyncInvalidSignature,
+                        format!("belief {} signature invalid", record.id),
+                    ));
+                }
+            }
+            let seq = self.next_seq(SequenceTable::Beliefs, &scope_id)?;
+            let mut imported = record.clone();
+            imported.scope_id = scope_id.clone();
+            imported.seq = seq;
+            self.insert_belief(&imported)?;
+            self.insert_vector(&synthetic_vector(
+                OwnerType::Belief,
+                &imported.id,
+                &imported.scope_id,
+                "deterministic@32:d",
+                &imported.content,
+            ))?;
+            bump(&mut result, "beliefsImported", 1);
+        }
+
+        for raw in array_field(bundle, "derivations") {
+            let child_id = raw.get("childId").and_then(serde_json::Value::as_str);
+            let parent_type = raw.get("parentType").and_then(serde_json::Value::as_str);
+            let parent_id = raw.get("parentId").and_then(serde_json::Value::as_str);
+            let edge_strength = raw
+                .get("edgeStrength")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("strict");
+            let created_at = raw
+                .get("createdAt")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(now);
+            let (Some(child_id), Some(parent_type), Some(parent_id)) =
+                (child_id, parent_type, parent_id)
+            else {
+                continue;
+            };
+            if self.get_belief(child_id)?.is_none() {
+                continue;
+            }
+            let parent_exists = if parent_type == "evidence" {
+                self.get_evidence(parent_id)?.is_some()
+            } else {
+                self.get_belief(parent_id)?.is_some()
+            };
+            if !parent_exists {
+                continue;
+            }
+            self.insert_derivation(&DerivationEdge {
+                child_id: child_id.to_string(),
+                parent_type: parent_type.to_string(),
+                parent_id: parent_id.to_string(),
+                edge_strength: edge_strength.to_string(),
+                scope_id: scope_id.clone(),
+                created_at,
+            })?;
+            bump(&mut result, "derivationsImported", 1);
+        }
+
+        for raw in array_field(bundle, "relations") {
+            let id = raw.get("id").and_then(serde_json::Value::as_str).unwrap_or("");
+            let from = raw
+                .get("fromEntityId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let to = raw
+                .get("toEntityId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let predicate = raw
+                .get("predicate")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let belief_id = raw.get("beliefId").and_then(serde_json::Value::as_str);
+            let weight = raw
+                .get("weight")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(1.0);
+            let created_at = raw
+                .get("createdAt")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(now);
+            self.conn.execute(
+                "INSERT OR IGNORE INTO relations
+                 (id, scope_id, from_entity_id, to_entity_id, predicate, belief_id, weight, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, scope_id, from, to, predicate, belief_id, weight, created_at],
+            )?;
+            bump(&mut result, "relationsImported", 1);
+        }
+
+        self.cascade_unsupported_beliefs(&scope_id, now)?;
+        Ok(result)
+    }
+
+    /// Encrypt an evidence payload for crypto-shredding and persist its key.
+    pub fn encrypt_evidence_payload(
+        &self,
+        scope_id: &str,
+        evidence_id: &str,
+        content: &str,
+        metadata: Option<&serde_json::Value>,
+        media: Option<&serde_json::Value>,
+        now: i64,
+    ) -> Result<String> {
+        let plaintext = canonicalize(&json!({
+            "content": content,
+            "metadata": metadata,
+            "media": media,
+        }))?;
+        let encrypted = crypto::encrypt_payload(plaintext.as_bytes())?;
+        let key_id = format!("aes256gcm:{}", &sha256_hex_str(&encrypted.key_hex)[..16]);
+        self.conn.execute(
+            "INSERT OR REPLACE INTO encryption_keys
+             (key_id, scope_id, evidence_id, key_hex, ciphertext_b64, iv_b64, tag_b64, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                key_id,
+                scope_id,
+                evidence_id,
+                encrypted.key_hex,
+                encrypted.ciphertext_b64,
+                encrypted.iv_b64,
+                encrypted.tag_b64,
+                now
+            ],
+        )?;
+        Ok(key_id)
+    }
+
+    /// Retract every non-retracted belief whose strict parent is no longer
+    /// active. This is the summary cascade that keeps a derived answer from
+    /// outliving its deleted source.
+    pub fn cascade_unsupported_beliefs(&mut self, scope_id: &str, now: i64) -> Result<usize> {
+        let mut retracted = 0;
+        loop {
+            let mut candidates: Vec<String> = Vec::new();
+            {
+                let mut statement = self.conn.prepare(
+                    "SELECT id FROM beliefs WHERE scope_id = ?1 AND standing NOT IN ('retracted','superseded','withdrawn') ORDER BY id",
+                )?;
+                let rows = statement.query_map([scope_id], |row| row.get::<_, String>(0))?;
+                for row in rows {
+                    candidates.push(row?);
+                }
+            }
+            let mut changed = false;
+            for belief_id in candidates {
+                if !survives(self.conn(), scope_id, &belief_id)? {
+                    self.conn.execute(
+                        "UPDATE beliefs SET standing = 'retracted', expired_at = COALESCE(expired_at, ?1) WHERE id = ?2",
+                        params![now, belief_id],
+                    )?;
+                    self.conn
+                        .execute("DELETE FROM belief_fts WHERE id = ?1", [belief_id.as_str()])?;
+                    self.conn
+                        .execute("DELETE FROM vectors WHERE owner_id = ?1", [belief_id.as_str()])?;
+                    retracted += 1;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Ok(retracted)
+    }
+}
+
+fn array_field<'a>(bundle: &'a serde_json::Value, field: &str) -> Vec<&'a serde_json::Value> {
+    bundle
+        .get(field)
+        .and_then(serde_json::Value::as_array)
+        .map(|values| values.iter().collect())
+        .unwrap_or_default()
+}
+
+fn bump(result: &mut serde_json::Value, field: &str, delta: i64) {
+    let current = result.get(field).and_then(serde_json::Value::as_i64).unwrap_or(0);
+    result[field] = json!(current + delta);
+}
+
+fn query_rows(conn: &Connection, sql: &str, scope: &str) -> Result<Vec<Vec<serde_json::Value>>> {
+    let mut statement = conn.prepare(sql)?;
+    let mut rows = statement.query([scope])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut values = Vec::new();
+        let mut index = 0;
+        loop {
+            match row.get_ref(index) {
+                Ok(rusqlite::types::ValueRef::Null) => values.push(serde_json::Value::Null),
+                Ok(rusqlite::types::ValueRef::Integer(value)) => values.push(json!(value)),
+                Ok(rusqlite::types::ValueRef::Real(value)) => values.push(json!(value)),
+                Ok(rusqlite::types::ValueRef::Text(value)) => {
+                    values.push(json!(String::from_utf8_lossy(value)))
+                }
+                Ok(rusqlite::types::ValueRef::Blob(value)) => values.push(json!(crypto::to_hex(value))),
+                Err(_) => break,
+            }
+            index += 1;
+        }
+        out.push(values);
+    }
+    Ok(out)
+}
+
+/// Deterministic 32-dimension embedding so indexes can be rebuilt without a
+/// model. Owner identity is part of the seed so two equal texts do not share a
+/// vector row.
+pub fn synthetic_vector(
+    owner_type: OwnerType,
+    owner_id: &str,
+    scope_id: &str,
+    embedder_id: &str,
+    content: &str,
+) -> VectorInput {
+    let mut floats = Vec::with_capacity(32);
+    let digest = crypto::from_hex(&sha256_hex_str(&format!(
+        "{scope_id}:{owner_id}:{content}"
+    )))
+    .unwrap_or_default();
+    for byte in digest.iter().take(32) {
+        floats.push((f32::from(*byte) / 127.5) - 1.0);
+    }
+    while floats.len() < 32 {
+        floats.push(0.0);
+    }
+    let binary = vector::quantize_binary(&floats);
+    let int8 = vector::quantize_int8(&floats);
+    VectorInput {
+        owner_type,
+        owner_id: owner_id.to_string(),
+        scope_id: scope_id.to_string(),
+        embedder_id: embedder_id.to_string(),
+        dim: 32,
+        binary,
+        int8: Some(int8),
+        float: Some(floats),
+    }
 }
 
 /// Re-exported for callers that already have an owner-type string.

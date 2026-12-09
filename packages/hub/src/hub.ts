@@ -1,0 +1,1583 @@
+/**
+ * `@mocaos/cortex-hub` — the always-on multi-tenant institutional Team Hub.
+ *
+ * One Web-Standard `(Request) => Response` router over one `CortexEngine`.
+ * Every route is scope-checked against the caller's explicit
+ * `allowedScopes` allowlist; cross-tenant reads, writes and direct-id access
+ * are `403 scope_violation`. Curator actions are a separate credential class
+ * (`role === "curator"`), `/metrics` is admin-only, and
+ * `/v1/hub/erasure-certificate` seals crypto-shredding plus signed per-replica
+ * `DeletionReceipt`s into one verifiable JSON certificate.
+ */
+
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import {
+  CortexError,
+  DEFAULT_PRIVATE_SCOPE_ID,
+  canonicalize,
+  sha256Hex,
+  signPayload,
+  verifySignature,
+  type BeliefInput,
+  type BeliefKind,
+  type BeliefOperation,
+  type CortexEngine,
+  type EvidenceInput,
+  type ForgetInput,
+  type ForgetResult,
+  type IntegrityLevel,
+  type PrincipalKeypair,
+  type RecallRequest,
+  type ScopeKind,
+  type Standing,
+  type WorkOrderStatus,
+} from "@mocaos/cortex-core";
+import { createMcpHttpHandler } from "@mocaos/cortex-mcp";
+import { createInspectorHandler } from "@mocaos/cortex-inspector";
+import {
+  coerceSyncBundle,
+  createDeletionReceipt,
+  deletionReceiptId,
+  verifyDeletionReceipt,
+  type DeletionReceipt,
+} from "@mocaos/cortex-sync";
+
+import {
+  DEFAULT_QPM,
+  HubAuth,
+  HubAuthError,
+  RateLimiter,
+  assertScopeAccess,
+  requireCurator,
+  requireRole,
+  scopeMatches,
+  type HubAuthContext,
+  type HubRole,
+  type JwtVerifierOptions,
+  type MintKeyInput,
+  type MintedKey,
+} from "./auth.ts";
+import {
+  HubMetrics,
+  PROMETHEUS_CONTENT_TYPE,
+  parsePrometheus,
+} from "./metrics.ts";
+
+type JsonObject = Record<string, unknown>;
+
+const BELIEF_KINDS: readonly BeliefKind[] = [
+  "fact",
+  "entity",
+  "relation",
+  "procedure",
+  "summary",
+  "community",
+];
+const BELIEF_OPERATIONS: readonly BeliefOperation[] = [
+  "add",
+  "corroborate",
+  "supersede",
+  "contest",
+];
+const SCOPE_KINDS: readonly ScopeKind[] = ["private", "team", "org"];
+const STANDINGS: readonly Standing[] = [
+  "proposed",
+  "corroborated",
+  "accepted",
+  "contested",
+  "retracted",
+  "superseded",
+];
+const INTEGRITY_LEVELS: readonly IntegrityLevel[] = [
+  "trusted_human",
+  "verified_internal",
+  "agent_derived",
+  "untrusted_external",
+];
+const WORK_ORDER_STATUSES: readonly WorkOrderStatus[] = [
+  "open",
+  "claimed",
+  "done",
+  "cancelled",
+  "failed",
+];
+const REVIEWABLE_STANDINGS: readonly Standing[] = ["proposed", "corroborated", "contested"];
+
+const CORS_HEADERS: Record<string, string> = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+  "access-control-allow-headers":
+    "content-type, x-api-key, authorization, x-curator-token, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id",
+  "access-control-expose-headers": "mcp-session-id, retry-after",
+  "access-control-max-age": "86400",
+};
+const DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// payload helpers
+// ---------------------------------------------------------------------------
+
+function str(payload: JsonObject, keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = payload[key];
+    if (typeof value === "string" && value.trim().length > 0) return value.trim();
+  }
+  return undefined;
+}
+
+function bool(payload: JsonObject, keys: string[]): boolean | undefined {
+  for (const key of keys) {
+    const value = payload[key];
+    if (typeof value === "boolean") return value;
+    if (value === "true") return true;
+    if (value === "false") return false;
+  }
+  return undefined;
+}
+
+function num(payload: JsonObject, keys: string[]): number | undefined {
+  for (const key of keys) {
+    const value = payload[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (typeof value === "string" && value.trim().length > 0) {
+      const parsed = Number(value);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return undefined;
+}
+
+function obj(payload: JsonObject, keys: string[]): JsonObject | undefined {
+  for (const key of keys) {
+    const value = payload[key];
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      return value as JsonObject;
+    }
+  }
+  return undefined;
+}
+
+function strArray(payload: JsonObject, keys: string[]): string[] {
+  for (const key of keys) {
+    const value = payload[key];
+    if (Array.isArray(value)) {
+      return value.filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
+    }
+  }
+  return [];
+}
+
+function oneOf<T extends string>(value: string | undefined, allowed: readonly T[], field: string): T | undefined {
+  if (value === undefined) return undefined;
+  if ((allowed as readonly string[]).includes(value)) return value as T;
+  throw new CortexError("invalid_request", `${field} must be one of ${allowed.join(", ")}`);
+}
+
+function bodyLimit(options: TeamHubOptions): number {
+  return options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+}
+
+async function readJson(request: Request, limit: number): Promise<JsonObject> {
+  const text = await request.text();
+  if (Buffer.byteLength(text, "utf8") > limit) {
+    throw new CortexError("payload_too_large", `body exceeds ${limit} bytes`);
+  }
+  if (text.trim().length === 0) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new CortexError("invalid_json", "request body is not valid JSON");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new CortexError("invalid_json", "request body must be a JSON object");
+  }
+  return parsed as JsonObject;
+}
+
+function firstString(payload: JsonObject, keys: string[]): string | undefined {
+  return str(payload, keys);
+}
+
+function timestamp(payload: JsonObject, keys: string[]): number | undefined {
+  const value = num(payload, keys);
+  return value !== undefined ? Math.trunc(value) : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// option and result types
+// ---------------------------------------------------------------------------
+
+export interface TeamHubRequestInfo {
+  method: string;
+  path: string;
+  route: string;
+  status: number;
+  elapsedMs: number;
+  principalId?: string;
+  role?: HubRole;
+  keyId?: string;
+}
+
+export interface TeamHubOptions {
+  engine: CortexEngine;
+  signer: PrincipalKeypair;
+  /** Off-agent human/curator principal used to sign `POST /v1/approve`. */
+  curatorSigner?: PrincipalKeypair;
+  /** Bootstrap admin secret (e.g. from `CORTEX_HUB_ADMIN_KEY`). */
+  adminKey?: string;
+  /** Additional keys to mint at start-up. */
+  bootstrapKeys?: MintKeyInput[];
+  /** Optional OIDC/JWT verification configuration. */
+  jwt?: JwtVerifierOptions;
+  /** Scope used when an allowed key presents no scope. */
+  defaultScopeId?: string;
+  /** Stable replica id stamped into hub-issued deletion receipts. */
+  replicaId?: string;
+  /** Optional directory for persisted, verified deletion receipts. */
+  receiptStoreDir?: string;
+  maxBodyBytes?: number;
+  now?: () => number;
+  metrics?: HubMetrics;
+  onRequest?: (info: TeamHubRequestInfo) => void;
+}
+
+export interface TeamHub {
+  readonly engine: CortexEngine;
+  readonly signer: PrincipalKeypair;
+  readonly auth: HubAuth;
+  readonly metrics: HubMetrics;
+  readonly rateLimiter: RateLimiter;
+  handle(request: Request): Promise<Response>;
+  listen(port?: number, host?: string): Promise<{ url: string; host: string; port: number }>;
+  close(): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// erasure certificate
+// ---------------------------------------------------------------------------
+
+export interface ErasureManifestEntry {
+  replicaId: string;
+  receiptId: string;
+  signedBy: string;
+  verified: boolean;
+  tombstoneId: string;
+  valueHash: string;
+}
+
+export interface ErasureCertificateBody {
+  version: "cortex/erasure-certificate@1";
+  certificateId: string;
+  issuedAt: string;
+  scopeId: string;
+  subject: string;
+  requestId?: string;
+  target: {
+    evidenceId?: string;
+    beliefId?: string;
+    value?: string;
+    tombstoneIds: string[];
+    valueHashes: string[];
+  };
+  cryptoShredded: boolean;
+  erasure: ForgetResult;
+  hubReceipt: DeletionReceipt;
+  replicaReceipts: DeletionReceipt[];
+  manifest: ErasureManifestEntry[];
+  audit: {
+    valid: boolean;
+    headHash: string;
+    auditEntries: number;
+    checkedAt: string;
+  };
+  replicas: {
+    registered: number;
+    verified: number;
+    nonCompliant: string[];
+  };
+}
+
+export interface ErasureCertificate extends ErasureCertificateBody {
+  signature: string;
+}
+
+export interface ErasureVerification {
+  valid: boolean;
+  certificateId: string;
+  failures: string[];
+  hubSignatureValid: boolean;
+  receiptsVerified: number;
+}
+
+/** Verify a certificate offline with public keys only. */
+export function verifyErasureCertificate(
+  certificate: ErasureCertificate,
+  hubPublicKeyPem: string,
+  replicaPublicKeys: Record<string, string> = {},
+): ErasureVerification {
+  const failures: string[] = [];
+  const { signature, ...body } = certificate;
+  const hubSignatureValid = verifySignature(canonicalize(body), signature, hubPublicKeyPem);
+  if (!hubSignatureValid) failures.push("hub certificate signature is invalid");
+
+  const draft = { ...body } as Partial<ErasureCertificateBody>;
+  const claimedId = draft.certificateId;
+  delete draft.certificateId;
+  const expectedId = sha256Hex(canonicalize(draft));
+  if (claimedId !== expectedId) failures.push("certificateId is not the content address of its body");
+
+  let receiptsVerified = 0;
+  for (const receipt of certificate.replicaReceipts) {
+    const pem = replicaPublicKeys[receipt.signedBy];
+    if (!pem) {
+      failures.push(`no public key for replica signer ${receipt.signedBy}`);
+      continue;
+    }
+    if (deletionReceiptId(receipt) !== receipt.receiptId) {
+      failures.push(`receipt ${receipt.receiptId} id is not its content address`);
+      continue;
+    }
+    if (!verifyDeletionReceipt(receipt, pem)) {
+      failures.push(`receipt ${receipt.receiptId} signature is invalid`);
+      continue;
+    }
+    receiptsVerified += 1;
+  }
+  if (!verifyDeletionReceipt(certificate.hubReceipt, hubPublicKeyPem)) {
+    failures.push("hub receipt signature is invalid");
+  }
+  if (!certificate.audit.valid) failures.push("audit chain did not verify at seal time");
+
+  return {
+    valid: failures.length === 0,
+    certificateId: certificate.certificateId,
+    failures,
+    hubSignatureValid,
+    receiptsVerified,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// receipt store
+// ---------------------------------------------------------------------------
+
+class ReceiptStore {
+  private readonly receipts = new Map<string, DeletionReceipt>();
+  private readonly dir?: string;
+
+  constructor(dir?: string) {
+    if (dir) this.dir = dir;
+    if (this.dir && existsSync(this.dir)) {
+      for (const entry of readdirSync(this.dir, { recursive: true, withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+        try {
+          const receipt = JSON.parse(readFileSync(join(entry.parentPath, entry.name), "utf8")) as DeletionReceipt;
+          if (typeof receipt?.receiptId === "string") this.receipts.set(receipt.receiptId, receipt);
+        } catch {
+          // A corrupt receipt is skipped; it never blocks start-up.
+        }
+      }
+    }
+  }
+
+  add(receipt: DeletionReceipt): void {
+    this.receipts.set(receipt.receiptId, receipt);
+    if (this.dir) {
+      const scopeDir = join(this.dir, receipt.scopeId.replace(/[^A-Za-z0-9._-]/gu, "_"));
+      mkdirSync(scopeDir, { recursive: true });
+      writeFileSync(
+        join(scopeDir, `${receipt.receiptId.replace(/[^A-Za-z0-9._-]/gu, "_")}.json`),
+        `${JSON.stringify(receipt, null, 2)}\n`,
+        "utf8",
+      );
+    }
+  }
+
+  list(scopeId: string): DeletionReceipt[] {
+    return [...this.receipts.values()]
+      .filter((receipt) => receipt.scopeId === scopeId)
+      .sort(
+        (left, right) =>
+          left.seq - right.seq ||
+          left.appliedAt - right.appliedAt ||
+          (left.receiptId < right.receiptId ? -1 : left.receiptId > right.receiptId ? 1 : 0),
+      );
+  }
+
+  get size(): number {
+    return this.receipts.size;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// router
+// ---------------------------------------------------------------------------
+
+function corsHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return { ...CORS_HEADERS, "x-content-type-options": "nosniff", ...extra };
+}
+
+function json(body: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: corsHeaders({
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...extraHeaders,
+    }),
+  });
+}
+
+function methodNotAllowed(path: string, method: string): Response {
+  return json({ success: false, code: "method_not_allowed", error: `${method} not allowed on ${path}` }, 405);
+}
+
+function statusForCode(code: string): number {
+  if (code.endsWith("not_found")) return 404;
+  if (code === "scope_violation" || code === "scope_mismatch") return 403;
+  if (code === "payload_too_large") return 413;
+  return 400;
+}
+
+function failure(error: unknown): Response {
+  if (error instanceof HubAuthError) {
+    const retryAfter = error.details?.["retryAfterSeconds"];
+    return json(
+      {
+        success: false,
+        error: error.message,
+        code: error.code,
+        ...(error.details ? { details: error.details } : {}),
+      },
+      error.status,
+      error.status === 429 && typeof retryAfter === "number"
+        ? { "retry-after": String(retryAfter) }
+        : {},
+    );
+  }
+  if (error instanceof CortexError) {
+    const status = statusForCode(error.code);
+    return json(
+      {
+        success: false,
+        error: error.message.replace(`${error.code}: `, ""),
+        code: error.code,
+        ...(error.details ? { details: error.details } : {}),
+      },
+      status,
+    );
+  }
+  return json(
+    {
+      success: false,
+      error: error instanceof Error ? error.message : String(error),
+      code: "internal_error",
+    },
+    500,
+  );
+}
+
+function routeTemplate(method: string, path: string): string {
+  if (path.startsWith("/v1/admin/keys/")) return "/v1/admin/keys/:keyId";
+  return path;
+}
+
+function scopeFrom(
+  payload: JsonObject,
+  auth: HubAuthContext,
+  options: TeamHubOptions,
+  fallback?: string,
+): string {
+  const requested =
+    firstString(payload, ["scope", "scopeId", "scope_id"]) ??
+    fallback ??
+    auth.allowedScopes.find((scope) => !scope.endsWith("*")) ??
+    options.defaultScopeId ??
+    DEFAULT_PRIVATE_SCOPE_ID;
+  assertScopeAccess(auth, requested);
+  return requested;
+}
+
+function reviewableBeliefs(engine: CortexEngine, scopeIds: string[]): JsonObject[] {
+  const out: JsonObject[] = [];
+  for (const scopeId of scopeIds) {
+    for (const belief of engine.listBeliefs(scopeId)) {
+      if (!REVIEWABLE_STANDINGS.includes(belief.standing)) continue;
+      out.push({
+        id: belief.id,
+        beliefId: belief.id,
+        scope: belief.scopeId,
+        scopeId: belief.scopeId,
+        kind: belief.kind,
+        claimKey: belief.claimKey,
+        content: belief.content,
+        standing: belief.standing,
+        integrity: belief.integrity,
+        authorPrincipalId: belief.authorPrincipalId,
+        payloadHash: belief.payloadHash,
+        recordedAt: belief.recordedAt,
+        seq: belief.seq,
+        citations: [],
+      });
+    }
+  }
+  return out;
+}
+
+/** Build the Team Hub router and (optionally) start a Bun daemon. */
+export function createTeamHub(options: TeamHubOptions): TeamHub {
+  const engine = options.engine;
+  const signer = options.signer;
+  const now = options.now ?? (() => Date.now());
+  const metrics = options.metrics ?? new HubMetrics();
+  const auth = new HubAuth({
+    ...(options.jwt ? { jwt: options.jwt } : {}),
+    now,
+  });
+  const receipts = new ReceiptStore(options.receiptStoreDir);
+  const limit = bodyLimit(options);
+  const replicaId = options.replicaId ?? signer.machineId ?? `hub_${signer.principalId}`;
+
+  if (!engine.getPrincipal(signer.principalId)) engine.registerPrincipal(signer);
+  if (options.curatorSigner && !engine.getPrincipal(options.curatorSigner.principalId)) {
+    engine.registerPrincipal(options.curatorSigner);
+  }
+
+  if (options.adminKey) {
+    auth.mintKey(
+      {
+        name: "bootstrap-admin",
+        role: "admin",
+        allowedScopes: ["*"],
+        qpm: DEFAULT_QPM,
+        principalId: signer.principalId,
+        kind: "human",
+      },
+      "bootstrap",
+      options.adminKey,
+    );
+  }
+  for (const key of options.bootstrapKeys ?? []) auth.mintKey(key, "bootstrap");
+
+  const mcp = createMcpHttpHandler(engine, signer, {
+    ...(options.defaultScopeId ? { defaultScopeId: options.defaultScopeId } : {}),
+  });
+  const inspector = createInspectorHandler({
+    ...(options.defaultScopeId ? { defaultScope: options.defaultScopeId } : {}),
+  });
+
+  function requireWrite(authCtx: HubAuthContext): void {
+    requireRole(authCtx, "writer");
+  }
+
+  function scopeOfDirect(
+    authCtx: HubAuthContext,
+    scopeId: string | undefined,
+    label: string,
+  ): string {
+    if (!scopeId) throw new CortexError("invalid_request", `${label} is required`);
+    assertScopeAccess(authCtx, scopeId);
+    return scopeId;
+  }
+
+  function workOrderScope(workOrderId: string): string | undefined {
+    return engine.db
+      .prepare("SELECT scope_id FROM work_orders WHERE id = ?")
+      .get<{ scope_id: string }>(workOrderId)?.scope_id;
+  }
+
+  function verifyReplicaReceipt(
+    raw: unknown,
+    scopeId: string,
+    tombstoneIds: Set<string>,
+  ): { receipt: DeletionReceipt; entry: ErasureManifestEntry } {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      throw new CortexError("erasure.invalid_receipt", "replica receipt must be a JSON object");
+    }
+    const source = raw as JsonObject;
+    const receipt = source as unknown as DeletionReceipt;
+    for (const field of [
+      "receiptId",
+      "tombstoneId",
+      "scopeId",
+      "valueHash",
+      "replicaId",
+      "transport",
+      "signedBy",
+      "signature",
+    ] as const) {
+      if (typeof (receipt as unknown as Record<string, unknown>)[field] !== "string") {
+        throw new CortexError("erasure.invalid_receipt", `receipt.${field} is required`);
+      }
+    }
+    const normalized: DeletionReceipt = {
+      receiptId: receipt.receiptId,
+      tombstoneId: receipt.tombstoneId,
+      scopeId: receipt.scopeId,
+      valueHash: receipt.valueHash,
+      replicaId: receipt.replicaId,
+      transport: receipt.transport,
+      seq: typeof receipt.seq === "number" ? receipt.seq : 0,
+      appliedAt: typeof receipt.appliedAt === "number" ? receipt.appliedAt : now(),
+      signedBy: receipt.signedBy,
+      signature: receipt.signature,
+    };
+    if (normalized.scopeId !== scopeId) {
+      throw new CortexError("erasure.invalid_receipt", "receipt belongs to another scope");
+    }
+    if (!tombstoneIds.has(normalized.tombstoneId)) {
+      throw new CortexError("erasure.invalid_receipt", "receipt names a foreign tombstone");
+    }
+    if (deletionReceiptId(normalized) !== normalized.receiptId) {
+      throw new CortexError("erasure.invalid_receipt", "receiptId is not its content address");
+    }
+    const principal = engine.getPrincipal(normalized.signedBy);
+    if (!principal) {
+      throw new CortexError("erasure.invalid_receipt", `unknown replica signer ${normalized.signedBy}`);
+    }
+    if (!verifyDeletionReceipt(normalized, principal.publicKeyPem)) {
+      throw new CortexError("erasure.invalid_receipt", `receipt signature invalid for ${normalized.signedBy}`);
+    }
+    return {
+      receipt: normalized,
+      entry: {
+        replicaId: normalized.replicaId,
+        receiptId: normalized.receiptId,
+        signedBy: normalized.signedBy,
+        verified: true,
+        tombstoneId: normalized.tombstoneId,
+        valueHash: normalized.valueHash,
+      },
+    };
+  }
+
+  async function handle(request: Request): Promise<Response> {
+    const startedAt = now();
+    const url = new URL(request.url);
+    const path = url.pathname.length > 1 ? url.pathname.replace(/\/+$/u, "") : url.pathname;
+    const method = request.method.toUpperCase();
+    const route = routeTemplate(method, path);
+    let status = 500;
+    let authCtx: HubAuthContext | undefined;
+
+    try {
+      if (method === "OPTIONS") {
+        status = 204;
+        return new Response(null, { status, headers: corsHeaders() });
+      }
+
+      // Public surfaces: liveness and the zero-build Inspector workbench.
+      if (path === "/health") {
+        status = 200;
+        return json({
+          success: true,
+          status: "ok",
+          service: "cortex-hub",
+          version: "2.0.0-alpha.1",
+          mode: "hub",
+          scopes: engine.listScopes().length,
+          principals: engine.listPrincipals().length,
+        });
+      }
+      if (path === "/ui" || path === "/ui/" || path === "/ui/index.html") {
+        status = 200;
+        const ui = await inspector(request);
+        status = ui.status;
+        return ui;
+      }
+
+      authCtx = auth.authenticate(request);
+      auth.checkRate(authCtx);
+
+      if (path === "/") {
+        status = 200;
+        return json({
+          name: "cortex-hub",
+          version: "2.0.0-alpha.1",
+          mode: "hub",
+          principalId: authCtx.principalId,
+          role: authCtx.role,
+          routes: [
+            "POST /v1/record",
+            "POST /v1/recall",
+            "POST /v1/assert",
+            "POST /v1/forget",
+            "GET|POST /v1/graph",
+            "GET|POST /v1/work",
+            "GET|POST /v1/watch",
+            "GET|POST /v1/scopes",
+            "GET /v1/sync/export",
+            "POST /v1/sync/import",
+            "GET|POST /v1/sync/receipts",
+            "GET /v1/curator/pending",
+            "POST /v1/approve",
+            "POST /v1/hub/erasure-certificate",
+            "GET /metrics",
+            "GET|POST|DELETE /v1/admin/keys",
+            "POST /mcp",
+            "GET /ui",
+          ],
+        });
+      }
+
+      // ---- admin: keys + metrics -------------------------------------------
+      if (path === "/metrics") {
+        if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+        requireRole(authCtx, "admin");
+        const body = metrics.render(engine, { syncReceipts: receipts.size });
+        status = 200;
+        return new Response(method === "HEAD" ? null : body, {
+          status,
+          headers: corsHeaders({
+            "content-type": PROMETHEUS_CONTENT_TYPE,
+            "cache-control": "no-store",
+          }),
+        });
+      }
+
+      if (path === "/v1/admin/keys") {
+        requireRole(authCtx, "admin");
+        if (method === "GET" || method === "HEAD") {
+          status = 200;
+          return json({ success: true, keys: auth.listKeys(), count: auth.listKeys().length });
+        }
+        if (method === "POST") {
+          const payload = await readJson(request, limit);
+          const minted: MintedKey = auth.mintKey(
+            {
+              name: str(payload, ["name"]) ?? "unnamed",
+              role: (oneOf(str(payload, ["role"]), ["reader", "writer", "curator", "admin"] as const, "role") ??
+                "reader") as HubRole,
+              allowedScopes: strArray(payload, ["allowedScopes", "allowed_scopes", "scopes"]),
+              qpm: Math.trunc(num(payload, ["qpm", "rateLimit", "rate_limit"]) ?? DEFAULT_QPM),
+              ...(str(payload, ["principalId", "principal_id"])
+                ? { principalId: str(payload, ["principalId", "principal_id"]) as string }
+                : {}),
+              ...(oneOf(str(payload, ["kind"]), ["human", "agent", "service"] as const, "kind")
+                ? { kind: oneOf(str(payload, ["kind"]), ["human", "agent", "service"] as const, "kind") as "human" | "agent" | "service" }
+                : {}),
+              createdBy: authCtx.principalId,
+            },
+            authCtx.principalId,
+          );
+          status = 201;
+          return json(
+            {
+              success: true,
+              key: minted.key,
+              keyId: minted.keyId,
+              // The secret is returned exactly once; only its hash is retained.
+              record: { ...minted.record, keyHash: undefined },
+            },
+            201,
+          );
+        }
+        return methodNotAllowed(path, method);
+      }
+
+      if (path.startsWith("/v1/admin/keys/")) {
+        requireRole(authCtx, "admin");
+        if (method !== "DELETE") return methodNotAllowed(path, method);
+        const keyId = decodeURIComponent(path.slice("/v1/admin/keys/".length));
+        const revoked = auth.revokeKey(keyId);
+        if (!revoked) {
+          status = 404;
+          return json({ success: false, error: `key ${keyId} not found or already revoked`, code: "key_not_found" }, 404);
+        }
+        status = 200;
+        return json({ success: true, revoked: true, keyId });
+      }
+
+      // ---- curator governance ----------------------------------------------
+      if (path === "/v1/curator/pending") {
+        requireCurator(authCtx);
+        if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+        const requested = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+        let scopeIds: string[];
+        if (requested) {
+          assertScopeAccess(authCtx, requested);
+          scopeIds = [requested];
+        } else {
+          const allowedScopes = authCtx.allowedScopes;
+          scopeIds = engine
+            .listScopes()
+            .map((scope) => scope.id)
+            .filter((scopeId) => scopeMatches(allowedScopes, scopeId));
+        }
+        const pending = reviewableBeliefs(engine, scopeIds);
+        status = 200;
+        return json({
+          success: true,
+          pending,
+          items: pending,
+          beliefs: pending,
+          total: pending.length,
+          scopes: scopeIds.length,
+        });
+      }
+
+      if (path === "/v1/approve") {
+        if (method !== "POST") return methodNotAllowed(path, method);
+        requireCurator(authCtx);
+        const payload = await readJson(request, limit);
+        const beliefId = str(payload, ["beliefId", "belief_id", "id"]);
+        if (!beliefId) throw new CortexError("invalid_request", "beliefId is required");
+        const belief = engine.getBelief(beliefId);
+        if (!belief) throw new CortexError("belief.not_found", `belief ${beliefId} does not exist`);
+        assertScopeAccess(authCtx, belief.scopeId);
+        const payloadHash = str(payload, ["payloadHash", "payload_hash"]);
+        if (!payloadHash) {
+          throw new CortexError(
+            "approval.hash_required",
+            "payloadHash is required: approval binds to the exact reviewed payload",
+          );
+        }
+        const curator =
+          options.curatorSigner ??
+          (() => {
+            const registered = engine.getPrincipal(authCtx.principalId);
+            return registered && registered.privateKeyPem ? registered : undefined;
+          })();
+        if (!curator) {
+          throw new CortexError(
+            "approval.curator_not_configured",
+            "no off-agent curator signer is configured for this hub",
+          );
+        }
+        const result = engine.approveBelief(beliefId, payloadHash, curator);
+        status = 200;
+        return json({
+          success: true,
+          ...result,
+          beliefId: result.belief.id,
+          standing: result.belief.standing,
+          approvedBy: result.approvedBy,
+        });
+      }
+
+      // ---- hub-only GDPR erasure -------------------------------------------
+      if (path === "/v1/hub/erasure-certificate") {
+        if (method !== "POST") return methodNotAllowed(path, method);
+        if (authCtx.role !== "curator" && authCtx.role !== "admin") {
+          throw new HubAuthError(403, "curator_required", "erasure requires a curator or admin role");
+        }
+        const payload = await readJson(request, limit);
+        const scopeId = scopeFrom(payload, authCtx, options);
+        const evidenceId = str(payload, ["evidenceId", "evidence_id"]);
+        const beliefId = str(payload, ["beliefId", "belief_id"]);
+        const value = str(payload, ["value"]);
+        if (!evidenceId && !beliefId && !value) {
+          throw new CortexError(
+            "erasure.no_target",
+            "one of evidenceId, beliefId or value is required",
+          );
+        }
+        if (evidenceId) scopeOfDirect(authCtx, engine.getEvidence(evidenceId)?.scopeId, "evidenceId");
+        if (beliefId) scopeOfDirect(authCtx, engine.getBelief(beliefId)?.scopeId, "beliefId");
+        const reason = str(payload, ["reason"]) ?? "hub.gdpr.erasure";
+        const subject =
+          str(payload, ["subject", "dataSubject", "data_subject"]) ??
+          evidenceId ??
+          beliefId ??
+          `value:${value ?? "unknown"}`;
+
+        const input: ForgetInput = {
+          scopeId,
+          reason,
+          cryptoShred: true,
+          ...(evidenceId ? { evidenceId } : {}),
+          ...(beliefId ? { beliefId } : {}),
+          ...(value ? { value } : {}),
+        };
+        const erasure = engine.forget(input, signer);
+
+        const erasedTargets = [evidenceId, beliefId].filter(
+          (target): target is string => typeof target === "string",
+        );
+        const allTombstones = engine.writeGateway.listTombstones(scopeId);
+        const certifiedTombstones = allTombstones.filter(
+          (tombstone) =>
+            erasure.tombstoneIds.includes(tombstone.id) ||
+            (tombstone.targetId !== undefined && erasedTargets.includes(tombstone.targetId)),
+        );
+        const tombstones = certifiedTombstones.length > 0 ? certifiedTombstones : allTombstones;
+        if (tombstones.length === 0) {
+          throw new CortexError("erasure.no_tombstone", "forget produced no tombstone to certify");
+        }
+        const tombstoneIds = new Set(tombstones.map((tombstone) => tombstone.id));
+        const hubReceipt = createDeletionReceipt(
+          {
+            tombstoneId: tombstones[0]!.id,
+            scopeId,
+            valueHash: tombstones[0]!.valueHash,
+            replicaId,
+            transport: "hub-direct",
+            seq: Math.max(...tombstones.map((tombstone) => tombstone.seq)),
+            appliedAt: now(),
+          },
+          signer,
+        );
+
+        const replicaReceipts: DeletionReceipt[] = [];
+        const manifest: ErasureManifestEntry[] = [];
+        const rawReceipts = payload["replicaReceipts"] ?? payload["replica_receipts"] ?? [];
+        if (!Array.isArray(rawReceipts)) {
+          throw new CortexError("erasure.invalid_receipt", "replicaReceipts must be an array");
+        }
+        for (const raw of rawReceipts) {
+          const verified = verifyReplicaReceipt(raw, scopeId, tombstoneIds);
+          replicaReceipts.push(verified.receipt);
+          manifest.push(verified.entry);
+        }
+
+        const audit = engine.verifyAuditChain();
+        const registeredReplicas = engine
+          .listPrincipals()
+          .filter((principal) => principal.principalId !== signer.principalId).length;
+        const draft: Omit<ErasureCertificateBody, "certificateId"> = {
+          version: "cortex/erasure-certificate@1",
+          issuedAt: new Date(now()).toISOString(),
+          scopeId,
+          subject,
+          ...(str(payload, ["requestId", "request_id"])
+            ? { requestId: str(payload, ["requestId", "request_id"]) as string }
+            : {}),
+          target: {
+            ...(evidenceId ? { evidenceId } : {}),
+            ...(beliefId ? { beliefId } : {}),
+            ...(value ? { value } : {}),
+            tombstoneIds: [...tombstoneIds],
+            valueHashes: tombstones.map((tombstone) => tombstone.valueHash),
+          },
+          cryptoShredded: erasure.cryptoShredded,
+          erasure,
+          hubReceipt,
+          replicaReceipts,
+          manifest,
+          audit: {
+            valid: audit.ok,
+            headHash: audit.headHash,
+            auditEntries: audit.auditEntries,
+            checkedAt: new Date(now()).toISOString(),
+          },
+          replicas: {
+            registered: registeredReplicas,
+            verified: replicaReceipts.length,
+            nonCompliant: [],
+          },
+        };
+        const certificateId = sha256Hex(canonicalize(draft));
+        const body: ErasureCertificateBody = { ...draft, certificateId };
+        const certificate: ErasureCertificate = {
+          ...body,
+          signature: signPayload(canonicalize(body), signer.privateKeyPem),
+        };
+        for (const receipt of replicaReceipts) receipts.add(receipt);
+        receipts.add(hubReceipt);
+        metrics.setSyncReceipts(receipts.size);
+
+        status = 201;
+        return json(
+          {
+            success: true,
+            // Flat copy for callers that consume the certificate directly,
+            // plus the sealed document under `certificate`.
+            ...certificate,
+            certificate,
+            certificateId,
+            cryptoShredded: erasure.cryptoShredded,
+            auditValid: audit.ok,
+            verifiedReceipts: replicaReceipts.length,
+            verification: verifyErasureCertificate(
+              certificate,
+              signer.publicKeyPem,
+              Object.fromEntries(
+                replicaReceipts.map((receipt) => [
+                  receipt.signedBy,
+                  engine.getPrincipal(receipt.signedBy)?.publicKeyPem ?? "",
+                ]),
+              ),
+            ),
+          },
+          201,
+        );
+      }
+
+      // ---- knowledge verbs --------------------------------------------------
+      if (path === "/v1/record") {
+        requireWrite(authCtx);
+        if (method !== "POST") return methodNotAllowed(path, method);
+        const payload = await readJson(request, limit);
+        const requested = scopeFrom(payload, authCtx, options);
+        const content = str(payload, ["content", "text"]);
+        if (!content) throw new CortexError("invalid_request", "content is required");
+        const metadata = obj(payload, ["metadata"]);
+        const validAt = timestamp(payload, ["validAt", "valid_at"]);
+        const retrievedAt = timestamp(payload, ["retrievedAt", "retrieved_at"]);
+        const cryptoShred = bool(payload, ["cryptoShred", "crypto_shred"]);
+        const integrity = oneOf(str(payload, ["integrity"]), INTEGRITY_LEVELS, "integrity");
+        const input: EvidenceInput = {
+          scopeId: requested,
+          content,
+          sourceClass: str(payload, ["sourceClass", "source_class"]) ?? "api",
+          assertedBy: authCtx.principalId,
+          ...(str(payload, ["sourceUri", "source_uri"])
+            ? { sourceUri: str(payload, ["sourceUri", "source_uri"]) as string }
+            : {}),
+          ...(validAt !== undefined ? { validAt } : {}),
+          ...(retrievedAt !== undefined ? { retrievedAt } : {}),
+          ...(metadata ? { metadata } : {}),
+          ...(cryptoShred !== undefined ? { cryptoShred } : {}),
+          ...(integrity ? { integrity } : {}),
+        };
+        const record = await engine.recordEvidence(input, signer);
+        status = 201;
+        return json(
+          {
+            success: true,
+            id: record.id,
+            evidenceId: record.id,
+            evidence_id: record.id,
+            scope: requested,
+            scopeId: requested,
+            seq: record.seq,
+            contentHash: record.contentHash,
+            status: record.status,
+            evidence: record,
+          },
+          201,
+        );
+      }
+
+      if (path === "/v1/recall") {
+        requireRole(authCtx, "reader");
+        if (method !== "POST") return methodNotAllowed(path, method);
+        const payload = await readJson(request, limit);
+        const requested = scopeFrom(payload, authCtx, options);
+        const requestBody: RecallRequest = {
+          scopeId: requested,
+          query: str(payload, ["query", "q"]) ?? "",
+          k: Math.max(1, Math.min(100, Math.trunc(num(payload, ["k", "limit"]) ?? 8))),
+          maxTokens: Math.max(1, Math.trunc(num(payload, ["maxTokens", "max_tokens"]) ?? 2000)),
+          includeHistory: bool(payload, ["includeHistory", "include_history"]) ?? false,
+          rerank: bool(payload, ["rerank"]) ?? false,
+        };
+        const minStanding = oneOf(str(payload, ["minStanding", "min_standing"]), STANDINGS, "minStanding");
+        if (minStanding) requestBody.minStanding = minStanding;
+        const recallStart = now();
+        const response = await engine.recall(requestBody);
+        metrics.observeRecall(now() - recallStart);
+        status = 200;
+        return json({ success: true, scope: requested, ...response });
+      }
+
+      if (path === "/v1/assert") {
+        requireWrite(authCtx);
+        if (method !== "POST") return methodNotAllowed(path, method);
+        const payload = await readJson(request, limit);
+        const requested = scopeFrom(payload, authCtx, options);
+        const claimKey = str(payload, ["claimKey", "claim_key"]);
+        const content = str(payload, ["content", "claim"]);
+        if (!claimKey) throw new CortexError("belief.empty_claim_key", "claimKey is required");
+        if (!content) throw new CortexError("belief.empty_content", "content is required");
+        const kind = oneOf(str(payload, ["kind"]), BELIEF_KINDS, "kind") ?? "fact";
+        const operation = oneOf(str(payload, ["operation"]), BELIEF_OPERATIONS, "operation") ?? "add";
+        const standing = oneOf(str(payload, ["standing"]), STANDINGS, "standing");
+        const input: BeliefInput = {
+          scopeId: requested,
+          kind,
+          operation,
+          claimKey,
+          content,
+          derivedFrom: strArray(payload, ["derivedFrom", "derived_from", "citations"]),
+          quotes: strArray(payload, ["quotes", "quote"]),
+          ...(standing ? { standing } : {}),
+        };
+        const belief = await engine.assertBelief(input, signer);
+        status = 201;
+        return json(
+          {
+            success: true,
+            id: belief.id,
+            beliefId: belief.id,
+            belief_id: belief.id,
+            scope: requested,
+            scopeId: requested,
+            claimKey: belief.claimKey,
+            standing: belief.standing,
+            integrity: belief.integrity,
+            belief,
+          },
+          201,
+        );
+      }
+
+      if (path === "/v1/forget") {
+        requireWrite(authCtx);
+        if (method !== "POST") return methodNotAllowed(path, method);
+        const payload = await readJson(request, limit);
+        const evidenceId = str(payload, ["evidenceId", "evidence_id", "evidence"]);
+        const beliefId = str(payload, ["beliefId", "belief_id", "belief"]);
+        const value = str(payload, ["value"]);
+        if (!evidenceId && !beliefId && !value) {
+          throw new CortexError("forget.no_target", "one of evidence, belief or value is required");
+        }
+        if (evidenceId) scopeOfDirect(authCtx, engine.getEvidence(evidenceId)?.scopeId, "evidenceId");
+        if (beliefId) scopeOfDirect(authCtx, engine.getBelief(beliefId)?.scopeId, "beliefId");
+        const requested = scopeFrom(payload, authCtx, options);
+        if (evidenceId && engine.getEvidence(evidenceId)?.scopeId !== requested) {
+          throw new CortexError("forget.scope_mismatch", "evidence belongs to another scope");
+        }
+        if (beliefId && engine.getBelief(beliefId)?.scopeId !== requested) {
+          throw new CortexError("forget.scope_mismatch", "belief belongs to another scope");
+        }
+        const reason = str(payload, ["reason"]);
+        if (!reason) throw new CortexError("invalid_request", "reason is required");
+        const cryptoShred = bool(payload, ["cryptoShred", "crypto_shred", "shred"]);
+        const result = engine.forget(
+          {
+            scopeId: requested,
+            reason,
+            ...(evidenceId ? { evidenceId } : {}),
+            ...(beliefId ? { beliefId } : {}),
+            ...(value ? { value } : {}),
+            ...(cryptoShred !== undefined ? { cryptoShred } : {}),
+          },
+          signer,
+        );
+        status = 200;
+        return json({
+          success: true,
+          ...result,
+          retracted_evidence_ids: result.retractedEvidenceIds,
+          retracted_belief_ids: result.retractedBeliefIds,
+          tombstone_id: result.tombstoneIds[0] ?? null,
+        });
+      }
+
+      if (path === "/v1/graph") {
+        requireRole(authCtx, "reader");
+        const payload =
+          method === "GET"
+            ? Object.fromEntries(url.searchParams.entries())
+            : method === "POST"
+              ? await readJson(request, limit)
+              : undefined;
+        if (!payload) return methodNotAllowed(path, method);
+        const requested = scopeFrom(payload, authCtx, options);
+        const beliefId = str(payload, ["beliefId", "belief_id", "why"]);
+        if (beliefId) {
+          const belief = engine.getBelief(beliefId);
+          if (!belief) throw new CortexError("belief.not_found", `belief ${beliefId} does not exist`);
+          if (belief.scopeId !== requested) {
+            throw new HubAuthError(403, "scope_violation", "belief belongs to another scope", {
+              scopeId: belief.scopeId,
+            });
+          }
+        }
+        const entity = str(payload, ["entity", "query", "q"]);
+        const depth = num(payload, ["depth"]);
+        const query =
+          beliefId !== undefined
+            ? { ...(entity ? { entity } : {}), beliefId, ...(depth !== undefined ? { depth } : {}) }
+            : entity !== undefined || depth !== undefined
+              ? { ...(entity ? { entity } : {}), ...(depth !== undefined ? { depth } : {}) }
+              : undefined;
+        const result = engine.graphInspect(requested, query);
+        status = 200;
+        return json({ success: true, scope: requested, ...result });
+      }
+
+      if (path === "/v1/work") {
+        requireRole(authCtx, "reader");
+        const payload =
+          method === "GET"
+            ? Object.fromEntries(url.searchParams.entries())
+            : method === "POST"
+              ? await readJson(request, limit)
+              : undefined;
+        if (!payload) return methodNotAllowed(path, method);
+        const requested = scopeFrom(payload, authCtx, options);
+        const action = str(payload, ["action", "op"])?.toLowerCase() ?? (str(payload, ["kind"]) ? "create" : "list");
+        if (method === "GET" || action === "list") {
+          const statusFilter = oneOf(str(payload, ["status"]), WORK_ORDER_STATUSES, "status");
+          const orders = engine.listWorkOrders(requested, {
+            ...(statusFilter ? { status: statusFilter } : {}),
+            ...(str(payload, ["kind"]) ? { kind: str(payload, ["kind"]) as string } : {}),
+          });
+          status = 200;
+          return json({ success: true, scope: requested, scopeId: requested, workOrders: orders });
+        }
+        requireWrite(authCtx);
+        if (action === "create" || action === "add") {
+          const kind = str(payload, ["kind"]);
+          if (!kind) throw new CortexError("work_order.invalid", "kind is required");
+          const workOrder = engine.createWorkOrder(
+            { scopeId: requested, kind, operation: obj(payload, ["operation"]) ?? {} },
+            signer,
+          );
+          status = 201;
+          return json({ success: true, scope: requested, workOrder }, 201);
+        }
+        const workOrderId = str(payload, ["workOrderId", "work_order_id", "id"]);
+        if (!workOrderId) throw new CortexError("invalid_request", "workOrderId is required");
+        scopeOfDirect(authCtx, workOrderScope(workOrderId), "workOrderId");
+        if (action === "claim") {
+          const ttl = num(payload, ["ttlMs", "ttl_ms", "ttl"]);
+          const workOrder = engine.claimWorkOrder(
+            workOrderId,
+            signer,
+            ttl !== undefined ? Math.max(1000, Math.trunc(ttl)) : 30_000,
+          );
+          status = 200;
+          return json({ success: true, scope: requested, workOrder });
+        }
+        if (action === "submit") {
+          const workOrder = engine.submitWorkOrder(
+            workOrderId,
+            signer,
+            obj(payload, ["result", "output"]) ?? {},
+          );
+          status = 200;
+          return json({ success: true, scope: requested, workOrder });
+        }
+        throw new CortexError("invalid_request", `unknown work action ${action}`);
+      }
+
+      if (path === "/v1/watch") {
+        requireRole(authCtx, "reader");
+        const payload =
+          method === "GET"
+            ? Object.fromEntries(url.searchParams.entries())
+            : method === "POST"
+              ? await readJson(request, limit)
+              : undefined;
+        if (!payload) return methodNotAllowed(path, method);
+        const requested = scopeFrom(payload, authCtx, options);
+        if (method === "GET") {
+          const since = Math.max(0, Math.trunc(num(payload, ["sinceSeq", "since_seq"]) ?? 0));
+          const watches = engine.listWatches(requested);
+          const deltas = engine.db
+            .prepare(
+              `SELECT watch_id, scope_id, event_type, target_id, summary, seq, created_at
+                 FROM watch_events WHERE scope_id = ? AND seq > ? ORDER BY seq ASC LIMIT 200`,
+            )
+            .all<{
+              watch_id: string;
+              scope_id: string;
+              event_type: string;
+              target_id: string;
+              summary: string;
+              seq: number;
+              created_at: number;
+            }>(requested, since)
+            .map((row) => ({
+              watchId: row.watch_id,
+              scopeId: row.scope_id,
+              eventType: row.event_type,
+              targetId: row.target_id,
+              summary: row.summary,
+              seq: row.seq,
+              createdAt: row.created_at,
+            }));
+          const nextSeq = engine.db
+            .prepare("SELECT COALESCE(MAX(seq), 0) AS n FROM watch_events WHERE scope_id = ?")
+            .get<{ n: number }>(requested)?.n ?? 0;
+          status = 200;
+          return json({
+            success: true,
+            scope: requested,
+            scopeId: requested,
+            watches,
+            deltas,
+            watchDeltas: deltas,
+            nextSeq: Math.max(nextSeq, since),
+          });
+        }
+        requireWrite(authCtx);
+        const action = str(payload, ["action", "type", "kind"])?.toLowerCase() ?? "create";
+        if (action === "list") {
+          status = 200;
+          return json({ success: true, scope: requested, watches: engine.listWatches(requested) });
+        }
+        if (action === "intent") {
+          const subject = str(payload, ["subject"]);
+          const content = str(payload, ["content"]);
+          if (!subject || !content) {
+            throw new CortexError("invalid_request", "intent requires subject and content");
+          }
+          const intent = engine.createIntent(
+            { scopeId: requested, subject, content, ttlMs: num(payload, ["ttlMs", "ttl_ms"]) ?? 86_400_000 },
+            signer,
+          );
+          status = 201;
+          return json({ success: true, scope: requested, intent }, 201);
+        }
+        if (action === "handoff") {
+          const toPrincipal = str(payload, ["toPrincipal", "to_principal", "to"]);
+          if (!toPrincipal) throw new CortexError("invalid_request", "handoff requires to_principal");
+          const handoff = engine.createHandoff(
+            {
+              scopeId: requested,
+              toPrincipal,
+              beliefIds: strArray(payload, ["beliefIds", "belief_ids"]),
+              ...(str(payload, ["note"]) ? { note: str(payload, ["note"]) as string } : {}),
+            },
+            signer,
+          );
+          status = 201;
+          return json({ success: true, scope: requested, handoff }, 201);
+        }
+        const query = str(payload, ["query"]);
+        if (!query) throw new CortexError("invalid_request", "watch query is required");
+        const watch = engine.createWatch(
+          { scopeId: requested, query, active: bool(payload, ["active"]) ?? true },
+          signer,
+        );
+        status = 201;
+        return json({ success: true, scope: requested, watch }, 201);
+      }
+
+      if (path === "/v1/scopes") {
+        requireRole(authCtx, "reader");
+        if (method === "GET" || method === "HEAD") {
+          const scopes = engine
+            .listScopes()
+            .filter((scope) => scopeMatches(authCtx!.allowedScopes, scope.id));
+          status = 200;
+          return json({ success: true, scopes, count: scopes.length });
+        }
+        if (method === "POST") {
+          requireWrite(authCtx);
+          const payload = await readJson(request, limit);
+          const name = str(payload, ["name", "title"]);
+          if (!name) throw new CortexError("scope.invalid_name", "scope name is required");
+          const id = str(payload, ["id", "scopeId", "scope_id"]);
+          if (id) assertScopeAccess(authCtx, id);
+          const kind = oneOf(str(payload, ["kind"]), SCOPE_KINDS, "kind") ?? "private";
+          const scope = engine.createScope({ name, kind, ...(id ? { id } : {}) }, signer);
+          status = 201;
+          return json({ success: true, scope }, 201);
+        }
+        return methodNotAllowed(path, method);
+      }
+
+      if (path === "/v1/sync/export") {
+        requireRole(authCtx, "reader");
+        if (method !== "GET") return methodNotAllowed(path, method);
+        const requested = scopeFrom(
+          { scope: url.searchParams.get("scope") ?? url.searchParams.get("scope_id") ?? undefined },
+          authCtx,
+          options,
+        );
+        const since = Math.max(0, Math.trunc(Number(url.searchParams.get("sinceSeq") ?? 0) || 0));
+        const bundle = engine.exportSyncBundle(requested, since, signer);
+        status = 200;
+        return json({
+          success: true,
+          ...bundle,
+          exporter: {
+            principalId: signer.principalId,
+            kind: signer.kind,
+            publicKeyPem: signer.publicKeyPem,
+            keyId: signer.keyId,
+          },
+        });
+      }
+
+      if (path === "/v1/sync/import") {
+        requireWrite(authCtx);
+        if (method !== "POST") return methodNotAllowed(path, method);
+        const payload = await readJson(request, limit);
+        const raw = payload["bundle"] ?? payload;
+        const bundle = coerceSyncBundle(raw);
+        assertScopeAccess(authCtx, bundle.scopeId);
+        const exporter = obj(payload, ["exporter"]);
+        let peerRegistered = false;
+        if (exporter) {
+          const principalId = str(exporter, ["principalId", "principal_id"]);
+          const publicKeyPem = str(exporter, ["publicKeyPem", "public_key_pem"]);
+          const keyId = str(exporter, ["keyId", "key_id"]);
+          const kind = str(exporter, ["kind"]);
+          if (
+            principalId &&
+            publicKeyPem &&
+            keyId &&
+            kind &&
+            bundle.signature &&
+            (!bundle.exportedBy || bundle.exportedBy === principalId) &&
+            !engine.getPrincipal(principalId)
+          ) {
+            const { signature, ...body } = bundle;
+            if (!verifySignature(canonicalize(body), signature, publicKeyPem)) {
+              throw new CortexError("sync.invalid_signature", "bundle signature does not verify");
+            }
+            engine.registerPrincipal({
+              principalId,
+              kind: kind as PrincipalKeypair["kind"],
+              publicKeyPem,
+              privateKeyPem: "",
+              keyId,
+            });
+            peerRegistered = true;
+          }
+        }
+        const result = await engine.importSyncBundle(bundle, signer);
+        status = 200;
+        return json({ success: true, ...result, peerRegistered });
+      }
+
+      if (path === "/v1/sync/receipts") {
+        if (method === "GET" || method === "HEAD") {
+          requireRole(authCtx, "reader");
+          const requested = scopeFrom(
+            { scope: url.searchParams.get("scope") ?? url.searchParams.get("scope_id") ?? undefined },
+            authCtx,
+            options,
+          );
+          const stored = receipts.list(requested);
+          status = 200;
+          return json({ success: true, scopeId: requested, count: stored.length, receipts: stored });
+        }
+        if (method === "POST") {
+          requireWrite(authCtx);
+          const payload = await readJson(request, limit);
+          const raw = payload["receipt"] ?? payload;
+          const source = raw as JsonObject;
+          for (const field of [
+            "receiptId",
+            "tombstoneId",
+            "scopeId",
+            "valueHash",
+            "replicaId",
+            "transport",
+            "signedBy",
+            "signature",
+          ] as const) {
+            if (typeof source[field] !== "string") {
+              throw new CortexError("sync.invalid_receipt", `receipt.${field} is required`);
+            }
+          }
+          const receipt = source as unknown as DeletionReceipt;
+          assertScopeAccess(authCtx, receipt.scopeId);
+          if (!engine.getPrincipal(receipt.signedBy)) {
+            throw new CortexError("sync.unknown_principal", `unknown principal ${receipt.signedBy}`);
+          }
+          if (deletionReceiptId(receipt) !== receipt.receiptId) {
+            throw new CortexError("sync.invalid_receipt", "receiptId is not its content address");
+          }
+          const principal = engine.getPrincipal(receipt.signedBy);
+          if (!principal || !verifyDeletionReceipt(receipt, principal.publicKeyPem)) {
+            throw new CortexError("sync.invalid_receipt_signature", "receipt signature is invalid");
+          }
+          receipts.add(receipt);
+          metrics.setSyncReceipts(receipts.size);
+          status = 201;
+          return json(
+            {
+              success: true,
+              stored: true,
+              verified: true,
+              scopeId: receipt.scopeId,
+              receiptId: receipt.receiptId,
+              signedBy: receipt.signedBy,
+            },
+            201,
+          );
+        }
+        return methodNotAllowed(path, method);
+      }
+
+      if (path === "/v1/verify") {
+        if (authCtx.role !== "curator" && authCtx.role !== "admin") {
+          throw new HubAuthError(403, "curator_required", "audit verification requires curator or admin");
+        }
+        if (method !== "POST" && method !== "GET") return methodNotAllowed(path, method);
+        const result = engine.verifyAuditChain();
+        status = 200;
+        return json({ success: true, ...result });
+      }
+
+      if (path === "/mcp") {
+        requireRole(authCtx, "reader");
+        if (method !== "POST") return methodNotAllowed(path, method);
+        // Enforce the same scope allowlist inside JSON-RPC tool arguments.
+        let cloneOk = true;
+        let message: unknown;
+        try {
+          message = await request.clone().json();
+        } catch {
+          cloneOk = false;
+        }
+        if (cloneOk) {
+          const messages = Array.isArray(message) ? message : [message];
+          for (const entry of messages) {
+            if (typeof entry !== "object" || entry === null) continue;
+            const record = entry as JsonObject;
+            const params = record["params"] as JsonObject | undefined;
+            const name = typeof params?.["name"] === "string" ? (params["name"] as string) : undefined;
+            const args = params?.["arguments"] as JsonObject | undefined;
+            if (name && name !== "cortex_recall") {
+              requireWrite(authCtx);
+            }
+            const scopeArg = args ? str(args, ["scope_id", "scopeId", "scope"]) : undefined;
+            if (scopeArg) assertScopeAccess(authCtx, scopeArg);
+          }
+        }
+        const response = await mcp(request);
+        status = response.status;
+        return response;
+      }
+
+      status = 404;
+      return json({ success: false, error: `no route for ${method} ${path}`, code: "not_found" }, 404);
+    } catch (error) {
+      const response = failure(error);
+      status = response.status;
+      return response;
+    } finally {
+      const elapsedMs = Math.max(0, now() - startedAt);
+      metrics.observeRequest(route, method, status);
+      options.onRequest?.({
+        method,
+        path,
+        route,
+        status,
+        elapsedMs,
+        ...(authCtx ? { principalId: authCtx.principalId, role: authCtx.role } : {}),
+        ...(authCtx?.keyId ? { keyId: authCtx.keyId } : {}),
+      });
+    }
+  }
+
+  let server: { stop(force?: boolean): void; port: number; hostname: string } | undefined;
+
+  return {
+    engine,
+    signer,
+    auth,
+    metrics,
+    rateLimiter: auth.rateLimiter,
+    handle,
+    async listen(port = 0, host = "127.0.0.1") {
+      const bun = (globalThis as { Bun?: { serve(options: unknown): typeof server } }).Bun;
+      if (!bun) {
+        throw new Error("createTeamHub.listen requires the Bun runtime; use handle(request) elsewhere");
+      }
+      server = bun.serve({ port, hostname: host, fetch: handle });
+      const address = typeof server?.hostname === "string" ? server.hostname : host;
+      const actualPort = server?.port ?? port;
+      return { url: `http://${address}:${actualPort}`, host: address, port: actualPort };
+    },
+    async close() {
+      server?.stop(true);
+      server = undefined;
+    },
+  };
+}
+
+/** Re-exported so tests can assert the Prometheus body without a network hop. */
+export { parsePrometheus, HubMetrics };

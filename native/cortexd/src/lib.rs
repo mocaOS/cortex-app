@@ -15,8 +15,10 @@
 //! - [`mcp`] — stateless MCP over stdio and HTTP
 
 pub mod crypto;
+pub mod engine;
 pub mod error;
 pub mod gateway;
+pub mod http;
 pub mod mcp;
 pub mod model;
 pub mod ppr;

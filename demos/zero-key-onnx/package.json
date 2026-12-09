@@ -1,0 +1,20 @@
+{
+  "name": "@mocaos/demo-zero-key-onnx",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "description": "Zero-key, zero-router, CPU-only ONNX German↔English cross-lingual recall demo",
+  "license": "Apache-2.0",
+  "scripts": {
+    "demo": "bun run src/run.ts",
+    "demo:mock": "bun run src/run.ts --offline-mock",
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@mocaos/cortex-core": "workspace:*"
+  },
+  "optionalDependencies": {
+    "@huggingface/transformers": "^3.5.0"
+  }
+}

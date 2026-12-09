@@ -22,12 +22,10 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use crate::crypto::{canonicalize, sha256_hex_str, sign_payload};
+use crate::crypto::sha256_hex_str;
+use crate::engine::{BeliefInput, Engine, EvidenceInput};
 use crate::error::{CortexError, ReasonCode, Result};
-use crate::gateway::{AuditInput, ForgetRequest, SequenceTable, WriteGateway};
-use crate::model::{
-    BeliefRecord, EvidenceRecord, PrincipalKeypair, PrincipalKind, ScopeRecord, Standing,
-};
+use crate::model::{ScopeRecord, Standing};
 
 /// The one advertised protocol revision.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
@@ -199,32 +197,32 @@ fn cache_meta(ttl: u64, scope: &str) -> Value {
     json!({"ttlMs": ttl, "cacheScope": scope})
 }
 
-/// The MCP adapter. Cheap to clone across transports; one gateway lock.
+/// The MCP adapter. Cheap to clone across transports; one engine lock.
 #[derive(Clone)]
 pub struct McpServer {
-    gateway: Arc<Mutex<WriteGateway>>,
+    engine: Arc<Mutex<Engine>>,
 }
 
 impl McpServer {
-    pub fn new(gateway: WriteGateway) -> Self {
+    pub fn new(engine: Engine) -> Self {
         McpServer {
-            gateway: Arc::new(Mutex::new(gateway)),
+            engine: Arc::new(Mutex::new(engine)),
         }
     }
 
-    pub fn from_shared(gateway: Arc<Mutex<WriteGateway>>) -> Self {
-        McpServer { gateway }
+    pub fn from_shared_engine(engine: Arc<Mutex<Engine>>) -> Self {
+        McpServer { engine }
     }
 
-    pub fn gateway(&self) -> Arc<Mutex<WriteGateway>> {
-        Arc::clone(&self.gateway)
+    pub fn engine(&self) -> Arc<Mutex<Engine>> {
+        Arc::clone(&self.engine)
     }
 
-    fn with_gateway<T>(&self, f: impl FnOnce(&mut WriteGateway) -> Result<T>) -> Result<T> {
+    fn with_gateway<T>(&self, f: impl FnOnce(&mut Engine) -> Result<T>) -> Result<T> {
         let mut guard = self
-            .gateway
+            .engine
             .lock()
-            .map_err(|_| CortexError::reason(ReasonCode::InternalError, "gateway lock poisoned"))?;
+            .map_err(|_| CortexError::reason(ReasonCode::InternalError, "engine lock poisoned"))?;
         f(&mut guard)
     }
 
@@ -436,17 +434,28 @@ impl McpServer {
         let scope_id = required_str(args, "scope_id")?.to_string();
         let query = required_str(args, "query")?.to_string();
         let k = args.get("k").and_then(Value::as_u64).unwrap_or(8) as usize;
-        self.with_gateway(|gateway| {
-            gateway.get_scope(&scope_id)?.ok_or_else(|| {
-                CortexError::reason(
-                    ReasonCode::ScopeUnknown,
-                    format!("unknown scope {scope_id}"),
-                )
-            })?;
-            let hits = gateway.recall(&scope_id, &query, k)?;
+        self.with_gateway(|engine| {
+            engine.require_scope(&scope_id)?;
+            let response = engine.recall(&scope_id, &query, k)?;
+            let hits: Vec<Value> = response
+                .items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "itemType": item["type"],
+                        "itemId": item["id"],
+                        "score": item["score"],
+                        "content": item["content"],
+                        "standing": item["standing"],
+                    })
+                })
+                .collect();
             Ok(json!({
                 "hits": hits,
-                "stats": {"arms": {"lexical": {"scanned": hits.len()}}, "k": k},
+                "fencedContext": response.fenced_context,
+                "status": response.status,
+                "instruction": false,
+                "stats": {"arms": {"lexical": {"scanned": response.items.len()}}, "k": k},
             }))
         })
     }
@@ -464,97 +473,18 @@ impl McpServer {
             .and_then(Value::as_str)
             .map(str::to_string);
         let valid_at = args.get("valid_at").and_then(Value::as_i64);
-        self.with_gateway(|gateway| {
-            let signer = signing_principal(gateway)?;
-            let scope = gateway.get_scope(&scope_id)?.ok_or_else(|| {
-                CortexError::reason(
-                    ReasonCode::ScopeUnknown,
-                    format!("unknown scope {scope_id}"),
-                )
-            })?;
-            let content_hash = sha256_hex_str(&content);
-            let now = gateway.now();
-            let id = format!(
-                "ev_{}",
-                &sha256_hex_str(&canonicalize(&json!({
-                    "scopeId": &scope.id,
-                    "contentHash": &content_hash,
-                    "sourceUri": &source_uri,
-                    "assertedBy": &signer.principal_id,
-                    "validAt": valid_at,
-                }))?)[..24]
-            );
-            if let Some(existing) = gateway.get_evidence(&id)? {
-                return Ok(json!({
-                    "evidenceId": existing.id,
-                    "seq": existing.seq,
-                    "contentHash": existing.content_hash,
-                    "idempotent": true,
-                }));
-            }
-            let seq = gateway.next_seq(SequenceTable::Evidence, &scope_id)?;
-            let integrity = if signer.kind == PrincipalKind::Human {
-                "verified_internal"
-            } else {
-                "agent_derived"
-            };
-            let signature_body = json!({
-                "id": &id,
-                "scopeId": &scope_id,
-                "contentHash": &content_hash,
-                "sourceUri": &source_uri,
-                "sourceClass": &source_class,
-                "recordedBy": &signer.principal_id,
-                "assertedBy": &signer.principal_id,
-                "retrievedAt": now,
-                "validAt": valid_at,
-                "recordedAt": now,
-                "integrity": integrity,
-                "embedderId": "deterministic@256:q8",
-                "dim": 256,
-                "seq": seq,
-            });
-            let signature = sign_payload(
-                canonicalize(&signature_body)?.as_bytes(),
-                &signer.private_key_pem,
-            )?;
-            let record = EvidenceRecord {
-                id: id.clone(),
-                scope_id: scope_id.clone(),
-                content_hash: content_hash.clone(),
-                content: Some(content.clone()),
-                source_uri: source_uri.clone(),
-                source_class: source_class.clone(),
-                recorded_by: signer.principal_id.clone(),
-                asserted_by: signer.principal_id.clone(),
-                retrieved_at: now,
-                valid_at,
-                recorded_at: now,
-                expired_at: None,
-                status: "active".to_string(),
-                integrity: integrity.to_string(),
-                embedder_id: "deterministic@256:q8".to_string(),
-                dim: 256,
-                crypto_shred: true,
-                key_id: None,
-                signature,
-                seq,
-                metadata: None,
-                media: None,
-            };
-            gateway.insert_evidence(&record, &content, true)?;
-            gateway.append_audit(
-                &signer,
-                AuditInput {
-                    scope_id: scope_id.clone(),
-                    entry_type: "evidence.record".to_string(),
-                    target_id: Some(id.clone()),
-                    payload_hash: content_hash.clone(),
-                    metadata: None,
-                    created_at: Some(now),
-                },
-            )?;
-            Ok(json!({"evidenceId": id, "seq": seq, "contentHash": content_hash}))
+        self.with_gateway(|engine| {
+            let signer = engine.first_principal()?;
+            let mut input = EvidenceInput::new(scope_id, content);
+            input.source_class = source_class;
+            input.source_uri = source_uri;
+            input.valid_at = valid_at;
+            let record = engine.record_evidence(input, &signer)?;
+            Ok(json!({
+                "evidenceId": record.id,
+                "seq": record.seq,
+                "contentHash": record.content_hash,
+            }))
         })
     }
 
@@ -573,103 +503,37 @@ impl McpServer {
             .filter(|value| Standing::parse(value).is_some())
             .unwrap_or(Standing::Proposed.as_str())
             .to_string();
-        self.with_gateway(|gateway| {
-            let signer = signing_principal(gateway)?;
-            let scope = gateway.get_scope(&scope_id)?.ok_or_else(|| {
-                CortexError::reason(
-                    ReasonCode::ScopeUnknown,
-                    format!("unknown scope {scope_id}"),
-                )
-            })?;
-            let now = gateway.now();
-            let normalized_content = crate::crypto::normalize_value_text(&content);
-            let normalized_claim = crate::crypto::normalize_claim_value_key(&claim_key, &content);
-            let id = format!(
-                "bl_{}",
-                &sha256_hex_str(&canonicalize(&json!({
-                    "scopeId": &scope.id,
-                    "kind": &kind,
-                    "claimKey": &claim_key,
-                    "content": &content,
-                    "derivedFrom": Vec::<String>::new(),
-                    "recordedAt": now,
-                    "author": &signer.principal_id,
-                }))?)[..24]
-            );
-            if let Some(existing) = gateway.get_belief(&id)? {
-                return Ok(json!({
-                    "beliefId": existing.id,
-                    "seq": existing.seq,
-                    "standing": existing.standing,
-                    "idempotent": true,
-                }));
+        let derived_from: Vec<String> = args
+            .get("derived_from")
+            .or_else(|| args.get("derivedFrom"))
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.with_gateway(|engine| {
+            let signer = engine.first_principal()?;
+            if derived_from.is_empty() {
+                return Err(CortexError::reason(
+                    ReasonCode::InvalidArgument,
+                    "cortex_assert requires derived_from evidence ids",
+                ));
             }
-            let seq = gateway.next_seq(SequenceTable::Beliefs, &scope_id)?;
-            let payload_hash = sha256_hex_str(&canonicalize(&json!({
-                "scopeId": &scope_id,
-                "kind": &kind,
-                "claimKey": &claim_key,
-                "content": &content,
-                "derivedFrom": Vec::<String>::new(),
-                "standing": &standing,
-                "author": &signer.principal_id,
-            }))?);
-            let signature_body = json!({
-                "id": &id,
-                "scopeId": &scope_id,
-                "kind": &kind,
-                "claimKey": &claim_key,
-                "content": &content,
-                "payloadHash": &payload_hash,
-                "seq": seq,
-                "author": &signer.principal_id,
-            });
-            let signature = sign_payload(
-                canonicalize(&signature_body)?.as_bytes(),
-                &signer.private_key_pem,
-            )?;
-            let record = BeliefRecord {
-                id: id.clone(),
-                scope_id: scope_id.clone(),
-                kind: kind.clone(),
-                claim_key: claim_key.clone(),
-                content: content.clone(),
-                content_hash: sha256_hex_str(&content),
-                normalized_content,
-                normalized_claim,
-                integrity: if signer.kind == PrincipalKind::Human {
-                    "verified_internal".to_string()
-                } else {
-                    "agent_derived".to_string()
-                },
-                standing: standing.clone(),
-                author_principal_id: signer.principal_id.clone(),
-                owner_principal_id: signer.owner_principal_id().to_string(),
-                builder_model: None,
-                builder_endpoint: None,
-                valid_at: None,
-                invalid_at: None,
-                recorded_at: now,
-                expired_at: None,
-                superseded_by: None,
-                payload_hash: payload_hash.clone(),
-                signature,
-                seq,
-                metadata: None,
-            };
-            gateway.insert_belief(&record)?;
-            gateway.append_audit(
-                &signer,
-                AuditInput {
-                    scope_id: scope_id.clone(),
-                    entry_type: "belief.assert".to_string(),
-                    target_id: Some(id.clone()),
-                    payload_hash,
-                    metadata: None,
-                    created_at: Some(now),
-                },
-            )?;
-            Ok(json!({"beliefId": id, "seq": seq, "standing": standing}))
+            let mut input = BeliefInput::new(scope_id, claim_key, content);
+            input.kind = kind;
+            input.standing = Some(standing.clone());
+            input.derived_from = derived_from;
+            let record = engine.assert_belief(input, &signer)?;
+            Ok(json!({
+                "beliefId": record.id,
+                "seq": record.seq,
+                "standing": record.standing,
+                "payloadHash": record.payload_hash,
+            }))
         })
     }
 
@@ -698,20 +562,30 @@ impl McpServer {
             .get("crypto_shred")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        self.with_gateway(|gateway| {
-            let signer = signing_principal(gateway)?;
-            let report = gateway.forget(
+        self.with_gateway(|engine| {
+            let signer = engine.first_principal()?;
+            let report = engine.forget_target(
+                &scope_id,
+                target_id.as_deref(),
+                value.as_deref(),
+                &reason,
+                crypto_shred,
                 &signer,
-                ForgetRequest {
-                    scope_id,
-                    target_id,
-                    value_text: value,
-                    value_hash: None,
-                    reason,
-                    crypto_shred,
-                },
             )?;
-            Ok(serde_json::to_value(report)?)
+            let value_hash = value
+                .as_deref()
+                .map(crate::crypto::normalize_value_key)
+                .unwrap_or_default();
+            Ok(json!({
+                "scopeId": report.scope_id,
+                "valueHash": value_hash,
+                "tombstoneIds": report.tombstone_ids,
+                "withdrawn": report.withdrawn,
+                "republished": report.republished,
+                "survivingEvidence": report.surviving_evidence,
+                "cryptoShredded": report.crypto_shredded,
+                "auditHash": report.audit_hash,
+            }))
         })
     }
 
@@ -722,14 +596,23 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or("stats")
             .to_string();
-        self.with_gateway(|gateway| match mode.as_str() {
+        let belief_id = args
+            .get("belief_id")
+            .or_else(|| args.get("beliefId"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        self.with_gateway(|engine| match mode.as_str() {
             "stats" => {
-                let stats = gateway.scope_stats(&scope_id)?;
+                let stats = engine.gateway().scope_stats(&scope_id)?;
                 Ok(json!({"mode": "stats", "scopeId": scope_id, "stats": stats}))
+            }
+            "why" | "neighborhood" => {
+                let inspect = engine.graph_inspect(&scope_id, belief_id.as_deref())?;
+                Ok(json!({"mode": mode, "scopeId": scope_id, "graph": inspect}))
             }
             other => Err(CortexError::reason(
                 ReasonCode::UnsupportedAction,
-                format!("cortex_graph mode '{other}' is not ported yet"),
+                format!("cortex_graph mode '{other}' is not supported"),
             )),
         })
     }
@@ -741,18 +624,22 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or("list")
             .to_string();
-        self.with_gateway(|gateway| match action.as_str() {
-            "list" => Ok(json!({"scopeId": scope_id, "workOrders": gateway.list_work_orders(&scope_id)?})),
+        self.with_gateway(|engine| match action.as_str() {
+            "list" => Ok(json!({"scopeId": scope_id, "workOrders": engine.gateway().list_work_orders(&scope_id)?})),
             "create" => {
-                let signer = signing_principal(gateway)?;
+                let signer = engine.first_principal()?;
                 let kind = args
                     .get("kind")
                     .and_then(Value::as_str)
                     .unwrap_or("custom")
                     .to_string();
                 let operation = args.get("result").cloned().unwrap_or_else(|| json!({}));
-                let work_order_id =
-                    gateway.insert_work_order(&scope_id, &kind, operation, &signer.principal_id)?;
+                let work_order_id = engine.gateway_mut().insert_work_order(
+                    &scope_id,
+                    &kind,
+                    operation,
+                    &signer.principal_id,
+                )?;
                 Ok(json!({"scopeId": scope_id, "workOrderId": work_order_id, "kind": kind, "status": "open"}))
             }
             "claim" => {
@@ -763,18 +650,21 @@ impl McpServer {
                     .unwrap_or("cortexd")
                     .to_string();
                 let lease_ms = args.get("lease_ms").and_then(Value::as_i64).unwrap_or(30_000);
-                let claimed = gateway.try_claim_work_order(
+                let now = engine.now();
+                let claimed = engine.gateway_mut().try_claim_work_order(
                     &work_order_id,
                     &scope_id,
                     &lease_owner,
-                    gateway.now() + lease_ms,
+                    now + lease_ms,
                 )?;
                 Ok(json!({"scopeId": scope_id, "workOrderId": work_order_id, "claimed": claimed}))
             }
             "submit" => {
                 let work_order_id = required_str(args, "work_order_id")?.to_string();
                 let result = args.get("result").cloned();
-                gateway.update_work_order_status(&work_order_id, "done", result)?;
+                engine
+                    .gateway_mut()
+                    .update_work_order_status(&work_order_id, "done", result)?;
                 Ok(json!({"scopeId": scope_id, "workOrderId": work_order_id, "status": "done"}))
             }
             other => Err(CortexError::reason(
@@ -791,18 +681,20 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or("list")
             .to_string();
-        self.with_gateway(|gateway| match action.as_str() {
-            "list" => Ok(json!({"scopeId": scope_id, "watches": gateway.list_watches(&scope_id)?})),
+        self.with_gateway(|engine| match action.as_str() {
+            "list" => Ok(json!({"scopeId": scope_id, "watches": engine.gateway().list_watches(&scope_id)?})),
             "create" => {
-                let signer = signing_principal(gateway)?;
+                let signer = engine.first_principal()?;
                 let query = required_str(args, "query")?.to_string();
                 let watch_id = format!("w_{}", &sha256_hex_str(&format!("{}:{}", scope_id, query))[..24]);
-                gateway.insert_watch(&watch_id, &scope_id, &query, &signer.principal_id)?;
+                engine
+                    .gateway_mut()
+                    .insert_watch(&watch_id, &scope_id, &query, &signer.principal_id)?;
                 Ok(json!({"scopeId": scope_id, "watchId": watch_id, "query": query, "active": true}))
             }
             "cancel" => {
                 let watch_id = required_str(args, "watch_id")?.to_string();
-                gateway.conn().execute(
+                engine.gateway().conn().execute(
                     "UPDATE watches SET active = 0 WHERE id = ?1 AND scope_id = ?2",
                     rusqlite::params![watch_id, scope_id],
                 )?;
@@ -821,10 +713,10 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or("list")
             .to_string();
-        self.with_gateway(|gateway| match action.as_str() {
-            "list" => Ok(json!({"scopes": gateway.list_scopes()?})),
+        self.with_gateway(|engine| match action.as_str() {
+            "list" => Ok(json!({"scopes": engine.gateway().list_scopes()?})),
             "whoami" => {
-                let principal = gateway.first_principal()?;
+                let principal = engine.gateway().first_principal()?;
                 Ok(json!({
                     "principal": principal.map(|principal| json!({
                         "principalId": principal.principal_id,
@@ -842,17 +734,17 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .unwrap_or("team")
                     .to_string();
-                let signer = gateway.first_principal()?;
+                let signer = engine.gateway().first_principal()?;
                 let created_by = signer
                     .as_ref()
                     .map(|principal| principal.principal_id.clone())
                     .unwrap_or_else(|| "pr_local".to_string());
-                let now = gateway.now();
+                let now = engine.now();
                 let scope_id = format!(
                     "sc_{}",
                     &sha256_hex_str(&format!("{}:{}:{}", name, kind, now))[..24]
                 );
-                gateway.insert_scope(&ScopeRecord {
+                engine.gateway_mut().insert_scope(&ScopeRecord {
                     id: scope_id.clone(),
                     name: name.clone(),
                     kind: kind.clone(),
@@ -868,16 +760,6 @@ impl McpServer {
             )),
         })
     }
-}
-
-fn signing_principal(gateway: &mut WriteGateway) -> Result<PrincipalKeypair> {
-    let principal = gateway.first_principal()?.ok_or_else(|| {
-        CortexError::reason(
-            ReasonCode::AuthorityViolation,
-            "no principal registered; run `cortexd init` first",
-        )
-    })?;
-    gateway.principal_keypair(&principal.principal_id)
 }
 
 fn required_str<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
@@ -1048,8 +930,8 @@ pub fn default_http_addr() -> SocketAddr {
 mod tests {
     use super::*;
     use crate::crypto::{generate_keypair, normalize_value_key};
-    use crate::gateway::{TombstoneInput, ZERO_HASH};
-    use crate::model::OwnerType;
+    use crate::gateway::{TombstoneInput, WriteGateway, ZERO_HASH};
+    use crate::model::{OwnerType, PrincipalKind};
 
     fn server() -> McpServer {
         let mut gateway = WriteGateway::in_memory()
@@ -1070,7 +952,7 @@ mod tests {
                 created_by: signer.principal_id.clone(),
             })
             .expect("scope");
-        McpServer::new(gateway)
+        McpServer::new(crate::engine::Engine::from_gateway(gateway))
     }
 
     fn call(server: &McpServer, body: Value) -> Value {

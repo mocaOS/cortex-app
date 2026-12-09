@@ -13,8 +13,10 @@ use serde_json::{json, Value};
 use tracing_subscriber::EnvFilter;
 
 use cortexd::crypto::{generate_keypair, sha256_hex_str};
+use cortexd::engine::Engine;
 use cortexd::error::{CortexError, ReasonCode, Result};
 use cortexd::gateway::WriteGateway;
+use cortexd::http;
 use cortexd::mcp::{self, McpServer, PROTOCOL_VERSION, SERVER_NAME};
 use cortexd::model::{PrincipalKind, ScopeRecord};
 use cortexd::ppr::{personalized_page_rank, PprEdge, PprNode, PprOptions};
@@ -134,10 +136,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             kind,
             principal,
         } => init(&cli.db, durability, &scope, name, &kind, principal).map(|_| ExitCode::SUCCESS),
-        Command::Serve { http } => {
-            let gateway = open_gateway(&cli.db, durability)?;
-            let server = McpServer::new(gateway);
-            match http {
+        Command::Serve { http: http_addr } => {
+            let engine = open_engine(&cli.db, durability)?;
+            match http_addr {
                 Some(addr) => {
                     let addr: SocketAddr = addr.parse().map_err(|err| {
                         CortexError::reason(
@@ -145,18 +146,22 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                             format!("invalid --http address '{addr}': {err}"),
                         )
                     })?;
-                    mcp::serve_http(server, addr).await?;
+                    http::serve(
+                        std::sync::Arc::new(std::sync::Mutex::new(engine)),
+                        addr,
+                    )
+                    .await?;
                 }
                 None => {
                     tracing::info!(db = %cli.db.display(), "cortexd MCP stdio");
-                    mcp::serve_stdio(server).await?;
+                    mcp::serve_stdio(McpServer::new(engine)).await?;
                 }
             }
             Ok(ExitCode::SUCCESS)
         }
         Command::Mcp => {
-            let gateway = open_gateway(&cli.db, durability)?;
-            mcp::serve_stdio(McpServer::new(gateway)).await?;
+            let engine = open_engine(&cli.db, durability)?;
+            mcp::serve_stdio(McpServer::new(engine)).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Verify { self_check, keys } => verify(&cli.db, durability, self_check, keys),
@@ -183,6 +188,15 @@ fn open_gateway(db: &Path, durability: Durability) -> Result<WriteGateway> {
         }
     }
     WriteGateway::open(db, durability)
+}
+
+fn open_engine(db: &Path, durability: Durability) -> Result<Engine> {
+    if let Some(parent) = db.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    Engine::open(db, durability)
 }
 
 fn init(

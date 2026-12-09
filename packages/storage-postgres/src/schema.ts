@@ -114,7 +114,12 @@ CREATE INDEX IF NOT EXISTS evidence_scope_seq_idx ON evidence(scope_id, seq);
 CREATE INDEX IF NOT EXISTS evidence_scope_status_idx ON evidence(scope_id, status);
 CREATE INDEX IF NOT EXISTS evidence_scope_value_idx ON evidence(scope_id, value_hash);
 CREATE INDEX IF NOT EXISTS evidence_tsv_gin ON evidence USING gin (tsv);
-CREATE INDEX IF NOT EXISTS evidence_tsv_scope_gin ON evidence USING gin (scope_id, tsv);
+-- Postgres has no default GIN operator class for text, so a composite
+-- gin (scope_id, tsv) index is not creatable without btree_gin/pg_trgm. The
+-- planner bitmap-ANDs this partial tsv GIN with the btree evidence_scope_*
+-- indexes instead, keeping the package dependent on pgvector only.
+CREATE INDEX IF NOT EXISTS evidence_tsv_active_gin
+  ON evidence USING gin (tsv) WHERE status = 'active';
 
 CREATE TABLE IF NOT EXISTS encryption_keys (
   key_id text PRIMARY KEY,
@@ -190,7 +195,8 @@ CREATE INDEX IF NOT EXISTS beliefs_scope_standing_idx ON beliefs(scope_id, stand
 CREATE INDEX IF NOT EXISTS beliefs_scope_seq_idx ON beliefs(scope_id, seq);
 CREATE INDEX IF NOT EXISTS beliefs_scope_value_idx ON beliefs(scope_id, value_hash, claim_value_hash);
 CREATE INDEX IF NOT EXISTS beliefs_tsv_gin ON beliefs USING gin (tsv);
-CREATE INDEX IF NOT EXISTS beliefs_tsv_scope_gin ON beliefs USING gin (scope_id, tsv);
+CREATE INDEX IF NOT EXISTS beliefs_tsv_live_gin
+  ON beliefs USING gin (tsv) WHERE standing NOT IN ('retracted', 'superseded');
 
 CREATE TABLE IF NOT EXISTS derivations (
   child_id text NOT NULL,

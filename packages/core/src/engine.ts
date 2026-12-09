@@ -6932,14 +6932,16 @@ export class CortexEngine {
       return undefined;
     };
     const stringArrayField = (row: Record<string, unknown>, keys: string[]): string[] => {
+      const collected: string[] = [];
       for (const key of keys) {
         const value = row[key];
         if (Array.isArray(value)) {
-          return value.filter((entry): entry is string => typeof entry === "string");
+          collected.push(...value.filter((entry): entry is string => typeof entry === "string"));
+        } else if (typeof value === "string" && value.length > 0) {
+          collected.push(value);
         }
-        if (typeof value === "string" && value.length > 0) return [value];
       }
-      return [];
+      return collected;
     };
 
     const documentEvidence = new Map<string, string>();
@@ -6968,7 +6970,17 @@ export class CortexEngine {
 
     const chunkEvidence = new Map<string, string>();
     for (let index = 0; index < library.streams.chunks.length; index += 1) {
-      const chunk = library.streams.chunks[index] as Record<string, unknown>;
+      const row = library.streams.chunks[index] as Record<string, unknown>;
+      // v1.0 writes chunk rows as `{ chunk: { id, content, ... }, document_id }`.
+      // Unwrap the nested object and lift the row-level document_id so real v1
+      // exports import without mirrored top-level fields. Flat rows still work.
+      const nested = row["chunk"];
+      const liftedDocumentId =
+        typeof row["document_id"] === "string" ? { document_id: row["document_id"] } : {};
+      const chunk: Record<string, unknown> =
+        typeof nested === "object" && nested !== null && !Array.isArray(nested)
+          ? { ...liftedDocumentId, ...(nested as Record<string, unknown>) }
+          : row;
       const text = stringField(chunk, ["text", "content", "chunk", "body"]);
       if (!text) {
         summary.skipped += 1;
@@ -7000,12 +7012,21 @@ export class CortexEngine {
       stream: V1StreamName,
       fallback: string[],
     ): string[] => {
+      // v1.0 provenance keys: chunk-scoped (`source_chunk_ids`) and
+      // document-scoped (`source_document_ids` / `source_document_id`). Both
+      // map onto the imported v2 evidence ids so a document-scoped forget()
+      // only retracts beliefs actually derived from that document.
       const refs = stringArrayField(row, [
         "chunk_ids",
         "chunks",
-        "evidence_ids",
         "chunk_id",
         "source_chunk_ids",
+        "evidence_ids",
+        "source_document_ids",
+        "source_document_id",
+        "document_ids",
+        "document_id",
+        "doc_id",
       ]);
       const mapped = refs
         .map((ref) => chunkEvidence.get(ref) ?? documentEvidence.get(ref))
@@ -7050,7 +7071,7 @@ export class CortexEngine {
     for (const relationship of library.streams.relationships) {
       const source = stringField(relationship, ["source", "from", "source_entity", "subject"]);
       const target = stringField(relationship, ["target", "to", "target_entity", "object"]);
-      const predicate = stringField(relationship, ["type", "predicate", "relation", "label"]);
+      const predicate = stringField(relationship, ["rel_type", "type", "predicate", "relation", "label"]);
       if (!source || !target || !predicate) {
         summary.skipped += 1;
         continue;

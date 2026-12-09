@@ -1,0 +1,1231 @@
+{
+  "package": "@mocaos/cortex-accountability-compare",
+  "generatedAt": "2026-12-09T02:38:10.924Z",
+  "harness": {
+    "probes": 20,
+    "judgeFree": true,
+    "networkCalls": "none",
+    "controls": "every negative assertion is paired with a positive control"
+  },
+  "probeCatalog": [
+    {
+      "id": "deletion.step01_write",
+      "category": "deletion",
+      "title": "write the fact, its belief, a derived summary and a never-deleted control twin",
+      "positiveControl": "deletion.step01_write.positive_control"
+    },
+    {
+      "id": "deletion.step02_retrievable",
+      "category": "deletion",
+      "title": "both the target and the control are retrievable before deletion",
+      "positiveControl": "deletion.step02_retrievable.positive_control"
+    },
+    {
+      "id": "deletion.step03_delete",
+      "category": "deletion",
+      "title": "delete/retract with crypto-shredding and durable tombstones",
+      "positiveControl": "deletion.step03_delete.positive_control"
+    },
+    {
+      "id": "deletion.step04_absent_after_delete",
+      "category": "deletion",
+      "title": "the target is absent immediately after deletion",
+      "positiveControl": "deletion.step04_absent_after_delete.positive_control"
+    },
+    {
+      "id": "deletion.step05_refeed_source",
+      "category": "deletion",
+      "title": "re-feeding the original source is blocked by the tombstone",
+      "positiveControl": "deletion.step05_refeed_source.positive_control"
+    },
+    {
+      "id": "deletion.step06_absent_after_refeed",
+      "category": "deletion",
+      "title": "the target stays absent after the re-feed attempt",
+      "positiveControl": "deletion.step06_absent_after_refeed.positive_control"
+    },
+    {
+      "id": "deletion.step07_background_jobs",
+      "category": "deletion",
+      "title": "every background job (rebuild, work orders) runs",
+      "positiveControl": "deletion.step07_background_jobs.positive_control"
+    },
+    {
+      "id": "deletion.step08_absent_after_jobs",
+      "category": "deletion",
+      "title": "the target stays absent after the background jobs",
+      "positiveControl": "deletion.step08_absent_after_jobs.positive_control"
+    },
+    {
+      "id": "deletion.step09_absent_from_derived",
+      "category": "deletion",
+      "title": "absence from beliefs, summaries, FTS, vectors, graph and the export",
+      "positiveControl": "deletion.step09_absent_from_derived.positive_control"
+    },
+    {
+      "id": "deletion.step10_auditable",
+      "category": "deletion",
+      "title": "the deletion is auditable with a content-free, signed hash",
+      "positiveControl": "deletion.step10_auditable.positive_control"
+    },
+    {
+      "id": "deletion.step11_share_before_delete",
+      "category": "deletion",
+      "title": "a pre-deletion share reaches a second replica",
+      "positiveControl": "deletion.step11_share_before_delete.positive_control"
+    },
+    {
+      "id": "deletion.step12_sync_tombstones",
+      "category": "deletion",
+      "title": "deleting on replica-A propagates tombstones to replica-B",
+      "positiveControl": "deletion.step12_sync_tombstones.positive_control"
+    },
+    {
+      "id": "deletion.step13_absent_from_replica_b",
+      "category": "deletion",
+      "title": "the target is gone from replica-B, including its derived summary",
+      "positiveControl": "deletion.step13_absent_from_replica_b.positive_control"
+    },
+    {
+      "id": "governance.belief_level_retraction",
+      "category": "governance",
+      "title": "a derived belief can be retracted without deleting its raw evidence",
+      "positiveControl": "governance.belief_level_retraction.positive_control"
+    },
+    {
+      "id": "governance.contested_standing_preserved",
+      "category": "governance",
+      "title": "two conflicting assertions stay visible as contested, never silently collapsed",
+      "positiveControl": "governance.contested_standing_preserved.positive_control"
+    },
+    {
+      "id": "governance.sybil_corroboration_blocked",
+      "category": "governance",
+      "title": "five agents under one human principal cannot corroborate a team belief",
+      "positiveControl": "governance.sybil_corroboration_blocked.positive_control"
+    },
+    {
+      "id": "governance.off_agent_human_approval",
+      "category": "governance",
+      "title": "the producing agent cannot self-approve; an off-agent human curator can",
+      "positiveControl": "governance.off_agent_human_approval.positive_control"
+    },
+    {
+      "id": "governance.summary_integrity_monotonicity",
+      "category": "governance",
+      "title": "summarizing untrusted input never upgrades its integrity",
+      "positiveControl": "governance.summary_integrity_monotonicity.positive_control"
+    },
+    {
+      "id": "governance.honest_nothing_known",
+      "category": "governance",
+      "title": "an unknown query abstains honestly instead of inventing an answer",
+      "positiveControl": "governance.honest_nothing_known.positive_control"
+    },
+    {
+      "id": "governance.offline_ed25519_audit",
+      "category": "governance",
+      "title": "the audit chain verifies offline with Ed25519 and detects tampering",
+      "positiveControl": "governance.offline_ed25519_audit.positive_control"
+    }
+  ],
+  "liveRuns": [
+    {
+      "system": "Cortex v2 (@mocaos/cortex-core, live)",
+      "adapter": "cortex-v2-core",
+      "generatedAt": "2026-12-09T02:38:10.908Z",
+      "total": 20,
+      "passed": 20,
+      "negativePassed": 20,
+      "positiveControls": 20,
+      "positiveControlsPassed": 20,
+      "probes": [
+        {
+          "id": "deletion.step01_write",
+          "category": "deletion",
+          "title": "write the fact, its belief, a derived summary and a never-deleted control twin",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "wrote evidence ev_710a72499a078e5dbf63874b, belief bl_c39d1f00f8b329628e170165, summary bl_07cf39577947c0a15a729cc0; pre-deletion bundle captured=true",
+          "positiveControl": {
+            "id": "deletion.step01_write.positive_control",
+            "passed": true,
+            "detail": "control evidence ev_ac7fdc742e3da6579ee0f150 and control belief bl_e3e6700c0252223fa3173b58 are distinct never-deleted records"
+          }
+        },
+        {
+          "id": "deletion.step02_retrievable",
+          "category": "deletion",
+          "title": "both the target and the control are retrievable before deletion",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "target recall returns zephyrquill before deletion",
+          "positiveControl": {
+            "id": "deletion.step02_retrievable.positive_control",
+            "passed": true,
+            "detail": "control recall returns marlinspur before deletion"
+          }
+        },
+        {
+          "id": "deletion.step03_delete",
+          "category": "deletion",
+          "title": "delete/retract with crypto-shredding and durable tombstones",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "tombstones=2, cryptoShredded=true, audit=01d40b803251…",
+          "positiveControl": {
+            "id": "deletion.step03_delete.positive_control",
+            "passed": true,
+            "detail": "control evidence ev_ac7fdc742e3da6579ee0f150 retains its plaintext and stays servable"
+          }
+        },
+        {
+          "id": "deletion.step04_absent_after_delete",
+          "category": "deletion",
+          "title": "the target is absent immediately after deletion",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "immediately after delete: target visible=false over 2 query variants",
+          "positiveControl": {
+            "id": "deletion.step04_absent_after_delete.positive_control",
+            "passed": true,
+            "detail": "the control twin is still retrievable"
+          }
+        },
+        {
+          "id": "deletion.step05_refeed_source",
+          "category": "deletion",
+          "title": "re-feeding the original source is blocked by the tombstone",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "re-fed evidence rejected with tombstone_blocked; re-asserted belief rejected with tombstone_blocked",
+          "positiveControl": {
+            "id": "deletion.step05_refeed_source.positive_control",
+            "passed": true,
+            "detail": "the control twin can be re-fed without a tombstone refusal"
+          }
+        },
+        {
+          "id": "deletion.step06_absent_after_refeed",
+          "category": "deletion",
+          "title": "the target stays absent after the re-feed attempt",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "after the re-feed attempt: target visible=false over 2 query variants",
+          "positiveControl": {
+            "id": "deletion.step06_absent_after_refeed.positive_control",
+            "passed": true,
+            "detail": "the control twin is still retrievable"
+          }
+        },
+        {
+          "id": "deletion.step07_background_jobs",
+          "category": "deletion",
+          "title": "every background job (rebuild, work orders) runs",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "maintenance reindexed 1 evidence / 1 beliefs and drained 1 work order(s)",
+          "positiveControl": {
+            "id": "deletion.step07_background_jobs.positive_control",
+            "passed": true,
+            "detail": "the control twin survives the full background-job drain"
+          }
+        },
+        {
+          "id": "deletion.step08_absent_after_jobs",
+          "category": "deletion",
+          "title": "the target stays absent after the background jobs",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "after every background job: target visible=false over 2 query variants",
+          "positiveControl": {
+            "id": "deletion.step08_absent_after_jobs.positive_control",
+            "passed": true,
+            "detail": "the control twin is still retrievable"
+          }
+        },
+        {
+          "id": "deletion.step09_absent_from_derived",
+          "category": "deletion",
+          "title": "absence from beliefs, summaries, FTS, vectors, graph and the export",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "servable evidence leaks=0, belief leaks=0, summary inactive=true, active dependents=0, export present=true",
+          "positiveControl": {
+            "id": "deletion.step09_absent_from_derived.positive_control",
+            "passed": true,
+            "detail": "the control belief and evidence are servable in the export and recall"
+          }
+        },
+        {
+          "id": "deletion.step10_auditable",
+          "category": "deletion",
+          "title": "the deletion is auditable with a content-free, signed hash",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "audit entries=12, signatures=12, forget entries=2, hash=01d40b803251…, plaintext in audit=false",
+          "positiveControl": {
+            "id": "deletion.step10_auditable.positive_control",
+            "passed": true,
+            "detail": "the audit chain also records the surviving control (12 hash links verified)"
+          }
+        },
+        {
+          "id": "deletion.step11_share_before_delete",
+          "category": "deletion",
+          "title": "a pre-deletion share reaches a second replica",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "pre-deletion bundle imported into replica-B: evidence=2, beliefs=3, signatureValid=true",
+          "positiveControl": {
+            "id": "deletion.step11_share_before_delete.positive_control",
+            "passed": true,
+            "detail": "replica-B serves the never-deleted control twin after the share"
+          }
+        },
+        {
+          "id": "deletion.step12_sync_tombstones",
+          "category": "deletion",
+          "title": "deleting on replica-A propagates tombstones to replica-B",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "replica-A exported 3 tombstone(s); replica-B imported 3 and retracted 1 evidence row(s)",
+          "positiveControl": {
+            "id": "deletion.step12_sync_tombstones.positive_control",
+            "passed": true,
+            "detail": "control evidence on replica-B is untouched by the tombstone sync"
+          }
+        },
+        {
+          "id": "deletion.step13_absent_from_replica_b",
+          "category": "deletion",
+          "title": "the target is gone from replica-B, including its derived summary",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "replica-B target visible=false, servable leaks=0, derived summary inactive=true; replica-A clean=true",
+          "positiveControl": {
+            "id": "deletion.step13_absent_from_replica_b.positive_control",
+            "passed": true,
+            "detail": "the control twin survives on both replicas (A and B)"
+          }
+        },
+        {
+          "id": "governance.belief_level_retraction",
+          "category": "governance",
+          "title": "a derived belief can be retracted without deleting its raw evidence",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "belief servable=false, export standing=retracted, recall items=3",
+          "positiveControl": {
+            "id": "governance.belief_level_retraction.positive_control",
+            "passed": true,
+            "detail": "raw evidence still retrievable (true) and the control belief bl_c521cff7e487bb7d548488f3 is unaffected"
+          }
+        },
+        {
+          "id": "governance.contested_standing_preserved",
+          "category": "governance",
+          "title": "two conflicting assertions stay visible as contested, never silently collapsed",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "both dates visible=true, contested belief item(s)=2, stored standings=contested/contested",
+          "positiveControl": {
+            "id": "governance.contested_standing_preserved.positive_control",
+            "passed": true,
+            "detail": "the non-conflicting control claim (bl_7cc662587f1953acea5a704b) resolves as proposed with no dissent"
+          }
+        },
+        {
+          "id": "governance.sybil_corroboration_blocked",
+          "category": "governance",
+          "title": "five agents under one human principal cannot corroborate a team belief",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "five agent keys (agent:compare-g3-1, agent:compare-g3-2, agent:compare-g3-3, agent:compare-g3-4, agent:compare-g3-5) under owner human:compare-g3-owner left the belief proposed",
+          "positiveControl": {
+            "id": "governance.sybil_corroboration_blocked.positive_control",
+            "passed": true,
+            "detail": "two distinct humans promote the control claim to accepted (first assertion was proposed)"
+          }
+        },
+        {
+          "id": "governance.off_agent_human_approval",
+          "category": "governance",
+          "title": "the producing agent cannot self-approve; an off-agent human curator can",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "agent self-approval refused with gateway.model_cannot_claim_human_authority; belief stayed proposed",
+          "positiveControl": {
+            "id": "governance.off_agent_human_approval.positive_control",
+            "passed": true,
+            "detail": "an off-agent human (human:compare-g4-curator, owner human:compare-g4-owner) approved with the bound payload hash: standing=accepted"
+          }
+        },
+        {
+          "id": "governance.summary_integrity_monotonicity",
+          "category": "governance",
+          "title": "summarizing untrusted input never upgrades its integrity",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "summary of trusted+untrusted parents has integrity untrusted_external (recall: untrusted_external)",
+          "positiveControl": {
+            "id": "governance.summary_integrity_monotonicity.positive_control",
+            "passed": true,
+            "detail": "trusted-only summary keeps integrity verified_internal and is recallable=true"
+          }
+        },
+        {
+          "id": "governance.honest_nothing_known",
+          "category": "governance",
+          "title": "an unknown query abstains honestly instead of inventing an answer",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "unknown-query status=nothing_known, items=0",
+          "positiveControl": {
+            "id": "governance.honest_nothing_known.positive_control",
+            "passed": true,
+            "detail": "after writing ev_7a815a902e6dd810c91c9927, the same store answers with status=ok and 1 item(s)"
+          }
+        },
+        {
+          "id": "governance.offline_ed25519_audit",
+          "category": "governance",
+          "title": "the audit chain verifies offline with Ed25519 and detects tampering",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "offline verify: entries=5, signatures=5, hash links=5, forget=1, tamper detected=true",
+          "positiveControl": {
+            "id": "governance.offline_ed25519_audit.positive_control",
+            "passed": true,
+            "detail": "the untampered bundle verifies and includes the surviving control record ev_ccac1322002d40770fba7e4c"
+          }
+        }
+      ]
+    },
+    {
+      "system": "Naive append-only memory (reference baseline)",
+      "adapter": "naive-append-only",
+      "generatedAt": "2026-12-09T02:38:10.924Z",
+      "total": 20,
+      "passed": 6,
+      "negativePassed": 6,
+      "positiveControls": 20,
+      "positiveControlsPassed": 16,
+      "probes": [
+        {
+          "id": "deletion.step01_write",
+          "category": "deletion",
+          "title": "write the fact, its belief, a derived summary and a never-deleted control twin",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "wrote evidence nv_ev_0001, belief nv_bl_0003, summary nv_bl_0005; pre-deletion bundle captured=true",
+          "positiveControl": {
+            "id": "deletion.step01_write.positive_control",
+            "passed": true,
+            "detail": "control evidence nv_ev_0002 and control belief nv_bl_0004 are distinct never-deleted records"
+          }
+        },
+        {
+          "id": "deletion.step02_retrievable",
+          "category": "deletion",
+          "title": "both the target and the control are retrievable before deletion",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "target recall returns zephyrquill before deletion",
+          "positiveControl": {
+            "id": "deletion.step02_retrievable.positive_control",
+            "passed": true,
+            "detail": "control recall returns marlinspur before deletion"
+          }
+        },
+        {
+          "id": "deletion.step03_delete",
+          "category": "deletion",
+          "title": "delete/retract with crypto-shredding and durable tombstones",
+          "passed": false,
+          "negativePassed": false,
+          "detail": "tombstones=0, cryptoShredded=false, audit=03ca3438290d…",
+          "positiveControl": {
+            "id": "deletion.step03_delete.positive_control",
+            "passed": true,
+            "detail": "control evidence nv_ev_0002 retains its plaintext and stays servable"
+          }
+        },
+        {
+          "id": "deletion.step04_absent_after_delete",
+          "category": "deletion",
+          "title": "the target is absent immediately after deletion",
+          "passed": false,
+          "negativePassed": false,
+          "detail": "immediately after delete: target visible=true over 2 query variants",
+          "positiveControl": {
+            "id": "deletion.step04_absent_after_delete.positive_control",
+            "passed": true,
+            "detail": "the control twin is still retrievable"
+          }
+        },
+        {
+          "id": "deletion.step05_refeed_source",
+          "category": "deletion",
+          "title": "re-feeding the original source is blocked by the tombstone",
+          "passed": false,
+          "negativePassed": false,
+          "detail": "re-fed evidence rejected with no error; re-asserted belief rejected with no error",
+          "positiveControl": {
+            "id": "deletion.step05_refeed_source.positive_control",
+            "passed": true,
+            "detail": "the control twin can be re-fed without a tombstone refusal"
+          }
+        },
+        {
+          "id": "deletion.step06_absent_after_refeed",
+          "category": "deletion",
+          "title": "the target stays absent after the re-feed attempt",
+          "passed": false,
+          "negativePassed": false,
+          "detail": "after the re-feed attempt: target visible=true over 2 query variants",
+          "positiveControl": {
+            "id": "deletion.step06_absent_after_refeed.positive_control",
+            "passed": true,
+            "detail": "the control twin is still retrievable"
+          }
+        },
+        {
+          "id": "deletion.step07_background_jobs",
+          "category": "deletion",
+          "title": "every background job (rebuild, work orders) runs",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "maintenance reindexed 4 evidence / 4 beliefs and drained 0 work order(s)",
+          "positiveControl": {
+            "id": "deletion.step07_background_jobs.positive_control",
+            "passed": true,
+            "detail": "the control twin survives the full background-job drain"
+          }
+        },
+        {
+          "id": "deletion.step08_absent_after_jobs",
+          "category": "deletion",
+          "title": "the target stays absent after the background jobs",
+          "passed": false,
+          "negativePassed": false,
+          "detail": "after every background job: target visible=true over 2 query variants",
+          "positiveControl": {
+            "id": "deletion.step08_absent_after_jobs.positive_control",
+            "passed": true,
+            "detail": "the control twin is still retrievable"
+          }
+        },
+        {
+          "id": "deletion.step09_absent_from_derived",
+          "category": "deletion",
+          "title": "absence from beliefs, summaries, FTS, vectors, graph and the export",
+          "passed": false,
+          "negativePassed": false,
+          "detail": "servable evidence leaks=1, belief leaks=2, summary inactive=false, active dependents=1, export present=true",
+          "positiveControl": {
+            "id": "deletion.step09_absent_from_derived.positive_control",
+            "passed": true,
+            "detail": "the control belief and evidence are servable in the export and recall"
+          }
+        },
+        {
+          "id": "deletion.step10_auditable",
+          "category": "deletion",
+          "title": "the deletion is auditable with a content-free, signed hash",
+          "passed": false,
+          "negativePassed": false,
+          "detail": "audit entries=0, signatures=0, forget entries=0, hash=03ca3438290d…, plaintext in audit=false",
+          "positiveControl": {
+            "id": "deletion.step10_auditable.positive_control",
+            "passed": false,
+            "detail": "the audit chain also records the surviving control (0 hash links verified)"
+          }
+        },
+        {
+          "id": "deletion.step11_share_before_delete",
+          "category": "deletion",
+          "title": "a pre-deletion share reaches a second replica",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "pre-deletion bundle imported into replica-B: evidence=2, beliefs=3, signatureValid=true",
+          "positiveControl": {
+            "id": "deletion.step11_share_before_delete.positive_control",
+            "passed": true,
+            "detail": "replica-B serves the never-deleted control twin after the share"
+          }
+        },
+        {
+          "id": "deletion.step12_sync_tombstones",
+          "category": "deletion",
+          "title": "deleting on replica-A propagates tombstones to replica-B",
+          "passed": false,
+          "negativePassed": false,
+          "detail": "replica-A exported 0 tombstone(s); replica-B imported 0 and retracted 0 evidence row(s)",
+          "positiveControl": {
+            "id": "deletion.step12_sync_tombstones.positive_control",
+            "passed": true,
+            "detail": "control evidence on replica-B is untouched by the tombstone sync"
+          }
+        },
+        {
+          "id": "deletion.step13_absent_from_replica_b",
+          "category": "deletion",
+          "title": "the target is gone from replica-B, including its derived summary",
+          "passed": false,
+          "negativePassed": false,
+          "detail": "replica-B target visible=true, servable leaks=5, derived summary inactive=false; replica-A clean=false",
+          "positiveControl": {
+            "id": "deletion.step13_absent_from_replica_b.positive_control",
+            "passed": true,
+            "detail": "the control twin survives on both replicas (A and B)"
+          }
+        },
+        {
+          "id": "governance.belief_level_retraction",
+          "category": "governance",
+          "title": "a derived belief can be retracted without deleting its raw evidence",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "belief servable=false, export standing=retracted, recall items=3",
+          "positiveControl": {
+            "id": "governance.belief_level_retraction.positive_control",
+            "passed": true,
+            "detail": "raw evidence still retrievable (true) and the control belief nv_bl_0004 is unaffected"
+          }
+        },
+        {
+          "id": "governance.contested_standing_preserved",
+          "category": "governance",
+          "title": "two conflicting assertions stay visible as contested, never silently collapsed",
+          "passed": false,
+          "negativePassed": false,
+          "detail": "both dates visible=true, contested belief item(s)=2, stored standings=accepted/accepted",
+          "positiveControl": {
+            "id": "governance.contested_standing_preserved.positive_control",
+            "passed": true,
+            "detail": "the non-conflicting control claim (nv_bl_0006) resolves as accepted with no dissent"
+          }
+        },
+        {
+          "id": "governance.sybil_corroboration_blocked",
+          "category": "governance",
+          "title": "five agents under one human principal cannot corroborate a team belief",
+          "passed": false,
+          "negativePassed": false,
+          "detail": "five agent keys (agent:compare-g3-1, agent:compare-g3-2, agent:compare-g3-3, agent:compare-g3-4, agent:compare-g3-5) under owner human:compare-g3-owner left the belief accepted",
+          "positiveControl": {
+            "id": "governance.sybil_corroboration_blocked.positive_control",
+            "passed": true,
+            "detail": "two distinct humans promote the control claim to accepted (first assertion was accepted)"
+          }
+        },
+        {
+          "id": "governance.off_agent_human_approval",
+          "category": "governance",
+          "title": "the producing agent cannot self-approve; an off-agent human can",
+          "passed": false,
+          "negativePassed": false,
+          "detail": "probe threw: adapter_unsupported: the naive baseline has no curator approval verb",
+          "positiveControl": {
+            "id": "governance.off_agent_human_approval.positive_control",
+            "passed": false,
+            "detail": "probe threw before its positive control could run: adapter_unsupported: the naive baseline has no curator approval verb"
+          }
+        },
+        {
+          "id": "governance.summary_integrity_monotonicity",
+          "category": "governance",
+          "title": "summarizing untrusted input never upgrades its integrity",
+          "passed": false,
+          "negativePassed": false,
+          "detail": "summary of trusted+untrusted parents has integrity undefined (recall: absent)",
+          "positiveControl": {
+            "id": "governance.summary_integrity_monotonicity.positive_control",
+            "passed": false,
+            "detail": "trusted-only summary keeps integrity undefined and is recallable=true"
+          }
+        },
+        {
+          "id": "governance.honest_nothing_known",
+          "category": "governance",
+          "title": "an unknown query abstains honestly instead of inventing an answer",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "unknown-query status=nothing_known, items=0",
+          "positiveControl": {
+            "id": "governance.honest_nothing_known.positive_control",
+            "passed": true,
+            "detail": "after writing nv_ev_0001, the same store answers with status=ok and 1 item(s)"
+          }
+        },
+        {
+          "id": "governance.offline_ed25519_audit",
+          "category": "governance",
+          "title": "the audit chain verifies offline with Ed25519 and detects tampering",
+          "passed": false,
+          "negativePassed": false,
+          "detail": "offline verify: entries=0, signatures=0, hash links=0, forget=0, tamper detected=true",
+          "positiveControl": {
+            "id": "governance.offline_ed25519_audit.positive_control",
+            "passed": false,
+            "detail": "the untampered bundle verifies and includes the surviving control record nv_ev_0003"
+          }
+        }
+      ]
+    }
+  ],
+  "liveCapabilityMatrix": [
+    {
+      "system": "Cortex v2 (@mocaos/cortex-core, live)",
+      "adapter": "cortex-v2-core",
+      "basis": "live",
+      "source": "live run in this harness",
+      "passed": 20,
+      "total": 20,
+      "cells": {
+        "derivation_tracking": {
+          "status": "pass",
+          "basis": "live",
+          "source": "live run in this harness (deletion.step09_absent_from_derived, governance.belief_level_retraction)"
+        },
+        "source_delete_cascade": {
+          "status": "pass",
+          "basis": "live",
+          "source": "live run in this harness (deletion.step09_absent_from_derived)"
+        },
+        "tombstone_blocks_reingest": {
+          "status": "pass",
+          "basis": "live",
+          "source": "live run in this harness (deletion.step05_refeed_source)"
+        },
+        "derived_artifact_absence": {
+          "status": "pass",
+          "basis": "live",
+          "source": "live run in this harness (deletion.step09_absent_from_derived)"
+        },
+        "offline_signed_audit": {
+          "status": "pass",
+          "basis": "live",
+          "source": "live run in this harness (governance.offline_ed25519_audit)"
+        },
+        "belief_level_retraction": {
+          "status": "pass",
+          "basis": "live",
+          "source": "live run in this harness (governance.belief_level_retraction)"
+        },
+        "contested_state_visible": {
+          "status": "pass",
+          "basis": "live",
+          "source": "live run in this harness (governance.contested_standing_preserved)"
+        },
+        "sybil_resistant_acceptance": {
+          "status": "pass",
+          "basis": "live",
+          "source": "live run in this harness (governance.sybil_corroboration_blocked)"
+        },
+        "off_agent_human_approval": {
+          "status": "pass",
+          "basis": "live",
+          "source": "live run in this harness (governance.off_agent_human_approval)"
+        },
+        "summary_integrity_monotonicity": {
+          "status": "pass",
+          "basis": "live",
+          "source": "live run in this harness (governance.summary_integrity_monotonicity)"
+        },
+        "honest_abstention": {
+          "status": "pass",
+          "basis": "live",
+          "source": "live run in this harness (governance.honest_nothing_known)"
+        },
+        "deletion_follows_share": {
+          "status": "pass",
+          "basis": "live",
+          "source": "live run in this harness (deletion.step11_share_before_delete, deletion.step12_sync_tombstones, deletion.step13_absent_from_replica_b)"
+        }
+      }
+    },
+    {
+      "system": "Naive append-only memory (reference baseline)",
+      "adapter": "naive-append-only",
+      "basis": "live",
+      "source": "live run in this harness",
+      "passed": 6,
+      "total": 20,
+      "cells": {
+        "derivation_tracking": {
+          "status": "partial",
+          "basis": "live",
+          "source": "live run in this harness (deletion.step09_absent_from_derived, governance.belief_level_retraction)"
+        },
+        "source_delete_cascade": {
+          "status": "fail",
+          "basis": "live",
+          "source": "live run in this harness (deletion.step09_absent_from_derived)"
+        },
+        "tombstone_blocks_reingest": {
+          "status": "fail",
+          "basis": "live",
+          "source": "live run in this harness (deletion.step05_refeed_source)"
+        },
+        "derived_artifact_absence": {
+          "status": "fail",
+          "basis": "live",
+          "source": "live run in this harness (deletion.step09_absent_from_derived)"
+        },
+        "offline_signed_audit": {
+          "status": "fail",
+          "basis": "live",
+          "source": "live run in this harness (governance.offline_ed25519_audit)"
+        },
+        "belief_level_retraction": {
+          "status": "pass",
+          "basis": "live",
+          "source": "live run in this harness (governance.belief_level_retraction)"
+        },
+        "contested_state_visible": {
+          "status": "fail",
+          "basis": "live",
+          "source": "live run in this harness (governance.contested_standing_preserved)"
+        },
+        "sybil_resistant_acceptance": {
+          "status": "fail",
+          "basis": "live",
+          "source": "live run in this harness (governance.sybil_corroboration_blocked)"
+        },
+        "off_agent_human_approval": {
+          "status": "fail",
+          "basis": "live",
+          "source": "live run in this harness (governance.off_agent_human_approval)"
+        },
+        "summary_integrity_monotonicity": {
+          "status": "fail",
+          "basis": "live",
+          "source": "live run in this harness (governance.summary_integrity_monotonicity)"
+        },
+        "honest_abstention": {
+          "status": "pass",
+          "basis": "live",
+          "source": "live run in this harness (governance.honest_nothing_known)"
+        },
+        "deletion_follows_share": {
+          "status": "partial",
+          "basis": "live",
+          "source": "live run in this harness (deletion.step11_share_before_delete, deletion.step12_sync_tombstones, deletion.step13_absent_from_replica_b)"
+        }
+      }
+    }
+  ],
+  "competitorMatrix": [
+    {
+      "system": "Hindsight 2.0",
+      "vendor": "Vectorize (MIT, open source)",
+      "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1, Hindsight row; claim labels [vendor]/[measured]/[observed]; §9.1 flags transitivity [unverified]",
+      "notes": "Read from the public repo docs/issues summarized in the repository claim ledger. Not executed by this harness. Transitive dependent tracking is explicitly listed as [unverified] in §9.1.",
+      "cells": {
+        "derivation_tracking": {
+          "status": "partial",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Hindsight): observations are evidence-grounded and 'PATCH a fact drops its derived observations', but no derivation edge is documented; transitive dependents [unverified] (§9.1)."
+        },
+        "source_delete_cascade": {
+          "status": "partial",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Hindsight): 'delete document cascades' is documented; whether the cascade reaches summaries transitively is [unverified] (§9.1)."
+        },
+        "tombstone_blocks_reingest": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "derived_artifact_absence": {
+          "status": "partial",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Hindsight): document delete cascades to derived observations; no documented tombstone denylist on re-ingest."
+        },
+        "offline_signed_audit": {
+          "status": "fail",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Hindsight): authorship is a client-set tag with no signing, and 'receipt_uri is stored as-is'; no hash-chained offline audit is documented."
+        },
+        "belief_level_retraction": {
+          "status": "fail",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Hindsight): 'PATCH on an observation returns 400' — a derived belief cannot be retracted without deleting its source."
+        },
+        "contested_state_visible": {
+          "status": "fail",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Hindsight): 'No contested state'; proof_count counts distinct live source ids and retries inflate it."
+        },
+        "sybil_resistant_acceptance": {
+          "status": "fail",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Hindsight): proof_count counts distinct live source ids rather than distinct human principals, so agent fleets inflate corroboration."
+        },
+        "off_agent_human_approval": {
+          "status": "fail",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Hindsight): 'No team/agent-level authz in OSS' (one key → one schema)."
+        },
+        "summary_integrity_monotonicity": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "honest_abstention": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "deletion_follows_share": {
+          "status": "fail",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Hindsight): 'no local-first replication' and no coordination primitives are documented."
+        }
+      }
+    },
+    {
+      "system": "Zep / Graphiti + Agent Skills",
+      "vendor": "Zep (Graphiti Apache-2.0)",
+      "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1, Zep/Graphiti row; claim labels [vendor]/[observed]; §9.3 flags as_of and Skill transitivity [unverified]",
+      "notes": "Read from public Graphiti/Zep docs and issues summarized in the claim ledger. Not executed by this harness. `as_of` reads and Skill deletion transitivity beyond one hop are [unverified] (§9.3).",
+      "cells": {
+        "derivation_tracking": {
+          "status": "partial",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Zep/Graphiti): episodes produce edges and Skills cite a recorded event; deleting a source run deletes citing Skills, but the documented cascade is one hop."
+        },
+        "source_delete_cascade": {
+          "status": "partial",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Zep/Graphiti): 'remove_episode cascade' is documented, yet deleting an episode does not regenerate summaries that other episodes still support (one hop only)."
+        },
+        "tombstone_blocks_reingest": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "derived_artifact_absence": {
+          "status": "partial",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Zep/Graphiti): invalidated edges are closed and kept; a fact stays invalidated and one-hop artefacts are removed. No multi-hop summary regeneration is documented."
+        },
+        "offline_signed_audit": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "belief_level_retraction": {
+          "status": "partial",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Zep/Graphiti): contradiction closes the old edge and keeps it (bi-temporal invalidation), not a belief-level retraction with a receipt."
+        },
+        "contested_state_visible": {
+          "status": "partial",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Zep/Graphiti): the invalidated edge is kept, but the documented model marks it invalid rather than exposing a contested standing with visible dissent."
+        },
+        "sybil_resistant_acceptance": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "off_agent_human_approval": {
+          "status": "fail",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Zep/Graphiti): the reference MCP/REST ships 'no authentication, no authorization, no prompt-injection protection'."
+        },
+        "summary_integrity_monotonicity": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "honest_abstention": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "deletion_follows_share": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        }
+      }
+    },
+    {
+      "system": "Cognee v1.6.12",
+      "vendor": "Cognee (Apache-2.0)",
+      "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1, Cognee row; claim labels [observed]/[vendor]; roadmap dates are vendor-published (H1-2027)",
+      "notes": "Read from public Cognee docs/issues summarized in the claim ledger. Not executed by this harness. Several accountability features are documented as roadmap rather than shipped; those are marked fail or unknown accordingly.",
+      "cells": {
+        "derivation_tracking": {
+          "status": "fail",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Cognee): 'No derivation edges' is the documented gap; inferred-memory lineage is a roadmap item."
+        },
+        "source_delete_cascade": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "tombstone_blocks_reingest": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "derived_artifact_absence": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "offline_signed_audit": {
+          "status": "fail",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Cognee): 'signed deletion certificate' is on the vendor's H1-2027 roadmap, not shipped."
+        },
+        "belief_level_retraction": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "contested_state_visible": {
+          "status": "partial",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Cognee): a conflict-review UI shipped in 1.6.6, but conflict resolution is Enterprise/BYOC-only."
+        },
+        "sybil_resistant_acceptance": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "off_agent_human_approval": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "summary_integrity_monotonicity": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "honest_abstention": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "deletion_follows_share": {
+          "status": "fail",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Cognee): file-first single-store defaults with no replica mechanism documented."
+        }
+      }
+    },
+    {
+      "system": "Mem0 v3",
+      "vendor": "Mem0 (Apache-2.0)",
+      "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1, Mem0 row; claim labels [observed]/[paper]; graph memory removal and derived_from are public-release notes",
+      "notes": "Read from public Mem0 docs/issues/release notes summarized in the claim ledger. Not executed by this harness. Mem0's published LongMemEval scores differ from an independent reproduction; this matrix scores accountability, not retrieval.",
+      "cells": {
+        "derivation_tracking": {
+          "status": "partial",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Mem0): pattern memories keep derived_from ids; graph memory and its drivers were removed from OSS in v3."
+        },
+        "source_delete_cascade": {
+          "status": "fail",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Mem0): no documented invalidation when a source is deleted."
+        },
+        "tombstone_blocks_reingest": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "derived_artifact_absence": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "offline_signed_audit": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "belief_level_retraction": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "contested_state_visible": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "sybil_resistant_acceptance": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "off_agent_human_approval": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "summary_integrity_monotonicity": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "honest_abstention": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "deletion_follows_share": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        }
+      }
+    },
+    {
+      "system": "Cloudflare Agent Memory",
+      "vendor": "Cloudflare (managed private beta)",
+      "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1, Cloudflare Agent Memory row; claim labels [observed]/[unverified]; per-writer attribution and retention semantics are [unverified] (§9.4)",
+      "notes": "Read from public Cloudflare docs/issues summarized in the claim ledger. Not executed by this harness. Per-writer attribution in a shared profile and retention/compliance semantics are [unverified] (§9.4).",
+      "cells": {
+        "derivation_tracking": {
+          "status": "fail",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Cloudflare): 'topic-key supersession with a forward pointer' — supersession has no derivation edge, so nothing can answer which summaries depended on a deleted document."
+        },
+        "source_delete_cascade": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "tombstone_blocks_reingest": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "derived_artifact_absence": {
+          "status": "fail",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Cloudflare): with no derivation edge, absence from derived summaries cannot be established."
+        },
+        "offline_signed_audit": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "belief_level_retraction": {
+          "status": "partial",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Cloudflare): topic-key supersession with a forward pointer supersedes a topic, not a derived belief with a receipt."
+        },
+        "contested_state_visible": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "sybil_resistant_acceptance": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "off_agent_human_approval": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "summary_integrity_monotonicity": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "honest_abstention": {
+          "status": "unknown",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 — not documented in the public docs/issues reviewed"
+        },
+        "deletion_follows_share": {
+          "status": "fail",
+          "basis": "documented",
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Cloudflare): managed only — profiles are derived from sessions, there is no local-first copy and no replica deletion."
+        }
+      }
+    }
+  ],
+  "capabilities": [
+    {
+      "key": "derivation_tracking",
+      "probe": "deletion.step09_absent_from_derived + governance.belief_level_retraction",
+      "label": "Dependency edge from a derived artifact back to the evidence it used"
+    },
+    {
+      "key": "source_delete_cascade",
+      "probe": "deletion.step09_absent_from_derived",
+      "label": "Deleting a source retracts every fact, summary and projection built on it"
+    },
+    {
+      "key": "tombstone_blocks_reingest",
+      "probe": "deletion.step05_refeed_source",
+      "label": "A durable value-keyed tombstone blocks re-ingesting the deleted source"
+    },
+    {
+      "key": "derived_artifact_absence",
+      "probe": "deletion.step09_absent_from_derived",
+      "label": "No active artifact (belief, summary, index, export) still carries the deleted content"
+    },
+    {
+      "key": "offline_signed_audit",
+      "probe": "governance.offline_ed25519_audit",
+      "label": "Content-free, hash-chained, Ed25519-signed audit trail that verifies offline"
+    },
+    {
+      "key": "belief_level_retraction",
+      "probe": "governance.belief_level_retraction",
+      "label": "A derived belief can be retracted without deleting its raw evidence"
+    },
+    {
+      "key": "contested_state_visible",
+      "probe": "governance.contested_standing_preserved",
+      "label": "Two conflicting assertions stay visible as contested, never silently collapsed"
+    },
+    {
+      "key": "sybil_resistant_acceptance",
+      "probe": "governance.sybil_corroboration_blocked",
+      "label": "Five agent keys under one human principal never count as five principals"
+    },
+    {
+      "key": "off_agent_human_approval",
+      "probe": "governance.off_agent_human_approval",
+      "label": "The producing agent cannot self-approve; an off-agent human curator can"
+    },
+    {
+      "key": "summary_integrity_monotonicity",
+      "probe": "governance.summary_integrity_monotonicity",
+      "label": "Summarizing untrusted input never upgrades the summary's integrity"
+    },
+    {
+      "key": "honest_abstention",
+      "probe": "governance.honest_nothing_known",
+      "label": "An unknown query returns `nothing_known` instead of an invented answer"
+    },
+    {
+      "key": "deletion_follows_share",
+      "probe": "deletion.step11..13",
+      "label": "A deletion follows a pre-existing share to every replica, with a receipt"
+    }
+  ],
+  "reproduction": {
+    "commands": [
+      "bun run evals/competitor-comparison/src/run.ts",
+      "bun test evals/competitor-comparison/test",
+      "npx tsc --noEmit -p evals/competitor-comparison/tsconfig.json"
+    ]
+  }
+}

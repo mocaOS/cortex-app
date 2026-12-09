@@ -21,8 +21,10 @@ interface PgQueryable {
 ## Usage
 
 ```ts
-import { PostgresHubAdapter } from "@mocaos/cortex-storage-postgres";
+import { BunSqlPgClient, PostgresHubAdapter } from "@mocaos/cortex-storage-postgres";
 
+// Bun 1.2+ ships the Postgres wire client: zero external npm dependencies.
+const pool = new BunSqlPgClient({ url: process.env.CORTEX_PG_URL, max: 10 });
 const adapter = new PostgresHubAdapter(pool, { dim: 384 });
 
 await adapter.migrate();              // idempotent DDL, one transaction
@@ -112,4 +114,15 @@ npx tsc --noEmit -p packages/storage-postgres/tsconfig.json
 ```
 
 The suite runs hermetically against a strict recording `PgQueryable`; it does
-not require a live Postgres server.
+not require a live Postgres server. `test/live-pg.test.ts` adds a real
+Postgres 16 + `pgvector` conformance run and skips unless `CORTEX_PG_URL` is
+set:
+
+```sh
+podman run -d --rm --name cortex-pg16-test -p 15432:5432 \
+  -e POSTGRES_PASSWORD=cortex_test -e POSTGRES_DB=cortex \
+  docker.io/pgvector/pgvector:pg16
+
+CORTEX_PG_URL=postgres://postgres:cortex_test@127.0.0.1:15432/cortex \
+  bun test packages/storage-postgres/test
+```

@@ -7,3 +7,4 @@
 
 export * from "./schema.ts";
 export * from "./adapter.ts";
+export * from "./pg-client.ts";
