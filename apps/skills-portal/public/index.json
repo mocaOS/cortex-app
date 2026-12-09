@@ -100,7 +100,7 @@
     {
       "slug": "graph",
       "name": "graph",
-      "description": "Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, uncapped Auto-KG promotion, fast core/neighborhood/entity/community reads, bi-temporal as_of, derivation lineage, and MemoRepair cascades.",
+      "description": "Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, uncapped Auto-KG promotion, fast core/neighborhood/entity/community reads, bi-temporal as_of, derivation lineage, MemoRepair cascades, and parallel three-phase LLM graph enrichment with descriptions, aliases, claim-set provenance and human-readable community summaries.",
       "version": "2.0.0",
       "category": "features",
       "status": "active",
@@ -109,8 +109,8 @@
       "files": [
         {
           "path": "/graph/SKILL.md",
-          "sha256": "edea7a9daa295efe5c6b31f79d884fdea85182711d5a03a64bec593a47a25048",
-          "bytes": 15534
+          "sha256": "2b1ea211702388087109a1920e60c6526595851cba73a7bc4e334925ce11f8a7",
+          "bytes": 21635
         }
       ]
     },
@@ -134,7 +134,7 @@
     {
       "slug": "mcp",
       "name": "mcp",
-      "description": "Use this skill when connecting any MCP client to Cortex v2 — protocol 2026-07-28 over Streamable HTTP or stdio, the eight core tools plus four graph-explorer tools, scoped X-API-Key headers, and exact verified configs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.",
+      "description": "Use this skill when connecting any MCP client to Cortex v2 — protocol 2026-07-28 over Streamable HTTP or stdio, the eight core tools, four graph-explorer tools and the background cortex_enrich job, scoped X-API-Key headers, and exact verified configs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.",
       "version": "2.0.0",
       "category": "core",
       "status": "active",
@@ -143,8 +143,8 @@
       "files": [
         {
           "path": "/mcp/SKILL.md",
-          "sha256": "c8ec2ee6705b0eebb35accc73367974250ce714bf79302138c94f7587cdac8af",
-          "bytes": 13399
+          "sha256": "c0d56fe3935c72385848fb0380b426b2b988b04871f903431f1fcdf193f2e0a4",
+          "bytes": 14877
         }
       ]
     },
@@ -253,7 +253,7 @@
     {
       "slug": "setup",
       "name": "setup",
-      "description": "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier 0 engine, an optional env-driven Tier 1–4 model ladder (ONNX, builder worker, /v1/decisions, multimodal VL + /v1/rerank), the /ui inspector, curator approval, delta feeders, plus optional hub mode and backup/restore.",
+      "description": "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /ui capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and backup/restore.",
       "version": "2.0.0",
       "category": "core",
       "status": "active",
@@ -262,8 +262,8 @@
       "files": [
         {
           "path": "/setup/SKILL.md",
-          "sha256": "072514f02f25bcec80aa9dd575fad3ec7053a8ea0e9694830f936b577dae9bf4",
-          "bytes": 14314
+          "sha256": "2eb21deb383b03da8e8beaed2ebc663235191303c71e8f6491f0cffdbe456ab3",
+          "bytes": 18793
         }
       ]
     },
@@ -353,6 +353,6 @@
     "active": 16,
     "archived": 4,
     "files": 21,
-    "bytes": 192382
+    "bytes": 204440
   }
 }

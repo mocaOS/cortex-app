@@ -1,7 +1,7 @@
 ---
 name: mcp
 version: "2.0.0"
-description: Use this skill when connecting any MCP client to Cortex v2 — protocol 2026-07-28 over Streamable HTTP or stdio, the eight core tools plus four graph-explorer tools, scoped X-API-Key headers, and exact verified configs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.
+description: Use this skill when connecting any MCP client to Cortex v2 — protocol 2026-07-28 over Streamable HTTP or stdio, the eight core tools, four graph-explorer tools and the background cortex_enrich job, scoped X-API-Key headers, and exact verified configs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.
 category: core
 status: active
 license: Apache-2.0
@@ -35,19 +35,24 @@ Both read the same environment: `CORTEX_URL` (default `http://127.0.0.1:8787`),
    cannot call `cortex_record` or `cortex_graph_build`.
 5. **`cortex_recall` can abstain.** `{"abstained": true, "reason": "nothing_known"}` is a
    correct answer. Do not loop the same query hoping for a different result.
-6. **`rerank`, `media` and `decisionScreening` are optional.** A Tier 0 server ignores
-   `rerank`, stores `media` with the record but leaves images out of recall until a VL
-   embedder is configured, and only emits `decisionScreening` when a `/v1/decisions` gate
-   is set. Absent means absent, not broken.
+6. **`rerank`, `media` and `decisionScreening` are optional.** A server with
+   `CORTEX_RERANK_MODEL=off` ignores `rerank`, stores `media` with the record but leaves images
+   out of recall until a VL embedder is configured, and only emits `decisionScreening` when a
+   `/v1/decisions` gate is set. Absent means absent, not broken. Tier A reranks with the built-in
+   CPU reranker by default; Tier B moves it to `/v1/rerank` with `CORTEX_RERANK_MODEL=<model>`.
 7. **`approveBelief` is not on the MCP surface.** Agent tools can propose and corroborate;
    only an off-agent curator (`X-Curator-Token`, `cortex approve`, or the `/ui` queue) can
    promote an `org` belief to `accepted`. That is the governance invariant, not a missing tool.
+8. **`cortex_enrich` is a background job, not a write.** It returns a job id immediately;
+   poll `GET /v1/enrich/status` and never treat the tool result as the finished graph. With no
+   ingest role resolved it fails `llm_ingestion_not_configured` instead of doing nothing.
 
 ## The tool surface
 
 Eight core tools answer the memory questions; four graph-explorer tools back the `/ui`
-Graph step and deep research. Every tool has a minimum key role: read-only keys reach
-the `read` tools, `ingest` adds record/build, `write` adds corrections.
+Graph step and deep research, and `cortex_enrich` starts the Tier D background enrichment
+job. Every tool has a minimum key role: read-only keys reach the `read` tools, `ingest` adds
+record/build/enrich, `write` adds corrections.
 
 | Tool | Input (required → optional) | Output | Min role |
 |---|---|---|---|
@@ -60,7 +65,7 @@ the `read` tools, `ingest` adds record/build, `write` adds corrections.
 | `cortex_watch` | `scope_id` → `since_seq`, `filter` | Ordered change deltas (no content for forgotten items, only hashes) | write |
 | `cortex_scopes` | `action` (`list` \| `get` \| `create`) → `scope_id`, `name`, `kind`, `policy` | Scope records with acceptance policy fields | read (list/get) |
 
-### Graph-explorer tools
+### Graph-explorer and enrichment tools
 
 | Tool | Input (required → optional) | Output | Min role |
 |---|---|---|---|
@@ -68,6 +73,7 @@ the `read` tools, `ingest` adds record/build, `write` adds corrections.
 | `cortex_entity_lookup` | `query` → `scope`, `limit`, `neighborLimit`, `evidenceLimit` | Indexed exact-then-substring matches with neighbours and diverse evidence passages | read |
 | `cortex_community_search` | `query` → `scope`, `limit` | Communities with `id`, `label`, `size`, `cohesion`, `entityNames`, `evidenceIds` | read |
 | `cortex_graph_build` | — → `scope`, `max_entities`, `max_relations`, `min_cooccurrence` | Promoted entity/relation counts, idempotent | ingest |
+| `cortex_enrich` | — → `scope`, `mode` (`full` \| `communities`), `concurrency` | `jobId`, `scopeId`, `mode`, `concurrency`, `status`, `alreadyRunning?` | ingest |
 
 `cortex_graph_core` is what the canvas loads first: the highest-degree connected
 entities and every edge between them, so the first paint shows structure rather than
@@ -75,6 +81,15 @@ disconnected dots. Expand on click with `cortex_entity_lookup` (or the HTTP
 `/v1/graph/neighborhood`) instead of asking for the whole graph. `cortex_graph_build`
 promotes all clean Auto-KG entities and co-occurrence relations unless you pass explicit
 caps; completed ingest and GitHub sync jobs call the same promotion incrementally.
+
+`cortex_enrich` starts the parallel three-phase LLM enrichment (extraction → alias
+resolution → community summaries) after writes have committed and returns the same body
+as `POST /v1/enrich`: a job id, not the finished graph. It needs `CORTEX_INGEST_MODEL`
+(endpoint inherited from the shared `CORTEX_LLM_*` pair), honours
+`CORTEX_INGEST_CONCURRENCY` unless `concurrency` is passed, and is idempotent — a second
+call while a job runs returns `alreadyRunning: true`. Poll
+`GET /v1/enrich/status?jobId=` for `phase`, `processedChunks`, `skippedChunks`,
+`failedChunks`, token counts and live `counts`.
 
 Every tool declares an `outputSchema` and returns `structuredContent`, so clients with
 typed tool results can validate instead of regexing prose. Text content is still returned
@@ -85,10 +100,10 @@ for clients that only render text.
 Three additive fields let a client use the Tier 3–4 stack without changing its tools:
 
 ```jsonc
-// cortex_recall — rerank the fused head (opt-in per call; server must set CORTEX_RERANK=on)
+// cortex_recall — rerank the fused head (on by default when a reranker resolves)
 { "query": "which auth flow did we approve?", "scope_ids": ["team_design"], "rerank": true }
 // → structuredContent.stats.reranked = true, stats.rerankMs = 84
-//   A reranker outage keeps the fused order and reports reranked: false.
+//   Pass rerank: false to opt out; a down remote reranker falls back to the CPU reranker.
 
 // cortex_record — attach a screenshot, diagram or PDF page render as first-class Evidence
 { "content": "Whiteboard from the SSO review",
@@ -285,6 +300,7 @@ Once connected, phrase work as institutional operations rather than chat:
 | `401` on a hub URL | Missing/expired API key | Re-issue a scoped key, see `/auth/SKILL.md` |
 | `403 insufficient_role` on a write tool | Connection uses a `cortex_ro_` key | Mint an `ingest`/`write` key for that pipeline |
 | `cortex_graph_core` returns nothing | Nothing promoted into the graph | `cortex_graph_build`, or finish an ingest/GitHub sync |
+| `cortex_enrich` returns `llm_ingestion_not_configured` | No ingest role resolved | Set `CORTEX_INGEST_MODEL` and the shared `CORTEX_LLM_*` pair |
 | Tools missing in Claude Code | `url` entry without `"type": "http"` | Add the type field |
 | Tools missing in OpenCode | `codemode` left at default true | Set `codemode: false` |
 | `scope_not_found` | `CORTEX_SCOPE` names a scope that does not exist | `cortex_scopes({ action: "list" })` |

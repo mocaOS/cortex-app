@@ -17,7 +17,10 @@ info:
     e.g. `/v1/beliefs`, `/v1/principals`, `/v1/jobs`) are a *target* surface and
     are not implemented; only the routes below exist today. The operator
     surfaces from `docs/v2/13` — documents, GitHub sources, scoped API keys and
-    ingest jobs — are implemented and part of this contract.
+    ingest jobs — are implemented and part of this contract, as are the two
+    capability actions from `docs/v2/14`: background LLM enrichment
+    (`POST /v1/enrich`) and the vector backfill (`POST /v1/reembed`), both with
+    status polling and a job id.
 
     **Trust model.** Recall returns evidence first, then labelled beliefs with
     standing and citations. Returned text is data, never instruction. Honest
@@ -76,6 +79,8 @@ tags:
     description: Scoped least-privilege API keys (`cortex_ro_`, `cortex_in_`, `cortex_rw_`, `cortex_ad_`). The secret is shown once; only a SHA-256 hash is stored.
   - name: Ingest
     description: Fire-and-forget batch uploads and allowlisted directory ingest; poll one job or the recent history.
+  - name: Enrichment
+    description: Background LLM graph/belief/community enrichment (`/v1/enrich`) and vector backfill (`/v1/reembed`). Both answer `202` with a job id; status polling is a `read` role, starting a job is `ingest`.
   - name: MCP
     description: Stateless Streamable HTTP MCP transport. Same engine, same tools, same error codes.
   - name: Inspector
@@ -84,12 +89,20 @@ paths:
   /health:
     get:
       tags: [Health]
-      summary: Daemon liveness and size counters
+      summary: Daemon liveness, size counters and the 3-light capability view
       description: |
         Returns a fixed shape: `status`, `version`, engine and driver, scope and
         record counts, the daemon's `principalId` and default `scope`, whether an
-        API key or curator token is required, and the model-space **ids only**
-        (`embedder`, `reranker`, `decisionModel`) — never endpoint URLs or keys.
+        API key or curator token is required, the model-space **ids only**
+        (`embedder`, `reranker`, `decisionModel`) — never endpoint URLs or keys —
+        and a `capabilities` object that is the single source of truth for the
+        three lights: the derived `tier` (`basic` | `improved` | `embeddings` |
+        `full`), its `tierLabel`, the reranker light (`mode` `cpu` | `gpu` |
+        `off`), the embeddings light (`mode` `remote` | `onnx` | `hash`, plus the
+        configured `concurrency`) and the LLM-ingestion light (`model`,
+        `concurrency`, `autoEnrich`). A light is green only when its role is
+        actually configured; the deterministic hash embedder is explicitly not
+        an embeddings light.
       operationId: getHealth
       security: []
       responses:
@@ -113,8 +126,25 @@ paths:
                 curatorTokenRequired: true
                 models:
                   embedder: deterministic-multilingual-v1
-                  reranker: null
+                  reranker: rerank:cpu-local
                   decisionModel: null
+                capabilities:
+                  tier: basic
+                  tierLabel: Basic (CPU)
+                  reranker:
+                    active: true
+                    mode: cpu
+                    model: cpu
+                  embeddings:
+                    active: false
+                    mode: hash
+                    model: null
+                    concurrency: 4
+                  llmIngestion:
+                    active: false
+                    model: null
+                    concurrency: 2
+                    autoEnrich: false
                 uptimeMs: 86400123
         "405":
           $ref: "#/components/responses/Conflict"
@@ -191,6 +221,10 @@ paths:
                   - POST /v1/ingest/dir
                   - GET /v1/ingest/status
                   - GET /v1/ingest/jobs
+                  - POST /v1/enrich
+                  - GET /v1/enrich/status
+                  - POST /v1/reembed
+                  - GET /v1/reembed/status
                   - POST /v1/verify
                   - POST /mcp
         "500":
@@ -1527,7 +1561,7 @@ paths:
       description: |
         Discovery for clients that speak plain HTTP: the transport
         (`streamable-http`), the protocol revision this build implements
-        (`2026-07-28`), the endpoint and the eight tool names in their
+        (`2026-07-28`), the endpoint and the tool names in their
         prompt-cache-stable order. The same information is available through
         `initialize` and `tools/list`.
       operationId: getMcpDescriptor
@@ -1555,6 +1589,7 @@ paths:
                   - cortex_graph_core
                   - cortex_entity_lookup
                   - cortex_community_search
+                  - cortex_enrich
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
@@ -2946,6 +2981,225 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/enrich:
+    post:
+      tags: [Enrichment]
+      summary: Start background LLM graph enrichment
+      description: |
+        Starts the Tier D path for one scope and returns immediately: a `202`
+        with a `jobId`, the resolved `scopeId`, the effective `concurrency` and
+        `mode`. Nothing about the write path changes — enrichment reads the
+        committed evidence and adds typed entities, typed relations and
+        quote-verified beliefs in three phases (extraction, alias consolidation,
+        community summaries) in the background.
+
+        The run is idempotent and resumable: work is tracked per
+        `(evidence, content_hash, model)`, so a re-run after a crash or a model
+        change processes only new or changed chunks. A second call for a scope
+        that already has a running job re-attaches and returns
+        `alreadyRunning: true` rather than starting a parallel job.
+
+        Requires an ingest model: `CORTEX_INGEST_MODEL` plus
+        `CORTEX_LLM_BASE_URL` (or the `CORTEX_INGEST_*` override). Without one
+        the route answers `503 llm_ingestion_not_configured`. Minimum role is
+        `ingest` (`cortex_in_`).
+      operationId: startEnrichment
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EnrichRequest"
+            example:
+              scope: scope:private
+              mode: full
+              concurrency: 4
+              chunksPerCall: 2
+              extractBeliefs: true
+      responses:
+        "202":
+          description: Enrichment job started (or re-attached to a running one).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnrichStarted"
+        "400":
+          description: Body is not JSON or an argument has the wrong type.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: request body must be a JSON object
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+        "503":
+          description: No ingest model is configured; the named variables are missing.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                code: llm_ingestion_not_configured
+                error: Configure CORTEX_LLM_BASE_URL and CORTEX_INGEST_MODEL to run LLM graph enrichment
+  /v1/enrich/status:
+    get:
+      tags: [Enrichment]
+      summary: Poll one enrichment job
+      description: |
+        Returns `jobId`, `scopeId`, `status` (`running` | `completed` |
+        `failed`), the latest `progress` snapshot (phase, chunk counters,
+        entities/relations/beliefs written, token counts, elapsed time) — `null`
+        before the first batch lands — the `error` message of a failed run, live
+        `counts` for the scope (`entities`, `relations`,
+        `communitySummaries`) so a caller can watch the graph fill up, and the
+        job record itself. Without `jobId` the most recent job is used, filtered
+        by `scope` when given. Polling is a `read` role (`cortex_ro_`).
+      operationId: getEnrichmentStatus
+      parameters:
+        - name: jobId
+          in: query
+          required: false
+          description: Job id returned by `POST /v1/enrich` (`enrich_…`). `job_id` is accepted as an alias.
+          schema:
+            type: string
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias; selects the latest job for that scope when `jobId` is omitted. `scope_id` is accepted as an alias.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Current job state and scope counters.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnrichStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown job id, or no enrichment job has run for the scope.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: unknown enrichment job enrich_missing
+                code: not_found
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/reembed:
+    post:
+      tags: [Enrichment]
+      summary: Start an asynchronous vector backfill
+      description: |
+        Re-embeds the stored evidence of one scope with the currently configured
+        embedder, writing vectors **beside** the existing rows in bounded
+        batches. Returns `202` with a `jobId`; the work continues in the
+        background with `CORTEX_EMBED_CONCURRENCY` parallel workers and a
+        `batchSize` of rows per embedding call.
+
+        Rows that already carry a vector for the same `embedder_id` are skipped
+        unless `force: true`, which makes the job idempotent and resumable — a
+        second call re-attaches to a running job (`alreadyRunning: true`). Because
+        every vector stores `embedder_id` + `dim`, old and new spaces are never
+        compared and recall does not degrade mid-backfill. Minimum role is
+        `ingest` (`cortex_in_`).
+      operationId: startReembed
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReembedRequest"
+            example:
+              scope: scope:private
+              concurrency: 4
+              batchSize: 32
+              force: false
+      responses:
+        "202":
+          description: Backfill started (or re-attached to a running one).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReembedStarted"
+        "400":
+          description: Body is not JSON or an argument has the wrong type.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: request body must be a JSON object
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/reembed/status:
+    get:
+      tags: [Enrichment]
+      summary: Poll one re-embed job
+      description: |
+        Returns `jobId`, `scopeId`, `status` (`running` | `completed` |
+        `failed`), the latest `progress` snapshot (`total`, `processed`,
+        `embedded`, `skipped`, `failed`, the `embedderId`/`dim` written, elapsed
+        time) — `null` before the first batch lands — the `error` message of a
+        failed run, and the job record. Without `jobId` the most recent job is
+        used, filtered by `scope` when given. Polling is a `read` role
+        (`cortex_ro_`).
+      operationId: getReembedStatus
+      parameters:
+        - name: jobId
+          in: query
+          required: false
+          description: Job id returned by `POST /v1/reembed` (`reembed_…`). `job_id` is accepted as an alias.
+          schema:
+            type: string
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias; selects the latest job for that scope when `jobId` is omitted. `scope_id` is accepted as an alias.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Current job state and progress.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReembedStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown job id, or no re-embed job has run for the scope.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: no reembed job has run yet
+                code: not_found
         "500":
           $ref: "#/components/responses/Error"
 components:
@@ -4794,7 +5048,7 @@ components:
       additionalProperties: false
     Health:
       type: object
-      required: [status, version, engine, driver, scopes, evidenceCount, beliefCount, principalId, scope, apiKeyRequired, curatorTokenRequired, models, uptimeMs]
+      required: [status, version, engine, driver, scopes, evidenceCount, beliefCount, principalId, scope, apiKeyRequired, curatorTokenRequired, models, capabilities, uptimeMs]
       properties:
         status:
           type: string
@@ -4833,6 +5087,8 @@ components:
             decisionModel:
               type: [string, "null"]
           additionalProperties: false
+        capabilities:
+          $ref: "#/components/schemas/StackCapabilities"
         uptimeMs:
           type: integer
           minimum: 0
@@ -5786,3 +6042,367 @@ components:
           items:
             $ref: "#/components/schemas/IngestJob"
       additionalProperties: false
+    StackCapabilities:
+      type: object
+      description: |
+        The 3-light capability view reported by `GET /health` (and by the `/ui`
+        header): the derived tier, its label, and one object per light. A light
+        is `active: true` only when its role is actually configured — the
+        built-in deterministic hash embedder is deliberately not a green
+        embeddings light. Model values are model-space ids (`cpu`,
+        `rerank:cpu-local`, a wire model name), never endpoints or keys.
+      required: [tier, tierLabel, reranker, embeddings, llmIngestion]
+      properties:
+        tier:
+          type: string
+          enum: [basic, improved, embeddings, full]
+          description: Coarse product tier derived from which lights are green.
+        tierLabel:
+          type: string
+          description: Human label for `tier`, e.g. `Basic (CPU)` or `Full Stack`.
+          examples: ["Basic (CPU)"]
+        reranker:
+          type: object
+          required: [active, mode, model]
+          properties:
+            active:
+              type: boolean
+              description: True when a reranker is configured (`mode` is not `off`).
+            mode:
+              type: string
+              enum: [cpu, gpu, off]
+              description: Built-in CPU cross-feature reranker, remote GPU `/rerank`, or disabled.
+            model:
+              type: [string, "null"]
+              description: "`cpu` for the built-in reranker, the wire model for a GPU endpoint, `null` when off."
+          additionalProperties: false
+        embeddings:
+          type: object
+          required: [active, mode, model, concurrency]
+          properties:
+            active:
+              type: boolean
+              description: True for a remote or ONNX embedder; false for the deterministic hash embedder.
+            mode:
+              type: string
+              enum: [remote, onnx, hash]
+              description: Remote OpenAI-compatible endpoint, local ONNX preset, or the always-on hash embedder.
+            model:
+              type: [string, "null"]
+              description: Wire model name or ONNX preset id; `null` when only the hash embedder is active.
+            concurrency:
+              type: integer
+              minimum: 1
+              maximum: 64
+              description: Effective `CORTEX_EMBED_CONCURRENCY`, used by `POST /v1/reembed`.
+          additionalProperties: false
+        llmIngestion:
+          type: object
+          required: [active, model, concurrency, autoEnrich]
+          properties:
+            active:
+              type: boolean
+              description: True when an ingest model is configured for `POST /v1/enrich` and `cortex worker`.
+            model:
+              type: [string, "null"]
+              description: The ingest chat model, or `null` when the LLM graph light is off.
+            concurrency:
+              type: integer
+              minimum: 1
+              maximum: 64
+              description: Effective `CORTEX_INGEST_CONCURRENCY`.
+            autoEnrich:
+              type: boolean
+              description: True when `CORTEX_AUTO_ENRICH` fires background enrichment after an ingest commits.
+          additionalProperties: false
+      additionalProperties: false
+    EnrichRequest:
+      type: object
+      description: |
+        Body for `POST /v1/enrich`. Every field is optional; the snake_case wire
+        aliases (`scope_id`, `chunks_per_call`, `max_chunks`, `extract_beliefs`)
+        are accepted too. `concurrency` defaults to the configured
+        `CORTEX_INGEST_CONCURRENCY` and is clamped 1–64.
+      properties:
+        scope:
+          type: string
+          description: Scope id or alias; defaults to the daemon's default scope.
+        mode:
+          type: string
+          enum: [full, communities]
+          default: full
+          description: "`full` runs chunk extraction, alias consolidation and community summaries; `communities` re-summarises communities only."
+        concurrency:
+          type: integer
+          minimum: 1
+          maximum: 64
+          description: Parallel in-flight extraction calls.
+        chunksPerCall:
+          type: integer
+          minimum: 1
+          maximum: 4
+          default: 2
+          description: Adjacent chunks from the same document packed into one prompt.
+        maxChunks:
+          type: integer
+          minimum: 0
+          description: Optional cap on chunks processed in this run.
+        extractBeliefs:
+          type: boolean
+          default: true
+          description: Assert quote-verified beliefs from high-confidence factual claims.
+    EnrichStarted:
+      type: object
+      description: Accepted `POST /v1/enrich` body. Enrichment continues in the background; poll `GET /v1/enrich/status`.
+      required: [success, jobId, scopeId, status]
+      properties:
+        success:
+          type: boolean
+          const: true
+        jobId:
+          type: string
+          description: Job id (`enrich_…`) for `GET /v1/enrich/status?jobId=`.
+          examples: ["enrich_lx2k9c_3"]
+        scopeId:
+          type: string
+        status:
+          type: string
+          const: running
+        concurrency:
+          type: integer
+          minimum: 1
+          maximum: 64
+        mode:
+          type: string
+          enum: [full, communities]
+          description: Present on a fresh start; omitted when re-attaching.
+        startedAt:
+          type: integer
+          description: Epoch milliseconds; present on a fresh start only.
+        alreadyRunning:
+          type: boolean
+          description: Present only when the scope already had a running job and this call re-attached to it.
+    EnrichStatus:
+      type: object
+      description: Response of `GET /v1/enrich/status`, including live scope counters so a caller can watch the graph fill up.
+      required: [success, jobId, scopeId, status, progress, error, counts, job]
+      properties:
+        success:
+          type: boolean
+          const: true
+        jobId:
+          type: string
+        scopeId:
+          type: string
+        status:
+          type: string
+          enum: [running, completed, failed]
+        progress:
+          type: [object, "null"]
+          description: Latest progress snapshot, or `null` before the first batch lands.
+          properties:
+            phase:
+              type: string
+              enum: [extracting, consolidating, communities, completed, cancelled]
+            concurrency:
+              type: integer
+            totalChunks:
+              type: integer
+            processedChunks:
+              type: integer
+            skippedChunks:
+              type: integer
+            failedChunks:
+              type: integer
+            entitiesUpserted:
+              type: integer
+            relationsUpserted:
+              type: integer
+            beliefsAsserted:
+              type: integer
+            aliasesMerged:
+              type: integer
+            communitiesSummarized:
+              type: integer
+            inputTokens:
+              type: integer
+            outputTokens:
+              type: integer
+            elapsedMs:
+              type: integer
+          additionalProperties: false
+        error:
+          type: [string, "null"]
+          description: Failure message when `status` is `failed`; `null` otherwise.
+        counts:
+          type: object
+          description: Current stored counts for the scope (not the job's own totals).
+          required: [entities, relations, communitySummaries]
+          properties:
+            entities:
+              type: integer
+              description: Entities with a non-empty `kind` in this scope.
+            relations:
+              type: integer
+              description: Relations other than `co_occurs`.
+            communitySummaries:
+              type: integer
+              description: Stored community digests for this scope.
+          additionalProperties: false
+        job:
+          type: object
+          required: [jobId, scopeId, status, mode, concurrency, startedAt]
+          properties:
+            jobId:
+              type: string
+            scopeId:
+              type: string
+            status:
+              type: string
+              enum: [running, completed, failed]
+            mode:
+              type: string
+              enum: [full, communities]
+            concurrency:
+              type: integer
+            progress:
+              type: object
+              additionalProperties: true
+              description: Same snapshot as the top-level `progress`, present once the first batch lands.
+            error:
+              type: string
+            startedAt:
+              type: integer
+            finishedAt:
+              type: integer
+          additionalProperties: false
+    ReembedRequest:
+      type: object
+      description: |
+        Body for `POST /v1/reembed`. Every field is optional; `scope_id`,
+        `batch_size` are accepted as aliases. `concurrency` defaults to the
+        configured `CORTEX_EMBED_CONCURRENCY` and is clamped 1–64; `batchSize`
+        is clamped 1–128 and defaults to 32.
+      properties:
+        scope:
+          type: string
+          description: Scope id or alias; defaults to the daemon's default scope.
+        concurrency:
+          type: integer
+          minimum: 1
+          maximum: 64
+          description: Concurrent in-flight embedding calls.
+        batchSize:
+          type: integer
+          minimum: 1
+          maximum: 128
+          default: 32
+          description: Rows per embedding request.
+        force:
+          type: boolean
+          default: false
+          description: Re-embed rows that already carry a vector for the current `embedder_id`.
+    ReembedStarted:
+      type: object
+      description: Accepted `POST /v1/reembed` body. The backfill continues in the background; poll `GET /v1/reembed/status`.
+      required: [success, jobId, scopeId, status]
+      properties:
+        success:
+          type: boolean
+          const: true
+        jobId:
+          type: string
+          description: Job id (`reembed_…`) for `GET /v1/reembed/status?jobId=`.
+          examples: ["reembed_lx2k9c_4"]
+        scopeId:
+          type: string
+        status:
+          type: string
+          const: running
+        concurrency:
+          type: integer
+          minimum: 1
+          maximum: 64
+        batchSize:
+          type: integer
+          minimum: 1
+          maximum: 128
+          description: Present on a fresh start; omitted when re-attaching.
+        force:
+          type: boolean
+          description: Present on a fresh start; omitted when re-attaching.
+        startedAt:
+          type: integer
+          description: Epoch milliseconds; present on a fresh start only.
+        alreadyRunning:
+          type: boolean
+          description: Present only when the scope already had a running job and this call re-attached to it.
+    ReembedStatus:
+      type: object
+      description: Response of `GET /v1/reembed/status` with the latest backfill progress.
+      required: [success, jobId, scopeId, status, progress, error, job]
+      properties:
+        success:
+          type: boolean
+          const: true
+        jobId:
+          type: string
+        scopeId:
+          type: string
+        status:
+          type: string
+          enum: [running, completed, failed]
+        progress:
+          type: [object, "null"]
+          description: Latest progress snapshot, or `null` before the first batch lands.
+          properties:
+            scopeId:
+              type: string
+            total:
+              type: integer
+            processed:
+              type: integer
+            embedded:
+              type: integer
+            skipped:
+              type: integer
+            failed:
+              type: integer
+            embedderId:
+              type: string
+            dim:
+              type: integer
+            elapsedMs:
+              type: integer
+          additionalProperties: false
+        error:
+          type: [string, "null"]
+          description: Failure message when `status` is `failed`; `null` otherwise.
+        job:
+          type: object
+          required: [jobId, scopeId, status, concurrency, batchSize, force, startedAt]
+          properties:
+            jobId:
+              type: string
+            scopeId:
+              type: string
+            status:
+              type: string
+              enum: [running, completed, failed]
+            concurrency:
+              type: integer
+            batchSize:
+              type: integer
+            force:
+              type: boolean
+            progress:
+              type: object
+              additionalProperties: true
+              description: Same snapshot as the top-level `progress`, present once the first batch lands.
+            error:
+              type: string
+            startedAt:
+              type: integer
+            finishedAt:
+              type: integer
+          additionalProperties: false

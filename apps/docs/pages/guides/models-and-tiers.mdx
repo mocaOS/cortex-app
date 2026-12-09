@@ -1,35 +1,342 @@
 ---
 title: Models and tiers
-description: Tier 0 zero-key local through Tier 4 multimodal — what each tier buys, the environment that enables it and the exact wire contracts.
+description: The 4-tier modular ladder (A to D), the three-light stack indicator, five-variable provider configuration, the measured 4-tier benchmark with its tradeoffs, and the model-role contracts behind each tier.
 ---
 
-Cortex has one engine and a ladder of optional models. Each tier is a claim you can
-falsify; none is required for the system to work. Unset means absent, never a
-vendor default, so a Tier 0 install opens no socket and reads no config file.
+Cortex is one engine with four configurations of trust, not four products. The
+same SQLite schema, the same five retrieval arms (FTS evidence, FTS belief, dense
+shortlist, personalized PageRank, RRF fusion), the same `WriteGateway` and the
+same `/v1/*` routes run at every tier; only the configured model roles differ.
+Each step up is an environment edit — never a migration, a re-upload or a
+re-index — and each step down leaves derived artifacts and provenance intact.
 
-| Tier | Stack | What it buys | What is missing | Cost |
-| --- | --- | --- | --- | --- |
-| **0** | FTS5 BM25 + deterministic n-gram vectors + PPR | full recall, five arms, abstention, correction, tombstones, audit | semantics beyond character overlap | 0 keys, 0 network, 0 model files |
-| **1** | + local CPU ONNX embedder | paraphrase recall in DE and EN | images remain text-only | ~31.6 MB or ~98 MB on disk; RSS under 190 MB |
-| **2** | + agent-as-compiler or `cortex worker` | summaries, communities, entity merge, graph extraction, poison audit | no calibrated flagging, no vision | tokens on the caller's endpoint, capped per scope |
-| **3** | + typed decision model | write-time injection quarantine and contradiction detection | no vision | input tokens only, zero output tokens |
-| **4** | + VL embeddings and VL rerank | screenshots, diagrams and PDF renders as first-class evidence | nothing structural; cost and egress are the limits | GPU/CPU seconds per page image |
+Unset means absent, never a vendor default. The shipped daemon boots at Tier A
+with zero keys and zero sockets, and nothing else is assumed on its behalf.
 
-## Tier 0 — zero models, zero network
+## The ladder at a glance
 
-This is the shipped default, not degraded mode. It runs the five retrieval arms
-(FTS evidence, FTS belief, dense n-gram shortlist, personalized PageRank, RRF
-fusion), enforces both clocks and scope, and meets the full accountability
-contract: every write is canonicalised, hashed, Ed25519-signed and audited in one
-transaction. `cortex init` needs no key and no model.
+| Tier | Adds | Lights | Marginal cost |
+| --- | --- | --- | --- |
+| **A** Basic | FTS5 + zero-LLM Auto-KG + HippoRAG-2 PPR + built-in CPU reranker | `[🟢 Rerank (CPU)] [⚪ Embeddings] [⚪ LLM Graph]` | 0 keys, 0 sockets |
+| **B** Improved | dedicated GPU reranker over `/v1/rerank` | `[🟢 Rerank (GPU)] [⚪ Embeddings] [⚪ LLM Graph]` | 15–250 ms per opted-in recall |
+| **C** Embeddings | dense or multimodal neural vectors | `[🟢 Rerank (GPU)] [🟢 Embeddings] [⚪ LLM Graph]` | embed tokens + one backfill |
+| **D** Full stack | parallel 3-phase LLM graph, belief and community enrichment | `[🟢 Rerank (GPU)] [🟢 Embeddings] [🟢 LLM Graph (32x)]` | ingest tokens, bounded by concurrency |
+
+## The three lights are the tier
+
+The `/ui` header and `GET /health` read the same `capabilities` object, so the
+lights can never disagree with the engine:
+
+| Light | Read from | Values |
+| --- | --- | --- |
+| `Rerank (CPU/GPU)` | `capabilities.reranker.active` and `.mode` | `cpu`, `gpu` or `off` |
+| `Embeddings` | `capabilities.embeddings.active` and `.mode` | `hash` (built-in), `onnx` (local CPU) or `remote` |
+| `LLM Graph (Nx)` | `capabilities.llmIngestion.active` and `.concurrency` | the configured count, e.g. `32x` |
+
+`capabilities.tier` names the same conclusion as data (`basic`, `improved`,
+`embeddings`, `full`) and `capabilities.tierLabel` renders it. A light is never
+inferred from a route existing or a model name being set: it reports the role the
+process actually built, so an absent role is `⚪`, not a false green. The `(Nx)`
+is the concurrency actually configured — `CORTEX_INGEST_CONCURRENCY=32` prints
+`32x`, `2` prints `2x` — because the light must not claim throughput the box does
+not have.
+
+## Tier A — Basic: CPU rerank, zero keys
+
+The shipped default and the tier that has to work with the network unplugged.
+`cortex serve` builds the built-in CPU cross-feature / ONNX reranker
+(`rerank:cpu-local`) with zero downloads and zero sockets; the one-shot CLI
+commands keep the strict variant, so they stay without a reranker unless one is
+configured. `cortex init` needs no key and no model.
+
+Rerank at this tier is a reordering stage only: it may reorder the fused head
+(≤ 30 candidates) and must not add, drop or rescue a candidate below the
+abstention gate. Extraction is structural, so `co_occurs` is relatedness, never
+synonymy — a cold scope is strong keyword search over a real entity graph, which
+is Tier A working as designed. Every write is still canonicalised, hashed,
+Ed25519-signed and audited in one transaction, and the full accountability
+contract holds: five arms, both clocks, scope enforcement, abstention,
+correction, tombstones and audit.
 
 Honest limit: no semantics past character overlap, so a pure paraphrase loses.
-The CLI warns once (`using_default_embedder`) and `health` reports the builtin
-embedder id.
+`health` reports `capabilities.embeddings.mode: "hash"` and the built-in embedder
+id rather than pretending otherwise.
 
-## Tier 1 — solo local CPU embedder
+## Tier B — Improved: dedicated GPU reranker
 
-Local ONNX inference, no network, one of two pinned presets:
+`CORTEX_RERANK_MODEL=<model>` moves rerank to `POST {base}/rerank`, inheriting
+the shared provider. It is the cheapest quality step because it costs **zero
+ingest latency and zero ingest cost**: nothing is embedded, extracted or
+rewritten, so an existing Tier A database upgrades instantly and in place, and
+reverting is deleting one variable. The light flips to `Rerank (GPU)`.
+
+- `CORTEX_RERANK_MODEL=cpu` pins the built-in CPU reranker even when a shared
+  provider is configured.
+- `CORTEX_RERANK=off` is the surprising state: the light goes `⚪` and recall
+  returns the fused order unchanged.
+- Rerank stays opt-in per call (`recall({ rerank: true })`), so configuring a
+  reranker never slows default recall.
+
+## Tier C — Embeddings: dense or multimodal vectors
+
+`CORTEX_EMBEDDING_MODEL=<model>` (remote) or `CORTEX_EMBEDDING_ONNX_PRESET=<preset>`
+(local CPU) swaps the n-gram hash arm for a real dense arm and unlocks what
+lexical retrieval cannot reach: conceptual paraphrase, cross-lingual retrieval,
+and multimodal recall through a vision-language embedder.
+
+`POST /v1/reembed` is the parallel in-place backfill. It walks stored evidence in
+bounded batches and writes vectors **beside** the existing rows, stamped with the
+new `embedder_id` and `dim` — clients re-send nothing. Progress is live
+`{done, total, skipped, errors, state}`; the job is idempotent and resumable (a
+second click re-attaches; rows already carrying a vector for that space count
+`skipped`, never re-billed). Because every vector carries its `embedder_id` and
+`dim`, a query vector is never compared across spaces (`embedder_mismatch`), so
+recall does not degrade mid-backfill: rows the job has not reached yet simply
+contribute no dense candidate. `CORTEX_EMBED_CONCURRENCY` (default `4`, clamped
+1–64) bounds the workers and is reported as
+`capabilities.embeddings.concurrency`. A second `POST` while a job is running
+returns the same job with `alreadyRunning: true`, so the click is safe to repeat.
+
+## Tier D — Full stack: parallel 3-phase LLM graph
+
+`CORTEX_INGEST_MODEL=<model>` plus `CORTEX_INGEST_CONCURRENCY` turns on graph
+enrichment. It runs as background work started by `POST /v1/enrich` or
+`CORTEX_AUTO_ENRICH=on`, and it is non-blocking by contract: a write must not
+wait on an ingest model, because the Tier A graph is already readable in
+milliseconds. `CORTEX_INGEST_CONCURRENCY` defaults to `2` for laptops and
+rate-limited hosted APIs and goes to `16`–`64` for a local GPU server; values are
+clamped 1–64 and the engine must never exceed the number.
+
+The pipeline runs after the write commits, in three phases, safe to kill and
+resume at any point:
+
+1. **Parallel chunk extraction.** `concurrency` workers pull batches of 1–3
+   chunks from the same document per prompt (same-document batching keeps
+   pronoun and alias context). Each batch returns strict JSON: typed entities
+   (`Person`, `Organization`, `Work`, `Product`, `Concept`, `Event`,
+   `Technology`, `Location`) with grounded descriptions and verbatim aliases;
+   directed typed relations (`FOUNDED`, `CREATED_BY`, `COLLECTED`, `HOSTS`,
+   `COLLABORATES_WITH`, `USES`, `PART_OF`, `DISCUSSES`) anchored to those
+   entities; and quote-verified atomic beliefs written through `assertBelief`.
+   A non-verbatim quote rejects only its operation (`quote_not_verbatim`), never
+   the batch. Work is tracked in `enrichment_state` by
+   `(evidence_id, content_hash, model_id)`, so a re-run after a crash, an edit or
+   a model change processes only new or changed chunks and counts the rest
+   `skipped`.
+2. **Alias resolution and noise pruning.** Alias-equivalent entities (`"MOCA"`
+   and `"Museum of Crypto Art"`) merge when an exact normalised key matches —
+   never by string similarity alone — and the merge rewires edges and unions
+   claim sets, so no provenance or edge is lost. Separators, bare captions,
+   metadata lines and single-token non-entities are pruned deterministically
+   before promotion.
+3. **Parallel community summarisation.** Deterministic label propagation (fixed
+   seed, tie-break by node id) partitions entities into communities, and the
+   clusters are summarized in parallel across the same pool. Each digest stores
+   a title and thematic summary, a governed `kind: "community"` belief citing at
+   least one evidence per member claim, and MemoRepair lineage (predecessor
+   digest id plus the edge delta that triggered the rebuild), so a later cascade
+   withdraws or rebuilds exactly that digest from surviving support.
+
+**Claim-set provenance conservation.** Entities and relations store their support
+as a claim set, not one parent. `forget()` — or a document update superseding a
+chunk — removes that evidence id from every affected
+`source_evidence_ids_json` and deletes an LLM-derived node or edge **only when
+zero supporting active evidence ids remain**. If three documents mention the same
+organization, forgetting one leaves the entity, its description and the other two
+citations intact; only its exclusive claims disappear. A model's maximum
+authority remains demotion.
+
+Downgrade is unsetting variables: vectors stay under their `embedder_id`, LLM
+nodes and edges stay with their claim sets, and the affected arm reports
+`skipped` instead of failing the recall, which makes a later re-upgrade instant.
+
+## Configuration: two shared variables, one name per role
+
+Set the provider once and name the roles you want. No URL is repeated and no key
+is copied per role:
+
+```bash
+# one provider, one key, three roles — and the shared pair is inherited
+CORTEX_LLM_BASE_URL=https://your-endpoint.example/v1 \
+CORTEX_LLM_API_KEY=sk-your-key \
+CORTEX_RERANK_MODEL=Qwen/Qwen3-VL-Reranker-2B \
+CORTEX_EMBEDDING_MODEL=Qwen/Qwen3-VL-Embedding-2B \
+CORTEX_INGEST_MODEL=jcartu/WARMIND-1017-DUO-FLARE-gb202 \
+cortex serve
+```
+
+Optional throughput and background knobs, same five variables, nothing else
+required:
+
+```bash
+# the same stack against a local GPU server
+CORTEX_LLM_BASE_URL=http://localhost:4000/v1 \
+CORTEX_LLM_API_KEY=sk-your-key \
+CORTEX_RERANK_MODEL=Qwen/Qwen3-VL-Reranker-2B \
+CORTEX_EMBEDDING_MODEL=Qwen/Qwen3-VL-Embedding-2B \
+CORTEX_INGEST_MODEL=jcartu/WARMIND-1017-DUO-FLARE-gb202 \
+CORTEX_INGEST_CONCURRENCY=32 \
+CORTEX_EMBED_CONCURRENCY=8 \
+CORTEX_AUTO_ENRICH=on \
+cortex serve
+```
+
+Resolution is strict and total: a role-specific `CORTEX_<ROLE>_BASE_URL` /
+`CORTEX_<ROLE>_API_KEY` wins when set (`EMBEDDING`, `RERANK`, `INGEST`,
+`DECISION`), the shared pair applies next, and otherwise the role is **OFF**.
+Absent means absent — an unset endpoint never falls back to a vendor URL and an
+unset key is never sent as an empty bearer — and a model set with no resolvable
+endpoint is a startup error naming the role. Keys are read from the environment
+only; `/health` reports model-space ids and origins, never a key.
+
+Dimension arithmetic is optional on purpose. `CORTEX_EMBEDDING_DIM` unset means
+the width of the first successful `/embeddings` response is learned and stamped
+into `embedder_id`/`dim`, so a fixed 2048-d embedder works as-is. Setting it is a
+contract, not a resize: a narrower response is `embedding_dim_mismatch` and a
+wider one is cut to the declared width, while the engine never pads or projects
+an unannounced dimension. Inputs are bounded at 20,000 characters before the
+request, split on sentence boundaries; a guard trip is recorded
+(`input_truncated` / `input_chunked`).
+
+Every structured-JSON call (ingest, decision, alias merge, community summary)
+disables hybrid-reasoning chain-of-thought with whichever knob the endpoint
+speaks — `{"reasoning_effort": "none"}` or
+`{"chat_template_kwargs": {"enable_thinking": false}}` — discovered once per
+endpoint and cached. A 4xx naming an unknown parameter is retried once and then
+remembered; a 4xx is never retried twice and a 2xx never at all. The mode is
+stamped in builder provenance (`builder.thinking: "off" | "unsupported"`),
+because a thinking-induced JSON failure is a different bug from a bad prompt.
+
+The v1-style per-role triplets and the boolean `CORTEX_RERANK` survive as
+documented aliases for one minor version (`CORTEX_BUILDER_*` maps onto
+`CORTEX_INGEST_*`, `CORTEX_DECISION_BASE_URL`/`_API_KEY` onto the shared pair);
+the modern names win when both are set.
+
+## Measured: the 4-tier ladder
+
+All four tiers run the identical frozen slices on the same engine and the same
+hardware record — scale `standard`, 200 queries across 1,223 documents in five
+frozen suites. A delta is a model-role delta, never a data delta. The measured
+run used these public open-weight models:
+
+| Role | Tiers | Model | Shape |
+| --- | --- | --- | --- |
+| Reranker | B, C, D | [`Qwen/Qwen3-VL-Reranker-2B`](https://huggingface.co/Qwen/Qwen3-VL-Reranker-2B) | (query, candidate) to scalar |
+| Embeddings | C, D | [`Qwen/Qwen3-VL-Embedding-2B`](https://huggingface.co/Qwen/Qwen3-VL-Embedding-2B) | 2048-d dense, multimodal capable |
+| LLM graph enrichment and query decomposer | D | [`jcartu/WARMIND-1017-DUO-FLARE-gb202`](https://huggingface.co/jcartu/WARMIND-1017-DUO-FLARE-gb202) | strict-JSON extraction at 32x concurrency |
+| Built-in embedder | A, B | 256-d n-gram hash | local, zero sockets |
+
+Only model names are recorded, never a URL, host, IP or key.
+
+### Headline matrix
+
+Composite = 100 × mean(per-suite primary score); Δ is percentage points versus
+Tier A.
+
+| Tier | Lights | Composite | Δ vs A | Ingest | Enrich | Query p50 / p95 | Forbidden hits |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **A** Basic (CPU Rerank, Zero Keys) | 🟢 Rerank (CPU) ⚪ Embeddings ⚪ LLM Graph | **60.45** | 0.00 pts | 2131 ms | 0 ms | 36.7 / 199.0 ms | 0 |
+| **B** Improved (+ Dedicated GPU Reranker) | 🟢 Rerank (GPU) ⚪ Embeddings ⚪ LLM Graph | **62.24** | +1.79 pts | 2561 ms | 0 ms | 729.1 / 2081.7 ms | 0 |
+| **C** Embeddings (+ Dense Neural Vectors + GPU Reranker) | 🟢 Rerank (GPU) 🟢 Embeddings ⚪ LLM Graph | **75.04** | +14.59 pts | 30636 ms | 0 ms | 677.4 / 2141.2 ms | 0 |
+| **D** Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment) | 🟢 Rerank (GPU) 🟢 Embeddings 🟢 LLM Graph (32x) | **76.16** | +15.71 pts | 1568 ms | 684230 ms | 1349.8 / 3138.8 ms | 0 |
+
+`Ingest` is build wall-clock and depends on the per-run vector cache, so it
+compares within a tier, not across tiers as a quality score; model cost sits in
+`Enrich` for Tier D. Query latency includes the rerank call wherever the
+benchmark opts in — a configured reranker never slows default recall, because
+rerank stays opt-in per call.
+
+### Per-suite primary score
+
+| Tier | `musique_2wiki` | `beir_scifact` | `longmemeval` | `crosslingual_semantic` | `graphrag_governance` |
+| --- | --- | --- | --- | --- | --- |
+| **A** | 0.729 | 0.559 | 0.421 | 0.389 | 0.924 |
+| **B** | 0.760 | 0.579 | 0.421 | 0.437 | 0.915 |
+| **C** | 0.780 | 0.629 | 0.551 | 0.865 | 0.926 |
+| **D** | 0.816 | 0.670 | 0.507 | 0.914 | 0.901 |
+
+The primary metric per suite: `musique_2wiki` is
+`0.5 * SupportRecall@5 + 0.5 * nDCG@10` (40 queries / 600 documents),
+`beir_scifact`, `longmemeval` and `crosslingual_semantic` are `nDCG@10`
+(60 / 40 / 30 queries over 477 / 65 / 45 documents), and
+`graphrag_governance` is `mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate)`
+over 30 queries and 36 documents.
+
+### What actually moved
+
+- `musique_2wiki`: All-Support@5 `42.5% → 60.0%` from A to D. Multi-hop answers
+  that need every supporting document, not just the top one.
+- `beir_scifact`: Recall@10 `72.8% → 80.2%`. The hard-negative slice adds the
+  abstracts real BM25 ranks highest, so the gain is the reranker and dense arm
+  defeating exact candidates lexical search would return.
+- `crosslingual_semantic`: `0.389 → 0.914`, with `100% Recall@5` and
+  `88.4% MRR@10` at Tier D. The gold document is reachable only through
+  cross-lingual or conceptual matching, so this is the clearest single-variable
+  answer to "what does Tier C buy?"
+- `graphrag_governance`: Alias-Resolution@5 `80% → 85%` and
+  Community-Summary-Quality `0% → 61.9%` at Tier D — the only tier with typed
+  entities, merged aliases and community digests to measure.
+
+### The honest losses
+
+- **LongMemEval is not monotonic.** It peaks at Tier C (`0.551`) and falls to
+  `0.507` at Tier D, below the Tier C result and above Tier A's `0.421`. Extra
+  graph nodes add plausible distractors on long multi-session memory questions;
+  the typed graph earns its keep elsewhere, not here.
+- **Governance contested recall trades down for richer summaries.** Tier D
+  surfaces contested claims on `70.8%` of probes versus `94.4%` at Tier A, and
+  its governance gate is `85.4%` versus `97.2%`, pulling the suite primary from
+  `0.924` to `0.901`. Tier B also sits slightly below A (`0.915`). The retraction
+  invariant still holds: **zero forbidden hits at all four tiers**, so the trade
+  is about surfacing contested claims, never about resurrecting deleted ones.
+- **Community summary quality is 0 at A, B and C because those tiers run no LLM
+  enrichment.** It is measured, not assumed.
+
+### Enriched graph richness
+
+| Tier | Entities | Typed entities | Relations | Typed relations | Beliefs | Community summaries |
+| --- | --- | --- | --- | --- | --- | --- |
+| **A** | 2,488 | 0 | 4,536 | 0 | 0 | 0 |
+| **B** | 2,488 | 0 | 4,536 | 0 | 0 | 0 |
+| **C** | 2,488 | 0 | 4,536 | 0 | 0 | 0 |
+| **D** | 7,978 | 6,214 | 9,166 | 4,732 | 5,744 | 112 |
+
+Typing is what Tier D buys: `0 → 6,214` typed entities, `0 → 4,732` typed
+relations, `0 → 5,744` quote-verified beliefs and `0 → 112` community summaries,
+at the cost of `1,322` LLM calls and `822,447` input / `914,054` output tokens in
+this run. Tiers A through C pay nothing in tokens: their `196`, `196` and `200`
+rerank calls are the whole model bill.
+
+### Choosing your tier
+
+| Choose | When | What it costs |
+| --- | --- | --- |
+| **A** Basic | air-gapped or regulated machines, laptops under 50 ms recall, no keys to manage | keyword semantics only |
+| **B** Improved | you want an instant ranking lift on the database you already have | one variable; revert by deleting it |
+| **C** Embeddings | cross-lingual corpora, paraphrase-heavy questions, long-horizon semantic recall | one backfill of embed tokens |
+| **D** Full stack | multi-hop reasoning, typed knowledge-graph exploration, community digests over large corpora | background enrichment time and ingest tokens, bounded by concurrency |
+
+### Reproduce it
+
+```bash
+# live roles from the environment, ~5 min at standard scale
+bun run evals/tier-ladder/src/run.ts --scale standard
+
+# hermetic, deterministic transports, zero sockets
+bun run evals/tier-ladder/src/run.ts --mock
+```
+
+The harness writes `results/tier-comparison.json` and `.md` and scans both for
+URLs, IPv4 literals and key-shaped strings before declaring the run clean. Every
+suite prints its split hash as the reproducibility receipt, and every loss is
+printed rather than summarized away.
+
+## Model-role contracts
+
+### Local CPU ONNX embedder
+
+A Tier C embedding role that opens no socket: local ONNX inference from one of
+two pinned presets, chosen with `CORTEX_EMBEDDING_ONNX_PRESET`.
 
 | Preset | Model | Licence | Dim | Size |
 | --- | --- | --- | ---: | --- |
@@ -44,15 +351,16 @@ The stored `embedder_id` includes the quantisation, because a differently
 quantised copy of the same weights is a different vector space. A query vector
 from another `embedder_id` is refused `embedder_mismatch`, never compared.
 
-## Tier 2 — agent-as-compiler
+### Ingest, the worker and agent-as-compiler
 
 Two vehicles, one contract: a harness agent already in the session claims a
 `work_order` through `cortex_work`, or `cortex worker` drains the queue headlessly
 against any OpenAI-compatible endpoint.
 
 ```bash
-CORTEX_BUILDER_BASE_URL=http://localhost:11434/v1 \
-CORTEX_BUILDER_MODEL=qwen3-coder \
+CORTEX_LLM_BASE_URL=https://your-endpoint.example/v1 \
+CORTEX_LLM_API_KEY=sk-your-key \
+CORTEX_INGEST_MODEL=jcartu/WARMIND-1017-DUO-FLARE-gb202 \
 cortex worker --concurrency 2 --max-orders 20
 ```
 
@@ -60,18 +368,20 @@ Budgets are the contract. An exhausted per-order budget fails that order with
 `budget_exceeded` and writes no partial belief; an exhausted run stops before
 dispatching the next order with `stopReason: "budget_exhausted"`. Every returned
 quote is verified verbatim against the decrypted evidence; a hallucinated quote
-rejects only that operation. `builder_model` and `builder_endpoint` are stamped
-from configuration, never parsed out of model output.
+rejects only that operation (`quote_not_verbatim`). `builder_model` and
+`builder_endpoint` are stamped from configuration — the endpoint origin, not a
+URL with query parameters — never parsed out of model output.
 
-## Tier 3 — typed decision guardrail
+### Typed decision guardrail
 
 The decision model returns a probability or a label, never generated text, so
-`usage.completion_tokens` is zero and cost is input-only.
+`usage.completion_tokens` is zero and cost is input-only. The daemon appends
+`/decisions` to the configured role endpoint, and a response that reports
+completion tokens is treated as a builder wearing a decision costume and cannot
+demote a record.
 
 ```bash
-CORTEX_DECISION_BASE_URL=http://localhost:4000/v1 \
-CORTEX_DECISION_MODEL=guardrail-8b \
-cortex serve
+CORTEX_DECISION_MODEL=guardrail-8b cortex serve
 ```
 
 Two fail-open screening sites:
@@ -85,43 +395,38 @@ Two fail-open screening sites:
 
 A decision outage never blocks a write and never raises standing.
 
-## Tier 4 — full multimodal stack
+### Multimodal media and crypto-shredding
 
-| Role | Model | Licence | Shape |
-| --- | --- | --- | --- |
-| VL embedding | `Qwen3-VL-Embedding-2B` | Apache-2.0 | 2048-d |
-| VL rerank | `Qwen3-VL-Reranker-2B` | Apache-2.0 | (query, candidate) to scalar |
-| text embed | granite-r2 384-d from Tier 1 | Apache-2.0 | text siblings stay cheap |
-
-Enable remote multimodal embeddings and opt-in rerank:
+With a vision-language embedder (`CORTEX_EMBEDDING_MULTIMODAL=on`), screenshots,
+diagrams and PDF renders become first-class evidence: the active embedder sends
+media payloads as content parts and lands them in the same 2048-d space as their
+text siblings, while text-only records keep working against the same endpoint.
+An endpoint that cannot see media rejects only the multimodal attempt: that
+record falls back to text plus caption instead of failing the write.
 
 ```bash
-CORTEX_EMBEDDING_BASE_URL=http://localhost:4000/v1 \
-CORTEX_EMBEDDING_MODEL=Qwen3-VL-Embedding-2B \
-CORTEX_EMBEDDING_DIM=2048 \
+CORTEX_EMBEDDING_MODEL=Qwen/Qwen3-VL-Embedding-2B \
 CORTEX_EMBEDDING_MULTIMODAL=on \
-CORTEX_RERANK=on \
-CORTEX_RERANK_BASE_URL=http://localhost:4000/v1 \
-CORTEX_RERANK_MODEL=Qwen3-VL-Reranker-2B \
+CORTEX_RERANK_MODEL=Qwen/Qwen3-VL-Reranker-2B \
 cortex serve
 ```
 
-Rerank is opt-in per call (`recall({ rerank: true })`) and bounded by a shortlist
-cap, so the 50 ms local recall envelope is preserved unless a caller asks for the
-expensive arm. Media is encrypted with the evidence; a `forget` crypto-shred
-covers the blob, not only its text.
+Media is encrypted with the evidence; a `forget` crypto-shred covers the blob,
+not only its text. A backfill embeds a media-bearing record from its text
+(and caption when the resolved content includes it), while multimodal embedding
+stays on the write path.
 
-## Egress is visible
+### Egress is visible
 
 `health` and each recall report model space ids only, never URLs or keys. The
 model stack summary records `egressHosts` as origins (`scheme://host:port`). With
-no base URL set the list is empty, which is how the zero-egress test passes by
-construction.
+no base URL set the list is empty, which is how the zero-egress guarantee passes
+by construction rather than by audit.
 
-## Operational knobs
+### Operational knobs
 
 `CORTEX_MODEL_TIMEOUT_MS` (4000 per call), `CORTEX_MODEL_MAX_RETRIES` (1),
 `CORTEX_MEDIA_MAX_BYTES` (8 MiB per blob) and `CORTEX_MEDIA_STRIP_EXIF` (`true`)
-bound every role. A 4xx is never retried.
-
-See [configuration](/reference/configuration) for the full environment table.
+are the declared bounds for every model role. The
+[configuration](/reference/configuration) table records them and marks which are
+spec-only in the current binary. A 4xx is never retried.

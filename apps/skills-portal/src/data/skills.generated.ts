@@ -40,7 +40,7 @@ export const skills: Skill[] = [
   {
     slug: "mcp",
     name: "mcp",
-    description: "Use this skill when connecting any MCP client to Cortex v2 — protocol 2026-07-28 over Streamable HTTP or stdio, the eight core tools plus four graph-explorer tools, scoped X-API-Key headers, and exact verified configs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.",
+    description: "Use this skill when connecting any MCP client to Cortex v2 — protocol 2026-07-28 over Streamable HTTP or stdio, the eight core tools, four graph-explorer tools and the background cortex_enrich job, scoped X-API-Key headers, and exact verified configs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.",
     version: "2.0.0",
     category: "core",
     status: "active",
@@ -50,7 +50,7 @@ export const skills: Skill[] = [
   {
     slug: "setup",
     name: "setup",
-    description: "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier 0 engine, an optional env-driven Tier 1–4 model ladder (ONNX, builder worker, /v1/decisions, multimodal VL + /v1/rerank), the /ui inspector, curator approval, delta feeders, plus optional hub mode and backup/restore.",
+    description: "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /ui capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and backup/restore.",
     version: "2.0.0",
     category: "core",
     status: "active",
@@ -60,7 +60,7 @@ export const skills: Skill[] = [
   {
     slug: "graph",
     name: "graph",
-    description: "Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, uncapped Auto-KG promotion, fast core/neighborhood/entity/community reads, bi-temporal as_of, derivation lineage, and MemoRepair cascades.",
+    description: "Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, uncapped Auto-KG promotion, fast core/neighborhood/entity/community reads, bi-temporal as_of, derivation lineage, MemoRepair cascades, and parallel three-phase LLM graph enrichment with descriptions, aliases, claim-set provenance and human-readable community summaries.",
     version: "2.0.0",
     category: "features",
     status: "active",
@@ -218,7 +218,7 @@ export const catalogueMeta = {
   active: 16,
   archived: 4,
   files: 21,
-  bytes: 192382,
+  bytes: 204440,
 } as const;
 
 export const skillCounts = {

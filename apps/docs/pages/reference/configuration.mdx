@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: Every CORTEX_* environment variable Cortex reads — identity, access, ingest, embedder, reranker, decision model, builder and retrieval knobs.
+description: Every CORTEX_* environment variable Cortex reads — identity, access, ingest, shared provider, embedder, reranker, LLM graph enrichment, decision model, builder and retrieval knobs.
 ---
 
 Cortex is configured by environment and flags, never by a config file or a
@@ -8,7 +8,7 @@ database row that names an endpoint. Unset means absent: there is no vendor
 default URL, and a Tier 0 install reads only the storage and identity variables.
 
 Every name below is read by the shipped code in `packages/core/src`,
-`packages/cli/src` or `packages/mcp/src`. Variables marked *spec-only* are
+`packages/cli/src` or `packages/sdk/src`. Variables marked *spec-only* are
 normative in `docs/v2` but not wired into the current binary; they are listed so
 an operator can see the intended surface without guessing.
 
@@ -62,56 +62,141 @@ and must not escape a root; anything else is refused with
 above 20 MB or a batch above 250 MB in total are skipped or refused rather than
 truncated.
 
+## Shared provider
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CORTEX_LLM_BASE_URL` | unset | One OpenAI-compatible base URL, inherited by every configured role |
+| `CORTEX_LLM_API_KEY` | unset | One bearer token, inherited by every configured role |
+
+The shared pair is set **once** and inherited by the embedding, rerank, ingest
+(LLM graph enrichment) and decision roles. Resolution is strict and total: a
+role-specific `CORTEX_<ROLE>_BASE_URL` / `CORTEX_<ROLE>_API_KEY` wins when it is
+set, the shared pair applies next, and otherwise the role stays OFF. Absent means
+absent — an unset endpoint never falls back to a vendor URL and an unset key is
+never sent as an empty bearer. A model set with no resolvable endpoint is a
+startup error naming the role.
+
+```bash
+# one provider for every role …
+CORTEX_LLM_BASE_URL=https://your-endpoint.example/v1
+CORTEX_LLM_API_KEY=your-api-key
+
+# … with one role pointed somewhere else
+CORTEX_EMBEDDING_BASE_URL=http://localhost:4000/v1
+```
+
+Keys are read from the environment only; `/health` reports model-space ids and
+origins, never a URL with a query string and never a key.
+
 ## Embedder
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CORTEX_EMBEDDING_ONNX_PRESET` | unset | Local CPU ONNX preset: `granite-97m` (384-d) or `mozilla-en-de` (256-d) |
-| `CORTEX_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embedding base URL; client appends `/embeddings` |
-| `CORTEX_EMBEDDING_MODEL` | unset | Wire `model` field; required with the base URL |
-| `CORTEX_EMBEDDING_DIM` | endpoint width | Expected dimension; omit to accept the endpoint's width, a mismatch is an error |
-| `CORTEX_EMBEDDING_API_KEY` | unset | Bearer token for the embedding endpoint |
+| `CORTEX_EMBEDDING_ONNX_PRESET` | unset | Local CPU ONNX preset: `granite-97m` (384-d) or `mozilla-en-de` (256-d); `cpu` is an alias for `granite-97m` |
+| `CORTEX_EMBEDDING_BASE_URL` | `CORTEX_LLM_BASE_URL` | OpenAI-compatible embedding base URL; client appends `/embeddings` |
+| `CORTEX_EMBEDDING_MODEL` | unset | Wire `model` field; required with the base URL. `cpu` selects the built-in ONNX preset instead of a remote endpoint |
+| `CORTEX_EMBEDDING_DIM` | auto-detected | Optional expected width; unset means the width of the first successful response is learned and stamped into `embedder_id`/`dim` |
+| `CORTEX_EMBEDDING_API_KEY` | `CORTEX_LLM_API_KEY` | Bearer token for the embedding endpoint |
 | `CORTEX_EMBEDDING_MULTIMODAL` | `false` | Send media payloads to a vision-language embedder |
+| `CORTEX_EMBED_CONCURRENCY` | `4` | Parallel embed workers used by `POST /v1/reembed`, clamped 1–64 |
 
 `CORTEX_EMBEDDING_BASE_URL` and `CORTEX_EMBEDDING_MODEL` must be set together;
-one without the other is a startup error. An unknown preset lists the known ones
-rather than silently falling back.
+one without the other is a startup error. `CORTEX_EMBEDDING_BASE_URL` is only
+needed to leave the shared provider: with `CORTEX_LLM_BASE_URL` set, naming just
+`CORTEX_EMBEDDING_MODEL` is enough (and `CORTEX_EMBEDDING_API_KEY` inherits
+`CORTEX_LLM_API_KEY`). An unknown preset lists the known ones rather than
+silently falling back.
+
+Fixed-dimension endpoints need no operator arithmetic. The daemon omits
+`dimensions` from the request and adopts the width returned by the first
+`/embeddings` call, so a 2048-d vision-language model works as-is.
+`CORTEX_EMBEDDING_DIM` declares an expectation rather than a resize: with it set,
+a narrower response is an error and a wider one is cut to the declared width —
+the engine never pads or projects an unannounced dimension.
+
+`CORTEX_EMBED_CONCURRENCY` bounds the parallel workers of a vector backfill
+(`POST /v1/reembed`); the same number is reported as
+`capabilities.embeddings.concurrency` on `/health`. Values outside 1–64 are
+clamped, invalid values are a startup error.
 
 ## Reranker
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CORTEX_RERANK` | `off` | `on` requires the base URL and model; `off` disables the arm |
-| `CORTEX_RERANK_BASE_URL` | unset | Rerank endpoint; client appends `/rerank` |
-| `CORTEX_RERANK_MODEL` | unset | Wire `model` field |
-| `CORTEX_RERANK_API_KEY` | unset | Bearer token for the rerank endpoint |
+| `CORTEX_RERANK_MODEL` | `cpu` under `cortex serve` | `cpu` forces the built-in CPU reranker; any other value names the remote `/rerank` model |
+| `CORTEX_RERANK_BASE_URL` | `CORTEX_LLM_BASE_URL` | Rerank endpoint; client appends `/rerank` |
+| `CORTEX_RERANK_API_KEY` | `CORTEX_LLM_API_KEY` | Bearer token for the rerank endpoint |
+| `CORTEX_RERANK` | unset | `off`/`false`/`0` disables reranking entirely; `cpu` selects the built-in CPU reranker |
+
+`cortex serve` defaults to the built-in CPU cross-feature reranker
+(`rerank:cpu-local`) so a fresh install boots with a green rerank light, zero
+downloads and zero sockets. The CLI one-shot commands keep the strict variant and
+stay Tier 0 unless a reranker is configured.
+
+Setting `CORTEX_RERANK_MODEL=cpu` forces the built-in CPU reranker even when the
+shared provider is configured. Setting `CORTEX_RERANK_MODEL=<model>` enables the
+remote GPU `/rerank` path, inheriting `CORTEX_LLM_BASE_URL` /
+`CORTEX_LLM_API_KEY` unless the role-specific pair overrides them.
+`CORTEX_RERANK=off` disables reranking, which is the surprising state: the light
+turns off and recall returns the fused order unchanged.
 
 Rerank is also opt-in per call (`recall({ rerank: true })`). Configuring a
 reranker never makes default recall slower.
 
-## Decision model
+## LLM graph enrichment
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CORTEX_DECISION_BASE_URL` | unset | Decision endpoint; client appends `/decisions` |
-| `CORTEX_DECISION_MODEL` | unset | Wire `model` field |
-| `CORTEX_DECISION_API_KEY` | unset | Bearer token for the decision endpoint |
+| `CORTEX_INGEST_MODEL` | unset | Chat model for the parallel 3-phase LLM graph, belief and community enrichment used by `POST /v1/enrich` and `cortex worker` |
+| `CORTEX_INGEST_BASE_URL` | `CORTEX_LLM_BASE_URL` | Optional per-role override for the ingest endpoint |
+| `CORTEX_INGEST_API_KEY` | `CORTEX_LLM_API_KEY` | Optional per-role override for the ingest credential |
+| `CORTEX_INGEST_CONCURRENCY` | `2` | Parallel in-flight extraction calls, clamped 1–64 |
+| `CORTEX_ENRICH_CONCURRENCY` | `CORTEX_INGEST_CONCURRENCY` | Compatibility alias, read only when `CORTEX_INGEST_CONCURRENCY` is unset |
+| `CORTEX_AUTO_ENRICH` | `off` | `on`/`true`/`1`/`yes` starts non-blocking background enrichment after ingest commits |
 
-The decision model must return a probability or a label. A response that reports
-completion tokens is treated as a builder wearing a decision costume and cannot
-demote a record. Base URL and model are required together.
+Enrichment is the Tier D path and never blocks a write: the graph is readable in
+milliseconds before the model runs. `POST /v1/enrich` starts a job and returns
+`202` with a `jobId`; `GET /v1/enrich/status` polls it, and the run is idempotent
+and resumable — unchanged chunks count as skipped, never re-billed.
+
+`CORTEX_INGEST_CONCURRENCY` is the operator's throughput/rate trade: keep `2` on
+a laptop or a rate-limited hosted API, raise it to `16`–`64` for a local
+vLLM/LiteLLM GPU server. The same number is reported as
+`capabilities.llmIngestion.concurrency` on `/health`.
+
+With `CORTEX_AUTO_ENRICH` off (the default) nothing runs in the background and a
+write is a write. When it is on and an ingest model is configured, each
+committed ingest fires one fire-and-forget enrichment job for its scope; a second
+write while that job is running re-attaches instead of starting a parallel one,
+and a failure never fails the ingest.
 
 ## Builder model
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CORTEX_BUILDER_BASE_URL` | unset | OpenAI-compatible base URL; client appends `/chat/completions` |
-| `CORTEX_BUILDER_MODEL` | unset | Wire `model` field |
-| `CORTEX_BUILDER_API_KEY` | unset | Bearer token for the builder endpoint |
+| `CORTEX_BUILDER_BASE_URL` | `CORTEX_INGEST_BASE_URL` | Compatibility alias for the ingest base URL |
+| `CORTEX_BUILDER_MODEL` | `CORTEX_INGEST_MODEL` | Compatibility alias for the ingest model |
+| `CORTEX_BUILDER_API_KEY` | `CORTEX_INGEST_API_KEY` | Compatibility alias for the ingest credential |
 
-`cortex worker` requires the base URL and model and uses the API key when set.
-Without them it is a Tier 0 no-op, not a crash. The endpoint origin, not a URL
-with query parameters, is stamped onto every derived belief.
+`CORTEX_BUILDER_*` are read as compatibility aliases for `CORTEX_INGEST_*` (and
+so inherit `CORTEX_LLM_*` in turn); the `CORTEX_INGEST_*` names win when both
+are set. `cortex worker` requires a resolvable base URL and model and uses the
+API key when set. Without them it is a Tier 0 no-op, not a crash. The endpoint
+origin, not a URL with query parameters, is stamped onto every derived belief.
+
+## Decision model
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CORTEX_DECISION_BASE_URL` | `CORTEX_LLM_BASE_URL` | Decision endpoint; client appends `/decisions` |
+| `CORTEX_DECISION_MODEL` | unset | Wire `model` field |
+| `CORTEX_DECISION_API_KEY` | `CORTEX_LLM_API_KEY` | Bearer token for the decision endpoint |
+
+The decision model must return a probability or a label. A response that reports
+completion tokens is treated as a builder wearing a decision costume and cannot
+demote a record. Base URL and model are required together; `CORTEX_DECISION_*`
+stays available as a per-role override of the shared provider.
 
 ## Recall and retrieval knobs
 
@@ -159,11 +244,14 @@ Documented in `docs/v2/09` and `docs/v2/07` but not read by the current binary:
 ## Precedence and safety
 
 1. Explicit CLI flags win over environment.
-2. Scope policy outranks environment: an endpoint or model outside
+2. Role resolution is strict: per-role `CORTEX_<ROLE>_BASE_URL`/`_API_KEY`,
+   then the shared `CORTEX_LLM_BASE_URL`/`CORTEX_LLM_API_KEY`, then OFF. There is
+   no vendor fallback and no fourth step.
+3. Scope policy outranks environment: an endpoint or model outside
    `allowedEndpoints` / `allowedModels` is rejected, never widened.
-3. Secrets are read once per process and never written to a record, audit entry,
+4. Secrets are read once per process and never written to a record, audit entry,
    `stats`, error message or log line.
-4. Egress is reported as origins only. With no endpoint variables set, the list
+5. Egress is reported as origins only. With no endpoint variables set, the list
    is empty.
 
 See [models and tiers](/guides/models-and-tiers) for the ladder these variables

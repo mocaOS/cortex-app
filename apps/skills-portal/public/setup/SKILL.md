@@ -1,7 +1,7 @@
 ---
 name: setup
 version: "2.0.0"
-description: Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier 0 engine, an optional env-driven Tier 1–4 model ladder (ONNX, builder worker, /v1/decisions, multimodal VL + /v1/rerank), the /ui inspector, curator approval, delta feeders, plus optional hub mode and backup/restore.
+description: Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /ui capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and backup/restore.
 category: core
 status: active
 license: Apache-2.0
@@ -84,6 +84,7 @@ cortex serve --port 8788 --host 127.0.0.1
 
 Endpoints: `/health`, `/v1/recall`, `/v1/record`, `/v1/assert`, `/v1/forget`,
 `/v1/graph` plus `core`, `neighborhood`, `entity`, `communities/search`, `build`,
+`/v1/enrich` + `/v1/enrich/status`, `/v1/reembed` + `/v1/reembed/status`,
 `/v1/evidence/by-source`, `/v1/documents`, `/v1/sources/github`, `/v1/keys`,
 `/v1/work`, `/v1/watch`, `/v1/scopes`, `/mcp` (streamable HTTP, MCP `2026-07-28`),
 and the zero-build inspector at `GET /ui`.
@@ -162,57 +163,124 @@ compilation work instead of writing beliefs directly.
 Full configs: `/mcp/SKILL.md`. Per-harness detail: `/pi`, `/hermes`, `/openclaw`,
 `/opencode`, `/claude-code`.
 
-## The optional model ladder (Tier 0 → Tier 4)
+## The modular ladder — four rungs, one provider pair
 
-The shipped engine is **Tier 0**: zero keys, zero network, zero model files. Better models
-are opt-in **roles**, configured only through `CORTEX_*` environment variables, and every
-role is stamped per record as provenance. A model **proposes**; the `WriteGateway`
-**decides** — no role can set `standing`, raise `integrityLevel`, or approve.
+The shipped engine is **Tier A (Basic)**: zero keys, zero sockets, zero model files. Every rung
+above it is an environment edit — never a migration, a re-upload or a re-index. The same SQLite
+schema, five retrieval arms, `WriteGateway`, 40-test gate and `/v1/*` routes run at every rung; only
+the configured model roles change.
 
-| Tier | You add | What it buys | Config |
+### Set the provider once, inherit it everywhere
+
+`CORTEX_LLM_BASE_URL` and `CORTEX_LLM_API_KEY` are set **once** and inherited by
+`CORTEX_EMBEDDING_MODEL`, `CORTEX_RERANK_MODEL` and `CORTEX_INGEST_MODEL`. Resolution is strict and
+total: a role-specific `CORTEX_<ROLE>_BASE_URL`/`_API_KEY` wins, else the shared pair applies, else
+the role is **OFF**. Absent means absent — an unset endpoint never falls back to a vendor URL, an
+unset key is never sent as an empty bearer, and a model set with no resolvable endpoint is a startup
+error (`role_endpoint_missing`). Keys are read from env only and never echoed by `/health`.
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `CORTEX_LLM_BASE_URL` / `CORTEX_LLM_API_KEY` | shared provider pair inherited by every role | unset — all roles off |
+| `CORTEX_RERANK_MODEL` | `cpu` = built-in CPU reranker, `off`, or an HTTP model via `POST {base}/rerank` | `cpu` |
+| `CORTEX_EMBEDDING_MODEL` (+ optional `CORTEX_EMBEDDING_DIM`) | dense / multimodal embeddings; the dimension is learned from the first embed unless pinned | unset — deterministic hash embedder |
+| `CORTEX_INGEST_MODEL` | LLM graph, belief, alias and community enrichment | unset — no LLM graph |
+| `CORTEX_INGEST_CONCURRENCY` | enrichment worker pool: `2..32`, default `2`; use `16`+ against a local vLLM/LiteLLM GPU server | `2` |
+
+Per-role overrides (`CORTEX_EMBEDDING_BASE_URL`/`_API_KEY`, `CORTEX_RERANK_BASE_URL`/`_API_KEY`,
+`CORTEX_INGEST_BASE_URL`/`_API_KEY`) exist for split endpoints. The retired `CORTEX_RERANK` boolean
+and `CORTEX_BUILDER_*` names are accepted as documented aliases for one minor version and printed
+under `deprecated_env` by `cortex models`.
+
+### The four rungs
+
+| Rung | You add | What it buys | How you get there |
 |---|---|---|---|
-| **0** | nothing (default) | full recall, five arms, abstention, correction, tombstones, audit | deterministic `cortex-ngram-hash-v2@256` |
-| **1** | local ONNX multilingual embedder (CPU) | paraphrase recall in EN + DE; ~31.6 MB (Mozilla en-de q8) or ~98 MB (granite-97m q8), no socket | `CORTEX_EMBEDDER`, `CORTEX_EMBEDDING_ONNX_PRESET=granite-97m\|mozilla-en-de` |
-| **2** | agent-as-compiler: a harness agent or `cortex worker` | summaries, communities, entity merge, graph extraction, poison audit | `CORTEX_BUILDER_BASE_URL`, `CORTEX_BUILDER_MODEL`, `CORTEX_BUILDER_API_KEY` |
-| **3** | typed decision guardrail | write-time injection quarantine and implicit cross-`claimKey` contradiction detection; **0 output tokens** | `CORTEX_DECISION_BASE_URL`, `CORTEX_DECISION_MODEL`, `CORTEX_DECISION_API_KEY` |
-| **4** | VL embedder (2048-d) + `/v1/rerank` + media evidence | screenshots, diagrams and PDF page renders as first-class signed evidence | `CORTEX_EMBEDDING_MULTIMODAL=1`, `CORTEX_RERANK=on` + `CORTEX_RERANK_BASE_URL` / `_MODEL` / `_API_KEY` |
+| **A** Basic | nothing | FTS5 BM25 + zero-LLM Auto-KG + HippoRAG-2 PPR + built-in CPU cross-feature rerank; zero keys, zero sockets, works unplugged | shipped default |
+| **B** Improved | `CORTEX_RERANK_MODEL=<model>` (endpoint from the shared pair) | dedicated GPU reranker over `/v1/rerank`; 15–250 ms on opted-in recall; no ingest latency or cost | set one variable — instant, in place |
+| **C** Embeddings | `CORTEX_EMBEDDING_MODEL=<model>` (or a local `CORTEX_EMBEDDER` preset) | paraphrase, cross-lingual and multimodal recall via arm 2 | `POST /v1/reembed` |
+| **D** Full Stack | `CORTEX_INGEST_MODEL=<model>` + `CORTEX_INGEST_CONCURRENCY` | parallel LLM graph and belief ingestion, entity descriptions/aliases and human-readable community summaries | `POST /v1/enrich`, or `CORTEX_AUTO_ENRICH=on` |
 
 ```bash
-# Tier 1 — local ONNX multilingual embedder, no network
-CORTEX_EMBEDDING_ONNX_PRESET=granite-97m npx @mocaos/cortex init --reembed
-
-# Tier 1 — remote OpenAI-shaped embedder
-CORTEX_EMBEDDING_BASE_URL=http://127.0.0.1:11434/v1 \
-CORTEX_EMBEDDING_MODEL=granite-embedding-97m-multilingual-r2 \
-CORTEX_EMBEDDING_DIM=384 \
-  npx @mocaos/cortex init --reembed
-
-# Tier 2 — drain work orders headlessly against any OpenAI-compatible endpoint
-CORTEX_BUILDER_BASE_URL=http://127.0.0.1:4000/v1 \
-CORTEX_BUILDER_MODEL=deepseek-v4.1-flash \
-  cortex worker --scope team_platform --concurrency 2 --max-tokens 50000
-
-# Tier 3 + 4 — guardrail and opt-in rerank
-CORTEX_DECISION_BASE_URL=http://127.0.0.1:4000/v1 CORTEX_DECISION_MODEL=cortex-decide-1 \
-CORTEX_RERANK=on CORTEX_RERANK_BASE_URL=http://127.0.0.1:4000/v1 CORTEX_RERANK_MODEL=qwen3-vl-reranker-2b \
+# Rung B — a GPU reranker on the shared provider; an existing Tier A database upgrades instantly
+CORTEX_LLM_BASE_URL=http://127.0.0.1:4000/v1 CORTEX_LLM_API_KEY=... \
+CORTEX_RERANK_MODEL=qwen3-reranker-2b \
   cortex serve
+
+# Rung C — embeddings, then a non-destructive backfill beside the existing rows
+CORTEX_LLM_BASE_URL=http://127.0.0.1:4000/v1 CORTEX_LLM_API_KEY=... \
+CORTEX_EMBEDDING_MODEL=granite-embedding-97m-multilingual-r2 \
+  cortex serve &
+curl -X POST http://127.0.0.1:8787/v1/reembed \
+  -H "X-API-Key: $CORTEX_API_KEY" -d '{"scope":"private"}'
+
+# Rung D — background LLM graph enrichment, 32 chunks in flight
+CORTEX_LLM_BASE_URL=http://127.0.0.1:4000/v1 CORTEX_LLM_API_KEY=... \
+CORTEX_EMBEDDING_MODEL=granite-embedding-97m-multilingual-r2 \
+CORTEX_INGEST_MODEL=deepseek-v4.1-flash CORTEX_INGEST_CONCURRENCY=32 \
+  cortex serve &
+curl -X POST http://127.0.0.1:8787/v1/enrich \
+  -H "X-API-Key: $CORTEX_API_KEY" -d '{"scope":"private"}'
 ```
 
 Rules:
 
-- **Unset means absent, not "default endpoint".** No fallback URL, no vendor default; Tier 0
-  opens no socket and `stats.models.egress.hosts` is `[]`.
-- Every stored vector is stamped with `embedder_id` and `dim`, including the quantisation
-  (`…@384:q8`). Changing embedders requires `--reembed`; cross-embedder comparison is
-  refused (`embedder_mismatch`).
-- The decision gate and rerank **fail open**: an outage leaves the write and the fused
-  recall order exactly as they were, and reports `stats.models.decision.errors` /
-  `stats.reranked = false`. A model never wedges a write or a query.
-- **Rerank is per-call opt-in** (`rerank: true` on the recall request) even when the
-  provider is configured, which is what keeps Tier 3 recall inside the 50 ms envelope.
-- `GET /health` reports the configured roles and tier with host labels only — never URLs or
-  keys — and recall/graph `stats.models` carries the per-role detail. Full contract:
-  `docs/v2/09-MODELS-AND-MULTIMODAL.md`.
+- **A tier change never alters stored data.** No schema bump, no re-upload, no rewrite of evidence or
+  tombstones; the 40-test gate passes at all four rungs.
+- **Vectors carry their space.** Every stored vector is stamped with `embedder_id` and `dim`;
+  changing embedders is a `POST /v1/reembed` backfill, never a client re-upload, and comparing old
+  and new spaces is refused (`embedder_mismatch`).
+- **Enrichment is background work.** It runs after the write commits, never blocks a write or a
+  recall, is safe to kill, and resumes from its last checkpoint.
+- **Downgrade is unsetting a variable.** Vectors stay under their `embedder_id`, LLM nodes/edges keep
+  their claim sets, and the affected arm reports `skipped` with `embedding_unconfigured` or
+  `ingest_unconfigured`, so a later re-upgrade is instant.
+- **Models fail open.** A reranker outage keeps the fused order and records
+  `stats.models.rerank.fallback`; a model may propose, and the `WriteGateway` still decides.
+- Full contract: `docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`.
+
+### The three lights in `/ui`
+
+`/ui` shows exactly three capability lights, read from `GET /health` → `capabilities`:
+
+- **Rerank** ← `capabilities.reranker.active` (`mode: cpu | gpu | off`)
+- **Embeddings** ← `capabilities.embeddings.active`
+- **LLM Graph** ← `capabilities.llmIngestion.active` (with the configured concurrency, e.g. `32x`)
+
+```json
+{ "capabilities": {
+    "tier": "full", "tierLabel": "Full Stack",
+    "reranker": { "active": true, "mode": "cpu", "model": "cpu" },
+    "embeddings": { "active": false, "mode": "hash", "model": null, "concurrency": 4 },
+    "llmIngestion": { "active": true, "model": "deepseek-v4.1-flash",
+                      "concurrency": 32, "autoEnrich": false } } }
+```
+
+A light reflects a successful probe or a completed artifact, never the existence of a route or a
+model name being set: an unreachable endpoint reads degraded and the CPU reranker takes over rather
+than showing a false green. `/health` reports tier, host labels and model ids only — never URLs or
+keys — and recall/graph `stats.models` carries the per-role detail. The `capabilities` object is the
+single source of truth: `reranker`, `embeddings` and `llmIngestion` are the three lights the
+inspector normalises (doc 14 calls them `rerank`, `embeddings`, `llmGraph`).
+
+### In-place upgrades: `/v1/reembed` and `/v1/enrich`
+
+Both actions are non-blocking, idempotent and resumable: the `POST` returns a job id immediately,
+`/ui` streams progress, and a second click re-attaches instead of starting a duplicate.
+
+| Action | Start | Poll | Requires |
+|---|---|---|---|
+| Backfill embeddings | `POST /v1/reembed` `{ scope, concurrency?, batchSize?, force? }` | `GET /v1/reembed/status?jobId=` (or `?scope=`) | an embedding role |
+| Enrich graph | `POST /v1/enrich` `{ scope, mode?: "full" \| "communities", concurrency? }` | `GET /v1/enrich/status?jobId=` (or `?scope=`) | `CORTEX_INGEST_MODEL` |
+
+`reembed` walks stored evidence in bounded batches, writes vectors **beside** the existing rows, and
+flips the scope's active `embedder_id` only when the batch completes. `enrich` runs extraction →
+alias resolution → community summarisation in the background, tracking each `(evidence_id,
+content_hash, model_id)` so a re-run, a document edit or a crash processes only new or changed
+chunks. Progress is `{ status, progress: { phase, totalChunks, processedChunks, skippedChunks,
+failedChunks, … }, counts: { entities, relations, communitySummaries } }`, and completion is honest:
+`done + skipped + errors == total`, with errors carrying reason codes. `enrich` names the missing
+variable (`llm_ingestion_not_configured`) when no ingest model is set.
 
 ## Zero-Docker footprint
 
@@ -294,4 +362,4 @@ required. There is no automatic destructive migration.
 | Slow recall after bulk import | Stale FTS/vector stats | `cortex reindex` |
 | Restored copy fails signature checks | Principal key not backed up | Restore `principal.key` alongside the db |
 | `model_auth_failed` on a write | `CORTEX_*_API_KEY` missing or wrong for that role | Set the role's key; a 4xx is never retried |
-| Writes slower than 5 ms with Tier 3 on | The decision gate is inline and pre-commit | Expected (5–60 ms); set `screenWrites: false` or rely on `review_poison` |
+| Writes slower than 5 ms with a decision model | The decision gate is inline and pre-commit | Expected (5–60 ms); set `screenWrites: false` or rely on `review_poison` |

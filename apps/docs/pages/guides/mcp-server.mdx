@@ -1,6 +1,6 @@
 ---
 title: MCP server
-description: The Cortex MCP tool surface (including the graph, entity and community reads), the stateless Streamable HTTP transport, stdio mode and backward-compatible 2025 handshakes.
+description: The Cortex MCP tool surface (graph, entity and community reads, background enrichment), the stateless Streamable HTTP transport, stdio mode and backward-compatible 2025 handshakes.
 ---
 
 `cortex serve` exposes the engine as a Model Context Protocol server at
@@ -38,7 +38,8 @@ curl -s http://127.0.0.1:8787/mcp | jq
   "endpoint": "/mcp",
   "tools": ["cortex_health", "cortex_record", "cortex_recall", "cortex_assert",
             "cortex_forget", "cortex_watch", "cortex_graph", "cortex_graph_build",
-            "cortex_graph_core", "cortex_entity_lookup", "cortex_community_search"]
+            "cortex_graph_core", "cortex_entity_lookup", "cortex_community_search",
+            "cortex_enrich"]
 }
 ```
 
@@ -57,6 +58,7 @@ governance; the table below covers both surfaces.
 | `cortex_entity_lookup` | Indexed entity lookup with connected neighbours and substantive evidence | read-only · idempotent |
 | `cortex_community_search` | Search detected thematic communities by label or member entity names | read-only · idempotent |
 | `cortex_graph_build` | Promote Auto-KG entities and co-occurrence relations into the visible graph | mutating · additive · idempotent |
+| `cortex_enrich` | Run LLM graph and belief enrichment for a scope in the background | mutating · additive · idempotent |
 | `cortex_recall` | Recall evidence and beliefs | read-only · additive · idempotent |
 | `cortex_record` | Record immutable evidence | mutating · additive · idempotent |
 | `cortex_scopes` | Scopes, policies and principals | mutating · additive · idempotent |
@@ -125,6 +127,25 @@ Promote the derived Auto-KG layer into the visible graph: clean entities and
 `co_occurs` relations. It is idempotent and uncapped by default; `max_entities`,
 `max_relations` and `min_cooccurrence` (default 2) are optional slices.
 
+### `cortex_enrich`
+
+Start the Tier D enrichment path for one scope and return immediately with a
+background `jobId`. The tool answers the same body as `POST /v1/enrich`:
+`jobId`, `scopeId`, `concurrency`, `mode`, `status: "running"` and `startedAt`,
+or `alreadyRunning: true` when the scope already has a running job. Nothing about
+the write path changes — entities, typed relations, quote-verified beliefs and
+community summaries land in the background, and the graph stays readable while
+they do.
+
+Inputs are all optional: `scope` (defaults to the daemon's default scope),
+`mode` (`"full"` runs chunk extraction, alias consolidation and community
+summaries; `"communities"` re-summarises communities only) and `concurrency`
+(1–64, defaulting to `CORTEX_INGEST_CONCURRENCY`). Poll the same job through
+`GET /v1/enrich/status?jobId=`; the run is idempotent and resumable. Without an
+ingest model configured the tool answers
+`{ "code": "llm_ingestion_not_configured" }` and names the missing variables.
+The minimum role is `ingest`.
+
 ### `cortex_work`
 
 Create, list, claim and submit work orders. Leases are time-bounded; a second
@@ -180,10 +201,11 @@ curl -s http://127.0.0.1:8787/v1/keys \
   -H "Authorization: Bearer $CORTEX_ADMIN_KEY"
 ```
 
-`cortex_ro_` covers the read tools, `cortex_in_` adds `cortex_record` and
-`cortex_graph_build`, `cortex_rw_` adds assert/forget/work/watch, and `cortex_ad_`
-adds API-key and GitHub-connection management. A missing key on a locked daemon
-is `401`; a wrong or under-privileged key is `403`.
+`cortex_ro_` covers the read tools, `cortex_in_` adds `cortex_record`,
+`cortex_graph_build` and `cortex_enrich`, `cortex_rw_` adds
+assert/forget/work/watch, and `cortex_ad_` adds API-key and GitHub-connection
+management. A missing key on a locked daemon is `401`; a wrong or
+under-privileged key is `403`.
 
 ## Wire it into a harness
 

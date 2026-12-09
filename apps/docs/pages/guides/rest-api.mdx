@@ -20,7 +20,7 @@ separate `X-Curator-Token` credential.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/` | Descriptor: name, version, engine, driver, route list |
-| `GET` | `/health` | Status, counts, principal, scopes, model ids, uptime |
+| `GET` | `/health` | Status, counts, principal, scopes, model ids, uptime, `capabilities` (the 3-light stack view: `tier`, reranker, embeddings and LLM-ingestion status) |
 | `GET` | `/ui` | Inspector: Graph Explorer and Curator Workbench |
 | `GET` | `/mcp` | MCP transport descriptor and tool names |
 | `GET` | `/v1/curator/pending` | Beliefs awaiting off-agent approval |
@@ -64,6 +64,10 @@ separate `X-Curator-Token` credential.
 | `POST` | `/v1/ingest/dir` | Ingest an allowlisted server directory (`202`) |
 | `GET` | `/v1/ingest/status` | One ingest job by id |
 | `GET` | `/v1/ingest/jobs` | Recent ingest jobs |
+| `POST` | `/v1/enrich` | Start background LLM graph enrichment for a scope (`202`) |
+| `GET` | `/v1/enrich/status` | One enrichment job by id, or the latest for a scope |
+| `POST` | `/v1/reembed` | Start an asynchronous vector backfill for a scope (`202`) |
+| `GET` | `/v1/reembed/status` | One re-embed job by id, or the latest for a scope |
 | `POST` | `/v1/work` | Create, claim or submit a work order |
 | `POST` | `/v1/scopes` | Create a scope |
 | `POST` | `/v1/approve` | Approve one exact `payloadHash` with a curator credential |
@@ -164,6 +168,39 @@ promote the new Auto-KG layer when they finish.
 `blockedFiles`, `errors`); `GET /v1/ingest/jobs?limit=` returns the most recent
 jobs.
 
+## Enrichment and re-embedding
+
+Two capability actions upgrade a database in place. Both are fire-and-forget and
+answer `202` with a `jobId`; the graph stays readable while they run.
+
+- `POST /v1/enrich` starts the LLM graph path: typed entities and relations,
+  quote-verified beliefs and community summaries, extracted by `concurrency`
+  parallel calls. Body: optional `scope`, `mode` (`full` | `communities`),
+  `concurrency` (1–64), `chunksPerCall` (1–4), `maxChunks`, `extractBeliefs`.
+  Without an ingest model the answer is `503 llm_ingestion_not_configured` naming
+  `CORTEX_LLM_BASE_URL` and `CORTEX_INGEST_MODEL`.
+- `POST /v1/reembed` walks the stored evidence of a scope and writes vectors
+  beside the existing rows. Body: optional `scope`, `concurrency` (1–64),
+  `batchSize` (1–128, default 32) and `force`.
+
+Both jobs are idempotent and resumable. Enrichment tracks work per
+`(evidence, content_hash, model)`, so a re-run after a crash or a model change
+processes only new or changed chunks; a backfill skips rows that already carry a
+vector for the current `embedder_id` unless `force` is set. A second start call
+for a scope that already has a running job re-attaches and returns
+`alreadyRunning: true` instead of opening a parallel job.
+
+`GET /v1/enrich/status` and `GET /v1/reembed/status` take an optional `jobId`
+(else the most recent job, optionally filtered by `scope`) and return `status`
+(`running` | `completed` | `failed`), the latest `progress` snapshot, `error`
+when failed and the job record. The enrichment status also carries live `counts`
+(`entities`, `relations`, `communitySummaries`) so a caller can watch the graph
+fill up.
+
+Starting a job is the `ingest` role (`cortex_in_`); polling is the `read` role
+(`cortex_ro_`). `CORTEX_AUTO_ENRICH=on` fires the enrichment job automatically
+after an ingest commits, non-blocking and never failing the write.
+
 ## Response shape
 
 Success is the engine result with `success: true`:
@@ -221,6 +258,7 @@ codes so the CLI and the daemon cannot disagree.
 | `429` | Reserved for per-scope rate limiting |
 | `500` | `internal_error` |
 | `501` | Reserved for a role the deployment has not configured |
+| `503` | A capability the route needs is unconfigured — `llm_ingestion_not_configured` from `POST /v1/enrich` |
 
 The full code vocabulary is in [errors](/reference/errors); field-by-field
 schemas are in the [API reference](/api).

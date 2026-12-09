@@ -7,24 +7,50 @@ Two independent services from the same `v2` branch:
 | **cortex-v2** | `deploy/coolify/Dockerfile.cortex` | `8787` | Full Cortex v2 CLI daemon: `/ui` Graph Explorer & Curator Workbench, `/health`, `/v1/*`, `/mcp` (`2026-07-28`), persistent `/data` volume |
 | **cortex-chat-v2** | `deploy/coolify/Dockerfile.chat` | `3030` | Forkable Pi-SDK + Cortex v2 example frontend: cited answers, `why()` tree, contested claims, `forget()` crypto-shred, `AS OF` time travel, `/mcp` |
 
-The daemon is zero-key by default (Tier 0 local deterministic embedder + FTS5 + PPR). Set the
-optional env vars from `docs/v2/09-MODELS-AND-MULTIMODAL.md` to attach the full 4-model stack.
+`cortex-v2` boots out of the box in **Tier A — Basic**: SQLite FTS5 + the zero-LLM structural
+Auto-KG + HippoRAG-2 PPR + the **built-in CPU cross-feature reranker, on by default**. That is one
+green light (`[Rerank (CPU)]`), zero API keys and zero outbound sockets. The same image scales to
+**Tier D — Full Stack** purely by setting environment variables — every rung is an env edit, never a
+migration, re-index or re-upload — and unsetting a variable steps back down with every derived
+artifact intact. The normative ladder is
+[`docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`](../../docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md).
 
-## Option A — `docker-compose.coolify.yml` with a persistent volume (recommended)
+## Option A — `docker-compose.coolify.yml` with persistent volumes (recommended)
 
-The repository-root `docker-compose.coolify.yml` builds `deploy/coolify/Dockerfile.cortex`
-and keeps everything durable on one named volume:
+The repository-root `docker-compose.coolify.yml` builds `deploy/coolify/Dockerfile.cortex` as the
+`cortex` service, adds the `docling` sidecar, and keeps state on two named volumes:
 
 | Mount | Why |
 |---|---|
 | `cortex-v2-data:/data` | SQLite database (`/data/cortex.db`), scoped API keys, GitHub clones under `/data/repos`, audit chain. Survives redeploys, rebuilds and image upgrades. |
 | `${CORTEX_IMPORT_DIR:-/data/cortex-imports}:/data/imports:ro` | Optional read-only host directory for `cortex ingest-dir`; create it on the host first (`mkdir -p`) |
+| `docling-models:/root/.cache` | Docling sidecar cache (separate `docling` service) — keeps downloaded OCR/layout weights across redeploys |
 | `${CORTEX_PORT_MAPPING:-18788}:8787` | Host port; keep Coolify's proxy (or your own TLS terminator) in front |
 
 The service also ships a healthcheck (`curl -fsS http://127.0.0.1:8787/health` every 10 s) and
 `restart: unless-stopped`. In Coolify: **New Resource → Docker Compose**, point it at this
 repository and branch, set the compose file path to `docker-compose.coolify.yml`, fill the
 environment variables, then deploy.
+
+### Bundled Docling sidecar
+
+The compose file starts a second service, `docling`
+(`quay.io/docling-project/docling-serve-cpu:latest`) — the official Docling conversion server for OCR
+and layout analysis of scanned or complex PDFs. Cortex calls it over the compose network at
+`DOCLING_SERVICE_URL`, which this compose file defaults to
+`http://docling:5001/v1/convert/file`. Remove the `docling` service and its `DOCLING_SERVICE_URL`
+line to run daemon-only: text-native extraction still works, and scanned PDFs report a parser warning
+asking for a Docling endpoint.
+
+- **Model cache persists.** Docling downloads its layout/OCR weights into `/root/.cache`, mounted as
+  the named `docling-models` volume, so a redeploy reuses them instead of downloading again.
+- **Thread budget.** `DOCLING_OMP_THREADS` (default `4`) becomes `OMP_NUM_THREADS` inside the
+  sidecar; size it to the cores you can spare next to SQLite, not to the whole box.
+- **Boot is non-blocking.** `cortex` has no `depends_on` on `docling` and never waits for its
+  healthcheck (Docling warms its model cache for minutes on first start). Cortex is answering in
+  seconds; a conversion requested before Docling is ready fails that one request with a warning, and
+  re-running the ingest retries it. `docling` carries its own healthcheck with a 120 s start period
+  and `restart: unless-stopped`, so it converges in the background.
 
 Back up the volume, not the container — Coolify prefixes the name with the project slug:
 
@@ -33,32 +59,96 @@ docker run --rm -v <project>_cortex-v2-data:/data -v "$PWD":/backup \
   docker.io/library/alpine:3.20 tar czf /backup/cortex-data.tgz -C /data .
 ```
 
-### Optional neural model stack
+### From Tier A to Tier D — variables only
 
-Every group below is passed through by the compose file with an empty default, so leaving a
-field unset never blocks boot. All blank = Tier 0: deterministic embedder, FTS5 and PPR only,
-zero sockets.
+| Tier | Adds | Header lights | Marginal cost |
+|---|---|---|---|
+| **A** Basic (default) | FTS5 + Auto-KG + PPR + built-in CPU reranker | `[🟢 Rerank (CPU)] [⚪ Embeddings] [⚪ LLM Graph]` | 0 keys, 0 sockets |
+| **B** Improved | `CORTEX_RERANK_MODEL=<model>` → dedicated `/v1/rerank` | `[🟢 Rerank (GPU)] [⚪ Embeddings] [⚪ LLM Graph]` | 15–250 ms per opted-in recall, zero ingest cost |
+| **C** Embeddings | `CORTEX_EMBEDDING_MODEL=<model>` for a remote model, or `cpu` / an ONNX preset (`granite-97m`) for local CPU | `[🟢 Rerank] [🟢 Embeddings] [⚪ LLM Graph]` | embed tokens + one backfill |
+| **D** Full Stack | `CORTEX_INGEST_MODEL=<model>` + concurrency | `[🟢 Rerank] [🟢 Embeddings] [🟢 LLM Graph (Nx)]` | ingest tokens, bounded by `CORTEX_INGEST_CONCURRENCY` |
 
-| Group | Variables | What it adds |
-|---|---|---|
-| Embeddings | `CORTEX_EMBEDDING_BASE_URL`, `CORTEX_EMBEDDING_MODEL`, `CORTEX_EMBEDDING_API_KEY`, `CORTEX_EMBEDDING_DIM`, `CORTEX_EMBEDDING_MULTIMODAL` | Dense recall arm; `MULTIMODAL=1` adds 2048-d VL embeddings for images |
-| Rerank | `CORTEX_RERANK=on` + `CORTEX_RERANK_BASE_URL`, `CORTEX_RERANK_MODEL`, `CORTEX_RERANK_API_KEY` | Cross-encoder pass over the fused head; opt-in per recall call |
-| Decision | `CORTEX_DECISION_BASE_URL`, `CORTEX_DECISION_MODEL`, `CORTEX_DECISION_API_KEY` | Write-time injection quarantine and implicit cross-`claimKey` contradiction demotion; 0 output tokens |
-| Builder | `CORTEX_BUILDER_BASE_URL`, `CORTEX_BUILDER_MODEL`, `CORTEX_BUILDER_API_KEY` | `cortex worker`: summaries, communities, entity/relation extraction |
-| Document conversion | `DOCLING_SERVICE_URL` | OCR and layout conversion for scanned or complex PDFs |
+The `(Nx)` is the concurrency actually configured (`2` → `2x`, `32` → `32x`), so the light never
+claims throughput the box does not have. A rerank endpoint that fails its probe reads
+`[🟠 Rerank (degraded)]`, falls back to the built-in CPU reranker and records
+`stats.models.rerank.fallback` rather than claiming a green light. Every step is independent and
+reversible: unset the variable and the arm reports `skipped` with a reason
+(`embedding_unconfigured`, `ingest_unconfigured`) while vectors, LLM nodes/edges and their claim sets
+stay exactly where they were.
 
-Example Coolify environment for a Tier 3 stack (values are placeholders):
+#### Shared provider — set two variables, wire every role
+
+Set `CORTEX_LLM_BASE_URL` and `CORTEX_LLM_API_KEY` **once**. `CORTEX_RERANK_MODEL`,
+`CORTEX_EMBEDDING_MODEL`, `CORTEX_INGEST_MODEL` and `CORTEX_DECISION_MODEL` inherit that pair
+automatically, so one Ollama, vLLM, LiteLLM, OpenRouter or OpenAI endpoint serves the whole stack —
+only the OpenAI-compatible shape is assumed.
+
+Full Stack environment for Coolify (placeholders — substitute your own):
 
 ```bash
-CORTEX_RERANK=on
-CORTEX_RERANK_BASE_URL=https://your-openai-compatible-endpoint/v1
+# Shared provider: set once, inherited by every role below
+CORTEX_LLM_BASE_URL=https://your-openai-compatible-endpoint/v1
+CORTEX_LLM_API_KEY=sk-your-key
+
+# Tier B — rerank (a remote model id for GPU rerank, `cpu` or unset for built-in CPU; `CORTEX_RERANK=off` disables)
 CORTEX_RERANK_MODEL=your-rerank-model
-CORTEX_RERANK_API_KEY=sk-your-key
-CORTEX_DECISION_BASE_URL=https://your-openai-compatible-endpoint/v1
-CORTEX_DECISION_MODEL=your-decision-model
-CORTEX_BUILDER_BASE_URL=https://your-openai-compatible-endpoint/v1
-CORTEX_BUILDER_MODEL=your-builder-model
+
+# Tier C — embeddings
+CORTEX_EMBEDDING_MODEL=your-embedding-model
+# CORTEX_EMBEDDING_DIM=2048        # optional; auto-detected from the first response when unset
+CORTEX_EMBED_CONCURRENCY=4         # optional, default 4
+
+# Tier D — parallel LLM graph, belief and community enrichment
+CORTEX_INGEST_MODEL=your-ingest-model
+CORTEX_INGEST_CONCURRENCY=2        # 2 for rate-limited APIs, 16–32 on a local GPU server
+CORTEX_AUTO_ENRICH=on              # optional; off = start enrichment from /ui or POST /v1/enrich
 ```
+
+That is the whole configuration — nothing else is required to reach Tier D, and deleting these lines
+returns the deployment to Tier A without touching the volume. The repository-root `.env.example`
+carries the same block commented out, ready to copy.
+
+#### Per-role overrides
+
+Resolution is strict and total: a role-specific `CORTEX_<ROLE>_BASE_URL` / `_API_KEY` wins, else the
+shared pair applies, else the role is **OFF**. Absent means absent — no vendor URL is invented and an
+empty key is never sent as a bearer. Keep the overrides for deployments that split roles across
+hosts:
+
+| Role | Overrides that win over the shared pair |
+|---|---|
+| Embeddings | `CORTEX_EMBEDDING_BASE_URL`, `CORTEX_EMBEDDING_API_KEY` |
+| Rerank | `CORTEX_RERANK_BASE_URL`, `CORTEX_RERANK_API_KEY` |
+| Ingest (LLM graph) | `CORTEX_INGEST_BASE_URL`, `CORTEX_INGEST_API_KEY` |
+| Decision | `CORTEX_DECISION_BASE_URL`, `CORTEX_DECISION_API_KEY` |
+
+Setting a remote model with no resolvable base URL fails fast at startup instead of silently
+dropping back to Tier A. `CORTEX_RERANK`, `CORTEX_BUILDER_*` and `CORTEX_ENRICH_CONCURRENCY` remain
+accepted as compatibility aliases for existing deployments.
+
+### Verifying the lights and upgrading an existing volume in place
+
+`GET /health` returns a `capabilities` object — `tier`, `reranker`, `embeddings`, `llmIngestion` —
+plus model space ids only, never endpoints or keys. `/ui` renders the same data as a 3-light header
+(`Rerank (CPU/GPU)`, `Embeddings`, `LLM Graph (Nx)`). A light turns green only after a successful
+probe or a completed artifact, so a dead endpoint reads degraded instead of falsely green.
+
+```bash
+curl -s http://your-cortex-host:8787/health | jq '.capabilities'
+```
+
+Existing Tier A/B data upgrades **in place with zero re-upload**:
+
+| Action | Endpoint | What it does |
+|---|---|---|
+| Backfill embeddings | `POST /v1/reembed` | Walks stored evidence in bounded batches, writes vectors beside the existing rows, and flips the scope's active `embedder_id` only when the batch completes. Idempotent and resumable. |
+| Enrich graph | `POST /v1/enrich` | Parallel LLM graph extraction, belief ingestion and community summarisation; checkpointed per chunk, so a re-run processes only new or changed content. |
+
+Both are non-blocking (a job id returns immediately) and the same two actions live in the collapsible
+stack drawer behind the header lights in `/ui` — **Enrich graph with LLM** and **Backfill
+embeddings** — with live `{done, total, skipped, errors, state}` progress. Enrichment needs
+`CORTEX_INGEST_MODEL`; the backfill needs an embedding role — each action names the missing variable
+instead of failing silently.
 
 ### Requiring an API key
 

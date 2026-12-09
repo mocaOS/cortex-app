@@ -1,7 +1,7 @@
 ---
 name: graph
 version: "2.0.0"
-description: Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, uncapped Auto-KG promotion, fast core/neighborhood/entity/community reads, bi-temporal as_of, derivation lineage, and MemoRepair cascades.
+description: Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, uncapped Auto-KG promotion, fast core/neighborhood/entity/community reads, bi-temporal as_of, derivation lineage, MemoRepair cascades, and parallel three-phase LLM graph enrichment with descriptions, aliases, claim-set provenance and human-readable community summaries.
 category: features
 status: active
 license: Apache-2.0
@@ -44,6 +44,9 @@ Evidence ──mentions──▶ Entity ◀──mentions── Evidence
    audits go wrong.
 6. **Forgetting is not deletion of a node.** It is a tombstone plus a MemoRepair cascade.
    The node remains for lineage; its standing and validity change.
+7. **LLM enrichment is background work with claim sets.** `POST /v1/enrich` returns a job
+   id; a write never waits on an ingest model, and forgetting one document does not delete
+   a shared entity — it removes only that evidence id from the entity's claim set.
 
 ## Node and edge shapes
 
@@ -165,6 +168,76 @@ The core response targets `< 60 KB` and `< 100 ms` on a 50k-entity / 500k-relati
 graph; the neighborhood targets `< 30 ms`. Both are SQL-selected, so a large scope never
 crosses the JS bridge just to be sorted in memory.
 
+## Parallel LLM enrichment (Tier D)
+
+Auto-KG is deterministic and zero-LLM. LLM enrichment is the additive step: set
+`CORTEX_INGEST_MODEL` (endpoint inherited from `CORTEX_LLM_BASE_URL`/`CORTEX_LLM_API_KEY`) and
+`CORTEX_INGEST_CONCURRENCY` (`2..32`, default `2`), then start a job after writes have committed:
+
+```bash
+# non-blocking: returns { jobId, scopeId, concurrency, mode, status: "running" }
+curl -X POST http://127.0.0.1:8787/v1/enrich \
+  -H "X-API-Key: $CORTEX_API_KEY" \
+  -d '{"scope":"team_platform","mode":"full","concurrency":16}'
+
+# poll by job id (or ?scope= for the latest job)
+curl "http://127.0.0.1:8787/v1/enrich/status?jobId=enrich_01H"
+```
+
+`CORTEX_AUTO_ENRICH=on` fires the same job after each completed ingest. `mode: "communities"`
+rebuilds only phase 3; the default `"full"` runs all three. A second `POST` while a job is
+running re-attaches (`alreadyRunning: true`) instead of starting a duplicate. Status reports
+`phase`, `totalChunks`, `processedChunks`, `skippedChunks`, `failedChunks`, token counts and
+current `counts` (`entities`, `relations`, `communitySummaries`).
+
+### Phase 1 — parallel chunk extraction
+
+`concurrency` workers pull batches of 1–3 chunks from the **same source document** per prompt,
+so pronoun and alias context survives the batching. Each batch returns strict JSON: typed
+entities (`Person`, `Organization`, `Work`, `Product`, `Concept`, `Event`, `Technology`,
+`Location`) with a terse grounded description and verbatim aliases, directed typed relations
+(`FOUNDED`, `CREATED_BY`, `COLLECTED`, `HOSTS`, `COLLABORATES_WITH`, `USES`, `PART_OF`,
+`DISCUSSES`) anchored to those entities, and atomic beliefs with verbatim quotes written
+through `assertBelief`. A non-verbatim quote rejects only its operation
+(`quote_not_verbatim`), never the batch.
+
+Work is tracked in `enrichment_state` keyed by `(evidence_id, content_hash, model_id)`. A re-run
+after a model change, a document edit or a crash processes only new or changed chunks; unchanged
+chunks count `skipped` and are never re-billed. Every node and edge stores its
+`source_evidence_ids_json` plus the `builder_model`, `builder_endpoint` and producing
+`content_hash` — never values parsed from model output.
+
+### Phase 2 — alias resolution and noise pruning
+
+`entity_aliases` maps each normalised surface form to one canonical entity. Aliases merge when
+established by a cited `merge_entities` belief or an exact normalised-key match — never by string
+similarity alone — and a merge **rewires edges** and unions claim sets, so no edge or provenance is
+lost. `lookupEntity()` and `recall()` resolve either name to the canonical id and report the matched
+alias, so `"MOCA"` and `"Museum of Crypto Art"` land on one node. Separators, bare captions,
+metadata lines and single-token non-entities are pruned deterministically with an attributable
+`noise_reason`.
+
+### Phase 3 — parallel community summarisation
+
+Deterministic label propagation (fixed seed, ties broken by node id) partitions entities into
+communities, then the clusters are summarised across the same concurrency pool. Each digest is a
+`community_summaries` row — `title`, thematic `summary`, `entityNames`, `evidenceIds`, `size`,
+`cohesion` — **and** a governed `kind: "community"` belief citing at least one evidence id per
+member claim (`derived_from` strict to member evidence, weak to member entities,
+`integrityLevel = min(parents)`). MemoRepair lineage records the predecessor digest and the edge
+delta that triggered a rebuild, so a later retraction withdraws or rebuilds exactly that digest
+from surviving support. Recompute is incremental (edge delta > 5% or daily); a full rebuild is a
+custom job, and a community never mixes scopes.
+
+### Claim-set provenance across `forget()`
+
+Entities and relations store support as a **claim set**, not one parent. `forget()` (or a document
+update that supersedes a chunk) removes that evidence id from every affected
+`source_evidence_ids_json` and deletes an LLM-derived node or edge only when **zero** supporting
+active evidence ids remain. If three documents mention the same organisation, forgetting one keeps
+the entity, its description and the other two citations; only its exclusive claims disappear.
+With one supporter the node is deleted; with two it survives with one citation.
+
 ## Personalized PageRank in recall
 
 The graph arm runs only during recall, fused with the other four arms:
@@ -200,20 +273,23 @@ loop, then the shortlist is re-scored in exact float32/int8 cosine. Graph seeds 
 seeds therefore come from the same scope-partitioned cache, and the cache is a pure cache —
 SQLite remains authoritative and every write/eviction updates it.
 
-## Optional `/v1/rerank` on the fused head
+## Rerank on the fused head
 
-When a server is configured with `CORTEX_RERANK=on`, a recall request may pass
-`rerank: true`. The reranker sees the fused head only (≤ 30 candidates), reorders it, and
-can change which items clear the relevance floor — it cannot add, drop or change `k`:
+Tier A ships a built-in CPU cross-feature reranker, on by default (`CORTEX_RERANK_MODEL=cpu`,
+zero keys, zero sockets). Setting `CORTEX_RERANK_MODEL=<model>` moves rerank to
+`POST {base}/rerank` (Tier B) at zero ingest cost. `rerank` defaults to true whenever a
+reranker resolves; pass `rerank: false` to opt out per call. The reranker sees the fused head
+only (≤ 30 candidates), reorders it, and can change which items clear the relevance floor — it
+cannot add, drop or change `k`:
 
 ```json
-{ "query": "which auth flow did we approve?", "rerank": true }
+{ "query": "which auth flow did we approve?", "rerank": false }
 ```
 
-The result reports `stats.reranked` and `stats.rerankMs`. A timeout, 429 or malformed
-response keeps the fused order and reports `reranked: false`: rerank is a quality knob, not
-a correctness dependency. Rerank is off by default because the fused order is inside the
-50 ms envelope and a cross-encoder is not.
+The result reports `stats.reranked` and `stats.rerankMs`. A timeout, 429 or malformed response
+falls back to the CPU reranker, records the fallback, and flips the light to degraded rather
+than false-green: rerank is a quality knob, not a correctness dependency. The CPU reranker
+keeps the fused order inside the 50 ms envelope; a cross-encoder adds latency to opted-in calls.
 
 ## Implicit contradictions via `/v1/decisions`
 
@@ -291,9 +367,13 @@ dangling citation. Report that to the user — it is information, not an error.
 
 Entity nodes are created or matched during `cortex_assert` from `entities[]` and
 `relations[]`. Matching is deterministic on normalized names and aliases, with
-confusable folding, not an LLM guess at query time. When two entities should merge, do it
-explicitly (curator action in `org` scopes); a merge rewrites evidence mentions and
-records the merge in the audit log.
+confusable folding, not an LLM guess at query time. Enrichment adds a terse
+`description` to entities and relations (grounded in the citing chunk, capped at 600
+characters), a verbatim `aliases_json` set (up to 16 aliases per entity), and one
+`entity_aliases` row per normalised surface form so both `cortex_entity_lookup` and
+`GET /v1/graph/entity` resolve any alias to the canonical node. When two entities should
+merge, do it explicitly (curator action in `org` scopes); a merge rewrites evidence
+mentions, unions claim sets and records the merge in the audit log.
 
 ## Scope boundaries
 
@@ -311,13 +391,16 @@ a key with both scopes and an explicit `scope_ids` list.
 | `connectedOnly` (core) | true | Drop isolated nodes so only real edges render |
 | neighborhood `limit` | 30 (max 100) | One-hop fan-out per click |
 | Auto-KG `minCooccurrence` | 2 | Pairs below this are not promoted as relations |
+| Enrichment concurrency | `CORTEX_INGEST_CONCURRENCY` (2, max 64) | Parallel extraction and community workers; the engine never exceeds it |
+| Enrichment `chunksPerCall` | 2 (1–4) | Adjacent same-document chunks per extraction prompt |
+| Community recompute | edge delta > 5% or daily | Incremental Phase 3 rebuild; full rebuild is a custom job |
 | `as_of` | now | Bi-temporal filter on `valid_at` |
 | `include_evidence` | true for `why`, false otherwise | Payload size |
 | `k` (recall) | 8 | Seeds and fused result count |
 | PPR `d` | 0.5 | Fixed by the recall contract |
 | PPR iterations | 20–30 max, `1e-6` tolerance | Deterministic |
 | PPR ego-graph caps | 24 seeds / 8 entities / 180 nodes / 480 edges | Bounds the arm at ~2 ms |
-| `rerank` (recall) | false | Opt-in fused-head rerank; reports `rerankMs` |
+| `rerank` (recall) | true when a reranker resolves | Fused-head rerank; opt out per call, reports `rerankMs` |
 | `detectImplicitConflicts` | true when `CORTEX_DECISION_*` is set | Demotion-only contradiction gate |
 
 ## Failure modes
@@ -330,6 +413,8 @@ a key with both scopes and an explicit `scope_ids` list.
 | Beliefs missing after a forget | Retracted by cascade | Inspect `survived` vs `invalidated` |
 | `derivation_scope_mismatch` | Cross-scope assert | Record the parent evidence in the same scope |
 | Duplicate entities | No alias set, or merge needed | Add aliases at assert time, or curator merge |
+| `llm_ingestion_not_configured` on `POST /v1/enrich` | No ingest role resolved | Set `CORTEX_INGEST_MODEL` (and the shared provider pair) |
+| Entity survives a forget you expected to delete it | Other evidence still supports its claim set | Inspect `source_evidence_ids_json`; only exclusive claims were removed |
 | PPR arm absent | No entity mentions resolved | Add `entities[]` to asserts so seeds exist |
 | Same-key conflict shows `contested`, cross-key one does not | No decision model configured | Set `CORTEX_DECISION_*`; the vector prefilter needs an embedder |
-| `reranked: false` with a configured reranker | Timeout, 429 or malformed output | Fused order is intact; check `stats.rerankMs` and the endpoint |
+| `reranked: false` with a configured reranker | Rerank disabled per call, or the endpoint failed and the CPU fallback ran | Fused order is intact; check `stats.rerankMs` and the endpoint |
