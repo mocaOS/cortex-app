@@ -435,12 +435,14 @@ const RECOGNITION_MAX_BOOST = 0.2;
  * `detectCommunities()` a public API, so the graph is capped by node/edge
  * count rather than being allowed to grow with the corpus.
  */
-const COMMUNITY_MAX_ENTITY_NODES = 2500;
-const COMMUNITY_MAX_EVIDENCE_NODES = 6000;
-const COMMUNITY_MAX_EDGES = 80_000;
-const COMMUNITY_MAX_AUTO_ROWS = 60_000;
+const COMMUNITY_MAX_ENTITY_NODES = 60_000;
+const COMMUNITY_MAX_EVIDENCE_NODES = 20_000;
+const COMMUNITY_MAX_EDGES = 700_000;
+const COMMUNITY_MAX_AUTO_ROWS = 400_000;
 const COMMUNITY_MAX_LABEL_PROPAGATION = 15;
-const INSPECT_COMMUNITY_LIMIT = 12;
+/** Full detection cap; `/ui` receives the largest {@link INSPECT_COMMUNITY_LIMIT}. */
+const COMMUNITY_DETECT_LIMIT = 500;
+const INSPECT_COMMUNITY_LIMIT = 24;
 /**
  * Auto-KG promotion bounds (`promoteAutoGraph`).
  *
@@ -1077,6 +1079,16 @@ export class CortexEngine {
   private readonly communityCache = new Map<
     string,
     { signature: string; byEvidence: Map<string, string> }
+  >();
+  /**
+   * Memoized community view for `graphInspect()`, keyed by the same graph-shape
+   * signature. Detection over a 50k-entity / 500k-relation corpus costs seconds,
+   * and `/ui` reloads the graph after every ingest; the signature makes the
+   * first load pay it once and every unchanged reload 0 ms.
+   */
+  private readonly communityViewCache = new Map<
+    string,
+    { signature: string; total: number; summaries: ReturnType<typeof summarizeCommunities> }
   >();
 
   constructor(options: CortexEngineOptions = {}) {
@@ -5860,6 +5872,7 @@ export class CortexEngine {
   } {
     const nodes = new Map<string, CommunityGraphNode>();
     const edges: CommunityGraphEdge[] = [];
+    const entityIdByName = new Map<string, string>();
     const entityCount = { value: 0 };
     const evidenceCount = { value: 0 };
     const addEntity = (id: string, label: string): boolean => {
@@ -5882,17 +5895,28 @@ export class CortexEngine {
       edges.push({ source, target, weight });
     };
 
-    for (const row of this.writeGateway.all<{ id: string; name: string }>(
-      "SELECT id, name FROM entities WHERE scope_id = ? ORDER BY id",
+    for (const row of this.writeGateway.all<{
+      id: string;
+      name: string;
+      normalized_name: string;
+    }>(
+      "SELECT id, name, normalized_name FROM entities WHERE scope_id = ? ORDER BY id",
       [scopeId],
     )) {
-      addEntity(row.id, row.name);
+      if (addEntity(row.id, row.name)) entityIdByName.set(row.normalized_name, row.id);
     }
     for (const row of this.writeGateway.all<{
       from_entity_id: string;
       to_entity_id: string;
       weight: number | null;
-    }>("SELECT from_entity_id, to_entity_id, weight FROM relations WHERE scope_id = ?", [scopeId])) {
+    }>(
+      // Communities describe themes, so the graph they are detected on is the
+      // evidence↔entity bipartite layer. The `co_occurs` projection is derived
+      // from that layer and, on a large corpus, is a dense hairball that merges
+      // every topic into one label. Curated (non-co-occurrence) relations stay.
+      "SELECT from_entity_id, to_entity_id, weight FROM relations WHERE scope_id = ? AND predicate <> 'co_occurs'",
+      [scopeId],
+    )) {
       addEntity(row.from_entity_id, row.from_entity_id);
       addEntity(row.to_entity_id, row.to_entity_id);
       addEdge(row.from_entity_id, row.to_entity_id, row.weight ?? 1);
@@ -5921,11 +5945,14 @@ export class CortexEngine {
          JOIN auto_entity_stats s
            ON s.scope_id = l.scope_id AND s.normalized_name = l.normalized_name
         WHERE l.scope_id = ? AND s.doc_freq >= 2
-        ORDER BY l.normalized_name, l.owner_id
+        ORDER BY s.doc_freq DESC, l.normalized_name, l.owner_id
         LIMIT ${COMMUNITY_MAX_AUTO_ROWS}`,
       [scopeId],
     )) {
-      const entityNodeId = `${AUTO_NODE_PREFIX}${row.normalized_name}`;
+      // A promoted entity already has a curated node; reuse it instead of
+      // adding a second node for the same name through the auto prefix.
+      const entityNodeId =
+        entityIdByName.get(row.normalized_name) ?? `${AUTO_NODE_PREFIX}${row.normalized_name}`;
       if (!addEntity(entityNodeId, row.display_name)) continue;
       if (!addEvidence(row.owner_id)) continue;
       addEdge(entityNodeId, row.owner_id, row.weight > 0 ? row.weight : 1);
@@ -6255,18 +6282,34 @@ export class CortexEngine {
         autoEntityLinks: count("auto_entity_links"),
         tombstones: count("tombstones"),
         derivations: count("derivations"),
+        communities: 0,
       },
     };
     // Real graph communities, so the `/ui` Inspector's Community Clusters view
-    // renders detected themes instead of an empty placeholder.
-    const communities = summarizeCommunities(
-      detectCommunities(this.buildCommunityGraph(scope.id), {
-        maxIterations: COMMUNITY_MAX_LABEL_PROPAGATION,
-      }),
-      8,
-      6,
-    ).slice(0, INSPECT_COMMUNITY_LIMIT);
-    if (communities.length > 0) result.communities = communities;
+    // renders detected themes instead of an empty placeholder. Detection is
+    // memoized by graph signature; the full count is reported even though the
+    // inspector only receives the largest INSPECT_COMMUNITY_LIMIT summaries.
+    try {
+      const signature = this.communitySignature(scope.id);
+      let view = this.communityViewCache.get(scope.id);
+      if (!view || view.signature !== signature) {
+        const detected = detectCommunities(this.buildCommunityGraph(scope.id), {
+          maxIterations: COMMUNITY_MAX_LABEL_PROPAGATION,
+          maxCommunities: COMMUNITY_DETECT_LIMIT,
+        });
+        view = {
+          signature,
+          total: detected.length,
+          summaries: summarizeCommunities(detected, 8, 6),
+        };
+        this.communityViewCache.set(scope.id, view);
+      }
+      result.stats.communities = view.total;
+      const communities = view.summaries.slice(0, INSPECT_COMMUNITY_LIMIT);
+      if (communities.length > 0) result.communities = communities;
+    } catch {
+      // Community detection is an optional view signal; the graph still renders.
+    }
 
     const normalizedQuery = normalizeValueText(typeof query === "string" ? query : (query?.entity ?? ""));
     if (normalizedQuery.length > 0) {

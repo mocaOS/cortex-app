@@ -631,6 +631,8 @@ export interface GraphInspectResult {
     autoEntityLinks: number;
     tombstones: number;
     derivations: number;
+    /** Total thematic communities detected over the graph (not just the returned head). */
+    communities: number;
   };
 }
 
