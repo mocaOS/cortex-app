@@ -34,6 +34,8 @@ export interface RenderChatOptions {
   mode?: "zero-key-local" | "live-pi-sdk" | "remote";
   defaultScopeId?: string;
   scopes?: ChatScopeView[];
+  presets?: typeof PRESETS;
+  suggestions?: typeof SUGGESTED_QUESTIONS;
 }
 
 const HTML_ESCAPES: Record<string, string> = {
@@ -103,8 +105,8 @@ export function renderChatHtml(options: RenderChatOptions = {}): string {
     mode,
     defaultScopeId,
     scopes,
-    presets: PRESETS,
-    suggestions: SUGGESTED_QUESTIONS,
+    presets: options.presets ?? PRESETS,
+    suggestions: options.suggestions ?? SUGGESTED_QUESTIONS,
   });
   const modeLabel =
     mode === "live-pi-sdk" ? "PI SDK LIVE" : mode === "remote" ? "REMOTE GRAPH" : "ZERO-KEY LOCAL";

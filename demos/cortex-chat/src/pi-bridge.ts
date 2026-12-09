@@ -172,13 +172,21 @@ export function selectGrounded(
     if (df > 0 && df <= ceiling) decisive.push(token);
   }
   const scored: ScoredItem[] = [];
+  // When the query's content words all appear in most recall candidates (a
+  // narrow remote recall set, or a topic-dense corpus), no token clears the
+  // "decisive" frequency ceiling. Grounding must still work: fall back to every
+  // query token that occurs at least once in the candidates.
+  const groundingTokens =
+    decisive.length > 0
+      ? decisive
+      : tokens.filter((token) => (frequency.get(token) ?? 0) > 0);
   for (const item of items) {
     const text = haystack(item);
     let matches = 0;
     let weight = 0;
     let decisiveHits = 0;
     for (const token of tokens) if (text.includes(token)) matches += 1;
-    for (const token of decisive) {
+    for (const token of groundingTokens) {
       if (!text.includes(token)) continue;
       decisiveHits += 1;
       // Rare tokens carry more grounding weight than corpus-wide ones.

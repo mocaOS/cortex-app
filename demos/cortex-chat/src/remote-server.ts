@@ -25,8 +25,77 @@ import {
   type SourceRef,
 } from "./pi-bridge.ts";
 import type { RecallItem, RecallResponse } from "@mocaos/cortex-core";
+import type { Preset, SuggestedQuestion } from "./ui/presets.ts";
 
 export const REMOTE_CHAT_VERSION = "2.0.0-alpha.1";
+
+const REMOTE_PRESETS: Preset[] = [
+  {
+    id: "cortex",
+    name: "Cortex",
+    description:
+      "Answers from the institution's signed graph, with citations and an honest abstention when the evidence is thin.",
+    starters: [
+      "What are the main themes in this corpus?",
+      "Summarize the most recent document in this scope.",
+    ],
+  },
+  {
+    id: "research-analyst",
+    name: "Research Analyst",
+    description:
+      "Multi-pass synthesis across documents and communities, with explicit gaps and dissent.",
+    starters: [
+      "Trace how the main topics connect across documents.",
+      "Which claims are supported by more than one source?",
+    ],
+  },
+  {
+    id: "corpus-explorer",
+    name: "Corpus Explorer",
+    description: "Themes, entities, coverage and the shape of the graph rather than one answer.",
+    starters: [
+      "Which people and organizations appear most often?",
+      "What topics does this corpus cover best, and what is missing?",
+    ],
+  },
+  {
+    id: "fact-checker",
+    name: "Fact Checker",
+    description: "Checks one claim against the signed evidence and cites the verbatim passage.",
+    starters: [
+      "Check this claim against the corpus: ",
+      "What evidence supports the most frequently repeated statement?",
+    ],
+  },
+];
+
+const REMOTE_SUGGESTIONS: SuggestedQuestion[] = [
+  {
+    id: "themes",
+    eyebrow: "CORPUS",
+    label: "Map the main themes",
+    question: "What are the main themes in this corpus, and which documents support each?",
+  },
+  {
+    id: "entities",
+    eyebrow: "ENTITIES",
+    label: "People and organizations",
+    question: "Which people and organizations appear most often, and in what context?",
+  },
+  {
+    id: "deep-trace",
+    eyebrow: "DEEP RESEARCH",
+    label: "Trace a topic across documents",
+    question: "Trace how NFT art is discussed across the corpus, citing the strongest passages.",
+  },
+  {
+    id: "fact-check",
+    eyebrow: "FACT CHECK",
+    label: "Verify one claim",
+    question: "Which statement in the corpus has the strongest evidence, and what exactly does it say?",
+  },
+];
 
 type Json = Record<string, unknown>;
 
@@ -571,6 +640,8 @@ export async function startRemoteChatServer(): Promise<void> {
         mode: "remote",
         defaultScopeId: options.defaultScopeId,
         scopes: views,
+        presets: REMOTE_PRESETS,
+        suggestions: REMOTE_SUGGESTIONS,
       });
       return new Response(html, {
         status: 200,
