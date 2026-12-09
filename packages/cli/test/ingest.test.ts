@@ -184,7 +184,7 @@ describe("POST /v1/ingest/batch", () => {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        files: Array.from({ length: 501 }, (_, index) => ({
+        files: Array.from({ length: 2_001 }, (_, index) => ({
           name: `f-${index}.md`,
           text: `doc ${index}`,
         })),
