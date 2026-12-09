@@ -322,6 +322,7 @@ export const CLIENT_GRAPH = `
     var stats = (graphResult && graphResult.stats) || {};
     var items = (recallResult && recallResult.items) || [];
     var rows = [
+      ['DOCUMENTS', stats.documents !== undefined ? stats.documents : '—'],
       ['EVIDENCE', stats.evidence !== undefined ? stats.evidence : items.filter(function (i) { return i.type === 'evidence'; }).length],
       ['BELIEFS', stats.beliefs !== undefined ? stats.beliefs : '—'],
       ['ENTITIES', stats.entities !== undefined ? stats.entities : '—'],

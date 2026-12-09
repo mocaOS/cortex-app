@@ -627,6 +627,8 @@ export interface GraphInspectResult {
   }>;
   stats: {
     evidence: number;
+    /** Distinct active source documents behind the evidence chunks. */
+    documents: number;
     beliefs: number;
     entities: number;
     relations: number;
