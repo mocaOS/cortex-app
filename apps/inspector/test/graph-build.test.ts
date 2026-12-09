@@ -38,7 +38,7 @@ describe("build knowledge graph panel", () => {
     expect(html).toContain('value="20000"');
     expect(html).toContain("BUILD KNOWLEDGE GRAPH");
     expect(html).toContain("zero-LLM Auto-KG entities");
-    expect(html).toContain("it is idempotent");
+    expect(html).toContain("idempotent, safe to repeat");
     // The panel sits inside View 05 and before the upload panels.
     const viewIndex = html.indexOf('id="view-ingest"');
     const panelIndex = html.indexOf('id="graph-build-title"');

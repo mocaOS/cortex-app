@@ -402,7 +402,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
         <span class="badge badge--type">POST /v1/graph/build</span>
       </div>
       <div class="panel__body">
-        <p class="small muted">Promotes the zero-LLM Auto-KG entities and co-occurrence relations into the visible graph. Repeat after new ingests; it is idempotent.</p>
+        <p class="small muted">Promotes the zero-LLM Auto-KG entities and co-occurrence relations into the visible graph. Every completed ingest builds the default head automatically; raise the caps here to grow a fuller graph (idempotent, safe to repeat).</p>
         <div class="toolbar">
           <label class="field" style="flex:1 1 160px">
             <span class="field__label">Max entities</span>

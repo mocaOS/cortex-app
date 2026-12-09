@@ -151,6 +151,16 @@ describe("POST /v1/ingest/batch", () => {
     expect(job.processedFiles).toBe(5);
     expect(job.failedFiles).toBe(0);
     expect(job.evidenceCount).toBeGreaterThanOrEqual(5);
+    // Ingest promotes the Auto-KG head into the visible graph in the same job.
+    expect(job.graphEntities).toBeGreaterThan(0);
+    expect(job.graphRelations).toBeGreaterThanOrEqual(0);
+    expect(job.graphBuildError).toBeUndefined();
+    const graph = await call(
+      runtime.url,
+      "GET",
+      `/v1/graph?scope=${encodeURIComponent(DEFAULT_PRIVATE_SCOPE_ID)}`,
+    );
+    expect((graph.stats as Json).entities).toBeGreaterThan(0);
 
     const jobs = await call(runtime.url, "GET", "/v1/ingest/jobs");
     expect(jobs.success).toBe(true);

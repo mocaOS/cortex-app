@@ -1765,6 +1765,14 @@ export interface IngestJob {
   finishedAt?: number;
   sourcePath?: string;
   errors: IngestJobError[];
+  /** Auto-KG entities newly promoted into the visible graph by this job. */
+  graphEntities?: number;
+  /** Auto-KG co-occurrence relations newly promoted into the visible graph. */
+  graphRelations?: number;
+  /** Wall-clock time of the post-ingest graph promotion. */
+  graphBuildElapsedMs?: number;
+  /** Set when graph promotion failed; the evidence itself is still committed. */
+  graphBuildError?: string;
 }
 
 interface IngestUploadFile {
@@ -2045,6 +2053,18 @@ async function runIngestJob(
       }
     }
     await flush();
+    // Ingest ends at the visible graph, not at raw evidence: promote the head of
+    // the freshly written Auto-KG layer so `/ui` and `/v1/graph` show entities
+    // and relations without a separate manual step. Idempotent and bounded; a
+    // promotion failure must not fail the evidence commit.
+    try {
+      const graph = ctx.engine.promoteAutoGraph(job.scopeId);
+      job.graphEntities = graph.entities;
+      job.graphRelations = graph.relations;
+      job.graphBuildElapsedMs = graph.elapsedMs;
+    } catch (error) {
+      job.graphBuildError = error instanceof Error ? error.message : String(error);
+    }
     job.status = "completed";
   } catch (error) {
     job.status = "failed";

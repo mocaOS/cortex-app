@@ -310,7 +310,7 @@ export const CLIENT_INGEST = `
         stopIngestPolling();
         loadIngestJobs();
         if (status === 'completed') {
-          notify('ok', 'INGEST COMPLETE · ' + (job.evidenceCount || 0) + ' EVIDENCE · ' + (job.failedFiles || 0) + ' FAILED');
+          notify('ok', 'INGEST COMPLETE · ' + (job.evidenceCount || 0) + ' EVIDENCE · +' + (job.graphEntities || 0) + ' ENTITIES · +' + (job.graphRelations || 0) + ' RELATIONS');
         } else {
           notify('error', 'INGEST FAILED · ' + (job.errors && job.errors.length ? job.errors[0].message : 'see job results'));
         }
@@ -342,7 +342,7 @@ export const CLIENT_INGEST = `
     if (!host) return;
     clear(host);
     var strip = el('div', 'stats-strip');
-    [['PROCESSED', processed], ['EVIDENCE', job.evidenceCount || 0], ['FAILED', job.failedFiles || 0], ['DUPLICATES', job.duplicateFiles || 0], ['BLOCKED', job.blockedFiles || 0], ['BYTES', ingestBytesLabel(job.bytes || 0)]].forEach(function (row) {
+    [['PROCESSED', processed], ['EVIDENCE', job.evidenceCount || 0], ['GRAPH ENT', job.graphEntities === undefined ? '—' : job.graphEntities], ['GRAPH REL', job.graphRelations === undefined ? '—' : job.graphRelations], ['FAILED', job.failedFiles || 0], ['DUPLICATES', job.duplicateFiles || 0], ['BLOCKED', job.blockedFiles || 0], ['BYTES', ingestBytesLabel(job.bytes || 0)]].forEach(function (row) {
       var stat = el('div', 'stat');
       stat.appendChild(el('div', 'stat__label', row[0]));
       stat.appendChild(el('div', 'stat__value', row[1]));
@@ -356,6 +356,9 @@ export const CLIENT_INGEST = `
       ['STARTED', formatTime(job.startedAt)],
       ['FINISHED', formatTime(job.finishedAt)]
     ]));
+    if (job.graphBuildError) {
+      host.appendChild(el('p', 'small muted', 'GRAPH BUILD WARNING · ' + job.graphBuildError));
+    }
     var errors = Array.isArray(job.errors) ? job.errors : [];
     host.appendChild(el('h3', 'section-label', 'ERRORS · ' + errors.length));
     if (!errors.length) {
