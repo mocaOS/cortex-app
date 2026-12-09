@@ -385,7 +385,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       <div>
         <p class="eyebrow">05 / BULK INGEST</p>
         <h2 class="view__title">Bring the corpus in.</h2>
-        <p class="view__sub">Upload up to 500 files per batch (20 MB each, 250 MB per job) or point the daemon at an allowlisted server directory. Files are parsed to clean Markdown, chunked when long, and written as signed evidence in atomic batches of 100 — watch progress live, then refresh the graph to compare it with your team graph.</p>
+        <p class="view__sub">Upload up to 2,000 files per batch (20 MB each, 250 MB per job) or point the daemon at an allowlisted server directory. The browser batches large selections into 100-file chunks automatically. Files are parsed to clean Markdown, chunked when long, and written as signed evidence in atomic batches of 100 — watch progress live, then refresh the graph to compare it with your team graph.</p>
       </div>
       <div class="toolbar">
         <label class="toggle toggle--compact">

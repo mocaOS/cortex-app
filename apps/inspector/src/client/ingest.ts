@@ -11,6 +11,9 @@ export const CLIENT_INGEST = `
   var ingestFiles = [];
   var ingestPollTimer = 0;
   var ingestActiveJob = '';
+  var INGEST_MAX_FILES = 2000;
+  var INGEST_BATCH_FILES = 100;
+  var INGEST_BATCH_BYTES = 6 * 1024 * 1024;
 
   function safeIngestName(name) {
     var value = String(name === undefined || name === null ? '' : name);
@@ -135,20 +138,101 @@ export const CLIENT_INGEST = `
 
   function startIngestUpload() {
     if (!ingestFiles.length) return;
-    if (ingestFiles.length > 500) {
-      notify('error', 'MAX 500 FILES PER UPLOAD · SELECT A SMALLER BATCH');
+    if (ingestFiles.length > INGEST_MAX_FILES) {
+      notify('error', 'MAX 2,000 FILES PER UPLOAD · SELECT A SMALLER BATCH');
       return;
     }
-    var form = new FormData();
+    var batches = [];
+    var current = [];
+    var currentBytes = 0;
     ingestFiles.forEach(function (entry) {
-      form.append('files', entry.file, entry.path || entry.file.name);
+      var size = entry.file.size || 0;
+      if (current.length >= INGEST_BATCH_FILES || (current.length > 0 && currentBytes + size > INGEST_BATCH_BYTES)) {
+        batches.push(current);
+        current = [];
+        currentBytes = 0;
+      }
+      current.push(entry);
+      currentBytes += size;
     });
-    form.append('scopeId', scopeValue());
-    var chunk = $('ingest-chunk');
-    if (chunk && chunk.checked) form.append('chunk', 'true');
+    if (current.length) batches.push(current);
+    var chunkBox = $('ingest-chunk');
+    var chunk = chunkBox && chunkBox.checked;
+    var scopeId = scopeValue();
     var start = $('ingest-start');
     if (start) start.disabled = true;
-    postIngest('/v1/ingest/batch', { method: 'POST', body: form });
+    var totalEvidence = 0;
+    var totalFailed = 0;
+    var index = 0;
+    function nextBatch() {
+      if (index >= batches.length) {
+        notify('ok', 'INGEST COMPLETE · ' + totalEvidence + ' EVIDENCE · ' + totalFailed + ' FAILED');
+        if (start) start.disabled = false;
+        loadIngestJobs();
+        return;
+      }
+      var batch = batches[index];
+      index += 1;
+      notify('ok', 'BATCH ' + index + '/' + batches.length + ' · ' + batch.length + ' FILES');
+      submitIngestBatch(batch, scopeId, chunk).then(function (job) {
+        totalEvidence += job.evidenceCount || 0;
+        totalFailed += job.failedFiles || 0;
+        nextBatch();
+      }).catch(function (error) {
+        notify('error', 'BATCH ' + index + ' FAILED · ' + (error && error.message ? error.message : 'unknown'));
+        if (start) start.disabled = false;
+        loadIngestJobs();
+      });
+    }
+    nextBatch();
+  }
+
+  function submitIngestBatch(batch, scopeId, chunk) {
+    var form = new FormData();
+    batch.forEach(function (entry) {
+      form.append('files', entry.file, entry.path || entry.file.name);
+    });
+    form.append('scopeId', scopeId);
+    if (chunk) form.append('chunk', 'true');
+    return fetch(apiBase() + '/v1/ingest/batch', { method: 'POST', body: form })
+      .then(function (response) {
+        return response.text().then(function (text) {
+          var data = null;
+          if (text) {
+            try { data = JSON.parse(text); } catch (err) { data = null; }
+          }
+          if (!response.ok) {
+            throw new Error(data && (data.error || data.message) ? (data.error || data.message) : 'HTTP ' + response.status);
+          }
+          if (!data || !data.jobId) throw new Error('daemon did not return a jobId');
+          return waitForIngestJob(String(data.jobId));
+        });
+      });
+  }
+
+  function waitForIngestJob(jobId) {
+    return new Promise(function (resolve, reject) {
+      var attempts = 0;
+      var timer = window.setInterval(function () {
+        attempts += 1;
+        fetch(apiBase() + '/v1/ingest/status?jobId=' + enc(jobId))
+          .then(function (response) { return response.json(); })
+          .then(function (job) {
+            renderIngestJob(job);
+            if (job && (job.status === 'completed' || job.status === 'failed')) {
+              window.clearInterval(timer);
+              resolve(job);
+            } else if (attempts > 1200) {
+              window.clearInterval(timer);
+              reject(new Error('ingest job timed out'));
+            }
+          })
+          .catch(function (error) {
+            window.clearInterval(timer);
+            reject(error);
+          });
+      }, 500);
+    });
   }
 
   function startIngestDirectory() {

@@ -1694,7 +1694,7 @@ export function listDeletionReceipts(ctx: CortexHttpContext, scopeId: string): D
 const INGEST_CHUNK_THRESHOLD = 2_000;
 const INGEST_MAX_FILE_BYTES = 20_000_000;
 const INGEST_MAX_TOTAL_BYTES = 250 * 1024 * 1024;
-const INGEST_MAX_UPLOAD_FILES = 500;
+const INGEST_MAX_UPLOAD_FILES = 2_000;
 const INGEST_MAX_DIR_FILES = 10_000;
 const INGEST_BATCH_SIZE = 100;
 /** Multipart framing needs a little headroom above the 250 MiB payload cap. */
