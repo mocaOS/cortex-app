@@ -2,12 +2,14 @@
 # Build:  docker build -f deploy/coolify/Dockerfile.chat .
 # Run:    docker run -p 3030:3030 -e PORT=3030 cortex-chat
 FROM docker.io/oven/bun:1.2.22-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY . .
 RUN bun install
 RUN bun build demos/cortex-chat/src/server.ts --target bun --outfile /out/chat.js --external "@huggingface/transformers" --external "onnxruntime-node"
 
 FROM docker.io/oven/bun:1.2.22-slim
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /out/chat.js /app/chat.js
 EXPOSE 3030

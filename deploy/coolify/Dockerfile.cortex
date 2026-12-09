@@ -2,12 +2,14 @@
 # Build:  docker build -f deploy/coolify/Dockerfile.cortex .
 # Run:    docker run -p 8787:8787 -v cortex-data:/data cortex-v2
 FROM docker.io/oven/bun:1.2.22-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY . .
 RUN bun install
 RUN bun build packages/cli/src/bin.ts --target bun --outfile /out/cortex.js --external "@huggingface/transformers" --external "onnxruntime-node"
 
 FROM docker.io/oven/bun:1.2.22-slim
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /out/cortex.js /app/cortex.js
 RUN mkdir -p /data
