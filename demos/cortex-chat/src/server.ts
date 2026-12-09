@@ -1005,26 +1005,31 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
 
 /** Runtime entry point: `bun run src/server.ts`. */
 if (import.meta.main) {
-  const port = Number(process.env.PORT ?? DEFAULT_PORT);
-  const app = await createChatApp();
-  const server = Bun.serve({
-    port,
-    fetch: app.handler,
-    // SSE + real Pi SDK calls can exceed the default 10s idle timeout.
-    idleTimeout: 120,
-  });
-  const modeLabel = app.mode === "live-pi-sdk" ? "PI SDK LIVE" : "ZERO-KEY LOCAL";
-  console.log(`cortex-chat v${CHAT_VERSION} · ${modeLabel} · http://localhost:${server.port}`);
-  await app.ready;
-  console.log(`scopes: ${app.engine.listScopes().map((scope) => scope.id).join(", ")}`);
-  console.log(`mcp: POST http://localhost:${server.port}/mcp (Streamable HTTP, stateless)`);
-  const shutdown = (): void => {
-    server.stop(true);
-    app.close();
-    process.exit(0);
-  };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  if (process.env.CORTEX_CHAT_CORTEX_URL) {
+    const { startRemoteChatServer } = await import("./remote-server.ts");
+    await startRemoteChatServer();
+  } else {
+    const port = Number(process.env.PORT ?? DEFAULT_PORT);
+    const app = await createChatApp();
+    const server = Bun.serve({
+      port,
+      fetch: app.handler,
+      // SSE + real Pi SDK calls can exceed the default 10s idle timeout.
+      idleTimeout: 120,
+    });
+    const modeLabel = app.mode === "live-pi-sdk" ? "PI SDK LIVE" : "ZERO-KEY LOCAL";
+    console.log(`cortex-chat v${CHAT_VERSION} · ${modeLabel} · http://localhost:${server.port}`);
+    await app.ready;
+    console.log(`scopes: ${app.engine.listScopes().map((scope) => scope.id).join(", ")}`);
+    console.log(`mcp: POST http://localhost:${server.port}/mcp (Streamable HTTP, stateless)`);
+    const shutdown = (): void => {
+      server.stop(true);
+      app.close();
+      process.exit(0);
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+  }
 }
 
 export type { RecallResponse, SourceRef };

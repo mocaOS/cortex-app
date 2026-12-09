@@ -108,6 +108,7 @@ import {
   type ScopeKind,
   type ScopePolicy,
   type ScopeRecord,
+  type ScopeStatsRecord,
   type Standing,
   type SyncBundle,
   type SyncImportResult,
@@ -1270,6 +1271,40 @@ export class CortexEngine {
 
   listScopes(): ScopeRecord[] {
     return this.writeGateway.listScopes().map((scope) => this.toScopeRecord(scope));
+  }
+
+  /** Scope records plus cheap counts for pickers, chat sidebars and CLIs. */
+  scopeStats(): ScopeStatsRecord[] {
+    return this.listScopes().map((scope) => {
+      const row = this.writeGateway.get<{
+        evidence: number;
+        retracted: number;
+        beliefs: number;
+        contested: number;
+        entities: number;
+        relations: number;
+      }>(
+        `SELECT
+           (SELECT COUNT(*) FROM evidence WHERE scope_id = ? AND status = 'active') AS evidence,
+           (SELECT COUNT(*) FROM evidence WHERE scope_id = ? AND status <> 'active') AS retracted,
+           (SELECT COUNT(*) FROM beliefs WHERE scope_id = ?) AS beliefs,
+           (SELECT COUNT(*) FROM beliefs WHERE scope_id = ? AND standing = 'contested') AS contested,
+           (SELECT COUNT(*) FROM entities WHERE scope_id = ?) AS entities,
+           (SELECT COUNT(*) FROM relations WHERE scope_id = ?) AS relations`,
+        [scope.id, scope.id, scope.id, scope.id, scope.id, scope.id],
+      );
+      return {
+        ...scope,
+        counts: {
+          evidence: row?.evidence ?? 0,
+          beliefs: row?.beliefs ?? 0,
+          contested: row?.contested ?? 0,
+          retractedEvidence: row?.retracted ?? 0,
+          entities: row?.entities ?? 0,
+          relations: row?.relations ?? 0,
+        },
+      };
+    });
   }
 
   private requireScope(scopeId: string): ScopeRecord {

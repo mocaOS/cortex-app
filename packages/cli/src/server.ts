@@ -2386,6 +2386,8 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
         "GET /v1/work",
         "POST /v1/work",
         "GET /v1/scopes",
+        "GET /v1/scopes/stats",
+        "GET /v1/evidence",
         "POST /v1/scopes",
         "GET /v1/curator/pending",
         "POST /v1/approve",
@@ -2516,6 +2518,20 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
       return jsonResponse(createScopeFromPayload(await readJsonBody(request, limit), ctx));
     }
     return methodNotAllowed(path, method);
+  }
+
+  if (path === "/v1/scopes/stats") {
+    if (method !== "GET") return methodNotAllowed(path, method);
+    return jsonResponse({ success: true, scopes: ctx.engine.scopeStats() });
+  }
+
+  if (path === "/v1/evidence") {
+    if (method !== "GET") return methodNotAllowed(path, method);
+    const evidenceId = url.searchParams.get("id") ?? url.searchParams.get("evidenceId");
+    if (!evidenceId) throw new CortexError("invalid_request", "id is required");
+    const record = ctx.engine.getEvidence(evidenceId);
+    if (!record) throw new CortexError("evidence.not_found", `evidence ${evidenceId} not found`);
+    return jsonResponse({ success: true, evidence: record });
   }
 
   if (path === "/v1/sync/export") {

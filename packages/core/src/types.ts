@@ -24,6 +24,17 @@ export interface ScopeRecord extends ScopePolicy {
   createdBy: string;
 }
 
+export interface ScopeStatsRecord extends ScopeRecord {
+  counts: {
+    evidence: number;
+    beliefs: number;
+    contested: number;
+    retractedEvidence: number;
+    entities: number;
+    relations: number;
+  };
+}
+
 /**
  * Integrity ordering. Index order is the strict ranking used for
  * equal-or-down propagation through derivations.

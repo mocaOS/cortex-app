@@ -17,7 +17,7 @@
 
 import type { CortexEngine, BeliefRecord, EvidenceRecord, RecallItem, RecallResponse } from "@mocaos/cortex-core";
 
-export type ChatMode = "zero-key-local" | "live-pi-sdk";
+export type ChatMode = "zero-key-local" | "live-pi-sdk" | "remote";
 export type AskMode = "chat" | "deep";
 
 export interface SourceRef {

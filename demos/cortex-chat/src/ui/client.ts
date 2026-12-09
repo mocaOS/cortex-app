@@ -747,7 +747,7 @@ export const CLIENT_JS = String.raw`
         state.scopes = payload.scopes;
         if (payload.mode) {
           $("header-mode").setAttribute("data-mode", payload.mode);
-          $("header-mode").textContent = payload.mode === "live-pi-sdk" ? "PI SDK LIVE" : "ZERO-KEY LOCAL";
+          $("header-mode").textContent = payload.mode === "live-pi-sdk" ? "PI SDK LIVE" : payload.mode === "remote" ? "REMOTE GRAPH" : "ZERO-KEY LOCAL";
         }
         renderScopes();
         renderScopeLabels();

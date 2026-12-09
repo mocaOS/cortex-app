@@ -31,7 +31,7 @@ export interface ChatScopeView {
 export interface RenderChatOptions {
   nonce?: string;
   version?: string;
-  mode?: "zero-key-local" | "live-pi-sdk";
+  mode?: "zero-key-local" | "live-pi-sdk" | "remote";
   defaultScopeId?: string;
   scopes?: ChatScopeView[];
 }
@@ -106,7 +106,8 @@ export function renderChatHtml(options: RenderChatOptions = {}): string {
     presets: PRESETS,
     suggestions: SUGGESTED_QUESTIONS,
   });
-  const modeLabel = mode === "live-pi-sdk" ? "PI SDK LIVE" : "ZERO-KEY LOCAL";
+  const modeLabel =
+    mode === "live-pi-sdk" ? "PI SDK LIVE" : mode === "remote" ? "REMOTE GRAPH" : "ZERO-KEY LOCAL";
   const scopeName = escapeHtml(scopes[0]?.name ?? "Acme Engineering");
   const scopeId = escapeHtml(defaultScopeId);
 
