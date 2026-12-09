@@ -15,6 +15,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@mocaos/cortex-core": "workspace:*"
+    "@mocaos/cortex-core": "workspace:*",
+    "@mocaos/cortex-parsers": "workspace:*"
   }
 }

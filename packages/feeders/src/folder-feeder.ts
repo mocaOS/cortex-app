@@ -1,8 +1,12 @@
 /**
  * FolderFeeder — turn a directory (Markdown vault, Obsidian vault, docs tree,
- * source tree) into signed Cortex Evidence with incremental delta sync.
+ * source tree, institutional document archive) into signed Cortex Evidence
+ * with incremental delta sync.
  *
- * State lives in a small JSON file: per file we keep the content hash plus the
+ * Markdown, plain text and source files are chunked verbatim; institutional
+ * formats (`.html`, `.csv`, `.docx`, `.pptx`, `.epub`, `.pdf`, `.json`,
+ * `.yaml`, …) are normalized through `@mocaos/cortex-parsers` first. State
+ * lives in a small JSON file: per file we keep the content hash plus the
  * `chunkId -> evidenceId` map. Unchanged files are skipped before any chunking
  * or embedding; edited files only emit evidence for new chunks and only forget
  * chunks that disappeared; deleted files forget every chunk they owned.
@@ -20,13 +24,15 @@ import {
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 import { sha256Hex, type CortexEngine, type IntegrityLevel, type PrincipalKeypair } from "@mocaos/cortex-core";
+import { parseDocument } from "@mocaos/cortex-parsers";
 
 import { DEFAULT_MAX_CHARS } from "./chunker.ts";
 import { createPathFilter } from "./glob.ts";
 import {
   forgetChunks,
-  ingestText,
+  ingestTexts,
   type ChunkEvidenceMap,
+  type IngestSource,
 } from "./ingest.ts";
 
 /** File extensions ingested by default. */
@@ -43,7 +49,44 @@ export const DEFAULT_INCLUDE_GLOBS: readonly string[] = [
   "**/*.go",
   "**/*.json",
   "**/*.yaml",
+  "**/*.html",
+  "**/*.htm",
+  "**/*.csv",
+  "**/*.tsv",
+  "**/*.docx",
+  "**/*.pptx",
+  "**/*.epub",
+  "**/*.pdf",
 ];
+
+/**
+ * Extensions that are read as bytes and normalized through
+ * `parseDocument()` before chunking (institutional documents).
+ * Everything else (Markdown, plain text, source code) is ingested verbatim.
+ */
+export const PARSED_DOCUMENT_EXTENSIONS: readonly string[] = [
+  "html",
+  "htm",
+  "xhtml",
+  "csv",
+  "tsv",
+  "tab",
+  "docx",
+  "pptx",
+  "epub",
+  "pdf",
+  "json",
+  "jsonl",
+  "ndjson",
+  "yaml",
+  "yml",
+];
+
+function extensionOf(path: string): string {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  const dot = name.lastIndexOf(".");
+  return dot < 0 ? "" : name.slice(dot + 1).toLowerCase();
+}
 
 /** Directories and files never ingested by default. */
 export const DEFAULT_EXCLUDE_GLOBS: readonly string[] = [
@@ -291,16 +334,52 @@ export class FolderFeeder {
     stats.filesScanned = files.length;
     let dirty = false;
 
+    interface PendingFile {
+      rel: string;
+      hash: string;
+      size: number;
+      action: FileChangeAction;
+      source: IngestSource;
+    }
+    const pending: PendingFile[] = [];
+
+    // Phase 1 — read, parse and hash every candidate file. Unchanged files
+    // short-circuit before any chunking or embedding work.
     for (const rel of files) {
       const absolute = join(this.root, rel);
+      const parsed = PARSED_DOCUMENT_EXTENSIONS.includes(extensionOf(rel));
       let text: string;
+      let hash: string;
+      let size: number;
+      let metadata: Record<string, unknown>;
       try {
-        text = readFileSync(absolute, "utf8").replace(/^\uFEFF/, "");
+        if (parsed) {
+          const bytes = readFileSync(absolute);
+          hash = sha256Hex(bytes);
+          size = bytes.byteLength;
+          const document = await parseDocument(bytes, rel);
+          text = document.markdown;
+          metadata = {
+            feeder: "folder",
+            filePath: rel,
+            sourceUri: `file://${rel}`,
+            documentFormat: document.format,
+            documentTitle: document.title,
+            byteLength: document.byteLength,
+            parserSha256: document.sha256,
+            ...(document.warnings.length > 0 ? { parserWarnings: document.warnings } : {}),
+          };
+        } else {
+          text = readFileSync(absolute, "utf8").replace(/^\uFEFF/, "");
+          hash = sha256Hex(text);
+          size = text.length;
+          metadata = { feeder: "folder", filePath: rel, sourceUri: `file://${rel}` };
+        }
       } catch {
+        // Unreadable or unparseable files are skipped and retried next sync.
         continue;
       }
       seen.add(rel);
-      const hash = sha256Hex(text);
       const previous = state.files[rel];
       if (previous && previous.hash === hash) {
         stats.filesUnchanged += 1;
@@ -308,33 +387,51 @@ export class FolderFeeder {
         stats.changes.push({ path: rel, action: "unchanged" });
         continue;
       }
-      const action: FileChangeAction = previous ? "modified" : "added";
-      const outcome = await ingestText(
+      pending.push({
+        rel,
+        hash,
+        size,
+        action: previous ? "modified" : "added",
+        source: {
+          sourceUri: `file://${rel}`,
+          sourceClass: "local_file",
+          metadata,
+          text,
+          ...(previous ? { previous: previous.chunks } : {}),
+        },
+      });
+    }
+
+    // Phase 2 — one chunk-delta pass over every changed file. New chunks from
+    // all files share a single batched embed pass/transaction when the engine
+    // supports `recordEvidenceBatch()`; retained chunks never re-embed.
+    if (pending.length > 0) {
+      const outcomes = await ingestTexts(
         this.engine,
         this.signer,
         this.scopeId,
-        text,
-        previous?.chunks,
+        pending.map((entry) => entry.source),
         {
-          sourceUri: `file://${rel}`,
-          sourceClass: "local_file",
-          metadata: { feeder: "folder", filePath: rel, sourceUri: `file://${rel}` },
           maxChars: this.maxChars,
           ...(this.integrity ? { integrity: this.integrity } : {}),
           enqueueWorkOrders: this.enqueueWorkOrders,
           removedReason: "chunk_removed",
         },
       );
-      state.files[rel] = { hash, size: text.length, chunks: outcome.chunks };
-      stats.chunksAdded += outcome.chunksAdded;
-      stats.chunksRetained += outcome.chunksRetained;
-      stats.chunksForgotten += outcome.chunksForgotten;
-      stats.chunksBlocked += outcome.chunksBlocked;
-      stats.workOrdersCreated += outcome.workOrdersCreated;
-      stats.filesAdded += action === "added" ? 1 : 0;
-      stats.filesModified += action === "modified" ? 1 : 0;
-      stats.changes.push({ path: rel, action });
-      dirty = true;
+      pending.forEach((entry, index) => {
+        const outcome = outcomes[index];
+        if (!outcome) return;
+        state.files[entry.rel] = { hash: entry.hash, size: entry.size, chunks: outcome.chunks };
+        stats.chunksAdded += outcome.chunksAdded;
+        stats.chunksRetained += outcome.chunksRetained;
+        stats.chunksForgotten += outcome.chunksForgotten;
+        stats.chunksBlocked += outcome.chunksBlocked;
+        stats.workOrdersCreated += outcome.workOrdersCreated;
+        stats.filesAdded += entry.action === "added" ? 1 : 0;
+        stats.filesModified += entry.action === "modified" ? 1 : 0;
+        stats.changes.push({ path: entry.rel, action: entry.action });
+        dirty = true;
+      });
     }
 
     for (const rel of Object.keys(state.files)) {

@@ -4967,28 +4967,21 @@ export class CortexEngine {
     // Graph-Bridge-Aware hop protection: the ranks of iterative hop
     // discoveries are kept for the post-rerank fusion below.
     const hopDiscoveryRank = new Map<string, number>();
-    if (this.queryDecomposer && hasSignal && request.useDecomposer === true) {
-      // Adaptive query-type routing: run full multi-hop IRCoT sub-query
-      // chaining on interrogative / compositional / global queries, while
-      // keeping synonym-only expansion on flat declarative claims (so atomic
-      // fact-verification claims are never fragmented across unrelated docs).
-      const isDeclarativeClaim =
-        /\.\s*$/u.test(query.trim()) &&
-        !query.includes("?") &&
-        decomposeQuery(query).kind === "simple" &&
-        !/^(who|what|which|where|when|how|why|compare|summarize|list|find|explain|describe|wer|was|welche|wo|wann|wie|warum)\b/iu.test(
-          query.trim(),
-        );
+    const isDeclarativeClaim =
+      /\.\s*$/u.test(query.trim()) &&
+      !query.includes("?") &&
+      decomposeQuery(query).kind === "simple" &&
+      !/^(who|what|which|where|when|how|why|compare|summarize|list|find|explain|describe|wer|was|welche|wo|wann|wie|warum)\b/iu.test(
+        query.trim(),
+      );
+    if (this.queryDecomposer && hasSignal && request.useDecomposer === true && !isDeclarativeClaim) {
       try {
         const expansion: QueryExpansion = this.queryDecomposer.expand
           ? await this.queryDecomposer.expand(query)
           : { subQueries: await this.queryDecomposer.decompose(query), synonyms: [] };
-        const effectiveExpansion: QueryExpansion = isDeclarativeClaim
-          ? { subQueries: [], synonyms: expansion.synonyms }
-          : expansion;
         const { hopHits, chainedHits, synonymHits } = await this.multiHopExpansionHits(
           scope.id,
-          effectiveExpansion,
+          expansion,
           normalizedQuery,
           evidenceVisible,
         );
@@ -5327,12 +5320,14 @@ export class CortexEngine {
               kept.push(candidate);
               continue;
             }
-            if (probability < RECOGNITION_HARD_DROP_PROBABILITY) {
+            if (!isDeclarativeClaim && probability < RECOGNITION_HARD_DROP_PROBABILITY) {
               recognitionFiltered += 1;
               continue;
             }
             if (probability < RECOGNITION_MIN_PROBABILITY) {
-              candidate.score *= 0.8 + 0.4 * probability;
+              candidate.score *= isDeclarativeClaim
+                ? 0.9 + 0.25 * probability
+                : 0.8 + 0.4 * probability;
               kept.push(candidate);
               continue;
             }

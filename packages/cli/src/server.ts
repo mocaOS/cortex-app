@@ -8,7 +8,10 @@
  */
 
 import { createHash, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 
 import {
   canonicalize,
@@ -43,6 +46,12 @@ import {
 } from "@mocaos/cortex-core";
 
 import { createInspectorHandler } from "@mocaos/cortex-inspector";
+import {
+  deletionReceiptId,
+  verifyDeletionReceipt,
+  writeAtomic,
+  type DeletionReceipt,
+} from "@mocaos/cortex-sync";
 
 import {
   errorCode,
@@ -85,6 +94,11 @@ export interface CortexHttpOptions {
   }) => void;
   port?: number;
   host?: string;
+  /**
+   * Where verified `DeletionReceipt`s POSTed by peers are stored. Defaults to
+   * `<database dir>/sync-receipts` (or a process temp dir for `:memory:`).
+   */
+  syncReceiptDir?: string;
 }
 
 export interface CortexHttpContext {
@@ -1544,6 +1558,120 @@ export function registerSyncExporter(
 }
 
 // ---------------------------------------------------------------------------
+// deletion receipts (HTTP parity for HttpPeerSyncTransport)
+// ---------------------------------------------------------------------------
+
+const RECEIPT_STRING_FIELDS = [
+  "receiptId",
+  "tombstoneId",
+  "scopeId",
+  "valueHash",
+  "replicaId",
+  "transport",
+  "signedBy",
+  "signature",
+] as const;
+
+/** Project untrusted JSON onto the exact `DeletionReceipt` shape. */
+export function coerceDeletionReceipt(value: unknown): DeletionReceipt {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new CortexError("sync.invalid_receipt", "deletion receipt must be a JSON object");
+  }
+  const record = value as JsonObject;
+  const receipt: Record<string, unknown> = {};
+  for (const field of RECEIPT_STRING_FIELDS) {
+    const raw = stringValue(record[field]);
+    if (!raw) throw new CortexError("sync.invalid_receipt", `receipt.${field} is required`);
+    receipt[field] = raw;
+  }
+  receipt["seq"] = Math.max(0, Math.trunc(finiteNumber(record["seq"], 0)));
+  receipt["appliedAt"] = finiteNumber(record["appliedAt"], Date.now());
+  return receipt as unknown as DeletionReceipt;
+}
+
+/** Content-addressed id + Ed25519 signature must both check out. */
+export function assertDeletionReceipt(ctx: CortexHttpContext, receipt: DeletionReceipt): void {
+  const signer = ctx.engine.getPrincipal(receipt.signedBy);
+  if (!signer) {
+    throw new CortexError(
+      "sync.unknown_principal",
+      `deletion receipt signed by unregistered principal ${receipt.signedBy}`,
+    );
+  }
+  if (deletionReceiptId(receipt) !== receipt.receiptId) {
+    throw new CortexError(
+      "sync.invalid_receipt",
+      `receiptId ${receipt.receiptId} is not the content address of its body`,
+    );
+  }
+  if (!verifyDeletionReceipt(receipt, signer.publicKeyPem)) {
+    throw new CortexError(
+      "sync.invalid_receipt_signature",
+      `deletion receipt ${receipt.receiptId} signature is invalid for ${receipt.signedBy}`,
+    );
+  }
+}
+
+function safeSegment(value: string): string {
+  return value.replace(/[^A-Za-z0-9._-]/g, "_");
+}
+
+/** Receipt store root: explicit option, next to the DB, or a temp dir. */
+export function syncReceiptRoot(ctx: CortexHttpContext): string {
+  const configured = ctx.options?.syncReceiptDir;
+  if (configured) return configured;
+  const dbPath = ctx.engine.db.path;
+  if (dbPath && dbPath !== ":memory:" && !dbPath.startsWith("file:")) {
+    return join(dirname(dbPath), "sync-receipts");
+  }
+  return join(tmpdir(), "cortex-sync-receipts", safeSegment(ctx.signer.keyId));
+}
+
+function receiptScopeDir(ctx: CortexHttpContext, scopeId: string): string {
+  return join(syncReceiptRoot(ctx), safeSegment(scopeId));
+}
+
+/** Idempotent, atomic drop-in: the receipt id is the file name. */
+function storeDeletionReceipt(ctx: CortexHttpContext, receipt: DeletionReceipt): void {
+  const dir = receiptScopeDir(ctx, receipt.scopeId);
+  mkdirSync(dir, { recursive: true });
+  writeAtomic(join(dir, `${safeSegment(receipt.receiptId)}.json`), JSON.stringify(receipt, null, 2));
+}
+
+/** Stored receipts for a scope, re-verified on read; corrupt entries skipped. */
+export function listDeletionReceipts(ctx: CortexHttpContext, scopeId: string): DeletionReceipt[] {
+  const dir = receiptScopeDir(ctx, scopeId);
+  if (!existsSync(dir)) return [];
+  const receipts: DeletionReceipt[] = [];
+  for (const entry of readdirSync(dir)) {
+    if (!entry.endsWith(".json")) continue;
+    let receipt: DeletionReceipt;
+    try {
+      receipt = coerceDeletionReceipt(
+        JSON.parse(readFileSync(join(dir, entry), "utf8")) as unknown,
+      );
+    } catch {
+      continue;
+    }
+    if (receipt.scopeId !== scopeId) continue;
+    if (ctx.engine.getPrincipal(receipt.signedBy) === undefined) continue;
+    try {
+      assertDeletionReceipt(ctx, receipt);
+    } catch {
+      continue;
+    }
+    receipts.push(receipt);
+  }
+  receipts.sort(
+    (left, right) =>
+      left.seq - right.seq ||
+      left.appliedAt - right.appliedAt ||
+      (left.receiptId < right.receiptId ? -1 : left.receiptId > right.receiptId ? 1 : 0),
+  );
+  return receipts;
+}
+
+// ---------------------------------------------------------------------------
 // HTTP router
 // ---------------------------------------------------------------------------
 
@@ -1645,6 +1773,8 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
         "POST /v1/approve",
         "GET /v1/sync/export",
         "POST /v1/sync/import",
+        "POST /v1/sync/receipts",
+        "GET /v1/sync/receipts",
         "POST /v1/verify",
         "POST /mcp",
       ],
@@ -1774,6 +1904,37 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
     const peerRegistered = registerSyncExporter(ctx.engine, bundle, payload["exporter"]);
     const result = await ctx.engine.importSyncBundle(bundle, ctx.signer);
     return jsonResponse({ success: true, ...result, peerRegistered });
+  }
+
+  if (path === "/v1/sync/receipts") {
+    if (method === "GET" || method === "HEAD") {
+      const scopeId = resolveScopeId(
+        ctx.engine,
+        url.searchParams.get("scope") ?? url.searchParams.get("scope_id"),
+        options.defaultScopeId,
+      );
+      const receipts = listDeletionReceipts(ctx, scopeId);
+      return jsonResponse({ success: true, scopeId, count: receipts.length, receipts });
+    }
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const payload = await readJsonBody(request, limit);
+    const receipt = coerceDeletionReceipt(payload["receipt"] ?? payload);
+    if (!ctx.engine.getScope(receipt.scopeId)) {
+      throw new CortexError("scope.not_found", `scope ${receipt.scopeId} does not exist`);
+    }
+    assertDeletionReceipt(ctx, receipt);
+    storeDeletionReceipt(ctx, receipt);
+    return jsonResponse(
+      {
+        success: true,
+        stored: true,
+        verified: true,
+        scopeId: receipt.scopeId,
+        receiptId: receipt.receiptId,
+        signedBy: receipt.signedBy,
+      },
+      201,
+    );
   }
 
   if (path === "/v1/verify") {

@@ -1,6 +1,6 @@
 {
   "mode": "offline",
-  "generatedAt": "2026-12-09T01:23:49.491Z",
+  "generatedAt": "2026-12-09T01:47:40.667Z",
   "arms": [
     {
       "id": "naive-flat",
@@ -184,10 +184,10 @@
         "reingestAttempts": 5
       },
       "latency": {
-        "writeP50Ms": 0.005847999999787135,
-        "writeP95Ms": 0.029169999999794527,
-        "recallP50Ms": 0.10687999999936437,
-        "recallP95Ms": 0.23353399999996327,
+        "writeP50Ms": 0.005532999999559252,
+        "writeP95Ms": 0.025297000000136904,
+        "recallP50Ms": 0.1010550000000876,
+        "recallP95Ms": 0.21411900000020978,
         "writes": 81,
         "recalls": 60
       }
@@ -358,10 +358,10 @@
         "reingestAttempts": 5
       },
       "latency": {
-        "writeP50Ms": 0.8425009999991744,
-        "writeP95Ms": 1.1922859999995126,
-        "recallP50Ms": 3.776730999999927,
-        "recallP95Ms": 5.787086999999701,
+        "writeP50Ms": 0.7829229999997551,
+        "writeP95Ms": 1.100364000000809,
+        "recallP50Ms": 4.927211999999599,
+        "recallP95Ms": 8.737304000000222,
         "writes": 81,
         "recalls": 60
       }

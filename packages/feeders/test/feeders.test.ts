@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { deflateRawSync } from "node:zlib";
 
 import {
   CortexEngine,
@@ -56,6 +57,90 @@ function byChunk(records: EvidenceRecord[], needle: string): EvidenceRecord | un
   return records.find((record) =>
     String(record.content ?? "").includes(needle),
   );
+}
+
+// ---------------------------------------------------------------------------
+// Hermetic in-memory ZIP builder for the generated `.docx` fixture.
+// ---------------------------------------------------------------------------
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let index = 0; index < 256; index += 1) {
+    let value = index;
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = (value & 1) === 1 ? (0xedb88320 ^ (value >>> 1)) >>> 0 : value >>> 1;
+    }
+    table[index] = value >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes: Buffer): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc = ((CRC_TABLE[(crc ^ byte) & 0xff] as number) ^ (crc >>> 8)) >>> 0;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildZip(files: Array<{ name: string; content: string }>): Buffer {
+  const encoder = new TextEncoder();
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const file of files) {
+    const name = Buffer.from(file.name, "utf8");
+    const data = Buffer.from(encoder.encode(file.content));
+    const compressed = deflateRawSync(data);
+    const crc = crc32(data);
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    locals.push(local, name, compressed);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(compressed.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(central, name);
+
+    offset += local.length + name.length + compressed.length;
+  }
+  const centralBytes = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralBytes.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, centralBytes, eocd]);
+}
+
+function docxFixture(): Buffer {
+  const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Institutional Brief</w:t></w:r></w:p>
+    <w:p><w:r><w:t>The archive preserves signed evidence for the whole firm.</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Retention</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Quarterly retention reviews keep provenance intact.</w:t></w:r></w:p>
+  </w:body>
+</w:document>`;
+  return buildZip([{ name: "word/document.xml", content: documentXml }]);
 }
 
 const NOTES = [
@@ -182,6 +267,86 @@ describe("FolderFeeder", () => {
     const recallDeleted = await engine.recall({ scopeId, query: "provenance lineage", k: 5 });
     expect(recallDeleted.items.some((item) => item.content.includes("provenance"))).toBe(false);
     expect(engine.getEvidence(alpha.id)?.status).toBe("retracted");
+  });
+
+  test("ingests html, csv and generated docx as searchable Markdown and retracts them", async () => {
+    const root = tempDir("cortex-folder-formats-");
+    const htmlPath = join(root, "handbook.html");
+    const csvPath = join(root, "metrics.csv");
+    const docxPath = join(root, "brief.docx");
+    writeFileSync(
+      htmlPath,
+      [
+        "<!doctype html><html><head><title>Operations Handbook</title></head><body>",
+        "<h1>Operations Handbook</h1>",
+        "<p>Incident escalation follows the zebra protocol on every shift.</p>",
+        "<h2>Rollback</h2>",
+        "<p>Rollback drills happen quarterly under supervision.</p>",
+        "</body></html>",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      csvPath,
+      ["region,revenue,margin", "north,1200,0.42", "south,950,0.31"].join("\n"),
+      "utf8",
+    );
+    writeFileSync(docxPath, docxFixture());
+
+    const { engine, human, scopeId } = setup();
+    const feeder = new FolderFeeder({ root, engine, signer: human, scopeId });
+
+    const initial = await feeder.sync();
+    expect(initial.filesAdded).toBe(3);
+    expect(initial.chunksAdded).toBeGreaterThan(1);
+    expect(initial.chunksForgotten).toBe(0);
+    const records = engine.listEvidence(scopeId);
+    expect(records.length).toBe(initial.chunksAdded);
+    for (const record of records) expect(record.sourceClass).toBe("local_file");
+
+    const htmlChunks = records.filter((record) => record.sourceUri === "file://handbook.html");
+    expect(htmlChunks.length).toBeGreaterThan(0);
+    expect(htmlChunks.some((chunk) => chunk.content?.includes("zebra protocol"))).toBe(true);
+    expect(String(metadata(htmlChunks[0] as EvidenceRecord).documentFormat)).toBe("html");
+    expect(String(metadata(htmlChunks[0] as EvidenceRecord).documentTitle)).toBe("Operations Handbook");
+    for (const chunk of htmlChunks) expect(String(chunk.content)).not.toContain("<h1>");
+
+    const csvChunks = records.filter((record) => record.sourceUri === "file://metrics.csv");
+    expect(csvChunks.length).toBeGreaterThan(0);
+    expect(csvChunks.some((chunk) => chunk.content?.includes("north"))).toBe(true);
+    expect(csvChunks.some((chunk) => chunk.content?.includes("| region |"))).toBe(true);
+    expect(String(metadata(csvChunks[0] as EvidenceRecord).documentFormat)).toBe("csv");
+
+    const docxChunks = records.filter((record) => record.sourceUri === "file://brief.docx");
+    expect(docxChunks.length).toBeGreaterThan(0);
+    expect(docxChunks.some((chunk) => chunk.content?.includes("signed evidence"))).toBe(true);
+    expect(docxChunks.some((chunk) => chunk.content?.includes("Quarterly retention"))).toBe(true);
+    expect(String(metadata(docxChunks[0] as EvidenceRecord).documentFormat)).toBe("docx");
+
+    const recallZebra = await engine.recall({ scopeId, query: "zebra protocol escalation", k: 5 });
+    expect(recallZebra.items.some((item) => item.content.includes("zebra protocol"))).toBe(true);
+    const recallMargin = await engine.recall({ scopeId, query: "region revenue margin", k: 5 });
+    expect(recallMargin.items.some((item) => item.content.includes("north"))).toBe(true);
+
+    const rescan = await feeder.sync();
+    expect(rescan.filesUnchanged).toBe(3);
+    expect(rescan.chunksAdded).toBe(0);
+    expect(rescan.chunksForgotten).toBe(0);
+    expect(rescan.chunksRetained).toBe(initial.chunksAdded);
+    expect(engine.listEvidence(scopeId).map((record) => record.id)).toEqual(
+      records.map((record) => record.id),
+    );
+
+    rmSync(htmlPath);
+    rmSync(csvPath);
+    rmSync(docxPath);
+    const deleted = await feeder.sync();
+    expect(deleted.filesDeleted).toBe(3);
+    expect(deleted.chunksForgotten).toBe(initial.chunksAdded);
+    expect(engine.listEvidence(scopeId).length).toBe(0);
+    for (const record of records) expect(engine.getEvidence(record.id)?.status).toBe("retracted");
+    const recallAfterDelete = await engine.recall({ scopeId, query: "zebra protocol escalation", k: 5 });
+    expect(recallAfterDelete.items.some((item) => item.content.includes("zebra protocol"))).toBe(false);
   });
 });
 

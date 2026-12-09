@@ -8,18 +8,29 @@
  */
 
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 
 import {
   CortexEngine,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
+  type EvidenceInput,
   type PrincipalKind,
   type SyncBundle,
   type SyncImportResult,
 } from "@mocaos/cortex-core";
-import { FolderFeeder, GitFeeder } from "@mocaos/cortex-feeders";
+import { FolderFeeder, GitFeeder, chunkMarkdown } from "@mocaos/cortex-feeders";
+import { parseDocument } from "@mocaos/cortex-parsers";
+import {
+  FilesystemSyncTransport,
+  HttpPeerSyncTransport,
+  ReplicaSyncCoordinator,
+  S3ObjectSyncTransport,
+  type SyncRunResult,
+  type SyncTransport,
+} from "@mocaos/cortex-sync";
 import {
   OpenAICompatibleCompilerClient,
   SwarmCompilerWorker,
@@ -85,6 +96,8 @@ const BOOLEAN_FLAGS = new Set([
   "once",
   "work-orders",
   "seed-only",
+  "chunk",
+  "require-receipts",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -370,6 +383,7 @@ Commands:
   approve <beliefId>          Off-agent human approval of one exact payloadHash
   worker                      Drain governed work orders with CORTEX_BUILDER_*
   ingest-git <repoPath>       Feed a git repository into signed evidence
+  ingest-file <filePath>      Parse HTML/CSV/DOCX/PPTX/EPUB/PDF/JSON/YAML into evidence
   watch-dir <dirPath>         Feed a directory once (--once) or continuously
   export-md <outDir>          Export the scope as an OKF v0.2 Markdown vault
   import-v1 <zipOrDir>        Import a Cortex v1 library losslessly
@@ -418,10 +432,18 @@ Import options:
   --dry-run --include-collections
 
 Sync options:
-  --peer <http://host:port>    Peer daemon base URL (required)
-  --direction push|pull|both  Sync direction (default both)
-  --since-seq <n>             Export only records after this sequence
-  --api-key <key>             Peer X-API-Key (or CORTEX_API_KEY)
+  --peer <http://host:port>    Peer daemon base URL
+  --fs <sharedDir>             Shared folder transport (NFS/Syncthing/USB)
+  --s3 <s3://bucket/prefix>    S3/R2/MinIO transport (reads S3_*/AWS_* env)
+  --replica-id <id>            Replica identity (default machine or principal+key)
+  --direction push|pull|both   Sync direction (default both)
+  --since-seq <n>              Export only records after this sequence (peer)
+  --require-receipts           Fail a tombstone that has no signed receipt
+  --api-key <key>              Peer X-API-Key (or CORTEX_API_KEY)
+
+Ingest-file options:
+  --chunk                     Force structural chunking (auto above 2000 chars)
+  --work-orders               Enqueue extract_graph work orders per chunk
 
 Showcase options:
   --port <n> --host <addr>    Launcher bind address (default 127.0.0.1:8787)
@@ -925,6 +947,161 @@ async function peerJson(
   return record;
 }
 
+/** Stable replica id: explicit flag, machine id, else principal + key fingerprint. */
+function replicaIdFor(args: ParsedInvocation, ctx: CliContext): string {
+  return (
+    flag(args, "replica-id", "replica") ??
+    ctx.identity.machineId ??
+    `${ctx.identity.principalId}#${ctx.identity.keyId.slice(0, 10)}`
+  );
+}
+
+/** `s3://bucket/prefix` → bucket + optional prefix (no `/` trims). */
+function parseS3Target(raw: string): { bucket: string; prefix?: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new UsageError("--s3 must be s3://bucket/prefix");
+  }
+  if (parsed.protocol !== "s3:") throw new UsageError("--s3 must be s3://bucket/prefix");
+  const bucket = parsed.hostname || parsed.pathname.replace(/^\/+/, "").split("/")[0] || "";
+  if (!bucket) throw new UsageError("--s3 must name a bucket, e.g. s3://my-bucket/cortex");
+  const prefix = parsed.pathname.replace(/^\/+|\/+$/gu, "");
+  return { bucket, ...(prefix ? { prefix } : {}) };
+}
+
+/** Build an S3 transport from the target URL plus `S3_*`/`AWS_*` env vars. */
+function s3Transport(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  replicaId: string,
+  scopeId: string,
+): S3ObjectSyncTransport {
+  const raw = flag(args, "s3");
+  if (!raw) throw new UsageError("--s3 requires s3://bucket/prefix");
+  const target = parseS3Target(raw);
+  const env = ctx.env;
+  const accessKeyId = env.S3_ACCESS_KEY_ID ?? env.AWS_ACCESS_KEY_ID;
+  const secretAccessKey = env.S3_SECRET_ACCESS_KEY ?? env.AWS_SECRET_ACCESS_KEY;
+  if (!accessKeyId || !secretAccessKey) {
+    throw new UsageError(
+      "--s3 requires S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY (or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)",
+    );
+  }
+  const sessionToken = env.S3_SESSION_TOKEN ?? env.AWS_SESSION_TOKEN;
+  const endpoint = env.S3_ENDPOINT ?? env.AWS_ENDPOINT_URL;
+  const region = env.S3_REGION ?? env.AWS_REGION;
+  return new S3ObjectSyncTransport({
+    bucket: target.bucket,
+    accessKeyId,
+    secretAccessKey,
+    ...(sessionToken ? { sessionToken } : {}),
+    ...(region ? { region } : {}),
+    ...(endpoint ? { endpoint } : {}),
+    prefix: target.prefix ?? env.S3_PREFIX ?? "cortex-sync",
+    scopeId,
+    replicaId,
+  });
+}
+
+/**
+ * `cortex sync --fs <dir>` / `--s3 <s3://…>` / `--peer <url>` — transport-driven
+ * replication through `ReplicaSyncCoordinator`.
+ *
+ * The coordinator owns policy (residency, watermark cursors, deletion receipt
+ * publication); each transport only moves signed bundles. `--require-receipts`
+ * makes a tombstone without a signed receipt a hard cycle error.
+ */
+async function commandReplicaSync(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  direction: SyncDirection,
+): Promise<CommandOutcome> {
+  const scopeId = resolveScopeId(ctx.engine, flag(args, "scope") ?? ctx.scopeId, ctx.scopeId);
+  const replicaId = replicaIdFor(args, ctx);
+  const transports: SyncTransport[] = [];
+  const fsDir = flag(args, "fs", "shared-dir", "shared");
+  if (fsDir) {
+    transports.push(
+      new FilesystemSyncTransport({
+        dir: resolve(fsDir),
+        replicaId,
+        scopeId,
+        ...(flag(args, "region") ? { region: flag(args, "region") } : {}),
+      }),
+    );
+  }
+  const s3Raw = flag(args, "s3");
+  if (s3Raw) transports.push(s3Transport(args, ctx, replicaId, scopeId));
+  const peerRaw = flag(args, "peer", "remote", "hub");
+  const apiKey = flag(args, "api-key", "apiKey") ?? ctx.env.CORTEX_API_KEY;
+  if (peerRaw) {
+    transports.push(
+      new HttpPeerSyncTransport({
+        baseUrl: normalizePeerUrl(peerRaw),
+        replicaId,
+        scopeId,
+        ...(apiKey ? { apiKey } : {}),
+      }),
+    );
+  }
+  if (transports.length === 0) {
+    throw new UsageError("sync requires --peer <url>, --fs <dir> or --s3 <s3://bucket/prefix>");
+  }
+
+  const regions = flag(args, "region")?.split(",").map((value) => value.trim()).filter(Boolean);
+  const coordinator = new ReplicaSyncCoordinator({
+    engine: ctx.engine,
+    replicaId,
+    scopeId,
+    signer: ctx.identity,
+    transports,
+    direction,
+    ...(bool(args, "require-receipts")
+      ? { residency: { allowedRegions: regions && regions.length > 0 ? regions : ["*"], requireSignedReceipts: true } }
+      : {}),
+  });
+  const results = await coordinator.run(direction);
+  const tombstonesApplied = results.reduce((sum, result) => sum + result.tombstonesApplied, 0);
+  const receiptsPublished = results.reduce((sum, result) => sum + result.receiptsPublished, 0);
+  const errors = results.flatMap((result) => result.errors);
+  const lines = [
+    `Synced ${scopeId} as replica ${replicaId} (${direction}) through ${results.length} transport(s)`,
+    ...results.map(syncRunLine),
+  ];
+  if (tombstonesApplied > 0) {
+    lines.push(`  tombstones applied: ${tombstonesApplied}, signed receipts published: ${receiptsPublished}`);
+  }
+  if (errors.length > 0) lines.push(`  errors: ${errors.join("; ")}`);
+
+  return {
+    data: {
+      command: "sync",
+      scopeId,
+      replicaId,
+      direction,
+      transports: results,
+      tombstonesApplied,
+      receiptsPublished,
+      errors,
+      synced: errors.length === 0,
+    },
+    text: lines.join("\n"),
+    ...(errors.length > 0 ? { exitCode: 1 } : {}),
+  };
+}
+
+function syncRunLine(result: SyncRunResult): string {
+  return (
+    `  ${result.transport} (${result.kind}/${result.region}): ` +
+    `${result.pushed} pushed, ${result.pulled} pulled, ` +
+    `${result.tombstonesApplied} tombstones, ${result.receiptsPublished} receipts published, ` +
+    `${result.receiptsReceived} receipts received, watermark ${result.watermark}` +
+    (result.errors.length > 0 ? ` [errors: ${result.errors.join("; ")}]` : "")
+  );
+}
+
 /**
  * `cortex sync --peer <url>` — live bidirectional HTTP replication.
  *
@@ -940,13 +1117,19 @@ async function commandSync(
   stdin: JsonObject,
 ): Promise<CommandOutcome> {
   const peerRaw = flag(args, "peer", "remote", "hub") ?? textFrom(stdin["peer"]);
-  if (!peerRaw) throw new UsageError("sync requires --peer <http://host:port>");
-  const peer = normalizePeerUrl(peerRaw);
+  const fsRaw = flag(args, "fs", "shared-dir", "shared");
+  const s3Raw = flag(args, "s3");
+  if (!peerRaw && !fsRaw && !s3Raw) {
+    throw new UsageError("sync requires --peer <http://host:port>, --fs <sharedDir> or --s3 <s3://bucket/prefix>");
+  }
   const rawDirection = (flag(args, "direction") ?? "both").toLowerCase();
   if (!SYNC_DIRECTIONS.includes(rawDirection as SyncDirection)) {
     throw new UsageError("--direction must be push, pull or both");
   }
   const direction = rawDirection as SyncDirection;
+  if (fsRaw || s3Raw) return commandReplicaSync(args, ctx, direction);
+  if (!peerRaw) throw new UsageError("sync requires --peer <http://host:port>");
+  const peer = normalizePeerUrl(peerRaw);
   const scopeId = resolveScopeId(
     ctx.engine,
     flag(args, "scope") ?? ctx.scopeId,
@@ -1321,6 +1504,134 @@ function formatGitStats(stats: {
   );
 }
 
+/** Files above this many Markdown characters are always chunked. */
+const INGEST_FILE_CHUNK_THRESHOLD = 2000;
+
+/**
+ * `cortex ingest-file <filePath>` — parse one institutional document into
+ * clean Markdown, chunk it structurally, and record every chunk as signed
+ * Evidence in ONE atomic batch (one embedding pass, one transaction).
+ *
+ * Formats are delegated to `@mocaos/cortex-parsers` (HTML, CSV/TSV, DOCX,
+ * PPTX, EPUB, PDF, JSON/YAML, Markdown, plain text). `DOCLING_SERVICE_URL`
+ * opts scanned PDFs into the Docling sidecar; everything else is local.
+ */
+async function commandIngestFile(
+  args: ParsedInvocation,
+  ctx: CliContext,
+): Promise<CommandOutcome> {
+  const fileArg = args.positionals[0] ?? flag(args, "file", "file-path", "path");
+  if (!fileArg) throw new UsageError("ingest-file requires <filePath>");
+  const filePath = resolve(fileArg);
+  let bytes: Uint8Array;
+  try {
+    bytes = readFileSync(filePath);
+  } catch (error) {
+    throw new UsageError(
+      `ingest-file cannot read ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const filename = basename(filePath);
+  const parsed = await parseDocument(bytes, filename, {
+    ...(ctx.env.DOCLING_SERVICE_URL ? { doclingUrl: ctx.env.DOCLING_SERVICE_URL } : {}),
+  });
+  const sourceUri = `file://${filePath}`;
+  const chunked = bool(args, "chunk") || parsed.markdown.length > INGEST_FILE_CHUNK_THRESHOLD;
+  const baseMetadata: Record<string, unknown> = {
+    kind: "document",
+    title: parsed.title,
+    format: parsed.format,
+    filename,
+    byteLength: parsed.byteLength,
+    sha256: parsed.sha256,
+    warnings: parsed.warnings,
+  };
+  const chunks = chunked
+    ? chunkMarkdown(sourceUri, parsed.markdown, { maxChars: INGEST_FILE_CHUNK_THRESHOLD })
+    : [];
+  const inputs: EvidenceInput[] =
+    chunks.length > 0
+      ? chunks.map((chunk) => ({
+          scopeId: ctx.scopeId,
+          content: chunk.context,
+          sourceUri,
+          sourceClass: "local_document",
+          metadata: {
+            ...baseMetadata,
+            chunkId: chunk.id,
+            headingPath: chunk.headingPath,
+            heading: chunk.headingPath[chunk.headingPath.length - 1] ?? "",
+            startLine: chunk.startLine,
+            endLine: chunk.endLine,
+            contentHash: chunk.contentHash,
+          },
+        }))
+      : [{ scopeId: ctx.scopeId, content: parsed.markdown, sourceUri, sourceClass: "local_document", metadata: baseMetadata }];
+  if (inputs.every((input) => input.content.trim().length === 0)) {
+    throw new CortexError("evidence.empty", `${filename} produced no readable text`);
+  }
+
+  const batch = await ctx.engine.recordEvidenceBatch(inputs, ctx.identity);
+  let workOrdersCreated = 0;
+  if (bool(args, "work-orders")) {
+    for (const record of batch.records) {
+      ctx.engine.createWorkOrder(
+        {
+          scopeId: ctx.scopeId,
+          kind: "extract_graph",
+          operation: {
+            evidenceId: record.id,
+            sourceUri,
+            title: parsed.title,
+            format: parsed.format,
+          },
+        },
+        ctx.identity,
+      );
+      workOrdersCreated += 1;
+    }
+  }
+
+  const evidenceIds = batch.records.map((record) => record.id);
+  const lines = [
+    `Ingested ${parsed.title} (${parsed.format}, ${byteLengthLabel(parsed.byteLength)}) ` +
+      `into ${ctx.scopeId}: ${evidenceIds.length} evidence recorded` +
+      (chunked ? ` in ${inputs.length} chunk(s)` : "") +
+      (batch.duplicates.length > 0 ? `, ${batch.duplicates.length} deduplicated` : "") +
+      (batch.blocked.length > 0 ? `, ${batch.blocked.length} tombstone-blocked` : "") +
+      (workOrdersCreated > 0 ? `, ${workOrdersCreated} work orders` : ""),
+  ];
+  if (parsed.warnings.length > 0) lines.push(`warnings: ${parsed.warnings.join("; ")}`);
+
+  return {
+    data: {
+      command: "ingest-file",
+      scopeId: ctx.scopeId,
+      filePath,
+      sourceUri,
+      title: parsed.title,
+      format: parsed.format,
+      byteLength: parsed.byteLength,
+      sha256: parsed.sha256,
+      chunked,
+      chunks: inputs.length,
+      evidenceIds,
+      duplicates: batch.duplicates.map((record) => record.id),
+      blocked: batch.blocked.length,
+      embedBatches: batch.embedBatches,
+      workOrdersCreated,
+      warnings: parsed.warnings,
+    },
+    text: lines.join("\n"),
+  };
+}
+
+function byteLengthLabel(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
 /** `cortex ingest-git <repoPath>` — incremental, retraction-aware git feeder. */
 async function commandIngestGit(
   args: ParsedInvocation,
@@ -1619,6 +1930,10 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       case "worker": {
         ctx = openCliContext(contextOptions);
         return output(await commandWorker(args, ctx));
+      }
+      case "ingest-file": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandIngestFile(args, ctx));
       }
       case "ingest-git": {
         ctx = openCliContext(contextOptions);

@@ -21,6 +21,8 @@
     "@mocaos/cortex-core": "workspace:*",
     "@mocaos/cortex-feeders": "workspace:*",
     "@mocaos/cortex-inspector": "workspace:*",
+    "@mocaos/cortex-parsers": "workspace:*",
+    "@mocaos/cortex-sync": "workspace:*",
     "@mocaos/cortex-worker": "workspace:*"
   }
 }

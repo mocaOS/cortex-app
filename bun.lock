@@ -151,6 +151,8 @@
         "@mocaos/cortex-core": "workspace:*",
         "@mocaos/cortex-feeders": "workspace:*",
         "@mocaos/cortex-inspector": "workspace:*",
+        "@mocaos/cortex-parsers": "workspace:*",
+        "@mocaos/cortex-sync": "workspace:*",
         "@mocaos/cortex-worker": "workspace:*",
       },
     },
@@ -163,6 +165,7 @@
       "version": "2.0.0-alpha.1",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
+        "@mocaos/cortex-parsers": "workspace:*",
       },
     },
     "packages/mcp": {

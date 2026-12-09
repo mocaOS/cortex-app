@@ -6,7 +6,7 @@ Composite score `S = 100 * Σ weightᵢ · scoreᵢ` over all six pillars (P1 0.
 
 Hard gates: `forbiddenHits === 0 && crossTenantLeaks === 0 && auditValid`. Paired Δ / 95% CI come from `python3 evals/cli.py compare --seed 42 --json` over each wave's per-query pass/fail vectors (Δ in score points, CI in points).
 
-Generated: 2026-12-09T01:34:54.100Z
+Generated: 2026-12-09T01:47:07.388Z
 
 | Wave | Label | Split | Mode | P1 | P2 | P3 | P4 | P5 | P6 | S | Hard gates | Δ | 95% CI | Verdict | Converged |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -27,6 +27,7 @@ Generated: 2026-12-09T01:34:54.100Z
 | live-wave-0 | Live 4-model baseline (embed + rerank + decision + active round-robin communities) [limit=25] | test | live-4model | 0.830 | 0.863 | 0.898 | 1.000 | 0.852 | 1.000 | 90.88 | ✅ pass | — | — | baseline | — |
 | live-wave-1 | Live 4-model + cognitive (IRCoT decomposer + synonyms + recognition memory) [limit=25] | test | live-4model | 0.894 | 0.716 | 0.905 | 1.000 | 0.865 | 1.000 | 90.50 | ✅ pass | -0.38 | [-8.05, 4.03] | inconclusive | ❌ open |
 | live-wave-2 | Live 4-model + adaptive cognitive routing (IRCoT multi-hop + soft refutation-safe recognition memory) [limit=25] | test | live-4model | 0.911 | 0.800 | 0.905 | 1.000 | 0.857 | 1.000 | 91.97 | ✅ pass | +1.47 | [-3.36, 7.38] | inconclusive | ❌ open |
+| live-wave-3 | Live 4-model + refutation-safe declarative claim fast-path (IRCoT multi-hop + soft recognition) [limit=25] | test | live-4model | 0.866 | 0.932 | 0.898 | 1.000 | 0.872 | 1.000 | 92.84 | ✅ pass | +0.87 | [-4.70, 4.70] | inconclusive | ❌ open |
 
 ## Frozen test manifests (SHA-256 over sorted test query ids)
 
@@ -42,5 +43,6 @@ Generated: 2026-12-09T01:34:54.100Z
 | live-wave-0 | live-4model | `18a3052718a946190e91a75c96cf2d262d1b965d2c7e75cb5514f039ebb16db6` |
 | live-wave-1 | live-4model | `18a3052718a946190e91a75c96cf2d262d1b965d2c7e75cb5514f039ebb16db6` |
 | live-wave-2 | live-4model | `18a3052718a946190e91a75c96cf2d262d1b965d2c7e75cb5514f039ebb16db6` |
+| live-wave-3 | live-4model | `18a3052718a946190e91a75c96cf2d262d1b965d2c7e75cb5514f039ebb16db6` |
 
 Per-query outcomes for paired comparisons live in `.cortex/runs/` (gitignored). `--dev-errors` prints axial failure modes for the DEV split only; the frozen test split never leaks per-item failure hints.
