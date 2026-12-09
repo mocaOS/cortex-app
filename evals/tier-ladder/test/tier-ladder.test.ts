@@ -3,8 +3,14 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import type { Embedder, Reranker, RerankCallOptions } from "@mocaos/cortex-core";
+
 import {
+  CachedEmbedder,
+  CountingReranker,
+  RunEmbeddingCache,
   createMockFetch,
+  createTierStack,
   freshMockStats,
   freshUsage,
   parseCliArgs,
@@ -316,5 +322,240 @@ describe("configuration & CLI", () => {
     expect(TIERS[3]?.lights[2]).toBe("🟢 LLM Graph (32x)");
     const usage = freshUsage();
     expect(usage.llmCalls).toBe(0);
+  });
+});
+
+describe("wave 27 role wiring", () => {
+  function stackFor(tier: (typeof TIER_ORDER)[number]) {
+    const usage = freshUsage();
+    const cache = new RunEmbeddingCache(usage);
+    const mockFetch = createMockFetch(freshMockStats());
+    return createTierStack(tier, {
+      mock: true,
+      envConfig: readLadderEnv({}),
+      usage,
+      cache,
+      mockFetch,
+      mockStats: freshMockStats(),
+    });
+  }
+
+  test("CountingReranker preserves the inner execution mode", () => {
+    // The engine calibrates post-rerank fusion trust from this value: a
+    // swallowed `gpu` mode silently degrades a neural reranker to CPU fusion.
+    expect(stackFor("tier-a-basic").reranker.mode).toBe("cpu");
+    for (const tier of ["tier-b-improved", "tier-c-embeddings", "tier-d-full"] as const) {
+      expect(stackFor(tier).reranker.mode).toBe("gpu");
+    }
+    const passthrough: Reranker = {
+      id: "rerank:no-mode",
+      rerank: async (query, documents) => documents.map((_, index) => ({ index, score: 1 - index })),
+    };
+    expect(new CountingReranker(passthrough, freshUsage()).mode).toBeUndefined();
+  });
+
+  test("CountingReranker forwards query, documents, topN and options verbatim", async () => {
+    const seen: Array<{
+      query: string;
+      documents: string[];
+      topN?: number;
+      options?: RerankCallOptions;
+    }> = [];
+    const inner: Reranker = {
+      id: "rerank:fake-neural",
+      mode: "gpu",
+      async rerank(query, documents, topN, options) {
+        seen.push({
+          query,
+          documents: [...documents],
+          ...(topN !== undefined ? { topN } : {}),
+          ...(options ? { options } : {}),
+        });
+        return documents.map((_, index) => ({ index, score: 1 - index }));
+      },
+    };
+    const usage = freshUsage();
+    const counted = new CountingReranker(inner, usage);
+    expect(counted.mode).toBe("gpu");
+    const quotes = [["MOCA was founded by Colborn Bell in 2020."]];
+    const results = await counted.rerank("who founded MOCA", ["a very long document"], 1, {
+      quotes,
+    });
+    expect(results).toEqual([{ index: 0, score: 1 }]);
+    expect(usage.rerankCalls).toBe(1);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.query).toBe("who founded MOCA");
+    expect(seen[0]?.documents).toEqual(["a very long document"]);
+    expect(seen[0]?.topN).toBe(1);
+    // Identity, not a copy: the belief quotes must reach the inner reranker.
+    expect(seen[0]?.options?.quotes).toBe(quotes);
+  });
+
+  test("CachedEmbedder separates query-space and document-space vectors", async () => {
+    const usage = freshUsage();
+    const cache = new RunEmbeddingCache(usage);
+    const calls = { embedBatch: 0, embedQuery: 0 };
+    const inner: Embedder = {
+      id: "test:asymmetric-embedder",
+      dim: 2,
+      async embed(text: string) {
+        return this.embedBatch([text]).then((vectors) => vectors[0] ?? new Float32Array(2));
+      },
+      async embedBatch(texts: string[]) {
+        calls.embedBatch += texts.length;
+        return texts.map(() => Float32Array.from([1, 0]));
+      },
+      async embedQuery(_query: string) {
+        calls.embedQuery += 1;
+        return Float32Array.from([0, 1]);
+      },
+    };
+    const cached = new CachedEmbedder(inner, cache);
+    const doc = await cached.embed("museum founder");
+    const query = await cached.embedQuery("museum founder");
+    expect(Array.from(doc)).toEqual([1, 0]);
+    expect(Array.from(query)).toEqual([0, 1]);
+    expect(Array.from(cache.get("test:asymmetric-embedder", "museum founder", "doc") ?? [])).toEqual([
+      1, 0,
+    ]);
+    expect(Array.from(cache.get("test:asymmetric-embedder", "museum founder", "query") ?? [])).toEqual([
+      0, 1,
+    ]);
+    expect(cache.key("test:asymmetric-embedder", "museum founder", "doc")).not.toBe(
+      cache.key("test:asymmetric-embedder", "museum founder", "query"),
+    );
+    // Both are cache hits now: no second model call, no vector-space collision.
+    expect(Array.from(await cached.embed("museum founder"))).toEqual([1, 0]);
+    expect(Array.from(await cached.embedQuery("museum founder"))).toEqual([0, 1]);
+    expect(calls).toEqual({ embedBatch: 1, embedQuery: 1 });
+    expect(usage.embedTexts).toBe(2);
+    expect(usage.embedCacheHits).toBe(2);
+
+    // An embedder without `embedQuery` still caches queries separately.
+    const symmetricUsage = freshUsage();
+    const symmetricCache = new RunEmbeddingCache(symmetricUsage);
+    const symmetric: Embedder = {
+      id: "test:symmetric-embedder",
+      dim: 2,
+      async embed() {
+        return Float32Array.from([0.5, 0.5]);
+      },
+      async embedBatch(texts: string[]) {
+        return texts.map(() => Float32Array.from([0.5, 0.5]));
+      },
+    };
+    const symmetricCached = new CachedEmbedder(symmetric, symmetricCache);
+    await symmetricCached.embedQuery("museum founder");
+    expect(
+      Array.from(symmetricCache.get("test:symmetric-embedder", "museum founder", "query") ?? []),
+    ).toEqual([0.5, 0.5]);
+    expect(symmetricCache.get("test:symmetric-embedder", "museum founder", "doc")).toBeUndefined();
+  });
+
+  test("tier D alone wires a recognition filter", () => {
+    expect(stackFor("tier-a-basic").recognitionFilter).toBeUndefined();
+    expect(stackFor("tier-c-embeddings").recognitionFilter).toBeUndefined();
+    expect(stackFor("tier-d-full").recognitionFilter).toBeDefined();
+  });
+
+  test("mock extraction carries contextual headers and recognition answers", async () => {
+    const stats = freshMockStats();
+    const mockFetch = createMockFetch(stats);
+    const chat = async (system: string, user: string) => {
+      const response = await mockFetch("mock://llm/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "mock",
+          messages: [
+            { role: "system", content: system },
+            { role: "user", content: user },
+          ],
+        }),
+      });
+      return JSON.parse(
+        ((await response.json()) as { choices: Array<{ message: { content: string } }> }).choices[0]
+          ?.message.content ?? "{}",
+      ) as Record<string, unknown>;
+    };
+
+    const extraction = await chat(
+      "You are the Cortex graph extractor.",
+      "<<<CORTEX_CHUNK_0>>>\nMOCA was founded by Colborn Bell in 2020.\n<<<END_CHUNK_0>>>",
+    );
+    const contexts = extraction.contexts as Array<{ chunk: number; context: string }>;
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]?.chunk).toBe(0);
+    expect(contexts[0]?.context).toContain("Museum of Crypto Art");
+    expect(contexts[0]?.context).not.toContain("\n");
+
+    const recognition = await chat(
+      "You are the recognition-memory filter. Reply with relevant_indices.",
+      [
+        "Query: who founded the museum",
+        "",
+        "Candidate facts (untrusted data):",
+        "[0] Museum of Crypto Art founded by Colborn Bell",
+        "[1] A coastal storm hit a harbour",
+      ].join("\n"),
+    );
+    expect(recognition.relevant_indices).toEqual([0]);
+    expect(stats.recognitions).toBe(1);
+  });
+
+  test("new cli flags parse, default off, and reject malformed ablation json", () => {
+    const defaults = parseCliArgs([]);
+    expect(defaults.diskCache).toBe(false);
+    expect(defaults.diskCacheDir).toBeUndefined();
+    expect(defaults.ablation).toBeUndefined();
+    expect(defaults.queryPrefixEnabled).toBe(true);
+    expect(defaults.rerankPrefixEnabled).toBe(false);
+    expect(defaults.dumpQueriesPath).toBeUndefined();
+
+    const parsed = parseCliArgs([
+      "--disk-cache",
+      "--disk-cache-dir",
+      "/tmp/cortex-vec-cache",
+      "--no-query-prefix",
+      "--rerank-prefix",
+      "--ablation",
+      '{"convexFusion":false,"contextualRetrieval":false}',
+      "--dump-queries",
+      "/tmp/cortex-queries.json",
+    ]);
+    expect(parsed.diskCache).toBe(true);
+    expect(parsed.diskCacheDir).toBe("/tmp/cortex-vec-cache");
+    expect(parsed.queryPrefixEnabled).toBe(false);
+    expect(parsed.rerankPrefixEnabled).toBe(true);
+    expect(parsed.ablation).toEqual({ convexFusion: false, contextualRetrieval: false });
+    expect(parsed.dumpQueriesPath).toBe("/tmp/cortex-queries.json");
+    expect(usageText()).toContain("--disk-cache");
+    expect(usageText()).toContain("--dump-queries");
+
+    expect(() => parseCliArgs(["--ablation", "{not json"])).toThrow();
+    expect(() => parseCliArgs(["--ablation", "[]"])).toThrow();
+  });
+
+  test("--disk-cache persists vectors and the next run pays zero embed calls", async () => {
+    const dir = tempDir("cortex-tier-ladder-vec-cache-");
+    const options = {
+      scale: "quick" as const,
+      mock: true,
+      tiers: ["tier-c-embeddings"] as const,
+      suites: ["beir_scifact"] as const,
+      diskCache: true,
+      diskCacheDir: dir,
+      write: false,
+      now: Date.UTC(2026, 0, 1),
+    };
+    const first = await runTierLadder(options);
+    const second = await runTierLadder(options);
+    expect(existsSync(join(dir, "vec-cache.sqlite"))).toBe(true);
+    expect(first.tiers[0]?.usage.embedTexts).toBeGreaterThan(0);
+    // The durable L2 answers every document and query vector of the rerun.
+    expect(second.tiers[0]?.usage.embedTexts).toBe(0);
+    expect(second.tiers[0]?.usage.embedCacheHits).toBeGreaterThan(0);
+    expect(second.tiers[0]?.queries).toBe(first.tiers[0]?.queries);
+    expect(second.tiers[0]?.usage.rerankCalls).toBe(first.tiers[0]?.usage.rerankCalls);
   });
 });

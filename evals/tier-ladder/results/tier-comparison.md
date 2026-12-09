@@ -8,19 +8,19 @@ All four tiers run the identical frozen slices. Composite = 100 × mean(per-suit
 
 | Tier | Lights | Composite | Δ vs A | Ingest | Enrich | Query p50 / p95 | Forbidden hits |
 |---|---|---|---|---|---|---|---|
-| **A** Basic (CPU Rerank, Zero Keys) | 🟢 Rerank (CPU) ⚪ Embeddings ⚪ LLM Graph | **60.45** | 0.00 pts | 2131 ms | 0 ms | 36.7 / 199.0 ms | 0 |
-| **B** Improved (+ Dedicated GPU Reranker) | 🟢 Rerank (GPU) ⚪ Embeddings ⚪ LLM Graph | **62.24** | +1.79 pts | 2561 ms | 0 ms | 729.1 / 2081.7 ms | 0 |
-| **C** Embeddings (+ Dense Neural Vectors + GPU Reranker) | 🟢 Rerank (GPU) 🟢 Embeddings ⚪ LLM Graph | **75.04** | +14.59 pts | 30636 ms | 0 ms | 677.4 / 2141.2 ms | 0 |
-| **D** Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment) | 🟢 Rerank (GPU) 🟢 Embeddings 🟢 LLM Graph (32x) | **76.16** | +15.71 pts | 1568 ms | 684230 ms | 1349.8 / 3138.8 ms | 0 |
+| **A** Basic (CPU Rerank, Zero Keys) | 🟢 Rerank (CPU) ⚪ Embeddings ⚪ LLM Graph | **68.10** | 0.00 pts | 2076 ms | 0 ms | 24.9 / 113.9 ms | 0 |
+| **B** Improved (+ Dedicated GPU Reranker) | 🟢 Rerank (GPU) ⚪ Embeddings ⚪ LLM Graph | **72.81** | +4.71 pts | 2113 ms | 0 ms | 659.8 / 2128.2 ms | 0 |
+| **C** Embeddings (+ Dense Neural Vectors + GPU Reranker) | 🟢 Rerank (GPU) 🟢 Embeddings ⚪ LLM Graph | **85.85** | +17.75 pts | 30147 ms | 0 ms | 735.4 / 2127.3 ms | 0 |
+| **D** Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment) | 🟢 Rerank (GPU) 🟢 Embeddings 🟢 LLM Graph (32x) | **88.04** | +19.94 pts | 1402 ms | 1129814 ms | 1750.0 / 4951.9 ms | 0 |
 
 ## Per-suite primary scores
 
 | Tier | musique_2wiki | beir_scifact | longmemeval | crosslingual_semantic | graphrag_governance |
 | --- | --- | --- | --- | --- | --- |
-| **A** | 0.729 | 0.559 | 0.421 | 0.389 | 0.924 |
-| **B** | 0.760 | 0.579 | 0.421 | 0.437 | 0.915 |
-| **C** | 0.780 | 0.629 | 0.551 | 0.865 | 0.926 |
-| **D** | 0.816 | 0.670 | 0.507 | 0.914 | 0.901 |
+| **A** | 0.735 | 0.629 | 0.727 | 0.389 | 0.924 |
+| **B** | 0.723 | 0.725 | 0.856 | 0.419 | 0.917 |
+| **C** | 0.773 | 0.838 | 0.880 | 0.902 | 0.900 |
+| **D** | 0.838 | 0.837 | 0.879 | 0.914 | 0.934 |
 
 - `musique_2wiki`: 0.5 * SupportRecall@5 + 0.5 * nDCG@10 (40 queries / 600 docs, cache)
 - `beir_scifact`: nDCG@10 (60 queries / 477 docs, cache)
@@ -38,9 +38,9 @@ Roles: embedder `cortex-ngram-hash-v2@256` · reranker `rerank:cpu-cross-v1` · 
 
 | Suite | Primary | Score | Detail |
 |---|---|---|---|
-| musique_2wiki | 0.5 * SupportRecall@5 + 0.5 * nDCG@10 | 0.729 | supportRecall5 69.4%, ndcg10 76.5%, allSupport5 42.5% |
-| beir_scifact | nDCG@10 | 0.559 | ndcg10 55.9%, recall10 72.8%, mrr10 52.5% |
-| longmemeval | nDCG@10 | 0.421 | sessionRecall5 37.7%, ndcg10 42.1%, abstentionAccuracy 100.0% |
+| musique_2wiki | 0.5 * SupportRecall@5 + 0.5 * nDCG@10 | 0.735 | supportRecall5 70.6%, ndcg10 76.4%, allSupport5 45.0% |
+| beir_scifact | nDCG@10 | 0.629 | ndcg10 62.9%, recall10 89.2%, mrr10 56.1% |
+| longmemeval | nDCG@10 | 0.727 | sessionRecall5 75.6%, ndcg10 72.7%, abstentionAccuracy 100.0% |
 | crosslingual_semantic | nDCG@10 | 0.389 | ndcg10 38.9%, recall5 50.0%, mrr10 34.1% |
 | graphrag_governance | mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate) | 0.924 | themeCoverage8 100.0%, aliasResolution5 80.0%, communitySummaryQuality 0.0%, contestedSurfaced 94.4%, governanceGate 97.2% |
 
@@ -52,11 +52,11 @@ Roles: embedder `cortex-ngram-hash-v2@256` · reranker `local-rerank` · ingest 
 
 | Suite | Primary | Score | Detail |
 |---|---|---|---|
-| musique_2wiki | 0.5 * SupportRecall@5 + 0.5 * nDCG@10 | 0.760 | supportRecall5 71.9%, ndcg10 80.2%, allSupport5 45.0% |
-| beir_scifact | nDCG@10 | 0.579 | ndcg10 57.9%, recall10 72.3%, mrr10 54.7% |
-| longmemeval | nDCG@10 | 0.421 | sessionRecall5 37.7%, ndcg10 42.1%, abstentionAccuracy 100.0% |
-| crosslingual_semantic | nDCG@10 | 0.437 | ndcg10 43.7%, recall5 53.3%, mrr10 40.6% |
-| graphrag_governance | mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate) | 0.915 | themeCoverage8 100.0%, aliasResolution5 80.0%, communitySummaryQuality 0.0%, contestedSurfaced 88.9%, governanceGate 94.4% |
+| musique_2wiki | 0.5 * SupportRecall@5 + 0.5 * nDCG@10 | 0.723 | supportRecall5 70.0%, ndcg10 74.5%, allSupport5 42.5% |
+| beir_scifact | nDCG@10 | 0.725 | ndcg10 72.5%, recall10 87.1%, mrr10 68.9% |
+| longmemeval | nDCG@10 | 0.856 | sessionRecall5 90.4%, ndcg10 85.6%, abstentionAccuracy 100.0% |
+| crosslingual_semantic | nDCG@10 | 0.419 | ndcg10 41.9%, recall5 56.7%, mrr10 36.0% |
+| graphrag_governance | mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate) | 0.917 | themeCoverage8 90.0%, aliasResolution5 85.0%, communitySummaryQuality 0.0%, contestedSurfaced 100.0%, governanceGate 100.0% |
 
 ### Tier C — Embeddings (+ Dense Neural Vectors + GPU Reranker)
 
@@ -66,11 +66,11 @@ Roles: embedder `qwen3-vl-embedding-2b` · reranker `local-rerank` · ingest `of
 
 | Suite | Primary | Score | Detail |
 |---|---|---|---|
-| musique_2wiki | 0.5 * SupportRecall@5 + 0.5 * nDCG@10 | 0.780 | supportRecall5 75.0%, ndcg10 81.0%, allSupport5 50.0% |
-| beir_scifact | nDCG@10 | 0.629 | ndcg10 62.9%, recall10 74.0%, mrr10 60.8% |
-| longmemeval | nDCG@10 | 0.551 | sessionRecall5 50.2%, ndcg10 55.1%, abstentionAccuracy 100.0% |
-| crosslingual_semantic | nDCG@10 | 0.865 | ndcg10 86.5%, recall5 100.0%, mrr10 81.7% |
-| graphrag_governance | mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate) | 0.926 | themeCoverage8 100.0%, aliasResolution5 80.0%, communitySummaryQuality 0.0%, contestedSurfaced 95.8%, governanceGate 97.9% |
+| musique_2wiki | 0.5 * SupportRecall@5 + 0.5 * nDCG@10 | 0.773 | supportRecall5 76.3%, ndcg10 78.3%, allSupport5 52.5% |
+| beir_scifact | nDCG@10 | 0.838 | ndcg10 83.8%, recall10 94.1%, mrr10 81.3% |
+| longmemeval | nDCG@10 | 0.880 | sessionRecall5 94.4%, ndcg10 88.0%, abstentionAccuracy 100.0% |
+| crosslingual_semantic | nDCG@10 | 0.902 | ndcg10 90.2%, recall5 100.0%, mrr10 86.7% |
+| graphrag_governance | mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate) | 0.900 | themeCoverage8 90.0%, aliasResolution5 80.0%, communitySummaryQuality 0.0%, contestedSurfaced 100.0%, governanceGate 100.0% |
 
 ### Tier D — Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment)
 
@@ -80,11 +80,11 @@ Roles: embedder `qwen3-vl-embedding-2b` · reranker `local-rerank` · ingest `lo
 
 | Suite | Primary | Score | Detail |
 |---|---|---|---|
-| musique_2wiki | 0.5 * SupportRecall@5 + 0.5 * nDCG@10 | 0.816 | supportRecall5 80.6%, ndcg10 82.6%, allSupport5 60.0% |
-| beir_scifact | nDCG@10 | 0.670 | ndcg10 67.0%, recall10 80.2%, mrr10 64.2% |
-| longmemeval | nDCG@10 | 0.507 | sessionRecall5 45.2%, ndcg10 50.7%, abstentionAccuracy 100.0% |
-| crosslingual_semantic | nDCG@10 | 0.914 | ndcg10 91.4%, recall5 100.0%, mrr10 88.4% |
-| graphrag_governance | mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate) | 0.901 | themeCoverage8 100.0%, aliasResolution5 85.0%, communitySummaryQuality 61.9%, contestedSurfaced 70.8%, governanceGate 85.4% |
+| musique_2wiki | 0.5 * SupportRecall@5 + 0.5 * nDCG@10 | 0.838 | supportRecall5 85.0%, ndcg10 82.6%, allSupport5 67.5% |
+| beir_scifact | nDCG@10 | 0.837 | ndcg10 83.7%, recall10 93.8%, mrr10 81.2% |
+| longmemeval | nDCG@10 | 0.879 | sessionRecall5 91.9%, ndcg10 87.9%, abstentionAccuracy 100.0% |
+| crosslingual_semantic | nDCG@10 | 0.914 | ndcg10 91.4%, recall5 100.0%, mrr10 88.3% |
+| graphrag_governance | mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate) | 0.934 | themeCoverage8 100.0%, aliasResolution5 90.0%, communitySummaryQuality 64.7%, contestedSurfaced 80.6%, governanceGate 90.3% |
 
 ## Enriched graph richness (all suites, per tier)
 
@@ -93,7 +93,7 @@ Roles: embedder `qwen3-vl-embedding-2b` · reranker `local-rerank` · ingest `lo
 | **A** | 2488 | 0 | 4536 | 0 | 0 | 0 |
 | **B** | 2488 | 0 | 4536 | 0 | 0 | 0 |
 | **C** | 2488 | 0 | 4536 | 0 | 0 | 0 |
-| **D** | 7978 | 6214 | 9166 | 4732 | 5744 | 112 |
+| **D** | 8612 | 6944 | 9855 | 5437 | 7753 | 115 |
 
 ## Model / token usage
 
@@ -102,7 +102,7 @@ Roles: embedder `qwen3-vl-embedding-2b` · reranker `local-rerank` · ingest `lo
 | **A** | 0 | 0 | 196 | 0 | 0 / 0 | 0 |
 | **B** | 0 | 0 | 196 | 0 | 0 / 0 | 0 |
 | **C** | 1423 | 0 | 200 | 0 | 0 / 0 | 0 |
-| **D** | 5759 | 1464 | 200 | 1322 | 822447 / 914054 | 104 |
+| **D** | 21377 | 1492 | 300 | 1632 | 1094520 / 1288690 | 104 |
 
 ## Frozen slices (reproducibility receipt)
 
@@ -114,7 +114,7 @@ Roles: embedder `qwen3-vl-embedding-2b` · reranker `local-rerank` · ingest `lo
 | crosslingual_semantic | 45 | 30 | authored | `251b7a424b57fc43` |
 | graphrag_governance | 36 | 30 | authored | `25b2e9efe95bd2a9` |
 
-Run embedding cache: 7164 unique vectors, 7182 texts embedded, 1464 cache hits.
+Run embedding cache: 22783 unique vectors, 22800 texts embedded, 1492 cache hits.
 
 ## Notes
 

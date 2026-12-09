@@ -22,7 +22,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { dirname, resolve } from "node:path";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -31,13 +32,18 @@ import {
   DeterministicMultilingualEmbedder,
   HttpOpenAIEmbedder,
   HttpQueryDecomposer,
+  HttpRecognitionFilter,
   HttpReranker,
   generateKeypair,
+  type CandidateFact,
   type Embedder,
   type PrincipalKeypair,
   type QueryDecomposer,
   type QueryExpansion,
+  type RecognitionFilter,
+  type RecallAblationFlags,
   type Reranker,
+  type RerankCallOptions,
   type RerankResult,
 } from "@mocaos/cortex-core";
 import { mrrAtK, ndcgAtK, recallAtK } from "../../benchmarks/src/metrics.ts";
@@ -47,9 +53,11 @@ import {
   GraphEnrichmentWorker,
   OpenAICompatibleCompilerClient,
   type CompilerLlmClient,
+  type GraphEnrichmentOptions,
   type GraphEnrichmentResult,
 } from "@mocaos/cortex-worker";
 
+import { DiskEmbeddingCache, type EmbeddingKind, type QueryScoreRecord } from "./ablation.ts";
 import {
   CONCEPT_LEXICON,
   ENTITY_HINTS,
@@ -192,32 +200,54 @@ function sha256(text: string): string {
 }
 
 /**
- * Shared per-run embedding vector cache keyed by `(model, sha256(text))`.
+ * Shared per-run embedding vector cache keyed by `(model, kind, sha256(text))`.
  * Tier C and Tier D ingest the same documents — the second tier pays 0 embedding
  * calls, which is exactly the re-upload-free upgrade doc 14 §1.3 promises.
+ *
+ * The `kind` component keeps an asymmetric query-space vector (`kind = "query"`)
+ * from ever being served back as a document vector of the same text: a qwen3
+ * `query:`-prefixed embedding is not interchangeable with the raw document
+ * embedding. When `--disk-cache` is on, an optional `DiskEmbeddingCache` backs
+ * this map with an L2 that survives between invocations; L1 (memory) always
+ * wins and every L2 write uses the identical key shape.
  */
 export class RunEmbeddingCache {
   private readonly store = new Map<string, Float32Array>();
+  private readonly disk?: DiskEmbeddingCache;
   readonly counters: UsageCounters;
 
-  constructor(counters: UsageCounters) {
+  constructor(counters: UsageCounters, disk?: DiskEmbeddingCache) {
     this.counters = counters;
+    this.disk = disk;
   }
 
-  key(modelId: string, text: string): string {
-    return `${modelId}|${sha256(text)}`;
+  key(modelId: string, text: string, kind: EmbeddingKind = "doc"): string {
+    return `${modelId}|${kind}|${sha256(text)}`;
   }
 
-  get(modelId: string, text: string): Float32Array | undefined {
-    return this.store.get(this.key(modelId, text));
+  get(modelId: string, text: string, kind: EmbeddingKind = "doc"): Float32Array | undefined {
+    const key = this.key(modelId, text, kind);
+    const memory = this.store.get(key);
+    if (memory) return memory;
+    const disk = this.disk?.get(modelId, text, kind);
+    if (!disk) return undefined;
+    this.store.set(key, disk);
+    return disk;
   }
 
-  set(modelId: string, text: string, vector: Float32Array): void {
-    this.store.set(this.key(modelId, text), vector);
+  set(modelId: string, text: string, vector: Float32Array, kind: EmbeddingKind = "doc"): void {
+    this.store.set(this.key(modelId, text, kind), vector);
+    this.disk?.set(modelId, text, vector, kind);
   }
 
+  /** Vectors answered from this run's L1 map (disk reuses are not counted here). */
   size(): number {
     return this.store.size;
+  }
+
+  /** Close an opened disk L2 (no-op for a memory-only cache). */
+  close(): void {
+    this.disk?.close();
   }
 }
 
@@ -225,10 +255,12 @@ export class RunEmbeddingCache {
 export class CachedEmbedder implements Embedder {
   private readonly inner: Embedder;
   private readonly cache: RunEmbeddingCache;
+  private readonly queryCacheKeyPrefix: string;
 
-  constructor(inner: Embedder, cache: RunEmbeddingCache) {
+  constructor(inner: Embedder, cache: RunEmbeddingCache, queryCacheTag = "default") {
     this.inner = inner;
     this.cache = cache;
+    this.queryCacheKeyPrefix = queryCacheTag === "default" ? "" : `${queryCacheTag}\u0000`;
   }
 
   get id(): string {
@@ -281,13 +313,35 @@ export class CachedEmbedder implements Embedder {
     return this.embed(input.text ?? "");
   }
 
+  /**
+   * Query-side embedding, cached under `kind = "query"` and never sharing a
+   * slot with `embed`: an instruction-aware remote embedder returns an
+   * asymmetric query-space vector for the same text, so a shared key would
+   * silently serve query vectors as document vectors (or the reverse).
+   */
+  async embedQuery(query: string): Promise<Float32Array> {
+    const modelId = this.inner.id;
+    const cacheText = `${this.queryCacheKeyPrefix}${query}`;
+    const hit = this.cache.get(modelId, cacheText, "query");
+    if (hit) {
+      this.cache.counters.embedCacheHits += 1;
+      return hit;
+    }
+    const vector = this.inner.embedQuery
+      ? await this.inner.embedQuery(query)
+      : await this.inner.embed(query);
+    this.cache.counters.embedTexts += 1;
+    this.cache.set(modelId, cacheText, vector, "query");
+    return vector;
+  }
+
   /** Warm the cache and learn a remote embedder's width before ingest stamps `dim`. */
   async warm(texts: string[]): Promise<void> {
     await this.embedBatch(texts);
   }
 }
 
-class CountingReranker implements Reranker {
+export class CountingReranker implements Reranker {
   readonly id: string;
   private readonly inner: Reranker;
   private readonly counters: UsageCounters;
@@ -298,9 +352,47 @@ class CountingReranker implements Reranker {
     this.counters = counters;
   }
 
-  async rerank(query: string, documents: string[], topN?: number): Promise<RerankResult[]> {
+  /**
+   * Forward the inner reranker's execution mode verbatim. `CortexEngine` reads
+   * this to calibrate post-rerank fusion trust: a missing mode makes a neural
+   * `HttpReranker` look like a lexical CPU reranker, which silently disables
+   * convex fusion and honest GPU/CPU reporting.
+   */
+  get mode(): "cpu" | "gpu" | "onnx" | undefined {
+    return this.inner.mode;
+  }
+
+  async rerank(
+    query: string,
+    documents: string[],
+    topN?: number,
+    options?: RerankCallOptions,
+  ): Promise<RerankResult[]> {
     this.counters.rerankCalls += 1;
-    return this.inner.rerank(query, documents, topN);
+    return this.inner.rerank(query, documents, topN, options);
+  }
+}
+
+/** Counts recognition-filter calls without widening the report's usage schema. */
+export class CountingRecognitionFilter implements RecognitionFilter {
+  readonly id: string;
+  private readonly inner: RecognitionFilter;
+  private readonly counters: { count: number };
+
+  constructor(inner: RecognitionFilter, counters: { count: number } = { count: 0 }) {
+    this.inner = inner;
+    this.id = inner.id;
+    this.counters = counters;
+  }
+
+  /** Real screening requests made by this filter (fail-open skips included). */
+  get calls(): number {
+    return this.counters.count;
+  }
+
+  async filterFacts(query: string, facts: readonly CandidateFact[]) {
+    this.counters.count += 1;
+    return this.inner.filterFacts(query, facts);
   }
 }
 
@@ -390,6 +482,7 @@ interface MockStats {
   extractions: number;
   summaries: number;
   decompositions: number;
+  recognitions: number;
 }
 
 const CHUNK_PATTERN = /<<<CORTEX_CHUNK_(\d+)>>>\n([\s\S]*?)\n<<<END_CHUNK_\1>>>/g;
@@ -438,6 +531,7 @@ function extractionPayload(userPrompt: string): Record<string, unknown> {
   const entities: Array<Record<string, unknown>> = [];
   const relations: Array<Record<string, unknown>> = [];
   const claims: Array<Record<string, unknown>> = [];
+  const contexts: Array<{ chunk: number; context: string }> = [];
   const seenEntities = new Set<string>();
   const seenQuotes = new Set<string>();
   for (const match of userPrompt.matchAll(CHUNK_PATTERN)) {
@@ -445,6 +539,7 @@ function extractionPayload(userPrompt: string): Record<string, unknown> {
     const chunk = (match[2] ?? "").trim();
     if (chunk.length === 0) continue;
     const found = mockEntities(chunk, chunkIndex);
+    contexts.push({ chunk: chunkIndex, context: contextHeader(chunk, found) });
     for (const entity of found) {
       const name = String(entity.name);
       if (!seenEntities.has(name)) {
@@ -478,7 +573,39 @@ function extractionPayload(userPrompt: string): Record<string, unknown> {
       });
     }
   }
-  return { entities, relations, claims };
+  return { entities, relations, claims, contexts };
+}
+
+/**
+ * Compact one-sentence contextual header, the shape an Anthropic-style
+ * contextual-retrieval call returns. It names the chunk's entities and its
+ * opening sentence so the L3 context index has words that never appear in
+ * `evidence.content` and mock Tier D can exercise that leg end-to-end.
+ */
+function contextHeader(chunk: string, entities: Array<Record<string, unknown>>): string {
+  const lead = sentencesOf(chunk)[0] ?? chunk;
+  const names = entities.map((entity) => String(entity.name)).slice(0, 3);
+  const about = names.length > 0 ? names.join(", ") : lead.slice(0, 60);
+  const header = `Context: about ${about} — ${lead}`;
+  return header.replace(/\s+/gu, " ").trim().slice(0, 240);
+}
+
+/**
+ * Deterministic recognition-memory answer: keep the candidates whose text
+ * shares at least one query token. The first-three fallback keeps the leg
+ * exercised (and the run reproducible) when nothing overlaps lexically.
+ */
+function recognitionPayload(userPrompt: string): Record<string, unknown> {
+  const query = (/^Query:\s*(.*)$/mu.exec(userPrompt)?.[1] ?? "").trim();
+  const rows: Array<{ index: number; text: string }> = [];
+  for (const match of userPrompt.matchAll(/^\[(\d+)\]\s*(.*)$/gmu)) {
+    rows.push({ index: Number(match[1]), text: match[2] ?? "" });
+  }
+  const overlapping = rows
+    .filter((row) => lexicalOverlap(query, row.text) > 0)
+    .map((row) => row.index);
+  const relevant = overlapping.length > 0 ? overlapping : rows.slice(0, 3).map((row) => row.index);
+  return { relevant_indices: relevant };
 }
 
 function summaryPayload(userPrompt: string): Record<string, unknown> {
@@ -551,7 +678,10 @@ export function createMockFetch(stats: MockStats): FetchLike {
       const system = String(messages[0]?.content ?? "");
       const user = String(messages[1]?.content ?? "");
       let payload: Record<string, unknown>;
-      if (system === GRAPH_EXTRACT_SYSTEM_PROMPT || system.includes("You are the Cortex graph extractor")) {
+      if (system.includes("relevant_indices") || user.includes("Candidate facts")) {
+        stats.recognitions += 1;
+        payload = recognitionPayload(user);
+      } else if (system === GRAPH_EXTRACT_SYSTEM_PROMPT || system.includes("You are the Cortex graph extractor")) {
         stats.extractions += 1;
         payload = extractionPayload(user);
       } else if (system === COMMUNITY_SUMMARY_SYSTEM_PROMPT || system.includes("You are the Cortex community summarizer")) {
@@ -584,7 +714,15 @@ function estimateTokens(text: string): number {
 }
 
 export function freshMockStats(): MockStats {
-  return { embeddings: 0, reranks: 0, chats: 0, extractions: 0, summaries: 0, decompositions: 0 };
+  return {
+    embeddings: 0,
+    reranks: 0,
+    chats: 0,
+    extractions: 0,
+    summaries: 0,
+    decompositions: 0,
+    recognitions: 0,
+  };
 }
 
 /* ---------------------------------------------------------------- tier stack */
@@ -595,6 +733,7 @@ export interface TierStack {
   reranker: Reranker;
   llm?: CompilerLlmClient;
   decomposer?: QueryDecomposer;
+  recognitionFilter?: RecognitionFilter;
   labels: {
     embedder: string;
     reranker: string;
@@ -616,6 +755,10 @@ export interface StackOptions {
   mockFetch?: FetchLike;
   mockStats?: MockStats;
   ingestConcurrency?: number;
+  /** Asymmetric query prefixing for an instruction-aware embedder (default true). */
+  queryPrefixEnabled?: boolean;
+  /** Opt-in qwen3 rerank instruction prefix (default false). */
+  rerankPrefixEnabled?: boolean;
 }
 
 function sanitizeModelName(model: string): string {
@@ -651,6 +794,7 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
         model,
         ...(env.embeddingDim > 0 ? { dim: env.embeddingDim } : {}),
         ...(env.embedding.apiKey ? { apiKey: env.embedding.apiKey } : {}),
+        queryPrefixEnabled: options.queryPrefixEnabled ?? true,
       });
       embedderLabel = sanitizeModelName(model);
     } else {
@@ -663,8 +807,11 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
 
   // Cache only neural vectors: the deterministic embedder is pure CPU work and
   // should not inflate the "embedded texts" model-usage counter.
+  const queryCacheTag = options.queryPrefixEnabled === false ? "raw" : "default";
   const embedder: Embedder =
-    rawEmbedder === deterministic ? deterministic : new CachedEmbedder(rawEmbedder, options.cache);
+    rawEmbedder === deterministic
+      ? deterministic
+      : new CachedEmbedder(rawEmbedder, options.cache, queryCacheTag);
 
   let reranker: Reranker = new CpuCrossFeatureReranker();
   let rerankerLabel = "rerank:cpu-cross-v1";
@@ -677,6 +824,9 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
         model,
         ...(!options.mock && env.rerank.apiKey ? { apiKey: env.rerank.apiKey } : {}),
         ...(mockFetch ? { fetch: mockFetch as unknown as typeof fetch } : {}),
+        ...(options.rerankPrefixEnabled === true
+          ? { queryPrefixEnabled: true, forceQueryPrefix: true }
+          : {}),
       });
       rerankerLabel = sanitizeModelName(model);
     } else {
@@ -689,6 +839,7 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
 
   let llm: CompilerLlmClient | undefined;
   let decomposer: QueryDecomposer | undefined;
+  let recognitionFilter: RecognitionFilter | undefined;
   let ingestModel: string | null = null;
   let decomposerLabel: string | null = null;
   if (tier === "tier-d-full") {
@@ -713,6 +864,18 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
         options.usage,
       );
       decomposerLabel = sanitizeModelName(model);
+      // Tier D is the only tier with an LLM role, so it is also the only tier
+      // that can screen retrieved triple facts (HippoRAG-2 recognition memory).
+      // The engine consults this filter on every recall where `tripleIndex`
+      // yields candidates; it always fails open.
+      recognitionFilter = new CountingRecognitionFilter(
+        new HttpRecognitionFilter({
+          baseUrl,
+          model,
+          ...(!options.mock && env.ingest.apiKey ? { apiKey: env.ingest.apiKey } : {}),
+          ...(mockFetch ? { fetch: mockFetch as unknown as typeof fetch } : {}),
+        }),
+      );
     } else {
       degraded.push("ingest_endpoint_missing");
     }
@@ -724,6 +887,7 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
     reranker: countedReranker,
     ...(llm ? { llm } : {}),
     ...(decomposer ? { decomposer } : {}),
+    ...(recognitionFilter ? { recognitionFilter } : {}),
     labels: { embedder: embedderLabel, reranker: rerankerLabel, ingestModel, decomposer: decomposerLabel },
     concurrency: options.ingestConcurrency ?? env.ingestConcurrency,
     embedConcurrency: env.embedConcurrency,
@@ -808,6 +972,8 @@ export interface SuiteRunResult {
   source: SuiteSlice["source"];
   splitHash: string;
   notes: string[];
+  /** Per-query scores, populated only when `--dump-queries` was requested. */
+  queryRecords?: QueryScoreRecord[];
 }
 
 function round(value: number): number {
@@ -833,6 +999,34 @@ function themeCoverage(
   return seen.size / themes.length;
 }
 
+/**
+ * One query's contribution to its suite's primary metric, in the shape
+ * `diffQueryOutcomes` consumes. The suite label carries the tier so a single
+ * `--dump-queries` file from a 4-tier run keeps each tier's records distinct
+ * (two tiers would otherwise collide on `suite::queryId`).
+ */
+function queryScoreRecord(
+  stack: TierStack,
+  slice: SuiteSlice,
+  query: SuiteQuery,
+  outcome: QueryOutcome | undefined,
+): QueryScoreRecord {
+  const ranked = outcome?.ranked ?? [];
+  const relevant = new Map(Object.entries(query.relevance));
+  let score = ndcgAtK(ranked, relevant, 10);
+  if (slice.id === "musique_2wiki") {
+    const required = query.required ?? [...relevant.keys()];
+    score = 0.5 * recallAtK(ranked, new Set(required), 5) + 0.5 * score;
+  }
+  return {
+    queryId: query.id,
+    suite: `${stack.tier}/${slice.id}`,
+    score: round(score),
+    topIds: [...ranked],
+    goldIds: [...relevant.keys()],
+  };
+}
+
 /* ------------------------------------------------------------------ runner */
 
 export interface RunOptions {
@@ -847,6 +1041,20 @@ export interface RunOptions {
   now?: number;
   /** Write `tier-comparison.{json,md}` into `outDir`. Default true. */
   write?: boolean;
+  /** Back the per-run vector cache with a durable disk L2. Default FALSE. */
+  diskCache?: boolean;
+  /** Directory holding `vec-cache.sqlite` when `diskCache` is on. */
+  diskCacheDir?: string;
+  /** Per-request recall ablations forwarded verbatim to `engine.recall()`. */
+  ablation?: RecallAblationFlags;
+  /** Asymmetric query prefixing for an instruction-aware embedder (default true). */
+  queryPrefixEnabled?: boolean;
+  /** Opt-in qwen3 rerank instruction prefix (default false). */
+  rerankPrefixEnabled?: boolean;
+  /** Write per-query `QueryScoreRecord[]` JSON for `diffQueryOutcomes`. */
+  dumpQueriesPath?: string;
+  /** Optional directory for reusable post-enrich SQLite snapshots during ablations (OFF by default). */
+  snapshotDir?: string;
 }
 
 const RESULTS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "results");
@@ -860,21 +1068,29 @@ interface EngineSession {
   scopeId: string;
 }
 
-function openSession(stack: TierStack, suite: SuiteId, now: number): EngineSession {
+function openSession(
+  stack: TierStack,
+  suite: SuiteId,
+  now: number,
+  dbPath = ":memory:",
+): EngineSession {
   const engine = new CortexEngine({
-    dbPath: ":memory:",
+    dbPath,
     now: () => now,
     embedder: stack.embedder,
     reranker: stack.reranker,
     embedConcurrency: stack.embedConcurrency,
     ...(stack.decomposer ? { queryDecomposer: stack.decomposer } : {}),
+    ...(stack.recognitionFilter ? { recognitionFilter: stack.recognitionFilter } : {}),
   });
   const human = generateKeypair(`human:ladder:${suite}`, "human");
   const agent = generateKeypair(`agent:ladder:${suite}`, "agent", "machine-ladder", human.principalId);
-  engine.registerPrincipal(human);
-  engine.registerPrincipal(agent);
   const scopeId = `scope:ladder:${suite}`;
-  engine.createScope({ id: scopeId, name: `Ladder ${suite}`, kind: "team" }, human);
+  if (!engine.getPrincipal(human.principalId)) engine.registerPrincipal(human);
+  if (!engine.getPrincipal(agent.principalId)) engine.registerPrincipal(agent);
+  if (!engine.getScope(scopeId)) {
+    engine.createScope({ id: scopeId, name: `Ladder ${suite}`, kind: "team" }, human);
+  }
   return { engine, human, agent, scopeId };
 }
 
@@ -883,6 +1099,7 @@ async function recallFor(
   query: SuiteQuery,
   stack: TierStack,
   useDecomposer: boolean,
+  ablation?: RecallAblationFlags,
 ): Promise<QueryOutcome> {
   const started = performance.now();
   const response = await session.engine.recall({
@@ -891,6 +1108,7 @@ async function recallFor(
     k: 10,
     rerank: true,
     ...(useDecomposer ? { useDecomposer: true } : {}),
+    ...(ablation ? { ablation } : {}),
   });
   const latencyMs = Math.max(0, performance.now() - started);
   return {
@@ -905,72 +1123,96 @@ async function recallFor(
 async function runSuiteOnTier(
   stack: TierStack,
   slice: SuiteSlice,
-  options: Required<Pick<RunOptions, "now">> & { cacheDir?: string },
+  options: Required<Pick<RunOptions, "now">> & {
+    cacheDir?: string;
+    ablation?: RecallAblationFlags;
+    dumpQueries?: boolean;
+    snapshotDir?: string;
+  },
 ): Promise<SuiteRunResult> {
-  const session = openSession(stack, slice.id, options.now);
+  const snapshotPath = options.snapshotDir
+    ? join(options.snapshotDir, `${stack.tier}-${slice.id}-${slice.splitHash.slice(0, 12)}.sqlite`)
+    : undefined;
+  const reuseSnapshot = Boolean(snapshotPath && existsSync(snapshotPath));
+  if (snapshotPath && !reuseSnapshot) {
+    mkdirSync(options.snapshotDir as string, { recursive: true });
+  }
+  const session = openSession(stack, slice.id, options.now, snapshotPath ?? ":memory:");
   const { engine, human, agent, scopeId } = session;
   const useDecomposer = stack.tier === "tier-d-full" && Boolean(stack.decomposer);
 
   try {
-    // Learn a remote embedder's width before ingest stamps `dim` on rows.
+    // Learn a remote embedder's width before ingest/recall uses `dim`.
     if (stack.embedder instanceof CachedEmbedder && stack.embedder.dim === 0) {
       await stack.embedder.warm(slice.docs.slice(0, 3).map((doc) => `${doc.title}. ${doc.text}`));
     }
 
-    const ingestStarted = performance.now();
-    const batch = await engine.recordEvidenceBatch(
-      slice.docs.map((doc) => ({
-        scopeId,
-        evidenceId: doc.id,
-        content: `${doc.title}. ${doc.text}`,
-        sourceUri: documentSourceUri(slice.id, doc.id),
-        sourceClass: "benchmark_document",
-        metadata: { suite: slice.id, ...(doc.theme ? { theme: doc.theme } : {}) },
-      })),
-      human,
-    );
-    const ingestMs = Number((performance.now() - ingestStarted).toFixed(3));
-
-    const autoStarted = performance.now();
-    engine.promoteAutoGraph(scopeId, { maxEntities: 800, maxRelations: 4_000, minCooccurrence: 2 });
-    const autoGraphMs = Number((performance.now() - autoStarted).toFixed(3));
-
+    let ingestMs = 0;
+    let autoGraphMs = 0;
     let enrichMs = 0;
     let enrichment: GraphEnrichmentResult | undefined;
-    if (stack.tier === "tier-d-full" && stack.llm) {
-      const enrichStarted = performance.now();
-      const result = await new GraphEnrichmentWorker({
-        engine,
-        signer: agent,
-        llm: stack.llm,
-        scopeId,
-        concurrency: stack.concurrency,
-        chunksPerCall: 2,
-        extractBeliefs: true,
-        minCommunitySize: 4,
-      }).run();
-      enrichment = result;
-      enrichMs = Number((performance.now() - enrichStarted).toFixed(3));
-    }
-
     let retractedEvidence = 0;
-    if (slice.retract && slice.retract.length > 0) {
-      for (const entry of slice.retract) {
-        try {
-          const result = engine.forget(
-            { scopeId, evidenceId: entry.docId, reason: entry.reason, cryptoShred: false },
-            human,
-          );
-          retractedEvidence += result.retractedEvidenceIds.length;
-        } catch {
-          // The cascade probe is best-effort: a missing target is a slice bug, not a crash.
+    let batch = { records: [] as unknown[], blocked: [] as unknown[], duplicates: [] as unknown[] };
+
+    if (!reuseSnapshot) {
+      const ingestStarted = performance.now();
+      batch = await engine.recordEvidenceBatch(
+        slice.docs.map((doc) => ({
+          scopeId,
+          evidenceId: doc.id,
+          content: `${doc.title}. ${doc.text}`,
+          sourceUri: documentSourceUri(slice.id, doc.id),
+          sourceClass: "benchmark_document",
+          metadata: { suite: slice.id, ...(doc.theme ? { theme: doc.theme } : {}) },
+        })),
+        human,
+      );
+      ingestMs = Number((performance.now() - ingestStarted).toFixed(3));
+
+      const autoStarted = performance.now();
+      engine.promoteAutoGraph(scopeId, { maxEntities: 800, maxRelations: 4_000, minCooccurrence: 2 });
+      autoGraphMs = Number((performance.now() - autoStarted).toFixed(3));
+
+      if (stack.tier === "tier-d-full" && stack.llm) {
+        const enrichStarted = performance.now();
+        const workerOptions: GraphEnrichmentOptions & { embedConcurrency?: number } = {
+          engine,
+          signer: agent,
+          llm: stack.llm,
+          scopeId,
+          concurrency: stack.concurrency,
+          chunksPerCall: 4,
+          extractBeliefs: true,
+          minCommunitySize: 4,
+          // Enrichment embeds triples/context headers at the same bounded width
+          // ingest uses, so a Tier D run never nests unbounded embedding waves.
+          embedConcurrency: stack.embedConcurrency,
+        };
+        const result = await new GraphEnrichmentWorker(workerOptions).run();
+        enrichment = result;
+        enrichMs = Number((performance.now() - enrichStarted).toFixed(3));
+      }
+
+      if (slice.retract && slice.retract.length > 0) {
+        for (const entry of slice.retract) {
+          try {
+            const result = engine.forget(
+              { scopeId, evidenceId: entry.docId, reason: entry.reason, cryptoShred: false },
+              human,
+            );
+            retractedEvidence += result.retractedEvidenceIds.length;
+          } catch {
+            // The cascade probe is best-effort: a missing target is a slice bug, not a crash.
+          }
         }
       }
+    } else if (slice.retract && slice.retract.length > 0) {
+      retractedEvidence = slice.retract.length;
     }
 
     const outcomes: QueryOutcome[] = [];
     for (const query of slice.queries) {
-      outcomes.push(await recallFor(session, query, stack, useDecomposer));
+      outcomes.push(await recallFor(session, query, stack, useDecomposer, options.ablation));
     }
 
     const themeByDoc = new Map(slice.docs.map((doc) => [doc.id, doc.theme ?? ""]));
@@ -1022,9 +1264,26 @@ async function runSuiteOnTier(
           : []),
         `ingest: ${batch.records.length} recorded, ${batch.blocked.length} blocked, ${batch.duplicates.length} duplicate`,
       ],
+      ...(options.dumpQueries
+        ? {
+            queryRecords: slice.queries.map((query, index) =>
+              queryScoreRecord(stack, slice, query, outcomes[index]),
+            ),
+          }
+        : {}),
     };
-  } finally {
+  } catch (error) {
     engine.close();
+    if (snapshotPath && !reuseSnapshot && existsSync(snapshotPath)) {
+      rmSync(snapshotPath, { force: true });
+    }
+    throw error;
+  } finally {
+    try {
+      engine.close();
+    } catch {
+      // Already closed in catch path.
+    }
   }
 }
 
@@ -1251,133 +1510,168 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
   const env = options.env ?? process.env;
   const envConfig = readLadderEnv(env);
   const usage = freshUsage();
-  const cache = new RunEmbeddingCache(usage);
+  // `--disk-cache` is deliberately OFF for a clean final verification run: a
+  // warm L2 turns "embedded texts" into cache hits and hides a regression in
+  // the embedding role. When on, it is a durable L2 behind this run's L1.
+  const diskCache =
+    options.diskCache === true
+      ? new DiskEmbeddingCache(
+          options.diskCacheDir ? { cacheDir: options.diskCacheDir } : {},
+        )
+      : undefined;
+  const cache = new RunEmbeddingCache(usage, diskCache);
   const mockStats = freshMockStats();
   const mockFetch = mock ? createMockFetch(mockStats) : undefined;
 
-  const slices = (await loadSuites(scale, { cacheDir: options.cacheDir })).filter((slice) =>
-    (options.suites ?? SUITE_ORDER).includes(slice.id),
-  );
-  if (slices.length === 0) throw new Error("tier-ladder: no suites selected");
-
-  const tiersOut: TierReport[] = [];
-  for (const tierId of tiers) {
-    const spec = TIERS.find((entry) => entry.id === tierId);
-    if (!spec) throw new Error(`tier-ladder: unknown tier ${tierId}`);
-    const before = { ...usage };
-    const stack = createTierStack(tierId, {
-      mock,
-      envConfig,
-      usage,
-      cache,
-      ...(mockFetch ? { mockFetch } : {}),
-      ...(mock ? { mockStats } : {}),
-    });
-    const suiteResults: SuiteRunResult[] = [];
-    for (const slice of slices) {
-      suiteResults.push(await runSuiteOnTier(stack, slice, { now, ...(options.cacheDir ? { cacheDir: options.cacheDir } : {}) }));
-    }
-    const latencies = suiteResults.flatMap((result) => result.latencies);
-    const graph: GraphRichness = suiteResults.reduce<GraphRichness>(
-      (total, result) => ({
-        entities: total.entities + result.graph.entities,
-        typedEntities: total.typedEntities + result.graph.typedEntities,
-        relations: total.relations + result.graph.relations,
-        typedRelations: total.typedRelations + result.graph.typedRelations,
-        beliefs: total.beliefs + result.graph.beliefs,
-        communitySummaries: total.communitySummaries + result.graph.communitySummaries,
-      }),
-      { entities: 0, typedEntities: 0, relations: 0, typedRelations: 0, beliefs: 0, communitySummaries: 0 },
+  try {
+    const slices = (await loadSuites(scale, { cacheDir: options.cacheDir })).filter((slice) =>
+      (options.suites ?? SUITE_ORDER).includes(slice.id),
     );
-    tiersOut.push({
-      id: spec.id,
-      tier: spec.tier,
-      label: spec.label,
-      lights: resolvedLights(spec, stack.degraded, Math.min(64, stack.concurrency)),
-      description: spec.description,
-      mode: {
-        embedder: stack.labels.embedder,
-        reranker: stack.labels.reranker,
-        ingestModel: stack.labels.ingestModel,
-        decomposer: stack.labels.decomposer,
-        concurrency: stack.tier === "tier-d-full" ? stack.concurrency : 0,
-        degraded: [...stack.degraded],
+    if (slices.length === 0) throw new Error("tier-ladder: no suites selected");
+
+    const tiersOut: TierReport[] = [];
+    const queryRecords: QueryScoreRecord[] = [];
+    for (const tierId of tiers) {
+      const spec = TIERS.find((entry) => entry.id === tierId);
+      if (!spec) throw new Error(`tier-ladder: unknown tier ${tierId}`);
+      const before = { ...usage };
+      const stack = createTierStack(tierId, {
         mock,
-      },
-      suites: suiteResults.map((result) => result.score),
-      suiteDetail: suiteResults.map((result) => ({
-        suite: result.suite,
-        documents: result.documents,
-        queries: result.queries,
-        source: result.source,
-        splitHash: result.splitHash,
-        ingestMs: result.ingestMs,
-        autoGraphMs: result.autoGraphMs,
-        enrichMs: result.enrichMs,
-        graph: result.graph,
-        retractedEvidence: result.retractedEvidence,
-        forbiddenHits: result.forbiddenHits,
-        notes: result.notes,
-      })),
-      macroComposite: 0,
-      deltaVsTierA: 0,
-      ingestMs: Number(suiteResults.reduce((sum, result) => sum + result.ingestMs + result.autoGraphMs, 0).toFixed(3)),
-      enrichMs: Number(suiteResults.reduce((sum, result) => sum + result.enrichMs, 0).toFixed(3)),
-      queryLatency: { p50Ms: percentile(latencies, 50), p95Ms: percentile(latencies, 95), count: latencies.length },
-      graph,
-      usage: {
-        embedTexts: usage.embedTexts - before.embedTexts,
-        embedCacheHits: usage.embedCacheHits - before.embedCacheHits,
-        rerankCalls: usage.rerankCalls - before.rerankCalls,
-        llmCalls: usage.llmCalls - before.llmCalls,
-        llmInputTokens: usage.llmInputTokens - before.llmInputTokens,
-        llmOutputTokens: usage.llmOutputTokens - before.llmOutputTokens,
-        decomposerCalls: usage.decomposerCalls - before.decomposerCalls,
-      },
-      forbiddenHits: suiteResults.reduce((sum, result) => sum + result.forbiddenHits, 0),
-      documents: suiteResults.reduce((sum, result) => sum + result.documents, 0),
-      queries: suiteResults.reduce((sum, result) => sum + result.queries, 0),
-    });
-  }
-
-  const report = buildComparisonReport({
-    scale,
-    mock,
-    generatedAt: new Date(now).toISOString(),
-    outDir: options.outDir ?? RESULTS_DIR,
-    tiers: tiersOut,
-    suites: slices.map((slice) => ({
-      id: slice.id,
-      label: slice.label,
-      primaryMetric: slice.primaryMetric,
-      documents: slice.docs.length,
-      queries: slice.queries.length,
-      source: slice.source,
-      splitHash: slice.splitHash,
-    })),
-    cache: {
-      vectors: cache.size(),
-      embedTexts: usage.embedTexts,
-      embedCacheHits: usage.embedCacheHits,
-    },
-    mockStats: mock ? { ...mockStats } : null,
-    notes: [
-      "Metrics are judge-free retrieval metrics: nDCG@10/5, Recall@k, MRR@10, All-Support@k, theme coverage, alias resolution and a governance gate.",
-      "Tier A/B/C community-summary quality is 0 because those tiers run no LLM enrichment; it is measured, not assumed.",
-      "Composite = 100 × mean(per-suite primary score); delta is percentage points versus Tier A.",
-      "Only model names are recorded — never a URL, host, IP or API key.",
-    ],
-  });
-
-  if (options.write !== false) {
-    const written = writeComparisonReport(report, options.outDir ?? RESULTS_DIR);
-    if (written.leaks.length > 0) {
-      throw new Error(
-        `tier-ladder: refusing a public artifact with leaked ${written.leaks.join(", ")} in ${written.outDir}`,
+        envConfig,
+        usage,
+        cache,
+        ...(mockFetch ? { mockFetch } : {}),
+        ...(mock ? { mockStats } : {}),
+        ...(options.queryPrefixEnabled === false ? { queryPrefixEnabled: false } : {}),
+        ...(options.rerankPrefixEnabled === true ? { rerankPrefixEnabled: true } : {}),
+      });
+      const suiteResults: SuiteRunResult[] = [];
+      for (const slice of slices) {
+        suiteResults.push(
+          await runSuiteOnTier(stack, slice, {
+            now,
+            ...(options.cacheDir ? { cacheDir: options.cacheDir } : {}),
+            ...(options.ablation ? { ablation: options.ablation } : {}),
+            ...(options.dumpQueriesPath ? { dumpQueries: true } : {}),
+            ...(options.snapshotDir ? { snapshotDir: options.snapshotDir } : {}),
+          }),
+        );
+      }
+      for (const result of suiteResults) {
+        if (result.queryRecords) queryRecords.push(...result.queryRecords);
+      }
+      const latencies = suiteResults.flatMap((result) => result.latencies);
+      const graph: GraphRichness = suiteResults.reduce<GraphRichness>(
+        (total, result) => ({
+          entities: total.entities + result.graph.entities,
+          typedEntities: total.typedEntities + result.graph.typedEntities,
+          relations: total.relations + result.graph.relations,
+          typedRelations: total.typedRelations + result.graph.typedRelations,
+          beliefs: total.beliefs + result.graph.beliefs,
+          communitySummaries: total.communitySummaries + result.graph.communitySummaries,
+        }),
+        { entities: 0, typedEntities: 0, relations: 0, typedRelations: 0, beliefs: 0, communitySummaries: 0 },
       );
+      tiersOut.push({
+        id: spec.id,
+        tier: spec.tier,
+        label: spec.label,
+        lights: resolvedLights(spec, stack.degraded, Math.min(64, stack.concurrency)),
+        description: spec.description,
+        mode: {
+          embedder: stack.labels.embedder,
+          reranker: stack.labels.reranker,
+          ingestModel: stack.labels.ingestModel,
+          decomposer: stack.labels.decomposer,
+          concurrency: stack.tier === "tier-d-full" ? stack.concurrency : 0,
+          degraded: [...stack.degraded],
+          mock,
+        },
+        suites: suiteResults.map((result) => result.score),
+        suiteDetail: suiteResults.map((result) => ({
+          suite: result.suite,
+          documents: result.documents,
+          queries: result.queries,
+          source: result.source,
+          splitHash: result.splitHash,
+          ingestMs: result.ingestMs,
+          autoGraphMs: result.autoGraphMs,
+          enrichMs: result.enrichMs,
+          graph: result.graph,
+          retractedEvidence: result.retractedEvidence,
+          forbiddenHits: result.forbiddenHits,
+          notes: result.notes,
+        })),
+        macroComposite: 0,
+        deltaVsTierA: 0,
+        ingestMs: Number(suiteResults.reduce((sum, result) => sum + result.ingestMs + result.autoGraphMs, 0).toFixed(3)),
+        enrichMs: Number(suiteResults.reduce((sum, result) => sum + result.enrichMs, 0).toFixed(3)),
+        queryLatency: { p50Ms: percentile(latencies, 50), p95Ms: percentile(latencies, 95), count: latencies.length },
+        graph,
+        usage: {
+          embedTexts: usage.embedTexts - before.embedTexts,
+          embedCacheHits: usage.embedCacheHits - before.embedCacheHits,
+          rerankCalls: usage.rerankCalls - before.rerankCalls,
+          llmCalls: usage.llmCalls - before.llmCalls,
+          llmInputTokens: usage.llmInputTokens - before.llmInputTokens,
+          llmOutputTokens: usage.llmOutputTokens - before.llmOutputTokens,
+          decomposerCalls: usage.decomposerCalls - before.decomposerCalls,
+        },
+        forbiddenHits: suiteResults.reduce((sum, result) => sum + result.forbiddenHits, 0),
+        documents: suiteResults.reduce((sum, result) => sum + result.documents, 0),
+        queries: suiteResults.reduce((sum, result) => sum + result.queries, 0),
+      });
     }
+
+    const report = buildComparisonReport({
+      scale,
+      mock,
+      generatedAt: new Date(now).toISOString(),
+      outDir: options.outDir ?? RESULTS_DIR,
+      tiers: tiersOut,
+      suites: slices.map((slice) => ({
+        id: slice.id,
+        label: slice.label,
+        primaryMetric: slice.primaryMetric,
+        documents: slice.docs.length,
+        queries: slice.queries.length,
+        source: slice.source,
+        splitHash: slice.splitHash,
+      })),
+      cache: {
+        vectors: cache.size(),
+        embedTexts: usage.embedTexts,
+        embedCacheHits: usage.embedCacheHits,
+      },
+      mockStats: mock ? { ...mockStats } : null,
+      notes: [
+        "Metrics are judge-free retrieval metrics: nDCG@10/5, Recall@k, MRR@10, All-Support@k, theme coverage, alias resolution and a governance gate.",
+        "Tier A/B/C community-summary quality is 0 because those tiers run no LLM enrichment; it is measured, not assumed.",
+        "Composite = 100 × mean(per-suite primary score); delta is percentage points versus Tier A.",
+        "Only model names are recorded — never a URL, host, IP or API key.",
+      ],
+    });
+
+    if (options.write !== false) {
+      const written = writeComparisonReport(report, options.outDir ?? RESULTS_DIR);
+      if (written.leaks.length > 0) {
+        throw new Error(
+          `tier-ladder: refusing a public artifact with leaked ${written.leaks.join(", ")} in ${written.outDir}`,
+        );
+      }
+    }
+
+    if (options.dumpQueriesPath) {
+      const path = resolve(options.dumpQueriesPath);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, `${JSON.stringify(queryRecords, null, 2)}\n`, "utf8");
+    }
+    return report;
+  } finally {
+    // Close the durable L2 even when a tier throws, so a failed run never
+    // leaves the cache handle (and its WAL) open for the next invocation.
+    cache.close();
   }
-  return report;
 }
 
 /* -------------------------------------------------------------------- CLI */
@@ -1390,6 +1684,13 @@ export interface CliOptions {
   outDir?: string;
   cacheDir?: string;
   help: boolean;
+  diskCache: boolean;
+  diskCacheDir?: string;
+  ablation?: RecallAblationFlags;
+  queryPrefixEnabled: boolean;
+  rerankPrefixEnabled: boolean;
+  dumpQueriesPath?: string;
+  snapshotDir?: string;
 }
 
 export function parseCliArgs(argv: readonly string[]): CliOptions {
@@ -1399,6 +1700,9 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     tiers: [...TIER_ORDER],
     suites: [...SUITE_ORDER],
     help: false,
+    diskCache: false,
+    queryPrefixEnabled: true,
+    rerankPrefixEnabled: false,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -1445,6 +1749,45 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
         options.cacheDir = argv[index + 1];
         index += 1;
         break;
+      case "--disk-cache":
+        options.diskCache = true;
+        break;
+      case "--disk-cache-dir":
+        options.diskCacheDir = argv[index + 1];
+        index += 1;
+        break;
+      case "--no-query-prefix":
+        options.queryPrefixEnabled = false;
+        break;
+      case "--rerank-prefix":
+        options.rerankPrefixEnabled = true;
+        break;
+      case "--ablation": {
+        const value = argv[index + 1];
+        if (!value) {
+          throw new Error(`--ablation requires a JSON object, e.g. '{"convexFusion":false}'`);
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(value);
+        } catch {
+          throw new Error("--ablation must be valid JSON");
+        }
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("--ablation must be a JSON object of recall levers");
+        }
+        options.ablation = parsed as RecallAblationFlags;
+        index += 1;
+        break;
+      }
+      case "--dump-queries":
+        options.dumpQueriesPath = argv[index + 1];
+        index += 1;
+        break;
+      case "--snapshot-dir":
+        options.snapshotDir = argv[index + 1];
+        index += 1;
+        break;
       case "--help":
       case "-h":
         options.help = true;
@@ -1472,6 +1815,12 @@ export function usageText(): string {
     "  --out <dir>                   report directory (default: evals/tier-ladder/results)",
     "  --cache-dir <dir>             dataset cache (default: $CORTEX_BENCH_CACHE_DIR or",
     "                                ~/.local/state/cortex-bench-cache)",
+    "  --disk-cache                  persist embedding vectors across runs (OFF by default)",
+    "  --disk-cache-dir <dir>        directory for vec-cache.sqlite (with --disk-cache)",
+    "  --no-query-prefix             disable asymmetric query prefixes in embedQuery()",
+    "  --rerank-prefix               enable the qwen3 rerank instruction prefix",
+    "  --ablation '<json>'           per-request recall levers, e.g. '{\"convexFusion\":false}'",
+    "  --dump-queries <path>         write per-query scores (tier/suite) for diffQueryOutcomes",
     "  --help                        this text",
     "",
     `  suites: ${SUITE_ORDER.join(", ")}`,
@@ -1500,6 +1849,13 @@ async function main(): Promise<void> {
     suites: cli.suites,
     ...(cli.outDir ? { outDir: cli.outDir } : {}),
     ...(cli.cacheDir ? { cacheDir: cli.cacheDir } : {}),
+    ...(cli.diskCache ? { diskCache: true } : {}),
+    ...(cli.diskCacheDir ? { diskCacheDir: cli.diskCacheDir } : {}),
+    ...(cli.ablation ? { ablation: cli.ablation } : {}),
+    ...(cli.queryPrefixEnabled === false ? { queryPrefixEnabled: false } : {}),
+    ...(cli.rerankPrefixEnabled ? { rerankPrefixEnabled: true } : {}),
+    ...(cli.dumpQueriesPath ? { dumpQueriesPath: cli.dumpQueriesPath } : {}),
+    ...(cli.snapshotDir ? { snapshotDir: cli.snapshotDir } : {}),
   });
   console.log(renderComparisonMarkdown(report));
   console.log(`\nreports written to ${cli.outDir ?? DEFAULT_RESULTS_DIR}/tier-comparison.{json,md}`);
