@@ -35,3 +35,4 @@ Thumbs.db
 
 # Rust build artifacts
 target/
+deploy/coolify/.build

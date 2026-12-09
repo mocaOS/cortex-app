@@ -1,0 +1,16 @@
+# Cortex v2 CLI daemon — full institutional knowledge graph + /ui Inspector + /mcp
+# Build:  docker build -f deploy/coolify/Dockerfile.cortex .
+# Run:    docker run -p 8787:8787 -v cortex-data:/data cortex-v2
+FROM docker.io/oven/bun:1.2.22-slim AS build
+WORKDIR /app
+COPY . .
+RUN bun install
+RUN bun build packages/cli/src/bin.ts --target bun --outfile /out/cortex.js --external "@huggingface/transformers" --external "onnxruntime-node"
+
+FROM docker.io/oven/bun:1.2.22-slim
+WORKDIR /app
+COPY --from=build /out/cortex.js /app/cortex.js
+RUN mkdir -p /data
+EXPOSE 8787
+ENV CORTEX_HOST=0.0.0.0 CORTEX_PORT=8787
+ENTRYPOINT ["bun", "run", "/app/cortex.js", "serve", "--dir", "/data", "--host", "0.0.0.0", "--port", "8787"]
