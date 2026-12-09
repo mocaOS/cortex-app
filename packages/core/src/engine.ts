@@ -6273,6 +6273,23 @@ export class CortexEngine {
         });
       }
       this.writeGateway.db.exec("DELETE FROM __cortex_promote_links; DELETE FROM __cortex_promote_top");
+      // A per-build LIMIT bounds inserts, not the table: pairs inserted by an
+      // earlier, differently-thresholded build can leave the total above the
+      // requested cap. Without `preserveHead`, trim the co-occurrence set to the
+      // strongest `relationCap` edges so the head is exact.
+      if (!options.preserveHead) {
+        this.writeGateway.run(
+          `DELETE FROM relations
+           WHERE scope_id = ? AND predicate = 'co_occurs'
+             AND id NOT IN (
+               SELECT id FROM relations
+               WHERE scope_id = ? AND predicate = 'co_occurs'
+               ORDER BY weight DESC, id ASC
+               LIMIT ?
+             )`,
+          [scope.id, scope.id, relationCap],
+        );
+      }
       // Enforce the promoted head exactly: auto entities that fell outside the
       // cap (or failed the lexical quality gate) leave the visible graph with
       // their edges, while the derived PPR rows stay untouched.

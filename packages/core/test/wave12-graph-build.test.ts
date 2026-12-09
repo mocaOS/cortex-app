@@ -168,6 +168,11 @@ describe("promoteAutoGraph", () => {
       const after = engine.graphInspect(scopeId).stats;
       expect(after.entities).toBe(2);
       expect(after.relations).toBeLessThanOrEqual(1);
+
+      // The relation cap is a total, not a per-build insert budget.
+      engine.promoteAutoGraph(scopeId, { maxEntities: 10, maxRelations: 2, minCooccurrence: 1 });
+      const capped = engine.graphInspect(scopeId).stats;
+      expect(capped.relations).toBe(2);
     } finally {
       engine.close();
     }
