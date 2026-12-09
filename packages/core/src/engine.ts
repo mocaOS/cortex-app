@@ -27,6 +27,18 @@ import {
   type CommunityGraphNode,
   type GraphCommunity,
 } from "./communities.ts";
+import {
+  listScopeDocuments,
+  promoteAutoGraphUncapped,
+  queryGraphCore,
+  queryGraphNeighborhood,
+  type GraphCoreOptions,
+  type GraphCoreResult,
+  type GraphNeighborhoodOptions,
+  type GraphNeighborhoodResult,
+  type ScopeDocumentsOptions,
+  type ScopeDocumentsResult,
+} from "./graph-queries.ts";
 import { parseTemporalIntent, type TemporalIntent } from "./temporal.ts";
 import {
   bytesToFloat32,
@@ -77,11 +89,17 @@ import {
   type CreateIntentInput,
   type CreateWatchInput,
   type CreateWorkOrderInput,
+  type CommunitySearchHit,
+  type CommunitySearchResult,
   type CommunityStatsResult,
   type CortexEngineOptions,
   type DerivationEdge,
   type EntityInput,
   type EntityLink,
+  type EntityLookupEvidence,
+  type EntityLookupMatch,
+  type EntityLookupNeighbor,
+  type EntityLookupResult,
   type EntityNode,
   type EvidenceBatchResult,
   type EvidenceInput,
@@ -223,7 +241,14 @@ const AUTO_TITLE_EDGE_BOOST = 2.4;
 const AUTO_HOP1_SEED_WEIGHT = 0.1;
 /** Prefix that keeps auto-entity nodes disjoint from curated entity ids. */
 const AUTO_NODE_PREFIX = "autoent:";
-const RERANK_MAX_CANDIDATES = 30;
+const RERANK_MAX_CANDIDATES = 40;
+/**
+ * Large-corpus source diversity threshold: once a scope carries hundreds of
+ * chunks across many files, cap repeated chunks from one source in recall and
+ * in the rerank window so a 100-chunk transcript never crowds out other docs.
+ */
+const LARGE_SCOPE_DIVERSITY_THRESHOLD = 500;
+const LARGE_SCOPE_MAX_PER_SOURCE = 2;
 /**
  * Post-rerank fusion: a single-passage cross-encoder only ever sees
  * `(query, one passage)`, so it is structurally blind to the 2-hop graph path
@@ -484,6 +509,38 @@ function isPromotableAutoName(name: string): boolean {
   if (alnum / name.length < 0.5) return false;
   if (letters < 3 && /[^\p{L}\p{N}\s]/u.test(name)) return false;
   return true;
+}
+
+/**
+ * Prose-quality multiplier for recall fusion.
+ *
+ * 1. Garbled symbol soup (e.g. CID-encoded PDF text without a ToUnicode map)
+ *    is demoted in every scope so it never crowds out readable evidence.
+ * 2. In large multi-document corpora (`largeScope`), tiny stubs (horizontal
+ *    rules, metadata-only headers, bare image captions) get demoted because
+ *    BM25 length normalization otherwise rewards 12-word captions over full
+ *    articles. Small scopes and unit/benchmark fixtures stay untouched.
+ */
+function contentQualityMultiplier(content: string | null | undefined, largeScope: boolean): number {
+  if (!content) return 1;
+  const trimmed = content.trim();
+  if (trimmed.length === 0) return 0.1;
+  const letters = (trimmed.match(/\p{L}/gu) ?? []).length;
+  if (trimmed.length >= 40 && letters / trimmed.length < 0.3) return 0.15;
+  if (!largeScope) return 1;
+  const sep = trimmed.indexOf("\n\n");
+  const body = sep >= 0 ? trimmed.slice(sep + 2).trim() : trimmed;
+  if (
+    /^[-*_]{3,}$/u.test(body) ||
+    /^!\[[^\]]*\]\([^)]+\)\s*$/u.test(body) ||
+    (/^>\s*Source:/iu.test(body) && body.length < 220) ||
+    (/^\*[^*\n]{10,140}\*$/u.test(body) && body.length < 150) ||
+    body.length < 100
+  ) {
+    return 0.45;
+  }
+  if (body.length >= 300) return 1.12;
+  return 1;
 }
 
 export interface CreateScopeInput {
@@ -5346,9 +5403,16 @@ export class CortexEngine {
           }
         }
         const titleAnchorBonus = titleAnchorBoosts.get(candidate.id) ?? 0;
+        const quality =
+          candidate.type === "evidence"
+            ? contentQualityMultiplier(
+                evidenceVisible.get(candidate.id)?.content,
+                evidenceVisible.size >= LARGE_SCOPE_DIVERSITY_THRESHOLD,
+              )
+            : 1;
         return {
           ...candidate,
-          score: (candidate.score + titleAnchorBonus) * Math.max(0.5, factor),
+          score: (candidate.score + titleAnchorBonus) * Math.max(0.5, factor) * quality,
         };
       });
     // Knowledge-update intent: a smooth monotonic recency boost scaled by the
@@ -5415,11 +5479,49 @@ export class CortexEngine {
     let reranked = false;
     let rerankMs = 0;
     let orderedCandidates = candidates;
+    const candidateSourceKey = (candidate: FusedCandidate): string =>
+      candidate.type === "evidence"
+        ? (evidenceVisible.get(candidate.id)?.source_uri ??
+          evidenceVisible.get(candidate.id)?.source_class ??
+          candidate.id)
+        : `belief:${beliefsVisible.get(candidate.id)?.claim_key ?? candidate.id}`;
     if (request.rerank === true && this.reranker && candidates.length > 0) {
       const rerankStart = performance.now();
       try {
         const windowSize = Math.min(RERANK_MAX_CANDIDATES, candidates.length);
-        const window = candidates.slice(0, windowSize);
+        let window: FusedCandidate[];
+        let tail: FusedCandidate[];
+        if (evidenceVisible.size >= LARGE_SCOPE_DIVERSITY_THRESHOLD && candidates.length > windowSize) {
+          // Ensure the cross-encoder sees a source-diverse pool instead of 20
+          // chunks from a single long transcript.
+          const perSource = new Map<string, number>();
+          const picked: FusedCandidate[] = [];
+          const pickedSet = new Set<string>();
+          const overflow: FusedCandidate[] = [];
+          for (const candidate of candidates) {
+            const key = candidateSourceKey(candidate);
+            const count = perSource.get(key) ?? 0;
+            if (picked.length < windowSize && count < LARGE_SCOPE_MAX_PER_SOURCE) {
+              picked.push(candidate);
+              pickedSet.add(candidate.id);
+              perSource.set(key, count + 1);
+            } else {
+              overflow.push(candidate);
+            }
+          }
+          for (const candidate of overflow) {
+            if (picked.length >= windowSize) break;
+            if (!pickedSet.has(candidate.id)) {
+              picked.push(candidate);
+              pickedSet.add(candidate.id);
+            }
+          }
+          window = picked;
+          tail = candidates.filter((candidate) => !pickedSet.has(candidate.id));
+        } else {
+          window = candidates.slice(0, windowSize);
+          tail = candidates.slice(windowSize);
+        }
         const documents = window.map(
           (candidate) => this.candidateContent(candidate, evidenceVisible, beliefsVisible) ?? "",
         );
@@ -5457,7 +5559,7 @@ export class CortexEngine {
             })
             .sort((a, b) => b.blended - a.blended || a.preRank - b.preRank)
             .map((entry) => entry.candidate);
-          orderedCandidates = [...reordered, ...candidates.slice(windowSize)];
+          orderedCandidates = [...reordered, ...tail];
           // Hard protection: a single-passage cross-encoder is structurally
           // blind to the 2nd/3rd-hop path, so the hop discoveries are pinned
           // inside the head (rank 0, the direct answer, is never displaced).
@@ -5493,22 +5595,23 @@ export class CortexEngine {
       orderedCandidates = this.communityRoundRobin(orderedCandidates, scope.id, k);
     }
 
-    // Post-rerank global diversity (see comment above): soft-penalise and then
-    // stable-partition over-quota sources to the tail of the final order.
-    if (k >= GLOBAL_DIVERSITY_MIN_K && this.isGlobalQuery(query)) {
+    // Post-rerank source diversity: soft-penalise and stable-partition
+    // over-quota chunks from one document to the tail so neither broad queries
+    // nor large multi-document corpora return 8 chunks from a single file.
+    const applySourceDiversity =
+      (k >= GLOBAL_DIVERSITY_MIN_K && this.isGlobalQuery(query)) ||
+      (k >= 4 && evidenceVisible.size >= LARGE_SCOPE_DIVERSITY_THRESHOLD);
+    if (applySourceDiversity) {
       const perSource = new Map<string, number>();
       const kept: FusedCandidate[] = [];
       const overflow: FusedCandidate[] = [];
+      const maxPerSource =
+        this.isGlobalQuery(query) ? GLOBAL_MAX_PER_SOURCE : LARGE_SCOPE_MAX_PER_SOURCE;
       for (const candidate of orderedCandidates) {
-        const sourceKey =
-          candidate.type === "evidence"
-            ? (evidenceVisible.get(candidate.id)?.source_uri ??
-              evidenceVisible.get(candidate.id)?.source_class ??
-              candidate.id)
-            : `belief:${beliefsVisible.get(candidate.id)?.claim_key ?? candidate.id}`;
+        const sourceKey = candidateSourceKey(candidate);
         const count = perSource.get(sourceKey) ?? 0;
         perSource.set(sourceKey, count + 1);
-        if (count >= GLOBAL_MAX_PER_SOURCE) {
+        if (count >= maxPerSource) {
           candidate.score *= GLOBAL_DUPLICATE_SOURCE_PENALTY;
           overflow.push(candidate);
         } else {
@@ -5896,6 +5999,224 @@ export class CortexEngine {
   }
 
   /**
+   * Fast, indexed entity lookup for research agents and MCP callers.
+   *
+   * Unlike `graphInspect()`, which serializes the full scope graph, this runs
+   * indexed lookups for one entity query and returns its top connected
+   * neighbors (by relation weight) plus diverse, substantive active evidence
+   * passages mentioning it.
+   */
+  lookupEntity(
+    scopeId: string,
+    query: string,
+    options: { limit?: number; neighborLimit?: number; evidenceLimit?: number } = {},
+  ): EntityLookupResult {
+    const scope = this.requireScope(scopeId);
+    const cleaned = query.trim();
+    const normalized = normalizeValueText(cleaned);
+    if (normalized.length === 0) {
+      return { scopeId: scope.id, query: cleaned, matches: [] };
+    }
+    const limit = Math.max(1, Math.min(options.limit ?? 5, 20));
+    const neighborLimit = Math.max(0, Math.min(options.neighborLimit ?? 25, 100));
+    const evidenceLimit = Math.max(0, Math.min(options.evidenceLimit ?? 8, 25));
+
+    const likePattern = `%${normalized.replace(/[%_\\]/gu, "\\$&")}%`;
+    const rows = this.writeGateway.all<{
+      id: string;
+      name: string;
+      normalized_name: string;
+      kind: string | null;
+      doc_freq: number;
+    }>(
+      `SELECT e.id, e.name, e.normalized_name, e.kind,
+              COALESCE(s.doc_freq, 0) AS doc_freq
+       FROM entities e
+       LEFT JOIN auto_entity_stats s
+         ON s.scope_id = e.scope_id AND s.normalized_name = e.normalized_name
+       WHERE e.scope_id = ?
+         AND (e.normalized_name = ? OR e.normalized_name LIKE ? ESCAPE '\\')
+       ORDER BY CASE WHEN e.normalized_name = ? THEN 0 ELSE 1 END ASC,
+                COALESCE(s.doc_freq, 0) DESC,
+                LENGTH(e.normalized_name) ASC
+       LIMIT ?`,
+      [scope.id, normalized, likePattern, normalized, limit],
+    );
+
+    const matches: EntityLookupMatch[] = [];
+    for (const row of rows) {
+      const relationCount =
+        this.writeGateway.get<{ n: number }>(
+          `SELECT COUNT(*) AS n FROM relations
+           WHERE scope_id = ? AND (from_entity_id = ? OR to_entity_id = ?)`,
+          [scope.id, row.id, row.id],
+        )?.n ?? 0;
+
+      const neighbors: EntityLookupNeighbor[] =
+        neighborLimit > 0
+          ? this.writeGateway
+              .all<{
+                id: string;
+                name: string;
+                normalized_name: string;
+                kind: string | null;
+                predicate: string;
+                weight: number | null;
+              }>(
+                `SELECT other.id, other.name, other.normalized_name, other.kind,
+                        r.predicate, r.weight
+                 FROM relations r
+                 JOIN entities other
+                   ON other.id = CASE
+                     WHEN r.from_entity_id = ? THEN r.to_entity_id
+                     ELSE r.from_entity_id
+                   END
+                 WHERE r.scope_id = ?
+                   AND (r.from_entity_id = ? OR r.to_entity_id = ?)
+                 ORDER BY CASE WHEN r.predicate <> 'co_occurs' THEN 0 ELSE 1 END ASC,
+                          COALESCE(r.weight, 1) DESC,
+                          other.normalized_name ASC
+                 LIMIT ?`,
+                [row.id, scope.id, row.id, row.id, neighborLimit],
+              )
+              .map((neighbor) => ({
+                id: neighbor.id,
+                name: neighbor.name,
+                normalizedName: neighbor.normalized_name,
+                ...(neighbor.kind ? { kind: neighbor.kind } : {}),
+                predicate: neighbor.predicate,
+                weight: neighbor.weight ?? 1,
+              }))
+          : [];
+
+      const evidence: EntityLookupEvidence[] = [];
+      if (evidenceLimit > 0) {
+        const candidateRows = this.writeGateway.all<EvidenceRow>(
+          `SELECT DISTINCT e.*
+           FROM evidence e
+           WHERE e.scope_id = ? AND e.status = 'active' AND e.expired_at IS NULL
+             AND e.id IN (
+               SELECT owner_id FROM auto_entity_links
+               WHERE scope_id = ? AND normalized_name = ?
+               UNION
+               SELECT subject_id FROM entity_links
+               WHERE scope_id = ? AND entity_id = ? AND subject_type = 'evidence'
+             )
+           ORDER BY LENGTH(COALESCE(e.content, '')) DESC
+           LIMIT ?`,
+          [scope.id, scope.id, row.normalized_name, scope.id, row.id, evidenceLimit * 8],
+        );
+        const seenSources = new Set<string>();
+        const overflow: EvidenceRecord[] = [];
+        for (const evRow of candidateRows) {
+          const rec = this.evidenceFromRow(evRow);
+          const content = rec.content ?? "";
+          if (contentQualityMultiplier(content, true) < 0.4) continue;
+          const sourceKey = rec.sourceUri ?? rec.id;
+          if (!seenSources.has(sourceKey)) {
+            seenSources.add(sourceKey);
+            evidence.push({
+              id: rec.id,
+              ...(rec.sourceUri ? { sourceUri: rec.sourceUri } : {}),
+              content,
+              contentHash: rec.contentHash,
+              integrity: rec.integrity,
+              recordedAt: rec.recordedAt,
+            });
+            if (evidence.length >= evidenceLimit) break;
+          } else {
+            overflow.push(rec);
+          }
+        }
+        if (evidence.length < evidenceLimit) {
+          for (const rec of overflow) {
+            evidence.push({
+              id: rec.id,
+              ...(rec.sourceUri ? { sourceUri: rec.sourceUri } : {}),
+              content: rec.content ?? "",
+              contentHash: rec.contentHash,
+              integrity: rec.integrity,
+              recordedAt: rec.recordedAt,
+            });
+            if (evidence.length >= evidenceLimit) break;
+          }
+        }
+      }
+
+      matches.push({
+        id: row.id,
+        name: row.name,
+        normalizedName: row.normalized_name,
+        ...(row.kind ? { kind: row.kind } : {}),
+        docFreq: row.doc_freq,
+        relationCount,
+        neighbors,
+        evidence,
+      });
+    }
+
+    return { scopeId: scope.id, query: cleaned, matches };
+  }
+
+  /**
+   * Searches detected thematic communities for clusters matching a query.
+   * Reuses the memoized community partition so repeated calls cost <5 ms.
+   */
+  searchCommunities(scopeId: string, query: string, limit = 8): CommunitySearchResult {
+    const scope = this.requireScope(scopeId);
+    const signature = this.communitySignature(scope.id);
+    let view = this.communityViewCache.get(scope.id);
+    if (!view || view.signature !== signature) {
+      const detected = detectCommunities(this.buildCommunityGraph(scope.id), {
+        maxIterations: COMMUNITY_MAX_LABEL_PROPAGATION,
+        maxCommunities: COMMUNITY_DETECT_LIMIT,
+      });
+      view = {
+        signature,
+        total: detected.length,
+        summaries: summarizeCommunities(detected, 16, 8),
+      };
+      this.communityViewCache.set(scope.id, view);
+    }
+    const tokens = [
+      ...new Set(
+        query
+          .toLowerCase()
+          .split(/[^a-z0-9äöüß]+/u)
+          .filter((token) => token.length >= 2),
+      ),
+    ];
+    const capped = Math.max(1, Math.min(Math.trunc(limit), 50));
+    const scored: CommunitySearchHit[] = [];
+    for (const summary of view.summaries) {
+      if (tokens.length === 0) {
+        scored.push({ ...summary, score: summary.size });
+        continue;
+      }
+      const labelLower = summary.label.toLowerCase();
+      const entitiesLower = summary.entityNames.join(" ").toLowerCase();
+      let score = 0;
+      for (const token of tokens) {
+        if (labelLower.includes(token)) score += 3;
+        if (entitiesLower.includes(token)) score += 1;
+      }
+      if (score > 0) {
+        scored.push({
+          ...summary,
+          score: score + Math.log10(summary.size + 1) * 0.25,
+        });
+      }
+    }
+    scored.sort((a, b) => b.score - a.score || b.size - a.size);
+    return {
+      scopeId: scope.id,
+      query: query.trim(),
+      totalCommunities: view.total,
+      matches: scored.slice(0, capped),
+    };
+  }
+
+  /**
    * Compiles one governed `kind: "community"` belief per detected thematic
    * cluster.
    *
@@ -6171,238 +6492,29 @@ export class CortexEngine {
    * source of truth remains the per-owner `auto_entity_links` rows.
    */
   promoteAutoGraph(scopeId: string, options: PromoteAutoGraphOptions = {}): PromoteAutoGraphResult {
-    const startedAt = Date.now();
     const scope = this.requireScope(scopeId);
-    const clamp = (value: number | undefined, fallback: number, min: number, max: number): number => {
-      const numeric =
-        typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : fallback;
-      return Math.min(max, Math.max(min, numeric));
-    };
-    const maxEntities = clamp(options.maxEntities, PROMOTE_MAX_ENTITIES, 1, 50_000);
-    const maxRelations = clamp(options.maxRelations, PROMOTE_MAX_RELATIONS, 0, 500_000);
-    const minCooccurrence = clamp(options.minCooccurrence, PROMOTE_MIN_COOCCURRENCE, 1, 1_000);
-    // Ingest jobs run with defaults after every batch. Without this guard a
-    // graph an operator grew to 50k/500k would collapse to 2k/20k on the next
-    // upload.
-    const preserveEntities = options.preserveHead
-      ? (this.writeGateway.get<{ n: number }>(
-          "SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND created_by = ?",
-          [scope.id, PROMOTE_CREATED_BY],
-        )?.n ?? 0)
-      : 0;
-    const preserveRelations = options.preserveHead
-      ? (this.writeGateway.get<{ n: number }>(
-          "SELECT COUNT(*) AS n FROM relations WHERE scope_id = ? AND predicate = 'co_occurs'",
-          [scope.id],
-        )?.n ?? 0)
-      : 0;
-    const entityCap = Math.max(maxEntities, preserveEntities);
-    const relationCap = Math.max(maxRelations, preserveRelations);
-    const now = this.nowFn();
-
-    const counts = this.writeGateway.transaction(() => {
-      const candidates = this.writeGateway
-        .all<{
-          normalized_name: string;
-          doc_freq: number;
-          display_name: string | null;
-          is_title: number | null;
-          title_name: string | null;
-        }>(
-          `SELECT s.normalized_name AS normalized_name,
-                  s.doc_freq AS doc_freq,
-                  MAX(l.display_name) AS display_name,
-                  MAX(l.is_title) AS is_title,
-                  MAX(CASE WHEN l.is_title = 1 THEN l.display_name END) AS title_name
-           FROM auto_entity_stats s
-           JOIN auto_entity_links l
-             ON l.scope_id = s.scope_id AND l.normalized_name = s.normalized_name
-           WHERE s.scope_id = ? AND s.doc_freq > 0
-           GROUP BY s.normalized_name, s.doc_freq
-           ORDER BY s.doc_freq DESC, s.normalized_name ASC
-           LIMIT ?`,
-          [scope.id, Math.min(entityCap * PROMOTE_CANDIDATE_OVERFETCH, PROMOTE_CANDIDATE_MAX)],
-        )
-        .filter((row) => isPromotableAutoName(row.normalized_name))
-        .slice(0, entityCap);
-
-      const autoEntityCount = (): number =>
-        this.writeGateway.get<{ n: number }>(
-          "SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND created_by = ?",
-          [scope.id, PROMOTE_CREATED_BY],
-        )?.n ?? 0;
-      const cooccursCount = (): number =>
-        this.writeGateway.get<{ n: number }>(
-          "SELECT COUNT(*) AS n FROM relations WHERE scope_id = ? AND predicate = 'co_occurs'",
-          [scope.id],
-        )?.n ?? 0;
-
-      const entitiesBefore = autoEntityCount();
-      this.writeGateway.db.exec(
-        `CREATE TEMP TABLE IF NOT EXISTS __cortex_promote_kept (id TEXT PRIMARY KEY);
-         DELETE FROM __cortex_promote_kept;`,
-      );
-      const entityIds = new Map<string, string>();
-      for (const row of candidates) {
-        const normalizedName = row.normalized_name;
-        if (normalizedName.length < 2) continue;
-        // The normalized name alone is not unique across scopes, and `entities.id`
-        // is a global primary key, so the deterministic hash is scope-qualified.
-        const id = `ent_auto_${sha256Hex(`${scope.id}\u0000${normalizedName}`).slice(0, 16)}`;
-        entityIds.set(normalizedName, id);
-        this.writeGateway.run("INSERT OR IGNORE INTO __cortex_promote_kept (id) VALUES (?)", [id]);
-        const displayName = row.title_name ?? row.display_name ?? normalizedName;
-        this.writeGateway.upsertEntity({
-          id,
-          scopeId: scope.id,
-          name: displayName,
-          normalizedName,
-          kind: "auto",
-          createdAt: now,
-          createdBy: PROMOTE_CREATED_BY,
-        });
-      }
-
-      const relationsBefore = cooccursCount();
-      // Co-occurrence self-join. A plain `auto_entity_links a JOIN
-      // auto_entity_links b` on the live table makes SQLite pick a covering
-      // full-scan plan (~3.6B comparisons, ~50 s at 60k links), so the promoted
-      // name set and its filtered link rows are materialized into connection-
-      // scoped temp tables: the join is then an indexed per-owner lookup and a
-      // 200k-link scope finishes in <1 s.
-      this.writeGateway.db.exec(
-        `CREATE TEMP TABLE IF NOT EXISTS __cortex_promote_top (normalized_name TEXT PRIMARY KEY);
-         CREATE TEMP TABLE IF NOT EXISTS __cortex_promote_links (owner_id TEXT NOT NULL, normalized_name TEXT NOT NULL);
-         CREATE INDEX IF NOT EXISTS __cortex_promote_links_owner
-           ON __cortex_promote_links(owner_id, normalized_name);
-         DELETE FROM __cortex_promote_links;
-         DELETE FROM __cortex_promote_top;`,
-      );
-      for (const row of candidates) {
-        if (row.normalized_name.length < 2) continue;
-        this.writeGateway.run(
-          "INSERT OR IGNORE INTO __cortex_promote_top (normalized_name) VALUES (?)",
-          [row.normalized_name],
-        );
-      }
-      this.writeGateway.run(
-        `INSERT INTO __cortex_promote_links (owner_id, normalized_name)
-         SELECT l.owner_id, l.normalized_name
-         FROM auto_entity_links l
-         JOIN __cortex_promote_top t ON t.normalized_name = l.normalized_name
-         WHERE l.scope_id = ?`,
-        [scope.id],
-      );
-      const pairs = this.writeGateway.all<{ from_name: string; to_name: string; co: number }>(
-        `SELECT a.normalized_name AS from_name, b.normalized_name AS to_name, COUNT(*) AS co
-         FROM __cortex_promote_links a
-         CROSS JOIN __cortex_promote_links b
-         WHERE b.owner_id = a.owner_id
-           AND b.normalized_name > a.normalized_name
-         GROUP BY a.normalized_name, b.normalized_name
-         HAVING COUNT(*) >= ?
-         ORDER BY co DESC, a.normalized_name ASC, b.normalized_name ASC
-         LIMIT ?`,
-        [minCooccurrence, relationCap],
-      );
-      for (const pair of pairs) {
-        const fromEntityId =
-          entityIds.get(pair.from_name) ??
-          `ent_auto_${sha256Hex(`${scope.id}\u0000${pair.from_name}`).slice(0, 16)}`;
-        const toEntityId =
-          entityIds.get(pair.to_name) ??
-          `ent_auto_${sha256Hex(`${scope.id}\u0000${pair.to_name}`).slice(0, 16)}`;
-        this.writeGateway.insertRelation({
-          id: `rel_auto_${sha256Hex(`${scope.id}\u0000${pair.from_name}\u0000${pair.to_name}`).slice(0, 16)}`,
-          scopeId: scope.id,
-          fromEntityId,
-          toEntityId,
-          predicate: "co_occurs",
-          weight: pair.co,
-          createdAt: now,
-        });
-      }
-      this.writeGateway.db.exec("DELETE FROM __cortex_promote_links; DELETE FROM __cortex_promote_top");
-      // A per-build LIMIT bounds inserts, not the table: pairs inserted by an
-      // earlier, differently-thresholded build can leave the total above the
-      // requested cap. Without `preserveHead`, trim the co-occurrence set to the
-      // strongest `relationCap` edges so the head is exact.
-      if (!options.preserveHead) {
-        this.writeGateway.run(
-          `DELETE FROM relations
-           WHERE scope_id = ? AND predicate = 'co_occurs'
-             AND id NOT IN (
-               SELECT id FROM relations
-               WHERE scope_id = ? AND predicate = 'co_occurs'
-               ORDER BY weight DESC, id ASC
-               LIMIT ?
-             )`,
-          [scope.id, scope.id, relationCap],
-        );
-      }
-      // Enforce the promoted head exactly: auto entities that fell outside the
-      // cap (or failed the lexical quality gate) leave the visible graph with
-      // their edges, while the derived PPR rows stay untouched.
-      this.writeGateway.run(
-        `DELETE FROM relations
-         WHERE scope_id = ? AND predicate = 'co_occurs'
-           AND (from_entity_id NOT IN (SELECT id FROM __cortex_promote_kept)
-                OR to_entity_id NOT IN (SELECT id FROM __cortex_promote_kept))`,
-        [scope.id],
-      );
-      this.writeGateway.run(
-        `DELETE FROM entity_links
-         WHERE scope_id = ? AND entity_id IN (
-           SELECT id FROM entities
-           WHERE scope_id = ? AND created_by = ?
-             AND id NOT IN (SELECT id FROM __cortex_promote_kept)
-         )`,
-        [scope.id, scope.id, PROMOTE_CREATED_BY],
-      );
-      this.writeGateway.run(
-        `DELETE FROM entities
-         WHERE scope_id = ? AND created_by = ?
-           AND id NOT IN (SELECT id FROM __cortex_promote_kept)`,
-        [scope.id, PROMOTE_CREATED_BY],
-      );
-      this.writeGateway.db.exec("DELETE FROM __cortex_promote_kept;");
-
-      let evidenceLinks = 0;
-      for (const row of candidates) {
-        if (evidenceLinks >= PROMOTE_MAX_EVIDENCE_LINKS) break;
-        const entityId =
-          entityIds.get(row.normalized_name) ??
-          `ent_auto_${sha256Hex(`${scope.id}\u0000${row.normalized_name}`).slice(0, 16)}`;
-        const owners = this.writeGateway.all<{ owner_id: string }>(
-          `SELECT owner_id FROM auto_entity_links
-           WHERE scope_id = ? AND normalized_name = ?
-           ORDER BY is_title DESC, weight DESC, owner_id ASC
-           LIMIT ?`,
-          [scope.id, row.normalized_name, PROMOTE_EVIDENCE_LINKS_PER_ENTITY],
-        );
-        for (const owner of owners) {
-          if (evidenceLinks >= PROMOTE_MAX_EVIDENCE_LINKS) break;
-          this.writeGateway.insertEntityLink({
-            id: `el_auto_${sha256Hex(`${entityId}:${owner.owner_id}:mentions`).slice(0, 16)}`,
-            scopeId: scope.id,
-            subjectType: "evidence",
-            subjectId: owner.owner_id,
-            entityId,
-            relation: "mentions",
-            createdAt: now,
-          });
-          evidenceLinks += 1;
-        }
-      }
-
-      return {
-        entities: autoEntityCount() - entitiesBefore,
-        relations: cooccursCount() - relationsBefore,
-        entitiesScanned: candidates.length,
-      };
+    return promoteAutoGraphUncapped(this.writeGateway, scope.id, {
+      ...options,
+      now: this.nowFn(),
     });
+  }
 
-    return { ...counts, elapsedMs: Math.max(0, Date.now() - startedAt) };
+  /** Fast SQL-driven core subgraph (highest-degree entities + real edges between them). */
+  graphCore(scopeId: string, options: GraphCoreOptions = {}): GraphCoreResult {
+    const scope = this.requireScope(scopeId);
+    return queryGraphCore(this.db, scope.id, options);
+  }
+
+  /** Lazy 1-hop neighborhood expansion for click-to-traverse graph navigation. */
+  graphNeighborhood(scopeId: string, options: GraphNeighborhoodOptions = {}): GraphNeighborhoodResult {
+    const scope = this.requireScope(scopeId);
+    return queryGraphNeighborhood(this.db, scope.id, options);
+  }
+
+  /** Paginated, searchable list of distinct active source documents in a scope. */
+  listDocuments(scopeId: string, options: ScopeDocumentsOptions = {}): ScopeDocumentsResult {
+    const scope = this.requireScope(scopeId);
+    return listScopeDocuments(this.db, scope.id, options);
   }
 
   graphInspect(scopeId: string, query?: string | GraphInspectQuery): GraphInspectResult {

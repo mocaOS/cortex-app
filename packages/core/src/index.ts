@@ -20,5 +20,24 @@ export * from "./decompose.ts";
 export * from "./communities.ts";
 export * from "./temporal.ts";
 export * from "./engine.ts";
+export {
+  queryGraphCore,
+  queryGraphNeighborhood,
+  listScopeDocuments,
+  promoteAutoGraphUncapped,
+  type GraphCoreNode,
+  type GraphCoreEdge,
+  type GraphCoreStats,
+  type GraphCoreResult,
+  type GraphCoreOptions,
+  type GraphNeighborhoodDoc,
+  type GraphNeighborhoodResult,
+  type GraphNeighborhoodOptions,
+  type ScopeDocumentSourceType,
+  type ScopeDocumentSummary,
+  type ScopeDocumentsResult,
+  type ScopeDocumentsOptions,
+} from "./graph-queries.ts";
+export * from "./api-keys.ts";
 export * from "./okf.ts";
 export * from "./v1.ts";

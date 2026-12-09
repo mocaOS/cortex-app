@@ -16,6 +16,13 @@ export const DEFAULT_MAX_CHARS = 1800;
 export interface ChunkOptions {
   /** Upper bound for a prose chunk. Fenced code blocks may exceed it. */
   maxChars?: number;
+  /**
+   * Optional lower bound for coalescing consecutive prose blocks inside the
+   * same heading section. Default 0 preserves one-chunk-per-paragraph diffing;
+   * bulk document ingest sets a floor (~450 chars) so tiny metadata lines,
+   * horizontal rules and image captions stay attached to real prose.
+   */
+  minChars?: number;
 }
 
 export interface Chunk {
@@ -195,13 +202,33 @@ export function chunkMarkdown(
   if (!Number.isFinite(maxChars) || maxChars <= 0) {
     throw new RangeError("maxChars must be a positive finite number");
   }
+  const minChars = Math.max(0, Math.min(options.minChars ?? 0, maxChars));
   const normalized = text.replace(/\r\n?/g, "\n");
   const lines = normalized.split("\n");
   const chunks: Chunk[] = [];
 
   for (const section of splitSections(lines)) {
     const breadcrumb = section.headingPath.join(" > ");
-    for (const block of section.blocks) {
+    const blocks: Block[] = [];
+    if (minChars > 0) {
+      for (const block of section.blocks) {
+        const body = block.lines.join("\n").replace(/^\n+|\n+$/g, "");
+        if (body.trim().length === 0) continue;
+        const prev = blocks[blocks.length - 1];
+        if (prev && !prev.atomic && !block.atomic) {
+          const prevBody = prev.lines.join("\n").replace(/^\n+|\n+$/g, "");
+          const combinedLen = prevBody.length + 2 + body.length;
+          if (combinedLen <= maxChars && (prevBody.length < minChars || body.length < minChars)) {
+            prev.lines = [...prev.lines, "", ...block.lines];
+            continue;
+          }
+        }
+        blocks.push({ lines: block.lines.slice(), startLine: block.startLine, atomic: block.atomic });
+      }
+    } else {
+      blocks.push(...section.blocks);
+    }
+    for (const block of blocks) {
       const body = block.lines.join("\n").replace(/^\n+|\n+$/g, "");
       if (body.trim().length === 0) continue;
       const pieces =

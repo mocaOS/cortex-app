@@ -665,12 +665,65 @@ export interface ForgetBySourceResult {
   evidenceIds: string[];
 }
 
-export interface CommunityStatsResult {  /** Communities detected at the minimum size floor (2). */
+export interface CommunityStatsResult {
+  /** Communities detected at the minimum size floor (2). */
   total: number;
   /** Per-threshold counts, for choosing a meaningful display floor. */
   thresholds: Array<{ minSize: number; communities: number; members: number }>;
   /** Largest detected communities, for inspection. */
   largest: Array<{ id: string; label: string; size: number; cohesion: number }>;
+}
+
+export interface EntityLookupNeighbor {
+  id: string;
+  name: string;
+  normalizedName: string;
+  kind?: string;
+  predicate: string;
+  weight: number;
+}
+
+export interface EntityLookupEvidence {
+  id: string;
+  sourceUri?: string;
+  content: string;
+  contentHash: string;
+  integrity: IntegrityLevel;
+  recordedAt: number;
+}
+
+export interface EntityLookupMatch {
+  id: string;
+  name: string;
+  normalizedName: string;
+  kind?: string;
+  docFreq: number;
+  relationCount: number;
+  neighbors: EntityLookupNeighbor[];
+  evidence: EntityLookupEvidence[];
+}
+
+export interface EntityLookupResult {
+  scopeId: string;
+  query: string;
+  matches: EntityLookupMatch[];
+}
+
+export interface CommunitySearchHit {
+  id: string;
+  label: string;
+  size: number;
+  cohesion: number;
+  score: number;
+  entityNames: string[];
+  evidenceIds: string[];
+}
+
+export interface CommunitySearchResult {
+  scopeId: string;
+  query: string;
+  totalCommunities: number;
+  matches: CommunitySearchHit[];
 }
 
 export interface V1ImportOptions {

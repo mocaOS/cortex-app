@@ -11,3 +11,4 @@ export * from "./glob.ts";
 export * from "./ingest.ts";
 export * from "./folder-feeder.ts";
 export * from "./git-feeder.ts";
+export * from "./github-sync.ts";

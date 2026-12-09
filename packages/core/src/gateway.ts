@@ -366,6 +366,43 @@ CREATE TABLE IF NOT EXISTS replica_heads (
   last_seq INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS api_keys (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  key_prefix TEXT NOT NULL,
+  key_hash TEXT NOT NULL UNIQUE,
+  role TEXT NOT NULL,
+  scopes_json TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  request_count INTEGER NOT NULL DEFAULT 0,
+  last_used_at INTEGER,
+  created_at INTEGER NOT NULL,
+  revoked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
+CREATE INDEX IF NOT EXISTS idx_api_keys_active ON api_keys(is_active, created_at);
+
+CREATE TABLE IF NOT EXISTS git_connections (
+  id TEXT PRIMARY KEY,
+  scope_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  repo_url TEXT NOT NULL,
+  branch TEXT NOT NULL DEFAULT 'main',
+  globs_json TEXT NOT NULL,
+  token_ciphertext TEXT,
+  token_iv TEXT,
+  token_tag TEXT,
+  auto_sync_minutes INTEGER NOT NULL DEFAULT 0,
+  last_commit_sha TEXT,
+  last_synced_at INTEGER,
+  last_status TEXT NOT NULL DEFAULT 'idle',
+  last_error TEXT,
+  document_count INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_git_connections_scope ON git_connections(scope_id, created_at);
 `;
 
 export class WriteGateway {
