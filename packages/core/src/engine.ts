@@ -5975,6 +5975,12 @@ export class CortexEngine {
         beliefs: count("beliefs"),
         entities: count("entities"),
         relations: count("relations"),
+        autoEntities:
+          this.writeGateway.get<{ n: number }>(
+            "SELECT COUNT(DISTINCT normalized_name) AS n FROM auto_entity_links WHERE scope_id = ?",
+            [scope.id],
+          )?.n ?? 0,
+        autoEntityLinks: count("auto_entity_links"),
         tombstones: count("tombstones"),
         derivations: count("derivations"),
       },

@@ -603,6 +603,10 @@ export interface GraphInspectResult {
     beliefs: number;
     entities: number;
     relations: number;
+    /** Distinct entities auto-extracted from raw evidence on write (zero-LLM Auto-KG). */
+    autoEntities: number;
+    /** Total evidence↔auto-entity links used by HippoRAG-2 PPR. */
+    autoEntityLinks: number;
     tombstones: number;
     derivations: number;
   };

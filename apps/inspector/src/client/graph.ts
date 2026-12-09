@@ -326,6 +326,8 @@ export const CLIENT_GRAPH = `
       ['BELIEFS', stats.beliefs !== undefined ? stats.beliefs : '—'],
       ['ENTITIES', stats.entities !== undefined ? stats.entities : '—'],
       ['RELATIONS', stats.relations !== undefined ? stats.relations : '—'],
+      ['AUTO ENTITIES', stats.autoEntities !== undefined ? stats.autoEntities : '—'],
+      ['AUTO LINKS', stats.autoEntityLinks !== undefined ? stats.autoEntityLinks : '—'],
       ['DERIVATIONS', stats.derivations !== undefined ? stats.derivations : '—'],
       ['TOMBSTONES', stats.tombstones !== undefined ? stats.tombstones : '—']
     ];
