@@ -58,7 +58,7 @@ API key required for the default path.
 |---|---|---|
 | **Embedded engine** | One SQLite file (WAL + FTS5), five recall arms, signed evidence, six standings, tombstones, audit chain | `packages/core` |
 | **In-memory bit-vector + PPR** | Sign-bit vectors scanned by XOR+popcount, then exact rescore; bounded 2-hop PPR ego-graph (≤ 180 nodes / ≤ 480 edges) — **recall p95 well under 30 ms at 10k rows** on laptop-class CPUs | `packages/core/src/{vector-index,engine}.ts` |
-| **`/ui` Graph Explorer & Curator Workbench** | Zero-build, self-contained HTML: graph/lineage view, live counters, pending + contested approval queue, offline Ed25519 audit badge; mounted at `GET /ui` before agent auth | `apps/inspector` |
+| **`/ui` Graph Explorer & Curator Workbench** | Zero-build, self-contained HTML: Step 1 documents & GitHub sources, Step 2 lazy core/neighborhood graph with real weighted edges, Step 3 scoped API keys; plus the pending + contested approval queue and offline Ed25519 audit badge — mounted at `GET /ui` before agent auth | `apps/inspector` |
 | **4-role model ladder** | Tier 0 zero-key local → Tier 1 local ONNX → Tier 2 `cortex worker` → Tier 3 `/v1/decisions` guardrail → Tier 4 VL embeddings + optional `/v1/rerank`; every role env-driven and stamped per record | `docs/v2/09-MODELS-AND-MULTIMODAL.md` |
 | **Git + folder delta feeders** | Structural chunking, content-hash dedupe, rename/delete detection, signed evidence per change; `--work-orders` queues compilation instead of writing beliefs | `packages/feeders`, `cortex ingest-git`, `cortex watch-dir` |
 | **Vibecoded ADR tracker** | A working team decision log in ~250 lines of application code, built purely on `@mocaos/cortex-client` — no database, auth layer or search engine of its own | `demos/vibecoded-team-wiki` |
@@ -159,7 +159,8 @@ npx @mocaos/cortex serve     # MCP + HTTP + /ui on http://127.0.0.1:8787
 Open `http://127.0.0.1:8787/ui` for the Graph Explorer and Curator Workbench. It needs no
 build step and no separate frontend process: the server returns one self-contained HTML
 document with a strict CSP, and the curator queue talks to separate endpoints protected by
-`X-Curator-Token` — never the agent `X-API-Key`.
+`X-Curator-Token` — never the agent `X-API-Key`. Onboarding runs in reading order —
+[documents → graph → API keys](#the-operator-flow-documents--graph--keys).
 
 The same binary drains compilation work, ingests repositories and watches folders:
 
@@ -237,6 +238,43 @@ openclaw mcp add cortex --transport http --url http://127.0.0.1:8787/mcp
   }
 }
 ```
+
+## The operator flow: documents → graph → keys
+
+`/ui` is the whole onboarding surface, in the order knowledge actually arrives.
+
+1. **Documents & Sources** — upload files or a folder, then browse, search and
+   delete what has been ingested, or connect one or more GitHub repositories
+   (branch, glob filters, optional PAT, manual sync and periodic auto-sync).
+   This is the default landing view: no evidence, no graph.
+2. **Graph** — a snappy *core subgraph* of the highest-degree connected entities
+   with their real weighted edges. "Connected only" is on by default, a
+   `50 / 100 / 200 / 350` node selector keeps it responsive, entity search is
+   instant, clicking a node expands its neighborhood (including cross-edges to
+   nodes already on the canvas), and the inspector shows connections and the
+   documents behind each entity. Promotion itself is uncapped: every clean
+   entity and relation is kept, the explorer just loads it lazily.
+3. **API Keys** — mint least-privilege keys for agents, apps and MCP servers,
+   with the ready-to-paste snippet beside each one. The full secret is shown
+   once; only its SHA-256 hash and a display prefix are stored.
+
+| Prefix | Role | Grants |
+|---|---|---|
+| `cortex_ro_` | read | recall, graph, documents, evidence read, MCP read tools |
+| `cortex_in_` | ingest | all of `read` + record, batch and dir ingest, GitHub sync |
+| `cortex_rw_` | write | all of `ingest` + assert, forget, work orders, watches, scopes |
+| `cortex_ad_` | admin | all of `write` + key CRUD, curator approvals, GitHub connection CRUD |
+
+Keys are accepted as `X-API-Key` or `Authorization: Bearer …` on both `/v1/*`
+and `/mcp`, and the role plus scope allowlist is enforced per request. First run
+stays open while zero keys exist and `CORTEX_API_KEY` is unset; set
+`CORTEX_REQUIRE_API_KEY=on` once you have minted one for the agents.
+
+The **Advanced** drawer holds the governance surfaces — curator approvals,
+contested claims, the recall playground, offline Ed25519 verification and
+air-gap sync — so a first-time operator never meets them by accident. The
+step-by-step contract, endpoints and rationale live in
+[`docs/v2/13-UX-AND-OPERATOR-WORKFLOW.md`](docs/v2/13-UX-AND-OPERATOR-WORKFLOW.md).
 
 ## The eight tools
 

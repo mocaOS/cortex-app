@@ -1,7 +1,7 @@
 ---
 name: cortex-skills
 version: "2.0.0"
-description: Root skill — the entry point for AI agents building on Cortex v2, with the capability map, the eight MCP tools, exact install lines for five harnesses, and the index of every sub-skill.
+description: Root skill — the entry point for AI agents building on Cortex v2, with the capability map, the eight core MCP tools, exact install lines for five harnesses, and the index of every sub-skill.
 category: core
 status: active
 license: Apache-2.0
@@ -64,7 +64,7 @@ The local HTTP server listens on `http://127.0.0.1:8787` by default (`cortex ser
 serves MCP at `/mcp` plus the REST parity surface. Every harness below can point at
 either the stdio server or that URL.
 
-## The eight MCP tools
+## The core MCP tools
 
 | Tool | What it does | Typical call |
 |---|---|---|
@@ -77,7 +77,10 @@ either the stdio server or that URL.
 | `cortex_watch` | Local recall-time change deltas | `{ scope_id, since_seq }` |
 | `cortex_scopes` | List/create scopes and inspect acceptance policies | `{ action: "list" \| "create" \| "get" }` |
 
-Full schemas, transports, and per-harness configs: `cortexskills.org/mcp/SKILL.md`.
+Four graph-explorer tools (`cortex_graph_core`, `cortex_entity_lookup`,
+`cortex_community_search`, `cortex_graph_build`) extend this surface. Full schemas,
+transports, scoped `X-API-Key` headers, and per-harness configs:
+`cortexskills.org/mcp/SKILL.md`.
 
 ## Install in one line per harness
 

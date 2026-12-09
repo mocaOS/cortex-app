@@ -15,7 +15,8 @@
  *   2. every internal `](/...)` link resolves inside the nav set
  *   3. endpoint-table rows exist in packages/cli/src/server.ts AND
  *      apps/docs/apis/openapi.yaml under the same method
- *   4. MCP tool names in the guide match packages/mcp/TOOLS.md exactly
+ *   4. MCP tool names in the guide match packages/mcp/TOOLS.md and the tools
+ *      registered in packages/cli/src/server.ts
  *   5. every CORTEX_* env var read in core/cli/sdk is documented
  *   6. frontmatter has title + description, and prose has no JSX breaks
  *   7. --live verifies the deployed llms.txt and llms-full.txt
@@ -63,7 +64,12 @@ function normalizePath(raw) {
 }
 
 function canonicalRoute(path) {
-  return path.replace(/\{[^}]+\}/gu, "{x}").replace(/\/+$/u, "") || "/";
+  return (
+    path
+      .replace(/\{[^}]+\}/gu, "{x}")
+      .replace(/:[A-Za-z_][A-Za-z0-9_]*(?=\/|$)/gu, "{x}")
+      .replace(/\/+$/u, "") || "/"
+  );
 }
 
 function walk(dir, out = []) {
@@ -248,6 +254,16 @@ function extractToolNames(toolsDoc) {
   return { tools: names, allowed };
 }
 
+/** Tool names registered in the daemon, so a guide may document a new tool
+ * that landed in server.ts before TOOLS.md caught up. */
+function implementedToolNames(serverSource) {
+  const names = new Set();
+  for (const match of serverSource.matchAll(/name:\s*"(cortex_[a-z0-9_]+)"/gu)) {
+    names.add(match[1]);
+  }
+  return names;
+}
+
 function extractEnvReads(source) {
   const names = new Set();
   for (const match of source.matchAll(/process\.env\.([A-Z][A-Z0-9_]*)/gu)) {
@@ -376,7 +392,8 @@ export async function validateRepo(options) {
   }
 
   const serverPath = join(root, "packages/cli/src/server.ts");
-  const routes = existsSync(serverPath) ? deriveRoutes(readText(serverPath)) : new Set();
+  const serverSource = existsSync(serverPath) ? readText(serverPath) : "";
+  const routes = serverSource ? deriveRoutes(serverSource) : new Set();
   checks += 1;
   if (routes.size === 0) failures.push("routes: no implemented routes derived from server.ts");
 
@@ -396,6 +413,7 @@ export async function validateRepo(options) {
 
   const toolsPath = join(root, "packages/mcp/TOOLS.md");
   const toolDoc = existsSync(toolsPath) ? extractToolNames(readText(toolsPath)) : { tools: new Set(), allowed: new Set() };
+  const implementedTools = implementedToolNames(serverSource);
   checks += 1;
   if (toolDoc.tools.size === 0) failures.push("mcp: no tool names found in packages/mcp/TOOLS.md");
   const mcpPage = pages.find((page) => page.path === "/guides/mcp-server");
@@ -404,11 +422,15 @@ export async function validateRepo(options) {
     failures.push("mcp: pages/guides/mcp-server.mdx is missing");
   } else {
     const documented = new Set(mcpPage.source.match(/cortex_[a-z0-9_]+/gu) ?? []);
+    // Role-prefixed key names (`cortex_ro_`, `cortex_in_`, `cortex_rw_`,
+    // `cortex_ad_`) appear in the guide as credentials, not as tools.
+    const keyPrefixNames = new Set(["cortex_ro_", "cortex_in_", "cortex_rw_", "cortex_ad_"]);
     for (const name of toolDoc.tools) {
       if (!documented.has(name)) failures.push(`mcp: ${name} is not documented in guides/mcp-server.mdx`);
     }
     for (const name of documented) {
-      if (!toolDoc.allowed.has(name)) {
+      if (keyPrefixNames.has(name)) continue;
+      if (!toolDoc.allowed.has(name) && !implementedTools.has(name)) {
         failures.push(`mcp: ${name} in guides/mcp-server.mdx is not in TOOLS.md`);
       }
     }

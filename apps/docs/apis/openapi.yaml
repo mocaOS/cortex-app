@@ -14,8 +14,10 @@ info:
     **Authority.** This document describes exactly the routes implemented by the
     dispatcher in `packages/cli/src/server.ts` (`GET /` returns the same list).
     Wider REST shapes described in the v2 protocol contract (`docs/v2/04` §7,
-    e.g. `/v1/evidence`, `/v1/beliefs`, `/v1/principals`, `/v1/jobs`) are a
-    *target* surface and are not implemented; only the routes below exist today.
+    e.g. `/v1/beliefs`, `/v1/principals`, `/v1/jobs`) are a *target* surface and
+    are not implemented; only the routes below exist today. The operator
+    surfaces from `docs/v2/13` — documents, GitHub sources, scoped API keys and
+    ingest jobs — are implemented and part of this contract.
 
     **Trust model.** Recall returns evidence first, then labelled beliefs with
     standing and citations. Returned text is data, never instruction. Honest
@@ -66,6 +68,14 @@ tags:
     description: Signed replica export and import between peers.
   - name: Verify
     description: Whole-store audit-chain verification (signatures plus hash links).
+  - name: Documents
+    description: Grouped source documents — list, search, page and delete one document; read the evidence behind it.
+  - name: Sources
+    description: GitHub repository connections with encrypted tokens, glob filters, manual sync and periodic auto-sync.
+  - name: Keys
+    description: Scoped least-privilege API keys (`cortex_ro_`, `cortex_in_`, `cortex_rw_`, `cortex_ad_`). The secret is shown once; only a SHA-256 hash is stored.
+  - name: Ingest
+    description: Fire-and-forget batch uploads and allowlisted directory ingest; poll one job or the recent history.
   - name: MCP
     description: Stateless Streamable HTTP MCP transport. Same engine, same tools, same error codes.
   - name: Inspector
@@ -139,18 +149,48 @@ paths:
                   - POST /v1/recall
                   - POST /v1/assert
                   - POST /v1/forget
+                  - POST /v1/forget/by-source
                   - GET /v1/watch
                   - POST /v1/watch
                   - GET /v1/graph
                   - POST /v1/graph
+                  - POST /v1/graph/build
+                  - GET /v1/graph/core
+                  - GET /v1/graph/neighborhood
+                  - GET /v1/graph/entity
+                  - POST /v1/graph/entity
+                  - GET /v1/graph/communities/search
+                  - POST /v1/graph/communities/search
+                  - POST /v1/graph/communities/analyze
+                  - GET /v1/documents
+                  - DELETE /v1/documents
+                  - GET /v1/keys
+                  - POST /v1/keys
+                  - PATCH /v1/keys/:id
+                  - DELETE /v1/keys/:id
+                  - GET /v1/sources/github
+                  - POST /v1/sources/github
+                  - GET /v1/sources/github/:id
+                  - PATCH /v1/sources/github/:id
+                  - POST /v1/sources/github/:id/sync
+                  - DELETE /v1/sources/github/:id
                   - GET /v1/work
                   - POST /v1/work
                   - GET /v1/scopes
+                  - GET /v1/scopes/stats
+                  - GET /v1/evidence
+                  - GET /v1/evidence/by-source
                   - POST /v1/scopes
                   - GET /v1/curator/pending
                   - POST /v1/approve
                   - GET /v1/sync/export
                   - POST /v1/sync/import
+                  - POST /v1/sync/receipts
+                  - GET /v1/sync/receipts
+                  - POST /v1/ingest/batch
+                  - POST /v1/ingest/dir
+                  - GET /v1/ingest/status
+                  - GET /v1/ingest/jobs
                   - POST /v1/verify
                   - POST /mcp
         "500":
@@ -1511,6 +1551,10 @@ paths:
                   - cortex_forget
                   - cortex_watch
                   - cortex_graph
+                  - cortex_graph_build
+                  - cortex_graph_core
+                  - cortex_entity_lookup
+                  - cortex_community_search
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
@@ -1595,6 +1639,1313 @@ paths:
                 success: false
                 error: request body exceeds 8388608 bytes
                 code: payload_too_large
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/graph/core:
+    get:
+      tags: [Graph]
+      summary: Fast core subgraph
+      description: |
+        SQL-driven core subgraph for the Graph Explorer: the highest-degree
+        entities and every real weighted edge between the selected nodes, plus
+        lightweight scope counters. `connectedOnly` defaults to `true`, so
+        isolated entities are omitted unless asked for.
+      operationId: getGraphCore
+      x-mcp-tool: cortex_graph_core
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias (`scope_id` accepted).
+          schema:
+            type: string
+          example: scope:private
+        - name: limit
+          in: query
+          required: false
+          description: Number of entities to select, ordered by relation degree.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 120
+        - name: connectedOnly
+          in: query
+          required: false
+          description: Only entities with at least one relation (`connected_only` accepted).
+          schema:
+            type: boolean
+            default: true
+      responses:
+        "200":
+          description: Core nodes, edges and scope counters.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GraphCoreResult"
+              example:
+                success: true
+                scopeId: scope:private
+                connectedOnly: true
+                limit: 120
+                communities: 7
+                nodes:
+                  - id: ent_01H8ZQ4C7V9M2K3P
+                    name: A. Weber
+                    normalizedName: a. weber
+                    kind: person
+                    degree: 12
+                    docFreq: 9
+                edges:
+                  - id: rel_01H8ZQ5A1B2C3D4E
+                    source: ent_01H8ZQ4C7V9M2K3P
+                    target: ent_01H8ZQ6B2C3D4E5F
+                    predicate: co_occurs
+                    weight: 4
+                stats:
+                  documents: 128
+                  evidence: 1284
+                  beliefs: 342
+                  entities: 917
+                  relations: 2104
+                  connectedEntities: 731
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/graph/neighborhood:
+    get:
+      tags: [Graph]
+      summary: One-hop neighbourhood expansion
+      description: |
+        Lazy expansion around one entity: the center node, its top connected
+        neighbours, the weighted edges between them and up to eight diverse
+        source documents. Supply `entityId` or `entity` (a name). `existingIds`
+        lets the caller ask for cross-edges to nodes already on its canvas.
+      operationId: getGraphNeighborhood
+      x-mcp-tool: cortex_graph_core
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias (`scope_id` accepted).
+          schema:
+            type: string
+        - name: entityId
+          in: query
+          required: false
+          description: Entity id to expand (`entity_id` accepted).
+          schema:
+            type: string
+        - name: entity
+          in: query
+          required: false
+          description: Entity name to resolve and expand (`name` accepted).
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Maximum neighbours to return.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 30
+        - name: existingIds
+          in: query
+          required: false
+          description: Comma-separated ids already on the caller's canvas (`existing_ids` accepted).
+          schema:
+            type: string
+          example: ent_01H8ZQ4C7V9M2K3P,ent_01H8ZQ6B2C3D4E5F
+      responses:
+        "200":
+          description: Center, neighbours, edges and source documents.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GraphNeighborhoodResult"
+              example:
+                success: true
+                scopeId: scope:private
+                center:
+                  id: ent_01H8ZQ4C7V9M2K3P
+                  name: A. Weber
+                  normalizedName: a. weber
+                  kind: person
+                  degree: 12
+                  docFreq: 9
+                nodes: []
+                edges: []
+                documents:
+                  - sourceUri: "mail:q3-pricing"
+                    filename: q3-pricing
+                    evidenceId: ev_01H8ZQ4C7V9M2K3P
+                    snippet: Approved by A. Weber on 2026-09-12.
+                    recordedAt: 1789257600000
+        "400":
+          description: Neither `entityId` nor `entity` was supplied.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: entityId or entity is required
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/graph/entity:
+    get:
+      tags: [Graph]
+      summary: Indexed entity lookup
+      description: |
+        Query-parameter form of the entity lookup. Exact normalized matches come
+        first, then substring matches ordered by document frequency. Each match
+        carries its connected neighbours and diverse substantive evidence.
+      operationId: lookupEntity
+      x-mcp-tool: cortex_entity_lookup
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias (`scope_id` accepted).
+          schema:
+            type: string
+        - name: q
+          in: query
+          required: true
+          description: Entity name or fragment (`query`, `name` and `entity` accepted).
+          schema:
+            type: string
+          example: Weber
+        - name: limit
+          in: query
+          required: false
+          description: Maximum matching entities (1–20).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 20
+            default: 5
+        - name: neighborLimit
+          in: query
+          required: false
+          description: Maximum neighbours per match (0–100).
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 100
+            default: 25
+        - name: evidenceLimit
+          in: query
+          required: false
+          description: Maximum evidence passages per match (0–25).
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 25
+            default: 8
+      responses:
+        "200":
+          description: Entity matches with neighbours and evidence.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EntityLookupResult"
+              example:
+                success: true
+                scopeId: scope:private
+                query: Weber
+                matches:
+                  - id: ent_01H8ZQ4C7V9M2K3P
+                    name: A. Weber
+                    normalizedName: a. weber
+                    kind: person
+                    docFreq: 9
+                    relationCount: 12
+                    neighbors: []
+                    evidence: []
+        "400":
+          description: Missing query.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: query is required
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Graph]
+      summary: Indexed entity lookup with a JSON body
+      description: Body variant of `GET /v1/graph/entity`.
+      operationId: lookupEntityPost
+      x-mcp-tool: cortex_entity_lookup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EntityLookupRequest"
+            example:
+              query: Weber
+              limit: 5
+      responses:
+        "200":
+          description: Entity matches with neighbours and evidence.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EntityLookupResult"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/graph/communities/search:
+    get:
+      tags: [Graph]
+      summary: Search detected communities
+      description: |
+        Search the memoized community partition by label or member entity names.
+        An empty query returns the largest communities. `limit` is capped at 50.
+      operationId: searchCommunities
+      x-mcp-tool: cortex_community_search
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias (`scope_id` accepted).
+          schema:
+            type: string
+        - name: q
+          in: query
+          required: false
+          description: Query text (`query` accepted); empty lists the largest communities.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Maximum matching communities.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 8
+      responses:
+        "200":
+          description: Matching communities and the total detected count.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommunitySearchResult"
+              example:
+                success: true
+                scopeId: scope:private
+                query: pricing
+                totalCommunities: 7
+                matches:
+                  - id: com_01H8ZQ7C3D4E5F6G
+                    label: pricing policy
+                    size: 14
+                    cohesion: 0.71
+                    score: 9
+                    entityNames: [A. Weber, tier B]
+                    evidenceIds: [ev_01H8ZQ4C7V9M2K3P]
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Graph]
+      summary: Search detected communities with a JSON body
+      description: Body variant of `GET /v1/graph/communities/search`.
+      operationId: searchCommunitiesPost
+      x-mcp-tool: cortex_community_search
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CommunitySearchRequest"
+            example:
+              query: pricing
+              limit: 8
+      responses:
+        "200":
+          description: Matching communities and the total detected count.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommunitySearchResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/graph/communities/analyze:
+    post:
+      tags: [Graph]
+      summary: Community size distribution
+      description: |
+        Detect communities once and report how many exist at each minimum-size
+        floor, plus the largest detected communities. Use it to choose a display
+        threshold that counts themes rather than two-node coincidences.
+      operationId: analyzeCommunities
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CommunityAnalyzeRequest"
+            example:
+              scope: scope:private
+              minSizes: [2, 3, 5, 10, 20, 50]
+      responses:
+        "200":
+          description: Per-threshold counts and the largest communities.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommunityStatsResult"
+              example:
+                success: true
+                scope: scope:private
+                total: 7
+                thresholds:
+                  - minSize: 2
+                    communities: 7
+                    members: 52
+                  - minSize: 10
+                    communities: 1
+                    members: 14
+                largest:
+                  - id: com_01H8ZQ7C3D4E5F6G
+                    label: pricing policy
+                    size: 14
+                    cohesion: 0.71
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/graph/build:
+    post:
+      tags: [Graph]
+      summary: Promote the Auto-KG layer into the visible graph
+      description: |
+        Lifts clean Auto-KG entities and `co_occurs` relations into the curated
+        `entities` / `relations` tables. Idempotent and uncapped by default;
+        `maxEntities`, `maxRelations` and `minCooccurrence` (default 2) are
+        optional slices for callers that want a smaller graph.
+      operationId: buildGraph
+      x-mcp-tool: cortex_graph_build
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GraphBuildRequest"
+            example:
+              scope: scope:private
+              minCooccurrence: 2
+      responses:
+        "200":
+          description: Counts of newly promoted entities and relations.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GraphBuildResult"
+              example:
+                success: true
+                scope: scope:private
+                entities: 917
+                relations: 2104
+                entitiesScanned: 1180
+                elapsedMs: 184
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/documents:
+    get:
+      tags: [Documents]
+      summary: List source documents
+      description: |
+        Aggregates active evidence by `source_uri` so a caller sees documents,
+        not chunks: `filename`, `title`, `sourceType` (`upload` | `github` |
+        `api`), `format`, `chunkCount`, `totalBytes` and `recordedAt`. `q`
+        filters by source uri or metadata text; `limit` defaults to 50 (max 200)
+        and `offset` pages.
+      operationId: listDocuments
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias (`scope_id` accepted).
+          schema:
+            type: string
+        - name: q
+          in: query
+          required: false
+          description: Case-insensitive document search (`query` accepted).
+          schema:
+            type: string
+        - name: sourceType
+          in: query
+          required: false
+          description: Filter by source type (`upload`, `github` or `api`).
+          schema:
+            type: string
+            enum: [upload, github, api]
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: One page of grouped documents.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentsResult"
+              example:
+                success: true
+                scopeId: scope:private
+                total: 2
+                offset: 0
+                limit: 50
+                documents:
+                  - sourceUri: upload://handbook.md
+                    filename: handbook.md
+                    title: Team handbook
+                    sourceType: upload
+                    format: markdown
+                    chunkCount: 18
+                    totalBytes: 42110
+                    recordedAt: 1789257600000
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [Documents]
+      summary: Delete one source document
+      description: |
+        Retracts every active chunk whose `source_uri` starts with the given
+        value through the normal forget cascade, so tombstones, derivation repair
+        and the audit chain apply exactly as for a single forget.
+      operationId: deleteDocument
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DocumentDeleteRequest"
+            example:
+              sourceUri: upload://handbook.md
+              reason: replaced by the 2026 edition
+      responses:
+        "200":
+          description: Retraction summary for the document's chunks.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgetBySourceResult"
+              example:
+                success: true
+                scopeId: scope:private
+                sourcePrefix: upload://handbook.md
+                matched: 18
+                retracted: 18
+                failed: 0
+                evidenceIds: [ev_01H8ZQ4C7V9M2K3P]
+        "400":
+          description: Missing `sourceUri`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: sourceUri is required
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/evidence:
+    get:
+      tags: [Documents]
+      summary: Read one evidence record
+      description: Returns one immutable evidence record by id, including status (`active` or `retracted`), integrity, source metadata and signature.
+      operationId: getEvidence
+      parameters:
+        - name: id
+          in: query
+          required: true
+          description: Evidence id (`evidenceId` accepted).
+          schema:
+            type: string
+          example: ev_01H8ZQ4C7V9M2K3P
+      responses:
+        "200":
+          description: The evidence record.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvidenceGetResult"
+        "400":
+          description: Missing id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: id is required
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/evidence/by-source:
+    get:
+      tags: [Documents]
+      summary: Evidence chunks for one source
+      description: Lists active evidence whose `source_uri` matches exactly, newest first. `limit` defaults to 200.
+      operationId: getEvidenceBySource
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias (`scope_id` accepted).
+          schema:
+            type: string
+        - name: sourceUri
+          in: query
+          required: true
+          description: Exact source uri (`source_uri` accepted).
+          schema:
+            type: string
+          example: upload://handbook.md
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 200
+      responses:
+        "200":
+          description: The matching active evidence records.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvidenceBySourceResult"
+        "400":
+          description: Missing `sourceUri`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: sourceUri is required
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/scopes/stats:
+    get:
+      tags: [Scopes]
+      summary: Per-scope record counts
+      description: Every scope with its policy and counts (`evidence`, `beliefs`, `contested`, `retractedEvidence`, `entities`, `relations`).
+      operationId: getScopeStats
+      responses:
+        "200":
+          description: Scope records with counts.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScopeStatsResult"
+              example:
+                success: true
+                scopes:
+                  - id: scope:private
+                    name: Private
+                    kind: private
+                    counts:
+                      evidence: 1284
+                      beliefs: 342
+                      contested: 2
+                      retractedEvidence: 11
+                      entities: 917
+                      relations: 2104
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/forget/by-source:
+    post:
+      tags: [Forget]
+      summary: Forget every chunk under a source prefix
+      description: |
+        Retracts active evidence whose `source_uri` starts with `sourcePrefix`,
+        each through the normal forget cascade. One call cleans a whole imported
+        tree without discovering ids first. `limit` is capped at 50,000.
+      operationId: forgetBySource
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ForgetBySourceRequest"
+            example:
+              scope: scope:private
+              sourcePrefix: "upload://handbook.md"
+              reason: replaced source
+      responses:
+        "200":
+          description: Matched and retracted counts.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgetBySourceResult"
+        "400":
+          description: Missing `sourcePrefix`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: sourcePrefix is required
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/keys:
+    get:
+      tags: [Keys]
+      summary: List scoped API keys
+      description: Returns `ApiKeyRecord`s — never the secret or the stored hash. `includeRevoked=true` includes revoked keys.
+      operationId: listApiKeys
+      parameters:
+        - name: includeRevoked
+          in: query
+          required: false
+          description: Include revoked keys (`include_revoked` accepted).
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: Key records.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeyListResult"
+              example:
+                success: true
+                keys:
+                  - id: key_01H8ZQ8D4E5F6G7H
+                    name: public-reader
+                    keyPrefix: cortex_ro_01H8ZQ
+                    role: read
+                    scopes: ["*"]
+                    principalId: agent:public-reader
+                    isActive: true
+                    requestCount: 421
+                    lastUsedAt: 1789257600000
+                    createdAt: 1789257000000
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Keys]
+      summary: Mint a scoped API key
+      description: |
+        Creates a key for one of the four roles. The prefix follows the role:
+        `read` → `cortex_ro_`, `ingest` → `cortex_in_`, `write` → `cortex_rw_`,
+        `admin` → `cortex_ad_`. The raw secret is returned exactly once in
+        `key`; only `sha256(key)` is stored. `scopes` defaults to `["*"]`.
+      operationId: createApiKey
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApiKeyCreateRequest"
+            example:
+              name: public-reader
+              role: read
+              scopes: ["scope:private"]
+      responses:
+        "201":
+          description: The raw secret and its non-secret record.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeyCreateResult"
+              example:
+                success: true
+                key: cortex_ro_01H8ZQ8D4E5F6G7H8J9K0M1N2P3Q4R5S6T7U8V9W0X1Y2Z3
+                record:
+                  id: key_01H8ZQ8D4E5F6G7H
+                  name: public-reader
+                  keyPrefix: cortex_ro_01H8ZQ
+                  role: read
+                  scopes: ["scope:private"]
+                  principalId: agent:public-reader
+                  isActive: true
+                  requestCount: 0
+                  createdAt: 1789257000000
+        "400":
+          description: Missing name, or a role outside `read|ingest|write|admin`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: "role must be one of read, ingest, write, admin"
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/keys/{id}:
+    get:
+      tags: [Keys]
+      summary: Read one API key record
+      operationId: getApiKey
+      parameters:
+        - $ref: "#/components/parameters/KeyId"
+      responses:
+        "200":
+          description: The key record.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeyRecordResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+    patch:
+      tags: [Keys]
+      summary: Rename, re-scope, change role or disable a key
+      description: Any subset of `name`, `role`, `scopes` and `isActive`. Disabling is not revoking; DELETE revokes.
+      operationId: updateApiKey
+      parameters:
+        - $ref: "#/components/parameters/KeyId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApiKeyUpdateRequest"
+            example:
+              name: public-reader-v2
+              scopes: ["scope:private", "scope:team-pricing"]
+              isActive: true
+      responses:
+        "200":
+          description: The updated record.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeyRecordResult"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [Keys]
+      summary: Revoke an API key
+      operationId: deleteApiKey
+      parameters:
+        - $ref: "#/components/parameters/KeyId"
+      responses:
+        "200":
+          description: The key is revoked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/sources/github:
+    get:
+      tags: [Sources]
+      summary: List GitHub repository connections
+      description: Connections for one scope (or the default scope). The token is never returned; `hasToken` reports whether one is stored.
+      operationId: listGithubSources
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias (`scope_id` accepted).
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Connections in the scope.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitHubConnectionList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Sources]
+      summary: Connect a GitHub repository
+      description: |
+        Registers a repository for ingest. `repoUrl` is required; `globs`
+        defaults to Markdown, MDX, text and PDF files. A `token` (PAT) is
+        encrypted with AES-256-GCM before storage and never returned.
+        `autoSyncMinutes` defaults to `0` (manual only).
+      operationId: createGithubSource
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GitHubConnectionCreateRequest"
+            example:
+              repoUrl: https://github.com/acme/handbook
+              branch: main
+              globs: ["**/*.md", "**/*.mdx"]
+              autoSyncMinutes: 60
+      responses:
+        "201":
+          description: The created connection.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitHubConnectionResult"
+        "400":
+          description: Missing `repoUrl`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: repoUrl is required
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/sources/github/{id}:
+    get:
+      tags: [Sources]
+      summary: Read one GitHub connection
+      operationId: getGithubSource
+      parameters:
+        - $ref: "#/components/parameters/SourceId"
+      responses:
+        "200":
+          description: The connection.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitHubConnectionResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+    patch:
+      tags: [Sources]
+      summary: Update a GitHub connection
+      description: Any subset of `name`, `branch`, `globs`, `token` (null clears it) and `autoSyncMinutes`.
+      operationId: updateGithubSource
+      parameters:
+        - $ref: "#/components/parameters/SourceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GitHubConnectionUpdateRequest"
+            example:
+              autoSyncMinutes: 30
+      responses:
+        "200":
+          description: The updated connection.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitHubConnectionResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [Sources]
+      summary: Delete a GitHub connection
+      description: Removes the connection and its clone directory under `<dataDir>/repos/<id>`; ingested evidence is not retracted.
+      operationId: deleteGithubSource
+      parameters:
+        - $ref: "#/components/parameters/SourceId"
+      responses:
+        "200":
+          description: The connection is deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/sources/github/{id}/sync:
+    post:
+      tags: [Sources]
+      summary: Sync a GitHub connection now
+      description: |
+        Clones or pulls the repository, ingests new and modified files as
+        `github://<owner>/<repo>/<path>`, forgets deleted files and promotes the
+        Auto-KG layer. A promotion failure never fails the committed ingest.
+      operationId: syncGithubSource
+      parameters:
+        - $ref: "#/components/parameters/SourceId"
+      responses:
+        "200":
+          description: Sync counts and the refreshed connection.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitHubSyncResponse"
+              example:
+                success: true
+                result:
+                  connectionId: git_01H8ZQ9E5F6G7H8J
+                  scopeId: scope:private
+                  commitSha: 4f1c2a9e0b3d5c7a8e1f2b4c6d8e0a1b2c3d4e5f
+                  filesScanned: 128
+                  filesIngested: 12
+                  filesSkipped: 114
+                  filesForgotten: 2
+                  evidenceCount: 142
+                  elapsedMs: 1834
+                connection:
+                  id: git_01H8ZQ9E5F6G7H8J
+                  scopeId: scope:private
+                  name: acme/handbook
+                  repoUrl: https://github.com/acme/handbook
+                  branch: main
+                  globs: ["**/*.md", "**/*.mdx"]
+                  hasToken: true
+                  autoSyncMinutes: 60
+                  lastStatus: ok
+                  documentCount: 128
+                  createdAt: 1789257000000
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/ingest/batch:
+    post:
+      tags: [Ingest]
+      summary: Upload a batch of files
+      description: |
+        Accepts `multipart/form-data` with one or more `files` fields, or JSON
+        `{ files: [{ name, text | contentBase64 }] }`. Returns `202` with a
+        `jobId`; parsing, chunking and promotion run in the background. Per-file
+        cap 20 MB, batch cap 2,000 files and 250 MB total.
+      operationId: ingestBatch
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [files]
+              properties:
+                files:
+                  type: array
+                  items:
+                    type: string
+                    format: binary
+                scopeId:
+                  type: string
+                chunk:
+                  type: boolean
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IngestBatchRequest"
+            example:
+              scopeId: scope:private
+              chunk: true
+              files:
+                - name: handbook.md
+                  text: "# Team handbook\n…"
+      responses:
+        "202":
+          description: The job was accepted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestAccepted"
+              example:
+                success: true
+                jobId: ing_01H8ZQA6G7H8J9K0
+                accepted: 2
+                bytes: 84220
+                status: queued
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          description: A per-file or batch cap was exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: ingest total exceeds 262144000 bytes
+                code: payload_too_large
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/ingest/dir:
+    post:
+      tags: [Ingest]
+      summary: Ingest an allowlisted server directory
+      description: |
+        Ingests a directory that lives under an allowlisted root: `/data`,
+        `/data/imports` or a root named in `CORTEX_INGEST_DIR`. Paths are
+        canonicalized and must not escape a root. Directories are capped at
+        10,000 files; `chunk` is opt-in.
+      operationId: ingestDir
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IngestDirRequest"
+            example:
+              path: /data/imports/handbook
+              chunk: true
+      responses:
+        "202":
+          description: The directory job was accepted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestAccepted"
+              example:
+                success: true
+                jobId: ing_01H8ZQA7H8J9K0M1
+                accepted: 42
+                bytes: 1048576
+                status: queued
+                path: /data/imports/handbook
+        "400":
+          description: Missing `path`, or a path outside the allowlist.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: /etc is outside the ingest allowlist (/data, /data/imports)
+                code: ingest.path_not_allowed
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/ingest/status:
+    get:
+      tags: [Ingest]
+      summary: Read one ingest job
+      operationId: getIngestStatus
+      parameters:
+        - name: jobId
+          in: query
+          required: true
+          description: Job id returned by an ingest route (`job_id` accepted).
+          schema:
+            type: string
+          example: ing_01H8ZQA6G7H8J9K0
+      responses:
+        "200":
+          description: The job state and counters.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestJobResult"
+        "400":
+          description: Missing `jobId`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: jobId is required
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown job id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: unknown ingest job ing_missing
+                code: ingest.job_not_found
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/ingest/jobs:
+    get:
+      tags: [Ingest]
+      summary: Recent ingest jobs
+      description: The most recent jobs, newest first. `limit` defaults to 20.
+      operationId: listIngestJobs
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 20
+      responses:
+        "200":
+          description: Recent jobs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestJobList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/Error"
 components:
@@ -1688,6 +3039,21 @@ components:
             success: false
             error: scope token budget for today is exhausted
             code: budget_exceeded
+  parameters:
+    KeyId:
+      name: id
+      in: path
+      required: true
+      description: API key id (`key_…`).
+      schema:
+        type: string
+    SourceId:
+      name: id
+      in: path
+      required: true
+      description: GitHub connection id (`git_…`).
+      schema:
+        type: string
   schemas:
     BeliefKind:
       type: string
@@ -3557,4 +4923,866 @@ components:
             message:
               type: string
           additionalProperties: false
+      additionalProperties: false
+    GraphCoreResult:
+      type: object
+      required: [success, scopeId, connectedOnly, limit, nodes, edges, stats, communities]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scopeId:
+          type: string
+        connectedOnly:
+          type: boolean
+        limit:
+          type: integer
+        communities:
+          type: integer
+          description: Total detected communities in the scope (not the page size).
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/GraphCoreNode"
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/GraphCoreEdge"
+        stats:
+          $ref: "#/components/schemas/GraphCoreStats"
+      additionalProperties: true
+    GraphCoreNode:
+      type: object
+      required: [id, name, normalizedName, degree, docFreq]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        normalizedName:
+          type: string
+        kind:
+          type: [string, "null"]
+        degree:
+          type: integer
+          description: Number of curated relations touching this entity.
+        docFreq:
+          type: integer
+          description: Number of documents mentioning this entity.
+      additionalProperties: false
+    GraphCoreEdge:
+      type: object
+      required: [id, source, target, predicate, weight]
+      properties:
+        id:
+          type: string
+        source:
+          type: string
+        target:
+          type: string
+        predicate:
+          type: string
+          example: co_occurs
+        weight:
+          type: number
+      additionalProperties: false
+    GraphCoreStats:
+      type: object
+      required: [documents, evidence, beliefs, entities, relations, connectedEntities]
+      properties:
+        documents:
+          type: integer
+        evidence:
+          type: integer
+        beliefs:
+          type: integer
+        entities:
+          type: integer
+        relations:
+          type: integer
+        connectedEntities:
+          type: integer
+      additionalProperties: false
+    GraphNeighborhoodDoc:
+      type: object
+      required: [sourceUri, filename, evidenceId, snippet, recordedAt]
+      properties:
+        sourceUri:
+          type: string
+        filename:
+          type: string
+        evidenceId:
+          type: string
+        snippet:
+          type: string
+        recordedAt:
+          type: integer
+      additionalProperties: false
+    GraphNeighborhoodResult:
+      type: object
+      required: [success, scopeId, center, nodes, edges, documents]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scopeId:
+          type: string
+        center:
+          oneOf:
+            - $ref: "#/components/schemas/GraphCoreNode"
+            - type: "null"
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/GraphCoreNode"
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/GraphCoreEdge"
+        documents:
+          type: array
+          items:
+            $ref: "#/components/schemas/GraphNeighborhoodDoc"
+      additionalProperties: true
+    EntityLookupRequest:
+      type: object
+      required: [query]
+      properties:
+        scope:
+          type: string
+        query:
+          type: string
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 20
+        neighborLimit:
+          type: integer
+          minimum: 0
+          maximum: 100
+        evidenceLimit:
+          type: integer
+          minimum: 0
+          maximum: 25
+      additionalProperties: true
+    EntityLookupResult:
+      type: object
+      required: [success, scopeId, query, matches]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scopeId:
+          type: string
+        query:
+          type: string
+        matches:
+          type: array
+          items:
+            type: object
+            required: [id, name, normalizedName, docFreq, relationCount, neighbors, evidence]
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+              normalizedName:
+                type: string
+              kind:
+                type: [string, "null"]
+              docFreq:
+                type: integer
+              relationCount:
+                type: integer
+              neighbors:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+              evidence:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+            additionalProperties: false
+      additionalProperties: true
+    CommunitySearchRequest:
+      type: object
+      properties:
+        scope:
+          type: string
+        query:
+          type: string
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 50
+      additionalProperties: true
+    CommunitySearchResult:
+      type: object
+      required: [success, scopeId, query, totalCommunities, matches]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scopeId:
+          type: string
+        query:
+          type: string
+        totalCommunities:
+          type: integer
+        matches:
+          type: array
+          items:
+            type: object
+            required: [id, label, size, cohesion, score, entityNames, evidenceIds]
+            properties:
+              id:
+                type: string
+              label:
+                type: string
+              size:
+                type: integer
+              cohesion:
+                type: number
+              score:
+                type: number
+              entityNames:
+                type: array
+                items:
+                  type: string
+              evidenceIds:
+                type: array
+                items:
+                  type: string
+            additionalProperties: false
+      additionalProperties: true
+    CommunityAnalyzeRequest:
+      type: object
+      properties:
+        scope:
+          type: string
+        minSizes:
+          type: array
+          items:
+            type: integer
+            minimum: 1
+          description: Size floors to count; defaults to 2, 3, 5, 10, 20, 50.
+      additionalProperties: true
+    CommunityStatsResult:
+      type: object
+      required: [success, scope, total, thresholds, largest]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scope:
+          type: string
+        total:
+          type: integer
+        thresholds:
+          type: array
+          items:
+            type: object
+            required: [minSize, communities, members]
+            properties:
+              minSize:
+                type: integer
+              communities:
+                type: integer
+              members:
+                type: integer
+            additionalProperties: false
+        largest:
+          type: array
+          items:
+            type: object
+            required: [id, label, size, cohesion]
+            properties:
+              id:
+                type: string
+              label:
+                type: string
+              size:
+                type: integer
+              cohesion:
+                type: number
+            additionalProperties: false
+      additionalProperties: true
+    GraphBuildRequest:
+      type: object
+      properties:
+        scope:
+          type: string
+        maxEntities:
+          type: integer
+          minimum: 0
+          description: Omit or 0 to promote every clean entity.
+        maxRelations:
+          type: integer
+          minimum: 0
+          description: Omit or 0 to promote every pair meeting the co-occurrence floor.
+        minCooccurrence:
+          type: integer
+          minimum: 1
+          default: 2
+      additionalProperties: true
+    GraphBuildResult:
+      type: object
+      required: [success, scope, entities, relations, entitiesScanned, elapsedMs]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scope:
+          type: string
+        entities:
+          type: integer
+          description: Newly promoted entities.
+        relations:
+          type: integer
+          description: Newly inserted `co_occurs` relations.
+        entitiesScanned:
+          type: integer
+        elapsedMs:
+          type: integer
+      additionalProperties: true
+    ScopeDocumentSummary:
+      type: object
+      required: [sourceUri, filename, title, sourceType, format, chunkCount, totalBytes, recordedAt]
+      properties:
+        sourceUri:
+          type: string
+        filename:
+          type: string
+        title:
+          type: string
+        sourceType:
+          type: string
+          enum: [upload, github, api]
+        format:
+          type: string
+        chunkCount:
+          type: integer
+        totalBytes:
+          type: integer
+        recordedAt:
+          type: integer
+      additionalProperties: false
+    DocumentsResult:
+      type: object
+      required: [success, scopeId, total, offset, limit, documents]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scopeId:
+          type: string
+        total:
+          type: integer
+        offset:
+          type: integer
+        limit:
+          type: integer
+        documents:
+          type: array
+          items:
+            $ref: "#/components/schemas/ScopeDocumentSummary"
+      additionalProperties: true
+    DocumentDeleteRequest:
+      type: object
+      required: [sourceUri]
+      properties:
+        scope:
+          type: string
+        sourceUri:
+          type: string
+        reason:
+          type: string
+      additionalProperties: true
+    ForgetBySourceRequest:
+      type: object
+      required: [sourcePrefix]
+      properties:
+        scope:
+          type: string
+        sourcePrefix:
+          type: string
+          description: Prefix match on `source_uri` (`sourceUri` accepted).
+        reason:
+          type: string
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 50000
+      additionalProperties: true
+    ForgetBySourceResult:
+      type: object
+      required: [success, scopeId, sourcePrefix, matched, retracted, failed, evidenceIds]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scopeId:
+          type: string
+        sourcePrefix:
+          type: string
+        matched:
+          type: integer
+        retracted:
+          type: integer
+        failed:
+          type: integer
+        evidenceIds:
+          type: array
+          items:
+            type: string
+      additionalProperties: true
+    EvidenceGetResult:
+      type: object
+      required: [success, evidence]
+      properties:
+        success:
+          type: boolean
+          const: true
+        evidence:
+          $ref: "#/components/schemas/EvidenceRecord"
+      additionalProperties: false
+    EvidenceBySourceResult:
+      type: object
+      required: [success, scope, sourceUri, items]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scope:
+          type: string
+        sourceUri:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/EvidenceRecord"
+      additionalProperties: false
+    ScopeStatsResult:
+      type: object
+      required: [success, scopes]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scopes:
+          type: array
+          items:
+            type: object
+            required: [id, name, kind, counts]
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+              kind:
+                type: string
+              counts:
+                type: object
+                required: [evidence, beliefs, contested, retractedEvidence, entities, relations]
+                properties:
+                  evidence:
+                    type: integer
+                  beliefs:
+                    type: integer
+                  contested:
+                    type: integer
+                  retractedEvidence:
+                    type: integer
+                  entities:
+                    type: integer
+                  relations:
+                    type: integer
+                additionalProperties: false
+            additionalProperties: true
+      additionalProperties: true
+    ApiKeyRecord:
+      type: object
+      required: [id, name, keyPrefix, role, scopes, principalId, isActive, requestCount, createdAt]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        keyPrefix:
+          type: string
+          description: Non-secret display prefix (first 16 characters), e.g. `cortex_ro_01H8ZQ`.
+        role:
+          type: string
+          enum: [read, ingest, write, admin]
+        scopes:
+          type: array
+          items:
+            type: string
+          description: Scope allowlist; `["*"]` means every scope.
+        principalId:
+          type: string
+        isActive:
+          type: boolean
+        requestCount:
+          type: integer
+        lastUsedAt:
+          type: [integer, "null"]
+        createdAt:
+          type: integer
+        revokedAt:
+          type: [integer, "null"]
+      additionalProperties: false
+    ApiKeyCreateRequest:
+      type: object
+      required: [name, role]
+      properties:
+        name:
+          type: string
+          maxLength: 120
+        role:
+          type: string
+          enum: [read, ingest, write, admin]
+        scopes:
+          type: array
+          items:
+            type: string
+        principalId:
+          type: string
+      additionalProperties: false
+    ApiKeyUpdateRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        role:
+          type: string
+          enum: [read, ingest, write, admin]
+        scopes:
+          type: array
+          items:
+            type: string
+        isActive:
+          type: boolean
+      additionalProperties: false
+    ApiKeyListResult:
+      type: object
+      required: [success, keys]
+      properties:
+        success:
+          type: boolean
+          const: true
+        keys:
+          type: array
+          items:
+            $ref: "#/components/schemas/ApiKeyRecord"
+      additionalProperties: false
+    ApiKeyCreateResult:
+      type: object
+      required: [success, key, record]
+      properties:
+        success:
+          type: boolean
+          const: true
+        key:
+          type: string
+          description: The raw secret. Returned exactly once; only its SHA-256 hash is stored.
+        record:
+          $ref: "#/components/schemas/ApiKeyRecord"
+      additionalProperties: false
+    ApiKeyRecordResult:
+      type: object
+      required: [success, record]
+      properties:
+        success:
+          type: boolean
+          const: true
+        record:
+          $ref: "#/components/schemas/ApiKeyRecord"
+      additionalProperties: false
+    GitHubConnection:
+      type: object
+      required: [id, scopeId, name, repoUrl, branch, globs, hasToken, autoSyncMinutes, lastStatus, documentCount, createdAt]
+      properties:
+        id:
+          type: string
+        scopeId:
+          type: string
+        name:
+          type: string
+        repoUrl:
+          type: string
+        branch:
+          type: string
+        globs:
+          type: array
+          items:
+            type: string
+        hasToken:
+          type: boolean
+          description: Whether an encrypted repository token is stored; the token is never returned.
+        autoSyncMinutes:
+          type: integer
+          description: "`0` means manual sync only."
+        lastCommitSha:
+          type: string
+        lastSyncedAt:
+          type: integer
+        lastStatus:
+          type: string
+          enum: [idle, syncing, ok, error]
+        lastError:
+          type: string
+        documentCount:
+          type: integer
+        createdAt:
+          type: integer
+      additionalProperties: false
+    GitHubConnectionList:
+      type: object
+      required: [success, connections]
+      properties:
+        success:
+          type: boolean
+          const: true
+        connections:
+          type: array
+          items:
+            $ref: "#/components/schemas/GitHubConnection"
+      additionalProperties: false
+    GitHubConnectionResult:
+      type: object
+      required: [success, connection]
+      properties:
+        success:
+          type: boolean
+          const: true
+        connection:
+          $ref: "#/components/schemas/GitHubConnection"
+      additionalProperties: false
+    GitHubConnectionCreateRequest:
+      type: object
+      required: [repoUrl]
+      properties:
+        scope:
+          type: string
+        name:
+          type: string
+        repoUrl:
+          type: string
+        branch:
+          type: string
+        globs:
+          type: array
+          items:
+            type: string
+        token:
+          type: string
+          description: Optional PAT, encrypted at rest and never returned.
+        autoSyncMinutes:
+          type: integer
+          minimum: 0
+        allowLocalRepo:
+          type: boolean
+          description: Honoured only when the daemon was started with `allowLocalRepos`.
+      additionalProperties: true
+    GitHubConnectionUpdateRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        branch:
+          type: string
+        globs:
+          type: array
+          items:
+            type: string
+        token:
+          type: [string, "null"]
+          description: A string replaces the token; null clears it.
+        autoSyncMinutes:
+          type: integer
+          minimum: 0
+      additionalProperties: false
+    GitHubSyncResult:
+      type: object
+      required: [connectionId, scopeId, commitSha, filesScanned, filesIngested, filesSkipped, filesForgotten, evidenceCount, elapsedMs]
+      properties:
+        connectionId:
+          type: string
+        scopeId:
+          type: string
+        commitSha:
+          type: string
+        filesScanned:
+          type: integer
+        filesIngested:
+          type: integer
+        filesSkipped:
+          type: integer
+        filesForgotten:
+          type: integer
+        evidenceCount:
+          type: integer
+        elapsedMs:
+          type: integer
+      additionalProperties: false
+    GitHubSyncResponse:
+      type: object
+      required: [success, result, connection]
+      properties:
+        success:
+          type: boolean
+          const: true
+        result:
+          $ref: "#/components/schemas/GitHubSyncResult"
+        connection:
+          $ref: "#/components/schemas/GitHubConnection"
+      additionalProperties: false
+    DeleteResult:
+      type: object
+      required: [success, deleted]
+      properties:
+        success:
+          type: boolean
+          const: true
+        deleted:
+          type: boolean
+          const: true
+      additionalProperties: false
+    IngestBatchRequest:
+      type: object
+      required: [files]
+      properties:
+        scopeId:
+          type: string
+        chunk:
+          type: boolean
+          default: false
+        files:
+          type: array
+          items:
+            type: object
+            required: [name]
+            properties:
+              name:
+                type: string
+              text:
+                type: string
+              contentBase64:
+                type: string
+            additionalProperties: false
+      additionalProperties: false
+    IngestDirRequest:
+      type: object
+      required: [path]
+      properties:
+        path:
+          type: string
+          description: Directory under an allowlisted root.
+        scopeId:
+          type: string
+        chunk:
+          type: boolean
+          default: false
+      additionalProperties: false
+    IngestAccepted:
+      type: object
+      required: [success, jobId, accepted, bytes, status]
+      properties:
+        success:
+          type: boolean
+          const: true
+        jobId:
+          type: string
+        accepted:
+          type: integer
+        bytes:
+          type: integer
+        status:
+          type: string
+          enum: [queued, running, completed, failed]
+        path:
+          type: string
+          description: Canonical directory path (directory ingest only).
+      additionalProperties: false
+    IngestJob:
+      type: object
+      required: [id, kind, status, scopeId, totalFiles, accepted, processedFiles, evidenceCount, failedFiles, duplicateFiles, blockedFiles, bytes, createdAt, errors]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [upload, directory]
+        status:
+          type: string
+          enum: [queued, running, completed, failed]
+        scopeId:
+          type: string
+        totalFiles:
+          type: integer
+        accepted:
+          type: integer
+        processedFiles:
+          type: integer
+        evidenceCount:
+          type: integer
+        failedFiles:
+          type: integer
+        duplicateFiles:
+          type: integer
+        blockedFiles:
+          type: integer
+        bytes:
+          type: integer
+        createdAt:
+          type: integer
+        startedAt:
+          type: integer
+        finishedAt:
+          type: integer
+        sourcePath:
+          type: string
+        errors:
+          type: array
+          items:
+            type: object
+            required: [filename, message]
+            properties:
+              filename:
+                type: string
+              message:
+                type: string
+            additionalProperties: false
+        graphEntities:
+          type: integer
+        graphRelations:
+          type: integer
+        graphBuildElapsedMs:
+          type: integer
+        graphBuildError:
+          type: string
+      additionalProperties: false
+    IngestJobResult:
+      allOf:
+        - $ref: "#/components/schemas/IngestJob"
+        - type: object
+          required: [success]
+          properties:
+            success:
+              type: boolean
+              const: true
+    IngestJobList:
+      type: object
+      required: [success, jobs]
+      properties:
+        success:
+          type: boolean
+          const: true
+        jobs:
+          type: array
+          items:
+            $ref: "#/components/schemas/IngestJob"
       additionalProperties: false

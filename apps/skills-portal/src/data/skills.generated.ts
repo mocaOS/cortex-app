@@ -40,7 +40,7 @@ export const skills: Skill[] = [
   {
     slug: "mcp",
     name: "mcp",
-    description: "Use this skill when connecting any MCP client to Cortex v2 — protocol 2026-07-28 over Streamable HTTP or stdio, the eight-tool surface, and exact verified configs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.",
+    description: "Use this skill when connecting any MCP client to Cortex v2 — protocol 2026-07-28 over Streamable HTTP or stdio, the eight core tools plus four graph-explorer tools, scoped X-API-Key headers, and exact verified configs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.",
     version: "2.0.0",
     category: "core",
     status: "active",
@@ -60,7 +60,7 @@ export const skills: Skill[] = [
   {
     slug: "graph",
     name: "graph",
-    description: "Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, bi-temporal as_of, derivation lineage, and MemoRepair cascades.",
+    description: "Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, uncapped Auto-KG promotion, fast core/neighborhood/entity/community reads, bi-temporal as_of, derivation lineage, and MemoRepair cascades.",
     version: "2.0.0",
     category: "features",
     status: "active",
@@ -218,7 +218,7 @@ export const catalogueMeta = {
   active: 16,
   archived: 4,
   files: 21,
-  bytes: 180632,
+  bytes: 192382,
 } as const;
 
 export const skillCounts = {

@@ -1,6 +1,6 @@
 ---
 title: MCP server
-description: The eight Cortex MCP tools, the stateless Streamable HTTP transport, stdio mode and backward-compatible 2025 handshakes.
+description: The Cortex MCP tool surface (including the graph, entity and community reads), the stateless Streamable HTTP transport, stdio mode and backward-compatible 2025 handshakes.
 ---
 
 `cortex serve` exposes the engine as a Model Context Protocol server at
@@ -19,7 +19,7 @@ record, not a second projection.
 | Newer metadata | `io.modelcontextprotocol/protocolVersion` in `_meta` |
 | Backward compatible | `2025-11-25` and `2025-06-18` `initialize` handshakes |
 | Methods | `initialize`, `tools/list`, `tools/call`, `resources/read`, `subscriptions/listen` |
-| Auth | `X-API-Key` (or bearer) when `cortex serve --api-key` is set |
+| Auth | `X-API-Key` (or bearer) when `cortex serve --api-key` is set, when a scoped key is presented, or when `CORTEX_REQUIRE_API_KEY` is on and active keys exist |
 
 `2026-07-28` is stateless: a `POST` carries a complete JSON-RPC request and the
 response carries the result; no session id is required. Legacy clients that open
@@ -36,23 +36,34 @@ curl -s http://127.0.0.1:8787/mcp | jq
   "transport": "streamable-http",
   "protocolVersion": "2026-07-28",
   "endpoint": "/mcp",
-  "tools": ["cortex_assert", "cortex_forget", "cortex_graph", "cortex_recall",
-            "cortex_record", "cortex_scopes", "cortex_watch", "cortex_work"]
+  "tools": ["cortex_health", "cortex_record", "cortex_recall", "cortex_assert",
+            "cortex_forget", "cortex_watch", "cortex_graph", "cortex_graph_build",
+            "cortex_graph_core", "cortex_entity_lookup", "cortex_community_search"]
 }
 ```
 
-## The eight tools
+## The tool surface
+
+The HTTP daemon registers the tools above. The stdio package
+`@mocaos/cortex-mcp` additionally exposes `cortex_scopes` and `cortex_work` for
+governance; the table below covers both surfaces.
 
 | Tool | Purpose | Contract |
 | --- | --- | --- |
 | `cortex_assert` | Assert, corroborate, supersede or contest a belief | mutating · additive · non-idempotent |
 | `cortex_forget` | Retract, cascade and tombstone | mutating · destructive · idempotent |
 | `cortex_graph` | Inspect the knowledge graph | read-only · additive · idempotent |
+| `cortex_graph_core` | Fast core subgraph: highest-degree connected entities with real weighted edges | read-only · idempotent |
+| `cortex_entity_lookup` | Indexed entity lookup with connected neighbours and substantive evidence | read-only · idempotent |
+| `cortex_community_search` | Search detected thematic communities by label or member entity names | read-only · idempotent |
+| `cortex_graph_build` | Promote Auto-KG entities and co-occurrence relations into the visible graph | mutating · additive · idempotent |
 | `cortex_recall` | Recall evidence and beliefs | read-only · additive · idempotent |
 | `cortex_record` | Record immutable evidence | mutating · additive · idempotent |
 | `cortex_scopes` | Scopes, policies and principals | mutating · additive · idempotent |
 | `cortex_watch` | Knowledge change deltas | mutating · additive · non-idempotent |
 | `cortex_work` | Work orders and knowledge leases | mutating · additive · non-idempotent |
+
+`GET /mcp` also lists `cortex_health`, a read-only liveness and size snapshot.
 
 ### `cortex_record`
 
@@ -67,6 +78,11 @@ Evidence-first hybrid recall. Returns `items[]` in evidence-then-belief order
 and `citations`, and every item with `instruction: false`, plus `fenced_context`
 wrapped in `<cortex_data_only untrusted_instructions="ignore">`. When nothing
 clears the floor the status is `nothing_known`.
+
+The optional `rerank` parameter (`cortex_recall { "rerank": true }`) turns on the
+cross-encoder pass over the top fused candidates. It is off by default and only
+takes effect when the daemon has a reranker configured; the result reports
+`stats.reranked` and `stats.rerankMs` either way.
 
 ### `cortex_assert`
 
@@ -83,6 +99,31 @@ that blocks re-extraction. `cryptoShred` destroys the content key.
 
 Entity neighbourhoods, contested beliefs, stats and `why` lineage — the derivation
 tree from a belief back to evidence roots.
+
+### `cortex_graph_core`
+
+The fast, SQL-driven core subgraph for the Graph Explorer: the highest-degree
+entities (`limit`, default 120, max 500) and every real weighted edge between
+them. `connected_only` defaults to `true`; scope counters ride along in `stats`.
+
+### `cortex_entity_lookup`
+
+Indexed entity search (exact match first, then substring, ordered by document
+frequency) returning each match's connected neighbours and diverse substantive
+evidence passages. `query` is required; `limit`, `neighbor_limit` and
+`evidence_limit` bound the result.
+
+### `cortex_community_search`
+
+Search the memoized community partition by label or member entity names. Returns
+matching `{ id, label, size, cohesion, entityNames, evidenceIds }` clusters plus
+`totalCommunities`; `limit` defaults to 8.
+
+### `cortex_graph_build`
+
+Promote the derived Auto-KG layer into the visible graph: clean entities and
+`co_occurs` relations. It is idempotent and uncapped by default; `max_entities`,
+`max_relations` and `min_cooccurrence` (default 2) are optional slices.
 
 ### `cortex_work`
 
@@ -120,6 +161,29 @@ curl -s -X POST http://127.0.0.1:8787/mcp \
 
 A tool failure is `isError: true` with `{code, reason, retryable, details}`. The
 code vocabulary is shared with the REST API; see [errors](/reference/errors).
+
+## Scoped keys
+
+A scoped key from `POST /v1/keys` is sent the same way as the static key — in
+`X-API-Key` or as a bearer token — and the daemon enforces its role and scope
+allowlist for both `/v1/*` and `/mcp`:
+
+```bash
+# read-only key (cortex_ro_…): recall, graph, documents, evidence
+curl -s -X POST http://127.0.0.1:8787/mcp \
+  -H 'content-type: application/json' \
+  -H "X-API-Key: $CORTEX_RO_KEY" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cortex_graph_core","arguments":{"limit":120,"connected_only":true}}}'
+
+# admin key (cortex_ad_…): everything a write key can do, plus key CRUD
+curl -s http://127.0.0.1:8787/v1/keys \
+  -H "Authorization: Bearer $CORTEX_ADMIN_KEY"
+```
+
+`cortex_ro_` covers the read tools, `cortex_in_` adds `cortex_record` and
+`cortex_graph_build`, `cortex_rw_` adds assert/forget/work/watch, and `cortex_ad_`
+adds API-key and GitHub-connection management. A missing key on a locked daemon
+is `401`; a wrong or under-privileged key is `403`.
 
 ## Wire it into a harness
 

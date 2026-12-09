@@ -1,7 +1,7 @@
 ---
 name: graph
 version: "2.0.0"
-description: Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, bi-temporal as_of, derivation lineage, and MemoRepair cascades.
+description: Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, uncapped Auto-KG promotion, fast core/neighborhood/entity/community reads, bi-temporal as_of, derivation lineage, and MemoRepair cascades.
 category: features
 status: active
 license: Apache-2.0
@@ -129,6 +129,41 @@ Response:
 Rules for consumers: render `standing` on every belief, `source_class` on every evidence
 node, and `edge_strength` on derivation edges. A UI that hides contention is worse than
 no UI.
+
+## Interactive graph surfaces
+
+The full graph is promoted; the explorer never loads it all at once. Five reads back the
+`/ui` Graph step and the matching MCP tools:
+
+- **Uncapped Auto-KG promotion — `POST /v1/graph/build`.** Lifts every clean
+  auto-extracted entity name and every co-occurrence pair at or above
+  `minCooccurrence` (default `2`) into `entities`/`relations`. Omit `maxEntities` and
+  `maxRelations` to promote the whole scope; set them only when you want a smaller
+  slice. Idempotent, batched SQL, no LLM. Role: `ingest`.
+- **Fast core subgraph — `GET /v1/graph/core?scope=&limit=120&connectedOnly=true`.**
+  Top entities by relation degree (`docFreq` tiebreaker), all edges between them, and
+  lightweight counters. `limit` caps at 500; `connectedOnly=true` drops isolated nodes
+  so the canvas draws real weighted edges instead of disconnected dust.
+- **Lazy neighborhood — `GET /v1/graph/neighborhood?scope=&entityId=|entity=&limit=30&existingIds=`**
+  One-hop expansion around one node: its metadata, top connected neighbours, weighted
+  edges (including cross-edges to `existingIds` already on the canvas), and up to 8
+  diverse source documents with snippets.
+- **Entity lookup — `GET /v1/graph/entity?scope=&q=&limit=&neighborLimit=&evidenceLimit=`**
+  Indexed search: exact match first, then substring, ordered by `docFreq`; returns
+  neighbours plus diverse evidence passages.
+- **Community search — `GET /v1/graph/communities/search?scope=&q=&limit=`** Memoized
+  thematic clusters with `id`, `label`, `size`, `cohesion`, `entityNames`, `evidenceIds`.
+
+```bash
+curl "http://127.0.0.1:8787/v1/graph/core?scope=team_platform&connectedOnly=true&limit=120"
+curl "http://127.0.0.1:8787/v1/graph/neighborhood?scope=team_platform&entity=checkout"
+curl -X POST http://127.0.0.1:8787/v1/graph/build \
+  -H "X-API-Key: $CORTEX_API_KEY" -d '{"scope":"team_platform"}'
+```
+
+The core response targets `< 60 KB` and `< 100 ms` on a 50k-entity / 500k-relation
+graph; the neighborhood targets `< 30 ms`. Both are SQL-selected, so a large scope never
+crosses the JS bridge just to be sorted in memory.
 
 ## Personalized PageRank in recall
 
@@ -272,6 +307,10 @@ a key with both scopes and an explicit `scope_ids` list.
 | Knob | Default | Effect |
 |---|---|---|
 | `depth` | 2 (query), 3 (`why`) | Fan-out; cost grows fast |
+| core `limit` | 120 (max 500) | Node budget for the explorer's first paint |
+| `connectedOnly` (core) | true | Drop isolated nodes so only real edges render |
+| neighborhood `limit` | 30 (max 100) | One-hop fan-out per click |
+| Auto-KG `minCooccurrence` | 2 | Pairs below this are not promoted as relations |
 | `as_of` | now | Bi-temporal filter on `valid_at` |
 | `include_evidence` | true for `why`, false otherwise | Payload size |
 | `k` (recall) | 8 | Seeds and fused result count |
@@ -286,6 +325,8 @@ a key with both scopes and an explicit `scope_ids` list.
 | Symptom | Cause | Fix |
 |---|---|---|
 | Empty subgraph for a text query | Seeds must be ids | Recall first, then seed with returned ids |
+| Core graph empty or all isolated | Nothing promoted yet | `POST /v1/graph/build`, or finish an ingest/GitHub sync |
+| Entity lookup finds nothing | Name differs from the stored alias | Try a substring, or add aliases at assert time |
 | Beliefs missing after a forget | Retracted by cascade | Inspect `survived` vs `invalidated` |
 | `derivation_scope_mismatch` | Cross-scope assert | Record the parent evidence in the same scope |
 | Duplicate entities | No alias set, or merge needed | Add aliases at assert time, or curator merge |

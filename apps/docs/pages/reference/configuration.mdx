@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: Every CORTEX_* environment variable Cortex reads — identity, access, embedder, reranker, decision model, builder and retrieval knobs.
+description: Every CORTEX_* environment variable Cortex reads — identity, access, ingest, embedder, reranker, decision model, builder and retrieval knobs.
 ---
 
 Cortex is configured by environment and flags, never by a config file or a
@@ -31,14 +31,36 @@ silently replaced — a corrupt file is an error to restore, not regenerate.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CORTEX_API_KEY` | unset | Key required by `cortex serve --api-key`; also the peer key for `cortex sync` |
+| `CORTEX_API_KEY` | unset | Key required by `cortex serve --api-key`; also the peer key for `cortex sync`. A valid scoped key from `POST /v1/keys` is accepted in its place |
+| `CORTEX_REQUIRE_API_KEY` | unset | `on`/`true`/`1`/`yes` refuses unauthenticated `/v1/*` and `/mcp` requests once at least one active scoped key exists |
 | `CORTEX_CURATOR_TOKEN` | unset | Separate human/curator credential for `POST /v1/approve` |
 | `CORTEX_CURATOR_ID` | `human:curator` | Principal recorded as the approver for `approve` and `showcase` |
+| `CORTEX_DATA_KEY` | daemon identity key | Optional key material for encrypting stored GitHub repository tokens at rest (SHA-256 hashed to 32 bytes); set it to keep tokens readable across identity rotation |
 
 The two credentials are deliberately distinct: an agent key can write evidence
 and assertions but can never approve a belief. On loopback with no key, the
 request is the implicit owner; binding past loopback without a key is an operator
 choice, not a default.
+
+Scoped keys carry a role prefix — `cortex_ro_` (read), `cortex_in_` (ingest),
+`cortex_rw_` (write) and `cortex_ad_` (admin) — plus an optional scope allowlist.
+`CORTEX_REQUIRE_API_KEY` is the switch that turns "keys exist" into "keys are
+mandatory" for every `/v1/*` route and `POST /mcp`. Without active keys and
+without `CORTEX_API_KEY`, first-run loopback stays open.
+
+## Ingest directories
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CORTEX_INGEST_DIR` | `/data:/data/imports` | Extra allowlisted root(s) for server-side `POST /v1/ingest/dir`, colon-separated (POSIX path list) |
+
+Server-side directory ingest only reads paths inside an allowlisted root. The
+built-in roots `/data` and `/data/imports` are always allowed; `CORTEX_INGEST_DIR`
+adds more (for example `/srv/knowledge:/mnt/imports`). Paths are canonicalized
+and must not escape a root; anything else is refused with
+`ingest.path_not_allowed`. A directory walk stops above 10,000 files, and files
+above 20 MB or a batch above 250 MB in total are skipped or refused rather than
+truncated.
 
 ## Embedder
 

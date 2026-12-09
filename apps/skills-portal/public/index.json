@@ -8,8 +8,8 @@
     "entry": "/SKILL.md",
     "url": "https://cortexskills.org/SKILL.md",
     "path": "/SKILL.md",
-    "sha256": "217846570d94b9e6a2b661e6259830ed65111237eda3e2aeb9b7c59fb1b3ed0a",
-    "bytes": 7760
+    "sha256": "fadfe11e19673b516c7e42b0f477d662f3b983a71e1a3ba7a1fe00ae215d1799",
+    "bytes": 7934
   },
   "skills": [
     {
@@ -24,8 +24,8 @@
       "files": [
         {
           "path": "/auth/SKILL.md",
-          "sha256": "d14748c28f1ccba8e0b63ebd8eb39a134b562520da5f6775f45ed80d43db95ac",
-          "bytes": 8442
+          "sha256": "2d4b5c0cc50820d28d19ce1b9f8062418ac00d7d7b3ad91c03223323f8f62761",
+          "bytes": 10717
         }
       ]
     },
@@ -100,7 +100,7 @@
     {
       "slug": "graph",
       "name": "graph",
-      "description": "Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, bi-temporal as_of, derivation lineage, and MemoRepair cascades.",
+      "description": "Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, uncapped Auto-KG promotion, fast core/neighborhood/entity/community reads, bi-temporal as_of, derivation lineage, and MemoRepair cascades.",
       "version": "2.0.0",
       "category": "features",
       "status": "active",
@@ -109,8 +109,8 @@
       "files": [
         {
           "path": "/graph/SKILL.md",
-          "sha256": "cdd13c03407ffdd1b8042b8add34f38f249a7ddef4e21e6e3fe3b3690a230123",
-          "bytes": 12788
+          "sha256": "edea7a9daa295efe5c6b31f79d884fdea85182711d5a03a64bec593a47a25048",
+          "bytes": 15534
         }
       ]
     },
@@ -134,7 +134,7 @@
     {
       "slug": "mcp",
       "name": "mcp",
-      "description": "Use this skill when connecting any MCP client to Cortex v2 — protocol 2026-07-28 over Streamable HTTP or stdio, the eight-tool surface, and exact verified configs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.",
+      "description": "Use this skill when connecting any MCP client to Cortex v2 — protocol 2026-07-28 over Streamable HTTP or stdio, the eight core tools plus four graph-explorer tools, scoped X-API-Key headers, and exact verified configs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.",
       "version": "2.0.0",
       "category": "core",
       "status": "active",
@@ -143,8 +143,8 @@
       "files": [
         {
           "path": "/mcp/SKILL.md",
-          "sha256": "dbc4d2ff37790404ad905e936ec4c7c77286c650d76d5084c92fe58284ffdbc2",
-          "bytes": 10687
+          "sha256": "c8ec2ee6705b0eebb35accc73367974250ce714bf79302138c94f7587cdac8af",
+          "bytes": 13399
         }
       ]
     },
@@ -245,8 +245,8 @@
       "files": [
         {
           "path": "/search/SKILL.md",
-          "sha256": "f38a16538b3023e9111be049ddeec016f05e07fdf7b2e57675da53ff5a454ecc",
-          "bytes": 11977
+          "sha256": "84486f7998f1e236b2c23a3bdfb6b0fa50652243858e6243317763685fcd5410",
+          "bytes": 13572
         }
       ]
     },
@@ -262,8 +262,8 @@
       "files": [
         {
           "path": "/setup/SKILL.md",
-          "sha256": "9bfe94d7e6de9ad079942acb8c95979b8e4a3c7f2ca0b27d631ff84cf67f95ec",
-          "bytes": 12066
+          "sha256": "072514f02f25bcec80aa9dd575fad3ec7053a8ea0e9694830f936b577dae9bf4",
+          "bytes": 14314
         }
       ]
     },
@@ -353,6 +353,6 @@
     "active": 16,
     "archived": 4,
     "files": 21,
-    "bytes": 180632
+    "bytes": 192382
   }
 }

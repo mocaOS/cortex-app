@@ -10,8 +10,10 @@ the [API reference](/api).
 
 Base URL: `http://127.0.0.1:8787`. With `cortex serve --api-key`, send
 `X-API-Key: <key>` (or `Authorization: Bearer <key>`) on every `/v1/*` request.
-On loopback with no key configured, the request is the implicit owner. `POST
-/v1/approve` uses a separate `X-Curator-Token` credential.
+Scoped keys minted through `POST /v1/keys` use the same headers, and a presented
+key is always verified against its role and scope allowlist. On loopback with no
+key configured, the request is the implicit owner. `POST /v1/approve` uses a
+separate `X-Curator-Token` credential.
 
 ## Route table
 
@@ -32,8 +34,36 @@ On loopback with no key configured, the request is the implicit owner. `POST
 | `POST` | `/v1/recall` | Evidence-first hybrid recall |
 | `POST` | `/v1/assert` | Assert, corroborate, supersede or contest a belief |
 | `POST` | `/v1/forget` | Retract with a value-keyed tombstone |
+| `POST` | `/v1/forget/by-source` | Retract every active chunk under one source prefix |
 | `POST` | `/v1/watch` | Create a watch, intent or handoff |
 | `POST` | `/v1/graph` | The same graph query as the `GET` form |
+| `GET` | `/v1/graph/core` | Fast core subgraph: highest-degree entities and real edges |
+| `GET` | `/v1/graph/neighborhood` | One-hop expansion around an entity |
+| `GET` | `/v1/graph/entity` | Indexed entity lookup with neighbours and evidence |
+| `POST` | `/v1/graph/entity` | The same lookup with a JSON body |
+| `GET` | `/v1/graph/communities/search` | Search detected thematic communities |
+| `POST` | `/v1/graph/communities/search` | The same search with a JSON body |
+| `POST` | `/v1/graph/communities/analyze` | Community size distribution per threshold |
+| `POST` | `/v1/graph/build` | Promote Auto-KG entities and relations (idempotent) |
+| `GET` | `/v1/documents` | Paginated, searchable source documents |
+| `DELETE` | `/v1/documents` | Retract every chunk of one document |
+| `GET` | `/v1/evidence` | Read one evidence record by id |
+| `GET` | `/v1/evidence/by-source` | Active evidence for one source URI |
+| `GET` | `/v1/scopes/stats` | Per-scope record counts |
+| `GET` | `/v1/keys` | List scoped API keys (never the secret) |
+| `POST` | `/v1/keys` | Mint a scoped API key, secret returned once |
+| `PATCH` | `/v1/keys/{id}` | Rename, re-scope or disable a key |
+| `DELETE` | `/v1/keys/{id}` | Revoke a key |
+| `GET` | `/v1/sources/github` | List GitHub repository connections |
+| `POST` | `/v1/sources/github` | Create a connection |
+| `GET` | `/v1/sources/github/{id}` | Read one connection |
+| `PATCH` | `/v1/sources/github/{id}` | Update branch, globs, token or auto-sync |
+| `POST` | `/v1/sources/github/{id}/sync` | Run one repository sync now |
+| `DELETE` | `/v1/sources/github/{id}` | Delete a connection and its clone |
+| `POST` | `/v1/ingest/batch` | Upload a batch of files (accepted `202`) |
+| `POST` | `/v1/ingest/dir` | Ingest an allowlisted server directory (`202`) |
+| `GET` | `/v1/ingest/status` | One ingest job by id |
+| `GET` | `/v1/ingest/jobs` | Recent ingest jobs |
 | `POST` | `/v1/work` | Create, claim or submit a work order |
 | `POST` | `/v1/scopes` | Create a scope |
 | `POST` | `/v1/approve` | Approve one exact `payloadHash` with a curator credential |
@@ -43,6 +73,96 @@ On loopback with no key configured, the request is the implicit owner. `POST
 `/ui` is mounted before `X-API-Key` enforcement so a browser can open the
 Inspector without an agent key; the approval action still requires the curator
 credential.
+
+## Documents
+
+`GET /v1/documents?scope=&q=&sourceType=&limit=&offset=` groups active evidence by
+`source_uri` and returns real documents — `sourceUri`, `filename`, `title`,
+`sourceType` (`upload` | `github` | `api`), `format`, `chunkCount`, `totalBytes`
+and `recordedAt` — with `total`, `offset` and `limit` for paging. `limit` defaults
+to 50 and is capped at 200.
+
+`DELETE /v1/documents` takes `{ "sourceUri": "upload://handbook.md", "reason"?: "…" }`
+and retracts every active chunk of that document through `forgetBySourcePrefix`,
+so tombstones, derivation repair and the audit chain apply exactly as they do for
+a single forget.
+
+Reading raw evidence stays available: `GET /v1/evidence?id=<evidenceId>` returns
+one record, and `GET /v1/evidence/by-source?scope=&sourceUri=&limit=` lists the
+active chunks for one source.
+
+## GitHub sources
+
+Repository connections are first-class. `POST /v1/sources/github` accepts
+`repoUrl` (required), plus optional `scope`, `name`, `branch`, `globs`, `token`
+and `autoSyncMinutes` (`0` means manual only). The token is encrypted at rest and
+never returned; the response reports `hasToken: true` instead.
+
+`GET /v1/sources/github` lists connections, `GET`/`PATCH`/`DELETE
+/v1/sources/github/{id}` read, update or remove one, and `POST
+/v1/sources/github/{id}/sync` runs one sync now. A sync clones shallowly into
+`<dataDir>/repos/<id>`, ingests new or changed files as
+`github://<owner>/<repo>/<path>`, forgets deleted files and promotes the new
+Auto-KG layer, returning `filesScanned`, `filesIngested`, `filesForgotten`,
+`evidenceCount` and `commitSha`. Connections with `autoSyncMinutes > 0` are
+picked up by a background scheduler.
+
+## Scoped API keys
+
+Keys are minted through `POST /v1/keys` with `{ "name", "role", "scopes"?, "principalId"? }`.
+The role fixes the prefix and the permission floor:
+
+| Role | Prefix | Grants |
+| --- | --- | --- |
+| `read` | `cortex_ro_` | recall, graph, documents, evidence, MCP read tools |
+| `ingest` | `cortex_in_` | read plus record, batch/dir ingest and GitHub sync |
+| `write` | `cortex_rw_` | ingest plus assert, forget, work, watches, scopes |
+| `admin` | `cortex_ad_` | write plus key CRUD, approvals, GitHub connection CRUD, verification |
+
+The raw secret is returned once at creation (`201 { key, record }`); only its
+SHA-256 hash is stored. `record` carries `id`, `name`, `keyPrefix`, `role`,
+`scopes`, `principalId`, `isActive`, `requestCount`, `lastUsedAt` and
+`createdAt` — never the hash. `GET /v1/keys` lists records
+(`?includeRevoked=true` includes revoked ones), `PATCH /v1/keys/{id}` renames,
+changes role or scopes, or flips `isActive`, and `DELETE /v1/keys/{id}` revokes.
+Keys are accepted as `X-API-Key` or `Authorization: Bearer`; a present key is
+always verified, and `CORTEX_REQUIRE_API_KEY=on` makes a key mandatory once any
+active key exists.
+
+## Graph: core, neighbourhood, entity
+
+The interactive graph is a handful of cheap reads instead of one huge one.
+
+| Call | Returns |
+| --- | --- |
+| `GET /v1/graph/core?scope=&limit=&connectedOnly=` | Highest-degree connected entities, all edges between them, scope counters (`limit` 1–500, default 120; `connectedOnly` default `true`) |
+| `GET /v1/graph/neighborhood?scope=&entityId=` or `&entity=&limit=&existingIds=` | One-hop neighbours, weighted edges and up to 8 source documents around one entity |
+| `GET` / `POST` `/v1/graph/entity` | Indexed entity lookup (`query` required) with neighbours and diverse evidence |
+| `GET` / `POST` `/v1/graph/communities/search` | Memoized community search by label or member name |
+| `POST /v1/graph/communities/analyze` | Community counts per size threshold plus the largest communities |
+| `POST /v1/graph/build` | Idempotent promotion of Auto-KG entities and `co_occurs` relations |
+
+`existingIds` is a comma-separated list on the query form (or an array in a body)
+so cross-edges to nodes already on the canvas are returned too. `POST /v1/graph/build`
+accepts optional `maxEntities`, `maxRelations` and `minCooccurrence`; omitted
+means promote all clean entities and pairs meeting the co-occurrence floor.
+
+## Ingest
+
+Two fire-and-forget routes accept work and return `202` with a `jobId`; both
+promote the new Auto-KG layer when they finish.
+
+- `POST /v1/ingest/batch` takes `multipart/form-data` with one or more `files`
+  fields (optional `scopeId`, `chunk`) or JSON `{ files: [{ name, text | contentBase64 }], scopeId?, chunk? }`.
+  Files are capped at 20 MB each; a batch at 2,000 files and 250 MB total.
+- `POST /v1/ingest/dir` takes `{ path, scopeId?, chunk? }` and only reads inside
+  an allowlisted root — `/data`, `/data/imports` and any root in
+  `CORTEX_INGEST_DIR`. Escaping the allowlist is `ingest.path_not_allowed`.
+
+`GET /v1/ingest/status?jobId=` returns one job (`status`, `totalFiles`,
+`processedFiles`, `evidenceCount`, `failedFiles`, `duplicateFiles`,
+`blockedFiles`, `errors`); `GET /v1/ingest/jobs?limit=` returns the most recent
+jobs.
 
 ## Response shape
 

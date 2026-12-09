@@ -15,8 +15,9 @@ bound to a payload hash). The audit trail keeps all three distinct.
 
 ## What you probably got wrong
 
-1. **Permissions are not a role ladder.** A v2 key carries scopes and capabilities
-   (`read`, `record`, `assert`, `forget`, `approve`), not `read|manage`.
+1. **A key is a role plus a scope allowlist.** Roles rank `read < ingest < write <
+   admin`; `scopes` (`["*"]` or explicit ids) narrows where the key applies. There is
+   no v1 `read|manage` ladder.
 2. **Signing keys are Ed25519, not API keys.** `principal.key` signs records on the
    machine that recorded them; an API key only authorizes transport.
 3. **Agents cannot claim human authority.** `requireHumanApproval` scopes accept only an
@@ -63,37 +64,65 @@ is expected to run off-agent (a human console), not inside the agent's process.
   `keyId`. Old records keep verifying under the old key.
 - Never commit `principal.key`. It is gitignored by default.
 
-## API keys (hub mode)
+## Scoped API keys (hub mode)
 
-Local private instances need no API key. Hub mode requires one on every route.
+Local private instances need no API key. Hub mode, LAN exposure, and any instance
+holding active keys authenticate every `/v1/*` and `/mcp` request with a scoped key.
+The role is encoded in the key prefix, so a leaked string names its own blast radius:
+
+| Role | Key prefix | Grants |
+|---|---|---|
+| `read` | `cortex_ro_<48 hex>` | recall, graph reads, document list, evidence reads, read-only MCP tools |
+| `ingest` | `cortex_in_<48 hex>` | all `read` + record, batch and directory ingest, Graph Build, GitHub sync |
+| `write` | `cortex_rw_<48 hex>` | all `ingest` + assert, forget, work orders, watches, scope writes |
+| `admin` | `cortex_ad_<48 hex>` | all `write` + key CRUD, curator approvals, GitHub connection CRUD, verification |
+
+Only `sha256(rawKey)` and a 16-character `keyPrefix` are stored, so a database copy
+never yields a usable credential. The raw secret is returned exactly **once**, at
+creation. `scopes` is either `["*"]` or an explicit list of scope ids — a hard
+ceiling the model cannot widen by passing `scope_ids` in a request.
+
+Present the key with either header, never both:
 
 ```bash
-cortex keys create --name dashboards --scopes team_platform,team_release \
-  --capabilities read
-cortex keys create --name ingest-worker --scopes team_platform \
-  --capabilities record
-cortex keys create --name curator-console --scopes org_company \
-  --capabilities read,approve
-cortex keys list
-cortex keys revoke <key_id>
+curl -H "X-API-Key: $CORTEX_API_KEY" http://127.0.0.1:8787/v1/recall -d '{"query":"pricing"}'
+curl -H "Authorization: Bearer $CORTEX_API_KEY" http://127.0.0.1:8787/v1/recall -d '{"query":"pricing"}'
 ```
 
-| Capability | Grants |
-|---|---|
-| `read` | recall, graph, scopes list/get, watch |
-| `record` | record evidence |
-| `assert` | assert/corroborate/supersede/contest |
-| `forget` | tombstone + cascade |
-| `approve` | curator approval in `org` scopes |
-| `admin` | scope create/delete, key management, reindex |
+MCP clients put the same header in the HTTP transport config (`headers`), never in
+tool arguments. See `/mcp/SKILL.md`.
+
+### Key management (`/v1/keys`, admin role)
+
+| Route | Body | Effect |
+|---|---|---|
+| `GET /v1/keys` | — (`?includeRevoked=true` optional) | Metadata only: `id`, `name`, `keyPrefix`, `role`, `scopes`, `isActive`, `requestCount`, `lastUsedAt`; never the secret |
+| `POST /v1/keys` | `{ name, role, scopes, principalId? }` | Mint a key; the response carries the raw secret once plus the record |
+| `PATCH /v1/keys/:id` | `{ name?, role?, scopes?, isActive? }` | Rename, re-role, re-scope, enable or disable |
+| `DELETE /v1/keys/:id` | — | Revoke and remove; later calls with it fail closed |
+
+`principalId` binds a key to a signing principal so records written through it carry
+that identity; omit it for read-only or shared keys. `/ui` → **API Keys** (Step 3)
+wraps the same routes and shows a copyable MCP/curl snippet per key.
+
+The institutional pattern that scales:
+
+- one `cortex_ro_` key for public apps, readers, and docs sites;
+- one `cortex_in_` or `cortex_rw_` key per automated ingest or submission pipeline;
+- one `cortex_ad_` key held by the operator surface to mint and rotate per-member,
+  per-agent, or per-service keys.
 
 Rules:
 
-- One key per role, not per agent. Rotate on role change.
-- A key's `allowedScopes` is a hard ceiling; the model cannot widen it by passing
-  `scope_ids`.
+- One key per role per consumer, not per agent. Rotate on role change.
+- A revoked key fails immediately. Active keys bump `lastUsedAt` and `requestCount`
+  on every call, so an unused key is a revocation candidate.
 - Write keys never go to a browser (`/vibecode/SKILL.md`).
 - Hub responses include `Cache-Control: no-store` for authenticated reads.
+
+Zero-friction first run: with zero active keys and `CORTEX_API_KEY` unset, the
+daemon stays open for local onboarding. Mint the first key (or set
+`CORTEX_REQUIRE_API_KEY=on`) to close it.
 
 ## Off-agent curator approval
 
@@ -159,7 +188,7 @@ fields to carry no personal data.
 | Cross-scope leakage | Scope filter before top-k; derivation scope check |
 | Silent overwrite | `contested` standing preserves both sides |
 | Post-hoc audit tampering | Hash-chained signed audit log; `cortex audit verify` |
-| Over-broad agent access | Capability + scope keys, one per role |
+| Over-broad agent access | Role + scope keys, one per consumer |
 
 ## Audit
 
@@ -185,7 +214,8 @@ payloads. That is what makes it shareable with an auditor without exposing the r
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `403 scope_forbidden` | Key's `allowedScopes` excludes the scope | Re-issue a key with the scope |
+| `403 scope_forbidden` | Key's scope allowlist excludes the scope | Re-issue a key with the scope |
+| `403 insufficient_role` | Key role ranks below the route or tool | Mint an `ingest`/`write`/`admin` key for that consumer |
 | `gateway.model_cannot_claim_human_authority` | Agent tried to approve | Use an off-agent curator principal |
 | Approval stopped applying | Payload changed after approval | Re-request approval for the new hash |
 | `signature_invalid` on restore | Principal key not restored | Restore `principal.key` |

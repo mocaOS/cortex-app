@@ -83,8 +83,10 @@ cortex serve --port 8788 --host 127.0.0.1
 ```
 
 Endpoints: `/health`, `/v1/recall`, `/v1/record`, `/v1/assert`, `/v1/forget`,
-`/v1/graph`, `/v1/work`, `/v1/watch`, `/v1/scopes`, `/mcp` (streamable HTTP,
-MCP `2026-07-28`), and the zero-build inspector at `GET /ui`.
+`/v1/graph` plus `core`, `neighborhood`, `entity`, `communities/search`, `build`,
+`/v1/evidence/by-source`, `/v1/documents`, `/v1/sources/github`, `/v1/keys`,
+`/v1/work`, `/v1/watch`, `/v1/scopes`, `/mcp` (streamable HTTP, MCP `2026-07-28`),
+and the zero-build inspector at `GET /ui`.
 
 `/ui` is the **Graph Explorer & Human Curator Workbench**: one self-contained HTML
 document from `@mocaos/cortex-inspector` with a graph/lineage view, live counters, a
@@ -94,6 +96,36 @@ pending + contested approval queue, and an offline audit badge. It is mounted be
 that token is never accepted on the agent `X-API-Key` routes.
 
 Set `CORTEX_API_KEY` before binding to anything other than loopback.
+
+## Step 1 — documents, sources, keys
+
+The first useful surface is the corpus, not the graph. `/ui` opens on **Documents**;
+with zero documents the graph is correctly empty. The onboarding order is fixed:
+
+1. **Upload in `/ui → Documents`.** Files or a whole folder become signed evidence,
+   chunked on Markdown headings. Bulk upload coalesces short paragraphs with
+   `minChars: 450` / `maxChars: 1800` and keeps fenced code blocks atomic.
+2. **Browse and manage via `/v1/documents`.** `GET /v1/documents?scope=&q=&sourceType=upload|github|api&limit=50&offset=0`
+   returns one row per active document (`sourceUri`, `filename`, `title`, `sourceType`,
+   `format`, `chunkCount`, `totalBytes`, `recordedAt`). `DELETE /v1/documents` with
+   `{ scopeId, sourceUri, reason? }` retracts every chunk through the tombstone + audit
+   path.
+3. **Connect GitHub repositories via `/v1/sources/github`.** `POST` with
+   `{ scopeId, name, repoUrl, branch, globs, token?, autoSyncMinutes }`; `GET` lists
+   connections; `PATCH /:id` edits branch, globs or schedule; `POST /:id/sync` runs one
+   incremental pull; `DELETE /:id` removes the connection and its clone. The sync engine
+   clones shallow/single-branch into `<dataDir>/repos/<id>`, keeps the PAT AES-256-GCM
+   encrypted and never returns it, ingests new and changed files as
+   `github://<owner>/<repo>/<path>`, forgets deleted files, and promotes new clean
+   Auto-KG entities/relations. `autoSyncMinutes: 0` means manual; positive values are
+   picked up by the background scheduler. `last_commit_sha`, `last_synced_at`,
+   `last_status` and `document_count` describe the last run.
+4. **Mint keys in `/ui → API Keys`** (Step 3) with `read`, `ingest`, `write` or `admin`
+   roles and scope restrictions, then copy the MCP/curl snippet. See `/auth/SKILL.md`.
+
+The same feeders run headless: `cortex ingest-git` for a one-shot repository import and
+`cortex watch-dir` for a local Markdown vault. Each completed ingest or sync promotes the
+new graph incrementally, so Step 2 fills without a manual rebuild.
 
 ## Curator approval, git and folder ingest
 
@@ -206,10 +238,10 @@ CORTEX_ALLOW_ORIGIN=https://app.example.com \
 npx @mocaos/cortex serve --host 0.0.0.0 --port 8787
 ```
 
-Hub mode adds: API-key auth on every route, per-scope write budgets, replica sync
-endpoints, and the compliance switch that disables plaintext replica export. TLS
-termination is yours — put it behind Caddy, nginx, or your platform's ingress. Do not
-expose plain HTTP to a network you do not control.
+Hub mode adds: scoped API-key auth on every route (`/v1/keys`, see `/auth/SKILL.md`),
+per-scope write budgets, replica sync endpoints, and the compliance switch that disables
+plaintext replica export. TLS termination is yours — put it behind Caddy, nginx, or your
+platform's ingress. Do not expose plain HTTP to a network you do not control.
 
 Replicas: `cortex sync --from https://hub.example.com --scope team_x` pulls a
 set-union bundle, verifies per-author hash chains, applies monotonic tombstones, and

@@ -1,7 +1,7 @@
 ---
 name: mcp
 version: "2.0.0"
-description: Use this skill when connecting any MCP client to Cortex v2 — protocol 2026-07-28 over Streamable HTTP or stdio, the eight-tool surface, and exact verified configs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.
+description: Use this skill when connecting any MCP client to Cortex v2 — protocol 2026-07-28 over Streamable HTTP or stdio, the eight core tools plus four graph-explorer tools, scoped X-API-Key headers, and exact verified configs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.
 category: core
 status: active
 license: Apache-2.0
@@ -29,9 +29,10 @@ Both read the same environment: `CORTEX_URL` (default `http://127.0.0.1:8787`),
 2. **The npm package is `@mocaos/cortex-mcp`.** There is no `@cortex/mcp-server`.
 3. **The server is a bridge, not the database.** You still need a running Cortex
    instance; locally that is `cortex serve` after `npx @mocaos/cortex init`.
-4. **Cortex tools are pinned to a scope per connection.** A server with
-   `CORTEX_SCOPE=team_platform` cannot read your private scope, and the model cannot
-   widen it by passing a different scope id unless the key allows it.
+4. **Cortex tools are pinned to a scope and a key role per connection.** A server with
+   `CORTEX_SCOPE=team_platform` cannot read your private scope, the model cannot widen it
+   by passing a different scope id unless the key allows it, and a `cortex_ro_` key
+   cannot call `cortex_record` or `cortex_graph_build`.
 5. **`cortex_recall` can abstain.** `{"abstained": true, "reason": "nothing_known"}` is a
    correct answer. Do not loop the same query hoping for a different result.
 6. **`rerank`, `media` and `decisionScreening` are optional.** A Tier 0 server ignores
@@ -42,18 +43,38 @@ Both read the same environment: `CORTEX_URL` (default `http://127.0.0.1:8787`),
    only an off-agent curator (`X-Curator-Token`, `cortex approve`, or the `/ui` queue) can
    promote an `org` belief to `accepted`. That is the governance invariant, not a missing tool.
 
-## The eight tools
+## The tool surface
 
-| Tool | Input (required → optional) | Output |
-|---|---|---|
-| `cortex_recall` | `query` → `scope_ids[]`, `as_of`, `k`, `include_evidence`, `rerank` | Ranked beliefs + evidence, `standing`, `citations[]`, `why[]`, `abstained`, `reranked`, `rerankMs`, `instruction: false` |
-| `cortex_record` | `content` → `scope_id`, `source_uri`, `source_class`, `valid_at`, `crypto_shred`, `media` | `evidence_id`, `sha256`, `recorded_by`, `integrity_level`, `media?`, `decisionScreening?` |
-| `cortex_assert` | `operation`, `kind`, `claim_key`, `content`, `derived_from[]` → `quotes[]`, `entities[]`, `relations[]`, `valid_at`, `invalid_at`, `builder_model`, `builder_endpoint` | `belief_id`, `standing`, `integrity_level`, `rejected_reason?`, `decisionScreening?` |
-| `cortex_forget` | `target`, `reason` → `scope_id` | `tombstone_seq`, `invalidated[]`, `survived[]` |
-| `cortex_graph` | `seeds[]` → `depth`, `as_of`, `include_evidence` | Bipartite nodes/edges with per-edge `support`, `standing`, lineage |
-| `cortex_work` | `operation` → `lease_ms`, `scope_id`, `payload` | `work_order_id`, `lease_expires_at`, claim/release result |
-| `cortex_watch` | `scope_id` → `since_seq`, `filter` | Ordered change deltas (no content for forgotten items, only hashes) |
-| `cortex_scopes` | `action` (`list` \| `get` \| `create`) → `scope_id`, `name`, `kind`, `policy` | Scope records with acceptance policy fields |
+Eight core tools answer the memory questions; four graph-explorer tools back the `/ui`
+Graph step and deep research. Every tool has a minimum key role: read-only keys reach
+the `read` tools, `ingest` adds record/build, `write` adds corrections.
+
+| Tool | Input (required → optional) | Output | Min role |
+|---|---|---|---|
+| `cortex_recall` | `query` → `scope_ids[]`, `as_of`, `k`, `include_evidence`, `rerank` | Ranked beliefs + evidence, `standing`, `citations[]`, `why[]`, `abstained`, `reranked`, `rerankMs`, `instruction: false` | read |
+| `cortex_record` | `content` → `scope_id`, `source_uri`, `source_class`, `valid_at`, `crypto_shred`, `media` | `evidence_id`, `sha256`, `recorded_by`, `integrity_level`, `media?`, `decisionScreening?` | ingest |
+| `cortex_assert` | `operation`, `kind`, `claim_key`, `content`, `derived_from[]` → `quotes[]`, `entities[]`, `relations[]`, `valid_at`, `invalid_at`, `builder_model`, `builder_endpoint` | `belief_id`, `standing`, `integrity_level`, `rejected_reason?`, `decisionScreening?` | write |
+| `cortex_forget` | `target`, `reason` → `scope_id` | `tombstone_seq`, `invalidated[]`, `survived[]` | write |
+| `cortex_graph` | `seeds[]` → `depth`, `as_of`, `include_evidence` | Bipartite nodes/edges with per-edge `support`, `standing`, lineage | read |
+| `cortex_work` | `operation` → `lease_ms`, `scope_id`, `payload` | `work_order_id`, `lease_expires_at`, claim/release result | write |
+| `cortex_watch` | `scope_id` → `since_seq`, `filter` | Ordered change deltas (no content for forgotten items, only hashes) | write |
+| `cortex_scopes` | `action` (`list` \| `get` \| `create`) → `scope_id`, `name`, `kind`, `policy` | Scope records with acceptance policy fields | read (list/get) |
+
+### Graph-explorer tools
+
+| Tool | Input (required → optional) | Output | Min role |
+|---|---|---|---|
+| `cortex_graph_core` | — → `scope`, `limit` (120, max 500), `connectedOnly` (true) | `nodes[]` (degree, docFreq), `edges[]` (weighted), scope `stats` | read |
+| `cortex_entity_lookup` | `query` → `scope`, `limit`, `neighborLimit`, `evidenceLimit` | Indexed exact-then-substring matches with neighbours and diverse evidence passages | read |
+| `cortex_community_search` | `query` → `scope`, `limit` | Communities with `id`, `label`, `size`, `cohesion`, `entityNames`, `evidenceIds` | read |
+| `cortex_graph_build` | — → `scope`, `max_entities`, `max_relations`, `min_cooccurrence` | Promoted entity/relation counts, idempotent | ingest |
+
+`cortex_graph_core` is what the canvas loads first: the highest-degree connected
+entities and every edge between them, so the first paint shows structure rather than
+disconnected dots. Expand on click with `cortex_entity_lookup` (or the HTTP
+`/v1/graph/neighborhood`) instead of asking for the whole graph. `cortex_graph_build`
+promotes all clean Auto-KG entities and co-occurrence relations unless you pass explicit
+caps; completed ingest and GitHub sync jobs call the same promotion incrementally.
 
 Every tool declares an `outputSchema` and returns `structuredContent`, so clients with
 typed tool results can validate instead of regexing prose. Text content is still returned
@@ -98,6 +119,28 @@ Curator-only reads live behind separate endpoints (`GET /v1/curator/pending`,
 | `CORTEX_PRINCIPAL_KEY` | Signed writes | Path to an Ed25519 principal key file |
 | `CORTEX_STATE_DIR` | CLI + adapters | Local state (watches, cursors), default `~/.cortex` |
 
+### Scoped key on the wire
+
+The HTTP transport carries the key in a header, never in a tool argument:
+
+```json
+{
+  "mcpServers": {
+    "cortex": {
+      "type": "http",
+      "url": "https://brain.example.org/mcp",
+      "headers": { "X-API-Key": "${CORTEX_API_KEY}" }
+    }
+  }
+}
+```
+
+`Authorization: Bearer <key>` is equally accepted. Pick the lowest role the connection
+needs: `cortex_ro_` for retrieval-only agents, `cortex_in_` for pipelines that record or
+build the graph, `cortex_rw_` for correction loops, `cortex_ad_` only for the operator
+console that mints keys. A read-only key calling `cortex_record` gets `403
+insufficient_role`, not a silent no-op. stdio takes the same secret as `CORTEX_API_KEY`.
+
 ## Pi SDK
 
 `~/.pi/agent/mcp.json` or `.pi/mcp.json`:
@@ -115,7 +158,7 @@ Curator-only reads live behind separate endpoints (`GET /v1/curator/pending`,
 ```
 
 Or install the native extension instead: `pi install npm:@mocaos/cortex-pi`. Set
-`"exposure": "direct"` when you want the eight tools declared on the provider tool list;
+`"exposure": "direct"` when you want the Cortex tools declared on the provider tool list;
 the default `codemode` exposure groups them behind Pi's code-mode extension. See
 `/pi/SKILL.md`.
 
@@ -240,6 +283,8 @@ Once connected, phrase work as institutional operations rather than chat:
 |---|---|---|
 | `ECONNREFUSED 127.0.0.1:8787` | Local server not running | `npx @mocaos/cortex serve` or use stdio |
 | `401` on a hub URL | Missing/expired API key | Re-issue a scoped key, see `/auth/SKILL.md` |
+| `403 insufficient_role` on a write tool | Connection uses a `cortex_ro_` key | Mint an `ingest`/`write` key for that pipeline |
+| `cortex_graph_core` returns nothing | Nothing promoted into the graph | `cortex_graph_build`, or finish an ingest/GitHub sync |
 | Tools missing in Claude Code | `url` entry without `"type": "http"` | Add the type field |
 | Tools missing in OpenCode | `codemode` left at default true | Set `codemode: false` |
 | `scope_not_found` | `CORTEX_SCOPE` names a scope that does not exist | `cortex_scopes({ action: "list" })` |

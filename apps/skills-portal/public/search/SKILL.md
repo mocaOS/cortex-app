@@ -190,9 +190,29 @@ Then bounded multiplicative boosts:
 
 Nothing else reorders results by default. No LLM reranker is required and none is applied
 unless you ask: with `CORTEX_RERANK=on` on the server, passing `rerank: true` sends the
-fused head (≤ 30 candidates) to `/v1/rerank`. It reorders that head only, cannot add or
-drop a candidate or change `k`, and reports `stats.reranked` / `stats.rerankMs`. A reranker
-timeout or 429 keeps the fused order — recall correctness never depends on it.
+fused head (≤ 30 candidates) to `/v1/rerank`. That pass is a **cross-encoder**, not a
+sixth arm: up to 40 candidates enter, at most 2 chunks per source in the first pass, and a
+post-rerank source-diversity step on large corpora keeps one transcript from crowding out
+ten distinct articles. It reorders that head only, cannot add or drop a candidate or
+change `k`, and reports `stats.reranked` / `stats.rerankMs`. A reranker timeout or 429
+keeps the fused order — recall correctness never depends on it.
+
+## Beyond recall: entity, document and community reads
+
+Recall returns the head. Three indexed reads answer the next question without re-running
+the same query:
+
+| Need | Route | Returns |
+|---|---|---|
+| "Tell me about <name>" | `GET /v1/graph/entity?scope=&q=&limit=&neighborLimit=&evidenceLimit=` | Exact-first, then substring matches ordered by `docFreq`, with neighbours and diverse evidence passages |
+| "What does that document actually say?" | `GET /v1/evidence/by-source?scope=&sourceUri=&limit=200` | Every active chunk of one document, in order — the body beyond the top-k window |
+| "What themes cluster here?" | `GET /v1/graph/communities/search?scope=&q=&limit=` | Communities with `id`, `label`, `size`, `cohesion`, `entityNames`, `evidenceIds` |
+
+Reach for entity lookup when the query names something ("everything about Project
+Atlas"), community search when it names a theme, and `by-source` once recall has picked a
+document. The Researcher loop in `demos/cortex-chat` chains exactly these — recall with
+`rerank: true`, entity lookup, by-source expansion, community search — instead of
+re-issuing recall in the hope of a different order.
 
 ## Contradictions at write time (`/v1/decisions`)
 
@@ -237,6 +257,9 @@ The reason string is stable: `nothing_known`. Treat it as a first-class outcome:
 - **Narrow scopes deliberately.** `scope_ids: ["team_product"]` is a claim about where the
   knowledge lives; if unsure, query the union and say so.
 - **Ask for `k: 12` when triaging**, `k: 5` when answering.
+- **Follow the lead instead of repeating the query.** When recall names a document, read
+  it with `/v1/evidence/by-source`; when it names an entity, expand it with
+  `/v1/graph/entity`.
 
 ## Debugging recall
 
