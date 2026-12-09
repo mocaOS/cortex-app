@@ -1,6 +1,6 @@
 ---
 title: Models and tiers
-description: The 4-tier modular ladder (A to D), the three-light stack indicator, five-variable provider configuration, the measured 4-tier benchmark with its tradeoffs, and the model-role contracts behind each tier.
+description: The 4-tier modular ladder (A to D), the three-light stack indicator, five-variable provider configuration, the measured Wave 27 4-tier benchmark with its tradeoffs, and the model-role contracts behind each tier.
 ---
 
 Cortex is one engine with four configurations of trust, not four products. The
@@ -18,7 +18,7 @@ with zero keys and zero sockets, and nothing else is assumed on its behalf.
 | Tier | Adds | Lights | Marginal cost |
 | --- | --- | --- | --- |
 | **A** Basic | FTS5 + zero-LLM Auto-KG + HippoRAG-2 PPR + built-in CPU reranker | `[🟢 Rerank (CPU)] [⚪ Embeddings] [⚪ LLM Graph]` | 0 keys, 0 sockets |
-| **B** Improved | dedicated GPU reranker over `/v1/rerank` | `[🟢 Rerank (GPU)] [⚪ Embeddings] [⚪ LLM Graph]` | 15–250 ms per opted-in recall |
+| **B** Improved | dedicated GPU reranker over `/v1/rerank` | `[🟢 Rerank (GPU)] [⚪ Embeddings] [⚪ LLM Graph]` | one GPU hop per opted-in recall |
 | **C** Embeddings | dense or multimodal neural vectors | `[🟢 Rerank (GPU)] [🟢 Embeddings] [⚪ LLM Graph]` | embed tokens + one backfill |
 | **D** Full stack | parallel 3-phase LLM graph, belief and community enrichment | `[🟢 Rerank (GPU)] [🟢 Embeddings] [🟢 LLM Graph (32x)]` | ingest tokens, bounded by concurrency |
 
@@ -60,7 +60,9 @@ correction, tombstones and audit.
 
 Honest limit: no semantics past character overlap, so a pure paraphrase loses.
 `health` reports `capabilities.embeddings.mode: "hash"` and the built-in embedder
-id rather than pretending otherwise.
+id rather than pretending otherwise. At standard scale this tier still recalls
+at p50 `24.9 ms` / p95 `113.9 ms` with zero sockets — the envelope the
+multi-window CPU reranker has to stay inside.
 
 ## Tier B — Improved: dedicated GPU reranker
 
@@ -68,7 +70,10 @@ id rather than pretending otherwise.
 the shared provider. It is the cheapest quality step because it costs **zero
 ingest latency and zero ingest cost**: nothing is embedded, extracted or
 rewritten, so an existing Tier A database upgrades instantly and in place, and
-reverting is deleting one variable. The light flips to `Rerank (GPU)`.
+reverting is deleting one variable. The light flips to `Rerank (GPU)`. The
+measured price is that one hop per opted-in recall: query p50 `24.9 → 659.8 ms`
+and p95 `113.9 → 2128.2 ms` at standard scale, while default recall is
+untouched.
 
 - `CORTEX_RERANK_MODEL=cpu` pins the built-in CPU reranker even when a shared
   provider is configured.
@@ -216,8 +221,11 @@ the modern names win when both are set.
 
 All four tiers run the identical frozen slices on the same engine and the same
 hardware record — scale `standard`, 200 queries across 1,223 documents in five
-frozen suites. A delta is a model-role delta, never a data delta. The measured
-run used these public open-weight models:
+frozen suites. Wave 27 changed retrieval and indexing only: the frozen slices are
+the same, and every lever is additive beside the record — an evidence row, its
+`content_hash` and its Ed25519 signature are never rewritten by indexing. So a
+delta is a model-role and lever delta, never a data delta. The measured run used
+these public open-weight models:
 
 | Role | Tiers | Model | Shape |
 | --- | --- | --- | --- |
@@ -228,6 +236,49 @@ run used these public open-weight models:
 
 Only model names are recorded, never a URL, host, IP or key.
 
+### What Wave 27 changed
+
+The previous wave left Tier D only `+1.12` points above Tier C — inside run-to-run
+spread, and therefore no reason to spend ingest compute. Wave 27 shipped nine
+general retrieval and indexing levers instead of a tenth ranker, and every tier
+moved: composite `60.45 → 68.10` (A), `62.24 → 72.81` (B), `75.04 → 85.85` (C)
+and `76.16 → 88.04` (D), still strictly monotonic. Each lever is gated by a
+structural property of the request or the record — item type, document length,
+reranker mode, whether a calibrated score exists, whether a named entity seed
+matched — never by a suite, query or fixture name:
+
+- **Multi-window CPU/GPU excerpting and fair per-item token packing.** Long
+  chunks are split into overlapping, self-describing windows, and every
+  candidate gets a fair share of the rerank budget (plus a zero-key multi-window
+  CPU path at Tier A), so one long document cannot crowd the head.
+- **Calibrated neural vs CPU convex fusion.** The arms are fused on a comparable
+  score scale, so a confident neural reranker is trusted where it is calibrated
+  and the lexical arms keep their weight where it is not.
+- **Non-crowding vector pools and proposition-to-evidence lift.** Evidence,
+  belief, context and community pools are sized independently, and a matched
+  proposition lifts its supporting evidence on a damped max-plus path capped at
+  two hops.
+- **Additive contextual retrieval headers.** Each embedded chunk carries its
+  document title and date/period header, stored beside the text and never inside
+  the immutable evidence.
+- **Embedded triples, dense synonymy edges and an online recognition filter.**
+  Typed relations and entity descriptions are embedded, synonymy edges connect
+  semantically equivalent neighbourhoods without merging entities, and the
+  recognition filter decides only which seeds seed — fail-open, deleting
+  nothing.
+- **Dual-level community summaries and contested-sibling protection.** Digests
+  retrieve at entity and theme level, and a contested sibling cannot be
+  explained away by the summary above it.
+- **Parallel batched embedding.** The enrichment worker embeds in batches across
+  the same pool, which keeps the `1,423` (Tier C) and `21,377` (Tier D) embedded
+  texts moving as background work rather than stalling the write path.
+
+The normative form of each lever, its reason codes and the positive control that
+must fail when it is disabled are in
+[`docs/v2/15-HIGH-SIGNAL-RETRIEVAL-AND-PROPOSITION-GRAPH.md`](/reference/specifications).
+Evidence immutability, scope isolation and the `forget()` cascade are invariants
+of the wave, not tradeoffs of it.
+
 ### Headline matrix
 
 Composite = 100 × mean(per-suite primary score); Δ is percentage points versus
@@ -235,25 +286,25 @@ Tier A.
 
 | Tier | Lights | Composite | Δ vs A | Ingest | Enrich | Query p50 / p95 | Forbidden hits |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **A** Basic (CPU Rerank, Zero Keys) | 🟢 Rerank (CPU) ⚪ Embeddings ⚪ LLM Graph | **60.45** | 0.00 pts | 2131 ms | 0 ms | 36.7 / 199.0 ms | 0 |
-| **B** Improved (+ Dedicated GPU Reranker) | 🟢 Rerank (GPU) ⚪ Embeddings ⚪ LLM Graph | **62.24** | +1.79 pts | 2561 ms | 0 ms | 729.1 / 2081.7 ms | 0 |
-| **C** Embeddings (+ Dense Neural Vectors + GPU Reranker) | 🟢 Rerank (GPU) 🟢 Embeddings ⚪ LLM Graph | **75.04** | +14.59 pts | 30636 ms | 0 ms | 677.4 / 2141.2 ms | 0 |
-| **D** Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment) | 🟢 Rerank (GPU) 🟢 Embeddings 🟢 LLM Graph (32x) | **76.16** | +15.71 pts | 1568 ms | 684230 ms | 1349.8 / 3138.8 ms | 0 |
+| **A** Basic (CPU Rerank, Zero Keys) | 🟢 Rerank (CPU) ⚪ Embeddings ⚪ LLM Graph | **68.10** | 0.00 pts | 2076 ms | 0 ms | 24.9 / 113.9 ms | 0 |
+| **B** Improved (+ Dedicated GPU Reranker) | 🟢 Rerank (GPU) ⚪ Embeddings ⚪ LLM Graph | **72.81** | +4.71 pts | 2113 ms | 0 ms | 659.8 / 2128.2 ms | 0 |
+| **C** Embeddings (+ Dense Neural Vectors + GPU Reranker) | 🟢 Rerank (GPU) 🟢 Embeddings ⚪ LLM Graph | **85.85** | +17.75 pts | 30147 ms | 0 ms | 735.4 / 2127.3 ms | 0 |
+| **D** Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment) | 🟢 Rerank (GPU) 🟢 Embeddings 🟢 LLM Graph (32x) | **88.04** | +19.94 pts | 1402 ms | 1129814 ms | 1750.0 / 4951.9 ms | 0 |
 
 `Ingest` is build wall-clock and depends on the per-run vector cache, so it
 compares within a tier, not across tiers as a quality score; model cost sits in
-`Enrich` for Tier D. Query latency includes the rerank call wherever the
-benchmark opts in — a configured reranker never slows default recall, because
-rerank stays opt-in per call.
+`Enrich` for Tier D — `1,129,814 ms` for `1,632` LLM calls in this run. Query
+latency includes the rerank call wherever the benchmark opts in — a configured
+reranker never slows default recall, because rerank stays opt-in per call.
 
 ### Per-suite primary score
 
 | Tier | `musique_2wiki` | `beir_scifact` | `longmemeval` | `crosslingual_semantic` | `graphrag_governance` |
 | --- | --- | --- | --- | --- | --- |
-| **A** | 0.729 | 0.559 | 0.421 | 0.389 | 0.924 |
-| **B** | 0.760 | 0.579 | 0.421 | 0.437 | 0.915 |
-| **C** | 0.780 | 0.629 | 0.551 | 0.865 | 0.926 |
-| **D** | 0.816 | 0.670 | 0.507 | 0.914 | 0.901 |
+| **A** | 0.735 | 0.629 | 0.727 | 0.389 | 0.924 |
+| **B** | 0.723 | 0.725 | 0.856 | 0.419 | 0.917 |
+| **C** | 0.773 | 0.838 | 0.880 | 0.902 | 0.900 |
+| **D** | 0.838 | 0.837 | 0.879 | 0.914 | 0.934 |
 
 The primary metric per suite: `musique_2wiki` is
 `0.5 * SupportRecall@5 + 0.5 * nDCG@10` (40 queries / 600 documents),
@@ -264,31 +315,49 @@ over 30 queries and 36 documents.
 
 ### What actually moved
 
-- `musique_2wiki`: All-Support@5 `42.5% → 60.0%` from A to D. Multi-hop answers
-  that need every supporting document, not just the top one.
-- `beir_scifact`: Recall@10 `72.8% → 80.2%`. The hard-negative slice adds the
-  abstracts real BM25 ranks highest, so the gain is the reranker and dense arm
-  defeating exact candidates lexical search would return.
-- `crosslingual_semantic`: `0.389 → 0.914`, with `100% Recall@5` and
-  `88.4% MRR@10` at Tier D. The gold document is reachable only through
-  cross-lingual or conceptual matching, so this is the clearest single-variable
-  answer to "what does Tier C buy?"
-- `graphrag_governance`: Alias-Resolution@5 `80% → 85%` and
-  Community-Summary-Quality `0% → 61.9%` at Tier D — the only tier with typed
-  entities, merged aliases and community digests to measure.
+- `musique_2wiki`: All-Support@5 `45.0% → 67.5%` and SupportRecall@5
+  `70.6% → 85.0%` from A to D, with nDCG@10 `76.4% → 82.6%`. Multi-hop answers
+  that need every supporting document, not just the top one — the proposition
+  lift and query-to-triple seeds are what move this, and the gain arrives at
+  Tier C (`+3.8` points) before Tier D adds the last `+6.5`.
+- `beir_scifact`: nDCG@10 `0.629 → 0.837` and Recall@10 `89.2% → 93.8%` across
+  the ladder, most of it at Tier C. The hard-negative slice adds the abstracts
+  real BM25 ranks highest, so the dense arm and the calibrated fusion defeat
+  exact candidates lexical search would return.
+- `longmemeval`: `0.727 → 0.879`, with `91.9%` session-Recall@5 and `100%`
+  abstention accuracy at Tier D. The reranker alone carries `0.727 → 0.856`
+  here; the graph adds nothing on top, and the suite's top two tiers are a tie.
+- `crosslingual_semantic`: `0.389 → 0.914`, with `100% Recall@5` and `88.3%
+  MRR@10` at Tier D. The gold document is reachable only through cross-lingual
+  or conceptual matching, so this is the clearest single-variable answer to
+  "what does Tier C buy?" — `+48.3` points from Tier B to Tier C in one step.
+- `graphrag_governance`: Alias-Resolution@5 `80% → 90%`, Community-Summary-
+  Quality `0% → 64.7%`, Theme-Coverage@8 `100%` and a suite primary of `0.934`
+  at Tier D — the only tier with typed entities, merged aliases and community
+  digests to measure.
 
 ### The honest losses
 
-- **LongMemEval is not monotonic.** It peaks at Tier C (`0.551`) and falls to
-  `0.507` at Tier D, below the Tier C result and above Tier A's `0.421`. Extra
-  graph nodes add plausible distractors on long multi-session memory questions;
-  the typed graph earns its keep elsewhere, not here.
+- **LongMemEval saturates at the top.** Tier C scores `0.880` and Tier D `0.879`
+  — a `−0.1` point tie, not a win. Extra graph nodes neither help nor hurt long
+  multi-session memory; the typed graph earns its keep elsewhere.
+- **Reranking alone costs a little multi-hop.** `musique_2wiki` dips from
+  `0.735` at Tier A to `0.723` at Tier B: a GPU reranker over a hash-embedded
+  shortlist can reorder candidates but cannot recover a missing second hop. The
+  dense arm at Tier C is what turns this around.
+- **SciFact is flat from C to D.** `0.838 → 0.837`, inside run-to-run spread:
+  the dense arm plus fair excerpt packing already saturates that slice, and the
+  LLM graph is not what it needed.
 - **Governance contested recall trades down for richer summaries.** Tier D
-  surfaces contested claims on `70.8%` of probes versus `94.4%` at Tier A, and
-  its governance gate is `85.4%` versus `97.2%`, pulling the suite primary from
-  `0.924` to `0.901`. Tier B also sits slightly below A (`0.915`). The retraction
-  invariant still holds: **zero forbidden hits at all four tiers**, so the trade
-  is about surfacing contested claims, never about resurrecting deleted ones.
+  surfaces contested claims on `80.6%` of probes versus `94.4%` at Tier A, and
+  its governance gate is `90.3%` versus `97.2%`; but Theme-Coverage@8 reaches
+  `100%` and Alias-Resolution@5 `90%`, so the suite primary still rises from
+  `0.900` at Tier C to `0.934` at Tier D. The retraction invariant holds:
+  **zero forbidden hits at all four tiers**, so the trade is about surfacing
+  contested claims, never about resurrecting deleted ones.
+- **Tier B's governance is a wash.** `0.917` versus Tier A's `0.924`: better
+  alias resolution (`80% → 85%`) and `100%` governance-gate/contested-surfacing,
+  weaker theme coverage (`90%`), and a net `−0.7` points.
 - **Community summary quality is 0 at A, B and C because those tiers run no LLM
   enrichment.** It is measured, not assumed.
 
@@ -299,31 +368,47 @@ over 30 queries and 36 documents.
 | **A** | 2,488 | 0 | 4,536 | 0 | 0 | 0 |
 | **B** | 2,488 | 0 | 4,536 | 0 | 0 | 0 |
 | **C** | 2,488 | 0 | 4,536 | 0 | 0 | 0 |
-| **D** | 7,978 | 6,214 | 9,166 | 4,732 | 5,744 | 112 |
+| **D** | 8,612 | 6,944 | 9,855 | 5,437 | 7,753 | 115 |
 
-Typing is what Tier D buys: `0 → 6,214` typed entities, `0 → 4,732` typed
-relations, `0 → 5,744` quote-verified beliefs and `0 → 112` community summaries,
-at the cost of `1,322` LLM calls and `822,447` input / `914,054` output tokens in
-this run. Tiers A through C pay nothing in tokens: their `196`, `196` and `200`
-rerank calls are the whole model bill.
+Typing is what Tier D buys: `0 → 6,944` typed entities, `0 → 5,437` typed
+relations, `0 → 7,753` quote-verified beliefs and `0 → 115` community summaries,
+at the cost of `1,632` LLM calls and `1,094,520` input / `1,288,690` output
+tokens plus `104` decomposer calls in this run. Tiers A and B pay only `196`
+rerank calls each; Tier C adds `1,423` embedded texts and `200` rerank calls;
+Tier D embeds `21,377` texts (`1,492` of them cache hits) and makes `300` rerank
+calls. The `1,223`-document ingest is unchanged across tiers — the graph is
+background work, not a re-index.
 
 ### Choosing your tier
 
 | Choose | When | What it costs |
 | --- | --- | --- |
-| **A** Basic | air-gapped or regulated machines, laptops under 50 ms recall, no keys to manage | keyword semantics only |
-| **B** Improved | you want an instant ranking lift on the database you already have | one variable; revert by deleting it |
-| **C** Embeddings | cross-lingual corpora, paraphrase-heavy questions, long-horizon semantic recall | one backfill of embed tokens |
-| **D** Full stack | multi-hop reasoning, typed knowledge-graph exploration, community digests over large corpora | background enrichment time and ingest tokens, bounded by concurrency |
+| **A** Basic | air-gapped or regulated machines, laptops at ~25 ms p50 recall, no keys to manage | keyword semantics only |
+| **B** Improved | you want an instant ranking lift on the database you already have | one variable and one GPU hop per opted-in recall; revert by deleting it |
+| **C** Embeddings | cross-lingual corpora, paraphrase-heavy questions, single-document lookup at low latency | one backfill of embed tokens |
+| **D** Full stack | multi-hop reasoning, typed knowledge-graph exploration, alias resolution and community digests over large corpora | background enrichment time and ingest tokens, bounded by concurrency; a slower p50 |
+
+**The honest Tier C vs Tier D tradeoff.** Tier C saturates single-document
+lookup: it holds `Recall@5 100%` on the cross-lingual slice, `Recall@10 94.1%`
+on SciFact and `0.880` on LongMemEval, at a p50 of `735 ms` instead of Tier D's
+`1,750 ms`. Tier D does not buy a better top-1 on those slices; it buys
+multi-hop reasoning (`musique_2wiki 0.773 → 0.838`, All-Support@5 `52.5% →
+67.5%`), alias resolution (`80% → 90%`) and thematic governance (`0.900 →
+0.934`). If your questions are single-document lookups, Tier C is the right
+ceiling and Tier D is latency you do not need; if they need two or more
+documents joined through an entity, Tier D is the only tier that closes the gap.
 
 ### Reproduce it
 
 ```bash
-# live roles from the environment, ~5 min at standard scale
+# live roles from the environment, ~20 min at standard scale (Tier D enrichment dominates)
 bun run evals/tier-ladder/src/run.ts --scale standard
 
 # hermetic, deterministic transports, zero sockets
 bun run evals/tier-ladder/src/run.ts --mock
+
+# per-request lever ablation: turn one lever off and re-score the same slices
+bun run evals/tier-ladder/src/run.ts --scale standard --ablation '{"convexFusion":false}'
 ```
 
 The harness writes `results/tier-comparison.json` and `.md` and scans both for

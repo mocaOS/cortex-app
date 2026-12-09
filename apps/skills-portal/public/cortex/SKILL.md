@@ -76,7 +76,7 @@ cortex_assert({
   quotes: ["annual-first pricing page ships 2026-12-15"],
   scope_id: "scope_private_default",
   valid_at: "2026-12-15T00:00:00Z",
-  builder_model: "local-agent",
+  builder_model: "your-model-id",
   builder_endpoint: "local"
 })
 ```
@@ -177,6 +177,94 @@ GDPR story — do not promise it for records recorded with `crypto_shred: false`
 | `derivation_scope_mismatch` | `derived_from` crosses scopes | Record evidence in the target scope first |
 | `derivation_inactive` | A cited belief is retracted/tombstoned | Cite active support or rebuild the chain |
 | `no_bypass_path` | You tried to mutate outside the gateway | Use the tools, never write the SQLite file directly |
+
+## Tiers, verified benchmarks & progressive setup
+
+Cortex ships as a four-tier ladder over one engine: the same SQLite schema, five retrieval arms,
+`WriteGateway` and `/v1/*` routes run at every tier, and a tier change is an environment edit —
+never a migration, a re-upload or a re-index. Wave 27 measured all four tiers on the identical
+five frozen suites: **1,223 documents, 200 queries, 0 forbidden hits**, with the public model
+roles `Qwen/Qwen3-VL-Reranker-2B` (rerank), `Qwen/Qwen3-VL-Embedding-2B` (dense embeddings) and
+`jcartu/WARMIND-1017-DUO-FLARE-gb202` (LLM graph ingest). Composite = 100 × mean(per-suite
+primary score); Δ is percentage points against Tier A. Receipts:
+`evals/tier-ladder/results/tier-comparison.md`.
+
+| Tier | You add | Composite | Δ vs A | Query p50 / p95 | Ingest cost |
+|---|---|---|---|---|---|
+| **A** Basic | nothing — CPU rerank, 0 keys, 0 sockets | **68.10** | 0.00 pts | 24.9 / 113.9 ms | none |
+| **B** Improved | a GPU reranker (`Qwen/Qwen3-VL-Reranker-2B`) | **72.81** | +4.71 pts | 659.8 / 2128.2 ms | none — no ingest model |
+| **C** Embeddings | + dense embeddings (`Qwen/Qwen3-VL-Embedding-2B`) | **85.85** | +17.75 pts | 735.4 / 2127.3 ms | in-place `POST /v1/reembed`, zero re-uploads |
+| **D** Full Stack | + 32x LLM graph (`jcartu/WARMIND-1017-DUO-FLARE-gb202`) | **88.04** | +19.94 pts | 1750.0 / 4951.9 ms | background `POST /v1/enrich`, LLM tokens |
+
+Per-suite primary scores from the same frozen run:
+
+| Tier | musique_2wiki | beir_scifact | longmemeval | crosslingual | graphrag_governance |
+|---|---|---|---|---|---|
+| **A** | 0.735 | 0.629 | 0.727 | 0.389 | 0.924 |
+| **B** | 0.723 | 0.725 | 0.856 | 0.419 | 0.917 |
+| **C** | 0.773 | 0.838 | 0.880 | 0.902 | 0.900 |
+| **D** | 0.838 | 0.837 | 0.879 | 0.914 | 0.934 |
+
+- **A** is the shipped default and the honest floor: FTS5 BM25 + zero-LLM Auto-KG + PPR +
+  built-in CPU cross-feature rerank, offline and unplugged, no key and no socket.
+- **B** buys ranking on conversational recall (`longmemeval 0.727 → 0.856`,
+  `scifact 0.629 → 0.725`) at **zero ingest cost**; the price is query-path latency
+  (`p50 24.9 → 659.8 ms`), and `musique_2wiki` gives back a little (`0.735 → 0.723`).
+- **C** buys paraphrase and cross-lingual recall: `crosslingual 0.389 → 0.902`,
+  `scifact 0.838`, `longmemeval 0.880`, `musique 0.773`. Vectors are written beside the
+  existing rows by in-place `POST /v1/reembed`: zero re-uploads, no schema change.
+- **D** buys multi-hop and thematic governance: `musique 0.838` with `allSupport5 67.5%`, and
+  `graphrag 0.934` with `100%` theme coverage and `90%` alias resolution. It pays in background
+  ingest tokens and a heavier query tail (`p95 4951.9 ms`), never in a rewritten corpus:
+  `POST /v1/enrich` runs after the write commits and is safe to kill.
+
+Downgrading is unsetting a variable. Vectors stay under their `embedder_id`, enrichment keeps
+its claim sets, and the affected arm reports `skipped` — so a later re-upgrade is instant.
+
+### Progressive onboarding — "Set up Cortex the best way you can"
+
+Two steps, before the user uploads anything:
+
+1. **Probe what is already reachable.** `GET /health` if Cortex is already serving, and read
+   `capabilities.tier`, `capabilities.reranker` (`mode: cpu | gpu | off`),
+   `capabilities.embeddings` and `capabilities.llmIngestion`. Then enumerate
+   `GET {base}/v1/models` on every OpenAI-compatible endpoint the machine can reach (a local
+   server, a provider gateway) to see whether a reranker, an embedding model or a fast JSON
+   chat model is already available.
+2. **Configure the highest tier that is safely reachable, immediately.** Set the shared
+   `CORTEX_LLM_BASE_URL`/`CORTEX_LLM_API_KEY` pair plus the roles that probe clean, run
+   `POST /v1/reembed` when an embedding model appears, and leave `POST /v1/enrich` to the
+   background. If nothing probes clean — offline, air-gapped, or zero-egress — fall back
+   cleanly to **Tier A**: zero keys, zero sockets, fully usable. The user must never be
+   blocked from uploading or recording.
+
+Then say what you configured, what it scores, and what the next rung would buy. Offer the
+upgrade; do not force it.
+
+### Interactive optimization — "Optimize my Cortex config"
+
+Inspect before advising:
+
+- `GET /health` → `capabilities.tier`, `capabilities.reranker`, `capabilities.embeddings`,
+  `capabilities.llmIngestion` (`active`, `model`, `concurrency`). A light reflects a successful
+  probe or a completed artifact, never a route or a variable being set; an unreachable endpoint
+  reads degraded and the CPU reranker takes over.
+- `GET /v1/reembed/status` and `GET /v1/enrich/status` — an unfinished backfill changes the advice.
+- The corpus shape: multilingual or single-language? Long meeting transcripts? Multi-hop research
+  across documents? Entity-heavy and alias-heavy? Is strict local latency or zero egress a hard
+  requirement?
+
+Then recommend against the measured table, including when not to move:
+
+| Move | Measured gain | What it costs | Reach for it when |
+|---|---|---|---|
+| A → B | **+4.71 pts** composite (`longmemeval 0.727 → 0.856`, `scifact 0.629 → 0.725`) | zero ingest cost; query p50 `24.9 → 659.8 ms` | conversational recall dominates and a GPU reranker is already reachable |
+| B → C | **+13.0 pts** composite, above all cross-lingual `0.419 → 0.902` (`scifact → 0.838`, `longmemeval → 0.880`) | one in-place `POST /v1/reembed`, zero re-uploads, no ingest model | documents or queries are multilingual, paraphrased, or image-bearing |
+| C → D | **+6.5 pts** on multi-hop `musique_2wiki` (`0.773 → 0.838`, `allSupport5 67.5%`), **+10 pts** alias resolution (`80% → 90%`), **+3.4 pts** thematic governance (`graphrag 0.900 → 0.934`, `100%` theme coverage) | background ingest LLM tokens; query p50 `735.4 → 1750.0 ms` | multi-hop research, entity-heavy corpora, or community summaries and alias resolution are the job |
+| stay at A | 0.00 pts | nothing | zero keys, offline, air-gapped, or sub-100 ms p95 is a hard requirement |
+
+Quote the number and its tier. "Tier B is +4.7 points at zero ingest cost" is grounded advice;
+"bigger models are better" is not.
 
 ## Next
 

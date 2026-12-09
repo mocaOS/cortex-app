@@ -94,7 +94,8 @@ paths:
         Returns a fixed shape: `status`, `version`, engine and driver, scope and
         record counts, the daemon's `principalId` and default `scope`, whether an
         API key or curator token is required, the model-space **ids only**
-        (`embedder`, `reranker`, `decisionModel`) — never endpoint URLs or keys —
+        (`embedder`, `reranker`, `decisionModel`, `recognitionFilter`) — never
+        endpoint URLs or keys —
         and a `capabilities` object that is the single source of truth for the
         three lights: the derived `tier` (`basic` | `improved` | `embeddings` |
         `full`), its `tierLabel`, the reranker light (`mode` `cpu` | `gpu` |
@@ -128,6 +129,7 @@ paths:
                   embedder: deterministic-multilingual-v1
                   reranker: rerank:cpu-local
                   decisionModel: null
+                  recognitionFilter: null
                 capabilities:
                   tier: basic
                   tierLabel: Basic (CPU)
@@ -3061,7 +3063,9 @@ paths:
         entities/relations/beliefs written, token counts, elapsed time) — `null`
         before the first batch lands — the `error` message of a failed run, live
         `counts` for the scope (`entities`, `relations`,
-        `communitySummaries`) so a caller can watch the graph fill up, and the
+        `communitySummaries`, plus the Wave 27 derived indices
+        `evidenceContexts`, `tripleVectors` and `synonymEdges`, which stay `0`
+        until a build has run) so a caller can watch the graph fill up, and the
         job record itself. Without `jobId` the most recent job is used, filtered
         by `scope` when given. Polling is a `read` role (`cortex_ro_`).
       operationId: getEnrichmentStatus
@@ -3757,6 +3761,41 @@ components:
         rerankMs:
           type: number
           minimum: 0
+        recognitionMemory:
+          type: boolean
+          description: True when the recognition-memory decision screen ran for this recall.
+        recognitionFiltered:
+          type: integer
+          minimum: 0
+          description: Candidates dropped as query-irrelevant by the recognition screen.
+        propositionsLifted:
+          type: integer
+          minimum: 0
+          description: Evidence items lifted from belief-level proposition hits.
+        triplesMatched:
+          type: integer
+          minimum: 0
+          description: Embedded graph triples matched by the query (triple index arm).
+        contextHits:
+          type: integer
+          minimum: 0
+          description: Evidence hits contributed by the contextual-retrieval legs (lexical plus dense).
+        communitiesMatched:
+          type: integer
+          minimum: 0
+          description: Community summaries matched by the dual-level community index.
+        recognitionFilterKept:
+          type: integer
+          minimum: 0
+          description: Triple facts the online recognition filter kept. Omitted when the filter did not run.
+        excerptedItems:
+          type: integer
+          minimum: 0
+          description: Recall items whose content was excerpted to fit the token budget.
+        usedTokens:
+          type: integer
+          minimum: 0
+          description: Estimated tokens consumed by the returned items.
       additionalProperties: false
     RecallLegStats:
       type: object
@@ -5086,6 +5125,12 @@ components:
               type: [string, "null"]
             decisionModel:
               type: [string, "null"]
+            recognitionFilter:
+              type: [string, "null"]
+              description: |
+                Recognition-memory (relevance screen) model id, or `null` when no
+                screen is configured. Emitted by `GET /health` alongside the other
+                model ids; like them it is an id only, never an endpoint or key.
           additionalProperties: false
         capabilities:
           $ref: "#/components/schemas/StackCapabilities"
@@ -6248,6 +6293,17 @@ components:
             communitySummaries:
               type: integer
               description: Stored community digests for this scope.
+            evidenceContexts:
+              type: integer
+              description: |
+                Stored contextual-retrieval chunks (`evidence_context`) for this
+                scope. Wave 27 derived index: `0` until a build has run.
+            tripleVectors:
+              type: integer
+              description: Stored embedded graph triples (`triple_vectors`) for this scope. `0` until a build has run.
+            synonymEdges:
+              type: integer
+              description: Stored synonym edges (`synonym_edges`) for this scope. `0` until a build has run.
           additionalProperties: false
         job:
           type: object

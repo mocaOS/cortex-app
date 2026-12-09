@@ -62,6 +62,10 @@ bun run test:py          # evals, execution graphs, hermes (stdlib unittest)
 
 A gate that cannot run is recorded as not run with its reason — never as passed.
 
+## Benchmark-backed skill parity
+
+Whenever the 4-tier benchmark ladder (`evals/tier-ladder/results/tier-comparison.{md,json}`) changes, the Cortex skill (`apps/skills-portal/public/cortex/SKILL.md`, rebuilt with `node apps/skills-portal/scripts/build-manifest.mjs`) MUST carry the latest verified 4-tier scores, latency/cost tradeoffs, and the progressive onboarding workflow (auto-detect and configure the best available endpoints for instant uploads, then guide benchmark-backed tier upgrades on request) so agent harnesses such as Hermes can give grounded configuration advice.
+
 ## Naming and anonymity hygiene
 
 Cortex naming is the only naming: `cortex/*@1` schemas, `CG-01..CG-11` graph

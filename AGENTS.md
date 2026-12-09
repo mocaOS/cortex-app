@@ -8,7 +8,8 @@ matching the work (`docs/engineering/ENGINEERING-METHOD.md`,
 
 Binding rules live in `CLAUDE.md`: the seven-primitive operating loop, the
 proportionality ladder, the gate commands (`bun run typecheck`, `bun run test:ts`,
-`bun run test:py`), and the naming and anonymity hygiene rules.
+`bun run test:py`), benchmark-backed skill parity, and the naming and anonymity
+hygiene rules.
 
 Before resuming interrupted work read `.cortex/checkpoint.md`. Adapters deliver
 these rules by reference; copying them here risks two competing contracts.

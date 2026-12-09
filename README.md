@@ -9,7 +9,7 @@ Memory an organization can check: every belief traces to signed evidence, every 
 ![TypeScript](https://img.shields.io/badge/TypeScript-Bun%20%2F%20Node%2022%2B-3178C6)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 ![Storage](https://img.shields.io/badge/Storage-embedded%20SQLite%20%2B%20FTS5-003B57)
-![Conformance](https://img.shields.io/badge/conformance-38%2F38-brightgreen)
+![Conformance](https://img.shields.io/badge/conformance-40%2F40-brightgreen)
 ![License](https://img.shields.io/badge/License-Apache--2.0-D22128)
 
 [Specification](docs/v2/00-INDEX.md) · [Quickstart](#60-second-quickstart) · [Benchmarks](#measured-not-claimed) · [Monorepo map](#monorepo-map) · [How it compares](#how-cortex-v2-compares-honestly) · [Skills](https://cortexskills.org)
@@ -66,7 +66,7 @@ API key required for the default path.
 | **`bun run showcase`** | Seeds a coherent institutional swarm (bilingual runbooks, a contested claim, watches, intents, handoffs), starts the daemon and prints the `/ui` URL + curator token | `packages/cli/src/bin.ts` → `GET /ui` |
 | **Pi SDK reference demo** | Two agents, two harnesses, one contested fact, one correction — reported and scored, not screenshotted | `demos/pi-institutional-swarm` |
 | **Hermes fail-closed v2 checkpoint** | Native `MemoryProvider` that archives before compression and raises `BLOCKED_MISSING_PREREQUISITE` instead of losing memory | `packages/adapters/hermes` |
-| **Conformance suite** | 13-step deletion + 20 acceptance tests + poison, rebuild and convergence, each with a positive control — **deterministic 38/38**, zero API key | `evals/conformance` |
+| **Conformance suite** | 13-step deletion + 20 acceptance tests + poison, rebuild and convergence, each with a positive control — **deterministic 40/40**, zero API key | `evals/conformance` |
 
 The point of the list is not feature count. It is that the accountability claims, the
 retrieval path, the model stack, the UI, the ingest path and the demos all run offline in
@@ -132,19 +132,23 @@ at 32x enrichment concurrency.
 
 | Tier | Composite | Δ vs A | Query p50 / p95 | Forbidden hits |
 |---|---|---|---|---|
-| **A** Basic (CPU Rerank, Zero Keys) | **60.45** | 0.00 pts | 36.7 / 199.0 ms | 0 |
-| **B** Improved (+ GPU Reranker) | **62.24** | +1.79 pts | 729.1 / 2081.7 ms | 0 |
-| **C** Embeddings (+ Dense Vectors + GPU Rerank) | **75.04** | +14.59 pts | 677.4 / 2141.2 ms | 0 |
-| **D** Full Stack (+ 32x Parallel LLM Graph/Belief/Community) | **76.16** | +15.71 pts | 1349.8 / 3138.8 ms | 0 |
+| **A** Basic (CPU Rerank, Zero Keys) | **68.10** | 0.00 pts | 24.9 / 113.9 ms | 0 |
+| **B** Improved (+ GPU Reranker) | **72.81** | +4.71 pts | 659.8 / 2128.2 ms | 0 |
+| **C** Embeddings (+ Dense Vectors + GPU Rerank) | **85.85** | +17.75 pts | 735.4 / 2127.3 ms | 0 |
+| **D** Full Stack (+ 32x Parallel LLM Graph/Belief/Community) | **88.04** | +19.94 pts | 1750.0 / 4951.9 ms | 0 |
 
-- **Multi-hop and precision scale cleanly:** `musique_2wiki` `0.729 → 0.816` (`allSupport5` `42.5% → 60.0%`), `beir_scifact` `0.559 → 0.670` (`recall10` `72.8% → 80.2%`).
-- **Dense vectors unlock cross-lingual and paraphrase recall:** `crosslingual_semantic` leaps `0.389 → 0.865` at Tier C and reaches **`0.914`** at Tier D (`100% Recall@5`, `88.4% MRR@10`).
-- **Tier D builds a typed, quote-verified graph:** `2,488 → 7,978` entities (`6,214` typed), `4,536 → 9,166` relations (`4,732` typed), `5,744` quote-verified beliefs and `112` community summaries (`communitySummaryQuality` `0% → 61.9%`, `aliasResolution5` `80% → 85%`), still with `0` forbidden hits.
+- **Multi-hop and precision scale cleanly:** `musique_2wiki` `0.735 → 0.838` (`supportRecall5 85.0%`, `allSupport5 45.0% → 67.5%`); `beir_scifact` `0.629 → 0.838` at Tier C (`0.837` at Tier D, `93.8%–94.1%` Recall@10).
+- **Long-horizon memory follows the same curve:** `longmemeval` `0.727 → 0.880` (`91.9%–94.4%` session recall@5, `100%` abstention accuracy) via multi-window excerpting + fair token packing.
+- **Dense vectors unlock cross-lingual and paraphrase recall:** `crosslingual_semantic` leaps `0.389 → 0.902` at Tier C and reaches **`0.914`** at Tier D (`100% Recall@5`, `88.3% MRR@10`).
+- **Tier D builds a typed, quote-verified graph:** `graphrag_governance` reaches **`0.934`** (`100%` theme coverage, `90%` alias resolution, `64.7%` community summary quality) over `8,612` entities (`6,944` typed), `9,855` relations (`5,437` typed), `7,753` quote-verified beliefs and `115` community summaries — still with `0` forbidden hits.
 
 Per-suite sub-metrics, ingest costs and the frozen-slice hashes are in
 [`evals/tier-ladder/results/tier-comparison.md`](evals/tier-ladder/results/tier-comparison.md); the
 normative tier contract, the 24-variable budget and the 3-phase parallel pipeline are in
-[`docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`](docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md).
+[`docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`](docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md),
+and the nine retrieval/indexing levers, the additive Wave 27 index schema and the provenance rules
+those indices inherit are in
+[`docs/v2/15-HIGH-SIGNAL-RETRIEVAL-AND-PROPOSITION-GRAPH.md`](docs/v2/15-HIGH-SIGNAL-RETRIEVAL-AND-PROPOSITION-GRAPH.md).
 
 ## 60-second quickstart
 
@@ -160,7 +164,7 @@ bun run demo           # Pi SDK swarm: evidence in, accountable beliefs out
 bun run demo:chat      # forkable Pi-SDK chat UI with citations, why(), forget()
 bun run showcase       # seeded swarm + /ui Graph Explorer & Curator Workbench
 bun run test:ts        # core + mcp + sdk + cli + adapters + demos + conformance
-bun run test:conformance   # deterministic 38/38, no API key
+bun run test:conformance   # deterministic 40/40, no API key
 ```
 
 `bun run demo` runs `demos/pi-institutional-swarm` end to end: agents record signed evidence, assert beliefs, a scripted human curator accepts what policy requires, a correction cascades through summaries, and the run prints the audit chain verification. No API keys, no network, no model download — the built-in deterministic multilingual embedder is enough.
@@ -356,7 +360,7 @@ cortex-app/
 ├── evals/
 │   ├── lib/                   # Zero-dependency statistics: kappa, judge calibration, retrieval
 │   ├── cli.py                 # 12 evals subcommands, --json, honest exit codes
-│   ├── conformance/           # The public 38/38 conformance suite
+│   ├── conformance/           # The public 40/40 conformance suite
 │   ├── benchmarks/            # The 6-Pillar public benchmark suite + waves ledger and convergence report
 │   ├── tier-ladder/           # 4-tier RAG & KG ladder benchmark (Tiers A → D across 5 suites)
 │   ├── live-benchmark/        # 60-query bilingual EN+DE 3-arm institutional benchmark
@@ -396,7 +400,7 @@ We are not claiming better recall scores. Vendor benchmarks are vendor-run; we c
 
 - **13-step deletion test** — evidence, belief, summary, vector, entity link, relation, FTS row, replica copy, audit entry, tombstone, rebuild, restart, reimport.
 - **20 acceptance tests** — each with a mandatory positive-control pair, so a policy that rejects everything cannot pass by accident.
-- **Deterministic 38/38** — the public suite runs the deletion, acceptance and poison matrices plus rebuild and convergence checks, with no API key and no network.
+- **Deterministic 40/40** — the public suite runs the deletion, acceptance and poison matrices plus rebuild and convergence checks, with no API key and no network.
 - **Poison containment** — summary laundering, tool echo, corroboration laundering, and re-extraction resurrection all attempt to reach `accepted`; none do.
 - **Rebuild equality** — `rebuildFromEvidence()` reproduces the index exactly, and tombstoned content never resurrects.
 - **Offline audit verification** — every signature and hash-chain link checks without the server running.
@@ -463,7 +467,7 @@ Hermes compresses long sessions, and every naive memory plugin loses data exactl
 bun run typecheck
 bun run test:ts
 bun run test:py
-bun run test:conformance   # deterministic 38/38, no API key, no network
+bun run test:conformance   # deterministic 40/40, no API key, no network
 bun run bench              # conformance latency and footprint numbers on your machine
 bun run evals/benchmarks/src/runner.ts --split both   # re-run the 6-pillar benchmark
 bun run evals/tier-ladder/src/run.ts --scale quick --mock   # hermetic 4-tier ladder
@@ -480,7 +484,7 @@ The conformance report is written to `evals/conformance/results/conformance-repo
 
 ## Status
 
-`2.0.0-alpha.1`. The core engine, the optional model ladder (ONNX, worker, `/v1/decisions`, rerank, multimodal VL), the MCP surface, the `/ui` inspector and curator workbench, the `cortex showcase` seed, the Git/folder feeders, the format parsers, the replication transports and Postgres hub adapter, the native Rust `cortexd` scaffold, the five flagship harness adapters (Pi, Hermes, OpenClaw, OpenCode, Claude Code), the forkable `demos/cortex-chat` frontend, the vibecoded ADR tracker, the multimodal VL demo, the 38/38 conformance suite, the 6-pillar benchmark suite with its waves ledger, the Zudoku docs site, the skills portal and the specifications are all in this tree. `evals/live-benchmark` adds the reproducible bilingual EN+DE three-arm comparison. Hub mode, replica sync across machines, and the optional native core are staged behind the roadmap in [docs/v2/08-ROADMAP-AND-BENCHMARKS.md](docs/v2/08-ROADMAP-AND-BENCHMARKS.md). Pin a commit; APIs may move between alphas.
+`2.0.0-alpha.1`. The core engine, the optional model ladder (ONNX, worker, `/v1/decisions`, rerank, multimodal VL), the MCP surface, the `/ui` inspector and curator workbench, the `cortex showcase` seed, the Git/folder feeders, the format parsers, the replication transports and Postgres hub adapter, the native Rust `cortexd` scaffold, the five flagship harness adapters (Pi, Hermes, OpenClaw, OpenCode, Claude Code), the forkable `demos/cortex-chat` frontend, the vibecoded ADR tracker, the multimodal VL demo, the 40/40 conformance suite, the 6-pillar benchmark suite with its waves ledger, the Zudoku docs site, the skills portal and the specifications are all in this tree. `evals/live-benchmark` adds the reproducible bilingual EN+DE three-arm comparison. Hub mode, replica sync across machines, and the optional native core are staged behind the roadmap in [docs/v2/08-ROADMAP-AND-BENCHMARKS.md](docs/v2/08-ROADMAP-AND-BENCHMARKS.md). Pin a commit; APIs may move between alphas.
 
 ## License and attribution
 

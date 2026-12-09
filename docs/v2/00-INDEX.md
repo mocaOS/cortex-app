@@ -24,6 +24,9 @@ The one-sentence thesis, which every document below must be able to falsify: **e
 | 10 | [`10-PRODUCT-SHAPE-AND-KG-STACK.md`](./10-PRODUCT-SHAPE-AND-KG-STACK.md) | What Cortex v2 is as a product, in the order a user meets it: the minute-1 → month-1 journey, the anti-scope contract, the five-layer knowledge-graph stack, what remains to build, and the release definition of done | Product scope, packaging, layer boundaries, G8/G9 gates |
 | 11 | [`11-HUB-SCALE-AND-RUST-CORE.md`](./11-HUB-SCALE-AND-RUST-CORE.md) | How the frozen engine boundary scales from one SQLite file to a Team Hub, Postgres + pgvector + FTS, hub-only compliance, encrypted sync segments and the `cortexd` Rust binary — and the exact metrics that start or kill each project | `cortex/storage-adapter@2`, `cortex/hub-policy@1`, `cortex/sync-segment@1`, `cortex/dist@1` |
 | 12 | [`12-BENCHMARKS-AND-CONVERGENCE.md`](./12-BENCHMARKS-AND-CONVERGENCE.md) | The six-pillar judge-free suite (830 queries, 40/60 dev/test split), hard safety gates, paired statistics, anti-leakage discipline and the `< 0.3%` convergence stopping rule | Six-pillar suite, split discipline + stopping rule |
+| 13 | [`13-UX-AND-OPERATOR-WORKFLOW.md`](./13-UX-AND-OPERATOR-WORKFLOW.md) | The operator surface in the order a person meets it: three `/ui` steps (Documents → Graph → Keys) over a monochrome shell with one orange accent, uncapped entity/relation promotion behind a lazy core subgraph, scoped least-privilege API keys, GitHub repository auto-ingest, and the multi-turn Researcher + Streaming Writer research loop | `/ui` step contracts, `/v1/graph`, `/v1/documents`, `/v1/sources`, `/v1/keys`, `/v1/recall` |
+| 14 | [`14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`](./14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md) | One engine in four configurations of trust: the Tier A→D ladder and its upgrade/downgrade semantics, the shared-provider environment budget, the three-phase parallel enrichment pipeline with claim-set provenance conservation, the 3-light `/health` contract and the reproducible 4-tier benchmark protocol | Tier ladder, environment contract, enrichment phases, `/health` capability surface |
+| 15 | [`15-HIGH-SIGNAL-RETRIEVAL-AND-PROPOSITION-GRAPH.md`](./15-HIGH-SIGNAL-RETRIEVAL-AND-PROPOSITION-GRAPH.md) | Why the fourth tier was not paying for itself (A `60.45` → B `62.24` → C `75.04` → D `76.16`, i.e. `+1.12` for 32-way enrichment) and the nine research-backed levers L1–L9 that lift all four tiers monotonically: proposition-to-evidence propagation, query-to-triple indexing with weighted PPR, contextual chunk headers, asymmetric query prefixes, calibrated fusion, dual-level community retrieval, fair excerpt packing, multi-window CPU reranking, batched enrichment embedding | L1–L9 levers, additive index schema, provenance conservation + anti-overfitting ablation rule, target gates |
 
 Engineering doctrine lives in `docs/engineering/`; `CLAUDE.md` is the operating contract for the repository; `AGENTS.md` is the thin read-adapter.
 
@@ -31,6 +34,9 @@ Read `01 → 02 → 03` for the model, `04 → 05` for the trust boundary, `06 �
 delivery and proof, and `09` for the optional model stack that every tier above 0 buys into.
 Read `10` for the product shape and stack, `11` for hub scale and the native core, and `12`
 for the public benchmark suite that decides when to stop iterating.
+Read `13` for the operator surface, `14` for the tier ladder and enrichment pipeline that
+configures the engine, and `15` for the retrieval and indexing levers that must lift every
+tier before the next benchmark wave counts.
 
 ---
 
@@ -56,11 +62,12 @@ demos/multimodal-vl-recall                          real PNG/diagram evidence, E
 demos/vibecoded-team-wiki                           ~250-line ADR tracker built purely on @mocaos/cortex-client
 evals/conformance          the pass/fail matrix of doc 08, runnable with no API key
 evals/benchmarks           six-pillar judge-free suite of doc 12: dev/frozen splits, ledger, convergence report
+evals/tier-ladder          reproducible 4-tier ladder benchmark of doc 14 and the L1–L9 ablation harness of doc 15
 evals/live-benchmark       60-query bilingual EN+DE 3-arm institutional benchmark (Cortex vs naive RAG vs model stack)
 evals/lib/stats.py         judge-free statistics: Rogan–Gladen, bootstrap CIs, paired comparisons
 evals/tests, ops/execution/tests        stdlib `unittest` suites (zero third-party dependencies)
 ops/execution/graph_runner.py                       bounded multi-agent compile graphs, CG-01..CG-11
-docs/v2                                             this suite (docs 01–12)
+docs/v2                                             this suite (docs 01–15)
 ```
 
 Dependency rule: `core` depends on nothing but an embedder and a SQLite driver. `mcp`, `sdk`,

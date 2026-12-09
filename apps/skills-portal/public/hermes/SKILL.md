@@ -143,6 +143,45 @@ Install the skill next to the provider (`$HERMES_HOME/skills/cortex/` or via
 `openclaw skills install` if you run both) so the phrasing resolves even when the
 provider's prefetch is empty.
 
+## Progressive setup & "optimize my Cortex config"
+
+The provider is a client — it inherits whatever tier the Cortex server runs. Install the
+provider first, then raise the server's tier deliberately, in two steps:
+
+1. **Probe.** `hermes cortex verify` probes `GET /health` and the read path; read
+   `capabilities.tier`, `capabilities.reranker`, `capabilities.embeddings` and
+   `capabilities.llmIngestion` from it. Then enumerate `GET {base}/v1/models` on every
+   OpenAI-compatible endpoint the host can reach to see whether a reranker, an embedding model
+   or a fast JSON chat model is already available.
+2. **Auto-configure the highest tier safely reachable** on the server: the shared
+   `CORTEX_LLM_BASE_URL`/`CORTEX_LLM_API_KEY` pair, then the roles that probe clean,
+   `POST /v1/reembed` for embeddings, `POST /v1/enrich` in the background. If nothing is
+   reachable — offline, air-gapped, zero-egress — leave the server on **Tier A**: zero keys,
+   zero sockets, and `prefetch`/`sync_turn`/checkpoint all work unchanged. Never block the
+   agent from recording.
+
+The verified 4-tier table — 1,223 documents, 200 queries, 5 frozen suites, 0 forbidden hits,
+measured with `Qwen/Qwen3-VL-Reranker-2B`, `Qwen/Qwen3-VL-Embedding-2B` and
+`jcartu/WARMIND-1017-DUO-FLARE-gb202` — lives in
+`/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup`: A **68.10**, B **72.81**
+(+4.71), C **85.85** (+17.75), D **88.04** (+19.94) composite. What each rung means for a
+Hermes profile:
+
+| Server tier | What changes in Hermes |
+|---|---|
+| A Basic | `prefetch`, the five tools and the fail-closed checkpoint work offline; quality is the measured floor |
+| B + GPU rerank | better ordering of ambient `prefetch` on long, session-heavy memory; zero ingest work |
+| C + embeddings | paraphrased and cross-lingual turns reach the right evidence; in-place `POST /v1/reembed` |
+| D + LLM graph | recall can surface typed entities, alias resolution and community summaries in `why`; background `POST /v1/enrich` |
+
+On "optimize my Cortex config", check `hermes cortex status` (expect `provider=cortex`, the
+intended `CORTEX_URL` and `CORTEX_SCOPE`) plus `/health`, then quote the measured tradeoff:
+A → B **+4.7 pts** at zero ingest cost; B → C **+13.0 pts**, most on cross-lingual
+`0.419 → 0.902`, in-place `POST /v1/reembed` with zero re-uploads; C → D **+6.5 pts** on
+multi-hop `musique_2wiki`, **+10 pts** alias resolution, **+3.4 pts** thematic governance, paid
+for in background ingest tokens and a higher query p50. State what the corpus justifies and
+what it does not; do not upgrade a zero-egress profile for points it cannot use.
+
 ## Catalog submission checklist
 
 Before opening a catalog PR for the provider:

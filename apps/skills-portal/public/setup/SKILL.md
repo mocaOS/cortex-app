@@ -239,6 +239,41 @@ Rules:
   `stats.models.rerank.fallback`; a model may propose, and the `WriteGateway` still decides.
 - Full contract: `docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`.
 
+### Progressive setup & "optimize my Cortex config"
+
+Install first, upgrade second — in two steps:
+
+1. **Probe.** `GET /health` on a running instance (`capabilities.tier`, `.reranker`,
+   `.embeddings`, `.llmIngestion`), then `GET {base}/v1/models` on every OpenAI-compatible
+   endpoint the machine can reach — a local vLLM/LiteLLM, a provider gateway — to find a
+   reranker, an embedding model or a fast JSON chat model that is already available.
+2. **Auto-configure the highest tier safely reachable.** Set the shared pair plus the roles
+   that probe clean, `POST /v1/reembed` when an embedding model appears, and leave
+   `POST /v1/enrich` to the background. If nothing is reachable — offline, air-gapped, or
+   zero-egress — stay on the shipped **Tier A** (zero keys, zero sockets) and let the user
+   upload immediately. Never block the first document on a model download.
+
+The verified ladder — 1,223 documents, 200 queries, 5 frozen suites, 0 forbidden hits, measured
+with `Qwen/Qwen3-VL-Reranker-2B`, `Qwen/Qwen3-VL-Embedding-2B` and
+`jcartu/WARMIND-1017-DUO-FLARE-gb202` — is scored in full in
+`/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup` and in
+`evals/tier-ladder/results/tier-comparison.md`: A **68.10**, B **72.81** (+4.71),
+C **85.85** (+17.75), D **88.04** (+19.94) composite.
+
+On "optimize my Cortex config", read `/health` (`capabilities.*`) plus `GET /v1/reembed/status`
+and `GET /v1/enrich/status`, ask about the corpus (multilingual? long transcripts? multi-hop
+research? strict local latency?), then quote the measured tradeoff:
+
+- **A → B**: **+4.7 pts**, zero ingest cost, query p50 `24.9 → 659.8 ms`.
+- **B → C**: **+13.0 pts**, most on cross-lingual `0.419 → 0.902`, via in-place
+  `POST /v1/reembed` with zero re-uploads.
+- **C → D**: **+6.5 pts** on multi-hop `musique_2wiki`, **+10 pts** alias resolution, **+3.4 pts**
+  thematic governance, paid for in background ingest tokens and a higher query p50.
+- **Stay at A** when zero keys, offline, or sub-100 ms p95 is the requirement.
+
+Every move is a variable change and a background job; none of them re-uploads a document or
+drops a tombstone.
+
 ### The three lights in `/ui`
 
 `/ui` shows exactly three capability lights, read from `GET /health` → `capabilities`:
