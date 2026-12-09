@@ -351,8 +351,8 @@ async function modelAnswer(
   const model = (options.env.CORTEX_CHAT_MODEL ?? "").trim();
   if (!baseUrl || !apiKey || !model || sources.length === 0) return null;
   const context = sources
-    .slice(0, 6)
-    .map((source, index) => `[${index + 1}] ${source.title}\n${source.content.slice(0, 1600)}`)
+    .slice(0, 10)
+    .map((source, index) => `[${index + 1}] ${source.title}\n${source.content.slice(0, 2000)}`)
     .join("\n\n");
   try {
     const response = await fetch(`${baseUrl}/chat/completions`, {
@@ -411,7 +411,7 @@ async function expandDeepSources(
   recall: RecallResponse,
   query: string,
   scopeId: string,
-): Promise<number> {
+): Promise<RecallItem[]> {
   const counts = new Map<string, number>();
   for (const item of recall.items) {
     if (item.sourceUri) counts.set(item.sourceUri, (counts.get(item.sourceUri) ?? 0) + 1);
@@ -422,7 +422,7 @@ async function expandDeepSources(
     .map(([uri]) => uri);
   const terms = queryTerms(query);
   const seen = new Set(recall.items.map((item) => item.id));
-  let added = 0;
+  const added: RecallItem[] = [];
   for (const sourceUri of top) {
     try {
       const data = await cortexFetch(
@@ -437,14 +437,14 @@ async function expandDeepSources(
           const hits = terms.reduce((sum, term) => sum + (lower.includes(term) ? 1 : 0), 0);
           return { row, content, hits };
         })
-        .filter((candidate) => candidate.hits > 0 && candidate.content.length >= 80)
+        .filter((candidate) => candidate.hits > 0 && candidate.content.length >= 200)
         .sort((a, b) => b.hits - a.hits || b.content.length - a.content.length)
         .slice(0, 4);
       for (const candidate of candidates) {
         const id = String(candidate.row.id ?? "");
         if (!id || seen.has(id)) continue;
         seen.add(id);
-        recall.items.push({
+        const item: RecallItem = {
           id,
           type: "evidence",
           scopeId,
@@ -457,8 +457,9 @@ async function expandDeepSources(
           ...(candidate.row.sourceUri
             ? { sourceUri: String(candidate.row.sourceUri) }
             : {}),
-        } as RecallItem);
-        added += 1;
+        } as RecallItem;
+        recall.items.push(item);
+        added.push(item);
       }
     } catch {
       // Deep expansion is a best-effort second read; recall still answers.
@@ -542,6 +543,7 @@ async function* askRemote(
     thinking: `cortex_recall returned ${recall.items.length} active item(s) in ${recallMs.toFixed(1)} ms.`,
   };
 
+  let deepItems: RecallItem[] = [];
   if (input.deep) {
     yield {
       status: {
@@ -582,10 +584,10 @@ async function* askRemote(
         };
       }
     }
-    const addedBodies = await expandDeepSources(options, recall, input.query, input.scopeId);
-    if (addedBodies > 0) {
+    deepItems = await expandDeepSources(options, recall, input.query, input.scopeId);
+    if (deepItems.length > 0) {
       yield {
-        thinking: `Deep pass read ${addedBodies} substantive body chunk(s) from the top source documents.`,
+        thinking: `Deep pass read ${deepItems.length} substantive body chunk(s) from the top source documents.`,
       };
     }
   }
@@ -599,6 +601,11 @@ async function* askRemote(
     maxItems: 6,
   });
   const sources = selected.map(({ item }, index) => toSource(item, index + 1));
+  for (const item of deepItems) {
+    if (sources.length >= 10) break;
+    if (sources.some((source) => source.id === item.id)) continue;
+    sources.push(toSource(item, sources.length + 1));
+  }
   const composed =
     sources.length > 0
       ? ((await modelAnswer(options, input.query, input.scopeName, sources)) ??
