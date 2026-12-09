@@ -236,6 +236,47 @@ describe("POST /v1/ingest/dir", () => {
     expect(job.failedFiles).toBe(0);
   });
 
+  test("forgets every chunk from one upload source without touching its neighbours", async () => {
+    const runtime = await startServer();
+    const accepted = await call(runtime.url, "POST", "/v1/ingest/batch", {
+      scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+      files: [
+        { name: "drop.md", text: "# Dropdoc\nDropdoc should disappear from recall." },
+        { name: "keep.md", text: "# Keepdoc\nKeepdoc must survive the cleanup." },
+      ],
+    });
+    expect(accepted.accepted).toBe(2);
+    const job = await waitForJob(runtime.url, accepted.jobId as string);
+    expect(job.status).toBe("completed");
+
+    const forgotten = await call(runtime.url, "POST", "/v1/forget/by-source", {
+      scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+      sourcePrefix: "upload://drop.md",
+      reason: "test cleanup",
+    });
+    expect(forgotten.success).toBe(true);
+    expect(forgotten.retracted).toBeGreaterThanOrEqual(1);
+    expect(forgotten.failed).toBe(0);
+
+    const kept = await call(runtime.url, "POST", "/v1/recall", {
+      scope: DEFAULT_PRIVATE_SCOPE_ID,
+      query: "Keepdoc must survive",
+      k: 3,
+    });
+    expect(
+      (kept.items as Json[]).some((item) => String(item.content).includes("Keepdoc")),
+    ).toBe(true);
+
+    const dropped = await call(runtime.url, "POST", "/v1/recall", {
+      scope: DEFAULT_PRIVATE_SCOPE_ID,
+      query: "Dropdoc should disappear",
+      k: 3,
+    });
+    expect(
+      (dropped.items as Json[]).every((item) => !String(item.content).includes("Dropdoc")),
+    ).toBe(true);
+  });
+
   test("rejects paths outside the allowlist with 422", async () => {
     const runtime = await startServer([tempDir()]);
     const outside = tempDir("cortex-ingest-outside-");

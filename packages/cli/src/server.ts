@@ -649,6 +649,26 @@ export function forgetFromPayload(payload: JsonObject, ctx: CortexHttpContext): 
   };
 }
 
+export function forgetBySourceFromPayload(payload: JsonObject, ctx: CortexHttpContext): JsonObject {
+  const engine = ctx.engine;
+  const scopeId = resolveScopeId(
+    engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  const sourcePrefix = pickString(payload, ["sourcePrefix", "source_prefix", "sourceUri", "source_uri"]);
+  if (!sourcePrefix) {
+    throw new CortexError("invalid_request", "sourcePrefix is required");
+  }
+  const reason = pickString(payload, ["reason"]) ?? `forget by source prefix ${sourcePrefix}`;
+  const limit = pickNumber(payload, ["limit"]);
+  const result = engine.forgetBySourcePrefix(scopeId, sourcePrefix, ctx.signer, {
+    reason,
+    ...(limit !== undefined ? { limit } : {}),
+  });
+  return { success: true, ...result };
+}
+
 function watchDeltaRows(engine: CortexEngine, scopeId: string, sinceSeq: number): JsonObject[] {
   return engine.db
     .prepare(
@@ -2356,6 +2376,7 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
         "POST /v1/recall",
         "POST /v1/assert",
         "POST /v1/forget",
+        "POST /v1/forget/by-source",
         "GET /v1/watch",
         "POST /v1/watch",
         "GET /v1/graph",
@@ -2419,6 +2440,11 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
   if (path === "/v1/forget") {
     if (method !== "POST") return methodNotAllowed(path, method);
     return jsonResponse(forgetFromPayload(await readJsonBody(request, limit), ctx));
+  }
+
+  if (path === "/v1/forget/by-source") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse(forgetBySourceFromPayload(await readJsonBody(request, limit), ctx));
   }
 
   if (path === "/v1/watch") {

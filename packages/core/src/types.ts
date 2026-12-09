@@ -643,8 +643,18 @@ export interface GraphInspectResult {
   };
 }
 
-export interface CommunityStatsResult {
-  /** Communities detected at the minimum size floor (2). */
+export interface ForgetBySourceResult {
+  scopeId: string;
+  sourcePrefix: string;
+  /** Evidence rows that matched the active-source prefix. */
+  matched: number;
+  /** Evidence rows successfully retracted by this call. */
+  retracted: number;
+  failed: number;
+  evidenceIds: string[];
+}
+
+export interface CommunityStatsResult {  /** Communities detected at the minimum size floor (2). */
   total: number;
   /** Per-threshold counts, for choosing a meaningful display floor. */
   thresholds: Array<{ minSize: number; communities: number; members: number }>;

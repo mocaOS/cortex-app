@@ -88,6 +88,7 @@ import {
   type EvidenceMedia,
   type EvidenceRecord,
   type ForgetInput,
+  type ForgetBySourceResult,
   type ForgetResult,
   type GraphInspectResult,
   type HandoffRecord,
@@ -6042,6 +6043,60 @@ export class CortexEngine {
       standing: belief.standing,
       content: belief.content,
       derivedFrom,
+    };
+  }
+
+  /**
+   * Retracts every active evidence chunk whose `source_uri` starts with the
+   * given prefix. Bulk-import cleanup uses one call per source tree instead of
+   * discovering ids first; each retraction goes through the normal `forget()`
+   * cascade (tombs, memoRepair, audit), so provenance stays exact.
+   */
+  forgetBySourcePrefix(
+    scopeId: string,
+    sourcePrefix: string,
+    signer: PrincipalKeypair,
+    options: { reason?: string; limit?: number } = {},
+  ): ForgetBySourceResult {
+    const scope = this.requireScope(scopeId);
+    this.requirePrincipal(signer);
+    if (sourcePrefix.length === 0) {
+      throw new CortexError("invalid_request", "sourcePrefix is required");
+    }
+    const limit = Math.max(1, Math.min(options.limit ?? 10_000, 50_000));
+    const rows = this.writeGateway.all<{ id: string }>(
+      `SELECT id FROM evidence
+       WHERE scope_id = ? AND status = 'active'
+         AND substr(source_uri, 1, ?) = ?
+       ORDER BY recorded_at ASC
+       LIMIT ?`,
+      [scope.id, sourcePrefix.length, sourcePrefix, limit],
+    );
+    const evidenceIds: string[] = [];
+    let failed = 0;
+    for (const row of rows) {
+      try {
+        this.forget(
+          {
+            scopeId: scope.id,
+            evidenceId: row.id,
+            reason: options.reason ?? `forget by source prefix ${sourcePrefix}`,
+            cryptoShred: false,
+          },
+          signer,
+        );
+        evidenceIds.push(row.id);
+      } catch {
+        failed += 1;
+      }
+    }
+    return {
+      scopeId: scope.id,
+      sourcePrefix,
+      matched: rows.length,
+      retracted: evidenceIds.length,
+      failed,
+      evidenceIds,
     };
   }
 
