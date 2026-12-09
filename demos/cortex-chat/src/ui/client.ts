@@ -35,7 +35,11 @@ export const CLIENT_JS = String.raw`
     inspectorStack: [],
     forgetTarget: null,
     forgetReceipt: null,
-    lastQuestion: ""
+    lastQuestion: "",
+    asOf: null,
+    asOfIso: "",
+    pendingMedia: null,
+    graph: null
   };
 
   // ---------------------------------------------------------------------
@@ -112,6 +116,17 @@ export const CLIENT_JS = String.raw`
     var span = el("span", "badge", "CONTESTED" + (count ? " · " + count : ""));
     span.setAttribute("data-standing", "contested");
     return span;
+  }
+  var SAFE_MEDIA = /^image\/(png|jpeg|webp)$/;
+  var BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+  function mediaUrl(media) {
+    if (!media || !SAFE_MEDIA.test(String(media.mimeType || ""))) return null;
+    var data = String(media.dataBase64 || "");
+    if (!data || !BASE64.test(data)) return null;
+    return "data:" + media.mimeType + ";base64," + data;
+  }
+  function shortDate(ms) {
+    try { return new Date(ms).toISOString().slice(0, 10); } catch (err) { return ""; }
   }
 
   // ---------------------------------------------------------------------
@@ -437,6 +452,7 @@ export const CLIENT_JS = String.raw`
     mark.setAttribute("aria-hidden", "true");
     head.appendChild(mark);
     head.appendChild(el("span", "eyebrow", message.nothingKnown ? "HONEST ABSTENTION" : "GROUNDED ANSWER"));
+    if (message.asOfIso) head.appendChild(el("span", "asof-badge", "AS OF " + message.asOfIso));
     card.appendChild(head);
     var md = el("div", "markdown-content");
     md.innerHTML = message.error && !message.content ? "<p>" + esc("Error: " + message.error) + "</p>" : renderMarkdown(message.content);
@@ -556,7 +572,8 @@ export const CLIENT_JS = String.raw`
     var assistant = {
       id: uid("msg"), role: "assistant", content: "", ts: Date.now(),
       question: query, sources: [], thinking: [], trace: null,
-      done: false, error: null, nothingKnown: false, stage: "Connecting…"
+      done: false, error: null, nothingKnown: false, stage: "Connecting…",
+      asOfIso: state.asOf ? state.asOfIso : null
     };
     session.messages.push(assistant);
     var controller = new AbortController();
@@ -584,6 +601,7 @@ export const CLIENT_JS = String.raw`
     function startRequest(attempt) {
       assistant.reconnecting = false;
       var payload = { query: query, scopeId: state.scopeId, mode: state.askMode };
+      if (state.asOf) { payload.asOfValid = state.asOf; payload.asOfIso = state.asOfIso; }
       if (assistant.requestId) payload.requestId = assistant.requestId;
       fetch("/api/ask", {
         method: "POST",
@@ -774,6 +792,7 @@ export const CLIENT_JS = String.raw`
         });
         saveSessions();
         renderAll(); renderScopes(); renderScopeLabels(); closeSidebar();
+        if ($("graph-drawer").getAttribute("data-open") === "true") loadGraph();
         toast("Recall blast radius: " + scope.name);
       });
       host.appendChild(b);
@@ -899,6 +918,33 @@ export const CLIENT_JS = String.raw`
         head.appendChild(row);
         body.appendChild(head);
 
+        if (detail.media) {
+          var mediaSection = el("div", "modal__section");
+          mediaSection.appendChild(el("div", "eyebrow", "Image evidence"));
+          var url = mediaUrl(detail.media);
+          if (url) {
+            var figure = el("figure", "evidence-media");
+            var thumb = el("img", "evidence-thumb");
+            thumb.setAttribute("src", url);
+            thumb.setAttribute("alt", detail.media.caption || detail.title || "Evidence image");
+            thumb.setAttribute("loading", "lazy");
+            figure.appendChild(thumb);
+            if (detail.media.caption) figure.appendChild(el("figcaption", "evidence-media__caption", detail.media.caption));
+            mediaSection.appendChild(figure);
+          } else {
+            mediaSection.appendChild(el("div", "notice notice--warn", "Image payload failed strict MIME/base64 validation"));
+          }
+          var mediaMeta = el("div", "claim__head");
+          mediaMeta.appendChild(el("span", "badge badge--integrity", String(detail.media.mimeType).toUpperCase()));
+          mediaMeta.appendChild(el("span", "media-hash", "sha256 " + shortHash(detail.media.sha256)));
+          mediaSection.appendChild(mediaMeta);
+          body.appendChild(mediaSection);
+        } else if (detail.status !== "active") {
+          var shredded = el("div", "modal__section");
+          shredded.appendChild(el("div", "notice notice--warn", "MEDIA SHREDDED · no image payload remains"));
+          body.appendChild(shredded);
+        }
+
         var quoteSection = el("div", "modal__section");
         quoteSection.appendChild(el("div", "eyebrow", "Matched evidence"));
         var box = el("div", "quote-box");
@@ -991,7 +1037,7 @@ export const CLIENT_JS = String.raw`
         });
         var forget = el("button", "btn btn--danger btn--small", "Forget this evidence");
         forget.type = "button";
-        forget.addEventListener("click", function () { openForget({ kind: "evidence", id: detail.id, title: detail.title, content: content.slice(0, 200) }); });
+        forget.addEventListener("click", function () { openForget({ kind: "evidence", id: detail.id, title: detail.title, content: content.slice(0, 200), media: Boolean(detail.media) }); });
         actions.appendChild(copy); actions.appendChild(assert); actions.appendChild(forget);
         body.appendChild(actions);
       })
@@ -1180,19 +1226,77 @@ export const CLIENT_JS = String.raw`
     box.appendChild(el("div", "recorded__id", "RECORDED · " + evidence.id));
     box.appendChild(el("div", null, evidence.title + " · " + evidence.chars + " chars · " + shortHash(evidence.contentHash)));
     box.appendChild(el("div", "recorded__id", evidence.sourceUri || "no source URI"));
+    if (evidence.media) {
+      box.appendChild(el("div", "recorded__id", "MEDIA · " + String(evidence.media.mimeType).toUpperCase() + " · " + Math.round((evidence.media.bytes || 0) / 1024) + " KB · sha256 " + shortHash(evidence.media.sha256)));
+    }
     $("drawer-results").textContent = "";
     $("drawer-results").appendChild(box);
+  }
+  function renderMediaPreview() {
+    var host = $("evidence-image-preview");
+    if (!host) return;
+    host.textContent = "";
+    var media = state.pendingMedia;
+    if (!media) { host.hidden = true; return; }
+    host.hidden = false;
+    var url = mediaUrl(media);
+    if (!url) { host.appendChild(el("div", "notice notice--warn", "Unsupported image payload")); return; }
+    var figure = el("figure", "evidence-media");
+    var thumb = el("img", "evidence-thumb evidence-thumb--small");
+    thumb.setAttribute("src", url);
+    thumb.setAttribute("alt", media.name || media.mimeType);
+    figure.appendChild(thumb);
+    figure.appendChild(el("figcaption", "evidence-media__caption", media.name || media.mimeType));
+    host.appendChild(figure);
+    var row = el("div", "claim__head");
+    row.appendChild(el("span", "badge badge--integrity", String(media.mimeType).toUpperCase()));
+    row.appendChild(el("span", "media-hash", Math.round((media.bytes || 0) / 1024) + " KB"));
+    var remove = el("button", "btn btn--small btn--danger", "Remove image");
+    remove.type = "button";
+    remove.addEventListener("click", function () { clearPendingMedia(); });
+    row.appendChild(remove);
+    host.appendChild(row);
+  }
+  function clearPendingMedia() {
+    state.pendingMedia = null;
+    var input = $("evidence-image");
+    if (input) input.value = "";
+    renderMediaPreview();
+  }
+  function acceptImageFile(file) {
+    if (!file) return;
+    if (!SAFE_MEDIA.test(String(file.type || ""))) { toast("Use a PNG, JPEG or WebP image"); return; }
+    if (file.size > 1250000) { toast("Image too large (max 1.25 MB)"); return; }
+    var reader = new FileReader();
+    reader.onload = function () {
+      var result = String(reader.result || "");
+      var comma = result.indexOf(",");
+      if (comma < 0) { toast("Could not read image"); return; }
+      var dataBase64 = result.slice(comma + 1);
+      if (!BASE64.test(dataBase64)) { toast("Unsupported image encoding"); return; }
+      state.pendingMedia = { mimeType: file.type, dataBase64: dataBase64, bytes: file.size, name: file.name };
+      if (!$("evidence-title").value) $("evidence-title").value = file.name;
+      renderMediaPreview();
+      toast("Image attached · " + file.type);
+    };
+    reader.onerror = function () { toast("Could not read image"); };
+    reader.readAsDataURL(file);
   }
   function bindDrawer() {
     $("evidence-open").addEventListener("click", openDrawer);
     $("drawer-close").addEventListener("click", closeDrawer);
     $("drawer-backdrop").addEventListener("click", closeDrawer);
+    $("evidence-image").addEventListener("change", function (event) {
+      var file = event.target.files && event.target.files[0];
+      acceptImageFile(file);
+    });
     var drop = $("evidence-content");
     ["dragover", "drop"].forEach(function (name) {
       drop.addEventListener(name, function (event) {
         event.preventDefault();
         if (name !== "drop" || !event.dataTransfer || !event.dataTransfer.files.length) return;
         var file = event.dataTransfer.files[0];
+        if (SAFE_MEDIA.test(String(file.type || ""))) { acceptImageFile(file); return; }
         $("evidence-title").value = file.name;
         var reader = new FileReader();
         reader.onload = function () { $("evidence-content").value = String(reader.result || ""); };
@@ -1202,20 +1306,29 @@ export const CLIENT_JS = String.raw`
     $("evidence-form").addEventListener("submit", function (event) {
       event.preventDefault();
       var content = $("evidence-content").value;
-      if (content.trim().length < 8) { toast("Paste at least 8 characters"); return; }
+      var caption = $("evidence-caption").value.trim();
+      var media = state.pendingMedia;
+      if (content.trim().length < 8 && media) {
+        content = caption || ("Image evidence: " + (media.name || media.mimeType));
+      }
+      if (content.trim().length < 8) { toast("Paste at least 8 characters or attach an image"); return; }
       var button = $("record-btn");
       button.disabled = true;
+      var payload = {
+        scopeId: state.scopeId,
+        title: $("evidence-title").value || (media ? "Image evidence" : "Pasted evidence"),
+        sourceUri: $("evidence-uri").value || undefined,
+        content: content,
+        sourceClass: "document",
+        integrity: "machine_captured"
+      };
+      if (media) {
+        payload.media = { mimeType: media.mimeType, dataBase64: media.dataBase64, caption: caption || undefined };
+      }
       fetch("/api/record", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          scopeId: state.scopeId,
-          title: $("evidence-title").value || "Pasted evidence",
-          sourceUri: $("evidence-uri").value || undefined,
-          content: content,
-          sourceClass: "document",
-          integrity: "machine_captured"
-        })
+        body: JSON.stringify(payload)
       }).then(function (r) { return r.json().then(function (body) { return { ok: r.ok, body: body }; }); })
         .then(function (result) {
           button.disabled = false;
@@ -1226,6 +1339,8 @@ export const CLIENT_JS = String.raw`
           $("claim-quote").value = content.trim().slice(0, 160);
           $("assert-btn").disabled = false;
           $("assert-hint").textContent = "Evidence " + result.body.evidence.id + " is live in " + result.body.evidence.scopeId + ". Assert a claim against it below.";
+          clearPendingMedia();
+          $("evidence-caption").value = "";
           refreshScopes(false);
           toast("Evidence recorded");
         })
@@ -1360,6 +1475,18 @@ export const CLIENT_JS = String.raw`
       box.appendChild(el("div", "receipt__line", "WORK ORDERS 0"));
     }
     box.appendChild(el("div", "receipt__line", "AUDIT HASH " + (receipt.auditHash || "")));
+    if (target && target.media) {
+      var shredLine = el("div", "receipt__line", "MEDIA · verifying shred…");
+      box.appendChild(shredLine);
+      fetch("/api/evidence/" + encodeURIComponent(target.id))
+        .then(function (r) { return r.json(); })
+        .then(function (detail) {
+          shredLine.textContent = detail && detail.media
+            ? "MEDIA · STILL PRESENT"
+            : "MEDIA · SHREDDED ✓ · no payload remains";
+        })
+        .catch(function () { shredLine.textContent = "MEDIA · verification unavailable"; });
+    }
     host.appendChild(box);
     var follow = el("button", "btn btn--full btn--small", "Ask the follow-up question");
     follow.type = "button";
@@ -1372,6 +1499,190 @@ export const CLIENT_JS = String.raw`
       send(question);
     });
     host.appendChild(follow);
+  }
+
+  // ---------------------------------------------------------------------
+  // bi-temporal as-of chip
+  // ---------------------------------------------------------------------
+  function updateAsOfChip() {
+    var chip = $("asof-chip");
+    var value = $("asof-chip-value");
+    var note = $("composer-asof-note");
+    if (state.asOf) {
+      chip.setAttribute("data-active", "true");
+      if (value) value.textContent = state.asOfIso;
+      if (note) note.textContent = "as of " + state.asOfIso;
+    } else {
+      chip.setAttribute("data-active", "false");
+      if (value) value.textContent = "NOW";
+      if (note) note.textContent = "now";
+    }
+  }
+  function setAsOf(ms, iso) {
+    state.asOf = ms;
+    state.asOfIso = ms ? (iso || shortDate(ms)) : "";
+    var input = $("asof-input");
+    if (input) input.value = state.asOfIso;
+    updateAsOfChip();
+  }
+  function closeAsOf() {
+    var pop = $("asof-pop");
+    if (!pop) return;
+    pop.hidden = true;
+    $("asof-chip").setAttribute("aria-expanded", "false");
+  }
+  function toggleAsOf() {
+    var pop = $("asof-pop");
+    if (!pop) return;
+    var open = !pop.hidden;
+    if (open) { closeAsOf(); return; }
+    pop.hidden = false;
+    $("asof-chip").setAttribute("aria-expanded", "true");
+    $("asof-input").value = state.asOfIso;
+    $("asof-input").focus();
+  }
+  function applyAsOf() {
+    var value = ($("asof-input").value || "").trim();
+    if (!value) { setAsOf(null, ""); closeAsOf(); return; }
+    var ms = Date.parse(value + "T12:00:00.000Z");
+    if (!Number.isFinite(ms)) { toast("Pick a valid date"); return; }
+    setAsOf(ms, value);
+    closeAsOf();
+    toast("Bi-temporal recall pinned to " + value);
+  }
+
+  // ---------------------------------------------------------------------
+  // live scope graph drawer
+  // ---------------------------------------------------------------------
+  function openGraph() {
+    $("graph-drawer").setAttribute("data-open", "true");
+    $("graph-drawer").setAttribute("aria-hidden", "false");
+    $("graph-backdrop").hidden = false;
+    $("graph-btn").setAttribute("aria-expanded", "true");
+    $("graph-close").focus();
+    loadGraph();
+  }
+  function closeGraph() {
+    $("graph-drawer").setAttribute("data-open", "false");
+    $("graph-drawer").setAttribute("aria-hidden", "true");
+    $("graph-backdrop").hidden = true;
+    $("graph-btn").setAttribute("aria-expanded", "false");
+  }
+  function loadGraph() {
+    var body = $("graph-body");
+    body.textContent = "";
+    body.appendChild(el("p", "hint", "Reading graphInspect() and detectCommunities()…"));
+    fetch("/api/graph?scope=" + encodeURIComponent(state.scopeId))
+      .then(function (r) { if (!r.ok) throw new Error("graph scope not found"); return r.json(); })
+      .then(function (graph) { state.graph = graph; renderGraph(graph); })
+      .catch(function (error) {
+        body.textContent = "";
+        body.appendChild(el("div", "notice notice--error", error.message || "Could not load the scope graph"));
+      });
+  }
+  function graphSection(title, count) {
+    var section = el("div", "modal__section");
+    var head = el("div", "eyebrow", title + (count !== undefined ? " · " + count : ""));
+    section.appendChild(head);
+    return section;
+  }
+  function renderGraph(graph) {
+    var body = $("graph-body");
+    body.textContent = "";
+    var scope = graph.scope || {};
+    $("graph-title").textContent = (scope.name || "Scope") + " · graph";
+
+    var audit = graph.audit || {};
+    var auditCard = el("div", "graph-audit");
+    var auditHead = el("div", "claim__head");
+    var auditDot = el("span", "dot");
+    auditDot.setAttribute("data-standing", audit.ok ? "accepted" : "retracted");
+    auditHead.appendChild(auditDot);
+    auditHead.appendChild(el("span", "eyebrow", "OFFLINE ED25519 AUDIT CHAIN"));
+    if (audit.ok) {
+      auditHead.appendChild(el("span", "verified", "CHAIN VERIFIED"));
+    } else {
+      var broken = el("span", "badge", "CHAIN BROKEN");
+      broken.setAttribute("data-standing", "retracted");
+      auditHead.appendChild(broken);
+    }
+    auditCard.appendChild(auditHead);
+    auditCard.appendChild(el("div", "graph-audit__meta", "audit " + (audit.auditEntries || 0) + " · evidence " + (audit.evidenceChecked || 0) + " · beliefs " + (audit.beliefChecked || 0) + " · tombstones " + (audit.tombstoneChecked || 0)));
+    auditCard.appendChild(el("div", "media-hash", "head " + shortHash(audit.headHash || "")));
+    if (audit.failures && audit.failures.length) {
+      auditCard.appendChild(el("div", "notice notice--error", audit.failures.join(" · ")));
+    }
+    body.appendChild(auditCard);
+
+    var stats = graph.stats || {};
+    var strip = el("div", "graph-stats");
+    [["evidence", stats.evidence], ["beliefs", stats.beliefs], ["entities", stats.entities], ["relations", stats.relations], ["derivations", stats.derivations]].forEach(function (entry) {
+      var cell = el("div", "graph-stat");
+      cell.appendChild(el("div", "graph-stat__value", String(entry[1] || 0)));
+      cell.appendChild(el("div", "graph-stat__label", entry[0]));
+      strip.appendChild(cell);
+    });
+    body.appendChild(strip);
+
+    var entities = graph.entities || [];
+    var entitySection = graphSection("Entities", entities.length);
+    if (entities.length) {
+      var chips = el("div", "graph-chips");
+      entities.forEach(function (entity) {
+        var chip = el("span", "graph-chip");
+        chip.appendChild(el("span", "graph-chip__name", entity.name));
+        if (entity.kind) chip.appendChild(el("span", "graph-chip__kind", entity.kind));
+        chips.appendChild(chip);
+      });
+      entitySection.appendChild(chips);
+    } else {
+      entitySection.appendChild(el("p", "hint", "No curated entities in this scope yet."));
+    }
+    body.appendChild(entitySection);
+
+    var communities = graph.communities || [];
+    var communitySection = graphSection("Communities", communities.length);
+    if (communities.length) {
+      var list = el("div", "graph-communities");
+      communities.forEach(function (community) {
+        var card = el("div", "graph-community");
+        var head = el("div", "graph-community__head");
+        head.appendChild(el("span", "graph-community__label", community.label || community.id));
+        head.appendChild(el("span", "badge badge--integrity", "SIZE " + community.size));
+        head.appendChild(el("span", "media-hash", "cohesion " + Math.round((community.cohesion || 0) * 100) + "%"));
+        card.appendChild(head);
+        card.appendChild(el("div", "graph-community__entities", (community.entityNames || []).join(" · ")));
+        card.appendChild(el("div", "media-hash", (community.evidenceIds || []).length + " linked evidence id(s)"));
+        list.appendChild(card);
+      });
+      communitySection.appendChild(list);
+    } else {
+      communitySection.appendChild(el("p", "hint", "No communities detected — the graph is still too sparse."));
+    }
+    body.appendChild(communitySection);
+
+    var contested = graph.contested || [];
+    var contestedSection = graphSection("Contested beliefs", contested.length);
+    if (contested.length) {
+      contested.forEach(function (belief) {
+        var button = el("button", "graph-claim");
+        button.type = "button";
+        var head = el("div", "claim__head");
+        head.appendChild(badge(belief.standing || "contested"));
+        head.appendChild(el("span", "recorded__id", belief.claimKey));
+        button.appendChild(head);
+        button.appendChild(el("div", "graph-claim__content", belief.content));
+        button.appendChild(el("div", "claim__author", belief.authorPrincipalId || "unknown author"));
+        button.addEventListener("click", function () {
+          closeGraph();
+          openWhy(belief.id);
+        });
+        contestedSection.appendChild(button);
+      });
+    } else {
+      contestedSection.appendChild(el("p", "hint", "No contested beliefs in this scope — consensus is unbroken."));
+    }
+    body.appendChild(contestedSection);
   }
 
   // ---------------------------------------------------------------------
@@ -1391,6 +1702,15 @@ export const CLIENT_JS = String.raw`
     $("new-chat-btn").addEventListener("click", newChat);
     $("sidebar-new-chat").addEventListener("click", newChat);
     $("session-search").addEventListener("input", renderSessions);
+    $("graph-btn").addEventListener("click", openGraph);
+    $("graph-close").addEventListener("click", closeGraph);
+    $("graph-backdrop").addEventListener("click", closeGraph);
+    $("asof-chip").addEventListener("click", toggleAsOf);
+    $("asof-apply").addEventListener("click", applyAsOf);
+    $("asof-clear").addEventListener("click", function () { setAsOf(null, ""); closeAsOf(); toast("Bi-temporal pin cleared"); });
+    $("asof-input").addEventListener("keydown", function (event) {
+      if (event.key === "Enter") { event.preventDefault(); applyAsOf(); }
+    });
     $("theme-toggle").addEventListener("click", function () { applyTheme(state.theme === "dark" ? "light" : "dark"); });
     $("reset-seed").addEventListener("click", function () {
       var button = $("reset-seed");
@@ -1432,14 +1752,17 @@ export const CLIENT_JS = String.raw`
     bindDrawer();
     document.addEventListener("keydown", function (event) {
       if (event.key !== "Escape") return;
+      if (!$("asof-pop").hidden) { closeAsOf(); return; }
       if (!$("forget-dialog").hidden) { closeForget(); return; }
       if ($("inspector").hidden === false) { closeInspector(); return; }
+      if ($("graph-drawer").getAttribute("data-open") === "true") { closeGraph(); return; }
       if ($("drawer").getAttribute("data-open") === "true") { closeDrawer(); return; }
       if ($("sidebar").getAttribute("data-open") === "true") closeSidebar();
     });
     document.addEventListener("click", function (event) {
       var target = event.target;
       if (!target || !target.closest) return;
+      if (!$("asof-pop").hidden && !target.closest("#asof-pop") && !target.closest("#asof-chip")) closeAsOf();
       var cite = target.closest("[data-cite]");
       if (cite) {
         var session = activeSession();
@@ -1479,6 +1802,7 @@ export const CLIENT_JS = String.raw`
   if (bootSession && bootSession.scopeId) state.scopeId = bootSession.scopeId;
   bind();
   setModePills();
+  updateAsOfChip();
   renderScopes();
   renderScopeLabels();
   renderSessions();

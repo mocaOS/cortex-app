@@ -20,7 +20,7 @@ The verified loader discovers directory providers at
 ```bash
 D="${HERMES_HOME:-$HOME/.hermes}/plugins/cortex"
 mkdir -p "$D"
-cp __init__.py client.py plugin.yaml README.md "$D/"
+cp __init__.py client.py config_schema.py cli.py plugin.yaml README.md "$D/"
 hermes memory setup     # pick "cortex"
 hermes memory status    # expect: provider=cortex, available
 ```
@@ -46,6 +46,12 @@ Non-secret settings can also live in the provider-owned sidecar
 `~/.hermes/.env`. The local `cortex` CLI is used automatically as a fallback
 transport when the HTTP server is unreachable; disable with
 `CORTEX_ALLOW_CLI=0`.
+
+`config_schema.py` is the dashboard panel descriptor Hermes reads next to
+`__init__.py`. Its `load_config()` / `save_config()` helpers read and atomically
+write `$HERMES_HOME/cortex.json` (mode `0600`) and **never** persist a secret:
+`CORTEX_API_KEY` lives in `$HERMES_HOME/.env` and is read through Hermes' secret
+scope.
 
 ## Fail-closed compression checkpoints (recommended)
 
@@ -118,6 +124,53 @@ know"* instead of inventing an answer.
 
 Errors are JSON envelopes: `{"success": false, "error": "…", "code": "…"}`.
 
+## `hermes cortex` CLI
+
+`cli.py` registers four commands next to the provider (Hermes reads it
+automatically; `register_cli(subparser)` is the entry point):
+
+| Command | What it does | Network |
+|---|---|---|
+| `hermes cortex status` | Local config/availability probe (URL, scope, CLI, transport) | none |
+| `hermes cortex verify` | `/health` plus a one-item recall read-path probe | yes |
+| `hermes cortex recall <query>` | Evidence-first recall with standing + citations | yes |
+| `hermes cortex sync [note]` | Deltas since `--since-seq`, or record `note` as evidence | yes |
+
+```bash
+hermes cortex status
+hermes cortex verify --query "release train"
+hermes cortex recall "release train" --k 5 --min-standing corroborated
+hermes cortex sync --since-seq 42
+hermes cortex sync "Deploys go out on Tuesdays."   # record a durable note
+```
+
+Every command exits `0` on success and `1` on failure. `--json` prints one
+machine-readable object (handy for agents/scripts); `--hermes-home` overrides
+`$HERMES_HOME`. All traffic goes through `CortexClient`, so the same
+environment variables, sidecar and CLI fallback apply.
+
+## Plugin catalog submission
+
+The ready-to-submit manifest is `plugin-catalog-entry.yaml`. Exact steps for a
+`NousResearch/hermes-agent` PR:
+
+1. **Pin the commit.** In `plugin-catalog-entry.yaml`, set `commit` to the full
+   40-character SHA of the merge commit containing this directory (no branch,
+   no tag, no self-updater). Keep `subdir: packages/adapters/hermes`.
+2. **Validate locally.** From a `hermes-agent` checkout:
+   `hermes plugins validate <path-to-packages/adapters/hermes> --install-deps`
+   must pass with no warnings.
+3. **Copy the entry.** `cp plugin-catalog-entry.yaml
+   <hermes-agent>/plugin-catalog/cortex.yaml`, then confirm the `capabilities`
+   block still matches what registers — `tools`, `hooks` and `env` are asserted
+   against the provider by the test suite, so rerun it first.
+4. **Attest.** `attestation_policy` states the plugin is pure Python,
+   standard-library only, ships zero compiled binaries (ELF/Mach-O/PE/WASM) and
+   no self-updater; credentials come only from Hermes' secret scope. Nothing
+   else needs an `actions/attest-build-provenance` entry.
+5. **Open the PR** from the `mocaOS/cortex-app` owner/major-contributor account
+   with the validation output in the description, and link this README.
+
 ## Plugin catalog attestation checklist
 
 Before opening a catalog PR:
@@ -134,6 +187,8 @@ Before opening a catalog PR:
 - [ ] `pre_compress_checkpoint_api_version = 2` is truthful: the archive is
       durable and idempotent before the confirmation string is returned.
 - [ ] Catalog entry pins a full 40-character commit SHA (no self-updater).
+- [ ] `config_schema.py` writes `cortex.json` atomically with mode `0600` and
+      never persists a secret; `plugin-catalog-entry.yaml` passes the suite.
 - [ ] `is_available()` never touches the network.
 
 ## Tests
@@ -143,4 +198,8 @@ python3 -m unittest discover -s packages/adapters/hermes/tests -p 'test_*.py' -v
 ```
 
 Stdlib `unittest` only; the suite runs a real loopback `http.server` and never
-reaches the public internet.
+reaches the public internet. It covers the provider hooks and tools, the
+configuration panel (`config_schema.py`: secret filtering, `0600` atomic
+writes), every `hermes cortex` command (`status`, `verify`, `recall`, `sync`
+against the loopback server) and the catalog manifest fields
+(`plugin-catalog-entry.yaml`).

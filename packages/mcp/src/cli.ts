@@ -121,6 +121,28 @@ async function serveNode(
       headers[key] = value;
     });
     res.writeHead(response.status, headers);
+    const contentType = response.headers.get("content-type") ?? "";
+    if (contentType.startsWith("text/event-stream") && response.body) {
+      const reader = response.body.getReader();
+      res.on("close", () => {
+        void reader.cancel().catch(() => undefined);
+      });
+      try {
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          res.write(Buffer.from(chunk.value));
+        }
+      } catch {
+        // client disconnected mid-stream
+      }
+      res.end();
+      return;
+    }
+    if (!response.body) {
+      res.end();
+      return;
+    }
     res.end(Buffer.from(await response.arrayBuffer()));
   });
   await new Promise<void>((resolve) => server.listen(port, host, resolve));

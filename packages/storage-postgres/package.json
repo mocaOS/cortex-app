@@ -1,0 +1,21 @@
+{
+  "name": "@mocaos/cortex-storage-postgres",
+  "version": "2.0.0-alpha.1",
+  "type": "module",
+  "description": "Cortex v2 institutional hub storage adapter — Postgres 16+ with pgvector and tsvector GIN, no mandatory native driver",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "dependencies": {
+    "@mocaos/cortex-core": "workspace:*"
+  },
+  "scripts": {
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  }
+}

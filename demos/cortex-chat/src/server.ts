@@ -7,8 +7,9 @@
  * Routes
  *  GET  /                     OKLCh SPA (dark-first, light fallback)
  *  GET  /api/scopes           scopes + live counts + model mode
- *  GET  /api/evidence/:id     full evidence, quotes, citing beliefs
+ *  GET  /api/evidence/:id     full evidence, quotes, citing beliefs, media
  *  GET  /api/why/:beliefId    recursive why() tree + contested alternatives
+ *  GET  /api/graph?scope=…    entities, communities, contested, audit chain
  *  POST /api/ask              SSE answer stream
  *  POST /api/record           record signed evidence (EvidenceDrawer)
  *  POST /api/assert           assert a quote-verified belief
@@ -17,7 +18,7 @@
  *  POST /mcp                  Cortex MCP server on the same origin
  */
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 import {
   CortexEngine,
@@ -76,6 +77,57 @@ async function readJson(req: Request): Promise<Record<string, unknown>> {
 function stringField(body: Record<string, unknown>, key: string, fallback = ""): string {
   const value = body[key];
   return typeof value === "string" ? value : fallback;
+}
+
+/** Accept either an ISO date string or epoch milliseconds for bi-temporal asks. */
+function timestampField(body: Record<string, unknown>, key: string): number | undefined {
+  const value = body[key];
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+const MEDIA_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+const MAX_MEDIA_BASE64 = 1_800_000;
+
+export interface RecordedMedia {
+  mimeType: string;
+  dataBase64: string;
+  caption?: string;
+  sha256: string;
+}
+
+/** Parse and validate an `image/png|jpeg|webp` evidence payload. */
+function parseMedia(body: Record<string, unknown>): RecordedMedia | undefined {
+  const raw = body.media;
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("media must be an object");
+  }
+  const media = raw as Record<string, unknown>;
+  const mimeType = stringField(media, "mimeType").trim().toLowerCase();
+  if (!MEDIA_MIME_TYPES.has(mimeType)) {
+    throw new Error("media.mimeType must be image/png, image/jpeg or image/webp");
+  }
+  const dataBase64 = stringField(media, "dataBase64").trim();
+  if (dataBase64.length === 0 || dataBase64.length > MAX_MEDIA_BASE64) {
+    throw new Error("media.dataBase64 is missing or too large");
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/u.test(dataBase64)) {
+    throw new Error("media.dataBase64 is not valid base64");
+  }
+  const bytes = Buffer.from(dataBase64, "base64");
+  if (bytes.length === 0) throw new Error("media.dataBase64 decodes to zero bytes");
+  const caption = stringField(media, "caption").trim().slice(0, 500);
+  return {
+    mimeType,
+    dataBase64,
+    ...(caption ? { caption } : {}),
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+  };
 }
 
 function scopeCounts(engine: CortexEngine, scopeId: string) {
@@ -227,6 +279,12 @@ export interface EvidenceDetail {
   recordedAt: number;
   validAt?: number;
   quoteVerified: boolean;
+  media?: {
+    mimeType: string;
+    dataBase64: string;
+    caption?: string;
+    sha256: string;
+  };
   quotes: Array<{ beliefId: string; claimKey: string; quote: string; verified: boolean }>;
   standing?: string;
   citingBeliefs: Array<{ id: string; claimKey: string; standing: string; content: string; authorPrincipalId: string }>;
@@ -297,6 +355,20 @@ export function inspectEvidence(
     recordedAt: record.recordedAt,
     ...(record.validAt !== undefined ? { validAt: record.validAt } : {}),
     quoteVerified: quotes.some((quote) => quote.verified),
+    ...(record.media
+      ? {
+          media: {
+            mimeType: record.media.mimeType,
+            dataBase64: record.media.dataBase64 ?? "",
+            ...(record.media.caption ? { caption: record.media.caption } : {}),
+            sha256:
+              record.media.sha256 ??
+              createHash("sha256")
+                .update(Buffer.from(record.media.dataBase64 ?? "", "base64"))
+                .digest("hex"),
+          },
+        }
+      : {}),
     quotes,
     ...(strongestStanding(citing) ? { standing: strongestStanding(citing) } : {}),
     citingBeliefs: citing.map((belief) => ({
@@ -633,11 +705,55 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
       return json(buildScopesPayload(currentEngine, currentSeed, mode));
     }
 
+    if (path === "/api/graph" && method === "GET") {
+      const scopeId = url.searchParams.get("scope") ?? TEAM_SCOPE;
+      const scope = currentEngine.getScope(scopeId);
+      if (!scope) return errorJson("scope.not_found", `unknown scope ${scopeId}`, 404);
+      const inspection = currentEngine.graphInspect(scopeId);
+      const communities = currentEngine.detectCommunities(scopeId);
+      const audit = currentEngine.verifyAuditChain();
+      return json({
+        scope: { id: scope.id, name: scope.name, kind: scope.kind },
+        generatedAt: Date.now(),
+        stats: inspection.stats,
+        entities: inspection.entities.slice(0, 60).map((entity) => ({
+          id: entity.id,
+          name: entity.name,
+          ...(entity.kind ? { kind: entity.kind } : {}),
+        })),
+        communities: communities.slice(0, 12).map((community) => ({
+          id: community.id,
+          label: community.label,
+          size: community.size,
+          cohesion: community.cohesion,
+          entityNames: community.entityNames.slice(0, 8),
+          evidenceIds: community.evidenceIds.slice(0, 6),
+        })),
+        contested: inspection.contested.map((belief) => ({
+          id: belief.id,
+          claimKey: belief.claimKey,
+          content: belief.content,
+          standing: belief.standing,
+          authorPrincipalId: belief.authorPrincipalId,
+        })),
+        audit: {
+          ok: audit.ok,
+          auditEntries: audit.auditEntries,
+          evidenceChecked: audit.evidenceChecked,
+          beliefChecked: audit.beliefChecked,
+          tombstoneChecked: audit.tombstoneChecked,
+          headHash: audit.headHash,
+          failures: audit.failures.slice(0, 5),
+        },
+      });
+    }
+
     if (path === "/api/ask" && method === "POST") {
       const body = await readJson(req);
       const query = stringField(body, "query").trim();
       const scopeId = stringField(body, "scopeId", TEAM_SCOPE);
       const askMode = stringField(body, "mode", "chat") === "deep" ? "deep" : "chat";
+      const asOfValid = timestampField(body, "asOfValid");
       if (query.length === 0) return errorJson("ask.empty_query", "query is required", 400);
       const scope = engine.getScope(scopeId);
       if (!scope) return errorJson("scope.not_found", `unknown scope ${scopeId}`, 404);
@@ -670,7 +786,7 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
                 env,
                 principal: currentPrincipal,
               },
-              { query, mode: askMode },
+              { query, mode: askMode, ...(asOfValid !== undefined ? { asOfValid } : {}) },
             )) {
               if (req.signal.aborted || closed) break;
               controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
@@ -724,8 +840,21 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
 
     if (path === "/api/record" && method === "POST") {
       const body = await readJson(req);
-      const content = stringField(body, "content");
+      let content = stringField(body, "content");
       const scopeId = stringField(body, "scopeId", TEAM_SCOPE);
+      let media: RecordedMedia | undefined;
+      try {
+        media = parseMedia(body);
+      } catch (error) {
+        return errorJson(
+          "record.invalid_media",
+          error instanceof Error ? error.message : "invalid media",
+          400,
+        );
+      }
+      if (content.trim().length < 8 && media) {
+        content = media.caption?.trim() || `Image evidence (${media.mimeType})`;
+      }
       if (content.trim().length < 8) {
         return errorJson("record.empty_content", "content must be at least 8 characters", 400);
       }
@@ -749,7 +878,8 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
           sourceClass: stringField(body, "sourceClass", "document"),
           integrity: integrityAliases[integrity] ?? "agent_derived",
           cryptoShred: true,
-          metadata: { title, demo: "cortex-chat" },
+          metadata: { title, demo: "cortex-chat", ...(media ? { media: true } : {}) },
+          ...(media ? { media } : {}),
         },
         currentPrincipal,
       );
@@ -763,6 +893,16 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
           recordedAt: record.recordedAt,
           sourceUri: record.sourceUri,
           integrity: record.integrity,
+          ...(media
+            ? {
+                media: {
+                  mimeType: media.mimeType,
+                  sha256: media.sha256,
+                  bytes: Buffer.from(media.dataBase64, "base64").length,
+                  ...(media.caption ? { caption: media.caption } : {}),
+                },
+              }
+            : {}),
         },
         counts: scopeCounts(engine, scopeId),
       });

@@ -145,6 +145,28 @@ export interface EvidenceRecord {
 
 export type BeliefOperation = "add" | "corroborate" | "supersede" | "contest";
 
+/** One bulk-evidence write whose content is blocked by a value tombstone. */
+export interface EvidenceBatchBlocked {
+  content: string;
+  tombstoneId: string;
+  reason: string;
+}
+
+/**
+ * Result of `recordEvidenceBatch()`: the records written in one atomic
+ * transaction, the tombstone-blocked inputs (never thrown), and the inputs that
+ * were already present (idempotent re-ingest).
+ */
+export interface EvidenceBatchResult {
+  records: EvidenceRecord[];
+  blocked: EvidenceBatchBlocked[];
+  duplicates: EvidenceRecord[];
+  /** Number of `embedBatch()` calls made (one per 32-text chunk). */
+  embedBatches: number;
+  firstSeq?: number;
+  lastSeq?: number;
+}
+
 export interface RelationInput {
   from: string;
   predicate: string;
@@ -370,6 +392,12 @@ export interface RecallRequest {
    * latency impact); requires a configured `decisionModel`.
    */
   recognitionMemory?: boolean;
+  /**
+   * Opt-in model-assisted query expansion (multi-hop sub-queries + synonym
+   * leg). Requires a configured `queryDecomposer`; off by default so Tier 0
+   * recall is byte-for-byte unchanged.
+   */
+  useDecomposer?: boolean;
 }
 
 export interface RecallCitation {

@@ -37,7 +37,7 @@ import type {
   SplitName,
 } from "../types.ts";
 import { readJsonl, resolveCacheDir } from "../fetch.ts";
-import { buildLiveResources } from "./p1-multihop.ts";
+import { buildLiveResources, cognitiveRecallExtras } from "./p1-multihop.ts";
 
 const PILLAR = "p2_beir" as const;
 const K = 10;
@@ -190,10 +190,13 @@ export async function runP2Beir(options: BenchmarkRunOptions): Promise<PillarRes
     human.principalId,
   );
   const scopeId = `scope:${PILLAR}:scifact`;
+  const cognitive = resources.cognitive;
   const engine = new CortexEngine({
     now: () => Date.now(),
     embedder: resources.embedder,
     ...(resources.reranker ? { reranker: resources.reranker } : {}),
+    ...(resources.queryDecomposer ? { queryDecomposer: resources.queryDecomposer } : {}),
+    ...(cognitive && resources.decisionModel ? { decisionModel: resources.decisionModel } : {}),
   });
   const rerank = Boolean(options.live?.rerankModel);
 
@@ -232,6 +235,7 @@ export async function runP2Beir(options: BenchmarkRunOptions): Promise<PillarRes
         k: K,
         maxTokens: MAX_TOKENS,
         ...(rerank ? { rerank: true } : {}),
+        ...cognitiveRecallExtras(cognitive),
       });
       const latencyMs = Number((performance.now() - startedAt).toFixed(3));
 
@@ -299,6 +303,7 @@ export async function runP2Beir(options: BenchmarkRunOptions): Promise<PillarRes
         officialCorpusSize: corpus.length,
         officialTestQueries: testQueryIds.length,
         embedder: resources.embedderLabel === "deterministic-ngram" ? 0 : 1,
+        cognitive: cognitive ? 1 : 0,
       },
     );
   } finally {

@@ -32,7 +32,7 @@
     "test:cli": "bun test packages/cli/test",
     "test:pi": "bun test packages/adapters/pi/test",
     "test:conformance": "bun test evals/conformance/test",
-    "test:ts": "bun test packages/core/test packages/mcp/test packages/sdk/test packages/cli/test packages/adapters/pi/test packages/adapters/openclaw/test packages/adapters/opencode/test packages/adapters/claude-code/test packages/feeders/test packages/worker/test apps/inspector/test demos/cortex-chat/test demos/pi-institutional-swarm/test demos/vibecoded-team-wiki/test demos/multimodal-vl-recall/test evals/conformance/test evals/live-benchmark/test evals/benchmarks/test",
+    "test:ts": "bun test packages/core/test packages/mcp/test packages/sdk/test packages/cli/test packages/adapters/pi/test packages/adapters/openclaw/test packages/adapters/opencode/test packages/adapters/claude-code/test packages/feeders/test packages/worker/test packages/storage-postgres/test packages/sync/test packages/parsers/test apps/inspector/test demos/cortex-chat/test demos/pi-institutional-swarm/test demos/vibecoded-team-wiki/test demos/multimodal-vl-recall/test evals/conformance/test evals/live-benchmark/test evals/benchmarks/test",
     "test:py": "python3 -m unittest discover -s evals/tests -p 'test_*.py' -v && python3 -m unittest discover -s ops/execution/tests -p 'test_*.py' -v && python3 -m unittest discover -s packages/adapters/hermes/tests -p 'test_*.py' -v",
     "manifest": "node apps/skills-portal/scripts/build-manifest.mjs",
     "showcase": "bun run packages/cli/src/bin.ts showcase",

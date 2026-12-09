@@ -352,7 +352,7 @@ export function recognitionQuestion(
     kind: "predicate",
     prompt:
       "Is this passage relevant to answering the query? Answer yes only when the passage " +
-      "materially helps answer it, not merely because it shares a word.",
+      "materially helps answer, confirm, or refute the query or claim, not merely because it shares a word.",
     context: `query: ${query}\npassage (${candidate.id}): ${candidate.content}`,
   };
 }

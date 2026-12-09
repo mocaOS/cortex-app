@@ -131,7 +131,14 @@ memory, provenance and audit.
 
 - `demos/cortex-chat` — a zero-key Bun server and chat frontend with cited
   answers, visible standing, `why()` lineage, contested alternatives and a
-  `forget()` crypto-shred button.
+  `forget()` crypto-shred button. It is the forkable Pi-SDK boilerplate: copy
+  `src/ui/` and `src/pi-bridge.ts` into your app, or run it as-is:
+
+  ```bash
+  bun run demo:chat          # http://localhost:3030
+  bun test demos/cortex-chat/test
+  ```
+
 - `demos/vibecoded-team-wiki` — a full ADR tracker in roughly 400 lines with no
   database, auth layer or search engine: propose, corroborate, supersede,
   retract and ask team memory through the SDK, on a strict team policy
@@ -139,6 +146,20 @@ memory, provenance and audit.
 
 The reusable skill lives at `apps/skills-portal/public/vibecode/SKILL.md`. See a
 full walking skeleton in the [TypeScript SDK example](/examples/typescript-sdk).
+
+## Companion packages
+
+The client is the only package you need to remember things. These are siblings
+in the same monorepo and the same version line:
+
+| Package | Use it when |
+| --- | --- |
+| `@mocaos/cortex-sync` | Replicas must converge — filesystem, HTTP-peer or S3/R2 transports carrying signed records and tombstones, with per-replica deletion receipts |
+| `@mocaos/cortex-parsers` | You ingest HTML, CSV, DOCX/PPTX/EPUB, PDF or JSON/YAML and want clean Markdown before `record()` |
+| `@mocaos/cortex-storage-postgres` | The scope outgrows one SQLite file; Postgres 16 + `pgvector` behind the same `WriteGateway` |
+
+None of them changes the SDK surface: every record still arrives through
+`record()` / `assert()` and every answer still comes back evidence-first.
 
 ## Tests
 

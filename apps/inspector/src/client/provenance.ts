@@ -48,9 +48,12 @@ export const CLIENT_PROVENANCE = `
         ['CONTENT HASH', data.contentHash],
         ['SOURCE URI', data.sourceUri],
         ['INTEGRITY', data.integrity],
+        ['MIME TYPE', data.media && data.media.mimeType],
+        ['MEDIA SHA256', data.media && data.media.sha256],
         ['RECORDED AT', formatTime(data.recordedAt)],
         ['SEQ', data.seq]
       ]));
+      if (data.media) body.appendChild(renderEvidenceMedia(data.media));
       body.appendChild(signatureBlock(data));
       var quote = data.quote || data.content || quotes[node.id];
       if (quote && quote !== node.content) {
@@ -73,9 +76,11 @@ export const CLIENT_PROVENANCE = `
     var actions = el('div', 'actions');
     if (node.type === 'belief') {
       actions.appendChild(button('RETRACT / FORGET', 'btn--danger btn--small', function () { retractNode(node, 'belief'); }));
+      actions.appendChild(button('COPY OKF V0.2 MARKDOWN', 'btn--small', function () { copyOkfMarkdown(node); }));
       actions.appendChild(button('COPY ID', 'btn--small', function () { copyText(node.id); }));
     } else if (node.type === 'evidence') {
       actions.appendChild(button('RETRACT / FORGET', 'btn--danger btn--small', function () { retractNode(node, 'evidence'); }));
+      actions.appendChild(button('COPY OKF V0.2 MARKDOWN', 'btn--small', function () { copyOkfMarkdown(node); }));
       actions.appendChild(button('COPY ID', 'btn--small', function () { copyText(node.id); }));
     } else {
       actions.appendChild(button('FOCUS NEIGHBORHOOD', 'btn--accent btn--small', function () { focusEntity(data.name || node.label); }));
@@ -195,6 +200,15 @@ export const CLIENT_PROVENANCE = `
       navigator.clipboard.writeText(text).then(function () { notify('ok', 'COPIED · ' + shortId(text)); }, function () { notify('error', 'COPY FAILED'); });
     } else {
       notify('info', text);
+    }
+  }
+
+  function copyLongText(value, label) {
+    var text = String(value || '');
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { notify('ok', label || 'COPIED'); }, function () { notify('error', 'COPY FAILED'); });
+    } else {
+      notify('info', label || text);
     }
   }
 

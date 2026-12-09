@@ -176,8 +176,26 @@
         "zod": "^3.24.2",
       },
     },
+    "packages/parsers": {
+      "name": "@mocaos/cortex-parsers",
+      "version": "2.0.0-alpha.1",
+    },
     "packages/sdk": {
       "name": "@mocaos/cortex-client",
+      "version": "2.0.0-alpha.1",
+      "dependencies": {
+        "@mocaos/cortex-core": "workspace:*",
+      },
+    },
+    "packages/storage-postgres": {
+      "name": "@mocaos/cortex-storage-postgres",
+      "version": "2.0.0-alpha.1",
+      "dependencies": {
+        "@mocaos/cortex-core": "workspace:*",
+      },
+    },
+    "packages/sync": {
+      "name": "@mocaos/cortex-sync",
       "version": "2.0.0-alpha.1",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
@@ -528,9 +546,15 @@
 
     "@mocaos/cortex-opencode": ["@mocaos/cortex-opencode@workspace:packages/adapters/opencode"],
 
+    "@mocaos/cortex-parsers": ["@mocaos/cortex-parsers@workspace:packages/parsers"],
+
     "@mocaos/cortex-pi": ["@mocaos/cortex-pi@workspace:packages/adapters/pi"],
 
     "@mocaos/cortex-skills-portal": ["@mocaos/cortex-skills-portal@workspace:apps/skills-portal"],
+
+    "@mocaos/cortex-storage-postgres": ["@mocaos/cortex-storage-postgres@workspace:packages/storage-postgres"],
+
+    "@mocaos/cortex-sync": ["@mocaos/cortex-sync@workspace:packages/sync"],
 
     "@mocaos/cortex-worker": ["@mocaos/cortex-worker@workspace:packages/worker"],
 

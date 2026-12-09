@@ -23,7 +23,7 @@ jobs:
   typescript:
     name: TypeScript (Bun)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -38,8 +38,12 @@ jobs:
         run: bun run typecheck
       - name: TypeScript test suites
         run: bun run test:ts
-      - name: Measurable reference demo
+      - name: Reference demo (institutional swarm)
         run: bun run demo
+      - name: Demo (vibecoded team wiki)
+        run: bun run demo:vibecode
+      - name: Demo (multimodal recall)
+        run: bun run demo:multimodal
 
   python-suites:
     name: Python 3.13 stdlib unittest
@@ -58,6 +62,30 @@ jobs:
         run: python3 -m unittest discover -s ops/execution/tests -p 'test_*.py' -v
       - name: Hermes memory provider
         run: python3 -m unittest discover -s packages/adapters/hermes/tests -p 'test_*.py' -v
+      - name: Validate swarm compile graph template
+        run: python3 -m ops.execution.graph_runner validate ops/execution/templates/swarm-compile.graph.json
+
+  zudoku-docs:
+    name: Docs site and validator
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Validator unit tests
+        run: node --test apps/docs/scripts/validate-docs.test.mjs
+      - name: Validate docs against source
+        run: node apps/docs/scripts/validate-docs.mjs --root .
+      - name: Install docs workspace
+        run: bun install --cwd apps/docs --frozen-lockfile
+      - name: Build docs site
+        # apps/docs/zudoku.build.ts pins 4 prerender workers.
+        run: bun run --cwd apps/docs build
 
   skills-manifest:
     name: Skills manifest idempotency
@@ -68,10 +96,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - name: Generate manifest
-        run: node apps/skills-portal/scripts/build-manifest.mjs
-      - name: Regenerate and prove byte-identical output
+      - name: Generated manifest must be current
+        run: node apps/skills-portal/scripts/build-manifest.mjs --check
+      - name: Prove generation is idempotent
         run: |
+          node apps/skills-portal/scripts/build-manifest.mjs
           sha256sum \
             apps/skills-portal/public/index.json \
             apps/skills-portal/src/data/skills.generated.ts > "$RUNNER_TEMP/manifest.sha256"

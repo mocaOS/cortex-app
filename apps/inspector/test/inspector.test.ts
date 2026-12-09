@@ -6,6 +6,10 @@
  */
 
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   INSPECTOR_VERSION,
@@ -22,6 +26,18 @@ import {
   modelTierSummary,
   sanitizeModelId,
 } from "../src/telemetry.ts";
+import { INSPECTOR_CLIENT_JS } from "../src/client/index.ts";
+import { AS_OF_PRESET_KEYS, CLIENT_ASOF } from "../src/client/asof.ts";
+import { CLIENT_MEDIA, SAFE_IMAGE_MIMES } from "../src/client/media.ts";
+import { CLIENT_OKF } from "../src/client/okf.ts";
+
+/** Evaluate the exact shipped client functions (they are plain JS strings). */
+function evalClientModule<T>(source: string, names: string[]): T {
+  const factory = new Function(
+    `${source}\nreturn { ${names.map((name) => `${name}: ${name}`).join(", ")} };`,
+  );
+  return factory() as T;
+}
 
 function scriptTags(html: string): string[] {
   return html.match(/<script/gu) ?? [];
@@ -436,5 +452,202 @@ describe("model tier telemetry", () => {
     expect(html).toContain("modelTierSummary");
     expect(html).toContain("decisionModel");
     expect(html).toContain("Tier 0 Local");
+  });
+});
+
+describe("bi-temporal time-travel controls", () => {
+  test("renders AS OF controls in the Graph Explorer and Recall Playground heads", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-asof" });
+    for (const target of ["graph", "recall"]) {
+      expect(html).toContain(`id="${target}-time-travel"`);
+      expect(html).toContain(`id="${target}-as-of"`);
+      expect(html).toContain(`id="${target}-history"`);
+      expect(html).toContain(`id="${target}-asof-badge"`);
+      expect(html).toContain(`data-asof-target="${target}"`);
+    }
+    expect(html).toContain('id="graph-asof-results"');
+    for (const preset of AS_OF_PRESET_KEYS) expect(html).toContain(`data-asof="${preset}"`);
+    expect(html).toContain('type="date"');
+    expect(html).toContain("Include history");
+    expect(html).toContain("BI-TEMPORAL TIME TRAVEL");
+  });
+
+  test("scrubs forward asOfValid + includeHistory to /v1/recall", () => {
+    expect(INSPECTOR_CLIENT_JS).toContain("asOfValid");
+    expect(INSPECTOR_CLIENT_JS).toContain("includeHistory");
+    expect(INSPECTOR_CLIENT_JS).toContain("recallBody.asOfValid = asOf");
+    expect(INSPECTOR_CLIENT_JS).toContain("seedBody.asOfValid = asOf");
+    expect(INSPECTOR_CLIENT_JS).toContain("scrubGraphAsOf");
+    expect(INSPECTOR_CLIENT_JS).toContain("renderGraphAsOfSummary");
+    expect(INSPECTOR_CLIENT_JS).toContain("WHAT THE ORGANIZATION KNEW AS OF");
+    expect(INSPECTOR_CLIENT_JS).toContain("bindTimeTravelControls");
+  });
+
+  test("preset pills resolve to ISO dates against a fixed clock", () => {
+    const helpers = evalClientModule<{ asOfIsoForPreset: (preset: string, now: number) => string }>(
+      CLIENT_ASOF,
+      ["asOfIsoForPreset"],
+    );
+    const now = Date.UTC(2026, 0, 31, 12, 0, 0);
+    expect(helpers.asOfIsoForPreset("now", now)).toBe("");
+    expect(helpers.asOfIsoForPreset("-7d", now)).toBe("2026-01-24");
+    expect(helpers.asOfIsoForPreset("-30d", now)).toBe("2026-01-01");
+    expect(helpers.asOfIsoForPreset("-1y", now)).toBe("2025-01-31");
+  });
+});
+
+describe("multimodal evidence preview", () => {
+  const media = evalClientModule<{
+    isSafeImageMedia: (value: unknown) => boolean;
+    mediaImageSrc: (value: unknown) => string;
+    isMediaErased: (value: unknown) => boolean;
+  }>(CLIENT_MEDIA, ["isSafeImageMedia", "mediaImageSrc", "isMediaErased"]);
+
+  test("allowlists only png / jpeg / webp base64 payloads", () => {
+    for (const mimeType of SAFE_IMAGE_MIMES) {
+      expect(media.isSafeImageMedia({ mimeType, dataBase64: "iVBORw0KGgo=" })).toBe(true);
+    }
+    expect(media.isSafeImageMedia({ mimeType: "image/svg+xml", dataBase64: "PHN2Zz4=" })).toBe(false);
+    expect(media.isSafeImageMedia({ mimeType: "image/gif", dataBase64: "R0lGOD" })).toBe(false);
+    expect(media.isSafeImageMedia({ mimeType: "text/html", dataBase64: "PGgxPg==" })).toBe(false);
+    expect(media.isSafeImageMedia({ mimeType: "image/png", dataBase64: "javascript:alert(1)" })).toBe(false);
+    expect(media.isSafeImageMedia({ mimeType: "image/png", dataBase64: "<svg onload=alert(1)>" })).toBe(false);
+    expect(media.isSafeImageMedia({ mimeType: "image/png", dataBase64: "" })).toBe(false);
+    expect(media.isSafeImageMedia(null)).toBe(false);
+    expect(media.isSafeImageMedia({ mimeType: "image/png", dataBase64: "A".repeat(9 * 1024 * 1024) })).toBe(false);
+  });
+
+  test("builds the data URI itself and never trusts a supplied prefix", () => {
+    expect(media.mediaImageSrc({ mimeType: "image/webp", dataBase64: "UklGRg==" })).toBe(
+      "data:image/webp;base64,UklGRg==",
+    );
+    expect(
+      media.mediaImageSrc({ mimeType: "image/jpeg", dataBase64: "data:text/html;base64,PHNjcmlwdD4=" }),
+    ).toBe("");
+    expect(media.mediaImageSrc({ mimeType: "javascript:alert(1)", dataBase64: "AAAA" })).toBe("");
+    expect(media.mediaImageSrc({ mimeType: "image/png" })).toBe("");
+  });
+
+  test("marks erased media as crypto-shredded", () => {
+    expect(media.isMediaErased({ erased: true })).toBe(true);
+    expect(media.isMediaErased({ status: "erased" })).toBe(true);
+    expect(media.isMediaErased({ erasedAt: 1_700_000_000_000 })).toBe(true);
+    expect(media.isMediaErased({ mimeType: "image/png", dataBase64: "AAAA" })).toBe(false);
+    expect(media.isMediaErased(null)).toBe(false);
+  });
+
+  test("renders through createElement / setAttribute with no innerHTML", () => {
+    expect(CLIENT_MEDIA).toContain("document.createElement('img')");
+    expect(CLIENT_MEDIA).toContain("img.setAttribute('src', src)");
+    expect(CLIENT_MEDIA).toContain("MEDIA CRYPTO-SHREDDED");
+    expect(CLIENT_MEDIA).toContain("MEDIA PREVIEW BLOCKED");
+    expect(CLIENT_MEDIA).not.toContain("innerHTML");
+    expect(INSPECTOR_CLIENT_JS).toContain("renderEvidenceMedia(data.media)");
+  });
+});
+
+describe("OKF v0.2 markdown copy", () => {
+  const okf = evalClientModule<{
+    buildOkfMarkdown: (node: unknown, extra?: unknown) => string;
+  }>(CLIENT_OKF, ["buildOkfMarkdown"]);
+
+  const belief = {
+    id: "belief-1",
+    type: "belief",
+    label: "pricing",
+    content: 'Median price is "120 EUR" per guest.\nSecond line.',
+    standing: "corroborated",
+    data: {
+      claimKey: "pricing.guest",
+      kind: "fact",
+      standing: "corroborated",
+      integrity: "corroborated",
+      contentHash: "abc123",
+      payloadHash: "def456",
+      recordedAt: 1_700_000_000_000,
+      validAt: 1_690_000_000_000,
+      authorPrincipalId: "principal:human:rene",
+      citations: [
+        {
+          evidenceId: "ev-1",
+          sourceUri: "https://example.test/invoice",
+          quote: 'Price: "120"',
+          contentHash: "0123456789abcdef",
+        },
+      ],
+    },
+  };
+
+  test("emits OKF v0.2 front matter plus a cited claim", () => {
+    const markdown = okf.buildOkfMarkdown(belief, { scope: "scope:private" });
+    expect(markdown.startsWith('---\nokf_version: "0.2"')).toBe(true);
+    expect(markdown).toContain('type: "belief"');
+    expect(markdown).toContain('scope: "scope:private"');
+    expect(markdown).toContain('claim_key: "pricing.guest"');
+    expect(markdown).toContain('derived_from: ["ev-1"]');
+    expect(markdown).toContain('sources: ["https://example.test/invoice"]');
+    expect(markdown).toContain("# pricing.guest");
+    expect(markdown).toContain("## Cited evidence");
+    expect(markdown).toContain("0123456789abcdef");
+    expect(markdown).toContain('Price: \\"120\\"');
+  });
+
+  test("quotes hostile text instead of letting it break the YAML front matter", () => {
+    const hostile = {
+      id: 'x"\n---\nokf_version: "9.9"',
+      type: "belief",
+      content: "</script><img src=x onerror=alert(1)>",
+      data: { claimKey: 'a: b\n"c"', citations: [] },
+    };
+    const markdown = okf.buildOkfMarkdown(hostile, { scope: "scope:private" });
+    expect(markdown.split("\n# ")[0]).not.toContain('okf_version: "9.9"');
+    expect(markdown).toContain('okf_version: "0.2"');
+    expect(markdown.split("---").length).toBeGreaterThan(1);
+  });
+
+  test("marks evidence nodes as evidence", () => {
+    const markdown = okf.buildOkfMarkdown(
+      { id: "ev-1", type: "evidence", content: "raw bytes", data: { contentHash: "hash" } },
+      { scope: "scope:private" },
+    );
+    expect(markdown).toContain('type: "evidence"');
+    expect(markdown).toContain('content_hash: "hash"');
+  });
+});
+
+describe("1-click audit proof copy", () => {
+  test("the Audit Dashboard exposes a signed receipt copy control", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-proof" });
+    expect(html).toContain('id="audit-copy-proof"');
+    expect(html).toContain("Copy audit proof JSON");
+    expect(INSPECTOR_CLIENT_JS).toContain("state.auditProof");
+    expect(INSPECTOR_CLIENT_JS).toContain("COPY AUDIT PROOF JSON");
+    expect(INSPECTOR_CLIENT_JS).toContain("verifyAuditChain");
+    expect(INSPECTOR_CLIENT_JS).toContain("AUDIT PROOF JSON COPIED");
+  });
+
+  test("the Provenance Inspector offers OKF v0.2 markdown copy", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-okf" });
+    expect(html).toContain("copyOkfMarkdown");
+    expect(INSPECTOR_CLIENT_JS).toContain("COPY OKF V0.2 MARKDOWN");
+    expect(INSPECTOR_CLIENT_JS).toContain("buildOkfMarkdown");
+    expect(INSPECTOR_CLIENT_JS).toContain("OKF V0.2 MARKDOWN COPIED");
+    expect(INSPECTOR_CLIENT_JS).toContain("okf_version: \"0.2\"");
+  });
+});
+
+describe("client runtime hygiene", () => {
+  test("the shipped client bundle passes node --check", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cortex-inspector-"));
+    const file = join(dir, "client.js");
+    try {
+      writeFileSync(file, INSPECTOR_CLIENT_JS, "utf8");
+      const result = spawnSync(process.env.CORTEX_NODE_BIN || "node", ["--check", file], {
+        encoding: "utf8",
+      });
+      expect(result.status).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

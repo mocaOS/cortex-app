@@ -38,10 +38,27 @@ export interface QueryDecomposition {
   anchorEntities: string[];
 }
 
+/**
+ * One model-assisted expansion of a query.
+ *
+ * `subQueries` are ordered innermost-hop first; `synonyms` are the key
+ * technical / bilingual equivalents ("myocardial infarction" ↔ "heart
+ * attack", "IL-6" ↔ "interleukin-6") that a secondary FTS leg can expand into.
+ */
+export interface QueryExpansion {
+  subQueries: string[];
+  synonyms: string[];
+}
+
 /** One micro-query source; the engine treats each as a targeted lookup. */
 export interface QueryDecomposer {
   id: string;
   decompose(query: string): Promise<string[]>;
+  /**
+   * Optional richer expansion. Decomposers that can return synonyms implement
+   * this; recall falls back to `decompose()` when it is absent.
+   */
+  expand?(query: string): Promise<QueryExpansion>;
 }
 
 /** Comparison separators that split a question into two comparable arms. */
@@ -549,8 +566,11 @@ interface ChatCompletionPayload {
 /**
  * OpenAI-compatible JSON-completion decomposer.
  *
- * The prompt asks for `{"sub_queries": ["...", "..."]}`; malformed or empty
- * output degrades to `[]`, so recall simply keeps its zero-LLM decomposition.
+ * The prompt asks for
+ * `{"sub_queries": ["..."], "synonyms": ["..."]}`; malformed or empty output
+ * degrades to an empty expansion, so recall simply keeps its zero-LLM
+ * decomposition. `decompose()` stays a `string[]` for existing callers, while
+ * `expand()` exposes the synonym leg as well.
  */
 export class HttpQueryDecomposer implements QueryDecomposer {
   readonly id: string;
@@ -576,8 +596,13 @@ export class HttpQueryDecomposer implements QueryDecomposer {
   }
 
   async decompose(query: string): Promise<string[]> {
+    const expansion = await this.expand(query);
+    return expansion.subQueries.slice(0, 8);
+  }
+
+  async expand(query: string): Promise<QueryExpansion> {
     const text = clampText(query);
-    if (text.length === 0) return [];
+    if (text.length === 0) return { subQueries: [], synonyms: [] };
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -597,9 +622,11 @@ export class HttpQueryDecomposer implements QueryDecomposer {
             {
               role: "system",
               content:
-                "Decompose the user's question into ordered retrieval sub-queries. " +
-                "Innermost concrete clause first, outer relations next. " +
-                'Reply as JSON: {"sub_queries": ["..."]}.',
+                "Decompose the user's question into 2-3 atomic retrieval sub-queries " +
+                "ordered innermost concrete clause first, outer relations next, and list " +
+                "3-5 key technical or bilingual synonym terms that would retrieve the " +
+                "same claim (e.g. \"heart attack\" for \"myocardial infarction\"). " +
+                'Reply as JSON: {"sub_queries": ["..."], "synonyms": ["..."]}.',
             },
             { role: "user", content: text },
           ],
@@ -611,23 +638,32 @@ export class HttpQueryDecomposer implements QueryDecomposer {
       }
       const payload = (await response.json()) as ChatCompletionPayload;
       const content = payload.choices?.[0]?.message?.content ?? "";
-      if (typeof content !== "string" || content.trim().length === 0) return [];
-      const parsed = JSON.parse(content) as unknown;
-      const rows = Array.isArray(parsed)
-        ? parsed
-        : (parsed as { sub_queries?: unknown } | null)?.sub_queries;
-      if (!Array.isArray(rows)) return [];
-      const out: string[] = [];
-      for (const row of rows) {
-        if (typeof row !== "string") continue;
-        const value = clampText(row);
-        if (value.length === 0 || out.includes(value)) continue;
-        out.push(value);
-        if (out.length >= 8) break;
+      if (typeof content !== "string" || content.trim().length === 0) {
+        return { subQueries: [], synonyms: [] };
       }
-      return out;
+      const parsed = JSON.parse(content) as unknown;
+      const object = parsed as { sub_queries?: unknown; synonyms?: unknown } | null;
+      const rows = Array.isArray(parsed) ? parsed : object?.sub_queries;
+      return {
+        subQueries: sanitizeList(rows, 8),
+        synonyms: sanitizeList(object?.synonyms, 5),
+      };
     } finally {
       clearTimeout(timer);
     }
   }
+}
+
+/** Trimmed, de-duplicated string list from an unknown JSON payload value. */
+function sanitizeList(value: unknown, limit: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const row of value) {
+    if (typeof row !== "string") continue;
+    const text = clampText(row);
+    if (text.length === 0 || out.includes(text)) continue;
+    out.push(text);
+    if (out.length >= limit) break;
+  }
+  return out;
 }

@@ -150,6 +150,10 @@ export function renderChatHtml(options: RenderChatOptions = {}): string {
         <span data-scope-name>${scopeName}</span>
       </button>
       <span class="pill pill--mode" id="header-mode" data-mode="${escapeHtml(mode)}" role="status" aria-live="polite">${modeLabel}</span>
+      <button class="pill pill--graph pill--button" id="graph-btn" type="button" aria-label="Open scope graph summary" aria-controls="graph-drawer" aria-expanded="false" title="Scope graph, communities and audit chain">
+        <span class="pill__dot" aria-hidden="true"></span>
+        <span>Graph</span>
+      </button>
       <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle dark and light theme" title="Toggle theme">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6l1.4 1.4m10 10 1.4 1.4m0-12.8-1.4 1.4m-10 10L5.6 18.4"/><circle cx="12" cy="12" r="4"/></svg>
       </button>
@@ -210,6 +214,10 @@ export function renderChatHtml(options: RenderChatOptions = {}): string {
         <label class="sr-only" for="composer-input">Ask Cortex</label>
         <input class="composer__input" id="composer-input" type="text" placeholder="Ask about decisions, contracts, incidents…" maxlength="2000" />
         <span class="composer__scope" id="scope-chip" title="Recall blast radius">${scopeName}</span>
+        <button class="composer__asof" id="asof-chip" type="button" aria-expanded="false" aria-controls="asof-pop" title="Bi-temporal recall: ask as of a date">
+          <span class="composer__asof-key">AS OF</span>
+          <span id="asof-chip-value">NOW</span>
+        </button>
         <button class="send" id="send-btn" type="submit" aria-label="Send message" disabled>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
@@ -217,7 +225,16 @@ export function renderChatHtml(options: RenderChatOptions = {}): string {
       </form>
       <div class="composer__caption">
         <span aria-hidden="true">⌕</span>
-        <span>Searching in <strong id="composer-scope-name">${scopeName}</strong> · <span class="mono" id="composer-scope-id">${scopeId}</span></span>
+        <span>Searching in <strong id="composer-scope-name">${scopeName}</strong> · <span class="mono" id="composer-scope-id">${scopeId}</span> · <span class="mono" id="composer-asof-note">now</span></span>
+      </div>
+      <div class="asof-pop" id="asof-pop" hidden>
+        <div class="eyebrow">Bi-temporal recall</div>
+        <label class="field"><span>As of date</span><input class="input" id="asof-input" type="date" /></label>
+        <p class="hint">Only beliefs and evidence valid on this date are recalled. Now clears the pin.</p>
+        <div class="asof-pop__actions">
+          <button class="btn btn--small" id="asof-clear" type="button">Now</button>
+          <button class="btn btn--accent btn--small" id="asof-apply" type="button">Apply</button>
+        </div>
       </div>
     </div>
   </div>
@@ -254,6 +271,9 @@ export function renderChatHtml(options: RenderChatOptions = {}): string {
     <form id="evidence-form" style="display:grid;gap:10px">
       <label class="field"><span>Title</span><input class="input" id="evidence-title" placeholder="e.g. Aurora renewal memo" maxlength="120" /></label>
       <label class="field"><span>Source URI</span><input class="input mono" id="evidence-uri" placeholder="https://wiki.acme.internal/…" /></label>
+      <label class="field"><span>Image evidence · PNG / JPEG / WebP</span><input class="input" id="evidence-image" type="file" accept="image/png,image/jpeg,image/webp" /></label>
+      <label class="field"><span>Image caption</span><input class="input" id="evidence-caption" placeholder="What does this image show?" maxlength="240" /></label>
+      <div class="media-preview" id="evidence-image-preview" hidden></div>
       <label class="field"><span>Document text</span><textarea class="textarea" id="evidence-content" placeholder="Paste the evidence exactly as written. Quotes are verified verbatim against this text."></textarea></label>
       <div style="display:flex;gap:6px;justify-content:flex-end">
         <button class="btn btn--accent btn--small" id="record-btn" type="submit">Record evidence</button>
@@ -273,6 +293,22 @@ export function renderChatHtml(options: RenderChatOptions = {}): string {
   </div>
 </div>
 <button class="backdrop" id="drawer-backdrop" type="button" aria-label="Close evidence drawer" tabindex="-1" hidden></button>
+
+<div class="drawer drawer--graph" id="graph-drawer" data-open="false" aria-hidden="true" aria-label="Scope graph summary">
+  <div class="drawer__head">
+    <div>
+      <div class="eyebrow">Scope graph</div>
+      <div class="brand__title" id="graph-title" style="font-size:14px">Graph &amp; communities</div>
+    </div>
+    <button class="icon-btn" id="graph-close" type="button" aria-label="Close graph summary">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+  <div class="drawer__body" id="graph-body">
+    <p class="hint">Loading the live graph…</p>
+  </div>
+</div>
+<button class="backdrop" id="graph-backdrop" type="button" aria-label="Close graph summary" tabindex="-1" hidden></button>
 
 <div class="dialog" id="forget-dialog" role="dialog" aria-modal="true" aria-labelledby="forget-title" hidden>
   <div class="dialog__panel" role="document">

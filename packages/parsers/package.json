@@ -1,0 +1,18 @@
+{
+  "name": "@mocaos/cortex-parsers",
+  "version": "2.0.0-alpha.1",
+  "type": "module",
+  "description": "Cortex v2 zero-native-dependency document parsers — institutional files to clean structured Markdown in milliseconds",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  }
+}

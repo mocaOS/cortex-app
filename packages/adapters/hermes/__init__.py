@@ -890,11 +890,21 @@ class CortexMemoryProvider(MemoryProvider):
                 "default": "",
             },
             {
+                "key": "timeout_s",
+                "description": "Per-request timeout in seconds",
+                "default": 5,
+                "type": "number",
+                "minimum": 1,
+                "maximum": 120,
+                "step": 1,
+            },
+            {
                 "key": "api_key",
                 "description": "Cortex API key (only needed when the server enforces auth)",
                 "secret": True,
                 "required": False,
                 "env_var": "CORTEX_API_KEY",
+                "default": "",
             },
         ]
 

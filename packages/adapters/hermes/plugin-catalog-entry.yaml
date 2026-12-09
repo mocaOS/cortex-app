@@ -1,0 +1,67 @@
+# Ready-to-submit entry for NousResearch/hermes-agent `plugin-catalog/cortex.yaml`.
+#
+# Copy this file to `plugin-catalog/cortex.yaml` in a Hermes Agent PR, then bump
+# `commit` to the full 40-character SHA of the merge commit that contains the
+# submitted `packages/adapters/hermes/` tree (no branch, no tag, no self-updater).
+name: cortex
+version: 2.0.0-alpha.1
+category: memory
+description: >-
+  Cortex v2 institutional memory — accountable, evidence-first recall with
+  standing and citations, fail-closed pre-compress checkpoints that archive the
+  transcript as signed evidence before any lossy rewrite, and native
+  recall/record/assert/forget/watch tools backed by a local Cortex v2 server.
+repository: https://github.com/mocaOS/cortex-app
+subdir: packages/adapters/hermes
+entry: __init__.py
+license: Apache-2.0
+commit: d86477324308fd2e0b7d3cb674fa9281342bfea7
+requires_hermes: ">=0.9.0"
+
+capabilities:
+  pre_compress_checkpoint_api_version: 2
+  network:
+    - "http://127.0.0.1:8787"
+  tools:
+    - cortex_recall
+    - cortex_record
+    - cortex_assert
+    - cortex_forget
+    - cortex_watch
+  hooks:
+    - system_prompt_block
+    - prefetch
+    - queue_prefetch
+    - sync_turn
+    - on_pre_compress
+    - on_session_switch
+    - on_session_end
+    - shutdown
+  env:
+    - CORTEX_URL
+    - CORTEX_API_KEY
+    - CORTEX_SCOPE
+    - CORTEX_TIMEOUT_S
+    - CORTEX_CLI
+    - CORTEX_ALLOW_CLI
+  files:
+    - "$HERMES_HOME/cortex.json"
+    - "$HERMES_HOME/cortex/checkpoints.json"
+  python_dependencies: []
+
+attestation_policy:
+  language: python
+  stdlib_only: true
+  compiled_binaries: none
+  statement: >-
+    Pure-Python, standard-library-only plugin: it ships zero compiled binaries
+    (no ELF, Mach-O, PE or WASM artefacts) and no self-updater. Transport is
+    urllib over a local Cortex v2 server with an optional local `cortex` CLI
+    fallback. Credentials are read only through Hermes' secret scope
+    (CORTEX_API_KEY in $HERMES_HOME/.env); no secret is written to
+    $HERMES_HOME/cortex.json. All hooks are implemented in one entry file and
+    register() constructs a fresh provider instance per agent.
+  provenance:
+    - "zero third-party Python dependencies (python_dependencies: [])"
+    - "stdlib unittest loopback suite, no public network in tests"
+    - "no core overrides; network is localhost-only by default"

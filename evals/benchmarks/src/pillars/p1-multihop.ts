@@ -22,11 +22,13 @@ import {
   generateKeypair,
   HttpDecisionsClient,
   HttpOpenAIEmbedder,
+  HttpQueryDecomposer,
   HttpReranker,
   type DecisionModel,
   type Embedder,
   type EvidenceMedia,
   type PrincipalKeypair,
+  type QueryDecomposer,
   type Reranker,
 } from "@mocaos/cortex-core";
 
@@ -251,8 +253,19 @@ export class CachingBatchEmbedder implements Embedder {
 export interface LiveEngineResources {
   embedder: Embedder;
   reranker?: Reranker;
-  /** Poisons screening (`/v1/decisions`); only P6 wires it into its engines. */
+  /**
+   * `/v1/decisions` client. P6 wires it into its engines for poisoning screens;
+   * the cognitive wave also hands it to P1/P2/P5 for recognition memory.
+   */
   decisionModel?: DecisionModel;
+  /**
+   * Wave-1 cognitive stack: the builder model's decomposer. Only present when
+   * `live.builderModel` is configured and `--cognitive` / `CORTEX_BENCH_COGNITIVE=1`
+   * turned the wave on; recall stays byte-identical when it is absent.
+   */
+  queryDecomposer?: QueryDecomposer;
+  /** True only for the cognitive live wave (decomposer + recognition memory). */
+  cognitive: boolean;
   /** `openai-compatible:<model>` in live mode, `deterministic-ngram` for Tier 0. */
   embedderLabel: string;
   live: boolean;
@@ -260,6 +273,42 @@ export interface LiveEngineResources {
   warm: (texts: Iterable<string>) => Promise<void>;
   /** Distinct texts held in the per-run cache (0 for Tier 0). */
   cachedEmbeddings: () => number;
+}
+
+/** `BenchmarkRunOptions.live` plus the Wave-7 cognitive switch. */
+type CognitiveLiveConfig = NonNullable<BenchmarkRunOptions["live"]> & {
+  cognitive?: boolean;
+};
+
+/**
+ * True when this run should add the Wave-1 cognitive stack.
+ *
+ * The flag travels on `options.live.cognitive`; `CORTEX_BENCH_COGNITIVE=1` is
+ * the env-only alternative so a wave can be pinned from CI. Tier 0 (no live
+ * config) never turns cognition on.
+ */
+export function wantsCognitiveRecall(
+  options: BenchmarkRunOptions,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const live = options.live as CognitiveLiveConfig | undefined;
+  if (!live) return false;
+  if (live.cognitive === true) return true;
+  return env.CORTEX_BENCH_COGNITIVE?.trim() === "1";
+}
+
+/**
+ * Recall-level cognitive switches. `useDecomposer` is forwarded for the
+ * post-`01-core-cognitive` `RecallRequest`; before that lands the engine fires
+ * the decomposer whenever one is wired, so the extra key is inert but valid.
+ */
+export interface CognitiveRecallExtras {
+  useDecomposer?: boolean;
+  recognitionMemory?: boolean;
+}
+
+export function cognitiveRecallExtras(enabled: boolean): CognitiveRecallExtras {
+  return enabled ? { useDecomposer: true, recognitionMemory: true } : {};
 }
 
 /**
@@ -274,16 +323,32 @@ export interface LiveEngineResources {
 export async function buildLiveResources(
   options: BenchmarkRunOptions,
 ): Promise<LiveEngineResources> {
-  const live = options.live;
+  const live = options.live as CognitiveLiveConfig | undefined;
   if (!live?.embedModel) {
     return {
       embedder: new DeterministicMultilingualEmbedder(256),
       embedderLabel: "deterministic-ngram",
       live: false,
+      cognitive: false,
       warm: async () => {},
       cachedEmbeddings: () => 0,
     };
   }
+  const cognitive = wantsCognitiveRecall(options);
+  const builderModel = live.builderModel?.trim();
+  if (cognitive && !builderModel) {
+    throw new Error(
+      "cognitive live wave requires CORTEX_BENCH_BUILDER_MODEL for HttpQueryDecomposer",
+    );
+  }
+  const queryDecomposer =
+    cognitive && builderModel
+      ? new HttpQueryDecomposer({
+          baseUrl: live.baseUrl,
+          apiKey: live.apiKey,
+          model: builderModel,
+        })
+      : undefined;
   const http = new HttpOpenAIEmbedder({
     baseUrl: live.baseUrl,
     model: live.embedModel,
@@ -305,8 +370,10 @@ export async function buildLiveResources(
     embedder,
     ...(reranker ? { reranker } : {}),
     ...(decisionModel ? { decisionModel } : {}),
+    ...(queryDecomposer ? { queryDecomposer } : {}),
     embedderLabel: embedder.id,
     live: true,
+    cognitive,
     warm: (texts) => embedder.warm(texts),
     cachedEmbeddings: () => embedder.size,
   };
@@ -338,6 +405,10 @@ async function scoreItem(
     now: () => Date.now(),
     embedder: engines.embedder,
     ...(engines.reranker ? { reranker: engines.reranker } : {}),
+    ...(engines.queryDecomposer ? { queryDecomposer: engines.queryDecomposer } : {}),
+    ...(engines.cognitive && engines.decisionModel
+      ? { decisionModel: engines.decisionModel }
+      : {}),
   });
   try {
     engine.registerPrincipal(principals.human);
@@ -372,6 +443,7 @@ async function scoreItem(
       k: K,
       maxTokens: MAX_TOKENS,
       ...(rerank ? { rerank: true } : {}),
+      ...cognitiveRecallExtras(engines.cognitive),
     });
     const latencyMs = Number((performance.now() - startedAt).toFixed(3));
 
@@ -551,6 +623,6 @@ export async function runP1Multihop(options: BenchmarkRunOptions): Promise<Pilla
     options.split,
     queries,
     hardGates,
-    { datasetRows: 2417 + 100 },
+    { datasetRows: 2417 + 100, cognitive: engines.cognitive ? 1 : 0 },
   );
 }

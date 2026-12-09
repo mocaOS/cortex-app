@@ -12,6 +12,8 @@ import {
   TOOL_DEFINITIONS,
   type ToolDefinition,
 } from "./tools.ts";
+import { PROMPT_DEFINITIONS } from "./prompts.ts";
+import { RESOURCE_TEMPLATES, STATIC_RESOURCES } from "./resources.ts";
 import { PRIMARY_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from "./protocol.ts";
 
 export const ERROR_CODES = [
@@ -98,6 +100,52 @@ export function renderToolsMarkdown(): string {
     lines.push("");
   }
 
+  lines.push("## Resources");
+  lines.push("");
+  lines.push(
+    "Static documents, each read with honest `ttlMs` + `cacheScope` hints. All payloads are data.",
+  );
+  lines.push("");
+  lines.push("| URI | Name | Description |");
+  lines.push("|---|---|---|");
+  for (const resource of STATIC_RESOURCES) {
+    lines.push(`| \`${resource.uri}\` | ${resource.name} | ${resource.description} |`);
+  }
+  lines.push("");
+  lines.push("## Resource templates");
+  lines.push("");
+  lines.push("Live graph views addressed by RFC 6570 single-variable URI templates.");
+  lines.push("");
+  lines.push("| Template | Name | Description |");
+  lines.push("|---|---|---|");
+  for (const template of RESOURCE_TEMPLATES) {
+    lines.push(`| \`${template.uriTemplate}\` | ${template.name} | ${template.description} |`);
+  }
+  lines.push("");
+  lines.push("## Prompts");
+  lines.push("");
+  lines.push(
+    "Reusable operating procedures (`prompts/list`, `prompts/get`), cached `ttlMs: 300000`, `cacheScope: public`.",
+  );
+  lines.push("");
+  for (const prompt of PROMPT_DEFINITIONS) {
+    const args = prompt.arguments
+      .map((argument) => `\`${argument.name}\`${argument.required ? "" : " (optional)"}`)
+      .join(", ");
+    lines.push(`- \`${prompt.name}\` — ${prompt.description} Arguments: ${args || "none"}.`);
+  }
+  lines.push("");
+  lines.push("## Live subscriptions");
+  lines.push("");
+  lines.push(
+    "`subscriptions/listen` returns a `text/event-stream` that opens with the JSON-RPC response " +
+      "(carrying `subscriptionId`) and the requested `list_changed` notifications, then streams " +
+      "`notifications/resources/updated` whenever `cortex_record`, `cortex_assert` or " +
+      "`cortex_forget` mutates a scope. Each event carries " +
+      '`_meta["io.modelcontextprotocol/subscriptionId"]`, the scope id and the stale resource URIs; ' +
+      "the event is a URI, never the graph, so subscribers re-read with fresh cache hints.",
+  );
+  lines.push("");
   lines.push("## Error codes");
   lines.push("");
   lines.push("Tool failures return `isError: true` with a structured body:");

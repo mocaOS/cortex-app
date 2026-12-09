@@ -26,14 +26,14 @@ demos/cortex-chat
 cd demos/cortex-chat
 bun install                 # workspace links only; no native addons
 bun run dev                 # http://localhost:3030
-bun test                    # 11 hermetic tests, no network, no keys
+bun test                    # 15 hermetic tests, no network, no keys
 npx tsc --noEmit -p tsconfig.json
 ```
 
 No `.env` file is needed and no database is created. The graph lives in memory and is
 re-seeded on every boot; **Reset demo seed** in the sidebar re-seeds without a restart.
 
-## The four things to try
+## The six things to try
 
 1. **Multi-hop, cited answer.** Ask *"Which architecture decisions depend on the Aurora payment
    gateway, and how deep is the why() chain?"*. Open the `accepted` belief chip: its inspector
@@ -50,6 +50,13 @@ re-seeded on every boot; **Reset demo seed** in the sidebar re-seeds without a r
    the tombstone id, retracted evidence/belief counts, surviving independent ids, rebuild work
    orders and the signed `auditHash`. Press **Ask the follow-up question**: Cortex now returns an
    honest `nothing_known` with zero leaked text.
+5. **Multimodal evidence.** Open the **Evidence drawer**, attach a PNG/JPEG/WebP image with a
+   caption, and record it. The payload is stored AES-256-GCM encrypted with a `sha256` badge in
+   the **Source inspector**; **Forget & crypto-shred** verifies that the image payload is gone.
+6. **Time travel + live graph.** Click **AS OF** in the composer, pick a date and ask again —
+   `asOfValid` pins recall to what the institution believed on that date. The **Graph** button in
+   the header opens the active scope's entities, detected communities, contested beliefs (click
+   one to open its `why()` inspector) and the offline Ed25519 audit-chain status.
 
 Switch **Scopes** in the sidebar to see the blast radius change. `scope:acme-eng` holds the
 engineering documents; `scope:acme-exec` holds the signed MSA and an untrusted vendor press
@@ -80,10 +87,11 @@ to the client.
 |---|---|---|
 | `GET` | `/` | the SPA (CSP nonce, no inline handlers) |
 | `GET` | `/api/scopes` | scopes, live evidence/belief/contested counts, active mode |
-| `GET` | `/api/evidence/:id?q=` | full evidence, matched quote, `quoteVerified`, citing beliefs, alternatives |
+| `GET` | `/api/evidence/:id?q=` | full evidence, matched quote, `quoteVerified`, citing beliefs, alternatives, encrypted image `media` |
 | `GET` | `/api/why/:beliefId` | recursive `why()` tree, depth, contested alternatives, cited evidence |
-| `POST` | `/api/ask` | SSE: `status` → `thinking`/`tool_call` → `cortex_trace` → `sources` → `evidence` → `content` → `done` |
-| `POST` | `/api/record` | record signed evidence (`EvidenceDrawer`) |
+| `GET` | `/api/graph?scope=` | entities, detected communities, contested beliefs and `verifyAuditChain()` status |
+| `POST` | `/api/ask` | SSE: `status` → `thinking`/`tool_call` → `cortex_trace` → `sources` → `evidence` → `content` → `done`; accepts `asOfValid` (ISO date or epoch ms) |
+| `POST` | `/api/record` | record signed evidence (`EvidenceDrawer`), optionally with `media: { mimeType, dataBase64, caption }` |
 | `POST` | `/api/assert` | assert a belief; verbatim quotes are verified or rejected with `quote_not_found` |
 | `POST` | `/api/forget` | cascade + `cryptoShred: true`, returns the receipt |
 | `POST` | `/api/reset` | re-seed the demo graph |

@@ -4,6 +4,26 @@ export const CLIENT_AUDIT = `
   function bindAudit() {
     var run = $('verify-btn');
     if (run) run.addEventListener('click', function () { runAudit(); });
+    var copy = $('audit-copy-proof');
+    if (copy) copy.addEventListener('click', function () { copyAuditProof(); });
+  }
+
+  function auditProofReceipt() {
+    var proof = state.auditProof;
+    return JSON.stringify({
+      receipt: 'cortex.audit.verifyAuditChain',
+      scope: scopeValue(),
+      verifiedAt: new Date().toISOString(),
+      proof: proof || null
+    }, null, 2);
+  }
+
+  function copyAuditProof() {
+    if (!state.auditProof) {
+      notify('error', 'RUN CHAIN VERIFICATION FIRST · THEN COPY THE SIGNED RECEIPT');
+      return;
+    }
+    copyLongText(auditProofReceipt(), 'AUDIT PROOF JSON COPIED · SIGNED RECEIPT');
   }
 
   function bindSync() {
@@ -162,6 +182,7 @@ export const CLIENT_AUDIT = `
       var watch = results[3];
 
       if (health.ok) renderModelTier(health.data && health.data.models);
+      state.auditProof = verify.ok ? verify.data : { ok: false, failures: [verify.error && verify.error.message ? verify.error.message : 'daemon did not answer'] };
       host.appendChild(renderVerifyHero(verify));
       var grid = el('div', 'card-grid');
       grid.appendChild(renderVerifyDetail(verify));
@@ -196,6 +217,7 @@ export const CLIENT_AUDIT = `
     right.appendChild(el('div', 'section-label', 'HEAD HASH'));
     right.appendChild(mono(data.headHash || '—'));
     right.appendChild(button('RE-RUN VERIFICATION', 'btn--accent btn--small', function () { runAudit(); }));
+    right.appendChild(button('COPY AUDIT PROOF JSON', 'btn--small', function () { copyAuditProof(); }));
     hero.appendChild(right);
     return hero;
   }

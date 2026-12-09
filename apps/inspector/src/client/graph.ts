@@ -746,12 +746,16 @@ export const CLIENT_GRAPH = `
 
   function loadGraph(entityQuery) {
     var scope = scopeValue();
+    var asOf = asOfMillis('graph');
+    var asOfLabel = asOfDateValue('graph');
     var hint = $('graph-hint');
-    if (hint) hint.textContent = 'LOADING GRAPH · ' + scope;
+    if (hint) hint.textContent = 'LOADING GRAPH · ' + scope + (asOfLabel ? ' · AS OF ' + asOfLabel : '');
     var query = '/v1/graph?scope=' + enc(scope);
     if (entityQuery) query += '&entity=' + enc(entityQuery) + '&depth=3';
     var graphPromise = request(query).catch(function (error) { return { __error: error }; });
-    var recallPromise = request('/v1/recall', { body: { scope: scope, query: '', k: 100, maxTokens: 6000, includeHistory: true, minStanding: 'proposed' } }).catch(function (error) { return { __error: error }; });
+    var recallBody = { scope: scope, query: '', k: 100, maxTokens: 6000, includeHistory: true, minStanding: 'proposed' };
+    if (asOf !== null) recallBody.asOfValid = asOf;
+    var recallPromise = request('/v1/recall', { body: recallBody }).catch(function (error) { return { __error: error }; });
     Promise.all([graphPromise, recallPromise]).then(function (results) {
       var graphResult = results[0] || {};
       var recallResult = results[1] || {};
@@ -767,7 +771,9 @@ export const CLIENT_GRAPH = `
       var seedPromise = Promise.resolve();
       if (shouldSeed) {
         seedPromise = Promise.all(terms.map(function (term) {
-          return request('/v1/recall', { body: { scope: scope, query: term, k: 8, maxTokens: 2500, includeHistory: true, minStanding: 'proposed' } })
+          var seedBody = { scope: scope, query: term, k: 8, maxTokens: 2500, includeHistory: true, minStanding: 'proposed' };
+          if (asOf !== null) seedBody.asOfValid = asOf;
+          return request('/v1/recall', { body: seedBody })
             .then(function (data) { return data; })
             .catch(function () { return null; });
         })).then(function (responses) {
@@ -775,6 +781,7 @@ export const CLIENT_GRAPH = `
         });
       }
       return seedPromise.then(function () {
+        renderGraphAsOfSummary(merged);
         var neighborhoodIds = (graphResult.neighborhood && graphResult.neighborhood.beliefIds) || [];
         var beliefsInRecall = merged.items.filter(function (item) { return item && item.type === 'belief'; }).map(function (item) { return item.id; });
         var whyIds = neighborhoodIds.concat(beliefsInRecall);

@@ -80,10 +80,11 @@ Two things are worth seeing before writing code, because they are the product sh
 A complete chat UI in a single Bun process, built on the Pi SDK and the Cortex client. Cited answers, visible standing, a `why()` lineage panel, contested claims side by side, and a `forget()` button that crypto-shreds and shows the erasure receipt. Fork it, rename it, ship it inside your own product:
 
 ```bash
-bun run demos/cortex-chat/src/server.ts
+bun run demo:chat          # http://localhost:3030
+bun test demos/cortex-chat/test
 ```
 
-It is ~one server file plus static assets — no build step, no app host, no framework lock-in. Point it at your scope, or copy the recall rendering and provenance panel into the app you already have.
+It is ~one server file plus static assets — no build step, no app host, no framework lock-in. Point it at your scope, or copy the recall rendering and provenance panel into the app you already have. `/mcp` on the same port is the real MCP server, so the graph the chat reads is the graph your agent reads.
 
 ### `cortex showcase` — Graph Explorer and Curator Workbench
 
@@ -96,6 +97,32 @@ npx @mocaos/cortex showcase
 ```
 
 `GET /ui` is one self-contained HTML document with a strict CSP: a graph and lineage view, live counters, the pending and contested approval queue, and an offline Ed25519 audit badge. Promotions in an `org` scope go through a curator token bound to the belief's payload hash — the agent API key is rejected there by construction. The UI is not a destination: delete `apps/inspector` and the engine, MCP and SDK keep working.
+
+### Optional packages around the engine
+
+Memory is the one dependency. Everything else is a separate package you adopt only when the
+problem shows up:
+
+- **`@mocaos/cortex-sync`** — filesystem, HTTP-peer and S3/R2 transports with monotonic signed
+  tombstones and per-replica deletion receipts, so a deletion follows every copy.
+- **`@mocaos/cortex-parsers`** — zero-dependency HTML, CSV, DOCX/PPTX/EPUB, PDF and JSON/YAML to
+  clean Markdown, ready for `record()` and the deterministic KG extractor.
+- **`@mocaos/cortex-storage-postgres`** — Postgres 16 with `pgvector` and `tsvector` for hubs
+  from 1 M to 100 M records, behind the same `WriteGateway` invariants.
+- **`native/cortexd`** — a Rust single-binary engine scaffold matching the SQLite schema, the
+  crypto and the MCP contract, for hosts with no Node or Bun at runtime.
+
+## Measured, not claimed
+
+The six-pillar public benchmark ships in the tree (`evals/benchmarks`), runs offline at Tier 0,
+and keeps its own ledger. Six measured waves on the frozen test split converged from **76.65 to
+84.43** under a stopping rule of 0.3 points, with zero forbidden hits, zero cross-tenant leaks
+and a valid audit chain at every wave. The same six pillars on a live 4-model neural stack score
+**91.81 / 100** — P6 governance 1.000 (GateMem, MPBench and EN↔DE cross-lingual all 100%), P3
+long-horizon memory 0.945, P2 BEIR SciFact 0.878 with 92% Recall@10.
+
+The report is written by the runner, not by hand: per-wave verdicts, paired 95% CIs and the
+frozen manifest hash live beside the code, so a change in the numbers is a change in the diff.
 
 ## What Cortex refuses to do
 

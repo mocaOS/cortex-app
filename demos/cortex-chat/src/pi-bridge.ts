@@ -92,6 +92,8 @@ export interface AskContext {
 export interface AskInput {
   query: string;
   mode?: AskMode;
+  /** Bi-temporal recall authority: only beliefs/evidence valid at this epoch ms. */
+  asOfValid?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -586,6 +588,11 @@ async function* askLocal(
   yield {
     thinking: `Scope locked to ${ctx.scopeName} (${ctx.scopeId}); recall blast radius cannot leak across scopes.`,
   };
+  if (input.asOfValid !== undefined) {
+    yield {
+      thinking: `Bi-temporal recall pinned to ${new Date(input.asOfValid).toISOString().slice(0, 10)}; records not valid on that date are excluded.`,
+    };
+  }
 
   const recallStart = performance.now();
   const recall = await ctx.engine.recall({
@@ -593,6 +600,7 @@ async function* askLocal(
     query: input.query,
     k,
     minRelevance: 0.02,
+    ...(input.asOfValid !== undefined ? { asOfValid: input.asOfValid } : {}),
   });
   const recallMs = performance.now() - recallStart;
 
@@ -624,6 +632,7 @@ async function* askLocal(
         query: distilled,
         k: 10,
         minRelevance: 0.02,
+        ...(input.asOfValid !== undefined ? { asOfValid: input.asOfValid } : {}),
       });
       const seen = new Set(recall.items.map((item) => item.id));
       let added = 0;
@@ -894,7 +903,13 @@ async function* askLive(ctx: AskContext, input: AskInput): AsyncGenerator<ChatFr
     // Real Cortex recall first: these are the sources the answer is graded
     // against, so the UI citations always reflect the graph, not model prose.
     const recallStart = performance.now();
-    const recall = await ctx.engine.recall({ scopeId: ctx.scopeId, query: input.query, k: 8, minRelevance: 0.02 });
+    const recall = await ctx.engine.recall({
+      scopeId: ctx.scopeId,
+      query: input.query,
+      k: 8,
+      minRelevance: 0.02,
+      ...(input.asOfValid !== undefined ? { asOfValid: input.asOfValid } : {}),
+    });
     const recallMs = performance.now() - recallStart;
     const corpus = scopeCorpus(ctx.engine, ctx.scopeId);
     const composed = composeAnswer({

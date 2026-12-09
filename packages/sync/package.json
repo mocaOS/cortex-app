@@ -1,0 +1,20 @@
+{
+  "name": "@mocaos/cortex-sync",
+  "version": "2.0.0-alpha.1",
+  "type": "module",
+  "description": "Cortex v2 replica sync transports — signed bundle replication with monotonic tombstones and deletion receipts over shared folders, HTTP peers and S3/R2 buckets",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@mocaos/cortex-core": "workspace:*"
+  }
+}

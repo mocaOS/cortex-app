@@ -111,6 +111,35 @@ tombstones and the audit chain move with the bundle; a deletion propagates as a
 tombstone and is re-applied on import.
 See [sync and replicas](/concepts/sync-and-replicas).
 
+The transports are a package, so the CLI is one caller among several.
+`@mocaos/cortex-sync` ships `FilesystemSyncTransport` (shared folder, NFS,
+Syncthing), `HttpPeerSyncTransport` (pinned peer key, retries, injectable
+`fetch`) and `S3ObjectSyncTransport` (SigV4 over S3, R2 or MinIO with no AWS SDK
+dependency), plus a `ReplicaSyncCoordinator` that runs push/pull cycles on an
+interval, enforces a residency policy before it writes anything to a region and
+emits a signed `DeletionReceipt` for every tombstone it applies. A replica that
+cannot produce the receipt is a replica whose deletion is not yet proven.
+
+## Serving a frontend
+
+Cortex has no app host, but a frontend needs a home. The reference one is
+`demos/cortex-chat`: one Bun process, an in-memory graph, SSE answers with inline
+citations and a `forget()` that crypto-shreds. Drop it beside a daemon when the
+chat and the daemon should not share a process:
+
+```bash
+bun run demo:chat                    # http://localhost:3030, self-contained
+cortex serve --dir /srv/cortex --port 8787  # the daemon it can talk to over /mcp
+```
+
+In live mode it sets `CORTEX_CHAT_BASE_URL`, `CORTEX_CHAT_API_KEY` and
+`CORTEX_CHAT_MODEL`; with none of them set it stays zero-key and local. If you
+put it behind the same reverse proxy, keep `/mcp` unbuffered as above and give
+the page the same TLS host, because the embedded client calls the daemon
+same-origin. See [the TypeScript SDK](/guides/sdk) for the client it uses and
+[security and erasure](/concepts/security-and-erasure) for what the receipt
+proves.
+
 ## Upgrade and verify
 
 ```bash
@@ -132,8 +161,8 @@ fourth product.
 | --- | --- | --- |
 | `embedded` | local SQLite + WAL | about 1 M |
 | `hub` (SQLite) | one directory on an always-on host | about 2 M |
-| `hub` (Postgres) | PostgreSQL 16+, pgvector, FTS | 100 M |
-| `cortexd` | SQLite, Rust binary | same as its storage |
+| `hub` (Postgres) | `@mocaos/cortex-storage-postgres`: PostgreSQL 16+, pgvector, FTS | 100 M |
+| `cortexd` | `native/cortexd`: SQLite, Rust binary | same as its storage |
 
 The hub owns write authority in compliance mode, scope policy, principal binding
 via OIDC, erasure receipts and audit checkpoints. It deliberately does not become

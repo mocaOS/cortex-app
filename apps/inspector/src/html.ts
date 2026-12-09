@@ -191,13 +191,30 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       <div>
         <p class="eyebrow">01 / KNOWLEDGE GRAPH</p>
         <h2 class="view__title">Evidence, entities and beliefs.</h2>
-        <p class="view__sub">Click any node to open its provenance: the full derivation chain back to signed evidence, bi-temporal validity, principal and builder attribution, signature state, and a preview of dependents before you retract.</p>
+        <p class="view__sub">Click any node to open its provenance: the full derivation chain back to signed evidence, bi-temporal validity, principal and builder attribution, signature state, and a preview of dependents before you retract. Scrub <span class="mono">AS OF DATE</span> to travel back through institutional history and see what the organization knew on any past day.</p>
       </div>
       <div class="toolbar">
         <label class="field">
           <span class="field__label">Focus entity / term</span>
           <input id="entity-search" class="input input--mono" placeholder="entity or search term" autocomplete="off" spellcheck="false" />
         </label>
+        <div class="time-travel" id="graph-time-travel" role="group" aria-label="Graph as-of time travel">
+          <span class="field__label">As of date</span>
+          <div class="pill-row" role="group" aria-label="Graph as-of presets">
+            <button class="pill is-active" type="button" data-asof-target="graph" data-asof="now" aria-pressed="true">NOW</button>
+            <button class="pill" type="button" data-asof-target="graph" data-asof="-7d" aria-pressed="false">−7D</button>
+            <button class="pill" type="button" data-asof-target="graph" data-asof="-30d" aria-pressed="false">−30D</button>
+            <button class="pill" type="button" data-asof-target="graph" data-asof="-1y" aria-pressed="false">−1Y</button>
+          </div>
+          <div class="time-travel__row">
+            <input id="graph-as-of" class="input input--mono input--date" type="date" aria-label="Show what the organization knew on this valid date" />
+            <label class="toggle toggle--compact">
+              <input id="graph-history" type="checkbox" />
+              <span class="toggle__label">Include history</span>
+            </label>
+          </div>
+          <p class="asof-badge" id="graph-asof-badge" data-state="live" role="status" aria-live="polite">LIVE · CURRENT KNOWLEDGE</p>
+        </div>
         <label class="toggle">
           <input id="graph-communities" type="checkbox" />
           <span class="toggle__label">Group by community / cluster</span>
@@ -217,6 +234,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       <span class="legend__item"><span class="badge" data-standing="retracted">Retracted</span></span>
     </div>
     <div class="stats-strip" id="graph-stats" aria-label="Graph counters"></div>
+    <div class="asof-results" id="graph-asof-results" aria-live="polite" hidden></div>
     <div class="graph-shell">
       <div class="canvas-wrap">
         <canvas id="graph-canvas" role="img" aria-label="Force-directed knowledge graph of evidence, entities and beliefs"></canvas>
@@ -264,7 +282,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       <div>
         <p class="eyebrow">03 / RECALL &amp; 5-ARM TELEMETRY</p>
         <h2 class="view__title">Ask the graph.</h2>
-        <p class="view__sub">Evidence-first retrieval with labelled beliefs, honest abstention, per-arm telemetry and the exact &lt;cortex_data_only&gt; envelope an agent receives. Nothing is instruction; everything is data.</p>
+        <p class="view__sub">Evidence-first retrieval with labelled beliefs, honest abstention, per-arm telemetry and the exact &lt;cortex_data_only&gt; envelope an agent receives. Pick an <span class="mono">AS OF DATE</span> to recall what the institution knew then — bi-temporal time travel, not a database snapshot.</p>
       </div>
     </div>
     <form class="panel" id="recall-form">
@@ -286,17 +304,26 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
             <span class="field__label">Max tokens</span>
             <input id="recall-max-tokens" class="input input--mono" type="number" min="1" max="20000" value="2000" />
           </label>
-          <label class="field">
-            <span class="field__label">As of valid</span>
-            <input id="recall-as-of" class="input input--mono" type="date" />
-          </label>
+          <div class="time-travel" id="recall-time-travel" role="group" aria-label="Recall as-of time travel">
+            <span class="field__label">As of date</span>
+            <div class="pill-row" role="group" aria-label="Recall as-of presets">
+              <button class="pill is-active" type="button" data-asof-target="recall" data-asof="now" aria-pressed="true">NOW</button>
+              <button class="pill" type="button" data-asof-target="recall" data-asof="-7d" aria-pressed="false">−7D</button>
+              <button class="pill" type="button" data-asof-target="recall" data-asof="-30d" aria-pressed="false">−30D</button>
+              <button class="pill" type="button" data-asof-target="recall" data-asof="-1y" aria-pressed="false">−1Y</button>
+            </div>
+            <div class="time-travel__row">
+              <input id="recall-as-of" class="input input--mono input--date" type="date" aria-label="Recall beliefs valid on this date" />
+              <label class="toggle toggle--compact">
+                <input id="recall-history" type="checkbox" />
+                <span class="toggle__label">Include history</span>
+              </label>
+            </div>
+            <p class="asof-badge" id="recall-asof-badge" data-state="live" role="status" aria-live="polite">LIVE · CURRENT KNOWLEDGE</p>
+          </div>
           <label class="field" style="flex-direction:row;align-items:center;gap:8px;padding-bottom:10px">
             <input id="recall-rerank" type="checkbox" />
             <span class="field__label" style="margin:0">Rerank</span>
-          </label>
-          <label class="field" style="flex-direction:row;align-items:center;gap:8px;padding-bottom:10px">
-            <input id="recall-history" type="checkbox" />
-            <span class="field__label" style="margin:0">History</span>
           </label>
           <button class="btn btn--accent" type="submit" id="recall-submit">Run recall</button>
         </div>
@@ -310,10 +337,11 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       <div>
         <p class="eyebrow">04 / CRYPTOGRAPHIC AUDIT</p>
         <h2 class="view__title">Verify the chain.</h2>
-        <p class="view__sub">Offline audit of the signed hash chain plus live swarm state: work orders, watches, intents, handoffs and database counters. Verification never mutates the graph.</p>
+        <p class="view__sub">Offline audit of the signed hash chain plus live swarm state: work orders, watches, intents, handoffs and database counters. Verification never mutates the graph — copy the signed receipt as JSON for a 1-click proof attachment.</p>
       </div>
       <div class="toolbar">
         <button class="btn btn--accent" type="button" id="verify-btn">Verify audit chain</button>
+        <button class="btn" type="button" id="audit-copy-proof">Copy audit proof JSON</button>
       </div>
     </div>
     <section class="panel" id="sync-panel" aria-labelledby="sync-panel-title">

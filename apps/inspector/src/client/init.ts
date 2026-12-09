@@ -8,6 +8,7 @@ export const CLIENT_INIT = `
     bindTabs();
     bindDialog();
     bindGraphControls();
+    bindTimeTravelControls();
     bindRecallForm();
     bindAudit();
     bindSync();

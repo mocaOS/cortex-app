@@ -11,7 +11,7 @@ export const CLIENT_CORE = `
   'use strict';
 
   var cfg = readConfig();
-  var state = { scope: cfg.defaultScope || 'scope:private', view: 'graph', graph: null, recall: null, pending: null, selected: null, busy: false, clusterMode: false, modelTier: null };
+  var state = { scope: cfg.defaultScope || 'scope:private', view: 'graph', graph: null, recall: null, pending: null, selected: null, busy: false, clusterMode: false, modelTier: null, auditProof: null, graphAsOf: null };
   var els = {};
   var tabs = [];
   var views = [];

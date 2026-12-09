@@ -1,0 +1,17 @@
+cortexd — Cortex v2 native engine
+Copyright 2026 MocaOS
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software developed by third parties under the
+following licences (allowlist: Apache-2.0, MIT, BSD-3-Clause):
+
+- rusqlite / libsqlite3-sys — MIT (SQLite itself is public domain)
+- ed25519-dalek, curve25519-dalek — BSD-3-Clause
+- sha2, aes-gcm, rand_core — MIT / Apache-2.0
+- serde, serde_json — MIT / Apache-2.0
+- tokio, axum, tracing — MIT
+- clap — MIT / Apache-2.0
+- unicode-normalization, unicode-general-category — MIT / Apache-2.0
+- base64 — MIT / Apache-2.0
+- ort (optional, cortexd-full only) — MIT / Apache-2.0

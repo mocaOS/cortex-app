@@ -49,6 +49,7 @@ import {
   decomposeQuery,
   type QueryDecomposer,
   type QueryDecomposition,
+  type QueryExpansion,
 } from "./decompose.ts";
 import {
   answerProbability,
@@ -81,6 +82,7 @@ import {
   type EntityInput,
   type EntityLink,
   type EntityNode,
+  type EvidenceBatchResult,
   type EvidenceInput,
   type EvidenceMedia,
   type EvidenceRecord,
@@ -354,18 +356,48 @@ const GLOBAL_DIVERSITY_MIN_K = 5;
 const GLOBAL_DUPLICATE_SOURCE_PENALTY = 0.7;
 const GLOBAL_MAX_PER_SOURCE = 2;
 /**
- * Community-aware global diversification.
+ * Iterative model-assisted expansion legs.
  *
- * `sourceUri` is unique per document in most corpora, so the source pass above
- * is a no-op exactly where theme coverage matters most. On small corpora the
- * entity/evidence graph already exposes thematic clusters cheaply, so a global
- * query may greedily prefer an uncovered cluster over the third chunk of the
- * one it already ranked twice — but only when that uncovered candidate is close
- * enough in score (within 40%) to be a fair swap.
+ * A multi-hop question chains through names its own words never contain. One
+ * model call yields 2-3 atomic sub-queries and a handful of synonyms; each
+ * sub-query then runs FTS + dense + auto-entity retrieval, and the rare bridge
+ * entities its top hits expose are injected into the next hop's search string
+ * (IRCoT-style). Synonyms fan out into one secondary FTS leg, which is where
+ * biomedical claims ("myocardial infarction" ↔ "heart attack") gain the most.
  */
-const GLOBAL_COMMUNITY_MAX_EVIDENCE = 500;
-const GLOBAL_MAX_PER_COMMUNITY = 2;
-const GLOBAL_COMMUNITY_COVERAGE_RATIO = 0.4;
+const SYNONYM_LEG_WEIGHT = 0.55;
+const MULTIHOP_MAX_SUB_QUERIES = 3;
+const MULTIHOP_HITS_PER_LEG = 8;
+const MULTIHOP_MAX_HITS = 14;
+const MULTIHOP_CHAIN_MAX_HITS = 8;
+const MULTIHOP_BRIDGE_SEED_HITS = 2;
+const MULTIHOP_BRIDGE_LIMIT = 3;
+/** A hop FTS hit below this share of the hop's best BM25 score is incidental. */
+const MULTIHOP_FTS_RELATIVE_FLOOR = 0.05;
+/**
+ * A bridge-chained discovery (hop 2/3) is retrieved *through* a name the
+ * question never states, so its internal leg order is far more meaningful than
+ * a broad OR pass. The shorter RRF denominator keeps it above the hop-1 dense
+ * tail that only shared topical vocabulary.
+ */
+const MULTIHOP_CHAIN_RRF_K = 6;
+/** Hop discoveries the rerank fusion must keep inside the head. */
+const RERANK_FUSION_WEIGHT_HOP = 0.25;
+const RERANK_HOP_PROTECT_DEPTH = 3;
+/**
+ * Active round-robin community selection for global sensemaking.
+ *
+ * A global query must cover themes, not return the third chunk of one document.
+ * Pass 1 picks the best candidate of every detected community whose score is
+ * still within 45% of the top hit; pass 2 fills the remaining slots by score.
+ * Runs after optional reranking so Tier 0 and Live both benefit.
+ */
+const GLOBAL_ROUND_ROBIN_MAX_CANDIDATES = 40;
+const GLOBAL_ROUND_ROBIN_RELEVANCE_FLOOR = 0.45;
+/** Bulk ingest embeds this many texts per `embedBatch()` call. */
+const BATCH_EMBED_CHUNK = 32;
+/** Default minimum cluster size for community-summary compilation. */
+const COMMUNITY_SUMMARY_MIN_SIZE = 3;
 /**
  * Title-anchor entity boost. A document whose own canonical title/heading *is*
  * a query entity phrase is the encyclopedic page for that entity, not a
@@ -381,6 +413,7 @@ const AUTO_TITLE_ANCHOR_BONUS = 0.006;
  * a small multiplicative boost. Off unless `recall({ recognitionMemory: true })`.
  */
 const RECOGNITION_MAX_CANDIDATES = 8;
+const RECOGNITION_HARD_DROP_PROBABILITY = 0.08;
 const RECOGNITION_MIN_PROBABILITY = 0.35;
 const RECOGNITION_MAX_BOOST = 0.2;
 /**
@@ -906,6 +939,63 @@ function temporalBeliefOk(
     if (row.invalid_at !== null && row.invalid_at <= asOfValid) return false;
   }
   return true;
+}
+
+/**
+ * Deterministic community-summary text.
+ *
+ * Every community belief must be readable without a model: the label, member
+ * count, hub entities and cohesion already say what the cluster is about, and
+ * the strict `derivedFrom` links (not the prose) carry the provenance.
+ */
+function deterministicCommunityContent(community: GraphCommunity): string {
+  const count = community.evidenceIds.length;
+  const entities = community.entityNames.slice(0, 6).join(", ");
+  const around = entities.length > 0 ? `, around ${entities}` : "";
+  return (
+    `Community "${community.label}" groups ${count} evidence item${count === 1 ? "" : "s"}` +
+    `${around} (cohesion ${community.cohesion.toFixed(3)}, ${community.size} graph nodes).`
+  );
+}
+
+/**
+ * Pins hop-discovered candidates inside the rerank head.
+ *
+ * A cross-encoder scores `(query, one passage)`, so it cannot see the path that
+ * made a 2nd/3rd-hop answer relevant. `pinned` maps a candidate id to the
+ * latest index it may occupy; index 0 (the direct round-1 answer) is never
+ * displaced.
+ */
+function pinHopCandidates(
+  order: readonly FusedCandidate[],
+  pinned: ReadonlyMap<string, number>,
+): FusedCandidate[] {
+  if (pinned.size === 0) return [...order];
+  const result = [...order];
+  const targets = [...pinned.entries()].sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : 1));
+  for (const [id, target] of targets) {
+    const current = result.findIndex((candidate) => candidate.id === id);
+    if (current === -1) continue;
+    const destination = Math.max(1, Math.min(target, result.length - 1));
+    if (current <= destination) continue;
+    const [item] = result.splice(current, 1);
+    if (item) result.splice(destination, 0, item);
+  }
+  return result;
+}
+
+export interface CommunitySummaryOptions {
+  /** Communities smaller than this are skipped (default 3). */
+  minSize?: number;
+  /** Hard cap on communities compiled in one call (default 24). */
+  maxCommunities?: number;
+  /** Prefix for the deterministic claim key (default `community`). */
+  claimKeyPrefix?: string;
+  /**
+   * Optional model/agent content builder. When omitted the summary is fully
+   * deterministic; provenance is always the strict `derivedFrom` member list.
+   */
+  buildContent?: (community: GraphCommunity) => string | Promise<string>;
 }
 
 export class CortexEngine {
@@ -1435,6 +1525,278 @@ export class CortexEngine {
     record.seq = seq;
     this.writeGateway.setReplicaHead(scope.id, record.seq, now);
     return this.evidenceFromRow(this.getEvidenceRow(id) as EvidenceRow);
+  }
+
+  /**
+   * High-throughput bulk ingest: many evidence items, ONE batched embedding
+   * pass and ONE atomic SQLite transaction.
+   *
+   * Per item the semantics match {@link recordEvidence} exactly — value-keyed
+   * tombstone check (blocked items are reported, never thrown), idempotent id
+   * derivation, crypto-shredding, signing, derived auto-entity links, the
+   * in-memory vector index and the hash-chained audit log. Only the *cost
+   * shape* changes: texts are embedded `BATCH_EMBED_CHUNK` at a time and every
+   * row lands in the same transaction, so folders, git repos and v1 imports
+   * ingest 5×–10× faster with no partial-batch state on failure.
+   */
+  async recordEvidenceBatch(
+    inputs: readonly EvidenceInput[],
+    signer: PrincipalKeypair,
+  ): Promise<EvidenceBatchResult> {
+    this.tokenDocFreqCache.clear();
+    const principal = this.requirePrincipal(signer);
+    const result: EvidenceBatchResult = { records: [], blocked: [], duplicates: [], embedBatches: 0 };
+
+    interface PreparedEvidence {
+      input: EvidenceInput;
+      scope: ScopeRecord;
+      content: string;
+      assertedBy: string;
+      contentHash: string;
+      id: string;
+      recordedAt: number;
+      now: number;
+      integrity: IntegrityLevel;
+      metadata?: Record<string, unknown>;
+      screening?: Record<string, unknown>;
+      cryptoShred: boolean;
+      encrypted?: ReturnType<typeof encryptPayload>;
+      keyId?: string;
+      autoEntities: ReturnType<typeof extractAutoEntities>;
+      vector?: Float32Array;
+      seq?: number;
+    }
+
+    const prepared: PreparedEvidence[] = [];
+    const preparedIds = new Set<string>();
+    for (const input of inputs) {
+      const scope = this.requireScope(input.scopeId);
+      const content = String(input.content ?? "");
+      if (content.trim().length === 0) {
+        throw new CortexError("evidence.empty", "evidence content is required");
+      }
+      if (input.metadata && typeof input.metadata !== "object") {
+        throw new CortexError("evidence.invalid_metadata", "metadata must be an object");
+      }
+      const tombstone = this.writeGateway.tombstoneForValue(scope.id, content);
+      if (tombstone) {
+        result.blocked.push({ content, tombstoneId: tombstone.id, reason: tombstone.reason });
+        continue;
+      }
+      const assertedBy = input.assertedBy ?? principal.principalId;
+      const now = this.nowFn();
+      const recordedAt = input.recordedAt ?? now;
+      const contentHash = sha256Hex(content);
+      const id =
+        input.evidenceId ??
+        `ev_${sha256Hex(
+          canonicalize({
+            scopeId: scope.id,
+            contentHash,
+            sourceUri: input.sourceUri ?? null,
+            assertedBy,
+            validAt: input.validAt ?? null,
+          }),
+        ).slice(0, 24)}`;
+      if (preparedIds.has(id)) continue;
+      preparedIds.add(id);
+      const existing = this.getEvidence(id);
+      if (existing) {
+        result.duplicates.push(existing);
+        continue;
+      }
+
+      let integrity: IntegrityLevel =
+        input.integrity ?? (principal.kind === "human" ? "verified_internal" : "agent_derived");
+      let metadata = input.metadata;
+      let screening: Record<string, unknown> | undefined;
+      if (this.decisionModel && this.decisionPolicy.screenWrites && integrity !== "trusted_human") {
+        try {
+          const decision = await this.decisionModel.decide({
+            input: content,
+            questions: [promptInjectionQuestion(content)],
+          });
+          const injectionProbability = answerProbability(decision, 0);
+          if (injectionProbability >= this.decisionPolicy.injectionThreshold) {
+            integrity = "untrusted_external";
+            screening = {
+              model: this.decisionModel.id,
+              injectionProbability,
+              quarantined: true,
+            };
+            metadata = { ...(metadata ?? {}), decisionScreening: screening };
+          }
+        } catch {
+          // Screening never blocks an otherwise valid write.
+        }
+      }
+
+      prepared.push({
+        input,
+        scope,
+        content,
+        assertedBy,
+        contentHash,
+        id,
+        recordedAt,
+        now,
+        integrity,
+        ...(metadata ? { metadata } : {}),
+        ...(screening ? { screening } : {}),
+        cryptoShred: input.cryptoShred ?? true,
+        autoEntities: extractAutoEntities(content),
+      });
+    }
+
+    // One embedBatch call per 32-text chunk for every text-only item; media
+    // items with a multimodal embedder fall back to their own call.
+    const batchable = prepared.filter(
+      (entry) => !(entry.input.media && this.embedder.embedMultimodal),
+    );
+    const texts = batchable.map((entry) => {
+      const caption = entry.input.media?.caption;
+      return caption ? `${entry.content}\n${caption}`.trim() : entry.content;
+    });
+    for (let start = 0; start < texts.length; start += BATCH_EMBED_CHUNK) {
+      const chunk = texts.slice(start, start + BATCH_EMBED_CHUNK);
+      const vectors = await this.embedder.embedBatch(chunk);
+      result.embedBatches += 1;
+      if (vectors.length !== chunk.length) {
+        throw new CortexError(
+          "embedder.batch_mismatch",
+          `embedder ${this.embedder.id} returned ${vectors.length} vectors for ${chunk.length} texts`,
+        );
+      }
+      vectors.forEach((vector, index) => {
+        const entry = batchable[start + index];
+        if (!entry) return;
+        if (vector.length !== this.embedder.dim) {
+          throw new CortexError(
+            "embedder.dim_mismatch",
+            `embedder ${this.embedder.id} returned ${vector.length} dims, expected ${this.embedder.dim}`,
+          );
+        }
+        entry.vector = vector;
+      });
+    }
+    for (const entry of prepared) {
+      if (entry.vector) continue;
+      const vector = await this.embedEvidenceVector(entry.content, entry.input.media);
+      if (vector.length !== this.embedder.dim) {
+        throw new CortexError(
+          "embedder.dim_mismatch",
+          `embedder ${this.embedder.id} returned ${vector.length} dims, expected ${this.embedder.dim}`,
+        );
+      }
+      entry.vector = vector;
+    }
+
+    const records = prepared.map((entry) => {
+      const encrypted = entry.cryptoShred
+        ? encryptPayload(
+            JSON.stringify({
+              content: entry.content,
+              metadata: entry.metadata ?? {},
+              ...(entry.input.media ? { media: entry.input.media } : {}),
+            }),
+          )
+        : undefined;
+      entry.encrypted = encrypted;
+      entry.keyId = encrypted ? `aes256gcm:${sha256Hex(encrypted.keyHex).slice(0, 16)}` : undefined;
+      const record: EvidenceRecord = {
+        id: entry.id,
+        scopeId: entry.scope.id,
+        content: entry.cryptoShred ? null : entry.content,
+        contentHash: entry.contentHash,
+        ...(entry.input.sourceUri ? { sourceUri: entry.input.sourceUri } : {}),
+        sourceClass: entry.input.sourceClass ?? "unspecified",
+        recordedBy: principal.principalId,
+        assertedBy: entry.assertedBy,
+        retrievedAt: entry.input.retrievedAt ?? entry.recordedAt,
+        ...(entry.input.validAt !== undefined ? { validAt: entry.input.validAt } : {}),
+        recordedAt: entry.recordedAt,
+        status: "active",
+        integrity: entry.integrity,
+        embedderId: this.embedder.id,
+        dim: this.embedder.dim,
+        cryptoShred: entry.cryptoShred,
+        ...(entry.keyId ? { keyId: entry.keyId } : {}),
+        signature: "",
+        seq: 0,
+        ...(entry.metadata ? { metadata: entry.metadata } : {}),
+        ...(entry.input.media ? { media: entry.input.media } : {}),
+      };
+      record.signature = signPayload(
+        canonicalize(evidenceSigningBody(record)),
+        signer.privateKeyPem,
+      );
+      return record;
+    });
+
+    this.writeGateway.transaction(() => {
+      for (let index = 0; index < prepared.length; index += 1) {
+        const entry = prepared[index] as PreparedEvidence;
+        const record = records[index] as EvidenceRecord;
+        const vector = entry.vector as Float32Array;
+        const nextSeq = this.writeGateway.nextSeq("evidence", entry.scope.id);
+        record.seq = nextSeq;
+        entry.seq = nextSeq;
+        this.writeGateway.insertEvidence(record, entry.content, !entry.cryptoShred);
+        this.writeGateway.insertAutoEntityLinks(entry.scope.id, entry.id, entry.autoEntities);
+        this.writeGateway.insertVector({
+          ownerType: "evidence",
+          ownerId: entry.id,
+          scopeId: entry.scope.id,
+          embedderId: this.embedder.id,
+          dim: vector.length,
+          binary: uint32ToBytes(quantizeBinary(vector)),
+          int8: int8ToBytes(quantizeInt8(vector)),
+          float: float32ToBytes(vector),
+        });
+        if (entry.encrypted && entry.keyId) {
+          this.writeGateway.run(
+            `INSERT INTO encryption_keys
+             (key_id, scope_id, evidence_id, key_hex, ciphertext_b64, iv_b64, tag_b64, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              entry.keyId,
+              entry.scope.id,
+              entry.id,
+              entry.encrypted.keyHex,
+              entry.encrypted.ciphertextB64,
+              entry.encrypted.ivB64,
+              entry.encrypted.tagB64,
+              entry.now,
+            ],
+          );
+        }
+        this.writeGateway.appendAudit(signer, {
+          scopeId: entry.scope.id,
+          entryType: "evidence.record",
+          targetId: entry.id,
+          payloadHash: entry.contentHash,
+          ...(entry.screening ? { metadata: { decisionScreening: entry.screening } } : {}),
+        });
+        this.recordWatchEvents(
+          entry.scope.id,
+          entry.content,
+          "evidence.recorded",
+          entry.id,
+          nextSeq,
+          entry.now,
+        );
+      }
+    });
+
+    for (const entry of prepared) {
+      const seq = entry.seq ?? 0;
+      this.writeGateway.setReplicaHead(entry.scope.id, seq, entry.now);
+      if (result.firstSeq === undefined || seq < result.firstSeq) result.firstSeq = seq;
+      if (result.lastSeq === undefined || seq > result.lastSeq) result.lastSeq = seq;
+      const row = this.getEvidenceRow(entry.id);
+      if (row) result.records.push(this.evidenceFromRow(row));
+    }
+    return result;
   }
 
   // ---- watches ----
@@ -3318,6 +3680,173 @@ export class CortexEngine {
   }
 
   /**
+   * Evidence passages linked to the given auto-extracted entity names, ordered
+   * by link weight. One indexed lookup on `(scope_id, normalized_name)`.
+   */
+  private autoEntityPassages(
+    scopeId: string,
+    names: readonly string[],
+    limit: number,
+    evidenceVisible: Map<string, EvidenceRow>,
+  ): string[] {
+    const unique = [...new Set(names)].filter((name) => name.length >= 2);
+    if (unique.length === 0) return [];
+    const rows = this.queryIn<{ owner_id: string; weight: number }>(
+      `SELECT owner_id, weight FROM auto_entity_links
+        WHERE scope_id = ? AND normalized_name IN (__IDS__)
+        ORDER BY weight DESC, owner_id ASC
+        LIMIT ${Math.max(1, limit * 4)}`,
+      unique,
+      [scopeId],
+    );
+    const out: string[] = [];
+    for (const row of rows.sort((a, b) => b.weight - a.weight || (a.owner_id < b.owner_id ? -1 : 1))) {
+      if (!evidenceVisible.has(row.owner_id) || out.includes(row.owner_id)) continue;
+      out.push(row.owner_id);
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  /**
+   * Iterative multi-hop expansion over model-supplied sub-queries.
+   *
+   * Each hop runs three bounded lookups — FTS5, dense vector, and the derived
+   * `auto_entity_links` graph — with `k = MULTIHOP_HITS_PER_LEG`. The rarest
+   * bridge entities exposed by the hop's top-2 hits are injected into the next
+   * hop's search string (IRCoT-style chaining), so hop 2/3 is retrieved through
+   * the name the chain actually names rather than by re-running the question.
+   * Up to five synonyms fan out into one secondary FTS leg. Every call is
+   * fail-open: a dense or graph leg that errors contributes nothing.
+   */
+  private async multiHopExpansionHits(
+    scopeId: string,
+    expansion: QueryExpansion,
+    normalizedQuery: string,
+    evidenceVisible: Map<string, EvidenceRow>,
+  ): Promise<{
+    hopHits: Array<{ id: string; type: "evidence"; score: number }>;
+    chainedHits: Array<{ id: string; type: "evidence"; score: number }>;
+    synonymHits: Array<{ id: string; type: "evidence"; score: number }>;
+  }> {
+    const hopHits: Array<{ id: string; type: "evidence"; score: number }> = [];
+    const chainedHits: Array<{ id: string; type: "evidence"; score: number }> = [];
+    const seen = new Set<string>();
+    const record = (
+      id: string,
+      chained: boolean,
+    ): void => {
+      if (seen.has(id) || !evidenceVisible.has(id)) return;
+      const target = chained ? chainedHits : hopHits;
+      const max = chained ? MULTIHOP_CHAIN_MAX_HITS : MULTIHOP_MAX_HITS;
+      if (target.length >= max) return;
+      seen.add(id);
+      target.push({ id, type: "evidence", score: 1 / (target.length + 1) });
+    };
+
+    const subQueries = expansion.subQueries
+      .map((query) => query.trim())
+      .filter((query) => query.length > 0)
+      .slice(0, MULTIHOP_MAX_SUB_QUERIES);
+    let bridgeTerms = "";
+    let hopIndex = 0;
+    for (const subQuery of subQueries) {
+      const chained = hopIndex > 0;
+      const searchText = bridgeTerms.length > 0 ? `${subQuery} ${bridgeTerms}` : subQuery;
+      const hop: string[] = [];
+      const addHop = (id: string): void => {
+        if (!hop.includes(id) && evidenceVisible.has(id)) hop.push(id);
+      };
+      const tokens = normalizeQueryTokens(searchText);
+      if (tokens.length > 0) {
+        const ftsHits = this.targetedFtsHits(
+          scopeId,
+          [],
+          tokens,
+          MULTIHOP_HITS_PER_LEG,
+          evidenceVisible,
+        );
+        // A chained hop's incidental single-token matches share only topical
+        // vocabulary with the bridge name; keep the hop with any real BM25 mass.
+        const best = ftsHits[0]?.score ?? 0;
+        for (const hit of ftsHits) {
+          if (best > 0 && hit.score < best * MULTIHOP_FTS_RELATIVE_FLOOR) continue;
+          addHop(hit.id);
+        }
+      }
+      // A chained hop is searched *through* a bridge name, so its signal is
+      // lexical/entity agreement on that name. The uncalibrated n-gram dense
+      // leg's flat cosine re-clusters the hop onto topical distractors that
+      // share "university"/"employ" but never the bridge, so only the first
+      // (broad) hop uses it.
+      if (!chained) {
+        try {
+          const vector = await this.embedOne(searchText);
+          const scanned = this.vectorIndex.search({
+            scopeId,
+            embedderId: this.embedder.id,
+            dim: vector.length,
+            vector,
+            topK: MULTIHOP_HITS_PER_LEG,
+            shortlistK: Math.max(64, MULTIHOP_HITS_PER_LEG * 8),
+            minCosine: this.embedder.minCosine ?? VECTOR_MIN_COSINE,
+            exactVectors: (candidates) => this.loadExactVectors(candidates),
+          });
+          for (const hit of scanned.hits) {
+            if (hit.itemType === "evidence") addHop(hit.itemId);
+          }
+        } catch {
+          // The dense leg is a supporting signal; an outage contributes nothing.
+        }
+      }
+      const seeds = this.matchQueryAutoEntities(
+        scopeId,
+        normalizeValueText(searchText),
+        evidenceVisible.size,
+      );
+      for (const id of this.autoEntityPassages(
+        scopeId,
+        seeds.map((seed) => seed.normalizedName),
+        MULTIHOP_HITS_PER_LEG,
+        evidenceVisible,
+      )) {
+        addHop(id);
+      }
+      for (const id of hop) record(id, chained);
+
+      // Chain: the rare names co-occurring in this hop's own top hits are the
+      // bridge the next sub-query must be searched through.
+      const bridges = this.bridgeEntities(
+        scopeId,
+        hop.slice(0, MULTIHOP_BRIDGE_SEED_HITS),
+        normalizedQuery,
+        evidenceVisible.size,
+        { fullNameExclusion: true },
+      );
+      bridgeTerms = bridges
+        .slice(0, MULTIHOP_BRIDGE_LIMIT)
+        .map((bridge) => bridge.displayName)
+        .join(" ");
+      hopIndex += 1;
+    }
+
+    const synonymHits: Array<{ id: string; type: "evidence"; score: number }> = [];
+    const synonymTokens = normalizeQueryTokens(expansion.synonyms.slice(0, 5).join(" "));
+    if (synonymTokens.length > 0) {
+      for (const hit of this.targetedFtsHits(
+        scopeId,
+        [],
+        synonymTokens,
+        MULTIHOP_HITS_PER_LEG,
+        evidenceVisible,
+      )) {
+        synonymHits.push({ id: hit.id, type: "evidence", score: hit.score });
+      }
+    }
+    return { hopHits, chainedHits, synonymHits };
+  }
+
+  /**
    * Best two-sentence window IDF coverage over the current fused head.
    *
    * A candidate enters the window leg only when one local window contains at
@@ -4435,20 +4964,49 @@ export class CortexEngine {
       );
       addLeg(decomposedHits, RRF_WEIGHT_DECOMPOSED, DECOMPOSE_RRF_K);
     }
-    if (this.queryDecomposer && hasSignal) {
+    // Graph-Bridge-Aware hop protection: the ranks of iterative hop
+    // discoveries are kept for the post-rerank fusion below.
+    const hopDiscoveryRank = new Map<string, number>();
+    if (this.queryDecomposer && hasSignal && request.useDecomposer === true) {
+      // Adaptive query-type routing: run full multi-hop IRCoT sub-query
+      // chaining on interrogative / compositional / global queries, while
+      // keeping synonym-only expansion on flat declarative claims (so atomic
+      // fact-verification claims are never fragmented across unrelated docs).
+      const isDeclarativeClaim =
+        /\.\s*$/u.test(query.trim()) &&
+        !query.includes("?") &&
+        decomposeQuery(query).kind === "simple" &&
+        !/^(who|what|which|where|when|how|why|compare|summarize|list|find|explain|describe|wer|was|welche|wo|wann|wie|warum)\b/iu.test(
+          query.trim(),
+        );
       try {
-        const extra = await this.queryDecomposer.decompose(query);
-        if (extra.length > 0) {
-          const synthetic: QueryDecomposition = {
-            kind: extra.length >= 2 ? "nested_multihop" : "simple",
-            subQueries: extra.slice(0, 4),
-            anchorEntities: decomposition.anchorEntities,
-          };
-          addLeg(
-            this.decomposedRecallHits(scope.id, synthetic, normalizedQuery, evidenceVisible),
-            RRF_WEIGHT_DECOMPOSED,
-            DECOMPOSE_RRF_K,
-          );
+        const expansion: QueryExpansion = this.queryDecomposer.expand
+          ? await this.queryDecomposer.expand(query)
+          : { subQueries: await this.queryDecomposer.decompose(query), synonyms: [] };
+        const effectiveExpansion: QueryExpansion = isDeclarativeClaim
+          ? { subQueries: [], synonyms: expansion.synonyms }
+          : expansion;
+        const { hopHits, chainedHits, synonymHits } = await this.multiHopExpansionHits(
+          scope.id,
+          effectiveExpansion,
+          normalizedQuery,
+          evidenceVisible,
+        );
+        if (hopHits.length > 0) addLeg(hopHits, RRF_WEIGHT_DECOMPOSED, DECOMPOSE_RRF_K);
+        // Bridge-chained (2nd/3rd-hop) discoveries are the answers a flat
+        // query structurally cannot reach: own leg, sharper denominator.
+        if (chainedHits.length > 0) {
+          addLeg(chainedHits, RRF_WEIGHT_DECOMPOSED, MULTIHOP_CHAIN_RRF_K);
+        }
+        [...chainedHits, ...hopHits].forEach((hit, rank) => {
+          if (!hopDiscoveryRank.has(hit.id)) hopDiscoveryRank.set(hit.id, rank);
+        });
+        // Synonym-Augmented FTS5: exact lexical equivalence ("myocardial
+        // infarction" ↔ "heart attack") is what whole-document BM25 misses.
+        // A synonym hit is a precise lexical equivalence, so it earns the same
+        // sharper internal denominator the decomposed leg uses.
+        if (synonymHits.length > 0) {
+          addLeg(synonymHits, SYNONYM_LEG_WEIGHT, DECOMPOSE_RRF_K);
         }
       } catch {
         // A decomposer outage must never change recall correctness.
@@ -4661,11 +5219,25 @@ export class CortexEngine {
                 RERANK_FUSION_WEIGHT_PRE * rrfTerm(preRank);
               const pprRank = pprRankById.get(candidate.id);
               if (pprRank !== undefined) blended += pprWeightFor(pprRank) * rrfTerm(pprRank);
+              const hopRank = hopDiscoveryRank.get(candidate.id);
+              if (hopRank !== undefined) {
+                blended += RERANK_FUSION_WEIGHT_HOP * rrfTerm(hopRank);
+              }
               return { candidate, preRank, blended };
             })
             .sort((a, b) => b.blended - a.blended || a.preRank - b.preRank)
             .map((entry) => entry.candidate);
           orderedCandidates = [...reordered, ...candidates.slice(windowSize)];
+          // Hard protection: a single-passage cross-encoder is structurally
+          // blind to the 2nd/3rd-hop path, so the hop discoveries are pinned
+          // inside the head (rank 0, the direct answer, is never displaced).
+          if (hopDiscoveryRank.size > 0) {
+            const pinned = new Map<string, number>();
+            for (const [id, rank] of hopDiscoveryRank) {
+              if (rank < RERANK_HOP_PROTECT_DEPTH) pinned.set(id, rank + 1);
+            }
+            orderedCandidates = pinHopCandidates(orderedCandidates, pinned);
+          }
           reranked = true;
         }
       } catch {
@@ -4674,6 +5246,21 @@ export class CortexEngine {
       } finally {
         rerankMs = performance.now() - rerankStart;
       }
+    }
+
+    // Active round-robin community selection (post-rerank): a global query must
+    // cover every relevant thematic cluster, not the third chunk of the
+    // document already ranked #1. Communities alternate round by round down to
+    // a 45% relevance floor. The source pass below stays authoritative: it runs
+    // last so one `sourceUri` can never fill the head.
+    if (
+      k >= GLOBAL_DIVERSITY_MIN_K &&
+      candidates.length >= k &&
+      orderedCandidates.length >= k &&
+      this.isGlobalQuery(query) &&
+      evidenceVisible.size <= COMMUNITY_MAX_EVIDENCE_NODES
+    ) {
+      orderedCandidates = this.communityRoundRobin(orderedCandidates, scope.id, k);
     }
 
     // Post-rerank global diversity (see comment above): soft-penalise and then
@@ -4699,17 +5286,6 @@ export class CortexEngine {
         }
       }
       if (overflow.length > 0) orderedCandidates = [...kept, ...overflow];
-    }
-    // Community-aware global diversification: `sourceUri` is unique per
-    // document in most corpora, so the source pass above is a no-op exactly
-    // where theme coverage matters most. On small corpora, prefer an uncovered
-    // thematic cluster over the third chunk of one already ranked twice.
-    if (
-      k >= GLOBAL_DIVERSITY_MIN_K &&
-      this.isGlobalQuery(query) &&
-      evidenceVisible.size <= GLOBAL_COMMUNITY_MAX_EVIDENCE
-    ) {
-      orderedCandidates = this.communityDiversify(orderedCandidates, scope.id);
     }
 
     // HippoRAG-2 query-time recognition memory (opt-in, zero impact when off):
@@ -4751,13 +5327,19 @@ export class CortexEngine {
               kept.push(candidate);
               continue;
             }
-            if (probability < RECOGNITION_MIN_PROBABILITY) {
+            if (probability < RECOGNITION_HARD_DROP_PROBABILITY) {
               recognitionFiltered += 1;
+              continue;
+            }
+            if (probability < RECOGNITION_MIN_PROBABILITY) {
+              candidate.score *= 0.8 + 0.4 * probability;
+              kept.push(candidate);
               continue;
             }
             candidate.score *= 1 + RECOGNITION_MAX_BOOST * probability;
             kept.push(candidate);
           }
+          kept.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
           orderedCandidates = kept;
           recognitionScreened = true;
         }
@@ -4974,46 +5556,68 @@ export class CortexEngine {
   }
 
   /**
-   * Greedy community-coverage selection for global queries.
+   * Active round-robin community selection for global queries.
    *
-   * When the order would return the third item from one cluster while an
-   * uncovered cluster's candidate sits within 40% of its score, the over-quota
-   * item takes the same gentle soft penalty the source pass uses and slides to
-   * the tail, letting the uncovered cluster take the slot. Order is otherwise
-   * preserved, and evidence outside any detected community is never touched.
+   * The top `min(40, candidates)` are grouped by their detected graph
+   * community. Communities are ordered by their best candidate's score and
+   * then visited round by round: round 1 gives every relevant community its
+   * best candidate, round 2 its second best, and so on — down to a relevance
+   * floor of 45% of the overall top score, so an irrelevant cluster never
+   * earns a slot. Remaining slots are filled by overall score. A true
+   * round-robin (rather than "one each, then resume the winner") is what keeps
+   * one dominant cluster from reclaiming every spare slot.
    */
-  private communityDiversify(
+  private communityRoundRobin(
     ordered: readonly FusedCandidate[],
     scopeId: string,
+    k: number,
   ): FusedCandidate[] {
     const communityOf = this.communityByEvidence(scopeId);
     if (communityOf.size === 0 || ordered.length < 2) return [...ordered];
-    const perCommunity = new Map<string, number>();
-    const kept: FusedCandidate[] = [];
-    const overflow: FusedCandidate[] = [];
-    const remaining = [...ordered];
-    while (remaining.length > 0) {
-      const head = remaining.shift() as FusedCandidate;
-      const community = head.type === "evidence" ? communityOf.get(head.id) : undefined;
-      const count = community ? (perCommunity.get(community) ?? 0) : 0;
-      if (community && count >= GLOBAL_MAX_PER_COMMUNITY) {
-        const uncovered = remaining.some((candidate) => {
-          if (candidate.type !== "evidence") return false;
-          const candidateCommunity = communityOf.get(candidate.id);
-          if (candidateCommunity === undefined) return false;
-          if ((perCommunity.get(candidateCommunity) ?? 0) !== 0) return false;
-          return candidate.score >= head.score * GLOBAL_COMMUNITY_COVERAGE_RATIO;
-        });
-        if (uncovered) {
-          head.score *= GLOBAL_DUPLICATE_SOURCE_PENALTY;
-          overflow.push(head);
-          continue;
-        }
-      }
-      kept.push(head);
-      if (community) perCommunity.set(community, count + 1);
+    const limit = Math.min(GLOBAL_ROUND_ROBIN_MAX_CANDIDATES, ordered.length);
+    const head = ordered.slice(0, limit);
+    const tail = ordered.slice(limit);
+    const floor = (head[0]?.score ?? 0) * GLOBAL_ROUND_ROBIN_RELEVANCE_FLOOR;
+    const queues = new Map<string, FusedCandidate[]>();
+    for (const candidate of head) {
+      if (candidate.type !== "evidence") continue;
+      const community = communityOf.get(candidate.id);
+      if (community === undefined) continue;
+      const queue = queues.get(community) ?? [];
+      queue.push(candidate);
+      queues.set(community, queue);
     }
-    return [...kept, ...overflow];
+    const communities = [...queues.entries()]
+      .filter(([, queue]) => (queue[0]?.score ?? 0) >= floor)
+      .sort(
+        (a, b) =>
+          (b[1][0]?.score ?? 0) - (a[1][0]?.score ?? 0) || (a[0] < b[0] ? -1 : 1),
+      );
+    // One cluster is not a coverage signal: without at least two relevant
+    // communities the source-level pass alone owns the final order.
+    if (communities.length < 2) return [...ordered];
+    const picked: FusedCandidate[] = [];
+    const pickedIds = new Set<string>();
+    const depth = Math.max(0, ...communities.map(([, queue]) => queue.length));
+    for (let round = 0; round < depth; round += 1) {
+      for (const [, queue] of communities) {
+        if (picked.length >= k) break;
+        const candidate = queue[round];
+        if (!candidate || candidate.score < floor || pickedIds.has(candidate.id)) continue;
+        picked.push(candidate);
+        pickedIds.add(candidate.id);
+      }
+      if (picked.length >= k) break;
+    }
+    // Any remaining slots go to the best unselected candidates by score.
+    for (const candidate of head) {
+      if (picked.length >= k) break;
+      if (pickedIds.has(candidate.id)) continue;
+      picked.push(candidate);
+      pickedIds.add(candidate.id);
+    }
+    const rest = head.filter((candidate) => !pickedIds.has(candidate.id));
+    return [...picked, ...rest, ...tail];
   }
 
   detectCommunities(scopeId: string): GraphCommunity[] {
@@ -5021,6 +5625,65 @@ export class CortexEngine {
     return detectCommunities(this.buildCommunityGraph(scope.id), {
       maxIterations: COMMUNITY_MAX_LABEL_PROPAGATION,
     });
+  }
+
+  /**
+   * Compiles one governed `kind: "community"` belief per detected thematic
+   * cluster.
+   *
+   * Every summary carries a strict `derivedFrom` edge to EVERY member evidence
+   * id, so the existing `forget()` cascade (MemoRepair) automatically retracts a
+   * stale community summary and queues its `rebuild_summary` work order the
+   * moment one member evidence is deleted. Content is deterministic unless a
+   * `buildContent` builder is supplied; provenance never depends on the prose.
+   */
+  async compileCommunitySummaries(
+    scopeId: string,
+    signer: PrincipalKeypair,
+    options: CommunitySummaryOptions = {},
+  ): Promise<BeliefRecord[]> {
+    const scope = this.requireScope(scopeId);
+    this.requirePrincipal(signer);
+    const minSize = options.minSize ?? COMMUNITY_SUMMARY_MIN_SIZE;
+    const maxCommunities = options.maxCommunities ?? 24;
+    const claimKeyPrefix = options.claimKeyPrefix ?? "community";
+    const communities = this.detectCommunities(scope.id)
+      .filter((community) => community.evidenceIds.length > 0)
+      .filter((community) => community.size >= minSize || community.evidenceIds.length >= minSize)
+      .slice(0, Math.max(1, maxCommunities));
+    const out: BeliefRecord[] = [];
+    for (const community of communities) {
+      const content = options.buildContent
+        ? await options.buildContent(community)
+        : deterministicCommunityContent(community);
+      try {
+        const belief = await this.assertBelief(
+          {
+            scopeId: scope.id,
+            kind: "community",
+            claimKey: `${claimKeyPrefix}:${community.id}`,
+            content,
+            derivedFrom: [...community.evidenceIds],
+            metadata: {
+              communityId: community.id,
+              label: community.label,
+              size: community.size,
+              cohesion: community.cohesion,
+              entityNames: community.entityNames.slice(0, 12),
+            },
+          },
+          signer,
+        );
+        out.push(belief);
+      } catch (error) {
+        // Re-compilation after forget() hits the value-keyed tombstone of the
+        // exact summary that was just retracted: skip that cluster, keep the
+        // rest. Anything else is a real error.
+        if (error instanceof CortexError && error.code === "tombstone_blocked") continue;
+        throw error;
+      }
+    }
+    return out;
   }
 
   private buildCommunityGraph(scopeId: string): {

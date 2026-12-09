@@ -122,6 +122,9 @@ describe("Cortex Chat UI", () => {
       "Evidence drawer",
       "Source inspector",
       "Deep research",
+      "AS OF",
+      "Graph",
+      "Scope graph",
     ]) {
       expect(html.toLowerCase()).toContain(marker.toLowerCase());
     }
@@ -274,6 +277,110 @@ describe("Cortex Chat API", () => {
     expect(body.quotes[0].verified).toBe(true);
     expect(body.citingBeliefs[0].id).toBe(app.seed.handles.legacyToken.beliefId);
     expect(body.standing).toBe("proposed");
+  });
+
+  test("GET /api/graph returns entities, communities, contested beliefs and audit-chain status", async () => {
+    const { base, app } = await boot();
+    const { status, body } = await getJson(base, `/api/graph?scope=${TEAM_SCOPE}`);
+    expect(status).toBe(200);
+    expect(body.scope.id).toBe(TEAM_SCOPE);
+    expect(body.entities.length).toBeGreaterThan(0);
+    expect(body.communities.length).toBeGreaterThan(0);
+    expect(body.communities[0].id).toMatch(/^community:/u);
+    expect(body.communities[0].size).toBeGreaterThan(0);
+    expect(body.contested.length).toBe(2);
+    const contestedIds = body.contested.map((belief: any) => belief.id);
+    expect(contestedIds).toContain(app.seed.handles.deployFreeze.engBeliefId);
+    expect(contestedIds).toContain(app.seed.handles.deployFreeze.platformBeliefId);
+    expect(body.stats.beliefs).toBe(5);
+    expect(body.audit.ok).toBe(true);
+    expect(body.audit.auditEntries).toBeGreaterThan(0);
+    expect(body.audit.evidenceChecked).toBeGreaterThan(0);
+    expect(body.audit.headHash).toMatch(/^[0-9a-f]{64}$/u);
+    expect(body.audit.failures).toEqual([]);
+
+    const missing = await getJson(base, "/api/graph?scope=scope:nope");
+    expect(missing.status).toBe(404);
+    expect(missing.body.error.code).toBe("scope.not_found");
+  });
+
+  test("multimodal image evidence is stored encrypted, rendered by /api/evidence and crypto-shredded", async () => {
+    const { base } = await boot();
+    // 1x1 transparent PNG — the smallest legal image payload.
+    const dataBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const recorded = await post(base, "/api/record", {
+      scopeId: TEAM_SCOPE,
+      title: "Whiteboard — retry budget",
+      content: "Handwritten retry budget note photographed from the architecture review whiteboard.",
+      media: { mimeType: "image/png", dataBase64, caption: "Whiteboard: retry budget" },
+    });
+    expect(recorded.status).toBe(200);
+    const record = (await recorded.json()) as any;
+    expect(record.evidence.media.mimeType).toBe("image/png");
+    expect(record.evidence.media.bytes).toBeGreaterThan(0);
+    expect(record.evidence.media.sha256).toMatch(/^[0-9a-f]{64}$/u);
+
+    const detail = await getJson(base, `/api/evidence/${record.evidence.id}`);
+    expect(detail.status).toBe(200);
+    expect(detail.body.media.mimeType).toBe("image/png");
+    expect(detail.body.media.dataBase64).toBe(dataBase64);
+    expect(detail.body.media.caption).toBe("Whiteboard: retry budget");
+    expect(detail.body.media.sha256).toBe(record.evidence.media.sha256);
+
+    const rejected = await post(base, "/api/record", {
+      scopeId: TEAM_SCOPE,
+      content: "An SVG must never become image evidence in this demo.",
+      media: { mimeType: "image/svg+xml", dataBase64 },
+    });
+    expect(rejected.status).toBe(400);
+    expect(((await rejected.json()) as any).error.code).toBe("record.invalid_media");
+
+    const forget = await post(base, "/api/forget", {
+      evidenceId: record.evidence.id,
+      cryptoShred: true,
+      reason: "demo: forget & crypto-shred",
+    });
+    expect(forget.status).toBe(200);
+    expect(((await forget.json()) as any).cryptoShredded).toBe(true);
+
+    const shredded = await getJson(base, `/api/evidence/${record.evidence.id}`);
+    expect(shredded.status).toBe(200);
+    expect(shredded.body.status).toBe("retracted");
+    expect(shredded.body.media).toBeUndefined();
+    expect(shredded.body.content).toBe("");
+  });
+
+  test("POST /api/ask honours the bi-temporal asOfValid pin", async () => {
+    const { base } = await boot();
+    const question = "What is our legacy 90-day API token rotation policy?";
+    const now = await ask(base, question);
+    expect(now.content).toContain("90 days");
+
+    // Before the token memo became valid on 2026-01-15: honest abstention.
+    const past = await post(base, "/api/ask", {
+      query: question,
+      scopeId: TEAM_SCOPE,
+      asOfValid: "2025-06-01",
+    });
+    expect(past.status).toBe(200);
+    const pastFrames = await readSse(past);
+    const pastContent = pastFrames.map((frame) => frame.content ?? "").join("");
+    expect(pastFrames[pastFrames.length - 1]!.done.nothingKnown).toBe(true);
+    expect(pastContent).toContain("nothing_known");
+    expect(pastContent).not.toContain("90 days");
+
+    // After the memo became valid: the same question is answered.
+    const future = await post(base, "/api/ask", {
+      query: question,
+      scopeId: TEAM_SCOPE,
+      asOfValid: Date.UTC(2026, 5, 1),
+    });
+    expect(future.status).toBe(200);
+    const futureFrames = await readSse(future);
+    const futureContent = futureFrames.map((frame) => frame.content ?? "").join("");
+    expect(futureContent).toContain("90 days");
+    expect(futureFrames.some((frame) => frame.sources)).toBe(true);
   });
 
   test("POST /api/record then /api/assert verifies quotes; a wrong quote is rejected", async () => {

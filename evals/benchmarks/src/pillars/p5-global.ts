@@ -29,7 +29,11 @@ import type {
   PillarResult,
   QueryEvaluation,
 } from "../types.ts";
-import { buildLiveResources, type LiveEngineResources } from "./p1-multihop.ts";
+import {
+  buildLiveResources,
+  cognitiveRecallExtras,
+  type LiveEngineResources,
+} from "./p1-multihop.ts";
 
 const FIXED_NOW = 1_772_000_000_000;
 const TOP_K = 10;
@@ -941,6 +945,10 @@ async function loadCorpus(
     now: () => FIXED_NOW,
     embedder: resources.embedder,
     ...(resources.reranker ? { reranker: resources.reranker } : {}),
+    ...(resources.queryDecomposer ? { queryDecomposer: resources.queryDecomposer } : {}),
+    ...(resources.cognitive && resources.decisionModel
+      ? { decisionModel: resources.decisionModel }
+      : {}),
   });
   const scopeId = `scope:p5:${corpus.key}`;
   engine.createScope({ id: scopeId, name: `P5 ${corpus.label}`, kind: "team" });
@@ -979,6 +987,7 @@ async function runCoverage(
   loaded: LoadedCorpus,
   spec: CoverageSpec,
   rerank: boolean,
+  cognitive: boolean,
 ): Promise<Omit<QueryEvaluation, "id" | "split">> {
   const started = performance.now();
   const response = await loaded.engine.recall({
@@ -986,6 +995,7 @@ async function runCoverage(
     query: spec.question,
     k: TOP_K,
     ...(rerank ? { rerank: true } : {}),
+    ...cognitiveRecallExtras(cognitive),
   });
   const latencyMs = Math.max(0, performance.now() - started);
   const rankedIds = response.items.map((item) => item.id);
@@ -1029,6 +1039,7 @@ async function runAggregate(
   loaded: LoadedCorpus,
   spec: AggregateSpec,
   rerank: boolean,
+  cognitive: boolean,
 ): Promise<Omit<QueryEvaluation, "id" | "split">> {
   const started = performance.now();
   const response = await loaded.engine.recall({
@@ -1036,6 +1047,7 @@ async function runAggregate(
     query: spec.question,
     k: TOP_K,
     ...(rerank ? { rerank: true } : {}),
+    ...cognitiveRecallExtras(cognitive),
   });
   const latencyMs = Math.max(0, performance.now() - started);
   const rankedIds = response.items.map((item) => item.id);
@@ -1080,6 +1092,7 @@ export async function runP5Global(options: BenchmarkRunOptions): Promise<PillarR
   const principal = generateKeypair("human:p5:corpus-curator", "human");
   const resources = await buildLiveResources(options);
   const rerank = Boolean(options.live?.rerankModel);
+  const cognitive = resources.cognitive;
   const loaded = new Map<string, LoadedCorpus>();
   try {
     for (const key of neededCorpora) {
@@ -1093,8 +1106,8 @@ export async function runP5Global(options: BenchmarkRunOptions): Promise<PillarR
       const id = `p5:${spec.kind === "coverage" ? "coverage" : "aggregate"}:${options.split}:${String(index).padStart(3, "0")}`;
       const base =
         spec.kind === "coverage"
-          ? await runCoverage(corpus, spec, rerank)
-          : await runAggregate(corpus, spec, rerank);
+          ? await runCoverage(corpus, spec, rerank, cognitive)
+          : await runAggregate(corpus, spec, rerank, cognitive);
       evaluations.push({ ...base, id, split: options.split });
     }
 
@@ -1125,6 +1138,7 @@ export async function runP5Global(options: BenchmarkRunOptions): Promise<PillarR
         corpora: loaded.size,
         documents: [...loaded.values()].reduce((acc, corpus) => acc + corpus.docs.length, 0),
         queriesPlanned: specs.filter((_, index) => deterministicSplit(index) === options.split).length,
+        cognitive: cognitive ? 1 : 0,
       },
     );
   } finally {

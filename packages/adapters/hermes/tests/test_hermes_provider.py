@@ -7,13 +7,18 @@ ephemeral loopback port stands in for the Cortex v2 local API.
 from __future__ import annotations
 
 import importlib
+import argparse
+import contextlib
+import io
 import json
 import os
+import re
 import stat
 import sys
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,6 +26,8 @@ from tempfile import TemporaryDirectory
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN_DIR.parent))
 plugin = importlib.import_module(PLUGIN_DIR.name)
+config_schema = importlib.import_module(f"{PLUGIN_DIR.name}.config_schema")
+cli = importlib.import_module(f"{PLUGIN_DIR.name}.cli")
 
 DEFAULT_RECALL = {
     "status": "ok",
@@ -206,6 +213,23 @@ def _yaml_block_items(text: str, block: str, *, nested: str = "") -> list:
         if stripped.startswith("- "):
             items.append(_yaml_scalar(stripped[2:]))
     return items
+
+
+def _yaml_block_text(text: str, block: str) -> str:
+    """Return the stripped, dedented body lines of a top-level YAML ``block:``."""
+    lines: list = []
+    in_block = False
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        stripped = line.strip()
+        if indent == 0:
+            in_block = stripped.rstrip(":") == block and stripped.endswith(":")
+            continue
+        if in_block:
+            lines.append(stripped)
+    return "\n".join(lines)
 
 
 class ProviderTestBase(unittest.TestCase):
@@ -737,6 +761,268 @@ class TestPluginYaml(unittest.TestCase):
 
         self.assertIn("pre_compress_checkpoint_api_version: 2", self.text)
         self.assertEqual(2, provider.pre_compress_checkpoint_api_version)
+
+
+def _cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="hermes")
+    cli.register_cli(parser)
+    return parser
+
+
+def _run_cli(argv: list) -> tuple:
+    args = _cli_parser().parse_args(argv)
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        code = int(args.handler(args) or 0)
+    return code, buffer.getvalue()
+
+
+class TestConfigSchemaModule(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "hermes"
+        self.home.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_schema_fields_are_panel_ready(self) -> None:
+        keys = [field["key"] for field in config_schema.CONFIG_SCHEMA]
+        self.assertEqual(sorted(keys), sorted(set(keys)), "duplicate config keys")
+        for field in config_schema.CONFIG_SCHEMA:
+            self.assertTrue(field["key"])
+            self.assertTrue(field["description"])
+            self.assertIn("default", field)
+        scope = next(f for f in config_schema.CONFIG_SCHEMA if f["key"] == "scope")
+        self.assertEqual(["private", "team", "org"], scope["choices"])
+        secret = next(f for f in config_schema.CONFIG_SCHEMA if f["key"] == "api_key")
+        self.assertTrue(secret["secret"])
+        self.assertEqual("CORTEX_API_KEY", secret["env_var"])
+
+    def test_schema_matches_provider_config_panel(self) -> None:
+        panel = [field["key"] for field in plugin.CortexMemoryProvider().get_config_schema()]
+        self.assertEqual(panel, [field["key"] for field in config_schema.CONFIG_SCHEMA])
+        self.assertNotIn("api_key", config_schema.CONFIG_KEYS)
+
+    def test_load_config_filters_secrets_and_unknown_keys(self) -> None:
+        (self.home / "cortex.json").write_text(
+            json.dumps(
+                {
+                    "url": "http://127.0.0.1:9999",
+                    "scope": "team",
+                    "api_key": "cortex_rw_secret",
+                    "token": "other-secret",
+                    "unknown": "value",
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded = config_schema.load_config(str(self.home))
+        self.assertEqual("http://127.0.0.1:9999", loaded["url"])
+        self.assertEqual("team", loaded["scope"])
+        self.assertNotIn("api_key", loaded)
+        self.assertNotIn("token", loaded)
+        self.assertNotIn("unknown", loaded)
+
+    def test_load_config_missing_or_malformed_is_empty(self) -> None:
+        self.assertEqual({}, config_schema.load_config(str(self.home)))
+        (self.home / "cortex.json").write_text("{not json", encoding="utf-8")
+        self.assertEqual({}, config_schema.load_config(str(self.home)))
+        (self.home / "cortex.json").write_text("[1, 2]", encoding="utf-8")
+        self.assertEqual({}, config_schema.load_config(str(self.home)))
+
+    def test_save_config_merges_and_never_writes_secrets(self) -> None:
+        path = config_schema.save_config({"url": "http://127.0.0.1:8787"}, str(self.home))
+        config_schema.save_config(
+            {
+                "scope": "team",
+                "timeout_s": 9,
+                "api_key": "cortex_rw_secret",
+                "unknown": "value",
+                "cli": None,
+            },
+            str(self.home),
+        )
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        self.assertEqual("http://127.0.0.1:8787", data["url"])
+        self.assertEqual("team", data["scope"])
+        self.assertEqual(9, data["timeout_s"])
+        self.assertNotIn("api_key", data)
+        self.assertNotIn("unknown", data)
+        self.assertNotIn("cortex_rw_secret", raw)
+        self.assertEqual(0o600, stat.S_IMODE(path.stat().st_mode))
+
+
+class TestCli(ProviderTestBase):
+    def _argv(self, *parts: str) -> list:
+        return ["cortex", "--hermes-home", str(self.home), *parts]
+
+    def test_register_cli_adds_all_commands(self) -> None:
+        parser = _cli_parser()
+        cases = {"status": [], "verify": [], "recall": ["query"], "sync": []}
+        for command, extra in cases.items():
+            args = parser.parse_args(self._argv(command, *extra))
+            self.assertEqual(command, args.cortex_command)
+            self.assertTrue(callable(args.handler))
+
+    def test_status_reports_config_without_network(self) -> None:
+        before = len(self.state.requests)
+        code, out = _run_cli(self._argv("status", "--json"))
+        payload = json.loads(out)
+        self.assertEqual(0, code)
+        self.assertEqual("cortex", payload["provider"])
+        self.assertTrue(payload["available"])
+        self.assertEqual(self.url, payload["url"])
+        self.assertEqual("private", payload["scope"])
+        self.assertEqual(before, len(self.state.requests), "status must not touch the network")
+
+    def test_status_unavailable_exits_1(self) -> None:
+        client = plugin.CortexClient(
+            plugin.CortexConfig(url="not a url", cli="", allow_cli_fallback=False)
+        )
+        with mock.patch.object(
+            cli.CortexClient, "from_env", classmethod(lambda cls, hermes_home="", **kw: client)
+        ):
+            code, out = _run_cli(self._argv("status", "--json"))
+            human_code, human_out = _run_cli(self._argv("status"))
+        payload = json.loads(out)
+        self.assertEqual(1, code)
+        self.assertFalse(payload["available"])
+        self.assertEqual(1, human_code)
+        self.assertIn("cortex: unavailable", human_out)
+
+    def test_verify_probes_health_and_read_path(self) -> None:
+        code, out = _run_cli(self._argv("verify", "--json"))
+        payload = json.loads(out)
+        self.assertEqual(0, code)
+        self.assertTrue(payload["ok"])
+        self.assertEqual("ok", payload["health"]["status"])
+        self.assertEqual(2, payload["item_count"])
+        self.assertEqual(1, len(self.state.ops("/health")))
+        self.assertEqual(1, len(self.state.ops("/v1/recall")))
+
+        human_code, human_out = _run_cli(self._argv("verify"))
+        self.assertEqual(0, human_code)
+        self.assertIn("verify ok", human_out)
+
+    def test_verify_failure_exits_1(self) -> None:
+        self.state.fail = True
+        code, out = _run_cli(self._argv("verify", "--json"))
+        payload = json.loads(out)
+        self.assertEqual(1, code)
+        self.assertFalse(payload["ok"])
+        self.assertEqual("http_error", payload["code"])
+        self.assertIn("cortex HTTP 500", payload["error"])
+
+    def test_recall_renders_items_and_honours_flags(self) -> None:
+        code, out = _run_cli(self._argv("recall", "release train", "--k", "2", "--json"))
+        payload = json.loads(out)
+        self.assertEqual(0, code)
+        self.assertEqual("ok", payload["status"])
+        self.assertEqual(2, payload["count"])
+        body = self.state.ops("/v1/recall")[0]["body"]
+        self.assertEqual(2, body["k"])
+        self.assertEqual("release train", body["query"])
+        self.assertEqual("private", body["scope"])
+
+        human_code, human_out = _run_cli(self._argv("recall", "release train"))
+        self.assertEqual(0, human_code)
+        self.assertIn("[evidence ev_0001]", human_out)
+        self.assertIn("cites: ev_0001", human_out)
+
+    def test_recall_requires_query(self) -> None:
+        code, out = _run_cli(self._argv("recall", "", "--json"))
+        payload = json.loads(out)
+        self.assertEqual(1, code)
+        self.assertFalse(payload["success"])
+        self.assertIn("query is required", payload["error"])
+        self.assertEqual(0, len(self.state.ops("/v1/recall")))
+
+    def test_sync_watch_and_record(self) -> None:
+        code, out = _run_cli(self._argv("sync", "--since-seq", "3", "--json"))
+        payload = json.loads(out)
+        self.assertEqual(0, code)
+        self.assertEqual("watch", payload["mode"])
+        self.assertEqual(1, payload["count"])
+        self.assertEqual(7, payload["next_seq"])
+        self.assertIn("since_seq=3", self.state.ops("/v1/watch")[0]["path"])
+
+        code, out = _run_cli(self._argv("sync", "Deploys are Tuesdays.", "--json"))
+        payload = json.loads(out)
+        self.assertEqual(0, code)
+        self.assertEqual("record", payload["mode"])
+        body = self.state.ops("/v1/record")[0]["body"]
+        self.assertEqual("hermes_cli_sync", body["source_class"])
+        self.assertEqual("Deploys are Tuesdays.", body["content"])
+
+    def test_sync_failure_exits_1(self) -> None:
+        self.state.fail = True
+        code, out = _run_cli(self._argv("sync", "--json"))
+        payload = json.loads(out)
+        self.assertEqual(1, code)
+        self.assertFalse(payload["success"])
+        self.assertIn("cortex HTTP 500", payload["error"])
+
+
+class TestPluginCatalogEntry(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = (PLUGIN_DIR / "plugin-catalog-entry.yaml").read_text(encoding="utf-8")
+        cls.top = _yaml_top_level(cls.text)
+
+    def test_required_catalog_metadata(self) -> None:
+        self.assertEqual("cortex", self.top.get("name"))
+        self.assertEqual("memory", self.top.get("category"))
+        self.assertEqual(
+            "https://github.com/mocaOS/cortex-app", self.top.get("repository")
+        )
+        self.assertEqual("packages/adapters/hermes", self.top.get("subdir"))
+        self.assertEqual("__init__.py", self.top.get("entry"))
+        self.assertTrue(self.top.get("description"))
+        self.assertTrue(self.top.get("requires_hermes"))
+
+    def test_commit_is_pinned_to_a_full_sha(self) -> None:
+        self.assertRegex(self.top.get("commit", ""), r"^[0-9a-f]{40}$")
+        self.assertNotRegex(self.text, r"^\s*(branch|tag|ref):", re.MULTILINE)
+
+    def test_capabilities_match_registered_surface(self) -> None:
+        provider = plugin.CortexMemoryProvider()
+        tools = _yaml_block_items(self.text, "capabilities", nested="tools")
+        registered = sorted(schema["name"] for schema in provider.get_tool_schemas())
+        self.assertEqual(registered, sorted(tools))
+
+        hooks = _yaml_block_items(self.text, "capabilities", nested="hooks")
+        for expected in (
+            "system_prompt_block",
+            "prefetch",
+            "queue_prefetch",
+            "sync_turn",
+            "on_pre_compress",
+            "on_session_switch",
+            "on_session_end",
+            "shutdown",
+        ):
+            self.assertIn(expected, hooks)
+            self.assertTrue(callable(getattr(provider, expected, None)))
+
+        env = _yaml_block_items(self.text, "capabilities", nested="env")
+        for expected in ("CORTEX_URL", "CORTEX_API_KEY", "CORTEX_SCOPE"):
+            self.assertIn(expected, env)
+
+        self.assertIn("pre_compress_checkpoint_api_version: 2", self.text)
+        self.assertIn("python_dependencies: []", self.text)
+
+    def test_attestation_policy_declares_pure_python(self) -> None:
+        block = _yaml_block_text(self.text, "attestation_policy")
+        self.assertIn("language: python", block)
+        self.assertIn("stdlib_only: true", block)
+        self.assertIn("compiled_binaries: none", block)
+        self.assertIn("Pure-Python", block)
+        self.assertIn("standard-library-only", block)
+        self.assertIn("zero compiled binaries", block)
+        self.assertIn("self-updater", block)
+        self.assertIn("no secret", block.lower())
 
 
 if __name__ == "__main__":

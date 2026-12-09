@@ -31,6 +31,10 @@
  *                                CORTEX_BENCH_EMBED_MODEL, CORTEX_BENCH_RERANK_MODEL,
  *                                CORTEX_BENCH_DECISION_MODEL, CORTEX_BENCH_BUILDER_MODEL;
  *                                URLs and keys are never printed or persisted)
+ *   --cognitive                  Wave-1 cognitive stack on top of `--live`: the
+ *                                builder model drives HttpQueryDecomposer (iterative
+ *                                multi-hop + synonym expansion) and recall opts into
+ *                                recognition memory (also: CORTEX_BENCH_COGNITIVE=1)
  *   --record                     Append the wave to the ledger and regenerate
  *                                waves-report.md (per-query outcomes go to
  *                                .cortex/runs/, gitignored)
@@ -106,6 +110,12 @@ export interface RunnerCliOptions {
   cacheDir: string;
   limitPerPillar?: number;
   live: boolean;
+  /**
+   * Wave-1 cognitive stack (`--cognitive` / `CORTEX_BENCH_COGNITIVE=1`). Only
+   * meaningful together with `live`; absent (not `false`) when not requested so
+   * baseline parses stay byte-identical.
+   */
+  cognitive?: boolean;
   record: boolean;
   devErrors: boolean;
 }
@@ -117,6 +127,8 @@ export interface LiveModelConfig {
   rerankModel?: string;
   decisionModel?: string;
   builderModel?: string;
+  /** Wave-1 cognitive stack: query decomposer + recognition memory. */
+  cognitive?: boolean;
 }
 
 export const USAGE: readonly string[] = [
@@ -131,6 +143,7 @@ export const USAGE: readonly string[] = [
   "                          or ~/.local/state/cortex-bench-cache)",
   "  --limit <n>             Cap items per pillar (fast smoke runs)",
   "  --live                  Enable 4-model live mode (env-driven; never printed)",
+  "  --cognitive             Add the cognitive wave (decomposer + recognition memory)",
   "  --record                Append the wave to the ledger + leaderboard",
   "  --dev-errors            Print DEV-only axial failure modes / worst queries",
   "  --help                  Show this help",
@@ -160,6 +173,8 @@ export function parseRunnerArgs(
     record: false,
     devErrors: false,
   };
+
+  if (env.CORTEX_BENCH_COGNITIVE?.trim() === "1") options.cognitive = true;
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!;
@@ -205,6 +220,9 @@ export function parseRunnerArgs(
       case "--live":
         options.live = true;
         break;
+      case "--cognitive":
+        options.cognitive = true;
+        break;
       case "--record":
         options.record = true;
         break;
@@ -230,6 +248,7 @@ export function parseRunnerArgs(
  */
 export function loadLiveConfig(
   env: NodeJS.ProcessEnv = process.env,
+  cognitive = false,
 ): LiveModelConfig {
   const requireEnv = (name: string): string => {
     const value = env[name]?.trim();
@@ -238,13 +257,22 @@ export function loadLiveConfig(
     }
     return value;
   };
+  const builderModel = env.CORTEX_BENCH_BUILDER_MODEL?.trim() || undefined;
+  const cognitiveWave = cognitive || env.CORTEX_BENCH_COGNITIVE?.trim() === "1";
+  if (cognitiveWave && !builderModel) {
+    throw new Error(
+      "--cognitive requires CORTEX_BENCH_BUILDER_MODEL for HttpQueryDecomposer " +
+        "(value is never logged)",
+    );
+  }
   return {
     baseUrl: requireEnv("CORTEX_BENCH_BASE_URL"),
     apiKey: requireEnv("CORTEX_BENCH_API_KEY"),
     embedModel: env.CORTEX_BENCH_EMBED_MODEL?.trim() || undefined,
     rerankModel: env.CORTEX_BENCH_RERANK_MODEL?.trim() || undefined,
     decisionModel: env.CORTEX_BENCH_DECISION_MODEL?.trim() || undefined,
-    builderModel: env.CORTEX_BENCH_BUILDER_MODEL?.trim() || undefined,
+    builderModel,
+    cognitive: cognitiveWave,
   };
 }
 
@@ -519,17 +547,35 @@ export async function readLedger(): Promise<WaveReport[]> {
   throw new Error(`malformed wave ledger at ${LEDGER_PATH}`);
 }
 
-/** Most recent recorded wave with the same mode + split, excluding the current wave id. */
+/**
+ * Per-wave item cap recorded alongside the ledger row. `undefined` means the
+ * wave ran the full split, so a `--limit 25` live wave can never be paired with
+ * a full `n=498` local wave.
+ */
+export type WaveLimit = number | undefined;
+
+export function waveLimitPerPillar(wave: WaveReport): WaveLimit {
+  const raw = (wave as WaveReport & { limitPerPillar?: unknown }).limitPerPillar;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : undefined;
+}
+
+/**
+ * Most recent recorded wave with the same mode + split + item cap, excluding the
+ * current wave id. Paired deltas additionally require an identical query-id set
+ * (checked when the previous outcomes are loaded).
+ */
 export function findPreviousWave(
   waves: readonly WaveReport[],
   mode: RunMode,
   split: SplitName,
   currentWaveId: string,
+  limitPerPillar?: WaveLimit,
 ): WaveReport | undefined {
   let previous: WaveReport | undefined;
   for (const wave of waves) {
     if (wave.mode !== mode || wave.split !== split) continue;
     if (wave.waveId === currentWaveId) continue;
+    if (waveLimitPerPillar(wave) !== limitPerPillar) continue;
     previous = wave;
   }
   return previous;
@@ -545,6 +591,21 @@ async function compareAgainstPrevious(
   if (!previousFile) {
     process.stderr.write(
       `warn: previous per-query outcomes missing at ${previousPath}; skipping paired comparison\n`,
+    );
+    return undefined;
+  }
+
+  // Paired deltas require the EXACT same query population: a capped live wave
+  // (`--limit 25`) must never be compared against a full local wave, and two
+  // caps that sample different prefixes must never be paired either.
+  const previousIds = new Set(previousFile.queries.map((q) => q.id));
+  const currentIds = new Set(currentQueries.map((q) => q.id));
+  const sameQuerySet =
+    previousIds.size === currentIds.size && [...currentIds].every((id) => previousIds.has(id));
+  if (!sameQuerySet) {
+    process.stderr.write(
+      `warn: previous wave ${previous.waveId} has a different query id set; ` +
+        "skipping paired comparison\n",
     );
     return undefined;
   }
@@ -603,6 +664,14 @@ function pillarSnapshot(
   return rest;
 }
 
+/** Keeps the item cap visible in the human label (and never duplicates it). */
+export function labelWithLimit(label: string, limitPerPillar?: WaveLimit): string {
+  if (limitPerPillar === undefined) return label;
+  const suffix = `[limit=${limitPerPillar}]`;
+  if (label.includes(suffix)) return label;
+  return label.length > 0 ? `${label} ${suffix}` : suffix;
+}
+
 function buildWaveReport(
   options: RunnerCliOptions,
   mode: RunMode,
@@ -612,9 +681,9 @@ function buildWaveReport(
   const pillars = Object.fromEntries(
     run.results.map((result) => [result.pillar, pillarSnapshot(result)]),
   ) as Record<PillarId, Omit<PillarResult, "queries">>;
-  return {
+  const wave: WaveReport & { limitPerPillar?: number } = {
     waveId: options.waveId,
-    label: options.label,
+    label: labelWithLimit(options.label, options.limitPerPillar),
     timestamp: new Date().toISOString(),
     gitHead: gitHead(),
     mode,
@@ -625,6 +694,8 @@ function buildWaveReport(
     pillars,
     wallClockMs: run.wallClockMs,
   };
+  if (options.limitPerPillar !== undefined) wave.limitPerPillar = options.limitPerPillar;
+  return wave;
 }
 
 /** Queries live outside the ledger to keep git small; comparisons read these files. */
@@ -841,13 +912,17 @@ export async function runBenchmarkCli(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<number> {
   const options = parseRunnerArgs(argv, env);
-  const live = options.live ? loadLiveConfig(env) : undefined;
+  const live = options.live ? loadLiveConfig(env, options.cognitive === true) : undefined;
+  if (options.cognitive && !live) {
+    process.stderr.write("warn: --cognitive has no effect without --live\n");
+  }
   const mode: RunMode = live ? "live-4model" : "local";
   const splits: SplitName[] = options.split === "both" ? ["dev", "test"] : [options.split];
 
   process.stdout.write(
     `Cortex bench | wave=${options.waveId} split=${options.split} mode=${mode}` +
       `${options.limitPerPillar ? ` limit=${options.limitPerPillar}` : ""}` +
+      `${live ? ` cognition=${live.cognitive ? "on" : "off"}` : ""}` +
       `${options.record ? " record" : ""}\n`,
   );
   process.stdout.write(`cache: ${options.cacheDir}\n`);
@@ -919,7 +994,13 @@ export async function runBenchmarkCli(
     const wave = buildWaveReport(options, mode, run, manifest.hash);
     if (options.record) {
       const ledger = await readLedger();
-      const previous = findPreviousWave(ledger, mode, split, wave.waveId);
+      const previous = findPreviousWave(
+        ledger,
+        mode,
+        split,
+        wave.waveId,
+        options.limitPerPillar,
+      );
       if (previous) {
         const delta = await compareAgainstPrevious(wave, run.queries, previous);
         if (delta) wave.deltaFromPrevious = delta;
