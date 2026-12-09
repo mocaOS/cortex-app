@@ -59,6 +59,15 @@ export interface QueryDecomposer {
    * this; recall falls back to `decompose()` when it is absent.
    */
   expand?(query: string): Promise<QueryExpansion>;
+  /**
+   * Optional IRCoT evidence-guided follow-up. Called only *after* Hop-1
+   * retrieval, with the original question plus the plain text of its best two
+   * or three evidence snippets. Returns 1-2 concrete queries for the entity or
+   * bridge the chain still needs — names that are literally invisible in the
+   * question but stated plainly in what Hop-1 just read. An empty array means
+   * Hop-1 already answers.
+   */
+  followUp?(query: string, hop1Snippets: string[]): Promise<string[]>;
 }
 
 /** Comparison separators that split a question into two comparable arms. */
@@ -564,13 +573,30 @@ interface ChatCompletionPayload {
 }
 
 /**
+ * Fixed sampling seed for every decomposer completion.
+ *
+ * Decomposition is a *retrieval plan*, not prose: the same question must map to
+ * the same sub-queries and the same follow-up hops on every run, otherwise a
+ * multi-hop benchmark number measures sampling luck.
+ */
+const DECOMPOSER_SEED = 42;
+/** Characters of each Hop-1 snippet shown to the follow-up model. */
+const HOP1_SNIPPET_CHARS = 360;
+/** Hop-1 snippets included in the follow-up prompt. */
+const HOP1_SNIPPET_LIMIT = 3;
+/** Follow-up queries accepted from one model call. */
+const HOP1_FOLLOWUP_LIMIT = 2;
+
+/**
  * OpenAI-compatible JSON-completion decomposer.
  *
  * The prompt asks for
  * `{"sub_queries": ["..."], "synonyms": ["..."]}`; malformed or empty output
  * degrades to an empty expansion, so recall simply keeps its zero-LLM
  * decomposition. `decompose()` stays a `string[]` for existing callers, while
- * `expand()` exposes the synonym leg as well.
+ * `expand()` exposes the synonym leg as well. `followUp()` is the second,
+ * evidence-guided call: it reads the first hop's snippets and names the bridge
+ * entity the question does not contain.
  */
 export class HttpQueryDecomposer implements QueryDecomposer {
   readonly id: string;
@@ -603,6 +629,70 @@ export class HttpQueryDecomposer implements QueryDecomposer {
   async expand(query: string): Promise<QueryExpansion> {
     const text = clampText(query);
     if (text.length === 0) return { subQueries: [], synonyms: [] };
+    const content = await this.completeJson(
+      "Decompose the user's question into 2-3 atomic retrieval sub-queries " +
+        "ordered innermost concrete clause first, outer relations next, and list " +
+        "3-5 key technical or bilingual synonym terms that would retrieve the " +
+        "same claim (e.g. \"heart attack\" for \"myocardial infarction\"). " +
+        'Reply as JSON: {"sub_queries": ["..."], "synonyms": ["..."]}.',
+      text,
+    );
+    if (content.trim().length === 0) return { subQueries: [], synonyms: [] };
+    const parsed = JSON.parse(content) as unknown;
+    const object = parsed as { sub_queries?: unknown; synonyms?: unknown } | null;
+    const rows = Array.isArray(parsed) ? parsed : object?.sub_queries;
+    return {
+      subQueries: sanitizeList(rows, 8),
+      synonyms: sanitizeList(object?.synonyms, 5),
+    };
+  }
+
+  /**
+   * True IRCoT: the model now reads what Hop-1 actually retrieved.
+   *
+   * Decomposing blind guesses which second arm / bridge a chain needs. Showing
+   * the first 360 characters of each Hop-1 snippet lets the model name the
+   * entity the question never states but the passage does, so the follow-up
+   * lookup can reach a 3rd/4th-hop answer a flat query cannot see. Malformed
+   * or empty output degrades to "Hop-1 already answers".
+   */
+  async followUp(query: string, hop1Snippets: string[]): Promise<string[]> {
+    const text = clampText(query);
+    const evidence = hop1Snippets
+      .map((snippet) => clampText(snippet).slice(0, HOP1_SNIPPET_CHARS))
+      .filter((snippet) => snippet.length > 0)
+      .slice(0, HOP1_SNIPPET_LIMIT);
+    if (text.length === 0 || evidence.length === 0) return [];
+    let content: string;
+    try {
+      content = await this.completeJson(
+        "You continue a multi-hop retrieval chain (IRCoT). The user's question and " +
+          "the evidence already retrieved for its first hop are given below. Read " +
+          "that evidence and name the 1-2 concrete missing entity/bridge lookups " +
+          "needed to reach the final answer — use the exact names the evidence " +
+          "states, which the question itself may never mention. If the evidence " +
+          "already answers the question, return an empty list. " +
+          'Reply as JSON: {"follow_up_queries": ["..."]}.',
+        `Question: ${text}\n\nHop-1 evidence:\n${evidence
+          .map((snippet, index) => `[${index + 1}] ${snippet}`)
+          .join("\n")}`,
+      );
+    } catch {
+      return [];
+    }
+    if (content.trim().length === 0) return [];
+    try {
+      const parsed = JSON.parse(content) as unknown;
+      const object = parsed as { follow_up_queries?: unknown } | null;
+      const rows = Array.isArray(parsed) ? parsed : object?.follow_up_queries;
+      return sanitizeList(rows, HOP1_FOLLOWUP_LIMIT);
+    } catch {
+      return [];
+    }
+  }
+
+  /** One OpenAI-compatible JSON chat completion; `""` when content is absent. */
+  private async completeJson(systemPrompt: string, userContent: string): Promise<string> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -617,18 +707,14 @@ export class HttpQueryDecomposer implements QueryDecomposer {
         body: JSON.stringify({
           model: this.model,
           temperature: 0,
+          // Deterministic decomposition: the same question must yield the same
+          // sub-queries on every run, or a multi-hop benchmark score becomes
+          // sampling noise instead of a measurement.
+          seed: DECOMPOSER_SEED,
           response_format: { type: "json_object" },
           messages: [
-            {
-              role: "system",
-              content:
-                "Decompose the user's question into 2-3 atomic retrieval sub-queries " +
-                "ordered innermost concrete clause first, outer relations next, and list " +
-                "3-5 key technical or bilingual synonym terms that would retrieve the " +
-                "same claim (e.g. \"heart attack\" for \"myocardial infarction\"). " +
-                'Reply as JSON: {"sub_queries": ["..."], "synonyms": ["..."]}.',
-            },
-            { role: "user", content: text },
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userContent },
           ],
         }),
         signal: controller.signal,
@@ -638,16 +724,7 @@ export class HttpQueryDecomposer implements QueryDecomposer {
       }
       const payload = (await response.json()) as ChatCompletionPayload;
       const content = payload.choices?.[0]?.message?.content ?? "";
-      if (typeof content !== "string" || content.trim().length === 0) {
-        return { subQueries: [], synonyms: [] };
-      }
-      const parsed = JSON.parse(content) as unknown;
-      const object = parsed as { sub_queries?: unknown; synonyms?: unknown } | null;
-      const rows = Array.isArray(parsed) ? parsed : object?.sub_queries;
-      return {
-        subQueries: sanitizeList(rows, 8),
-        synonyms: sanitizeList(object?.synonyms, 5),
-      };
+      return typeof content === "string" ? content : "";
     } finally {
       clearTimeout(timer);
     }

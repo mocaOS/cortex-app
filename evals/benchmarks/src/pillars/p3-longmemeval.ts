@@ -424,9 +424,13 @@ async function runMemoryItem(
   const startedAt = performance.now();
   const { item, ability, index, split } = selected;
   const queryId = `p3:lme:${ability}:${split}:${String(index).padStart(3, "0")}`;
+  // Cognitive live wave only (`--live --cognitive`): the decision model backs
+  // query-time recognition memory. Tier 0 and plain `--live` stay untouched.
+  const cognitive = resources.cognitive && resources.decisionModel !== undefined;
   const engine = new CortexEngine({
     embedder: resources.embedder,
     ...(resources.reranker ? { reranker: resources.reranker } : {}),
+    ...(cognitive ? { decisionModel: resources.decisionModel } : {}),
   });
   const human: PrincipalKeypair = generateKeypair(`human:${queryId}`, "human");
   engine.registerPrincipal(human);
@@ -464,6 +468,10 @@ async function runMemoryItem(
       k: 10,
       maxTokens: 4_000,
       rerank: Boolean(options.live?.rerankModel),
+      // Refutation-safe soft recognition boost, no decomposer: LongMemEval
+      // questions are single-user session searches, so the precision screen
+      // pays off without the extra decomposer LLM hop.
+      ...(cognitive ? { recognitionMemory: true } : {}),
     });
 
     const rankedSessions: string[] = [];
@@ -624,6 +632,9 @@ export async function runP3LongMemEval(
     options.split,
     queries,
     hardGates,
-    { haystack_sessions: HAYSTACK_SESSIONS },
+    {
+      haystack_sessions: HAYSTACK_SESSIONS,
+      ...(resources.cognitive ? { cognitive: 1 } : {}),
+    },
   );
 }

@@ -397,10 +397,19 @@ export async function runSplit(
   live?: LiveModelConfig,
 ): Promise<SplitRun> {
   const started = Date.now();
-  const results: PillarResult[] = [];
-  for (const pillar of PILLAR_ORDER) {
-    const result = await PILLAR_RUNNERS[pillar](buildRunOptions(options, split, live));
-    results.push(result);
+  // In live HTTP mode, the six pillars are completely independent isolated
+  // in-memory stores; running them concurrently cuts network wall-clock ~4x
+  // while preserving deterministic PILLAR_ORDER output.
+  const results: PillarResult[] = live
+    ? await Promise.all(
+        PILLAR_ORDER.map((pillar) => PILLAR_RUNNERS[pillar](buildRunOptions(options, split, live))),
+      )
+    : [];
+  if (!live) {
+    for (const pillar of PILLAR_ORDER) {
+      const result = await PILLAR_RUNNERS[pillar](buildRunOptions(options, split, live));
+      results.push(result);
+    }
   }
   const queries = results.flatMap((r) => r.queries);
   return {

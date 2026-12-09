@@ -19,6 +19,7 @@ import { describe, expect, test } from "bun:test";
 import {
   CortexEngine,
   generateKeypair,
+  HttpQueryDecomposer,
   type Embedder,
   type PrincipalKeypair,
   type QueryDecomposer,
@@ -72,6 +73,35 @@ class StubExpander implements QueryDecomposer {
   async decompose(): Promise<string[]> {
     this.decomposeCalls += 1;
     return this.expansion.subQueries;
+  }
+}
+
+/**
+ * Evidence-guided decomposer: Hop-1 decomposition is intentionally blind, and
+ * only the follow-up call — which receives what Hop-1 actually retrieved — can
+ * name the bridge entity. That is exactly the IRCoT shape under test.
+ */
+class EvidenceGuidedExpander implements QueryDecomposer {
+  readonly id = "test:evidence-guided";
+  followUpCalls = 0;
+  seenSnippets: string[][] = [];
+  constructor(private readonly hop1Query: string) {}
+
+  async decompose(): Promise<string[]> {
+    return [this.hop1Query];
+  }
+
+  async expand(): Promise<QueryExpansion> {
+    return { subQueries: [this.hop1Query], synonyms: [] };
+  }
+
+  async followUp(_query: string, hop1Snippets: string[]): Promise<string[]> {
+    this.followUpCalls += 1;
+    this.seenSnippets.push(hop1Snippets);
+    // The bridge name is grep-ed out of the snippet, never the question.
+    return hop1Snippets.some((snippet) => snippet.includes("Ilya Marnov"))
+      ? ["Ilya Marnov chancellor"]
+      : [];
   }
 }
 
@@ -189,6 +219,108 @@ describe("iterative multi-hop IRCoT expansion", () => {
     } finally {
       engine.close();
     }
+  });
+
+  test("evidence-guided follow-up lifts a hidden 3rd-hop answer named only in Hop-1", async () => {
+    const expander = new EvidenceGuidedExpander("Jolvane syndrome discoverer");
+    const { engine, human, scopeId } = setup({ queryDecomposer: expander });
+    try {
+      // Hop 1 — states the discovery and names the bridge, which the question
+      // itself never mentions.
+      const discovery = await add(
+        engine,
+        human,
+        scopeId,
+        "Jolvane syndrome\nJolvane syndrome was discovered by Ilya Marnov in 1994.",
+      );
+      // Final hop — shares no token with the question: only the bridge name
+      // Hop-1 read can reach it.
+      const chancellor = await add(
+        engine,
+        human,
+        scopeId,
+        "Brackenhill University\nIlya Marnov has served as chancellor of Brackenhill University since 2001.",
+      );
+      // Distractors repeat the question's own words so the flat query and the
+      // blind Hop-1 decomposition both stay on the discovery passage.
+      for (let i = 0; i < 8; i += 1) {
+        await add(
+          engine,
+          human,
+          scopeId,
+          `Academy ${i}\nThe academy of faculty ${i} honours its discoverer each year with a prize.`,
+        );
+      }
+
+      const query = "Which academy honours the Jolvane syndrome discoverer?";
+      const baseline = await engine.recall({
+        scopeId,
+        query,
+        k: 5,
+        maxTokens: 100_000,
+        ...FTS_ONLY,
+      });
+      expect(baseline.items.map((item) => item.id)).not.toContain(chancellor.id);
+      expect(expander.followUpCalls).toBe(0);
+
+      const guided = await engine.recall({
+        scopeId,
+        query,
+        k: 5,
+        maxTokens: 100_000,
+        useDecomposer: true,
+        ...FTS_ONLY,
+      });
+      // One evidence-guided call, and it saw the Hop-1 text that names the
+      // bridge — not the question, which never does.
+      expect(expander.followUpCalls).toBe(1);
+      expect(expander.seenSnippets[0]!.join(" ")).toContain("Ilya Marnov");
+      const ids = guided.items.map((item) => item.id);
+      expect(ids).toContain(discovery.id);
+      expect(ids).toContain(chancellor.id);
+      expect(ids.indexOf(chancellor.id)).toBeLessThanOrEqual(4);
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("HttpQueryDecomposer sends seed 42 and turns Hop-1 snippets into follow-up queries", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fakeFetch = (async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      bodies.push(body);
+      const messages = body.messages as Array<{ role: string; content: string }>;
+      const system = messages[0]?.content ?? "";
+      const content = system.includes("follow_up_queries")
+        ? '{"follow_up_queries":["Ilya Marnov chancellor","Brackenhill University chancellor"]}'
+        : '{"sub_queries":["jolvane syndrome"],"synonyms":[]}';
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    const decomposer = new HttpQueryDecomposer({
+      baseUrl: "http://127.0.0.1:9/v1",
+      model: "test-model",
+      fetch: fakeFetch,
+    });
+
+    await decomposer.expand("Who is the chancellor of the Jolvane syndrome discoverer?");
+    const followUp = await decomposer.followUp(
+      "Who is the chancellor of the Jolvane syndrome discoverer?",
+      ["Jolvane syndrome was discovered by Ilya Marnov in 1994.", "Unrelated snippet."],
+    );
+    expect(followUp).toEqual(["Ilya Marnov chancellor", "Brackenhill University chancellor"]);
+    expect(bodies.length).toBe(2);
+    for (const body of bodies) {
+      expect(body.seed).toBe(42);
+      expect(body.temperature).toBe(0);
+      expect(body.response_format).toEqual({ type: "json_object" });
+    }
+    const followUpMessages = bodies[1]!.messages as Array<{ role: string; content: string }>;
+    expect(followUpMessages[0]!.content).toContain("follow_up_queries");
+    expect(followUpMessages[1]!.content).toContain("Ilya Marnov");
+    expect(followUpMessages[1]!.content).toContain("Question:");
   });
 });
 

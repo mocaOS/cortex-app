@@ -381,6 +381,18 @@ const MULTIHOP_FTS_RELATIVE_FLOOR = 0.05;
  * tail that only shared topical vocabulary.
  */
 const MULTIHOP_CHAIN_RRF_K = 6;
+/**
+ * IRCoT evidence-guided follow-up: after Hop-1 retrieval the decomposer reads
+ * what was actually found (top-3 snippets, first 360 chars each) and names the
+ * bridge the chain still needs. Those names come from the evidence, not the
+ * question, so the follow-up lookup reaches 3rd/4th-hop answers the flat query
+ * structurally cannot see.
+ */
+const FOLLOWUP_SNIPPET_HITS = 3;
+const FOLLOWUP_SNIPPET_CHARS = 360;
+const FOLLOWUP_MAX_QUERIES = 2;
+/** Follow-up discoveries stay bounded so they cannot flood the fused head. */
+const FOLLOWUP_MAX_HITS = 6;
 /** Hop discoveries the rerank fusion must keep inside the head. */
 const RERANK_FUSION_WEIGHT_HOP = 0.25;
 const RERANK_HOP_PROTECT_DEPTH = 3;
@@ -3847,6 +3859,87 @@ export class CortexEngine {
   }
 
   /**
+   * IRCoT evidence-guided follow-up hop.
+   *
+   * Runs only after Hop-1 retrieval. Each follow-up query — phrased from what
+   * Hop-1 actually said, so it names entities the question never contains —
+   * gets the same three bounded lookups a hop uses (FTS5, dense vector,
+   * `auto_entity_links`, `k = MULTIHOP_HITS_PER_LEG`). Results keep their leg
+   * order, because a follow-up query is a precise bridge name rather than a
+   * broad bag of words. Fail-open: any leg that errors contributes nothing.
+   */
+  private async followUpExpansionHits(
+    scopeId: string,
+    followUpQueries: readonly string[],
+    evidenceVisible: Map<string, EvidenceRow>,
+    alreadySeen: ReadonlySet<string>,
+  ): Promise<Array<{ id: string; type: "evidence"; score: number }>> {
+    const out: Array<{ id: string; type: "evidence"; score: number }> = [];
+    const seen = new Set<string>(alreadySeen);
+    for (const raw of followUpQueries.slice(0, FOLLOWUP_MAX_QUERIES)) {
+      const searchText = raw.trim();
+      if (searchText.length === 0) continue;
+      const hop: string[] = [];
+      const addHop = (id: string): void => {
+        if (!hop.includes(id) && evidenceVisible.has(id)) hop.push(id);
+      };
+      const tokens = normalizeQueryTokens(searchText);
+      if (tokens.length > 0) {
+        const ftsHits = this.targetedFtsHits(
+          scopeId,
+          [],
+          tokens,
+          MULTIHOP_HITS_PER_LEG,
+          evidenceVisible,
+        );
+        const best = ftsHits[0]?.score ?? 0;
+        for (const hit of ftsHits) {
+          if (best > 0 && hit.score < best * MULTIHOP_FTS_RELATIVE_FLOOR) continue;
+          addHop(hit.id);
+        }
+      }
+      try {
+        const vector = await this.embedOne(searchText);
+        const scanned = this.vectorIndex.search({
+          scopeId,
+          embedderId: this.embedder.id,
+          dim: vector.length,
+          vector,
+          topK: MULTIHOP_HITS_PER_LEG,
+          shortlistK: Math.max(64, MULTIHOP_HITS_PER_LEG * 8),
+          minCosine: this.embedder.minCosine ?? VECTOR_MIN_COSINE,
+          exactVectors: (candidates) => this.loadExactVectors(candidates),
+        });
+        for (const hit of scanned.hits) {
+          if (hit.itemType === "evidence") addHop(hit.itemId);
+        }
+      } catch {
+        // The dense leg is a supporting signal; an outage contributes nothing.
+      }
+      const seeds = this.matchQueryAutoEntities(
+        scopeId,
+        normalizeValueText(searchText),
+        evidenceVisible.size,
+      );
+      for (const id of this.autoEntityPassages(
+        scopeId,
+        seeds.map((seed) => seed.normalizedName),
+        MULTIHOP_HITS_PER_LEG,
+        evidenceVisible,
+      )) {
+        addHop(id);
+      }
+      for (const id of hop) {
+        if (seen.has(id)) continue;
+        if (out.length >= FOLLOWUP_MAX_HITS) return out;
+        seen.add(id);
+        out.push({ id, type: "evidence", score: 1 / (out.length + 1) });
+      }
+    }
+    return out;
+  }
+
+  /**
    * Best two-sentence window IDF coverage over the current fused head.
    *
    * A candidate enters the window leg only when one local window contains at
@@ -4975,23 +5068,62 @@ export class CortexEngine {
         query.trim(),
       );
     if (this.queryDecomposer && hasSignal && request.useDecomposer === true && !isDeclarativeClaim) {
+      const decomposer = this.queryDecomposer;
       try {
-        const expansion: QueryExpansion = this.queryDecomposer.expand
-          ? await this.queryDecomposer.expand(query)
-          : { subQueries: await this.queryDecomposer.decompose(query), synonyms: [] };
+        const expansion: QueryExpansion = decomposer.expand
+          ? await decomposer.expand(query)
+          : { subQueries: await decomposer.decompose(query), synonyms: [] };
         const { hopHits, chainedHits, synonymHits } = await this.multiHopExpansionHits(
           scope.id,
           expansion,
           normalizedQuery,
           evidenceVisible,
         );
+        // Evidence-guided follow-up (true IRCoT): only now — with Hop-1
+        // passages in hand — does the decomposer get to read them and name the
+        // bridge the question never states. Anything it finds is merged into
+        // `chainedHits`, so it inherits the sharper chain leg and the
+        // post-rerank hop protection. Fail-open: a model or retrieval error
+        // simply leaves the Hop-1 answer standing.
+        const followUpHits: Array<{ id: string; type: "evidence"; score: number }> = [];
+        if (typeof decomposer.followUp === "function" && !this.isGlobalQuery(query)) {
+          try {
+            const snippets: string[] = [];
+            for (const hit of [...hopHits, ...chainedHits]) {
+              if (snippets.length >= FOLLOWUP_SNIPPET_HITS) break;
+              const content = evidenceVisible.get(hit.id)?.content ?? "";
+              const text = content.replace(/\s+/gu, " ").trim();
+              if (text.length === 0) continue;
+              snippets.push(text.slice(0, FOLLOWUP_SNIPPET_CHARS));
+            }
+            if (snippets.length > 0) {
+              const followUpQueries = await decomposer.followUp(query, snippets);
+              if (Array.isArray(followUpQueries) && followUpQueries.length > 0) {
+                const known = new Set([...hopHits, ...chainedHits].map((hit) => hit.id));
+                followUpHits.push(
+                  ...(await this.followUpExpansionHits(
+                    scope.id,
+                    followUpQueries,
+                    evidenceVisible,
+                    known,
+                  )),
+                );
+                chainedHits.push(...followUpHits);
+              }
+            }
+          } catch {
+            // A follow-up outage must never change recall correctness.
+          }
+        }
         if (hopHits.length > 0) addLeg(hopHits, RRF_WEIGHT_DECOMPOSED, DECOMPOSE_RRF_K);
         // Bridge-chained (2nd/3rd-hop) discoveries are the answers a flat
         // query structurally cannot reach: own leg, sharper denominator.
         if (chainedHits.length > 0) {
           addLeg(chainedHits, RRF_WEIGHT_DECOMPOSED, MULTIHOP_CHAIN_RRF_K);
         }
-        [...chainedHits, ...hopHits].forEach((hit, rank) => {
+        // Follow-up discoveries are evidence-phrased answers, so they keep the
+        // head of the hop-discovery rank ordering the rerank fusion protects.
+        [...followUpHits, ...chainedHits, ...hopHits].forEach((hit, rank) => {
           if (!hopDiscoveryRank.has(hit.id)) hopDiscoveryRank.set(hit.id, rank);
         });
         // Synonym-Augmented FTS5: exact lexical equivalence ("myocardial
