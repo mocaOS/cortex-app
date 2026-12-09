@@ -457,6 +457,29 @@ const PROMOTE_MIN_COOCCURRENCE = 2;
 const PROMOTE_EVIDENCE_LINKS_PER_ENTITY = 20;
 const PROMOTE_MAX_EVIDENCE_LINKS = 20_000;
 const PROMOTE_CREATED_BY = "system:auto-kg";
+const PROMOTE_CANDIDATE_OVERFETCH = 4;
+const PROMOTE_CANDIDATE_MAX = 200_000;
+
+/**
+ * Lexical quality gate for promoted Auto-KG names.
+ *
+ * Real corpora carry parser debris: PDF page furniture ("0'0.)*-'- )/ -) 2*-&")
+ * and symbol soup become high-document-frequency "entities". They are harmless
+ * in the derived PPR layer, but a visible graph must not put them on screen.
+ * Accept names that are mostly letters/digits, reject control characters,
+ * replacement glyphs and punctuation soup. Two-letter acronyms stay valid only
+ * when they contain no symbols at all.
+ */
+function isPromotableAutoName(name: string): boolean {
+  if (name.length < 2 || name.length > 80) return false;
+  if (/[\u0000-\u001f\u007f\ufffd]/u.test(name)) return false;
+  const letters = (name.match(/\p{L}/gu) ?? []).length;
+  if (letters < 2) return false;
+  const alnum = (name.match(/[\p{L}\p{N}]/gu) ?? []).length;
+  if (alnum / name.length < 0.5) return false;
+  if (letters < 3 && /[^\p{L}\p{N}\s]/u.test(name)) return false;
+  return true;
+}
 
 export interface CreateScopeInput {
   id?: string;
@@ -5992,27 +6015,30 @@ export class CortexEngine {
     const now = this.nowFn();
 
     const counts = this.writeGateway.transaction(() => {
-      const candidates = this.writeGateway.all<{
-        normalized_name: string;
-        doc_freq: number;
-        display_name: string | null;
-        is_title: number | null;
-        title_name: string | null;
-      }>(
-        `SELECT s.normalized_name AS normalized_name,
-                s.doc_freq AS doc_freq,
-                MAX(l.display_name) AS display_name,
-                MAX(l.is_title) AS is_title,
-                MAX(CASE WHEN l.is_title = 1 THEN l.display_name END) AS title_name
-         FROM auto_entity_stats s
-         JOIN auto_entity_links l
-           ON l.scope_id = s.scope_id AND l.normalized_name = s.normalized_name
-         WHERE s.scope_id = ? AND s.doc_freq > 0
-         GROUP BY s.normalized_name, s.doc_freq
-         ORDER BY s.doc_freq DESC, s.normalized_name ASC
-         LIMIT ?`,
-        [scope.id, maxEntities],
-      );
+      const candidates = this.writeGateway
+        .all<{
+          normalized_name: string;
+          doc_freq: number;
+          display_name: string | null;
+          is_title: number | null;
+          title_name: string | null;
+        }>(
+          `SELECT s.normalized_name AS normalized_name,
+                  s.doc_freq AS doc_freq,
+                  MAX(l.display_name) AS display_name,
+                  MAX(l.is_title) AS is_title,
+                  MAX(CASE WHEN l.is_title = 1 THEN l.display_name END) AS title_name
+           FROM auto_entity_stats s
+           JOIN auto_entity_links l
+             ON l.scope_id = s.scope_id AND l.normalized_name = s.normalized_name
+           WHERE s.scope_id = ? AND s.doc_freq > 0
+           GROUP BY s.normalized_name, s.doc_freq
+           ORDER BY s.doc_freq DESC, s.normalized_name ASC
+           LIMIT ?`,
+          [scope.id, Math.min(maxEntities * PROMOTE_CANDIDATE_OVERFETCH, PROMOTE_CANDIDATE_MAX)],
+        )
+        .filter((row) => isPromotableAutoName(row.normalized_name))
+        .slice(0, maxEntities);
 
       const autoEntityCount = (): number =>
         this.writeGateway.get<{ n: number }>(
@@ -6026,6 +6052,10 @@ export class CortexEngine {
         )?.n ?? 0;
 
       const entitiesBefore = autoEntityCount();
+      this.writeGateway.db.exec(
+        `CREATE TEMP TABLE IF NOT EXISTS __cortex_promote_kept (id TEXT PRIMARY KEY);
+         DELETE FROM __cortex_promote_kept;`,
+      );
       const entityIds = new Map<string, string>();
       for (const row of candidates) {
         const normalizedName = row.normalized_name;
@@ -6034,6 +6064,7 @@ export class CortexEngine {
         // is a global primary key, so the deterministic hash is scope-qualified.
         const id = `ent_auto_${sha256Hex(`${scope.id}\u0000${normalizedName}`).slice(0, 16)}`;
         entityIds.set(normalizedName, id);
+        this.writeGateway.run("INSERT OR IGNORE INTO __cortex_promote_kept (id) VALUES (?)", [id]);
         const displayName = row.title_name ?? row.display_name ?? normalizedName;
         this.writeGateway.upsertEntity({
           id,
@@ -6106,6 +6137,32 @@ export class CortexEngine {
         });
       }
       this.writeGateway.db.exec("DELETE FROM __cortex_promote_links; DELETE FROM __cortex_promote_top");
+      // Enforce the promoted head exactly: auto entities that fell outside the
+      // cap (or failed the lexical quality gate) leave the visible graph with
+      // their edges, while the derived PPR rows stay untouched.
+      this.writeGateway.run(
+        `DELETE FROM relations
+         WHERE scope_id = ? AND predicate = 'co_occurs'
+           AND (from_entity_id NOT IN (SELECT id FROM __cortex_promote_kept)
+                OR to_entity_id NOT IN (SELECT id FROM __cortex_promote_kept))`,
+        [scope.id],
+      );
+      this.writeGateway.run(
+        `DELETE FROM entity_links
+         WHERE scope_id = ? AND entity_id IN (
+           SELECT id FROM entities
+           WHERE scope_id = ? AND created_by = ?
+             AND id NOT IN (SELECT id FROM __cortex_promote_kept)
+         )`,
+        [scope.id, scope.id, PROMOTE_CREATED_BY],
+      );
+      this.writeGateway.run(
+        `DELETE FROM entities
+         WHERE scope_id = ? AND created_by = ?
+           AND id NOT IN (SELECT id FROM __cortex_promote_kept)`,
+        [scope.id, PROMOTE_CREATED_BY],
+      );
+      this.writeGateway.db.exec("DELETE FROM __cortex_promote_kept;");
 
       let evidenceLinks = 0;
       for (const row of candidates) {
@@ -6156,7 +6213,17 @@ export class CortexEngine {
         kind: string | null;
         created_at: number;
         created_by: string;
-      }>("SELECT * FROM entities WHERE scope_id = ? ORDER BY normalized_name", [scope.id])
+      }>(
+        `SELECT e.*
+         FROM entities e
+         LEFT JOIN auto_entity_stats s
+           ON s.scope_id = e.scope_id AND s.normalized_name = e.normalized_name
+         WHERE e.scope_id = ?
+         ORDER BY CASE WHEN e.created_by = 'system:auto-kg' THEN 1 ELSE 0 END ASC,
+                  COALESCE(s.doc_freq, 0) DESC,
+                  e.normalized_name ASC`,
+        [scope.id],
+      )
       .map((row) => ({
         id: row.id,
         scopeId: row.scope_id,

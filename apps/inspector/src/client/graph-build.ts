@@ -40,7 +40,7 @@ export const CLIENT_GRAPH_BUILD = `
       var entities = result.entities !== undefined ? result.entities : 0;
       var relations = result.relations !== undefined ? result.relations : 0;
       notify((entities + relations) > 0 ? 'ok' : 'info',
-        'GRAPH BUILD · +' + entities + ' ENTITIES · +' + relations + ' RELATIONS');
+        'GRAPH BUILD · ' + signedGraphCount(entities) + ' ENTITIES · ' + signedGraphCount(relations) + ' RELATIONS');
       state.graph = null;
       loadGraph();
     }).catch(function (error) {
@@ -50,6 +50,12 @@ export const CLIENT_GRAPH_BUILD = `
     }).then(function () {
       if (start) start.disabled = false;
     });
+  }
+
+  function signedGraphCount(value) {
+    var numeric = Number(value);
+    if (!isFinite(numeric)) return '0';
+    return (numeric > 0 ? '+' : '') + numeric;
   }
 
   function renderGraphBuildResult(host, data) {
@@ -67,9 +73,9 @@ export const CLIENT_GRAPH_BUILD = `
       strip.appendChild(stat);
     });
     host.appendChild(strip);
-    host.appendChild(kv([['SCOPE', scopeValue()], ['COUNTED', 'NEW ROWS THIS BUILD']]));
+    host.appendChild(kv([['SCOPE', scopeValue()], ['COUNTED', 'NET ROWS THIS BUILD']]));
     var note = el('p', 'small muted');
-    note.textContent = 'REPEAT IS SAFE — ONLY MISSING ROWS ARE INSERTED.';
+    note.textContent = 'REPEAT IS SAFE — ONLY MISSING ROWS ARE INSERTED; A SMALLER HEAD PRUNES THE REST.';
     host.appendChild(note);
     var actions = el('div', 'toolbar');
     actions.appendChild(button('Refresh graph', 'btn--small', function () { refreshIngestedGraph(); }));

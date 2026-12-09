@@ -130,6 +130,50 @@ describe("promoteAutoGraph", () => {
     }
   });
 
+  test("keeps parser debris out of the visible graph", async () => {
+    const engine = new CortexEngine();
+    const human = generateKeypair("human:wave12-quality", "human");
+    engine.registerPrincipal(human);
+    try {
+      const scope = engine.createScope({ name: "wave12-quality", kind: "private" }, human);
+      const debris = "0'0.)*-'- )/ -) 2*-&";
+      await engine.recordEvidenceBatch(
+        Array.from({ length: 5 }, (_, index) => ({
+          scopeId: scope.id,
+          content: `# ${debris}\nAurora payment service settles ledger batch ${index} in Frankfurt on PostgreSQL 17.\n${debris}`,
+          sourceClass: "test",
+          assertedBy: human.principalId,
+          cryptoShred: false,
+        })),
+        human,
+      );
+      engine.promoteAutoGraph(scope.id);
+      const names = engine.graphInspect(scope.id).entities.map((entity) => entity.normalizedName);
+      expect(names).not.toContain(debris);
+      expect(names.length).toBeGreaterThan(0);
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("a smaller head prunes stale auto entities and their relations", async () => {
+    const { engine, scopeId } = await seed();
+    try {
+      const full = engine.promoteAutoGraph(scopeId, { maxEntities: 10, maxRelations: 100 });
+      expect(full.entities).toBeGreaterThanOrEqual(3);
+      const before = engine.graphInspect(scopeId).stats;
+      expect(before.entities).toBeGreaterThanOrEqual(3);
+
+      const pruned = engine.promoteAutoGraph(scopeId, { maxEntities: 2, maxRelations: 100 });
+      expect(pruned.entities).toBeLessThanOrEqual(0);
+      const after = engine.graphInspect(scopeId).stats;
+      expect(after.entities).toBe(2);
+      expect(after.relations).toBeLessThanOrEqual(1);
+    } finally {
+      engine.close();
+    }
+  });
+
   test("promotes the same entity names independently per scope", async () => {
     const { engine, human, scopeId } = await seed();
     try {
