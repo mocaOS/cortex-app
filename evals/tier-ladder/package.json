@@ -1,0 +1,18 @@
+{
+  "name": "@mocaos/cortex-tier-ladder",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Reproducible 4-tier (A/B/C/D) Cortex v2 RAG & knowledge-graph benchmark ladder on frozen MuSiQue, 2WikiMultiHopQA, BEIR SciFact, LongMemEval and authored cross-lingual / GraphRAG governance slices.",
+  "scripts": {
+    "start": "bun run src/run.ts",
+    "mock": "bun run src/run.ts --mock --scale quick",
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@mocaos/cortex-core": "workspace:*",
+    "@mocaos/cortex-worker": "workspace:*"
+  }
+}

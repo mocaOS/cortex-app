@@ -1,0 +1,1085 @@
+{
+  "schema": "cortex-tier-ladder/1",
+  "generatedAt": "2026-01-01T00:00:00.000Z",
+  "scale": "standard",
+  "mock": false,
+  "outDir": "evals/tier-ladder/results",
+  "suites": [
+    {
+      "id": "musique_2wiki",
+      "label": "Multi-Hop KG Reasoning (MuSiQue + 2WikiMultiHopQA)",
+      "primaryMetric": "0.5 * SupportRecall@5 + 0.5 * nDCG@10",
+      "documents": 600,
+      "queries": 40,
+      "source": "cache",
+      "splitHash": "d63233a31b5fd609dd40de4c5fa34b0c0931961561fe1837fdc6e6425984c724"
+    },
+    {
+      "id": "beir_scifact",
+      "label": "Dense Scientific Retrieval (BEIR SciFact)",
+      "primaryMetric": "nDCG@10",
+      "documents": 477,
+      "queries": 60,
+      "source": "cache",
+      "splitHash": "157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c"
+    },
+    {
+      "id": "longmemeval",
+      "label": "Long-Horizon Conversational Memory (LongMemEval oracle)",
+      "primaryMetric": "nDCG@10",
+      "documents": 65,
+      "queries": 40,
+      "source": "cache",
+      "splitHash": "7017bee83799ba75b820e54da8d90c771e46efae6b8bda045140c4db12f562ed"
+    },
+    {
+      "id": "crosslingual_semantic",
+      "label": "Cross-Lingual & Conceptual Paraphrase",
+      "primaryMetric": "nDCG@10",
+      "documents": 45,
+      "queries": 30,
+      "source": "authored",
+      "splitHash": "251b7a424b57fc43e97e3708685df3576d90d39aecfbe352949a6ab13a3fa1c4"
+    },
+    {
+      "id": "graphrag_governance",
+      "label": "Global Sensemaking, Entity Graph & Governance (GraphRAG-Bench style)",
+      "primaryMetric": "mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate)",
+      "documents": 36,
+      "queries": 30,
+      "source": "authored",
+      "splitHash": "25b2e9efe95bd2a92f558229065ec2649f3fc603d0af8e481c4b2bb4ab709175"
+    }
+  ],
+  "tiers": [
+    {
+      "id": "tier-a-basic",
+      "tier": "A",
+      "label": "Basic (CPU Rerank, Zero Keys)",
+      "lights": [
+        "🟢 Rerank (CPU)",
+        "⚪ Embeddings",
+        "⚪ LLM Graph"
+      ],
+      "description": "DeterministicMultilingualEmbedder(256) + FTS5 + Auto-KG PPR + CpuCrossFeatureReranker. Zero sockets, zero keys.",
+      "mode": {
+        "embedder": "cortex-ngram-hash-v2@256",
+        "reranker": "rerank:cpu-cross-v1",
+        "ingestModel": null,
+        "decomposer": null,
+        "concurrency": 0,
+        "degraded": [],
+        "mock": false
+      },
+      "suites": [
+        {
+          "suite": "musique_2wiki",
+          "label": "Multi-Hop KG Reasoning (MuSiQue + 2WikiMultiHopQA)",
+          "primaryMetric": "0.5 * SupportRecall@5 + 0.5 * nDCG@10",
+          "score": 0.729346,
+          "queries": 40,
+          "documents": 600,
+          "metrics": {
+            "supportRecall5": 0.69375,
+            "ndcg10": 0.764943,
+            "allSupport5": 0.425
+          }
+        },
+        {
+          "suite": "beir_scifact",
+          "label": "Dense Scientific Retrieval (BEIR SciFact)",
+          "primaryMetric": "nDCG@10",
+          "score": 0.559202,
+          "queries": 60,
+          "documents": 477,
+          "metrics": {
+            "ndcg10": 0.559202,
+            "recall10": 0.728056,
+            "mrr10": 0.524722
+          }
+        },
+        {
+          "suite": "longmemeval",
+          "label": "Long-Horizon Conversational Memory (LongMemEval oracle)",
+          "primaryMetric": "nDCG@10",
+          "score": 0.420764,
+          "queries": 40,
+          "documents": 65,
+          "metrics": {
+            "sessionRecall5": 0.377083,
+            "ndcg10": 0.420764,
+            "abstentionAccuracy": 1
+          },
+          "extra": {
+            "spuriousAbstentions": 0
+          }
+        },
+        {
+          "suite": "crosslingual_semantic",
+          "label": "Cross-Lingual & Conceptual Paraphrase",
+          "primaryMetric": "nDCG@10",
+          "score": 0.389351,
+          "queries": 30,
+          "documents": 45,
+          "metrics": {
+            "ndcg10": 0.389351,
+            "recall5": 0.5,
+            "mrr10": 0.340873
+          }
+        },
+        {
+          "suite": "graphrag_governance",
+          "label": "Global Sensemaking, Entity Graph & Governance (GraphRAG-Bench style)",
+          "primaryMetric": "mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate)",
+          "score": 0.924074,
+          "queries": 30,
+          "documents": 36,
+          "metrics": {
+            "themeCoverage8": 1,
+            "aliasResolution5": 0.8,
+            "communitySummaryQuality": 0,
+            "contestedSurfaced": 0.944444,
+            "governanceGate": 0.972222
+          },
+          "extra": {
+            "forbiddenHits": 0,
+            "summaryCount": 0
+          }
+        }
+      ],
+      "suiteDetail": [
+        {
+          "suite": "musique_2wiki",
+          "documents": 600,
+          "queries": 40,
+          "source": "cache",
+          "splitHash": "d63233a31b5fd609dd40de4c5fa34b0c0931961561fe1837fdc6e6425984c724",
+          "ingestMs": 406.617,
+          "autoGraphMs": 70.725,
+          "enrichMs": 0,
+          "graph": {
+            "entities": 800,
+            "typedEntities": 0,
+            "relations": 2049,
+            "typedRelations": 0,
+            "beliefs": 0,
+            "communitySummaries": 0
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "MuSiQue-Ans: 20 frozen multi-hop questions (2–4 hop).",
+            "2WikiMultiHopQA: 20 cross-document questions.",
+            "ingest: 600 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "beir_scifact",
+          "documents": 477,
+          "queries": 60,
+          "source": "cache",
+          "splitHash": "157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c",
+          "ingestMs": 637.999,
+          "autoGraphMs": 63.348,
+          "enrichMs": 0,
+          "graph": {
+            "entities": 800,
+            "typedEntities": 0,
+            "relations": 1517,
+            "typedRelations": 0,
+            "beliefs": 0,
+            "communitySummaries": 0
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "477 abstracts (60 frozen test queries)",
+            "gold abstracts + per-query hard-BM25 negative abstracts",
+            "ingest: 477 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "longmemeval",
+          "documents": 65,
+          "queries": 40,
+          "source": "cache",
+          "splitHash": "7017bee83799ba75b820e54da8d90c771e46efae6b8bda045140c4db12f562ed",
+          "ingestMs": 828.675,
+          "autoGraphMs": 69.803,
+          "enrichMs": 0,
+          "graph": {
+            "entities": 800,
+            "typedEntities": 0,
+            "relations": 959,
+            "typedRelations": 0,
+            "beliefs": 0,
+            "communitySummaries": 0
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "40 frozen LongMemEval items over 65 dated sessions",
+            "no unanswerable items exist in the oracle slice: abstention accuracy = 1 − spurious-abstention rate",
+            "ingest: 65 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "crosslingual_semantic",
+          "documents": 45,
+          "queries": 30,
+          "source": "authored",
+          "splitHash": "251b7a424b57fc43e97e3708685df3576d90d39aecfbe352949a6ab13a3fa1c4",
+          "ingestMs": 26.215,
+          "autoGraphMs": 4.314,
+          "enrichMs": 0,
+          "graph": {
+            "entities": 49,
+            "typedEntities": 0,
+            "relations": 2,
+            "typedRelations": 0,
+            "beliefs": 0,
+            "communitySummaries": 0
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "authored bilingual slice: every topic ships an EN fact, a DE distractor fact and an English near-miss",
+            "lexical-only tiers retrieve the same-language distractor; neural embeddings + enriched aliases must reach the gold",
+            "ingest: 45 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "graphrag_governance",
+          "documents": 36,
+          "queries": 30,
+          "source": "authored",
+          "splitHash": "25b2e9efe95bd2a92f558229065ec2649f3fc603d0af8e481c4b2bb4ab709175",
+          "ingestMs": 20.057,
+          "autoGraphMs": 3.402,
+          "enrichMs": 0,
+          "graph": {
+            "entities": 39,
+            "typedEntities": 0,
+            "relations": 9,
+            "typedRelations": 0,
+            "beliefs": 0,
+            "communitySummaries": 0
+          },
+          "retractedEvidence": 1,
+          "forbiddenHits": 0,
+          "notes": [
+            "36 documents across 6 communities",
+            "d35 is retracted through forget() before the post-retraction probes run",
+            "community summary quality is 0 for tiers without LLM community summaries (A/B/C)",
+            "ingest: 36 recorded, 0 blocked, 0 duplicate"
+          ]
+        }
+      ],
+      "macroComposite": 60.45,
+      "deltaVsTierA": 0,
+      "ingestMs": 2131.155,
+      "enrichMs": 0,
+      "queryLatency": {
+        "p50Ms": 36.651,
+        "p95Ms": 199.025,
+        "count": 200
+      },
+      "graph": {
+        "entities": 2488,
+        "typedEntities": 0,
+        "relations": 4536,
+        "typedRelations": 0,
+        "beliefs": 0,
+        "communitySummaries": 0
+      },
+      "usage": {
+        "embedTexts": 0,
+        "embedCacheHits": 0,
+        "rerankCalls": 196,
+        "llmCalls": 0,
+        "llmInputTokens": 0,
+        "llmOutputTokens": 0,
+        "decomposerCalls": 0
+      },
+      "forbiddenHits": 0,
+      "documents": 1223,
+      "queries": 200
+    },
+    {
+      "id": "tier-b-improved",
+      "tier": "B",
+      "label": "Improved (+ Dedicated GPU Reranker)",
+      "lights": [
+        "🟢 Rerank (GPU)",
+        "⚪ Embeddings",
+        "⚪ LLM Graph"
+      ],
+      "description": "Identical zero-cost ingest to Tier A; rerank moves to HttpReranker (CORTEX_LLM_BASE_URL + CORTEX_RERANK_MODEL).",
+      "mode": {
+        "embedder": "cortex-ngram-hash-v2@256",
+        "reranker": "local-rerank",
+        "ingestModel": null,
+        "decomposer": null,
+        "concurrency": 0,
+        "degraded": [],
+        "mock": false
+      },
+      "suites": [
+        {
+          "suite": "musique_2wiki",
+          "label": "Multi-Hop KG Reasoning (MuSiQue + 2WikiMultiHopQA)",
+          "primaryMetric": "0.5 * SupportRecall@5 + 0.5 * nDCG@10",
+          "score": 0.76028,
+          "queries": 40,
+          "documents": 600,
+          "metrics": {
+            "supportRecall5": 0.71875,
+            "ndcg10": 0.80181,
+            "allSupport5": 0.45
+          }
+        },
+        {
+          "suite": "beir_scifact",
+          "label": "Dense Scientific Retrieval (BEIR SciFact)",
+          "primaryMetric": "nDCG@10",
+          "score": 0.578846,
+          "queries": 60,
+          "documents": 477,
+          "metrics": {
+            "ndcg10": 0.578846,
+            "recall10": 0.723056,
+            "mrr10": 0.547222
+          }
+        },
+        {
+          "suite": "longmemeval",
+          "label": "Long-Horizon Conversational Memory (LongMemEval oracle)",
+          "primaryMetric": "nDCG@10",
+          "score": 0.420764,
+          "queries": 40,
+          "documents": 65,
+          "metrics": {
+            "sessionRecall5": 0.377083,
+            "ndcg10": 0.420764,
+            "abstentionAccuracy": 1
+          },
+          "extra": {
+            "spuriousAbstentions": 0
+          }
+        },
+        {
+          "suite": "crosslingual_semantic",
+          "label": "Cross-Lingual & Conceptual Paraphrase",
+          "primaryMetric": "nDCG@10",
+          "score": 0.43744,
+          "queries": 30,
+          "documents": 45,
+          "metrics": {
+            "ndcg10": 0.43744,
+            "recall5": 0.533333,
+            "mrr10": 0.405556
+          }
+        },
+        {
+          "suite": "graphrag_governance",
+          "label": "Global Sensemaking, Entity Graph & Governance (GraphRAG-Bench style)",
+          "primaryMetric": "mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate)",
+          "score": 0.914815,
+          "queries": 30,
+          "documents": 36,
+          "metrics": {
+            "themeCoverage8": 1,
+            "aliasResolution5": 0.8,
+            "communitySummaryQuality": 0,
+            "contestedSurfaced": 0.888889,
+            "governanceGate": 0.944444
+          },
+          "extra": {
+            "forbiddenHits": 0,
+            "summaryCount": 0
+          }
+        }
+      ],
+      "suiteDetail": [
+        {
+          "suite": "musique_2wiki",
+          "documents": 600,
+          "queries": 40,
+          "source": "cache",
+          "splitHash": "d63233a31b5fd609dd40de4c5fa34b0c0931961561fe1837fdc6e6425984c724",
+          "ingestMs": 580.836,
+          "autoGraphMs": 119.014,
+          "enrichMs": 0,
+          "graph": {
+            "entities": 800,
+            "typedEntities": 0,
+            "relations": 2049,
+            "typedRelations": 0,
+            "beliefs": 0,
+            "communitySummaries": 0
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "MuSiQue-Ans: 20 frozen multi-hop questions (2–4 hop).",
+            "2WikiMultiHopQA: 20 cross-document questions.",
+            "ingest: 600 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "beir_scifact",
+          "documents": 477,
+          "queries": 60,
+          "source": "cache",
+          "splitHash": "157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c",
+          "ingestMs": 1119.219,
+          "autoGraphMs": 102.121,
+          "enrichMs": 0,
+          "graph": {
+            "entities": 800,
+            "typedEntities": 0,
+            "relations": 1517,
+            "typedRelations": 0,
+            "beliefs": 0,
+            "communitySummaries": 0
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "477 abstracts (60 frozen test queries)",
+            "gold abstracts + per-query hard-BM25 negative abstracts",
+            "ingest: 477 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "longmemeval",
+          "documents": 65,
+          "queries": 40,
+          "source": "cache",
+          "splitHash": "7017bee83799ba75b820e54da8d90c771e46efae6b8bda045140c4db12f562ed",
+          "ingestMs": 563.841,
+          "autoGraphMs": 39.682,
+          "enrichMs": 0,
+          "graph": {
+            "entities": 800,
+            "typedEntities": 0,
+            "relations": 959,
+            "typedRelations": 0,
+            "beliefs": 0,
+            "communitySummaries": 0
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "40 frozen LongMemEval items over 65 dated sessions",
+            "no unanswerable items exist in the oracle slice: abstention accuracy = 1 − spurious-abstention rate",
+            "ingest: 65 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "crosslingual_semantic",
+          "documents": 45,
+          "queries": 30,
+          "source": "authored",
+          "splitHash": "251b7a424b57fc43e97e3708685df3576d90d39aecfbe352949a6ab13a3fa1c4",
+          "ingestMs": 19.59,
+          "autoGraphMs": 5.059,
+          "enrichMs": 0,
+          "graph": {
+            "entities": 49,
+            "typedEntities": 0,
+            "relations": 2,
+            "typedRelations": 0,
+            "beliefs": 0,
+            "communitySummaries": 0
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "authored bilingual slice: every topic ships an EN fact, a DE distractor fact and an English near-miss",
+            "lexical-only tiers retrieve the same-language distractor; neural embeddings + enriched aliases must reach the gold",
+            "ingest: 45 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "graphrag_governance",
+          "documents": 36,
+          "queries": 30,
+          "source": "authored",
+          "splitHash": "25b2e9efe95bd2a92f558229065ec2649f3fc603d0af8e481c4b2bb4ab709175",
+          "ingestMs": 10.046,
+          "autoGraphMs": 1.664,
+          "enrichMs": 0,
+          "graph": {
+            "entities": 39,
+            "typedEntities": 0,
+            "relations": 9,
+            "typedRelations": 0,
+            "beliefs": 0,
+            "communitySummaries": 0
+          },
+          "retractedEvidence": 1,
+          "forbiddenHits": 0,
+          "notes": [
+            "36 documents across 6 communities",
+            "d35 is retracted through forget() before the post-retraction probes run",
+            "community summary quality is 0 for tiers without LLM community summaries (A/B/C)",
+            "ingest: 36 recorded, 0 blocked, 0 duplicate"
+          ]
+        }
+      ],
+      "macroComposite": 62.24,
+      "deltaVsTierA": 1.79,
+      "ingestMs": 2561.072,
+      "enrichMs": 0,
+      "queryLatency": {
+        "p50Ms": 729.09,
+        "p95Ms": 2081.664,
+        "count": 200
+      },
+      "graph": {
+        "entities": 2488,
+        "typedEntities": 0,
+        "relations": 4536,
+        "typedRelations": 0,
+        "beliefs": 0,
+        "communitySummaries": 0
+      },
+      "usage": {
+        "embedTexts": 0,
+        "embedCacheHits": 0,
+        "rerankCalls": 196,
+        "llmCalls": 0,
+        "llmInputTokens": 0,
+        "llmOutputTokens": 0,
+        "decomposerCalls": 0
+      },
+      "forbiddenHits": 0,
+      "documents": 1223,
+      "queries": 200
+    },
+    {
+      "id": "tier-c-embeddings",
+      "tier": "C",
+      "label": "Embeddings (+ Dense Neural Vectors + GPU Reranker)",
+      "lights": [
+        "🟢 Rerank (GPU)",
+        "🟢 Embeddings",
+        "⚪ LLM Graph"
+      ],
+      "description": "Tier B + HttpOpenAIEmbedder (CORTEX_EMBEDDING_MODEL) with a shared per-run (model, sha256(text)) vector cache.",
+      "mode": {
+        "embedder": "qwen3-vl-embedding-2b",
+        "reranker": "local-rerank",
+        "ingestModel": null,
+        "decomposer": null,
+        "concurrency": 0,
+        "degraded": [],
+        "mock": false
+      },
+      "suites": [
+        {
+          "suite": "musique_2wiki",
+          "label": "Multi-Hop KG Reasoning (MuSiQue + 2WikiMultiHopQA)",
+          "primaryMetric": "0.5 * SupportRecall@5 + 0.5 * nDCG@10",
+          "score": 0.780219,
+          "queries": 40,
+          "documents": 600,
+          "metrics": {
+            "supportRecall5": 0.75,
+            "ndcg10": 0.810438,
+            "allSupport5": 0.5
+          }
+        },
+        {
+          "suite": "beir_scifact",
+          "label": "Dense Scientific Retrieval (BEIR SciFact)",
+          "primaryMetric": "nDCG@10",
+          "score": 0.629479,
+          "queries": 60,
+          "documents": 477,
+          "metrics": {
+            "ndcg10": 0.629479,
+            "recall10": 0.739722,
+            "mrr10": 0.608333
+          }
+        },
+        {
+          "suite": "longmemeval",
+          "label": "Long-Horizon Conversational Memory (LongMemEval oracle)",
+          "primaryMetric": "nDCG@10",
+          "score": 0.551422,
+          "queries": 40,
+          "documents": 65,
+          "metrics": {
+            "sessionRecall5": 0.502083,
+            "ndcg10": 0.551422,
+            "abstentionAccuracy": 1
+          },
+          "extra": {
+            "spuriousAbstentions": 0
+          }
+        },
+        {
+          "suite": "crosslingual_semantic",
+          "label": "Cross-Lingual & Conceptual Paraphrase",
+          "primaryMetric": "nDCG@10",
+          "score": 0.864674,
+          "queries": 30,
+          "documents": 45,
+          "metrics": {
+            "ndcg10": 0.864674,
+            "recall5": 1,
+            "mrr10": 0.816667
+          }
+        },
+        {
+          "suite": "graphrag_governance",
+          "label": "Global Sensemaking, Entity Graph & Governance (GraphRAG-Bench style)",
+          "primaryMetric": "mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate)",
+          "score": 0.926389,
+          "queries": 30,
+          "documents": 36,
+          "metrics": {
+            "themeCoverage8": 1,
+            "aliasResolution5": 0.8,
+            "communitySummaryQuality": 0,
+            "contestedSurfaced": 0.958333,
+            "governanceGate": 0.979167
+          },
+          "extra": {
+            "forbiddenHits": 0,
+            "summaryCount": 0
+          }
+        }
+      ],
+      "suiteDetail": [
+        {
+          "suite": "musique_2wiki",
+          "documents": 600,
+          "queries": 40,
+          "source": "cache",
+          "splitHash": "d63233a31b5fd609dd40de4c5fa34b0c0931961561fe1837fdc6e6425984c724",
+          "ingestMs": 5254.055,
+          "autoGraphMs": 105.234,
+          "enrichMs": 0,
+          "graph": {
+            "entities": 800,
+            "typedEntities": 0,
+            "relations": 2049,
+            "typedRelations": 0,
+            "beliefs": 0,
+            "communitySummaries": 0
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "MuSiQue-Ans: 20 frozen multi-hop questions (2–4 hop).",
+            "2WikiMultiHopQA: 20 cross-document questions.",
+            "ingest: 600 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "beir_scifact",
+          "documents": 477,
+          "queries": 60,
+          "source": "cache",
+          "splitHash": "157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c",
+          "ingestMs": 11109.312,
+          "autoGraphMs": 151.99,
+          "enrichMs": 0,
+          "graph": {
+            "entities": 800,
+            "typedEntities": 0,
+            "relations": 1517,
+            "typedRelations": 0,
+            "beliefs": 0,
+            "communitySummaries": 0
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "477 abstracts (60 frozen test queries)",
+            "gold abstracts + per-query hard-BM25 negative abstracts",
+            "ingest: 477 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "longmemeval",
+          "documents": 65,
+          "queries": 40,
+          "source": "cache",
+          "splitHash": "7017bee83799ba75b820e54da8d90c771e46efae6b8bda045140c4db12f562ed",
+          "ingestMs": 13112.122,
+          "autoGraphMs": 48.83,
+          "enrichMs": 0,
+          "graph": {
+            "entities": 800,
+            "typedEntities": 0,
+            "relations": 959,
+            "typedRelations": 0,
+            "beliefs": 0,
+            "communitySummaries": 0
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "40 frozen LongMemEval items over 65 dated sessions",
+            "no unanswerable items exist in the oracle slice: abstention accuracy = 1 − spurious-abstention rate",
+            "ingest: 65 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "crosslingual_semantic",
+          "documents": 45,
+          "queries": 30,
+          "source": "authored",
+          "splitHash": "251b7a424b57fc43e97e3708685df3576d90d39aecfbe352949a6ab13a3fa1c4",
+          "ingestMs": 475.411,
+          "autoGraphMs": 3.907,
+          "enrichMs": 0,
+          "graph": {
+            "entities": 49,
+            "typedEntities": 0,
+            "relations": 2,
+            "typedRelations": 0,
+            "beliefs": 0,
+            "communitySummaries": 0
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "authored bilingual slice: every topic ships an EN fact, a DE distractor fact and an English near-miss",
+            "lexical-only tiers retrieve the same-language distractor; neural embeddings + enriched aliases must reach the gold",
+            "ingest: 45 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "graphrag_governance",
+          "documents": 36,
+          "queries": 30,
+          "source": "authored",
+          "splitHash": "25b2e9efe95bd2a92f558229065ec2649f3fc603d0af8e481c4b2bb4ab709175",
+          "ingestMs": 371.788,
+          "autoGraphMs": 3.374,
+          "enrichMs": 0,
+          "graph": {
+            "entities": 39,
+            "typedEntities": 0,
+            "relations": 9,
+            "typedRelations": 0,
+            "beliefs": 0,
+            "communitySummaries": 0
+          },
+          "retractedEvidence": 1,
+          "forbiddenHits": 0,
+          "notes": [
+            "36 documents across 6 communities",
+            "d35 is retracted through forget() before the post-retraction probes run",
+            "community summary quality is 0 for tiers without LLM community summaries (A/B/C)",
+            "ingest: 36 recorded, 0 blocked, 0 duplicate"
+          ]
+        }
+      ],
+      "macroComposite": 75.04,
+      "deltaVsTierA": 14.59,
+      "ingestMs": 30636.023,
+      "enrichMs": 0,
+      "queryLatency": {
+        "p50Ms": 677.382,
+        "p95Ms": 2141.193,
+        "count": 200
+      },
+      "graph": {
+        "entities": 2488,
+        "typedEntities": 0,
+        "relations": 4536,
+        "typedRelations": 0,
+        "beliefs": 0,
+        "communitySummaries": 0
+      },
+      "usage": {
+        "embedTexts": 1423,
+        "embedCacheHits": 0,
+        "rerankCalls": 200,
+        "llmCalls": 0,
+        "llmInputTokens": 0,
+        "llmOutputTokens": 0,
+        "decomposerCalls": 0
+      },
+      "forbiddenHits": 0,
+      "documents": 1223,
+      "queries": 200
+    },
+    {
+      "id": "tier-d-full",
+      "tier": "D",
+      "label": "Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment)",
+      "lights": [
+        "🟢 Rerank (GPU)",
+        "🟢 Embeddings",
+        "🟢 LLM Graph (32x)"
+      ],
+      "description": "Tier C + GraphEnrichmentWorker (CORTEX_INGEST_MODEL, concurrency = CORTEX_INGEST_CONCURRENCY ?? 32) + optional HttpQueryDecomposer.",
+      "mode": {
+        "embedder": "qwen3-vl-embedding-2b",
+        "reranker": "local-rerank",
+        "ingestModel": "local-agent",
+        "decomposer": "local-agent",
+        "concurrency": 32,
+        "degraded": [],
+        "mock": false
+      },
+      "suites": [
+        {
+          "suite": "musique_2wiki",
+          "label": "Multi-Hop KG Reasoning (MuSiQue + 2WikiMultiHopQA)",
+          "primaryMetric": "0.5 * SupportRecall@5 + 0.5 * nDCG@10",
+          "score": 0.816041,
+          "queries": 40,
+          "documents": 600,
+          "metrics": {
+            "supportRecall5": 0.80625,
+            "ndcg10": 0.825832,
+            "allSupport5": 0.6
+          }
+        },
+        {
+          "suite": "beir_scifact",
+          "label": "Dense Scientific Retrieval (BEIR SciFact)",
+          "primaryMetric": "nDCG@10",
+          "score": 0.670052,
+          "queries": 60,
+          "documents": 477,
+          "metrics": {
+            "ndcg10": 0.670052,
+            "recall10": 0.802222,
+            "mrr10": 0.641667
+          }
+        },
+        {
+          "suite": "longmemeval",
+          "label": "Long-Horizon Conversational Memory (LongMemEval oracle)",
+          "primaryMetric": "nDCG@10",
+          "score": 0.507079,
+          "queries": 40,
+          "documents": 65,
+          "metrics": {
+            "sessionRecall5": 0.452083,
+            "ndcg10": 0.507079,
+            "abstentionAccuracy": 1
+          },
+          "extra": {
+            "spuriousAbstentions": 0
+          }
+        },
+        {
+          "suite": "crosslingual_semantic",
+          "label": "Cross-Lingual & Conceptual Paraphrase",
+          "primaryMetric": "nDCG@10",
+          "score": 0.913686,
+          "queries": 30,
+          "documents": 45,
+          "metrics": {
+            "ndcg10": 0.913686,
+            "recall5": 1,
+            "mrr10": 0.884444
+          }
+        },
+        {
+          "suite": "graphrag_governance",
+          "label": "Global Sensemaking, Entity Graph & Governance (GraphRAG-Bench style)",
+          "primaryMetric": "mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate)",
+          "score": 0.901389,
+          "queries": 30,
+          "documents": 36,
+          "metrics": {
+            "themeCoverage8": 1,
+            "aliasResolution5": 0.85,
+            "communitySummaryQuality": 0.619278,
+            "contestedSurfaced": 0.708333,
+            "governanceGate": 0.854167
+          },
+          "extra": {
+            "forbiddenHits": 0,
+            "summaryCount": 18
+          }
+        }
+      ],
+      "suiteDetail": [
+        {
+          "suite": "musique_2wiki",
+          "documents": 600,
+          "queries": 40,
+          "source": "cache",
+          "splitHash": "d63233a31b5fd609dd40de4c5fa34b0c0931961561fe1837fdc6e6425984c724",
+          "ingestMs": 628.963,
+          "autoGraphMs": 143.906,
+          "enrichMs": 261028.43,
+          "graph": {
+            "entities": 3233,
+            "typedEntities": 2799,
+            "relations": 4304,
+            "typedRelations": 2331,
+            "beliefs": 2581,
+            "communitySummaries": 24
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "MuSiQue-Ans: 20 frozen multi-hop questions (2–4 hop).",
+            "2WikiMultiHopQA: 20 cross-document questions.",
+            "enrichment: 584/600 chunks, 2557 quote-verified beliefs, 24 community summaries",
+            "ingest: 600 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "beir_scifact",
+          "documents": 477,
+          "queries": 60,
+          "source": "cache",
+          "splitHash": "157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c",
+          "ingestMs": 361.587,
+          "autoGraphMs": 69.552,
+          "enrichMs": 328739.103,
+          "graph": {
+            "entities": 3220,
+            "typedEntities": 2644,
+            "relations": 3558,
+            "typedRelations": 2065,
+            "beliefs": 2604,
+            "communitySummaries": 24
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "477 abstracts (60 frozen test queries)",
+            "gold abstracts + per-query hard-BM25 negative abstracts",
+            "enrichment: 475/477 chunks, 2580 quote-verified beliefs, 24 community summaries",
+            "ingest: 477 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "longmemeval",
+          "documents": 65,
+          "queries": 40,
+          "source": "cache",
+          "splitHash": "7017bee83799ba75b820e54da8d90c771e46efae6b8bda045140c4db12f562ed",
+          "ingestMs": 267.76,
+          "autoGraphMs": 36.681,
+          "enrichMs": 65686.357,
+          "graph": {
+            "entities": 1341,
+            "typedEntities": 656,
+            "relations": 1237,
+            "typedRelations": 278,
+            "beliefs": 416,
+            "communitySummaries": 24
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "40 frozen LongMemEval items over 65 dated sessions",
+            "no unanswerable items exist in the oracle slice: abstention accuracy = 1 − spurious-abstention rate",
+            "enrichment: 62/65 chunks, 392 quote-verified beliefs, 24 community summaries",
+            "ingest: 65 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "crosslingual_semantic",
+          "documents": 45,
+          "queries": 30,
+          "source": "authored",
+          "splitHash": "251b7a424b57fc43e97e3708685df3576d90d39aecfbe352949a6ab13a3fa1c4",
+          "ingestMs": 31.213,
+          "autoGraphMs": 4.823,
+          "enrichMs": 15002.415,
+          "graph": {
+            "entities": 105,
+            "typedEntities": 68,
+            "relations": 33,
+            "typedRelations": 31,
+            "beliefs": 68,
+            "communitySummaries": 22
+          },
+          "retractedEvidence": 0,
+          "forbiddenHits": 0,
+          "notes": [
+            "authored bilingual slice: every topic ships an EN fact, a DE distractor fact and an English near-miss",
+            "lexical-only tiers retrieve the same-language distractor; neural embeddings + enriched aliases must reach the gold",
+            "enrichment: 43/45 chunks, 47 quote-verified beliefs, 22 community summaries",
+            "ingest: 45 recorded, 0 blocked, 0 duplicate"
+          ]
+        },
+        {
+          "suite": "graphrag_governance",
+          "documents": 36,
+          "queries": 30,
+          "source": "authored",
+          "splitHash": "25b2e9efe95bd2a92f558229065ec2649f3fc603d0af8e481c4b2bb4ab709175",
+          "ingestMs": 19.718,
+          "autoGraphMs": 3.867,
+          "enrichMs": 13773.524,
+          "graph": {
+            "entities": 79,
+            "typedEntities": 47,
+            "relations": 34,
+            "typedRelations": 27,
+            "beliefs": 75,
+            "communitySummaries": 18
+          },
+          "retractedEvidence": 1,
+          "forbiddenHits": 0,
+          "notes": [
+            "36 documents across 6 communities",
+            "d35 is retracted through forget() before the post-retraction probes run",
+            "community summary quality is 0 for tiers without LLM community summaries (A/B/C)",
+            "enrichment: 36/36 chunks, 60 quote-verified beliefs, 18 community summaries",
+            "ingest: 36 recorded, 0 blocked, 0 duplicate"
+          ]
+        }
+      ],
+      "macroComposite": 76.16,
+      "deltaVsTierA": 15.71,
+      "ingestMs": 1568.07,
+      "enrichMs": 684229.829,
+      "queryLatency": {
+        "p50Ms": 1349.816,
+        "p95Ms": 3138.835,
+        "count": 200
+      },
+      "graph": {
+        "entities": 7978,
+        "typedEntities": 6214,
+        "relations": 9166,
+        "typedRelations": 4732,
+        "beliefs": 5744,
+        "communitySummaries": 112
+      },
+      "usage": {
+        "embedTexts": 5759,
+        "embedCacheHits": 1464,
+        "rerankCalls": 200,
+        "llmCalls": 1322,
+        "llmInputTokens": 822447,
+        "llmOutputTokens": 914054,
+        "decomposerCalls": 104
+      },
+      "forbiddenHits": 0,
+      "documents": 1223,
+      "queries": 200
+    }
+  ],
+  "cache": {
+    "vectors": 7164,
+    "embedTexts": 7182,
+    "embedCacheHits": 1464
+  },
+  "mockStats": null,
+  "notes": [
+    "Metrics are judge-free retrieval metrics: nDCG@10/5, Recall@k, MRR@10, All-Support@k, theme coverage, alias resolution and a governance gate.",
+    "Tier A/B/C community-summary quality is 0 because those tiers run no LLM enrichment; it is measured, not assumed.",
+    "Composite = 100 × mean(per-suite primary score); delta is percentage points versus Tier A.",
+    "Only model names are recorded — never a URL, host, IP or API key."
+  ]
+}
