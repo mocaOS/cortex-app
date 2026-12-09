@@ -1,393 +1,294 @@
-/** Client runtime, part 2: graph loading, force layout, canvas rendering. */
+/**
+ * Client runtime, part 2: lazy core / neighborhood graph explorer.
+ *
+ * The Graph view never downloads the whole scope. It starts from the fast
+ * `/v1/graph/core` projection (highest-degree connected entities *with the real
+ * weighted edges between them*), searches entities through `/v1/graph/entity`,
+ * expands one hop at a time through `/v1/graph/neighborhood`, and re-promotes
+ * the scope through `/v1/graph/build`. Rendering is a calm monochrome canvas
+ * with one orange accent; every DOM value goes through `textContent` — never
+ * an HTML-string assignment.
+ */
 
 export const CLIENT_GRAPH = `
-  function buildGraph(graphResult, recallResult, whyNodes) {
-    var nodes = [];
-    var links = [];
-    var byId = {};
-    quotes = {};
+  var GRAPH_BG = '#0c0c0d';
+  var GRAPH_EDGE = 'rgba(161, 161, 170, 0.22)';
+  var GRAPH_EDGE_ACTIVE = 'rgba(249, 115, 22, 0.85)';
+  var GRAPH_NODE_FILL = '#27272a';
+  var GRAPH_NODE_STROKE = '#52525b';
+  var GRAPH_NEIGHBOR_FILL = '#3f3f46';
+  var GRAPH_NEIGHBOR_STROKE = '#a1a1aa';
+  var GRAPH_ACTIVE_FILL = '#f97316';
+  var GRAPH_ACTIVE_STROKE = '#fdba74';
+  var GRAPH_LABEL = '#a1a1aa';
+  var GRAPH_LABEL_ACTIVE = '#fdba74';
+  var GRAPH_HUB_LIMIT = 15;
+  var GRAPH_MAX_NEIGHBOR_ROWS = 12;
+  var GRAPH_MAX_DOC_CARDS = 6;
+  var GRAPH_LABEL_FONT = '600 11px Inter, system-ui, -apple-system, sans-serif';
+  var GRAPH_CANVAS_FONT = '500 13px Inter, system-ui, -apple-system, sans-serif';
+  var GRAPH_EMPTY_TEXT = 'No connected entities yet — upload documents in Documents, or uncheck Connected only.';
 
-    function addNode(spec) {
-      if (!spec || !spec.id) return null;
-      if (byId[spec.id]) {
-        var existing = byId[spec.id];
-        if (spec.standing && !existing.standing) existing.standing = spec.standing;
-        if (spec.content && !existing.content) existing.content = spec.content;
-        if (spec.data && existing.data && Object.keys(existing.data).length === 0) existing.data = spec.data;
-        return existing;
-      }
-      var node = {
-        id: String(spec.id),
-        type: spec.type || 'belief',
-        label: spec.label || shortId(spec.id),
-        standing: spec.standing || null,
-        content: spec.content || '',
-        data: spec.data || {},
-        x: 0, y: 0, vx: 0, vy: 0, seeded: false, fixed: false, degree: 0
-      };
-      byId[node.id] = node;
-      nodes.push(node);
-      return node;
-    }
+  var graphCamera = { scale: 1, x: 0, y: 0 };
+  var graphPointer = { mode: null, node: null, x: 0, y: 0, moved: false };
+  var graphRaf = 0;
+  var graphLayoutFrames = 0;
+  var graphHoverId = null;
+  var graphFocusId = null;
+  var graphSearchTimer = 0;
+  var graphSearchSeq = 0;
+  var graphLoadSeq = 0;
+  var graphSearchMatches = [];
+  var graphDocCache = {};
+  var graphDocPending = {};
+  var graphNeighborBusy = {};
+  var graphTopHubs = {};
+  var graphControlsBound = false;
 
-    function addLink(sourceId, targetId, kind) {
-      var source = byId[sourceId];
-      var target = byId[targetId];
-      if (!source || !target || source === target) return;
-      for (var i = 0; i < links.length; i += 1) {
-        var current = links[i];
-        if ((current.source === source && current.target === target) || (current.source === target && current.target === source)) return;
-      }
-      links.push({ source: source, target: target, kind: kind || 'citation' });
-      source.degree += 1;
-      target.degree += 1;
-    }
-
-    var items = (recallResult && recallResult.items) || [];
-    items.forEach(function (item) {
-      if (!item || !item.id) return;
-      if (item.type === 'evidence') {
-        addNode({ id: item.id, type: 'evidence', label: shortId(item.id), content: item.content, data: item });
-        if (item.content) quotes[item.id] = item.content;
-      } else {
-        addNode({ id: item.id, type: 'belief', label: item.claimKey || shortId(item.id), standing: item.standing, content: item.content, data: item });
-      }
-    });
-
-    items.forEach(function (item) {
-      if (!item || item.type !== 'belief') return;
-      (item.citations || []).forEach(function (citation) {
-        if (!citation || !citation.evidenceId) return;
-        if (citation.quote) quotes[citation.evidenceId] = citation.quote;
-        addNode({
-          id: citation.evidenceId,
-          type: 'evidence',
-          label: shortId(citation.evidenceId),
-          content: citation.quote || '',
-          data: { id: citation.evidenceId, content: citation.quote || '', contentHash: citation.contentHash, sourceUri: citation.sourceUri }
-        });
-        addLink(item.id, citation.evidenceId, 'citation');
-      });
-      (item.derivedFrom || []).forEach(function (parentId) {
-        addNode({ id: parentId, type: 'belief', label: shortId(parentId) });
-        addLink(item.id, parentId, 'derivation');
-      });
-    });
-
-    var contested = (graphResult && graphResult.contested) || [];
-    contested.forEach(function (belief) {
-      if (!belief || !belief.id) return;
-      addNode({ id: belief.id, type: 'belief', label: belief.claimKey || shortId(belief.id), standing: belief.standing, content: belief.content, data: belief });
-    });
-
-    var entities = (graphResult && graphResult.entities) || [];
-    entities.slice(0, 160).forEach(function (entity) {
-      if (!entity || !entity.id) return;
-      addNode({ id: entity.id, type: 'entity', label: entity.name, data: entity });
-    });
-
-    (whyNodes || []).forEach(function (why) {
-      if (!why || !why.beliefId) return;
-      addNode({
-        id: why.beliefId,
-        type: 'belief',
-        label: why.claimKey || shortId(why.beliefId),
-        standing: why.standing,
-        content: why.content
-      });
-      (why.derivedFrom || []).forEach(function (edge) {
-        if (!edge || !edge.parentId) return;
-        if (edge.parentType === 'evidence') {
-          var evidenceData = edge.evidence || {};
-          addNode({ id: edge.parentId, type: 'evidence', label: shortId(edge.parentId), content: quotes[edge.parentId] || '', data: { id: edge.parentId, contentHash: evidenceData.contentHash, sourceUri: evidenceData.sourceUri, status: evidenceData.status } });
-          addLink(why.beliefId, edge.parentId, 'citation');
-        } else {
-          addNode({
-            id: edge.parentId,
-            type: 'belief',
-            label: (edge.node && edge.node.claimKey) || shortId(edge.parentId),
-            standing: edge.node && edge.node.standing,
-            content: edge.node && edge.node.content
-          });
-          addLink(why.beliefId, edge.parentId, 'derivation');
-        }
-      });
-    });
-
-    nodes.forEach(function (node) {
-      if (node.type !== 'belief' || !node.content) return;
-      var haystack = node.content.toLowerCase();
-      entities.forEach(function (entity) {
-        if (!entity || !entity.name || entity.name.length < 3) return;
-        if (haystack.indexOf(entity.name.toLowerCase()) === -1) return;
-        if (byId[entity.id]) addLink(node.id, entity.id, 'entity');
-      });
-    });
-
-    return { nodes: nodes, links: links, stats: (graphResult && graphResult.stats) || null };
+  function graphNum(value, fallback) {
+    var numeric = Number(value);
+    return isFinite(numeric) ? numeric : fallback;
   }
 
-  var CLUSTER_COLORS = ['#38bdf8', '#f97316', '#a78bfa', '#22c55e', '#fbbf24', '#f472b6', '#2dd4bf', '#facc15', '#818cf8', '#fb7185'];
-
-  function clusterColor(index) {
-    return CLUSTER_COLORS[index % CLUSTER_COLORS.length];
+  function graphLog2(value) {
+    return Math.log(value > 0 ? value : 1) / Math.LN2;
   }
 
-  function communityLabel(value) {
-    if (typeof value === 'string') return value;
-    if (typeof value === 'number') return String(value);
+  function graphCountLabel(value) {
+    var numeric = Math.round(graphNum(value, 0));
+    var negative = numeric < 0;
+    var text = String(Math.abs(numeric));
+    var out = '';
+    var seen = 0;
+    for (var i = text.length - 1; i >= 0; i -= 1) {
+      out = text.charAt(i) + out;
+      seen += 1;
+      if (seen % 3 === 0 && i > 0) out = ',' + out;
+    }
+    return (negative ? '-' : '') + out;
+  }
+
+  function graphErrorMessage(error) {
+    return error && error.message ? String(error.message) : 'daemon did not answer';
+  }
+
+  function graphLimitValue() {
+    var select = $('graph-limit');
+    var raw = select ? graphNum(select.value, 100) : 100;
+    raw = Math.floor(raw);
+    if (raw < 1) return 100;
+    if (raw > 500) return 500;
+    return raw;
+  }
+
+  function graphConnectedOnlyValue() {
+    var box = $('graph-connected-only');
+    return box ? Boolean(box.checked) : true;
+  }
+
+  function graphWeight(value) {
+    return Math.max(0, graphNum(value, 1));
+  }
+
+  function graphNodeRadius(node) {
+    var degree = Math.max(0, graphNum(node && node.degree, 0));
+    return Math.min(15, Math.max(5, 5 + graphLog2(degree + 2) * 1.9));
+  }
+
+  function graphEdgeWidth(weight) {
+    return Math.min(3, 0.8 + graphLog2(graphWeight(weight) + 1) * 0.5);
+  }
+
+  function graphCanvasSize() {
+    var canvas = $('graph-canvas');
+    var width = canvas && canvas.clientWidth ? canvas.clientWidth : 800;
+    var height = canvas && canvas.clientHeight ? canvas.clientHeight : 560;
+    return { width: width, height: height };
+  }
+
+  // ---- view model -------------------------------------------------------
+
+  function graphNewGraph(stats) {
+    return {
+      nodes: [],
+      links: [],
+      nodeById: {},
+      edgeKeys: {},
+      stats: stats || {},
+      expanded: {},
+      connectedOnly: true,
+      limit: 0
+    };
+  }
+
+  function graphAddNode(graph, spec) {
+    if (!graph || !spec) return null;
+    var id = spec.id !== undefined && spec.id !== null ? String(spec.id) : '';
+    if (!id) return null;
+    var existing = graph.nodeById[id];
+    var degree = Math.max(0, graphNum(spec.degree, 0));
+    var docFreq = Math.max(0, graphNum(spec.docFreq !== undefined ? spec.docFreq : spec.doc_freq, 0));
+    if (existing) {
+      if (degree > existing.degree) existing.degree = degree;
+      if (docFreq > existing.docFreq) existing.docFreq = docFreq;
+      if (spec.name && spec.name !== shortId(id)) existing.name = String(spec.name);
+      if (spec.kind) existing.kind = String(spec.kind);
+      return existing;
+    }
+    var node = {
+      id: id,
+      name: String(spec.name || spec.label || shortId(id)),
+      kind: spec.kind ? String(spec.kind) : 'entity',
+      degree: degree,
+      docFreq: docFreq,
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      seeded: false,
+      fixed: false
+    };
+    graph.nodeById[id] = node;
+    graph.nodes.push(node);
+    return node;
+  }
+
+  function graphEndpointId(value) {
     if (value && typeof value === 'object') {
-      var keys = ['label', 'name', 'title', 'id'];
-      for (var i = 0; i < keys.length; i += 1) {
-        var candidate = value[keys[i]];
-        if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
-        if (typeof candidate === 'number') return String(candidate);
-      }
+      return value.id !== undefined && value.id !== null ? value.id : '';
     }
-    return '';
+    return value;
   }
 
-  function communityMembers(entry) {
+  function graphAddEdge(graph, spec) {
+    if (!graph || !spec) return false;
+    var sourceId = String(graphEndpointId(spec.source !== undefined ? spec.source : (spec.fromEntityId !== undefined ? spec.fromEntityId : spec.from)));
+    var targetId = String(graphEndpointId(spec.target !== undefined ? spec.target : (spec.toEntityId !== undefined ? spec.toEntityId : spec.to)));
+    if (!sourceId || !targetId || sourceId === 'undefined' || targetId === 'undefined') return false;
+    if (sourceId === targetId) return false;
+    var source = graph.nodeById[sourceId];
+    var target = graph.nodeById[targetId];
+    if (!source || !target) return false;
+    var predicate = spec.predicate ? String(spec.predicate) : 'relation';
+    var edgeId = spec.id ? String(spec.id) : '';
+    var pairKey = sourceId < targetId
+      ? sourceId + '|' + targetId + '|' + predicate
+      : targetId + '|' + sourceId + '|' + predicate;
+    if (edgeId && graph.edgeKeys['id:' + edgeId]) return false;
+    if (graph.edgeKeys['pair:' + pairKey]) return false;
+    graph.edgeKeys['pair:' + pairKey] = true;
+    if (edgeId) graph.edgeKeys['id:' + edgeId] = true;
+    graph.links.push({
+      id: edgeId,
+      source: source,
+      target: target,
+      predicate: predicate,
+      weight: graphWeight(spec.weight)
+    });
+    return true;
+  }
+
+  function graphNeighbors(graph, node) {
     var out = [];
-    var buckets = ['members', 'nodeIds', 'nodes', 'entities'];
-    for (var b = 0; b < buckets.length; b += 1) {
-      var bucket = entry[buckets[b]];
-      if (!Array.isArray(bucket)) continue;
-      for (var i = 0; i < bucket.length; i += 1) {
-        var member = bucket[i];
-        var id = typeof member === 'string' ? member : (member && typeof member === 'object' && typeof member.id === 'string' ? member.id : '');
-        if (id && out.indexOf(id) === -1) out.push(id);
-      }
-    }
+    if (!graph || !node) return out;
+    var seen = {};
+    graph.links.forEach(function (link) {
+      var other = null;
+      if (link.source.id === node.id) other = link.target;
+      else if (link.target.id === node.id) other = link.source;
+      if (!other || seen[other.id]) return;
+      seen[other.id] = true;
+      out.push({ node: other, weight: link.weight, predicate: link.predicate });
+    });
+    out.sort(function (a, b) {
+      return (b.weight - a.weight) ||
+        (b.node.degree - a.node.degree) ||
+        String(a.node.name).localeCompare(String(b.node.name));
+    });
     return out;
   }
 
-  function computeClusters(nodes, links, communities) {
-    var known = {};
-    var parent = {};
-    var byNode = {};
-    var labels = {};
-    var i;
+  function graphNeighborIdSet(graph, node) {
+    var ids = {};
+    if (!graph || !node) return ids;
+    graph.links.forEach(function (link) {
+      if (link.source.id === node.id) ids[link.target.id] = true;
+      else if (link.target.id === node.id) ids[link.source.id] = true;
+    });
+    return ids;
+  }
 
-    function find(id) {
-      var root = id;
-      while (parent[root] !== undefined && parent[root] !== root) root = parent[root];
-      while (id !== root) {
-        var next = parent[id];
-        parent[id] = root;
-        id = next;
-      }
-      return root;
+  function graphUpdateHubs(graph) {
+    graphTopHubs = {};
+    if (!graph) return;
+    var sorted = graph.nodes.slice().sort(function (a, b) {
+      return (b.degree - a.degree) ||
+        (b.docFreq - a.docFreq) ||
+        String(a.id).localeCompare(String(b.id));
+    }).slice(0, GRAPH_HUB_LIMIT);
+    sorted.forEach(function (node) { graphTopHubs[node.id] = true; });
+  }
+
+  function graphFromCore(data) {
+    var graph = graphNewGraph(data && data.stats);
+    ((data && data.nodes) || []).forEach(function (node) { graphAddNode(graph, node); });
+    ((data && data.edges) || []).forEach(function (edge) { graphAddEdge(graph, edge); });
+    if (data) {
+      graph.connectedOnly = data.connectedOnly !== undefined ? Boolean(data.connectedOnly) : true;
+      graph.limit = graphNum(data.limit, 0);
     }
-
-    function union(a, b) {
-      var ra = find(a);
-      var rb = find(b);
-      if (ra !== rb) parent[rb] = ra;
-    }
-
-    nodes.forEach(function (node) {
-      known[node.id] = true;
-      parent[node.id] = node.id;
-    });
-
-    if (Array.isArray(communities)) {
-      communities.forEach(function (entry, index) {
-        if (typeof entry === 'string') {
-          if (nodes[index]) { byNode[nodes[index].id] = entry; labels[entry] = entry; }
-          return;
-        }
-        if (!entry || typeof entry !== 'object') return;
-        var clusterId = communityLabel(entry.id) || ('community-' + (index + 1));
-        var label = communityLabel(entry.label) || communityLabel(entry.name);
-        communityMembers(entry).forEach(function (nodeId) {
-          if (!known[nodeId]) return;
-          byNode[nodeId] = clusterId;
-          if (label) labels[clusterId] = label;
-        });
-      });
-    } else if (communities && typeof communities === 'object') {
-      Object.keys(communities).forEach(function (nodeId) {
-        var resolved = communityLabel(communities[nodeId]);
-        if (known[nodeId] && resolved) { byNode[nodeId] = resolved; labels[resolved] = resolved; }
-      });
-    }
-
-    var useCommunities = Object.keys(byNode).length > 0;
-    (links || []).forEach(function (link) {
-      var source = link.source && typeof link.source === 'object' ? link.source.id : link.source;
-      var target = link.target && typeof link.target === 'object' ? link.target.id : link.target;
-      if (!known[source] || !known[target]) return;
-      if (useCommunities && (byNode[source] || byNode[target])) return;
-      union(source, target);
-    });
-
-    var groups = {};
-    nodes.forEach(function (node) {
-      var assigned = byNode[node.id];
-      var key = assigned ? 'community:' + assigned : 'component:' + find(node.id);
-      if (!groups[key]) groups[key] = { label: assigned ? (labels[assigned] || ('Community ' + assigned)) : '', nodeIds: [] };
-      groups[key].nodeIds.push(node.id);
-    });
-
-    var byId = {};
-    nodes.forEach(function (node) { byId[node.id] = node; });
-
-    var clusters = Object.keys(groups).map(function (key) {
-      var group = groups[key];
-      var typeCounts = {};
-      group.nodeIds.forEach(function (nodeId) {
-        var type = String((byId[nodeId] && byId[nodeId].type) || 'belief').toLowerCase();
-        typeCounts[type] = (typeCounts[type] || 0) + 1;
-      });
-      var dominantType = 'belief';
-      var best = -1;
-      Object.keys(typeCounts).forEach(function (type) {
-        if (typeCounts[type] > best) { dominantType = type; best = typeCounts[type]; }
-      });
-      return { id: 0, label: group.label, nodeIds: group.nodeIds, size: group.nodeIds.length, dominantType: dominantType, typeCounts: typeCounts };
-    });
-
-    clusters.sort(function (a, b) { return b.size - a.size || String(a.nodeIds[0]).localeCompare(String(b.nodeIds[0])); });
-    return clusters.map(function (cluster, index) {
-      cluster.id = index + 1;
-      cluster.label = cluster.label || ('Cluster ' + (index + 1));
-      return cluster;
-    });
+    return graph;
   }
 
-  function clusterBounds(cluster) {
-    if (!state.graph || !cluster) return null;
-    var parts = cluster.nodeIds
-      .map(function (id) { return state.graph.nodes.filter(function (node) { return node.id === id; })[0]; })
-      .filter(Boolean);
-    if (!parts.length) return null;
-    var minX = Infinity; var minY = Infinity; var maxX = -Infinity; var maxY = -Infinity;
-    parts.forEach(function (node) {
-      minX = Math.min(minX, node.x); minY = Math.min(minY, node.y);
-      maxX = Math.max(maxX, node.x); maxY = Math.max(maxY, node.y);
+  // ---- deterministic layout ---------------------------------------------
+
+  function graphSeedLayout(graph) {
+    if (!graph) return;
+    var size = graphCanvasSize();
+    var ordered = graph.nodes.slice().sort(function (a, b) {
+      return (b.degree - a.degree) || String(a.id).localeCompare(String(b.id));
     });
-    return { minX: minX, minY: minY, maxX: maxX, maxY: maxY, cx: (minX + maxX) / 2, cy: (minY + maxY) / 2 };
-  }
-
-  function fitCluster(cluster) {
-    var bounds = clusterBounds(cluster);
-    var canvas = $('graph-canvas');
-    if (!bounds || !canvas) return;
-    var width = canvas.clientWidth || 800;
-    var height = canvas.clientHeight || 560;
-    var spanX = Math.max(140, bounds.maxX - bounds.minX + 160);
-    var spanY = Math.max(140, bounds.maxY - bounds.minY + 160);
-    var scale = Math.min(2.2, Math.min(width / spanX, height / spanY));
-    graphView.scale = Math.max(0.35, scale);
-    graphView.x = width / 2 - bounds.cx * graphView.scale;
-    graphView.y = height / 2 - bounds.cy * graphView.scale;
-    drawGraph();
-  }
-
-  function renderClusterSummary() {
-    var panelNode = $('cluster-panel');
-    var host = $('cluster-summary');
-    var modeBadge = $('cluster-mode-badge');
-    if (!panelNode || !host) return;
-    panelNode.hidden = !state.clusterMode;
-    if (!state.clusterMode) return;
-    clear(host);
-    var clusters = (state.graph && state.graph.clusters) || [];
-    if (modeBadge) modeBadge.textContent = (state.graph && state.graph.communitySource) || 'LOCAL COMPONENTS';
-    if (!clusters.length) {
-      host.appendChild(el('div', 'empty', 'NO CLUSTERS IN THE DISPLAYED GRAPH'));
-      return;
-    }
-    clusters.forEach(function (cluster, index) {
-      var row = el('div', 'cluster-row');
-      var swatch = el('span', 'cluster-swatch');
-      swatch.style.background = clusterColor(index);
-      row.appendChild(swatch);
-      var body = el('div', 'cluster-row__body');
-      var title = el('div', 'cluster-row__title', 'C' + cluster.id + ' · ' + String(cluster.label).slice(0, 34));
-      body.appendChild(title);
-      var types = Object.keys(cluster.typeCounts || {}).map(function (type) { return type + ' ' + cluster.typeCounts[type]; }).join(' · ');
-      body.appendChild(el('div', 'cluster-row__meta', cluster.size + ' nodes · ' + (types || cluster.dominantType)));
-      row.appendChild(body);
-      row.appendChild(button('FIT', 'btn--small', function () { fitCluster(cluster); }));
-      host.appendChild(row);
-    });
-  }
-
-  function renderGraphStats(graphResult, recallResult) {
-    var host = $('graph-stats');
-    if (!host) return;
-    clear(host);
-    var stats = (graphResult && graphResult.stats) || {};
-    var items = (recallResult && recallResult.items) || [];
-    var rows = [
-      ['DOCUMENTS', stats.documents !== undefined ? stats.documents : '—'],
-      ['EVIDENCE', stats.evidence !== undefined ? stats.evidence : items.filter(function (i) { return i.type === 'evidence'; }).length],
-      ['BELIEFS', stats.beliefs !== undefined ? stats.beliefs : '—'],
-      ['ENTITIES', stats.entities !== undefined ? stats.entities : '—'],
-      ['RELATIONS', stats.relations !== undefined ? stats.relations : '—'],
-      ['AUTO ENTITIES', stats.autoEntities !== undefined ? stats.autoEntities : '—'],
-      ['AUTO LINKS', stats.autoEntityLinks !== undefined ? stats.autoEntityLinks : '—'],
-      ['COMMUNITIES', stats.communities !== undefined ? stats.communities : '—'],
-      ['DERIVATIONS', stats.derivations !== undefined ? stats.derivations : '—'],
-      ['TOMBSTONES', stats.tombstones !== undefined ? stats.tombstones : '—']
-    ];
-    rows.forEach(function (row) {
-      var stat = el('div', 'stat');
-      stat.appendChild(el('div', 'stat__label', row[0]));
-      stat.appendChild(el('div', 'stat__value', row[1]));
-      host.appendChild(stat);
-    });
-  }
-
-  function seedPositions(nodes) {
-    var canvas = $('graph-canvas');
-    var width = (canvas && canvas.clientWidth) || 800;
-    var height = (canvas && canvas.clientHeight) || 560;
-    nodes.forEach(function (node, index) {
+    var count = Math.max(1, ordered.length);
+    ordered.forEach(function (node, index) {
       if (node.seeded) return;
-      var angle = (index / Math.max(1, nodes.length)) * Math.PI * 2;
-      var radius = Math.min(width, height) * (0.16 + 0.26 * ((index * 37 % 100) / 100));
-      node.x = width / 2 + Math.cos(angle) * radius;
-      node.y = height / 2 + Math.sin(angle) * radius;
+      var angle = index * 2.399963229728653;
+      var radius = Math.min(size.width, size.height) * (0.06 + 0.4 * Math.sqrt((index + 1) / count));
+      node.x = size.width / 2 + Math.cos(angle) * radius;
+      node.y = size.height / 2 + Math.sin(angle) * radius;
+      node.vx = 0;
+      node.vy = 0;
       node.seeded = true;
     });
   }
 
-  function resizeCanvas() {
-    var canvas = $('graph-canvas');
-    if (!canvas || !canvas.parentElement) return;
-    var rect = canvas.parentElement.getBoundingClientRect();
-    var dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.max(320, Math.floor(rect.width * dpr));
-    canvas.height = Math.max(320, Math.floor(rect.height * dpr));
-    canvas.style.width = rect.width + 'px';
-    canvas.style.height = rect.height + 'px';
-    if (state.graph) drawGraph();
+  function graphPositionFresh(center, fresh) {
+    if (!fresh || !fresh.length) return;
+    var size = graphCanvasSize();
+    var cx = center && center.seeded ? center.x : size.width / 2;
+    var cy = center && center.seeded ? center.y : size.height / 2;
+    fresh.forEach(function (node, index) {
+      if (node.seeded) return;
+      var angle = index * 2.399963229728653;
+      var radius = 70 + 26 * (index % 4);
+      node.x = cx + Math.cos(angle) * radius;
+      node.y = cy + Math.sin(angle) * radius;
+      node.vx = 0;
+      node.vy = 0;
+      node.seeded = true;
+    });
   }
 
-  function startLoop() {
-    if (raf) window.cancelAnimationFrame(raf);
-    raf = window.requestAnimationFrame(frame);
-  }
-
-  function frame() {
-    raf = 0;
-    if (state.view !== 'graph' || !state.graph) return;
-    stepSimulation();
-    drawGraph();
-    raf = window.requestAnimationFrame(frame);
-  }
-
-  function stepSimulation() {
+  function graphStepSimulation() {
     var graph = state.graph;
     if (!graph) return;
     var nodes = graph.nodes;
     var links = graph.links;
-    var canvas = $('graph-canvas');
-    var width = (canvas && canvas.clientWidth) || 800;
-    var height = (canvas && canvas.clientHeight) || 560;
+    if (!nodes.length) return;
+    var size = graphCanvasSize();
+    var width = size.width;
+    var height = size.height;
+    var area = Math.max(1, width * height);
+    var k = Math.sqrt(area / Math.max(1, nodes.length)) * 0.55;
     var i;
     var j;
 
@@ -400,12 +301,13 @@ export const CLIENT_GRAPH = `
         var dy = b.y - a.y;
         var dist2 = dx * dx + dy * dy;
         if (dist2 < 1) dist2 = 1;
-        if (dist2 > 360000) continue;
-        var force = 900 / dist2;
-        var d = Math.sqrt(dist2);
-        var fx = (dx / d) * force;
-        var fy = (dy / d) * force;
-        a.vx -= fx; a.vy -= fy;
+        if (dist2 > 640000) continue;
+        var dist = Math.sqrt(dist2);
+        var force = ((k * k) / dist) * 0.12;
+        var fx = (dx / dist) * force;
+        var fy = (dy / dist) * force;
+        a.vx -= fx;
+        a.vy -= fy;
         if (!b.fixed) { b.vx += fx; b.vy += fy; }
       }
     }
@@ -416,10 +318,10 @@ export const CLIENT_GRAPH = `
       var target = link.target;
       var lx = target.x - source.x;
       var ly = target.y - source.y;
-      var length = Math.sqrt(lx * lx + ly * ly) || 1;
-      var desired = link.kind === 'entity' ? 70 : 96;
-      var strength = link.kind === 'derivation' ? 0.012 : 0.008;
-      var pull = (length - desired) * strength;
+      var length = Math.sqrt(lx * lx + ly * ly);
+      if (length < 1) length = 1;
+      var ideal = 84 + 30 / (1 + link.weight);
+      var pull = (length - ideal) * 0.012 * Math.min(3, 0.6 + link.weight * 0.2);
       var px = (lx / length) * pull;
       var py = (ly / length) * pull;
       if (!source.fixed) { source.vx += px; source.vy += py; }
@@ -429,377 +331,848 @@ export const CLIENT_GRAPH = `
     for (i = 0; i < nodes.length; i += 1) {
       var node = nodes[i];
       if (node.fixed) continue;
-      node.vx += (width / 2 - node.x) * 0.0008;
-      node.vy += (height / 2 - node.y) * 0.0008;
-      node.vx *= 0.86;
-      node.vy *= 0.86;
+      var hub = Math.min(1, node.degree / 24);
+      node.vx += (width / 2 - node.x) * (0.0012 + 0.0035 * hub);
+      node.vy += (height / 2 - node.y) * (0.0012 + 0.0035 * hub);
+      node.vx *= 0.84;
+      node.vy *= 0.84;
       var speed = Math.sqrt(node.vx * node.vx + node.vy * node.vy);
-      if (speed > 6) { node.vx = (node.vx / speed) * 6; node.vy = (node.vy / speed) * 6; }
+      if (speed > 5) {
+        node.vx = (node.vx / speed) * 5;
+        node.vy = (node.vy / speed) * 5;
+      }
       node.x += node.vx;
       node.y += node.vy;
-      node.x = Math.max(16, Math.min(width - 16, node.x));
-      node.y = Math.max(16, Math.min(height - 16, node.y));
     }
   }
 
-  function beliefColor(standing) {
-    switch (String(standing || '').toLowerCase()) {
-      case 'accepted': return '#22c55e';
-      case 'corroborated': return '#38bdf8';
-      case 'proposed': return '#fbbf24';
-      case 'contested': return '#f97316';
-      case 'superseded': return '#525252';
-      case 'retracted': return '#ef4444';
-      default: return '#a1a1aa';
+  function graphStartLoop(frames) {
+    if (frames && frames > graphLayoutFrames) graphLayoutFrames = frames;
+    if (graphRaf) return;
+    graphRaf = window.requestAnimationFrame(graphFrame);
+  }
+
+  function graphFrame() {
+    graphRaf = 0;
+    if (state.view !== 'graph') { graphLayoutFrames = 0; return; }
+    if (graphLayoutFrames > 0) {
+      graphStepSimulation();
+      graphLayoutFrames -= 1;
+    }
+    graphDraw();
+    if (graphLayoutFrames > 0) graphRaf = window.requestAnimationFrame(graphFrame);
+  }
+
+  // Kept for the tab router: redraw instead of restarting physics.
+  function startLoop() {
+    graphStartLoop(0);
+  }
+
+  // Kept for legacy bootstrap code; the cluster panel is gone in this view.
+  function renderClusterSummary() {
+    var panelNode = $('cluster-panel');
+    if (panelNode) panelNode.hidden = true;
+  }
+
+  // ---- canvas rendering --------------------------------------------------
+
+  function graphDrawEdge(ctx, link, active) {
+    var scale = Math.max(0.5, graphCamera.scale);
+    var width = graphEdgeWidth(link.weight);
+    if (active) width = Math.min(3, Math.max(1.8, width));
+    ctx.beginPath();
+    ctx.strokeStyle = active ? GRAPH_EDGE_ACTIVE : GRAPH_EDGE;
+    ctx.lineWidth = width / scale;
+    ctx.moveTo(link.source.x, link.source.y);
+    ctx.lineTo(link.target.x, link.target.y);
+    ctx.stroke();
+  }
+
+  function graphDrawNode(ctx, node, fill, stroke, active) {
+    var scale = Math.max(0.5, graphCamera.scale);
+    var radius = graphNodeRadius(node);
+    ctx.beginPath();
+    ctx.arc(node.x, node.y, radius, 0, Math.PI * 2);
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.lineWidth = (active ? 2 : 1.4) / scale;
+    ctx.strokeStyle = stroke;
+    ctx.stroke();
+    if (active) {
+      ctx.beginPath();
+      ctx.arc(node.x, node.y, radius + 5 / scale, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(253, 186, 116, 0.5)';
+      ctx.lineWidth = 1.5 / scale;
+      ctx.stroke();
     }
   }
 
-  function edgeColor(kind) {
-    if (kind === 'derivation') return 'rgba(56,189,248,0.28)';
-    if (kind === 'entity') return 'rgba(113,113,122,0.22)';
-    return 'rgba(249,115,22,0.24)';
+  function graphTrimLabel(text, max) {
+    var value = String(text === undefined || text === null ? '' : text);
+    if (value.length <= max) return value;
+    return value.slice(0, max - 3) + '...';
   }
 
-  function drawGraph() {
+  function graphCanvasMessage(ctx, width, height) {
+    ctx.fillStyle = '#71717a';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = GRAPH_CANVAS_FONT;
+    ctx.fillText('No connected entities yet', width / 2, height / 2 - 12);
+    ctx.font = '500 11px Inter, system-ui, -apple-system, sans-serif';
+    ctx.fillText('Upload documents in Documents, or uncheck Connected only.', width / 2, height / 2 + 12);
+  }
+
+  function graphDraw() {
     var canvas = $('graph-canvas');
     if (!canvas) return;
     var ctx = canvas.getContext('2d');
     if (!ctx) return;
-    var dpr = canvas.width / Math.max(1, canvas.clientWidth);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     var width = canvas.clientWidth;
     var height = canvas.clientHeight;
-    ctx.clearRect(0, 0, width, height);
+    if (!width || !height) return;
+    var dpr = canvas.width / width;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = GRAPH_BG;
+    ctx.fillRect(0, 0, width, height);
+
     var graph = state.graph;
     if (!graph) return;
-
-    ctx.save();
-    ctx.translate(graphView.x, graphView.y);
-    ctx.scale(graphView.scale, graphView.scale);
-
-    if (state.clusterMode && graph.clusters && graph.clusters.length) {
-      var uiScale = Math.max(0.6, graphView.scale);
-      graph.clusters.forEach(function (cluster, index) {
-        if (cluster.size < 2) return;
-        var bounds = clusterBounds(cluster);
-        if (!bounds) return;
-        var color = clusterColor(index);
-        var pad = 30;
-        var x = bounds.minX - pad;
-        var y = bounds.minY - pad;
-        var w = Math.max(60, bounds.maxX - bounds.minX + pad * 2);
-        var h = Math.max(60, bounds.maxY - bounds.minY + pad * 2);
-        ctx.globalAlpha = 0.055;
-        ctx.fillStyle = color;
-        ctx.fillRect(x, y, w, h);
-        ctx.globalAlpha = 0.5;
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 1 / uiScale;
-        ctx.setLineDash([7 / uiScale, 5 / uiScale]);
-        ctx.strokeRect(x, y, w, h);
-        ctx.setLineDash([]);
-        ctx.globalAlpha = 0.9;
-        ctx.fillStyle = color;
-        ctx.font = '600 ' + Math.round(11 / uiScale) + 'px "JetBrains Mono", monospace';
-        ctx.textAlign = 'left';
-        ctx.fillText('C' + cluster.id + ' · ' + cluster.size + ' NODES', x + 8 / uiScale, y - 7 / uiScale);
-        ctx.globalAlpha = 1;
-      });
+    if (!graph.nodes.length) {
+      graphCanvasMessage(ctx, width, height);
+      return;
     }
 
-    graph.links.forEach(function (link) {
-      ctx.beginPath();
-      ctx.strokeStyle = edgeColor(link.kind);
-      ctx.lineWidth = 1 / graphView.scale;
-      ctx.moveTo(link.source.x, link.source.y);
-      ctx.lineTo(link.target.x, link.target.y);
-      ctx.stroke();
-    });
+    var selected = state.selected ? graph.nodeById[state.selected.id] : null;
+    var hovered = graphHoverId ? graph.nodeById[graphHoverId] : null;
+    var focus = graphFocusId ? graph.nodeById[graphFocusId] : null;
+    var neighborIds = graphNeighborIdSet(graph, selected);
+    var i;
 
-    var showLabels = graphView.scale > 0.55;
-    graph.nodes.forEach(function (node) {
-      var radius = 7 + Math.min(8, Math.sqrt(node.degree) * 2.4);
-      var selected = state.selected && state.selected.id === node.id;
-      ctx.beginPath();
-      if (node.type === 'entity') {
-        ctx.arc(node.x, node.y, radius * 0.78, 0, Math.PI * 2);
-        ctx.fillStyle = '#52525b';
-        ctx.fill();
-        ctx.strokeStyle = '#71717a';
-      } else if (node.type === 'evidence') {
-        var size = radius * 0.95;
-        ctx.rect(node.x - size / 2, node.y - size / 2, size, size);
-        ctx.fillStyle = '#e5e5e5';
-        ctx.fill();
-        ctx.strokeStyle = '#a1a1aa';
-      } else {
-        var sides = 6;
-        for (var s = 0; s < sides; s += 1) {
-          var angle = (Math.PI / 3) * s + Math.PI / 6;
-          var px = node.x + Math.cos(angle) * radius;
-          var py = node.y + Math.sin(angle) * radius;
-          if (s === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-        }
-        ctx.closePath();
-        ctx.fillStyle = beliefColor(node.standing);
-        ctx.globalAlpha = node.standing === 'superseded' || node.standing === 'retracted' ? 0.45 : 0.9;
-        ctx.fill();
-        ctx.globalAlpha = 1;
-        ctx.strokeStyle = beliefColor(node.standing);
-      }
-      ctx.lineWidth = 1.2 / graphView.scale;
-      ctx.stroke();
-      if (selected) {
-        ctx.beginPath();
-        ctx.arc(node.x, node.y, radius + 6 / graphView.scale, 0, Math.PI * 2);
-        ctx.strokeStyle = '#ff6b00';
-        ctx.lineWidth = 2 / graphView.scale;
-        ctx.stroke();
-      }
-      if (showLabels && (node.type !== 'entity' || selected || node.degree > 2)) {
-        ctx.font = '10px "JetBrains Mono", monospace';
-        ctx.fillStyle = selected ? '#ff6b00' : '#8a8a90';
-        ctx.textAlign = 'center';
-        ctx.fillText(node.label.length > 22 ? node.label.slice(0, 21) + '…' : node.label, node.x, node.y + radius + 13);
-      }
-    });
+    function isActive(node) {
+      return Boolean((selected && node.id === selected.id) ||
+        (hovered && node.id === hovered.id) ||
+        (focus && node.id === focus.id));
+    }
+
+    function isLit(link) {
+      return Boolean(
+        (selected && (link.source.id === selected.id || link.target.id === selected.id)) ||
+        (hovered && (link.source.id === hovered.id || link.target.id === hovered.id))
+      );
+    }
+
+    ctx.save();
+    ctx.translate(graphCamera.x, graphCamera.y);
+    ctx.scale(graphCamera.scale, graphCamera.scale);
+
+    for (i = 0; i < graph.links.length; i += 1) {
+      if (!isLit(graph.links[i])) graphDrawEdge(ctx, graph.links[i], false);
+    }
+    for (i = 0; i < graph.links.length; i += 1) {
+      if (isLit(graph.links[i])) graphDrawEdge(ctx, graph.links[i], true);
+    }
+
+    for (i = 0; i < graph.nodes.length; i += 1) {
+      var plain = graph.nodes[i];
+      if (isActive(plain) || neighborIds[plain.id]) continue;
+      graphDrawNode(ctx, plain, GRAPH_NODE_FILL, GRAPH_NODE_STROKE, false);
+    }
+    for (i = 0; i < graph.nodes.length; i += 1) {
+      var neighborNode = graph.nodes[i];
+      if (isActive(neighborNode) || !neighborIds[neighborNode.id]) continue;
+      graphDrawNode(ctx, neighborNode, GRAPH_NEIGHBOR_FILL, GRAPH_NEIGHBOR_STROKE, false);
+    }
+    for (i = 0; i < graph.nodes.length; i += 1) {
+      var activeNode = graph.nodes[i];
+      if (!isActive(activeNode)) continue;
+      graphDrawNode(ctx, activeNode, GRAPH_ACTIVE_FILL, GRAPH_ACTIVE_STROKE, true);
+    }
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = GRAPH_LABEL_FONT;
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
+    ctx.shadowBlur = 4;
+    for (i = 0; i < graph.nodes.length; i += 1) {
+      var node = graph.nodes[i];
+      var label = false;
+      if (isActive(node)) label = true;
+      else if (graphTopHubs[node.id]) label = true;
+      else if (graph.expanded[node.id]) label = true;
+      else if (neighborIds[node.id]) label = true;
+      if (!label) continue;
+      ctx.fillStyle = isActive(node) ? GRAPH_LABEL_ACTIVE : GRAPH_LABEL;
+      ctx.fillText(graphTrimLabel(node.name, 26), node.x, node.y + graphNodeRadius(node) + 11);
+    }
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = 'rgba(0, 0, 0, 0)';
     ctx.restore();
   }
 
-  function screenPoint(event) {
+  function resizeGraphCanvas() {
+    var canvas = $('graph-canvas');
+    if (!canvas || !canvas.parentElement) return;
+    var rect = canvas.parentElement.getBoundingClientRect();
+    var cssWidth = rect.width > 0 ? rect.width : 800;
+    var cssHeight = rect.height > 0 ? rect.height : 520;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.max(320, Math.floor(cssWidth * dpr));
+    canvas.height = Math.max(320, Math.floor(cssHeight * dpr));
+    canvas.style.width = cssWidth + 'px';
+    canvas.style.height = cssHeight + 'px';
+    graphDraw();
+  }
+
+  // ---- interaction helpers ----------------------------------------------
+
+  function graphScreenPoint(event) {
     var canvas = $('graph-canvas');
     var rect = canvas.getBoundingClientRect();
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   }
 
-  function toWorld(point) {
-    return { x: (point.x - graphView.x) / graphView.scale, y: (point.y - graphView.y) / graphView.scale };
+  function graphToWorld(point) {
+    return {
+      x: (point.x - graphCamera.x) / graphCamera.scale,
+      y: (point.y - graphCamera.y) / graphCamera.scale
+    };
   }
 
-  function hitTest(point) {
+  function graphHitTest(point) {
     if (!state.graph) return null;
-    var world = toWorld(point);
+    var world = graphToWorld(point);
     var best = null;
-    var bestDist = 24 / graphView.scale;
+    var bestDist = Infinity;
     state.graph.nodes.forEach(function (node) {
       var dx = node.x - world.x;
       var dy = node.y - world.y;
       var dist = Math.sqrt(dx * dx + dy * dy);
-      if (dist < bestDist) { best = node; bestDist = dist; }
+      if (dist <= graphNodeRadius(node) + 8 && dist < bestDist) {
+        best = node;
+        bestDist = dist;
+      }
     });
     return best;
   }
 
-  function bindGraphControls() {
-    var canvas = $('graph-canvas');
-    if (!canvas) return;
+  function graphCenterOn(node) {
+    if (!node) return;
+    var size = graphCanvasSize();
+    graphCamera.x = size.width / 2 - node.x * graphCamera.scale;
+    graphCamera.y = size.height / 2 - node.y * graphCamera.scale;
+    graphDraw();
+  }
 
-    canvas.addEventListener('pointerdown', function (event) {
-      if (!state.graph) return;
-      var point = screenPoint(event);
-      var node = hitTest(point);
-      pointer = { mode: node ? 'node' : 'pan', node: node, x: event.clientX, y: event.clientY, moved: false };
-      if (node) node.fixed = true;
-      canvas.setPointerCapture && canvas.setPointerCapture(event.pointerId);
-    });
+  function graphZoom(factor, anchor) {
+    var size = graphCanvasSize();
+    var point = anchor || { x: size.width / 2, y: size.height / 2 };
+    var world = graphToWorld(point);
+    graphCamera.scale = Math.max(0.35, Math.min(2.6, graphCamera.scale * factor));
+    graphCamera.x = point.x - world.x * graphCamera.scale;
+    graphCamera.y = point.y - world.y * graphCamera.scale;
+    graphDraw();
+  }
 
-    canvas.addEventListener('pointermove', function (event) {
-      if (!pointer.mode) return;
-      var dx = event.clientX - pointer.x;
-      var dy = event.clientY - pointer.y;
-      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) pointer.moved = true;
-      if (pointer.mode === 'node' && pointer.node) {
-        var world = toWorld(screenPoint(event));
-        pointer.node.x = world.x;
-        pointer.node.y = world.y;
-        pointer.node.vx = 0;
-        pointer.node.vy = 0;
-        pointer.x = event.clientX;
-        pointer.y = event.clientY;
-        drawGraph();
-      } else if (pointer.mode === 'pan') {
-        graphView.x += dx;
-        graphView.y += dy;
-        pointer.x = event.clientX;
-        pointer.y = event.clientY;
-        drawGraph();
-      }
-    });
-
-    function release() {
-      if (pointer.mode === 'node' && pointer.node && !pointer.moved) selectNode(pointer.node);
-      if (pointer.mode === 'node' && pointer.node) pointer.node.fixed = false;
-      pointer = { mode: null, node: null, x: 0, y: 0, moved: false };
-      startLoop();
+  // Kept for the legacy provenance inspector's "Focus neighborhood" action.
+  function focusEntity(name) {
+    var value = typeof name === 'string' ? name.trim() : '';
+    if (!value) {
+      notify('error', 'Search for an entity to focus.');
+      return;
     }
-    canvas.addEventListener('pointerup', release);
-    canvas.addEventListener('pointercancel', release);
-    canvas.addEventListener('pointerleave', function () { if (pointer.mode) release(); });
+    var input = $('graph-search');
+    if (input) input.value = value;
+    graphFocusQuery(value);
+  }
 
-    canvas.addEventListener('wheel', function (event) {
-      event.preventDefault();
-      var point = screenPoint(event);
-      var world = toWorld(point);
-      var factor = event.deltaY < 0 ? 1.12 : 0.89;
-      graphView.scale = Math.max(0.35, Math.min(2.6, graphView.scale * factor));
-      graphView.x = point.x - world.x * graphView.scale;
-      graphView.y = point.y - world.y * graphView.scale;
-      drawGraph();
-    }, { passive: false });
+  // ---- entity search -----------------------------------------------------
 
-    var zoomIn = $('zoom-in');
-    var zoomOut = $('zoom-out');
-    var zoomReset = $('zoom-reset');
-    if (zoomIn) zoomIn.addEventListener('click', function () { graphView.scale = Math.min(2.6, graphView.scale * 1.2); drawGraph(); });
-    if (zoomOut) zoomOut.addEventListener('click', function () { graphView.scale = Math.max(0.35, graphView.scale / 1.2); drawGraph(); });
-    if (zoomReset) zoomReset.addEventListener('click', function () { graphView = { scale: 1, x: 0, y: 0 }; drawGraph(); });
+  function graphCloseSearch() {
+    var host = $('graph-search-results');
+    var input = $('graph-search');
+    if (input) input.setAttribute('aria-expanded', 'false');
+    if (!host) return;
+    host.hidden = true;
+    host.setAttribute('hidden', 'hidden');
+    clear(host);
+  }
 
-    var communityToggle = $('graph-communities');
-    if (communityToggle) {
-      communityToggle.checked = Boolean(state.clusterMode);
-      communityToggle.addEventListener('change', function () {
-        state.clusterMode = Boolean(communityToggle.checked);
-        renderClusterSummary();
-        drawGraph();
+  function graphRenderSearchResults(query) {
+    var host = $('graph-search-results');
+    var input = $('graph-search');
+    if (input) input.setAttribute('aria-expanded', 'true');
+    if (!host) return;
+    clear(host);
+    host.hidden = false;
+    host.removeAttribute('hidden');
+    if (!graphSearchMatches.length) {
+      host.appendChild(el('div', 'empty', 'No entities match "' + query + '"'));
+      return;
+    }
+    graphSearchMatches.forEach(function (match) {
+      var row = el('button', 'btn search-result', null);
+      row.type = 'button';
+      row.setAttribute('role', 'option');
+      row.style.display = 'flex';
+      row.style.width = '100%';
+      row.style.justifyContent = 'space-between';
+      row.style.gap = '12px';
+      row.appendChild(el('span', null, match.name || shortId(match.id)));
+      row.appendChild(el('span', 'small muted', graphCountLabel(match.docFreq) + ' docs · ' + graphCountLabel(match.relationCount) + ' relations'));
+      row.addEventListener('click', function (event) {
+        event.preventDefault();
+        graphFocusMatch(match);
       });
-    }
-    var search = $('entity-search');
-    if (search) search.addEventListener('keydown', function (event) { if (event.key === 'Enter') { event.preventDefault(); focusEntity(search.value.trim()); } });
-    var reload = $('graph-reload');
-    if (reload) reload.addEventListener('click', function () { state.graph = null; loadGraph(); });
-    window.addEventListener('resize', resizeCanvas);
-    if (typeof ResizeObserver !== 'undefined') {
-      var observer = new ResizeObserver(function () { resizeCanvas(); });
-      observer.observe(canvas.parentElement);
-    }
-  }
-
-  function graphFromRecall(recallResult) {
-    return { nodes: [], links: [], stats: null, recall: recallResult };
-  }
-
-  function mergeRecallItems(target, extra) {
-    var seen = {};
-    (target.items || []).forEach(function (item) { if (item && item.id) seen[item.id] = true; });
-    ((extra && extra.items) || []).forEach(function (item) {
-      if (!item || !item.id || seen[item.id]) return;
-      seen[item.id] = true;
-      target.items.push(item);
-    });
-    return target;
-  }
-
-  function recallTerms(graphResult, entityQuery) {
-    var terms = [];
-    var seen = {};
-    function push(term) {
-      var value = String(term || '').trim();
-      if (value.length < 2 || seen[value.toLowerCase()]) return;
-      seen[value.toLowerCase()] = true;
-      terms.push(value);
-    }
-    if (entityQuery) push(entityQuery);
-    ((graphResult && graphResult.entities) || []).forEach(function (entity) { if (entity && entity.name) push(entity.name); });
-    if (!terms.length) {
-      String(scopeValue()).split(/[^a-z0-9]+/i).forEach(push);
-    }
-    return terms.slice(0, 24);
-  }
-
-  function collectWhyNodes(why, out, depth) {
-    if (!why || !why.beliefId || depth > 10) return;
-    out.push(why);
-    (why.derivedFrom || []).forEach(function (edge) {
-      if (edge && edge.parentType === 'belief' && edge.node) collectWhyNodes(edge.node, out, depth + 1);
+      host.appendChild(row);
     });
   }
 
-  function fetchWhys(scope, beliefIds) {
-    var requests = beliefIds.slice(0, 12).map(function (beliefId) {
-      return request('/v1/graph?scope=' + enc(scope) + '&belief_id=' + enc(beliefId) + '&depth=4')
-        .then(function (data) { return (data && data.why) || null; })
-        .catch(function () { return null; });
-    });
-    return Promise.all(requests).then(function (results) {
-      var collected = [];
-      results.forEach(function (why) { collectWhyNodes(why, collected, 0); });
-      return collected;
+  function graphRunSearch(query) {
+    var seq = ++graphSearchSeq;
+    var scope = scopeValue();
+    var path = '/v1/graph/entity?scope=' + enc(scope) +
+      '&q=' + enc(query) +
+      '&limit=8&neighborLimit=0&evidenceLimit=0';
+    request(path).then(function (data) {
+      if (seq !== graphSearchSeq) return;
+      graphSearchMatches = data && Array.isArray(data.matches) ? data.matches : [];
+      graphRenderSearchResults(query);
+    }).catch(function (error) {
+      if (seq !== graphSearchSeq) return;
+      graphSearchMatches = [];
+      var host = $('graph-search-results');
+      if (!host) return;
+      clear(host);
+      host.hidden = false;
+      host.removeAttribute('hidden');
+      host.appendChild(el('div', 'empty', 'Entity search failed — ' + graphErrorMessage(error)));
     });
   }
 
-  function finishGraph(graphResult, recallResult, whyNodes) {
-    state.graph = buildGraph(graphResult, recallResult, whyNodes || []);
-    state.selected = null;
-    var communities = graphResult && graphResult.communities;
-    var hasRemote = Array.isArray(communities) ? communities.length > 0 : Boolean(communities && Object.keys(communities).length);
-    state.graph.communitySource = hasRemote ? 'REMOTE COMMUNITIES' : 'LOCAL COMPONENTS';
-    state.graph.clusters = computeClusters(state.graph.nodes, state.graph.links, communities);
-    renderGraphStats(graphResult, recallResult);
-    renderClusterSummary();
-    resizeCanvas();
-    seedPositions(state.graph.nodes);
+  function graphFocusQuery(query) {
+    var value = String(query === undefined || query === null ? '' : query).trim();
+    if (!value) return;
+    var scope = scopeValue();
+    request('/v1/graph/entity?scope=' + enc(scope) +
+      '&q=' + enc(value) +
+      '&limit=1&neighborLimit=0&evidenceLimit=0').then(function (data) {
+      var matches = data && Array.isArray(data.matches) ? data.matches : [];
+      if (matches.length) graphFocusMatch(matches[0]);
+      else notify('info', 'No entity matches "' + value + '".');
+    }).catch(function (error) {
+      notify('error', 'Entity lookup failed — ' + graphErrorMessage(error));
+    });
+  }
+
+  function graphFocusMatch(match) {
+    if (!match || !match.id) return;
+    graphFocusId = String(match.id);
+    graphSearchMatches = [];
+    graphCloseSearch();
+    var input = $('graph-search');
+    if (input) input.value = match.name || '';
+    if (!state.graph) state.graph = graphNewGraph(state.coreGraph && state.coreGraph.stats);
+    var existing = state.graph.nodeById[graphFocusId];
+    if (existing) {
+      graphSelectNode(existing);
+      graphCenterOn(existing);
+    }
+    graphLoadNeighborhood({ entityId: graphFocusId, limit: 30, focus: true });
+  }
+
+  // ---- selection + inspector --------------------------------------------
+
+  function graphSelectNode(node) {
+    if (!node) {
+      state.selected = null;
+      graphRenderInspector(null);
+      graphDraw();
+      return;
+    }
+    state.selected = node;
+    graphRenderInspector(node);
+    graphDraw();
+    graphEnsureDocs(node);
+  }
+
+  function graphSelectOrFocus(node) {
+    if (!node) return;
+    var onCanvas = state.graph && state.graph.nodeById[node.id];
+    if (onCanvas) {
+      graphSelectNode(onCanvas);
+      return;
+    }
+    graphLoadNeighborhood({ entityId: node.id, limit: 25, focus: true });
+  }
+
+  function graphEnsureDocs(node) {
+    if (!node || !node.id) return;
+    if (graphDocCache[node.id] || graphDocPending[node.id]) return;
+    graphDocPending[node.id] = true;
+    var scope = scopeValue();
+    request('/v1/graph/neighborhood?scope=' + enc(scope) + '&entityId=' + enc(node.id) + '&limit=1')
+      .then(function (data) {
+        graphDocPending[node.id] = false;
+        graphDocCache[node.id] = data && Array.isArray(data.documents) ? data.documents : [];
+        if (state.selected && state.selected.id === node.id) graphRenderInspector(state.selected);
+      })
+      .catch(function () {
+        graphDocPending[node.id] = false;
+        graphDocCache[node.id] = [];
+        if (state.selected && state.selected.id === node.id) graphRenderInspector(state.selected);
+      });
+  }
+
+  function graphNeighborSection(node) {
+    var wrap = el('div');
+    wrap.appendChild(el('p', 'section-label', 'Connected entities'));
+    var neighbors = graphNeighbors(state.graph, node);
+    if (!neighbors.length) {
+      wrap.appendChild(el('p', 'small muted', 'No connected entities yet. Expand neighbors to look one hop further.'));
+      return wrap;
+    }
+    var list = el('div', 'actions');
+    neighbors.slice(0, GRAPH_MAX_NEIGHBOR_ROWS).forEach(function (entry) {
+      var label = (entry.node.name || shortId(entry.node.id)) + ' · ' + graphCountLabel(entry.node.degree) + ' links';
+      list.appendChild(button(label, 'btn--small', function () { graphSelectOrFocus(entry.node); }));
+    });
+    wrap.appendChild(list);
+    return wrap;
+  }
+
+  function graphDocSection(node) {
+    var wrap = el('div');
+    wrap.appendChild(el('p', 'section-label', 'Source documents'));
+    var docs = graphDocCache[node.id];
+    if (!docs) {
+      if (graphDocPending[node.id]) wrap.appendChild(loading('Loading source documents'));
+      else wrap.appendChild(el('p', 'small muted', 'Source documents load with the neighborhood.'));
+      return wrap;
+    }
+    if (!docs.length) {
+      wrap.appendChild(el('p', 'small muted', 'No source documents mention this entity yet.'));
+      return wrap;
+    }
+    docs.slice(0, GRAPH_MAX_DOC_CARDS).forEach(function (doc) {
+      var card = el('div', 'result-card');
+      var top = el('div', 'result-card__top');
+      top.appendChild(el('strong', null, doc.filename || doc.sourceUri || 'document'));
+      if (doc.recordedAt) top.appendChild(el('span', 'result-card__meta', formatTime(doc.recordedAt)));
+      card.appendChild(top);
+      if (doc.snippet) card.appendChild(el('p', 'result-card__content', doc.snippet));
+      if (doc.sourceUri) card.appendChild(el('div', 'result-card__meta', doc.sourceUri));
+      wrap.appendChild(card);
+    });
+    return wrap;
+  }
+
+  function graphRenderInspector(node, errorText) {
+    var body = $('graph-inspector-body');
+    var title = $('graph-inspector-title');
+    var badgeNode = $('graph-inspector-badge');
+    if (title) title.textContent = node ? (node.name || shortId(node.id)) : 'Select a node';
+    if (badgeNode) badgeNode.textContent = node ? String(node.kind || 'entity') : 'Entity';
+    if (!body) return;
+    clear(body);
+    if (errorText) {
+      body.appendChild(el('div', 'empty', errorText));
+      body.appendChild(button('Retry', 'btn--small', function () { loadGraph(); }));
+      return;
+    }
+    if (!node) {
+      var graph = state.graph;
+      if (!graph || !graph.nodes.length) body.appendChild(el('p', 'inspector__empty', GRAPH_EMPTY_TEXT));
+      else body.appendChild(el('p', 'inspector__empty', 'Select a node on the canvas to inspect its entity, connections and source documents.'));
+      return;
+    }
+    var top = el('div', 'actions');
+    top.appendChild(el('span', 'badge badge--type', String(node.kind || 'entity')));
+    if (graphFocusId === node.id) top.appendChild(el('span', 'badge', 'FOCUSED'));
+    body.appendChild(top);
+    body.appendChild(el('h2', 'view__title', node.name || shortId(node.id)));
+    body.appendChild(kv([
+      ['ENTITY ID', node.id],
+      ['KIND', node.kind || 'entity'],
+      ['DEGREE', graphCountLabel(node.degree) + ' relations'],
+      ['DOCUMENT MENTIONS', graphCountLabel(node.docFreq) + ' documents']
+    ]));
+    var actions = el('div', 'actions');
+    actions.appendChild(button('Expand neighbors', 'btn--accent', function () { graphExpandNode(node); }));
+    body.appendChild(actions);
+    body.appendChild(graphNeighborSection(node));
+    body.appendChild(graphDocSection(node));
+  }
+
+  // ---- network -----------------------------------------------------------
+
+  function renderGraphStats(stats) {
+    var host = $('graph-stats');
+    if (!host) return;
+    clear(host);
+    var source = stats || {};
+    [
+      ['Documents', source.documents],
+      ['Entities', source.entities],
+      ['Relations', source.relations],
+      ['Communities', source.communities]
+    ].forEach(function (row) {
+      var card = el('div', 'stat');
+      card.appendChild(el('div', 'stat__label', row[0]));
+      card.appendChild(el('div', 'stat__value', row[1] === undefined || row[1] === null ? '—' : graphCountLabel(row[1])));
+      host.appendChild(card);
+    });
+  }
+
+  function graphUpdateHint() {
     var hint = $('graph-hint');
-    if (hint) {
-      hint.textContent = state.graph.nodes.length
-        ? state.graph.nodes.length + ' NODES · ' + state.graph.links.length + ' LINKS · CLICK A NODE FOR PROVENANCE'
-        : 'NO NODES IN ' + scopeValue().toUpperCase() + ' — FOCUS AN ENTITY, SEARCH A TERM, OR RECORD EVIDENCE';
+    if (!hint) return;
+    var graph = state.graph;
+    if (!graph || !graph.nodes.length) {
+      hint.textContent = 'No connected entities in ' + scopeValue() + ' yet.';
+      return;
     }
-    renderProvenance(null);
-    startLoop();
+    hint.textContent = graphCountLabel(graph.nodes.length) + ' entities · ' +
+      graphCountLabel(graph.links.length) + ' relations · click to inspect · double-click to expand';
+  }
+
+  function graphApplyCore(data) {
+    var graph = graphFromCore(data || {});
+    var stats = (data && data.stats) || {};
+    if (stats.communities === undefined && data && typeof data.communities === 'number') stats.communities = data.communities;
+    graph.stats = stats;
+    state.coreGraph = data || null;
+    state.graph = graph;
+    state.selected = null;
+    graphFocusId = null;
+    graphHoverId = null;
+    graphDocCache = {};
+    graphDocPending = {};
+    graphNeighborBusy = {};
+    graphCamera = { scale: 1, x: 0, y: 0 };
+    graphUpdateHubs(graph);
+    graphSeedLayout(graph);
+    renderGraphStats(stats);
+    resizeGraphCanvas();
+    graphRenderInspector(null);
+    graphUpdateHint();
+    graphStartLoop(140);
+  }
+
+  function graphApplyLoadError(error) {
+    state.coreGraph = null;
+    state.graph = graphNewGraph({});
+    state.selected = null;
+    graphFocusId = null;
+    graphHoverId = null;
+    graphDocCache = {};
+    graphDocPending = {};
+    renderGraphStats({});
+    resizeGraphCanvas();
+    var detail = error && error.status === 404
+      ? 'Graph API unavailable — this daemon does not expose /v1/graph/core yet.'
+      : 'Unable to load graph — ' + graphErrorMessage(error);
+    graphRenderInspector(null, detail);
+    var hint = $('graph-hint');
+    if (hint) hint.textContent = detail;
+    graphStartLoop(0);
+    graphDraw();
   }
 
   function loadGraph(entityQuery) {
+    var focusQuery = typeof entityQuery === 'string' ? entityQuery.trim() : '';
     var scope = scopeValue();
-    var asOf = asOfMillis('graph');
-    var asOfLabel = asOfDateValue('graph');
+    var limit = graphLimitValue();
+    var connected = graphConnectedOnlyValue();
+    var seq = ++graphLoadSeq;
     var hint = $('graph-hint');
-    if (hint) hint.textContent = 'LOADING GRAPH · ' + scope + (asOfLabel ? ' · AS OF ' + asOfLabel : '');
-    var query = '/v1/graph?scope=' + enc(scope);
-    if (entityQuery) query += '&entity=' + enc(entityQuery) + '&depth=3';
-    var graphPromise = request(query).catch(function (error) { return { __error: error }; });
-    var recallBody = { scope: scope, query: '', k: 100, maxTokens: 6000, includeHistory: true, minStanding: 'proposed' };
-    if (asOf !== null) recallBody.asOfValid = asOf;
-    var recallPromise = request('/v1/recall', { body: recallBody }).catch(function (error) { return { __error: error }; });
-    Promise.all([graphPromise, recallPromise]).then(function (results) {
-      var graphResult = results[0] || {};
-      var recallResult = results[1] || {};
-      if (graphResult.__error && recallResult.__error) {
-        if (hint) hint.textContent = 'UNABLE TO LOAD GRAPH — ' + graphResult.__error.message;
-        return;
-      }
-      if (graphResult.__error) graphResult = graphFromRecall(recallResult);
-      if (recallResult.__error) recallResult = { items: [] };
-      var merged = { items: (recallResult.items || []).slice(), stats: recallResult.stats || null };
-      var terms = recallTerms(graphResult, entityQuery);
-      var shouldSeed = (merged.items.length === 0 || Boolean(entityQuery)) && terms.length > 0;
-      var seedPromise = Promise.resolve();
-      if (shouldSeed) {
-        seedPromise = Promise.all(terms.map(function (term) {
-          var seedBody = { scope: scope, query: term, k: 8, maxTokens: 2500, includeHistory: true, minStanding: 'proposed' };
-          if (asOf !== null) seedBody.asOfValid = asOf;
-          return request('/v1/recall', { body: seedBody })
-            .then(function (data) { return data; })
-            .catch(function () { return null; });
-        })).then(function (responses) {
-          responses.forEach(function (response) { if (response) mergeRecallItems(merged, response); });
-        });
-      }
-      return seedPromise.then(function () {
-        renderGraphAsOfSummary(merged);
-        var neighborhoodIds = (graphResult.neighborhood && graphResult.neighborhood.beliefIds) || [];
-        var beliefsInRecall = merged.items.filter(function (item) { return item && item.type === 'belief'; }).map(function (item) { return item.id; });
-        var whyIds = neighborhoodIds.concat(beliefsInRecall);
-        if (!whyIds.length) { finishGraph(graphResult, merged, []); return; }
-        return fetchWhys(scope, whyIds).then(function (whyNodes) { finishGraph(graphResult, merged, whyNodes); });
-      });
+    if (hint) hint.textContent = 'Loading ' + scope + ' — top ' + graphCountLabel(limit) + (connected ? ' connected' : '') + ' entities...';
+    var path = '/v1/graph/core?scope=' + enc(scope) +
+      '&limit=' + enc(limit) +
+      '&connectedOnly=' + (connected ? 'true' : 'false');
+    request(path).then(function (data) {
+      if (seq !== graphLoadSeq) return;
+      graphApplyCore(data);
+      if (focusQuery) graphFocusQuery(focusQuery);
+    }).catch(function (error) {
+      if (seq !== graphLoadSeq) return;
+      graphApplyLoadError(error);
     });
   }
 
-  function focusEntity(name) {
-    if (!name) { notify('error', 'Type an entity or search term to focus.'); return; }
-    state.graph = null;
-    state.selected = null;
-    loadGraph(name);
-    notify('ok', 'FOCUS · "' + name + '"');
+  function graphApplyNeighborhood(data, options) {
+    if (!state.graph) state.graph = graphNewGraph(state.coreGraph && state.coreGraph.stats);
+    var graph = state.graph;
+    var beforeNodes = graph.nodes.length;
+    var beforeLinks = graph.links.length;
+    var size = graphCanvasSize();
+    var center = graphAddNode(graph, data.center);
+    if (center && !center.seeded) {
+      center.x = size.width / 2;
+      center.y = size.height / 2;
+      center.vx = 0;
+      center.vy = 0;
+      center.seeded = true;
+    }
+    var fresh = [];
+    ((data && data.nodes) || []).forEach(function (spec) {
+      var id = spec && spec.id !== undefined && spec.id !== null ? String(spec.id) : '';
+      var existed = id ? graph.nodeById[id] : null;
+      var node = graphAddNode(graph, spec);
+      if (node && !existed && node !== center) fresh.push(node);
+    });
+    ((data && data.edges) || []).forEach(function (edge) { graphAddEdge(graph, edge); });
+    if (center) {
+      graph.expanded[center.id] = true;
+      if (data && Array.isArray(data.documents)) graphDocCache[center.id] = data.documents;
+    }
+    graphPositionFresh(center, fresh);
+    graphUpdateHubs(graph);
+    graphLayoutFrames = Math.min(240, graphLayoutFrames + 120);
+    if (center) {
+      graphSelectNode(center);
+      if (options && options.focus) graphCenterOn(center);
+    }
+    graphUpdateHint();
+    graphStartLoop(120);
+    var newNodes = graph.nodes.length - beforeNodes;
+    var newLinks = graph.links.length - beforeLinks;
+    if (newNodes || newLinks) {
+      notify('ok', 'Expanded ' + (center ? center.name : 'entity') + ' · +' +
+        graphCountLabel(newNodes) + ' entities · +' + graphCountLabel(newLinks) + ' relations');
+    } else {
+      notify('info', 'All neighbors of ' + (center ? center.name : 'this entity') + ' are already on the canvas.');
+    }
+  }
+
+  function graphLoadNeighborhood(options) {
+    var scope = scopeValue();
+    var ids = [];
+    if (state.graph) {
+      state.graph.nodes.forEach(function (node) {
+        if (!options.entityId || node.id !== options.entityId) ids.push(node.id);
+      });
+    }
+    var limit = Math.max(1, Math.round(graphNum(options.limit, 25)));
+    var path = '/v1/graph/neighborhood?scope=' + enc(scope) +
+      '&entityId=' + enc(options.entityId) +
+      '&limit=' + enc(limit);
+    if (ids.length) path += '&existingIds=' + enc(ids.slice(0, 400).join(','));
+    var hint = $('graph-hint');
+    if (options.focus && hint) hint.textContent = 'Loading neighborhood...';
+    return request(path).then(function (data) {
+      if (!data || !data.center) {
+        if (hint) graphUpdateHint();
+        notify('info', 'No neighbors found for this entity.');
+        return null;
+      }
+      graphApplyNeighborhood(data, options);
+      return data;
+    }).catch(function (error) {
+      if (hint) graphUpdateHint();
+      notify('error', 'Neighborhood failed — ' + graphErrorMessage(error));
+      return null;
+    });
+  }
+
+  function graphExpandNode(node) {
+    if (!node || !node.id) return;
+    if (graphNeighborBusy[node.id]) return;
+    graphNeighborBusy[node.id] = true;
+    graphLoadNeighborhood({ entityId: node.id, limit: 25, focus: false }).then(function () {
+      graphNeighborBusy[node.id] = false;
+    }, function () {
+      graphNeighborBusy[node.id] = false;
+    });
+  }
+
+  function graphRebuild() {
+    var rebuild = $('graph-rebuild-btn');
+    var hint = $('graph-hint');
+    if (rebuild) rebuild.disabled = true;
+    if (hint) hint.textContent = 'Rebuilding graph — promoting every clean entity and relation...';
+    request('/v1/graph/build', { body: { scopeId: scopeValue() } }).then(function (data) {
+      var result = data || {};
+      notify('ok', 'Graph rebuilt · +' + graphCountLabel(result.entities) + ' entities · +' +
+        graphCountLabel(result.relations) + ' relations');
+      state.coreGraph = null;
+      state.graph = null;
+      loadGraph();
+    }).catch(function (error) {
+      notify('error', 'Graph rebuild failed — ' + graphErrorMessage(error));
+      graphUpdateHint();
+    }).then(function () {
+      if (rebuild) rebuild.disabled = false;
+    });
+  }
+
+  function refreshGraphView() {
+    if (!state.coreGraph || !state.graph) {
+      loadGraph();
+      return;
+    }
+    graphUpdateHubs(state.graph);
+    renderGraphStats(state.graph.stats || {});
+    graphSeedLayout(state.graph);
+    graphDraw();
+    graphUpdateHint();
+    graphStartLoop(60);
+  }
+
+  // ---- controls ----------------------------------------------------------
+
+  function graphBindToolbar() {
+    var reload = $('graph-reload');
+    if (reload) reload.addEventListener('click', function () { loadGraph(); });
+    var connected = $('graph-connected-only');
+    if (connected) connected.addEventListener('change', function () { loadGraph(); });
+    var limit = $('graph-limit');
+    if (limit) limit.addEventListener('change', function () { loadGraph(); });
+    var rebuild = $('graph-rebuild-btn');
+    if (rebuild) rebuild.addEventListener('click', function () { graphRebuild(); });
+    var zoomIn = $('graph-zoom-in');
+    if (zoomIn) zoomIn.addEventListener('click', function () { graphZoom(1.2); });
+    var zoomOut = $('graph-zoom-out');
+    if (zoomOut) zoomOut.addEventListener('click', function () { graphZoom(1 / 1.2); });
+    var zoomReset = $('graph-zoom-reset');
+    if (zoomReset) zoomReset.addEventListener('click', function () {
+      graphCamera = { scale: 1, x: 0, y: 0 };
+      graphDraw();
+    });
+  }
+
+  function graphBindSearch() {
+    var input = $('graph-search');
+    if (input) {
+      input.addEventListener('input', function () {
+        if (graphSearchTimer) window.clearTimeout(graphSearchTimer);
+        var value = String(input.value || '').trim();
+        if (value.length < 2) {
+          graphSearchSeq += 1;
+          graphSearchMatches = [];
+          graphCloseSearch();
+          return;
+        }
+        graphSearchTimer = window.setTimeout(function () { graphRunSearch(value); }, 200);
+      });
+      input.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          if (graphSearchMatches.length) graphFocusMatch(graphSearchMatches[0]);
+          else {
+            var value = String(input.value || '').trim();
+            if (value) graphFocusQuery(value);
+          }
+        } else if (event.key === 'Escape') {
+          graphCloseSearch();
+        }
+      });
+    }
+    document.addEventListener('click', function (event) {
+      var host = $('graph-search-results');
+      if (host && host.contains && host.contains(event.target)) return;
+      if (event.target === input) return;
+      graphCloseSearch();
+    });
+  }
+
+  function graphBindCanvas(canvas) {
+    canvas.style.cursor = 'grab';
+
+    canvas.addEventListener('pointerdown', function (event) {
+      if (!state.graph) return;
+      var node = graphHitTest(graphScreenPoint(event));
+      graphPointer = { mode: node ? 'node' : 'pan', node: node, x: event.clientX, y: event.clientY, moved: false };
+      if (node) node.fixed = true;
+      if (canvas.setPointerCapture) {
+        try { canvas.setPointerCapture(event.pointerId); } catch (err) {}
+      }
+    });
+
+    canvas.addEventListener('pointermove', function (event) {
+      if (graphPointer.mode === 'node' && graphPointer.node) {
+        var dx = event.clientX - graphPointer.x;
+        var dy = event.clientY - graphPointer.y;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) graphPointer.moved = true;
+        var world = graphToWorld(graphScreenPoint(event));
+        graphPointer.node.x = world.x;
+        graphPointer.node.y = world.y;
+        graphPointer.node.vx = 0;
+        graphPointer.node.vy = 0;
+        graphPointer.x = event.clientX;
+        graphPointer.y = event.clientY;
+        graphDraw();
+        return;
+      }
+      if (graphPointer.mode === 'pan') {
+        var panX = event.clientX - graphPointer.x;
+        var panY = event.clientY - graphPointer.y;
+        if (Math.abs(panX) > 3 || Math.abs(panY) > 3) graphPointer.moved = true;
+        graphCamera.x += panX;
+        graphCamera.y += panY;
+        graphPointer.x = event.clientX;
+        graphPointer.y = event.clientY;
+        graphDraw();
+        return;
+      }
+      var hovered = graphHitTest(graphScreenPoint(event));
+      canvas.style.cursor = hovered ? 'pointer' : 'grab';
+      var hoverId = hovered ? hovered.id : null;
+      if (hoverId !== graphHoverId) {
+        graphHoverId = hoverId;
+        graphDraw();
+      }
+    });
+
+    function graphReleasePointer() {
+      if (graphPointer.mode === 'node' && graphPointer.node) {
+        if (!graphPointer.moved) graphSelectNode(graphPointer.node);
+        graphPointer.node.fixed = false;
+      }
+      if (graphPointer.mode === 'pan' && !graphPointer.moved) graphSelectNode(null);
+      graphPointer = { mode: null, node: null, x: 0, y: 0, moved: false };
+      graphDraw();
+      graphStartLoop(40);
+    }
+
+    canvas.addEventListener('pointerup', graphReleasePointer);
+    canvas.addEventListener('pointercancel', graphReleasePointer);
+    canvas.addEventListener('pointerleave', function () {
+      if (graphPointer.mode) graphReleasePointer();
+      if (graphHoverId) {
+        graphHoverId = null;
+        graphDraw();
+      }
+    });
+
+    canvas.addEventListener('dblclick', function (event) {
+      event.preventDefault();
+      var node = graphHitTest(graphScreenPoint(event));
+      if (node) graphExpandNode(node);
+      else {
+        graphCamera = { scale: 1, x: 0, y: 0 };
+        graphDraw();
+      }
+    });
+
+    canvas.addEventListener('wheel', function (event) {
+      event.preventDefault();
+      graphZoom(event.deltaY < 0 ? 1.12 : 0.89, graphScreenPoint(event));
+    }, { passive: false });
+  }
+
+  function bindGraphControls() {
+    if (graphControlsBound) return;
+    graphControlsBound = true;
+    graphBindToolbar();
+    graphBindSearch();
+    var canvas = $('graph-canvas');
+    if (!canvas) return;
+    graphBindCanvas(canvas);
+    window.addEventListener('resize', resizeGraphCanvas);
+    if (typeof ResizeObserver !== 'undefined' && canvas.parentElement) {
+      var observer = new ResizeObserver(function () { resizeGraphCanvas(); });
+      observer.observe(canvas.parentElement);
+    }
   }
 `;

@@ -3,23 +3,22 @@
 export const CLIENT_INIT = `
   function initInspector() {
     bindScope();
-    bindCuratorToken();
-    bindCurator();
+    bindAuthInputs();
     bindTabs();
     bindDialog();
+    bindDocuments();
     bindGraphControls();
+    bindKeys();
     bindTimeTravelControls();
     bindRecallForm();
+    bindCurator();
     bindAudit();
     bindSync();
-    bindIngest();
-    bindGraphBuild();
-    renderClusterSummary();
     var apiLabel = $('api-base-label');
     if (apiLabel) apiLabel.textContent = apiBase() || 'same origin';
     pingHealth();
     loadScopes();
-    activateView('graph');
+    activateView('documents');
   }
 
   if (document.readyState === 'loading') {

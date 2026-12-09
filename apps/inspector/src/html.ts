@@ -9,6 +9,7 @@
 import { randomBytes } from "node:crypto";
 
 import { INSPECTOR_CLIENT_JS } from "./client/index.ts";
+import { CORTEX_BANNER_WHITE_DATA_URI } from "./logo.ts";
 import { INSPECTOR_CSS } from "./styles.ts";
 
 export const INSPECTOR_VERSION = "2.0.0-alpha.1";
@@ -140,344 +141,454 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta name="color-scheme" content="dark" />
-<meta name="description" content="Inspect, audit, govern and verify an institutional knowledge graph: evidence lineage, curator approvals, recall telemetry and the signed audit chain." />
+<meta name="description" content="Cortex Inspector — upload documents, connect GitHub repositories, explore the connected knowledge graph, mint scoped API keys and audit the signed evidence chain." />
 <title>${title}</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet" />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet" />
 <style nonce="${nonce}">${INSPECTOR_CSS}</style>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
+<h1 class="visually-hidden">${title}</h1>
+
 <header class="topbar">
-  <div class="brand">
-    <span class="brand__mark" aria-hidden="true"></span>
-    <div>
-      <p class="eyebrow">CORTEX / INSTITUTIONAL MEMORY</p>
-      <h1 class="brand__title">Inspector<span>.</span></h1>
-    </div>
-  </div>
-  <div class="topbar__controls">
-    <label class="field">
-      <span class="field__label">Scope</span>
-      <input id="scope-input" class="input input--mono input--scope" list="scope-list" autocomplete="off" spellcheck="false" aria-label="Active scope" />
-      <datalist id="scope-list"></datalist>
-    </label>
-    <label class="field">
-      <span class="field__label">Curator token</span>
-      <input id="curator-token" class="input input--mono input--token" type="password" autocomplete="off" spellcheck="false" placeholder="human / curator key" aria-label="Curator token, separate from agent API keys" />
-    </label>
-    <div class="tier-badge" id="model-tier" data-tier="unknown" role="status" aria-live="polite">
-      <span class="tier-badge__dot" aria-hidden="true"></span>
-      <span id="model-tier-label">MODELS · SYNCING</span>
-    </div>
-    <div class="status" id="connection-status" data-state="idle" role="status">
+  <a class="brand" href="#main" aria-label="${title}">
+    <img class="brand__logo" src="${CORTEX_BANNER_WHITE_DATA_URI}" alt="Cortex" />
+  </a>
+  <nav class="nav" role="tablist" aria-label="Inspector views">
+    <button class="nav__item" type="button" role="tab" id="tab-documents" data-view="documents" aria-controls="view-documents" aria-selected="true" tabindex="0">Documents</button>
+    <button class="nav__item" type="button" role="tab" id="tab-graph" data-view="graph" aria-controls="view-graph" aria-selected="false" tabindex="-1">Graph</button>
+    <button class="nav__item" type="button" role="tab" id="tab-keys" data-view="keys" aria-controls="view-keys" aria-selected="false" tabindex="-1">API Keys</button>
+  </nav>
+  <div class="topbar__side">
+    <select id="scope-input" class="scope-select" aria-label="Active scope">
+      <option value="scope:private">scope:private</option>
+    </select>
+    <div class="status" id="status-pill" data-state="idle" role="status" aria-live="polite">
       <span class="status__dot" aria-hidden="true"></span>
-      <span id="connection-text">DISCONNECTED</span>
+      <span id="status-label">Connecting…</span>
     </div>
+    <button class="nav__advanced" type="button" role="tab" id="tab-advanced" data-view="advanced" aria-controls="view-advanced" aria-selected="false" tabindex="-1">Advanced</button>
   </div>
 </header>
 
-<nav class="tabs" role="tablist" aria-label="Inspector views">
-  <button class="tab" role="tab" id="tab-graph" aria-controls="view-graph" aria-selected="true" tabindex="0" data-view="graph"><span class="tab__index">01</span>Graph &amp; Lineage</button>
-  <button class="tab" role="tab" id="tab-curator" aria-controls="view-curator" aria-selected="false" tabindex="-1" data-view="curator"><span class="tab__index">02</span>Curator Queue</button>
-  <button class="tab" role="tab" id="tab-recall" aria-controls="view-recall" aria-selected="false" tabindex="-1" data-view="recall"><span class="tab__index">03</span>Recall Telemetry</button>
-  <button class="tab" role="tab" id="tab-audit" aria-controls="view-audit" aria-selected="false" tabindex="-1" data-view="audit"><span class="tab__index">04</span>Audit &amp; Swarm</button>
-  <button class="tab" role="tab" id="tab-ingest" aria-controls="view-ingest" aria-selected="false" tabindex="-1" data-view="ingest"><span class="tab__index">05</span>Ingest</button>
-</nav>
-
 <main id="main" class="main">
-  <section class="view is-active" id="view-graph" role="tabpanel" aria-labelledby="tab-graph" tabindex="0">
+
+  <section class="view is-active" id="view-documents" role="tabpanel" aria-labelledby="tab-documents" tabindex="0">
     <div class="view__head">
       <div>
-        <p class="eyebrow">01 / KNOWLEDGE GRAPH</p>
-        <h2 class="view__title">Evidence, entities and beliefs.</h2>
-        <p class="view__sub">Click any node to open its provenance: the full derivation chain back to signed evidence, bi-temporal validity, principal and builder attribution, signature state, and a preview of dependents before you retract. Scrub <span class="mono">AS OF DATE</span> to travel back through institutional history and see what the organization knew on any past day.</p>
+        <h2 class="view__title">Documents</h2>
+        <p class="view__sub">Upload files or connect a GitHub repository to populate your knowledge graph.</p>
       </div>
-      <div class="toolbar">
-        <label class="field">
-          <span class="field__label">Focus entity / term</span>
-          <input id="entity-search" class="input input--mono" placeholder="entity or search term" autocomplete="off" spellcheck="false" />
-        </label>
-        <div class="time-travel" id="graph-time-travel" role="group" aria-label="Graph as-of time travel">
-          <span class="field__label">As of date</span>
-          <div class="pill-row" role="group" aria-label="Graph as-of presets">
-            <button class="pill is-active" type="button" data-asof-target="graph" data-asof="now" aria-pressed="true">NOW</button>
-            <button class="pill" type="button" data-asof-target="graph" data-asof="-7d" aria-pressed="false">−7D</button>
-            <button class="pill" type="button" data-asof-target="graph" data-asof="-30d" aria-pressed="false">−30D</button>
-            <button class="pill" type="button" data-asof-target="graph" data-asof="-1y" aria-pressed="false">−1Y</button>
+    </div>
+
+    <div class="docs-grid">
+      <section class="panel" aria-labelledby="doc-upload-title">
+        <div class="panel__head">
+          <h2 class="panel__title" id="doc-upload-title">Upload files</h2>
+          <span class="badge badge--type">Files &amp; folders</span>
+        </div>
+        <div class="panel__body">
+          <div class="dropzone" id="doc-drop" role="button" tabindex="0" aria-label="Drop files or folders here, or press Enter to choose files">
+            <p class="dropzone__title">Drop files or folders here</p>
+            <p class="small muted">Markdown · PDF · DOCX · PPTX · HTML · CSV · TXT</p>
+            <label class="btn" for="doc-file-input">Choose files</label>
+            <input id="doc-file-input" class="visually-hidden" type="file" multiple webkitdirectory aria-label="Choose files or a folder to upload" />
           </div>
-          <div class="time-travel__row">
-            <input id="graph-as-of" class="input input--mono input--date" type="date" aria-label="Show what the organization knew on this valid date" />
-            <label class="toggle toggle--compact">
-              <input id="graph-history" type="checkbox" />
-              <span class="toggle__label">Include history</span>
+          <p class="dropzone__summary" id="doc-selection" role="status" aria-live="polite">No files selected</p>
+          <label class="switch">
+            <input id="doc-chunk" type="checkbox" checked />
+            <span class="switch__track" aria-hidden="true"></span>
+            <span class="switch__label">Split long files into chunks</span>
+          </label>
+          <div class="toolbar">
+            <button class="btn btn--accent" type="button" id="doc-upload-start" disabled>Upload</button>
+          </div>
+          <div class="progress" id="doc-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Upload progress">
+            <span class="progress__bar" id="doc-progress-bar"></span>
+          </div>
+          <p class="small muted" id="doc-progress-label" role="status" aria-live="polite">No upload running</p>
+          <div class="sync-result" id="doc-upload-result"></div>
+          <details class="details">
+            <summary>Server directory import</summary>
+            <div class="details__body">
+              <label class="field">
+                <span class="field__label">Allowlisted directory</span>
+                <input id="doc-dir-path" class="input input--mono" value="/data/imports" spellcheck="false" autocomplete="off" aria-label="Server directory to import" />
+              </label>
+              <p class="small muted">Allowed roots: <span class="mono">/data</span>, <span class="mono">/data/imports</span> and <span class="mono">CORTEX_INGEST_DIR</span>.</p>
+              <div class="toolbar">
+                <button class="btn" type="button" id="doc-dir-start">Import directory</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="gh-title">
+        <div class="panel__head">
+          <h2 class="panel__title" id="gh-title">GitHub repositories</h2>
+          <span class="badge badge--type">Auto-ingest</span>
+        </div>
+        <div class="panel__body">
+          <label class="field">
+            <span class="field__label">Repository URL</span>
+            <input id="gh-repo-url" class="input" placeholder="https://github.com/owner/repo" autocomplete="off" spellcheck="false" />
+          </label>
+          <div class="toolbar">
+            <label class="field" style="flex:1 1 120px">
+              <span class="field__label">Branch</span>
+              <input id="gh-branch" class="input input--mono" value="main" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="field" style="flex:1 1 160px">
+              <span class="field__label">Auto-sync</span>
+              <select id="gh-interval" class="input">
+                <option value="0">Manual only</option>
+                <option value="15">Every 15 minutes</option>
+                <option value="60">Every hour</option>
+                <option value="360">Every 6 hours</option>
+                <option value="1440">Every day</option>
+              </select>
             </label>
           </div>
-          <p class="asof-badge" id="graph-asof-badge" data-state="live" role="status" aria-live="polite">LIVE · CURRENT KNOWLEDGE</p>
+          <label class="field">
+            <span class="field__label">Glob filters</span>
+            <input id="gh-globs" class="input input--mono" value="**/*.md, **/*.pdf, **/*.txt" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span class="field__label">Personal access token (optional)</span>
+            <input id="gh-token" class="input input--mono" type="password" autocomplete="off" spellcheck="false" placeholder="ghp_… · stored encrypted" />
+          </label>
+          <div class="toolbar">
+            <button class="btn btn--accent" type="button" id="gh-connect-btn">Connect repository</button>
+          </div>
+          <div class="gh-list" id="gh-list"></div>
         </div>
-        <label class="toggle">
-          <input id="graph-communities" type="checkbox" />
-          <span class="toggle__label">Group by community / cluster</span>
-        </label>
-        <button class="btn" type="button" id="graph-reload">Reload graph</button>
+      </section>
+    </div>
+
+    <section class="panel" aria-labelledby="docs-list-title">
+      <div class="panel__head">
+        <h2 class="panel__title" id="docs-list-title">Ingested documents</h2>
+        <span class="small muted" id="docs-count">—</span>
+      </div>
+      <div class="panel__body">
+        <div class="toolbar">
+          <label class="field" style="flex:1 1 240px">
+            <span class="field__label">Search</span>
+            <input id="docs-search" class="input" placeholder="Search documents" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span class="field__label">Source</span>
+            <select id="docs-filter" class="input">
+              <option value="all">All sources</option>
+              <option value="upload">Uploads</option>
+              <option value="github">GitHub</option>
+              <option value="api">API</option>
+            </select>
+          </label>
+          <button class="btn" type="button" id="docs-refresh">Refresh</button>
+        </div>
+        <div id="docs-table-host"></div>
+        <div class="pagination" id="docs-pagination"></div>
+      </div>
+    </section>
+  </section>
+
+  <section class="view" id="view-graph" role="tabpanel" aria-labelledby="tab-graph" tabindex="0" hidden>
+    <div class="view__head">
+      <div>
+        <h2 class="view__title">Graph</h2>
+        <p class="view__sub">Explore the connected core graph. Search for an entity, click a node to inspect it, and double-click to expand its neighborhood.</p>
       </div>
     </div>
-    <div class="legend" aria-label="Node legend">
-      <span class="legend__item"><span class="legend__shape shape--evidence" aria-hidden="true"></span>Evidence</span>
-      <span class="legend__item"><span class="legend__shape shape--entity" aria-hidden="true"></span>Entity</span>
-      <span class="legend__item"><span class="legend__shape shape--belief" aria-hidden="true"></span>Belief</span>
-      <span class="legend__item"><span class="badge" data-standing="accepted">Accepted</span></span>
-      <span class="legend__item"><span class="badge" data-standing="corroborated">Corroborated</span></span>
-      <span class="legend__item"><span class="badge" data-standing="proposed">Proposed</span></span>
-      <span class="legend__item"><span class="badge" data-standing="contested">Contested</span></span>
-      <span class="legend__item"><span class="badge" data-standing="superseded">Superseded</span></span>
-      <span class="legend__item"><span class="badge" data-standing="retracted">Retracted</span></span>
-    </div>
+
     <div class="stats-strip" id="graph-stats" aria-label="Graph counters"></div>
-    <div class="asof-results" id="graph-asof-results" aria-live="polite" hidden></div>
+
+    <div class="toolbar toolbar--center">
+      <div class="search-wrap">
+        <input id="graph-search" class="input" placeholder="Search entities" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="graph-search-results" aria-label="Search entities" />
+        <div class="search-dropdown" id="graph-search-results" role="listbox" aria-label="Entity matches" hidden></div>
+      </div>
+      <label class="switch switch--sm">
+        <input id="graph-connected-only" type="checkbox" checked />
+        <span class="switch__track" aria-hidden="true"></span>
+        <span class="switch__label">Connected only</span>
+      </label>
+      <label class="field field--inline">
+        <span class="field__label">Nodes</span>
+        <select id="graph-limit" class="input" style="width:auto">
+          <option value="50">50</option>
+          <option value="100" selected>100</option>
+          <option value="200">200</option>
+          <option value="350">350</option>
+        </select>
+      </label>
+      <button class="btn" type="button" id="graph-reload">Reload</button>
+      <button class="btn btn--ghost" type="button" id="graph-rebuild-btn">Rebuild</button>
+    </div>
+
     <div class="graph-shell">
       <div class="canvas-wrap">
-        <canvas id="graph-canvas" role="img" aria-label="Force-directed knowledge graph of evidence, entities and beliefs"></canvas>
-        <div class="graph-hint" id="graph-hint">LOADING GRAPH</div>
-        <div class="graph-zoom">
-          <button class="btn" type="button" id="zoom-out" aria-label="Zoom out">−</button>
-          <button class="btn" type="button" id="zoom-reset" aria-label="Reset zoom">1:1</button>
-          <button class="btn" type="button" id="zoom-in" aria-label="Zoom in">+</button>
+        <canvas id="graph-canvas" role="img" aria-label="Force-directed knowledge graph of connected entities"></canvas>
+        <div class="graph-hint" id="graph-hint">Loading graph…</div>
+        <div class="graph-zoom" role="group" aria-label="Graph zoom">
+          <button class="btn" type="button" id="graph-zoom-out" aria-label="Zoom out">−</button>
+          <button class="btn" type="button" id="graph-zoom-reset" aria-label="Reset zoom">1:1</button>
+          <button class="btn" type="button" id="graph-zoom-in" aria-label="Zoom in">+</button>
         </div>
       </div>
-      <aside class="inspector" aria-label="Provenance inspector">
+      <aside class="inspector" aria-label="Entity inspector">
         <div class="inspector__head">
-          <h2 class="panel__title">Provenance inspector</h2>
-          <span class="badge badge--type">WHY()</span>
+          <h2 class="panel__title" id="graph-inspector-title">Select a node</h2>
+          <span class="badge badge--type" id="graph-inspector-badge">Entity</span>
         </div>
-        <div class="cluster-panel" id="cluster-panel" hidden>
-          <div class="cluster-panel__head">
-            <h3 class="section-label">Clusters · community overview</h3>
-            <span class="badge badge--type" id="cluster-mode-badge">LOCAL COMPONENTS</span>
-          </div>
-          <div class="cluster-list" id="cluster-summary"></div>
-        </div>
-        <div class="inspector__body" id="provenance-body"></div>
+        <div class="inspector__body" id="graph-inspector-body"></div>
+        <div id="provenance-body" hidden></div>
       </aside>
     </div>
   </section>
 
-  <section class="view" id="view-curator" role="tabpanel" aria-labelledby="tab-curator" tabindex="0" hidden>
+  <section class="view" id="view-keys" role="tabpanel" aria-labelledby="tab-keys" tabindex="0" hidden>
     <div class="view__head">
       <div>
-        <p class="eyebrow">02 / HUMAN GOVERNANCE</p>
-        <h2 class="view__title">Curator queue.</h2>
-        <p class="view__sub">Off-agent approval surface for proposed, corroborated and contested beliefs. Conflicting claims sit side by side with their cited quotes, distinct principals and evidence roots. Approvals carry the exact payloadHash and are signed by your human or curator principal — never by an agent key.</p>
+        <h2 class="view__title">API Keys</h2>
+        <p class="view__sub">Mint scoped keys for agents, MCP clients, and applications.</p>
       </div>
+    </div>
+
+    <div class="key-reveal" id="key-reveal" hidden>
+      <div>
+        <p class="eyebrow">New key · shown once</p>
+        <code class="key-reveal__value" id="key-reveal-value"></code>
+        <p class="small muted" style="margin:6px 0 0">Shown once — copy it now.</p>
+      </div>
+      <div class="actions">
+        <button class="btn btn--accent btn--small" type="button" id="key-reveal-copy">Copy key</button>
+        <button class="btn btn--small" type="button" id="key-reveal-dismiss">Done</button>
+      </div>
+    </div>
+
+    <div class="keys-grid">
+      <section class="panel" aria-labelledby="key-create-title">
+        <div class="panel__head">
+          <h2 class="panel__title" id="key-create-title">Create key</h2>
+          <span class="badge badge--type">Least privilege</span>
+        </div>
+        <div class="panel__body" style="display:flex;flex-direction:column;gap:14px">
+          <label class="field">
+            <span class="field__label">Name</span>
+            <input id="key-name" class="input" placeholder="acme-website-readonly" autocomplete="off" spellcheck="false" />
+          </label>
+          <div class="toolbar">
+            <label class="field" style="flex:1 1 140px">
+              <span class="field__label">Role</span>
+              <select id="key-role" class="input">
+                <option value="read">read</option>
+                <option value="ingest">ingest</option>
+                <option value="write">write</option>
+                <option value="admin">admin</option>
+              </select>
+            </label>
+            <label class="field" style="flex:1 1 140px">
+              <span class="field__label">Scope access</span>
+              <select id="key-scope-mode" class="input">
+                <option value="all">All scopes</option>
+                <option value="current">Current scope</option>
+              </select>
+            </label>
+          </div>
+          <div class="toolbar">
+            <button class="btn btn--accent" type="button" id="key-create-btn">Create key</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="snippet-title">
+        <div class="panel__head">
+          <h2 class="panel__title" id="snippet-title">Connect an agent</h2>
+          <span class="badge badge--type">MCP · curl · SDK</span>
+        </div>
+        <div class="panel__body">
+          <div id="snippet-tabs" role="tablist" aria-label="Connection snippets"></div>
+          <pre id="snippet-code" class="snippet__code"></pre>
+          <div class="toolbar" style="margin-top:12px">
+            <button class="btn btn--small" type="button" id="snippet-copy">Copy snippet</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <section class="panel" aria-labelledby="keys-list-title">
+      <div class="panel__head">
+        <h2 class="panel__title" id="keys-list-title">Existing keys</h2>
+        <button class="btn btn--small" type="button" id="keys-refresh">Refresh</button>
+      </div>
+      <div class="panel__body">
+        <div id="keys-list"></div>
+      </div>
+    </section>
+  </section>
+
+  <section class="view" id="view-advanced" role="tabpanel" aria-labelledby="tab-advanced" tabindex="0" hidden>
+    <div class="view__head">
+      <div>
+        <h2 class="view__title">Advanced</h2>
+        <p class="view__sub">Governance and assurance surfaces: recall telemetry, curator approvals, audit verification and replica sync.</p>
+      </div>
+    </div>
+
+    <div class="auth-bar" aria-label="Auth settings">
+      <label class="field">
+        <span class="field__label">Agent API key</span>
+        <input id="api-key-input" class="input input--mono" type="password" autocomplete="off" spellcheck="false" placeholder="cortex_ro_…" aria-label="Agent API key" />
+      </label>
+      <label class="field">
+        <span class="field__label">Curator token</span>
+        <input id="curator-token-input" class="input input--mono" type="password" autocomplete="off" spellcheck="false" placeholder="human / curator key" aria-label="Curator token, separate from agent API keys" />
+      </label>
+      <div class="tier-badge" id="tier-badge" data-tier="unknown" role="status" aria-live="polite">
+        <span class="tier-badge__dot" aria-hidden="true"></span>
+        <span id="tier-badge-label">Models · syncing</span>
+      </div>
+    </div>
+
+    <div class="subtabs" role="tablist" aria-label="Advanced subviews">
+      <button class="subtabs__item is-active" type="button" role="tab" id="subtab-recall" data-subview="recall" aria-controls="subview-recall" aria-selected="true" tabindex="0">Recall Playground</button>
+      <button class="subtabs__item" type="button" role="tab" id="subtab-curator" data-subview="curator" aria-controls="subview-curator" aria-selected="false" tabindex="-1">Curator &amp; Claims</button>
+      <button class="subtabs__item" type="button" role="tab" id="subtab-audit" data-subview="audit" aria-controls="subview-audit" aria-selected="false" tabindex="-1">Audit &amp; Sync</button>
+    </div>
+
+    <section class="subview is-active" id="subview-recall" role="tabpanel" aria-labelledby="subtab-recall" tabindex="0">
+      <form class="panel" id="recall-form">
+        <div class="panel__head">
+          <h2 class="panel__title">Recall request</h2>
+          <span class="badge badge--type">POST /v1/recall</span>
+        </div>
+        <div class="panel__body">
+          <div class="toolbar">
+            <label class="field" style="flex:1 1 260px">
+              <span class="field__label">Query</span>
+              <input id="recall-query" class="input" placeholder="What should the institution remember?" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span class="field__label">k</span>
+              <input id="recall-k" class="input input--mono" type="number" min="1" max="50" value="8" />
+            </label>
+            <label class="field">
+              <span class="field__label">Max tokens</span>
+              <input id="recall-max-tokens" class="input input--mono" type="number" min="1" max="20000" value="2000" />
+            </label>
+            <label class="switch switch--sm">
+              <input id="recall-rerank" type="checkbox" />
+              <span class="switch__track" aria-hidden="true"></span>
+              <span class="switch__label">Rerank</span>
+            </label>
+            <button class="btn btn--accent" type="submit" id="recall-submit">Run recall</button>
+          </div>
+          <div class="time-travel" id="recall-time-travel" role="group" aria-label="Recall as-of time travel" style="margin-top:14px">
+            <span class="field__label">As of date</span>
+            <div class="pill-row" role="group" aria-label="As-of presets">
+              <button class="pill is-active" type="button" data-asof-target="recall" data-asof="now" aria-pressed="true">Now</button>
+              <button class="pill" type="button" data-asof-target="recall" data-asof="-7d" aria-pressed="false">−7d</button>
+              <button class="pill" type="button" data-asof-target="recall" data-asof="-30d" aria-pressed="false">−30d</button>
+              <button class="pill" type="button" data-asof-target="recall" data-asof="-1y" aria-pressed="false">−1y</button>
+            </div>
+            <div class="time-travel__row">
+              <input id="asof-date" class="input input--mono input--date" type="date" aria-label="Recall beliefs valid on this date" />
+              <label class="switch switch--sm">
+                <input id="recall-history" type="checkbox" />
+                <span class="switch__track" aria-hidden="true"></span>
+                <span class="switch__label">Include history</span>
+              </label>
+            </div>
+            <p class="asof-badge" id="asof-badge" data-state="live" role="status" aria-live="polite">Live · current knowledge</p>
+          </div>
+        </div>
+      </form>
+      <div id="recall-results"></div>
+      <div id="recall-telemetry" hidden></div>
+      <pre id="recall-fence" class="fence" hidden></pre>
+    </section>
+
+    <section class="subview" id="subview-curator" role="tabpanel" aria-labelledby="subtab-curator" tabindex="0" hidden>
       <div class="toolbar">
         <button class="btn" type="button" id="curator-refresh">Reload queue</button>
       </div>
-    </div>
-    <p class="eyebrow" id="curator-note"></p>
-    <div id="curator-groups"></div>
-  </section>
+      <p class="eyebrow" id="curator-note"></p>
+      <div id="curator-groups"></div>
+    </section>
 
-  <section class="view" id="view-recall" role="tabpanel" aria-labelledby="tab-recall" tabindex="0" hidden>
-    <div class="view__head">
-      <div>
-        <p class="eyebrow">03 / RECALL &amp; 5-ARM TELEMETRY</p>
-        <h2 class="view__title">Ask the graph.</h2>
-        <p class="view__sub">Evidence-first retrieval with labelled beliefs, honest abstention, per-arm telemetry and the exact &lt;cortex_data_only&gt; envelope an agent receives. Pick an <span class="mono">AS OF DATE</span> to recall what the institution knew then — bi-temporal time travel, not a database snapshot.</p>
-      </div>
-    </div>
-    <form class="panel" id="recall-form">
-      <div class="panel__head">
-        <h2 class="panel__title">Recall request</h2>
-        <span class="badge badge--type">POST /v1/recall</span>
-      </div>
-      <div class="panel__body">
-        <div class="toolbar">
-          <label class="field" style="flex:1 1 280px">
-            <span class="field__label">Query</span>
-            <input id="recall-query" class="input" placeholder="what should the institution remember?" autocomplete="off" />
-          </label>
-          <label class="field">
-            <span class="field__label">k</span>
-            <input id="recall-k" class="input input--mono" type="number" min="1" max="50" value="8" />
-          </label>
-          <label class="field">
-            <span class="field__label">Max tokens</span>
-            <input id="recall-max-tokens" class="input input--mono" type="number" min="1" max="20000" value="2000" />
-          </label>
-          <div class="time-travel" id="recall-time-travel" role="group" aria-label="Recall as-of time travel">
-            <span class="field__label">As of date</span>
-            <div class="pill-row" role="group" aria-label="Recall as-of presets">
-              <button class="pill is-active" type="button" data-asof-target="recall" data-asof="now" aria-pressed="true">NOW</button>
-              <button class="pill" type="button" data-asof-target="recall" data-asof="-7d" aria-pressed="false">−7D</button>
-              <button class="pill" type="button" data-asof-target="recall" data-asof="-30d" aria-pressed="false">−30D</button>
-              <button class="pill" type="button" data-asof-target="recall" data-asof="-1y" aria-pressed="false">−1Y</button>
-            </div>
-            <div class="time-travel__row">
-              <input id="recall-as-of" class="input input--mono input--date" type="date" aria-label="Recall beliefs valid on this date" />
-              <label class="toggle toggle--compact">
-                <input id="recall-history" type="checkbox" />
-                <span class="toggle__label">Include history</span>
-              </label>
-            </div>
-            <p class="asof-badge" id="recall-asof-badge" data-state="live" role="status" aria-live="polite">LIVE · CURRENT KNOWLEDGE</p>
-          </div>
-          <label class="field" style="flex-direction:row;align-items:center;gap:8px;padding-bottom:10px">
-            <input id="recall-rerank" type="checkbox" />
-            <span class="field__label" style="margin:0">Rerank</span>
-          </label>
-          <button class="btn btn--accent" type="submit" id="recall-submit">Run recall</button>
-        </div>
-      </div>
-    </form>
-    <div id="recall-results"></div>
-  </section>
-
-  <section class="view" id="view-audit" role="tabpanel" aria-labelledby="tab-audit" tabindex="0" hidden>
-    <div class="view__head">
-      <div>
-        <p class="eyebrow">04 / CRYPTOGRAPHIC AUDIT</p>
-        <h2 class="view__title">Verify the chain.</h2>
-        <p class="view__sub">Offline audit of the signed hash chain plus live swarm state: work orders, watches, intents, handoffs and database counters. Verification never mutates the graph — copy the signed receipt as JSON for a 1-click proof attachment.</p>
-      </div>
+    <section class="subview" id="subview-audit" role="tabpanel" aria-labelledby="subtab-audit" tabindex="0" hidden>
       <div class="toolbar">
-        <button class="btn btn--accent" type="button" id="verify-btn">Verify audit chain</button>
-        <button class="btn" type="button" id="audit-copy-proof">Copy audit proof JSON</button>
+        <span id="audit-verify-btn">
+          <button class="btn btn--accent" type="button" id="verify-btn">Verify audit chain</button>
+        </span>
+        <button class="btn" type="button" id="audit-copy-proof">Copy proof JSON</button>
       </div>
-    </div>
-    <section class="panel" id="sync-panel" aria-labelledby="sync-panel-title">
-      <div class="panel__head">
-        <h2 class="panel__title" id="sync-panel-title">Replica sync · signed bundles</h2>
-        <span class="badge badge--type">GET /v1/sync/export · POST /v1/sync/import</span>
-      </div>
-      <div class="panel__body sync-grid">
-        <div class="sync-col">
-          <h3 class="section-label">01 · Export preview</h3>
-          <p class="small muted">Signed <span class="mono">SyncBundle</span> for the active scope. Record and tombstone counts are shown, never endpoint URLs or keys.</p>
-          <div class="toolbar">
+
+      <section class="panel" id="sync-panel" aria-labelledby="sync-panel-title">
+        <div class="panel__head">
+          <h2 class="panel__title" id="sync-panel-title">Replica sync · signed bundles</h2>
+          <span class="badge badge--type">GET /v1/sync/export · POST /v1/sync/import</span>
+        </div>
+        <div class="panel__body sync-grid">
+          <div class="sync-col">
+            <h3 class="section-label">01 · Export preview</h3>
+            <p class="small muted">Signed <span class="mono">SyncBundle</span> for the active scope. Endpoint URLs and keys are never included.</p>
             <label class="field">
               <span class="field__label">Since seq</span>
               <input id="sync-since" class="input input--mono" type="number" min="0" step="1" value="0" />
             </label>
-            <button class="btn" type="button" id="sync-export">Preview export bundle</button>
+            <div class="toolbar">
+              <span id="sync-export-btn">
+                <button class="btn" type="button" id="sync-export">Preview export bundle</button>
+              </span>
+            </div>
+            <div id="sync-export-result" class="sync-result"></div>
           </div>
-          <div id="sync-export-result" class="sync-result"></div>
-        </div>
-        <div class="sync-col">
-          <h3 class="section-label">02 · Import peer bundle</h3>
-          <p class="small muted">Paste a <span class="mono">SyncBundle</span> from a peer replica. Tombstones win: deletions propagate before new records are accepted.</p>
-          <label class="field">
-            <span class="field__label">Peer bundle JSON</span>
-            <textarea id="sync-bundle" class="input input--mono" rows="7" spellcheck="false" placeholder='{"scopeId":"scope:private","evidence":[],"beliefs":[],"tombstones":[]}'></textarea>
-          </label>
-          <div class="toolbar">
-            <button class="btn btn--accent" type="button" id="sync-import">Import &amp; merge bundle</button>
-          </div>
-          <div id="sync-import-result" class="sync-result"></div>
-        </div>
-      </div>
-    </section>
-    <div id="audit-results"></div>
-  </section>
-
-  <section class="view" id="view-ingest" role="tabpanel" aria-labelledby="tab-ingest" tabindex="0" hidden>
-    <div class="view__head">
-      <div>
-        <p class="eyebrow">05 / BULK INGEST</p>
-        <h2 class="view__title">Bring the corpus in.</h2>
-        <p class="view__sub">Upload up to 2,000 files per batch (20 MB each, 250 MB per job) or point the daemon at an allowlisted server directory. The browser batches large selections into 100-file chunks automatically. Files are parsed to clean Markdown, chunked when long, and written as signed evidence in atomic batches of 100 — watch progress live, then refresh the graph to compare it with your team graph.</p>
-      </div>
-      <div class="toolbar">
-        <label class="toggle toggle--compact">
-          <input id="ingest-chunk" type="checkbox" />
-          <span class="toggle__label">Force chunking</span>
-        </label>
-        <button class="btn" type="button" id="ingest-refresh-graph">Refresh graph</button>
-      </div>
-    </div>
-
-    <section class="panel" aria-labelledby="graph-build-title">
-      <div class="panel__head">
-        <h2 class="panel__title" id="graph-build-title">Build knowledge graph</h2>
-        <span class="badge badge--type">POST /v1/graph/build</span>
-      </div>
-      <div class="panel__body">
-        <p class="small muted">Promotes the zero-LLM Auto-KG entities and co-occurrence relations into the visible graph. Every completed ingest builds the default head automatically; raise the caps here to grow a fuller graph (idempotent, safe to repeat).</p>
-        <div class="toolbar">
-          <label class="field" style="flex:1 1 160px">
-            <span class="field__label">Max entities</span>
-            <input id="graph-build-max-entities" class="input input--mono" type="number" min="1" step="100" value="2000" inputmode="numeric" autocomplete="off" aria-label="Maximum entities to promote" />
-          </label>
-          <label class="field" style="flex:1 1 160px">
-            <span class="field__label">Max relations</span>
-            <input id="graph-build-max-relations" class="input input--mono" type="number" min="0" step="1000" value="20000" inputmode="numeric" autocomplete="off" aria-label="Maximum relations to promote" />
-          </label>
-          <button class="btn btn--accent" type="button" id="graph-build-start">BUILD KNOWLEDGE GRAPH</button>
-        </div>
-        <div id="graph-build-result" class="sync-result"></div>
-      </div>
-    </section>
-
-    <div class="panel-grid">
-      <section class="panel" aria-labelledby="ingest-upload-title">
-        <div class="panel__head">
-          <h2 class="panel__title" id="ingest-upload-title">Browser upload</h2>
-          <span class="badge badge--type">POST /v1/ingest/batch</span>
-        </div>
-        <div class="panel__body">
-          <div class="dropzone" id="ingest-drop" role="button" tabindex="0" aria-label="Drop documents or activate to choose files">
-            <p class="dropzone__title">DROP DOCUMENTS HERE</p>
-            <p class="small muted">HTML · Markdown · CSV/TSV · DOCX · PPTX · EPUB · PDF · JSON/YAML · TXT</p>
-            <label class="btn btn--small" for="ingest-file-input">CHOOSE FILES / FOLDER</label>
-            <input id="ingest-file-input" class="visually-hidden" type="file" multiple webkitdirectory aria-label="Choose documents to ingest" />
-          </div>
-          <p class="dropzone__summary" id="ingest-selection" role="status" aria-live="polite">NO FILES SELECTED</p>
-          <div class="toolbar">
-            <button class="btn btn--accent" type="button" id="ingest-start" disabled>Start upload</button>
+          <div class="sync-col">
+            <h3 class="section-label">02 · Import peer bundle</h3>
+            <p class="small muted">Paste a <span class="mono">SyncBundle</span> from a peer replica. Tombstones win.</p>
+            <label class="field">
+              <span class="field__label">Peer bundle JSON</span>
+              <textarea id="sync-bundle-input" class="input input--mono" rows="7" spellcheck="false" placeholder='{"scopeId":"scope:private","evidence":[],"beliefs":[],"tombstones":[]}'></textarea>
+            </label>
+            <div class="toolbar">
+              <span id="sync-import-btn">
+                <button class="btn btn--accent" type="button" id="sync-import">Import &amp; merge bundle</button>
+              </span>
+            </div>
+            <div id="sync-import-result" class="sync-result"></div>
           </div>
         </div>
       </section>
 
-      <section class="panel" aria-labelledby="ingest-dir-title">
-        <div class="panel__head">
-          <h2 class="panel__title" id="ingest-dir-title">Server-side directory</h2>
-          <span class="badge badge--type">POST /v1/ingest/dir</span>
-        </div>
-        <div class="panel__body">
-          <label class="field">
-            <span class="field__label">Allowlisted directory</span>
-            <input id="ingest-dir-path" class="input input--mono" value="/data/imports" spellcheck="false" autocomplete="off" aria-label="Server directory to ingest" />
-          </label>
-          <p class="small muted">Allowed roots: <span class="mono">/data</span>, <span class="mono">/data/imports</span> and <span class="mono">CORTEX_INGEST_DIR</span>. Files are walked recursively (dotfiles skipped).</p>
-          <div class="toolbar">
-            <button class="btn btn--accent" type="button" id="ingest-dir-start">Ingest directory</button>
+      <div id="sync-result" class="sync-result"></div>
+      <div id="sync-receipts"></div>
+
+      <div class="sync-grid">
+        <section class="panel" aria-labelledby="swarm-work-title">
+          <div class="panel__head">
+            <h2 class="panel__title" id="swarm-work-title">Swarm work orders</h2>
+            <span class="badge badge--type">IDs</span>
           </div>
-        </div>
-      </section>
-    </div>
+          <div class="panel__body" id="swarm-work"></div>
+        </section>
+        <section class="panel" aria-labelledby="swarm-watch-title">
+          <div class="panel__head">
+            <h2 class="panel__title" id="swarm-watch-title">Swarm watches</h2>
+            <span class="badge badge--type">IDs</span>
+          </div>
+          <div class="panel__body" id="swarm-watch"></div>
+        </section>
+      </div>
 
-    <section class="panel" aria-labelledby="ingest-progress-title">
-      <div class="panel__head">
-        <h2 class="panel__title" id="ingest-progress-title">Job progress</h2>
-        <span class="badge badge--type" id="ingest-job-badge">IDLE</span>
-      </div>
-      <div class="panel__body">
-        <div class="progress" id="ingest-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Ingest progress">
-          <span class="progress__bar" id="ingest-progress-bar"></span>
-        </div>
-        <p class="small muted" id="ingest-progress-label" role="status" aria-live="polite">NO JOB RUNNING</p>
-        <div id="ingest-results"></div>
-      </div>
-    </section>
-
-    <section class="panel" aria-labelledby="ingest-jobs-title">
-      <div class="panel__head">
-        <h2 class="panel__title" id="ingest-jobs-title">Recent jobs</h2>
-        <span class="badge badge--type">GET /v1/ingest/jobs</span>
-      </div>
-      <div class="panel__body" id="ingest-jobs"></div>
+      <div id="audit-results"></div>
     </section>
   </section>
+
 </main>
 
 <footer class="footer">
@@ -489,7 +600,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
 
 <dialog class="dialog" id="confirm-dialog" aria-labelledby="confirm-title">
   <form method="dialog" class="dialog__form">
-    <p class="eyebrow" id="confirm-eyebrow">SIGNED ACTION</p>
+    <p class="eyebrow" id="confirm-eyebrow">Confirm</p>
     <h2 class="dialog__title" id="confirm-title">Confirm</h2>
     <div class="dialog__body" id="confirm-body"></div>
     <label class="field" id="confirm-reason-wrap" hidden>
@@ -498,10 +609,42 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     </label>
     <div class="dialog__actions">
       <button class="btn" type="button" id="confirm-cancel">Cancel</button>
-      <button class="btn btn--danger" type="button" id="confirm-accept">Confirm</button>
+      <button class="btn btn--danger" type="button" id="confirm-ok">Confirm</button>
     </div>
   </form>
 </dialog>
+
+<div hidden aria-hidden="true">
+  <span id="connection-status" data-state="idle"><span id="connection-text"></span></span>
+  <span id="model-tier" data-tier="unknown"><span id="model-tier-label"></span></span>
+  <input id="curator-token" type="password" tabindex="-1" aria-hidden="true" />
+  <datalist id="scope-list"></datalist>
+  <input id="entity-search" tabindex="-1" aria-hidden="true" />
+  <div id="graph-asof-results"></div>
+  <div id="cluster-panel">
+    <span id="cluster-mode-badge"></span>
+    <div id="cluster-summary"></div>
+  </div>
+  <input id="recall-as-of" type="date" tabindex="-1" aria-hidden="true" />
+  <span id="recall-asof-badge" data-state="live"></span>
+  <div id="sync-bundle"></div>
+  <button id="confirm-accept" type="button"></button>
+  <div id="ingest-drop"></div>
+  <input id="ingest-file-input" type="file" multiple webkitdirectory tabindex="-1" aria-hidden="true" />
+  <span id="ingest-selection"></span>
+  <input id="ingest-chunk" type="checkbox" tabindex="-1" aria-hidden="true" />
+  <button id="ingest-start" type="button"></button>
+  <button id="ingest-dir-start" type="button"></button>
+  <input id="ingest-dir-path" tabindex="-1" aria-hidden="true" />
+  <button id="ingest-refresh-graph" type="button"></button>
+  <div id="ingest-results"></div>
+  <div id="ingest-progress"><span id="ingest-progress-bar"></span></div>
+  <span id="ingest-job-badge"></span>
+  <span id="ingest-progress-label"></span>
+  <div id="ingest-jobs"></div>
+  <button id="graph-build-start" type="button"></button>
+  <div id="graph-build-result"></div>
+</div>
 
 <script type="application/json" id="cortex-inspector-config">${config}</script>
 <script nonce="${nonce}">${INSPECTOR_CLIENT_JS}</script>

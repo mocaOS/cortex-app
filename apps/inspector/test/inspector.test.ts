@@ -27,9 +27,17 @@ import {
   sanitizeModelId,
 } from "../src/telemetry.ts";
 import { INSPECTOR_CLIENT_JS } from "../src/client/index.ts";
+import { CLIENT_CORE } from "../src/client/core.ts";
 import { AS_OF_PRESET_KEYS, CLIENT_ASOF } from "../src/client/asof.ts";
 import { CLIENT_MEDIA, SAFE_IMAGE_MIMES } from "../src/client/media.ts";
 import { CLIENT_OKF } from "../src/client/okf.ts";
+import { CLIENT_DOCUMENTS } from "../src/client/documents.ts";
+import { CLIENT_GRAPH } from "../src/client/graph.ts";
+import { CLIENT_KEYS } from "../src/client/keys.ts";
+import { CLIENT_PROVENANCE } from "../src/client/provenance.ts";
+import { CLIENT_CURATOR } from "../src/client/curator.ts";
+import { CLIENT_RECALL } from "../src/client/recall.ts";
+import { CLIENT_AUDIT } from "../src/client/audit.ts";
 
 /** Evaluate the exact shipped client functions (they are plain JS strings). */
 function evalClientModule<T>(source: string, names: string[]): T {
@@ -58,20 +66,26 @@ describe("renderInspectorHtml", () => {
     expect(html.trimEnd().endsWith("</html>")).toBe(true);
   });
 
-  test("contains all five interactive views and tab controls", () => {
+  test("contains the four calm top-level views with documents active first", () => {
     const html = renderInspectorHtml({ nonce: "nonce-views" });
-    for (const view of ["graph", "curator", "recall", "audit", "ingest"]) {
+    for (const view of ["documents", "graph", "keys", "advanced"]) {
       expect(html).toContain(`id="view-${view}"`);
       expect(html).toContain(`data-view="${view}"`);
       expect(html).toContain(`aria-controls="view-${view}"`);
     }
     expect(html).toContain('role="tablist"');
-    expect((html.match(/<section class="view[^"]*" id="view-/gu) ?? []).length).toBe(5);
+    expect((html.match(/<section class="view[^"]*" id="view-/gu) ?? []).length).toBe(4);
+    expect(html).toContain('<section class="view is-active" id="view-documents"');
+    expect(html.indexOf('data-view="documents"')).toBeLessThan(html.indexOf('data-view="graph"'));
+    expect(INSPECTOR_CLIENT_JS).toContain("activateView('documents')");
+    for (const sub of ["recall", "curator", "audit"]) {
+      expect(html).toContain(`id="subview-${sub}"`);
+      expect(html).toContain(`data-subview="${sub}"`);
+    }
     expect(html).toContain('id="provenance-body"');
     expect(html).toContain('id="curator-groups"');
     expect(html).toContain('id="recall-results"');
     expect(html).toContain('id="audit-results"');
-    expect(html).toContain('id="ingest-results"');
   });
 
   test("references every Cortex v2 HTTP route it uses", () => {
@@ -79,8 +93,17 @@ describe("renderInspectorHtml", () => {
     for (const route of [
       "/health",
       "/v1/recall",
-      "/v1/graph",
       "/v1/scopes",
+      "/v1/documents",
+      "/v1/sources/github",
+      "/v1/graph/core",
+      "/v1/graph/neighborhood",
+      "/v1/graph/entity",
+      "/v1/graph/build",
+      "/v1/keys",
+      "/v1/ingest/batch",
+      "/v1/ingest/dir",
+      "/v1/ingest/status",
       "/v1/work",
       "/v1/verify",
       "/v1/forget",
@@ -100,7 +123,7 @@ describe("renderInspectorHtml", () => {
     expect(html).not.toContain("<script src=");
     expect(html).toContain("fonts.googleapis.com");
     expect(html).toContain('font-family: var(--sans)');
-    expect(html).toContain("Inter Tight");
+    expect(html).toContain("Inter");
   });
 
   test("includes accessibility scaffolding", () => {
@@ -138,6 +161,27 @@ describe("renderInspectorHtml", () => {
     expect(html).not.toContain("innerHTML");
     expect(html).toContain("document.createElement");
     expect(html).toContain("textContent");
+  });
+
+  test("renders the official Cortex banner logo from a bundled data URI", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-logo" });
+    expect(html).toContain('class="brand__logo"');
+    expect(html).toContain('src="data:image/png;base64,');
+    expect(html).toContain('alt="Cortex"');
+    expect(html).not.toContain('class="brand__logo" src="http');
+  });
+
+  test("ships zero inline handlers and one nonce-guarded inline script", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-inline" });
+    expect(html).not.toContain("onclick=");
+    expect(html).not.toContain("onload=");
+    expect(html).not.toContain("onerror=");
+    expect(scriptTags(html)).toHaveLength(2);
+    expect(html).toContain('<script nonce="nonce-inline">');
+    expect(html).toContain("bindAuthInputs");
+    expect(html).toContain("bindDocuments");
+    expect(html).toContain("bindGraphControls");
+    expect(html).toContain("bindKeys");
   });
 
   test("embeds the curator queue as an off-agent surface", () => {
@@ -300,16 +344,12 @@ describe("createInspectorHandler", () => {
 });
 
 describe("community cluster highlighting", () => {
-  test("ships the Group by Community toggle and sidebar summary", () => {
+  test("keeps the legacy cluster panel wired but hidden in the calm graph view", () => {
     const html = renderInspectorHtml({ nonce: "nonce-clusters" });
-    expect(html).toContain('id="graph-communities"');
-    expect(html).toContain("Group by community / cluster");
     expect(html).toContain('id="cluster-panel"');
     expect(html).toContain('id="cluster-summary"');
     expect(html).toContain('id="cluster-mode-badge"');
-    expect(html).toContain("computeClusters");
     expect(html).toContain("renderClusterSummary");
-    expect(html).toContain("fitCluster");
   });
 
   test("connected components become clusters and isolates stay singleton", () => {
@@ -457,15 +497,13 @@ describe("model tier telemetry", () => {
 });
 
 describe("bi-temporal time-travel controls", () => {
-  test("renders AS OF controls in the Graph Explorer and Recall Playground heads", () => {
+  test("renders AS OF controls in the Recall Playground and keeps graph as-of host", () => {
     const html = renderInspectorHtml({ nonce: "nonce-asof" });
-    for (const target of ["graph", "recall"]) {
-      expect(html).toContain(`id="${target}-time-travel"`);
-      expect(html).toContain(`id="${target}-as-of"`);
-      expect(html).toContain(`id="${target}-history"`);
-      expect(html).toContain(`id="${target}-asof-badge"`);
-      expect(html).toContain(`data-asof-target="${target}"`);
-    }
+    const recall = ["recall-time-travel", "recall-as-of", "recall-history", "recall-asof-badge"];
+    for (const id of recall) expect(html).toContain(`id="${id}"`);
+    expect(html).toContain('data-asof-target="recall"');
+    expect(html).toContain('id="asof-date"');
+    expect(html).toContain('id="asof-badge"');
     expect(html).toContain('id="graph-asof-results"');
     for (const preset of AS_OF_PRESET_KEYS) expect(html).toContain(`data-asof="${preset}"`);
     expect(html).toContain('type="date"');
@@ -476,8 +514,7 @@ describe("bi-temporal time-travel controls", () => {
   test("scrubs forward asOfValid + includeHistory to /v1/recall", () => {
     expect(INSPECTOR_CLIENT_JS).toContain("asOfValid");
     expect(INSPECTOR_CLIENT_JS).toContain("includeHistory");
-    expect(INSPECTOR_CLIENT_JS).toContain("recallBody.asOfValid = asOf");
-    expect(INSPECTOR_CLIENT_JS).toContain("seedBody.asOfValid = asOf");
+    expect(INSPECTOR_CLIENT_JS).toContain("payload.asOfValid = parsed");
     expect(INSPECTOR_CLIENT_JS).toContain("scrubGraphAsOf");
     expect(INSPECTOR_CLIENT_JS).toContain("renderGraphAsOfSummary");
     expect(INSPECTOR_CLIENT_JS).toContain("WHAT THE ORGANIZATION KNEW AS OF");
@@ -620,7 +657,7 @@ describe("1-click audit proof copy", () => {
   test("the Audit Dashboard exposes a signed receipt copy control", () => {
     const html = renderInspectorHtml({ nonce: "nonce-proof" });
     expect(html).toContain('id="audit-copy-proof"');
-    expect(html).toContain("Copy audit proof JSON");
+    expect(html).toContain("Copy proof JSON");
     expect(INSPECTOR_CLIENT_JS).toContain("state.auditProof");
     expect(INSPECTOR_CLIENT_JS).toContain("COPY AUDIT PROOF JSON");
     expect(INSPECTOR_CLIENT_JS).toContain("verifyAuditChain");
@@ -637,6 +674,192 @@ describe("1-click audit proof copy", () => {
   });
 });
 
+describe("API keys view", () => {
+  test("mints least-privilege keys with a one-time reveal and agent snippets", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-keys" });
+    for (const id of [
+      "key-name",
+      "key-role",
+      "key-scope-mode",
+      "key-create-btn",
+      "key-reveal",
+      "key-reveal-value",
+      "key-reveal-copy",
+      "key-reveal-dismiss",
+      "snippet-tabs",
+      "snippet-code",
+      "snippet-copy",
+      "keys-list",
+      "keys-refresh",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    for (const role of ["read", "ingest", "write", "admin"]) {
+      expect(html).toContain(`<option value="${role}">${role}</option>`);
+    }
+    expect(html).toContain("Shown once");
+    expect(html).toContain("MCP · curl · SDK");
+    expect(INSPECTOR_CLIENT_JS).toContain("/v1/keys");
+    expect(INSPECTOR_CLIENT_JS).toContain("headers['x-api-key'] = key");
+    expect(CLIENT_KEYS).toContain("loadKeys");
+    expect(CLIENT_KEYS).not.toContain(".innerHTML");
+  });
+});
+
+describe("advanced view preserves governance surfaces", () => {
+  test("keeps recall, curator, audit and as-of ids inside view-advanced", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-advanced" });
+    expect(html).toContain('id="api-key-input"');
+    expect(html).toContain('id="curator-token-input"');
+    expect(html).toContain('id="tier-badge"');
+    for (const id of [
+      "recall-form",
+      "recall-query",
+      "recall-k",
+      "recall-results",
+      "recall-telemetry",
+      "recall-fence",
+      "asof-date",
+      "asof-badge",
+      "curator-groups",
+      "curator-refresh",
+      "audit-verify-btn",
+      "audit-results",
+      "swarm-work",
+      "swarm-watch",
+      "sync-export-btn",
+      "sync-import-btn",
+      "sync-bundle-input",
+      "sync-result",
+      "sync-receipts",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    const advanced = html.slice(html.indexOf('id="view-advanced"'));
+    for (const marker of ["Recall Playground", "Curator &amp; Claims", "Audit &amp; Sync"]) {
+      expect(advanced).toContain(marker);
+    }
+  });
+});
+
+describe("client core helpers", () => {
+  function installFakeDom(elements: Record<string, unknown> = {}): () => void {
+    const global = globalThis as { document?: unknown };
+    const saved = global.document;
+    global.document = {
+      getElementById: (id: string) => (elements[id] as unknown) ?? null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: () => ({
+        appendChild() {},
+        removeChild() {},
+        setAttribute() {},
+        className: "",
+        textContent: "",
+        style: {},
+      }),
+    };
+    return () => {
+      global.document = saved;
+    };
+  }
+
+  function evalCore<T>(names: string[]): T {
+    const picks = names.map((name) => `${name}: ${name}`).join(", ");
+    const body = `return ${CLIENT_CORE.trim()}\n  return { ${picks} };\n})();`;
+    return new Function(body)() as T;
+  }
+
+  test("state defaults to documents/recall with empty caches", () => {
+    const restore = installFakeDom();
+    try {
+      const core = evalCore<{
+        state: Record<string, unknown>;
+      }>(["state"]);
+      expect(core.state.view).toBe("documents");
+      expect(core.state.subview).toBe("recall");
+      expect(core.state.coreGraph).toBeNull();
+      expect(core.state.graph).toBeNull();
+      expect(core.state.scopes).toEqual([]);
+    } finally {
+      restore();
+    }
+  });
+
+  test("pure formatting helpers stay honest about empty values", () => {
+    const restore = installFakeDom();
+    try {
+      const core = evalCore<{
+        formatBytes: (bytes: unknown) => string;
+        formatUptime: (ms: unknown) => string;
+        shortId: (id: unknown) => string;
+        enc: (value: unknown) => string;
+        formatTime: (ms: unknown) => string;
+      }>(["formatBytes", "formatUptime", "shortId", "enc", "formatTime"]);
+      expect(core.formatBytes(0)).toBe("0 B");
+      expect(core.formatBytes(1536)).toBe("1.5 KB");
+      expect(core.formatBytes(2 * 1024 * 1024)).toBe("2.0 MB");
+      expect(core.formatUptime(61_000)).toBe("1m 01s");
+      expect(core.formatUptime(-1)).toBe("—");
+      expect(core.shortId("")).toBe("");
+      expect(core.shortId("a".repeat(40)).length).toBeLessThan(20);
+      expect(core.enc("a b")).toBe("a%20b");
+      expect(core.formatTime(null)).toBe("—");
+    } finally {
+      restore();
+    }
+  });
+
+  test("request sends the api key always and the curator token only on demand", async () => {
+    const restore = installFakeDom({
+      "api-key-input": { value: "cortex_ro_live" },
+      "curator-token-input": { value: "curator-secret" },
+    });
+    const calls: Array<{ url: string; init: Record<string, unknown> }> = [];
+    const savedFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string, init: Record<string, unknown>) => {
+      calls.push({ url, init });
+      return { ok: true, status: 200, text: async () => "{}" };
+    }) as unknown as typeof fetch;
+    try {
+      const core = evalCore<{
+        request: (path: string, options?: Record<string, unknown>) => Promise<unknown>;
+      }>(["request"]);
+      await core.request("/v1/keys/1", { method: "DELETE" });
+      const first = calls[0]!;
+      const firstHeaders = first.init.headers as Record<string, string>;
+      expect(first.url).toBe("/v1/keys/1");
+      expect(first.init.method).toBe("DELETE");
+      expect(firstHeaders["x-api-key"]).toBe("cortex_ro_live");
+      expect(firstHeaders["x-curator-token"]).toBeUndefined();
+
+      await core.request("/v1/approve", { body: { beliefId: "b1" }, curator: true });
+      const second = calls[1]!;
+      const secondHeaders = second.init.headers as Record<string, string>;
+      expect(second.init.method).toBe("POST");
+      expect(secondHeaders["x-curator-token"]).toBe("curator-secret");
+      expect(second.init.body).toBe('{"beliefId":"b1"}');
+    } finally {
+      globalThis.fetch = savedFetch;
+      restore();
+    }
+  });
+
+  test("confirmAction resolves a boolean through the shared dialog", async () => {
+    const restore = installFakeDom();
+    try {
+      const core = evalCore<{
+        confirmAction: (title: string, lines: string[], ok: string) => Promise<boolean>;
+      }>(["confirmAction"]);
+      const result = core.confirmAction("Delete?", ["one"], "Delete");
+      expect(result).toBeInstanceOf(Promise);
+      expect(await result).toBe(true);
+    } finally {
+      restore();
+    }
+  });
+});
+
 describe("client runtime hygiene", () => {
   test("the shipped client bundle passes node --check", () => {
     const dir = mkdtempSync(join(tmpdir(), "cortex-inspector-"));
@@ -649,6 +872,24 @@ describe("client runtime hygiene", () => {
       expect(result.status).toBe(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("every composed client module avoids innerHTML assignments", () => {
+    for (const source of [
+      CLIENT_CORE,
+      CLIENT_ASOF,
+      CLIENT_MEDIA,
+      CLIENT_OKF,
+      CLIENT_DOCUMENTS,
+      CLIENT_GRAPH,
+      CLIENT_KEYS,
+      CLIENT_PROVENANCE,
+      CLIENT_CURATOR,
+      CLIENT_RECALL,
+      CLIENT_AUDIT,
+    ]) {
+      expect(source).not.toContain(".innerHTML");
     }
   });
 });
