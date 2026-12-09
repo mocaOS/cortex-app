@@ -130,6 +130,14 @@
         "@mocaos/cortex-worker": "workspace:*",
       },
     },
+    "evals/tier-ladder": {
+      "name": "@mocaos/cortex-tier-ladder",
+      "version": "2.0.0-alpha.1",
+      "dependencies": {
+        "@mocaos/cortex-core": "workspace:*",
+        "@mocaos/cortex-worker": "workspace:*",
+      },
+    },
     "ops/recovery": {
       "name": "@mocaos/cortex-recovery",
       "version": "2.0.0-alpha.1",
@@ -607,6 +615,8 @@
     "@mocaos/cortex-storage-postgres": ["@mocaos/cortex-storage-postgres@workspace:packages/storage-postgres"],
 
     "@mocaos/cortex-sync": ["@mocaos/cortex-sync@workspace:packages/sync"],
+
+    "@mocaos/cortex-tier-ladder": ["@mocaos/cortex-tier-ladder@workspace:evals/tier-ladder"],
 
     "@mocaos/cortex-worker": ["@mocaos/cortex-worker@workspace:packages/worker"],
 
