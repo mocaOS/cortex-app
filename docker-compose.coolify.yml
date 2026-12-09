@@ -7,7 +7,7 @@ services:
       dockerfile: deploy/coolify/Dockerfile.cortex
     restart: unless-stopped
     ports:
-      - "${CORTEX_PORT_MAPPING:-18787}:8787"
+      - "${CORTEX_PORT_MAPPING:-18788}:8787"
     volumes:
       - cortex-v2-data:/data
       - ${CORTEX_IMPORT_DIR:-/data/cortex-imports}:/data/imports:ro
