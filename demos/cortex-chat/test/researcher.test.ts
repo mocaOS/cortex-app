@@ -95,7 +95,28 @@ const RECALL_ITEMS: Json[] = [
   recallItem("ev_stub", TRANSCRIPT_URI, "---", 0.6),
 ];
 
-async function startMockCortex(): Promise<Harness & {
+const ENTITY_DESCRIPTION =
+  "Founder and director of the Museum of Crypto Art, and an early collector of on-chain art.";
+const COMMUNITY_SUMMARY =
+  "A close-knit scene of early crypto-art collectors, artists and curators. Colborn Bell and the Museum of Crypto Art sit at its centre, alongside artists such as XCOPY. The community grew through relationships, residencies and physical shows rather than auctions.";
+
+const BELIEF_ITEM: Json = {
+  id: "belief_moca",
+  type: "belief",
+  scopeId: "scope:test",
+  score: 0.9,
+  content: "Colborn Bell founded the Museum of Crypto Art.",
+  instruction: false,
+  contentHash: "hash_belief_moca",
+  integrity: "verified_internal",
+  recordedAt: Date.UTC(2026, 0, 1),
+  standing: "corroborated",
+  claimKey: "moca.founder",
+};
+
+async function startMockCortex(
+  options: { recallItems?: Json[] } = {},
+): Promise<Harness & {
   recallQueries: string[];
   entityQueries: string[];
   bySourceCalls: string[];
@@ -127,16 +148,36 @@ async function startMockCortex(): Promise<Harness & {
       if (url.pathname === "/v1/recall" && req.method === "POST") {
         const body = (await req.json()) as Json;
         seen.recallQueries.push(String(body.query ?? ""));
-        return jsonResponse({ status: "ok", items: RECALL_ITEMS });
+        return jsonResponse({ status: "ok", items: options.recallItems ?? RECALL_ITEMS });
       }
       if (url.pathname === "/v1/graph/entity") {
         const q = url.searchParams.get("q") ?? "";
         seen.entityQueries.push(q);
         return jsonResponse({
-          entity: { id: "ent_colborn", name: "Colborn Bell", kind: "person" },
-          neighbors: [
-            { id: "ent_moca", name: "Museum of Crypto Art", weight: 0.82 },
-            { id: "ent_punks", name: "CryptoPunks", weight: 0.61 },
+          matches: [
+            {
+              id: "ent_colborn",
+              name: "Colborn Bell",
+              kind: "Person",
+              description: ENTITY_DESCRIPTION,
+              aliases: ["MOCA"],
+              neighbors: [
+                {
+                  id: "ent_moca",
+                  name: "Museum of Crypto Art",
+                  weight: 0.82,
+                  predicate: "FOUNDED",
+                  description: "Co-founded MOCA in 2020.",
+                },
+                {
+                  id: "ent_punks",
+                  name: "CryptoPunks",
+                  weight: 0.61,
+                  predicate: "COLLECTED",
+                  description: "Began collecting CryptoPunks in 2017.",
+                },
+              ],
+            },
           ],
           documents: [
             { sourceUri: TRANSCRIPT_URI, evidenceCount: 4 },
@@ -167,11 +208,12 @@ async function startMockCortex(): Promise<Harness & {
         seen.communityQueries.push(url.searchParams.get("q") ?? "");
         return jsonResponse({
           success: true,
-          communities: [
+          matches: [
             {
               id: "community:nft-art",
               label: "NFT art collecting",
               size: 12,
+              summary: COMMUNITY_SUMMARY,
               entityNames: ["Colborn Bell", "Museum of Crypto Art", "XCOPY"],
             },
           ],
@@ -226,6 +268,7 @@ async function startMockLlm(): Promise<Harness & {
               call("knowledge_search", {
                 queries: ["Colborn Bell", "Museum of Crypto Art collecting"],
               }),
+              call("community_search", { query: "NFT art collecting scene" }),
             ];
         return jsonResponse({
           choices: [
@@ -436,6 +479,37 @@ describe("multi-turn researcher + writer", () => {
     expect(writerContent).toContain("Museum of Crypto Art");
     expect(writerRequest.stream).toBe(true);
 
+    // Tier-D enrichment reaches the researcher tool loop deterministically.
+    expect(llm.researchRequests.length).toBeGreaterThanOrEqual(2);
+    const toolText = (llm.researchRequests[1]!.messages as Json[])
+      .filter((message) => message.role === "tool")
+      .map((message) => String(message.content))
+      .join("\n");
+    expect(toolText).toContain("Entity match: Colborn Bell [Person]");
+    expect(toolText).toContain("aliases: MOCA");
+    expect(toolText).toContain("--[FOUNDED]--> Museum of Crypto Art");
+    expect(toolText).toContain("NFT art collecting");
+    expect(toolText).toContain(COMMUNITY_SUMMARY.slice(0, 40));
+
+    // ... and the Streaming Writer receives rich graph + community blocks.
+    expect(writerContent).toContain("=== Knowledge Graph Context ===");
+    expect(writerContent).toContain("[Person]");
+    expect(writerContent).toContain("aliases: MOCA");
+    expect(writerContent).toContain("FOUNDED");
+    expect(writerContent).toContain(ENTITY_DESCRIPTION.slice(0, 40));
+    expect(writerContent).toContain("=== Thematic Communities ===");
+    expect(writerContent).toContain(COMMUNITY_SUMMARY.slice(0, 40));
+    const knowledgeBlock = writerContent.slice(
+      writerContent.indexOf("=== Knowledge Graph Context ==="),
+      writerContent.indexOf("=== Entity Graph Context ==="),
+    );
+    expect(knowledgeBlock.length).toBeLessThanOrEqual(2_401);
+    const communityBlock = writerContent.slice(
+      writerContent.indexOf("=== Thematic Communities ==="),
+      writerContent.indexOf("=== Evidence ==="),
+    );
+    expect(communityBlock.length).toBeLessThanOrEqual(1_601);
+
     // Writer tokens streamed as content frames with inline citations.
     const contentFrames = frames.filter((frame) => typeof frame.content === "string");
     expect(contentFrames.length).toBeGreaterThan(1);
@@ -479,6 +553,35 @@ describe("multi-turn researcher + writer", () => {
     const last = frames[frames.length - 1]!;
     expect(last.done.mode).toBe("remote");
     expect(last.done.nothingKnown).toBeUndefined();
+  });
+
+  test("recalled beliefs keep type and standing on emitted sources", async () => {
+    const cortex = await startMockCortex({
+      recallItems: [...RECALL_ITEMS, BELIEF_ITEM],
+    });
+    const frames: Frame[] = [];
+    for await (const frame of runRemoteResearch({
+      cortexUrl: cortex.url,
+      scopeId: "scope:test",
+      scopeName: "Test Scope",
+      query: "Who founded the Museum of Crypto Art?",
+      mode: "deep",
+      history: [],
+      env: {},
+    })) {
+      frames.push(frame as Frame);
+    }
+    const sourceFrame = frames.find((frame) => frame.sources);
+    expect(sourceFrame).toBeDefined();
+    const sources = sourceFrame!.sources as Json[];
+    const belief = sources.find((source) => source.id === "belief_moca");
+    expect(belief).toBeDefined();
+    expect(belief!.type).toBe("belief");
+    expect(belief!.standing).toBe("corroborated");
+    expect(belief!.claimKey).toBe("moca.founder");
+    const trace = frames.find((frame) => frame.cortex_trace)!.cortex_trace;
+    expect(trace.beliefCount).toBeGreaterThanOrEqual(1);
+    expect(trace.evidenceCount).toBeGreaterThanOrEqual(1);
   });
 
   test("writer gracefully chunks a non-streaming JSON reply", async () => {

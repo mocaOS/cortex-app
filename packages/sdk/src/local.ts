@@ -15,6 +15,7 @@ import {
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   generateKeypair,
+  reembedScopeVectors,
 } from "@mocaos/cortex-core";
 import type {
   ApprovalResult,
@@ -42,6 +43,7 @@ import type {
   RecallRequest,
   RecallResponse,
   RebuildResult,
+  ReembedProgress,
   ScopeDocumentsResult,
   ScopeRecord,
   SyncBundle,
@@ -71,6 +73,7 @@ import {
   type LookupEntityOptions,
   type RecallInput,
   type RecordInput,
+  type ReembedScopeOptions,
   type WatchInput,
 } from "./types.ts";
 
@@ -300,6 +303,28 @@ export class LocalCortexClient implements CortexClientInterface {
 
   async why(beliefId: string, scopeId?: string): Promise<WhyNode | undefined> {
     return this.engine.graphInspect(scopeId ?? this.defaultScopeId, { beliefId }).why;
+  }
+
+  // ---- vector backfill ----
+
+  /**
+   * Backfill vectors for every active evidence row and belief in a scope.
+   *
+   * Resumable: rows already stamped with the current embedder id (and
+   * dimension) are skipped unless `force` is set. Delegates to the same
+   * `reembedScopeVectors()` the daemon's `POST /v1/reembed` job runs.
+   */
+  async reembedScope(options: ReembedScopeOptions = {}): Promise<ReembedProgress> {
+    const { scopeId, concurrency, batchSize, force } = options;
+    return reembedScopeVectors({
+      gateway: this.engine.writeGateway,
+      embedder: this.engine.embedder,
+      scopeId: scopeId ?? this.defaultScopeId,
+      resolveEvidenceContent: (id, raw) => raw ?? this.engine.getEvidence(id)?.content ?? null,
+      ...(concurrency !== undefined ? { concurrency } : {}),
+      ...(batchSize !== undefined ? { batchSize } : {}),
+      ...(force !== undefined ? { force } : {}),
+    });
   }
 
   // ---- scopes ----

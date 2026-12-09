@@ -165,6 +165,22 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     <select id="scope-input" class="scope-select" aria-label="Active scope">
       <option value="scope:private">scope:private</option>
     </select>
+    <button class="stack-lights" id="stack-lights" type="button" aria-expanded="false" aria-controls="stack-drawer" aria-label="Stack capabilities">
+      <span class="light" id="light-rerank" data-active="false">
+        <span class="light__dot" aria-hidden="true"></span>
+        <span class="light__label">Rerank</span>
+        <span class="light__tag" id="light-rerank-mode">Off</span>
+      </span>
+      <span class="light" id="light-embeddings" data-active="false">
+        <span class="light__dot" aria-hidden="true"></span>
+        <span class="light__label">Embeddings</span>
+      </span>
+      <span class="light" id="light-llm" data-active="false">
+        <span class="light__dot" aria-hidden="true"></span>
+        <span class="light__label">LLM Graph</span>
+        <span class="light__tag" id="light-llm-mode" hidden></span>
+      </span>
+    </button>
     <div class="status" id="status-pill" data-state="idle" role="status" aria-live="polite">
       <span class="status__dot" aria-hidden="true"></span>
       <span id="status-label">Connecting…</span>
@@ -172,6 +188,25 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     <button class="nav__advanced" type="button" role="tab" id="tab-advanced" data-view="advanced" aria-controls="view-advanced" aria-selected="false" tabindex="-1">Advanced</button>
   </div>
 </header>
+
+<div class="stack-drawer" id="stack-drawer" aria-label="Stack and enrichment capabilities" hidden>
+  <div class="stack-drawer__inner">
+    <div class="stack-drawer__head">
+      <p class="eyebrow">STACK CAPABILITIES</p>
+      <p class="stack-drawer__title" id="stack-tier-title">Checking capabilities…</p>
+    </div>
+    <div class="stack-drawer__actions">
+      <div class="stack-action">
+        <button class="btn btn--small" type="button" id="stack-reembed-btn" disabled title="Embeddings are off.">Backfill embeddings</button>
+      </div>
+      <div class="stack-action">
+        <button class="btn btn--small" type="button" id="stack-enrich-btn" disabled title="LLM graph is off.">Enrich graph with LLM</button>
+        <input id="stack-enrich-concurrency" class="input input--mono input--concurrency" type="number" min="1" max="64" step="1" value="2" aria-label="Enrichment concurrency" title="Parallel enrichment workers" />
+      </div>
+    </div>
+    <p class="small muted stack-drawer__status" id="stack-job-status" role="status" aria-live="polite"></p>
+  </div>
+</div>
 
 <main id="main" class="main">
 

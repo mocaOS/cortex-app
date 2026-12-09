@@ -4,6 +4,7 @@ export const CLIENT_INIT = `
   function initInspector() {
     bindScope();
     bindAuthInputs();
+    bindStackControls();
     bindTabs();
     bindDialog();
     bindDocuments();

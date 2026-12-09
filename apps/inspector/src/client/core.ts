@@ -26,6 +26,7 @@ export const CLIENT_CORE = `
     selected: null,
     busy: false,
     modelTier: null,
+    capabilities: null,
     auditProof: null,
     auditRan: false,
     graphAsOf: null,
@@ -548,6 +549,7 @@ export const CLIENT_CORE = `
         resetScopeCaches();
         loadScopes();
         activateView(state.view);
+        if (typeof stackResumeEnrichment === 'function') stackResumeEnrichment();
       });
     }
     var createBtn = document.querySelector('[id="scope-create-btn"]');
@@ -632,10 +634,518 @@ export const CLIENT_CORE = `
   // Kept for legacy bootstrap callers.
   function bindCuratorToken() { bindAuthInputs(); }
 
+  // ---- stack lights + enrichment controls -------------------------------
+
+  var stackJobs = {
+    reembed: { id: '', timer: 0 },
+    enrich: { id: '', timer: 0 }
+  };
+  var stackDrawerPinned = false;
+  var stackHideTimer = 0;
+
+  function stackOn(value) {
+    return value === true || value === 1 || value === '1' || value === 'on' || value === 'true';
+  }
+
+  function stackNumber(value, fallback) {
+    var numeric = Number(value);
+    return isFinite(numeric) ? numeric : fallback;
+  }
+
+  function stackText(value) {
+    return typeof value === 'string' && value.trim() ? value.trim() : '';
+  }
+
+  function stackCount(value) {
+    var numeric = Math.max(0, Math.round(stackNumber(value, 0)));
+    var text = String(numeric);
+    var out = '';
+    var seen = 0;
+    for (var i = text.length - 1; i >= 0; i -= 1) {
+      out = text.charAt(i) + out;
+      seen += 1;
+      if (seen % 3 === 0 && i > 0) out = ',' + out;
+    }
+    return out;
+  }
+
+  function localRerankModel(value) {
+    return /^(?:cpu)(?:[-_:]|$)/i.test(value) || /^cortex[-_:]/i.test(value);
+  }
+
+  function denseEmbedderModel(value) {
+    return Boolean(value) && !/^(?:cortex-ngram|cortex-hash|cortex[-_:]hash|hash[-_:])/i.test(value);
+  }
+
+  /**
+   * Normalize /health into the three capability lights. The capabilities
+   * object is the source of truth; models is only a graceful fallback for
+   * daemons that predate the contract. A light is never inferred from a route
+   * existing.
+   */
+  function capabilitySnapshot(payload) {
+    var data = payload || {};
+    var caps = data.capabilities || data.capability || null;
+    var models = data.models || {};
+    var rerankCaps = caps && (caps.rerank || caps.reranker) ? (caps.rerank || caps.reranker) : null;
+    var embedCaps = caps && caps.embeddings ? caps.embeddings : null;
+    var llmCaps = caps && (caps.llmGraph || caps.llmIngestion)
+      ? (caps.llmGraph || caps.llmIngestion)
+      : null;
+
+    var rerankModel = stackText(rerankCaps && rerankCaps.model) || stackText(models.reranker);
+    var rerankConfigured = Boolean(rerankModel) && rerankModel.toLowerCase() !== 'off';
+    var rerankOn = rerankCaps
+      ? (rerankCaps.on !== undefined ? stackOn(rerankCaps.on) : stackOn(rerankCaps.active))
+      : rerankConfigured;
+    var rerankActive = Boolean(rerankOn);
+    var rerankMode = 'off';
+    if (rerankActive) {
+      var rerankKind = rerankCaps && rerankCaps.kind ? String(rerankCaps.kind).toLowerCase() : '';
+      var rerankDeclared = rerankCaps && rerankCaps.mode ? String(rerankCaps.mode).toLowerCase() : '';
+      if (rerankDeclared === 'gpu' || rerankKind === 'gpu' || rerankKind === 'remote' || rerankKind === 'http') rerankMode = 'gpu';
+      else if (rerankDeclared === 'cpu' || rerankKind === 'cpu' || rerankKind === 'local') rerankMode = 'cpu';
+      else rerankMode = localRerankModel(rerankModel) ? 'cpu' : 'gpu';
+    }
+
+    var embedderModel = stackText(models.embedder);
+    var embeddingsActive = embedCaps
+      ? (embedCaps.on !== undefined ? stackOn(embedCaps.on) : stackOn(embedCaps.active))
+      : denseEmbedderModel(embedderModel);
+    if (embedCaps && !embeddingsActive) embeddingsActive = false;
+    var backfill = embedCaps && embedCaps.backfill ? embedCaps.backfill : null;
+
+    var ingestModel = stackText(models.ingestModel) || stackText(models.ingest) || stackText(models.llm);
+    var llmActive = llmCaps
+      ? (llmCaps.on !== undefined ? stackOn(llmCaps.on) : stackOn(llmCaps.active))
+      : Boolean(ingestModel);
+    var concurrency = 0;
+    if (llmCaps && llmCaps.concurrency !== undefined) {
+      concurrency = Math.max(1, Math.round(stackNumber(llmCaps.concurrency, 0)));
+    } else if (models.ingestConcurrency !== undefined) {
+      concurrency = Math.max(1, Math.round(stackNumber(models.ingestConcurrency, 0)));
+    }
+    if (!llmActive) concurrency = 0;
+    var enrich = llmCaps && llmCaps.enrich ? llmCaps.enrich : null;
+
+    return {
+      tier: caps && caps.tier ? String(caps.tier).toUpperCase() : '',
+      rerank: { active: rerankActive, mode: rerankMode, model: rerankModel },
+      embeddings: {
+        active: embeddingsActive,
+        model: embedderModel || stackText(embedCaps && embedCaps.model),
+        backfillRunning: Boolean(backfill && stackOn(backfill.running))
+      },
+      llm: { active: llmActive, concurrency: concurrency, enrich: enrich }
+    };
+  }
+
+  function stackTierName(snapshot) {
+    var tier = String((snapshot && snapshot.tier) || '').toUpperCase();
+    if (tier === 'A' || tier === 'BASIC') return 'Basic';
+    if (tier === 'B' || tier === 'IMPROVED') return 'Improved';
+    if (tier === 'C' || tier === 'EMBEDDINGS') return 'Embeddings';
+    if (tier === 'D' || tier === 'FULL') return 'Full Stack';
+    var rerank = Boolean(snapshot && snapshot.rerank && snapshot.rerank.active);
+    var rerankGpu = Boolean(snapshot && snapshot.rerank && snapshot.rerank.mode === 'gpu');
+    var embeddings = Boolean(snapshot && snapshot.embeddings && snapshot.embeddings.active);
+    var llm = Boolean(snapshot && snapshot.llm && snapshot.llm.active);
+    if (llm && embeddings && rerank) return 'Full Stack';
+    if (embeddings && rerank) return 'Embeddings';
+    if (llm) return 'LLM Graph';
+    if (rerank && rerankGpu) return 'Improved';
+    return 'Basic';
+  }
+
+  function stackCapabilitySummary(snapshot) {
+    var source = snapshot || {};
+    var parts = [];
+    if (source.rerank && source.rerank.active) {
+      parts.push((source.rerank.mode === 'gpu' ? 'GPU' : 'CPU') + ' Rerank');
+    }
+    if (source.embeddings && source.embeddings.active) parts.push('Neural Embeddings');
+    if (source.llm && source.llm.active) {
+      parts.push('LLM Graph' + (source.llm.concurrency > 0 ? ' (' + source.llm.concurrency + 'x)' : ''));
+    }
+    return parts.join(' + ');
+  }
+
+  function stackTierTitle(snapshot) {
+    var name = stackTierName(snapshot);
+    var summary = stackCapabilitySummary(snapshot);
+    return summary ? name + ' · ' + summary : name + ' · no optional capability active';
+  }
+
+  function stackRerankTag(mode) {
+    if (mode === 'gpu') return 'GPU';
+    if (mode === 'cpu') return 'CPU';
+    return 'Off';
+  }
+
+  function stackConcurrencyTag(value) {
+    var numeric = Math.max(0, Math.round(stackNumber(value, 0)));
+    return numeric > 0 ? numeric + 'x' : '';
+  }
+
+  function stackSetTag(id, text) {
+    var node = $(id);
+    if (!node) return;
+    if (text) {
+      node.textContent = text;
+      node.hidden = false;
+      node.removeAttribute('hidden');
+    } else {
+      node.textContent = '';
+      node.hidden = true;
+      node.setAttribute('hidden', 'hidden');
+    }
+  }
+
+  function stackSetButton(id, enabled, hint) {
+    var node = $(id);
+    if (!node) return;
+    node.disabled = !enabled;
+    node.title = hint || '';
+  }
+
+  function renderStackLights(snapshot) {
+    var caps = snapshot || capabilitySnapshot({});
+    state.capabilities = caps;
+    var rerankActive = Boolean(caps.rerank && caps.rerank.active);
+    var rerankLight = $('light-rerank');
+    if (rerankLight) rerankLight.setAttribute('data-active', rerankActive ? 'true' : 'false');
+    stackSetTag('light-rerank-mode', stackRerankTag(caps.rerank ? caps.rerank.mode : 'off'));
+    var embeddingsLight = $('light-embeddings');
+    if (embeddingsLight) {
+      embeddingsLight.setAttribute('data-active', caps.embeddings && caps.embeddings.active ? 'true' : 'false');
+    }
+    var llmLight = $('light-llm');
+    var llmActive = Boolean(caps.llm && caps.llm.active);
+    if (llmLight) llmLight.setAttribute('data-active', llmActive ? 'true' : 'false');
+    stackSetTag('light-llm-mode', llmActive ? stackConcurrencyTag(caps.llm.concurrency) : '');
+
+    var title = $('stack-tier-title');
+    if (title) title.textContent = stackTierTitle(caps);
+
+    var concurrency = $('stack-enrich-concurrency');
+    if (concurrency && document.activeElement !== concurrency) {
+      var workers = caps.llm && caps.llm.concurrency > 0 ? caps.llm.concurrency : 2;
+      concurrency.value = String(workers);
+    }
+
+    var embeddingsOn = Boolean(caps.embeddings && caps.embeddings.active);
+    stackSetButton(
+      'stack-reembed-btn',
+      embeddingsOn,
+      embeddingsOn
+        ? 'Embed every stored evidence chunk in this scope.'
+        : 'Embeddings are off — set CORTEX_EMBEDDING_MODEL or CORTEX_EMBEDDER.'
+    );
+    stackSetButton(
+      'stack-enrich-btn',
+      llmActive,
+      llmActive
+        ? 'Extract typed entities, relations and beliefs with CORTEX_INGEST_MODEL.'
+        : 'LLM graph is off — set CORTEX_INGEST_MODEL.'
+    );
+    return caps;
+  }
+
+  function stackEnrichConcurrency() {
+    var input = $('stack-enrich-concurrency');
+    var value = Math.floor(input ? stackNumber(input.value, 2) : 2);
+    if (!isFinite(value) || value < 1) return 1;
+    if (value > 64) return 64;
+    return value;
+  }
+
+  function stackJobState(data) {
+    if (!data) return '';
+    var raw = data.state !== undefined ? data.state : data.status;
+    return raw === undefined || raw === null ? '' : String(raw).toLowerCase();
+  }
+
+  function stackJobFinished(data) {
+    var stateName = stackJobState(data);
+    return stateName === 'done' || stateName === 'complete' || stateName === 'completed' ||
+      stateName === 'success' || stateName === 'failed' || stateName === 'error' ||
+      stateName === 'cancelled' || stateName === 'canceled';
+  }
+
+  function stackJobFailed(data) {
+    var stateName = stackJobState(data);
+    return stateName === 'failed' || stateName === 'error' || stateName === 'cancelled' || stateName === 'canceled';
+  }
+
+  function stackFirstNumber(source, keys, fallback) {
+    if (!source) return fallback;
+    for (var i = 0; i < keys.length; i += 1) {
+      var value = source[keys[i]];
+      if (value !== undefined && value !== null && String(value) !== '') return stackNumber(value, fallback);
+    }
+    return fallback;
+  }
+
+  function stackEnrichPhase(data) {
+    var payload = data || {};
+    var phase = payload.phase !== undefined ? payload.phase : payload.stage;
+    var name = phase === undefined || phase === null ? '' : String(phase).toLowerCase();
+    if (name.indexOf('extract') === 0 || name.indexOf('chunk') >= 0) return 'Extracting chunks';
+    if (name.indexOf('consolidat') >= 0 || name.indexOf('alias') >= 0 || name.indexOf('merge') >= 0) return 'Resolving aliases';
+    if (name.indexOf('communit') >= 0 || name.indexOf('summar') >= 0) return 'Summarising communities';
+    if (name.indexOf('cancel') >= 0) return 'Enrichment cancelled';
+    if (name.indexOf('complete') >= 0 || name.indexOf('done') >= 0) return 'Enrichment complete';
+    return 'Enriching graph';
+  }
+
+  function stackProgressSource(data) {
+    var payload = data || {};
+    if (payload.progress && typeof payload.progress === 'object') return payload.progress;
+    return payload;
+  }
+
+  function formatReembedProgress(data) {
+    var payload = stackProgressSource(data);
+    var done = stackFirstNumber(payload, ['embedded', 'done', 'processed'], 0);
+    var total = stackFirstNumber(payload, ['total', 'evidence'], 0);
+    var label = 'Embedding evidence · ' + stackCount(done) + '/' + stackCount(total);
+    var skipped = stackFirstNumber(payload, ['skipped', 'skippedChunks'], 0);
+    var errors = stackFirstNumber(payload, ['failed', 'errors', 'failedChunks'], 0);
+    if (skipped > 0) label += ' · skipped ' + stackCount(skipped);
+    if (errors > 0) label += ' · errors ' + stackCount(errors);
+    return label;
+  }
+
+  function formatEnrichProgress(data) {
+    var payload = stackProgressSource(data);
+    var label = stackEnrichPhase(payload);
+    var done = stackFirstNumber(payload, ['processedChunks', 'done', 'chunksDone'], NaN);
+    var total = stackFirstNumber(payload, ['totalChunks', 'total', 'chunksTotal'], NaN);
+    if (isFinite(done) && isFinite(total) && total > 0) {
+      label += ' · ' + stackCount(done) + '/' + stackCount(total);
+    }
+    var entities = stackFirstNumber(payload, ['entitiesUpserted', 'entities', 'entitiesExtracted'], 0);
+    var relations = stackFirstNumber(payload, ['relationsUpserted', 'relations', 'relationsExtracted'], 0);
+    var beliefs = stackFirstNumber(payload, ['beliefsAsserted', 'beliefs', 'beliefsExtracted'], 0);
+    if (entities > 0) label += ' · +' + stackCount(entities) + ' entities';
+    if (relations > 0) label += ' · +' + stackCount(relations) + ' relations';
+    if (beliefs > 0) label += ' · +' + stackCount(beliefs) + ' beliefs';
+    var skipped = stackFirstNumber(payload, ['skippedChunks', 'skipped'], 0);
+    var errors = stackFirstNumber(payload, ['failedChunks', 'errors'], 0);
+    if (skipped > 0) label += ' · skipped ' + stackCount(skipped);
+    if (errors > 0) label += ' · errors ' + stackCount(errors);
+    return label;
+  }
+
+  function stackSetJobStatus(text) {
+    var node = $('stack-job-status');
+    if (node) node.textContent = text || '';
+  }
+
+  function stackOpenDrawer(pin) {
+    var drawer = $('stack-drawer');
+    var toggle = $('stack-lights');
+    if (drawer) {
+      drawer.hidden = false;
+      drawer.removeAttribute('hidden');
+    }
+    if (toggle) toggle.setAttribute('aria-expanded', 'true');
+    if (pin) stackDrawerPinned = true;
+    if (stackHideTimer) {
+      window.clearTimeout(stackHideTimer);
+      stackHideTimer = 0;
+    }
+  }
+
+  function stackCloseDrawer() {
+    var drawer = $('stack-drawer');
+    var toggle = $('stack-lights');
+    if (drawer) {
+      drawer.hidden = true;
+      drawer.setAttribute('hidden', 'hidden');
+    }
+    if (toggle) toggle.setAttribute('aria-expanded', 'false');
+    stackDrawerPinned = false;
+  }
+
+  function stackToggleDrawer() {
+    var drawer = $('stack-drawer');
+    if (!drawer) return;
+    if (drawer.hidden) stackOpenDrawer(true);
+    else stackCloseDrawer();
+  }
+
+  function stackScheduleHide() {
+    if (stackDrawerPinned) return;
+    if (stackHideTimer) window.clearTimeout(stackHideTimer);
+    stackHideTimer = window.setTimeout(function () {
+      stackHideTimer = 0;
+      stackCloseDrawer();
+    }, 4200);
+  }
+
+  function stackStopPolling(kind) {
+    var job = stackJobs[kind];
+    if (!job) return;
+    if (job.timer) window.clearTimeout(job.timer);
+    job.timer = 0;
+  }
+
+  function stackSchedulePoll(kind) {
+    var job = stackJobs[kind];
+    if (!job) return;
+    stackStopPolling(kind);
+    job.timer = window.setTimeout(function () {
+      job.timer = 0;
+      if (kind === 'reembed') stackPollReembed(job.id);
+      else stackPollEnrich(job.id);
+    }, 1500);
+  }
+
+  function stackPollReembed(jobId) {
+    var path = '/v1/reembed/status?jobId=' + enc(jobId || '');
+    request(path).then(function (data) {
+      stackSetJobStatus(formatReembedProgress(data));
+      if (stackJobFinished(data)) {
+        stackStopPolling('reembed');
+        stackJobs.reembed.id = '';
+        var failed = stackJobFailed(data);
+        stackSetJobStatus(formatReembedProgress(data) + (failed ? ' · failed' : ' · complete'));
+        if (failed) {
+          notify('error', 'EMBEDDING BACKFILL FAILED');
+        } else {
+          state.coreGraph = null;
+          notify('ok', 'EMBEDDING BACKFILL COMPLETE');
+        }
+        stackScheduleHide();
+        return;
+      }
+      stackOpenDrawer(stackDrawerPinned);
+      stackSchedulePoll('reembed');
+    }).catch(function (error) {
+      stackStopPolling('reembed');
+      stackSetJobStatus('Backfill status failed — ' + (error && error.message ? error.message : 'daemon did not answer'));
+      notify('error', 'EMBEDDING BACKFILL STATUS FAILED');
+    });
+  }
+
+  function stackPollEnrich(jobId) {
+    var path = '/v1/enrich/status?jobId=' + enc(jobId || '');
+    request(path).then(function (data) {
+      stackSetJobStatus(formatEnrichProgress(data));
+      if (stackJobFinished(data)) {
+        stackStopPolling('enrich');
+        stackJobs.enrich.id = '';
+        var failed = stackJobFailed(data);
+        stackSetJobStatus(formatEnrichProgress(data) + (failed ? ' · failed' : ' · complete'));
+        if (failed) {
+          notify('error', 'GRAPH ENRICHMENT FAILED');
+        } else {
+          state.coreGraph = null;
+          notify('ok', 'GRAPH ENRICHMENT COMPLETE · reload the Graph view to see the enriched entities');
+        }
+        stackScheduleHide();
+        return;
+      }
+      stackOpenDrawer(stackDrawerPinned);
+      stackSchedulePoll('enrich');
+    }).catch(function (error) {
+      stackStopPolling('enrich');
+      stackSetJobStatus('Enrichment status failed — ' + (error && error.message ? error.message : 'daemon did not answer'));
+      notify('error', 'GRAPH ENRICHMENT STATUS FAILED');
+    });
+  }
+
+  function stackStartReembed() {
+    if (!state.capabilities || !state.capabilities.embeddings || !state.capabilities.embeddings.active) {
+      notify('info', 'Embeddings are off — set CORTEX_EMBEDDING_MODEL or CORTEX_EMBEDDER first.');
+      return;
+    }
+    stackOpenDrawer(true);
+    stackSetJobStatus('Starting embedding backfill…');
+    settle('/v1/reembed', { body: { scopeId: scopeValue() } }).then(function (result) {
+      if (!result.ok) {
+        var message = result.error && result.error.message ? result.error.message : 'daemon did not answer';
+        stackSetJobStatus('Backfill failed to start — ' + message);
+        notify('error', 'EMBEDDING BACKFILL FAILED TO START');
+        return;
+      }
+      var data = result.data || {};
+      stackJobs.reembed = { id: String(data.jobId || data.id || data.job_id || ''), timer: 0 };
+      stackSetJobStatus(formatReembedProgress(data));
+      stackPollReembed(stackJobs.reembed.id);
+    });
+  }
+
+  function stackStartEnrich() {
+    if (!state.capabilities || !state.capabilities.llm || !state.capabilities.llm.active) {
+      notify('info', 'LLM graph is off — set CORTEX_INGEST_MODEL first.');
+      return;
+    }
+    var concurrency = stackEnrichConcurrency();
+    stackOpenDrawer(true);
+    stackSetJobStatus('Starting graph enrichment with ' + concurrency + ' worker' + (concurrency === 1 ? '' : 's') + '…');
+    settle('/v1/enrich', { body: { scopeId: scopeValue(), concurrency: concurrency } }).then(function (result) {
+      if (!result.ok) {
+        var message = result.error && result.error.message ? result.error.message : 'daemon did not answer';
+        stackSetJobStatus('Enrichment failed to start — ' + message);
+        notify('error', 'GRAPH ENRICHMENT FAILED TO START');
+        return;
+      }
+      var data = result.data || {};
+      stackJobs.enrich = { id: String(data.jobId || data.id || data.job_id || ''), timer: 0 };
+      stackSetJobStatus(formatEnrichProgress(data));
+      stackPollEnrich(stackJobs.enrich.id);
+    });
+  }
+
+  /** Re-attach to a background enrichment job already running on the server. */
+  function stackResumeEnrichment() {
+    settle('/v1/enrich/status?scope=' + enc(scopeValue())).then(function (result) {
+      if (!result.ok) return;
+      var data = result.data || {};
+      var running = Boolean(data.state || data.phase || data.jobId || data.done !== undefined);
+      if (!running || stackJobFinished(data)) return;
+      stackJobs.enrich = { id: String(data.jobId || data.id || ''), timer: 0 };
+      stackOpenDrawer(false);
+      stackSetJobStatus(formatEnrichProgress(data));
+      stackPollEnrich(stackJobs.enrich.id);
+    });
+  }
+
+  function bindStackControls() {
+    var toggle = $('stack-lights');
+    if (toggle) toggle.addEventListener('click', function (event) {
+      event.preventDefault();
+      stackToggleDrawer();
+    });
+    var reembed = $('stack-reembed-btn');
+    if (reembed) reembed.addEventListener('click', function (event) {
+      event.preventDefault();
+      stackStartReembed();
+    });
+    var enrich = $('stack-enrich-btn');
+    if (enrich) enrich.addEventListener('click', function (event) {
+      event.preventDefault();
+      stackStartEnrich();
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.key !== 'Escape' || stackDrawerPinned) return;
+      var drawer = $('stack-drawer');
+      if (drawer && !drawer.hidden) stackCloseDrawer();
+    });
+  }
+
   function pingHealth() {
     request('/health').then(function (data) {
       setStatus('online', 'CONNECTED · ' + (data.version || 'cortex') + ' · ' + (data.driver || 'sqlite'));
       renderModelTier(data && data.models);
+      var caps = renderStackLights(capabilitySnapshot(data || {}));
+      if (caps.embeddings && caps.embeddings.backfillRunning) {
+        stackOpenDrawer(false);
+        stackSetJobStatus('Embedding evidence · backfill running');
+      }
+      stackResumeEnrichment();
     }).catch(function (error) {
       setStatus('offline', error && error.status ? 'HTTP ' + error.status : 'OFFLINE');
     });

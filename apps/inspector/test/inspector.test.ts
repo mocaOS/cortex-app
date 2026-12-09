@@ -112,6 +112,10 @@ describe("renderInspectorHtml", () => {
       "/v1/watch",
       "/v1/sync/export",
       "/v1/sync/import",
+      "/v1/enrich",
+      "/v1/enrich/status",
+      "/v1/reembed",
+      "/v1/reembed/status",
     ]) {
       expect(html).toContain(route);
     }
@@ -891,5 +895,485 @@ describe("client runtime hygiene", () => {
     ]) {
       expect(source).not.toContain(".innerHTML");
     }
+  });
+});
+
+describe("3-light stack indicator", () => {
+  test("renders the compact lights and a hidden enrichment drawer", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-stack" });
+    expect(html).toContain('class="stack-lights"');
+    expect(html).toContain('id="stack-lights"');
+    expect(html).toContain('type="button"');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain('aria-controls="stack-drawer"');
+    for (const id of [
+      "light-rerank",
+      "light-rerank-mode",
+      "light-embeddings",
+      "light-llm",
+      "light-llm-mode",
+      "stack-drawer",
+      "stack-tier-title",
+      "stack-reembed-btn",
+      "stack-enrich-btn",
+      "stack-enrich-concurrency",
+      "stack-job-status",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    expect(html).toContain('<span class="light" id="light-rerank" data-active="false">');
+    expect(html).toContain('<span class="light" id="light-embeddings" data-active="false">');
+    expect(html).toContain('<span class="light" id="light-llm" data-active="false">');
+    expect(html).toContain('<div class="stack-drawer" id="stack-drawer" aria-label="Stack and enrichment capabilities" hidden>');
+    expect(html).toContain("Backfill embeddings");
+    expect(html).toContain("Enrich graph with LLM");
+    expect(html).toContain('id="stack-enrich-concurrency"');
+    expect(html).toContain('type="number"');
+    expect(html.indexOf('id="stack-drawer"')).toBeGreaterThan(html.indexOf("</header>"));
+    expect(html.indexOf('id="stack-drawer"')).toBeLessThan(html.indexOf('<main id="main"'));
+    expect(html).not.toContain("innerHTML");
+  });
+
+  test("the lights start grey and the drawer is hidden by default", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-stack-grey" });
+    expect(html).toContain('data-active="false"');
+    expect((html.match(/class="light" id="light-[a-z]+" data-active="false"/gu) ?? []).length).toBe(3);
+    expect(html).toContain('id="light-rerank-mode">Off<');
+    expect(html).toContain('id="light-llm-mode" hidden');
+  });
+});
+
+describe("stack capability lights", () => {
+  interface FakeElement {
+    attrs: Record<string, string>;
+    textContent: string;
+    hidden: boolean;
+    title: string;
+    disabled: boolean;
+    value: string;
+    setAttribute(name: string, value: string): void;
+    removeAttribute(name: string): void;
+    addEventListener(name: string, handler: () => void): void;
+  }
+
+  function fakeElement(): FakeElement {
+    return {
+      attrs: {},
+      textContent: "",
+      hidden: false,
+      title: "",
+      disabled: false,
+      value: "",
+      setAttribute(name: string, value: string) {
+        this.attrs[name] = String(value);
+      },
+      removeAttribute(name: string) {
+        delete this.attrs[name];
+      },
+      addEventListener() {},
+    };
+  }
+
+  function installDom(elements: Record<string, FakeElement>): () => void {
+    const global = globalThis as { document?: unknown };
+    const saved = global.document;
+    global.document = {
+      getElementById: (id: string) => elements[id] ?? null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      activeElement: null,
+      createElement: () => fakeElement(),
+    };
+    return () => {
+      global.document = saved;
+    };
+  }
+
+  function evalCore<T>(names: string[]): T {
+    const picks = names.map((name) => `${name}: ${name}`).join(", ");
+    const body = `return ${CLIENT_CORE.trim()}\n  return { ${picks} };\n})();`;
+    return new Function(body)() as T;
+  }
+
+  function stackDom(): Record<string, FakeElement> {
+    const dom: Record<string, FakeElement> = {};
+    for (const id of [
+      "light-rerank",
+      "light-rerank-mode",
+      "light-embeddings",
+      "light-llm",
+      "light-llm-mode",
+      "stack-tier-title",
+      "stack-enrich-concurrency",
+      "stack-reembed-btn",
+      "stack-enrich-btn",
+    ]) {
+      dom[id] = fakeElement();
+    }
+    return dom;
+  }
+
+  test("reads the /health capabilities contract into three lights", () => {
+    const restore = installDom(stackDom());
+    try {
+      const core = evalCore<{
+        capabilitySnapshot: (payload: unknown) => {
+          tier: string;
+          rerank: { active: boolean; mode: string };
+          embeddings: { active: boolean };
+          llm: { active: boolean; concurrency: number };
+        };
+        stackTierTitle: (snapshot: unknown) => string;
+        stackConcurrencyTag: (value: unknown) => string;
+      }>(["capabilitySnapshot", "stackTierTitle", "stackConcurrencyTag"]);
+
+      const full = core.capabilitySnapshot({
+        capabilities: {
+          rerank: { on: true, kind: "gpu", model: "bge-reranker-v2" },
+          embeddings: { on: true, kind: "remote" },
+          llmGraph: { on: true, concurrency: 32 },
+          tier: "D",
+        },
+      });
+      expect(full.tier).toBe("D");
+      expect(full.rerank.active).toBe(true);
+      expect(full.rerank.mode).toBe("gpu");
+      expect(full.embeddings.active).toBe(true);
+      expect(full.llm.active).toBe(true);
+      expect(full.llm.concurrency).toBe(32);
+      expect(core.stackTierTitle(full)).toBe(
+        "Full Stack · GPU Rerank + Neural Embeddings + LLM Graph (32x)",
+      );
+      expect(core.stackConcurrencyTag(32)).toBe("32x");
+
+      const cpu = core.capabilitySnapshot({
+        capabilities: {
+          rerank: { on: true, kind: "cpu", model: "cpu" },
+          embeddings: { on: false, kind: "off" },
+          llmGraph: { on: false },
+        },
+      });
+      expect(cpu.rerank.mode).toBe("cpu");
+      expect(cpu.embeddings.active).toBe(false);
+      expect(cpu.llm.active).toBe(false);
+      expect(core.stackTierTitle(cpu)).toBe("Basic · CPU Rerank");
+
+      const improved = core.capabilitySnapshot({
+        capabilities: {
+          rerank: { on: true, kind: "gpu" },
+          embeddings: { on: false },
+          llmGraph: { on: false },
+          tier: "B",
+        },
+      });
+      expect(core.stackTierTitle(improved)).toBe("Improved · GPU Rerank");
+
+      // The daemon's StackCapabilities shape (reranker / llmIngestion / named tier).
+      const serverShape = core.capabilitySnapshot({
+        capabilities: {
+          tier: "full",
+          tierLabel: "Full Stack",
+          reranker: { active: true, mode: "gpu", model: "bge-reranker-v2" },
+          embeddings: { active: true, mode: "remote", model: "text-embedding-3-small", concurrency: 4 },
+          llmIngestion: { active: true, model: "qwen2.5-7b", concurrency: 8, autoEnrich: true },
+        },
+      });
+      expect(serverShape.tier).toBe("FULL");
+      expect(serverShape.rerank.active).toBe(true);
+      expect(serverShape.rerank.mode).toBe("gpu");
+      expect(serverShape.embeddings.active).toBe(true);
+      expect(serverShape.llm.active).toBe(true);
+      expect(serverShape.llm.concurrency).toBe(8);
+      expect(core.stackTierTitle(serverShape)).toBe(
+        "Full Stack · GPU Rerank + Neural Embeddings + LLM Graph (8x)",
+      );
+
+      const serverOff = core.capabilitySnapshot({
+        capabilities: {
+          tier: "basic",
+          reranker: { active: true, mode: "cpu", model: "cortex-rerank-cpu@1" },
+          embeddings: { active: false, mode: "hash", model: null, concurrency: 2 },
+          llmIngestion: { active: false, model: null, concurrency: 2, autoEnrich: false },
+        },
+      });
+      expect(serverOff.tier).toBe("BASIC");
+      expect(serverOff.rerank.mode).toBe("cpu");
+      expect(serverOff.embeddings.active).toBe(false);
+      expect(serverOff.llm.active).toBe(false);
+      expect(core.stackTierTitle(serverOff)).toBe("Basic · CPU Rerank");
+    } finally {
+      restore();
+    }
+  });
+
+  test("falls back to /health.models only when capabilities are absent", () => {
+    const restore = installDom(stackDom());
+    try {
+      const core = evalCore<{
+        capabilitySnapshot: (payload: unknown) => {
+          rerank: { active: boolean; mode: string };
+          embeddings: { active: boolean };
+          llm: { active: boolean };
+        };
+      }>(["capabilitySnapshot"]);
+
+      const legacy = core.capabilitySnapshot({
+        models: {
+          reranker: "cpu",
+          embedder: "text-embedding-3-small",
+          ingestModel: "qwen2.5-7b",
+        },
+      });
+      expect(legacy.rerank.active).toBe(true);
+      expect(legacy.rerank.mode).toBe("cpu");
+      expect(legacy.embeddings.active).toBe(true);
+      expect(legacy.llm.active).toBe(true);
+
+      const tierA = core.capabilitySnapshot({
+        models: { reranker: "cpu", embedder: "cortex-ngram-hash-v2@256" },
+      });
+      expect(tierA.rerank.mode).toBe("cpu");
+      expect(tierA.embeddings.active).toBe(false);
+      expect(tierA.llm.active).toBe(false);
+
+      const explicitOff = core.capabilitySnapshot({
+        capabilities: { rerank: { on: false, model: "cpu" } },
+        models: { reranker: "cpu" },
+      });
+      expect(explicitOff.rerank.active).toBe(false);
+      expect(explicitOff.rerank.mode).toBe("off");
+    } finally {
+      restore();
+    }
+  });
+
+  test("renders green active lights, mode tags and actionable buttons", () => {
+    const dom = stackDom();
+    const restore = installDom(dom);
+    try {
+      const core = evalCore<{
+        renderStackLights: (snapshot: unknown) => unknown;
+        stackRerankTag: (mode: unknown) => string;
+        formatEnrichProgress: (data: unknown) => string;
+        formatReembedProgress: (data: unknown) => string;
+      }>(["renderStackLights", "stackRerankTag", "formatEnrichProgress", "formatReembedProgress"]);
+
+      const snapshot = {
+        tier: "D",
+        rerank: { active: true, mode: "gpu", model: "bge" },
+        embeddings: { active: true, model: "text-embedding-3-small", backfillRunning: false },
+        llm: { active: true, concurrency: 32, enrich: null },
+      };
+      core.renderStackLights(snapshot);
+      expect(dom["light-rerank"]?.attrs["data-active"]).toBe("true");
+      expect(dom["light-rerank-mode"]?.textContent).toBe("GPU");
+      expect(dom["light-embeddings"]?.attrs["data-active"]).toBe("true");
+      expect(dom["light-llm"]?.attrs["data-active"]).toBe("true");
+      expect(dom["light-llm-mode"]?.textContent).toBe("32x");
+      expect(dom["light-llm-mode"]?.hidden).toBe(false);
+      expect(dom["stack-tier-title"]?.textContent).toBe(
+        "Full Stack · GPU Rerank + Neural Embeddings + LLM Graph (32x)",
+      );
+      expect(dom["stack-enrich-concurrency"]?.value).toBe("32");
+      expect(dom["stack-reembed-btn"]?.disabled).toBe(false);
+      expect(dom["stack-enrich-btn"]?.disabled).toBe(false);
+
+      core.renderStackLights({
+        tier: "",
+        rerank: { active: true, mode: "cpu", model: "cpu" },
+        embeddings: { active: false, model: "", backfillRunning: false },
+        llm: { active: false, concurrency: 0, enrich: null },
+      });
+      expect(dom["light-rerank-mode"]?.textContent).toBe("CPU");
+      expect(dom["light-embeddings"]?.attrs["data-active"]).toBe("false");
+      expect(dom["light-llm"]?.attrs["data-active"]).toBe("false");
+      expect(dom["light-llm-mode"]?.hidden).toBe(true);
+      expect(dom["stack-reembed-btn"]?.disabled).toBe(true);
+      expect(dom["stack-enrich-btn"]?.disabled).toBe(true);
+      expect(dom["stack-reembed-btn"]?.title).toContain("CORTEX_EMBEDDING_MODEL");
+      expect(dom["stack-enrich-btn"]?.title).toContain("CORTEX_INGEST_MODEL");
+
+      expect(
+        core.formatEnrichProgress({
+          phase: "extract",
+          done: 140,
+          total: 620,
+          entities: 412,
+          relations: 890,
+          beliefs: 95,
+        }),
+      ).toBe("Extracting chunks · 140/620 · +412 entities · +890 relations · +95 beliefs");
+      expect(core.formatReembedProgress({ state: "running", done: 120, total: 400, skipped: 3, errors: 1 })).toBe(
+        "Embedding evidence · 120/400 · skipped 3 · errors 1",
+      );
+      expect(
+        core.formatEnrichProgress({
+          success: true,
+          status: "running",
+          progress: {
+            phase: "extracting",
+            processedChunks: 140,
+            totalChunks: 620,
+            entitiesUpserted: 412,
+            relationsUpserted: 890,
+            beliefsAsserted: 95,
+          },
+        }),
+      ).toBe("Extracting chunks · 140/620 · +412 entities · +890 relations · +95 beliefs");
+      expect(
+        core.formatReembedProgress({
+          success: true,
+          status: "running",
+          progress: { total: 400, processed: 122, embedded: 120, skipped: 1, failed: 1 },
+        }),
+      ).toBe("Embedding evidence · 120/400 · skipped 1 · errors 1");
+      expect(
+        core.formatEnrichProgress({ status: "running", progress: { phase: "consolidating" } }),
+      ).toBe("Resolving aliases");
+      expect(
+        core.formatEnrichProgress({ status: "running", progress: { phase: "communities" } }),
+      ).toBe("Summarising communities");
+    } finally {
+      restore();
+    }
+  });
+
+  test("drives both enrichment jobs through their status routes", () => {
+    expect(INSPECTOR_CLIENT_JS).toContain("'/v1/reembed'");
+    expect(INSPECTOR_CLIENT_JS).toContain("'/v1/reembed/status?jobId='");
+    expect(INSPECTOR_CLIENT_JS).toContain("'/v1/enrich'");
+    expect(INSPECTOR_CLIENT_JS).toContain("'/v1/enrich/status?jobId='");
+    expect(INSPECTOR_CLIENT_JS).toContain("'/v1/enrich/status?scope='");
+    expect(INSPECTOR_CLIENT_JS).toContain("state.coreGraph = null");
+    expect(INSPECTOR_CLIENT_JS).toContain("bindStackControls");
+    expect(INSPECTOR_CLIENT_JS).toContain("stack-enrich-concurrency");
+    expect(INSPECTOR_CLIENT_JS).toContain("1500");
+    expect(INSPECTOR_CLIENT_JS).toContain("capabilitySnapshot");
+    expect(INSPECTOR_CLIENT_JS).toContain("renderStackLights");
+    expect(INSPECTOR_CLIENT_JS).not.toContain("innerHTML");
+  });
+});
+
+describe("enriched entity & relation display", () => {
+  const graph = evalClientModule<{
+    graphNewGraph: (stats: unknown) => {
+      nodes: Array<Record<string, unknown>>;
+      links: Array<Record<string, unknown>>;
+      nodeById: Record<string, Record<string, unknown>>;
+      edgeKeys: Record<string, boolean>;
+    };
+    graphAddNode: (g: unknown, spec: unknown) => Record<string, unknown> | null;
+    graphAddEdge: (g: unknown, spec: unknown) => boolean;
+    graphKindPillText: (kind: unknown) => string;
+    graphDescriptionText: (value: unknown) => string;
+    graphAliasLine: (aliases: unknown) => string;
+    graphPredicateLabel: (predicate: unknown) => string;
+    graphNeighborLabel: (entry: unknown) => string;
+    graphNeighbors: (
+      g: unknown,
+      node: unknown,
+    ) => Array<{ node: Record<string, unknown>; predicate?: string; description?: string; direction: string }>;
+  }>(CLIENT_GRAPH, [
+    "graphNewGraph",
+    "graphAddNode",
+    "graphAddEdge",
+    "graphKindPillText",
+    "graphDescriptionText",
+    "graphAliasLine",
+    "graphPredicateLabel",
+    "graphNeighborLabel",
+    "graphNeighbors",
+  ]);
+
+  test("shows a kind pill only for real typed entities", () => {
+    expect(graph.graphKindPillText("Person")).toBe("Person");
+    expect(graph.graphKindPillText("Organization")).toBe("Organization");
+    expect(graph.graphKindPillText("auto")).toBe("");
+    expect(graph.graphKindPillText("ENTITY")).toBe("");
+    expect(graph.graphKindPillText("")).toBe("");
+    expect(graph.graphKindPillText(null)).toBe("");
+  });
+
+  test("renders descriptions and an aliases line, never markup", () => {
+    expect(graph.graphDescriptionText("  A digital art museum.  ")).toBe("A digital art museum.");
+    expect(graph.graphDescriptionText("")).toBe("");
+    expect(graph.graphDescriptionText(null)).toBe("");
+    expect(graph.graphAliasLine(["MOCA", "M○C△"])).toBe("Also known as: MOCA, M○C△");
+    expect(graph.graphAliasLine('["MOCA","Museum of Crypto Art"]')).toBe(
+      "Also known as: MOCA, Museum of Crypto Art",
+    );
+    expect(graph.graphAliasLine([])).toBe("");
+    expect(graph.graphAliasLine(null)).toBe("");
+  });
+
+  test("only surfaces directed predicates, never plain co-occurrence", () => {
+    expect(graph.graphPredicateLabel("FOUNDED")).toBe("FOUNDED");
+    expect(graph.graphPredicateLabel("COLLECTED")).toBe("COLLECTED");
+    expect(graph.graphPredicateLabel("co_occurs")).toBe("");
+    expect(graph.graphPredicateLabel("relation")).toBe("");
+    expect(graph.graphPredicateLabel("")).toBe("");
+    expect(graph.graphNeighborLabel({
+      node: { id: "e1", name: "Colborn Bell", degree: 4 },
+      predicate: "FOUNDED",
+      weight: 2,
+      direction: "out",
+    })).toBe("FOUNDED · Colborn Bell · w2 · 4 links");
+    expect(graph.graphNeighborLabel({
+      node: { id: "e2", name: "Museum of Crypto Art", degree: 2 },
+      predicate: "COLLECTED",
+      weight: 1,
+      direction: "in",
+    })).toBe("Museum of Crypto Art · COLLECTED · w1 · 2 links");
+    expect(graph.graphNeighborLabel({
+      node: { id: "e3", name: "Untyped", degree: 1 },
+      predicate: "co_occurs",
+      weight: 1,
+      direction: "out",
+    })).toBe("Untyped · w1 · 1 links");
+  });
+
+  test("keeps description, aliases and edge descriptions on the view model", () => {
+    const g = graph.graphNewGraph({});
+    graph.graphAddNode(g, {
+      id: "e1",
+      name: "Museum of Crypto Art",
+      kind: "Organization",
+      description: "A digital art museum.",
+      aliases: ["MOCA", "M○C△"],
+    });
+    graph.graphAddNode(g, { id: "e2", name: "Colborn Bell", kind: "Person" });
+    graph.graphAddEdge(g, {
+      source: "e2",
+      target: "e1",
+      predicate: "FOUNDED",
+      description: "Bell co-founded the museum.",
+      weight: 3,
+    });
+    expect(g.nodes[0]?.description).toBe("A digital art museum.");
+    expect(g.nodes[0]?.aliases).toEqual(["MOCA", "M○C△"]);
+
+    // Re-adding the same entity merges enriched aliases instead of dropping them.
+    graph.graphAddNode(g, { id: "e1", name: "Museum of Crypto Art", aliases_json: '["MOCA"]' });
+    expect(g.nodes[0]?.aliases).toEqual(["MOCA", "M○C△"]);
+
+    const center = g.nodeById["e2"]!;
+    const neighbors = graph.graphNeighbors(g, center);
+    const museum = neighbors.find((entry) => entry.node["id"] === "e1");
+    expect(museum?.predicate).toBe("FOUNDED");
+    expect(museum?.description).toBe("Bell co-founded the museum.");
+    expect(museum?.direction).toBe("out");
+  });
+
+  test("the inspector renders kind, description, aliases and typed edges", () => {
+    expect(CLIENT_GRAPH).toContain("graphKindPillText(node.kind)");
+    expect(CLIENT_GRAPH).toContain("graphDescriptionText(node.description)");
+    expect(CLIENT_GRAPH).toContain("graphAliasLine(node.aliases)");
+    expect(CLIENT_GRAPH).toContain("'inspector__description'");
+    expect(CLIENT_GRAPH).toContain("inspector__aliases");
+    expect(CLIENT_GRAPH).toContain("badge--kind");
+    expect(CLIENT_GRAPH).toContain("graphNeighborLabel(entry)");
+    expect(CLIENT_GRAPH).toContain("item.title = entry.description");
+    expect(CLIENT_GRAPH).not.toContain(".innerHTML");
   });
 });

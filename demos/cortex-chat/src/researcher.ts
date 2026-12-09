@@ -48,6 +48,10 @@ export interface EvidenceEntry {
   contentHash: string;
   recordedAt: number;
   sourceUri?: string;
+  /** Recall can return LLM-enriched beliefs next to evidence. */
+  type?: "evidence" | "belief";
+  standing?: string;
+  claimKey?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -187,6 +191,9 @@ class EvidenceBank {
     integrity?: string;
     contentHash?: string;
     recordedAt?: number;
+    type?: "evidence" | "belief";
+    standing?: string;
+    claimKey?: string;
   }): EvidenceEntry | null {
     const content = bodyOf(input.content ?? "");
     if (!isUsablePassage(content)) return null;
@@ -199,6 +206,9 @@ class EvidenceBank {
         existing.score = Math.max(existing.score, score);
         existing.boost = Math.max(existing.boost, boost);
         if (content.length > existing.content.length) existing.content = content;
+        if (input.type === "belief") existing.type = "belief";
+        if (input.standing) existing.standing = input.standing;
+        if (input.claimKey) existing.claimKey = input.claimKey;
         return existing;
       }
     }
@@ -216,6 +226,9 @@ class EvidenceBank {
       contentHash: input.contentHash ?? "",
       recordedAt: Number.isFinite(input.recordedAt) ? Number(input.recordedAt) : Date.now(),
       ...(input.sourceUri ? { sourceUri: input.sourceUri } : {}),
+      ...(input.type === "belief" ? { type: "belief" as const } : {}),
+      ...(input.standing ? { standing: input.standing } : {}),
+      ...(input.claimKey ? { claimKey: input.claimKey } : {}),
     };
     this.entries.set(id, entry);
     return entry;
@@ -335,6 +348,13 @@ function addRecallRow(
     integrity: typeof row.integrity === "string" ? row.integrity : "verified_internal",
     contentHash: typeof row.contentHash === "string" ? row.contentHash : "",
     recordedAt: numberOr(row.recordedAt, Date.now()),
+    ...(row.type === "belief" ? { type: "belief" as const } : {}),
+    ...(typeof row.standing === "string" && row.standing.trim()
+      ? { standing: row.standing.trim() }
+      : {}),
+    ...(typeof row.claimKey === "string" && row.claimKey.trim()
+      ? { claimKey: row.claimKey.trim() }
+      : {}),
   });
 }
 
@@ -345,15 +365,29 @@ interface ToolContext {
   asOfValid?: number;
   bank: EvidenceBank;
   graph: Map<string, number>;
+  /** Enriched entity views keyed by lowercased name, for the writer. */
+  knowledge: Map<string, EntityView>;
+  /** Matching thematic community summaries, keyed by community id/label. */
+  communities: Map<string, CommunityView>;
 }
 
 interface ToolOutcome {
   summary: string;
 }
 
+interface EntityNeighbor {
+  name: string;
+  weight: number;
+  predicate?: string;
+  description?: string;
+}
+
 interface EntityView {
   name: string;
-  neighbors: Array<{ name: string; weight: number }>;
+  kind: string;
+  description: string;
+  aliases: string[];
+  neighbors: EntityNeighbor[];
   documents: Array<{
     title: string;
     sourceUri: string;
@@ -364,6 +398,14 @@ interface EntityView {
   rows: Json[];
 }
 
+interface CommunityView {
+  id: string;
+  label: string;
+  size: number;
+  summary: string;
+  entityNames: string[];
+}
+
 function firstString(...values: unknown[]): string {
   for (const value of values) {
     if (typeof value === "string" && value.trim().length > 0) return value.trim();
@@ -371,11 +413,35 @@ function firstString(...values: unknown[]): string {
   return "";
 }
 
+function capitalizeLabel(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return "";
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
+/** Flatten prose to one line and clip it for tool output / writer blocks. */
+function clipText(value: string, max: number): string {
+  const flat = value.replace(/\s+/gu, " ").trim();
+  if (flat.length <= max) return flat;
+  return `${flat.slice(0, max - 1).trimEnd()}…`;
+}
+
+function aliasList(entity: Json): string[] {
+  const raw = entity.aliases ?? entity.alias;
+  const values = Array.isArray(raw)
+    ? stringArray(raw)
+    : typeof raw === "string"
+      ? stringArray([raw])
+      : [];
+  return [...new Set(values)].slice(0, 8);
+}
+
 /**
  * Accept both the compact `{ entity, neighbors, documents, evidence }` shape
  * and the daemon's `GraphNeighborhoodResult`
  * (`{ center, nodes, edges, documents }`) so the researcher works against
- * either projection.
+ * either projection. Tier D responses additionally carry `kind`,
+ * `description`, `aliases` and typed (`predicate` + `description`) neighbors.
  */
 function parseEntity(data: Json): EntityView {
   const center =
@@ -390,6 +456,14 @@ function parseEntity(data: Json): EntityView {
     {};
   const name = firstString(rawEntity.name, center?.name, data.name, data.q);
   const centerId = firstString(rawEntity.id, center?.id);
+  const kind = capitalizeLabel(
+    firstString(rawEntity.kind, rawEntity.entityType, rawEntity.category, center?.kind),
+  );
+  const description = clipText(
+    firstString(rawEntity.description, rawEntity.summary, rawEntity.bio, center?.description),
+    600,
+  );
+  const aliases = aliasList(rawEntity);
   const edgeRows = Array.isArray(data.edges) ? (data.edges as Json[]) : [];
   const weightFor = (id: string): number =>
     edgeRows.reduce((sum, edge) => {
@@ -398,35 +472,66 @@ function parseEntity(data: Json): EntityView {
       if (id.length === 0 || (source !== id && target !== id)) return sum;
       return sum + numberOr(edge.weight, 1);
     }, 0);
+  // Index the center's edges by the neighbor on the other end, so the
+  // GraphNeighborhoodResult projection keeps its typed relations.
+  const edgeFor = new Map<string, Json>();
+  for (const edge of edgeRows) {
+    const source = String(edge.source ?? "");
+    const target = String(edge.target ?? "");
+    if (centerId.length === 0) break;
+    if (source === centerId && target.length > 0) edgeFor.set(target, edge);
+    else if (target === centerId && source.length > 0) edgeFor.set(source, edge);
+  }
   const neighborRows = Array.isArray(data.neighbors)
     ? (data.neighbors as Json[])
     : Array.isArray(rawEntity.neighbors)
       ? (rawEntity.neighbors as Json[])
       : [];
   const nodeRows = Array.isArray(data.nodes) ? (data.nodes as Json[]) : [];
-  const byName = new Map<string, number>();
-  const rememberNeighbor = (neighborName: string, weight: number): void => {
+  const byName = new Map<string, EntityNeighbor>();
+  const rememberNeighbor = (
+    neighborName: string,
+    weight: number,
+    predicate = "",
+    description = "",
+  ): void => {
     if (neighborName.length === 0) return;
-    byName.set(neighborName, Math.max(byName.get(neighborName) ?? 0, weight));
+    const existing = byName.get(neighborName);
+    if (existing) {
+      existing.weight = Math.max(existing.weight, weight);
+      if (!existing.predicate && predicate) existing.predicate = predicate;
+      if (!existing.description && description) {
+        existing.description = clipText(description, 240);
+      }
+      return;
+    }
+    byName.set(neighborName, {
+      name: neighborName,
+      weight,
+      ...(predicate ? { predicate } : {}),
+      ...(description ? { description: clipText(description, 240) } : {}),
+    });
   };
   for (const row of neighborRows) {
     rememberNeighbor(
       firstString(row.name, row.label, row.id),
       numberOr(row.weight ?? row.score, 0),
+      firstString(row.predicate, row.relation, row.rel, row.edgeType),
+      firstString(row.description, row.snippet, row.context),
     );
   }
   for (const node of nodeRows) {
     const id = String(node.id ?? "");
     if (id.length === 0 || id === centerId) continue;
+    const edge = edgeFor.get(id) ?? {};
     rememberNeighbor(
       firstString(node.name, node.id),
       weightFor(id) || numberOr(node.degree, 0),
+      firstString(edge.predicate, edge.relation, edge.rel, edge.label),
+      firstString(edge.description, edge.snippet, node.description),
     );
   }
-  const neighbors = [...byName.entries()].map(([neighborName, weight]) => ({
-    name: neighborName,
-    weight,
-  }));
+  const neighbors = [...byName.values()];
   const documentRows = Array.isArray(data.documents)
     ? (data.documents as Json[])
     : Array.isArray(data.sources)
@@ -469,7 +574,7 @@ function parseEntity(data: Json): EntityView {
       ...(document.sourceUri ? { sourceUri: document.sourceUri } : {}),
     });
   }
-  return { name, neighbors, documents, rows: rowsRaw };
+  return { name, kind, description, aliases, neighbors, documents, rows: rowsRaw };
 }
 
 async function knowledgeSearch(ctx: ToolContext, args: Json): Promise<ToolOutcome> {
@@ -537,13 +642,44 @@ async function entityLookup(ctx: ToolContext, args: Json): Promise<ToolOutcome> 
           Math.max(ctx.graph.get(neighbor.name) ?? 0, neighbor.weight),
         );
       }
+      if (
+        view.kind ||
+        view.description ||
+        view.aliases.length > 0 ||
+        view.neighbors.some((neighbor) => neighbor.predicate || neighbor.description)
+      ) {
+        ctx.knowledge.set(label.toLowerCase(), { ...view, name: label });
+      }
       let added = 0;
       for (const row of view.rows) {
         const content = typeof row.content === "string" ? row.content : "";
         const boost = content.trim().length >= 220 ? 2.6 : 1.8;
         if (addRecallRow(ctx.bank, row, boost, "entity_lookup")) added += 1;
       }
-      lines.push(`Entity match: ${label} (${added} passage(s)).`);
+      const kindTag = view.kind ? ` [${view.kind}]` : "";
+      const aliasTag =
+        view.aliases.length > 0
+          ? ` (aliases: ${view.aliases.slice(0, 6).join(", ")})`
+          : "";
+      const descriptionTag = view.description ? ` — ${view.description}` : "";
+      lines.push(
+        `Entity match: ${label}${kindTag}${aliasTag}${descriptionTag} (${added} passage(s)).`,
+      );
+      const typed = view.neighbors
+        .filter((neighbor) => neighbor.predicate)
+        .slice(0, 10);
+      if (typed.length > 0) {
+        lines.push(
+          `Relationships: ${typed
+            .map(
+              (neighbor) =>
+                `${label} --[${neighbor.predicate}]--> ${neighbor.name}${
+                  neighbor.description ? ` (${neighbor.description})` : ""
+                }`,
+            )
+            .join("; ")}.`,
+        );
+      }
       if (view.neighbors.length > 0) {
         lines.push(
           `Connected: ${view.neighbors
@@ -602,6 +738,15 @@ async function readDocument(ctx: ToolContext, args: Json): Promise<ToolOutcome> 
   return { summary: lines.join("\n") };
 }
 
+function parseCommunity(row: Json): CommunityView {
+  const id = firstString(row.id, row.communityId, row.label);
+  const label = firstString(row.label, row.title, row.name, row.id, "community");
+  const size = numberOr(row.size ?? row.memberCount ?? row.entityCount, 0);
+  const summary = clipText(firstString(row.summary, row.description, row.thesis), 900);
+  const entityNames = stringArray(row.entityNames ?? row.entities ?? row.members).slice(0, 8);
+  return { id: id || label, label, size, summary, entityNames };
+}
+
 async function communitySearch(ctx: ToolContext, args: Json): Promise<ToolOutcome> {
   const query = typeof args.query === "string" && args.query.trim() ? args.query : ctx.query;
   try {
@@ -609,16 +754,28 @@ async function communitySearch(ctx: ToolContext, args: Json): Promise<ToolOutcom
       ctx.access,
       `/v1/graph/communities/search?scope=${encodeURIComponent(ctx.scopeId)}&q=${encodeURIComponent(query)}&limit=6`,
     );
-    const rows = Array.isArray(data.communities) ? (data.communities as Json[]) : [];
+    const rows = Array.isArray(data.matches)
+      ? (data.matches as Json[])
+      : Array.isArray(data.communities)
+        ? (data.communities as Json[])
+        : Array.isArray(data.items)
+          ? (data.items as Json[])
+          : [];
     if (rows.length === 0) return { summary: `community_search: no thematic community for “${query}”.` };
     const lines = [`community_search: ${rows.length} matching thematic community(ies).`];
     for (const row of rows.slice(0, 6)) {
-      const label = String(row.label ?? row.id ?? "community");
-      const size = numberOr(row.size, 0);
-      const entities = stringArray(row.entityNames).slice(0, 6);
+      const community = parseCommunity(row);
+      if (community.summary || community.entityNames.length > 0) {
+        ctx.communities.set(community.id.toLowerCase(), community);
+      }
       lines.push(
-        `- ${label} (size ${size})${entities.length > 0 ? ` · ${entities.join(", ")}` : ""}`,
+        `- ${community.label} (size ${community.size})${
+          community.entityNames.length > 0
+            ? ` · ${community.entityNames.slice(0, 6).join(", ")}`
+            : ""
+        }`,
       );
+      if (community.summary) lines.push(`  ${community.summary}`);
     }
     return { summary: lines.join("\n") };
   } catch (error) {
@@ -874,10 +1031,11 @@ function extractiveAnswer(
 }
 
 function sourceRef(entry: EvidenceEntry, index: number, scopeId: string): SourceRef {
+  const type = entry.type === "belief" ? "belief" : "evidence";
   return {
     index,
     id: entry.id,
-    type: "evidence",
+    type,
     title: entry.title,
     scopeId,
     integrity: entry.integrity,
@@ -887,13 +1045,88 @@ function sourceRef(entry: EvidenceEntry, index: number, scopeId: string): Source
     content: entry.content,
     snippet: entry.content.replace(/\s+/gu, " ").slice(0, 260),
     ...(entry.sourceUri ? { sourceUri: entry.sourceUri } : {}),
+    ...(entry.standing ? { standing: entry.standing } : {}),
+    ...(entry.claimKey ? { claimKey: entry.claimKey } : {}),
   };
+}
+
+const KNOWLEDGE_BLOCK_LIMIT = 2_400;
+const COMMUNITY_BLOCK_LIMIT = 1_600;
+
+/** Join block lines and truncate at a clean line boundary. */
+function capBlock(lines: readonly string[], max: number): string {
+  const text = lines.join("\n").trimEnd();
+  if (text.length <= max) return text;
+  const clipped = text.slice(0, max).trimEnd();
+  const lastBreak = clipped.lastIndexOf("\n");
+  return `${(lastBreak > 0 ? clipped.slice(0, lastBreak) : clipped).trimEnd()}…`;
+}
+
+/** Rich Tier-D entity descriptions, aliases and typed relationships. */
+function buildKnowledgeBlock(knowledge: ReadonlyMap<string, EntityView>): string {
+  if (knowledge.size === 0) return "";
+  const lines: string[] = ["=== Knowledge Graph Context ==="];
+  for (const entity of knowledge.values()) {
+    const typed = entity.neighbors.filter((neighbor) => neighbor.predicate).slice(0, 8);
+    if (!entity.kind && !entity.description && entity.aliases.length === 0 && typed.length === 0) {
+      continue;
+    }
+    const kindTag = entity.kind ? ` [${entity.kind}]` : "";
+    const aliasTag =
+      entity.aliases.length > 0
+        ? ` (aliases: ${entity.aliases.slice(0, 6).join(", ")})`
+        : "";
+    const descriptionTag = entity.description
+      ? ` — ${clipText(entity.description, 400)}`
+      : "";
+    lines.push(`- ${entity.name}${kindTag}${aliasTag}${descriptionTag}`);
+    if (typed.length > 0) {
+      lines.push(
+        `  Relationships: ${typed
+          .map(
+            (neighbor) =>
+              `${entity.name} --[${neighbor.predicate}]--> ${neighbor.name}${
+                neighbor.description ? ` (${neighbor.description})` : ""
+              }`,
+          )
+          .join("; ")}`,
+      );
+    }
+  }
+  return lines.length > 1 ? capBlock(lines, KNOWLEDGE_BLOCK_LIMIT) : "";
+}
+
+/** Tier-D thematic community syntheses for broad / deep questions. */
+function buildCommunityBlock(communities: ReadonlyMap<string, CommunityView>): string {
+  if (communities.size === 0) return "";
+  const lines: string[] = ["=== Thematic Communities ==="];
+  for (const community of [...communities.values()].slice(0, 6)) {
+    if (!community.summary && community.entityNames.length === 0) continue;
+    const meta = [
+      `size ${community.size}`,
+      community.entityNames.length > 0
+        ? `key entities: ${community.entityNames.slice(0, 8).join(", ")}`
+        : "",
+    ]
+      .filter((part) => part.length > 0)
+      .join("; ");
+    lines.push(`- ${community.label} (${meta})${community.summary ? `: ${community.summary}` : ""}`);
+  }
+  return lines.length > 1 ? capBlock(lines, COMMUNITY_BLOCK_LIMIT) : "";
 }
 
 function buildWriterContext(
   selected: readonly EvidenceEntry[],
   graph: ReadonlyMap<string, number>,
-): { context: string; sources: SourceRef[]; graphBlock: string } {
+  knowledge: ReadonlyMap<string, EntityView> = new Map(),
+  communities: ReadonlyMap<string, CommunityView> = new Map(),
+): {
+  context: string;
+  sources: SourceRef[];
+  graphBlock: string;
+  knowledgeBlock: string;
+  communitiesBlock: string;
+} {
   const context = selected
     .map(
       (entry, index) =>
@@ -914,6 +1147,8 @@ function buildWriterContext(
     context,
     sources: selected.map((entry, index) => sourceRef(entry, index + 1, "")),
     graphBlock: graphLines.join("\n"),
+    knowledgeBlock: buildKnowledgeBlock(knowledge),
+    communitiesBlock: buildCommunityBlock(communities),
   };
 }
 
@@ -1110,6 +1345,8 @@ export async function* runRemoteResearch(
   const requestId = `req_${randomBytes(8).toString("hex")}`;
   const bank = new EvidenceBank();
   const graph = new Map<string, number>();
+  const knowledge = new Map<string, EntityView>();
+  const communities = new Map<string, CommunityView>();
   const access: CortexAccess = {
     cortexUrl: input.cortexUrl,
     ...(input.cortexApiKey ? { cortexApiKey: input.cortexApiKey } : {}),
@@ -1122,6 +1359,8 @@ export async function* runRemoteResearch(
     ...(input.asOfValid !== undefined ? { asOfValid: input.asOfValid } : {}),
     bank,
     graph,
+    knowledge,
+    communities,
   };
 
   yield {
@@ -1181,9 +1420,11 @@ export async function* runRemoteResearch(
     cortex_trace: {
       verb: "cortex_research",
       ms: Number((performance.now() - started).toFixed(1)),
-      evidenceCount: bank.size,
-      beliefCount: 0,
-      contestedCount: 0,
+      evidenceCount: bank.list().filter((entry) => entry.type !== "belief").length,
+      beliefCount: bank.list().filter((entry) => entry.type === "belief").length,
+      contestedCount: bank
+        .list()
+        .filter((entry) => entry.type === "belief" && entry.standing === "contested").length,
       scopeId: input.scopeId,
     },
   };
@@ -1195,14 +1436,16 @@ export async function* runRemoteResearch(
     yield { sources };
     yield {
       evidence: {
-        items: sources.map((source) => ({
-          id: source.id,
-          title: source.title,
-          integrity: source.integrity,
-          contentHash: source.contentHash,
-          quoteVerified: false,
-          ...(source.sourceUri ? { sourceUri: source.sourceUri } : {}),
-        })),
+        items: sources
+          .filter((source) => source.type === "evidence")
+          .map((source) => ({
+            id: source.id,
+            title: source.title,
+            integrity: source.integrity,
+            contentHash: source.contentHash,
+            quoteVerified: false,
+            ...(source.sourceUri ? { sourceUri: source.sourceUri } : {}),
+          })),
       },
     };
   }
@@ -1226,9 +1469,16 @@ export async function* runRemoteResearch(
       yield { thinking: `Researcher summary: ${researcherSummary.slice(0, 300)}` };
     }
     const selectedEntries = selectDiverseSources(bank.list(), input.mode);
-    const { context, graphBlock } = buildWriterContext(selectedEntries, graph);
+    const { context, graphBlock, knowledgeBlock, communitiesBlock } = buildWriterContext(
+      selectedEntries,
+      graph,
+      knowledge,
+      communities,
+    );
     const userContent = [
+      ...(knowledgeBlock ? [knowledgeBlock, ""] : []),
       ...(graphBlock ? [graphBlock, ""] : []),
+      ...(communitiesBlock ? [communitiesBlock, ""] : []),
       "=== Evidence ===",
       context,
       "",

@@ -121,6 +121,80 @@ export const CLIENT_GRAPH = `
     };
   }
 
+  function graphShortId(id) {
+    var value = String(id === undefined || id === null ? '' : id);
+    return value.length > 20 ? value.slice(0, 10) + '…' + value.slice(-6) : value;
+  }
+
+  function graphKindPillText(kind) {
+    var value = String(kind === undefined || kind === null ? '' : kind).trim();
+    if (!value || value.toLowerCase() === 'auto' || value.toLowerCase() === 'entity') return '';
+    return value;
+  }
+
+  function graphDescriptionText(value) {
+    if (typeof value !== 'string') return '';
+    return value.trim();
+  }
+
+  function graphAliasList(value) {
+    if (Array.isArray(value)) {
+      return value.map(function (alias) { return String(alias === undefined || alias === null ? '' : alias).trim(); })
+        .filter(function (alias) { return alias.length > 0; });
+    }
+    if (typeof value === 'string' && value.trim()) {
+      var text = value.trim();
+      if (text.charAt(0) === '[') {
+        try {
+          var parsed = JSON.parse(text);
+          if (Array.isArray(parsed)) return graphAliasList(parsed);
+        } catch (err) {}
+      }
+      return text.split(',').map(function (alias) { return alias.trim(); })
+        .filter(function (alias) { return alias.length > 0; });
+    }
+    return [];
+  }
+
+  function graphAliasLine(aliases) {
+    var list = graphAliasList(aliases);
+    if (!list.length) return '';
+    return 'Also known as: ' + list.join(', ');
+  }
+
+  function graphPredicateLabel(predicate) {
+    var value = String(predicate === undefined || predicate === null ? '' : predicate).trim();
+    if (!value || value.toLowerCase() === 'co_occurs' || value.toLowerCase() === 'relation') return '';
+    return value;
+  }
+
+  function graphWeightLabel(value) {
+    return String(Math.round(graphWeight(value) * 10) / 10);
+  }
+
+  function graphNeighborLabel(entry) {
+    var item = entry || {};
+    var node = item.node || {};
+    var name = String(node.name || graphShortId(node.id));
+    var predicate = graphPredicateLabel(item.predicate);
+    var head = predicate ? (item.direction === 'in' ? name + ' · ' + predicate : predicate + ' · ' + name) : name;
+    return head + ' · w' + graphWeightLabel(item.weight) + ' · ' + graphCountLabel(node.degree) + ' links';
+  }
+
+  function graphMergeAliases(node, incoming) {
+    if (!node) return;
+    var aliases = graphAliasList((node.aliases || []).concat(graphAliasList(incoming)));
+    var seen = {};
+    var out = [];
+    aliases.forEach(function (alias) {
+      var key = alias.toLowerCase();
+      if (seen[key] || alias === node.name) return;
+      seen[key] = true;
+      out.push(alias);
+    });
+    if (out.length) node.aliases = out;
+  }
+
   function graphAddNode(graph, spec) {
     if (!graph || !spec) return null;
     var id = spec.id !== undefined && spec.id !== null ? String(spec.id) : '';
@@ -128,17 +202,22 @@ export const CLIENT_GRAPH = `
     var existing = graph.nodeById[id];
     var degree = Math.max(0, graphNum(spec.degree, 0));
     var docFreq = Math.max(0, graphNum(spec.docFreq !== undefined ? spec.docFreq : spec.doc_freq, 0));
+    var description = graphDescriptionText(spec.description);
     if (existing) {
       if (degree > existing.degree) existing.degree = degree;
       if (docFreq > existing.docFreq) existing.docFreq = docFreq;
-      if (spec.name && spec.name !== shortId(id)) existing.name = String(spec.name);
+      if (spec.name && spec.name !== graphShortId(id)) existing.name = String(spec.name);
       if (spec.kind) existing.kind = String(spec.kind);
+      if (description && !existing.description) existing.description = description;
+      graphMergeAliases(existing, spec.aliases !== undefined ? spec.aliases : spec.aliases_json);
       return existing;
     }
     var node = {
       id: id,
-      name: String(spec.name || spec.label || shortId(id)),
+      name: String(spec.name || spec.label || graphShortId(id)),
       kind: spec.kind ? String(spec.kind) : 'entity',
+      description: description,
+      aliases: [],
       degree: degree,
       docFreq: docFreq,
       x: 0,
@@ -148,6 +227,7 @@ export const CLIENT_GRAPH = `
       seeded: false,
       fixed: false
     };
+    graphMergeAliases(node, spec.aliases !== undefined ? spec.aliases : spec.aliases_json);
     graph.nodeById[id] = node;
     graph.nodes.push(node);
     return node;
@@ -183,6 +263,7 @@ export const CLIENT_GRAPH = `
       source: source,
       target: target,
       predicate: predicate,
+      description: graphDescriptionText(spec.description),
       weight: graphWeight(spec.weight)
     });
     return true;
@@ -194,11 +275,21 @@ export const CLIENT_GRAPH = `
     var seen = {};
     graph.links.forEach(function (link) {
       var other = null;
+      var direction = 'out';
       if (link.source.id === node.id) other = link.target;
-      else if (link.target.id === node.id) other = link.source;
+      else if (link.target.id === node.id) {
+        other = link.source;
+        direction = 'in';
+      }
       if (!other || seen[other.id]) return;
       seen[other.id] = true;
-      out.push({ node: other, weight: link.weight, predicate: link.predicate });
+      out.push({
+        node: other,
+        weight: link.weight,
+        predicate: link.predicate,
+        description: link.description,
+        direction: direction
+      });
     });
     out.sort(function (a, b) {
       return (b.weight - a.weight) ||
@@ -734,8 +825,9 @@ export const CLIENT_GRAPH = `
     }
     var list = el('div', 'actions');
     neighbors.slice(0, GRAPH_MAX_NEIGHBOR_ROWS).forEach(function (entry) {
-      var label = (entry.node.name || shortId(entry.node.id)) + ' · ' + graphCountLabel(entry.node.degree) + ' links';
-      list.appendChild(button(label, 'btn--small', function () { graphSelectOrFocus(entry.node); }));
+      var item = button(graphNeighborLabel(entry), 'btn--small', function () { graphSelectOrFocus(entry.node); });
+      if (entry.description) item.title = entry.description;
+      list.appendChild(item);
     });
     wrap.appendChild(list);
     return wrap;
@@ -787,10 +879,15 @@ export const CLIENT_GRAPH = `
       return;
     }
     var top = el('div', 'actions');
-    top.appendChild(el('span', 'badge badge--type', String(node.kind || 'entity')));
+    var kind = graphKindPillText(node.kind);
+    top.appendChild(el('span', kind ? 'badge badge--kind' : 'badge badge--type', kind || String(node.kind || 'entity')));
     if (graphFocusId === node.id) top.appendChild(el('span', 'badge', 'FOCUSED'));
     body.appendChild(top);
     body.appendChild(el('h2', 'view__title', node.name || shortId(node.id)));
+    var description = graphDescriptionText(node.description);
+    if (description) body.appendChild(el('p', 'inspector__description', description));
+    var aliasLine = graphAliasLine(node.aliases);
+    if (aliasLine) body.appendChild(el('p', 'small muted inspector__aliases', aliasLine));
     body.appendChild(kv([
       ['ENTITY ID', node.id],
       ['KIND', node.kind || 'entity'],

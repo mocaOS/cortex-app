@@ -27,6 +27,7 @@ import {
   canonicalize,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
+  reembedScopeVectors,
   verifySignature,
   type ApiKeyRole,
   type BeliefInput,
@@ -47,6 +48,7 @@ import {
   type PrincipalKeypair,
   type PrincipalKind,
   type RecallRequest,
+  type ReembedProgress,
   type RelationEdge,
   type RelationInput,
   type ScopeKind,
@@ -73,6 +75,13 @@ import {
 } from "@mocaos/cortex-sync";
 
 import {
+  GraphEnrichmentWorker,
+  OpenAICompatibleCompilerClient,
+  type CompilerLlmClient,
+  type GraphEnrichmentProgress,
+} from "@mocaos/cortex-worker";
+
+import {
   errorCode,
   httpStatusForCode,
   toErrorEnvelope,
@@ -91,6 +100,7 @@ import {
   DEFAULT_PORT,
   MCP_PROTOCOL_VERSION,
 } from "./version.ts";
+import type { BuilderLlmConfig, StackCapabilities } from "./model-config.ts";
 
 type JsonObject = Record<string, unknown>;
 
@@ -146,6 +156,25 @@ export interface CortexHttpOptions {
   reposDir?: string;
   /** Data directory used for default storage locations (repos, receipts). */
   dataDir?: string;
+  /**
+   * Precomputed 3-light capability summary from `createModelsFromEnv`.
+   * `cortex serve` passes it; raw `createCortexHttpServer` callers get a
+   * capability view derived from the live engine instead.
+   */
+  capabilities?: StackCapabilities;
+  /**
+   * Builder LLM transport config. Used to construct the enrichment client for
+   * `POST /v1/enrich` and to advertise the `llmIngestion` light on `/health`.
+   */
+  builderLlm?: BuilderLlmConfig;
+  /** Injected enrichment client (hermetic tests / custom runtimes). */
+  compilerLlm?: CompilerLlmClient;
+  /**
+   * Daemon default for `/v1/recall` when the payload omits `rerank`.
+   * `cortex serve` sets it whenever a reranker is configured; raw
+   * `createCortexHttpServer` callers stay explicit-opt-in.
+   */
+  defaultRerank?: boolean;
 }
 
 export interface CortexHttpContext {
@@ -640,7 +669,7 @@ export async function recallFromPayload(
     ...(pickNumber(payload, ["minRelevance", "min_relevance"]) !== undefined
       ? { minRelevance: pickNumber(payload, ["minRelevance", "min_relevance"]) }
       : {}),
-    rerank: pickBoolean(payload, ["rerank"]) ?? false,
+    rerank: pickBoolean(payload, ["rerank"]) ?? ctx.options?.defaultRerank === true,
   };
   const response = await engine.recall(request);
   return { success: true, scope: scopeId, ...response };
@@ -1080,6 +1109,7 @@ async function runGitSyncForConnection(
     } catch {
       /* promotion is derived; the evidence commit already succeeded */
     }
+    maybeAutoEnrich(ctx, result.scopeId);
   }
   return result;
 }
@@ -1281,6 +1311,101 @@ export function createScopeFromPayload(payload: JsonObject, ctx: CortexHttpConte
   return { success: true, scope };
 }
 
+const HASH_EMBEDDER_PREFIX = "cortex-ngram-hash";
+const CPU_RERANKER_ID = "rerank:cpu-local";
+const DEFAULT_EMBEDDING_CONCURRENCY = 4;
+const DEFAULT_INGESTION_CONCURRENCY = 2;
+const TIER_LABELS: Record<StackCapabilities["tier"], string> = {
+  basic: "Basic (CPU)",
+  improved: "Improved (GPU Rerank)",
+  embeddings: "Embeddings",
+  full: "Full Stack",
+};
+
+function envPositiveInt(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? Math.min(parsed, 64) : fallback;
+}
+
+function envFlag(name: string): boolean {
+  const raw = process.env[name]?.trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
+/**
+ * 3-light capability view for one daemon instance.
+ *
+ * A caller that already built the stack (`cortex serve`) passes the exact
+ * `createModelsFromEnv` summary; everyone else (unit tests calling
+ * `createCortexHttpServer(engine, signer)` directly) gets an honest view
+ * derived from the live engine plus any injected LLM client/config.
+ */
+export function deriveCapabilities(ctx: CortexHttpContext): StackCapabilities {
+  if (ctx.options?.capabilities) return ctx.options.capabilities;
+
+  const embedderId = ctx.engine.embedder.id;
+  let embeddingsMode: StackCapabilities["embeddings"]["mode"];
+  let embeddingsModel: string | null;
+  if (embedderId.startsWith("onnx:")) {
+    embeddingsMode = "onnx";
+    const body = embedderId.slice("onnx:".length);
+    const at = body.lastIndexOf("@");
+    embeddingsModel = at > 0 ? body.slice(0, at) : body;
+  } else if (embedderId.startsWith(HASH_EMBEDDER_PREFIX)) {
+    embeddingsMode = "hash";
+    embeddingsModel = null;
+  } else {
+    embeddingsMode = "remote";
+    embeddingsModel = embedderId;
+  }
+
+  const rerankerId = ctx.engine.reranker?.id;
+  let rerankMode: StackCapabilities["reranker"]["mode"];
+  let rerankModel: string | null;
+  if (!rerankerId) {
+    rerankMode = "off";
+    rerankModel = null;
+  } else if (rerankerId === CPU_RERANKER_ID) {
+    rerankMode = "cpu";
+    rerankModel = "cpu";
+  } else {
+    rerankMode = "gpu";
+    rerankModel = rerankerId;
+  }
+
+  const builderLlm = ctx.options?.builderLlm;
+  const llmActive = Boolean(builderLlm || ctx.options?.compilerLlm);
+  const embeddingsActive = embeddingsMode !== "hash";
+  const rerankerActive = rerankMode !== "off";
+  const tier: StackCapabilities["tier"] = llmActive
+    ? "full"
+    : embeddingsActive
+      ? "embeddings"
+      : rerankMode === "gpu"
+        ? "improved"
+        : "basic";
+
+  return {
+    tier,
+    tierLabel: TIER_LABELS[tier],
+    reranker: { active: rerankerActive, mode: rerankMode, model: rerankModel },
+    embeddings: {
+      active: embeddingsActive,
+      mode: embeddingsMode,
+      model: embeddingsModel,
+      concurrency: envPositiveInt("CORTEX_EMBED_CONCURRENCY", DEFAULT_EMBEDDING_CONCURRENCY),
+    },
+    llmIngestion: {
+      active: llmActive,
+      model: builderLlm?.model ?? ctx.options?.compilerLlm?.model ?? null,
+      concurrency: envPositiveInt("CORTEX_INGEST_CONCURRENCY", DEFAULT_INGESTION_CONCURRENCY),
+      autoEnrich: envFlag("CORTEX_AUTO_ENRICH"),
+    },
+  };
+}
+
 export function healthBody(ctx: CortexHttpContext): JsonObject {
   const engine = ctx.engine;
   const scopes = engine.listScopes();
@@ -1307,6 +1432,7 @@ export function healthBody(ctx: CortexHttpContext): JsonObject {
       reranker: engine.reranker?.id ?? null,
       decisionModel: engine.decisionModel?.id ?? null,
     },
+    capabilities: deriveCapabilities(ctx),
     uptimeMs: Math.max(0, Date.now() - startedAt),
   };
 }
@@ -1749,6 +1875,19 @@ const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "cortex_enrich",
+    description:
+      "Run LLM graph & belief enrichment for a scope in the background; returns a job id for polling.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string" },
+        mode: { type: "string", enum: ["full", "communities"] },
+        concurrency: { type: "number" },
+      },
+    },
+  },
 ] as const;
 
 interface McpToolResult {
@@ -1829,6 +1968,13 @@ async function callMcpTool(
       return {
         content: [{ type: "text", text: JSON.stringify(communitySearchFromPayload(args, ctx)) }],
         isError: false,
+      };
+    }
+    case "cortex_enrich": {
+      const started = startEnrichment(args, ctx);
+      return {
+        content: [{ type: "text", text: JSON.stringify(started.body) }],
+        isError: started.status >= 400,
       };
     }
     default: {
@@ -2488,6 +2634,7 @@ async function runIngestJob(
     } catch (error) {
       job.graphBuildError = error instanceof Error ? error.message : String(error);
     }
+    maybeAutoEnrich(ctx, job.scopeId);
     job.status = "completed";
   } catch (error) {
     job.status = "failed";
@@ -2662,6 +2809,404 @@ function recentIngestJobs(limit = 20): IngestJob[] {
   return [...INGEST_JOBS.values()]
     .sort((left, right) => right.createdAt - left.createdAt)
     .slice(0, Math.max(1, Math.min(INGEST_JOB_HISTORY, limit)));
+}
+
+// ---------------------------------------------------------------------------
+// background LLM enrichment + vector re-embed jobs
+// ---------------------------------------------------------------------------
+
+export type BackgroundJobStatus = "running" | "completed" | "failed";
+
+export interface EnrichJob {
+  id: string;
+  scopeId: string;
+  status: BackgroundJobStatus;
+  mode: "full" | "communities";
+  concurrency: number;
+  progress?: GraphEnrichmentProgress;
+  error?: string;
+  startedAt: number;
+  finishedAt?: number;
+}
+
+export interface ReembedJob {
+  id: string;
+  scopeId: string;
+  status: BackgroundJobStatus;
+  concurrency: number;
+  batchSize: number;
+  force: boolean;
+  progress?: ReembedProgress;
+  error?: string;
+  startedAt: number;
+  finishedAt?: number;
+}
+
+const BACKGROUND_JOB_HISTORY = 100;
+const ENRICH_JOBS = new Map<string, EnrichJob>();
+const REEMBED_JOBS = new Map<string, ReembedJob>();
+let BACKGROUND_JOB_COUNTER = 0;
+
+function newBackgroundJobId(prefix: string): string {
+  BACKGROUND_JOB_COUNTER += 1;
+  return `${prefix}_${Date.now().toString(36)}_${BACKGROUND_JOB_COUNTER.toString(36)}`;
+}
+
+function rememberBackgroundJob<T extends { id: string }>(map: Map<string, T>, job: T): void {
+  map.set(job.id, job);
+  while (map.size > BACKGROUND_JOB_HISTORY) {
+    const oldest = map.keys().next();
+    if (oldest.done) break;
+    map.delete(oldest.value);
+  }
+}
+
+function clampInteger(
+  value: number | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(value)));
+}
+
+function activeEnrichJob(scopeId: string): EnrichJob | undefined {
+  for (const job of ENRICH_JOBS.values()) {
+    if (job.scopeId === scopeId && job.status === "running") return job;
+  }
+  return undefined;
+}
+
+function activeReembedJob(scopeId: string): ReembedJob | undefined {
+  for (const job of REEMBED_JOBS.values()) {
+    if (job.scopeId === scopeId && job.status === "running") return job;
+  }
+  return undefined;
+}
+
+/**
+ * The enrichment client for this daemon: an injected `compilerLlm` always
+ * wins; otherwise the plain `builderLlm` transport config is promoted to an
+ * OpenAI-compatible client on first use.
+ */
+function enrichmentLlm(ctx: CortexHttpContext): CompilerLlmClient | undefined {
+  if (ctx.options?.compilerLlm) return ctx.options.compilerLlm;
+  const builder = ctx.options?.builderLlm;
+  if (!builder) return undefined;
+  try {
+    return new OpenAICompatibleCompilerClient({
+      baseUrl: builder.baseUrl,
+      model: builder.model,
+      ...(builder.apiKey ? { apiKey: builder.apiKey } : {}),
+      endpointLabel: builder.endpointLabel,
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+interface StartedJobBody {
+  status: number;
+  body: JsonObject;
+}
+
+function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJobBody {
+  const llm = enrichmentLlm(ctx);
+  if (!llm) {
+    return {
+      status: 503,
+      body: {
+        success: false,
+        code: "llm_ingestion_not_configured",
+        error:
+          "Configure CORTEX_LLM_BASE_URL and CORTEX_INGEST_MODEL to run LLM graph enrichment",
+      },
+    };
+  }
+
+  const scopeId = resolveScopeId(
+    ctx.engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  const running = activeEnrichJob(scopeId);
+  if (running) {
+    return {
+      status: 202,
+      body: {
+        success: true,
+        jobId: running.id,
+        scopeId,
+        concurrency: running.concurrency,
+        status: running.status,
+        alreadyRunning: true,
+      },
+    };
+  }
+
+  const configured = ctx.options?.capabilities?.llmIngestion.concurrency;
+  const concurrency = clampInteger(
+    pickNumber(payload, ["concurrency"]),
+    typeof configured === "number"
+      ? configured
+      : envPositiveInt("CORTEX_INGEST_CONCURRENCY", DEFAULT_INGESTION_CONCURRENCY),
+    1,
+    64,
+  );
+  const chunksPerCall = clampInteger(pickNumber(payload, ["chunksPerCall", "chunks_per_call"]), 2, 1, 4);
+  const mode = pickString(payload, ["mode"]) === "communities" ? "communities" : "full";
+  const maxChunks = pickNumber(payload, ["maxChunks", "max_chunks"]);
+  const extractBeliefs = pickBoolean(payload, ["extractBeliefs", "extract_beliefs"]);
+
+  const job: EnrichJob = {
+    id: newBackgroundJobId("enrich"),
+    scopeId,
+    status: "running",
+    mode,
+    concurrency,
+    startedAt: Date.now(),
+  };
+  rememberBackgroundJob(ENRICH_JOBS, job);
+
+  const worker = new GraphEnrichmentWorker({
+    engine: ctx.engine,
+    signer: ctx.signer,
+    llm,
+    scopeId,
+    concurrency,
+    chunksPerCall,
+    mode,
+    ...(maxChunks !== undefined ? { maxChunks: Math.max(0, Math.trunc(maxChunks)) } : {}),
+    ...(extractBeliefs !== undefined ? { extractBeliefs } : {}),
+    onProgress: (progress) => {
+      job.progress = progress;
+    },
+  });
+  void worker
+    .run()
+    .then((result) => {
+      job.progress = result;
+      job.status = "completed";
+    })
+    .catch((error: unknown) => {
+      job.status = "failed";
+      job.error = error instanceof Error ? error.message : String(error);
+    })
+    .finally(() => {
+      job.finishedAt = Date.now();
+    });
+
+  return {
+    status: 202,
+    body: {
+      success: true,
+      jobId: job.id,
+      scopeId,
+      concurrency,
+      mode,
+      status: "running",
+      startedAt: job.startedAt,
+    },
+  };
+}
+
+/** Current SQLite counts that tell an operator how far enrichment got. */
+function enrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
+  const count = (sql: string): number => {
+    try {
+      return engine.db.prepare(sql).get<{ n: number }>(scopeId)?.n ?? 0;
+    } catch {
+      return 0;
+    }
+  };
+  return {
+    entities: count(
+      "SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND kind IS NOT NULL AND kind <> ''",
+    ),
+    relations: count(
+      "SELECT COUNT(*) AS n FROM relations WHERE scope_id = ? AND predicate <> 'co_occurs'",
+    ),
+    communitySummaries: count(
+      "SELECT COUNT(*) AS n FROM community_summaries WHERE scope_id = ?",
+    ),
+  };
+}
+
+function jobFromQuery<T extends { scopeId: string; startedAt: number }>(
+  url: URL,
+  jobs: Map<string, T>,
+  ctx: CortexHttpContext,
+  label: string,
+): T {
+  const jobId = url.searchParams.get("jobId") ?? url.searchParams.get("job_id");
+  if (jobId) {
+    const job = jobs.get(jobId);
+    if (!job) throw new CortexError("not_found", `unknown ${label} job ${jobId}`);
+    return job;
+  }
+  const rawScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+  const scopeId = rawScope
+    ? resolveScopeId(ctx.engine, rawScope, ctx.options?.defaultScopeId)
+    : undefined;
+  const latest = [...jobs.values()]
+    .filter((job) => scopeId === undefined || job.scopeId === scopeId)
+    .sort((left, right) => right.startedAt - left.startedAt)[0];
+  if (!latest) {
+    throw new CortexError(
+      "not_found",
+      scopeId ? `no ${label} job for ${scopeId}` : `no ${label} job has run yet`,
+    );
+  }
+  return latest;
+}
+
+function enrichStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
+  const job = jobFromQuery(url, ENRICH_JOBS, ctx, "enrichment");
+  return {
+    success: true,
+    jobId: job.id,
+    scopeId: job.scopeId,
+    status: job.status,
+    progress: job.progress ?? null,
+    error: job.error ?? null,
+    counts: enrichmentCounts(ctx.engine, job.scopeId),
+    job: {
+      jobId: job.id,
+      scopeId: job.scopeId,
+      status: job.status,
+      mode: job.mode,
+      concurrency: job.concurrency,
+      ...(job.progress ? { progress: job.progress } : {}),
+      ...(job.error ? { error: job.error } : {}),
+      startedAt: job.startedAt,
+      ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    },
+  };
+}
+
+function startReembed(payload: JsonObject, ctx: CortexHttpContext): StartedJobBody {
+  const scopeId = resolveScopeId(
+    ctx.engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  const running = activeReembedJob(scopeId);
+  if (running) {
+    return {
+      status: 202,
+      body: {
+        success: true,
+        jobId: running.id,
+        scopeId,
+        concurrency: running.concurrency,
+        status: running.status,
+        alreadyRunning: true,
+      },
+    };
+  }
+
+  const configured = ctx.options?.capabilities?.embeddings.concurrency;
+  const concurrency = clampInteger(
+    pickNumber(payload, ["concurrency"]),
+    typeof configured === "number"
+      ? configured
+      : envPositiveInt("CORTEX_EMBED_CONCURRENCY", DEFAULT_EMBEDDING_CONCURRENCY),
+    1,
+    64,
+  );
+  const batchSize = clampInteger(pickNumber(payload, ["batchSize", "batch_size"]), 32, 1, 128);
+  const force = pickBoolean(payload, ["force"]) === true;
+
+  const job: ReembedJob = {
+    id: newBackgroundJobId("reembed"),
+    scopeId,
+    status: "running",
+    concurrency,
+    batchSize,
+    force,
+    startedAt: Date.now(),
+  };
+  rememberBackgroundJob(REEMBED_JOBS, job);
+
+  void reembedScopeVectors({
+    gateway: ctx.engine.writeGateway,
+    embedder: ctx.engine.embedder,
+    scopeId,
+    resolveEvidenceContent: (id, raw) => raw ?? ctx.engine.getEvidence(id)?.content ?? null,
+    concurrency,
+    batchSize,
+    force,
+    onProgress: (progress) => {
+      job.progress = progress;
+    },
+  })
+    .then((progress) => {
+      job.progress = progress;
+      job.status = "completed";
+    })
+    .catch((error: unknown) => {
+      job.status = "failed";
+      job.error = error instanceof Error ? error.message : String(error);
+    })
+    .finally(() => {
+      job.finishedAt = Date.now();
+    });
+
+  return {
+    status: 202,
+    body: {
+      success: true,
+      jobId: job.id,
+      scopeId,
+      concurrency,
+      batchSize,
+      force,
+      status: "running",
+      startedAt: job.startedAt,
+    },
+  };
+}
+
+function reembedStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
+  const job = jobFromQuery(url, REEMBED_JOBS, ctx, "reembed");
+  return {
+    success: true,
+    jobId: job.id,
+    scopeId: job.scopeId,
+    status: job.status,
+    progress: job.progress ?? null,
+    error: job.error ?? null,
+    job: {
+      jobId: job.id,
+      scopeId: job.scopeId,
+      status: job.status,
+      concurrency: job.concurrency,
+      batchSize: job.batchSize,
+      force: job.force,
+      ...(job.progress ? { progress: job.progress } : {}),
+      ...(job.error ? { error: job.error } : {}),
+      startedAt: job.startedAt,
+      ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    },
+  };
+}
+
+/**
+ * Fire-and-forget enrichment after ingest commits. Enabled only when the
+ * operator turned on `CORTEX_AUTO_ENRICH` (the `llmIngestion.autoEnrich`
+ * light) and an LLM is actually configured. Never blocks or fails ingest.
+ */
+function maybeAutoEnrich(ctx: CortexHttpContext, scopeId: string): void {
+  try {
+    const capabilities = deriveCapabilities(ctx);
+    if (capabilities.llmIngestion.autoEnrich !== true) return;
+    if (!enrichmentLlm(ctx)) return;
+    if (activeEnrichJob(scopeId)) return;
+    startEnrichment({ scope: scopeId, concurrency: capabilities.llmIngestion.concurrency }, ctx);
+  } catch {
+    /* derived background work must never break the completed ingest */
+  }
 }
 
 function assertCuratorTokenIfProvided(request: Request, options: CortexHttpOptions): void {
@@ -2855,6 +3400,10 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
         "POST /v1/ingest/dir",
         "GET /v1/ingest/status",
         "GET /v1/ingest/jobs",
+        "POST /v1/enrich",
+        "GET /v1/enrich/status",
+        "POST /v1/reembed",
+        "GET /v1/reembed/status",
         "POST /v1/verify",
         "POST /mcp",
       ],
@@ -3319,6 +3868,28 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
       success: true,
       jobs: recentIngestJobs(Number.isFinite(requested) ? requested : 20),
     });
+  }
+
+  if (path === "/v1/enrich") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const started = startEnrichment(await readJsonBody(request, limit), ctx);
+    return jsonResponse(started.body, started.status);
+  }
+
+  if (path === "/v1/enrich/status") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    return jsonResponse(enrichStatusBody(url, ctx));
+  }
+
+  if (path === "/v1/reembed") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const started = startReembed(await readJsonBody(request, limit), ctx);
+    return jsonResponse(started.body, started.status);
+  }
+
+  if (path === "/v1/reembed/status") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    return jsonResponse(reembedStatusBody(url, ctx));
   }
 
   if (path === "/v1/verify") {

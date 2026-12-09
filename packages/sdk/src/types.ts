@@ -66,6 +66,8 @@ export type {
   RecallRequest,
   RecallResponse,
   RecallStats,
+  ReembedOptions,
+  ReembedProgress,
   RelationEdge,
   RelationInput,
   ScopeDocumentSourceType,
@@ -131,6 +133,7 @@ import type {
   RecallRequest,
   RecallResponse,
   Reranker,
+  ReembedProgress,
   ScopeDocumentsOptions,
   ScopeDocumentsResult,
   ScopeRecord,
@@ -210,6 +213,37 @@ export interface CortexHttpOptions {
 /** Minimal fetch shape the remote client depends on. */
 export type HttpFetch = (input: string, init?: RequestInit) => Promise<Response>;
 
+/** A daemon's capability tier: Basic, Improved, Embeddings or Full Stack. */
+export type CortexTier = "basic" | "improved" | "embeddings" | "full";
+
+/**
+ * Three-light capability view reported under `/health`.
+ *
+ * Each light reflects a successful probe or a completed artifact, never the
+ * mere existence of a route, so a down endpoint reads as `active: false`.
+ */
+export interface HealthCapabilities {
+  tier: CortexTier;
+  tierLabel: string;
+  reranker: {
+    active: boolean;
+    mode: "cpu" | "gpu" | "off";
+    model: string | null;
+  };
+  embeddings: {
+    active: boolean;
+    mode: string;
+    model: string | null;
+    concurrency: number;
+  };
+  llmIngestion: {
+    active: boolean;
+    model: string | null;
+    concurrency: number;
+    autoEnrich: boolean;
+  };
+}
+
 /** Liveness/identity payload returned by both clients. */
 export interface CortexHealth {
   ok: boolean;
@@ -217,6 +251,8 @@ export interface CortexHealth {
   version: string;
   principalId?: string;
   scopeId?: string;
+  /** Present on daemons that expose the 3-light capability contract. */
+  capabilities?: HealthCapabilities;
   [key: string]: unknown;
 }
 
@@ -275,6 +311,141 @@ export interface ConnectGithubSourceInput {
 
 /** Loose record for GitHub source responses (connections are daemon-shaped). */
 export type GithubSourceRecord = Record<string, unknown>;
+
+/** Lifecycle state of a background daemon job. */
+export type BackgroundJobStatus = "running" | "completed" | "failed";
+
+/** Enrichment mode: full extraction, or community summaries only. */
+export type EnrichMode = "full" | "communities";
+
+/** Options for `CortexHttpClient.enrichScope()`. */
+export interface EnrichScopeOptions {
+  scopeId?: string;
+  concurrency?: number;
+  chunksPerCall?: number;
+  mode?: EnrichMode;
+  maxChunks?: number;
+  extractBeliefs?: boolean;
+}
+
+/** Options for `CortexHttpClient.enrichStatus()`. */
+export interface EnrichStatusOptions {
+  jobId?: string;
+  scope?: string;
+}
+
+/** Options for `CortexHttpClient.reembedScope()`. */
+export interface ReembedScopeOptions {
+  scopeId?: string;
+  concurrency?: number;
+  batchSize?: number;
+  force?: boolean;
+}
+
+/** Options for `CortexHttpClient.reembedStatus()`. */
+export interface ReembedStatusOptions {
+  jobId?: string;
+  scope?: string;
+}
+
+/**
+ * Progress snapshot of a background LLM enrichment job. Field names mirror the
+ * daemon's worker progress so no translation layer is required.
+ */
+export interface EnrichProgress {
+  phase: string;
+  concurrency: number;
+  totalChunks: number;
+  processedChunks: number;
+  skippedChunks: number;
+  failedChunks: number;
+  entitiesUpserted: number;
+  relationsUpserted: number;
+  beliefsAsserted: number;
+  aliasesMerged: number;
+  communitiesSummarized: number;
+  inputTokens: number;
+  outputTokens: number;
+  elapsedMs: number;
+}
+
+/** `POST /v1/enrich` — the job started (or already running) for a scope. */
+export interface EnrichJobResponse {
+  success: boolean;
+  jobId: string;
+  scopeId: string;
+  status: BackgroundJobStatus;
+  concurrency?: number;
+  mode?: EnrichMode;
+  alreadyRunning?: boolean;
+  startedAt?: number;
+  code?: string;
+  error?: string;
+}
+
+/** One background enrichment job as reported by the status route. */
+export interface EnrichJobSnapshot {
+  jobId: string;
+  scopeId: string;
+  status: BackgroundJobStatus;
+  mode?: EnrichMode;
+  progress?: EnrichProgress;
+  error?: string;
+  startedAt?: number;
+  finishedAt?: number;
+}
+
+/** Current enrichment artifacts in a scope (typed entities, relations, summaries). */
+export interface EnrichScopeCounts {
+  entities: number;
+  relations: number;
+  communitySummaries: number;
+}
+
+/** `GET /v1/enrich/status` — job state plus live artifact counts. */
+export interface EnrichStatusResponse {
+  success: boolean;
+  scopeId?: string;
+  job?: EnrichJobSnapshot;
+  counts?: EnrichScopeCounts;
+  code?: string;
+  error?: string;
+}
+
+/** `POST /v1/reembed` — the vector backfill job started (or already running). */
+export interface ReembedJobResponse {
+  success: boolean;
+  jobId: string;
+  scopeId: string;
+  status: BackgroundJobStatus;
+  concurrency?: number;
+  batchSize?: number;
+  force?: boolean;
+  alreadyRunning?: boolean;
+  startedAt?: number;
+  code?: string;
+  error?: string;
+}
+
+/** One background re-embed job as reported by the status route. */
+export interface ReembedJobSnapshot {
+  jobId: string;
+  scopeId: string;
+  status: BackgroundJobStatus;
+  progress?: ReembedProgress;
+  error?: string;
+  startedAt?: number;
+  finishedAt?: number;
+}
+
+/** `GET /v1/reembed/status` — job state plus the live `ReembedProgress`. */
+export interface ReembedStatusResponse {
+  success: boolean;
+  scopeId?: string;
+  job?: ReembedJobSnapshot;
+  code?: string;
+  error?: string;
+}
 
 /**
  * Curator credential for `approveBelief()`.

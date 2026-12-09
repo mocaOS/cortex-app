@@ -46,6 +46,7 @@ import {
   type CortexIdentity,
 } from "./identity.ts";
 import {
+  createModelsFromEnv,
   loadModelStackFromEnv,
   type ModelStack,
 } from "./model-config.ts";
@@ -233,6 +234,11 @@ export interface CliContextOptions extends CliEnvironment {
   dbPath?: string;
   scopeId?: string;
   principalId?: string;
+  /**
+   * Pre-built model stack (e.g. `cortex serve`'s daemon variant with the
+   * default CPU reranker). Defaults to the strict CLI stack from env.
+   */
+  models?: ModelStack;
 }
 
 export interface CliContext {
@@ -259,12 +265,13 @@ export function openCliContext(options: CliContextOptions = {}): CliContext {
     principalId: options.principalId ?? env.CORTEX_PRINCIPAL_ID,
     kind: (env.CORTEX_PRINCIPAL_KIND as PrincipalKind | undefined) ?? undefined,
   });
-  const models = loadModelStackFromEnv(env);
+  const models = options.models ?? loadModelStackFromEnv(env);
   const engine = new CortexEngine({
     dbPath,
     ...(models.embedder ? { embedder: models.embedder } : {}),
     ...(models.reranker ? { reranker: models.reranker } : {}),
     ...(models.decisionModel ? { decisionModel: models.decisionModel } : {}),
+    embedConcurrency: models.summary.capabilities.embeddings.concurrency,
   });
   engine.registerPrincipal(identity);
   const scopeId = resolveScopeId(
@@ -2002,7 +2009,10 @@ async function commandServe(
   io: CliRunIO,
   wantsJson: boolean,
 ): Promise<CommandOutcome> {
-  const ctx = openCliContext({ ...contextOptionsFromArgs(args, env), env });
+  // Daemon mode: default to the built-in CPU reranker (`rerank:cpu-local`) so
+  // `cortex serve` boots green in Basic mode unless `CORTEX_RERANK=off`.
+  const models = createModelsFromEnv(env, { defaultCpuReranker: true });
+  const ctx = openCliContext({ ...contextOptionsFromArgs(args, env), env, models });
   const port = integerFlag(args, "port") ?? DEFAULT_PORT;
   const host = flag(args, "host") ?? DEFAULT_HOST;
   const apiKey = flag(args, "api-key", "apiKey") ?? env.CORTEX_API_KEY;
@@ -2023,6 +2033,9 @@ async function commandServe(
     dataDir: ctx.dataDir,
     port,
     host,
+    capabilities: models.summary.capabilities,
+    ...(models.builderLlm ? { builderLlm: models.builderLlm } : {}),
+    defaultRerank: Boolean(models.reranker),
     onRequest: bool(args, "quiet")
       ? undefined
       : (info) => {
@@ -2042,7 +2055,13 @@ async function commandServe(
     curatorId: curator.principalId,
     curatorTokenRequired: Boolean(curatorToken),
     models: ctx.models.summary,
-    health: healthBody(httpContext(ctx)),
+    health: healthBody(
+      httpContext(ctx, {
+        capabilities: models.summary.capabilities,
+        ...(models.builderLlm ? { builderLlm: models.builderLlm } : {}),
+        defaultRerank: Boolean(models.reranker),
+      }),
+    ),
   };
   io.stdout?.(
     wantsJson

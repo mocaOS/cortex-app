@@ -97,6 +97,12 @@ export function requiredRoleForHttp(method: string, path: string): ApiKeyRole {
     return "ingest";
   }
 
+  // Background LLM enrichment starts ingest-grade work; status polling only reads.
+  if (route === "/v1/enrich" || route === "/v1/reembed") {
+    return verb === "GET" || verb === "HEAD" ? "read" : "ingest";
+  }
+  if (route === "/v1/enrich/status" || route === "/v1/reembed/status") return "read";
+
   if (route === "/v1/assert" || route === "/v1/forget" || route === "/v1/forget/by-source") {
     return "write";
   }
@@ -123,6 +129,7 @@ const MCP_TOOL_ROLES: Record<string, ApiKeyRole> = {
   cortex_community_search: "read",
   cortex_record: "ingest",
   cortex_graph_build: "ingest",
+  cortex_enrich: "ingest",
   cortex_assert: "write",
   cortex_forget: "write",
   cortex_watch: "write",

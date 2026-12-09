@@ -47,6 +47,10 @@ import {
   type CortexHttpOptions,
   type CuratorCredential,
   type DeleteDocumentOptions,
+  type EnrichJobResponse,
+  type EnrichScopeOptions,
+  type EnrichStatusOptions,
+  type EnrichStatusResponse,
   type ForgetRequest,
   type GithubSourceRecord,
   type GraphCoreInput,
@@ -57,6 +61,10 @@ import {
   type LookupEntityOptions,
   type RecallInput,
   type RecordInput,
+  type ReembedJobResponse,
+  type ReembedScopeOptions,
+  type ReembedStatusOptions,
+  type ReembedStatusResponse,
   type WatchInput,
   type WorkOrderInput,
 } from "./types.ts";
@@ -398,6 +406,59 @@ export class CortexHttpClient implements CortexClientInterface {
     });
     const payload = await this.request<unknown>("DELETE", "/v1/documents", body);
     return unwrapOne<ForgetBySourceResult>(payload, ["forget", "result"]);
+  }
+
+  // ---- tiers & backfills ----
+
+  /**
+   * `POST /v1/enrich` — start (or re-attach to) background LLM graph
+   * enrichment for one scope. Returns the job id immediately; poll
+   * `enrichStatus()` for progress.
+   */
+  async enrichScope(options: EnrichScopeOptions = {}): Promise<EnrichJobResponse> {
+    const body = withoutUndefined({
+      scopeId: options.scopeId ?? this.defaultScopeId,
+      concurrency: options.concurrency,
+      chunksPerCall: options.chunksPerCall,
+      mode: options.mode,
+      maxChunks: options.maxChunks,
+      extractBeliefs: options.extractBeliefs,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/enrich", body);
+    return unwrapOne<EnrichJobResponse>(payload, ["enrich", "result"]);
+  }
+
+  /** `GET /v1/enrich/status?jobId=&scope=` — job state plus artifact counts. */
+  async enrichStatus(options: EnrichStatusOptions = {}): Promise<EnrichStatusResponse> {
+    const params: Record<string, string | undefined> = {
+      jobId: options.jobId,
+      scope: options.scope ?? (options.jobId === undefined ? this.defaultScopeId : undefined),
+    };
+    return this.request<EnrichStatusResponse>("GET", `/v1/enrich/status${queryString(params)}`);
+  }
+
+  /**
+   * `POST /v1/reembed` — start (or re-attach to) a background vector backfill
+   * over one scope. Returns the job id immediately; poll `reembedStatus()`.
+   */
+  async reembedScope(options: ReembedScopeOptions = {}): Promise<ReembedJobResponse> {
+    const body = withoutUndefined({
+      scopeId: options.scopeId ?? this.defaultScopeId,
+      concurrency: options.concurrency,
+      batchSize: options.batchSize,
+      force: options.force,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/reembed", body);
+    return unwrapOne<ReembedJobResponse>(payload, ["reembed", "result"]);
+  }
+
+  /** `GET /v1/reembed/status?jobId=&scope=` — job state plus live progress. */
+  async reembedStatus(options: ReembedStatusOptions = {}): Promise<ReembedStatusResponse> {
+    const params: Record<string, string | undefined> = {
+      jobId: options.jobId,
+      scope: options.scope ?? (options.jobId === undefined ? this.defaultScopeId : undefined),
+    };
+    return this.request<ReembedStatusResponse>("GET", `/v1/reembed/status${queryString(params)}`);
   }
 
   // ---- scopes ----
