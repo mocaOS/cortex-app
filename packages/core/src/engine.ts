@@ -1502,15 +1502,28 @@ export class CortexEngine {
   listEvidenceBySource(scopeId: string, sourceUri: string, limit = 200): EvidenceRecord[] {
     const scope = this.requireScope(scopeId);
     const capped = Math.max(1, Math.min(Math.trunc(limit), 500));
-    return this.writeGateway
-      .all<EvidenceRow>(
-        `SELECT * FROM evidence
-         WHERE scope_id = ? AND source_uri = ? AND status = 'active'
-         ORDER BY seq ASC
-         LIMIT ?`,
-        [scope.id, sourceUri, capped],
-      )
-      .map((row) => this.evidenceFromRow(row));
+    const exact = this.writeGateway.all<EvidenceRow>(
+      `SELECT * FROM evidence
+       WHERE scope_id = ? AND source_uri = ? AND status = 'active'
+       ORDER BY seq ASC
+       LIMIT ?`,
+      [scope.id, sourceUri, capped],
+    );
+    if (exact.length > 0) return exact.map((row) => this.evidenceFromRow(row));
+    // Fallback for agents passing a clean filename (e.g. "fortune.com (7).md")
+    // instead of the full upload:// or github:// URI: match the tail segment.
+    const cleanName = sourceUri.trim().replace(/^\/+/u, "");
+    if (cleanName.length === 0) return [];
+    const escaped = cleanName.replace(/[%_\\]/gu, "\\$&");
+    const suffixRows = this.writeGateway.all<EvidenceRow>(
+      `SELECT * FROM evidence
+       WHERE scope_id = ? AND status = 'active'
+         AND (source_uri LIKE ? ESCAPE '\\' OR source_uri = ?)
+       ORDER BY seq ASC
+       LIMIT ?`,
+      [scope.id, `%/${escaped}`, `upload://${cleanName}`, capped],
+    );
+    return suffixRows.map((row) => this.evidenceFromRow(row));
   }
 
   private async embedOne(text: string): Promise<Float32Array> {
@@ -6508,7 +6521,10 @@ export class CortexEngine {
   /** Lazy 1-hop neighborhood expansion for click-to-traverse graph navigation. */
   graphNeighborhood(scopeId: string, options: GraphNeighborhoodOptions = {}): GraphNeighborhoodResult {
     const scope = this.requireScope(scopeId);
-    return queryGraphNeighborhood(this.db, scope.id, options);
+    return queryGraphNeighborhood(this.db, scope.id, {
+      resolveContent: (id, raw) => raw ?? this.getEvidence(id)?.content ?? null,
+      ...options,
+    });
   }
 
   /** Paginated, searchable list of distinct active source documents in a scope. */

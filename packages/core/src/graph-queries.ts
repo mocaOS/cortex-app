@@ -79,6 +79,8 @@ export interface GraphNeighborhoodOptions {
   entity?: string;
   limit?: number;
   existingIds?: string[];
+  /** Optional content decryptor for crypto-shredded evidence rows whose plaintext column is NULL. */
+  resolveContent?: (evidenceId: string, rawContent: string | null) => string | null;
 }
 
 export type ScopeDocumentSourceType = "upload" | "github" | "api";
@@ -484,7 +486,7 @@ function evidenceMentionRows(
      FROM evidence e
      WHERE e.scope_id = ?
        AND e.status = 'active'
-       AND e.content IS NOT NULL
+       AND e.expired_at IS NULL
        AND (
          EXISTS (
            SELECT 1 FROM auto_entity_links l
@@ -510,15 +512,20 @@ function neighborhoodDocuments(
   db: DatabaseHandle,
   scopeId: string,
   center: { id: string; normalizedName: string },
+  resolveContent?: (evidenceId: string, rawContent: string | null) => string | null,
 ): GraphNeighborhoodDoc[] {
   const documents: GraphNeighborhoodDoc[] = [];
   const seenSources = new Set<string>();
   for (const row of evidenceMentionRows(db, scopeId, center)) {
     if (documents.length >= NEIGHBORHOOD_MAX_DOCUMENTS) break;
-    const content = row.content ?? "";
+    const raw = row.content ?? null;
+    const resolved = raw !== null ? raw : resolveContent ? resolveContent(row.id, raw) : null;
+    const content = resolved ?? "";
     const snippet = cleanSnippet(content);
     if (snippet.length < NEIGHBORHOOD_MIN_SNIPPET_CHARS) continue;
     if (!/\p{L}/u.test(snippet)) continue;
+    const letters = (snippet.match(/\p{L}/gu) ?? []).length;
+    if (snippet.length >= 40 && letters / snippet.length < 0.3) continue;
     const sourceUri =
       typeof row.source_uri === "string" && row.source_uri.trim().length > 0
         ? row.source_uri
@@ -607,10 +614,15 @@ export function queryGraphNeighborhood(
     center,
     nodes,
     edges,
-    documents: neighborhoodDocuments(db, scopeId, {
-      id: centerRow.id,
-      normalizedName: centerRow.normalized_name,
-    }),
+    documents: neighborhoodDocuments(
+      db,
+      scopeId,
+      {
+        id: centerRow.id,
+        normalizedName: centerRow.normalized_name,
+      },
+      options.resolveContent,
+    ),
   };
 }
 

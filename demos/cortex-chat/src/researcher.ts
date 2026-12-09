@@ -383,6 +383,7 @@ function parseEntity(data: Json): EntityView {
       ? (data.center as Json)
       : undefined;
   const rawEntity =
+    (Array.isArray(data.matches) ? (data.matches[0] as Json | undefined) : undefined) ??
     (data.entity as Json | undefined) ??
     (Array.isArray(data.entities) ? (data.entities[0] as Json | undefined) : undefined) ??
     center ??
@@ -453,11 +454,13 @@ function parseEntity(data: Json): EntityView {
     .filter((document) => document.title.length > 0);
   const rowsRaw = Array.isArray(data.evidence)
     ? [...(data.evidence as Json[])]
-    : Array.isArray(data.evidenceItems)
-      ? [...(data.evidenceItems as Json[])]
-      : Array.isArray(data.items)
-        ? [...(data.items as Json[])]
-        : [];
+    : Array.isArray(rawEntity.evidence)
+      ? [...(rawEntity.evidence as Json[])]
+      : Array.isArray(data.evidenceItems)
+        ? [...(data.evidenceItems as Json[])]
+        : Array.isArray(data.items)
+          ? [...(data.items as Json[])]
+          : [];
   for (const document of documents) {
     if (!document.snippet) continue;
     rowsRaw.push({
