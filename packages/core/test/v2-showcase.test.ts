@@ -622,7 +622,12 @@ describe("ONNX local embedder", () => {
   });
 
   test("fails with one actionable message when transformers is missing", async () => {
-    const embedder = new OnnxLocalEmbedder({ preset: "granite-97m" });
+    const embedder = new OnnxLocalEmbedder({
+      preset: "granite-97m",
+      loadModule: async () => {
+        throw new Error("Cannot find package '@huggingface/transformers'");
+      },
+    });
     await expect(embedder.embed("hello world")).rejects.toThrow(
       /@huggingface\/transformers/,
     );

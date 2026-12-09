@@ -63,6 +63,8 @@ export interface OnnxLocalEmbedderOptions {
   normalize?: boolean;
   /** Injectable pipeline factory for hermetic tests. */
   pipelineFactory?: OnnxPipelineFactory;
+  /** Injectable dynamic module loader for hermetic missing-dependency tests. */
+  loadModule?: (specifier: string) => Promise<{ pipeline?: OnnxPipelineFactory }>;
 }
 
 export const ONNX_MISSING_DEPENDENCY_MESSAGE =
@@ -102,6 +104,7 @@ export class OnnxLocalEmbedder implements Embedder {
   private readonly pooling: "mean" | "cls";
   private readonly normalize: boolean;
   private readonly pipelineFactory?: OnnxPipelineFactory;
+  private readonly loadModule?: (specifier: string) => Promise<{ pipeline?: OnnxPipelineFactory }>;
   private pipeline?: Promise<OnnxFeaturePipeline>;
 
   constructor(options: OnnxLocalEmbedderOptions = {}) {
@@ -117,12 +120,13 @@ export class OnnxLocalEmbedder implements Embedder {
     this.pooling = options.pooling ?? "mean";
     this.normalize = options.normalize ?? true;
     this.pipelineFactory = options.pipelineFactory;
+    this.loadModule = options.loadModule;
     this.id = `onnx:${this.model}@${this.dim}`;
   }
 
   private async loadPipeline(): Promise<OnnxFeaturePipeline> {
     if (!this.pipeline) {
-      const factory = this.pipelineFactory ?? (await loadTransformersFactory());
+      const factory = this.pipelineFactory ?? (await loadTransformersFactory(this.loadModule));
       this.pipeline = factory("feature-extraction", this.model, {
         device: this.device,
         dtype: this.dtype,
@@ -187,12 +191,16 @@ export class OnnxLocalEmbedder implements Embedder {
   }
 }
 
-async function loadTransformersFactory(): Promise<OnnxPipelineFactory> {
+async function loadTransformersFactory(
+  loader?: (specifier: string) => Promise<{ pipeline?: OnnxPipelineFactory }>,
+): Promise<OnnxPipelineFactory> {
   const moduleName = "@huggingface/transformers";
   try {
-    const dynamicImport = new Function("specifier", "return import(specifier)") as (
-      specifier: string,
-    ) => Promise<{ pipeline?: OnnxPipelineFactory }>;
+    const dynamicImport =
+      loader ??
+      (new Function("specifier", "return import(specifier)") as (
+        specifier: string,
+      ) => Promise<{ pipeline?: OnnxPipelineFactory }>);
     const module = await dynamicImport(moduleName);
     if (!module.pipeline) throw new Error("module has no `pipeline` export");
     return module.pipeline;
