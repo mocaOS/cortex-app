@@ -339,6 +339,32 @@ export function promptInjectionQuestion(input: string): PredicateQuestion {
   };
 }
 
+/** Id prefix for recognition-memory predicate questions (one per candidate). */
+export const RECOGNITION_QUESTION_PREFIX = "is_relevant_to_query:";
+
+/** Building block for one HippoRAG-2 recognition-memory predicate question. */
+export function recognitionQuestion(
+  query: string,
+  candidate: { id: string; content: string },
+): PredicateQuestion {
+  return {
+    id: `${RECOGNITION_QUESTION_PREFIX}${candidate.id}`,
+    kind: "predicate",
+    prompt:
+      "Is this passage relevant to answering the query? Answer yes only when the passage " +
+      "materially helps answer it, not merely because it shares a word.",
+    context: `query: ${query}\npassage (${candidate.id}): ${candidate.content}`,
+  };
+}
+
+/** One batched predicate question per candidate (single `/decisions` call). */
+export function recognitionQuestions(
+  query: string,
+  candidates: ReadonlyArray<{ id: string; content: string }>,
+): PredicateQuestion[] {
+  return candidates.map((candidate) => recognitionQuestion(query, candidate));
+}
+
 /** Building block for one implicit-contradiction question. */
 export function contradictionQuestion(
   candidate: { id: string; content: string },

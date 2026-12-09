@@ -363,6 +363,13 @@ export interface RecallRequest {
    * default recall stays ultra-fast; requires a configured `reranker`.
    */
   rerank?: boolean;
+  /**
+   * Opt-in HippoRAG-2-style recognition-memory screening. One batched
+   * `/decisions` predicate call over the top candidates drops query-irrelevant
+   * false positives and upweights verified passages. Off by default (zero
+   * latency impact); requires a configured `decisionModel`.
+   */
+  recognitionMemory?: boolean;
 }
 
 export interface RecallCitation {
@@ -420,6 +427,10 @@ export interface RecallStats {
   reranked?: boolean;
   /** Wall-clock time spent in the reranker, when it ran. */
   rerankMs?: number;
+  /** True when a recognition-memory decision screen ran. */
+  recognitionMemory?: boolean;
+  /** Candidates dropped as query-irrelevant by the recognition screen. */
+  recognitionFiltered?: number;
 }
 
 export interface RecallResponse {
@@ -646,6 +657,12 @@ export interface CortexEngineOptions {
   decisionPolicy?: import("./decision.ts").DecisionPolicy;
   /** Optional cross-encoder reranker for opt-in `recall({ rerank: true })`. */
   reranker?: import("./reranker.ts").Reranker;
+  /**
+   * Optional model-backed query decomposer. Recall's zero-LLM syntactic
+   * decomposition always runs; this only adds extra micro-queries, and is
+   * never called when unset.
+   */
+  queryDecomposer?: import("./decompose.ts").QueryDecomposer;
   /** Optional pre-warmed vector index (one is built on open when omitted). */
   vectorIndex?: import("./vector-index.ts").InMemoryVectorIndex;
 }

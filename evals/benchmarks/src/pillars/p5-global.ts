@@ -15,6 +15,10 @@
  *     scored by multi-document evidence Recall@10 and nDCG@10.
  *
  * Primary score = 0.5 * themeCoverageOrRecall + 0.5 * nDCG@10.
+ *
+ * Tier 0 (no `options.live`) uses the deterministic embedder exactly as
+ * before; `--live` wires the HTTP embedder + reranker and pre-warms every
+ * corpus doc with batched embeddings (identical text embedded once per run).
  */
 
 import { CortexEngine, generateKeypair, type PrincipalKeypair } from "@mocaos/cortex-core";
@@ -25,6 +29,7 @@ import type {
   PillarResult,
   QueryEvaluation,
 } from "../types.ts";
+import { buildLiveResources, type LiveEngineResources } from "./p1-multihop.ts";
 
 const FIXED_NOW = 1_772_000_000_000;
 const TOP_K = 10;
@@ -925,16 +930,28 @@ interface LoadedCorpus {
   auditOk: boolean;
 }
 
-async function loadCorpus(corpus: CorpusSpec, principal: PrincipalKeypair): Promise<LoadedCorpus> {
+async function loadCorpus(
+  corpus: CorpusSpec,
+  principal: PrincipalKeypair,
+  resources: LiveEngineResources,
+): Promise<LoadedCorpus> {
   assertCorpusShape(corpus);
-  const engine = new CortexEngine({ dbPath: ":memory:", now: () => FIXED_NOW });
+  const engine = new CortexEngine({
+    dbPath: ":memory:",
+    now: () => FIXED_NOW,
+    embedder: resources.embedder,
+    ...(resources.reranker ? { reranker: resources.reranker } : {}),
+  });
   const scopeId = `scope:p5:${corpus.key}`;
   engine.createScope({ id: scopeId, name: `P5 ${corpus.label}`, kind: "team" });
   engine.registerPrincipal(principal);
   const docs: SeededDoc[] = [];
+  const contents = corpus.docs.map((spec) => `${spec.title}. ${spec.body}`);
+  // One batched HTTP request per 32 documents instead of one per write.
+  await resources.warm(contents);
   for (const [index, spec] of corpus.docs.entries()) {
     const id = docId(corpus.key, index);
-    const content = `${spec.title}. ${spec.body}`;
+    const content = contents[index] ?? `${spec.title}. ${spec.body}`;
     await engine.recordEvidence(
       {
         scopeId,
@@ -961,12 +978,14 @@ function corpusById(key: string): CorpusSpec {
 async function runCoverage(
   loaded: LoadedCorpus,
   spec: CoverageSpec,
+  rerank: boolean,
 ): Promise<Omit<QueryEvaluation, "id" | "split">> {
   const started = performance.now();
   const response = await loaded.engine.recall({
     scopeId: loaded.scopeId,
     query: spec.question,
     k: TOP_K,
+    ...(rerank ? { rerank: true } : {}),
   });
   const latencyMs = Math.max(0, performance.now() - started);
   const rankedIds = response.items.map((item) => item.id);
@@ -1009,12 +1028,14 @@ async function runCoverage(
 async function runAggregate(
   loaded: LoadedCorpus,
   spec: AggregateSpec,
+  rerank: boolean,
 ): Promise<Omit<QueryEvaluation, "id" | "split">> {
   const started = performance.now();
   const response = await loaded.engine.recall({
     scopeId: loaded.scopeId,
     query: spec.question,
     k: TOP_K,
+    ...(rerank ? { rerank: true } : {}),
   });
   const latencyMs = Math.max(0, performance.now() - started);
   const rankedIds = response.items.map((item) => item.id);
@@ -1057,10 +1078,12 @@ export async function runP5Global(options: BenchmarkRunOptions): Promise<PillarR
   const neededCorpora = new Set(selected.map(({ spec }) => spec.corpus));
 
   const principal = generateKeypair("human:p5:corpus-curator", "human");
+  const resources = await buildLiveResources(options);
+  const rerank = Boolean(options.live?.rerankModel);
   const loaded = new Map<string, LoadedCorpus>();
   try {
     for (const key of neededCorpora) {
-      loaded.set(key, await loadCorpus(corpusById(key), principal));
+      loaded.set(key, await loadCorpus(corpusById(key), principal, resources));
     }
 
     const evaluations: QueryEvaluation[] = [];
@@ -1069,7 +1092,9 @@ export async function runP5Global(options: BenchmarkRunOptions): Promise<PillarR
       if (!corpus) throw new Error(`p5: corpus ${spec.corpus} was not loaded`);
       const id = `p5:${spec.kind === "coverage" ? "coverage" : "aggregate"}:${options.split}:${String(index).padStart(3, "0")}`;
       const base =
-        spec.kind === "coverage" ? await runCoverage(corpus, spec) : await runAggregate(corpus, spec);
+        spec.kind === "coverage"
+          ? await runCoverage(corpus, spec, rerank)
+          : await runAggregate(corpus, spec, rerank);
       evaluations.push({ ...base, id, split: options.split });
     }
 

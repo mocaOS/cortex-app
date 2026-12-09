@@ -1,0 +1,19 @@
+{
+  "name": "@mocaos/demo-cortex-chat",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "description": "Forkable Cortex v2 chat frontend: cited answers, standing, why() lineage, contested claims and forget() crypto-shred on a zero-key Bun server",
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev": "bun run src/server.ts",
+    "start": "bun run src/server.ts",
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@mocaos/cortex-core": "workspace:*",
+    "@mocaos/cortex-pi": "workspace:*",
+    "@mocaos/cortex-mcp": "workspace:*"
+  }
+}

@@ -19,7 +19,7 @@ import {
   verifySignature,
 } from "./crypto.ts";
 import { ZERO_HASH, WriteGateway } from "./gateway.ts";
-import { extractAutoEntities } from "./auto-graph.ts";
+import { extractAutoEntities, normalizeAutoEntityName } from "./auto-graph.ts";
 import {
   detectCommunities,
   summarizeCommunities,
@@ -44,11 +44,17 @@ import {
 } from "./embedder.ts";
 import { beliefFileName, evidenceFileName, renderBeliefMarkdown, renderEvidenceMarkdown, writeMarkdownFile } from "./okf.ts";
 import { personalizedPageRank, specificitySeed, type PprGraphEdge, type PprGraphNode } from "./ppr.ts";
-import { isRetrievalStopword, retrievalStem } from "./stopwords.ts";
+import { isRetrievalStopword, retrievalStem, splitGermanCompound } from "./stopwords.ts";
+import {
+  decomposeQuery,
+  type QueryDecomposer,
+  type QueryDecomposition,
+} from "./decompose.ts";
 import {
   answerProbability,
   contradictionQuestion,
   promptInjectionQuestion,
+  recognitionQuestions,
   resolveDecisionPolicy,
   type DecisionModel,
   type DecisionPolicy,
@@ -263,6 +269,62 @@ const BRIDGE_MIN_TOKEN_HITS = 2;
 const BRIDGE_ENTITY_DOC_FREQ_FLOOR = 15;
 const BRIDGE_ENTITY_DOC_FREQ_RATIO = 0.15;
 /**
+ * Compositional decomposition legs.
+ *
+ * A comparison names two arms; running one flat query lets Arm 1's BM25 mass
+ * starve Arm 2 out of top-k. Each arm therefore gets its own targeted FTS pass
+ * plus a title-matched lookup for its anchor, and the bridge names those
+ * passages expose get one title lookup each. Nested chains walk the same
+ * machinery outward from the innermost concrete anchor, capped at
+ * {@link DECOMPOSE_MAX_MICRO_QUERIES} so p50 stays under 8 ms.
+ */
+const RRF_WEIGHT_DECOMPOSED = 4.0;
+const DECOMPOSE_MAX_HITS = 14;
+/**
+ * The decomposed leg is a small, high-precision set of passages discovered
+ * through the specific bridge the query names, so its internal order is far
+ * more meaningful than the fused rank of a broad OR pass: a shorter RRF
+ * denominator lets the second/third discovered support passage reach top-5.
+ */
+const DECOMPOSE_RRF_K = 12;
+const DECOMPOSE_BRIDGE_LOCAL_LIMIT = 3;
+const DECOMPOSE_PER_ARM_TOP = 2;
+const DECOMPOSE_HOP1_TOP = 2;
+const DECOMPOSE_FRONTIER_LIMIT = 4;
+const DECOMPOSE_BRIDGE_QUERY_LIMIT = 6;
+const DECOMPOSE_HOP_RECORD_LIMIT = 14;
+const DECOMPOSE_MAX_MICRO_QUERIES = 12;
+const DECOMPOSE_FTS_LIMIT = 8;
+const DECOMPOSE_TITLE_LIMIT = 3;
+/**
+ * Best-sentence / local-window IDF scoring.
+ *
+ * Full-document BM25 length normalisation punishes a 350-word SciFact
+ * abstract (or a 25-turn session) that contains ONE 20-word sentence answering
+ * the claim. Re-scoring the top fused candidates by the best two-sentence
+ * window's IDF-weighted query coverage needs no index and stays under 1.5 ms
+ * on 40 candidates.
+ *
+ * Precision tuning on the DEV split: a fixed 0.65 leg over any two-token
+ * window displaced BEIR gold (-0.9 pp nDCG@10) because biomedical abstracts
+ * share topical vocabulary. The default leg therefore requires a near-exact
+ * local match (>=3 distinct tokens, >=85% IDF coverage) on genuinely long
+ * content and keeps a small weight; when the fused head covers almost nothing
+ * of the query, a wider window (>=2 tokens, >=30%) may enter at full 0.65
+ * weight — that is the case the leg exists for.
+ */
+const RRF_WEIGHT_WINDOW = 0.15;
+const WINDOW_SCAN_CANDIDATES = 40;
+const WINDOW_SENTENCES = 2;
+const WINDOW_MIN_TOKENS = 3;
+const WINDOW_MIN_COVERAGE = 0.85;
+const WINDOW_MIN_CONTENT_CHARS = 1800;
+const WINDOW_MAX_HITS = 8;
+/** Fused-head coverage below this share is treated as a rescue case. */
+const WINDOW_RESCUE_HEAD_COVERAGE = 0.25;
+const WINDOW_RESCUE_MIN_COVERAGE = 0.3;
+const WINDOW_RESCUE_WEIGHT = 0.65;
+/**
  * IDF rare-term leg: on SciFact-sized claims a handful of ultra-rare tokens
  * ("hepcidin", "telomerase") carry the whole query, while five boilerplate
  * words ("study", "patients", "risk") dominate BM25.
@@ -291,6 +353,36 @@ const GLOBAL_QUERY_PATTERN =
 const GLOBAL_DIVERSITY_MIN_K = 5;
 const GLOBAL_DUPLICATE_SOURCE_PENALTY = 0.7;
 const GLOBAL_MAX_PER_SOURCE = 2;
+/**
+ * Community-aware global diversification.
+ *
+ * `sourceUri` is unique per document in most corpora, so the source pass above
+ * is a no-op exactly where theme coverage matters most. On small corpora the
+ * entity/evidence graph already exposes thematic clusters cheaply, so a global
+ * query may greedily prefer an uncovered cluster over the third chunk of the
+ * one it already ranked twice — but only when that uncovered candidate is close
+ * enough in score (within 40%) to be a fair swap.
+ */
+const GLOBAL_COMMUNITY_MAX_EVIDENCE = 500;
+const GLOBAL_MAX_PER_COMMUNITY = 2;
+const GLOBAL_COMMUNITY_COVERAGE_RATIO = 0.4;
+/**
+ * Title-anchor entity boost. A document whose own canonical title/heading *is*
+ * a query entity phrase is the encyclopedic page for that entity, not a
+ * glancing mention. A bounded RRF bonus scaled by graph-native specificity
+ * makes canonical pages outrank incidental co-occurrences in multi-hop and
+ * encyclopedic corpora without displacing direct lexical evidence.
+ */
+const AUTO_TITLE_ANCHOR_BONUS = 0.006;
+/**
+ * HippoRAG-2 query-time recognition memory. The optional screen asks one
+ * batched predicate question per top candidate (probability answers only, zero
+ * output tokens): low-confidence passages are dropped and verified passages get
+ * a small multiplicative boost. Off unless `recall({ recognitionMemory: true })`.
+ */
+const RECOGNITION_MAX_CANDIDATES = 8;
+const RECOGNITION_MIN_PROBABILITY = 0.35;
+const RECOGNITION_MAX_BOOST = 0.2;
 /**
  * Community detection bounds. `graphInspect()` is an interactive view and
  * `detectCommunities()` a public API, so the graph is capped by node/edge
@@ -462,6 +554,9 @@ function normalizeQueryTokens(query: string): string[] {
   };
   for (const group of groups) {
     push(group);
+    // German compounds ("Kündigungsfrist") are split so the analytical
+    // phrasing of the same fact ("Frist für die Kündigung") is reachable.
+    for (const part of splitGermanCompound(group)) push(part);
     if (!/[-_]/u.test(group)) continue;
     const parts = group.split(/[-_]+/u).filter((part) => part.length > 0);
     for (const part of parts) push(part);
@@ -820,6 +915,7 @@ export class CortexEngine {
   readonly vectorIndex: InMemoryVectorIndex;
   readonly decisionModel?: DecisionModel;
   readonly reranker?: Reranker;
+  readonly queryDecomposer?: QueryDecomposer;
   private readonly decisionPolicy: Required<DecisionPolicy>;
   private readonly nowFn: () => number;
   /**
@@ -829,6 +925,16 @@ export class CortexEngine {
    * can change a posting list.
    */
   private readonly tokenDocFreqCache = new Map<string, number>();
+  /**
+   * Memoized evidence→community map per scope, keyed by a cheap graph-shape
+   * signature so repeated global queries pay 0 ms. Signature covers exactly the
+   * tables community detection reads (evidence/entity/link counts + belief seq),
+   * so a write that changes the graph invalidates it automatically.
+   */
+  private readonly communityCache = new Map<
+    string,
+    { signature: string; byEvidence: Map<string, string> }
+  >();
 
   constructor(options: CortexEngineOptions = {}) {
     this.db = options.db ?? openDatabase(options.dbPath ?? ":memory:");
@@ -837,6 +943,7 @@ export class CortexEngine {
     this.vectorIndex = options.vectorIndex ?? new InMemoryVectorIndex();
     this.decisionModel = options.decisionModel;
     this.reranker = options.reranker;
+    this.queryDecomposer = options.queryDecomposer;
     this.decisionPolicy = resolveDecisionPolicy(options.decisionPolicy);
     this.writeGateway = new WriteGateway({ db: this.db, now: this.nowFn, vectorIndex: this.vectorIndex });
     this.writeGateway.initSchema();
@@ -2734,6 +2841,47 @@ export class CortexEngine {
       .slice(0, AUTO_SEED_LIMIT);
   }
 
+  /**
+   * Canonical-document map for title-anchored query entities.
+   *
+   * `matchQueryAutoEntities` resolves the entity *names* a query mentions; this
+   * resolves which already-retrieved documents carry one of those names as
+   * their own canonical title/heading (`auto_entity_links.is_title = 1`). A
+   * titled passage is *about* its title, so the canonical entity page deserves
+   * a bounded boost over a passage that merely mentions the name in passing.
+   *
+   * Guard: only documents already present in `fused` (i.e. they passed FTS,
+   * vector or PPR and are scope-visible) can be boosted, so a title match can
+   * never manufacture a candidate or break `"nothing_known"` abstention.
+   */
+  private titleAnchorBoosts(
+    scopeId: string,
+    autoSeeds: readonly AutoQuerySeed[],
+    fused: Map<string, FusedCandidate>,
+  ): Map<string, number> {
+    const boosts = new Map<string, number>();
+    if (fused.size === 0) return boosts;
+    const titledSeeds = autoSeeds.filter((seed) => seed.isTitle);
+    if (titledSeeds.length === 0) return boosts;
+    const specificityByName = new Map(
+      titledSeeds.map((seed) => [seed.normalizedName, seed.specificity]),
+    );
+    const rows = this.queryIn<{ normalized_name: string; owner_id: string }>(
+      `SELECT normalized_name, owner_id FROM auto_entity_links
+        WHERE scope_id = ? AND is_title = 1 AND normalized_name IN (__IDS__)`,
+      titledSeeds.map((seed) => seed.normalizedName),
+      [scopeId],
+    );
+    for (const row of rows) {
+      if (!fused.has(row.owner_id)) continue;
+      const specificity = specificityByName.get(row.normalized_name) ?? 0;
+      const bonus = AUTO_TITLE_ANCHOR_BONUS * specificity;
+      if (bonus <= 0) continue;
+      boosts.set(row.owner_id, Math.max(boosts.get(row.owner_id) ?? 0, bonus));
+    }
+    return boosts;
+  }
+
   /** Document frequency per auto entity name inside one scope. */
   private autoEntityDocFreqs(scopeId: string, names: string[]): Map<string, number> {
     const frequencies = new Map<string, number>();
@@ -2760,6 +2908,7 @@ export class CortexEngine {
     passageIds: string[],
     normalizedQuery: string,
     totalEvidence: number,
+    options: { fullNameExclusion?: boolean } = {},
   ): Array<{ normalizedName: string; displayName: string; docFreq: number; specificity: number }> {
     if (passageIds.length === 0) return [];
     const rows = this.queryIn<AutoEntityLinkRow>(
@@ -2790,7 +2939,14 @@ export class CortexEngine {
     }
     const queryTerms = new Set(entityNameTerms(normalizedQuery));
     const candidates = [...aggregated.entries()]
-      .filter(([name]) => entityNameMentionScore(normalizedQuery, queryTerms, name) === 0)
+      // A decomposed chain must not drop "Cook County" merely because the
+      // question says "county": partial word overlap is exactly what the
+      // *outer* clause contributes. Full-name exclusion is the right bar here.
+      .filter(([name]) =>
+        options.fullNameExclusion
+          ? !normalizedQuery.includes(name)
+          : entityNameMentionScore(normalizedQuery, queryTerms, name) === 0,
+      )
       .sort(
         (a, b) =>
           b[1].weight - a[1].weight ||
@@ -2901,6 +3057,343 @@ export class CortexEngine {
       })
       .map((row) => ({ id: row.id, type: "evidence" as const, score: Math.max(0, -row.rank) }))
       .sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+  }
+
+  /**
+   * Passages whose *title* is `name` (or a title containing it).
+   *
+   * A titled passage is about the title, so a bridge entity the query implies
+   * ("the director of Film X") is one indexed lookup away from its own page.
+   * The exact-name match is preferred; a bounded prefix/contains form covers
+   * disambiguated Wikipedia titles ("Mercury (planet)" -> "mercury planet").
+   */
+  private titleMatchedPassages(
+    scopeId: string,
+    name: string,
+    evidenceVisible: Map<string, EvidenceRow>,
+    limit = DECOMPOSE_TITLE_LIMIT,
+  ): string[] {
+    const normalized = normalizeAutoEntityName(name);
+    if (normalized.length < 2) return [];
+    const contains = normalized.length >= 4 ? `%${normalized}%` : `${normalized}%`;
+    let rows: Array<{ owner_id: string }>;
+    try {
+      rows = this.writeGateway.all<{ owner_id: string }>(
+        `SELECT owner_id FROM auto_entity_links
+          WHERE scope_id = ? AND is_title = 1
+            AND (normalized_name = ? OR normalized_name LIKE ?)
+          ORDER BY (normalized_name = ?) DESC, weight DESC, normalized_name ASC
+          LIMIT ${Math.max(1, limit)}`,
+        [scopeId, normalized, contains, normalized],
+      );
+    } catch {
+      return [];
+    }
+    const out: string[] = [];
+    for (const row of rows) {
+      if (!evidenceVisible.has(row.owner_id)) continue;
+      if (out.includes(row.owner_id)) continue;
+      out.push(row.owner_id);
+    }
+    return out;
+  }
+
+  /**
+   * One bounded targeted FTS5 pass for a decomposed micro-query.
+   *
+   * `required` terms (the arm / bridge entity) are OR-ed and AND-ed with an OR
+   * of `optional` relation terms when any are given; an empty result falls
+   * back to the plain OR of everything so a sparse corpus still surfaces the
+   * best lexical match instead of nothing.
+   */
+  private targetedFtsHits(
+    scopeId: string,
+    required: string[],
+    optional: string[],
+    limit: number,
+    evidenceVisible: Map<string, EvidenceRow>,
+  ): Array<{ id: string; type: "evidence"; score: number }> {
+    const quote = (token: string): string => `"${token.replace(/"/gu, "")}"`;
+    const clean = (tokens: string[]): string[] => {
+      const out: string[] = [];
+      const seen = new Set<string>();
+      for (const token of tokens) {
+        if (token.length < 2 || seen.has(token) || isRetrievalStopword(token)) continue;
+        seen.add(token);
+        out.push(token);
+        if (out.length >= 8) break;
+      }
+      return out;
+    };
+    const req = clean(required);
+    const opt = clean(optional).filter((token) => !req.includes(token));
+    if (req.length === 0 && opt.length === 0) return [];
+    const expressions: string[] = [];
+    if (req.length > 0 && opt.length > 0) {
+      const reqExpr = req.length === 1 ? quote(req[0] as string) : `(${req.map(quote).join(" OR ")})`;
+      expressions.push(`${reqExpr} AND (${opt.map(quote).join(" OR ")})`);
+    }
+    const all = [...req, ...opt];
+    expressions.push(all.map(quote).join(" OR "));
+    const scores = new Map<string, number>();
+    for (const expression of expressions) {
+      let rows: Array<{ id: string; rank: number }>;
+      try {
+        rows = this.writeGateway.all<{ id: string; rank: number }>(
+          `SELECT id, bm25(evidence_fts, 0.0, 0.0, 1.0) AS rank FROM evidence_fts
+            WHERE evidence_fts MATCH ? AND scope_id = ? ORDER BY rank LIMIT ${Math.max(1, limit)}`,
+          [expression, scopeId],
+        );
+      } catch {
+        continue;
+      }
+      for (const row of rows) {
+        if (!evidenceVisible.has(row.id)) continue;
+        const score = Math.max(0, -row.rank);
+        const prior = scores.get(row.id);
+        if (prior === undefined || score > prior) scores.set(row.id, score);
+      }
+      if (scores.size > 0) break;
+    }
+    return [...scores.entries()]
+      .map(([id, score]) => ({ id, type: "evidence" as const, score }))
+      .sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+  }
+
+  /**
+   * Entity→passage→entity chaining for decomposed multi-hop queries.
+   *
+   * Comparison arms run independently — each arm's synthetic targeted pass
+   * keeps Arm 2 out of Arm 1's BM25 shadow — while a nested chain walks from
+   * the innermost concrete anchor outward, title-matching each rare bridge
+   * entity and pairing it with the next outer clause's terms. Every hit is
+   * fused into one ordered `decomposed` RRF leg.
+   */
+  private decomposedRecallHits(
+    scopeId: string,
+    decomposition: QueryDecomposition,
+    normalizedQuery: string,
+    evidenceVisible: Map<string, EvidenceRow>,
+  ): Array<{ id: string; type: "evidence"; score: number }> {
+    const hits: Array<{ id: string; type: "evidence"; score: number }> = [];
+    const seen = new Set<string>();
+    const record = (id: string): void => {
+      if (hits.length >= DECOMPOSE_MAX_HITS || seen.has(id) || !evidenceVisible.has(id)) return;
+      seen.add(id);
+      hits.push({ id, type: "evidence", score: 1 / (hits.length + 1) });
+    };
+    if (decomposition.kind === "comparison") {
+      for (const arm of decomposition.subQueries.slice(0, 2)) {
+        const armTokens = normalizeQueryTokens(arm);
+        const armAnchors = decomposition.anchorEntities.filter((anchor) =>
+          arm.toLowerCase().includes(anchor.toLowerCase()),
+        );
+        const required: string[] = [];
+        for (const anchor of armAnchors) {
+          for (const token of normalizeQueryTokens(anchor)) {
+            if (!required.includes(token)) required.push(token);
+          }
+        }
+        const optional = armTokens.filter((token) => !required.includes(token)).slice(0, 6);
+        const perArm: string[] = [];
+        const addArm = (id: string): void => {
+          if (!perArm.includes(id)) perArm.push(id);
+        };
+        for (const anchor of armAnchors.slice(0, 2)) {
+          for (const id of this.titleMatchedPassages(scopeId, anchor, evidenceVisible, 2)) addArm(id);
+        }
+        for (const hit of this.targetedFtsHits(
+          scopeId,
+          required.slice(0, 3),
+          optional,
+          DECOMPOSE_FTS_LIMIT,
+          evidenceVisible,
+        )) {
+          addArm(hit.id);
+        }
+        if (perArm.length === 0) {
+          for (const hit of this.targetedFtsHits(scopeId, [], armTokens, DECOMPOSE_FTS_LIMIT, evidenceVisible)) {
+            addArm(hit.id);
+          }
+        }
+        const armTop = perArm.slice(0, DECOMPOSE_PER_ARM_TOP);
+        for (const id of armTop) record(id);
+        const bridges = this.bridgeEntities(scopeId, armTop, normalizedQuery, evidenceVisible.size, { fullNameExclusion: true });
+        for (const bridge of bridges.slice(0, 3)) {
+          for (const id of this.titleMatchedPassages(scopeId, bridge.displayName, evidenceVisible, 2)) {
+            record(id);
+          }
+        }
+      }
+      return hits;
+    }
+
+    const subs = decomposition.subQueries;
+    if (subs.length === 0) return hits;
+    let microQueries = 0;
+    const innerTokens = normalizeQueryTokens(subs[0] as string);
+    let frontier: string[] = [];
+    const innerTitle: string[] = [];
+    for (const anchor of decomposition.anchorEntities.slice(0, 2)) {
+      innerTitle.push(...this.titleMatchedPassages(scopeId, anchor, evidenceVisible, 1));
+    }
+    for (const hit of this.targetedFtsHits(scopeId, [], innerTokens, DECOMPOSE_FTS_LIMIT, evidenceVisible)) {
+      if (!frontier.includes(hit.id)) frontier.push(hit.id);
+    }
+    for (const id of innerTitle) if (!frontier.includes(id)) frontier.unshift(id);
+    if (frontier.length === 0) return hits;
+    for (const id of frontier.slice(0, DECOMPOSE_HOP1_TOP)) record(id);
+    frontier = frontier.slice(0, DECOMPOSE_FRONTIER_LIMIT);
+
+    for (let hop = 1; hop < Math.min(subs.length, 3); hop += 1) {
+      if (microQueries >= DECOMPOSE_MAX_MICRO_QUERIES) break;
+      const outerTokens = normalizeQueryTokens(subs[hop] as string).filter(
+        (token) => !innerTokens.includes(token),
+      );
+      const bridges = this.bridgeEntities(scopeId, frontier, normalizedQuery, evidenceVisible.size, {
+        fullNameExclusion: true,
+      });
+      // Pick the bridge the *outer* clause is about: the director page repeats
+      // "director", the studio page does not. Two indexed title lookups decide
+      // this locally, without a model.
+      const rankedBridges = bridges
+        .slice(0, DECOMPOSE_BRIDGE_QUERY_LIMIT)
+        .map((bridge) => ({ bridge }));
+      const found: string[] = [];
+      const titleBridgeIds = new Set<string>();
+      for (const { bridge } of rankedBridges) {
+        if (microQueries >= DECOMPOSE_MAX_MICRO_QUERIES) break;
+        microQueries += 1;
+        for (const id of this.titleMatchedPassages(scopeId, bridge.displayName, evidenceVisible, 2)) {
+          titleBridgeIds.add(id);
+          if (!found.includes(id)) found.push(id);
+        }
+        const required = entityNameTerms(bridge.normalizedName)
+          .filter((term) => term.length >= 2 && !isRetrievalStopword(term))
+          .slice(0, 3);
+        // Passages that merely *mention* the rare bridge are precisely the
+        // support paragraphs a chain needs ("Philae" on Ulrich Walter's page
+        // does not repeat the question's "headquartered").
+        for (const hit of this.targetedFtsHits(
+          scopeId,
+          required,
+          [],
+          DECOMPOSE_BRIDGE_LOCAL_LIMIT,
+          evidenceVisible,
+        )) {
+          if (!found.includes(hit.id)) found.push(hit.id);
+        }
+        for (const hit of this.targetedFtsHits(
+          scopeId,
+          required,
+          outerTokens.slice(0, 6),
+          DECOMPOSE_FTS_LIMIT,
+          evidenceVisible,
+        )) {
+          if (!found.includes(hit.id)) found.push(hit.id);
+        }
+      }
+      if (found.length === 0) break;
+      // Breadth-first discovery order is not answer order: a studio page the
+      // film page names is a dead end, while the page that repeats the *outer*
+      // clause ("director", "county birthplace") is the next hop's support.
+      // Record strong local matches first so the decomposed leg's ranks follow
+      // the chain, not incidental co-mentions.
+      const scoredFound = found.map((id, index) => {
+        const content = (evidenceVisible.get(id)?.content ?? "").toLowerCase();
+        let outerHits = 0;
+        for (const token of outerTokens) {
+          if (content.includes(retrievalStem(token))) outerHits += 1;
+        }
+        return { id, index, outerHits, isTitleBridge: titleBridgeIds.has(id) };
+      });
+      // Discovery order is breadth-first: the direct bridge page first, then
+      // the passages that mention it. Sorting by local outer-clause overlap
+      // was measured to hurt MuSiQue more than it helped (a distractor can
+      // repeat both outer words without being the hop page).
+      for (const entry of scoredFound.slice(0, DECOMPOSE_HOP_RECORD_LIMIT)) record(entry.id);
+      frontier = found.slice(0, DECOMPOSE_FRONTIER_LIMIT);
+    }
+    return hits;
+  }
+
+  /**
+   * Best two-sentence window IDF coverage over the current fused head.
+   *
+   * A candidate enters the window leg only when one local window contains at
+   * least {@link WINDOW_MIN_TOKENS} distinct query content tokens, so a long
+   * verbose distractor that merely repeats "patients" and "study" cannot earn
+   * the bonus. Scores are the window coverage ratio (0..1), used purely as a
+   * rank order for the RRF leg.
+   */
+  private windowMatchedHits(
+    candidates: FusedCandidate[],
+    tokens: string[],
+    idfWeights: Map<string, number>,
+    evidenceVisible: Map<string, EvidenceRow>,
+    beliefsVisible: Map<string, BeliefRow>,
+    options: { coverage: number; minTokens: number; minChars: number } = {
+      coverage: WINDOW_MIN_COVERAGE,
+      minTokens: WINDOW_MIN_TOKENS,
+      minChars: WINDOW_MIN_CONTENT_CHARS,
+    },
+  ): Array<{ id: string; type: "evidence" | "belief"; score: number }> {
+    if (tokens.length === 0) return [];
+    const weighted = tokens.map((token) => ({
+      needle: retrievalStem(token),
+      weight: idfWeights.get(token) ?? Math.min(token.length, 12),
+    }));
+    const totalWeight = weighted.reduce((sum, entry) => sum + entry.weight, 0);
+    if (totalWeight <= 0) return [];
+    const out: Array<{ id: string; type: "evidence" | "belief"; score: number }> = [];
+    for (const candidate of candidates.slice(0, WINDOW_SCAN_CANDIDATES)) {
+      const content =
+        candidate.type === "evidence"
+          ? (evidenceVisible.get(candidate.id)?.content ?? null)
+          : (beliefsVisible.get(candidate.id)?.content ?? null);
+      if (!content || content.length < WINDOW_MIN_CONTENT_CHARS) continue;
+      const lower = content.toLowerCase();
+      let anywhere = 0;
+      for (const entry of weighted) {
+        if (lower.includes(entry.needle)) anywhere += 1;
+        if (anywhere >= options.minTokens) break;
+      }
+      if (anywhere < options.minTokens) continue;
+      const sentences = lower
+        .split(/[.!?\n]+/u)
+        .map((sentence) => sentence.trim())
+        .filter((sentence) => sentence.length > 0);
+      if (sentences.length === 0) continue;
+      let best = 0;
+      let bestMatched = 0;
+      for (let start = 0; start < sentences.length; start += 1) {
+        let covered = 0;
+        let matched = 0;
+        for (const entry of weighted) {
+          let present = false;
+          for (let offset = 0; offset < WINDOW_SENTENCES && start + offset < sentences.length; offset += 1) {
+            if ((sentences[start + offset] as string).includes(entry.needle)) {
+              present = true;
+              break;
+            }
+          }
+          if (!present) continue;
+          covered += entry.weight;
+          matched += 1;
+        }
+        if (matched < options.minTokens) continue;
+        const coverage = covered / totalWeight;
+        if (coverage > best) {
+          best = coverage;
+          bestMatched = matched;
+        }
+      }
+      if (bestMatched < options.minTokens || best < options.coverage) continue;
+      out.push({ id: candidate.id, type: candidate.type, score: best });
+    }
+    return out
+      .sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1))
+      .slice(0, WINDOW_MAX_HITS);
   }
 
   /**
@@ -3880,10 +4373,11 @@ export class CortexEngine {
     const addLeg = (
       hits: Array<{ id: string; type: "evidence" | "belief"; score: number }>,
       weight: number,
+      k = RRF_K,
     ): void => {
       hits.forEach((hit, rank) => {
         const existing = fused.get(hit.id) ?? { id: hit.id, type: hit.type, score: 0 };
-        existing.score += weight / (RRF_K + rank + 1);
+        existing.score += weight / (k + rank + 1);
         fused.set(hit.id, existing);
       });
     };
@@ -3923,6 +4417,83 @@ export class CortexEngine {
     const bridgeLegHits = bridgeHits.slice(0, BRIDGE_MAX_HITS);
     addLeg(bridgeLegHits, BRIDGE_LEG_WEIGHT);
 
+    // Compositional decomposition leg.
+    //
+    // Comparison arms and nested anchor→relation chains run as separate
+    // targeted lookups (see `decomposedRecallHits`), so Arm 2 is never starved
+    // by Arm 1's BM25 mass and hop-2/hop-3 passages arrive through the rare
+    // bridge entity rather than through a flat re-run of the whole question.
+    // The abstention guard is deliberate: with no round-1 lexical, dense or
+    // entity signal at all, decomposition must not manufacture candidates.
+    const decomposition = decomposeQuery(query);
+    if (hasSignal && decomposition.kind !== "simple") {
+      const decomposedHits = this.decomposedRecallHits(
+        scope.id,
+        decomposition,
+        normalizedQuery,
+        evidenceVisible,
+      );
+      addLeg(decomposedHits, RRF_WEIGHT_DECOMPOSED, DECOMPOSE_RRF_K);
+    }
+    if (this.queryDecomposer && hasSignal) {
+      try {
+        const extra = await this.queryDecomposer.decompose(query);
+        if (extra.length > 0) {
+          const synthetic: QueryDecomposition = {
+            kind: extra.length >= 2 ? "nested_multihop" : "simple",
+            subQueries: extra.slice(0, 4),
+            anchorEntities: decomposition.anchorEntities,
+          };
+          addLeg(
+            this.decomposedRecallHits(scope.id, synthetic, normalizedQuery, evidenceVisible),
+            RRF_WEIGHT_DECOMPOSED,
+            DECOMPOSE_RRF_K,
+          );
+        }
+      } catch {
+        // A decomposer outage must never change recall correctness.
+      }
+    }
+
+    // Window-match leg: a long abstract / session whose single two-sentence
+    // window answers the query earns an RRF term even when whole-document BM25
+    // length normalisation buried it. Ordered by window coverage; only
+    // candidates that already carry round-1 signal are scanned.
+    if (hasSignal && tokens.length >= 2) {
+      const provisional = [...fused.values()].sort(
+        (a, b) => b.score - a.score || (a.id < b.id ? -1 : 1),
+      );
+      // Rescue gate: when the fused head already covers the question's
+      // distinctive terms, window scoring is only a tie-breaker; when it
+      // covers almost nothing (the BEIR `no_relevant_doc_in_top10` case), a
+      // long abstract with one razor-sharp sentence is exactly what should be
+      // allowed to enter.
+      let headCoverage = 0;
+      for (const candidate of provisional.slice(0, 10)) {
+        const content =
+          candidate.type === "evidence"
+            ? (evidenceVisible.get(candidate.id)?.content ?? "")
+            : (beliefsVisible.get(candidate.id)?.content ?? "");
+        if (content.length === 0) continue;
+        headCoverage = Math.max(headCoverage, queryCoverage(tokens, content, idfWeights));
+      }
+      const rescue = headCoverage < WINDOW_RESCUE_HEAD_COVERAGE;
+      const coverage = rescue ? WINDOW_RESCUE_MIN_COVERAGE : WINDOW_MIN_COVERAGE;
+      const minTokens = rescue ? 2 : WINDOW_MIN_TOKENS;
+      const minChars = rescue ? 120 : WINDOW_MIN_CONTENT_CHARS;
+      const windowHits = this.windowMatchedHits(
+        provisional.slice(0, WINDOW_SCAN_CANDIDATES),
+        tokens,
+        idfWeights,
+        evidenceVisible,
+        beliefsVisible,
+        { coverage, minTokens, minChars },
+      );
+      if (windowHits.length > 0) {
+        addLeg(windowHits, rescue ? WINDOW_RESCUE_WEIGHT : RRF_WEIGHT_WINDOW);
+      }
+    }
+
     // PPR rank per item, kept for Graph-Bridge-Aware Rank Fusion below.
     const pprRankById = new Map<string, number>();
     pprHits.forEach((hit, rank) => {
@@ -3945,6 +4516,7 @@ export class CortexEngine {
       if (!row) return undefined;
       return row.valid_at ?? row.recorded_at;
     };
+    const titleAnchorBoosts = this.titleAnchorBoosts(scope.id, autoSeeds, fused);
     const candidates = [...fused.values()]
       .map((candidate) => {
         let factor = 1;
@@ -3985,7 +4557,11 @@ export class CortexEngine {
             if (support.owners.size >= 2) factor += 0.05;
           }
         }
-        return { ...candidate, score: candidate.score * Math.max(0.5, factor) };
+        const titleAnchorBonus = titleAnchorBoosts.get(candidate.id) ?? 0;
+        return {
+          ...candidate,
+          score: (candidate.score + titleAnchorBonus) * Math.max(0.5, factor),
+        };
       });
     // Knowledge-update intent: a smooth monotonic recency boost scaled by the
     // item's rank among matched candidates (newest → +0.18, oldest → +0.08).
@@ -4041,24 +4617,13 @@ export class CortexEngine {
     // Global sensemaking: broad / aggregation questions must cover themes, not
     // return the third chunk of the document already ranked #1. Chunks beyond
     // the second from one source drop below distinct high-scoring sources.
-    if (k >= GLOBAL_DIVERSITY_MIN_K && GLOBAL_QUERY_PATTERN.test(query)) {
-      const perSource = new Map<string, number>();
-      for (const candidate of candidates) {
-        const sourceKey =
-          candidate.type === "evidence"
-            ? (evidenceVisible.get(candidate.id)?.source_uri ??
-              evidenceVisible.get(candidate.id)?.source_class ??
-              candidate.id)
-            : `belief:${beliefsVisible.get(candidate.id)?.claim_key ?? candidate.id}`;
-        const count = perSource.get(sourceKey) ?? 0;
-        perSource.set(sourceKey, count + 1);
-        if (count >= GLOBAL_MAX_PER_SOURCE) {
-          candidate.score *= GLOBAL_DUPLICATE_SOURCE_PENALTY;
-        }
-      }
-      candidates.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
-    }
-
+    //
+    // This runs AFTER the optional cross-encoder rerank on purpose. A
+    // cross-encoder scores `(query, passage)` in isolation, so on a live
+    // 4-model run it happily re-clusters all of top-10 onto 1–2 dominant
+    // documents — the exact failure the pre-rerank diversity pass was meant to
+    // prevent. Applying it to the final order keeps broad queries theme-diverse
+    // in both Tier 0 and Live modes.
     let reranked = false;
     let rerankMs = 0;
     let orderedCandidates = candidates;
@@ -4108,6 +4673,96 @@ export class CortexEngine {
         reranked = false;
       } finally {
         rerankMs = performance.now() - rerankStart;
+      }
+    }
+
+    // Post-rerank global diversity (see comment above): soft-penalise and then
+    // stable-partition over-quota sources to the tail of the final order.
+    if (k >= GLOBAL_DIVERSITY_MIN_K && this.isGlobalQuery(query)) {
+      const perSource = new Map<string, number>();
+      const kept: FusedCandidate[] = [];
+      const overflow: FusedCandidate[] = [];
+      for (const candidate of orderedCandidates) {
+        const sourceKey =
+          candidate.type === "evidence"
+            ? (evidenceVisible.get(candidate.id)?.source_uri ??
+              evidenceVisible.get(candidate.id)?.source_class ??
+              candidate.id)
+            : `belief:${beliefsVisible.get(candidate.id)?.claim_key ?? candidate.id}`;
+        const count = perSource.get(sourceKey) ?? 0;
+        perSource.set(sourceKey, count + 1);
+        if (count >= GLOBAL_MAX_PER_SOURCE) {
+          candidate.score *= GLOBAL_DUPLICATE_SOURCE_PENALTY;
+          overflow.push(candidate);
+        } else {
+          kept.push(candidate);
+        }
+      }
+      if (overflow.length > 0) orderedCandidates = [...kept, ...overflow];
+    }
+    // Community-aware global diversification: `sourceUri` is unique per
+    // document in most corpora, so the source pass above is a no-op exactly
+    // where theme coverage matters most. On small corpora, prefer an uncovered
+    // thematic cluster over the third chunk of one already ranked twice.
+    if (
+      k >= GLOBAL_DIVERSITY_MIN_K &&
+      this.isGlobalQuery(query) &&
+      evidenceVisible.size <= GLOBAL_COMMUNITY_MAX_EVIDENCE
+    ) {
+      orderedCandidates = this.communityDiversify(orderedCandidates, scope.id);
+    }
+
+    // HippoRAG-2 query-time recognition memory (opt-in, zero impact when off):
+    // one batched predicate call over the top candidates drops query-irrelevant
+    // false positives and upweights verified relevant passages. A decision-model
+    // outage must never change recall correctness.
+    let recognitionScreened = false;
+    let recognitionFiltered = 0;
+    if (
+      request.recognitionMemory === true &&
+      this.decisionModel &&
+      orderedCandidates.length > 0
+    ) {
+      try {
+        const screened = orderedCandidates.slice(
+          0,
+          Math.min(RECOGNITION_MAX_CANDIDATES, orderedCandidates.length),
+        );
+        const questions = recognitionQuestions(
+          query,
+          screened.map((candidate) => ({
+            id: candidate.id,
+            content: this.candidateContent(candidate, evidenceVisible, beliefsVisible) ?? "",
+          })),
+        );
+        const response = await this.decisionModel.decide({ input: query, questions });
+        const probabilityById = new Map<string, number>();
+        response.answers.forEach((answer, index) => {
+          const screenedCandidate = screened[index];
+          if (screenedCandidate && answer.probability !== undefined) {
+            probabilityById.set(screenedCandidate.id, answer.probability);
+          }
+        });
+        if (probabilityById.size > 0) {
+          const kept: FusedCandidate[] = [];
+          for (const candidate of orderedCandidates) {
+            const probability = probabilityById.get(candidate.id);
+            if (probability === undefined) {
+              kept.push(candidate);
+              continue;
+            }
+            if (probability < RECOGNITION_MIN_PROBABILITY) {
+              recognitionFiltered += 1;
+              continue;
+            }
+            candidate.score *= 1 + RECOGNITION_MAX_BOOST * probability;
+            kept.push(candidate);
+          }
+          orderedCandidates = kept;
+          recognitionScreened = true;
+        }
+      } catch {
+        // A decision-model outage must never change recall correctness.
       }
     }
 
@@ -4244,6 +4899,8 @@ export class CortexEngine {
         elapsedMs: this.nowFn() - startedAt,
         reranked,
         rerankMs,
+        recognitionMemory: recognitionScreened,
+        recognitionFiltered,
       },
       instruction: false,
     };
@@ -4261,6 +4918,104 @@ export class CortexEngine {
    * `/ui` inspector renders as community clusters and what global recall uses
    * as a cohesion signal.
    */
+  /** Broad / aggregation query detection (shared by both diversity passes). */
+  private isGlobalQuery(query: string): boolean {
+    return GLOBAL_QUERY_PATTERN.test(query);
+  }
+
+  /**
+   * Cheap, deterministic signature of the tables community detection reads.
+   * A change in any of them (new evidence, new derived link, curated entity or
+   * relation) yields a new signature and invalidates the memoized map.
+   */
+  private communitySignature(scopeId: string): string {
+    const row = this.writeGateway.get<{
+      evidence: number;
+      auto: number;
+      entities: number;
+      relations: number;
+      links: number;
+      belief_seq: number;
+    }>(
+      `SELECT
+         (SELECT COUNT(*) FROM evidence WHERE scope_id = ?) AS evidence,
+         (SELECT COUNT(*) FROM auto_entity_links WHERE scope_id = ?) AS auto,
+         (SELECT COUNT(*) FROM entities WHERE scope_id = ?) AS entities,
+         (SELECT COUNT(*) FROM relations WHERE scope_id = ?) AS relations,
+         (SELECT COUNT(*) FROM entity_links WHERE scope_id = ?) AS links,
+         (SELECT COALESCE(MAX(seq), 0) FROM beliefs WHERE scope_id = ?) AS belief_seq`,
+      [scopeId, scopeId, scopeId, scopeId, scopeId, scopeId],
+    );
+    if (!row) return "0";
+    return `${row.evidence}:${row.auto}:${row.entities}:${row.relations}:${row.links}:${row.belief_seq}`;
+  }
+
+  /**
+   * Evidence→primary-community map, memoized per `(scopeId, signature)`.
+   * Detected with the same deterministic label propagation `graphInspect()`
+   * uses; a detection failure is a ranking nicety lost, never a recall error.
+   */
+  private communityByEvidence(scopeId: string): Map<string, string> {
+    const signature = this.communitySignature(scopeId);
+    const cached = this.communityCache.get(scopeId);
+    if (cached && cached.signature === signature) return cached.byEvidence;
+    const byEvidence = new Map<string, string>();
+    try {
+      for (const community of this.detectCommunities(scopeId)) {
+        for (const evidenceId of community.evidenceIds) {
+          if (!byEvidence.has(evidenceId)) byEvidence.set(evidenceId, community.id);
+        }
+      }
+    } catch {
+      // Community detection is an optional ranking signal.
+    }
+    this.communityCache.set(scopeId, { signature, byEvidence });
+    return byEvidence;
+  }
+
+  /**
+   * Greedy community-coverage selection for global queries.
+   *
+   * When the order would return the third item from one cluster while an
+   * uncovered cluster's candidate sits within 40% of its score, the over-quota
+   * item takes the same gentle soft penalty the source pass uses and slides to
+   * the tail, letting the uncovered cluster take the slot. Order is otherwise
+   * preserved, and evidence outside any detected community is never touched.
+   */
+  private communityDiversify(
+    ordered: readonly FusedCandidate[],
+    scopeId: string,
+  ): FusedCandidate[] {
+    const communityOf = this.communityByEvidence(scopeId);
+    if (communityOf.size === 0 || ordered.length < 2) return [...ordered];
+    const perCommunity = new Map<string, number>();
+    const kept: FusedCandidate[] = [];
+    const overflow: FusedCandidate[] = [];
+    const remaining = [...ordered];
+    while (remaining.length > 0) {
+      const head = remaining.shift() as FusedCandidate;
+      const community = head.type === "evidence" ? communityOf.get(head.id) : undefined;
+      const count = community ? (perCommunity.get(community) ?? 0) : 0;
+      if (community && count >= GLOBAL_MAX_PER_COMMUNITY) {
+        const uncovered = remaining.some((candidate) => {
+          if (candidate.type !== "evidence") return false;
+          const candidateCommunity = communityOf.get(candidate.id);
+          if (candidateCommunity === undefined) return false;
+          if ((perCommunity.get(candidateCommunity) ?? 0) !== 0) return false;
+          return candidate.score >= head.score * GLOBAL_COMMUNITY_COVERAGE_RATIO;
+        });
+        if (uncovered) {
+          head.score *= GLOBAL_DUPLICATE_SOURCE_PENALTY;
+          overflow.push(head);
+          continue;
+        }
+      }
+      kept.push(head);
+      if (community) perCommunity.set(community, count + 1);
+    }
+    return [...kept, ...overflow];
+  }
+
   detectCommunities(scopeId: string): GraphCommunity[] {
     const scope = this.requireScope(scopeId);
     return detectCommunities(this.buildCommunityGraph(scope.id), {

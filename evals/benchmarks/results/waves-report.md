@@ -6,7 +6,7 @@ Composite score `S = 100 * Σ weightᵢ · scoreᵢ` over all six pillars (P1 0.
 
 Hard gates: `forbiddenHits === 0 && crossTenantLeaks === 0 && auditValid`. Paired Δ / 95% CI come from `python3 evals/cli.py compare --seed 42 --json` over each wave's per-query pass/fail vectors (Δ in score points, CI in points).
 
-Generated: 2026-12-08T23:11:04.630Z
+Generated: 2026-12-09T00:15:36.871Z
 
 | Wave | Label | Split | Mode | P1 | P2 | P3 | P4 | P5 | P6 | S | Hard gates | Δ | 95% CI | Verdict | Converged |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -18,6 +18,12 @@ Generated: 2026-12-08T23:11:04.630Z
 | wave-2 | Zero-LLM Auto-KG extraction + 3-hop title-boosted bridge PPR | test | local | 0.739 | 0.690 | 0.898 | 1.000 | 0.892 | 0.800 | 83.91 | ✅ pass | +0.93 | [1.81, 5.22] | improved | ❌ open |
 | wave-3 | 2-round bridge chaining + synonym edges + IDF core-term FTS + communities + temporal intent | dev | local | 0.758 | 0.618 | 0.937 | 1.000 | 0.885 | 0.800 | 83.93 | ✅ pass | +0.25 | [-1.21, 1.81] | inconclusive | ✅ converged |
 | wave-3 | 2-round bridge chaining + synonym edges + IDF core-term FTS + communities + temporal intent | test | local | 0.737 | 0.720 | 0.892 | 1.000 | 0.891 | 0.800 | 84.15 | ✅ pass | +0.24 | [-0.60, 2.61] | inconclusive | ✅ converged |
+| wave-4 | Compositional clause decomposition + 2-hop entity->title chaining + sentence-window IDF + DE compounds | dev | local | 0.798 | 0.618 | 0.932 | 1.000 | 0.890 | 0.800 | 84.77 | ✅ pass | +0.85 | [0.30, 6.33] | improved | ❌ open |
+| wave-4 | Compositional clause decomposition + 2-hop entity->title chaining + sentence-window IDF + DE compounds | test | local | 0.739 | 0.723 | 0.887 | 1.000 | 0.888 | 0.800 | 84.11 | ✅ pass | -0.04 | [-0.60, 4.22] | inconclusive | ❌ open |
+| wave-5 | Transcript entity hygiene + first-person decomp guard + post-rerank global diversity | dev | local | 0.798 | 0.618 | 0.932 | 1.000 | 0.890 | 0.800 | 84.78 | ✅ pass | +0.00 | [0.00, 0.90] | inconclusive | ✅ converged |
+| wave-5 | Transcript entity hygiene + first-person decomp guard + post-rerank global diversity | test | local | 0.739 | 0.723 | 0.905 | 1.000 | 0.888 | 0.800 | 84.43 | ✅ pass | +0.32 | [0.00, 1.41] | inconclusive | ❌ open |
+| wave-6 | Title-anchor entity boost + memoized community global diversity + HippoRAG-2 recognition memory hook | dev | local | 0.797 | 0.618 | 0.932 | 1.000 | 0.887 | 0.800 | 84.72 | ✅ pass | -0.06 | [-0.60, 1.51] | inconclusive | ❌ open |
+| wave-6 | Title-anchor entity boost + memoized community global diversity + HippoRAG-2 recognition memory hook | test | local | 0.739 | 0.723 | 0.905 | 1.000 | 0.881 | 0.800 | 84.37 | ✅ pass | -0.06 | [0.00, 0.00] | inconclusive | ❌ open |
 
 ## Frozen test manifests (SHA-256 over sorted test query ids)
 
@@ -27,5 +33,8 @@ Generated: 2026-12-08T23:11:04.630Z
 | wave-1 | local | `18a3052718a946190e91a75c96cf2d262d1b965d2c7e75cb5514f039ebb16db6` |
 | wave-2 | local | `18a3052718a946190e91a75c96cf2d262d1b965d2c7e75cb5514f039ebb16db6` |
 | wave-3 | local | `18a3052718a946190e91a75c96cf2d262d1b965d2c7e75cb5514f039ebb16db6` |
+| wave-4 | local | `18a3052718a946190e91a75c96cf2d262d1b965d2c7e75cb5514f039ebb16db6` |
+| wave-5 | local | `18a3052718a946190e91a75c96cf2d262d1b965d2c7e75cb5514f039ebb16db6` |
+| wave-6 | local | `18a3052718a946190e91a75c96cf2d262d1b965d2c7e75cb5514f039ebb16db6` |
 
 Per-query outcomes for paired comparisons live in `.cortex/runs/` (gitignored). `--dev-errors` prints axial failure modes for the DEV split only; the frozen test split never leaks per-item failure hints.

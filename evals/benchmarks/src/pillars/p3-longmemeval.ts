@@ -17,7 +17,6 @@ import { join } from "node:path";
 import {
   CortexEngine,
   generateKeypair,
-  HttpReranker,
   type PrincipalKeypair,
   type RecallResponse,
 } from "@mocaos/cortex-core";
@@ -35,6 +34,7 @@ import type {
   QueryEvaluation,
   SplitName,
 } from "../types.ts";
+import { buildLiveResources, type LiveEngineResources } from "./p1-multihop.ts";
 
 const ABILITIES = [
   "single-session-user",
@@ -355,10 +355,14 @@ async function runAbstentionProbe(
   probeIndex: number,
   baseItem: LmeItem,
   pool: PoolSession[],
+  resources: LiveEngineResources,
 ): Promise<QueryEvaluation> {
   const startedAt = performance.now();
   const split = deterministicSplit(probeIndex);
-  const engine = new CortexEngine();
+  const engine = new CortexEngine({
+    embedder: resources.embedder,
+    ...(resources.reranker ? { reranker: resources.reranker } : {}),
+  });
   const human = generateKeypair(`human:p3-abstention-${probeIndex}`, "human");
   engine.registerPrincipal(human);
   const scopeId = engine.createScope(
@@ -368,6 +372,7 @@ async function runAbstentionProbe(
   try {
     const gold = itemSessions(baseItem);
     const sessions = buildHaystack(baseItem, gold, pool);
+    await resources.warm(sessions.map((session) => session.text));
     for (const session of sessions) {
       await engine.recordEvidence(
         {
@@ -414,13 +419,14 @@ async function runMemoryItem(
   options: BenchmarkRunOptions,
   selected: SelectedItem,
   pool: PoolSession[],
-  reranker: HttpReranker | undefined,
+  resources: LiveEngineResources,
 ): Promise<{ evaluation: QueryEvaluation; auditOk: boolean }> {
   const startedAt = performance.now();
   const { item, ability, index, split } = selected;
   const queryId = `p3:lme:${ability}:${split}:${String(index).padStart(3, "0")}`;
   const engine = new CortexEngine({
-    ...(reranker ? { reranker } : {}),
+    embedder: resources.embedder,
+    ...(resources.reranker ? { reranker: resources.reranker } : {}),
   });
   const human: PrincipalKeypair = generateKeypair(`human:${queryId}`, "human");
   engine.registerPrincipal(human);
@@ -432,6 +438,7 @@ async function runMemoryItem(
   try {
     const goldSessions = itemSessions(item);
     const sessions = buildHaystack(item, goldSessions, pool);
+    await resources.warm(sessions.map((session) => session.text));
     const evidenceToSession = new Map<string, string>();
     for (const session of sessions) {
       const record = await engine.recordEvidence(
@@ -569,13 +576,7 @@ export async function runP3LongMemEval(
   const pool: PoolSession[] = [];
   for (const item of items) pool.push(...itemSessions(item));
 
-  const reranker = options.live?.rerankModel
-    ? new HttpReranker({
-        baseUrl: options.live.baseUrl,
-        model: options.live.rerankModel,
-        ...(options.live.apiKey ? { apiKey: options.live.apiKey } : {}),
-      })
-    : undefined;
+  const resources = await buildLiveResources(options);
 
   const normalRows = selected
     .filter((entry) => entry.split === options.split)
@@ -595,7 +596,7 @@ export async function runP3LongMemEval(
   const queries: QueryEvaluation[] = [];
 
   for (const entry of normalToRun) {
-    const results = await runMemoryItem(options, entry, pool, reranker);
+    const results = await runMemoryItem(options, entry, pool, resources);
     queries.push(results.evaluation);
     auditValid = auditValid && results.auditOk;
   }
@@ -605,7 +606,7 @@ export async function runP3LongMemEval(
     if (probeBases.length === 0) break;
     const base = probeBases[probeIndex % probeBases.length];
     if (!base) continue;
-    const evaluation = await runAbstentionProbe(options, probeIndex, base.item, pool);
+    const evaluation = await runAbstentionProbe(options, probeIndex, base.item, pool, resources);
     queries.push(evaluation);
     probesRun += 1;
   }

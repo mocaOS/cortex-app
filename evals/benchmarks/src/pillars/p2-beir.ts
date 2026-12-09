@@ -18,13 +18,8 @@ import { join } from "node:path";
 
 import {
   CortexEngine,
-  DeterministicMultilingualEmbedder,
   generateKeypair,
-  HttpOpenAIEmbedder,
-  HttpReranker,
-  type Embedder,
   type PrincipalKeypair,
-  type Reranker,
 } from "@mocaos/cortex-core";
 
 import {
@@ -42,6 +37,7 @@ import type {
   SplitName,
 } from "../types.ts";
 import { readJsonl, resolveCacheDir } from "../fetch.ts";
+import { buildLiveResources } from "./p1-multihop.ts";
 
 const PILLAR = "p2_beir" as const;
 const K = 10;
@@ -103,34 +99,6 @@ async function loadQrels(path: string): Promise<QrelsIndex> {
     byQuery.set(queryId, docs);
   }
   return { byQuery };
-}
-
-async function buildLiveResources(options: BenchmarkRunOptions): Promise<{
-  embedder: Embedder;
-  reranker?: Reranker;
-  label: string;
-}> {
-  const live = options.live;
-  if (!live?.embedModel) {
-    return { embedder: new DeterministicMultilingualEmbedder(256), label: "deterministic-ngram" };
-  }
-  const embedder = new HttpOpenAIEmbedder({
-    baseUrl: live.baseUrl,
-    model: live.embedModel,
-    apiKey: live.apiKey,
-    dim: 256,
-    id: `openai-compatible:${live.embedModel}`,
-  });
-  const probe = await embedder.embed("benchmark dimension probe");
-  embedder.dim = probe.length;
-  const reranker = live.rerankModel
-    ? new HttpReranker({ baseUrl: live.baseUrl, model: live.rerankModel, apiKey: live.apiKey })
-    : undefined;
-  return {
-    embedder,
-    ...(reranker ? { reranker } : {}),
-    label: embedder.id,
-  };
 }
 
 /**
@@ -234,6 +202,9 @@ export async function runP2Beir(options: BenchmarkRunOptions): Promise<PillarRes
     engine.registerPrincipal(extractor);
     engine.createScope({ id: scopeId, name: "BEIR SciFact", kind: "private" }, human);
 
+    // One batched HTTP request per 32 distinct documents instead of one each.
+    await resources.warm(corpusSelection.map(docContent));
+
     const docIdByEvidenceId = new Map<string, string>();
     for (const doc of corpusSelection) {
       const record = await engine.recordEvidence(
@@ -327,7 +298,7 @@ export async function runP2Beir(options: BenchmarkRunOptions): Promise<PillarRes
         fullCorpus: fullCorpus ? 1 : 0,
         officialCorpusSize: corpus.length,
         officialTestQueries: testQueryIds.length,
-        embedder: resources.label === "deterministic-ngram" ? 0 : 1,
+        embedder: resources.embedderLabel === "deterministic-ngram" ? 0 : 1,
       },
     );
   } finally {

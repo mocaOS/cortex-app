@@ -17,6 +17,12 @@
  * 3. acronyms and hyphenated / alphanumeric identifiers (`GDPR`, `IL-6`,
  *    `SARS-CoV-2`, `eu-central-1`).
  *
+ * Diarised transcripts ("User: …", "Assistant: …") get one extra pass: speaker
+ * roles, weekdays/months and conversational fillers are stripped from mention
+ * heads, and a location preposition inside a span ("Aurora in Frankfurt")
+ * yields both sides as separate mentions. Without it a LongMemEval-style
+ * haystack grows fake hubs ("monday", "sure") that bridge unrelated sessions.
+ *
  * Mentions are deduplicated by normalized name and capped at
  * {@link AUTO_ENTITY_LIMIT} so a hub word can never inflate one document's row
  * count.
@@ -130,6 +136,112 @@ const SENTENCE_LEAD_STOPWORDS = new Set([
   "mit", "für", "fur",
 ]);
 
+/**
+ * Transcript / conversation scaffolding.
+ *
+ * Diarised sessions ("User: …", "Assistant: …"), chat logs and memo-style
+ * notes capitalise speaker labels, calendar words and discourse markers. They
+ * look like proper nouns to a capitalisation heuristic but they name nothing,
+ * so indexing them creates fake hub bridges between unrelated conversations.
+ * Every token here is capitalised often enough in real corpora to matter.
+ */
+const DIALOG_NOISE_WORDS = new Set([
+  // speaker / role / section labels
+  "user", "assistant", "system", "human", "agent", "ai", "bot", "customer",
+  "speaker", "interviewer", "interviewee", "participant", "moderator", "narrator",
+  "question", "answer", "query", "response", "prompt", "reply", "transcript",
+  "session", "message", "messages", "summary", "note", "notes", "example", "examples",
+  "context", "agenda", "title",
+  // weekdays (EN + DE)
+  "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+  "montag", "dienstag", "mittwoch", "donnerstag", "freitag", "samstag", "sonntag",
+  // months (EN + DE)
+  "january", "february", "march", "april", "may", "june", "july", "august",
+  "september", "october", "november", "december",
+  "januar", "februar", "märz", "maerz", "mai", "juni", "juli", "oktober", "dezember",
+  // interjections / discourse markers that open a sentence in speech
+  "hello", "hey", "hi", "sure", "okay", "ok", "thanks", "thank", "great", "yes",
+  "no", "please", "sorry", "actually", "basically", "honestly", "however",
+  "therefore", "also", "well", "here", "anyway", "alright", "oh", "ah", "hmm",
+  "yeah", "yep", "nope",
+]);
+
+/**
+ * Prepositions that join two unrelated names into one capitalized span
+ * ("Aurora in Frankfurt", "Breakfast at Tiffany's"). Both sides are separate
+ * mentions; the joined span alone would lose both anchors.
+ */
+const SPAN_SPLIT_PREPOSITIONS = new Set(["in", "at", "on", "near"]);
+
+/**
+ * Diarised sessions are the only documents where the scaffolding above is
+ * structural. Gating on the transcript shape keeps Wikipedia / biomedical
+ * prose (where "March", "Well" or "No" can still head a real name) untouched.
+ */
+const TRANSCRIPT_LABEL = /(?:^|\n)[ \t>*_~-]*([\p{L}]{2,20})[ \t]*:/gu;
+const TRANSCRIPT_MIN_LABELS = 2;
+const TRANSCRIPT_ROLES = new Set([
+  "user", "assistant", "system", "human", "agent", "ai", "bot", "customer",
+  "speaker", "interviewer", "interviewee", "participant", "moderator", "narrator",
+]);
+
+/** True when the head of the document is a role-labelled dialogue. */
+function looksLikeTranscript(text: string): boolean {
+  let labels = 0;
+  for (const match of text.matchAll(TRANSCRIPT_LABEL)) {
+    if (!TRANSCRIPT_ROLES.has((match[1] as string).toLowerCase())) continue;
+    labels += 1;
+    if (labels >= TRANSCRIPT_MIN_LABELS) return true;
+  }
+  return false;
+}
+
+/** Lowercase alphanumeric core of one surface word. */
+function wordCore(word: string): string {
+  return word.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+}
+
+/**
+ * Drops dialog scaffolding from a candidate span: leading role / calendar /
+ * interjection tokens are removed, and a span that is nothing but scaffolding
+ * disappears entirely. Returns `null` when no content word survives.
+ */
+function stripDialogNoise(display: string): string | null {
+  const words = display.split(/[ \t]+/u).filter((word) => word.length > 0);
+  if (words.length === 0) return null;
+  let start = 0;
+  while (start < words.length - 1 && DIALOG_NOISE_WORDS.has(wordCore(words[start] as string))) {
+    start += 1;
+  }
+  const kept = start === 0 ? words : words.slice(start);
+  const hasContent = kept.some((word) => {
+    const core = wordCore(word);
+    return (
+      core.length > 0 &&
+      /\p{L}/u.test(core) &&
+      !DIALOG_NOISE_WORDS.has(core) &&
+      !CONNECTOR_WORDS.has(core) &&
+      !isRetrievalStopword(core)
+    );
+  });
+  return hasContent ? kept.join(" ") : null;
+}
+
+/** Splits one capitalized span at interior location prepositions. */
+function splitSpanOnPrepositions(words: string[]): string[][] {
+  if (words.length < 3) return [];
+  const segments: string[][] = [[]];
+  for (const word of words) {
+    if (SPAN_SPLIT_PREPOSITIONS.has(wordCore(word))) {
+      segments.push([]);
+      continue;
+    }
+    (segments[segments.length - 1] as string[]).push(word);
+  }
+  if (segments.length < 2) return [];
+  return segments.filter((segment) => segment.length > 0);
+}
+
 const CAP_WORD = "\\p{Lu}[\\p{L}\\p{N}'’\\-]*";
 const CONNECTOR_ALTERNATION = [...CONNECTOR_WORDS].join("|");
 const PHRASE_PATTERN = new RegExp(
@@ -238,7 +350,16 @@ export function extractAutoEntities(content: string): AutoEntityMention[] {
   if (text.trim().length === 0) return [];
 
   const found = new Map<string, AutoEntityMention>();
+  const transcript = looksLikeTranscript(text);
   const consider = (display: string, weight: number, isTitle: boolean): void => {
+    // Dialog roles, weekdays/months and conversational fillers are structural
+    // noise in a diarised session, never entities: drop the span (or just its
+    // noisy head).
+    if (transcript) {
+      const cleaned = stripDialogNoise(display);
+      if (cleaned === null) return;
+      display = cleaned;
+    }
     const normalizedName = normalizeAutoEntityName(display);
     // A title is structurally meaningful even when every word is a function
     // word ("Be the One", "In the Air Tonight"): it is what the passage is
@@ -311,6 +432,17 @@ export function extractAutoEntities(content: string): AutoEntityMention[] {
     candidates += 1;
     const weight = PHRASE_BASE_WEIGHT + PHRASE_WORD_WEIGHT * Math.min(3, kept.length - 1);
     consider(phrase, weight, false);
+    // "Aurora in Frankfurt" is one capitalized span but two names; transcript
+    // prose leans on this shape, so each side must stay its own bridge. In
+    // Wikipedia-style prose the same shape is usually a real title
+    // ("Battle in Seattle"), so the split stays transcript-only.
+    if (transcript) {
+      for (const segment of splitSpanOnPrepositions(kept)) {
+        const piece = segment.join(" ");
+        if (piece.length < 3) continue;
+        consider(piece, Math.max(0.5, weight - 0.35), false);
+      }
+    }
     // HippoRAG-style synonym alias: "Robert Zemeckis" also links "zemeckis",
     // so a second passage that mentions only the surname still shares a node
     // with the first. Only distinctive tails qualify; "New York City" must not

@@ -97,6 +97,144 @@ export function isRetrievalStopword(token: string): boolean {
 }
 
 /**
+ * German compound morphemes used for deterministic compound splitting.
+ *
+ * German noun compounds glue their constituents together ("Kündigungsfrist" =
+ * "Kündigung" + "Frist"), and neither FTS5's `porter` tokenizer nor the hashed
+ * n-gram embedder knows that. A document that phrases the same thing
+ * analytically ("Frist für die Kündigung") therefore never matches the closed
+ * compound. Splitting on a fixed morpheme list is cheap, deterministic and
+ * bilingual-safe: the list only contains domain nouns that are almost never
+ * prefixes of unrelated German words.
+ */
+export const GERMAN_COMPOUND_MORPHEMES: ReadonlyArray<string> = [
+  "datenschutz",
+  "kündigung",
+  "verwaltung",
+  "sicherheit",
+  "richtlinie",
+  "zahlung",
+  "löschung",
+  "prüfung",
+  "notfall",
+  "speicher",
+  "zugriff",
+  "bericht",
+  "antrag",
+  "freigabe",
+  "betrieb",
+  "störung",
+  "netzwerk",
+  "schlüssel",
+  "vertrag",
+  "dienst",
+  "frist",
+  "system",
+  "daten",
+  "konto",
+  "kunde",
+  "projekt",
+  "stelle",
+  "kosten",
+  "grenze",
+  "regel",
+  "schutz",
+  "punkt",
+  "recht",
+  "pflicht",
+  "dauer",
+  "preis",
+  "liste",
+  "zeit",
+  "team",
+  "wert",
+  "plan",
+  "fall",
+];
+
+/** Fold umlauts / ß so ASCII-written compounds still split. */
+function foldGerman(text: string): string {
+  return text
+    .replace(/ä/gu, "a")
+    .replace(/ö/gu, "o")
+    .replace(/ü/gu, "u")
+    .replace(/ß/gu, "ss");
+}
+
+const FOLDED_MORPHEMES: ReadonlyArray<{ canonical: string; folded: string }> = GERMAN_COMPOUND_MORPHEMES.map(
+  (canonical) => ({ canonical, folded: foldGerman(canonical) }),
+).sort((a, b) => b.folded.length - a.folded.length);
+
+const FOLDED_MORPHEME_SET: ReadonlySet<string> = new Set(FOLDED_MORPHEMES.map((entry) => entry.folded));
+
+/** German interfixes that may glue two morphemes ("Kündigungsfrist"). */
+const GERMAN_INTERFIXES: ReadonlyArray<string> = ["es", "en", "s", "e", "n"];
+
+/**
+ * Latin/English inflection tails ("systematically", "informativeness") mark an
+ * English word whose first morpheme merely looks German; they never continue a
+ * German compound, so the remainder is not emitted as a constituent.
+ */
+const NON_GERMAN_TAIL = /^(?:ic|al|ou|iv|at|is|iz|ing|ed|ly|ness|ment|able|ible)/u;
+
+/**
+ * Deterministic German compound splitter.
+ *
+ * Only tokens of at least ten characters that start with a known morpheme are
+ * considered; returns the constituent tokens (canonical spelling, interfixes
+ * dropped) or `[]` when the word does not split. Never throws, never allocates
+ * per call beyond the result array.
+ */
+export function splitGermanCompound(token: string): string[] {
+  const normalized = String(token ?? "").normalize("NFKC").toLowerCase();
+  if (normalized.length < 10) return [];
+  if (!/^\p{L}+$/u.test(normalized)) return [];
+  const folded = foldGerman(normalized);
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  const push = (part: string): void => {
+    if (part.length < 3 || seen.has(part)) return;
+    seen.add(part);
+    parts.push(part);
+  };
+  let cursor = 0;
+  let morphemes = 0;
+  while (folded.length - cursor >= 4) {
+    const rest = folded.slice(cursor);
+    const hit = FOLDED_MORPHEMES.find(
+      (entry) => rest.startsWith(entry.folded) && rest.length - entry.folded.length >= 4,
+    );
+    if (!hit) break;
+    push(hit.canonical);
+    cursor += hit.folded.length;
+    morphemes += 1;
+    for (const interfix of GERMAN_INTERFIXES) {
+      if (!folded.startsWith(interfix, cursor)) continue;
+      const after = cursor + interfix.length;
+      if (folded.length - after < 3) continue;
+      const restWithout = folded.slice(cursor);
+      const withoutHit = FOLDED_MORPHEMES.some((entry) => restWithout.startsWith(entry.folded));
+      const afterHit = FOLDED_MORPHEMES.some((entry) =>
+        folded.slice(after).startsWith(entry.folded),
+      );
+      // "kostenstelle" must not lose the s of "stelle"; only consume an
+      // interfix when it actually unlocks the next constituent.
+      if (withoutHit && !afterHit) break;
+      cursor = after;
+      break;
+    }
+  }
+  const tail = folded.slice(cursor);
+  if (
+    tail.length >= 4 &&
+    (FOLDED_MORPHEME_SET.has(tail) || (tail.length >= 6 && !NON_GERMAN_TAIL.test(tail)))
+  ) {
+    push(tail);
+  }
+  return morphemes >= 1 && parts.length >= 2 ? parts : [];
+}
+
+/**
  * Suffixes stripped for candidate-coverage scoring. Longest first so
  * `"inhibition"` loses `"ion"` rather than a stray `"n"`.
  */

@@ -6,7 +6,7 @@
  */
 
 import type { EvidenceMedia } from "./types.ts";
-import { isRetrievalStopword } from "./stopwords.ts";
+import { isRetrievalStopword, splitGermanCompound } from "./stopwords.ts";
 
 export interface Embedder {
   id: string;
@@ -112,6 +112,18 @@ export class DeterministicMultilingualEmbedder implements Embedder {
         for (let i = 0; i + n <= padded.length; i += 1) {
           add(padded.slice(i, i + n), GRAM_WEIGHT / (n - 2), "gram");
         }
+      }
+    }
+
+    // German compounds ("Kündigungsfrist") share a light word feature for each
+    // constituent so the analytical phrasing ("Frist für die Kündigung") lands
+    // near the closed compound instead of in an unrelated hash region.
+    const compoundSeen = new Set<string>(featureWords);
+    for (const word of featureWords) {
+      for (const part of splitGermanCompound(word)) {
+        if (compoundSeen.has(part)) continue;
+        compoundSeen.add(part);
+        add(`w:${part}`, WORD_WEIGHT * 0.6, "word");
       }
     }
 

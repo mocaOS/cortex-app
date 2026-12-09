@@ -65,27 +65,31 @@ python3 -m unittest discover -s ops/execution/tests -p 'test_*.py' -v
 
 ## Verified versus claimed
 
-- Verified locally on the integrated `v2` Slice 2 showcase candidate (exit 0 across all suites):
+- Verified locally on the integrated `v2` branch (exit 0 across every gate):
   - `bun run typecheck`: clean (`tsconfig.base.json`).
-  - `bun run test:ts`: all 12 TypeScript test suites pass (`core`, `mcp`, `sdk`, `cli`, `adapters/pi`, `feeders`, `worker`, `apps/inspector`, `demos/pi-institutional-swarm`, `demos/vibecoded-team-wiki`, `evals/conformance`, `evals/live-benchmark`).
-  - `bun run test:py`: 157 pass, 0 fail (`evals/tests` 32, `ops/execution/tests` 83, `packages/adapters/hermes/tests` 42).
-  - `node apps/skills-portal/scripts/build-manifest.mjs --check`: 16 active, 4 archived, 21 files hashed, byte-identical on rerun.
-  - `evals/conformance`: **40/40 pass + 40/40 positive controls** (13/13 deletion, 20/20 acceptance, 7/7 poisoning including `/v1/decisions` quarantine & implicit cross-`claimKey` contradiction), 0.0% forbidden-hit rate across 1k/10k/25k records.
-  - On-disk SQLite WAL perf (post bit-vector cache + 2-hop PPR ego-graph): @1k recall p50 **3.80 ms** / p95 **12.4 ms**; @10k recall p50 **25.4 ms** / p95 **49.7 ms** (down from 362 ms); @25k vector leg **1.05 ms** p50.
-  - 60-query Bilingual EN+DE Benchmark (`evals/live-benchmark`): Arm A naive **48.3% (29/60)** → Arm B Tier 0 zero-key local **83.3% (50/60)** → Arm C live 4-model stack (`qwen3-vl-embedding-2b` + `local-rerank` + `local-decision` + `local-agent`) **95.0% (57/60)** (10/10 implicit contradiction, 10/10 poisoning, 10/10 forgetting & abstention, 0% forbidden hits, MRR@5 **0.717**, NDCG@5 **0.880**).
-  - Live Pi Swarm Session (`--live-direct`, `local-agent` + 4-model stack): **10/10 live scorecard checks pass** (14/14 tool calls ok, 8/8 verified citations, 2 contested items surfaced, 0 leaks, compaction checkpoint recorded).
+  - `bun run test:ts`: **407 pass, 0 fail (4,240 assertions across 27 test files in 8.0 s)** covering `core`, `mcp`, `sdk`, `cli`, all 5 flagship harness adapters (`pi`, `openclaw`, `opencode`, `claude-code`, plus `hermes` Python), `feeders`, `worker`, `apps/inspector`, `demos/cortex-chat`, `demos/pi-institutional-swarm`, `demos/vibecoded-team-wiki`, `demos/multimodal-vl-recall`, `evals/conformance`, `evals/live-benchmark`, and `evals/benchmarks`.
+  - `bun run test:py`: **157 pass, 0 fail** (`evals/tests` 32, `ops/execution/tests` 83, `packages/adapters/hermes/tests` 42).
+  - Zudoku 0.94.1 docs (`apps/docs/`): **19/19 validator self-tests** + **182/182 parity checks across 25 MDX pages** + OpenAPI 3.1 (22/22 route parity) + real `zudoku build` green.
+  - Skills portal (`apps/skills-portal/`): `build-manifest.mjs --check` in sync (16 active, 4 archived, 21 files hashed, byte-identical).
+  - Public 6-Pillar Benchmark (`evals/benchmarks/`, 830 queries: 332 dev / 498 SHA-256 frozen test `18a30527...`):
+    - Tier 0 zero-key local converged under `< 0.3%` over 6 measured waves: **76.65 → 82.98 (+6.33) → 83.91 (+0.93) → 84.15 (+0.24) → 84.11 (-0.04) → 84.43 (+0.32) → 84.37 (-0.06, 95% CI [0.00, 0.00])**.
+    - Live 4-model neural stack (`qwen3-vl-embedding-2b` + `local-rerank` + `local-decision` + `local-agent`): **91.81 / 100** on frozen test across all 6 pillars (P1 **0.828**, P2 **0.878**, P3 **0.945**, P4 **1.000**, P5 **0.862**, P6 **1.000**), 0 forbidden hits, 0 leaks, audit valid.
+  - Conformance suite (`evals/conformance/`): **40/40 pass + 40/40 positive controls** (13/13 deletion, 20/20 acceptance, 7/7 poisoning).
+  - `demos/cortex-chat`: 12/12 tests + headless Chrome E2E verified with zero console errors.
+  - `demos/pi-institutional-swarm`: real `@earendil-works/pi-coding-agent@1.8.0` live session **10/10 scorecard pass** in 5.8 s.
+  - `demos/multimodal-vl-recall`: live `qwen3-vl-embedding-2b` PNG diagram recall + raw-SQLite crypto-shred proof **7/7 gates pass**.
 - Not yet claimed: "operationally observed" (no hosted production deployment yet) or "reconstruction-demonstrated".
 
 ## Completed / remaining obligations
 
-- Completed: Phase 0 foundation (`4c95034`) + Slice 2 showcase upgrades (`InMemoryVectorIndex` + 2-hop PPR ego-graph, `HttpDecisionsClient` `/v1/decisions`, `HttpReranker` `/v1/rerank`, multimodal `EvidenceMedia` + crypto-shredding, `OnnxLocalEmbedder`, `apps/inspector` dark-mode Graph Explorer & Curator Workbench mounted at `/ui` + `/v1/approve`, `packages/feeders` Git/Folder delta sync, `packages/worker` Agent-as-Compiler swarm worker, `demos/vibecoded-team-wiki` ADR tracker, `evals/live-benchmark` 60-query EN+DE 3-arm benchmark, `docs/v2/09-MODELS-AND-MULTIMODAL.md`).
-- Next slice candidates: (1) install `@earendil-works/pi-coding-agent` native SDK runtime smoke alongside `--live-direct`, (2) live end-to-end multimodal image/PDF-page recall benchmark on `qwen3-vl-embedding-2b` + `local-rerank`, (3) local CPU ONNX integration test (`granite-97m` / `mozilla-en-de`), (4) hub/S3 peer sync daemon & Hermes plugin catalog attestation PR.
+- Completed: Full Cortex v2 monorepo — core engine with 6 waves of measured SOTA KG/RAG upgrades converged under `< 0.3%`, MCP `2026-07-28` server, TS SDK, CLI + `/ui` Curator Workbench + two-node HTTP peer sync + `cortex showcase`, all 5 flagship harness adapters (Pi, Hermes, OpenClaw, OpenCode, Claude Code), absorbed `cortex-skills` portal, Zudoku 0.94.1 docs site + OpenAPI 3.1, forkable `demos/cortex-chat` Pi-SDK frontend boilerplate, multimodal PNG demo, vibecoded ADR tracker, 40/40 conformance suite, and 6-pillar public benchmark suite.
+- Next optional milestones: (1) deploy `apps/docs` (Zudoku) and `apps/skills-portal` (`cortexskills.org`), (2) publish `@mocaos/cortex-*` v2 alpha packages to npm + Hermes catalog PR with GitHub build attestations, (3) Postgres+pgvector Hub adapter (`docs/v2/11-HUB-SCALE-AND-RUST-CORE.md`), (4) live LLM-decomposer wave (`HttpQueryDecomposer` on `local-agent`) targeting P1 MuSiQue 0.83 → 0.90+.
 
 ## Next action
 
-- Owner: maintainer. Selected next action: showcase `cortex serve` (`/ui` Graph Explorer & Curator Workbench) + `bun run demo` + `evals/live-benchmark` results, or kick off Slice 3 (live multimodal image/PDF benchmark + ONNX CPU test + peer sync daemon).
+- Owner: maintainer. Selected next action: launch `bun run demo:chat` and `bun run showcase` to demo Cortex v2 live, review branch `v2`, and push/publish when ready.
 
 ## Selected continuation or closure
 
-- Milestone: v2 Showcase Slice 2 — **CLOSED (verified locally + live 4-model router)**.
-- Binding constraints: `main` remains frozen v1; all new iteration lands on branch `v2`.
+- Milestone: Cortex v2 Complete Showcase & `< 0.3%` Benchmark Convergence — **CLOSED (verified locally + live 4-model stack)**.
+- Binding constraints: `main` remains frozen v1; all v2 work sits cleanly on branch `v2`.

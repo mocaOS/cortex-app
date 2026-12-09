@@ -6,6 +6,11 @@
  * shown to Cortex — they are used solely to score retrieval. That makes P1 a
  * ruthless measure of Cortex's own hybrid (FTS + binary vector + PPR) recall
  * rather than a measure of the dataset's gold hints.
+ *
+ * This module also owns the shared `buildLiveResources()` helper used by every
+ * pillar: it resolves the Tier-0 deterministic embedder or the `--live` HTTP
+ * embedder/reranker/decision client and wraps the embedder in a per-run
+ * `CachingBatchEmbedder` so identical texts cost exactly one HTTP call.
  */
 
 import { readFile } from "node:fs/promises";
@@ -15,9 +20,12 @@ import {
   CortexEngine,
   DeterministicMultilingualEmbedder,
   generateKeypair,
+  HttpDecisionsClient,
   HttpOpenAIEmbedder,
   HttpReranker,
+  type DecisionModel,
   type Embedder,
+  type EvidenceMedia,
   type PrincipalKeypair,
   type Reranker,
 } from "@mocaos/cortex-core";
@@ -148,16 +156,135 @@ function sampleMusique(rows: MusiqueRow[]): SourcedMusique[] {
   return interleaved.sort((a, b) => a.sourceIdx - b.sourceIdx);
 }
 
-async function buildLiveResources(options: BenchmarkRunOptions): Promise<{
+/** Live embedding batch width: one HTTP round-trip per 32 distinct texts. */
+const EMBED_BATCH_SIZE = 32;
+
+/**
+ * In-memory, per-run embedding cache + batch warmer shared by every live
+ * pillar.
+ *
+ * `recordEvidence()` embeds exactly one document at a time, so a `--live` run
+ * over a corpus that repeats documents (LongMemEval haystack sessions drawn
+ * from a shared pool, SciFact gold docs reused by many queries, P6
+ * administrative notices) pays a full HTTP round-trip for every repetition.
+ * Keying on the exact text keeps the stored vector byte-identical to a cold
+ * `embed()` call — the cache changes call count, never retrieval math — while
+ * `warm()` fetches a whole chunk with one `embedBatch()` request instead of 32
+ * sequential ones.
+ */
+export class CachingBatchEmbedder implements Embedder {
+  readonly id: string;
+  readonly dim: number;
+  readonly minCosine: number | undefined;
+  readonly embedMultimodal?: (input: { text?: string; media?: EvidenceMedia }) => Promise<Float32Array>;
+  private readonly inner: Embedder;
+  private readonly cache = new Map<string, Float32Array>();
+  private readonly batchSize: number;
+
+  constructor(inner: Embedder, batchSize: number = EMBED_BATCH_SIZE) {
+    this.inner = inner;
+    this.id = inner.id;
+    this.dim = inner.dim;
+    this.minCosine = inner.minCosine;
+    this.batchSize = Math.max(1, batchSize);
+    if (inner.embedMultimodal) {
+      const delegate = inner.embedMultimodal.bind(inner);
+      this.embedMultimodal = (input) => delegate(input);
+    }
+  }
+
+  /** Number of distinct texts cached so far (diagnostics only). */
+  get size(): number {
+    return this.cache.size;
+  }
+
+  async embed(text: string): Promise<Float32Array> {
+    const hit = this.cache.get(text);
+    if (hit) return hit;
+    const vector = await this.inner.embed(text);
+    this.cache.set(text, vector);
+    return vector;
+  }
+
+  async embedBatch(texts: string[]): Promise<Float32Array[]> {
+    const missing: string[] = [];
+    const queued = new Set<string>();
+    for (const text of texts) {
+      if (this.cache.has(text) || queued.has(text)) continue;
+      queued.add(text);
+      missing.push(text);
+    }
+    for (let offset = 0; offset < missing.length; offset += this.batchSize) {
+      const chunk = missing.slice(offset, offset + this.batchSize);
+      let vectors: Float32Array[];
+      try {
+        vectors = await this.inner.embedBatch(chunk);
+      } catch {
+        // A server that rejects the batch width must still serve the run.
+        vectors = [];
+        for (const text of chunk) vectors.push(await this.inner.embed(text));
+      }
+      chunk.forEach((text, index) => {
+        const vector = vectors[index];
+        if (vector) this.cache.set(text, vector);
+      });
+    }
+    const out: Float32Array[] = [];
+    for (const text of texts) out.push(await this.embed(text));
+    return out;
+  }
+
+  /** Pre-fetches every not-yet-cached distinct text in batched requests. */
+  async warm(texts: Iterable<string>): Promise<void> {
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const text of texts) {
+      if (this.cache.has(text) || seen.has(text)) continue;
+      seen.add(text);
+      unique.push(text);
+    }
+    if (unique.length === 0) return;
+    await this.embedBatch(unique);
+  }
+}
+
+export interface LiveEngineResources {
   embedder: Embedder;
   reranker?: Reranker;
+  /** Poisons screening (`/v1/decisions`); only P6 wires it into its engines. */
+  decisionModel?: DecisionModel;
+  /** `openai-compatible:<model>` in live mode, `deterministic-ngram` for Tier 0. */
   embedderLabel: string;
-}> {
+  live: boolean;
+  /** Batched pre-warm of the shared cache (no-op for Tier 0). */
+  warm: (texts: Iterable<string>) => Promise<void>;
+  /** Distinct texts held in the per-run cache (0 for Tier 0). */
+  cachedEmbeddings: () => number;
+}
+
+/**
+ * Resolves the embedder / reranker / decision clients for a pillar run.
+ *
+ * Tier 0 (no `options.live`): byte-identical to the pre-live harness — the
+ * deterministic 256-dim n-gram embedder, no reranker, no decision model and a
+ * no-op warmer. `--live`: the OpenAI-compatible embedder (dim probed once),
+ * the HTTP reranker and the `/v1/decisions` client, all wrapped in the shared
+ * batch cache above.
+ */
+export async function buildLiveResources(
+  options: BenchmarkRunOptions,
+): Promise<LiveEngineResources> {
   const live = options.live;
   if (!live?.embedModel) {
-    return { embedder: new DeterministicMultilingualEmbedder(256), embedderLabel: "deterministic-ngram" };
+    return {
+      embedder: new DeterministicMultilingualEmbedder(256),
+      embedderLabel: "deterministic-ngram",
+      live: false,
+      warm: async () => {},
+      cachedEmbeddings: () => 0,
+    };
   }
-  const embedder = new HttpOpenAIEmbedder({
+  const http = new HttpOpenAIEmbedder({
     baseUrl: live.baseUrl,
     model: live.embedModel,
     apiKey: live.apiKey,
@@ -165,15 +292,23 @@ async function buildLiveResources(options: BenchmarkRunOptions): Promise<{
     dim: 256,
     id: `openai-compatible:${live.embedModel}`,
   });
-  const probe = await embedder.embed("benchmark dimension probe");
-  embedder.dim = probe.length;
+  const probe = await http.embed("benchmark dimension probe");
+  http.dim = probe.length;
+  const embedder = new CachingBatchEmbedder(http);
   const reranker = live.rerankModel
     ? new HttpReranker({ baseUrl: live.baseUrl, model: live.rerankModel, apiKey: live.apiKey })
+    : undefined;
+  const decisionModel = live.decisionModel
+    ? new HttpDecisionsClient({ baseUrl: live.baseUrl, model: live.decisionModel, apiKey: live.apiKey })
     : undefined;
   return {
     embedder,
     ...(reranker ? { reranker } : {}),
+    ...(decisionModel ? { decisionModel } : {}),
     embedderLabel: embedder.id,
+    live: true,
+    warm: (texts) => embedder.warm(texts),
+    cachedEmbeddings: () => embedder.size,
   };
 }
 
@@ -194,7 +329,7 @@ interface ScoredItem {
 
 async function scoreItem(
   item: PreparedItem,
-  engines: { embedder: Embedder; reranker?: Reranker },
+  engines: LiveEngineResources,
   principals: { human: PrincipalKeypair; extractor: PrincipalKeypair },
   rerank: boolean,
 ): Promise<ScoredItem> {
@@ -208,6 +343,9 @@ async function scoreItem(
     engine.registerPrincipal(principals.human);
     engine.registerPrincipal(principals.extractor);
     engine.createScope({ id: scopeId, name: item.id, kind: "private" }, principals.human);
+
+    // One batched HTTP request per 32 paragraphs instead of one per write.
+    await engines.warm(item.ingested.map((doc) => doc.content));
 
     const keyByEvidenceId = new Map<string, string>();
     for (const doc of item.ingested) {
