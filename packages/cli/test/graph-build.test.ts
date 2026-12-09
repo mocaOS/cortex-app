@@ -133,6 +133,24 @@ describe("POST /v1/graph/build", () => {
     expect((focused.neighborhood?.relationIds as string[]).length).toBeGreaterThan(0);
   });
 
+  test("analyzes community size thresholds over the visible graph", async () => {
+    const runtime = await startServer();
+    await seed(runtime);
+    await call(runtime.url, "POST", "/v1/graph/build", {
+      scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+    });
+    const analysis = await call(runtime.url, "POST", "/v1/graph/communities/analyze", {
+      scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+      minSizes: [2, 3, 10],
+    });
+    expect(analysis.success).toBe(true);
+    expect(analysis.total).toBeGreaterThan(0);
+    const thresholds = analysis.thresholds as Json[];
+    expect(thresholds.map((entry) => entry.minSize)).toEqual([2, 3, 10]);
+    expect(thresholds[0]?.communities).toBe(analysis.total);
+    expect(thresholds[2]?.communities).toBeLessThanOrEqual(analysis.total);
+  });
+
   test("is idempotent and respects the option bounds", async () => {
     const runtime = await startServer();
     await seed(runtime);

@@ -527,6 +527,11 @@ export interface PromoteAutoGraphOptions {
    * pair becomes a `co_occurs` relation (default 2).
    */
   minCooccurrence?: number;
+  /**
+   * Keep at least the head that is already promoted. Ingest jobs use this so
+   * their default caps never shrink a graph an operator grew explicitly.
+   */
+  preserveHead?: boolean;
 }
 
 export interface PromoteAutoGraphResult {
@@ -634,6 +639,15 @@ export interface GraphInspectResult {
     /** Total thematic communities detected over the graph (not just the returned head). */
     communities: number;
   };
+}
+
+export interface CommunityStatsResult {
+  /** Communities detected at the minimum size floor (2). */
+  total: number;
+  /** Per-threshold counts, for choosing a meaningful display floor. */
+  thresholds: Array<{ minSize: number; communities: number; members: number }>;
+  /** Largest detected communities, for inspection. */
+  largest: Array<{ id: string; label: string; size: number; cohesion: number }>;
 }
 
 export interface V1ImportOptions {

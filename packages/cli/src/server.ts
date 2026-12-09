@@ -811,6 +811,24 @@ export function buildGraphFromPayload(payload: JsonObject, ctx: CortexHttpContex
   return { success: true, scope: scopeId, ...result };
 }
 
+export function analyzeCommunitiesFromPayload(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+): JsonObject {
+  const engine = ctx.engine;
+  const scopeId = resolveScopeId(
+    engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  const raw = Array.isArray(payload.minSizes) ? payload.minSizes : undefined;
+  const minSizes = raw
+    ?.map((value) => Number(value))
+    .filter((value) => Number.isFinite(value));
+  const result = engine.communityStats(scopeId, minSizes);
+  return { success: true, scope: scopeId, ...result };
+}
+
 export function listWorkFromPayload(payload: JsonObject, ctx: CortexHttpContext): JsonObject {
   const engine = ctx.engine;
   const scopeId = resolveScopeId(
@@ -2058,7 +2076,7 @@ async function runIngestJob(
     // and relations without a separate manual step. Idempotent and bounded; a
     // promotion failure must not fail the evidence commit.
     try {
-      const graph = ctx.engine.promoteAutoGraph(job.scopeId);
+      const graph = ctx.engine.promoteAutoGraph(job.scopeId, { preserveHead: true });
       job.graphEntities = graph.entities;
       job.graphRelations = graph.relations;
       job.graphBuildElapsedMs = graph.elapsedMs;
@@ -2343,6 +2361,7 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
         "GET /v1/graph",
         "POST /v1/graph",
         "POST /v1/graph/build",
+        "POST /v1/graph/communities/analyze",
         "GET /v1/work",
         "POST /v1/work",
         "GET /v1/scopes",
@@ -2422,6 +2441,11 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
   if (path === "/v1/graph/build") {
     if (method !== "POST") return methodNotAllowed(path, method);
     return jsonResponse(buildGraphFromPayload(await readJsonBody(request, limit), ctx));
+  }
+
+  if (path === "/v1/graph/communities/analyze") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse(analyzeCommunitiesFromPayload(await readJsonBody(request, limit), ctx));
   }
 
   if (path === "/v1/graph") {

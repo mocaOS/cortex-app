@@ -77,6 +77,7 @@ import {
   type CreateIntentInput,
   type CreateWatchInput,
   type CreateWorkOrderInput,
+  type CommunityStatsResult,
   type CortexEngineOptions,
   type DerivationEdge,
   type EntityInput,
@@ -441,7 +442,7 @@ const COMMUNITY_MAX_EDGES = 700_000;
 const COMMUNITY_MAX_AUTO_ROWS = 400_000;
 const COMMUNITY_MAX_LABEL_PROPAGATION = 15;
 /** Full detection cap; `/ui` receives the largest {@link INSPECT_COMMUNITY_LIMIT}. */
-const COMMUNITY_DETECT_LIMIT = 500;
+const COMMUNITY_DETECT_LIMIT = 100_000;
 const INSPECT_COMMUNITY_LIMIT = 24;
 /**
  * Auto-KG promotion bounds (`promoteAutoGraph`).
@@ -5808,6 +5809,42 @@ export class CortexEngine {
   }
 
   /**
+   * Community size distribution, so an operator can pick a display floor that
+   * counts themes rather than two-node coincidences. Detection runs once; the
+   * thresholds are derived from the same partition.
+   */
+  communityStats(scopeId: string, minSizes: number[] = [2, 3, 5, 10, 20, 50]): CommunityStatsResult {
+    const scope = this.requireScope(scopeId);
+    const detected = detectCommunities(this.buildCommunityGraph(scope.id), {
+      maxIterations: COMMUNITY_MAX_LABEL_PROPAGATION,
+      maxCommunities: COMMUNITY_DETECT_LIMIT,
+      minSize: 2,
+    });
+    const thresholds = [...new Set(minSizes)]
+      .filter((value) => Number.isFinite(value) && value >= 1)
+      .map((value) => Math.trunc(value))
+      .sort((a, b) => a - b)
+      .map((minSize) => {
+        const rows = detected.filter((community) => community.size >= minSize);
+        return {
+          minSize,
+          communities: rows.length,
+          members: rows.reduce((sum, community) => sum + community.size, 0),
+        };
+      });
+    return {
+      total: detected.length,
+      thresholds,
+      largest: detected.slice(0, 10).map((community) => ({
+        id: community.id,
+        label: community.label,
+        size: community.size,
+        cohesion: community.cohesion,
+      })),
+    };
+  }
+
+  /**
    * Compiles one governed `kind: "community"` belief per detected thematic
    * cluster.
    *
@@ -6039,6 +6076,23 @@ export class CortexEngine {
     const maxEntities = clamp(options.maxEntities, PROMOTE_MAX_ENTITIES, 1, 50_000);
     const maxRelations = clamp(options.maxRelations, PROMOTE_MAX_RELATIONS, 0, 500_000);
     const minCooccurrence = clamp(options.minCooccurrence, PROMOTE_MIN_COOCCURRENCE, 1, 1_000);
+    // Ingest jobs run with defaults after every batch. Without this guard a
+    // graph an operator grew to 50k/500k would collapse to 2k/20k on the next
+    // upload.
+    const preserveEntities = options.preserveHead
+      ? (this.writeGateway.get<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND created_by = ?",
+          [scope.id, PROMOTE_CREATED_BY],
+        )?.n ?? 0)
+      : 0;
+    const preserveRelations = options.preserveHead
+      ? (this.writeGateway.get<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM relations WHERE scope_id = ? AND predicate = 'co_occurs'",
+          [scope.id],
+        )?.n ?? 0)
+      : 0;
+    const entityCap = Math.max(maxEntities, preserveEntities);
+    const relationCap = Math.max(maxRelations, preserveRelations);
     const now = this.nowFn();
 
     const counts = this.writeGateway.transaction(() => {
@@ -6062,10 +6116,10 @@ export class CortexEngine {
            GROUP BY s.normalized_name, s.doc_freq
            ORDER BY s.doc_freq DESC, s.normalized_name ASC
            LIMIT ?`,
-          [scope.id, Math.min(maxEntities * PROMOTE_CANDIDATE_OVERFETCH, PROMOTE_CANDIDATE_MAX)],
+          [scope.id, Math.min(entityCap * PROMOTE_CANDIDATE_OVERFETCH, PROMOTE_CANDIDATE_MAX)],
         )
         .filter((row) => isPromotableAutoName(row.normalized_name))
-        .slice(0, maxEntities);
+        .slice(0, entityCap);
 
       const autoEntityCount = (): number =>
         this.writeGateway.get<{ n: number }>(
@@ -6144,7 +6198,7 @@ export class CortexEngine {
          HAVING COUNT(*) >= ?
          ORDER BY co DESC, a.normalized_name ASC, b.normalized_name ASC
          LIMIT ?`,
-        [minCooccurrence, maxRelations],
+        [minCooccurrence, relationCap],
       );
       for (const pair of pairs) {
         const fromEntityId =

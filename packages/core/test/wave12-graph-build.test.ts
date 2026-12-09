@@ -156,8 +156,7 @@ describe("promoteAutoGraph", () => {
     }
   });
 
-  test("a smaller head prunes stale auto entities and their relations", async () => {
-    const { engine, scopeId } = await seed();
+  test("a smaller head prunes stale auto entities and their relations", async () => {    const { engine, scopeId } = await seed();
     try {
       const full = engine.promoteAutoGraph(scopeId, { maxEntities: 10, maxRelations: 100 });
       expect(full.entities).toBeGreaterThanOrEqual(3);
@@ -169,6 +168,38 @@ describe("promoteAutoGraph", () => {
       const after = engine.graphInspect(scopeId).stats;
       expect(after.entities).toBe(2);
       expect(after.relations).toBeLessThanOrEqual(1);
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("preserveHead keeps an explicitly grown head across a default promotion", async () => {
+    const { engine, scopeId } = await seed();
+    try {
+      engine.promoteAutoGraph(scopeId, { maxEntities: 10, maxRelations: 100, minCooccurrence: 1 });
+      const before = engine.graphInspect(scopeId).stats;
+      expect(before.entities).toBeGreaterThan(0);
+
+      engine.promoteAutoGraph(scopeId, { preserveHead: true });
+      const after = engine.graphInspect(scopeId).stats;
+      expect(after.entities).toBe(before.entities);
+      expect(after.relations).toBe(before.relations);
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("communityStats reports the size distribution of one partition", async () => {
+    const { engine, scopeId } = await seed();
+    try {
+      engine.promoteAutoGraph(scopeId);
+      const stats = engine.communityStats(scopeId, [2, 3, 10]);
+      expect(stats.total).toBeGreaterThan(0);
+      expect(stats.thresholds.map((entry) => entry.minSize)).toEqual([2, 3, 10]);
+      expect(stats.thresholds[0]?.communities).toBe(stats.total);
+      expect(stats.thresholds[2]?.communities).toBeLessThanOrEqual(stats.total);
+      expect(stats.largest.length).toBeGreaterThan(0);
+      expect(stats.largest[0]?.size).toBeGreaterThan(0);
     } finally {
       engine.close();
     }
