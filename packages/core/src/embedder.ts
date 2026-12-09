@@ -5,6 +5,7 @@
  * embedders are never compared (stamped-embedder rule).
  */
 
+import { formatQueryForEmbedder } from "./query-prefix.ts";
 import type { EvidenceMedia } from "./types.ts";
 import { isRetrievalStopword, splitGermanCompound } from "./stopwords.ts";
 
@@ -15,6 +16,12 @@ export interface Embedder {
   minCosine?: number;
   embed(text: string): Promise<Float32Array>;
   embedBatch(texts: string[]): Promise<Float32Array[]>;
+  /**
+   * Optional query-specific embedding hook for asymmetric retrieval models
+   * (e.g. Qwen3-Embedding, E5, BGE, Nomic). Documents stay unprefixed via
+   * `embed()` / `embedBatch()`; queries call `embedQuery()` when present.
+   */
+  embedQuery?(query: string): Promise<Float32Array>;
   /** Optional synchronous fast-path used by write-heavy callers. */
   embedSync?(text: string): Float32Array;
   /**
@@ -185,6 +192,19 @@ export interface HttpEmbedderOptions {
    * media. Text-only inputs and falsey values use the plain text path.
    */
   multimodal?: boolean;
+  /**
+   * Custom query instruction for instruction-aware families (only qwen3 uses
+   * one today). Ignored for families without an instruction slot.
+   */
+  queryInstruction?: string;
+  /**
+   * Toggle asymmetric query prefixing in `embedQuery()` (default `true`). Only
+   * recognized families (`qwen3`, `e5`, `bge`, `nomic`) are formatted;
+   * `embed()` / `embedBatch()` always stay unprefixed.
+   */
+  queryPrefixEnabled?: boolean;
+  /** Injectable fetch for hermetic tests (defaults to `globalThis.fetch`). */
+  fetch?: typeof fetch;
 }
 
 const DEFAULT_MAX_INPUT_CHARS = 20_000;
@@ -215,6 +235,9 @@ export class HttpOpenAIEmbedder implements Embedder {
   private readonly multimodal: boolean;
   private readonly sendDimensions: boolean;
   private readonly maxInputChars: number;
+  private readonly queryInstruction?: string;
+  private readonly queryPrefixEnabled: boolean;
+  private readonly fetchImpl?: typeof fetch;
 
   constructor(options: HttpEmbedderOptions) {
     if (!options.baseUrl) throw new Error("HttpOpenAIEmbedder: baseUrl required");
@@ -228,6 +251,9 @@ export class HttpOpenAIEmbedder implements Embedder {
     this.extraHeaders = options.headers ?? {};
     this.multimodal = options.multimodal ?? false;
     this.sendDimensions = options.sendDimensions ?? false;
+    this.queryInstruction = options.queryInstruction;
+    this.queryPrefixEnabled = options.queryPrefixEnabled ?? true;
+    this.fetchImpl = options.fetch;
     this.maxInputChars =
       typeof options.maxInputChars === "number" && options.maxInputChars > 0
         ? Math.floor(options.maxInputChars)
@@ -243,6 +269,27 @@ export class HttpOpenAIEmbedder implements Embedder {
 
   async embedBatch(texts: string[]): Promise<Float32Array[]> {
     return this.requestEmbeddings(texts, texts.length);
+  }
+
+  /**
+   * Query embedding for asymmetric retrieval models. The query is formatted
+   * with its family's instruction/prefix (qwen3, e5, bge, nomic) and then
+   * embedded; documents never pass through here.
+   */
+  async embedQuery(query: string): Promise<Float32Array> {
+    const formatted = formatQueryForEmbedder(query, this.model, {
+      instruction: this.queryInstruction,
+      enabled: this.queryPrefixEnabled,
+    });
+    return this.embed(formatted);
+  }
+
+  /**
+   * Resolves the fetch implementation at call time so a test that patches
+   * `globalThis.fetch` after construction still intercepts requests.
+   */
+  private resolveFetch(): typeof fetch {
+    return this.fetchImpl ?? globalThis.fetch;
   }
 
   /**
@@ -304,7 +351,7 @@ export class HttpOpenAIEmbedder implements Embedder {
         ...this.extraHeaders,
       };
       if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
-      const response = await fetch(this.endpoint, {
+      const response = await this.resolveFetch()(this.endpoint, {
         method: "POST",
         headers,
         body: JSON.stringify(body),

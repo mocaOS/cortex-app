@@ -27,6 +27,7 @@ import {
   canonicalize,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
+  isCpuRerankerId,
   reembedScopeVectors,
   verifySignature,
   type ApiKeyRole,
@@ -1361,13 +1362,18 @@ export function deriveCapabilities(ctx: CortexHttpContext): StackCapabilities {
     embeddingsModel = embedderId;
   }
 
-  const rerankerId = ctx.engine.reranker?.id;
+  const reranker = ctx.engine.reranker;
+  const rerankerId = reranker?.id;
   let rerankMode: StackCapabilities["reranker"]["mode"];
   let rerankModel: string | null;
   if (!rerankerId) {
     rerankMode = "off";
     rerankModel = null;
-  } else if (rerankerId === CPU_RERANKER_ID) {
+  } else if (
+    reranker?.mode === "cpu" ||
+    rerankerId === CPU_RERANKER_ID ||
+    isCpuRerankerId(rerankerId)
+  ) {
     rerankMode = "cpu";
     rerankModel = "cpu";
   } else {
@@ -1431,6 +1437,7 @@ export function healthBody(ctx: CortexHttpContext): JsonObject {
       embedder: engine.embedder.id,
       reranker: engine.reranker?.id ?? null,
       decisionModel: engine.decisionModel?.id ?? null,
+      recognitionFilter: engine.recognitionFilter?.id ?? null,
     },
     capabilities: deriveCapabilities(ctx),
     uptimeMs: Math.max(0, Date.now() - startedAt),
@@ -2977,6 +2984,11 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
     concurrency,
     chunksPerCall,
     mode,
+    // Embedding pool the engine actually runs with: derived from the same
+    // `createModelsFromEnv` summary, so enrichment fans out exactly as wide.
+    ...(typeof ctx.options?.capabilities?.embeddings.concurrency === "number"
+      ? { embedConcurrency: ctx.options.capabilities.embeddings.concurrency }
+      : {}),
     ...(maxChunks !== undefined ? { maxChunks: Math.max(0, Math.trunc(maxChunks)) } : {}),
     ...(extractBeliefs !== undefined ? { extractBeliefs } : {}),
     onProgress: (progress) => {
@@ -3030,6 +3042,12 @@ function enrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
     communitySummaries: count(
       "SELECT COUNT(*) AS n FROM community_summaries WHERE scope_id = ?",
     ),
+    // Wave 27 derived indices: present only after a build, hence the 0 fallback.
+    evidenceContexts: count(
+      "SELECT COUNT(*) AS n FROM evidence_context WHERE scope_id = ?",
+    ),
+    tripleVectors: count("SELECT COUNT(*) AS n FROM triple_vectors WHERE scope_id = ?"),
+    synonymEdges: count("SELECT COUNT(*) AS n FROM synonym_edges WHERE scope_id = ?"),
   };
 }
 

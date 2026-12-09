@@ -1,0 +1,581 @@
+/**
+ * Query-focused excerpting and recall packing.
+ *
+ * {@link extractQueryFocusedExcerpt} in `reranker.ts` solved the first half of
+ * the problem: keep a document's leading header plus the single densest
+ * query-matched body window so a 20k-char transcript never overflows a
+ * cross-encoder context slot. That is still the right shape for a reranker
+ * document, but it loses two things a recall pack cannot afford to lose:
+ *
+ * 1. A second, equally relevant occurrence (a decision at the top and its
+ *    correction 11k chars later) inside the same budget.
+ * 2. A verbatim belief quote whose wording shares no lexical overlap with the
+ *    query, because query-term scoring alone cannot find it.
+ *
+ * {@link extractMultiWindowExcerpt} therefore keeps the same header + body
+ * contract, but can place up to three non-overlapping windows, always tries a
+ * quote anchor first, and still expands to a single full-budget window when
+ * the whole query is answered in one place. {@link packRecallItems} then
+ * spreads a token budget fairly across the top-k candidates instead of the
+ * legacy "break once full" behaviour, which returned one 8k-char session and
+ * dropped the other nine.
+ *
+ * Both functions are pure, deterministic and dependency-free besides the
+ * shared bilingual stopword list.
+ */
+
+import { isRetrievalStopword } from "./stopwords.ts";
+
+/** Default character budget for one excerpt (≈800 tokens at 4 chars/token). */
+export const DEFAULT_EXCERPT_MAX_CHARS = 3_200;
+
+const WINDOW_SEPARATOR = "\n...\n";
+const MAX_QUERY_TERMS = 16;
+const DEFAULT_HEADER_MAX_CHARS = 220;
+const HEADER_SNAP_MIN_CHARS = 40;
+const BOUNDARY_SNAP_CHARS = 32;
+const MIN_EXCERPT_WINDOW = 32;
+
+/**
+ * Coarse token estimate used for packing decisions: four characters per token,
+ * never less than one token for a non-empty-or-empty string. Deliberately
+ * model-agnostic; the recall budget only needs a stable monotone estimate.
+ */
+export function estimateTokensCount(text: string): number {
+  return Math.max(1, Math.ceil(text.length / 4));
+}
+
+export interface MultiWindowExcerptOptions {
+  /**
+   * Verbatim strings (quotes, beliefs, identifiers) that must survive any
+   * excerpt. The longest matching quote anchors window #1 even when the query
+   * itself shares no vocabulary with it.
+   */
+  quotes?: readonly string[];
+  /** Upper bound on excerpt windows (clamped to 1..3, default 2). */
+  maxWindows?: number;
+  /** Upper bound on the retained header, default 220 chars. */
+  headerMaxChars?: number;
+}
+
+interface HeaderSlice {
+  header: string;
+  headerEnd: number;
+}
+
+interface ScannedWindow {
+  start: number;
+  size: number;
+  score: number;
+  hits: Set<string>;
+  anchorStart?: number;
+  anchorLength?: number;
+}
+
+interface QuoteAnchor {
+  start: number;
+  length: number;
+}
+
+function extractHeader(
+  document: string,
+  maxChars: number,
+  headerMaxChars: number,
+): HeaderSlice {
+  const budget = Math.min(headerMaxChars, Math.floor(maxChars * 0.14));
+  if (budget <= 0) return { header: "", headerEnd: 0 };
+  let headerEnd = budget;
+  const headerSlice = document.slice(0, budget);
+  const lastBreak = Math.max(
+    headerSlice.lastIndexOf("\n"),
+    headerSlice.lastIndexOf(" "),
+  );
+  if (lastBreak >= HEADER_SNAP_MIN_CHARS) headerEnd = lastBreak;
+  return { header: document.slice(0, headerEnd).trimEnd(), headerEnd };
+}
+
+function extractQueryTerms(query: string): string[] {
+  const words = query.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [];
+  const terms: string[] = [];
+  const seen = new Set<string>();
+  for (const word of words) {
+    if (seen.has(word) || isRetrievalStopword(word)) continue;
+    seen.add(word);
+    terms.push(word);
+    if (terms.length >= MAX_QUERY_TERMS) break;
+  }
+  return terms;
+}
+
+function findQuoteAnchor(
+  document: string,
+  quotes: readonly string[] | undefined,
+  fromIndex: number,
+): QuoteAnchor | null {
+  if (!quotes || quotes.length === 0) return null;
+  const lowerDocument = document.toLowerCase();
+  let best: QuoteAnchor | null = null;
+  for (const raw of quotes) {
+    const quote = raw.trim();
+    if (quote.length === 0) continue;
+    let index = document.indexOf(quote, fromIndex);
+    if (index === -1) index = lowerDocument.indexOf(quote.toLowerCase(), fromIndex);
+    if (index === -1) continue;
+    if (best === null || quote.length > best.length) {
+      best = { start: index, length: quote.length };
+    }
+  }
+  return best;
+}
+
+function scoreWindow(
+  lowerDocument: string,
+  start: number,
+  size: number,
+  terms: readonly string[],
+): { score: number; hits: Set<string> } {
+  const window = lowerDocument.slice(start, start + size);
+  const hits = new Set<string>();
+  let total = 0;
+  for (const term of terms) {
+    let index = window.indexOf(term);
+    if (index === -1) continue;
+    hits.add(term);
+    while (index !== -1) {
+      total += 1;
+      index = window.indexOf(term, index + term.length);
+    }
+  }
+  return { score: hits.size * 10 + Math.min(total, 20), hits };
+}
+
+function windowsOverlap(a: ScannedWindow, b: ScannedWindow): boolean {
+  return a.start < b.start + b.size && b.start < a.start + a.size;
+}
+
+function findNextWhitespace(
+  document: string,
+  from: number,
+  limit: number,
+): number {
+  const end = Math.min(limit, document.length);
+  for (let index = from; index < end; index += 1) {
+    const char = document[index];
+    if (char === undefined) break;
+    if (char === " " || char === "\n" || char === "\t" || char === "\r") {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function findPreviousWhitespace(
+  document: string,
+  fromExclusive: number,
+  limit: number,
+): number {
+  for (let index = fromExclusive - 1; index >= limit; index -= 1) {
+    const char = document[index];
+    if (char === undefined) break;
+    if (char === " " || char === "\n" || char === "\t" || char === "\r") {
+      return index;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Extracts a bounded, query-focused, optionally quote-anchored excerpt from
+ * `document`. Documents already within `maxChars` are returned verbatim.
+ *
+ * Layout: `header` then up to `maxWindows` non-overlapping body windows joined
+ * with `"\n...\n"`, in chronological order. Every window is scored as
+ * `distinctQueryTerms * 10 + min(totalTermHits, 20)`. A quote match always
+ * claims window #1 and is not displaced by query scoring; the scan never
+ * selects a window that would merely duplicate the header. If nothing matches
+ * (no quote, no query terms, all-zero scores), the result is the plain
+ * `document.slice(0, maxChars)` prefix, matching the legacy contract.
+ */
+export function extractMultiWindowExcerpt(
+  query: string,
+  document: string,
+  maxChars: number = DEFAULT_EXCERPT_MAX_CHARS,
+  options: MultiWindowExcerptOptions = {},
+): string {
+  if (maxChars <= 0 || document.length <= maxChars) return document;
+
+  const terms = extractQueryTerms(query);
+  const headerSlice = extractHeader(
+    document,
+    maxChars,
+    options.headerMaxChars ?? DEFAULT_HEADER_MAX_CHARS,
+  );
+  let header = headerSlice.header;
+  let headerEnd = headerSlice.headerEnd;
+  let anchor = findQuoteAnchor(document, options.quotes, 0);
+  if (anchor && anchor.start + anchor.length <= headerEnd) {
+    // A quote wholly inside the retained header is already preserved; look for
+    // a body quote instead.
+    anchor = findQuoteAnchor(document, options.quotes, headerEnd);
+  }
+  if (anchor && anchor.start < headerEnd) {
+    // A quote straddling the header boundary ends the header before it so the
+    // verbatim quote is never split across the header and a window.
+    headerEnd = anchor.start;
+    header = document.slice(0, headerEnd).trimEnd();
+  }
+  const requestedWindows = Math.max(
+    1,
+    Math.min(3, Math.floor(options.maxWindows ?? 2)),
+  );
+
+  // The header costs one separator per following window; a headerless layout
+  // only needs separators between windows.
+  const fixedCost = (count: number): number =>
+    header.length > 0
+      ? header.length + WINDOW_SEPARATOR.length * count
+      : WINDOW_SEPARATOR.length * Math.max(0, count - 1);
+
+  let plannedWindows = requestedWindows;
+  let perWindow = Math.floor(
+    (maxChars - fixedCost(plannedWindows)) / plannedWindows,
+  );
+  while (plannedWindows > 1 && perWindow < 120) {
+    plannedWindows -= 1;
+    perWindow = Math.floor((maxChars - fixedCost(plannedWindows)) / plannedWindows);
+  }
+  const singleWindowBudget = maxChars - fixedCost(1);
+  if (singleWindowBudget < MIN_EXCERPT_WINDOW) {
+    return document.slice(0, maxChars);
+  }
+
+  const lowered = document.toLowerCase();
+  const chosen: ScannedWindow[] = [];
+
+  if (anchor) {
+    const half = Math.floor(Math.max(0, perWindow - anchor.length) / 2);
+    let start = anchor.start - half;
+    if (start < headerEnd) start = headerEnd;
+    if (start > anchor.start) start = anchor.start;
+    const scored = scoreWindow(lowered, start, perWindow, terms);
+    chosen.push({
+      start,
+      size: perWindow,
+      score: scored.score,
+      hits: scored.hits,
+      anchorStart: anchor.start,
+      anchorLength: anchor.length,
+    });
+  }
+
+  // Sliding scan across the whole body plus the exact tail window.
+  const stride = Math.max(64, Math.floor(perWindow / 6));
+  const lastStart = Math.max(0, document.length - perWindow);
+  const scan: ScannedWindow[] = [];
+  let start = headerEnd;
+  while (start <= lastStart) {
+    const scored = scoreWindow(lowered, start, perWindow, terms);
+    if (scored.score > 0) {
+      scan.push({ start, size: perWindow, score: scored.score, hits: scored.hits });
+    }
+    start += stride;
+  }
+  if (lastStart >= headerEnd) {
+    const scored = scoreWindow(lowered, lastStart, perWindow, terms);
+    if (scored.score > 0) {
+      scan.push({
+        start: lastStart,
+        size: perWindow,
+        score: scored.score,
+        hits: scored.hits,
+      });
+    }
+  }
+
+  scan.sort((a, b) => b.score - a.score || a.start - b.start);
+  while (chosen.length < plannedWindows) {
+    const next = scan.find(
+      (candidate) =>
+        candidate.score > 0 &&
+        !chosen.some((existing) => windowsOverlap(candidate, existing)),
+    );
+    if (!next) break;
+    chosen.push(next);
+  }
+
+  if (chosen.length === 0) return document.slice(0, maxChars);
+
+  // A lone window (nothing else scored, or only one window fits) is expanded
+  // to use the full remaining body budget instead of leaving a gap.
+  const finalBudget =
+    chosen.length === 1
+      ? singleWindowBudget
+      : Math.floor((maxChars - fixedCost(chosen.length)) / chosen.length);
+
+  const ordered = [...chosen].sort((a, b) => a.start - b.start);
+  const pieces: string[] = [];
+  let previousEnd = headerEnd;
+
+  for (let index = 0; index < ordered.length; index += 1) {
+    const window = ordered[index];
+    if (!window) continue;
+    const next = ordered[index + 1];
+    const lowerBound = Math.max(
+      headerEnd,
+      index === 0 ? headerEnd : previousEnd,
+    );
+    const anchorStart = window.anchorStart;
+    const anchorEnd =
+      anchorStart === undefined
+        ? undefined
+        : anchorStart + (window.anchorLength ?? 0);
+    const upperBound = Math.max(
+      next ? next.start : document.length,
+      anchorEnd ?? 0,
+    );
+
+    let start =
+      anchorStart === undefined
+        ? window.start
+        : anchorStart -
+          Math.floor(Math.max(0, finalBudget - (window.anchorLength ?? 0)) / 2);
+    if (start < lowerBound) start = lowerBound;
+    if (anchorStart !== undefined && start > anchorStart) start = anchorStart;
+    if (anchorStart !== undefined && anchorEnd !== undefined) {
+      if (start + finalBudget < anchorEnd) start = anchorEnd - finalBudget;
+      if (start > anchorStart) start = anchorStart;
+    }
+    start = Math.max(lowerBound, Math.min(start, Math.max(lowerBound, upperBound - 1)));
+
+    let end = Math.min(start + finalBudget, document.length, upperBound);
+    if (anchorEnd !== undefined && end < anchorEnd) {
+      end = Math.min(Math.max(anchorEnd, lowerBound + 1), document.length, upperBound);
+    }
+
+    // Snap forward to a clean word start, but never across a quote anchor.
+    let snappedStart = start;
+    if (document[snappedStart] !== undefined && !isWhitespaceChar(document[snappedStart])) {
+      const breakIndex = findNextWhitespace(
+        document,
+        snappedStart,
+        snappedStart + BOUNDARY_SNAP_CHARS,
+      );
+      if (
+        breakIndex !== -1 &&
+        (anchorStart === undefined || breakIndex + 1 <= anchorStart)
+      ) {
+        snappedStart = breakIndex + 1;
+      }
+    }
+
+    // Snap the end back to a clean word boundary without losing a quote tail.
+    let snappedEnd = Math.max(snappedStart + 1, end);
+    if (snappedEnd <= document.length) {
+      const breakIndex = findPreviousWhitespace(
+        document,
+        snappedEnd,
+        Math.max(snappedStart + 1, snappedEnd - BOUNDARY_SNAP_CHARS),
+      );
+      if (
+        breakIndex !== -1 &&
+        breakIndex > snappedStart &&
+        (anchorEnd === undefined || breakIndex >= anchorEnd)
+      ) {
+        snappedEnd = breakIndex;
+      }
+    }
+    snappedEnd = Math.min(document.length, snappedEnd);
+
+    let body = document.slice(snappedStart, snappedEnd).trim();
+    if (anchorStart !== undefined && anchorEnd !== undefined) {
+      if (!(snappedStart <= anchorStart && snappedEnd >= anchorEnd)) {
+        // Safety net: never drop the anchored quote.
+        const paddedStart = Math.max(headerEnd, Math.min(anchorStart, snappedStart));
+        const paddedEnd = Math.min(document.length, Math.max(anchorEnd, snappedEnd));
+        body = document.slice(paddedStart, paddedEnd).trim();
+        snappedEnd = paddedEnd;
+      }
+    }
+    if (body.length > 0) pieces.push(body);
+    previousEnd = Math.max(previousEnd, snappedEnd);
+  }
+
+  if (pieces.length === 0) return document.slice(0, maxChars);
+  const combined =
+    header.length > 0
+      ? `${header}${WINDOW_SEPARATOR}${pieces.join(WINDOW_SEPARATOR)}`
+      : pieces.join(WINDOW_SEPARATOR);
+  return combined.length <= maxChars ? combined : combined.slice(0, maxChars);
+}
+
+function isWhitespaceChar(char: string | undefined): boolean {
+  return char === " " || char === "\n" || char === "\t" || char === "\r" || char === undefined;
+}
+
+export interface PackRecallItemsOptions {
+  query: string;
+  k: number;
+  maxTokens: number;
+  quotesById?: ReadonlyMap<string, readonly string[]>;
+  /** Preserve legacy verbatim packing (break once full) when true. */
+  fullContent?: boolean;
+  /** Minimum char budget per packed item when fairly sharing maxTokens (default 240). */
+  minItemChars?: number;
+}
+
+export interface PackedRecallResult<T> {
+  items: T[];
+  usedTokens: number;
+  excerptedCount: number;
+}
+
+function countTokens<T extends { content: string }>(items: readonly T[]): number {
+  return items.reduce((sum, item) => sum + estimateTokensCount(item.content), 0);
+}
+
+/**
+ * Packs up to `k` recall candidates into `maxTokens`.
+ *
+ * Fast path: when the whole top-k already fits, the items are returned
+ * untouched (bit-for-bit backward compatible with the legacy packer).
+ *
+ * Legacy path (`fullContent`, `k <= 1`, or a single candidate): keep whole
+ * items until the budget is full, then verbatim-slice the first item (or
+ * excerpt it when it is the sole candidate) exactly like before.
+ *
+ * Fair path (many long candidates over budget): every selected item keeps its
+ * header and gets a share of the remaining character budget; short items stay
+ * 100% verbatim and their unused room is redistributed to longer items, with a
+ * mild rank tilt favouring the top of the list. A final integer pass keeps
+ * `usedTokens <= maxTokens` even when per-item rounding would overshoot.
+ */
+export function packRecallItems<T extends { id: string; content: string }>(
+  candidates: readonly T[],
+  options: PackRecallItemsOptions,
+): PackedRecallResult<T> {
+  const top = candidates.slice(0, Math.max(1, Math.floor(options.k)));
+  if (top.length === 0) {
+    return { items: [], usedTokens: 0, excerptedCount: 0 };
+  }
+
+  const totalTokens = countTokens(top);
+  if (totalTokens <= options.maxTokens) {
+    return { items: [...top], usedTokens: totalTokens, excerptedCount: 0 };
+  }
+
+  if (options.fullContent === true || options.k <= 1 || top.length === 1) {
+    const packed: T[] = [];
+    let usedTokens = 0;
+    let excerptedCount = 0;
+    for (const item of top) {
+      const cost = estimateTokensCount(item.content);
+      if (usedTokens + cost <= options.maxTokens) {
+        packed.push(item);
+        usedTokens += cost;
+        continue;
+      }
+      if (packed.length === 0 && item.content.length > 16) {
+        const charBudget = Math.max(16, options.maxTokens * 4);
+        let content: string;
+        if (options.fullContent === true) {
+          content = item.content.slice(0, charBudget);
+        } else {
+          content = extractMultiWindowExcerpt(
+            options.query,
+            item.content,
+            charBudget,
+            { quotes: options.quotesById?.get(item.id) },
+          );
+        }
+        if (content !== item.content) excerptedCount += 1;
+        packed.push({ ...item, content });
+        usedTokens += estimateTokensCount(content);
+      }
+      break;
+    }
+    return { items: packed, usedTokens, excerptedCount };
+  }
+
+  const totalCharBudget = Math.max(64, options.maxTokens * 4);
+  const minItemChars = Math.max(64, Math.floor(options.minItemChars ?? 240));
+  const targetCount = Math.min(
+    top.length,
+    Math.max(1, Math.floor(totalCharBudget / minItemChars)),
+  );
+  const selected = top.slice(0, targetCount);
+
+  const budgets: Array<number | undefined> = new Array<number | undefined>(
+    selected.length,
+  ).fill(undefined);
+  let remainingChars = totalCharBudget;
+  let pendingIndices = selected.map((_, index) => index);
+
+  // Water-filling pass: short items claim their exact length so they stay
+  // verbatim; their unused share is what the long items divide below.
+  while (pendingIndices.length > 0) {
+    const share = remainingChars / pendingIndices.length;
+    const shortPosition = pendingIndices.findIndex(
+      (index) => (selected[index]?.content.length ?? 0) <= share,
+    );
+    if (shortPosition === -1) break;
+    const shortIndex = pendingIndices[shortPosition];
+    if (shortIndex === undefined) break;
+    const length = selected[shortIndex]?.content.length ?? 0;
+    budgets[shortIndex] = length;
+    remainingChars -= length;
+    pendingIndices = pendingIndices.filter(
+      (_value, position) => position !== shortPosition,
+    );
+  }
+
+  if (pendingIndices.length > 0) {
+    const weights = pendingIndices.map((index) =>
+      index === 0 ? 1.25 : index === 1 ? 1.1 : 1,
+    );
+    const weightSum = weights.reduce((sum, weight) => sum + weight, 0);
+    pendingIndices.forEach((index, position) => {
+      const share = Math.floor(
+        (remainingChars * (weights[position] ?? 1)) / weightSum,
+      );
+      // Multiples of four keep ceil(share / 4) exact in token space.
+      budgets[index] = Math.max(0, share - (share % 4));
+    });
+  }
+
+  const items: T[] = [];
+  let excerptedCount = 0;
+  selected.forEach((item, index) => {
+    const budget = budgets[index] ?? item.content.length;
+    if (item.content.length <= budget) {
+      items.push(item);
+      return;
+    }
+    const content = extractMultiWindowExcerpt(
+      options.query,
+      item.content,
+      budget,
+      {
+        quotes: options.quotesById?.get(item.id),
+        maxWindows: budget >= 800 ? 2 : 1,
+      },
+    );
+    if (content !== item.content) excerptedCount += 1;
+    items.push({ ...item, content });
+  });
+
+  let usedTokens = countTokens(items);
+  for (let index = items.length - 1; index >= 0 && usedTokens > options.maxTokens; index -= 1) {
+    const item = items[index];
+    if (!item) continue;
+    const overflow = usedTokens - options.maxTokens;
+    const trimChars = Math.min(item.content.length - 1, overflow * 4 + 3);
+    if (trimChars <= 0) continue;
+    items[index] = {
+      ...item,
+      content: item.content.slice(0, item.content.length - trimChars),
+    };
+    usedTokens = countTokens(items);
+  }
+
+  return { items, usedTokens, excerptedCount };
+}

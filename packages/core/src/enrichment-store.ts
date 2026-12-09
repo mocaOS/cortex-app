@@ -14,6 +14,12 @@
  *   forms ("moca") onto one canonical entity ("Museum of Crypto Art");
  * - communities can carry a title/summary a human actually reads.
  *
+ * Wave 27 adds the *derived* vector indices (evidence context, entity, triple,
+ * community) and the semantic synonym edges. Every one of them is rebuildable
+ * from the curated graph plus the model, and every one of them participates in
+ * provenance scrubbing: forgetting an evidence row removes the derived rows
+ * that only it supported, and never the ones a surviving claim shares.
+ *
  * Everything here is additive and idempotent: `ensureEnrichmentSchema()` runs on
  * existing databases and only adds columns/tables that are missing.
  */
@@ -94,6 +100,89 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
       model_id TEXT NOT NULL,
       updated_at INTEGER NOT NULL,
       PRIMARY KEY (scope_id, community_id)
+    );
+
+    -- Wave 27: derived vector indices. All of these are rebuildable; the
+    -- provenance column on triple_vectors is what lets a forget operation
+    -- trim a surviving claim instead of destroying it.
+
+    CREATE TABLE IF NOT EXISTS evidence_context (
+      evidence_id TEXT PRIMARY KEY,
+      scope_id TEXT NOT NULL,
+      context_text TEXT NOT NULL,
+      model_id TEXT NOT NULL,
+      embedder_id TEXT,
+      dim INTEGER,
+      binary BLOB,
+      float BLOB,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_evidence_context_scope ON evidence_context(scope_id);
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS evidence_context_fts USING fts5(
+      evidence_id UNINDEXED,
+      scope_id UNINDEXED,
+      content,
+      tokenize = 'porter unicode61 remove_diacritics 2'
+    );
+
+    CREATE TABLE IF NOT EXISTS entity_vectors (
+      entity_id TEXT PRIMARY KEY,
+      scope_id TEXT NOT NULL,
+      embedder_id TEXT NOT NULL,
+      dim INTEGER NOT NULL,
+      text_summary TEXT NOT NULL,
+      binary BLOB NOT NULL,
+      float BLOB NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_entity_vectors_scope ON entity_vectors(scope_id, embedder_id, dim);
+
+    CREATE TABLE IF NOT EXISTS triple_vectors (
+      relation_id TEXT PRIMARY KEY,
+      scope_id TEXT NOT NULL,
+      from_entity_id TEXT NOT NULL,
+      to_entity_id TEXT NOT NULL,
+      predicate TEXT NOT NULL,
+      triple_text TEXT NOT NULL,
+      source_evidence_ids_json TEXT NOT NULL,
+      embedder_id TEXT NOT NULL,
+      dim INTEGER NOT NULL,
+      binary BLOB NOT NULL,
+      float BLOB NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_triple_vectors_scope ON triple_vectors(scope_id, embedder_id, dim);
+
+    CREATE TABLE IF NOT EXISTS synonym_edges (
+      scope_id TEXT NOT NULL,
+      entity_a TEXT NOT NULL,
+      entity_b TEXT NOT NULL,
+      cosine REAL NOT NULL,
+      embedder_id TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (scope_id, entity_a, entity_b)
+    );
+    CREATE INDEX IF NOT EXISTS idx_synonym_edges_a ON synonym_edges(scope_id, entity_a);
+    CREATE INDEX IF NOT EXISTS idx_synonym_edges_b ON synonym_edges(scope_id, entity_b);
+
+    CREATE TABLE IF NOT EXISTS community_summary_vectors (
+      scope_id TEXT NOT NULL,
+      community_id TEXT NOT NULL,
+      embedder_id TEXT NOT NULL,
+      dim INTEGER NOT NULL,
+      binary BLOB NOT NULL,
+      float BLOB NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (scope_id, community_id, embedder_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_community_vectors_scope ON community_summary_vectors(scope_id, embedder_id, dim);
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS community_summaries_fts USING fts5(
+      community_id UNINDEXED,
+      scope_id UNINDEXED,
+      content,
+      tokenize = 'porter unicode61 remove_diacritics 2'
     );
   `);
 }
@@ -198,6 +287,12 @@ export interface ScrubProvenanceResult {
   relationsRemoved: number;
   entitiesUpdated: number;
   relationsUpdated: number;
+  /** Wave 27 derived rows removed alongside the claim that supported them. */
+  contextsRemoved?: number;
+  tripleVectorsRemoved?: number;
+  entityVectorsRemoved?: number;
+  synonymEdgesRemoved?: number;
+  communitiesRemoved?: number;
 }
 
 export interface UpsertCommunitySummaryInput {
@@ -230,6 +325,79 @@ export interface CommunitySummaryRecord {
 
 export interface ListCommunitySummariesOptions {
   limit?: number;
+}
+
+export interface UpsertEvidenceContextInput {
+  evidenceId: string;
+  scopeId: string;
+  /** Model-written summary/context that is embedded and searched. */
+  contextText: string;
+  modelId: string;
+  embedderId?: string;
+  dim?: number;
+  binary?: Uint8Array;
+  float?: Uint8Array;
+  now?: number;
+}
+
+export interface EvidenceContextRecord {
+  evidenceId: string;
+  scopeId: string;
+  contextText: string;
+  modelId: string;
+  embedderId?: string;
+  dim?: number;
+  binary?: Uint8Array;
+  float?: Uint8Array;
+  updatedAt: number;
+}
+
+export interface UpsertEntityVectorInput {
+  entityId: string;
+  scopeId: string;
+  embedderId: string;
+  dim: number;
+  /** Text that was embedded; kept so the index can be audited and rebuilt. */
+  textSummary: string;
+  binary: Uint8Array;
+  float: Uint8Array;
+  now?: number;
+}
+
+export interface UpsertTripleVectorInput {
+  relationId: string;
+  scopeId: string;
+  fromEntityId: string;
+  toEntityId: string;
+  predicate: string;
+  tripleText: string;
+  /** Provenance of the relation at embed time; scrubbed on forget. */
+  sourceEvidenceIds: string[];
+  embedderId: string;
+  dim: number;
+  binary: Uint8Array;
+  float: Uint8Array;
+  now?: number;
+}
+
+export interface UpsertSynonymEdgeInput {
+  scopeId: string;
+  entityA: string;
+  entityB: string;
+  /** Cosine similarity between the two entity vectors. */
+  cosine: number;
+  embedderId: string;
+  now?: number;
+}
+
+export interface UpsertCommunitySummaryVectorInput {
+  scopeId: string;
+  communityId: string;
+  embedderId: string;
+  dim: number;
+  binary: Uint8Array;
+  float: Uint8Array;
+  now?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -279,6 +447,29 @@ interface CommunitySummaryDbRow {
   belief_id: string | null;
   model_id: string;
   updated_at: number;
+}
+
+interface EvidenceContextDbRow {
+  evidence_id: string;
+  scope_id: string;
+  context_text: string;
+  model_id: string;
+  embedder_id: string | null;
+  dim: number | null;
+  binary: Uint8Array | null;
+  float: Uint8Array | null;
+  updated_at: number;
+}
+
+interface TripleVectorProvenanceDbRow {
+  relation_id: string;
+  source_evidence_ids_json: string;
+}
+
+interface EntityCascadeCounts {
+  entityVectors: number;
+  synonymEdges: number;
+  tripleVectors: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -351,6 +542,26 @@ function escapeLike(term: string): string {
   return term.replace(/[\\%_]/g, (match) => `\\${match}`);
 }
 
+function requireText(value: string, method: string, field: string): string {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  if (trimmed.length === 0) throw new Error(`${method}: ${field} is required`);
+  return trimmed;
+}
+
+function requireDim(value: number, method: string): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`${method}: dim must be a positive integer`);
+  }
+  return Math.floor(value);
+}
+
+function requireBlob(value: Uint8Array, method: string, field: string): Uint8Array {
+  if (!(value instanceof Uint8Array) || value.length === 0) {
+    throw new Error(`${method}: ${field} must be a non-empty Uint8Array`);
+  }
+  return value;
+}
+
 // ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
@@ -377,6 +588,10 @@ export class EnrichmentStore {
 
   private run(sql: string, params: unknown[] = []): void {
     this.db.prepare(sql).run(...bindParams(params));
+  }
+
+  private runChanges(sql: string, params: unknown[] = []): number {
+    return this.db.prepare(sql).run(...bindParams(params)).changes;
   }
 
   private now(explicit?: number): number {
@@ -789,6 +1004,11 @@ export class EnrichmentStore {
    * A shared entity/relation survives with clean provenance; only an
    * LLM-created entity or a typed (non-`co_occurs`) relation whose support set
    * becomes empty *and* that no curated belief references is deleted.
+   *
+   * The derived Wave 27 indices follow the same rule: an `evidence_context`,
+   * `triple_vector` or `community_summary_vector` row disappears with the last
+   * claim it supported, and a surviving claim keeps its vectors with a trimmed
+   * provenance list.
    */
   scrubEvidenceProvenance(
     scopeId: string,
@@ -800,12 +1020,27 @@ export class EnrichmentStore {
       relationsRemoved: 0,
       entitiesUpdated: 0,
       relationsUpdated: 0,
+      contextsRemoved: 0,
+      tripleVectorsRemoved: 0,
+      entityVectorsRemoved: 0,
+      synonymEdgesRemoved: 0,
+      communitiesRemoved: 0,
     };
     if (retracted.size === 0) return result;
 
     return this.db.transaction(() => {
       for (const evidenceId of retracted) {
         this.run("DELETE FROM enrichment_state WHERE evidence_id = ? AND scope_id = ?", [
+          evidenceId,
+          scopeId,
+        ]);
+        result.contextsRemoved =
+          (result.contextsRemoved ?? 0) +
+          this.runChanges("DELETE FROM evidence_context WHERE evidence_id = ? AND scope_id = ?", [
+            evidenceId,
+            scopeId,
+          ]);
+        this.run("DELETE FROM evidence_context_fts WHERE evidence_id = ? AND scope_id = ?", [
           evidenceId,
           scopeId,
         ]);
@@ -837,9 +1072,16 @@ export class EnrichmentStore {
         ) {
           this.run("DELETE FROM relations WHERE id = ?", [row.id]);
           result.relationsRemoved += 1;
+          result.tripleVectorsRemoved =
+            (result.tripleVectorsRemoved ?? 0) +
+            this.runChanges("DELETE FROM triple_vectors WHERE relation_id = ?", [row.id]);
           continue;
         }
         this.run("UPDATE relations SET source_evidence_ids_json = ? WHERE id = ?", [
+          JSON.stringify(remaining),
+          row.id,
+        ]);
+        this.run("UPDATE triple_vectors SET source_evidence_ids_json = ? WHERE relation_id = ?", [
           JSON.stringify(remaining),
           row.id,
         ]);
@@ -857,8 +1099,14 @@ export class EnrichmentStore {
           llmCreated &&
           !this.hasCuratedBeliefReference(scopeId, row.id)
         ) {
-          this.deleteEntityRow(row);
+          const cascade = this.deleteEntityRow(row);
           result.entitiesRemoved += 1;
+          result.entityVectorsRemoved =
+            (result.entityVectorsRemoved ?? 0) + cascade.entityVectors;
+          result.synonymEdgesRemoved =
+            (result.synonymEdgesRemoved ?? 0) + cascade.synonymEdges;
+          result.tripleVectorsRemoved =
+            (result.tripleVectorsRemoved ?? 0) + cascade.tripleVectors;
           continue;
         }
         this.run("UPDATE entities SET source_evidence_ids_json = ? WHERE id = ?", [
@@ -866,6 +1114,59 @@ export class EnrichmentStore {
           row.id,
         ]);
         result.entitiesUpdated += 1;
+      }
+
+      // Derived triple vectors whose relation is already gone (deleted or
+      // rewritten outside this method) still carry a provenance list; trim it
+      // with the same rule so a survivor never points at retracted evidence.
+      for (const row of this.all<TripleVectorProvenanceDbRow>(
+        "SELECT relation_id, source_evidence_ids_json FROM triple_vectors WHERE scope_id = ?",
+        [scopeId],
+      )) {
+        const provenance = parseStringArray(row.source_evidence_ids_json);
+        if (provenance.length === 0) continue;
+        if (!provenance.some((id) => retracted.has(id))) continue;
+        const remaining = provenance.filter((id) => !retracted.has(id));
+        if (remaining.length === 0) {
+          this.run("DELETE FROM triple_vectors WHERE relation_id = ?", [row.relation_id]);
+          result.tripleVectorsRemoved = (result.tripleVectorsRemoved ?? 0) + 1;
+          continue;
+        }
+        this.run("UPDATE triple_vectors SET source_evidence_ids_json = ? WHERE relation_id = ?", [
+          JSON.stringify(remaining),
+          row.relation_id,
+        ]);
+      }
+
+      const communityRows = this.all<{ community_id: string; evidence_ids_json: string }>(
+        "SELECT community_id, evidence_ids_json FROM community_summaries WHERE scope_id = ?",
+        [scopeId],
+      );
+      for (const row of communityRows) {
+        const provenance = parseStringArray(row.evidence_ids_json);
+        if (provenance.length === 0) continue;
+        if (!provenance.some((id) => retracted.has(id))) continue;
+        const remaining = provenance.filter((id) => !retracted.has(id));
+        if (remaining.length === 0) {
+          this.run("DELETE FROM community_summaries WHERE scope_id = ? AND community_id = ?", [
+            scopeId,
+            row.community_id,
+          ]);
+          this.run(
+            "DELETE FROM community_summaries_fts WHERE scope_id = ? AND community_id = ?",
+            [scopeId, row.community_id],
+          );
+          this.run(
+            "DELETE FROM community_summary_vectors WHERE scope_id = ? AND community_id = ?",
+            [scopeId, row.community_id],
+          );
+          result.communitiesRemoved = (result.communitiesRemoved ?? 0) + 1;
+          continue;
+        }
+        this.run(
+          "UPDATE community_summaries SET evidence_ids_json = ? WHERE scope_id = ? AND community_id = ?",
+          [JSON.stringify(remaining), scopeId, row.community_id],
+        );
       }
 
       return result;
@@ -882,40 +1183,54 @@ export class EnrichmentStore {
     );
     const evidenceIds = uniqueExact(input.evidenceIds, Number.MAX_SAFE_INTEGER);
     const beliefId = input.beliefId?.trim() || null;
-    this.run(
-      `INSERT INTO community_summaries
-       (scope_id, community_id, title, summary, entity_names_json, evidence_ids_json,
-        size, cohesion, belief_id, model_id, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(scope_id, community_id) DO UPDATE SET
-         title = excluded.title,
-         summary = excluded.summary,
-         entity_names_json = excluded.entity_names_json,
-         evidence_ids_json = excluded.evidence_ids_json,
-         size = excluded.size,
-         cohesion = excluded.cohesion,
-         belief_id = excluded.belief_id,
-         model_id = excluded.model_id,
-         updated_at = excluded.updated_at`,
-      [
+    const title = input.title.trim();
+    const summary = input.summary.trim();
+    this.db.transaction(() => {
+      this.run(
+        `INSERT INTO community_summaries
+         (scope_id, community_id, title, summary, entity_names_json, evidence_ids_json,
+          size, cohesion, belief_id, model_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(scope_id, community_id) DO UPDATE SET
+           title = excluded.title,
+           summary = excluded.summary,
+           entity_names_json = excluded.entity_names_json,
+           evidence_ids_json = excluded.evidence_ids_json,
+           size = excluded.size,
+           cohesion = excluded.cohesion,
+           belief_id = excluded.belief_id,
+           model_id = excluded.model_id,
+           updated_at = excluded.updated_at`,
+        [
+          input.scopeId,
+          input.communityId,
+          title,
+          summary,
+          JSON.stringify(entityNames),
+          JSON.stringify(evidenceIds),
+          Math.max(0, Math.floor(input.size)),
+          Number.isFinite(input.cohesion) ? input.cohesion : 0,
+          beliefId,
+          input.modelId,
+          now,
+        ],
+      );
+      // The lexical index mirrors exactly one row per (scope, community): the
+      // updatable virtual table has no unique key, so delete then insert.
+      this.run("DELETE FROM community_summaries_fts WHERE scope_id = ? AND community_id = ?", [
         input.scopeId,
         input.communityId,
-        input.title.trim(),
-        input.summary.trim(),
-        JSON.stringify(entityNames),
-        JSON.stringify(evidenceIds),
-        Math.max(0, Math.floor(input.size)),
-        Number.isFinite(input.cohesion) ? input.cohesion : 0,
-        beliefId,
-        input.modelId,
-        now,
-      ],
-    );
+      ]);
+      this.run(
+        "INSERT INTO community_summaries_fts (community_id, scope_id, content) VALUES (?, ?, ?)",
+        [input.communityId, input.scopeId, `${title} ${summary} ${entityNames.join(" ")}`],
+      );
+    });
     return {
       scopeId: input.scopeId,
       communityId: input.communityId,
-      title: input.title.trim(),
-      summary: input.summary.trim(),
+      title,
+      summary,
       entityNames,
       evidenceIds,
       size: Math.max(0, Math.floor(input.size)),
@@ -978,6 +1293,208 @@ export class EnrichmentStore {
        LIMIT ?`,
       params,
     ).map((row) => this.toCommunitySummary(row));
+  }
+
+  // ---- wave 27 additive indices ----
+
+  /**
+   * Stores the model-written context for one evidence row together with its
+   * embedding, and mirrors the text into `evidence_context_fts`. Both writes
+   * run in one transaction so the lexical leg never points at a row that
+   * `getEvidenceContext()` cannot return.
+   */
+  upsertEvidenceContext(input: UpsertEvidenceContextInput): EvidenceContextRecord {
+    const evidenceId = requireText(input.evidenceId, "upsertEvidenceContext", "evidenceId");
+    const scopeId = requireText(input.scopeId, "upsertEvidenceContext", "scopeId");
+    const modelId = requireText(input.modelId, "upsertEvidenceContext", "modelId");
+    const contextText = input.contextText.trim();
+    const now = this.now(input.now);
+    const dim =
+      typeof input.dim === "number" && Number.isFinite(input.dim)
+        ? Math.max(0, Math.floor(input.dim))
+        : null;
+    const embedderId = input.embedderId?.trim() || null;
+    const binary = input.binary ?? null;
+    const float = input.float ?? null;
+    this.db.transaction(() => {
+      this.run(
+        `INSERT INTO evidence_context
+         (evidence_id, scope_id, context_text, model_id, embedder_id, dim, binary, float, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(evidence_id) DO UPDATE SET
+           scope_id = excluded.scope_id,
+           context_text = excluded.context_text,
+           model_id = excluded.model_id,
+           embedder_id = excluded.embedder_id,
+           dim = excluded.dim,
+           binary = excluded.binary,
+           float = excluded.float,
+           updated_at = excluded.updated_at`,
+        [evidenceId, scopeId, contextText, modelId, embedderId, dim, binary, float, now],
+      );
+      this.run("DELETE FROM evidence_context_fts WHERE evidence_id = ?", [evidenceId]);
+      this.run(
+        "INSERT INTO evidence_context_fts (evidence_id, scope_id, content) VALUES (?, ?, ?)",
+        [evidenceId, scopeId, contextText],
+      );
+    });
+    return {
+      evidenceId,
+      scopeId,
+      contextText,
+      modelId,
+      ...(embedderId ? { embedderId } : {}),
+      ...(dim !== null ? { dim } : {}),
+      ...(binary ? { binary } : {}),
+      ...(float ? { float } : {}),
+      updatedAt: now,
+    };
+  }
+
+  getEvidenceContext(evidenceId: string): EvidenceContextRecord | undefined {
+    const row = this.get<EvidenceContextDbRow>(
+      "SELECT * FROM evidence_context WHERE evidence_id = ?",
+      [evidenceId.trim()],
+    );
+    return row ? this.toEvidenceContext(row) : undefined;
+  }
+
+  upsertEntityVector(input: UpsertEntityVectorInput): void {
+    const entityId = requireText(input.entityId, "upsertEntityVector", "entityId");
+    const scopeId = requireText(input.scopeId, "upsertEntityVector", "scopeId");
+    const embedderId = requireText(input.embedderId, "upsertEntityVector", "embedderId");
+    const dim = requireDim(input.dim, "upsertEntityVector");
+    const binary = requireBlob(input.binary, "upsertEntityVector", "binary");
+    const float = requireBlob(input.float, "upsertEntityVector", "float");
+    this.run(
+      `INSERT INTO entity_vectors
+       (entity_id, scope_id, embedder_id, dim, text_summary, binary, float, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(entity_id) DO UPDATE SET
+         scope_id = excluded.scope_id,
+         embedder_id = excluded.embedder_id,
+         dim = excluded.dim,
+         text_summary = excluded.text_summary,
+         binary = excluded.binary,
+         float = excluded.float,
+         updated_at = excluded.updated_at`,
+      [entityId, scopeId, embedderId, dim, input.textSummary.trim(), binary, float, this.now(input.now)],
+    );
+  }
+
+  upsertTripleVector(input: UpsertTripleVectorInput): void {
+    const relationId = requireText(input.relationId, "upsertTripleVector", "relationId");
+    const scopeId = requireText(input.scopeId, "upsertTripleVector", "scopeId");
+    const fromEntityId = requireText(input.fromEntityId, "upsertTripleVector", "fromEntityId");
+    const toEntityId = requireText(input.toEntityId, "upsertTripleVector", "toEntityId");
+    const predicate = requireText(input.predicate, "upsertTripleVector", "predicate");
+    const embedderId = requireText(input.embedderId, "upsertTripleVector", "embedderId");
+    const dim = requireDim(input.dim, "upsertTripleVector");
+    const binary = requireBlob(input.binary, "upsertTripleVector", "binary");
+    const float = requireBlob(input.float, "upsertTripleVector", "float");
+    const sourceEvidenceIds = uniqueExact(input.sourceEvidenceIds, Number.MAX_SAFE_INTEGER);
+    this.run(
+      `INSERT INTO triple_vectors
+       (relation_id, scope_id, from_entity_id, to_entity_id, predicate, triple_text,
+        source_evidence_ids_json, embedder_id, dim, binary, float, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(relation_id) DO UPDATE SET
+         scope_id = excluded.scope_id,
+         from_entity_id = excluded.from_entity_id,
+         to_entity_id = excluded.to_entity_id,
+         predicate = excluded.predicate,
+         triple_text = excluded.triple_text,
+         source_evidence_ids_json = excluded.source_evidence_ids_json,
+         embedder_id = excluded.embedder_id,
+         dim = excluded.dim,
+         binary = excluded.binary,
+         float = excluded.float,
+         updated_at = excluded.updated_at`,
+      [
+        relationId,
+        scopeId,
+        fromEntityId,
+        toEntityId,
+        predicate,
+        input.tripleText.trim(),
+        JSON.stringify(sourceEvidenceIds),
+        embedderId,
+        dim,
+        binary,
+        float,
+        this.now(input.now),
+      ],
+    );
+  }
+
+  /**
+   * Stores one symmetric synonym edge in canonical `entityA < entityB` order so
+   * a pair is never indexed twice; a self-edge is meaningless and skipped.
+   */
+  upsertSynonymEdge(input: UpsertSynonymEdgeInput): void {
+    const scopeId = requireText(input.scopeId, "upsertSynonymEdge", "scopeId");
+    const first = requireText(input.entityA, "upsertSynonymEdge", "entityA");
+    const second = requireText(input.entityB, "upsertSynonymEdge", "entityB");
+    if (first === second) return;
+    const [entityA, entityB] = first < second ? [first, second] : [second, first];
+    const embedderId = requireText(input.embedderId, "upsertSynonymEdge", "embedderId");
+    const cosine = Number.isFinite(input.cosine) ? input.cosine : 0;
+    this.run(
+      `INSERT INTO synonym_edges
+       (scope_id, entity_a, entity_b, cosine, embedder_id, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scope_id, entity_a, entity_b) DO UPDATE SET
+         cosine = excluded.cosine,
+         embedder_id = excluded.embedder_id,
+         updated_at = excluded.updated_at`,
+      [scopeId, entityA, entityB, cosine, embedderId, this.now(input.now)],
+    );
+  }
+
+  upsertCommunitySummaryVector(input: UpsertCommunitySummaryVectorInput): void {
+    const scopeId = requireText(input.scopeId, "upsertCommunitySummaryVector", "scopeId");
+    const communityId = requireText(
+      input.communityId,
+      "upsertCommunitySummaryVector",
+      "communityId",
+    );
+    const embedderId = requireText(
+      input.embedderId,
+      "upsertCommunitySummaryVector",
+      "embedderId",
+    );
+    const dim = requireDim(input.dim, "upsertCommunitySummaryVector");
+    const binary = requireBlob(input.binary, "upsertCommunitySummaryVector", "binary");
+    const float = requireBlob(input.float, "upsertCommunitySummaryVector", "float");
+    this.run(
+      `INSERT INTO community_summary_vectors
+       (scope_id, community_id, embedder_id, dim, binary, float, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scope_id, community_id, embedder_id) DO UPDATE SET
+         dim = excluded.dim,
+         binary = excluded.binary,
+         float = excluded.float,
+         updated_at = excluded.updated_at`,
+      [scopeId, communityId, embedderId, dim, binary, float, this.now(input.now)],
+    );
+  }
+
+  /**
+   * Drops every derived index row for `scopeId`. The curated graph, the human
+   * community summaries and the enrichment state are left untouched: only the
+   * rebuildable Wave 27 artifacts (and the community FTS mirror) are cleared.
+   */
+  clearAdditiveIndices(scopeId: string): void {
+    const scope = requireText(scopeId, "clearAdditiveIndices", "scopeId");
+    this.db.transaction(() => {
+      this.run("DELETE FROM evidence_context WHERE scope_id = ?", [scope]);
+      this.run("DELETE FROM evidence_context_fts WHERE scope_id = ?", [scope]);
+      this.run("DELETE FROM entity_vectors WHERE scope_id = ?", [scope]);
+      this.run("DELETE FROM triple_vectors WHERE scope_id = ?", [scope]);
+      this.run("DELETE FROM synonym_edges WHERE scope_id = ?", [scope]);
+      this.run("DELETE FROM community_summary_vectors WHERE scope_id = ?", [scope]);
+      this.run("DELETE FROM community_summaries_fts WHERE scope_id = ?", [scope]);
+    });
   }
 
   // ---- internals: entities ----
@@ -1136,6 +1653,13 @@ export class EnrichmentStore {
     }
 
     this.run("DELETE FROM entity_aliases WHERE entity_id = ?", [loser.id]);
+    // Derived indices keyed by the loser would dangle after the merge; they are
+    // rebuildable from the canonical row, so drop rather than re-key them.
+    this.run("DELETE FROM entity_vectors WHERE entity_id = ?", [loser.id]);
+    this.run(
+      "DELETE FROM synonym_edges WHERE scope_id = ? AND (entity_a = ? OR entity_b = ?)",
+      [canonical.scope_id, loser.id, loser.id],
+    );
     this.run("DELETE FROM entities WHERE id = ?", [loser.id]);
     return rewired;
   }
@@ -1191,14 +1715,26 @@ export class EnrichmentStore {
     return score(a) >= score(b) ? a : b;
   }
 
-  private deleteEntityRow(row: EntityDbRow): void {
+  private deleteEntityRow(row: EntityDbRow): EntityCascadeCounts {
     this.run(
       "DELETE FROM relations WHERE scope_id = ? AND (from_entity_id = ? OR to_entity_id = ?)",
+      [row.scope_id, row.id, row.id],
+    );
+    const tripleVectors = this.runChanges(
+      "DELETE FROM triple_vectors WHERE scope_id = ? AND (from_entity_id = ? OR to_entity_id = ?)",
+      [row.scope_id, row.id, row.id],
+    );
+    const entityVectors = this.runChanges("DELETE FROM entity_vectors WHERE entity_id = ?", [
+      row.id,
+    ]);
+    const synonymEdges = this.runChanges(
+      "DELETE FROM synonym_edges WHERE scope_id = ? AND (entity_a = ? OR entity_b = ?)",
       [row.scope_id, row.id, row.id],
     );
     this.run("DELETE FROM entity_links WHERE entity_id = ?", [row.id]);
     this.run("DELETE FROM entity_aliases WHERE entity_id = ?", [row.id]);
     this.run("DELETE FROM entities WHERE id = ?", [row.id]);
+    return { entityVectors, synonymEdges, tripleVectors };
   }
 
   private hasCuratedBeliefReference(scopeId: string, entityId: string): boolean {
@@ -1243,6 +1779,24 @@ export class EnrichmentStore {
       sourceEvidenceIds: parseStringArray(row.source_evidence_ids_json),
       createdAt: Number(row.created_at),
       created,
+    };
+  }
+
+  private toEvidenceContext(row: EvidenceContextDbRow): EvidenceContextRecord {
+    const embedderId = row.embedder_id ?? undefined;
+    const dim = typeof row.dim === "number" ? Number(row.dim) : undefined;
+    const binary = row.binary ?? undefined;
+    const float = row.float ?? undefined;
+    return {
+      evidenceId: row.evidence_id,
+      scopeId: row.scope_id,
+      contextText: row.context_text,
+      modelId: row.model_id,
+      ...(embedderId ? { embedderId } : {}),
+      ...(dim !== undefined ? { dim } : {}),
+      ...(binary ? { binary } : {}),
+      ...(float ? { float } : {}),
+      updatedAt: Number(row.updated_at),
     };
   }
 

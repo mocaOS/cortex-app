@@ -18,19 +18,24 @@
  *                                           cross-feature reranker via `cpu`)
  *   decisionModel CORTEX_DECISION_*         (write-time injection/conflict screen)
  *   builderLlm    CORTEX_INGEST_* / CORTEX_BUILDER_* (agent-as-compiler swarm worker)
+ *                 also owns the recognition filter (`recognition:<model>`), so
+ *                 HippoRAG-2 online screening needs no extra env var.
  *
  * Secrets stay in `env`: the returned ids name the model space only, never a
  * URL, and `summary.egressHosts` records origins (scheme://host:port).
  */
 
 import {
+  CpuCrossFeatureReranker,
   HttpDecisionsClient,
   HttpOpenAIEmbedder,
+  HttpRecognitionFilter,
   HttpReranker,
   ONNX_EMBEDDER_PRESETS,
   OnnxLocalEmbedder,
   type DecisionModel,
   type Embedder,
+  type RecognitionFilter,
   type RerankResult,
   type Reranker,
 } from "@mocaos/cortex-core";
@@ -98,6 +103,12 @@ export interface ModelStack {
   reranker?: Reranker;
   decisionModel?: DecisionModel;
   builderLlm?: BuilderLlmConfig;
+  /**
+   * HippoRAG-2 online recognition filter. Present exactly when `builderLlm` is
+   * configured: it reuses the same endpoint, model and key, so it adds no env
+   * var and no egress host beyond the ingest role.
+   */
+  recognitionFilter?: RecognitionFilter;
   summary: ModelStackSummary;
 }
 
@@ -173,105 +184,23 @@ function originOf(baseUrl: string): string {
 // Built-in CPU reranker (zero download, zero sockets)
 // ---------------------------------------------------------------------------
 
-const STOPWORDS = new Set([
-  "a", "an", "and", "are", "as", "at", "be", "by", "der", "die", "das", "ein",
-  "eine", "for", "from", "in", "is", "it", "of", "on", "or", "that", "the",
-  "this", "to", "was", "were", "with", "und", "oder", "ist", "im", "zu",
-]);
-
-function tokens(input: string): string[] {
-  return input
-    .toLowerCase()
-    .normalize("NFKD")
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter((token) => token.length > 1 && !STOPWORDS.has(token));
-}
-
 /**
  * Deterministic cross-feature CPU reranker.
  *
- * Scores IDF-weighted query token coverage, exact phrase bigrams, window
- * proximity between matched query tokens, and a light prose-quality prior so
- * keyword soup does not outrank readable evidence. No network, no model
- * download, ~microseconds per document.
+ * Wave 27 makes this a thin, stable identity (`rerank:cpu-local`, `mode: "cpu"`)
+ * over the core {@link CpuCrossFeatureReranker}: IDF-weighted query coverage,
+ * phrase, window proximity and prose prior — plus L8 multi-window scoring, so a
+ * tight answer late in a long multi-session transcript is not diluted by
+ * unrelated turns. No network, no model download, ~microseconds per document.
  */
 export class BuiltInCpuReranker implements Reranker {
   readonly id = CPU_RERANKER_ID;
+  readonly mode = "cpu" as const;
+
+  private readonly delegate = new CpuCrossFeatureReranker();
 
   async rerank(query: string, documents: string[], topN?: number): Promise<RerankResult[]> {
-    if (documents.length === 0) return [];
-    const queryTokens = [...new Set(tokens(query))];
-    if (queryTokens.length === 0) {
-      return documents.map((_, index) => ({ index, score: 0 }));
-    }
-
-    // Document frequency across the candidate set -> IDF.
-    const docTokens = documents.map((document) => tokens(document));
-    const df = new Map<string, number>();
-    for (const doc of docTokens) {
-      for (const token of new Set(doc)) df.set(token, (df.get(token) ?? 0) + 1);
-    }
-    const idf = (token: string): number =>
-      Math.log((documents.length + 1) / ((df.get(token) ?? 0) + 1)) + 1;
-    const queryWeight = queryTokens.reduce((sum, token) => sum + idf(token), 0);
-    const bigrams = new Set<string>();
-    for (let i = 0; i + 1 < queryTokens.length; i += 1) {
-      bigrams.add(`${queryTokens[i]} ${queryTokens[i + 1]}`);
-    }
-
-    const scored = documents.map((document, index) => {
-      const doc = docTokens[index] ?? [];
-      const docSet = new Set(doc);
-
-      const covered = queryTokens.filter((token) => docSet.has(token));
-      const coverage =
-        queryWeight === 0
-          ? 0
-          : covered.reduce((sum, token) => sum + idf(token), 0) / queryWeight;
-
-      // Exact phrase bigrams from the original query text, lowercased.
-      const lowered = document.toLowerCase();
-      let phraseHits = 0;
-      for (const bigram of bigrams) {
-        if (lowered.includes(bigram)) phraseHits += 1;
-      }
-      const phrase = bigrams.size === 0 ? 0 : phraseHits / bigrams.size;
-
-      // Window proximity: smallest span covering >= 2 distinct query tokens.
-      let proximity = 0;
-      if (covered.length >= 2) {
-        const positions: number[] = [];
-        doc.forEach((token, position) => {
-          if (docSet.has(token) && queryTokens.includes(token)) positions.push(position);
-        });
-        let best = Number.POSITIVE_INFINITY;
-        for (let i = 0; i < positions.length; i += 1) {
-          const seen = new Set<string>();
-          for (let j = i; j < positions.length; j += 1) {
-            seen.add(doc[positions[j] as number] as string);
-            if (seen.size >= 2) {
-              best = Math.min(best, (positions[j] as number) - (positions[i] as number) + 1);
-              break;
-            }
-          }
-        }
-        if (Number.isFinite(best)) proximity = Math.min(1, covered.length / best);
-      }
-
-      // Prose prior: letters/digits/whitespace/punctuation only, bounded length.
-      const printable =
-        document.length === 0
-          ? 0
-          : (document.match(/[\p{L}\p{N}\s.,;:!?'"()\-]/gu)?.length ?? 0) / document.length;
-      const prose = Math.max(0, Math.min(1, printable)) * (document.length < 20 ? 0.5 : 1);
-
-      const score =
-        0.55 * coverage + 0.2 * phrase + 0.15 * proximity + 0.1 * prose;
-      return { index, score: Number.isFinite(score) ? score : 0 };
-    });
-
-    scored.sort((a, b) => b.score - a.score || a.index - b.index);
-    return typeof topN === "number" && topN > 0 ? scored.slice(0, topN) : scored;
+    return this.delegate.rerank(query, documents, topN);
   }
 }
 
@@ -543,11 +472,22 @@ export function createModelsFromEnv(
   if (decisionModel) roles.push("decisionModel");
   if (builderLlm) roles.push("builderLlm");
 
+  // Recognition memory reuses the ingest endpoint/model/key: no extra env var
+  // and no egress host beyond the role that already owns `builderLlm`.
+  const recognitionFilter = builderLlm
+    ? new HttpRecognitionFilter({
+        baseUrl: builderLlm.baseUrl,
+        model: builderLlm.model,
+        ...(builderLlm.apiKey ? { apiKey: builderLlm.apiKey } : {}),
+      })
+    : undefined;
+
   return {
     ...(embedderBuild ? { embedder: embedderBuild.embedder } : {}),
     ...(rerankerBuild ? { reranker: rerankerBuild.reranker } : {}),
     ...(decisionModel ? { decisionModel } : {}),
     ...(builderLlm ? { builderLlm } : {}),
+    ...(recognitionFilter ? { recognitionFilter } : {}),
     summary: {
       mode: roles.length === 0 ? "local-deterministic" : "configured",
       roles,

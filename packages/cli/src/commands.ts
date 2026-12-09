@@ -271,6 +271,7 @@ export function openCliContext(options: CliContextOptions = {}): CliContext {
     ...(models.embedder ? { embedder: models.embedder } : {}),
     ...(models.reranker ? { reranker: models.reranker } : {}),
     ...(models.decisionModel ? { decisionModel: models.decisionModel } : {}),
+    ...(models.recognitionFilter ? { recognitionFilter: models.recognitionFilter } : {}),
     embedConcurrency: models.summary.capabilities.embeddings.concurrency,
   });
   engine.registerPrincipal(identity);

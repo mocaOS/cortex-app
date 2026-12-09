@@ -3,7 +3,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   CortexEngine,
   DEFAULT_PRIVATE_SCOPE_ID,
+  DeterministicMultilingualEmbedder,
   generateKeypair,
+  type Embedder,
   type PrincipalKeypair,
 } from "@mocaos/cortex-core";
 
@@ -23,8 +25,8 @@ afterEach(() => {
   while (engines.length > 0) engines.pop()?.close();
 });
 
-function setup() {
-  const engine = new CortexEngine();
+function setup(embedder?: Embedder) {
+  const engine = new CortexEngine(embedder ? { embedder } : {});
   engines.push(engine);
   const human = generateKeypair("human:alice", "human");
   const agent = generateKeypair("agent:enricher", "agent", "machine-1", "human:alice");
@@ -415,4 +417,338 @@ describe("OpenAICompatibleCompilerClient thinking-off mode", () => {
     ).toBe('{"x":1}');
     expect(stripThinkingBlocks('{"x":1}')).toBe('{"x":1}');
   });
+});
+
+/* ------------------------------------------------------------------ wave 27 */
+
+const LONG_DOC_TAIL_QUOTE =
+  "The final decision was to archive the crypto art collection before the 2026 audit.";
+
+const BRIEF_QUOTES = [
+  "MOCA published its first collector guide in the spring season.",
+  "Colborn Bell framed the museum as a browser-based institution.",
+  "The curators scheduled three themed exhibitions for the autumn.",
+  "A governance vote approved the digital preservation budget.",
+];
+
+function longDocContent(): string {
+  const filler = [
+    "The research team reviewed the museum governance notes and collector correspondence.",
+    "Curators debated exhibition schedules, storage costs and digital preservation budgets.",
+    "Each paragraph repeats context so the document grows well past the window trigger size.",
+    "Analysts summarised the interview transcripts and recorded the recurring themes.",
+  ];
+  const parts: string[] = [];
+  let size = 0;
+  while (size < 12_000) {
+    const line = filler[parts.length % filler.length] as string;
+    parts.push(line);
+    size += line.length + 1;
+  }
+  parts.push(LONG_DOC_TAIL_QUOTE);
+  return parts.join("\n");
+}
+
+function briefContent(): string {
+  return ["Museum of Crypto Art internal briefing.", ...BRIEF_QUOTES].join(" ");
+}
+
+interface ScriptedLlm {
+  client: CompilerLlmClient;
+  extractionCalls: () => number;
+  extractionPrompts: () => string[];
+}
+
+/**
+ * Extraction mock whose answer depends on the fenced window it receives: only
+ * the window that actually contains `tailQuote` returns the tail claim.
+ */
+function mockWindowedLlm(tailQuote: string): ScriptedLlm {
+  let extraction = 0;
+  const prompts: string[] = [];
+  const client: CompilerLlmClient = {
+    model: "mock-windowed-v1",
+    endpointLabel: "mock://windowed",
+    async completeJson(systemPrompt, userPrompt, _maxTokens = 1_024) {
+      if (systemPrompt === COMMUNITY_SUMMARY_SYSTEM_PROMPT) {
+        return {
+          json: { title: "Windowed session", summary: "A long research session." },
+          usage: { inputTokens: 10, outputTokens: 5 },
+        };
+      }
+      extraction += 1;
+      prompts.push(userPrompt);
+      if (!userPrompt.includes(tailQuote)) {
+        return { json: {}, usage: { inputTokens: 50, outputTokens: 4 } };
+      }
+      return {
+        json: {
+          claims: [
+            {
+              claimKey: "archive.final.decision",
+              kind: "fact",
+              content: tailQuote,
+              quote: tailQuote,
+              chunk: 0,
+            },
+          ],
+        },
+        usage: { inputTokens: 50, outputTokens: 12 },
+      };
+    },
+  };
+  return {
+    client,
+    extractionCalls: () => extraction,
+    extractionPrompts: () => [...prompts],
+  };
+}
+
+/** Extraction mock that returns a contextual header plus four verifiable claims. */
+function mockBriefingLlm(contextText: string, options: { contexts?: boolean } = {}): ScriptedLlm {
+  let extraction = 0;
+  const client: CompilerLlmClient = {
+    model: "mock-briefing-v1",
+    endpointLabel: "mock://briefing",
+    async completeJson(systemPrompt, _userPrompt, _maxTokens = 1_024) {
+      if (systemPrompt === COMMUNITY_SUMMARY_SYSTEM_PROMPT) {
+        return {
+          json: { title: "MOCA briefing", summary: "The briefing covers MOCA activity." },
+          usage: { inputTokens: 10, outputTokens: 5 },
+        };
+      }
+      extraction += 1;
+      return {
+        json: {
+          entities: [
+            {
+              name: "Colborn Bell",
+              type: "Person",
+              aliases: ["Bell"],
+              description: "Founder and director of the Museum of Crypto Art.",
+              chunks: [0],
+            },
+            {
+              name: "Museum of Crypto Art",
+              type: "Organization",
+              aliases: ["MOCA"],
+              description: "Virtual museum for crypto art, founded in 2020.",
+              chunks: [0],
+            },
+          ],
+          relations: [
+            {
+              source: "Colborn Bell",
+              target: "Museum of Crypto Art",
+              predicate: "founded",
+              description: "Co-founded MOCA in 2020.",
+              chunks: [0],
+            },
+          ],
+          claims: BRIEF_QUOTES.map((quote, index) => ({
+            claimKey: `moca.briefing.${index}`,
+            kind: "fact",
+            content: quote,
+            quote,
+            chunk: 0,
+          })),
+          ...(options.contexts === false
+            ? {}
+            : { contexts: [{ chunk: 0, context: contextText }] }),
+        },
+        usage: { inputTokens: 90, outputTokens: 40 },
+      };
+    },
+  };
+  return { client, extractionCalls: () => extraction, extractionPrompts: () => [] };
+}
+
+class CountingEmbedder implements Embedder {
+  readonly id = "counting-embedder@256";
+  readonly dim = 256;
+  readonly batches: string[][] = [];
+  private readonly inner = new DeterministicMultilingualEmbedder(256);
+
+  async embed(text: string): Promise<Float32Array> {
+    return this.inner.embedSync(text);
+  }
+
+  async embedBatch(texts: string[]): Promise<Float32Array[]> {
+    this.batches.push([...texts]);
+    return texts.map((text) => this.inner.embedSync(text));
+  }
+}
+
+describe("GraphEnrichmentWorker Wave 27 upgrades", () => {
+  test("splits a 12k-char document into windows and commits a quote from the tail", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    const content = longDocContent();
+    expect(content.length).toBeGreaterThan(12_000);
+    expect(content.endsWith(LONG_DOC_TAIL_QUOTE)).toBe(true);
+    await engine.recordEvidence(
+      { scopeId, content, sourceUri: "https://docs.example.com/long-session.md" },
+      human,
+    );
+
+    const llm = mockWindowedLlm(LONG_DOC_TAIL_QUOTE);
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 4,
+    }).run();
+
+    // One evidence chunk, several windows, one exact progress unit.
+    expect(llm.extractionCalls()).toBeGreaterThan(1);
+    expect(llm.extractionCalls()).toBeLessThanOrEqual(12);
+    expect(result.totalChunks).toBe(1);
+    expect(result.processedChunks).toBe(1);
+    expect(result.skippedChunks).toBe(0);
+    expect(result.processedChunks).toBe(result.totalChunks - result.skippedChunks);
+    expect(result.failedChunks).toBe(0);
+    expect(result.beliefsAsserted).toBe(1);
+
+    const tailBeliefs = engine
+      .listBeliefs(scopeId)
+      .filter((belief) => belief.content === LONG_DOC_TAIL_QUOTE);
+    expect(tailBeliefs.length).toBe(1);
+    expect(tailBeliefs[0]?.metadata?.quotes).toEqual([LONG_DOC_TAIL_QUOTE]);
+
+    const enrichmentRows = engine.db
+      .prepare("SELECT COUNT(*) AS n FROM enrichment_state WHERE scope_id = ?")
+      .get<{ n: number }>(scopeId);
+    expect(enrichmentRows?.n).toBe(1);
+
+    // The tail quote reached the model only inside a late window.
+    const promptsWithTail = llm
+      .extractionPrompts()
+      .filter((prompt) => prompt.includes(LONG_DOC_TAIL_QUOTE));
+    expect(promptsWithTail.length).toBe(1);
+  }, 30_000);
+
+  test("stores the contextual header in evidence_context, FTS and vector bytes without touching evidence", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    const content = docContent(0);
+    const header =
+      "Research note on the Museum of Crypto Art, its founder Colborn Bell and its 2020 founding.";
+    const evidence = await engine.recordEvidence(
+      { scopeId, content, sourceUri: "https://docs.example.com/context.md" },
+      human,
+    );
+
+    const llm = mockBriefingLlm(header);
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 2,
+    }).run();
+    expect(result.processedChunks).toBe(1);
+
+    const stored = engine.enrichmentStore.getEvidenceContext(evidence.id);
+    expect(stored?.contextText).toBe(header);
+    expect(stored?.modelId).toBe(llm.client.model);
+    expect(stored?.embedderId).toBe(engine.embedder.id);
+    expect(stored?.dim).toBe(engine.embedder.dim);
+    expect(stored?.binary?.length).toBe(Math.ceil(engine.embedder.dim / 32) * 4);
+    expect(stored?.float?.length).toBe(engine.embedder.dim * 4);
+
+    const fts = engine.db
+      .prepare("SELECT content FROM evidence_context_fts WHERE evidence_id = ?")
+      .get<{ content: string }>(evidence.id);
+    expect(fts?.content).toBe(header);
+
+    // Signed evidence stays byte-identical: only the derived context moved.
+    const parent = engine.getEvidence(evidence.id);
+    expect(parent?.content).toBe(content);
+    expect(parent?.contentHash).toBe(evidence.contentHash);
+  }, 30_000);
+
+  test("populates entity, triple, community FTS and community vectors after run()", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    await seedDocuments(engine, human, scopeId, 6);
+
+    const llm = mockEnricherLlm(0);
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 4,
+    }).run();
+    expect(result.processedChunks).toBe(6);
+    expect(result.communitiesSummarized).toBeGreaterThan(0);
+
+    const embedderId = engine.embedder.id;
+    const entityVectors = engine.db
+      .prepare("SELECT COUNT(*) AS n FROM entity_vectors WHERE scope_id = ? AND embedder_id = ?")
+      .get<{ n: number }>(scopeId, embedderId);
+    expect(entityVectors?.n).toBeGreaterThan(0);
+
+    const tripleVectors = engine.db
+      .prepare("SELECT COUNT(*) AS n FROM triple_vectors WHERE scope_id = ? AND embedder_id = ?")
+      .get<{ n: number }>(scopeId, embedderId);
+    expect(tripleVectors?.n).toBeGreaterThan(0);
+
+    const summaryRows = engine.db
+      .prepare("SELECT COUNT(*) AS n FROM community_summaries WHERE scope_id = ?")
+      .get<{ n: number }>(scopeId);
+    expect(summaryRows?.n).toBeGreaterThan(0);
+
+    const summaryFts = engine.db
+      .prepare("SELECT COUNT(*) AS n FROM community_summaries_fts WHERE scope_id = ?")
+      .get<{ n: number }>(scopeId);
+    expect(summaryFts?.n).toBe(summaryRows?.n);
+
+    const summaryVectors = engine.db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM community_summary_vectors WHERE scope_id = ? AND embedder_id = ?",
+      )
+      .get<{ n: number }>(scopeId, embedderId);
+    expect(summaryVectors?.n).toBeGreaterThan(0);
+
+    const triple = engine.db
+      .prepare(
+        "SELECT triple_text, length(float) AS float_len FROM triple_vectors WHERE scope_id = ? LIMIT 1",
+      )
+      .get<{ triple_text: string; float_len: number }>(scopeId);
+    expect(triple?.triple_text.toLowerCase()).toContain("colborn bell");
+    expect(triple?.float_len).toBe(engine.embedder.dim * 4);
+  }, 30_000);
+
+  test("assertBeliefBatch embeds all belief contents in one batch, not one HTTP call each", async () => {
+    const embedder = new CountingEmbedder();
+    const { engine, human, agent, scopeId } = setup(embedder);
+    await engine.recordEvidence(
+      { scopeId, content: briefContent(), sourceUri: "https://docs.example.com/briefing.md" },
+      human,
+    );
+
+    const llm = mockBriefingLlm("unused header");
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 2,
+    }).run();
+    expect(result.beliefsAsserted).toBe(BRIEF_QUOTES.length);
+
+    const beliefs = engine.listBeliefs(scopeId).filter((belief) => belief.kind === "fact");
+    expect(beliefs.length).toBe(BRIEF_QUOTES.length);
+
+    const beliefBatches = embedder.batches.filter((batch) =>
+      batch.some((text) => BRIEF_QUOTES.includes(text)),
+    );
+    expect(beliefBatches.length).toBe(1);
+    expect(beliefBatches[0]?.length).toBe(BRIEF_QUOTES.length);
+    // Batching proof: exactly one embedBatch wave carries the four belief
+    // contents, instead of one single-text embedding per belief.
+    const multiTextBatches = embedder.batches.filter(
+      (batch) => batch.length >= BRIEF_QUOTES.length,
+    );
+    expect(multiTextBatches.length).toBe(1);
+  }, 30_000);
 });

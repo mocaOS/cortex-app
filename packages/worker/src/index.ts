@@ -33,6 +33,17 @@ export {
 } from "./enricher.ts";
 
 export {
+  buildEntitySummaryText,
+  buildTripleText,
+  embedTextsInParallel,
+  extractContextualHeaderFromPayload,
+  splitEvidenceIntoWindows,
+  type ExtractionWindow,
+  type ParallelEmbedOptions,
+  type WindowSplitOptions,
+} from "./enricher-windows.ts";
+
+export {
   CompilerLlmError,
   OpenAICompatibleCompilerClient,
   estimateTokenCount,

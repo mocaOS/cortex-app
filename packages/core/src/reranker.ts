@@ -15,6 +15,9 @@
  * endpoint. Reranking is explicitly off unless a caller opts in.
  */
 
+import { extractMultiWindowExcerpt } from "./excerpt.ts";
+import { formatQueryForReranker } from "./query-prefix.ts";
+
 export interface RerankResult {
   /** Index into the `documents` array passed to the reranker. */
   index: number;
@@ -22,9 +25,25 @@ export interface RerankResult {
   score: number;
 }
 
+/**
+ * Optional per-call knobs. Every field is additive: callers that only pass
+ * `query`, `documents` and `topN` keep the exact previous behaviour.
+ */
+export interface RerankCallOptions {
+  /** Optional per-document verbatim quotes (aligned with `documents` indices) to anchor long-doc excerpts. */
+  quotes?: ReadonlyArray<readonly string[] | undefined>;
+}
+
 export interface Reranker {
   id: string;
-  rerank(query: string, documents: string[], topN?: number): Promise<RerankResult[]>;
+  /** Execution mode used to calibrate post-rerank fusion trust (`gpu`/`onnx` neural vs `cpu` lexical). */
+  readonly mode?: "cpu" | "gpu" | "onnx";
+  rerank(
+    query: string,
+    documents: string[],
+    topN?: number,
+    options?: RerankCallOptions,
+  ): Promise<RerankResult[]>;
 }
 
 export interface HttpRerankerOptions {
@@ -45,111 +64,41 @@ export interface HttpRerankerOptions {
   headers?: Record<string, string>;
   /** Injectable fetch for hermetic tests. */
   fetch?: typeof fetch;
+  /**
+   * Execution mode advertised to post-rerank fusion trust (default `"gpu"`).
+   * `cpu` marks a lexical/local reranker, `gpu`/`onnx` mark a neural one.
+   */
+  mode?: "gpu" | "onnx" | "cpu";
+  /**
+   * Opt-in qwen3 reranker instruction prefix (default `false`). Some
+   * `/v1/rerank` servers already template the instruction server-side; only
+   * enable this after verifying the server does not.
+   */
+  queryPrefixEnabled?: boolean;
+  /** Force instruction prefixing even when an endpoint aliases the model name. */
+  forceQueryPrefix?: boolean;
+  /** Overrides the default qwen3 rerank instruction when the prefix is enabled. */
+  queryInstruction?: string;
 }
 
 const DEFAULT_MAX_RERANK_DOC_CHARS = 3_200;
 
-const EXCERPT_STOPWORDS = new Set([
-  "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
-  "have", "has", "had", "what", "which", "when", "where", "who", "how", "why",
-  "did", "does", "can", "could", "would", "should", "about", "into", "your",
-  "der", "die", "das", "und", "oder", "mit", "für", "von", "ist", "sind",
-]);
-
 /**
  * Extracts a query-focused excerpt bounded to `maxChars` characters.
  *
- * Documents already within the budget are returned verbatim. Long documents
- * keep their leading header/date context plus the window containing the
- * highest distinct query-term coverage, so a 20k-char transcript does not
- * overflow a cross-encoder context window or drop a late-session answer.
+ * Kept as the public, backward-compatible name: it now delegates to
+ * {@link extractMultiWindowExcerpt}, which returns an in-budget document
+ * verbatim, keeps the leading header/date context, can place up to two
+ * non-overlapping query-matched windows (so a decision and its late-session
+ * correction both survive), and still falls back to the plain
+ * `document.slice(0, maxChars)` prefix when nothing matches.
  */
 export function extractQueryFocusedExcerpt(
   query: string,
   document: string,
   maxChars: number = DEFAULT_MAX_RERANK_DOC_CHARS,
 ): string {
-  if (maxChars <= 0 || document.length <= maxChars) return document;
-  const queryTerms = [
-    ...new Set(
-      (query.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []).filter(
-        (term) => !EXCERPT_STOPWORDS.has(term),
-      ),
-    ),
-  ].slice(0, 16);
-  if (queryTerms.length === 0) return document.slice(0, maxChars);
-
-  const headerBudget = Math.min(240, Math.floor(maxChars * 0.12));
-  let headerEnd = headerBudget;
-  const headerSlice = document.slice(0, headerBudget);
-  const lastBreak = Math.max(headerSlice.lastIndexOf("\n"), headerSlice.lastIndexOf(" "));
-  if (lastBreak >= 40) headerEnd = lastBreak;
-  const header = document.slice(0, headerEnd).trimEnd();
-  const separator = "\n...\n";
-  const bodyBudget = maxChars - header.length - separator.length;
-  if (bodyBudget < 200) return document.slice(0, maxChars);
-
-  const lowered = document.toLowerCase();
-  const stride = Math.max(128, Math.floor(bodyBudget / 6));
-  const lastStart = Math.max(headerEnd, document.length - bodyBudget);
-  let bestStart = 0;
-  let bestScore = -1;
-
-  for (let start = 0; start <= lastStart; start += stride) {
-    const window = lowered.slice(start, start + bodyBudget);
-    let distinct = 0;
-    let total = 0;
-    for (const term of queryTerms) {
-      let index = window.indexOf(term);
-      if (index !== -1) {
-        distinct += 1;
-        while (index !== -1) {
-          total += 1;
-          index = window.indexOf(term, index + term.length);
-        }
-      }
-    }
-    const score = distinct * 10 + Math.min(total, 20);
-    if (score > bestScore) {
-      bestScore = score;
-      bestStart = start;
-    }
-    if (start === lastStart) break;
-  }
-
-  // Also check the exact tail window so answers near the end are never missed.
-  if (lastStart > 0) {
-    const tail = lowered.slice(lastStart, document.length);
-    let distinct = 0;
-    let total = 0;
-    for (const term of queryTerms) {
-      let index = tail.indexOf(term);
-      if (index !== -1) {
-        distinct += 1;
-        while (index !== -1) {
-          total += 1;
-          index = tail.indexOf(term, index + term.length);
-        }
-      }
-    }
-    const score = distinct * 10 + Math.min(total, 20);
-    if (score > bestScore) {
-      bestScore = score;
-      bestStart = lastStart;
-    }
-  }
-
-  if (bestScore <= 0 || bestStart <= headerEnd) {
-    return document.slice(0, maxChars);
-  }
-
-  // Snap body start forward to a clean word boundary when close.
-  let snappedStart = bestStart;
-  const nextSpace = document.indexOf(" ", bestStart);
-  if (nextSpace !== -1 && nextSpace - bestStart < 32) snappedStart = nextSpace + 1;
-  const body = document.slice(snappedStart, snappedStart + bodyBudget).trim();
-  const combined = `${header}${separator}${body}`;
-  return combined.length <= maxChars ? combined : combined.slice(0, maxChars);
+  return extractMultiWindowExcerpt(query, document, maxChars);
 }
 
 interface RawRerankRow {
@@ -161,6 +110,8 @@ interface RawRerankRow {
 /** HTTP client for the standard `/v1/rerank` endpoint shape. */
 export class HttpReranker implements Reranker {
   readonly id: string;
+  /** Execution mode advertised to fusion trust; defaults to `"gpu"`. */
+  readonly mode: "cpu" | "gpu" | "onnx";
   private readonly endpoint: string;
   private readonly model: string;
   private readonly apiKey?: string;
@@ -168,6 +119,9 @@ export class HttpReranker implements Reranker {
   private readonly maxDocChars: number;
   private readonly extraHeaders: Record<string, string>;
   private readonly fetchImpl: typeof fetch;
+  private readonly queryPrefixEnabled: boolean;
+  private readonly forceQueryPrefix: boolean;
+  private readonly queryInstruction?: string;
 
   constructor(options: HttpRerankerOptions) {
     if (!options.baseUrl) throw new Error("HttpReranker: baseUrl required");
@@ -179,6 +133,10 @@ export class HttpReranker implements Reranker {
     this.maxDocChars = options.maxDocChars ?? DEFAULT_MAX_RERANK_DOC_CHARS;
     this.extraHeaders = options.headers ?? {};
     this.id = options.id ?? `rerank:${options.model}`;
+    this.mode = options.mode ?? "gpu";
+    this.queryPrefixEnabled = options.queryPrefixEnabled === true;
+    this.forceQueryPrefix = options.forceQueryPrefix === true;
+    this.queryInstruction = options.queryInstruction;
     const injected = options.fetch ?? (globalThis.fetch as typeof fetch | undefined);
     if (!injected) throw new Error("HttpReranker: no fetch implementation available");
     this.fetchImpl = injected;
@@ -213,12 +171,26 @@ export class HttpReranker implements Reranker {
     }
   }
 
-  async rerank(query: string, documents: string[], topN?: number): Promise<RerankResult[]> {
+  async rerank(
+    query: string,
+    documents: string[],
+    topN?: number,
+    options?: RerankCallOptions,
+  ): Promise<RerankResult[]> {
     if (documents.length === 0) return [];
-    const prepared = documents.map((doc) =>
-      extractQueryFocusedExcerpt(query, doc, this.maxDocChars),
+    // Only the wire query is formatted; excerpt scoring always uses the raw
+    // query so instruction words never pollute term matching.
+    const requestQuery = formatQueryForReranker(query, this.model, {
+      enabled: this.queryPrefixEnabled,
+      force: this.forceQueryPrefix,
+      instruction: this.queryInstruction,
+    });
+    const excerpt = (doc: string, index: number, cap: number): string =>
+      extractMultiWindowExcerpt(query, doc, cap, { quotes: options?.quotes?.[index] });
+    const prepared = documents.map((doc, index) =>
+      excerpt(doc, index, this.maxDocChars),
     );
-    let response = await this.postRerank(query, prepared, topN);
+    let response = await this.postRerank(requestQuery, prepared, topN);
     const fallbackCap = Math.min(1_600, Math.floor(this.maxDocChars / 2));
     if (
       !response.ok &&
@@ -227,10 +199,10 @@ export class HttpReranker implements Reranker {
       prepared.some((doc) => doc.length > fallbackCap)
     ) {
       // One tighter retry for smaller-context rerankers (e.g. 512-token models).
-      const tighter = documents.map((doc) =>
-        extractQueryFocusedExcerpt(query, doc, fallbackCap),
+      const tighter = documents.map((doc, index) =>
+        excerpt(doc, index, fallbackCap),
       );
-      response = await this.postRerank(query, tighter, topN);
+      response = await this.postRerank(requestQuery, tighter, topN);
     }
     if (!response.ok) {
       throw new Error(`HttpReranker: HTTP ${response.status} ${await response.text()}`);

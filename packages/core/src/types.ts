@@ -178,6 +178,17 @@ export interface EvidenceBatchResult {
   lastSeq?: number;
 }
 
+/**
+ * Result of `assertBeliefBatch()`: the beliefs committed in order, the inputs
+ * that failed validation (never thrown, so one bad quote or tombstoned claim
+ * cannot abort the whole batch), and the batch-embedding call count.
+ */
+export interface BeliefBatchResult {
+  beliefs: BeliefRecord[];
+  failed: Array<{ index: number; claimKey: string; error: string }>;
+  embedBatches: number;
+}
+
 export interface RelationInput {
   from: string;
   predicate: string;
@@ -379,6 +390,26 @@ export interface HandoffRecord {
   signature: string;
 }
 
+/**
+ * Per-request recall ablations for the Wave 27 retrieval legs.
+ *
+ * Every flag defaults to *on*: an absent map, or an absent field, runs the leg
+ * exactly as the engine's tuned default. A flag set to `false` turns that leg
+ * off for one request, so an evaluation can measure the leg's contribution (or
+ * prove a regression came from it) without changing engine configuration.
+ */
+export interface RecallAblationFlags {
+  propositionLift?: boolean;
+  tripleIndex?: boolean;
+  synonymEdges?: boolean;
+  recognitionFilter?: boolean;
+  contextualRetrieval?: boolean;
+  convexFusion?: boolean;
+  communityIndex?: boolean;
+  contestedSurface?: boolean;
+  fairPacking?: boolean;
+}
+
 export interface RecallRequest {
   scopeId: string;
   query: string;
@@ -409,6 +440,19 @@ export interface RecallRequest {
    * recall is byte-for-byte unchanged.
    */
   useDecomposer?: boolean;
+  /**
+   * Return each selected item's full content instead of a query-focused
+   * excerpt. Off by default so the fair token packer can fit `k` long sessions
+   * inside `maxTokens`.
+   */
+  fullContent?: boolean;
+  /**
+   * Opt-in HippoRAG-2 online recognition filter over retrieved triple facts.
+   * Off by default; requires a configured `recognitionFilter`.
+   */
+  useRecognitionFilter?: boolean;
+  /** Per-request Wave 27 leg ablations; every absent flag means "leg enabled". */
+  ablation?: RecallAblationFlags;
 }
 
 export interface RecallCitation {
@@ -470,6 +514,20 @@ export interface RecallStats {
   recognitionMemory?: boolean;
   /** Candidates dropped as query-irrelevant by the recognition screen. */
   recognitionFiltered?: number;
+  /** Evidence items lifted from belief-level proposition hits. */
+  propositionsLifted?: number;
+  /** Embedded graph triples matched by the query (HippoRAG-2 triple index). */
+  triplesMatched?: number;
+  /** Evidence hits contributed by the contextual-retrieval legs. */
+  contextHits?: number;
+  /** Community summaries matched by the dual-level community index. */
+  communitiesMatched?: number;
+  /** Triple facts the online recognition filter kept. */
+  recognitionFilterKept?: number;
+  /** Recall items whose content was excerpted to fit the token budget. */
+  excerptedItems?: number;
+  /** Estimated tokens consumed by the returned items. */
+  usedTokens?: number;
 }
 
 export interface RecallResponse {
@@ -813,6 +871,12 @@ export interface CortexEngineOptions {
   decisionPolicy?: import("./decision.ts").DecisionPolicy;
   /** Optional cross-encoder reranker for opt-in `recall({ rerank: true })`. */
   reranker?: import("./reranker.ts").Reranker;
+  /**
+   * Optional HippoRAG-2 online recognition filter for retrieved triple facts.
+   * Only consulted by `recall({ useRecognitionFilter: true })` and always
+   * fail-open: a filter outage never changes recall correctness.
+   */
+  recognitionFilter?: import("./recognition-filter.ts").RecognitionFilter;
   /**
    * Optional model-backed query decomposer. Recall's zero-LLM syntactic
    * decomposition always runs; this only adds extra micro-queries, and is

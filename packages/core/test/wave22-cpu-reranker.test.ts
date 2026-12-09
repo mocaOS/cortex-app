@@ -50,6 +50,12 @@ function docs(): string[] {
   return [BIOGRAPHY, SCATTERED, CAPTION, SOUP];
 }
 
+/** `chars` characters of repeated `filler`, for padding long-session fixtures. */
+function fillerOf(chars: number, filler: string): string {
+  if (chars <= 0) return "";
+  return filler.repeat(Math.ceil(chars / filler.length) + 1).slice(0, chars);
+}
+
 describe("CpuCrossFeatureReranker", () => {
   test("ranks the exact-phrase, tight-proximity biography above scattered mentions and captions", async () => {
     const reranker = new CpuCrossFeatureReranker();
@@ -123,6 +129,102 @@ describe("CpuCrossFeatureReranker", () => {
 
     expect(results).toHaveLength(40);
     expect(elapsed).toBeLessThan(50);
+  });
+
+  test("scores a long session's best local window instead of diluting across distant turns", async () => {
+    const query = "How much did I spend on each coffee mug for my coworkers?";
+    const filler = "The panel drifted through scheduling, catering, travel logistics and seating. ";
+    const header = "## Session 2023-05-21 — coworker birthday gifts\n\n";
+    const answer = "Coffee mug spend for the team: $18 each, $72 total.";
+
+    // A real multi-session transcript: unrelated turns, then one tight answer
+    // late in the session (~char 14,000), then more unrelated turns.
+    const answerSession =
+      header +
+      fillerOf(14_000 - header.length, filler) +
+      `\n\n${answer}\n\n` +
+      fillerOf(4_000, filler);
+
+    // The distractor mentions each query term alone, in a different distant
+    // turn, three times over. Document-wide coverage climbs to ~0.71 while
+    // phrase and proximity stay near zero, so the whole-document score alone
+    // ranks it *above* the answer session (0.40 vs 0.39).
+    const labels = ["spend", "coffee", "mug", "coworker"];
+    const mentionCount = labels.length * 3;
+    const distractorSession = (() => {
+      let text = "## Session 2024-02-03 — planning notes\n\n";
+      for (let index = 0; index < mentionCount; index += 1) {
+        const at = 600 + Math.round((index * 16_400) / mentionCount);
+        text += fillerOf(Math.max(0, at - text.length), filler);
+        text += `\n\n(${labels[index % labels.length]})\n\n`;
+      }
+      return text + fillerOf(Math.max(0, 17_900 - text.length), filler);
+    })();
+
+    expect(answerSession.length).toBeGreaterThanOrEqual(18_000);
+    const answerOffset = answerSession.indexOf(answer);
+    expect(answerOffset).toBeGreaterThanOrEqual(13_000);
+    expect(answerOffset).toBeLessThan(15_000);
+    expect(distractorSession.length).toBeGreaterThanOrEqual(17_000);
+
+    const reranker = new CpuCrossFeatureReranker();
+    const results = await reranker.rerank(query, [answerSession, distractorSession]);
+
+    // The tight late answer wins on its ~1,500-char window, not on the whole
+    // 18,000-char document.
+    expect(results[0]?.index).toBe(0);
+    expect(results[1]?.index).toBe(1);
+    const answerScore = results[0]?.score ?? 0;
+    const distractorScore = results[1]?.score ?? 0;
+    expect(answerScore - distractorScore).toBeGreaterThan(0.05);
+    expect(answerScore).toBeGreaterThan(0.5);
+    expect(distractorScore).toBeLessThan(0.5);
+  });
+
+  test("reranks 40 long 15,000-char documents in well under 150 ms", async () => {
+    const words = [
+      "policy",
+      "governance",
+      "registry",
+      "evidence",
+      "citation",
+      "decision",
+      "meeting",
+      "approval",
+      "ownership",
+      "timeline",
+      "context",
+      "artifact",
+      "review",
+      "scope",
+      "audit",
+      "spend",
+      "coffee",
+      "mug",
+      "coworker",
+      "budget",
+    ];
+    const passages: string[] = [];
+    for (let index = 0; index < 40; index += 1) {
+      let text = `## Passage ${index}\n\n`;
+      let cursor = index;
+      while (text.length < 15_000) {
+        cursor = (cursor * 7 + 11 + text.length) % words.length;
+        text += `${words[cursor] ?? "evidence"} `;
+      }
+      passages.push(text.slice(0, 15_000));
+    }
+
+    const query = "How much did I spend on each coffee mug for my coworkers?";
+    const reranker = new CpuCrossFeatureReranker();
+    // Warm the module-level stem cache the way a real batch would.
+    await reranker.rerank(query, passages);
+    const started = performance.now();
+    const results = await reranker.rerank(query, passages);
+    const elapsed = performance.now() - started;
+
+    expect(results).toHaveLength(40);
+    expect(elapsed).toBeLessThan(150);
   });
 });
 

@@ -44,3 +44,25 @@ export {
 export * from "./api-keys.ts";
 export * from "./okf.ts";
 export * from "./v1.ts";
+
+// ---- Wave 27 high-signal retrieval modules ----
+export * from "./query-prefix.ts";
+export * from "./fusion.ts";
+export * from "./proposition-index.ts";
+export * from "./triple-index.ts";
+export * from "./context-index.ts";
+export * from "./recognition-filter.ts";
+export * from "./excerpt.ts";
+export * from "./ppr-weights.ts";
+export * from "./contested-surface.ts";
+// `community-index.ts` also declares a `CommunitySearchHit`, and the older
+// graph-inspect contract in `types.ts` already owns that public name. The
+// Wave 27 summary hit is therefore re-exported under an explicit alias so the
+// two shapes stay distinguishable (and `export *` stays unambiguous).
+export {
+  searchCommunityIndex,
+  liftCommunityEvidenceRoundRobin,
+  type SearchCommunityIndexOptions,
+  type CommunityEvidenceLift,
+  type CommunitySearchHit as CommunityIndexHit,
+} from "./community-index.ts";

@@ -47,6 +47,31 @@ import {
 } from "./reembed.ts";
 import { parseTemporalIntent, type TemporalIntent } from "./temporal.ts";
 import {
+  liftCommunityEvidenceRoundRobin,
+  searchCommunityIndex,
+} from "./community-index.ts";
+import {
+  searchEvidenceContextDense,
+  searchEvidenceContextFts,
+  type ContextHit,
+} from "./context-index.ts";
+import { findContestedSiblingEvidence, protectContestedSiblings } from "./contested-surface.ts";
+import { isCpuRerankerId } from "./cpu-reranker.ts";
+import { packRecallItems } from "./excerpt.ts";
+import { blendPostRerank, computeConvexHybridBonus, type RerankerMode } from "./fusion.ts";
+import {
+  computeBalancedPprSeeds,
+  derivationEdgeWeight,
+  relationEdgeWeight,
+  synonymEdgeWeight,
+} from "./ppr-weights.ts";
+import {
+  propagatePropositionsToEvidence,
+  type EvidencePropositionLift,
+} from "./proposition-index.ts";
+import type { CandidateFact, RecognitionFilter } from "./recognition-filter.ts";
+import { loadSynonymNeighbors, searchEntityVectors, searchTripleVectors } from "./triple-index.ts";
+import {
   bytesToFloat32,
   bytesToInt8,
   bytesToUint32,
@@ -92,6 +117,7 @@ import {
   type BeliefKind,
   type BeliefRecord,
   type BeliefOperation,
+  type BeliefBatchResult,
   type CreateHandoffInput,
   type CreateIntentInput,
   type CreateWatchInput,
@@ -261,16 +287,13 @@ const LARGE_SCOPE_MAX_PER_SOURCE = 2;
  * `(query, one passage)`, so it is structurally blind to the 2-hop graph path
  * that made a passage relevant. Keeping an explicit PPR term in the fusion is
  * what protects such graph bridges from being reranked out of top-k.
+ *
+ * The weights themselves now live in `fusion.ts` (`rerankerFusionProfile`):
+ * its `"cpu"` profile is exactly the engine's legacy Graph-Bridge-Aware blend
+ * (k = 20, rerank 0.4, pre 0.35, PPR 0.25, support 0.1 below rank 8), so the
+ * CPU path stays byte-for-byte identical while `gpu`/`onnx` blend calibrated
+ * cross-encoder scores instead.
  */
-const RERANK_FUSION_K = 20;
-const RERANK_FUSION_WEIGHT_RERANK = 0.4;
-const RERANK_FUSION_WEIGHT_PRE = 0.35;
-const RERANK_FUSION_WEIGHT_PPR = 0.25;
-/** PPR ranks below this are graph bridges and keep the full PPR weight. */
-const PPR_BRIDGE_TOP_RANK = 3;
-/** Secondary PPR band: mild support, never enough to override direct evidence. */
-const PPR_BRIDGE_SUPPORT_RANK = 8;
-const PPR_BRIDGE_SUPPORT_WEIGHT = 0.1;
 /** PPR candidates must carry this share of the top PPR mass to count. */
 const PPR_MIN_RELATIVE_SCORE = 0.02;
 /** Same bar for passages only reachable through a graph bridge. */
@@ -431,7 +454,6 @@ const FOLLOWUP_MAX_QUERIES = 2;
 /** Follow-up discoveries stay bounded so they cannot flood the fused head. */
 const FOLLOWUP_MAX_HITS = 6;
 /** Hop discoveries the rerank fusion must keep inside the head. */
-const RERANK_FUSION_WEIGHT_HOP = 0.25;
 const RERANK_HOP_PROTECT_DEPTH = 3;
 /**
  * Active round-robin community selection for global sensemaking.
@@ -445,6 +467,51 @@ const GLOBAL_ROUND_ROBIN_MAX_CANDIDATES = 40;
 const GLOBAL_ROUND_ROBIN_RELEVANCE_FLOOR = 0.45;
 /** Bulk ingest embeds this many texts per `embedBatch()` call. */
 const BATCH_EMBED_CHUNK = 32;
+
+/**
+ * Wave 27 additive retrieval legs.
+ *
+ * Each weight mirrors the RRF scale the older legs use (`weight / (k + rank +
+ * 1)`), so no new leg can outvote a calibrated lexical head — they only lift
+ * candidates the head did not rank, or confirm the ones it did.
+ */
+/** Belief → parent evidence proposition lift (own leg, full RRF_K). */
+const PROPOSITION_LIFT_LEG_WEIGHT = 0.5;
+/** Contextual-retrieval lexical leg: a real but indirect query match (> RRF_MIN_RELEVANCE when standalone). */
+const CONTEXT_FTS_LEG_WEIGHT = 0.55;
+/** Contextual-retrieval dense leg on a calibrated embedder (supporting signal). */
+const CONTEXT_DENSE_CALIBRATED_LEG_WEIGHT = 0.45;
+/** Contextual-retrieval dense leg on an uncalibrated hash embedder (support). */
+const CONTEXT_DENSE_UNCALIBRATED_LEG_WEIGHT = 0.25;
+/** Evidence supporting a recognition-verified embedded triple (full RRF_K). */
+const TRIPLE_EVIDENCE_LEG_WEIGHT_VERIFIED = 0.72;
+/** Evidence supporting an unscreened embedded triple (> RRF_MIN_RELEVANCE standalone). */
+const TRIPLE_EVIDENCE_LEG_WEIGHT_UNVERIFIED = 0.62;
+/** Community-summary evidence lift for global / aggregation questions. */
+const COMMUNITY_LEG_WEIGHT_GLOBAL = 0.9;
+/** High-confidence belief cosine threshold for quote-anchored rerank excerpts. */
+const PROPOSITION_QUOTE_ANCHOR_MIN_SCORE = 0.68;
+/** Minimum calibrated belief score to contribute to the proposition lift leg. */
+const PROPOSITION_LIFT_CALIBRATED_MIN_SCORE = 0.58;
+/**
+ * Rerank window fairness: beliefs may fill at most this many of the
+ * `RERANK_MAX_CANDIDATES` slots, so a large belief graph can never crowd every
+ * evidence chunk out of the cross-encoder's view.
+ */
+const RERANK_WINDOW_MAX_BELIEFS = 6;
+/** Hard evidence share of the rerank window (beliefs get the remainder). */
+const RERANK_WINDOW_MAX_EVIDENCE = RERANK_MAX_CANDIDATES - RERANK_WINDOW_MAX_BELIEFS;
+/**
+ * Top PPR bridge ranks pinned inside the reranked head under a calibrated
+ * (neural) profile. The cross-encoder cannot see the graph path, so a
+ * confident lexical neighbour would otherwise evict the bridge.
+ */
+const RERANK_PPR_BRIDGE_PIN_DEPTH = 2;
+/** Contested-claim protection window / budget. */
+const CONTESTED_TOP_WINDOW = 5;
+const CONTESTED_MAX_PROTECTED = 2;
+/** Minimum cosine for a semantic synonymy edge while expanding the ego graph. */
+const SYNONYM_EDGE_MIN_COSINE = 0.82;
 /** Default minimum cluster size for community-summary compilation. */
 const COMMUNITY_SUMMARY_MIN_SIZE = 3;
 /**
@@ -634,6 +701,34 @@ interface ResolvedParent {
   owner: string;
   root: string;
   content?: string;
+}
+
+/**
+ * One fully validated belief assertion, frozen just before commit.
+ *
+ * `assertBelief()` and `assertBeliefBatch()` share this shape so the standing /
+ * corroboration / supersede / contest / derivation / entities / relations /
+ * audit / watch logic is written exactly once (`commitValidatedBelief`).
+ */
+interface PreparedBeliefAssertion {
+  input: BeliefInput;
+  principal: PrincipalRecord;
+  scope: ScopeRecord;
+  operation: BeliefOperation;
+  claimKey: string;
+  content: string;
+  derivedFrom: string[];
+  parents: ResolvedParent[];
+  now: number;
+  newValidAt: number;
+  contested: boolean;
+  supersedeTarget?: BeliefRecord;
+  conflicts: BeliefRecord[];
+  implicitConflicts: BeliefRecord[];
+  conflictDecision?: Record<string, unknown>;
+  sameContent: BeliefRecord[];
+  groupStanding: Standing;
+  belief: BeliefRecord;
 }
 
 interface FusedCandidate {
@@ -1129,6 +1224,7 @@ export class CortexEngine {
   readonly enrichmentStore: EnrichmentStore;
   readonly decisionModel?: DecisionModel;
   readonly reranker?: Reranker;
+  readonly recognitionFilter?: RecognitionFilter;
   readonly queryDecomposer?: QueryDecomposer;
   private readonly embedConcurrency: number;
   private readonly decisionPolicy: Required<DecisionPolicy>;
@@ -1168,6 +1264,7 @@ export class CortexEngine {
     this.vectorIndex = options.vectorIndex ?? new InMemoryVectorIndex();
     this.decisionModel = options.decisionModel;
     this.reranker = options.reranker;
+    this.recognitionFilter = options.recognitionFilter;
     this.queryDecomposer = options.queryDecomposer;
     const rawEmbedConcurrency = options.embedConcurrency;
     this.embedConcurrency =
@@ -1546,6 +1643,22 @@ export class CortexEngine {
   private async embedOne(text: string): Promise<Float32Array> {
     if (this.embedder.embedSync) return this.embedder.embedSync(text);
     return this.embedder.embed(text);
+  }
+
+  /**
+   * Embeds a *query* string.
+   *
+   * Asymmetric embedders (qwen3, e5, bge, nomic) need a query-side instruction
+   * prefix while documents stay raw, and they expose that convention through
+   * `embedQuery()`. Documents keep using `embedOne()` / `embedBatch()` so the
+   * two sides never drift into the same space by accident; an embedder without
+   * `embedQuery` is symmetric and the raw query is embedded unchanged.
+   */
+  private async embedQueryOne(text: string): Promise<Float32Array> {
+    if (typeof this.embedder.embedQuery === "function") {
+      return this.embedder.embedQuery(text);
+    }
+    return this.embedOne(text);
   }
 
   private async embedEvidenceVector(
@@ -2419,6 +2532,25 @@ export class CortexEngine {
   async assertBelief(input: BeliefInput, signer: PrincipalKeypair): Promise<BeliefRecord> {
     const principal = this.requirePrincipal(signer);
     const scope = this.requireScope(input.scopeId);
+    const prepared = await this.prepareBeliefAssertion(input, principal, scope, signer);
+    const vector = await this.embedOne(prepared.content);
+    return this.commitValidatedBelief(prepared, signer, vector);
+  }
+
+  /**
+   * Validates one belief input (principal authority, scope policy, claim key,
+   * content, derivation parents, verbatim quotes, tombstones, standing
+   * conflicts) and freezes the exact record `commitValidatedBelief` writes.
+   *
+   * Every check throws a `CortexError`; the batch path turns one of those into
+   * a per-item `failed` entry instead of aborting the whole batch.
+   */
+  private async prepareBeliefAssertion(
+    input: BeliefInput,
+    principal: PrincipalRecord,
+    scope: ScopeRecord,
+    signer: PrincipalKeypair,
+  ): Promise<PreparedBeliefAssertion> {
     const operation: BeliefOperation = input.operation ?? "add";
     const claimKey = String(input.claimKey ?? "").trim();
     const content = String(input.content ?? "");
@@ -2594,7 +2726,86 @@ export class CortexEngine {
       seq: 0,
       ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
     };
-    await this.storeVector("belief", id, scope.id, content);
+    return {
+      input,
+      principal,
+      scope,
+      operation,
+      claimKey,
+      content,
+      derivedFrom,
+      parents,
+      now,
+      newValidAt,
+      contested,
+      ...(supersedeTarget ? { supersedeTarget } : {}),
+      conflicts,
+      implicitConflicts,
+      ...(conflictDecision ? { conflictDecision } : {}),
+      sameContent,
+      groupStanding,
+      belief,
+    };
+  }
+
+  /**
+   * Writes one precomputed belief vector (validating its dimension).
+   *
+   * Batch belief assertion embeds all contents up front; committing then only
+   * inserts the already-computed vector, so a 12-belief batch costs one
+   * `embedBatch()` call instead of 12 serial `/embeddings` round trips.
+   */
+  private insertBeliefVector(scopeId: string, beliefId: string, vector: Float32Array): void {
+    if (vector.length !== this.embedder.dim) {
+      throw new CortexError(
+        "embedder.dim_mismatch",
+        `embedder ${this.embedder.id} returned ${vector.length} dims, expected ${this.embedder.dim}`,
+      );
+    }
+    this.writeGateway.insertVector({
+      ownerType: "belief",
+      ownerId: beliefId,
+      scopeId,
+      embedderId: this.embedder.id,
+      dim: vector.length,
+      binary: uint32ToBytes(quantizeBinary(vector)),
+      int8: int8ToBytes(quantizeInt8(vector)),
+      float: float32ToBytes(vector),
+    });
+  }
+
+  /**
+   * Commits a validated belief assertion: vector, belief row, derivations,
+   * entities/relations, supersede/contest/standing cascade, audit entry and
+   * watch events — the single implementation both `assertBelief()` and
+   * `assertBeliefBatch()` use.
+   */
+  private commitValidatedBelief(
+    prepared: PreparedBeliefAssertion,
+    signer: PrincipalKeypair,
+    vector: Float32Array,
+  ): BeliefRecord {
+    const {
+      input,
+      scope,
+      operation,
+      claimKey,
+      content,
+      parents,
+      now,
+      newValidAt,
+      contested,
+      supersedeTarget,
+      conflicts,
+      implicitConflicts,
+      conflictDecision,
+      sameContent,
+      groupStanding,
+      belief,
+    } = prepared;
+    const id = belief.id;
+    const payloadHash = belief.payloadHash;
+    this.insertBeliefVector(scope.id, id, vector);
 
     const seq = this.writeGateway.transaction(() => {
       const nextSeq = this.writeGateway.nextSeq("beliefs", scope.id);
@@ -2662,6 +2873,121 @@ export class CortexEngine {
     belief.seq = seq;
     this.writeGateway.setReplicaHead(scope.id, seq, now);
     return this.getBelief(id) ?? belief;
+  }
+
+  /**
+   * Asserts many beliefs in one call.
+   *
+   * Two things make this different from a loop over `assertBelief()`:
+   *
+   * 1. **Per-item isolation.** Every validation (principal authority, scope
+   *    policy, claim key, content, derivation parents, verbatim quotes,
+   *    tombstones, standing conflicts) runs per item; a failure is recorded in
+   *    `failed` with its index and `claimKey`, and the valid items still
+   *    commit. One hallucinated quote can no longer abort a 200-belief ingest.
+   * 2. **Batched embeddings.** All valid contents are embedded
+   *    `BATCH_EMBED_CHUNK` (32) at a time through the same bounded
+   *    `embedConcurrency` pool `recordEvidenceBatch()` uses, then each vector
+   *    is stored without a per-belief HTTP `embed()` call.
+   *
+   * The commit itself is the shared `commitValidatedBelief()`, so standing,
+   * corroboration, supersede, contest, derivation, entity/relation, audit and
+   * watch behaviour is byte-identical to `assertBelief()`.
+   */
+  async assertBeliefBatch(
+    inputs: readonly BeliefInput[],
+    signer: PrincipalKeypair,
+  ): Promise<BeliefBatchResult> {
+    this.tokenDocFreqCache.clear();
+    const principal = this.requirePrincipal(signer);
+    const result: BeliefBatchResult = { beliefs: [], failed: [], embedBatches: 0 };
+
+    const preparedEntries: Array<{ index: number; prepared: PreparedBeliefAssertion }> = [];
+    for (let index = 0; index < inputs.length; index += 1) {
+      const input = inputs[index];
+      if (!input) continue;
+      try {
+        const scope = this.requireScope(input.scopeId);
+        const prepared = await this.prepareBeliefAssertion(input, principal, scope, signer);
+        preparedEntries.push({ index, prepared });
+      } catch (error) {
+        result.failed.push({
+          index,
+          claimKey: String(input.claimKey ?? ""),
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
+    // Embed every valid belief content in bounded parallel chunks. An embedder
+    // with a synchronous path needs no batching (and no HTTP at all).
+    const vectors = new Map<number, Float32Array>();
+    if (preparedEntries.length > 0) {
+      if (this.embedder.embedSync) {
+        for (let position = 0; position < preparedEntries.length; position += 1) {
+          const entry = preparedEntries[position];
+          if (!entry) continue;
+          vectors.set(position, await this.embedOne(entry.prepared.content));
+        }
+      } else {
+        const slices: Array<{ start: number; chunk: string[] }> = [];
+        for (let start = 0; start < preparedEntries.length; start += BATCH_EMBED_CHUNK) {
+          slices.push({
+            start,
+            chunk: preparedEntries
+              .slice(start, start + BATCH_EMBED_CHUNK)
+              .map((entry) => entry.prepared.content),
+          });
+        }
+        const workerCount = Math.min(this.embedConcurrency, slices.length);
+        let cursor = 0;
+        const runWorker = async (): Promise<void> => {
+          while (cursor < slices.length) {
+            const sliceIndex = cursor;
+            cursor += 1;
+            const slice = slices[sliceIndex];
+            if (!slice) break;
+            const embedded = await this.embedder.embedBatch(slice.chunk);
+            result.embedBatches += 1;
+            if (embedded.length !== slice.chunk.length) {
+              throw new CortexError(
+                "embedder.batch_mismatch",
+                `embedder ${this.embedder.id} returned ${embedded.length} vectors for ${slice.chunk.length} texts`,
+              );
+            }
+            embedded.forEach((vector, offset) => {
+              vectors.set(slice.start + offset, vector);
+            });
+          }
+        };
+        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      }
+    }
+
+    for (let position = 0; position < preparedEntries.length; position += 1) {
+      const entry = preparedEntries[position];
+      if (!entry) continue;
+      const vector = vectors.get(position);
+      if (!vector) {
+        result.failed.push({
+          index: entry.index,
+          claimKey: entry.prepared.claimKey,
+          error: "embedder.vector_missing",
+        });
+        continue;
+      }
+      try {
+        result.beliefs.push(this.commitValidatedBelief(entry.prepared, signer, vector));
+      } catch (error) {
+        result.failed.push({
+          index: entry.index,
+          claimKey: entry.prepared.claimKey,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
+    return result;
   }
 
   approveBelief(beliefId: string, payloadHash: string, curatorSigner: PrincipalKeypair): ApprovalResult {
@@ -3042,6 +3368,11 @@ export class CortexEngine {
     };
     for (const scope of scopes) {
       this.writeGateway.clearIndexes(scope.id);
+      // The Wave 27 derived indices (context headers, triple/entity vectors,
+      // synonym edges, community summaries) are scoped derivations of the
+      // same evidence; a rebuild that dropped only FTS would leave stale
+      // provenance behind.
+      this.enrichmentStore.clearAdditiveIndices(scope.id);
       const evidenceRows = this.writeGateway.all<EvidenceRow>(
         "SELECT * FROM evidence WHERE scope_id = ? AND status = 'active' ORDER BY seq",
         [scope.id],
@@ -4041,7 +4372,7 @@ export class CortexEngine {
       // (broad) hop uses it.
       if (!chained) {
         try {
-          const vector = await this.embedOne(searchText);
+          const vector = await this.embedQueryOne(searchText);
           const scanned = this.vectorIndex.search({
             scopeId,
             embedderId: this.embedder.id,
@@ -4147,7 +4478,7 @@ export class CortexEngine {
         }
       }
       try {
-        const vector = await this.embedOne(searchText);
+        const vector = await this.embedQueryOne(searchText);
         const scanned = this.vectorIndex.search({
           scopeId,
           embedderId: this.embedder.id,
@@ -4281,6 +4612,14 @@ export class CortexEngine {
     matchedEntities: Array<{ id: string; name: string; normalized_name: string }>,
     autoSeeds: AutoQuerySeed[],
     itemSeedScores: Map<string, number>,
+    wave27: {
+      /** HippoRAG-2 triple-linked entity seeds (nodeId -> accumulated score). */
+      tripleEntitySeeds?: ReadonlyMap<string, number>;
+      /** Entity-vector semantic seeds (entityId -> cosine). */
+      entityVecSeeds?: ReadonlyMap<string, number>;
+      /** Load semantic synonymy edges into the ego graph (default off). */
+      synonymEdges?: boolean;
+    } = {},
   ): {
     nodes: PprGraphNode[];
     edges: PprGraphEdge[];
@@ -4313,6 +4652,10 @@ export class CortexEngine {
 
     for (const seed of seedItems) addItem(seed.id, seed.type);
     for (const entity of matchedEntities) addNode(entity.id, "entity");
+    // Triple-linked and entity-vector-linked entities enter the graph even when
+    // no lexical entity matched, so PPR can diffuse from a semantic fact match.
+    for (const entityId of wave27.tripleEntitySeeds?.keys() ?? []) addNode(entityId, "entity");
+    for (const entityId of wave27.entityVecSeeds?.keys() ?? []) addNode(entityId, "entity");
 
     type LinkRow = {
       subject_type: string;
@@ -4322,6 +4665,7 @@ export class CortexEngine {
     type RelationRow = {
       from_entity_id: string;
       to_entity_id: string;
+      predicate: string | null;
       weight: number | null;
     };
     const linkSelect =
@@ -4341,14 +4685,17 @@ export class CortexEngine {
     const applyRelation = (row: RelationRow): void => {
       if (!addNode(row.from_entity_id, "entity")) return;
       if (!addNode(row.to_entity_id, "entity")) return;
-      addEdge(row.from_entity_id, row.to_entity_id, row.weight ?? 1);
+      // Explicit weight hierarchy (PPR_EDGE_WEIGHTS): a curated typed relation
+      // outweighs a predicate-less co-occurrence edge, so a hub name that
+      // merely appears next to everything can never dominate the walk.
+      addEdge(row.from_entity_id, row.to_entity_id, relationEdgeWeight(row.predicate, row.weight));
     };
     const applyDerivation = (row: DerivationRow): void => {
       if (!visible(row.parent_type, row.parent_id)) return;
       if (!beliefsVisible.has(row.child_id)) return;
       if (!addNode(row.child_id, "belief")) return;
       if (!addNode(row.parent_id, row.parent_type)) return;
-      addEdge(row.child_id, row.parent_id, 1);
+      addEdge(row.child_id, row.parent_id, derivationEdgeWeight(row.edge_strength));
     };
 
     // 1 hop: links from the seed items and links about query-matched entities.
@@ -4376,7 +4723,7 @@ export class CortexEngine {
     if (seedEntityIds.length > 0) {
       const placeholders = seedEntityIds.map(() => "?").join(",");
       const rows = this.writeGateway.all<RelationRow>(
-        `SELECT from_entity_id, to_entity_id, weight FROM relations
+        `SELECT from_entity_id, to_entity_id, predicate, weight FROM relations
           WHERE scope_id = ? AND (from_entity_id IN (${placeholders}) OR to_entity_id IN (${placeholders}))`,
         [scopeId, ...seedEntityIds, ...seedEntityIds],
       );
@@ -4403,6 +4750,54 @@ export class CortexEngine {
           [scopeId],
         )) {
           applyLink(row, hopTwoLinkBudget);
+        }
+      }
+    }
+
+    // 2c) Semantic synonymy edges (Phase-2 dense entity paraphrase links).
+    //
+    //      "Aurora payment service" and "Aurora payment gateway" are separate
+    //      curated entities but the same thing semantically, so the curated
+    //      graph keeps them apart. A `synonym_edges` link (cosine >= 0.82,
+    //      built offline) lets PPR cross between them; the edge weight scales
+    //      with the cosine, so a loose paraphrase stays below a typed relation.
+    if (wave27.synonymEdges === true && edges.length < PPR_MAX_EDGES) {
+      const synonymSeedIds = [...nodes.values()]
+        .filter((node) => node.type === "entity")
+        .map((node) => node.id)
+        .slice(0, PPR_MAX_EXPAND_ENTITIES);
+      if (synonymSeedIds.length > 0) {
+        try {
+          for (const edge of loadSynonymNeighbors(
+            this.db,
+            scopeId,
+            synonymSeedIds,
+            SYNONYM_EDGE_MIN_COSINE,
+          )) {
+            if (!addNode(edge.entityA, "entity")) continue;
+            if (!addNode(edge.entityB, "entity")) continue;
+            addEdge(edge.entityA, edge.entityB, synonymEdgeWeight(edge.cosine));
+          }
+          // A synonym can reach an entity the relation pass never saw, so its
+          // passage links need one more bounded read: without them the synonym
+          // edge leads to an isolated node and PPR cannot diffuse at all.
+          const synonymReached = [...nodes.values()]
+            .filter((node) => node.type === "entity")
+            .map((node) => node.id)
+            .filter((id) => !synonymSeedIds.includes(id))
+            .slice(0, PPR_MAX_EXPAND_ENTITIES);
+          if (synonymReached.length > 0 && nodes.size < PPR_MAX_NODES) {
+            const synonymLinkBudget = { rows: 0 };
+            for (const row of this.queryIn<LinkRow>(
+              `${linkSelect} AND entity_id IN (__IDS__)`,
+              synonymReached,
+              [scopeId],
+            )) {
+              applyLink(row, synonymLinkBudget);
+            }
+          }
+        } catch {
+          // A missing synonym index simply leaves the curated graph intact.
         }
       }
     }
@@ -4735,6 +5130,71 @@ export class CortexEngine {
     }
 
     const seeds = new Map<string, number>();
+    const curatedEntitySeeds = new Map<string, number>();
+    for (const entity of matchedEntities) {
+      if (!nodes.has(entity.id)) continue;
+      curatedEntitySeeds.set(entity.id, specificitySeed(entityDegree.get(entity.id) ?? 0));
+    }
+    const tripleSeeds = new Map<string, number>();
+    for (const [nodeId, weight] of wave27.tripleEntitySeeds ?? []) {
+      if (!nodes.has(nodeId)) continue;
+      tripleSeeds.set(nodeId, (tripleSeeds.get(nodeId) ?? 0) + weight);
+    }
+    const entityVectorSeeds = new Map<string, number>();
+    for (const [nodeId, weight] of wave27.entityVecSeeds ?? []) {
+      if (!nodes.has(nodeId)) continue;
+      entityVectorSeeds.set(
+        nodeId,
+        Math.max(entityVectorSeeds.get(nodeId) ?? 0, weight),
+      );
+    }
+    // HippoRAG-2 balanced seeding is only engaged when Wave 27 actually
+    // contributes phrase seeds (a matched fact triple or an entity vector).
+    // A purely curated lexical-entity graph keeps the engine's exact legacy
+    // seed distribution, where the lexical head passages anchor PPR — that is
+    // what lets a cross-lingual query keep its one strong FTS passage.
+    const hasPhraseSeeds = tripleSeeds.size > 0 || entityVectorSeeds.size > 0;
+    if (hasPhraseSeeds) {
+      // HippoRAG-2 balance: phrase (entity/fact) seeds and passage seeds are
+      // normalised independently and mixed with a small passage factor, so a
+      // long tail of dense passages cannot outvote a handful of specific
+      // entities — and a fact-triple match stays stronger than a loose
+      // entity-vector match.
+      const entitySeeds = new Map<string, number>(curatedEntitySeeds);
+      for (const [nodeId, weight] of entityVectorSeeds) {
+        entitySeeds.set(nodeId, Math.max(entitySeeds.get(nodeId) ?? 0, weight));
+      }
+      for (const [nodeId, weight] of autoSeedsOut) {
+        if (!nodes.has(nodeId)) continue;
+        entitySeeds.set(nodeId, (entitySeeds.get(nodeId) ?? 0) + weight);
+      }
+      const passageSeeds = new Map<string, number>();
+      for (const [evidenceId, dense] of denseScores) {
+        if (!nodes.has(evidenceId) || !evidenceVisible.has(evidenceId)) continue;
+        passageSeeds.set(evidenceId, (passageSeeds.get(evidenceId) ?? 0) + 0.05 * dense);
+      }
+      for (const [itemId, normalizedScore] of
+        autoExpandedPassages > 0 ? itemSeedScores : []) {
+        if (!nodes.has(itemId) || !evidenceVisible.has(itemId)) continue;
+        passageSeeds.set(
+          itemId,
+          (passageSeeds.get(itemId) ?? 0) + AUTO_HOP1_SEED_WEIGHT * normalizedScore,
+        );
+      }
+      for (const [nodeId, weight] of computeBalancedPprSeeds({
+        entitySeeds,
+        tripleEntitySeeds: tripleSeeds,
+        passageSeeds,
+      })) {
+        seeds.set(nodeId, weight);
+      }
+      return {
+        nodes: [...nodes.values()],
+        edges,
+        seeds,
+        entityDegree,
+      };
+    }
     for (const entity of matchedEntities) {
       if (!nodes.has(entity.id)) continue;
       seeds.set(entity.id, specificitySeed(entityDegree.get(entity.id) ?? 0));
@@ -4947,7 +5407,6 @@ export class CortexEngine {
     const legPpr = { candidates: 0, bestScore: 0 };
     const ftsEvidence: Array<{ id: string; type: "evidence"; score: number }> = [];
     const ftsBeliefs: Array<{ id: string; type: "belief"; score: number }> = [];
-    const vectorHits: Array<{ id: string; type: "evidence" | "belief"; score: number }> = [];
     const pprHits: Array<{ id: string; type: "evidence" | "belief"; score: number }> = [];
 
     const tokens = normalizeQueryTokens(query);
@@ -5005,77 +5464,242 @@ export class CortexEngine {
       legFts.candidates = ftsEvidence.length + ftsBeliefs.length + ftsRareEvidence.length;
     }
 
+    // Wave 27 request-level leg switches. Absent map = tuned default; a flag
+    // set to `false` disables exactly one leg for this request.
+    const ablation = request.ablation ?? {};
+
     const denseScores = new Map<string, number>();
     const vectorMinCosine = this.embedder.minCosine ?? VECTOR_MIN_COSINE;
-    if (!request.embedderId || request.embedderId === this.embedder.id) {
-      const queryVector = await this.embedOne(query);
-      const shortlistK = Math.max(64, k * 12);
+    const shortlistK = Math.max(64, k * 12);
+    /**
+     * Non-crowding dense pools.
+     *
+     * One `shortlistK`-sized pool split across both item types lets a long
+     * belief graph (fact triples, summaries, community claims) fill the
+     * shortlist and push every evidence chunk out of `topK` — the caller then
+     * sees propositions but none of the source passages they were derived
+     * from. Evidence and beliefs are therefore searched as two independent
+     * pools and only merged afterwards, so 60 beliefs can never crowd out the
+     * evidence they describe.
+     */
+    const collectDensePool = (
+      queryVector: Float32Array,
+      itemType: "evidence" | "belief",
+      poolSize: number,
+    ): Array<{ id: string; score: number }> => {
+      const out: Array<{ id: string; score: number }> = [];
       const scanned = this.vectorIndex.search({
         scopeId: scope.id,
         embedderId: this.embedder.id,
         dim: queryVector.length,
+        itemType,
         vector: queryVector,
-        topK: shortlistK,
-        shortlistK,
+        topK: poolSize,
+        shortlistK: poolSize,
         minCosine: vectorMinCosine,
         exactVectors: (candidates) => this.loadExactVectors(candidates),
       });
       if (scanned.scanned > 0) {
         for (const hit of scanned.hits) {
-          const visible =
-            hit.itemType === "evidence"
-              ? evidenceVisible.has(hit.itemId)
-              : beliefsVisible.has(hit.itemId);
-          if (!visible) continue;
-          vectorHits.push({ id: hit.itemId, type: hit.itemType, score: hit.score });
-          if (hit.itemType === "evidence") denseScores.set(hit.itemId, hit.score);
-          legVector.bestScore = Math.max(legVector.bestScore, hit.score);
+          if (hit.itemType !== itemType) continue;
+          out.push({ id: hit.itemId, score: hit.score });
         }
-      } else {
-        // Fallback for vectors written outside the gateway (foreign replicas).
-        const rows = this.writeGateway.all<{
-          owner_id: string;
-          owner_type: "evidence" | "belief";
-          embedder_id: string;
-          dim: number;
-          binary: Uint8Array;
-          float: Uint8Array;
-        }>(
-          `SELECT owner_id, owner_type, embedder_id, dim, binary, float FROM vectors
-           WHERE scope_id = ? AND embedder_id = ? AND dim = ?`,
-          [scope.id, this.embedder.id, queryVector.length],
-        );
-        const queryBinary = quantizeBinary(queryVector);
-        const shortlist: Array<{
-          id: string;
-          type: "evidence" | "belief";
-          distance: number;
-          vector: Float32Array;
-        }> = [];
-        for (const row of rows) {
-          shortlist.push({
-            id: row.owner_id,
-            type: row.owner_type,
-            distance: hammingDistance(queryBinary, bytesToUint32(row.binary)),
-            vector: bytesToFloat32(row.float),
-          });
-        }
-        shortlist.sort((a, b) => a.distance - b.distance || (a.id < b.id ? -1 : 1));
-        for (const hit of shortlist.slice(0, shortlistK)) {
-          const visible =
-            hit.type === "evidence" ? evidenceVisible.has(hit.id) : beliefsVisible.has(hit.id);
-          if (!visible) continue;
-          const cosine = cosineFloat32(queryVector, hit.vector);
-          if (cosine < vectorMinCosine) continue;
-          vectorHits.push({ id: hit.id, type: hit.type, score: cosine });
-          if (hit.type === "evidence") denseScores.set(hit.id, cosine);
-          legVector.bestScore = Math.max(legVector.bestScore, cosine);
-        }
+        return out;
       }
-      vectorHits.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+      // Fallback for vectors written outside the gateway (foreign replicas).
+      const rows = this.writeGateway.all<{
+        owner_id: string;
+        owner_type: "evidence" | "belief";
+        embedder_id: string;
+        dim: number;
+        binary: Uint8Array;
+        float: Uint8Array;
+      }>(
+        `SELECT owner_id, owner_type, embedder_id, dim, binary, float FROM vectors
+         WHERE scope_id = ? AND embedder_id = ? AND dim = ? AND owner_type = ?`,
+        [scope.id, this.embedder.id, queryVector.length, itemType],
+      );
+      const queryBinary = quantizeBinary(queryVector);
+      const shortlist: Array<{
+        id: string;
+        distance: number;
+        vector: Float32Array;
+      }> = [];
+      for (const row of rows) {
+        shortlist.push({
+          id: row.owner_id,
+          distance: hammingDistance(queryBinary, bytesToUint32(row.binary)),
+          vector: bytesToFloat32(row.float),
+        });
+      }
+      shortlist.sort((a, b) => a.distance - b.distance || (a.id < b.id ? -1 : 1));
+      for (const hit of shortlist.slice(0, poolSize)) {
+        const cosine = cosineFloat32(queryVector, hit.vector);
+        if (cosine < vectorMinCosine) continue;
+        out.push({ id: hit.id, score: cosine });
+      }
+      return out;
+    };
+
+    const vectorEvidenceHits: Array<{ id: string; type: "evidence"; score: number }> = [];
+    const vectorBeliefHits: Array<{ id: string; type: "belief"; score: number }> = [];
+    let vectorHits: Array<{ id: string; type: "evidence" | "belief"; score: number }> = [];
+    let queryVector: Float32Array | undefined;
+    if (!request.embedderId || request.embedderId === this.embedder.id) {
+      queryVector = await this.embedQueryOne(query);
+      for (const hit of collectDensePool(queryVector, "evidence", shortlistK)) {
+        if (!evidenceVisible.has(hit.id)) continue;
+        vectorEvidenceHits.push({ id: hit.id, type: "evidence", score: hit.score });
+        denseScores.set(hit.id, hit.score);
+        legVector.bestScore = Math.max(legVector.bestScore, hit.score);
+      }
+      for (const hit of collectDensePool(
+        queryVector,
+        "belief",
+        Math.min(shortlistK, 64),
+      )) {
+        if (!beliefsVisible.has(hit.id)) continue;
+        vectorBeliefHits.push({ id: hit.id, type: "belief", score: hit.score });
+        legVector.bestScore = Math.max(legVector.bestScore, hit.score);
+      }
+      vectorHits = [...vectorEvidenceHits, ...vectorBeliefHits].sort(
+        (a, b) => b.score - a.score || (a.id < b.id ? -1 : 1),
+      );
       legVector.candidates = vectorHits.length;
     }
 
+    const visibleEvidenceIds = new Set(evidenceVisible.keys());
+    const visibleBeliefIds = new Set(beliefsVisible.keys());
+    /** Verbatim belief quotes per evidence id, used to anchor rerank excerpts. */
+    const quotesById = new Map<string, string[]>();
+
+    // ---- L1: proposition-to-evidence lift (LongMemEval K = V + fact) ----
+    //
+    // Belief-level hits are not answers: the evidence the question asked about
+    // sits one `derivations` hop below them. Lifted parent evidence joins the
+    // fusion as its own RRF leg, carrying the verbatim quotes that made it
+    // relevant so the answer layer can highlight the source text.
+    let propositionLifts: EvidencePropositionLift[] = [];
+    if (
+      ablation.propositionLift !== false &&
+      (vectorBeliefHits.length > 0 || ftsBeliefs.length > 0)
+    ) {
+      try {
+        propositionLifts = propagatePropositionsToEvidence(this.db, {
+          scopeId: scope.id,
+          beliefHits: [
+            // An *uncalibrated* dense belief hit may rank beliefs but must not
+            // lift evidence: a hash-embedder collision on a topic the corpus
+            // never mentions would otherwise turn into a confident answer and
+            // defeat the abstention floor. Calibrated dense hits lift.
+            ...(this.embedder.minCosine !== undefined
+              ? vectorBeliefHits.map((hit) => ({
+                  beliefId: hit.id,
+                  score: hit.score,
+                  leg: "dense" as const,
+                }))
+              : []),
+            ...ftsBeliefs.map((hit) => ({
+              beliefId: hit.id,
+              score: hit.score,
+              leg: "fts" as const,
+            })),
+          ],
+          visibleEvidenceIds,
+          visibleBeliefIds,
+        });
+      } catch {
+        // The lift is an additive leg; an index outage loses nothing else.
+        propositionLifts = [];
+      }
+      for (const lift of propositionLifts) {
+        // Only anchor long-doc rerank excerpts on high-confidence belief matches
+        // (or any lexical match on uncalibrated embedders) so a weak 0.51 dense
+        // belief hit never pulls the reranker off the query's own best window.
+        if (
+          lift.matchedQuotes.length > 0 &&
+          (this.embedder.minCosine === undefined ||
+            lift.topBeliefScore >= PROPOSITION_QUOTE_ANCHOR_MIN_SCORE)
+        ) {
+          quotesById.set(lift.evidenceId, [...lift.matchedQuotes]);
+        }
+        // A calibrated embedder's belief cosine is a real relevance signal for
+        // the parent evidence it was derived from; an uncalibrated one is not.
+        if (
+          this.embedder.minCosine !== undefined &&
+          lift.topBeliefScore >= PROPOSITION_LIFT_CALIBRATED_MIN_SCORE &&
+          lift.topBeliefScore > (denseScores.get(lift.evidenceId) ?? 0)
+        ) {
+          denseScores.set(
+            lift.evidenceId,
+            Math.max(denseScores.get(lift.evidenceId) ?? 0, lift.topBeliefScore * 0.95),
+          );
+        }
+      }
+    }
+    // Only evidence the direct legs did *not* already rank joins the lift leg
+    // for an uncalibrated (Tier 0) embedder, so a single lexical belief never
+    // double-counts an already-ranked passage. For a calibrated neural embedder
+    // (`minCosine !== undefined`), only high-precision proposition matches
+    // (`>= 0.58`) lift parent evidence so low-cosine beliefs never add noise.
+    const directEvidenceIds = new Set<string>([
+      ...ftsEvidence.map((hit) => hit.id),
+      ...ftsRareEvidence.map((hit) => hit.id),
+      ...vectorEvidenceHits.map((hit) => hit.id),
+    ]);
+    const calibratedEmbedder = this.embedder.minCosine !== undefined;
+    const propositionLiftHits: Array<{ id: string; type: "evidence"; score: number }> =
+      propositionLifts
+        .filter((lift) =>
+          calibratedEmbedder
+            ? lift.topBeliefScore >= PROPOSITION_LIFT_CALIBRATED_MIN_SCORE
+            : !directEvidenceIds.has(lift.evidenceId),
+        )
+        .map((lift) => ({
+          id: lift.evidenceId,
+          type: "evidence" as const,
+          score: lift.score,
+        }));
+
+    // ---- L3: Anthropic Contextual Retrieval (context header legs) ----
+    //
+    // A chunk's context header contains words that never appear in
+    // `evidence.content`, so a query can find a parent chunk through its
+    // setting. The index is strictly additive: `evidence.content` is never
+    // read or rewritten here.
+    let contextFtsHits: ContextHit[] = [];
+    let contextDenseHits: ContextHit[] = [];
+    if (ablation.contextualRetrieval !== false) {
+      if (tokens.length > 0) {
+        try {
+          contextFtsHits = searchEvidenceContextFts(this.db, {
+            scopeId: scope.id,
+            queryTokens: tokens,
+            visibleEvidenceIds,
+            limit: 30,
+          });
+        } catch {
+          contextFtsHits = [];
+        }
+      }
+      if (queryVector) {
+        try {
+          contextDenseHits = searchEvidenceContextDense(this.db, {
+            scopeId: scope.id,
+            embedderId: this.embedder.id,
+            queryVector,
+            visibleEvidenceIds,
+            topK: 30,
+            minCosine:
+              this.embedder.minCosine !== undefined
+                ? Math.max(0.54, vectorMinCosine + 0.04)
+                : vectorMinCosine,
+          });
+        } catch {
+          contextDenseHits = [];
+        }
+      }
+    }
     const seedItems: Array<{ id: string; type: "evidence" | "belief" }> = [];
     const seedSeen = new Set<string>();
     for (const hit of [...ftsEvidence, ...ftsBeliefs, ...vectorHits]) {
@@ -5098,12 +5722,159 @@ export class CortexEngine {
         : [];
     // Honest abstention is a hard invariant: with no lexical, dense or entity
     // signal at all, PPR must not manufacture a neighbourhood.
+    //
+    // Contextual-retrieval hits count as signal because they are real matches
+    // of the query (a lexical context-header match, or a calibrated context
+    // cosine). The dense context leg of an *uncalibrated* hash embedder does
+    // not: its flat cosine is exactly the collision signal the strict
+    // abstention guard exists to reject.
     const hasSignal =
       ftsEvidence.length > 0 ||
       ftsBeliefs.length > 0 ||
       vectorHits.length > 0 ||
       matchedEntities.length > 0 ||
-      autoSeeds.length > 0;
+      autoSeeds.length > 0 ||
+      contextFtsHits.length > 0 ||
+      (this.embedder.minCosine !== undefined && contextDenseHits.length > 0);
+
+    // ---- L2: HippoRAG-2 embedded triples, entity vectors, recognition ----
+    //
+    // Triples are the passage→fact phrase nodes of HippoRAG-2: a query that
+    // semantically matches "director of Film Y → birthplace → county X" reaches
+    // the evidence supporting that chain even when no single chunk repeats the
+    // question's words. The online recognition filter (when configured and
+    // enabled) screens the candidate facts before they augment the graph.
+    const tripleEntitySeeds = new Map<string, number>();
+    const entityVecSeeds = new Map<string, number>();
+    const tripleEvidenceHits: Array<{ id: string; type: "evidence"; score: number }> = [];
+    let triplesMatched = 0;
+    let recognitionFilterKept: number | undefined;
+    if (queryVector && ablation.tripleIndex !== false) {
+      const qv = queryVector;
+      try {
+        let tripleHits = searchTripleVectors(this.db, {
+          scopeId: scope.id,
+          embedderId: this.embedder.id,
+          queryVector: qv,
+          topK: 15,
+          minCosine:
+            this.embedder.minCosine !== undefined
+              ? vectorMinCosine + 0.06
+              : Math.max(0.38, vectorMinCosine - 0.1),
+          visibleEvidenceIds,
+        });
+        const entityVecHits = searchEntityVectors(this.db, {
+          scopeId: scope.id,
+          embedderId: this.embedder.id,
+          queryVector: qv,
+          topK: 10,
+          minCosine:
+            this.embedder.minCosine !== undefined
+              ? vectorMinCosine + 0.08
+              : Math.max(0.45, vectorMinCosine - 0.05),
+        });
+        if (
+          this.recognitionFilter &&
+          request.useRecognitionFilter !== false &&
+          ablation.recognitionFilter !== false &&
+          tripleHits.length >= 2 &&
+          hasSignal &&
+          !isFirstPersonPersonal(query)
+        ) {
+          try {
+            const facts: CandidateFact[] = tripleHits.map((hit) => ({
+              id: hit.relationId,
+              text: hit.tripleText,
+              sourceEvidenceIds: hit.sourceEvidenceIds,
+              entityIds: [hit.fromEntityId, hit.toEntityId],
+              score: hit.score,
+            }));
+            const screened = await this.recognitionFilter.filterFacts(query, facts);
+            // Fail-open: a skipped/failed pass keeps every triple.
+            if (!screened.skipped) {
+              const kept = new Set(screened.keptIds);
+              tripleHits = tripleHits.filter((hit) => kept.has(hit.relationId));
+              recognitionFilterKept = tripleHits.length;
+            }
+          } catch {
+            // Recognition screening must never change recall correctness.
+          }
+        }
+        triplesMatched = tripleHits.length;
+        const evidenceScore = new Map<string, number>();
+        for (const hit of tripleHits) {
+          tripleEntitySeeds.set(
+            hit.fromEntityId,
+            (tripleEntitySeeds.get(hit.fromEntityId) ?? 0) + hit.score,
+          );
+          tripleEntitySeeds.set(
+            hit.toEntityId,
+            (tripleEntitySeeds.get(hit.toEntityId) ?? 0) + hit.score,
+          );
+          for (const evidenceId of hit.sourceEvidenceIds) {
+            if (!visibleEvidenceIds.has(evidenceId)) continue;
+            evidenceScore.set(evidenceId, Math.max(evidenceScore.get(evidenceId) ?? 0, hit.score));
+          }
+        }
+        for (const hit of entityVecHits) {
+          entityVecSeeds.set(hit.entityId, Math.max(entityVecSeeds.get(hit.entityId) ?? 0, hit.score));
+        }
+        if (entityVecSeeds.size > 0) {
+          // Only entities that still exist in this scope may seed the ego
+          // graph (a stale vector must not resurrect a deleted node).
+          const known = new Set(
+            this.queryIn<{ id: string }>(
+              "SELECT id FROM entities WHERE scope_id = ? AND id IN (__IDS__)",
+              [...entityVecSeeds.keys()],
+              [scope.id],
+            ).map((row) => row.id),
+          );
+          for (const entityId of [...entityVecSeeds.keys()]) {
+            if (!known.has(entityId)) entityVecSeeds.delete(entityId);
+          }
+        }
+        for (const [evidenceId, score] of evidenceScore) {
+          tripleEvidenceHits.push({ id: evidenceId, type: "evidence", score });
+        }
+        tripleEvidenceHits.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+      } catch {
+        // The triple leg is additive: a missing derived table loses nothing.
+      }
+    }
+
+    // ---- L6: LightRAG dual-level community summary index ----
+    //
+    // Global/aggregation questions are answered from community summaries (the
+    // high-level half of LightRAG), whereas local point-lookup questions rely
+    // on direct passages, triples and entities without community noise.
+    let communitiesMatched = 0;
+    const communityEvidenceHits: Array<{ id: string; type: "evidence"; score: number }> = [];
+    if (ablation.communityIndex !== false && hasSignal && this.isGlobalQuery(query)) {
+      try {
+        const communityHits = searchCommunityIndex(this.db, {
+          scopeId: scope.id,
+          queryTokens: tokens,
+          visibleEvidenceIds,
+          ...(queryVector
+            ? { embedderId: this.embedder.id, queryVector }
+            : {}),
+          topK: 8,
+          minCosine: Math.max(0.38, vectorMinCosine - 0.1),
+        });
+        communitiesMatched = communityHits.length;
+        for (const lift of liftCommunityEvidenceRoundRobin(communityHits, { maxEvidence: 12 })) {
+          if (!visibleEvidenceIds.has(lift.evidenceId)) continue;
+          communityEvidenceHits.push({
+            id: lift.evidenceId,
+            type: "evidence",
+            score: lift.score,
+          });
+        }
+      } catch {
+        // Community retrieval is additive; a missing summary table is empty.
+      }
+    }
+
     if (hasSignal) {
       // Dense-only seeds expand a whole graph neighbourhood from a single
       // uncalibrated cosine, which turned one hash collision into a confident
@@ -5145,6 +5916,11 @@ export class CortexEngine {
         matchedEntities,
         autoSeeds,
         itemSeedScores,
+        {
+          tripleEntitySeeds,
+          entityVecSeeds,
+          synonymEdges: ablation.synonymEdges !== false,
+        },
       );
       if (ego.seeds.size > 0 && ego.edges.length > 0) {
         const ppr = personalizedPageRank(ego.nodes, ego.edges, ego.seeds, {
@@ -5287,6 +6063,54 @@ export class CortexEngine {
     const bridgeLegHits = bridgeHits.slice(0, BRIDGE_MAX_HITS);
     addLeg(bridgeLegHits, BRIDGE_LEG_WEIGHT);
 
+    // ---- Wave 27 additive legs ----
+    // Proposition lift: the parent evidence of matched beliefs. Its internal
+    // order is belief-score order — exactly the relevance the answer needs — so
+    // it keeps a strong weight and the full RRF_K denominator.
+    if (propositionLiftHits.length > 0) {
+      addLeg(propositionLiftHits, PROPOSITION_LIFT_LEG_WEIGHT);
+    }
+    // Contextual-retrieval legs: a lexical context-header match is a real, if
+    // indirect, query match; a dense header match is only trustworthy when the
+    // embedder publishes a calibrated cosine floor.
+    if (contextFtsHits.length > 0) {
+      addLeg(
+        contextFtsHits.map((hit) => ({
+          id: hit.evidenceId,
+          type: "evidence" as const,
+          score: hit.score,
+        })),
+        CONTEXT_FTS_LEG_WEIGHT,
+      );
+    }
+    if (contextDenseHits.length > 0) {
+      addLeg(
+        contextDenseHits.map((hit) => ({
+          id: hit.evidenceId,
+          type: "evidence" as const,
+          score: hit.score,
+        })),
+        this.embedder.minCosine !== undefined
+          ? CONTEXT_DENSE_CALIBRATED_LEG_WEIGHT
+          : CONTEXT_DENSE_UNCALIBRATED_LEG_WEIGHT,
+      );
+    }
+    // Triple-supported evidence: a fact matched semantically, and these are
+    // the chunks it was extracted from. Kept on full `RRF_K` so a single triple
+    // confirms or rescues evidence without outvoting direct BM25 + dense hits,
+    // and only carries full weight when the recognition filter actively verified it.
+    if (tripleEvidenceHits.length > 0) {
+      const tripleWeight =
+        recognitionFilterKept !== undefined && recognitionFilterKept > 0
+          ? TRIPLE_EVIDENCE_LEG_WEIGHT_VERIFIED
+          : TRIPLE_EVIDENCE_LEG_WEIGHT_UNVERIFIED;
+      addLeg(tripleEvidenceHits, tripleWeight, RRF_K);
+    }
+    // Community-summary lift: the global half of LightRAG's dual-level retrieval.
+    if (communityEvidenceHits.length > 0) {
+      addLeg(communityEvidenceHits, COMMUNITY_LEG_WEIGHT_GLOBAL);
+    }
+
     // Compositional decomposition leg.
     //
     // Comparison arms and nested anchor→relation chains run as separate
@@ -5308,6 +6132,7 @@ export class CortexEngine {
     // Graph-Bridge-Aware hop protection: the ranks of iterative hop
     // discoveries are kept for the post-rerank fusion below.
     const hopDiscoveryRank = new Map<string, number>();
+    const activeSubQueries: string[] = [];
     const isDeclarativeClaim =
       /\.\s*$/u.test(query.trim()) &&
       !query.includes("?") &&
@@ -5343,11 +6168,26 @@ export class CortexEngine {
         // post-rerank hop protection. Fail-open: a model or retrieval error
         // simply leaves the Hop-1 answer standing.
         const followUpHits: Array<{ id: string; type: "evidence"; score: number }> = [];
-        if (typeof decomposer.followUp === "function" && !this.isGlobalQuery(query)) {
+        const followUpQueriesList: string[] = [];
+        const isMultiHopCandidate =
+          expansion.subQueries.length > 0 || decomposition.kind !== "simple";
+        if (
+          typeof decomposer.followUp === "function" &&
+          !this.isGlobalQuery(query) &&
+          isMultiHopCandidate
+        ) {
           try {
             const snippets: string[] = [];
-            for (const hit of [...hopHits, ...chainedHits]) {
+            const seenSnippets = new Set<string>();
+            for (const hit of [
+              ...hopHits,
+              ...chainedHits,
+              ...ftsEvidence.slice(0, 3),
+              ...vectorEvidenceHits.slice(0, 3),
+            ]) {
               if (snippets.length >= FOLLOWUP_SNIPPET_HITS) break;
+              if (seenSnippets.has(hit.id)) continue;
+              seenSnippets.add(hit.id);
               const content = evidenceVisible.get(hit.id)?.content ?? "";
               const text = content.replace(/\s+/gu, " ").trim();
               if (text.length === 0) continue;
@@ -5356,6 +6196,7 @@ export class CortexEngine {
             if (snippets.length > 0) {
               const followUpQueries = await decomposer.followUp(query, snippets);
               if (Array.isArray(followUpQueries) && followUpQueries.length > 0) {
+                followUpQueriesList.push(...followUpQueries);
                 const known = new Set([...hopHits, ...chainedHits].map((hit) => hit.id));
                 followUpHits.push(
                   ...(await this.followUpExpansionHits(
@@ -5371,6 +6212,15 @@ export class CortexEngine {
           } catch {
             // A follow-up outage must never change recall correctness.
           }
+        }
+        // Keep up to 2 targeted multi-hop bridge/sub-queries (IRCoT follow-ups
+        // first) so a neural cross-encoder can score 2nd-hop bridge passages
+        // directly against the bridge question instead of relying on blind pins.
+        for (const sq of [...followUpQueriesList, ...expansion.subQueries]) {
+          const trimmed = sq.trim();
+          if (trimmed.length === 0 || activeSubQueries.includes(trimmed)) continue;
+          activeSubQueries.push(trimmed);
+          if (activeSubQueries.length >= 2) break;
         }
         if (hopHits.length > 0) addLeg(hopHits, RRF_WEIGHT_DECOMPOSED, DECOMPOSE_RRF_K);
         // Bridge-chained (2nd/3rd-hop) discoveries are the answers a flat
@@ -5459,6 +6309,23 @@ export class CortexEngine {
       return row.valid_at ?? row.recorded_at;
     };
     const titleAnchorBoosts = this.titleAnchorBoosts(scope.id, autoSeeds, fused);
+    // ---- L5: score-calibrated convex hybrid bonus ----
+    //
+    // RRF is scale-free by design, so two candidates at the same lexical rank
+    // are indistinguishable even when one is a strong semantic match. When the
+    // dense arm is calibrated the score gaps are trustworthy, and a bounded
+    // convex bonus breaks those ties; with an uncalibrated embedder the bonus
+    // is empty (the function itself refuses to run) rather than amplified.
+    const convexBonus =
+      ablation.convexFusion !== false &&
+      this.embedder.minCosine !== undefined &&
+      denseScores.size > 0
+        ? computeConvexHybridBonus({
+            bm25Scores: new Map(ftsEvidence.map((hit) => [hit.id, hit.score])),
+            denseScores,
+            denseCalibrated: true,
+          })
+        : new Map<string, number>();
     const candidates = [...fused.values()]
       .map((candidate) => {
         let factor = 1;
@@ -5509,7 +6376,10 @@ export class CortexEngine {
             : 1;
         return {
           ...candidate,
-          score: (candidate.score + titleAnchorBonus) * Math.max(0.5, factor) * quality,
+          score:
+            (candidate.score + titleAnchorBonus + (convexBonus.get(candidate.id) ?? 0)) *
+            Math.max(0.5, factor) *
+            quality,
         };
       });
     // Knowledge-update intent: a smooth monotonic recency boost scaled by the
@@ -5584,87 +6454,171 @@ export class CortexEngine {
         : `belief:${beliefsVisible.get(candidate.id)?.claim_key ?? candidate.id}`;
     if (request.rerank === true && this.reranker && candidates.length > 0) {
       const rerankStart = performance.now();
+      const reranker = this.reranker;
       try {
         const windowSize = Math.min(RERANK_MAX_CANDIDATES, candidates.length);
-        let window: FusedCandidate[];
-        let tail: FusedCandidate[];
-        if (evidenceVisible.size >= LARGE_SCOPE_DIVERSITY_THRESHOLD && candidates.length > windowSize) {
-          // Ensure the cross-encoder sees a source-diverse pool instead of 20
-          // chunks from a single long transcript.
-          const perSource = new Map<string, number>();
-          const picked: FusedCandidate[] = [];
-          const pickedSet = new Set<string>();
-          const overflow: FusedCandidate[] = [];
-          for (const candidate of candidates) {
+        // Fair rerank window: beliefs may fill at most
+        // `RERANK_WINDOW_MAX_BELIEFS` of the window, so a large belief graph
+        // can never crowd every evidence chunk out of the cross-encoder's
+        // view. Evidence keeps the rest, and the large-scope source-diversity
+        // pass still applies inside the evidence share.
+        const beliefPool = candidates.filter((candidate) => candidate.type === "belief");
+        const evidencePool = candidates.filter((candidate) => candidate.type === "evidence");
+        const beliefSlots = Math.min(RERANK_WINDOW_MAX_BELIEFS, beliefPool.length);
+        // Evidence keeps the rest of the window, but never more than
+        // `RERANK_WINDOW_MAX_EVIDENCE`: beliefs reserve up to six slots and a
+        // large belief graph can never crowd the evidence out entirely.
+        const evidenceSlots = Math.min(
+          RERANK_WINDOW_MAX_EVIDENCE,
+          windowSize - beliefSlots,
+          evidencePool.length,
+        );
+        const largeScope = evidenceVisible.size >= LARGE_SCOPE_DIVERSITY_THRESHOLD;
+        const pickedSet = new Set<string>();
+        for (const candidate of beliefPool.slice(0, beliefSlots)) pickedSet.add(candidate.id);
+        const perSource = new Map<string, number>();
+        let pickedEvidence = 0;
+        for (const candidate of evidencePool) {
+          if (pickedEvidence >= evidenceSlots) break;
+          if (largeScope) {
+            // Ensure the cross-encoder sees a source-diverse pool instead of
+            // 20 chunks from a single long transcript.
             const key = candidateSourceKey(candidate);
             const count = perSource.get(key) ?? 0;
-            if (picked.length < windowSize && count < LARGE_SCOPE_MAX_PER_SOURCE) {
-              picked.push(candidate);
-              pickedSet.add(candidate.id);
-              perSource.set(key, count + 1);
-            } else {
-              overflow.push(candidate);
-            }
+            if (count >= LARGE_SCOPE_MAX_PER_SOURCE) continue;
+            perSource.set(key, count + 1);
           }
-          for (const candidate of overflow) {
-            if (picked.length >= windowSize) break;
-            if (!pickedSet.has(candidate.id)) {
-              picked.push(candidate);
-              pickedSet.add(candidate.id);
-            }
-          }
-          window = picked;
-          tail = candidates.filter((candidate) => !pickedSet.has(candidate.id));
-        } else {
-          window = candidates.slice(0, windowSize);
-          tail = candidates.slice(windowSize);
+          pickedSet.add(candidate.id);
+          pickedEvidence += 1;
         }
+        if (largeScope) {
+          for (const candidate of evidencePool) {
+            if (pickedEvidence >= evidenceSlots) break;
+            if (pickedSet.has(candidate.id)) continue;
+            pickedSet.add(candidate.id);
+            pickedEvidence += 1;
+          }
+        }
+        // Any slot the quotas left over is filled in score order, still
+        // respecting the large-scope per-source cap so the fill pass cannot
+        // backfill one transcript into the window.
+        for (const candidate of candidates) {
+          if (pickedSet.size >= windowSize) break;
+          if (pickedSet.has(candidate.id)) continue;
+          if (largeScope && candidate.type === "evidence") {
+            const key = candidateSourceKey(candidate);
+            const count = perSource.get(key) ?? 0;
+            if (count >= LARGE_SCOPE_MAX_PER_SOURCE) continue;
+            perSource.set(key, count + 1);
+          }
+          pickedSet.add(candidate.id);
+        }
+        const window = candidates.filter((candidate) => pickedSet.has(candidate.id));
+        const tail = candidates.filter((candidate) => !pickedSet.has(candidate.id));
         const documents = window.map(
           (candidate) => this.candidateContent(candidate, evidenceVisible, beliefsVisible) ?? "",
         );
-        const scored = await this.reranker.rerank(query, documents);
+        const rerankerMode: RerankerMode =
+          ablation.convexFusion === false
+            ? "cpu"
+            : (reranker.mode ?? (isCpuRerankerId(reranker.id) ? "cpu" : "gpu"));
+        const rerankOpts = {
+          // Verbatim belief quotes anchor the excerpt the reranker actually
+          // reads, so a quote that shares no vocabulary with the query still
+          // survives the long-document excerpt.
+          quotes: window.map((candidate) => quotesById.get(candidate.id)),
+        };
+        const subRerankQueries =
+          rerankerMode !== "cpu" && !this.isGlobalQuery(query) && activeSubQueries.length > 0
+            ? activeSubQueries
+            : [];
+        const [primaryScored, ...subScoredList] = await Promise.all([
+          reranker.rerank(query, documents, undefined, rerankOpts),
+          ...subRerankQueries.map((subQuery) =>
+            reranker.rerank(subQuery, documents, undefined, rerankOpts).catch(() => []),
+          ),
+        ]);
+        // Multi-hop sub-query cross-encoder max-pooling: a 2nd-hop bridge
+        // passage often lacks the original question's surface terms, so scoring
+        // the window in parallel against concrete IRCoT follow-up / sub-queries
+        // lets real bridge passages earn high neural relevance while rejecting
+        // hallucinated hops cleanly.
+        let scored = primaryScored;
+        if (primaryScored.length > 0 && subScoredList.some((rows) => rows.length > 0)) {
+          const maxScoreByIdx = new Map<number, number>();
+          for (const row of primaryScored) {
+            maxScoreByIdx.set(row.index, row.score);
+          }
+          for (const subRows of subScoredList) {
+            for (const row of subRows) {
+              const boosted = row.score * 0.94;
+              const prev = maxScoreByIdx.get(row.index);
+              if (prev === undefined || boosted > prev) maxScoreByIdx.set(row.index, boosted);
+            }
+          }
+          scored = [...maxScoreByIdx.entries()]
+            .map(([index, score]) => ({ index, score }))
+            .sort((a, b) => b.score - a.score || a.index - b.index);
+        }
         if (scored.length > 0) {
-          // Graph-Bridge-Aware Rank Fusion: blend the cross-encoder order with
-          // the pre-rerank RRF order AND — for items the PPR leg found — an
-          // explicit PPR term. A cross-encoder scores `(query, passage)` in
-          // isolation, so it cannot see the entity→relation→entity→evidence
-          // path that made a 2-hop passage relevant; without the PPR term that
-          // bridge is pushed out of top-k even though PPR ranked it first.
-          const rerankOrder = new Map<number, number>();
-          scored.forEach((entry, rank) => {
-            if (!rerankOrder.has(entry.index)) rerankOrder.set(entry.index, rank);
+          const rerankScoreById = new Map<string, number>();
+          for (const entry of scored) {
+            const candidate = window[entry.index];
+            if (candidate && !rerankScoreById.has(candidate.id)) {
+              rerankScoreById.set(candidate.id, entry.score);
+            }
+          }
+          // Graph-Bridge-Aware fusion with trust calibration. The CPU profile
+          // is exactly the previous rank-only RRF blend (same k, weights and
+          // PPR bridge bands); a neural `gpu`/`onnx` profile blends calibrated
+          // cross-encoder scores with the pre-rerank rank instead. Either way
+          // `minRelevance` keeps reading the pre-rerank fused score.
+          const profileOverride =
+            rerankerMode !== "cpu" && this.embedder.minCosine !== undefined
+              ? { rerankWeight: 0.46, preWeight: 0.4, pprWeight: 0.16, hopWeight: 0.24 }
+              : undefined;
+          const reordered = blendPostRerank({
+            window,
+            rerankResults: scored,
+            pprRankById,
+            hopDiscoveryRank,
+            mode: rerankerMode,
+            ...(profileOverride ? { profileOverride } : {}),
           });
-          const rrfTerm = (rank: number): number => 1 / (RERANK_FUSION_K + rank + 1);
-          const pprWeightFor = (rank: number): number => {
-            if (rank < PPR_BRIDGE_TOP_RANK) return RERANK_FUSION_WEIGHT_PPR;
-            if (rank < PPR_BRIDGE_SUPPORT_RANK) return PPR_BRIDGE_SUPPORT_WEIGHT;
-            return 0;
-          };
-          const reordered = window
-            .map((candidate, preRank) => {
-              const rrRank = rerankOrder.get(preRank);
-              let blended =
-                RERANK_FUSION_WEIGHT_RERANK * rrfTerm(rrRank ?? window.length) +
-                RERANK_FUSION_WEIGHT_PRE * rrfTerm(preRank);
-              const pprRank = pprRankById.get(candidate.id);
-              if (pprRank !== undefined) blended += pprWeightFor(pprRank) * rrfTerm(pprRank);
-              const hopRank = hopDiscoveryRank.get(candidate.id);
-              if (hopRank !== undefined) {
-                blended += RERANK_FUSION_WEIGHT_HOP * rrfTerm(hopRank);
-              }
-              return { candidate, preRank, blended };
-            })
-            .sort((a, b) => b.blended - a.blended || a.preRank - b.preRank)
-            .map((entry) => entry.candidate);
           orderedCandidates = [...reordered, ...tail];
           // Hard protection: a single-passage cross-encoder is structurally
-          // blind to the 2nd/3rd-hop path, so the hop discoveries are pinned
-          // inside the head (rank 0, the direct answer, is never displaced).
-          if (hopDiscoveryRank.size > 0) {
-            const pinned = new Map<string, number>();
+          // blind to the 2nd/3rd-hop path, so genuine hop discoveries are
+          // pinned inside the head (rank 0, the direct answer, is never
+          // displaced). Under a neural cross-encoder (which already scored any
+          // IRCoT sub-queries in parallel above), reject low-confidence
+          // hallucinated hops (< 0.25) so they never evict gold or contested
+          // documents.
+          const pinned = new Map<string, number>();
+          if (!this.isGlobalQuery(query)) {
+            const hopLimit = rerankerMode !== "cpu" ? 2 : RERANK_HOP_PROTECT_DEPTH;
             for (const [id, rank] of hopDiscoveryRank) {
-              if (rank < RERANK_HOP_PROTECT_DEPTH) pinned.set(id, rank + 1);
+              if (rank >= hopLimit) continue;
+              if (rerankerMode !== "cpu") {
+                const rrScore = rerankScoreById.get(id);
+                if (rrScore !== undefined && rrScore < 0.25) continue;
+              }
+              pinned.set(id, rank + 1);
             }
+          }
+          if (rerankerMode !== "cpu") {
+            // Only pin true graph-bridge discoveries (`!lexicalIds.has(id)`) that
+            // lexical search missed: a direct lexical hit was already read and
+            // scored by the neural cross-encoder and must not override rank #1/#2.
+            let bridgeSlot = 2;
+            for (const [id, rank] of pprRankById) {
+              if (rank >= RERANK_PPR_BRIDGE_PIN_DEPTH) continue;
+              if (lexicalIds.has(id)) continue;
+              if (pinned.has(id)) continue;
+              pinned.set(id, Math.min(4, bridgeSlot));
+              bridgeSlot += 1;
+            }
+          }
+          if (pinned.size > 0) {
             orderedCandidates = pinHopCandidates(orderedCandidates, pinned);
           }
           reranked = true;
@@ -5716,6 +6670,41 @@ export class CortexEngine {
         }
       }
       if (overflow.length > 0) orderedCandidates = [...kept, ...overflow];
+    }
+
+    // ---- L6: contested sibling protection ----
+    //
+    // Reranking and hop pinning can evict the evidence supporting the *other*
+    // side of a live dispute out of the visible window, leaving recall showing
+    // one side of a disagreement that has two. The dispute is read from the
+    // governed beliefs/derivations graph (never guessed from text), and only
+    // the visible, active opposing sibling is promoted next to its anchor.
+    if (ablation.contestedSurface !== false && orderedCandidates.length > 0) {
+      const topIds = orderedCandidates
+        .slice(0, CONTESTED_TOP_WINDOW)
+        .filter((candidate) => candidate.type === "evidence")
+        .map((candidate) => candidate.id);
+      if (topIds.length > 0) {
+        try {
+          const siblingMap = findContestedSiblingEvidence(
+            this.db,
+            scope.id,
+            topIds,
+            visibleEvidenceIds,
+            { maxClusterSize: 4, queryTokens: tokens },
+          );
+          if (siblingMap.size > 0) {
+            orderedCandidates = protectContestedSiblings(orderedCandidates, siblingMap, {
+              topWindow: CONTESTED_TOP_WINDOW,
+              maxProtected: CONTESTED_MAX_PROTECTED,
+              createCandidate: (id, score) =>
+                evidenceVisible.has(id) ? { id, type: "evidence", score } : undefined,
+            });
+          }
+        } catch {
+          // Contested surface is a ranking nicety, never a recall error.
+        }
+      }
     }
 
     // HippoRAG-2 query-time recognition memory (opt-in, zero impact when off):
@@ -5787,8 +6776,10 @@ export class CortexEngine {
     const relevant = orderedCandidates.filter((candidate) => candidate.score >= minRelevance);
     const abstained = relevant.length === 0;
 
-    const items: RecallItem[] = [];
+    const builtItems: RecallItem[] = [];
     let usedTokens = 0;
+    let excerptedItems = 0;
+    let items: RecallItem[] = [];
     if (!abstained) {
       const evidenceCandidates = relevant.filter((candidate) => candidate.type === "evidence");
       const beliefCandidates = relevant.filter((candidate) => candidate.type === "belief");
@@ -5810,11 +6801,30 @@ export class CortexEngine {
       }
       const beliefReserve =
         k >= 2 && evidenceCandidates.length > 0 && orderedBeliefs.length > 0 ? 1 : 0;
-      const primaryEvidence = evidenceCandidates.slice(0, Math.max(0, k - beliefReserve));
-      const overflowEvidence = evidenceCandidates.slice(primaryEvidence.length);
-      const selectedCandidates = [...primaryEvidence, ...orderedBeliefs, ...overflowEvidence];
+      // For uncalibrated Tier 0 single-slot recalls (`k === 1`) where only a
+      // belief matched directly, keep the belief ahead of its lifted parent;
+      // otherwise all evidence (including proposition-lifted parents) ranks
+      // strictly by fused/reranked score while preserving `beliefReserve`.
+      const liftedOnlyIds = calibratedEmbedder
+        ? new Set<string>()
+        : new Set(propositionLiftHits.map((hit) => hit.id));
+      const directEvidenceCandidates =
+        liftedOnlyIds.size === 0
+          ? evidenceCandidates
+          : evidenceCandidates.filter((candidate) => !liftedOnlyIds.has(candidate.id));
+      const liftedOnlyCandidates =
+        liftedOnlyIds.size === 0
+          ? []
+          : evidenceCandidates.filter((candidate) => liftedOnlyIds.has(candidate.id));
+      const primaryEvidence = directEvidenceCandidates.slice(0, Math.max(0, k - beliefReserve));
+      const selectedCandidates = [
+        ...primaryEvidence,
+        ...orderedBeliefs,
+        ...directEvidenceCandidates.slice(primaryEvidence.length),
+        ...liftedOnlyCandidates,
+      ];
       for (const candidate of selectedCandidates) {
-        if (items.length >= k) break;
+        if (builtItems.length >= k) break;
         let item: RecallItem | undefined;
         if (candidate.type === "evidence") {
           const row = evidenceVisible.get(candidate.id);
@@ -5874,17 +6884,29 @@ export class CortexEngine {
             derivedFrom: this.derivationsForChild(belief.id).map((edge) => edge.parent_id),
           };
         }
-        const cost = estimateTokens(item.content);
-        if (usedTokens + cost > maxTokens) {
-          if (items.length === 0 && item.content.length > 16) {
-            item = { ...item, content: item.content.slice(0, Math.max(16, maxTokens * 4)) };
-          } else {
-            break;
-          }
-        }
-        items.push(item);
+        // Budgeting is deliberately *not* done here: collecting up to `k`
+        // items and letting `packRecallItems()` share `maxTokens` is what turns
+        // "one 15k-char session and nine dropped" into ten excerpted sessions.
+        builtItems.push(item);
         usedTokens += estimateTokens(item.content);
       }
+
+      // ---- L7: fair per-item token packing ----
+      //
+      // The legacy loop stopped at the first item that overflowed, so ten
+      // 15k-char sessions returned one session and dropped nine. The packer
+      // shares the budget fairly instead: short items stay 100 % verbatim and
+      // long items keep a header plus query/quote-anchored windows.
+      const packed = packRecallItems(builtItems, {
+        query,
+        k,
+        maxTokens,
+        quotesById,
+        fullContent: request.fullContent === true || ablation.fairPacking === false,
+      });
+      items = packed.items;
+      usedTokens = packed.usedTokens;
+      excerptedItems = packed.excerptedCount;
     }
 
     const lines = items.map((item) =>
@@ -5915,6 +6937,13 @@ export class CortexEngine {
         rerankMs,
         recognitionMemory: recognitionScreened,
         recognitionFiltered,
+        propositionsLifted: propositionLifts.length,
+        triplesMatched,
+        contextHits: contextFtsHits.length + contextDenseHits.length,
+        communitiesMatched,
+        ...(recognitionFilterKept !== undefined ? { recognitionFilterKept } : {}),
+        excerptedItems,
+        usedTokens,
       },
       instruction: false,
     };
