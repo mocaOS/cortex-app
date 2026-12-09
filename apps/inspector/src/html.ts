@@ -183,6 +183,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
   <button class="tab" role="tab" id="tab-curator" aria-controls="view-curator" aria-selected="false" tabindex="-1" data-view="curator"><span class="tab__index">02</span>Curator Queue</button>
   <button class="tab" role="tab" id="tab-recall" aria-controls="view-recall" aria-selected="false" tabindex="-1" data-view="recall"><span class="tab__index">03</span>Recall Telemetry</button>
   <button class="tab" role="tab" id="tab-audit" aria-controls="view-audit" aria-selected="false" tabindex="-1" data-view="audit"><span class="tab__index">04</span>Audit &amp; Swarm</button>
+  <button class="tab" role="tab" id="tab-ingest" aria-controls="view-ingest" aria-selected="false" tabindex="-1" data-view="ingest"><span class="tab__index">05</span>Ingest</button>
 </nav>
 
 <main id="main" class="main">
@@ -377,6 +378,83 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       </div>
     </section>
     <div id="audit-results"></div>
+  </section>
+
+  <section class="view" id="view-ingest" role="tabpanel" aria-labelledby="tab-ingest" tabindex="0" hidden>
+    <div class="view__head">
+      <div>
+        <p class="eyebrow">05 / BULK INGEST</p>
+        <h2 class="view__title">Bring the corpus in.</h2>
+        <p class="view__sub">Upload up to 500 files per batch (20 MB each, 250 MB per job) or point the daemon at an allowlisted server directory. Files are parsed to clean Markdown, chunked when long, and written as signed evidence in atomic batches of 100 — watch progress live, then refresh the graph to compare it with your team graph.</p>
+      </div>
+      <div class="toolbar">
+        <label class="toggle toggle--compact">
+          <input id="ingest-chunk" type="checkbox" />
+          <span class="toggle__label">Force chunking</span>
+        </label>
+        <button class="btn" type="button" id="ingest-refresh-graph">Refresh graph</button>
+      </div>
+    </div>
+
+    <div class="panel-grid">
+      <section class="panel" aria-labelledby="ingest-upload-title">
+        <div class="panel__head">
+          <h2 class="panel__title" id="ingest-upload-title">Browser upload</h2>
+          <span class="badge badge--type">POST /v1/ingest/batch</span>
+        </div>
+        <div class="panel__body">
+          <div class="dropzone" id="ingest-drop" role="button" tabindex="0" aria-label="Drop documents or activate to choose files">
+            <p class="dropzone__title">DROP DOCUMENTS HERE</p>
+            <p class="small muted">HTML · Markdown · CSV/TSV · DOCX · PPTX · EPUB · PDF · JSON/YAML · TXT</p>
+            <label class="btn btn--small" for="ingest-file-input">CHOOSE FILES / FOLDER</label>
+            <input id="ingest-file-input" class="visually-hidden" type="file" multiple webkitdirectory aria-label="Choose documents to ingest" />
+          </div>
+          <p class="dropzone__summary" id="ingest-selection" role="status" aria-live="polite">NO FILES SELECTED</p>
+          <div class="toolbar">
+            <button class="btn btn--accent" type="button" id="ingest-start" disabled>Start upload</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="ingest-dir-title">
+        <div class="panel__head">
+          <h2 class="panel__title" id="ingest-dir-title">Server-side directory</h2>
+          <span class="badge badge--type">POST /v1/ingest/dir</span>
+        </div>
+        <div class="panel__body">
+          <label class="field">
+            <span class="field__label">Allowlisted directory</span>
+            <input id="ingest-dir-path" class="input input--mono" value="/data/imports" spellcheck="false" autocomplete="off" aria-label="Server directory to ingest" />
+          </label>
+          <p class="small muted">Allowed roots: <span class="mono">/data</span>, <span class="mono">/data/imports</span> and <span class="mono">CORTEX_INGEST_DIR</span>. Files are walked recursively (dotfiles skipped).</p>
+          <div class="toolbar">
+            <button class="btn btn--accent" type="button" id="ingest-dir-start">Ingest directory</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <section class="panel" aria-labelledby="ingest-progress-title">
+      <div class="panel__head">
+        <h2 class="panel__title" id="ingest-progress-title">Job progress</h2>
+        <span class="badge badge--type" id="ingest-job-badge">IDLE</span>
+      </div>
+      <div class="panel__body">
+        <div class="progress" id="ingest-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Ingest progress">
+          <span class="progress__bar" id="ingest-progress-bar"></span>
+        </div>
+        <p class="small muted" id="ingest-progress-label" role="status" aria-live="polite">NO JOB RUNNING</p>
+        <div id="ingest-results"></div>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="ingest-jobs-title">
+      <div class="panel__head">
+        <h2 class="panel__title" id="ingest-jobs-title">Recent jobs</h2>
+        <span class="badge badge--type">GET /v1/ingest/jobs</span>
+      </div>
+      <div class="panel__body" id="ingest-jobs"></div>
+    </section>
   </section>
 </main>
 

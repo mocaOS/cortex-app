@@ -58,19 +58,20 @@ describe("renderInspectorHtml", () => {
     expect(html.trimEnd().endsWith("</html>")).toBe(true);
   });
 
-  test("contains all four interactive views and tab controls", () => {
+  test("contains all five interactive views and tab controls", () => {
     const html = renderInspectorHtml({ nonce: "nonce-views" });
-    for (const view of ["graph", "curator", "recall", "audit"]) {
+    for (const view of ["graph", "curator", "recall", "audit", "ingest"]) {
       expect(html).toContain(`id="view-${view}"`);
       expect(html).toContain(`data-view="${view}"`);
       expect(html).toContain(`aria-controls="view-${view}"`);
     }
     expect(html).toContain('role="tablist"');
-    expect((html.match(/<section class="view[^"]*" id="view-/gu) ?? []).length).toBe(4);
+    expect((html.match(/<section class="view[^"]*" id="view-/gu) ?? []).length).toBe(5);
     expect(html).toContain('id="provenance-body"');
     expect(html).toContain('id="curator-groups"');
     expect(html).toContain('id="recall-results"');
     expect(html).toContain('id="audit-results"');
+    expect(html).toContain('id="ingest-results"');
   });
 
   test("references every Cortex v2 HTTP route it uses", () => {

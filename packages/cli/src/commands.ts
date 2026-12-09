@@ -8,9 +8,9 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, statSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, join, relative, resolve, sep } from "node:path";
 
 import {
   CortexEngine,
@@ -384,6 +384,7 @@ Commands:
   worker                      Drain governed work orders with CORTEX_BUILDER_*
   ingest-git <repoPath>       Feed a git repository into signed evidence
   ingest-file <filePath>      Parse HTML/CSV/DOCX/PPTX/EPUB/PDF/JSON/YAML into evidence
+  ingest-dir <dirPath>        Recursively import a document tree as evidence
   watch-dir <dirPath>         Feed a directory once (--once) or continuously
   export-md <outDir>          Export the scope as an OKF v0.2 Markdown vault
   import-v1 <zipOrDir>        Import a Cortex v1 library losslessly
@@ -444,6 +445,12 @@ Sync options:
 Ingest-file options:
   --chunk                     Force structural chunking (auto above 2000 chars)
   --work-orders               Enqueue extract_graph work orders per chunk
+
+Ingest-dir options:
+  --chunk                     Force structural chunking (auto above 2000 chars)
+  --work-orders               Enqueue extract_graph work orders per evidence record
+  --scope <id>                Target scope (default scope:private or CORTEX_SCOPE)
+  Directory defaults to CORTEX_INGEST_DIR when the positional is omitted.
 
 Showcase options:
   --port <n> --host <addr>    Launcher bind address (default 127.0.0.1:8787)
@@ -1632,6 +1639,237 @@ function byteLengthLabel(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
+/** Document extensions `cortex ingest-dir` imports recursively. */
+const INGEST_DIR_EXTENSIONS: ReadonlySet<string> = new Set([
+  "md",
+  "mdx",
+  "txt",
+  "rst",
+  "html",
+  "htm",
+  "csv",
+  "tsv",
+  "docx",
+  "pptx",
+  "epub",
+  "pdf",
+  "json",
+  "yaml",
+  "yml",
+]);
+
+/** Directories skipped while walking an import tree. */
+const INGEST_DIR_SKIP_DIRS: ReadonlySet<string> = new Set([
+  ".git",
+  ".cortex",
+  ".next",
+  "dist",
+  "node_modules",
+]);
+
+/** `recordEvidenceBatch()` group size used by `ingest-dir`. */
+const INGEST_DIR_BATCH_SIZE = 100;
+
+/**
+ * Recursively collect importable files under `root`, sorted for a
+ * deterministic sync order. Symlinks and hidden directories are skipped.
+ */
+export function collectIngestDirFiles(root: string): string[] {
+  const files: string[] = [];
+  const visit = (dir: string): void => {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name.startsWith(".") || INGEST_DIR_SKIP_DIRS.has(entry.name)) continue;
+        visit(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const dot = entry.name.lastIndexOf(".");
+      if (dot < 0) continue;
+      if (!INGEST_DIR_EXTENSIONS.has(entry.name.slice(dot + 1).toLowerCase())) continue;
+      files.push(full);
+    }
+  };
+  visit(root);
+  files.sort();
+  return files;
+}
+
+interface IngestDirFailure {
+  path: string;
+  error: string;
+}
+
+/**
+ * `cortex ingest-dir <dirPath>` — recursively import a whole document tree
+ * (markdown vault, shared drive, `scp`-ed `docs/` folder) as signed Evidence.
+ *
+ * Every supported file is normalized through `parseDocument()`, optionally
+ * structurally chunked, and written through `recordEvidenceBatch()` in groups
+ * of 100 so a large import is one embedding pass per group instead of one per
+ * file. One unreadable file never aborts the run: it is reported in `failed`.
+ */
+export async function commandIngestDir(
+  args: ParsedInvocation,
+  ctx: CliContext,
+): Promise<CommandOutcome> {
+  const dirArg =
+    args.positionals[0] ??
+    flag(args, "path", "dir-path") ??
+    ctx.env.CORTEX_INGEST_DIR;
+  if (!dirArg) {
+    throw new UsageError("ingest-dir requires <dirPath> (or CORTEX_INGEST_DIR)");
+  }
+  const dirPath = resolve(dirArg);
+  let isDirectory = false;
+  try {
+    isDirectory = statSync(dirPath).isDirectory();
+  } catch {
+    isDirectory = false;
+  }
+  if (!isDirectory) throw new UsageError(`ingest-dir cannot read directory ${dirPath}`);
+
+  const started = Date.now();
+  const files = collectIngestDirFiles(dirPath);
+  const forceChunk = bool(args, "chunk");
+  const wantWorkOrders = bool(args, "work-orders");
+  const inputs: EvidenceInput[] = [];
+  const failures: IngestDirFailure[] = [];
+  let filesParsed = 0;
+  let chunksCreated = 0;
+
+  for (const filePath of files) {
+    try {
+      const bytes = readFileSync(filePath);
+      const filename = basename(filePath);
+      const parsed = await parseDocument(bytes, filename, {
+        ...(ctx.env.DOCLING_SERVICE_URL ? { doclingUrl: ctx.env.DOCLING_SERVICE_URL } : {}),
+      });
+      if (parsed.markdown.trim().length === 0) {
+        failures.push({ path: filePath, error: "produced no readable text" });
+        continue;
+      }
+      filesParsed += 1;
+      const sourceUri = `file://${filePath}`;
+      const relativePath = relative(dirPath, filePath).split(sep).join("/");
+      const baseMetadata: Record<string, unknown> = {
+        kind: "document",
+        title: parsed.title,
+        format: parsed.format,
+        filename,
+        relativePath,
+        byteLength: parsed.byteLength,
+        sha256: parsed.sha256,
+        warnings: parsed.warnings,
+      };
+      const chunked = forceChunk || parsed.markdown.length > INGEST_FILE_CHUNK_THRESHOLD;
+      if (!chunked) {
+        inputs.push({
+          scopeId: ctx.scopeId,
+          content: parsed.markdown,
+          sourceUri,
+          sourceClass: "local_document",
+          metadata: baseMetadata,
+        });
+        continue;
+      }
+      const chunks = chunkMarkdown(sourceUri, parsed.markdown, {
+        maxChars: INGEST_FILE_CHUNK_THRESHOLD,
+      });
+      for (const chunk of chunks) {
+        chunksCreated += 1;
+        inputs.push({
+          scopeId: ctx.scopeId,
+          content: chunk.context,
+          sourceUri,
+          sourceClass: "local_document",
+          metadata: {
+            ...baseMetadata,
+            chunkId: chunk.id,
+            headingPath: chunk.headingPath,
+            heading: chunk.headingPath[chunk.headingPath.length - 1] ?? "",
+            startLine: chunk.startLine,
+            endLine: chunk.endLine,
+            contentHash: chunk.contentHash,
+          },
+        });
+      }
+    } catch (error) {
+      failures.push({
+        path: filePath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  const evidenceIds: string[] = [];
+  let duplicates = 0;
+  let blocked = 0;
+  let workOrdersCreated = 0;
+  for (let offset = 0; offset < inputs.length; offset += INGEST_DIR_BATCH_SIZE) {
+    const batch = await ctx.engine.recordEvidenceBatch(
+      inputs.slice(offset, offset + INGEST_DIR_BATCH_SIZE),
+      ctx.identity,
+    );
+    for (const record of batch.records) {
+      evidenceIds.push(record.id);
+      if (!wantWorkOrders) continue;
+      ctx.engine.createWorkOrder(
+        {
+          scopeId: ctx.scopeId,
+          kind: "extract_graph",
+          operation: {
+            evidenceId: record.id,
+            sourceUri: record.sourceUri ?? "",
+            title: textFrom(record.metadata?.["title"]),
+            format: textFrom(record.metadata?.["format"]),
+          },
+        },
+        ctx.identity,
+      );
+      workOrdersCreated += 1;
+    }
+    duplicates += batch.duplicates.length;
+    blocked += batch.blocked.length;
+  }
+  const elapsedMs = Date.now() - started;
+
+  const notes: string[] = [];
+  if (chunksCreated > 0) notes.push(`${chunksCreated} chunk(s)`);
+  if (duplicates > 0) notes.push(`${duplicates} deduplicated`);
+  if (blocked > 0) notes.push(`${blocked} tombstone-blocked`);
+  if (workOrdersCreated > 0) notes.push(`${workOrdersCreated} work orders`);
+
+  return {
+    data: {
+      command: "ingest-dir",
+      scopeId: ctx.scopeId,
+      dirPath,
+      files: files.length,
+      evidence: evidenceIds.length,
+      failed: failures.length,
+      failures,
+      duplicates,
+      blocked,
+      workOrdersCreated,
+      elapsedMs,
+      evidenceIds,
+    },
+    text:
+      `Ingested ${dirPath} into ${ctx.scopeId}: ${evidenceIds.length} evidence from ` +
+      `${filesParsed}/${files.length} file(s), ${failures.length} failed, ${elapsedMs}ms` +
+      (notes.length > 0 ? ` (${notes.join(", ")})` : ""),
+    ...(failures.length > 0 && evidenceIds.length === 0 ? { exitCode: 1 } : {}),
+  };
+}
+
 /** `cortex ingest-git <repoPath>` — incremental, retraction-aware git feeder. */
 async function commandIngestGit(
   args: ParsedInvocation,
@@ -1938,6 +2176,10 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       case "ingest-git": {
         ctx = openCliContext(contextOptions);
         return output(await commandIngestGit(args, ctx));
+      }
+      case "ingest-dir": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandIngestDir(args, ctx));
       }
       case "watch-dir": {
         ctx = openCliContext(contextOptions);

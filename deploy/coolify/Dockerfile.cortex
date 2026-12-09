@@ -12,7 +12,8 @@ FROM docker.io/oven/bun:1.2.22-slim
 RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /out/cortex.js /app/cortex.js
-RUN mkdir -p /data
+RUN mkdir -p /data /data/imports
 EXPOSE 8787
 ENV CORTEX_HOST=0.0.0.0 CORTEX_PORT=8787
+ENV CORTEX_INGEST_DIR=/data/imports
 ENTRYPOINT ["bun", "run", "/app/cortex.js", "serve", "--dir", "/data", "--host", "0.0.0.0", "--port", "8787"]

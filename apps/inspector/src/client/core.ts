@@ -344,6 +344,7 @@ export const CLIENT_CORE = `
     if (view === 'curator') loadCurator();
     if (view === 'recall' && !state.recall) runRecall();
     if (view === 'audit' && !state.auditRan) runAudit();
+    if (view === 'ingest') loadIngestJobs();
   }
 
   function bindScope() {

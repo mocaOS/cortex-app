@@ -12,6 +12,7 @@ export const CLIENT_INIT = `
     bindRecallForm();
     bindAudit();
     bindSync();
+    bindIngest();
     renderClusterSummary();
     var apiLabel = $('api-base-label');
     if (apiLabel) apiLabel.textContent = apiBase() || 'same origin';

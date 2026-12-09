@@ -8,10 +8,17 @@
  */
 
 import { createHash, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import {
   canonicalize,
@@ -46,6 +53,8 @@ import {
 } from "@mocaos/cortex-core";
 
 import { createInspectorHandler } from "@mocaos/cortex-inspector";
+import { chunkMarkdown } from "@mocaos/cortex-feeders";
+import { parseDocument } from "@mocaos/cortex-parsers";
 import {
   deletionReceiptId,
   verifyDeletionReceipt,
@@ -99,6 +108,12 @@ export interface CortexHttpOptions {
    * `<database dir>/sync-receipts` (or a process temp dir for `:memory:`).
    */
   syncReceiptDir?: string;
+  /**
+   * Extra directories allowed for server-side `POST /v1/ingest/dir`. The
+   * `/data` and `/data/imports` roots plus `CORTEX_INGEST_DIR` are always
+   * allowed; this option exists for local tests and custom deployments.
+   */
+  ingestDirs?: string[];
 }
 
 export interface CortexHttpContext {
@@ -1672,6 +1687,510 @@ export function listDeletionReceipts(ctx: CortexHttpContext, scopeId: string): D
 }
 
 // ---------------------------------------------------------------------------
+// bulk ingest (browser upload + server-side directory)
+// ---------------------------------------------------------------------------
+
+/** Files above this many Markdown characters are always chunked. */
+const INGEST_CHUNK_THRESHOLD = 2_000;
+const INGEST_MAX_FILE_BYTES = 20_000_000;
+const INGEST_MAX_TOTAL_BYTES = 250 * 1024 * 1024;
+const INGEST_MAX_UPLOAD_FILES = 500;
+const INGEST_MAX_DIR_FILES = 10_000;
+const INGEST_BATCH_SIZE = 100;
+/** Multipart framing needs a little headroom above the 250 MiB payload cap. */
+const INGEST_MAX_REQUEST_BYTES = INGEST_MAX_TOTAL_BYTES + 8 * 1024 * 1024;
+const INGEST_DEFAULT_DIRS = ["/data", "/data/imports"];
+const INGEST_JOB_HISTORY = 100;
+
+export type IngestJobStatus = "queued" | "running" | "completed" | "failed";
+
+export interface IngestJobError {
+  filename: string;
+  message: string;
+}
+
+export interface IngestJob {
+  id: string;
+  kind: "upload" | "directory";
+  status: IngestJobStatus;
+  scopeId: string;
+  totalFiles: number;
+  accepted: number;
+  processedFiles: number;
+  evidenceCount: number;
+  failedFiles: number;
+  duplicateFiles: number;
+  blockedFiles: number;
+  bytes: number;
+  createdAt: number;
+  startedAt?: number;
+  finishedAt?: number;
+  sourcePath?: string;
+  errors: IngestJobError[];
+}
+
+interface IngestUploadFile {
+  name: string;
+  bytes: Uint8Array;
+}
+
+interface IngestDirEntry {
+  name: string;
+  path: string;
+  byteLength: number;
+}
+
+interface IngestJobSpec {
+  kind: "upload" | "directory";
+  scopeId: string;
+  chunk: boolean;
+  sourceUri: (name: string) => string;
+  totalFiles: number;
+  bytes: number;
+  files?: IngestUploadFile[];
+  entries?: IngestDirEntry[];
+  sourcePath?: string;
+}
+
+/** In-memory job registry shared by every router instance in this process. */
+const INGEST_JOBS = new Map<string, IngestJob>();
+let INGEST_JOB_COUNTER = 0;
+
+function newIngestJobId(): string {
+  INGEST_JOB_COUNTER += 1;
+  return `job_${Date.now().toString(36)}_${INGEST_JOB_COUNTER.toString(36)}`;
+}
+
+function rememberIngestJob(job: IngestJob): void {
+  INGEST_JOBS.set(job.id, job);
+  while (INGEST_JOBS.size > INGEST_JOB_HISTORY) {
+    const oldest = INGEST_JOBS.keys().next();
+    if (oldest.done) break;
+    INGEST_JOBS.delete(oldest.value);
+  }
+}
+
+/** Avoid unbounded error memory on very large broken imports. */
+function recordIngestError(job: IngestJob, filename: string, error: unknown): void {
+  job.failedFiles += 1;
+  if (job.errors.length >= 50) return;
+  job.errors.push({
+    filename,
+    message: error instanceof Error ? error.message : String(error),
+  });
+}
+
+function ingestPaths(): string[] {
+  const env = (process.env.CORTEX_INGEST_DIR ?? "")
+    .split(":")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  return [...INGEST_DEFAULT_DIRS, ...env];
+}
+
+function isInsidePath(candidate: string, root: string): boolean {
+  const rel = relative(root, candidate);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function canonicalPath(target: string): string {
+  try {
+    return realpathSync(target);
+  } catch {
+    return resolve(target);
+  }
+}
+
+/** 413 when a batch exceeds the hard caps; code drives the HTTP status. */
+function assertIngestLimits(files: number, totalBytes: number, maxFiles: number): void {
+  if (files === 0) {
+    throw new CortexError("invalid_request", "no files supplied for ingest");
+  }
+  if (files > maxFiles) {
+    throw new CortexError(
+      "payload_too_large",
+      `ingest accepts at most ${maxFiles} files per job (received ${files})`,
+    );
+  }
+  if (totalBytes > INGEST_MAX_TOTAL_BYTES) {
+    throw new CortexError(
+      "payload_too_large",
+      `ingest total exceeds ${INGEST_MAX_TOTAL_BYTES} bytes (received ${totalBytes})`,
+    );
+  }
+}
+
+function resolveIngestScope(
+  payloadScope: string | undefined,
+  ctx: CortexHttpContext,
+): string {
+  return resolveScopeId(ctx.engine, payloadScope, ctx.options?.defaultScopeId);
+}
+
+function decodeBase64(value: string): Uint8Array {
+  const stripped = value.replace(/^data:[^,]*;base64,/u, "");
+  return new Uint8Array(Buffer.from(stripped, "base64"));
+}
+
+interface ParsedIngestUpload {
+  scopeId?: string;
+  chunk: boolean;
+  files: IngestUploadFile[];
+}
+
+async function parseIngestUpload(
+  request: Request,
+  ctx: CortexHttpContext,
+): Promise<ParsedIngestUpload> {
+  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
+  if (contentType.startsWith("multipart/form-data")) {
+    const form = await request.formData();
+    const uploads = form.getAll("files").filter((entry): entry is File => entry instanceof File);
+    const files: IngestUploadFile[] = [];
+    for (const file of uploads) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (bytes.byteLength > INGEST_MAX_FILE_BYTES) {
+        throw new CortexError(
+          "payload_too_large",
+          `${file.name} exceeds the ${INGEST_MAX_FILE_BYTES} byte per-file cap`,
+        );
+      }
+      files.push({ name: file.name || "upload.bin", bytes });
+    }
+    const scopeId = stringValue(form.get("scopeId")) ?? stringValue(form.get("scope"));
+    const chunk =
+      pickBoolean({ chunk: form.get("chunk") }, ["chunk"]) ?? false;
+    return { scopeId, chunk, files };
+  }
+
+  const payload = await readJsonBody(request, INGEST_MAX_REQUEST_BYTES);
+  const rawFiles = payload["files"];
+  if (!Array.isArray(rawFiles)) {
+    throw new CortexError("invalid_request", '"files" must be an array');
+  }
+  const files: IngestUploadFile[] = [];
+  for (const entry of rawFiles) {
+    if (typeof entry !== "object" || entry === null) {
+      throw new CortexError("invalid_request", "each file must be an object");
+    }
+    const record = entry as JsonObject;
+    const name = pickString(record, ["name", "filename", "fileName"]);
+    if (!name) throw new CortexError("invalid_request", "each file needs a name");
+    const contentBase64 = pickString(record, ["contentBase64", "content_base64", "base64"]);
+    const text = typeof record["text"] === "string" ? (record["text"] as string) : undefined;
+    const bytes =
+      contentBase64 !== undefined
+        ? decodeBase64(contentBase64)
+        : new TextEncoder().encode(text ?? "");
+    if (bytes.byteLength > INGEST_MAX_FILE_BYTES) {
+      throw new CortexError(
+        "payload_too_large",
+        `${name} exceeds the ${INGEST_MAX_FILE_BYTES} byte per-file cap`,
+      );
+    }
+    files.push({ name, bytes });
+  }
+  return {
+    scopeId: pickString(payload, ["scopeId", "scope"]),
+    chunk: pickBoolean(payload, ["chunk"]) ?? false,
+    files,
+  };
+}
+
+/** Parse one document, chunk when requested, and return signed-evidence inputs. */
+async function evidenceInputsForFile(
+  name: string,
+  bytes: Uint8Array,
+  scopeId: string,
+  sourceUri: string,
+  chunk: boolean,
+): Promise<EvidenceInput[]> {
+  const doclingUrl = process.env.DOCLING_SERVICE_URL;
+  const parsed = await parseDocument(bytes, name, {
+    maxBytes: INGEST_MAX_FILE_BYTES,
+    ...(doclingUrl ? { doclingUrl } : {}),
+  });
+  if (parsed.markdown.trim().length === 0) {
+    throw new CortexError("evidence.empty", `${name} produced no readable text`);
+  }
+  const metadata: Record<string, unknown> = {
+    filename: name,
+    byteLength: parsed.byteLength,
+    format: parsed.format,
+    title: parsed.title,
+    sha256: parsed.sha256,
+  };
+  const chunked = chunk || parsed.markdown.length > INGEST_CHUNK_THRESHOLD;
+  if (!chunked) {
+    return [
+      { scopeId, content: parsed.markdown, sourceClass: "bulk_upload", sourceUri, metadata },
+    ];
+  }
+  const chunks = chunkMarkdown(sourceUri, parsed.markdown, {
+    maxChars: INGEST_CHUNK_THRESHOLD,
+  });
+  if (chunks.length === 0) {
+    return [
+      { scopeId, content: parsed.markdown, sourceClass: "bulk_upload", sourceUri, metadata },
+    ];
+  }
+  return chunks.map((piece) => ({
+    scopeId,
+    content: piece.context,
+    sourceClass: "bulk_upload",
+    sourceUri,
+    metadata: {
+      ...metadata,
+      chunkId: piece.id,
+      headingPath: piece.headingPath,
+      heading: piece.headingPath[piece.headingPath.length - 1] ?? "",
+      startLine: piece.startLine,
+      endLine: piece.endLine,
+      contentHash: piece.contentHash,
+    },
+  }));
+}
+
+async function runIngestJob(
+  job: IngestJob,
+  spec: IngestJobSpec,
+  ctx: CortexHttpContext,
+): Promise<void> {
+  job.status = "running";
+  job.startedAt = Date.now();
+  const pending: EvidenceInput[] = [];
+  try {
+    const flush = async (): Promise<void> => {
+      while (pending.length > 0) {
+        const slice = pending.splice(0, INGEST_BATCH_SIZE);
+        const result = await ctx.engine.recordEvidenceBatch(slice, ctx.signer);
+        job.evidenceCount += result.records.length;
+        job.duplicateFiles += result.duplicates.length;
+        job.blockedFiles += result.blocked.length;
+      }
+    };
+    const consume = async (name: string, bytes: Uint8Array): Promise<void> => {
+      const sourceUri = spec.sourceUri(name);
+      const inputs = await evidenceInputsForFile(
+        name,
+        bytes,
+        job.scopeId,
+        sourceUri,
+        spec.chunk,
+      );
+      pending.push(...inputs);
+    };
+
+    if (spec.files) {
+      for (const file of spec.files) {
+        try {
+          await consume(file.name, file.bytes);
+          job.processedFiles += 1;
+        } catch (error) {
+          recordIngestError(job, file.name, error);
+          job.processedFiles += 1;
+        }
+        if (pending.length >= INGEST_BATCH_SIZE * 4) await flush();
+      }
+    }
+    if (spec.entries) {
+      for (const entry of spec.entries) {
+        try {
+          const bytes = new Uint8Array(readFileSync(entry.path));
+          await consume(entry.name, bytes);
+          job.processedFiles += 1;
+        } catch (error) {
+          recordIngestError(job, entry.name, error);
+          job.processedFiles += 1;
+        }
+        if (pending.length >= INGEST_BATCH_SIZE * 4) await flush();
+      }
+    }
+    await flush();
+    job.status = "completed";
+  } catch (error) {
+    job.status = "failed";
+    recordIngestError(job, spec.sourcePath ?? "ingest", error);
+  } finally {
+    job.finishedAt = Date.now();
+    job.processedFiles = Math.max(job.processedFiles, 0);
+  }
+}
+
+function startIngestJob(ctx: CortexHttpContext, spec: IngestJobSpec): IngestJob {
+  const job: IngestJob = {
+    id: newIngestJobId(),
+    kind: spec.kind,
+    status: "queued",
+    scopeId: spec.scopeId,
+    totalFiles: spec.totalFiles,
+    accepted: spec.totalFiles,
+    processedFiles: 0,
+    evidenceCount: 0,
+    failedFiles: 0,
+    duplicateFiles: 0,
+    blockedFiles: 0,
+    bytes: spec.bytes,
+    createdAt: Date.now(),
+    ...(spec.sourcePath ? { sourcePath: spec.sourcePath } : {}),
+    errors: [],
+  };
+  rememberIngestJob(job);
+  void runIngestJob(job, spec, ctx);
+  return job;
+}
+
+function ingestJobBody(job: IngestJob): JsonObject {
+  return { success: true, ...job };
+}
+
+/** Recursively list regular files under an already-validated directory. */
+function walkIngestDirectory(root: string, maxFiles: number): IngestDirEntry[] {
+  const entries: IngestDirEntry[] = [];
+  const queue: Array<{ dir: string; prefix: string }> = [{ dir: root, prefix: "" }];
+  while (queue.length > 0) {
+    const current = queue.shift() as { dir: string; prefix: string };
+    const children = readdirSync(current.dir, { withFileTypes: true });
+    children.sort((left, right) => (left.name < right.name ? -1 : 1));
+    for (const child of children) {
+      if (child.name.startsWith(".")) continue;
+      const full = join(current.dir, child.name);
+      const name = current.prefix ? `${current.prefix}/${child.name}` : child.name;
+      if (child.isDirectory()) {
+        queue.push({ dir: full, prefix: name });
+        continue;
+      }
+      if (!child.isFile()) continue;
+      let size = 0;
+      try {
+        size = statSync(full).size;
+      } catch {
+        continue;
+      }
+      if (size > INGEST_MAX_FILE_BYTES) {
+        continue;
+      }
+      entries.push({ name, path: full, byteLength: size });
+      if (entries.length > maxFiles) {
+        throw new CortexError(
+          "payload_too_large",
+          `directory ingest accepts at most ${maxFiles} files`,
+        );
+      }
+    }
+  }
+  return entries;
+}
+
+async function handleIngestBatch(
+  request: Request,
+  ctx: CortexHttpContext,
+): Promise<Response> {
+  const upload = await parseIngestUpload(request, ctx);
+  const totalBytes = upload.files.reduce((sum, file) => sum + file.bytes.byteLength, 0);
+  assertIngestLimits(upload.files.length, totalBytes, INGEST_MAX_UPLOAD_FILES);
+  const scopeId = resolveIngestScope(upload.scopeId, ctx);
+  const job = startIngestJob(ctx, {
+    kind: "upload",
+    scopeId,
+    chunk: upload.chunk,
+    totalFiles: upload.files.length,
+    bytes: totalBytes,
+    files: upload.files,
+    sourceUri: (name) => `upload://${name}`,
+  });
+  return jsonResponse(
+    {
+      success: true,
+      jobId: job.id,
+      accepted: job.accepted,
+      bytes: job.bytes,
+      status: job.status,
+    },
+    202,
+  );
+}
+
+async function handleIngestDir(
+  request: Request,
+  ctx: CortexHttpContext,
+): Promise<Response> {
+  const payload = await readJsonBody(request, INGEST_MAX_REQUEST_BYTES);
+  const rawPath = pickString(payload, ["path", "dir", "directory"]);
+  if (!rawPath) throw new CortexError("invalid_request", "path is required");
+  const candidate = canonicalPath(rawPath);
+  const allowlist = [...ingestPaths(), ...(ctx.options?.ingestDirs ?? [])]
+    .map((entry) => canonicalPath(entry))
+    .filter((entry) => existsSync(entry));
+  const allowed = allowlist.some((root) => isInsidePath(candidate, root));
+  if (!allowed) {
+    throw new CortexError(
+      "ingest.path_not_allowed",
+      `${rawPath} is outside the ingest allowlist (${allowedRootsLabel(allowlist)})`,
+    );
+  }
+  let stats;
+  try {
+    stats = statSync(candidate);
+  } catch {
+    throw new CortexError("ingest.path_not_allowed", `${rawPath} does not exist`);
+  }
+  if (!stats.isDirectory()) {
+    throw new CortexError("ingest.path_not_allowed", `${rawPath} is not a directory`);
+  }
+  const entries = walkIngestDirectory(candidate, INGEST_MAX_DIR_FILES);
+  const totalBytes = entries.reduce((sum, entry) => sum + entry.byteLength, 0);
+  assertIngestLimits(entries.length, totalBytes, INGEST_MAX_DIR_FILES);
+  const scopeId = resolveIngestScope(pickString(payload, ["scopeId", "scope"]), ctx);
+  const job = startIngestJob(ctx, {
+    kind: "directory",
+    scopeId,
+    chunk: pickBoolean(payload, ["chunk"]) ?? false,
+    totalFiles: entries.length,
+    bytes: totalBytes,
+    entries,
+    sourcePath: candidate,
+    sourceUri: (name) => `file://${join(candidate, name)}`,
+  });
+  return jsonResponse(
+    {
+      success: true,
+      jobId: job.id,
+      accepted: job.accepted,
+      bytes: job.bytes,
+      status: job.status,
+      path: candidate,
+    },
+    202,
+  );
+}
+
+function allowedRootsLabel(roots: string[]): string {
+  return roots.length > 0 ? roots.join(", ") : "no allowlisted roots exist yet";
+}
+
+function ingestJobFromQuery(url: URL): IngestJob {
+  const jobId = url.searchParams.get("jobId") ?? url.searchParams.get("job_id");
+  if (!jobId) throw new CortexError("invalid_request", "jobId is required");
+  const job = INGEST_JOBS.get(jobId);
+  if (!job) throw new CortexError("ingest.job_not_found", `unknown ingest job ${jobId}`);
+  return job;
+}
+
+function recentIngestJobs(limit = 20): IngestJob[] {
+  return [...INGEST_JOBS.values()]
+    .sort((left, right) => right.createdAt - left.createdAt)
+    .slice(0, Math.max(1, Math.min(INGEST_JOB_HISTORY, limit)));
+}
+
+function assertCuratorTokenIfProvided(request: Request, options: CortexHttpOptions): void {
+  const provided = request.headers.get("x-curator-token");
+  if (options.curatorToken && provided && !safeEqual(provided, options.curatorToken)) {
+    throw new CortexError("approval.token_required", "invalid X-Curator-Token");
+  }
+}
+
+// ---------------------------------------------------------------------------
 // HTTP router
 // ---------------------------------------------------------------------------
 
@@ -1775,6 +2294,10 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
         "POST /v1/sync/import",
         "POST /v1/sync/receipts",
         "GET /v1/sync/receipts",
+        "POST /v1/ingest/batch",
+        "POST /v1/ingest/dir",
+        "GET /v1/ingest/status",
+        "GET /v1/ingest/jobs",
         "POST /v1/verify",
         "POST /mcp",
       ],
@@ -1937,6 +2460,32 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
     );
   }
 
+  if (path === "/v1/ingest/batch") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    assertCuratorTokenIfProvided(request, options);
+    return handleIngestBatch(request, ctx);
+  }
+
+  if (path === "/v1/ingest/dir") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    assertCuratorTokenIfProvided(request, options);
+    return handleIngestDir(request, ctx);
+  }
+
+  if (path === "/v1/ingest/status") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    return jsonResponse(ingestJobBody(ingestJobFromQuery(url)));
+  }
+
+  if (path === "/v1/ingest/jobs") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    const requested = Number(url.searchParams.get("limit") ?? 20);
+    return jsonResponse({
+      success: true,
+      jobs: recentIngestJobs(Number.isFinite(requested) ? requested : 20),
+    });
+  }
+
   if (path === "/v1/verify") {
     if (method !== "POST") return methodNotAllowed(path, method);
     const result = ctx.engine.verifyAuditChain();
@@ -2014,13 +2563,20 @@ async function handleNodeRequest(
   response: ServerResponse,
   ctx: CortexHttpContext,
 ): Promise<void> {
-  const limit = ctx.options?.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const configuredLimit = ctx.options?.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   try {
     const host =
       request.headers.host ??
       `${ctx.options?.host ?? DEFAULT_HOST}:${ctx.options?.port ?? DEFAULT_PORT}`;
     const url = new URL(request.url ?? "/", `http://${host}`);
     const method = (request.method ?? "GET").toUpperCase();
+    // Bulk uploads legally exceed the JSON body cap; keep every other route tight.
+    const bulkUpload =
+      method === "POST" &&
+      (url.pathname === "/v1/ingest/batch" || url.pathname === "/v1/ingest/dir");
+    const limit = bulkUpload
+      ? Math.max(configuredLimit, INGEST_MAX_REQUEST_BYTES)
+      : configuredLimit;
     const body =
       method === "GET" || method === "HEAD" ? Buffer.alloc(0) : await readNodeBody(request, limit);
     const headers = new Headers();
