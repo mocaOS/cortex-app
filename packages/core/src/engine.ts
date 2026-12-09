@@ -1441,6 +1441,21 @@ export class CortexEngine {
     return rows.map((row) => this.evidenceFromRow(row));
   }
 
+  /** All active chunks that belong to one source document, in reading order. */
+  listEvidenceBySource(scopeId: string, sourceUri: string, limit = 200): EvidenceRecord[] {
+    const scope = this.requireScope(scopeId);
+    const capped = Math.max(1, Math.min(Math.trunc(limit), 500));
+    return this.writeGateway
+      .all<EvidenceRow>(
+        `SELECT * FROM evidence
+         WHERE scope_id = ? AND source_uri = ? AND status = 'active'
+         ORDER BY seq ASC
+         LIMIT ?`,
+        [scope.id, sourceUri, capped],
+      )
+      .map((row) => this.evidenceFromRow(row));
+  }
+
   private async embedOne(text: string): Promise<Float32Array> {
     if (this.embedder.embedSync) return this.embedder.embedSync(text);
     return this.embedder.embed(text);

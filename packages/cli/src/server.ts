@@ -2388,6 +2388,7 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
         "GET /v1/scopes",
         "GET /v1/scopes/stats",
         "GET /v1/evidence",
+        "GET /v1/evidence/by-source",
         "POST /v1/scopes",
         "GET /v1/curator/pending",
         "POST /v1/approve",
@@ -2532,6 +2533,24 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
     const record = ctx.engine.getEvidence(evidenceId);
     if (!record) throw new CortexError("evidence.not_found", `evidence ${evidenceId} not found`);
     return jsonResponse({ success: true, evidence: record });
+  }
+
+  if (path === "/v1/evidence/by-source") {
+    if (method !== "GET") return methodNotAllowed(path, method);
+    const scopeId = resolveScopeId(
+      ctx.engine,
+      url.searchParams.get("scope") ?? url.searchParams.get("scope_id"),
+      options.defaultScopeId,
+    );
+    const sourceUri = url.searchParams.get("sourceUri") ?? url.searchParams.get("source_uri");
+    if (!sourceUri) throw new CortexError("invalid_request", "sourceUri is required");
+    const limitRaw = Number(url.searchParams.get("limit") ?? 200);
+    const items = ctx.engine.listEvidenceBySource(
+      scopeId,
+      sourceUri,
+      Number.isFinite(limitRaw) ? limitRaw : 200,
+    );
+    return jsonResponse({ success: true, scope: scopeId, sourceUri, items });
   }
 
   if (path === "/v1/sync/export") {

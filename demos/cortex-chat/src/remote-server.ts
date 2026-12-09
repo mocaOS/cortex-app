@@ -269,6 +269,20 @@ function titleOf(item: RecallItem): string {
   return item.sourceUri?.replace(/^upload:\/\//u, "").slice(0, 96) ?? item.id;
 }
 
+/**
+ * Chunked evidence carries its heading path as a breadcrumb before the body
+ * (`H1 > H2 > H3\n\nbody`). Breadcrumbs repeat the query terms and otherwise
+ * dominate ranking and prose, so the chat grounds on the body when one exists.
+ */
+function bodyOf(content: string): string {
+  const marker = content.indexOf("\n\n");
+  if (marker < 0) return content;
+  const head = content.slice(0, marker);
+  const body = content.slice(marker + 2).trim();
+  if (body.length >= 40 && (head.includes(" > ") || /^URL:/mu.test(body))) return body;
+  return content;
+}
+
 function toSource(item: RecallItem, index: number): SourceRef {
   const content = item.content ?? "";
   return {
@@ -373,6 +387,84 @@ async function modelAnswer(
   } catch {
     return null;
   }
+}
+
+function queryTerms(query: string): string[] {
+  return [
+    ...new Set(
+      query
+        .toLowerCase()
+        .split(/[^a-z0-9äöüß]+/u)
+        .filter((term) => term.length >= 3),
+    ),
+  ];
+}
+
+/**
+ * Deep research reads the documents the first pass pointed at. Recall often
+ * ranks breadcrumb-only chunks above body text; fetching every active chunk of
+ * the top sources and keeping the substantive ones that match the question
+ * turns "a document exists" into "here is what it says".
+ */
+async function expandDeepSources(
+  options: RemoteOptions,
+  recall: RecallResponse,
+  query: string,
+  scopeId: string,
+): Promise<number> {
+  const counts = new Map<string, number>();
+  for (const item of recall.items) {
+    if (item.sourceUri) counts.set(item.sourceUri, (counts.get(item.sourceUri) ?? 0) + 1);
+  }
+  const top = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+    .slice(0, 2)
+    .map(([uri]) => uri);
+  const terms = queryTerms(query);
+  const seen = new Set(recall.items.map((item) => item.id));
+  let added = 0;
+  for (const sourceUri of top) {
+    try {
+      const data = await cortexFetch(
+        options,
+        `/v1/evidence/by-source?scope=${encodeURIComponent(scopeId)}&sourceUri=${encodeURIComponent(sourceUri)}&limit=200`,
+      );
+      const rows = Array.isArray(data.items) ? (data.items as Json[]) : [];
+      const candidates = rows
+        .map((row) => {
+          const content = bodyOf(String(row.content ?? ""));
+          const lower = content.toLowerCase();
+          const hits = terms.reduce((sum, term) => sum + (lower.includes(term) ? 1 : 0), 0);
+          return { row, content, hits };
+        })
+        .filter((candidate) => candidate.hits > 0 && candidate.content.length >= 80)
+        .sort((a, b) => b.hits - a.hits || b.content.length - a.content.length)
+        .slice(0, 4);
+      for (const candidate of candidates) {
+        const id = String(candidate.row.id ?? "");
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        recall.items.push({
+          id,
+          type: "evidence",
+          scopeId,
+          score: 0.01,
+          content: candidate.content,
+          instruction: false,
+          contentHash: String(candidate.row.contentHash ?? ""),
+          integrity: String(candidate.row.integrity ?? "verified_internal"),
+          recordedAt: Number(candidate.row.recordedAt ?? Date.now()),
+          ...(candidate.row.sourceUri
+            ? { sourceUri: String(candidate.row.sourceUri) }
+            : {}),
+        } as RecallItem);
+        added += 1;
+      }
+    } catch {
+      // Deep expansion is a best-effort second read; recall still answers.
+    }
+  }
+  return added;
 }
 
 function chunkText(markdown: string): string[] {
@@ -490,10 +582,20 @@ async function* askRemote(
         };
       }
     }
+    const addedBodies = await expandDeepSources(options, recall, input.query, input.scopeId);
+    if (addedBodies > 0) {
+      yield {
+        thinking: `Deep pass read ${addedBodies} substantive body chunk(s) from the top source documents.`,
+      };
+    }
   }
 
-  const { selected } = selectGrounded(recall.items, input.query, {
-    corpus: recall.items,
+  const groundedItems = recall.items.map((item) => ({
+    ...item,
+    content: bodyOf(item.content ?? ""),
+  }));
+  const { selected } = selectGrounded(groundedItems, input.query, {
+    corpus: groundedItems,
     maxItems: 6,
   });
   const sources = selected.map(({ item }, index) => toSource(item, index + 1));
