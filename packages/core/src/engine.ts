@@ -95,6 +95,8 @@ import {
   type MarkdownExportResult,
   type PrincipalKeypair,
   type PrincipalRecord,
+  type PromoteAutoGraphOptions,
+  type PromoteAutoGraphResult,
   type RebuildResult,
   type RecallItem,
   type RecallRequest,
@@ -439,6 +441,22 @@ const COMMUNITY_MAX_EDGES = 80_000;
 const COMMUNITY_MAX_AUTO_ROWS = 60_000;
 const COMMUNITY_MAX_LABEL_PROPAGATION = 15;
 const INSPECT_COMMUNITY_LIMIT = 12;
+/**
+ * Auto-KG promotion bounds (`promoteAutoGraph`).
+ *
+ * The derived `auto_entity_links` layer is already capped per document, but a
+ * full-corpus scope holds ~10^5 links, so the visible graph only borrows the
+ * head of the distribution: the highest-document-frequency entities plus their
+ * strongest co-occurrence pairs. `minCooccurrence = 2` keeps one-off lexical
+ * coincidences out of the graph; the caps keep a single call (and the rendered
+ * `/ui` graph) bounded.
+ */
+const PROMOTE_MAX_ENTITIES = 2_000;
+const PROMOTE_MAX_RELATIONS = 20_000;
+const PROMOTE_MIN_COOCCURRENCE = 2;
+const PROMOTE_EVIDENCE_LINKS_PER_ENTITY = 20;
+const PROMOTE_MAX_EVIDENCE_LINKS = 20_000;
+const PROMOTE_CREATED_BY = "system:auto-kg";
 
 export interface CreateScopeInput {
   id?: string;
@@ -5938,6 +5956,193 @@ export class CortexEngine {
       content: belief.content,
       derivedFrom,
     };
+  }
+
+  /**
+   * Promotes the zero-LLM Auto-KG layer into the visible knowledge graph.
+   *
+   * `recordEvidenceBatch()` writes entity mentions into the derived
+   * `auto_entity_links` / `auto_entity_stats` tables, which power recall's PPR
+   * walk but never appear in `/v1/graph`. This method lifts the head of that
+   * distribution into the curated `entities` / `relations` tables:
+   *
+   * 1. the `maxEntities` highest-document-frequency auto entities become
+   *    `kind: "auto"` entities with a deterministic id derived from the
+   *    normalized name;
+   * 2. entity pairs that co-occur in at least `minCooccurrence` documents become
+   *    `co_occurs` relations weighted by their document co-frequency;
+   * 3. the top evidence documents mentioning each entity get a `mentions`
+   *    `entity_links` row so `graphInspect()` neighborhood expansion works.
+   *
+   * Everything is derived and idempotent: repeated calls only insert rows that
+   * are missing, and `forget()` / `rebuildFromEvidence()` stay exact because the
+   * source of truth remains the per-owner `auto_entity_links` rows.
+   */
+  promoteAutoGraph(scopeId: string, options: PromoteAutoGraphOptions = {}): PromoteAutoGraphResult {
+    const startedAt = Date.now();
+    const scope = this.requireScope(scopeId);
+    const clamp = (value: number | undefined, fallback: number, min: number, max: number): number => {
+      const numeric =
+        typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : fallback;
+      return Math.min(max, Math.max(min, numeric));
+    };
+    const maxEntities = clamp(options.maxEntities, PROMOTE_MAX_ENTITIES, 1, 50_000);
+    const maxRelations = clamp(options.maxRelations, PROMOTE_MAX_RELATIONS, 0, 500_000);
+    const minCooccurrence = clamp(options.minCooccurrence, PROMOTE_MIN_COOCCURRENCE, 1, 1_000);
+    const now = this.nowFn();
+
+    const counts = this.writeGateway.transaction(() => {
+      const candidates = this.writeGateway.all<{
+        normalized_name: string;
+        doc_freq: number;
+        display_name: string | null;
+        is_title: number | null;
+        title_name: string | null;
+      }>(
+        `SELECT s.normalized_name AS normalized_name,
+                s.doc_freq AS doc_freq,
+                MAX(l.display_name) AS display_name,
+                MAX(l.is_title) AS is_title,
+                MAX(CASE WHEN l.is_title = 1 THEN l.display_name END) AS title_name
+         FROM auto_entity_stats s
+         JOIN auto_entity_links l
+           ON l.scope_id = s.scope_id AND l.normalized_name = s.normalized_name
+         WHERE s.scope_id = ? AND s.doc_freq > 0
+         GROUP BY s.normalized_name, s.doc_freq
+         ORDER BY s.doc_freq DESC, s.normalized_name ASC
+         LIMIT ?`,
+        [scope.id, maxEntities],
+      );
+
+      const autoEntityCount = (): number =>
+        this.writeGateway.get<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND created_by = ?",
+          [scope.id, PROMOTE_CREATED_BY],
+        )?.n ?? 0;
+      const cooccursCount = (): number =>
+        this.writeGateway.get<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM relations WHERE scope_id = ? AND predicate = 'co_occurs'",
+          [scope.id],
+        )?.n ?? 0;
+
+      const entitiesBefore = autoEntityCount();
+      const entityIds = new Map<string, string>();
+      for (const row of candidates) {
+        const normalizedName = row.normalized_name;
+        if (normalizedName.length < 2) continue;
+        // The normalized name alone is not unique across scopes, and `entities.id`
+        // is a global primary key, so the deterministic hash is scope-qualified.
+        const id = `ent_auto_${sha256Hex(`${scope.id}\u0000${normalizedName}`).slice(0, 16)}`;
+        entityIds.set(normalizedName, id);
+        const displayName = row.title_name ?? row.display_name ?? normalizedName;
+        this.writeGateway.upsertEntity({
+          id,
+          scopeId: scope.id,
+          name: displayName,
+          normalizedName,
+          kind: "auto",
+          createdAt: now,
+          createdBy: PROMOTE_CREATED_BY,
+        });
+      }
+
+      const relationsBefore = cooccursCount();
+      // Co-occurrence self-join. A plain `auto_entity_links a JOIN
+      // auto_entity_links b` on the live table makes SQLite pick a covering
+      // full-scan plan (~3.6B comparisons, ~50 s at 60k links), so the promoted
+      // name set and its filtered link rows are materialized into connection-
+      // scoped temp tables: the join is then an indexed per-owner lookup and a
+      // 200k-link scope finishes in <1 s.
+      this.writeGateway.db.exec(
+        `CREATE TEMP TABLE IF NOT EXISTS __cortex_promote_top (normalized_name TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS __cortex_promote_links (owner_id TEXT NOT NULL, normalized_name TEXT NOT NULL);
+         CREATE INDEX IF NOT EXISTS __cortex_promote_links_owner
+           ON __cortex_promote_links(owner_id, normalized_name);
+         DELETE FROM __cortex_promote_links;
+         DELETE FROM __cortex_promote_top;`,
+      );
+      for (const row of candidates) {
+        if (row.normalized_name.length < 2) continue;
+        this.writeGateway.run(
+          "INSERT OR IGNORE INTO __cortex_promote_top (normalized_name) VALUES (?)",
+          [row.normalized_name],
+        );
+      }
+      this.writeGateway.run(
+        `INSERT INTO __cortex_promote_links (owner_id, normalized_name)
+         SELECT l.owner_id, l.normalized_name
+         FROM auto_entity_links l
+         JOIN __cortex_promote_top t ON t.normalized_name = l.normalized_name
+         WHERE l.scope_id = ?`,
+        [scope.id],
+      );
+      const pairs = this.writeGateway.all<{ from_name: string; to_name: string; co: number }>(
+        `SELECT a.normalized_name AS from_name, b.normalized_name AS to_name, COUNT(*) AS co
+         FROM __cortex_promote_links a
+         CROSS JOIN __cortex_promote_links b
+         WHERE b.owner_id = a.owner_id
+           AND b.normalized_name > a.normalized_name
+         GROUP BY a.normalized_name, b.normalized_name
+         HAVING COUNT(*) >= ?
+         ORDER BY co DESC, a.normalized_name ASC, b.normalized_name ASC
+         LIMIT ?`,
+        [minCooccurrence, maxRelations],
+      );
+      for (const pair of pairs) {
+        const fromEntityId =
+          entityIds.get(pair.from_name) ??
+          `ent_auto_${sha256Hex(`${scope.id}\u0000${pair.from_name}`).slice(0, 16)}`;
+        const toEntityId =
+          entityIds.get(pair.to_name) ??
+          `ent_auto_${sha256Hex(`${scope.id}\u0000${pair.to_name}`).slice(0, 16)}`;
+        this.writeGateway.insertRelation({
+          id: `rel_auto_${sha256Hex(`${scope.id}\u0000${pair.from_name}\u0000${pair.to_name}`).slice(0, 16)}`,
+          scopeId: scope.id,
+          fromEntityId,
+          toEntityId,
+          predicate: "co_occurs",
+          weight: pair.co,
+          createdAt: now,
+        });
+      }
+      this.writeGateway.db.exec("DELETE FROM __cortex_promote_links; DELETE FROM __cortex_promote_top");
+
+      let evidenceLinks = 0;
+      for (const row of candidates) {
+        if (evidenceLinks >= PROMOTE_MAX_EVIDENCE_LINKS) break;
+        const entityId =
+          entityIds.get(row.normalized_name) ??
+          `ent_auto_${sha256Hex(`${scope.id}\u0000${row.normalized_name}`).slice(0, 16)}`;
+        const owners = this.writeGateway.all<{ owner_id: string }>(
+          `SELECT owner_id FROM auto_entity_links
+           WHERE scope_id = ? AND normalized_name = ?
+           ORDER BY is_title DESC, weight DESC, owner_id ASC
+           LIMIT ?`,
+          [scope.id, row.normalized_name, PROMOTE_EVIDENCE_LINKS_PER_ENTITY],
+        );
+        for (const owner of owners) {
+          if (evidenceLinks >= PROMOTE_MAX_EVIDENCE_LINKS) break;
+          this.writeGateway.insertEntityLink({
+            id: `el_auto_${sha256Hex(`${entityId}:${owner.owner_id}:mentions`).slice(0, 16)}`,
+            scopeId: scope.id,
+            subjectType: "evidence",
+            subjectId: owner.owner_id,
+            entityId,
+            relation: "mentions",
+            createdAt: now,
+          });
+          evidenceLinks += 1;
+        }
+      }
+
+      return {
+        entities: autoEntityCount() - entitiesBefore,
+        relations: cooccursCount() - relationsBefore,
+        entitiesScanned: candidates.length,
+      };
+    });
+
+    return { ...counts, elapsedMs: Math.max(0, Date.now() - startedAt) };
   }
 
   graphInspect(scopeId: string, query?: string | GraphInspectQuery): GraphInspectResult {

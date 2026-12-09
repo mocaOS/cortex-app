@@ -13,6 +13,7 @@ export const CLIENT_INIT = `
     bindAudit();
     bindSync();
     bindIngest();
+    bindGraphBuild();
     renderClusterSummary();
     var apiLabel = $('api-base-label');
     if (apiLabel) apiLabel.textContent = apiBase() || 'same origin';

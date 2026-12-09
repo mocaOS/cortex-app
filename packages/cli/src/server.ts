@@ -793,6 +793,24 @@ export function graphFromPayload(payload: JsonObject, ctx: CortexHttpContext): J
   return { success: true, ...result };
 }
 
+export function buildGraphFromPayload(payload: JsonObject, ctx: CortexHttpContext): JsonObject {
+  const engine = ctx.engine;
+  const scopeId = resolveScopeId(
+    engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  const maxEntities = pickNumber(payload, ["maxEntities", "max_entities"]);
+  const maxRelations = pickNumber(payload, ["maxRelations", "max_relations"]);
+  const minCooccurrence = pickNumber(payload, ["minCooccurrence", "min_cooccurrence"]);
+  const result = engine.promoteAutoGraph(scopeId, {
+    ...(maxEntities !== undefined ? { maxEntities } : {}),
+    ...(maxRelations !== undefined ? { maxRelations } : {}),
+    ...(minCooccurrence !== undefined ? { minCooccurrence } : {}),
+  });
+  return { success: true, scope: scopeId, ...result };
+}
+
 export function listWorkFromPayload(payload: JsonObject, ctx: CortexHttpContext): JsonObject {
   const engine = ctx.engine;
   const scopeId = resolveScopeId(
@@ -1327,6 +1345,20 @@ const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "cortex_graph_build",
+    description:
+      "Promote Auto-KG entities and co-occurrence relations into the visible graph (idempotent).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string" },
+        max_entities: { type: "number" },
+        max_relations: { type: "number" },
+        min_cooccurrence: { type: "number" },
+      },
+    },
+  },
 ] as const;
 
 interface McpToolResult {
@@ -1382,6 +1414,12 @@ async function callMcpTool(
     case "cortex_graph": {
       return {
         content: [{ type: "text", text: JSON.stringify(graphFromPayload(args, ctx)) }],
+        isError: false,
+      };
+    }
+    case "cortex_graph_build": {
+      return {
+        content: [{ type: "text", text: JSON.stringify(buildGraphFromPayload(args, ctx)) }],
         isError: false,
       };
     }
@@ -2284,6 +2322,7 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
         "POST /v1/watch",
         "GET /v1/graph",
         "POST /v1/graph",
+        "POST /v1/graph/build",
         "GET /v1/work",
         "POST /v1/work",
         "GET /v1/scopes",
@@ -2358,6 +2397,11 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
       return jsonResponse(createWatchFromPayload(await readJsonBody(request, limit), ctx));
     }
     return methodNotAllowed(path, method);
+  }
+
+  if (path === "/v1/graph/build") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse(buildGraphFromPayload(await readJsonBody(request, limit), ctx));
   }
 
   if (path === "/v1/graph") {

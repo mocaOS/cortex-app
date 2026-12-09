@@ -396,6 +396,28 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       </div>
     </div>
 
+    <section class="panel" aria-labelledby="graph-build-title">
+      <div class="panel__head">
+        <h2 class="panel__title" id="graph-build-title">Build knowledge graph</h2>
+        <span class="badge badge--type">POST /v1/graph/build</span>
+      </div>
+      <div class="panel__body">
+        <p class="small muted">Promotes the zero-LLM Auto-KG entities and co-occurrence relations into the visible graph. Repeat after new ingests; it is idempotent.</p>
+        <div class="toolbar">
+          <label class="field" style="flex:1 1 160px">
+            <span class="field__label">Max entities</span>
+            <input id="graph-build-max-entities" class="input input--mono" type="number" min="1" step="100" value="2000" inputmode="numeric" autocomplete="off" aria-label="Maximum entities to promote" />
+          </label>
+          <label class="field" style="flex:1 1 160px">
+            <span class="field__label">Max relations</span>
+            <input id="graph-build-max-relations" class="input input--mono" type="number" min="0" step="1000" value="20000" inputmode="numeric" autocomplete="off" aria-label="Maximum relations to promote" />
+          </label>
+          <button class="btn btn--accent" type="button" id="graph-build-start">BUILD KNOWLEDGE GRAPH</button>
+        </div>
+        <div id="graph-build-result" class="sync-result"></div>
+      </div>
+    </section>
+
     <div class="panel-grid">
       <section class="panel" aria-labelledby="ingest-upload-title">
         <div class="panel__head">

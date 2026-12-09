@@ -517,6 +517,28 @@ export interface RebuildResult {
   auditHash: string;
 }
 
+export interface PromoteAutoGraphOptions {
+  /** Maximum auto entities promoted into `entities` (default 2,000). */
+  maxEntities?: number;
+  /** Maximum co-occurrence relations inserted into `relations` (default 20,000). */
+  maxRelations?: number;
+  /**
+   * Minimum number of documents in which two entities must co-occur before the
+   * pair becomes a `co_occurs` relation (default 2).
+   */
+  minCooccurrence?: number;
+}
+
+export interface PromoteAutoGraphResult {
+  /** Auto entities newly promoted into the visible `entities` graph. */
+  entities: number;
+  /** `co_occurs` relations newly inserted into the visible `relations` graph. */
+  relations: number;
+  /** Auto-entity candidates scanned from `auto_entity_stats`. */
+  entitiesScanned: number;
+  elapsedMs: number;
+}
+
 export interface SyncBundle {
   scopeId: string;
   sinceSeq: number;
