@@ -1,6 +1,6 @@
 ---
 title: MCP server
-description: The Cortex MCP tool surface (graph, entity and community reads, background enrichment, source self-configuration, Living Knowledge Pages, compiled skills, ontology, conflict resolution, entity timelines, deletion certificates and TTL pruning), the stateless Streamable HTTP transport, stdio mode and backward-compatible 2025 handshakes.
+description: The Cortex MCP tool surface (graph, entity and community reads, background enrichment, source self-configuration, Living Knowledge Pages, compiled skills, ontology, conflict resolution, entity timelines, evidence reads, deletion certificates and TTL pruning), the stateless Streamable HTTP transport, stdio mode and backward-compatible 2025 handshakes.
 ---
 
 `cortex serve` exposes the engine as a Model Context Protocol server at
@@ -41,8 +41,8 @@ curl -s http://127.0.0.1:8787/mcp | jq
             "cortex_graph_core", "cortex_entity_lookup", "cortex_community_search",
             "cortex_enrich", "cortex_sources", "cortex_pages",
             "cortex_compile_skill", "cortex_scope_ontology",
-            "cortex_conflicts", "cortex_entity_timeline", "cortex_deletion_cert",
-            "cortex_prune"]
+            "cortex_conflicts", "cortex_entity_timeline", "cortex_evidence",
+            "cortex_deletion_cert", "cortex_prune"]
 }
 ```
 
@@ -91,6 +91,14 @@ cross-encoder pass over the top fused candidates. It is off by default and only
 takes effect when the daemon has a reranker configured; the result reports
 `stats.reranked` and `stats.rerankMs` either way.
 
+The daemon's `/mcp` bridge accepts the fuller argument set: `query`, `scope`,
+`scope_id`, `k`, `max_tokens`, `min_standing`, `include_history`, `as_of`,
+`as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `rerank`
+and `use_decomposer`. Setting `include_evidence: false` or `include_beliefs: false`
+rebuilds `fencedContext` from the remaining item types and reports
+`status: "partial"`; when the filter empties the answer it is
+`status: "nothing_known"` with `stats.abstainReason: "filtered_by_type"`.
+
 ### `cortex_assert`
 
 Write a belief, corroborate it from a second principal, supersede it with a later
@@ -105,7 +113,11 @@ that blocks re-extraction. `cryptoShred` destroys the content key.
 ### `cortex_graph`
 
 Entity neighbourhoods, contested beliefs, stats and `why` lineage — the derivation
-tree from a belief back to evidence roots.
+tree from a belief back to evidence roots. Pass `mode` (`why`, `neighborhood`, `entity`,
+`contested`, `stats`, `audit` or `full`) so the answer stays bounded: `limit` defaults to
+50 and caps at 200, `offset` pages `contested`/`full`, and no mode returns an unbounded
+full-graph dump. `mode: "audit"` verifies the Ed25519 audit chain and requires the
+`admin` role.
 
 ### `cortex_graph_core`
 
@@ -167,10 +179,12 @@ List and create scopes, and read the scope policy that governs acceptance
 
 ### Daemon-only tools
 
-`cortex serve` binds a live engine, so its `/mcp` endpoint also exposes eight
-tools that the stdio child process cannot offer — four self-configuration tools
-that read and mutate daemon-side configuration, and four memory-governance tools
-that operate on live jobs, contradictions, timelines and lifetimes. An agent can
+`cortex serve` binds a live engine, so its `/mcp` endpoint also exposes nine tools
+that the stdio child process cannot offer — four self-configuration tools that read
+and mutate daemon-side configuration, and five governance/read tools that operate on
+live jobs, contradictions, timelines, evidence text and lifetimes. With the twelve
+core tools that is 21 on the daemon endpoint, while `@mocaos/cortex-mcp` keeps its
+exact eight canonical tools. An agent can
 therefore discover what is connectable, configure it, and govern what it already
 knows without leaving the conversation.
 
@@ -180,8 +194,9 @@ knows without leaving the conversation.
 | `cortex_pages` | Living Knowledge Pages: `list`, `create`, `get`, `patch` (section-level delta ops) and `freshness` | mutating · additive · versioned |
 | `cortex_compile_skill` | Compile the scope's standing beliefs into a traceable skill document with citations | read-only · idempotent |
 | `cortex_scope_ontology` | `get`, `set` or `clear` the per-scope entity/edge ontology that every LLM relation write is validated against | mutating · additive · idempotent |
-| `cortex_conflicts` | `list` every open contradiction with both sides' provenance, quotes and bi-temporal stamps; `resolve` with `accept_winner` (retract losers, promote winner) or `retract_both` | mutating · signed curator act |
-| `cortex_entity_timeline` | Bi-temporal timeline for one entity: every evidence mention, belief and relation in event-time order, each with its ledger `recordedAt` and `invalidAt`/`expiredAt` when withdrawn | read-only · idempotent |
+| `cortex_conflicts` | `list` open contradiction groups — paginated with `limit` (default 50, max 200)/`offset`, filtered by `claimKey` or `query`, and reporting `totalGroups`/`hasMore` — with both sides' provenance, quotes and bi-temporal stamps; `resolve` with `accept_winner` (retract losers, promote winner) or `retract_both` | mutating · signed curator act |
+| `cortex_entity_timeline` | Bi-temporal timeline for one entity: every evidence mention, belief and relation in event-time order, each with its `hasExplicitValidAt` stamp and ledger `recordedAt` and `invalidAt`/`expiredAt` when withdrawn; `datedOnly` keeps real dated history and drops bulk ingest-time rows, while `totalEvents`/`truncated` report what the page left out | read-only · idempotent |
+| `cortex_evidence` | Read full evidence text and metadata by `id`/`evidence_id`, or page every chunk of one document by `sourceUri`/`source_uri` with `limit` (default 25, max 200), `offset`, `total` and `hasMore` | read-only · idempotent |
 | `cortex_deletion_cert` | `issue` a portable, content-free receipt for a tombstone plus its Markdown; `verify` checks a certificate offline, optionally pinned to an expected issuer key | read-only · idempotent |
 | `cortex_prune` | Accountable TTL/pin sweep: expires evidence with `metadata.staleAfter` / `ttlMs`, forgets expired beliefs, exempts pinned records, and reports the exact decision set under `dryRun` without mutating | mutating · governed sweep |
 
@@ -192,6 +207,8 @@ mirrors `/v1/sources/git*` and `/v1/sources/connectors*` (plus
 `cortex_scope_ontology` mirrors `GET`/`PATCH /v1/scopes/:id`,
 `cortex_conflicts` mirrors `/v1/conflicts*`,
 `cortex_entity_timeline` mirrors `GET /v1/graph/entity/:id/timeline`,
+`cortex_evidence` mirrors `GET /v1/evidence/:id`, `GET /v1/evidence?id=` and
+`GET /v1/evidence/by-source`,
 `cortex_deletion_cert` mirrors `/v1/audit/deletion-certificate*`, and
 `cortex_prune` mirrors `POST /v1/prune` — so an MCP-created source is visible in
 `/ui` and over REST immediately, and nothing is configured twice.
@@ -228,20 +245,30 @@ forges plus all thirteen connector plugins (`paperless-ngx`, `web-crawl`,
 schema and the exact action names, so an agent can configure a source without a
 hardcoded route list.
 
-The four governance tools follow the same rule. `cortex_conflicts` needs
-`action: "list"` or `"resolve"`; `resolve` requires `claimKey`, `reason` (3–1000
-characters) and `resolutionAction` (`accept_winner` with `winnerBeliefId`, or
+The five governance/read tools follow the same rule. `cortex_conflicts` needs
+`action: "list"` or `"resolve"`; `list` accepts `scope`/`scopeId`, `claimKey`,
+`query`, `limit` (default 50, max 200) and `offset` and answers
+`{ totalGroups, offset, limit, hasMore, conflicts }`, while `resolve` requires
+`claimKey`, `reason` (3–1000 characters) and `resolutionAction` (`accept_winner` with `winnerBeliefId`, or
 `retract_both`), and the retraction/approval lands in the audit hash chain.
 `cortex_entity_timeline` takes `entityIdOrName` plus optional `scopeId`,
-`includeRetracted` and `limit`. `cortex_deletion_cert` takes `action: "issue"`
+`includeRetracted`, `datedOnly` (`dated_only`) and `limit`. `cortex_evidence`
+takes `id`/`evidence_id` for one record, or `sourceUri`/`source_uri` plus
+`limit` (default 25, max 200) and `offset` to page a document's chunks.
+`cortex_deletion_cert` takes `action: "issue"`
 with a `tombstoneId`, or `action: "verify"` with a `certificate` and an optional
 `expectedPublicKeyPem`; verification is offline. `cortex_prune` takes optional
 `scopeId`, `dryRun`, `taskTtlMs`, `hardForget` and `limit`, and `dryRun` reports
 the exact decision set while mutating nothing.
 
 The stdio package keeps the eight canonical tools and never claims any of these
-eight, so a harness that runs `@mocaos/cortex-mcp` against a database file is
+nine, so a harness that runs `@mocaos/cortex-mcp` against a database file is
 unaffected.
+
+**Field names differ by surface.** The daemon — REST and its `/mcp` bridge alike —
+returns camelCase (`content`, `stats.elapsedMs`, `scopeId`, `fencedContext`). The canonical
+`@mocaos/cortex-mcp` server returns snake_case (`text`, `latency_ms`, `scope_id`,
+`fenced_context`); the same timing is `latency_ms` there. A client written against one surface will miss fields on the other.
 
 ## A tools/call round trip
 
@@ -284,11 +311,14 @@ curl -s http://127.0.0.1:8787/v1/keys \
   -H "Authorization: Bearer $CORTEX_ADMIN_KEY"
 ```
 
-`cortex_ro_` covers the read tools (including `cortex_deletion_cert` and
-`cortex_entity_timeline`), `cortex_in_` adds `cortex_record`,
+`cortex_ro_` covers the read tools (including `cortex_entity_timeline`,
+`cortex_evidence`, `cortex_compile_skill` and `cortex_deletion_cert`; `cortex_graph`
+is readable but `mode: "audit"` requires `admin`), `cortex_in_` adds `cortex_record`,
 `cortex_graph_build` and `cortex_enrich`, `cortex_rw_` adds
-assert/forget/work/watch plus `cortex_conflicts` and `cortex_prune`, and
-`cortex_ad_` adds API-key, Git/connector and webhook management. A missing
+assert/forget/work/watch plus `cortex_conflicts`, `cortex_pages`,
+`cortex_scope_ontology` and `cortex_prune`, and
+`cortex_ad_` adds API-key, Git/connector and webhook management plus
+`cortex_sources`. A missing
 key on a locked daemon is `401`; a wrong or under-privileged key is `403`.
 
 ## Wire it into a harness

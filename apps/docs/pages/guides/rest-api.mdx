@@ -26,7 +26,7 @@ separate `X-Curator-Token` credential.
 | `GET` | `/v1/curator/pending` | Beliefs awaiting off-agent approval |
 | `GET` | `/v1/sync/export` | Signed sync bundle since a sequence number |
 | `GET` | `/v1/watch` | Watches and deltas since `since_seq` |
-| `GET` | `/v1/graph` | Entity neighbourhood, contested beliefs, stats, `why` |
+| `GET` | `/v1/graph` | Entity neighbourhood, contested beliefs, stats, `why`, and the bounded `mode` reader (`why` \| `neighborhood` \| `entity` \| `contested` \| `stats` \| `audit` \| `full`) |
 | `GET` | `/v1/work` | List work orders by status, kind or lease owner |
 | `GET` | `/v1/scopes` | List scopes and policies |
 | `POST` | `/mcp` | JSON-RPC 2.0: `initialize`, `tools/list`, `tools/call` |
@@ -48,6 +48,7 @@ separate `X-Curator-Token` credential.
 | `GET` | `/v1/documents` | Paginated, searchable source documents |
 | `DELETE` | `/v1/documents` | Retract every chunk of one document |
 | `GET` | `/v1/evidence` | Read one evidence record by id |
+| `GET` | `/v1/evidence/{id}` | The same record, addressed by path id |
 | `GET` | `/v1/evidence/by-source` | Active evidence for one source URI |
 | `GET` | `/v1/scopes/stats` | Per-scope record counts |
 | `GET` | `/v1/keys` | List scoped API keys (never the secret) |
@@ -179,9 +180,12 @@ and retracts every active chunk of that document through `forgetBySourcePrefix`,
 so tombstones, derivation repair and the audit chain apply exactly as they do for
 a single forget.
 
-Reading raw evidence stays available: `GET /v1/evidence?id=<evidenceId>` returns
-one record, and `GET /v1/evidence/by-source?scope=&sourceUri=&limit=` lists the
-active chunks for one source.
+Reading raw evidence stays available: `GET /v1/evidence?id=<evidenceId>` and its
+path twin `GET /v1/evidence/<evidenceId>` return one record, and
+`GET /v1/evidence/by-source?scope=&sourceUri=&limit=` lists the active chunks for
+one source. The daemon's `/mcp` bridge exposes the same reads as
+`cortex_evidence` (`id` for one record, or `sourceUri` + `limit`/`offset` to page a
+document's chunks with `total`/`hasMore`).
 
 ## Recall
 
@@ -418,9 +422,13 @@ capability is `cortex deletion-cert` and `cortex verify-cert` in the CLI.
 
 ## Conflict resolution
 
-`GET /v1/conflicts?scope=` returns every open contradiction group in a scope,
-detected from the beliefs graph (`standing === "contested"`, or two competing
-active beliefs on one `claim_key`). Each candidate carries `beliefId`,
+`GET /v1/conflicts?scope=&claimKey=&query=&limit=&offset=` returns the open
+contradiction groups in a scope, detected from the beliefs graph
+(`standing === "contested"`, or two competing active beliefs on one `claim_key`).
+`claimKey` narrows to one group and `query` filters both sides' content
+case-insensitively; the response always reports `totalGroups`, `offset`, `limit`
+and `hasMore`, with `limit` capped at 500 (omitted means every matching group on
+REST; the `/mcp` tool sends its own default of 50 and caps at 200). Each candidate carries `beliefId`,
 `claimKey`, `content`, `standing`, `kind`, `assertedBy`, `validAt` / `invalidAt` /
 `recordedAt`, the verbatim `quotes` that still occur in their cited evidence, and
 `derivedFrom`.
@@ -438,17 +446,21 @@ A supplied `X-Curator-Token` is enforced. The CLI equivalent is
 
 ## Bi-temporal entity timeline
 
-`GET /v1/graph/entity/:id/timeline?scope=&includeRetracted=true&limit=` returns
-the full history of one entity — resolved by id, canonical name or alias — as
-chronological events of `kind` `evidence`, `belief` or `relation`.
+`GET /v1/graph/entity/:id/timeline?scope=&includeRetracted=true&datedOnly=true&limit=`
+returns the full history of one entity — resolved by id, canonical name or alias —
+as chronological events of `kind` `evidence`, `belief` or `relation`.
 
 Each event carries the *event* clock (`timestamp`: the stated `validAt` when the
 record has one, else its `recordedAt`) and the *ledger* clock (`recordedAt`), plus
-`invalidAt` / `expiredAt` once a record is withdrawn. That is what lets a reader
+`invalidAt` / `expiredAt` once a record is withdrawn, and `hasExplicitValidAt`
+(`true` only when the stated event time is materially different from the ledger
+clock). That is what lets a reader
 tell when a thing was true apart from when Cortex believed it. Belief quotes are
 emitted only when the quote still occurs verbatim in the cited evidence; a quote
-that no longer matches is dropped, never attributed by guesswork. `limit` defaults
-to 500 and is capped at 5000.
+that no longer matches is dropped, never attributed by guesswork. `datedOnly`
+keeps only explicitly dated events, dropping bulk ingest-time rows; the response
+reports `totalEvents` and `truncated`, and when it must truncate it keeps dated
+events first. `limit` defaults to 500 and is capped at 5000.
 
 ## Memory TTL and pinning
 
@@ -506,7 +518,7 @@ The role fixes the prefix and the permission floor:
 
 | Role | Prefix | Grants |
 | --- | --- | --- |
-| `read` | `cortex_ro_` | recall, graph, documents, evidence, timelines, deletion certificates, MCP read tools |
+| `read` | `cortex_ro_` | recall, graph, documents, evidence, timelines, deletion certificates, MCP read tools (`cortex_graph` `mode: "audit"` is `admin`) |
 | `ingest` | `cortex_in_` | read plus record, batch/dir ingest, Git and connector sync, enrichment and re-embed start/abort |
 | `write` | `cortex_rw_` | ingest plus assert, forget, work, watches, scopes, conflict resolution, TTL pruning |
 | `admin` | `cortex_ad_` | write plus key CRUD, approvals, Git and connector connection CRUD, verification, webhook management |
@@ -538,6 +550,15 @@ The interactive graph is a handful of cheap reads instead of one huge one.
 so cross-edges to nodes already on the canvas are returned too. `POST /v1/graph/build`
 accepts optional `maxEntities`, `maxRelations` and `minCooccurrence`; omitted
 means promote all clean entities and pairs meeting the co-occurrence floor.
+
+`GET /v1/graph?mode=…&limit=…` (and `POST /v1/graph` with `mode`/`limit`/`offset` in the
+JSON body) is the bounded reader the MCP `cortex_graph` tool
+uses: `why` (with `belief_id`), `neighborhood`/`entity` (with `entity`),
+`contested`, `stats`, `audit` and `full`. Every mode is capped by `limit`
+(default 50, max 200) and `contested`/`full` page with `offset`, so no mode is an
+unbounded full-graph dump. `audit` verifies the Ed25519 audit chain and requires
+the `admin` role. Omitting `mode` and `limit` keeps the historical full-graph
+answer.
 
 ## Ingest
 

@@ -40,7 +40,7 @@ export const skills: Skill[] = [
   {
     slug: "mcp",
     name: "mcp",
-    description: "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its source, page, conflict, timeline, deletion-certificate and prune tools, exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.",
+    description: "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its 21 tools (12 core plus 9 operator/read: source, page, compiled-skill, ontology, conflict, timeline, evidence, deletion-certificate and prune), exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.",
     version: "2.0.0",
     category: "core",
     status: "active",
@@ -110,7 +110,7 @@ export const skills: Skill[] = [
   {
     slug: "hermes",
     name: "hermes",
-    description: "Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — one-command `cortex install hermes` wiring, correct plugin path and all six files, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it.",
+    description: "Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — one-command `cortex install hermes` that honours `$HERMES_HOME`, correct plugin path and all six files, the `hermes cortex status|verify|recall|sync` CLI, fail-closed pre-compress checkpoint, fast ambient prefetch with a 20 s Tier D recall timeout, read-only key latching and curated-scope hygiene, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it over stdio or remote Streamable HTTP.",
     version: "2.0.0",
     category: "harnesses",
     status: "active",
@@ -218,7 +218,7 @@ export const catalogueMeta = {
   active: 16,
   archived: 4,
   files: 21,
-  bytes: 335928,
+  bytes: 348967,
 } as const;
 
 export const skillCounts = {

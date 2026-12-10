@@ -71,7 +71,8 @@ cortex assert --claim-key pricing_page#layout \
 ```
 
 The local daemon (`cortex serve`) listens on `http://127.0.0.1:8787` by default and serves
-the REST surface plus a **legacy 12-tool** JSON-RPC bridge at `/mcp`. The canonical
+the REST surface plus a JSON-RPC bridge at `/mcp` with **21** tools (12 legacy core plus 9
+operator/read). The canonical
 **8-tool** server is `@mocaos/cortex-mcp` over stdio or its own Streamable HTTP listener;
 point it at the same database file with `--db`. Every harness below can use either — pick
 one surface per client and stay on it.
@@ -100,7 +101,8 @@ codes — including `tombstone_blocked`, `citations_unresolved`, `cross_scope_pa
 
 `cortex_health`, `cortex_graph_core`, `cortex_entity_lookup`, `cortex_community_search`,
 `cortex_graph_build` and `cortex_enrich` are **not** on the canonical surface; they exist
-only on the daemon's legacy 12-tool `/mcp` or behind curator-only REST routes. Full
+only on the daemon's `/mcp` bridge (12 core tools plus 9 operator/read tools) or behind
+curator-only REST routes. Full
 schemas, transports, scoped `X-API-Key` headers, and per-harness configs:
 `cortexskills.org/mcp/SKILL.md`.
 
@@ -215,7 +217,7 @@ npx @mocaos/cortex uninstall opencode      # remove only Cortex-owned entries
 | `opencode` | `<project>/opencode.json` — `mcp.servers.cortex` + `cortex-local` with `codemode: false` | `/opencode/SKILL.md` |
 | `openclaw` | `~/.openclaw/openclaw.json` — `mcp.servers` + the `skills.entries.cortex` env block | `/openclaw/SKILL.md` |
 | `pi` | `<project>/.pi/settings.json` (extension) + `<project>/.pi/mcp.json` (`"exposure": "direct"`) | `/pi/SKILL.md` |
-| `hermes` | `~/.hermes/cortex.json` sidecar + provider status file; provider files under `~/.hermes/plugins/cortex/`, then `hermes memory setup` | `/hermes/SKILL.md` |
+| `hermes` | `$HERMES_HOME/cortex.json` sidecar + provider status file; provider files under `$HERMES_HOME/plugins/cortex/`, then `hermes memory setup` | `/hermes/SKILL.md` |
 
 `all` wires every harness detected on the machine and skips the rest with a reason. The
 installer deep-merges beside your existing providers and servers, backs a rewritten file up
@@ -297,9 +299,9 @@ value-keyed deletion cascades.
    `cortex import-okf <dir>` (OKF v0.2 vault, trust tiers mapped onto integrity). Every
    importer is idempotent (content-derived ids) and writes only through the gateway.
 5. **Agent harnesses, MCP and SDK bridges.** The standalone `cortex-mcp` server (the eight
-   canonical tools, stdio or HTTP), the daemon's `/mcp` (the same store plus the operator
+   canonical tools, stdio or HTTP), the daemon's `/mcp` (the same store plus the operator/read
    tools `cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`,
-   and the newer `cortex_conflicts`, `cortex_entity_timeline`, `cortex_deletion_cert` and
+   `cortex_conflicts`, `cortex_entity_timeline`, `cortex_evidence`, `cortex_deletion_cert` and
    `cortex_prune`), the TypeScript SDK (`@mocaos/cortex-client` with Vercel AI SDK
    `createCortexTools`), and the zero-dependency Python SDK (`mocaos-cortex`, with OpenAI
    Agents, LangGraph, LiteLLM, CrewAI and Pydantic AI drop-ins). Signed Watch webhooks
@@ -340,7 +342,7 @@ and `/mcp/SKILL.md` (MCP tools and per-client configs).
 | Skill | Fetch | Use it for |
 |---|---|---|
 | `pi` | `/pi/SKILL.md` | `cortex install pi`, `@mocaos/cortex-pi`, `createAgentSession`, `createMcpExtension()`, swarm demo |
-| `hermes` | `/hermes/SKILL.md` | `cortex install hermes`, `$HERMES_HOME/plugins/cortex/`, fail-closed checkpoint, multi-profile swarms |
+| `hermes` | `/hermes/SKILL.md` | `cortex install hermes` (honours `$HERMES_HOME`), `$HERMES_HOME/plugins/cortex/`, `hermes cortex status\|verify\|recall\|sync`, fail-closed checkpoint, multi-profile swarms |
 | `openclaw` | `/openclaw/SKILL.md` | `cortex install openclaw`, `openclaw skills install`, `openclaw mcp add`, cron heartbeat |
 | `opencode` | `/opencode/SKILL.md` | `cortex install opencode`, V2 `mcp.servers`, `{env:VAR}`, `codemode: false` |
 | `claude-code` | `/claude-code/SKILL.md` | `cortex install claude-code`, `.mcp.json` with `"type": "http"`, `claude mcp add` |

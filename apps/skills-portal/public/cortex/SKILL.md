@@ -474,7 +474,8 @@ cortex uninstall <hermes|openclaw|pi|opencode|claude-code>    # only Cortex-owne
 
 The installer writes the harness config for you — `.mcp.json` for Claude Code, `opencode.json`
 for OpenCode, `~/.openclaw/openclaw.json` for OpenClaw, `.pi/settings.json` plus
-`.pi/mcp.json` for Pi, `~/.hermes/cortex.json` for Hermes. It deep-merges beside unrelated
+`.pi/mcp.json` for Pi, `$HERMES_HOME/cortex.json` for Hermes (honouring an explicit
+`HERMES_HOME`, `~` expanded, before `~/.hermes`). It deep-merges beside unrelated
 servers, backs up any file it rewrites to `<file>.cortex.bak`, repeats byte-identically, and
 removes only Cortex-owned keys on uninstall. Exact per-client blocks if you would rather
 self-edit: `/mcp/SKILL.md`.
@@ -553,7 +554,7 @@ self-edit: `/mcp/SKILL.md`.
 5. **Harnesses, MCP and SDKs.** `cortex-mcp` for the eight canonical tools over stdio or HTTP;
    the daemon's `/mcp` for the same store plus `cortex_sources`, `cortex_pages`,
    `cortex_compile_skill`, `cortex_scope_ontology`, `cortex_conflicts`, `cortex_entity_timeline`,
-   `cortex_deletion_cert` and `cortex_prune`; `@mocaos/cortex-client` (Vercel AI SDK
+   `cortex_evidence`, `cortex_deletion_cert` and `cortex_prune`; `@mocaos/cortex-client` (Vercel AI SDK
    `createCortexTools`) and `mocaos-cortex` (OpenAI Agents, LangGraph, LiteLLM, CrewAI,
    Pydantic AI drop-ins). Signed Watch webhooks (`GET|POST /v1/webhooks`) push `watch.delta`,
    `conflict.detected`, `sync.completed` and `sync.failed` events with an HMAC-SHA256 signature.
@@ -563,19 +564,26 @@ self-edit: `/mcp/SKILL.md`.
    (`cortex_scope_ontology`, `PATCH /v1/scopes/:id`), and the ephemeral FTS-only `task` belief
    kind.
 
-### Governance and cancellation over `/mcp` and REST
+### Governance and read tools over `/mcp` and REST
 
-Current daemons expose four governance operator tools on `/mcp`; each is self-contained and
-maps to the same `/v1/*` route if your client predates it:
+Current daemons expose nine operator/read tools on `/mcp` beside the twelve core ones; each is
+self-contained and maps to the same `/v1/*` route if your client predates it:
 
 | `/mcp` tool | Argument spelling | REST equivalent |
 |---|---|---|
-| `cortex_conflicts` | `action` (`list` \| `resolve`), `scope`, `claimKey`, `resolutionAction` (`accept_winner` \| `retract_both`), `winnerBeliefId`, `reason` | `GET /v1/conflicts`, `POST /v1/conflicts/resolve` |
-| `cortex_entity_timeline` | `entityIdOrName` **required**, `scope`, `includeRetracted`, `limit` | `GET /v1/graph/entity/:id/timeline` |
+| `cortex_conflicts` | `action` (`list` \| `resolve`), `scope`/`scopeId`, `claimKey`, `query`, `limit` (default 50, max 200), `offset`, `resolutionAction` (`accept_winner` \| `retract_both`), `winnerBeliefId`, `reason` | `GET /v1/conflicts`, `POST /v1/conflicts/resolve` |
+| `cortex_entity_timeline` | `entityIdOrName` **required**, `scope`/`scopeId`, `includeRetracted`, `datedOnly` (`dated_only`), `limit` | `GET /v1/graph/entity/:id/timeline` |
+| `cortex_evidence` | `id`/`evidence_id` for one record, or `sourceUri`/`source_uri` + `scope`, `limit` (default 25, max 200), `offset` | `GET /v1/evidence/:id`, `GET /v1/evidence?id=`, `GET /v1/evidence/by-source` |
 | `cortex_deletion_cert` | `action` (`issue` \| `verify`), `tombstoneId`, `certificate`, `expectedPublicKeyPem` | `GET /v1/audit/deletion-certificate/:tombstoneId`, `POST /v1/audit/deletion-certificate/verify` |
 | `cortex_prune` | `scope`, `dryRun`, `taskTtlMs`, `hardForget`, `limit` | `POST /v1/prune` |
 
-`cortex_conflicts` `resolve` is a signed curator act; `cortex_deletion_cert` `issue` returns a
+`cortex_conflicts` `list` pages open conflict groups — `{ totalGroups, offset, limit, hasMore,
+conflicts }`, filtered by exact `claimKey` or a case-insensitive `query` — and `resolve` is a
+signed curator act. `cortex_entity_timeline` reports `hasExplicitValidAt` per event plus
+`totalEvents`/`truncated`, keeps the real event-time history when `datedOnly` is set, and drops
+bulk ingest-time rows first when it has to truncate. `cortex_evidence` is a pure read of one
+record by id or every chunk of a document by `sourceUri`, paginated with `total`/`hasMore`.
+`cortex_deletion_cert` `issue` returns a
 portable content-free receipt that `verify` checks offline; `cortex_prune` expires
 `metadata.staleAfter` / `ttlMs` evidence, forgets expired beliefs, exempts pinned records, and
 under `dryRun` reports the exact decision set without mutating.

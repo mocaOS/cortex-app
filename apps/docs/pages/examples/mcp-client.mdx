@@ -26,12 +26,13 @@ curl -s "$MCP" | jq '.protocolVersion, .tools'
  "cortex_watch","cortex_graph","cortex_graph_build","cortex_graph_core",
  "cortex_entity_lookup","cortex_community_search","cortex_enrich",
  "cortex_sources","cortex_pages","cortex_compile_skill","cortex_scope_ontology",
- "cortex_conflicts","cortex_entity_timeline","cortex_deletion_cert","cortex_prune"]
+ "cortex_conflicts","cortex_entity_timeline","cortex_evidence","cortex_deletion_cert",
+ "cortex_prune"]
 ```
 
-The daemon lists every tool it registers. The stdio package lists the eight
-canonical tools only, because the eight daemon-only tools (four self-configuration
-and four memory-governance) need a live daemon.
+The daemon lists every tool it registers — 12 core plus 9 operator/read tools. The stdio
+package lists the eight canonical tools only, because the nine daemon-only tools (four
+self-configuration and five governance/read) need a live daemon.
 
 With a keyed daemon, add `-H "X-API-Key: $CORTEX_KEY"` to every request.
 
@@ -172,7 +173,7 @@ CORTEX_DB=/srv/cortex/cortex.db npx @mocaos/cortex-mcp
 ```
 
 The payloads are identical for the tools both surfaces share; only the framing
-changes. The daemon additionally exposes the eight daemon-only tools above,
+changes. The daemon additionally exposes the nine daemon-only tools above,
 which the child process cannot offer.
 
 ## Harness configuration

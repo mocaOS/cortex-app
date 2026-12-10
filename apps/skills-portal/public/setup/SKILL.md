@@ -97,17 +97,25 @@ cortex serve --port 8788 --host 127.0.0.1 --dir ~/.cortex
 ```
 
 Endpoints: `/health`, `/v1/recall`, `/v1/record`, `/v1/assert`, `/v1/forget`,
-`/v1/graph` plus `core`, `neighborhood`, `entity`, `communities/search`, `build`,
-`/v1/graph/entity/:id/timeline`, `/v1/enrich` + `/v1/enrich/status` + `/v1/enrich/abort`,
+`/v1/graph` (plus `?mode=why|neighborhood|entity|contested|stats|audit|full&limit=&offset=`)
+with `core`, `neighborhood`, `entity`, `communities/search`, `build`,
+`/v1/graph/entity/:id/timeline` (`?datedOnly=true` keeps only explicitly dated events),
+`/v1/enrich` + `/v1/enrich/status` + `/v1/enrich/abort`,
 `/v1/reembed` + `/v1/reembed/status` + `/v1/reembed/abort`,
-`/v1/ingest/batch`, `/v1/ingest/dir`, `/v1/evidence/by-source`, `/v1/documents`,
+`/v1/ingest/batch`, `/v1/ingest/dir`, `/v1/evidence` (`?id=`), `/v1/evidence/:id`,
+`/v1/evidence/by-source`, `/v1/documents`,
 `/v1/sources/git` (+ `verify`, `browse`, `:id/sync`, `:id/abort`) with the
 `/v1/sources/github` aliases, `/v1/connectors` and `/v1/sources/connectors`,
 `/v1/pages` (+ `:slug`, `:slug/freshness`), `/v1/skills/compile`, `/v1/keys`, `/v1/work`,
-`/v1/watch`, `/v1/webhooks` (+ `:id`, `:id/test`), `/v1/conflicts` (+ `resolve`),
+`/v1/watch`, `/v1/webhooks` (+ `:id`, `:id/test`),
+`/v1/conflicts` (+ `?limit=&offset=&claimKey=&query=` and `resolve`),
 `/v1/audit/deletion-certificate/:tombstoneId` (+ `verify`), `/v1/prune`, `/v1/scopes`,
 `/v1/verify`, `/mcp` (JSON-RPC bridge, protocol `2026-07-28`),
 `/v1/curator/pending`, `/v1/approve`, and the zero-build inspector at `GET /ui`.
+
+Two write paths, one difference worth knowing: `POST /v1/record` takes one payload you chunk
+yourself and keeps your `sourceUri` verbatim, so external canonical URLs survive;
+`POST /v1/ingest/batch` parses the files and assigns `upload://…` source URIs.
 
 `/ui` is the **Graph Explorer & Human Curator Workbench**: one self-contained HTML
 document from `@mocaos/cortex-inspector` with a graph/lineage view, live counters, a
@@ -117,8 +125,9 @@ pending + contested approval queue, and an offline audit badge. It is mounted be
 token is never accepted on the agent `X-API-Key` routes.
 
 Set `CORTEX_API_KEY` before binding to anything other than loopback. The daemon's `/mcp`
-is a 12-tool legacy surface; the canonical eight-tool server is separate — see
-`/mcp/SKILL.md`.
+bridges 12 core tools plus 9 operator/read tools (sources, pages, compiled skills, ontology,
+conflicts, entity timeline, evidence, deletion certificates, prune); the canonical eight-tool
+server is separate — see `/mcp/SKILL.md`.
 
 ## Cold start — the first sixty seconds, in order
 
@@ -249,7 +258,7 @@ npx @mocaos/cortex uninstall opencode        # remove only Cortex-owned entries
 | `opencode` | `<project>/opencode.json` — `mcp.servers.cortex` + `cortex-local`, `codemode: false` | `opencode mcp add cortex --url http://127.0.0.1:8787/mcp` |
 | `openclaw` | `~/.openclaw/openclaw.json` — `mcp.servers` + `skills.entries.cortex` env | `openclaw mcp add cortex --command npx --arg -y --arg @mocaos/cortex-mcp` |
 | `pi` | `<project>/.pi/settings.json` extension entry + `<project>/.pi/mcp.json` (`"exposure": "direct"`) | `pi install npm:@mocaos/cortex-pi` |
-| `hermes` | `~/.hermes/cortex.json` sidecar + provider status file (provider files in `~/.hermes/plugins/cortex/`) | copy the six provider files, then `hermes memory setup` |
+| `hermes` | `$HERMES_HOME/cortex.json` sidecar + provider status file (provider files in `$HERMES_HOME/plugins/cortex/`; `$HERMES_HOME` is honoured, `~` expanded) | copy the six provider files, then `hermes memory setup` |
 
 `all` wires every detected harness and skips the rest with a reason. The installer deep-merges
 beside unrelated providers, agents and servers; backs a rewritten file up to
@@ -386,11 +395,12 @@ zero duplicates and never silently overwrites.
 
 - `cortex-mcp` — the eight canonical tools over stdio or its own Streamable HTTP listener,
   embedding the SQLite database directly (no URL, no key).
-- daemon `/mcp` — the same store behind `cortex serve`, plus the operator tools
-  `cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`, and the
-  newer `cortex_conflicts` (list / resolve contradictions), `cortex_entity_timeline`
-  (bi-temporal entity history), `cortex_deletion_cert` (issue / verify a signed deletion
-  receipt) and `cortex_prune` (accountable TTL / pin sweep).
+- daemon `/mcp` — the same store behind `cortex serve`, plus the operator/read tools
+  `cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`, and
+  `cortex_conflicts` (list / resolve contradictions), `cortex_entity_timeline`
+  (bi-temporal entity history), `cortex_evidence` (full evidence text by id, or a document's
+  chunks by `sourceUri`), `cortex_deletion_cert` (issue / verify a signed deletion receipt)
+  and `cortex_prune` (accountable TTL / pin sweep).
 - `@mocaos/cortex-client` — TypeScript SDK with the Vercel AI SDK `createCortexTools` bridge.
 - `mocaos-cortex` — zero-dependency Python SDK with OpenAI Agents, LangGraph, LiteLLM, CrewAI
   and Pydantic AI drop-ins.

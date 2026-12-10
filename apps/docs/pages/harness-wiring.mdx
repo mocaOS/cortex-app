@@ -3,7 +3,7 @@ title: Harness wiring
 description: Verified one-command installs for Pi, Hermes, OpenClaw, OpenCode V2 and Claude Code — one MCP endpoint, one credential contract.
 ---
 
-Cortex is a memory layer, not a destination. Every harness below talks to the same endpoint and the same eight canonical MCP tools — the daemon adds eight daemon-only tools on top — and every install is one command plus a config entry.
+Cortex is a memory layer, not a destination. Every harness below talks to the same endpoint and the same eight canonical MCP tools — the daemon adds nine operator/read tools on top — and every install is one command plus a config entry.
 
 Start the server once:
 
@@ -90,12 +90,18 @@ Lifecycle: `session_start` registers the principal and records a signed `pi_sess
 
 Hermes is the P0 wedge: a native Python `MemoryProvider` with a **fail-closed** pre-compression checkpoint. Zero Python dependencies — stdlib `urllib` only.
 
+`cortex install hermes` targets the profile the way Hermes does: an explicit `--home`, then
+`$HERMES_HOME` when set (a leading `~` is expanded), then `~/.hermes`. Copy all six provider
+files — the CLI subcommands live in `cli.py` and the dashboard form in `config_schema.py`:
+
 ```bash
 D="${HERMES_HOME:-$HOME/.hermes}/plugins/cortex"
 mkdir -p "$D"
-cp packages/adapters/hermes/{__init__.py,client.py,plugin.yaml,README.md} "$D/"
+cp packages/adapters/hermes/{__init__.py,client.py,cli.py,config_schema.py,plugin.yaml,README.md} "$D/"
 hermes memory setup     # choose "cortex"
 hermes memory status    # expect: provider=cortex, available
+hermes cortex status    # local config probe, no network (--advice for one /health call)
+hermes cortex verify    # /health + a one-item recall read-path probe
 ```
 
 The loader discovers directory providers at `$HERMES_HOME/plugins/cortex/` — **not** `plugins/memory/cortex/`. Then:
@@ -117,7 +123,25 @@ export CORTEX_SCOPE="private"
 export CORTEX_API_KEY="cortex_rw_…"   # only if the server enforces auth
 ```
 
-Non-secret settings may live in the provider sidecar `$HERMES_HOME/cortex.json` (`url`, `scope`, `cli`, `timeout_s`); secrets stay in `~/.hermes/.env`. When the HTTP server is unreachable the provider falls back to the local `cortex` CLI; disable with `CORTEX_ALLOW_CLI=0`.
+Non-secret settings may live in the provider sidecar `$HERMES_HOME/cortex.json` (`url`, `scope`, `cli`, `timeout_s`, `read_only`, `sync_turns`); secrets stay in `$HERMES_HOME/.env`. When the HTTP server is unreachable the provider falls back to the local `cortex` CLI; disable with `CORTEX_ALLOW_CLI=0`.
+
+Ambient `prefetch`/`queue_prefetch` send `use_decomposer: false`, so the pre-turn recall never blocks on multi-round escalation; an explicit `cortex_recall` tool call keeps full escalation with a `20 s` default timeout. A read-only key that hits `403 insufficient_role` on a record write latches read-only mode for the session instead of retrying background writes, and `read_only: true` / `sync_turns: false` in the sidecar disable automatic turn capture without any new environment variable. On a read-only profile also set `compression.checkpoint_required: false`.
+
+To add a server beside the provider, use stdio against the same database (the canonical 8
+tools), the canonical `@mocaos/cortex-mcp --transport http` listener or a hub `/mcp` (also the
+8 canonical tools), or a `cortex serve` `/mcp` URL (the 21-tool daemon surface: 12 core plus 9
+operator/read). Register it through the CLI rather than editing `config.yaml` — Hermes's agent
+file-write guardrail blocks a direct `write_file` edit:
+
+```bash
+hermes mcp add cortex --url https://cortex.example.org/mcp --auth header
+hermes config set mcp_servers.cortex.enabled true
+hermes mcp list
+```
+
+`--auth header` prompts for the token, stores it in `$HERMES_HOME/.env` and sends
+`Authorization: Bearer …` (Cortex accepts that alongside `X-API-Key`). For non-interactive
+setup, write the YAML block with `X-API-Key: "${CORTEX_API_KEY}"` instead.
 
 ## OpenClaw
 

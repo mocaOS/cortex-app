@@ -821,9 +821,42 @@ paths:
         entities plus scope stats; `entity` returns the entity and its
         neighbourhood, `belief_id` (alias `why`) returns the full derivation tree,
         `depth` bounds traversal (1–3 in the MCP schema).
+
+        `mode` opts into the bounded reader used by the MCP tool: `why` (with
+        `belief_id`) returns one belief's derivation lineage, `neighborhood` /
+        `entity` (with `entity`) a capped subgraph, `contested` a page of open
+        disagreements, `stats` SQL counters only, `audit` the Ed25519 audit-chain
+        verification and `full` bounded entity and contested pages with honest
+        totals. Every mode is capped by `limit` (default 50, max 200) and pages
+        `contested`/`full` with `offset`; no mode returns an unbounded full-graph
+        dump. `mode: "audit"` requires the `admin` role.
       operationId: graphQuery
       x-mcp-tool: cortex_graph
       parameters:
+        - name: mode
+          in: query
+          required: false
+          description: Bounded inspection mode. Omitted with no `limit` keeps the historical full-graph answer.
+          schema:
+            type: string
+            enum: [why, neighborhood, entity, contested, stats, audit, full]
+        - name: limit
+          in: query
+          required: false
+          description: Page size for the bounded modes (1–200, default 50).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          description: Rows to skip in `contested` and `full`.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
         - name: scope
           in: query
           required: false
@@ -909,8 +942,9 @@ paths:
       description: |
         Body variant of `GET /v1/graph`. `beliefId` selects the `why` tree,
         `entity` selects an entity neighbourhood, `depth` bounds traversal. The
-        MCP tool additionally offers `mode` (`entity|neighborhood|why|contested|
-        stats|audit`); REST infers the mode from which field is present.
+        MCP tool additionally offers `mode` (`why|neighborhood|entity|contested|
+        stats|audit|full`) with `limit` (default 50, max 200) and `offset`; REST
+        infers the mode from which field is present unless `mode` is sent.
       operationId: graph
       x-mcp-tool: cortex_graph
       requestBody:
@@ -2431,6 +2465,54 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/evidence/{id}:
+    get:
+      tags: [Documents]
+      summary: Read one evidence record by path id
+      description: |
+        Path-shaped twin of `GET /v1/evidence?id=`: returns one immutable evidence
+        record by its `ev_…` id, including status (`active` or `retracted`),
+        integrity, source metadata, `sourceUri` and signature. `by-source` is a
+        distinct route, so a document id never lands here. A scoped key can only
+        read evidence inside its scope allowlist (`403 scope_forbidden` otherwise).
+      operationId: getEvidenceByPath
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Evidence id (`ev_…`), URL-encoded. A malformed percent escape is `400 invalid_request`.
+          schema:
+            type: string
+          example: ev_01H8ZQ4C7V9M2K3P
+      responses:
+        "200":
+          description: The evidence record.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvidenceGetResult"
+        "400":
+          description: A malformed evidence id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown evidence (`evidence.not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: evidence ev_unknown not found
+                code: evidence.not_found
         "500":
           $ref: "#/components/responses/Error"
   /v1/evidence/by-source:
@@ -5343,7 +5425,11 @@ paths:
         attributed by guesswork) and every direct derivation parent.
 
         Read-only and scope-local; a scope with no contradictions answers
-        `conflicts: []`. Minimum role is `read` (`cortex_ro_`).
+        `conflicts: []`. `claimKey` narrows to one group, `query` filters both
+        sides' content case-insensitively, and `limit`/`offset` page the answer —
+        the response always reports `totalGroups`, `offset`, `limit` and
+        `hasMore`, so a client never guesses whether it saw everything. Minimum
+        role is `read` (`cortex_ro_`).
       operationId: listScopeConflicts
       parameters:
         - name: scope
@@ -5352,9 +5438,39 @@ paths:
           description: Scope id or alias; defaults to the daemon's default scope. `scope_id` is accepted as an alias.
           schema:
             type: string
+        - name: claimKey
+          in: query
+          required: false
+          description: Return only the groups for this exact claim key (`claim_key` accepted).
+          schema:
+            type: string
+          example: price:tier_b:q3
+        - name: query
+          in: query
+          required: false
+          description: Case-insensitive substring filter over claim keys and both sides' content (`q` accepted).
+          schema:
+            type: string
+          example: tier_b
+        - name: limit
+          in: query
+          required: false
+          description: Maximum groups returned. Omitted means every matching group; the MCP tool always sends its own default of 50 and caps at 200, while REST caps at 500.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+        - name: offset
+          in: query
+          required: false
+          description: Groups to skip, for paging. `hasMore` in the response says whether another page exists.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
       responses:
         "200":
-          description: Every open contradiction in the scope, in `claimKey` order.
+          description: The matching contradiction groups plus honest paging totals.
           content:
             application/json:
               schema:
@@ -5362,6 +5478,10 @@ paths:
               example:
                 success: true
                 scopeId: scope:team-pricing
+                totalGroups: 2
+                offset: 0
+                limit: 2
+                hasMore: false
                 conflicts:
                   - scopeId: scope:team-pricing
                     claimKey: price:tier_b:q3
@@ -5495,8 +5615,16 @@ paths:
         Each event carries `timestamp` (the event clock: the stated `validAt`
         when there is one, else `recordedAt`), plus `recordedAt` from the
         ledger, so a retro-active statement is visibly recorded later than it
-        is valid. `includeRetracted: true` adds withdrawn and expired records;
-        without it the timeline is the current story. `limit` defaults to 500
+        is valid. `hasExplicitValidAt` is per event (`true` only when the stated
+        event time is materially different from the ledger clock), so a
+        retro-active statement is distinguishable from a bulk upload.
+        `includeRetracted: true` adds withdrawn and expired records; without it
+        the timeline is the current story. `datedOnly` keeps only explicitly
+        dated events and drops bulk ingest-time rows, so a page of real history
+        is never crowded out by an upload. `totalEvents` reports how many events
+        were found before `limit`/`datedOnly` applied and `truncated` says the
+        page is a strict subset; when it truncates it keeps dated events first.
+        `limit` defaults to 500
         and is capped at 5000 events. Minimum role is `read` (`cortex_ro_`).
       operationId: getEntityTimeline
       parameters:
@@ -5511,6 +5639,13 @@ paths:
           in: query
           required: false
           description: Include withdrawn, superseded and expired records. `include_retracted` is accepted as an alias.
+          schema:
+            type: boolean
+            default: false
+        - name: datedOnly
+          in: query
+          required: false
+          description: Keep only explicitly dated events, dropping bulk ingest-time rows. `dated_only` is accepted as an alias.
           schema:
             type: boolean
             default: false
@@ -7205,10 +7340,14 @@ components:
       additionalProperties: false
     GraphQuery:
       type: object
-      description: Body for `POST /v1/graph`. Present fields select the inspection mode.
+      description: Body for `POST /v1/graph`. Present fields select the inspection mode; `mode` opts into the same bounded reader as the query-parameter form.
       properties:
         scope:
           type: string
+        mode:
+          type: string
+          enum: [why, neighborhood, entity, contested, stats, audit, full]
+          description: Bounded inspection mode. `audit` verifies the Ed25519 audit chain and requires the `admin` role.
         beliefId:
           type: string
           description: "Belief whose derivation tree (`why`) is returned. The MCP tool calls this `mode: why`."
@@ -7221,6 +7360,15 @@ components:
           minimum: 1
           maximum: 3
           default: 1
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 200
+          default: 50
+        offset:
+          type: integer
+          minimum: 0
+          default: 0
       additionalProperties: false
     EntityNode:
       type: object
@@ -11405,13 +11553,25 @@ components:
       additionalProperties: false
     ScopeConflictsResult:
       type: object
-      required: [success, scopeId, conflicts]
+      required: [success, scopeId, totalGroups, offset, limit, hasMore, conflicts]
       properties:
         success:
           type: boolean
           const: true
         scopeId:
           type: string
+        totalGroups:
+          type: integer
+          description: Every group that matched the filters, before `limit`/`offset`.
+        offset:
+          type: integer
+          description: Groups skipped by this page.
+        limit:
+          type: integer
+          description: Maximum groups this page could hold (`totalGroups` when no limit was sent).
+        hasMore:
+          type: boolean
+          description: True when another page exists after this one.
         conflicts:
           type: array
           description: One group per conflicting claim key, in `claimKey` order; empty when the scope has no contradictions.
@@ -11512,6 +11672,14 @@ components:
           description: "The other end of the relation, on `kind: relation` events."
         sourceUri:
           type: string
+        hasExplicitValidAt:
+          type: boolean
+          description: |
+            True only when the record carries a stated event time materially
+            different from the ledger clock (`|validAt - recordedAt| > 1
+            minute`). Bulk-upload rows with no stated time — or a `validAt`
+            stamped milliseconds before ingest — report `false`, so `datedOnly`
+            and the dated-first page see real history only.
         quotes:
           type: array
           items:
@@ -11552,9 +11720,15 @@ components:
           $ref: "#/components/schemas/EntityTimelineEntity"
         events:
           type: array
-          description: Ordered by `timestamp`, capped by `limit`.
+          description: Ordered by `timestamp`, capped by `limit` and filtered by `datedOnly`.
           items:
             $ref: "#/components/schemas/EntityTimelineEvent"
+        totalEvents:
+          type: integer
+          description: Every event found before `limit` (and before `datedOnly`) was applied.
+        truncated:
+          type: boolean
+          description: True when `events` is a strict subset of the found events; dated events are kept first.
       additionalProperties: false
     EntityTimelineEnvelope:
       type: object

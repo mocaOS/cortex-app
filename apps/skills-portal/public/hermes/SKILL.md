@@ -1,7 +1,7 @@
 ---
 name: hermes
 version: "2.0.0"
-description: Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — one-command `cortex install hermes` wiring, correct plugin path and all six files, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it.
+description: Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — one-command `cortex install hermes` that honours `$HERMES_HOME`, correct plugin path and all six files, the `hermes cortex status|verify|recall|sync` CLI, fail-closed pre-compress checkpoint, fast ambient prefetch with a 20 s Tier D recall timeout, read-only key latching and curated-scope hygiene, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it over stdio or remote Streamable HTTP.
 category: harnesses
 status: active
 license: Apache-2.0
@@ -86,7 +86,7 @@ disable it with `CORTEX_ALLOW_CLI=0` (a remote hub failure must never be answere
 stale local database).
 
 Non-secret settings live in the provider-owned sidecar `$HERMES_HOME/cortex.json` (`url`,
-`scope`, `cli`, `timeout_s`, mode `0600`, atomic replace). Secrets live in
+`scope`, `cli`, `timeout_s`, `read_only`, `sync_turns`, mode `0600`, atomic replace). Secrets live in
 `$HERMES_HOME/.env` and are read through Hermes' secret scope: `config_schema.py` **never**
 writes `CORTEX_API_KEY` to the sidecar.
 
@@ -97,13 +97,36 @@ memory:
   provider: cortex
 ```
 
+## The `hermes cortex` CLI
+
+`cli.py` registers one command group on the Hermes CLI. It runs natively — no extra binary,
+no `pip install`, no separate package — as soon as all six provider files are copied into
+`$HERMES_HOME/plugins/cortex/` and `hermes memory setup` has selected `cortex`:
+
+| Command | What it does | Network |
+|---|---|---|
+| `hermes cortex status [--json] [--advice]` | Local configuration and availability probe: resolved `url`, `scope`, transport, provider state. `--advice` adds exactly one `GET /health` call and renders the three-light tier advice | offline unless `--advice` |
+| `hermes cortex verify [--query Q] [--json]` | `GET /health` plus a one-item recall probe on the read path; reports the server version, recall status and transport | yes |
+| `hermes cortex recall QUERY [--k N] [--max-tokens N] [--min-standing proposed\|corroborated\|accepted] [--json]` | Evidence-first recall rendered as fenced-free lines with standing and citations, or raw JSON | yes |
+| `hermes cortex sync [CONTENT] [--since-seq N] [--json]` | With `CONTENT`, records a note as `source_class="hermes_cli_sync"` evidence; without it, lists recall-time deltas since `--since-seq` | yes |
+
+`--hermes-home` belongs to the `cortex` command group, so it goes **before** the subcommand —
+`hermes cortex --hermes-home /path status`. Its default is `$HERMES_HOME`, else `~/.hermes`.
+Every subcommand also accepts `--json`. Failures keep the structured `{success, error, code}`
+envelope, so a script can branch on the server's code instead of parsing prose.
+
 ## Self-service setup (agent-driven)
 
-The one-command path is `cortex install hermes` (or `npx @mocaos/cortex install hermes` when the CLI is not on PATH). It writes `~/.hermes/cortex.json` (`url`,
-`scope`) and `~/.hermes/plugins/cortex/status.json` (mode `0600`), deep-merges beside an
-existing sidecar, backs up a file it rewrites to `<file>.cortex.bak`, and never writes a
-secret. It wires the sidecar — the provider's Python files still come from the copy above (or
-the published package), and `hermes memory setup` still selects `cortex`.
+The one-command path is `cortex install hermes` (or `npx @mocaos/cortex install hermes` when
+the CLI is not on PATH). It resolves the profile the way Hermes does: a programmatic
+`hermesHome` option wins, else `$HERMES_HOME` when set (a leading `~` is expanded) — but only
+when `--home` is not passed, because `--home /x` pins `/x/.hermes` and stays isolated from the
+ambient `$HERMES_HOME` (the same guard that keeps test and scripted runs hermetic) — else
+`<home>/.hermes`. It writes `<hermes home>/cortex.json` (`url`, `scope`) and
+`<hermes home>/plugins/cortex/status.json` (mode `0600`), deep-merges beside an existing
+sidecar, backs up a file it rewrites to `<file>.cortex.bak`, and never writes a secret. It
+wires the sidecar — the provider's Python files still come from the copy above (or the
+published package), and `hermes memory setup` still selects `cortex`.
 
 ```bash
 cortex install hermes                 # or --dry-run to see the planned files and key diff
@@ -175,6 +198,40 @@ unrecoverable. Those provenance labels (`hermes_turn`, `hermes_transcript`,
 nine-value list in `/cortex/SKILL.md`, so an agent calling `cortex_record` over MCP must pick
 one of those.
 
+## Latency, read-only keys and curated scopes
+
+**Ambient recall stays on the fast path.** `prefetch()` and `queue_prefetch()` send
+`use_decomposer: false`, so the pre-turn injection never blocks on multi-round Heavy Mode
+escalation — a turn starts in the same budget whether the corpus is Tier A or Tier D. An
+explicit `cortex_recall` tool call is different: unless the agent passes `use_decomposer`
+itself, it keeps the server default, full Tier D escalation, and a `20 s` client timeout
+(up from a 5 s default that produced socket timeouts on large corpora). `CORTEX_TIMEOUT_S`
+or the sidecar `timeout_s`, when set, still wins for every operation.
+
+**Read-only keys latch instead of retrying.** When a `cortex_ro_*` key is refused with
+`403 insufficient_role` on a record write — `sync_turn`, `on_session_end` or an explicit
+`cortex_record` — the provider latches read-only mode for that session, so later turns stop
+retrying background writes that cannot succeed. Explicit tool calls still reach the server
+and return the structured `insufficient_role` envelope, so a caller sees the refusal instead
+of a silent no-op. `cortex_assert` / `cortex_forget` refusals do **not** latch: `assert` and
+`cortex_record` need different roles (`write` vs `ingest`), and a read key that cannot record
+may still be allowed to assert in a deployment that grants it.
+
+**Keep automatic turn capture out of a curated scope.** In `$HERMES_HOME/cortex.json`, two
+optional non-secret booleans govern automatic writes (no new environment variables):
+
+| Key | Effect |
+|---|---|
+| `read_only: true` | The key's role cannot write: skip automatic turn and session-end archiving. Explicit tool calls are untouched and still surface the server's verdict |
+| `sync_turns: false` | Keep ambient recall, stop writing each turn as evidence |
+
+Both default to write-enabled, so an untouched profile behaves exactly as before. Point the
+provider's `CORTEX_SCOPE` at a conversational scope (`scope:private`) rather than at a
+curated document or reference scope whose contents are supposed to be the institution's
+approved record — otherwise every turn becomes new evidence in the corpus a human curates.
+On a read-only profile also set `compression.checkpoint_required: false`, so compaction does
+not fail closed on an archive the key is not allowed to write.
+
 ## Fail-closed checkpoint
 
 ```yaml
@@ -202,7 +259,7 @@ cannot trust is worse than a blocked compaction.
 
 | Tool | Use |
 |---|---|
-| `cortex_recall` | Explicit recall with `query`, `k`, `max_tokens`, `min_standing`; fenced, citations, `status` |
+| `cortex_recall` | Explicit recall with `query`, `k`, `max_tokens`, `min_standing`, optional `use_decomposer` (omit it for full Tier D escalation); fenced, citations, `status` |
 | `cortex_record` | Record durable signed evidence (`content` required; `source_class`, `source_uri` optional) |
 | `cortex_assert` | Assert/corroborate/supersede/contest a belief |
 | `cortex_forget` | Tombstone one of `evidence_id` / `belief_id` / `value` with a required `reason` |
@@ -283,6 +340,44 @@ mcp_servers:                     # Hermes v0.19+ key; tools appear as mcp_cortex
     env:
       CORTEX_DB: "/home/you/.cortex/cortex.db"
 ```
+
+Or point the same entry at a running server over Streamable HTTP — no Node child process, no
+database path. Which tool set you get depends on the URL: the canonical
+`@mocaos/cortex-mcp --transport http` listener (or a hub's `/mcp`) exposes the **8 canonical
+tools**, while `cortex serve`'s `/mcp` URL exposes the **21-tool daemon surface** (12 core
+plus 9 operator/read tools).
+
+```yaml
+# $HERMES_HOME/config.yaml — remote variant
+mcp_servers:
+  cortex:
+    url: "https://cortex.example.org/mcp"
+    headers:
+      X-API-Key: "${CORTEX_API_KEY}"
+    enabled: true
+    timeout: 60
+```
+
+`${CORTEX_API_KEY}` is read from `$HERMES_HOME/.env`, so the key never lands in `config.yaml`.
+`enabled: true` is explicit because a disabled entry parses but registers no tools, and
+`timeout: 60` is in seconds — enough for a Tier D recall, which can escalate through several
+decomposition rounds.
+
+**Prefer `hermes mcp add` / `hermes config set` over editing the file.** Hermes's agent
+file-write guardrail blocks an agent's direct `write_file` edit of `$HERMES_HOME/config.yaml`,
+so a hand-written block may be rejected or silently reverted. Register or change the entry
+through the CLI:
+
+```bash
+hermes mcp add cortex --url https://cortex.example.org/mcp --auth header
+hermes config set mcp_servers.cortex.enabled true
+hermes mcp list                         # the cortex entry should be listed
+```
+
+`--auth header` is the verified Hermes v0.19.0 form: it prompts interactively for the token,
+stores it in `$HERMES_HOME/.env`, and sends `Authorization: Bearer …` — which Cortex accepts
+alongside `X-API-Key`. For non-interactive or operator setup, write the `mcp_servers:` YAML
+block above instead, with `X-API-Key: "${CORTEX_API_KEY}"`.
 
 Rules that keep the two tiers coherent:
 

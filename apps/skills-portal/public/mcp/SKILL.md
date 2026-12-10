@@ -1,7 +1,7 @@
 ---
 name: mcp
 version: "2.0.0"
-description: Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its source, page, conflict, timeline, deletion-certificate and prune tools, exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.
+description: Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its 21 tools (12 core plus 9 operator/read: source, page, compiled-skill, ontology, conflict, timeline, evidence, deletion-certificate and prune), exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.
 category: core
 status: active
 license: Apache-2.0
@@ -18,7 +18,7 @@ cold-start failure:
 |---|---|---|---|
 | **Canonical** `@mocaos/cortex-mcp` | `cortex-mcp --transport stdio --db <path>` (or `--transport http --port <port>`) | the **8** tools below, alphabetical | `2026-07-28` primary; `2025-11-25` / `2025-06-18` handshake fallback |
 | **Hub** `@mocaos/cortex-hub` | `POST https://<hub>/mcp` with `X-API-Key` | the same **8** tools | same `2026-07-28` contract |
-| **Daemon convenience** `cortex serve` | `POST http://127.0.0.1:8787/mcp` | **12** legacy tools, plus **eight** operator tools on current daemons: `cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`, `cortex_conflicts`, `cortex_entity_timeline`, `cortex_deletion_cert`, `cortex_prune` | legacy JSON-RPC `initialize` → `tools/list` → `tools/call`, text content only |
+| **Daemon convenience** `cortex serve` | `POST http://127.0.0.1:8787/mcp` | **21** tools: the **12** legacy core tools plus **9** operator/read tools — `cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`, `cortex_conflicts`, `cortex_entity_timeline`, `cortex_evidence`, `cortex_deletion_cert`, `cortex_prune` | legacy JSON-RPC `initialize` → `tools/list` → `tools/call`, text content only |
 
 The canonical server embeds the engine: it opens the SQLite database itself, so there is no
 HTTP hop, no `CORTEX_URL` and no API key. The daemon endpoint is the zero-install bridge in
@@ -54,10 +54,10 @@ front of the same database when you already run `cortex serve`.
 8. **`cortex_forget` takes one target, not a `target` object.** Set exactly one of
    `claim_key`, `evidence_id`, `belief_id` or `value`, plus a mandatory `reason`.
 9. **Connecting sources is a daemon operation, not a canonical tool.** Git forges, connector
-   plugins and knowledge outputs live on the daemon's operator tools (`cortex_sources`,
+   plugins and knowledge outputs live on the daemon's operator/read tools (`cortex_sources`,
    `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`, `cortex_conflicts`,
-   `cortex_entity_timeline`, `cortex_deletion_cert`, `cortex_prune`) and on `/v1/*` routes. The
-   canonical eight stay the memory verbs; do not look for `cortex_sources` on
+   `cortex_entity_timeline`, `cortex_evidence`, `cortex_deletion_cert`, `cortex_prune`) and on
+   `/v1/*` routes. The canonical eight stay the memory verbs; do not look for `cortex_sources` on
    `@mocaos/cortex-mcp`.
 
 ## The eight tools — exact contract
@@ -215,31 +215,63 @@ the stateless revision. Its twelve tools:
 |---|---|---|
 | `cortex_health` | — | `GET /health` |
 | `cortex_record` | `content` **required**, `scope`, `source_class`, `source_uri`, `valid_at`, `idempotency_key`, `metadata` | `cortex_record` |
-| `cortex_recall` | `query` **required**, `scope`, `k`, `max_tokens`, `min_standing`, `include_history`, `as_of`, `rerank` | `cortex_recall` |
+| `cortex_recall` | `query` **required**, `scope`, `scope_id`, `k`, `max_tokens`, `min_standing`, `include_history`, `as_of`, `as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `rerank`, `use_decomposer` | `cortex_recall` |
 | `cortex_assert` | `content`, `claim_key`, `derived_from` **all required**; `quotes` is `string[]` | `cortex_assert` |
 | `cortex_forget` | `reason` **required**, `evidence_id`, `belief_id`, `value`, `scope`, `crypto_shred` | `cortex_forget` |
 | `cortex_watch` | `scope`, `since_seq` | `cortex_watch` |
-| `cortex_graph` | `scope`, `entity`, `belief_id`, `depth` | `cortex_graph` |
+| `cortex_graph` | `mode` (`why` \| `neighborhood` \| `entity` \| `contested` \| `stats` \| `audit` \| `full`), `scope`/`scope_id`, `entity`, `belief_id`, `depth`, `limit` (default 50, max 200), `offset` | `cortex_graph` |
 | `cortex_graph_build` | `scope`, `max_entities`, `max_relations`, `min_cooccurrence` | graph promotion (no canonical tool) |
 | `cortex_graph_core` | `scope`, `limit`, `connected_only` | graph core subgraph |
 | `cortex_entity_lookup` | `query` **required**, `scope`, `limit`, `neighbor_limit`, `evidence_limit` | entity search |
 | `cortex_community_search` | `query`, `scope`, `limit` | community search |
 | `cortex_enrich` | `scope`, `mode` (`full`/`communities`), `concurrency` | background `POST /v1/enrich` |
 
-Current daemons add four more operator tools for governance and lifecycle — self-contained, no
-`/v1/*` round-trip needed:
+`cortex_recall` keeps two read shapes on the daemon. Passing `include_evidence: false` or
+`include_beliefs: false` rebuilds `fencedContext` from only the remaining item types and
+reports `status: "partial"`; if the filter removes everything that cleared the floor the answer
+is `status: "nothing_known"` with `stats.abstainReason: "filtered_by_type"` — an honest empty
+result, not an error.
+
+`cortex_graph` is bounded in every mode — never an unbounded full-graph dump. `why` returns
+one belief's derivation lineage (with `belief_id`), `neighborhood`/`entity` a capped subgraph
+around `entity` at `depth`, `contested` a page of open disagreements, `stats` SQL counters
+only, `audit` the Ed25519 audit-chain verification (admin role), and `full` bounded entity and
+contested pages with honest totals. `limit` defaults to 50, caps at 200, and `offset` pages
+`contested`/`full`.
+
+Current daemons add nine operator/read tools for self-configuration, governance and
+lifecycle — self-contained, no `/v1/*` round-trip needed:
 
 | Daemon tool | Argument spelling | Maps to |
 |---|---|---|
-| `cortex_conflicts` | `action` (`list` \| `resolve`), `scope`, `claimKey`, `resolutionAction` (`accept_winner` \| `retract_both`), `winnerBeliefId`, `reason` | `GET /v1/conflicts`, `POST /v1/conflicts/resolve` |
-| `cortex_entity_timeline` | `entityIdOrName` **required**, `scope`, `includeRetracted`, `limit` | `GET /v1/graph/entity/:id/timeline` |
+| `cortex_sources` | `action` (`catalog`, `git_*`, `connector_*`), `scopeId`, `vendor`, `baseUrl`, `token`, `repoUrl`, `globs`, `pluginId`, `config`, `secrets`, … | `/v1/connectors`, `/v1/sources/git*`, `/v1/sources/connectors*` |
+| `cortex_pages` | `action` (`list` \| `create` \| `get` \| `patch` \| `freshness`), `scopeId`, `slug`, `title`, `sections`, `ops`, `reason` | `/v1/pages*` |
+| `cortex_compile_skill` | `scopeId`, `name`, `description`, `version`, `category`, `claimKeys`, `standings`, `maxBeliefs`, `includeContested`, `compiledAt` | `GET /v1/skills/compile` |
+| `cortex_scope_ontology` | `action` (`get` \| `set` \| `clear`), `scopeId`, `ontology` | `GET`/`PATCH /v1/scopes/:id` |
+| `cortex_conflicts` | `action` (`list` \| `resolve`), `scope`/`scopeId`, `claimKey`, `query`, `limit` (default 50, max 200), `offset`, `resolutionAction` (`accept_winner` \| `retract_both`), `winnerBeliefId`, `reason` | `GET /v1/conflicts`, `POST /v1/conflicts/resolve` |
+| `cortex_entity_timeline` | `entityIdOrName` **required**, `scope`/`scopeId`, `includeRetracted`, `datedOnly` (`dated_only`), `limit` | `GET /v1/graph/entity/:id/timeline` |
+| `cortex_evidence` | `id`/`evidence_id` for one record, or `sourceUri`/`source_uri` + `scope`/`scopeId`, `limit` (default 25, max 200), `offset` to page a document's chunks | `GET /v1/evidence/:id`, `GET /v1/evidence?id=`, `GET /v1/evidence/by-source` |
 | `cortex_deletion_cert` | `action` (`issue` \| `verify`), `tombstoneId`, `certificate`, `expectedPublicKeyPem` | `GET /v1/audit/deletion-certificate/:tombstoneId`, `POST /v1/audit/deletion-certificate/verify` |
 | `cortex_prune` | `scope`, `dryRun`, `taskTtlMs`, `hardForget`, `limit` | `POST /v1/prune` |
 
-`cortex_conflicts` `resolve` is a signed curator act; `cortex_deletion_cert` `issue` returns a
-portable content-free receipt (plus its Markdown rendering) that `verify` checks offline;
-`cortex_prune` expires evidence with `metadata.staleAfter`/`ttlMs`, forgets expired beliefs,
-exempts pinned records, and reports the exact decision set under `dryRun` without mutating.
+`cortex_conflicts` `list` pages open conflict groups and returns
+`{ totalGroups, offset, limit, hasMore, conflicts }`, filterable by exact `claimKey` or a
+case-insensitive `query`; `resolve` is a signed curator act. `cortex_entity_timeline` answers
+`hasExplicitValidAt`, `totalEvents` and `truncated`, and when the page has to truncate it keeps
+explicitly dated events and drops bulk ingest-time rows first. `cortex_evidence` is a pure
+read: one record by id, or every chunk of a document by `sourceUri` with `total`/`hasMore`
+pagination. `cortex_deletion_cert` `issue` returns a portable content-free receipt (plus its
+Markdown rendering) that `verify` checks offline; `cortex_prune` expires evidence with
+`metadata.staleAfter`/`ttlMs`, forgets expired beliefs, exempts pinned records, and reports the
+exact decision set under `dryRun` without mutating.
+
+**Field names differ by surface.** The daemon — both REST and its `/mcp` bridge — returns
+camelCase (`content`, `stats.elapsedMs`, `scopeId`, `fencedContext`). The canonical
+`@mocaos/cortex-mcp` server returns snake_case (`text`, `latency_ms`, `scope_id`,
+`fenced_context`) because its `structuredContent` is the engine's typed shape — the same
+timing is `latency_ms` there. A client written
+against one surface will miss fields on the other; pick a surface per client and read the names
+it actually emits.
 
 Background work cancels on the wire too, not between batches: `POST /v1/enrich/abort` and
 `POST /v1/reembed/abort` tear down the in-flight request immediately, leave already-committed
@@ -257,12 +289,12 @@ Pick one surface per client and stay on it.
 
 ## Connectable sources over MCP
 
-"Can I connect X?" is answered by probing, not by guessing. Current daemons add eight operator
-tools beside the legacy twelve — `cortex_sources`, `cortex_pages`, `cortex_compile_skill`,
-`cortex_scope_ontology`, `cortex_conflicts`, `cortex_entity_timeline`, `cortex_deletion_cert`,
-`cortex_prune`. A daemon that predates them answers `unsupported_action` or "unknown tool": the
-same operations are on `/v1/*` routes, so use those and leave your MCP client on the canonical
-eight.
+"Can I connect X?" is answered by probing, not by guessing. Current daemons add nine
+operator/read tools beside the legacy twelve — `cortex_sources`, `cortex_pages`,
+`cortex_compile_skill`, `cortex_scope_ontology`, `cortex_conflicts`, `cortex_entity_timeline`,
+`cortex_evidence`, `cortex_deletion_cert`, `cortex_prune` — for 21 in total. A daemon that
+predates them answers `unsupported_action` or "unknown tool": the same operations are on
+`/v1/*` routes, so use those and leave your MCP client on the canonical eight.
 
 **Step 1 — catalog.** `cortex_sources({ action: "catalog" })`, or `GET /v1/connectors`. The
 response lists every installed connector plugin with `id`, `label`, `description` and its live
@@ -437,9 +469,13 @@ fresh (`autoSyncMinutes` or one-shot), and that an upstream deletion retracts do
 
 Daemon roles are `read` < `ingest` < `write` < `admin`; the hub uses
 `reader` < `writer` < `curator` < `admin`. Minimum role per daemon tool: read for
-`cortex_health`, `cortex_recall`, `cortex_graph*`, `cortex_entity_lookup`,
-`cortex_community_search`; ingest for `cortex_record`, `cortex_graph_build`, `cortex_enrich`;
-write for `cortex_assert`, `cortex_forget`, `cortex_watch`. A read-only key calling
+`cortex_health`, `cortex_recall`, `cortex_graph` (`read`, except `mode: "audit"`, which
+requires `admin`), `cortex_graph*`, `cortex_entity_lookup`, `cortex_community_search`,
+`cortex_entity_timeline`, `cortex_evidence`, `cortex_compile_skill` and
+`cortex_deletion_cert`; ingest for `cortex_record`, `cortex_graph_build`, `cortex_enrich`;
+write for `cortex_assert`, `cortex_forget`, `cortex_watch`, `cortex_pages`,
+`cortex_scope_ontology`, `cortex_conflicts` and `cortex_prune`; admin for `cortex_sources`
+(whose `catalog` action relaxes to `read`). A read-only key calling
 `cortex_record` on the daemon gets `403 insufficient_role`; a key whose scope allowlist
 excludes the target scope gets `403 scope_forbidden` — neither is a silent no-op. The hub
 canonical `/mcp` requires `reader` for `cortex_recall` and `writer` for every other tool.
@@ -498,7 +534,10 @@ step. See `/pi/SKILL.md`.
 ## Hermes
 
 `$HERMES_HOME/config.yaml` — note the key is `mcp_servers:` (Hermes v0.19+); the toolset
-appears as `mcp-cortex`:
+appears as `mcp-cortex`. `HERMES_HOME` is the profile root, so a multi-profile install wires
+each profile in its own directory.
+
+Local stdio (embedded database, same file the daemon uses):
 
 ```yaml
 mcp_servers:
@@ -515,8 +554,36 @@ mcp_servers:
       CORTEX_DB: "/home/you/.cortex/cortex.db"
 ```
 
+Remote Streamable HTTP (a running daemon or hub, no child process):
+
+```yaml
+mcp_servers:
+  cortex:
+    url: "https://cortex.example.org/mcp"
+    headers:
+      X-API-Key: "${CORTEX_API_KEY}"
+    enabled: true
+    timeout: 60
+```
+
+`${CORTEX_API_KEY}` expands from `$HERMES_HOME/.env`; `enabled: true` is explicit because a
+disabled entry parses but registers no tools, and `timeout: 60` is seconds — enough for a Tier D
+recall. Register or change the entry through the CLI rather than editing the file, because
+Hermes's agent file-write guardrail blocks direct `write_file` edits to `config.yaml`:
+
+```bash
+hermes mcp add cortex --url https://cortex.example.org/mcp --auth header
+hermes config set mcp_servers.cortex.enabled true
+hermes mcp list
+```
+
+`--auth header` is the verified Hermes v0.19.0 form: it prompts for the token, stores it in
+`$HERMES_HOME/.env`, and sends `Authorization: Bearer …`, which Cortex accepts alongside
+`X-API-Key`. For non-interactive setup, write the `mcp_servers:` YAML block above with
+`X-API-Key: "${CORTEX_API_KEY}"`.
+
 The native MemoryProvider (ambient prefetch, fail-closed checkpoints, five brain tools) is a
-separate tier and pairs with this block; point both at the same database and scope. See
+separate tier and pairs with either block; point both at the same database and scope. See
 `/hermes/SKILL.md`.
 
 ## OpenClaw

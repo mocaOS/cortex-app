@@ -8,8 +8,8 @@
     "entry": "/SKILL.md",
     "url": "https://cortexskills.org/SKILL.md",
     "path": "/SKILL.md",
-    "sha256": "ffae67fcadd175421b8f1040ffb2c257f85ca1e0b4002ab2712e83928423b98b",
-    "bytes": 25089
+    "sha256": "3015f6c3f55da1a462fbbe82183343b0211c764c18d42592e5af79079f2d094d",
+    "bytes": 25248
   },
   "skills": [
     {
@@ -75,8 +75,8 @@
       "files": [
         {
           "path": "/cortex/SKILL.md",
-          "sha256": "23ccce50f0756c92fcbc687ee43aed72f5fa794b9fdcafd733043d95c1f9d356",
-          "bytes": 46813
+          "sha256": "c11b6f4989b6ae0ce0071ff5ad41c4fb77fce703936dac65c3237ab35d9d8cc8",
+          "bytes": 47751
         }
       ]
     },
@@ -117,7 +117,7 @@
     {
       "slug": "hermes",
       "name": "hermes",
-      "description": "Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — one-command `cortex install hermes` wiring, correct plugin path and all six files, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it.",
+      "description": "Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — one-command `cortex install hermes` that honours `$HERMES_HOME`, correct plugin path and all six files, the `hermes cortex status|verify|recall|sync` CLI, fail-closed pre-compress checkpoint, fast ambient prefetch with a 20 s Tier D recall timeout, read-only key latching and curated-scope hygiene, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it over stdio or remote Streamable HTTP.",
       "version": "2.0.0",
       "category": "harnesses",
       "status": "active",
@@ -126,15 +126,15 @@
       "files": [
         {
           "path": "/hermes/SKILL.md",
-          "sha256": "7786020b8dc72ecf01c872a0ecd6ddeef02d0604b21f2e5014d8190831125cda",
-          "bytes": 23850
+          "sha256": "e3d43e45a6cb277eec3ec0999faacd780a790ca005179cc3155e8d73c716fa13",
+          "bytes": 30146
         }
       ]
     },
     {
       "slug": "mcp",
       "name": "mcp",
-      "description": "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its source, page, conflict, timeline, deletion-certificate and prune tools, exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.",
+      "description": "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its 21 tools (12 core plus 9 operator/read: source, page, compiled-skill, ontology, conflict, timeline, evidence, deletion-certificate and prune), exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.",
       "version": "2.0.0",
       "category": "core",
       "status": "active",
@@ -143,8 +143,8 @@
       "files": [
         {
           "path": "/mcp/SKILL.md",
-          "sha256": "56fa7cbd9bfd690b51aaade5f8415141c6af0c9f845d5447121e334a2e4fb791",
-          "bytes": 38786
+          "sha256": "f8577fee880f14f1d23efe6396a884b63004fd2e33847cb828736eb3f7fb0326",
+          "bytes": 43692
         }
       ]
     },
@@ -262,8 +262,8 @@
       "files": [
         {
           "path": "/setup/SKILL.md",
-          "sha256": "36f9739602d497b6e9c8595beeb78c685e90ef0fb0ce4e0ae412152cd49840de",
-          "bytes": 46072
+          "sha256": "476aafe989dc3244bd4de35071a4fae270f884c5eb126cf23987a0ff2e6d0322",
+          "bytes": 46812
         }
       ]
     },
@@ -353,6 +353,6 @@
     "active": 16,
     "archived": 4,
     "files": 21,
-    "bytes": 335928
+    "bytes": 348967
   }
 }
