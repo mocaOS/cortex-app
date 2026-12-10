@@ -29,16 +29,26 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  buildSurfaceResolutionIndex,
+  canonicalizeSurface,
+  classifyMention,
+  compileSubjectMentions,
   CortexEngine,
   countMidSentenceCapitalized,
+  expandDemonymBase,
   extractAutoEntities,
   extractMentionAutoEntities,
   generateKeypair,
   isContractionAutoEntity,
   isNoiseAutoEntity,
   isSentenceStartAt,
+  matchesAcronym,
+  normalizeAutoEntityName,
+  resolveWithIndex,
+  splitIntoSentences,
   SPEECH_FILLER_WORDS,
   DISCOURSE_MARKER_WORDS,
+  type KnownEntity,
   type PrincipalKeypair,
   type Reranker,
 } from "../src/index.ts";
@@ -752,4 +762,529 @@ describe("engine: junk-heavy transcript never mints hubs", () => {
     // Real names are still promoted: the visual graph is strict, not empty.
     expect(promotedNames.has("kubernetes")).toBe(true);
   }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// 7) Wave 33 perf — O(1) pre-indexed surface resolution
+// ---------------------------------------------------------------------------
+
+/**
+ * The live 68,863-chunk / 92,378-entity corpus exposed a quadratic scanner:
+ * `compileSubjectMentions()` canonicalised every candidate token of every
+ * sentence, and `canonicalizeSurface()` scans the whole entity universe four
+ * times per candidate (exact forms, aliases, acronyms, demonyms — each calling
+ * `normalizeAutoEntityName` / `stripLeadingArticle` / `cleanSurface` /
+ * `matchesAcronym` / `expandDemonymBase` again). Twelve coref chunks against a
+ * 2,000-entity scope with 2,000 aliases cost **15,588.9 ms** of synchronous
+ * main-thread CPU.
+ *
+ * `buildSurfaceResolutionIndex()` pre-computes the same cascade as hash tables;
+ * `resolveWithIndex()` then answers each surface with a handful of lookups.
+ * This slice is pure speed, so the first thing pinned below is that nothing
+ * about the *answer* changed: a byte-identical parity sweep against the
+ * untouched `canonicalizeSurface()`, branch by branch and surface by surface.
+ */
+
+function knownEntity(id: string, name: string, aliases?: string[]): KnownEntity {
+  return {
+    id,
+    name,
+    normalizedName: normalizeAutoEntityName(name),
+    ...(aliases !== undefined ? { aliases } : {}),
+  };
+}
+
+/** Deterministic PRNG so a parity failure is reproducible on the same input. */
+function mulberry32(seed: number): () => number {
+  let state = seed;
+  return () => {
+    state |= 0;
+    state = (state + 0x6d2b79f5) | 0;
+    let value = Math.imul(state ^ (state >>> 15), 1 | state);
+    value = (value + Math.imul(value ^ (value >>> 7), 61 | value)) ^ value;
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const MOCA_ENTITY = knownEntity("ent-moca", "Museum of Crypto Art", ["the Museum", "MOCA Museum"]);
+const FED_ENTITY = knownEntity("ent-fed", "Federal Reserve", ["the Fed", "Fed"]);
+const BERLIN_ENTITY = knownEntity("ent-berlin", "Berlin");
+const JAPAN_ENTITY = knownEntity("ent-japan", "Japan");
+const KEYNES_ENTITY = knownEntity("ent-keynes", "John Maynard Keynes", ["Keynes", "J. M. Keynes"]);
+const NY_ENTITY = knownEntity("ent-ny", "New York");
+const NYC_ENTITY = knownEntity("ent-nyc", "New York City", ["NYC"]);
+const EU_ENTITY = knownEntity("ent-eu", "European Union");
+const ALPHA_ENTITY = knownEntity("ent-alpha", "Alpha Beta Corp");
+const ATLANTIC_ENTITY = knownEntity("ent-atlantic", "Atlantic Bio Center");
+const ANKARA_ENTITY = knownEntity("ent-ankara", "Ankara Building Company");
+const CRYPTO_ALLIANCE_ENTITY = knownEntity("ent-crypto-alliance", "Cryptocurrency Alliance");
+const CRYPTO_MUSEUM_ENTITY = knownEntity("ent-crypto-museum", "Crypto Art Museum");
+
+interface ParityUniverse {
+  label: string;
+  entities: readonly KnownEntity[];
+  aliases?: ReadonlyMap<string, string>;
+}
+
+const SMALL_ALIASES: ReadonlyMap<string, string> = new Map([
+  ["big tent", "ent-moca"],
+  ["the museum", "ent-moca"],
+  ["museum", "ent-moca"],
+  ["Fed", "ent-fed"],
+  ["", "ent-berlin"],
+  ["new york", "ent-ny"],
+  ["N Y C", "ent-nyc"],
+]);
+
+const PARITY_UNIVERSES: readonly ParityUniverse[] = [
+  {
+    label: "mixed curated scope",
+    entities: [
+      MOCA_ENTITY,
+      FED_ENTITY,
+      BERLIN_ENTITY,
+      JAPAN_ENTITY,
+      KEYNES_ENTITY,
+      ALPHA_ENTITY,
+      ATLANTIC_ENTITY,
+      CRYPTO_ALLIANCE_ENTITY,
+      NY_ENTITY,
+      NYC_ENTITY,
+      EU_ENTITY,
+      knownEntity("ent-blank", ""),
+      knownEntity("ent-miss", "Zzyzx Holdings"),
+    ],
+    aliases: SMALL_ALIASES,
+  },
+  {
+    label: "alias table above the 2,000-key scan bound",
+    entities: [
+      MOCA_ENTITY,
+      knownEntity("ent-who", "World Health Organization"),
+      knownEntity("ent-mit", "Massachusetts Institute of Technology"),
+    ],
+    aliases: new Map(
+      Array.from({ length: 2_100 }, (_, index) => [`alias key ${index}`, "ent-moca"] as const),
+    ),
+  },
+  {
+    label: "clipped-prefix and initialism collisions",
+    entities: [
+      knownEntity("ent-fed", "Federal Reserve"),
+      knownEntity("ent-federated", "Federated Exchange"),
+      CRYPTO_MUSEUM_ENTITY,
+      MOCA_ENTITY,
+      knownEntity("ent-mca", "Metropolitan Contemporary Annex"),
+    ],
+  },
+  { label: "ambiguous acronyms only", entities: [ALPHA_ENTITY, ATLANTIC_ENTITY, ANKARA_ENTITY] },
+  { label: "empty scope", entities: [] },
+];
+
+const PARITY_SURFACES: readonly string[] = [
+  // exact, and exact behind an article
+  "Museum of Crypto Art", "the Museum of Crypto Art", "museum of crypto art",
+  "the the Museum of Crypto Art", "Federal Reserve", "the Federal Reserve",
+  // alias — caller map, entity-declared, articled, decorated keys
+  "the Museum", "The Museum", "museum", "Big Tent", "big tent", "N Y C", "NYC",
+  "Keynes", "J. M. Keynes", "the Fed", "Fed", "fed", "THE FED",
+  // leading articles, English and German
+  "der Berliner", "die Berliner", "the Berliner", "a Berliner", "an Apple",
+  // initialisms, with and without interior connectors
+  "MOCA", "moca", "MCA", "M.O.C.A.", "M O C A", "WHO", "MIT", "EU", "eu",
+  // clipped prefixes
+  "Crypto", "the Crypto", "Crypt", "the Crypt", "Feder", "the Feder", "Mass",
+  // demonyms
+  "Berliner", "berliner", "Japanese", "japanese", "New Yorker", "the New Yorker",
+  "Keynesian", "American", "British", "Viennese", "Alien", "Martian",
+  "New Englander", "Darwinian", "Thatcherite",
+  // ambiguous fail-closed
+  "ABC", "abc", "the ABC", "AB",
+  // unresolved and degenerate surfaces
+  "", " ", "---", "...", "(((", "«»", "Zzyzx Holdings", "Zzyzx",
+  "\u00a0MOCA\u00a0", "「MOCA」", "# Museum of Crypto Art", "Museum of Crypto Art.",
+  "museum-of-crypto-art", "MOCA was founded", "İstanbul", "ß", "🜁 alpha", "𐐀lpha Beta",
+];
+
+describe("surface resolution index — byte-identical to the linear cascade", () => {
+  test("every cascade branch and surface matches canonicalizeSurface exactly", () => {
+    const seenVia = new Set<string>();
+    let compared = 0;
+    for (const universe of PARITY_UNIVERSES) {
+      const index = buildSurfaceResolutionIndex(universe.entities, universe.aliases);
+      for (const surface of PARITY_SURFACES) {
+        const linear = canonicalizeSurface(surface, universe.entities, universe.aliases);
+        const indexed = resolveWithIndex(surface, index);
+        compared += 1;
+        // JSON comparison also pins the property order of the result object.
+        expect({ universe: universe.label, surface, resolution: indexed }).toEqual({
+          universe: universe.label,
+          surface,
+          resolution: linear,
+        });
+        seenVia.add(linear.matchedVia);
+      }
+    }
+    // A vacuous sweep would pass with an index that never resolves anything.
+    expect(compared).toBeGreaterThan(300);
+    expect(seenVia).toEqual(
+      new Set(["exact", "alias", "acronym", "demonym", "ambiguous", "unresolved"]),
+    );
+  });
+
+  test("ambiguous acronyms fail closed with identically sorted candidateIds", () => {
+    const index = buildSurfaceResolutionIndex([ALPHA_ENTITY, ATLANTIC_ENTITY, ANKARA_ENTITY]);
+    const linear = canonicalizeSurface("ABC", [ALPHA_ENTITY, ATLANTIC_ENTITY, ANKARA_ENTITY]);
+    const indexed = resolveWithIndex("ABC", index);
+    expect(indexed).toEqual(linear);
+    expect(indexed.matchedVia).toBe("ambiguous");
+    expect(indexed.entityId).toBeNull();
+    expect(indexed.candidateIds).toEqual(["ent-alpha", "ent-ankara", "ent-atlantic"]);
+    expect([...(indexed.candidateIds ?? [])]).toEqual([...(indexed.candidateIds ?? [])].sort());
+  });
+
+  test("fuzzed names, aliases and surfaces stay byte-identical (5k+ comparisons)", () => {
+    const random = mulberry32(20_261_210);
+    const pick = <T>(values: readonly T[]): T =>
+      values[Math.floor(random() * values.length)] as T;
+    const alphabet = [..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZäöüßéÉ.-'  "];
+    const words = [
+      "the", "of", "and", "de", "van", "New", "York", "Museum", "Crypto", "Art",
+      "Fed", "Federal", "Reserve", "Bank", "Alpha", "Beta", "Gamma", "Delta",
+      "Institute", "Technology", "Berlin", "Japan", "Group", "Corp", "Holdings",
+    ];
+    const randomSurface = (): string => {
+      const parts = 1 + Math.floor(random() * 4);
+      const out: string[] = [];
+      for (let index = 0; index < parts; index += 1) {
+        if (random() < 0.5) {
+          out.push(pick(words));
+          continue;
+        }
+        let word = "";
+        const length = 2 + Math.floor(random() * 9);
+        for (let char = 0; char < length; char += 1) word += pick(alphabet);
+        out.push(word);
+      }
+      return out.join(random() < 0.2 ? "-" : " ");
+    };
+
+    let compared = 0;
+    for (let round = 0; round < 24; round += 1) {
+      const entities: KnownEntity[] = [];
+      const count = 1 + Math.floor(random() * 28);
+      for (let position = 0; position < count; position += 1) {
+        entities.push(
+          knownEntity(
+            `ent-${round}-${position}`,
+            randomSurface(),
+            random() < 0.4 ? [randomSurface(), randomSurface()] : undefined,
+          ),
+        );
+      }
+      const aliases = new Map<string, string>();
+      if (random() < 0.5) {
+        const keys = Math.floor(random() * 6);
+        for (let key = 0; key < keys; key += 1) {
+          aliases.set(randomSurface(), (pick(entities) as KnownEntity).id);
+        }
+      }
+      const index = buildSurfaceResolutionIndex(entities, aliases);
+
+      const surfaces: string[] = [];
+      for (const entity of entities) {
+        surfaces.push(entity.name, entity.normalizedName, ...(entity.aliases ?? []));
+        const tokens = entity.name.split(/[^\p{L}\p{N}]+/u).filter((token) => token.length > 0);
+        const first = (tokens[0] ?? "").toLowerCase();
+        surfaces.push(
+          first.slice(0, 3),
+          first.slice(0, 4),
+          first,
+          tokens.map((token) => (token[0] ?? "").toUpperCase()).join(""),
+          `the ${entity.name}`,
+          `der ${entity.name}`,
+          entity.name.toLowerCase(),
+          `${entity.name}s`,
+          `${entity.name}er`,
+        );
+      }
+      for (const key of aliases.keys()) surfaces.push(key, `the ${key}`);
+      for (let extra = 0; extra < 16; extra += 1) surfaces.push(randomSurface());
+
+      for (const surface of surfaces) {
+        compared += 1;
+        expect({ round, surface, resolution: resolveWithIndex(surface, index) }).toEqual({
+          round,
+          surface,
+          resolution: canonicalizeSurface(surface, entities, aliases),
+        });
+      }
+    }
+    expect(compared).toBeGreaterThan(5_000);
+  });
+
+  test("alias tables keep the linear scan semantics at the 2,000-key boundary", () => {
+    const entities = [MOCA_ENTITY, FED_ENTITY];
+    for (const size of [1_999, 2_000, 2_001]) {
+      // Decorated keys: neither `norm` nor `rawNorm` matches them directly, so
+      // only step 2's bounded per-key scan can resolve them.
+      const aliases = new Map(
+        Array.from({ length: size }, (_, index) => [`the museum ${index}!`, "ent-moca"] as const),
+      );
+      const index = buildSurfaceResolutionIndex(entities, aliases);
+      const surface = `the museum ${size - 1}`;
+      expect({ size, resolution: resolveWithIndex(surface, index) }).toEqual({
+        size,
+        resolution: canonicalizeSurface(surface, entities, aliases),
+      });
+      // Above the bound the linear cascade skips the per-key scan entirely, so
+      // the decorated key must stop resolving — the index must agree.
+      const scanned = size <= 2_000;
+      expect(resolveWithIndex(surface, index).entityId !== null).toBe(scanned);
+    }
+    // A key that *is* a direct normalized form still resolves at any size, even
+    // above the scan bound — that is the branch `canonicalizeSurface` keeps.
+    const manyKeys = new Map<string, string>(
+      Array.from({ length: 2_001 }, (_, index) => [`bulk key ${index}`, "ent-fed"] as [string, string]),
+    );
+    manyKeys.set("quantum desk", "ent-moca");
+    const directIndex = buildSurfaceResolutionIndex(entities, manyKeys);
+    expect(resolveWithIndex("Quantum Desk", directIndex)).toEqual(
+      canonicalizeSurface("Quantum Desk", entities, manyKeys),
+    );
+    expect(resolveWithIndex("Quantum Desk", directIndex).matchedVia).toBe("alias");
+    expect(resolveWithIndex("Quantum Desk", directIndex).entityId).toBe("ent-moca");
+  });
+
+  test("a clipped-prefix word past the indexed range falls back to the linear cascade", () => {
+    const longFirst = "a".repeat(80);
+    const entities = [knownEntity("ent-long", `${longFirst} Council`)];
+    const index = buildSurfaceResolutionIndex(entities);
+    // 3..64 are indexed; 65..78 take the fallback, and every length up to
+    // `first.length - 2` still matches. A double article is what makes
+    // `matchesAcronym` apply its "words.length === 1" clipped rule.
+    for (const length of [3, 5, 6, 63, 64, 65, 66, 78]) {
+      const surface = `the the ${"a".repeat(length)}`;
+      const linear = canonicalizeSurface(surface, entities);
+      expect({ length, resolution: resolveWithIndex(surface, index) }).toEqual({
+        length,
+        resolution: linear,
+      });
+      expect(linear.entityId).toBe("ent-long");
+    }
+  });
+
+  test("duplicate entity ids keep the first entity's canonicalName", () => {
+    const entities: KnownEntity[] = [
+      { id: "ent-dup", name: "First Name", normalizedName: "first name" },
+      { id: "ent-dup", name: "Second Name", normalizedName: "second name" },
+    ];
+    const index = buildSurfaceResolutionIndex(entities);
+    for (const surface of ["First Name", "Second Name", "first name", "the First Name"]) {
+      expect({ surface, resolution: resolveWithIndex(surface, index) }).toEqual({
+        surface,
+        resolution: canonicalizeSurface(surface, entities),
+      });
+    }
+    expect(resolveWithIndex("First Name", index).canonicalName).toBe("First Name");
+  });
+
+  test("documents compile byte-identically with and without the index", () => {
+    const text = [
+      "# Museum of Crypto Art",
+      "",
+      "The Museum of Crypto Art was founded in 2019.",
+      "MOCA was founded by Alice Weber in Berlin.",
+      "Works by Berliner artists were shown, and the archive lists many works by Alice Weber.",
+      "It later partnered with Japanese collectors and the EU.",
+      "The Fed said the New Yorker critics were wrong; der Berliner press agreed.",
+      "ABC reported record growth, and Crypto Alliance denied it.",
+      "Crypt partners disputed the Cryptocurrency Alliance filing.",
+      "New York and NYC both objected; the Museum was silent.",
+    ].join("\n");
+    const entities = [
+      ...PARITY_UNIVERSES[0]!.entities,
+      knownEntity("ent-alice", "Alice Weber"),
+    ];
+    const titles = ["Museum of Crypto Art", "Museum of Crypto Art", "Crypto in Berlin"];
+
+    for (const title of titles) {
+      const input = { text, title, entities, aliases: SMALL_ALIASES };
+      const indexed = compileSubjectMentions(input);
+      const reference = compileSubjectMentions({
+        ...input,
+        // `strategy: "linear"` routes every candidate through the untouched
+        // `canonicalizeSurface()`, through the identical scan pipeline.
+        index: buildSurfaceResolutionIndex(entities, SMALL_ALIASES, { strategy: "linear" }),
+      });
+      expect(JSON.stringify(indexed)).toBe(JSON.stringify(reference));
+      expect(indexed.length).toBeGreaterThan(0);
+      const seenVia = new Set(indexed.map((mention) => mention.matchedVia));
+      expect(seenVia.has("acronym")).toBe(true);
+      expect(seenVia.has("demonym")).toBe(true);
+      expect(seenVia.has("exact") || seenVia.has("alias")).toBe(true);
+    }
+  });
+
+  test("a shared index cannot leak state between documents of one batch", () => {
+    const entities = [
+      MOCA_ENTITY,
+      FED_ENTITY,
+      BERLIN_ENTITY,
+      JAPAN_ENTITY,
+      CRYPTO_ALLIANCE_ENTITY,
+      ALPHA_ENTITY,
+      ATLANTIC_ENTITY,
+    ];
+    const index = buildSurfaceResolutionIndex(entities, SMALL_ALIASES);
+    const documents = [
+      "MOCA was founded in Berlin.",
+      "The Fed met the Berliner press.",
+      "Japanese collectors visited New York.",
+      "ABC reported record growth.",
+      "Nobody mentioned anything at all.",
+      "Cryptocurrency Alliance denied the report.",
+      "Works by Berliner artists were shown.",
+      "Keynesian economics returned to Berlin.",
+    ];
+    for (const text of documents) {
+      expect({ text, mentions: compileSubjectMentions({ text, entities, aliases: SMALL_ALIASES, index }) }).toEqual({
+        text,
+        mentions: compileSubjectMentions({
+          text,
+          entities,
+          aliases: SMALL_ALIASES,
+          index: buildSurfaceResolutionIndex(entities, SMALL_ALIASES, { strategy: "linear" }),
+        }),
+      });
+    }
+    // Document order does not matter either: the answers are positional/pure.
+    const forwards = documents.map((text) =>
+      JSON.stringify(compileSubjectMentions({ text, entities, aliases: SMALL_ALIASES, index })),
+    );
+    const backwards = [...documents]
+      .reverse()
+      .map((text) =>
+        JSON.stringify(compileSubjectMentions({ text, entities, aliases: SMALL_ALIASES, index })),
+      )
+      .reverse();
+    expect(forwards).toEqual(backwards);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7b) Latency pin — 12 coref chunks × 2,000 entities + 2,000 aliases
+// ---------------------------------------------------------------------------
+
+const PERF_HEADS: readonly string[] = [
+  "Museum of Crypto Art", "Federal Reserve", "Atlantic Bio Center", "Halden Works",
+  "Aurora Reactor", "Zephyr", "Pasadena Facility", "Okonkwo", "Trondheim",
+  "Berlin", "Japan", "John Maynard Keynes", "Cortex Labs", "Aperture Science",
+  "Black Mesa Research Facility", "Wayne Enterprises", "Stark Industries",
+  "Kubernetes", "PostgreSQL", "Frankfurt Replica", "London Office", "New York",
+  "San Francisco", "Greater Manchester Police", "European Union",
+  "Massachusetts Institute of Technology", "World Health Organization",
+];
+const PERF_TAILS: readonly string[] = [
+  "Group", "Holdings", "Institute", "Council", "Authority", "Partners", "Trust", "Union",
+];
+
+/** The `GraphEnrichmentWorker` coref scope shape: 2,000 known entities. */
+function perfEntities(count: number): KnownEntity[] {
+  const entities: KnownEntity[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const head = PERF_HEADS[index % PERF_HEADS.length] as string;
+    const tail = PERF_TAILS[index % PERF_TAILS.length] as string;
+    const name = index < PERF_HEADS.length ? head : `${head} ${tail} ${index}`;
+    entities.push(
+      knownEntity(
+        `ent-${index}`,
+        name,
+        // Every third curated entity carries declared aliases, like a real
+        // scope dictionary does.
+        index % 3 === 0 ? [`the ${head}`, `${head} ${tail}`, `Alias ${index}`] : undefined,
+      ),
+    );
+  }
+  return entities;
+}
+
+/** The scope's alias table: 2,000 keys, exactly the scanned-branch bound. */
+function perfAliases(count: number): Map<string, string> {
+  const aliases = new Map<string, string>();
+  for (let index = 0; index < count; index += 1) {
+    aliases.set(`the ${PERF_HEADS[index % PERF_HEADS.length]} ${index}`, `ent-${index}`);
+  }
+  return aliases;
+}
+
+/** Twelve ~8-sentence chunks, the width of one fast extraction batch. */
+function perfChunks(count: number): string[] {
+  return Array.from({ length: count }, (_, seed) =>
+    [
+      `The Museum of Crypto Art was founded by Alice Weber in Berlin during ${1990 + (seed % 30)}.`,
+      "MOCA later partnered with Japanese collectors and the European Union.",
+      'The Federal Reserve said the Frankfurt Replica would "hold" rates through the quarter.',
+      "Works by Berliner artists were shown at the Pasadena Facility, and New Yorker critics agreed.",
+      "Kubernetes operators at Cortex Labs confirmed the PostgreSQL tuning held.",
+      "Jane Q. Public, director of the Black Mesa Research Facility, visited Trondheim.",
+      "The Greater Manchester Police and the World Health Organization issued a joint note.",
+      "Analysts at Aperture Science and Wayne Enterprises disputed the result.",
+    ].join("\n"),
+  );
+}
+
+describe("surface resolution index — coref batch latency", () => {
+  test("12 chunks × 2,000 entities + 2,000 aliases compile in under 200 ms", () => {
+    const entities = perfEntities(2_000);
+    const aliases = perfAliases(2_000);
+    const chunks = perfChunks(12);
+
+    const run = (index?: ReturnType<typeof buildSurfaceResolutionIndex>): { ms: number; mentions: number } => {
+      const started = performance.now();
+      let mentions = 0;
+      for (const text of chunks) {
+        mentions += compileSubjectMentions({
+          text,
+          entities,
+          aliases,
+          ...(index !== undefined ? { index } : {}),
+        }).length;
+      }
+      return { ms: performance.now() - started, mentions };
+    };
+
+    // Before: the identical fixture through the untouched linear cascade, which
+    // is what `compileSubjectMentions` ran before this slice (2,757 ms here,
+    // 15,588.9 ms on the live corpus).
+    const baseline = run(buildSurfaceResolutionIndex(entities, aliases, { strategy: "linear" }));
+    // After, first batch: the index build's string memo is still cold.
+    const cold = run();
+    // After, steady state: the same 2,000 names are memoised, which is what a
+    // worker's second and following batches see.
+    const warm = run();
+    // After, batch-shared index: one build for all twelve chunks.
+    const shared = run(buildSurfaceResolutionIndex(entities, aliases));
+
+    expect(cold.mentions).toBe(baseline.mentions);
+    expect(warm.mentions).toBe(baseline.mentions);
+    expect(shared.mentions).toBe(baseline.mentions);
+    expect(baseline.mentions).toBeGreaterThan(100);
+
+    const speedup = baseline.ms / warm.ms;
+    console.log(
+      `[wave33 perf] 12 chunks × 2,000 entities + 2,000 aliases: ` +
+        `baseline ${baseline.ms.toFixed(1)} ms → first batch ${cold.ms.toFixed(1)} ms, ` +
+        `steady state ${warm.ms.toFixed(1)} ms (${speedup.toFixed(1)}×), ` +
+        `batch-shared index ${shared.ms.toFixed(1)} ms (${(baseline.ms / shared.ms).toFixed(1)}×)`,
+    );
+
+    // The brief's gate.
+    expect(warm.ms).toBeLessThan(200);
+    // The same fixture cannot be slower than a fifth of the unindexed cascade.
+    expect(warm.ms * 5).toBeLessThan(baseline.ms);
+    // One index per batch is the shape the worker wants: under the 30 ms target
+    // with headroom on a slow CI box.
+    expect(shared.ms).toBeLessThan(100);
+  }, 60_000);
 });

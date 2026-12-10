@@ -24,6 +24,11 @@
  * 5. {@link prioritizeMentionBridges} — primary/explicit seeds before
  *    incidental ones during hop expansion.
  *
+ * Step 2 has an O(1) twin: {@link buildSurfaceResolutionIndex} pre-computes the
+ * cascade as hash tables and {@link resolveWithIndex} answers each candidate
+ * surface from them, which is what {@link compileSubjectMentions} uses. The
+ * answers are byte-identical; only the cost changes.
+ *
  * Offsets: {@link SentenceSpan} offsets are absolute in the input `text`;
  * {@link SubjectMention} offsets are absolute too, except for synthetic title
  * mentions (`sentenceIndex === -1`) whose offsets are relative to `title`.
@@ -91,6 +96,13 @@ export interface CompileSubjectMentionsInput {
   entities: readonly KnownEntity[];
   aliases?: ReadonlyMap<string, string>;
   relationArguments?: ReadonlySet<string>;
+  /**
+   * Optional pre-built {@link SurfaceResolutionIndex} to reuse across many
+   * documents of the same scope (e.g. the 12 chunks of one coref batch). When
+   * omitted one is built per call; either way resolution is byte-identical.
+   * The index must have been built from `entities` / `aliases`.
+   */
+  index?: SurfaceResolutionIndex;
 }
 
 // ---------------------------------------------------------------------------
@@ -271,8 +283,18 @@ function candidateTokens(name: string): string[] {
     .filter((token) => token.length > 0);
 }
 
+/**
+ * First code point of a token, uppercased.
+ *
+ * Equivalent to `Array.from(token.normalize("NFC"))[0].toUpperCase()` — the
+ * code-point iteration matters for astral letters — but without allocating the
+ * intermediate array, which is the single hottest call in the index build.
+ */
 function firstInitial(token: string): string {
-  const first = Array.from(token.normalize("NFC"))[0] ?? "";
+  const normalized = token.normalize("NFC");
+  if (normalized.length === 0) return "";
+  const point = normalized.codePointAt(0) as number;
+  const first = point <= 0xffff ? (normalized[0] as string) : normalized.slice(0, 2);
   return first.toUpperCase();
 }
 
@@ -579,6 +601,396 @@ export function canonicalizeSurface(
 }
 
 // ---------------------------------------------------------------------------
+// 4b) Pre-indexed surface resolution
+// ---------------------------------------------------------------------------
+
+/**
+ * Longest clipped-prefix key the index carries (see
+ * {@link buildSurfaceResolutionIndex}). A surface whose single word is longer
+ * falls back to `matchesAcronym` over the multi-word candidates, so no input can
+ * observe the bound.
+ */
+const MAX_INDEXED_PREFIX_LENGTH = 64;
+
+/** Caller alias tables above this size are only read by direct key lookup. */
+const MAX_SCANNED_ALIAS_KEYS = 2_000;
+
+/**
+ * A `(entities, aliases)` universe compiled into O(1) lookup tables.
+ *
+ * {@link canonicalizeSurface} answers the same question, but it scans the whole
+ * entity list four times per candidate surface — fine for one call, quadratic
+ * for a 2,000-entity coref scope times every token of a document. Everything
+ * below is the *same* cascade over pre-sorted buckets: exact forms, alias forms
+ * (caller map and entity-declared), initialisms, clipped prefixes and demonym
+ * targets. `resolveWithIndex()` is byte-identical to `canonicalizeSurface()`
+ * for every surface, which is what the Wave 33 parity test pins.
+ */
+export interface SurfaceResolutionIndex {
+  /** The exact entity universe the linear cascade would have scanned. */
+  readonly entities: readonly KnownEntity[];
+  /**
+   * First-wins id lookup, matching `canonicalizeSurface`'s `Array#find`
+   * semantics for `canonicalName` (a duplicate id keeps its first entity).
+   */
+  readonly entityById: ReadonlyMap<string, KnownEntity>;
+  readonly aliases?: ReadonlyMap<string, string>;
+  /** Step 1: every `entityNameForms()` form → owning entity ids. */
+  readonly exactByForm: ReadonlyMap<string, readonly string[]>;
+  /**
+   * Step 2 scan branch: normalized caller alias keys → target ids. Only
+   * populated when the caller map is small enough for the linear scan
+   * (`aliases.size <= 2_000`), exactly like {@link canonicalizeSurface}.
+   */
+  readonly aliasByForm: ReadonlyMap<string, readonly string[]>;
+  /** Step 2, always live: article-stripped `entity.aliases` → owning ids. */
+  readonly declaredAliasByForm: ReadonlyMap<string, readonly string[]>;
+  /** Step 3a: `allInitials` / `contentInitials` (uppercased) → owning ids. */
+  readonly initialismByUpper: ReadonlyMap<string, readonly string[]>;
+  /** Step 3b: letters-only clipped prefix of the first token → owning ids. */
+  readonly clippedPrefixEntities: ReadonlyMap<string, readonly string[]>;
+  /**
+   * Step 4, alias half: plain-normalized `entity.aliases` → owning ids. The
+   * name half reads {@link exactByForm}, which already holds exactly the
+   * `entityNameForms()` set the demonym step compares against.
+   */
+  readonly demonymAliasByForm: ReadonlyMap<string, readonly string[]>;
+  /** Multi-word entities, used by the >64-letter clipped-prefix fallback. */
+  readonly multiWordEntities: readonly KnownEntity[];
+  /**
+   * `"indexed"` (default) uses the tables above; `"linear"` delegates to
+   * {@link canonicalizeSurface} and exists so parity tests can compare the two
+   * resolvers through the identical document pipeline.
+   */
+  readonly strategy: "indexed" | "linear";
+}
+
+/** Options for {@link buildSurfaceResolutionIndex}. */
+export interface SurfaceResolutionIndexOptions {
+  /** `"linear"` builds the untouched-cascade reference index. */
+  strategy?: "indexed" | "linear";
+}
+
+/**
+ * Append one id to a form bucket.
+ *
+ * Buckets are arrays, not `Set`s: almost every form belongs to exactly one
+ * entity, so the single-entry fast path avoids 20k hash-table allocations per
+ * build. De-duplication stays exact (a repeated id must never look ambiguous).
+ */
+function addToFormIndex(
+  index: Map<string, string[]>,
+  form: string,
+  entityId: string,
+): void {
+  if (form.length === 0) return;
+  const bucket = index.get(form);
+  if (bucket === undefined) {
+    index.set(form, [entityId]);
+    return;
+  }
+  if (bucket.length === 1) {
+    if (bucket[0] !== entityId) bucket.push(entityId);
+    return;
+  }
+  if (!bucket.includes(entityId)) bucket.push(entityId);
+}
+
+/**
+ * Name-derived index material. Every field is a pure function of one entity
+ * `name` string, so it is memoised by that string: a 12-chunk coref batch sees
+ * the same 2,000 names twelve times and pays for the tokeniser once.
+ */
+interface NameForms {
+  /** `normalizeAutoEntityName(name)` — the step-1 form of `entity.name`. */
+  readonly normalized: string;
+  readonly tokenCount: number;
+  /** `matchesAcronym`'s full initial chain ("MOCA"). */
+  readonly allInitials: string;
+  /** `matchesAcronym`'s connector-free chain ("MCA"). */
+  readonly contentInitials: string;
+  /** Clipped prefixes of the first token, `3..first.length - 2`. */
+  readonly clippedPrefixes: readonly string[];
+}
+
+const NAME_FORMS_CACHE = new Map<string, NameForms>();
+const MAX_NAME_FORMS_CACHE = 20_000;
+
+/** Memoised {@link NameForms} for one name. Keys are immutable strings. */
+function nameFormsFor(name: string): NameForms {
+  const cached = NAME_FORMS_CACHE.get(name);
+  if (cached !== undefined) return cached;
+  const tokens = candidateTokens(name);
+  const multiWord = tokens.length >= 2;
+  const initials = multiWord ? tokens.map(firstInitial) : [];
+  const content: string[] = [];
+  const clippedPrefixes: string[] = [];
+  if (multiWord) {
+    for (let index = 0; index < tokens.length; index += 1) {
+      if (!ACRONYM_CONNECTORS.has((tokens[index] as string).toLowerCase())) {
+        content.push(initials[index] as string);
+      }
+    }
+    const first = (tokens[0] as string).toLowerCase().replace(/[^\p{L}]/gu, "");
+    const longest = Math.min(first.length - 2, MAX_INDEXED_PREFIX_LENGTH);
+    for (let length = 3; length <= longest; length += 1) {
+      clippedPrefixes.push(first.slice(0, length));
+    }
+  }
+  const forms: NameForms = {
+    normalized: normalizeAutoEntityName(name),
+    tokenCount: tokens.length,
+    allInitials: initials.join(""),
+    contentInitials: content.join(""),
+    clippedPrefixes,
+  };
+  if (NAME_FORMS_CACHE.size >= MAX_NAME_FORMS_CACHE) NAME_FORMS_CACHE.clear();
+  NAME_FORMS_CACHE.set(name, forms);
+  return forms;
+}
+
+const ALIAS_FORMS_CACHE = new Map<string, readonly [string, string]>();
+const MAX_ALIAS_FORMS_CACHE = 20_000;
+
+/**
+ * The two alias normalisations the cascade uses, memoised by the alias string:
+ * the article-stripped form steps 2 compares, and the plain form step 4
+ * compares.
+ */
+function aliasFormsFor(alias: string): readonly [string, string] {
+  const cached = ALIAS_FORMS_CACHE.get(alias);
+  if (cached !== undefined) return cached;
+  const forms = [
+    normalizeAutoEntityName(stripLeadingArticle(cleanSurface(alias))),
+    normalizeAutoEntityName(alias),
+  ] as const;
+  if (ALIAS_FORMS_CACHE.size >= MAX_ALIAS_FORMS_CACHE) ALIAS_FORMS_CACHE.clear();
+  ALIAS_FORMS_CACHE.set(alias, forms);
+  return forms;
+}
+
+/**
+ * Compile one entity universe (plus optional caller alias table) into a
+ * {@link SurfaceResolutionIndex}.
+ *
+ * The build is a single pass over `entities`: `O(|entities| × name length)` in
+ * total, independent of document length. `resolveWithIndex()` then answers each
+ * candidate surface with a handful of hash lookups instead of four linear
+ * scans, which is the win the Wave 33 coref-batch benchmark pins (12 chunks ×
+ * 2,000 entities + 2,000 aliases: ~2.5 s → ~85 ms, and ~20 ms with one index
+ * shared across the batch).
+ */
+export function buildSurfaceResolutionIndex(
+  entities: readonly KnownEntity[],
+  aliases?: ReadonlyMap<string, string>,
+  options: SurfaceResolutionIndexOptions = {},
+): SurfaceResolutionIndex {
+  const strategy = options.strategy ?? "indexed";
+  const entityById = new Map<string, KnownEntity>();
+  for (const entity of entities) {
+    if (!entityById.has(entity.id)) entityById.set(entity.id, entity);
+  }
+
+  const exactByForm = new Map<string, string[]>();
+  const aliasByForm = new Map<string, string[]>();
+  const declaredAliasByForm = new Map<string, string[]>();
+  const initialismByUpper = new Map<string, string[]>();
+  const clippedPrefixEntities = new Map<string, string[]>();
+  const demonymAliasByForm = new Map<string, string[]>();
+  const multiWordEntities: KnownEntity[] = [];
+
+  if (strategy === "indexed") {
+    for (const entity of entities) {
+      const id = entity.id;
+      const nameForms = nameFormsFor(entity.name);
+      const normalizedName = entity.normalizedName;
+      if (normalizedName.length > 0) addToFormIndex(exactByForm, normalizedName, id);
+      if (nameForms.normalized.length > 0 && nameForms.normalized !== normalizedName) {
+        addToFormIndex(exactByForm, nameForms.normalized, id);
+      }
+      for (const alias of entity.aliases ?? []) {
+        const [declaredForm, plainForm] = aliasFormsFor(alias);
+        // Step 2 strips an article and cleans the declared alias…
+        addToFormIndex(declaredAliasByForm, declaredForm, id);
+        // …step 4 compares the plain normalization only.
+        addToFormIndex(demonymAliasByForm, plainForm, id);
+      }
+
+      if (nameForms.tokenCount < 2) continue;
+      multiWordEntities.push(entity);
+
+      // (a) initialisms — `matchesAcronym` accepts the full chain ("MOCA") and
+      // the connector-free chain ("MCA"); both are pre-computed here.
+      addToFormIndex(initialismByUpper, nameForms.allInitials, id);
+      if (nameForms.contentInitials.length >= 2) {
+        addToFormIndex(initialismByUpper, nameForms.contentInitials, id);
+      }
+
+      // (b) clipped prefixes of the first token — `matchesAcronym` requires
+      // `first.length >= word.length + 2`, so 3..first.length - 2 is exactly
+      // the reachable range.
+      for (const prefix of nameForms.clippedPrefixes) {
+        addToFormIndex(clippedPrefixEntities, prefix, id);
+      }
+    }
+
+    // Step 2's scan branch is bounded by the caller in the linear cascade; keep
+    // the same bound so a 50k-key alias table never pays for a 50k-entry index.
+    if (aliases !== undefined && aliases.size > 0 && aliases.size <= MAX_SCANNED_ALIAS_KEYS) {
+      for (const [key, id] of aliases) {
+        if (typeof id !== "string" || id.length === 0) continue;
+        addToFormIndex(aliasByForm, aliasFormsFor(key)[0], id);
+      }
+    }
+  }
+
+  return {
+    entities,
+    entityById,
+    ...(aliases !== undefined ? { aliases } : {}),
+    exactByForm,
+    aliasByForm,
+    declaredAliasByForm,
+    initialismByUpper,
+    clippedPrefixEntities,
+    demonymAliasByForm,
+    multiWordEntities,
+    strategy,
+  };
+}
+
+/**
+ * Collapse one indexed cascade step's candidate set, exactly as
+ * {@link settleStep} does: empty ⇒ `null` (try the next step), two or more ⇒
+ * sorted `ambiguous` (fail closed), one ⇒ resolved with `canonicalName`.
+ */
+function settleIndexed(
+  ids: ReadonlySet<string> | readonly string[],
+  matchedVia: "exact" | "alias" | "acronym" | "demonym",
+  index: SurfaceResolutionIndex,
+): CanonicalResolution | null {
+  if (Array.isArray(ids)) {
+    if (ids.length === 0) return null;
+    if (ids.length === 1) return resolvedIndexed(ids[0] as string, matchedVia, index);
+    // Buckets are de-duplicated on insert; collapse again so a repeated id can
+    // never read as two candidates (which would fail closed spuriously).
+    const unique = [...new Set(ids)];
+    if (unique.length === 1) return resolvedIndexed(unique[0] as string, matchedVia, index);
+    return ambiguous(unique.sort());
+  }
+  const set = ids as ReadonlySet<string>;
+  if (set.size === 0) return null;
+  if (set.size === 1) {
+    return resolvedIndexed([...set][0] as string, matchedVia, index);
+  }
+  return ambiguous([...set].sort());
+}
+
+function resolvedIndexed(
+  entityId: string,
+  matchedVia: "exact" | "alias" | "acronym" | "demonym",
+  index: SurfaceResolutionIndex,
+): CanonicalResolution {
+  const entity = index.entityById.get(entityId);
+  if (entity === undefined) return { entityId, matchedVia };
+  return { entityId, canonicalName: entity.name, matchedVia };
+}
+
+/**
+ * {@link canonicalizeSurface}, answered from a pre-built
+ * {@link SurfaceResolutionIndex}.
+ *
+ * Byte-identical to the linear cascade for every surface — same step order,
+ * same fail-closed ambiguity, same `canonicalName` provenance — but each step
+ * is a hash lookup instead of a scan over the whole entity universe.
+ */
+export function resolveWithIndex(
+  surface: string,
+  index: SurfaceResolutionIndex,
+): CanonicalResolution {
+  if (index.strategy === "linear") {
+    return canonicalizeSurface(surface, index.entities, index.aliases);
+  }
+
+  const raw = cleanSurface(surface);
+  if (raw.length === 0) return { ...EMPTY_RESOLUTION };
+  const withoutArticle = stripLeadingArticle(raw);
+  const norm = normalizeAutoEntityName(withoutArticle);
+  if (norm.length === 0) return { ...EMPTY_RESOLUTION };
+
+  // 1) exact normalized match
+  const exactForm = index.exactByForm.get(norm);
+  if (exactForm !== undefined) {
+    const exact = settleIndexed(exactForm, "exact", index);
+    if (exact !== null) return exact;
+  }
+
+  // 2) alias — the caller map by direct key, then by normalized key (small
+  // maps only), then the entity-declared aliases.
+  const aliasIds = new Set<string>();
+  const rawNorm = normalizeAutoEntityName(raw);
+  const mappedDirect =
+    index.aliases?.get(norm) ?? (rawNorm.length > 0 ? index.aliases?.get(rawNorm) : undefined);
+  if (typeof mappedDirect === "string" && mappedDirect.length > 0) aliasIds.add(mappedDirect);
+  for (const id of index.aliasByForm.get(norm) ?? []) aliasIds.add(id);
+  for (const id of index.declaredAliasByForm.get(norm) ?? []) aliasIds.add(id);
+  const alias = settleIndexed(aliasIds, "alias", index);
+  if (alias !== null) return alias;
+
+  // 3) acronym / clipped prefix — multi-word candidates only
+  const acronymRaw = cleanSurface(withoutArticle);
+  const cleaned = stripLeadingArticle(acronymRaw);
+  if (cleaned.length >= 2) {
+    const acronymIds = new Set<string>();
+    const upper = cleaned.normalize("NFC").replace(/[^\p{L}\p{N}]/gu, "").toUpperCase();
+    const letters = upper.replace(/[^\p{L}]/gu, "");
+    if (letters.length >= 2 && letters.length <= 8) {
+      for (const id of index.initialismByUpper.get(upper) ?? []) acronymIds.add(id);
+    }
+    const words = cleaned.split(/\s+/u).filter((word) => word.length > 0);
+    if (words.length === 1) {
+      const word = (words[0] as string)
+        .normalize("NFC")
+        .toLowerCase()
+        .replace(/[^\p{L}]/gu, "");
+      if (word.length >= 3 && (cleaned !== acronymRaw || word.length <= 5)) {
+        if (word.length > MAX_INDEXED_PREFIX_LENGTH) {
+          // A first token longer than the indexed range: sweep the multi-word
+          // candidates with the reference test itself. Same answer, and it only
+          // ever runs for a >64-letter single-word surface.
+          for (const entity of index.multiWordEntities) {
+            if (matchesAcronym(withoutArticle, entity.name)) acronymIds.add(entity.id);
+          }
+        } else {
+          for (const id of index.clippedPrefixEntities.get(word) ?? []) acronymIds.add(id);
+        }
+      }
+    }
+    const acronym = settleIndexed(acronymIds, "acronym", index);
+    if (acronym !== null) return acronym;
+  }
+
+  // 4) demonym / gentilic — capitalized surfaces only
+  if (UPPER_CHAR.test(withoutArticle)) {
+    const bases = expandDemonymBase(withoutArticle);
+    if (bases.length > 0) {
+      const demonymIds = new Set<string>();
+      for (const base of bases) {
+        // Name forms come from the same `entityNameForms()` set step 1 indexed;
+        // the alias half keeps its own plain-normalized bucket.
+        for (const id of index.exactByForm.get(base) ?? []) demonymIds.add(id);
+        for (const id of index.demonymAliasByForm.get(base) ?? []) demonymIds.add(id);
+      }
+      const demonym = settleIndexed(demonymIds, "demonym", index);
+      if (demonym !== null) return demonym;
+    }
+  }
+
+  // 5) unresolved
+  return { ...EMPTY_RESOLUTION };
+}
+
+// ---------------------------------------------------------------------------
 // 5) Mention classification
 // ---------------------------------------------------------------------------
 
@@ -802,9 +1214,8 @@ function buildSearchTerms(
 }
 
 interface CompileContext {
-  entities: readonly KnownEntity[];
   entityById: ReadonlyMap<string, KnownEntity>;
-  aliases?: ReadonlyMap<string, string>;
+  index: SurfaceResolutionIndex;
   relationArguments?: ReadonlySet<string>;
   evidenceId?: string;
   terms: readonly SearchTerm[];
@@ -872,7 +1283,7 @@ function collectMentions(
   for (const candidate of candidates) {
     if (candidate.start < lastEnd) continue;
     const surface = sentenceText.slice(candidate.start, candidate.end);
-    const resolution = canonicalizeSurface(surface, context.entities, context.aliases);
+    const resolution = resolveWithIndex(surface, context.index);
     const entityId = resolution.entityId;
     const matchedVia = resolution.matchedVia;
     if (entityId === null || matchedVia === "ambiguous" || matchedVia === "unresolved") continue;
@@ -931,10 +1342,11 @@ export function compileSubjectMentions(input: CompileSubjectMentionsInput): Subj
   const titleNorm = title.length > 0 ? normalizeAutoEntityName(title) : "";
 
   const context: CompileContext = {
-    entities,
     entityById,
+    // One index per document: the whole candidate scan then runs on hash
+    // lookups instead of four full scans over `entities` per token.
+    index: input.index ?? buildSurfaceResolutionIndex(entities, input.aliases),
     terms: buildSearchTerms(entities, input.aliases),
-    ...(input.aliases !== undefined ? { aliases: input.aliases } : {}),
     ...(input.relationArguments !== undefined ? { relationArguments: input.relationArguments } : {}),
     ...(input.evidenceId !== undefined ? { evidenceId: input.evidenceId } : {}),
   };
