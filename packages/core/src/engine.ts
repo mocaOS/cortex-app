@@ -24,6 +24,7 @@ import {
   isContractionAutoEntity,
   normalizeAutoEntityName,
   SPEECH_FILLER_WORDS,
+  type AutoEntityMention,
 } from "./auto-graph.ts";
 import {
   detectCommunities,
@@ -2064,6 +2065,19 @@ export class CortexEngine {
    */
   private readonly evidencePlaintextCache = new Map<string, string>();
   /**
+   * Per-scope normalized-name dictionary for the retrieval-grade mention
+   * compiler (Wave 33 §1.1).
+   *
+   * Building it costs a bounded scan of `entities` + `auto_entity_stats`, so a
+   * per-write load would make every single-document `recordEvidence` pay for the
+   * whole scope. The entry is updated incrementally when a write inserts new
+   * auto-entity links (those names are exactly what the dictionary would read
+   * back) and invalidated by every path that can remove or rewrite a name:
+   * `forget`, `rebuildFromEvidence`, `promoteAutoGraph`, `updateScope`,
+   * `upsertEntityNode` and sync import.
+   */
+  private readonly scopeDictionaryCache = new Map<string, Set<string>>();
+  /**
    * Memoized evidence→community map per scope, keyed by a cheap graph-shape
    * signature so repeated global queries pay 0 ms. Signature covers exactly the
    * tables community detection reads (evidence/entity/link counts + belief seq),
@@ -2309,6 +2323,9 @@ export class CortexEngine {
         });
       }
     });
+    // Wave 33 §1.1: a scope edit can change the curated ontology the mention
+    // dictionary is built from, so drop the cached copy.
+    this.invalidateScopeDictionary(scopeId);
     return this.toScopeRecord(next);
   }
 
@@ -2760,8 +2777,14 @@ export class CortexEngine {
    * a failure is an empty dictionary, never a write error. Contractions and
    * speech fillers are dropped, so a junk `auto_entity_stats` row from an older
    * build can never witness itself back into the mention layer.
+   *
+   * Memoized per scope ({@link scopeDictionaryCache}): a warm entry is returned
+   * as-is and kept in sync by the write paths, so a single-document ingest costs
+   * one bounded scan at most, never one per write.
    */
   private loadScopeEntityDictionary(scopeId: string): Set<string> {
+    const cached = this.scopeDictionaryCache.get(scopeId);
+    if (cached !== undefined) return cached;
     const names = new Set<string>();
     const keep = (name: unknown): void => {
       if (names.size >= MAX_SCOPE_DICTIONARY_NAMES) return;
@@ -2786,9 +2809,12 @@ export class CortexEngine {
     try {
       // `doc_freq > 0` means the extractor really saw the name in a document;
       // a zero-frequency row is a stale counter, not a name the corpus uses.
+      // Frequency order keeps the most real names when the bound bites, instead
+      // of truncating alphabetically.
       const rows = this.writeGateway.all<{ normalized_name: string }>(
         `SELECT normalized_name FROM auto_entity_stats
-          WHERE scope_id = ? AND doc_freq > 0 ORDER BY normalized_name ASC
+          WHERE scope_id = ? AND doc_freq > 0
+          ORDER BY doc_freq DESC, normalized_name ASC
           LIMIT ${MAX_SCOPE_DICTIONARY_NAMES}`,
         [scopeId],
       );
@@ -2796,7 +2822,38 @@ export class CortexEngine {
     } catch {
       // No derived stats yet (first ingest): nothing witnessed so far.
     }
+    this.scopeDictionaryCache.set(scopeId, names);
     return names;
+  }
+
+  /** Drops one scope's cached dictionary after a mutation that can change it. */
+  private invalidateScopeDictionary(scopeId: string): void {
+    this.scopeDictionaryCache.delete(scopeId);
+  }
+
+  /**
+   * Adds a write's own strict auto entities to a *warm* scope dictionary.
+   *
+   * `insertAutoEntityLinks` already bumped `auto_entity_stats` for exactly these
+   * names in the same transaction, so this keeps the cached dictionary equal to
+   * what a fresh load would read — without re-scanning the scope on every
+   * single-document write. A cold cache stays cold and is filled by the next
+   * `loadScopeEntityDictionary`.
+   */
+  private rememberAutoEntitiesInDictionary(
+    scopeId: string,
+    mentions: readonly AutoEntityMention[],
+  ): void {
+    const cached = this.scopeDictionaryCache.get(scopeId);
+    if (cached === undefined) return;
+    for (const mention of mentions) {
+      const normalized = mention.normalizedName;
+      if (normalized.length < 2) continue;
+      if (isContractionAutoEntity(normalized)) continue;
+      if (SPEECH_FILLER_WORDS.has(normalized)) continue;
+      if (cached.size >= MAX_SCOPE_DICTIONARY_NAMES) return;
+      cached.add(normalized);
+    }
   }
 
   /** Maps one `entities` row onto the mention compiler's `KnownEntity` shape. */
@@ -3125,6 +3182,10 @@ export class CortexEngine {
     // Wave 28 L1: the deterministic subject-mention layer is derived from the
     // evidence text alone, so it is compiled and stored right after the commit.
     // Fail-safe: a compile error never turns a committed write into an error.
+    // Wave 33 §1.1: the scope dictionary is warmed incrementally from this
+    // document's own (already persisted) auto entities, so a warm scope never
+    // re-scans 20k rows per write.
+    this.rememberAutoEntitiesInDictionary(scope.id, autoEntities);
     this.compileAndStoreSubjectMentions(scope.id, id, content, undefined, undefined, now);
     return this.evidenceFromRow(this.getEvidenceRow(id) as EvidenceRow);
   }
@@ -3435,6 +3496,9 @@ export class CortexEngine {
       }
       let dictionary = dictionaryByScope.get(entry.scope.id);
       if (!dictionary) {
+        // The transaction above just rewrote this scope's auto-entity stats, so
+        // any cached dictionary is stale: re-read once, then reuse for the batch.
+        this.invalidateScopeDictionary(entry.scope.id);
         dictionary = this.loadScopeEntityDictionary(entry.scope.id);
         dictionaryByScope.set(entry.scope.id, dictionary);
       }
@@ -3761,6 +3825,8 @@ export class CortexEngine {
       throw new CortexError("entity.invalid_name", "entity name is required");
     }
     const id = `ent_${sha256Hex(`${scopeId}:${normalizedName}:${kind ?? ""}`).slice(0, 24)}`;
+    // Wave 33 §1.1: a curated entity is a dictionary witness for its name.
+    this.invalidateScopeDictionary(scopeId);
     return this.writeGateway.upsertEntity({
       id,
       scopeId,
@@ -4730,6 +4796,9 @@ export class CortexEngine {
     }
     if (!scopeId) throw new CortexError("forget.no_scope", "scopeId is required");
     const scope = this.requireScope(scopeId);
+    // Wave 33 §1.1: forgetting removes derived auto links (and their stats), so
+    // the cached mention dictionary for this scope is stale from here on.
+    this.invalidateScopeDictionary(scope.id);
     if (targetEvidence && targetEvidence.scope_id !== scope.id) {
       throw new CortexError("forget.scope_mismatch", "evidence belongs to another scope");
     }
@@ -4951,6 +5020,9 @@ export class CortexEngine {
     if (targetEvidence.scope_id !== scope.id) {
       throw new CortexError("supersede.scope_mismatch", "evidence belongs to another scope");
     }
+    // Wave 33 §1.1: the replaced row's derived auto links (and their stats) go
+    // away, so the cached mention dictionary must be rebuilt on next use.
+    this.invalidateScopeDictionary(scope.id);
 
     const now = this.nowFn();
     const result: SupersedeEvidenceResult = {
@@ -5097,13 +5169,13 @@ export class CortexEngine {
       auditHash: "",
     };
     for (const scope of scopes) {
-      // Wave 33 §1.1: the mention dictionary must be read *before* the rebuild
-      // clears the derived indices — `clearIndexes` drops `auto_entity_stats`,
-      // which is exactly the corpus-level witness a sentence-start bridge in a
-      // document earlier in the scan order needs. Reading it first makes the
-      // rebuilt mention layer the same pure function of the corpus that a fresh
-      // batch ingest produces.
-      const scopeDictionary = this.loadScopeEntityDictionary(scope.id);
+      // Wave 33 §1.1 (OB-09): the mention dictionary is rebuilt from *surviving*
+      // evidence only. `clearIndexes` drops `auto_entity_stats`, so a dictionary
+      // read before it would witness names that a tombstoned / retracted
+      // document contributed — and rebuild #1 would then differ from rebuild #2.
+      // The rebuild is therefore two-phase: index every surviving active row,
+      // then read the dictionary once from the freshly populated stats.
+      this.invalidateScopeDictionary(scope.id);
       this.writeGateway.clearIndexes(scope.id);
       // The Wave 27 derived indices (context headers, triple/entity vectors,
       // synonym edges, community summaries) are scoped derivations of the
@@ -5114,10 +5186,8 @@ export class CortexEngine {
         "SELECT * FROM evidence WHERE scope_id = ? AND status = 'active' ORDER BY seq",
         [scope.id],
       );
-      // One curated-entity + alias load per scope: the deterministic mention
-      // layer must rebuild byte-identically, and re-reading the entity table for
-      // every document would dominate the rebuild.
-      const knownEntitiesForScope = this.loadScopeKnownEntities(scope.id);
+      /** Phase 1 survivors: the only rows whose mentions may be recompiled. */
+      const survivingEvidence: Array<{ id: string; content: string; recordedAt: number }> = [];
       for (const row of evidenceRows) {
         const decoded = this.evidenceFromRow(row);
         const content = decoded.content;
@@ -5138,17 +5208,27 @@ export class CortexEngine {
           extractAutoEntities(content),
         );
         await this.storeVector("evidence", row.id, scope.id, content, decoded.media);
-        this.compileAndStoreSubjectMentions(
-          scope.id,
-          row.id,
-          content,
-          knownEntitiesForScope.entities,
-          knownEntitiesForScope.aliases,
-          row.recorded_at,
-          scopeDictionary,
-        );
+        survivingEvidence.push({ id: row.id, content, recordedAt: row.recorded_at });
         totals.evidenceIndexed += 1;
         totals.vectorsIndexed += 1;
+      }
+
+      // Phase 2: `auto_entity_stats` now holds exactly the surviving corpus, so
+      // the dictionary is a pure function of the live evidence and the mention
+      // layer is byte-identical on every subsequent rebuild. One curated-entity
+      // + alias load per scope keeps the recompile at two reads total.
+      const knownEntitiesForScope = this.loadScopeKnownEntities(scope.id);
+      const scopeDictionary = this.loadScopeEntityDictionary(scope.id);
+      for (const entry of survivingEvidence) {
+        this.compileAndStoreSubjectMentions(
+          scope.id,
+          entry.id,
+          entry.content,
+          knownEntitiesForScope.entities,
+          knownEntitiesForScope.aliases,
+          entry.recordedAt,
+          scopeDictionary,
+        );
       }
 
       const beliefRows = this.writeGateway.all<BeliefRow>(
@@ -14020,6 +14100,9 @@ export class CortexEngine {
    */
   promoteAutoGraph(scopeId: string, options: PromoteAutoGraphOptions = {}): PromoteAutoGraphResult {
     const scope = this.requireScope(scopeId);
+    // Wave 33 §1.1: promotion writes curated `entities` rows, which are part of
+    // the mention dictionary witness set.
+    this.invalidateScopeDictionary(scope.id);
     const promoted = promoteAutoGraphUncapped(this.writeGateway, scope.id, {
       ...options,
       now: this.nowFn(),
@@ -14913,6 +14996,8 @@ export class CortexEngine {
         this.writeGateway.deleteEvidenceFts(row.id);
         this.writeGateway.deleteVector(row.id);
         this.writeGateway.deleteAutoEntityLinksForOwner(row.id);
+        // Wave 33 §1.1: the retracted row no longer witnesses its names.
+        this.invalidateScopeDictionary(scope.id);
         result.evidenceRetractedByTombstone.push(row.id);
       }
     }
@@ -15015,6 +15100,8 @@ export class CortexEngine {
         record.id,
         extractAutoEntities(content),
       );
+      // Wave 33 §1.1: imported links extend the scope's mention dictionary.
+      this.invalidateScopeDictionary(scope.id);
       result.evidenceImported += 1;
       maxSeq = Math.max(maxSeq, seq);
     }

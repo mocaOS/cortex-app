@@ -462,8 +462,10 @@ export const SPEECH_FILLER_WORDS: ReadonlySet<string> = new Set([
   // English interjections / acknowledgements
   "yeah", "yep", "yup", "nope", "nah", "okay", "ok", "alright", "uh", "um",
   "umm", "hmm", "hm", "ah", "oh", "ooh", "wow", "hey", "hi", "hello", "bye",
-  "thanks", "thank", "please", "sorry", "sure", "yes", "no",
-  // dangling contraction clitics ("I've" → "i ve" → "ve")
+  "thanks", "thank", "please", "sorry", "sure", "yes", "no", "well",
+  // dangling contraction clitics: `"I've"` → `"i ve"` → `"ve"`, `"I'm"` →
+  // `"i m"` → `"m"`, `"I'd"` → `"i d"` → `"d"`, `"Don't"` → `"don t"` → `"t"`,
+  // `"I'll"` → `"i ll"` → `"ll"`, `"We're"` → `"we re"` → `"re"`.
   "ve", "ll", "re", "m", "d", "t",
   // German equivalents (incl. ASCII spellings)
   "ja", "nein", "genau", "hallo", "danke", "bitte", "klar", "gut", "super",

@@ -177,6 +177,62 @@ describe("witnessed sentence-start candidates", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 2b) Dot-terminated title prefix (`"${doc.title}. ${doc.text}"` packing)
+// ---------------------------------------------------------------------------
+
+describe("dot-terminated single-word title prefix (rule 2 witness (b))", () => {
+  test("a packed title prefix is a title witness and keeps isTitle: true", () => {
+    const candidates = extractMentionAutoEntities("Zephyr. It is a propulsion module.");
+    const zephyr = candidates.find((mention) => mention.normalizedName === "zephyr");
+    expect(zephyr).toBeDefined();
+    expect(zephyr?.isTitle).toBe(true);
+    expect(zephyr?.displayName).toBe("Zephyr");
+  });
+
+  test("a headless body document still needs a witness elsewhere", () => {
+    const candidates = extractMentionAutoEntities(
+      "Zephyr was deployed to low earth orbit in 2024.",
+    );
+    expect(candidates.map((mention) => mention.normalizedName)).not.toContain("zephyr");
+  });
+
+  test("fillers, discourse markers, dates and abbreviations are not titles", () => {
+    for (const text of [
+      "Yeah. I went home.",
+      "However. That failed.",
+      "Yesterday. It rained.",
+      "Dr. Smith arrived.",
+      "Meanwhile. The crew waited.",
+      "Sept. The audit closed.",
+      "Well. That is all.",
+    ]) {
+      const found = extractMentionAutoEntities(text).map((mention) => mention.normalizedName);
+      expect(found).toEqual([]);
+    }
+  });
+
+  test("the title-prefix lever is the same switch as every other witness", () => {
+    const text = "Zephyr. It is a propulsion module.";
+    expect(
+      extractMentionAutoEntities(text, { enableWitnessedSentenceStart: false }).map(
+        (mention) => mention.normalizedName,
+      ),
+    ).not.toContain("zephyr");
+  });
+
+  test("engine: a packed title document mentions its own subject without a dictionary", async () => {
+    const fixture = setup("scope:w33-title-prefix");
+    await record(fixture, "ev-packed", "Zephyr. It is a propulsion module for small satellites.");
+    const mention = mentionRows(fixture.engine, fixture.scopeId).find(
+      (row) => row.evidence_id === "ev-packed" && row.entity_id === "auto:zephyr",
+    );
+    expect(mention).toBeDefined();
+    expect(mention?.mention_class).toBe("primary");
+    expect(mention?.surface).toBe("Zephyr");
+  }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
 // 3) Rule 3 — contractions and speech fillers never promote, witness or not
 // ---------------------------------------------------------------------------
 
@@ -375,6 +431,75 @@ class HitsReranker implements Reranker {
       .sort((a, b) => b.score - a.score || a.index - b.index);
   }
 }
+
+// ---------------------------------------------------------------------------
+// 6b) Rebuild determinism against tombstoned evidence (OB-09)
+// ---------------------------------------------------------------------------
+
+describe("engine: rebuild determinism against tombstoned evidence", () => {
+  test("a tombstoned witness cannot leak into rebuild #1 and vanish on #2", async () => {
+    const fixture = setup("scope:w33-tombstone");
+    // DOC2 names Zephyr mid-sentence (the witness), DOC1 only at sentence start.
+    await record(fixture, "ev-doc2", DOC2);
+    await record(fixture, "ev-doc1", DOC1);
+    expect(
+      mentionRows(fixture.engine, fixture.scopeId).some(
+        (row) => row.evidence_id === "ev-doc1" && row.entity_id === "auto:zephyr",
+      ),
+    ).toBe(true);
+
+    // Erase the witnessing document by value: a permanent tombstone.
+    fixture.engine.forget(
+      { scopeId: fixture.scopeId, value: DOC2, reason: "erasure" },
+      fixture.human,
+    );
+
+    await fixture.engine.rebuildFromEvidence(fixture.scopeId, fixture.human);
+    const firstRebuild = mentionRows(fixture.engine, fixture.scopeId);
+    await fixture.engine.rebuildFromEvidence(fixture.scopeId, fixture.human);
+    const secondRebuild = mentionRows(fixture.engine, fixture.scopeId);
+
+    // The dictionary is read from surviving evidence only, so the layer is
+    // stable across rebuilds…
+    expect(JSON.stringify(secondRebuild)).toBe(JSON.stringify(firstRebuild));
+    // …and the tombstoned document leaks no witness: no auto:zephyr anywhere.
+    expect(firstRebuild.some((row) => row.entity_id === "auto:zephyr")).toBe(false);
+    expect(firstRebuild.some((row) => row.evidence_id === "ev-doc2")).toBe(false);
+
+    // Exactly what a fresh scope holding only DOC1 produces.
+    const fresh = setup("scope:w33-tombstone-fresh");
+    await record(fresh, "ev-doc1", DOC1);
+    expect(firstRebuild).toEqual(mentionRows(fresh.engine, fresh.scopeId));
+  }, 30_000);
+
+  test("the warm dictionary cache cannot resurrect a forgotten witness", async () => {
+    const fixture = setup("scope:w33-cache-forget");
+    // Warm the cache through a normal write, witness the bridge, then forget the
+    // witness: the cached set must be invalidated, not trusted.
+    await record(fixture, "ev-doc2", DOC2);
+    await record(fixture, "ev-doc1", DOC1);
+    await record(
+      fixture,
+      "ev-later",
+      "Operators inspected the hall-effect thrusters with Zephyr engineers.",
+    );
+    fixture.engine.forget(
+      { scopeId: fixture.scopeId, evidenceId: "ev-doc2", reason: "erasure" },
+      fixture.human,
+    );
+    await fixture.engine.rebuildFromEvidence(fixture.scopeId, fixture.human);
+    const rows = mentionRows(fixture.engine, fixture.scopeId);
+    // `ev-later` still witnesses Zephyr mid-sentence, so the bridge survives —
+    // but it must come from surviving evidence, not from the stale cache.
+    expect(
+      rows.some((row) => row.evidence_id === "ev-later" && row.entity_id === "auto:zephyr"),
+    ).toBe(true);
+    expect(rows.some((row) => row.evidence_id === "ev-doc2")).toBe(false);
+    expect(
+      rows.some((row) => row.evidence_id === "ev-doc1" && row.entity_id === "auto:zephyr"),
+    ).toBe(true);
+  }, 30_000);
+});
 
 describe("engine: batch ingest witnesses the bridge (rule 2)", () => {
   test("every document of the batch gets the auto:zephyr mention, primary on the head", async () => {

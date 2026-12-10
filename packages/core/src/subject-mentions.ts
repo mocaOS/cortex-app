@@ -40,6 +40,7 @@ import {
   SPEECH_FILLER_WORDS,
   type AutoEntityMention,
 } from "./auto-graph.ts";
+import { isRetrievalStopword } from "./stopwords.ts";
 
 /** How strongly a mention anchors the passage it appears in. */
 export type MentionClass = "primary" | "explicit" | "incidental";
@@ -1022,6 +1023,41 @@ const SINGLE_WORD_CAPITALIZED = /\p{Lu}[\p{L}\p{N}'’\-]*/gu;
 const MAX_HEADING_SCAN_CHARS = 20_000;
 const MAX_TITLE_WITNESS_CHARS = 90;
 const MAX_TITLE_WITNESS_WORDS = 10;
+/**
+ * A dot-terminated single-word title prefix: `"Zephyr. It is a propulsion…"`,
+ * the shape the tier ladder produces when it packs `"${doc.title}. ${doc.text}"`
+ * into one `content` string.
+ */
+const DOT_TERMINATED_TITLE_PREFIX = /^\s*(\p{Lu}[\p{L}\p{N}'’\-]+)\.\s+\p{Lu}/u;
+
+/**
+ * Normalized name of a `"Title. Body…"` prefix, or `null`.
+ *
+ * A single capitalized word followed by a full stop *and the start of a new
+ * sentence* is a title, not prose — but only when the token could be a name at
+ * all. Every rejection here is a shape that ends a sentence far more often than
+ * it names something: abbreviations (`"Dr."`, `"St."`, `"Sept."`), contractions,
+ * speech fillers (`"Yeah."`), discourse markers (`"However."`, `"Yesterday."`),
+ * universal single-word noise and retrieval stopwords. A normal sentence
+ * (`"Zephyr was deployed to low earth orbit…"`) never matches: there is no full
+ * stop after the first word.
+ */
+function dotTerminatedTitleName(text: string): string | null {
+  const match = DOT_TERMINATED_TITLE_PREFIX.exec(text);
+  if (!match) return null;
+  const token = match[1] as string;
+  if (token.length < 3) return null;
+  const folded = token.normalize("NFC").toLowerCase();
+  if (ABBREVIATIONS.has(folded)) return null;
+  if (isContractionAutoEntity(token)) return null;
+  if (SPEECH_FILLER_WORDS.has(folded)) return null;
+  if (DISCOURSE_MARKER_WORDS.has(folded)) return null;
+  if (isNoiseAutoEntity(token)) return null;
+  if (isRetrievalStopword(folded)) return null;
+  const normalized = normalizeAutoEntityName(token);
+  if (normalized.length < 3 || normalized.includes(" ")) return null;
+  return normalized;
+}
 
 /**
  * Normalized single-word names a heading or title witnesses.
@@ -1040,6 +1076,12 @@ function collectHeadingWitnessNames(text: string, title?: string): Set<string> {
     }
   };
   if (typeof title === "string" && title.trim().length > 0) addSurface(title);
+
+  // `"Zephyr. It is a propulsion module…"` — the packed `"${title}. ${text}"`
+  // shape a tier-ladder document has; `readTitle()` rejects it (`". Uppercase"`
+  // reads as several sentences), so it is recognised explicitly here.
+  const dotTitle = dotTerminatedTitleName(text);
+  if (dotTitle !== null) names.add(dotTitle);
 
   const head =
     text.length > MAX_HEADING_SCAN_CHARS ? text.slice(0, MAX_HEADING_SCAN_CHARS) : text;
@@ -1086,7 +1128,11 @@ function isStandaloneToken(text: string, start: number, end: number): boolean {
  *  - **(a) mid-sentence repeat** — the token also occurs capitalized inside a
  *    sentence of the same document;
  *  - **(b) title / heading** — the token appears in the supplied `title`, a
- *    Markdown heading, or a structurally title-shaped first line;
+ *    Markdown heading, a structurally title-shaped first line, or the
+ *    dot-terminated single-word title prefix a packed
+ *    `"${doc.title}. ${doc.text}"` document starts with (`"Zephyr. It is a
+ *    propulsion module…"`). A candidate witnessed this way keeps
+ *    `isTitle: true`, exactly like a strict title mention.
  *  - **(c) scope dictionary** — the scope already knows the normalized name
  *    (`entities` or `auto_entity_stats`).
  *
@@ -1162,7 +1208,9 @@ export function extractMentionAutoEntities(
       normalizedName,
       displayName: token,
       weight: WITNESSED_SENTENCE_START_WEIGHT,
-      isTitle: false,
+      // A title/heading witness makes the token structurally what the passage
+      // is *about*, so it keeps the strict extractor's title flag.
+      isTitle: titleWitness,
     });
   }
 
