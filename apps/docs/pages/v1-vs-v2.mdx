@@ -1,6 +1,6 @@
 ---
 title: v1 vs v2
-description: The measured v1 to v2 comparison — same model identities on both sides, a frozen v1, a replaceable v2 snapshot, the quick-scale tier ladder and the 60-query institutional benchmark, the four wins and the one honest quick loss now closed at BEIR standard scale, plus the standard-scale Wave 28 v2 ladder.
+description: The measured v1 to v2 comparison — same model identities on both sides, a frozen v1, a replaceable v2 snapshot, the quick-scale tier ladder and the 60-query institutional benchmark, the four wins and the one honest quick loss now closed at BEIR standard scale, plus the standard-scale query-adaptive v2 ladder.
 ---
 
 Cortex v2 is a rewrite of Cortex v1, and this page is the comparison we are willing to be
@@ -23,7 +23,7 @@ Two scales appear here and they are never mixed:
 | Label | What it is | Used for |
 | --- | --- | --- |
 | **`quick`** | 206 documents / 28 tier-ladder queries, one run | the v1-versus-v2 comparison, because v1 is frozen at this scale |
-| **`standard`** | 1,776 documents / 280 queries across seven frozen suites (v2 ladder); BEIR SciFact 477 documents / 60 queries (v1 vs v2 closure) | the Wave 28 v2 tier ladder, plus the single-suite BEIR closure where both systems were scored |
+| **`standard`** | 1,776 documents / 280 queries across seven frozen suites (v2 ladder); BEIR SciFact 477 documents / 60 queries (v1 vs v2 closure) | the current v2 tier ladder, plus the single-suite BEIR closure where both systems were scored |
 
 - v1 is **frozen** at `ced8620` (v1.2.1). It never moves, so its rows are the fixed pole.
 - v2 is a **replaceable snapshot**. The published comparison keeps the v1 rows and swaps in
@@ -70,7 +70,7 @@ that every row is measured on the same six.
 | v2 Tier D — Full stack (+ parallel LLM graph, belief and community enrichment) | 87.08 | 93.34 | 88.92 | 452.0 ms | 3565.7 ms |
 
 The `v2 5-core` and `v2 all-7` columns exist because v2's own reporting standard is the
-five-suite Wave 27 composite plus the two Wave 28 separation suites; the **6-suite** column
+five-suite 5-core composite plus the two separation suites; the **6-suite** column
 is the comparable one on this page, because it is the only column both systems have.
 
 Three readings that matter:
@@ -258,10 +258,11 @@ value-keyed tombstone. Separately, the committed 20-probe accountability matrix 
 **20/20** and a naive append-only store **6/20**; v1 was not run against those probes, so it
 is cited as adjacent evidence, never as a v1 row.
 
-## Wave 28 at `standard` scale — v2 only
+## The query-adaptive ladder at `standard` scale — v2 only
 
 This block is the **v2 tier ladder at `standard` scale**: 1,776 documents and 280 queries
-across seven frozen suites (five frozen in Wave 27, two added in Wave 28), run clean and
+across seven frozen suites (the five 5-core suites plus two separation suites added to
+measure what the five-suite composite hides), run clean and
 uncached (`--scale standard --cache-off --rerank-prefix`). `--cache-off` disables **disk L2
 cache reuse across runs**; repeated texts inside one run are still answered from that run's
 in-memory L1, so in-run dedupe remains counted — `3,362` L1 hits in the Tier D run. That is
@@ -269,8 +270,8 @@ in-run dedupe, never cross-tier reuse. No full seven-suite standard v1 row appea
 only standard-scale v1 evidence is the single-suite BEIR closure above, and a full v1 ladder
 at this scale is the upgrade path, not a result.
 
-Composite (5-core) = 100 × mean of the five frozen Wave 27 suites; the all-suite composite
-adds the two Wave 28 separation suites.
+Composite (5-core) = 100 × mean of the five frozen 5-core suites; the all-suite composite
+adds the two separation suites.
 
 | Tier | 5-core composite | All-suite composite | Δ vs A | Query p50 / p95 | Forbidden hits | Provider errors |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -306,7 +307,7 @@ matched Tier C **584.0 ms** — **`0.978×`**, i.e. the fast path costs nothing 
 `41.4%` escalation rate pays the heavier tail (p95 `4147.2 ms`, at most 3 model calls per
 escalated query).
 
-`multihop_hidden_bridge` and `crossdoc_synthesis` are **Cortex-authored Wave 28 separation
+`multihop_hidden_bridge` and `crossdoc_synthesis` are **Cortex-authored separation
 suites, not external vendor claims**. They were frozen with a content hash and split metadata
 before any lever was measured. The full ladder, per-suite, per-hop, per-synthesis-type and
 τ-calibration tables live in [Models and tiers](/guides/models-and-tiers).
@@ -337,7 +338,7 @@ This is a selection table, not a benchmark claim:
 - **Not "these are standard-scale v1 numbers" beyond one suite.** The comparison rows are
   `quick`: 3–6 queries per suite, 28 tier-ladder queries, 60 live queries, one run. The BEIR
   closure is the one `standard`-scale v1 comparison (one suite, 477 docs / 60 queries); the
-  Wave 28 block remains `standard` **v2 only**.
+  query-adaptive block remains `standard` **v2 only**.
 - **Not a chunk-level tie.** v1 returns chunks and the harness deduplicates them back to
   document ids before scoring — fair at doc level, but still a chunk-store versus
   evidence-store comparison.
@@ -383,7 +384,7 @@ The current published snapshot is `2026-12-10-v2-0c65dfc-quick`: Tier D 6-suite 
   every experiment that was ruled out, and the `standard` resolution.
 - `evals/v1-comparison/snapshots/2026-12-10-v2-beir-standard.json` — the BEIR `standard`
   closure receipt (v1 `search` + v2 Tiers A–D, split hash, model identities, honest limits).
-- `evals/tier-ladder/results/tier-comparison.md` — the standard-scale Wave 28 ladder, per-suite,
+- `evals/tier-ladder/results/tier-comparison.md` — the standard-scale query-adaptive ladder, per-suite,
   per-hop and per-synthesis-type breakdowns, router and τ tables, frozen slice hashes.
 
 Next: [Models and tiers](/guides/models-and-tiers) for the ladder you would actually run, and

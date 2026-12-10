@@ -1,7 +1,7 @@
 ---
 name: setup
 version: "2.0.0"
-description: Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.
+description: Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, Paperless-ngx and connector plugins, files, memory imports, MCP/SDK bridges, knowledge outputs), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.
 category: core
 status: active
 license: Apache-2.0
@@ -69,9 +69,9 @@ npx @mocaos/cortex verify          # offline Ed25519 audit-chain verification
 ```
 
 `health` prints `status`, `version`, `scope`, scope count, evidence and belief counts; with
-`--json` it prints the whole `/health` body, including `capabilities` and the Wave 28
-telemetry counters described below. `verify` walks the hash chain and reports entries
-checked, or the exact failures.
+`--json` it prints the whole `/health` body, including `capabilities` and the
+evidence-engineering telemetry counters described below. `verify` walks the hash chain and
+reports entries checked, or the exact failures.
 
 Smoke test:
 
@@ -100,9 +100,11 @@ Endpoints: `/health`, `/v1/recall`, `/v1/record`, `/v1/assert`, `/v1/forget`,
 `/v1/graph` plus `core`, `neighborhood`, `entity`, `communities/search`, `build`,
 `/v1/enrich` + `/v1/enrich/status`, `/v1/reembed` + `/v1/reembed/status`,
 `/v1/ingest/batch`, `/v1/ingest/dir`, `/v1/evidence/by-source`, `/v1/documents`,
-`/v1/sources/github`, `/v1/keys`, `/v1/work`, `/v1/watch`, `/v1/scopes`, `/v1/verify`,
-`/mcp` (JSON-RPC bridge, protocol `2026-07-28`), `/v1/curator/pending`, `/v1/approve`,
-and the zero-build inspector at `GET /ui`.
+`/v1/sources/git` (+ `verify`, `browse`, `:id/sync`, `:id/abort`) with the
+`/v1/sources/github` aliases, `/v1/connectors` and `/v1/sources/connectors`,
+`/v1/pages` (+ `:slug`, `:slug/freshness`), `/v1/skills/compile`, `/v1/keys`, `/v1/work`,
+`/v1/watch`, `/v1/scopes`, `/v1/verify`, `/mcp` (JSON-RPC bridge, protocol `2026-07-28`),
+`/v1/curator/pending`, `/v1/approve`, and the zero-build inspector at `GET /ui`.
 
 `/ui` is the **Graph Explorer & Human Curator Workbench**: one self-contained HTML
 document from `@mocaos/cortex-inspector` with a graph/lineage view, live counters, a
@@ -125,8 +127,8 @@ usable.
 3. **Probe `GET /health`.** Read `capabilities.tier`, `capabilities.tierLabel`, and the
    three lights: `capabilities.reranker` (`mode: cpu | gpu | off`),
    `capabilities.embeddings` (`mode: hash | remote | onnx`), `capabilities.llmIngestion`
-   (`active`, `model`, `concurrency`, `autoEnrich`), plus the Wave 28 telemetry counters
-   (router state, `gainEdges`, `evidenceLinks`, `subjectMentions`, `claimFacets`,
+   (`active`, `model`, `concurrency`, `autoEnrich`), plus the evidence-engineering telemetry
+   counters (router state, `gainEdges`, `evidenceLinks`, `subjectMentions`, `claimFacets`,
    `abstentions`). No new `CORTEX_*` variable is required for this step, and none is
    required for Tier A to work.
 4. **Upload now, on Tier A.** `/ui → Documents` (or `cortex ingest-file` / `cortex watch-dir`)
@@ -172,16 +174,20 @@ fixed: documents first, and the UI says so at the only moment it matters.
    or target documents with `sourceUris` (or one `sourceUri`) — trimmed, deduplicated, at
    most 200 entries (more is `400 invalid_request`). The run is additive and never re-bills
    unchanged chunks; an edited document with a new `content_hash` re-queues automatically.
-3. **Connect GitHub repositories via `/v1/sources/github`.** `POST` with
-   `{ scopeId, name, repoUrl, branch, globs, token?, autoSyncMinutes }`; `GET` lists
-   connections; `PATCH /:id` edits branch, globs or schedule; `POST /:id/sync` runs one
-   incremental pull; `DELETE /:id` removes the connection and its clone. The sync engine
+3. **Connect git repositories via `/v1/sources/git`** (the legacy `/v1/sources/github` routes
+   are 100% compatible aliases). `POST` with
+   `{ vendor, scopeId, name, repoUrl, branch, globs, token?, wikiEnabled?, autoSyncMinutes?, baseUrl? }`;
+   `GET` lists connections; `PATCH /:id` edits branch, globs, schedule, token or wiki flag;
+   `POST /:id/sync` runs one incremental pull; `POST /:id/abort` kills a stuck run and unlocks;
+   `DELETE /:id` removes the connection and its clone. The sync engine
    clones shallow/single-branch into `<dataDir>/repos/<id>`, keeps the PAT AES-256-GCM
    encrypted and never returns it, ingests new and changed files as
-   `github://<owner>/<repo>/<path>`, forgets deleted files, and promotes new clean
+   `<vendor>://<namespace>/<repo>/<path>` (`github://…` records stay 100% compatible),
+   forgets deleted files, and promotes new clean
    Auto-KG entities/relations. `autoSyncMinutes: 0` means manual; positive values are
-   picked up by the background scheduler. `last_commit_sha`, `last_synced_at`,
-   `last_status` and `document_count` describe the last run.
+   picked up by the background scheduler (failures back off exponentially, capped at 24 h).
+   `last_commit_sha`, `last_synced_at`, `last_status` and `document_count` describe the last
+   run.
 4. **Mint keys in `/ui → API Keys`** with `read`, `ingest`, `write` or `admin` roles and
    scope restrictions, then copy the MCP/curl snippet. See `/auth/SKILL.md`.
 
@@ -212,18 +218,169 @@ reads the belief's exact `payloadHash`, and calls `engine.approveBelief` — the
 rename detection, and signed evidence on every change. `--work-orders` queues compilation
 work instead of writing beliefs directly.
 
-## Connect a harness
+## Connect a harness — self-service, one command
 
-| Harness | Command |
-|---|---|
-| Pi | `pi install npm:@mocaos/cortex-pi` |
-| Hermes | copy all six `packages/adapters/hermes/{__init__,client,cli,config_schema}.py` + `plugin.yaml` + `README.md` to `$HERMES_HOME/plugins/cortex/`, then `hermes memory setup` |
-| OpenClaw | `openclaw mcp add cortex --command npx --arg -y --arg @mocaos/cortex-mcp --arg --db --arg ~/.cortex/cortex.db` |
-| OpenCode | `mcp.servers.cortex` → `{"type":"remote","url":"http://127.0.0.1:8787/mcp","codemode":false}` |
-| Claude Code | `claude mcp add --transport http cortex http://127.0.0.1:8787/mcp` |
+An agent usually wires itself into a machine it has never seen. Probe, then write; never ask
+the user for something the machine can answer.
 
-Full configs: `/mcp/SKILL.md`. Per-harness detail: `/pi`, `/hermes`, `/openclaw`,
-`/opencode`, `/claude-code`.
+**Step 1 — auto-detect.**
+
+- `GET <baseUrl>/health` — is a daemon already serving, which `capabilities.tier` is active
+  (`basic` | `improved` | `embeddings` | `full`), and the state of the three lights.
+- `cortex_sources({ action: "catalog" })` or `GET /v1/connectors` — every installed connector
+  plugin with its live `configSchema`.
+- `cortex install all --dry-run` — which harnesses exist on this machine, the files it would
+  write, and the exact key diff.
+
+**Step 2 — one idempotent command writes the configuration.**
+
+```bash
+npx @mocaos/cortex install hermes            # or: openclaw | pi | opencode | claude-code | all
+npx @mocaos/cortex install all --dry-run     # planned files and key diffs, nothing written
+npx @mocaos/cortex uninstall opencode        # remove only Cortex-owned entries
+```
+
+| Harness | What `cortex install` writes | Native alternative |
+|---|---|---|
+| `claude-code` | `<project>/.mcp.json` (`"type": "http"`) + recall/checkpoint hooks in `~/.claude/settings.json` | `claude mcp add --transport http cortex http://127.0.0.1:8787/mcp` |
+| `opencode` | `<project>/opencode.json` — `mcp.servers.cortex` + `cortex-local`, `codemode: false` | `opencode mcp add cortex --url http://127.0.0.1:8787/mcp` |
+| `openclaw` | `~/.openclaw/openclaw.json` — `mcp.servers` + `skills.entries.cortex` env | `openclaw mcp add cortex --command npx --arg -y --arg @mocaos/cortex-mcp` |
+| `pi` | `<project>/.pi/settings.json` extension entry + `<project>/.pi/mcp.json` (`"exposure": "direct"`) | `pi install npm:@mocaos/cortex-pi` |
+| `hermes` | `~/.hermes/cortex.json` sidecar + provider status file (provider files in `~/.hermes/plugins/cortex/`) | copy the six provider files, then `hermes memory setup` |
+
+`all` wires every detected harness and skips the rest with a reason. The installer deep-merges
+beside unrelated providers, agents and servers; backs a rewritten file up to
+`<file>.cortex.bak` (mode `0600`, written once) before the first change; reports `unchanged`
+and stays byte-identical on a second run; and `uninstall` removes only Cortex-owned keys.
+Flags: `--home`, `--project`, `--cortex-url`, `--scope`, `--api-key`, `--dry-run`.
+
+**Step 3 — ask the user only for what cannot be detected.**
+
+1. A remote daemon: `baseUrl` + scoped `X-API-Key` (loopback needs no key).
+2. A tier upgrade above Tier A: OpenAI-compatible `baseUrl` + API key + model id per role.
+3. A git repository: vendor, optional self-hosted Instance URL (`http://` LAN or `https://`),
+   repository URL (or browse their repos after a token), and a least-privilege PAT — name the
+   exact scopes below and say that `read_user` / *User: Read* is **never** required.
+4. A connector: read its `configSchema` from the catalog and ask for each `required: true`
+   field, with the optional filters as one question.
+
+Exact per-client blocks for self-editing: `/mcp/SKILL.md`; per-harness detail: `/pi`,
+`/hermes`, `/openclaw`, `/opencode`, `/claude-code`.
+
+## What can be connected to Cortex?
+
+The complete menu. Every source below writes through one `WriteGateway`: signed evidence,
+deterministic content hashes, scope isolation, and value-keyed deletion cascades, so an
+upstream delete retracts downstream recall.
+
+### 1. Native multi-forge git repositories — `github` | `gitlab` | `gitea`
+
+Cloud or self-hosted LAN (`http://` or `https://` are both first-class), GitLab nested
+subgroups preserved verbatim, optional wiki ingestion, automatic zero-LLM Code-as-Graph for
+`.ts/.js/.py/.go/.rs`, incremental content-hash sync, exponential failure backoff (capped at
+24 h), and abort/unlock for a stuck run that does not advance `lastCommitSha`.
+
+**Minimum token scopes — a token without `read_user` / *User: Read* is the correct token:**
+
+| Forge | Least privilege | Wiki sync adds |
+|---|---|---|
+| GitHub | fine-grained `Contents: Read-only` + `Metadata: Read-only` | classic `repo` (for `<repo>.wiki.git`) |
+| GitLab | classic `read_api` + `read_repository`, or fine-grained *Code: Download* + *Project: Read* + *Repository: Read* | *Wiki: Read* |
+| Gitea | `Repository: Read` (`read:user` not needed) | same repository read scope |
+
+Tokens are AES-256-GCM encrypted at rest and never returned — responses carry `hasToken` and
+at most `tokenLast4`. `403 insufficient scope` from `GET /user` means the token is
+authenticated but profile read was not granted; that is a **valid** least-privilege token, not
+a failure. `401` is a real failure and is surfaced to `/ui` as `403 forge_auth_failed` so a
+bad PAT never logs out an operator session.
+
+MCP flow:
+`cortex_sources({ action: "git_verify", vendor, baseUrl?, token })` → optional
+`cortex_sources({ action: "git_browse", vendor, baseUrl?, token, page? })` →
+`cortex_sources({ action: "git_connect", vendor, repoUrl, branch?, globs?, token, wikiEnabled?, autoSyncMinutes?, baseUrl?, scopeId })` →
+`cortex_sources({ action: "git_sync", id })`, and `git_abort` when a run sticks.
+
+HTTP equivalents: `POST /v1/sources/git/verify`, `POST /v1/sources/git/browse`,
+`GET|POST /v1/sources/git`, `PATCH|DELETE /v1/sources/git/:id`,
+`POST /v1/sources/git/:id/sync`, `POST /v1/sources/git/:id/abort`. The legacy
+`/v1/sources/github*` routes keep working with `vendor: "github"` implied.
+
+### 2. Connector plugins — Paperless-ngx built in, third-party on the same contract
+
+A plugin is a small module with `id`, `label`, `description`, `configSchema`, `validateConfig`,
+`verify` and `fetchDelta`. Unused plugins cost zero bytes and zero startup time. Adding one
+needs no new SQLite table and no custom UI: the `/ui` Documents view renders the form straight
+from `configSchema`, and `cortex_sources({ action: "catalog" })` serves the same schema to an
+agent.
+
+**Paperless-ngx** (`pluginId: "paperless-ngx"`) — pure `fetch` against the Paperless REST API:
+
+| Field | Required | Notes |
+|---|---|---|
+| `baseUrl` | yes | instance URL, `http://` works for a LAN install; do not append `/api` |
+| `token` | yes | read-only API token from *Settings → API tokens*, sent as `Authorization: Token <token>`, encrypted at rest |
+| `tagIds` | no | comma-separated tag ids; empty means every document |
+| `correspondentIds` | no | comma-separated correspondent ids |
+| `documentTypeIds` | no | comma-separated document type ids |
+| `storagePathIds` | no | comma-separated storage path ids |
+
+Sync is incremental on `modified__gt` with an ordering cursor, keeps the document's own
+`created` date as bi-temporal `validAt`, resolves tag/correspondent/document-type names into
+a Markdown header plus structured metadata, and reconciles full ids so a document deleted or
+untagged in Paperless is retracted here.
+
+MCP flow: `cortex_sources({ action: "connector_verify", pluginId, config, secrets })` →
+`cortex_sources({ action: "connector_connect", pluginId, config, secrets, scopeId?, name?, autoSyncMinutes? })` →
+`cortex_sources({ action: "connector_sync", id })`.
+
+HTTP equivalents: `GET /v1/connectors` (plugins + schemas),
+`POST /v1/connectors/:pluginId/verify`, `GET|POST /v1/sources/connectors`,
+`PATCH|DELETE /v1/sources/connectors/:id`, `POST /v1/sources/connectors/:id/sync|abort`.
+
+### 3. Local files, directories, Obsidian/Markdown vaults and codebases
+
+- `POST /v1/ingest/batch` — multipart or JSON upload of Markdown, PDF, DOCX, PPTX, EPUB, HTML,
+  CSV, JSON and YAML, with zero-LLM Code-as-Graph for TS/JS/Py/Go/Rust files in the same batch.
+- `POST /v1/ingest/dir` — an allowlisted server directory, recursively.
+- CLI — `cortex ingest-file <file>`, `cortex ingest-dir <dir>`, `cortex watch-dir <dir>`
+  (`--once` for CI), `cortex ingest-git <repoPath>` for a local checkout.
+- Adapters — the opt-in `autoSeedRepo: true` cold-repo seed on `session_start` in the Pi and
+  OpenCode adapters, for a project directory that is already a git repo.
+
+### 4. Memory imports and migrations
+
+- `cortex import-cogx <dir>` — COGX 0.2 archive, checksummed; `--no-verify-checksums`,
+  `--require-checksums`, `--on-tamper abort|skip`.
+- `cortex import-mem0 <file>` — Mem0 JSON export or history log.
+- `cortex import-v1` — a Cortex v1 library export.
+All accept `--scope`, `--dry-run` and `--json`, and write signed evidence, never a silent
+overwrite.
+
+### 5. Agent harnesses, MCP and SDK bridges
+
+- `cortex-mcp` — the eight canonical tools over stdio or its own Streamable HTTP listener,
+  embedding the SQLite database directly (no URL, no key).
+- daemon `/mcp` — the same store behind `cortex serve`, plus the operator tools
+  `cortex_sources`, `cortex_pages`, `cortex_compile_skill` and `cortex_scope_ontology`.
+- `@mocaos/cortex-client` — TypeScript SDK with the Vercel AI SDK `createCortexTools` bridge.
+- `mocaos-cortex` — zero-dependency Python SDK with OpenAI Agents, LangGraph, LiteLLM, CrewAI
+  and Pydantic AI drop-ins.
+- `cortex install <harness|all>` — the wiring for Claude Code, OpenCode, OpenClaw, Pi and
+  Hermes, described above.
+
+### 6. Knowledge outputs and policy
+
+- **Living Knowledge Pages** — `cortex_pages`, `GET|POST /v1/pages`,
+  `GET|PATCH /v1/pages/:slug`, `GET /v1/pages/:slug/freshness`. Pages carry their source
+  beliefs, so freshness is inspectable rather than assumed.
+- **Traceable `SKILL.md` compilation** — `cortex_compile_skill`, `cortex compile-skill`
+  (`--name`, `--description`, `--category`, `--max-beliefs`, `--include-contested`,
+  `--claim-key`, `--out`, `--check`), `GET /v1/skills/compile`.
+- **Per-scope `ScopeOntology`** — `cortex_scope_ontology`, `POST|PATCH /v1/scopes` with an
+  `ontology` object (or `ontology: null` to remove it); it compiles into the graph extraction
+  prompt and is enforced deterministically on relation writes.
+- **Ephemeral `task` belief kind** — FTS-only, excluded from vectors and re-embedding, for
+  short-lived work that should be searchable without polluting dense recall.
 
 ## The modular ladder — four rungs, one provider pair
 
@@ -386,7 +543,7 @@ URLs or keys — and recall/graph `stats.models` carries the per-role detail. Th
 `capabilities` object is the single source of truth: `reranker`, `embeddings` and
 `llmIngestion` are the three lights the inspector normalises.
 
-### Wave 28 telemetry on `/health`
+### Evidence-engineering telemetry on `/health`
 
 The same `/health` body carries additive operational counters, so an agent can decide what to
 do next without guessing. They are counts, not scores:
@@ -508,3 +665,9 @@ migration and no image tag to pin.
 | Restored copy fails signature checks | `identity.json` not backed up | Restore it alongside the db |
 | `model_auth_failed` on a write | `CORTEX_*_API_KEY` missing or wrong for that role | Set the role's key; a 4xx is never retried |
 | Writes slower than 5 ms with a decision model | The decision gate is inline and pre-commit | Expected (5–60 ms); disable the gate for that scope or use `review_poison` work orders |
+| Git verify: `insufficient_granular_scope` / `required scope` | Least-privilege PAT without profile read | Not a failure — the token is valid; repository access is proven on connect |
+| Git verify: `forge_auth_failed` | Expired or revoked PAT (`401`) | Re-issue the token with the minimum scopes for that forge |
+| Git repo hidden after connect | Forge returns `404` for repositories the token cannot see | Grant the token access to that repository (or subgroup) |
+| Git sync stuck / connection locked | Upstream clone hanging | `POST /v1/sources/git/:id/abort`, then sync again |
+| `connector_auth_failed` | Paperless-ngx token wrong or revoked | Mint a fresh read-only API token and re-verify |
+| Connector config rejected | A `configSchema` field marked `required: true` is missing | Read `GET /v1/connectors` and send every required field |

@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: Every CORTEX_* environment variable Cortex reads — identity, access, ingest, shared provider, embedder, reranker, LLM graph enrichment, decision model, builder and retrieval knobs — plus the strict environment budget and the Wave 28 options that live on typed objects instead of variables.
+description: Every CORTEX_* environment variable Cortex reads — identity, access, ingest, shared provider, embedder, reranker, LLM graph enrichment, decision model, builder and retrieval knobs — plus the strict environment budget and the query-adaptive options that live on typed objects instead of variables.
 ---
 
 Cortex is configured by environment and flags, never by a config file or a
@@ -35,7 +35,7 @@ silently replaced — a corrupt file is an error to restore, not regenerate.
 | `CORTEX_REQUIRE_API_KEY` | unset | `on`/`true`/`1`/`yes` refuses unauthenticated `/v1/*` and `/mcp` requests once at least one active scoped key exists |
 | `CORTEX_CURATOR_TOKEN` | unset | Separate human/curator credential for `POST /v1/approve` |
 | `CORTEX_CURATOR_ID` | `human:curator` | Principal recorded as the approver for `approve` and `showcase` |
-| `CORTEX_DATA_KEY` | daemon identity key | Optional key material for encrypting stored GitHub repository tokens at rest (SHA-256 hashed to 32 bytes); set it to keep tokens readable across identity rotation |
+| `CORTEX_DATA_KEY` | daemon identity key | Optional key material for encrypting stored Git-token and connector-secret at-rest ciphertext (SHA-256 hashed to 32 bytes); set it to keep them readable across identity rotation |
 
 The two credentials are deliberately distinct: an agent key can write evidence
 and assertions but can never approve a belief. On loopback with no key, the
@@ -174,8 +174,8 @@ vLLM/LiteLLM GPU server. The same number is reported as
 The same role also powers query-time Heavy Mode: when the confidence router
 escalates a query, the bounded rounds call `CORTEX_INGEST_MODEL` at most three
 times and fail open to the fast result on any error. No separate variable turns
-Heavy Mode on — see [Wave 28 options and the environment
-budget](#wave-28-options-and-the-environment-budget).
+Heavy Mode on — see [query-adaptive options and the environment
+budget](#query-adaptive-options-and-the-environment-budget).
 
 With `CORTEX_AUTO_ENRICH` off (the default) nothing runs in the background and a
 write is a write. When it is on and an ingest model is configured, each
@@ -246,12 +246,12 @@ These switch retrieval arms inside `packages/core/src`. Unset means enabled;
 Changing a knob changes ranking, never records. Two replicas with different
 knobs still exchange the same bundles.
 
-## Wave 28 options and the environment budget
+## Query-adaptive options and the environment budget
 
-Wave 28 adds a confidence router, an evidence-set budget and a traversal trace,
+The query-adaptive release adds a confidence router, an evidence-set budget and a traversal trace,
 and it adds **no environment variable**. The strict `arch.env_budget` stays at
 `≤ 24` `CORTEX_*` variables: the ladder's variable budget is unchanged at 24/24
-and the count of new `CORTEX_*` names in the wave is **zero**. Every new option
+and the count of new `CORTEX_*` names in the release is **zero**. Every new option
 lives on a typed object with a calibrated default, so a missing value is a
 documented default, never a silent behaviour change:
 
@@ -267,9 +267,9 @@ Heavy Mode uses the **existing** ingest role: `CORTEX_INGEST_MODEL` is what make
 escalation possible, and with the role unset the router never escalates — the
 response is the fast Tier C result, not a failure. There is no `CORTEX_ROUTER`, no
 `CORTEX_HEAVY_MODE` and no per-suite knob; a τ change is a configuration value and
-a specification wave, never a new variable.
+a specification revision, never a new variable.
 
-`/health` surfaces the wave additively — every field below is new and nothing
+`/health` surfaces the release additively — every field below is new and nothing
 existing changed shape: `router` (`{ enabled, defaultTau }`, where `enabled`
 mirrors whether an ingest role is configured), `gainEdges`, `evidenceLinks`,
 `subjectMentions`, `claimFacets` and `abstentions` as row counts. Activation is

@@ -1,7 +1,7 @@
 ---
 name: hermes
 version: "2.0.0"
-description: Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — correct plugin path and all six files, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, and the canonical eight-tool MCP server alongside it.
+description: Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — one-command `cortex install hermes` wiring, correct plugin path and all six files, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it.
 category: harnesses
 status: active
 license: Apache-2.0
@@ -96,6 +96,49 @@ In `$HERMES_HOME/config.yaml`:
 memory:
   provider: cortex
 ```
+
+## Self-service setup (agent-driven)
+
+The one-command path is `cortex install hermes` (or `npx @mocaos/cortex install hermes` when the CLI is not on PATH). It writes `~/.hermes/cortex.json` (`url`,
+`scope`) and `~/.hermes/plugins/cortex/status.json` (mode `0600`), deep-merges beside an
+existing sidecar, backs up a file it rewrites to `<file>.cortex.bak`, and never writes a
+secret. It wires the sidecar — the provider's Python files still come from the copy above (or
+the published package), and `hermes memory setup` still selects `cortex`.
+
+```bash
+cortex install hermes                 # or --dry-run to see the planned files and key diff
+cortex install hermes --cortex-url https://cortex.example.org --scope scope:team:platform
+cortex uninstall hermes               # removes only Cortex-owned entries
+```
+
+**Probe before you ask:**
+
+1. `GET <baseUrl>/health` — is a daemon serving, which `capabilities.tier`
+   (`basic` | `improved` | `embeddings` | `full`), and the three lights. Tier A is fully
+   usable: `prefetch`, `sync_turn` and the fail-closed checkpoint need zero keys and zero
+   sockets.
+2. `cortex_sources({ action: "catalog" })` (or `GET /v1/connectors`) — which connector
+   plugins are installed and what their live `configSchema` requires.
+3. `hermes cortex status` (local config only, no network) and `hermes cortex verify`
+   (`/health` plus a one-item recall read-path probe).
+
+**Ask the user only for what a probe cannot answer:**
+
+- A remote daemon: `baseUrl` and a scoped `X-API-Key`; loopback needs no key.
+- A tier upgrade above Tier A: an OpenAI-compatible `baseUrl`, its API key, and the model id
+  per role the user enables.
+- A git repository: vendor, optional self-hosted Instance URL (`http://` LAN or `https://`),
+  repository URL, and a least-privilege PAT. `read_user` / *User: Read* is **never** required
+  — GitHub needs `Contents: Read-only` + `Metadata: Read-only`, GitLab `read_api` +
+  `read_repository` (or *Code: Download* + *Project: Read* + *Repository: Read*), Gitea
+  `Repository: Read`.
+- A connector: each `required: true` field from its `configSchema` — for Paperless-ngx the
+  instance URL and a read-only API token, with optional tag/correspondent/document-type/
+  storage-path filters asked as one question.
+
+Connecting is then `cortex_sources({ action: "git_verify" | "git_browse" | "git_connect" |
+"git_sync" })` or `connector_verify` → `connector_connect` → `connector_sync`; the complete
+menu with every scope and route is in `/setup/SKILL.md` and `/mcp/SKILL.md`.
 
 ## The provider contract (what it implements)
 

@@ -1,7 +1,7 @@
 ---
 name: openclaw
 version: "2.0.0"
-description: Use this skill to give OpenClaw durable institutional memory — install the Cortex skill, register the MCP server with openclaw mcp add, inject scoped env, and run a cron heartbeat instead of a native provider.
+description: Use this skill to give OpenClaw durable institutional memory — one-command `cortex install openclaw` wiring, install the Cortex skill, register the MCP server with openclaw mcp add, inject scoped env, connect git/connector sources, and run a cron heartbeat instead of a native provider.
 category: harnesses
 status: active
 license: Apache-2.0
@@ -50,6 +50,36 @@ openclaw skills update --all
 `openclaw skills install ./apps/skills-portal/public/openclaw --as cortex` is the verified
 one-command install: it copies this directory into the nearest writable skill root, so a new
 session sees `cortex` in the skill list.
+
+## Self-service setup (agent-driven)
+
+`cortex install openclaw` is the wiring command (`npx @mocaos/cortex install openclaw` when the CLI is not on PATH). It writes `~/.openclaw/openclaw.json` with
+`mcp.servers.cortex` (Streamable HTTP), `mcp.servers.cortex-local` (stdio), and the
+`skills.entries.cortex.env` block (`CORTEX_URL`, `CORTEX_API_KEY`, `CORTEX_SCOPE`); it
+deep-merges beside unrelated servers and skills, backs up any rewritten file to
+`<file>.cortex.bak`, and repeats byte-identically. The skill directory itself still comes from
+`openclaw skills install` (or `npx skills add mocaOS/cortex-skills --skill cortex -a openclaw`).
+
+```bash
+cortex install openclaw                          # or --dry-run for the plan and key diff
+cortex install openclaw --cortex-url https://cortex.example.org --scope scope:team:platform
+cortex uninstall openclaw                        # removes only Cortex-owned entries
+openclaw mcp doctor cortex --probe               # verify the registry entry connects
+```
+
+**Probe before you ask:** `GET <baseUrl>/health` (daemon up? which `capabilities.tier`? which
+of the three lights?), `cortex_sources({ action: "catalog" })` or `GET /v1/connectors` (which
+connector plugins and which `required` fields), `cortex install all --dry-run` (which
+harnesses this machine has). Then ask only for: a remote `baseUrl` + scoped `X-API-Key`
+(loopback none), a tier-upgrade provider `baseUrl` + key + model id, a git repository (vendor,
+optional self-hosted Instance URL — `http://` LAN is fine — repository URL, and a
+least-privilege PAT; **`read_user` / User: Read is never required**), or a connector's
+`required: true` fields — Paperless-ngx takes an instance URL and a read-only API token, with
+optional tag/correspondent/document-type/storage-path filters.
+
+Connecting is `cortex_sources({ action: "git_verify" | "git_browse" | "git_connect" |
+"git_sync" | "git_abort" })` or `connector_verify` → `connector_connect` → `connector_sync`.
+The complete source menu and every HTTP route: `/setup/SKILL.md` and `/mcp/SKILL.md`.
 
 ### Adapter helpers — `@mocaos/cortex-openclaw`
 

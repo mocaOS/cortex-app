@@ -1,7 +1,7 @@
 ---
 name: cortex
 version: "2.0.0"
-description: Use this skill for everyday work against a Cortex v2 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, and reading standing honestly.
+description: Use this skill for everyday work against a Cortex v2 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, reading standing honestly, wiring your harness with cortex install, and connecting git, connector, file and memory sources.
 category: core
 status: active
 license: Apache-2.0
@@ -450,12 +450,105 @@ seventeen, no others:
 | `unsupported_action` | The `action`/`mode` is not in that tool's enum, or the tool name is unknown | Use one of the documented enums |
 | `internal_error` | Unexpected server failure (`retryable: true`) | Retry once with the same `idempotency_key`; then report it |
 
+## Connect yourself, then connect sources
+
+You are usually a new agent on an existing instance. Probe the running system before you open
+a config file.
+
+**Step 1 — auto-detect.** `GET <baseUrl>/health` answers whether a daemon is already serving,
+the active `capabilities.tier` (`basic` | `improved` | `embeddings` | `full`) and the three
+lights — `capabilities.reranker.mode`, `capabilities.embeddings`,
+`capabilities.llmIngestion`. Then `cortex_sources({ action: "catalog" })` (or
+`GET /v1/connectors` when you only hold HTTP) returns every installed connector plugin with
+its live `configSchema`. Tier A is enough to work immediately: CPU rerank, zero keys, zero
+sockets, and nothing blocks the first upload.
+
+**Step 2 — write the wiring with one command.**
+
+```bash
+cortex install <hermes|openclaw|pi|opencode|claude-code|all>  # idempotent, deep-merged
+# not on PATH? npx @mocaos/cortex install <agent> does the same
+cortex install all --dry-run                                  # planned files and key diffs
+cortex uninstall <hermes|openclaw|pi|opencode|claude-code>    # only Cortex-owned keys
+```
+
+The installer writes the harness config for you — `.mcp.json` for Claude Code, `opencode.json`
+for OpenCode, `~/.openclaw/openclaw.json` for OpenClaw, `.pi/settings.json` plus
+`.pi/mcp.json` for Pi, `~/.hermes/cortex.json` for Hermes. It deep-merges beside unrelated
+servers, backs up any file it rewrites to `<file>.cortex.bak`, repeats byte-identically, and
+removes only Cortex-owned keys on uninstall. Exact per-client blocks if you would rather
+self-edit: `/mcp/SKILL.md`.
+
+**Step 3 — ask the user only for what cannot be detected.**
+
+1. **Remote daemon only:** `baseUrl` plus a scoped `X-API-Key`. Loopback needs no key.
+2. **Tier upgrade (B/C/D) only when the user wants more accuracy than instant zero-key
+   Tier A:** the OpenAI-compatible provider `baseUrl`, its API key, and the model id per
+   enabled role.
+3. **A git repository:** forge vendor, optional self-hosted **Instance URL** (`http://` LAN or
+   `https://`), the repository URL — or offer to browse their repos once a token exists — and
+   a **least-privilege PAT** carrying only the scopes in the menu below. Say it plainly:
+   `read_user` / *User: Read* is **never** required.
+4. **A connector plugin:** read the `configSchema` you fetched in Step 1 and ask for each
+   field marked `required: true`, offering the optional filters as one question. For
+   Paperless-ngx: instance URL, a read-only API token, and optional
+   tag/correspondent/document-type/storage-path id filters.
+
+### The connectable menu — answer "what can be connected?" from here
+
+1. **Git repositories: GitHub · GitLab · Gitea** (`vendor: github | gitlab | gitea`). Cloud or
+   self-hosted LAN (`http://` or `https://`), GitLab nested subgroups, optional wiki ingestion
+   (`wikiEnabled`), automatic zero-LLM Code-as-Graph for `.ts/.js/.py/.go/.rs`, incremental
+   content-hash sync, and abort/unlock for a stuck run.
+   Minimum scopes — **read_user / User: Read never required**:
+   - GitHub: fine-grained `Contents: Read-only` + `Metadata: Read-only` (wikis need classic `repo`).
+   - GitLab: classic `read_api` + `read_repository`, or fine-grained *Code: Download* +
+     *Project: Read* + *Repository: Read* (add *Wiki: Read* for wiki sync).
+   - Gitea: `Repository: Read` (`read:user` not needed).
+   MCP flow: `cortex_sources({ action: "git_verify", vendor, baseUrl?, token })` → optional
+   `cortex_sources({ action: "git_browse", vendor, baseUrl?, token })` →
+   `cortex_sources({ action: "git_connect", vendor, repoUrl, branch?, globs?, token, wikiEnabled?, autoSyncMinutes?, baseUrl?, scopeId })` →
+   `cortex_sources({ action: "git_sync", id })`, and `cortex_sources({ action: "git_abort", id })`
+   when a sync sticks. HTTP equivalents: `POST /v1/sources/git/verify|browse`,
+   `POST /v1/sources/git`, `POST /v1/sources/git/:id/sync|abort`, `GET|PATCH|DELETE /v1/sources/git*`.
+2. **Connector plugins: Paperless-ngx built in, third-party on the same contract.** The catalog
+   is live, so never hard-code a form: `cortex_sources({ action: "catalog" })` →
+   `GET /v1/connectors`. Paperless-ngx (`pluginId: "paperless-ngx"`) takes `baseUrl`, a
+   read-only API `token` (sent as `Authorization: Token <token>`), and optional `tagIds`,
+   `correspondentIds`, `documentTypeIds`, `storagePathIds`; it syncs incrementally on
+   `modified__gt`, keeps bi-temporal `validAt` from the document date, and retracts deleted or
+   untagged documents automatically. MCP flow:
+   `cortex_sources({ action: "connector_verify", pluginId, config, secrets })` →
+   `connector_connect` → `connector_sync`. HTTP: `POST /v1/connectors/:pluginId/verify`,
+   `GET|POST /v1/sources/connectors`, `POST /v1/sources/connectors/:id/sync|abort`.
+3. **Local files, directories, Obsidian/Markdown vaults and codebases.** Multipart/JSON upload
+   through `POST /v1/ingest/batch` (Markdown, PDF, DOCX, PPTX, EPUB, HTML, CSV, JSON, YAML,
+   plus zero-LLM Code-as-Graph for TS/JS/Py/Go/Rust), an allowlisted server directory through
+   `POST /v1/ingest/dir`, the CLI (`cortex ingest-file`, `ingest-dir`, `watch-dir`,
+   `ingest-git`), and the opt-in `autoSeedRepo: true` cold-repo seed in the Pi and OpenCode
+   adapters.
+4. **Memory imports and migrations.** `cortex import-cogx <dir>` (COGX 0.2),
+   `cortex import-mem0 <file>` (Mem0 JSON export), `cortex import-v1` (Cortex v1 library).
+5. **Harnesses, MCP and SDKs.** `cortex-mcp` for the eight canonical tools over stdio or HTTP;
+   the daemon's `/mcp` for the same store plus `cortex_sources`, `cortex_pages`,
+   `cortex_compile_skill` and `cortex_scope_ontology`; `@mocaos/cortex-client` (Vercel AI SDK
+   `createCortexTools`) and `mocaos-cortex` (OpenAI Agents, LangGraph, LiteLLM, CrewAI,
+   Pydantic AI drop-ins).
+6. **Knowledge outputs and policy.** Living Knowledge Pages (`cortex_pages`, `/v1/pages`,
+   `PATCH /v1/pages/:slug`), traceable `SKILL.md` compilation (`cortex_compile_skill`,
+   `cortex compile-skill`, `GET /v1/skills/compile`), per-scope `ScopeOntology`
+   (`cortex_scope_ontology`, `PATCH /v1/scopes/:id`), and the ephemeral FTS-only `task` belief
+   kind.
+
+Whenever you connect a source, report what you connected, into which scope, how it will stay
+fresh (`autoSyncMinutes` or a one-shot sync), and that deletion upstream retracts downstream.
+
 ## Tiers, verified benchmarks & progressive setup
 
 Cortex ships as a four-tier ladder over one engine: the same SQLite schema, five retrieval arms,
 `WriteGateway` and `/v1/*` routes run at every tier, and a tier change is an environment edit —
-never a migration, a re-upload or a re-index. Wave 28 measured all four tiers clean and uncached
-(`--scale standard --cache-off --rerank-prefix`) on the identical seven frozen suites:
+never a migration, a re-upload or a re-index. The clean uncached benchmark measured all four
+tiers (`--scale standard --cache-off --rerank-prefix`) on the identical seven frozen suites:
 **1,776 documents, 280 queries, 0 forbidden hits, 0 provider errors**, with the public model
 roles `Qwen/Qwen3-VL-Reranker-2B` (rerank), `Qwen/Qwen3-VL-Embedding-2B` (2048-d dense
 embeddings) and `jcartu/WARMIND-1017-DUO-FLARE-gb202` (parallel LLM graph ingest, 16×).
@@ -463,8 +556,9 @@ embeddings) and `jcartu/WARMIND-1017-DUO-FLARE-gb202` (parallel LLM graph ingest
 next; repeated texts inside a single run are still answered from that run's in-memory **L1**,
 shared across tiers and counted as in-run dedupe (`3,366` L1 hits across the run, `3,362` of
 them in Tier D).
-Composite (5-core) = 100 × mean of the five frozen Wave 27 suite scores, so it stays
-apples-to-apples with `W27F`; the all-suite composite adds the two Wave 28 separation suites.
+Composite (5-core) = 100 × mean of the five frozen 5-core suite scores, so it stays
+apples-to-apples with the prior frozen baseline; the all-suite composite adds the two
+Cortex-authored multi-hop & synthesis separation suites.
 Δ is percentage points against Tier A. Receipts:
 `evals/tier-ladder/results/tier-comparison.md`.
 
@@ -489,7 +583,8 @@ cross-document synthesis — `musique_2wiki`, `multihop_hidden_bridge`, `crossdo
 Tier D scores **77.12** against Tier C's **67.00**: **+10.12 pp**, **1.151× C**. The lift lands
 where reasoning should land: 3-hop `multihop_hidden_bridge 0.425 → 0.678`, and `musique_2wiki`
 `0.811 → 0.917` with `allSupport5 60.0% → 85.0%`. Treat `multihop_hidden_bridge` and
-`crossdoc_synthesis` as **Cortex-authored Wave 28 separation suites**, not external vendor claims.
+`crossdoc_synthesis` as **Cortex-authored multi-hop & synthesis separation suites**, not external
+vendor claims.
 
 **Zero single-hop regression.** Off the escalated path Tier D is unchanged from Tier C:
 `scifact 0.861 == 0.861`, `longmemeval 0.901 > 0.900`, `xling 0.938 == 0.938`. The graph buys
@@ -545,8 +640,8 @@ Three steps, and the first upload never waits:
 
 1. **Probe what is already reachable.** `GET /health` if Cortex is already serving, and read
    `capabilities.tier`, `capabilities.reranker` (`mode: cpu | gpu | off`),
-   `capabilities.embeddings` and `capabilities.llmIngestion`, plus the Wave 28 telemetry
-   counters (`router.enabled`/`router.defaultTau`, `gainEdges`, `evidenceLinks`,
+   `capabilities.embeddings` and `capabilities.llmIngestion`, plus the evidence-engineering
+   telemetry counters (`router.enabled`/`router.defaultTau`, `gainEdges`, `evidenceLinks`,
    `subjectMentions`, `claimFacets`, `abstentions`). Then enumerate `GET {base}/v1/models` on
    every OpenAI-compatible endpoint the machine can reach (a local server, a provider gateway)
    to see whether a reranker, an embedding model or a fast JSON chat model is already available.

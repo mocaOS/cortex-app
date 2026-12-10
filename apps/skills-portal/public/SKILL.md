@@ -1,7 +1,7 @@
 ---
 name: cortex-skills
 version: "2.0.0"
-description: Root skill — the entry point for AI agents building on Cortex v2, with the capability map, the eight core MCP tools, exact install lines for five harnesses, the verified 4-tier ladder (A→D) with its v1 comparison, and the index of every sub-skill.
+description: Root skill — the entry point for AI agents building on Cortex v2, with the capability map, the eight core MCP tools, self-service harness wiring (cortex install plus auto-detection), the complete connectable-sources catalogue, the verified 4-tier ladder (A→D) with its v1 comparison, and the index of every sub-skill.
 category: core
 status: active
 license: Apache-2.0
@@ -115,8 +115,8 @@ suites, 0 forbidden hits, 0 provider errors**. `--cache-off` disables the durabl
 cache, so no vectors survive from one run to the next; repeated texts inside one run are still
 answered from that run's in-memory **L1**, which is shared across tiers and counted as in-run
 dedupe (`3,366` L1 hits across the run, `3,362` of them in Tier D). Composite (5-core) = 100 ×
-mean of the five frozen Wave 27 suites; the all-suite composite adds the two Wave 28 separation
-suites.
+mean of the five frozen 5-core suites; the all-suite composite adds the two Cortex-authored
+multi-hop & synthesis separation suites.
 
 | Tier | You add | 5-core composite | All suites | Δ vs A | Query p50 / p95 |
 |---|---|---|---|---|---|
@@ -129,8 +129,8 @@ suites.
 `multihop_hidden_bridge` and `crossdoc_synthesis` — the suites that need traversal and
 cross-document synthesis — Tier D scores **77.12** against Tier C's **67.00**: **+10.12 pp**,
 **1.151× C**. The 5-core headline moves only **+2.12** points, so sell Tier D on multi-hop and
-graph structure, never on a headline. `multihop_hidden_bridge` and `crossdoc_synthesis` are
-Cortex-authored Wave 28 separation suites, not external vendor claims.
+graph structure, never on a headline. `multihop_hidden_bridge` and `crossdoc_synthesis` are Cortex-authored multi-hop & synthesis
+separation suites, not external vendor claims.
 
 **Progressive onboarding — "set up Cortex the best way you can".** Never block the first
 upload on a model:
@@ -163,17 +163,119 @@ closure (**477 docs / 60 queries**, same model identities) has v2 **86.65** (Tie
 **+4.2 pp Recall@10**, closing the four-query artifact. Receipts: `evals/v1-comparison/`; the
 published page is `/v1-vs-v2` on the docs site.
 
-## Install in one line per harness
+## Wire yourself up — self-service installation
 
-| Harness | Install | Deepest integration |
+You are an agent reading this. Two steps, in this order: probe what is already live, then
+write the wiring. Never ask the user for a value the machine can answer itself.
+
+### Step 1 — auto-detect first
+
+```bash
+GET <baseUrl>/health          # daemon up? which tier (A–D)? which capability lights are on?
+```
+
+```text
+// daemon MCP — or GET /v1/connectors when you only have HTTP
+cortex_sources({ "action": "catalog" })
+```
+
+- `GET /health` answers: is a daemon already serving, what `capabilities.tier` is active
+  (`basic` | `improved` | `embeddings` | `full`), and the three lights —
+  `capabilities.reranker` (`mode`), `capabilities.embeddings`, `capabilities.llmIngestion`.
+  Tier A already works: CPU rerank, zero keys, zero sockets. Do not stop to configure a
+  model before the first upload.
+- `cortex_sources({ action: "catalog" })` (or `GET /v1/connectors`) returns every installed
+  connector plugin with its `id`, `label`, `description` and live `configSchema` — the
+  fields you may ask about, and which of them are `required`. There is no reason to guess a
+  connector's form.
+- `cortex install all --dry-run` reports which harnesses exist on this machine, what files
+  it would touch, and the exact key diff, without writing anything.
+
+### Step 2 — one idempotent command writes the wiring
+
+```bash
+npx @mocaos/cortex install hermes          # or: openclaw | pi | opencode | claude-code | all
+npx @mocaos/cortex install all --dry-run   # planned files and key diffs, nothing written
+npx @mocaos/cortex uninstall opencode      # remove only Cortex-owned entries
+```
+
+| Harness | `cortex install` writes | Manual snippet |
 |---|---|---|
-| Pi SDK | `pi install npm:@mocaos/cortex-pi` | Native extension + swarm demo |
-| Hermes | copy to `$HERMES_HOME/plugins/cortex/`, then `hermes memory setup` | Native `MemoryProvider`, ambient prefetch |
-| OpenClaw | `openclaw skills install ./apps/skills-portal/public/hermes --as cortex` | Skill + cron heartbeat |
-| OpenCode | `opencode mcp add cortex --url http://127.0.0.1:8787/mcp` | `mcp.servers` with `codemode: false` |
-| Claude Code | `claude mcp add --transport http cortex http://127.0.0.1:8787/mcp` | `.mcp.json` with mandatory `"type": "http"` |
+| `claude-code` | `<project>/.mcp.json` (HTTP entry always carries `"type": "http"`) + recall/checkpoint hooks in `~/.claude/settings.json` | `/claude-code/SKILL.md` |
+| `opencode` | `<project>/opencode.json` — `mcp.servers.cortex` + `cortex-local` with `codemode: false` | `/opencode/SKILL.md` |
+| `openclaw` | `~/.openclaw/openclaw.json` — `mcp.servers` + the `skills.entries.cortex` env block | `/openclaw/SKILL.md` |
+| `pi` | `<project>/.pi/settings.json` (extension) + `<project>/.pi/mcp.json` (`"exposure": "direct"`) | `/pi/SKILL.md` |
+| `hermes` | `~/.hermes/cortex.json` sidecar + provider status file; provider files under `~/.hermes/plugins/cortex/`, then `hermes memory setup` | `/hermes/SKILL.md` |
 
-Skills themselves install with `npx skills add mocaOS/cortex-skills --skill <name> -a <agent>`.
+`all` wires every harness detected on the machine and skips the rest with a reason. The
+installer deep-merges beside your existing providers and servers, backs a rewritten file up
+to `<file>.cortex.bak` (mode `0600`) before the first change, is byte-identical on a second
+run, and is fully reversible. Options: `--home`, `--project`, `--cortex-url`, `--scope`,
+`--api-key`, `--dry-run`. If you would rather self-edit, `/mcp/SKILL.md` carries the exact
+JSON/YAML block per client — the installer writes exactly those. Any harness outside the five
+(Codex CLI, Cursor, Windsurf, Zed, your own runtime) takes the generic stdio block from
+`/mcp/SKILL.md` and needs no adapter. Skills install separately
+with `npx skills add mocaOS/cortex-skills --skill <name> -a <agent>`.
+
+### Step 3 — ask the user only for what cannot be auto-detected
+
+Everything else is discoverable. Ask for these, briefly, one group at a time:
+
+1. **A remote daemon** — only if Cortex is not local: `baseUrl` (`https://cortex.example.com`)
+   and a scoped API key sent as `X-API-Key`. Loopback needs no key.
+2. **A tier upgrade above Tier A** — only if the user wants higher accuracy than instant
+   zero-key Tier A: an OpenAI-compatible provider `baseUrl`, its API key, and the model id
+   for each role they are enabling (rerank → embeddings → ingest).
+3. **A git repository** (GitHub, GitLab or Gitea): forge vendor, the optional self-hosted
+   **Instance URL** (a LAN `http://` address is fine), the repository URL — or offer to
+   browse their repos once a token is provided — and a **least-privilege personal access
+   token** with only the scopes listed in "What can be connected to Cortex?" below. Say
+   plainly that `read_user` / *User: Read* is **never** required.
+4. **A connector plugin** (Paperless-ngx and anything else the catalog lists): read its
+   `configSchema` from Step 1 and ask for each field marked `required: true`; offer the
+   optional filters as a single question, not five. For Paperless-ngx that is the instance
+   URL, a read-only API token, and optional tag/correspondent/document-type/storage-path
+   id filters.
+
+## What can be connected to Cortex?
+
+Ask this and answer from the menu, not from memory. Every row writes through the same
+`WriteGateway`: signed evidence, deterministic content hashes, scope isolation, and
+value-keyed deletion cascades.
+
+1. **Git repositories — GitHub, GitLab, Gitea** (`github` | `gitlab` | `gitea`). Cloud or a
+   self-hosted LAN instance over `http://` or `https://`; GitLab nested subgroups; optional
+   wiki ingestion; zero-LLM Code-as-Graph for `.ts/.js/.py/.go/.rs`; incremental
+   content-hash sync with clean retraction and abort/unlock. MCP flow:
+   `cortex_sources({ action: "git_verify" })` → optional `git_browse` →
+   `git_connect` → `git_sync` (`git_abort` if a run sticks).
+2. **Connector plugins — Paperless-ngx built in, third-party by the same contract.**
+   `cortex_sources({ action: "catalog" })` (or `GET /v1/connectors`) lists them with live
+   schemas. Paperless-ngx syncs incrementally on `modified`, keeps bi-temporal `validAt`,
+   and retracts deleted or untagged documents. MCP flow:
+   `cortex_sources({ action: "connector_verify", pluginId: "paperless-ngx" })` →
+   `connector_connect` → `connector_sync`.
+3. **Local files, directories, Obsidian/Markdown vaults and codebases.**
+   `POST /v1/ingest/batch` (Markdown, PDF, DOCX, PPTX, EPUB, HTML, CSV, JSON, YAML, plus
+   zero-LLM Code-as-Graph), an allowlisted server directory through `POST /v1/ingest/dir`,
+   the CLI (`cortex ingest-file` / `ingest-dir` / `watch-dir` / `ingest-git`), and the opt-in
+   `autoSeedRepo: true` cold-repo seed in the Pi and OpenCode adapters.
+4. **Memory imports and migrations.** `cortex import-cogx <dir>` (COGX 0.2),
+   `cortex import-mem0 <file>` (Mem0 JSON export), `cortex import-v1` (Cortex v1).
+5. **Agent harnesses, MCP and SDK bridges.** The standalone `cortex-mcp` server (the eight
+   canonical tools, stdio or HTTP), the daemon's `/mcp` (the same store plus
+   `cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`), the
+   TypeScript SDK (`@mocaos/cortex-client` with Vercel AI SDK `createCortexTools`), and the
+   zero-dependency Python SDK (`mocaos-cortex`, with OpenAI Agents, LangGraph, LiteLLM,
+   CrewAI and Pydantic AI drop-ins).
+6. **Knowledge outputs and policy.** Living Knowledge Pages (`cortex_pages` /
+   `GET|POST /v1/pages`, `PATCH /v1/pages/:slug`), traceable `SKILL.md` compilation
+   (`cortex_compile_skill` / `cortex compile-skill` / `GET /v1/skills/compile`), per-scope
+   `ScopeOntology` (`cortex_scope_ontology` / `PATCH /v1/scopes/:id`), and the ephemeral
+   FTS-only `task` belief kind.
+
+Exact calls, scopes and error maps for every row: `/setup/SKILL.md` (catalogue and install)
+and `/mcp/SKILL.md` (MCP tools and per-client configs).
 
 ## Skill index
 
@@ -182,8 +284,8 @@ Skills themselves install with `npx skills add mocaOS/cortex-skills --skill <nam
 | Skill | Fetch | Use it for |
 |---|---|---|
 | `cortex` | `/cortex/SKILL.md` | Daily surface: recall, record, assert, forget, standing, citations, abstention |
-| `setup` | `/setup/SKILL.md` | Zero-Docker install, local embeddings, optional hub mode |
-| `mcp` | `/mcp/SKILL.md` | MCP 2026-07-28, stdio + HTTP, all five harness configs, the 8-tool table |
+| `setup` | `/setup/SKILL.md` | Zero-Docker install, the connectable-sources catalogue, local embeddings, optional hub mode |
+| `mcp` | `/mcp/SKILL.md` | MCP 2026-07-28, stdio + HTTP, all five harness configs, the git/connector source tools, the 8-tool table |
 | `auth` | `/auth/SKILL.md` | Ed25519 principals, scoped keys, curator approvals, crypto-shredding |
 | `collections` | `/collections/SKILL.md` | Scopes and Sybil-resistant acceptance policies |
 
@@ -200,11 +302,11 @@ Skills themselves install with `npx skills add mocaOS/cortex-skills --skill <nam
 
 | Skill | Fetch | Use it for |
 |---|---|---|
-| `pi` | `/pi/SKILL.md` | `@mocaos/cortex-pi`, `createAgentSession`, `createMcpExtension()`, swarm demo |
-| `hermes` | `/hermes/SKILL.md` | `$HERMES_HOME/plugins/cortex/`, fail-closed checkpoint, multi-profile swarms |
-| `openclaw` | `/openclaw/SKILL.md` | `openclaw skills install`, `openclaw mcp add`, cron heartbeat |
-| `opencode` | `/opencode/SKILL.md` | V2 `mcp.servers`, `{env:VAR}`, `codemode: false` |
-| `claude-code` | `/claude-code/SKILL.md` | `.mcp.json` with `"type": "http"`, `claude mcp add` |
+| `pi` | `/pi/SKILL.md` | `cortex install pi`, `@mocaos/cortex-pi`, `createAgentSession`, `createMcpExtension()`, swarm demo |
+| `hermes` | `/hermes/SKILL.md` | `cortex install hermes`, `$HERMES_HOME/plugins/cortex/`, fail-closed checkpoint, multi-profile swarms |
+| `openclaw` | `/openclaw/SKILL.md` | `cortex install openclaw`, `openclaw skills install`, `openclaw mcp add`, cron heartbeat |
+| `opencode` | `/opencode/SKILL.md` | `cortex install opencode`, V2 `mcp.servers`, `{env:VAR}`, `codemode: false` |
+| `claude-code` | `/claude-code/SKILL.md` | `cortex install claude-code`, `.mcp.json` with `"type": "http"`, `claude mcp add` |
 
 ### Ecosystem and design
 

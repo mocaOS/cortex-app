@@ -8,8 +8,8 @@
     "entry": "/SKILL.md",
     "url": "https://cortexskills.org/SKILL.md",
     "path": "/SKILL.md",
-    "sha256": "d8899bacfd1a45104c3d48629681be8d72d8b5f7bcc755bb1e28ab0743fb1782",
-    "bytes": 14459
+    "sha256": "46ff1bfa416eabbff38411f98f7fb6aae7c3596a094d8e98ff2626c06a517205",
+    "bytes": 21325
   },
   "skills": [
     {
@@ -32,7 +32,7 @@
     {
       "slug": "claude-code",
       "name": "claude-code",
-      "description": "Use this skill to connect Claude Code to Cortex v2 — .mcp.json entries with the mandatory type http field, claude mcp add/remove flows, scopes and approvals, timeouts, and skill installation.",
+      "description": "Use this skill to connect Claude Code to Cortex v2 — one-command `cortex install claude-code` wiring, .mcp.json entries with the mandatory type http field, claude mcp add/remove flows, scopes and approvals, timeouts, git/connector sources and skill installation.",
       "version": "2.0.0",
       "category": "harnesses",
       "status": "active",
@@ -41,8 +41,8 @@
       "files": [
         {
           "path": "/claude-code/SKILL.md",
-          "sha256": "931c1d58454a1df4d89b31647643af716d1bb8ae89ec3d2166ad031de41c88f4",
-          "bytes": 6459
+          "sha256": "158246cd13742b4d74dd605fbb3aa8e686feebeadc40e24450871f8e48a5b622",
+          "bytes": 8736
         }
       ]
     },
@@ -66,7 +66,7 @@
     {
       "slug": "cortex",
       "name": "cortex",
-      "description": "Use this skill for everyday work against a Cortex v2 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, and reading standing honestly.",
+      "description": "Use this skill for everyday work against a Cortex v2 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, reading standing honestly, wiring your harness with cortex install, and connecting git, connector, file and memory sources.",
       "version": "2.0.0",
       "category": "core",
       "status": "active",
@@ -75,8 +75,8 @@
       "files": [
         {
           "path": "/cortex/SKILL.md",
-          "sha256": "1241ea648b39c3f9ab2a8a581c1bafe9932647323149f71f1914f026cd223831",
-          "bytes": 34152
+          "sha256": "6de387474857e114a018868febb8b02706b7745ebe423cb9d6810c9a7ba9bed9",
+          "bytes": 40703
         }
       ]
     },
@@ -117,7 +117,7 @@
     {
       "slug": "hermes",
       "name": "hermes",
-      "description": "Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — correct plugin path and all six files, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, and the canonical eight-tool MCP server alongside it.",
+      "description": "Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — one-command `cortex install hermes` wiring, correct plugin path and all six files, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it.",
       "version": "2.0.0",
       "category": "harnesses",
       "status": "active",
@@ -126,15 +126,15 @@
       "files": [
         {
           "path": "/hermes/SKILL.md",
-          "sha256": "7bd1a1a6950dc243db0188e8ed97fbaf2b147987e112a40bedcd7c7f9e21f30e",
-          "bytes": 20960
+          "sha256": "25ee356151247fb5e83295da89a1194096575d81ef3bc0893477cb262d593e4e",
+          "bytes": 23567
         }
       ]
     },
     {
       "slug": "mcp",
       "name": "mcp",
-      "description": "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint, exact input/output schemas, scoped X-API-Key headers, and verified configs for Pi, Hermes, OpenClaw, OpenCode and Claude Code.",
+      "description": "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its source and page tools, exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, Paperless-ngx and connector plugins, files, imports, knowledge outputs), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.",
       "version": "2.0.0",
       "category": "core",
       "status": "active",
@@ -143,8 +143,8 @@
       "files": [
         {
           "path": "/mcp/SKILL.md",
-          "sha256": "793ff7a81deb7805eac2a7cbc1e647c817a59302c17f4898ec30db15dafa7077",
-          "bytes": 22323
+          "sha256": "92b8ac0b95bc6fde049ad999e416b7157ac4b813d502dcfc1a547a185c83860e",
+          "bytes": 32760
         }
       ]
     },
@@ -185,7 +185,7 @@
     {
       "slug": "openclaw",
       "name": "openclaw",
-      "description": "Use this skill to give OpenClaw durable institutional memory — install the Cortex skill, register the MCP server with openclaw mcp add, inject scoped env, and run a cron heartbeat instead of a native provider.",
+      "description": "Use this skill to give OpenClaw durable institutional memory — one-command `cortex install openclaw` wiring, install the Cortex skill, register the MCP server with openclaw mcp add, inject scoped env, connect git/connector sources, and run a cron heartbeat instead of a native provider.",
       "version": "2.0.0",
       "category": "harnesses",
       "status": "active",
@@ -194,15 +194,15 @@
       "files": [
         {
           "path": "/openclaw/SKILL.md",
-          "sha256": "2a5af7d27d32a1c9c7556a0af01b07ab5d6b0d57c0184df37882a8dfa371db2e",
-          "bytes": 7292
+          "sha256": "2fe578e82287cd348560aea4c1426fc8fdafe63616b6b980747cbb1cc0c9e99e",
+          "bytes": 9437
         }
       ]
     },
     {
       "slug": "opencode",
       "name": "opencode",
-      "description": "Use this skill to connect OpenCode V2 to Cortex — mcp.servers with {env:VAR} substitution, codemode false for direct tools, project and global skill installs, and permission wiring.",
+      "description": "Use this skill to connect OpenCode V2 to Cortex — one-command `cortex install opencode` wiring, mcp.servers with {env:VAR} substitution, codemode false for direct tools, project and global skill installs, git/repo source seeding, and permission wiring.",
       "version": "2.0.0",
       "category": "harnesses",
       "status": "active",
@@ -211,15 +211,15 @@
       "files": [
         {
           "path": "/opencode/SKILL.md",
-          "sha256": "eb69f7cd64df31ea2e1aa461a74e2d3c168b7824ab271b6bce6695ee7701cfbd",
-          "bytes": 6161
+          "sha256": "a08675bab637aa34d16727df2f2195ffa26901ebbf8ed906dfa71766abed5507",
+          "bytes": 8463
         }
       ]
     },
     {
       "slug": "pi",
       "name": "pi",
-      "description": "Use this skill to give a Pi agent institutional memory — install @mocaos/cortex-pi, embed the Cortex extension through createAgentSession and DefaultResourceLoader, or run the measurable Pi swarm demo.",
+      "description": "Use this skill to give a Pi agent institutional memory — one-command `cortex install pi` wiring, install @mocaos/cortex-pi, embed the Cortex extension through createAgentSession and DefaultResourceLoader, connect git/repo sources with autoSeedRepo, or run the measurable Pi swarm demo.",
       "version": "2.0.0",
       "category": "harnesses",
       "status": "active",
@@ -228,8 +228,8 @@
       "files": [
         {
           "path": "/pi/SKILL.md",
-          "sha256": "b3b365222bfc555452f07dd125e89376b34456ce8390fe1f08df525c91f97c67",
-          "bytes": 7246
+          "sha256": "6e155095ff79c9dd91a16fe963ad3826d1ae3b662dec4d719693e3d685654a17",
+          "bytes": 9505
         }
       ]
     },
@@ -253,7 +253,7 @@
     {
       "slug": "setup",
       "name": "setup",
-      "description": "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
+      "description": "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, Paperless-ngx and connector plugins, files, memory imports, MCP/SDK bridges, knowledge outputs), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
       "version": "2.0.0",
       "category": "core",
       "status": "active",
@@ -262,8 +262,8 @@
       "files": [
         {
           "path": "/setup/SKILL.md",
-          "sha256": "9662cf044a258e86bd236074e26390dc4f265840f8f27669f2d505175b351b7a",
-          "bytes": 29809
+          "sha256": "a02614da16747fe068120156aa79ac8cb9f720861b52cd12e4f7fdffc4fde88f",
+          "bytes": 40721
         }
       ]
     },
@@ -353,6 +353,6 @@
     "active": 16,
     "archived": 4,
     "files": 21,
-    "bytes": 268038
+    "bytes": 314394
   }
 }

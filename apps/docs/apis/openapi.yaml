@@ -16,7 +16,8 @@ info:
     Wider REST shapes described in the v2 protocol contract (`docs/v2/04` §7,
     e.g. `/v1/beliefs`, `/v1/principals`, `/v1/jobs`) are a *target* surface and
     are not implemented; only the routes below exist today. The operator
-    surfaces from `docs/v2/13` — documents, GitHub sources, scoped API keys and
+    surfaces from `docs/v2/13` — documents, git sources on GitHub/GitLab/Gitea,
+    connector plugins, knowledge pages and compiled skills, scoped API keys and
     ingest jobs — are implemented and part of this contract, as are the two
     capability actions from `docs/v2/14`: background LLM enrichment
     (`POST /v1/enrich`) and the vector backfill (`POST /v1/reembed`), both with
@@ -74,7 +75,13 @@ tags:
   - name: Documents
     description: Grouped source documents — list, search, page and delete one document; read the evidence behind it.
   - name: Sources
-    description: GitHub repository connections with encrypted tokens, glob filters, manual sync and periodic auto-sync.
+    description: Git repository connections on GitHub, GitLab or Gitea with encrypted tokens, glob filters, wikis, manual sync, abort and periodic auto-sync. The `/v1/sources/github` routes stay as vendor-pinned aliases.
+  - name: Connectors
+    description: Opt-in connector plugins (Paperless-ngx first) and their configured sources — one shared table, one generic config form, zero cost when unused.
+  - name: Pages
+    description: Knowledge pages reconstructed from accountable beliefs — create, apply section deltas, and check surgical freshness.
+  - name: Skills
+    description: Deterministic `SKILL.md` compilation from a scope's accepted beliefs, with full provenance and explicit contested claims.
   - name: Keys
     description: Scoped least-privilege API keys (`cortex_ro_`, `cortex_in_`, `cortex_rw_`, `cortex_ad_`). The secret is shown once; only a SHA-256 hash is stored.
   - name: Ingest
@@ -89,7 +96,7 @@ paths:
   /health:
     get:
       tags: [Health]
-      summary: Daemon liveness, size counters, Wave 28 telemetry and the 3-light capability view
+      summary: Daemon liveness, size counters, retrieval telemetry and the 3-light capability view
       description: |
         Returns a fixed shape: `status`, `version`, engine and driver, scope and
         record counts, the daemon's `principalId` and default `scope`, whether an
@@ -105,7 +112,7 @@ paths:
         actually configured; the deterministic hash embedder is explicitly not
         an embeddings light.
 
-        Wave 28 adds three additive telemetry groups to the same response, so a
+        Three additive telemetry groups ride along in the same response, so a
         client can see whether the evidence-engineering indices are populated
         without reading the database: the confidence router's `enabled` (true
         only when the ingest role is configured) and `defaultTau`, five
@@ -381,8 +388,9 @@ paths:
         `status: "nothing_known"` with empty `items` and `stats.abstained: true` —
         still HTTP 200.
 
-        Wave 28 adds opt-in knobs — `routerTau`, `evidenceBudget`, `conformalAlpha`,
-        `recordTrace` — and, when the confidence router or bounded traversal ran,
+        Per-request knobs — `routerTau`, `evidenceBudget`, `conformalAlpha`,
+        `recordTrace` — tune that routing, and, when the confidence router or
+        bounded traversal ran,
         two additive `stats` objects: `stats.router` (route, confidence, τ, policy,
         reason codes, rounds, LLM calls) and `stats.traversal` (depth, beam width,
         evidence budget consumed, chains scored, gain edges, evidence links, subject
@@ -2185,7 +2193,7 @@ paths:
       description: |
         Aggregates active evidence by `source_uri` so a caller sees documents,
         not chunks: `filename`, `title`, `sourceType` (`upload` | `github` |
-        `api`), `format`, `chunkCount`, `totalBytes`, `recordedAt`, plus the
+        `gitlab` | `gitea` | `paperless-ngx` | `api`), `format`, `chunkCount`, `totalBytes`, `recordedAt`, plus the
         per-document enrichment coverage the graph view reads (`embeddedChunks`,
         `enrichedChunks`, `enrichmentStatus`, `lastEnrichedAt`,
         `enrichmentModel`). The response also carries a scope-level `coverage`
@@ -2212,10 +2220,15 @@ paths:
         - name: sourceType
           in: query
           required: false
-          description: Filter by source type (`upload`, `github` or `api`).
+          description: |
+            Filter by source type. Known values are `upload`, `github`,
+            `gitlab`, `gitea`, `paperless-ngx` and `api`; any other connector
+            plugin id is accepted too, because the reported type follows the
+            `source_uri` scheme or the connector's `source_class`. An unknown
+            value simply matches nothing.
           schema:
             type: string
-            enum: [upload, github, api]
+            enum: [upload, github, gitlab, gitea, paperless-ngx, api]
         - name: enrichment
           in: query
           required: false
@@ -3166,7 +3179,7 @@ paths:
         entities/relations/beliefs written, token counts, elapsed time) — `null`
         before the first batch lands — the `error` message of a failed run, live
         `counts` for the scope (`entities`, `relations`,
-        `communitySummaries`, plus the Wave 27 derived indices
+        `communitySummaries`, plus the derived indices
         `evidenceContexts`, `tripleVectors` and `synonymEdges`, which stay `0`
         until a build has run) so a caller can watch the graph fill up, and the
         job record itself. Without `jobId` the most recent job is used, filtered
@@ -3312,6 +3325,1548 @@ paths:
                 code: not_found
         "500":
           $ref: "#/components/responses/Error"
+  # ---------------------------------------------------------------------------
+  # Multi-forge git sources, connector plugins, knowledge pages, compiled skills
+  # and single-scope reads. Rendering groups these by tag, not by file order.
+  # ---------------------------------------------------------------------------
+
+  /v1/sources/git/verify:
+    post:
+      tags: [Sources]
+      summary: Verify a forge credential
+      description: |
+        One authenticated read against the chosen forge (`GET /user` on GitHub,
+        GitLab and Gitea). A least-privilege token that cannot read its own
+        profile answers `HTTP 403` upstream and is still reported as
+        `valid: true` — it is authenticated and repository access is proven on
+        connect. Only an upstream `401` is a credential failure, and it is
+        answered here as `403 forge_auth_failed` with a plain-language
+        `explained` block, so an invalid PAT never looks like a session logout.
+        The token is never echoed back.
+      operationId: verifyGitSource
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GitVerifyRequest"
+            example:
+              vendor: gitlab
+              baseUrl: https://git.example.org
+              token: glpat-example
+      responses:
+        "200":
+          description: The forge answered; `valid` says whether the credential was accepted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitVerifyResult"
+              example:
+                success: true
+                vendor: gitlab
+                valid: true
+                login: acme-bot
+                message: Token accepted.
+        "400":
+          description: Unknown `vendor`, or a `baseUrl` rejected by the SSRF guard.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: vendor must be one of github, gitlab, gitea
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: The forge rejected the credential (`forge_auth_failed`, raised from an upstream `401`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgeErrorEnvelope"
+              example:
+                success: false
+                error:
+                  code: forge_auth_failed
+                  message: Unauthorized
+                  explained:
+                    title: Token rejected by GitLab
+                    fix: Create a token with `read_api` and `read_repository` scopes, then paste it again.
+                    raw: "GET /api/v4/user -> 401 Unauthorized"
+        "502":
+          description: The forge could not be reached (`forge_unreachable`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgeErrorEnvelope"
+              example:
+                success: false
+                error:
+                  code: forge_unreachable
+                  message: fetch failed to https://git.example.org
+                  explained:
+                    title: GitLab instance unreachable
+                    fix: Check the instance URL, DNS and that the forge answers from this host.
+                    raw: connect ECONNREFUSED 10.0.0.4:443
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/sources/git/browse:
+    post:
+      tags: [Sources]
+      summary: Browse repositories a forge token can reach
+      description: |
+        Lists the repositories the credential can reach on the chosen forge, one
+        page at a time, normalised across all three forges: `owner`, `name`,
+        `fullName`, `defaultBranch`, `isPrivate`, `webUrl` and `cloneUrl`.
+        GitLab subgroup namespaces survive intact (`acme/platform/core`).
+        `page` starts at `1`; the page size is the forge's own.
+      operationId: browseGitRepositories
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GitBrowseRequest"
+            example:
+              vendor: github
+              token: ghp-example
+              page: 1
+      responses:
+        "200":
+          description: One page of repositories the token can reach.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitRepoBrowseResult"
+              example:
+                success: true
+                vendor: github
+                page: 1
+                repos:
+                  - owner: acme
+                    name: handbook
+                    fullName: acme/handbook
+                    defaultBranch: main
+                    isPrivate: true
+                    webUrl: https://github.com/acme/handbook
+                    cloneUrl: https://github.com/acme/handbook.git
+        "400":
+          description: Unknown `vendor`, or a `baseUrl` rejected by the SSRF guard.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: vendor must be one of github, gitlab, gitea
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: The forge rejected the credential (`forge_auth_failed`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgeErrorEnvelope"
+        "502":
+          description: The forge answered with a server-side failure, or could not be reached.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgeErrorEnvelope"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/sources/git:
+    get:
+      tags: [Sources]
+      summary: List git repository connections
+      description: |
+        Connections for one scope (or the default scope), across every forge.
+        The token is never returned: `hasToken` reports whether one is stored
+        and `tokenLast4` the last four characters. `vendor` narrows the list to
+        one forge; the same array is returned under both `connections` and
+        `sources` so v1 and v2 clients read the same body.
+      operationId: listGitSources
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias (`scope_id` accepted).
+          schema:
+            type: string
+        - name: vendor
+          in: query
+          required: false
+          description: Only return connections of one forge.
+          schema:
+            type: string
+            enum: [github, gitlab, gitea]
+      responses:
+        "200":
+          description: Connections in the scope.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitConnectionList"
+              example:
+                success: true
+                connections:
+                  - id: git_01H8ZQ9E5F6G7H8J
+                    scopeId: scope:private
+                    name: acme/handbook
+                    vendor: gitlab
+                    repoUrl: https://gitlab.com/acme/handbook
+                    baseUrl: https://gitlab.com
+                    branch: main
+                    globs: ["**/*.md"]
+                    hasToken: true
+                    tokenLast4: 9f2c
+                    wikiEnabled: false
+                    autoSyncMinutes: 60
+                    consecutiveFailures: 0
+                    lastStatus: ok
+                    documentCount: 128
+                    createdAt: 1789257000000
+                sources:
+                  - id: git_01H8ZQ9E5F6G7H8J
+                    scopeId: scope:private
+                    name: acme/handbook
+                    vendor: gitlab
+                    repoUrl: https://gitlab.com/acme/handbook
+                    branch: main
+                    globs: ["**/*.md"]
+                    hasToken: true
+                    wikiEnabled: false
+                    autoSyncMinutes: 60
+                    lastStatus: ok
+                    documentCount: 128
+                    createdAt: 1789257000000
+        "400":
+          description: Unknown `vendor`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: vendor must be one of github, gitlab, gitea
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Sources]
+      summary: Connect a git repository on any supported forge
+      description: |
+        Registers a repository for ingest on GitHub, GitLab or Gitea. `repoUrl`
+        is required. `vendor` is auto-detected from `repoUrl`/`baseUrl` when
+        omitted, and `branch` resolves to the forge's real default branch when
+        omitted (fail-open to `main` when the forge is offline). `globs`
+        defaults to Markdown, MDX, text and PDF files; matching code files pass
+        through the code-graph extractor. A `token` (PAT) is encrypted with
+        AES-256-GCM before storage and never returned. `autoSyncMinutes`
+        defaults to `0` (manual only). Local paths need `allowLocalRepo` and a
+        daemon started with `--allow-local-repos`.
+      operationId: createGitSource
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GitConnectionCreateRequest"
+            example:
+              scopeId: scope:private
+              vendor: gitlab
+              baseUrl: https://gitlab.com
+              repoUrl: https://gitlab.com/acme/handbook
+              branch: main
+              globs: ["**/*.md", "**/*.mdx"]
+              token: glpat-example
+              autoSyncMinutes: 60
+      responses:
+        "201":
+          description: The created connection.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitConnectionResult"
+              example:
+                success: true
+                connection:
+                  id: git_01H8ZQ9E5F6G7H8J
+                  scopeId: scope:private
+                  name: acme/handbook
+                  vendor: gitlab
+                  repoUrl: https://gitlab.com/acme/handbook
+                  baseUrl: https://gitlab.com
+                  branch: main
+                  globs: ["**/*.md", "**/*.mdx"]
+                  hasToken: true
+                  tokenLast4: c3d4
+                  wikiEnabled: false
+                  autoSyncMinutes: 60
+                  consecutiveFailures: 0
+                  lastStatus: idle
+                  documentCount: 0
+                  createdAt: 1789257000000
+        "400":
+          description: Missing `repoUrl`, unknown `vendor`, or a rejected `baseUrl`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: repoUrl is required
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: The forge rejected the credential (`forge_auth_failed`), or the caller lacks the `ingest` role.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgeErrorEnvelope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/sources/git/{id}:
+    get:
+      tags: [Sources]
+      summary: Read one git connection
+      description: One connection of any forge. The token is never returned.
+      operationId: getGitSource
+      parameters:
+        - $ref: "#/components/parameters/SourceId"
+      responses:
+        "200":
+          description: The connection.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitConnectionResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+    patch:
+      tags: [Sources]
+      summary: Update a git connection
+      description: |
+        Any subset of `baseUrl`, `name`, `branch`, `globs`, `token` (`null`
+        clears it), `autoSyncMinutes` and `wikiEnabled`. The forge `vendor` is
+        fixed at creation.
+      operationId: updateGitSource
+      parameters:
+        - $ref: "#/components/parameters/SourceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GitConnectionUpdateRequest"
+            example:
+              autoSyncMinutes: 30
+              wikiEnabled: true
+      responses:
+        "200":
+          description: The updated connection.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitConnectionResult"
+        "400":
+          description: Unknown field value, or a rejected `baseUrl`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [Sources]
+      summary: Delete a git connection
+      description: |
+        Removes the connection and its clone directory under
+        `<dataDir>/repos/<id>`. Ingested evidence is kept unless
+        `?purgeDocuments=true` is passed, which retracts every chunk the
+        connection wrote through the normal forget cascade (`purgedEvidenceCount`
+        reports how many).
+      operationId: deleteGitSource
+      parameters:
+        - $ref: "#/components/parameters/SourceId"
+        - name: purgeDocuments
+          in: query
+          required: false
+          description: Also retract the evidence this connection ingested (`purge_documents` accepted).
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: The connection is deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SourceDeleteResult"
+              example:
+                success: true
+                deleted: true
+                id: git_01H8ZQ9E5F6G7H8J
+                purgedEvidenceCount: 142
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/sources/git/{id}/sync:
+    post:
+      tags: [Sources]
+      summary: Sync a git connection now
+      description: |
+        Clones or pulls the repository, ingests new and modified files under the
+        vendor's provenance scheme (`github://`, `gitlab://`, `gitea://`,
+        subgroup depth preserved), forgets deleted files and promotes the
+        Auto-KG layer. Matching code files become a code graph; optional wiki
+        pages land under `<prefix>wiki/<slug>.md`. A promotion failure never
+        fails the committed ingest. A forge `401` answers `403
+        forge_auth_failed`, never a session logout.
+      operationId: syncGitSource
+      parameters:
+        - $ref: "#/components/parameters/SourceId"
+      responses:
+        "200":
+          description: Sync counts and the refreshed connection.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitSyncResponse"
+              example:
+                success: true
+                result:
+                  connectionId: git_01H8ZQ9E5F6G7H8J
+                  scopeId: scope:private
+                  commitSha: 4f1c2a9e0b3d5c7a8e1f2b4c6d8e0a1b2c3d4e5f
+                  filesScanned: 128
+                  filesIngested: 12
+                  filesSkipped: 114
+                  filesForgotten: 2
+                  evidenceCount: 142
+                  elapsedMs: 1834
+                connection:
+                  id: git_01H8ZQ9E5F6G7H8J
+                  scopeId: scope:private
+                  name: acme/handbook
+                  vendor: gitlab
+                  repoUrl: https://gitlab.com/acme/handbook
+                  branch: main
+                  globs: ["**/*.md"]
+                  hasToken: true
+                  wikiEnabled: false
+                  autoSyncMinutes: 60
+                  lastStatus: ok
+                  documentCount: 128
+                  createdAt: 1789257000000
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: The forge rejected the stored credential (`forge_auth_failed`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgeErrorEnvelope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: A sync is already running for this connection.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "502":
+          description: The forge failed server-side, or could not be reached (`forge_unreachable`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgeErrorEnvelope"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/sources/git/{id}/abort:
+    post:
+      tags: [Sources]
+      summary: Abort an in-flight sync and unlock the connection
+      description: |
+        Kills the git child process and every in-flight forge request for this
+        connection, marks `lastStatus: error` (`Sync aborted`), unlocks the
+        connection immediately and leaves `lastCommitSha` untouched, so the next
+        sync retries from the last good commit.
+      operationId: abortGitSync
+      parameters:
+        - $ref: "#/components/parameters/SourceId"
+      responses:
+        "200":
+          description: Whether a running sync was actually aborted, plus the refreshed connection.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitAbortResult"
+              example:
+                success: true
+                aborted: true
+                connection:
+                  id: git_01H8ZQ9E5F6G7H8J
+                  scopeId: scope:private
+                  name: acme/handbook
+                  vendor: github
+                  repoUrl: https://github.com/acme/handbook
+                  branch: main
+                  globs: ["**/*.md"]
+                  hasToken: true
+                  wikiEnabled: false
+                  autoSyncMinutes: 60
+                  lastStatus: error
+                  lastError: Sync aborted
+                  documentCount: 128
+                  createdAt: 1789257000000
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/connectors:
+    get:
+      tags: [Connectors]
+      summary: List installed connector plugins
+      description: |
+        The plugin catalogue this daemon can run, in id order. Each descriptor
+        carries the config form (`configSchema`: key, label, type, required,
+        placeholder, description, default) that `/ui` renders, so a new
+        connector needs no bespoke UI. An unused plugin costs zero bytes of RAM
+        and zero startup time.
+      operationId: listConnectorPlugins
+      responses:
+        "200":
+          description: Connector plugins available in this installation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConnectorPluginListResult"
+              example:
+                success: true
+                plugins:
+                  - id: paperless-ngx
+                    label: Paperless-ngx
+                    description: Ingest documents from a Paperless-ngx instance with correspondents, document types, tags and the upstream creation date as bi-temporal validity.
+                    configSchema:
+                      - key: baseUrl
+                        label: Instance URL
+                        type: url
+                        required: true
+                        placeholder: https://paperless.example.org
+                      - key: token
+                        label: API token
+                        type: secret
+                        required: true
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/connectors/{pluginId}/verify:
+    post:
+      tags: [Connectors]
+      summary: Test one connector configuration
+      description: |
+        Runs the plugin's own `validateConfig` and then one cheap authenticated
+        read upstream (Paperless-ngx: `GET /api/documents/?page_size=1`, which
+        works with read-only tokens). Secrets travel in `secrets` — one entry
+        per `secret` field — and are encrypted at rest when the source is saved;
+        they are never echoed. An upstream `401` answers `403
+        connector_auth_failed`; any other upstream answer is reported as
+        `200` with `ok: false` and a plain-language `message`.
+      operationId: verifyConnectorPlugin
+      parameters:
+        - $ref: "#/components/parameters/PluginId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConnectorVerifyRequest"
+            example:
+              config:
+                baseUrl: https://paperless.example.org
+              secrets:
+                token: 0123456789abcdef
+      responses:
+        "200":
+          description: The plugin answered; `ok` says whether the credential worked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConnectorVerifyResult"
+              example:
+                success: true
+                ok: true
+                message: Connected to Paperless-ngx (1284 documents visible)
+        "400":
+          description: Missing or malformed `config`, or a config the plugin's `configSchema` rejects.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: config.baseUrl must be an http(s) URL
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: The upstream system rejected the credential (`connector_auth_failed`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConnectorVerifyFailure"
+              example:
+                success: false
+                ok: false
+                error:
+                  code: connector_auth_failed
+                  message: Unauthorized
+        "404":
+          description: No connector plugin with that id is installed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: unknown connector plugin notion
+                code: invalid_request
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/sources/connectors:
+    get:
+      tags: [Connectors]
+      summary: List configured connector sources
+      description: |
+        Configured connector sources for one scope (or the default scope),
+        filterable by `pluginId`. Plaintext secrets and their ciphertext
+        columns are absent: only `hasSecrets` and the secret *key names* say
+        that a credential exists.
+      operationId: listConnectorSources
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias (`scope_id` accepted).
+          schema:
+            type: string
+        - name: pluginId
+          in: query
+          required: false
+          description: Only return sources of one connector plugin (`plugin_id` accepted).
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Connector sources matching the filter.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConnectorSourceListResult"
+              example:
+                success: true
+                sources:
+                  - id: conn_01H8ZQA6G7H8J9K0
+                    pluginId: paperless-ngx
+                    scopeId: scope:private
+                    name: https://paperless.example.org
+                    config:
+                      baseUrl: https://paperless.example.org
+                    hasSecrets: true
+                    secretKeys: [token]
+                    autoSyncMinutes: 0
+                    lastStatus: ok
+                    consecutiveFailures: 0
+                    documentCount: 1284
+                    createdAt: 1789257000000
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Connectors]
+      summary: Configure a connector source
+      description: |
+        Binds one installed plugin to a scope. `pluginId` is required; `config`
+        is validated against the plugin's `configSchema` before it is stored.
+        Secrets (`secrets: { token: … }`) are encrypted with AES-256-GCM and
+        never returned. `name` defaults to the config's `baseUrl`, then to the
+        plugin id. `autoSyncMinutes` defaults to `0` (manual only).
+      operationId: createConnectorSource
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConnectorSourceCreateRequest"
+            example:
+              pluginId: paperless-ngx
+              scopeId: scope:private
+              name: Paperless
+              config:
+                baseUrl: https://paperless.example.org
+              secrets:
+                token: 0123456789abcdef
+              autoSyncMinutes: 60
+      responses:
+        "201":
+          description: The created source.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConnectorSourceResult"
+        "400":
+          description: Missing `pluginId`, unknown plugin, or a config the plugin rejects.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: pluginId is required
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/sources/connectors/{id}:
+    get:
+      tags: [Connectors]
+      summary: Read one connector source
+      operationId: getConnectorSource
+      parameters:
+        - $ref: "#/components/parameters/ConnectorSourceId"
+      responses:
+        "200":
+          description: The source.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConnectorSourceResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+    patch:
+      tags: [Connectors]
+      summary: Update a connector source
+      description: |
+        Any subset of `name`, `config` (re-validated against the plugin),
+        `secrets` (`null` clears them) and `autoSyncMinutes`. The `pluginId` and
+        `scopeId` are fixed at creation.
+      operationId: updateConnectorSource
+      parameters:
+        - $ref: "#/components/parameters/ConnectorSourceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConnectorSourceUpdateRequest"
+            example:
+              autoSyncMinutes: 30
+      responses:
+        "200":
+          description: The updated source.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConnectorSourceResult"
+        "400":
+          description: A config the plugin rejects.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [Connectors]
+      summary: Delete a connector source
+      description: |
+        Removes the source and its sync cursor. Ingested evidence is kept unless
+        `?purgeDocuments=true` is passed, which retracts exactly the evidence
+        this source wrote (matched by `metadata.connectorId`) through the normal
+        forget cascade, leaving evidence from other sources of the same plugin
+        intact.
+      operationId: deleteConnectorSource
+      parameters:
+        - $ref: "#/components/parameters/ConnectorSourceId"
+        - name: purgeDocuments
+          in: query
+          required: false
+          description: Also retract the evidence this source ingested (`purge_documents` accepted).
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: The source is deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SourceDeleteResult"
+              example:
+                success: true
+                deleted: true
+                id: conn_01H8ZQA6G7H8J9K0
+                purgedEvidenceCount: 1284
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/sources/connectors/{id}/sync:
+    post:
+      tags: [Connectors]
+      summary: Run one connector sync now
+      description: |
+        Streams the plugin's delta since the stored cursor, ingests new and
+        changed documents as signed evidence (skipping unchanged content hashes),
+        retracts documents that disappeared upstream, advances the cursor and
+        promotes the Auto-KG layer. Blocks covered by a value-keyed tombstone are
+        counted as `itemsBlocked` instead of being silently written.
+      operationId: syncConnectorSource
+      parameters:
+        - $ref: "#/components/parameters/ConnectorSourceId"
+      responses:
+        "200":
+          description: Sync counts and the refreshed source.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConnectorSyncResponse"
+              example:
+                success: true
+                result:
+                  sourceId: conn_01H8ZQA6G7H8J9K0
+                  pluginId: paperless-ngx
+                  scopeId: scope:private
+                  itemsUpserted: 12
+                  itemsSkipped: 1272
+                  itemsDeleted: 1
+                  itemsBlocked: 0
+                  evidenceCount: 142
+                  elapsedMs: 2410
+                source:
+                  id: conn_01H8ZQA6G7H8J9K0
+                  pluginId: paperless-ngx
+                  scopeId: scope:private
+                  name: Paperless
+                  config:
+                    baseUrl: https://paperless.example.org
+                  hasSecrets: true
+                  secretKeys: [token]
+                  autoSyncMinutes: 60
+                  lastStatus: ok
+                  consecutiveFailures: 0
+                  documentCount: 1284
+                  createdAt: 1789257000000
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          description: The upstream system failed while streaming the delta (`connector_sync_failed`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: Paperless-ngx answered 500
+                code: connector_sync_failed
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/sources/connectors/{id}/abort:
+    post:
+      tags: [Connectors]
+      summary: Abort an in-flight connector sync
+      description: |
+        Signals the plugin's `AbortSignal`, unlocks the source immediately,
+        records `lastStatus: error` (`Sync aborted`) and leaves the cursor at
+        the last committed item, so the next sync resumes from there.
+      operationId: abortConnectorSync
+      parameters:
+        - $ref: "#/components/parameters/ConnectorSourceId"
+      responses:
+        "200":
+          description: Whether a running sync was actually aborted, plus the refreshed source.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConnectorAbortResult"
+              example:
+                success: true
+                aborted: true
+                source:
+                  id: conn_01H8ZQA6G7H8J9K0
+                  pluginId: paperless-ngx
+                  scopeId: scope:private
+                  name: Paperless
+                  config:
+                    baseUrl: https://paperless.example.org
+                  hasSecrets: true
+                  secretKeys: [token]
+                  autoSyncMinutes: 60
+                  lastStatus: error
+                  lastError: Sync aborted
+                  consecutiveFailures: 0
+                  documentCount: 1284
+                  createdAt: 1789257000000
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+
+  /v1/pages:
+    get:
+      tags: [Pages]
+      summary: List knowledge pages in a scope
+      description: |
+        Pages are reconstructed from accountable beliefs, never from a separate
+        document store: each section is the live belief that currently carries
+        it (`sectionClaimKey(slug, sectionKey)`), with its citations and its
+        proof count. A page whose section list collapses is simply absent.
+      operationId: listKnowledgePages
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias (`scope_id` accepted).
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Live pages in the scope.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KnowledgePageListResult"
+              example:
+                success: true
+                scopeId: scope:private
+                pages:
+                  - pageId: pg_01H8ZQ7C8D9E0F1G
+                    scopeId: scope:private
+                    slug: pricing
+                    title: Pricing
+                    version: 3
+                    updatedAt: 1789257600000
+                    sections:
+                      - sectionKey: tiers
+                        heading: Tiers
+                        body: Three tiers — Starter, Team, Scale.
+                        derivedFromIds: [ev_01H8ZQ4C7V9M2K3P]
+                        quotes:
+                          - evidenceId: ev_01H8ZQ4C7V9M2K3P
+                            quote: Starter, Team and Scale.
+                        beliefId: bl_01H8ZQ6B5C7D8E9F
+                        order: 0
+                        proofCount:
+                          distinctEvidenceRoots: 1
+                          distinctPrincipals: 1
+                          distinctSources: 1
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Pages]
+      summary: Create a knowledge page
+      description: |
+        Writes one signed page belief plus one signed section belief per section
+        through the write gateway, in a single accountable step. Every section
+        must cite at least one evidence or belief id in `derivedFromIds`, and
+        every quote must repeat its evidence verbatim and point at an id that is
+        one of its section's `derivedFromIds`. The response carries the
+        reconstructed page and the rendered Markdown (`markdown`).
+      operationId: createKnowledgePage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/KnowledgePageCreateRequest"
+            example:
+              scopeId: scope:private
+              slug: pricing
+              title: Pricing
+              sections:
+                - sectionKey: tiers
+                  heading: Tiers
+                  body: Three tiers — Starter, Team, Scale.
+                  derivedFromIds: [ev_01H8ZQ4C7V9M2K3P]
+                  quotes:
+                    - evidenceId: ev_01H8ZQ4C7V9M2K3P
+                      quote: Starter, Team and Scale.
+      responses:
+        "201":
+          description: The created page and its rendered Markdown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KnowledgePageResult"
+        "400":
+          description: Missing slug or title, empty sections, or a malformed section/quote.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: section tiers needs a sectionKey
+                code: page.invalid_section
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The section cites another page belief (page nesting is refused).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: page pricing cites page beliefs
+                code: page.cyclic_or_nested_page
+        "422":
+          $ref: "#/components/responses/Unprocessable"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/pages/{slug}:
+    get:
+      tags: [Pages]
+      summary: Read one knowledge page
+      description: The reconstructed page plus its rendered Markdown (`markdown`), so a caller can diff the artifact it would write to disk.
+      operationId: getKnowledgePage
+      parameters:
+        - $ref: "#/components/parameters/PageSlug"
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias (`scope_id` accepted).
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The page and its Markdown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KnowledgePageResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No live page with that slug in the scope.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: page pricing not found in scope:private
+                code: page.not_found
+        "500":
+          $ref: "#/components/responses/Error"
+    patch:
+      tags: [Pages]
+      summary: Apply a delta to one knowledge page
+      description: |
+        Structured delta only, never a whole-body overwrite: `upsert_section`
+        (create or supersede exactly one section), `remove_section` (retract the
+        section and record why) and `rename_title`. Sections that the ops do not
+        name keep their beliefs untouched, so a review of one section cannot
+        silently rewrite another. The response is the reconstructed page and the
+        re-rendered Markdown.
+      operationId: patchKnowledgePage
+      parameters:
+        - $ref: "#/components/parameters/PageSlug"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/KnowledgePageDeltaRequest"
+            example:
+              scopeId: scope:private
+              reason: Q3 pricing review
+              ops:
+                - op: upsert_section
+                  sectionKey: tiers
+                  heading: Tiers
+                  body: Three tiers — Starter, Team, Scale, Enterprise.
+                  derivedFromIds: [ev_01H8ZQ4C7V9M2K3P]
+                  quotes:
+                    - evidenceId: ev_01H8ZQ4C7V9M2K3P
+                      quote: Starter, Team, Scale and Enterprise.
+                - op: remove_section
+                  sectionKey: legacy-pricing
+                  reason: superseded by the 2026 price list
+      responses:
+        "200":
+          description: The updated page and its Markdown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KnowledgePageResult"
+        "400":
+          description: Malformed ops array, unknown op, or a section without a heading/body.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: op 0 has an unknown op 'replace'
+                code: page.invalid_section
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No live page with that slug, or a section named by an op does not exist.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: page 'pricing' has no live section 'legacy-pricing'
+                code: page.section_not_found
+        "409":
+          description: The page would end up citing another page belief.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/Unprocessable"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/pages/{slug}/freshness:
+    get:
+      tags: [Pages]
+      summary: Check whether a knowledge page is still fresh
+      description: |
+        Walks every section's direct parents and its full `why()` chain, so a
+        forgotten, retracted or superseded ancestor flags exactly the section(s)
+        that cited it while independent sections stay fresh. `proofCount` per
+        section counts distinct `ownerPrincipalId`s and distinct canonical
+        evidence roots, never raw rows, so retries cannot inflate it. A section
+        removed through `remove_section` is treated as absent, not stale.
+      operationId: getKnowledgePageFreshness
+      parameters:
+        - $ref: "#/components/parameters/PageSlug"
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias (`scope_id` accepted).
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Freshness report for the page.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KnowledgePageFreshnessResult"
+              example:
+                success: true
+                freshness:
+                  scopeId: scope:private
+                  slug: pricing
+                  fresh: false
+                  staleSections:
+                    - sectionKey: tiers
+                      reason: evidence_retracted
+                      affectedIds: [ev_01H8ZQ4C7V9M2K3P]
+                  freshSections: [sla]
+                  checkedEvidence: 4
+                  checkedBeliefs: 2
+                  reasons: [evidence_retracted]
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No live page with that slug in the scope.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: page pricing not found in scope:private
+                code: page.not_found
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/skills/compile:
+    get:
+      tags: [Skills]
+      summary: Compile a scope graph into a SKILL.md artifact
+      description: |
+        Deterministic compile: walks the scope's live beliefs (`accepted` and
+        `corroborated` by default, plus contested dissent in an explicit
+        `## Open Contested Claims` section so disagreement is never silently
+        hidden), follows each `why()` lineage, and returns the complete
+        `SKILL.md` in `artifact.markdown` together with its frontmatter, rules,
+        contested claims, provenance (belief ids, evidence ids, per-item
+        content hashes) and warnings. `GET` only: nothing is written, no model
+        is called, and the same graph plus the same `compiledAt` yields the same
+        bytes.
+      operationId: compileSkill
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias (`scope_id` accepted).
+          schema:
+            type: string
+        - name: name
+          in: query
+          required: true
+          description: Skill name written into the frontmatter.
+          schema:
+            type: string
+        - name: description
+          in: query
+          required: true
+          description: One-line skill description (also becomes the discovery trigger).
+          schema:
+            type: string
+        - name: version
+          in: query
+          required: false
+          description: Skill semver; defaults to `1.0.0`.
+          schema:
+            type: string
+            pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+"
+        - name: category
+          in: query
+          required: false
+          description: Skill category written into the frontmatter.
+          schema:
+            type: string
+            enum: [core, features, harnesses, ecosystem, design]
+        - name: maxBeliefs
+          in: query
+          required: false
+          description: Cap on compiled rules (default 50, hard ceiling 500).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+        - name: includeContested
+          in: query
+          required: false
+          description: Surface unresolved contested beliefs in the open-contested section (default `true`); `false` excludes them entirely.
+          schema:
+            type: boolean
+            default: true
+        - name: claimKey
+          in: query
+          required: false
+          description: Restrict the compile to these claim keys. Repeat the parameter (or use `claimKeys`) for more than one.
+          style: form
+          explode: true
+          schema:
+            type: array
+            items:
+              type: string
+        - name: standings
+          in: query
+          required: false
+          description: Comma-separated belief standings to compile as rules; omitted keeps the compiler default (`accepted`, `corroborated`).
+          schema:
+            type: string
+            enum: [accepted, corroborated, contested, proposed, superseded, retracted]
+        - name: compiledAt
+          in: query
+          required: false
+          description: Epoch-millisecond clock for a deterministic compile; omitted uses the daemon clock (`now` accepted as an alias).
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: The compiled skill artifact.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompileSkillResult"
+              example:
+                success: true
+                artifact:
+                  slug: cortex-pricing
+                  name: Cortex pricing
+                  version: 1.0.0
+                  description: What this team has accepted about pricing.
+                  category: core
+                  status: active
+                  scopeId: scope:private
+                  frontmatter:
+                    name: Cortex pricing
+                    version: 1.0.0
+                    description: What this team has accepted about pricing.
+                    category: core
+                    status: active
+                    license: Apache-2.0
+                  markdown: "---\nname: Cortex pricing\n---\n\n# Cortex pricing\n"
+                  rules:
+                    - beliefId: bl_01H8ZQ6B5C7D8E9F
+                      claimKey: pricing.tiers
+                      content: Three tiers — Starter, Team, Scale.
+                      standing: accepted
+                      integrity: trusted_human
+                      evidence:
+                        - evidenceId: ev_01H8ZQ4C7V9M2K3P
+                          contentHash: 9f2c1d7e5b3a0c8d6e4f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d
+                          sourceUri: upload://price-list.pdf
+                      beliefParents: []
+                  openContested: []
+                  provenance:
+                    scopeId: scope:private
+                    compiledAt: 1789257600000
+                    beliefIds: [bl_01H8ZQ6B5C7D8E9F]
+                    evidenceIds: [ev_01H8ZQ4C7V9M2K3P]
+                    beliefs:
+                      - beliefId: bl_01H8ZQ6B5C7D8E9F
+                        claimKey: pricing.tiers
+                        standing: accepted
+                        integrity: trusted_human
+                        contentHash: 3b1f0a9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a
+                        role: rule
+                    evidence:
+                      - evidenceId: ev_01H8ZQ4C7V9M2K3P
+                        contentHash: 9f2c1d7e5b3a0c8d6e4f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d
+                        sourceUri: upload://price-list.pdf
+                    contestedBeliefIds: []
+                  counts:
+                    rules: 1
+                    evidence: 1
+                    contested: 0
+                  warnings: []
+        "400":
+          description: Missing `name`/`description`, an unknown `category`, or a malformed version.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: category must be one of core, features, harnesses, ecosystem, design
+                code: skill.invalid_category
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: The scope does not exist.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: scope scope:team-pricing does not exist
+                code: skill.scope_not_found
+        "500":
+          $ref: "#/components/responses/Error"
+
+  /v1/scopes/{id}:
+    get:
+      tags: [Scopes]
+      summary: Read one scope
+      operationId: getScope
+      description: |
+        One scope with its acceptance policy, creator and — when the operator
+        declared one — its `ontology`: the entity types, relation predicates,
+        synonym map and `(sourceType, targetType)` edge rules the enrichment
+        pass enforces. Scope ids are the privacy boundary; recall never crosses
+        one.
+      parameters:
+        - $ref: "#/components/parameters/ScopeId"
+      responses:
+        "200":
+          description: The scope.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScopeResult"
+              example:
+                success: true
+                scope:
+                  id: scope:team-pricing
+                  name: Team pricing
+                  kind: team
+                  minDistinctPrincipals: 2
+                  minDistinctEvidenceRoots: 2
+                  requireHumanApproval: true
+                  createdAt: 1789257100000
+                  createdBy: agent:pi-laptop
+                  ontology:
+                    schemaVersion: cortex/ontology@1
+                    entityTypes:
+                      Product:
+                        description: A product, service or offering made available to customers.
+                        identityProperties: [name]
+                    edgeTypes:
+                      CREATED_BY:
+                        description: Who built the product.
+                        synonyms: [built_by, made_by]
+                    allowOtherPredicates: true
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown scope.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: scope scope:team-pricing does not exist
+                code: scope.not_found
+        "500":
+          $ref: "#/components/responses/Error"
+    patch:
+      tags: [Scopes]
+      summary: Update a scope policy or ontology
+      description: |
+        Any subset of `name`, `minDistinctPrincipals`, `minDistinctEvidenceRoots`,
+        `requireHumanApproval`, `allowedModels`, `allowedEndpoints` and
+        `ontology`. The id and kind are fixed. `ontology: null` removes the
+        declared ontology and restores the built-in vocabulary; a supplied
+        ontology is validated before the update and rejected as
+        `invalid_request` with the offending `issues` when it is malformed. The
+        policy change and its audit entry commit in one transaction.
+      operationId: updateScope
+      parameters:
+        - $ref: "#/components/parameters/ScopeId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScopePatch"
+            example:
+              requireHumanApproval: true
+              ontology:
+                schemaVersion: cortex/ontology@1
+                entityTypes:
+                  Product:
+                    description: A product, service or offering made available to customers.
+                    identityProperties: [name]
+                edgeTypes:
+                  CREATED_BY:
+                    description: Who built the product.
+                    synonyms: [built_by, made_by]
+      responses:
+        "200":
+          description: The updated scope.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScopeResult"
+        "400":
+          description: Empty name, out-of-range policy numbers, or an invalid ontology.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: updateScope scope ontology is invalid
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown scope.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: scope scope:team-pricing does not exist
+                code: scope.not_found
+        "422":
+          $ref: "#/components/responses/Unprocessable"
+        "500":
+          $ref: "#/components/responses/Error"
+
 components:
   securitySchemes:
     ApiKeyAuth:
@@ -3415,14 +4970,46 @@ components:
       name: id
       in: path
       required: true
-      description: GitHub connection id (`git_…`).
+      description: Git connection id (`git_…`); the connection's `vendor` says which forge it belongs to.
+      schema:
+        type: string
+    ConnectorSourceId:
+      name: id
+      in: path
+      required: true
+      description: Connector source id (`conn_…`).
+      schema:
+        type: string
+    PluginId:
+      name: pluginId
+      in: path
+      required: true
+      description: Connector plugin id from `GET /v1/connectors` (`paperless-ngx`, …).
+      schema:
+        type: string
+    PageSlug:
+      name: slug
+      in: path
+      required: true
+      description: Page slug, unique within its scope (`pricing`, `onboarding`, …).
+      schema:
+        type: string
+    ScopeId:
+      name: id
+      in: path
+      required: true
+      description: Scope id (`scope:…`).
       schema:
         type: string
   schemas:
     BeliefKind:
       type: string
-      enum: [fact, entity, relation, procedure, summary, community]
-      description: What kind of belief this is. `entity` and `relation` feed the curated graph; `summary` and `community` are compiled artifacts.
+      enum: [fact, entity, relation, procedure, summary, community, task, instruction]
+      description: |
+        What kind of belief this is. `entity` and `relation` feed the curated
+        graph; `summary` and `community` are compiled artifacts. `task` is the
+        ephemeral short-lived kind (FTS-searchable, kept out of vector storage so
+        it cannot pollute dense recall); `instruction` carries a standing rule.
     SourceClass:
       type: string
       description: Who produced the evidence. Drives integrity defaults and prompt-injection screening.
@@ -3762,14 +5349,14 @@ components:
           type: number
           minimum: 0
           description: |
-            Wave 28 confidence-router threshold τ. `0` disables escalation (always
+            Confidence-router threshold τ. `0` disables escalation (always
             the fast leg); omitted keeps the daemon default (`/health` reports it
             as `router.defaultTau`). A negative value is ignored, not refused.
         evidenceBudget:
           type: integer
           minimum: 1
           description: |
-            Wave 28 explicit evidence-set budget. Must be a positive integer;
+            Explicit evidence-set budget. Must be a positive integer;
             clamped by `k` and the engine's maximum, and a non-integer or
             non-positive value falls back to the engine default.
         conformalAlpha:
@@ -3777,13 +5364,13 @@ components:
           exclusiveMinimum: 0
           exclusiveMaximum: 1
           description: |
-            Wave 28 CHASE conformal significance level α (default `0.20`). Values
+            Conformal (CHASE) significance level α (default `0.20`). Values
             outside `(0, 1)` are ignored so the engine default applies.
         recordTrace:
           type: boolean
           default: false
           description: |
-            Wave 28 opt-in: persist one `traversal_traces` row for this recall so
+            Opt-in: persist one `traversal_traces` row for this recall so
             the router/traversal telemetry in `stats` can be audited later. Off by
             default to keep the hot path write-free.
       additionalProperties: false
@@ -3945,7 +5532,7 @@ components:
     RecallRouterStats:
       type: object
       description: |
-        Wave 28 confidence-router outcome for one recall. `route` says whether the
+        Confidence-router outcome for one recall. `route` says whether the
         zero-LLM fast leg answered (`routed_fast`) or the heavy rounds were
         escalated to (`escalated`); `tau` is the threshold that was in force, so an
         evaluation can prove which side of the router a query landed on. Present
@@ -3983,7 +5570,7 @@ components:
     RecallTraversalStats:
       type: object
       description: |
-        Wave 28 bounded-traversal telemetry: the policy that was chosen, how much
+        Bounded-traversal telemetry: the policy that was chosen, how much
         of the beam and evidence budget it consumed, and — when the evidence set
         was conformal-sized — whether the certificate held. Present only when
         bounded traversal ran.
@@ -4804,6 +6391,8 @@ components:
           type: integer
         createdBy:
           type: string
+        ontology:
+          $ref: "#/components/schemas/ScopeOntology"
       additionalProperties: false
     ScopeListResult:
       type: object
@@ -4849,6 +6438,8 @@ components:
           type: array
           items:
             type: string
+        ontology:
+          $ref: "#/components/schemas/ScopeOntology"
       additionalProperties: false
     ScopeCreateResult:
       type: object
@@ -5369,7 +6960,7 @@ components:
         router:
           type: object
           description: |
-            Wave 28 confidence-router state. `enabled` is true only when the
+            Confidence-router state. `enabled` is true only when the
             daemon has the ingest (builder LLM) role configured, i.e. when heavy
             Mode can escalate at all; `defaultTau` is the threshold the router
             uses when a recall request does not pass `routerTau`.
@@ -5385,7 +6976,7 @@ components:
         gainEdges:
           type: integer
           minimum: 0
-          description: Rows in `semantic_gain_edges` (Wave 28 semantic-gain edge class). `0` when the table is absent.
+          description: Rows in `semantic_gain_edges` (the semantic-gain edge class). `0` when the table is absent.
         evidenceLinks:
           type: integer
           minimum: 0
@@ -5853,7 +7444,12 @@ components:
           type: string
         sourceType:
           type: string
-          enum: [upload, github, api]
+          description: |
+            Which connector produced the document, derived from the
+            `source_uri` scheme then the connector's `source_class`:
+            `upload`, `github`, `gitlab`, `gitea`, `paperless-ngx` or `api`.
+            Any other connector plugin id (for example `immich`) survives
+            verbatim instead of collapsing to `api`.
         format:
           type: string
         chunkCount:
@@ -6190,6 +7786,11 @@ components:
           type: string
         scopeId:
           type: string
+        vendor:
+          $ref: "#/components/schemas/GitForgeVendor"
+        baseUrl:
+          type: string
+          description: Self-hosted forge origin, omitted for the vendor's public instance.
         name:
           type: string
         repoUrl:
@@ -6203,9 +7804,22 @@ components:
         hasToken:
           type: boolean
           description: Whether an encrypted repository token is stored; the token is never returned.
+        tokenLast4:
+          type: string
+          description: Last four characters of the stored token, for operator recognition only.
+        wikiEnabled:
+          type: boolean
+          description: Whether wiki pages are ingested alongside the repository.
         autoSyncMinutes:
           type: integer
           description: "`0` means manual sync only."
+        consecutiveFailures:
+          type: integer
+          minimum: 0
+          description: Failed scheduled syncs in a row; drives exponential backoff and resets to `0` on success.
+        nextSyncDue:
+          type: integer
+          description: Epoch milliseconds of the next scheduled sync, omitted when auto-sync is off.
         lastCommitSha:
           type: string
         lastSyncedAt:
@@ -6306,6 +7920,9 @@ components:
           type: integer
         evidenceCount:
           type: integer
+        wikiPagesIngested:
+          type: integer
+          description: Wiki pages ingested in this sync; omitted when `wikiEnabled` is false.
         elapsedMs:
           type: integer
       additionalProperties: false
@@ -6729,7 +8346,7 @@ components:
               type: integer
               description: |
                 Stored contextual-retrieval chunks (`evidence_context`) for this
-                scope. Wave 27 derived index: `0` until a build has run.
+                scope. Derived index: `0` until a build has run.
             tripleVectors:
               type: integer
               description: Stored embedded graph triples (`triple_vectors`) for this scope. `0` until a build has run.
@@ -6920,3 +8537,1191 @@ components:
             finishedAt:
               type: integer
           additionalProperties: false
+    ForgeExplainedError:
+      type: object
+      description: |
+        A forge failure translated into a title, one concrete fix and the raw
+        upstream text. Tokens are scrubbed from `raw` before it leaves the
+        daemon, so this block is safe to show an operator verbatim.
+      required: [title, fix, raw]
+      properties:
+        title:
+          type: string
+          description: One line naming what failed.
+        fix:
+          type: string
+          description: The concrete next step, naming exact token scopes where that is the cause.
+        raw:
+          type: string
+          description: Token-scrubbed upstream message, for expandable error detail.
+      additionalProperties: false
+    ForgeErrorEnvelope:
+      type: object
+      description: |
+        Failure envelope for forge-facing routes. Unlike `ErrorEnvelope`, the
+        stable `code` and the plain-language `explained` block are nested inside
+        `error`. An upstream `401` is reported as `403 forge_auth_failed` (never
+        `401`), so an invalid PAT can never look like a session logout.
+      required: [success, error]
+      properties:
+        success:
+          type: boolean
+          const: false
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum: [forge_auth_failed, forge_request_failed, forge_unreachable, git_sync_failed, git_sync_conflict]
+              description: |
+                `forge_auth_failed` — the forge rejected the credential
+                (`403`). `forge_request_failed` — the forge answered 4xx for
+                this request. `forge_unreachable` — transport/SSRF/timeout
+                failure (`502`). `git_sync_failed` — the sync failed after the
+                credential was accepted (`502`). `git_sync_conflict` — a sync is
+                already running (`409`).
+            message:
+              type: string
+              description: One line of human text with the token scrubbed.
+            explained:
+              $ref: "#/components/schemas/ForgeExplainedError"
+          additionalProperties: false
+      additionalProperties: false
+    GitVerifyRequest:
+      type: object
+      description: Body for `POST /v1/sources/git/verify`.
+      required: [token]
+      properties:
+        vendor:
+          $ref: "#/components/schemas/GitForgeVendor"
+        baseUrl:
+          type: string
+          description: Self-hosted forge origin, e.g. `https://git.example.org` (`instanceUrl` accepted). Loopback and RFC1918 origins need the daemon's SSRF allowance.
+        token:
+          type: string
+          description: Personal access token. Never echoed back.
+      additionalProperties: false
+    GitVerifyResult:
+      type: object
+      description: |
+        Outcome of one credential check. `valid` is true for least-privilege
+        tokens too: a token whose profile read is denied upstream (`403`) is
+        authenticated, and repository access is proven on connect.
+      required: [success, vendor, valid, message]
+      properties:
+        success:
+          type: boolean
+          const: true
+        vendor:
+          $ref: "#/components/schemas/GitForgeVendor"
+        valid:
+          type: boolean
+        login:
+          type: [string, "null"]
+          description: The forge account the token belongs to, or `null` when the profile read was denied.
+        message:
+          type: string
+      additionalProperties: false
+    GitBrowseRequest:
+      type: object
+      description: Body for `POST /v1/sources/git/browse`.
+      required: [token]
+      properties:
+        vendor:
+          $ref: "#/components/schemas/GitForgeVendor"
+        baseUrl:
+          type: string
+        token:
+          type: string
+        page:
+          type: integer
+          minimum: 1
+          default: 1
+      additionalProperties: false
+    GitRepoRef:
+      type: object
+      description: One repository the token can reach, normalised across GitHub, GitLab and Gitea.
+      required: [owner, name, fullName, defaultBranch, isPrivate, webUrl, cloneUrl]
+      properties:
+        owner:
+          type: string
+          description: Owner namespace; GitLab subgroups are preserved (`acme/platform`).
+        name:
+          type: string
+        fullName:
+          type: string
+          description: Full namespace path (`acme/platform/core`).
+        defaultBranch:
+          type: [string, "null"]
+        isPrivate:
+          type: boolean
+        webUrl:
+          type: [string, "null"]
+        cloneUrl:
+          type: string
+      additionalProperties: false
+    GitRepoBrowseResult:
+      type: object
+      required: [success, vendor, page, repos]
+      properties:
+        success:
+          type: boolean
+          const: true
+        vendor:
+          $ref: "#/components/schemas/GitForgeVendor"
+        page:
+          type: integer
+          minimum: 1
+        repos:
+          type: array
+          items:
+            $ref: "#/components/schemas/GitRepoRef"
+      additionalProperties: false
+    GitForgeVendor:
+      type: string
+      description: The forge a connection belongs to. Auto-detected from `repoUrl`/`baseUrl` when omitted.
+      enum: [github, gitlab, gitea]
+    GitConnection:
+      type: object
+      description: |
+        One repository connection, on any of the three forges. The token is
+        never returned: `hasToken` says whether an encrypted PAT is stored and
+        `tokenLast4` the last four characters. Ingested documents use the
+        vendor's provenance scheme (`github://`, `gitlab://`, `gitea://`).
+      required: [id, scopeId, name, vendor, repoUrl, branch, globs, hasToken, wikiEnabled, autoSyncMinutes, lastStatus, documentCount, createdAt]
+      properties:
+        id:
+          type: string
+          description: Connection id (`git_…`).
+        scopeId:
+          type: string
+        name:
+          type: string
+        vendor:
+          $ref: "#/components/schemas/GitForgeVendor"
+        repoUrl:
+          type: string
+        baseUrl:
+          type: string
+          description: Self-hosted forge origin, omitted for the vendor's public instance.
+        branch:
+          type: string
+        globs:
+          type: array
+          items:
+            type: string
+        hasToken:
+          type: boolean
+          description: Whether an AES-256-GCM encrypted token is stored; the token is never returned.
+        tokenLast4:
+          type: string
+          description: Last four characters of the stored token, for operator recognition only.
+        wikiEnabled:
+          type: boolean
+          description: Whether wiki pages are ingested alongside the repository.
+        autoSyncMinutes:
+          type: integer
+          description: "`0` means manual sync only."
+        consecutiveFailures:
+          type: integer
+          minimum: 0
+          description: Failed scheduled syncs in a row; drives exponential backoff and resets to `0` on success.
+        nextSyncDue:
+          type: integer
+          description: Epoch milliseconds of the next scheduled sync, omitted when auto-sync is off.
+        lastCommitSha:
+          type: string
+        lastSyncedAt:
+          type: integer
+        lastStatus:
+          type: string
+          enum: [idle, syncing, ok, error]
+        lastError:
+          type: string
+        documentCount:
+          type: integer
+        createdAt:
+          type: integer
+      additionalProperties: false
+    GitConnectionList:
+      type: object
+      description: The same list under `connections` (canonical) and `sources` (v1 compatibility).
+      required: [success, connections, sources]
+      properties:
+        success:
+          type: boolean
+          const: true
+        connections:
+          type: array
+          items:
+            $ref: "#/components/schemas/GitConnection"
+        sources:
+          type: array
+          items:
+            $ref: "#/components/schemas/GitConnection"
+      additionalProperties: false
+    GitConnectionResult:
+      type: object
+      required: [success, connection]
+      properties:
+        success:
+          type: boolean
+          const: true
+        connection:
+          $ref: "#/components/schemas/GitConnection"
+      additionalProperties: false
+    GitConnectionCreateRequest:
+      type: object
+      description: |
+        Body for `POST /v1/sources/git`. `vendor` is auto-detected from
+        `repoUrl`/`baseUrl` when omitted and `branch` resolves to the forge's
+        real default branch when omitted.
+      required: [repoUrl]
+      properties:
+        scopeId:
+          type: string
+          description: Target scope (`scope`/`scope_id` accepted); defaults to the daemon scope.
+        vendor:
+          $ref: "#/components/schemas/GitForgeVendor"
+        baseUrl:
+          type: string
+          description: Self-hosted forge origin (`instanceUrl` accepted).
+        name:
+          type: string
+          description: Display name; defaults to the repository's full namespace path.
+        repoUrl:
+          type: string
+        branch:
+          type: string
+        globs:
+          type: array
+          items:
+            type: string
+          description: Files to ingest; defaults to Markdown, MDX, text, reStructuredText and PDF.
+        token:
+          type: string
+          description: Personal access token, encrypted at rest and never returned.
+        autoSyncMinutes:
+          type: integer
+          minimum: 0
+          description: Periodic sync interval; `0` (the default) means manual only.
+        wikiEnabled:
+          type: boolean
+          default: false
+        allowLocalRepo:
+          type: boolean
+          description: Honoured only when the daemon was started with `allowLocalRepos`; an HTTP caller can never turn an arbitrary path into a clone.
+      additionalProperties: false
+    GitConnectionUpdateRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        branch:
+          type: string
+        globs:
+          type: array
+          items:
+            type: string
+        token:
+          type: [string, "null"]
+          description: A string replaces the token; `null` clears it.
+        autoSyncMinutes:
+          type: integer
+          minimum: 0
+        wikiEnabled:
+          type: boolean
+        baseUrl:
+          type: [string, "null"]
+          description: A string replaces the forge origin; `null` clears it.
+      additionalProperties: false
+    GitSyncResponse:
+      type: object
+      required: [success, result, connection]
+      properties:
+        success:
+          type: boolean
+          const: true
+        result:
+          $ref: "#/components/schemas/GitHubSyncResult"
+        connection:
+          $ref: "#/components/schemas/GitConnection"
+      additionalProperties: false
+    GitAbortResult:
+      type: object
+      required: [success, aborted, connection]
+      properties:
+        success:
+          type: boolean
+          const: true
+        aborted:
+          type: boolean
+          description: Whether a running sync was actually aborted.
+        connection:
+          $ref: "#/components/schemas/GitConnection"
+      additionalProperties: false
+    SourceDeleteResult:
+      type: object
+      description: A deleted git or connector source. `purgedEvidenceCount` appears only when `?purgeDocuments=true` retracted evidence.
+      required: [success, deleted, id]
+      properties:
+        success:
+          type: boolean
+          const: true
+        deleted:
+          type: boolean
+          const: true
+        id:
+          type: string
+        purgedEvidenceCount:
+          type: integer
+          minimum: 0
+          description: Evidence chunks retracted by `?purgeDocuments=true`; omitted when the query flag is absent.
+      additionalProperties: false
+    ConnectorFieldSpec:
+      type: object
+      description: One field of a plugin's config form. `/ui` renders the form from this list, so a new connector needs no bespoke UI.
+      required: [key, label, type]
+      properties:
+        key:
+          type: string
+        label:
+          type: string
+        type:
+          type: string
+          enum: [text, url, secret, number, boolean, csv]
+        required:
+          type: boolean
+        placeholder:
+          type: string
+        description:
+          type: string
+        defaultValue:
+          type: [string, number, boolean]
+      additionalProperties: false
+    ConnectorPluginDescriptor:
+      type: object
+      description: One installed connector plugin and the config form it needs.
+      required: [id, label, description, configSchema]
+      properties:
+        id:
+          type: string
+          description: Stable plugin id written into every source it creates (`paperless-ngx`, …).
+        label:
+          type: string
+        description:
+          type: string
+        configSchema:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConnectorFieldSpec"
+      additionalProperties: false
+    ConnectorPluginListResult:
+      type: object
+      required: [success, plugins]
+      properties:
+        success:
+          type: boolean
+          const: true
+        plugins:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConnectorPluginDescriptor"
+      additionalProperties: false
+    ConnectorVerifyRequest:
+      type: object
+      description: Body for `POST /v1/connectors/{pluginId}/verify`.
+      properties:
+        config:
+          type: object
+          additionalProperties: true
+          description: Non-secret configuration, validated against the plugin's `configSchema`.
+        secrets:
+          type: object
+          additionalProperties:
+            type: string
+          description: One entry per `secret` field of the plugin (for example `token`). Never echoed back.
+      additionalProperties: false
+    ConnectorVerifyResult:
+      type: object
+      description: |
+        The plugin answered. `ok: false` with HTTP 200 means the upstream system
+        answered but the configuration or credential did not work; only an
+        upstream `401` becomes `403 connector_auth_failed`.
+      required: [success, ok, message]
+      properties:
+        success:
+          type: boolean
+          const: true
+        ok:
+          type: boolean
+        message:
+          type: string
+          description: Plain-language diagnosis, secrets scrubbed.
+      additionalProperties: false
+    ConnectorVerifyFailure:
+      type: object
+      description: The upstream system rejected the credential (`connector_auth_failed`, raised from an upstream `401`).
+      required: [success, ok, error]
+      properties:
+        success:
+          type: boolean
+          const: false
+        ok:
+          type: boolean
+          const: false
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              const: connector_auth_failed
+            message:
+              type: string
+          additionalProperties: false
+      additionalProperties: false
+    ConnectorSource:
+      type: object
+      description: |
+        One configured connector source. Plaintext secrets and their ciphertext
+        columns are absent: only `hasSecrets` and the secret *key names* say
+        that a credential exists.
+      required: [id, pluginId, scopeId, name, config, hasSecrets, secretKeys, autoSyncMinutes, lastStatus, consecutiveFailures, documentCount, createdAt]
+      properties:
+        id:
+          type: string
+          description: Source id (`conn_…`).
+        pluginId:
+          type: string
+        scopeId:
+          type: string
+        name:
+          type: string
+        config:
+          type: object
+          additionalProperties: true
+          description: Non-secret configuration as stored.
+        hasSecrets:
+          type: boolean
+          description: Whether an AES-256-GCM encrypted secret set is stored.
+        secretKeys:
+          type: array
+          items:
+            type: string
+          description: Names of the stored secret fields, never their values.
+        autoSyncMinutes:
+          type: integer
+          description: "`0` means manual sync only."
+        lastSyncedAt:
+          type: integer
+        lastStatus:
+          type: string
+          enum: [idle, syncing, ok, error]
+        lastError:
+          type: string
+        consecutiveFailures:
+          type: integer
+          minimum: 0
+          description: Failed scheduled syncs in a row; drives exponential backoff and resets to `0` on success.
+        nextSyncDue:
+          type: integer
+        documentCount:
+          type: integer
+        createdAt:
+          type: integer
+      additionalProperties: false
+    ConnectorSourceListResult:
+      type: object
+      required: [success, sources]
+      properties:
+        success:
+          type: boolean
+          const: true
+        sources:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConnectorSource"
+      additionalProperties: false
+    ConnectorSourceResult:
+      type: object
+      required: [success, source]
+      properties:
+        success:
+          type: boolean
+          const: true
+        source:
+          $ref: "#/components/schemas/ConnectorSource"
+      additionalProperties: false
+    ConnectorSourceCreateRequest:
+      type: object
+      required: [pluginId]
+      properties:
+        pluginId:
+          type: string
+        scopeId:
+          type: string
+          description: Target scope (`scope`/`scope_id` accepted); defaults to the daemon scope.
+        name:
+          type: string
+          description: Display name; defaults to the config's `baseUrl`, then to the plugin id.
+        config:
+          type: object
+          additionalProperties: true
+          description: Non-secret configuration, validated against the plugin's `configSchema` before it is stored.
+        secrets:
+          type: object
+          additionalProperties:
+            type: string
+          description: Secret fields, encrypted with AES-256-GCM and never returned.
+        autoSyncMinutes:
+          type: integer
+          minimum: 0
+          description: Periodic sync interval; `0` (the default) means manual only.
+      additionalProperties: false
+    ConnectorSourceUpdateRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        config:
+          type: object
+          additionalProperties: true
+        secrets:
+          type: [object, "null"]
+          additionalProperties:
+            type: string
+          description: A set replaces the stored secrets; `null` clears them.
+        autoSyncMinutes:
+          type: integer
+          minimum: 0
+      additionalProperties: false
+    ConnectorSyncResult:
+      type: object
+      description: Outcome of one connector sync.
+      required: [sourceId, pluginId, scopeId, itemsUpserted, itemsSkipped, itemsDeleted, itemsBlocked, evidenceCount, elapsedMs]
+      properties:
+        sourceId:
+          type: string
+        pluginId:
+          type: string
+        scopeId:
+          type: string
+        itemsUpserted:
+          type: integer
+        itemsSkipped:
+          type: integer
+          description: Items whose `contentHash` matched the stored hash, so nothing was re-embedded.
+        itemsDeleted:
+          type: integer
+          description: Items that disappeared upstream and were retracted through the normal forget cascade.
+        itemsBlocked:
+          type: integer
+          description: Items whose text is still covered by a value-keyed tombstone; surfaced instead of silently dropped.
+        evidenceCount:
+          type: integer
+        elapsedMs:
+          type: integer
+      additionalProperties: false
+    ConnectorSyncResponse:
+      type: object
+      required: [success, result, source]
+      properties:
+        success:
+          type: boolean
+          const: true
+        result:
+          $ref: "#/components/schemas/ConnectorSyncResult"
+        source:
+          $ref: "#/components/schemas/ConnectorSource"
+      additionalProperties: false
+    ConnectorAbortResult:
+      type: object
+      required: [success, aborted, source]
+      properties:
+        success:
+          type: boolean
+          const: true
+        aborted:
+          type: boolean
+          description: Whether a running sync was actually aborted.
+        source:
+          $ref: "#/components/schemas/ConnectorSource"
+      additionalProperties: false
+    KnowledgePageQuote:
+      type: object
+      description: A verbatim quote from one evidence record cited by the section.
+      required: [evidenceId, quote]
+      properties:
+        evidenceId:
+          type: string
+        quote:
+          type: string
+      additionalProperties: false
+    KnowledgePageProofCount:
+      type: object
+      description: Sybil-resistant support count. Principals are distinct `ownerPrincipalId`s (two agents under one human count once); roots are distinct canonical evidence roots, so a retry or a second page of one host cannot inflate it.
+      required: [distinctEvidenceRoots, distinctPrincipals, distinctSources]
+      properties:
+        distinctEvidenceRoots:
+          type: integer
+        distinctPrincipals:
+          type: integer
+        distinctSources:
+          type: integer
+      additionalProperties: false
+    KnowledgePageSection:
+      type: object
+      description: A live section, reconstructed from the accountable belief that persists it.
+      required: [sectionKey, heading, body, derivedFromIds, quotes, beliefId, order, proofCount]
+      properties:
+        sectionKey:
+          type: string
+        heading:
+          type: string
+        body:
+          type: string
+        derivedFromIds:
+          type: array
+          items:
+            type: string
+        quotes:
+          type: array
+          items:
+            $ref: "#/components/schemas/KnowledgePageQuote"
+        beliefId:
+          type: string
+          description: The belief that currently carries this section.
+        order:
+          type: integer
+        proofCount:
+          $ref: "#/components/schemas/KnowledgePageProofCount"
+      additionalProperties: false
+    KnowledgePage:
+      type: object
+      description: The live page, reconstructed from Cortex's active beliefs.
+      required: [pageId, scopeId, slug, title, version, updatedAt, sections]
+      properties:
+        pageId:
+          type: string
+        scopeId:
+          type: string
+        slug:
+          type: string
+        title:
+          type: string
+        version:
+          type: integer
+          description: Increments with every accepted delta.
+        updatedAt:
+          type: integer
+        sections:
+          type: array
+          items:
+            $ref: "#/components/schemas/KnowledgePageSection"
+      additionalProperties: false
+    KnowledgePageSectionInput:
+      type: object
+      description: One section of a create or upsert. Each quote's `evidenceId` must also appear in the same section's `derivedFromIds`.
+      required: [sectionKey, heading, body, derivedFromIds]
+      properties:
+        sectionKey:
+          type: string
+          description: Unique within the page (`architecture`, `sla`, `pricing`, …).
+        heading:
+          type: string
+        body:
+          type: string
+        derivedFromIds:
+          type: array
+          items:
+            type: string
+          description: Evidence or belief ids backing this section.
+        quotes:
+          type: array
+          items:
+            $ref: "#/components/schemas/KnowledgePageQuote"
+        order:
+          type: integer
+      additionalProperties: false
+    KnowledgePageListResult:
+      type: object
+      required: [success, scopeId, pages]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scopeId:
+          type: string
+        pages:
+          type: array
+          items:
+            $ref: "#/components/schemas/KnowledgePage"
+      additionalProperties: false
+    KnowledgePageResult:
+      type: object
+      required: [success, page, markdown]
+      properties:
+        success:
+          type: boolean
+          const: true
+        page:
+          $ref: "#/components/schemas/KnowledgePage"
+        markdown:
+          type: string
+          description: The rendered page, ready to write to disk.
+      additionalProperties: false
+    KnowledgePageCreateRequest:
+      type: object
+      description: Body for `POST /v1/pages`.
+      required: [slug, title, sections]
+      properties:
+        scopeId:
+          type: string
+          description: Target scope (`scope`/`scope_id` accepted); defaults to the daemon scope.
+        slug:
+          type: string
+        title:
+          type: string
+        sections:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/KnowledgePageSectionInput"
+      additionalProperties: false
+    PageDeltaOp:
+      type: object
+      description: One structured delta operation. Only the named section (or the title) is touched.
+      required: [op]
+      properties:
+        op:
+          type: string
+          enum: [upsert_section, remove_section, rename_title]
+        sectionKey:
+          type: string
+          description: Required for `upsert_section` and `remove_section`.
+        heading:
+          type: string
+          description: Required for `upsert_section`.
+        body:
+          type: string
+          description: Required for `upsert_section`.
+        derivedFromIds:
+          type: array
+          items:
+            type: string
+          description: Required for `upsert_section`; the evidence or belief ids backing the new body.
+        quotes:
+          type: array
+          items:
+            $ref: "#/components/schemas/KnowledgePageQuote"
+        order:
+          type: integer
+        reason:
+          type: string
+          description: Recorded as the retraction reason for `remove_section`.
+        title:
+          type: string
+          description: Required for `rename_title`.
+      additionalProperties: false
+    KnowledgePageDeltaRequest:
+      type: object
+      description: Body for `PATCH /v1/pages/{slug}`. Structured ops only; a whole-body overwrite is not an accepted shape.
+      required: [ops]
+      properties:
+        scopeId:
+          type: string
+          description: Target scope (`scope`/`scope_id` accepted); defaults to the daemon scope.
+        reason:
+          type: string
+          description: Fallback retraction reason for remove ops that carry none.
+        ops:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/PageDeltaOp"
+      additionalProperties: false
+    PageSectionFreshnessReport:
+      type: object
+      description: One stale section, why it is stale and the ids responsible.
+      required: [sectionKey, reason, affectedIds]
+      properties:
+        sectionKey:
+          type: string
+        reason:
+          type: string
+          description: Stable reason code (`evidence_retracted`, `belief_superseded`, `nested_page_ancestor`, …).
+        affectedIds:
+          type: array
+          items:
+            type: string
+      additionalProperties: false
+    KnowledgePageFreshness:
+      type: object
+      required: [scopeId, slug, fresh, staleSections, freshSections, checkedEvidence, checkedBeliefs, reasons]
+      properties:
+        scopeId:
+          type: string
+        slug:
+          type: string
+        fresh:
+          type: boolean
+          description: True only when every live section's whole parent chain is still active.
+        staleSections:
+          type: array
+          items:
+            $ref: "#/components/schemas/PageSectionFreshnessReport"
+        freshSections:
+          type: array
+          items:
+            type: string
+          description: Section keys that are live and whose every ancestor is still active.
+        checkedEvidence:
+          type: integer
+        checkedBeliefs:
+          type: integer
+        reasons:
+          type: array
+          items:
+            type: string
+          description: Distinct reason codes found while walking the page.
+      additionalProperties: false
+    KnowledgePageFreshnessResult:
+      type: object
+      required: [success, freshness]
+      properties:
+        success:
+          type: boolean
+          const: true
+        freshness:
+          $ref: "#/components/schemas/KnowledgePageFreshness"
+      additionalProperties: false
+    CompiledSkillEvidence:
+      type: object
+      description: One evidence record cited by a compiled rule, with the quote that was kept.
+      required: [evidenceId, contentHash, status]
+      properties:
+        evidenceId:
+          type: string
+        contentHash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        sourceUri:
+          type: string
+        quote:
+          type: string
+          description: Verbatim excerpt, capped at 280 characters.
+        status:
+          type: string
+          description: Live status at compile time (`active`, `retracted`, `missing`).
+      additionalProperties: false
+    CompiledSkillRule:
+      type: object
+      description: One belief compiled into a rule, with its standing, integrity and cited evidence.
+      required: [beliefId, claimKey, content, standing, integrity, evidence, beliefParents]
+      properties:
+        beliefId:
+          type: string
+        claimKey:
+          type: string
+        content:
+          type: string
+        standing:
+          $ref: "#/components/schemas/Standing"
+        integrity:
+          $ref: "#/components/schemas/IntegrityLevel"
+        validAt:
+          type: integer
+        invalidAt:
+          type: integer
+        evidence:
+          type: array
+          items:
+            $ref: "#/components/schemas/CompiledSkillEvidence"
+        beliefParents:
+          type: array
+          items:
+            type: string
+          description: Cited parent belief ids (multi-hop provenance), so a rule is never sourced from an orphan.
+      additionalProperties: false
+    CompiledSkillOpenContested:
+      type: object
+      description: One unresolved contested belief, surfaced so dissent is never silently hidden.
+      required: [beliefId, claimKey, content, standing]
+      properties:
+        beliefId:
+          type: string
+        claimKey:
+          type: string
+        content:
+          type: string
+        standing:
+          $ref: "#/components/schemas/Standing"
+      additionalProperties: false
+    CompiledSkillProvenanceBelief:
+      type: object
+      required: [beliefId, claimKey, standing, integrity, contentHash, role]
+      properties:
+        beliefId:
+          type: string
+        claimKey:
+          type: string
+        standing:
+          $ref: "#/components/schemas/Standing"
+        integrity:
+          $ref: "#/components/schemas/IntegrityLevel"
+        contentHash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        role:
+          type: string
+          enum: [rule, parent, contested]
+      additionalProperties: false
+    CompiledSkillProvenanceEvidence:
+      type: object
+      required: [evidenceId, contentHash]
+      properties:
+        evidenceId:
+          type: string
+        contentHash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        sourceUri:
+          type: string
+        quote:
+          type: string
+      additionalProperties: false
+    CompiledSkillProvenance:
+      type: object
+      description: Everything the artifact was compiled from, so a reviewer can re-verify it without trusting the compiler.
+      required: [scopeId, compiledAt, beliefIds, evidenceIds, beliefs, evidence, contestedBeliefIds]
+      properties:
+        scopeId:
+          type: string
+        compiledAt:
+          type: integer
+        beliefIds:
+          type: array
+          items:
+            type: string
+        evidenceIds:
+          type: array
+          items:
+            type: string
+        beliefs:
+          type: array
+          items:
+            $ref: "#/components/schemas/CompiledSkillProvenanceBelief"
+        evidence:
+          type: array
+          items:
+            $ref: "#/components/schemas/CompiledSkillProvenanceEvidence"
+        contestedBeliefIds:
+          type: array
+          items:
+            type: string
+      additionalProperties: false
+    CompiledSkillFrontmatter:
+      type: object
+      required: [name, version, description, category, status, license]
+      properties:
+        name:
+          type: string
+        version:
+          type: string
+        description:
+          type: string
+        category:
+          type: string
+          enum: [core, features, harnesses, ecosystem, design]
+        status:
+          type: string
+          const: active
+        license:
+          type: string
+          const: Apache-2.0
+      additionalProperties: false
+    CompiledSkillArtifact:
+      type: object
+      description: A deterministic `SKILL.md` artifact compiled from one scope's graph.
+      required: [slug, name, version, description, category, status, scopeId, frontmatter, markdown, rules, openContested, provenance, counts, warnings]
+      properties:
+        slug:
+          type: string
+        name:
+          type: string
+        version:
+          type: string
+        description:
+          type: string
+        category:
+          type: string
+          enum: [core, features, harnesses, ecosystem, design]
+        status:
+          type: string
+          const: active
+        scopeId:
+          type: string
+        frontmatter:
+          $ref: "#/components/schemas/CompiledSkillFrontmatter"
+        markdown:
+          type: string
+          description: The complete, ready-to-write `SKILL.md`.
+        rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/CompiledSkillRule"
+        openContested:
+          type: array
+          items:
+            $ref: "#/components/schemas/CompiledSkillOpenContested"
+        provenance:
+          $ref: "#/components/schemas/CompiledSkillProvenance"
+        counts:
+          type: object
+          required: [rules, evidence, contested]
+          properties:
+            rules:
+              type: integer
+            evidence:
+              type: integer
+            contested:
+              type: integer
+          additionalProperties: false
+        warnings:
+          type: array
+          items:
+            type: string
+          description: Compile-time notes (skipped rule, unreadable quote, truncated artifact, …).
+      additionalProperties: false
+    CompileSkillResult:
+      type: object
+      required: [success, artifact]
+      properties:
+        success:
+          type: boolean
+          const: true
+        artifact:
+          $ref: "#/components/schemas/CompiledSkillArtifact"
+      additionalProperties: false
+    OntologyEntityType:
+      type: object
+      description: One entity type in a scope ontology. `parent` is a single-inheritance link used for edge-rule inheritance, not a runtime class hierarchy.
+      required: [description]
+      properties:
+        description:
+          type: string
+          maxLength: 160
+          description: One line; it becomes prompt tokens.
+        parent:
+          type: string
+        identityProperties:
+          type: array
+          items:
+            type: string
+      additionalProperties: false
+    OntologyEdgeType:
+      type: object
+      description: One relation predicate a scope may extract.
+      required: [description]
+      properties:
+        description:
+          type: string
+          maxLength: 160
+        synonyms:
+          type: array
+          items:
+            type: string
+          description: Surface verbs that normalize onto this predicate (`built_by` becomes `CREATED_BY`).
+        directed:
+          type: boolean
+          description: Omitted means directed, the Cortex default for every edge.
+      additionalProperties: false
+    OntologyEdgeRule:
+      type: object
+      description: A `(sourceType, targetType)` rule. Either endpoint may be `*`; a rule naming a parent type covers its subtypes.
+      required: [sourceType, targetType, allowedPredicates]
+      properties:
+        sourceType:
+          type: string
+        targetType:
+          type: string
+        allowedPredicates:
+          type: array
+          items:
+            type: string
+      additionalProperties: false
+    ScopeOntology:
+      type: object
+      description: |
+        The complete per-scope schema, stored as one declaration artifact and
+        enforced deterministically on LLM relation writes. An ontology is an
+        immutable value object: change it by sending a new one. Omitted
+        entirely means the built-in Cortex vocabulary.
+      required: [schemaVersion, entityTypes, edgeTypes]
+      properties:
+        schemaVersion:
+          type: string
+          const: cortex/ontology@1
+        entityTypes:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/OntologyEntityType"
+          description: Named entity types (2–48 characters, `UpperCamelCase`).
+        edgeTypes:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/OntologyEdgeType"
+          description: Allowed relation predicates (`UPPER_SNAKE_CASE`).
+        edgeTypeMap:
+          type: array
+          items:
+            $ref: "#/components/schemas/OntologyEdgeRule"
+        allowOtherPredicates:
+          type: boolean
+          default: true
+          description: When true (the default) an unlisted verb is stored as `OTHER:<verb>` instead of being dropped.
+      additionalProperties: false
+    ScopeResult:
+      type: object
+      required: [success, scope]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scope:
+          $ref: "#/components/schemas/Scope"
+      additionalProperties: false
+    ScopePatch:
+      type: object
+      description: Body for `PATCH /v1/scopes/{id}`. The id and kind are fixed.
+      properties:
+        name:
+          type: string
+          maxLength: 200
+        minDistinctPrincipals:
+          type: integer
+          minimum: 1
+          maximum: 9
+        minDistinctEvidenceRoots:
+          type: integer
+          minimum: 1
+          maximum: 9
+        requireHumanApproval:
+          type: boolean
+        allowedModels:
+          type: array
+          items:
+            type: string
+        allowedEndpoints:
+          type: array
+          items:
+            type: string
+        ontology:
+          type: [object, "null"]
+          description: |
+            A complete `ScopeOntology` replaces the declared vocabulary;
+            `null` removes it and restores the built-in one. Omitted leaves it
+            untouched.
+      additionalProperties: false

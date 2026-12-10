@@ -1,7 +1,7 @@
 ---
 name: claude-code
 version: "2.0.0"
-description: Use this skill to connect Claude Code to Cortex v2 — .mcp.json entries with the mandatory type http field, claude mcp add/remove flows, scopes and approvals, timeouts, and skill installation.
+description: Use this skill to connect Claude Code to Cortex v2 — one-command `cortex install claude-code` wiring, .mcp.json entries with the mandatory type http field, claude mcp add/remove flows, scopes and approvals, timeouts, git/connector sources and skill installation.
 category: harnesses
 status: active
 license: Apache-2.0
@@ -84,6 +84,41 @@ Approval controls live in settings: `enableAllProjectMcpServers`,
 Timeouts: per-server `timeout` (ms), `MCP_TOOL_TIMEOUT`, `MCP_TIMEOUT` for startup, and
 `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`. Calls over two minutes auto-background — useful for
 deep graph traversals, confusing if you expect a blocking result.
+
+## Self-service setup (agent-driven)
+
+`cortex install claude-code` (`npx @mocaos/cortex install claude-code` without a global CLI) writes `<project>/.mcp.json` with `cortex` (`"type": "http"`, so it
+is never mistaken for stdio) and `cortex-local` (stdio), and adds the Cortex hook groups to
+`~/.claude/settings.json` — a `UserPromptSubmit` recall that runs `cortex recall --json` and
+injects the fenced context, and a `PreCompact` checkpoint that records the transcript before
+compaction. It deep-merges beside your existing servers and hooks, backs a rewritten file up to
+`<file>.cortex.bak`, stays byte-identical on re-run, and `cortex uninstall claude-code` removes
+only Cortex-owned entries.
+
+```bash
+cortex install claude-code                   # or --dry-run for the plan and key diff
+cortex install claude-code --cortex-url https://cortex.example.org --scope scope:team:platform
+claude mcp list                              # approve the project server once
+```
+
+**Probe before you ask:** `GET <baseUrl>/health` (daemon up? `capabilities.tier`? the three
+lights — Tier A needs no key), `cortex_sources({ action: "catalog" })` or
+`GET /v1/connectors` (installed connector plugins and their live `configSchema`), and
+`cortex install all --dry-run` (which harnesses exist here). Then ask only for what cannot be
+detected:
+
+- A remote daemon: `baseUrl` + a scoped `X-API-Key`; loopback needs none.
+- A tier upgrade above Tier A: OpenAI-compatible `baseUrl` + API key + model id per role.
+- A git repository: vendor, optional self-hosted Instance URL (`http://` LAN or `https://`),
+  repository URL — or browse their repos after a token — and a least-privilege PAT.
+  `read_user` / *User: Read* is **never** required: GitHub `Contents: Read-only` +
+  `Metadata: Read-only`, GitLab `read_api` + `read_repository` (or *Code: Download* +
+  *Project: Read* + *Repository: Read*), Gitea `Repository: Read`.
+- A connector: each `required: true` field from its `configSchema` (Paperless-ngx: instance URL
+  + read-only API token, optional tag/correspondent/document-type/storage-path filters).
+
+The complete source menu with every MCP action and HTTP route is in `/setup/SKILL.md` and
+`/mcp/SKILL.md`.
 
 ## Install the skills
 

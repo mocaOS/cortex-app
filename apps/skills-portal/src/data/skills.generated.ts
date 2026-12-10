@@ -30,7 +30,7 @@ export const skills: Skill[] = [
   {
     slug: "cortex",
     name: "cortex",
-    description: "Use this skill for everyday work against a Cortex v2 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, and reading standing honestly.",
+    description: "Use this skill for everyday work against a Cortex v2 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, reading standing honestly, wiring your harness with cortex install, and connecting git, connector, file and memory sources.",
     version: "2.0.0",
     category: "core",
     status: "active",
@@ -40,7 +40,7 @@ export const skills: Skill[] = [
   {
     slug: "mcp",
     name: "mcp",
-    description: "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint, exact input/output schemas, scoped X-API-Key headers, and verified configs for Pi, Hermes, OpenClaw, OpenCode and Claude Code.",
+    description: "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its source and page tools, exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, Paperless-ngx and connector plugins, files, imports, knowledge outputs), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.",
     version: "2.0.0",
     category: "core",
     status: "active",
@@ -50,7 +50,7 @@ export const skills: Skill[] = [
   {
     slug: "setup",
     name: "setup",
-    description: "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
+    description: "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, Paperless-ngx and connector plugins, files, memory imports, MCP/SDK bridges, knowledge outputs), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
     version: "2.0.0",
     category: "core",
     status: "active",
@@ -100,7 +100,7 @@ export const skills: Skill[] = [
   {
     slug: "claude-code",
     name: "claude-code",
-    description: "Use this skill to connect Claude Code to Cortex v2 — .mcp.json entries with the mandatory type http field, claude mcp add/remove flows, scopes and approvals, timeouts, and skill installation.",
+    description: "Use this skill to connect Claude Code to Cortex v2 — one-command `cortex install claude-code` wiring, .mcp.json entries with the mandatory type http field, claude mcp add/remove flows, scopes and approvals, timeouts, git/connector sources and skill installation.",
     version: "2.0.0",
     category: "harnesses",
     status: "active",
@@ -110,7 +110,7 @@ export const skills: Skill[] = [
   {
     slug: "hermes",
     name: "hermes",
-    description: "Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — correct plugin path and all six files, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, and the canonical eight-tool MCP server alongside it.",
+    description: "Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — one-command `cortex install hermes` wiring, correct plugin path and all six files, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it.",
     version: "2.0.0",
     category: "harnesses",
     status: "active",
@@ -120,7 +120,7 @@ export const skills: Skill[] = [
   {
     slug: "openclaw",
     name: "openclaw",
-    description: "Use this skill to give OpenClaw durable institutional memory — install the Cortex skill, register the MCP server with openclaw mcp add, inject scoped env, and run a cron heartbeat instead of a native provider.",
+    description: "Use this skill to give OpenClaw durable institutional memory — one-command `cortex install openclaw` wiring, install the Cortex skill, register the MCP server with openclaw mcp add, inject scoped env, connect git/connector sources, and run a cron heartbeat instead of a native provider.",
     version: "2.0.0",
     category: "harnesses",
     status: "active",
@@ -130,7 +130,7 @@ export const skills: Skill[] = [
   {
     slug: "opencode",
     name: "opencode",
-    description: "Use this skill to connect OpenCode V2 to Cortex — mcp.servers with {env:VAR} substitution, codemode false for direct tools, project and global skill installs, and permission wiring.",
+    description: "Use this skill to connect OpenCode V2 to Cortex — one-command `cortex install opencode` wiring, mcp.servers with {env:VAR} substitution, codemode false for direct tools, project and global skill installs, git/repo source seeding, and permission wiring.",
     version: "2.0.0",
     category: "harnesses",
     status: "active",
@@ -140,7 +140,7 @@ export const skills: Skill[] = [
   {
     slug: "pi",
     name: "pi",
-    description: "Use this skill to give a Pi agent institutional memory — install @mocaos/cortex-pi, embed the Cortex extension through createAgentSession and DefaultResourceLoader, or run the measurable Pi swarm demo.",
+    description: "Use this skill to give a Pi agent institutional memory — one-command `cortex install pi` wiring, install @mocaos/cortex-pi, embed the Cortex extension through createAgentSession and DefaultResourceLoader, connect git/repo sources with autoSeedRepo, or run the measurable Pi swarm demo.",
     version: "2.0.0",
     category: "harnesses",
     status: "active",
@@ -218,7 +218,7 @@ export const catalogueMeta = {
   active: 16,
   archived: 4,
   files: 21,
-  bytes: 268038,
+  bytes: 314394,
 } as const;
 
 export const skillCounts = {

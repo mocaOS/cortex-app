@@ -96,6 +96,26 @@ Notes that avoid support tickets:
 - Keep the `/ui` path reachable if humans are expected to use the Curator
   Workbench.
 
+## Footprint: the baseline, and what you choose to add
+
+Cortex v2 is self-hosted open-source infrastructure: one process, one SQLite file,
+no hosted control plane, no telemetry, no multi-tenant billing. Nothing below the
+top row of this table is enabled by installing it.
+
+| Layer | What it costs when enabled | What it costs when disabled |
+| --- | --- | --- |
+| Baseline (Tier A) | one Bun/Node process, one embedded SQLite file, built-in CPU rerank and hash embedder | — |
+| Tier B / C / D model roles | one configured endpoint per role: rerank hop, dense embeddings, or parallel LLM enrichment | zero: the role stays OFF, the process opens no socket |
+| Git connections | one shallow clone under `<dataDir>/repos/<id>` and a `git_connections` row | zero: no clone, no scheduler entry |
+| Connector plugins (Paperless-ngx, …) | one `connector_sources` row and the plugin's own fetch loop | zero bytes of RAM, zero startup ms — an unused plugin is not loaded |
+| Python / TS framework bridges | the integration module you import | zero: each bridge is standard-library-only and duck-typed |
+
+Every enabled source writes through `WriteGateway`, carries a content hash and an
+Ed25519 signature, and retracts through `forget` (connectors, by exact source URI)
+or `forgetBySourcePrefix` (forges, by repository prefix). Disabling one
+leaves the engine, the schema and the existing signed evidence intact — the
+footprint shrinks back without a migration.
+
 ## Replication between replicas
 
 Two daemons exchange signed bundles; they do not share a database file.
@@ -173,7 +193,7 @@ implementation details.
 `cortexd` is a static Rust binary that passes the same conformance suite with no
 Node or Bun at runtime. Default target is at most 15 MB stripped, idle RSS at
 most 45 MB and cold start to first recall under 100 ms. It is roadmap, not a
-shipping download today; the contract is that it passes all 40 conformance checks
+shipping download today; the contract is that it passes all 41 conformance checks
 before anything else is claimed.
 
 ## Definition of done for a deployment

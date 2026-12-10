@@ -1,6 +1,6 @@
 ---
 title: MCP server
-description: The Cortex MCP tool surface (graph, entity and community reads, background enrichment), the stateless Streamable HTTP transport, stdio mode and backward-compatible 2025 handshakes.
+description: The Cortex MCP tool surface (graph, entity and community reads, background enrichment, and the daemon's self-configuration tools for sources, pages, skills and ontology), the stateless Streamable HTTP transport, stdio mode and backward-compatible 2025 handshakes.
 ---
 
 `cortex serve` exposes the engine as a Model Context Protocol server at
@@ -39,15 +39,18 @@ curl -s http://127.0.0.1:8787/mcp | jq
   "tools": ["cortex_health", "cortex_record", "cortex_recall", "cortex_assert",
             "cortex_forget", "cortex_watch", "cortex_graph", "cortex_graph_build",
             "cortex_graph_core", "cortex_entity_lookup", "cortex_community_search",
-            "cortex_enrich"]
+            "cortex_enrich", "cortex_sources", "cortex_pages",
+            "cortex_compile_skill", "cortex_scope_ontology"]
 }
 ```
 
 ## The tool surface
 
 The HTTP daemon registers the tools above. The stdio package
-`@mocaos/cortex-mcp` additionally exposes `cortex_scopes` and `cortex_work` for
-governance; the table below covers both surfaces.
+`@mocaos/cortex-mcp` keeps the eight canonical tools — `cortex_recall`,
+`cortex_record`, `cortex_assert`, `cortex_forget`, `cortex_graph`, `cortex_work`,
+`cortex_watch`, `cortex_scopes` — and adds nothing that needs a live daemon. The
+table below covers both surfaces.
 
 | Tool | Purpose | Contract |
 | --- | --- | --- |
@@ -160,6 +163,60 @@ Watches, deltas since a sequence number, intents and handoffs between principals
 List and create scopes, and read the scope policy that governs acceptance
 (`minDistinctPrincipals`, `minDistinctEvidenceRoots`, token budgets).
 
+### Daemon self-configuration tools
+
+`cortex serve` binds a live engine, so its `/mcp` endpoint also exposes four
+self-configuration tools that the stdio child process cannot offer — they read and
+mutate daemon-side configuration that has no meaning inside a child process. An
+agent can therefore discover what is connectable and configure it without leaving
+the conversation.
+
+| Tool | What it does | Contract |
+| --- | --- | --- |
+| `cortex_sources` | One self-describing source tool: `action: "catalog"` lists every connectable kind and the actions it accepts, then `git_*` and `connector_*` actions verify, browse, create, update, sync, abort and delete a source | mutating · additive · secrets never returned |
+| `cortex_pages` | Living Knowledge Pages: `list`, `create`, `get`, `patch` (section-level delta ops) and `freshness` | mutating · additive · versioned |
+| `cortex_compile_skill` | Compile the scope's standing beliefs into a traceable skill document with citations | read-only · idempotent |
+| `cortex_scope_ontology` | `get`, `set` or `clear` the per-scope entity/edge ontology that every LLM relation write is validated against | mutating · additive · idempotent |
+
+Every one of them is the same engine call its REST route uses — `cortex_sources`
+mirrors `/v1/sources/git*` and `/v1/sources/connectors*` (plus
+`/v1/connectors/:pluginId/verify`), `cortex_pages` mirrors `/v1/pages*`,
+`cortex_compile_skill` mirrors `GET /v1/skills/compile`, and
+`cortex_scope_ontology` mirrors `GET`/`PATCH /v1/scopes/:id` — so an MCP-created
+source is visible in `/ui` and over REST immediately, and nothing is configured
+twice.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "tools/call",
+  "params": {
+    "name": "cortex_sources",
+    "arguments": {
+      "action": "git_verify",
+      "vendor": "gitlab",
+      "baseUrl": "http://git.lan",
+      "token": "glpat-…"
+    }
+  }
+}
+```
+
+`cortex_sources` never returns the token you sent: every response is scrubbed of
+the token and secrets the caller supplied. `git_verify` answers with the same
+`valid`, `login` and `message` shape as `POST /v1/sources/git/verify`, including
+the least-privilege case where a `403` from the forge means the token is accepted;
+verification never writes a connection. `git_connect` takes the same fields as
+`POST /v1/sources/git` (`repoUrl`, `vendor`, `baseUrl`, `token`, `branch`, `globs`,
+`wikiEnabled`, `autoSyncMinutes`); `connector_connect` takes `pluginId` plus
+`config` and `secrets` for `POST /v1/sources/connectors`. `catalog` is the
+discovery leg: it names each connectable kind, its config schema and the exact
+action names, so an agent can configure a source without a hardcoded route list.
+
+The stdio package keeps the eight canonical tools and never claims these four, so
+a harness that runs `@mocaos/cortex-mcp` against a database file is unaffected.
+
 ## A tools/call round trip
 
 ```json
@@ -203,7 +260,7 @@ curl -s http://127.0.0.1:8787/v1/keys \
 
 `cortex_ro_` covers the read tools, `cortex_in_` adds `cortex_record`,
 `cortex_graph_build` and `cortex_enrich`, `cortex_rw_` adds
-assert/forget/work/watch, and `cortex_ad_` adds API-key and GitHub-connection
+assert/forget/work/watch, and `cortex_ad_` adds API-key and Git/connector connection
 management. A missing key on a locked daemon is `401`; a wrong or
 under-privileged key is `403`.
 

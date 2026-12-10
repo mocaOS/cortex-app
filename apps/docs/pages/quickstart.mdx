@@ -95,7 +95,7 @@ npx @mocaos/cortex serve
 # http://127.0.0.1:8787  ·  /mcp  ·  /ui  ·  /health
 ```
 
-`GET /ui` is the Graph Explorer and Curator Workbench — one self-contained HTML document, no build step. On a fresh store it walks you through a calm three-step onboarding: **Step 1 — Documents & GitHub** (upload files, browse ingested documents, connect a repository), **Step 2 — Core Graph** (the connected subgraph with real weighted edges, entity search and click-to-expand), and **Step 3 — Scoped API Keys** (mint a `cortex_ro_`, `cortex_in_`, `cortex_rw_` or `cortex_ad_` key with copyable MCP, curl and SDK snippets). Governance surfaces live one level down under Advanced.
+`GET /ui` is the Graph Explorer and Curator Workbench — one self-contained HTML document, no build step. On a fresh store it walks you through a calm three-step onboarding: **Step 1 — Documents & sources** (upload files, browse ingested documents, connect a GitHub, GitLab or Gitea repository or a Paperless-ngx connector), **Step 2 — Core Graph** (the connected subgraph with real weighted edges, entity search and click-to-expand), and **Step 3 — Scoped API Keys** (mint a `cortex_ro_`, `cortex_in_`, `cortex_rw_` or `cortex_ad_` key with copyable MCP, curl and SDK snippets). Governance surfaces live one level down under Advanced.
 
 ```bash
 npx @mocaos/cortex showcase   # seeds a coherent org scope and serves it

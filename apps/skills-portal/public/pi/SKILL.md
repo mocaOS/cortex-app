@@ -1,7 +1,7 @@
 ---
 name: pi
 version: "2.0.0"
-description: Use this skill to give a Pi agent institutional memory — install @mocaos/cortex-pi, embed the Cortex extension through createAgentSession and DefaultResourceLoader, or run the measurable Pi swarm demo.
+description: Use this skill to give a Pi agent institutional memory — one-command `cortex install pi` wiring, install @mocaos/cortex-pi, embed the Cortex extension through createAgentSession and DefaultResourceLoader, connect git/repo sources with autoSeedRepo, or run the measurable Pi swarm demo.
 category: harnesses
 status: active
 license: Apache-2.0
@@ -51,6 +51,42 @@ monorepo makes them installable in one line:
 ```bash
 npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a pi -g
 ```
+
+## Self-service setup (agent-driven)
+
+`cortex install pi` is the wiring command (`npx @mocaos/cortex install pi` without a global
+CLI). It writes `<project>/.pi/settings.json` with the `@mocaos/cortex-pi` extension entry and
+`<project>/.pi/mcp.json` with `cortex` (daemon `/mcp`, `"exposure": "direct"`) plus
+`cortex-local` (stdio). Existing settings survive, a rewritten file
+is backed up to `<file>.cortex.bak`, a second run is byte-identical, and `cortex uninstall pi`
+removes only Cortex-owned entries.
+
+```bash
+cortex install pi                       # or --dry-run to see the plan and key diff
+cortex install pi --cortex-url https://cortex.example.org --scope scope:team:platform
+pi list                                 # the extension should be listed
+```
+
+**Probe before you ask:** `GET <baseUrl>/health` (daemon up? `capabilities.tier`? the three
+lights — Tier A needs no key), `cortex_sources({ action: "catalog" })` or
+`GET /v1/connectors` (installed connector plugins and their live `configSchema`), and
+`cortex install all --dry-run` (which harnesses exist here). Then ask only for what cannot be
+detected:
+
+- A remote daemon: `baseUrl` + a scoped `X-API-Key`; loopback needs none.
+- A tier upgrade above Tier A: OpenAI-compatible `baseUrl` + API key + model id per role.
+- A git repository: vendor, optional self-hosted Instance URL (`http://` LAN or `https://`),
+  repository URL — or browse their repos after a token — and a least-privilege PAT.
+  `read_user` / *User: Read* is **never** required: GitHub `Contents: Read-only` +
+  `Metadata: Read-only`, GitLab `read_api` + `read_repository` (or *Code: Download* +
+  *Project: Read* + *Repository: Read*), Gitea `Repository: Read`.
+- A connector: each `required: true` field from its `configSchema` (Paperless-ngx: instance URL
+  + read-only API token, optional tag/correspondent/document-type/storage-path filters).
+
+A project that is already a git checkout can seed itself with no remote forge at all:
+pass `autoSeedRepo: true` to the extension, and a detached cold repo is ingested on
+`session_start` through the same Code-as-Graph pipeline. Full source menu:
+`/setup/SKILL.md` and `/mcp/SKILL.md`.
 
 ## Embed the Cortex extension
 

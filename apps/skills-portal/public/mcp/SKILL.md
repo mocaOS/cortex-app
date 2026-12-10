@@ -1,7 +1,7 @@
 ---
 name: mcp
 version: "2.0.0"
-description: Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint, exact input/output schemas, scoped X-API-Key headers, and verified configs for Pi, Hermes, OpenClaw, OpenCode and Claude Code.
+description: Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its source and page tools, exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, Paperless-ngx and connector plugins, files, imports, knowledge outputs), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.
 category: core
 status: active
 license: Apache-2.0
@@ -18,7 +18,7 @@ cold-start failure:
 |---|---|---|---|
 | **Canonical** `@mocaos/cortex-mcp` | `cortex-mcp --transport stdio --db <path>` (or `--transport http --port <port>`) | the **8** tools below, alphabetical | `2026-07-28` primary; `2025-11-25` / `2025-06-18` handshake fallback |
 | **Hub** `@mocaos/cortex-hub` | `POST https://<hub>/mcp` with `X-API-Key` | the same **8** tools | same `2026-07-28` contract |
-| **Daemon convenience** `cortex serve` | `POST http://127.0.0.1:8787/mcp` | **12** tools, legacy names | legacy JSON-RPC `initialize` → `tools/list` → `tools/call`, text content only |
+| **Daemon convenience** `cortex serve` | `POST http://127.0.0.1:8787/mcp` | **12** legacy tools, plus the four operator tools `cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology` on current daemons | legacy JSON-RPC `initialize` → `tools/list` → `tools/call`, text content only |
 
 The canonical server embeds the engine: it opens the SQLite database itself, so there is no
 HTTP hop, no `CORTEX_URL` and no API key. The daemon endpoint is the zero-install bridge in
@@ -53,6 +53,11 @@ front of the same database when you already run `cortex serve`.
    id yields `scope_<16 hex>`, which this validator rejects — pass `id` in a legal shape.
 8. **`cortex_forget` takes one target, not a `target` object.** Set exactly one of
    `claim_key`, `evidence_id`, `belief_id` or `value`, plus a mandatory `reason`.
+9. **Connecting sources is a daemon operation, not a canonical tool.** Git forges, connector
+   plugins and knowledge outputs live on the daemon's four operator tools
+   (`cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`) and on
+   `/v1/*` routes. The canonical eight stay the memory verbs; do not look for `cortex_sources`
+   on `@mocaos/cortex-mcp`.
 
 ## The eight tools — exact contract
 
@@ -225,6 +230,130 @@ Two consequences a cold-start agent must internalise: the daemon surface uses a 
 `claim_key` + `derived_from` even though the canonical schema marks `claim_key` optional.
 Pick one surface per client and stay on it.
 
+## Connectable sources over MCP
+
+"Can I connect X?" is answered by probing, not by guessing. Current daemons add four operator
+tools beside the legacy twelve — `cortex_sources`, `cortex_pages`, `cortex_compile_skill`,
+`cortex_scope_ontology`. A daemon that predates them answers `unsupported_action` or
+"unknown tool": the same operations are on `/v1/*` routes, so use those and leave your MCP
+client on the canonical eight.
+
+**Step 1 — catalog.** `cortex_sources({ action: "catalog" })`, or `GET /v1/connectors`. The
+response lists every installed connector plugin with `id`, `label`, `description` and its live
+`configSchema` — the fields you may ask for, and which are `required: true`. Also check
+`GET <baseUrl>/health` first: `capabilities.tier` and the three lights tell you what the
+instance can do before you connect anything.
+
+### Git repositories — `github` | `gitlab` | `gitea`
+
+Cloud or self-hosted LAN (`http://` and `https://` both authenticate), GitLab nested subgroups
+preserved in the namespace and the `sourceUri`, optional wiki ingestion, automatic zero-LLM
+Code-as-Graph for `.ts/.js/.py/.go/.rs`, incremental content-hash sync, exponential backoff on
+scheduled failures, and abort/unlock that does not advance `lastCommitSha`.
+
+| Forge | Minimum scope (least privilege) | Wiki sync |
+|---|---|---|
+| GitHub | fine-grained `Contents: Read-only` + `Metadata: Read-only` | classic `repo` |
+| GitLab | classic `read_api` + `read_repository`, or fine-grained *Code: Download* + *Project: Read* + *Repository: Read* | add *Wiki: Read* |
+| Gitea | `Repository: Read` | same repository read scope |
+
+`read_user` / *User: Read* is **never** required. A `GET /user` answer of `403` with
+`insufficient_granular_scope` / `insufficient_scope` / `required scope` means the token is
+authenticated and least-privilege — verification treats it as valid, and repository access is
+proven on connect. `401` is a real rejection; upstream `401` reaches `/ui` as
+`403 forge_auth_failed`, never as a logout. Tokens are AES-256-GCM encrypted at rest and
+responses carry only `hasToken` and at most `tokenLast4`.
+
+```text
+// 1. verify the credential (tolerant of least-privilege 403)
+cortex_sources({ "action": "git_verify", "vendor": "gitlab",
+                 "baseUrl": "https://gitlab.example.org", "token": "<pat>" })
+
+// 2. optional: list the repos this token can reach, then let the user pick
+cortex_sources({ "action": "git_browse", "vendor": "gitlab",
+                 "baseUrl": "https://gitlab.example.org", "token": "<pat>", "page": 1 })
+
+// 3. connect — vendor auto-detects from repoUrl when omitted
+cortex_sources({ "action": "git_connect", "vendor": "gitlab",
+                 "repoUrl": "https://gitlab.example.org/acme/platform/core",
+                 "branch": "main", "globs": ["docs/**", "src/**"],
+                 "wikiEnabled": false, "autoSyncMinutes": 60,
+                 "token": "<pat>", "scopeId": "scope:team:platform" })
+
+// 4. run one incremental sync now (the scheduler does the rest)
+cortex_sources({ "action": "git_sync", "id": "conn_…" })
+
+// when a sync sticks: kill it, unlock, do not advance the commit pointer
+cortex_sources({ "action": "git_abort", "id": "conn_…" })
+```
+
+HTTP equivalents: `POST /v1/sources/git/verify`, `POST /v1/sources/git/browse`,
+`GET|POST /v1/sources/git`, `PATCH|DELETE /v1/sources/git/:id`,
+`POST /v1/sources/git/:id/sync`, `POST /v1/sources/git/:id/abort`. The legacy
+`/v1/sources/github*` routes remain 100% compatible and default `vendor: "github"`.
+
+### Connector plugins — Paperless-ngx built in, third-party by the same contract
+
+A plugin declares `id`, `label`, `description`, `configSchema`, `validateConfig`, `verify` and
+`fetchDelta`. Unused plugins cost zero bytes and zero startup time; adding one needs no new
+SQLite table and no custom UI, because `/ui` renders its form from `configSchema` and
+`cortex_sources({ action: "catalog" })` serves the same schema to you.
+
+**Paperless-ngx** (`pluginId: "paperless-ngx"`): `baseUrl` (instance URL, `http://` allowed,
+do not append `/api`) and a read-only API `token` (sent as `Authorization: Token <token>`),
+plus optional `tagIds`, `correspondentIds`, `documentTypeIds`, `storagePathIds`. Sync queries
+`modified__gt` with an ordering cursor, keeps the document date as bi-temporal `validAt`,
+resolves tag/correspondent/type names into a Markdown header and structured metadata, and
+reconciles full ids so deleted or untagged documents are retracted here.
+
+```text
+cortex_sources({ "action": "connector_verify", "pluginId": "paperless-ngx",
+                 "config": { "baseUrl": "https://paperless.example.org", "tagIds": "12, 34" },
+                 "secrets": { "token": "<read-only-api-token>" } })
+
+cortex_sources({ "action": "connector_connect", "pluginId": "paperless-ngx",
+                 "config": { "baseUrl": "https://paperless.example.org" },
+                 "secrets": { "token": "<read-only-api-token>" },
+                 "scopeId": "scope:team:docs", "name": "Paperless", "autoSyncMinutes": 120 })
+
+cortex_sources({ "action": "connector_sync", "id": "src_…" })
+```
+
+HTTP equivalents: `GET /v1/connectors`, `POST /v1/connectors/:pluginId/verify`,
+`GET|POST /v1/sources/connectors`, `PATCH|DELETE /v1/sources/connectors/:id`,
+`POST /v1/sources/connectors/:id/sync|abort`. A bad token returns
+`connector_auth_failed` as `403`, never `401`.
+
+### Local files, directories, vaults and codebases
+
+- `POST /v1/ingest/batch` — multipart/JSON upload of Markdown, PDF, DOCX, PPTX, EPUB, HTML,
+  CSV, JSON, YAML, with zero-LLM Code-as-Graph for TS/JS/Py/Go/Rust in the same batch.
+- `POST /v1/ingest/dir` — allowlisted server directory, recursive.
+- `cortex ingest-file` / `ingest-dir` / `watch-dir` (`--once` for CI) / `ingest-git`.
+- Pi and OpenCode adapters: opt-in `autoSeedRepo: true` seeds a detached cold repo on
+  `session_start`.
+
+### Memory imports
+
+`cortex import-cogx <dir>` (COGX 0.2, checksummed), `cortex import-mem0 <file>` (Mem0 JSON
+export), `cortex import-v1` (Cortex v1 library). All take `--scope`, `--dry-run` and `--json`.
+
+### Knowledge outputs and policy
+
+- **Living Knowledge Pages** — `cortex_pages` (`GET|POST /v1/pages`,
+  `GET|PATCH /v1/pages/:slug`, `GET /v1/pages/:slug/freshness`). Pages cite their source
+  beliefs, so freshness is inspectable.
+- **Compiled `SKILL.md`** — `cortex_compile_skill` (`GET /v1/skills/compile`,
+  `cortex compile-skill --name … --out SKILL.md --check <artifact.json>`); every compiled
+  claim keeps its lineage and can be re-checked for freshness.
+- **Per-scope ontology** — `cortex_scope_ontology` (`POST|PATCH /v1/scopes/:id` with an
+  `ontology` object, or `ontology: null` to remove). It compiles into the graph extraction
+  prompt and is enforced deterministically on relation writes.
+- **Ephemeral `task` belief kind** — FTS-only, excluded from vectors and re-embedding.
+
+Whenever you connect something, report: what you connected, into which scope, how it stays
+fresh (`autoSyncMinutes` or one-shot), and that an upstream deletion retracts downstream.
+
 ## Credential contract
 
 | Variable / header | Used by | Notes |
@@ -244,6 +373,30 @@ write for `cortex_assert`, `cortex_forget`, `cortex_watch`. A read-only key call
 `cortex_record` on the daemon gets `403 insufficient_role`; a key whose scope allowlist
 excludes the target scope gets `403 scope_forbidden` — neither is a silent no-op. The hub
 canonical `/mcp` requires `reader` for `cortex_recall` and `writer` for every other tool.
+
+## Wiring an agent automatically
+
+Every block below is what `cortex install` writes, so you rarely need to hand-edit:
+
+```bash
+cortex install <claude-code|opencode|openclaw|pi|hermes|all>   # idempotent, deep-merged
+cortex install all --dry-run                                    # planned files + key diffs
+cortex uninstall <claude-code|opencode|openclaw|pi|hermes>      # only Cortex-owned keys
+```
+
+Detect before you ask. `GET <baseUrl>/health` (daemon up? which `capabilities.tier`? which of
+the three lights?), `cortex_sources({ action: "catalog" })` or `GET /v1/connectors` (which
+connector plugins exist and their `required` fields), and `cortex install all --dry-run`
+(which harnesses are on this machine, and exactly what would change). Then ask the user only
+for what a probe cannot answer:
+
+1. A remote daemon: `baseUrl` + a scoped `X-API-Key` (loopback needs none).
+2. A tier upgrade above Tier A: an OpenAI-compatible `baseUrl` + API key + model id per role.
+3. A git repository: vendor, optional self-hosted Instance URL (`http://` LAN or `https://`),
+   repository URL (or browse their repos after a token), and a least-privilege PAT — state the
+   exact scopes and that `read_user` / *User: Read* is **never** required.
+4. A connector: every `required: true` field from its live `configSchema` (Paperless-ngx:
+   instance URL + read-only API token), with optional filters asked as one question.
 
 ## Pi
 
@@ -376,7 +529,12 @@ Any client that speaks stdio works with the same block:
 }
 ```
 
-VS Code uses `"servers"` instead of `"mcpServers"`.
+VS Code uses `"servers"` instead of `"mcpServers"`. Codex CLI uses its own TOML config
+(`~/.codex/config.toml`): an `[mcp_servers.cortex]` table with `command = "npx"` and
+`args = ["-y", "@mocaos/cortex-mcp", "--transport", "stdio", "--db", "..."]`. Cursor,
+Windsurf, Zed and the rest take the `mcpServers` JSON above. `cortex install` covers
+Claude Code, OpenCode, OpenClaw, Pi and Hermes; for anything else, paste the block into that
+client's MCP config — the server, the database path and the scope are the only decisions.
 
 ## Prompt pattern that works
 
@@ -409,3 +567,8 @@ Once connected, phrase work as institutional operations rather than chat:
 | Tools missing in Claude Code | `url` entry without `"type": "http"` | Add the type field |
 | Tools missing in OpenCode | `codemode` left at default true | Set `codemode: false` |
 | Recall always abstains | Writing and reading different scopes | Align the bound scope on both connections |
+| `cortex_sources` is an unknown tool | That daemon predates the operator tools | Use `GET /v1/connectors`, `POST /v1/sources/git/*`, `GET|POST /v1/pages`; upgrade the daemon when convenient |
+| Git token verify says "profile read not granted" | Least-privilege PAT (no `read_user`) | Expected — the token is valid; repository access is proven on connect |
+| `connector_auth_failed` (403) | Paperless-ngx token wrong or revoked | Re-issue a read-only API token in Paperless and re-run `connector_verify` |
+| Connector connect rejects `config` | A `required: true` field is missing | Re-read `cortex_sources({ action: "catalog" })` and send every required field |
+| Git sync stuck, connection locked | Upstream clone hung | `cortex_sources({ action: "git_abort", id })`, then retry |

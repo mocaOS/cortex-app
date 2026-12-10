@@ -1,6 +1,6 @@
 ---
 title: Git and folder feeding
-description: Turn a repository or a Markdown vault into signed, incrementally synced evidence — with automatic retraction when content disappears.
+description: Turn a repository or a Markdown vault into signed, incrementally synced evidence — GitHub, GitLab and Gitea (cloud or self-hosted), Markdown folders, and opt-in connector plugins such as Paperless-ngx, with automatic retraction when content disappears.
 ---
 
 Feeders are how existing knowledge enters Cortex without a human retyping it.
@@ -8,7 +8,7 @@ They chunk structurally, sign every chunk as evidence, diff by deterministic
 chunk id on later runs, and retract what disappeared. They work at Tier 0 with
 no model and no network.
 
-## Git repository
+## Git repositories — GitHub, GitLab and Gitea
 
 ```bash
 cortex init --dir ./.cortex
@@ -27,6 +27,63 @@ State lives at `<git-dir>/cortex-feeders/git-feeder.json`: the last commit and a
 `chunkId -> evidenceId` map. Deleting the state file causes a full re-sync;
 Cortex deduplicates identical content rather than writing duplicates.
 
+Durable repository connections (create, sync, abort, remove) live on the daemon
+instead: `POST /v1/sources/git` accepts `repoUrl`, `vendor`, an optional `baseUrl`
+for a self-hosted instance, `token`, `branch`, `globs`, `wikiEnabled` and
+`autoSyncMinutes`. The same capability is documented with request and response
+shapes in the [REST API guide](/guides/rest-api#git-sources-github-gitlab-and-gitea).
+
+### Cloud forges and self-hosted LAN instances
+
+The vendor is auto-detected from `repoUrl` (`github`, `gitlab` or `gitea`) and can
+be pinned explicitly. A self-hosted instance is named by `baseUrl` — for example
+`https://git.example.org` for GitLab or `https://gitea.lan` for Gitea — and plain
+`http://` is honoured for a forge on the local network, so a LAN GitLab or Gitea
+authenticates exactly as a cloud one does. `sourceUri` follows the vendor
+(`github://owner/repo/path`, `gitlab://namespace/repo/path`, `gitea://owner/repo/path`),
+with GitLab subgroup depth preserved, so `acme/platform/core` never collides with
+another `core` repository.
+
+### Least-privilege tokens
+
+Token verification is deliberately tolerant, because the smallest useful token is
+not the one with profile access. All three providers verify with `GET /user`; a
+fine-grained GitLab token without *User: Read*, a classic GitLab token without
+`read_user`, or a Gitea token without `read:user` answers `403`, which means the
+token **is** authenticated — `verify()` reports it valid, names the login as
+unknown, and lets the first repository call prove access. A `401` is a real
+failure. Token scopes the create form asks for are `read_api` + `read_repository`
+for GitLab, repository read for Gitea, and repo contents for GitHub.
+
+Tokens are encrypted at rest (AES-256-GCM), never returned in a response (only
+`hasToken` and `tokenLast4`), passed to git on the command line as a transient
+`http.extraHeader`, scrubbed from error text, and never written into `.git/config`.
+A forge `401` surfaces to the browser as `403 forge_auth_failed`, so an invalid PAT
+can never log an operator out of `/ui`.
+
+### Wiki, abort and backoff
+
+- `wikiEnabled: true` ingests the repository wiki beside the code:
+  `<repo>.wiki.git` for GitHub, the `/wikis` API for GitLab and `/wiki/pages` for
+  Gitea, as `<prefix>wiki/<slug>.md` with content-SHA-256 incremental skip and
+  retraction.
+- `POST /v1/sources/git/:id/abort` kills an in-flight sync, marks the connection
+  `error` (`"Sync aborted"`), unlocks it immediately and does not advance
+  `lastCommitSha` — so the retry starts from the same honest state.
+- A failed scheduled sync backs off exponentially
+  (`autoSyncMinutes * 2^(failures - 1)`, capped at 24 h) and resets on success.
+- A sync refuses to start while another one runs for the same connection (`409`),
+  so a double-click cannot corrupt the clone.
+
+### Code-as-Graph
+
+Tracked code files matching your `globs` — `.ts`, `.js`, `.py`, `.go`, `.rs` and the
+rest of the Code-as-Graph set — are parsed into a typed code graph
+(`extractCodeGraph`) and rendered as Markdown before ingestion, so imports, symbols
+and calls are queryable as evidence rather than opaque text. Prose and docs still
+go through structural Markdown chunking with tiling verification. Deleting a file
+retracts it through `forgetBySourcePrefix`, leaving zero stale recall hits.
+
 ## Markdown or Obsidian vault
 
 One incremental sync, then exit:
@@ -43,6 +100,35 @@ cortex watch-dir /path/to/vault --scope team:docs
 
 State lives at `<root>/.cortex/folder-feeder.json`. Add `--work-orders` to enqueue
 `extract_graph` orders while feeding.
+
+## Document systems — connector plugins
+
+A document system that is not a filesystem or a forge arrives through a connector
+plugin: a small, dependency-free `ConnectorPlugin<TConfig>` with a declared config
+schema, a verify step and an incremental `fetchDelta` stream. Plugins are opt-in
+and cost zero bytes of RAM and zero startup ms when unused.
+
+The first built-in connector is **Paperless-ngx**:
+
+```bash
+# discover the plugin and its config schema
+curl -s http://127.0.0.1:8787/v1/connectors | jq
+
+# verify a URL and a read-only API token before saving anything
+curl -s -X POST http://127.0.0.1:8787/v1/connectors/paperless-ngx/verify \
+  -H 'content-type: application/json' \
+  -d '{"config":{"baseUrl":"https://paperless.example"},"secrets":{"token":"…"}}'
+```
+
+A Paperless-ngx sync queries `GET /api/documents/?modified__gt=<cursor>` in pages,
+writes each document as `<title>` plus a correspondent/type/tags/date header, stamps
+the upstream created date as `validAt`, and reconciles full ids afterwards: a
+document deleted or untagged in Paperless is retracted by its exact source URI (a
+scoped `forget`, never a substring prefix that could clobber a neighbouring id),
+tombstones included. The same abort, unlock and exponential
+backoff rules as the Git connections apply. See the
+[REST API guide](/guides/rest-api#connector-plugins) for the routes and the config
+fields.
 
 ## What a chunk is
 

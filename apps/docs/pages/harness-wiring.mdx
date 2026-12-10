@@ -3,7 +3,7 @@ title: Harness wiring
 description: Verified one-command installs for Pi, Hermes, OpenClaw, OpenCode V2 and Claude Code — one MCP endpoint, one credential contract.
 ---
 
-Cortex is a memory layer, not a destination. Every harness below talks to the same eight MCP tools over the same endpoint, and every install is one command plus a config entry.
+Cortex is a memory layer, not a destination. Every harness below talks to the same endpoint and the same eight canonical MCP tools — the daemon adds four self-configuration tools on top — and every install is one command plus a config entry.
 
 Start the server once:
 
@@ -176,6 +176,30 @@ Equivalent `opencode.json`:
 ```
 
 `codemode: false` keeps `cortex_recall` and friends directly on the tool list instead of behind code-mode dispatch. Add the skill bundle with `npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a opencode`.
+
+## Cold-repo auto-seed (Pi and OpenCode)
+
+Both native adapters can seed the repository you opened into the scope on
+`session_start`, so a cold agent starts with the codebase already as evidence
+instead of an empty scope. It is **strictly opt-in**:
+
+```ts
+// @mocaos/cortex-pi extension options, or the OpenCode plugin options
+{ autoSeedRepo: true }
+```
+
+- **Default `false`.** With the flag unset nothing is detected, scheduled or
+  written — a memory adapter must never start a surprise repository scan.
+- **Detection is subprocess-free and worktree-aware.** The adapter reads the repo
+  layout from the filesystem (including a linked worktree, where the root is
+  resolved rather than assumed) and names the repo from its remote slug or folder.
+- **The seed is detached.** `session_start` returns immediately; the repository is
+  scanned and ingested in the background through the same governed feeder path
+  (deterministic chunk ids, Code-as-Graph for tracked code files, Ed25519
+  signatures, `forgetBySourcePrefix` for deletions). A failure never fails the
+  session.
+- **A warm repo is skipped.** If the scope already holds active evidence for that
+  repository, the adapter reports `alreadyWarm` and writes nothing.
 
 ## Claude Code
 

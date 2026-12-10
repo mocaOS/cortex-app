@@ -1,6 +1,6 @@
 ---
 title: REST API
-description: The implemented /v1 route surface, request and response envelopes, status-code mapping and the pointer to the generated API reference.
+description: The implemented /v1 route surface — records, recall, graph, multi-forge Git sources, connector plugins (Paperless-ngx), knowledge pages, compiled skills and scope ontology — plus request and response envelopes and status-code mapping.
 ---
 
 Every MCP tool is also a plain HTTP route. The REST surface is the same engine
@@ -60,6 +60,32 @@ separate `X-Curator-Token` credential.
 | `PATCH` | `/v1/sources/github/{id}` | Update branch, globs, token or auto-sync |
 | `POST` | `/v1/sources/github/{id}/sync` | Run one repository sync now |
 | `DELETE` | `/v1/sources/github/{id}` | Delete a connection and its clone |
+| `POST` | `/v1/sources/git/verify` | Test a forge token, vendor and optional instance URL before saving |
+| `POST` | `/v1/sources/git/browse` | List the repositories the token can reach |
+| `GET` | `/v1/sources/git` | List Git connections, filterable by scope and vendor |
+| `POST` | `/v1/sources/git` | Create a GitHub, GitLab or Gitea connection |
+| `GET` | `/v1/sources/git/{id}` | Read one connection |
+| `PATCH` | `/v1/sources/git/{id}` | Update branch, globs, token, interval, wiki or instance URL |
+| `POST` | `/v1/sources/git/{id}/sync` | Run one repository sync now |
+| `POST` | `/v1/sources/git/{id}/abort` | Abort an in-flight sync and unlock the connection |
+| `DELETE` | `/v1/sources/git/{id}` | Delete a connection and its clone |
+| `GET` | `/v1/connectors` | Installed connector plugins and their config schemas |
+| `POST` | `/v1/connectors/{pluginId}/verify` | Verify a connector config and its secrets |
+| `GET` | `/v1/sources/connectors` | List configured connector sources |
+| `POST` | `/v1/sources/connectors` | Create a connector source |
+| `GET` | `/v1/sources/connectors/{id}` | Read one connector source (secrets masked) |
+| `PATCH` | `/v1/sources/connectors/{id}` | Update config, secrets, interval or name |
+| `POST` | `/v1/sources/connectors/{id}/sync` | Run one connector delta sync now |
+| `POST` | `/v1/sources/connectors/{id}/abort` | Abort an in-flight connector sync |
+| `DELETE` | `/v1/sources/connectors/{id}` | Delete a connector source |
+| `GET` | `/v1/pages` | List living knowledge pages in a scope |
+| `POST` | `/v1/pages` | Create a knowledge page |
+| `GET` | `/v1/pages/{slug}` | Read one page plus its Markdown |
+| `PATCH` | `/v1/pages/{slug}` | Apply section-level page deltas |
+| `GET` | `/v1/pages/{slug}/freshness` | Per-section freshness report for one page |
+| `GET` | `/v1/skills/compile` | Compile a scope into a traceable skill document |
+| `GET` | `/v1/scopes/{id}` | Read one scope with its policy and ontology |
+| `PATCH` | `/v1/scopes/{id}` | Update scope policy or attach/clear its ontology |
 | `POST` | `/v1/ingest/batch` | Upload a batch of files (accepted `202`) |
 | `POST` | `/v1/ingest/dir` | Ingest an allowlisted server directory (`202`) |
 | `GET` | `/v1/ingest/status` | One ingest job by id |
@@ -82,7 +108,8 @@ credential.
 
 `GET /v1/documents?scope=&q=&sourceType=&enrichment=&limit=&offset=` groups active
 evidence by `source_uri` and returns real documents — `sourceUri`, `filename`,
-`title`, `sourceType` (`upload` | `github` | `api`), `format`, `chunkCount`,
+`title`, `sourceType` (`upload` | `github` | `gitlab` | `gitea` | `paperless-ngx` |
+`api`), `format`, `chunkCount`,
 `totalBytes` and `recordedAt` — with `total`, `offset` and `limit` for paging.
 `limit` defaults to 50 and is capped at 200.
 
@@ -122,21 +149,142 @@ Reading raw evidence stays available: `GET /v1/evidence?id=<evidenceId>` returns
 one record, and `GET /v1/evidence/by-source?scope=&sourceUri=&limit=` lists the
 active chunks for one source.
 
-## GitHub sources
+## Git sources: GitHub, GitLab and Gitea
 
-Repository connections are first-class. `POST /v1/sources/github` accepts
-`repoUrl` (required), plus optional `scope`, `name`, `branch`, `globs`, `token`
-and `autoSyncMinutes` (`0` means manual only). The token is encrypted at rest and
-never returned; the response reports `hasToken: true` instead.
+Repository connections are first-class and vendor-neutral. `POST /v1/sources/git`
+accepts `repoUrl` (required), `vendor` (`github` | `gitlab` | `gitea`, auto-detected
+from the URL when omitted), `baseUrl` for a self-hosted instance, plus optional
+`scope`, `name`, `branch`, `globs`, `token`, `wikiEnabled` and `autoSyncMinutes`
+(`0` means manual only). When `branch` is omitted the forge's real default branch is
+resolved, fail-open to `main` if the forge is offline. The token is encrypted at
+rest (AES-256-GCM) and never returned; the response reports `hasToken: true` and an
+optional `tokenLast4` instead.
 
-`GET /v1/sources/github` lists connections, `GET`/`PATCH`/`DELETE
-/v1/sources/github/{id}` read, update or remove one, and `POST
-/v1/sources/github/{id}/sync` runs one sync now. A sync clones shallowly into
-`<dataDir>/repos/<id>`, ingests new or changed files as
-`github://<owner>/<repo>/<path>`, forgets deleted files and promotes the new
-Auto-KG layer, returning `filesScanned`, `filesIngested`, `filesForgotten`,
-`evidenceCount` and `commitSha`. Connections with `autoSyncMinutes > 0` are
-picked up by a background scheduler.
+```bash
+# a self-hosted GitLab over plain http on the LAN
+curl -s -X POST http://127.0.0.1:8787/v1/sources/git \
+  -H 'content-type: application/json' \
+  -d '{"repoUrl":"acme/platform/core","vendor":"gitlab",
+       "baseUrl":"http://git.lan","token":"glpat-…","wikiEnabled":true}'
+```
+
+| Call | Purpose |
+| --- | --- |
+| `POST /v1/sources/git/verify` | Test `vendor` + optional `baseUrl` + `token`; a least-privilege `403` counts as valid |
+| `POST /v1/sources/git/browse` | List the repositories the token can reach, with paging |
+| `GET /v1/sources/git?scope=&vendor=` | List connections, filterable by scope and vendor |
+| `POST /v1/sources/git` | Create a connection (`201`), auto-detecting the vendor |
+| `GET /v1/sources/git/:id` | Read one connection |
+| `PATCH /v1/sources/git/:id` | Update branch, globs, token, interval, `wikiEnabled` or `baseUrl` |
+| `POST /v1/sources/git/:id/sync` | Run one sync now |
+| `POST /v1/sources/git/:id/abort` | Abort an in-flight sync and unlock the connection |
+| `DELETE /v1/sources/git/:id` | Delete a connection and its clone (optional `?purgeDocuments=true`) |
+
+A sync clones shallowly into `<dataDir>/repos/<id>`, ingests new or changed files as
+`github://…`, `gitlab://…` or `gitea://…` (GitLab subgroup depth preserved), forgets
+deleted files and promotes the new Auto-KG layer, returning `filesScanned`,
+`filesIngested`, `filesForgotten`, `evidenceCount` and `commitSha`. Code files in
+the globs (`.ts`, `.js`, `.py`, `.go`, `.rs` and the rest of the set) go through
+Code-as-Graph, prose through tiled Markdown chunking. Connections with
+`autoSyncMinutes > 0` are picked up by a background scheduler; a failed scheduled
+sync backs off exponentially up to 24 h and resets on success. Cancelling an
+in-flight sync marks the connection `error` (`"Sync aborted"`), unlocks it at once
+and does not advance `lastCommitSha`.
+
+The GitHub-only aliases `/v1/sources/github`, `/v1/sources/github/:id` and
+`/v1/sources/github/:id/sync` keep working identically, defaulting `vendor` to
+`github` on create. A forge `401` is translated to `403 forge_auth_failed` for
+browser callers, so an expired PAT never logs an operator out of `/ui`.
+
+## Connector plugins
+
+Beyond forges, document and team systems arrive through opt-in connector plugins
+that share one tiny contract (`ConnectorPlugin<TConfig>`): an `id`, a `label`, a
+`configSchema` that drives a generic `/ui` form, `validateConfig`, `verify` and an
+incremental `fetchDelta(config, secrets, cursor, signal)` stream of `upsert` and
+`delete` events. Every plugin writes through `WriteGateway`, so hashes, signatures,
+scope isolation and deletion cascades are identical to any other ingest path.
+
+| Call | Purpose |
+| --- | --- |
+| `GET /v1/connectors` | Available plugins plus each config schema (this is what the `/ui` form reads) |
+| `POST /v1/connectors/:pluginId/verify` | Validate a config and its secrets before saving |
+| `GET /v1/sources/connectors?scope=&pluginId=` | List configured connector sources |
+| `POST /v1/sources/connectors` | Create one (`pluginId`, `config`, `secrets`, `scope`, `name`, `autoSyncMinutes`) |
+| `GET /v1/sources/connectors/:id` | Read one source (secrets masked) |
+| `PATCH /v1/sources/connectors/:id` | Update config, secrets, interval or name |
+| `POST /v1/sources/connectors/:id/sync` | Run one incremental sync now |
+| `POST /v1/sources/connectors/:id/abort` | Abort an in-flight sync and unlock |
+| `DELETE /v1/sources/connectors/:id` | Delete a source (optional `?purgeDocuments=true`) |
+
+**Paperless-ngx** is the built-in reference connector and adds no npm dependency
+(it speaks the Paperless REST API with `fetch`). Its config schema is a
+`baseUrl`, an API `token` secret and optional comma-separated tag, correspondent,
+document-type and storage-path ids. `verify` calls
+`GET /api/documents/?page_size=1`, which works with a read-only API token. A sync
+then pages `GET /api/documents/?ordering=modified&page_size=100&modified__gt=<cursor>`,
+resolves correspondent, type and tag names into structured metadata plus a Markdown
+header, uses the Paperless created date as `validAt`, and completes with a full-id
+reconciliation sweep that retracts documents deleted or untagged upstream by their
+exact source URI — a scoped `forget`, never a substring prefix, so deleting
+`documents/42` can never clobber `documents/420` — with value-keyed tombstones and
+the audit trail included.
+
+Connector sources live in one generic `connector_sources` table, so a new plugin
+needs zero new SQLite tables and zero custom UI boilerplate.
+
+## Living knowledge pages
+
+A knowledge page is a versioned, section-level artifact compiled from beliefs rather
+than a second source of truth. Each page has a `slug`, a `title`, ordered sections
+with `derivedFromIds` and quotes, a monotonically increasing `version`, and a
+freshness report that names every section whose support was retracted, superseded or
+contested.
+
+| Call | Purpose |
+| --- | --- |
+| `GET /v1/pages?scope=` | List the scope's pages with their versions |
+| `POST /v1/pages` | Create a page (`slug`, `title`, `sections[]`) and return the rendered Markdown |
+| `GET /v1/pages/:slug?scope=` | Read one page plus its Markdown rendering |
+| `PATCH /v1/pages/:slug` | Apply section-level delta ops (`upsert_section`, `remove_section`, `rename_title`) |
+| `GET /v1/pages/:slug/freshness` | Per-section freshness: what still stands, what is stale, and why |
+
+Deltas touch only the named sections, bump `version` and append to the belief
+history, so a page edit is a governed write with the same provenance and cascade as
+an assertion.
+
+## Compiled skills
+
+`GET /v1/skills/compile?scope=&name=&description=` compiles a scope's beliefs into a
+traceable skill document. The response carries the compiled skill plus the belief
+ids and quotes behind each instruction; `category`, `version`, `maxBeliefs`,
+`includeContested` and `claimKey` narrow what goes in. The same compiler runs from
+the CLI as `cortex compile-skill`, with `--out` to write `SKILL.md` and `--check` to
+re-verify a committed artifact against the graph.
+
+## Scope ontology
+
+A scope can carry an optional ontology — `entityTypes`, `edgeTypes` and an
+`edgeTypeMap` of `(sourceType, targetType) → allowedPredicates` pair rules, with
+`allowOtherPredicates` defaulting to `true` (unlisted verbs are stored as
+`OTHER:<verb>`). Edge types are canonical uppercase predicates; `synonyms` maps
+surface verbs onto one (`built_by` → `CREATED_BY`). The ontology is attached to the
+scope policy through `PATCH /v1/scopes/:id` and is compiled into the graph-extraction
+prompt, then enforced deterministically on every LLM relation write: an extraction
+that names an unknown type is rejected rather than silently widening the graph.
+`POST /v1/scopes` accepts the same object at creation, `PATCH` with
+`{"ontology": null}` clears it, and `GET /v1/scopes/:id` returns the scope with its
+current ontology.
+
+```bash
+curl -s -X PATCH http://127.0.0.1:8787/v1/scopes/team:docs \
+  -H 'content-type: application/json' \
+  -d '{"ontology":{"schemaVersion":"cortex/ontology@1",
+       "entityTypes":{"Service":{"description":"A deployed service","identityProperties":["name"]}},
+       "edgeTypes":{"DEPENDS_ON":{"description":"Runtime dependency","synonyms":["depends"]}},
+       "edgeTypeMap":[{"sourceType":"Service","targetType":"Service",
+                       "allowedPredicates":["DEPENDS_ON"]}]}}'
+```
 
 ## Scoped API keys
 
@@ -146,9 +294,9 @@ The role fixes the prefix and the permission floor:
 | Role | Prefix | Grants |
 | --- | --- | --- |
 | `read` | `cortex_ro_` | recall, graph, documents, evidence, MCP read tools |
-| `ingest` | `cortex_in_` | read plus record, batch/dir ingest and GitHub sync |
+| `ingest` | `cortex_in_` | read plus record, batch/dir ingest, Git and connector sync |
 | `write` | `cortex_rw_` | ingest plus assert, forget, work, watches, scopes |
-| `admin` | `cortex_ad_` | write plus key CRUD, approvals, GitHub connection CRUD, verification |
+| `admin` | `cortex_ad_` | write plus key CRUD, approvals, Git and connector connection CRUD, verification |
 
 The raw secret is returned once at creation (`201 { key, record }`); only its
 SHA-256 hash is stored. `record` carries `id`, `name`, `keyPrefix`, `role`,

@@ -1,6 +1,6 @@
 ---
 title: CLI reference
-description: Every cortex verb, its flags and exit codes — init, install, serve, record, recall, assert, forget, governance, feeders and sync.
+description: Every cortex verb, its flags and exit codes — init, install, serve, record, recall, assert, forget, governance, feeders, COGX/Mem0 importers, the skill compiler and sync.
 ---
 
 The `cortex` binary is the whole product in one executable: onboarding, the local
@@ -53,6 +53,9 @@ how harnesses hand Cortex a structured payload.
 | `watch-dir <dirPath>` | Feed a directory once or continuously | `--once`, `--work-orders` |
 | `export-md <outDir>` | Export the scope as an OKF v0.2 Markdown vault | `--scope` |
 | `import-v1 <zipOrDir>` | Import a Cortex v1 library losslessly | `--dry-run`, `--include-collections` |
+| `import-cogx <dir>` | Import a COGX 0.1/0.2 archive as signed evidence, checksums validated first | `--scope`, `--dry-run`, `--no-verify-checksums`, `--require-checksums`, `--on-tamper abort\|skip` |
+| `import-mem0 <file>` | Import a Mem0 export or history log as signed evidence | `--scope`, `--dry-run`, `--json` |
+| `compile-skill` | Compile a scope's beliefs into a traceable `SKILL.md` | `--name`, `--description`, `--scope`, `--out`, `--check`, `--category`, `--skill-version`, `--max-beliefs`, `--include-contested`, `--claim-key` |
 | `sync` | Live bidirectional HTTP sync with a peer daemon | `--peer`, `--direction`, `--since-seq`, `--api-key` |
 | `health` | One-shot daemon health check | `--json` |
 
@@ -190,6 +193,45 @@ cortex sync --peer http://127.0.0.1:8788 --direction both
 The feeders chunk structurally, diff by deterministic chunk id, and retract
 evidence for content that disappeared. See
 [git and folder feeding](/examples/git-and-folder-feeding).
+
+### Importers: COGX and Mem0
+
+```bash
+cortex import-cogx ./cogx-archive --scope team:docs
+cortex import-mem0 ./mem0-export.json --scope team:docs
+```
+
+`import-cogx` validates the manifest, the archive version and every record
+checksum **before the first write**, so a rehearsal is `--dry-run` and a tampered
+archive never lands half-imported. `--no-verify-checksums` accepts an archive
+without checksums, `--require-checksums` refuses one that lacks them, and
+`--on-tamper abort|skip` decides whether a bad record fails the import or is
+skipped and reported. `import-mem0` accepts a Mem0 export object, a bare memories
+array or a history log, writes each memory as evidence, and reports what it
+imported, skipped or deduplicated.
+
+Both importers write through the same governed path as `record`: deterministic
+content hashes, Ed25519 signatures, scope isolation and the audit chain apply, so an
+imported memory is indistinguishable from, and as retractable as, any other
+evidence.
+
+### Compiled skills
+
+```bash
+cortex compile-skill --name deploy-runbook \
+  --description "How this team deploys" \
+  --scope team:docs --out SKILL.md
+```
+
+`compile-skill` turns a scope's standing beliefs into a `SKILL.md` whose every
+instruction cites the belief ids and quotes behind it. `--category`,
+`--skill-version`, `--max-beliefs`, `--include-contested` and repeated
+`--claim-key` narrow what is compiled; `--out` writes the file, and without it the
+rendered skill is the human output. `--check <path>` re-verifies a previously
+written artifact (raw JSON or the `--json` envelope) against the live graph and
+exits non-zero when the graph moved — which is how a committed skill stays honest
+instead of drifting. The same compiler is available over HTTP as
+`GET /v1/skills/compile`.
 
 ### `worker`
 

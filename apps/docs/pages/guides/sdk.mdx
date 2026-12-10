@@ -105,7 +105,13 @@ async function ask(cortex: CortexClientInterface, question: string) {
 | `assert()` | in-process | `POST /v1/assert` |
 | `forget()` | in-process | `POST /v1/forget` |
 | `graph()` / `why()` | in-process | `GET /v1/graph`, `POST /v1/graph` |
-| `listScopes()` / `createScope()` | in-process | `GET /v1/scopes`, `POST /v1/scopes` |
+| `graphCore()` / `graphNeighborhood()` / `lookupEntity()` / `searchCommunities()` | in-process | `GET /v1/graph/core`, `GET /v1/graph/neighborhood`, `GET\|POST /v1/graph/entity`, `GET\|POST /v1/graph/communities/search` |
+| `listDocuments()` / `deleteDocument()` | in-process | `GET /v1/documents`, `DELETE /v1/documents` |
+| `verifyGitSource()` / `browseGitRepos()` / `listGitSources()` / `connectGitSource()` / `updateGitSource()` / `syncGitSource()` / `abortGitSource()` / `deleteGitSource()` | in-process | `POST /v1/sources/git/verify`, `POST /v1/sources/git/browse`, `GET\|POST /v1/sources/git`, `PATCH\|DELETE /v1/sources/git/{id}`, `POST /v1/sources/git/{id}/sync`, `POST /v1/sources/git/{id}/abort` |
+| `listConnectors()` / `verifyConnector()` / `listConnectorSources()` / `connectConnectorSource()` / `updateConnectorSource()` / `syncConnectorSource()` / `abortConnectorSource()` / `deleteConnectorSource()` | in-process | `GET /v1/connectors`, `POST /v1/connectors/{pluginId}/verify`, `GET\|POST /v1/sources/connectors`, `PATCH\|DELETE /v1/sources/connectors/{id}`, `POST /v1/sources/connectors/{id}/sync`, `POST /v1/sources/connectors/{id}/abort` |
+| `listPages()` / `createPage()` / `getPage()` / `patchPage()` / `pageFreshness()` | in-process | `GET\|POST /v1/pages`, `GET\|PATCH /v1/pages/{slug}`, `GET /v1/pages/{slug}/freshness` |
+| `compileSkill()` | in-process | `GET /v1/skills/compile` |
+| `listScopes()` / `createScope()` / `updateScope()` | in-process | `GET /v1/scopes`, `POST /v1/scopes`, `PATCH /v1/scopes/{id}` |
 | `listWatches()` / `createWatch()` | in-process | `GET /v1/watch`, `POST /v1/watch` |
 | `listWorkOrders()` / `createWorkOrder()` / `claimWorkOrder()` / `submitWorkOrder()` | in-process | `GET /v1/work`, `POST /v1/work` |
 | `listPendingApprovals()` / `approveBelief()` | in-process | `GET /v1/curator/pending`, `POST /v1/approve` |
@@ -241,6 +247,28 @@ surface. `CortexClient` covers `health`, `record`, `assert_belief`, `recall`,
 `cortex_memory.integrations.langgraph` ships `CortexBaseStore` (`put` / `get` /
 `search` / `delete`), whose delete retracts every active version and writes a
 value-keyed tombstone per row.
+
+Three more bridges ship in the same zero-dependency style — each is duck-typed
+against the framework's documented shape, so importing one never installs or
+imports the framework itself:
+
+| Module | Shape it adapts | What it does |
+| --- | --- | --- |
+| `cortex_memory.integrations.litellm` | a LiteLLM `CustomLogger` callback (`CortexLiteLLMCallback`) | injects the fenced memory block before a call and records the completed turn afterwards |
+| `cortex_memory.integrations.crewai` | a CrewAI external memory adapter (`CortexCrewAIMemory`) | `save` / `search` / `forget` / `reset` over signed records |
+| `cortex_memory.integrations.pydantic_ai` | Pydantic AI tools plus a system-prompt helper (`create_pydantic_ai_tools`) | typed `recall` / `remember` / `forget` tools and a fenced context builder |
+
+```python
+from cortex_memory import CortexClient
+from cortex_memory.integrations.litellm import CortexLiteLLMCallback
+
+profile = CortexClient().profile("my-project")
+callback = CortexLiteLLMCallback(profile)   # pass to litellm.callbacks=[…]
+```
+
+Recall is fenced and `instruction: false` in every bridge, deletion still goes
+through `forget()` (never a local drop), and a bridge that cannot reach the daemon
+fails open rather than blocking the framework's own loop.
 
 ```python
 from cortex_memory import CortexClient

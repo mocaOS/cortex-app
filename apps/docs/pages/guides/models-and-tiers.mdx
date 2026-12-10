@@ -1,6 +1,6 @@
 ---
 title: Models and tiers
-description: The 4-tier modular ladder (A to D), the three-light stack indicator, five-variable provider configuration, the measured Wave 28 clean uncached 7-suite benchmark with its tradeoffs, the query-adaptive confidence router and its calibration, and the model-role contracts behind each tier.
+description: The 4-tier modular ladder (A to D), the three-light stack indicator, five-variable provider configuration, the measured clean uncached 7-suite benchmark with its tradeoffs, the query-adaptive confidence router and its calibration, and the model-role contracts behind each tier.
 ---
 
 Cortex is one engine with four configurations of trust, not four products. The
@@ -274,8 +274,8 @@ the modern names win when both are set.
 
 All four tiers run the identical frozen slices on the same engine and the same
 hardware record — scale `standard`, **280 queries across 1,776 documents in seven
-frozen suites**, five frozen in Wave 27 and two added in Wave 28 to measure the
-separation the five-suite composite hides. The numbers below are the clean
+frozen suites**, the five 5-core suites plus two separation suites added to
+measure what the five-suite composite hides. The numbers below are the clean
 uncached run (`--scale standard --cache-off --rerank-prefix`). `--cache-off` disables the
 durable **disk L2** cache, so no vectors survive from one run to the next; repeated texts
 inside a single run are still answered from that run's in-memory **L1**, which is shared
@@ -288,7 +288,7 @@ where v1's plain search still leads, and its `standard` closure where v2 wins by
 `+3.85` nDCG@10 on 60 queries — see [v1 vs v2](/v1-vs-v2); the `standard`-scale block below is
 v2 only, because there is no standard-scale v1 ladder yet.
 
-Wave 27 and Wave 28 changed retrieval and indexing only: the five frozen slices are
+High-signal retrieval and query-adaptive graph control changed retrieval and indexing only: the five frozen slices are
 byte-identical, and every lever is additive beside the record — an evidence row,
 its `content_hash` and its Ed25519 signature are never rewritten by indexing. So a
 delta is a model-role and lever delta, never a data delta. The measured run used
@@ -304,10 +304,10 @@ these public open-weight models:
 Only model names are recorded, never a URL, host, IP or key. The run reports
 **zero forbidden hits** and **zero provider errors** at all four tiers.
 
-### What Wave 28 changed
+### What the query-adaptive release changed
 
-Wave 27 made Tier D more than run-to-run noise but still paid its graph price on
-every query: `+2.19` composite over Tier C for 2.4x the latency. Wave 28 does two
+High-signal retrieval made Tier D more than run-to-run noise but still paid its graph price on
+every query: `+2.19` composite over Tier C for 2.4x the latency. The query-adaptive release does two
 jobs at once, and both are gated by a structural property of the request or the
 record — never by a suite, query or fixture name:
 
@@ -335,12 +335,12 @@ per-query traversal control (arXiv:2609.11065), semantic-gain complementarity
 relation-grounded evidence links (arXiv:2609.29695) and conformal evidence sets
 (arXiv:2612.09862) — and no lever is gated by a dataset name.
 Evidence immutability, scope isolation and the `forget()` cascade are invariants of
-the wave, not tradeoffs of it.
+the release, not tradeoffs of it.
 
-### What Wave 27 changed
+### What high-signal retrieval changed
 
-The previous wave left Tier D only `+1.12` points above Tier C — inside run-to-run
-spread, and therefore no reason to spend ingest compute. Wave 27 shipped nine
+The earlier baseline left Tier D only `+1.12` points above Tier C — inside run-to-run
+spread, and therefore no reason to spend ingest compute. High-signal retrieval shipped nine
 general retrieval and indexing levers instead of a tenth ranker, and every tier
 moved: composite `60.45 → 68.10` (A), `62.24 → 72.81` (B), `75.04 → 85.85` (C)
 and `76.16 → 88.04` (D), still strictly monotonic. Each lever is gated by a
@@ -378,13 +378,13 @@ The normative form of each lever, its reason codes and the positive control that
 must fail when it is disabled are in
 [`docs/v2/15-HIGH-SIGNAL-RETRIEVAL-AND-PROPOSITION-GRAPH.md`](/reference/specifications).
 Evidence immutability, scope isolation and the `forget()` cascade are invariants
-of the wave, not tradeoffs of it.
+of the release, not tradeoffs of it.
 
 ### Headline matrix
 
-Composite (5-core) = 100 × mean of the five frozen Wave 27 suite scores, so it
-stays apples-to-apples with the previous wave; the all-suite composite adds the
-two Wave 28 suites. Δ is percentage points versus Tier A.
+Composite (5-core) = 100 × mean of the five frozen 5-core suite scores, so it
+stays apples-to-apples with the earlier baseline; the all-suite composite adds the
+two separation suites. Δ is percentage points versus Tier A.
 
 | Tier | Lights | Composite (5-core) | Composite (all suites) | Δ vs A | Ingest | Enrich | Query p50 / p95 | Forbidden hits |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -421,7 +421,7 @@ documents, and `crossdoc_synthesis` is
 96 documents.
 
 **Honest labeling:** `multihop_hidden_bridge` and `crossdoc_synthesis` are
-Cortex-authored Wave 28 separation suites, not external vendor claims. They exist
+Cortex-authored separation suites, not external vendor claims. They exist
 because a five-suite composite can be carried entirely by the suites where a graph
 is not required. They were frozen with a content hash and split metadata before
 any lever was measured, and no lever is gated by their name.
@@ -497,7 +497,7 @@ different answer, it is the same answer with the graph switched off.
 
 `τ` is calibrated on the dev slice, frozen before the verification run, and
 exposed as `routerTau` on `CortexEngineOptions` with a per-request override on
-`RecallRequest`; `routerTau = 0` means "always fast" and reproduces the pre-wave
+`RecallRequest`; `routerTau = 0` means "always fast" and reproduces the pre-router
 list exactly, which is the ablation switch. The sweep uses warm snapshots, so it
 isolates the routing decision from embedding cost:
 
@@ -511,7 +511,7 @@ isolates the routing decision from embedding cost:
 
 `0.55` is the default because the 5-core composite can be carried by suites the
 graph does not need, while the block and per-hop numbers are not. A τ change is
-its own wave with its own positive controls, never a suite knob.
+its own measured revision with its own positive controls, never a suite knob.
 
 ### Separation per hop depth
 
@@ -560,13 +560,12 @@ where Tier C's dense shortlist is already strong. The suite primary is a wash
   The retraction invariant holds: **zero forbidden hits at all four tiers**.
 - **Escalation is not free.** 41.4% of Tier D queries escalate and pay p50
   `3,155.9 ms` / p95 `4,147.2 ms`; the tier's overall p50 `1,085.2 ms` is
-  `1.9×` Tier C's `567.6 ms`. What changed in Wave 28 is that the other 58.6%
+  `1.9×` Tier C's `567.6 ms`. What changed in the query-adaptive release is that the other 58.6%
   do not.
 - **Community summary quality is 0 at A, B and C because those tiers run no LLM
   enrichment.** It is measured, not assumed.
-- **Tier A's cross-lingual `0.383` is the binding tier-A suite.** The Wave 28
-  Tier A target was sized to evidence engineering, not to a dense model Tier A
-  does not have.
+- **Tier A's cross-lingual `0.383` is the binding tier-A suite.** The Tier A
+  target was sized to evidence engineering, not to a dense model Tier A does not have.
 
 ### Enriched graph richness
 
@@ -625,7 +624,7 @@ same-model evidence against v1 is on [v1 vs v2](/v1-vs-v2), including the BEIR
 ### Reproduce it
 
 ```bash
-# the verified Wave 28 ladder: clean, uncached, rerank prefix on
+# the verified query-adaptive ladder: clean, uncached, rerank prefix on
 bun run evals/tier-ladder/src/run.ts --scale standard --cache-off --rerank-prefix
 
 # τ calibration sweep on the dev slice (warm snapshots)
@@ -634,7 +633,7 @@ bun run evals/tier-ladder/src/run.ts --scale standard --router-tau 0.50
 # hermetic, deterministic transports, zero sockets
 bun run evals/tier-ladder/src/run.ts --mock
 
-# per-request lever ablation: turn one Wave 28 lever off and re-score the same slices
+# per-request lever ablation: turn one query-adaptive lever off and re-score the same slices
 bun run evals/tier-ladder/src/run.ts --scale standard --ablate L6
 ```
 
@@ -643,12 +642,12 @@ URLs, IPv4 literals and key-shaped strings before declaring the run clean. Every
 suite prints its split hash as the reproducibility receipt, and every loss is
 printed rather than summarized away.
 
-**Conformance and env budget.** The same wave runs `41/41` conformance checks with
+**Conformance and env budget.** The same release runs `41/41` conformance checks with
 `41/41` positive controls, including `poison.schema_bridge_isolation` (an
 `untrusted_external` chunk cannot bridge a multi-hop path at more than `0.1×`
 weight and cannot contaminate a community summary). The strict `arch.env_budget`
-stays `≤ 24` `CORTEX_*` variables with **zero new** `CORTEX_*` variables in Wave
-28: every router and evidence-set option lives on a typed object with a
+stays `≤ 24` `CORTEX_*` variables with **zero new** `CORTEX_*` variables in the
+query-adaptive release: every router and evidence-set option lives on a typed object with a
 calibrated default — see [configuration](/reference/configuration).
 
 ## Model-role contracts

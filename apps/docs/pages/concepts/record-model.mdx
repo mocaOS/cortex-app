@@ -59,7 +59,7 @@ Manufactured corroboration is a named laundering channel: five chunks of one doc
 
 ## Belief
 
-A belief is a labelled hypothesis, not a fact — regardless of standing. Six kinds share one lifecycle and differ in payload and in what counts as a citation:
+A belief is a labelled hypothesis, not a fact — regardless of standing. Eight kinds share one lifecycle and differ in payload and in what counts as a citation:
 
 | Kind | Payload | Must cite |
 | --- | --- | --- |
@@ -69,6 +69,14 @@ A belief is a labelled hypothesis, not a fact — regardless of standing. Six ki
 | `procedure` | trigger, steps, artifacts | one evidence per non-obvious step |
 | `summary` | text, covered evidence ids | every non-obvious sentence traceable to a cited parent |
 | `community` | name, members, text | one evidence per member claim |
+| `instruction` | text | the evidence that states it |
+| `task` | text | optional — it is a short-lived to-do |
+
+`task` is deliberately **ephemeral and lexical-only**: it is stored in the belief
+table and in FTS5, so recall finds it by keyword, but it never receives a dense
+vector and is never re-embedded. A short-lived task therefore cannot pollute
+semantic recall or add cost to a `POST /v1/reembed` backfill, while still being
+auditable and retractable like every other belief.
 
 The stored belief record carries:
 
@@ -109,6 +117,25 @@ Every derived artifact carries edges: `summary → evidence[]`, `community → e
 
 Completeness is not optional. MemoRepair reports that dropping **1%** of edges already leaks **17.7%** of invalidated memory.
 
+## Living knowledge pages
+
+A knowledge page is the human-readable projection of a slice of that DAG, not a
+second store. A page is addressed by `(scope, slug)` and is assembled from live
+beliefs: each section carries `derivedFromIds` and verbatim quotes, and the page
+itself carries a monotonic `version`.
+
+- **Section-level edits.** `PATCH /v1/pages/:slug` applies explicit delta ops —
+  `upsert_section`, `remove_section`, `rename_title` — so a page edit touches only
+  the named sections, bumps `version` and appends to belief history. There is no
+  whole-page overwrite.
+- **Freshness, not vibes.** `GET /v1/pages/:slug/freshness` walks the same
+  derivation edges and reports per section what still stands, what was retracted or
+  superseded, and which competing value now exists — before a reader trusts the
+  page.
+- **Correction cascades reach pages.** A `forget()` that retracts a section's only
+  support makes that section stale in the freshness report; a section with
+  independent support survives, exactly as a belief does.
+
 ## The correction cascade
 
 `forget(target, signer)` runs in one transaction, in a fixed order:
@@ -146,6 +173,8 @@ Every mutation — MCP tool, SDK, CLI, Markdown import, work-order submit, repli
 | work-order result | `submitWorkOrder` |
 | replica ingest | `importSyncBundle` |
 | v1 import | `importV1Library` |
+| COGX / Mem0 import | `recordEvidence` per imported record |
+| forge or connector sync | `recordEvidenceBatch` for new and changed items, `forget` / `forgetBySourcePrefix` for deletions |
 
 `recordEvidence` performs tombstone check, canonicalise → hash → encrypt → sign, then the row, entity links, per-record key and chained audit entry in **one** SQLite transaction; FTS and vectors are written for the same record. Commit is the readability event; there is no background indexer between the write and the read.
 

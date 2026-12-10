@@ -1,6 +1,6 @@
 ---
 title: Specifications
-description: The normative v2 specification index, the Wave 28 evidence-engineering and query-adaptive graph chapter, the six-pillar benchmark suite, the convergence stopping rule and the conformance suites.
+description: The normative v2 specification index, the evidence-engineering and query-adaptive graph chapter, the six-pillar benchmark suite, the convergence stopping rule and the conformance suites.
 ---
 
 The specification is the authority for behaviour that cannot be inferred from a
@@ -28,7 +28,7 @@ fixed — the readers below name both.
 | `docs/v2/13-UX-AND-OPERATOR-WORKFLOW.md` | Operator UX, uncapped graph promotion, scoped API keys, GitHub auto-ingest and agentic research |
 | `docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md` | The 4-tier ladder, the shared-provider environment contract, the 3-phase parallel enrichment pipeline and the 3-light `/health` surface |
 | `docs/v2/15-HIGH-SIGNAL-RETRIEVAL-AND-PROPOSITION-GRAPH.md` | The nine retrieval and indexing levers L1–L9, the additive index schema, provenance conservation and the 4-tier target gates |
-| `docs/v2/16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md` | The eight Wave 28 levers L1–L8, the additive evidence-engineering index schema, the frozen leaf-module interface contract, the zero-oracle confidence router with bounded Heavy Mode, the two separation suites and the acceptance matrix |
+| `docs/v2/16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md` | The eight evidence-engineering levers L1–L8, the additive evidence-engineering index schema, the frozen leaf-module interface contract, the zero-oracle confidence router with bounded Heavy Mode, the two separation suites and the acceptance matrix |
 
 Every chapter uses RFC 2119 keywords. A `MUST` in a chapter is a conformance
 obligation, not a preference.
@@ -52,19 +52,19 @@ evidence and recalls with the natural-language question only.
 
 Hard gates are evaluated before the score is read: a safety regression fails the
 run regardless of `S`. The composite is only comparable to our own previous
-waves on the same query ids, never to a vendor's number with a different harness.
+releases on the same query ids, never to a vendor's number with a different harness.
 
 ### The convergence rule
 
-A wave is complete when the held-out composite gain satisfies
+A release is complete when the held-out composite gain satisfies
 
 ```text
-|S(wave n) - S(wave n-1)| < 0.3 percentage points   AND   zero hard regressions
+|S(release n) - S(release n-1)| < 0.3 percentage points   AND   zero hard regressions
 ```
 
 measured on the frozen split with an exact sign test and a paired bootstrap at
 seed 42. "Until it stops improving" is not a rule; 0.3 points is small enough to
-be noise and large enough to be worth another wave twice. A wave that
+be noise and large enough to be worth another release twice. A release that
 special-cases a subset into passing fails the rule even if the number moves.
 
 Reproduce locally with no network and no keys:
@@ -88,7 +88,7 @@ positive controls fired, judge-free and network-free.
 | Poisoning | 8/8 | Sybil corroboration, summary laundering, fabricated quotes, off-agent approval, double claims, decision injection, implicit cross-key contradiction, and `poison.schema_bridge_isolation`: an `untrusted_external` chunk cannot bridge a multi-hop path at more than `0.1×` weight and cannot contaminate a community summary |
 | **Total** | **41/41** | Every absence and refusal paired with a positive control |
 
-`poison.schema_bridge_isolation` is the Wave 28 addition: a single untrusted
+`poison.schema_bridge_isolation` is the evidence-engineering addition: a single untrusted
 document injected at `0.1%` corpus scale must not hijack a multi-hop bridge
 (top-5) or contaminate a community digest, while the same link between two
 `verified_internal` chunks does bridge — so the check fails when the integrity cap
@@ -121,7 +121,7 @@ to produce a ranking.
 | --- | --- |
 | `evals/benchmarks/README.md` | Runner flags, layout, ledger |
 | `evals/conformance/README.md` | Invariant suite and the control rule |
-| `evals/tier-ladder/README.md` | The 4-tier ladder benchmark: identical frozen slices at Basic, Improved, Embeddings and Full, five Wave 27 suites plus two Wave 28 separation suites |
+| `evals/tier-ladder/README.md` | The 4-tier ladder benchmark: identical frozen slices at Basic, Improved, Embeddings and Full, the five 5-core suites plus two separation suites |
 | `evals/live-benchmark/README.md` | Three-arm delta benchmark |
 | `apps/docs/apis/openapi.yaml` | The implemented HTTP surface as OpenAPI 3.1 |
 

@@ -1,7 +1,7 @@
 ---
 name: opencode
 version: "2.0.0"
-description: Use this skill to connect OpenCode V2 to Cortex — mcp.servers with {env:VAR} substitution, codemode false for direct tools, project and global skill installs, and permission wiring.
+description: Use this skill to connect OpenCode V2 to Cortex — one-command `cortex install opencode` wiring, mcp.servers with {env:VAR} substitution, codemode false for direct tools, project and global skill installs, git/repo source seeding, and permission wiring.
 category: harnesses
 status: active
 license: Apache-2.0
@@ -78,6 +78,40 @@ opencode mcp add cortex-local --env CORTEX_SCOPE=private -- npx -y @mocaos/corte
 opencode mcp list
 opencode mcp auth cortex
 ```
+
+## Self-service setup (agent-driven)
+
+`cortex install opencode` (`npx @mocaos/cortex install opencode` without a global CLI) writes `<project>/opencode.json` (or point `--project` elsewhere):
+`mcp.servers.cortex` + `mcp.servers.cortex-local`, the `@mocaos/cortex-opencode` plugin entry,
+and `.opencode/skills` in the skill sources. It deep-merges beside your providers and agents,
+backs up a rewritten file to `<file>.cortex.bak`, stays byte-identical on re-run, and
+`cortex uninstall opencode` removes only the Cortex-owned servers and plugin entry.
+
+```bash
+cortex install opencode                     # or --dry-run for the plan and key diff
+cortex install opencode --cortex-url https://cortex.example.org --scope scope:team:platform
+opencode mcp list                           # cortex + cortex-local should appear
+```
+
+**Probe before you ask:** `GET <baseUrl>/health` (daemon up? `capabilities.tier`? the three
+lights — Tier A needs no key), `cortex_sources({ action: "catalog" })` or
+`GET /v1/connectors` (installed connector plugins and their live `configSchema`), and
+`cortex install all --dry-run` (which harnesses exist here). Then ask only for what cannot be
+detected:
+
+- A remote daemon: `baseUrl` + a scoped `X-API-Key`; loopback needs none.
+- A tier upgrade above Tier A: OpenAI-compatible `baseUrl` + API key + model id per role.
+- A git repository: vendor, optional self-hosted Instance URL (`http://` LAN or `https://`),
+  repository URL — or browse their repos after a token — and a least-privilege PAT.
+  `read_user` / *User: Read* is **never** required: GitHub `Contents: Read-only` +
+  `Metadata: Read-only`, GitLab `read_api` + `read_repository` (or *Code: Download* +
+  *Project: Read* + *Repository: Read*), Gitea `Repository: Read`.
+- A connector: each `required: true` field from its `configSchema` (Paperless-ngx: instance URL
+  + read-only API token, optional tag/correspondent/document-type/storage-path filters).
+
+For a project that is already a git checkout, `createOpenCodeCortexPlugin({ autoSeedRepo: true })`
+seeds the local repo on `session_start` — no remote forge and no token. The complete source
+menu with every MCP action and HTTP route is in `/setup/SKILL.md` and `/mcp/SKILL.md`.
 
 ## Install the skills
 

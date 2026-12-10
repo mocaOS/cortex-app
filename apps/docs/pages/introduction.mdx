@@ -28,6 +28,43 @@ npx @mocaos/cortex serve     # MCP + HTTP + /ui on http://127.0.0.1:8787
 
 There is no Docker, no Neo4j, no mandatory server-side model and no API key on loopback.
 
+## Self-hosted, open source, and only as heavy as what you enable
+
+Cortex v2 is pure open-source, self-hosted infrastructure: no hosted control plane, no
+multi-tenant billing, no telemetry. The baseline is one Bun/Node process over one embedded
+SQLite file — Tier A, zero API keys, zero mandatory external services, zero added
+dependencies.
+
+The footprint is **dynamic**: it grows only when an operator explicitly enables a capability,
+never as a baseline tax.
+
+| Enable | What is added | What stays exactly as it was |
+| --- | --- | --- |
+| Tier B / C / D | one GPU rerank hop, dense vectors, or parallel LLM graph enrichment, each only when its role endpoint is configured | the process, the SQLite schema, the signed evidence and every existing record |
+| A Git forge (GitHub, GitLab, Gitea) | a shallow clone plus a connection row, on a cadence you set | recall, the graph readers and every scope that is not that connection's |
+| A connector plugin (for example Paperless-ngx) | one `connector_sources` row and the plugin's own fetch loop | the engine, the schema and every prior derivation — an unused plugin costs zero bytes of RAM and zero startup ms |
+
+Every connector and forge writes through the same `WriteGateway` door
+(`recordEvidence` / `recordEvidenceBatch`, with retraction through
+`forget` / `forgetBySourcePrefix`), so deterministic
+content hashes, Ed25519 provenance, scope isolation and value-keyed deletion cascades hold
+for imported knowledge exactly as they do for a manual `record`. Disabling a connector
+leaves the engine, the schema and the existing signed evidence intact.
+
+## Live primitives
+
+The current shape in one table; each row links to the page that documents it end to end.
+
+| Primitive | What it does | Where |
+| --- | --- | --- |
+| Multi-forge Git | GitHub, GitLab and Gitea — cloud or self-hosted LAN over `http://`/`https://`; least-privilege PATs, GitLab subgroups, optional wiki ingestion, abort/unlock and Code-as-Graph for `.ts/.js/.py/.go/.rs` | [Git and folder feeding](/examples/git-and-folder-feeding), [REST API](/guides/rest-api) |
+| Connector plugins | `ConnectorPlugin<TConfig>`, schema-driven discovery at `GET /v1/connectors`, and the built-in Paperless-ngx connector with incremental `modified__gt` sync, `validAt` and deletion/untag retraction | [REST API](/guides/rest-api) |
+| Living knowledge pages | versioned, section-level pages compiled from beliefs, with a freshness report per page | [REST API](/guides/rest-api) |
+| Traceable skills | `cortex compile-skill` turns a scope's beliefs into a signed `SKILL.md` with citations | [CLI reference](/guides/cli) |
+| Scope ontology | a per-scope typed entity/edge vocabulary enforced on every LLM relation write | [REST API](/guides/rest-api) |
+| Importers | `cortex import-cogx` and `cortex import-mem0` bring a COGX archive or a Mem0 export in as signed evidence | [CLI reference](/guides/cli) |
+| Framework bridges | Python drop-ins for OpenAI Agents, LangGraph, LiteLLM, CrewAI and Pydantic AI | [SDK](/guides/sdk) |
+
 ## Architecture
 
 Everything runs in one process over one embedded SQLite file. Five layers, one direction of dependency: a layer reads the one below it and writes it only through the accountability plane.
@@ -115,13 +152,13 @@ problem shows up:
 ## Measured, not claimed
 
 The six-pillar public benchmark ships in the tree (`evals/benchmarks`), runs offline at Tier 0,
-and keeps its own ledger. Six measured waves on the frozen test split converged from **76.65 to
+and keeps its own ledger. Six measured benchmark rounds on the frozen test split converged from **76.65 to
 84.43** under a stopping rule of 0.3 points, with zero forbidden hits, zero cross-tenant leaks
-and a valid audit chain at every wave. The same six pillars on a live 4-model neural stack score
+and a valid audit chain at every round. The same six pillars on a live 4-model neural stack score
 **91.81 / 100** — P6 governance 1.000 (GateMem, MPBench and EN↔DE cross-lingual all 100%), P3
 long-horizon memory 0.945, P2 BEIR SciFact 0.878 with 92% Recall@10.
 
-The report is written by the runner, not by hand: per-wave verdicts, paired 95% CIs and the
+The report is written by the runner, not by hand: per-round verdicts, paired 95% CIs and the
 frozen manifest hash live beside the code, so a change in the numbers is a change in the diff.
 The v1 → v2 arm is measured the same way, with the same model identities on both sides and the
 frozen v1 build as the baseline — see [v1 vs v2](/v1-vs-v2).
@@ -133,7 +170,7 @@ The scope is as deliberate as the feature list.
 - **No server-side generative model is required.** With no endpoint configured, the engine opens zero sockets. Compilation is work your agents do, priced on your terms and stamped on every belief as `builder.model` + `builder.endpoint`.
 - **No silent overwrite.** Beliefs are superseded, contested or retracted; history stays queryable and dissent stays visible.
 - **No confident guess.** An empty scope returns `status: "nothing_known"` with a reason code, not a low-similarity hallucination.
-- **No app host.** Builders vibecode around the API; the eight tools are the whole runtime surface.
+- **No app host.** Builders vibecode around the API; the eight composable tools (plus four daemon-side self-configuration tools) are the whole runtime surface.
 
 ## Where to go next
 
