@@ -1,5 +1,5 @@
 /**
- * Default connector registry: all nine built-in connectors, one catalogue.
+ * Default connector registry: all thirteen built-in connectors, one catalogue.
  *
  * The registry is the single source of truth for the operator UI (`/ui`), the
  * HTTP surface (`GET /v1/connectors`) and the MCP tools. If a built-in plugin
@@ -16,17 +16,21 @@ import { createDefaultConnectorRegistry } from "../src/index.ts";
 const EXPECTED_PLUGIN_IDS = [
   "dropbox",
   "gdrive",
+  "linear",
   "nextcloud",
+  "notion",
   "onedrive",
   "paperless-ngx",
+  "s3",
   "sharepoint",
+  "slack",
   "web-crawl",
   "webdav",
   "youtube",
 ] as const;
 
 describe("createDefaultConnectorRegistry", () => {
-  test("lists all nine built-in connectors sorted by id", () => {
+  test("lists all thirteen built-in connectors sorted by id", () => {
     const descriptors = createDefaultConnectorRegistry().list();
 
     expect(descriptors).toHaveLength(EXPECTED_PLUGIN_IDS.length);

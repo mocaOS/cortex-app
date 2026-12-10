@@ -3,9 +3,9 @@
  *
  * One tiny plugin contract (`ConnectorPlugin<TConfig>`), one generic SQLite
  * store with AES-256-GCM secrets, one sync orchestrator that writes strictly
- * through `CortexEngine`, and the nine built-in zero-dependency connectors:
+ * through `CortexEngine`, and the thirteen built-in zero-dependency connectors:
  * Paperless-ngx, web crawl, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive,
- * SharePoint and YouTube.
+ * SharePoint, YouTube, Notion, Slack, S3 / MinIO / R2 and Linear.
  */
 
 export * from "./types.ts";
@@ -20,6 +20,10 @@ export * from "./dropbox.ts";
 export * from "./gdrive.ts";
 export * from "./onedrive.ts";
 export * from "./youtube.ts";
+export * from "./notion.ts";
+export * from "./slack.ts";
+export * from "./s3.ts";
+export * from "./linear.ts";
 
 /**
  * SharePoint is re-exported by name, not by `export *`.

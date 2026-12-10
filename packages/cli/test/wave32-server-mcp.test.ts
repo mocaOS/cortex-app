@@ -2,7 +2,7 @@
  * Wave 32 Slice 32W-4A — daemon parity for the fast-tier enrichment controls,
  * signed deletion certificates, contradiction resolution, the bi-temporal
  * entity timeline, the accountable TTL/pin sweep, signed watch webhooks, the
- * full nine-plugin connector catalogue and the CLI wiring for every new
+ * full thirteen-plugin connector catalogue and the CLI wiring for every new
  * command.
  *
  * Everything runs against a real `createCortexHttpServer` over an in-memory
@@ -10,7 +10,7 @@
  * and a blocking embedder), never an env variable. The product invariants
  * pinned here:
  *
- *  - `/v1/connectors` advertises all nine built-in plugins;
+ *  - `/v1/connectors` advertises all thirteen built-in plugins;
  *  - `POST /v1/enrich/abort` and `POST /v1/reembed/abort` stop an in-flight run,
  *    mark it `cancelled`, release the lock immediately and are idempotent;
  *  - a deletion certificate is content-free, verifies offline, and any tampered
@@ -20,7 +20,7 @@
  *  - watch webhooks never leak their secret, isolate scopes for a scoped key,
  *    and deliver a signed `watch.delta` test ping;
  *  - the four new `/mcp` tools work and `cortex_sources { action: "catalog" }`
- *    returns all nine connector plugins;
+ *    returns all thirteen connector plugins;
  *  - `runCli` routes `import-letta`, `import-openclaw`, `import-okf`,
  *    `deletion-cert`, `verify-cert`, `conflicts` and `prune`.
  */
@@ -177,7 +177,7 @@ function newScope(engine: CortexEngine, signer: PrincipalKeypair, id: string, na
 // ---------------------------------------------------------------------------
 
 describe("wave32 connector catalogue", () => {
-  test("GET /v1/connectors advertises all nine built-in plugins", async () => {
+  test("GET /v1/connectors advertises all thirteen built-in plugins", async () => {
     const runtime = await startServer();
     const response = await call(runtime.url, "GET", "/v1/connectors");
     expect(response.status).toBe(200);
@@ -185,10 +185,14 @@ describe("wave32 connector catalogue", () => {
     expect(ids.sort()).toEqual([
       "dropbox",
       "gdrive",
+      "linear",
       "nextcloud",
+      "notion",
       "onedrive",
       "paperless-ngx",
+      "s3",
       "sharepoint",
+      "slack",
       "web-crawl",
       "webdav",
       "youtube",
@@ -1107,7 +1111,7 @@ describe("wave32 /mcp tools", () => {
     expect(pruned.body["report"]["scopeId"]).toBe(scopeCert);
   });
 
-  test('cortex_sources { action: "catalog" } returns all nine connector plugins', async () => {
+  test('cortex_sources { action: "catalog" } returns all thirteen connector plugins', async () => {
     const runtime = await startServer();
     const catalog = await mcpCall(runtime.url, "cortex_sources", { action: "catalog" });
     expect(catalog.isError).toBe(false);
@@ -1117,10 +1121,14 @@ describe("wave32 /mcp tools", () => {
     expect(plugins.sort()).toEqual([
       "dropbox",
       "gdrive",
+      "linear",
       "nextcloud",
+      "notion",
       "onedrive",
       "paperless-ngx",
+      "s3",
       "sharepoint",
+      "slack",
       "web-crawl",
       "webdav",
       "youtube",

@@ -1,10 +1,11 @@
 /**
  * Connector plugin registry.
  *
- * The registry is a tiny in-memory `Map` of plugins. The nine built-in
+ * The registry is a tiny in-memory `Map` of plugins. The thirteen built-in
  * zero-dependency connectors (Paperless-ngx, web crawl, WebDAV, Nextcloud,
- * Dropbox, Google Drive, OneDrive, SharePoint, YouTube) are registered eagerly
- * by `createDefaultConnectorRegistry`; third-party connectors are opt-in and
+ * Dropbox, Google Drive, OneDrive, SharePoint, YouTube, Notion, Slack,
+ * S3 / MinIO / R2, Linear) are registered eagerly by
+ * `createDefaultConnectorRegistry`; third-party connectors are opt-in and
  * cost nothing until an operator actually loads them — `loadDynamic()` is the
  * only place an extra module is imported, so an unused plugin consumes zero
  * bytes of RAM and zero startup ms.
@@ -17,10 +18,14 @@ import { CortexError } from "@mocaos/cortex-core";
 
 import { createDropboxPlugin } from "./dropbox.ts";
 import { createGoogleDrivePlugin } from "./gdrive.ts";
+import { createLinearPlugin } from "./linear.ts";
 import { createNextcloudPlugin } from "./nextcloud.ts";
+import { createNotionPlugin } from "./notion.ts";
 import { createOneDrivePlugin } from "./onedrive.ts";
 import { createPaperlessNgxPlugin } from "./paperless.ts";
+import { createS3Plugin } from "./s3.ts";
 import { createSharePointPlugin } from "./sharepoint.ts";
+import { createSlackPlugin } from "./slack.ts";
 import { createWebCrawlPlugin } from "./web-crawl.ts";
 import { createWebDavPlugin } from "./webdav.ts";
 import { createYouTubePlugin } from "./youtube.ts";
@@ -150,7 +155,7 @@ export class ConnectorRegistry {
  * Build the default registry.
  *
  * `options.fetchImpl` is forwarded to every built-in network plugin so hermetic
- * tests can inject a mock without touching globals. All nine built-ins are
+ * tests can inject a mock without touching globals. All thirteen built-ins are
  * zero-dependency modules; they are registered here so the operator UI, the
  * HTTP surface and the MCP tools see one identical plugin catalogue.
  */
@@ -171,7 +176,11 @@ export function createDefaultConnectorRegistry(options: {
     .register(createGoogleDrivePlugin(pluginOptions))
     .register(createOneDrivePlugin(pluginOptions))
     .register(createSharePointPlugin(pluginOptions))
-    .register(createYouTubePlugin(pluginOptions));
+    .register(createYouTubePlugin(pluginOptions))
+    .register(createNotionPlugin(pluginOptions))
+    .register(createSlackPlugin(pluginOptions))
+    .register(createS3Plugin(pluginOptions))
+    .register(createLinearPlugin(pluginOptions));
 
   return registry;
 }
