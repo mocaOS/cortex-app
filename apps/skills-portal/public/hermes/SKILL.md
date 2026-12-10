@@ -368,12 +368,13 @@ provider first, then raise the server's tier deliberately, in two steps:
    zero sockets, and `prefetch`/`sync_turn`/checkpoint all work unchanged. Never block the
    agent from recording.
 
-The verified 4-tier table — 1,223 documents, 200 queries, 5 frozen suites, 0 forbidden hits,
-measured with `Qwen/Qwen3-VL-Reranker-2B`, `Qwen/Qwen3-VL-Embedding-2B` and
+The verified 4-tier table — 1,776 documents, 280 queries, 7 frozen suites, 0 forbidden hits,
+0 provider errors, measured with `Qwen/Qwen3-VL-Reranker-2B`, `Qwen/Qwen3-VL-Embedding-2B` and
 `jcartu/WARMIND-1017-DUO-FLARE-gb202` — lives in
-`/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup`: A **68.10**, B **72.81**
-(+4.71), C **85.85** (+17.75), D **88.04** (+19.94) composite. What each rung means for a
-Hermes profile:
+`/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup`: A **71.32**, B **76.13**
+(+4.81), C **89.26** (+17.94), D **90.97** (+19.65) 5-core composite (all-suite A 67.33 → D
+85.40; multi-hop/synthesis block D **77.24** vs C **67.91**, +9.34 pp / 1.137×). What each rung
+means for a Hermes profile:
 
 | Server tier | What changes in Hermes |
 |---|---|
@@ -384,11 +385,13 @@ Hermes profile:
 
 On "optimize my Cortex config", check `hermes cortex status` (expect `provider=cortex`,
 `available: true`, the intended `url` and `scope`) plus `/health`, then quote the measured
-tradeoff: A → B **+4.7 pts** at zero ingest cost; B → C **+13.0 pts**, most on cross-lingual
-`0.419 → 0.902`, in-place `POST /v1/reembed` with zero re-uploads; C → D **+6.5 pts** on
-multi-hop `musique_2wiki`, **+10 pts** alias resolution, **+3.4 pts** thematic governance, paid
-for in background ingest tokens and a higher query p50. State what the corpus justifies and
-what it does not; do not upgrade a zero-egress profile for points it cannot use.
+tradeoff: A → B **+4.81 pts** at zero ingest cost; B → C **+13.13 pts**, most on cross-lingual
+`0.524 → 0.938`, in-place `POST /v1/reembed` with zero re-uploads; C → D **+9.34 pp** on the
+multi-hop/synthesis block (`77.24` vs `67.91`, `1.137× C`: `multihop_hidden_bridge 0.368 → 0.551`,
+`musique_2wiki 0.837 → 0.888`, `crossdoc_synthesis 0.833 → 0.878`), paid for in background ingest
+tokens and an escalated tail while routed-fast queries stay at `0.933×` matched Tier C p50. State
+what the corpus justifies and what it does not; do not upgrade a zero-egress profile for points it
+cannot use.
 
 ## Catalog submission checklist
 

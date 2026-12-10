@@ -194,13 +194,14 @@ environment edit, never a re-index; leaving a tier off costs nothing.
 
 | Tier | What turns on | Keys | Composite (5-core) |
 |---|---|---|---|
-| **A** Basic | Deterministic embedder + CPU reranker | none | **71.07** |
-| **B** Improved | + GPU reranker | 1 endpoint | **76.01** |
-| **C** Embeddings | + neural embeddings (`/v1/reembed`) | 1 endpoint | **89.50** |
-| **D** Full stack | + 32× parallel typed KG, beliefs, communities (`/v1/enrich`) | 1 endpoint | **90.74** |
+| **A** Basic | Deterministic embedder + CPU reranker | none | **71.32** |
+| **B** Improved | + GPU reranker | 1 endpoint | **76.13** |
+| **C** Embeddings | + neural embeddings (`/v1/reembed`) | 1 endpoint | **89.26** |
+| **D** Full stack | + 32× parallel typed KG, beliefs, communities (`/v1/enrich`) | 1 endpoint | **90.97** |
 
-Measured clean and uncached on seven frozen suites — 280 queries, 0 forbidden hits,
-0 provider errors in every tier. Method and per-suite breakdowns:
+Measured clean with disk cache off (`--cache-off`) on seven frozen suites — 1,776 documents,
+280 queries, 0 forbidden hits, 0 provider errors in every tier (all-suite composite **67.33 → 85.40**;
+multi-hop & synthesis block **D 77.24 vs C 67.91, +9.34 pp / 1.137×**). Method and per-suite breakdowns:
 [`tier-comparison.md`](evals/tier-ladder/results/tier-comparison.md),
 [`14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`](docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md).
 
