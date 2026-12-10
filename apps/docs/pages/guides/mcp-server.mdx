@@ -176,7 +176,7 @@ knows without leaving the conversation.
 
 | Tool | What it does | Contract |
 | --- | --- | --- |
-| `cortex_sources` | One self-describing source tool: `action: "catalog"` lists every connectable kind — the three Git forges and all nine connector plugins with their config schemas — then `git_*` and `connector_*` actions verify, browse, create, update, sync, abort and delete a source | mutating · additive · secrets never returned |
+| `cortex_sources` | One self-describing source tool: `action: "catalog"` lists every connectable kind — the three Git forges and all thirteen connector plugins with their config schemas — then `git_*` and `connector_*` actions verify, browse, create, update, sync, abort and delete a source | mutating · additive · secrets never returned |
 | `cortex_pages` | Living Knowledge Pages: `list`, `create`, `get`, `patch` (section-level delta ops) and `freshness` | mutating · additive · versioned |
 | `cortex_compile_skill` | Compile the scope's standing beliefs into a traceable skill document with citations | read-only · idempotent |
 | `cortex_scope_ontology` | `get`, `set` or `clear` the per-scope entity/edge ontology that every LLM relation write is validated against | mutating · additive · idempotent |
@@ -222,8 +222,9 @@ verification never writes a connection. `git_connect` takes the same fields as
 `wikiEnabled`, `autoSyncMinutes`); `connector_connect` takes `pluginId` plus
 `config` and `secrets` for `POST /v1/sources/connectors`. `catalog` is the
 discovery leg: it names each connectable kind — the `github`, `gitlab` and `gitea`
-forges plus all nine connector plugins (`paperless-ngx`, `web-crawl`, `webdav`,
-`nextcloud`, `dropbox`, `gdrive`, `onedrive`, `sharepoint`, `youtube`), its config
+forges plus all thirteen connector plugins (`paperless-ngx`, `web-crawl`,
+`webdav`, `nextcloud`, `dropbox`, `gdrive`, `onedrive`, `sharepoint`, `youtube`,
+`notion`, `slack`, `s3`, `linear`), its config
 schema and the exact action names, so an agent can configure a source without a
 hardcoded route list.
 

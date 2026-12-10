@@ -42,7 +42,7 @@ never as a baseline tax.
 | --- | --- | --- |
 | Tier B / C / D | one GPU rerank hop, dense vectors, or parallel LLM graph enrichment, each only when its role endpoint is configured | the process, the SQLite schema, the signed evidence and every existing record |
 | A Git forge (GitHub, GitLab, Gitea) | a shallow clone plus a connection row, on a cadence you set | recall, the graph readers and every scope that is not that connection's |
-| Any of the nine built-in connectors (Paperless-ngx, web crawl, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint, YouTube) | one `connector_sources` row and that plugin's own fetch loop | the engine, the schema and every prior derivation — all nine ship built in, are opt-in per source, and cost zero bytes of RAM and zero startup ms while unused |
+| Any of the thirteen built-in connectors (Paperless-ngx, web crawl, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint, YouTube, Notion, Slack, S3/MinIO/R2, Linear) | one `connector_sources` row and that plugin's own fetch loop | the engine, the schema and every prior derivation — all thirteen ship built in, are opt-in per source, and cost zero bytes of RAM and zero startup ms while unused |
 | A background LLM pass or vector backfill | one `enrich`/`reembed` job you start, stop or retry | every existing record and the readable graph — jobs are incremental, resumable and abortable |
 
 Every connector and forge writes through the same `WriteGateway` door
@@ -59,7 +59,7 @@ The current shape in one table; each row links to the page that documents it end
 | Primitive | What it does | Where |
 | --- | --- | --- |
 | Multi-forge Git | GitHub, GitLab and Gitea — cloud or self-hosted LAN over `http://`/`https://`; least-privilege PATs, GitLab subgroups, optional wiki ingestion, abort/unlock and Code-as-Graph for `.ts/.js/.py/.go/.rs` | [Git and folder feeding](/examples/git-and-folder-feeding), [REST API](/guides/rest-api) |
-| Connector plugins | nine built-in, zero-dependency connectors — Paperless-ngx, web crawl, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint and YouTube — behind one `ConnectorPlugin<TConfig>` contract, with live schema discovery at `GET /v1/connectors` | [Git and folder feeding](/examples/git-and-folder-feeding), [REST API](/guides/rest-api) |
+| Connector plugins | thirteen built-in, zero-dependency connectors — Paperless-ngx, web crawl, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint, YouTube, Notion, Slack, S3/MinIO/R2 and Linear — behind one `ConnectorPlugin<TConfig>` contract, with live schema discovery at `GET /v1/connectors` | [Git and folder feeding](/examples/git-and-folder-feeding), [REST API](/guides/rest-api) |
 | Living knowledge pages | versioned, section-level pages compiled from beliefs, with a freshness report per page | [REST API](/guides/rest-api) |
 | Traceable skills | `cortex compile-skill` turns a scope's beliefs into a signed `SKILL.md` with citations | [CLI reference](/guides/cli) |
 | Scope ontology | a per-scope typed entity/edge vocabulary enforced on every LLM relation write | [REST API](/guides/rest-api) |
@@ -139,7 +139,7 @@ npx @mocaos/cortex showcase
 # open http://127.0.0.1:8787/ui
 ```
 
-`GET /ui` is one self-contained HTML document with a strict CSP: a graph and lineage view, live counters, the pending and contested approval queue, and an offline Ed25519 audit badge. Promotions in an `org` scope go through a curator token bound to the belief's payload hash — the agent API key is rejected there by construction. The UI is not a destination: delete `apps/inspector` and the engine, MCP and SDK keep working.
+`GET /ui` is one self-contained HTML document with a strict CSP: a graph and lineage view, live counters, the pending and contested approval queue, and an offline Ed25519 audit badge. It is also where the governance surfaces live: open contradictions resolved side by side, a bi-temporal entity timeline inside `#graph-inspector`, signed deletion certificates downloaded and verified offline, webhooks and a dry-run-first TTL prune, all gated by the presented key's capability so a read-only key sees no mutating control. Promotions in an `org` scope go through a curator token bound to the belief's payload hash — the agent API key is rejected there by construction. The UI is not a destination: delete `apps/inspector` and the engine, MCP and SDK keep working.
 
 ### Optional packages around the engine
 

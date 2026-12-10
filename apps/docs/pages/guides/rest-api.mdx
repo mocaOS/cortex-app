@@ -1,6 +1,6 @@
 ---
 title: REST API
-description: The implemented /v1 route surface — records, recall, graph, multi-forge Git sources, nine built-in connector plugins, knowledge pages, compiled skills, scope ontology, signed deletion certificates, conflict resolution, bi-temporal entity timelines, TTL pruning and signed watch webhooks — plus request and response envelopes and status-code mapping.
+description: The implemented /v1 route surface — records, recall, graph, multi-forge Git sources, thirteen built-in connector plugins, knowledge pages, compiled skills, scope ontology, signed deletion certificates, conflict resolution, bi-temporal entity timelines, TTL pruning and signed watch webhooks — plus request and response envelopes and status-code mapping.
 ---
 
 Every MCP tool is also a plain HTTP route. The REST surface is the same engine
@@ -137,36 +137,42 @@ resolution and pruning are `write`, and webhook mutation and the test ping are
 evidence by `source_uri` and returns real documents — `sourceUri`, `filename`,
 `title`, `sourceType` (`upload` | `github` | `gitlab` | `gitea` | `paperless-ngx` |
 `web-crawl` | `webdav` | `nextcloud` | `dropbox` | `gdrive` | `onedrive` |
-`sharepoint` | `youtube` | `api`), `format`, `chunkCount`,
-`totalBytes` and `recordedAt` — with `total`, `offset` and `limit` for paging.
-`limit` defaults to 50 and is capped at 200.
+`sharepoint` | `youtube` | `notion` | `slack` | `s3` | `linear` | `api`),
+`format`, `chunkCount`, `totalBytes` and `recordedAt` — with `total`, `offset` and
+`limit` for paging. `limit` defaults to 50 and is capped at 200.
 
 Each row also carries its Tier D state: `embeddedChunks` (active chunks with a
 non-hash dense vector), `enrichedChunks` (active chunks with an up-to-date
-`enrichment_state` row at their current `content_hash`), `enrichmentStatus`,
-`lastEnrichedAt` and `enrichmentModel`. `enrichmentStatus` is derived from the two
+`enrichment_state` row at their current `content_hash`), `skippedLowSignalChunks`
+(active chunks terminally stamped `skipped_low_signal`), `enrichmentStatus`,
+`lastEnrichedAt` and `enrichmentModel`. `enrichmentStatus` is derived from those
 counters, exactly as the engine classifies it:
 
 | `enrichmentStatus` | Meaning |
 | --- | --- |
-| `tier_d` | Every active chunk is LLM-enriched (`chunkCount > 0 && enrichedChunks >= chunkCount`) |
-| `partial` | At least one, but not all, active chunks are LLM-enriched |
-| `embedded` | Zero chunks LLM-enriched; every active chunk carries a non-hash dense vector |
-| `basic` | Zero chunks LLM-enriched and fewer than all chunks embedded — Tier A/B structural Auto-KG + FTS5, including documents still awaiting vector backfill |
+| `tier_d` | Every active chunk is terminal and at least one is really enriched (`enrichedChunks > 0` and `enrichedChunks + skippedLowSignalChunks >= chunkCount`) |
+| `skipped_low_signal` | No chunk needed the model: every active chunk is a low-signal stub (`enrichedChunks === 0` and `skippedLowSignalChunks >= chunkCount`) |
+| `partial` | At least one, but not all, active chunks are terminal |
+| `embedded` | Zero chunks enriched; every active chunk carries a non-hash dense vector |
+| `basic` | Zero chunks enriched and fewer than all chunks terminal — Tier A/B structural Auto-KG + FTS5, including documents still awaiting vector backfill |
 
 The response also carries `coverage`, a scope-wide block (`totalDocuments`,
 `tierDDocuments`, `partialDocuments`, `embeddedDocuments`, `basicDocuments`,
-`unenrichedDocuments`, `totalChunks`, `embeddedChunks`, `enrichedChunks`,
-`unenrichedChunks`, `graphComplete`). It always describes the whole scope, never
-the requested page or filter. `graphComplete` is `true` only when the scope has at
-least one active, non-expired chunk and every such chunk has an up-to-date
-`enrichment_state` row at its current `content_hash` — a scope enriched earlier stays `true` if the
-ingest model is later switched off, and a fresh Tier A–C scope reports `false`.
+`skippedLowSignalDocuments`, `unenrichedDocuments`, `totalChunks`,
+`embeddedChunks`, `enrichedChunks`, `skippedLowSignalChunks`, `unenrichedChunks`,
+`graphComplete`). It always describes the whole scope, never the requested page
+or filter. `graphComplete` is `true` only when the scope has at least one active,
+non-expired chunk and every such chunk is terminal at its current `content_hash`
+(`enrichedChunks + skippedLowSignalChunks >= totalChunks`) — a scope enriched
+earlier stays `true` if the ingest model is later switched off, and a fresh Tier
+A–C scope reports `false`. A `skipped_low_signal` stub is terminal but never
+counted as enriched, so `graphComplete` reaches `100%` honestly while
+`enrichedEvidence` stays exactly the chunks a model actually read.
 
-`enrichment` filters the page (the parameter alias is `tier`): `all` (default),
-`tier_d` / `enriched`, `unenriched` / `gaps`, `partial`, `embedded` and `basic`.
-"Needs Tier D" is therefore a query rather than a client-side scan. Unknown values
-are ignored, never an error.
+The filter is a query rather than a client-side scan, and `enrichment` selects
+it (the parameter alias is `tier`): `all` (default), `tier_d` / `enriched`,
+`unenriched` / `gaps`, `partial`, `embedded`, `basic` and `skipped_low_signal`.
+Unknown values are ignored, never an error.
 
 `DELETE /v1/documents` takes `{ "sourceUri": "upload://handbook.md", "reason"?: "…" }`
 and retracts every active chunk of that document through `forgetBySourcePrefix`,
@@ -245,7 +251,7 @@ scope isolation and deletion cascades are identical to any other ingest path.
 | `POST /v1/sources/connectors/:id/abort` | Abort an in-flight sync and unlock |
 | `DELETE /v1/sources/connectors/:id` | Delete a source (optional `?purgeDocuments=true`) |
 
-Nine connectors ship built in, all as zero-dependency modules, so `GET
+Thirteen connectors ship built in, all as zero-dependency modules, so `GET
 /v1/connectors` is a live catalogue of exactly what this daemon can ingest — no
 build flag, no optional install. Each `configSchema` is what the generic `/ui`
 form and `cortex_sources` `catalog` read, so a new source is configured from the
@@ -262,6 +268,21 @@ schema, never from a hardcoded route list.
 | `onedrive` | OneDrive folders via the Microsoft Graph delta feed | `onedrive://` |
 | `sharepoint` | SharePoint document libraries with app-only Graph access | `sharepoint://` |
 | `youtube` | videos, playlists and channels as timestamped transcripts | `youtube://` |
+| `notion` | pages and databases as Markdown from the recursive block tree, with `last_edited_time` as the cursor | `notion://pages/<id>` |
+| `slack` | channel history and reconstructed threads as Markdown, `ts` as the cursor, bot messages filtered | `slack://channels/<ch>/messages/<ts>` |
+| `s3` | an S3-compatible bucket — AWS S3, MinIO, Cloudflare R2 and the rest — via zero-dependency SigV4 signed with `node:crypto` only; `ListObjectsV2` + `GetObject`, ETag as the change signal, prefix scoping | `s3://<bucket>/<key>` |
+| `linear` | issues and their comments as Markdown, `updatedAt` as the cursor | `linear://issues/<identifier>` |
+
+**Version-history-safe incremental diffing.** A sync never trades an edit for a
+ban. Unchanged chunks are retained exactly as they are — their evidence rows,
+vectors and `enrichment_state` rows stay untouched, so an unchanged chunk is not
+re-embedded and not re-enriched. A chunk that vanished from a *modified* item is
+superseded through `supersedeEvidence` (an audited edit marker, no permanent
+value tombstone), which keeps the value re-recordable, so a revert to `v1` after
+`v1 → v2` cannot collide with a tombstone written for the same text on a previous
+pass. A genuine upstream deletion still goes through an exact-URI `forget` that
+writes a permanent value-keyed tombstone, and never a substring prefix — deleting
+`documents/42` can clobber neither `documents/420` nor an unrelated revert.
 
 **Paperless-ngx** is the reference connector: its config schema is a `baseUrl`,
 an API `token` secret and optional comma-separated tag, correspondent,
@@ -515,8 +536,8 @@ answer `202` with a `jobId`; the graph stays readable while they run.
 - `POST /v1/enrich` starts the LLM graph path: typed entities and relations,
   quote-verified beliefs and community summaries, extracted by `concurrency`
   parallel calls. Body: optional `scope`, `mode` (`full` | `communities`),
-  `concurrency` (1–64), `profile` (`"fast"` | `"full"`), `chunksPerCall` (1–24),
-  `retireAutoScaffolding`, `detailPass`, `maxChunks`, `extractBeliefs`,
+  `concurrency` (1–64), `chunksPerCall` (1–24), `retireAutoScaffolding`,
+  `detailPass`, `maxChunks`, `extractBeliefs`, `lazyEnrichOnEscalation`,
   and the targeting pair `sourceUri` (one document) / `sourceUris` (trimmed,
   deduplicated, at most 200 — more than that is `400 invalid_request`).
   Omitting both targets runs the scope-wide incremental pass — the body `/ui`'s
@@ -528,31 +549,55 @@ answer `202` with a `jobId`; the graph stays readable while they run.
   beside the existing rows. Body: optional `scope`, `concurrency` (1–64),
   `batchSize` (1–128, default 32) and `force`.
 
-### Fast profile
+### The canonical Tier D pipeline
 
-`profile: "fast"` is the throughput profile for a Tier D pass. It packs up to
-12 consecutive chunks of one document — roughly a 14k-character window — into a
-single extraction call and asks for compact typed entities, canonical relations
-and verbatim-quoted claims instead of verbose per-chunk rewrites. `profile:
-"full"` (the default) keeps the historical per-chunk pacing (2 chunks and a
-3.6k-character window per call). An explicit `chunksPerCall` always wins over
-either default.
+There is one Tier D pipeline; the old throughput-versus-verbose split is gone. It
+packs compact typed extraction over up to 12 chunks and a 14,000-character window
+per call, and the batch covers both same-document chunks and short cross-document
+chunks: each packed chunk is tagged `<<<CORTEX_CHUNK_i source="...">>>`, so exact
+per-chunk verbatim quote provenance survives the pack and a one-chunk document
+costs one twelfth of the calls. The response is compact strict JSON — typed
+entities, canonical relations and verbatim-quoted claims — never a verbose
+per-chunk rewrite. Output is capped at `4,096` tokens and a truncated response is
+bisected and retried, never silently shortened. An explicit `chunksPerCall` always
+wins over the default. The legacy `profile` field (`"fast"` or `"full"`) remains
+accepted as a deprecated no-op for wire compatibility and selects nothing.
 
-On the fast profile, stale Auto-KG scaffolding is retired automatically: once
-Tier D typed entities and relations cover the scope, the `kind: "auto"` entities
-and `co_occurs` relations that only existed to make a Tier A/B graph readable are
-pruned. Curated and LLM-typed entities and relations are never touched, and no
-evidence or belief is written during the cleanup. `retireAutoScaffolding: false`
-opts out on the fast profile; `true` opts in on the full profile.
+Stale Auto-KG scaffolding is retired automatically: `retireAutoScaffolding` is
+`true` by default, so once Tier D typed entities and relations cover the scope the
+`kind: "auto"` entities and `co_occurs` relations that only existed to make a Tier
+A/B graph readable are pruned. Curated and LLM-typed entities and relations are
+never touched, and no evidence or belief is written during the cleanup. Pass
+`retireAutoScaffolding: false` to keep the co-occurrence scaffolding.
 
-### Abort and retry
+### Lazy Tier D
+
+`lazyEnrichOnEscalation` (default `false`) is the opt-in on-demand path. When the
+confidence router escalates a query and the top-K candidates include documents
+holding real prose but no recent enrichment, the daemon enqueues a background
+enrichment for exactly those documents. Recall is never blocked and the response's
+own scores are unchanged by the enqueue; jobs are deduped per `(scope, document)`
+so a document queued or enriched within the last hour is not re-queued;
+concurrency is bounded by the existing worker setting; failures are counted, never
+retried in a loop. The setting adds **zero new environment variables** and
+defaults off, so a fresh install stays Tier C until an operator opts in.
+`GET /v1/enrich/status` reports `lazyEnqueued`, `lazySkipped` and `lazyFailed`,
+and `/health` reports `capabilities.lazyEnrich` (`{ enabled, queued }`) without
+changing the three-light contract.
+
+### Abort is wire-level
 
 `POST /v1/enrich/abort` and `POST /v1/reembed/abort` stop a running job by
-`jobId` (or the active job for a `scope`). The response reports `aborted` plus
-the settled job record; a job that already finished answers `aborted: false`
-rather than an error, so an operator's stop button is always safe to press. An
-aborted job is not a failure: whatever committed stays committed, the job settles
-`cancelled`, and a fresh start resumes from the incremental state.
+`jobId` (or the active job for a `scope`). Cancellation is immediate and happens
+at the socket: the abort trips the job's `AbortSignal`, which is threaded into the
+extraction `completeJson` call and the embedder's batch request, so an in-flight
+body is torn down instead of awaited and no further batch of spend is streamed.
+The route answers `{ status: "aborted" }`; a job that already finished answers
+`aborted: false` rather than an error, so an operator's stop button is always safe
+to press. An aborted job is not a failure: whatever committed stays committed, the
+job settles `cancelled` with the batch index it reached, usage for a batch
+cancelled mid-body is never double-counted, and a fresh start resumes from the
+incremental state.
 
 A re-embed batch whose embed request fails is bisected down to single items, so
 one oversized or poisoned chunk can never mark its healthy neighbours failed. A
@@ -567,19 +612,24 @@ Both jobs are idempotent and resumable. Enrichment skips a chunk when
 re-run after a crash or an edit processes only new or changed chunks and counts
 the rest `skipped`; unchanged chunks are never re-billed, while an edited document
 with a new `content_hash` re-queues automatically (a model swap alone does not
-re-queue unchanged text). A backfill skips rows that already carry a vector for
-the current `embedder_id` unless `force` is set. A second start call for a scope
-that already has a running job re-attaches and returns `alreadyRunning: true`
-instead of opening a parallel job.
+re-queue unchanged text). Low-signal stubs are recorded as `skipped_low_signal` at
+zero LLM cost (see the `enrichmentStatus` table above), so a sweep is terminal
+without pretending the model read them. A backfill skips rows that already carry a
+vector for the current `embedder_id` unless `force` is set. A second start call for
+a scope that already has a running job re-attaches and returns
+`alreadyRunning: true` instead of opening a parallel job.
 
 `GET /v1/enrich/status` and `GET /v1/reembed/status` take an optional `jobId`
 (else the most recent job, optionally filtered by `scope`) and return `status`
-(`running` | `completed` | `failed`), the latest `progress` snapshot, `error`
-when failed and the job record. The enrichment status also carries live `counts`
-(`entities`, `relations`, `communitySummaries`, plus the coverage counters
-`activeEvidence`, `enrichedEvidence`, `unenrichedEvidence` and `graphComplete`) so
-a caller can watch the graph fill up. `job.sourceUris` echoes the target list of a
-targeted run, and a re-attach response for a targeted job reports it too.
+(`running` | `completed` | `failed` | `aborted`), the latest `progress` snapshot,
+`error` when failed and the job record. The enrichment status also carries live
+`counts` (`entities`, `relations`, `communitySummaries`, plus the coverage
+counters `activeEvidence`, `enrichedEvidence`, `skippedLowSignalEvidence`,
+`unenrichedEvidence` and `graphComplete`) and the lazy-Tier-D counters
+`lazyEnqueued`, `lazySkipped` and `lazyFailed`, so a caller can watch the graph
+fill up without conflating "enriched" with "terminally skipped". `job.sourceUris`
+echoes the target list of a targeted run, and a re-attach response for a targeted
+job reports it too.
 
 Starting a job is the `ingest` role (`cortex_in_`); polling is the `read` role
 (`cortex_ro_`). `CORTEX_AUTO_ENRICH=on` fires the enrichment job automatically

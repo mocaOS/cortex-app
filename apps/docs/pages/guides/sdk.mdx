@@ -125,10 +125,15 @@ async function ask(cortex: CortexClientInterface, question: string) {
 Record accepts an optional `media` payload — `{ mimeType, dataBase64?, uri?,
 caption?, sha256? }` — stored encrypted with the evidence. `recall({ rerank:
 true })` opts into a cross-encoder rerank when the server has one and reports
-`stats.reranked` and `stats.rerankMs`. `enrichScope({ profile: "fast" })` selects
-the throughput profile (12-chunk / 14k-character windows with automatic Auto-KG
-scaffolding retirement); `abortEnrich()` and `abortReembed()` stop a running job
-by scope or job id, and a stopped job settles `cancelled` rather than failed.
+`stats.reranked` and `stats.rerankMs`. `enrichScope()` runs the one canonical
+Tier D pipeline (up to 12 chunks and a 14,000-character window per call across
+same-document and short cross-document chunks, `4,096` output tokens with batch
+bisection on a truncated response, and automatic Auto-KG scaffolding retirement
+via `retireAutoScaffolding: true` by default); the legacy `profile` field is
+still accepted as a deprecated no-op. `abortEnrich()` and `abortReembed()` stop a
+running job by scope or job id and cancel at the wire — the in-flight `fetch` is
+aborted rather than awaited — and a stopped job settles `cancelled` with its
+committed batches intact rather than failed.
 
 `resolveConflict()` is a signed curator act that needs a `reason` of 3–1000
 characters plus `action: "accept_winner"` (with `winnerBeliefId`) or

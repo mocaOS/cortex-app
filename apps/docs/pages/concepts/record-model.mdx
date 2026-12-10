@@ -174,7 +174,7 @@ Every mutation — MCP tool, SDK, CLI, Markdown import, work-order submit, repli
 | replica ingest | `importSyncBundle` |
 | v1 import | `importV1Library` |
 | COGX / Mem0 import | `recordEvidence` per imported record |
-| forge or connector sync | `recordEvidenceBatch` for new and changed items, `forget` / `forgetBySourcePrefix` for deletions |
+| forge or connector sync | `recordEvidenceBatch` for new chunks, `supersedeEvidence` for the chunks a modified item lost (an edit, not a ban), `forget` by exact source URI for genuine deletions |
 
 `recordEvidence` performs tombstone check, canonicalise → hash → encrypt → sign, then the row, entity links, per-record key and chained audit entry in **one** SQLite transaction; FTS and vectors are written for the same record. Commit is the readability event; there is no background indexer between the write and the read.
 

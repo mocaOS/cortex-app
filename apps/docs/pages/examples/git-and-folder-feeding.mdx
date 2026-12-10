@@ -1,6 +1,6 @@
 ---
 title: Git and folder feeding
-description: Turn a repository or a Markdown vault into signed, incrementally synced evidence — GitHub, GitLab and Gitea (cloud or self-hosted), Markdown folders, and nine built-in opt-in connectors (Paperless-ngx, web crawl, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint, YouTube), with automatic retraction when content disappears.
+description: Turn a repository or a Markdown vault into signed, incrementally synced evidence — GitHub, GitLab and Gitea (cloud or self-hosted), Markdown folders, and thirteen built-in opt-in connectors (Paperless-ngx, web crawl, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint, YouTube, Notion, Slack, S3/MinIO/R2, Linear), with automatic retraction when content disappears.
 ---
 
 Feeders are how existing knowledge enters Cortex without a human retyping it.
@@ -109,7 +109,7 @@ declared config schema, a verify step and an incremental `fetchDelta` stream.
 Plugins are opt-in per source and cost zero bytes of RAM and zero startup ms
 while unused, so the baseline engine carries no ingesting code it never runs.
 
-Nine connectors ship built in, all zero-dependency:
+Thirteen connectors ship built in, all zero-dependency:
 
 | Connector (`pluginId`) | What it ingests | Provenance scheme |
 | --- | --- | --- |
@@ -122,6 +122,10 @@ Nine connectors ship built in, all zero-dependency:
 | `onedrive` | OneDrive folders tracked by the Microsoft Graph delta feed | `onedrive://` |
 | `sharepoint` | SharePoint document libraries with app-only Graph access, no user sign-in | `sharepoint://` |
 | `youtube` | videos, playlists and channels as timestamped transcripts | `youtube://` |
+| `notion` | pages and databases rendered from the recursive block tree, with `last_edited_time` as the cursor | `notion://pages/<id>` |
+| `slack` | channel history with reconstructed threads, `ts` as the cursor, bot messages filtered out | `slack://channels/<ch>/messages/<ts>` |
+| `s3` | an S3-compatible bucket — AWS S3, MinIO, Cloudflare R2, Backblaze B2, Wasabi and more — over zero-dependency SigV4 signed with `node:crypto`, `ListObjectsV2` + `GetObject`, ETag as the change signal and prefix scoping | `s3://<bucket>/<key>` |
+| `linear` | issues and their comments as Markdown, `updatedAt` as the cursor | `linear://issues/<identifier>` |
 
 Discover the live catalogue and each config schema instead of memorising it; the
 response is generated from the registered plugins, so it is always the truth the
@@ -137,7 +141,10 @@ curl -s -X POST http://127.0.0.1:8787/v1/connectors/paperless-ngx/verify \
   -d '{"config":{"baseUrl":"https://paperless.example"},"secrets":{"token":"…"}}'
 ```
 
-A sync emits `upsert` and `delete` events; the engine retracts a removed item by
+A sync emits `upsert` and `delete` events. A modified item is diffed
+chunk-by-chunk: unchanged chunks are retained untouched, vanished chunks are
+superseded as edits, and new chunks are recorded — so a modified file never
+re-embeds or re-enriches text that did not change. A removed item is retracted by
 its exact source URI (a scoped `forget`, never a substring prefix that could
 clobber a neighbouring id), tombstones included. The same abort, unlock and
 exponential backoff rules as the Git connections apply: `POST
@@ -164,14 +171,24 @@ That determinism is what makes sync cheap: an unchanged chunk keeps its evidence
 id, so no write, no re-embed and no audit entry. Only new or changed chunks are
 signed and embedded.
 
+An **edit is not a deletion**. When a modified file loses a chunk, that chunk is
+superseded (`supersedeEvidence` — an audited edit marker with no value tombstone),
+so unchanged chunks of the same file keep their embeddings and their
+`enrichment_state` rows and are never re-billed, while a later revert to the
+earlier text re-records cleanly instead of colliding with a tombstone written for
+that same text on a previous pass. A real deletion — the file is gone, or a human
+called `forget` — still writes a permanent value-keyed tombstone. Connector syncs
+follow the identical contract, which is what makes both feeders version-history
+safe.
+
 ## Retraction, not amnesia
 
-When a chunk disappears, a file is deleted or a rename removes a source, the
-feeder calls `forget` for the affected evidence. Cortex tombstone the
-normalised value and cascades through beliefs, summaries and graph edges derived
-from it. A fact that merely *mentions* the deleted text does not vanish; a belief
-whose only support was that chunk does. A belief with independent support
-survives.
+When a file is deleted or a rename removes a source, the feeder calls `forget`
+for the affected evidence (a chunk that only vanished from a *modified* file is
+superseded instead, as above). Cortex tombstones the normalised value and
+cascades through beliefs, summaries and graph edges derived from it. A fact that
+merely *mentions* the deleted text does not vanish; a belief whose only support
+was that chunk does. A belief with independent support survives.
 
 ## From the SDK
 

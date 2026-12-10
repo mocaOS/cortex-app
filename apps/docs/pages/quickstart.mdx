@@ -95,7 +95,7 @@ npx @mocaos/cortex serve
 # http://127.0.0.1:8787  ·  /mcp  ·  /ui  ·  /health
 ```
 
-`GET /ui` is the Graph Explorer and Curator Workbench — one self-contained HTML document, no build step. On a fresh store it walks you through a calm three-step onboarding: **Step 1 — Documents & sources** (upload files, browse ingested documents, connect a GitHub, GitLab or Gitea repository, or any of the nine built-in connectors — Paperless-ngx, web crawl, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint or YouTube), **Step 2 — Core Graph** (the connected subgraph with real weighted edges, entity search and click-to-expand), and **Step 3 — Scoped API Keys** (mint a `cortex_ro_`, `cortex_in_`, `cortex_rw_` or `cortex_ad_` key with copyable MCP, curl and SDK snippets). Governance surfaces live one level down under Advanced.
+`GET /ui` is the Graph Explorer and Curator Workbench — one self-contained HTML document, no build step. On a fresh store it walks you through a calm three-step onboarding: **Step 1 — Documents & sources** (a single **Upload files** vs **Connect source** choice — drop files, or connect a GitHub, GitLab or Gitea repository or any of the thirteen built-in connectors: Paperless-ngx, web crawl, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint, YouTube, Notion, Slack, S3/MinIO/R2 or Linear), **Step 2 — Core Graph** (the connected subgraph with real weighted edges, entity search and click-to-expand), and **Step 3 — Scoped API Keys** (mint a `cortex_ro_`, `cortex_in_`, `cortex_rw_` or `cortex_ad_` key with copyable MCP, curl and SDK snippets). One unified progress bar in the top bar reports every running job — upload, ingest, enrichment, re-embed and connector or Git sync — so "is it still working?" never requires a console.
 
 ```bash
 npx @mocaos/cortex showcase   # seeds a coherent org scope and serves it
@@ -108,6 +108,20 @@ Health, in one command:
 npx @mocaos/cortex health
 # status: ok · version: 2.0.0-alpha.1 · scope: scope:private · evidence: 1 · beliefs: 1
 ```
+
+## Govern what you already know, in the inspector
+
+The governance APIs are live on REST, `/mcp`, CLI and SDK, and the same surfaces
+sit inside `/ui` so an operator never has to leave the product to resolve a
+contradiction or prove a deletion:
+
+| Surface | What it does |
+| --- | --- |
+| **Conflicts** | Each open contradiction renders as a side-by-side pair of quote-verified claims with source, principal, standing and claim key; **Accept winner** or **Retract both** issues `POST /v1/conflicts/resolve` and re-reads the list, showing the resulting standing and audit change rather than just hiding the row |
+| **Entity Timeline** (`#graph-inspector`) | The bi-temporal strip for one entity: asserted `valid_at` windows as bars with `recorded_at` markers above them, evidence quotes, belief standings and relations in one chronological view. Clicking a marker opens the existing evidence or belief detail panel — the timeline never invents a second truth view |
+| **Deletion certificates** | Download the signed, content-free certificate for any tombstone, and paste or upload a certificate to verify it **offline**, with an optional pinned issuer key; the check reports `{ valid, tombstoneId, scope, keyHandle }` and contacts no model |
+| **Webhooks & TTL Prune** | Create, test-ping and delete HMAC-signed webhook subscriptions (the secret is shown once, masked afterwards), and run a **dry-run first** TTL sweep that lists exactly what would be tombstoned before any destructive run |
+| **Read-only key gating** | Every mutating control is hidden or disabled when the presented key lacks the write capability, and a `403` renders inline in plain language with expandable raw detail — never an empty panel that looks like "no conflicts" |
 
 ## 6. Connect a harness
 
