@@ -42,6 +42,12 @@ import {
   type ChatSeed,
 } from "./seed.ts";
 import { renderChatHtml, chatContentSecurityPolicy, createChatNonce } from "./ui/html.ts";
+import { assembleSourceDoc, verbatimSlice } from "./source-doc.ts";
+import type { SourceDocChunk } from "./source-doc.ts";
+
+export type { SourceDocAssembly, SourceDocChunk } from "./source-doc.ts";
+// Preserve the helpers' original import surface for downstream demo consumers.
+export { assembleSourceDoc, chunkOrdinal, verbatimSlice } from "./source-doc.ts";
 
 export const CHAT_VERSION = "2.0.0-alpha.1";
 export const DEFAULT_PORT = 3030;
@@ -285,11 +291,20 @@ export interface EvidenceDetail {
     caption?: string;
     sha256: string;
   };
+  /** True when the record once carried an image that was crypto-shredded. */
+  mediaShredded?: boolean;
   quotes: Array<{ beliefId: string; claimKey: string; quote: string; verified: boolean }>;
   standing?: string;
   citingBeliefs: Array<{ id: string; claimKey: string; standing: string; content: string; authorPrincipalId: string }>;
   contestedAlternatives: Array<{ beliefId: string; content: string; standing: string; authorPrincipalId: string }>;
   matchedQuote?: string;
+  /** Full source document behind the cited chunk, in reading order. */
+  chunks: SourceDocChunk[];
+  fullContent: string;
+  matchedChunkId: string;
+  matchedChunkIndex: number;
+  chunkCount: number;
+  matchedContent: string;
 }
 
 export function inspectEvidence(
@@ -333,13 +348,32 @@ export function inspectEvidence(
     .toLowerCase()
     .split(/[^a-z0-9äöüß]+/u)
     .filter((token) => token.length >= 4);
-  const matched = content
-    .split(/(?<=[.!?])\s+|\n{2,}/u)
-    .map((sentence) => sentence.replace(/\s+/gu, " ").trim())
-    .filter((sentence) => sentence.length > 20)
-    .find((sentence) =>
-      tokens.some((token) => sentence.toLowerCase().includes(token)),
-    );
+  const verbatim = verbatimSlice(content, query);
+  const matched =
+    verbatim ??
+    content
+      .split(/(?<=[.!?])\s+|\n{2,}/u)
+      .map((sentence) => sentence.replace(/\s+/gu, " ").trim())
+      .filter((sentence) => sentence.length > 20)
+      .find((sentence) =>
+        tokens.some((token) => sentence.toLowerCase().includes(token)),
+      );
+
+  // Reassemble the whole source document so the inspector can render the full
+  // text and highlight the cited chunk — never a single ±260-char excerpt.
+  let sourceChunks: EvidenceRecord[] = [];
+  if (record.sourceUri) {
+    try {
+      sourceChunks = engine.listEvidenceBySource(record.scopeId, record.sourceUri, 500);
+    } catch {
+      sourceChunks = [];
+    }
+  }
+  const doc = assembleSourceDoc(
+    sourceChunks.length > 0 ? sourceChunks : [record],
+    record,
+  );
+  const hadMedia = record.metadata?.media === true;
 
   return {
     kind: "evidence",
@@ -369,6 +403,7 @@ export function inspectEvidence(
           },
         }
       : {}),
+    ...(!record.media && record.status !== "active" && hadMedia ? { mediaShredded: true } : {}),
     quotes,
     ...(strongestStanding(citing) ? { standing: strongestStanding(citing) } : {}),
     citingBeliefs: citing.map((belief) => ({
@@ -380,6 +415,12 @@ export function inspectEvidence(
     })),
     contestedAlternatives: [...alternatives.values()],
     ...(matched ? { matchedQuote: matched } : {}),
+    chunks: doc.chunks,
+    fullContent: doc.fullContent,
+    matchedChunkId: doc.matchedChunkId,
+    matchedChunkIndex: doc.matchedChunkIndex,
+    chunkCount: doc.chunkCount,
+    matchedContent: doc.matchedContent,
   };
 }
 

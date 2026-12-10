@@ -253,7 +253,15 @@ export function renderChatHtml(options: RenderChatOptions = {}): string {
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" stroke-linecap="round"/></svg>
       </button>
     </div>
-    <div id="inspector-body"></div>
+    <div class="modal__subbar" id="inspector-subbar" hidden>
+      <span class="modal__subbar-count" id="inspector-passage"></span>
+      <span class="badge badge--integrity" id="inspector-integrity"></span>
+      <span class="modal__subbar-spacer"></span>
+      <button class="btn btn--small" id="inspector-jump-btn" type="button" title="Scroll back to the cited passage" hidden>Jump to cited passage</button>
+      <button class="btn btn--small" id="inspector-copy-btn" type="button" hidden>Copy quote</button>
+      <button class="btn btn--small" id="inspector-link-btn" type="button" hidden>Open source</button>
+    </div>
+    <div class="modal__body" id="inspector-body"></div>
   </div>
 </div>
 

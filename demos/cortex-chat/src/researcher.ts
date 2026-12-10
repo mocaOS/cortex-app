@@ -1030,8 +1030,30 @@ function extractiveAnswer(
   return lines.join("\n");
 }
 
+const SOURCE_QUOTE_LIMIT = 600;
+
+/**
+ * The exact passage a citation points at, so the source inspector can open the
+ * full document and highlight the referenced evidence instead of guessing.
+ *
+ * The chunk text itself is the most faithful quote; very long chunks are
+ * clipped at a sentence boundary to stay a readable, copyable excerpt while
+ * remaining a verbatim substring of the stored content.
+ */
+export function sourceQuote(entry: Pick<EvidenceEntry, "content">): string {
+  const text = (entry.content ?? "").trim();
+  if (text.length === 0) return "";
+  if (text.length <= SOURCE_QUOTE_LIMIT) return text;
+  const clipped = text.slice(0, SOURCE_QUOTE_LIMIT);
+  const breakpoints = [clipped.lastIndexOf(". "), clipped.lastIndexOf("; "), clipped.lastIndexOf("\n")];
+  const lastBreak = Math.max(...breakpoints);
+  if (lastBreak > 40) return clipped.slice(0, lastBreak + 1).trim();
+  return clipped.trim();
+}
+
 function sourceRef(entry: EvidenceEntry, index: number, scopeId: string): SourceRef {
   const type = entry.type === "belief" ? "belief" : "evidence";
+  const quote = sourceQuote(entry);
   return {
     index,
     id: entry.id,
@@ -1047,6 +1069,7 @@ function sourceRef(entry: EvidenceEntry, index: number, scopeId: string): Source
     ...(entry.sourceUri ? { sourceUri: entry.sourceUri } : {}),
     ...(entry.standing ? { standing: entry.standing } : {}),
     ...(entry.claimKey ? { claimKey: entry.claimKey } : {}),
+    ...(quote ? { quote } : {}),
   };
 }
 
@@ -1120,6 +1143,7 @@ function buildWriterContext(
   graph: ReadonlyMap<string, number>,
   knowledge: ReadonlyMap<string, EntityView> = new Map(),
   communities: ReadonlyMap<string, CommunityView> = new Map(),
+  scopeId = "",
 ): {
   context: string;
   sources: SourceRef[];
@@ -1145,7 +1169,7 @@ function buildWriterContext(
   }
   return {
     context,
-    sources: selected.map((entry, index) => sourceRef(entry, index + 1, "")),
+    sources: selected.map((entry, index) => sourceRef(entry, index + 1, scopeId)),
     graphBlock: graphLines.join("\n"),
     knowledgeBlock: buildKnowledgeBlock(knowledge),
     communitiesBlock: buildCommunityBlock(communities),
@@ -1474,6 +1498,7 @@ export async function* runRemoteResearch(
       graph,
       knowledge,
       communities,
+      input.scopeId,
     );
     const userContent = [
       ...(knowledgeBlock ? [knowledgeBlock, ""] : []),

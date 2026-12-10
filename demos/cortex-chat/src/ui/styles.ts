@@ -416,9 +416,13 @@ a { color: var(--accent); text-decoration: underline dotted; text-underline-offs
   display: inline-flex; align-items: center; gap: 6px; max-width: 240px;
   min-height: 24px; padding: 2px 8px 2px 6px; border-radius: 6px;
   border: 1px solid var(--border); background: var(--bg); color: var(--fg2);
-  font-size: 11.5px; text-align: left;
+  font-size: 11.5px; text-align: left; cursor: pointer;
+  transition: border-color var(--dur-micro) var(--ease), color var(--dur-micro) var(--ease), box-shadow var(--dur-micro) var(--ease);
 }
-.source-chip:hover { border-color: var(--ring); color: var(--fg1); }
+.source-chip:hover, .source-chip:focus-visible {
+  border-color: var(--accent); color: var(--fg1);
+  box-shadow: 0 0 0 2px color-mix(in oklch, var(--accent) 22%, transparent);
+}
 .source-chip__index { font-family: var(--font-mono); font-size: 10px; color: var(--fg3); }
 .source-chip__title { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .badge {
@@ -502,10 +506,14 @@ a { color: var(--accent); text-decoration: underline dotted; text-underline-offs
 }
 .modal[hidden] { display: none; }
 .modal__panel {
-  width: min(720px, 100%); max-height: calc(.8 * var(--pwa-vh) / var(--ui-scale));
-  overflow-y: auto; border-radius: var(--radius-xl); border: 1px solid var(--border);
-  background: var(--popover); box-shadow: var(--shadow-xl); padding: 16px 18px;
+  width: min(780px, 100%); max-width: 780px;
+  max-height: calc(.85 * var(--pwa-vh) / var(--ui-scale));
+  display: flex; flex-direction: column; overflow: hidden;
+  border-radius: var(--radius-xl); border: 1px solid var(--border);
+  background: var(--popover); box-shadow: var(--shadow-xl); padding: 16px 18px 0;
 }
+.modal__head, .modal__subbar { flex: 0 0 auto; }
+.modal__body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px 0 16px; }
 .modal__head { display: flex; align-items: flex-start; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
 .modal__glyph {
   width: 36px; height: 36px; flex: 0 0 auto; border-radius: 9px;
@@ -516,6 +524,45 @@ a { color: var(--accent); text-decoration: underline dotted; text-underline-offs
 .modal__titles { flex: 1; min-width: 0; display: grid; gap: 2px; }
 .modal__title { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -0.01em; line-height: 1.3; overflow-wrap: anywhere; }
 .modal__sub { font-family: var(--font-mono); font-size: 10.5px; color: var(--fg3); text-transform: uppercase; letter-spacing: .05em; overflow-wrap: anywhere; }
+
+/* ---------- full-source document view ---------- */
+.modal__subbar {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 8px 0; border-bottom: 1px solid var(--border);
+}
+.modal__subbar[hidden] { display: none; }
+.modal__subbar-count {
+  font-family: var(--font-mono); font-size: 10.5px; letter-spacing: .05em;
+  text-transform: uppercase; color: var(--fg3);
+}
+.modal__subbar-spacer { flex: 1 1 auto; }
+.inspector-tabs { display: flex; gap: 4px; margin-top: 12px; }
+.inspector-tab {
+  height: 24px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--border);
+  background: transparent; color: var(--fg3); cursor: pointer;
+  font-family: var(--font-mono); font-size: 9.5px; letter-spacing: .08em; text-transform: uppercase;
+}
+.inspector-tab:hover { border-color: var(--ring); color: var(--fg1); }
+.inspector-tab[aria-pressed="true"] { background: var(--accent); border-color: transparent; color: var(--accent-fg); }
+.inspector-pane { margin-top: 10px; }
+.source-doc { display: grid; gap: 10px; }
+.source-doc__chunk {
+  border-radius: var(--radius); border: 1px solid transparent; padding: 10px 12px;
+  transition: opacity var(--dur-micro) var(--ease), background var(--dur-micro) var(--ease);
+}
+.source-doc__context { opacity: .6; border-color: var(--border); background: var(--bg); }
+.source-doc__context:hover, .source-doc__context:focus-within { opacity: .9; }
+.source-doc__highlight {
+  opacity: 1;
+  border: 1px solid color-mix(in oklch, var(--accent) 30%, var(--border));
+  border-left: 3px solid var(--accent);
+  background: color-mix(in oklch, var(--accent) 9%, transparent);
+}
+.source-doc__highlight .markdown-content, .source-doc__highlight { color: var(--fg1); }
+.source-doc__mark {
+  background: color-mix(in oklch, var(--accent) 26%, transparent);
+  color: var(--fg1); padding: 0 2px; border-radius: 2px;
+}
 .modal__section { margin-top: 14px; display: grid; gap: 6px; }
 .modal__section > .eyebrow { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .quote-box {

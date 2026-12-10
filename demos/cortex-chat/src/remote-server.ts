@@ -23,6 +23,7 @@ import type { ChatFrame } from "./pi-bridge.ts";
 import type { RecallItem } from "@mocaos/cortex-core";
 import type { Preset, SuggestedQuestion } from "./ui/presets.ts";
 import { runRemoteResearch, type HistoryMessage } from "./researcher.ts";
+import { assembleSourceDoc, verbatimSlice, type SourceDocRecord } from "./source-doc.ts";
 
 export const REMOTE_CHAT_VERSION = "2.0.0-alpha.1";
 
@@ -266,6 +267,21 @@ function titleOf(item: RecallItem): string {
   return item.sourceUri?.replace(/^upload:\/\//u, "").slice(0, 96) ?? item.id;
 }
 
+/** Project a daemon `/v1/evidence` row onto the shared document assembler. */
+function toSourceDocRecord(record: Json): SourceDocRecord {
+  const metadata = record.metadata;
+  return {
+    id: String(record.id ?? ""),
+    content: String(record.content ?? ""),
+    ...(typeof record.status === "string" ? { status: record.status } : {}),
+    ...(typeof record.seq === "number" ? { seq: record.seq } : {}),
+    ...(typeof record.recordedAt === "number" ? { recordedAt: record.recordedAt } : {}),
+    ...(metadata && typeof metadata === "object" && !Array.isArray(metadata)
+      ? { metadata: metadata as Record<string, unknown> }
+      : {}),
+  };
+}
+
 /**
  * Conversation history that `/api/ask` accepts. Entries are validated and the
  * list is capped at 12 messages so a stale browser cannot grow the prompt.
@@ -507,10 +523,32 @@ export function createRemoteChatHandler(
         const metadata = (record.metadata as Json) ?? {};
         const content = String(record.content ?? "");
         const query = url.searchParams.get("q")?.trim() ?? "";
-        const matchedQuote =
-          query && content.toLowerCase().includes(query.toLowerCase())
-            ? query
-            : undefined;
+        const matchedQuote = verbatimSlice(content, query);
+        // The cited chunk is one row; the source document is all of its
+        // siblings. Fetch them so the inspector can render the full text and
+        // scroll to the referenced passage instead of showing one excerpt.
+        // Reading order comes from `metadata.chunkIndex` (when the ingester
+        // recorded it), falling back to `seq` / `recordedAt`.
+        let records: Json[] = [record];
+        const sourceUri = typeof record.sourceUri === "string" ? record.sourceUri : "";
+        const scopeId = typeof record.scopeId === "string" ? record.scopeId : "";
+        if (sourceUri && scopeId) {
+          try {
+            const bySource = await cortexFetch(
+              options,
+              `/v1/evidence/by-source?scope=${encodeURIComponent(scopeId)}&sourceUri=${encodeURIComponent(sourceUri)}&limit=500`,
+            );
+            const items = Array.isArray(bySource.items) ? (bySource.items as Json[]) : [];
+            if (items.length > 0) records = [...items, record];
+          } catch {
+            // Graceful fallback: a single-chunk document still renders.
+            records = [record];
+          }
+        }
+        const doc = assembleSourceDoc(
+          records.map(toSourceDocRecord).filter((item) => item.id.length > 0),
+          toSourceDocRecord(record),
+        );
         return json({
           kind: "evidence",
           id: record.id,
@@ -529,10 +567,19 @@ export function createRemoteChatHandler(
           ...(record.validAt !== undefined ? { validAt: record.validAt } : {}),
           quoteVerified: Boolean(matchedQuote),
           ...(record.media ? { media: record.media } : {}),
+          ...(!record.media && record.status !== "active" && metadata.media === true
+            ? { mediaShredded: true }
+            : {}),
           quotes: [],
           citingBeliefs: [],
           contestedAlternatives: [],
           ...(matchedQuote ? { matchedQuote } : {}),
+          chunks: doc.chunks,
+          fullContent: doc.fullContent,
+          matchedChunkId: doc.matchedChunkId,
+          matchedChunkIndex: doc.matchedChunkIndex,
+          chunkCount: doc.chunkCount,
+          matchedContent: doc.matchedContent,
         });
       } catch (error) {
         return errorJson(
@@ -552,13 +599,63 @@ export function createRemoteChatHandler(
           `/v1/graph?scope=${encodeURIComponent(scopeId)}&belief_id=${encodeURIComponent(beliefId)}&depth=4`,
         );
         if (!graph.why) return errorJson("why.not_found", `no why() for ${beliefId}`, 404);
+        // Hydrate the evidence the why() tree points at, exactly like the local
+        // server's collectEvidenceNodes: the client renders titles, source URIs
+        // and quote text from this map. Bounded so a deep tree cannot fan out
+        // into an unbounded number of daemon calls.
+        const evidenceIds: string[] = [];
+        const seenEvidence = new Set<string>();
+        const collectEvidenceIds = (node: unknown): void => {
+          if (!node || typeof node !== "object" || evidenceIds.length >= 16) return;
+          const derived = (node as Json).derivedFrom;
+          if (!Array.isArray(derived)) return;
+          for (const edge of derived) {
+            if (!edge || typeof edge !== "object") continue;
+            const row = edge as Json;
+            if (
+              row.parentType === "evidence" &&
+              typeof row.parentId === "string" &&
+              row.parentId &&
+              !seenEvidence.has(row.parentId)
+            ) {
+              seenEvidence.add(row.parentId);
+              evidenceIds.push(row.parentId);
+              if (evidenceIds.length >= 16) return;
+            }
+            if (row.node) collectEvidenceIds(row.node);
+          }
+        };
+        collectEvidenceIds(graph.why);
+        const settled = await Promise.allSettled(
+          evidenceIds.map((id) => cortexFetch(options, `/v1/evidence?id=${encodeURIComponent(id)}`)),
+        );
+        const evidence: Record<
+          string,
+          { content: string; title: string; sourceUri?: string; contentHash: string }
+        > = {};
+        settled.forEach((result, position) => {
+          if (result.status !== "fulfilled") return;
+          const id = evidenceIds[position];
+          if (!id) return;
+          const record = (result.value.evidence as Json) ?? {};
+          const metadata = (record.metadata as Json) ?? {};
+          evidence[id] = {
+            content: String(record.content ?? ""),
+            title:
+              typeof metadata.title === "string" && metadata.title.trim()
+                ? metadata.title
+                : titleOf(record as unknown as RecallItem),
+            contentHash: String(record.contentHash ?? ""),
+            ...(typeof record.sourceUri === "string" ? { sourceUri: record.sourceUri } : {}),
+          };
+        });
         return json({
           kind: "belief",
           belief: { id: beliefId, scopeId, claimKey: beliefId, content: "" },
           why: graph.why,
           depth: 0,
           contested: graph.contested ?? [],
-          evidence: {},
+          evidence,
         });
       } catch (error) {
         return errorJson(

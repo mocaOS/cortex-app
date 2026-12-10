@@ -33,6 +33,8 @@ export const CLIENT_JS = String.raw`
     lastEvidenceId: null,
     lastEvidenceTitle: "",
     inspectorStack: [],
+    inspectorQuote: "",
+    inspectorUri: "",
     forgetTarget: null,
     forgetReceipt: null,
     lastQuestion: "",
@@ -41,6 +43,9 @@ export const CLIENT_JS = String.raw`
     pendingMedia: null,
     graph: null
   };
+  // Monotonic request token: a stale evidence/why fetch that resolves after a
+  // newer inspector navigation (or a close) is dropped, never painted.
+  var inspectorReqSeq = 0;
 
   // ---------------------------------------------------------------------
   // helpers
@@ -128,6 +133,9 @@ export const CLIENT_JS = String.raw`
   function shortDate(ms) {
     try { return new Date(ms).toISOString().slice(0, 10); } catch (err) { return ""; }
   }
+  function isSafeHttpUrl(uri) {
+    return /^https?:\/\//i.test(String(uri || "").trim());
+  }
 
   // ---------------------------------------------------------------------
   // persistence (sessions only; memory is Cortex)
@@ -170,17 +178,87 @@ export const CLIENT_JS = String.raw`
   // ---------------------------------------------------------------------
   // markdown (escaped first, then a deliberately small formatter)
   // ---------------------------------------------------------------------
-  function inline(text) {
-    var tick = String.fromCharCode(96);
-    var out = text.replace(/\[src_([0-9]+)\]/g, function (_, n) {
-      return ' <button class="cite" type="button" data-cite="' + n + '" aria-label="Open source ' + n + '">' + n + "</button> ";
+  // Citations: the writer emits [1], [3], [1][3], [1, 3], [1; 3], [1 & 3],
+  // [1 and 3] and the recall layer emits [src_1] / [src_1, src_3] /
+  // [Research Summary, src_2]. Every one of those becomes the same clickable
+  // badge; markdown links [label](url) and code spans are never touched.
+  var CITE_SRC = /src_([0-9]+)/gi;
+  var CITE_NUM = /^[0-9]+(?:\s*(?:,|;|\+|&amp;|&|and)\s*[0-9]+)*$/i;
+
+  function citeSource(sources, n, isSrcToken) {
+    if (!sources || !sources.length) {
+      // Before the sources frame lands, keep the shapes the writer emits live;
+      // renderAll() re-renders with exact source validation once it arrives.
+      if (isSrcToken ? n >= 1 && n <= 99 : n >= 1 && n <= 50) return { index: n };
+      return null;
+    }
+    for (var i = 0; i < sources.length; i += 1) {
+      if (Number(sources[i].index) === n) return sources[i];
+    }
+    return null;
+  }
+  function citeButton(n, source) {
+    var name = source && (source.title || source.sourceUri);
+    var title = name ? "Source " + n + ": " + name : "Open source " + n;
+    return '<button class="cite" type="button" data-cite="' + n +
+      '" aria-label="Open source ' + n + '" title="' + esc(title) + '">' + n + "</button>";
+  }
+  function renderCiteGroup(inner, sources) {
+    var buttons = [];
+    var match;
+    CITE_SRC.lastIndex = 0;
+    var tokenNumbers = [];
+    while ((match = CITE_SRC.exec(inner)) !== null) tokenNumbers.push(Number(match[1]));
+    if (tokenNumbers.length) {
+      for (var i = 0; i < tokenNumbers.length; i += 1) {
+        var fromToken = citeSource(sources, tokenNumbers[i], true);
+        if (fromToken) buttons.push(citeButton(tokenNumbers[i], fromToken));
+      }
+      return buttons.length ? buttons.join("") : null;
+    }
+    var compact = inner.replace(/\s+/g, " ").trim();
+    if (!CITE_NUM.test(compact)) return null;
+    var numbers = compact.match(/[0-9]+/g) || [];
+    for (var j = 0; j < numbers.length; j += 1) {
+      var n = Number(numbers[j]);
+      var source = citeSource(sources, n, false);
+      if (source) buttons.push(citeButton(n, source));
+    }
+    return buttons.length ? buttons.join("") : null;
+  }
+  var ORPHAN_SRC = /\s?\[[^\[\]]*src_[0-9]+[^\[\]]*\]/gi;
+  function citeReplace(text, sources, orphan) {
+    // sources === null means "document text": never invent citation badges.
+    if (sources === null) return String(text);
+    if (orphan) {
+      // A finished answer with no sources: strip the recall layer's [src_N]
+      // tokens (v1 behaviour) instead of rendering dead buttons. Plain numeric
+      // brackets stay literal text.
+      return String(text).replace(ORPHAN_SRC, "");
+    }
+    return String(text).replace(/\[([^\[\]]{0,200})\](?!\()/g, function (whole, inner) {
+      var rendered = renderCiteGroup(inner, sources);
+      return rendered === null ? whole : rendered;
     });
+  }
+  function inline(text, sources, orphan) {
+    var tick = String.fromCharCode(96);
+    var guards = [];
+    var out = String(text);
+    // Inline code is extracted first so [1] inside a code span stays literal.
+    out = out.replace(new RegExp(tick + "([^" + tick + "]+)" + tick, "g"), function (_, code) {
+      guards.push("<code>" + code + "</code>");
+      return "\u0001" + (guards.length - 1) + "\u0001";
+    });
+    out = citeReplace(out, sources, orphan);
     out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     out = out.replace(/(^|[^*])\*([^*]+)\*/g, "$1<em>$2</em>");
-    out = out.replace(new RegExp(tick + "([^" + tick + "]+)" + tick, "g"), "<code>$1</code>");
     out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function (_, label, href) {
       if (!/^(https?:\/\/|\/(?!\/))/i.test(href)) return label;
       return '<a href="' + href + '" target="_blank" rel="noopener noreferrer">' + label + "</a>";
+    });
+    out = out.replace(/\u0001([0-9]+)\u0001/g, function (_, index) {
+      return guards[Number(index)] || "";
     });
     return out;
   }
@@ -188,7 +266,7 @@ export const CLIENT_JS = String.raw`
     var tick = String.fromCharCode(96);
     return line.trim().indexOf(tick + tick + tick) === 0;
   }
-  function renderMarkdown(markdown) {
+  function renderMarkdown(markdown, sources, orphan) {
     var text = esc(markdown || "");
     var lines = text.split("\n");
     var html = [];
@@ -197,7 +275,7 @@ export const CLIENT_JS = String.raw`
     var code = null;
     function flushParagraph() {
       if (paragraph.length) {
-        html.push("<p>" + inline(paragraph.join(" ")) + "</p>");
+        html.push("<p>" + inline(paragraph.join(" "), sources, orphan) + "</p>");
         paragraph = [];
       }
     }
@@ -221,12 +299,12 @@ export const CLIENT_JS = String.raw`
       if (heading) {
         flushParagraph(); flushList();
         var level = heading[1].length;
-        html.push("<h" + level + ">" + inline(heading[2]) + "</h" + level + ">");
+        html.push("<h" + level + ">" + inline(heading[2], sources, orphan) + "</h" + level + ">");
         continue;
       }
       if (/^&gt;\s?/.test(line)) {
         flushParagraph(); flushList();
-        html.push("<blockquote>" + inline(line.replace(/^&gt;\s?/, "")) + "</blockquote>");
+        html.push("<blockquote>" + inline(line.replace(/^&gt;\s?/, ""), sources, orphan) + "</blockquote>");
         continue;
       }
       if (/^([-*_])\1{2,}\s*$/.test(line)) { flushParagraph(); flushList(); html.push("<hr />"); continue; }
@@ -236,7 +314,7 @@ export const CLIENT_JS = String.raw`
         flushParagraph();
         var want = ordered ? "ol" : "ul";
         if (list !== want) { flushList(); html.push("<" + want + ">"); list = want; }
-        html.push("<li>" + inline((ordered || bullet)[1]) + "</li>");
+        html.push("<li>" + inline((ordered || bullet)[1], sources, orphan) + "</li>");
         continue;
       }
       if (list) { flushList(); }
@@ -362,6 +440,7 @@ export const CLIENT_JS = String.raw`
   }
   function renderAssistant(message, index, session) {
     var wrap = el("div", "msg");
+    wrap.setAttribute("data-msg-index", String(index));
     if (message.system) {
       var note = el("div", "system-note");
       note.textContent = message.content;
@@ -447,6 +526,7 @@ export const CLIENT_JS = String.raw`
   }
   function renderAnswer(message, index, session) {
     var card = el("div", "answer");
+    card.setAttribute("data-msg-index", String(index));
     var head = el("div", "answer__head");
     var mark = el("span", "mark");
     mark.setAttribute("aria-hidden", "true");
@@ -455,7 +535,11 @@ export const CLIENT_JS = String.raw`
     if (message.asOfIso) head.appendChild(el("span", "asof-badge", "AS OF " + message.asOfIso));
     card.appendChild(head);
     var md = el("div", "markdown-content");
-    md.innerHTML = message.error && !message.content ? "<p>" + esc("Error: " + message.error) + "</p>" : renderMarkdown(message.content);
+    var streaming = Boolean(state.streaming && state.streaming.messageId === message.id);
+    var orphan = !streaming && (!message.sources || message.sources.length === 0);
+    md.innerHTML = message.error && !message.content
+      ? "<p>" + esc("Error: " + message.error) + "</p>"
+      : renderMarkdown(message.content, message.sources || [], orphan);
     card.appendChild(md);
     if (message.sources && message.sources.length) card.appendChild(renderSources(message));
     if (message.trace) card.appendChild(renderTrace(message.trace));
@@ -478,6 +562,7 @@ export const CLIENT_JS = String.raw`
       chip.type = "button";
       chip.setAttribute("data-source", String(source.index));
       chip.setAttribute("aria-label", "Open source " + source.index + ": " + source.title);
+      chip.setAttribute("title", "Open source " + source.index + ": " + source.title + " — full source with the cited passage highlighted");
       chip.appendChild(el("span", "source-chip__index", String(source.index)));
       chip.appendChild(el("span", "source-chip__title", source.title));
       if (source.type === "belief" && source.standing) chip.appendChild(badge(source.standing));
@@ -867,17 +952,31 @@ export const CLIENT_JS = String.raw`
   // source inspector
   // ---------------------------------------------------------------------
   function openSource(source) {
+    if (!source) return;
     if (source.type === "belief") openWhy(source.id, source);
-    else openEvidence(source.id, source.quote, source);
+    else openEvidence(source.id, source.quote || null, source);
   }
   function inspectorOpen() {
     $("inspector").hidden = false;
     $("inspector-panel").focus();
   }
+  function resetInspectorSubbar() {
+    var subbar = $("inspector-subbar");
+    if (!subbar) return null;
+    // Hide first so no previous passage count/integrity flashes while the next
+    // evidence request is still in flight, then drop its content entirely.
+    subbar.hidden = true;
+    subbar.textContent = "";
+    return subbar;
+  }
   function closeInspector() {
+    inspectorReqSeq += 1;
     $("inspector").hidden = true;
     $("inspector-body").textContent = "";
+    resetInspectorSubbar();
     state.inspectorStack = [];
+    state.inspectorQuote = "";
+    state.inspectorUri = "";
   }
   function pushInspector(entry) {
     state.inspectorStack.push(entry);
@@ -895,178 +994,408 @@ export const CLIENT_JS = String.raw`
       var previous = state.inspectorStack[state.inspectorStack.length - 1];
       if (!previous) { closeInspector(); return; }
       if (previous.type === "belief") openWhy(previous.id, null, true);
-      else openEvidence(previous.id, previous.quote, null, true);
+      else openEvidence(previous.id, previous.quote, null, true, previous.noFallbackQuery);
     });
     bar.appendChild(back);
     body.insertBefore(bar, body.firstChild);
   }
-  function openEvidence(id, quote, source, isBack) {
+
+  // ---- full-source document rendering -----------------------------------
+  function normalizeWithMap(text) {
+    var out = [];
+    var map = [];
+    var previousSpace = false;
+    for (var i = 0; i < text.length; i += 1) {
+      var ch = text.charAt(i);
+      if (/\s/.test(ch)) {
+        if (!previousSpace && out.length) { out.push(" "); map.push(i); }
+        previousSpace = true;
+        continue;
+      }
+      previousSpace = false;
+      out.push(ch.toLowerCase());
+      map.push(i);
+    }
+    return { text: out.join(""), map: map };
+  }
+  function locateQuote(content, quote) {
+    var needle = String(quote || "").trim();
+    if (!needle || !content) return null;
+    var index = content.indexOf(needle);
+    if (index >= 0) return { start: index, end: index + needle.length };
+    index = content.toLowerCase().indexOf(needle.toLowerCase());
+    if (index >= 0) return { start: index, end: index + needle.length };
+    var hay = normalizeWithMap(content);
+    var needleNormalized = needle.replace(/\s+/g, " ").trim().toLowerCase();
+    if (!needleNormalized) return null;
+    var at = hay.text.indexOf(needleNormalized);
+    if (at < 0) return null;
+    var start = hay.map[at];
+    var endAt = Math.min(hay.map.length - 1, at + needleNormalized.length - 1);
+    var end = hay.map[endAt] + 1;
+    if (typeof start !== "number" || typeof end !== "number" || end <= start) return null;
+    return { start: start, end: end };
+  }
+  function markInHtml(html, quote) {
+    var needle = esc(String(quote || "").trim());
+    if (!needle || !html) return html;
+    // Split into tags and text nodes so a quote like "http" can never land
+    // inside an attribute such as <a href="https://httpbin.org">.
+    var parts = String(html).split(/(<[^>]+>)/g);
+    var lowerNeedle = needle.toLowerCase();
+    for (var i = 0; i < parts.length; i += 1) {
+      if (i % 2 === 1 || parts[i].charAt(0) === "<") continue;
+      var segment = parts[i];
+      var index = segment.indexOf(needle);
+      if (index < 0) {
+        index = segment.toLowerCase().indexOf(lowerNeedle);
+        if (index < 0) continue;
+        needle = segment.slice(index, index + needle.length);
+      }
+      parts[i] = segment.slice(0, index) +
+        '<mark class="source-doc__mark">' + needle + "</mark>" +
+        segment.slice(index + needle.length);
+      return parts.join("");
+    }
+    return html;
+  }
+  function sourceChunkNode(kind) {
+    return el("div", "source-doc__chunk " + kind + " markdown-content");
+  }
+  function highlightedNode() {
+    var node = sourceChunkNode("source-doc__highlight");
+    node.setAttribute("id", "inspector-highlight");
+    node.setAttribute("data-highlight", "true");
+    return node;
+  }
+  function renderSourceDoc(detail, quote) {
+    var doc = el("div", "source-doc");
+    var chunks = Array.isArray(detail.chunks) ? detail.chunks : [];
+    var fullContent = String(detail.fullContent || detail.content || "");
+    var matchedQuote = String(detail.matchedQuote || quote || "");
+    if (chunks.length > 1) {
+      chunks.forEach(function (chunk) {
+        var isMatch = Boolean(chunk.isMatch) || chunk.id === detail.matchedChunkId;
+        var node = isMatch ? highlightedNode() : sourceChunkNode("source-doc__context");
+        var html = renderMarkdown(String(chunk.content || ""), null);
+        if (isMatch && matchedQuote) html = markInHtml(html, matchedQuote);
+        node.innerHTML = html || "<p></p>";
+        doc.appendChild(node);
+      });
+      return doc;
+    }
+    var location = locateQuote(fullContent, matchedQuote);
+    if (location) {
+      var before = fullContent.slice(0, location.start);
+      var match = fullContent.slice(location.start, location.end);
+      var after = fullContent.slice(location.end);
+      if (before.trim().length) {
+        var beforeNode = sourceChunkNode("source-doc__context");
+        beforeNode.innerHTML = renderMarkdown(before, null);
+        doc.appendChild(beforeNode);
+      }
+      var matchNode = highlightedNode();
+      matchNode.innerHTML = renderMarkdown(match, null) || "<p></p>";
+      doc.appendChild(matchNode);
+      if (after.trim().length) {
+        var afterNode = sourceChunkNode("source-doc__context");
+        afterNode.innerHTML = renderMarkdown(after, null);
+        doc.appendChild(afterNode);
+      }
+      return doc;
+    }
+    var whole = highlightedNode();
+    whole.innerHTML = renderMarkdown(fullContent || String(detail.content || ""), null) || "<p></p>";
+    doc.appendChild(whole);
+    return doc;
+  }
+  function jumpToHighlight() {
+    var node = $("inspector-highlight");
+    if (!node && document.querySelector) node = document.querySelector("#inspector-highlight");
+    if (!node) return false;
+    if (typeof node.scrollIntoView === "function") {
+      node.scrollIntoView({ behavior: "smooth", block: "center" });
+      return true;
+    }
+    return false;
+  }
+  function scrollToHighlight() {
+    var run = function () { jumpToHighlight(); };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+    else setTimeout(run, 0);
+    setTimeout(run, 80);
+  }
+  function renderInspectorSubbar(detail, quote) {
+    var subbar = $("inspector-subbar");
+    if (!subbar) return;
+    var chunkCount = Number(detail.chunkCount || (Array.isArray(detail.chunks) ? detail.chunks.length : 1) || 1);
+    var matchedIndex = Number(detail.matchedChunkIndex || 0);
+    state.inspectorQuote = String(detail.matchedQuote || quote || detail.matchedContent || detail.content || "");
+    state.inspectorUri = String(detail.sourceUri || "");
+    // Rebuild from scratch: openEvidence/closeInspector clear the subbar's text
+    // so no stale passage count survives a failed or superseded navigation.
+    subbar.textContent = "";
+    var counter = el("span", "modal__subbar-count", "Passage " + (matchedIndex + 1) + " of " + chunkCount);
+    counter.setAttribute("id", "inspector-passage");
+    var integrity = el("span", "badge badge--integrity", integrityLabel(detail.integrity));
+    integrity.setAttribute("id", "inspector-integrity");
+    var spacer = el("span", "modal__subbar-spacer");
+    var jump = el("button", "btn btn--small", "Jump to cited passage");
+    jump.type = "button";
+    jump.setAttribute("id", "inspector-jump-btn");
+    jump.setAttribute("title", "Scroll back to the cited passage");
+    jump.addEventListener("click", function () {
+      if (!jumpToHighlight()) toast("The cited passage is not on screen");
+    });
+    var copy = el("button", "btn btn--small", "Copy quote");
+    copy.type = "button";
+    copy.setAttribute("id", "inspector-copy-btn");
+    copy.hidden = !state.inspectorQuote;
+    copy.addEventListener("click", function () {
+      copyText(state.inspectorQuote || "No quote loaded", "Quote copied");
+    });
+    var link = el("button", "btn btn--small", "Open source");
+    link.type = "button";
+    link.setAttribute("id", "inspector-link-btn");
+    var uri = state.inspectorUri;
+    link.hidden = !isSafeHttpUrl(uri);
+    link.addEventListener("click", function () {
+      if (isSafeHttpUrl(uri)) window.open(uri, "_blank", "noopener");
+    });
+    subbar.appendChild(counter);
+    subbar.appendChild(integrity);
+    subbar.appendChild(spacer);
+    subbar.appendChild(jump);
+    subbar.appendChild(copy);
+    subbar.appendChild(link);
+    subbar.hidden = false;
+  }
+  function renderEvidenceActions(detail, content) {
+    var actions = el("div", "modal__actions");
+    var match = String(detail.matchedQuote || "");
+    var copy = el("button", "btn btn--small", "Copy quote");
+    copy.type = "button";
+    copy.addEventListener("click", function () { copyText(match || content.slice(0, 400), "Quote copied"); });
+    if (isSafeHttpUrl(detail.sourceUri)) {
+      var open = el("button", "btn btn--small", "Open source URI");
+      open.type = "button";
+      open.addEventListener("click", function () {
+        if (isSafeHttpUrl(detail.sourceUri)) window.open(detail.sourceUri, "_blank", "noopener");
+      });
+      actions.appendChild(open);
+    }
+    var assert = el("button", "btn btn--small", "Assert belief from this");
+    assert.type = "button";
+    assert.addEventListener("click", function () {
+      closeInspector();
+      openDrawer();
+      $("evidence-content").value = content;
+      $("evidence-title").value = detail.title || "";
+      $("evidence-uri").value = detail.sourceUri || "";
+      $("claim-quote").value = match || content.slice(0, 160);
+      state.lastEvidenceId = detail.id;
+      $("assert-btn").disabled = false;
+      $("assert-hint").textContent = "Asserting against existing evidence " + detail.id + ".";
+    });
+    var forget = el("button", "btn btn--danger btn--small", "Forget this evidence");
+    forget.type = "button";
+    forget.addEventListener("click", function () { openForget({ kind: "evidence", id: detail.id, title: detail.title, content: content.slice(0, 200), media: Boolean(detail.media || detail.mediaShredded) }); });
+    actions.appendChild(copy); actions.appendChild(assert); actions.appendChild(forget);
+    return actions;
+  }
+  function openEvidence(id, quote, source, isBack, noFallbackQuery) {
     var body = $("inspector-body");
+    var reqSeq = (inspectorReqSeq += 1);
     $("inspector-glyph").textContent = "▤";
     $("inspector-title").textContent = source && source.title ? source.title : "Evidence";
     $("inspector-sub").textContent = "EVIDENCE · " + id;
     body.textContent = "";
-    if (!isBack) pushInspector({ type: "evidence", id: id, quote: quote });
+    // Kill the previous passage counter/URI before the next fetch starts: a
+    // stale request must never paint over a newer one.
+    resetInspectorSubbar();
+    state.inspectorQuote = quote || "";
+    state.inspectorUri = "";
+    if (!isBack) pushInspector({ type: "evidence", id: id, quote: quote, noFallbackQuery: Boolean(noFallbackQuery) });
     body.appendChild(el("p", "hint", "Loading evidence…"));
     inspectorOpen();
-    fetch("/api/evidence/" + encodeURIComponent(id) + "?q=" + encodeURIComponent(quote || state.lastQuestion || ""))
+    // A why() edge already names the passage; never replace it with an
+    // unrelated chat question just because the edge carried no quote.
+    var query = quote || (noFallbackQuery ? "" : state.lastQuestion || "");
+    fetch("/api/evidence/" + encodeURIComponent(id) + "?q=" + encodeURIComponent(query))
       .then(function (r) { if (!r.ok) throw new Error("evidence not found"); return r.json(); })
       .then(function (detail) {
+        if (reqSeq !== inspectorReqSeq) return;
         body.textContent = "";
         renderInspectorBreadcrumb();
         $("inspector-title").textContent = detail.title || "Evidence";
         $("inspector-sub").textContent = "EVIDENCE · " + integrityLabel(detail.integrity) + " · RECORDED " + new Date(detail.recordedAt).toISOString().slice(0, 10) + " · HASH " + shortHash(detail.contentHash);
-        var head = el("div", "modal__section");
-        var row = el("div", "modal__section");
-        row.style.display = "flex"; row.style.flexWrap = "wrap"; row.style.gap = "6px";
-        row.appendChild(el("span", "badge badge--integrity", integrityLabel(detail.integrity)));
-        if (detail.standing) row.appendChild(badge(detail.standing));
-        if (detail.quoteVerified) row.appendChild(el("span", "verified", "QUOTE VERIFIED ✓"));
-        if (detail.status !== "active") row.appendChild(el("span", "badge", "RETRACTED"));
-        head.appendChild(row);
-        body.appendChild(head);
-
-        if (detail.media) {
-          var mediaSection = el("div", "modal__section");
-          mediaSection.appendChild(el("div", "eyebrow", "Image evidence"));
-          var url = mediaUrl(detail.media);
-          if (url) {
-            var figure = el("figure", "evidence-media");
-            var thumb = el("img", "evidence-thumb");
-            thumb.setAttribute("src", url);
-            thumb.setAttribute("alt", detail.media.caption || detail.title || "Evidence image");
-            thumb.setAttribute("loading", "lazy");
-            figure.appendChild(thumb);
-            if (detail.media.caption) figure.appendChild(el("figcaption", "evidence-media__caption", detail.media.caption));
-            mediaSection.appendChild(figure);
-          } else {
-            mediaSection.appendChild(el("div", "notice notice--warn", "Image payload failed strict MIME/base64 validation"));
-          }
-          var mediaMeta = el("div", "claim__head");
-          mediaMeta.appendChild(el("span", "badge badge--integrity", String(detail.media.mimeType).toUpperCase()));
-          mediaMeta.appendChild(el("span", "media-hash", "sha256 " + shortHash(detail.media.sha256)));
-          mediaSection.appendChild(mediaMeta);
-          body.appendChild(mediaSection);
-        } else if (detail.status !== "active") {
-          var shredded = el("div", "modal__section");
-          shredded.appendChild(el("div", "notice notice--warn", "MEDIA SHREDDED · no image payload remains"));
-          body.appendChild(shredded);
-        }
-
-        var quoteSection = el("div", "modal__section");
-        quoteSection.appendChild(el("div", "eyebrow", "Matched evidence"));
-        var box = el("div", "quote-box");
+        renderInspectorSubbar(detail, quote);
         var content = String(detail.content || "");
-        var match = detail.matchedQuote || "";
-        if (match && content.indexOf(match) >= 0) {
-          var idx = content.indexOf(match);
-          var before = content.slice(Math.max(0, idx - 260), idx);
-          var after = content.slice(idx + match.length, idx + match.length + 260);
-          box.innerHTML = (before ? '<span class="before">' + esc(before) + "</span>" : "") + "<mark>" + esc(match) + "</mark>" + (after ? '<span class="after">' + esc(after) + "</span>" : "");
-        } else {
-          box.textContent = content;
-        }
-        quoteSection.appendChild(box);
-        body.appendChild(quoteSection);
 
-        if (detail.quotes && detail.quotes.length) {
-          var qSection = el("div", "modal__section");
-          qSection.appendChild(el("div", "eyebrow", "Verbatim quotes"));
-          detail.quotes.forEach(function (q) {
-            var line = el("div", "recorded");
-            line.appendChild(el("div", "recorded__id", q.claimKey + " · " + (q.verified ? "verified" : "NOT FOUND")));
-            line.appendChild(el("div", null, "“" + q.quote + "”"));
-            qSection.appendChild(line);
-          });
-          body.appendChild(qSection);
-        }
+        var badges = el("div", "modal__section");
+        var badgeRow = el("div", "claim__head");
+        badgeRow.appendChild(el("span", "badge badge--integrity", integrityLabel(detail.integrity)));
+        if (detail.standing) badgeRow.appendChild(badge(detail.standing));
+        if (detail.quoteVerified) badgeRow.appendChild(el("span", "verified", "QUOTE VERIFIED ✓"));
+        if (detail.status !== "active") badgeRow.appendChild(el("span", "badge", "RETRACTED"));
+        badges.appendChild(badgeRow);
+        body.appendChild(badges);
 
-        if (detail.citingBeliefs && detail.citingBeliefs.length) {
-          var bSection = el("div", "modal__section");
-          bSection.appendChild(el("div", "eyebrow", "Beliefs built on this evidence"));
-          detail.citingBeliefs.forEach(function (belief) {
-            var line = el("button", "recorded");
-            line.type = "button";
-            line.style.textAlign = "left";
-            var top = el("div", "recorded__id", belief.claimKey);
-            var mid = el("div", null, belief.content.slice(0, 180));
-            var badges = el("div", "claim__head");
-            badges.appendChild(badge(belief.standing));
-            line.appendChild(top); line.appendChild(mid); line.appendChild(badges);
-            line.addEventListener("click", function () { openWhy(belief.id); });
-            bSection.appendChild(line);
-          });
-          body.appendChild(bSection);
-        }
+        var tabs = el("div", "inspector-tabs");
+        var tabFull = el("button", "inspector-tab", "Full source");
+        tabFull.type = "button";
+        var tabProv = el("button", "inspector-tab", "Provenance & lineage");
+        tabProv.type = "button";
+        tabs.appendChild(tabFull);
+        tabs.appendChild(tabProv);
+        body.appendChild(tabs);
+        var pane = el("div", "inspector-pane");
+        body.appendChild(pane);
 
-        if (detail.contestedAlternatives && detail.contestedAlternatives.length) {
-          var claims = [];
-          var seenClaims = {};
-          (detail.citingBeliefs || []).forEach(function (belief) {
-            if (seenClaims[belief.id]) return;
-            seenClaims[belief.id] = true;
-            claims.push({
-              beliefId: belief.id,
-              content: belief.content,
-              standing: belief.standing,
-              authorPrincipalId: belief.authorPrincipalId
-            });
-          });
-          detail.contestedAlternatives.forEach(function (alternative) {
-            if (seenClaims[alternative.beliefId]) return;
-            seenClaims[alternative.beliefId] = true;
-            claims.push(alternative);
-          });
-          body.appendChild(renderContested(claims));
+        function setTab(which) {
+          tabFull.setAttribute("aria-pressed", which === "full" ? "true" : "false");
+          tabProv.setAttribute("aria-pressed", which === "prov" ? "true" : "false");
+          pane.textContent = "";
+          if (which === "full") {
+            renderEvidenceMedia(pane, detail);
+            pane.appendChild(renderSourceDoc(detail, quote));
+            scrollToHighlight();
+          } else {
+            renderProvenancePane(pane, detail, content);
+          }
         }
+        tabFull.addEventListener("click", function () { setTab("full"); });
+        tabProv.addEventListener("click", function () { setTab("prov"); });
+        setTab("full");
 
-        var actions = el("div", "modal__actions");
-        var copy = el("button", "btn btn--small", "Copy quote");
-        copy.type = "button";
-        copy.addEventListener("click", function () { copyText(match || content.slice(0, 400), "Quote copied"); });
-        if (detail.sourceUri) {
-          var open = el("button", "btn btn--small", "Open source URI");
-          open.type = "button";
-          open.addEventListener("click", function () { window.open(detail.sourceUri, "_blank", "noopener"); });
-          actions.appendChild(open);
-        }
-        var assert = el("button", "btn btn--small", "Assert belief from this");
-        assert.type = "button";
-        assert.addEventListener("click", function () {
-          closeInspector();
-          openDrawer();
-          $("evidence-content").value = content;
-          $("evidence-title").value = detail.title || "";
-          $("evidence-uri").value = detail.sourceUri || "";
-          $("claim-quote").value = match || content.slice(0, 160);
-          state.lastEvidenceId = detail.id;
-          $("assert-btn").disabled = false;
-          $("assert-hint").textContent = "Asserting against existing evidence " + detail.id + ".";
-        });
-        var forget = el("button", "btn btn--danger btn--small", "Forget this evidence");
-        forget.type = "button";
-        forget.addEventListener("click", function () { openForget({ kind: "evidence", id: detail.id, title: detail.title, content: content.slice(0, 200), media: Boolean(detail.media) }); });
-        actions.appendChild(copy); actions.appendChild(assert); actions.appendChild(forget);
-        body.appendChild(actions);
+        body.appendChild(renderEvidenceActions(detail, content));
       })
       .catch(function (error) {
+        if (reqSeq !== inspectorReqSeq) return;
         body.textContent = "";
+        resetInspectorSubbar();
         renderInspectorBreadcrumb();
         body.appendChild(el("div", "notice notice--error", error.message || "Could not load evidence"));
       });
   }
+  function renderEvidenceMedia(host, detail) {
+    if (!detail.media) {
+      // Only a record that actually carried an image earns the shred notice;
+      // a plain retracted text record must not look like lost media.
+      if (detail.mediaShredded) {
+        var shredded = el("div", "modal__section");
+        shredded.appendChild(el("div", "notice notice--warn", "MEDIA SHREDDED · no image payload remains"));
+        host.appendChild(shredded);
+      }
+      return;
+    }
+    var mediaSection = el("div", "modal__section");
+    mediaSection.appendChild(el("div", "eyebrow", "Image evidence"));
+    var url = mediaUrl(detail.media);
+    if (url) {
+      var figure = el("figure", "evidence-media");
+      var thumb = el("img", "evidence-thumb");
+      thumb.setAttribute("src", url);
+      thumb.setAttribute("alt", detail.media.caption || detail.title || "Evidence image");
+      thumb.setAttribute("loading", "lazy");
+      figure.appendChild(thumb);
+      if (detail.media.caption) figure.appendChild(el("figcaption", "evidence-media__caption", detail.media.caption));
+      mediaSection.appendChild(figure);
+    } else {
+      mediaSection.appendChild(el("div", "notice notice--warn", "Image payload failed strict MIME/base64 validation"));
+    }
+    var mediaMeta = el("div", "claim__head");
+    mediaMeta.appendChild(el("span", "badge badge--integrity", String(detail.media.mimeType).toUpperCase()));
+    mediaMeta.appendChild(el("span", "media-hash", "sha256 " + shortHash(detail.media.sha256)));
+    mediaSection.appendChild(mediaMeta);
+    host.appendChild(mediaSection);
+  }
+  function renderProvenancePane(host, detail, content) {
+    renderEvidenceMedia(host, detail);
+
+    var quoteSection = el("div", "modal__section");
+    quoteSection.appendChild(el("div", "eyebrow", "Matched evidence · verbatim"));
+    var box = el("div", "quote-box");
+    var match = String(detail.matchedQuote || "");
+    if (match && content.indexOf(match) >= 0) {
+      var idx = content.indexOf(match);
+      var before = content.slice(Math.max(0, idx - 260), idx);
+      var after = content.slice(idx + match.length, idx + match.length + 260);
+      box.innerHTML = (before ? '<span class="before">' + esc(before) + "</span>" : "") + "<mark>" + esc(match) + "</mark>" + (after ? '<span class="after">' + esc(after) + "</span>" : "");
+    } else {
+      box.textContent = content;
+    }
+    quoteSection.appendChild(box);
+    host.appendChild(quoteSection);
+
+    if (detail.quotes && detail.quotes.length) {
+      var qSection = el("div", "modal__section");
+      qSection.appendChild(el("div", "eyebrow", "Verbatim quotes"));
+      detail.quotes.forEach(function (q) {
+        var line = el("div", "recorded");
+        line.appendChild(el("div", "recorded__id", q.claimKey + " · " + (q.verified ? "verified" : "NOT FOUND")));
+        line.appendChild(el("div", null, "“" + q.quote + "”"));
+        qSection.appendChild(line);
+      });
+      host.appendChild(qSection);
+    }
+
+    if (detail.citingBeliefs && detail.citingBeliefs.length) {
+      var bSection = el("div", "modal__section");
+      bSection.appendChild(el("div", "eyebrow", "Beliefs built on this evidence"));
+      detail.citingBeliefs.forEach(function (belief) {
+        var line = el("button", "recorded");
+        line.type = "button";
+        line.style.textAlign = "left";
+        var top = el("div", "recorded__id", belief.claimKey);
+        var mid = el("div", null, belief.content.slice(0, 180));
+        var badges = el("div", "claim__head");
+        badges.appendChild(badge(belief.standing));
+        line.appendChild(top); line.appendChild(mid); line.appendChild(badges);
+        line.addEventListener("click", function () { openWhy(belief.id); });
+        bSection.appendChild(line);
+      });
+      host.appendChild(bSection);
+    }
+
+    if (detail.contestedAlternatives && detail.contestedAlternatives.length) {
+      var claims = [];
+      var seenClaims = {};
+      (detail.citingBeliefs || []).forEach(function (belief) {
+        if (seenClaims[belief.id]) return;
+        seenClaims[belief.id] = true;
+        claims.push({
+          beliefId: belief.id,
+          content: belief.content,
+          standing: belief.standing,
+          authorPrincipalId: belief.authorPrincipalId
+        });
+      });
+      detail.contestedAlternatives.forEach(function (alternative) {
+        if (seenClaims[alternative.beliefId]) return;
+        seenClaims[alternative.beliefId] = true;
+        claims.push(alternative);
+      });
+      host.appendChild(renderContested(claims));
+    }
+  }
   function openWhy(id, source, isBack) {
     var body = $("inspector-body");
+    var reqSeq = (inspectorReqSeq += 1);
     $("inspector-glyph").textContent = "✦";
     $("inspector-title").textContent = "Belief inspector";
     $("inspector-sub").textContent = "BELIEF · " + id;
     body.textContent = "";
+    resetInspectorSubbar();
+    state.inspectorQuote = "";
+    state.inspectorUri = "";
     if (!isBack) pushInspector({ type: "belief", id: id });
     body.appendChild(el("p", "hint", "Loading why() tree…"));
     inspectorOpen();
     fetch("/api/why/" + encodeURIComponent(id))
       .then(function (r) { if (!r.ok) throw new Error("belief not found"); return r.json(); })
       .then(function (detail) {
+        if (reqSeq !== inspectorReqSeq) return;
         body.textContent = "";
         renderInspectorBreadcrumb();
         var belief = detail.belief;
@@ -1097,7 +1426,7 @@ export const CLIENT_JS = String.raw`
             box.appendChild(top);
             var quoteText = citation.quote || citation.content.slice(0, 260);
             box.appendChild(el("div", "quote-box", quoteText));
-            box.addEventListener("click", function () { openEvidence(citation.evidenceId, quoteText); });
+            box.addEventListener("click", function () { openEvidence(citation.evidenceId, quoteText, null, false, true); });
             citeSection.appendChild(box);
           });
           body.appendChild(citeSection);
@@ -1134,13 +1463,14 @@ export const CLIENT_JS = String.raw`
           belief.citations.forEach(function (citation) {
             var openEv = el("button", "btn btn--small", "Evidence " + shortHash(citation.evidenceId));
             openEv.type = "button";
-            openEv.addEventListener("click", function () { openEvidence(citation.evidenceId, citation.quote || citation.content.slice(0, 120)); });
+            openEv.addEventListener("click", function () { openEvidence(citation.evidenceId, citation.quote || citation.content.slice(0, 120), null, false, true); });
             actions.appendChild(openEv);
           });
         }
         body.appendChild(actions);
       })
       .catch(function (error) {
+        if (reqSeq !== inspectorReqSeq) return;
         body.textContent = "";
         body.appendChild(el("div", "notice notice--error", error.message || "Could not load belief"));
       });
@@ -1187,7 +1517,7 @@ export const CLIENT_JS = String.raw`
           evRow.appendChild(el("span", "why-row__id", shortHash(edge.parentId)));
           evRow.appendChild(el("span", "why-row__label", item.title || item.sourceUri || "Evidence"));
           if (edge.evidence && edge.evidence.quoteVerified) evRow.appendChild(el("span", "verified", "VERIFIED"));
-          evRow.addEventListener("click", function () { openEvidence(edge.parentId, item.content ? item.content.slice(0, 160) : ""); });
+          evRow.addEventListener("click", function () { openEvidence(edge.parentId, item.content || "", null, false, true); });
           children.appendChild(evRow);
         }
       });
@@ -1753,6 +2083,15 @@ export const CLIENT_JS = String.raw`
     $("mode-chat").addEventListener("click", function () { state.askMode = "chat"; setModePills(); });
     $("mode-deep").addEventListener("click", function () { state.askMode = "deep"; setModePills(); });
     $("inspector-close").addEventListener("click", closeInspector);
+    $("inspector-jump-btn").addEventListener("click", function () {
+      if (!jumpToHighlight()) toast("The cited passage is not on screen");
+    });
+    $("inspector-copy-btn").addEventListener("click", function () {
+      copyText(state.inspectorQuote || "No quote loaded", "Quote copied");
+    });
+    $("inspector-link-btn").addEventListener("click", function () {
+      if (isSafeHttpUrl(state.inspectorUri)) window.open(state.inspectorUri, "_blank", "noopener");
+    });
     $("inspector").addEventListener("click", function (event) { if (event.target === $("inspector")) closeInspector(); });
     $("forget-cancel").addEventListener("click", closeForget);
     $("forget-confirm").addEventListener("click", confirmForget);
@@ -1775,16 +2114,28 @@ export const CLIENT_JS = String.raw`
       if (cite) {
         var session = activeSession();
         var index = Number(cite.getAttribute("data-cite"));
-        if (session) {
-          var message = null;
+        var message = null;
+        // Resolve inside the answer that carries the badge, so [1] in an
+        // earlier turn opens THAT turn's source — not the newest answer's.
+        // If the badge is inside a known message, never fall back to another
+        // turn's sources: an orphan [1] must stay dead, not open someone else.
+        var holder = cite.closest && cite.closest("[data-msg-index]");
+        var heldByMessage = false;
+        if (session && holder) {
+          heldByMessage = true;
+          var msgIndex = Number(holder.getAttribute("data-msg-index"));
+          var candidate = session.messages[msgIndex];
+          if (candidate && candidate.role === "assistant") message = candidate;
+        }
+        if (!message && session && !heldByMessage) {
           for (var i = session.messages.length - 1; i >= 0; i -= 1) {
             if (session.messages[i].role === "assistant" && session.messages[i].sources && session.messages[i].sources.length) { message = session.messages[i]; break; }
           }
-          if (message) {
-            var source = null;
-            message.sources.forEach(function (s) { if (Number(s.index) === index) source = s; });
-            if (source) { openSource(source); return; }
-          }
+        }
+        if (message) {
+          var source = null;
+          (message.sources || []).forEach(function (s) { if (Number(s.index) === index) source = s; });
+          if (source) { openSource(source); return; }
         }
         toast("Source " + index + " is not in this answer");
       }
@@ -1817,5 +2168,23 @@ export const CLIENT_JS = String.raw`
   renderAll();
   updateComposerState();
   refreshScopes(false);
+
+  // Hermetic test hooks: only when the harness opts in before evaluating the
+  // client (the shipped document never sets this flag).
+  if (typeof window !== "undefined" && window.__CORTEX_CHAT_HOOKS__) {
+    window.CortexChatTest = {
+      state: state,
+      renderMarkdown: renderMarkdown,
+      renderAll: renderAll,
+      openEvidence: openEvidence,
+      openSource: openSource,
+      jumpToHighlight: jumpToHighlight,
+      renderSourceDoc: renderSourceDoc,
+      renderEvidenceActions: renderEvidenceActions,
+      renderEvidenceMedia: renderEvidenceMedia,
+      markInHtml: markInHtml,
+      isSafeHttpUrl: isSafeHttpUrl
+    };
+  }
 })();
 `;
