@@ -14,6 +14,14 @@
  * `resolveEvidenceContent` (usually `engine.getEvidence(id)?.content`) to
  * decrypt it. Rows that stay unresolved are counted as `skipped`.
  *
+ * Wave 32: a batch whose `embedBatch()` call fails (oversized chunk, transient
+ * 502/timeout, short reply) is bisected down to single items, so one poison
+ * chunk can never mark its healthy neighbours failed. A single item gets one
+ * retry after `retryDelayMs` and, when its text exceeds `maxCharsPerItem`, a
+ * context-window-safe truncated fallback before it is finally counted failed.
+ * Accounting stays exact through every branch: `processed === embedded + failed`
+ * for all items actually attempted (an aborted run leaves the rest unprocessed).
+ *
  * Wave 31: `kind = 'task'` beliefs are FTS-only by contract, so the belief scan
  * excludes them — a re-embed pass never gives an ephemeral task a dense vector.
  * `kind = 'instruction'` is embedded exactly like every other kind.
@@ -51,6 +59,19 @@ export interface ReembedOptions {
   concurrency?: number;
   /** Re-embed even rows that already have a vector for the current embedderId (default false). */
   force?: boolean;
+  /**
+   * Longest text (in chars) sent for a single item before a failed single-item
+   * call falls back to a truncated copy of the text (default 24_000). Chunks
+   * longer than a model's context window are the classic poison batch member:
+   * the fallback lets the rest of the item's tokens survive instead of losing
+   * the whole row.
+   */
+  maxCharsPerItem?: number;
+  /**
+   * Delay in ms before retrying a failed single-item embedBatch() call
+   * (default 250; `0` disables the wait, which tests use).
+   */
+  retryDelayMs?: number;
   /** Optional decryption resolver for evidence rows whose plaintext content column is NULL. */
   resolveEvidenceContent?: (id: string, rawContent: string | null) => string | null;
   onProgress?: (progress: ReembedProgress) => void;
@@ -67,6 +88,11 @@ const DEFAULT_BATCH_SIZE = 32;
 const MAX_BATCH_SIZE = 128;
 const DEFAULT_CONCURRENCY = 4;
 const MAX_CONCURRENCY = 64;
+const DEFAULT_MAX_CHARS_PER_ITEM = 24_000;
+/** Second-chance width for a text that is still rejected after truncation. */
+const FALLBACK_MAX_CHARS_PER_ITEM = 8_000;
+const DEFAULT_RETRY_DELAY_MS = 250;
+const MAX_RETRY_DELAY_MS = 60_000;
 
 type OwnerType = "evidence" | "belief";
 
@@ -111,6 +137,13 @@ export async function reembedScopeVectors(request: ReembedRequest): Promise<Reem
   const concurrency = clampInt(request.concurrency, DEFAULT_CONCURRENCY, 1, MAX_CONCURRENCY);
   const force = request.force === true;
   const signal = request.signal;
+  const maxCharsPerItem = clampInt(
+    request.maxCharsPerItem,
+    DEFAULT_MAX_CHARS_PER_ITEM,
+    1,
+    Number.MAX_SAFE_INTEGER,
+  );
+  const retryDelayMs = clampInt(request.retryDelayMs, DEFAULT_RETRY_DELAY_MS, 0, MAX_RETRY_DELAY_MS);
 
   ensureBeliefStampColumns(gateway);
 
@@ -208,31 +241,59 @@ export async function reembedScopeVectors(request: ReembedRequest): Promise<Reem
     request.onProgress?.(snapshot());
   };
 
-  const runBatch = async (batch: ReembedItem[]): Promise<void> => {
-    let vectors: Float32Array[];
+  /**
+   * Abortable retry delay. Resolves immediately when the delay is 0 and wakes
+   * up the moment the caller's signal aborts, so a cancelled backfill never
+   * sits in a timer.
+   */
+  const delay = (ms: number): Promise<void> =>
+    new Promise<void>((resolve) => {
+      if (!signal) {
+        setTimeout(resolve, ms);
+        return;
+      }
+      if (signal.aborted) {
+        resolve();
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout>;
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+      timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+
+  /** One embedBatch() attempt; `null` means "this call failed" (throw or short reply). */
+  const tryEmbed = async (texts: string[]): Promise<Float32Array[] | null> => {
     try {
-      vectors = await embedder.embedBatch(batch.map((item) => item.text));
+      const vectors = await embedder.embedBatch(texts);
+      if (!Array.isArray(vectors) || vectors.length !== texts.length) return null;
+      return vectors;
     } catch {
-      processed += batch.length;
-      failed += batch.length;
-      emit();
-      return;
+      return null;
     }
-    if (vectors.length !== batch.length) {
-      processed += batch.length;
-      failed += batch.length;
-      emit();
-      return;
-    }
+  };
+
+  /**
+   * Write the vectors returned for exactly `items` and advance the counters by
+   * exactly `items.length`. The only place `processed` moves, so bisection can
+   * never double-count: a parent that splits does no accounting itself.
+   */
+  const commitBatch = (items: ReembedItem[], vectors: Float32Array[]): void => {
     const written: Array<{ item: ReembedItem; vector: Float32Array }> = [];
-    for (let i = 0; i < batch.length; i += 1) {
-      const item = batch[i] as ReembedItem;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i] as ReembedItem;
       const vector = vectors[i];
       if (!vector || vector.length === 0) continue;
       if (embedder.dim > 0 && vector.length !== embedder.dim) continue;
       written.push({ item, vector });
     }
-    failed += batch.length - written.length;
+    failed += items.length - written.length;
     if (written.length > 0) {
       try {
         gateway.transaction(() => {
@@ -264,8 +325,70 @@ export async function reembedScopeVectors(request: ReembedRequest): Promise<Reem
         failed += written.length;
       }
     }
-    processed += batch.length;
+    processed += items.length;
     emit();
+  };
+
+  /**
+   * The whole retry budget for one item: attempt 0 is the caller's first call,
+   * attempt 1 is the single retry after `retryDelayMs`, and an oversized text
+   * then gets context-window-safe truncation attempts before the row is
+   * finally counted as failed. An abort never counts the item.
+   */
+  const runSingleItem = async (item: ReembedItem): Promise<void> => {
+    const attempts: string[] = [item.text, item.text];
+    if (item.text.length > maxCharsPerItem) {
+      const truncated = item.text.slice(0, maxCharsPerItem);
+      attempts.push(truncated);
+      if (truncated.length > FALLBACK_MAX_CHARS_PER_ITEM) {
+        attempts.push(truncated.slice(0, FALLBACK_MAX_CHARS_PER_ITEM));
+      }
+    }
+    for (let attempt = 0; attempt < attempts.length; attempt += 1) {
+      if (signal?.aborted) return;
+      if (attempt > 0) {
+        await delay(retryDelayMs);
+        if (signal?.aborted) return;
+      }
+      const vectors = await tryEmbed([attempts[attempt] as string]);
+      if (vectors) {
+        commitBatch([item], vectors);
+        return;
+      }
+      // Cancelled while the attempt was in flight: leave the item unprocessed.
+      if (signal?.aborted) return;
+    }
+    failed += 1;
+    processed += 1;
+    emit();
+  };
+
+  /**
+   * Embed one queued batch, bisecting on failure down to single items so one
+   * poison chunk (oversized text, transient 502, mismatched reply) can never
+   * take its healthy neighbours down with it.
+   *
+   * A batch of one goes straight to {@link runSingleItem}: its `attempt 0` is
+   * the first call, so the retry budget starts there instead of spending an
+   * extra, un-delayed attempt on a doomed pre-check.
+   */
+  const runBatch = async (batch: ReembedItem[]): Promise<void> => {
+    if (batch.length === 0) return;
+    if (signal?.aborted) return;
+    if (batch.length === 1) {
+      await runSingleItem(batch[0] as ReembedItem);
+      return;
+    }
+    const vectors = await tryEmbed(batch.map((item) => item.text));
+    if (vectors) {
+      commitBatch(batch, vectors);
+      return;
+    }
+    if (signal?.aborted) return;
+    const mid = Math.floor(batch.length / 2);
+    await runBatch(batch.slice(0, mid));
+    if (signal?.aborted) return;
+    await runBatch(batch.slice(mid));
   };
 
   const batches: ReembedItem[][] = [];

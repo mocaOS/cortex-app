@@ -14,3 +14,4 @@ export * from "./git-feeder.ts";
 export * from "./git-layout.ts";
 export * from "./github-sync.ts";
 export * from "./git-providers/index.ts";
+export * from "./watch-webhooks.ts";

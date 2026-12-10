@@ -129,3 +129,9 @@ export * from "./knowledge-pages.ts";
 export * from "./temporal-resolve.ts";
 export * from "./ontology.ts";
 export * from "./entity-resolution.ts";
+
+// ---- Wave 32 lifecycle, conflict and ecosystem modules ----
+export * from "./deletion-cert.ts";
+export * from "./conflicts-timeline.ts";
+export * from "./ttl-prune.ts";
+export * from "./importers-ecosystem.ts";
