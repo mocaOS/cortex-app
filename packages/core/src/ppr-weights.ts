@@ -169,6 +169,31 @@ export const WAVE28_PPR_EDGE_WEIGHTS = {
   untrustedBridgeCap: 0.1,
 } as const;
 
+/**
+ * Wave 35 edge-weight bases for the zero-token cross-document bridges.
+ *
+ * Kept in their own object so the Wave 28 table (and every value a Wave 28 test
+ * pins) stays byte-identical.
+ *
+ *  - `claimAlgebraLink` (`1.4`) is a claim-key bridge — a shared entity-scoped
+ *    claim key (`SUPERSEDES`/`CORROBORATES`/`CONTRADICTS`/`COMPARES`). It sits
+ *    above a plain `endpoint_alignment` (`1.2`) because two documents asserting
+ *    the same specific claim is a stronger signal than two documents mentioning
+ *    the same named entity, and below a `relation_grounded` link (`2.1`) because
+ *    no extracted relation backs it.
+ *  - `joinKeyLink` (`0.9`) is a rare-join-key bridge (`2024-03-01`,
+ *    `ISO-27001`, `240 GB`). It is high precision but semantically shallow, so
+ *    it lands between the `co_occurs` band (`0.6`) and an entity-mention link
+ *    (`1.0`).
+ *
+ * Both still pass through {@link evidenceLinkEdgeWeight}'s I11 cap, so an
+ * `untrusted_external` endpoint contributes a tenth of the base.
+ */
+export const WAVE35_PPR_EDGE_WEIGHTS = {
+  claimAlgebraLink: 1.4,
+  joinKeyLink: 0.9,
+} as const;
+
 /** Clamp into `[0, 1]`; non-finite input falls back to `fallback`. */
 function clampUnit(value: number, fallback: number): number {
   if (!Number.isFinite(value)) return fallback;
@@ -210,12 +235,23 @@ export function semanticGainEdgeWeight(gain: number, integrity?: IntegrityLevel)
 }
 
 /**
+ * Every evidence-link kind the store can write (Wave 35 widens the Wave 28
+ * pair with the two zero-token cross-document bridges).
+ */
+export type EvidenceLinkWeightKind =
+  | "relation_grounded"
+  | "endpoint_alignment"
+  | "claim_algebra"
+  | "join_key";
+
+/**
  * Weight for an EvLink-style evidence link.
  *
  * `kind` selects the base: a `relation_grounded` link (an explicit relation
  * backs the claim) starts at `2.1`, an `endpoint_alignment` link (the evidence
- * merely shares endpoints) starts at `1.2`. `confidence` in `[0, 1]` scales the
- * base by `0.5 + 0.5 * confidence`, so a fully confident link keeps its full
+ * merely shares endpoints) starts at `1.2`, a `claim_algebra` bridge at `1.4`
+ * and a `join_key` bridge at `0.9` (Wave 35). `confidence` in `[0, 1]` scales
+ * the base by `0.5 + 0.5 * confidence`, so a fully confident link keeps its full
  * base weight — below a typed relation (`3.0` at base weight 1) and well above
  * the `co_occurs` band — while an unconfident one still carries half.
  *
@@ -223,7 +259,7 @@ export function semanticGainEdgeWeight(gain: number, integrity?: IntegrityLevel)
  * capped to a tenth of the resulting weight (I11 poisoning cap).
  */
 export function evidenceLinkEdgeWeight(
-  kind: "relation_grounded" | "endpoint_alignment",
+  kind: EvidenceLinkWeightKind,
   confidence = 1,
   integrity?: IntegrityLevel,
 ): number {
@@ -231,7 +267,11 @@ export function evidenceLinkEdgeWeight(
   const base =
     kind === "relation_grounded"
       ? WAVE28_PPR_EDGE_WEIGHTS.relationGroundedLink
-      : WAVE28_PPR_EDGE_WEIGHTS.endpointAlignmentLink;
+      : kind === "endpoint_alignment"
+        ? WAVE28_PPR_EDGE_WEIGHTS.endpointAlignmentLink
+        : kind === "claim_algebra"
+          ? WAVE35_PPR_EDGE_WEIGHTS.claimAlgebraLink
+          : WAVE35_PPR_EDGE_WEIGHTS.joinKeyLink;
   return applyIntegrityCap(base * (0.5 + 0.5 * clamped), integrity);
 }
 

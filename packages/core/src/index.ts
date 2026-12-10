@@ -168,3 +168,12 @@ export { expandMultilingualLexicalTerms } from "./embedder.ts";
 export { anchorMatchRatio, extractQueryAnchors } from "./cpu-reranker.ts";
 export { hasNamedComparisonTargets, isComparativeQuery } from "./confidence-router.ts";
 export { computeSetFragmentation, reserveHopLayerSlots } from "./hop-chain.ts";
+
+// ---- Wave 35 zero-token cross-document bridges ----
+//
+// `claim-algebra.ts` plans the SUPERSEDES/CORROBORATES/CONTRADICTS/COMPARES
+// bridges of one scope from the beliefs it already holds, and `join-keys.ts`
+// extracts and plans the rare cross-document keys (dates, codes, quantities,
+// identifiers). Both are pure planners; the worker writes their links.
+export * from "./claim-algebra.ts";
+export * from "./join-keys.ts";

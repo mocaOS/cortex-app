@@ -1,0 +1,843 @@
+/**
+ * Wave 35 (W35-J1) — `cortex/extract-wire@1`: an indexed wire form for
+ * extraction answers, plus the deterministic `E1..Ek` scaffold they index into.
+ *
+ * The Wave 34 pack already puts twelve chunks in one call, so the *output* is
+ * what dominates cost: every answer re-spells entity names it has already been
+ * given ("Museum of Crypto Art" three times, once per relation endpoint, once
+ * per claim subject). The wire form replaces those names with the pack's
+ * deterministic index:
+ *
+ * ```json
+ * {"v":1,
+ *  "e":[["N1","Exact Name","Type",["alias"],[0]]],
+ *  "t":[["E1","E2","PREDICATE",0]],
+ *  "c":[["E1","attribute","content","quote?",0]]}
+ * ```
+ *
+ * Three properties make that safe:
+ *
+ *  - **The scaffold is deterministic.** {@link buildWireScaffold} derives
+ *    `E1..Ek` from the pack itself — `primary`/`explicit` subject mentions, the
+ *    curated scope entities and the Auto-KG names with `weight >= 2 || isTitle`
+ *    — unions them by normalized name (mention > curated > auto-kg), ranks by
+ *    `(chunkCount desc, sourceRank asc, normalizedName asc)` and caps at `24`.
+ *    The same pack always yields the same refs.
+ *  - **The preamble is a byte-constant prefix.** {@link EXTRACTION_WIRE_PREAMBLE}
+ *    is placed *first* in the user prompt, before anything pack-specific, so a
+ *    provider that caches KV prefixes (OpenAI/Anthropic prefix caching) reuses
+ *    it across every extraction call of a run. It is also free of the two
+ *    markers the prompt-fence tests scan for (`source="` and
+ *    `<<<CORTEX_CHUNK`), so a wire prompt still reads as one plain block.
+ *  - **The decode is fail-closed and never throws.**
+ *    {@link decodeExtractionWire} either returns the legacy payload untouched
+ *    (`mode: "legacy"` — every pre-Wave-35 model and every mock transport keeps
+ *    working byte-identically), or expands the wire into the standard
+ *    `{entities, relations, claims}` shape the worker already writes, or
+ *    demotes the whole answer (`mode: "wire-rejected"`) when bad refs or bad
+ *    chunk indices exceed `max(3, 25% of the answer)`, so the existing
+ *    bisect/retry path handles it instead of a half-mapped graph.
+ *
+ * The decode is a *translation*, never a writer: `WriteGateway`, the verbatim
+ * quote check, `assertClaims` and Ed25519 signing stay exactly as they were.
+ */
+
+import {
+  buildEntityScopedClaimKey,
+  buildSurfaceResolutionIndex,
+  compileSubjectMentions,
+  extractAutoEntities,
+  normalizeAutoEntityName,
+  type KnownEntity,
+  type SurfaceResolutionIndex,
+} from "@mocaos/cortex-core";
+
+/** Ref cap of one pack's scaffold. */
+export const MAX_WIRE_SCAFFOLD_ENTRIES = 24;
+/** New entities one wire answer may define. */
+export const MAX_WIRE_NEW_ENTITIES = 16;
+/** Shortest normalized name the scaffold keeps. */
+const MIN_WIRE_NAME_CHARS = 3;
+
+/**
+ * Byte-constant user-prompt prefix of every wire extraction call.
+ *
+ * Rules it obeys (both are asserted in `wave35-wire-format.test.ts`):
+ *  - no `source="` — the same-document prompt must stay free of per-chunk
+ *    `source` attributes (`wave32` asserts the single-document fence has none);
+ *  - no `<<<CORTEX_CHUNK` — the fence markers belong to the evidence block only,
+ *    so a regex that scans for them never sees a phantom chunk.
+ */
+export const EXTRACTION_WIRE_PREAMBLE = [
+  "cortex/extract-wire@1 — answer in indexed wire form: exactly one JSON object, no prose.",
+  'Shape: {"v":1,"e":[["N1","Exact Name","Type",["alias"],[0,2]]],"t":[["E1","E2","PREDICATE",0]],"c":[["E1","attribute","one-sentence content","chunk"]]}',
+  'e: only entities this pack has not indexed yet — "N1", "N2", … counting up from 1, at most 16. Never redefine an E-ref.',
+  "t: relations — the two endpoints are E-refs or N-refs, then a predicate from the closed Cortex relation schema, then the 0-based chunk index.",
+  'c: claims — subject ref, then the attribute after "#", then the content, then the 0-based chunk index.',
+  'A 5-slot claim adds the quote before the index: ["E1","attribute","content","exact verbatim quote","chunk"].',
+  "The quote is copied character-for-character from that chunk. A 4-slot claim is filled in only when its content appears verbatim in the cited chunk, otherwise the claim is dropped.",
+  "Use the lowest ref number that fits, never invent a ref, an index or a value, and omit what the evidence does not state.",
+].join("\n");
+
+/** One curated scope entity offered to the scaffold. */
+export interface WireScaffoldEntity {
+  id: string;
+  name: string;
+  kind?: string | null;
+  aliases?: readonly string[];
+}
+
+/** One pre-computed mention of a chunk (the worker's coref pass shape). */
+export interface WireScaffoldMention {
+  surface: string;
+  normalizedSurface: string;
+  mentionClass: string;
+  entityId?: string;
+}
+
+export interface BuildWireScaffoldInput {
+  scopeId: string;
+  /** The pack, in fence order: `chunks[i]` is `E`-ref chunk index `i`. */
+  chunks: readonly { id: string; content: string }[];
+  /** Curated scope entities (name + kind + aliases); may be empty. */
+  curated?: readonly WireScaffoldEntity[];
+  /** Normalized alias → entity id, exactly as the coref pass holds it. */
+  aliases?: ReadonlyMap<string, string>;
+  /** Optional pre-computed mentions per chunk index (skips the compile pass). */
+  mentionIndex?: ReadonlyMap<number, readonly WireScaffoldMention[]>;
+  maxEntries?: number;
+}
+
+/** One scaffold entry (`E1..Ek`). */
+export interface WireScaffoldEntry {
+  /** `E1`, `E2`, … — the wire ref. */
+  ref: string;
+  /** Canonical display name the wire ref expands to. */
+  name: string;
+  normalizedName: string;
+  /** Cortex entity kind (`Person`, `Organization`, …). */
+  kind: string;
+  aliases: string[];
+  /** Chunk indexes of this pack that mention the entry, ascending. */
+  chunks: number[];
+  /** 0 mention, 1 curated, 2 auto-kg — the union priority. */
+  sourceRank: 0 | 1 | 2;
+  chunkCount: number;
+}
+
+export interface WireScaffold {
+  scopeId: string;
+  version: 1;
+  entries: WireScaffoldEntry[];
+  /** Ref → entry, for the decoder. */
+  byRef: ReadonlyMap<string, WireScaffoldEntry>;
+}
+
+const MAX_SCAFFOLD_KIND_CHARS = 40;
+const MAX_SCAFFOLD_NAME_CHARS = 120;
+const MAX_SCAFFOLD_ALIASES = 4;
+
+/**
+ * Names the scaffold never indexes: pronouns, labels, structural words and the
+ * generic filler a markdown document repeats on every page. Duplicated from the
+ * worker's own junk list on purpose — this module stays pure and importable
+ * from tests without dragging the worker class in.
+ */
+const WIRE_JUNK_NAMES = new Set([
+  "refined",
+  "live",
+  "untitled",
+  "unknown",
+  "none",
+  "null",
+  "undefined",
+  "n a",
+  "na",
+  "the",
+  "a",
+  "an",
+  "it",
+  "they",
+  "them",
+  "he",
+  "she",
+  "we",
+  "you",
+  "i",
+  "this",
+  "that",
+  "these",
+  "those",
+  "paragraph",
+  "text",
+  "document",
+  "section",
+  "chapter",
+  "summary",
+  "image",
+  "figure",
+  "table",
+  "note",
+  "example",
+  "introduction",
+  "overview",
+  "and",
+  "or",
+  "of",
+  "in",
+  "on",
+  "at",
+  "to",
+  "for",
+  "with",
+  "by",
+  "from",
+  "is",
+  "are",
+  "was",
+  "were",
+  "be",
+  "been",
+  "also",
+  "new",
+  "some",
+  "many",
+  "very",
+  "more",
+  "most",
+  "such",
+]);
+
+function isWireJunkName(normalized: string): boolean {
+  if (normalized.length < MIN_WIRE_NAME_CHARS) return true;
+  if (WIRE_JUNK_NAMES.has(normalized)) return true;
+  // A pure number/date is never an entity ref: it belongs to the join-key index.
+  if (/^[\d\s.,:/-]+$/u.test(normalized)) return true;
+  return false;
+}
+
+function cleanName(raw: unknown, max = MAX_SCAFFOLD_NAME_CHARS): string {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/\s+/gu, " ").trim().slice(0, max);
+}
+
+interface ScaffoldCandidate {
+  normalizedName: string;
+  name: string;
+  kind: string;
+  aliases: Set<string>;
+  chunks: Set<number>;
+  sourceRank: 0 | 1 | 2;
+}
+
+/**
+ * Builds the deterministic `E1..Ek` index of one pack.
+ *
+ * Pure: no I/O, no clock. The result depends only on the pack, the curated
+ * universe and the optional mention index, so the same pack always produces the
+ * same refs — which is exactly what lets the prompt and the decoder agree
+ * without a second model call.
+ */
+export function buildWireScaffold(input: BuildWireScaffoldInput): WireScaffold {
+  const maxEntries =
+    typeof input.maxEntries === "number" && Number.isFinite(input.maxEntries)
+      ? Math.max(0, Math.trunc(input.maxEntries))
+      : MAX_WIRE_SCAFFOLD_ENTRIES;
+  const chunks = Array.isArray(input.chunks) ? input.chunks : [];
+  const curated = (input.curated ?? []).filter(
+    (entity) => typeof entity?.name === "string" && entity.name.trim().length > 0,
+  );
+  const aliases = input.aliases ?? new Map<string, string>();
+
+  const candidates = new Map<string, ScaffoldCandidate>();
+  const consider = (
+    display: string,
+    chunkIndex: number,
+    sourceRank: 0 | 1 | 2,
+    kind?: string | null,
+    alias?: string,
+  ): void => {
+    const name = cleanName(display);
+    if (name.length === 0) return;
+    const normalizedName = normalizeAutoEntityName(name);
+    if (isWireJunkName(normalizedName)) return;
+    const existing = candidates.get(normalizedName);
+    if (existing === undefined) {
+      const entry: ScaffoldCandidate = {
+        normalizedName,
+        name,
+        kind: cleanName(kind, MAX_SCAFFOLD_KIND_CHARS) || "Concept",
+        aliases: new Set<string>(),
+        chunks: new Set<number>([chunkIndex]),
+        sourceRank,
+      };
+      if (alias !== undefined) {
+        const aliasName = cleanName(alias);
+        if (aliasName.length >= 2 && normalizeAutoEntityName(aliasName) !== normalizedName) {
+          entry.aliases.add(aliasName);
+        }
+      }
+      candidates.set(normalizedName, entry);
+      return;
+    }
+    existing.chunks.add(chunkIndex);
+    // A stronger source wins the display name, the kind and the rank; the
+    // union keeps every chunk index either source contributed.
+    if (sourceRank < existing.sourceRank) {
+      existing.sourceRank = sourceRank;
+      existing.name = name;
+      if (kind !== undefined && cleanName(kind).length > 0) {
+        existing.kind = cleanName(kind, MAX_SCAFFOLD_KIND_CHARS);
+      }
+    }
+    if (alias !== undefined) {
+      const aliasName = cleanName(alias);
+      if (aliasName.length >= 2 && normalizeAutoEntityName(aliasName) !== normalizedName) {
+        existing.aliases.add(aliasName);
+      }
+    }
+  };
+
+  // ---- 1. curated universe (one index for the whole pack) --------------
+  const universe: KnownEntity[] = [];
+  const curatedById = new Map<string, WireScaffoldEntity>();
+  for (const entity of curated) {
+    const id = typeof entity.id === "string" && entity.id.length > 0 ? entity.id : "";
+    const name = cleanName(entity.name);
+    if (id.length === 0 || name.length === 0) continue;
+    curatedById.set(id, entity);
+    const known: KnownEntity = {
+      id,
+      name,
+      normalizedName: normalizeAutoEntityName(name),
+      ...(Array.isArray(entity.aliases) && entity.aliases.length > 0
+        ? {
+            aliases: entity.aliases
+              .map((alias) => cleanName(alias))
+              .filter((alias) => alias.length > 0),
+          }
+        : {}),
+    };
+    universe.push(known);
+  }
+
+  const index: SurfaceResolutionIndex | undefined =
+    universe.length > 0
+      ? (() => {
+          try {
+            return buildSurfaceResolutionIndex(universe, aliases);
+          } catch {
+            return undefined;
+          }
+        })()
+      : undefined;
+
+  for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
+    const chunk = chunks[chunkIndex];
+    if (chunk === undefined) continue;
+    const text = typeof chunk.content === "string" ? chunk.content : "";
+
+    // ---- 1a. subject mentions: primary/explicit → mention, incidental → curated
+    if (universe.length > 0) {
+      const provided = input.mentionIndex?.get(chunkIndex);
+      try {
+        const mentions =
+          provided !== undefined
+            ? provided.map((mention) => ({ ...mention, entityId: mention.entityId ?? "" }))
+            : compileSubjectMentions({
+                text,
+                entities: universe,
+                aliases,
+                ...(index !== undefined ? { index } : {}),
+                ...(typeof chunk.id === "string" ? { evidenceId: chunk.id } : {}),
+              });
+        for (const mention of mentions) {
+          const mentionClass = typeof mention.mentionClass === "string" ? mention.mentionClass : "";
+          const entityId = typeof mention.entityId === "string" ? mention.entityId : "";
+          const known = entityId.length > 0 ? curatedById.get(entityId) : undefined;
+          if (known === undefined) continue;
+          const rank: 0 | 1 = mentionClass === "primary" || mentionClass === "explicit" ? 0 : 1;
+          if (mentionClass !== "primary" && mentionClass !== "explicit" && mentionClass !== "incidental") {
+            continue;
+          }
+          consider(known.name, chunkIndex, rank, known.kind, mention.surface);
+        }
+      } catch {
+        // A mention-compile failure only costs refs; the wire still works.
+      }
+    }
+
+    // ---- 2. auto-kg names: strong or title only ------------------------
+    try {
+      for (const mention of extractAutoEntities(text)) {
+        if (!(mention.weight >= 2 || mention.isTitle)) continue;
+        consider(mention.displayName, chunkIndex, 2, "Concept");
+      }
+    } catch {
+      // The Auto-KG extractor is an optimisation for the scaffold.
+    }
+  }
+
+  const ranked = [...candidates.values()].sort((left, right) => {
+    const leftCount = left.chunks.size;
+    const rightCount = right.chunks.size;
+    if (leftCount !== rightCount) return rightCount - leftCount;
+    if (left.sourceRank !== right.sourceRank) return left.sourceRank - right.sourceRank;
+    return left.normalizedName < right.normalizedName
+      ? -1
+      : left.normalizedName > right.normalizedName
+        ? 1
+        : 0;
+  });
+
+  const entries: WireScaffoldEntry[] = [];
+  const byRef = new Map<string, WireScaffoldEntry>();
+  for (const candidate of ranked.slice(0, maxEntries)) {
+    const entry: WireScaffoldEntry = {
+      ref: `E${entries.length + 1}`,
+      name: candidate.name,
+      normalizedName: candidate.normalizedName,
+      kind: candidate.kind,
+      aliases: [...candidate.aliases].sort().slice(0, MAX_SCAFFOLD_ALIASES),
+      chunks: [...candidate.chunks].sort((left, right) => left - right),
+      sourceRank: candidate.sourceRank,
+      chunkCount: candidate.chunks.size,
+    };
+    entries.push(entry);
+    byRef.set(entry.ref, entry);
+  }
+
+  return {
+    scopeId: input.scopeId,
+    version: 1,
+    entries,
+    byRef,
+  };
+}
+
+/**
+ * Renders the scaffold as the second prompt block (after
+ * {@link EXTRACTION_WIRE_PREAMBLE}, before the pack-specific header).
+ *
+ * Entity names and aliases come from *untrusted document text*, so they are
+ * sanitized before they reach the prompt: `"`, `<` and `>` are removed, which
+ * makes it impossible for a document to inject a `source="` attribute or a
+ * `<<<CORTEX_CHUNK_` fence marker into the scaffold. Together with the
+ * preamble this keeps the block free of both markers the prompt-fence scanners
+ * of the existing worker tests look for.
+ */
+export function renderWireScaffoldBlock(scaffold: WireScaffold): string {
+  const lines: string[] = ["E-index of this pack (reuse these refs, never redefine one):"];
+  if (scaffold.entries.length === 0) {
+    lines.push("(nothing indexed yet — define every entity you need as N1, N2, …)");
+    return lines.join("\n");
+  }
+  const safe = (value: string): string =>
+    value.replace(/["<>]/gu, "").replace(/\s+/gu, " ").trim();
+  for (const entry of scaffold.entries) {
+    const aliasList = entry.aliases
+      .map((alias) => safe(alias))
+      .filter((alias) => alias.length > 0);
+    const aliases = aliasList.length > 0 ? ` aliases=${aliasList.join("|")}` : "";
+    const chunks = entry.chunks.length > 0 ? ` chunks=${entry.chunks.join(",")}` : "";
+    lines.push(`${entry.ref} ${safe(entry.name)} (${safe(entry.kind)})${chunks}${aliases}`);
+  }
+  return lines.join("\n");
+}
+
+/** Decode modes. `legacy` is the untouched pre-Wave-35 answer. */
+export type WireDecodeMode = "legacy" | "wire" | "wire-rejected";
+
+export interface WireDecodeCounters {
+  /** Entities emitted from refs (scaffold refs used + new `N` entities). */
+  entities: number;
+  relations: number;
+  claims: number;
+  /** New `N` entities the answer defined (`0` in legacy mode). */
+  newEntities: number;
+  /** Scaffold `E` refs the answer actually used. */
+  scaffoldRefsUsed: number;
+  /** Unknown refs, malformed entries and redefined `E` refs. */
+  droppedRefs: number;
+  /** Chunk indexes outside the pack. */
+  wireBadChunk: number;
+  /** 4-slot claims whose content was not verbatim in the cited chunk. */
+  quoteDropped: number;
+  /** Entries dropped for an empty name/content/attribute. */
+  droppedItems: number;
+}
+
+export interface WireDecodedExtraction {
+  mode: WireDecodeMode;
+  /**
+   * The standard `{entities, relations, claims}` payload. In `legacy` mode this
+   * is the caller's own object (identity); in `wire-rejected` mode it is empty.
+   */
+  payload: Record<string, unknown>;
+  counters: WireDecodeCounters;
+  /** Why the answer was demoted (`null` unless `mode === "wire-rejected"`). */
+  rejection: { droppedRefs: number; wireBadChunk: number; threshold: number } | null;
+}
+
+export interface DecodeExtractionWireOptions {
+  /** The pack's chunk texts in fence order; `chunkTexts[i]` is chunk `i`. */
+  chunkTexts: readonly string[];
+  maxNewEntities?: number;
+}
+
+function emptyCounters(): WireDecodeCounters {
+  return {
+    entities: 0,
+    relations: 0,
+    claims: 0,
+    newEntities: 0,
+    scaffoldRefsUsed: 0,
+    droppedRefs: 0,
+    wireBadChunk: 0,
+    quoteDropped: 0,
+    droppedItems: 0,
+  };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function chunkIndexOf(value: unknown, chunkCount: number): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const index = Math.trunc(value);
+  return index >= 0 && index < chunkCount ? index : undefined;
+}
+
+/**
+ * True when the payload is a legacy extraction answer (or nothing usable).
+ *
+ * Precedence, in order:
+ *
+ *  1. `v === 1` — the model asked for the wire form even if it also emitted an
+ *     `entities` array.
+ *  2. **Any** non-empty legacy array — a real `{entities, relations, claims}`
+ *     answer.
+ *  3. **Any** non-empty `e`/`t`/`c` array — the wire form. This outranks the
+ *     *presence* of empty legacy arrays, because a salvaged wire completion is
+ *     exactly `{entities: [], relations: [], claims: [], t: [...]}`; treating it
+ *     as legacy would silently discard the recovered tuples.
+ *  4. Nothing usable — legacy, so the caller's existing empty-payload handling
+ *     applies.
+ */
+function isLegacyPayload(payload: Record<string, unknown>): boolean {
+  if (payload.v === 1) return false;
+  const legacyNonEmpty =
+    (Array.isArray(payload.entities) && payload.entities.length > 0) ||
+    (Array.isArray(payload.relations) && payload.relations.length > 0) ||
+    (Array.isArray(payload.claims) && payload.claims.length > 0);
+  if (legacyNonEmpty) return true;
+  const wireNonEmpty =
+    (Array.isArray(payload.e) && payload.e.length > 0) ||
+    (Array.isArray(payload.t) && payload.t.length > 0) ||
+    (Array.isArray(payload.c) && payload.c.length > 0);
+  if (wireNonEmpty) return false;
+  return true;
+}
+
+/**
+ * Translates one extraction answer into the standard payload.
+ *
+ * Never throws: a non-object payload is `legacy` (the caller's existing
+ * empty-payload handling applies), a truncated mess is either decoded as far as
+ * it goes or demoted, and every counter is exact.
+ */
+export function decodeExtractionWire(
+  payload: Record<string, unknown> | undefined,
+  scaffold: WireScaffold,
+  options: DecodeExtractionWireOptions,
+): WireDecodedExtraction {
+  const counters = emptyCounters();
+  const record = asRecord(payload);
+  if (record === undefined) {
+    return {
+      mode: "legacy",
+      payload: payload ?? {},
+      counters,
+      rejection: null,
+    };
+  }
+  if (isLegacyPayload(record)) {
+    return { mode: "legacy", payload: record, counters, rejection: null };
+  }
+
+  const chunkTexts = Array.isArray(options.chunkTexts) ? options.chunkTexts : [];
+  const chunkCount = chunkTexts.length;
+  const maxNewEntities =
+    typeof options.maxNewEntities === "number" && Number.isFinite(options.maxNewEntities)
+      ? Math.max(0, Math.trunc(options.maxNewEntities))
+      : MAX_WIRE_NEW_ENTITIES;
+
+  const eEntries = asArray(record.e);
+  const tEntries = asArray(record.t);
+  const cEntries = asArray(record.c);
+
+  /** Ref → resolved entity (scaffold entry or a newly defined `N` ref). */
+  const refs = new Map<
+    string,
+    { name: string; kind: string; aliases: string[]; chunks: number[]; fromScaffold: boolean; key: string }
+  >();
+  for (const [ref, entry] of scaffold.byRef) {
+    refs.set(ref, {
+      name: entry.name,
+      kind: entry.kind,
+      aliases: [...entry.aliases],
+      chunks: [...entry.chunks],
+      fromScaffold: true,
+      key: entry.ref,
+    });
+  }
+
+  // ---- e: new entities -------------------------------------------------
+  let newEntities = 0;
+  for (const raw of eEntries) {
+    const entry = asArray(raw);
+    if (entry.length === 0) {
+      counters.droppedRefs += 1;
+      continue;
+    }
+    const refRaw = asString(entry[0])?.trim() ?? "";
+    const name = cleanName(entry[1]);
+    if (refRaw.length === 0 || name.length === 0) {
+      counters.droppedItems += 1;
+      continue;
+    }
+    // A scaffold ref is canonical: an answer may use E1, never redefine it.
+    if (/^e\d+$/iu.test(refRaw)) {
+      counters.droppedRefs += 1;
+      continue;
+    }
+    if (!/^n\d+$/iu.test(refRaw)) {
+      counters.droppedRefs += 1;
+      continue;
+    }
+    const ref = refRaw.toUpperCase();
+    if (refs.has(ref) && refs.get(ref)?.fromScaffold !== true) {
+      counters.droppedRefs += 1;
+      continue;
+    }
+    if (newEntities >= maxNewEntities) {
+      // An over-cap definition is waste, not ref noise: counting it as
+      // `droppedRefs` would demote an otherwise clean answer for exceeding a
+      // soft cap, which the fail-closed gate is not for.
+      counters.droppedItems += 1;
+      continue;
+    }
+    const chunks: number[] = [];
+    let badChunk = false;
+    for (const value of asArray(entry[4])) {
+      const index = chunkIndexOf(value, chunkCount);
+      if (index === undefined) {
+        badChunk = true;
+        continue;
+      }
+      if (!chunks.includes(index)) chunks.push(index);
+    }
+    if (badChunk && chunks.length === 0) counters.wireBadChunk += 1;
+    const kind = cleanName(entry[2], MAX_SCAFFOLD_KIND_CHARS) || "Concept";
+    const aliases = asArray(entry[3])
+      .map((alias) => cleanName(alias))
+      .filter((alias) => alias.length >= 2)
+      .slice(0, MAX_SCAFFOLD_ALIASES);
+    refs.set(ref, {
+      name,
+      kind,
+      aliases,
+      chunks: chunks.sort((left, right) => left - right),
+      fromScaffold: false,
+      key: ref,
+    });
+    newEntities += 1;
+    counters.newEntities += 1;
+  }
+
+  const resolveRef = (
+    value: unknown,
+  ): { name: string; kind: string; aliases: string[]; chunks: number[] } | undefined => {
+    const refRaw = asString(value)?.trim() ?? "";
+    if (refRaw.length === 0) return undefined;
+    const ref = refRaw.toUpperCase();
+    const entry = refs.get(ref);
+    if (entry === undefined) return undefined;
+    return entry;
+  };
+
+  const usedScaffoldRefs = new Set<string>();
+
+  // ---- t: relations ----------------------------------------------------
+  const relations: Array<{ source: string; target: string; predicate: string; chunks: number[] }> = [];
+  for (const raw of tEntries) {
+    const entry = asArray(raw);
+    if (entry.length === 0) {
+      counters.droppedRefs += 1;
+      continue;
+    }
+    const source = resolveRef(entry[0]);
+    const target = resolveRef(entry[1]);
+    const predicate = asString(entry[2])?.trim() ?? "";
+    if (source === undefined || target === undefined || predicate.length === 0) {
+      counters.droppedRefs += 1;
+      continue;
+    }
+    const chunk = chunkIndexOf(entry[3], chunkCount);
+    if (entry.length > 3 && chunk === undefined) {
+      // Exact provenance: a relation with an out-of-range chunk is dropped
+      // instead of being credited to the whole pack.
+      counters.wireBadChunk += 1;
+      continue;
+    }
+    const srcRef = (asString(entry[0]) ?? "").toUpperCase();
+    const dstRef = (asString(entry[1]) ?? "").toUpperCase();
+    if (refs.get(srcRef)?.fromScaffold === true) usedScaffoldRefs.add(srcRef);
+    if (refs.get(dstRef)?.fromScaffold === true) usedScaffoldRefs.add(dstRef);
+    relations.push({
+      source: source.name,
+      target: target.name,
+      predicate: predicate.toUpperCase().replace(/[^A-Z0-9]+/gu, "_").replace(/^_+|_+$/gu, ""),
+      chunks: chunk !== undefined ? [chunk] : [],
+    });
+  }
+
+  // ---- c: claims -------------------------------------------------------
+  const claims: Array<{
+    claimKey: string;
+    kind: string;
+    content: string;
+    quote: string;
+    chunk: number;
+  }> = [];
+  for (const raw of cEntries) {
+    const entry = asArray(raw);
+    if (entry.length === 0) {
+      counters.droppedRefs += 1;
+      continue;
+    }
+    const subject = resolveRef(entry[0]);
+    const attribute = cleanName(entry[1], 120);
+    const content = cleanName(entry[2], 600);
+    if (subject === undefined) {
+      counters.droppedRefs += 1;
+      continue;
+    }
+    if (attribute.length === 0 || content.length === 0) {
+      counters.droppedItems += 1;
+      continue;
+    }
+    const fiveSlot = entry.length >= 5;
+    const chunkRaw = fiveSlot ? entry[4] : entry[3];
+    const chunk = chunkIndexOf(chunkRaw, chunkCount);
+    if (chunk === undefined) {
+      counters.wireBadChunk += 1;
+      continue;
+    }
+    const srcRef = (asString(entry[0]) ?? "").toUpperCase();
+    if (refs.get(srcRef)?.fromScaffold === true) usedScaffoldRefs.add(srcRef);
+
+    let quote: string;
+    if (fiveSlot) {
+      // The verbatim check stays where it always was (assertClaims); the wire
+      // only validates the chunk index it was handed.
+      quote = asString(entry[3])?.trim() ?? "";
+      if (quote.length === 0) {
+        counters.quoteDropped += 1;
+        continue;
+      }
+    } else {
+      const text = typeof chunkTexts[chunk] === "string" ? (chunkTexts[chunk] as string) : "";
+      if (!text.includes(content)) {
+        counters.quoteDropped += 1;
+        continue;
+      }
+      quote = content;
+    }
+
+    const claimKey =
+      buildEntityScopedClaimKey(subject.name, attribute) ??
+      `${normalizeAutoEntityName(subject.name).replace(/\s+/gu, "_")}#${attribute
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, "_")
+        .replace(/^_+|_+$/gu, "")}`;
+    if (typeof claimKey !== "string" || !claimKey.includes("#")) {
+      counters.droppedItems += 1;
+      continue;
+    }
+    claims.push({
+      claimKey,
+      kind: "fact",
+      content,
+      quote,
+      chunk,
+    });
+  }
+
+  const threshold = Math.max(3, Math.ceil(0.25 * (tEntries.length + cEntries.length)));
+  if (counters.droppedRefs + counters.wireBadChunk > threshold) {
+    return {
+      mode: "wire-rejected",
+      payload: { entities: [], relations: [], claims: [] },
+      counters,
+      rejection: {
+        droppedRefs: counters.droppedRefs,
+        wireBadChunk: counters.wireBadChunk,
+        threshold,
+      },
+    };
+  }
+
+  // ---- emit the standard shape ----------------------------------------
+  // A new `N` entity is the answer's own content, so it is always emitted (it
+  // carries the aliases/kind the model chose); a scaffold `E` ref is only
+  // emitted when the answer actually used it, so an untouched ref costs no
+  // entity write and no phantom per-chunk yield.
+  const entities: Array<{ name: string; type: string; aliases: string[]; chunks: number[] }> = [];
+  const emitted = new Set<string>();
+  const emit = (ref: string): void => {
+    if (emitted.has(ref)) return;
+    const entry = refs.get(ref);
+    if (entry === undefined) return;
+    emitted.add(ref);
+    entities.push({
+      name: entry.name,
+      type: entry.kind,
+      aliases: [...entry.aliases],
+      chunks: [...entry.chunks],
+    });
+  };
+  const newRefs = [...refs.entries()]
+    .filter(([, entry]) => !entry.fromScaffold)
+    .map(([ref]) => ref)
+    .sort();
+  for (const ref of [...usedScaffoldRefs, ...newRefs].sort()) emit(ref);
+
+  counters.entities = entities.length;
+  counters.relations = relations.length;
+  counters.claims = claims.length;
+  counters.scaffoldRefsUsed = usedScaffoldRefs.size;
+
+  return {
+    mode: "wire",
+    payload: {
+      v: 1,
+      entities,
+      relations,
+      claims,
+    },
+    counters,
+    rejection: null,
+  };
+}

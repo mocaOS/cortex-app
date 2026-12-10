@@ -26,6 +26,13 @@
  * forget scrub deletes them outright when a retracted evidence id appears in
  * any of their endpoints, inside the same transaction as the claim trim.
  *
+ * Wave 35 adds the rare cross-document join-key index (`join_key_mentions`),
+ * the two new `evidence_links` kinds (`claim_algebra`, `join_key`) and the
+ * additive readers the Track 35-4 bridge/context work consumes
+ * (`listBridgeEntityIndex`, `listDeterministicContextTargets`,
+ * `hasEvidenceContext`, `ensureDeterministicContext(s)`). The join-key index
+ * follows the same atomic forget/rebuild rules as every other derived table.
+ *
  * Everything here is additive and idempotent: `ensureEnrichmentSchema()` runs on
  * existing databases and only adds columns/tables that are missing.
  */
@@ -40,6 +47,12 @@ const MAX_ALIASES = 16;
 const MAX_SOURCE_EVIDENCE_IDS = 200;
 const DEFAULT_SUMMARY_LIMIT = 200;
 const DEFAULT_TRACE_LIMIT = 200;
+/**
+ * Default page size of `listEvidenceContextIds`. Large enough for a standard
+ * corpus, bounded so an omitted limit never scans every context row of a
+ * 68k-chunk scope.
+ */
+const DEFAULT_EVIDENCE_CONTEXT_ID_LIMIT = 5_000;
 const CONSOLIDATION_ROUNDS = 16;
 
 const SUBJECT_MENTION_CLASSES: readonly SubjectMentionClass[] = [
@@ -58,6 +71,11 @@ const SEMANTIC_GAIN_LABELS: readonly SemanticGainLabel[] = [
 const EVIDENCE_LINK_KINDS: readonly EvidenceLinkKind[] = [
   "relation_grounded",
   "endpoint_alignment",
+  // Wave 35 (W35-J2/J3): zero-token cross-document bridges derived from the
+  // claim algebra and the rare join-key index. They are evidence links, not
+  // claims: the same atomic forget scrub and the same I11 integrity rule apply.
+  "claim_algebra",
+  "join_key",
 ];
 
 const DEFAULT_INTEGRITY = "verified_internal";
@@ -239,6 +257,26 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
     );
     CREATE INDEX IF NOT EXISTS idx_subject_mentions_scope_entity ON subject_mentions(scope_id, entity_id, mention_class);
     CREATE INDEX IF NOT EXISTS idx_subject_mentions_scope_evidence ON subject_mentions(scope_id, evidence_id, sentence_index);
+
+    -- Wave 35 (W35-J3): the rare cross-document join-key index. One row per
+    -- (evidence, family, normalized key, offset); the content_hash column is
+    -- the idempotency witness, so re-extracting an unchanged chunk
+    -- short-circuits instead of rewriting the rows. Scope-first indexes only.
+    CREATE TABLE IF NOT EXISTS join_key_mentions (
+      id TEXT PRIMARY KEY,
+      scope_id TEXT NOT NULL,
+      evidence_id TEXT NOT NULL,
+      family TEXT NOT NULL,
+      normalized_key TEXT NOT NULL,
+      surface TEXT NOT NULL,
+      start_offset INTEGER NOT NULL,
+      content_hash TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_join_key_mentions_scope_key
+      ON join_key_mentions(scope_id, normalized_key, family);
+    CREATE INDEX IF NOT EXISTS idx_join_key_mentions_scope_evidence
+      ON join_key_mentions(scope_id, evidence_id);
 
     CREATE TABLE IF NOT EXISTS semantic_gain_edges (
       scope_id TEXT NOT NULL,
@@ -492,6 +530,8 @@ export interface ScrubProvenanceResult {
   evidenceLinksRemoved?: number;
   claimFacetsRemoved?: number;
   traversalTracesRemoved?: number;
+  /** Wave 35: join-key mentions removed with the evidence row that carried them. */
+  joinKeyMentionsRemoved?: number;
 }
 
 export interface UpsertCommunitySummaryInput {
@@ -549,6 +589,41 @@ export interface EvidenceContextRecord {
   binary?: Uint8Array;
   float?: Uint8Array;
   updatedAt: number;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 35 (W35-J3 / Track 35-4) additive readers
+// ---------------------------------------------------------------------------
+
+/** One join-key mention as the extractor and the caller produce it. */
+export interface JoinKeyMentionInput {
+  /** `date` | `code` | `quantity` | `identifier` (kept as a string by the store). */
+  family: string;
+  /** Canonical folded key (`2024-03-01`, `iso-27001`, `240 gb`, `55555`). */
+  normalized: string;
+  /** Text exactly as written in the chunk. */
+  surface: string;
+  startOffset: number;
+}
+
+export interface JoinKeyMentionRow {
+  id: string;
+  scopeId: string;
+  evidenceId: string;
+  family: string;
+  normalizedKey: string;
+  surface: string;
+  startOffset: number;
+  contentHash: string;
+  createdAt: number;
+}
+
+export interface ListJoinKeyMentionsOptions {
+  /** Restrict to these families (`date`, `code`, `quantity`, `identifier`). */
+  families?: readonly string[];
+  /** Restrict to these canonical keys. */
+  normalizedKeys?: readonly string[];
+  limit?: number;
 }
 
 export interface UpsertEntityVectorInput {
@@ -683,7 +758,11 @@ export interface ListSemanticGainNeighborsOptions {
   limit?: number;
 }
 
-export type EvidenceLinkKind = "relation_grounded" | "endpoint_alignment";
+export type EvidenceLinkKind =
+  | "relation_grounded"
+  | "endpoint_alignment"
+  | "claim_algebra"
+  | "join_key";
 
 export interface UpsertEvidenceLinkInput {
   scopeId: string;
@@ -752,6 +831,39 @@ export interface ListClaimFacetsOptions {
   evidenceIds?: readonly string[];
   subjectEntityId?: string;
   claimKey?: string;
+}
+
+/**
+ * Wave 35 (Track 35-4) — the bridge-entity index GBR consumes.
+ *
+ * A `(entity, surface)` pair carried by a small number of distinct documents is
+ * a cross-document bridge candidate; a pair carried by hundreds is a hub. The
+ * defaults are deliberately narrow (`1..5` documents) and the query is
+ * scope-leading, so a 68k-chunk scope answers from an index rather than a scan.
+ *
+ * `minDf = 1` is intentional and matches graph-based bridging (GBR): a pair that
+ * appears in exactly one document is still a *unique entity bridge* for that
+ * document, and GBR's `1 <= df <= 5` band keeps it. Only the caller's `maxDf`
+ * decides where a repeated pair turns into a hub.
+ */
+export interface ListBridgeEntityIndexOptions {
+  minDf?: number;
+  maxDf?: number;
+  limit?: number;
+  /** Mention classes counted (default `primary` + `explicit`). */
+  classes?: readonly SubjectMentionClass[];
+}
+
+export interface BridgeEntityIndexRow {
+  entityId: string;
+  /** Folded surface form the documents share. */
+  normalizedSurface: string;
+  /** Distinct documents carrying the pair (`COUNT(DISTINCT evidence_id)`). */
+  documentFrequency: number;
+  /** Total mention rows behind that frequency. */
+  mentionCount: number;
+  /** `primary` / `explicit` split is not exposed; classes are counted together. */
+  surface: string;
 }
 
 export interface RecordTraversalTraceInput {
@@ -868,6 +980,18 @@ interface SubjectMentionDbRow {
   normalized_surface: string;
   mention_class: string;
   sentence_text: string;
+  created_at: number;
+}
+
+interface JoinKeyMentionDbRow {
+  id: string;
+  scope_id: string;
+  evidence_id: string;
+  family: string;
+  normalized_key: string;
+  surface: string;
+  start_offset: number;
+  content_hash: string;
   created_at: number;
 }
 
@@ -1621,7 +1745,8 @@ export class EnrichmentStore {
    * every row that points at a retracted evidence id is deleted inside the same
    * transaction: subject mentions, semantic-gain edges (either endpoint),
    * evidence links (either endpoint) and claim facets. A traversal trace is
-   * deleted whole as soon as any evidence id it touched is retracted.
+   * deleted whole as soon as any evidence id it touched is retracted. Wave 35's
+   * `join_key_mentions` index follows the same rule.
    */
   scrubEvidenceProvenance(
     scopeId: string,
@@ -1643,6 +1768,7 @@ export class EnrichmentStore {
       evidenceLinksRemoved: 0,
       claimFacetsRemoved: 0,
       traversalTracesRemoved: 0,
+      joinKeyMentionsRemoved: 0,
     };
     if (retracted.size === 0) return result;
 
@@ -1691,6 +1817,15 @@ export class EnrichmentStore {
             scopeId,
             evidenceId,
           ]);
+        // Wave 35: the join-key index is evidence-keyed too, so a retracted
+        // chunk takes its rare keys with it in the same transaction — a stale
+        // key would otherwise keep bridging a document that no longer exists.
+        result.joinKeyMentionsRemoved =
+          (result.joinKeyMentionsRemoved ?? 0) +
+          this.runChanges(
+            "DELETE FROM join_key_mentions WHERE scope_id = ? AND evidence_id = ?",
+            [scopeId, evidenceId],
+          );
       }
 
       // A traversal trace is only meaningful while every evidence row it
@@ -2034,6 +2169,104 @@ export class EnrichmentStore {
     return row ? this.toEvidenceContext(row) : undefined;
   }
 
+  /**
+   * Wave 35 (Track 35-4) — does this scope already hold a context for the row?
+   *
+   * Ingest and the engine use it to skip a deterministic context write that is
+   * already there, so a re-run pays one indexed read instead of re-embedding
+   * text whose vector has not changed.
+   */
+  hasEvidenceContext(scopeId: string, evidenceId: string): boolean {
+    const method = "hasEvidenceContext";
+    const scope = requireText(scopeId, method, "scopeId");
+    const evidence = requireText(evidenceId, method, "evidenceId");
+    const row = this.get<{ evidence_id: string }>(
+      "SELECT evidence_id FROM evidence_context WHERE evidence_id = ? AND scope_id = ?",
+      [evidence, scope],
+    );
+    return Boolean(row);
+  }
+
+  /**
+   * Every evidence id of `scopeId` that already carries a context row.
+   *
+   * Bounded by default ({@link DEFAULT_EVIDENCE_CONTEXT_ID_LIMIT} `5,000`), so a
+   * caller that omits `limit` never scans an unbounded 68k-row scope; a large
+   * corpus can still ask for more, and callers that need the whole set should
+   * page by evidence id.
+   */
+  listEvidenceContextIds(scopeId: string, limit = DEFAULT_EVIDENCE_CONTEXT_ID_LIMIT): string[] {
+    const method = "listEvidenceContextIds";
+    const scope = requireText(scopeId, method, "scopeId");
+    const cap =
+      typeof limit === "number" && Number.isFinite(limit) && limit > 0
+        ? Math.floor(limit)
+        : DEFAULT_EVIDENCE_CONTEXT_ID_LIMIT;
+    return this.all<{ evidence_id: string }>(
+      "SELECT evidence_id FROM evidence_context WHERE scope_id = ? ORDER BY evidence_id ASC LIMIT ?",
+      [scope, cap],
+    ).map((row) => row.evidence_id);
+  }
+
+  /**
+   * Active evidence rows of `scopeId` that still have **no** context row.
+   *
+   * Deterministic and index-friendly: the anti-join runs against the primary
+   * key of `evidence_context`, so a 68k-chunk scope answers without a scan of
+   * the context table. A database without an `evidence` table yields `[]`
+   * (there is nothing to target).
+   */
+  listDeterministicContextTargets(scopeId: string, limit = 500): string[] {
+    const method = "listDeterministicContextTargets";
+    const scope = requireText(scopeId, method, "scopeId");
+    if (!tableExists(this.db, "evidence")) return [];
+    const cap =
+      typeof limit === "number" && Number.isFinite(limit) && limit > 0
+        ? Math.floor(limit)
+        : 500;
+    return this.all<{ id: string }>(
+      `SELECT e.id AS id FROM evidence e
+        WHERE e.scope_id = ? AND e.status = 'active'
+          AND (e.expired_at IS NULL OR e.expired_at > ?)
+          AND NOT EXISTS (
+            SELECT 1 FROM evidence_context c
+            WHERE c.evidence_id = e.id AND c.scope_id = e.scope_id
+          )
+        ORDER BY e.id ASC
+        LIMIT ?`,
+      [scope, this.now(), cap],
+    ).map((row) => row.id);
+  }
+
+  /**
+   * Writes a deterministic context row only when the evidence has none.
+   *
+   * Returns `true` when a row was written. Byte-identical to
+   * {@link upsertEvidenceContext} for a fresh row; on an existing row it is a
+   * no-op, so a replay never churns `updated_at` or the vector it embedded.
+   */
+  ensureDeterministicContext(input: UpsertEvidenceContextInput): boolean {
+    const method = "ensureDeterministicContext";
+    const evidenceId = requireText(input.evidenceId, method, "evidenceId");
+    const scopeId = requireText(input.scopeId, method, "scopeId");
+    if (this.hasEvidenceContext(scopeId, evidenceId)) return false;
+    this.upsertEvidenceContext({ ...input, evidenceId, scopeId });
+    return true;
+  }
+
+  /** Batch form of {@link ensureDeterministicContext}; returns rows written. */
+  ensureDeterministicContexts(inputs: readonly UpsertEvidenceContextInput[]): number {
+    let written = 0;
+    for (const input of inputs) {
+      try {
+        if (this.ensureDeterministicContext(input)) written += 1;
+      } catch {
+        // A malformed candidate never stops the batch.
+      }
+    }
+    return written;
+  }
+
   upsertEntityVector(input: UpsertEntityVectorInput): void {
     const entityId = requireText(input.entityId, "upsertEntityVector", "entityId");
     const scopeId = requireText(input.scopeId, "upsertEntityVector", "scopeId");
@@ -2177,6 +2410,9 @@ export class EnrichmentStore {
       this.run("DELETE FROM evidence_links WHERE scope_id = ?", [scope]);
       this.run("DELETE FROM claim_facets WHERE scope_id = ?", [scope]);
       this.run("DELETE FROM traversal_traces WHERE scope_id = ?", [scope]);
+      // Wave 35: the rare join-key index is derived from evidence content, so a
+      // rebuild drops it with the other additive indices.
+      this.run("DELETE FROM join_key_mentions WHERE scope_id = ?", [scope]);
     });
   }
 
@@ -2302,6 +2538,166 @@ export class EnrichmentStore {
        ORDER BY evidence_id ASC, sentence_index ASC, start_offset ASC, id ASC`,
       [scope, ...evidence],
     ).map((row) => this.toSubjectMention(row));
+  }
+
+  /**
+   * Wave 35 (Track 35-4) — the bridge-entity index for graph-based bridging.
+   *
+   * Counts, per `(entity_id, normalized_surface)`, the number of **distinct
+   * documents** (`evidence_id`) carrying it and keeps only the pairs inside
+   * `[minDf, maxDf]`. The default band is GBR's (`1 <= df <= 5`): `df = 1` is a
+   * *unique* entity bridge for its document, while a pair shared by hundreds is
+   * a hub the caller's `maxDf` cuts. `primary`/`explicit` mentions are the
+   * default because an incidental mention of a common word is not a bridge
+   * signal.
+   */
+  listBridgeEntityIndex(
+    scopeId: string,
+    options: ListBridgeEntityIndexOptions = {},
+  ): BridgeEntityIndexRow[] {
+    const method = "listBridgeEntityIndex";
+    const scope = requireText(scopeId, method, "scopeId");
+    const minDf =
+      typeof options.minDf === "number" && Number.isFinite(options.minDf)
+        ? Math.max(0, Math.floor(options.minDf))
+        : 1;
+    const maxDf =
+      typeof options.maxDf === "number" && Number.isFinite(options.maxDf)
+        ? Math.max(minDf, Math.floor(options.maxDf))
+        : Math.max(minDf, 5);
+    const limit =
+      typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit > 0
+        ? Math.floor(options.limit)
+        : 500;
+    const classFilter = (options.classes ?? ["primary", "explicit"]).filter((value) =>
+      SUBJECT_MENTION_CLASSES.includes(value),
+    );
+    if (classFilter.length === 0) return [];
+    return this.all<{
+      entity_id: string;
+      normalized_surface: string;
+      surface: string;
+      document_frequency: number;
+      mention_count: number;
+    }>(
+      `SELECT entity_id, normalized_surface, MIN(surface) AS surface,
+              COUNT(DISTINCT evidence_id) AS document_frequency,
+              COUNT(*) AS mention_count
+         FROM subject_mentions
+        WHERE scope_id = ?
+          AND mention_class IN (${placeholders(classFilter.length)})
+        GROUP BY entity_id, normalized_surface
+       HAVING COUNT(DISTINCT evidence_id) BETWEEN ? AND ?
+        ORDER BY COUNT(DISTINCT evidence_id) DESC, entity_id ASC, normalized_surface ASC
+        LIMIT ?`,
+      [scope, ...classFilter, minDf, maxDf, limit],
+    ).map((row) => ({
+      entityId: row.entity_id,
+      normalizedSurface: row.normalized_surface,
+      documentFrequency: Number(row.document_frequency),
+      mentionCount: Number(row.mention_count),
+      surface: row.surface,
+    }));
+  }
+
+  // ---- wave 35 join-key index (W35-J3) ----
+
+  /**
+   * Replaces every join-key mention extracted for one evidence row.
+   *
+   * Idempotent by construction: a row whose stored `content_hash` is already
+   * the one the caller passed short-circuits with `0` before any write, so a
+   * re-run of an unchanged chunk costs one indexed read and never churns
+   * `created_at`. A changed hash deletes and re-inserts inside one
+   * transaction, exactly like the subject-mention writer.
+   */
+  upsertJoinKeyMentions(
+    scopeId: string,
+    evidenceId: string,
+    contentHash: string,
+    mentions: readonly JoinKeyMentionInput[],
+    now?: number,
+  ): number {
+    const method = "upsertJoinKeyMentions";
+    const scope = requireText(scopeId, method, "scopeId");
+    const evidence = requireText(evidenceId, method, "evidenceId");
+    const hash = requireText(contentHash, method, "contentHash");
+    const existing = this.get<{ content_hash: string }>(
+      `SELECT content_hash FROM join_key_mentions
+        WHERE scope_id = ? AND evidence_id = ? LIMIT 1`,
+      [scope, evidence],
+    );
+    // `get()` yields `null` for a missing row, so the guard is truthiness, not
+    // an `undefined` comparison.
+    if (existing !== null && existing !== undefined && existing.content_hash === hash) return 0;
+    const timestamp = this.now(now);
+    return this.db.transaction(() => {
+      this.run("DELETE FROM join_key_mentions WHERE scope_id = ? AND evidence_id = ?", [
+        scope,
+        evidence,
+      ]);
+      const written = new Set<string>();
+      for (const mention of mentions) {
+        const family = requireText(mention.family, method, "family").toLowerCase();
+        const normalized = requireText(mention.normalized, method, "normalized");
+        const surface = typeof mention.surface === "string" ? mention.surface.trim() : normalized;
+        const startOffset = requireInteger(mention.startOffset, method, "startOffset");
+        const id = `jk_${sha256Hex(
+          [scope, evidence, family, normalized, String(startOffset)].join("\u0000"),
+        ).slice(0, 16)}`;
+        if (written.has(id)) continue;
+        this.run(
+          `INSERT INTO join_key_mentions
+           (id, scope_id, evidence_id, family, normalized_key, surface, start_offset,
+            content_hash, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             surface = excluded.surface,
+             content_hash = excluded.content_hash,
+             created_at = excluded.created_at`,
+          [id, scope, evidence, family, normalized, surface, startOffset, hash, timestamp],
+        );
+        written.add(id);
+      }
+      return written.size;
+    });
+  }
+
+  listJoinKeyMentions(
+    scopeId: string,
+    options: ListJoinKeyMentionsOptions = {},
+  ): JoinKeyMentionRow[] {
+    const method = "listJoinKeyMentions";
+    const scope = requireText(scopeId, method, "scopeId");
+    const conditions = ["scope_id = ?"];
+    const params: unknown[] = [scope];
+    const families = uniqueExact(options.families ?? [], 8);
+    if (families.length > 0) {
+      conditions.push(`family IN (${placeholders(families.length)})`);
+      params.push(...families.map((family) => family.toLowerCase()));
+    }
+    const keys = uniqueExact(options.normalizedKeys ?? [], Number.MAX_SAFE_INTEGER);
+    if (keys.length > 0) {
+      conditions.push(`normalized_key IN (${placeholders(keys.length)})`);
+      params.push(...keys);
+    }
+    let sql = `SELECT * FROM join_key_mentions
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY scope_id ASC, evidence_id ASC, family ASC, normalized_key ASC, start_offset ASC, id ASC`;
+    if (typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit > 0) {
+      sql += " LIMIT ?";
+      params.push(Math.floor(options.limit));
+    }
+    return this.all<JoinKeyMentionDbRow>(sql, params).map((row) => this.toJoinKeyMention(row));
+  }
+
+  countJoinKeyMentions(scopeId: string): number {
+    const scope = requireText(scopeId, "countJoinKeyMentions", "scopeId");
+    const row = this.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM join_key_mentions WHERE scope_id = ?",
+      [scope],
+    );
+    return Number(row?.n ?? 0);
   }
 
   /**
@@ -3031,6 +3427,20 @@ export class EnrichmentStore {
       normalizedSurface: row.normalized_surface,
       mentionClass: row.mention_class as SubjectMentionClass,
       sentenceText: row.sentence_text,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  private toJoinKeyMention(row: JoinKeyMentionDbRow): JoinKeyMentionRow {
+    return {
+      id: row.id,
+      scopeId: row.scope_id,
+      evidenceId: row.evidence_id,
+      family: row.family,
+      normalizedKey: row.normalized_key,
+      surface: row.surface,
+      startOffset: Number(row.start_offset),
+      contentHash: row.content_hash,
       createdAt: Number(row.created_at),
     };
   }

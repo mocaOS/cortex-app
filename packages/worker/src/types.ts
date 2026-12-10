@@ -58,6 +58,37 @@ export interface GraphEnrichmentPhaseCalls {
   communities: number;
 }
 
+/**
+ * Wave 35 — the zero-cost efficiency ledger of one graph-enrichment run.
+ *
+ * Every field is an *observed* count, never an estimate:
+ *
+ *  - `wireAnswers` / `legacyAnswers` — extraction answers that arrived in the
+ *    indexed `cortex/extract-wire@1` form versus the legacy
+ *    `{entities, relations, claims}` form (a mock transport or a model that
+ *    ignores the wire block lands in `legacyAnswers`).
+ *  - `wireRejected` — wire answers demoted by the fail-closed ref/chunk gate
+ *    (the batch is then bisected by the existing retry path).
+ *  - `droppedRefs` / `quoteDropped` — entries the decoder dropped: unknown or
+ *    redefined refs, and 4-slot claims whose content was not verbatim.
+ *  - `claimAlgebraLinks` / `joinKeyLinks` — directed `evidence_links` written by
+ *    the two zero-token cross-document bridge phases.
+ *  - `joinKeyMentions` — rare join keys indexed (`0` on a fully cached re-run:
+ *    the `content_hash` short-circuit skips an unchanged chunk).
+ *
+ * Additive and optional on every progress/result payload.
+ */
+export interface GraphEnrichmentEfficiencyCounters {
+  wireAnswers: number;
+  legacyAnswers: number;
+  wireRejected: number;
+  droppedRefs: number;
+  quoteDropped: number;
+  claimAlgebraLinks: number;
+  joinKeyLinks: number;
+  joinKeyMentions: number;
+}
+
 export interface OperationRejection {
   /** Zero-based index of the operation in the model's proposed batch. */
   operationIndex: number;

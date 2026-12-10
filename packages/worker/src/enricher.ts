@@ -75,11 +75,31 @@
  *    with the active corpus (`min(2,400, max(240, 2·chunks))`) and pairs up to
  *    ten documents per canonical entity.
  *
+ * Wave 35 wiring (LLM ingestion efficiency phase 2, zero new env vars):
+ *  - **`cortex/extract-wire@1`.** Every extraction call is prefixed with the
+ *    byte-constant `EXTRACTION_WIRE_PREAMBLE` plus the pack's deterministic
+ *    `E1..Ek` index, so the model answers with refs (`t`/`c`) instead of
+ *    re-spelling entity names. `decodeExtractionWire` translates the answer back
+ *    into the standard payload; a legacy answer passes through by identity and
+ *    an answer whose ref/chunk noise exceeds `max(3, 25%)` is demoted to the
+ *    existing bisect path.
+ *  - **Claim-key algebra (zero sockets).** `SUPERSEDES`/`CORROBORATES`/
+ *    `CONTRADICTS`/`COMPARES` bridges between the documents that share a claim
+ *    key, written in both directions as `claim_algebra` links.
+ *  - **Rare join-key index (zero sockets).** Dates, codes, quantities and
+ *    identifiers indexed per chunk, df-gated to `[2, min(8, 3%·corpus)]` and
+ *    written in both directions as `join_key` links.
+ *  - **Additive store readers.** `listBridgeEntityIndex`,
+ *    `listDeterministicContextTargets` and `ensureDeterministicContext(s)`
+ *    serve the Track 35-4 bridge and context work without a schema change.
+ *
  * The worker owns no schema of its own: `ensureGraphEnrichmentSchema()` is
  * idempotent and compatible with `EnrichmentStore` (`packages/core`).
  */
 
 import {
+  bidirectionalClaimAlgebraLinks,
+  bidirectionalJoinKeyLinks,
   buildCorefPromptPreamble,
   buildEntityScopedClaimKey,
   buildEntitySynonymEdges,
@@ -93,13 +113,17 @@ import {
   cosineFloat32,
   ensureEnrichmentSchema,
   extractAutoEntities,
+  extractJoinKeys,
   float32ToBytes,
   isEligibleForCommunitySummary,
   isSameDocumentSource,
+  joinKeyDfCeiling,
   lowestIntegrity,
   normalizeAutoEntityName,
   normalizeClaimSegment,
   normalizeSchemaPredicate,
+  planClaimKeyBridges,
+  planJoinKeyBridges,
   quantizeBinary,
   RELATION_SCHEMA_VERSION,
   renderOntologyPromptSection,
@@ -119,6 +143,8 @@ import {
   validateScopeOntology,
   type BeliefInput,
   type BeliefRecord,
+  type ClaimAlgebraBridge,
+  type ClaimAlgebraRow,
   type CorefAntecedent,
   type CortexEngine,
   type DatabaseHandle,
@@ -130,6 +156,7 @@ import {
   type GainNeighborCandidate,
   type GraphCommunity,
   type IntegrityLevel,
+  type JoinKeyMentionRef,
   type KnownEntity,
   type PrincipalKeypair,
   type ResolvedMention,
@@ -148,7 +175,18 @@ import {
 } from "./enricher-windows.ts";
 import type { CompilerLlmClient, CompilerLlmUsage } from "./llm.ts";
 import { resolveWriteTemporalBounds } from "@mocaos/cortex-core";
-import type { GraphEnrichmentPhaseCalls } from "./types.ts";
+import type {
+  GraphEnrichmentEfficiencyCounters,
+  GraphEnrichmentPhaseCalls,
+} from "./types.ts";
+import {
+  buildWireScaffold,
+  decodeExtractionWire,
+  EXTRACTION_WIRE_PREAMBLE,
+  renderWireScaffoldBlock,
+  type WireDecodedExtraction,
+  type WireScaffold,
+} from "./wire-format.ts";
 
 export type GraphEnrichmentPhase =
   | "extracting"
@@ -203,6 +241,11 @@ export interface GraphEnrichmentProgress {
    * {@link GraphEnrichmentPhaseCalls}.
    */
   phaseCalls?: GraphEnrichmentPhaseCalls;
+  /**
+   * Wave 35: the zero-token efficiency ledger (wire answers, dropped refs and
+   * the cross-document bridge links this run wrote). Additive and optional.
+   */
+  efficiency?: GraphEnrichmentEfficiencyCounters;
   inputTokens: number;
   outputTokens: number;
   elapsedMs: number;
@@ -303,6 +346,26 @@ export interface GraphEnrichmentOptions {
   minCommunitySize?: number;
   /** Max communities to summarize (default 100). */
   maxCommunities?: number;
+  /**
+   * Wave 35 (W35-J1): ask the extractor for the indexed
+   * `cortex/extract-wire@1` form and decode it back into the standard payload.
+   * Default `true`; `false` sends the legacy prompt and never rewrites an
+   * answer. A model (or mock transport) that answers the legacy shape is
+   * decoded transparently either way.
+   */
+  wireEncoding?: boolean;
+  /**
+   * Wave 35 (W35-J2): write the claim-key algebra bridges
+   * (`SUPERSEDES`/`CORROBORATES`/`CONTRADICTS`/`COMPARES`) as
+   * `claim_algebra` evidence links. Default `true`, zero LLM calls.
+   */
+  claimAlgebra?: boolean;
+  /**
+   * Wave 35 (W35-J3): index the rare cross-document join keys (dates, codes,
+   * quantities, identifiers) and write their `join_key` evidence links.
+   * Default `true`, zero LLM calls, idempotent by content hash.
+   */
+  joinKeys?: boolean;
   onProgress?: (progress: GraphEnrichmentProgress) => void;
   signal?: AbortSignal;
 }
@@ -395,6 +458,28 @@ const SQL_IN_CHUNK = 400;
 const CONSOLIDATION_BATCH = 100;
 /** Upper bound on how long Phase 2 may hold the event loop before yielding. */
 const PHASE_YIELD_INTERVAL_MS = 15;
+
+/**
+ * Wave 35 — zero-token cross-document bridge passes.
+ *
+ * Both read what the run already wrote (beliefs, evidence text) and spend zero
+ * sockets; the caps are deterministic so a 68k-chunk scope cannot turn one run
+ * into a quadratic link explosion.
+ */
+/** Evidence chunks indexed by the join-key pass (same bound as SG²RAG). */
+const MAX_JOIN_KEY_CHUNKS = 2_500;
+/** Chunks written between two cooperative yields in the join-key pass. */
+const JOIN_KEY_WRITE_YIELD = 100;
+/** Directed `join_key` links written between two cooperative yields. */
+const JOIN_KEY_LINK_YIELD = 200;
+/** Beliefs read by the claim-algebra pass (a bounded, active-only slice). */
+const MAX_CLAIM_ALGEBRA_BELIEFS = 20_000;
+/** Entities read to resolve a claim subject for `COMPARES` (bounded). */
+const MAX_CLAIM_ALGEBRA_ENTITIES = 20_000;
+/** `claim_algebra` evidence links written between two cooperative yields. */
+const CLAIM_ALGEBRA_WRITE_YIELD = 200;
+/** Confidence of a `join_key` link (a rare exact key, below a typed relation). */
+const JOIN_KEY_LINK_CONFIDENCE = 0.8;
 
 /**
  * The one cooperative yield used by every batched Phase 2 pass.
@@ -931,7 +1016,42 @@ export function salvageTruncatedExtractionJson(raw: string): Record<string, unkn
       salvaged[key] = entries;
       total += entries.length;
     }
-    if (total > 0) return salvaged;
+    /**
+     * Wave 35 (W35-J1): a truncated *wire* answer salvages the same way, but
+     * its entries are tuples, not objects.
+     *
+     * A pure-wire salvage must **not** carry the empty `entities`/`relations`/
+     * `claims` arrays the loop above installed: a legacy-shaped answer with all
+     * three empty and a populated `t` is exactly what used to be classified as
+     * "legacy", silently discarding the recovered tuples while still marking
+     * the chunk enriched. The wire-only branch therefore returns
+     * `{ v: 1, e, t, c }` — no legacy keys at all — and a legacy completion
+     * keeps the byte-identical `{ entities, relations, claims }` shape above.
+     */
+    let wireTotal = 0;
+    const wireItems = new Map<"e" | "t" | "c", unknown[]>();
+    for (const key of ["e", "t", "c"] as const) {
+      const entries = asArray(record[key])
+        .filter((entry) => Array.isArray(entry) && entry.length > 0)
+        .slice(0, MAX_SALVAGED_ITEMS);
+      wireItems.set(key, entries);
+      wireTotal += entries.length;
+    }
+    if (total === 0 && wireTotal > 0) {
+      const wireOnly: Record<string, unknown> = { v: 1 };
+      for (const key of ["e", "t", "c"] as const) {
+        const entries = wireItems.get(key) ?? [];
+        if (entries.length > 0) wireOnly[key] = entries;
+      }
+      return wireOnly;
+    }
+    if (total > 0) {
+      for (const key of ["e", "t", "c"] as const) {
+        const entries = wireItems.get(key) ?? [];
+        if (entries.length > 0) salvaged[key] = entries;
+      }
+      return salvaged;
+    }
   }
   return null;
 }
@@ -1657,6 +1777,9 @@ export class GraphEnrichmentWorker {
   private readonly detailPass: boolean;
   private readonly minCommunitySize: number;
   private readonly maxCommunities: number;
+  private readonly wireEncoding: boolean;
+  private readonly claimAlgebra: boolean;
+  private readonly joinKeys: boolean;
   private readonly onProgress?: (progress: GraphEnrichmentProgress) => void;
   private readonly signal?: AbortSignal;
 
@@ -1745,6 +1868,10 @@ export class GraphEnrichmentWorker {
       typeof options.maxCommunities === "number" && Number.isFinite(options.maxCommunities)
         ? Math.max(0, Math.trunc(options.maxCommunities))
         : 100;
+    // Wave 35: every efficiency lever is on unless the caller opts out.
+    this.wireEncoding = options.wireEncoding !== false;
+    this.claimAlgebra = options.claimAlgebra !== false;
+    this.joinKeys = options.joinKeys !== false;
     this.onProgress = options.onProgress;
     this.signal = options.signal;
     this.progress = this.freshProgress("extracting");
@@ -1772,6 +1899,16 @@ export class GraphEnrichmentWorker {
         semanticGainDet: 0,
         communities: 0,
       },
+      efficiency: {
+        wireAnswers: 0,
+        legacyAnswers: 0,
+        wireRejected: 0,
+        droppedRefs: 0,
+        quoteDropped: 0,
+        claimAlgebraLinks: 0,
+        joinKeyLinks: 0,
+        joinKeyMentions: 0,
+      },
       inputTokens: 0,
       outputTokens: 0,
       elapsedMs: 0,
@@ -1789,6 +1926,9 @@ export class GraphEnrichmentWorker {
         ...this.progress,
         ...(this.progress.phaseCalls !== undefined
           ? { phaseCalls: { ...this.progress.phaseCalls } }
+          : {}),
+        ...(this.progress.efficiency !== undefined
+          ? { efficiency: { ...this.progress.efficiency } }
           : {}),
       });
     } catch {
@@ -1840,6 +1980,13 @@ export class GraphEnrichmentWorker {
       await this.vectorizeGraphPhase();
       if (this.cancelled()) return this.finish("cancelled");
       await this.semanticGainPhase();
+      if (this.cancelled()) return this.finish("cancelled");
+      // Wave 35: two zero-socket bridge passes over what the run already
+      // wrote — claim-key algebra first (beliefs), then the rare join-key
+      // index (evidence text). Neither spends a model call.
+      await this.claimAlgebraPhase();
+      if (this.cancelled()) return this.finish("cancelled");
+      await this.joinKeyPhase();
       if (this.cancelled()) return this.finish("cancelled");
     }
     await this.communitiesPhase();
@@ -2192,6 +2339,67 @@ export class GraphEnrichmentWorker {
     );
   }
 
+  /**
+   * Wave 35 (W35-J1) — the deterministic `E1..Ek` index of one extraction pack.
+   *
+   * Built from the exact prompt texts the model is about to read (window text
+   * for a long-document window, chunk content otherwise) plus the curated
+   * scope universe and the Auto-KG names of the pack. Pure and deterministic:
+   * the same pack always yields the same refs, which is what lets the decoder
+   * expand them without a second call.
+   */
+  private wireScaffoldFor(
+    prompts: readonly string[],
+    batch: ExtractionBatch,
+  ): WireScaffold {
+    const curated = this.corefScope.entities.map((entity) => ({
+      id: entity.id,
+      name: entity.name,
+      ...(this.corefScope.kinds.has(entity.id)
+        ? { kind: this.corefScope.kinds.get(entity.id) as string }
+        : {}),
+      ...(Array.isArray(entity.aliases) && entity.aliases.length > 0
+        ? { aliases: entity.aliases }
+        : {}),
+    }));
+    return buildWireScaffold({
+      scopeId: this.scopeId,
+      chunks: prompts.map((text, index) => ({
+        id: batch.chunks[index]?.id ?? `window:${index}`,
+        content: text ?? "",
+      })),
+      curated,
+      aliases: this.corefScope.aliases,
+    });
+  }
+
+  /**
+   * Wave 35 (W35-J1) — decode one extraction answer and book its receipts.
+   *
+   * Pure translation: a legacy answer is returned by identity (`mode:
+   * "legacy"`), a wire answer is expanded into the standard payload, and a
+   * demoted answer carries an empty payload the caller bisects/flags.
+   */
+  private decodeExtractionAnswer(
+    payload: Record<string, unknown>,
+    scaffold: WireScaffold | undefined,
+    prompts: readonly string[],
+  ): WireDecodedExtraction {
+    const effective: WireScaffold =
+      scaffold ?? { scopeId: this.scopeId, version: 1, entries: [], byRef: new Map() };
+    const decoded = decodeExtractionWire(payload, effective, { chunkTexts: prompts });
+    if (decoded.mode === "wire") this.countEfficiency("wireAnswers");
+    else if (decoded.mode === "wire-rejected") this.countEfficiency("wireRejected");
+    else this.countEfficiency("legacyAnswers");
+    if (decoded.counters.droppedRefs > 0) {
+      this.countEfficiency("droppedRefs", decoded.counters.droppedRefs);
+    }
+    if (decoded.counters.quoteDropped > 0) {
+      this.countEfficiency("quoteDropped", decoded.counters.quoteDropped);
+    }
+    return decoded;
+  }
+
   private async extractBatch(batch: ExtractionBatch): Promise<void> {
     const prompts =
       batch.windowText !== undefined
@@ -2201,7 +2409,26 @@ export class GraphEnrichmentWorker {
     // call sees. `evidence.content` is never mutated — the bindings live only
     // in the user prompt, above the chat fence.
     const preamble = this.corefPreamble(prompts, batch);
+    // Wave 35 (W35-J1): the deterministic `E1..Ek` index of this pack. Built
+    // from the pack itself, so the prompt and the decoder always agree.
+    const wireScaffold = this.wireEncoding ? this.wireScaffoldFor(prompts, batch) : undefined;
+    /**
+     * Wave 35 prompt order — prefix-cache optimal:
+     *
+     *   1. `EXTRACTION_WIRE_PREAMBLE` (byte-constant, identical for every call
+     *      of every run → the KV prefix a provider can cache),
+     *   2. the pack's `E`-index (stable for the call, pack-specific),
+     *   3. the source header (pack-specific, one line),
+     *   4. the coref grounding block,
+     *   5. the fenced evidence.
+     *
+     * The legacy layout (header first) is preserved verbatim when the wire is
+     * disabled, so an opted-out caller sees the Wave 34 prompt unchanged.
+     */
     const userPrompt = [
+      ...(wireScaffold !== undefined
+        ? [EXTRACTION_WIRE_PREAMBLE, renderWireScaffoldBlock(wireScaffold)]
+        : []),
       this.batchSourceHeader(batch),
       ...(preamble.length > 0 ? [preamble] : []),
       this.batchFence(prompts, batch),
@@ -2247,6 +2474,28 @@ export class GraphEnrichmentWorker {
       payload = salvagedPayload;
       salvaged = true;
     }
+
+    // Wave 35 (W35-J1): translate the indexed wire back into the standard
+    // `{entities, relations, claims}` shape. A legacy answer passes through
+    // untouched, so every pre-Wave-35 model and mock transport keeps working.
+    const decoded = this.decodeExtractionAnswer(payload, wireScaffold, prompts);
+    if (decoded.mode === "wire-rejected") {
+      // Fail-closed: the answer was more ref/chunk noise than signal, so the
+      // batch is retried exactly like an unparseable answer — bisect, and only
+      // a single chunk that still fails is booked as failed.
+      if (this.cancelled()) return;
+      const halves = this.bisectFailedBatch(batch);
+      if (halves === undefined) {
+        this.completeFailedBatch(batch);
+        return;
+      }
+      this.countPhase("bisections");
+      await this.extractBatch(halves[0]);
+      if (this.cancelled()) return;
+      await this.extractBatch(halves[1]);
+      return;
+    }
+    payload = decoded.payload;
 
     // Wave 34: one counter increment per salvaged answer, in exactly one place,
     // whichever channel recovered it (raw transport text or error details).
@@ -2545,6 +2794,26 @@ export class GraphEnrichmentWorker {
       };
     }
     this.progress.phaseCalls[key] += by;
+  }
+
+  /** One efficiency-counter increment; `efficiency` is always present. */
+  private countEfficiency(
+    key: keyof GraphEnrichmentEfficiencyCounters,
+    by = 1,
+  ): void {
+    if (this.progress.efficiency === undefined) {
+      this.progress.efficiency = {
+        wireAnswers: 0,
+        legacyAnswers: 0,
+        wireRejected: 0,
+        droppedRefs: 0,
+        quoteDropped: 0,
+        claimAlgebraLinks: 0,
+        joinKeyLinks: 0,
+        joinKeyMentions: 0,
+      };
+    }
+    this.progress.efficiency[key] += by;
   }
 
   /**
@@ -5078,6 +5347,337 @@ export class GraphEnrichmentWorker {
       written += 1;
     }
     this.emit();
+  }
+
+  /* --------------------------------------- Wave 35 zero-token bridge phases */
+
+  /**
+   * Wave 35 (W35-J2) — claim-key algebra: cross-document bridges from beliefs.
+   *
+   * Reads `beliefs ⋈ derivations(parent_type = 'evidence')` — never
+   * `claim_facets`, which is last-writer-wins and would lose a pair on a
+   * replayed extraction — and asks the pure `planClaimKeyBridges` for the four
+   * kinds (`SUPERSEDES` 0.95, `CORROBORATES` 0.90, `COMPARES` 0.80,
+   * `CONTRADICTS` 0.65). Both directions of every bridge are written as
+   * `claim_algebra` evidence links, because PPR follows links out of a seed.
+   *
+   * Zero LLM calls. Every link carries the *weaker* endpoint integrity, so I11
+   * still caps an `untrusted_external` endpoint to `0.1x` at query time.
+   */
+  private async claimAlgebraPhase(): Promise<void> {
+    if (!this.claimAlgebra) return;
+    let beliefRows: Array<{
+      belief_id: string;
+      claim_key: string;
+      content: string;
+      content_hash: string;
+      integrity: string;
+      valid_at: number | null;
+      invalid_at: number | null;
+      supersedes_belief_id: string | null;
+      evidence_id: string;
+    }>;
+    try {
+      beliefRows = this.engine.db
+        .prepare(
+          `SELECT b.id AS belief_id, b.claim_key AS claim_key, b.content AS content,
+                  b.content_hash AS content_hash, b.integrity AS integrity,
+                  b.valid_at AS valid_at, b.invalid_at AS invalid_at,
+                  b.supersedes_belief_id AS supersedes_belief_id,
+                  d.parent_id AS evidence_id
+             FROM beliefs b
+             JOIN derivations d
+               ON d.child_id = b.id AND d.parent_type = 'evidence'
+              AND d.scope_id = b.scope_id
+            WHERE b.scope_id = ?
+              AND b.standing NOT IN ('retracted', 'superseded')
+              AND (b.expired_at IS NULL OR b.expired_at > ?)
+            ORDER BY b.claim_key ASC, b.id ASC, d.parent_id ASC
+            LIMIT ?`,
+        )
+        .all<{
+          belief_id: string;
+          claim_key: string;
+          content: string;
+          content_hash: string;
+          integrity: string;
+          valid_at: number | null;
+          invalid_at: number | null;
+          supersedes_belief_id: string | null;
+          evidence_id: string;
+        }>(this.scopeId, Date.now(), MAX_CLAIM_ALGEBRA_BELIEFS);
+    } catch {
+      return;
+    }
+    if (beliefRows.length < 2) return;
+
+    const documentKeys = this.evidenceDocumentKeys();
+    const entityIdsBySegment = this.entityIdsByClaimSegment();
+    const seenBeliefs = new Set<string>();
+    const rows: ClaimAlgebraRow[] = [];
+    for (const row of beliefRows) {
+      if (typeof row.belief_id !== "string" || seenBeliefs.has(row.belief_id)) continue;
+      seenBeliefs.add(row.belief_id);
+      const segment = row.claim_key.slice(0, Math.max(0, row.claim_key.indexOf("#")));
+      const subjectEntityId =
+        segment.length > 0 ? entityIdsBySegment.get(normalizeClaimSegment(segment)) : undefined;
+      rows.push({
+        beliefId: row.belief_id,
+        evidenceId: row.evidence_id,
+        claimKey: row.claim_key,
+        contentHash: row.content_hash,
+        content: row.content ?? "",
+        integrity: row.integrity as IntegrityLevel,
+        ...(typeof row.supersedes_belief_id === "string" && row.supersedes_belief_id.length > 0
+          ? { supersedesBeliefId: row.supersedes_belief_id }
+          : {}),
+        ...(typeof row.valid_at === "number" ? { validAt: row.valid_at } : {}),
+        ...(typeof row.invalid_at === "number" ? { invalidAt: row.invalid_at } : {}),
+        ...(subjectEntityId !== undefined ? { subjectEntityId } : {}),
+      });
+    }
+    if (rows.length < 2) return;
+
+    const plan = planClaimKeyBridges({
+      scopeId: this.scopeId,
+      rows,
+      documentKeyOf: (evidenceId) => this.documentKeyFor(documentKeys, evidenceId),
+      activeEvidenceCount: this.activeEvidenceCount(),
+    });
+    if (plan.bridges.length === 0) return;
+    const links = bidirectionalClaimAlgebraLinks(plan.bridges);
+    if (links.length === 0) return;
+
+    const store = this.engine.enrichmentStore;
+    let written = 0;
+    let attempted = 0;
+    for (const link of links) {
+      if (attempted > 0 && attempted % CLAIM_ALGEBRA_WRITE_YIELD === 0) {
+        await yieldEventLoop();
+        if (this.cancelled()) return;
+      }
+      attempted += 1;
+      try {
+        const id = store.upsertEvidenceLink({
+          scopeId: this.scopeId,
+          srcEvidenceId: link.srcEvidenceId,
+          dstEvidenceId: link.dstEvidenceId,
+          kind: "claim_algebra",
+          predicate: link.predicate,
+          ...(link.entityId !== undefined ? { entityId: link.entityId } : {}),
+          confidence: link.confidence,
+          integrity: link.integrity,
+        });
+        if (id.length > 0) {
+          written += 1;
+          this.countEfficiency("claimAlgebraLinks");
+        }
+      } catch {
+        // A single rejected bridge never fails the pass.
+      }
+    }
+    if (written > 0) this.emit();
+  }
+
+  /**
+   * Wave 35 (W35-J3) — the rare cross-document join-key index.
+   *
+   * 1. Extracts `date`/`code`/`quantity`/`identifier` keys from every active
+   *    chunk (`extractJoinKeys`, pure) and stores them in `join_key_mentions`.
+   *    The store's `content_hash` short-circuit makes the pass idempotent: an
+   *    unchanged chunk costs one indexed read and writes nothing.
+   * 2. Applies the df gate (`2 <= df <= min(8, max(3, 3% of the corpus))`) and
+   *    writes both directions of every bridge as `join_key` evidence links.
+   *
+   * Zero LLM calls; every link carries the weaker endpoint integrity (I11).
+   */
+  private async joinKeyPhase(): Promise<void> {
+    if (!this.joinKeys) return;
+    const active = this.activeEvidenceCount();
+    let evidenceRows: Array<{ id: string; content_hash: string }>;
+    try {
+      evidenceRows = this.engine.db
+        .prepare(
+          `SELECT id AS id, content_hash AS content_hash FROM evidence
+            WHERE scope_id = ? AND status = 'active'
+              AND (expired_at IS NULL OR expired_at > ?)
+            ORDER BY id ASC
+            LIMIT ?`,
+        )
+        .all<{ id: string; content_hash: string }>(
+          this.scopeId,
+          Date.now(),
+          MAX_JOIN_KEY_CHUNKS,
+        );
+    } catch {
+      return;
+    }
+    if (evidenceRows.length === 0) return;
+
+    const store = this.engine.enrichmentStore;
+    let scanned = 0;
+    for (const row of evidenceRows) {
+      if (scanned > 0 && scanned % JOIN_KEY_WRITE_YIELD === 0) {
+        await yieldEventLoop();
+        if (this.cancelled()) return;
+      }
+      scanned += 1;
+      // `evidence.content` is encrypted at rest: the plaintext only comes back
+      // through the engine, never from a raw SELECT.
+      let content = "";
+      try {
+        content = this.engine.getEvidence(row.id)?.content ?? "";
+      } catch {
+        content = "";
+      }
+      if (content.trim().length === 0) continue;
+      let mentions: ReturnType<typeof extractJoinKeys>;
+      try {
+        mentions = extractJoinKeys(content);
+      } catch {
+        continue;
+      }
+      try {
+        const written = store.upsertJoinKeyMentions(
+          this.scopeId,
+          row.id,
+          row.content_hash,
+          mentions.map((mention) => ({
+            family: mention.family,
+            normalized: mention.normalized,
+            surface: mention.surface,
+            startOffset: mention.startOffset,
+          })),
+        );
+        if (written > 0) this.countEfficiency("joinKeyMentions", written);
+      } catch {
+        // The index is derived: a failed write is retried on the next run.
+      }
+    }
+    if (this.cancelled()) return;
+
+    let stored: ReturnType<typeof store.listJoinKeyMentions>;
+    try {
+      stored = store.listJoinKeyMentions(this.scopeId);
+    } catch {
+      return;
+    }
+    if (stored.length === 0) return;
+
+    const mentions: JoinKeyMentionRef[] = stored.map((row) => ({
+      evidenceId: row.evidenceId,
+      family: row.family as JoinKeyMentionRef["family"],
+      normalized: row.normalizedKey,
+    }));
+    const documentKeys = this.evidenceDocumentKeys();
+    const plan = planJoinKeyBridges({
+      scopeId: this.scopeId,
+      mentions,
+      documentKeyOf: (evidenceId) => this.documentKeyFor(documentKeys, evidenceId),
+      activeEvidenceCount: active,
+      dfCeiling: joinKeyDfCeiling(active),
+    });
+    if (plan.bridges.length === 0) return;
+    const links = bidirectionalJoinKeyLinks(plan.bridges);
+    if (links.length === 0) return;
+
+    const integrityOf = this.scopeEvidenceIntegrity();
+    let written = 0;
+    let attempted = 0;
+    for (const link of links) {
+      if (attempted > 0 && attempted % JOIN_KEY_LINK_YIELD === 0) {
+        await yieldEventLoop();
+        if (this.cancelled()) return;
+      }
+      attempted += 1;
+      try {
+        const id = store.upsertEvidenceLink({
+          scopeId: this.scopeId,
+          srcEvidenceId: link.srcEvidenceId,
+          dstEvidenceId: link.dstEvidenceId,
+          kind: "join_key",
+          predicate: link.family.toUpperCase(),
+          confidence: JOIN_KEY_LINK_CONFIDENCE,
+          integrity: lowestIntegrity([
+            (integrityOf.get(link.srcEvidenceId) ?? "agent_derived") as IntegrityLevel,
+            (integrityOf.get(link.dstEvidenceId) ?? "agent_derived") as IntegrityLevel,
+          ]),
+        });
+        if (id.length > 0) {
+          written += 1;
+          this.countEfficiency("joinKeyLinks");
+        }
+      } catch {
+        // A single rejected bridge never fails the pass.
+      }
+    }
+    if (written > 0) this.emit();
+  }
+
+  /** Evidence id → source document key (`sourceUri`, else `evidence://<id>`). */
+  private evidenceDocumentKeys(): Map<string, string | null> {
+    const out = new Map<string, string | null>();
+    try {
+      const rows = this.engine.db
+        .prepare("SELECT id AS id, source_uri AS source_uri FROM evidence WHERE scope_id = ?")
+        .all<{ id: string; source_uri: string | null }>(this.scopeId);
+      for (const row of rows) out.set(row.id, row.source_uri ?? null);
+    } catch {
+      // A bare database has no evidence table: every key falls back to its id.
+    }
+    return out;
+  }
+
+  /**
+   * The document key of one evidence id; identical to
+   * {@link gainDocumentKey} so the SG²RAG pass and the Wave 35 bridge passes
+   * agree on what "same document" means.
+   */
+  private documentKeyFor(
+    keys: ReadonlyMap<string, string | null>,
+    evidenceId: string,
+  ): string {
+    return gainDocumentKey(evidenceId, keys.get(evidenceId) ?? null);
+  }
+
+  /** Entity id per normalized claim segment, for `COMPARES` subject links. */
+  private entityIdsByClaimSegment(): Map<string, string> {
+    const out = new Map<string, string>();
+    try {
+      const rows = this.engine.db
+        .prepare(
+          `SELECT id AS id, normalized_name AS normalized_name FROM entities
+            WHERE scope_id = ?
+            ORDER BY CASE WHEN kind = 'auto' THEN 0 ELSE 1 END, created_at ASC, id ASC
+            LIMIT ?`,
+        )
+        .all<{ id: string; normalized_name: string }>(
+          this.scopeId,
+          MAX_CLAIM_ALGEBRA_ENTITIES,
+        );
+      for (const row of rows) {
+        const segment = normalizeClaimSegment(row.normalized_name);
+        if (segment.length === 0 || out.has(segment)) continue;
+        out.set(segment, row.id);
+      }
+    } catch {
+      // Resolution is an enrichment of the bridge, never a precondition.
+    }
+    return out;
+  }
+
+  /** Evidence id → stored integrity, for the I11 weaker-endpoint rule. */
+  private scopeEvidenceIntegrity(): Map<string, string> {
+    const out = new Map<string, string>();
+    try {
+      const rows = this.engine.db
+        .prepare("SELECT id AS id, integrity AS integrity FROM evidence WHERE scope_id = ?")
+        .all<{ id: string; integrity: string }>(this.scopeId);
+      for (const row of rows) out.set(row.id, row.integrity);
+    } catch {
+      // Missing integrity falls back to `agent_derived` at the call site.
+    }
+    return out;
   }
 
   /* --------------------------------------------------- phase 3: communities */
