@@ -101,6 +101,14 @@
         "@huggingface/transformers": "^3.5.0",
       },
     },
+    "evals/agent-self-setup": {
+      "name": "@mocaos/cortex-agent-self-setup",
+      "version": "2.0.0-alpha.1",
+      "dependencies": {
+        "@mocaos/cortex": "workspace:*",
+        "@mocaos/cortex-core": "workspace:*",
+      },
+    },
     "evals/benchmarks": {
       "name": "@mocaos/cortex-benchmarks",
       "version": "2.0.0-alpha.1",
@@ -600,6 +608,8 @@
     "@mocaos/cortex": ["@mocaos/cortex@workspace:packages/cli"],
 
     "@mocaos/cortex-accountability-compare": ["@mocaos/cortex-accountability-compare@workspace:evals/competitor-comparison"],
+
+    "@mocaos/cortex-agent-self-setup": ["@mocaos/cortex-agent-self-setup@workspace:evals/agent-self-setup"],
 
     "@mocaos/cortex-benchmarks": ["@mocaos/cortex-benchmarks@workspace:evals/benchmarks"],
 
