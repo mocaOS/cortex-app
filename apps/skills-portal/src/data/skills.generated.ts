@@ -40,7 +40,7 @@ export const skills: Skill[] = [
   {
     slug: "mcp",
     name: "mcp",
-    description: "Use this skill when connecting any MCP client to Cortex v2 — protocol 2026-07-28 over Streamable HTTP or stdio, the eight core tools, four graph-explorer tools and the background cortex_enrich job, scoped X-API-Key headers, and exact verified configs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.",
+    description: "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint, exact input/output schemas, scoped X-API-Key headers, and verified configs for Pi, Hermes, OpenClaw, OpenCode and Claude Code.",
     version: "2.0.0",
     category: "core",
     status: "active",
@@ -50,7 +50,7 @@ export const skills: Skill[] = [
   {
     slug: "setup",
     name: "setup",
-    description: "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /ui capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and backup/restore.",
+    description: "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
     version: "2.0.0",
     category: "core",
     status: "active",
@@ -110,7 +110,7 @@ export const skills: Skill[] = [
   {
     slug: "hermes",
     name: "hermes",
-    description: "Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — correct plugin path, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, and multi-profile swarms.",
+    description: "Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — correct plugin path and all six files, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, and the canonical eight-tool MCP server alongside it.",
     version: "2.0.0",
     category: "harnesses",
     status: "active",
@@ -218,7 +218,7 @@ export const catalogueMeta = {
   active: 16,
   archived: 4,
   files: 21,
-  bytes: 215462,
+  bytes: 259054,
 } as const;
 
 export const skillCounts = {

@@ -310,6 +310,222 @@ A gain of < 0.3 percentage points stops the wave.
   assertPass(runValidator(["--root", root]));
 });
 
+// ---------------------------------------------------------------------------
+// OpenAPI 3.1 schema parity and the spec-doc set
+// ---------------------------------------------------------------------------
+
+const FIXTURE_HEALTH_SERVER = `export function healthBody(ctx: unknown) {
+  return {
+    status: "ok",
+    version: "2.0.0-alpha.1",
+    evidenceCount: 3,
+    gainEdges: 3,
+    router: {
+      enabled: false,
+      defaultTau: 0.55,
+    },
+  };
+}
+
+function dispatch(path: string, method: string) {
+  if (path === "/health") {
+    if (method !== "GET") return methodNotAllowed(path, method);
+    return jsonResponse({ status: "ok" });
+  }
+  if (path === "/v1/record") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse({ success: true });
+  }
+  return jsonResponse({ success: false }, 404);
+}
+`;
+
+const FIXTURE_OPENAPI_PATHS = `openapi: 3.1.0
+info:
+  title: Fixture
+  version: 1.0.0
+paths:
+  /health:
+    get:
+      operationId: health
+      responses:
+        "200":
+          description: ok
+  /v1/record:
+    post:
+      operationId: record
+      responses:
+        "200":
+          description: ok
+`;
+
+test("Wave 28 health telemetry the daemon returns must be in the Health schema", () => {
+  const root = buildFixture({
+    "packages/cli/src/server.ts": FIXTURE_HEALTH_SERVER,
+    "apps/docs/apis/openapi.yaml": `${FIXTURE_OPENAPI_PATHS}components:
+  schemas:
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+        version:
+          type: string
+        evidenceCount:
+          type: integer
+        router:
+          type: object
+          properties:
+            enabled:
+              type: boolean
+`,
+  });
+  const result = runValidator(["--root", root]);
+  assertFail(result, /\/health returns "gainEdges" but components\.schemas\.Health does not document it/u);
+  assertFail(result, /\/health returns router\.defaultTau/u);
+});
+
+test("a recall body field the daemon does not accept is rejected", () => {
+  const root = buildFixture({
+    "packages/cli/src/server.ts": `export async function recallFromPayload(payload: Record<string, unknown>) {
+  const query = pickString(payload, ["query", "q"]) ?? "";
+  const request: RecallRequest = {
+    query,
+  };
+  return { success: true, ...(await engineRecall(request)) };
+}
+
+function dispatch(path: string, method: string) {
+  if (path === "/health") {
+    if (method !== "GET") return methodNotAllowed(path, method);
+    return jsonResponse({ status: "ok" });
+  }
+  if (path === "/v1/record") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse({ success: true });
+  }
+  return jsonResponse({ success: false }, 404);
+}
+`,
+    "apps/docs/apis/openapi.yaml": `${FIXTURE_OPENAPI_PATHS}components:
+  schemas:
+    RecallRequest:
+      type: object
+      required: [query]
+      properties:
+        query:
+          type: string
+        recordTrace:
+          type: boolean
+`,
+  });
+  assertFail(
+    runValidator(["--root", root]),
+    /RecallRequest documents "recordTrace" but POST \/v1\/recall does not accept it/u,
+  );
+});
+
+test("recall telemetry in types.ts must appear in the stats schema", () => {
+  const root = buildFixture({
+    "packages/core/src/types.ts": `export interface RecallTraversalStats {
+  maxDepth: number;
+  /** Facets the evidence set covered, when conformal sizing ran. */
+  facetsCovered?: number;
+}
+`,
+    "apps/docs/apis/openapi.yaml": `${FIXTURE_OPENAPI_PATHS}components:
+  schemas:
+    RecallTraversalStats:
+      type: object
+      required: [maxDepth]
+      properties:
+        maxDepth:
+          type: integer
+`,
+  });
+  assertFail(
+    runValidator(["--root", root]),
+    /RecallTraversalStats\.facetsCovered is emitted but components\.schemas\.RecallTraversalStats does not document it/u,
+  );
+});
+
+test("an optional telemetry field marked required is rejected", () => {
+  const root = buildFixture({
+    "packages/core/src/types.ts": `export interface RecallTraversalStats {
+  maxDepth: number;
+  facetsCovered?: number;
+}
+`,
+    "apps/docs/apis/openapi.yaml": `${FIXTURE_OPENAPI_PATHS}components:
+  schemas:
+    RecallTraversalStats:
+      type: object
+      required: [maxDepth, facetsCovered]
+      properties:
+        maxDepth:
+          type: integer
+        facetsCovered:
+          type: integer
+`,
+  });
+  assertFail(
+    runValidator(["--root", root]),
+    /components\.schemas\.RecallTraversalStats\.facetsCovered must be optional to match RecallTraversalStats/u,
+  );
+});
+
+test("a spec doc linking to a missing sibling is rejected", () => {
+  const root = buildFixture({
+    "docs/v2/16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md": `# 16 — Fixture wave doc
+
+See [15](./15-Fixture.md).
+`,
+    "docs/v2/15-Fixture.md": `# 15 — Fixture
+
+See [gone](./99-MISSING.md).
+`,
+  });
+  assertFail(
+    runValidator(["--root", root]),
+    /spec: docs\/v2\/15-Fixture\.md links to missing docs\/v2\/99-MISSING\.md/u,
+  );
+});
+
+test("a spec doc without a level-1 heading is rejected", () => {
+  const root = buildFixture({
+    "docs/v2/16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md": `# 16 — Fixture wave doc
+
+Body.
+`,
+    "docs/v2/15-Fixture.md": `## 15 — Not a level-1 heading
+`,
+  });
+  assertFail(runValidator(["--root", root]), /15-Fixture\.md does not open with a level-1 heading/u);
+});
+
+test("the spec suite must carry the Wave 28 doc once it enumerates docs", () => {
+  const root = buildFixture({
+    "docs/v2/15-Fixture.md": `# 15 — Fixture
+
+Body.
+`,
+    "docs/v2/16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md": null,
+  });
+  assertFail(
+    runValidator(["--root", root]),
+    /spec: docs\/v2\/16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH\.md is missing/u,
+  );
+});
+
+test("--test runs the bundled self-tests and reports the counts", {
+  skip: process.env.VALIDATE_DOCS_SELF_TEST === "1" ? "recursion guard" : false,
+}, () => {
+  const result = runValidator(["--test"]);
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.match(result.stdout, /self-test: \d+ passed, \d+ skipped, 0 failed/u);
+});
+
 test("bad root is an argument error", () => {
   const result = runValidator(["--root", join(tmpdir(), "cortex-definitely-missing-root")]);
   assert.equal(result.status, 2);

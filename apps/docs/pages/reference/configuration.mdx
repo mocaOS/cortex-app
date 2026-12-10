@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: Every CORTEX_* environment variable Cortex reads — identity, access, ingest, shared provider, embedder, reranker, LLM graph enrichment, decision model, builder and retrieval knobs.
+description: Every CORTEX_* environment variable Cortex reads — identity, access, ingest, shared provider, embedder, reranker, LLM graph enrichment, decision model, builder and retrieval knobs — plus the strict environment budget and the Wave 28 options that live on typed objects instead of variables.
 ---
 
 Cortex is configured by environment and flags, never by a config file or a
@@ -165,6 +165,12 @@ a laptop or a rate-limited hosted API, raise it to `16`–`64` for a local
 vLLM/LiteLLM GPU server. The same number is reported as
 `capabilities.llmIngestion.concurrency` on `/health`.
 
+The same role also powers query-time Heavy Mode: when the confidence router
+escalates a query, the bounded rounds call `CORTEX_INGEST_MODEL` at most three
+times and fail open to the fast result on any error. No separate variable turns
+Heavy Mode on — see [Wave 28 options and the environment
+budget](#wave-28-options-and-the-environment-budget).
+
 With `CORTEX_AUTO_ENRICH` off (the default) nothing runs in the background and a
 write is a write. When it is on and an ingest model is configured, each
 committed ingest fires one fire-and-forget enrichment job for its scope; a second
@@ -227,6 +233,36 @@ These switch retrieval arms inside `packages/core/src`. Unset means enabled;
 Changing a knob changes ranking, never records. Two replicas with different
 knobs still exchange the same bundles.
 
+## Wave 28 options and the environment budget
+
+Wave 28 adds a confidence router, an evidence-set budget and a traversal trace,
+and it adds **no environment variable**. The strict `arch.env_budget` stays at
+`≤ 24` `CORTEX_*` variables: the ladder's variable budget is unchanged at 24/24
+and the count of new `CORTEX_*` names in the wave is **zero**. Every new option
+lives on a typed object with a calibrated default, so a missing value is a
+documented default, never a silent behaviour change:
+
+| Option | Where | Default | Effect |
+| --- | --- | --- | --- |
+| `routerTau` | `CortexEngineOptions`, `RecallRequest` | `0.55` (calibrated on the dev slice) | Confidence threshold τ. Below it the request escalates to bounded Heavy Mode; at or above it the response is byte-identical to the fast path. `0` means always fast and is the ablation switch |
+| `evidenceBudget` | `RecallRequest` | `8` | Evidence slots a query may fill, one of `5`, `8`, `14`; the hard ceiling is `14` and unused budget is never padded |
+| `conformalAlpha` | `CortexEngineOptions`, `RecallRequest` | `0.20` | CHASE significance level α for conformal evidence-set sizing; `1 − α` is the coverage that must be certified or abstained |
+| `conformalCalibration` | `CortexEngineOptions`, `RecallRequest` | unset | A pre-calibrated threshold; unset means the selector reports `uncertified` instead of claiming a certificate |
+| `recordTrace` | `RecallRequest` | `false` | Write one `traversal_traces` row for the request; off by default so the hot path pays no write |
+
+Heavy Mode uses the **existing** ingest role: `CORTEX_INGEST_MODEL` is what makes
+escalation possible, and with the role unset the router never escalates — the
+response is the fast Tier C result, not a failure. There is no `CORTEX_ROUTER`, no
+`CORTEX_HEAVY_MODE` and no per-suite knob; a τ change is a configuration value and
+a specification wave, never a new variable.
+
+`/health` surfaces the wave additively — every field below is new and nothing
+existing changed shape: `router` (`{ enabled, defaultTau }`, where `enabled`
+mirrors whether an ingest role is configured), `gainEdges`, `evidenceLinks`,
+`subjectMentions`, `claimFacets` and `abstentions` as row counts. Activation is
+reported, never implied; the same values appear per request in `stats.routing`,
+`stats.traversal`, `stats.gain` and `stats.abstention`.
+
 ## Spec-only variables
 
 Documented in `docs/v2/09` and `docs/v2/07` but not read by the current binary:
@@ -253,6 +289,9 @@ Documented in `docs/v2/09` and `docs/v2/07` but not read by the current binary:
    `stats`, error message or log line.
 5. Egress is reported as origins only. With no endpoint variables set, the list
    is empty.
+6. The variable surface is budgeted. The ladder's `arch.env_budget` stays at
+   `≤ 24` named `CORTEX_*` variables, and a behaviour that can only be switched
+   with a new variable is a product regression, not a configuration win.
 
 See [models and tiers](/guides/models-and-tiers) for the ladder these variables
 enable, and [errors](/reference/errors) for the codes raised on bad

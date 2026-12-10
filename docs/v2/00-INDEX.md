@@ -27,6 +27,7 @@ The one-sentence thesis, which every document below must be able to falsify: **e
 | 13 | [`13-UX-AND-OPERATOR-WORKFLOW.md`](./13-UX-AND-OPERATOR-WORKFLOW.md) | The operator surface in the order a person meets it: three `/ui` steps (Documents → Graph → Keys) over a monochrome shell with one orange accent, uncapped entity/relation promotion behind a lazy core subgraph, scoped least-privilege API keys, GitHub repository auto-ingest, and the multi-turn Researcher + Streaming Writer research loop | `/ui` step contracts, `/v1/graph`, `/v1/documents`, `/v1/sources`, `/v1/keys`, `/v1/recall` |
 | 14 | [`14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`](./14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md) | One engine in four configurations of trust: the Tier A→D ladder and its upgrade/downgrade semantics, the shared-provider environment budget, the three-phase parallel enrichment pipeline with claim-set provenance conservation, the 3-light `/health` contract and the reproducible 4-tier benchmark protocol | Tier ladder, environment contract, enrichment phases, `/health` capability surface |
 | 15 | [`15-HIGH-SIGNAL-RETRIEVAL-AND-PROPOSITION-GRAPH.md`](./15-HIGH-SIGNAL-RETRIEVAL-AND-PROPOSITION-GRAPH.md) | Why the fourth tier was not paying for itself (A `60.45` → B `62.24` → C `75.04` → D `76.16`, i.e. `+1.12` for 32-way enrichment) and the nine research-backed levers L1–L9 that lift all four tiers monotonically: proposition-to-evidence propagation, query-to-triple indexing with weighted PPR, contextual chunk headers, asymmetric query prefixes, calibrated fusion, dual-level community retrieval, fair excerpt packing, multi-window CPU reranking, batched enrichment embedding | L1–L9 levers, additive index schema, provenance conservation + anti-overfitting ablation rule, target gates |
+| 16 | [`16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md`](./16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md) | Why Tier D's Wave 27 gain (`+2.19` at `2.4×` latency) was not a graph tier earning its cost, and the eight levers L1–L8 that fix it in two phases: Phase 1 zero-LLM evidence engineering (sentence-scoped primary/explicit/incidental subject mentions with acronym and demonym canonicalisation, vector-and-lexical residual gating for hop 2/3, provenance-conditioned cross-encoder and two-hop passage-chain reranking, a deterministic write-path invariant with explicit `supersedes` chains) plus Phase 2 query-adaptive graph control (a zero-oracle confidence router with bounded exploration and Heavy Mode, a semantic-gain edge class with schema-level poisoning isolation, coreference-first schema-guided extraction with relation-grounded evidence links and noisy-OR facet coverage, conformal evidence-set sizing and accountable abstention) — measured as Tier D `77.12` against Tier C `67.00` on the separation block (`+10.12 pp`, `1.151×`) with zero single-hop regression and a fast path at `0.978×` Tier C latency | L1–L8 levers, additive evidence index schema, frozen module interface contract, I1–I11 invariants, the two separation suites and their acceptance matrix |
 
 Engineering doctrine lives in `docs/engineering/`; `CLAUDE.md` is the operating contract for the repository; `AGENTS.md` is the thin read-adapter.
 
@@ -35,8 +36,10 @@ delivery and proof, and `09` for the optional model stack that every tier above 
 Read `10` for the product shape and stack, `11` for hub scale and the native core, and `12`
 for the public benchmark suite that decides when to stop iterating.
 Read `13` for the operator surface, `14` for the tier ladder and enrichment pipeline that
-configures the engine, and `15` for the retrieval and indexing levers that must lift every
-tier before the next benchmark wave counts.
+configures the engine, `15` for the retrieval and indexing levers that must lift every
+tier before the next benchmark wave counts, and `16` for the Wave 28 evidence-engineering
+levers and query-adaptive graph control that must make the fourth tier *separate* where a
+graph pays — and stay byte-identical to Tier C where it does not.
 
 ---
 
@@ -61,13 +64,16 @@ demos/pi-institutional-swarm                        measurable two-agent, two-ha
 demos/multimodal-vl-recall                          real PNG/diagram evidence, EN+DE recall, crypto-shredding proof
 demos/vibecoded-team-wiki                           ~250-line ADR tracker built purely on @mocaos/cortex-client
 evals/conformance          the pass/fail matrix of doc 08, runnable with no API key
+evals/e2e                  hermetic 8-pillar full-product E2E: daemon + /health, auth/keys, /ui, ingest → graph → recall, curator, forget, MCP (HTTP + stdio), serve /mcp
+evals/hermes-onboarding    judge-free 10-check Hermes onboarding + 8-tool MCP eval, `--mock` or `--live`
 evals/benchmarks           six-pillar judge-free suite of doc 12: dev/frozen splits, ledger, convergence report
 evals/tier-ladder          reproducible 4-tier ladder benchmark of doc 14 and the L1–L9 ablation harness of doc 15
 evals/live-benchmark       60-query bilingual EN+DE 3-arm institutional benchmark (Cortex vs naive RAG vs model stack)
+evals/competitor-comparison 20-probe judge-free accountability harness, one adapter interface, any service
 evals/lib/stats.py         judge-free statistics: Rogan–Gladen, bootstrap CIs, paired comparisons
 evals/tests, ops/execution/tests        stdlib `unittest` suites (zero third-party dependencies)
 ops/execution/graph_runner.py                       bounded multi-agent compile graphs, CG-01..CG-11
-docs/v2                                             this suite (docs 01–15)
+docs/v2                                             this suite (docs 01–16)
 ```
 
 Dependency rule: `core` depends on nothing but an embedder and a SQLite driver. `mcp`, `sdk`,
@@ -169,6 +175,7 @@ Details and the honest post-mortem: doc 01 §2. Migration: doc 07.
 | `models.decision_zero_output_tokens` | 09 §3.4 | decision client | a 0-token response is accepted and used |
 | `models.decision_stale_calibration` | 09 §4.4 | `DecisionPolicy` | matching calibration id keeps the threshold |
 | `poison.decision_quarantine` | 09 §4.5 | `recordEvidence` gate | benign imperative keeps integrity and can reach `accepted` |
+| `poison.schema_bridge_isolation` | 16 §1, §5 (I11), 09 §4.5 | `semantic_gain_edges` + community summaries | the same link between two `verified_internal` chunks **does** bridge |
 | `models.cross_claimkey_contradiction` | 09 §4.3 | `assertBelief` gate | a compatible pair leaves standings unchanged |
 | `models.multimodal_evidence_shred` | 09 §5.1 | `forget` + media key | sibling text record is unaffected |
 | `models.binary_footprint_2048` | 09 §6.1 | `qbinary` rows | 256-d fixture occupies 32,000 B |
@@ -182,7 +189,9 @@ Details and the honest post-mortem: doc 01 §2. Migration: doc 07.
 bun install                                  # no native addons, no model download
 npx @mocaos/cortex init                      # creates ./.cortex, private scope, default embedder
 bun run demo                                 # two agents, two keys, one contested fact, one correction
-bun run test:conformance                     # 13-step deletion + 20 acceptance tests, no API key
+bun run test:conformance                     # 13 deletion + 20 acceptance + 8 poison checks = 41/41, no API key
+bun run test:e2e                             # hermetic 8-pillar full-product E2E
+bun run test:hermes-onboarding               # Hermes onboarding harness tests (mock eval: 10/10 checks, 8 MCP tools)
 bun run bench                                # latency, footprint, bytes/belief, write-to-readable lag
 ```
 

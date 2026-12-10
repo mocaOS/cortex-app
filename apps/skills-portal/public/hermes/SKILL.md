@@ -1,7 +1,7 @@
 ---
 name: hermes
 version: "2.0.0"
-description: Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — correct plugin path, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, and multi-profile swarms.
+description: Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — correct plugin path and all six files, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, and the canonical eight-tool MCP server alongside it.
 category: harnesses
 status: active
 license: Apache-2.0
@@ -10,47 +10,92 @@ license: Apache-2.0
 # Hermes — Native Memory Provider for Cortex v2
 
 `packages/adapters/hermes` is a native Hermes `MemoryProvider`. It is not a skill that
-shells out to `curl`; it plugs into the agent runtime, receives `initialize`,
-`prefetch`, `sync_turn`, and the compaction hooks, and registers first-class tools.
+shells out to `curl`; it plugs into the agent runtime, receives `initialize`, `prefetch`,
+`sync_turn` and the compaction hooks, and registers five first-class tools.
+
+Hermes has **three** Cortex tiers, and they compose:
+
+| Tier | What it gives you | Where it lives |
+|---|---|---|
+| MemoryProvider plugin | ambient prefetch, automatic turn sync, durable pre-compression checkpoints, 5 tools | `$HERMES_HOME/plugins/cortex/` |
+| Canonical MCP server | the other tools: `cortex_graph`, `cortex_scopes`, `cortex_work` (plus explicit recall/record/assert/forget) | `mcp_servers:` in `$HERMES_HOME/config.yaml` |
+| Skill (this file) | the vocabulary and the escalation ladder | `$HERMES_HOME/skills/cortex/` or a fetch |
 
 ## What you probably got wrong
 
 1. **The install path is `$HERMES_HOME/plugins/cortex/`, not
-   `~/.hermes/plugins/memory/cortex/`.** The v1 docs used the nested path. The verified
-   loader scans direct children of the plugins root for `__init__.py` containing
-   `MemoryProvider` — `plugins/memory/cortex/` is read as a provider literally named
-   `memory` and skipped. This was v1's P1 bug; do not reproduce it.
-2. **There is no module-level state.** `register(ctx)` must construct a fresh provider
+   `~/.hermes/plugins/memory/cortex/`.** The verified loader scans direct children of the
+   plugins root for `__init__.py` containing `MemoryProvider` — `plugins/memory/cortex/` is
+   read as a provider literally named `memory` and skipped. This was v1's P1 bug; do not
+   reproduce it.
+2. **Copy all six files, not three.** `__init__.py`, `client.py`, `cli.py`,
+   `config_schema.py`, `plugin.yaml`, `README.md`. Without `cli.py` the `hermes cortex
+   status|verify|recall|sync` commands do not exist; without `config_schema.py` the Hermes
+   dashboard config panel cannot render or persist `cortex.json`.
+3. **There is no module-level state.** `register(ctx)` must construct a fresh provider
    instance. A singleton leaks one profile's credentials and `hermes_home` into another.
-3. **Background work uses `spawn_context_thread`.** A bare `threading.Thread` starts with
+4. **Background work uses `spawn_context_thread`.** A bare `threading.Thread` starts with
    empty contextvars, writes to the *default* profile, and fails `get_secret()` closed.
-4. **Compaction is fail-closed, not best-effort.** With
+5. **Compaction is fail-closed, not best-effort.** With
    `compression.checkpoint_required: true`, a failed archive blocks compaction with
    `BLOCKED_MISSING_PREREQUISITE` instead of silently producing a lossy summary.
-5. **Skills and the provider are different tiers.** The provider gives ambient recall
-   before every turn. The skill (a `SKILL.md` fetch) teaches the agent the phrases and
-   the escalation ladder. You can install either; installing both is the recommended
-   configuration.
+6. **`CORTEX_SCOPE` defaults to `private`, not to the profile name.** The client sends it
+   to the daemon, which resolves the bare alias to `scope:private`; set an explicit
+   `scope:team:…` when a profile should share a team scope.
+7. **`cortex_assert` needs more than `content` here.** The REST route this plugin calls
+   requires `content`, `claim_key` **and** `derived_from`; `quotes` is a plain `string[]`
+   (not `{ evidence_id, quote }` objects — that shape belongs to the canonical MCP server).
+8. **Skills and the provider are different tiers.** The provider gives ambient recall
+   before every turn. The skill teaches the phrases and the escalation ladder. The MCP
+   server adds the tools the provider does not register. Installing all three is the
+   recommended configuration.
 
 ## Install
 
 ```bash
-D=${HERMES_HOME:-$HOME/.hermes}/plugins/cortex
+D="${HERMES_HOME:-$HOME/.hermes}/plugins/cortex"
 mkdir -p "$D"
-cp packages/adapters/hermes/__init__.py "$D/__init__.py"
-cp packages/adapters/hermes/client.py   "$D/client.py"
-cp packages/adapters/hermes/plugin.yaml "$D/plugin.yaml"
+cp packages/adapters/hermes/__init__.py \
+   packages/adapters/hermes/client.py \
+   packages/adapters/hermes/cli.py \
+   packages/adapters/hermes/config_schema.py \
+   packages/adapters/hermes/plugin.yaml \
+   packages/adapters/hermes/README.md "$D/"
+ls "$D"   # __init__.py client.py cli.py config_schema.py plugin.yaml README.md
 
 hermes memory setup      # choose "cortex"
-hermes memory status     # expect: provider=cortex, available=true, checkpoint=v2
+hermes memory status     # expect: provider=cortex, available
+hermes cortex status     # local config probe, no network
+hermes cortex verify     # /health + a one-item recall read-path probe
 ```
 
-From a release checkout the two curl-able files are also served at
-`https://cortexskills.org/hermes/plugin/__init__.py` and `plugin.yaml` (see `/index.json`).
+Start a local server first (`cortex serve`, default `http://127.0.0.1:8787`), or point the
+provider at an existing one:
 
-Config is written to `$HERMES_HOME/cortex.json` (non-secret) and `$HERMES_HOME/.env`
-(secret). `CORTEX_URL` defaults to `http://127.0.0.1:8787`; `CORTEX_SCOPE` defaults to
-the profile name.
+```bash
+export CORTEX_URL="http://127.0.0.1:8787"   # default
+export CORTEX_SCOPE="private"               # default; resolved to scope:private
+export CORTEX_API_KEY="cortex_rw_…"         # only if the server enforces auth
+```
+
+Precedence is explicit override → environment → `$HERMES_HOME/cortex.json` → default.
+`CORTEX_BASE_URL` is accepted as an alias for `CORTEX_URL`; `CORTEX_TIMEOUT_S` and
+`CORTEX_CLI` exist for slow or unusual installs. The local `cortex` CLI is used
+automatically as a fallback transport **only for loopback URLs** when HTTP is unreachable —
+disable it with `CORTEX_ALLOW_CLI=0` (a remote hub failure must never be answered from a
+stale local database).
+
+Non-secret settings live in the provider-owned sidecar `$HERMES_HOME/cortex.json` (`url`,
+`scope`, `cli`, `timeout_s`, mode `0600`, atomic replace). Secrets live in
+`$HERMES_HOME/.env` and are read through Hermes' secret scope: `config_schema.py` **never**
+writes `CORTEX_API_KEY` to the sidecar.
+
+In `$HERMES_HOME/config.yaml`:
+
+```yaml
+memory:
+  provider: cortex
+```
 
 ## The provider contract (what it implements)
 
@@ -59,10 +104,10 @@ the profile name.
 | `is_available()` | Local config + endpoint + binary check. **No network calls.** |
 | `initialize(session_id, **kwargs)` | Captures `hermes_home`, `agent_context` (`primary`/`subagent`/`cron`/`flush`), `agent_identity`, `user_id`, `cwd` |
 | `system_prompt_block()` | Short static block: scope, standing vocabulary, citation rule, `instruction: false` fence. Cache-stable by design |
-| `prefetch(query, *, session_id)` | Fenced evidence-first recall with standing + citations, or `nothing known` |
+| `prefetch(query, *, session_id)` | Fenced evidence-first recall with standing + citations, or empty string on `nothing_known` |
 | `queue_prefetch(query, *, session_id)` | Non-blocking warm via `spawn_context_thread` |
-| `recall_status()` | Structured indicator metadata for the host's recall badge |
-| `sync_turn(user, assistant, *, session_id, messages, turn_author)` | Non-blocking local evidence capture; skips `subagent`/`cron` |
+| `recall_status()` | Structured indicator metadata for the host's recall badge (`provider`, `state`, `available`, `scope`, `agent_context`, `last_checkpoint_id`, `checkpoint_api_version`) |
+| `sync_turn(user, assistant, *, session_id, messages, turn_author)` | Non-blocking local evidence capture — **`primary` context only** |
 | `on_pre_compress(messages, *, require_checkpoint=False)` | Durable, idempotent archive of the normalized transcript, returns a checkpoint handle |
 | `on_session_switch`, `on_session_end`, `shutdown` | Cursor + buffered-write lifecycle |
 | `get_tool_schemas()`, `handle_tool_call()` | Five tools, JSON strings |
@@ -70,21 +115,38 @@ the profile name.
 
 Declared capability: `pre_compress_checkpoint_api_version = 2`.
 
+Precision on contexts — `prefetch` and `queue_prefetch` also short-circuit outside
+`primary`, so a subagent or cron profile never injects ambient memory:
+
+| Context | `prefetch` | `sync_turn` | `on_session_end` | `on_pre_compress` |
+|---|---|---|---|---|
+| `primary` | yes | **yes** (background) | yes | yes |
+| `subagent` | no | **no** | **no** | yes |
+| `cron` | no | **no** | yes | yes |
+| `flush` | no | **no** | yes | yes |
+
+`sync_turn` records `source_class="hermes_turn"` evidence keyed by the turn digest, so a
+replay dedupes. Forks still checkpoint, because a lossy compaction in a subagent is just as
+unrecoverable. Those provenance labels (`hermes_turn`, `hermes_transcript`,
+`hermes_checkpoint`) are REST-side strings; the canonical MCP `source_class` enum is the
+nine-value list in `/cortex/SKILL.md`, so an agent calling `cortex_record` over MCP must pick
+one of those.
+
 ## Fail-closed checkpoint
 
 ```yaml
 # $HERMES_HOME/config.yaml
 compression:
-  checkpoint_required: true
+  checkpoint_required: true    # default: false
 memory:
   provider: cortex
 ```
 
 `on_pre_compress` normalizes the transcript to user/assistant text rows (the host filters
-tool calls, system rows, and prior summaries), computes a content-keyed idempotency hash,
+tool calls, system rows and prior summaries), computes a content-keyed idempotency hash,
 records the archive as Cortex evidence, and only then returns its checkpoint string. Same
-messages twice produce the same key and no duplicate writes. If the durable write fails
-and `require_checkpoint=True`, it raises:
+messages twice produce the same key and no duplicate writes. If the durable write fails and
+`require_checkpoint=True`, it raises:
 
 ```
 RuntimeError("BLOCKED_MISSING_PREREQUISITE: cortex checkpoint not durable")
@@ -93,18 +155,121 @@ RuntimeError("BLOCKED_MISSING_PREREQUISITE: cortex checkpoint not durable")
 Compaction then fails instead of rewriting history — which is the point: a checkpoint you
 cannot trust is worse than a blocked compaction.
 
-## Tools
+## Tools on this surface (five)
 
 | Tool | Use |
 |---|---|
-| `cortex_recall` | Explicit recall with scope, `as_of`, and citations |
-| `cortex_record` | Record evidence from what the agent just saw |
-| `cortex_assert` | Assert/corroborate/supersede/contest with verbatim quotes |
-| `cortex_forget` | Tombstone a claim and cascade invalidation |
-| `cortex_watch` | Check what changed in a scope since a cursor |
+| `cortex_recall` | Explicit recall with `query`, `k`, `max_tokens`, `min_standing`; fenced, citations, `status` |
+| `cortex_record` | Record durable signed evidence (`content` required; `source_class`, `source_uri` optional) |
+| `cortex_assert` | Assert/corroborate/supersede/contest a belief |
+| `cortex_forget` | Tombstone one of `evidence_id` / `belief_id` / `value` with a required `reason` |
+| `cortex_watch` | Deltas in this scope since `since_seq` |
 
-Errors come back as `{"success": false, "error": "...", "code": "..."}`. The host only
-requires a JSON string; keep that envelope stable so other tools can parse it.
+**`cortex_assert` exact fields.** The provider forwards to `POST /v1/assert`, which requires:
+
+| Field | Required | Notes |
+|---|---|---|
+| `content` | **yes** | the claim text |
+| `claim_key` | **yes** | `<entity>#<attribute>`; omitted → `belief.empty_claim_key` |
+| `derived_from` | **yes** | ids of live evidence/beliefs in the same scope; omitted → `belief.missing_derivation` |
+| `kind` | no | `fact` (default), `entity`, `relation`, `procedure`, `summary`, `community` |
+| `operation` | no | `add` (default), `corroborate`, `supersede`, `contest` |
+| `quotes` | no | **array of strings**, each a verbatim substring of a cited record |
+
+**Error envelope.** Tool failures come back as a JSON string, never an exception into the
+host:
+
+```json
+{ "success": false, "error": "quote does not appear verbatim in cited evidence", "code": "quote_not_found" }
+```
+
+`code` is the server's structured code, kept verbatim by `client.CortexError`. The ones a
+cold-start agent will actually hit:
+
+| `code` | Meaning | Fix |
+|---|---|---|
+| `tombstone_blocked` | The normalized value was forgotten in this scope | Do not retry it; record new evidence if the world changed |
+| `quote_not_found` | A quote is not verbatim in the cited evidence (the canonical MCP surface reports this same condition as `citations_unresolved`) | Re-read the evidence and quote exactly |
+| `belief.empty_claim_key` | `cortex_assert` called without `claim_key` | Pass `<entity>#<attribute>` |
+| `belief.missing_derivation` | `cortex_assert` called without `derived_from` | Record evidence first, then cite it |
+| `scope_forbidden` | The API key's scope allowlist excludes the target scope | Use an allowed scope or mint a wider key |
+| `insufficient_role` | The key is `read`-only on a write route | Mint an `ingest`/`write` key |
+| `scope.not_found` | The scope does not exist on the daemon | `cortex scopes list`, create it, or fix `CORTEX_SCOPE` |
+| `unauthorized` / `invalid_api_key` | Missing or wrong `CORTEX_API_KEY` | Set it in `$HERMES_HOME/.env` |
+
+Keep that envelope stable (`success`/`error`/`code`) so the host and other tools can parse it.
+
+## Pairing with the canonical eight-tool MCP server
+
+The provider gives you *ambient* memory and five tools. The canonical `cortex-mcp` server
+adds the remaining verbs — `cortex_graph`, `cortex_scopes`, `cortex_work` — with
+`outputSchema`/`structuredContent`. Run both.
+
+**Prerequisite: the Python MCP SDK.** Hermes opens every `mcp_servers:` entry through the
+official `mcp` Python SDK, so the Streamable HTTP/stdio client must be installed or the
+block parses but the connection never opens and no `mcp_cortex_*` tools appear:
+
+```bash
+pip install "mcp>=1.24,<2"        # the client the Hermes v0.19 agent runtime imports
+pip install "hermes-agent[mcp]"   # or take it as Hermes' own extra
+```
+
+Keep the `>=1.24` floor and the `<2` cap: Hermes v0.19.0 validates server capabilities with
+Pydantic, whose `ServerTasksRequestsCapability` requires `capabilities.tasks.requests` to be
+an **object**, not a boolean. `@mocaos/cortex-mcp` advertises `tasks: { requests: {} }` on
+both `initialize` and `server/discover` for exactly this reason, and `mcp>=2` may change the
+client contract again before this skill is re-verified.
+
+```yaml
+# $HERMES_HOME/config.yaml
+memory:
+  provider: cortex
+compression:
+  checkpoint_required: true
+
+mcp_servers:                     # Hermes v0.19+ key; tools appear as mcp_cortex_*
+  cortex:
+    command: npx
+    args:
+      - "-y"
+      - "@mocaos/cortex-mcp"
+      - "--transport"
+      - "stdio"
+      - "--db"
+      - "/home/you/.cortex/cortex.db"
+    env:
+      CORTEX_DB: "/home/you/.cortex/cortex.db"
+```
+
+Rules that keep the two tiers coherent:
+
+- **Same database, same scope.** The provider talks HTTP to `CORTEX_URL` (the daemon); the
+  MCP server opens `CORTEX_DB` directly. Point `--db` at the daemon's
+  `<dataDir>/cortex.db` (or use the daemon's `/mcp` URL instead of stdio), otherwise the
+  two tiers read different stores and recall will disagree.
+- **Same scope id.** The provider's `CORTEX_SCOPE` (`private` → `scope:private`) must match
+  the MCP server's `--scope` (default `scope:private`).
+- **One signed store, two front doors.** With both tiers enabled against the same
+  database they share the same signed SQLite store: the provider's five tools
+  (`cortex_recall`, `cortex_record`, `cortex_assert`, `cortex_forget`, `cortex_watch`)
+  and the MCP server's canonical eight (the same five plus `cortex_graph`, `cortex_work`,
+  `cortex_scopes`, surfaced by Hermes as `mcp_cortex_*`) read and write one evidence
+  ledger, one belief graph and one audit chain. A recall through `mcp_cortex_recall`
+  sees what the provider just archived, and a provider `prefetch` sees what an MCP
+  `mcp_cortex_assert` just asserted. Nothing is mirrored or synced between the tiers.
+- **Do not duplicate tools blindly.** Both tiers expose `cortex_recall`, `cortex_record`,
+  `cortex_assert` and `cortex_forget`. That is fine — same server, same signed store — but if
+  the host surfaces both tool sets, prefer the provider's for ambient work and the
+  `mcp_cortex_*` set for graph/scope/work-order operations, so transcripts do not carry
+  two names for one verb.
+- **Erasure beats archiving.** A turn that performs or reports a `cortex_forget` — the
+  provider tool or `mcp_cortex_forget` — is not re-archived: `sync_turn` skips erasure
+  turns, `on_session_end` drops erasure rows and redacts the forgotten ids/values to
+  `[forgotten]` in the remaining transcript before recording it. A secret erased through
+  either front door therefore cannot return through the next session-end archive or
+  compression checkpoint.
+
+Full MCP contract and per-harness configs: `/mcp/SKILL.md`.
 
 ## Multi-profile swarms
 
@@ -123,7 +288,7 @@ Design rules:
 - **One writer per scope.** Reviewers read; the researcher writes. Use scoped keys
   (`/auth/SKILL.md`) instead of discipline.
 - **Sub-agents do not auto-write.** `agent_context="subagent"` is excluded from
-  `sync_turn` so a fan-out cannot flood the ledger.
+  `sync_turn` and `on_session_end` so a fan-out cannot flood the ledger.
 - **Cron contexts read, then assert deliberately.** A heartbeat that records every wake-up
   creates evidence noise; record only when state changed.
 - **Cross-profile sharing is a scope decision.** Two profiles reading
@@ -132,11 +297,11 @@ Design rules:
 
 ## Pairing with the skill tier
 
-The provider does ambient work; the `hermes` skill teaches language and escalation:
+The provider does ambient work; the skill teaches language and escalation:
 
 - "dump your session into your cortex" → `cortex_record` of a curated summary
 - "check your cortex for X" → `cortex_recall`, then answer with citations
-- "what's contested?" → recall filtered to `standing: contested`
+- "what's contested?" → recall filtered to `standing: contested`, or `cortex_graph({ mode: "contested" })`
 - "forget X" → `cortex_forget`, then report what was invalidated vs survived
 
 Install the skill next to the provider (`$HERMES_HOME/skills/cortex/` or via
@@ -172,11 +337,11 @@ Hermes profile:
 | A Basic | `prefetch`, the five tools and the fail-closed checkpoint work offline; quality is the measured floor |
 | B + GPU rerank | better ordering of ambient `prefetch` on long, session-heavy memory; zero ingest work |
 | C + embeddings | paraphrased and cross-lingual turns reach the right evidence; in-place `POST /v1/reembed` |
-| D + LLM graph | recall can surface typed entities, alias resolution and community summaries in `why`; background `POST /v1/enrich` |
+| D + LLM graph | recall can surface typed entities, alias resolution and community summaries in citations; background `POST /v1/enrich` |
 
-On "optimize my Cortex config", check `hermes cortex status` (expect `provider=cortex`, the
-intended `CORTEX_URL` and `CORTEX_SCOPE`) plus `/health`, then quote the measured tradeoff:
-A → B **+4.7 pts** at zero ingest cost; B → C **+13.0 pts**, most on cross-lingual
+On "optimize my Cortex config", check `hermes cortex status` (expect `provider=cortex`,
+`available: true`, the intended `url` and `scope`) plus `/health`, then quote the measured
+tradeoff: A → B **+4.7 pts** at zero ingest cost; B → C **+13.0 pts**, most on cross-lingual
 `0.419 → 0.902`, in-place `POST /v1/reembed` with zero re-uploads; C → D **+6.5 pts** on
 multi-hop `musique_2wiki`, **+10 pts** alias resolution, **+3.4 pts** thematic governance, paid
 for in background ingest tokens and a higher query p50. State what the corpus justifies and
@@ -193,6 +358,8 @@ Before opening a catalog PR for the provider:
   catalog entry.
 - `capabilities` lists exactly `cortex_recall`, `cortex_record`, `cortex_assert`,
   `cortex_forget`, `cortex_watch` and the hooks above.
+- `config_schema.py` writes `cortex.json` atomically with mode `0600` and never persists a
+  secret; `is_available()` never touches the network.
 
 ## Troubleshooting
 
@@ -200,7 +367,12 @@ Before opening a catalog PR for the provider:
 |---|---|---|
 | Provider installs but never loads | `plugins/memory/cortex/` path | Move to `plugins/cortex/` |
 | "installed but failed to load" | `__init__.py` missing `MemoryProvider`/registration in the first 8 KB | Keep the ABC import and `register_memory_provider` near the top |
-| Prefetch always empty | Scope empty or wrong `hermes_home` | `hermes memory status`, then check the scope |
+| `hermes cortex` is not a command | `cli.py` not copied | Copy all six files into `plugins/cortex/` |
+| Config panel is missing in the dashboard | `config_schema.py` not copied | Copy it next to `__init__.py` |
+| Prefetch always empty | Scope empty, wrong `hermes_home`, or non-`primary` context | `hermes memory status`, `hermes cortex status`, then check the scope |
+| `belief.empty_claim_key` on assert | `cortex_assert` without `claim_key` | Pass `<entity>#<attribute>` |
 | Compaction blocked | `checkpoint_required: true` and the archive write failed | Fix `CORTEX_URL`/key, re-run |
+| Writes land in a surprising scope | `CORTEX_SCOPE` unset in that profile | Set it explicitly; the default is `private` → `scope:private` |
 | Profile A sees profile B's data | Shared scope by design | Give each profile its own scope or key |
 | Writes land in the default profile | Bare `threading.Thread` | Use `spawn_context_thread` |
+| MCP tools and provider disagree | Different databases | Point `--db` at the daemon's `cortex.db`, or use the daemon `/mcp` URL |

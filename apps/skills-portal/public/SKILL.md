@@ -34,52 +34,74 @@ cortexskills.org/index.json        ← manifest_version 2: status, version, sha2
    evidence and is augmented by beliefs, entities, and relations.
 3. **It is not an app platform.** The v1 in-instance apps host is dropped. Builders
    vibecode apps *around* Cortex over MCP, the SDK, HTTP, or the CLI.
-4. **Memory is not append-only.** `forget` writes a value-keyed tombstone that blocks
-   re-ingestion of the same claim under any Unicode look-alike, and invalidation
-   cascades through every derived artifact (MemoRepair).
+4. **Memory is not append-only.** `forget` takes **exactly one** target — `claim_key`,
+   `belief_id`, `evidence_id` or `value` — plus a mandatory `reason`, writes a value-keyed
+   tombstone that blocks re-ingestion under any Unicode look-alike, and cascades
+   invalidation through every derived artifact (MemoRepair).
 5. **Nothing is `true` just because an agent asserted it.** Standing is
    `proposed | corroborated | accepted | contested | superseded | retracted`, and in
    `org` scopes only an off-agent human or curator approval — bound to the payload hash —
    can make a belief `accepted`.
 6. **Honest abstention is a feature.** When recall has no grounded evidence it returns
    `nothing_known` instead of a plausible confabulation. Read the flag.
+7. **Scope ids have exactly two legal shapes.** `sc_[A-Za-z0-9]{8,32}` or
+   `scope[:A-Za-z0-9_:-]{1,64}`. `scope:private` (the default) and
+   `scope:team:platform` are valid; `scope_private_default`, `scope_team_platform` and a
+   bare `private` are not MCP scope ids. Creating a scope without an explicit `id` yields
+   `scope_<16 hex>`, which the MCP validator rejects — always pass `id` in a legal shape.
 
 ## Sixty-second quickstart
 
 ```bash
 # 1. Local instance — SQLite + FTS5 + CPU embeddings, no Docker, no API key
 npx @mocaos/cortex init
-npx @mocaos/cortex status
+npx @mocaos/cortex health
 
-# 2. Give an agent access — stdio MCP server (any MCP client)
-npx @mocaos/cortex-mcp        # reads CORTEX_URL / CORTEX_SCOPE, defaults to local
+# 2. Give an agent access — canonical 8-tool stdio MCP server, embedded DB
+npx @mocaos/cortex-mcp --transport stdio --db "$HOME/.cortex/cortex.db" --scope scope:private
 
 # 3. Or use the CLI directly
-cortex record --from notes.md --scope private
+cortex ingest-file notes.md --scope scope:private
 cortex recall "what did we decide about the pricing page?"
-cortex assert --claim-key pricing.page --content "Pricing page uses annual-first layout"
+cortex record "Decision: annual-first pricing page ships 2026-12-15." \
+  --source-uri "meeting://2026-12-08/pricing" --source-class human_document --scope scope:private
+cortex assert --claim-key pricing_page#layout \
+  --content "The pricing page leads with annual plans." \
+  --derived-from <ev_id> --quote "annual-first pricing page ships 2026-12-15"
 ```
 
-The local HTTP server listens on `http://127.0.0.1:8787` by default (`cortex serve`), and
-serves MCP at `/mcp` plus the REST parity surface. Every harness below can point at
-either the stdio server or that URL.
+The local daemon (`cortex serve`) listens on `http://127.0.0.1:8787` by default and serves
+the REST surface plus a **legacy 12-tool** JSON-RPC bridge at `/mcp`. The canonical
+**8-tool** server is `@mocaos/cortex-mcp` over stdio or its own Streamable HTTP listener;
+point it at the same database file with `--db`. Every harness below can use either — pick
+one surface per client and stay on it.
 
 ## The core MCP tools
 
 | Tool | What it does | Typical call |
 |---|---|---|
-| `cortex_recall` | Evidence-first hybrid recall, scoped, with standing and citations | `{ query, scope_ids?, as_of?, k? }` |
-| `cortex_record` | Record immutable signed evidence (text, file, URL) | `{ content, source_uri?, source_class?, scope_id }` |
-| `cortex_assert` | Assert, corroborate, supersede, or contest a belief | `{ operation, kind, claim_key, content, derived_from[], quotes[] }` |
-| `cortex_forget` | Tombstone a claim or belief; cascade invalidation | `{ target, reason, scope_id }` |
-| `cortex_graph` | Bipartite evidence↔entity↔belief neighbourhood, lineage | `{ seeds[], depth?, as_of? }` |
-| `cortex_work` | Atomic work orders for swarm coordination | `{ operation, lease_ms, scope_id }` |
-| `cortex_watch` | Local recall-time change deltas | `{ scope_id, since_seq }` |
-| `cortex_scopes` | List/create scopes and inspect acceptance policies | `{ action: "list" \| "create" \| "get" }` |
+| `cortex_recall` | Evidence-first hybrid recall in **one** scope, with standing and citations | `{ query, scope_id?, k?, max_tokens?, min_standing?, as_of_valid?, as_of_recorded?, include_evidence?, include_beliefs?, rerank? }` |
+| `cortex_record` | Record immutable signed evidence (text or file) | `{ source_class, content \| content_path, scope_id?, source_uri?, integrity_level?, crypto_shred? }` |
+| `cortex_assert` | Assert, corroborate, supersede, or contest a belief | `{ operation, kind, content, derived_from[], claim_key?, quotes?: [{ evidence_id, quote }] }` |
+| `cortex_forget` | Tombstone exactly one target; cascade invalidation | `{ reason, claim_key \| belief_id \| evidence_id \| value, scope_id?, crypto_shred?, dry_run? }` |
+| `cortex_graph` | Bipartite evidence↔entity↔belief neighbourhood, lineage | `{ mode: "entity" \| "neighborhood" \| "why" \| "contested" \| "stats" \| "audit", entity?, belief_id?, depth?, min_standing?, as_of_valid?, limit? }` |
+| `cortex_work` | Atomic work orders and knowledge leases | `{ action: "create" \| "list" \| "get" \| "claim" \| "release" \| "submit", id?, kind?, lease_seconds?, status?, result? }` |
+| `cortex_watch` | Local recall-time change deltas, intents, handoffs | `{ action: "create" \| "list" \| "poll" \| "cancel" \| "create_intent" \| "list_intents" \| "create_handoff" \| "list_handoffs", query? \| claim_key? \| entity?, cursor?, limit? }` |
+| `cortex_scopes` | List/create scopes, acceptance policy, principals, approvals | `{ action: "list" \| "get" \| "create" \| "set_policy" \| "register_principal" \| "whoami" \| "pending_approvals" \| "stats", id?, name?, kind?, policy?, principal? }` |
 
-Four graph-explorer tools (`cortex_graph_core`, `cortex_entity_lookup`,
-`cortex_community_search`, `cortex_graph_build`) extend this surface. Full schemas,
-transports, scoped `X-API-Key` headers, and per-harness configs:
+`cortex_record` requires `source_class` and **exactly one** of `content` / `content_path`.
+`cortex_assert` requires `operation`, `kind`, `content` and `derived_from`; `quotes` is
+`[{ evidence_id, quote }]` with the quote verbatim in the cited record. `claim_key` is
+schema-optional but should always be `<entity>#<attribute>`. A failed call returns
+`isError: true` with `{ code, reason, retryable, details }` from a closed set of 17 wire
+codes — including `tombstone_blocked`, `citations_unresolved`, `cross_scope_parent`,
+`scope_unknown`, `invalid_argument`, `claim_conflict`, `lease_expired` and
+`unsupported_action`.
+
+`cortex_health`, `cortex_graph_core`, `cortex_entity_lookup`, `cortex_community_search`,
+`cortex_graph_build` and `cortex_enrich` are **not** on the canonical surface; they exist
+only on the daemon's legacy 12-tool `/mcp` or behind curator-only REST routes. Full
+schemas, transports, scoped `X-API-Key` headers, and per-harness configs:
 `cortexskills.org/mcp/SKILL.md`.
 
 ## Install in one line per harness
@@ -110,7 +132,7 @@ Skills themselves install with `npx skills add mocaOS/cortex-skills --skill <nam
 
 | Skill | Fetch | Use it for |
 |---|---|---|
-| `graph` | `/graph/SKILL.md` | Bipartite KG, HippoRAG-2 PPR, standing, bi-temporal `as_of`, lineage, MemoRepair |
+| `graph` | `/graph/SKILL.md` | Bipartite KG, HippoRAG-2 PPR, standing, bi-temporal `as_of_valid` / `as_of_recorded`, lineage, MemoRepair |
 | `search` | `/search/SKILL.md` | The 5-arm hybrid recall, RRF, bounded boosts, `nothing_known` |
 | `migrate-v1` | `/migrate-v1/SKILL.md` | `cortex import-v1` from a v1 Neo4j/FastAPI ZIP export |
 | `memory-hygiene` | `/memory-hygiene/SKILL.md` | Migrating local `MEMORY.md` into private scopes, verified deletion |

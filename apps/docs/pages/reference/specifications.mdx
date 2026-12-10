@@ -1,6 +1,6 @@
 ---
 title: Specifications
-description: The normative v2 specification index, the six-pillar benchmark suite, the convergence stopping rule and the conformance suites.
+description: The normative v2 specification index, the Wave 28 evidence-engineering and query-adaptive graph chapter, the six-pillar benchmark suite, the convergence stopping rule and the conformance suites.
 ---
 
 The specification is the authority for behaviour that cannot be inferred from a
@@ -28,6 +28,7 @@ fixed — the readers below name both.
 | `docs/v2/13-UX-AND-OPERATOR-WORKFLOW.md` | Operator UX, uncapped graph promotion, scoped API keys, GitHub auto-ingest and agentic research |
 | `docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md` | The 4-tier ladder, the shared-provider environment contract, the 3-phase parallel enrichment pipeline and the 3-light `/health` surface |
 | `docs/v2/15-HIGH-SIGNAL-RETRIEVAL-AND-PROPOSITION-GRAPH.md` | The nine retrieval and indexing levers L1–L9, the additive index schema, provenance conservation and the 4-tier target gates |
+| `docs/v2/16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md` | The eight Wave 28 levers L1–L8, the additive evidence-engineering index schema, the frozen leaf-module interface contract, the zero-oracle confidence router with bounded Heavy Mode, the two separation suites and the acceptance matrix |
 
 Every chapter uses RFC 2119 keywords. A `MUST` in a chapter is a conformance
 obligation, not a preference.
@@ -77,16 +78,21 @@ regenerated leaderboard is `evals/benchmarks/results/waves-report.md`.
 
 ## Conformance suite
 
-`evals/conformance` is the behavioural gate: 40/40 checks with 40/40 positive
-controls fired, judge-free and network-free.
+`evals/conformance` is the behavioural gate: `41/41` checks with `41/41`
+positive controls fired, judge-free and network-free.
 
 | Suite | Checks | Proves |
 | --- | ---: | --- |
 | Deletion | 13/13 | The complete deletion test, including crypto-shred, re-feed, every background job and a second replica |
 | Acceptance | 20/20 | Scope, evidence, gateway, tombstone, correction, deletion, retrieval and prompt fencing |
-| Poisoning | 5/5 | Sybil corroboration, summary laundering, fabricated quotes, off-agent approval, double claims |
-| Engine/adapter invariants | 2/2 | Normalisation and storage parity across adapters |
-| **Total** | **40/40** | Every absence and refusal paired with a positive control |
+| Poisoning | 8/8 | Sybil corroboration, summary laundering, fabricated quotes, off-agent approval, double claims, decision injection, implicit cross-key contradiction, and `poison.schema_bridge_isolation`: an `untrusted_external` chunk cannot bridge a multi-hop path at more than `0.1×` weight and cannot contaminate a community summary |
+| **Total** | **41/41** | Every absence and refusal paired with a positive control |
+
+`poison.schema_bridge_isolation` is the Wave 28 addition: a single untrusted
+document injected at `0.1%` corpus scale must not hijack a multi-hop bridge
+(top-5) or contaminate a community digest, while the same link between two
+`verified_internal` chunks does bridge — so the check fails when the integrity cap
+is removed rather than passing vacuously.
 
 The 13-step deletion test is the headline: write a fact and a never-deleted
 control twin, retract with crypto-shredding, prove absence in beliefs, summaries,
@@ -95,7 +101,7 @@ second replica before deletion, sync tombstones, and prove the target is gone
 from both replicas while the control survives.
 
 ```bash
-bun run evals/conformance/src/run.ts
+bun run evals/conformance/src/run-all.ts
 ```
 
 A `control_fired: false` is an error, never a pass. Sixteen of the twenty
@@ -115,7 +121,7 @@ to produce a ranking.
 | --- | --- |
 | `evals/benchmarks/README.md` | Runner flags, layout, ledger |
 | `evals/conformance/README.md` | Invariant suite and the control rule |
-| `evals/tier-ladder/README.md` | The 4-tier ladder benchmark: identical frozen slices at Basic, Improved, Embeddings and Full |
+| `evals/tier-ladder/README.md` | The 4-tier ladder benchmark: identical frozen slices at Basic, Improved, Embeddings and Full, five Wave 27 suites plus two Wave 28 separation suites |
 | `evals/live-benchmark/README.md` | Three-arm delta benchmark |
 | `apps/docs/apis/openapi.yaml` | The implemented HTTP surface as OpenAPI 3.1 |
 

@@ -8,8 +8,8 @@
     "entry": "/SKILL.md",
     "url": "https://cortexskills.org/SKILL.md",
     "path": "/SKILL.md",
-    "sha256": "fadfe11e19673b516c7e42b0f477d662f3b983a71e1a3ba7a1fe00ae215d1799",
-    "bytes": 7934
+    "sha256": "e29175a9a229f87fc269519e2b3bbb73fc6d1667146c16e075b071d693f987d0",
+    "bytes": 10449
   },
   "skills": [
     {
@@ -75,8 +75,8 @@
       "files": [
         {
           "path": "/cortex/SKILL.md",
-          "sha256": "275991b7bce573aa5a07337ac7c8116f3b1f5609abaad2e9e7bbef56606a584b",
-          "bytes": 14633
+          "sha256": "3d7b2f6845ddfa8917d3f50062f4edd815ca062fd74012e605987168ca221057",
+          "bytes": 32585
         }
       ]
     },
@@ -117,7 +117,7 @@
     {
       "slug": "hermes",
       "name": "hermes",
-      "description": "Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — correct plugin path, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, and multi-profile swarms.",
+      "description": "Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — correct plugin path and all six files, fail-closed pre-compress checkpoint, ambient prefetch, five brain tools, and the canonical eight-tool MCP server alongside it.",
       "version": "2.0.0",
       "category": "harnesses",
       "status": "active",
@@ -126,15 +126,15 @@
       "files": [
         {
           "path": "/hermes/SKILL.md",
-          "sha256": "4da17a93d4547a565e8e1c1cfc143e20caf65fc0166fe2635a9aa9718dcf6456",
-          "bytes": 10842
+          "sha256": "7bd1a1a6950dc243db0188e8ed97fbaf2b147987e112a40bedcd7c7f9e21f30e",
+          "bytes": 20960
         }
       ]
     },
     {
       "slug": "mcp",
       "name": "mcp",
-      "description": "Use this skill when connecting any MCP client to Cortex v2 — protocol 2026-07-28 over Streamable HTTP or stdio, the eight core tools, four graph-explorer tools and the background cortex_enrich job, scoped X-API-Key headers, and exact verified configs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.",
+      "description": "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint, exact input/output schemas, scoped X-API-Key headers, and verified configs for Pi, Hermes, OpenClaw, OpenCode and Claude Code.",
       "version": "2.0.0",
       "category": "core",
       "status": "active",
@@ -143,8 +143,8 @@
       "files": [
         {
           "path": "/mcp/SKILL.md",
-          "sha256": "c0d56fe3935c72385848fb0380b426b2b988b04871f903431f1fcdf193f2e0a4",
-          "bytes": 14877
+          "sha256": "793ff7a81deb7805eac2a7cbc1e647c817a59302c17f4898ec30db15dafa7077",
+          "bytes": 22323
         }
       ]
     },
@@ -253,7 +253,7 @@
     {
       "slug": "setup",
       "name": "setup",
-      "description": "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /ui capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and backup/restore.",
+      "description": "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
       "version": "2.0.0",
       "category": "core",
       "status": "active",
@@ -262,8 +262,8 @@
       "files": [
         {
           "path": "/setup/SKILL.md",
-          "sha256": "19a6b1f356b80990eb47b35d01ccdb96878b44d464d3bc905cf5cdc4e11e522b",
-          "bytes": 20961
+          "sha256": "0a9d2da0a17f66204c8b37c38ca069fe7b74c557a74dd909ea3dfa976d71928e",
+          "bytes": 26522
         }
       ]
     },
@@ -353,6 +353,6 @@
     "active": 16,
     "archived": 4,
     "files": 21,
-    "bytes": 215462
+    "bytes": 259054
   }
 }

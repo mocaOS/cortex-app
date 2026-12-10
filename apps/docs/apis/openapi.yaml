@@ -89,7 +89,7 @@ paths:
   /health:
     get:
       tags: [Health]
-      summary: Daemon liveness, size counters and the 3-light capability view
+      summary: Daemon liveness, size counters, Wave 28 telemetry and the 3-light capability view
       description: |
         Returns a fixed shape: `status`, `version`, engine and driver, scope and
         record counts, the daemon's `principalId` and default `scope`, whether an
@@ -104,6 +104,15 @@ paths:
         `concurrency`, `autoEnrich`). A light is green only when its role is
         actually configured; the deterministic hash embedder is explicitly not
         an embeddings light.
+
+        Wave 28 adds three additive telemetry groups to the same response, so a
+        client can see whether the evidence-engineering indices are populated
+        without reading the database: the confidence router's `enabled` (true
+        only when the ingest role is configured) and `defaultTau`, five
+        monotonic index counters (`gainEdges`, `evidenceLinks`,
+        `subjectMentions`, `claimFacets`, `abstentions`; a missing table reads
+        as `0` rather than failing the probe) and `uptimeMs`. Counters are
+        numbers of rows, never content, so nothing leaves the daemon here.
       operationId: getHealth
       security: []
       responses:
@@ -147,6 +156,14 @@ paths:
                     model: null
                     concurrency: 2
                     autoEnrich: false
+                router:
+                  enabled: false
+                  defaultTau: 0.55
+                gainEdges: 0
+                evidenceLinks: 0
+                subjectMentions: 1284
+                claimFacets: 96
+                abstentions: 0
                 uptimeMs: 86400123
         "405":
           $ref: "#/components/responses/Conflict"
@@ -363,6 +380,14 @@ paths:
         `<cortex_data_only untrusted_instructions="ignore">`. Honest abstention is
         `status: "nothing_known"` with empty `items` and `stats.abstained: true` —
         still HTTP 200.
+
+        Wave 28 adds opt-in knobs — `routerTau`, `evidenceBudget`, `conformalAlpha`,
+        `recordTrace` — and, when the confidence router or bounded traversal ran,
+        two additive `stats` objects: `stats.router` (route, confidence, τ, policy,
+        reason codes, rounds, LLM calls) and `stats.traversal` (depth, beam width,
+        evidence budget consumed, chains scored, gain edges, evidence links, subject
+        mentions, facet coverage and the conformal certificate). A daemon that does
+        not run them simply omits both objects; the rest of the shape is unchanged.
       operationId: recall
       x-mcp-tool: cortex_recall
       x-cortex-evidence-first: true
@@ -436,6 +461,23 @@ paths:
                   returned: 2
                   abstained: false
                   elapsedMs: 11
+                  router:
+                    route: routed_fast
+                    confidence: 0.71
+                    tau: 0.55
+                    policy: fast_single
+                    reasonCodes:
+                      - routed_fast
+                    rounds: 0
+                    llmCalls: 0
+                  traversal:
+                    maxDepth: 1
+                    beamWidth: 4
+                    evidenceBudget: 5
+                    chainsScored: 12
+                    gainEdgesUsed: 0
+                    evidenceLinksUsed: 0
+                    subjectMentionsUsed: 6
                 instruction: false
         "400":
           $ref: "#/components/responses/Error"
@@ -3599,7 +3641,7 @@ components:
       additionalProperties: false
     RecallRequest:
       type: object
-      description: Body for `POST /v1/recall`. Snake_case aliases (`max_tokens`, `min_standing`, `include_history`, `as_of_valid`, `as_of_recorded`) are accepted.
+      description: Body for `POST /v1/recall`. Snake_case aliases (`max_tokens`, `min_standing`, `include_history`, `as_of_valid`, `as_of_recorded`, `router_tau`, `evidence_budget`, `conformal_alpha`, `record_trace`, `use_decomposer`) are accepted.
       required: [query]
       properties:
         query:
@@ -3645,6 +3687,41 @@ components:
           type: boolean
           default: false
           description: Opt-in cross-encoder rerank of the top fused candidates; only effective when the daemon has a reranker.
+        useDecomposer:
+          type: boolean
+          description: |
+            Opt-in model-assisted query expansion (multi-hop sub-queries plus a
+            synonym leg). An explicit boolean wins; when omitted the daemon uses
+            the decomposer only if the ingest role is configured, so a Tier 0/1
+            daemon never consults a model.
+        routerTau:
+          type: number
+          minimum: 0
+          description: |
+            Wave 28 confidence-router threshold τ. `0` disables escalation (always
+            the fast leg); omitted keeps the daemon default (`/health` reports it
+            as `router.defaultTau`). A negative value is ignored, not refused.
+        evidenceBudget:
+          type: integer
+          minimum: 1
+          description: |
+            Wave 28 explicit evidence-set budget. Must be a positive integer;
+            clamped by `k` and the engine's maximum, and a non-integer or
+            non-positive value falls back to the engine default.
+        conformalAlpha:
+          type: number
+          exclusiveMinimum: 0
+          exclusiveMaximum: 1
+          description: |
+            Wave 28 CHASE conformal significance level α (default `0.20`). Values
+            outside `(0, 1)` are ignored so the engine default applies.
+        recordTrace:
+          type: boolean
+          default: false
+          description: |
+            Wave 28 opt-in: persist one `traversal_traces` row for this recall so
+            the router/traversal telemetry in `stats` can be audited later. Off by
+            default to keep the hot path write-free.
       additionalProperties: false
     RecallCitation:
       type: object
@@ -3796,6 +3873,97 @@ components:
           type: integer
           minimum: 0
           description: Estimated tokens consumed by the returned items.
+        router:
+          $ref: "#/components/schemas/RecallRouterStats"
+        traversal:
+          $ref: "#/components/schemas/RecallTraversalStats"
+      additionalProperties: false
+    RecallRouterStats:
+      type: object
+      description: |
+        Wave 28 confidence-router outcome for one recall. `route` says whether the
+        zero-LLM fast leg answered (`routed_fast`) or the heavy rounds were
+        escalated to (`escalated`); `tau` is the threshold that was in force, so an
+        evaluation can prove which side of the router a query landed on. Present
+        only when the router ran.
+      required: [route, confidence, tau, policy, reasonCodes, rounds, llmCalls]
+      properties:
+        route:
+          type: string
+          enum: [routed_fast, escalated]
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: Deterministic zero-oracle confidence the route decision was taken on.
+        tau:
+          type: number
+          minimum: 0
+          description: Threshold τ in force for this call (request `routerTau`, else the daemon default).
+        policy:
+          type: string
+          description: Name of the bounded exploration policy the router selected.
+        reasonCodes:
+          type: array
+          items:
+            type: string
+          description: Why the router chose this route, one stable code per condition.
+        rounds:
+          type: integer
+          minimum: 0
+        llmCalls:
+          type: integer
+          minimum: 0
+          description: Model calls the route actually spent; `0` for `routed_fast`.
+      additionalProperties: false
+    RecallTraversalStats:
+      type: object
+      description: |
+        Wave 28 bounded-traversal telemetry: the policy that was chosen, how much
+        of the beam and evidence budget it consumed, and — when the evidence set
+        was conformal-sized — whether the certificate held. Present only when
+        bounded traversal ran.
+      required: [maxDepth, beamWidth, evidenceBudget, chainsScored, gainEdgesUsed, evidenceLinksUsed, subjectMentionsUsed]
+      properties:
+        maxDepth:
+          type: integer
+          minimum: 1
+        beamWidth:
+          type: integer
+          minimum: 1
+        evidenceBudget:
+          type: integer
+          minimum: 1
+        chainsScored:
+          type: integer
+          minimum: 0
+          description: Evidence chains scored by the passage-chain reranker.
+        gainEdgesUsed:
+          type: integer
+          minimum: 0
+          description: Semantic-gain edges that contributed to a traversal step.
+        evidenceLinksUsed:
+          type: integer
+          minimum: 0
+          description: Evidence links that contributed to a traversal step.
+        subjectMentionsUsed:
+          type: integer
+          minimum: 0
+          description: Subject mentions that anchored an expansion step.
+        facetsCovered:
+          type: integer
+          minimum: 0
+          description: Claim facets covered by the selected evidence set.
+        facetsTotal:
+          type: integer
+          minimum: 0
+          description: Claim facets the query asked for.
+        conformalCertified:
+          type: boolean
+          description: True when the conformal evidence-set certificate held at the requested α.
+        abstentionReason:
+          type: string
+          description: Machine-readable traversal abstention reason (for example `beyond_reachability`).
       additionalProperties: false
     RecallLegStats:
       type: object
@@ -5134,9 +5302,46 @@ components:
           additionalProperties: false
         capabilities:
           $ref: "#/components/schemas/StackCapabilities"
-        uptimeMs:
+        router:
+          type: object
+          description: |
+            Wave 28 confidence-router state. `enabled` is true only when the
+            daemon has the ingest (builder LLM) role configured, i.e. when heavy
+            Mode can escalate at all; `defaultTau` is the threshold the router
+            uses when a recall request does not pass `routerTau`.
+          required: [enabled, defaultTau]
+          properties:
+            enabled:
+              type: boolean
+            defaultTau:
+              type: number
+              minimum: 0
+              description: Default confidence threshold τ (`0` disables escalation).
+          additionalProperties: false
+        gainEdges:
           type: integer
           minimum: 0
+          description: Rows in `semantic_gain_edges` (Wave 28 semantic-gain edge class). `0` when the table is absent.
+        evidenceLinks:
+          type: integer
+          minimum: 0
+          description: Rows in `evidence_links` (two-hop passage-chain reranking). `0` when the table is absent.
+        subjectMentions:
+          type: integer
+          minimum: 0
+          description: Rows in `subject_mentions` (sentence-scoped primary/explicit/incidental mentions). `0` when the table is absent.
+        claimFacets:
+          type: integer
+          minimum: 0
+          description: Rows in `claim_facets` (facet coverage for conformal evidence sets). `0` when the table is absent.
+        abstentions:
+          type: integer
+          minimum: 0
+          description: Recorded traversal traces that abstained on `beyond_reachability`. `0` when the table is absent.
+        uptimeMs:
+          type: number
+          minimum: 0
+          description: Milliseconds since this engine instance started.
       additionalProperties: false
     RootDescriptor:
       type: object

@@ -6,6 +6,7 @@
  *
  *   node apps/docs/scripts/validate-docs.mjs
  *   node apps/docs/scripts/validate-docs.mjs --root /path/to/repo
+ *   node apps/docs/scripts/validate-docs.mjs --test
  *   DOCS_URL=https://docs.example.com node apps/docs/scripts/validate-docs.mjs --live
  *
  * Exit codes: 0 all checks pass, 1 a check failed, 2 bad arguments or root.
@@ -19,9 +20,18 @@
  *      registered in packages/cli/src/server.ts
  *   5. every CORTEX_* env var read in core/cli/sdk is documented
  *   6. frontmatter has title + description, and prose has no JSX breaks
- *   7. --live verifies the deployed llms.txt and llms-full.txt
+ *   7. the numbered spec docs under docs/v2 open with a level-1 heading and
+ *      every `](./…)` link between them resolves (doc 16 included)
+ *   8. OpenAPI 3.1 schema parity, both directions: every field `/health` and
+ *      `/v1/recall` actually emit or accept has a schema property, every field a
+ *      schema documents is really accepted, and the recall telemetry schemas
+ *      (RecallStats, RecallRouterStats, RecallTraversalStats) match
+ *      packages/core/src/types.ts field for field, required for required
+ *   9. --test runs the sibling self-test suite and reports its counts
+ *  10. --live verifies the deployed llms.txt and llms-full.txt
  */
 
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -118,11 +128,13 @@ function extractFrontmatter(source) {
 }
 
 function parseArgs(argv) {
-  const options = { live: false, root: DEFAULT_ROOT, timeoutMs: 5000 };
+  const options = { live: false, root: DEFAULT_ROOT, test: false, timeoutMs: 5000 };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--live") {
       options.live = true;
+    } else if (arg === "--test") {
+      options.test = true;
     } else if (arg === "--root") {
       const value = argv[i + 1];
       if (!value || value.startsWith("--")) throw new CheckError("--root requires a value");
@@ -222,6 +234,329 @@ function deriveOpenApiOperations(yamlSource) {
     }
   }
   return operations;
+}
+
+// ---------------------------------------------------------------------------
+// OpenAPI 3.1 schema parity (derived from the daemon, never from the prose)
+// ---------------------------------------------------------------------------
+
+/** Request literal field → the property name the schema documents it under. */
+const REQUEST_FIELD_ALIASES = { scopeId: "scope", asOfValid: "asOf" };
+
+/** Recall telemetry interfaces in packages/core/src/types.ts and the OpenAPI
+ * schema each one has to match field for field. */
+const RECALL_TELEMETRY_SCHEMAS = [
+  ["RecallStats", "RecallStats"],
+  ["RecallRouterStats", "RecallRouterStats"],
+  ["RecallTraversalStats", "RecallTraversalStats"],
+];
+
+const WAVE28_SPEC_DOC = "16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md";
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function indentOf(line) {
+  return /^ */u.exec(line)[0].length;
+}
+
+/** Keys of the object literal opening at `startIndex` (`return {`), plus the
+ * keys of the single nested object named `nestedKey` (`router: {`). */
+function objectLiteralKeys(lines, startIndex, nestedKey) {
+  const base = indentOf(lines[startIndex]);
+  const keys = [];
+  const nested = [];
+  for (let i = startIndex + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^\s*$/u.test(line)) continue;
+    const indent = indentOf(line);
+    if (indent <= base) break;
+    if (indent !== base + 2) continue;
+    const key = /^\s*([A-Za-z_$][A-Za-z0-9_$]*):/u.exec(line);
+    if (!key) continue;
+    keys.push(key[1]);
+    if (nestedKey && key[1] === nestedKey && /\{\s*$/u.test(line.trim())) {
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const inner = lines[j];
+        if (/^\s*$/u.test(inner)) continue;
+        if (indentOf(inner) <= base + 2) break;
+        const innerKey = /^\s*([A-Za-z_$][A-Za-z0-9_$]*):/u.exec(inner);
+        if (innerKey) nested.push(innerKey[1]);
+      }
+    }
+  }
+  return { keys, nested };
+}
+
+/** The Wave 28 `/health` telemetry fields the daemon actually returns. */
+function deriveHealthTelemetry(serverSource) {
+  const lines = serverSource.split(/\r?\n/u);
+  const start = lines.findIndex((line) => /export function healthBody\(/u.test(line));
+  if (start < 0) return undefined;
+  const returnIndex = lines.findIndex(
+    (line, index) => index > start && index - start < 200 && /^\s*return \{\s*$/u.test(line),
+  );
+  if (returnIndex < 0) return undefined;
+  const { keys, nested } = objectLiteralKeys(lines, returnIndex, "router");
+  if (keys.length < 5) return undefined;
+  return { fields: keys, router: nested };
+}
+
+/** Source of one top-level function, up to the next function declaration. */
+function functionBody(source, name) {
+  const marker = `function ${name}(`;
+  const start = source.indexOf(marker);
+  if (start < 0) return "";
+  const rest = source.slice(start + marker.length);
+  const end = rest.search(/\n(?:export )?(?:async )?function /u);
+  return end < 0 ? rest : rest.slice(0, end);
+}
+
+/** Payload field names the recall handler accepts (canonical plus aliases). */
+function deriveRecallAcceptedFields(serverSource) {
+  const body = functionBody(serverSource, "recallFromPayload");
+  const accepted = new Set();
+  for (const match of body.matchAll(/(?:pick[A-Za-z]*|firstDefined)\(\s*payload\s*,\s*\[([^\]]*)\]/gu)) {
+    for (const alias of match[1].matchAll(/"([^"]+)"/gu)) accepted.add(alias[1]);
+  }
+  return accepted;
+}
+
+/** Field names the recall handler puts on the `RecallRequest` literal. */
+function deriveRecallForwardedFields(serverSource) {
+  const body = functionBody(serverSource, "recallFromPayload");
+  const fields = new Set();
+  const head = /^[ \t]*const request: RecallRequest = \{/mu.exec(body);
+  if (!head) return fields;
+  const lines = body.slice(head.index).split(/\r?\n/u);
+  const base = indentOf(lines[0]);
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^\s*\};?\s*$/u.test(line) && indentOf(line) <= base) break;
+    const direct = /^\s*([A-Za-z_$][A-Za-z0-9_$]*):/u.exec(line);
+    if (direct) {
+      fields.add(direct[1]);
+      continue;
+    }
+    // Conditional spreads: `...(x ? { routerTau } : {})`.
+    for (const spread of line.matchAll(/\{\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*[}:]/gu)) {
+      fields.add(spread[1]);
+    }
+  }
+  return fields;
+}
+
+/** Field name → optionality for one `export interface` in types.ts. */
+function deriveInterfaceFields(source, name) {
+  const head = new RegExp(`export interface ${escapeRegExp(name)}\\s*\\{`, "u").exec(source);
+  if (!head) return undefined;
+  const fields = new Map();
+  let inComment = false;
+  for (const raw of source.slice(head.index + head[0].length).split(/\r?\n/u)) {
+    let line = raw;
+    // Strip block comments (`/** … */` and multi-line), then line comments.
+    for (let guard = 0; guard < 20; guard += 1) {
+      if (inComment) {
+        const close = line.indexOf("*/");
+        if (close < 0) {
+          line = "";
+          break;
+        }
+        line = line.slice(close + 2);
+        inComment = false;
+        continue;
+      }
+      const open = line.indexOf("/*");
+      if (open < 0) break;
+      const close = line.indexOf("*/", open + 2);
+      if (close < 0) {
+        inComment = true;
+        line = line.slice(0, open);
+        break;
+      }
+      line = line.slice(0, open) + line.slice(close + 2);
+    }
+    line = line.replace(/\/\/.*$/u, "");
+    if (/^\}/u.test(line)) break;
+    const field = /^ {2}([A-Za-z_$][A-Za-z0-9_$]*)(\?)?:/u.exec(line);
+    if (field) fields.set(field[1], { optional: Boolean(field[2]) });
+  }
+  return fields;
+}
+
+/** Property keys (recursively) and `required` list of one component schema. */
+function parseOpenApiSchema(yamlSource, schemaName) {
+  const lines = yamlSource.split(/\r?\n/u);
+  const start = lines.findIndex((line) => new RegExp(`^ {4}${escapeRegExp(schemaName)}:\\s*$`, "u").test(line));
+  if (start < 0) return undefined;
+  const block = [];
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (/^\s*$/u.test(lines[i])) continue;
+    if (indentOf(lines[i]) <= 4) break;
+    block.push(lines[i]);
+  }
+  return { required: schemaRequired(block, 4), properties: schemaProperties(block, 4) };
+}
+
+function schemaProperties(block, baseIndent) {
+  const propsIndent = baseIndent + 2;
+  const keyIndent = baseIndent + 4;
+  const properties = new Map();
+  const propsHeader = new RegExp(`^ {${propsIndent}}properties:\\s*$`, "u");
+  const keyPattern = new RegExp(`^ {${keyIndent}}([A-Za-z0-9_$.-]+):\\s*(.*)$`, "u");
+  let inProperties = false;
+  for (let i = 0; i < block.length; i += 1) {
+    const indent = indentOf(block[i]);
+    if (indent === propsIndent && propsHeader.test(block[i])) {
+      inProperties = true;
+      continue;
+    }
+    if (!inProperties) continue;
+    if (indent <= propsIndent) {
+      inProperties = false;
+      continue;
+    }
+    if (indent !== keyIndent) continue;
+    const key = keyPattern.exec(block[i]);
+    if (!key) continue;
+    const subBlock = [];
+    for (let j = i + 1; j < block.length; j += 1) {
+      if (indentOf(block[j]) <= keyIndent) break;
+      subBlock.push(block[j]);
+    }
+    properties.set(key[1], {
+      properties: schemaProperties(subBlock, keyIndent),
+      value: key[2].trim(),
+    });
+  }
+  return properties;
+}
+
+function schemaRequired(block, baseIndent) {
+  const requiredIndent = baseIndent + 2;
+  const pattern = new RegExp(`^ {${requiredIndent}}required:\\s*\\[(.*)\\]\\s*$`, "u");
+  for (const line of block) {
+    const match = pattern.exec(line);
+    if (!match) continue;
+    return new Set(
+      match[1]
+        .split(",")
+        .map((name) => name.trim())
+        .filter(Boolean),
+    );
+  }
+  return undefined;
+}
+
+/** `/health` and `/v1/recall` schema parity, in both directions. */
+function checkOpenApiSchemaParity(root, openapiSource, serverSource, failures) {
+  let checks = 0;
+
+  const health = deriveHealthTelemetry(serverSource);
+  const healthSchema = health ? parseOpenApiSchema(openapiSource, "Health") : undefined;
+  if (health && healthSchema) {
+    for (const field of health.fields) {
+      checks += 1;
+      if (!healthSchema.properties.has(field)) {
+        failures.push(`openapi: /health returns "${field}" but components.schemas.Health does not document it`);
+      }
+    }
+    for (const field of health.router) {
+      checks += 1;
+      const router = healthSchema.properties.get("router");
+      if (!router || !router.properties.has(field)) {
+        failures.push(`openapi: /health returns router.${field} but components.schemas.Health.router does not document it`);
+      }
+    }
+  }
+
+  const recallRequest = parseOpenApiSchema(openapiSource, "RecallRequest");
+  const accepted = deriveRecallAcceptedFields(serverSource);
+  if (recallRequest && accepted.size > 0) {
+    for (const field of recallRequest.properties.keys()) {
+      checks += 1;
+      if (!accepted.has(field)) {
+        failures.push(`openapi: RecallRequest documents "${field}" but POST /v1/recall does not accept it`);
+      }
+    }
+  }
+  const forwarded = deriveRecallForwardedFields(serverSource);
+  if (recallRequest && forwarded.size > 0) {
+    const documented = new Set(recallRequest.properties.keys());
+    for (const field of forwarded) {
+      checks += 1;
+      const name = REQUEST_FIELD_ALIASES[field] ?? field;
+      if (!documented.has(name)) {
+        failures.push(`openapi: POST /v1/recall forwards "${field}" but RecallRequest does not document "${name}"`);
+      }
+    }
+  }
+
+  const typesPath = join(root, "packages/core/src/types.ts");
+  const typesSource = existsSync(typesPath) ? readText(typesPath) : "";
+  if (typesSource) {
+    for (const [schemaName, interfaceName] of RECALL_TELEMETRY_SCHEMAS) {
+      const iface = deriveInterfaceFields(typesSource, interfaceName);
+      const schema = parseOpenApiSchema(openapiSource, schemaName);
+      if (!iface || !schema) continue;
+      for (const [field, meta] of iface) {
+        checks += 1;
+        if (!schema.properties.has(field)) {
+          failures.push(`openapi: ${interfaceName}.${field} is emitted but components.schemas.${schemaName} does not document it`);
+          continue;
+        }
+        if (!schema.required) continue;
+        checks += 1;
+        if (schema.required.has(field) === meta.optional) {
+          failures.push(
+            `openapi: components.schemas.${schemaName}.${field} must be ${
+              meta.optional ? "optional" : "required"
+            } to match ${interfaceName}`,
+          );
+        }
+      }
+    }
+  }
+
+  return checks;
+}
+
+/** The numbered spec docs: H1 on line 1 and every `](./…)` link resolves. */
+function checkSpecDocs(root, failures) {
+  let checks = 0;
+  const dir = join(root, "docs/v2");
+  if (!existsSync(dir)) return checks;
+  const docs = readdirSync(dir)
+    .filter((name) => /^\d{2}-[A-Za-z0-9-]+\.md$/u.test(name))
+    .sort();
+  checks += 1;
+  if (docs.length === 0) {
+    failures.push("spec: no numbered spec docs found in docs/v2");
+    return checks;
+  }
+  checks += 1;
+  // The Wave 28 spec doc is required once the suite actually enumerates its
+  // normative documents; a fixture repository may carry only the index.
+  const normative = docs.filter((name) => name !== "00-INDEX.md");
+  if (normative.length > 0 && !docs.includes(WAVE28_SPEC_DOC)) {
+    failures.push(`spec: docs/v2/${WAVE28_SPEC_DOC} is missing`);
+  }
+  for (const name of docs) {
+    const source = readText(join(dir, name));
+    checks += 1;
+    if (!/^#\s+\S/u.test(source.split(/\r?\n/u)[0] ?? "")) {
+      failures.push(`spec: docs/v2/${name} does not open with a level-1 heading`);
+    }
+    const targets = new Set([...source.matchAll(/\]\(\.\/([^)#?\s]+)\)/gu)].map((match) => match[1]));
+    for (const target of targets) {
+      checks += 1;
+      if (!existsSync(join(dir, target))) {
+        failures.push(`spec: docs/v2/${name} links to missing docs/v2/${target}`);
+      }
+    }
+  }
+  return checks;
 }
 
 function extractEndpointRows(pages) {
@@ -398,11 +733,13 @@ export async function validateRepo(options) {
   if (routes.size === 0) failures.push("routes: no implemented routes derived from server.ts");
 
   const openapiPath = join(root, "apps/docs/apis/openapi.yaml");
-  const openapi = existsSync(openapiPath)
-    ? deriveOpenApiOperations(readText(openapiPath))
-    : new Set();
+  const openapiSource = existsSync(openapiPath) ? readText(openapiPath) : "";
+  const openapi = openapiSource ? deriveOpenApiOperations(openapiSource) : new Set();
   checks += 1;
   if (openapi.size === 0) failures.push("openapi: no operations derived from apis/openapi.yaml");
+
+  checks += checkOpenApiSchemaParity(root, openapiSource, serverSource, failures);
+  checks += checkSpecDocs(root, failures);
 
   for (const row of extractEndpointRows(pages)) {
     checks += 1;
@@ -476,9 +813,25 @@ async function main() {
   }
   if (options.help) {
     process.stdout.write(
-      "usage: validate-docs.mjs [--live] [--root <repo>] [--timeout <ms>]\n" +
-        "offline by default; --live verifies $DOCS_URL/llms.txt and /llms-full.txt\n",
+      "usage: validate-docs.mjs [--live] [--root <repo>] [--test] [--timeout <ms>]\n" +
+        "offline by default; --test runs the bundled self-tests;\n" +
+        "--live verifies $DOCS_URL/llms.txt and /llms-full.txt\n",
     );
+    return;
+  }
+  if (options.test) {
+    const result = spawnSync(process.execPath, ["--test", join(SCRIPT_DIR, "validate-docs.test.mjs")], {
+      encoding: "utf8",
+      env: { ...process.env, VALIDATE_DOCS_SELF_TEST: "1" },
+      timeout: 600_000,
+    });
+    process.stdout.write(result.stdout ?? "");
+    if (result.stderr) process.stderr.write(result.stderr);
+    const passed = Number(/# pass (\d+)/u.exec(result.stdout ?? "")?.[1] ?? 0);
+    const skipped = Number(/# skipped (\d+)/u.exec(result.stdout ?? "")?.[1] ?? 0);
+    const failed = Number(/# fail (\d+)/u.exec(result.stdout ?? "")?.[1] ?? 0);
+    process.stdout.write(`self-test: ${passed} passed, ${skipped} skipped, ${failed} failed\n`);
+    process.exitCode = result.status === 0 ? 0 : 1;
     return;
   }
   let result;
