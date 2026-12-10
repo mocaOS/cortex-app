@@ -490,6 +490,10 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
               <option value="onedrive">OneDrive</option>
               <option value="sharepoint">SharePoint</option>
               <option value="youtube">YouTube</option>
+              <option value="notion">Notion</option>
+              <option value="slack">Slack</option>
+              <option value="s3">S3 / MinIO / R2</option>
+              <option value="linear">Linear</option>
               <option value="api">API</option>
             </select>
           </label>
@@ -924,7 +928,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
             </label>
           </div>
           <label class="field">
-            <span class="field__label">Reason (recorded in this receipt — the daemon signs <span class="mono">ttl_expired</span>)</span>
+            <span class="field__label">Operator note (optional — the daemon signs <span class="mono">ttl_expired</span>)</span>
             <input id="prune-reason" class="input" placeholder="quarterly retention sweep" autocomplete="off" spellcheck="false" />
           </label>
           <div class="toolbar">
@@ -965,7 +969,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
             </label>
             <div class="toolbar">
               <span id="sync-import-btn">
-                <button class="btn btn--accent" type="button" id="sync-import">Import &amp; merge bundle</button>
+                <button class="btn btn--accent" type="button" id="sync-import" data-requires-admin="true">Import &amp; merge bundle</button>
               </span>
             </div>
             <div id="sync-import-result" class="sync-result"></div>

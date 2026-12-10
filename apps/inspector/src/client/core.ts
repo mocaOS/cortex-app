@@ -204,15 +204,22 @@ export const CLIENT_CORE = `
 
   /**
    * Apply the capability gate to one module-owned control whose *visibility*
-   * the panel decides (e.g. "Enrich gaps" only while gaps exist). Disabled
-   * whenever the key cannot write; hidden unless both visible and writable.
+   * and module-specific disabled state the panel decides (e.g. "Enrich gaps"
+   * only while gaps exist and an LLM is configured).
    */
-  function applyWriteGate(node, visible) {
+  function applyWriteGate(node, visible, moduleDisabled) {
     if (!node) return node;
     node.setAttribute('data-requires-write', 'self');
     var allow = hasWriteCapability();
     var show = Boolean(visible) && allow;
-    node.disabled = !allow;
+    var lockedByModule = arguments.length >= 3
+      ? Boolean(moduleDisabled)
+      : Boolean(node.getAttribute && node.getAttribute('data-module-disabled') === 'true');
+    if (arguments.length >= 3 && node.setAttribute) {
+      if (lockedByModule) node.setAttribute('data-module-disabled', 'true');
+      else if (node.removeAttribute) node.removeAttribute('data-module-disabled');
+    }
+    node.disabled = !allow || lockedByModule;
     node.hidden = !show;
     if (show) node.removeAttribute('hidden');
     else node.setAttribute('hidden', 'hidden');
@@ -238,8 +245,16 @@ export const CLIENT_CORE = `
     for (var i = 0; i < nodes.length; i += 1) {
       var node = nodes[i];
       if (!node) continue;
+      if (node.getAttribute && node.getAttribute('data-requires-write') === 'self') {
+        var locked = node.getAttribute('data-module-disabled') === 'true';
+        node.disabled = !allow || locked;
+        if (!allow) {
+          node.hidden = true;
+          node.setAttribute('hidden', 'hidden');
+        }
+        continue;
+      }
       node.disabled = !allow;
-      if (node.getAttribute && node.getAttribute('data-requires-write') === 'self') continue;
       if (allow) {
         node.hidden = false;
         if (node.removeAttribute) node.removeAttribute('hidden');

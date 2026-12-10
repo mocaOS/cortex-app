@@ -2231,15 +2231,19 @@ describe("Documents view — multi-forge Git & connector plugins live DOM E2E", 
     ).json()) as JsonRecord;
     const livePlugins = live["plugins"] as JsonRecord[];
     expect(Array.isArray(livePlugins)).toBe(true);
-    // All nine built-in zero-dependency connectors are advertised, in id order.
+    // All thirteen built-in zero-dependency connectors are advertised, in id order.
     const liveIds = livePlugins.map((plugin) => String(plugin["id"] ?? ""));
     expect(liveIds).toEqual([
       "dropbox",
       "gdrive",
+      "linear",
       "nextcloud",
+      "notion",
       "onedrive",
       "paperless-ngx",
+      "s3",
       "sharepoint",
+      "slack",
       "web-crawl",
       "webdav",
       "youtube",
@@ -2815,6 +2819,9 @@ describe("governance surfaces — live daemon DOM E2E", () => {
     }
     harness.byId("tab-advanced").click();
     await harness.settle(6, 12);
+    // Sync import requires admin: a read-only key never sees it.
+    expect(harness.byId("sync-import").hidden).toBe(true);
+    expect(harness.byId("sync-import").disabled).toBe(true);
 
     // A write key scoped elsewhere: the control is visible, the daemon answers
     // 403, and the panel renders it inline without clearing the key.

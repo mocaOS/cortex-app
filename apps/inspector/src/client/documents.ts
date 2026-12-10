@@ -1313,7 +1313,8 @@ export const CLIENT_DOCUMENTS = `
     tier_d: 'TIER D',
     partial: 'PARTIAL',
     embedded: 'EMBEDDED',
-    basic: 'BASIC'
+    basic: 'BASIC',
+    skipped_low_signal: 'LOW-SIGNAL'
   };
 
   function docTierStatus(doc) {
@@ -1530,10 +1531,10 @@ export const CLIENT_DOCUMENTS = `
     docCoverageShowAction(action);
     if (action) {
       action.textContent = 'Enrich gaps';
-      action.disabled = !llmOn;
       action.title = llmOn
         ? 'Run Tier D LLM extraction for the ' + docCountLabel(n.unenriched) + ' remaining document' + (n.unenriched === 1 ? '' : 's') + ' in this scope.'
         : 'Configure CORTEX_INGEST_MODEL to enable Tier D LLM enrichment';
+      applyWriteGate(action, true, !llmOn);
     }
     if (hint) {
       hint.textContent = (n.skippedChunks > 0 ? docCountLabel(n.skippedChunks) + ' low-signal skipped · ' : '') +

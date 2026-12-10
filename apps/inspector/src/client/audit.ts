@@ -92,6 +92,11 @@ export const CLIENT_AUDIT = `
     var input = $('sync-bundle');
     if (!host || !input) return;
     clear(host);
+    if (typeof hasAdminCapability === 'function' && !hasAdminCapability()) {
+      host.appendChild(el('div', 'empty', 'ADMIN KEY REQUIRED TO IMPORT SYNC BUNDLES'));
+      notify('error', 'ADMIN KEY REQUIRED');
+      return;
+    }
     var text = String(input.value || '').trim();
     if (!text) {
       host.appendChild(el('div', 'empty', 'PASTE A PEER SYNCBUNDLE JSON FIRST'));
