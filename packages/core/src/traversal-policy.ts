@@ -17,11 +17,20 @@
  * policy past the hard bounds below. Exceeding a bound is a bug, never a tuning
  * choice:
  *
- *  - `MAX_POLICY_DEPTH = 3`     — graph hops walked per query,
+ *  - `MAX_POLICY_DEPTH = 4`     — graph hops walked per query,
  *  - `MAX_POLICY_BEAM = 16`     — frontier entities expanded per hop,
- *  - `MAX_HEAVY_ROUNDS = 3`     — Heavy Mode refinement rounds per query,
- *  - `MAX_HEAVY_LLM_CALLS = 3`  — model calls Heavy Mode may spend per query,
+ *  - `MAX_HEAVY_ROUNDS = 4`     — Heavy Mode refinement rounds per query,
+ *  - `MAX_HEAVY_LLM_CALLS = 4`  — model calls Heavy Mode may spend per query,
  *  - `MAX_EVIDENCE_BUDGET = 14` — evidence slots a query may fill.
+ *
+ * Wave 34 raised the depth/round/call ceiling from three to four. The old
+ * ceiling could not express a 4-hop chain at all: round 1 is the blind
+ * expansion pass and it consumes the first of only three calls, so
+ * `deep_mediated` could execute rounds 2 and 3 and never reach hop 4 — the
+ * measured 4-hop `allSupport5 = 6.3%`. The extra rung buys hop 4 and nothing
+ * else; `targeted_bridge` (depth 2, three rounds), `comparative_dual` (depth 2,
+ * two or three rounds) and `fast_single` (depth 1, zero rounds, zero calls) keep
+ * their lean schedules.
  *
  * Heavy Mode (arXiv:2612.05414) is the iterative half: each round reads what the
  * previous hop retrieved plus the typed subgraph edges that hop exposed, and
@@ -40,23 +49,25 @@
  */
 
 import {
+  hasNamedComparisonTargets,
   hasPossessiveOrChainedBridge,
   hasRelativeBridgeClause,
 } from "./confidence-router.ts";
 import type { QueryDecomposition } from "./decompose.ts";
+import { extractAnchorEntities } from "./decompose.ts";
 
 // ---------------------------------------------------------------------------
 // Hard bounds — exceeding any of these is a bug, never a tuning choice
 // ---------------------------------------------------------------------------
 
 /** Maximum graph hops a single query policy may walk. */
-export const MAX_POLICY_DEPTH = 3;
+export const MAX_POLICY_DEPTH = 4;
 /** Maximum frontier entities a single query policy may expand per hop. */
 export const MAX_POLICY_BEAM = 16;
 /** Maximum Heavy Mode refinement rounds a single query may run. */
-export const MAX_HEAVY_ROUNDS = 3;
+export const MAX_HEAVY_ROUNDS = 4;
 /** Maximum model calls Heavy Mode may spend on a single query. */
-export const MAX_HEAVY_LLM_CALLS = 3;
+export const MAX_HEAVY_LLM_CALLS = 4;
 /** Maximum evidence slots a single query may fill. */
 export const MAX_EVIDENCE_BUDGET = 14;
 
@@ -86,7 +97,7 @@ const EVIDENCE_LADDER: readonly number[] = [5, 8, 14];
 export type SeedQueryMode = "named_entity" | "paraphrase" | "global";
 
 /** Hard-bounded graph walk depth. */
-export type PolicyDepth = 1 | 2 | 3;
+export type PolicyDepth = 1 | 2 | 3 | 4;
 
 /** Hard-bounded frontier beam width. */
 export type PolicyBeamWidth = 4 | 8 | 16;
@@ -115,6 +126,23 @@ export interface TraversalPolicy {
   useSemanticGain: boolean;
   useCommunityIndex: boolean;
   reasonCode: string;
+  /**
+   * Comparison-only: the depth each *arm* walks its own head hop.
+   *
+   * A two-arm comparison must resolve both compared subjects before either arm
+   * is allowed to walk outward, so the head depth is the per-arm structural
+   * guard, never a global cap. Present only on `comparative_dual`.
+   */
+  armHeadDepth?: 2;
+  /**
+   * Comparison-only: reserve evidence slots for *every* compared arm instead of
+   * filling the budget by global score.
+   *
+   * Without it one arm's calibrated head evicts the other arm from the window,
+   * and a k-passage comparison is answered from a single arm. Present only on
+   * `comparative_dual` and always `true` there.
+   */
+  perArmSlots?: boolean;
 }
 
 /** Everything the policy chooser is allowed to look at. */
@@ -125,6 +153,14 @@ export interface ChoosePolicyInput {
   /** Escalation threshold; defaults to `0.55`. */
   tau?: number;
   isGlobal?: boolean;
+  /**
+   * Caller-asserted comparison intent (the router's comparative route).
+   *
+   * It only preempts {@link ChoosePolicyInput.isGlobal} when the query names
+   * two concrete compared subjects — a caller that flags a broad thematic
+   * question as both comparative and global keeps the synthesis route.
+   */
+  isComparison?: boolean;
   facetCount?: number;
   hasNamedEntities?: boolean;
   ambiguousSeedRatio?: number;
@@ -133,6 +169,15 @@ export interface ChoosePolicyInput {
 /** One Heavy Mode refinement round. */
 export interface HeavyRoundPlan {
   round: number;
+  /**
+   * Graph hop this round is evidence-conditioned against.
+   *
+   * Round 1 is the blind expansion pass (hop 1: the question's own anchors);
+   * round N reads the passages and typed edges the previous hop retrieved and
+   * names the bridge entity of hop N. A 4-hop chain therefore needs round 4,
+   * which only exists when the policy plans four rounds.
+   */
+  targetHopLayer: number;
   maxQueries: number;
   useResidualGate: boolean;
   includeSubgraphEdges: boolean;
@@ -252,6 +297,16 @@ export function clampTraversalPolicy(policy: TraversalPolicy): TraversalPolicy {
       ? policy.reasonCode
       : "unknown";
 
+  // Comparison metadata is carried through only in its legal form: a per-arm
+  // head depth of exactly 2 on a policy that actually walks two hops, and the
+  // per-arm slot reservation flag. Anything else is dropped, so a malformed
+  // policy (`JSON.parse`, a tuning hook) can never claim a comparison shape it
+  // does not provision.
+  const comparativeMetadata =
+    policy.armHeadDepth === 2 && maxDepth >= 2
+      ? { armHeadDepth: 2 as const, ...(policy.perArmSlots === true ? { perArmSlots: true } : {}) }
+      : {};
+
   return {
     profile: policy.profile,
     seedQueryMode: policy.seedQueryMode,
@@ -264,6 +319,7 @@ export function clampTraversalPolicy(policy: TraversalPolicy): TraversalPolicy {
     useSemanticGain: policy.useSemanticGain === true,
     useCommunityIndex: policy.useCommunityIndex === true,
     reasonCode,
+    ...comparativeMetadata,
   };
 }
 
@@ -314,21 +370,73 @@ function makePolicy(
   });
 }
 
+/** Distinct compared subjects named by the decomposition and the query text. */
+function comparisonTargetCount(
+  query: string,
+  decomposition: QueryDecomposition | undefined,
+): number {
+  const seen = new Set<string>();
+  for (const anchor of [
+    ...(decomposition?.anchorEntities ?? []),
+    ...extractAnchorEntities(query),
+  ]) {
+    const value = collapse(anchor).toLowerCase();
+    if (value.length > 0) seen.add(value);
+  }
+  return seen.size;
+}
+
+/**
+ * The two-arm comparison policy.
+ *
+ * Depth 2 / beam 8 / full 14-slot budget, with the per-arm metadata an executor
+ * needs to give *both* compared subjects a head slot (`armHeadDepth`,
+ * `perArmSlots`). Round schedule stays conditional: two rounds answer an
+ * unambiguous pair, while an ambiguous seed or `confidence < 0.35` plans the
+ * third round so each arm can walk hop-1 → hop-2 over typed subgraph edges.
+ * The comparison keeps this lean schedule even after Wave 34 raised the hard
+ * ceiling to four: an extra round here would spend a call on an arm that has
+ * already been resolved, not on a deeper hop.
+ */
+function comparativePolicy(confidence: number, ambiguousSeedRatio: number): TraversalPolicy {
+  const needsArmTwoHopTwo = ambiguousSeedRatio > 0 || confidence < 0.35;
+  const rounds = needsArmTwoHopTwo ? 3 : 2;
+  return clampTraversalPolicy({
+    ...makePolicy(
+      "comparative_dual",
+      "named_entity",
+      2,
+      8,
+      true,
+      14,
+      rounds,
+      rounds,
+      true,
+      false,
+      "escalated:comparative_dual",
+    ),
+    armHeadDepth: 2,
+    perArmSlots: true,
+  });
+}
+
 /**
  * Maps one query to the smallest sufficient MOSAIC policy.
  *
  * Routing order, first match wins:
  *
  *  1. flat fast path (`confidence >= tau`),
- *  2. explicit global-synthesis flag (`isGlobal === true`),
- *  3. nested multi-hop chain (deep mediated, else targeted bridge),
- *  4. two-arm comparison (two rounds when unambiguous, three when the seed is
+ *  2. a comparative question that names two concrete compared subjects
+ *     (two inference arms, so it outranks the global flag),
+ *  3. explicit global-synthesis flag (`isGlobal === true`),
+ *  4. nested multi-hop chain (deep mediated, else targeted bridge),
+ *  5. two-arm comparison (two rounds when unambiguous, three when the seed is
  *     ambiguous or confidence is below `0.35`),
- *  5. global cue wording,
- *  6. a structural mediated bridge clause (relative clause, possessive or "of"
+ *  6. global cue wording,
+ *  7. a structural mediated bridge clause (relative clause, possessive or "of"
  *     chain) — a chain by syntax, so it outranks the facet count,
- *  7. a many-facet question,
- *  8. named-entity bridge, then paraphrase bridge.
+ *  8. a many-facet question,
+ *  9. named-entity bridge, then paraphrase bridge.
  *
  * The decomposition shape outranks the facet count, because facet count is a
  * *breadth* signal and a long chain is by construction broad: a 3-hop question
@@ -388,7 +496,31 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
     );
   }
 
-  // 2. Explicitly flagged global / thematic synthesis: community summaries
+  // 2. A comparative question that names *both* compared subjects: two
+  // inference arms that must each be retrieved independently. This rung sits
+  // above the explicit global flag on purpose. The router folds the synthesis
+  // cue into `isGlobal`, and the compound-question cue fires on a two-part
+  // comparison ("How did the two Aurel scanners compare after qualification,
+  // and what did the first Node-3 silicon run show?"), so `global_synthesis`
+  // used to claim 7 of 10 comparative questions — the community summaries then
+  // displaced the second arm from the window. The rung only applies when the
+  // query itself names two distinct compared targets (or the caller asserts
+  // comparison intent over a decomposition that carries two arms); a broad
+  // thematic question that merely says "compare the approaches overall" names
+  // none and keeps the synthesis route below, and a one-target "compare" keeps
+  // its chain/bridge route because there is no second arm to reserve.
+  const comparativeWithTargets =
+    hasNamedComparisonTargets(query) ||
+    (input.isComparison === true && comparisonTargetCount(query, decomposition) >= 2);
+  if (comparativeWithTargets) {
+    const comparativeSeedRatio = Math.max(
+      0,
+      Math.min(1, finiteOr(input.ambiguousSeedRatio, 0)),
+    );
+    return comparativePolicy(confidence, comparativeSeedRatio);
+  }
+
+  // 3. Explicitly flagged global / thematic synthesis: community summaries
   // plus the widest walk. The caller's own signal outranks the decomposition
   // shape, so a comparison or a nested chain cannot claim a global question.
   // Three rounds: one expansion pass plus at most two evidence-conditioned
@@ -412,21 +544,22 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
     );
   }
 
-  // 3. Nested multi-hop chain: the chain length decides, never the facet count.
+  // 4. Nested multi-hop chain: the chain length decides, never the facet count.
   // Three or more sub-queries (or a chain the router is unsure about) needs the
-  // full mediated walk — three Heavy Mode rounds, community summaries off.
+  // full mediated walk — four Heavy Mode rounds (the expansion pass plus three
+  // evidence-conditioned hops, so hop 4 is reachable), community summaries off.
   if (decomposition?.kind === "nested_multihop") {
     const hops = decomposition.subQueries?.length ?? 0;
     if (hops >= 3 || confidence < 0.45) {
       return makePolicy(
         "deep_mediated",
         "named_entity",
-        3,
+        4,
         16,
         true,
         14,
-        3,
-        3,
+        4,
+        4,
         true,
         false,
         "escalated:deep_mediated",
@@ -451,12 +584,13 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
     );
   }
 
-  // 4. Two named arms that must each be retrieved independently. Branch 2 has
-  // already claimed every explicitly flagged global question, so a comparison
-  // reaching this point is never a synthesis request. The evidence budget is
-  // the full 14 because it caps facet selection at `min(k, budget)`: an
-  // 8-slot budget silently truncated a k=10 cross-document comparison to eight
-  // candidate passages *before* the facet selector ever saw the tenth.
+  // 5. Two named arms that must each be retrieved independently. Branch 2 has
+  // already claimed any comparative query with two concrete targets and branch 3
+  // every explicitly flagged global question, so a comparison reaching this
+  // point is a decomposition-only two-arm shape. The evidence budget is the full
+  // 14 because it caps facet selection at `min(k, budget)`: an 8-slot budget
+  // silently truncated a k=10 cross-document comparison to eight candidate
+  // passages *before* the facet selector ever saw the tenth.
   //
   // Round schedule: two arms at two hops each is a four-hop comparison
   // ("which film has the director who was born earlier, A or B?") and round 1
@@ -469,30 +603,18 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
   // the semantic-gain graph). A comparison the router is already confident
   // about keeps the two-round minimum: the bounds are the limit, never the
   // profile, but an unambiguous two-arm question needs no unconditional third
-  // model call.
+  // model call. Both schedules carry `armHeadDepth: 2` / `perArmSlots: true`, so
+  // an executor reserves a slot for each arm instead of letting the sharper arm
+  // evict the other.
   if (decomposition?.kind === "comparison") {
     const ambiguousSeedRatio = Math.max(
       0,
       Math.min(1, finiteOr(input.ambiguousSeedRatio, 0)),
     );
-    const needsArmTwoHopTwo = ambiguousSeedRatio > 0 || confidence < 0.35;
-    const rounds = needsArmTwoHopTwo ? 3 : 2;
-    return makePolicy(
-      "comparative_dual",
-      "named_entity",
-      2,
-      8,
-      true,
-      14,
-      rounds,
-      rounds,
-      true,
-      false,
-      "escalated:comparative_dual",
-    );
+    return comparativePolicy(confidence, ambiguousSeedRatio);
   }
 
-  // 5. Global cue wording on a non-chain question: community summaries plus the
+  // 6. Global cue wording on a non-chain question: community summaries plus the
   // widest walk. Cue wording is a *topic* signal about the whole corpus rather
   // than a structural one, so it keeps outranking the bridge test below (a
   // synthesis question may describe a chain merely as its subject).
@@ -512,7 +634,7 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
     );
   }
 
-  // 6. Structural mediated bridge clause on a non-chain question: a relative
+  // 7. Structural mediated bridge clause on a non-chain question: a relative
   // clause ("the award that the director of film X won", "the country that X is
   // a citizen of") or a possessive / "of" relation chain ("the studio's founder
   // … educated", "the birthplace of the director of X") names a second hop the
@@ -520,9 +642,10 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
   // count: a hidden 2–4 hop bridge carries three or more facets *because* the
   // chain is broad, and routing it to `global_synthesis` pulled unrelated
   // community summaries into the top-5 instead of following the bridge. The
-  // mediated chain policy is the one that spends three Heavy Mode rounds on it.
-  // (A decomposed `nested_multihop` already claimed branch 3, and an explicit
-  // `isGlobal` claimed branch 2, so neither can reach this point.)
+  // mediated chain policy is the one that spends four Heavy Mode rounds and
+  // walks four hops on it, so the unstated hop 4 is reachable at all.
+  // (A decomposed `nested_multihop` already claimed branch 4, and an explicit
+  // `isGlobal` claimed branch 3, so neither can reach this point.)
   if (
     hasRelativeBridgeClause(input.query) ||
     hasPossessiveOrChainedBridge(input.query)
@@ -530,23 +653,23 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
     return makePolicy(
       "deep_mediated",
       "named_entity",
-      3,
+      4,
       16,
       true,
       14,
-      3,
-      3,
+      4,
+      4,
       true,
       false,
       "escalated:deep_mediated",
     );
   }
 
-  // 7. A question with three or more independent facets and no bridge
+  // 8. A question with three or more independent facets and no bridge
   // structure: community summaries plus the widest walk. This profile carries
-  // the same depth 3 / beam 16 / budget 14 / three-round schedule as
-  // `deep_mediated`, but it reads the community index, so it is only safe for a
-  // genuinely broad question.
+  // the same depth 3 / beam 16 / budget 14 / three-round schedule as the
+  // pre-Wave-34 mediated profile, but it reads the community index, so it is
+  // only safe for a genuinely broad question — a chain keeps the deeper walk.
   if (facetCount >= 3) {
     return makePolicy(
       "global_synthesis",
@@ -648,16 +771,19 @@ function plansTypedEdges(policy: TraversalPolicy): boolean {
  * round cap ({@link MAX_HEAVY_ROUNDS}), the policy's model-call budget (one call
  * per round) and the hard call cap ({@link MAX_HEAVY_LLM_CALLS}). A
  * `fast_single` policy therefore plans zero rounds, and no combination can plan
- * more than three model calls. Every planned round keeps the residual gate and
+ * more than four model calls. Every planned round keeps the residual gate and
  * the no-new-evidence stop: a round that adds nothing ends the chain instead of
  * looping.
  *
  * Round `1` is the expansion pass (the caller's decomposer names the sub-queries
  * from the question alone); rounds `2..N` are the *evidence-conditioned* rounds
- * that read the previous hop's passages plus their typed edges. A policy
- * therefore needs `heavyRounds >= 2` to run at least one evidence-conditioned
- * round — the reason the paraphrase bridge, which used to plan a single
- * `round: 1`, planned a round that could never execute.
+ * that read the previous hop's passages plus their typed edges and name the next
+ * unseen bridge entity. Round N is therefore evidence-conditioned against hop N
+ * (`targetHopLayer`), so a `deep_mediated` policy that plans four rounds reaches
+ * hop 4 (round 4 reads round 3's top passages and resolves the last bridge
+ * entity / final target). A policy needs `heavyRounds >= 2` to run at least one
+ * evidence-conditioned round — the reason the paraphrase bridge, which used to
+ * plan a single `round: 1`, planned a round that could never execute.
  */
 export function planHeavyRounds(policy: TraversalPolicy): HeavyRoundPlan[] {
   const clamped = clampTraversalPolicy(policy);
@@ -675,6 +801,7 @@ export function planHeavyRounds(policy: TraversalPolicy): HeavyRoundPlan[] {
   for (let round = 1; round <= rounds; round += 1) {
     plans.push({
       round,
+      targetHopLayer: Math.min(round, MAX_POLICY_DEPTH),
       maxQueries: roundQueryQuota(clamped.beamWidth, clamped.evidenceBudget, round),
       useResidualGate: true,
       includeSubgraphEdges,

@@ -259,7 +259,8 @@ describe("IRCoT follow-up contract", () => {
     expect(system).toContain("IRCoT");
     expect(system).toContain("[Entity A] --(PREDICATE)--> [Entity B]");
     expect(system).toContain("intermediate bridge entity");
-    expect(system).toContain("Entity1 -> Entity2 -> Entity3 -> Answer");
+    // Wave 34: the reasoning trace hint covers up to four hops.
+    expect(system).toContain("Entity1 -> Entity2 -> Entity3 -> Entity4 -> Answer");
     expect(system).toContain("1-3 concise, entity-anchored");
     expect(system).toContain('"who directed the film?"');
     expect(system).toContain('"what is the date?"');
@@ -283,9 +284,11 @@ describe("IRCoT follow-up contract", () => {
     const user = wire.calls[0]!.user;
     expect(user).toContain("Typed graph edges:");
     expect(user).toContain("[Museum of Crypto Art] --(FOUNDED_BY)--> [Colborn Bell]");
-    // One snippet slot is reserved for the edge list, so the third prose
-    // snippet is the one that falls out of the window.
-    expect(user).not.toContain("Crypto notes");
+    // Wave 34: the typed edge block has its own 1,200-char budget, so it no
+    // longer consumes a prose slot. All three prose snippets survive (the
+    // window is five snippets), whereas the old HOP1_SNIPPET_LIMIT = 3 minus the
+    // edge block dropped the third one.
+    expect(user).toContain("Crypto notes");
   });
 
   test("think blocks and markdown fences are stripped before JSON parsing", async () => {

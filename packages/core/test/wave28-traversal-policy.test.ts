@@ -17,9 +17,10 @@
  *    (`round >= 2`, round 1 being the expansion pass); the two-arm comparison is
  *    the one conditional schedule (two rounds when unambiguous, three when the
  *    seed is ambiguous or confidence is below `0.35`),
- *  - `planHeavyRounds` emits `heavy_round:1..N` and can never plan more than
- *    three model calls; every planned round of a graph-reading policy carries
- *    the typed edge list, including the paraphrase bridge,
+ *  - `planHeavyRounds` emits `heavy_round:1..N`, and since Wave 34 that is up
+ *    to four model calls (`deep_mediated` reaches hop 4); every planned round
+ *    of a graph-reading policy carries the typed edge list, including the
+ *    paraphrase bridge,
  *  - `serializeTypedSubgraph` has one exact line format, deterministic ordering,
  *    sanitized quotes and a hard character budget,
  *  - `buildHeavyRoundPrompt` fences snippets + the edge list as untrusted data,
@@ -83,12 +84,12 @@ function maxedPolicy(overrides: Partial<TraversalPolicy> = {}): TraversalPolicy 
   return {
     profile: "deep_mediated",
     seedQueryMode: "named_entity",
-    maxDepth: 3,
+    maxDepth: MAX_POLICY_DEPTH,
     beamWidth: 16,
     useConnector: true,
     evidenceBudget: 14,
-    heavyRounds: 3,
-    maxLlmCalls: 3,
+    heavyRounds: MAX_HEAVY_ROUNDS,
+    maxLlmCalls: MAX_HEAVY_LLM_CALLS,
     useSemanticGain: true,
     useCommunityIndex: false,
     reasonCode: "test:maxed",
@@ -134,10 +135,12 @@ function routedPolicies(): Array<{ label: string; policy: TraversalPolicy }> {
 
 describe("wave28 traversal policy: hard bounds", () => {
   test("bound constants are the spec literals", () => {
-    expect(MAX_POLICY_DEPTH).toBe(3);
+    // Wave 34: the depth/round/call ceiling rose 3 -> 4 so a 4-hop chain can
+    // execute round 4 (round 1 is the expansion pass and consumes a call).
+    expect(MAX_POLICY_DEPTH).toBe(4);
     expect(MAX_POLICY_BEAM).toBe(16);
-    expect(MAX_HEAVY_ROUNDS).toBe(3);
-    expect(MAX_HEAVY_LLM_CALLS).toBe(3);
+    expect(MAX_HEAVY_ROUNDS).toBe(4);
+    expect(MAX_HEAVY_LLM_CALLS).toBe(4);
     expect(MAX_EVIDENCE_BUDGET).toBe(14);
   });
 
@@ -178,7 +181,7 @@ describe("wave28 traversal policy: escalation provisioning", () => {
   test("every routed policy sits on its ladders and inside every hard bound", () => {
     for (const { label, policy } of routedPolicies()) {
       expectBounded(policy);
-      expect([1, 2, 3]).toContain(policy.maxDepth);
+      expect([1, 2, 3, 4]).toContain(policy.maxDepth);
       expect([4, 8, 16]).toContain(policy.beamWidth);
       expect([5, 8, 14]).toContain(policy.evidenceBudget);
       expect(policy.heavyRounds).toBeLessThanOrEqual(policy.maxLlmCalls);
@@ -256,18 +259,24 @@ describe("wave28 traversal policy: escalation provisioning", () => {
     expect(deep.useConnector).toBe(true);
     expect(bridge.useConnector).toBe(true);
     expect(paraphrase.useConnector).toBe(false);
+    // `deep_mediated` spends the full four (expansion + hop 2/3/4); the named
+    // bridge keeps its lean three-round schedule after the Wave 34 ceiling rise.
     expect(deep.heavyRounds).toBe(MAX_HEAVY_ROUNDS);
-    expect(bridge.heavyRounds).toBe(MAX_HEAVY_ROUNDS);
+    expect(bridge.heavyRounds).toBe(3);
     expect(deep.maxLlmCalls).toBe(MAX_HEAVY_LLM_CALLS);
-    expect(bridge.maxLlmCalls).toBe(MAX_HEAVY_LLM_CALLS);
+    expect(bridge.maxLlmCalls).toBe(3);
     expect(paraphrase.heavyRounds).toBe(2);
     expect(paraphrase.maxLlmCalls).toBe(2);
   });
 
-  test("deep_mediated and global_synthesis stay at the widest walk", () => {
+  test("deep_mediated walks the widest depth, global_synthesis keeps its three-hop walk", () => {
     for (const { policy } of routedPolicies()) {
       if (policy.profile !== "deep_mediated" && policy.profile !== "global_synthesis") continue;
-      expect(policy.maxDepth).toBe(MAX_POLICY_DEPTH);
+      // Wave 34: only the mediated chain needs hop 4; corpus synthesis still
+      // reads community summaries at three hops and three rounds.
+      expect(policy.maxDepth).toBe(
+        policy.profile === "deep_mediated" ? MAX_POLICY_DEPTH : 3,
+      );
       expect(policy.beamWidth).toBe(MAX_POLICY_BEAM);
       expect(policy.evidenceBudget).toBe(MAX_EVIDENCE_BUDGET);
       expect(policy.useConnector).toBe(true);
@@ -296,11 +305,13 @@ describe("wave28 traversal policy: clampTraversalPolicy", () => {
       maxLlmCalls: 7,
     } as unknown as TraversalPolicy;
     const clamped = clampTraversalPolicy(wild);
-    expect(clamped.maxDepth).toBe(3);
+    expect(clamped.maxDepth).toBe(MAX_POLICY_DEPTH);
     expect(clamped.beamWidth).toBe(16);
     expect(clamped.evidenceBudget).toBe(14);
-    expect(clamped.heavyRounds).toBe(3);
-    expect(clamped.maxLlmCalls).toBe(3);
+    expect(clamped.heavyRounds).toBe(MAX_HEAVY_ROUNDS);
+    expect(clamped.maxLlmCalls).toBe(MAX_HEAVY_LLM_CALLS);
+    // Wave 34 raised every one of those ceilings to 4.
+    expect([clamped.maxDepth, clamped.heavyRounds, clamped.maxLlmCalls]).toEqual([4, 4, 4]);
     expectBounded(clamped);
   });
 
@@ -318,9 +329,9 @@ describe("wave28 traversal policy: clampTraversalPolicy", () => {
       wantCalls: number;
     }> = [
       { beam: 5, budget: 6, depth: 0, rounds: -2, calls: -1, wantBeam: 4, wantBudget: 5, wantDepth: 1, wantRounds: 0, wantCalls: 0 },
-      { beam: 15, budget: 13, depth: 2, rounds: 2, calls: 7, wantBeam: 8, wantBudget: 8, wantDepth: 2, wantRounds: 2, wantCalls: 3 },
-      { beam: 0, budget: 1, depth: 3, rounds: 9, calls: 9, wantBeam: 4, wantBudget: 5, wantDepth: 3, wantRounds: 3, wantCalls: 3 },
-      { beam: 1000, budget: 1000, depth: 4, rounds: 4, calls: 4, wantBeam: 16, wantBudget: 14, wantDepth: 3, wantRounds: 3, wantCalls: 3 },
+      { beam: 15, budget: 13, depth: 2, rounds: 2, calls: 7, wantBeam: 8, wantBudget: 8, wantDepth: 2, wantRounds: 2, wantCalls: 4 },
+      { beam: 0, budget: 1, depth: 3, rounds: 9, calls: 9, wantBeam: 4, wantBudget: 5, wantDepth: 3, wantRounds: 4, wantCalls: 4 },
+      { beam: 1000, budget: 1000, depth: 4, rounds: 4, calls: 4, wantBeam: 16, wantBudget: 14, wantDepth: 4, wantRounds: 4, wantCalls: 4 },
     ];
     for (const entry of cases) {
       const clamped = clampTraversalPolicy({
@@ -480,7 +491,13 @@ describe("wave28 traversal policy: global synthesis", () => {
 });
 
 describe("wave28 traversal policy: comparative dual", () => {
-  /** The unambiguous two-round provisioning both arms share at depth 2. */
+  /**
+   * The unambiguous two-round provisioning both arms share at depth 2.
+   *
+   * Wave 34 adds the per-arm metadata (`armHeadDepth: 2`, `perArmSlots: true`)
+   * so an executor reserves a slot for each compared arm instead of letting the
+   * sharper arm evict the other from the window.
+   */
   const baseComparative: TraversalPolicy = {
     profile: "comparative_dual",
     seedQueryMode: "named_entity",
@@ -493,6 +510,8 @@ describe("wave28 traversal policy: comparative dual", () => {
     useSemanticGain: true,
     useCommunityIndex: false,
     reasonCode: "escalated:comparative_dual",
+    armHeadDepth: 2,
+    perArmSlots: true,
   };
 
   test("an unambiguous comparison routes to comparative_dual with two rounds", () => {
@@ -518,10 +537,12 @@ describe("wave28 traversal policy: comparative dual", () => {
       decomposition: COMPARISON,
       ambiguousSeedRatio: 0.5,
     });
+    // The comparison keeps its lean three-round schedule: Wave 34 raised the
+    // *hard* ceiling to 4 for mediated chains, not the comparison arm budget.
     expect(ambiguous).toEqual({
       ...baseComparative,
-      heavyRounds: MAX_HEAVY_ROUNDS,
-      maxLlmCalls: MAX_HEAVY_LLM_CALLS,
+      heavyRounds: 3,
+      maxLlmCalls: 3,
     });
     expect(ambiguous.heavyRounds).toBe(3);
     expect(ambiguous.maxLlmCalls).toBe(3);
@@ -544,8 +565,8 @@ describe("wave28 traversal policy: comparative dual", () => {
     });
     expect(lowConfidence).toEqual({
       ...baseComparative,
-      heavyRounds: MAX_HEAVY_ROUNDS,
-      maxLlmCalls: MAX_HEAVY_LLM_CALLS,
+      heavyRounds: 3,
+      maxLlmCalls: 3,
     });
     expect(planHeavyRounds(lowConfidence).map((plan) => plan.round)).toEqual([1, 2, 3]);
   });
@@ -632,12 +653,12 @@ describe("wave28 traversal policy: deep mediated", () => {
   const expected: TraversalPolicy = {
     profile: "deep_mediated",
     seedQueryMode: "named_entity",
-    maxDepth: 3,
+    maxDepth: 4,
     beamWidth: 16,
     useConnector: true,
     evidenceBudget: 14,
-    heavyRounds: 3,
-    maxLlmCalls: 3,
+    heavyRounds: 4,
+    maxLlmCalls: 4,
     useSemanticGain: true,
     useCommunityIndex: false,
     reasonCode: "escalated:deep_mediated",
@@ -666,12 +687,12 @@ describe("wave28 traversal policy: routing precedence", () => {
   const deepMediated: TraversalPolicy = {
     profile: "deep_mediated",
     seedQueryMode: "named_entity",
-    maxDepth: 3,
+    maxDepth: 4,
     beamWidth: 16,
     useConnector: true,
     evidenceBudget: 14,
-    heavyRounds: 3,
-    maxLlmCalls: 3,
+    heavyRounds: 4,
+    maxLlmCalls: 4,
     useSemanticGain: true,
     useCommunityIndex: false,
     reasonCode: "escalated:deep_mediated",
@@ -704,8 +725,8 @@ describe("wave28 traversal policy: routing precedence", () => {
       hasNamedEntities: true,
     });
     expect(policy).toEqual(deepMediated);
-    expect(policy.heavyRounds).toBe(3);
-    expect(policy.maxLlmCalls).toBe(3);
+    expect(policy.heavyRounds).toBe(4);
+    expect(policy.maxLlmCalls).toBe(4);
     expect(policy.useCommunityIndex).toBe(false);
   });
 
@@ -717,7 +738,7 @@ describe("wave28 traversal policy: routing precedence", () => {
       facetCount: 8,
     });
     expect(policy).toEqual(deepMediated);
-    expect(policy.maxDepth).toBe(3);
+    expect(policy.maxDepth).toBe(4);
     expect(policy.beamWidth).toBe(16);
   });
 
@@ -730,7 +751,8 @@ describe("wave28 traversal policy: routing precedence", () => {
     });
     expect(policy.profile).toBe("targeted_bridge");
     expect(policy.seedQueryMode).toBe("named_entity");
-    expect(policy.heavyRounds).toBe(MAX_HEAVY_ROUNDS);
+    // A short chain keeps the lean three-round bridge schedule.
+    expect(policy.heavyRounds).toBe(3);
     expect(policy.evidenceBudget).toBe(MAX_EVIDENCE_BUDGET);
     expect(policy.useCommunityIndex).toBe(false);
   });
@@ -796,12 +818,12 @@ describe("wave28 traversal policy: structural bridge outranks the facet count", 
   const deepMediated: TraversalPolicy = {
     profile: "deep_mediated",
     seedQueryMode: "named_entity",
-    maxDepth: 3,
+    maxDepth: 4,
     beamWidth: 16,
     useConnector: true,
     evidenceBudget: 14,
-    heavyRounds: 3,
-    maxLlmCalls: 3,
+    heavyRounds: 4,
+    maxLlmCalls: 4,
     useSemanticGain: true,
     useCommunityIndex: false,
     reasonCode: "escalated:deep_mediated",
@@ -883,11 +905,11 @@ describe("wave28 traversal policy: structural bridge outranks the facet count", 
       decomposition: PLAIN,
     });
     expect(policy).toEqual(deepMediated);
-    // Three rounds, every one of them carrying the typed edge list, so the
-    // unstated hop-2 is planned rather than truncated to a depth-2 bridge.
+    // Four rounds, every one of them carrying the typed edge list, so the
+    // unstated hop-2/3/4 are planned rather than truncated to a depth-2 bridge.
     const plans = planHeavyRounds(policy);
-    expect(plans.map((plan) => plan.round)).toEqual([1, 2, 3]);
-    expect(plans.map((plan) => plan.includeSubgraphEdges)).toEqual([true, true, true]);
+    expect(plans.map((plan) => plan.round)).toEqual([1, 2, 3, 4]);
+    expect(plans.map((plan) => plan.includeSubgraphEdges)).toEqual([true, true, true, true]);
   });
 
   test("a hidden bridge stays mediated at every facet count", () => {
@@ -998,8 +1020,10 @@ describe("wave28 traversal policy: targeted bridge and paraphrase", () => {
     expect(policy.maxDepth).toBe(2);
     expect(policy.beamWidth).toBe(8);
     expect(policy.evidenceBudget).toBe(MAX_EVIDENCE_BUDGET);
-    expect(policy.heavyRounds).toBe(MAX_HEAVY_ROUNDS);
-    expect(policy.maxLlmCalls).toBe(MAX_HEAVY_LLM_CALLS);
+    // The named bridge keeps three rounds (expansion + hop 2 + hop 3); Wave 34
+    // only spent the fourth rung on the deeper `deep_mediated` profile.
+    expect(policy.heavyRounds).toBe(3);
+    expect(policy.maxLlmCalls).toBe(3);
     expect(policy.useConnector).toBe(true);
     expect(policy.useSemanticGain).toBe(true);
     // Round 1 is expansion; rounds 2 and 3 are evidence-conditioned and both
@@ -1050,11 +1074,19 @@ describe("wave28 traversal policy: planHeavyRounds", () => {
     expect(planHeavyRounds(choosePolicy({ query: "Who directed Film A?", confidence: 0.9 }))).toEqual([]);
   });
 
-  test("deep_mediated plans heavy_round:1..3 with the residual gate and edges", () => {
+  test("deep_mediated plans heavy_round:1..4 with the residual gate and edges", () => {
     const policy = choosePolicy({ query: "nested chain", confidence: 0.2, decomposition: NESTED_DEEP });
     const plans = planHeavyRounds(policy);
-    expect(plans.map((plan) => plan.round)).toEqual([1, 2, 3]);
-    expect(plans.map((plan) => plan.reasonCode)).toEqual(["heavy_round:1", "heavy_round:2", "heavy_round:3"]);
+    expect(plans.map((plan) => plan.round)).toEqual([1, 2, 3, 4]);
+    expect(plans.map((plan) => plan.reasonCode)).toEqual([
+      "heavy_round:1",
+      "heavy_round:2",
+      "heavy_round:3",
+      "heavy_round:4",
+    ]);
+    // Round N is evidence-conditioned against hop N: round 4 is what makes the
+    // fourth hop reachable at all.
+    expect(plans.map((plan) => plan.targetHopLayer)).toEqual([1, 2, 3, 4]);
     for (const plan of plans) {
       expect(plan.useResidualGate).toBe(true);
       expect(plan.includeSubgraphEdges).toBe(true);
@@ -1063,7 +1095,7 @@ describe("wave28 traversal policy: planHeavyRounds", () => {
       expect(plan.maxQueries).toBeLessThanOrEqual(policy.beamWidth);
       expect(plan.maxQueries).toBeLessThanOrEqual(policy.evidenceBudget);
     }
-    expect(plans.map((plan) => plan.maxQueries)).toEqual([14, 8, 5]);
+    expect(plans.map((plan) => plan.maxQueries)).toEqual([14, 8, 5, 4]);
     expect(plans.length).toBeLessThanOrEqual(MAX_HEAVY_LLM_CALLS);
   });
 
@@ -1102,7 +1134,7 @@ describe("wave28 traversal policy: planHeavyRounds", () => {
     expect(plans[0]?.round).toBe(1);
   });
 
-  test("planned rounds never exceed three calls, whatever the policy says", () => {
+  test("planned rounds never exceed four calls, whatever the policy says", () => {
     const combos: Array<[number, number]> = [
       [0, 0],
       [1, 0],
@@ -1122,7 +1154,7 @@ describe("wave28 traversal policy: planHeavyRounds", () => {
   test("round planning is pure: two calls return equal plans", () => {
     const policy = maxedPolicy();
     expect(planHeavyRounds(policy)).toEqual(planHeavyRounds(policy));
-    expect(policy.heavyRounds).toBe(3);
+    expect(policy.heavyRounds).toBe(MAX_HEAVY_ROUNDS);
   });
 });
 
@@ -1352,7 +1384,8 @@ describe("wave28 traversal policy: buildHeavyRoundPrompt", () => {
     const high = buildHeavyRoundPrompt({ query: "q", round: 9, maxRounds: 2, snippets: [] });
     expect(high.user).toContain("Heavy round 2 of 2.");
     const low = buildHeavyRoundPrompt({ query: "q", round: 0, maxRounds: 9, snippets: [] });
-    expect(low.user).toContain("Heavy round 1 of 3.");
+    // `maxRounds` clamps to the Wave 34 hard cap of four.
+    expect(low.user).toContain("Heavy round 1 of 4.");
   });
 
   test("snippets are capped at the evidence budget", () => {

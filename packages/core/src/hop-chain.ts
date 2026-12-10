@@ -17,6 +17,16 @@
  * 2. **SHREK** (arXiv:2611.35414) — joint 2-hop passage-chain scoring: one
  *    cross-encoder call over the concatenation `p1 (+) p2`, strictly depth 2.
  *
+ * Two gold-free structural helpers ride along for the deep (3- and 4-hop)
+ * multi-hop pass, both pure and zero-LLM:
+ *
+ * 3. {@link computeSetFragmentation} — WikiSetRisk (arXiv:2612.09466)
+ *    structural fragmentation of one selected set: an answer set whose internal
+ *    edges do not even span it cannot support a compositional claim.
+ * 4. {@link reserveHopLayerSlots} — ROPE-style hop-layer slot reservation: one
+ *    slot per present hop layer before filling by global score, so hop 1 can
+ *    never evict hop 3 / hop 4 from a five-slot window.
+ *
  * GPU latency discipline (Gate G7): the lemma-1 bridged-`p2` documents and the
  * SHREK joint documents are packed into **one** `rerank` call of `2 * M`
  * documents (`M <= 2 * k`), so the whole lift costs a single HTTP round-trip
@@ -180,6 +190,159 @@ function clamp01(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
   if (value >= 1) return 1;
   return value;
+}
+
+// ---------------------------------------------------------------------------
+// Gold-free structural fragmentation (WikiSetRisk, arXiv:2612.09466)
+// ---------------------------------------------------------------------------
+
+/** One undirected relation between two selected documents. */
+export interface FragmentingEdge {
+  from: string;
+  to: string;
+}
+
+/** Structural fragmentation of one selected document set. */
+export interface SetFragmentation {
+  /** `0` for a connected set, `1` for a set with no internal edge at all. */
+  fragmentation: number;
+  /** Distinct internal edges among the selected documents (undirected). */
+  internalEdges: number;
+  /** Edges a spanning tree over `K` distinct documents would need (`K - 1`). */
+  maxSpanningEdges: number;
+}
+
+/**
+ * Gold-free structural fragmentation score of one selected document set.
+ *
+ * WikiSetRisk (arXiv:2612.09466) shows a retrieval risk that needs no labels: a
+ * set of `K` documents whose internal edges do not even span it cannot support a
+ * compositional answer, and it collapses once the set stops being connected.
+ * The score is
+ *
+ *     fragmentation = K <= 1 ? 0 : 1 - min(internalEdges, K - 1) / (K - 1)
+ *
+ * where `internalEdges` counts distinct *undirected* edges whose both endpoints
+ * are selected and `K` is the number of distinct selected ids. A fully connected
+ * 4-hop chain of five documents has `K - 1 = 4` internal edges and scores `0`; a
+ * disconnected set scores towards `1`; a singleton or an empty set is `0`
+ * (nothing to fragment). Edges touching a document outside the set, self-loops
+ * and duplicates never count — a repeated edge cannot fake connectivity.
+ *
+ * Pure and deterministic: no oracle, no model, no corpus knowledge.
+ */
+export function computeSetFragmentation(
+  selectedIds: readonly string[],
+  edges: readonly FragmentingEdge[],
+): SetFragmentation {
+  const selected = new Set<string>();
+  for (const id of selectedIds) {
+    const value = String(id ?? "").trim();
+    if (value.length > 0) selected.add(value);
+  }
+  const size = selected.size;
+  const maxSpanningEdges = size <= 1 ? 0 : size - 1;
+  if (size === 0) return { fragmentation: 0, internalEdges: 0, maxSpanningEdges: 0 };
+
+  const internal = new Set<string>();
+  for (const edge of edges) {
+    if (edge === null || typeof edge !== "object") continue;
+    const from = String(edge.from ?? "").trim();
+    const to = String(edge.to ?? "").trim();
+    if (from.length === 0 || to.length === 0) continue;
+    if (from === to) continue;
+    if (!selected.has(from) || !selected.has(to)) continue;
+    // Undirected: one relation, whichever direction the graph stored it in.
+    internal.add(from < to ? `${from}\u0000${to}` : `${to}\u0000${from}`);
+  }
+
+  const internalEdges = internal.size;
+  const fragmentation =
+    size <= 1
+      ? 0
+      : clamp01(1 - Math.min(internalEdges, maxSpanningEdges) / maxSpanningEdges);
+  return { fragmentation, internalEdges, maxSpanningEdges };
+}
+
+// ---------------------------------------------------------------------------
+// Hop-layer slot reservation (ROPE-style)
+// ---------------------------------------------------------------------------
+
+/**
+ * One candidate as the hop-layer reserver sees it: the graph hop it was reached
+ * on (`1..4`) plus the score the caller wants to rank it by.
+ */
+export interface HopLayerScored {
+  /** Hop layer the candidate belongs to: 1 = seed, 4 = deepest bridge. */
+  hopLayer: number;
+  /** Ranking score inside the caller's own scale (higher is better). */
+  score: number;
+}
+
+/**
+ * ROPE-style hop-layer slot reservation.
+ *
+ * A five-slot evidence window filled by global score collapses onto the hop the
+ * seed retrieves best: hop-1 has the most lexical and dense mass, so hop 3 and
+ * hop 4 are evicted before the model ever reads them, and a compositional chain
+ * can only be answered from its first hop. This reservation first spends **one
+ * slot on the top-scored candidate of every present hop layer** (`1..4`, so
+ * layers 3 and 4 always hold a slot when they were reached), then fills the
+ * remaining slots by global score. Returns at most `slots` candidates in
+ * descending score order (ties keep the caller's input order), so the output is
+ * a stable selection, not a re-ranking: the reservation decides *membership*,
+ * the caller's score decides *order*.
+ *
+ * Layers outside `1..4` and non-finite scores never reserve a slot; they still
+ * compete for the fill slots. `slots <= 0` returns an empty list.
+ */
+export function reserveHopLayerSlots<T extends HopLayerScored>(
+  candidates: readonly T[],
+  slots: number,
+): T[] {
+  const budget =
+    Number.isFinite(slots) && slots > 0 ? Math.floor(slots) : 0;
+  if (budget === 0 || candidates.length === 0) return [];
+
+  const indexed = candidates.map((candidate, index) => ({ candidate, index }));
+  const scoreOf = (candidate: HopLayerScored): number =>
+    Number.isFinite(candidate.score) ? candidate.score : Number.NEGATIVE_INFINITY;
+
+  const selected = new Set<number>();
+  // 1. One slot per present hop layer, top-scored candidate of that layer.
+  for (const layer of [1, 2, 3, 4]) {
+    if (selected.size >= budget) break;
+    let best: { candidate: T; index: number } | null = null;
+    for (const entry of indexed) {
+      if (selected.has(entry.index)) continue;
+      if (entry.candidate.hopLayer !== layer) continue;
+      if (!Number.isFinite(entry.candidate.score)) continue;
+      if (best === null || scoreOf(entry.candidate) > scoreOf(best.candidate)) {
+        best = entry;
+      }
+    }
+    if (best !== null) selected.add(best.index);
+  }
+
+  // 2. Fill the rest by global score, ties broken by input order.
+  const remaining = indexed
+    .filter((entry) => !selected.has(entry.index))
+    .sort(
+      (a, b) =>
+        scoreOf(b.candidate) - scoreOf(a.candidate) || a.index - b.index,
+    );
+  for (const entry of remaining) {
+    if (selected.size >= budget) break;
+    selected.add(entry.index);
+  }
+
+  return indexed
+    .filter((entry) => selected.has(entry.index))
+    .sort(
+      (a, b) =>
+        scoreOf(b.candidate) - scoreOf(a.candidate) || a.index - b.index,
+    )
+    .map((entry) => entry.candidate);
 }
 
 /** Trim `text` to at most `maxChars`, snapping back to a word boundary. */

@@ -37,7 +37,12 @@
  * so a benchmark number never depends on sampling luck.
  */
 
-import { decomposeQuery, isFirstPersonPersonal, type QueryDecomposition } from "./decompose.ts";
+import {
+  decomposeQuery,
+  extractAnchorEntities,
+  isFirstPersonPersonal,
+  type QueryDecomposition,
+} from "./decompose.ts";
 import { isRetrievalStopword, retrievalStem, splitGermanCompound } from "./stopwords.ts";
 
 /**
@@ -92,6 +97,16 @@ export interface AssessConfidenceInput {
   seedStats?: readonly SeedResolutionStat[];
   facetCount?: number;
   coveredFacetCount?: number;
+  /**
+   * Structural alias / multi-support signal: the query's subject is an entity
+   * that has registered aliases in scope, and the passage the fast pass ranked
+   * first names only one of those surfaces. A confident dense hit on one alias
+   * document is then a *fragment* of an institutional answer that also needs
+   * the alias / second supporting document, so the flat single-hop floor must
+   * not claim it. Defaults to `false` (absent), which keeps every caller that
+   * does not thread alias scope byte-identical to the zero-alias router.
+   */
+  aliasExpansionAvailable?: boolean;
 }
 
 /** Every signal that entered {@link ConfidenceAssessment}, for diagnostics. */
@@ -107,6 +122,14 @@ export interface ConfidenceComponents {
   isMultihopOrGlobal: boolean;
   ambiguousSeedRatio: number;
   facetCoverage: number;
+  /**
+   * True when a structural alias / multi-support signal vetoed the flat
+   * single-hop floor (see {@link AssessConfidenceInput.aliasExpansionAvailable}):
+   * the query is a two-document institutional / alias question and the fused
+   * window is one document, so a confident dense hit is one supporting surface,
+   * not the whole answer.
+   */
+  aliasMultiSupport: boolean;
 }
 
 export interface ConfidenceAssessment {
@@ -244,6 +267,77 @@ const DECLARATIVE_SYNTHESIS_CUE = new RegExp(
 );
 
 /**
+ * Explicit comparison phrasing, English and German.
+ *
+ * This is a *question shape* cue, not a topic cue: a question that asks how two
+ * named things differ needs both arms retrieved independently, whatever corpus
+ * it runs against. Bilingual forms mirror the rest of the detector vocabulary
+ * ("Vergleich", "Unterschied", "gegenüber"). The `between … and …` arm catches
+ * the relational framing ("the difference between the two reactors and …"),
+ * which names two compared subjects without ever using the word "compare".
+ */
+const COMPARATIVE_CUE = new RegExp(
+  [
+    "\\bcompare\\b",
+    "\\bcompared\\b",
+    "\\bcomparing\\b",
+    "\\bcomparisons?\\b",
+    "\\bversus\\b",
+    "\\bvs\\.?(?:\\s|$)",
+    "\\bdiffer(?:ence|ences|s|ed|ing)?\\b",
+    "\\bcontrast(?:ed|ing|s)?\\b",
+    "\\bbetter\\s+than\\b",
+    "\\bworse\\s+than\\b",
+    "\\bbetween\\s+.+\\s+and\\s+.+",
+    "\\bvergleich\\w*\\b",
+    "\\bverglichen\\b",
+    "\\bunterschied\\w*\\b",
+    "\\bunterscheid\\w*\\b",
+    "\\bgegen(?:über|ueber)\\b",
+  ].join("|"),
+  "iu",
+);
+
+/**
+ * True when the query explicitly asks for a comparison of two things.
+ *
+ * Purely structural — it names no benchmark, suite or corpus, so it cannot be
+ * tuned to a dataset. The comparison *shape* is what decides; whether the
+ * compared subjects are concrete enough for two retrieval arms is decided by
+ * {@link hasNamedComparisonTargets}.
+ */
+export function isComparativeQuery(query: string): boolean {
+  const text = normalizeText(query);
+  if (text.length === 0) return false;
+  return COMPARATIVE_CUE.test(text);
+}
+
+/** Comparison frame words that are never one of the compared subjects. */
+const COMPARISON_FRAME_ANCHOR =
+  /^(?:compare|compared|comparing|comparison|contrast|versus|vs|differ|difference|differences|vergleich\w*|verglichen|unterschied\w*|gegen(?:über|ueber))$/iu;
+
+/**
+ * True when a comparative query names at least two concrete compared subjects.
+ *
+ * "Compare the two approaches overall" is a corpus overview that happens to use
+ * the word *compare*; "How did the Aurel scanners compare with the Node-3
+ * silicon after qualification?" names two retrievable arms. The difference is
+ * structural: two distinct proper-noun / quoted spans, excluding the comparison
+ * frame itself. Only the second shape may preempt a global synthesis route.
+ */
+export function hasNamedComparisonTargets(query: string): boolean {
+  if (!isComparativeQuery(query)) return false;
+  const seen = new Set<string>();
+  for (const anchor of extractAnchorEntities(query)) {
+    const cleaned = anchor.trim();
+    if (cleaned.length === 0 || COMPARISON_FRAME_ANCHOR.test(cleaned)) continue;
+    seen.add(cleaned.toLowerCase());
+    if (seen.size >= 2) return true;
+  }
+  return false;
+}
+
+/**
  * True for questions that ask about the corpus as a whole rather than about one
  * fact: "What are the main themes across all documents?", "Summarize the
  * timeline of the merger", "Compare the approaches overall", "Why did yield
@@ -254,6 +348,15 @@ const DECLARATIVE_SYNTHESIS_CUE = new RegExp(
  * single-session recall, and a plain declarative statement ("Aspirin reduces
  * mortality.") asserts one fact. The compound-question cue catches two-part
  * synthesis questions that the zero-LLM decomposer leaves `"simple"`.
+ *
+ * A third escape keeps comparative questions out of the global pass: a query
+ * with explicit comparison phrasing *and* two concrete named subjects
+ * ("How did the two Aurel scanners compare after qualification, and what did the
+ * first Node-3 silicon run show?") is a two-arm retrieval problem. Routing it to
+ * `global_synthesis` pulled unrelated community summaries into the window and
+ * hid the second arm, so the compound/scope cues no longer claim it. A broad
+ * thematic question without named compared subjects ("Compare the approaches
+ * overall") keeps its synthesis route.
  *
  * Purely lexical and structural — no dataset names, no model call.
  */
@@ -267,9 +370,12 @@ export function isGlobalSynthesisQuery(query: string): boolean {
   if (/\.\s*$/u.test(trimmed) && !trimmed.includes("?")) {
     return DECLARATIVE_SYNTHESIS_CUE.test(text);
   }
-  if (MULTI_CLAUSE_COMPOUND.test(text)) return true;
+  // A comparative question that names the two things being compared is a
+  // comparison, never a corpus overview — whatever scope words it also carries.
+  const comparativeArms = hasNamedComparisonTargets(query);
+  if (MULTI_CLAUSE_COMPOUND.test(text)) return !comparativeArms;
   GLOBAL_SYNTHESIS_CUE.lastIndex = 0;
-  return GLOBAL_SYNTHESIS_CUE.test(text);
+  return GLOBAL_SYNTHESIS_CUE.test(text) && !comparativeArms;
 }
 
 /**
@@ -688,6 +794,13 @@ function documentDiversity(candidates: readonly FastPassCandidate[]): number {
   return clamp01(roots.size / Math.min(5, Math.max(1, candidates.length)));
 }
 
+/** Absolute count of distinct document roots in the fused window. */
+function documentRootCount(candidates: readonly FastPassCandidate[]): number {
+  const roots = new Set<string>();
+  for (const candidate of candidates) roots.add(documentRootKey(candidate));
+  return roots.size;
+}
+
 // ---------------------------------------------------------------------------
 // Fusion-side helpers
 // ---------------------------------------------------------------------------
@@ -802,6 +915,48 @@ const DENSE_SINGLE_HOP_TOP1_SOFT_MIN = 0.55;
 /** Reranker trust that confirms a soft dense hit as the answer itself. */
 const DENSE_SINGLE_HOP_CAL_MIN = 0.7;
 
+/**
+ * Institutional / alias relation cues: a question that asks *how* an
+ * institution, alias or governance relation ties two named things together.
+ *
+ * Such a question is answered by two supporting documents (the canonical
+ * document and the alias / counterparty document), so a fast pass that surfaced
+ * only one document is under-supported even when its dense hit is confident.
+ * The vocabulary is general institutional English/German — relations, aliases,
+ * governance, affiliation — never a corpus or a suite name.
+ */
+const INSTITUTIONAL_RELATION_CUE = new RegExp(
+  [
+    "\\brelat(?:e|es|ed|ing|ion|ions|ionship|ionships)\\b",
+    "\\bgovern(?:s|ed|ing|ance|ances)?\\b",
+    "\\bsubsidiar(?:y|ies)\\b",
+    "\\bparent\\s+(?:compan(?:y|ies)|organi[sz]ation)\\b",
+    "\\bowner(?:s|ship)?\\b",
+    "\\bowns?\\b",
+    "\\bowned\\b",
+    "\\bmember\\s+of\\b",
+    "\\bbelongs?\\s+to\\b",
+    "\\balias(?:es)?\\b",
+    "\\balso\\s+known\\s+as\\b",
+    "\\ba\\.k\\.a\\.?\\b",
+    "\\baka\\b",
+    "\\baffiliat(?:e|es|ed|ion|ions)\\b",
+    "\\btochter(?:gesellschaft|unternehmen)?\\b",
+    "\\bgehört\\s+zu\\b",
+    "\\bgehoert\\s+zu\\b",
+    "\\bverbunden\\b",
+  ].join("|"),
+  "iu",
+);
+
+/**
+ * Largest dense top-2/top-3 spread that still counts as a *flat* runner-up
+ * window. A genuine single-hop answer leaves its bilingual sibling close but a
+ * second, independent supporting document clearly behind; a flat window is what
+ * a second-document question looks like before that document is retrieved.
+ */
+const ALIAS_CLOSE_RUNNER_GAP = 0.05;
+
 // ---------------------------------------------------------------------------
 // Confidence assessment
 // ---------------------------------------------------------------------------
@@ -894,9 +1049,41 @@ export function assessConfidence(input: AssessConfidenceInput): ConfidenceAssess
   // and paraphrases, where lexical token overlap is structurally zero.
   const denseTop1 = clamp01(candidates[0]?.denseScore ?? 0);
   const denseRank2 = clamp01(candidates[1]?.denseScore ?? 0);
+  // A missing third rank is treated as "tied with rank 2": a window with only
+  // two dense scores has no clear runner-up at all, which is exactly the flat
+  // shape the institutional multi-support gate looks for.
+  const denseRank3 = clamp01(candidates[2]?.denseScore ?? denseRank2);
   const denseTop5 = clamp01(candidates[Math.min(4, candidates.length - 1)]?.denseScore ?? 0);
   const hasDense =
     typeof candidates[0]?.denseScore === "number" && Number.isFinite(candidates[0]?.denseScore);
+
+  /**
+   * Structural alias / multi-support signal (Forensics F2 §3).
+   *
+   * A two-document institutional question ("how is X's alias Y registered
+   * against the governance board of Z?") is answered by the canonical document
+   * *and* the alias / counterparty document. When the fast pass surfaced only
+   * one document and its dense window is flat, a confident cosine is one
+   * supporting surface, not the whole answer — the alias table and the graph
+   * layer would have named the second one. Two independent shapes trigger it:
+   *
+   * 1. the caller says alias expansion is available for the query's subject
+   *    (`aliasExpansionAvailable`, i.e. the entity has registered aliases in
+   *    scope that the top-1 passage never spells out), or
+   * 2. the question asks an institutional relation / governance question and
+   *    the whole top-5 is a single document with no distinct runner-up
+   *    document (dense top-2/top-3 gap under {@link ALIAS_CLOSE_RUNNER_GAP}).
+   *
+   * Nothing fires by default: the flag is absent and a window with two or more
+   * documents (or any relation-free query) keeps the flat single-hop floor, so
+   * a plain one-document SciFact / memory query stays fast.
+   */
+  const aliasMultiSupport =
+    input.aliasExpansionAvailable === true ||
+    (candidates.length > 0 &&
+      documentRootCount(candidates) < 2 &&
+      denseRank2 - denseRank3 <= ALIAS_CLOSE_RUNNER_GAP &&
+      INSTITUTIONAL_RELATION_CUE.test(normalizeText(input.query)));
 
   /**
    * Phase 3-4 telemetry: a short question that the zero-LLM decomposer
@@ -989,6 +1176,10 @@ export function assessConfidence(input: AssessConfidenceInput): ConfidenceAssess
    *   chained-relation bridge chains an outer hop;
    * - no seed surface resolved ambiguously, so the question is not
    *   underspecified;
+   * - no structural alias / multi-support signal fired (see
+   *   {@link aliasMultiSupport}): a two-document institutional question whose
+   *   whole window is one document needs the alias / second supporting
+   *   document, however confident the single hit looks;
    * - the dense hit is grounded: `denseTop1 >= 0.58`, or `>= 0.55` when the
    *   reranker independently trusts the same passage at `>= 0.70`. A weaker hit
    *   is a plausible Hop-1 fragment and keeps escalating.
@@ -1000,6 +1191,7 @@ export function assessConfidence(input: AssessConfidenceInput): ConfidenceAssess
     !isGlobalSynthesis &&
     !hasBridge &&
     ambiguousSeedRatio === 0 &&
+    !aliasMultiSupport &&
     (denseTop1 >= DENSE_SINGLE_HOP_TOP1_MIN ||
       (denseTop1 >= DENSE_SINGLE_HOP_TOP1_SOFT_MIN && calTop1 >= DENSE_SINGLE_HOP_CAL_MIN));
 
@@ -1030,6 +1222,7 @@ export function assessConfidence(input: AssessConfidenceInput): ConfidenceAssess
       isMultihopOrGlobal,
       ambiguousSeedRatio,
       facetCoverage,
+      aliasMultiSupport,
     },
   };
 }

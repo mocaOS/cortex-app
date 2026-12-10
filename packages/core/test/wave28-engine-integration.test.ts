@@ -810,7 +810,9 @@ describe("Wave 28 L5: zero-oracle confidence router", () => {
     expect(allSnippets.some((snippet) => snippet.includes("{ev:"))).toBe(true);
     // The 3-hop bridge passage is surfaced.
     expect(response.items.some((item) => item.id === hidden)).toBe(true);
-    expect(response.stats.traversal?.maxDepth).toBe(3);
+    // Wave 34: the relative-bridge route is `deep_mediated`, whose walk depth
+    // rose from MAX_POLICY_DEPTH = 3 to 4 so hop 4 is reachable.
+    expect(response.stats.traversal?.maxDepth).toBe(4);
   }, 30_000);
 
   test("routerTau 0 forces the fast route on every query", async () => {
