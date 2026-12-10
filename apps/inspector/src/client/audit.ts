@@ -282,13 +282,13 @@ export const CLIENT_AUDIT = `
   }
 
   function renderVerifyDetail(result) {
-    var panel = panel('AUDIT CHAIN');
+    var card = panel('AUDIT CHAIN');
     if (!result.ok) {
-      panel.body.appendChild(errorPanel('VERIFY UNAVAILABLE', result.error));
-      return panel;
+      card.body.appendChild(errorPanel('VERIFY UNAVAILABLE', result.error));
+      return card;
     }
     var data = result.data || {};
-    panel.body.appendChild(kv([
+    card.body.appendChild(kv([
       ['CHAIN OK', data.ok === false ? 'FALSE' : 'TRUE'],
       ['AUDIT ENTRIES', data.auditEntries],
       ['EVIDENCE CHECKED', data.evidenceChecked],
@@ -297,15 +297,15 @@ export const CLIENT_AUDIT = `
       ['HEAD HASH', data.headHash]
     ]));
     var failures = data.failures || [];
-    panel.body.appendChild(el('h3', 'section-label', 'FAILURES · ' + failures.length));
+    card.body.appendChild(el('h3', 'section-label', 'FAILURES · ' + failures.length));
     if (!failures.length) {
-      panel.body.appendChild(el('div', 'empty', 'NO HASH-CHAIN OR SIGNATURE FAILURES'));
+      card.body.appendChild(el('div', 'empty', 'NO HASH-CHAIN OR SIGNATURE FAILURES'));
     } else {
       var list = el('div', 'claim-card__citations');
       failures.forEach(function (failure) { list.appendChild(el('div', 'quote', String(failure))); });
-      panel.body.appendChild(list);
+      card.body.appendChild(list);
     }
-    return panel;
+    return card;
   }
 
   function renderHealthCard(result) {

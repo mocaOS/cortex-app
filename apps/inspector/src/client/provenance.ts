@@ -75,11 +75,11 @@ export const CLIENT_PROVENANCE = `
 
     var actions = el('div', 'actions');
     if (node.type === 'belief') {
-      actions.appendChild(button('RETRACT / FORGET', 'btn--danger btn--small', function () { retractNode(node, 'belief'); }));
+      actions.appendChild(mutatingButton('RETRACT / FORGET', 'btn--danger btn--small', function () { retractNode(node, 'belief'); }));
       actions.appendChild(button('COPY OKF V0.2 MARKDOWN', 'btn--small', function () { copyOkfMarkdown(node); }));
       actions.appendChild(button('COPY ID', 'btn--small', function () { copyText(node.id); }));
     } else if (node.type === 'evidence') {
-      actions.appendChild(button('RETRACT / FORGET', 'btn--danger btn--small', function () { retractNode(node, 'evidence'); }));
+      actions.appendChild(mutatingButton('RETRACT / FORGET', 'btn--danger btn--small', function () { retractNode(node, 'evidence'); }));
       actions.appendChild(button('COPY OKF V0.2 MARKDOWN', 'btn--small', function () { copyOkfMarkdown(node); }));
       actions.appendChild(button('COPY ID', 'btn--small', function () { copyText(node.id); }));
     } else {
@@ -87,6 +87,12 @@ export const CLIENT_PROVENANCE = `
       actions.appendChild(button('COPY ID', 'btn--small', function () { copyText(node.id); }));
     }
     body.appendChild(actions);
+    applyWriteCapability();
+  }
+
+  /** A mutating control that disappears entirely for a read-only key. */
+  function mutatingButton(label, cls, handler) {
+    return gateWriteControl(button(label, cls, handler));
   }
 
   function signatureBlock(data) {
@@ -235,7 +241,9 @@ export const CLIENT_PROVENANCE = `
         request('/v1/forget', { body: payload }).then(function (data) {
           var retractedBeliefs = data.retracted_belief_ids || data.retractedBeliefIds || [];
           var retractedEvidence = data.retracted_evidence_ids || data.retractedEvidenceIds || [];
-          notify('ok', 'FORGOTTEN · ' + retractedBeliefs.length + ' beliefs · ' + retractedEvidence.length + ' evidence · tombstone ' + shortId((data.tombstone_ids || [])[0] || ''));
+          var tombstones = data.tombstone_ids || data.tombstoneIds || [];
+          if (typeof governanceRememberTombstones === 'function') governanceRememberTombstones(tombstones);
+          notify('ok', 'FORGOTTEN · ' + retractedBeliefs.length + ' beliefs · ' + retractedEvidence.length + ' evidence · tombstone ' + shortId(tombstones[0] || ''));
           state.selected = null;
           state.graph = null;
           state.pending = null;

@@ -126,6 +126,8 @@ export const CLIENT_CURATOR = `
       card.appendChild(grid);
       host.appendChild(card);
     });
+    // Curator approvals/retractions are writes: gate them on the active key.
+    applyWriteCapability();
   }
 
   function renderClaimCard(belief) {
@@ -180,13 +182,14 @@ export const CLIENT_CURATOR = `
     }
 
     var actions = el('div', 'actions');
-    var approve = button('APPROVE', 'btn--accent btn--small', function () { approveBelief(belief); });
+    var approve = gateWriteControl(button('APPROVE', 'btn--accent btn--small', function () { approveBelief(belief); }));
     if (!belief.payloadHash) {
       approve.disabled = true;
       approve.title = 'payloadHash missing from this listing';
     }
     actions.appendChild(approve);
-    actions.appendChild(button('RETRACT', 'btn--danger btn--small', function () { retractBeliefFromQueue(belief); }));
+    var retract = gateWriteControl(button('RETRACT', 'btn--danger btn--small', function () { retractBeliefFromQueue(belief); }));
+    actions.appendChild(retract);
     card.appendChild(actions);
     return card;
   }
@@ -194,6 +197,8 @@ export const CLIENT_CURATOR = `
   function bindCurator() {
     var refresh = $('curator-refresh');
     if (refresh) refresh.addEventListener('click', function () { state.pending = null; loadCurator(); });
+    var conflicts = $('conflicts-refresh');
+    if (conflicts) conflicts.addEventListener('click', function () { loadConflicts(); });
   }
 
   function loadCurator() {
@@ -201,6 +206,7 @@ export const CLIENT_CURATOR = `
     if (!host) return;
     clear(host);
     host.appendChild(loading('LOADING CURATOR QUEUE · ' + scopeValue()));
+    loadConflicts();
     var scope = scopeValue();
     request('/v1/curator/pending').then(function (data) {
       renderCuratorGroups(curatedGroups(beliefsFromPayload(data)), 'SOURCE · GET /v1/curator/pending · all scopes');
@@ -232,6 +238,235 @@ export const CLIENT_CURATOR = `
         renderCuratorGroups(curatedGroups(beliefs), 'SOURCE · FALLBACK /v1/recall + /v1/graph (daemon has no /v1/curator/pending) · scope-limited');
       });
     });
+  }
+
+  // ---- open conflicts: side-by-side verified quotes + signed resolution ----
+
+  /**
+   * Every open contradiction the daemon reports for this scope.
+   *
+   * The list is never faked: a 404/403/5xx renders the plain reason plus the
+   * raw detail inline, so an unreadable panel can never look like "no
+   * conflicts". Resolution is a signed curator act — accept one side or retract
+   * both — and the resulting receipt stays visible above the refreshed list.
+   */
+  function loadConflicts() {
+    var host = $('conflicts-list');
+    var note = $('conflicts-note');
+    if (!host) return Promise.resolve();
+    clear(host);
+    host.appendChild(loading('LOADING OPEN CONFLICTS · ' + scopeValue()));
+    if (note) {
+      note.textContent = '';
+      note.hidden = true;
+      note.setAttribute('hidden', 'hidden');
+    }
+    return settle('/v1/conflicts?scope=' + enc(scopeValue())).then(function (result) {
+      clear(host);
+      if (!result.ok) {
+        if (note) {
+          note.textContent = 'Open conflicts could not be read for ' + scopeValue() + '.';
+          note.hidden = false;
+          note.removeAttribute('hidden');
+          note.setAttribute('data-state', 'error');
+        }
+        host.appendChild(actionFailurePanel('CONFLICTS UNAVAILABLE', result.error));
+        return;
+      }
+      if (note) note.setAttribute('data-state', 'ok');
+      var groups = (result.data && result.data.conflicts) || [];
+      if (!Array.isArray(groups)) groups = [];
+      renderConflictReceipts(host);
+      var summary = el('div', 'stats-strip');
+      [['OPEN CONFLICTS', groups.length], ['SCOPE', scopeValue()], ['ACTION MODEL', 'SIGNED ACT']].forEach(function (row) {
+        var stat = el('div', 'stat');
+        stat.appendChild(el('div', 'stat__label', row[0]));
+        stat.appendChild(el('div', 'stat__value', row[1]));
+        summary.appendChild(stat);
+      });
+      host.appendChild(summary);
+      if (!groups.length) {
+        host.appendChild(el('div', 'empty', 'NO OPEN CONTRADICTIONS IN ' + scopeValue().toUpperCase()));
+        return;
+      }
+      if (note) note.textContent = 'SOURCE · GET /v1/conflicts?scope=' + scopeValue() + ' · resolution is signed into the audit chain';
+      if (note) {
+        note.hidden = false;
+        note.removeAttribute('hidden');
+      }
+      groups.forEach(function (group) { host.appendChild(renderConflictGroup(group)); });
+      applyWriteCapability();
+    });
+  }
+
+  function conflictSideCard(candidate) {
+    var card = el('section', 'claim-card claim-card--conflict');
+    var top = el('div', 'claim-card__top');
+    var tags = el('div', 'actions');
+    tags.appendChild(badge(candidate.standing));
+    tags.appendChild(mono(shortId(candidate.beliefId)));
+    top.appendChild(tags);
+    top.appendChild(mono(formatTime(candidate.recordedAt), 'muted small'));
+    card.appendChild(top);
+
+    card.appendChild(el('p', 'claim-card__content', candidate.content || '—'));
+    card.appendChild(kv([
+      ['ASSERTED BY', candidate.assertedBy],
+      ['KIND', candidate.kind],
+      ['VALID FROM', formatTime(candidate.validAt)],
+      ['VALID UNTIL', formatTime(candidate.invalidAt)],
+      ['DERIVED FROM', (candidate.derivedFrom || []).length + ' parents']
+    ]));
+
+    var quotes = candidate.quotes || [];
+    card.appendChild(el('h3', 'section-label', 'VERIFIED QUOTES · ' + quotes.length));
+    if (!quotes.length) {
+      card.appendChild(el('p', 'small muted', 'No verbatim quote survives for this side — the evidence no longer contains it.'));
+    } else {
+      var citations = el('div', 'claim-card__citations');
+      quotes.slice(0, 4).forEach(function (entry) {
+        var quote = el('blockquote', 'quote', entry.quote || '[quote not returned]');
+        var cite = el('cite');
+        cite.textContent = 'EVIDENCE ' + shortId(entry.evidenceId);
+        quote.appendChild(cite);
+        citations.appendChild(quote);
+      });
+      card.appendChild(citations);
+    }
+    return card;
+  }
+
+  function renderConflictGroup(group) {
+    var card = el('article', 'group group--conflict');
+    var head = el('div', 'group__head');
+    var left = el('div');
+    left.appendChild(el('h2', 'view__title', group.claimKey || 'claim'));
+    var candidates = group.candidates || [];
+    left.appendChild(el('p', 'small muted', candidates.length + ' competing sides · detected ' + formatTime(group.detectedAt) + ' · scope ' + (group.scopeId || scopeValue())));
+    head.appendChild(left);
+    var flags = el('div', 'actions');
+    flags.appendChild(el('span', 'badge', 'OPEN CONTRADICTION'));
+    head.appendChild(flags);
+    card.appendChild(head);
+
+    var grid = el('div', 'conflict-pair');
+    candidates.forEach(function (candidate) {
+      var side = el('div', 'conflict-side');
+      side.appendChild(conflictSideCard(candidate));
+      var actions = el('div', 'actions');
+      actions.appendChild(gateWriteControl(button('ACCEPT THIS SIDE', 'btn--accent btn--small', function () {
+        resolveConflict(group, 'accept_winner', candidate.beliefId);
+      })));
+      side.appendChild(actions);
+      grid.appendChild(side);
+    });
+    card.appendChild(grid);
+
+    var footer = el('div', 'actions');
+    footer.appendChild(gateWriteControl(button('RETRACT BOTH', 'btn--danger btn--small', function () {
+      resolveConflict(group, 'retract_both', '');
+    })));
+    footer.appendChild(el('span', 'small muted', 'Both actions require a short reason; it is signed into the audit chain.'));
+    card.appendChild(footer);
+    return card;
+  }
+
+  function resolveConflict(group, action, winnerBeliefId) {
+    var isWinner = action === 'accept_winner';
+    openConfirm({
+      eyebrow: 'SIGNED CURATOR ACT · OFF-AGENT',
+      title: isWinner ? 'Accept this side of "' + (group.claimKey || 'claim') + '"?' : 'Retract both sides of "' + (group.claimKey || 'claim') + '"?',
+      lines: isWinner
+        ? [
+            'The chosen belief ' + shortId(winnerBeliefId) + ' is promoted to accepted standing.',
+            'Every losing side is retracted with your signed reason; dependents cascade.',
+            'The adjustment is signed and appended to the hash-chained audit log.'
+          ]
+        : [
+            'Every competing side of this claim key is withdrawn with your signed reason.',
+            'The records stay auditable: tombstones are written, nothing is deleted.',
+            'The adjustment is signed and appended to the hash-chained audit log.'
+          ],
+      requireReason: true,
+      danger: !isWinner,
+      confirmLabel: isWinner ? 'ACCEPT THIS SIDE' : 'RETRACT BOTH',
+      onConfirm: function (reason) {
+        var payload = {
+          scopeId: scopeValue(),
+          claimKey: group.claimKey,
+          action: action,
+          reason: reason
+        };
+        if (isWinner) payload.winnerBeliefId = winnerBeliefId;
+        var note = $('conflicts-note');
+        if (note) {
+          note.textContent = 'SIGNING ' + (isWinner ? 'ACCEPT_WINNER' : 'RETRACT_BOTH') + ' FOR ' + group.claimKey + '…';
+          note.hidden = false;
+          note.removeAttribute('hidden');
+          note.setAttribute('data-state', 'pending');
+        }
+        settle('/v1/conflicts/resolve', { body: payload, curator: true }).then(function (result) {
+          if (!result.ok) {
+            if (note) {
+              note.textContent = 'RESOLUTION FAILED · ' + group.claimKey;
+              note.hidden = false;
+              note.removeAttribute('hidden');
+              note.setAttribute('data-state', 'error');
+            }
+            var host = $('conflicts-list');
+            if (host) {
+              var failure = actionFailurePanel('RESOLUTION FAILED · ' + group.claimKey, result.error);
+              if (host.insertBefore) host.insertBefore(failure, host.firstChild || null);
+              else host.appendChild(failure);
+            }
+            notify('error', 'CONFLICT RESOLUTION FAILED · ' + (result.error && result.error.message ? result.error.message : 'daemon did not answer'));
+            return;
+          }
+          var resolved = (result.data && result.data.result) || {};
+          state.conflictReceipts.unshift({
+            claimKey: String(resolved.claimKey || group.claimKey || ''),
+            action: String(resolved.action || action),
+            scopeId: String(resolved.scopeId || scopeValue()),
+            winnerBeliefId: resolved.winnerBeliefId ? String(resolved.winnerBeliefId) : '',
+            approvedBeliefId: resolved.approvedBeliefId ? String(resolved.approvedBeliefId) : '',
+            retractedBeliefIds: Array.isArray(resolved.retractedBeliefIds) ? resolved.retractedBeliefIds : [],
+            at: Date.now()
+          });
+          if (state.conflictReceipts.length > 6) state.conflictReceipts.length = 6;
+          notify('ok', 'CONFLICT ' + (isWinner ? 'RESOLVED · WINNER ACCEPTED' : 'RESOLVED · BOTH RETRACTED'));
+          loadConflicts();
+        });
+      }
+    });
+  }
+
+  /** The signed standing/audit change of the last resolutions, above the list. */
+  function renderConflictReceipts(host) {
+    var receipts = state.conflictReceipts || [];
+    if (!receipts.length) return;
+    var wrap = el('div', 'conflict-receipts');
+    wrap.appendChild(el('p', 'eyebrow', 'RESOLUTION RECEIPTS · SIGNED + AUDITED'));
+    receipts.forEach(function (receipt) {
+      var card = el('div', 'result-card result-card--receipt');
+      var top = el('div', 'result-card__top');
+      top.appendChild(el('span', 'badge', receipt.action === 'accept_winner' ? 'ACCEPT WINNER' : 'RETRACT BOTH'));
+      top.appendChild(mono(receipt.claimKey || '—'));
+      card.appendChild(top);
+      var retracted = receipt.retractedBeliefIds || [];
+      card.appendChild(kv([
+        ['STANDING CHANGE', receipt.action === 'accept_winner'
+          ? 'WINNER → ACCEPTED · ' + retracted.length + ' LOSING SIDE(S) RETRACTED'
+          : 'ALL SIDES RETRACTED · ' + retracted.length + ' BELIEF(S) WITHDRAWN'],
+        ['WINNER', receipt.winnerBeliefId ? shortId(receipt.winnerBeliefId) : '—'],
+        ['APPROVED BELIEF', receipt.approvedBeliefId ? shortId(receipt.approvedBeliefId) : '—'],
+        ['RETRACTED', retracted.length ? retracted.map(shortId).join(' · ') : 'none'],
+        ['SCOPE', receipt.scopeId],
+        ['RECORDED', formatTime(receipt.at)]
+      ]));
+      card.appendChild(el('p', 'result-card__meta', 'SIGNED INTO THE HASH-CHAINED AUDIT LOG · VERIFY IN ADVANCED → AUDIT & SYNC'));
+      wrap.appendChild(card);
+    });
+    host.appendChild(wrap);
   }
 
   function approveBelief(belief) {
@@ -284,7 +519,9 @@ export const CLIENT_CURATOR = `
       onConfirm: function (reason) {
         request('/v1/forget', { body: { scope: scopeValue(), beliefId: belief.id, reason: reason } }).then(function (data) {
           var retracted = data.retracted_belief_ids || data.retractedBeliefIds || [];
-          notify('ok', 'RETRACTED · ' + retracted.length + ' beliefs · tombstone ' + shortId((data.tombstone_ids || [])[0] || ''));
+          var tombstones = data.tombstone_ids || data.tombstoneIds || [];
+          if (typeof governanceRememberTombstones === 'function') governanceRememberTombstones(tombstones);
+          notify('ok', 'RETRACTED · ' + retracted.length + ' beliefs · tombstone ' + shortId(tombstones[0] || ''));
           state.pending = null;
           loadCurator();
         }).catch(function (error) { notify('error', 'RETRACTION FAILED · ' + error.message); });

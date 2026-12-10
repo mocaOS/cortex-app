@@ -15,6 +15,7 @@ export const CLIENT_INIT = `
     bindCurator();
     bindAudit();
     bindSync();
+    bindGovernance();
     var apiLabel = $('api-base-label');
     if (apiLabel) apiLabel.textContent = apiBase() || 'same origin';
     pingHealth();

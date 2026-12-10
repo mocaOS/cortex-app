@@ -977,6 +977,7 @@ export const CLIENT_GRAPH = `
       if (!graph || !graph.nodes.length) body.appendChild(el('p', 'inspector__empty', GRAPH_EMPTY_TEXT));
       else body.appendChild(el('p', 'inspector__empty', 'Select a node on the canvas to inspect its entity, connections and source documents.'));
       graphProvenanceSection(null);
+      graphApplyInspectorTab(state.inspectorTab);
       return;
     }
     var top = el('div', 'actions');
@@ -1001,6 +1002,275 @@ export const CLIENT_GRAPH = `
     body.appendChild(graphNeighborSection(node));
     body.appendChild(graphDocSection(node));
     graphProvenanceSection(node);
+    graphApplyInspectorTab(state.inspectorTab);
+  }
+
+  // ---- entity timeline: the bi-temporal strip ----------------------------
+
+  function graphInspectorTabs() {
+    return [$('graph-inspector-tab-overview'), $('graph-inspector-tab-timeline')];
+  }
+
+  /** Switch the inspector between the overview and the timeline strip. */
+  function graphApplyInspectorTab(name, force) {
+    var tab = name === 'timeline' ? 'timeline' : 'overview';
+    state.inspectorTab = tab;
+    graphInspectorTabs().forEach(function (node) {
+      if (!node) return;
+      var active = node.id === 'graph-inspector-tab-' + tab;
+      node.setAttribute('aria-selected', active ? 'true' : 'false');
+      node.setAttribute('tabindex', active ? '0' : '-1');
+      node.classList.toggle('is-active', active);
+    });
+    var overview = $('graph-inspector-body');
+    var timeline = $('graph-inspector-timeline-body');
+    if (overview) {
+      overview.hidden = tab === 'timeline';
+      if (tab === 'timeline') overview.setAttribute('hidden', 'hidden');
+      else overview.removeAttribute('hidden');
+    }
+    if (timeline) {
+      timeline.hidden = tab !== 'timeline';
+      if (tab === 'timeline') timeline.removeAttribute('hidden');
+      else timeline.setAttribute('hidden', 'hidden');
+    }
+    if (tab === 'timeline') {
+      // One fetch per (entity, explicit refresh): a re-render of the overview
+      // must never restart the timeline read.
+      var id = state.selected ? String(state.selected.id) : '';
+      if (force === true || !state.timelineLoaded || state.timelineNodeId !== id) {
+        graphLoadTimeline(state.selected);
+      }
+    }
+  }
+
+  function bindGraphInspectorTabs() {
+    var overview = $('graph-inspector-tab-overview');
+    if (overview) overview.addEventListener('click', function () { graphApplyInspectorTab('overview'); });
+    var timeline = $('graph-inspector-tab-timeline');
+    if (timeline) timeline.addEventListener('click', function () { graphApplyInspectorTab('timeline', true); });
+  }
+
+  /**
+   * GET /v1/graph/entity/:id/timeline for the selected node.
+   *
+   * A failed read reports the plain reason inline (403 / 404 / network), never
+   * a fabricated "no events"; an empty but successful read says so.
+   */
+  function graphLoadTimeline(node) {
+    var host = $('graph-inspector-timeline-body');
+    if (!host) return;
+    state.timelineLoaded = true;
+    state.timelineNodeId = node ? String(node.id) : '';
+    clear(host);
+    if (!node) {
+      host.appendChild(el('p', 'inspector__empty', 'Select an entity to read its bi-temporal timeline.'));
+      return;
+    }
+    host.appendChild(loading('LOADING BI-TEMPORAL TIMELINE · ' + (node.name || shortId(node.id))));
+    var scope = scopeValue();
+    return settle('/v1/graph/entity/' + enc(node.id) + '/timeline?scope=' + enc(scope)).then(function (result) {
+      clear(host);
+      if (!result.ok) {
+        host.appendChild(actionFailurePanel('TIMELINE UNAVAILABLE · ' + (node.name || shortId(node.id)), result.error));
+        return;
+      }
+      var timeline = result.data && result.data.timeline ? result.data.timeline : null;
+      if (!timeline || !Array.isArray(timeline.events)) {
+        host.appendChild(el('div', 'empty', 'THE DAEMON RETURNED NO TIMELINE OBJECT FOR THIS ENTITY'));
+        return;
+      }
+      graphRenderTimeline(host, timeline, node);
+    });
+  }
+
+  function graphTimelineTime(value) {
+    var numeric = Number(value);
+    return isFinite(numeric) ? numeric : NaN;
+  }
+
+  function graphTimelinePercent(value, min, max) {
+    var numeric = graphTimelineTime(value);
+    if (!isFinite(numeric) || !isFinite(min) || !isFinite(max) || max <= min) return 0;
+    var pct = ((numeric - min) / (max - min)) * 100;
+    return Math.max(0, Math.min(100, Math.round(pct * 10) / 10));
+  }
+
+  /** Total extent of the strip: stated validity windows plus ledger clocks. */
+  function graphTimelineExtent(events) {
+    var min = NaN;
+    var max = NaN;
+    function see(value) {
+      var numeric = graphTimelineTime(value);
+      if (!isFinite(numeric)) return;
+      if (!isFinite(min) || numeric < min) min = numeric;
+      if (!isFinite(max) || numeric > max) max = numeric;
+    }
+    (events || []).forEach(function (event) {
+      if (!event) return;
+      see(event.validAt !== undefined ? event.validAt : event.timestamp);
+      see(event.timestamp);
+      see(event.invalidAt);
+      see(event.recordedAt);
+      see(event.expiredAt);
+    });
+    if (isFinite(min) && isFinite(max) && max === min) max = min + 1;
+    return { min: min, max: max, known: isFinite(min) && isFinite(max) };
+  }
+
+  function graphTimelineBarLabel(event) {
+    var start = event.validAt !== undefined ? event.validAt : event.timestamp;
+    var end = event.invalidAt;
+    return (event.kind || 'event') + ' · valid ' + formatTime(start) + (end !== undefined ? ' → ' + formatTime(end) : ' → open');
+  }
+
+  /**
+   * Render the bi-temporal strip: stated validity windows as bars on one
+   * monochrome track, ledger recorded_at markers above them, then the same
+   * events as one chronological list. Clicking any marker or row opens the
+   * existing provenance/detail panel — never a second truth view.
+   */
+  function graphRenderTimeline(host, timeline, node) {
+    var events = (timeline.events || []).filter(function (event) { return Boolean(event); });
+    var entity = timeline.entity || {};
+    var head = el('div', 'timeline__head');
+    head.appendChild(el('p', 'eyebrow', 'BI-TEMPORAL TIMELINE'));
+    head.appendChild(el('h2', 'view__title', entity.name || (node && node.name) || 'entity'));
+    var meta = [entity.kind ? String(entity.kind) : '', (entity.aliases || []).length ? 'aliases: ' + entity.aliases.slice(0, 4).join(', ') : '', events.length + ' events']
+      .filter(Boolean).join(' · ');
+    head.appendChild(el('p', 'small muted', meta));
+    host.appendChild(head);
+
+    if (!events.length) {
+      host.appendChild(el('div', 'empty', 'NO TIMELINE EVENTS RECORDED FOR THIS ENTITY IN ' + scopeValue().toUpperCase()));
+      return;
+    }
+
+    var extent = graphTimelineExtent(events);
+    var track = el('div', 'timeline-track');
+    track.setAttribute('role', 'group');
+    track.setAttribute('aria-label', 'Bi-temporal track: validity windows as bars, recorded-at markers above');
+    var markers = el('div', 'timeline-markers');
+    var rail = el('div', 'timeline-rail');
+    var bars = el('div', 'timeline-bars');
+    var axis = el('div', 'timeline-axis');
+    if (extent.known) {
+      axis.appendChild(el('span', 'timeline-axis__label', formatTime(extent.min)));
+      axis.appendChild(el('span', 'timeline-axis__label', formatTime(extent.max)));
+    }
+
+    events.forEach(function (event) {
+      var start = event.validAt !== undefined ? event.validAt : event.timestamp;
+      var end = event.invalidAt !== undefined ? event.invalidAt : (extent.known ? extent.max : start);
+      var left = graphTimelinePercent(start, extent.min, extent.max);
+      var right = graphTimelinePercent(end, extent.min, extent.max);
+      var width = Math.max(0.8, Math.round((right - left) * 10) / 10);
+
+      var marker = el('button', 'timeline-marker', '');
+      marker.type = 'button';
+      marker.setAttribute('data-kind', String(event.kind || 'event'));
+      marker.setAttribute('aria-label', 'Recorded ' + formatTime(event.recordedAt) + ' · ' + String(event.title || event.kind || 'event'));
+      marker.title = 'recorded ' + formatTime(event.recordedAt) + ' · ' + String(event.title || event.kind || 'event');
+      marker.style.left = graphTimelinePercent(event.recordedAt, extent.min, extent.max) + '%';
+      marker.addEventListener('click', function () { graphTimelineOpen(event); });
+      markers.appendChild(marker);
+
+      var bar = el('button', 'timeline-bar', String(event.title || event.kind || 'event'));
+      bar.type = 'button';
+      bar.setAttribute('data-kind', String(event.kind || 'event'));
+      bar.setAttribute('aria-label', graphTimelineBarLabel(event));
+      bar.title = graphTimelineBarLabel(event);
+      bar.style.left = left + '%';
+      bar.style.width = width + '%';
+      bar.addEventListener('click', function () { graphTimelineOpen(event); });
+      bars.appendChild(bar);
+    });
+
+    track.appendChild(markers);
+    track.appendChild(el('p', 'small muted timeline-legend', 'Bars are stated validity (valid_at → invalid_at); dots above are when the record was recorded.'));
+    track.appendChild(rail);
+    track.appendChild(bars);
+    track.appendChild(axis);
+    host.appendChild(track);
+
+    var list = el('div', 'timeline-events');
+    list.appendChild(el('p', 'section-label', 'EVENTS · ' + events.length));
+    var measured = events.slice().sort(function (a, b) {
+      var left = graphTimelineTime(a.timestamp);
+      var right = graphTimelineTime(b.timestamp);
+      if (left === right) return String(a.id).localeCompare(String(b.id));
+      return (isFinite(left) ? left : 0) - (isFinite(right) ? right : 0);
+    });
+    measured.forEach(function (event) {
+      var row = el('div', 'timeline-event');
+      row.setAttribute('data-kind', String(event.kind || 'event'));
+      var top = el('div', 'timeline-event__top');
+      var tags = el('div', 'actions');
+      tags.appendChild(el('span', 'badge badge--type', String(event.kind || 'event').toUpperCase()));
+      if (event.standing) tags.appendChild(badge(event.standing));
+      top.appendChild(tags);
+      top.appendChild(mono(formatTime(event.timestamp), 'muted small'));
+      row.appendChild(top);
+      row.appendChild(el('p', 'timeline-event__title', event.title || shortId(event.id)));
+      if (event.summary) row.appendChild(el('p', 'timeline-event__summary', event.summary));
+      if (event.predicate) row.appendChild(el('p', 'timeline-event__summary', 'PREDICATE ' + event.predicate + (event.targetEntityName ? ' → ' + event.targetEntityName : '')));
+      row.appendChild(el(
+        'p',
+        'result-card__meta',
+        'VALID ' + formatTime(event.validAt !== undefined ? event.validAt : event.timestamp) +
+          ' → ' + (event.invalidAt !== undefined ? formatTime(event.invalidAt) : 'open') +
+          ' · RECORDED ' + formatTime(event.recordedAt) +
+          (event.sourceUri ? ' · ' + event.sourceUri : '')
+      ));
+      (event.quotes || []).slice(0, 3).forEach(function (entry) {
+        var quote = el('blockquote', 'quote', entry.quote || '[quote not returned]');
+        var cite = el('cite');
+        cite.textContent = 'EVIDENCE ' + shortId(entry.evidenceId);
+        quote.appendChild(cite);
+        row.appendChild(quote);
+      });
+      var open = button('OPEN DETAIL', 'btn--small', function () { graphTimelineOpen(event); });
+      row.appendChild(open);
+      row.addEventListener('click', function () { graphTimelineOpen(event); });
+      list.appendChild(row);
+    });
+    host.appendChild(list);
+  }
+
+  /** Open a timeline event in the existing provenance / entity detail panel. */
+  function graphTimelineOpen(event) {
+    if (!event) return;
+    var onCanvas = state.graph && state.graph.nodeById ? state.graph.nodeById[event.id] : null;
+    if (onCanvas) {
+      graphSelectNode(onCanvas);
+      graphApplyInspectorTab('overview');
+      return;
+    }
+    var type = graphNodeProvenanceType({ type: event.kind });
+    var quote = (event.quotes || []).length ? String(event.quotes[0].quote || '') : '';
+    if (typeof renderProvenance === 'function') {
+      renderProvenance({
+        id: event.id,
+        type: type,
+        label: event.title,
+        content: event.summary || '',
+        standing: event.standing,
+        data: {
+          name: event.kind === 'relation' ? (event.targetEntityName || event.title) : event.title,
+          claimKey: event.kind === 'relation' ? undefined : event.title,
+          kind: event.kind,
+          standing: event.standing,
+          sourceUri: event.sourceUri,
+          quote: quote,
+          validAt: event.validAt,
+          invalidAt: event.invalidAt,
+          recordedAt: event.recordedAt
+        }
+      });
+    }
+    graphApplyInspectorTab('overview');
+    var section = $('provenance-section');
+    if (section) section.open = true;
   }
 
   // ---- network -----------------------------------------------------------
@@ -1986,6 +2256,7 @@ export const CLIENT_GRAPH = `
     graphBindSearch();
     graphBindEmptyCta();
     graphBindStatsPopover();
+    bindGraphInspectorTabs();
     var canvas = $('graph-canvas');
     if (!canvas) return;
     graphBindCanvas(canvas);

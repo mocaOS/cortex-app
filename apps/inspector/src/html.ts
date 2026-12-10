@@ -562,7 +562,14 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
           <span class="badge badge--type" id="graph-inspector-badge">Entity</span>
           <button class="inspector__close" type="button" id="graph-inspector-close" aria-label="Close entity inspector" title="Close inspector">×</button>
         </div>
+        <div class="inspector__tabs" role="tablist" aria-label="Entity inspector sections">
+          <button class="inspector__tab is-active" type="button" role="tab" id="graph-inspector-tab-overview" aria-controls="graph-inspector-body" aria-selected="true" tabindex="0">Overview</button>
+          <button class="inspector__tab" type="button" role="tab" id="graph-inspector-tab-timeline" aria-controls="graph-inspector-timeline-body" aria-selected="false" tabindex="-1">Timeline</button>
+        </div>
         <div class="inspector__body" id="graph-inspector-body"></div>
+        <div class="inspector__body inspector__body--timeline" id="graph-inspector-timeline-body" role="tabpanel" aria-labelledby="graph-inspector-tab-timeline" hidden>
+          <p class="inspector__empty">Select an entity to read its bi-temporal timeline.</p>
+        </div>
         <details class="provenance-section" id="provenance-section" open>
           <summary class="provenance-section__summary">Provenance · chain, mentions &amp; evidence links</summary>
           <div class="provenance-section__body" id="provenance-body">
@@ -679,6 +686,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
         <span class="tier-badge__dot" aria-hidden="true"></span>
         <span id="tier-badge-label">Models · syncing</span>
       </div>
+      <p class="capability-note" id="write-capability-note" role="note" hidden></p>
     </div>
 
     <div class="subtabs" role="tablist" aria-label="Advanced subviews">
@@ -741,6 +749,18 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     </section>
 
     <section class="subview" id="subview-curator" role="tabpanel" aria-labelledby="subtab-curator" tabindex="0" hidden>
+      <section class="panel" id="conflicts-card" aria-labelledby="conflicts-title">
+        <div class="panel__head">
+          <h2 class="panel__title" id="conflicts-title">Open conflicts</h2>
+          <span class="badge badge--type">GET /v1/conflicts · POST /v1/conflicts/resolve</span>
+          <button class="btn btn--small" type="button" id="conflicts-refresh">Refresh</button>
+        </div>
+        <div class="panel__body">
+          <p class="small muted">A contradiction is one claim key asserted with different content. Each side is shown with its verified quotes, principal and standing. Resolution is a signed curator act — accept one side (promoted to accepted) or retract both, with a reason that is signed into the audit chain.</p>
+          <div class="notice" id="conflicts-note" role="status" aria-live="polite" hidden></div>
+          <div id="conflicts-list"></div>
+        </div>
+      </section>
       <div class="toolbar">
         <button class="btn" type="button" id="curator-refresh">Reload queue</button>
       </div>
@@ -755,6 +775,134 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
         </span>
         <button class="btn" type="button" id="audit-copy-proof">Copy proof JSON</button>
       </div>
+
+      <section class="panel" id="cert-card" aria-labelledby="cert-title">
+        <div class="panel__head">
+          <h2 class="panel__title" id="cert-title">Deletion certificates</h2>
+          <span class="badge badge--type">GET /v1/audit/deletion-certificate/:tombstoneId · POST /v1/audit/deletion-certificate/verify</span>
+        </div>
+        <div class="panel__body">
+          <p class="small muted">A deletion certificate is a signed, content-free receipt for one tombstone: scope, value hash, tombstone signature and audit-chain state, never the deleted text. Download it for an auditor, or verify a certificate offline — no model and no network are contacted, so a read-only key is enough to verify.</p>
+          <div class="sync-grid">
+            <div class="sync-col">
+              <h3 class="section-label">01 · Download certificate</h3>
+              <label class="field">
+                <span class="field__label">Tombstone ID</span>
+                <input id="cert-tombstone-id" class="input input--mono" placeholder="tmb_…" autocomplete="off" spellcheck="false" />
+              </label>
+              <div class="toolbar">
+                <button class="btn btn--accent" type="button" id="cert-download-btn">Download certificate</button>
+              </div>
+              <div id="cert-recent"></div>
+              <div id="cert-download-result" class="sync-result"></div>
+            </div>
+            <div class="sync-col">
+              <h3 class="section-label">02 · Verify certificate (offline)</h3>
+              <label class="field">
+                <span class="field__label">Certificate JSON</span>
+                <textarea id="cert-verify-input" class="input input--mono" rows="7" spellcheck="false" placeholder='{"schemaVersion":1,"certificateId":"dcert_…"}'></textarea>
+              </label>
+              <label class="field">
+                <span class="field__label">…or upload a certificate file</span>
+                <input id="cert-verify-file" class="input input--mono" type="file" accept=".json,application/json" />
+              </label>
+              <div class="toolbar">
+                <button class="btn btn--accent" type="button" id="cert-verify-btn">Verify</button>
+              </div>
+              <div id="cert-verify-result" class="sync-result"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" id="webhooks-card" aria-labelledby="webhooks-title">
+        <div class="panel__head">
+          <h2 class="panel__title" id="webhooks-title">Watch webhooks</h2>
+          <span class="badge badge--type">GET/POST /v1/webhooks · POST /v1/webhooks/:id/test · DELETE /v1/webhooks/:id</span>
+          <button class="btn btn--small" type="button" id="webhooks-refresh">Refresh</button>
+        </div>
+        <div class="panel__body">
+          <p class="small muted">Signed HTTP callbacks for watch deltas, conflicts and sync outcomes. Deliveries carry <span class="mono">X-Cortex-Signature-256</span> when a signing secret is set; the secret is shown once on create and masked afterwards.</p>
+          <div class="key-reveal webhook-reveal" id="webhook-secret-reveal" hidden>
+            <div>
+              <p class="eyebrow">Signing secret · shown once</p>
+              <code class="key-reveal__value" id="webhook-secret-reveal-value"></code>
+              <p class="small muted" style="margin:6px 0 0">Copy it into the receiver now — the daemon never returns it again.</p>
+            </div>
+            <div class="actions">
+              <button class="btn btn--small" type="button" id="webhook-secret-dismiss">Done</button>
+            </div>
+          </div>
+          <div class="toolbar">
+            <label class="field" style="flex:1 1 260px">
+              <span class="field__label">Delivery URL</span>
+              <input id="webhook-url" class="input input--mono" placeholder="https://receiver.example.org/hooks/cortex" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="field" style="flex:0 1 180px">
+              <span class="field__label">Name (optional)</span>
+              <input id="webhook-name" class="input" placeholder="ops-log" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="field" style="flex:0 1 200px">
+              <span class="field__label">Signing secret (optional)</span>
+              <input id="webhook-secret" class="input input--mono" type="password" placeholder="whsec_… · stored encrypted" autocomplete="off" spellcheck="false" />
+            </label>
+          </div>
+          <div class="field">
+            <span class="field__label">Subscribed events</span>
+            <div class="event-grid" id="webhook-events" role="group" aria-label="Subscribed webhook events">
+              <label class="switch switch--sm"><input id="webhook-event-watch-delta" type="checkbox" checked /><span class="switch__track" aria-hidden="true"></span><span class="switch__label">watch.delta</span></label>
+              <label class="switch switch--sm"><input id="webhook-event-conflict-detected" type="checkbox" /><span class="switch__track" aria-hidden="true"></span><span class="switch__label">conflict.detected</span></label>
+              <label class="switch switch--sm"><input id="webhook-event-sync-completed" type="checkbox" /><span class="switch__track" aria-hidden="true"></span><span class="switch__label">sync.completed</span></label>
+              <label class="switch switch--sm"><input id="webhook-event-sync-failed" type="checkbox" /><span class="switch__track" aria-hidden="true"></span><span class="switch__label">sync.failed</span></label>
+            </div>
+          </div>
+          <div class="toolbar">
+            <button class="btn btn--accent" type="button" id="webhook-create-btn" data-requires-write="true">Add webhook</button>
+            <span class="small muted">No write capability? Every mutating control on this card is hidden.</span>
+          </div>
+          <div class="notice" id="webhooks-note" role="status" aria-live="polite" hidden></div>
+          <div id="webhooks-list"></div>
+        </div>
+      </section>
+
+      <section class="panel" id="prune-card" aria-labelledby="prune-title">
+        <div class="panel__head">
+          <h2 class="panel__title" id="prune-title">TTL prune</h2>
+          <span class="badge badge--type">POST /v1/prune · dryRun first</span>
+        </div>
+        <div class="panel__body">
+          <p class="small muted">The sweep retracts every evidence row and belief whose declared lifetime has elapsed at the evaluation point. Pinned records are never expired, and a destructive run writes signed tombstones. Always preview first: the destructive button only appears after a dry run for the current scope and options.</p>
+          <div class="toolbar">
+            <label class="field" style="flex:0 1 170px">
+              <span class="field__label">Evaluate as of (+days)</span>
+              <input id="prune-stale-days" class="input input--mono" type="number" min="0" max="3650" step="1" value="0" />
+            </label>
+            <label class="field" style="flex:0 1 170px">
+              <span class="field__label">Task TTL (days, optional)</span>
+              <input id="prune-task-ttl-days" class="input input--mono" type="number" min="0" max="3650" step="1" value="0" />
+            </label>
+            <label class="field" style="flex:0 1 150px">
+              <span class="field__label">Limit (optional)</span>
+              <input id="prune-limit" class="input input--mono" type="number" min="0" step="1" value="0" />
+            </label>
+            <label class="switch switch--sm">
+              <input id="prune-hard-forget" type="checkbox" />
+              <span class="switch__track" aria-hidden="true"></span>
+              <span class="switch__label">Hard forget evidence</span>
+            </label>
+          </div>
+          <label class="field">
+            <span class="field__label">Reason (recorded in this receipt — the daemon signs <span class="mono">ttl_expired</span>)</span>
+            <input id="prune-reason" class="input" placeholder="quarterly retention sweep" autocomplete="off" spellcheck="false" />
+          </label>
+          <div class="toolbar">
+            <button class="btn" type="button" id="prune-dry-run-btn">Preview prune (dry run)</button>
+            <button class="btn btn--danger" type="button" id="prune-execute-btn" data-requires-write="self" hidden>Run destructive prune</button>
+          </div>
+          <div class="prune-warning" id="prune-warning" role="alert" hidden></div>
+          <div id="prune-preview" class="sync-result"></div>
+        </div>
+      </section>
 
       <section class="panel" id="sync-panel" aria-labelledby="sync-panel-title">
         <div class="panel__head">

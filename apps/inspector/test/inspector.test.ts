@@ -38,6 +38,7 @@ import { CLIENT_PROVENANCE } from "../src/client/provenance.ts";
 import { CLIENT_CURATOR } from "../src/client/curator.ts";
 import { CLIENT_RECALL } from "../src/client/recall.ts";
 import { CLIENT_AUDIT } from "../src/client/audit.ts";
+import { CLIENT_GOVERNANCE } from "../src/client/governance.ts";
 
 /** Evaluate the exact shipped client functions (they are plain JS strings). */
 function evalClientModule<T>(source: string, names: string[]): T {
@@ -1118,7 +1119,6 @@ describe("Tier D enrichment UX", () => {
       expect(JSON.parse(String(calls[0]?.init.body))).toEqual({
         scopeId: "scope:private",
         concurrency: 2,
-        profile: "fast",
         retireAutoScaffolding: true,
       });
 
@@ -1128,7 +1128,6 @@ describe("Tier D enrichment UX", () => {
       expect(JSON.parse(String(second?.init.body))).toEqual({
         scopeId: "scope:private",
         concurrency: 2,
-        profile: "fast",
         retireAutoScaffolding: true,
         sourceUri: "upload://notes.md",
       });
@@ -1335,6 +1334,7 @@ describe("client runtime hygiene", () => {
       CLIENT_CURATOR,
       CLIENT_RECALL,
       CLIENT_AUDIT,
+      CLIENT_GOVERNANCE,
     ]) {
       expect(source).not.toContain(".innerHTML");
     }
@@ -3163,10 +3163,10 @@ describe("Inspector UX review regressions", () => {
       seen.add(id);
     }
 
-    // The client owns both abort routes and the fast enrichment profile.
+    // The client owns both abort routes; Tier D is one pipeline with no profile name.
     expect(INSPECTOR_CLIENT_JS).toContain("/v1/enrich/abort");
     expect(INSPECTOR_CLIENT_JS).toContain("/v1/reembed/abort");
-    expect(INSPECTOR_CLIENT_JS).toContain("profile: 'fast'");
+    expect(INSPECTOR_CLIENT_JS).not.toContain("profile: 'fast'");
     expect(INSPECTOR_CLIENT_JS).toContain("retireAutoScaffolding: true");
     expect(INSPECTOR_CLIENT_JS).toContain("abortActiveJob");
     expect(INSPECTOR_CLIENT_JS).not.toContain("onclick=");
@@ -3215,7 +3215,7 @@ describe("Inspector UX review regressions", () => {
     }
   });
 
-  test("startEnrichmentJob asks for the fast profile and retires auto scaffolding", async () => {
+  test("startEnrichmentJob posts the unified Tier D payload and retires auto scaffolding", async () => {
     const dom: Record<string, FakeNode> = {
       "stack-job-status": fakeNode(),
       "stack-enrich-concurrency": fakeNode({ value: "4" }),
@@ -3255,7 +3255,6 @@ describe("Inspector UX review regressions", () => {
       expect(start.body).toEqual({
         scopeId: "scope:private",
         concurrency: 4,
-        profile: "fast",
         retireAutoScaffolding: true,
       });
 
@@ -3360,5 +3359,1176 @@ describe("Inspector UX review regressions", () => {
     expect(html).toContain('body.is-graph-view .graph-shell:has(.inspector[data-open="true"]) .graph-zoom,');
     expect(html).toContain("body.is-graph-view .graph-shell.has-inspector-open .graph-zoom {\n  right: 382px;\n}");
     expect(html).toContain("bottom: calc(48vh + 20px); z-index: 13;");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Wave 33D — /ui governance & timeline surfaces, read-only capability gating
+// ---------------------------------------------------------------------------
+
+describe("governance surfaces markup, CSP and capability gate", () => {
+  interface FakeNode {
+    value: string;
+    checked: boolean;
+    hidden: boolean;
+    textContent: string;
+    title: string;
+    className: string;
+    disabled: boolean;
+    style: Record<string, string>;
+    attrs: Record<string, string>;
+    handlers: Record<string, Array<(event?: unknown) => void>>;
+    children: FakeNode[];
+    firstChild: FakeNode | null;
+    classList: {
+      toggle: (name: string, active: boolean) => void;
+      add: (name: string) => void;
+      remove: (name: string) => void;
+      contains: (name: string) => boolean;
+    };
+    addEventListener: (name: string, handler: (event?: unknown) => void) => void;
+    setAttribute: (name: string, value: string) => void;
+    removeAttribute: (name: string) => void;
+    getAttribute: (name: string) => string | null;
+    appendChild: (child: FakeNode) => FakeNode;
+    insertBefore: (child: FakeNode, reference: FakeNode | null) => FakeNode;
+    removeChild: (child: FakeNode) => void;
+    querySelectorAll: (selector?: string) => FakeNode[];
+    focus: () => void;
+  }
+
+  const created: FakeNode[] = [];
+
+  function fakeNode(seed: Partial<FakeNode> = {}): FakeNode {
+    const node: FakeNode = {
+      value: "",
+      checked: false,
+      hidden: false,
+      textContent: "",
+      title: "",
+      className: "",
+      disabled: false,
+      style: {},
+      attrs: {},
+      handlers: {},
+      children: [],
+      firstChild: null,
+      classList: {
+        toggle() {},
+        add() {},
+        remove() {},
+        contains: () => false,
+      },
+      addEventListener(name, handler) {
+        node.handlers[name] = [...(node.handlers[name] ?? []), handler];
+      },
+      setAttribute(name, value) {
+        node.attrs[name] = String(value);
+        if (name === "class") node.className = String(value);
+      },
+      removeAttribute(name) {
+        delete node.attrs[name];
+      },
+      getAttribute(name) {
+        if (name === "class") return node.className || null;
+        return node.attrs[name] ?? null;
+      },
+      appendChild(child) {
+        node.children.push(child);
+        node.firstChild = node.children[0] ?? null;
+        return child;
+      },
+      insertBefore(child, reference) {
+        const index = reference ? node.children.indexOf(reference) : -1;
+        if (index < 0) return node.appendChild(child);
+        node.children.splice(index, 0, child);
+        node.firstChild = node.children[0] ?? null;
+        return child;
+      },
+      removeChild(child) {
+        node.children = node.children.filter((entry) => entry !== child);
+        node.firstChild = node.children[0] ?? null;
+      },
+      querySelectorAll(selector?: string) {
+        const matches: FakeNode[] = [];
+        const walk = (current: FakeNode): void => {
+          for (const child of current.children) {
+            if (selector && child.getAttribute("data-requires-write") !== null) {
+              if (selector === "[data-requires-write]") matches.push(child);
+            }
+            walk(child);
+          }
+        };
+        walk(node);
+        return matches;
+      },
+      focus() {},
+      ...seed,
+    };
+    return node;
+  }
+
+  function installDom(elements: Record<string, FakeNode>, gated: FakeNode[] = []): () => void {
+    const global = globalThis as { document?: unknown };
+    const saved = global.document;
+    global.document = {
+      getElementById: (id: string) => elements[id] ?? null,
+      querySelector: () => null,
+      querySelectorAll: (selector: string) => (selector === "[data-requires-write]" ? gated : []),
+      addEventListener: () => {},
+      activeElement: null,
+      createElement: () => {
+        const node = fakeNode();
+        created.push(node);
+        return node;
+      },
+    };
+    return () => {
+      global.document = saved;
+    };
+  }
+
+  function evalWithCore<T>(names: string[], source = ""): T {
+    const picks = names.map((name) => `${name}: ${name}`).join(", ");
+    const body = `return ${CLIENT_CORE.trim()}\n${source}\nreturn { ${picks} };\n})();`;
+    return new Function(body)() as T;
+  }
+
+  function installWindow(): () => void {
+    const global = globalThis as { window?: unknown };
+    const saved = global.window;
+    global.window = {
+      setTimeout: () => 1,
+      clearTimeout: () => undefined,
+      setInterval: () => 1,
+      clearInterval: () => undefined,
+      sessionStorage: { getItem: () => null, setItem: () => undefined },
+    };
+    return () => {
+      global.window = saved;
+    };
+  }
+
+  function textOf(node: FakeNode | null | undefined): string {
+    if (!node) return "";
+    return [node.textContent, ...node.children.map((child) => textOf(child))].join(" ");
+  }
+
+  function resetCreated(): void {
+    created.length = 0;
+  }
+
+  function findCreated(predicate: (node: FakeNode) => boolean): FakeNode | undefined {
+    return created.find(predicate);
+  }
+
+  test("ships the conflicts, timeline, certificate, webhook and prune contracts", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-w33d-markup" });
+    for (const id of [
+      "conflicts-card",
+      "conflicts-refresh",
+      "conflicts-note",
+      "conflicts-list",
+      "graph-inspector-tab-overview",
+      "graph-inspector-tab-timeline",
+      "graph-inspector-timeline-body",
+      "cert-card",
+      "cert-tombstone-id",
+      "cert-download-btn",
+      "cert-recent",
+      "cert-verify-input",
+      "cert-verify-file",
+      "cert-verify-btn",
+      "cert-verify-result",
+      "webhooks-card",
+      "webhook-url",
+      "webhook-name",
+      "webhook-secret",
+      "webhook-events",
+      "webhook-create-btn",
+      "webhook-secret-reveal",
+      "webhook-secret-reveal-value",
+      "webhook-secret-dismiss",
+      "webhooks-refresh",
+      "webhooks-note",
+      "webhooks-list",
+      "prune-card",
+      "prune-stale-days",
+      "prune-task-ttl-days",
+      "prune-limit",
+      "prune-hard-forget",
+      "prune-reason",
+      "prune-dry-run-btn",
+      "prune-execute-btn",
+      "prune-warning",
+      "prune-preview",
+      "write-capability-note",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    // The two mutating panels are marked for the capability gate.
+    expect(html).toContain('id="webhook-create-btn" data-requires-write="true"');
+    expect(html).toContain('id="prune-execute-btn" data-requires-write="self" hidden');
+    // Both routes of every governance surface are referenced.
+    for (const route of [
+      "/v1/conflicts",
+      "/v1/conflicts/resolve",
+      "/v1/graph/entity/",
+      "/timeline",
+      "/v1/audit/deletion-certificate/",
+      "/verify",
+      "/v1/webhooks",
+      "/v1/prune",
+    ]) {
+      expect(INSPECTOR_CLIENT_JS).toContain(route);
+    }
+    // CSP and the textContent-only DOM contract survive the new panels.
+    const csp = inspectorContentSecurityPolicy({ nonce: "nonce-w33d-markup" });
+    expect(csp).toContain("script-src 'nonce-nonce-w33d-markup'");
+    expect(csp).toContain("object-src 'none'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(html).toContain('<script nonce="nonce-w33d-markup">');
+    expect(html).toContain('<style nonce="nonce-w33d-markup">');
+    expect(html).not.toContain("innerHTML");
+    expect(html).not.toContain("onclick=");
+    expect(INSPECTOR_CLIENT_JS).toContain("document.createElement");
+    expect(INSPECTOR_CLIENT_JS).not.toContain(".innerHTML");
+
+    // Zero duplicate ids after the new panels.
+    const seen = new Set<string>();
+    for (const match of html.matchAll(/\sid="([^"]+)"/gu)) {
+      const id = match[1] ?? "";
+      expect(seen.has(id)).toBe(false);
+      seen.add(id);
+    }
+  });
+
+  test("keeps zero wave jargon and zero fast-profile branding user-visible", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-w33d-copy" });
+    for (const surface of [html, INSPECTOR_CLIENT_JS]) {
+      expect(surface).not.toContain("Wave ");
+      expect(surface).not.toContain("WAVE ");
+      expect(surface).not.toContain("W27F");
+      expect(surface).not.toContain("profile: 'fast'");
+      expect(surface).not.toContain("(fast profile)");
+    }
+    expect(INSPECTOR_CLIENT_JS).toContain("retireAutoScaffolding: true");
+  });
+
+  test("the capability gate maps every key prefix the daemon mints", () => {
+    const dom: Record<string, FakeNode> = {
+      "api-key-input": fakeNode({ value: "" }),
+    };
+    const restore = installDom(dom);
+    try {
+      const api = evalWithCore<{
+        state: { health: unknown };
+        hasWriteCapability: () => boolean;
+        apiKeyRole: (key: string) => string;
+        writeCapabilityReason: () => string;
+      }>(["state", "hasWriteCapability", "apiKeyRole", "writeCapabilityReason"]);
+
+      expect(api.apiKeyRole("cortex_ro_abc")).toBe("read");
+      expect(api.apiKeyRole("cortex_in_abc")).toBe("ingest");
+      expect(api.apiKeyRole("cortex_rw_abc")).toBe("write");
+      expect(api.apiKeyRole("cortex_ad_abc")).toBe("admin");
+      expect(api.apiKeyRole("operator-token")).toBe("custom");
+      expect(api.apiKeyRole("")).toBe("");
+
+      // No key + a daemon that requires none: local mode may write.
+      api.state.health = { apiKeyRequired: false };
+      (dom["api-key-input"] as FakeNode).value = "";
+      expect(api.hasWriteCapability()).toBe(true);
+
+      // No key + a daemon that requires one: no writes until a key is entered.
+      api.state.health = { apiKeyRequired: true };
+      expect(api.hasWriteCapability()).toBe(false);
+      expect(api.writeCapabilityReason()).toContain("requires an API key");
+
+      for (const [key, writable] of [
+        ["cortex_ro_demo", false],
+        ["cortex_in_demo", false],
+        ["cortex_rw_demo", true],
+        ["cortex_ad_demo", true],
+        ["custom-operator-key", true],
+      ] as const) {
+        (dom["api-key-input"] as FakeNode).value = key;
+        expect(api.hasWriteCapability()).toBe(writable);
+      }
+
+      (dom["api-key-input"] as FakeNode).value = "  cortex_ro_demo  ";
+      expect(api.hasWriteCapability()).toBe(false);
+      expect(api.writeCapabilityReason()).toContain("Read-only API key");
+      (dom["api-key-input"] as FakeNode).value = "cortex_in_demo";
+      expect(api.writeCapabilityReason()).toContain("Ingest-only API key");
+    } finally {
+      restore();
+    }
+  });
+
+  test("applyWriteCapability hides and disables every mutating control", () => {
+    const create = fakeNode();
+    const accept = fakeNode();
+    accept.attrs["data-requires-write"] = "true";
+    const prune = fakeNode();
+    prune.attrs["data-requires-write"] = "self";
+    const dom: Record<string, FakeNode> = {
+      "api-key-input": fakeNode({ value: "cortex_ro_demo" }),
+      "write-capability-note": fakeNode({ hidden: true }),
+      "prune-execute-btn": prune,
+    };
+    const restore = installDom(dom, [accept, create, prune]);
+    try {
+      const api = evalWithCore<{
+        state: { health: unknown };
+        applyWriteCapability: () => boolean;
+      }>(["state", "applyWriteCapability"]);
+      api.state.health = { apiKeyRequired: false };
+
+      expect(api.applyWriteCapability()).toBe(false);
+      expect(accept.hidden).toBe(true);
+      expect(accept.disabled).toBe(true);
+      expect(accept.attrs["hidden"]).toBe("hidden");
+      // 'self' gate: disabled by the capability, kept visible/enabled by its own module.
+      expect(prune.disabled).toBe(true);
+      expect(dom["write-capability-note"]?.hidden).toBe(false);
+      expect(dom["write-capability-note"]?.textContent).toContain("Read-only API key");
+
+      // A write key re-shows them and clears the note.
+      (dom["api-key-input"] as FakeNode).value = "cortex_rw_demo";
+      expect(api.applyWriteCapability()).toBe(true);
+      expect(accept.hidden).toBe(false);
+      expect(accept.disabled).toBe(false);
+      expect(accept.attrs["hidden"]).toBeUndefined();
+      expect(prune.disabled).toBe(false);
+      expect(dom["write-capability-note"]?.hidden).toBe(true);
+    } finally {
+      restore();
+    }
+  });
+
+  test("a 403 renders inline and never clears the operator's key", async () => {
+    const dom: Record<string, FakeNode> = {
+      "api-key-input": fakeNode({ value: "cortex_rw_demo" }),
+      "conflicts-list": fakeNode(),
+      "conflicts-note": fakeNode({ hidden: true }),
+      toast: fakeNode({ classList: { toggle() {}, add() {}, remove() {}, contains: () => false } }),
+    };
+    const restore = installDom(dom);
+    const savedWindow = (globalThis as { window?: unknown }).window;
+    const savedFetch = globalThis.fetch;
+    (globalThis as { window?: unknown }).window = {
+      setTimeout: () => 1,
+      clearTimeout: () => undefined,
+      sessionStorage: { getItem: () => null, setItem: () => undefined },
+    };
+    globalThis.fetch = (async () => ({
+      ok: false,
+      status: 403,
+      text: async () => JSON.stringify({ success: false, error: "scope_forbidden", code: "scope_forbidden" }),
+    })) as unknown as typeof fetch;
+    try {
+      const api = evalWithCore<{ loadConflicts: () => Promise<void> }>(["loadConflicts"], CLIENT_CURATOR);
+      await api.loadConflicts();
+      const list = textOf(dom["conflicts-list"]);
+      expect(list).toContain("CONFLICTS UNAVAILABLE");
+      expect(list).toContain("403");
+      expect(list).toContain("Your key is still set");
+      expect(list).toContain("Raw detail");
+      expect(list).not.toContain("NO OPEN CONTRADICTIONS");
+      expect(dom["conflicts-note"]?.attrs["data-state"]).toBe("error");
+      // The key is untouched — a refused write is not a logout.
+      expect(dom["api-key-input"]?.value).toBe("cortex_rw_demo");
+    } finally {
+      globalThis.fetch = savedFetch;
+      (globalThis as { window?: unknown }).window = savedWindow;
+      restore();
+    }
+  });
+
+  test("the conflicts panel renders side-by-side evidence and resolves with a receipt", async () => {
+    resetCreated();
+    const list = fakeNode();
+    const dom: Record<string, FakeNode> = {
+      "api-key-input": fakeNode({ value: "cortex_rw_demo" }),
+      "conflicts-list": list,
+      "conflicts-note": fakeNode({ hidden: true }),
+      "confirm-dialog": fakeNode(),
+      "confirm-title": fakeNode(),
+      "confirm-eyebrow": fakeNode(),
+      "confirm-body": fakeNode(),
+      "confirm-cancel": fakeNode(),
+      "confirm-ok": fakeNode(),
+      "confirm-reason": fakeNode({ value: "" }),
+      "confirm-reason-wrap": fakeNode({ hidden: true }),
+      toast: fakeNode({ classList: { toggle() {}, add() {}, remove() {}, contains: () => false } }),
+    };
+    const restore = installDom(dom);
+    const savedWindow = (globalThis as { window?: unknown }).window;
+    const savedFetch = globalThis.fetch;
+    (globalThis as { window?: unknown }).window = {
+      setTimeout: () => 1,
+      clearTimeout: () => undefined,
+      sessionStorage: { getItem: () => null, setItem: () => undefined },
+    };
+    const group = {
+      scopeId: "scope:private",
+      claimKey: "claim:orion:location",
+      detectedAt: 1_700_000_000_000,
+      candidates: [
+        {
+          beliefId: "bl_side_a",
+          claimKey: "claim:orion:location",
+          content: "The ORION-88 payload is stored in Zurich.",
+          standing: "contested",
+          kind: "fact",
+          assertedBy: "human:alice",
+          recordedAt: 1_700_000_000_000,
+          quotes: [{ evidenceId: "ev_vault", quote: "Helios Vault stores the ORION-88 payload in Zurich." }],
+          derivedFrom: ["ev_vault"],
+        },
+        {
+          beliefId: "bl_side_b",
+          claimKey: "claim:orion:location",
+          content: "The ORION-88 payload is stored in Oslo.",
+          standing: "contested",
+          kind: "fact",
+          assertedBy: "human:bob",
+          recordedAt: 1_700_000_100_000,
+          quotes: [{ evidenceId: "ev_audit", quote: "The audit placed ORION-88 in Oslo." }],
+          derivedFrom: ["ev_audit"],
+        },
+      ],
+    };
+    const posts: Array<{ url: string; body: unknown }> = [];
+    globalThis.fetch = (async (url: string, init?: { body?: string }) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      posts.push({ url: String(url), body });
+      if (String(url).indexOf("/v1/conflicts/resolve") === 0) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              success: true,
+              result: {
+                scopeId: "scope:private",
+                claimKey: "claim:orion:location",
+                action: "accept_winner",
+                winnerBeliefId: "bl_side_a",
+                approvedBeliefId: "bl_side_a",
+                retractedBeliefIds: ["bl_side_b"],
+              },
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ success: true, scopeId: "scope:private", conflicts: [group] }),
+      };
+    }) as unknown as typeof fetch;
+    try {
+      const api = evalWithCore<{
+        bindDialog: () => void;
+        loadConflicts: () => Promise<void>;
+      }>(["bindDialog", "loadConflicts"], CLIENT_CURATOR);
+      api.bindDialog();
+      await api.loadConflicts();
+
+      const rendered = textOf(list);
+      expect(rendered).toContain("claim:orion:location");
+      expect(rendered).toContain("The ORION-88 payload is stored in Zurich.");
+      expect(rendered).toContain("The ORION-88 payload is stored in Oslo.");
+      expect(rendered).toContain("Helios Vault stores the ORION-88 payload in Zurich.");
+      expect(rendered).toContain("human:alice");
+      expect(rendered).toContain("human:bob");
+      expect(rendered).toContain("CONTESTED");
+      expect(rendered).toContain("OPEN CONTRADICTION");
+      // Two Accept buttons (one per side) and one Retract both.
+      const acceptButtons = created.filter((node) => node.textContent === "ACCEPT THIS SIDE");
+      expect(acceptButtons).toHaveLength(2);
+      expect(created.filter((node) => node.textContent === "RETRACT BOTH")).toHaveLength(1);
+      expect(acceptButtons[0]?.hidden).toBe(false);
+
+      // Accept the first side: the confirm dialog demands a signed reason.
+      acceptButtons[0]?.handlers["click"]?.[0]?.();
+      expect(dom["confirm-title"]?.textContent).toContain("Accept this side");
+      dom["confirm-reason"]!.value = "curator accepts the Zurich side";
+      dom["confirm-ok"]?.handlers["click"]?.[0]?.();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+
+      const resolvePost = posts.find((entry) => entry.url === "/v1/conflicts/resolve");
+      if (!resolvePost) throw new Error("the panel never posted /v1/conflicts/resolve");
+      expect(resolvePost.body).toEqual({
+        scopeId: "scope:private",
+        claimKey: "claim:orion:location",
+        action: "accept_winner",
+        reason: "curator accepts the Zurich side",
+        winnerBeliefId: "bl_side_a",
+      });
+
+      // The signed receipt stays visible above the refreshed list.
+      const withReceipt = textOf(list);
+      expect(withReceipt).toContain("RESOLUTION RECEIPTS");
+      expect(withReceipt).toContain("STANDING CHANGE");
+      expect(withReceipt).toContain("WINNER → ACCEPTED");
+      expect(withReceipt).toContain("RETRACTED");
+      expect(withReceipt).toContain("bl_side_b");
+    } finally {
+      globalThis.fetch = savedFetch;
+      (globalThis as { window?: unknown }).window = savedWindow;
+      restore();
+    }
+  });
+
+  test("retract_both posts the exact conflict enum", async () => {
+    resetCreated();
+    const list = fakeNode();
+    const dom: Record<string, FakeNode> = {
+      "api-key-input": fakeNode({ value: "cortex_rw_demo" }),
+      "conflicts-list": list,
+      "conflicts-note": fakeNode({ hidden: true }),
+      "confirm-dialog": fakeNode(),
+      "confirm-title": fakeNode(),
+      "confirm-eyebrow": fakeNode(),
+      "confirm-body": fakeNode(),
+      "confirm-cancel": fakeNode(),
+      "confirm-ok": fakeNode(),
+      "confirm-reason": fakeNode({ value: "" }),
+      "confirm-reason-wrap": fakeNode({ hidden: true }),
+      toast: fakeNode({ classList: { toggle() {}, add() {}, remove() {}, contains: () => false } }),
+    };
+    const restore = installDom(dom);
+    const savedWindow = (globalThis as { window?: unknown }).window;
+    const savedFetch = globalThis.fetch;
+    (globalThis as { window?: unknown }).window = {
+      setTimeout: () => 1,
+      clearTimeout: () => undefined,
+      sessionStorage: { getItem: () => null, setItem: () => undefined },
+    };
+    const posts: Array<{ url: string; body: unknown }> = [];
+    globalThis.fetch = (async (url: string, init?: { body?: string }) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      posts.push({ url: String(url), body });
+      if (String(url).indexOf("/v1/conflicts/resolve") === 0) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              success: true,
+              result: {
+                scopeId: "scope:private",
+                claimKey: "claim:orion:location",
+                action: "retract_both",
+                retractedBeliefIds: ["bl_side_a", "bl_side_b"],
+              },
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            success: true,
+            scopeId: "scope:private",
+            conflicts: [
+              {
+                scopeId: "scope:private",
+                claimKey: "claim:orion:location",
+                detectedAt: 1,
+                candidates: [
+                  { beliefId: "bl_side_a", claimKey: "claim:orion:location", content: "Zurich", standing: "contested", kind: "fact", assertedBy: "human:alice", recordedAt: 1, quotes: [], derivedFrom: [] },
+                  { beliefId: "bl_side_b", claimKey: "claim:orion:location", content: "Oslo", standing: "contested", kind: "fact", assertedBy: "human:bob", recordedAt: 2, quotes: [], derivedFrom: [] },
+                ],
+              },
+            ],
+          }),
+      };
+    }) as unknown as typeof fetch;
+    try {
+      const api = evalWithCore<{ bindDialog: () => void; loadConflicts: () => Promise<void> }>(
+        ["bindDialog", "loadConflicts"],
+        CLIENT_CURATOR,
+      );
+      api.bindDialog();
+      await api.loadConflicts();
+      const retract = created.find((node) => node.textContent === "RETRACT BOTH");
+      retract?.handlers["click"]?.[0]?.();
+      dom["confirm-reason"]!.value = "neither side is good enough";
+      dom["confirm-ok"]?.handlers["click"]?.[0]?.();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const post = posts.find((entry) => entry.url === "/v1/conflicts/resolve");
+      expect(post?.body).toEqual({
+        scopeId: "scope:private",
+        claimKey: "claim:orion:location",
+        action: "retract_both",
+        reason: "neither side is good enough",
+      });
+      expect(textOf(list)).toContain("ALL SIDES RETRACTED");
+    } finally {
+      globalThis.fetch = savedFetch;
+      (globalThis as { window?: unknown }).window = savedWindow;
+      restore();
+    }
+  });
+
+  test("the entity timeline renders bi-temporal bars, recorded markers and honest errors", async () => {
+    resetCreated();
+    const host = fakeNode();
+    const dom: Record<string, FakeNode> = {
+      "graph-inspector-timeline-body": host,
+    };
+    const restore = installDom(dom);
+    const savedFetch = globalThis.fetch;
+    let answer: Record<string, unknown> = { ok: true, status: 200 };
+    const calls: string[] = [];
+    globalThis.fetch = (async (url: string) => {
+      calls.push(String(url));
+      if (answer.ok === false) {
+        return {
+          ok: false,
+          status: Number(answer.status),
+          text: async () => JSON.stringify({ success: false, error: "scope_forbidden" }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(answer["body"]) };
+    }) as unknown as typeof fetch;
+    try {
+      const api = evalWithCore<{ graphLoadTimeline: (node: unknown) => Promise<void> }>(
+        ["graphLoadTimeline"],
+        CLIENT_GRAPH,
+      );
+      answer["body"] = {
+        success: true,
+        timeline: {
+          scopeId: "scope:private",
+          entity: { id: "ent_1", name: "Zurich", normalizedName: "zurich", kind: "place", aliases: ["ZRH"] },
+          events: [
+            {
+              kind: "evidence",
+              id: "ev_1",
+              timestamp: 1_700_000_000_000,
+              validAt: 1_700_000_000_000,
+              recordedAt: 1_700_000_500_000,
+              title: "Helios Vault briefing",
+              summary: "Helios Vault stores the ORION-88 payload in Zurich.",
+              sourceUri: "file:///seed/helios-vault.md",
+              quotes: [{ evidenceId: "ev_1", quote: "Helios Vault stores the ORION-88 payload in Zurich." }],
+            },
+            {
+              kind: "belief",
+              id: "bl_1",
+              timestamp: 1_700_100_000_000,
+              validAt: 1_700_100_000_000,
+              invalidAt: 1_700_200_000_000,
+              recordedAt: 1_700_150_000_000,
+              title: "claim:helios:operator",
+              summary: "Nordlicht operates Helios Vault.",
+              standing: "corroborated",
+            },
+          ],
+        },
+      };
+      await api.graphLoadTimeline({ id: "ent_1", name: "Zurich" });
+
+      expect(calls[0]).toBe("/v1/graph/entity/ent_1/timeline?scope=scope%3Aprivate");
+      const rendered = textOf(host);
+      expect(rendered).toContain("BI-TEMPORAL TIMELINE");
+      expect(rendered).toContain("Zurich");
+      expect(rendered).toContain("EVENTS · 2");
+      expect(rendered).toContain("Helios Vault stores the ORION-88 payload in Zurich.");
+      const bars = created.filter((node) => node.className === "timeline-bar");
+      const markers = created.filter((node) => node.className === "timeline-marker");
+      expect(bars).toHaveLength(2);
+      expect(markers).toHaveLength(2);
+      for (const bar of bars) {
+        expect(bar.style["left"]).toMatch(/^\d+(\.\d+)?%$/);
+        expect(bar.style["width"]).toMatch(/^\d+(\.\d+)?%$/);
+      }
+      for (const marker of markers) {
+        expect(marker.style["left"]).toMatch(/^\d+(\.\d+)?%$/);
+      }
+      // The first event sits at the very start of the extent, the second later.
+      expect(Number.parseFloat(String(bars[0]?.style["left"]))).toBeLessThan(2);
+      expect(Number.parseFloat(String(markers[0]?.style["left"]))).toBeLessThan(2);
+      expect(Number.parseFloat(String(bars[1]?.style["left"]))).toBeGreaterThan(40);
+      // Clicking a marker opens the existing provenance/detail panel, not a new one.
+      const provenanceEvents = markers[0]?.handlers["click"] ?? [];
+      expect(provenanceEvents.length).toBe(1);
+      provenanceEvents[0]?.();
+
+      // A failed read is honest: the plain reason plus raw detail, never "no events".
+      answer = { ok: false, status: 404 };
+      host.children.length = 0;
+      await api.graphLoadTimeline({ id: "ent_1", name: "Zurich" });
+      const failure = textOf(host);
+      expect(failure).toContain("TIMELINE UNAVAILABLE");
+      expect(failure).toContain("404");
+      expect(failure).toContain("Raw detail");
+      expect(failure).not.toContain("NO TIMELINE EVENTS");
+    } finally {
+      globalThis.fetch = savedFetch;
+      restore();
+    }
+  });
+
+  test("the certificate card downloads signed JSON and verifies offline", async () => {
+    resetCreated();
+    const result = fakeNode();
+    const downloadResult = fakeNode();
+    const dom: Record<string, FakeNode> = {
+      "cert-verify-result": result,
+      "cert-verify-input": fakeNode({ value: "" }),
+      "cert-download-result": downloadResult,
+      "cert-tombstone-id": fakeNode({ value: "tmb_1234567890abcdef" }),
+      "cert-recent": fakeNode(),
+      toast: fakeNode({ classList: { toggle() {}, add() {}, remove() {}, contains: () => false } }),
+    };
+    const restore = installDom(dom);
+    const restoreWindow = installWindow();
+    const savedFetch = globalThis.fetch;
+    const certificate = {
+      schemaVersion: 1,
+      certificateId: "dcert_0123456789abcdef",
+      issuedAt: 1_700_000_000_000,
+      issuerPrincipalId: "human:inspector",
+      issuerPublicKeyPem: "-----BEGIN PUBLIC KEY-----\nABC\n-----END PUBLIC KEY-----",
+      scopeId: "scope:private",
+      tombstoneId: "tmb_1234567890abcdef",
+      valueHash: "a".repeat(64),
+      reason: "retention sweep",
+      tombstoneCreatedAt: 1_700_000_000_000,
+      tombstoneSignature: "ff",
+      tombstoneSignedBy: "human:inspector",
+      cryptoShredded: true,
+      auditChainVerified: true,
+      payloadHash: "b".repeat(64),
+      signature: "cc",
+    };
+    const calls: Array<{ url: string; body: unknown }> = [];
+    let verifyAnswer: Record<string, unknown> = { success: true, valid: true, issues: [] };
+    globalThis.fetch = (async (url: string, init?: { body?: string }) => {
+      calls.push({ url: String(url), body: init?.body ? JSON.parse(init.body) : null });
+      if (String(url).indexOf("/verify") > 0) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(verifyAnswer) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ success: true, certificate, markdown: "# Deletion certificate" }),
+      };
+    }) as unknown as typeof fetch;
+    try {
+      const api = evalWithCore<{
+        governanceCertDownload: (id?: string) => Promise<void>;
+        governanceCertVerify: () => Promise<void>;
+        governanceRememberTombstones: (ids: string[]) => void;
+      }>(["governanceCertDownload", "governanceCertVerify", "governanceRememberTombstones"], CLIENT_GOVERNANCE);
+
+      await api.governanceCertDownload();
+      expect(calls[0]?.url).toBe("/v1/audit/deletion-certificate/tmb_1234567890abcdef");
+      const preview = textOf(downloadResult);
+      expect(preview).toContain("SIGNED CERTIFICATE");
+      expect(preview).toContain("dcert_0123456789abcdef");
+      expect(preview).toContain("scope:private");
+      expect(preview).toContain("CRYPTO SHREDDED");
+      expect(preview).toContain("TRUE");
+
+      // A valid certificate passes offline with the four structured fields.
+      dom["cert-verify-input"]!.value = JSON.stringify(certificate);
+      await api.governanceCertVerify();
+      const verified = textOf(result);
+      expect(verified).toContain("PASS");
+      expect(verified).toContain("VALID");
+      expect(verified).toContain("TOMBSTONE ID");
+      expect(verified).toContain("tmb_1234567890abcdef");
+      expect(verified).toContain("SCOPE");
+      expect(verified).toContain("scope:private");
+      expect(verified).toContain("KEY HANDLE");
+      expect(verified).toContain("human:inspector");
+      const verifyCall = calls.find((entry) => entry.url === "/v1/audit/deletion-certificate/verify");
+      expect(verifyCall?.body).toEqual({ certificate });
+
+      // A tampered certificate fails cleanly with the issues listed.
+      verifyAnswer = { success: true, valid: false, issues: ["payload hash mismatch"] };
+      await api.governanceCertVerify();
+      const tampered = textOf(result);
+      expect(tampered).toContain("FAIL");
+      expect(tampered).toContain("payload hash mismatch");
+      expect(tampered).not.toContain("PASS");
+
+      // Invalid JSON never reaches the daemon.
+      const before = calls.length;
+      dom["cert-verify-input"]!.value = "{not json";
+      await api.governanceCertVerify();
+      expect(textOf(result)).toContain("NOT VALID JSON");
+      expect(calls.length).toBe(before);
+
+      // Tombstones from a forget result get a one-click certificate.
+      api.governanceRememberTombstones(["tmb_from_forget_0001"]);
+      expect(textOf(dom["cert-recent"])).toContain("tmb_from_forget_0001");
+    } finally {
+      globalThis.fetch = savedFetch;
+      restore();
+    }
+  });
+
+  test("webhooks create with a one-time secret reveal and stay masked in the list", async () => {
+    resetCreated();
+    const list = fakeNode();
+    const note = fakeNode({ hidden: true });
+    const reveal = fakeNode({ hidden: true });
+    const revealValue = fakeNode();
+    const dom: Record<string, FakeNode> = {
+      "api-key-input": fakeNode({ value: "cortex_rw_demo" }),
+      "webhooks-list": list,
+      "webhooks-note": note,
+      "webhook-secret-reveal": reveal,
+      "webhook-secret-reveal-value": revealValue,
+      "webhook-url": fakeNode({ value: "http://127.0.0.1:9/hook" }),
+      "webhook-name": fakeNode({ value: "ops" }),
+      "webhook-secret": fakeNode({ value: "whsec_demo_secret" }),
+      "webhook-create-btn": fakeNode(),
+      "webhook-event-watch-delta": fakeNode({ checked: true }),
+      "webhook-event-conflict-detected": fakeNode({ checked: false }),
+      "webhook-event-sync-completed": fakeNode({ checked: false }),
+      "webhook-event-sync-failed": fakeNode({ checked: false }),
+      "confirm-dialog": fakeNode(),
+      "confirm-title": fakeNode(),
+      "confirm-eyebrow": fakeNode(),
+      "confirm-body": fakeNode(),
+      "confirm-cancel": fakeNode(),
+      "confirm-ok": fakeNode(),
+      "confirm-reason": fakeNode({ value: "" }),
+      "confirm-reason-wrap": fakeNode({ hidden: true }),
+      toast: fakeNode({ classList: { toggle() {}, add() {}, remove() {}, contains: () => false } }),
+    };
+    const restore = installDom(dom);
+    const restoreWindow = installWindow();
+    const savedFetch = globalThis.fetch;
+    const calls: Array<{ url: string; method: string; body: unknown }> = [];
+    let hooks: Array<Record<string, unknown>> = [];
+    globalThis.fetch = (async (url: string, init?: { body?: string; method?: string }) => {
+      const target = String(url);
+      const body = init?.body ? JSON.parse(init.body) : null;
+      calls.push({ url: target, method: String(init?.method || "GET"), body });
+      if (target === "/v1/webhooks" && init?.method === "POST") {
+        const created = {
+          id: "whk_1",
+          scopeId: "scope:private",
+          name: "ops",
+          url: "http://127.0.0.1:9/hook",
+          events: ["watch.delta"],
+          enabled: true,
+          hasSecret: true,
+          consecutiveFailures: 0,
+          createdAt: 1_700_000_000_000,
+        };
+        hooks = [created];
+        return { ok: true, status: 201, text: async () => JSON.stringify({ success: true, webhook: created }) };
+      }
+      if (target.indexOf("/test") > 0) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              success: true,
+              delivered: true,
+              delivery: { webhookId: "whk_1", deliveryId: "whd_1", ok: true, attempts: 1, statusCode: 202, durationMs: 4 },
+            }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ success: true, scopeId: "scope:private", webhooks: hooks }) };
+    }) as unknown as typeof fetch;
+    try {
+      const api = evalWithCore<{
+        governanceLoadWebhooks: () => Promise<void>;
+        governanceCreateWebhook: () => Promise<void>;
+        governanceTestWebhook: (hook: unknown, outcome: FakeNode, control: FakeNode) => Promise<void>;
+        governanceDeleteWebhook: (hook: unknown, card: FakeNode) => void;
+        bindDialog: () => void;
+      }>(
+        [
+          "governanceLoadWebhooks",
+          "governanceCreateWebhook",
+          "governanceTestWebhook",
+          "governanceDeleteWebhook",
+          "bindDialog",
+        ],
+        CLIENT_GOVERNANCE,
+      );
+      api.bindDialog();
+      await api.governanceLoadWebhooks();
+      expect(textOf(list)).toContain("NO WATCH WEBHOOKS");
+
+      await api.governanceCreateWebhook();
+      const create = calls.find((entry) => entry.url === "/v1/webhooks" && entry.method === "POST");
+      expect(create?.body).toEqual({
+        scopeId: "scope:private",
+        url: "http://127.0.0.1:9/hook",
+        name: "ops",
+        secret: "whsec_demo_secret",
+        events: ["watch.delta"],
+      });
+      // The secret is revealed once, then only ever masked in the list.
+      expect(reveal.hidden).toBe(false);
+      expect(revealValue.textContent).toBe("whsec_demo_secret");
+      const masked = textOf(list);
+      expect(masked).toContain("http://127.0.0.1:9/hook");
+      expect(masked).toContain("SET · MASKED");
+      expect(masked).toContain("WATCH.DELTA");
+      expect(masked).not.toContain("whsec_demo_secret");
+
+      // A test ping renders the delivery outcome inline.
+      const outcome = fakeNode();
+      const control = fakeNode();
+      await api.governanceTestWebhook(hooks[0], outcome, control);
+      expect(calls.some((entry) => entry.url === "/v1/webhooks/whk_1/test")).toBe(true);
+      const ping = textOf(outcome);
+      expect(ping).toContain("DELIVERED");
+      expect(ping).toContain("HTTP 202");
+
+      // Delete goes through DELETE /v1/webhooks/:id after an explicit confirm.
+      api.governanceDeleteWebhook(hooks[0], fakeNode());
+      expect(calls.some((entry) => entry.method === "DELETE")).toBe(false);
+      dom["confirm-ok"]?.handlers["click"]?.[0]?.();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const deleted = calls.find((entry) => entry.url === "/v1/webhooks/whk_1");
+      expect(deleted?.method).toBe("DELETE");
+    } finally {
+      globalThis.fetch = savedFetch;
+      restoreWindow();
+      restore();
+    }
+  });
+
+  test("the prune card previews first and only then offers the destructive run", async () => {
+    resetCreated();
+    const preview = fakeNode();
+    const execute = fakeNode({ hidden: true, disabled: true });
+    const warning = fakeNode({ hidden: true });
+    const dom: Record<string, FakeNode> = {
+      "api-key-input": fakeNode({ value: "cortex_rw_demo" }),
+      "prune-preview": preview,
+      "prune-execute-btn": execute,
+      "prune-warning": warning,
+      "prune-stale-days": fakeNode({ value: "0" }),
+      "prune-task-ttl-days": fakeNode({ value: "0" }),
+      "prune-limit": fakeNode({ value: "0" }),
+      "prune-hard-forget": fakeNode({ checked: false }),
+      "prune-reason": fakeNode({ value: "quarterly retention sweep" }),
+      "confirm-dialog": fakeNode(),
+      "confirm-title": fakeNode(),
+      "confirm-eyebrow": fakeNode(),
+      "confirm-body": fakeNode(),
+      "confirm-cancel": fakeNode(),
+      "confirm-ok": fakeNode(),
+      "confirm-reason": fakeNode({ value: "" }),
+      "confirm-reason-wrap": fakeNode({ hidden: true }),
+      toast: fakeNode({ classList: { toggle() {}, add() {}, remove() {}, contains: () => false } }),
+    };
+    const restore = installDom(dom);
+    const savedWindow = (globalThis as { window?: unknown }).window;
+    const savedFetch = globalThis.fetch;
+    (globalThis as { window?: unknown }).window = {
+      setTimeout: () => 1,
+      clearTimeout: () => undefined,
+      sessionStorage: { getItem: () => null, setItem: () => undefined },
+    };
+    const calls: Array<Record<string, unknown>> = [];
+    globalThis.fetch = (async (url: string, init?: { body?: string }) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      calls.push({ url: String(url), body });
+      const report = {
+        scopeId: "scope:private",
+        now: 1_700_000_000_000,
+        dryRun: body?.dryRun === true,
+        scannedEvidence: 12,
+        scannedBeliefs: 4,
+        expiredEvidenceIds: ["ev_old_1", "ev_old_2"],
+        expiredBeliefIds: ["bl_old_1"],
+        pinnedSkipped: 1,
+        prunedEvidenceCount: body?.dryRun === true ? 0 : 2,
+        prunedBeliefCount: body?.dryRun === true ? 0 : 1,
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify({ success: true, report }) };
+    }) as unknown as typeof fetch;
+    try {
+      const api = evalWithCore<{
+        bindDialog: () => void;
+        applyGovernanceGates: () => void;
+        governancePruneDryRun: () => Promise<void>;
+        governancePruneExecute: () => Promise<void>;
+        governanceResetPrune: () => void;
+      }>(
+        [
+          "bindDialog",
+          "applyGovernanceGates",
+          "governancePruneDryRun",
+          "governancePruneExecute",
+          "governanceResetPrune",
+        ],
+        CLIENT_GOVERNANCE,
+      );
+      api.bindDialog();
+      api.applyGovernanceGates();
+      expect(execute.hidden).toBe(true);
+
+      await api.governancePruneDryRun();
+      const dry = calls[0];
+      expect(dry?.url).toBe("/v1/prune");
+      const dryBody = dry?.body as Record<string, unknown>;
+      expect(dryBody["scopeId"]).toBe("scope:private");
+      expect(dryBody["dryRun"]).toBe(true);
+      expect(typeof dryBody["now"]).toBe("number");
+      expect(dryBody["reason"]).toBe("quarterly retention sweep");
+      const previewText = textOf(preview);
+      expect(previewText).toContain("DRY RUN PREVIEW");
+      expect(previewText).toContain("WOULD RETRACT 2");
+      expect(previewText).toContain("WOULD WITHDRAW 1");
+      expect(previewText).toContain("ev_old_1");
+      expect(previewText).toContain("DRY RUN · NOTHING CHANGED");
+      expect(warning.hidden).toBe(false);
+      expect(warning.textContent).toContain("DESTRUCTIVE");
+
+      // Only after a reviewed dry run does the destructive button appear.
+      expect(execute.hidden).toBe(false);
+      expect(execute.disabled).toBe(false);
+
+      await api.governancePruneExecute();
+      expect(dom["confirm-title"]?.textContent).toContain("Run the prune sweep");
+      dom["confirm-reason"]!.value = "retention deadline";
+      dom["confirm-ok"]?.handlers["click"]?.[0]?.();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const destructive = calls.filter((entry) => entry.url === "/v1/prune");
+      const finalBody = destructive[destructive.length - 1]?.body as Record<string, unknown>;
+      expect(finalBody["dryRun"]).toBe(false);
+      expect(finalBody["reason"]).toBe("retention deadline");
+      expect(textOf(preview)).toContain("PRUNE EXECUTED");
+      expect(textOf(preview)).toContain("RETRACTED 2");
+      // The review is consumed: a second run needs a fresh preview.
+      expect(execute.hidden).toBe(true);
+
+      // Changing an option invalidates the review.
+      await api.governancePruneDryRun();
+      expect(execute.hidden).toBe(false);
+      dom["prune-stale-days"]!.value = "30";
+      api.governanceResetPrune();
+      expect(execute.hidden).toBe(true);
+      expect(warning.hidden).toBe(true);
+    } finally {
+      globalThis.fetch = savedFetch;
+      (globalThis as { window?: unknown }).window = savedWindow;
+      restore();
+    }
+  });
+
+  test("a read-only key hides every mutating governance control", async () => {
+    resetCreated();
+    const list = fakeNode();
+    const dom: Record<string, FakeNode> = {
+      "api-key-input": fakeNode({ value: "cortex_ro_demo" }),
+      "conflicts-list": list,
+      "conflicts-note": fakeNode({ hidden: true }),
+      "webhooks-list": fakeNode(),
+      "webhooks-note": fakeNode({ hidden: true }),
+      "curator-groups": fakeNode(),
+      "curator-note": fakeNode(),
+      "write-capability-note": fakeNode({ hidden: true }),
+      toast: fakeNode({ classList: { toggle() {}, add() {}, remove() {}, contains: () => false } }),
+    };
+    const restore = installDom(dom);
+    const savedWindow = (globalThis as { window?: unknown }).window;
+    const savedFetch = globalThis.fetch;
+    (globalThis as { window?: unknown }).window = {
+      setTimeout: () => 1,
+      clearTimeout: () => undefined,
+      sessionStorage: { getItem: () => null, setItem: () => undefined },
+    };
+    globalThis.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          success: true,
+          scopeId: "scope:private",
+          conflicts: [
+            {
+              scopeId: "scope:private",
+              claimKey: "claim:orion:location",
+              detectedAt: 1,
+              candidates: [
+                { beliefId: "bl_a", claimKey: "claim:orion:location", content: "Zurich", standing: "contested", kind: "fact", assertedBy: "human:alice", recordedAt: 1, quotes: [], derivedFrom: [] },
+                { beliefId: "bl_b", claimKey: "claim:orion:location", content: "Oslo", standing: "contested", kind: "fact", assertedBy: "human:bob", recordedAt: 2, quotes: [], derivedFrom: [] },
+              ],
+            },
+          ],
+          webhooks: [
+            { id: "whk_1", scopeId: "scope:private", name: "ops", url: "http://127.0.0.1:9/hook", events: ["watch.delta"], enabled: true, hasSecret: true, consecutiveFailures: 0, createdAt: 1 },
+          ],
+        }),
+    })) as unknown as typeof fetch;
+    try {
+      const api = evalWithCore<{
+        state: { health: unknown };
+        applyWriteCapability: () => boolean;
+        loadConflicts: () => Promise<void>;
+        governanceLoadWebhooks: () => Promise<void>;
+        renderCuratorGroups: (groups: unknown[], note: string) => void;
+      }>(
+        ["state", "applyWriteCapability", "loadConflicts", "governanceLoadWebhooks", "renderCuratorGroups"],
+        CLIENT_CURATOR + CLIENT_GOVERNANCE,
+      );
+      api.state.health = { apiKeyRequired: false };
+      api.applyWriteCapability();
+      await api.loadConflicts();
+      await api.governanceLoadWebhooks();
+
+      const mutating = created.filter((node) => node.getAttribute("data-requires-write") !== null);
+      expect(mutating.length).toBeGreaterThanOrEqual(5);
+      for (const node of mutating) {
+        expect(node.hidden).toBe(true);
+        expect(node.disabled).toBe(true);
+        expect(node.attrs["hidden"]).toBe("hidden");
+      }
+      expect(dom["write-capability-note"]?.hidden).toBe(false);
+      expect(dom["write-capability-note"]?.textContent).toContain("Read-only API key");
+
+      // Curator approvals and retractions are writes too, and are built gated.
+      api.renderCuratorGroups(
+        [
+          {
+            claimKey: "claim:helios:operator",
+            beliefs: [
+              {
+                id: "bl_curator_1",
+                claimKey: "claim:helios:operator",
+                content: "Nordlicht operates Helios Vault.",
+                standing: "proposed",
+                payloadHash: "payload-hash",
+                citations: [],
+              },
+            ],
+          },
+        ],
+        "SOURCE · test",
+      );
+      const curatorMutations = created.filter(
+        (node) => node.getAttribute("data-requires-write") !== null && /^(APPROVE|RETRACT)$/u.test(node.textContent),
+      );
+      expect(curatorMutations).toHaveLength(2);
+      for (const node of curatorMutations) {
+        expect(node.hidden).toBe(true);
+        expect(node.disabled).toBe(true);
+      }
+    } finally {
+      globalThis.fetch = savedFetch;
+      (globalThis as { window?: unknown }).window = savedWindow;
+      restore();
+    }
   });
 });

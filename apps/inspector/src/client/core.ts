@@ -31,7 +31,15 @@ export const CLIENT_CORE = `
     auditRan: false,
     graphAsOf: null,
     clusterMode: false,
-    wave28: null
+    wave28: null,
+    health: null,
+    writeCapability: true,
+    inspectorTab: 'overview',
+    timelineNodeId: '',
+    timelineLoaded: false,
+    conflictReceipts: [],
+    pruneReview: null,
+    certTombstones: []
   };
   var tabs = [];
   var views = [];
@@ -99,6 +107,150 @@ export const CLIENT_CORE = `
     var input = $('api-key-input');
     var value = input && input.value ? String(input.value).trim() : '';
     return value || storageGet('cortex.apiKey');
+  }
+
+  // ---- write capability --------------------------------------------------
+  //
+  // Governance writes (conflicts, prune, webhooks) are gated client-side
+  // against the prefix the daemon mints keys with: cortex_ro_ is read-only,
+  // cortex_in_ is ingest-only, cortex_rw_ / cortex_ad_ (and any custom
+  // non-cortex_ro_/cortex_in_ key) may write. The gate is a courtesy, never
+  // the enforcement: a 403 from the daemon still renders inline.
+
+  /** Canonical role of an API key prefix, or '' when no key is set. */
+  function apiKeyRole(key) {
+    var value = String(key === undefined || key === null ? '' : key).trim();
+    if (!value) return '';
+    if (value.indexOf('cortex_ro_') === 0) return 'read';
+    if (value.indexOf('cortex_in_') === 0) return 'ingest';
+    if (value.indexOf('cortex_rw_') === 0) return 'write';
+    if (value.indexOf('cortex_ad_') === 0) return 'admin';
+    return 'custom';
+  }
+
+  /**
+   * True when the active key may perform governance writes.
+   *
+   * - no key: write in local mode, unless /health says the daemon requires one;
+   * - cortex_ro_: never;
+   * - cortex_in_: read-only for governance writes (it may still ingest);
+   * - cortex_rw_ / cortex_ad_ / a custom key: yes.
+   */
+  function hasWriteCapability() {
+    var role = apiKeyRole(apiKeyValue());
+    if (!role) return !(state.health && state.health.apiKeyRequired === true);
+    if (role === 'read' || role === 'ingest') return false;
+    return true;
+  }
+
+  /** Plain-language reason the write controls are hidden, or '' when writable. */
+  function writeCapabilityReason() {
+    if (hasWriteCapability()) return '';
+    var role = apiKeyRole(apiKeyValue());
+    if (role === 'read') {
+      return 'Read-only API key — governance writes (conflicts, prune, webhooks) are hidden. Enter a write or admin key to act.';
+    }
+    if (role === 'ingest') {
+      return 'Ingest-only API key — governance writes (conflicts, prune, webhooks) are hidden. Enter a write or admin key to act.';
+    }
+    return 'This daemon requires an API key and none is set — governance writes are hidden until you enter a write or admin key.';
+  }
+
+  /** Every mutating control the capability gate owns. */
+  function writeCapabilityNodes() {
+    if (!document || typeof document.querySelectorAll !== 'function') return [];
+    return Array.prototype.slice.call(document.querySelectorAll('[data-requires-write]'));
+  }
+
+  /**
+   * Hide + disable every mutating control a key without the write role owns,
+   * and state the reason inline. Panels that gate themselves (the prune
+   * execute button waits for a reviewed dry run) re-apply their own visibility
+   * through applyGovernanceGates().
+   */
+  function applyWriteCapability() {
+    var allow = hasWriteCapability();
+    state.writeCapability = allow;
+    var nodes = writeCapabilityNodes();
+    for (var i = 0; i < nodes.length; i += 1) {
+      var node = nodes[i];
+      if (!node) continue;
+      node.disabled = !allow;
+      if (node.getAttribute && node.getAttribute('data-requires-write') === 'self') continue;
+      if (allow) {
+        node.hidden = false;
+        if (node.removeAttribute) node.removeAttribute('hidden');
+      } else {
+        node.hidden = true;
+        if (node.setAttribute) node.setAttribute('hidden', 'hidden');
+      }
+    }
+    var note = $('write-capability-note');
+    if (note) {
+      var reason = allow ? '' : writeCapabilityReason();
+      if (reason) {
+        note.textContent = reason;
+        note.hidden = false;
+        note.removeAttribute('hidden');
+      } else {
+        note.textContent = '';
+        note.hidden = true;
+        note.setAttribute('hidden', 'hidden');
+      }
+    }
+    if (typeof applyGovernanceGates === 'function') applyGovernanceGates();
+    return allow;
+  }
+
+  /**
+   * Mark one dynamically built control as a governance write. When the active
+   * key cannot write it is hidden + disabled immediately (before it is even
+   * attached), so no panel can leak a mutating button for a read-only key.
+   */
+  function gateWriteControl(node) {
+    if (!node) return node;
+    node.setAttribute('data-requires-write', 'true');
+    if (!hasWriteCapability()) {
+      node.disabled = true;
+      node.hidden = true;
+      node.setAttribute('hidden', 'hidden');
+    }
+    return node;
+  }
+
+  /**
+   * Plain-language explanation of a failed action, plus the raw detail in an
+   * expandable <details> block. A 403 never clears the key or logs the
+   * operator out — the key is still theirs, the daemon simply refused.
+   */
+  function actionFailureText(error) {
+    if (!error) return 'The daemon did not answer. Nothing changed.';
+    var status = Number(error.status);
+    if (status === 401) return 'The daemon rejected this API key (401). Your key is still set — nothing changed.';
+    if (status === 403) return 'This API key is not allowed to perform this write (403). Your key is still set — nothing changed.';
+    if (status === 404) return 'This daemon does not expose that route (404). Nothing changed.';
+    if (status === 409) return 'The daemon refused this change as a conflict (409). Nothing changed.';
+    if (status >= 500) return 'The daemon failed this request (HTTP ' + status + '). Nothing changed.';
+    if (status === 400) return 'The daemon rejected this request as invalid (400). Nothing changed.';
+    return 'The request failed' + (status ? ' (HTTP ' + status + ')' : '') + '. Nothing changed.';
+  }
+
+  function actionFailurePanel(title, error) {
+    var box = el('div', 'action-error');
+    box.setAttribute('data-state', 'error');
+    box.appendChild(el('p', 'action-error__title', title));
+    box.appendChild(el('p', 'action-error__text', actionFailureText(error)));
+    var details = el('details', 'action-error__details');
+    details.appendChild(el('summary', null, 'Raw detail'));
+    var raw = 'status: ' + String(error && error.status !== undefined ? error.status : '—') +
+      '\\nmessage: ' + String(error && error.message ? error.message : 'daemon did not answer');
+    if (error && error.data !== undefined) {
+      try { raw += '\\nbody: ' + JSON.stringify(error.data, null, 2); }
+      catch (err) { raw += '\\nbody: [unserializable]'; }
+    }
+    details.appendChild(el('pre', 'action-error__raw', raw));
+    box.appendChild(details);
+    return box;
   }
 
   function pad2(value) { return value < 10 ? '0' + value : String(value); }
@@ -695,7 +847,11 @@ export const CLIENT_CORE = `
     if (apiKey) {
       var savedKey = storageGet('cortex.apiKey');
       if (savedKey) apiKey.value = savedKey;
-      var persistKey = function () { storageSet('cortex.apiKey', apiKey.value.trim()); };
+      var persistKey = function () {
+        storageSet('cortex.apiKey', apiKey.value.trim());
+        // The capability gate follows the key the operator actually holds.
+        applyWriteCapability();
+      };
       apiKey.addEventListener('change', persistKey);
       apiKey.addEventListener('input', persistKey);
     }
@@ -716,6 +872,7 @@ export const CLIENT_CORE = `
       var seed = storageGet('cortex.curatorToken') || cfg.curatorToken || '';
       if (seed) legacyToken.value = seed;
     }
+    applyWriteCapability();
   }
 
   // Kept for legacy bootstrap callers.
@@ -1394,7 +1551,8 @@ export const CLIENT_CORE = `
    * Start POST /v1/enrich and drive live progress everywhere it is shown.
    * Without sourceUri the daemon incrementally closes every Tier D gap in the
    * scope (already-enriched chunks are skipped); with sourceUri it targets a
-   * single document. Returns a promise for the start attempt.
+   * single document. There is one Tier D: the compact, scaffolding-retiring
+   * pipeline, so no profile name is sent any more.
    */
   function startEnrichmentJob(options) {
     options = options || {};
@@ -1405,20 +1563,18 @@ export const CLIENT_CORE = `
     }
     var concurrency = stackEnrichConcurrency();
     var sourceUri = options.sourceUri ? String(options.sourceUri) : '';
-    // profile "fast" packs 12 adjacent chunks into one LLM call (~10x fewer and
-    // cheaper calls); retireAutoScaffolding prunes the noisy co_occurs edges and
-    // orphaned ent_auto_* placeholders once typed LLM entities land.
+    // retireAutoScaffolding prunes the noisy co_occurs edges and orphaned
+    // ent_auto_* placeholders once typed LLM entities land.
     var body = {
       scopeId: scopeValue(),
       concurrency: concurrency,
-      profile: 'fast',
       retireAutoScaffolding: true
     };
     if (sourceUri) body.sourceUri = sourceUri;
     if (options.openDrawer) stackOpenDrawer(true);
     stackSetJobStatus(
       'Starting ' + (sourceUri ? 'Tier D enrichment for ' + sourceUri : 'Tier D gap enrichment') +
-        ' with ' + concurrency + ' worker' + (concurrency === 1 ? '' : 's') + ' (fast profile)…'
+        ' with ' + concurrency + ' worker' + (concurrency === 1 ? '' : 's') + '…'
     );
     return settle('/v1/enrich', { body: body }).then(function (result) {
       if (!result.ok) {
@@ -1488,6 +1644,7 @@ export const CLIENT_CORE = `
 
   function pingHealth() {
     request('/health').then(function (data) {
+      state.health = data || null;
       setStatus('online', 'CONNECTED · ' + (data.version || 'cortex') + ' · ' + (data.driver || 'sqlite'));
       renderModelTier(data && data.models);
       var telemetry = wave28Telemetry(data || {});
@@ -1502,6 +1659,9 @@ export const CLIENT_CORE = `
       if (typeof graphUpdateTierPill === 'function' && state.coreGraph && state.coreGraph.stats) {
         graphUpdateTierPill(state.coreGraph.stats);
       }
+      // /health is the only place the daemon says whether a key is required;
+      // the gate is re-applied before any governance panel is trusted.
+      applyWriteCapability();
       stackResumeEnrichment();
     }).catch(function (error) {
       setStatus('offline', error && error.status ? 'HTTP ' + error.status : 'OFFLINE');

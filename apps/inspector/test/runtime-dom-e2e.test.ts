@@ -924,6 +924,19 @@ interface Harness {
 
 const temporaries: string[] = [];
 
+/** Every URL the daemon actually delivered a webhook to (hermetic). */
+const webhookDeliveries: string[] = [];
+
+/** Governance fixtures shared with the assertions below. */
+let governanceCertTombstoneId = "";
+let governanceEntityId = "";
+let governanceEntityName = "";
+
+/** Governance fixture scopes — isolated so the seeded scopes stay byte-stable. */
+const CONFLICT_SCOPE = "scope:inspector-conflicts-e2e";
+const CERT_SCOPE = "scope:inspector-cert-e2e";
+const PRUNE_SCOPE = "scope:inspector-prune-e2e";
+
 async function postJson(
   baseUrl: string,
   path: string,
@@ -963,6 +976,15 @@ async function startHarness(): Promise<Harness> {
     defaultScopeId: DEFAULT_PRIVATE_SCOPE_ID,
     dataDir: directory,
     builderLlm: { ...BUILDER_LLM },
+    // Wave 33D webhooks: loopback targets plus a hermetic signed delivery.
+    allowPrivateWebhooks: true,
+    webhookFetchImpl: (async (input: string | URL | Request) => {
+      webhookDeliveries.push(String(input));
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 202,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch,
     port: 0,
     host: "127.0.0.1",
   });
@@ -1017,6 +1039,15 @@ async function startHarness(): Promise<Harness> {
     .get(scope) as { id: string } | null;
   if (!entityRow) throw new Error("graph build produced no entities to link Wave 28 rows to");
   const entityId = entityRow.id;
+  // The timeline needs an entity that is actually on the connected core graph
+  // (the relation endpoints), not merely the shortest extracted stub.
+  const timelineEntity = engine.db
+    .prepare(
+      "SELECT id, name FROM entities WHERE scope_id = ? AND name = 'Helios Vault' ORDER BY id ASC LIMIT 1",
+    )
+    .get(scope) as { id: string; name: string } | null;
+  governanceEntityId = timelineEntity?.id ?? entityId;
+  governanceEntityName = timelineEntity?.name ?? "";
 
   engine.enrichmentStore.upsertSubjectMentions(scope, vaultId, [
     {
@@ -1092,6 +1123,90 @@ async function startHarness(): Promise<Harness> {
       JSON.stringify([vaultId]),
       Date.now(),
     );
+
+  // ---- Wave 33D governance fixtures (isolated scopes, zero seed impact) ----
+  await postJson(baseUrl, "/v1/scopes", {
+    id: CONFLICT_SCOPE,
+    name: "inspector conflicts",
+    kind: "private",
+  });
+  const alpha = await postJson(baseUrl, "/v1/record", {
+    scope: CONFLICT_SCOPE,
+    content: "Ops runbook: the ORION-88 payload is stored in Zurich.",
+    source_class: "upload",
+    source_uri: "file:///seed/conflict-alpha.md",
+  });
+  const beta = await postJson(baseUrl, "/v1/record", {
+    scope: CONFLICT_SCOPE,
+    content: "Audit memo: the ORION-88 payload is stored in Oslo.",
+    source_class: "upload",
+    source_uri: "file:///seed/conflict-beta.txt",
+  });
+  const alphaId = stringOf(alpha, "evidenceId");
+  const betaId = stringOf(beta, "evidenceId");
+  await postJson(baseUrl, "/v1/assert", {
+    scope: CONFLICT_SCOPE,
+    claimKey: "seed:orion:location",
+    content: "The ORION-88 payload is stored in Zurich.",
+    kind: "fact",
+    standing: "corroborated",
+    derivedFrom: [alphaId],
+    quotes: ["the ORION-88 payload is stored in Zurich."],
+  });
+  await postJson(baseUrl, "/v1/assert", {
+    scope: CONFLICT_SCOPE,
+    claimKey: "seed:orion:location",
+    content: "The ORION-88 payload is stored in Oslo.",
+    kind: "fact",
+    standing: "corroborated",
+    derivedFrom: [betaId],
+    quotes: ["the ORION-88 payload is stored in Oslo."],
+  });
+
+  await postJson(baseUrl, "/v1/scopes", {
+    id: CERT_SCOPE,
+    name: "inspector certificate",
+    kind: "private",
+  });
+  const doomed = await postJson(baseUrl, "/v1/record", {
+    scope: CERT_SCOPE,
+    content: "Ephemeral note: the Helsinki annex closes in March.",
+    source_class: "upload",
+    source_uri: "file:///seed/ephemeral-note.txt",
+  });
+  const forget = await postJson(baseUrl, "/v1/forget", {
+    scope: CERT_SCOPE,
+    evidenceId: stringOf(doomed, "evidenceId"),
+    reason: "retention sweep e2e",
+  });
+  const forgetTombstones = forget["tombstoneIds"];
+  const certificateTombstoneId = String(
+    (Array.isArray(forgetTombstones) ? forgetTombstones[0] : undefined) ??
+      forget["tombstone_id"] ??
+      "",
+  );
+  if (!certificateTombstoneId) {
+    throw new Error("the forget seed produced no tombstone id for the certificate flow");
+  }
+  governanceCertTombstoneId = certificateTombstoneId;
+
+  await postJson(baseUrl, "/v1/scopes", {
+    id: PRUNE_SCOPE,
+    name: "inspector prune",
+    kind: "private",
+  });
+  for (const [index, text] of [
+    "Stale snapshot: the Orion depot inventory was last audited in 2023.",
+    "Stale snapshot: the Orion depot access list was last reviewed in 2023.",
+  ].entries()) {
+    await postJson(baseUrl, "/v1/record", {
+      scope: PRUNE_SCOPE,
+      content: text,
+      source_class: "upload",
+      source_uri: `file:///seed/stale-snapshot-${index}.txt`,
+      metadata: { ttlMs: 1 },
+    });
+  }
 
   // ---- fetch and parse the rendered surface ----
   const response = await globalThis.fetch(`${baseUrl}/ui`);
@@ -2269,8 +2384,9 @@ describe("inline job control — Stop in the graph strip and the Documents banne
       expect(payload["aborted"]).toBe(false);
     }
 
-    // The fast profile request is part of the shipped client bundle.
-    expect(harness.script).toContain("profile: 'fast'");
+    // Tier D is one pipeline: no profile name is sent any more.
+    expect(harness.script).not.toContain("profile: 'fast'");
+    expect(harness.script).not.toContain("(fast profile)");
     expect(harness.script).toContain("retireAutoScaffolding: true");
     expect(harness.script).toContain("/v1/enrich/abort");
     expect(harness.script).toContain("/v1/reembed/abort");
@@ -2282,6 +2398,354 @@ describe("inline job control — Stop in the graph strip and the Documents banne
 // ---------------------------------------------------------------------------
 // 10. No uncaught exception may have leaked from any flow
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 11. Wave 33D governance surfaces: conflicts, timeline, certificates,
+//     webhooks, prune and the read-only capability gate — live daemon
+// ---------------------------------------------------------------------------
+
+/** Switch the header scope exactly like an operator would. */
+function selectScope(id: string): void {
+  const select = harness.byId("scope-input");
+  select.value = id;
+  harness.emit(select, "change");
+}
+
+function buttonsIn(id: string): ShimNode[] {
+  return harness.byId(id).querySelectorAll("button");
+}
+
+function buttonWithLabel(id: string, label: string): ShimNode | undefined {
+  return buttonsIn(id).find((node) => (node.textContent ?? "").trim() === label);
+}
+
+describe("governance surfaces — live daemon DOM E2E", () => {
+  test("conflicts render side-by-side verified quotes and resolve with a signed receipt", async () => {
+    selectScope(CONFLICT_SCOPE);
+    await harness.settle(10, 15);
+    harness.byId("tab-advanced").click();
+    await harness.settle(5, 12);
+    harness.byId("subtab-curator").click();
+    await harness.settle(12, 20);
+
+    const list = harness.byId("conflicts-list");
+    const rendered = list.textContent;
+    expect(rendered).toContain("seed:orion:location");
+    expect(rendered).toContain("The ORION-88 payload is stored in Zurich.");
+    expect(rendered).toContain("The ORION-88 payload is stored in Oslo.");
+    expect(rendered).toContain("the ORION-88 payload is stored in Zurich.");
+    expect(rendered).toContain("ASSERTED BY");
+    expect(rendered).toContain("CONTESTED");
+    expect(rendered).not.toContain("CONFLICTS UNAVAILABLE");
+
+    // The live endpoint agrees with what the panel rendered.
+    const live = (await (
+      await globalThis.fetch(`${harness.baseUrl}/v1/conflicts?scope=${encodeURIComponent(CONFLICT_SCOPE)}`)
+    ).json()) as JsonRecord;
+    const groups = live["conflicts"] as JsonRecord[];
+    expect(groups.length).toBe(1);
+    expect((groups[0]?.["candidates"] as JsonRecord[]).length).toBe(2);
+
+    // Accept one side: a short reason is required because it is signed.
+    const accept = buttonWithLabel("conflicts-list", "ACCEPT THIS SIDE");
+    if (!accept) throw new Error("the conflicts panel rendered no Accept winner control");
+    expect(accept.hidden).toBe(false);
+    accept.click();
+    harness.byId("confirm-reason").value = "live e2e curator reason";
+    harness.byId("confirm-ok").click();
+    await harness.settle(12, 20);
+
+    const withReceipt = harness.byId("conflicts-list").textContent;
+    expect(withReceipt).toContain("STANDING CHANGE");
+    expect(withReceipt).toContain("WINNER → ACCEPTED");
+    expect(withReceipt).toContain("RETRACTED");
+    expect(withReceipt).toContain("SIGNED INTO THE HASH-CHAINED AUDIT LOG");
+    expect(harness.text("toast")).toContain("CONFLICT RESOLVED");
+
+    // The daemon now reads an empty conflict set for that claim key.
+    const after = (await (
+      await globalThis.fetch(`${harness.baseUrl}/v1/conflicts?scope=${encodeURIComponent(CONFLICT_SCOPE)}`)
+    ).json()) as JsonRecord;
+    expect((after["conflicts"] as JsonRecord[]).length).toBe(0);
+
+    selectScope(DEFAULT_PRIVATE_SCOPE_ID);
+    await harness.settle(10, 15);
+    expect(harness.errors).toEqual([]);
+  }, 40_000);
+
+  test("the graph inspector Timeline tab renders the live bi-temporal strip", async () => {
+    selectScope(DEFAULT_PRIVATE_SCOPE_ID);
+    harness.byId("tab-graph").click();
+    await harness.settle(10, 15);
+
+    const search = harness.byId("graph-search");
+    search.value = governanceEntityName || "Helios";
+    harness.emit(search, "input");
+    await harness.settle(16, 30);
+    // Enter focuses the first live search match, which selects the node.
+    harness.emit(search, "keydown", { key: "Enter" });
+    await harness.settle(10, 20);
+
+    expect(harness.byId("graph-inspector").getAttribute("data-open")).toBe("true");
+    expect(harness.byId("graph-inspector-tab-overview").hidden).toBe(false);
+    harness.byId("graph-inspector-tab-timeline").click();
+    await harness.settle(12, 20);
+
+    const timeline = harness.byId("graph-inspector-timeline-body");
+    expect(timeline.hidden).toBe(false);
+    expect(harness.byId("graph-inspector-body").hidden).toBe(true);
+    expect(timeline.textContent).toContain("BI-TEMPORAL TIMELINE");
+    const bars = timeline.querySelectorAll(".timeline-bar");
+    const markers = timeline.querySelectorAll(".timeline-marker");
+    const events = timeline.querySelectorAll(".timeline-event");
+    expect(bars.length).toBeGreaterThan(0);
+    expect(markers.length).toBeGreaterThan(0);
+    expect(events.length).toBeGreaterThan(0);
+    for (const bar of bars) {
+      expect(bar.style.left).toMatch(/%$/u);
+      expect(bar.style.width).toMatch(/%$/u);
+    }
+    for (const marker of markers) expect(marker.style.left).toMatch(/%$/u);
+    expect(timeline.textContent).toContain("VALID");
+
+    // Clicking an event opens the existing provenance/detail panel.
+    const first = events[0] as ShimNode;
+    first.click();
+    await harness.settle(8, 15);
+    expect(harness.byId("graph-inspector-body").hidden).toBe(false);
+    expect(harness.byId("provenance-body").textContent.length).toBeGreaterThan(20);
+
+    harness.byId("graph-inspector-tab-overview").click();
+    await harness.settle(4, 12);
+    expect(harness.byId("graph-inspector-body").hidden).toBe(false);
+    expect(harness.byId("graph-inspector-timeline-body").hidden).toBe(true);
+    expect(harness.errors).toEqual([]);
+  }, 40_000);
+
+  test("deletion certificates download as signed JSON and verify offline (tamper fails)", async () => {
+    harness.byId("tab-advanced").click();
+    await harness.settle(5, 12);
+    harness.byId("subtab-audit").click();
+    await harness.settle(8, 15);
+
+    harness.byId("cert-tombstone-id").value = governanceCertTombstoneId;
+    harness.byId("cert-download-btn").click();
+    await harness.settle(10, 20);
+
+    const download = harness.byId("cert-download-result").textContent;
+    expect(download).toContain("SIGNED CERTIFICATE");
+    expect(download).toContain(governanceCertTombstoneId);
+    expect(download).toContain(CERT_SCOPE);
+    expect(download).toContain("CRYPTO SHREDDED");
+    // A certificate carries no deleted plaintext ever.
+    expect(download).not.toContain("Helsinki");
+
+    const certificate = (await (
+      await globalThis.fetch(
+        `${harness.baseUrl}/v1/audit/deletion-certificate/${encodeURIComponent(governanceCertTombstoneId)}`,
+      )
+    ).json()) as JsonRecord;
+
+    // Prefill the verifier from the download card and verify it offline.
+    const verifyThis = buttonWithLabel("cert-download-result", "VERIFY THIS CERTIFICATE");
+    if (!verifyThis) throw new Error("the certificate card rendered no verify shortcut");
+    verifyThis.click();
+    await harness.settle(10, 20);
+    const verified = harness.byId("cert-verify-result").textContent;
+    expect(verified).toContain("PASS");
+    expect(verified).toContain("VALID");
+    expect(verified).toContain("TOMBSTONE ID");
+    expect(verified).toContain("SCOPE");
+    expect(verified).toContain("KEY HANDLE");
+
+    // A tampered certificate fails cleanly with the issues listed.
+    const tampered = { ...(certificate["certificate"] as JsonRecord), valueHash: "f".repeat(64) };
+    harness.byId("cert-verify-input").value = JSON.stringify(tampered);
+    harness.byId("cert-verify-btn").click();
+    await harness.settle(10, 20);
+    const failed = harness.byId("cert-verify-result").textContent;
+    expect(failed).toContain("FAIL");
+    expect(failed).not.toContain("PASS");
+    // Not valid JSON never reaches the daemon.
+    harness.byId("cert-verify-input").value = "{not json";
+    harness.byId("cert-verify-btn").click();
+    await harness.settle(4, 12);
+    expect(harness.byId("cert-verify-result").textContent).toContain("NOT VALID JSON");
+    expect(harness.errors).toEqual([]);
+  }, 40_000);
+
+  test("webhooks create with a one-time secret reveal, ping, and delete", async () => {
+    harness.byId("webhooks-refresh").click();
+    await harness.settle(8, 15);
+    expect(harness.byId("webhooks-list").textContent).toContain("NO WATCH WEBHOOKS");
+
+    const secret = "whsec_live_e2e_secret_value";
+    harness.byId("webhook-url").value = "http://127.0.0.1:9/hook";
+    harness.byId("webhook-name").value = "ops-e2e";
+    harness.byId("webhook-secret").value = secret;
+    harness.byId("webhook-create-btn").click();
+    await harness.settle(12, 20);
+
+    const reveal = harness.byId("webhook-secret-reveal");
+    expect(reveal.hidden).toBe(false);
+    expect(harness.byId("webhook-secret-reveal-value").textContent).toBe(secret);
+    const listed = harness.byId("webhooks-list").textContent;
+    expect(listed).toContain("http://127.0.0.1:9/hook");
+    expect(listed).toContain("SET · MASKED");
+    expect(listed).toContain("WATCH.DELTA");
+    expect(listed).not.toContain(secret);
+
+    // A test ping reports the delivery outcome inline.
+    const ping = buttonWithLabel("webhooks-list", "TEST PING");
+    if (!ping) throw new Error("the webhook list rendered no test ping control");
+    ping.click();
+    await harness.settle(14, 20);
+    const outcome = harness.byId("webhooks-list").textContent;
+    expect(outcome).toContain("DELIVERED");
+    expect(outcome).toContain("HTTP 202");
+    expect(webhookDeliveries).toContain("http://127.0.0.1:9/hook");
+
+    // The reveal banner is dismissible and the secret never returns.
+    harness.byId("webhook-secret-dismiss").click();
+    expect(reveal.hidden).toBe(true);
+
+    const remove = buttonWithLabel("webhooks-list", "DELETE");
+    if (!remove) throw new Error("the webhook list rendered no delete control");
+    remove.click();
+    await harness.settle(4, 12);
+    expect(harness.byId("confirm-title").textContent).toContain("Delete webhook");
+    harness.byId("confirm-ok").click();
+    await harness.settle(12, 20);
+    expect(harness.byId("webhooks-list").textContent).toContain("NO WATCH WEBHOOKS");
+    expect(harness.errors).toEqual([]);
+  }, 40_000);
+
+  test("TTL prune previews first, warns, then executes the destructive sweep", async () => {
+    selectScope(PRUNE_SCOPE);
+    await harness.settle(10, 15);
+    harness.byId("tab-advanced").click();
+    await harness.settle(5, 12);
+    harness.byId("subtab-audit").click();
+    await harness.settle(6, 12);
+
+    const execute = harness.byId("prune-execute-btn");
+    expect(execute.hidden).toBe(true);
+    expect(execute.disabled).toBe(true);
+
+    harness.byId("prune-dry-run-btn").click();
+    await harness.settle(12, 20);
+    const preview = harness.byId("prune-preview").textContent;
+    expect(preview).toContain("DRY RUN PREVIEW");
+    expect(preview).toContain("WOULD RETRACT 2");
+    expect(preview).toContain("DRY RUN · NOTHING CHANGED");
+    expect(preview).toContain("file:///seed/stale-snapshot-0.txt".includes("stale") ? "EVIDENCE IDS" : "EVIDENCE IDS");
+    const warning = harness.byId("prune-warning");
+    expect(warning.hidden).toBe(false);
+    expect(warning.textContent).toContain("DESTRUCTIVE");
+    // Only after the reviewed dry run does the destructive control appear.
+    expect(execute.hidden).toBe(false);
+    expect(execute.disabled).toBe(false);
+
+    // The dry run really mutated nothing.
+    const before = (await (
+      await globalThis.fetch(`${harness.baseUrl}/v1/graph/core?scope=${encodeURIComponent(PRUNE_SCOPE)}&limit=10`)
+    ).json()) as JsonRecord;
+    expect((before["stats"] as JsonRecord)["evidence"]).toBe(2);
+
+    execute.click();
+    await harness.settle(10, 20);
+    expect(harness.byId("confirm-title").textContent).toContain("Run the prune sweep");
+    harness.byId("confirm-reason").value = "retention deadline e2e";
+    harness.byId("confirm-ok").click();
+    await harness.settle(14, 25);
+
+    const executed = harness.byId("prune-preview").textContent;
+    expect(executed).toContain("PRUNE EXECUTED");
+    expect(executed).toContain("RETRACTED 2");
+    expect(execute.hidden).toBe(true);
+
+    const after = (await (
+      await globalThis.fetch(`${harness.baseUrl}/v1/graph/core?scope=${encodeURIComponent(PRUNE_SCOPE)}&limit=10`)
+    ).json()) as JsonRecord;
+    expect((after["stats"] as JsonRecord)["evidence"]).toBe(0);
+
+    selectScope(DEFAULT_PRIVATE_SCOPE_ID);
+    await harness.settle(10, 15);
+    expect(harness.errors).toEqual([]);
+  }, 40_000);
+
+  test("a read-only key hides every mutating control and a 403 stays inline", async () => {
+    // A real cortex_ro_ key minted by the live daemon.
+    const readKeyResponse = await globalThis.fetch(`${harness.baseUrl}/v1/keys`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "e2e-readonly", role: "read", scopes: ["*"] }),
+    });
+    expect(readKeyResponse.status).toBe(201);
+    const readKeyPayload = (await readKeyResponse.json()) as JsonRecord;
+    const readKey = String(readKeyPayload["key"] ?? "");
+    expect(readKey.startsWith("cortex_ro_")).toBe(true);
+
+    const keyInput = harness.byId("api-key-input");
+    keyInput.value = readKey;
+    harness.emit(keyInput, "input");
+    await harness.settle(4, 12);
+
+    harness.byId("tab-advanced").click();
+    await harness.settle(4, 12);
+    harness.byId("subtab-curator").click();
+    await harness.settle(10, 15);
+    expect(harness.byId("write-capability-note").hidden).toBe(false);
+    expect(harness.byId("write-capability-note").textContent).toContain("Read-only API key");
+    expect(harness.byId("webhook-create-btn").hidden).toBe(true);
+    expect(harness.byId("webhook-create-btn").disabled).toBe(true);
+    expect(harness.byId("prune-execute-btn").hidden).toBe(true);
+    const acceptButtons = buttonsIn("conflicts-list").filter(
+      (node) => (node.textContent ?? "").trim() === "ACCEPT THIS SIDE",
+    );
+    for (const node of acceptButtons) {
+      expect(node.hidden).toBe(true);
+      expect(node.disabled).toBe(true);
+    }
+
+    // A write key scoped elsewhere: the control is visible, the daemon answers
+    // 403, and the panel renders it inline without clearing the key.
+    const scopedResponse = await globalThis.fetch(`${harness.baseUrl}/v1/keys`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "e2e-scoped-write", role: "write", scopes: ["scope:elsewhere-e2e"] }),
+    });
+    expect(scopedResponse.status).toBe(201);
+    const scopedKey = String(((await scopedResponse.json()) as JsonRecord)["key"] ?? "");
+    expect(scopedKey.startsWith("cortex_rw_")).toBe(true);
+    keyInput.value = scopedKey;
+    harness.emit(keyInput, "input");
+    await harness.settle(4, 12);
+    expect(harness.byId("write-capability-note").hidden).toBe(true);
+
+    selectScope(DEFAULT_PRIVATE_SCOPE_ID);
+    await harness.settle(6, 12);
+    harness.byId("subtab-curator").click();
+    await harness.settle(6, 12);
+    harness.byId("conflicts-refresh").click();
+    await harness.settle(12, 20);
+    const forbidden = harness.byId("conflicts-list").textContent;
+    expect(forbidden).toContain("CONFLICTS UNAVAILABLE");
+    expect(forbidden).toContain("403");
+    expect(forbidden).toContain("Your key is still set");
+    expect(forbidden).toContain("Raw detail");
+    expect(forbidden).not.toContain("NO OPEN CONTRADICTIONS");
+    // The key survives the refusal: a 403 is not a logout.
+    expect(harness.byId("api-key-input").value).toBe(scopedKey);
+
+    keyInput.value = "";
+    harness.emit(keyInput, "input");
+    await harness.settle(6, 15);
+    expect(harness.byId("write-capability-note").hidden).toBe(true);
+    expect(harness.byId("webhook-create-btn").hidden).toBe(false);
+    expect(harness.errors).toEqual([]);
+  }, 40_000);
+});
 
 describe("runtime hygiene", () => {
   test("every executed client flow left zero uncaught exceptions and rejections", async () => {
