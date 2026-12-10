@@ -107,6 +107,21 @@ export interface AssessConfidenceInput {
    * does not thread alias scope byte-identical to the zero-alias router.
    */
   aliasExpansionAvailable?: boolean;
+  /**
+   * WikiSetRisk structural fragmentation `R_G` of the evidence set the current
+   * window represents (arXiv:2612.09466): `1` for a set with no internal edge,
+   * `0` for a connected one.
+   *
+   * A multi-hop question whose selected passages do not even share an edge
+   * cannot be answered by that set however confident the top-1 cosine looks — the
+   * window is several disconnected fragments, not a chain. When this signal is
+   * `>= 0.75` and the decomposition is not `"simple"`, the router emits the
+   * `"set_fragmented"` reason code and lets no fast-path floor raise the score
+   * over `tau`. It only ever *adds* an escalation, never suppresses one, and it
+   * is absent by default, so every caller that does not compute fragmentation
+   * observes byte-identical behaviour.
+   */
+  fragmentation?: number;
 }
 
 /** Every signal that entered {@link ConfidenceAssessment}, for diagnostics. */
@@ -130,6 +145,13 @@ export interface ConfidenceComponents {
    * not the whole answer.
    */
   aliasMultiSupport: boolean;
+  /**
+   * True when the caller-supplied set fragmentation marked the window as a
+   * multi-hop set whose passages do not connect (see
+   * {@link AssessConfidenceInput.fragmentation}). Reported so the routing
+   * decision can name `"set_fragmented"` as the escalation cause.
+   */
+  setFragmented: boolean;
 }
 
 export interface ConfidenceAssessment {
@@ -317,13 +339,29 @@ const COMPARISON_FRAME_ANCHOR =
   /^(?:compare|compared|comparing|comparison|contrast|versus|vs|differ|difference|differences|vergleich\w*|verglichen|unterschied\w*|gegen(?:über|ueber))$/iu;
 
 /**
- * True when a comparative query names at least two concrete compared subjects.
+ * True when a comparative query names concrete compared subjects.
  *
  * "Compare the two approaches overall" is a corpus overview that happens to use
  * the word *compare*; "How did the Aurel scanners compare with the Node-3
  * silicon after qualification?" names two retrievable arms. The difference is
- * structural: two distinct proper-noun / quoted spans, excluding the comparison
- * frame itself. Only the second shape may preempt a global synthesis route.
+ * structural, and three shapes count:
+ *
+ * 1. two distinct proper-noun / quoted spans, excluding the comparison frame
+ *    itself (the original test);
+ * 2. two distinct named entities or alphanumeric technical codes — a corpus that
+ *    names its subjects `Node-3`, `Aurel` or `T-800` writes them outside the
+ *    quoted / capitalized-phrase shapes the anchor extractor prefers, and Wave 34
+ *    still routed 6 of 10 comparative questions to `global_synthesis` because
+ *    only one of the two arms was extracted as an anchor;
+ * 3. an explicitly *paired* named target — "the two Aurel scanners", "both Orion
+ *    reactors", German "die beiden Aurel Scanner", "zwei Aurel" — where the
+ *    comparison count is stated by the determiner and the name follows it, even
+ *    when the noun phrase is not a closed-vocabulary entity.
+ *
+ * Only the second and third shapes may preempt a global synthesis route; a broad
+ * thematic question without any named compared subject ("Compare the two
+ * approaches overall", "What are the key differences between the two eras?")
+ * names none and keeps its synthesis route.
  */
 export function hasNamedComparisonTargets(query: string): boolean {
   if (!isComparativeQuery(query)) return false;
@@ -332,8 +370,17 @@ export function hasNamedComparisonTargets(query: string): boolean {
     const cleaned = anchor.trim();
     if (cleaned.length === 0 || COMPARISON_FRAME_ANCHOR.test(cleaned)) continue;
     seen.add(cleaned.toLowerCase());
-    if (seen.size >= 2) return true;
   }
+  // (a) At least two distinct named entities or alphanumeric technical codes.
+  for (const code of String(query ?? "").match(/\b[A-Z][a-zA-Z]*-\d+\b/gu) ?? []) {
+    seen.add(code.toLowerCase());
+  }
+  if (seen.size >= 2) return true;
+  // (b) An explicit plural / paired named target: "the two Aurel scanners",
+  // "both Orion reactors", "die beiden Aurel Scanner", "zwei Aurel".
+  const raw = String(query ?? "");
+  if (/\b(?:the\s+)?(?:two|both|three)\s+[A-Z][\p{L}\p{N}-]+/u.test(raw)) return true;
+  if (/\b(?:die\s+)?(?:beiden?|zwei|drei)\s+[A-Z][\p{L}\p{N}-]+/u.test(raw)) return true;
   return false;
 }
 
@@ -957,6 +1004,18 @@ const INSTITUTIONAL_RELATION_CUE = new RegExp(
  */
 const ALIAS_CLOSE_RUNNER_GAP = 0.05;
 
+/**
+ * Set fragmentation at or above which a multi-hop window is a set of
+ * disconnected fragments rather than a chain (WikiSetRisk, arXiv:2612.09466).
+ *
+ * `0.75` is `1 - 1/4`: of the four internal edges a five-document chain needs to
+ * span it, at most one exists. Below it the set still carries structure and the
+ * ordinary floors apply; at or above it a confident single passage is one
+ * fragment and nothing else, so the flattened fast path must not claim the
+ * question.
+ */
+const FRAGMENTED_SET_THRESHOLD = 0.75;
+
 // ---------------------------------------------------------------------------
 // Confidence assessment
 // ---------------------------------------------------------------------------
@@ -1014,6 +1073,13 @@ const ALIAS_CLOSE_RUNNER_GAP = 0.05;
  * seed signal fired — a paraphrase or cross-lingual hit keeps its lexical arms
  * at zero and its rank-2 sibling close, and those are query-form properties, not
  * a second hop.
+ *
+ * Wave-35 adds the WikiSetRisk veto: a caller-supplied
+ * {@link AssessConfidenceInput.fragmentation} at or above `0.75` on a
+ * non-`"simple"` decomposition marks the window as disconnected fragments of a
+ * chain. It enters `isMultihopOrGlobal` and vetoes every floor above, and
+ * {@link routeQuery} refuses the fast path outright — the fragment count is
+ * structural, not a score, so no confident cosine overrides it.
  */
 export function assessConfidence(input: AssessConfidenceInput): ConfidenceAssessment {
   const candidates = input.fusedTop5.slice(0, 5);
@@ -1037,6 +1103,17 @@ export function assessConfidence(input: AssessConfidenceInput): ConfidenceAssess
 
   const decomposition = input.decomposition ?? decomposeQuery(input.query);
   const isGlobalSynthesis = isGlobalSynthesisQuery(input.query);
+  /**
+   * WikiSetRisk `R_G`: the selected set is fragmented *and* the question is a
+   * chain. Only a non-`"simple"` decomposition can need an internal edge to be
+   * answered, so a single-fact question whose five neighbours happen to be
+   * unrelated keeps the fast path. The signal is absent by default.
+   */
+  const setFragmented =
+    typeof input.fragmentation === "number" &&
+    Number.isFinite(input.fragmentation) &&
+    input.fragmentation >= FRAGMENTED_SET_THRESHOLD &&
+    decomposition.kind !== "simple";
   // Two structural *bridge* cues, both purely syntactic: a relative clause
   // ("the country that …") and a possessive / chained relation
   // ("Where was X's father born?", "the spouse of the founder of X"). Either one
@@ -1101,6 +1178,7 @@ export function assessConfidence(input: AssessConfidenceInput): ConfidenceAssess
     !input.isGlobal &&
     !isGlobalSynthesis &&
     !hasBridge &&
+    !setFragmented &&
     q0.length > 0 &&
     q0.length <= CRISP_DENSE_QUERY_MAX_TOKENS &&
     denseTop1 >= CRISP_DENSE_TOP1_MIN &&
@@ -1108,11 +1186,12 @@ export function assessConfidence(input: AssessConfidenceInput): ConfidenceAssess
     decomposition.subQueries.length <= CRISP_DENSE_MAX_SUBQUERIES;
 
   const isMultihopOrGlobal =
-    !crispSingleDocDenseMatch &&
-    (decomposition.kind !== "simple" ||
-      Boolean(input.isGlobal) ||
-      isGlobalSynthesis ||
-      hasBridge);
+    setFragmented ||
+    (!crispSingleDocDenseMatch &&
+      (decomposition.kind !== "simple" ||
+        Boolean(input.isGlobal) ||
+        isGlobalSynthesis ||
+        hasBridge));
 
   const denseSignalActive = !isMultihopOrGlobal && hasDense && denseTop1 >= DENSE_COVERAGE_MIN;
   // Both arms fall back to their lexical values when there is no dense signal,
@@ -1190,6 +1269,7 @@ export function assessConfidence(input: AssessConfidenceInput): ConfidenceAssess
     !input.isGlobal &&
     !isGlobalSynthesis &&
     !hasBridge &&
+    !setFragmented &&
     ambiguousSeedRatio === 0 &&
     !aliasMultiSupport &&
     (denseTop1 >= DENSE_SINGLE_HOP_TOP1_MIN ||
@@ -1223,6 +1303,7 @@ export function assessConfidence(input: AssessConfidenceInput): ConfidenceAssess
       ambiguousSeedRatio,
       facetCoverage,
       aliasMultiSupport,
+      setFragmented,
     },
   };
 }
@@ -1265,6 +1346,11 @@ function escalationReasonCodes(components: ConfidenceComponents): string[] {
   if (components.ambiguousSeedRatio >= AMBIGUOUS_SEED_RATIO) {
     reasons.push("ambiguous_seeds");
   }
+  // WikiSetRisk `R_G`: the selected set does not span itself, so the window is
+  // disconnected fragments of a chain and the fast path cannot have answered it.
+  if (components.setFragmented) {
+    reasons.push("set_fragmented");
+  }
   if (reasons.length === 0) reasons.push("below_tau");
   return reasons;
 }
@@ -1277,6 +1363,12 @@ function escalationReasonCodes(components: ConfidenceComponents): string[] {
  * fast path's ceiling. Otherwise `confidence >= tau` routes fast; anything below
  * escalates with structured cause codes, so the expensive global / multi-hop
  * pass is only bought under a named signal.
+ *
+ * A fragmented set ({@link ConfidenceComponents.setFragmented}) never routes
+ * fast, even when a floor pushed `confidence` over `tau`: the passages do not
+ * connect, so a confident single hit is one fragment of a chain. The signal only
+ * adds escalation — it can never suppress one — and the decision names
+ * `"set_fragmented"` among its causes.
  */
 export function routeQuery(
   assessment: ConfidenceAssessment,
@@ -1290,6 +1382,9 @@ export function routeQuery(
   };
   if (threshold <= 0) {
     return { route: "routed_fast", reasonCodes: ["router_disabled"], ...base };
+  }
+  if (assessment.components.setFragmented) {
+    return { route: "escalated", reasonCodes: escalationReasonCodes(assessment.components), ...base };
   }
   if (assessment.confidence >= threshold) {
     return { route: "routed_fast", reasonCodes: ["routed_fast"], ...base };

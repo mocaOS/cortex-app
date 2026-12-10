@@ -421,22 +421,46 @@ function comparativePolicy(confidence: number, ambiguousSeedRatio: number): Trav
 }
 
 /**
+ * The mediated chain policy: depth 4 / beam 16 / full budget with four Heavy
+ * Mode rounds (the expansion pass plus three evidence-conditioned hops, so hop 4
+ * is reachable at all) and community summaries off.
+ */
+function deepMediatedPolicy(): TraversalPolicy {
+  return makePolicy(
+    "deep_mediated",
+    "named_entity",
+    4,
+    16,
+    true,
+    14,
+    4,
+    4,
+    true,
+    false,
+    "escalated:deep_mediated",
+  );
+}
+
+/**
  * Maps one query to the smallest sufficient MOSAIC policy.
  *
  * Routing order, first match wins:
  *
  *  1. flat fast path (`confidence >= tau`),
- *  2. a comparative question that names two concrete compared subjects
+ *  2. a nested multi-hop chain that needs three or more hops — `deep_mediated`
+ *     *before* the comparison rung (a 4-hop temporal comparison is a chain, not
+ *     two independent arms),
+ *  3. a comparative question that names two concrete compared subjects
  *     (two inference arms, so it outranks the global flag),
- *  3. explicit global-synthesis flag (`isGlobal === true`),
- *  4. nested multi-hop chain (deep mediated, else targeted bridge),
- *  5. two-arm comparison (two rounds when unambiguous, three when the seed is
+ *  4. explicit global-synthesis flag (`isGlobal === true`),
+ *  5. nested multi-hop chain (deep mediated, else targeted bridge),
+ *  6. two-arm comparison (two rounds when unambiguous, three when the seed is
  *     ambiguous or confidence is below `0.35`),
- *  6. global cue wording,
- *  7. a structural mediated bridge clause (relative clause, possessive or "of"
+ *  7. global cue wording,
+ *  8. a structural mediated bridge clause (relative clause, possessive or "of"
  *     chain) — a chain by syntax, so it outranks the facet count,
- *  8. a many-facet question,
- *  9. named-entity bridge, then paraphrase bridge.
+ *  9. a many-facet question,
+ * 10. named-entity bridge, then paraphrase bridge.
  *
  * The decomposition shape outranks the facet count, because facet count is a
  * *breadth* signal and a long chain is by construction broad: a 3-hop question
@@ -496,7 +520,27 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
     );
   }
 
-  // 2. A comparative question that names *both* compared subjects: two
+  // 2. A nested multi-hop chain that needs three or more hops is a chain, not a
+  // pair of independent arms: route it to the mediated walk *before* the
+  // comparison rung below. Wave 34 `clean-r1` mis-routed the 4-hop temporal
+  // comparison "Which film has the director who was born earlier, Film A or Film
+  // B?" to `comparative_dual`, whose `maxDepth` is 2, so the director hop and the
+  // birth-date hop could never both be walked — the comparison shape came from
+  // the question, but its structure is a nested chain. `ambiguousSeedRatio` and
+  // the comparison metadata stay with the genuinely two-arm shapes below, which
+  // are the comparisons that resolve two *parallel* subjects.
+  //
+  // The caller's explicit `isGlobal` flag is the one signal that still outranks
+  // the chain (branch 4): the caller states the question needs cross-document
+  // themes, and the router folds its synthesis cue into that flag only when the
+  // query is not a comparison of named arms. A *shorter* chain (`< 3` hops) keeps
+  // its existing precedence and is routed by branch 5.
+  if (decomposition?.kind === "nested_multihop" && input.isGlobal !== true) {
+    const hops = decomposition.subQueries?.length ?? 0;
+    if (hops >= 3) return deepMediatedPolicy();
+  }
+
+  // 3. A comparative question that names *both* compared subjects: two
   // inference arms that must each be retrieved independently. This rung sits
   // above the explicit global flag on purpose. The router folds the synthesis
   // cue into `isGlobal`, and the compound-question cue fires on a two-part
@@ -520,7 +564,7 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
     return comparativePolicy(confidence, comparativeSeedRatio);
   }
 
-  // 3. Explicitly flagged global / thematic synthesis: community summaries
+  // 4. Explicitly flagged global / thematic synthesis: community summaries
   // plus the widest walk. The caller's own signal outranks the decomposition
   // shape, so a comparison or a nested chain cannot claim a global question.
   // Three rounds: one expansion pass plus at most two evidence-conditioned
@@ -544,27 +588,13 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
     );
   }
 
-  // 4. Nested multi-hop chain: the chain length decides, never the facet count.
+  // 5. Nested multi-hop chain: the chain length decides, never the facet count.
   // Three or more sub-queries (or a chain the router is unsure about) needs the
   // full mediated walk — four Heavy Mode rounds (the expansion pass plus three
   // evidence-conditioned hops, so hop 4 is reachable), community summaries off.
   if (decomposition?.kind === "nested_multihop") {
     const hops = decomposition.subQueries?.length ?? 0;
-    if (hops >= 3 || confidence < 0.45) {
-      return makePolicy(
-        "deep_mediated",
-        "named_entity",
-        4,
-        16,
-        true,
-        14,
-        4,
-        4,
-        true,
-        false,
-        "escalated:deep_mediated",
-      );
-    }
+    if (hops >= 3 || confidence < 0.45) return deepMediatedPolicy();
     // A short chain is still a chain: the named-entity rung keeps depth 2 and
     // beam 8, but a chain the decomposer only saw as two hops may hide a third
     // in the graph, so it gets the full budget and the third round (two
@@ -584,8 +614,8 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
     );
   }
 
-  // 5. Two named arms that must each be retrieved independently. Branch 2 has
-  // already claimed any comparative query with two concrete targets and branch 3
+  // 6. Two named arms that must each be retrieved independently. Branch 3 has
+  // already claimed any comparative query with two concrete targets and branch 4
   // every explicitly flagged global question, so a comparison reaching this
   // point is a decomposition-only two-arm shape. The evidence budget is the full
   // 14 because it caps facet selection at `min(k, budget)`: an 8-slot budget
@@ -614,7 +644,7 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
     return comparativePolicy(confidence, ambiguousSeedRatio);
   }
 
-  // 6. Global cue wording on a non-chain question: community summaries plus the
+  // 7. Global cue wording on a non-chain question: community summaries plus the
   // widest walk. Cue wording is a *topic* signal about the whole corpus rather
   // than a structural one, so it keeps outranking the bridge test below (a
   // synthesis question may describe a chain merely as its subject).
@@ -634,7 +664,7 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
     );
   }
 
-  // 7. Structural mediated bridge clause on a non-chain question: a relative
+  // 8. Structural mediated bridge clause on a non-chain question: a relative
   // clause ("the award that the director of film X won", "the country that X is
   // a citizen of") or a possessive / "of" relation chain ("the studio's founder
   // … educated", "the birthplace of the director of X") names a second hop the
@@ -644,28 +674,16 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
   // community summaries into the top-5 instead of following the bridge. The
   // mediated chain policy is the one that spends four Heavy Mode rounds and
   // walks four hops on it, so the unstated hop 4 is reachable at all.
-  // (A decomposed `nested_multihop` already claimed branch 4, and an explicit
-  // `isGlobal` claimed branch 3, so neither can reach this point.)
+  // (A decomposed `nested_multihop` already claimed branch 5, and an explicit
+  // `isGlobal` claimed branch 4, so neither can reach this point.)
   if (
     hasRelativeBridgeClause(input.query) ||
     hasPossessiveOrChainedBridge(input.query)
   ) {
-    return makePolicy(
-      "deep_mediated",
-      "named_entity",
-      4,
-      16,
-      true,
-      14,
-      4,
-      4,
-      true,
-      false,
-      "escalated:deep_mediated",
-    );
+    return deepMediatedPolicy();
   }
 
-  // 8. A question with three or more independent facets and no bridge
+  // 9. A question with three or more independent facets and no bridge
   // structure: community summaries plus the widest walk. This profile carries
   // the same depth 3 / beam 16 / budget 14 / three-round schedule as the
   // pre-Wave-34 mediated profile, but it reads the community index, so it is
@@ -686,7 +704,7 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
     );
   }
 
-  // 8. Escalated question around explicit proper-noun anchors: bridge outward.
+  // 10. Escalated question around explicit proper-noun anchors: bridge outward.
   // The walk stays at the structural depth-2 / beam-8 named-entity rung, but the
   // budget and the round schedule are not allowed to be the binding limit: a
   // bridge question is exactly the shape whose second hop is *unstated*, so it
