@@ -196,7 +196,7 @@ describe("ConnectorRegistry", () => {
   test("default registry ships Paperless-ngx with a form schema", () => {
     const registry = createDefaultConnectorRegistry();
     expect(registry.has("paperless-ngx")).toBe(true);
-    const descriptor = registry.list()[0];
+    const descriptor = registry.list().find((entry) => entry.id === "paperless-ngx");
     expect(descriptor?.id).toBe("paperless-ngx");
     const keys = (descriptor?.configSchema ?? []).map((field) => field.key);
     expect(keys).toContain("baseUrl");
