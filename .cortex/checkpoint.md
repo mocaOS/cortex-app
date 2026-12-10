@@ -293,6 +293,16 @@ node apps/skills-portal/scripts/build-manifest.mjs --check
   - **30J (`core`, `worker`):** Pure-UTC write-side temporal resolver + Graphiti soft-deadline guard wired into `GraphEnrichmentWorker`.
   - **30K (`core`):** Per-scope `ScopeOntology` (`cortex/ontology@1`) with deterministic write-time `edgeTypeMap` + inheritance enforcement and sanitized prompt compiler.
   - **30L (`core`):** Deterministic 3-way entity candidate blocking + Shannon-entropy-gated 32-perm MinHash / 4-band LSH.
-- **Final integrated verification (2026-12-10, branch `v2` uncommitted):**
-  `bun run typecheck` **clean** · `bun run test:ts` **2,035 pass / 8 skip / 0 fail (17,504 expects, 116 files)** · `bun run test:py` **278 pass / 0 fail** (32 + 83 + 97 + 66) · `bun run test:conformance` **41/41** · `bun run test:e2e` **9/9 (8 pillars)** · `bun run test:hermes-onboarding` **42/42** · `validate-docs.mjs` **615 checks / 26 pages / 0 fail** (`--test` **30 pass / 0 fail**) · `build-manifest.mjs --check` **in sync** · `apps/docs` **51 routes** · `apps/skills-portal` **Next.js build clean** · `scripts/release/test` **10/10**.
-- **Next action:** Review `git status` and commit/push the verified tree on branch `v2` when ready.
+- **Final integrated verification (2026-12-10, committed & pushed to `origin/v2` at `0bfe3df`):**
+  `bun run typecheck` **clean** · `bun run test:ts` **2,035 pass / 8 skip / 0 fail (17,504 expects, 116 files)** · `bun run test:py` **278 pass / 0 fail** (32 + 83 + 97 + 66) · `bun run test:conformance` **41/41** · `bun run test:e2e` **9/9 (8 pillars)** · `bun run test:hermes-onboarding` **42/42** · `validate-docs.mjs` **617 checks / 26 pages / 0 fail** (`--test` **30 pass / 0 fail**) · `build-manifest.mjs --check` **in sync** · `apps/docs` **51 routes** · `apps/skills-portal` **Next.js build clean** · `scripts/release/test` **10/10**.
+- **Live Coolify redeploy verified (2026-12-10, `0bfe3df`):**
+  - `cortex-v2-compose` (`eutnwjjfuqhfxzkb9zjcthvz`): healthy, `tier: full`, `/ui` Graph-first + compact topbar + Tier D coverage banner live, `/v1/documents` confirmed 1,615 docs / 68,863 chunks currently `basic` (awaiting operator click of Backfill embeddings + Close Tier D gaps).
+  - `cortex-chat-v2` (`7dugt6bda5myuyfplwihzxlb`): healthy, `mode: remote`, `/api/evidence/:id` verified assembling full 27-chunk / 40,430-char document in 38.7 ms.
+- **Next action (Fresh Session — Wave 31):**
+  Start directly from **`docs/v2/17-WAVE-31-MULTI-FORGE-PLUGINS-AND-LIVE-WIRING.md`** on branch `v2` (100% self-hosted OSS, no SaaS hub, dynamic pay-for-what-you-use footprint). Execute parallel `local-agent` slices **31A–31I** (disjoint write scopes):
+  - **31A:** Multi-Forge Git providers (`github` | `gitlab` | `gitea`, v1 parity: least-privilege 403-tolerant verify, subgroups, `http://` LAN clones, wikis, plain-language errors, abort/unlock)
+  - **31B:** Lean opt-in Connector Plugin system (`packages/connectors`) + **Paperless-ngx** first built-in connector
+  - **31C:** Large-graph `/v1/graph/core` `< 50 ms` `entity_degrees` cache + ephemeral FTS-only `task` belief kind
+  - **31D–31F:** Live wiring of Wave 30 primitives (`entity-resolution`, `ontology`, `code-graph`, `importers`, `skill-compiler`, `knowledge-pages`), `/v1/sources/git*` + `/v1/connectors*` + `/v1/pages*`, and `/ui` multi-forge & connector cards
+  - **31G:** Hermetic full E2E verification across GitHub, GitLab, Gitea & Paperless-ngx
+  - **31H–31I:** Python integrations (LiteLLM/CrewAI/Pydantic AI), cold-repo `autoSeedRepo`, OpenAPI 3.1 / docs / skills sync, and npm + PyPI release prep.
