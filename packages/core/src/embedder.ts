@@ -14,8 +14,13 @@ export interface Embedder {
   dim: number;
   /** Minimum cosine similarity for a standalone dense vector hit (higher for neural embedders). */
   minCosine?: number;
-  embed(text: string): Promise<Float32Array>;
-  embedBatch(texts: string[]): Promise<Float32Array[]>;
+  /**
+   * Embed one text. `signal` is optional and trailing so every existing
+   * embedder (and every test double) keeps compiling; a network embedder that
+   * honours it aborts the in-flight request instead of awaiting it.
+   */
+  embed(text: string, signal?: AbortSignal): Promise<Float32Array>;
+  embedBatch(texts: string[], signal?: AbortSignal): Promise<Float32Array[]>;
   /**
    * Optional query-specific embedding hook for asymmetric retrieval models
    * (e.g. Qwen3-Embedding, E5, BGE, Nomic). Documents stay unprefixed via
@@ -272,14 +277,14 @@ export class HttpOpenAIEmbedder implements Embedder {
     this.id = options.id ?? `openai-compatible:${options.model}`;
   }
 
-  async embed(text: string): Promise<Float32Array> {
-    const [vector] = await this.embedBatch([text]);
+  async embed(text: string, signal?: AbortSignal): Promise<Float32Array> {
+    const [vector] = await this.embedBatch([text], signal);
     if (!vector) throw new Error("HttpOpenAIEmbedder: empty response");
     return vector;
   }
 
-  async embedBatch(texts: string[]): Promise<Float32Array[]> {
-    return this.requestEmbeddings(texts, texts.length);
+  async embedBatch(texts: string[], signal?: AbortSignal): Promise<Float32Array[]> {
+    return this.requestEmbeddings(texts, texts.length, signal);
   }
 
   /**
@@ -343,19 +348,38 @@ export class HttpOpenAIEmbedder implements Embedder {
     return vector;
   }
 
-  private async requestEmbeddings(texts: string[], expected: number): Promise<Float32Array[]> {
+  private async requestEmbeddings(
+    texts: string[],
+    expected: number,
+    signal?: AbortSignal,
+  ): Promise<Float32Array[]> {
     const input = texts.map((text) => clampInputChars(String(text ?? ""), this.maxInputChars));
     const body: Record<string, unknown> = { model: this.model, input };
     if (this.sendDimensions && this.dim > 0) body.dimensions = this.dim;
-    return this.requestPayload(body, expected);
+    return this.requestPayload(body, expected, signal);
   }
 
   private async requestPayload(
     body: Record<string, unknown>,
     expected: number,
+    signal?: AbortSignal,
   ): Promise<Float32Array[]> {
+    /** Caller cancellation is never swallowed into an "empty response" path. */
+    const abortedError = (): Error => {
+      const error = new Error("HttpOpenAIEmbedder: request aborted");
+      error.name = "AbortError";
+      return error;
+    };
+    if (signal?.aborted) throw abortedError();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    /**
+     * Link the caller's signal to this request's controller so an operator
+     * abort tears the socket down immediately. Listener + timer are always
+     * removed in `finally`: no leaked listener survives a request.
+     */
+    const onCallerAbort = (): void => controller.abort();
+    signal?.addEventListener("abort", onCallerAbort, { once: true });
     try {
       const headers: Record<string, string> = {
         "content-type": "application/json",
@@ -402,8 +426,14 @@ export class HttpOpenAIEmbedder implements Embedder {
       const first = vectors[0];
       if (first && first.length > 0) this.dim = first.length;
       return vectors;
+    } catch (error) {
+      // An abort must never be turned into a "0 embeddings" retry decision by a
+      // caller: rethrow it as an abort, immediately.
+      if (signal?.aborted) throw abortedError();
+      throw error;
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onCallerAbort);
     }
   }
 }

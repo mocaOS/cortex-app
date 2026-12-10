@@ -270,11 +270,13 @@ export async function reembedScopeVectors(request: ReembedRequest): Promise<Reem
 
   /** One embedBatch() attempt; `null` means "this call failed" (throw or short reply). */
   const tryEmbed = async (texts: string[]): Promise<Float32Array[] | null> => {
+    if (signal?.aborted) return null;
     try {
-      const vectors = await embedder.embedBatch(texts);
+      const vectors = await embedder.embedBatch(texts, signal);
       if (!Array.isArray(vectors) || vectors.length !== texts.length) return null;
       return vectors;
     } catch {
+      // The caller aborted mid-flight: stop here, never bisect or retry.
       return null;
     }
   };

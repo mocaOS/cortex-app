@@ -335,6 +335,12 @@ export function buildEntitySummaryText(
 export interface ParallelEmbedOptions {
   batchSize?: number;
   concurrency?: number;
+  /**
+   * Caller cancellation. The pool checks it before each batch and hands it to
+   * `embedder.embedBatch`, so an aborted enrich tears its embed sockets down
+   * instead of awaiting them. Unset keeps the call byte-identical.
+   */
+  signal?: AbortSignal;
 }
 
 /**
@@ -366,11 +372,13 @@ export async function embedTextsInParallel(
     workers.push(
       (async () => {
         for (;;) {
+          if (options.signal?.aborted) return;
           const index = cursor;
           cursor += 1;
           const batch = batches[index];
           if (batch === undefined) return;
-          const vectors = await embedder.embedBatch(batch.items);
+          const vectors = await embedder.embedBatch(batch.items, options.signal);
+          if (options.signal?.aborted) return;
           if (vectors.length !== batch.items.length) {
             throw new Error(
               `embedTextsInParallel: embedder returned ${vectors.length} vectors for ${batch.items.length} inputs`,

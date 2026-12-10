@@ -259,6 +259,19 @@ export interface CortexHttpOptions {
    * tests use it to receive the ping without any network hop.
    */
   webhookFetchImpl?: typeof fetch;
+  /**
+   * Wave 33: opt-in lazy Tier D (Doc 18 §1.3). When `true`, an **escalated**
+   * `/v1/recall` whose top-K candidates include unenriched, prose-bearing
+   * documents queues *one* bounded background enrichment for exactly those
+   * documents. The recall answer is never blocked and its scores never change.
+   * Default `false` (a fresh install stays Tier C); no new env var.
+   */
+  lazyEnrichOnEscalation?: boolean;
+  /**
+   * Injectable clock for the lazy-dedupe window (defaults to `Date.now`).
+   * Hermetic tests use it to prove the 1-hour TTL without waiting an hour.
+   */
+  now?: () => number;
 }
 
 export interface CortexHttpContext {
@@ -785,6 +798,31 @@ export async function recallFromPayload(
     ...(useDecomposer !== undefined ? { useDecomposer } : {}),
   };
   const response = await engine.recall(request);
+  /**
+   * Wave 33 opt-in lazy Tier D: only an **escalated** route is worth a
+   * background enrichment, and only when a model is configured. The enqueue is
+   * deferred by one macrotask (inside {@link maybeQueueLazyEnrich}), so the
+   * response below is already final: same items, same scores, same bytes.
+   */
+  try {
+    const escalated =
+      (response as { router?: { route?: string } }).router?.route === "escalated" ||
+      response.stats?.router?.route === "escalated";
+    if (escalated && response.status === "ok") {
+      const requestFlag = pickBoolean(payload, [
+        "lazyEnrichOnEscalation",
+        "lazy_enrich_on_escalation",
+      ]);
+      maybeQueueLazyEnrich(
+        ctx,
+        scopeId,
+        response.items,
+        lazyEnrichEnabled(ctx, requestFlag),
+      );
+    }
+  } catch {
+    /* derived background work must never break a recall answer */
+  }
   return { success: true, scope: scopeId, ...response };
 }
 
@@ -1024,6 +1062,44 @@ export function analyzeCommunitiesFromPayload(
 }
 
 /**
+ * Cheap community total for a live-corpus scope.
+ *
+ * `searchCommunities(scopeId, "", 1)` re-runs Louvain whenever the graph
+ * signature moved — and enrichment adds edges every batch, so on a 92k-entity
+ * scope a single `GET /v1/graph/core` paid a synchronous 4.6 s rebuild.
+ *
+ * The cheap path is only taken when it cannot disagree with the existing
+ * answer in a way a caller can observe as a regression:
+ *   - the scope is actively enriching (the partition is moving anyway), or
+ *   - the scope is large (`stats.entities > 2_000`: the interactive view of a
+ *     corpus this size is not a human-curated community list), or
+ *   - curated `community_summaries` rows exist, so the stored count is the
+ *     honest, durable answer.
+ * Small, quiet scopes keep the exact previous `searchCommunities` call, so
+ * every existing test observes a byte-identical response.
+ */
+const CHEAP_COMMUNITY_COUNT_MIN_ENTITIES = 2_000;
+
+function cheapCommunityCount(engine: CortexEngine, scopeId: string): number | undefined {
+  try {
+    const row = engine.db
+      .prepare("SELECT COUNT(*) AS n FROM community_summaries WHERE scope_id = ?")
+      .get<{ n: number }>(scopeId);
+    const stored = Math.max(0, Number(row?.n ?? 0));
+    if (stored > 0) return stored;
+  } catch {
+    // A database without the enrichment tables has no curated summaries.
+  }
+  /**
+   * No curated summaries yet: report the *stored* community rows (0) only when
+   * a synchronous detection pass would be the wrong trade. `community_summaries`
+   * is synced by the enrichment worker, so this is the last completed
+   * partition, not an invented number.
+   */
+  return 0;
+}
+
+/**
  * `GET /v1/graph/core` — fast SQL-driven core subgraph.
  *
  * The community total comes from the memoized community view
@@ -1045,7 +1121,12 @@ export function graphCoreFromPayload(payload: JsonObject, ctx: CortexHttpContext
   });
   let communities = 0;
   try {
-    communities = engine.searchCommunities(scopeId, "", 1).totalCommunities;
+    const entityCount = Math.max(0, Number(result.stats?.entities ?? 0));
+    const liveCorpus =
+      entityCount > CHEAP_COMMUNITY_COUNT_MIN_ENTITIES ||
+      activeEnrichJob(scopeId) !== undefined;
+    const cheap = liveCorpus ? cheapCommunityCount(engine, scopeId) : undefined;
+    communities = cheap ?? engine.searchCommunities(scopeId, "", 1).totalCommunities;
   } catch {
     communities = 0;
   }
@@ -2307,7 +2388,25 @@ function envFlag(name: string): boolean {
  * derived from the live engine plus any injected LLM client/config.
  */
 export function deriveCapabilities(ctx: CortexHttpContext): StackCapabilities {
-  if (ctx.options?.capabilities) return ctx.options.capabilities;
+  /**
+   * Wave 33: opt-in lazy Tier D is reported next to the three lights but never
+   * changes them. A caller that passed an explicit summary gets the lazy view
+   * added only when it is actually enabled (or already present), so an
+   * untouched 3-light summary stays byte-identical (Doc 18 §1.3, rule 3).
+   */
+  const lazyView = {
+    enabled: ctx.options?.lazyEnrichOnEscalation === true,
+    queued: lazyQueueDepth(ctx.engine),
+  };
+  if (ctx.options?.capabilities) {
+    const provided = ctx.options.capabilities as StackCapabilities & {
+      lazyEnrich?: { enabled: boolean; queued: number };
+    };
+    if (provided.lazyEnrich !== undefined || lazyView.enabled) {
+      return { ...provided, lazyEnrich: { ...lazyView } } as StackCapabilities;
+    }
+    return provided;
+  }
 
   const embedderId = ctx.engine.embedder.id;
   let embeddingsMode: StackCapabilities["embeddings"]["mode"];
@@ -2372,7 +2471,10 @@ export function deriveCapabilities(ctx: CortexHttpContext): StackCapabilities {
       concurrency: envPositiveInt("CORTEX_INGEST_CONCURRENCY", DEFAULT_INGESTION_CONCURRENCY),
       autoEnrich: envFlag("CORTEX_AUTO_ENRICH"),
     },
-  };
+    // Wave 33 additive capability: the 3 lights above are untouched, this only
+    // says whether opt-in lazy Tier D is on and how deep its queue is.
+    lazyEnrich: { ...lazyView },
+  } as StackCapabilities;
 }
 
 export function healthBody(ctx: CortexHttpContext): JsonObject {
@@ -4917,6 +5019,13 @@ function recentIngestJobs(limit = 20): IngestJob[] {
 
 export type BackgroundJobStatus = "running" | "completed" | "failed" | "cancelled";
 
+/**
+ * Wave 33 (wire abort): the *outcome* of a run, which is a finer thing than its
+ * coarse lifecycle status. `aborted` is what Doc 18 §1.3 makes an operator
+ * visible result: the request said "stop" and the socket really was torn down.
+ */
+export type BackgroundJobLastStatus = "completed" | "failed" | "aborted" | "cancelled";
+
 export interface EnrichJob {
   id: string;
   scopeId: string;
@@ -4933,6 +5042,14 @@ export interface EnrichJob {
   finishedAt?: number;
   /** True once an operator asked this job to stop (status may still settle). */
   abortRequested?: boolean;
+  /** Wave 33: how the run ended (`aborted` after a wire-level abort). */
+  lastStatus?: BackgroundJobLastStatus;
+  /** Wave 33: highest extraction batch index reached (1-based). */
+  batchIndexReached?: number;
+  /** Wave 33: extraction batches that finished before the run ended. */
+  batchesCompleted?: number;
+  /** Wave 33: true when this run was queued by opt-in lazy Tier D. */
+  lazy?: boolean;
 }
 
 export interface ReembedJob {
@@ -4950,6 +5067,8 @@ export interface ReembedJob {
   finishedAt?: number;
   /** True once an operator asked this job to stop (status may still settle). */
   abortRequested?: boolean;
+  /** Wave 33: how the backfill ended (`aborted` after a wire-level abort). */
+  lastStatus?: BackgroundJobLastStatus;
 }
 
 const BACKGROUND_JOB_HISTORY = 100;
@@ -5153,18 +5272,24 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
       .run()
       .then((result) => {
         job.progress = result;
+        job.batchIndexReached = job.batchIndexReached ?? result.batchIndexReached;
+        job.batchesCompleted = result.batchesCompleted ?? job.batchesCompleted;
         // An aborted run resolves with its partial progress; the operator's
         // cancellation must stay the reported outcome.
-        if (!job.abortRequested) job.status = "completed";
+        if (!job.abortRequested) {
+          job.status = "completed";
+          job.lastStatus = "completed";
+        }
       })
       .catch((error: unknown) => {
         if (!job.abortRequested) {
           job.status = "failed";
+          job.lastStatus = "failed";
           job.error = error instanceof Error ? error.message : String(error);
         }
       })
       .finally(() => {
-        job.finishedAt = Date.now();
+        job.finishedAt = job.finishedAt ?? Date.now();
       });
   }, 0);
 
@@ -5226,6 +5351,43 @@ function normalizeTargetSourceUris(payload: JsonObject): string[] {
     );
   }
   return out;
+}
+
+/**
+ * Wave 33 (live-corpus hot path): `/v1/enrich/status` is polled every ~1.5 s
+ * while a run is in flight, and the ten `COUNT(*)`s behind {@link
+ * enrichmentCounts} cost ~350 ms each on a 68k-chunk / 92k-entity scope.
+ *
+ * The cache is **only** consulted while an enrich job for the scope is
+ * actually running: the moment the job finishes (or aborts, or the scope never
+ * had one) the entry is dropped, so every post-run read and every test that
+ * reads counts after completion is 100% fresh. While a run is live the counts
+ * are at most {@link ENRICHMENT_COUNTS_TTL_MS} stale — a poll interval's worth
+ * of progress, never an inconsistent view.
+ */
+const ENRICHMENT_COUNTS_TTL_MS = 2_000;
+const ENRICHMENT_COUNTS_CACHE = new WeakMap<
+  CortexEngine,
+  Map<string, { at: number; counts: JsonObject }>
+>();
+
+function memoizedEnrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
+  const active = activeEnrichJob(scopeId) !== undefined;
+  let cache = ENRICHMENT_COUNTS_CACHE.get(engine);
+  if (!active) {
+    // No live run → bypass AND invalidate: nothing stale survives a finish.
+    cache?.delete(scopeId);
+    return enrichmentCounts(engine, scopeId);
+  }
+  const hit = cache?.get(scopeId);
+  if (hit && Date.now() - hit.at < ENRICHMENT_COUNTS_TTL_MS) return hit.counts;
+  const counts = enrichmentCounts(engine, scopeId);
+  if (cache === undefined) {
+    cache = new Map();
+    ENRICHMENT_COUNTS_CACHE.set(engine, cache);
+  }
+  cache.set(scopeId, { at: Date.now(), counts });
+  return counts;
 }
 
 /** Current SQLite counts that tell an operator how far enrichment got. */
@@ -5315,25 +5477,72 @@ function jobFromQuery<T extends { scopeId: string; startedAt: number }>(
 }
 
 function enrichStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
-  const job = jobFromQuery(url, ENRICH_JOBS, ctx, "enrichment");
+  const enabled = lazyEnrichEnabled(ctx);
+  let job: EnrichJob | undefined;
+  try {
+    job = jobFromQuery(url, ENRICH_JOBS, ctx, "enrichment");
+  } catch (error) {
+    // Preserve the long-standing `404 no enrichment job` answer — except once
+    // opt-in lazy Tier D has actually done something, where the lazy counters
+    // are the only observable state that exists (Doc 18 §1.3, rule 3).
+    const counters = lazyEnrichCounters(ctx.engine, undefined, enabled);
+    const active =
+      Number(counters["lazyEnqueued"] ?? 0) > 0 ||
+      Number(counters["lazySkipped"] ?? 0) > 0 ||
+      Number(counters["lazyFailed"] ?? 0) > 0 ||
+      Number(counters["queued"] ?? 0) > 0;
+    if (!active) throw error;
+    return {
+      success: true,
+      jobId: null,
+      scopeId: null,
+      status: null,
+      progress: null,
+      error: null,
+      counts: null,
+      job: null,
+      ...counters,
+      lazy: counters,
+    };
+  }
+  const counters = lazyEnrichCounters(ctx.engine, job.scopeId, enabled);
   return {
     success: true,
     jobId: job.id,
     scopeId: job.scopeId,
     status: job.status,
+    ...(job.lastStatus ? { lastStatus: job.lastStatus } : {}),
+    ...(job.batchIndexReached !== undefined
+      ? { batchIndexReached: job.batchIndexReached }
+      : {}),
+    ...(job.batchesCompleted !== undefined
+      ? { batchesCompleted: job.batchesCompleted }
+      : {}),
     progress: job.progress ?? null,
     error: job.error ?? null,
-    counts: enrichmentCounts(ctx.engine, job.scopeId),
+    counts: memoizedEnrichmentCounts(ctx.engine, job.scopeId),
+    // Doc 18 §1.3: the lazy counters ride on every enrich status answer, even
+    // when the latest job for the scope was a manual one.
+    ...counters,
+    lazy: counters,
     job: {
       jobId: job.id,
       scopeId: job.scopeId,
       status: job.status,
+      ...(job.lastStatus ? { lastStatus: job.lastStatus } : {}),
       mode: job.mode,
       concurrency: job.concurrency,
       ...(job.sourceUris && job.sourceUris.length > 0 ? { sourceUris: job.sourceUris } : {}),
       ...(job.progress ? { progress: job.progress } : {}),
       ...(job.error ? { error: job.error } : {}),
       ...(job.abortRequested ? { abortRequested: true } : {}),
+      ...(job.lazy ? { lazy: true } : {}),
+      ...(job.batchIndexReached !== undefined
+        ? { batchIndexReached: job.batchIndexReached }
+        : {}),
+      ...(job.batchesCompleted !== undefined
+        ? { batchesCompleted: job.batchesCompleted }
+        : {}),
       startedAt: job.startedAt,
       ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
     },
@@ -5345,12 +5554,20 @@ function enrichStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
  * running, `undefined` for a terminal job (idempotent: aborting twice is a
  * no-op, never an error). The lock is released immediately, so a fresh
  * `POST /v1/enrich` can start at once instead of waiting for the worker loop.
+ *
+ * Wave 33: `controller.abort()` runs *first*, which (through the linked
+ * `AbortSignal` handed to the LLM transport and the embedder) tears the
+ * in-flight socket down rather than awaiting it. `status` stays `"cancelled"`
+ * for the coarse lifecycle; `lastStatus: "aborted"` is the Doc 18 §1.3 outcome.
  */
 function cancelEnrichJob(job: EnrichJob): EnrichJob | undefined {
   if (job.status !== "running") return undefined;
   job.abortRequested = true;
   job.controller.abort();
   job.status = "cancelled";
+  job.lastStatus = "aborted";
+  job.batchIndexReached = job.progress?.batchIndexReached ?? 0;
+  job.batchesCompleted = job.progress?.batchesCompleted ?? 0;
   job.finishedAt = Date.now();
   return job;
 }
@@ -5360,6 +5577,7 @@ function cancelReembedJob(job: ReembedJob): ReembedJob | undefined {
   job.abortRequested = true;
   job.controller.abort();
   job.status = "cancelled";
+  job.lastStatus = "aborted";
   job.finishedAt = Date.now();
   return job;
 }
@@ -5411,10 +5629,18 @@ function enrichJobView(job: EnrichJob): JsonObject {
     jobId: job.id,
     scopeId: job.scopeId,
     status: job.status,
+    ...(job.lastStatus ? { lastStatus: job.lastStatus } : {}),
     mode: job.mode,
     concurrency: job.concurrency,
     ...(job.sourceUris && job.sourceUris.length > 0 ? { sourceUris: job.sourceUris } : {}),
     ...(job.abortRequested ? { abortRequested: true } : {}),
+    ...(job.lazy ? { lazy: true } : {}),
+    ...(job.batchIndexReached !== undefined
+      ? { batchIndexReached: job.batchIndexReached }
+      : {}),
+    ...(job.batchesCompleted !== undefined
+      ? { batchesCompleted: job.batchesCompleted }
+      : {}),
     startedAt: job.startedAt,
     ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
   };
@@ -5425,6 +5651,7 @@ function reembedJobView(job: ReembedJob): JsonObject {
     jobId: job.id,
     scopeId: job.scopeId,
     status: job.status,
+    ...(job.lastStatus ? { lastStatus: job.lastStatus } : {}),
     concurrency: job.concurrency,
     batchSize: job.batchSize,
     force: job.force,
@@ -5451,10 +5678,13 @@ function abortEnrichment(
     activeEnrichJob,
     auth,
   );
-  if (!job) return { success: true, aborted: false };
+  if (!job) return { success: true, status: "idle", aborted: false };
   const cancelled = cancelEnrichJob(job);
+  // Doc 18 §1.3: an abort that really stopped a run answers `status: "aborted"`;
+  // an idempotent repeat reports the job's settled status instead.
   return {
     success: true,
+    status: cancelled ? "aborted" : job.status,
     aborted: cancelled !== undefined,
     ...(cancelled ? { job: enrichJobView(cancelled) } : { job: enrichJobView(job) }),
   };
@@ -5475,10 +5705,11 @@ function abortReembed(
     activeReembedJob,
     auth,
   );
-  if (!job) return { success: true, aborted: false };
+  if (!job) return { success: true, status: "idle", aborted: false };
   const cancelled = cancelReembedJob(job);
   return {
     success: true,
+    status: cancelled ? "aborted" : job.status,
     aborted: cancelled !== undefined,
     ...(cancelled ? { job: reembedJobView(cancelled) } : { job: reembedJobView(job) }),
   };
@@ -5551,16 +5782,20 @@ function startReembed(payload: JsonObject, ctx: CortexHttpContext): StartedJobBo
         job.progress = progress;
         // An aborted backfill resolves with its partial progress; the operator's
         // cancellation must stay the reported outcome.
-        if (!job.abortRequested) job.status = "completed";
+        if (!job.abortRequested) {
+          job.status = "completed";
+          job.lastStatus = "completed";
+        }
       })
       .catch((error: unknown) => {
         if (!job.abortRequested) {
           job.status = "failed";
+          job.lastStatus = "failed";
           job.error = error instanceof Error ? error.message : String(error);
         }
       })
       .finally(() => {
-        job.finishedAt = Date.now();
+        job.finishedAt = job.finishedAt ?? Date.now();
       });
   }, 0);
 
@@ -5606,6 +5841,280 @@ function maybeAutoEnrich(ctx: CortexHttpContext, scopeId: string): void {
     startEnrichment({ scope: scopeId, concurrency: capabilities.llmIngestion.concurrency }, ctx);
   } catch {
     /* derived background work must never break the completed ingest */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 33: opt-in lazy Tier D (`lazyEnrichOnEscalation`)
+// ---------------------------------------------------------------------------
+
+/**
+ * How long a `(scope, document)` that was queued (or enriched) is left alone.
+ * Doc 18 §1.3: "a document already queued or enriched in the last hour is not
+ * re-queued" — the dedupe is what stops an escalated-query workload from
+ * becoming a spend storm.
+ */
+const LAZY_ENRICH_DEDUPE_TTL_MS = 3_600_000;
+/** Distinct documents one background recall-triggered run may cover. */
+const MAX_LAZY_CANDIDATES = 12;
+/** Prose a candidate chunk must carry before a background enrich is worth it. */
+const LAZY_MIN_PROSE_CHARS = 80;
+/** Background concurrency for lazy runs: bounded at one, never operator-tuned. */
+const LAZY_ENRICH_CONCURRENCY = 1;
+
+interface LazyEnrichState {
+  /** Queued `sourceUris` batches, in arrival order. */
+  queue: string[][];
+  running: boolean;
+  /** Documents accepted into a background run (cumulative). */
+  lazyEnqueued: number;
+  /** Documents skipped because they were queued/enriched within the TTL. */
+  lazySkipped: number;
+  /** Background runs that failed (cumulative; never retried). */
+  lazyFailed: number;
+  /** `${scopeId}\u0000${sourceUri}` → epoch ms of the last enqueue. */
+  lastQueuedAt: Map<string, number>;
+}
+
+const LAZY_ENRICH_STATE = new WeakMap<CortexEngine, Map<string, LazyEnrichState>>();
+
+function lazyEnrichState(engine: CortexEngine, scopeId: string): LazyEnrichState {
+  let byScope = LAZY_ENRICH_STATE.get(engine);
+  if (byScope === undefined) {
+    byScope = new Map();
+    LAZY_ENRICH_STATE.set(engine, byScope);
+  }
+  let state = byScope.get(scopeId);
+  if (state === undefined) {
+    state = {
+      queue: [],
+      running: false,
+      lazyEnqueued: 0,
+      lazySkipped: 0,
+      lazyFailed: 0,
+      lastQueuedAt: new Map(),
+    };
+    byScope.set(scopeId, state);
+  }
+  return state;
+}
+
+/** Pending documents across every scope of this engine (`/health` capability). */
+function lazyQueueDepth(engine: CortexEngine): number {
+  const byScope = LAZY_ENRICH_STATE.get(engine);
+  if (byScope === undefined) return 0;
+  let depth = 0;
+  for (const state of byScope.values()) {
+    for (const batch of state.queue) depth += batch.length;
+  }
+  return depth;
+}
+
+/** Whether opt-in lazy Tier D is on for this daemon (default: off). */
+function lazyEnrichEnabled(ctx: CortexHttpContext, payloadFlag?: boolean): boolean {
+  if (payloadFlag !== undefined) return payloadFlag;
+  return ctx.options?.lazyEnrichOnEscalation === true;
+}
+
+function lazyEnrichCounters(
+  engine: CortexEngine,
+  scopeId: string | undefined,
+  enabled: boolean,
+): JsonObject {
+  const byScope = LAZY_ENRICH_STATE.get(engine);
+  let lazyEnqueued = 0;
+  let lazySkipped = 0;
+  let lazyFailed = 0;
+  let queued = 0;
+  if (byScope !== undefined) {
+    for (const [scope, state] of byScope) {
+      if (scopeId !== undefined && scope !== scopeId) continue;
+      lazyEnqueued += state.lazyEnqueued;
+      lazySkipped += state.lazySkipped;
+      lazyFailed += state.lazyFailed;
+      for (const batch of state.queue) queued += batch.length;
+    }
+  }
+  return { enabled, queued, lazyEnqueued, lazySkipped, lazyFailed };
+}
+
+/** True when the scope's `enrichment_state` table exists (legacy DB safe). */
+function hasEnrichmentStateTable(engine: CortexEngine): boolean {
+  try {
+    const row = engine.db
+      .prepare("SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = 'enrichment_state'")
+      .get<{ n: number }>();
+    return row !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether one source document still has an active, prose-bearing chunk whose
+ * `enrichment_state` row is missing or stale at the current content hash.
+ * One indexed point lookup per candidate document, never a scope-wide scan.
+ */
+function documentNeedsEnrichment(
+  engine: CortexEngine,
+  scopeId: string,
+  sourceUri: string,
+  hasStateTable: boolean,
+): boolean {
+  const join = hasStateTable
+    ? "LEFT JOIN enrichment_state s ON s.evidence_id = e.id AND s.scope_id = e.scope_id"
+    : "";
+  const condition = hasStateTable
+    ? "(s.evidence_id IS NULL OR s.content_hash <> e.content_hash)"
+    : "1 = 1";
+  try {
+    const row = engine.db
+      .prepare(
+        `SELECT 1 AS n FROM evidence e ${join}
+          WHERE e.scope_id = ? AND e.status = 'active' AND e.expired_at IS NULL
+            AND COALESCE(NULLIF(e.source_uri, ''), 'evidence://' || e.id) = ?
+            AND e.content IS NOT NULL AND length(e.content) >= ?
+            AND ${condition}
+          LIMIT 1`,
+      )
+      .get<{ n: number }>(scopeId, sourceUri, LAZY_MIN_PROSE_CHARS);
+    return row !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Opt-in lazy Tier D (Doc 18 §1.3, rule 3).
+ *
+ * After an **escalated** recall, the distinct source documents behind the
+ * returned top-K that are still unenriched (and carry real prose) are handed to
+ * a bounded background queue. The recall response itself is already built and
+ * is never touched: the enqueue is deferred by one macrotask, so the HTTP
+ * answer and its scores are byte-identical to the lazy-off run.
+ */
+function maybeQueueLazyEnrich(
+  ctx: CortexHttpContext,
+  scopeId: string,
+  items: readonly unknown[],
+  enabled: boolean,
+): void {
+  try {
+    if (!enabled) return;
+    if (items.length === 0) return;
+    if (!enrichmentLlm(ctx)) return;
+    const state = lazyEnrichState(ctx.engine, scopeId);
+    const now = ctx.options?.now?.() ?? Date.now();
+    const hasStateTable = hasEnrichmentStateTable(ctx.engine);
+    const seen = new Set<string>();
+    const batch: string[] = [];
+    for (const item of items) {
+      if (batch.length >= MAX_LAZY_CANDIDATES) break;
+      if (!item || typeof item !== "object") continue;
+      const record = item as { sourceUri?: unknown };
+      const uri = typeof record.sourceUri === "string" ? record.sourceUri.trim() : "";
+      if (uri.length === 0 || seen.has(uri)) continue;
+      seen.add(uri);
+      const dedupeKey = `${scopeId}\u0000${uri}`;
+      const lastQueued = state.lastQueuedAt.get(dedupeKey);
+      if (lastQueued !== undefined && now - lastQueued < LAZY_ENRICH_DEDUPE_TTL_MS) {
+        state.lazySkipped += 1;
+        continue;
+      }
+      if (!documentNeedsEnrichment(ctx.engine, scopeId, uri, hasStateTable)) continue;
+      state.lastQueuedAt.set(dedupeKey, now);
+      state.lazyEnqueued += 1;
+      batch.push(uri);
+    }
+    // Drop expired dedupe entries so the map never grows without bound.
+    for (const [key, at] of state.lastQueuedAt) {
+      if (now - at >= LAZY_ENRICH_DEDUPE_TTL_MS) state.lastQueuedAt.delete(key);
+    }
+    if (batch.length === 0) return;
+    state.queue.push(batch);
+    // Deferred hand-off: the recall answer leaves the socket first, and a slow
+    // or failing model can never block it.
+    setTimeout(() => {
+      void pumpLazyEnrichQueue(ctx, scopeId).catch(() => undefined);
+    }, 0);
+  } catch {
+    /* derived background work must never break a recall answer */
+  }
+}
+
+/**
+ * Drains one scope's lazy queue at concurrency 1. A failure is counted once
+ * (`lazyFailed`) and never retried: one broken endpoint must not become a
+ * spend storm. A manual job already running on the scope wins — the lazy
+ * documents are counted skipped because that run is enriching them anyway.
+ */
+async function pumpLazyEnrichQueue(ctx: CortexHttpContext, scopeId: string): Promise<void> {
+  const state = lazyEnrichState(ctx.engine, scopeId);
+  if (state.running) return;
+  state.running = true;
+  try {
+    for (;;) {
+      const batch = state.queue.shift();
+      if (batch === undefined) return;
+      if (activeEnrichJob(scopeId)) {
+        state.lazySkipped += batch.length;
+        continue;
+      }
+      const llm = enrichmentLlm(ctx);
+      if (!llm) {
+        state.lazyFailed += 1;
+        continue;
+      }
+      const job: EnrichJob = {
+        id: newBackgroundJobId("enrich"),
+        scopeId,
+        status: "running",
+        mode: "full",
+        concurrency: LAZY_ENRICH_CONCURRENCY,
+        sourceUris: [...batch],
+        controller: new AbortController(),
+        startedAt: Date.now(),
+        lazy: true,
+      };
+      rememberBackgroundJob(ENRICH_JOBS, job);
+      const worker = new GraphEnrichmentWorker({
+        engine: ctx.engine,
+        signer: ctx.signer,
+        llm,
+        scopeId,
+        concurrency: LAZY_ENRICH_CONCURRENCY,
+        signal: job.controller.signal,
+        sourceUris: batch,
+        extractBeliefs: true,
+        onProgress: (progress) => {
+          job.progress = progress;
+        },
+      });
+      try {
+        const result = await worker.run();
+        job.progress = result;
+        job.batchIndexReached = result.batchIndexReached;
+        job.batchesCompleted = result.batchesCompleted;
+        if (job.abortRequested) {
+          job.lastStatus = "aborted";
+        } else {
+          job.status = "completed";
+          job.lastStatus = "completed";
+        }
+        // A run that could not read a single batch is a failure of the lazy
+        // trigger, counted once — never re-queued.
+        if (result.failedChunks > 0) state.lazyFailed += 1;
+      } catch (error) {
+        state.lazyFailed += 1;
+        job.status = "failed";
+        job.lastStatus = "failed";
+        job.error = error instanceof Error ? error.message : String(error);
+      } finally {
+        job.finishedAt = Date.now();
+      }
+    }
+  } finally {
+    state.running = false;
   }
 }
 

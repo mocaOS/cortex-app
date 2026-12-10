@@ -157,6 +157,14 @@ export interface GraphEnrichmentProgress {
   retiredAutoEntities?: number;
   /** Wave 32: stale `co_occurs` scaffolding relations pruned. */
   retiredAutoRelations?: number;
+  /**
+   * Wave 33 (wire abort): 1-based index of the highest extraction batch this
+   * run reached. An aborted run reports it so an operator can see exactly how
+   * far the run got before the socket was torn down.
+   */
+  batchIndexReached?: number;
+  /** Wave 33: extraction batches that finished (committed or booked failed). */
+  batchesCompleted?: number;
   inputTokens: number;
   outputTokens: number;
   elapsedMs: number;
@@ -1109,7 +1117,7 @@ export class GraphEnrichmentWorker {
 
   private async runPool<T>(
     items: readonly T[],
-    handle: (item: T) => Promise<void>,
+    handle: (item: T, index: number) => Promise<void>,
   ): Promise<void> {
     let cursor = 0;
     const workers = Array.from({ length: Math.min(this.concurrency, Math.max(1, items.length)) }, async () => {
@@ -1118,7 +1126,7 @@ export class GraphEnrichmentWorker {
         const index = cursor;
         cursor += 1;
         if (index >= items.length) return;
-        await handle(items[index] as T);
+        await handle(items[index] as T, index);
       }
     });
     await Promise.all(workers);
@@ -1320,9 +1328,17 @@ export class GraphEnrichmentWorker {
     this.windowRemaining = batches.windowCounts;
     this.windowTotals = new Map();
     this.windowFailures = new Set();
-    await this.runPool(batches.batches, async (batch) => {
+    await this.runPool(batches.batches, async (batch, index) => {
+      // Wave 33: the index reached is the abort report's only progress claim.
+      this.progress.batchIndexReached = Math.max(
+        this.progress.batchIndexReached ?? 0,
+        index + 1,
+      );
       if (this.cancelled()) return;
       await this.extractBatch(batch);
+      if (!this.cancelled()) {
+        this.progress.batchesCompleted = (this.progress.batchesCompleted ?? 0) + 1;
+      }
     });
 
     // Wave 31: LLM-extracted relations changed the graph, so the derived
@@ -1480,11 +1496,18 @@ export class GraphEnrichmentWorker {
         this.extractSystemPrompt(),
         userPrompt,
         maxOutputTokens,
+        this.signal,
       );
       this.progress.inputTokens += completion.usage.inputTokens;
       this.progress.outputTokens += completion.usage.outputTokens;
       payload = asRecord(completion.json) ?? {};
     } catch {
+      // Wave 33 (wire abort): the operator cancelled *this* call. Never bisect
+      // (the halves would be aborted before they were sent), never book the
+      // batch as failed, and never count partial usage: the batch simply
+      // disappears, exactly like a batch that had not started yet. Batches
+      // already committed stay committed (evidence-first, no rollback).
+      if (this.cancelled()) return;
       // A truncated or unparseable answer is a *batch* failure, not proof that
       // every chunk in it is unextractable: one oversized call must not poison
       // eleven healthy neighbours. Split the batch and retry the halves — only
@@ -1688,6 +1711,7 @@ export class GraphEnrichmentWorker {
         DETAIL_PASS_SYSTEM_PROMPT,
         userPrompt,
         1_024,
+        this.signal,
       );
       this.progress.inputTokens += completion.usage.inputTokens;
       this.progress.outputTokens += completion.usage.outputTokens;
@@ -3560,7 +3584,7 @@ export class GraphEnrichmentWorker {
     const vectors = await embedTextsInParallel(
       embedder,
       rows.map((row) => row.context_text),
-      { batchSize: 32, concurrency: this.embedConcurrency },
+      { batchSize: 32, concurrency: this.embedConcurrency, signal: this.signal },
     );
     const store = this.engine.enrichmentStore;
     this.engine.db.transaction(() => {
@@ -3608,6 +3632,7 @@ export class GraphEnrichmentWorker {
     const vectors = await embedTextsInParallel(embedder, texts, {
       batchSize: 32,
       concurrency: this.embedConcurrency,
+      signal: this.signal,
     });
     const store = this.engine.enrichmentStore;
     this.engine.db.transaction(() => {
@@ -3670,6 +3695,7 @@ export class GraphEnrichmentWorker {
     const vectors = await embedTextsInParallel(embedder, texts, {
       batchSize: 32,
       concurrency: this.embedConcurrency,
+      signal: this.signal,
     });
     const store = this.engine.enrichmentStore;
     this.engine.db.transaction(() => {
@@ -3719,6 +3745,7 @@ export class GraphEnrichmentWorker {
       const vectors = await embedTextsInParallel(embedder, texts, {
         batchSize: 32,
         concurrency: this.embedConcurrency,
+        signal: this.signal,
       });
       const store = this.engine.enrichmentStore;
       this.engine.db.transaction(() => {
@@ -3893,7 +3920,12 @@ export class GraphEnrichmentWorker {
     const runner: GainLlmRunner = {
       modelId: this.llm.model,
       assessJson: async (systemPrompt, userPrompt) => {
-        const completion = await this.llm.completeJson(systemPrompt, userPrompt, 1_024);
+        const completion = await this.llm.completeJson(
+          systemPrompt,
+          userPrompt,
+          1_024,
+          this.signal,
+        );
         this.progress.inputTokens += completion.usage.inputTokens;
         this.progress.outputTokens += completion.usage.outputTokens;
         return JSON.stringify(completion.json);
@@ -3986,6 +4018,7 @@ export class GraphEnrichmentWorker {
         COMMUNITY_SUMMARY_SYSTEM_PROMPT,
         userPrompt,
         1_024,
+        this.signal,
       );
       this.progress.inputTokens += completion.usage.inputTokens;
       this.progress.outputTokens += completion.usage.outputTokens;

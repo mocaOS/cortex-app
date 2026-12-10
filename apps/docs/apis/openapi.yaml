@@ -1743,6 +1743,13 @@ paths:
         entities and every real weighted edge between the selected nodes, plus
         lightweight scope counters. `connectedOnly` defaults to `true`, so
         isolated entities are omitted unless asked for.
+
+        The sibling `communities` total is memoized. A small, quiet scope
+        (≤ 2 000 entities with no run in flight) reports the detected
+        partition exactly as before; a live-corpus scope — actively enriching,
+        or larger than 2 000 entities — reports the stored
+        `community_summaries` count instead, so the read never pays a
+        synchronous community-detection rebuild (4.6 s on a 92k-entity store).
       operationId: getGraphCore
       x-mcp-tool: cortex_graph_core
       parameters:
@@ -3209,9 +3216,14 @@ paths:
         `evidenceContexts`, `tripleVectors` and `synonymEdges`, which stay `0`
         until a build has run) so a caller can watch the graph fill up, and the
         job record itself. A run stopped through `POST /v1/enrich/abort` keeps
-        its partial `progress` and reports `cancelled`, never `failed`. Without
-        `jobId` the most recent job is used, filtered by `scope` when given.
-        Polling is a `read` role (`cortex_ro_`).
+        its partial `progress` and reports `cancelled`, never `failed`, with
+        `lastStatus: "aborted"` and the `batchIndexReached` /
+        `batchesCompleted` it got to. Wave 33 adds the opt-in lazy Tier D
+        counters (`lazyEnqueued`, `lazySkipped`, `lazyFailed`, and the grouped
+        `lazy` object) to every answer: once lazy escalation has actually run,
+        they are returned even when the scope has no job of its own yet.
+        Without `jobId` the most recent job is used, filtered by `scope` when
+        given. Polling is a `read` role (`cortex_ro_`).
       operationId: getEnrichmentStatus
       parameters:
         - name: jobId
@@ -3238,7 +3250,11 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
-          description: Unknown job id, or no enrichment job has run for the scope.
+          description: |
+            Unknown job id, or no enrichment job has run for the scope. Once
+            opt-in lazy Tier D has enqueued something for the scope, the answer
+            is a `200` carrying only the lazy counters (`jobId`, `scopeId`,
+            `status`, `progress`, `counts` and `job` are `null`).
           content:
             application/json:
               schema:
@@ -9261,6 +9277,26 @@ components:
               type: boolean
               description: True when `CORTEX_AUTO_ENRICH` fires background enrichment after an ingest commits.
           additionalProperties: false
+        lazyEnrich:
+          type: object
+          description: |
+            Additive Wave 33 capability: opt-in lazy Tier D. Reported next to the
+            three lights, never folded into them — `tier`/`tierLabel` stay exactly
+            what the configured roles imply.
+          required: [enabled, queued]
+          properties:
+            enabled:
+              type: boolean
+              description: |
+                True when the daemon was started with
+                `lazyEnrichOnEscalation: true` (a per-request
+                `lazyEnrichOnEscalation: true` can also enable it for one call).
+                Default `false`: a fresh install stays on the fast tiers.
+            queued:
+              type: integer
+              minimum: 0
+              description: Documents currently waiting in the bounded lazy queue.
+          additionalProperties: false
       additionalProperties: false
     EnrichRequest:
       type: object
@@ -9512,10 +9548,75 @@ components:
               type: integer
             elapsedMs:
               type: integer
+            batchIndexReached:
+              type: integer
+              minimum: 0
+              description: 1-based index of the highest extraction batch this run reached.
+            batchesCompleted:
+              type: integer
+              minimum: 0
+              description: Extraction batches that finished before the run ended.
           additionalProperties: false
+        lastStatus:
+          type: string
+          enum: [completed, failed, aborted, cancelled]
+          description: |
+            How the run actually ended. `aborted` is the wire-level abort
+            outcome: `POST /v1/enrich/abort` tore the in-flight socket down, so
+            the coarse `status` stays `cancelled` while the outcome is `aborted`.
+            Omitted before the run settles.
+        batchIndexReached:
+          type: integer
+          minimum: 0
+          description: |
+            1-based index of the highest extraction batch the run reached, so an
+            aborted run reports exactly how far it got.
+        batchesCompleted:
+          type: integer
+          minimum: 0
+          description: Extraction batches that finished (committed, or booked failed) before the run ended. Batches already committed stay committed after an abort — evidence-first, no rollback.
         error:
           type: [string, "null"]
           description: Failure message when `status` is `failed`; `null` otherwise.
+        lazyEnqueued:
+          type: integer
+          minimum: 0
+          description: |
+            Documents this daemon accepted into a background lazy Tier D run
+            (cumulative since start). Opt-in: stays `0` while
+            `capabilities.lazyEnrich.enabled` is `false`.
+        lazySkipped:
+          type: integer
+          minimum: 0
+          description: |
+            Documents skipped by the lazy dedupe — already queued or enriched
+            within the last hour, or covered by a manual run on the same scope.
+        lazyFailed:
+          type: integer
+          minimum: 0
+          description: Background lazy runs that failed. Counted once per run and never retried, so a broken endpoint cannot become a spend storm.
+        lazy:
+          type: object
+          description: Same lazy counters as above, grouped for the `/ui` card.
+          required: [enabled, queued, lazyEnqueued, lazySkipped, lazyFailed]
+          properties:
+            enabled:
+              type: boolean
+              description: Whether opt-in lazy Tier D is on for this daemon (or was enabled per request).
+            queued:
+              type: integer
+              minimum: 0
+              description: Documents currently waiting in the bounded lazy queue.
+            lazyEnqueued:
+              type: integer
+              minimum: 0
+            lazySkipped:
+              type: integer
+              minimum: 0
+            lazyFailed:
+              type: integer
+              minimum: 0
+          additionalProperties: false
         counts:
           type: object
           description: Current stored counts for the scope (not the job's own totals). Every field is always emitted, so a caller never has to guess whether a counter is unsupported.
@@ -9600,6 +9701,21 @@ components:
             abortRequested:
               type: boolean
               description: Present (`true`) once `POST /v1/enrich/abort` cancelled the run; omitted otherwise.
+            lastStatus:
+              type: string
+              enum: [completed, failed, aborted, cancelled]
+              description: How the run ended — `aborted` after a wire-level abort.
+            batchIndexReached:
+              type: integer
+              minimum: 0
+              description: 1-based index of the highest extraction batch reached.
+            batchesCompleted:
+              type: integer
+              minimum: 0
+              description: Extraction batches that finished before the run ended.
+            lazy:
+              type: boolean
+              description: Present (`true`) when this run was queued by opt-in lazy Tier D rather than by a manual `POST /v1/enrich`.
             startedAt:
               type: integer
             finishedAt:
@@ -10970,6 +11086,24 @@ components:
         abortRequested:
           type: boolean
           description: Present (`true`) once the job was cancelled.
+        lastStatus:
+          type: string
+          enum: [completed, failed, aborted, cancelled]
+          description: |
+            How the run ended. After a wire-level abort it is `aborted` while
+            `status` stays `cancelled`, so an existing client reading `status`
+            still sees a terminal job and an operator sees the real outcome.
+        batchIndexReached:
+          type: integer
+          minimum: 0
+          description: 1-based index of the highest extraction batch the run reached.
+        batchesCompleted:
+          type: integer
+          minimum: 0
+          description: Extraction batches that finished before the run ended.
+        lazy:
+          type: boolean
+          description: Present (`true`) when the run was queued by opt-in lazy Tier D.
         startedAt:
           type: integer
         finishedAt:
@@ -10987,6 +11121,13 @@ components:
         success:
           type: boolean
           const: true
+        status:
+          type: string
+          enum: [aborted, idle, cancelled, completed, failed, running]
+          description: |
+            `aborted` when this call really stopped a run (Doc 18 §1.3 shape
+            `{ status: "aborted" }`); `idle` when nothing was running; otherwise
+            the job's settled `status` for an idempotent repeat.
         aborted:
           type: boolean
           description: True when this call actually cancelled a running job.
@@ -11037,6 +11178,10 @@ components:
         abortRequested:
           type: boolean
           description: Present (`true`) once the job was cancelled.
+        lastStatus:
+          type: string
+          enum: [completed, failed, aborted, cancelled]
+          description: How the backfill ended — `aborted` after a wire-level abort tore the in-flight embedding request down.
         startedAt:
           type: integer
         finishedAt:
@@ -11053,6 +11198,12 @@ components:
         success:
           type: boolean
           const: true
+        status:
+          type: string
+          enum: [aborted, idle, cancelled, completed, failed, running]
+          description: |
+            `aborted` when this call really stopped the backfill; `idle` when
+            nothing was running; otherwise the job's settled `status`.
         aborted:
           type: boolean
           description: True when this call actually cancelled a running job.

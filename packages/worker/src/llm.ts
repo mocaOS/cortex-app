@@ -45,10 +45,16 @@ export interface CompilerLlmClient {
   readonly model: string;
   /** Stable, non-secret endpoint identity recorded on every derived belief. */
   readonly endpointLabel: string;
+  /**
+   * One JSON completion. `signal` is optional and trailing so every existing
+   * mock/transport keeps compiling; a transport that honours it must reject
+   * with `CompilerLlmError("llm.aborted")` the moment the caller aborts.
+   */
   completeJson(
     systemPrompt: string,
     userPrompt: string,
     maxTokens?: number,
+    signal?: AbortSignal,
   ): Promise<CompilerLlmCompletion>;
 }
 
@@ -262,6 +268,7 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
     systemPrompt: string,
     userPrompt: string,
     maxTokens = 1_024,
+    signal?: AbortSignal,
   ): Promise<CompilerLlmCompletion> {
     const headers: Record<string, string> = {
       "content-type": "application/json",
@@ -272,13 +279,34 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
       headers.authorization = `Bearer ${this.apiKey}`;
     }
 
+    /** Caller cancellation is a distinct outcome from this client's own timeout. */
+    const abortedError = (): CompilerLlmError =>
+      new CompilerLlmError("llm.aborted", "compiler request aborted", {
+        endpoint: this.endpointLabel,
+        model: this.model,
+      });
+    if (signal?.aborted) throw abortedError();
+
     // First attempt carries the thinking-off flag unless this endpoint already
     // rejected it; the fallback retry runs exactly once.
     let includeThinkingFlag = this.disableThinking && this.thinkingFlagAccepted !== false;
 
     for (let attempt = 0; ; attempt += 1) {
+      if (signal?.aborted) throw abortedError();
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, this.timeoutMs);
+      /**
+       * The caller's signal is *linked* to this request's controller, so an
+       * operator abort tears the socket down immediately instead of waiting
+       * for the response body. The listener is removed (and the timer cleared)
+       * in `finally`: zero leaked listeners, zero leaked timers.
+       */
+      const onCallerAbort = (): void => controller.abort();
+      signal?.addEventListener("abort", onCallerAbort, { once: true });
       let text: string;
       let status: number;
       try {
@@ -301,12 +329,19 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
           }),
         });
         status = response.status;
+        // Aborting `controller.signal` while the body streams is what makes
+        // this line throw instead of waiting out a slow endpoint.
         text = await response.text();
       } catch (error) {
+        // Caller cancellation wins over the local timeout: an operator abort
+        // must never be reported as a slow endpoint.
+        if (signal?.aborted) throw abortedError();
         if (error instanceof Error && error.name === "AbortError") {
           throw new CompilerLlmError(
             "llm.timeout",
-            `compiler endpoint timed out after ${this.timeoutMs}ms`,
+            timedOut
+              ? `compiler endpoint timed out after ${this.timeoutMs}ms`
+              : "compiler request aborted",
             { endpoint: this.endpointLabel, model: this.model },
           );
         }
@@ -317,6 +352,7 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
         );
       } finally {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onCallerAbort);
       }
 
       if (status < 200 || status >= 300) {
