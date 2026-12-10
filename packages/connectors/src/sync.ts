@@ -87,13 +87,17 @@ export interface SyncConnectorSourceOptions {
  * Outcome of one connector sync, plus the `sourceUri`s whose chunks actually
  * changed in this run.
  *
- * `changedSourceUris` is deliberately an additive extension of
- * {@link ConnectorSyncResult} (not a new required field on it) so every
- * existing caller — HTTP handler, scheduler, tests — keeps compiling
- * unchanged while `maybeAutoEnrich` can later target only the files that
- * really wrote new active evidence (or retracted replaced chunks) instead of
- * re-enriching the whole scope. Documents skipped by the content-hash compare
- * are never listed.
+ * `changedSourceUris` lists the `sourceUri`s where this sync RECORDED new
+ * active evidence or SUPERSEDED replaced chunks. It is deliberately an
+ * additive extension of {@link ConnectorSyncResult} (not a new required field
+ * on it) so every existing caller — HTTP handler, scheduler, tests — keeps
+ * compiling unchanged while `maybeAutoEnrich` can later target only the files
+ * that really changed instead of re-enriching the whole scope.
+ *
+ * Excluded on purpose: documents skipped by the content-hash compare (nothing
+ * changed), documents whose chunks were all refused by value tombstones (or
+ * came back as duplicates) with nothing superseded, and true upstream deletes
+ * (nothing is left to enrich).
  */
 export interface ConnectorSyncOutcome extends ConnectorSyncResult {
   changedSourceUris: string[];
@@ -445,29 +449,60 @@ interface ChunkDiff {
 }
 
 /**
- * The map counts stored rows per `${sourceUri}\u0000${contentHash}` for one
- * sync (ACTIVE **and** RETRACTED) and is incremented as chunks are queued.
+ * Per-sync index of how many evidence rows each `(sourceUri, contentHash)`
+ * already owns (ACTIVE **and** RETRACTED).
  *
  * It exists because a `v1 → v2 → v1` revert re-records the exact text of an
  * earlier version: the superseded `v1` row still owns the content-addressed
  * evidence id, so `recordEvidenceBatch()` would return the retracted row as a
  * duplicate instead of recording a new active one. A generation counter keeps
  * the re-record deterministic for crash-safe retries.
+ *
+ * Counts are loaded LAZILY, once per source URI that actually has chunks to
+ * record, with a single `GROUP BY content_hash` count (`loadStoredChunkCounts`)
+ * — no `engine.listEvidence(scopeId, true)` AES-GCM decryption scan, and a sync
+ * that records nothing issues zero `evidence` queries.
  */
-type ContentGenerations = Map<string, number>;
+interface ContentGenerations {
+  /** `${sourceUri}\u0000${contentHash}` → rows already stored. */
+  counts: Map<string, number>;
+  /** Source URIs whose stored counts were already loaded from SQLite. */
+  loaded: Set<string>;
+}
+
+function createGenerations(): ContentGenerations {
+  return { counts: new Map(), loaded: new Set() };
+}
 
 /** `${sourceUri}\u0000${contentHash}` → rows already stored for that source. */
 function generationKey(sourceUri: string, contentHash: string): string {
   return `${sourceUri}\u0000${contentHash}`;
 }
 
-function countStoredChunk(
-  generations: ContentGenerations,
+/**
+ * Load how many rows one exact `sourceUri` already stores per content hash.
+ *
+ * A plain SQL count: no content decryption, no full-scope scan, one query per
+ * source URI that genuinely records chunks in this sync.
+ */
+function loadStoredChunkCounts(
+  engine: CortexEngine,
+  scopeId: string,
   sourceUri: string,
-  contentHash: string,
+  generations: ContentGenerations,
 ): void {
-  const key = generationKey(sourceUri, contentHash);
-  generations.set(key, (generations.get(key) ?? 0) + 1);
+  if (generations.loaded.has(sourceUri)) return;
+  generations.loaded.add(sourceUri);
+  const rows = engine.db
+    .prepare(
+      `SELECT content_hash, COUNT(*) AS n FROM evidence
+       WHERE scope_id = ? AND source_uri = ?
+       GROUP BY content_hash`,
+    )
+    .all<{ content_hash: string; n: number }>(scopeId, sourceUri);
+  for (const row of rows) {
+    generations.counts.set(generationKey(sourceUri, row.content_hash), Number(row.n));
+  }
 }
 
 /**
@@ -538,7 +573,7 @@ function applyChunkDiff(
   scopeId: string,
   sourceUri: string,
   inputs: readonly EvidenceInput[],
-  generations?: ContentGenerations,
+  generations: ContentGenerations,
 ): ChunkDiff {
   const newHashes = new Set(inputs.map((input) => sha256Hex(String(input.content))));
   const retained = new Set<string>();
@@ -578,24 +613,22 @@ function applyChunkDiff(
   );
   if (newChunks.length === 0) return { toRecord: [], forgotten, retained: retained.size };
 
-  // A revert to an earlier version re-records text whose retracted row still
-  // owns the default derived id; give it a deterministic generation suffix.
-  const stored = generations ?? new Map<string, number>();
+  // A revert to an earlier version re-records text whose stored (retracted)
+  // row still owns the default derived id; give it a deterministic generation
+  // suffix. Counts are loaded lazily, once per source URI that records chunks.
+  loadStoredChunkCounts(engine, scopeId, sourceUri, generations);
   const toRecord = newChunks.map((input) => {
-    const content = String(input.content);
-    const contentHash = sha256Hex(content);
+    const contentHash = sha256Hex(String(input.content));
     const key = generationKey(sourceUri, contentHash);
-    let generation = stored.get(key) ?? 0;
-    if (generation === 0 && generations === undefined) {
-      // No shared per-sync index: count this source's stored rows once.
-      generation = engine
-        .listEvidence(scopeId, true)
-        .filter(
-          (record) => record.sourceUri === sourceUri && record.contentHash === contentHash,
-        ).length;
-    }
+    const generation = generations.counts.get(key) ?? 0;
+    // ALWAYS bump the counter for every queued chunk — including generation 0,
+    // which records under the default derived id. A single sync may queue the
+    // same text more than once (`[B, C, B]` for one URI): the first `B` owns
+    // the derived id, so the second `B` must take generation 1 or
+    // `recordEvidenceBatch()` would return the just-retracted row as a
+    // duplicate and silently drop the document.
+    generations.counts.set(key, generation + 1);
     if (generation === 0) return input;
-    stored.set(key, generation + 1);
     return {
       ...input,
       evidenceId: revertedChunkId(scopeId, sourceUri, contentHash, generation),
@@ -661,15 +694,11 @@ export async function syncConnectorSource(
 
     const result = emptyResult(source, 0);
 
-    // One pass over stored evidence per sync (ACTIVE **and** RETRACTED) counts
-    // the rows each `(sourceUri, contentHash)` already owns, so a revert can
-    // re-record replaced text under a deterministic generation-scoped id.
-    const generations: ContentGenerations = new Map();
-    for (const record of engine.listEvidence(source.scopeId, true)) {
-      if (record.sourceUri) {
-        countStoredChunk(generations, record.sourceUri, record.contentHash);
-      }
-    }
+    // Lazy per-source-URI index (see `ContentGenerations`): opaque here, it is
+    // populated with one `GROUP BY` count only for a `sourceUri` that actually
+    // has chunks to record, so a no-op sync runs zero `evidence` queries and
+    // never decrypts a full scope.
+    const generations = createGenerations();
     const changedSourceUris = new Set<string>();
 
     for await (const event of plugin.fetchDelta(
@@ -705,8 +734,13 @@ export async function syncConnectorSource(
             const batch = await engine.recordEvidenceBatch(diff.toRecord, signer);
             result.evidenceCount += batch.records.length + batch.duplicates.length;
             result.itemsBlocked += batch.blocked.length;
-          }
-          if (diff.toRecord.length > 0 || diff.forgotten > 0) {
+            // Only a document that really wrote active evidence (or replaced
+            // chunks) is "changed": all-blocked / all-duplicate writes with
+            // nothing superseded are not worth enriching again.
+            if (batch.records.length > 0 || diff.forgotten > 0) {
+              changedSourceUris.add(doc.sourceUri);
+            }
+          } else if (diff.forgotten > 0) {
             changedSourceUris.add(doc.sourceUri);
           }
         } else {
