@@ -36,9 +36,11 @@
  *   retracted, by exact `slack://channels/<ch>/messages/<ts>` URI. A message
  *   deleted upstream is caught by the `message_deleted` tombstone, by absence
  *   from a full pass, or by absence from the incremental window (`ts >= oldest`
- *   only — never an older message that simply predates the window). A channel
- *   that disappears, is archived, or is dropped from `channelIds` retracts every
- *   message tracked for it.
+ *   only — never an older message that simply predates the window). A pass that
+ *   stopped early (message cap, page ceiling, repeated cursor) never retracts by
+ *   absence: a partially-read window proves nothing. A channel that disappears,
+ *   is archived, or is dropped from `channelIds` retracts every message tracked
+ *   for it.
  * - **`ts` is the bi-temporal anchor.** `validAt` is the message's own
  *   timestamp, so recalled evidence keeps its upstream place in time.
  * - Secrets never appear in a URL: the bot token travels in the `Authorization`
@@ -505,7 +507,9 @@ async function requestSlack(
         "User-Agent": "cortex-connector/1",
       },
       signal: controller.signal,
-      redirect: "follow",
+      // Never follow a redirect: the `Authorization: Bearer` header must not be
+      // forwarded to whatever host a proxy points at.
+      redirect: "error",
     });
     const text = await response.text();
     return {
@@ -1015,6 +1019,8 @@ function decodeCursorEnvelope(raw: string | undefined): DecodedCursor {
   }
   const record = asRecord(parsed);
   if (record === undefined) return { channels, threads };
+  // A future envelope schema must not be silently misread as this one.
+  if (record.v !== CURSOR_ENVELOPE_VERSION) return { channels, threads };
   const channelRecord = asRecord(record.channels);
   if (channelRecord !== undefined) {
     for (const [channelId, value] of Object.entries(channelRecord)) {
@@ -1239,9 +1245,12 @@ async function* fetchSlackDelta(
           threadProcessed += 1;
           if (threadProcessed >= maxMessages) break;
         }
+        if (threadProcessed >= maxMessages) break;
         const more = result.body?.has_more === true;
         const next = nextCursor(result.body);
         if (!more || next === undefined) break;
+        // A repeated cursor would spin forever against a misbehaving upstream.
+        if (next === threadCursor) break;
         threadCursor = next;
       }
       if (collected.length === 0) return;
@@ -1365,6 +1374,14 @@ async function* fetchSlackDelta(
     };
 
     let historyCursor: string | undefined;
+    /**
+     * True when this channel's pass stopped before exhausting the window (cap
+     * hit, page ceiling, or a repeated cursor). A truncated pass cannot claim a
+     * message is absent upstream, so the absence sweep is skipped: a real
+     * deletion retracts on the next untruncated sync instead of a live message
+     * being falsely wiped.
+     */
+    let truncated = false;
     for (let page = 0; page < MAX_PAGES; page += 1) {
       if (signal.aborted) throw aborted();
       const result = await callSlack(
@@ -1444,9 +1461,24 @@ async function* fetchSlackDelta(
         highest = laterTs(highest, message.ts);
       }
 
+      // The cap was reached: stop here, do not burn further page requests.
+      if (processed >= maxMessages) {
+        truncated = true;
+        break;
+      }
+
       const more = result.body?.has_more === true;
       const next = nextCursor(result.body);
       if (!more || next === undefined) break;
+      // A repeated cursor would spin forever against a misbehaving upstream.
+      if (next === historyCursor) {
+        truncated = true;
+        break;
+      }
+      if (page + 1 >= MAX_PAGES) {
+        truncated = true;
+        break;
+      }
       historyCursor = next;
     }
 
@@ -1469,18 +1501,21 @@ async function* fetchSlackDelta(
 
     // In-window reconciliation: a tracked message that should have appeared in
     // this pass and did not was deleted upstream. Messages older than `oldest`
-    // are never treated as deleted — they simply predate the window.
-    for (const externalId of trackedIdsFor(cursor, channel.id)) {
-      if (signal.aborted) throw aborted();
-      if (active.has(externalId)) continue;
-      const ts = tsOf(externalId);
-      if (oldest !== undefined && tsValue(ts) < tsValue(oldest)) continue;
-      delete cursor.itemHashes[externalId];
-      yield {
-        kind: "delete",
-        externalId,
-        sourceUri: messageSourceUri(channel.id, ts),
-      };
+    // are never treated as deleted — they simply predate the window. A truncated
+    // pass proves nothing about absence, so it never retracts.
+    if (!truncated) {
+      for (const externalId of trackedIdsFor(cursor, channel.id)) {
+        if (signal.aborted) throw aborted();
+        if (active.has(externalId)) continue;
+        const ts = tsOf(externalId);
+        if (oldest !== undefined && tsValue(ts) < tsValue(oldest)) continue;
+        delete cursor.itemHashes[externalId];
+        yield {
+          kind: "delete",
+          externalId,
+          sourceUri: messageSourceUri(channel.id, ts),
+        };
+      }
     }
 
     if (highest !== undefined) nextChannels.set(channel.id, highest);

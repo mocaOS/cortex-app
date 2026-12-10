@@ -1079,6 +1079,106 @@ describe("Slack deletion retraction", () => {
     ).toBeGreaterThan(0);
   });
 
+  test("a capped pass never retracts the live boundary message (ts == oldest)", async () => {
+    const mock = startMock({
+      users: WORKSPACE_USERS,
+      // One message per page so the cap and the page loop are both exercised.
+      pageSize: 1,
+      channels: [
+        channelFixture({
+          id: "C_BACKLOG",
+          name: "backlog",
+          messages: [
+            messageFixture({ ts: ts(0), user: "U1", text: "Older backlog message." }),
+            messageFixture({ ts: ts(1), user: "U2", text: "Boundary message marker." }),
+          ],
+        }),
+      ],
+    });
+    const harness = engineSetup(slackConfig(mock, { maxMessagesPerChannel: 2 }), {
+      botToken: mock.state.token,
+    });
+    const uri = `slack://channels/C_BACKLOG/messages/${ts(1)}`;
+
+    const first = await syncConnectorSource({
+      engine: harness.engine,
+      signer: harness.human,
+      store: harness.store,
+      registry: harness.registry,
+      sourceId: harness.source.id,
+    });
+    // The cap stops the first pass after the two newest messages; the boundary
+    // message is the tracked high-water mark.
+    expect(first.itemsUpserted).toBe(2);
+    expect(first.itemsDeleted).toBe(0);
+    const cursorAfterFirst = harness.store.getCursor(harness.source.id);
+    expect(JSON.parse(cursorAfterFirst.cursor as string).channels.C_BACKLOG).toBe(ts(1));
+    expect(Object.keys(cursorAfterFirst.itemHashes).sort()).toEqual(
+      [`C_BACKLOG:${ts(0)}`, `C_BACKLOG:${ts(1)}`].sort(),
+    );
+
+    // A burst of newer traffic upstream; the boundary message is still live.
+    for (const offset of [2, 3, 4]) {
+      addMockMessage(
+        mock.state,
+        "C_BACKLOG",
+        messageFixture({ ts: ts(offset), user: "U1", text: `Burst message ${offset}.` }),
+      );
+    }
+    mock.state.historyCalls.length = 0;
+
+    const second = await syncConnectorSource({
+      engine: harness.engine,
+      signer: harness.human,
+      store: harness.store,
+      registry: harness.registry,
+      sourceId: harness.source.id,
+    });
+
+    // The cap truncated the pass (two newest of four in-window messages), so the
+    // absence sweep is skipped: no false delete of the live boundary message.
+    expect(second.itemsUpserted).toBe(2);
+    expect(second.itemsDeleted).toBe(0);
+    // The page loop stopped at the cap instead of walking the rest of the window
+    // (one message per page: two requests, not four).
+    const generalCalls = mock.state.historyCalls.filter((call) => call.channel === "C_BACKLOG");
+    expect(generalCalls).toHaveLength(2);
+    expect(generalCalls.every((call) => call.oldest === ts(1) && call.inclusive)).toBe(true);
+
+    // The boundary message is still tracked, still active and still recallable.
+    const boundaryEvidence = harness.engine.listEvidenceBySource(harness.scopeId, uri, 50);
+    expect(boundaryEvidence.length).toBeGreaterThan(0);
+    expect(boundaryEvidence.map((record) => record.content ?? "").join("\n")).toContain(
+      "Boundary message marker.",
+    );
+    const recalled = await harness.engine.recall({
+      scopeId: harness.scopeId,
+      query: "Boundary message marker",
+      k: 5,
+    });
+    expect(recalled.items.some((item) => item.content.includes("Boundary message marker"))).toBe(true);
+    expect(Object.keys(harness.store.getCursor(harness.source.id).itemHashes)).toContain(
+      `C_BACKLOG:${ts(1)}`,
+    );
+
+    // A real deletion of the older message is still retracted once Slack
+    // reports it (its `ts` predates the incremental window, so absence alone
+    // would not be enough).
+    harness.store.update(harness.source.id, {
+      config: { baseUrl: mock.baseUrl, maxMessagesPerChannel: 100 },
+    });
+    tombstoneMockMessage(mock.state, "C_BACKLOG", ts(1), ts(10));
+    const third = await syncConnectorSource({
+      engine: harness.engine,
+      signer: harness.human,
+      store: harness.store,
+      registry: harness.registry,
+      sourceId: harness.source.id,
+    });
+    expect(third.itemsDeleted).toBe(1);
+    expect(harness.engine.listEvidenceBySource(harness.scopeId, uri, 50)).toHaveLength(0);
+  });
+
   test("never deletes older messages that merely predate the incremental window", async () => {
     const mock = standardWorkspace();
     const cursor: ConnectorSyncCursor = { itemHashes: {} };
