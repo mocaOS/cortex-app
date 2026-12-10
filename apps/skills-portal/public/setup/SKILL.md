@@ -630,7 +630,7 @@ not re-queue unchanged chunks. Progress is `{ status, progress: { phase, totalCh
 failedChunks, … }, counts: { entities, relations, communitySummaries, activeEvidence,
 enrichedEvidence, unenrichedEvidence, graphComplete } }`, and completion is honest:
 `done + skipped + errors == total`, with errors carrying reason codes. A skipped chunk is
-`skipped_already_enriched` (content hash already recorded) or `skipped_low_signal` (garbled,
+already enriched at the same content hash (reported in `skippedAlreadyEnriched`) or `skipped_low_signal` (garbled,
 sub-minimum prose, or code/table-only content at `0` LLM calls / `0` tokens) — never counted as
 enriched. `graphComplete: true` means `activeEvidence > 0 && enriched + skipped >= activeEvidence`,
 so it can honestly reach `100%`; a `202` never implies it.

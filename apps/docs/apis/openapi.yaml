@@ -83,7 +83,7 @@ tags:
   - name: Sources
     description: Git repository connections on GitHub, GitLab or Gitea with encrypted tokens, glob filters, wikis, manual sync, abort and periodic auto-sync. The `/v1/sources/github` routes stay as vendor-pinned aliases.
   - name: Connectors
-    description: Nine built-in opt-in connector plugins — `paperless-ngx`, `web-crawl`, `webdav`, `nextcloud`, `dropbox`, `gdrive`, `onedrive`, `sharepoint`, `youtube` — plus their configured sources. One shared table, one generic config form, zero cost when unused.
+    description: Thirteen built-in opt-in connector plugins — `paperless-ngx`, `web-crawl`, `webdav`, `nextcloud`, `dropbox`, `gdrive`, `onedrive`, `sharepoint`, `youtube`, `notion`, `slack`, `s3`, `linear` — plus their configured sources. One shared table, one generic config form, zero cost when unused.
   - name: Pages
     description: Knowledge pages reconstructed from accountable beliefs — create, apply section deltas, and check surgical freshness.
   - name: Skills

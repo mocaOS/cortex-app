@@ -218,7 +218,7 @@ export const catalogueMeta = {
   active: 16,
   archived: 4,
   files: 21,
-  bytes: 335426,
+  bytes: 335448,
 } as const;
 
 export const skillCounts = {
