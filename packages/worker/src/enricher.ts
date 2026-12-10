@@ -351,6 +351,11 @@ const MAX_DESCRIPTION_CHARS = 600;
 const MAX_ALIASES = 16;
 const MAX_SOURCE_IDS = 200;
 const MAX_COMMUNITY_EVIDENCE = 8;
+/**
+ * Wave 34-6: entity names stored on a `community_summaries` row. The delta
+ * check compares exactly this slice, so the skip is identical to the write.
+ */
+const MAX_COMMUNITY_ENTITY_NAMES = 64;
 const MAX_SNIPPET_CHARS = 320;
 /** Member entity-link rows read for the grounded footer (deterministic cap). */
 const MAX_COMMUNITY_GROUNDING_ROWS = 4_000;
@@ -1264,6 +1269,79 @@ function parseStringArray(raw: unknown, limit: number): string[] {
 
 function stringifyArray(values: string[]): string {
   return JSON.stringify([...new Set(values.filter((value) => value.length > 0))]);
+}
+
+/**
+ * Wave 34-6 — strict parse of one stored `community_summaries` id array.
+ *
+ * Returns `null` (never `[]`) for anything that is not a JSON array of strings,
+ * so the delta check can fail open toward re-summarizing. A corrupted row read
+ * as "the empty set" would wrongly look unchanged for a community whose
+ * expected set is also empty, which is exactly the hole this closes.
+ */
+export function parseStoredCommunityIds(raw: unknown): string[] | null {
+  if (typeof raw !== "string" || raw.length === 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  const out: string[] = [];
+  for (const item of parsed) {
+    if (typeof item !== "string") return null;
+    const trimmed = item.trim();
+    if (trimmed.length === 0) continue;
+    if (!out.includes(trimmed)) out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * Wave 34-6 — do a stored digest's inputs still describe this community?
+ *
+ * Both stored arrays are parsed strictly: a malformed `entity_names_json` or
+ * `evidence_ids_json` is stale even when the expected entity-name set is empty
+ * (there is nothing to compare it against, so the row cannot be trusted).
+ */
+export function storedCommunityInputsMatch(
+  storedEntityNamesJson: unknown,
+  storedEvidenceIdsJson: unknown,
+  expectedEntityNames: readonly string[],
+  expectedEligibleIds: readonly string[],
+): boolean {
+  const storedNames = parseStoredCommunityIds(storedEntityNamesJson);
+  const storedIds = parseStoredCommunityIds(storedEvidenceIdsJson);
+  if (storedNames === null || storedIds === null) return false;
+  return (
+    sameStringSet(storedNames, expectedEntityNames) &&
+    sameStringSet(storedIds, expectedEligibleIds)
+  );
+}
+
+/**
+ * Wave 34-6 — order-independent identity of two string sets.
+ *
+ * The stored digest records its inputs as JSON arrays whose insertion order is
+ * incidental (`entity_links` read order, BFS order), so the delta check has to
+ * compare sorted, de-duplicated members rather than raw arrays. A differing
+ * member count or a single differing member means the digest is stale.
+ */
+function sameStringSet(left: readonly string[], right: readonly string[]): boolean {
+  const canonical = (values: readonly string[]): string[] =>
+    [
+      ...new Set(
+        values.map((value) => value.replace(/\s+/gu, " ").trim()).filter((value) => value.length > 0),
+      ),
+    ].sort();
+  const a = canonical(left);
+  const b = canonical(right);
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index] !== b[index]) return false;
+  }
+  return true;
 }
 
 function cleanText(value: string, max: number): string {
@@ -5049,6 +5127,19 @@ export class GraphEnrichmentWorker {
     const grounding = this.communityGroundingInputs(community);
     const entityNames = grounding.entityNames;
     const predicates = grounding.predicates;
+    // Wave 34-6 — delta-only community summaries. A `full` run whose inputs for
+    // this community are byte-for-byte the ones the stored row was built from
+    // would rewrite the identical digest, so the row is reused and the model is
+    // never called: an idempotent re-ingest costs zero community calls, and an
+    // incremental ingest of one document pays only for the clusters it touched.
+    // An explicit `mode: "communities"` run is an operator refresh and always
+    // re-summarizes.
+    if (
+      this.mode === "full" &&
+      this.communitySummaryIsCurrent(community, entityNames, eligibleIds)
+    ) {
+      return;
+    }
     // If the detected hub itself is untrusted-only, label the digest by its
     // first eligible member instead of laundering the poisoned name.
     const hub =
@@ -5114,7 +5205,7 @@ export class GraphEnrichmentWorker {
         communityId: community.id,
         title,
         summary,
-        entityNames: entityNames.slice(0, 64),
+        entityNames: entityNames.slice(0, MAX_COMMUNITY_ENTITY_NAMES),
         evidenceIds: eligibleIds,
         size: community.size,
         cohesion: community.cohesion,
@@ -5125,6 +5216,167 @@ export class GraphEnrichmentWorker {
       this.emit();
     } catch {
       // A summary write failure is per-community, never fatal.
+    }
+  }
+
+  /**
+   * Wave 34-6 — is the stored digest for this community already current?
+   *
+   * The row is current only when every one of these holds:
+   *  - it exists for exactly `(this.scopeId, community.id)` and carries a
+   *    valid `updated_at` (a missing/invalid timestamp cannot be compared);
+   *  - the stored `summary` is non-empty (an empty row is a hole, not a digest);
+   *  - no `forget()`/supersession happened in the scope after the digest was
+   *    written (see `scopeRetractionSince` — the retracted id is scrubbed from
+   *    `evidence_ids_json`, so the stored sets can look unchanged while the
+   *    prose still paraphrases the retracted document);
+   *  - the digest's `belief_id`, when present, still has a live standing (a
+   *    retracted/superseded community belief lost its support);
+   *  - no non-co-occurrence relation touching a member entity was created after
+   *    the digest was written (new vocabulary must reach the prose/footer);
+   *  - both stored input arrays parse strictly and are set-identical to the
+   *    eligible evidence ids and the grounding entity names of this run.
+   *
+   * Fail-open toward re-summarizing: any read failure, malformed JSON or
+   * unusable timestamp returns `false`, so the caller pays for the LLM call
+   * rather than keeping a digest that may not match the graph.
+   */
+  private communitySummaryIsCurrent(
+    community: GraphCommunity,
+    entityNames: readonly string[],
+    eligibleIds: readonly string[],
+  ): boolean {
+    try {
+      const row = this.engine.db
+        .prepare(
+          `SELECT entity_names_json AS entity_names_json,
+                  evidence_ids_json AS evidence_ids_json,
+                  summary AS summary,
+                  updated_at AS updated_at,
+                  belief_id AS belief_id
+           FROM community_summaries
+           WHERE scope_id = ? AND community_id = ?`,
+        )
+        .get<{
+          entity_names_json: string | null;
+          evidence_ids_json: string | null;
+          summary: string | null;
+          updated_at: number | null;
+          belief_id: string | null;
+        }>(this.scopeId, community.id);
+      if (row === null || row === undefined) return false;
+      if (typeof row.summary !== "string" || row.summary.trim().length === 0) return false;
+      const updatedAt = row.updated_at;
+      if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt) || updatedAt <= 0) {
+        return false;
+      }
+      // MemoRepair #1: a forget() writes a tombstone and a supersession flips the
+      // evidence row to `retracted`; either one means the digest may paraphrase
+      // content that is gone, so it is re-summarized from the surviving set.
+      if (this.scopeRetractionSince(updatedAt)) return false;
+      // MemoRepair #4: a retracted/superseded community belief no longer supports
+      // the digest, so a fresh summary must re-assert a live one.
+      if (typeof row.belief_id === "string" && row.belief_id.length > 0) {
+        const belief = this.engine.getBelief(row.belief_id);
+        if (belief === undefined) return false;
+        if (belief.standing === "retracted" || belief.standing === "superseded") return false;
+      }
+      // MemoRepair #2: a relation added inside the community after the write adds
+      // predicate vocabulary the stored prose and footer do not carry yet.
+      if (this.communityRelationAddedSince(entityNames, updatedAt)) return false;
+      // MemoRepair #3: strict parse of both stored arrays, compared against the
+      // same 64-name slice `upsertCommunitySummary` writes.
+      return storedCommunityInputsMatch(
+        row.entity_names_json,
+        row.evidence_ids_json,
+        entityNames.slice(0, MAX_COMMUNITY_ENTITY_NAMES),
+        eligibleIds,
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Wave 34-6 (MemoRepair #1) — was anything retracted in this scope after
+   * `since`?
+   *
+   * `forget()` trims the forgotten id out of `community_summaries.evidence_ids_json`
+   * (`scrubEvidenceProvenance`), so the stored evidence set can already match
+   * the post-retraction eligible set while the digest prose still paraphrases
+   * the retracted document. Two scope-wide watermarks catch every path:
+   *  - `tombstones.created_at`: `forget()` always writes at least one tombstone
+   *    (evidence content, belief content or the raw `value`), whatever target it
+   *    was given;
+   *  - `evidence.expired_at` on a `retracted` row: `supersedeEvidence()` retracts
+   *    without a tombstone (an edit is not a ban), and it sets the same column.
+   *
+   * A `>=` comparison is deliberately conservative: a retraction in the same
+   * millisecond as the write still forces one refresh.
+   */
+  private scopeRetractionSince(since: number): boolean {
+    try {
+      const tombstone = this.engine.db
+        .prepare(
+          `SELECT 1 AS hit FROM tombstones
+           WHERE scope_id = ? AND created_at >= ? LIMIT 1`,
+        )
+        .get<{ hit: number }>(this.scopeId, since);
+      if (tombstone !== null && tombstone !== undefined) return true;
+      const retracted = this.engine.db
+        .prepare(
+          `SELECT 1 AS hit FROM evidence
+           WHERE scope_id = ? AND status = 'retracted'
+             AND expired_at IS NOT NULL AND expired_at >= ?
+           LIMIT 1`,
+        )
+        .get<{ hit: number }>(this.scopeId, since);
+      return retracted !== null && retracted !== undefined;
+    } catch {
+      // Fail open toward re-summarizing: an unreadable ledger is not "no change".
+      return true;
+    }
+  }
+
+  /**
+   * Wave 34-6 (MemoRepair #2) — was a relation touching a member entity created
+   * after `since`?
+   *
+   * Only relations of *this* community count, so an unrelated document's new
+   * relations do not invalidate every other digest in the scope. `co_occurs` is
+   * excluded exactly like the grounding inputs and the community graph: it is a
+   * derived projection, not vocabulary. A read failure reports "changed" so the
+   * digest is refreshed rather than silently kept.
+   */
+  private communityRelationAddedSince(entityNames: readonly string[], since: number): boolean {
+    const normalized = new Set<string>();
+    for (const name of entityNames) {
+      if (typeof name !== "string") continue;
+      const value = normalizeAutoEntityName(name);
+      if (value.length < 2) continue;
+      normalized.add(value);
+      if (normalized.size >= MAX_COMMUNITY_ENTITY_NAMES) break;
+    }
+    if (normalized.size === 0) return false;
+    const names = [...normalized];
+    const placeholders = names.map(() => "?").join(", ");
+    try {
+      const row = this.engine.db
+        .prepare(
+          `SELECT 1 AS hit
+           FROM relations r
+           JOIN entities f ON f.id = r.from_entity_id
+           JOIN entities t ON t.id = r.to_entity_id
+           WHERE r.scope_id = ? AND r.created_at > ?
+             AND LOWER(r.predicate) <> 'co_occurs'
+             AND (f.normalized_name IN (${placeholders})
+                  OR t.normalized_name IN (${placeholders}))
+           LIMIT 1`,
+        )
+        .get<{ hit: number }>(this.scopeId, since, ...names, ...names);
+      return row !== null && row !== undefined;
+    } catch {
+      return true;
     }
   }
 

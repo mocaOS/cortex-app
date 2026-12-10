@@ -26,6 +26,14 @@
  *     and never duplicates a name the prose already carries.
  *  7. **Scaled endpoint alignment.** `endpointAlignmentLinkBudget` grows with
  *     the active corpus (240 → 2·chunks → 2,400) instead of a hard 240.
+ *  8. **Delta-only community summaries.** A `mode: "full"` run whose eligible
+ *     evidence set and grounding entity names for a community are unchanged
+ *     reuses the stored digest (zero community LLM calls), while an explicit
+ *     `mode: "communities"` run still refreshes and a new chunk that changes
+ *     the eligible set re-summarizes exactly that community. A digest is never
+ *     reused across a retraction (`forget()`/supersession, which scrubs the id
+ *     out of the stored provenance), a retracted/superseded community belief, a
+ *     new relation inside the community, or a malformed stored input row.
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
@@ -49,7 +57,9 @@ import {
   extractionOutputTokenBudget,
   extractionRawTextFromError,
   groundCommunitySummary,
+  parseStoredCommunityIds,
   salvageTruncatedExtractionJson,
+  storedCommunityInputsMatch,
   type RawExtractionLlm,
 } from "../src/enricher.ts";
 
@@ -991,7 +1001,486 @@ describe("Wave 34 — endpoint alignment link budget", () => {
   });
 });
 
-/* ------------------------------------------------------- 9. phase receipts */
+/* ---------------------- 9. Wave 34-6: delta-only community summaries */
+
+describe("Wave 34-6 — delta-only community summaries", () => {
+  /**
+   * Museum documents that all name the same hub, i.e. one detected community.
+   * `revision` makes every community answer distinguishable and the digest
+   * quotes the `marker-delta-n` tokens it actually read, so a retraction that
+   * leaves prose behind is visible in the stored row.
+   */
+  function museumLlm(): {
+    client: CompilerLlmClient;
+    calls: MockCall[];
+    communityCalls: () => MockCall[];
+  } {
+    const calls: MockCall[] = [];
+    let revision = 0;
+    const client: CompilerLlmClient = {
+      model: "mock-wave34-6-v1",
+      endpointLabel: "mock://wave34-6",
+      async completeJson(systemPrompt, userPrompt, maxTokens) {
+        const call = { systemPrompt, userPrompt, maxTokens: maxTokens ?? 0 };
+        calls.push(call);
+        if (systemPrompt === COMMUNITY_SUMMARY_SYSTEM_PROMPT) {
+          revision += 1;
+          const markers = [
+            ...new Set([...userPrompt.matchAll(/marker-delta-\d+/g)].map((match) => match[0])),
+          ];
+          return {
+            json: {
+              title: "Wave 34 cluster",
+              summary:
+                `Museum operations digest revision ${revision}` +
+                (markers.length > 0 ? ` covering ${markers.join(", ")}.` : "."),
+            },
+            usage: { inputTokens: 10, outputTokens: 5 },
+          };
+        }
+        const indexes = fencedChunks(userPrompt).map((chunk) => chunk.index);
+        const museum = indexes.length > 0 && userPrompt.includes("Museum");
+        return {
+          json: {
+            entities: museum
+              ? [{ name: "Museum of Crypto Art", type: "Organization", chunks: indexes }]
+              : [],
+            relations: museum
+              ? [
+                  {
+                    source: "Museum of Crypto Art",
+                    target: "Digital Art Network",
+                    predicate: "MEMBER_OF",
+                    // Every chunk cites the target, so forgetting one document
+                    // leaves the name grounded instead of dropping it.
+                    chunks: indexes,
+                  },
+                ]
+              : [],
+            claims: [],
+          },
+          usage: { inputTokens: 30, outputTokens: 10 },
+        };
+      },
+    };
+    return {
+      client,
+      calls,
+      communityCalls: (): MockCall[] =>
+        calls.filter((call) => call.systemPrompt === COMMUNITY_SUMMARY_SYSTEM_PROMPT),
+    };
+  }
+
+  async function recordMuseumDoc(
+    engine: CortexEngine,
+    human: PrincipalKeypair,
+    scopeId: string,
+    index: number,
+  ): Promise<string> {
+    const notes = [
+      "The founding year was 2020 and the curator roster is reviewed each season.",
+      "The exhibition schedule and the preservation budget were reviewed by the board.",
+      "The acquisition committee approved two new media works for the winter programme.",
+    ];
+    const evidence = await engine.recordEvidence(
+      {
+        scopeId,
+        content: `marker-delta-${index} Museum of Crypto Art operations note ${index}. ${notes[index % notes.length]!}`,
+        sourceUri: `https://docs.example.com/w34/delta-community-${index}.md`,
+      },
+      human,
+    );
+    return evidence.id;
+  }
+
+  function communityRows(
+    engine: CortexEngine,
+    scopeId: string,
+  ): Array<{
+    community_id: string;
+    title: string;
+    summary: string;
+    entity_names_json: string;
+    evidence_ids_json: string;
+    belief_id: string | null;
+    updated_at: number;
+  }> {
+    return engine.db
+      .prepare(
+        `SELECT community_id, title, summary, entity_names_json, evidence_ids_json,
+                belief_id, updated_at
+         FROM community_summaries WHERE scope_id = ? ORDER BY community_id ASC`,
+      )
+      .all<{
+        community_id: string;
+        title: string;
+        summary: string;
+        entity_names_json: string;
+        evidence_ids_json: string;
+        belief_id: string | null;
+        updated_at: number;
+      }>(scopeId);
+  }
+
+  /** Member entity ids by display name, for the relation-staleness proof. */
+  function entityIdByName(
+    engine: CortexEngine,
+    scopeId: string,
+    name: string,
+  ): string {
+    const row = engine.db
+      .prepare(`SELECT id FROM entities WHERE scope_id = ? AND name = ?`)
+      .get<{ id: string }>(scopeId, name);
+    expect(row?.id).toBeDefined();
+    return String(row?.id);
+  }
+
+  test("a second full run with zero new chunks makes zero community calls and keeps the digest", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    await recordMuseumDoc(engine, human, scopeId, 0);
+    await recordMuseumDoc(engine, human, scopeId, 1);
+    const llm = museumLlm();
+
+    const first = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      minCommunitySize: 2,
+    }).run();
+
+    expect(first.communitiesSummarized).toBe(1);
+    expect(llm.communityCalls()).toHaveLength(1);
+    const before = communityRows(engine, scopeId);
+    expect(before).toHaveLength(1);
+    expect(before[0]?.summary).toContain("revision 1");
+
+    const callsAfterFirst = llm.calls.length;
+    const second = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      minCommunitySize: 2,
+    }).run();
+
+    // Nothing was extracted, so nothing changed: the delta skip is exact.
+    expect(second.processedChunks).toBe(0);
+    expect(second.communitiesSummarized).toBe(0);
+    expect(second.phaseCalls?.communities).toBe(0);
+    expect(llm.communityCalls()).toHaveLength(1);
+    // Zero new calls of ANY kind: the model was not touched at all.
+    expect(llm.calls.length).toBe(callsAfterFirst);
+
+    // The stored row is untouched — same digest, same inputs, same timestamp.
+    expect(communityRows(engine, scopeId)).toEqual(before);
+  }, 30_000);
+
+  test("an explicit communities run still refreshes the stored digest", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    await recordMuseumDoc(engine, human, scopeId, 0);
+    await recordMuseumDoc(engine, human, scopeId, 1);
+    const llm = museumLlm();
+
+    await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      minCommunitySize: 2,
+    }).run();
+    const before = communityRows(engine, scopeId);
+    expect(before[0]?.summary).toContain("revision 1");
+
+    // `mode: "communities"` is an operator refresh: it re-summarizes even
+    // though nothing in the graph changed.
+    const refreshed = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      minCommunitySize: 2,
+      mode: "communities",
+    }).run();
+
+    expect(refreshed.communitiesSummarized).toBe(1);
+    expect(refreshed.phaseCalls?.communities).toBe(1);
+    expect(llm.communityCalls()).toHaveLength(2);
+    const after = communityRows(engine, scopeId);
+    expect(after[0]?.summary).toContain("revision 2");
+    expect(after[0]?.summary).not.toBe(before[0]?.summary);
+  }, 30_000);
+
+  test("a new chunk that changes the community's eligible evidence triggers a fresh summary", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    await recordMuseumDoc(engine, human, scopeId, 0);
+    await recordMuseumDoc(engine, human, scopeId, 1);
+    const llm = museumLlm();
+
+    await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      minCommunitySize: 2,
+    }).run();
+    expect(llm.communityCalls()).toHaveLength(1);
+    const before = communityRows(engine, scopeId);
+    expect(before).toHaveLength(1);
+    const citedBefore = new Set(
+      (JSON.parse(before[0]?.evidence_ids_json ?? "[]") as string[]).filter((id) => id.length > 0),
+    );
+
+    // One incremental document: only it needs extraction, but the community it
+    // joins has changed, so exactly that community is re-summarized.
+    const added = await recordMuseumDoc(engine, human, scopeId, 2);
+
+    const delta = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      minCommunitySize: 2,
+    }).run();
+
+    expect(delta.processedChunks).toBeGreaterThan(0);
+    expect(llm.communityCalls()).toHaveLength(2);
+    expect(delta.communitiesSummarized).toBeGreaterThanOrEqual(1);
+    expect(citedBefore.has(added)).toBe(false);
+    const after = communityRows(engine, scopeId);
+    const citedAfter = new Set(after.flatMap((row) => JSON.parse(row.evidence_ids_json) as string[]));
+    expect(citedAfter.has(added)).toBe(true);
+    expect(after.some((row) => row.summary.includes("revision 2"))).toBe(true);
+  }, 30_000);
+
+  test("retracting a member document forces a fresh digest that stops paraphrasing it", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    const doc0 = await recordMuseumDoc(engine, human, scopeId, 0);
+    await recordMuseumDoc(engine, human, scopeId, 1);
+    await recordMuseumDoc(engine, human, scopeId, 2);
+    const llm = museumLlm();
+
+    await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      minCommunitySize: 2,
+    }).run();
+    expect(llm.communityCalls()).toHaveLength(1);
+    const before = communityRows(engine, scopeId);
+    expect(before).toHaveLength(1);
+    expect(before[0]?.summary).toContain("marker-delta-0");
+
+    engine.forget({ scopeId, evidenceId: doc0, reason: "wave34-6 retraction proof" }, human);
+
+    // Finding #1's mechanism: `scrubEvidenceProvenance` already trimmed the
+    // forgotten id out of the stored row, so the stored evidence set matches the
+    // post-retraction eligible set and a pure set comparison would skip — the
+    // digest would keep paraphrasing the retracted document.
+    const trimmed = communityRows(engine, scopeId);
+    expect(trimmed[0]?.evidence_ids_json ?? "").not.toContain(doc0);
+    // `forget()` also retracts the cascaded community belief, which Finding #4
+    // would catch on its own. Revive it so the refresh can only come from the
+    // Finding #1 watermark: the digest would otherwise keep paraphrasing doc 0.
+    const digestBeliefId = trimmed[0]?.belief_id;
+    expect(typeof digestBeliefId).toBe("string");
+    if (typeof digestBeliefId === "string") {
+      engine.db
+        .prepare(`UPDATE beliefs SET standing = 'accepted', expired_at = NULL WHERE id = ?`)
+        .run(digestBeliefId);
+      expect(engine.getBelief(digestBeliefId)?.standing).toBe("accepted");
+    }
+
+    const delta = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      minCommunitySize: 2,
+    }).run();
+
+    expect(delta.communitiesSummarized).toBeGreaterThanOrEqual(1);
+    expect(llm.communityCalls()).toHaveLength(2);
+    const refreshed = communityRows(engine, scopeId);
+    // The SAME detected community was refreshed (not a re-partitioned new one).
+    expect(refreshed.map((entry) => entry.community_id)).toEqual(
+      before.map((entry) => entry.community_id),
+    );
+    const fresh = refreshed.find((row) => row.summary.includes("revision 2"));
+    expect(fresh).toBeDefined();
+    // The retracted document is gone from both the prose and the provenance.
+    expect(fresh?.summary).not.toContain("marker-delta-0");
+    expect(fresh?.summary).toContain("marker-delta-1");
+    expect(fresh?.summary).toContain("marker-delta-2");
+    expect(JSON.parse(String(fresh?.evidence_ids_json)) as string[]).not.toContain(doc0);
+  }, 30_000);
+
+  test("retracting the community belief forces a fresh digest even with an unchanged graph", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    await recordMuseumDoc(engine, human, scopeId, 0);
+    await recordMuseumDoc(engine, human, scopeId, 1);
+    const llm = museumLlm();
+
+    await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      minCommunitySize: 2,
+    }).run();
+    expect(llm.communityCalls()).toHaveLength(1);
+    const before = communityRows(engine, scopeId);
+    const beliefId = before[0]?.belief_id;
+    expect(typeof beliefId).toBe("string");
+    if (typeof beliefId !== "string") return;
+
+    engine.forget({ scopeId, beliefId, reason: "wave34-6 belief retraction proof" }, human);
+    // Strip the tombstones `forget()` wrote so ONLY the belief-standing check can
+    // catch this: the graph, the eligible set and the entity names are untouched.
+    engine.db.prepare(`DELETE FROM tombstones WHERE scope_id = ?`).run(scopeId);
+    expect(engine.getBelief(beliefId)?.standing).toBe("retracted");
+
+    const delta = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      minCommunitySize: 2,
+    }).run();
+
+    expect(delta.communitiesSummarized).toBe(1);
+    expect(llm.communityCalls()).toHaveLength(2);
+    const fresh = communityRows(engine, scopeId).find((row) => row.summary.includes("revision 2"));
+    expect(fresh).toBeDefined();
+    // The refreshed digest is backed by a live belief, never the retracted one.
+    expect(fresh?.belief_id).not.toBe(beliefId);
+    const revived = engine.getBelief(String(fresh?.belief_id));
+    expect(revived).toBeDefined();
+    expect(revived?.standing).not.toBe("retracted");
+    expect(revived?.standing).not.toBe("superseded");
+  }, 30_000);
+
+  test("a new relation between member entities forces a fresh digest with its vocabulary", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    await recordMuseumDoc(engine, human, scopeId, 0);
+    await recordMuseumDoc(engine, human, scopeId, 1);
+    const llm = museumLlm();
+
+    await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      minCommunitySize: 2,
+    }).run();
+    expect(llm.communityCalls()).toHaveLength(1);
+    const before = communityRows(engine, scopeId);
+    const row = before[0];
+    expect(row).toBeDefined();
+    if (row === undefined) return;
+
+    // A curated relation lands inside the community after the digest was
+    // written. The eligible evidence set and the entity names do not change, so
+    // only the relation watermark can catch it.
+    const from = entityIdByName(engine, scopeId, "Museum of Crypto Art");
+    const to = entityIdByName(engine, scopeId, "Digital Art Network");
+    engine.db
+      .prepare(
+        `INSERT INTO relations
+           (id, scope_id, from_entity_id, to_entity_id, predicate, belief_id, weight, created_at)
+         VALUES (?, ?, ?, ?, 'FOUNDED_BY', NULL, 1, ?)`,
+      )
+      .run("rel:wave34-6-founded-by", scopeId, from, to, row.updated_at + 1);
+
+    const delta = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      minCommunitySize: 2,
+    }).run();
+
+    expect(delta.communitiesSummarized).toBe(1);
+    expect(llm.communityCalls()).toHaveLength(2);
+    const fresh = communityRows(engine, scopeId).find((entry) =>
+      entry.summary.includes("revision 2"),
+    );
+    expect(fresh).toBeDefined();
+    // Same members, so the refresh is driven by the new vocabulary alone …
+    expect([...(JSON.parse(String(fresh?.evidence_ids_json)) as string[])].sort()).toEqual(
+      [...(JSON.parse(row.evidence_ids_json) as string[])].sort(),
+    );
+    // … and that vocabulary reaches the deterministic footer.
+    expect(fresh?.summary).toContain("FOUNDED_BY");
+  }, 30_000);
+
+  test("a malformed stored input row is stale, even when the expected name set is empty", async () => {
+    // Pure proof first: the strict parse returns null (stale twice over), while
+    // a genuinely empty stored array still matches an empty expectation.
+    expect(parseStoredCommunityIds("{not json")).toBeNull();
+    expect(parseStoredCommunityIds('{"entityNames":[]}')).toBeNull();
+    expect(parseStoredCommunityIds('["Museum of Crypto Art"]')).toEqual([
+      "Museum of Crypto Art",
+    ]);
+    expect(storedCommunityInputsMatch("{not json", "[]", [], [])).toBe(false);
+    expect(storedCommunityInputsMatch("[]", "{not json", [], [])).toBe(false);
+    expect(storedCommunityInputsMatch("[]", "[]", [], [])).toBe(true);
+
+    // Run-level proof: the corrupted row is rewritten even though the graph,
+    // the eligible set and the entity names are all unchanged.
+    const { engine, human, agent, scopeId } = setup();
+    await recordMuseumDoc(engine, human, scopeId, 0);
+    await recordMuseumDoc(engine, human, scopeId, 1);
+    const llm = museumLlm();
+
+    await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      minCommunitySize: 2,
+    }).run();
+    expect(llm.communityCalls()).toHaveLength(1);
+
+    engine.db
+      .prepare(`UPDATE community_summaries SET entity_names_json = '{not json' WHERE scope_id = ?`)
+      .run(scopeId);
+
+    const delta = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      minCommunitySize: 2,
+    }).run();
+
+    expect(delta.communitiesSummarized).toBe(1);
+    expect(llm.communityCalls()).toHaveLength(2);
+    const fresh = communityRows(engine, scopeId).find((row) => row.summary.includes("revision 2"));
+    expect(fresh).toBeDefined();
+    // The rewrite restored the strict, parseable input row.
+    expect(JSON.parse(String(fresh?.entity_names_json)) as string[]).toContain(
+      "Museum of Crypto Art",
+    );
+  }, 30_000);
+});
+
+/* ------------------------------------------------------ 10. phase receipts */
 
 describe("Wave 34 — per-phase call receipts", () => {
   test("every run reports phaseCalls, and the extraction phase counts its calls", async () => {
