@@ -1366,9 +1366,19 @@ function documentsCteSql(
         hasEnrichmentStatus ? enrichedRowPredicate : "s.evidence_id IS NOT NULL"
       } THEN printf('%020d|', s.enriched_at) || s.model_id END), 22)`
     : "NULL";
+  // Wave 34: a crypto-shredded chunk stores `content = NULL`; its plaintext size
+  // rides in `metadata.contentBytes`, so summing only `LENGTH(content)` made a
+  // fully encrypted document report 0 bytes. Summing the per-chunk plaintext
+  // size (column, else `contentBytes`) reports the exact document total, and a
+  // caller-supplied document-level `metadata.byteLength` still wins below.
   return `SELECT COALESCE(NULLIF(e.source_uri, ''), 'evidence://' || e.id) AS doc_key,
                  COUNT(*) AS chunk_count,
-                 COALESCE(SUM(LENGTH(CAST(COALESCE(e.content, '') AS BLOB))), 0) AS total_bytes,
+                 COALESCE(SUM(CASE
+                   WHEN e.content IS NOT NULL THEN LENGTH(CAST(e.content AS BLOB))
+                   WHEN json_valid(e.metadata_json)
+                     THEN COALESCE(CAST(json_extract(e.metadata_json, '$.contentBytes') AS INTEGER), 0)
+                   ELSE 0
+                 END), 0) AS total_bytes,
                  MAX(e.recorded_at) AS recorded_at,
                  MAX(e.source_class) AS source_class,
                  MAX(e.metadata_json) AS metadata_json,

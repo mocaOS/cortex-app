@@ -153,6 +153,7 @@ import {
 import { beliefFileName, evidenceFileName, renderBeliefMarkdown, renderEvidenceMarkdown, writeMarkdownFile } from "./okf.ts";
 import { personalizedPageRank, specificitySeed, type PprGraphEdge, type PprGraphNode } from "./ppr.ts";
 import { isRetrievalStopword, retrievalStem, splitGermanCompound } from "./stopwords.ts";
+import { isNearDuplicateParaphrase } from "./conflict-paraphrase.ts";
 import {
   decomposeQuery,
   isFirstPersonPersonal,
@@ -1818,6 +1819,21 @@ function mediaSigningBody(media: EvidenceMedia): { mimeType: string; sha256: str
   return { mimeType: media.mimeType, sha256: digest };
 }
 
+/** UTF-8 byte length of a plaintext string (no allocation per call site). */
+const UTF8_ENCODER = new TextEncoder();
+
+/**
+ * Plaintext size of one evidence chunk, independent of crypto-shredding.
+ *
+ * Wave 34: `evidence.content` is NULL for encrypted rows by default, so the
+ * document listing's `totalBytes` would be 0 without this value stamped into
+ * `metadata.contentBytes` before encryption; the listing sums it across the
+ * document's chunks.
+ */
+function plaintextByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).byteLength;
+}
+
 function evidenceSigningBody(record: EvidenceRecord): Record<string, unknown> {
   return {
     id: record.id,
@@ -3106,6 +3122,18 @@ export class CortexEngine {
     }
 
     const cryptoShred = input.cryptoShred ?? true;
+    // Wave 34: a crypto-shredded row stores `content = NULL` (the plaintext
+    // lives only inside the encrypted payload), so `listScopeDocuments()` — which
+    // reads plaintext bytes with `LENGTH(content)` — reported `totalBytes: 0`
+    // for every encrypted document unless the caller happened to pass a
+    // document-level `metadata.byteLength`. Stamp this *chunk's* plaintext
+    // UTF-8 size as `contentBytes` (encrypted inside the payload and mirrored
+    // in `metadata_json`); the document listing sums the column across all
+    // chunks, so a multi-chunk encrypted document reports its exact total.
+    // `metadata.byteLength` remains the caller's document-level override.
+    if (cryptoShred && metadata?.contentBytes === undefined) {
+      metadata = { ...(metadata ?? {}), contentBytes: plaintextByteLength(content) };
+    }
     const encrypted = cryptoShred
       ? encryptPayload(
           JSON.stringify({
@@ -3295,6 +3323,14 @@ export class CortexEngine {
         }
       }
 
+      const cryptoShred = input.cryptoShred ?? true;
+      // Same per-chunk `contentBytes` stamp as `recordEvidence` (Wave 34): the
+      // encrypted row's `content` is NULL, so the document listing needs each
+      // chunk's plaintext size to sum the document total.
+      if (cryptoShred && metadata?.contentBytes === undefined) {
+        metadata = { ...(metadata ?? {}), contentBytes: plaintextByteLength(content) };
+      }
+
       prepared.push({
         input,
         scope,
@@ -3307,7 +3343,7 @@ export class CortexEngine {
         integrity,
         ...(metadata ? { metadata } : {}),
         ...(screening ? { screening } : {}),
-        cryptoShred: input.cryptoShred ?? true,
+        cryptoShred,
         autoEntities: extractAutoEntities(content),
       });
     }
@@ -3795,6 +3831,36 @@ export class CortexEngine {
     return { owners, roots };
   }
 
+  /**
+   * Standing of the belief group this assertion joins: the author's own owner
+   * plus every derivation parent and every supporting `sameContent` row.
+   *
+   * Factored out of `prepareBeliefAssertion` so the batch path can recompute it
+   * when an intra-batch paraphrase joins a row that was committed moments
+   * earlier in the same call — sequential `assertBelief()` sees that row in the
+   * database, so the batch must count the same owners/roots to stay identical.
+   */
+  private beliefGroupStanding(
+    scope: ScopeRecord,
+    contested: boolean,
+    principal: PrincipalRecord,
+    parents: readonly ResolvedParent[],
+    sameContent: readonly BeliefRecord[],
+  ): Standing {
+    const owners = new Set<string>([this.ownerOf(principal.principalId)]);
+    const roots = new Set<string>();
+    for (const parent of parents) {
+      owners.add(parent.owner);
+      roots.add(parent.root);
+    }
+    for (const belief of sameContent) {
+      const support = this.collectBeliefSupport(belief.id);
+      for (const owner of support.owners) owners.add(owner);
+      for (const root of support.roots) roots.add(root);
+    }
+    return this.computeGroupStanding(scope, contested, owners, roots);
+  }
+
   private computeGroupStanding(
     scope: ScopeRecord,
     contested: boolean,
@@ -4024,11 +4090,27 @@ export class CortexEngine {
       operation === "add" && input.beliefId === undefined
         ? this.activeBeliefsByNormalizedClaim(scope.id, claimKey)
         : [];
-    const idempotentTarget = idempotentCandidates.find(
-      (belief) =>
-        belief.authorPrincipalId === principal.principalId &&
-        belief.normalizedContent === normalizedContent,
-    );
+    // Exact same-value first, then (Wave 34) a same-author *paraphrase* of the
+    // live value. Live scopes showed the same extractor restating one fact in
+    // slightly different words ("…mental images…" / "…his own mental images…" /
+    // "…loops in GIF format…"), minting a second row under the same claim key
+    // and flipping the group to `contested` — 43 % of conflict groups in one
+    // scope were self-paraphrases. `isNearDuplicateParaphrase` is a pure,
+    // zero-LLM test with numeric/polarity/proper-noun vetoes, so a genuine
+    // disagreement still mints its own contested row. The paraphrase arm only
+    // applies when `idempotentCandidates` exists: an `add` without a pinned
+    // `beliefId`; `contest`/`supersede` never collapse.
+    const idempotentTarget =
+      idempotentCandidates.find(
+        (belief) =>
+          belief.authorPrincipalId === principal.principalId &&
+          belief.normalizedContent === normalizedContent,
+      ) ??
+      idempotentCandidates.find(
+        (belief) =>
+          belief.authorPrincipalId === principal.principalId &&
+          isNearDuplicateParaphrase(belief.content, content),
+      );
     // The matched row joins the group so support/standing math sees it, even
     // when the caller spelled the claim key differently.
     const existingGroup =
@@ -4036,8 +4118,19 @@ export class CortexEngine {
       !claimGroup.some((belief) => belief.id === idempotentTarget.id)
         ? [...claimGroup, idempotentTarget]
         : claimGroup;
-    const sameContent = existingGroup.filter((belief) => belief.normalizedContent === normalizedContent);
-    const conflicts = existingGroup.filter((belief) => belief.normalizedContent !== normalizedContent);
+    // A paraphrase target is the *same* memory unit even though its text
+    // differs, so it supports the group (B-1) and is never one of its
+    // conflicts. Every other same-value row supports; every other row contests.
+    const sameContent = existingGroup.filter(
+      (belief) =>
+        belief.normalizedContent === normalizedContent ||
+        (idempotentTarget !== undefined && belief.id === idempotentTarget.id),
+    );
+    const conflicts = existingGroup.filter(
+      (belief) =>
+        belief.normalizedContent !== normalizedContent &&
+        (idempotentTarget === undefined || belief.id !== idempotentTarget.id),
+    );
     // Wave 30 idempotent assertion (B-1, `docs/v2/02-…:180`): a re-assertion by
     // the *same* author of the same value under the same claim key is the same
     // memory unit — it adds support (a new evidence root, a new quote), never a
@@ -4123,18 +4216,7 @@ export class CortexEngine {
     });
     const signature = signPayload(payloadHash, signer.privateKeyPem);
 
-    const owners = new Set<string>([this.ownerOf(principal.principalId)]);
-    const roots = new Set<string>();
-    for (const parent of parents) {
-      owners.add(parent.owner);
-      roots.add(parent.root);
-    }
-    for (const belief of sameContent) {
-      const support = this.collectBeliefSupport(belief.id);
-      for (const owner of support.owners) owners.add(owner);
-      for (const root of support.roots) roots.add(root);
-    }
-    const groupStanding = this.computeGroupStanding(scope, contested, owners, roots);
+    const groupStanding = this.beliefGroupStanding(scope, contested, principal, parents, sameContent);
     const metadata: Record<string, unknown> = {
       ...(input.metadata ?? {}),
       ...(quotes.length > 0 ? { quotes } : {}),
@@ -4355,6 +4437,46 @@ export class CortexEngine {
   }
 
   /**
+   * Batch-local group key: scope + normalised claim key + author. Every row
+   * committed earlier in this batch under it is a candidate paraphrase target,
+   * mirroring the `activeBeliefsByNormalizedClaim()` lookup a sequential
+   * `assertBelief()` would see in the database.
+   */
+  private idempotentGroupKeyOf(prepared: PreparedBeliefAssertion): string | undefined {
+    if (prepared.operation !== "add") return undefined;
+    if (prepared.input.beliefId !== undefined) return undefined;
+    return [
+      prepared.scope.id,
+      normalizeValueText(prepared.claimKey),
+      prepared.principal.principalId,
+    ].join("\u0000");
+  }
+
+  /**
+   * Joins an intra-batch paraphrase exactly as `prepareBeliefAssertion` would
+   * have found it in the database: the target supports the group (B-1), leaves
+   * `conflicts`, and the standing is recomputed with its owners/roots so the
+   * batch result equals the sequential result.
+   */
+  private attachBatchParaphraseTarget(
+    prepared: PreparedBeliefAssertion,
+    target: BeliefRecord,
+  ): void {
+    prepared.idempotentTarget = target;
+    if (!prepared.sameContent.some((belief) => belief.id === target.id)) {
+      prepared.sameContent = [...prepared.sameContent, target];
+    }
+    prepared.conflicts = prepared.conflicts.filter((belief) => belief.id !== target.id);
+    prepared.groupStanding = this.beliefGroupStanding(
+      prepared.scope,
+      prepared.contested,
+      prepared.principal,
+      prepared.parents,
+      prepared.sameContent,
+    );
+  }
+
+  /**
    * Commits a *re-assertion* onto the belief row it repeats instead of minting
    * a second memory unit.
    *
@@ -4569,6 +4691,8 @@ export class CortexEngine {
 
     /** First committed row per B-1 identity key, within this one batch. */
     const committedByKey = new Map<string, BeliefRecord>();
+    /** Every committed row per claim+author, for intra-batch paraphrase matching. */
+    const committedByGroup = new Map<string, BeliefRecord[]>();
     for (let position = 0; position < preparedEntries.length; position += 1) {
       const entry = preparedEntries[position];
       if (!entry) continue;
@@ -4590,16 +4714,37 @@ export class CortexEngine {
         // rows when it is not). The first committed row of a key becomes the
         // target the later item merges its derivations and quotes into.
         const idempotentKey = this.idempotentKeyOf(entry.prepared);
+        const groupKey = this.idempotentGroupKeyOf(entry.prepared);
         if (idempotentKey !== undefined) {
           const committed = committedByKey.get(idempotentKey);
           if (committed !== undefined && entry.prepared.idempotentTarget === undefined) {
             entry.prepared.idempotentTarget = committed;
           }
         }
+        // Wave 34: the same caveat for a *paraphrase* of a row this batch just
+        // committed. Without it one batch call would mint two rows the
+        // sequential API collapses into one, and the pair would land contested.
+        if (
+          groupKey !== undefined &&
+          entry.prepared.idempotentTarget === undefined &&
+          entry.prepared.operation === "add"
+        ) {
+          const target = (committedByGroup.get(groupKey) ?? []).find(
+            (belief) =>
+              belief.authorPrincipalId === entry.prepared.principal.principalId &&
+              isNearDuplicateParaphrase(belief.content, entry.prepared.content),
+          );
+          if (target !== undefined) this.attachBatchParaphraseTarget(entry.prepared, target);
+        }
         const belief = this.commitValidatedBelief(entry.prepared, signer, vector);
         result.beliefs.push(belief);
         if (idempotentKey !== undefined && !committedByKey.has(idempotentKey)) {
           committedByKey.set(idempotentKey, belief);
+        }
+        if (groupKey !== undefined) {
+          const group = committedByGroup.get(groupKey) ?? [];
+          if (!group.some((row) => row.id === belief.id)) group.push(belief);
+          committedByGroup.set(groupKey, group);
         }
       } catch (error) {
         result.failed.push({
