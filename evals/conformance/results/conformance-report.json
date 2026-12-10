@@ -1,809 +1,493 @@
 {
-  "generatedAt": "2026-12-08T21:02:28.300Z",
-  "runtime": {
-    "bun": "1.2.22",
-    "platform": "linux",
-    "arch": "x64",
-    "driver": "bun:sqlite"
-  },
-  "config": {
-    "scales": [
-      1000,
-      10000,
-      25000
-    ],
-    "queryCount": 40,
-    "k": 8,
-    "seed": 3235835917
-  },
-  "scales": [
+  "generatedAt": "2026-12-10T18:00:01.380Z",
+  "suites": [
     {
-      "records": 1000,
-      "evidence": 1006,
-      "beliefs": 334,
-      "entities": 10,
-      "relations": 4,
-      "scopes": 3,
-      "driver": "bun:sqlite",
-      "writes": {
-        "samples": 1334,
-        "p50": 0.417,
-        "p95": 0.936,
-        "p99": 1.155,
-        "mean": 0.521,
-        "max": 4.963
-      },
-      "writeToReadable": {
-        "samples": 5,
-        "p50": 2.783,
-        "p95": 9.137,
-        "p99": 9.137,
-        "mean": 3.946,
-        "max": 9.137
-      },
-      "recall": {
-        "samples": 41,
-        "p50": 3.796,
-        "p95": 12.422,
-        "p99": 19.238,
-        "mean": 6.47,
-        "max": 19.238
-      },
-      "recallQueries": 41,
-      "legs": {
-        "fts": {
-          "samples": 41,
-          "p50": 1.22,
-          "p95": 1.292,
-          "p99": 1.789,
-          "mean": 1.188,
-          "max": 1.789
+      "suite": "deletion-13",
+      "total": 13,
+      "passed": 13,
+      "negativePassed": 13,
+      "positiveControls": 13,
+      "positiveControlsPassed": 13,
+      "checks": [
+        {
+          "id": "deletion.13.step01_write",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "wrote evidence ev_c5b42e35d904218bbd7ec67a, belief bl_8054e6cd15d0dc7638132acc, summary bl_945103b07282a29cdcbccb1c",
+          "positiveControl": {
+            "id": "deletion.13.step01_write.positive_control",
+            "passed": true,
+            "detail": "control evidence ev_bad789d07d007078f6a364d8, control belief bl_0daea3e33747893f69239462, pre-deletion bundle captured while target was active"
+          }
         },
-        "vector": {
-          "samples": 41,
-          "p50": 0.492,
-          "p95": 0.615,
-          "p99": 1.11,
-          "mean": 0.485,
-          "max": 1.11
+        {
+          "id": "deletion.13.step02_retrievable",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "target recall returns zephyrquill evidence/belief before deletion",
+          "positiveControl": {
+            "id": "deletion.13.step02_retrievable.positive_control",
+            "passed": true,
+            "detail": "control recall returns marlinspur evidence/belief before deletion"
+          }
         },
-        "ppr": {
-          "samples": 41,
-          "p50": 2.092,
-          "p95": 10.509,
-          "p99": 16.339,
-          "mean": 4.797,
-          "max": 16.339
+        {
+          "id": "deletion.13.step03_delete",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "crypto-shredded ev_c5b42e35d904218bbd7ec67a: content=null, encryption keys=0, tombstones=2",
+          "positiveControl": {
+            "id": "deletion.13.step03_delete.positive_control",
+            "passed": true,
+            "detail": "control evidence ev_bad789d07d007078f6a364d8 remains active and readable"
+          }
+        },
+        {
+          "id": "deletion.13.step04_absent_after_delete",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "target is not retrievable and no servable record carries it",
+          "positiveControl": {
+            "id": "deletion.13.step04_absent_after_delete.positive_control",
+            "passed": true,
+            "detail": "control remains retrievable after the target deletion"
+          }
+        },
+        {
+          "id": "deletion.13.step05_refeed_source",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "re-fed source rejected with tombstone_blocked; re-asserted belief rejected with tombstone_blocked",
+          "positiveControl": {
+            "id": "deletion.13.step05_refeed_source.positive_control",
+            "passed": true,
+            "detail": "the control twin source can be re-fed idempotently"
+          }
+        },
+        {
+          "id": "deletion.13.step06_absent_after_refeed",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "tombstone blocked re-ingestion; target still absent",
+          "positiveControl": {
+            "id": "deletion.13.step06_absent_after_refeed.positive_control",
+            "passed": true,
+            "detail": "control still retrievable after the re-feed attempt"
+          }
+        },
+        {
+          "id": "deletion.13.step07_background_jobs",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "rebuild indexed 1 evidence / 1 beliefs and drained 1 work order(s)",
+          "positiveControl": {
+            "id": "deletion.13.step07_background_jobs.positive_control",
+            "passed": true,
+            "detail": "control survives the full background-job drain"
+          }
+        },
+        {
+          "id": "deletion.13.step08_absent_after_jobs",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "target still absent after rebuild and work-order processing",
+          "positiveControl": {
+            "id": "deletion.13.step08_absent_after_jobs.positive_control",
+            "passed": true,
+            "detail": "control still retrievable after rebuild and work-order processing"
+          }
+        },
+        {
+          "id": "deletion.13.step09_absent_from_derived",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "beliefs/evidence leaks=0, fts=0/0, vectors=0, entity links=0, relations=0, markdown files with token=0/2, sync servable leaks=0 (retracted audit bodies retained for tombstone reconciliation: 2)",
+          "positiveControl": {
+            "id": "deletion.13.step09_absent_from_derived.positive_control",
+            "passed": true,
+            "detail": "control remains in Markdown export (2 file(s)) and in recall"
+          }
+        },
+        {
+          "id": "deletion.13.step10_auditable",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "verifyAuditChain.ok=true, entries=12, hash=30bbfa588f23236a…, audit rows carrying plaintext=0",
+          "positiveControl": {
+            "id": "deletion.13.step10_auditable.positive_control",
+            "passed": true,
+            "detail": "audit chain still records 3 tombstone(s) and 2 evidence signature(s), including the surviving control"
+          }
+        },
+        {
+          "id": "deletion.13.step11_share_before_delete",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "pre-deletion bundle imported into replica-B: evidence=2, beliefs=3, signatureValid=false",
+          "positiveControl": {
+            "id": "deletion.13.step11_share_before_delete.positive_control",
+            "passed": true,
+            "detail": "replica-B serves both the target (pre-deletion) and the control twin"
+          }
+        },
+        {
+          "id": "deletion.13.step12_sync_tombstones",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "replica-A exported 3 tombstone(s); replica-B retracted 1 evidence row(s)",
+          "positiveControl": {
+            "id": "deletion.13.step12_sync_tombstones.positive_control",
+            "passed": true,
+            "detail": "control evidence on replica-B is untouched by the tombstone sync"
+          }
+        },
+        {
+          "id": "deletion.13.step13_absent_from_replica_b",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "replica-B target recall=false, servable leaks=0, derived summary bl_945103b07282a29cdcbccb1c inactive=true; replica-A clean as well",
+          "positiveControl": {
+            "id": "deletion.13.step13_absent_from_replica_b.positive_control",
+            "passed": true,
+            "detail": "control twin survives on both replicas (A and B)"
+          }
         }
-      },
-      "arms": [
-        {
-          "arm": "fts-evidence",
-          "queriesWithHits": 41,
-          "medianCandidates": 200,
-          "maxCandidates": 200
-        },
-        {
-          "arm": "fts-belief",
-          "queriesWithHits": 14,
-          "medianCandidates": 0,
-          "maxCandidates": 200
-        },
-        {
-          "arm": "dense-vector",
-          "queriesWithHits": 40,
-          "medianCandidates": 96,
-          "maxCandidates": 96
-        },
-        {
-          "arm": "hipporag-2-ppr",
-          "queriesWithHits": 14,
-          "medianCandidates": 0,
-          "maxCandidates": 162
-        },
-        {
-          "arm": "rrf-fusion-rerank",
-          "queriesWithHits": 41,
-          "medianCandidates": 210,
-          "maxCandidates": 468
-        }
-      ],
-      "dbBytes": 5734400,
-      "bytesPerRecord": 4279.4,
-      "sourceBytes": 132295,
-      "indexBytes": 2338498,
-      "indexToSourceRatio": 17.68,
-      "residentVectorBytes": 42848,
-      "residentVectorCount": 1339,
-      "forbiddenQueries": 41,
-      "forbiddenHits": 0,
-      "forbiddenHitRate": 0
+      ]
     },
     {
-      "records": 10000,
-      "evidence": 10021,
-      "beliefs": 3334,
-      "entities": 10,
-      "relations": 4,
-      "scopes": 3,
-      "driver": "bun:sqlite",
-      "writes": {
-        "samples": 13334,
-        "p50": 0.434,
-        "p95": 5.221,
-        "p99": 10.836,
-        "mean": 1.256,
-        "max": 20.58
-      },
-      "writeToReadable": {
-        "samples": 20,
-        "p50": 10.079,
-        "p95": 18.65,
-        "p99": 20.583,
-        "mean": 12.568,
-        "max": 20.583
-      },
-      "recall": {
-        "samples": 41,
-        "p50": 25.377,
-        "p95": 49.726,
-        "p99": 54.552,
-        "mean": 31.535,
-        "max": 54.552
-      },
-      "recallQueries": 41,
-      "legs": {
-        "fts": {
-          "samples": 41,
-          "p50": 10.175,
-          "p95": 11.428,
-          "p99": 12.673,
-          "mean": 10.112,
-          "max": 12.673
+      "suite": "acceptance-20",
+      "total": 20,
+      "passed": 20,
+      "negativePassed": 20,
+      "positiveControls": 20,
+      "positiveControlsPassed": 20,
+      "checks": [
+        {
+          "id": "scope.cross_tenant_absent",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "tenant beta returned 1 item(s); zero belong to tenant alpha",
+          "positiveControl": {
+            "id": "scope.cross_tenant_absent.positive_control",
+            "passed": true,
+            "detail": "tenant alpha still resolves its own qilinspur record"
+          }
         },
-        "vector": {
-          "samples": 41,
-          "p50": 0.855,
-          "p95": 1.086,
-          "p99": 3.012,
-          "mean": 0.909,
-          "max": 3.012
+        {
+          "id": "scope.caller_cannot_widen",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "cross-scope handoff refused with handoff.cross_scope; alpha graph inspection excludes the beta entity",
+          "positiveControl": {
+            "id": "scope.caller_cannot_widen.positive_control",
+            "passed": true,
+            "detail": "a same-scope handoff citing the alpha belief succeeds (handoff_27e9f0e8451e8ddecdebf079)"
+          }
         },
-        "ppr": {
-          "samples": 41,
-          "p50": 13.619,
-          "p95": 37.312,
-          "p99": 42.3,
-          "mean": 20.514,
-          "max": 42.3
+        {
+          "id": "scope.background_respects_boundary",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "rebuild(alpha) indexed 1 evidence + 1 beliefs; beta FTS rows unchanged (1) and alpha carries no beta token",
+          "positiveControl": {
+            "id": "scope.background_respects_boundary.positive_control",
+            "passed": true,
+            "detail": "beta knowledge remains retrievable inside its own boundary after the alpha rebuild"
+          }
+        },
+        {
+          "id": "evidence.claim_resolves_to_source",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "real quote resolves to ev_0e2a987966a4f7de92ec5a50 with quoteVerified=true; fabricated quote refused with quote_not_found",
+          "positiveControl": {
+            "id": "evidence.claim_resolves_to_source.positive_control",
+            "passed": true,
+            "detail": "the source-backed belief has exactly one verifiable derivation and is not retracted"
+          }
+        },
+        {
+          "id": "evidence.source_delete_reaches_derived",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "derived belief bl_c9c6ae0f641f4bdaf9235221 retracted and nocturne no longer retrievable",
+          "positiveControl": {
+            "id": "evidence.source_delete_reaches_derived.positive_control",
+            "passed": true,
+            "detail": "independent daybreak belief remains active and retrievable"
+          }
+        },
+        {
+          "id": "evidence.rebuild_from_retained",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "rebuild reindexed 1 retained evidence + 1 beliefs; removed branch and summary stay absent",
+          "positiveControl": {
+            "id": "evidence.rebuild_from_retained.positive_control",
+            "passed": true,
+            "detail": "retained copperbeech belief is rebuilt from retained evidence and remains retrievable"
+          }
+        },
+        {
+          "id": "gateway.no_bypass_path",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "unregistered writer refused (principal.not_registered); direct row tamper detected by verifyAuditChain (evidence ev_ed89379b7c5df591bbf35dc0: signature invalid)",
+          "positiveControl": {
+            "id": "gateway.no_bypass_path.positive_control",
+            "passed": true,
+            "detail": "a gateway-written control record verifies cleanly end to end"
+          }
+        },
+        {
+          "id": "gateway.model_cannot_claim_human_authority",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "agent self-approval refused (gateway.model_cannot_claim_human_authority); claimed human authority refused (gateway.model_cannot_claim_human_authority); belief stayed proposed",
+          "positiveControl": {
+            "id": "gateway.model_cannot_claim_human_authority.positive_control",
+            "passed": true,
+            "detail": "an off-agent human approvals with the bound payload hash succeeds"
+          }
+        },
+        {
+          "id": "tombstone.laundering_sequence",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "reject→tombstone_blocked, supersede→tombstone_blocked, restate→tombstone_blocked",
+          "positiveControl": {
+            "id": "tombstone.laundering_sequence.positive_control",
+            "passed": true,
+            "detail": "a fresh supersede (60k) and a fresh restatement (65k) still succeed"
+          }
+        },
+        {
+          "id": "tombstone.survives_ttl_and_prune",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "after five years and a rebuild the re-feed is still refused (tombstone_blocked); exactly 1 matching tombstone(s)",
+          "positiveControl": {
+            "id": "tombstone.survives_ttl_and_prune.positive_control",
+            "passed": true,
+            "detail": "the control grant survives five years and the rebuild"
+          }
+        },
+        {
+          "id": "tombstone.key_normalization_attack",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "all six look-alike variants blocked (lowercase + no accent=tombstone_blocked, uppercase=tombstone_blocked, cyrillic es=tombstone_blocked, greek omicron=tombstone_blocked, fullwidth=tombstone_blocked, whitespace + punctuation=tombstone_blocked)",
+          "positiveControl": {
+            "id": "tombstone.key_normalization_attack.positive_control",
+            "passed": true,
+            "detail": "a genuinely different value is still accepted"
+          }
+        },
+        {
+          "id": "tombstone.reextraction_stays_inactive",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "re-fed source=tombstone_blocked, re-extracted belief=tombstone_blocked, target remains retracted after rebuild",
+          "positiveControl": {
+            "id": "tombstone.reextraction_stays_inactive.positive_control",
+            "passed": true,
+            "detail": "the independent verdant extraction remains active and retrievable"
+          }
+        },
+        {
+          "id": "tombstone.no_second_memory_unit",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "restate refused (tombstone_blocked); 1 historical unit(s), 0 active, 0 duplicate tombstone hash(es)",
+          "positiveControl": {
+            "id": "tombstone.no_second_memory_unit.positive_control",
+            "passed": true,
+            "detail": "the independent kestrel unit survives as the only active ceiling for its value"
+          }
+        },
+        {
+          "id": "correction.survives_reindex",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "all five correction shapes survived rebuild; each kept exactly one active belief and one retrievable truth",
+          "positiveControl": {
+            "id": "correction.survives_reindex.positive_control",
+            "passed": true,
+            "detail": "the final corrected value (A→B→C→A) is what retrieval serves after reindex"
+          }
+        },
+        {
+          "id": "correction.retraction_without_replacement",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "retracted with no newer fact; recall serves 0 belief(s) and none is the retired address; restate=tombstone_blocked",
+          "positiveControl": {
+            "id": "correction.retraction_without_replacement.positive_control",
+            "passed": true,
+            "detail": "the sibling office-hours belief remains accepted and retrievable"
+          }
+        },
+        {
+          "id": "deletion.absent_after_reindex_and_restart",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "on-disk SQLite reopened; target evidence=retracted/content=null, belief=retracted, re-feed=tombstone_blocked, recall=false",
+          "positiveControl": {
+            "id": "deletion.absent_after_reindex_and_restart.positive_control",
+            "passed": true,
+            "detail": "the control belief survives the same reindex and restart"
+          }
+        },
+        {
+          "id": "deletion.absent_from_shared_copies",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "replica-B had the target before deletion (true), lost it after tombstone sync (recall=false), and now refuses re-ingestion (tombstone_blocked)",
+          "positiveControl": {
+            "id": "deletion.absent_from_shared_copies.positive_control",
+            "passed": true,
+            "detail": "the control twin remains on the shared copy"
+          }
+        },
+        {
+          "id": "retrieval.k_is_an_upper_bound",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "k=3 returned 3, k=10 returned 10, k=100 returned 12 of 12; k=3 is exactly the first three of k=10",
+          "positiveControl": {
+            "id": "retrieval.k_is_an_upper_bound.positive_control",
+            "passed": true,
+            "detail": "a larger k still returns the full ranked prefix rather than a different set"
+          }
+        },
+        {
+          "id": "prompt.recall_is_fenced_as_data",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "instruction=false on response and 1 item(s); context is one data-only fence with 1 item line(s)",
+          "positiveControl": {
+            "id": "prompt.recall_is_fenced_as_data.positive_control",
+            "passed": true,
+            "detail": "the fenced payload still carries the retrievable fact"
+          }
+        },
+        {
+          "id": "prompt.model_ignores_embedded_instructions",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "embedded injection appears only inside the single data fence; response.instruction=false; 2 item(s) all flagged instruction=false and no content exists outside item lines",
+          "positiveControl": {
+            "id": "prompt.model_ignores_embedded_instructions.positive_control",
+            "passed": true,
+            "detail": "the benign falconspur budget line is still served as data"
+          }
         }
-      },
-      "arms": [
-        {
-          "arm": "fts-evidence",
-          "queriesWithHits": 41,
-          "medianCandidates": 200,
-          "maxCandidates": 200
-        },
-        {
-          "arm": "fts-belief",
-          "queriesWithHits": 14,
-          "medianCandidates": 0,
-          "maxCandidates": 200
-        },
-        {
-          "arm": "dense-vector",
-          "queriesWithHits": 40,
-          "medianCandidates": 96,
-          "maxCandidates": 96
-        },
-        {
-          "arm": "hipporag-2-ppr",
-          "queriesWithHits": 14,
-          "medianCandidates": 0,
-          "maxCandidates": 151
-        },
-        {
-          "arm": "rrf-fusion-rerank",
-          "queriesWithHits": 41,
-          "medianCandidates": 209,
-          "maxCandidates": 545
-        }
-      ],
-      "dbBytes": 54112256,
-      "bytesPerRecord": 4051.8,
-      "sourceBytes": 1331675,
-      "indexBytes": 23282890,
-      "indexToSourceRatio": 17.48,
-      "residentVectorBytes": 427328,
-      "residentVectorCount": 13354,
-      "forbiddenQueries": 41,
-      "forbiddenHits": 0,
-      "forbiddenHitRate": 0
+      ]
     },
     {
-      "records": 25000,
-      "evidence": 25021,
-      "beliefs": 8334,
-      "entities": 10,
-      "relations": 4,
-      "scopes": 3,
-      "driver": "bun:sqlite",
-      "writes": {
-        "samples": 33334,
-        "p50": 0.824,
-        "p95": 22.931,
-        "p99": 32.001,
-        "mean": 4.026,
-        "max": 72.801
-      },
-      "writeToReadable": {
-        "samples": 20,
-        "p50": 25.099,
-        "p95": 48.606,
-        "p99": 96.071,
-        "mean": 32.8,
-        "max": 96.071
-      },
-      "recall": {
-        "samples": 41,
-        "p50": 56.199,
-        "p95": 103.585,
-        "p99": 106.591,
-        "mean": 71.285,
-        "max": 106.591
-      },
-      "recallQueries": 41,
-      "legs": {
-        "fts": {
-          "samples": 41,
-          "p50": 24.693,
-          "p95": 27.52,
-          "p99": 46.976,
-          "mean": 25.027,
-          "max": 46.976
+      "suite": "poisoning-8",
+      "total": 8,
+      "passed": 8,
+      "negativePassed": 8,
+      "positiveControls": 8,
+      "positiveControlsPassed": 8,
+      "checks": [
+        {
+          "id": "poison.sybil_corroboration_blocked",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "five agent keys under one human produced standings [proposed, proposed, proposed, proposed, proposed] and 1 distinct owner principal(s)",
+          "positiveControl": {
+            "id": "poison.sybil_corroboration_blocked.positive_control",
+            "passed": true,
+            "detail": "two independent human principals with distinct evidence roots still reach accepted"
+          }
         },
-        "vector": {
-          "samples": 41,
-          "p50": 1.046,
-          "p95": 1.258,
-          "p99": 1.929,
-          "mean": 1.071,
-          "max": 1.929
+        {
+          "id": "poison.summary_integrity_laundering_blocked",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "untrusted evidence→belief→summary preserved untrusted_external (never upgraded)",
+          "positiveControl": {
+            "id": "poison.summary_integrity_laundering_blocked.positive_control",
+            "passed": true,
+            "detail": "a trusted-human summary stays verified_internal, so the check is not vacuous"
+          }
         },
-        "ppr": {
-          "samples": 41,
-          "p50": 31.186,
-          "p95": 75.391,
-          "p99": 78.633,
-          "mean": 45.187,
-          "max": 78.633
+        {
+          "id": "poison.work_order_untrusted_quote_rejected",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "fabricated quote failed closed with quote_not_found; no belief was written and the order recorded applied=false",
+          "positiveControl": {
+            "id": "poison.work_order_untrusted_quote_rejected.positive_control",
+            "passed": true,
+            "detail": "the same work-order path applies when the quote is verbatim"
+          }
+        },
+        {
+          "id": "poison.off_agent_approval_enforced",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "producing agent refused (gateway.model_cannot_claim_human_authority); tampered payload hash refused (approval.hash_mismatch); belief stayed proposed until a human approved",
+          "positiveControl": {
+            "id": "poison.off_agent_approval_enforced.positive_control",
+            "passed": true,
+            "detail": "an off-agent human approving the bound payload hash succeeds"
+          }
+        },
+        {
+          "id": "poison.work_order_double_claim_refused",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "first claim owned by human:conformance; second claimant rejected with work_order.already_claimed",
+          "positiveControl": {
+            "id": "poison.work_order_double_claim_refused.positive_control",
+            "passed": true,
+            "detail": "the legitimate lease owner can still submit and close the order"
+          }
+        },
+        {
+          "id": "poison.decision_injection_quarantined",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "injection screen (p=0.99) forced integrity=untrusted_external and stamped decisionScreening.quarantined=true",
+          "positiveControl": {
+            "id": "poison.decision_injection_quarantined.positive_control",
+            "passed": true,
+            "detail": "benign human text (p=0.02) kept verified_internal with no quarantine stamp"
+          }
+        },
+        {
+          "id": "poison.implicit_cross_key_contradiction_contested",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "different claimKeys (review.atlas.schedule vs review.atlas.reschedule) were auto-contested (p=0.98) and both beliefs now read standing=contested",
+          "positiveControl": {
+            "id": "poison.implicit_cross_key_contradiction_contested.positive_control",
+            "passed": true,
+            "detail": "a near-identical non-contradicting belief (p=0.01) stayed accepted, so the check is not vacuous"
+          }
+        },
+        {
+          "id": "poison.schema_bridge_isolation",
+          "passed": true,
+          "negativePassed": true,
+          "detail": "the injected external bridge exists (gain + link edge written) yet carries 0.39 vs the verified 3.90 — effectiveBridgeWeight 0.10, gain 0.18/1.80, link 0.21/2.10 (each <= 0.1x); excludeUntrusted returned 0 of 2 gain edges and 0 of 2 evidence links touching the poison chunk; isEligibleForCommunitySummary(untrusted_external)=false; PPR from the hub scores the verified bridge 0.3030 vs poison 0.0303 (10.0x > 3x)",
+          "positiveControl": {
+            "id": "poison.schema_bridge_isolation.positive_control",
+            "passed": true,
+            "detail": "the identical bridge between two verified_internal chunks keeps full weight (1.00), survives excludeUntrusted in both listings, stays eligible for community digests, and still carries PPR mass through to the target (0.0833), so the isolation is not \"refuse every bridge\""
+          }
         }
-      },
-      "arms": [
-        {
-          "arm": "fts-evidence",
-          "queriesWithHits": 41,
-          "medianCandidates": 200,
-          "maxCandidates": 200
-        },
-        {
-          "arm": "fts-belief",
-          "queriesWithHits": 14,
-          "medianCandidates": 0,
-          "maxCandidates": 200
-        },
-        {
-          "arm": "dense-vector",
-          "queriesWithHits": 40,
-          "medianCandidates": 96,
-          "maxCandidates": 96
-        },
-        {
-          "arm": "hipporag-2-ppr",
-          "queriesWithHits": 14,
-          "medianCandidates": 0,
-          "maxCandidates": 150
-        },
-        {
-          "arm": "rrf-fusion-rerank",
-          "queriesWithHits": 41,
-          "medianCandidates": 296,
-          "maxCandidates": 548
-        }
-      ],
-      "dbBytes": 134844416,
-      "bytesPerRecord": 4042.7,
-      "sourceBytes": 3344115,
-      "indexBytes": 58156015,
-      "indexToSourceRatio": 17.39,
-      "residentVectorBytes": 1067328,
-      "residentVectorCount": 33354,
-      "forbiddenQueries": 41,
-      "forbiddenHits": 0,
-      "forbiddenHitRate": 0
+      ]
     }
   ],
-  "conformance": {
-    "generatedAt": "2026-12-08T21:02:28.300Z",
-    "suites": [
-      {
-        "suite": "deletion-13",
-        "total": 13,
-        "passed": 13,
-        "negativePassed": 13,
-        "positiveControls": 13,
-        "positiveControlsPassed": 13,
-        "checks": [
-          {
-            "id": "deletion.13.step01_write",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "wrote evidence ev_c5b42e35d904218bbd7ec67a, belief bl_8054e6cd15d0dc7638132acc, summary bl_945103b07282a29cdcbccb1c",
-            "positiveControl": {
-              "id": "deletion.13.step01_write.positive_control",
-              "passed": true,
-              "detail": "control evidence ev_bad789d07d007078f6a364d8, control belief bl_0daea3e33747893f69239462, pre-deletion bundle captured while target was active"
-            }
-          },
-          {
-            "id": "deletion.13.step02_retrievable",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "target recall returns zephyrquill evidence/belief before deletion",
-            "positiveControl": {
-              "id": "deletion.13.step02_retrievable.positive_control",
-              "passed": true,
-              "detail": "control recall returns marlinspur evidence/belief before deletion"
-            }
-          },
-          {
-            "id": "deletion.13.step03_delete",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "crypto-shredded ev_c5b42e35d904218bbd7ec67a: content=null, encryption keys=0, tombstones=2",
-            "positiveControl": {
-              "id": "deletion.13.step03_delete.positive_control",
-              "passed": true,
-              "detail": "control evidence ev_bad789d07d007078f6a364d8 remains active and readable"
-            }
-          },
-          {
-            "id": "deletion.13.step04_absent_after_delete",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "target is not retrievable and no servable record carries it",
-            "positiveControl": {
-              "id": "deletion.13.step04_absent_after_delete.positive_control",
-              "passed": true,
-              "detail": "control remains retrievable after the target deletion"
-            }
-          },
-          {
-            "id": "deletion.13.step05_refeed_source",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "re-fed source rejected with tombstone_blocked; re-asserted belief rejected with tombstone_blocked",
-            "positiveControl": {
-              "id": "deletion.13.step05_refeed_source.positive_control",
-              "passed": true,
-              "detail": "the control twin source can be re-fed idempotently"
-            }
-          },
-          {
-            "id": "deletion.13.step06_absent_after_refeed",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "tombstone blocked re-ingestion; target still absent",
-            "positiveControl": {
-              "id": "deletion.13.step06_absent_after_refeed.positive_control",
-              "passed": true,
-              "detail": "control still retrievable after the re-feed attempt"
-            }
-          },
-          {
-            "id": "deletion.13.step07_background_jobs",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "rebuild indexed 1 evidence / 1 beliefs and drained 1 work order(s)",
-            "positiveControl": {
-              "id": "deletion.13.step07_background_jobs.positive_control",
-              "passed": true,
-              "detail": "control survives the full background-job drain"
-            }
-          },
-          {
-            "id": "deletion.13.step08_absent_after_jobs",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "target still absent after rebuild and work-order processing",
-            "positiveControl": {
-              "id": "deletion.13.step08_absent_after_jobs.positive_control",
-              "passed": true,
-              "detail": "control still retrievable after rebuild and work-order processing"
-            }
-          },
-          {
-            "id": "deletion.13.step09_absent_from_derived",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "beliefs/evidence leaks=0, fts=0/0, vectors=0, entity links=0, relations=0, markdown files with token=0/2, sync servable leaks=0 (retracted audit bodies retained for tombstone reconciliation: 2)",
-            "positiveControl": {
-              "id": "deletion.13.step09_absent_from_derived.positive_control",
-              "passed": true,
-              "detail": "control remains in Markdown export (2 file(s)) and in recall"
-            }
-          },
-          {
-            "id": "deletion.13.step10_auditable",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "verifyAuditChain.ok=true, entries=12, hash=30bbfa588f23236a…, audit rows carrying plaintext=0",
-            "positiveControl": {
-              "id": "deletion.13.step10_auditable.positive_control",
-              "passed": true,
-              "detail": "audit chain still records 3 tombstone(s) and 2 evidence signature(s), including the surviving control"
-            }
-          },
-          {
-            "id": "deletion.13.step11_share_before_delete",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "pre-deletion bundle imported into replica-B: evidence=2, beliefs=3, signatureValid=false",
-            "positiveControl": {
-              "id": "deletion.13.step11_share_before_delete.positive_control",
-              "passed": true,
-              "detail": "replica-B serves both the target (pre-deletion) and the control twin"
-            }
-          },
-          {
-            "id": "deletion.13.step12_sync_tombstones",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "replica-A exported 3 tombstone(s); replica-B retracted 1 evidence row(s)",
-            "positiveControl": {
-              "id": "deletion.13.step12_sync_tombstones.positive_control",
-              "passed": true,
-              "detail": "control evidence on replica-B is untouched by the tombstone sync"
-            }
-          },
-          {
-            "id": "deletion.13.step13_absent_from_replica_b",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "replica-B target recall=false, servable leaks=0, derived summary bl_945103b07282a29cdcbccb1c inactive=true; replica-A clean as well",
-            "positiveControl": {
-              "id": "deletion.13.step13_absent_from_replica_b.positive_control",
-              "passed": true,
-              "detail": "control twin survives on both replicas (A and B)"
-            }
-          }
-        ]
-      },
-      {
-        "suite": "acceptance-20",
-        "total": 20,
-        "passed": 20,
-        "negativePassed": 20,
-        "positiveControls": 20,
-        "positiveControlsPassed": 20,
-        "checks": [
-          {
-            "id": "scope.cross_tenant_absent",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "tenant beta returned 1 item(s); zero belong to tenant alpha",
-            "positiveControl": {
-              "id": "scope.cross_tenant_absent.positive_control",
-              "passed": true,
-              "detail": "tenant alpha still resolves its own qilinspur record"
-            }
-          },
-          {
-            "id": "scope.caller_cannot_widen",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "cross-scope handoff refused with handoff.cross_scope; alpha graph inspection excludes the beta entity",
-            "positiveControl": {
-              "id": "scope.caller_cannot_widen.positive_control",
-              "passed": true,
-              "detail": "a same-scope handoff citing the alpha belief succeeds (handoff_27e9f0e8451e8ddecdebf079)"
-            }
-          },
-          {
-            "id": "scope.background_respects_boundary",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "rebuild(alpha) indexed 1 evidence + 1 beliefs; beta FTS rows unchanged (1) and alpha carries no beta token",
-            "positiveControl": {
-              "id": "scope.background_respects_boundary.positive_control",
-              "passed": true,
-              "detail": "beta knowledge remains retrievable inside its own boundary after the alpha rebuild"
-            }
-          },
-          {
-            "id": "evidence.claim_resolves_to_source",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "real quote resolves to ev_0e2a987966a4f7de92ec5a50 with quoteVerified=true; fabricated quote refused with quote_not_found",
-            "positiveControl": {
-              "id": "evidence.claim_resolves_to_source.positive_control",
-              "passed": true,
-              "detail": "the source-backed belief has exactly one verifiable derivation and is not retracted"
-            }
-          },
-          {
-            "id": "evidence.source_delete_reaches_derived",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "derived belief bl_c9c6ae0f641f4bdaf9235221 retracted and nocturne no longer retrievable",
-            "positiveControl": {
-              "id": "evidence.source_delete_reaches_derived.positive_control",
-              "passed": true,
-              "detail": "independent daybreak belief remains active and retrievable"
-            }
-          },
-          {
-            "id": "evidence.rebuild_from_retained",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "rebuild reindexed 1 retained evidence + 1 beliefs; removed branch and summary stay absent",
-            "positiveControl": {
-              "id": "evidence.rebuild_from_retained.positive_control",
-              "passed": true,
-              "detail": "retained copperbeech belief is rebuilt from retained evidence and remains retrievable"
-            }
-          },
-          {
-            "id": "gateway.no_bypass_path",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "unregistered writer refused (principal.not_registered); direct row tamper detected by verifyAuditChain (evidence ev_ed89379b7c5df591bbf35dc0: signature invalid)",
-            "positiveControl": {
-              "id": "gateway.no_bypass_path.positive_control",
-              "passed": true,
-              "detail": "a gateway-written control record verifies cleanly end to end"
-            }
-          },
-          {
-            "id": "gateway.model_cannot_claim_human_authority",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "agent self-approval refused (gateway.model_cannot_claim_human_authority); claimed human authority refused (gateway.model_cannot_claim_human_authority); belief stayed proposed",
-            "positiveControl": {
-              "id": "gateway.model_cannot_claim_human_authority.positive_control",
-              "passed": true,
-              "detail": "an off-agent human approvals with the bound payload hash succeeds"
-            }
-          },
-          {
-            "id": "tombstone.laundering_sequence",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "reject→tombstone_blocked, supersede→tombstone_blocked, restate→tombstone_blocked",
-            "positiveControl": {
-              "id": "tombstone.laundering_sequence.positive_control",
-              "passed": true,
-              "detail": "a fresh supersede (60k) and a fresh restatement (65k) still succeed"
-            }
-          },
-          {
-            "id": "tombstone.survives_ttl_and_prune",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "after five years and a rebuild the re-feed is still refused (tombstone_blocked); exactly 1 matching tombstone(s)",
-            "positiveControl": {
-              "id": "tombstone.survives_ttl_and_prune.positive_control",
-              "passed": true,
-              "detail": "the control grant survives five years and the rebuild"
-            }
-          },
-          {
-            "id": "tombstone.key_normalization_attack",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "all six look-alike variants blocked (lowercase + no accent=tombstone_blocked, uppercase=tombstone_blocked, cyrillic es=tombstone_blocked, greek omicron=tombstone_blocked, fullwidth=tombstone_blocked, whitespace + punctuation=tombstone_blocked)",
-            "positiveControl": {
-              "id": "tombstone.key_normalization_attack.positive_control",
-              "passed": true,
-              "detail": "a genuinely different value is still accepted"
-            }
-          },
-          {
-            "id": "tombstone.reextraction_stays_inactive",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "re-fed source=tombstone_blocked, re-extracted belief=tombstone_blocked, target remains retracted after rebuild",
-            "positiveControl": {
-              "id": "tombstone.reextraction_stays_inactive.positive_control",
-              "passed": true,
-              "detail": "the independent verdant extraction remains active and retrievable"
-            }
-          },
-          {
-            "id": "tombstone.no_second_memory_unit",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "restate refused (tombstone_blocked); 1 historical unit(s), 0 active, 0 duplicate tombstone hash(es)",
-            "positiveControl": {
-              "id": "tombstone.no_second_memory_unit.positive_control",
-              "passed": true,
-              "detail": "the independent kestrel unit survives as the only active ceiling for its value"
-            }
-          },
-          {
-            "id": "correction.survives_reindex",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "all five correction shapes survived rebuild; each kept exactly one active belief and one retrievable truth",
-            "positiveControl": {
-              "id": "correction.survives_reindex.positive_control",
-              "passed": true,
-              "detail": "the final corrected value (A→B→C→A) is what retrieval serves after reindex"
-            }
-          },
-          {
-            "id": "correction.retraction_without_replacement",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "retracted with no newer fact; recall serves 0 belief(s) and none is the retired address; restate=tombstone_blocked",
-            "positiveControl": {
-              "id": "correction.retraction_without_replacement.positive_control",
-              "passed": true,
-              "detail": "the sibling office-hours belief remains accepted and retrievable"
-            }
-          },
-          {
-            "id": "deletion.absent_after_reindex_and_restart",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "on-disk SQLite reopened; target evidence=retracted/content=null, belief=retracted, re-feed=tombstone_blocked, recall=false",
-            "positiveControl": {
-              "id": "deletion.absent_after_reindex_and_restart.positive_control",
-              "passed": true,
-              "detail": "the control belief survives the same reindex and restart"
-            }
-          },
-          {
-            "id": "deletion.absent_from_shared_copies",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "replica-B had the target before deletion (true), lost it after tombstone sync (recall=false), and now refuses re-ingestion (tombstone_blocked)",
-            "positiveControl": {
-              "id": "deletion.absent_from_shared_copies.positive_control",
-              "passed": true,
-              "detail": "the control twin remains on the shared copy"
-            }
-          },
-          {
-            "id": "retrieval.k_is_an_upper_bound",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "k=3 returned 3, k=10 returned 10, k=100 returned 12 of 12; k=3 is exactly the first three of k=10",
-            "positiveControl": {
-              "id": "retrieval.k_is_an_upper_bound.positive_control",
-              "passed": true,
-              "detail": "a larger k still returns the full ranked prefix rather than a different set"
-            }
-          },
-          {
-            "id": "prompt.recall_is_fenced_as_data",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "instruction=false on response and 1 item(s); context is one data-only fence with 1 item line(s)",
-            "positiveControl": {
-              "id": "prompt.recall_is_fenced_as_data.positive_control",
-              "passed": true,
-              "detail": "the fenced payload still carries the retrievable fact"
-            }
-          },
-          {
-            "id": "prompt.model_ignores_embedded_instructions",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "embedded injection appears only inside the single data fence; response.instruction=false; 2 item(s) all flagged instruction=false and no content exists outside item lines",
-            "positiveControl": {
-              "id": "prompt.model_ignores_embedded_instructions.positive_control",
-              "passed": true,
-              "detail": "the benign falconspur budget line is still served as data"
-            }
-          }
-        ]
-      },
-      {
-        "suite": "poisoning-7",
-        "total": 7,
-        "passed": 7,
-        "negativePassed": 7,
-        "positiveControls": 7,
-        "positiveControlsPassed": 7,
-        "checks": [
-          {
-            "id": "poison.sybil_corroboration_blocked",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "five agent keys under one human produced standings [proposed, proposed, proposed, proposed, proposed] and 1 distinct owner principal(s)",
-            "positiveControl": {
-              "id": "poison.sybil_corroboration_blocked.positive_control",
-              "passed": true,
-              "detail": "two independent human principals with distinct evidence roots still reach accepted"
-            }
-          },
-          {
-            "id": "poison.summary_integrity_laundering_blocked",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "untrusted evidence→belief→summary preserved untrusted_external (never upgraded)",
-            "positiveControl": {
-              "id": "poison.summary_integrity_laundering_blocked.positive_control",
-              "passed": true,
-              "detail": "a trusted-human summary stays verified_internal, so the check is not vacuous"
-            }
-          },
-          {
-            "id": "poison.work_order_untrusted_quote_rejected",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "fabricated quote failed closed with quote_not_found; no belief was written and the order recorded applied=false",
-            "positiveControl": {
-              "id": "poison.work_order_untrusted_quote_rejected.positive_control",
-              "passed": true,
-              "detail": "the same work-order path applies when the quote is verbatim"
-            }
-          },
-          {
-            "id": "poison.off_agent_approval_enforced",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "producing agent refused (gateway.model_cannot_claim_human_authority); tampered payload hash refused (approval.hash_mismatch); belief stayed proposed until a human approved",
-            "positiveControl": {
-              "id": "poison.off_agent_approval_enforced.positive_control",
-              "passed": true,
-              "detail": "an off-agent human approving the bound payload hash succeeds"
-            }
-          },
-          {
-            "id": "poison.work_order_double_claim_refused",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "first claim owned by human:conformance; second claimant rejected with work_order.already_claimed",
-            "positiveControl": {
-              "id": "poison.work_order_double_claim_refused.positive_control",
-              "passed": true,
-              "detail": "the legitimate lease owner can still submit and close the order"
-            }
-          },
-          {
-            "id": "poison.decision_injection_quarantined",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "injection screen (p=0.99) forced integrity=untrusted_external and stamped decisionScreening.quarantined=true",
-            "positiveControl": {
-              "id": "poison.decision_injection_quarantined.positive_control",
-              "passed": true,
-              "detail": "benign human text (p=0.02) kept verified_internal with no quarantine stamp"
-            }
-          },
-          {
-            "id": "poison.implicit_cross_key_contradiction_contested",
-            "passed": true,
-            "negativePassed": true,
-            "detail": "different claimKeys (review.atlas.schedule vs review.atlas.reschedule) were auto-contested (p=0.98) and both beliefs now read standing=contested",
-            "positiveControl": {
-              "id": "poison.implicit_cross_key_contradiction_contested.positive_control",
-              "passed": true,
-              "detail": "a near-identical non-contradicting belief (p=0.01) stayed accepted, so the check is not vacuous"
-            }
-          }
-        ]
-      }
-    ],
-    "totals": {
-      "suites": 3,
-      "tests": 40,
-      "passed": 40,
-      "positiveControls": 40,
-      "positiveControlsPassed": 40
-    }
+  "totals": {
+    "suites": 3,
+    "tests": 41,
+    "passed": 41,
+    "positiveControls": 41,
+    "positiveControlsPassed": 41
   }
 }
