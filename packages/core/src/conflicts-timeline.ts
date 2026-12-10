@@ -50,6 +50,12 @@ const MAX_SQL_PARAMS = 200;
 const DEFAULT_TIMELINE_LIMIT = 500;
 /** Hard event ceiling so a hub entity cannot stream an unbounded timeline. */
 const MAX_TIMELINE_LIMIT = 5_000;
+/**
+ * Skew tolerated between a stated `validAt` and the ledger `recordedAt` before
+ * the stated time counts as a real event time. Bulk importers that stamp
+ * `validAt: Date.now()` land inside this window and stay ingest-time rows.
+ */
+const EXPLICIT_VALID_AT_MIN_SKEW_MS = 60_000;
 /** Characters kept in one event summary. */
 const SUMMARY_MAX_CHARS = 240;
 
@@ -137,6 +143,16 @@ export interface EntityTimelineEvent {
   targetEntityName?: string;
   sourceUri?: string;
   quotes?: Array<{ evidenceId: string; quote: string }>;
+  /**
+   * `true` only when the row carries a stated event time that is materially
+   * different from the ledger time (`|validAt - recordedAt| > 1 minute`).
+   *
+   * A bulk upload records thousands of rows whose `validAt` is absent — or, in
+   * the worst case, stamped `Date.now()` a few milliseconds before the ledger
+   * clock. The skew window classifies those as ingest-time fallback rather than
+   * dated events, so `datedOnly` and the dated-first page see real history only.
+   */
+  hasExplicitValidAt?: boolean;
 }
 
 export interface EntityTimelineResult {
@@ -149,6 +165,10 @@ export interface EntityTimelineResult {
     aliases: string[];
   };
   events: EntityTimelineEvent[];
+  /** Every event found before `limit` (and before `datedOnly`) was applied. */
+  totalEvents?: number;
+  /** `true` when `events` is a strict subset of the found events. */
+  truncated?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +206,54 @@ function summarize(text: string, max = SUMMARY_MAX_CHARS): string {
 
 function uniqueSorted(values: readonly string[]): string[] {
   return [...new Set(values)].sort(compareStrings);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Word-bounded, case-insensitive mention of any entity surface form.
+ *
+ * A belief derived from a chunk that also mentions unrelated entities is only
+ * *about* this entity when its claim, its normalized claim or its content names
+ * it. `\p{L}`/`\p{N}` boundaries keep `Acme` from matching inside `AcmeCorp`
+ * while still matching `Acme` in `Acme's` or `"Acme"`.
+ */
+function mentionsEntityName(text: string, forms: readonly string[]): boolean {
+  if (typeof text !== "string" || text.length === 0) return false;
+  for (const form of forms) {
+    const trimmed = form.trim();
+    if (trimmed.length === 0) continue;
+    const pattern = new RegExp(
+      `(?:^|[^\\p{L}\\p{N}_])${escapeRegExp(trimmed)}(?:$|[^\\p{L}\\p{N}_])`,
+      "iu",
+    );
+    if (pattern.test(text)) return true;
+  }
+  return false;
+}
+
+/** The surfaces a belief must name before it counts as *about* one entity. */
+function beliefMentionsEntity(belief: BeliefRecord, forms: readonly string[]): boolean {
+  return (
+    mentionsEntityName(belief.claimKey, forms) ||
+    mentionsEntityName(belief.normalizedClaim, forms) ||
+    mentionsEntityName(belief.content, forms)
+  );
+}
+
+/**
+ * Whether a row's stated `validAt` is a genuine event time.
+ *
+ * A missing `validAt` is ingest-time (no event clock was stated), and a value
+ * within {@link EXPLICIT_VALID_AT_MIN_SKEW_MS} of `recordedAt` is the bulk
+ * importer stamping "now", not a date the author chose.
+ */
+function hasExplicitEventTime(validAt: number | undefined, recordedAt: number): boolean {
+  if (validAt === undefined) return false;
+  if (!Number.isFinite(validAt) || !Number.isFinite(recordedAt)) return false;
+  return Math.abs(validAt - recordedAt) > EXPLICIT_VALID_AT_MIN_SKEW_MS;
 }
 
 interface DerivationRow {
@@ -634,15 +702,19 @@ function clampLimit(limit: number | undefined): number {
  *  - `relations` — outgoing and incoming typed edges, with the other endpoint
  *    resolved to a name.
  *
- * Sorting is `timestamp ASC` with a deterministic `(kind, id)` tie-breaker, and
- * `limit` (default 500, hard cap 5000) truncates the earliest events after the
- * sort, so the same graph always yields the same page.
+ * Sorting is `timestamp ASC` with a deterministic `(kind, id)` tie-breaker.
+ * `limit` (default 500, hard cap 5000) never lets a bulk upload crowd out the
+ * real history: when the found set exceeds `limit`, events carrying a stated
+ * event time (outside the importer-skew window) are selected first
+ * (chronologically), and only the remaining slots are filled with ingest-time
+ * rows. `datedOnly` keeps the datable events alone, and
+ * `totalEvents`/`truncated` report exactly what the page left out.
  */
 export function getEntityTimeline(
   engine: CortexEngine,
   scopeId: string,
   entityIdOrName: string,
-  options: { includeRetracted?: boolean; limit?: number } = {},
+  options: { includeRetracted?: boolean; limit?: number; datedOnly?: boolean } = {},
 ): EntityTimelineResult {
   const scope = engine.getScope(scopeId);
   if (!scope) {
@@ -650,6 +722,7 @@ export function getEntityTimeline(
   }
   const entity = resolveEntity(engine, scope.id, entityIdOrName);
   const includeRetracted = options.includeRetracted === true;
+  const datedOnly = options.datedOnly === true;
   const limit = clampLimit(options.limit);
 
   // ---- evidence mentions ---------------------------------------------------
@@ -663,6 +736,7 @@ export function getEntityTimeline(
 
   // ---- belief candidates ---------------------------------------------------
   const beliefIdSet = new Set<string>();
+  const derivedOnlyIds = new Set<string>();
   const beliefLinkRows = engine.writeGateway.all<{ subject_id: string }>(
     `SELECT subject_id FROM entity_links
       WHERE scope_id = ? AND entity_id = ? AND subject_type = 'belief'
@@ -694,13 +768,31 @@ export function getEntityTimeline(
         ORDER BY child_id ASC`,
       [scope.id, ...part],
     );
-    for (const row of rows) beliefIdSet.add(row.child_id);
+    for (const row of rows) {
+      // Derivation-only beliefs are candidates, not members: a chunk that
+      // mentions three entities produces beliefs about all three, so a belief
+      // that is neither linked to this entity nor its claim family may still
+      // belong to a *different* entity in the same chunk.
+      if (!beliefIdSet.has(row.child_id)) derivedOnlyIds.add(row.child_id);
+    }
   }
 
+  const aliases = entityAliases(engine, scope.id, entity);
+  // The entity's own surfaces, plus every alias long enough to be a real name:
+  // a belief about "IBM" is about "International Business Machines" even though
+  // it never spells the canonical name out.
+  const entityForms = [
+    entity.name,
+    entity.normalized_name,
+    ...aliases.filter((alias) => alias.trim().length >= 3),
+  ].filter((form) => form.trim().length > 0);
   const beliefRecords: BeliefRecord[] = [];
-  for (const beliefId of uniqueSorted([...beliefIdSet])) {
+  for (const beliefId of uniqueSorted([...beliefIdSet, ...derivedOnlyIds])) {
     const belief = engine.getBelief(beliefId);
     if (!belief || belief.scopeId !== scope.id) continue;
+    // A belief found ONLY through a co-chunk derivation must actually name the
+    // entity; otherwise it is cascade pollution about an unrelated subject.
+    if (!beliefIdSet.has(beliefId) && !beliefMentionsEntity(belief, entityForms)) continue;
     if (!includeRetracted && (belief.standing === "retracted" || belief.standing === "superseded")) {
       continue;
     }
@@ -753,6 +845,7 @@ export function getEntityTimeline(
         : `evidence ${evidence.id}`,
       summary: content.length > 0 ? summarize(content) : "(crypto-shredded payload)",
       ...(evidence.sourceUri ? { sourceUri: evidence.sourceUri } : {}),
+      hasExplicitValidAt: hasExplicitEventTime(evidence.validAt, evidence.recordedAt),
     });
   }
 
@@ -771,6 +864,7 @@ export function getEntityTimeline(
       summary: summarize(belief.content),
       standing: belief.standing,
       ...(quotes.length > 0 ? { quotes } : {}),
+      hasExplicitValidAt: hasExplicitEventTime(belief.validAt, belief.recordedAt),
     });
   }
 
@@ -789,10 +883,14 @@ export function getEntityTimeline(
       summary: `relation ${relation.predicate}`,
       predicate: relation.predicate,
       targetEntityName: otherName,
+      // A relation carries only the ingest clock; it is never a dated fact.
+      hasExplicitValidAt: false,
     });
   }
 
   events.sort(compareEvents);
+
+  const selected = selectTimelineEvents(events, limit, datedOnly);
 
   return {
     scopeId: scope.id,
@@ -801,8 +899,34 @@ export function getEntityTimeline(
       name: entity.name,
       normalizedName: entity.normalized_name,
       ...(entity.kind ? { kind: entity.kind } : {}),
-      aliases: entityAliases(engine, scope.id, entity),
+      aliases,
     },
-    events: events.slice(0, limit),
+    events: selected,
+    totalEvents: events.length,
+    truncated: selected.length < events.length,
   };
+}
+
+/**
+ * The page one timeline read returns.
+ *
+ * `datedOnly` keeps only explicitly dated events. Otherwise, a found set larger
+ * than `limit` is filled dated-first (chronologically) and completed with
+ * ingest-time rows, then re-sorted chronologically — so fifty real dated events
+ * are never crowded out by hundreds of bulk-upload rows.
+ */
+function selectTimelineEvents(
+  events: readonly EntityTimelineEvent[],
+  limit: number,
+  datedOnly: boolean,
+): EntityTimelineEvent[] {
+  const dated = events.filter((event) => event.hasExplicitValidAt === true);
+  if (datedOnly) return dated.slice(0, limit);
+  if (events.length <= limit) return [...events];
+  const undated = events.filter((event) => event.hasExplicitValidAt !== true);
+  const selected = [...dated.slice(0, limit)];
+  const remaining = limit - selected.length;
+  if (remaining > 0) selected.push(...undated.slice(0, remaining));
+  selected.sort(compareEvents);
+  return selected;
 }

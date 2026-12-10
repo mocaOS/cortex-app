@@ -150,6 +150,12 @@ export function requiredRoleForHttp(method: string, path: string): ApiKeyRole {
   }
   if (/^\/v1\/graph\/entity\/[^/]+\/timeline$/u.test(route)) return "read";
 
+  // One evidence record (`/v1/evidence/:id`) or one document's chunks: pure
+  // observation, so a `read` key suffices (and is required, never weaker).
+  if (route === "/v1/evidence" || route.startsWith("/v1/evidence/")) {
+    return verb === "GET" || verb === "HEAD" ? "read" : "write";
+  }
+
   // A TTL/pin sweep retracts records: `write`.
   if (route === "/v1/prune") return "write";
 
@@ -203,6 +209,7 @@ const MCP_TOOL_ROLES: Record<string, ApiKeyRole> = {
   // tool-level rung is the strictest action in `MCP_TOOL_ACTION_ROLES`.
   cortex_conflicts: "write",
   cortex_entity_timeline: "read",
+  cortex_evidence: "read",
   cortex_deletion_cert: "read",
   cortex_prune: "write",
 };
