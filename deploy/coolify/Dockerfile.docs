@@ -22,7 +22,8 @@
 # ranges for `react` / `react-dom` / `mermaid`; the parent monorepo lockfile
 # (bun.lock) does not apply to an npm install of this workspace member. The
 # install layer is cached on apps/docs/package.json, so a page edit never
-# re-resolves dependencies, and `node:22-alpine` pins the runtime. Committing an
+# re-resolves dependencies, and `node:22-alpine` tracks the Node 22 line (a
+# floating minor tag, so re-pull it deliberately). Committing an
 # apps/docs/package-lock.json is the remaining hardening step for byte-identical
 # rebuilds across machines.
 #

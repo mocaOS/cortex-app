@@ -262,6 +262,10 @@ workspace manifest matches it — so a mismatch fails before anything is publish
 | `package.json` (root, reference) | `version` |
 | `apps/docs/package.json` | `version` |
 | `packages/sdk-python/pyproject.toml` | `version` in PEP 440 form: npm `2.0.0-alpha.1` → `2.0.0a1`, GA `2.0.0` → `2.0.0` |
+| `packages/sdk-python/cortex_memory/client.py` | `SDK_VERSION` — must equal the same PEP 440 version |
+
+The workflow refuses to publish when the tag, `pyproject.toml`, `SDK_VERSION` and the built wheel disagree,
+so a half-finished bump cannot reach immutable PyPI.
 
 Commit (`chore(release): 2.0.0`), push, and let §1 run green on that commit **before** tagging.
 
@@ -272,9 +276,9 @@ gh workflow run release-packages.yml -f dry_run=true
 gh run watch
 ```
 
-`dry_run` defaults to `true`. The dry run executes `verify-gates`, packs and smoke-tests the five
-tarballs, builds the wheel in a clean venv and runs the SDK suite against it — and publishes nothing. A
-`workflow_dispatch` never publishes, not even with `dry_run: false`: npm and PyPI publish only on a tag push.
+`dry_run` defaults to `true` and is informational: a `workflow_dispatch` run is **always** a dry run — it
+executes `verify-gates`, packs and smoke-tests the five tarballs, builds the wheel in a clean venv and runs
+the SDK suite against it, and publishes nothing. npm and PyPI publish only on a tag push.
 
 ### 3.3 Cut the tag
 
@@ -295,8 +299,9 @@ The tag push starts `.github/workflows/release-packages.yml`:
    The dist-tag is derived from the packed version, never from the branch, so an alpha cannot move `latest`.
    The job then re-reads the registry and asserts every package resolves to the published version.
 3. `pypi-package` — builds the wheel in a clean venv, installs it into a second clean venv with
-   `--no-deps`, import-checks all six modules, runs the SDK suite, and publishes with
-   `pypa/gh-action-pypi-publish@release/v1` (trusted publishing over OIDC).
+   `--no-deps`, import-checks all six modules, runs the SDK suite, asserts that `${GITHUB_REF_NAME#v}`
+   (rendered in PEP 440) equals `pyproject.toml`, `SDK_VERSION` and the built wheel filename, and only then
+   publishes with `pypa/gh-action-pypi-publish@release/v1` (trusted publishing over OIDC).
 
 Repository configuration required once:
 
@@ -330,9 +335,14 @@ immutable: a bad wheel means a new version and a new tag, never `--force`/delete
 
 ### 3.5 Partial publish (npm only)
 
-If npm failed after `core` landed, publishing is resumable: re-run the same tag's `npm-packages` job from
-the Actions UI (or `gh run rerun <run-id> --failed`). If the tag itself was wrong, cut the next version —
-the workflow re-derives everything from the tag.
+If npm failed after `core` landed, publishing is genuinely resumable: the publish loop skips any package
+whose exact version already resolves on the registry (`npm view "$name@$version" version`), so re-running the
+same tag's `npm-packages` job from the Actions UI (or `gh run rerun <run-id> --failed`) publishes only what is
+still missing instead of failing on `E409`. The `Verify the registry serves what was published` step then
+proves every package resolves before the job is green.
+
+PyPI is different: a version is immutable, so a partially published PyPI release cannot be resumed. Fix the
+wheel, bump the version, and cut the next tag.
 
 ---
 
@@ -345,9 +355,9 @@ serves the v2 site built by `deploy/coolify/Dockerfile.docs`.
 2. **Point the Coolify resource at the Dockerfile.** Build pack: Dockerfile. Dockerfile location:
    `deploy/coolify/Dockerfile.docs`. Branch/commit: the promoted `main` commit (or the release tag).
    Build argument `DOCS_URL=https://docs.cortex.eco`. Port `80`. Healthcheck path `/healthz`.
-   The `apps/docs/nixpacks.toml` path stays valid for nixpacks deploys, but the Dockerfile is the
-   deterministic one: pinned `node:22-alpine` builder, pinned `nginx:1.27-alpine` runtime, no build-time
-   package fetching from an unpinned overlay.
+   The `apps/docs/nixpacks.toml` path stays valid for nixpacks deploys, but the Dockerfile is the supported
+   one: two stages, floating major/minor base images (`node:22-alpine`, `nginx:1.27-alpine`) and no
+   build-time package fetching from an unpinned overlay.
 3. **Deploy, then verify in this order:**
 
 ```bash
@@ -357,11 +367,12 @@ curl -fsS https://docs.cortex.eco/llms.txt | head -5
 curl -fsS https://docs.cortex.eco/sitemap.xml | grep -o 'https://docs.cortex.eco/[^<]*' | head
 ```
 
-No artefact may carry a `localhost` or `127.0.0.1` origin. `DOCS_URL` is what the nav's absolute
+No artefact may carry a `http://localhost:3000` / loopback **site** origin (`http://127.0.0.1:8787` daemon
+calls inside quickstart examples are legitimate and expected). `DOCS_URL` is what the nav's absolute
 `llms.txt` / `llms-full.txt` links and the client bundle are built from (`http://localhost:3000` if it is
 unset), while the sitemap host is the hardcoded `sitemap.siteUrl` in `apps/docs/zudoku.config.tsx`. Check
-both: the delivered HTML/JS contains no loopback origin, and every sitemap `<loc>` uses the production host.
-`llms.txt` / `llms-full.txt` themselves are regenerated from the page sources on every build.
+both: the delivered HTML/JS contains no loopback site origin, and every sitemap `<loc>` uses the production
+host. `llms.txt` / `llms-full.txt` themselves are regenerated from the page sources on every build.
 
 4. **Run the live validator against the deployed site:**
 
@@ -369,9 +380,10 @@ both: the delivered HTML/JS contains no loopback origin, and every sitemap `<loc
 DOCS_URL=https://docs.cortex.eco node apps/docs/scripts/validate-docs.mjs --live --root .
 ```
 
-`--live` fails closed when `DOCS_URL` is unset (exit 3) and otherwise asserts that `/llms.txt` is reachable,
-at least 200 bytes and mentions every nav path, and that `/llms-full.txt` is at least 50 KB. Run the offline
-checks in the same invocation so the deployed shape is compared to the same source (`--root .`).
+`--live` fails closed when `DOCS_URL` is unset (exit 1: the missing variable is itself a failed check) and
+otherwise asserts that `/llms.txt` is reachable, at least 200 bytes and mentions every nav path, and that
+`/llms-full.txt` is at least 50 KB. Run the offline checks in the same invocation so the deployed shape is
+compared to the same source (`--root .`).
 
 5. **Sample a handful of routes** for the real reader path — `/`, `/quickstart`, `/installation`,
    `/guides/mcp-server`, `/api` — and confirm the OpenAPI reference renders (the schema is inlined from

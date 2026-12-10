@@ -12,8 +12,9 @@ name: release-packages
 # Least privilege: `contents: read` plus the OIDC token. npm publishes with an
 # automation token (NPM_TOKEN, scope `@mocaos`) and `--provenance` over OIDC;
 # PyPI publishes with OIDC Trusted Publishing and no stored credential at all.
-# Publishing only ever happens on a tag push: a manual dispatch is a pure dry
-# run (build + pack + smoke), even with `dry_run: false`.
+# Publishing only ever happens on a tag push. A manual dispatch — the only other
+# trigger — is ALWAYS a dry run (build + pack + smoke) and never publishes, so
+# the `dry_run` input is informational and defaults to `true`.
 
 "on":
   push:
@@ -22,7 +23,7 @@ name: release-packages
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Build + smoke only (skip npm and PyPI publish)"
+        description: "Informational: a manual run is ALWAYS a dry run (build + smoke), never a publish"
         required: false
         default: true
         type: boolean
@@ -204,6 +205,12 @@ jobs:
             dir="$pack_root/packages/$short"
             test -f "$dir/package.json" || { echo "::error::missing staged package $short" >&2; exit 1; }
             name="$(node -p 'require(process.argv[1]).name' "$dir/package.json")"
+            # Resumability: a re-run of a partially completed tag job publishes
+            # only what is still missing instead of failing on E409.
+            if npm view "$name@$version" version >/dev/null 2>&1; then
+              echo "--- $name@$version already on the registry — skipping ---"
+              continue
+            fi
             echo "--- npm publish $name@$version ---"
             ( cd "$dir" && npm publish --access public --provenance --tag "$dist_tag" )
           done
@@ -284,6 +291,60 @@ jobs:
           set -euo pipefail
           "$RUNNER_TEMP/verify-venv/bin/python" -m unittest discover \
             -s packages/sdk-python/tests -p 'test_*.py' -v
+
+      # PyPI versions are immutable, so the tag is the single source of truth:
+      # a stale pyproject.toml or SDK_VERSION must never reach the registry.
+      - name: Assert the wheel version matches the tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          tag = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          match = re.fullmatch(r"(\d+\.\d+\.\d+)(?:-([a-zA-Z]+)\.?(\d+))?", tag)
+          if match is None:
+              sys.exit(f"tag {tag!r} is not a semver release version")
+          base, label, number = match.groups()
+          labels = {"alpha": "a", "beta": "b", "rc": "rc"}
+          if label is None:
+              expected = base
+          elif label.lower() in labels:
+              expected = f"{base}{labels[label.lower()]}{number}"
+          else:
+              sys.exit(f"unsupported prerelease label {label!r} in tag {tag!r}")
+
+          declared = tomllib.loads(
+              pathlib.Path("packages/sdk-python/pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
+          runtime = re.search(
+              r'^SDK_VERSION = "([^"]+)"$',
+              pathlib.Path("packages/sdk-python/cortex_memory/client.py").read_text(encoding="utf-8"),
+              re.MULTILINE,
+          )
+          if runtime is None:
+              sys.exit("SDK_VERSION not found in packages/sdk-python/cortex_memory/client.py")
+
+          wheels = sorted(pathlib.Path(os.environ["RUNNER_TEMP"], "dist").glob("*.whl"))
+          if not wheels:
+              sys.exit("no wheel was built")
+
+          failures = []
+          if declared != expected:
+              failures.append(f"pyproject.toml version {declared} != {expected}")
+          if runtime.group(1) != expected:
+              failures.append(f"SDK_VERSION {runtime.group(1)} != {expected}")
+          for wheel in wheels:
+              if f"-{expected}-" not in wheel.name:
+                  failures.append(f"wheel {wheel.name} does not carry {expected}")
+          if failures:
+              sys.exit("tag/version mismatch: " + "; ".join(failures))
+          print(f"tag {tag} -> PEP 440 {expected}: pyproject.toml, SDK_VERSION and {wheels[0].name} agree")
+          PY
 
       # PyPI trusted publishing (OIDC). Strictly tag-gated: a manual dispatch is
       # a dry run, and re-publishing an existing version is always a new tag.
