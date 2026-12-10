@@ -14,4 +14,33 @@ export {
   LocalCortexClient,
 } from "./local.ts";
 export { CortexHttpClient, CortexHttpError } from "./http.ts";
+export {
+  asCortexProfile,
+  CortexProfileFacade,
+  DEFAULT_PROFILE_BASE_DIR,
+  openCortexProfile,
+  PROFILE_SCOPE_PREFIX,
+  profileScopeId,
+  sanitizeProfileName,
+} from "./facade.ts";
+export {
+  buildCortexContextBlock,
+  CORTEX_MEMORY_POLICY,
+  CORTEX_MEMORY_POLICY_COMPACT,
+  createCortexTools,
+} from "./ai-sdk.ts";
+export type {
+  CortexContextSource,
+  CortexForgetToolArgs,
+  CortexForgetToolResult,
+  CortexJsonSchemaProperty,
+  CortexRecallToolArgs,
+  CortexRecallToolResult,
+  CortexRememberToolArgs,
+  CortexRememberToolResult,
+  CortexToolDefinition,
+  CortexToolkit,
+  CortexToolSchema,
+  CreateCortexToolsOptions,
+} from "./ai-sdk.ts";
 export * from "./types.ts";

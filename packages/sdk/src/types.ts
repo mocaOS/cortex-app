@@ -130,8 +130,10 @@ import type {
   GraphNeighborhoodResult,
   PrincipalKeypair,
   PrincipalKind,
+  RecallItem,
   RecallRequest,
   RecallResponse,
+  RecallStats,
   Reranker,
   ReembedProgress,
   ScopeDocumentsOptions,
@@ -212,6 +214,132 @@ export interface CortexHttpOptions {
 
 /** Minimal fetch shape the remote client depends on. */
 export type HttpFetch = (input: string, init?: RequestInit) => Promise<Response>;
+
+/**
+ * Options for a profile — the durable-by-default facade over one
+ * `scope:profile:<name>` scope.
+ *
+ * `openCortexProfile()` reads `dbPath`/`baseDir` and always opens a durable
+ * SQLite file unless a pre-opened `db` is supplied. `client.profile()` reuses
+ * the client's existing storage, so only `scopeId` applies there.
+ */
+export interface ProfileOptions extends Omit<LocalCortexOptions, "dbPath" | "scopeId"> {
+  /** Explicit SQLite path. Takes precedence over `baseDir`. */
+  dbPath?: string;
+  /** Directory holding profile databases. Defaults to `~/.cortex/profiles`. */
+  baseDir?: string;
+  /** Explicit scope id. Defaults to `scope:profile:<sanitized-name>`. */
+  scopeId?: string;
+}
+
+/** Alias used by the one-line `openCortexProfile()` entry point. */
+export type OpenProfileOptions = ProfileOptions;
+
+/** Options for `CortexProfile.remember()`. */
+export interface ProfileRememberOptions {
+  /** Document title stamped into evidence metadata. */
+  title?: string;
+  /** Source URI for the evidence row, when the caller wants document grouping. */
+  sourceUri?: string;
+  /** When set, also asserts a quote-verified belief under this claim key. */
+  claimKey?: string;
+  /** Validity timestamp for the evidence (and the derived belief). */
+  validAt?: number;
+  /** Extra evidence metadata. */
+  metadata?: Record<string, unknown>;
+}
+
+/** Result of `CortexProfile.remember()`. */
+export interface ProfileRememberResult {
+  evidenceId: string;
+  evidence: EvidenceRecord;
+  /** Present only when `claimKey` was supplied and the belief was asserted. */
+  beliefId?: string;
+  belief?: BeliefRecord;
+}
+
+/** One conversation message accepted by `CortexProfile.ingest()`. */
+export interface ProfileIngestMessage {
+  role: "user" | "assistant" | "system";
+  content: string;
+  timestamp?: number;
+}
+
+/** Options for `CortexProfile.ingest()`. */
+export interface ProfileIngestOptions {
+  /**
+   * Session id used for the `session://<sessionId>` source URI. Defaults to a
+   * content-addressed id derived from the transcript, so replays dedupe too.
+   */
+  sessionId?: string;
+}
+
+/** Result of `CortexProfile.ingest()`. */
+export interface ProfileIngestResult {
+  evidenceId: string;
+  messageCount: number;
+  /** True when the transcript already existed under that session URI. */
+  deduplicated: boolean;
+}
+
+/** Options for `CortexProfile.recall()`. */
+export interface ProfileRecallOptions {
+  k?: number;
+  maxTokens?: number;
+  rerank?: boolean;
+  asOfValid?: number;
+  includeHistory?: boolean;
+}
+
+/** Result of `CortexProfile.recall()`; `status` is preserved verbatim. */
+export interface ProfileRecallResult {
+  status: "ok" | "nothing_known";
+  items: RecallItem[];
+  /** Convenience projection of `items[].content`. */
+  texts: string[];
+  fencedContext: string;
+  abstentionReason?: string;
+  stats: RecallStats;
+}
+
+/** Target for `CortexProfile.forget()`. `reason` is mandatory. */
+export interface ProfileForgetTarget {
+  value?: string;
+  evidenceId?: string;
+  beliefId?: string;
+  reason: string;
+}
+
+/** Options for `CortexProfile.list()`. */
+export interface ProfileListOptions {
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+/**
+ * The ultra-clean four-verb memory surface over one profile scope.
+ *
+ * Every write still flows through `WriteGateway` via `record()`/`assert()`,
+ * every read preserves an honest `status: "nothing_known"`, and `remember()`
+ * deliberately exposes no `assertedBy` or `integrity` parameter, so a caller
+ * cannot forge a principal or a trust level.
+ */
+export interface CortexProfile {
+  readonly name: string;
+  readonly scopeId: string;
+  readonly client: CortexClientInterface;
+
+  remember(content: string, options?: ProfileRememberOptions): Promise<ProfileRememberResult>;
+  ingest(messages: ProfileIngestMessage[], options?: ProfileIngestOptions): Promise<ProfileIngestResult>;
+  recall(query: string, options?: ProfileRecallOptions): Promise<ProfileRecallResult>;
+  forget(target: ProfileForgetTarget): Promise<ForgetResult>;
+  list(options?: ProfileListOptions): Promise<ScopeDocumentsResult>;
+
+  /** Closes the owned client for an `openCortexProfile()` profile; a view never closes its parent. */
+  close(): void;
+}
+
 
 /** A daemon's capability tier: Basic, Improved, Embeddings or Full Stack. */
 export type CortexTier = "basic" | "improved" | "embeddings" | "full";
@@ -326,6 +454,10 @@ export interface EnrichScopeOptions {
   mode?: EnrichMode;
   maxChunks?: number;
   extractBeliefs?: boolean;
+  /** Target exactly one source document (filename/origin URI), not a comma list. */
+  sourceUri?: string;
+  /** Target a bounded set of source documents; the daemon caps this at 200. */
+  sourceUris?: readonly string[];
 }
 
 /** Options for `CortexHttpClient.enrichStatus()`. */
@@ -377,6 +509,8 @@ export interface EnrichJobResponse {
   status: BackgroundJobStatus;
   concurrency?: number;
   mode?: EnrichMode;
+  /** Present when the job (or the still-running job it re-attached to) is targeted. */
+  sourceUris?: string[];
   alreadyRunning?: boolean;
   startedAt?: number;
   code?: string;
@@ -389,6 +523,8 @@ export interface EnrichJobSnapshot {
   scopeId: string;
   status: BackgroundJobStatus;
   mode?: EnrichMode;
+  /** Absent for a scope-wide run; present for a targeted gap-closing run. */
+  sourceUris?: string[];
   progress?: EnrichProgress;
   error?: string;
   startedAt?: number;
@@ -400,6 +536,14 @@ export interface EnrichScopeCounts {
   entities: number;
   relations: number;
   communitySummaries: number;
+  /** Active, non-expired evidence chunks in the scope (the Tier D denominator). */
+  activeEvidence?: number;
+  /** Active chunks already enriched at the current content hash. */
+  enrichedEvidence?: number;
+  /** Active chunks still awaiting Tier D enrichment. */
+  unenrichedEvidence?: number;
+  /** True when every active chunk of the scope is enriched. */
+  graphComplete?: boolean;
 }
 
 /** `GET /v1/enrich/status` — job state plus live artifact counts. */
@@ -510,6 +654,9 @@ export interface CortexClientInterface {
     result?: Record<string, unknown>,
     signer?: PrincipalKeypair,
   ): Promise<WorkOrder>;
+
+  /** Durable-by-default facade over one `scope:profile:<name>` scope. */
+  profile(name: string, options?: ProfileOptions): CortexProfile;
 
   verifyAudit(): Promise<VerifyAuditResult>;
 

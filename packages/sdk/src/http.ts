@@ -45,6 +45,7 @@ import {
   type CortexClientInterface,
   type CortexHealth,
   type CortexHttpOptions,
+  type CortexProfile,
   type CuratorCredential,
   type DeleteDocumentOptions,
   type EnrichJobResponse,
@@ -59,6 +60,7 @@ import {
   type ListApiKeysOptions,
   type ListDocumentsOptions,
   type LookupEntityOptions,
+  type ProfileOptions,
   type RecallInput,
   type RecordInput,
   type ReembedJobResponse,
@@ -68,6 +70,7 @@ import {
   type WatchInput,
   type WorkOrderInput,
 } from "./types.ts";
+import { CortexProfileFacade } from "./facade.ts";
 
 /** Typed failure raised by the remote client. */
 export class CortexHttpError extends Error {
@@ -116,6 +119,58 @@ function asObject(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+/**
+ * Page-level coverage for a daemon that predates the scope-wide `coverage`
+ * block. It describes exactly the returned page, never a scope-wide claim —
+ * `graphComplete` is therefore always `false`, because one page of documents
+ * cannot prove the whole scope is enriched.
+ */
+function documentsCoverageFallback(
+  documents: ScopeDocumentsResult["documents"],
+): ScopeDocumentsResult["coverage"] {
+  let tierD = 0;
+  let partial = 0;
+  let embedded = 0;
+  let basic = 0;
+  let totalChunks = 0;
+  let embeddedChunks = 0;
+  let enrichedChunks = 0;
+  for (const document of documents) {
+    totalChunks += document.chunkCount;
+    embeddedChunks += document.embeddedChunks ?? 0;
+    enrichedChunks += document.enrichedChunks ?? 0;
+    switch (document.enrichmentStatus) {
+      case "tier_d":
+        tierD += 1;
+        break;
+      case "partial":
+        partial += 1;
+        break;
+      case "embedded":
+        embedded += 1;
+        break;
+      default:
+        basic += 1;
+        break;
+    }
+  }
+  return {
+    totalDocuments: documents.length,
+    tierDDocuments: tierD,
+    partialDocuments: partial,
+    embeddedDocuments: embedded,
+    basicDocuments: basic,
+    unenrichedDocuments: Math.max(0, documents.length - tierD),
+    totalChunks,
+    embeddedChunks,
+    enrichedChunks,
+    unenrichedChunks: Math.max(0, totalChunks - enrichedChunks),
+    // A page against an older daemon says nothing about the scope, so it can
+    // never claim the graph is complete.
+    graphComplete: false,
+  };
 }
 
 function unwrapList<T>(payload: unknown, keys: string[]): T[] {
@@ -377,18 +432,25 @@ export class CortexHttpClient implements CortexClientInterface {
       scope: options.scope ?? this.defaultScopeId,
       q: options.query,
       sourceType: options.sourceType,
+      enrichment: options.enrichment,
       limit: options.limit,
       offset: options.offset,
     };
     const payload = await this.request<unknown>("GET", `/v1/documents${queryString(params)}`);
     const obj = asObject(payload);
     if (obj && Array.isArray(obj.documents)) {
+      const documents = obj.documents as ScopeDocumentsResult["documents"];
       return {
         scopeId: typeof obj.scopeId === "string" ? obj.scopeId : (options.scope ?? this.defaultScopeId),
-        total: typeof obj.total === "number" ? obj.total : obj.documents.length,
+        total: typeof obj.total === "number" ? obj.total : documents.length,
         offset: typeof obj.offset === "number" ? obj.offset : (options.offset ?? 0),
-        limit: typeof obj.limit === "number" ? obj.limit : (options.limit ?? obj.documents.length),
-        documents: obj.documents as ScopeDocumentsResult["documents"],
+        limit: typeof obj.limit === "number" ? obj.limit : (options.limit ?? documents.length),
+        documents,
+        // An older daemon has no `coverage` block: derive an honest page-level
+        // fallback instead of inventing a scope-wide claim.
+        coverage: asObject(obj.coverage)
+          ? (obj.coverage as ScopeDocumentsResult["coverage"])
+          : documentsCoverageFallback(documents),
       };
     }
     return unwrapOne<ScopeDocumentsResult>(payload, ["result"]);
@@ -423,6 +485,8 @@ export class CortexHttpClient implements CortexClientInterface {
       mode: options.mode,
       maxChunks: options.maxChunks,
       extractBeliefs: options.extractBeliefs,
+      sourceUri: options.sourceUri,
+      sourceUris: options.sourceUris ? [...options.sourceUris] : undefined,
     });
     const payload = await this.request<unknown>("POST", "/v1/enrich", body);
     return unwrapOne<EnrichJobResponse>(payload, ["enrich", "result"]);
@@ -701,6 +765,20 @@ export class CortexHttpClient implements CortexClientInterface {
   async verifyAudit(): Promise<VerifyAuditResult> {
     const payload = await this.request<unknown>("POST", "/v1/verify", {});
     return unwrapOne<VerifyAuditResult>(payload, ["verify", "result"]);
+  }
+
+  /**
+   * A profile view over the daemon at `scope:profile:<name>`.
+   *
+   * The view lists the scope once (idempotent `POST /v1/scopes`) before the
+   * first call, then runs the same four verbs against the remote client.
+   */
+  profile(name: string, options: ProfileOptions = {}): CortexProfile {
+    return new CortexProfileFacade({
+      client: this,
+      name,
+      ...(options.scopeId !== undefined ? { scopeId: options.scopeId } : {}),
+    });
   }
 
   close(): void {

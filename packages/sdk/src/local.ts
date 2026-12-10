@@ -63,6 +63,7 @@ import {
   type CommunitySearchOptions,
   type CortexClientInterface,
   type CortexHealth,
+  type CortexProfile,
   type CuratorCredential,
   type DeleteDocumentOptions,
   type ForgetRequest,
@@ -71,11 +72,13 @@ import {
   type ListDocumentsOptions,
   type LocalCortexOptions,
   type LookupEntityOptions,
+  type ProfileOptions,
   type RecallInput,
   type RecordInput,
   type ReembedScopeOptions,
   type WatchInput,
 } from "./types.ts";
+import { CortexProfileFacade } from "./facade.ts";
 
 const IDENTITY_VERSION = 1;
 const DEFAULT_IDENTITY_PATH = join(homedir(), ".cortex", "identity.json");
@@ -210,6 +213,21 @@ export class LocalCortexClient implements CortexClientInterface {
   registerPrincipal(principal: PrincipalKeypair): PrincipalKeypair {
     this.engine.registerPrincipal(principal);
     return principal;
+  }
+
+  /**
+   * A profile view over this client's storage at `scope:profile:<name>`.
+   *
+   * The view shares the client's durable database; `.close()` on the view
+   * leaves this client open. Use `openCortexProfile()` for a self-owned
+   * durable profile.
+   */
+  profile(name: string, options: ProfileOptions = {}): CortexProfile {
+    return new CortexProfileFacade({
+      client: this,
+      name,
+      ...(options.scopeId !== undefined ? { scopeId: options.scopeId } : {}),
+    });
   }
 
   // ---- evidence & beliefs ----
