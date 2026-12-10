@@ -5,8 +5,11 @@
  *
  * - unchanged items are skipped before any chunking (content-hash compare),
  * - modified items are diffed chunk-by-chunk: unchanged chunks are retained
- *   untouched (never forgotten, or their value tombstones would block the very
- *   same text), vanished chunks are forgotten, new chunks are recorded,
+ *   untouched (never retracted, or their value tombstones would block the very
+ *   same text AND every vector/enrichment row would churn for nothing),
+ *   vanished chunks are SUPERSEDED (`engine.supersedeEvidence`, an edit
+ *   marker, no `OB-09` tombstone — so a later revert can re-record the text),
+ *   new chunks are recorded,
  * - deleted items cascade through an exact-URI forget (never the substring
  *   `forgetBySourcePrefix`, which would clobber `documents/420` when deleting
  *   `documents/42`),
@@ -16,7 +19,7 @@
  *   a clean 409 and stop a stuck sync immediately.
  *
  * Every write goes through `CortexEngine` (`recordEvidenceBatch` /
- * `forgetBySourcePrefix` / `forget`) — the single write door (`OB-02`).
+ * `supersedeEvidence` / `forget`) — the single write door (`OB-02`).
  */
 
 import {
@@ -80,10 +83,26 @@ export interface SyncConnectorSourceOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * Outcome of one connector sync, plus the `sourceUri`s whose chunks actually
+ * changed in this run.
+ *
+ * `changedSourceUris` is deliberately an additive extension of
+ * {@link ConnectorSyncResult} (not a new required field on it) so every
+ * existing caller — HTTP handler, scheduler, tests — keeps compiling
+ * unchanged while `maybeAutoEnrich` can later target only the files that
+ * really wrote new active evidence (or retracted replaced chunks) instead of
+ * re-enriching the whole scope. Documents skipped by the content-hash compare
+ * are never listed.
+ */
+export interface ConnectorSyncOutcome extends ConnectorSyncResult {
+  changedSourceUris: string[];
+}
+
 function emptyResult(
   source: ConnectorSourceRecord,
   elapsedMs: number,
-): ConnectorSyncResult {
+): ConnectorSyncOutcome {
   return {
     sourceId: source.id,
     pluginId: source.pluginId,
@@ -94,6 +113,7 @@ function emptyResult(
     itemsBlocked: 0,
     evidenceCount: 0,
     elapsedMs,
+    changedSourceUris: [],
   };
 }
 
@@ -425,13 +445,92 @@ interface ChunkDiff {
 }
 
 /**
+ * The map counts stored rows per `${sourceUri}\u0000${contentHash}` for one
+ * sync (ACTIVE **and** RETRACTED) and is incremented as chunks are queued.
+ *
+ * It exists because a `v1 → v2 → v1` revert re-records the exact text of an
+ * earlier version: the superseded `v1` row still owns the content-addressed
+ * evidence id, so `recordEvidenceBatch()` would return the retracted row as a
+ * duplicate instead of recording a new active one. A generation counter keeps
+ * the re-record deterministic for crash-safe retries.
+ */
+type ContentGenerations = Map<string, number>;
+
+/** `${sourceUri}\u0000${contentHash}` → rows already stored for that source. */
+function generationKey(sourceUri: string, contentHash: string): string {
+  return `${sourceUri}\u0000${contentHash}`;
+}
+
+function countStoredChunk(
+  generations: ContentGenerations,
+  sourceUri: string,
+  contentHash: string,
+): void {
+  const key = generationKey(sourceUri, contentHash);
+  generations.set(key, (generations.get(key) ?? 0) + 1);
+}
+
+/**
+ * Deterministic, non-colliding id for a chunk that replaces an already stored
+ * (retracted) row of the same source and text.
+ */
+function revertedChunkId(
+  scopeId: string,
+  sourceUri: string,
+  contentHash: string,
+  generation: number,
+): string {
+  return `connchunk_${sha256Hex(
+    `${scopeId}\u0000${sourceUri}\u0000${contentHash}\u0000${generation}`,
+  ).slice(0, 24)}`;
+}
+
+/**
+ * Retract every ACTIVE chunk of EXACTLY one `sourceUri` as an EDIT.
+ *
+ * Used when a document is temporarily cleared upstream (empty content): the
+ * old chunks are superseded (no `OB-09` tombstone), so restoring the document
+ * later re-ingests its text cleanly. A true delete keeps
+ * {@link forgetExactSourceUri}.
+ */
+export function supersedeExactSourceUri(
+  engine: CortexEngine,
+  signer: PrincipalKeypair,
+  scopeId: string,
+  sourceUri: string,
+  reason: string,
+): number {
+  let superseded = 0;
+  for (let pass = 0; pass < 100; pass += 1) {
+    const exact = engine
+      .listEvidenceBySource(scopeId, sourceUri, 500)
+      .filter((record) => record.sourceUri === sourceUri);
+    if (exact.length === 0) break;
+    for (const record of exact) {
+      engine.supersedeEvidence({ scopeId, evidenceId: record.id, reason }, signer);
+      superseded += 1;
+    }
+    if (exact.length < 500) break;
+  }
+  return superseded;
+}
+
+/**
  * Diff one document's new chunk set against its currently active chunks.
  *
- * Unchanged chunks are RETAINED untouched: forgetting them first would insert
- * value-keyed tombstones (`OB-09`) that silently block re-recording the very
- * same text, so a metadata-only update (e.g. a new tag) would wipe every body
- * chunk except the header chunk. Only chunks whose content disappeared are
- * forgotten; only chunks that are not already active are recorded.
+ * Unchanged chunks are RETAINED untouched: their evidence rows, vectors and
+ * `enrichment_state` rows stay exactly as they are (zero re-embedding, zero
+ * LLM re-enrichment), and no tombstone is written for the very same text.
+ *
+ * A vanished chunk is *superseded* (`engine.supersedeEvidence`), not
+ * forgotten: an edited document replaced it, it did not ban the value.
+ * `forget()` writes a permanent value-keyed tombstone (`OB-09`), which would
+ * make every `v1 → v2 → v1` edit/revert impossible. Genuine deletions
+ * (document removed upstream, explicit human `forget`) keep going through
+ * `forget()` and stay permanently blocked.
+ *
+ * This is the exact contract `packages/feeders/src/github-sync.ts` uses for
+ * git repositories, so both feeders retract edits identically.
  */
 function applyChunkDiff(
   engine: CortexEngine,
@@ -439,6 +538,7 @@ function applyChunkDiff(
   scopeId: string,
   sourceUri: string,
   inputs: readonly EvidenceInput[],
+  generations?: ContentGenerations,
 ): ChunkDiff {
   const newHashes = new Set(inputs.map((input) => sha256Hex(String(input.content))));
   const retained = new Set<string>();
@@ -459,7 +559,11 @@ function applyChunkDiff(
         retained.add(hash);
         continue;
       }
-      engine.forget({ scopeId, evidenceId: record.id, reason: "updated in connector source" }, signer);
+      // Supersession, not a ban: no `tombstones` row is written (`OB-09`).
+      engine.supersedeEvidence(
+        { scopeId, evidenceId: record.id, reason: "updated in connector source" },
+        signer,
+      );
       forgotten += 1;
       progress += 1;
     }
@@ -469,7 +573,34 @@ function applyChunkDiff(
     if (exact.length < 500 || progress === 0) break;
   }
 
-  const toRecord = inputs.filter((input) => !retained.has(sha256Hex(String(input.content))));
+  const newChunks = inputs.filter(
+    (input) => !retained.has(sha256Hex(String(input.content))),
+  );
+  if (newChunks.length === 0) return { toRecord: [], forgotten, retained: retained.size };
+
+  // A revert to an earlier version re-records text whose retracted row still
+  // owns the default derived id; give it a deterministic generation suffix.
+  const stored = generations ?? new Map<string, number>();
+  const toRecord = newChunks.map((input) => {
+    const content = String(input.content);
+    const contentHash = sha256Hex(content);
+    const key = generationKey(sourceUri, contentHash);
+    let generation = stored.get(key) ?? 0;
+    if (generation === 0 && generations === undefined) {
+      // No shared per-sync index: count this source's stored rows once.
+      generation = engine
+        .listEvidence(scopeId, true)
+        .filter(
+          (record) => record.sourceUri === sourceUri && record.contentHash === contentHash,
+        ).length;
+    }
+    if (generation === 0) return input;
+    stored.set(key, generation + 1);
+    return {
+      ...input,
+      evidenceId: revertedChunkId(scopeId, sourceUri, contentHash, generation),
+    };
+  });
   return { toRecord, forgotten, retained: retained.size };
 }
 
@@ -482,7 +613,7 @@ function applyChunkDiff(
  */
 export async function syncConnectorSource(
   options: SyncConnectorSourceOptions,
-): Promise<ConnectorSyncResult> {
+): Promise<ConnectorSyncOutcome> {
   const started = Date.now();
   const { engine, signer, store, registry, sourceId, signal } = options;
 
@@ -530,6 +661,17 @@ export async function syncConnectorSource(
 
     const result = emptyResult(source, 0);
 
+    // One pass over stored evidence per sync (ACTIVE **and** RETRACTED) counts
+    // the rows each `(sourceUri, contentHash)` already owns, so a revert can
+    // re-record replaced text under a deterministic generation-scoped id.
+    const generations: ContentGenerations = new Map();
+    for (const record of engine.listEvidence(source.scopeId, true)) {
+      if (record.sourceUri) {
+        countStoredChunk(generations, record.sourceUri, record.contentHash);
+      }
+    }
+    const changedSourceUris = new Set<string>();
+
     for await (const event of plugin.fetchDelta(
       source.config,
       secrets,
@@ -545,27 +687,39 @@ export async function syncConnectorSource(
           result.itemsSkipped += 1;
           continue;
         }
-        // Diff-based update: retain chunks whose text is already active, forget
-        // only vanished chunks, record only genuinely new chunks. Never
-        // forget-then-re-record, or the engine's value tombstones block every
-        // unchanged chunk forever.
+        // Diff-based update: retain chunks whose text is already active,
+        // supersede only vanished chunks (edit marker, no `OB-09` tombstone),
+        // record only genuinely new chunks. Never forget-then-re-record, or the
+        // engine's value tombstones block every unchanged chunk forever.
         const inputs = buildConnectorEvidenceInputs(source, plugin.id, doc);
         if (inputs.length > 0) {
-          const diff = applyChunkDiff(engine, signer, source.scopeId, doc.sourceUri, inputs);
+          const diff = applyChunkDiff(
+            engine,
+            signer,
+            source.scopeId,
+            doc.sourceUri,
+            inputs,
+            generations,
+          );
           if (diff.toRecord.length > 0) {
             const batch = await engine.recordEvidenceBatch(diff.toRecord, signer);
             result.evidenceCount += batch.records.length + batch.duplicates.length;
             result.itemsBlocked += batch.blocked.length;
           }
+          if (diff.toRecord.length > 0 || diff.forgotten > 0) {
+            changedSourceUris.add(doc.sourceUri);
+          }
         } else {
-          // The document became empty upstream: retract its chunks, exactly.
-          forgetExactSourceUri(
+          // The document became empty upstream: supersede its chunks (an edit,
+          // not a ban), so text restored later re-ingests cleanly.
+          const superseded = supersedeExactSourceUri(
             engine,
             signer,
             source.scopeId,
             doc.sourceUri,
             "updated in connector source",
           );
+          if (superseded > 0) changedSourceUris.add(doc.sourceUri);
         }
         working.itemHashes[doc.externalId] = doc.contentHash;
         result.itemsUpserted += 1;
@@ -574,6 +728,8 @@ export async function syncConnectorSource(
 
       // Exact URI retraction: `…/documents/42` must never touch
       // `…/documents/420` (forgetBySourcePrefix is substring-based).
+      // A true upstream delete is a ban: `forget()` keeps its `OB-09`
+      // tombstone so the deleted text never resurrects.
       forgetExactSourceUri(
         engine,
         signer,
@@ -607,6 +763,7 @@ export async function syncConnectorSource(
     }
 
     result.elapsedMs = Date.now() - started;
+    result.changedSourceUris = Array.from(changedSourceUris);
     return result;
   } catch (error) {
     const aborted = controller.signal.aborted;
