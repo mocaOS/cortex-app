@@ -11,6 +11,17 @@ export * from "./crypto.ts";
 export * from "./embedder.ts";
 export * from "./vector-index.ts";
 export * from "./decision.ts";
+// `export *` above already carries these; the explicit list documents the
+// Wave 30 System One surface (protocol detection + typed classifier client) as
+// a public entry point rather than an incidental side effect of the star.
+export {
+  DECISION_TOKEN_EMISSION_ERROR,
+  SystemOneDecisionsClient,
+  detectDecisionProtocol,
+  systemOneEndpoint,
+  type DecisionCalibrationStamp,
+  type DecisionProtocol,
+} from "./decision.ts";
 export * from "./reranker.ts";
 export * from "./cpu-reranker.ts";
 export * from "./onnx-embedder.ts";
@@ -38,6 +49,8 @@ export {
   type GraphNeighborhoodOptions,
   type ScopeDocumentSourceType,
   type ScopeDocumentSummary,
+  type DocumentEnrichmentStatus,
+  type ScopeDocumentsCoverage,
   type ScopeDocumentsResult,
   type ScopeDocumentsOptions,
 } from "./graph-queries.ts";
@@ -109,3 +122,10 @@ export {
   type SemanticGainAssessment,
   type SemanticGainEdgeDraft,
 } from "./semantic-gain.ts";
+
+export * from "./importers.ts";
+export * from "./skill-compiler.ts";
+export * from "./knowledge-pages.ts";
+export * from "./temporal-resolve.ts";
+export * from "./ontology.ts";
+export * from "./entity-resolution.ts";

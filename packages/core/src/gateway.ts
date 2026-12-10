@@ -89,6 +89,28 @@ function ftsTableDDL(name: string, ifNotExists = false): string {
 }
 
 /**
+ * The text one belief row contributes to `belief_fts`.
+ *
+ * `docs/v2/03-RETRIEVAL-AND-GRAPH-ENGINE.md` specifies `(claim_key 2, body 1)`
+ * column weights for the belief lexical leg, but `belief_fts` is a single
+ * indexed `content` column (`id` / `scope_id` are UNINDEXED). Writing the claim
+ * key twice ahead of the body approximates that 2:1 weight through term
+ * frequency — BM25 saturates it, so the key ranks the belief without drowning
+ * the body — and needs no `ALTER`, no migration and no schema-version bump on
+ * an existing database. A claim key is only prepended when it normalises to at
+ * least one token, so an empty key contributes nothing.
+ *
+ * Every writer of `belief_fts` (assertion and `rebuildFromEvidence`) must use
+ * this function so a rebuild stays byte-identical to the live index.
+ */
+export function beliefFtsText(claimKey: string, content: string): string {
+  const key = String(claimKey ?? "").trim();
+  if (key.length === 0) return content;
+  if (!/[\p{L}\p{N}]/u.test(key)) return content;
+  return `${key} ${key} ${content}`;
+}
+
+/**
  * Full schema. `auto_entity_links` holds the automatically extracted entity
  * mentions (see `auto-graph.ts`); it is deliberately separate from the curated
  * `entities` / `entity_links` graph so curation stats, v1 imports and deletion
@@ -947,7 +969,7 @@ export class WriteGateway {
     this.run("INSERT INTO belief_fts (id, scope_id, content) VALUES (?, ?, ?)", [
       record.id,
       record.scopeId,
-      record.content,
+      beliefFtsText(record.claimKey, record.content),
     ]);
   }
 

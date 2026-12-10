@@ -10,11 +10,27 @@
 import type { EvidenceMedia } from "./types.ts";
 import type { Embedder } from "./embedder.ts";
 
+/** ONNX weight precision understood by `@huggingface/transformers`. */
+export type OnnxQuantization = "fp32" | "fp16" | "q8" | "q4";
+
+/** Pooling strategy applied to the token matrix before normalization. */
+export type OnnxPooling = "mean" | "cls";
+
 export interface OnnxEmbedderPreset {
   model: string;
   dim: number;
   /** Prefix prepended to *queries* only (document text stays unprefixed). */
   queryPrefix?: string;
+  /** Prefix prepended to *documents* only (default: none). */
+  documentPrefix?: string;
+  /**
+   * Weight precision for this preset. Presets that ship only `onnx/model.onnx`
+   * (no `model_quantized.onnx`) must pin `fp32`; anything else 404s at load.
+   * Default when omitted: `q8`, i.e. the historical behaviour.
+   */
+  dtype?: OnnxQuantization;
+  /** Pooling strategy for this preset. Default when omitted: `mean`. */
+  pooling?: OnnxPooling;
   license?: string;
   note?: string;
 }
@@ -32,6 +48,19 @@ export const ONNX_EMBEDDER_PRESETS: Record<string, OnnxEmbedderPreset> = {
     queryPrefix: "query:",
     license: "MIT",
     note: "Distilled English/German retrieval embedding model.",
+  },
+  "hs-embed-1": {
+    model: "hindsight-ai/hs-embed-1",
+    dim: 384,
+    // The HF repo ships `onnx/model.onnx` with an int8 vocabulary table and no
+    // `model_quantized.onnx`, so the default `q8` fetch would 404: pin fp32.
+    dtype: "fp32",
+    pooling: "mean",
+    // Hindsight is mean-pooled + L2-normalized with no instruction prefixes.
+    queryPrefix: "",
+    documentPrefix: "",
+    license: "MIT",
+    note: "Zero-key modern multilingual embedder: 112M ModernBERT, 384-d, 8,192 ctx, 8 languages (EN/ES/FR/DE/PT/JA/KO/ZH).",
   },
 };
 
@@ -57,9 +86,10 @@ export interface OnnxLocalEmbedderOptions {
   /** Override the query prefix (presets define their own). */
   queryPrefix?: string;
   device?: string;
+  /** Overrides the weight precision (presets may pin their own, e.g. `fp32`). */
   dtype?: string;
-  /** Pooling strategy passed to the pipeline. Default `mean`. */
-  pooling?: "mean" | "cls";
+  /** Pooling strategy passed to the pipeline. Presets may pin their own. */
+  pooling?: OnnxPooling;
   normalize?: boolean;
   /** Injectable pipeline factory for hermetic tests. */
   pipelineFactory?: OnnxPipelineFactory;
@@ -99,6 +129,7 @@ export class OnnxLocalEmbedder implements Embedder {
   readonly model: string;
   readonly preset?: string;
   readonly queryPrefix?: string;
+  readonly documentPrefix?: string;
   private readonly device: string;
   private readonly dtype: string;
   private readonly pooling: "mean" | "cls";
@@ -115,9 +146,12 @@ export class OnnxLocalEmbedder implements Embedder {
     this.dim = options.dim ?? preset.dim;
     if (options.queryPrefix !== undefined) this.queryPrefix = options.queryPrefix;
     else if (preset.queryPrefix !== undefined) this.queryPrefix = preset.queryPrefix;
+    this.documentPrefix = preset.documentPrefix;
     this.device = options.device ?? "cpu";
-    this.dtype = options.dtype ?? "q8";
-    this.pooling = options.pooling ?? "mean";
+    // A preset that ships only `onnx/model.onnx` pins fp32; every preset
+    // without an explicit dtype keeps the historical `q8` default.
+    this.dtype = preset.dtype ?? options.dtype ?? "q8";
+    this.pooling = preset.pooling ?? options.pooling ?? "mean";
     this.normalize = options.normalize ?? true;
     this.pipelineFactory = options.pipelineFactory;
     this.loadModule = options.loadModule;
@@ -138,6 +172,11 @@ export class OnnxLocalEmbedder implements Embedder {
   private withQueryPrefix(text: string): string {
     if (!this.queryPrefix) return text;
     return text.startsWith(this.queryPrefix) ? text : `${this.queryPrefix}${text}`;
+  }
+
+  private withDocumentPrefix(text: string): string {
+    if (!this.documentPrefix) return text;
+    return text.startsWith(this.documentPrefix) ? text : `${this.documentPrefix}${text}`;
   }
 
   private async embedTexts(texts: string[]): Promise<Float32Array[]> {
@@ -167,15 +206,15 @@ export class OnnxLocalEmbedder implements Embedder {
     return vectors;
   }
 
-  /** Document embedding (no query prefix). */
+  /** Document embedding (document prefix only; no query prefix). */
   async embed(text: string): Promise<Float32Array> {
-    const [vector] = await this.embedTexts([text]);
+    const [vector] = await this.embedTexts([this.withDocumentPrefix(text)]);
     if (!vector) throw new Error("OnnxLocalEmbedder: empty embedding");
     return vector;
   }
 
   async embedBatch(texts: string[]): Promise<Float32Array[]> {
-    return this.embedTexts(texts);
+    return this.embedTexts(texts.map((text) => this.withDocumentPrefix(text)));
   }
 
   /** Query embedding (applies the preset's query prefix, e.g. `query:`). */

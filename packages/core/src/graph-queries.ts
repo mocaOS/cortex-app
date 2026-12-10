@@ -47,6 +47,18 @@ export interface GraphCoreStats {
   entities: number;
   relations: number;
   connectedEntities: number;
+  /** Active evidence chunks carrying a dense (non-hash) vector. */
+  embeddedEvidence: number;
+  /** Active evidence chunks whose `enrichment_state` hash matches the content. */
+  enrichedEvidence: number;
+  /** Active evidence chunks still awaiting Tier D enrichment. */
+  unenrichedEvidence: number;
+  /** Documents whose every active chunk is Tier D enriched. */
+  enrichedDocuments: number;
+  /** Documents with at least one chunk still awaiting Tier D enrichment. */
+  unenrichedDocuments: number;
+  /** True when every active chunk of the scope is enriched (final Tier D form). */
+  graphComplete: boolean;
 }
 
 export interface GraphCoreResult {
@@ -91,6 +103,16 @@ export interface GraphNeighborhoodOptions {
 
 export type ScopeDocumentSourceType = "upload" | "github" | "api";
 
+/**
+ * How far one source document has travelled down the ingestion ladder:
+ *
+ * - `tier_d` — every active chunk was LLM-enriched at the current content hash;
+ * - `partial` — some chunks enriched, at least one still pending;
+ * - `embedded` — no LLM enrichment yet, but every chunk has a dense vector;
+ * - `basic` — only hash/lexical representation so far.
+ */
+export type DocumentEnrichmentStatus = "tier_d" | "partial" | "embedded" | "basic";
+
 export interface ScopeDocumentSummary {
   sourceUri: string;
   filename: string;
@@ -100,6 +122,36 @@ export interface ScopeDocumentSummary {
   chunkCount: number;
   totalBytes: number;
   recordedAt: number;
+  /** Active chunks of this document with a dense (non-hash) vector. */
+  embeddedChunks: number;
+  /** Active chunks of this document enriched at the current content hash. */
+  enrichedChunks: number;
+  /** Tier A–D status derived from the chunk counts above. */
+  enrichmentStatus: DocumentEnrichmentStatus;
+  /** Latest `enrichment_state.enriched_at` across this document's chunks. */
+  lastEnrichedAt?: number;
+  /** Model that produced the latest enrichment of this document. */
+  enrichmentModel?: string;
+}
+
+/**
+ * Scope-wide Tier A–D ingestion coverage.
+ *
+ * Always describes the *whole* scope, never the requested page or filter, so
+ * an operator can tell whether the graph is still in a partial state.
+ */
+export interface ScopeDocumentsCoverage {
+  totalDocuments: number;
+  tierDDocuments: number;
+  partialDocuments: number;
+  embeddedDocuments: number;
+  basicDocuments: number;
+  unenrichedDocuments: number; // totalDocuments - tierDDocuments
+  totalChunks: number;
+  embeddedChunks: number;
+  enrichedChunks: number;
+  unenrichedChunks: number; // Math.max(0, totalChunks - enrichedChunks)
+  graphComplete: boolean; // totalChunks > 0 && enrichedChunks >= totalChunks
 }
 
 export interface ScopeDocumentsResult {
@@ -108,6 +160,8 @@ export interface ScopeDocumentsResult {
   offset: number;
   limit: number;
   documents: ScopeDocumentSummary[];
+  /** Full-scope coverage, independent of search, paging and the enrichment filter. */
+  coverage: ScopeDocumentsCoverage;
 }
 
 export interface ScopeDocumentsOptions {
@@ -115,6 +169,11 @@ export interface ScopeDocumentsOptions {
   sourceType?: string;
   limit?: number;
   offset?: number;
+  /**
+   * Enrichment filter: `all` (or omitted), `tier_d`/`enriched`, `unenriched`/
+   * `gaps`, `partial`, `embedded` or `basic`. Unknown values are ignored.
+   */
+  enrichment?: string;
 }
 
 export interface PromoteAutoGraphOptions {
@@ -184,12 +243,29 @@ interface EvidenceDocRow {
 
 interface DocumentGroupRow {
   doc_key: string;
+  /** `COUNT(*) OVER ()` of the filtered grouped rows; page-size independent. */
+  _filtered_total?: number | null;
   chunk_count: number;
   total_bytes: number | null;
   recorded_at: number;
   source_class: string | null;
   metadata_json: string | null;
   source_uri: string | null;
+  embedded_chunks: number | null;
+  enriched_chunks: number | null;
+  last_enriched_at: number | null;
+  enrichment_model: string | null;
+}
+
+interface ScopeCoverageRow {
+  total_documents: number | null;
+  tier_d_documents: number | null;
+  partial_documents: number | null;
+  embedded_documents: number | null;
+  basic_documents: number | null;
+  total_chunks: number | null;
+  embedded_chunks: number | null;
+  enriched_chunks: number | null;
 }
 
 interface AutoCandidateRow {
@@ -266,10 +342,18 @@ const DEGREE_CTE = `SELECT entity_id, COUNT(*) AS degree FROM (
 
 const EDGE_ORDER = `CASE WHEN predicate <> 'co_occurs' THEN 0 ELSE 1 END ASC, COALESCE(weight, 1) DESC, id ASC`;
 
+/**
+ * Graph + Tier A–D counters for one scope.
+ *
+ * The document/evidence half is read from the *same* grouped CTE the document
+ * list uses (`documentsCteSql`, which filters `status = 'active' AND
+ * expired_at IS NULL`), so `documents`, `evidence`, `embeddedEvidence`,
+ * `enrichedEvidence`, `unenrichedEvidence` and `graphComplete` agree 100% with
+ * `enrichmentProgress()` and `listUnenrichedEvidenceIds()`. One grouped pass
+ * answers all six; the curated graph counts are one further indexed query.
+ */
 function scopeStats(db: DatabaseHandle, scopeId: string): GraphCoreStats {
-  const row = queryOne<{
-    documents: number | null;
-    evidence: number | null;
+  const graph = queryOne<{
     beliefs: number | null;
     entities: number | null;
     relations: number | null;
@@ -278,25 +362,34 @@ function scopeStats(db: DatabaseHandle, scopeId: string): GraphCoreStats {
     db,
     `WITH degree AS (${DEGREE_CTE})
      SELECT
-       (SELECT COUNT(DISTINCT source_uri) FROM evidence
-          WHERE scope_id = ? AND status = 'active'
-            AND source_uri IS NOT NULL AND source_uri <> '') AS documents,
-       (SELECT COUNT(*) FROM evidence WHERE scope_id = ? AND status = 'active') AS evidence,
        (SELECT COUNT(*) FROM beliefs WHERE scope_id = ?) AS beliefs,
        (SELECT COUNT(*) FROM entities WHERE scope_id = ?) AS entities,
        (SELECT COUNT(*) FROM relations WHERE scope_id = ?) AS relations,
        (SELECT COUNT(*) FROM degree d
           WHERE EXISTS (SELECT 1 FROM entities e WHERE e.id = d.entity_id AND e.scope_id = ?))
          AS connected_entities`,
-    [scopeId, scopeId, scopeId, scopeId, scopeId, scopeId, scopeId, scopeId],
+    [scopeId, scopeId, scopeId, scopeId, scopeId, scopeId],
+  );
+  const coverage = scopeDocumentsCoverage(
+    db,
+    scopeId,
+    tableExists(db, "vectors"),
+    tableExists(db, "enrichment_state"),
   );
   return {
-    documents: row?.documents ?? 0,
-    evidence: row?.evidence ?? 0,
-    beliefs: row?.beliefs ?? 0,
-    entities: row?.entities ?? 0,
-    relations: row?.relations ?? 0,
-    connectedEntities: row?.connected_entities ?? 0,
+    documents: coverage.totalDocuments,
+    // Every active, non-expired chunk lands in exactly one document group.
+    evidence: coverage.totalChunks,
+    beliefs: graph?.beliefs ?? 0,
+    entities: graph?.entities ?? 0,
+    relations: graph?.relations ?? 0,
+    connectedEntities: graph?.connected_entities ?? 0,
+    embeddedEvidence: coverage.embeddedChunks,
+    enrichedEvidence: coverage.enrichedChunks,
+    unenrichedEvidence: coverage.unenrichedChunks,
+    enrichedDocuments: coverage.tierDDocuments,
+    unenrichedDocuments: coverage.unenrichedDocuments,
+    graphComplete: coverage.graphComplete,
   };
 }
 
@@ -722,13 +815,194 @@ function extensionOf(filename: string): string {
   return base.slice(dot + 1);
 }
 
+/** Cheap `sqlite_master` probe so legacy DBs without the additive tables still answer. */
+function tableExists(db: DatabaseHandle, table: string): boolean {
+  try {
+    const row = queryOne<{ name: string }>(
+      db,
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+      [table],
+    );
+    return Boolean(row);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A vector is "dense" when a real embedder produced it. The built-in
+ * `cortex-ngram-hash*` (and any other `hash*`) embedder is the Tier A lexical
+ * stand-in, so it never counts as a Tier C embedding.
+ */
+const DENSE_VECTOR_PREDICATE =
+  "v.embedder_id NOT LIKE 'cortex-ngram-hash%' AND v.embedder_id NOT LIKE 'hash%'";
+
+/**
+ * Documents grouped by `source_uri`, one row per document, with the additive
+ * Tier A–D counters. Joins are skipped (and the counters pinned to 0) when the
+ * database predates `vectors` / `enrichment_state`, so bare SQLite files and
+ * legacy fixtures answer instead of throwing.
+ *
+ * The evidence predicate (`status = 'active' AND expired_at IS NULL`) is the
+ * exact one `enrichmentProgress()` and `listUnenrichedEvidenceIds()` use, so
+ * document/chunk coverage can never disagree with the enrichment queue.
+ */
+function documentsCteSql(hasVectors: boolean, hasEnrichmentState: boolean): string {
+  const vectorJoin = hasVectors
+    ? `LEFT JOIN vectors v
+         ON v.owner_id = e.id AND v.owner_type = 'evidence' AND ${DENSE_VECTOR_PREDICATE}`
+    : "";
+  const enrichmentJoin = hasEnrichmentState
+    ? `LEFT JOIN enrichment_state s
+         ON s.evidence_id = e.id AND s.content_hash = e.content_hash`
+    : "";
+  const embeddedChunks = hasVectors
+    ? "SUM(CASE WHEN v.owner_id IS NOT NULL THEN 1 ELSE 0 END)"
+    : "0";
+  const enrichedChunks = hasEnrichmentState
+    ? "SUM(CASE WHEN s.evidence_id IS NOT NULL THEN 1 ELSE 0 END)"
+    : "0";
+  const lastEnrichedAt = hasEnrichmentState ? "MAX(s.enriched_at)" : "NULL";
+  // The reported model must be the one that produced `last_enriched_at`.
+  // `MAX(model_id)` would pick lexicographically ("zzz-older" could win over a
+  // newer "aaa-newer"), so the aggregate keys on a zero-padded timestamp and
+  // strips the key back off, yielding NULL when no chunk is enriched.
+  const enrichmentModel = hasEnrichmentState
+    ? "SUBSTR(MAX(CASE WHEN s.evidence_id IS NOT NULL THEN printf('%020d|', s.enriched_at) || s.model_id END), 22)"
+    : "NULL";
+  return `SELECT COALESCE(NULLIF(e.source_uri, ''), 'evidence://' || e.id) AS doc_key,
+                 COUNT(*) AS chunk_count,
+                 COALESCE(SUM(LENGTH(CAST(COALESCE(e.content, '') AS BLOB))), 0) AS total_bytes,
+                 MAX(e.recorded_at) AS recorded_at,
+                 MAX(e.source_class) AS source_class,
+                 MAX(e.metadata_json) AS metadata_json,
+                 MIN(e.source_uri) AS source_uri,
+                 ${embeddedChunks} AS embedded_chunks,
+                 ${enrichedChunks} AS enriched_chunks,
+                 ${lastEnrichedAt} AS last_enriched_at,
+                 ${enrichmentModel} AS enrichment_model
+          FROM evidence e
+          ${vectorJoin}
+          ${enrichmentJoin}
+          WHERE e.scope_id = ? AND e.status = 'active' AND e.expired_at IS NULL
+          GROUP BY doc_key`;
+}
+
+/** Tier A–D status from the per-document counters. */
+function enrichmentStatusOf(
+  chunkCount: number,
+  embeddedChunks: number,
+  enrichedChunks: number,
+): DocumentEnrichmentStatus {
+  if (chunkCount > 0 && enrichedChunks >= chunkCount) return "tier_d";
+  if (enrichedChunks > 0 && enrichedChunks < chunkCount) return "partial";
+  if (enrichedChunks === 0 && chunkCount > 0 && embeddedChunks >= chunkCount) return "embedded";
+  return "basic";
+}
+
+/** SQL predicate for one `enrichment` filter value; `undefined` means no filter. */
+function enrichmentFilterSql(filter: string | undefined): string | undefined {
+  const normalized = typeof filter === "string" ? filter.trim().toLowerCase() : "";
+  switch (normalized) {
+    case "":
+    case "all":
+    case "any":
+      return undefined;
+    case "tier_d":
+    case "tier-d":
+    case "tierd":
+    case "enriched":
+      return "(chunk_count > 0 AND enriched_chunks >= chunk_count)";
+    case "unenriched":
+    case "gaps":
+      return "(enriched_chunks < chunk_count)";
+    case "partial":
+      return "(enriched_chunks > 0 AND enriched_chunks < chunk_count)";
+    case "embedded":
+      return "(enriched_chunks = 0 AND embedded_chunks >= chunk_count AND chunk_count > 0)";
+    case "basic":
+      return "(enriched_chunks = 0 AND embedded_chunks < chunk_count)";
+    default:
+      return undefined;
+  }
+}
+
+function emptyCoverage(): ScopeDocumentsCoverage {
+  return {
+    totalDocuments: 0,
+    tierDDocuments: 0,
+    partialDocuments: 0,
+    embeddedDocuments: 0,
+    basicDocuments: 0,
+    unenrichedDocuments: 0,
+    totalChunks: 0,
+    embeddedChunks: 0,
+    enrichedChunks: 0,
+    unenrichedChunks: 0,
+    graphComplete: false,
+  };
+}
+
+/**
+ * Full-scope Tier A–D coverage: one grouped pass over the scope's active
+ * evidence, never narrowed by search, paging or the enrichment filter.
+ */
+function scopeDocumentsCoverage(
+  db: DatabaseHandle,
+  scopeId: string,
+  hasVectors: boolean,
+  hasEnrichmentState: boolean,
+): ScopeDocumentsCoverage {
+  let row: ScopeCoverageRow | undefined;
+  try {
+    row = queryOne<ScopeCoverageRow>(
+      db,
+      `WITH docs AS (${documentsCteSql(hasVectors, hasEnrichmentState)})
+       SELECT COUNT(*) AS total_documents,
+              COALESCE(SUM(CASE WHEN chunk_count > 0 AND enriched_chunks >= chunk_count THEN 1 ELSE 0 END), 0)
+                AS tier_d_documents,
+              COALESCE(SUM(CASE WHEN enriched_chunks > 0 AND enriched_chunks < chunk_count THEN 1 ELSE 0 END), 0)
+                AS partial_documents,
+              COALESCE(SUM(CASE WHEN enriched_chunks = 0 AND chunk_count > 0 AND embedded_chunks >= chunk_count THEN 1 ELSE 0 END), 0)
+                AS embedded_documents,
+              COALESCE(SUM(CASE WHEN enriched_chunks = 0 AND embedded_chunks < chunk_count THEN 1 ELSE 0 END), 0)
+                AS basic_documents,
+              COALESCE(SUM(chunk_count), 0) AS total_chunks,
+              COALESCE(SUM(embedded_chunks), 0) AS embedded_chunks,
+              COALESCE(SUM(enriched_chunks), 0) AS enriched_chunks
+       FROM docs`,
+      [scopeId],
+    );
+  } catch {
+    return emptyCoverage();
+  }
+  if (!row) return emptyCoverage();
+  const totalDocuments = Number(row.total_documents ?? 0);
+  const tierDDocuments = Number(row.tier_d_documents ?? 0);
+  const totalChunks = Number(row.total_chunks ?? 0);
+  const enrichedChunks = Number(row.enriched_chunks ?? 0);
+  return {
+    totalDocuments,
+    tierDDocuments,
+    partialDocuments: Number(row.partial_documents ?? 0),
+    embeddedDocuments: Number(row.embedded_documents ?? 0),
+    basicDocuments: Number(row.basic_documents ?? 0),
+    unenrichedDocuments: Math.max(0, totalDocuments - tierDDocuments),
+    totalChunks,
+    embeddedChunks: Number(row.embedded_chunks ?? 0),
+    enrichedChunks,
+    unenrichedChunks: Math.max(0, totalChunks - enrichedChunks),
+    graphComplete: totalChunks > 0 && enrichedChunks >= totalChunks,
+  };
+}
+
 /**
  * One entry per source document (not per chunk), inferred from active evidence.
  *
  * Documents are grouped by `source_uri`; evidence without a source URI falls
- * back to `evidence://<id>` so it is still addressable. Search and source-type
- * filters run in SQL over the grouped rows, so only the requested page crosses
- * into JS.
+ * back to `evidence://<id>` so it is still addressable. Search, source-type and
+ * enrichment filters run in SQL over the grouped rows, so only the requested
+ * page crosses into JS. The returned `coverage` is always scope-wide.
  */
 export function listScopeDocuments(
   db: DatabaseHandle,
@@ -742,6 +1016,8 @@ export function listScopeDocuments(
     options.sourceType === "github" || options.sourceType === "upload" || options.sourceType === "api"
       ? options.sourceType
       : undefined;
+  const hasVectors = tableExists(db, "vectors");
+  const hasEnrichmentState = tableExists(db, "enrichment_state");
 
   const filters: string[] = [];
   const filterParams: unknown[] = [];
@@ -755,34 +1031,37 @@ export function listScopeDocuments(
   if (sourceType) {
     filters.push(sourceTypeFilter(sourceType));
   }
+  const enrichmentFilter = enrichmentFilterSql(options.enrichment);
+  if (enrichmentFilter) filters.push(enrichmentFilter);
   const where = filters.length > 0 ? `WHERE ${filters.join(" AND ")}` : "";
 
-  const grouped = `SELECT COALESCE(NULLIF(source_uri, ''), 'evidence://' || id) AS doc_key,
-                          COUNT(*) AS chunk_count,
-                          COALESCE(SUM(LENGTH(CAST(COALESCE(content, '') AS BLOB))), 0) AS total_bytes,
-                          MAX(recorded_at) AS recorded_at,
-                          MAX(source_class) AS source_class,
-                          MAX(metadata_json) AS metadata_json,
-                          MIN(source_uri) AS source_uri
-                   FROM evidence
-                   WHERE scope_id = ? AND status = 'active'
-                   GROUP BY doc_key`;
+  const grouped = documentsCteSql(hasVectors, hasEnrichmentState);
 
-  const totalRow = queryOne<{ total: number | null }>(
-    db,
-    `WITH docs AS (${grouped}) SELECT COUNT(*) AS total FROM docs ${where}`,
-    [scopeId, ...filterParams],
-  );
+  // The filtered total rides along on the page query (`COUNT(*) OVER ()`), so a
+  // document list costs one grouped pass for the page plus one for the
+  // scope-wide coverage. The extra `COUNT(*)` query only runs when the page is
+  // empty at a non-zero offset, where `COUNT(*) OVER ()` has no row to report.
   const rows = queryAll<DocumentGroupRow>(
     db,
     `WITH docs AS (${grouped})
-     SELECT doc_key, chunk_count, total_bytes, recorded_at, source_class, metadata_json, source_uri
+     SELECT doc_key, chunk_count, total_bytes, recorded_at, source_class, metadata_json, source_uri,
+            embedded_chunks, enriched_chunks, last_enriched_at, enrichment_model,
+            COUNT(*) OVER () AS _filtered_total
      FROM docs
      ${where}
      ORDER BY recorded_at DESC, doc_key ASC
      LIMIT ? OFFSET ?`,
     [scopeId, ...filterParams, limit, offset],
   );
+  let total = rows.length > 0 ? Number(rows[0]?._filtered_total ?? rows.length) : 0;
+  if (rows.length === 0 && offset > 0) {
+    total =
+      queryOne<{ total: number | null }>(
+        db,
+        `WITH docs AS (${grouped}) SELECT COUNT(*) AS total FROM docs ${where}`,
+        [scopeId, ...filterParams],
+      )?.total ?? 0;
+  }
 
   const documents = rows.map((row): ScopeDocumentSummary => {
     const metadata = parseMetadata(row.metadata_json);
@@ -797,19 +1076,42 @@ export function listScopeDocuments(
         ? Math.trunc(metadata.byteLength)
         : 0;
     const totalBytes = byteLength > 0 ? byteLength : Math.max(0, row.total_bytes ?? 0);
+    const chunkCount = row.chunk_count;
+    const embeddedChunks = Math.max(0, Number(row.embedded_chunks ?? 0));
+    const enrichedChunks = Math.max(0, Number(row.enriched_chunks ?? 0));
+    const lastEnrichedAt =
+      typeof row.last_enriched_at === "number" && Number.isFinite(row.last_enriched_at)
+        ? row.last_enriched_at
+        : undefined;
+    const enrichmentModel =
+      typeof row.enrichment_model === "string" && row.enrichment_model.trim().length > 0
+        ? row.enrichment_model
+        : undefined;
     return {
       sourceUri,
       filename,
       title,
       sourceType: inferSourceType(sourceUri, row.source_class ?? ""),
       format,
-      chunkCount: row.chunk_count,
+      chunkCount,
       totalBytes,
       recordedAt: row.recorded_at,
+      embeddedChunks,
+      enrichedChunks,
+      enrichmentStatus: enrichmentStatusOf(chunkCount, embeddedChunks, enrichedChunks),
+      ...(lastEnrichedAt !== undefined ? { lastEnrichedAt } : {}),
+      ...(enrichmentModel !== undefined ? { enrichmentModel } : {}),
     };
   });
 
-  return { scopeId, total: totalRow?.total ?? 0, offset, limit, documents };
+  return {
+    scopeId,
+    total,
+    offset,
+    limit,
+    documents,
+    coverage: scopeDocumentsCoverage(db, scopeId, hasVectors, hasEnrichmentState),
+  };
 }
 
 /**

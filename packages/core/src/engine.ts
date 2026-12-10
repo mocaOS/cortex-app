@@ -18,7 +18,7 @@ import {
   signPayload,
   verifySignature,
 } from "./crypto.ts";
-import { ZERO_HASH, WriteGateway } from "./gateway.ts";
+import { beliefFtsText, ZERO_HASH, WriteGateway } from "./gateway.ts";
 import { extractAutoEntities, normalizeAutoEntityName } from "./auto-graph.ts";
 import {
   detectCommunities,
@@ -252,6 +252,26 @@ const RRF_MIN_RELEVANCE = 0.01;
  * from the lexical leg alone) and leaked abstentions on unknown topics.
  */
 const RRF_WEIGHT_FTS = 2;
+/**
+ * Wave 30 exact `claim_key` arm.
+ *
+ * A belief's claim key is the subject axis of the fact ("payments.vendor#sla"),
+ * and it is frequently *absent from the body text* — the proposition then only
+ * names the value ("the vendor SLA is 99.9%"). Cloudflare's fact-key lookup is
+ * their highest-weight signal for exactly this reason: a query that names the
+ * fact key is an exact, structured address, not a bag of words. This arm
+ * therefore sits just above BM25 (`2.2` vs `2.0`) while staying strictly
+ * bounded (a single membership test per visible belief) and deterministic (the
+ * internal order is coverage, then `seq`).
+ */
+const RRF_WEIGHT_CLAIM_KEY = 2.2;
+/**
+ * Claim-key arm limits: at most this many tokens are AND-ed into the candidate
+ * lookup, and at most this many candidates may enter the arm. Both are static,
+ * so the arm's cost is a function of the scope's claim-key rows only.
+ */
+const CLAIM_KEY_MAX_TOKENS = 8;
+const CLAIM_KEY_LOOKUP_LIMIT = 64;
 const RRF_WEIGHT_VECTOR = 0.2;
 const RRF_WEIGHT_VECTOR_CALIBRATED = 1;
 const RRF_WEIGHT_PPR = 1.4;
@@ -1334,6 +1354,13 @@ interface PreparedBeliefAssertion {
   sameContent: BeliefRecord[];
   groupStanding: Standing;
   belief: BeliefRecord;
+  /**
+   * Wave 30 idempotent assertion: the still-live belief this assertion
+   * repeats. Present only for a same-author, same-claim, same-value `add`; the
+   * commit then attaches the new derivation edges/quotes to that row instead of
+   * minting a duplicate memory unit (`docs/v2/02-…:180`, B-1).
+   */
+  idempotentTarget?: BeliefRecord;
 }
 
 interface FusedCandidate {
@@ -1823,6 +1850,13 @@ function temporalEvidenceOk(
   }
   if (asOfValid !== undefined) {
     if (row.valid_at !== null && row.valid_at > asOfValid) return false;
+    // An undated record is about the moment it was recorded, so it cannot be
+    // the valid-time view of an instant before it existed. The rule only
+    // applies when `asOfRecorded` did not already set the reading clock: a
+    // caller that names both clocks owns the looser one explicitly.
+    if (row.valid_at === null && asOfRecorded === undefined && row.recorded_at > asOfValid) {
+      return false;
+    }
   }
   return true;
 }
@@ -1839,6 +1873,13 @@ function temporalBeliefOk(
   if (asOfValid !== undefined) {
     if (row.valid_at !== null && row.valid_at > asOfValid) return false;
     if (row.invalid_at !== null && row.invalid_at <= asOfValid) return false;
+    // Same undated-record rule as `temporalEvidenceOk`: a belief asserted
+    // without an explicit `validAt` is about the moment it was recorded, so it
+    // cannot be the valid-time view of an instant before it existed. A caller
+    // that also names `asOfRecorded` owns that looser reading clock explicitly.
+    if (row.valid_at === null && asOfRecorded === undefined && row.recorded_at > asOfValid) {
+      return false;
+    }
   }
   return true;
 }
@@ -3317,6 +3358,30 @@ export class CortexEngine {
       .map((row) => this.beliefFromRow(row));
   }
 
+  /**
+   * Live beliefs whose *normalised* claim key equals this one's.
+   *
+   * B-1 makes `claimKeyNorm` the identity axis, so `"payments.vendor#sla"` and
+   * `"payments vendor sla"` are the same claim: a re-assertion that spells the
+   * key differently is still the same memory unit and must not mint a second
+   * row. Only the idempotency lookup uses the normalised axis; contest and
+   * supersede grouping keep the exact `claim_key` they have always used.
+   */
+  private activeBeliefsByNormalizedClaim(scopeId: string, claimKey: string): BeliefRecord[] {
+    const normalized = normalizeValueText(claimKey);
+    if (normalized.length === 0) return [];
+    return this.writeGateway
+      .all<BeliefRow>(
+        `SELECT * FROM beliefs
+         WHERE scope_id = ? AND (claim_key = ? OR normalized_claim = ?)
+           AND standing NOT IN ('retracted','superseded')
+           AND expired_at IS NULL
+         ORDER BY seq`,
+        [scopeId, claimKey, normalized],
+      )
+      .map((row) => this.beliefFromRow(row));
+  }
+
   private derivationsForChild(childId: string): DerivationRow[] {
     return this.writeGateway.all<DerivationRow>(
       "SELECT * FROM derivations WHERE child_id = ? ORDER BY parent_type, parent_id",
@@ -3674,9 +3739,39 @@ export class CortexEngine {
       });
     }
 
-    const existingGroup = this.activeBeliefsByClaim(scope.id, claimKey);
+    const claimGroup = this.activeBeliefsByClaim(scope.id, claimKey);
+    // B-1 identity is the *normalised* claim key, so the same claim spelled
+    // "payments.vendor#sla" vs "payments vendor sla" still resolves to one
+    // memory unit. The normalised lookup is only consulted for an idempotent
+    // `add`; every other operation keeps the exact-key group below.
+    const idempotentCandidates =
+      operation === "add" && input.beliefId === undefined
+        ? this.activeBeliefsByNormalizedClaim(scope.id, claimKey)
+        : [];
+    const idempotentTarget = idempotentCandidates.find(
+      (belief) =>
+        belief.authorPrincipalId === principal.principalId &&
+        belief.normalizedContent === normalizedContent,
+    );
+    // The matched row joins the group so support/standing math sees it, even
+    // when the caller spelled the claim key differently.
+    const existingGroup =
+      idempotentTarget !== undefined &&
+      !claimGroup.some((belief) => belief.id === idempotentTarget.id)
+        ? [...claimGroup, idempotentTarget]
+        : claimGroup;
     const sameContent = existingGroup.filter((belief) => belief.normalizedContent === normalizedContent);
     const conflicts = existingGroup.filter((belief) => belief.normalizedContent !== normalizedContent);
+    // Wave 30 idempotent assertion (B-1, `docs/v2/02-…:180`): a re-assertion by
+    // the *same* author of the same value under the same claim key is the same
+    // memory unit — it adds support (a new evidence root, a new quote), never a
+    // duplicate row. A different author still mints its own row (the belief
+    // group is what corroborates, and sybil resistance depends on counting
+    // principals), a different value still contests/supersedes, and an
+    // operation that exists to move the belief (`supersede` / `contest`) or a
+    // caller-pinned `beliefId` always writes a row. A re-assertion after
+    // retraction/supersession mints a new row too: the old one is no longer in
+    // `existingGroup`.
     const now = this.nowFn();
     const newValidAt = input.validAt ?? now;
     let contested = false;
@@ -3819,6 +3914,7 @@ export class CortexEngine {
       sameContent,
       groupStanding,
       belief,
+      ...(idempotentTarget ? { idempotentTarget } : {}),
     };
   }
 
@@ -3859,6 +3955,9 @@ export class CortexEngine {
     signer: PrincipalKeypair,
     vector: Float32Array,
   ): BeliefRecord {
+    if (prepared.idempotentTarget) {
+      return this.commitIdempotentBelief(prepared, prepared.idempotentTarget, signer);
+    }
     const {
       input,
       scope,
@@ -3960,6 +4059,144 @@ export class CortexEngine {
   }
 
   /**
+   * B-1 identity of one prepared assertion — the key two items must share to
+   * be the same memory unit: `(scopeId, claimKeyNorm, valueNorm, author)`.
+   *
+   * `undefined` when the item is not an idempotent `add`: `supersede`, `contest`
+   * and a caller-pinned `beliefId` always write their own row.
+   */
+  private idempotentKeyOf(prepared: PreparedBeliefAssertion): string | undefined {
+    if (prepared.operation !== "add") return undefined;
+    if (prepared.input.beliefId !== undefined) return undefined;
+    return [
+      prepared.scope.id,
+      normalizeValueText(prepared.claimKey),
+      normalizeValueText(prepared.content),
+      prepared.principal.principalId,
+    ].join("\u0000");
+  }
+
+  /**
+   * Commits a *re-assertion* onto the belief row it repeats instead of minting
+   * a second memory unit.
+   *
+   * The row's content, payload hash and signature are untouched — a verifier
+   * still resolves exactly the bytes the author signed — while the assertion's
+   * own contribution is attached: its new `derivations` edges (a second,
+   * independent evidence root is what "adds support" means), the verbatim
+   * quotes it verified, any entities/relations, the standing the group now
+   * earns, and one audit entry recording the replay. `tombstone.no_second_
+   * memory_unit` and B-1 both require exactly this: no duplicate row, no
+   * inflated belief count, support only from the new root.
+   */
+  private commitIdempotentBelief(
+    prepared: PreparedBeliefAssertion,
+    target: BeliefRecord,
+    signer: PrincipalKeypair,
+  ): BeliefRecord {
+    const {
+      input,
+      scope,
+      operation,
+      claimKey,
+      content,
+      parents,
+      now,
+      contested,
+      conflicts,
+      implicitConflicts,
+      groupStanding,
+    } = prepared;
+    const quotes = (input.quotes ?? [])
+      .map((quote) => quote.trim())
+      .filter((quote) => quote.length > 0);
+    this.writeGateway.transaction(() => {
+      for (const parent of parents) {
+        this.writeGateway.insertDerivation({
+          childId: target.id,
+          parentType: parent.type,
+          parentId: parent.id,
+          edgeStrength: "strict",
+          scopeId: scope.id,
+          createdAt: now,
+        });
+      }
+      this.applyEntitiesAndRelations(
+        scope.id,
+        target.id,
+        input.entities ?? [],
+        input.relations ?? [],
+        signer,
+      );
+      if (quotes.length > 0) this.mergeBeliefQuotes(target.id, quotes);
+      const rank: Record<Standing, number> = {
+        retracted: 0,
+        superseded: 0,
+        proposed: 1,
+        corroborated: 2,
+        contested: 2,
+        accepted: 3,
+      };
+      const current = this.getBelief(target.id) ?? target;
+      if (contested) {
+        const marked = new Set<string>();
+        for (const conflict of [...conflicts, ...implicitConflicts]) {
+          if (conflict.id === target.id || marked.has(conflict.id)) continue;
+          marked.add(conflict.id);
+          this.writeGateway.updateBelief(conflict.id, { standing: "contested" });
+        }
+      }
+      // Only ever an upgrade for the replayed row itself: a replay never
+      // demotes an already-`accepted` belief (its approval stands), and a
+      // contest can lift a `proposed`/`corroborated` group to `contested`.
+      const targetStanding: Standing = contested ? "contested" : groupStanding;
+      if ((rank[targetStanding] ?? 0) > (rank[current.standing] ?? 0)) {
+        this.writeGateway.updateBelief(target.id, { standing: targetStanding });
+      }
+      this.writeGateway.appendAudit(signer, {
+        scopeId: scope.id,
+        entryType: "belief.assert",
+        targetId: target.id,
+        payloadHash: target.payloadHash,
+        metadata: { operation, claimKey, idempotent: true },
+      });
+      this.recordWatchEvents(scope.id, content, "belief.asserted", target.id, target.seq, now);
+    });
+    this.writeGateway.setReplicaHead(scope.id, target.seq, now);
+    return this.getBelief(target.id) ?? target;
+  }
+
+  /** Unions verified quotes into an existing belief's metadata block. */
+  private mergeBeliefQuotes(beliefId: string, quotes: readonly string[]): void {
+    const row = this.getBeliefRow(beliefId);
+    if (!row) return;
+    let metadata: Record<string, unknown> = {};
+    if (row.metadata_json) {
+      try {
+        const parsed = JSON.parse(row.metadata_json) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          metadata = parsed as Record<string, unknown>;
+        }
+      } catch {
+        metadata = {};
+      }
+    }
+    const existing = Array.isArray(metadata.quotes)
+      ? (metadata.quotes as unknown[]).filter((quote): quote is string => typeof quote === "string")
+      : [];
+    const merged = [...existing];
+    for (const quote of quotes) {
+      if (!merged.includes(quote)) merged.push(quote);
+    }
+    if (merged.length === existing.length) return;
+    metadata.quotes = merged;
+    this.writeGateway.run("UPDATE beliefs SET metadata_json = ? WHERE id = ?", [
+      JSON.stringify(metadata),
+      beliefId,
+    ]);
+  }
+
+  /**
    * Asserts many beliefs in one call.
    *
    * Two things make this different from a loop over `assertBelief()`:
@@ -4049,6 +4286,8 @@ export class CortexEngine {
       }
     }
 
+    /** First committed row per B-1 identity key, within this one batch. */
+    const committedByKey = new Map<string, BeliefRecord>();
     for (let position = 0; position < preparedEntries.length; position += 1) {
       const entry = preparedEntries[position];
       if (!entry) continue;
@@ -4062,7 +4301,24 @@ export class CortexEngine {
         continue;
       }
       try {
-        result.beliefs.push(this.commitValidatedBelief(entry.prepared, signer, vector));
+        // Intra-batch B-1 idempotency: every item was validated against the
+        // pre-batch database, so two items that are the same memory unit would
+        // otherwise both prepare a row (identical ids when `derivedFrom` is
+        // identical → `UNIQUE constraint failed: beliefs.id`, or two duplicate
+        // rows when it is not). The first committed row of a key becomes the
+        // target the later item merges its derivations and quotes into.
+        const idempotentKey = this.idempotentKeyOf(entry.prepared);
+        if (idempotentKey !== undefined) {
+          const committed = committedByKey.get(idempotentKey);
+          if (committed !== undefined && entry.prepared.idempotentTarget === undefined) {
+            entry.prepared.idempotentTarget = committed;
+          }
+        }
+        const belief = this.commitValidatedBelief(entry.prepared, signer, vector);
+        result.beliefs.push(belief);
+        if (idempotentKey !== undefined && !committedByKey.has(idempotentKey)) {
+          committedByKey.set(idempotentKey, belief);
+        }
       } catch (error) {
         result.failed.push({
           index: entry.index,
@@ -4520,7 +4776,7 @@ export class CortexEngine {
         this.writeGateway.run("INSERT INTO belief_fts (id, scope_id, content) VALUES (?, ?, ?)", [
           row.id,
           scope.id,
-          row.content,
+          beliefFtsText(row.claim_key, row.content),
         ]);
         await this.storeVector("belief", row.id, scope.id, row.content);
         totals.beliefsIndexed += 1;
@@ -7619,6 +7875,130 @@ export class CortexEngine {
   }
 
   /**
+   * Wave 30 arm — exact `claim_key` lookup over `beliefs`.
+   *
+   * The claim key is a belief's structured address (`payments.vendor#sla`), and
+   * it is routinely absent from the body text: the proposition names the value
+   * ("the vendor SLA is 99.9%") while the key names the axis. A query that
+   * spells the key out is therefore an exact address lookup, not a bag-of-words
+   * BM25 match, which is why this arm carries `RRF_WEIGHT_CLAIM_KEY`.
+   *
+   * Two bounded lookups run, both restricted by `scope_id` so
+   * `idx_beliefs_scope_claim` is the access path:
+   *
+   *  1. whole-query equality against `claim_key` / `normalized_claim`
+   *     (`payments.vendor#sla`, `payments vendor sla`, `payments-vendor-sla`);
+   *  2. a token-presence pass that requires *every* query token to appear in
+   *     the key, then re-verifies real token membership in JS so a substring
+   *     hit ("pay" inside "payments") is never mistaken for a match.
+   *
+   * The caller passes its already scope-, standing- and as-of-filtered
+   * `beliefsVisible` map; only ids present there may enter the arm, so it can
+   * never widen a scope, resurrect a retracted belief or leak a superseded one
+   * into a live query.
+   */
+  private claimKeyHits(
+    scopeId: string,
+    query: string,
+    tokens: string[],
+    beliefsVisible: Map<string, BeliefRow>,
+  ): Array<{ id: string; type: "belief"; score: number }> {
+    if (tokens.length === 0 || beliefsVisible.size === 0) return [];
+    const searchTokens = tokens.slice(0, CLAIM_KEY_MAX_TOKENS);
+    const normalizedQuery = normalizeValueText(query);
+    const normalizedTokenText = normalizeValueText(searchTokens.join(" "));
+    const rows: Array<{ id: string; claim_key: string; normalized_claim: string; seq: number }> = [];
+    const seen = new Set<string>();
+    const collect = (query: string, params: unknown[]): void => {
+      const found = this.writeGateway.all<{
+        id: string;
+        claim_key: string;
+        normalized_claim: string;
+        seq: number;
+      }>(query, params);
+      for (const row of found) {
+        if (seen.has(row.id)) continue;
+        seen.add(row.id);
+        rows.push(row);
+      }
+    };
+    try {
+      // (1) Whole-query equality — an index seek on (scope_id, claim_key).
+      const forms = new Set<string>();
+      const rawQuery = String(query ?? "").trim();
+      if (rawQuery.length > 0 && rawQuery.length <= 200) forms.add(rawQuery);
+      for (const separator of [".", "_", "-", ":", "/", "#", " "]) {
+        const form = searchTokens.join(separator);
+        if (form.length > 0) forms.add(form);
+      }
+      const claimForms = [...forms];
+      if (claimForms.length > 0) {
+        collect(
+          `SELECT id, claim_key, normalized_claim, seq FROM beliefs
+            WHERE scope_id = ? AND claim_key IN (${claimForms.map(() => "?").join(", ")})
+            ORDER BY seq LIMIT ${CLAIM_KEY_LOOKUP_LIMIT}`,
+          [scopeId, ...claimForms],
+        );
+      }
+      const normalizedForms = [
+        ...new Set([normalizedQuery, normalizedTokenText].filter((form) => form.length > 0)),
+      ];
+      if (normalizedForms.length > 0) {
+        collect(
+          `SELECT id, claim_key, normalized_claim, seq FROM beliefs
+            WHERE scope_id = ? AND normalized_claim IN (${normalizedForms.map(() => "?").join(", ")})
+            ORDER BY seq LIMIT ${CLAIM_KEY_LOOKUP_LIMIT}`,
+          [scopeId, ...normalizedForms],
+        );
+      }
+      // (2) Token-presence pass: every query token must occur in the key.
+      const like = searchTokens
+        .map(() => "(lower(claim_key) LIKE ? ESCAPE '\\' OR normalized_claim LIKE ? ESCAPE '\\')")
+        .join(" AND ");
+      const likeParams = searchTokens.flatMap((token) => {
+        const escaped = token.replace(/[\\%_]/gu, (char) => `\\${char}`);
+        return [`%${escaped.toLowerCase()}%`, `%${escaped}%`];
+      });
+      collect(
+        `SELECT id, claim_key, normalized_claim, seq FROM beliefs
+          WHERE scope_id = ? AND ${like}
+          ORDER BY seq LIMIT ${CLAIM_KEY_LOOKUP_LIMIT}`,
+        [scopeId, ...likeParams],
+      );
+    } catch {
+      // A malformed lookup contributes nothing; every other leg still ranks.
+      return [];
+    }
+    const best = new Map<string, { id: string; score: number; seq: number }>();
+    for (const row of rows) {
+      if (!beliefsVisible.has(row.id)) continue;
+      const keyTokens = new Set(
+        normalizeQueryTokens(`${row.claim_key} ${row.normalized_claim}`),
+      );
+      if (keyTokens.size === 0) continue;
+      let matched = 0;
+      for (const token of searchTokens) {
+        if (keyTokens.has(token)) matched += 1;
+      }
+      if (matched === 0) continue;
+      const normalizedKey = normalizeValueText(row.claim_key);
+      const exact =
+        normalizedKey.length > 0 &&
+        (normalizedKey === normalizedQuery || normalizedKey === normalizedTokenText);
+      const coverage = matched / searchTokens.length;
+      const score = exact ? 1 : 0.4 + 0.6 * coverage;
+      const prior = best.get(row.id);
+      if (prior === undefined || score > prior.score) {
+        best.set(row.id, { id: row.id, score, seq: row.seq });
+      }
+    }
+    return [...best.values()]
+      .sort((a, b) => b.score - a.score || a.seq - b.seq || (a.id < b.id ? -1 : 1))
+      .slice(0, CLAIM_KEY_LOOKUP_LIMIT)
+      .map((row) => ({ id: row.id, type: "belief" as const, score: row.score }));
+  }
+
+  /**
    * Wave 28 recall orchestration: the L5 zero-oracle confidence router over the
    * Tier A/B/C fast pipeline and the escalated Tier D pass.
    *
@@ -7869,12 +8249,25 @@ export class CortexEngine {
     }
     const beliefsVisible = new Map<string, BeliefRow>();
     if (!fastEvidenceOnly) {
+      // A point-in-time query (`asOfValid` / `asOfRecorded`) is asking about
+      // the past, so a *superseded* row must reach the temporal window check:
+      // it is precisely the row that held the value at the requested instant,
+      // and `invalid_at` / `expired_at` decide whether it was live then. A live
+      // query (no window, no history) keeps superseded rows out exactly as
+      // before, and a `retracted` row stays invisible unless the caller asked
+      // for `includeHistory`.
+      const hasTemporalWindow =
+        request.asOfValid !== undefined || request.asOfRecorded !== undefined;
       for (const row of this.writeGateway.all<BeliefRow>("SELECT * FROM beliefs WHERE scope_id = ?", [
         scope.id,
       ])) {
         if (!includeHistory) {
-          if (row.standing === "retracted" || row.standing === "superseded") continue;
-          if (row.expired_at !== null) continue;
+          if (row.standing === "retracted") continue;
+          if (row.standing === "superseded") {
+            if (!hasTemporalWindow) continue;
+          } else if (row.expired_at !== null) {
+            continue;
+          }
         }
         if (!this.standingAllowed(row.standing, request.minStanding)) continue;
         if (!temporalBeliefOk(row, request.asOfValid, request.asOfRecorded)) continue;
@@ -7892,6 +8285,7 @@ export class CortexEngine {
     const legPpr = { candidates: 0, bestScore: 0 };
     const ftsEvidence: Array<{ id: string; type: "evidence"; score: number }> = [];
     const ftsBeliefs: Array<{ id: string; type: "belief"; score: number }> = [];
+    const claimKeyBeliefs: Array<{ id: string; type: "belief"; score: number }> = [];
     const pprHits: Array<{ id: string; type: "evidence" | "belief"; score: number }> = [];
 
     const tokens = normalizeQueryTokens(query);
@@ -7929,6 +8323,15 @@ export class CortexEngine {
           ftsBeliefs.push({ id: row.id, type: "belief", score: row.score });
           legFts.bestScore = Math.max(legFts.bestScore, row.score);
         }
+        // Wave 30 exact `claim_key` arm: a query that names the fact key is a
+        // structured address even when the body text never repeats it. The arm
+        // is bounded, deterministic, and gated by the same `beliefsVisible`
+        // map every other belief leg uses (scope, standing, as-of window).
+        for (const row of this.claimKeyHits(scope.id, query, tokens, beliefsVisible)) {
+          if (!beliefsVisible.has(row.id)) continue;
+          claimKeyBeliefs.push(row);
+          legFts.bestScore = Math.max(legFts.bestScore, row.score);
+        }
       }
       if (
         tokens.length >= IDF_RARE_MIN_TOKENS &&
@@ -7948,7 +8351,9 @@ export class CortexEngine {
       }
       ftsEvidence.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
       ftsBeliefs.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
-      legFts.candidates = ftsEvidence.length + ftsBeliefs.length + ftsRareEvidence.length;
+      claimKeyBeliefs.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+      legFts.candidates =
+        ftsEvidence.length + ftsBeliefs.length + claimKeyBeliefs.length + ftsRareEvidence.length;
     }
 
     // Wave 27 request-level leg switches. Absent map = tuned default; a flag
@@ -8440,6 +8845,7 @@ export class CortexEngine {
     const hasSignal =
       ftsEvidence.length > 0 ||
       ftsBeliefs.length > 0 ||
+      claimKeyBeliefs.length > 0 ||
       vectorHits.length > 0 ||
       matchedEntities.length > 0 ||
       autoSeeds.length > 0 ||
@@ -9008,6 +9414,11 @@ export class CortexEngine {
     };
     addLeg(ftsEvidence, RRF_WEIGHT_FTS);
     addLeg(ftsBeliefs, RRF_WEIGHT_FTS);
+    // Wave 30 exact fact-key leg: a query that spells the claim key out is an
+    // exact address lookup, so it outranks BM25 by a hair while a body-only
+    // match keeps the plain lexical weight. Bounded and deterministic: the
+    // arm's own order is coverage, then `seq`.
+    addLeg(claimKeyBeliefs, RRF_WEIGHT_CLAIM_KEY);
     // PPR echo vs. graph discovery.
     //
     // - A passage only reachable through a bridge is what multi-hop recall

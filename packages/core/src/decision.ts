@@ -80,7 +80,23 @@ export interface DecisionResponse {
   model: string;
   answers: DecisionAnswer[];
   usage?: DecisionUsage;
+  /**
+   * Server calibration stamp (`{id, tpr, tnr, tpr_plus_tnr_minus_1}`), when the
+   * endpoint returns one. The caller compares `id` against the stamp registered
+   * for `(model, kind)`; a mismatch means the probabilities are uncalibrated
+   * (`models.decision_stale_calibration`), so the stamp is carried through
+   * verbatim rather than dropped.
+   */
+  calibration?: DecisionCalibrationStamp;
   raw?: unknown;
+}
+
+/** Calibration stamp returned by a decision endpoint. */
+export interface DecisionCalibrationStamp {
+  id: string;
+  tpr?: number;
+  tnr?: number;
+  tprPlusTnrMinusOne?: number;
 }
 
 /** A decision model: one `decide` call per bounded question batch. */
@@ -147,11 +163,22 @@ interface RawDecisionAnswer {
   type?: string;
   probability?: number;
   confidence?: number;
+  /** System One single-label heads may emit the score under this key. */
+  likelihood?: number;
   label?: string;
   answer?: string;
   choice?: string | boolean;
   score?: number;
   rationale?: string;
+}
+
+/** Shared wire shape of a decision response (`/decisions` or System One). */
+interface RawDecisionResponsePayload {
+  model?: string;
+  answers?: RawDecisionAnswer[] | Record<string, RawDecisionAnswer>;
+  results?: RawDecisionAnswer[];
+  usage?: RawDecisionUsage;
+  calibration?: unknown;
 }
 
 function labelToProbability(label: string | undefined): number | undefined {
@@ -201,6 +228,85 @@ export function normalizeDecisionAnswer(
 export function answerProbability(response: DecisionResponse, index = 0): number {
   const answer = response.answers.find((entry) => entry.index === index) ?? response.answers[index];
   return answer?.probability ?? 0;
+}
+
+/** Usage row as it may arrive on the wire (snake_case or camelCase). */
+export interface RawDecisionUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+}
+
+/** Normalizes either wire casing into `DecisionUsage`; empty usage is absent. */
+function readDecisionUsage(raw: RawDecisionUsage | undefined): DecisionUsage | undefined {
+  if (!raw) return undefined;
+  const promptTokens = raw.input_tokens ?? raw.prompt_tokens ?? raw.promptTokens;
+  const completionTokens =
+    raw.output_tokens ?? raw.completion_tokens ?? raw.completionTokens ?? raw.outputTokens;
+  const totalTokens = raw.total_tokens ?? raw.totalTokens;
+  const usage: DecisionUsage = {
+    ...(promptTokens !== undefined ? { promptTokens } : {}),
+    ...(completionTokens !== undefined ? { completionTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+  };
+  return Object.keys(usage).length > 0 ? usage : undefined;
+}
+
+/** Highest generated-token count reported under any of the wire aliases. */
+function emittedCompletionTokens(raw: RawDecisionUsage | undefined): number {
+  if (!raw) return 0;
+  let emitted = 0;
+  for (const value of [
+    raw.output_tokens,
+    raw.completion_tokens,
+    raw.completionTokens,
+    raw.outputTokens,
+  ]) {
+    if (typeof value === "number" && Number.isFinite(value) && value > emitted) emitted = value;
+  }
+  return emitted;
+}
+
+/** Reads an optional calibration stamp without inventing a missing one. */
+function readCalibrationStamp(raw: unknown): DecisionCalibrationStamp | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  const id = typeof record.id === "string" && record.id.length > 0 ? record.id : undefined;
+  if (!id) return undefined;
+  const tpr = typeof record.tpr === "number" ? record.tpr : undefined;
+  const tnr = typeof record.tnr === "number" ? record.tnr : undefined;
+  const combined = record.tpr_plus_tnr_minus_1 ?? record.tprPlusTnrMinusOne;
+  return {
+    id,
+    ...(tpr !== undefined ? { tpr } : {}),
+    ...(tnr !== undefined ? { tnr } : {}),
+    ...(typeof combined === "number" ? { tprPlusTnrMinusOne: combined } : {}),
+  };
+}
+
+/** Thrown when a decision endpoint generates tokens instead of classifying. */
+export const DECISION_TOKEN_EMISSION_ERROR = "decision_model_emitted_tokens";
+
+/**
+ * A decision endpoint must behave like a classifier head: no generated tokens.
+ * A response reporting tokens under *either* `completion_tokens` or
+ * `output_tokens` is rejected (`models.decision_zero_output_tokens`), including
+ * a payload that zeroes one alias while populating the other.
+ */
+function assertZeroOutputTokens(raw: RawDecisionUsage | undefined, client: string): void {
+  const emitted = emittedCompletionTokens(raw);
+  if (emitted > 0) {
+    throw new Error(
+      `${client}: decision model emitted ${emitted} completion tokens ` +
+        `(${DECISION_TOKEN_EMISSION_ERROR}); a classifier head must emit zero output tokens`,
+    );
+  }
 }
 
 /** HTTP client for the OpenAI/LiteLLM-compatible `/v1/decisions` spec. */
@@ -275,21 +381,8 @@ export class HttpDecisionsClient implements DecisionModel {
       if (!response.ok) {
         throw new Error(`HttpDecisionsClient: HTTP ${response.status} ${await response.text()}`);
       }
-      const payload = (await response.json()) as {
-        model?: string;
-        answers?: RawDecisionAnswer[];
-        usage?: {
-          input_tokens?: number;
-          output_tokens?: number;
-          prompt_tokens?: number;
-          completion_tokens?: number;
-          total_tokens?: number;
-          promptTokens?: number;
-          completionTokens?: number;
-          totalTokens?: number;
-        };
-      };
-      const rawAnswers = payload.answers ?? [];
+      const payload = (await response.json()) as RawDecisionResponsePayload;
+      const rawAnswers = Array.isArray(payload.answers) ? payload.answers : [];
       const answers = request.questions.map((question, index) => {
         const raw =
           rawAnswers.find(
@@ -301,24 +394,252 @@ export class HttpDecisionsClient implements DecisionModel {
           rawAnswers[index];
         return normalizeDecisionAnswer(raw ?? {}, index, question);
       });
-      const promptTokens =
-        payload.usage?.input_tokens ?? payload.usage?.prompt_tokens ?? payload.usage?.promptTokens;
-      const completionTokens =
-        payload.usage?.output_tokens ??
-        payload.usage?.completion_tokens ??
-        payload.usage?.completionTokens;
-      const totalTokens = payload.usage?.total_tokens ?? payload.usage?.totalTokens;
-      const usage = payload.usage
-        ? {
-            ...(promptTokens !== undefined ? { promptTokens } : {}),
-            ...(completionTokens !== undefined ? { completionTokens } : {}),
-            ...(totalTokens !== undefined ? { totalTokens } : {}),
-          }
-        : undefined;
+      const usage = readDecisionUsage(payload.usage);
+      const calibration = readCalibrationStamp(payload.calibration);
       return {
         model: payload.model ?? request.model ?? this.model,
         answers,
-        ...(usage && Object.keys(usage).length > 0 ? { usage } : {}),
+        ...(usage ? { usage } : {}),
+        ...(calibration ? { calibration } : {}),
+        raw: payload,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/** The two decision wire protocols the codebase speaks. */
+export type DecisionProtocol = "decisions" | "systemone";
+
+/**
+ * Picks the decision wire protocol from the configured model id and endpoint.
+ *
+ * The default is the OpenAI/LiteLLM-compatible `/decisions` spec. System One
+ * models (`hindsight-ai/hs-decide-*`, `jev-*`) and endpoints that already name
+ * the protocol (`…/systemone`) select `SystemOneDecisionsClient`. Callers keep
+ * using the existing `CORTEX_DECISION_MODEL` + `CORTEX_LLM_BASE_URL` pair, so
+ * this adds zero environment variables.
+ */
+export function detectDecisionProtocol(
+  model: string | undefined,
+  baseUrl: string,
+): DecisionProtocol {
+  const modelId = (model ?? "").trim().toLowerCase();
+  const endpoint = (baseUrl ?? "").trim().toLowerCase();
+  if (/(^|\/)(hs-decide|jev-)/u.test(modelId)) return "systemone";
+  if (endpoint.includes("/systemone")) return "systemone";
+  return "decisions";
+}
+
+/** Question entry of the System One request map. */
+interface SystemOneQuestionPayload {
+  type: DecisionQuestionKind;
+  instructions: string;
+  criteria?: Record<string, number>;
+  options?: string[];
+}
+
+/** Kind aliases a System One server may use on the wire. */
+const SYSTEM_ONE_KIND_ALIASES: Record<string, DecisionQuestionKind> = {
+  predicate: "predicate",
+  boolean: "predicate",
+  bool: "predicate",
+  yes_no: "predicate",
+  "yes/no": "predicate",
+  likelihood: "predicate",
+  probability: "predicate",
+  choice: "choice",
+  option: "choice",
+  multiple_choice: "choice",
+  "multiple-choice": "choice",
+  score: "score",
+  numeric: "score",
+  number: "score",
+  rating: "score",
+  likert: "score",
+};
+
+function normalizeSystemOneKind(
+  rawType: string | undefined,
+  question: DecisionQuestion | undefined,
+): DecisionQuestionKind {
+  const alias = rawType ? SYSTEM_ONE_KIND_ALIASES[rawType.trim().toLowerCase()] : undefined;
+  if (alias) return alias;
+  if (rawType === "predicate" || rawType === "choice" || rawType === "score") return rawType;
+  return question?.kind ?? "predicate";
+}
+
+/** Flattens an answer map or array into keyed raw rows. */
+function collectSystemOneAnswers(
+  raw: RawDecisionResponsePayload["answers"] | RawDecisionResponsePayload["results"],
+): Array<{ key: string; raw: RawDecisionAnswer }> {
+  const entries: Array<{ key: string; raw: RawDecisionAnswer }> = [];
+  if (Array.isArray(raw)) {
+    raw.forEach((entry, index) => {
+      if (entry && typeof entry === "object") {
+        entries.push({ key: entry.name ?? entry.id ?? String(index), raw: entry });
+      }
+    });
+    return entries;
+  }
+  if (raw && typeof raw === "object") {
+    for (const [key, entry] of Object.entries(raw)) {
+      if (entry && typeof entry === "object") entries.push({ key, raw: entry });
+    }
+  }
+  return entries;
+}
+
+/** `POST {base}/v1/systemone`, or `{base}/systemone` when `base` already names it. */
+export function systemOneEndpoint(baseUrl: string): string {
+  const trimmed = baseUrl.replace(/\/+$/u, "");
+  if (/\/systemone$/iu.test(trimmed)) return trimmed;
+  return /\/v1$/iu.test(trimmed) ? `${trimmed}/systemone` : `${trimmed}/v1/systemone`;
+}
+
+export interface SystemOneDecisionsClientOptions {
+  /** Base URL; the client appends `/v1/systemone` (or `/systemone` after `/v1`). */
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+  /** Defaults to `decision:${model}` so it shares the `/decisions` client id shape. */
+  id?: string;
+  timeoutMs?: number;
+  headers?: Record<string, string>;
+  /** Extra opaque state forwarded with the text under decision. */
+  state?: Record<string, unknown>;
+  /** Injectable fetch for hermetic tests. */
+  fetch?: typeof fetch;
+}
+
+/**
+ * Decision client for the System One protocol (`hs-decide-1-flash`).
+ *
+ * Same `DecisionModel` contract as {@link HttpDecisionsClient}, different wire
+ * shape:
+ *
+ *   request  -> { model, state, questions: { [id]: { type, instructions, criteria?, options? } } }
+ *   response <- { model, answers: { [id]: { type, probability|choice|score } }, usage, calibration }
+ *
+ * Two contract points are enforced, not assumed:
+ *  - **Zero output tokens** — a response with `usage.completion_tokens > 0` is
+ *    rejected (`decision_model_emitted_tokens`, `models.decision_zero_output_tokens`);
+ *    a classifier head emits none.
+ *  - **Calibration stamp** — a returned `calibration` object is carried through
+ *    on the response verbatim, so the caller can detect a stale stamp
+ *    (`models.decision_stale_calibration`) instead of trusting silent defaults.
+ */
+export class SystemOneDecisionsClient implements DecisionModel {
+  readonly id: string;
+  readonly endpoint: string;
+  private readonly model: string;
+  private readonly apiKey?: string;
+  private readonly timeoutMs: number;
+  private readonly extraHeaders: Record<string, string>;
+  private readonly state: Record<string, unknown>;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: SystemOneDecisionsClientOptions) {
+    if (!options.baseUrl) throw new Error("SystemOneDecisionsClient: baseUrl required");
+    if (!options.model) throw new Error("SystemOneDecisionsClient: model required");
+    this.endpoint = systemOneEndpoint(options.baseUrl);
+    this.model = options.model;
+    this.apiKey = options.apiKey;
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.extraHeaders = options.headers ?? {};
+    this.state = options.state ?? {};
+    this.id = options.id ?? `decision:${options.model}`;
+    const injected = options.fetch ?? (globalThis.fetch as typeof fetch | undefined);
+    if (!injected) throw new Error("SystemOneDecisionsClient: no fetch implementation available");
+    this.fetchImpl = injected;
+  }
+
+  private buildQuestions(request: DecisionRequest): Record<string, SystemOneQuestionPayload> {
+    const questions: Record<string, SystemOneQuestionPayload> = {};
+    request.questions.forEach((question, index) => {
+      const key = question.id ?? `q${index}`;
+      const instructions = question.context
+        ? `${question.prompt}\n${question.context}`
+        : question.prompt;
+      const entry: SystemOneQuestionPayload = { type: question.kind, instructions };
+      if (question.kind === "choice") {
+        entry.options = [...question.choices];
+      } else if (question.kind === "score") {
+        entry.criteria = { min: question.min ?? 0, max: question.max ?? 1 };
+      } else if (question.threshold !== undefined) {
+        entry.criteria = { threshold: question.threshold };
+      }
+      questions[key] = entry;
+    });
+    return questions;
+  }
+
+  async decide(request: DecisionRequest): Promise<DecisionResponse> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        ...this.extraHeaders,
+      };
+      if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
+      const body = {
+        model: request.model ?? this.model,
+        // `text` is written last: neither client state nor request metadata may
+        // silently overwrite the verbatim text under decision.
+        state: {
+          ...this.state,
+          ...(request.metadata ?? {}),
+          text: request.input,
+        },
+        questions: this.buildQuestions(request),
+      };
+      let payload: RawDecisionResponsePayload;
+      try {
+        const response = await this.fetchImpl(this.endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          throw new Error(`SystemOneDecisionsClient: HTTP ${response.status} ${await response.text()}`);
+        }
+        // The body read shares the timeout: a slow `response.json()` aborts with
+        // the same clean message instead of a bare AbortError.
+        payload = (await response.json()) as RawDecisionResponsePayload;
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") {
+          throw new Error(`SystemOneDecisionsClient: timed out after ${this.timeoutMs}ms`);
+        }
+        throw error;
+      }
+      const usage = readDecisionUsage(payload.usage);
+      assertZeroOutputTokens(payload.usage, "SystemOneDecisionsClient");
+      const entries = collectSystemOneAnswers(payload.answers ?? payload.results);
+      const answers = request.questions.map((question, index) => {
+        const key = question.id ?? `q${index}`;
+        const match =
+          entries.find((entry) => entry.key === key) ??
+          entries.find((entry) => entry.raw.index === index) ??
+          entries[index];
+        const raw = match?.raw ?? {};
+        const kind = normalizeSystemOneKind(raw.type ?? raw.kind, question);
+        const likelihood = typeof raw.likelihood === "number" ? raw.likelihood : undefined;
+        const normalized: RawDecisionAnswer = { ...raw, type: kind };
+        if (likelihood !== undefined) {
+          normalized.probability = raw.probability ?? likelihood;
+          normalized.score = raw.score ?? likelihood;
+        }
+        return normalizeDecisionAnswer(normalized, index, question);
+      });
+      const calibration = readCalibrationStamp(payload.calibration);
+      return {
+        model: payload.model ?? request.model ?? this.model,
+        answers,
+        ...(usage ? { usage } : {}),
+        ...(calibration ? { calibration } : {}),
         raw: payload,
       };
     } finally {

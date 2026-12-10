@@ -1517,9 +1517,21 @@ describe("idempotency_key deduplication", () => {
     expect(replay.structuredContent).toEqual(first.structuredContent);
     expect(h.engine.listBeliefs(DEFAULT_PRIVATE_SCOPE_ID)).toHaveLength(1);
 
-    // without a key the engine genuinely appends a second belief row
+    // without a key the *identical* (claim_key, content, author) is still the
+    // same memory unit (B-1): same belief, still one row. No second row, no
+    // inflated proof count.
     const { idempotency_key: _key, ...anonymous } = args;
-    const duplicate = await h.tool("cortex_assert", anonymous);
+    const sameClaim = await h.tool("cortex_assert", anonymous);
+    expect(sameClaim.isError).toBeUndefined();
+    expect(sameClaim.structuredContent.belief_id).toBe(first.structuredContent.belief_id);
+    expect(h.engine.listBeliefs(DEFAULT_PRIVATE_SCOPE_ID)).toHaveLength(1);
+
+    // a genuinely distinct claim/value without a key does append a new row
+    const duplicate = await h.tool("cortex_assert", {
+      ...anonymous,
+      claim_key: "price#tier_c",
+      content: "Q3 tier C pricing was approved by A. Weber.",
+    });
     expect(duplicate.isError).toBeUndefined();
     expect(duplicate.structuredContent.belief_id).not.toBe(
       first.structuredContent.belief_id,

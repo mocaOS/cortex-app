@@ -322,6 +322,12 @@ export interface ListUnenrichedOptions {
   limit?: number;
   /** Skip evidence whose plaintext is shorter than this many characters. */
   minChars?: number;
+  /**
+   * Restrict the queue to these source documents (`sourceUri` values, with
+   * evidence lacking a URI addressed as `evidence://<id>`). Omitted means the
+   * whole scope, exactly as before.
+   */
+  sourceUris?: readonly string[];
 }
 
 export interface MarkEvidenceEnrichedInput {
@@ -900,6 +906,18 @@ function uniqueExact(values: Iterable<string>, limit = MAX_SOURCE_EVIDENCE_IDS):
   return out;
 }
 
+/** Bound on `IN (...)` source-document filters, well under SQLite's parameter cap. */
+const MAX_SOURCE_URI_FILTERS = 500;
+
+/**
+ * Trims, dedupes and bounds a `sourceUris` filter. An empty result means the
+ * queue is scope-wide, so callers can pass `[]` without narrowing anything.
+ */
+function normalizeSourceUris(values: readonly string[] | undefined): string[] {
+  if (!Array.isArray(values) || values.length === 0) return [];
+  return uniqueExact(values, MAX_SOURCE_URI_FILTERS);
+}
+
 /** Keep the longer non-empty text so a short alias note never erases a good description. */
 function richerText(
   current: string | null | undefined,
@@ -1055,6 +1073,14 @@ export class EnrichmentStore {
       "(s.evidence_id IS NULL OR s.content_hash <> e.content_hash OR (? IS NOT NULL AND s.model_id <> ?))",
     );
     params.push(modelId ?? null, modelId ?? null);
+
+    const sourceUris = normalizeSourceUris(options.sourceUris);
+    if (sourceUris.length > 0) {
+      conditions.push(
+        `COALESCE(NULLIF(e.source_uri, ''), 'evidence://' || e.id) IN (${placeholders(sourceUris.length)})`,
+      );
+      params.push(...sourceUris);
+    }
 
     let sql = `SELECT e.id AS id, e.content_hash AS content_hash, e.source_uri AS source_uri
        FROM evidence e

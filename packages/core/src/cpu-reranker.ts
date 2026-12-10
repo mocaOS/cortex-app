@@ -20,6 +20,7 @@
  */
 
 import type { RerankResult, Reranker } from "./reranker.ts";
+import type { OnnxQuantization } from "./onnx-embedder.ts";
 import { isRetrievalStopword, retrievalStem } from "./stopwords.ts";
 
 const TOKEN_PATTERN = /[\p{L}\p{N}]+/gu;
@@ -1097,6 +1098,17 @@ export class CpuCrossFeatureReranker implements Reranker {
 
 export interface OnnxRerankerPreset {
   model: string;
+  /**
+   * Weight precision for this preset. A repo that ships only `onnx/model.onnx`
+   * (no `model_quantized.onnx`) must pin `fp32`; the default is `q8`.
+   */
+  dtype?: OnnxQuantization;
+  /**
+   * The single-label head emits raw logits through ONNX (e.g. `-2.0`, `3.5`).
+   * When set, scores outside `[0, 1]` are passed through a logistic function so
+   * the reranker always returns calibrated probabilities in `[0, 1]`.
+   */
+  applySigmoid?: boolean;
   license?: string;
   note?: string;
 }
@@ -1106,6 +1118,15 @@ export const ONNX_RERANKER_PRESETS: Record<string, OnnxRerankerPreset> = {
     model: "Xenova/ms-marco-MiniLM-L-6-v2",
     license: "Apache-2.0",
     note: "Compact English MS MARCO cross-encoder (sequence classification).",
+  },
+  "hs-rerank-1": {
+    model: "hindsight-ai/hs-rerank-1",
+    // Ships `onnx/model.onnx` only — the default `q8` fetch would 404.
+    dtype: "fp32",
+    // The HF single-label head returns raw logits through ONNX; calibrate them.
+    applySigmoid: true,
+    license: "MIT",
+    note: "Zero-key multilingual cross-encoder: 114M ModernBERT, 8,192 ctx, 8 languages.",
   },
 };
 
@@ -1155,15 +1176,46 @@ function isClassificationRow(value: unknown): value is ClassificationRow {
   );
 }
 
-function scoreOutputGroup(group: unknown): number {
+function scoreOutputGroup(group: unknown, applySigmoid: boolean): number {
   const items = Array.isArray(group) ? group : [group];
   const rows = items.filter(isClassificationRow);
   if (rows.length === 0) return 0;
+  // A single-label head emits exactly one row whose label is arbitrary
+  // (`LABEL_0`) and whose value is the relevance logit. Reading that row as the
+  // negative class (the historical two-class reading) would invert a strong
+  // match into ~0, so `applySigmoid` presets take the row as-is.
+  if (applySigmoid && rows.length === 1) return calibrateScore(rows[0]?.score ?? 0, true);
   const positive = rows.find((row) => /label_1|positive|relevant|true/iu.test(row.label ?? ""));
-  if (positive) return clamp01(positive.score ?? 0);
+  if (positive) return calibrateScore(positive.score ?? 0, applySigmoid);
   const negative = rows.find((row) => /label_0|negative|irrelevant|false/iu.test(row.label ?? ""));
-  if (negative) return clamp01(1 - (negative.score ?? 0));
-  return clamp01(Math.max(...rows.map((row) => row.score ?? 0)));
+  if (negative) {
+    const score = negative.score ?? 0;
+    // Probabilities: invert the negative class. Logits: the complement of the
+    // sigmoid, never `sigmoid(1 - logit)` — the latter is not monotone in the
+    // logit and compresses the useful range.
+    return applySigmoid ? 1 - sigmoid(score) : clamp01(1 - score);
+  }
+  return calibrateScore(Math.max(...rows.map((row) => row.score ?? 0)), applySigmoid);
+}
+
+/** Logistic function; `1 / (1 + e^-x)`. */
+function sigmoid(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return 1 / (1 + Math.exp(-value));
+}
+
+/**
+ * Maps a cross-encoder score into `[0, 1]`.
+ *
+ * A head that emits probabilities (no `applySigmoid`) only needs the clamp.
+ * A head that emits raw logits gets the logistic applied **unconditionally**:
+ * the sigmoid is strictly monotone, so `-2.0 → 0.119`, `0 → 0.5`,
+ * `1.5 → 0.818`, `3.5 → 0.971`. Keeping values in `[0, 1]` untouched would
+ * break exactly that ordering (`logit 1.5` would score below `logit 1.0`, and
+ * `logit 0` below `logit -0.1`), which a raw-logit head cannot tolerate.
+ */
+function calibrateScore(value: number, applySigmoid: boolean): number {
+  return applySigmoid ? sigmoid(value) : clamp01(value);
 }
 
 /**
@@ -1181,6 +1233,7 @@ export class OnnxLocalReranker implements Reranker {
   readonly preset?: string;
   private readonly device: string;
   private readonly dtype: string;
+  private readonly applySigmoid: boolean;
   private readonly pipelineFactory?: OnnxRerankerPipelineFactory;
   private readonly loadModule?: (specifier: string) => Promise<{ pipeline?: OnnxRerankerPipelineFactory }>;
   private readonly fallbackToCpu: boolean;
@@ -1196,7 +1249,10 @@ export class OnnxLocalReranker implements Reranker {
     this.model = model;
     if (presetName) this.preset = presetName;
     this.device = options.device ?? "cpu";
-    this.dtype = options.dtype ?? "q8";
+    // A preset that ships only `onnx/model.onnx` pins fp32; every preset
+    // without an explicit dtype keeps the historical `q8` default.
+    this.dtype = preset?.dtype ?? options.dtype ?? "q8";
+    this.applySigmoid = preset?.applySigmoid ?? false;
     this.pipelineFactory = options.pipelineFactory;
     this.loadModule = options.loadModule;
     this.fallbackToCpu = options.fallbackToCpu ?? true;
@@ -1231,7 +1287,7 @@ export class OnnxLocalReranker implements Reranker {
         `OnnxLocalReranker: pipeline returned ${groups.length} scores for ${expected} query/document pairs`,
       );
     }
-    return groups.map(scoreOutputGroup);
+    return groups.map((group) => scoreOutputGroup(group, this.applySigmoid));
   }
 
   private async scoreDocuments(query: string, documents: string[]): Promise<number[]> {
