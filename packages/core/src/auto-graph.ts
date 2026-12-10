@@ -419,17 +419,85 @@ const CONTRACTION_NOISE: ReadonlySet<string> = new Set([
 export function isNoiseAutoEntity(displayOrNormalized: string): boolean {
   const raw = String(displayOrNormalized ?? "").normalize("NFKC").trim();
   if (raw.length === 0) return true;
-  if (CONTRACTION_NOISE.has(raw.toLowerCase())) return true;
+  if (isContractionAutoEntity(raw)) return true;
   const normalizedName = normalizeAutoEntityName(raw);
   if (normalizedName.length < 2) return true;
+  const words = normalizedName.split(" ").filter((word) => word.length > 0);
+  if (words.length === 1) return UNIVERSAL_SINGLE_WORD_NOISE.has(words[0] as string);
+  return false;
+}
+
+/**
+ * Contraction-only half of {@link isNoiseAutoEntity}.
+ *
+ * Wave 33 §1.1: the retrieval-grade mention compiler (L1 `subject_mentions`)
+ * shares the visual graph's contraction gate but *not* its whole word filter —
+ * a discourse marker (`"Meanwhile"`) may be a real title, while a contraction
+ * (`"I've"`, `"It's"`, `"Don't"`) is a clause in every document type and stays
+ * rejected even when it recurs. Exported as a pure helper so both consumers
+ * apply exactly one definition.
+ */
+export function isContractionAutoEntity(displayOrNormalized: string): boolean {
+  const raw = String(displayOrNormalized ?? "").normalize("NFKC").trim();
+  if (raw.length === 0) return false;
+  if (CONTRACTION_NOISE.has(raw.toLowerCase())) return true;
+  const normalizedName = normalizeAutoEntityName(raw);
   if (CONTRACTION_NOISE.has(normalizedName)) return true;
   const words = normalizedName.split(" ").filter((word) => word.length > 0);
   // A span that opens with a contraction is a clause, not a name:
   // "Don't Forget" → "don t forget", "We're Going to Frankfurt" → "we re …".
-  if (words.length >= 2 && CONTRACTION_NOISE.has(`${words[0]} ${words[1]}`)) return true;
-  if (words.length === 1) return UNIVERSAL_SINGLE_WORD_NOISE.has(words[0] as string);
-  return false;
+  return words.length >= 2 && CONTRACTION_NOISE.has(`${words[0]} ${words[1]}`);
 }
+
+/**
+ * Speech fillers / interjections that name nothing in *any* document type.
+ *
+ * Wave 33 §1.1 rule 3: these stay rejected in L1 `subject_mentions` **even when
+ * they carry a witness**, because dialogue legitimately repeats them
+ * mid-sentence, in a title and in the scope dictionary. Every entry is also in
+ * {@link UNIVERSAL_SINGLE_WORD_NOISE}, so sharing the definition keeps the
+ * visual graph's strictness exactly where Wave 31 left it.
+ */
+export const SPEECH_FILLER_WORDS: ReadonlySet<string> = new Set([
+  // English interjections / acknowledgements
+  "yeah", "yep", "yup", "nope", "nah", "okay", "ok", "alright", "uh", "um",
+  "umm", "hmm", "hm", "ah", "oh", "ooh", "wow", "hey", "hi", "hello", "bye",
+  "thanks", "thank", "please", "sorry", "sure", "yes", "no",
+  // dangling contraction clitics ("I've" → "i ve" → "ve")
+  "ve", "ll", "re", "m", "d", "t",
+  // German equivalents (incl. ASCII spellings)
+  "ja", "nein", "genau", "hallo", "danke", "bitte", "klar", "gut", "super",
+]);
+
+/**
+ * Leading conjunctions and discourse markers.
+ *
+ * Wave 33 §1.1 rule 4: unlike a speech filler, one of these *can* be a name
+ * ("Meanwhile" the film, "And" the artist), so a mid-sentence repeat alone must
+ * never promote it — it needs a second, independent dictionary or title/heading
+ * witness. The strict visual extractor already drops most of them as universal
+ * single-word noise, and the coordinating conjunctions it leaves (`"And"`,
+ * `"But"`, `"So"`) are rejected there by its sentence-start rule; sharing the
+ * list keeps both consumers agreeing on which words need a second witness.
+ */
+export const DISCOURSE_MARKER_WORDS: ReadonlySet<string> = new Set([
+  "actually", "basically", "honestly", "literally", "obviously", "apparently",
+  "anyway", "anyways", "whatever", "whenever", "wherever", "meanwhile",
+  "otherwise", "furthermore", "moreover", "nonetheless", "nevertheless",
+  "therefore", "however", "although", "though", "because", "unless", "until",
+  "besides", "instead", "maybe", "perhaps", "probably", "definitely",
+  "certainly", "totally", "exactly", "precisely", "absolutely", "really",
+  "truly", "just", "still", "already", "almost", "always", "never", "often",
+  "sometimes", "usually", "again",
+  // deictic place / time adverbs
+  "here", "there", "now", "then", "today", "tomorrow", "yesterday", "tonight",
+  // coordinating / subordinating conjunctions
+  "and", "but", "so", "or", "nor", "yet", "while", "since", "for",
+  // German equivalents (incl. ASCII spellings)
+  "also", "halt", "eigentlich", "irgendwie", "natürlich", "natuerlich",
+  "vielleicht", "trotzdem", "allerdings", "übrigens", "uebrigens", "aber",
+  "und", "oder", "denn", "obwohl", "während", "waehrend", "damit",
+]);
 
 /** True when a whole normalized name is nothing but function words. */
 function isStopEntity(normalizedName: string): boolean {
@@ -594,7 +662,7 @@ function escapeRegExp(literal: string): string {
  * (`": "`), or a Markdown bullet / blockquote / emphasis marker (`- `, `* `,
  * `> `).
  */
-function isSentenceStartAt(text: string, index: number): boolean {
+export function isSentenceStartAt(text: string, index: number): boolean {
   if (index <= 0) return true;
   let cursor = index - 1;
   let skipped = 0;
@@ -650,7 +718,7 @@ function isSpeakerTurnLabel(text: string, word: string): boolean {
  * sentence is ordinary prose; `"Aurora"` that recurs as `"Aurora"` inside a
  * sentence is a name.
  */
-function countMidSentenceCapitalized(text: string, word: string): number {
+export function countMidSentenceCapitalized(text: string, word: string): number {
   if (!/\p{L}/u.test(word)) return 0;
   const pattern = new RegExp(
     `(?<![\\p{L}\\p{N}])${escapeRegExp(word)}(?![\\p{L}\\p{N}])`,

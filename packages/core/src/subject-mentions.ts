@@ -29,7 +29,17 @@
  * mentions (`sentenceIndex === -1`) whose offsets are relative to `title`.
  */
 
-import { normalizeAutoEntityName } from "./auto-graph.ts";
+import {
+  countMidSentenceCapitalized,
+  DISCOURSE_MARKER_WORDS,
+  extractAutoEntities,
+  isContractionAutoEntity,
+  isNoiseAutoEntity,
+  isSentenceStartAt,
+  normalizeAutoEntityName,
+  SPEECH_FILLER_WORDS,
+  type AutoEntityMention,
+} from "./auto-graph.ts";
 
 /** How strongly a mention anchors the passage it appears in. */
 export type MentionClass = "primary" | "explicit" | "incidental";
@@ -968,6 +978,199 @@ export function compileSubjectMentions(input: CompileSubjectMentionsInput): Subj
     deduped.push(mention);
   }
   return deduped;
+}
+
+// ---------------------------------------------------------------------------
+// 6b) Retrieval-grade entity universe (Wave 33 §1.1)
+// ---------------------------------------------------------------------------
+
+/**
+ * Options for {@link extractMentionAutoEntities}.
+ *
+ * All three are pure data: no model, no clock, no I/O. The same `(text, title,
+ * scopeDictionary, filter lists)` tuple always yields the same candidates.
+ */
+export interface MentionAutoEntityOptions {
+  /**
+   * Document title / heading the caller already knows (for example a parsed
+   * `doc.title`). Markdown `# Heading` lines and a structurally title-shaped
+   * first line of `text` are read automatically, so the tier ladder's
+   * `"${doc.title}. ${doc.text}"` packing needs nothing extra.
+   */
+  title?: string;
+  /**
+   * Normalized names the scope already knows: curated `entities` plus the
+   * extractor's own `auto_entity_stats`. A sentence-start candidate found here
+   * is witnessed — the corpus itself already treats it as a name.
+   */
+  scopeDictionary?: ReadonlySet<string>;
+  /**
+   * Witnessed sentence-start promotion (default `true`). `false` reproduces the
+   * pre-Wave-33 behaviour exactly, which is what the positive control's
+   * red-proof measures.
+   */
+  enableWitnessedSentenceStart?: boolean;
+}
+
+/** Bounded sentence-start scan; one document never pays for a whole corpus. */
+const MAX_WITNESSED_SENTENCE_START = 96;
+/** A witnessed sentence-start token is a weaker mention than a title span. */
+const WITNESSED_SENTENCE_START_WEIGHT = 0.95;
+/** A single capitalized word, as used by the strict visual extractor. */
+const SINGLE_WORD_CAPITALIZED = /\p{Lu}[\p{L}\p{N}'’\-]*/gu;
+/** Cap on the head of a document scanned for headings/title witnesses. */
+const MAX_HEADING_SCAN_CHARS = 20_000;
+const MAX_TITLE_WITNESS_CHARS = 90;
+const MAX_TITLE_WITNESS_WORDS = 10;
+
+/**
+ * Normalized single-word names a heading or title witnesses.
+ *
+ * Reads the caller's `title` plus every Markdown heading line in the head of
+ * the document, plus a first non-empty line that is structurally a title (short,
+ * no sentence punctuation, not several sentences) — the same shape
+ * `readTitle()` uses inside the strict extractor.
+ */
+function collectHeadingWitnessNames(text: string, title?: string): Set<string> {
+  const names = new Set<string>();
+  const addSurface = (surface: string): void => {
+    for (const match of surface.matchAll(SINGLE_WORD_CAPITALIZED)) {
+      const normalized = normalizeAutoEntityName(match[0]);
+      if (normalized.length >= 2 && !normalized.includes(" ")) names.add(normalized);
+    }
+  };
+  if (typeof title === "string" && title.trim().length > 0) addSurface(title);
+
+  const head =
+    text.length > MAX_HEADING_SCAN_CHARS ? text.slice(0, MAX_HEADING_SCAN_CHARS) : text;
+  let firstLine = "";
+  for (const line of head.split("\n")) {
+    if (firstLine.length === 0 && line.trim().length > 0) firstLine = line.trim();
+    const heading = /^[ \t]{0,3}#{1,6}[ \t]+(.+)$/u.exec(line);
+    if (heading) addSurface((heading[1] as string).trim());
+  }
+  if (firstLine.length > 0 && firstLine.length <= MAX_TITLE_WITNESS_CHARS) {
+    const words = firstLine.split(/\s+/u).filter((word) => word.length > 0);
+    const titleShaped =
+      words.length > 0 &&
+      words.length <= MAX_TITLE_WITNESS_WORDS &&
+      !/[.!?。！？]$/u.test(firstLine) &&
+      !/[.!?。！？]\s+\p{Lu}/u.test(firstLine);
+    if (titleShaped) addSurface(firstLine);
+  }
+  return names;
+}
+
+/** True when `[start, end)` is not glued to a neighbouring word or clitic. */
+function isStandaloneToken(text: string, start: number, end: number): boolean {
+  if (!atWordBoundary(text, start, end)) return false;
+  const before = start > 0 ? (text[start - 1] as string) : "";
+  if (before === "'" || before === "’" || before === "-") return false;
+  const after = end < text.length ? (text[end] as string) : "";
+  if (after === "'" || after === "’" || after === "-") return false;
+  return true;
+}
+
+/**
+ * Retrieval-grade candidate entities for L1 `subject_mentions` (Wave 33 §1.1).
+ *
+ * The visual graph and L1 retrieval want opposite tolerances from one signal.
+ * `extractAutoEntities()` stays strictly visual — a single-word token that only
+ * opens a sentence is hull noise there — but a multi-hop bridge is exactly that
+ * shape: `"Zephyr"` heads one passage and recurs mid-sentence in another. This
+ * helper therefore starts from **every** strict candidate (multi-word spans,
+ * acronyms, codes, titles and mid-sentence proper nouns are preserved
+ * verbatim) and *adds* sentence-start single-word candidates that carry an
+ * independent capitalisation witness:
+ *
+ *  - **(a) mid-sentence repeat** — the token also occurs capitalized inside a
+ *    sentence of the same document;
+ *  - **(b) title / heading** — the token appears in the supplied `title`, a
+ *    Markdown heading, or a structurally title-shaped first line;
+ *  - **(c) scope dictionary** — the scope already knows the normalized name
+ *    (`entities` or `auto_entity_stats`).
+ *
+ * Rejection rules, in order:
+ *
+ *  1. contractions (`"I've"`, `"It's"`, `"Don't"`, …) are rejected **always**;
+ *  2. speech fillers (`"Yeah"`, `"Okay"`, `"Well"`, …) are rejected **always**,
+ *     even with a witness, because dialogue repeats them legitimately;
+ *  3. any other universal single-word noise (`"Yesterday"`, `"Something"`, …)
+ *     is rejected unless it is a discourse marker;
+ *  4. discourse markers (`"However"`, `"Meanwhile"`, `"But"`, …) need a
+ *     **dictionary or title** witness — a mid-sentence repeat alone is prose;
+ *  5. everything else needs any one witness. No witness anywhere ⇒ rejected,
+ *     which is what keeps junk hubs out of the retrieval graph.
+ *
+ * Deterministic by construction: the strict candidates keep their order and the
+ * witnessed additions are appended sorted by normalized name, so repeated runs
+ * produce byte-identical output.
+ */
+export function extractMentionAutoEntities(
+  content: string,
+  options: MentionAutoEntityOptions = {},
+): AutoEntityMention[] {
+  const text = typeof content === "string" ? content : "";
+  const base = extractAutoEntities(text);
+  if (options.enableWitnessedSentenceStart === false) return base;
+  if (text.trim().length === 0) return base;
+
+  const seen = new Set(base.map((mention) => mention.normalizedName));
+  const headingNames = collectHeadingWitnessNames(text, options.title);
+  const dictionary = options.scopeDictionary;
+  const additions: AutoEntityMention[] = [];
+  let scanned = 0;
+
+  for (const match of text.matchAll(SINGLE_WORD_CAPITALIZED)) {
+    if (scanned >= MAX_WITNESSED_SENTENCE_START) break;
+    const token = match[0];
+    if (token.length < 2) continue;
+    const start = match.index ?? 0;
+    const end = start + token.length;
+    if (!isSentenceStartAt(text, start)) continue;
+    if (!isStandaloneToken(text, start, end)) continue;
+    scanned += 1;
+
+    const normalizedName = normalizeAutoEntityName(token);
+    if (normalizedName.length < 2 || normalizedName.includes(" ")) continue;
+    if (seen.has(normalizedName)) continue;
+    // Rule 1: contractions are clauses, never names.
+    if (isContractionAutoEntity(token)) continue;
+    // Rule 2: speech fillers are rejected even with a witness.
+    if (SPEECH_FILLER_WORDS.has(normalizedName)) continue;
+    const discourse = DISCOURSE_MARKER_WORDS.has(normalizedName);
+    // Rule 3: remaining universal noise (months, metadata, generic adjectives)
+    // has no retrieval value; only the discourse set may be re-admitted.
+    if (!discourse && isNoiseAutoEntity(token)) continue;
+
+    const titleWitness = headingNames.has(normalizedName);
+    const dictionaryWitness = dictionary?.has(normalizedName) === true;
+    if (discourse) {
+      // Rule 4: a discourse marker needs a second, independent witness.
+      if (!titleWitness && !dictionaryWitness) continue;
+    } else if (
+      !titleWitness &&
+      !dictionaryWitness &&
+      // Rule 5: witness (a), a capitalized mid-sentence repeat.
+      countMidSentenceCapitalized(text, token) === 0
+    ) {
+      continue;
+    }
+
+    seen.add(normalizedName);
+    additions.push({
+      normalizedName,
+      displayName: token,
+      weight: WITNESSED_SENTENCE_START_WEIGHT,
+      isTitle: false,
+    });
+  }
+
+  if (additions.length === 0) return base;
+  additions.sort((a, b) =>
+    a.normalizedName < b.normalizedName ? -1 : a.normalizedName > b.normalizedName ? 1 : 0,
+  );
+  return [...base, ...additions];
 }
 
 // ---------------------------------------------------------------------------

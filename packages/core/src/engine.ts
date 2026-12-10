@@ -19,7 +19,12 @@ import {
   verifySignature,
 } from "./crypto.ts";
 import { beliefFtsText, ZERO_HASH, WriteGateway } from "./gateway.ts";
-import { extractAutoEntities, normalizeAutoEntityName } from "./auto-graph.ts";
+import {
+  extractAutoEntities,
+  isContractionAutoEntity,
+  normalizeAutoEntityName,
+  SPEECH_FILLER_WORDS,
+} from "./auto-graph.ts";
 import {
   detectCommunities,
   summarizeCommunities,
@@ -77,6 +82,7 @@ import {
 import {
   canonicalizeSurface,
   compileSubjectMentions,
+  extractMentionAutoEntities,
   matchesAcronym,
   type KnownEntity,
 } from "./subject-mentions.ts";
@@ -608,6 +614,11 @@ const PROPOSITION_LIFT_CALIBRATED_MIN_SCORE = 0.58;
  */
 const MAX_SUBJECT_MENTION_ENTITIES = 2_000;
 const MAX_SUBJECT_MENTION_ALIASES = 5_000;
+/**
+ * Wave 33 §1.1: the scope dictionary that witnesses sentence-start mentions is
+ * bounded per scope, exactly like the entity/alias loads beside it.
+ */
+const MAX_SCOPE_DICTIONARY_NAMES = 20_000;
 const SUBJECT_MENTION_SEED_EVIDENCE = 8;
 const SUBJECT_MENTION_BRIDGE_ROW_LIMIT = 400;
 /** Evidence-link BFS depth inside the ego graph (bounded, L7). */
@@ -2732,6 +2743,62 @@ export class CortexEngine {
     return { entities, aliases };
   }
 
+  /**
+   * Loads the scope's entity dictionary — every normalized name the scope
+   * already knows — for the retrieval-grade mention compiler (Wave 33 §1.1).
+   *
+   * The two consumers of "is this a name?" want opposite tolerances and this is
+   * the split. The visual graph (`extractAutoEntities` → `auto_entity_links`,
+   * `promoteAutoGraphUncapped`) stays strict; L1 retrieval admits a
+   * sentence-start single-word candidate when it is *witnessed*, and "the scope
+   * already stores this name" is the corpus-level witness that a later document
+   * cannot provide from its own text alone (`"Zephyr. It is a propulsion
+   * module…"` heads one passage while `"Engineers calibrated Zephyr…"` sits
+   * mid-sentence in another).
+   *
+   * Both reads are indexed and bounded ({@link MAX_SCOPE_DICTIONARY_NAMES}) and
+   * a failure is an empty dictionary, never a write error. Contractions and
+   * speech fillers are dropped, so a junk `auto_entity_stats` row from an older
+   * build can never witness itself back into the mention layer.
+   */
+  private loadScopeEntityDictionary(scopeId: string): Set<string> {
+    const names = new Set<string>();
+    const keep = (name: unknown): void => {
+      if (names.size >= MAX_SCOPE_DICTIONARY_NAMES) return;
+      if (typeof name !== "string") return;
+      const normalized = name.trim();
+      if (normalized.length < 2) return;
+      if (isContractionAutoEntity(normalized)) return;
+      if (SPEECH_FILLER_WORDS.has(normalized)) return;
+      names.add(normalized);
+    };
+    try {
+      const rows = this.writeGateway.all<{ normalized_name: string }>(
+        `SELECT normalized_name FROM entities
+          WHERE scope_id = ? ORDER BY normalized_name ASC
+          LIMIT ${MAX_SCOPE_DICTIONARY_NAMES}`,
+        [scopeId],
+      );
+      for (const row of rows) keep(row.normalized_name);
+    } catch {
+      // No entities table on a bare database: nothing curated.
+    }
+    try {
+      // `doc_freq > 0` means the extractor really saw the name in a document;
+      // a zero-frequency row is a stale counter, not a name the corpus uses.
+      const rows = this.writeGateway.all<{ normalized_name: string }>(
+        `SELECT normalized_name FROM auto_entity_stats
+          WHERE scope_id = ? AND doc_freq > 0 ORDER BY normalized_name ASC
+          LIMIT ${MAX_SCOPE_DICTIONARY_NAMES}`,
+        [scopeId],
+      );
+      for (const row of rows) keep(row.normalized_name);
+    } catch {
+      // No derived stats yet (first ingest): nothing witnessed so far.
+    }
+    return names;
+  }
+
   /** Maps one `entities` row onto the mention compiler's `KnownEntity` shape. */
   private toKnownEntity(row: {
     id: string;
@@ -2771,6 +2838,14 @@ export class CortexEngine {
    * table. Ambiguous acronyms and demonyms fail closed inside
    * `compileSubjectMentions`, so guessing never mints a false bridge.
    *
+   * Wave 33 §1.1: the universe is built by `extractMentionAutoEntities`, which
+   * keeps every strict visual candidate and *adds* sentence-start single-word
+   * candidates that carry an independent capitalisation witness (mid-sentence
+   * repeat, title/heading, or the scope dictionary below). `auto:` ids minted
+   * from those additions use the same `auto:<normalized>` shape as every other
+   * derived entity, so the ego graph, `listSubjectMentionsByEntity` and the hop
+   * chain wire them without a special case.
+   *
    * Tiers A/B/C ingest raw corpora with no curated entities at all, so the auto
    * entities alone must be enough: the mention layer is populated on every tier,
    * and the ego graph mirrors an `auto:` mention onto its derived `autoentity`
@@ -2788,6 +2863,7 @@ export class CortexEngine {
     knownEntities?: KnownEntity[],
     aliasMap?: Map<string, string>,
     now?: number,
+    scopeDictionary?: ReadonlySet<string>,
   ): number {
     try {
       const text = typeof content === "string" ? content : "";
@@ -2797,6 +2873,12 @@ export class CortexEngine {
           ? this.loadScopeKnownEntities(scopeId)
           : undefined;
       const known = knownEntities ?? loaded?.entities ?? [];
+      // Wave 33 §1.1: the scope's own name dictionary is a capitalisation
+      // witness, so a bridge entity that only ever heads a sentence in *this*
+      // document still earns a mention when another document of the batch (or
+      // an earlier write) already proved the name. `recordEvidenceBatch` hands
+      // the per-scope set in; the other callers load it (bounded, indexed).
+      const dictionary = scopeDictionary ?? this.loadScopeEntityDictionary(scopeId);
       const documentNorm = normalizeAutoEntityName(text);
       const entities: KnownEntity[] = [];
       const seen = new Set<string>();
@@ -2818,7 +2900,15 @@ export class CortexEngine {
       // an all-caps 2–8 character span that uniquely matches exactly one of them
       // becomes an *alias* instead of a competing entity — that is what lets
       // "MOCA" bridge "Museum of Crypto Art" on a zero-curated Tier A scope.
-      const autoEntities = extractAutoEntities(text).filter(
+      //
+      // Wave 33 §1.1: the *retrieval* universe is wider than the visual one. A
+      // sentence-start single word witnessed by the title/heading, the document
+      // itself or the scope dictionary joins the candidate set, while
+      // `extractAutoEntities` and `promoteAutoGraphUncapped` keep their strict
+      // visual filter untouched.
+      const autoEntities = extractMentionAutoEntities(text, {
+        scopeDictionary: dictionary,
+      }).filter(
         (mention) => mention.normalizedName.length >= 2 && mention.normalizedName !== documentNorm,
       );
       const orderedAutoEntities = [
@@ -3326,15 +3416,27 @@ export class CortexEngine {
     // Wave 28 L1: one curated-entity + alias load per scope for the whole
     // batch, then a pure deterministic compile per record. This is what keeps a
     // 200-document ingest at two reads instead of 400.
+    //
+    // Wave 33 §1.1: `insertAutoEntityLinks` above already ran inside the
+    // transaction, so `auto_entity_stats` now holds every mid-sentence name of
+    // the whole batch — one dictionary read per scope therefore witnesses a
+    // sentence-start bridge in *any* record of this batch, whichever order the
+    // documents arrived in.
     const knownByScope = new Map<
       string,
       { entities: KnownEntity[]; aliases: Map<string, string> }
     >();
+    const dictionaryByScope = new Map<string, Set<string>>();
     for (const entry of prepared) {
       let known = knownByScope.get(entry.scope.id);
       if (!known) {
         known = this.loadScopeKnownEntities(entry.scope.id);
         knownByScope.set(entry.scope.id, known);
+      }
+      let dictionary = dictionaryByScope.get(entry.scope.id);
+      if (!dictionary) {
+        dictionary = this.loadScopeEntityDictionary(entry.scope.id);
+        dictionaryByScope.set(entry.scope.id, dictionary);
       }
       this.compileAndStoreSubjectMentions(
         entry.scope.id,
@@ -3343,6 +3445,7 @@ export class CortexEngine {
         known.entities,
         known.aliases,
         entry.now,
+        dictionary,
       );
     }
     return result;
@@ -4994,6 +5097,13 @@ export class CortexEngine {
       auditHash: "",
     };
     for (const scope of scopes) {
+      // Wave 33 §1.1: the mention dictionary must be read *before* the rebuild
+      // clears the derived indices — `clearIndexes` drops `auto_entity_stats`,
+      // which is exactly the corpus-level witness a sentence-start bridge in a
+      // document earlier in the scan order needs. Reading it first makes the
+      // rebuilt mention layer the same pure function of the corpus that a fresh
+      // batch ingest produces.
+      const scopeDictionary = this.loadScopeEntityDictionary(scope.id);
       this.writeGateway.clearIndexes(scope.id);
       // The Wave 27 derived indices (context headers, triple/entity vectors,
       // synonym edges, community summaries) are scoped derivations of the
@@ -5035,6 +5145,7 @@ export class CortexEngine {
           knownEntitiesForScope.entities,
           knownEntitiesForScope.aliases,
           row.recorded_at,
+          scopeDictionary,
         );
         totals.evidenceIndexed += 1;
         totals.vectorsIndexed += 1;
