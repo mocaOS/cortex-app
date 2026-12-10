@@ -11,27 +11,49 @@ the transcript as signed evidence *before* any lossy rewrite.
   multiplexed gateways.
 - Background work uses `spawn_context_thread`, so `HERMES_HOME` and the
   per-turn secret scope survive into every thread.
+- The server's structured error codes (`tombstone_blocked`, `scope_forbidden`,
+  `insufficient_role`, …) survive into the tool envelope and the raised error.
+- `hermes cortex verify` / `status --advice` render live tier advice from
+  `/health` — the 3 capability lights, the model ids and the Wave 28 counters,
+  with no benchmark number, URL or key baked in.
 
 ## 1-minute install
 
-The verified loader discovers directory providers at
-`$HERMES_HOME/plugins/<name>/` — **not** `plugins/memory/<name>/`.
+The verified loader (`plugins/memory/__init__.py` in Hermes Agent v0.19.0)
+discovers directory providers at `$HERMES_HOME/plugins/<name>/` — **not**
+`plugins/memory/<name>/`. The install is exactly six files:
+
+```
+$HERMES_HOME/plugins/cortex/
+  __init__.py        # MemoryProvider + register(ctx) — the entry point
+  client.py          # zero-dependency Cortex v2 HTTP/CLI client
+  cli.py             # `hermes cortex status|verify|recall|sync`
+  config_schema.py   # dashboard settings panel (never persists a secret)
+  plugin.yaml        # catalog manifest + declared egress
+  README.md          # this file
+```
 
 ```bash
 D="${HERMES_HOME:-$HOME/.hermes}/plugins/cortex"
 mkdir -p "$D"
-cp __init__.py client.py config_schema.py cli.py plugin.yaml README.md "$D/"
+cp __init__.py client.py cli.py config_schema.py plugin.yaml README.md "$D/"
 hermes memory setup     # pick "cortex"
 hermes memory status    # expect: provider=cortex, available
 ```
 
+`discover_memory_providers()` finds `cortex` and
+`load_memory_provider("cortex")` returns a `CortexMemoryProvider` instance
+(verified against Hermes Agent v0.19.0; the stdlib suite pins the same loader
+contract).
+
 Start a local Cortex v2 server first (default `http://127.0.0.1:8787`), or point
-the provider at an existing one:
+the provider at an existing hub:
 
 ```bash
-export CORTEX_URL="http://127.0.0.1:8787"
-export CORTEX_SCOPE="private"          # private | team | org
-export CORTEX_API_KEY="cortex_rw_…"    # only if the server enforces auth
+export CORTEX_URL="http://127.0.0.1:8787"   # http:// or https:// hub
+export CORTEX_SCOPE="private"               # private | team | org  (default: private)
+export CORTEX_API_KEY="cortex_rw_…"         # only if the server enforces auth
+export CORTEX_TIMEOUT_S="5"                 # optional; explicit value wins everywhere
 ```
 
 In `~/.hermes/config.yaml`:
@@ -43,9 +65,27 @@ memory:
 
 Non-secret settings can also live in the provider-owned sidecar
 `$HERMES_HOME/cortex.json` (`url`, `scope`, `cli`, `timeout_s`). Secrets stay in
-`~/.hermes/.env`. The local `cortex` CLI is used automatically as a fallback
-transport when the HTTP server is unreachable; disable with
-`CORTEX_ALLOW_CLI=0`.
+`~/.hermes/.env`.
+
+### Transport and the split-brain rule
+
+HTTP is the primary transport. The optional local `cortex` CLI is a fallback
+**only when the configured URL is loopback** (`127.0.0.1`, `localhost`, `::1`) —
+a remote hub that fails raises instead of silently answering from a stale local
+database. `CORTEX_ALLOW_CLI=0` disables the fallback entirely; `CORTEX_ALLOW_CLI=1`
+(or an explicit `allow_cli_fallback=True` override) forces it on for a remote hub
+when the operator really does share one store between the two.
+
+`hermes cortex status` prints the resolved transport plus
+`cli_fallback_permitted`, `cli_fallback_forced` and `url_is_loopback`.
+
+### Timeout precedence
+
+- `CORTEX_TIMEOUT_S` (or the sidecar `timeout_s`) **explicitly set** applies to
+  *every* operation — a 2 s request never waits 15 s for a `forget`.
+- Unset: per-operation defaults apply and are never shortened below the
+  configured (default `5`) value — `record`/`assert` 10 s, `forget` 15 s,
+  `recall`/`watch`/`health` 5 s.
 
 `config_schema.py` is the dashboard panel descriptor Hermes reads next to
 `__init__.py`. Its `load_config()` / `save_config()` helpers read and atomically
@@ -76,7 +116,21 @@ With the gate armed:
 - Forks (`agent_context="subagent"`) still checkpoint. They never write turns
   automatically and never pollute recall with swarm chatter.
 
+**Host note (Hermes Agent v0.19.0).** The loader calls
+`on_pre_compress(messages)` without the `require_checkpoint` keyword and does not
+read `pre_compress_checkpoint_api_version` yet. On that host the archive is
+therefore *best effort*: it still runs before the confirmation string is
+returned (so a successful return really does mean committed evidence), but a
+failed write only logs. The fail-closed
+`RuntimeError("BLOCKED_MISSING_PREREQUISITE: …")` fires whenever the host (or a
+test) passes `require_checkpoint=True`; the hook keeps `api_version = 2` so the
+gate arms as soon as the host asks for it.
+
 ## What gets written automatically
+
+`sync_turn` automatic transcript capture is **`primary` only** (`subagent`,
+`cron` and `flush` turns are skipped so delegated swarms never pollute
+institutional memory). Checkpoints still archive forks, as the v2 gate requires.
 
 | Context | `sync_turn` | `on_session_end` | `on_pre_compress` |
 |---|---|---|---|
@@ -118,11 +172,77 @@ know"* instead of inventing an answer.
 |---|---|
 | `cortex_recall` | Fenced, evidence-first recall with standing + citations |
 | `cortex_record` | Record durable signed evidence (returns the evidence id) |
-| `cortex_assert` | Assert a belief; quotes must appear verbatim in cited evidence |
+| `cortex_assert` | Assert a belief; **requires** `claim_key` and `derived_from` |
 | `cortex_forget` | Retract with a value-keyed tombstone (survives rebuild/sync) |
 | `cortex_watch` | What changed in scope since a sequence number |
 
-Errors are JSON envelopes: `{"success": false, "error": "…", "code": "…"}`.
+`cortex_assert` takes three required fields, so a cold start never hits an
+HTTP 400:
+
+```json
+{
+  "content": "Release trains leave on Tuesdays after 14:00 UTC.",
+  "claim_key": "release-train#departure-day",
+  "derived_from": ["ev_01H8ZQ4C7V9M2K3P"],
+  "quotes": ["Deploys go out on Tuesdays after 14:00 UTC."]
+}
+```
+
+`claim_key` is `<entity>#<attribute>` (reused across asserts/contests of the same
+subject); `derived_from` is the non-empty list of `ev_…` / `bf_…` ids the claim
+rests on; `quotes` must be verbatim from that evidence. Missing `claim_key`
+answers `belief.empty_claim_key`, missing `derived_from`
+`belief.missing_derivation` — both **before** the HTTP call.
+
+### Structured error codes
+
+The client preserves the server's structured code instead of flattening every
+failure to `http_error`:
+
+```json
+{"success": false, "error": "…", "code": "tombstone_blocked", "status": 409}
+```
+
+`code` is the server's own (`tombstone_blocked`, `scope_forbidden`,
+`insufficient_role`, `citations_unresolved`, `belief.empty_claim_key`,
+`belief.missing_derivation`, …) whenever the error body is a Cortex envelope.
+`http_error` remains the fallback for an unstructured body; `unreachable`,
+`invalid_url`, `invalid_json` and `cli_failed` are transport-level. The raise
+object also carries `status`/`http_status` and `transport`, so a caller can
+branch on the contract instead of parsing prose.
+
+## Tier advice from live `/health` (Wave 28)
+
+`format_tier_advice(health)` in `client.py` turns the daemon's own `/health`
+payload into progressive guidance — no benchmark number, URL or key is baked in:
+
+- the **3 lights** (`capabilities.reranker`, `capabilities.embeddings`,
+  `capabilities.llmIngestion`, or the doc-14 aliases `rerank`/`llmGraph`), with
+  the configured concurrency shown as reported (e.g. `LLM Graph (32x)`);
+- `capabilities.tier` mapped to the A/B/C/D ladder (`basic`→A, `improved`→B,
+  `embeddings`→C, `full`→D), derived from the lights when the field is absent;
+- `models` (model-space ids only — endpoint-looking or key-looking values are
+  scrubbed);
+- Wave 28 telemetry — `router`, `gainEdges`, `evidenceLinks`, `subjectMentions`,
+  `abstentions` — plus `evidenceCount`/`beliefCount`/`scopes`;
+- **`now`**: what works at this instant (uploads are searchable immediately, no
+  re-index or re-upload at any tier);
+- **`next`**: only the upgrades not yet reached, each naming the environment
+  edit and stating `reupload_needed: false`.
+
+```bash
+hermes cortex verify --json          # health + read path + tier_advice
+hermes cortex status --advice        # one /health probe, same advice (plain
+                                     # `status` stays fully offline)
+```
+
+```
+tier A — Basic (CPU)
+lights: [🟢 Rerank (CPU)] [⚪ Embeddings (hash)] [⚪ LLM Graph (off)]
+now: Instant uploads: new evidence and beliefs are searchable as soon as they are written …
+signal: Query router: off — no ingest role is configured, so queries stay on the local graph path …
+next B: Every recall is reordered by a dedicated reranking endpoint. (set CORTEX_RERANK_MODEL; no re-upload)
+```
 
 ## `hermes cortex` CLI
 
@@ -132,12 +252,14 @@ automatically; `register_cli(subparser)` is the entry point):
 | Command | What it does | Network |
 |---|---|---|
 | `hermes cortex status` | Local config/availability probe (URL, scope, CLI, transport) | none |
-| `hermes cortex verify` | `/health` plus a one-item recall read-path probe | yes |
+| `hermes cortex status --advice` | the same, plus one `/health` probe and live tier advice | yes |
+| `hermes cortex verify` | `/health` + one-item recall probe + tier advice | yes |
 | `hermes cortex recall <query>` | Evidence-first recall with standing + citations | yes |
 | `hermes cortex sync [note]` | Deltas since `--since-seq`, or record `note` as evidence | yes |
 
 ```bash
 hermes cortex status
+hermes cortex status --advice
 hermes cortex verify --query "release train"
 hermes cortex recall "release train" --k 5 --min-standing corroborated
 hermes cortex sync --since-seq 42
@@ -180,16 +302,27 @@ Before opening a catalog PR:
 - [ ] `plugin.yaml` carries `name`, `version`, `description`, `requires_hermes`,
       `hooks`, and a `capabilities` block whose tools/hooks/env match what
       actually registers (`python3 -m unittest discover -s tests` asserts this).
+- [ ] `plugin.yaml`'s `capabilities.network` states the real egress: the loopback
+      daemon (`http://127.0.0.1:8787`) plus the single operator-configured
+      `$CORTEX_URL` hub — nothing else.
 - [ ] `hermes plugins validate <path> --install-deps` passes.
-- [ ] Install path documented as `$HERMES_HOME/plugins/cortex/`.
+- [ ] Install path documented as `$HERMES_HOME/plugins/cortex/` with the exact
+      six files.
 - [ ] No bare `threading.Thread`: prefetch, sync and writer work go through
       `spawn_context_thread`.
 - [ ] `pre_compress_checkpoint_api_version = 2` is truthful: the archive is
       durable and idempotent before the confirmation string is returned.
+- [ ] Structured server error codes survive to the tool envelope (the suite
+      asserts `tombstone_blocked`, `scope_forbidden`, `insufficient_role`).
 - [ ] Catalog entry pins a full 40-character commit SHA (no self-updater).
 - [ ] `config_schema.py` writes `cortex.json` atomically with mode `0600` and
       never persists a secret; `plugin-catalog-entry.yaml` passes the suite.
 - [ ] `is_available()` never touches the network.
+- [ ] The loader contract holds in a real Hermes install: with the six files at
+      `$HERMES_HOME/plugins/cortex/`,
+      `discover_memory_providers()` lists `cortex` and
+      `load_memory_provider("cortex")` returns a `CortexMemoryProvider`
+      (checked against Hermes Agent v0.19.0).
 
 ## Tests
 
@@ -198,8 +331,10 @@ python3 -m unittest discover -s packages/adapters/hermes/tests -p 'test_*.py' -v
 ```
 
 Stdlib `unittest` only; the suite runs a real loopback `http.server` and never
-reaches the public internet. It covers the provider hooks and tools, the
-configuration panel (`config_schema.py`: secret filtering, `0600` atomic
-writes), every `hermes cortex` command (`status`, `verify`, `recall`, `sync`
-against the loopback server) and the catalog manifest fields
-(`plugin-catalog-entry.yaml`).
+reaches the public internet. Alongside the provider hooks and tools it covers
+the structured error codes, the timeout precedence, the split-brain rule for the
+CLI fallback, the live `/health` tier advice (both the current capability shape
+and the doc-14 aliases), the configuration panel (`config_schema.py`: secret
+filtering, `0600` atomic writes), every `hermes cortex` command (`status`,
+`status --advice`, `verify`, `recall`, `sync` against the loopback server) and
+the catalog manifest fields (`plugin-catalog-entry.yaml`).

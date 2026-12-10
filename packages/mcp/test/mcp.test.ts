@@ -19,6 +19,7 @@ import {
 } from "@mocaos/cortex-core";
 
 import {
+  ERROR_CODES,
   PRIMARY_PROTOCOL_VERSION,
   SUPPORTED_PROTOCOL_VERSIONS,
   TOOL_NAMES,
@@ -27,6 +28,7 @@ import {
   renderToolsMarkdown,
   runStdioServer,
 } from "../src/index.ts";
+import { USAGE, parseArgs } from "../src/cli.ts";
 import pkg from "../package.json";
 
 const PROTOCOL_META = { "io.modelcontextprotocol/protocolVersion": PRIMARY_PROTOCOL_VERSION };
@@ -153,6 +155,37 @@ describe("server/discover", () => {
     expect(result.cacheScope).toBe("public");
     expect(result.capabilities.tools.listChanged).toBe(true);
     expect(result.capabilities.resources.subscribe).toBe(true);
+  });
+
+  test("advertises capabilities.tasks.requests as a plain object, never boolean false", async () => {
+    // Pin compatibility with the official Python MCP SDK (`mcp>=1.24,<2`) used by
+    // Hermes Agent v0.19.0: its Pydantic `ServerCapabilities` validates `tasks`
+    // against `ServerTasksRequestsCapability`, so a boolean (`tasks: false`, the
+    // shape some JSON serializers collapse an empty object into) raises a
+    // validation error and the whole `initialize` handshake fails.
+    const h = makeHarness();
+
+    for (const [method, params] of [
+      ["server/discover", {}],
+      ["initialize", { protocolVersion: PRIMARY_PROTOCOL_VERSION }],
+    ] as const) {
+      const body = await h.call(method, params);
+      expect(body.error).toBeUndefined();
+      const tasks = body.result.capabilities.tasks;
+
+      expect(tasks).toBeDefined();
+      expect(tasks).not.toBe(false);
+      expect(tasks).not.toBe(true);
+      expect(typeof tasks).toBe("object");
+      expect(Array.isArray(tasks)).toBe(false);
+      expect(tasks.requests).toEqual({});
+      expect(typeof tasks.requests).toBe("object");
+      expect(Array.isArray(tasks.requests)).toBe(false);
+      expect(Object.keys(tasks.requests)).toEqual([]);
+      // the wire form must survive JSON unchanged: an object stays an object.
+      expect(JSON.parse(JSON.stringify(tasks))).toEqual({ requests: {} });
+      expect(JSON.stringify(body.result.capabilities)).toContain('"tasks":{"requests":{}}');
+    }
   });
 
   test("answers discover on stdio too", async () => {
@@ -1365,4 +1398,459 @@ describe("TOOLS.md", () => {
     expect(committed).toContain("DecisionScreening");
     expect(committed).not.toContain("cortex_approve");
   });
+
+  test("documents every canonical error code, including internal_error", () => {
+    const committed = readFileSync(new URL("../TOOLS.md", import.meta.url), "utf8");
+    for (const code of ERROR_CODES) {
+      expect(committed).toContain(`- \`${code}\``);
+    }
+    expect(committed).toContain("`internal_error`");
+    // the stale hand-maintained list this replaced
+    expect(ERROR_CODES).toHaveLength(17);
+    expect(new Set(ERROR_CODES).size).toBe(ERROR_CODES.length);
+  });
+
+  test("documents the cold-start contract: scope default, idempotency and data fencing", () => {
+    const committed = readFileSync(new URL("../TOOLS.md", import.meta.url), "utf8");
+    expect(committed).toContain("`scope:private`");
+    expect(committed).toContain("idempotency_key");
+    expect(committed).toContain("`instruction: false`");
+    expect(committed).toContain("nothing is known");
+    const assertDoc = committed.slice(
+      committed.indexOf("## `cortex_assert`"),
+      committed.indexOf("## `cortex_forget`"),
+    );
+    expect(assertDoc).toContain("<entity>#<attribute>");
+    expect(assertDoc).toContain("byte-for-byte");
+    const recordDoc = committed.slice(
+      committed.indexOf("## `cortex_record`"),
+      committed.indexOf("## `cortex_scopes`"),
+    );
+    expect(recordDoc).toContain("source_class");
+    expect(recordDoc).toContain("integrity_level");
+    expect(recordDoc).toContain("Exactly one of content / content_path");
+  });
 });
+
+describe("idempotency_key deduplication", () => {
+  test("cortex_record replays the identical result and appends no second row", async () => {
+    const h = makeHarness();
+    const args = {
+      content: "Idempotent evidence line.",
+      source_class: "human_message",
+      crypto_shred: false,
+      idempotency_key: "record-1",
+    };
+    const first = await h.tool("cortex_record", args);
+    expect(first.isError).toBeUndefined();
+    const replay = await h.tool("cortex_record", args);
+    expect(replay.isError).toBeUndefined();
+    expect(replay.structuredContent).toEqual(first.structuredContent);
+    expect(h.engine.listEvidence(DEFAULT_PRIVATE_SCOPE_ID, true)).toHaveLength(1);
+
+    // a key reused with different arguments is refused, never silently replayed
+    const mismatched = await h.tool("cortex_record", {
+      ...args,
+      content: "A different evidence line entirely.",
+    });
+    expect(mismatched.isError).toBe(true);
+    expect(mismatched.structuredContent.code).toBe("invalid_argument");
+    expect(mismatched.structuredContent.reason).toContain("idempotency_key");
+
+    // a fresh key records the new content for real
+    const fresh = await h.tool("cortex_record", {
+      ...args,
+      content: "A different evidence line entirely.",
+      idempotency_key: "record-2",
+    });
+    expect(fresh.structuredContent.evidence_id).not.toBe(first.structuredContent.evidence_id);
+    expect(fresh.structuredContent.inserted).toBe(true);
+  });
+
+  test("cortex_record reports inserted honestly for the same text from another source", async () => {
+    const h = makeHarness();
+    const first = await h.tool("cortex_record", {
+      content: "Same words, first source.",
+      source_class: "human_message",
+      source_uri: "mail:first",
+      crypto_shred: false,
+    });
+    expect(first.structuredContent.inserted).toBe(true);
+    const sameSource = await h.tool("cortex_record", {
+      content: "Same words, first source.",
+      source_class: "human_message",
+      source_uri: "mail:first",
+      crypto_shred: false,
+    });
+    expect(sameSource.structuredContent.evidence_id).toBe(first.structuredContent.evidence_id);
+    expect(sameSource.structuredContent.inserted).toBe(false);
+    // identical text from a different source is a genuinely new, id-bearing row
+    const otherSource = await h.tool("cortex_record", {
+      content: "Same words, first source.",
+      source_class: "human_message",
+      source_uri: "mail:second",
+      crypto_shred: false,
+    });
+    expect(otherSource.structuredContent.evidence_id).not.toBe(
+      first.structuredContent.evidence_id,
+    );
+    expect(otherSource.structuredContent.inserted).toBe(true);
+    expect(h.engine.listEvidence(DEFAULT_PRIVATE_SCOPE_ID, true)).toHaveLength(2);
+  });
+
+  test("cortex_assert replays the identical belief instead of appending a duplicate", async () => {
+    const h = makeHarness();
+    const evidence = await record(h, "Approved by A. Weber on 2026-09-12.");
+    const args = {
+      operation: "add",
+      kind: "fact",
+      content: "Q3 tier B pricing was approved by A. Weber.",
+      claim_key: "price#tier_b",
+      derived_from: [evidence.evidence_id],
+      quotes: [{ evidence_id: evidence.evidence_id, quote: "Approved by A. Weber on 2026-09-12." }],
+      idempotency_key: "assert-1",
+    };
+    const first = await h.tool("cortex_assert", args);
+    expect(first.isError).toBeUndefined();
+    const replay = await h.tool("cortex_assert", args);
+    expect(replay.isError).toBeUndefined();
+    expect(replay.structuredContent).toEqual(first.structuredContent);
+    expect(h.engine.listBeliefs(DEFAULT_PRIVATE_SCOPE_ID)).toHaveLength(1);
+
+    // without a key the engine genuinely appends a second belief row
+    const { idempotency_key: _key, ...anonymous } = args;
+    const duplicate = await h.tool("cortex_assert", anonymous);
+    expect(duplicate.isError).toBeUndefined();
+    expect(duplicate.structuredContent.belief_id).not.toBe(
+      first.structuredContent.belief_id,
+    );
+    expect(h.engine.listBeliefs(DEFAULT_PRIVATE_SCOPE_ID)).toHaveLength(2);
+  });
+
+  test("cortex_work replays creates and claims without duplicating them", async () => {
+    const h = makeHarness();
+    const createArgs = {
+      action: "create",
+      kind: "repair",
+      title: "Repair tier B summary",
+      operation: { added: [] },
+      idempotency_key: "work-create-1",
+    };
+    const created = await h.tool("cortex_work", createArgs);
+    expect(created.isError).toBeUndefined();
+    const replayed = await h.tool("cortex_work", createArgs);
+    expect(replayed.structuredContent).toEqual(created.structuredContent);
+    expect(h.engine.listWorkOrders(DEFAULT_PRIVATE_SCOPE_ID)).toHaveLength(1);
+
+    const workOrderId = created.structuredContent.work_orders[0].id as string;
+    const claimArgs = {
+      action: "claim",
+      id: workOrderId,
+      lease_seconds: 300,
+      idempotency_key: "work-claim-1",
+    };
+    const claimed = await h.tool("cortex_work", claimArgs);
+    expect(claimed.isError).toBeUndefined();
+    const claimReplay = await h.tool("cortex_work", claimArgs);
+    expect(claimReplay.structuredContent).toEqual(claimed.structuredContent);
+    expect(claimReplay.structuredContent.claimed.claim_token).toBe(
+      claimed.structuredContent.claimed.claim_token,
+    );
+  });
+
+  test("cortex_forget replays without a second tombstone", async () => {
+    const h = makeHarness();
+    const evidence = await record(h, "Erasable evidence.");
+    const args = {
+      evidence_id: evidence.evidence_id,
+      reason: "erasure request 21",
+      idempotency_key: "forget-1",
+    };
+    const first = await h.tool("cortex_forget", args);
+    expect(first.isError).toBeUndefined();
+    const replay = await h.tool("cortex_forget", args);
+    expect(replay.structuredContent).toEqual(first.structuredContent);
+    expect(h.engine.graphInspect(DEFAULT_PRIVATE_SCOPE_ID).stats.tombstones).toBeGreaterThanOrEqual(
+      1,
+    );
+  });
+});
+
+describe("cortex_graph filters", () => {
+  interface FilterHarness {
+    h: Harness;
+    factBeliefId: string;
+    futureBeliefId: string;
+  }
+
+  async function seedGraph(): Promise<FilterHarness> {
+    const h = makeHarness();
+    const evidence = await record(
+      h,
+      "Annex A: tier B pricing was approved. Annex B: the fire drill runs quarterly. A. Weber signed both.",
+    );
+    const fact = await h.tool("cortex_assert", {
+      operation: "add",
+      kind: "fact",
+      content: "Tier B pricing was approved.",
+      claim_key: "price#tier_b",
+      derived_from: [evidence.evidence_id],
+      quotes: [{ evidence_id: evidence.evidence_id, quote: "tier B pricing was approved" }],
+      entities: [{ name: "A. Weber", type: "person" }],
+    });
+    expect(fact.isError).toBeUndefined();
+    // the same claim key with different content is a contest, not a duplicate
+    const factContest = await h.tool("cortex_assert", {
+      operation: "contest",
+      kind: "fact",
+      content: "Tier B pricing was not approved.",
+      claim_key: "price#tier_b",
+      derived_from: [evidence.evidence_id],
+      quotes: [{ evidence_id: evidence.evidence_id, quote: "tier B pricing was approved" }],
+    });
+    expect(factContest.isError).toBeUndefined();
+    expect(factContest.structuredContent.standing).toBe("contested");
+
+    const procedure = await h.tool("cortex_assert", {
+      operation: "add",
+      kind: "procedure",
+      content: "Run the fire drill quarterly.",
+      claim_key: "ops#fire_drill",
+      derived_from: [evidence.evidence_id],
+      quotes: [{ evidence_id: evidence.evidence_id, quote: "the fire drill runs quarterly" }],
+    });
+    expect(procedure.isError).toBeUndefined();
+    const procedureContest = await h.tool("cortex_assert", {
+      operation: "contest",
+      kind: "procedure",
+      content: "Run the fire drill monthly.",
+      claim_key: "ops#fire_drill",
+      derived_from: [evidence.evidence_id],
+      quotes: [{ evidence_id: evidence.evidence_id, quote: "the fire drill runs quarterly" }],
+    });
+    expect(procedureContest.isError).toBeUndefined();
+
+    const future = await h.tool("cortex_assert", {
+      operation: "add",
+      kind: "fact",
+      content: "The Lisbon office opens in 2030.",
+      claim_key: "office#lisbon_open",
+      derived_from: [evidence.evidence_id],
+      valid_at: "2030-01-01T00:00:00Z",
+      entities: [{ name: "Future Plan", type: "plan" }],
+    });
+    expect(future.isError).toBeUndefined();
+
+    return {
+      h,
+      factBeliefId: fact.structuredContent.belief_id as string,
+      futureBeliefId: future.structuredContent.belief_id as string,
+    };
+  }
+
+  test("kind and min_standing narrow the contested view", async () => {
+    const { h } = await seedGraph();
+
+    const all = await h.tool("cortex_graph", { mode: "contested" });
+    expect(all.isError).toBeUndefined();
+    expect(all.structuredContent.contested).toHaveLength(2);
+
+    const facts = await h.tool("cortex_graph", { mode: "contested", kind: "fact" });
+    expect(facts.structuredContent.contested).toHaveLength(1);
+    expect(facts.structuredContent.contested[0].claim_key).toBe("price#tier_b");
+    expect(facts.structuredContent.stats.contested_claims).toBe(2);
+
+    const procedures = await h.tool("cortex_graph", { mode: "contested", kind: "procedure" });
+    expect(procedures.structuredContent.contested).toHaveLength(1);
+    expect(procedures.structuredContent.contested[0].claim_key).toBe("ops#fire_drill");
+
+    // contested beliefs sit at the proposed rung, so an accepted floor hides them
+    const acceptedOnly = await h.tool("cortex_graph", {
+      mode: "contested",
+      min_standing: "accepted",
+    });
+    expect(acceptedOnly.structuredContent.contested).toEqual([]);
+    expect(acceptedOnly.structuredContent.stats.contested_claims).toBe(0);
+  });
+
+  test("kind and as_of_valid narrow entity and neighborhood belief nodes", async () => {
+    const { h, futureBeliefId } = await seedGraph();
+
+    const entityAll = await h.tool("cortex_graph", { mode: "entity", entity: "weber" });
+    expect(entityAll.structuredContent.entity.belief_ids.length).toBeGreaterThanOrEqual(1);
+
+    const entityFacts = await h.tool("cortex_graph", {
+      mode: "entity",
+      entity: "weber",
+      kind: "fact",
+    });
+    expect(entityFacts.structuredContent.entity.belief_ids.length).toBeGreaterThanOrEqual(1);
+    const entityProcedures = await h.tool("cortex_graph", {
+      mode: "entity",
+      entity: "weber",
+      kind: "procedure",
+    });
+    expect(entityProcedures.structuredContent.entity.belief_ids).toEqual([]);
+
+    const neighborhoodAll = await h.tool("cortex_graph", {
+      mode: "neighborhood",
+      entity: "weber",
+    });
+    const beliefNodesAll = neighborhoodAll.structuredContent.nodes.filter(
+      (node: { type: string }) => node.type === "belief",
+    );
+    expect(beliefNodesAll.length).toBeGreaterThanOrEqual(1);
+    const neighborhoodProcedures = await h.tool("cortex_graph", {
+      mode: "neighborhood",
+      entity: "weber",
+      kind: "procedure",
+    });
+    expect(
+      neighborhoodProcedures.structuredContent.nodes.filter(
+        (node: { type: string }) => node.type === "belief",
+      ),
+    ).toEqual([]);
+    expect(neighborhoodProcedures.structuredContent.nodes.length).toBeGreaterThanOrEqual(1);
+
+    // the belief valid from 2030 is invisible before its window opens
+    const future = await h.tool("cortex_graph", { mode: "entity", entity: "future plan" });
+    expect(future.structuredContent.entity.belief_ids).toContain(futureBeliefId);
+    const asOf = await h.tool("cortex_graph", {
+      mode: "entity",
+      entity: "future plan",
+      as_of_valid: "2026-01-01T00:00:00Z",
+    });
+    expect(asOf.structuredContent.entity.belief_ids).toEqual([]);
+  });
+
+  test("why honours kind while keeping the evidence roots", async () => {
+    const { h, factBeliefId } = await seedGraph();
+
+    const whyAll = await h.tool("cortex_graph", { mode: "why", belief_id: factBeliefId });
+    const idsAll = whyAll.structuredContent.why.chain.map((hop: { id: string }) => hop.id);
+    expect(idsAll).toContain(factBeliefId);
+
+    const whyProcedures = await h.tool("cortex_graph", {
+      mode: "why",
+      belief_id: factBeliefId,
+      kind: "procedure",
+    });
+    const hops = whyProcedures.structuredContent.why.chain as Array<{ id: string; type: string }>;
+    expect(hops.some((hop) => hop.id === factBeliefId)).toBe(false);
+    // evidence roots are never filtered away: the tree still proves its lineage
+    expect(hops.every((hop) => hop.type === "evidence")).toBe(true);
+    expect(hops.length).toBeGreaterThan(0);
+  });
+});
+
+describe("cortex_forget claim_key", () => {
+  async function seedClaimGroup() {
+    const h = makeHarness();
+    const evidence = await record(h, "Berlin office note: open on Mondays.");
+    const open = await h.tool("cortex_assert", {
+      operation: "add",
+      kind: "fact",
+      content: "The Berlin office is open on Mondays.",
+      claim_key: "office#berlin_open",
+      derived_from: [evidence.evidence_id],
+      quotes: [{ evidence_id: evidence.evidence_id, quote: "open on Mondays" }],
+    });
+    const closed = await h.tool("cortex_assert", {
+      operation: "contest",
+      kind: "fact",
+      content: "The Berlin office is closed on Mondays.",
+      claim_key: "office#berlin_open",
+      derived_from: [evidence.evidence_id],
+      quotes: [{ evidence_id: evidence.evidence_id, quote: "open on Mondays" }],
+    });
+    return {
+      h,
+      evidenceId: evidence.evidence_id as string,
+      openId: open.structuredContent.belief_id as string,
+      closedId: closed.structuredContent.belief_id as string,
+    };
+  }
+
+  test("retracts every active belief in the claim group and keeps the evidence", async () => {
+    const { h, evidenceId, openId, closedId } = await seedClaimGroup();
+
+    const forbidden = await h.tool("cortex_forget", {
+      claim_key: "office#berlin_open",
+      belief_id: openId,
+      reason: "two targets",
+    });
+    expect(forbidden.isError).toBe(true);
+    expect(forbidden.structuredContent.code).toBe("invalid_argument");
+
+    const dry = await h.tool("cortex_forget", {
+      claim_key: "office#berlin_open",
+      reason: "claim withdrawn",
+      dry_run: true,
+    });
+    expect(dry.isError).toBeUndefined();
+    expect(dry.structuredContent.dry_run).toBe(true);
+    expect(dry.structuredContent.retracted_belief_ids).toEqual(
+      expect.arrayContaining([openId, closedId]),
+    );
+    expect(h.engine.getBelief(openId)?.standing).not.toBe("retracted");
+    expect(h.engine.getBelief(closedId)?.standing).not.toBe("retracted");
+
+    const forgotten = await h.tool("cortex_forget", {
+      claim_key: "office#berlin_open",
+      reason: "claim withdrawn",
+    });
+    expect(forgotten.isError).toBeUndefined();
+    expect(forgotten.structuredContent.retracted_belief_ids).toEqual(
+      expect.arrayContaining([openId, closedId]),
+    );
+    expect(forgotten.structuredContent.tombstone_id).toMatch(/^ts_/);
+    expect(forgotten.structuredContent.audit_hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(h.engine.getBelief(openId)?.standing).toBe("retracted");
+    expect(h.engine.getBelief(closedId)?.standing).toBe("retracted");
+    // only the claims went; the source evidence is still there
+    expect(h.engine.getEvidence(evidenceId)?.status).toBe("active");
+
+    const unknown = await h.tool("cortex_forget", {
+      claim_key: "office#nowhere",
+      reason: "cleanup",
+    });
+    expect(unknown.isError).toBe(true);
+    expect(unknown.structuredContent.code).toBe("not_found");
+  });
+});
+
+describe("cli", () => {
+  test("reads CORTEX_DB/CORTEX_SCOPE, defaults to scope:private and supports --help", () => {
+    const previousDb = process.env.CORTEX_DB;
+    const previousScope = process.env.CORTEX_SCOPE;
+    try {
+      process.env.CORTEX_DB = "/tmp/cortex-cli.db";
+      process.env.CORTEX_SCOPE = "scope:team";
+      const fromEnv = parseArgs([]);
+      expect(fromEnv.dbPath).toBe("/tmp/cortex-cli.db");
+      expect(fromEnv.scope).toBe("scope:team");
+
+      delete process.env.CORTEX_DB;
+      delete process.env.CORTEX_SCOPE;
+      const defaults = parseArgs([]);
+      expect(defaults.dbPath).toBe("./cortex.db");
+      expect(defaults.scope).toBe("scope:private");
+
+      const flagged = parseArgs(["--scope", "sc_teamscope01", "--db", "/tmp/other.db"]);
+      expect(flagged.scope).toBe("sc_teamscope01");
+      expect(flagged.dbPath).toBe("/tmp/other.db");
+
+      expect(parseArgs(["--help"]).help).toBe(true);
+      expect(parseArgs(["-h"]).help).toBe(true);
+      expect(USAGE).toContain("CORTEX_SCOPE");
+      expect(USAGE).toContain("CORTEX_DB");
+      expect(USAGE).toContain("scope:private");
+    } finally {
+      if (previousDb === undefined) delete process.env.CORTEX_DB;
+      else process.env.CORTEX_DB = previousDb;
+      if (previousScope === undefined) delete process.env.CORTEX_SCOPE;
+      else process.env.CORTEX_SCOPE = previousScope;
+    }
+  });
+});
+

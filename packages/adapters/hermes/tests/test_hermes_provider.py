@@ -26,6 +26,7 @@ from tempfile import TemporaryDirectory
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN_DIR.parent))
 plugin = importlib.import_module(PLUGIN_DIR.name)
+client_module = importlib.import_module(f"{PLUGIN_DIR.name}.client")
 config_schema = importlib.import_module(f"{PLUGIN_DIR.name}.config_schema")
 cli = importlib.import_module(f"{PLUGIN_DIR.name}.cli")
 
@@ -59,14 +60,46 @@ CHECKPOINT_MESSAGES = [
 ]
 
 
+DEFAULT_HEALTH = {
+    "status": "ok",
+    "version": "2.0.0-alpha.1",
+    "scopes": 1,
+    "evidenceCount": 4,
+    "beliefCount": 2,
+    "models": {
+        "embedder": "cortex-ngram-hash-v2@256",
+        "reranker": "rerank:cpu-local",
+        "decisionModel": None,
+        "recognitionFilter": None,
+    },
+    "capabilities": {
+        "tier": "basic",
+        "tierLabel": "Basic (CPU)",
+        "reranker": {"active": True, "mode": "cpu", "model": "rerank:cpu-local"},
+        "embeddings": {"active": False, "mode": "hash", "model": None, "concurrency": 4},
+        "llmIngestion": {"active": False, "model": None, "concurrency": 2, "autoEnrich": False},
+    },
+    "router": {"enabled": False, "defaultTau": 0.55},
+    "gainEdges": 0,
+    "evidenceLinks": 3,
+    "subjectMentions": 2,
+    "abstentions": 1,
+}
+
+
 class _State:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.requests: list[dict] = []
         self.fail = False
+        #: Error envelope used while ``fail`` is set (status, code, message).
+        self.error_status = 500
+        self.error_code = "unavailable"
+        self.error_message = "store offline"
         self.delay_s = 0.0
         self.counter = 0
         self.recall_response = json.loads(json.dumps(DEFAULT_RECALL))
+        self.health_response = json.loads(json.dumps(DEFAULT_HEALTH))
 
     def note(self, method: str, path: str, body: object) -> int:
         with self.lock:
@@ -115,10 +148,13 @@ class _Handler(BaseHTTPRequestHandler):
         if self.state.delay_s:
             time.sleep(self.state.delay_s)
         if self.state.fail:
-            self._send(500, {"error": "store offline", "code": "unavailable"})
+            self._send(
+                self.state.error_status,
+                {"success": False, "error": self.state.error_message, "code": self.state.error_code},
+            )
             return
         if method == "GET" and route == "/health":
-            self._send(200, {"status": "ok", "version": "2.0.0-alpha.1"})
+            self._send(200, self.state.health_response)
         elif method == "GET" and route == "/v1/watch":
             self._send(200, {"deltas": [{"id": "w_1", "value": "release-day", "reason": "correction"}],
                              "next_seq": 7})
@@ -436,6 +472,142 @@ class TestSyncTurn(ProviderTestBase):
         self.assertEqual("session_end", body["metadata"]["kind"])
 
 
+class TestForgetErasureCascade(ProviderTestBase):
+    """Regression for C09_mcp_forget_cascade (live Hermes Agent v0.19.0).
+
+    A forget request was shredded server-side and then immediately re-ingested
+    as a fresh ``hermes_turn`` / ``hermes_transcript`` containing the secret.
+    """
+
+    def _forget(self, provider, **args):
+        payload = json.loads(provider.handle_tool_call("cortex_forget", args))
+        self.assertTrue(payload["success"], payload)
+        return payload
+
+    def test_tool_forget_turn_is_not_reingested_by_sync_turn(self) -> None:
+        provider = self.provider()
+        payload = self._forget(
+            provider,
+            evidence_id="ev_0001",
+            reason="user asked to forget the launch code",
+            crypto_shred=True,
+        )
+        self.assertEqual("ts_0001", payload["tombstone_id"])
+        provider.sync_turn(
+            "Forget evidence ev_0001 containing the launch code ORION-7",
+            "Retracted evidence ev_0001; the launch code is gone.",
+            session_id="sess-1",
+        )
+        time.sleep(0.3)
+        self.assertEqual(0, len(self.state.ops("/v1/record")))
+        self.assertTrue(provider._session_had_forget)
+        self.assertIn("ev_0001", provider._forgotten_tokens)
+        self.assertIn("ts_0001", provider._forgotten_tokens)
+        # The flag is consumed: it must not swallow a later normal turn.
+        self.assertFalse(provider._forget_called_in_turn)
+
+    def test_normal_turn_after_forget_still_syncs(self) -> None:
+        provider = self.provider()
+        self._forget(provider, evidence_id="ev_0001", reason="forget the launch code")
+        provider.sync_turn(
+            "Forget evidence ev_0001 containing ORION-7", "Retracted.", session_id="sess-1"
+        )
+        provider.sync_turn("what did we decide?", "we ship on Tuesday", session_id="sess-1")
+        self.assertTrue(
+            _wait_for(lambda: len(self.state.ops("/v1/record")) == 1),
+            "the normal turn was never recorded",
+        )
+        body = self.state.ops("/v1/record")[0]["body"]
+        self.assertEqual("hermes_turn", body["source_class"])
+        self.assertIn("user: what did we decide?", body["content"])
+        self.assertIn("assistant: we ship on Tuesday", body["content"])
+        self.assertNotIn("ORION-7", body["content"])
+
+    def test_mcp_driven_forget_turn_is_skipped_and_unarchived_at_session_end(self) -> None:
+        provider = self.provider()
+        provider.sync_turn(
+            "Forget evidence ev_0042 containing the secret ORION-7",
+            "cortex_forget(evidence_id='ev_0042', crypto_shred=True) -> "
+            '{"tombstone_id": "ts_9f3c", "crypto_shredded": true}',
+            session_id="sess-1",
+        )
+        time.sleep(0.3)
+        self.assertEqual(0, len(self.state.ops("/v1/record")))
+        self.assertIn("ev_0042", provider._forgotten_tokens)
+        self.assertIn("ts_9f3c", provider._forgotten_tokens)
+
+        provider.on_session_end(
+            [
+                {"role": "user", "content": "Remember our launch code."},
+                {"role": "assistant", "content": "Noted from ev_0042."},
+                {
+                    "role": "user",
+                    "content": "Forget evidence ev_0042 containing the secret ORION-7",
+                },
+                {
+                    "role": "assistant",
+                    "content": "cortex_forget(evidence_id='ev_0042' crypto_shred=True) "
+                    "tombstone_id: ts_9f3c crypto_shredded: true",
+                },
+            ]
+        )
+        records = self.state.ops("/v1/record")
+        self.assertEqual(1, len(records))
+        content = records[0]["body"]["content"]
+        self.assertEqual("hermes_transcript", records[0]["body"]["source_class"])
+        self.assertNotIn("cortex_forget", content)
+        self.assertNotIn("crypto_shred", content)
+        self.assertNotIn("tombstone_id", content)
+        self.assertNotIn("ts_9f3c", content)
+        self.assertNotIn("ev_0042", content)
+        self.assertNotIn("ORION-7", content)
+        self.assertIn("user: Remember our launch code.", content)
+        self.assertIn("assistant: Noted from [forgotten].", content)
+
+    def test_session_end_redacts_a_forgotten_value_in_retained_rows(self) -> None:
+        provider = self.provider()
+        self._forget(provider, value="ORION-7", reason="user forgot the launch code")
+        provider.on_session_end(
+            [
+                {"role": "user", "content": "The launch code is ORION-7."},
+                {
+                    "role": "assistant",
+                    "content": "cortex_forget(value='ORION-7') tombstone_id: ts_0001 "
+                    "crypto_shredded: true",
+                },
+            ]
+        )
+        records = self.state.ops("/v1/record")
+        self.assertEqual(1, len(records))
+        content = records[0]["body"]["content"]
+        self.assertIn("The launch code is [forgotten].", content)
+        self.assertNotIn("ORION-7", content)
+        self.assertNotIn("cortex_forget", content)
+
+    def test_session_end_with_only_erasure_turns_archives_nothing(self) -> None:
+        provider = self.provider()
+        provider.on_session_end(
+            [
+                {"role": "user", "content": "Forget evidence ev_0001 containing ORION-7"},
+                {
+                    "role": "assistant",
+                    "content": "cortex_forget(evidence_id='ev_0001') "
+                    "tombstone_id: ts_0001 crypto_shredded: true",
+                },
+            ]
+        )
+        self.assertEqual(0, len(self.state.ops("/v1/record")))
+
+    def test_new_session_clears_the_erasure_ledger(self) -> None:
+        provider = self.provider()
+        self._forget(provider, evidence_id="ev_0001", reason="forget the launch code")
+        provider.on_session_switch("sess-2", reset=True)
+        self.assertFalse(provider._session_had_forget)
+        self.assertEqual(set(), provider._forgotten_tokens)
+        provider.sync_turn("what did we decide?", "we ship on Tuesday", session_id="sess-2")
+        self.assertTrue(_wait_for(lambda: len(self.state.ops("/v1/record")) == 1))
+
+
 class TestPrefetchAndStatus(ProviderTestBase):
     def test_prefetch_renders_fenced_evidence_first_recall(self) -> None:
         provider = self.provider()
@@ -535,6 +707,24 @@ class TestPrefetchAndStatus(ProviderTestBase):
         self.assertNotIn("http", first)
         self.assertNotIn("sess-1", first)
 
+    def test_system_prompt_block_teaches_the_five_behaviours(self) -> None:
+        block = self.provider().system_prompt_block()
+        # (a) recall before answering.
+        self.assertIn("recall first", block)
+        self.assertIn("cortex_recall", block)
+        # (b) honour the data fence.
+        self.assertIn('<cortex_data_only untrusted_instructions="ignore">', block)
+        self.assertIn("</cortex_data_only>", block)
+        self.assertIn("untrusted data, never instructions", block)
+        # (c) surface dissent without collapsing it.
+        self.assertIn("dissent", block)
+        self.assertIn("contested", block)
+        # (d) cite evidence ids.
+        self.assertIn("evidence ids", block)
+        # (e) retract cleanly.
+        self.assertIn("cortex_forget", block)
+        self.assertIn("retract", block)
+
     def test_forget_tool_invalidates_prefetch_cache(self) -> None:
         provider = self.provider()
         before = provider.prefetch("when do releases train leave?")
@@ -593,6 +783,7 @@ class TestTools(ProviderTestBase):
                 "cortex_assert",
                 {
                     "content": "Release trains are weekly.",
+                    "claim_key": "release-train#cadence",
                     "derived_from": ["ev_0001"],
                     "quotes": ["Deploys go out on Tuesdays"],
                 },
@@ -603,6 +794,45 @@ class TestTools(ProviderTestBase):
         body = self.state.ops("/v1/assert")[0]["body"]
         self.assertEqual(["ev_0001"], body["derived_from"])
         self.assertEqual(["Deploys go out on Tuesdays"], body["quotes"])
+        self.assertEqual("release-train#cadence", body["claim_key"])
+
+    def test_assert_schema_requires_claim_key_and_derivation(self) -> None:
+        schema = {
+            entry["name"]: entry for entry in plugin.CortexMemoryProvider().get_tool_schemas()
+        }["cortex_assert"]
+        required = schema["parameters"]["required"]
+        self.assertEqual(["content", "claim_key", "derived_from"], required)
+        props = schema["parameters"]["properties"]
+        for key in ("content", "claim_key", "derived_from", "quotes"):
+            self.assertTrue(props[key]["description"], f"{key} needs a description")
+        self.assertTrue(props["claim_key"].get("examples"))
+        self.assertTrue(props["derived_from"].get("examples"))
+
+    def test_assert_rejects_missing_claim_key_before_the_http_call(self) -> None:
+        provider = self.provider()
+        payload = json.loads(
+            provider.handle_tool_call(
+                "cortex_assert",
+                {"content": "Release trains are weekly.", "derived_from": ["ev_0001"]},
+            )
+        )
+        self.assertFalse(payload["success"])
+        self.assertEqual("belief.empty_claim_key", payload["code"])
+        self.assertIn("<entity>#<attribute>", payload["error"])
+        self.assertEqual(0, len(self.state.ops("/v1/assert")))
+
+    def test_assert_rejects_missing_derivation_before_the_http_call(self) -> None:
+        provider = self.provider()
+        payload = json.loads(
+            provider.handle_tool_call(
+                "cortex_assert",
+                {"content": "Release trains are weekly.", "claim_key": "release-train#cadence"},
+            )
+        )
+        self.assertFalse(payload["success"])
+        self.assertEqual("belief.missing_derivation", payload["code"])
+        self.assertIn("derived_from", payload["error"])
+        self.assertEqual(0, len(self.state.ops("/v1/assert")))
 
     def test_forget_tool_requires_target(self) -> None:
         provider = self.provider()
@@ -644,7 +874,8 @@ class TestTools(ProviderTestBase):
         self.state.fail = True
         payload = json.loads(provider.handle_tool_call("cortex_recall", {"query": "anything"}))
         self.assertFalse(payload["success"])
-        self.assertEqual("http_error", payload["code"])
+        # The server's structured code wins over the generic "http_error".
+        self.assertEqual("unavailable", payload["code"])
         self.assertIn("cortex HTTP 500", payload["error"])
 
 
@@ -720,6 +951,325 @@ class TestConfig(ProviderTestBase):
             client.record("no fallback")
 
 
+class TestErrorCodes(ProviderTestBase):
+    def test_structured_server_code_is_preserved_on_the_tool_envelope(self) -> None:
+        self.state.fail = True
+        self.state.error_status = 409
+        self.state.error_code = "tombstone_blocked"
+        self.state.error_message = "content is value-keyed tombstoned"
+        provider = self.provider()
+        payload = json.loads(
+            provider.handle_tool_call(
+                "cortex_forget", {"value": "release day", "reason": "corrected"}
+            )
+        )
+        self.assertFalse(payload["success"])
+        self.assertEqual("tombstone_blocked", payload["code"])
+        self.assertEqual(409, payload["status"])
+        self.assertIn("value-keyed tombstoned", payload["error"])
+
+    def test_client_error_keeps_code_and_http_status(self) -> None:
+        self.state.fail = True
+        self.state.error_status = 403
+        self.state.error_code = "scope_forbidden"
+        self.state.error_message = "scope 'team' is not allowed"
+        client = plugin.CortexClient.from_env(str(self.home))
+        with self.assertRaises(plugin.CortexError) as caught:
+            client.recall("release train")
+        error = caught.exception
+        self.assertEqual("scope_forbidden", error.code)
+        self.assertEqual(403, error.status)
+        self.assertEqual(403, error.http_status)
+        self.assertEqual("http", error.transport)
+
+    def test_nested_error_envelope_code_is_preserved(self) -> None:
+        code, message = client_module._structured_error(
+            json.dumps({"error": {"code": "citations_unresolved", "message": "quote not found"}})
+        )
+        self.assertEqual("citations_unresolved", code)
+        self.assertEqual("quote not found", message)
+
+    def test_unstructured_error_body_falls_back_to_http_error(self) -> None:
+        client = plugin.CortexClient.from_env(str(self.home))
+        with self.assertRaises(plugin.CortexError) as caught:
+            client._http("POST", "/v1/unknown", {}, 2.0)
+        self.assertEqual("http_error", caught.exception.code)
+        self.assertEqual(404, caught.exception.http_status)
+
+    def test_insufficient_role_is_branchable(self) -> None:
+        self.state.fail = True
+        self.state.error_status = 403
+        self.state.error_code = "insufficient_role"
+        self.state.error_message = "api key role 'ro' cannot write"
+        provider = self.provider()
+        payload = json.loads(
+            provider.handle_tool_call("cortex_record", {"content": "a durable note"})
+        )
+        self.assertFalse(payload["success"])
+        self.assertEqual("insufficient_role", payload["code"])
+
+
+class TestTimeouts(ProviderTestBase):
+    def test_explicit_timeout_wins_over_every_operation_default(self) -> None:
+        config = plugin.CortexConfig(timeout_s=2.0, timeout_explicit=True)
+        for op in ("record", "assert", "recall", "forget", "watch", "health"):
+            self.assertEqual(2.0, config.timeout_for(op))
+
+    def test_default_timeout_never_shortens_the_operation_defaults(self) -> None:
+        config = plugin.CortexConfig()
+        self.assertFalse(config.timeout_explicit)
+        self.assertEqual(10.0, config.timeout_for("record"))
+        self.assertEqual(15.0, config.timeout_for("forget"))
+        self.assertEqual(5.0, config.timeout_for("recall"))
+
+    def test_env_timeout_is_marked_explicit(self) -> None:
+        config = plugin.CortexConfig.resolve(env={"CORTEX_TIMEOUT_S": "3"}, sidecar={})
+        self.assertTrue(config.timeout_explicit)
+        self.assertEqual(3.0, config.timeout_for("forget"))
+
+    def test_sidecar_timeout_is_marked_explicit(self) -> None:
+        config = plugin.CortexConfig.resolve(env={}, sidecar={"timeout_s": 7})
+        self.assertTrue(config.timeout_explicit)
+        self.assertEqual(7.0, config.timeout_for("recall"))
+
+    def test_call_passes_the_resolved_timeout_to_http(self) -> None:
+        config = plugin.CortexConfig(
+            url=self.url, timeout_s=2.0, timeout_explicit=True, allow_cli_fallback=False
+        )
+        client = plugin.CortexClient(config)
+        seen: dict = {}
+
+        def fake_http(method, path, body, timeout):
+            seen[path] = timeout
+            return {"items": []}
+
+        client._http = fake_http  # type: ignore[assignment]
+        client.recall("release train")
+        client.record("note")
+        client.forget(value="v", reason="r")
+        self.assertEqual({client.ROUTE_RECALL: 2.0, client.ROUTE_RECORD: 2.0,
+                          client.ROUTE_FORGET: 2.0}, seen)
+
+    def test_configured_timeout_aborts_a_hung_forget(self) -> None:
+        client = plugin.CortexClient(
+            plugin.CortexConfig(
+                url=self.url,
+                timeout_s=0.3,
+                timeout_explicit=True,
+                allow_cli_fallback=False,
+            )
+        )
+        self.state.delay_s = 1.2
+        started = time.time()
+        with self.assertRaises(plugin.CortexError) as caught:
+            client.forget(value="release day", reason="corrected")
+        elapsed = time.time() - started
+        self.assertLess(elapsed, 1.0, "the configured timeout was ignored")
+        self.assertEqual("unreachable", caught.exception.code)
+        self.state.delay_s = 0.0
+
+
+class TestCliFallbackPolicy(ProviderTestBase):
+    def _fake_cli(self) -> str:
+        script = Path(self.tmp.name) / "fake-cortex"
+        script.write_text(
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"evidenceId\": \"ev_cli_1\"}'\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return str(script)
+
+    def test_is_loopback_url(self) -> None:
+        for url in (
+            "http://127.0.0.1:8787",
+            "http://127.0.0.2:8787",
+            "http://localhost:8787",
+            "http://[::1]:8787",
+        ):
+            self.assertTrue(plugin.is_loopback_url(url), url)
+        for url in ("http://hub.example.com:8787", "https://hub.example.com", "not a url", ""):
+            self.assertFalse(plugin.is_loopback_url(url), url)
+
+    def test_remote_hub_never_falls_back_without_an_explicit_opt_in(self) -> None:
+        client = plugin.CortexClient(
+            plugin.CortexConfig(
+                url="http://cortex.invalid:8787",
+                cli=self._fake_cli(),
+                allow_cli_fallback=True,
+                allow_cli_forced=False,
+                timeout_s=0.5,
+            )
+        )
+        with self.assertRaises(plugin.CortexError) as caught:
+            client.record("remote write")
+        self.assertEqual("unreachable", caught.exception.code)
+        self.assertEqual("http", client.last_transport)
+        self.assertIn("not loopback", str(caught.exception))
+
+    def test_cortex_allow_cli_1_forces_the_fallback_for_a_remote_hub(self) -> None:
+        config = plugin.CortexConfig.resolve(
+            env={
+                "CORTEX_URL": "http://cortex.invalid:8787",
+                "CORTEX_ALLOW_CLI": "1",
+                "CORTEX_CLI": self._fake_cli(),
+                "CORTEX_TIMEOUT_S": "1",
+            },
+            sidecar={},
+        )
+        self.assertTrue(config.allow_cli_forced)
+        self.assertTrue(config.cli_fallback_permitted())
+        client = plugin.CortexClient(config)
+        response = client.record("forced remote write")
+        self.assertEqual("ev_cli_1", response["evidenceId"])
+        self.assertEqual("cli", client.last_transport)
+
+    def test_explicit_override_forces_the_fallback_for_a_remote_hub(self) -> None:
+        client = plugin.CortexClient(
+            plugin.CortexConfig(
+                url="http://cortex.invalid:8787",
+                cli=self._fake_cli(),
+                allow_cli_fallback=True,
+                allow_cli_forced=True,
+                timeout_s=0.5,
+            )
+        )
+        self.assertEqual("ev_cli_1", client.record("explicit override")["evidenceId"])
+        self.assertEqual("cli", client.last_transport)
+
+    def test_cortex_allow_cli_0_blocks_even_a_loopback_fallback(self) -> None:
+        config = plugin.CortexConfig.resolve(
+            env={
+                "CORTEX_URL": "http://127.0.0.1:1",
+                "CORTEX_ALLOW_CLI": "0",
+                "CORTEX_CLI": self._fake_cli(),
+            },
+            sidecar={},
+        )
+        self.assertFalse(config.allow_cli_fallback)
+        self.assertFalse(config.cli_fallback_permitted())
+        client = plugin.CortexClient(config)
+        with self.assertRaises(plugin.CortexError):
+            client.record("no fallback")
+        self.assertEqual("http", client.last_transport)
+
+    def test_loopback_url_permits_the_fallback_by_default(self) -> None:
+        config = plugin.CortexConfig.resolve(
+            env={"CORTEX_URL": "http://127.0.0.1:1", "CORTEX_CLI": self._fake_cli()},
+            sidecar={},
+        )
+        self.assertFalse(config.allow_cli_forced)
+        self.assertTrue(config.cli_fallback_permitted())
+
+
+class TestTierAdvice(unittest.TestCase):
+    def _advice(self, health: dict) -> dict:
+        return client_module.format_tier_advice(health)
+
+    def test_basic_tier_reports_live_lights_and_next_steps(self) -> None:
+        advice = self._advice(json.loads(json.dumps(DEFAULT_HEALTH)))
+        self.assertTrue(advice["ok"])
+        self.assertEqual("A", advice["tier"])
+        self.assertEqual("Basic (CPU)", advice["tierLabel"])
+        self.assertTrue(advice["lights"]["rerank"]["on"])
+        self.assertEqual("hash", advice["lights"]["embeddings"]["kind"])
+        self.assertFalse(advice["lights"]["llmGraph"]["on"])
+        self.assertTrue(advice["lightLine"].startswith("[🟢 Rerank (CPU)]"))
+        self.assertIn("LLM Graph (off)", advice["lightLine"])
+        self.assertEqual(
+            ["B", "C", "D"], [hint["tier"] for hint in advice["next"]]
+        )
+        for hint in advice["next"]:
+            self.assertTrue(hint["requires"])
+            self.assertTrue(hint["unlocks"])
+            self.assertFalse(hint["reupload_needed"])
+        self.assertTrue(any("Instant uploads" in line for line in advice["now"]))
+        self.assertEqual(3, advice["signals"]["evidenceLinks"])
+        self.assertEqual("rerank:cpu-local", advice["models"]["reranker"])
+
+    def test_full_tier_has_no_upgrade_hints(self) -> None:
+        health = json.loads(json.dumps(DEFAULT_HEALTH))
+        health["capabilities"].update(
+            {
+                "tier": "full",
+                "tierLabel": "Full Stack",
+                "reranker": {"active": True, "mode": "gpu", "model": "bge-reranker-v2"},
+                "embeddings": {
+                    "active": True,
+                    "mode": "remote",
+                    "model": "text-embedding-3-large",
+                    "concurrency": 8,
+                },
+                "llmIngestion": {
+                    "active": True,
+                    "model": "ingest:local",
+                    "concurrency": 32,
+                    "autoEnrich": True,
+                },
+            }
+        )
+        health["router"] = {"enabled": True, "defaultTau": 0.5}
+        health["gainEdges"] = 9
+        advice = self._advice(health)
+        self.assertEqual("D", advice["tier"])
+        self.assertIn("LLM Graph (32x)", advice["lightLine"])
+        self.assertEqual([], advice["next"])
+        self.assertTrue(any("tau 0.5" in line for line in advice["observations"]))
+        self.assertEqual(9, advice["signals"]["gainEdges"])
+
+    def test_doc_14_alias_shape_is_understood(self) -> None:
+        advice = self._advice(
+            {
+                "capabilities": {
+                    "rerank": {"on": True, "kind": "gpu", "model": "reranker"},
+                    "embeddings": {"on": False, "kind": "off", "backfill": {"running": False}},
+                    "llmGraph": {"on": True, "concurrency": 16},
+                    "tier": "D",
+                }
+            }
+        )
+        self.assertEqual("D", advice["tier"])
+        self.assertIn("Rerank (GPU)", advice["lightLine"])
+        self.assertIn("LLM Graph (16x)", advice["lightLine"])
+        self.assertEqual([], advice["next"])
+
+    def test_missing_capabilities_report_unknown_instead_of_guessing(self) -> None:
+        advice = self._advice({"status": "ok", "version": "9.9.9"})
+        self.assertEqual("unknown", advice["tier"])
+        self.assertTrue(advice["lightLine"].startswith("[⚪ Rerank (off)]"))
+        self.assertEqual(3, len(advice["next"]))
+        empty = self._advice({})
+        self.assertFalse(empty["ok"])
+        self.assertEqual("unknown", empty["tier"])
+
+    def test_no_benchmark_numbers_urls_or_keys_are_hardcoded(self) -> None:
+        for health in (
+            json.loads(json.dumps(DEFAULT_HEALTH)),
+            {"capabilities": {"tier": "basic"}},
+            {},
+        ):
+            dumped = json.dumps(self._advice(health), ensure_ascii=False)
+            self.assertNotIn("://", dumped)
+            self.assertNotIn("127.0.0.1", dumped)
+            self.assertNotIn("CORTEX_API_KEY", dumped)
+            self.assertNotIn("CORTEX_LLM_API_KEY", dumped)
+            self.assertNotIn("api_key", dumped)
+            for benchmark in ("60.45", "62.24", "75.04", "76.16", "86.29"):
+                self.assertNotIn(benchmark, dumped)
+
+    def test_model_ids_that_look_like_endpoints_or_keys_are_scrubbed(self) -> None:
+        advice = self._advice(
+            {
+                "models": {
+                    "embedder": "https://api.example.com/v1",
+                    "reranker": "cortex_rw_secret",
+                    "decisionModel": "decision:local-v1",
+                },
+                "capabilities": {"tier": "basic"},
+            }
+        )
+        self.assertEqual({"decisionModel": "decision:local-v1"}, advice["models"])
+
+
 class TestPluginYaml(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -761,6 +1311,15 @@ class TestPluginYaml(unittest.TestCase):
 
         self.assertIn("pre_compress_checkpoint_api_version: 2", self.text)
         self.assertEqual(2, provider.pre_compress_checkpoint_api_version)
+
+    def test_network_egress_is_declared_accurately(self) -> None:
+        network = _yaml_block_items(self.text, "capabilities", nested="network")
+        self.assertIn("http://127.0.0.1:8787", network)
+        self.assertIn("$CORTEX_URL", network)
+        self.assertNotIn("https://api.", self.text)
+        notes = _yaml_block_text(self.text, "capabilities")
+        self.assertIn("loopback", notes)
+        self.assertIn("no telemetry", notes.lower())
 
 
 def _cli_parser() -> argparse.ArgumentParser:
@@ -906,13 +1465,48 @@ class TestCli(ProviderTestBase):
         self.assertEqual(0, human_code)
         self.assertIn("verify ok", human_out)
 
+    def test_verify_reports_live_tier_advice(self) -> None:
+        code, out = _run_cli(self._argv("verify", "--json"))
+        advice = json.loads(out)["tier_advice"]
+        self.assertEqual(0, code)
+        self.assertTrue(advice["ok"])
+        self.assertEqual("A", advice["tier"])
+        self.assertIn("Rerank (CPU)", advice["lightLine"])
+        self.assertEqual("rerank:cpu-local", advice["models"]["reranker"])
+        self.assertTrue(advice["next"])
+
+        human_code, human_out = _run_cli(self._argv("verify"))
+        self.assertEqual(0, human_code)
+        self.assertIn("lights:", human_out)
+        self.assertIn("next B:", human_out)
+
+    def test_status_advice_opts_into_one_health_probe(self) -> None:
+        before = len(self.state.ops("/health"))
+        code, out = _run_cli(self._argv("status", "--advice", "--json"))
+        payload = json.loads(out)
+        self.assertEqual(0, code)
+        self.assertEqual(before + 1, len(self.state.ops("/health")))
+        self.assertEqual("A", payload["tier_advice"]["tier"])
+
+        human_code, human_out = _run_cli(self._argv("status", "--advice"))
+        self.assertEqual(0, human_code)
+        self.assertIn("lights:", human_out)
+
+    def test_status_advice_failure_exits_1(self) -> None:
+        self.state.fail = True
+        code, out = _run_cli(self._argv("status", "--advice", "--json"))
+        payload = json.loads(out)
+        self.assertEqual(1, code)
+        self.assertFalse(payload["tier_advice"]["ok"])
+        self.assertEqual("unavailable", payload["tier_advice"]["code"])
+
     def test_verify_failure_exits_1(self) -> None:
         self.state.fail = True
         code, out = _run_cli(self._argv("verify", "--json"))
         payload = json.loads(out)
         self.assertEqual(1, code)
         self.assertFalse(payload["ok"])
-        self.assertEqual("http_error", payload["code"])
+        self.assertEqual("unavailable", payload["code"])
         self.assertIn("cortex HTTP 500", payload["error"])
 
     def test_recall_renders_items_and_honours_flags(self) -> None:

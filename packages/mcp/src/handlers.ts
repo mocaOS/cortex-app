@@ -15,6 +15,7 @@ import {
   canonicalize,
   normalizeValueKey,
   sha256Hex,
+  type BeliefKind,
   type BeliefRecord,
   type CortexEngine,
   type EvidenceMedia,
@@ -214,11 +215,115 @@ function scopeView(engine: CortexEngine, scope: ScopeRecord): Record<string, unk
 }
 
 // ---------------------------------------------------------------------------
+// idempotency_key replay
+// ---------------------------------------------------------------------------
+
+interface ReplayEntry {
+  /** Digest of the arguments the prior result was produced from. */
+  fingerprint: string;
+  /** The exact wire result returned the first time, as JSON. */
+  result_json: string;
+}
+
+/**
+ * Replay memo for `idempotency_key`, one row per `(tool, scope, key)`.
+ *
+ * It lives in the engine database, not in process memory: the MCP layer holds
+ * no state the database does not (spec design rule 2), and a retry after a
+ * server restart must still return the original ids instead of duplicating an
+ * evidence row, belief or work order. The table is additive and never part of
+ * the graph or its audit chain.
+ */
+const REPLAY_TABLE = `CREATE TABLE IF NOT EXISTS tool_idempotency (
+  tool_name TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  result_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (tool_name, scope_id, idempotency_key)
+)`;
+
+/** Engines whose database already carries the replay table. */
+const REPLAY_SCHEMA_READY = new WeakSet<CortexEngine>();
+
+function ensureReplayTable(engine: CortexEngine): void {
+  if (REPLAY_SCHEMA_READY.has(engine)) return;
+  engine.writeGateway.run(REPLAY_TABLE);
+  REPLAY_SCHEMA_READY.add(engine);
+}
+
+/** The client key, or `undefined` when the call is not keyed. */
+function replayKey(args: Args): string | undefined {
+  const key = args.idempotency_key;
+  if (typeof key !== "string" || key.length === 0) return undefined;
+  return key;
+}
+
+/** Digest of everything except the key itself — retries must match argument-for-argument. */
+function replayFingerprint(args: Args): string {
+  const { idempotency_key: _key, ...rest } = args;
+  return digest(rest);
+}
+
+/**
+ * Returns the identical prior result for a retried `idempotency_key`, or
+ * `undefined` when this is the first call. Reusing a key with different
+ * arguments is refused instead of silently returning a stale answer.
+ */
+function findReplay(
+  ctx: ToolContext,
+  toolName: string,
+  scopeId: string,
+  args: Args,
+): Record<string, unknown> | undefined {
+  const key = replayKey(args);
+  if (!key) return undefined;
+  ensureReplayTable(ctx.engine);
+  const row = ctx.engine.writeGateway.get<ReplayEntry>(
+    `SELECT fingerprint, result_json FROM tool_idempotency
+     WHERE tool_name = ? AND scope_id = ? AND idempotency_key = ?`,
+    [toolName, scopeId, key],
+  );
+  if (!row) return undefined;
+  if (row.fingerprint !== replayFingerprint(args)) {
+    throw new ToolError(
+      "invalid_argument",
+      "idempotency_key was already used with different arguments",
+      {
+        details: { tool: toolName, scope_id: scopeId, idempotency_key: key },
+      },
+    );
+  }
+  return JSON.parse(row.result_json) as Record<string, unknown>;
+}
+
+function rememberReplay(
+  ctx: ToolContext,
+  toolName: string,
+  scopeId: string,
+  args: Args,
+  result: Record<string, unknown>,
+): void {
+  const key = replayKey(args);
+  if (!key) return;
+  ensureReplayTable(ctx.engine);
+  ctx.engine.writeGateway.run(
+    `INSERT OR REPLACE INTO tool_idempotency
+       (tool_name, scope_id, idempotency_key, fingerprint, result_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [toolName, scopeId, key, replayFingerprint(args), JSON.stringify(result), ctx.engine.now()],
+  );
+}
+
+// ---------------------------------------------------------------------------
 // cortex_record
 // ---------------------------------------------------------------------------
 
 async function record(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
   const scopeId = scopeOf(ctx, args);
+  const replayed = findReplay(ctx, "cortex_record", scopeId, args);
+  if (replayed) return { structuredContent: replayed };
   const content =
     typeof args.content === "string"
       ? args.content
@@ -232,10 +337,10 @@ async function record(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     ...((args.metadata as Record<string, unknown> | undefined) ?? {}),
   };
 
-  const contentHash = sha256Hex(content);
-  const priorDuplicate = ctx.engine
-    .listEvidence(scopeId, true)
-    .some((record) => record.contentHash === contentHash);
+  // `inserted` must describe this call, not "some record with this text exists":
+  // the evidence id also covers source_uri/asserted_by/valid_at, so the same
+  // text from a second source is genuinely a new row.
+  const knownEvidenceIds = new Set(ctx.engine.listEvidence(scopeId, true).map((row) => row.id));
 
   try {
     const stored = await ctx.engine.recordEvidence(
@@ -269,7 +374,7 @@ async function record(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       ...(stored.keyId ? { key_id: stored.keyId } : {}),
       recorded_at: iso(stored.recordedAt),
       seq: stored.seq,
-      inserted: !priorDuplicate,
+      inserted: !knownEvidenceIds.has(stored.id),
       encrypted: stored.cryptoShred,
       ...(storedMedia ? { media: mediaView(storedMedia) } : {}),
       ...(screening ? { decision_screening: screening } : {}),
@@ -277,6 +382,7 @@ async function record(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       matched_watches: matched,
       audit_hash: digest({ evidence_id: stored.id, seq: stored.seq, content_hash: stored.contentHash }),
     };
+    rememberReplay(ctx, "cortex_record", scopeId, args, structuredContent);
     return { structuredContent };
   } catch (error) {
     throw toToolError(error);
@@ -289,6 +395,8 @@ async function record(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
 
 async function assert(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
   const scopeId = scopeOf(ctx, args);
+  const replayed = findReplay(ctx, "cortex_assert", scopeId, args);
+  if (replayed) return { structuredContent: replayed };
   const content = requireString(args, "content");
   const claimKey =
     typeof args.claim_key === "string" && args.claim_key.length > 0
@@ -383,6 +491,7 @@ async function assert(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       audit_hash: digest({ belief_id: belief.id, seq: belief.seq, payload_hash: belief.payloadHash }),
       ...(screening ? { decision_screening: screening } : {}),
     };
+    rememberReplay(ctx, "cortex_assert", scopeId, args, structuredContent);
     return { structuredContent };
   } catch (error) {
     if (error instanceof CortexError && error.code === "quote_not_found") {
@@ -595,6 +704,66 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
 // cortex_graph
 // ---------------------------------------------------------------------------
 
+/** Belief-level narrowing options advertised by `cortex_graph`. */
+interface GraphFilter {
+  kind?: BeliefKind;
+  minStanding?: Standing;
+  asOfValid?: number;
+}
+
+/**
+ * Standing ladder used by `min_standing`. `contested` sits with `proposed`
+ * (it is asserted but not corroborated) and retracted/superseded beliefs fall
+ * below every floor.
+ */
+const STANDING_RANK: Record<Standing, number> = {
+  retracted: -1,
+  superseded: -1,
+  proposed: 0,
+  contested: 0,
+  corroborated: 1,
+  accepted: 2,
+};
+
+/** Reads the advertised filters; `undefined` means "do not filter at all". */
+function graphFilter(args: Args): GraphFilter | undefined {
+  const filter: GraphFilter = {};
+  if (typeof args.kind === "string" && args.kind.length > 0) {
+    filter.kind = args.kind as BeliefKind;
+  }
+  if (typeof args.min_standing === "string" && args.min_standing.length > 0) {
+    filter.minStanding = args.min_standing as Standing;
+  }
+  const asOfValid = parseTime(args.as_of_valid as string | null | undefined);
+  if (asOfValid !== undefined) filter.asOfValid = asOfValid;
+  return Object.keys(filter).length > 0 ? filter : undefined;
+}
+
+/** Same temporal rule the engine applies to recall under `as_of_valid`. */
+function beliefPassesFilter(belief: BeliefRecord, filter: GraphFilter): boolean {
+  if (filter.kind && belief.kind !== filter.kind) return false;
+  if (filter.minStanding && STANDING_RANK[belief.standing] < STANDING_RANK[filter.minStanding]) {
+    return false;
+  }
+  if (filter.asOfValid !== undefined) {
+    if (belief.validAt !== undefined && belief.validAt > filter.asOfValid) return false;
+    if (belief.invalidAt !== undefined && belief.invalidAt <= filter.asOfValid) return false;
+  }
+  return true;
+}
+
+function filterBeliefIds(
+  engine: CortexEngine,
+  ids: readonly string[],
+  filter: GraphFilter | undefined,
+): string[] {
+  if (!filter) return [...ids];
+  return ids.filter((id) => {
+    const belief = engine.getBelief(id);
+    return belief ? beliefPassesFilter(belief, filter) : false;
+  });
+}
+
 function flattenWhy(
   engine: CortexEngine,
   why: NonNullable<ReturnType<CortexEngine["graphInspect"]>["why"]>,
@@ -639,6 +808,7 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
   const mode = args.mode as string;
   const limit = (args.limit as number | undefined) ?? 50;
   const depth = (args.depth as number | undefined) ?? 1;
+  const filter = graphFilter(args);
 
   let inspected;
   try {
@@ -675,6 +845,13 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
     throw toToolError(error);
   }
 
+  // Filters narrow the belief view — `contested_claims` and `contested` follow
+  // the filter — while the raw counters stay scope totals, so the caller can
+  // tell "nothing matched the filter" from "nothing exists".
+  const visibleContested = filter
+    ? inspected.contested.filter((belief) => beliefPassesFilter(belief, filter))
+    : inspected.contested;
+
   const base: Record<string, unknown> = {
     mode,
     scope: scopeRef(scope),
@@ -684,7 +861,7 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
       entities: inspected.stats.entities,
       relations: inspected.stats.relations,
       tombstones: inspected.stats.tombstones,
-      contested_claims: inspected.contested.length,
+      contested_claims: visibleContested.length,
       bytes:
         ctx.engine.db.path !== ":memory:"
           ? statSync(ctx.engine.db.path).size
@@ -708,6 +885,11 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
       "SELECT subject_id FROM entity_links WHERE entity_id = ?",
       [entity.id],
     );
+    const beliefIds = filterBeliefIds(
+      ctx.engine,
+      links.map((link) => link.subject_id),
+      filter,
+    );
     return {
       structuredContent: {
         ...base,
@@ -717,7 +899,7 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
           type: entity.kind ?? "entity",
           aliases: [],
           mention_count: links.length,
-          belief_ids: links.map((link) => link.subject_id),
+          belief_ids: beliefIds,
         },
         nodes: [
           {
@@ -737,13 +919,22 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
       return { structuredContent: { ...base, nodes: [], edges: [], truncated: false } };
     }
     const entityIds = new Set(neighborhood.entityIds.slice(0, limit));
-    const nodes = inspected.entities
+    const nodes: Array<{ id: string; type: "entity" | "belief"; label: string }> = inspected.entities
       .filter((entity) => entityIds.has(entity.id))
       .map((entity) => ({
         id: entity.id,
         type: "entity" as const,
         label: entity.name,
       }));
+    const beliefIds = filterBeliefIds(ctx.engine, neighborhood.beliefIds, filter);
+    for (const beliefId of beliefIds) {
+      const belief = ctx.engine.getBelief(beliefId);
+      nodes.push({
+        id: beliefId,
+        type: "belief",
+        label: belief?.claimKey ?? beliefId,
+      });
+    }
     const relationIds = new Set(neighborhood.relationIds);
     const relations = ctx.engine.writeGateway.all<{
       id: string;
@@ -773,7 +964,16 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
 
   if (mode === "why") {
     const why = inspected.why ?? null;
-    const chain = why ? flattenWhy(ctx.engine, why) : [];
+    const fullChain = why ? flattenWhy(ctx.engine, why) : [];
+    // Evidence hops are the roots of the tree and stay; belief hops honour the
+    // same kind / standing / as_of filters as every other mode.
+    const chain = filter
+      ? fullChain.filter((hop) => {
+          if (hop.type !== "belief") return true;
+          const belief = ctx.engine.getBelief(hop.id as string);
+          return !belief || beliefPassesFilter(belief, filter);
+        })
+      : fullChain;
     return {
       structuredContent: {
         ...base,
@@ -797,7 +997,7 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
   }
 
   const contestedGroups = new Map<string, BeliefRecord[]>();
-  for (const belief of inspected.contested) {
+  for (const belief of visibleContested) {
     const group = contestedGroups.get(belief.claimKey) ?? [];
     group.push(belief);
     contestedGroups.set(belief.claimKey, group);
@@ -825,52 +1025,163 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
 
 const ROLLBACK = Symbol("cortex-dry-run");
 
+type ForgetResult = ReturnType<CortexEngine["forget"]>;
+
+/** The four mutually exclusive forget targets; exactly one must be given. */
+const FORGET_TARGET_KEYS = ["evidence_id", "belief_id", "value", "claim_key"] as const;
+
+function forgetTargets(args: Args): Array<(typeof FORGET_TARGET_KEYS)[number]> {
+  return FORGET_TARGET_KEYS.filter(
+    (key) => typeof args[key] === "string" && (args[key] as string).length > 0,
+  );
+}
+
+/**
+ * Runs one engine `forget()`; a dry run executes the identical path inside a
+ * transaction that is rolled back, so the accounting is exact.
+ */
+function runForget(
+  ctx: ToolContext,
+  input: Parameters<CortexEngine["forget"]>[0],
+  dryRun: boolean,
+): ForgetResult {
+  if (!dryRun) return ctx.engine.forget(input, ctx.signer);
+  let result: ForgetResult | undefined;
+  try {
+    ctx.engine.writeGateway.transaction(() => {
+      result = ctx.engine.forget(input, ctx.signer);
+      throw ROLLBACK;
+    });
+  } catch (rollback) {
+    if (rollback !== ROLLBACK) throw rollback;
+  }
+  if (!result) throw new ToolError("internal_error", "dry-run forget produced no result");
+  return result;
+}
+
+function pushUnique(target: string[], values: readonly string[]): void {
+  for (const value of values) if (!target.includes(value)) target.push(value);
+}
+
+/**
+ * Merges the per-belief results of a `claim_key` forget into one accounting
+ * block. A single matching belief is returned unchanged.
+ */
+function mergeForgetResults(results: ForgetResult[], claimKey: string): ForgetResult {
+  const first = results[0];
+  if (results.length === 1 && first) return first;
+  const merged: ForgetResult = {
+    scopeId: first?.scopeId ?? "",
+    tombstoneIds: [],
+    retractedEvidenceIds: [],
+    retractedBeliefIds: [],
+    survivingIndependentIds: [],
+    rebuildWorkOrderIds: [],
+    cryptoShredded: false,
+    auditHash: "",
+    signature: first?.signature ?? "",
+  };
+  for (const result of results) {
+    pushUnique(merged.tombstoneIds, result.tombstoneIds);
+    pushUnique(merged.retractedEvidenceIds, result.retractedEvidenceIds);
+    pushUnique(merged.retractedBeliefIds, result.retractedBeliefIds);
+    pushUnique(merged.survivingIndependentIds, result.survivingIndependentIds);
+    pushUnique(merged.rebuildWorkOrderIds, result.rebuildWorkOrderIds);
+    merged.cryptoShredded = merged.cryptoShredded || result.cryptoShredded;
+  }
+  const tombstoneId = merged.tombstoneIds[0];
+  if (tombstoneId) merged.tombstoneId = tombstoneId;
+  // The merged block covers several audit entries, so its hash commits to all
+  // of them instead of pretending to be the last single-entry hash.
+  merged.auditHash = digest({
+    claim_key: claimKey,
+    tombstone_ids: merged.tombstoneIds,
+    retracted_belief_ids: merged.retractedBeliefIds,
+    audit_hashes: results.map((result) => result.auditHash),
+  });
+  return merged;
+}
+
 function forget(ctx: ToolContext, args: Args): ToolOutcome {
-  const targetCount = [args.evidence_id, args.belief_id, args.value].filter(Boolean).length;
-  if (targetCount !== 1) {
-    throw new ToolError("invalid_argument", "exactly one of evidence_id, belief_id or value is required");
+  const targets = forgetTargets(args);
+  if (targets.length !== 1) {
+    throw new ToolError(
+      "invalid_argument",
+      "exactly one of evidence_id, belief_id, value or claim_key is required",
+      { details: { targets: targets.length } },
+    );
   }
   const scopeId = scopeOf(ctx, args);
-  const input = {
-    scopeId,
-    evidenceId: args.evidence_id as string | undefined,
-    beliefId: args.belief_id as string | undefined,
-    value: args.value as string | undefined,
-    reason: requireString(args, "reason"),
-    cryptoShred: args.crypto_shred as boolean | undefined,
-  };
+  const replayed = findReplay(ctx, "cortex_forget", scopeId, args);
+  if (replayed) return { structuredContent: replayed };
 
-  let result;
+  const claimKey = typeof args.claim_key === "string" ? args.claim_key : undefined;
+  const dryRun = Boolean(args.dry_run);
+  const reason = requireString(args, "reason");
+  const cryptoShred = args.crypto_shred as boolean | undefined;
+
+  let result: ForgetResult;
   try {
-    if (args.dry_run) {
-      try {
-        ctx.engine.writeGateway.transaction(() => {
-          result = ctx.engine.forget(input, ctx.signer);
-          throw ROLLBACK;
+    if (claimKey) {
+      // `claim_key` retracts the whole `<entity>#<attribute>` group: every
+      // belief active on that key in this scope, one engine forget per belief.
+      const group = ctx.engine
+        .listBeliefs(scopeId)
+        .filter((belief) => belief.claimKey === claimKey);
+      if (group.length === 0) {
+        throw new ToolError("not_found", `no active belief with claim_key ${claimKey}`, {
+          details: { claim_key: claimKey, scope_id: scopeId },
         });
-      } catch (rollback) {
-        if (rollback !== ROLLBACK) throw rollback;
       }
+      const results = group.map((belief) =>
+        runForget(
+          ctx,
+          {
+            scopeId,
+            beliefId: belief.id,
+            reason,
+            ...(cryptoShred !== undefined ? { cryptoShred } : {}),
+          },
+          dryRun,
+        ),
+      );
+      result = mergeForgetResults(results, claimKey);
     } else {
-      result = ctx.engine.forget(input, ctx.signer);
+      result = runForget(
+        ctx,
+        {
+          scopeId,
+          evidenceId: args.evidence_id as string | undefined,
+          beliefId: args.belief_id as string | undefined,
+          value: args.value as string | undefined,
+          reason,
+          cryptoShred,
+        },
+        dryRun,
+      );
     }
   } catch (error) {
     throw toToolError(error);
   }
-  if (!result) throw new ToolError("internal_error", "forget produced no result");
 
   const structuredContent = {
     tombstone_id: result.tombstoneId ?? result.tombstoneIds[0] ?? "",
-    normalized_key: typeof args.value === "string" ? normalizeValueKey(args.value) : "",
+    normalized_key:
+      typeof args.value === "string"
+        ? normalizeValueKey(args.value)
+        : claimKey
+          ? normalizeValueKey(claimKey)
+          : "",
     retracted_evidence_ids: result.retractedEvidenceIds,
     retracted_belief_ids: result.retractedBeliefIds,
     surviving_independent_ids: result.survivingIndependentIds,
     rebuild_work_order_ids: result.rebuildWorkOrderIds,
     crypto_shredded: result.cryptoShredded,
-    dry_run: Boolean(args.dry_run),
+    dry_run: dryRun,
     audit_hash: result.auditHash,
     signature: result.signature,
   };
+  rememberReplay(ctx, "cortex_forget", scopeId, args, structuredContent);
   return { structuredContent };
 }
 
@@ -899,103 +1210,111 @@ function workOrderView(order: WorkOrder): Record<string, unknown> {
 
 function work(ctx: ToolContext, args: Args): ToolOutcome {
   const scopeId = scopeOf(ctx, args);
-  const action = args.action as string;
-
+  const replayed = findReplay(ctx, "cortex_work", scopeId, args);
+  if (replayed) return { structuredContent: replayed };
   try {
-    if (action === "create") {
-      const order = ctx.engine.createWorkOrder(
-        {
-          scopeId,
-          kind: requireString(args, "kind"),
-          operation: {
-            ...((args.operation as Record<string, unknown> | undefined) ?? {}),
-            ...(args.title ? { title: args.title } : {}),
-            ...(args.cites ? { cites: args.cites } : {}),
-          },
-        },
-        ctx.signer,
-      );
-      return {
-        structuredContent: { work_orders: [workOrderView(order)], claimed: null, submission: null },
-      };
-    }
-
-    if (action === "list") {
-      const filter: { status?: WorkOrderStatus; kind?: string } = {};
-      if (args.status) {
-        filter.status = WIRE_TO_STORE_STATUS[args.status as string] ?? "open";
-      }
-      if (args.kind) filter.kind = args.kind as string;
-      const limit = (args.limit as number | undefined) ?? 20;
-      const orders = ctx.engine
-        .listWorkOrders(scopeId, filter)
-        .slice(0, limit)
-        .map(workOrderView);
-      return { structuredContent: { work_orders: orders, claimed: null, submission: null } };
-    }
-
-    if (action === "get") {
-      const order = ctx.engine.getWorkOrder(requireString(args, "id"));
-      if (!order) throw new ToolError("not_found", "work order not found");
-      return {
-        structuredContent: { work_orders: [workOrderView(order)], claimed: null, submission: null },
-      };
-    }
-
-    if (action === "claim") {
-      const seconds = (args.lease_seconds as number | undefined) ?? 900;
-      const order = ctx.engine.claimWorkOrder(
-        requireString(args, "id"),
-        ctx.signer,
-        Math.max(30, seconds) * 1000,
-      );
-      return {
-        structuredContent: {
-          work_orders: [workOrderView(order)],
-          claimed: {
-            id: order.id,
-            lease_until: iso(order.leaseExpiresAt),
-            claim_token: digest({ work_order_id: order.id, lease_owner: order.leaseOwner }),
-          },
-          submission: null,
-        },
-      };
-    }
-
-    if (action === "release") {
-      const id = requireString(args, "id");
-      const order = ctx.engine.getWorkOrder(id);
-      if (!order) throw new ToolError("not_found", "work order not found");
-      if (order.leaseOwner && order.leaseOwner !== ctx.signer.principalId) {
-        throw new ToolError("lease_expired", "only the lease owner may release", {
-          details: { lease_owner: order.leaseOwner },
-        });
-      }
-      ctx.engine.writeGateway.run(
-        `UPDATE work_orders SET status = 'open', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
-         WHERE id = ?`,
-        [ctx.engine.now(), id],
-      );
-      const released = ctx.engine.getWorkOrder(id) ?? order;
-      return {
-        structuredContent: { work_orders: [workOrderView(released)], claimed: null, submission: null },
-      };
-    }
-
-    const id = requireString(args, "id");
-    const result = (args.result as Record<string, unknown> | undefined) ?? {};
-    const order = ctx.engine.submitWorkOrder(id, ctx.signer, result);
-    const beliefIds = Array.isArray(result.belief_ids) ? (result.belief_ids as string[]) : [];
-    return {
-      structuredContent: {
-        work_orders: [workOrderView(order)],
-        claimed: null,
-        submission: { accepted: order.status === "done", belief_ids: beliefIds, reasons: [] },
-      },
-    };
+    const outcome = workAction(ctx, args, scopeId);
+    rememberReplay(ctx, "cortex_work", scopeId, args, outcome.structuredContent);
+    return outcome;
   } catch (error) {
     throw toToolError(error);
   }
+}
+
+function workAction(ctx: ToolContext, args: Args, scopeId: string): ToolOutcome {
+  const action = args.action as string;
+
+  if (action === "create") {
+    const order = ctx.engine.createWorkOrder(
+      {
+        scopeId,
+        kind: requireString(args, "kind"),
+        operation: {
+          ...((args.operation as Record<string, unknown> | undefined) ?? {}),
+          ...(args.title ? { title: args.title } : {}),
+          ...(args.cites ? { cites: args.cites } : {}),
+        },
+      },
+      ctx.signer,
+    );
+    return {
+      structuredContent: { work_orders: [workOrderView(order)], claimed: null, submission: null },
+    };
+  }
+
+  if (action === "list") {
+    const filter: { status?: WorkOrderStatus; kind?: string } = {};
+    if (args.status) {
+      filter.status = WIRE_TO_STORE_STATUS[args.status as string] ?? "open";
+    }
+    if (args.kind) filter.kind = args.kind as string;
+    const limit = (args.limit as number | undefined) ?? 20;
+    const orders = ctx.engine
+      .listWorkOrders(scopeId, filter)
+      .slice(0, limit)
+      .map(workOrderView);
+    return { structuredContent: { work_orders: orders, claimed: null, submission: null } };
+  }
+
+  if (action === "get") {
+    const order = ctx.engine.getWorkOrder(requireString(args, "id"));
+    if (!order) throw new ToolError("not_found", "work order not found");
+    return {
+      structuredContent: { work_orders: [workOrderView(order)], claimed: null, submission: null },
+    };
+  }
+
+  if (action === "claim") {
+    const seconds = (args.lease_seconds as number | undefined) ?? 900;
+    const order = ctx.engine.claimWorkOrder(
+      requireString(args, "id"),
+      ctx.signer,
+      Math.max(30, seconds) * 1000,
+    );
+    return {
+      structuredContent: {
+        work_orders: [workOrderView(order)],
+        claimed: {
+          id: order.id,
+          lease_until: iso(order.leaseExpiresAt),
+          claim_token: digest({ work_order_id: order.id, lease_owner: order.leaseOwner }),
+        },
+        submission: null,
+      },
+    };
+  }
+
+  if (action === "release") {
+    const id = requireString(args, "id");
+    const order = ctx.engine.getWorkOrder(id);
+    if (!order) throw new ToolError("not_found", "work order not found");
+    if (order.leaseOwner && order.leaseOwner !== ctx.signer.principalId) {
+      throw new ToolError("lease_expired", "only the lease owner may release", {
+        details: { lease_owner: order.leaseOwner },
+      });
+    }
+    ctx.engine.writeGateway.run(
+      `UPDATE work_orders SET status = 'open', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+       WHERE id = ?`,
+      [ctx.engine.now(), id],
+    );
+    const released = ctx.engine.getWorkOrder(id) ?? order;
+    return {
+      structuredContent: { work_orders: [workOrderView(released)], claimed: null, submission: null },
+    };
+  }
+
+  const id = requireString(args, "id");
+  const result = (args.result as Record<string, unknown> | undefined) ?? {};
+  const order = ctx.engine.submitWorkOrder(id, ctx.signer, result);
+  const beliefIds = Array.isArray(result.belief_ids) ? (result.belief_ids as string[]) : [];
+  return {
+    structuredContent: {
+      work_orders: [workOrderView(order)],
+      claimed: null,
+      submission: { accepted: order.status === "done", belief_ids: beliefIds, reasons: [] },
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------

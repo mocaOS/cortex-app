@@ -18,8 +18,18 @@ hooks:
   - shutdown
 capabilities:
   pre_compress_checkpoint_api_version: 2
+  # Egress is exactly two things: the loopback Cortex v2 daemon that ships with
+  # the engine, and the single hub the operator configures in CORTEX_URL (or the
+  # sidecar `url`). Nothing else is contacted — no telemetry, no model download,
+  # no vendor default. CORTEX_URL may be a remote hub; https:// is supported.
   network:
     - "http://127.0.0.1:8787"
+    - "$CORTEX_URL"
+  network_notes:
+    - "Default: the local daemon at http://127.0.0.1:8787 (loopback only)."
+    - "Optional: one operator-configured CORTEX_URL hub, http:// or https://."
+    - "The local cortex CLI fallback is a subprocess and is used only for loopback URLs unless CORTEX_ALLOW_CLI=1 explicitly forces it."
+    - "No third-party host is contacted implicitly: no telemetry, no model download, no self-updater."
   tools:
     - cortex_recall
     - cortex_record

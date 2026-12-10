@@ -5,10 +5,15 @@ Hermes discovers this file next to ``__init__.py`` and calls
 commands are registered, all speaking to Cortex **only** through
 :class:`client.CortexClient` (no direct HTTP, no third-party deps):
 
-``hermes cortex status``   local configuration/availability probe (no network)
-``hermes cortex verify``   end-to-end health + read-path probe
+``hermes cortex status``   local configuration/availability probe (no network;
+                          ``--advice`` adds one live ``/health`` tier-advice probe)
+``hermes cortex verify``   end-to-end health + read-path probe + tier advice
 ``hermes cortex recall``   evidence-first recall (fenced items, citations)
 ``hermes cortex sync``     recall-time deltas since a sequence, or record a note
+
+``status``/``verify`` also render :func:`client.format_tier_advice`: the live
+3-light capability view plus what already works and which environment edit buys
+the next tier (no benchmark numbers, URLs or keys are baked in).
 
 Every command exits ``0`` on success and ``1`` on failure, and prints JSON with
 ``--json`` (machine/agent friendly) or short human-readable lines otherwise.
@@ -50,6 +55,7 @@ def _load_client_module() -> Any:
 _client_module = _load_client_module()
 CortexClient = _client_module.CortexClient
 CortexError = _client_module.CortexError
+format_tier_advice = _client_module.format_tier_advice
 
 
 # ---------------------------------------------------------------------------
@@ -124,15 +130,20 @@ def _failure(exc: BaseException) -> Dict[str, Any]:
 
 def _config_summary(client: Any) -> Dict[str, Any]:
     config = client.config
+    permitted = bool(config.cli_fallback_permitted())
     return {
         "provider": "cortex",
         "available": bool(client.available()),
         "url": config.url,
         "scope": config.scope,
         "timeout_s": config.timeout_s,
+        "timeout_explicit": bool(config.timeout_explicit),
         "cli": config.cli,
         "allow_cli_fallback": bool(config.allow_cli_fallback),
-        "transport": "http+cli" if config.cli and config.allow_cli_fallback else "http",
+        "cli_fallback_forced": bool(config.allow_cli_forced),
+        "cli_fallback_permitted": permitted,
+        "url_is_loopback": bool(config.loopback),
+        "transport": "http+cli" if permitted else "http",
         "version": CLI_VERSION,
     }
 
@@ -155,18 +166,51 @@ def _render_item(item: Dict[str, Any]) -> List[str]:
 # commands
 # ---------------------------------------------------------------------------
 
+def _fallback_line(summary: Dict[str, Any]) -> str:
+    """One human line explaining the CLI-fallback policy in force."""
+    if summary["cli_fallback_permitted"]:
+        note = ""
+    elif not summary["cli"]:
+        note = ""
+    elif not summary["allow_cli_fallback"]:
+        note = " (disabled by CORTEX_ALLOW_CLI=0)"
+    elif not summary["url_is_loopback"]:
+        note = " (remote url; CORTEX_ALLOW_CLI=1 forces it)"
+    else:
+        note = ""
+    state = "permitted" if summary["cli_fallback_permitted"] else "off"
+    return f"cli: {summary['cli'] or '(none)'}; fallback={state}{note}"
+
+
 def cmd_status(args: argparse.Namespace) -> int:
-    """Local configuration probe — never touches the network."""
-    summary = _config_summary(_client(args))
+    """Local configuration probe — never touches the network unless ``--advice``.
+
+    ``--advice`` opts into one ``/health`` probe so the operator sees the live
+    3-light tier, what already works and which environment edit buys the next
+    tier. Plain ``status`` stays offline and therefore stays safe in a panel.
+    """
+    client = _client(args)
+    summary = _config_summary(client)
     state = "available" if summary["available"] else "unavailable"
     lines = [
         f"cortex: {state} (url={summary['url']}, scope={summary['scope']}, "
         f"transport={summary['transport']})",
-        f"cli: {summary['cli'] or '(none)'}; fallback="
-        f"{'on' if summary['allow_cli_fallback'] else 'off'}",
+        _fallback_line(summary),
     ]
+    failed = False
+    if bool(getattr(args, "advice", False)):
+        try:
+            advice = format_tier_advice(client.health())
+        except CortexError as exc:
+            failed = True
+            summary["tier_advice"] = {"ok": False, "error": str(exc),
+                                      "code": exc.code}
+            lines.append(f"tier advice FAILED — {exc}")
+        else:
+            summary["tier_advice"] = advice
+            lines.extend(advice.get("lines") or [])
     _emit(summary, as_json=bool(getattr(args, "json", False)), lines=lines)
-    return 0 if summary["available"] else 1
+    return 0 if summary["available"] and not failed else 1
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -179,6 +223,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         health = client.health()
         probe = client.recall(query, k=1, max_tokens=64)
         items = probe.get("items") or probe.get("results") or []
+        advice = format_tier_advice(health)
         payload.update(
             {
                 "success": True,
@@ -187,6 +232,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 "recall_status": str(probe.get("status") or ("ok" if items else "nothing_known")),
                 "item_count": len(items),
                 "transport": client.last_transport,
+                "tier_advice": advice,
             }
         )
     except CortexError as exc:
@@ -203,6 +249,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if payload["ok"]
         else f"cortex: verify FAILED — {payload.get('error', 'unknown error')}"
     ]
+    advice = payload.get("tier_advice") if isinstance(payload.get("tier_advice"), dict) else {}
+    if advice.get("ok"):
+        lines.extend(advice.get("lines") or [])
     _emit(payload, as_json=bool(getattr(args, "json", False)), lines=lines)
     return 0 if payload["ok"] else 1
 
@@ -326,6 +375,11 @@ def register_cli(subparser: Any) -> argparse.ArgumentParser:
 
     status = commands.add_parser("status", help="show local configuration/availability")
     status.add_argument("--json", action="store_true", help="machine-readable output")
+    status.add_argument(
+        "--advice",
+        action="store_true",
+        help="probe /health once and print live 3-light tier advice (network)",
+    )
     status.set_defaults(handler=cmd_status, cortex_command="status")
 
     verify = commands.add_parser("verify", help="probe server health and the read path")

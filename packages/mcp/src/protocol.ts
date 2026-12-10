@@ -126,7 +126,7 @@ export function serverCapabilities(): Record<string, unknown> {
     resources: { listChanged: true, subscribe: true },
     prompts: { listChanged: false },
     subscriptions: { toolsListChanged: true, promptsListChanged: false, resourcesListChanged: true },
-    tasks: { requests: false },
+    tasks: { requests: {} },
   };
 }
 

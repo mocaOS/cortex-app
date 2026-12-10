@@ -58,14 +58,20 @@ CONFIG_SCHEMA = [
     },
     {
         "key": "cli",
-        "description": "Optional cortex CLI path used when the server is unreachable",
+        "description": (
+            "Optional cortex CLI path used when the server is unreachable "
+            "(loopback URLs only unless CORTEX_ALLOW_CLI=1 forces it)"
+        ),
         "type": "string",
         "default": "",
         "required": False,
     },
     {
         "key": "timeout_s",
-        "description": "Per-request timeout in seconds",
+        "description": (
+            "Per-request timeout in seconds; when set explicitly it applies to "
+            "every operation (otherwise per-operation defaults apply)"
+        ),
         "type": "number",
         "default": DEFAULT_TIMEOUT_S,
         "required": False,

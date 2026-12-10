@@ -6,8 +6,14 @@ Transport order:
    at ``http://127.0.0.1:8787`` by default.
 2. Optional local ``cortex`` CLI fallback (``cortex <op> --json`` reading a JSON
    payload on stdin) when the HTTP server is unreachable and a binary is
-   configured or discoverable. The fallback is opt-out via
-   ``CORTEX_ALLOW_CLI=0``.
+   configured or discoverable. ``CORTEX_ALLOW_CLI=0`` disables it entirely.
+
+**Split-brain guard.** The CLI fallback reads whatever store the local binary
+points at. When ``CORTEX_URL`` names a *remote* hub, silently falling back
+would answer from a stale local database — so the fallback is only used when
+the configured URL is loopback (``127.0.0.1``, ``localhost``, ``::1``) or when
+an operator explicitly forces it with ``CORTEX_ALLOW_CLI=1`` (or an explicit
+``allow_cli_fallback=True`` caller override). A remote hub that fails raises.
 
 Configuration (environment wins over the provider-owned sidecar
 ``$HERMES_HOME/cortex.json``)::
@@ -17,7 +23,24 @@ Configuration (environment wins over the provider-owned sidecar
     CORTEX_SCOPE      default recall/write scope id (default ``private``)
     CORTEX_TIMEOUT_S  per-request timeout in seconds (default ``5``)
     CORTEX_CLI        path to a ``cortex`` binary for the CLI fallback
-    CORTEX_ALLOW_CLI  ``0`` disables the CLI fallback entirely
+    CORTEX_ALLOW_CLI  ``0`` disables the CLI fallback (``1`` forces it on
+                      non-loopback URLs)
+
+Timeout precedence (documented, not implicit):
+
+* ``CORTEX_TIMEOUT_S`` (or the sidecar ``timeout_s``) **explicitly set** wins
+  for *every* operation — a user who asked for 2 s never waits 15 s for
+  ``forget``.
+* Otherwise the per-operation defaults below apply, never shorter than the
+  configured (default) timeout: ``record``/``assert`` 10 s, ``forget`` 15 s,
+  ``recall``/``watch``/``health`` 5 s.
+
+Errors carry the **structured server code**. When an HTTP error body is the
+Cortex envelope ``{"success": false, "error": "…", "code": "…"}`` the raised
+:class:`CortexError` keeps ``code`` verbatim (``tombstone_blocked``,
+``scope_forbidden``, ``insufficient_role``, ``citations_unresolved``,
+``belief.empty_claim_key`` …), plus ``status``/``http_status``. ``http_error``
+is only the fallback for an unstructured body.
 
 Every method raises :class:`CortexError` on failure; nothing here swallows a
 transport error, because the provider's fail-closed checkpoint contract needs
@@ -35,7 +58,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 __all__ = [
     "CortexConfig",
@@ -43,13 +66,21 @@ __all__ = [
     "CortexClient",
     "DEFAULT_URL",
     "CLIENT_VERSION",
+    "LOOPBACK_HOSTS",
+    "is_loopback_url",
+    "format_tier_advice",
 ]
 
 CLIENT_VERSION = "2.0.0-alpha.1"
 DEFAULT_URL = "http://127.0.0.1:8787"
 DEFAULT_SCOPE = "private"
 DEFAULT_TIMEOUT_S = 5.0
+MIN_TIMEOUT_S = 0.1
 
+#: Hosts whose ``cortex`` CLI reads the *same* store as the HTTP server.
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"})
+
+#: Per-operation defaults, used only when the operator did not set a timeout.
 _OP_TIMEOUTS = {
     "record": 10.0,
     "assert": 10.0,
@@ -60,8 +91,27 @@ _OP_TIMEOUTS = {
 }
 
 
+def is_loopback_url(url: str) -> bool:
+    """True when ``url`` addresses the local loopback interface.
+
+    Only loopback URLs may use the CLI fallback without an explicit override:
+    reading a local database behind a failed remote hub is a split brain.
+    """
+    try:
+        host = (urllib.parse.urlparse(str(url or "")).hostname or "").strip().lower()
+    except ValueError:  # pragma: no cover - exotic urls
+        return False
+    if not host:
+        return False
+    return host in LOOPBACK_HOSTS or host.startswith("127.")
+
+
 class CortexError(RuntimeError):
-    """A Cortex transport or protocol failure, with explicit provenance."""
+    """A Cortex transport or protocol failure, with explicit provenance.
+
+    ``code`` is the structured server code whenever the server sent one, so a
+    caller can branch on ``tombstone_blocked`` instead of parsing prose.
+    """
 
     def __init__(
         self,
@@ -74,6 +124,8 @@ class CortexError(RuntimeError):
     ) -> None:
         super().__init__(message)
         self.status = status
+        #: Alias kept because operators/hosts read the HTTP status by this name.
+        self.http_status = status
         self.code = code
         self.detail = detail
         self.transport = transport
@@ -85,6 +137,33 @@ class CortexError(RuntimeError):
 
 def _clean(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _structured_error(body: str) -> Tuple[str, str]:
+    """Extract ``(code, message)`` from a Cortex error envelope body.
+
+    Accepts the REST envelope ``{"success": false, "error": "…", "code": "…"}``
+    and the nested MCP-ish form ``{"error": {"code": "…", "message": "…"}}``.
+    Returns ``("", "")`` for anything that is not a JSON object with a code.
+    """
+    if not body:
+        return "", ""
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return "", ""
+    if not isinstance(parsed, Mapping):
+        return "", ""
+    code = _clean(parsed.get("code"))
+    message = ""
+    error = parsed.get("error")
+    if isinstance(error, Mapping):
+        code = code or _clean(error.get("code"))
+        message = _clean(error.get("message")) or _clean(error.get("error"))
+    elif isinstance(error, str):
+        message = _clean(error)
+    message = message or _clean(parsed.get("message"))
+    return code, message
 
 
 def _read_sidecar(hermes_home: str) -> Dict[str, Any]:
@@ -102,6 +181,7 @@ def _read_sidecar(hermes_home: str) -> Dict[str, Any]:
 
 
 def _env_bool(name: str, default: bool) -> bool:
+    """Read a boolean env var (kept for callers that only need the raw flag)."""
     raw = _clean(os.environ.get(name)).lower()
     if not raw:
         return default
@@ -116,8 +196,12 @@ class CortexConfig:
     api_key: str = ""
     scope: str = DEFAULT_SCOPE
     timeout_s: float = DEFAULT_TIMEOUT_S
+    #: True when the operator set ``CORTEX_TIMEOUT_S`` / sidecar ``timeout_s``.
+    timeout_explicit: bool = False
     cli: str = ""
     allow_cli_fallback: bool = True
+    #: True when the operator forced the fallback (env or explicit override).
+    allow_cli_forced: bool = False
 
     @classmethod
     def resolve(
@@ -155,12 +239,18 @@ class CortexConfig:
         )
 
         timeout_raw = _clean(environ.get("CORTEX_TIMEOUT_S")) or _clean(side.get("timeout_s"))
-        try:
-            timeout_s = float(timeout_raw) if timeout_raw else DEFAULT_TIMEOUT_S
-        except ValueError:
-            timeout_s = DEFAULT_TIMEOUT_S
-        if timeout_s <= 0:
-            timeout_s = DEFAULT_TIMEOUT_S
+        timeout_explicit = False
+        timeout_s = DEFAULT_TIMEOUT_S
+        if timeout_raw:
+            try:
+                timeout_s = float(timeout_raw)
+            except ValueError:
+                timeout_s = DEFAULT_TIMEOUT_S
+            else:
+                timeout_explicit = timeout_s > 0
+            if timeout_s <= 0:
+                timeout_s = DEFAULT_TIMEOUT_S
+                timeout_explicit = False
 
         cli_path = _clean(cli) if cli is not None else (
             _clean(environ.get("CORTEX_CLI")) or _clean(side.get("cli"))
@@ -168,25 +258,60 @@ class CortexConfig:
         if not cli_path:
             cli_path = shutil.which("cortex") or ""
 
-        allow_cli = (
-            allow_cli_fallback
-            if allow_cli_fallback is not None
-            else _env_bool("CORTEX_ALLOW_CLI", True)
-        )
+        # CLI fallback policy: an explicit override or CORTEX_ALLOW_CLI=1 is a
+        # *forced* choice; otherwise the fallback is only ever used against a
+        # loopback URL (see ``cli_fallback_permitted``) so a remote hub failure
+        # can never be answered from a local database.
+        env_allow = _clean(environ.get("CORTEX_ALLOW_CLI")).lower()
+        if allow_cli_fallback is not None:
+            allow_cli = bool(allow_cli_fallback)
+            allow_cli_forced = allow_cli
+        elif env_allow:
+            allow_cli = env_allow not in {"0", "false", "no", "off"}
+            allow_cli_forced = allow_cli
+        else:
+            allow_cli = True
+            allow_cli_forced = False
 
         return cls(
             url=base,
             api_key=key,
             scope=resolved_scope,
             timeout_s=timeout_s,
+            timeout_explicit=timeout_explicit,
             cli=cli_path,
             allow_cli_fallback=bool(allow_cli),
+            allow_cli_forced=bool(allow_cli_forced),
         )
 
     @property
     def usable_url(self) -> bool:
         parsed = urllib.parse.urlparse(self.url or "")
         return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+    @property
+    def loopback(self) -> bool:
+        """True when the configured URL addresses the local box."""
+        return is_loopback_url(self.url)
+
+    def cli_fallback_permitted(self) -> bool:
+        """Whether the local ``cortex`` CLI may stand in for the HTTP server.
+
+        Denied for a remote hub unless the operator explicitly forced it —
+        otherwise a failed remote write could be answered from a stale local
+        store (split brain).
+        """
+        if not self.allow_cli_fallback or not self.cli:
+            return False
+        return bool(self.allow_cli_forced or is_loopback_url(self.url))
+
+    def timeout_for(self, op: str) -> float:
+        """Resolved per-operation timeout (precedence documented in module doc)."""
+        op_default = _OP_TIMEOUTS.get(op, DEFAULT_TIMEOUT_S)
+        configured = max(float(self.timeout_s), MIN_TIMEOUT_S)
+        if self.timeout_explicit:
+            return configured
+        return max(configured, op_default)
 
 
 class CortexClient:
@@ -361,18 +486,36 @@ class CortexClient:
         path: str,
         body: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
-        timeout = _OP_TIMEOUTS.get(op, self._config.timeout_s)
+        timeout = self._config.timeout_for(op)
         try:
             payload = self._http(method, path, body, timeout)
             self.last_transport = "http"
             return payload
         except CortexError as error:
-            if error.status is not None or not self._config.allow_cli_fallback or not self._config.cli:
+            if error.status is not None:
+                # The server answered; a CLI cannot improve on that answer.
                 raise
-            # Transport-level failure: the local CLI can still reach the store.
+            if not self._config.cli_fallback_permitted():
+                raise self._explain_no_fallback(error)
+            # Transport-level failure against a loopback (or forced) store: the
+            # local CLI reaches the same database.
             payload = self._cli(op, body)
             self.last_transport = "cli"
             return payload
+
+    def _explain_no_fallback(self, error: CortexError) -> CortexError:
+        """Annotate an unreachable-store error when a CLI was refused."""
+        config = self._config
+        if not (config.cli and config.allow_cli_fallback) or config.allow_cli_forced:
+            return error
+        return CortexError(
+            f"{error} (cortex CLI fallback skipped: {config.url} is not loopback; "
+            "set CORTEX_ALLOW_CLI=1 to force it)",
+            status=error.status,
+            code=error.code,
+            detail=error.detail,
+            transport=error.transport,
+        )
 
     def _http(
         self,
@@ -402,16 +545,20 @@ class CortexClient:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 raw = response.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
-            detail = ""
+            body_text = ""
             try:
-                detail = exc.read().decode("utf-8", errors="replace")[:400]
+                body_text = exc.read().decode("utf-8", errors="replace")[:2000]
             except Exception:  # pragma: no cover - defensive
-                detail = ""
+                body_text = ""
+            # Preserve the structured Cortex code (tombstone_blocked, …) so a
+            # caller branches on the contract instead of on prose.
+            code, message = _structured_error(body_text)
             raise CortexError(
-                f"cortex HTTP {exc.code} on {method} {path}: {detail or exc.reason}",
+                f"cortex HTTP {exc.code} on {method} {path}: "
+                f"{message or body_text or exc.reason}",
                 status=int(exc.code),
-                code="http_error",
-                detail=detail,
+                code=code or "http_error",
+                detail=body_text[:400],
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise CortexError(
@@ -439,7 +586,9 @@ class CortexClient:
                 input=json.dumps(body or {}, ensure_ascii=False),
                 text=True,
                 capture_output=True,
-                timeout=self._config.timeout_s + 30.0,
+                # A CLI may build an index / open a DB; it gets process-start
+                # headroom on top of the configured request timeout.
+                timeout=max(float(self._config.timeout_s), MIN_TIMEOUT_S) + 30.0,
                 check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
@@ -468,3 +617,390 @@ class CortexClient:
                 transport="cli",
             ) from exc
         return parsed if isinstance(parsed, dict) else {"result": parsed}
+
+
+# ---------------------------------------------------------------------------
+# Dynamic tier advice (Wave 28 W28-4C) — live /health only
+# ---------------------------------------------------------------------------
+
+_TIER_BY_NAME = {"basic": "A", "improved": "B", "embeddings": "C", "full": "D"}
+_TIER_BY_LETTER = {"a": "A", "b": "B", "c": "C", "d": "D"}
+_TIER_TITLES = {"A": "Basic", "B": "Improved", "C": "Embeddings", "D": "Full"}
+_LIGHT_ON = "🟢"
+_LIGHT_OFF = "⚪"
+_LIGHT_WARN = "🟠"
+
+#: Model keys the server may report. Values are model-space ids only, but the
+#: allow-list plus :func:`_safe_model_value` keep an endpoint or a key from ever
+#: leaking through this helper.
+_SAFE_MODEL_KEYS = (
+    "embedder",
+    "reranker",
+    "decisionModel",
+    "recognitionFilter",
+    "queryDecomposer",
+    "builder",
+    "builderLlm",
+    "ingest",
+)
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _pick(source: Mapping[str, Any], *keys: str) -> Any:
+    """First non-``None`` value among ``keys`` (live shape first, aliases next)."""
+    for key in keys:
+        value = source.get(key)
+        if value is not None:
+            return value
+    return None
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on", "active", "enabled"}
+    return False
+
+
+def _as_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    return None
+
+
+def _safe_model_value(value: Any) -> Optional[str]:
+    """Model-space id, or ``None`` — never a URL, key or key path."""
+    if value is None:
+        return None
+    if not isinstance(value, (str, int, float, bool)):
+        return None
+    text = _clean(value)
+    if not text:
+        return None
+    lowered = text.lower()
+    if "://" in lowered or lowered.startswith(("sk-", "cortex_rw_", "bearer ")):
+        return None
+    if any(marker in lowered for marker in ("api_key", "apikey", "token=", "secret")):
+        return None
+    return text
+
+
+def format_tier_advice(health: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Turn a live ``/health`` payload into progressive tier guidance.
+
+    Consumes only what the server reports at runtime:
+
+    * the 3 capability lights — ``reranker`` / ``embeddings`` / ``llmIngestion``
+      in today's payload, or the doc-14 aliases ``rerank`` / ``llmGraph``;
+    * ``models`` (model-space ids; endpoints and keys are scrubbed);
+    * Wave 28 telemetry — ``router``, ``gainEdges``, ``evidenceLinks``,
+      ``subjectMentions``, ``abstentions``.
+
+    Output: ``{"tier", "tierLabel", "lights", "lightLine", "models", "signals",
+    "now", "next", "observations", "lines", "ok"}``. Every count shown is the
+    server's own live count; no benchmark number, URL or key is hard-coded and
+    nothing here implies an upload or re-index is ever needed.
+    """
+    payload = _mapping(health)
+    caps = _mapping(payload.get("capabilities"))
+
+    rerank = _mapping(_pick(caps, "reranker", "rerank", "rerankLight"))
+    rerank_active = _as_bool(_pick(rerank, "active", "on"))
+    rerank_mode = _clean(_pick(rerank, "mode", "kind")).lower() or ("on" if rerank_active else "off")
+    rerank_model = _safe_model_value(rerank.get("model"))
+    rerank_degraded = _as_bool(_pick(rerank, "degraded", "fallback"))
+
+    embeddings = _mapping(_pick(caps, "embeddings", "embedding"))
+    embeddings_active = _as_bool(_pick(embeddings, "active", "on"))
+    embeddings_mode = _clean(
+        _pick(embeddings, "mode", "kind")
+    ).lower() or ("on" if embeddings_active else "off")
+    embeddings_model = _safe_model_value(embeddings.get("model"))
+    embeddings_concurrency = _as_int(embeddings.get("concurrency"))
+    backfill = _mapping(embeddings.get("backfill"))
+    backfill_running = _as_bool(backfill.get("running"))
+
+    llm = _mapping(_pick(caps, "llmIngestion", "llmGraph", "llm"))
+    llm_active = _as_bool(_pick(llm, "active", "on"))
+    llm_model = _safe_model_value(llm.get("model"))
+    llm_concurrency = _as_int(llm.get("concurrency"))
+
+    if rerank_degraded:
+        rerank_label = "Rerank (degraded)"
+        rerank_light = _LIGHT_WARN
+    elif not rerank_active and rerank_mode not in {"cpu", "gpu", "remote"}:
+        rerank_label = "Rerank (off)"
+        rerank_light = _LIGHT_OFF
+    else:
+        rerank_label = "Rerank (GPU)" if rerank_mode in {"gpu", "remote"} else "Rerank (CPU)"
+        rerank_light = _LIGHT_ON
+
+    if embeddings_active:
+        embeddings_label = "Embeddings"
+        embeddings_light = _LIGHT_ON
+    elif embeddings_mode == "hash":
+        embeddings_label = "Embeddings (hash)"
+        embeddings_light = _LIGHT_OFF
+    else:
+        embeddings_label = "Embeddings (off)"
+        embeddings_light = _LIGHT_OFF
+
+    if llm_active:
+        llm_label = f"LLM Graph ({llm_concurrency}x)" if llm_concurrency else "LLM Graph"
+        llm_light = _LIGHT_ON
+    else:
+        llm_label = "LLM Graph (off)"
+        llm_light = _LIGHT_OFF
+
+    declared = _clean(caps.get("tier"))
+    tier = _TIER_BY_NAME.get(declared.lower(), _TIER_BY_LETTER.get(declared.lower(), ""))
+    if not tier and caps:
+        # Derive exactly like the server does, from the lights it reported.
+        if llm_active:
+            tier = "D"
+        elif embeddings_active:
+            tier = "C"
+        elif rerank_mode in {"gpu", "remote"}:
+            tier = "B"
+        else:
+            tier = "A"
+    if not tier:
+        # No capability block at all: report honestly instead of guessing.
+        tier = "unknown"
+    tier_label = _clean(caps.get("tierLabel")) or _TIER_TITLES.get(tier, "")
+
+    lights = {
+        "rerank": {
+            "on": bool(rerank_active and not rerank_degraded),
+            "degraded": bool(rerank_degraded),
+            "kind": rerank_mode,
+            "model": rerank_model,
+            "label": rerank_label,
+        },
+        "embeddings": {
+            "on": bool(embeddings_active),
+            "kind": embeddings_mode,
+            "model": embeddings_model,
+            "concurrency": embeddings_concurrency,
+            "backfill": {"running": bool(backfill_running)},
+            "label": embeddings_label,
+        },
+        "llmGraph": {
+            "on": bool(llm_active),
+            "model": llm_model,
+            "concurrency": llm_concurrency,
+            "label": llm_label,
+        },
+    }
+    light_line = (
+        f"[{rerank_light} {rerank_label}] "
+        f"[{embeddings_light} {embeddings_label}] "
+        f"[{llm_light} {llm_label}]"
+    )
+
+    models: Dict[str, Optional[str]] = {}
+    reported_models = _mapping(payload.get("models"))
+    for key in _SAFE_MODEL_KEYS:
+        if key in reported_models:
+            safe = _safe_model_value(reported_models.get(key))
+            if safe is not None:
+                models[key] = safe
+
+    # -- Wave 28 telemetry -------------------------------------------------
+    telemetry = _mapping(_pick(payload, "signals", "telemetry"))
+    signals: Dict[str, Any] = {}
+    router = _mapping(
+        payload.get("router")
+        if payload.get("router") is not None
+        else telemetry.get("router")
+    )
+    if router:
+        router_signal: Dict[str, Any] = {"enabled": _as_bool(router.get("enabled"))}
+        tau = router.get("defaultTau")
+        if isinstance(tau, (int, float)) and not isinstance(tau, bool):
+            router_signal["defaultTau"] = float(tau)
+        signals["router"] = router_signal
+    for key in ("gainEdges", "evidenceLinks", "subjectMentions", "abstentions"):
+        count = _as_int(payload.get(key) if payload.get(key) is not None else telemetry.get(key))
+        if count is not None:
+            signals[key] = count
+    for key in ("evidenceCount", "beliefCount", "scopes"):
+        count = _as_int(payload.get(key))
+        if count is not None:
+            signals[key] = count
+
+    now: List[str] = [
+        "Instant uploads: new evidence and beliefs are searchable as soon as they "
+        "are written — no re-index, no re-upload, no export/import."
+    ]
+    if rerank_degraded:
+        now.append(
+            "Rerank: the configured reranker is degraded, so recall falls back to the "
+            "built-in CPU rerank order while the endpoint is retried."
+        )
+    elif rerank_active:
+        rerank_kind = "GPU" if rerank_mode in {"gpu", "remote"} else "CPU"
+        now.append(
+            f"Rerank ({rerank_kind}): recall results are reordered before the context "
+            "budget is filled."
+        )
+    else:
+        now.append(
+            "Rerank: off — results return in fused retrieval order with no reordering pass."
+        )
+    if embeddings_active:
+        now.append(
+            "Embeddings: semantic recall is live"
+            + (f" (model {embeddings_model})" if embeddings_model else "")
+            + ("; a backfill is running." if backfill_running else "; no backfill is required.")
+        )
+    else:
+        now.append(
+            "Embeddings: the deterministic local hash embedder is answering — zero egress, "
+            "but conceptual paraphrase and cross-lingual recall are not covered yet."
+        )
+    if llm_active:
+        now.append(
+            "LLM graph: enrichment runs in the background"
+            + (f" at concurrency {llm_concurrency}" if llm_concurrency else "")
+            + "; writes never wait on it."
+        )
+    else:
+        now.append(
+            "LLM graph: off — entities and relations come from the zero-LLM structural "
+            "extractor, so graph recall is real but shallow."
+        )
+    if "evidenceCount" in signals or "beliefCount" in signals:
+        now.append(
+            f"Index: {signals.get('evidenceCount', 0)} evidence, "
+            f"{signals.get('beliefCount', 0)} belief(s) across "
+            f"{signals.get('scopes', 0)} scope(s)."
+        )
+
+    observations: List[str] = []
+    if "router" in signals:
+        if signals["router"]["enabled"]:
+            observations.append(
+                "Query router: on — low-confidence queries escalate to multi-hop tracing"
+                + (
+                    f" at tau {signals['router']['defaultTau']}"
+                    if "defaultTau" in signals["router"]
+                    else ""
+                )
+                + "."
+            )
+        else:
+            observations.append(
+                "Query router: off — no ingest role is configured, so queries stay on the "
+                "local graph path and never escalate to multi-hop tracing."
+            )
+    gain_edges = signals.get("gainEdges")
+    if gain_edges is not None:
+        if gain_edges:
+            observations.append(
+                f"Semantic gain edges: {gain_edges} — query-adaptive traversal has live signal."
+            )
+        else:
+            observations.append(
+                "Semantic gain edges: 0 — they accrue only while enrichment runs."
+            )
+    evidence_links = signals.get("evidenceLinks")
+    if evidence_links is not None:
+        observations.append(
+            f"Evidence links: {evidence_links} — proposition↔evidence edges a hop chain can follow."
+        )
+    subject_mentions = signals.get("subjectMentions")
+    if subject_mentions is not None:
+        observations.append(
+            f"Subject mentions: {subject_mentions} — coreference spans indexed for entity queries."
+        )
+    abstentions = signals.get("abstentions")
+    if abstentions is not None and abstentions > 0:
+        observations.append(
+            f"Abstentions: {abstentions} query(ies) honestly reported content beyond "
+            "reachability instead of guessing."
+        )
+
+    candidates: List[Dict[str, Any]] = [
+        {
+            "tier": "B",
+            "title": "Improved — dedicated reranker",
+            "requires": ["CORTEX_RERANK_MODEL"],
+            "unlocks": "Every recall is reordered by a dedicated reranking endpoint.",
+            "cost": "One rerank call per opted-in recall; no write-path inference.",
+            "reupload_needed": False,
+            "restart_needed": False,
+        },
+        {
+            "tier": "C",
+            "title": "Embeddings — semantic recall",
+            "requires": ["CORTEX_EMBEDDING_MODEL or CORTEX_EMBEDDER", "POST /v1/reembed"],
+            "unlocks": "Conceptual paraphrase, cross-lingual and multimodal recall.",
+            "cost": "Embed tokens on write plus one background backfill.",
+            "reupload_needed": False,
+            "restart_needed": False,
+        },
+        {
+            "tier": "D",
+            "title": "Full — parallel LLM graph",
+            "requires": ["CORTEX_INGEST_MODEL", "CORTEX_INGEST_CONCURRENCY"],
+            "unlocks": "LLM-extracted entities, relations and community digests alongside the "
+            "structural graph.",
+            "cost": "Ingest tokens, bounded by the configured concurrency, in the background.",
+            "reupload_needed": False,
+            "restart_needed": False,
+        },
+    ]
+    satisfied = {
+        "A": True,
+        "B": bool(rerank_mode in {"gpu", "remote"} and not rerank_degraded),
+        "C": bool(embeddings_active),
+        "D": bool(llm_active),
+    }
+    next_steps = [
+        hint
+        for hint in candidates
+        if not satisfied.get(hint["tier"], False)
+        and (tier == "unknown" or hint["tier"] > tier)
+    ]
+
+    lines = [
+        f"tier {tier} — {tier_label}" if tier_label else f"tier {tier}",
+        f"lights: {light_line}",
+    ]
+    lines.extend(f"now: {line}" for line in now)
+    lines.extend(f"signal: {line}" for line in observations)
+    for hint in next_steps:
+        lines.append(
+            f"next {hint['tier']}: {hint['unlocks']} (set {', '.join(hint['requires'])}; "
+            "no re-upload)"
+        )
+
+    advice: Dict[str, Any] = {
+        "ok": bool(payload),
+        "tier": tier,
+        "tierLabel": tier_label,
+        "lights": lights,
+        "lightLine": light_line,
+        "models": models,
+        "signals": signals,
+        "now": now,
+        "observations": observations,
+        "next": next_steps,
+        "lines": lines,
+    }
+    if payload.get("version"):
+        advice["serverVersion"] = _clean(payload.get("version"))
+    return advice

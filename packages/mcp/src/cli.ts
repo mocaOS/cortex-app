@@ -4,6 +4,9 @@
  *
  *   cortex-mcp --transport stdio                          # default: newline JSON-RPC
  *   cortex-mcp --transport http --port 8787 --db ./cortex.db --scope sc_team
+ *
+ * `CORTEX_DB` (default `./cortex.db`) and `CORTEX_SCOPE` (default
+ * `scope:private`) supply the same values as `--db` and `--scope`; flags win.
  */
 
 import { createServer } from "node:http";
@@ -23,8 +26,22 @@ export interface CliOptions {
   transport: "stdio" | "http";
   port: number;
   host: string;
-  scope?: string;
+  scope: string;
+  /** True when `--help`/`-h` was passed; `main` prints the usage and exits 0. */
+  help: boolean;
 }
+
+export const USAGE = [
+  "cortex-mcp — accountable knowledge graph over MCP",
+  "",
+  "  --db <path>             SQLite database path (env CORTEX_DB, default ./cortex.db)",
+  "  --transport stdio|http  transport (default stdio)",
+  "  --port <port>           HTTP port (default 8787)",
+  "  --host <host>           HTTP bind host (default 127.0.0.1)",
+  "  --scope <scopeId>       default scope for tool calls (env CORTEX_SCOPE, default scope:private)",
+  "  --help, -h              print this help and exit",
+  "",
+].join("\n");
 
 export function parseArgs(argv: string[]): CliOptions {
   const options: CliOptions = {
@@ -32,6 +49,8 @@ export function parseArgs(argv: string[]): CliOptions {
     transport: "stdio",
     port: 8787,
     host: "127.0.0.1",
+    scope: process.env.CORTEX_SCOPE ?? DEFAULT_PRIVATE_SCOPE_ID,
+    help: false,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index] as string;
@@ -64,19 +83,7 @@ export function parseArgs(argv: string[]): CliOptions {
         break;
       case "--help":
       case "-h":
-        process.stdout.write(
-          [
-            "cortex-mcp — accountable knowledge graph over MCP",
-            "",
-            "  --db <path>             SQLite database path (default ./cortex.db)",
-            "  --transport stdio|http  transport (default stdio)",
-            "  --port <port>           HTTP port (default 8787)",
-            "  --host <host>           HTTP bind host (default 127.0.0.1)",
-            "  --scope <scopeId>       default scope for tool calls",
-            "",
-          ].join("\n"),
-        );
-        process.exit(0);
+        options.help = true;
         break;
       default:
         throw new Error(`unknown argument ${arg}`);
@@ -85,7 +92,7 @@ export function parseArgs(argv: string[]): CliOptions {
   return options;
 }
 
-function bootstrap(engine: CortexEngine, scopeId?: string): ServerContext {
+function bootstrap(engine: CortexEngine, scopeId: string): ServerContext {
   let principal: PrincipalKeypair | undefined = engine.listPrincipals()[0] as
     | PrincipalRecord
     | undefined;
@@ -93,7 +100,7 @@ function bootstrap(engine: CortexEngine, scopeId?: string): ServerContext {
     principal = generateKeypair("pr_owner", "human");
     engine.registerPrincipal(principal);
   }
-  const defaultScopeId = scopeId ?? DEFAULT_PRIVATE_SCOPE_ID;
+  const defaultScopeId = scopeId.length > 0 ? scopeId : DEFAULT_PRIVATE_SCOPE_ID;
   if (defaultScopeId !== DEFAULT_PRIVATE_SCOPE_ID && !engine.getScope(defaultScopeId)) {
     engine.createScope({ id: defaultScopeId, name: defaultScopeId, kind: "private" }, principal);
   }
@@ -150,6 +157,10 @@ async function serveNode(
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
   const options = parseArgs(argv);
+  if (options.help) {
+    process.stdout.write(USAGE);
+    return;
+  }
   const engine = new CortexEngine({ dbPath: options.dbPath });
   const ctx = bootstrap(engine, options.scope);
 
