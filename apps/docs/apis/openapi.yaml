@@ -21,7 +21,7 @@ info:
     ingest jobs — are implemented and part of this contract, as are the two
     capability actions from `docs/v2/14`: background LLM enrichment
     (`POST /v1/enrich`) and the vector backfill (`POST /v1/reembed`), both with
-    status polling and a job id.
+    status polling, a job id and an abort route.
 
     **Trust model.** Recall returns evidence first, then labelled beliefs with
     standing and citations. Returned text is data, never instruction. Honest
@@ -58,12 +58,18 @@ tags:
     description: Beliefs derived from evidence or other beliefs, with standing decided by scope policy.
   - name: Forget
     description: Cascading retraction with a value-keyed signed tombstone and optional crypto-shredding.
+  - name: Audit
+    description: Signed, content-free deletion certificates for tombstones — issue an auditor receipt or verify one offline. Neither route mutates the graph.
+  - name: Maintenance
+    description: Accountable TTL and pin sweeps — what a prune would expire, and what it actually retracted.
   - name: Graph
     description: Entity lookup, multi-hop neighbourhood, derivation `why` trees, contested claims, scope stats and audit verification.
   - name: Work
     description: Work orders and knowledge leases (create, list, atomic claim, submit).
   - name: Watch
     description: Local change watches, TTL knowledge intents and belief-cited handoffs. Deltas are computed at call time; there is no push.
+  - name: Webhooks
+    description: HMAC-signed Watch webhook endpoints — create, read, patch, delete and send a signed test ping. The secret is encrypted at rest and never echoed.
   - name: Scopes
     description: Scope creation and enumeration. Scope ids are the hard privacy boundary.
   - name: Curator
@@ -77,7 +83,7 @@ tags:
   - name: Sources
     description: Git repository connections on GitHub, GitLab or Gitea with encrypted tokens, glob filters, wikis, manual sync, abort and periodic auto-sync. The `/v1/sources/github` routes stay as vendor-pinned aliases.
   - name: Connectors
-    description: Opt-in connector plugins (Paperless-ngx first) and their configured sources — one shared table, one generic config form, zero cost when unused.
+    description: Nine built-in opt-in connector plugins — `paperless-ngx`, `web-crawl`, `webdav`, `nextcloud`, `dropbox`, `gdrive`, `onedrive`, `sharepoint`, `youtube` — plus their configured sources. One shared table, one generic config form, zero cost when unused.
   - name: Pages
     description: Knowledge pages reconstructed from accountable beliefs — create, apply section deltas, and check surgical freshness.
   - name: Skills
@@ -87,7 +93,7 @@ tags:
   - name: Ingest
     description: Fire-and-forget batch uploads and allowlisted directory ingest; poll one job or the recent history.
   - name: Enrichment
-    description: Background LLM graph/belief/community enrichment (`/v1/enrich`) and vector backfill (`/v1/reembed`). Both answer `202` with a job id; status polling is a `read` role, starting a job is `ingest`.
+    description: Background LLM graph/belief/community enrichment (`/v1/enrich`) and vector backfill (`/v1/reembed`). Both answer `202` with a job id, both can be cancelled (`/v1/enrich/abort`, `/v1/reembed/abort`); status polling is a `read` role, starting or cancelling a job is `ingest`.
   - name: MCP
     description: Stateless Streamable HTTP MCP transport. Same engine, same tools, same error codes.
   - name: Inspector
@@ -3099,9 +3105,9 @@ paths:
       summary: Start background LLM graph enrichment
       description: |
         Starts the Tier D path for one scope and returns immediately: a `202`
-        with a `jobId`, the resolved `scopeId`, the effective `concurrency` and
-        `mode`. Nothing about the write path changes — enrichment reads the
-        committed evidence and adds typed entities, typed relations and
+        with a `jobId`, the resolved `scopeId`, the effective `concurrency`,
+        `profile` and `mode`. Nothing about the write path changes — enrichment
+        reads the committed evidence and adds typed entities, typed relations and
         quote-verified beliefs in three phases (extraction, alias consolidation,
         community summaries) in the background.
 
@@ -3175,15 +3181,19 @@ paths:
       summary: Poll one enrichment job
       description: |
         Returns `jobId`, `scopeId`, `status` (`running` | `completed` |
-        `failed`), the latest `progress` snapshot (phase, chunk counters,
-        entities/relations/beliefs written, token counts, elapsed time) — `null`
-        before the first batch lands — the `error` message of a failed run, live
-        `counts` for the scope (`entities`, `relations`,
-        `communitySummaries`, plus the derived indices
+        `failed` | `cancelled`), the latest `progress` snapshot (phase, chunk
+        counters — including the `skippedLowSignal` / `skippedAlreadyEnriched`
+        breakdown and any `retiredAutoEntities` / `retiredAutoRelations`
+        scaffolding pruned — entities/relations/beliefs written, token counts,
+        elapsed time) — `null` before the first batch lands — the `error`
+        message of a failed run, live `counts` for the scope (`entities`,
+        `relations`, `communitySummaries`, plus the derived indices
         `evidenceContexts`, `tripleVectors` and `synonymEdges`, which stay `0`
         until a build has run) so a caller can watch the graph fill up, and the
-        job record itself. Without `jobId` the most recent job is used, filtered
-        by `scope` when given. Polling is a `read` role (`cortex_ro_`).
+        job record itself. A run stopped through `POST /v1/enrich/abort` keeps
+        its partial `progress` and reports `cancelled`, never `failed`. Without
+        `jobId` the most recent job is used, filtered by `scope` when given.
+        Polling is a `read` role (`cortex_ro_`).
       operationId: getEnrichmentStatus
       parameters:
         - name: jobId
@@ -3282,12 +3292,13 @@ paths:
       summary: Poll one re-embed job
       description: |
         Returns `jobId`, `scopeId`, `status` (`running` | `completed` |
-        `failed`), the latest `progress` snapshot (`total`, `processed`,
-        `embedded`, `skipped`, `failed`, the `embedderId`/`dim` written, elapsed
-        time) — `null` before the first batch lands — the `error` message of a
-        failed run, and the job record. Without `jobId` the most recent job is
-        used, filtered by `scope` when given. Polling is a `read` role
-        (`cortex_ro_`).
+        `failed` | `cancelled`), the latest `progress` snapshot (`total`,
+        `processed`, `embedded`, `skipped`, `failed`, the `embedderId`/`dim`
+        written, elapsed time) — `null` before the first batch lands — the
+        `error` message of a failed run, and the job record. Without `jobId` the
+        most recent job is used, filtered by `scope` when given. A run stopped
+        through `POST /v1/reembed/abort` keeps the vectors it already wrote and
+        reports `cancelled`. Polling is a `read` role (`cortex_ro_`).
       operationId: getReembedStatus
       parameters:
         - name: jobId
@@ -3322,6 +3333,176 @@ paths:
               example:
                 success: false
                 error: no reembed job has run yet
+                code: not_found
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/enrich/abort:
+    post:
+      tags: [Enrichment]
+      summary: Cancel a running enrichment job
+      description: |
+        Cancels one background enrichment run and releases the scope's job lock
+        immediately, so a fresh `POST /v1/enrich` can start at once instead of
+        waiting for the worker loop. Identify the job by `jobId` (body or
+        `?jobId=`), or by `scope` (body or `?scope=`) for that scope's active
+        run.
+
+        Cancellation is idempotent: aborting an already finished or already
+        cancelled job answers `200` with `aborted: false` and the job record,
+        never an error, and a scope with no running job answers the same way.
+        A cancelled run keeps its partial `progress` snapshot and reports
+        `status: "cancelled"` — both on the returned `job` and on
+        `GET /v1/enrich/status` — so an operator's cancellation is never
+        mistaken for a completed or failed run. Minimum role is `ingest`
+        (`cortex_in_`), the same rung that starts a job.
+      operationId: abortEnrichment
+      parameters:
+        - name: jobId
+          in: query
+          required: false
+          description: Job id to cancel (`enrich_…`). `job_id` is accepted as an alias.
+          schema:
+            type: string
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias; cancels that scope's running job when `jobId` is omitted. `scope_id` is accepted as an alias.
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EnrichAbortRequest"
+            example:
+              jobId: enrich_lx2k9c_3
+      responses:
+        "200":
+          description: The cancellation outcome and the affected job record.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnrichAbortResult"
+              example:
+                success: true
+                aborted: true
+                job:
+                  jobId: enrich_lx2k9c_3
+                  scopeId: scope:private
+                  status: cancelled
+                  mode: full
+                  profile: full
+                  concurrency: 4
+                  abortRequested: true
+                  startedAt: 1789257100000
+                  finishedAt: 1789257165412
+        "400":
+          description: Neither `jobId` nor `scope` was supplied (`invalid_request`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: scope or jobId is required to abort a enrichment job
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: The named `jobId` is unknown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: unknown enrichment job enrich_missing
+                code: not_found
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/reembed/abort:
+    post:
+      tags: [Enrichment]
+      summary: Cancel a running re-embed job
+      description: |
+        Cancels one background vector backfill and releases the scope's job lock
+        immediately. Identify the job by `jobId` (body or `?jobId=`) or by
+        `scope` (body or `?scope=`) for that scope's active run.
+
+        Vectors already written stay written — the backfill is resumable — so a
+        cancelled run reports how far it got instead of rolling anything back.
+        Like `POST /v1/enrich/abort`, aborting a finished or cancelled job (or a
+        scope with no running job) answers `200` with `aborted: false`, and a
+        cancelled run reports `status: "cancelled"`. Minimum role is `ingest`
+        (`cortex_in_`).
+      operationId: abortReembed
+      parameters:
+        - name: jobId
+          in: query
+          required: false
+          description: Job id to cancel (`reembed_…`). `job_id` is accepted as an alias.
+          schema:
+            type: string
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias; cancels that scope's running job when `jobId` is omitted. `scope_id` is accepted as an alias.
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReembedAbortRequest"
+            example:
+              scope: scope:private
+      responses:
+        "200":
+          description: The cancellation outcome and the affected job record.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReembedAbortResult"
+              example:
+                success: true
+                aborted: true
+                job:
+                  jobId: reembed_lx2k9c_4
+                  scopeId: scope:private
+                  status: cancelled
+                  concurrency: 4
+                  batchSize: 32
+                  force: false
+                  abortRequested: true
+                  startedAt: 1789257100000
+                  finishedAt: 1789257141023
+        "400":
+          description: Neither `jobId` nor `scope` was supplied (`invalid_request`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: scope or jobId is required to abort a reembed job
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: The named `jobId` is unknown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: unknown reembed job reembed_missing
                 code: not_found
         "500":
           $ref: "#/components/responses/Error"
@@ -3859,11 +4040,34 @@ paths:
       tags: [Connectors]
       summary: List installed connector plugins
       description: |
-        The plugin catalogue this daemon can run, in id order. Each descriptor
-        carries the config form (`configSchema`: key, label, type, required,
-        placeholder, description, default) that `/ui` renders, so a new
-        connector needs no bespoke UI. An unused plugin costs zero bytes of RAM
-        and zero startup time.
+        The plugin catalogue this daemon can run, in id order. Nine connectors
+        ship built in and stay completely dormant until an operator configures
+        one:
+
+        - `paperless-ngx` — Paperless-ngx documents with correspondents,
+          document types, tags and the upstream creation date as bi-temporal
+          validity.
+        - `web-crawl` — web pages, sitemaps and same-origin documents as clean
+          Markdown, with SSRF protection, incremental re-crawls and exact
+          retraction.
+        - `webdav` — any WebDAV tree (Nextcloud, ownCloud, Synology, …), ETag
+          aware so unchanged files are skipped and deleted files retracted.
+        - `nextcloud` — selected Nextcloud folders through an app password.
+        - `dropbox` — selected Dropbox folders via the incremental change feed.
+        - `gdrive` — shared Google Drive folders via a service account, with
+          Docs, Sheets and Slides exported to Markdown, CSV and text.
+        - `onedrive` — OneDrive folders tracked by the Microsoft Graph delta
+          feed.
+        - `sharepoint` — SharePoint document libraries with app-only access and
+          Graph change feeds.
+        - `youtube` — videos, playlists and channels as clean, timestamped
+          transcripts.
+
+        Each descriptor carries the config form (`configSchema`: key, label,
+        type, required, placeholder, description, default) that `/ui` renders,
+        so a new connector needs no bespoke UI. An unused plugin costs zero
+        bytes of RAM and zero startup time; third-party plugins load only when
+        an operator asks for one.
       operationId: listConnectorPlugins
       responses:
         "200":
@@ -3888,6 +4092,87 @@ paths:
                         label: API token
                         type: secret
                         required: true
+                  - id: web-crawl
+                    label: Web Import & Crawler
+                    description: Harvest web pages, sitemaps and same-origin documents into clean Markdown with SSRF protection, incremental re-crawls and exact retraction.
+                    configSchema:
+                      - key: seedUrls
+                        label: Start URLs
+                        type: csv
+                        required: true
+                        placeholder: https://docs.example.com/
+                  - id: webdav
+                    label: WebDAV Sync
+                    description: Sync folders from any WebDAV server, ETag aware and deletion aware.
+                    configSchema:
+                      - key: baseUrl
+                        label: WebDAV URL
+                        type: url
+                        required: true
+                        placeholder: https://cloud.example.org/remote.php/dav/files/alice
+                  - id: nextcloud
+                    label: Nextcloud Sync
+                    description: Sync selected Nextcloud folders on a schedule using an app password.
+                    configSchema:
+                      - key: baseUrl
+                        label: Nextcloud URL
+                        type: url
+                        required: true
+                        placeholder: https://cloud.example.org
+                      - key: appPassword
+                        label: App password
+                        type: secret
+                        required: true
+                  - id: dropbox
+                    label: Dropbox Sync
+                    description: Sync selected Dropbox folders via Dropbox's incremental change feed.
+                    configSchema:
+                      - key: folders
+                        label: Folders
+                        type: csv
+                        required: true
+                        placeholder: /docs, /notes
+                  - id: gdrive
+                    label: Google Drive Sync
+                    description: Sync shared Google Drive folders via a service account.
+                    configSchema:
+                      - key: folderIds
+                        label: Folder ids
+                        type: csv
+                        required: true
+                      - key: serviceAccountJson
+                        label: Service account JSON
+                        type: secret
+                        required: true
+                  - id: onedrive
+                    label: OneDrive Sync
+                    description: Sync OneDrive folders tracked by Microsoft Graph's native delta change feed.
+                    configSchema:
+                      - key: folders
+                        label: Folders
+                        type: csv
+                        required: true
+                  - id: sharepoint
+                    label: SharePoint Sync
+                    description: Sync SharePoint document libraries with app-only access and Microsoft Graph change feeds.
+                    configSchema:
+                      - key: tenantId
+                        label: Tenant id
+                        type: text
+                        required: true
+                      - key: clientSecret
+                        label: Client secret
+                        type: secret
+                        required: true
+                  - id: youtube
+                    label: YouTube Transcriber
+                    description: Ingest YouTube videos, playlists and channels as clean, timestamped searchable transcripts.
+                    configSchema:
+                      - key: urls
+                        label: URLs
+                        type: csv
+                        required: true
+                        placeholder: https://www.youtube.com/@example
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -4867,6 +5152,755 @@ paths:
         "500":
           $ref: "#/components/responses/Error"
 
+  # ---------------------------------------------------------------------------
+  # Signed deletion certificates, contradictions, bi-temporal timelines, the
+  # TTL/pin sweep and signed Watch webhooks. Rendering groups these by tag.
+  # ---------------------------------------------------------------------------
+  /v1/audit/deletion-certificate/{tombstoneId}:
+    get:
+      tags: [Audit]
+      summary: Issue and render a signed deletion certificate
+      description: |
+        Issues an auditor-ready, content-free receipt for one tombstone: the
+        tombstone id, the normalized `valueHash` of the deleted value (never the
+        plaintext), whether the target evidence row is retracted with its
+        payload crypto-shredded, the matching `forget` audit entry, whether the
+        whole audit chain verified, the issuer's public key and an Ed25519
+        signature over the canonical payload. `certificateId` is
+        `dcert_` + the first 16 hex characters of `payloadHash`.
+
+        The response also carries `markdown`: the same certificate rendered as a
+        text block an auditor can paste into a report. Issuing is read-only —
+        it signs a receipt, it does not tombstone anything. Minimum role is
+        `read` (`cortex_ro_`).
+      operationId: getDeletionCertificate
+      parameters:
+        - $ref: "#/components/parameters/TombstoneId"
+      responses:
+        "200":
+          description: The signed certificate plus its Markdown rendering.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletionCertificateResult"
+              example:
+                success: true
+                certificate:
+                  schemaVersion: cortex/deletion-certificate@1
+                  certificateId: dcert_9f2c41ab55de0c17
+                  issuedAt: 1789257600000
+                  issuerPrincipalId: agent:pi-laptop
+                  issuerPublicKeyPem: "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA…\n-----END PUBLIC KEY-----\n"
+                  scopeId: scope:private
+                  tombstoneId: tomb_01H8ZQ4C7V9M2K3P
+                  valueHash: 4f9a1c0e7b2d6355aa10c4ee7d8f1b2c3a4d5e6f708192a3b4c5d6e7f8091a2b
+                  targetId: ev_01H8ZQ4C7V9M2K3P
+                  reason: customer asked for erasure
+                  tombstoneCreatedAt: 1789257000000
+                  tombstoneSignature: 3b1f0c…
+                  tombstoneSignedBy: agent:pi-laptop
+                  cryptoShredded: true
+                  auditEntrySeq: 42
+                  auditEntryHash: 7d1e0c…
+                  auditPrevHash: 91ab44…
+                  auditChainVerified: true
+                  payloadHash: 9f2c41ab55de0c17aa10c4ee7d8f1b2c3a4d5e6f708192a3b4c5d6e7f8091a2b
+                  signature: 5c8a2e…
+                markdown: |
+                  # Deletion certificate dcert_9f2c41ab55de0c17
+                  …
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown tombstone id (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: tombstone tomb_missing not found
+                code: not_found
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/audit/deletion-certificate/verify:
+    post:
+      tags: [Audit]
+      summary: Verify a deletion certificate offline
+      description: |
+        Pure verification with zero database access: the schema version, the
+        exact field set (an unexpected field is where deleted text could hide),
+        identifier shape and control characters, the hash and the Ed25519
+        signature. `expectedPublicKeyPem` pins the issuer key out of band — a
+        certificate signed by any other key is reported as invalid, which is
+        what an auditor comparing against a stored copy wants.
+
+        `valid: false` is still a `200`; `issues` lists every failed check in
+        plain language. Minimum role is `read` (`cortex_ro_`).
+      operationId: verifyDeletionCertificate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeletionCertificateVerifyRequest"
+            example:
+              certificate:
+                schemaVersion: cortex/deletion-certificate@1
+                certificateId: dcert_9f2c41ab55de0c17
+                issuedAt: 1789257600000
+                issuerPrincipalId: agent:pi-laptop
+                issuerPublicKeyPem: "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA…\n-----END PUBLIC KEY-----\n"
+                scopeId: scope:private
+                tombstoneId: tomb_01H8ZQ4C7V9M2K3P
+                valueHash: 4f9a1c0e7b2d6355aa10c4ee7d8f1b2c3a4d5e6f708192a3b4c5d6e7f8091a2b
+                reason: customer asked for erasure
+                tombstoneCreatedAt: 1789257000000
+                tombstoneSignature: 3b1f0c…
+                tombstoneSignedBy: agent:pi-laptop
+                cryptoShredded: true
+                auditEntrySeq: 42
+                auditEntryHash: 7d1e0c…
+                auditPrevHash: 91ab44…
+                auditChainVerified: true
+                payloadHash: 9f2c41ab55de0c17aa10c4ee7d8f1b2c3a4d5e6f708192a3b4c5d6e7f8091a2b
+                signature: 5c8a2e…
+              expectedPublicKeyPem: "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA…\n-----END PUBLIC KEY-----\n"
+      responses:
+        "200":
+          description: Whether the certificate verifies, plus every failed check.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletionCertificateVerifyResult"
+              example:
+                success: true
+                valid: true
+                issues: []
+        "400":
+          description: "`certificate` is missing or not an object (`invalid_request`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: certificate must be an object
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/conflicts:
+    get:
+      tags: [Graph]
+      summary: List every open contradiction in a scope
+      description: |
+        One entry per `claimKey` whose sides disagree: either a side already
+        marked `contested`, or two or more distinct normalized contents under
+        the same claim key. Each candidate carries its `standing`, `kind`, the
+        asserting principal, `validAt`/`invalidAt`, the verbatim quotes that
+        still occur in their evidence parents (a stale quote is dropped, never
+        attributed by guesswork) and every direct derivation parent.
+
+        Read-only and scope-local; a scope with no contradictions answers
+        `conflicts: []`. Minimum role is `read` (`cortex_ro_`).
+      operationId: listScopeConflicts
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias; defaults to the daemon's default scope. `scope_id` is accepted as an alias.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Every open contradiction in the scope, in `claimKey` order.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScopeConflictsResult"
+              example:
+                success: true
+                scopeId: scope:team-pricing
+                conflicts:
+                  - scopeId: scope:team-pricing
+                    claimKey: price:tier_b:q3
+                    detectedAt: 1789257600000
+                    candidates:
+                      - beliefId: bel_01H8ZR1T9K4N7Q2M
+                        claimKey: price:tier_b:q3
+                        content: Tier B costs 49 EUR per seat in Q3.
+                        standing: contested
+                        kind: fact
+                        assertedBy: agent:pi-laptop
+                        validAt: 1789257000000
+                        recordedAt: 1789257015000
+                        quotes:
+                          - evidenceId: ev_01H8ZQ4C7V9M2K3P
+                            quote: Tier B costs 49 EUR per seat in Q3.
+                        derivedFrom: [ev_01H8ZQ4C7V9M2K3P]
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown scope (`scope.not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: scope scope:team-pricing does not exist
+                code: scope.not_found
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/conflicts/resolve:
+    post:
+      tags: [Graph]
+      summary: Resolve one contradiction as a signed curator act
+      description: |
+        Two honest resolutions. `accept_winner` withdraws every losing side with
+        the signed `reason` and promotes the named `winnerBeliefId` to
+        `accepted`; `retract_both` withdraws every competing side, the right
+        answer when neither side is good enough to keep. `forget()` cascades run
+        through the engine, so descendants that lose all their active parents
+        are withdrawn too and reported in `retractedBeliefIds`.
+
+        The retractions and the approval are signed by the configured curator
+        keypair when the daemon has one, otherwise by the daemon's own
+        principal (a private deployment). `reason` is 3–1000 characters and is
+        signed into every audit entry. `resolutionAction` is accepted as an
+        alias for `action`. Minimum role is `write` (`cortex_rw_`); when an
+        `X-Curator-Token` is configured and supplied it must match.
+      operationId: resolveScopeConflict
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResolveConflictRequest"
+            example:
+              scope: scope:team-pricing
+              claimKey: price:tier_b:q3
+              action: accept_winner
+              winnerBeliefId: bel_01H8ZR1T9K4N7Q2M
+              reason: sales confirmed the Q3 list price
+      responses:
+        "200":
+          description: The resolution outcome and the beliefs it withdrew or promoted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResolveConflictResult"
+              example:
+                success: true
+                result:
+                  scopeId: scope:team-pricing
+                  claimKey: price:tier_b:q3
+                  action: accept_winner
+                  winnerBeliefId: bel_01H8ZR1T9K4N7Q2M
+                  retractedBeliefIds: [bel_01H8ZR2A4M8P1X6]
+                  approvedBeliefId: bel_01H8ZR1T9K4N7Q2M
+        "400":
+          description: |
+            A missing or malformed field (`invalid_request`), an unknown
+            action (`conflict.invalid_action`), a reason outside 3–1000
+            characters (`conflict.invalid_reason`) or an empty claim key
+            (`conflict.invalid_claim_key`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: "action must be one of accept_winner, retract_both"
+                code: conflict.invalid_action
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Forbidden, or an `X-Curator-Token` that does not match the configured one (`approval.token_required`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: invalid X-Curator-Token
+                code: approval.token_required
+        "404":
+          description: Unknown scope (`scope.not_found`) or no open conflict on that claim key (`conflict.not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: no open conflict on claim 'price:tier_b:q3' in scope scope:team-pricing
+                code: conflict.not_found
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/graph/entity/{id}/timeline:
+    get:
+      tags: [Graph]
+      summary: Bi-temporal history for one entity
+      description: |
+        Every event that touches one entity — evidence that mentions it, beliefs
+        about it and relations into or out of it — in one ordered timeline. The
+        entity is resolved by id, canonical name or alias, so a caller never has
+        to know which one it holds.
+
+        Each event carries `timestamp` (the event clock: the stated `validAt`
+        when there is one, else `recordedAt`), plus `recordedAt` from the
+        ledger, so a retro-active statement is visibly recorded later than it
+        is valid. `includeRetracted: true` adds withdrawn and expired records;
+        without it the timeline is the current story. `limit` defaults to 500
+        and is capped at 5000 events. Minimum role is `read` (`cortex_ro_`).
+      operationId: getEntityTimeline
+      parameters:
+        - $ref: "#/components/parameters/EntityIdOrName"
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias; defaults to the daemon's default scope. `scope_id` is accepted as an alias.
+          schema:
+            type: string
+        - name: includeRetracted
+          in: query
+          required: false
+          description: Include withdrawn, superseded and expired records. `include_retracted` is accepted as an alias.
+          schema:
+            type: boolean
+            default: false
+        - name: limit
+          in: query
+          required: false
+          description: Maximum events returned (1–5000). `maxEvents` is accepted as an alias; a non-positive value means the default.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 5000
+            default: 500
+      responses:
+        "200":
+          description: The entity and its ordered timeline.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EntityTimelineEnvelope"
+              example:
+                success: true
+                timeline:
+                  scopeId: scope:team-pricing
+                  entity:
+                    id: ent_01H8ZR3B7Q2M4X9
+                    name: Tier B
+                    normalizedName: tier b
+                    kind: Product
+                    aliases: [tier-b, tierb]
+                  events:
+                    - kind: evidence
+                      id: ev_01H8ZQ4C7V9M2K3P
+                      timestamp: 1789257000000
+                      recordedAt: 1789257015000
+                      title: q3-price-list.md
+                      summary: Tier B costs 49 EUR per seat in Q3.
+                      sourceUri: file:///pricing/q3-price-list.md
+                    - kind: belief
+                      id: bel_01H8ZR1T9K4N7Q2M
+                      timestamp: 1789257000000
+                      validAt: 1789257000000
+                      recordedAt: 1789257015000
+                      standing: contested
+                      title: price:tier_b:q3
+                      summary: Tier B costs 49 EUR per seat in Q3.
+                      quotes:
+                        - evidenceId: ev_01H8ZQ4C7V9M2K3P
+                          quote: Tier B costs 49 EUR per seat in Q3.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown scope (`scope.not_found`) or an entity that is neither an id, a name nor an alias in that scope (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: entity Tier Z not found in scope scope:team-pricing
+                code: not_found
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/prune:
+    post:
+      tags: [Maintenance]
+      summary: TTL and pin sweep with an accountable report
+      description: |
+        Scans every active evidence row and belief in one scope and collects the
+        ids whose declared lifetime has elapsed: the persisted `expiredAt`
+        column, `metadata.staleAfter` (epoch ms or ISO-8601) and
+        `metadata.ttlMs` measured from `recordedAt`. A task-kind belief is also
+        subject to `taskTtlMs`.
+
+        Pinning is absolute and cascades protect: a record with
+        `metadata.pin: true` (`metadata.pinned` works too) is never expired, and
+        evidence backing an active pinned belief — transitively — stays alive,
+        so the engine's cascade can never withdraw a pinned belief through an
+        expiring parent. `pinnedSkipped` counts only records the rules *would*
+        have expired.
+
+        `dryRun: true` returns the decision set and mutates nothing, which is
+        how `/ui` previews a sweep. A real run retracts evidence through the
+        engine (`ttl_expired`, no tombstone, so the same phrase stays
+        re-ingestible), forgets evidence with `hardForget: true` (a value
+        tombstone, so it is never re-ingestible) and forgets expired beliefs.
+        An unknown scope is `404 scope.not_found`, never an all-zeros report.
+        Minimum role is `write` (`cortex_rw_`).
+      operationId: pruneExpiredRecords
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PruneRequest"
+            example:
+              scope: scope:private
+              dryRun: true
+              limit: 500
+      responses:
+        "200":
+          description: The sweep report — what it scanned, what it would expire and what it retracted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PruneResult"
+              example:
+                success: true
+                report:
+                  scopeId: scope:private
+                  now: 1789257600000
+                  dryRun: true
+                  scannedEvidence: 1284
+                  scannedBeliefs: 342
+                  expiredEvidenceIds: [ev_01H8ZQ4C7V9M2K3P]
+                  expiredBeliefIds: []
+                  pinnedSkipped: 2
+                  prunedEvidenceCount: 0
+                  prunedBeliefCount: 0
+        "400":
+          description: Malformed body (`invalid_request`) or a non-finite `now` (`prune.invalid_now`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: now must be a finite epoch-ms number
+                code: prune.invalid_now
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown scope (`scope.not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: scope scope:team-pricing does not exist
+                code: scope.not_found
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/webhooks:
+    get:
+      tags: [Webhooks]
+      summary: List webhook endpoints
+      description: |
+        Every configured endpoint in creation order, filtered by `scope` when
+        given. The projection never carries the signing secret — only
+        `hasSecret`, the delivery footprint (`lastDeliveredAt`, `lastStatus`,
+        `lastError`, `consecutiveFailures`) and `createdAt`. A scoped key only
+        ever sees endpoints inside its own scope allowlist. Minimum role is
+        `read` (`cortex_ro_`).
+      operationId: listWebhooks
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias; omit to list every scope the caller may read. `scope_id` is accepted as an alias.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The endpoints and the resolved scope filter.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookListResult"
+              example:
+                success: true
+                scopeId: scope:private
+                webhooks:
+                  - id: whk_01H8ZS2C5N7Q9R1T
+                    scopeId: scope:private
+                    name: ops feed
+                    url: https://hooks.example.com/cortex
+                    events: [watch.delta, conflict.detected]
+                    enabled: true
+                    hasSecret: true
+                    lastDeliveredAt: 1789257000000
+                    lastStatus: ok
+                    consecutiveFailures: 0
+                    createdAt: 1789250000000
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [Webhooks]
+      summary: Create a webhook endpoint
+      description: |
+        Creates one HMAC-signed endpoint. `url` is required and is
+        SSRF-guarded: loopback, RFC1918 and link-local targets are rejected
+        unless the operator started the daemon with private webhooks allowed.
+        `secret` is encrypted at rest (AES-256-GCM) and used as the HMAC key of
+        every delivery; it is never echoed. `events` defaults to every
+        supported type (`watch.delta`, `conflict.detected`, `sync.completed`,
+        `sync.failed`) and an unknown type is a `400`. `enabled` defaults to
+        `true`. Minimum role is `admin` (`cortex_ad_`).
+      operationId: createWebhook
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookCreateRequest"
+            example:
+              scope: scope:private
+              name: ops feed
+              url: https://hooks.example.com/cortex
+              secret: whsec_9f2c41ab55de0c17
+              events: [watch.delta, conflict.detected]
+              enabled: true
+      responses:
+        "201":
+          description: The created endpoint (secret never echoed).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookResult"
+              example:
+                success: true
+                webhook:
+                  id: whk_01H8ZS2C5N7Q9R1T
+                  scopeId: scope:private
+                  name: ops feed
+                  url: https://hooks.example.com/cortex
+                  events: [watch.delta, conflict.detected]
+                  enabled: true
+                  hasSecret: true
+                  consecutiveFailures: 0
+                  createdAt: 1789257600000
+        "400":
+          description: |
+            `url` is missing, embeds credentials or points at a private,
+            CGNAT or cloud-metadata host; `events` is not an array, is empty or
+            names an unsupported type; `name` is empty or longer than 120
+            characters (`invalid_request`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: url is required
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/webhooks/{id}:
+    get:
+      tags: [Webhooks]
+      summary: Read one webhook endpoint
+      description: One endpoint's projection — no secret, only `hasSecret` and its delivery footprint. Scope isolation is enforced before the read. Minimum role is `read` (`cortex_ro_`).
+      operationId: getWebhook
+      parameters:
+        - $ref: "#/components/parameters/WebhookId"
+      responses:
+        "200":
+          description: The endpoint.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown endpoint (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: webhook whk_missing not found
+                code: not_found
+        "500":
+          $ref: "#/components/responses/Error"
+    patch:
+      tags: [Webhooks]
+      summary: Update a webhook endpoint
+      description: |
+        Any subset of `name`, `url`, `events`, `secret` and `enabled`. A
+        `secret: null` clears the stored signing key (later deliveries are
+        unsigned); omitting `secret` leaves the stored one untouched. The
+        updated `url` is re-checked against the SSRF guard. Minimum role is
+        `admin` (`cortex_ad_`).
+      operationId: updateWebhook
+      parameters:
+        - $ref: "#/components/parameters/WebhookId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookUpdateRequest"
+            example:
+              enabled: false
+              secret: null
+      responses:
+        "200":
+          description: The updated endpoint.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookResult"
+        "400":
+          description: Malformed body or a `url` the SSRF guard rejects (`invalid_request`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: events must be an array of webhook event types
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown endpoint (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: webhook whk_missing not found
+                code: not_found
+        "500":
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [Webhooks]
+      summary: Delete a webhook endpoint
+      description: Removes the endpoint and its stored secret. Future events are simply not delivered there. Minimum role is `admin` (`cortex_ad_`).
+      operationId: deleteWebhook
+      parameters:
+        - $ref: "#/components/parameters/WebhookId"
+      responses:
+        "200":
+          description: Deletion confirmation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookDeleteResult"
+              example:
+                success: true
+                deleted: true
+                id: whk_01H8ZS2C5N7Q9R1T
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown endpoint (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: webhook whk_missing not found
+                code: not_found
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/webhooks/{id}/test:
+    post:
+      tags: [Webhooks]
+      summary: Send a signed test ping
+      description: |
+        Delivers one `watch.delta` test event to this endpoint exactly once — no
+        retries, so an operator probe never becomes a retry storm — and reports
+        whether it was delivered. A disabled endpoint, or one that does not
+        subscribe to `watch.delta`, answers `200` with `delivered: false` and a
+        plain-language `message` instead of an error. Minimum role is `admin`
+        (`cortex_ad_`).
+      operationId: testWebhook
+      parameters:
+        - $ref: "#/components/parameters/WebhookId"
+      responses:
+        "200":
+          description: Delivery outcome of the single test attempt.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookTestResult"
+              example:
+                success: true
+                delivered: true
+                delivery:
+                  webhookId: whk_01H8ZS2C5N7Q9R1T
+                  deliveryId: del_01H8ZS3D6P8R2T4V
+                  ok: true
+                  attempts: 1
+                  statusCode: 204
+                  durationMs: 42
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown endpoint (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: webhook whk_missing not found
+                code: not_found
+        "500":
+          $ref: "#/components/responses/Error"
+
 components:
   securitySchemes:
     ApiKeyAuth:
@@ -5001,6 +6035,27 @@ components:
       description: Scope id (`scope:…`).
       schema:
         type: string
+    TombstoneId:
+      name: tombstoneId
+      in: path
+      required: true
+      description: Tombstone id (`tomb_…`) written by `POST /v1/forget`.
+      schema:
+        type: string
+    EntityIdOrName:
+      name: id
+      in: path
+      required: true
+      description: Entity id (`ent_…`), canonical name or alias, unique inside the scope.
+      schema:
+        type: string
+    WebhookId:
+      name: id
+      in: path
+      required: true
+      description: Webhook endpoint id (`whk_…`).
+      schema:
+        type: string
   schemas:
     BeliefKind:
       type: string
@@ -5113,13 +6168,20 @@ components:
             - sync.invalid_bundle
             - sync.invalid_signature
             - quote_not_found
+            - conflict.invalid_action
+            - conflict.invalid_reason
+            - conflict.invalid_claim_key
+            - conflict.not_found
+            - prune.no_scope
+            - prune.invalid_now
           description: |
             The sixteen tool codes (`tombstone_blocked` … `unsupported_action`)
             plus the HTTP transport codes (`unauthorized`, `invalid_api_key`,
             `invalid_json`, `invalid_request`, `payload_too_large`,
             `method_not_allowed`, `internal_error`) and the domain-specific codes
             the daemon can raise (`forget.no_target`, `scope.not_found`,
-            `belief.not_found`, `work_order.invalid`, …).
+            `belief.not_found`, `work_order.invalid`, `conflict.not_found`,
+            `prune.invalid_now`, …).
         details:
           type: object
           additionalProperties: true
@@ -8163,8 +9225,9 @@ components:
       description: |
         Body for `POST /v1/enrich`. Every field is optional; the snake_case wire
         aliases (`scope_id`, `chunks_per_call`, `max_chunks`, `extract_beliefs`,
-        `source_uri`, `source_uris`) are accepted too. `concurrency` defaults to
-        the configured `CORTEX_INGEST_CONCURRENCY` and is clamped 1–64.
+        `source_uri`, `source_uris`, `retire_auto_scaffolding`, `detail_pass`)
+        are accepted too. `concurrency` defaults to the configured
+        `CORTEX_INGEST_CONCURRENCY` and is clamped 1–64.
 
         Two shapes matter for coverage work:
 
@@ -8193,12 +9256,26 @@ components:
           minimum: 1
           maximum: 64
           description: Parallel in-flight extraction calls.
+        profile:
+          type: string
+          enum: [full, fast]
+          default: full
+          description: |
+            Extraction profile. `full` keeps one prompt per chunk window.
+            `fast` packs up to 12 consecutive chunks of one document (roughly
+            14k characters) into a single call, trading verbose per-chunk
+            context rewrites and long entity descriptions for compact typed
+            entities, canonical relations and verbatim-quoted claims. Any value
+            other than `fast` runs the `full` profile.
         chunksPerCall:
           type: integer
           minimum: 1
-          maximum: 4
-          default: 2
-          description: Adjacent chunks from the same document packed into one prompt.
+          maximum: 24
+          description: |
+            Adjacent chunks from the same document packed into one prompt,
+            clamped 1–24. Defaults to `2` on the `full` profile and `12` on the
+            `fast` profile; an explicit value always wins (`chunks_per_call` is
+            accepted as an alias).
         maxChunks:
           type: integer
           minimum: 0
@@ -8207,6 +9284,32 @@ components:
           type: boolean
           default: true
           description: Assert quote-verified beliefs from high-confidence factual claims.
+        retireAutoScaffolding:
+          type: boolean
+          description: |
+            Retire the Tier A scaffolding the graph no longer needs once the run
+            has written typed LLM knowledge: `ent_auto_*` entities (with their
+            `el_auto_*` mention links) and the `co_occurs` edges that duplicate
+            typed relations for an already-covered document. `ent_llm_*` and
+            curated entities are never touched, and neither are typed
+            relations. Defaults to `false` on the `full` profile and `true` on
+            the `fast` profile.
+        retire_auto_scaffolding:
+          type: boolean
+          description: snake_case alias of `retireAutoScaffolding`.
+        detailPass:
+          type: boolean
+          default: false
+          description: |
+            Run one narrow second extraction call per batch for the concrete
+            factual values a single pass tends to miss — versions, dates,
+            prices, ids, quotas and SLAs. Every detail claim still passes the
+            same verbatim-quote verification and writes through the same
+            gateway, and a failed detail pass never fails the primary batch.
+            It costs one extra call per batch, so it is off unless asked for.
+        detail_pass:
+          type: boolean
+          description: snake_case alias of `detailPass`.
         sourceUri:
           type: string
           description: Enrich one document only (`source_uri` accepted). Leave `mode` at `full` to close that document's gap. This is the body the per-document `Enrich` row button in `/ui → Documents` sends.
@@ -8231,14 +9334,16 @@ components:
       type: object
       description: |
         Accepted `POST /v1/enrich` body. Enrichment continues in the background;
-        poll `GET /v1/enrich/status`. `sourceUris` is present whenever the
+        poll `GET /v1/enrich/status`. `profile` is always present and describes
+        the run that is actually executing. `sourceUris` is present whenever the
         **running** job is targeted: on a fresh start whose request supplied
         `sourceUri`/`sourceUris`, and on a re-attach to an already-running
         targeted job (the list then describes that running job, not the later
         request). It is omitted when re-attaching to a scope-wide job. On
-        re-attach the body also carries `alreadyRunning: true` and omits `mode`
-        and `startedAt`.
-      required: [success, jobId, scopeId, status]
+        re-attach the body also carries `alreadyRunning: true` and omits `mode`,
+        the request's own `chunksPerCall` / `retireAutoScaffolding` /
+        `detailPass` overrides and `startedAt`.
+      required: [success, jobId, scopeId, status, profile]
       properties:
         success:
           type: boolean
@@ -8256,6 +9361,26 @@ components:
           type: integer
           minimum: 1
           maximum: 64
+        profile:
+          type: string
+          enum: [full, fast]
+          description: Extraction profile of the running job — `fast` packs adjacent chunks into fewer, larger calls.
+        chunksPerCall:
+          type: integer
+          minimum: 1
+          maximum: 24
+          description: |
+            Effective adjacent-chunks-per-call override, present only when the
+            start request supplied `chunksPerCall` / `chunks_per_call`. Omitted
+            when the profile default applies.
+        retireAutoScaffolding:
+          type: boolean
+          description: |
+            Present only when the start request supplied this override; omitted
+            when the profile default (off for `full`, on for `fast`) applies.
+        detailPass:
+          type: boolean
+          description: Present only when the start request asked for the second detail pass.
         mode:
           type: string
           enum: [full, communities]
@@ -8290,7 +9415,7 @@ components:
           type: string
         status:
           type: string
-          enum: [running, completed, failed]
+          enum: [running, completed, failed, cancelled]
         progress:
           type: [object, "null"]
           description: Latest progress snapshot, or `null` before the first batch lands.
@@ -8306,6 +9431,22 @@ components:
               type: integer
             skippedChunks:
               type: integer
+            skippedLowSignal:
+              type: integer
+              description: |
+                Chunks skipped as low-signal: shorter than 80 characters or
+                below a 30% letter ratio. Always part of `skippedChunks`; the
+                breakdown lets a caller tell a noisy corpus apart from an
+                already-enriched one. Omitted when zero or not yet computed.
+            skippedAlreadyEnriched:
+              type: integer
+              description: Chunks skipped because this `(evidence_id, content_hash)` pair was already enriched. Part of `skippedChunks`; omitted when zero.
+            retiredAutoEntities:
+              type: integer
+              description: Stale `ent_auto_*` entities retired as scaffolding after the run established real coverage. Omitted when zero.
+            retiredAutoRelations:
+              type: integer
+              description: Stale `co_occurs` scaffolding relations retired alongside them. Omitted when zero.
             failedChunks:
               type: integer
             entitiesUpserted:
@@ -8385,10 +9526,14 @@ components:
               type: string
             status:
               type: string
-              enum: [running, completed, failed]
+              enum: [running, completed, failed, cancelled]
             mode:
               type: string
               enum: [full, communities]
+            profile:
+              type: string
+              enum: [full, fast]
+              description: Extraction profile of the recorded job.
             concurrency:
               type: integer
             sourceUris:
@@ -8402,6 +9547,9 @@ components:
               description: Same snapshot as the top-level `progress`, present once the first batch lands.
             error:
               type: string
+            abortRequested:
+              type: boolean
+              description: Present (`true`) once `POST /v1/enrich/abort` cancelled the run; omitted otherwise.
             startedAt:
               type: integer
             finishedAt:
@@ -8482,7 +9630,7 @@ components:
           type: string
         status:
           type: string
-          enum: [running, completed, failed]
+          enum: [running, completed, failed, cancelled]
         progress:
           type: [object, "null"]
           description: Latest progress snapshot, or `null` before the first batch lands.
@@ -8519,7 +9667,7 @@ components:
               type: string
             status:
               type: string
-              enum: [running, completed, failed]
+              enum: [running, completed, failed, cancelled]
             concurrency:
               type: integer
             batchSize:
@@ -8532,6 +9680,9 @@ components:
               description: Same snapshot as the top-level `progress`, present once the first batch lands.
             error:
               type: string
+            abortRequested:
+              type: boolean
+              description: Present (`true`) once `POST /v1/reembed/abort` cancelled the run; omitted otherwise.
             startedAt:
               type: integer
             finishedAt:
@@ -9724,4 +10875,737 @@ components:
             A complete `ScopeOntology` replaces the declared vocabulary;
             `null` removes it and restores the built-in one. Omitted leaves it
             untouched.
+      additionalProperties: false
+    EnrichAbortRequest:
+      type: object
+      description: |
+        Body for `POST /v1/enrich/abort`. Supply `jobId`, or `scope` to cancel
+        that scope's active run; either may also travel in the query string.
+      properties:
+        jobId:
+          type: string
+          description: Job id to cancel (`enrich_…`). `job_id` is accepted as an alias.
+        scope:
+          type: string
+          description: Scope id or alias; cancels the active run for that scope. `scope_id` is accepted as an alias.
+      additionalProperties: false
+    EnrichJobView:
+      type: object
+      description: One enrichment job as the daemon records it. Cancelling a job never drops its partial progress.
+      required: [jobId, scopeId, status, mode, profile, concurrency, startedAt]
+      properties:
+        jobId:
+          type: string
+        scopeId:
+          type: string
+        status:
+          type: string
+          enum: [running, completed, failed, cancelled]
+        mode:
+          type: string
+          enum: [full, communities]
+        profile:
+          type: string
+          enum: [full, fast]
+        concurrency:
+          type: integer
+          minimum: 1
+          maximum: 64
+        sourceUris:
+          type: array
+          items:
+            type: string
+          description: Present only when the job runs against a bounded document set.
+        abortRequested:
+          type: boolean
+          description: Present (`true`) once the job was cancelled.
+        startedAt:
+          type: integer
+        finishedAt:
+          type: integer
+      additionalProperties: false
+    EnrichAbortResult:
+      type: object
+      description: |
+        Outcome of `POST /v1/enrich/abort`. `aborted: false` means nothing was
+        running — the job was already terminal, or the scope had no active run —
+        which is a `200`, because cancelling twice is a no-op rather than an
+        error. `job` is present whenever a job record was resolved.
+      required: [success, aborted]
+      properties:
+        success:
+          type: boolean
+          const: true
+        aborted:
+          type: boolean
+          description: True when this call actually cancelled a running job.
+        job:
+          $ref: "#/components/schemas/EnrichJobView"
+      additionalProperties: false
+    ReembedAbortRequest:
+      type: object
+      description: |
+        Body for `POST /v1/reembed/abort`. Supply `jobId`, or `scope` to cancel
+        that scope's active run; either may also travel in the query string.
+      properties:
+        jobId:
+          type: string
+          description: Job id to cancel (`reembed_…`). `job_id` is accepted as an alias.
+        scope:
+          type: string
+          description: Scope id or alias; cancels the active run for that scope. `scope_id` is accepted as an alias.
+      additionalProperties: false
+    ReembedJobView:
+      type: object
+      description: One re-embed job as the daemon records it.
+      required: [jobId, scopeId, status, concurrency, batchSize, force, startedAt]
+      properties:
+        jobId:
+          type: string
+        scopeId:
+          type: string
+        status:
+          type: string
+          enum: [running, completed, failed, cancelled]
+        concurrency:
+          type: integer
+          minimum: 1
+          maximum: 64
+        batchSize:
+          type: integer
+          minimum: 1
+          maximum: 128
+        force:
+          type: boolean
+        progress:
+          type: object
+          additionalProperties: true
+          description: Same snapshot as `GET /v1/reembed/status`'s `progress`, present once the first batch lands.
+        error:
+          type: string
+        abortRequested:
+          type: boolean
+          description: Present (`true`) once the job was cancelled.
+        startedAt:
+          type: integer
+        finishedAt:
+          type: integer
+      additionalProperties: false
+    ReembedAbortResult:
+      type: object
+      description: |
+        Outcome of `POST /v1/reembed/abort`. Cancelling is idempotent:
+        `aborted: false` means nothing was running. Vectors already written stay
+        written, so the backfill remains resumable.
+      required: [success, aborted]
+      properties:
+        success:
+          type: boolean
+          const: true
+        aborted:
+          type: boolean
+          description: True when this call actually cancelled a running job.
+        job:
+          $ref: "#/components/schemas/ReembedJobView"
+      additionalProperties: false
+    DeletionCertificate:
+      type: object
+      description: |
+        A signed, content-free receipt for one tombstone. `valueHash` is the
+        normalized SHA-256 value key the tombstone ledger already compares on,
+        never the deleted plaintext; every other field is an id, a hash, a
+        signature, a boolean or a timestamp. `payloadHash` is the SHA-256 over
+        the canonical JSON of every field above it, and `signature` is the
+        issuer's Ed25519 signature over `payloadHash`.
+      required:
+        [schemaVersion, certificateId, issuedAt, issuerPrincipalId, issuerPublicKeyPem, scopeId, tombstoneId, valueHash, reason, tombstoneCreatedAt, tombstoneSignature, tombstoneSignedBy, cryptoShredded, auditChainVerified, payloadHash, signature]
+      properties:
+        schemaVersion:
+          type: string
+          const: cortex/deletion-certificate@1
+        certificateId:
+          type: string
+          description: "`dcert_` + the first 16 hex characters of `payloadHash`."
+          examples: ["dcert_9f2c41ab55de0c17"]
+        issuedAt:
+          type: integer
+          description: Epoch milliseconds the certificate was signed.
+        issuerPrincipalId:
+          type: string
+        issuerPublicKeyPem:
+          type: string
+          description: Issuer's Ed25519 public key, so an auditor can verify without asking the daemon.
+        scopeId:
+          type: string
+        tombstoneId:
+          type: string
+        valueHash:
+          type: string
+          description: Normalized SHA-256 value key of the deleted value — never plaintext.
+        targetId:
+          type: string
+          description: Evidence or belief id the tombstone was written against, when known.
+        reason:
+          type: string
+          description: Operator reason for the deletion, control characters stripped.
+        tombstoneCreatedAt:
+          type: integer
+        tombstoneSignature:
+          type: string
+        tombstoneSignedBy:
+          type: string
+        cryptoShredded:
+          type: boolean
+          description: True when the target evidence row is retracted, its payload twice-wiped and its per-record key gone.
+        auditEntrySeq:
+          type: integer
+          description: Sequence number of the matching `forget` audit entry, when one could be tied to the tombstone's target.
+        auditEntryHash:
+          type: string
+        auditPrevHash:
+          type: string
+        auditChainVerified:
+          type: boolean
+          description: Whether the whole-store audit chain verified at issuance time.
+        payloadHash:
+          type: string
+        signature:
+          type: string
+      additionalProperties: false
+    DeletionCertificateResult:
+      type: object
+      description: The signed certificate plus the same receipt rendered as Markdown for a report.
+      required: [success, certificate, markdown]
+      properties:
+        success:
+          type: boolean
+          const: true
+        certificate:
+          $ref: "#/components/schemas/DeletionCertificate"
+        markdown:
+          type: string
+          description: Auditor-ready rendering of `certificate` (headings, field table, signature block).
+      additionalProperties: false
+    DeletionCertificateVerifyRequest:
+      type: object
+      description: Body for `POST /v1/audit/deletion-certificate/verify`.
+      required: [certificate]
+      properties:
+        certificate:
+          type: object
+          additionalProperties: true
+          description: |
+            The certificate to verify, exactly as issued. Any field beyond the
+            certificate schema is reported as an issue, because an extra field
+            is where deleted text could hide.
+        expectedPublicKeyPem:
+          type: string
+          description: |
+            Issuer key pinned out of band. When supplied, a certificate signed
+            by any other key is invalid, which is what an auditor comparing
+            against a stored copy wants (`expected_public_key_pem` accepted).
+      additionalProperties: false
+    DeletionCertificateVerifyResult:
+      type: object
+      description: |
+        Offline verification result. `valid: false` is still a `200`; `issues`
+        lists every failed check in plain language and is empty when the
+        certificate verifies.
+      required: [success, valid, issues]
+      properties:
+        success:
+          type: boolean
+          const: true
+        valid:
+          type: boolean
+        issues:
+          type: array
+          items:
+            type: string
+      additionalProperties: false
+    ConflictResolutionAction:
+      type: string
+      enum: [accept_winner, retract_both]
+      description: "`accept_winner` keeps one side; `retract_both` withdraws every side — the honest answer when neither is good enough."
+    ConflictCandidate:
+      type: object
+      description: One side of a live contradiction, with accountable provenance.
+      required:
+        [beliefId, claimKey, content, standing, kind, assertedBy, recordedAt, quotes, derivedFrom]
+      properties:
+        beliefId:
+          type: string
+        claimKey:
+          type: string
+        content:
+          type: string
+        standing:
+          $ref: "#/components/schemas/Standing"
+        kind:
+          $ref: "#/components/schemas/BeliefKind"
+        assertedBy:
+          type: string
+          description: Principal that asserted this side of the dispute.
+        validAt:
+          type: integer
+        invalidAt:
+          type: integer
+        recordedAt:
+          type: integer
+        quotes:
+          type: array
+          description: Verbatim quotes that still occur in their evidence parent; a stale quote is dropped, never attributed by guesswork.
+          items:
+            type: object
+            required: [evidenceId, quote]
+            properties:
+              evidenceId:
+                type: string
+              quote:
+                type: string
+            additionalProperties: false
+        derivedFrom:
+          type: array
+          description: Every direct derivation parent (evidence and belief ids), sorted.
+          items:
+            type: string
+      additionalProperties: false
+    ScopeConflictGroup:
+      type: object
+      description: All competing sides of one `claimKey` inside one scope.
+      required: [scopeId, claimKey, candidates, detectedAt]
+      properties:
+        scopeId:
+          type: string
+        claimKey:
+          type: string
+        candidates:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConflictCandidate"
+        detectedAt:
+          type: integer
+          description: Engine clock at detection time.
+      additionalProperties: false
+    ScopeConflictsResult:
+      type: object
+      required: [success, scopeId, conflicts]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scopeId:
+          type: string
+        conflicts:
+          type: array
+          description: One group per conflicting claim key, in `claimKey` order; empty when the scope has no contradictions.
+          items:
+            $ref: "#/components/schemas/ScopeConflictGroup"
+      additionalProperties: false
+    ResolveConflictRequest:
+      type: object
+      description: Body for `POST /v1/conflicts/resolve`. The reason is signed into every retraction and approval audit entry.
+      required: [claimKey, action, reason]
+      properties:
+        scope:
+          type: string
+          description: Scope id or alias; defaults to the daemon's default scope. `scope_id` is accepted as an alias.
+        claimKey:
+          type: string
+          description: The claim key whose sides disagree, exactly as reported by `GET /v1/conflicts`.
+        action:
+          $ref: "#/components/schemas/ConflictResolutionAction"
+        winnerBeliefId:
+          type: string
+          description: Belief id that wins the claim; required for `accept_winner`, ignored by `retract_both` (`winner_belief_id` and `winner` accepted).
+        reason:
+          type: string
+          minLength: 3
+          maxLength: 1000
+          description: Why this resolution is correct. 3–1000 characters after trimming.
+      additionalProperties: false
+    ConflictResolutionResult:
+      type: object
+      description: What the resolution did, as signed by the curator principal.
+      required: [scopeId, claimKey, action, retractedBeliefIds]
+      properties:
+        scopeId:
+          type: string
+        claimKey:
+          type: string
+        action:
+          $ref: "#/components/schemas/ConflictResolutionAction"
+        winnerBeliefId:
+          type: string
+        retractedBeliefIds:
+          type: array
+          description: Beliefs withdrawn by this resolution, including every descendant the engine's cascade withdrew.
+          items:
+            type: string
+        approvedBeliefId:
+          type: string
+          description: The promoted belief when the resolution ends with a side in `accepted` standing.
+      additionalProperties: false
+    ResolveConflictResult:
+      type: object
+      required: [success, result]
+      properties:
+        success:
+          type: boolean
+          const: true
+        result:
+          $ref: "#/components/schemas/ConflictResolutionResult"
+      additionalProperties: false
+    EntityTimelineEvent:
+      type: object
+      description: |
+        One point on an entity's timeline. `timestamp` is the sort key and the
+        event clock — the stated `validAt` when the record has one, else its
+        `recordedAt` — so a retro-active statement is visibly recorded later
+        than it is valid.
+      required: [kind, id, timestamp, recordedAt, title, summary]
+      properties:
+        kind:
+          type: string
+          enum: [evidence, belief, relation]
+        id:
+          type: string
+        timestamp:
+          type: integer
+        validAt:
+          type: integer
+        invalidAt:
+          type: integer
+        recordedAt:
+          type: integer
+          description: Ledger clock — when this record entered the store.
+        expiredAt:
+          type: integer
+        title:
+          type: string
+        summary:
+          type: string
+          description: Collapsed single-paragraph gist, truncated to 240 characters.
+        standing:
+          $ref: "#/components/schemas/Standing"
+        predicate:
+          type: string
+          description: "Relation predicate, on `kind: relation` events."
+        targetEntityName:
+          type: string
+          description: "The other end of the relation, on `kind: relation` events."
+        sourceUri:
+          type: string
+        quotes:
+          type: array
+          items:
+            type: object
+            required: [evidenceId, quote]
+            properties:
+              evidenceId:
+                type: string
+              quote:
+                type: string
+            additionalProperties: false
+      additionalProperties: false
+    EntityTimelineEntity:
+      type: object
+      description: The resolved entity a timeline belongs to.
+      required: [id, name, normalizedName, aliases]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        normalizedName:
+          type: string
+        kind:
+          type: string
+        aliases:
+          type: array
+          items:
+            type: string
+      additionalProperties: false
+    EntityTimelineResult:
+      type: object
+      required: [scopeId, entity, events]
+      properties:
+        scopeId:
+          type: string
+        entity:
+          $ref: "#/components/schemas/EntityTimelineEntity"
+        events:
+          type: array
+          description: Ordered by `timestamp`, capped by `limit`.
+          items:
+            $ref: "#/components/schemas/EntityTimelineEvent"
+      additionalProperties: false
+    EntityTimelineEnvelope:
+      type: object
+      required: [success, timeline]
+      properties:
+        success:
+          type: boolean
+          const: true
+        timeline:
+          $ref: "#/components/schemas/EntityTimelineResult"
+      additionalProperties: false
+    PruneRequest:
+      type: object
+      description: |
+        Body for `POST /v1/prune`. Every field is optional; dropping all of them
+        runs a real sweep of the default scope at the current clock.
+      properties:
+        scope:
+          type: string
+          description: Scope id or alias; defaults to the daemon's default scope. `scope_id` is accepted as an alias.
+        now:
+          type: integer
+          description: Reference epoch-ms instant for the sweep; defaults to the engine clock.
+        taskTtlMs:
+          type: integer
+          minimum: 0
+          description: Relative lifetime applied to `task`-kind beliefs, measured from `recordedAt` (`task_ttl_ms` accepted).
+        limit:
+          type: integer
+          minimum: 1
+          description: Maximum ids expired per record type.
+        dryRun:
+          type: boolean
+          default: false
+          description: Return the decision set and mutate nothing (`dry_run` accepted).
+        hardForget:
+          type: boolean
+          default: false
+          description: Forget expired evidence instead of merely retracting it, so the deleted value is tombstoned and never re-ingestible (`hard_forget` accepted).
+      additionalProperties: false
+    PruneReport:
+      type: object
+      description: Accountable sweep report — what was scanned, what the rules expired and what this call actually retracted.
+      required:
+        [scopeId, now, dryRun, scannedEvidence, scannedBeliefs, expiredEvidenceIds, expiredBeliefIds, pinnedSkipped, prunedEvidenceCount, prunedBeliefCount]
+      properties:
+        scopeId:
+          type: string
+        now:
+          type: integer
+          description: Reference instant the sweep used.
+        dryRun:
+          type: boolean
+        scannedEvidence:
+          type: integer
+          description: Active evidence rows visited.
+        scannedBeliefs:
+          type: integer
+          description: Active (non-retracted, non-superseded) beliefs visited.
+        expiredEvidenceIds:
+          type: array
+          description: Evidence ids the rules expired, in scan order (capped by `limit`).
+          items:
+            type: string
+        expiredBeliefIds:
+          type: array
+          description: Belief ids the rules expired, in scan order (capped by `limit`).
+          items:
+            type: string
+        pinnedSkipped:
+          type: integer
+          description: Records the rules would have expired but that pinning protected.
+        prunedEvidenceCount:
+          type: integer
+          description: Evidence rows actually retracted by this call (`0` for a dry run).
+        prunedBeliefCount:
+          type: integer
+          description: Beliefs actually forgotten by this call (`0` for a dry run).
+      additionalProperties: false
+    PruneResult:
+      type: object
+      required: [success, report]
+      properties:
+        success:
+          type: boolean
+          const: true
+        report:
+          $ref: "#/components/schemas/PruneReport"
+      additionalProperties: false
+    WebhookEventType:
+      type: string
+      enum: [watch.delta, conflict.detected, sync.completed, sync.failed]
+      description: |
+        The event families a webhook can subscribe to: a Watch delta, a newly
+        detected contradiction, a completed sync and a failed sync.
+    Webhook:
+      type: object
+      description: |
+        A configured endpoint as the daemon projects it. The plaintext secret
+        and its ciphertext columns are absent; only `hasSecret` reveals that a
+        signing key exists. Delivery failures are recorded, never retried
+        forever: a failing endpoint keeps `consecutiveFailures` rising.
+      required:
+        [id, scopeId, name, url, events, enabled, hasSecret, consecutiveFailures, createdAt]
+      properties:
+        id:
+          type: string
+          description: Endpoint id (`whk_…`).
+        scopeId:
+          type: string
+        name:
+          type: string
+        url:
+          type: string
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/WebhookEventType"
+        enabled:
+          type: boolean
+          description: A disabled endpoint never receives a delivery.
+        hasSecret:
+          type: boolean
+          description: True when an HMAC signing secret is stored. The secret itself is never returned.
+        lastDeliveredAt:
+          type: integer
+        lastStatus:
+          type: string
+          enum: [ok, error]
+        lastError:
+          type: string
+        consecutiveFailures:
+          type: integer
+        createdAt:
+          type: integer
+      additionalProperties: false
+    WebhookListResult:
+      type: object
+      required: [success, scopeId, webhooks]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scopeId:
+          type: [string, "null"]
+          description: The resolved scope filter, or `null` when the whole readable set was listed.
+        webhooks:
+          type: array
+          items:
+            $ref: "#/components/schemas/Webhook"
+      additionalProperties: false
+    WebhookCreateRequest:
+      type: object
+      description: |
+        Body for `POST /v1/webhooks`. `url` is required and SSRF-guarded
+        (loopback, RFC1918 and link-local targets are rejected unless the
+        operator enabled private webhooks). `secret` is encrypted at rest and
+        used as the HMAC key of every delivery.
+      required: [url]
+      properties:
+        scope:
+          type: string
+          description: Scope id or alias; defaults to the daemon's default scope. `scope_id` is accepted as an alias.
+        url:
+          type: string
+          format: uri
+          description: HTTPS endpoint that will receive signed deliveries.
+        name:
+          type: string
+          description: Human label for the endpoint.
+        secret:
+          type: string
+          description: HMAC signing secret, encrypted at rest and never echoed.
+        events:
+          type: array
+          description: Subscribed event types; defaults to every supported type.
+          items:
+            $ref: "#/components/schemas/WebhookEventType"
+        enabled:
+          type: boolean
+          default: true
+      additionalProperties: false
+    WebhookUpdateRequest:
+      type: object
+      description: |
+        Body for `PATCH /v1/webhooks/{id}`. Any subset may be supplied;
+        `secret: null` clears the stored signing key while omitting `secret`
+        leaves it untouched.
+      properties:
+        name:
+          type: string
+        url:
+          type: string
+          format: uri
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/WebhookEventType"
+        secret:
+          type: [string, "null"]
+          description: New signing secret, or `null` to clear it.
+        enabled:
+          type: boolean
+      additionalProperties: false
+    WebhookResult:
+      type: object
+      required: [success, webhook]
+      properties:
+        success:
+          type: boolean
+          const: true
+        webhook:
+          $ref: "#/components/schemas/Webhook"
+      additionalProperties: false
+    WebhookDeleteResult:
+      type: object
+      required: [success, deleted, id]
+      properties:
+        success:
+          type: boolean
+          const: true
+        deleted:
+          type: boolean
+          const: true
+        id:
+          type: string
+      additionalProperties: false
+    WebhookDeliveryResult:
+      type: object
+      description: Outcome of delivering one event to one endpoint, after any retries.
+      required: [webhookId, deliveryId, ok, attempts, durationMs]
+      properties:
+        webhookId:
+          type: string
+        deliveryId:
+          type: string
+        ok:
+          type: boolean
+        attempts:
+          type: integer
+          description: Attempts made, including the first one. A test ping is a single attempt.
+        statusCode:
+          type: integer
+          description: Upstream HTTP status, when the endpoint answered.
+        error:
+          type: string
+          description: Transport or upstream failure, secrets scrubbed.
+        durationMs:
+          type: integer
+      additionalProperties: false
+    WebhookTestResult:
+      type: object
+      description: |
+        Outcome of `POST /v1/webhooks/{id}/test`. `delivered: false` is a `200`
+        with a plain-language `message` when the endpoint is disabled or does
+        not subscribe to `watch.delta`; no retry is attempted either way, so an
+        operator probe never becomes a retry storm.
+      required: [success, delivered]
+      properties:
+        success:
+          type: boolean
+          const: true
+        delivered:
+          type: boolean
+        message:
+          type: string
+          description: Why nothing was delivered, when `delivered` is false.
+        delivery:
+          $ref: "#/components/schemas/WebhookDeliveryResult"
       additionalProperties: false

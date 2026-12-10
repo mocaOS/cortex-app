@@ -1,6 +1,6 @@
 ---
 title: Git and folder feeding
-description: Turn a repository or a Markdown vault into signed, incrementally synced evidence — GitHub, GitLab and Gitea (cloud or self-hosted), Markdown folders, and opt-in connector plugins such as Paperless-ngx, with automatic retraction when content disappears.
+description: Turn a repository or a Markdown vault into signed, incrementally synced evidence — GitHub, GitLab and Gitea (cloud or self-hosted), Markdown folders, and nine built-in opt-in connectors (Paperless-ngx, web crawl, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint, YouTube), with automatic retraction when content disappears.
 ---
 
 Feeders are how existing knowledge enters Cortex without a human retyping it.
@@ -103,15 +103,32 @@ State lives at `<root>/.cortex/folder-feeder.json`. Add `--work-orders` to enque
 
 ## Document systems — connector plugins
 
-A document system that is not a filesystem or a forge arrives through a connector
-plugin: a small, dependency-free `ConnectorPlugin<TConfig>` with a declared config
-schema, a verify step and an incremental `fetchDelta` stream. Plugins are opt-in
-and cost zero bytes of RAM and zero startup ms when unused.
+A document or team system that is not a filesystem or a forge arrives through a
+connector plugin: a small, dependency-free `ConnectorPlugin<TConfig>` with a
+declared config schema, a verify step and an incremental `fetchDelta` stream.
+Plugins are opt-in per source and cost zero bytes of RAM and zero startup ms
+while unused, so the baseline engine carries no ingesting code it never runs.
 
-The first built-in connector is **Paperless-ngx**:
+Nine connectors ship built in, all zero-dependency:
+
+| Connector (`pluginId`) | What it ingests | Provenance scheme |
+| --- | --- | --- |
+| `paperless-ngx` | documents with correspondents, types, tags and the upstream creation date as `validAt` | `paperless://` |
+| `web-crawl` | seeded pages, sitemaps and same-origin documents as clean Markdown, with SSRF protection and incremental re-crawls | canonical page URL |
+| `webdav` | folders from any WebDAV server — Nextcloud, ownCloud, Synology, QNAP, Koofr, pCloud, Hetzner, Seafile, rclone and more — with ETag-aware skipping | `webdav://<host>/<path>` |
+| `nextcloud` | selected Nextcloud folders over WebDAV with an app password | `nextcloud://` |
+| `dropbox` | selected Dropbox folders via the native incremental change feed | `dropbox://` |
+| `gdrive` | shared Google Drive folders via a service account; Docs, Sheets and Slides export to Markdown, CSV and text | `gdrive://` |
+| `onedrive` | OneDrive folders tracked by the Microsoft Graph delta feed | `onedrive://` |
+| `sharepoint` | SharePoint document libraries with app-only Graph access, no user sign-in | `sharepoint://` |
+| `youtube` | videos, playlists and channels as timestamped transcripts | `youtube://` |
+
+Discover the live catalogue and each config schema instead of memorising it; the
+response is generated from the registered plugins, so it is always the truth the
+daemon will use:
 
 ```bash
-# discover the plugin and its config schema
+# every installed plugin, its label and its config schema
 curl -s http://127.0.0.1:8787/v1/connectors | jq
 
 # verify a URL and a read-only API token before saving anything
@@ -120,15 +137,21 @@ curl -s -X POST http://127.0.0.1:8787/v1/connectors/paperless-ngx/verify \
   -d '{"config":{"baseUrl":"https://paperless.example"},"secrets":{"token":"…"}}'
 ```
 
-A Paperless-ngx sync queries `GET /api/documents/?modified__gt=<cursor>` in pages,
-writes each document as `<title>` plus a correspondent/type/tags/date header, stamps
-the upstream created date as `validAt`, and reconciles full ids afterwards: a
-document deleted or untagged in Paperless is retracted by its exact source URI (a
-scoped `forget`, never a substring prefix that could clobber a neighbouring id),
-tombstones included. The same abort, unlock and exponential
-backoff rules as the Git connections apply. See the
-[REST API guide](/guides/rest-api#connector-plugins) for the routes and the config
-fields.
+A sync emits `upsert` and `delete` events; the engine retracts a removed item by
+its exact source URI (a scoped `forget`, never a substring prefix that could
+clobber a neighbouring id), tombstones included. The same abort, unlock and
+exponential backoff rules as the Git connections apply: `POST
+/v1/sources/connectors/:id/abort` stops an in-flight run without advancing the
+cursor.
+
+Every connector writes through `WriteGateway`, so deterministic hashes, Ed25519
+signatures, scope isolation and deletion cascades hold for connector knowledge
+exactly as for a manual `record`. A Paperless-ngx sync, for example, pages
+`GET /api/documents/?ordering=modified&page_size=100&modified__gt=<cursor>`,
+resolves correspondent, type and tag names into structured metadata plus a
+Markdown header, stamps the Paperless created date as `validAt`, and reconciles
+full ids afterwards. See the [REST API guide](/guides/rest-api#connector-plugins)
+for the routes, config fields and the generic `connector_sources` table.
 
 ## What a chunk is
 

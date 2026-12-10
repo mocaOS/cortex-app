@@ -110,6 +110,11 @@ async function ask(cortex: CortexClientInterface, question: string) {
 | `verifyGitSource()` / `browseGitRepos()` / `listGitSources()` / `connectGitSource()` / `updateGitSource()` / `syncGitSource()` / `abortGitSource()` / `deleteGitSource()` | in-process | `POST /v1/sources/git/verify`, `POST /v1/sources/git/browse`, `GET\|POST /v1/sources/git`, `PATCH\|DELETE /v1/sources/git/{id}`, `POST /v1/sources/git/{id}/sync`, `POST /v1/sources/git/{id}/abort` |
 | `listConnectors()` / `verifyConnector()` / `listConnectorSources()` / `connectConnectorSource()` / `updateConnectorSource()` / `syncConnectorSource()` / `abortConnectorSource()` / `deleteConnectorSource()` | in-process | `GET /v1/connectors`, `POST /v1/connectors/{pluginId}/verify`, `GET\|POST /v1/sources/connectors`, `PATCH\|DELETE /v1/sources/connectors/{id}`, `POST /v1/sources/connectors/{id}/sync`, `POST /v1/sources/connectors/{id}/abort` |
 | `listPages()` / `createPage()` / `getPage()` / `patchPage()` / `pageFreshness()` | in-process | `GET\|POST /v1/pages`, `GET\|PATCH /v1/pages/{slug}`, `GET /v1/pages/{slug}/freshness` |
+| `enrichScope()` / `enrichStatus()` / `abortEnrich()` / `reembedStatus()` / `abortReembed()` | remote only | `POST\|GET /v1/enrich`, `POST /v1/enrich/abort`, `GET /v1/reembed/status`, `POST /v1/reembed/abort` |
+| `reembedScope()` | in-process | `POST /v1/reembed` |
+| `listConflicts()` / `resolveConflict()` / `entityTimeline()` / `pruneExpired()` | in-process | `GET /v1/conflicts`, `POST /v1/conflicts/resolve`, `GET /v1/graph/entity/{id}/timeline`, `POST /v1/prune` |
+| `issueDeletionCertificate()` / `verifyDeletionCertificate()` | in-process | `GET /v1/audit/deletion-certificate/{tombstoneId}`, `POST /v1/audit/deletion-certificate/verify` |
+| `listWebhooks()` / `createWebhook()` / `updateWebhook()` / `deleteWebhook()` / `testWebhook()` | remote only (admin surface) | `GET\|POST /v1/webhooks`, `PATCH\|DELETE /v1/webhooks/{id}`, `POST /v1/webhooks/{id}/test` |
 | `compileSkill()` | in-process | `GET /v1/skills/compile` |
 | `listScopes()` / `createScope()` / `updateScope()` | in-process | `GET /v1/scopes`, `POST /v1/scopes`, `PATCH /v1/scopes/{id}` |
 | `listWatches()` / `createWatch()` | in-process | `GET /v1/watch`, `POST /v1/watch` |
@@ -120,7 +125,17 @@ async function ask(cortex: CortexClientInterface, question: string) {
 Record accepts an optional `media` payload — `{ mimeType, dataBase64?, uri?,
 caption?, sha256? }` — stored encrypted with the evidence. `recall({ rerank:
 true })` opts into a cross-encoder rerank when the server has one and reports
-`stats.reranked` and `stats.rerankMs`.
+`stats.reranked` and `stats.rerankMs`. `enrichScope({ profile: "fast" })` selects
+the throughput profile (12-chunk / 14k-character windows with automatic Auto-KG
+scaffolding retirement); `abortEnrich()` and `abortReembed()` stop a running job
+by scope or job id, and a stopped job settles `cancelled` rather than failed.
+
+`resolveConflict()` is a signed curator act that needs a `reason` of 3–1000
+characters plus `action: "accept_winner"` (with `winnerBeliefId`) or
+`"retract_both"`; `pruneExpired({ dryRun: true })` returns the identical decision
+set while mutating nothing; `issueDeletionCertificate(tombstoneId)` returns the
+signed receipt and its Markdown, and `verifyDeletionCertificate(cert,
+expectedPublicKeyPem?)` checks it offline with an optional pinned issuer key.
 
 Embedded clients additionally expose `createIntent()`, `listIntents()`,
 `createHandoff()`, `listHandoffs()`, `exportMarkdown()`, `exportSync()`,

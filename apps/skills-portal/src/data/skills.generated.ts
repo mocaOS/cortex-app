@@ -40,7 +40,7 @@ export const skills: Skill[] = [
   {
     slug: "mcp",
     name: "mcp",
-    description: "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its source and page tools, exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, Paperless-ngx and connector plugins, files, imports, knowledge outputs), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.",
+    description: "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its source, page, conflict, timeline, deletion-certificate and prune tools, exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, the nine built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.",
     version: "2.0.0",
     category: "core",
     status: "active",
@@ -50,7 +50,7 @@ export const skills: Skill[] = [
   {
     slug: "setup",
     name: "setup",
-    description: "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, Paperless-ngx and connector plugins, files, memory imports, MCP/SDK bridges, knowledge outputs), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
+    description: "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, nine built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph, plus Fast Tier D and enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
     version: "2.0.0",
     category: "core",
     status: "active",
@@ -218,7 +218,7 @@ export const catalogueMeta = {
   active: 16,
   archived: 4,
   files: 21,
-  bytes: 314394,
+  bytes: 326311,
 } as const;
 
 export const skillCounts = {

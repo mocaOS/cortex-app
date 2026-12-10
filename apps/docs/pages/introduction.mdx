@@ -42,7 +42,8 @@ never as a baseline tax.
 | --- | --- | --- |
 | Tier B / C / D | one GPU rerank hop, dense vectors, or parallel LLM graph enrichment, each only when its role endpoint is configured | the process, the SQLite schema, the signed evidence and every existing record |
 | A Git forge (GitHub, GitLab, Gitea) | a shallow clone plus a connection row, on a cadence you set | recall, the graph readers and every scope that is not that connection's |
-| A connector plugin (for example Paperless-ngx) | one `connector_sources` row and the plugin's own fetch loop | the engine, the schema and every prior derivation — an unused plugin costs zero bytes of RAM and zero startup ms |
+| Any of the nine built-in connectors (Paperless-ngx, web crawl, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint, YouTube) | one `connector_sources` row and that plugin's own fetch loop | the engine, the schema and every prior derivation — all nine ship built in, are opt-in per source, and cost zero bytes of RAM and zero startup ms while unused |
+| A background LLM pass or vector backfill | one `enrich`/`reembed` job you start, stop or retry | every existing record and the readable graph — jobs are incremental, resumable and abortable |
 
 Every connector and forge writes through the same `WriteGateway` door
 (`recordEvidence` / `recordEvidenceBatch`, with retraction through
@@ -58,11 +59,16 @@ The current shape in one table; each row links to the page that documents it end
 | Primitive | What it does | Where |
 | --- | --- | --- |
 | Multi-forge Git | GitHub, GitLab and Gitea — cloud or self-hosted LAN over `http://`/`https://`; least-privilege PATs, GitLab subgroups, optional wiki ingestion, abort/unlock and Code-as-Graph for `.ts/.js/.py/.go/.rs` | [Git and folder feeding](/examples/git-and-folder-feeding), [REST API](/guides/rest-api) |
-| Connector plugins | `ConnectorPlugin<TConfig>`, schema-driven discovery at `GET /v1/connectors`, and the built-in Paperless-ngx connector with incremental `modified__gt` sync, `validAt` and deletion/untag retraction | [REST API](/guides/rest-api) |
+| Connector plugins | nine built-in, zero-dependency connectors — Paperless-ngx, web crawl, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint and YouTube — behind one `ConnectorPlugin<TConfig>` contract, with live schema discovery at `GET /v1/connectors` | [Git and folder feeding](/examples/git-and-folder-feeding), [REST API](/guides/rest-api) |
 | Living knowledge pages | versioned, section-level pages compiled from beliefs, with a freshness report per page | [REST API](/guides/rest-api) |
 | Traceable skills | `cortex compile-skill` turns a scope's beliefs into a signed `SKILL.md` with citations | [CLI reference](/guides/cli) |
 | Scope ontology | a per-scope typed entity/edge vocabulary enforced on every LLM relation write | [REST API](/guides/rest-api) |
-| Importers | `cortex import-cogx` and `cortex import-mem0` bring a COGX archive or a Mem0 export in as signed evidence | [CLI reference](/guides/cli) |
+| Deletion certificates | `cortex deletion-cert` issues a portable, signed, content-free receipt for one tombstone; `verify-cert` checks it offline with zero database access | [CLI reference](/guides/cli), [REST API](/guides/rest-api) |
+| Conflict resolution | open contradictions listed with both sides' provenance and resolved as a signed curator act that retracts the losers | [REST API](/guides/rest-api), [CLI reference](/guides/cli) |
+| Bi-temporal entity timeline | every evidence mention, belief and relation for one entity, in event time plus the ledger clock | [REST API](/guides/rest-api) |
+| TTL and pinning | accountable `cortex prune` sweep that expires records past their declared lifetime and exempts pinned ones, via supersede or a hard forget | [CLI reference](/guides/cli), [REST API](/guides/rest-api) |
+| Importers | COGX, Mem0, Letta MemFS, OpenClaw wiki and OKF v0.2 vaults arrive as signed evidence | [CLI reference](/guides/cli) |
+| Signed watch webhooks | opt-in HMAC-signed push for `watch.delta`, `conflict.detected`, `sync.completed` and `sync.failed` | [REST API](/guides/rest-api) |
 | Framework bridges | Python drop-ins for OpenAI Agents, LangGraph, LiteLLM, CrewAI and Pydantic AI | [SDK](/guides/sdk) |
 
 ## Architecture
@@ -170,7 +176,7 @@ The scope is as deliberate as the feature list.
 - **No server-side generative model is required.** With no endpoint configured, the engine opens zero sockets. Compilation is work your agents do, priced on your terms and stamped on every belief as `builder.model` + `builder.endpoint`.
 - **No silent overwrite.** Beliefs are superseded, contested or retracted; history stays queryable and dissent stays visible.
 - **No confident guess.** An empty scope returns `status: "nothing_known"` with a reason code, not a low-similarity hallucination.
-- **No app host.** Builders vibecode around the API; the eight composable tools (plus four daemon-side self-configuration tools) are the whole runtime surface.
+- **No app host.** Builders vibecode around the API; the eight composable tools, plus eight daemon-side tools (four self-configuration, four memory-governance), are the whole runtime surface.
 
 ## Where to go next
 

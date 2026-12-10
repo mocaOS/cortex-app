@@ -490,9 +490,8 @@ self-edit: `/mcp/SKILL.md`.
    a **least-privilege PAT** carrying only the scopes in the menu below. Say it plainly:
    `read_user` / *User: Read* is **never** required.
 4. **A connector plugin:** read the `configSchema` you fetched in Step 1 and ask for each
-   field marked `required: true`, offering the optional filters as one question. For
-   Paperless-ngx: instance URL, a read-only API token, and optional
-   tag/correspondent/document-type/storage-path id filters.
+   field marked `required: true`, offering the optional filters as one question. The nine
+   built-in connectors and their per-plugin checklists are in the connectable menu below.
 
 ### The connectable menu — answer "what can be connected?" from here
 
@@ -511,13 +510,28 @@ self-edit: `/mcp/SKILL.md`.
    `cortex_sources({ action: "git_sync", id })`, and `cortex_sources({ action: "git_abort", id })`
    when a sync sticks. HTTP equivalents: `POST /v1/sources/git/verify|browse`,
    `POST /v1/sources/git`, `POST /v1/sources/git/:id/sync|abort`, `GET|PATCH|DELETE /v1/sources/git*`.
-2. **Connector plugins: Paperless-ngx built in, third-party on the same contract.** The catalog
-   is live, so never hard-code a form: `cortex_sources({ action: "catalog" })` →
-   `GET /v1/connectors`. Paperless-ngx (`pluginId: "paperless-ngx"`) takes `baseUrl`, a
-   read-only API `token` (sent as `Authorization: Token <token>`), and optional `tagIds`,
-   `correspondentIds`, `documentTypeIds`, `storagePathIds`; it syncs incrementally on
-   `modified__gt`, keeps bi-temporal `validAt` from the document date, and retracts deleted or
-   untagged documents automatically. MCP flow:
+2. **Connector plugins: nine built in, third-party on the same contract.** The catalog is live,
+   so never hard-code a form: `cortex_sources({ action: "catalog" })` → `GET /v1/connectors`
+   gives each plugin's `configSchema` — ask for every `required: true` field and offer the
+   optional filters as one question. The nine shipped plugins and their short checklists:
+
+   | Plugin (`id`) | Ask the user for |
+   |---|---|
+   | **Paperless-ngx** (`paperless-ngx`) | instance URL + read-only API token, plus optional tag / correspondent / document-type / storage-path id filters |
+   | **Web Import & Crawler** (`web-crawl`) | seed URLs, plus optional sitemap URL, crawl depth / max pages, and include / exclude URL prefixes |
+   | **WebDAV Sync** (`webdav`) | WebDAV URL, plus optional folders and username + password — Synology, QNAP, ownCloud, Koofr, Hetzner, Seafile, MagentaCLOUD, rclone, dufs |
+   | **Nextcloud Sync** (`nextcloud`) | Nextcloud URL + username + App Password, plus optional folders |
+   | **Dropbox Sync** (`dropbox`) | folders, plus an access token (or a PKCE refresh token + app key) |
+   | **Google Drive Sync** (`gdrive`) | a Service Account JSON key (zero OAuth consent), plus optional shared folder IDs |
+   | **OneDrive Sync** (`onedrive`) | folders, plus an access token (or a public-client refresh token + client ID) |
+   | **SharePoint Sync** (`sharepoint`) | tenant ID + client ID + client secret + site URL, plus optional drive names |
+   | **YouTube Transcriber** (`youtube`) | video, playlist or channel URLs / `@handle`, plus caption languages |
+
+   Every connector syncs incrementally, keeps the source date as bi-temporal `validAt`, encrypts
+   secrets AES-256-GCM at rest, and retracts documents removed upstream. Paperless-ngx
+   (`pluginId: "paperless-ngx"`) is the reference: `baseUrl`, a read-only `token` (sent as
+   `Authorization: Token <token>`), and optional `tagIds`, `correspondentIds`,
+   `documentTypeIds`, `storagePathIds`. MCP flow:
    `cortex_sources({ action: "connector_verify", pluginId, config, secrets })` →
    `connector_connect` → `connector_sync`. HTTP: `POST /v1/connectors/:pluginId/verify`,
    `GET|POST /v1/sources/connectors`, `POST /v1/sources/connectors/:id/sync|abort`.
@@ -528,12 +542,16 @@ self-edit: `/mcp/SKILL.md`.
    `ingest-git`), and the opt-in `autoSeedRepo: true` cold-repo seed in the Pi and OpenCode
    adapters.
 4. **Memory imports and migrations.** `cortex import-cogx <dir>` (COGX 0.2),
-   `cortex import-mem0 <file>` (Mem0 JSON export), `cortex import-v1` (Cortex v1 library).
+   `cortex import-mem0 <file>` (Mem0 JSON export), `cortex import-v1` (Cortex v1 library),
+   `cortex import-letta <dir>` (Letta MemFS), `cortex import-openclaw <dir>` (OpenClaw
+   `memory-wiki`, retracted claims tombstoned), and `cortex import-okf <dir>` (OKF v0.2 vault).
 5. **Harnesses, MCP and SDKs.** `cortex-mcp` for the eight canonical tools over stdio or HTTP;
    the daemon's `/mcp` for the same store plus `cortex_sources`, `cortex_pages`,
-   `cortex_compile_skill` and `cortex_scope_ontology`; `@mocaos/cortex-client` (Vercel AI SDK
+   `cortex_compile_skill`, `cortex_scope_ontology`, `cortex_conflicts`, `cortex_entity_timeline`,
+   `cortex_deletion_cert` and `cortex_prune`; `@mocaos/cortex-client` (Vercel AI SDK
    `createCortexTools`) and `mocaos-cortex` (OpenAI Agents, LangGraph, LiteLLM, CrewAI,
-   Pydantic AI drop-ins).
+   Pydantic AI drop-ins). Signed Watch webhooks (`GET|POST /v1/webhooks`) push `watch.delta`,
+   `conflict.detected`, `sync.completed` and `sync.failed` events with an HMAC-SHA256 signature.
 6. **Knowledge outputs and policy.** Living Knowledge Pages (`cortex_pages`, `/v1/pages`,
    `PATCH /v1/pages/:slug`), traceable `SKILL.md` compilation (`cortex_compile_skill`,
    `cortex compile-skill`, `GET /v1/skills/compile`), per-scope `ScopeOntology`
@@ -609,7 +627,8 @@ escalated 116 (`41.4%`) to at most **3 Heavy LLM calls** on escalated queries on
   `0.0 → 61.8%`, and an enriched graph of 10,005 beliefs and 156 community summaries. It pays
   in background ingest tokens (≈3.3M in / 1.8M out for the whole 280-query run) and a heavier
   escalated tail (`p95 4147.2 ms`), never in a rewritten corpus: `POST /v1/enrich` runs after
-  the write commits and is safe to kill.
+  the write commits and is safe to kill. A `profile: "fast"` packs about 12 adjacent chunks into
+  one call, and `POST /v1/enrich/abort` cancels a run in flight.
 
 Downgrading is unsetting a variable. Vectors stay under their `embedder_id`, enrichment keeps
 its claim sets, and the affected arm reports `skipped` — so a later re-upgrade is instant.

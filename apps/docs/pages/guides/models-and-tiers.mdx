@@ -102,6 +102,15 @@ contribute no dense candidate. `CORTEX_EMBED_CONCURRENCY` (default `4`, clamped
 `capabilities.embeddings.concurrency`. A second `POST` while a job is running
 returns the same job with `alreadyRunning: true`, so the click is safe to repeat.
 
+A backfill is resilient by construction: a batch whose embed call fails is
+bisected down to single items, so one oversized or poisoned chunk can never mark
+its healthy neighbours failed. A single item gets one retry and, when its text
+exceeds the safe per-item ceiling, a context-window-safe truncated fallback before
+it is finally counted failed. `POST /v1/reembed/abort` stops a running job by
+`jobId` or `scope`; whatever committed stays committed and the job settles
+`cancelled`, so a later start resumes from the incremental state rather than
+re-billing embedded rows.
+
 ## Tier D — Full stack: parallel 3-phase LLM graph
 
 `CORTEX_INGEST_MODEL=<model>` plus `CORTEX_INGEST_CONCURRENCY` turns on graph
@@ -150,6 +159,29 @@ resume at any point:
    least one evidence per member claim, and MemoRepair lineage (predecessor
    digest id plus the edge delta that triggered the rebuild), so a later cascade
    withdraws or rebuilds exactly that digest from surviving support.
+
+### Fast profile and abort
+
+`POST /v1/enrich` accepts `profile: "fast"`, the throughput profile. It packs up
+to 12 consecutive chunks of one document — roughly a 14k-character window — into
+a single extraction call and asks for compact typed entities, canonical relations
+and verbatim-quoted claims instead of verbose per-chunk rewrites. The default
+`profile: "full"` keeps the historical per-chunk pacing (2 chunks and a
+3.6k-character window per call); an explicit `chunksPerCall` (1–24) always wins
+over either default.
+
+On the fast profile, stale Auto-KG scaffolding is retired automatically once Tier
+D typed entities and relations cover the scope: the `kind: "auto"` entities and
+`co_occurs` relations that existed only to make a Tier A/B graph readable are
+pruned. Curated and LLM-typed entities and relations are never touched, and no
+evidence or belief is written during the cleanup. `retireAutoScaffolding: false`
+opts out on the fast profile; `true` opts in on the full profile.
+
+`POST /v1/enrich/abort` stops a running job by `jobId` or `scope`. An idle daemon
+answers `aborted: false` rather than an error, so a stop button is always safe to
+press; a stopped job settles `cancelled`, keeps whatever committed, and a fresh
+start resumes from the incremental `enrichment_state` state. Unchanged chunks are
+never re-billed.
 
 **Claim-set provenance conservation.** Entities and relations store their support
 as a claim set, not one parent. `forget()` — or a document update superseding a

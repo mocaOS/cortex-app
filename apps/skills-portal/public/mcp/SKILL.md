@@ -1,7 +1,7 @@
 ---
 name: mcp
 version: "2.0.0"
-description: Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its source and page tools, exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, Paperless-ngx and connector plugins, files, imports, knowledge outputs), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.
+description: Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its source, page, conflict, timeline, deletion-certificate and prune tools, exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, the nine built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.
 category: core
 status: active
 license: Apache-2.0
@@ -18,7 +18,7 @@ cold-start failure:
 |---|---|---|---|
 | **Canonical** `@mocaos/cortex-mcp` | `cortex-mcp --transport stdio --db <path>` (or `--transport http --port <port>`) | the **8** tools below, alphabetical | `2026-07-28` primary; `2025-11-25` / `2025-06-18` handshake fallback |
 | **Hub** `@mocaos/cortex-hub` | `POST https://<hub>/mcp` with `X-API-Key` | the same **8** tools | same `2026-07-28` contract |
-| **Daemon convenience** `cortex serve` | `POST http://127.0.0.1:8787/mcp` | **12** legacy tools, plus the four operator tools `cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology` on current daemons | legacy JSON-RPC `initialize` → `tools/list` → `tools/call`, text content only |
+| **Daemon convenience** `cortex serve` | `POST http://127.0.0.1:8787/mcp` | **12** legacy tools, plus **eight** operator tools on current daemons: `cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`, `cortex_conflicts`, `cortex_entity_timeline`, `cortex_deletion_cert`, `cortex_prune` | legacy JSON-RPC `initialize` → `tools/list` → `tools/call`, text content only |
 
 The canonical server embeds the engine: it opens the SQLite database itself, so there is no
 HTTP hop, no `CORTEX_URL` and no API key. The daemon endpoint is the zero-install bridge in
@@ -54,10 +54,11 @@ front of the same database when you already run `cortex serve`.
 8. **`cortex_forget` takes one target, not a `target` object.** Set exactly one of
    `claim_key`, `evidence_id`, `belief_id` or `value`, plus a mandatory `reason`.
 9. **Connecting sources is a daemon operation, not a canonical tool.** Git forges, connector
-   plugins and knowledge outputs live on the daemon's four operator tools
-   (`cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`) and on
-   `/v1/*` routes. The canonical eight stay the memory verbs; do not look for `cortex_sources`
-   on `@mocaos/cortex-mcp`.
+   plugins and knowledge outputs live on the daemon's operator tools (`cortex_sources`,
+   `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`, `cortex_conflicts`,
+   `cortex_entity_timeline`, `cortex_deletion_cert`, `cortex_prune`) and on `/v1/*` routes. The
+   canonical eight stay the memory verbs; do not look for `cortex_sources` on
+   `@mocaos/cortex-mcp`.
 
 ## The eight tools — exact contract
 
@@ -225,6 +226,21 @@ the stateless revision. Its twelve tools:
 | `cortex_community_search` | `query`, `scope`, `limit` | community search |
 | `cortex_enrich` | `scope`, `mode` (`full`/`communities`), `concurrency` | background `POST /v1/enrich` |
 
+Current daemons add four more operator tools for governance and lifecycle — self-contained, no
+`/v1/*` round-trip needed:
+
+| Daemon tool | Argument spelling | Maps to |
+|---|---|---|
+| `cortex_conflicts` | `action` (`list` \| `resolve`), `scope`, `claimKey`, `resolutionAction` (`accept_winner` \| `retract_both`), `winnerBeliefId`, `reason` | `GET /v1/conflicts`, `POST /v1/conflicts/resolve` |
+| `cortex_entity_timeline` | `entityIdOrName` **required**, `scope`, `includeRetracted`, `limit` | `GET /v1/graph/entity/:id/timeline` |
+| `cortex_deletion_cert` | `action` (`issue` \| `verify`), `tombstoneId`, `certificate`, `expectedPublicKeyPem` | `GET /v1/audit/deletion-certificate/:tombstoneId`, `POST /v1/audit/deletion-certificate/verify` |
+| `cortex_prune` | `scope`, `dryRun`, `taskTtlMs`, `hardForget`, `limit` | `POST /v1/prune` |
+
+`cortex_conflicts` `resolve` is a signed curator act; `cortex_deletion_cert` `issue` returns a
+portable content-free receipt (plus its Markdown rendering) that `verify` checks offline;
+`cortex_prune` expires evidence with `metadata.staleAfter`/`ttlMs`, forgets expired beliefs,
+exempts pinned records, and reports the exact decision set under `dryRun` without mutating.
+
 Two consequences a cold-start agent must internalise: the daemon surface uses a bare
 `scope` argument (resolved `private` → `scope:private`), and its `cortex_assert` demands
 `claim_key` + `derived_from` even though the canonical schema marks `claim_key` optional.
@@ -232,11 +248,12 @@ Pick one surface per client and stay on it.
 
 ## Connectable sources over MCP
 
-"Can I connect X?" is answered by probing, not by guessing. Current daemons add four operator
+"Can I connect X?" is answered by probing, not by guessing. Current daemons add eight operator
 tools beside the legacy twelve — `cortex_sources`, `cortex_pages`, `cortex_compile_skill`,
-`cortex_scope_ontology`. A daemon that predates them answers `unsupported_action` or
-"unknown tool": the same operations are on `/v1/*` routes, so use those and leave your MCP
-client on the canonical eight.
+`cortex_scope_ontology`, `cortex_conflicts`, `cortex_entity_timeline`, `cortex_deletion_cert`,
+`cortex_prune`. A daemon that predates them answers `unsupported_action` or "unknown tool": the
+same operations are on `/v1/*` routes, so use those and leave your MCP client on the canonical
+eight.
 
 **Step 1 — catalog.** `cortex_sources({ action: "catalog" })`, or `GET /v1/connectors`. The
 response lists every installed connector plugin with `id`, `label`, `description` and its live
@@ -292,19 +309,34 @@ HTTP equivalents: `POST /v1/sources/git/verify`, `POST /v1/sources/git/browse`,
 `POST /v1/sources/git/:id/sync`, `POST /v1/sources/git/:id/abort`. The legacy
 `/v1/sources/github*` routes remain 100% compatible and default `vendor: "github"`.
 
-### Connector plugins — Paperless-ngx built in, third-party by the same contract
+### Connector plugins — nine built in, third-party by the same contract
 
 A plugin declares `id`, `label`, `description`, `configSchema`, `validateConfig`, `verify` and
 `fetchDelta`. Unused plugins cost zero bytes and zero startup time; adding one needs no new
 SQLite table and no custom UI, because `/ui` renders its form from `configSchema` and
-`cortex_sources({ action: "catalog" })` serves the same schema to you.
+`cortex_sources({ action: "catalog" })` serves the same schema to you. Ask for each
+`required: true` field and offer the optional filters as one question.
 
-**Paperless-ngx** (`pluginId: "paperless-ngx"`): `baseUrl` (instance URL, `http://` allowed,
-do not append `/api`) and a read-only API `token` (sent as `Authorization: Token <token>`),
-plus optional `tagIds`, `correspondentIds`, `documentTypeIds`, `storagePathIds`. Sync queries
-`modified__gt` with an ordering cursor, keeps the document date as bi-temporal `validAt`,
-resolves tag/correspondent/type names into a Markdown header and structured metadata, and
-reconciles full ids so deleted or untagged documents are retracted here.
+**The nine built-in connectors, each with the short checklist to collect:**
+
+| Plugin (`id`) | Ask the user for |
+|---|---|
+| **Paperless-ngx** (`paperless-ngx`) | instance URL + read-only API token, plus optional tag / correspondent / document-type / storage-path id filters |
+| **Web Import & Crawler** (`web-crawl`) | seed URLs, plus optional sitemap URL, crawl depth / max pages, and include / exclude URL prefixes |
+| **WebDAV Sync** (`webdav`) | WebDAV URL, plus optional folders and username + password — Synology, QNAP, ownCloud, Koofr, Hetzner, Seafile, MagentaCLOUD, rclone, dufs |
+| **Nextcloud Sync** (`nextcloud`) | Nextcloud URL + username + App Password, plus optional folders |
+| **Dropbox Sync** (`dropbox`) | folders, plus an access token (or a PKCE refresh token + app key) |
+| **Google Drive Sync** (`gdrive`) | a Service Account JSON key (zero OAuth consent), plus optional shared folder IDs |
+| **OneDrive Sync** (`onedrive`) | folders, plus an access token (or a public-client refresh token + client ID) |
+| **SharePoint Sync** (`sharepoint`) | tenant ID + client ID + client secret + site URL, plus optional drive names |
+| **YouTube Transcriber** (`youtube`) | video, playlist or channel URLs / `@handle`, plus caption languages |
+
+Every connector reconciles on an opaque cursor (Paperless-ngx queries `modified__gt`), keeps the
+source date as bi-temporal `validAt`, resolves names into a Markdown header and structured
+metadata, encrypts secrets AES-256-GCM at rest, and retracts documents deleted or untagged
+upstream here. Paperless-ngx is the reference: `baseUrl` (instance URL, `http://` allowed, do
+not append `/api`) and a read-only API `token` (sent as `Authorization: Token <token>`), plus
+optional `tagIds`, `correspondentIds`, `documentTypeIds`, `storagePathIds`.
 
 ```text
 cortex_sources({ "action": "connector_verify", "pluginId": "paperless-ngx",
@@ -336,7 +368,11 @@ HTTP equivalents: `GET /v1/connectors`, `POST /v1/connectors/:pluginId/verify`,
 ### Memory imports
 
 `cortex import-cogx <dir>` (COGX 0.2, checksummed), `cortex import-mem0 <file>` (Mem0 JSON
-export), `cortex import-v1` (Cortex v1 library). All take `--scope`, `--dry-run` and `--json`.
+export), `cortex import-v1` (Cortex v1 library), `cortex import-letta <dir>` (Letta MemFS —
+`MEMORY.md` plus `system/`, `persona/`, `human/`), `cortex import-openclaw <dir>` (OpenClaw
+`memory-wiki`, retracted claims tombstoned), and `cortex import-okf <dir>` (OKF v0.2 vault,
+trust tiers mapped onto integrity). All take `--scope`, `--dry-run` and `--json`, and write only
+through the gateway with content-derived ids, so a replay writes zero duplicates.
 
 ### Knowledge outputs and policy
 
@@ -350,6 +386,22 @@ export), `cortex import-v1` (Cortex v1 library). All take `--scope`, `--dry-run`
   `ontology` object, or `ontology: null` to remove). It compiles into the graph extraction
   prompt and is enforced deterministically on relation writes.
 - **Ephemeral `task` belief kind** — FTS-only, excluded from vectors and re-embedding.
+
+### Signed Watch webhooks
+
+`GET|POST /v1/webhooks` (+ `GET|PATCH|DELETE /v1/webhooks/:id`, `POST /v1/webhooks/:id/test`)
+register a per-scope endpoint that pushes `watch.delta`, `conflict.detected`, `sync.completed`
+and `sync.failed` as a signed `POST`. When a secret is set, each delivery carries
+`X-Cortex-Event`, `X-Cortex-Delivery` and an `X-Cortex-Signature-256: t=<unix>,v1=<hmac>`
+header — the MAC is `HMAC-SHA256(secret, "<t>.<rawBody>")`, so a receiver can verify freshness
+and integrity offline. The plaintext secret is never returned; only `hasSecret` leaves the
+server.
+
+### Background enrichment jobs
+
+`POST /v1/enrich` accepts `profile: "fast"` to pack about 12 adjacent chunks into one call
+(`"full"` keeps one request per chunk), and `POST /v1/enrich/abort` cancels a run in flight —
+mirroring `POST /v1/reembed` and `POST /v1/reembed/abort` for embedding backfills.
 
 Whenever you connect something, report: what you connected, into which scope, how it stays
 fresh (`autoSyncMinutes` or one-shot), and that an upstream deletion retracts downstream.
@@ -395,8 +447,9 @@ for what a probe cannot answer:
 3. A git repository: vendor, optional self-hosted Instance URL (`http://` LAN or `https://`),
    repository URL (or browse their repos after a token), and a least-privilege PAT — state the
    exact scopes and that `read_user` / *User: Read* is **never** required.
-4. A connector: every `required: true` field from its live `configSchema` (Paperless-ngx:
-   instance URL + read-only API token), with optional filters asked as one question.
+4. A connector: every `required: true` field from its live `configSchema`, with optional filters
+   asked as one question. The nine built-in connectors and their per-plugin checklists are in
+   "Connectable sources over MCP" above.
 
 ## Pi
 

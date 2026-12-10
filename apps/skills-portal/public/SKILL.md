@@ -142,7 +142,8 @@ upload on a model:
    `cortex watch-dir`) — zero keys, zero sockets, signed and searchable in the same minute.
 3. **Configure the highest rung that probes clean**, run `POST /v1/reembed` when an embedding
    model appears, leave `POST /v1/enrich` in the background — or stay on Tier A and say so.
-   Upgrading never re-uploads.
+   Upgrading never re-uploads. Tier D enrichment also offers a `profile: "fast"` that packs
+   about 12 adjacent chunks into one call, and `POST /v1/enrich/abort` to cancel a run mid-flight.
 
 Full per-suite, per-hop, router and τ tables: `/cortex/SKILL.md` and
 `evals/tier-ladder/results/tier-comparison.md`.
@@ -231,11 +232,11 @@ Everything else is discoverable. Ask for these, briefly, one group at a time:
    browse their repos once a token is provided — and a **least-privilege personal access
    token** with only the scopes listed in "What can be connected to Cortex?" below. Say
    plainly that `read_user` / *User: Read* is **never** required.
-4. **A connector plugin** (Paperless-ngx and anything else the catalog lists): read its
-   `configSchema` from Step 1 and ask for each field marked `required: true`; offer the
-   optional filters as a single question, not five. For Paperless-ngx that is the instance
-   URL, a read-only API token, and optional tag/correspondent/document-type/storage-path
-   id filters.
+4. **A connector plugin** — the nine built in (Paperless-ngx, Web Import & Crawler, WebDAV,
+   Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint, YouTube) plus any third-party
+   plugin the catalog lists. Read its `configSchema` from Step 1 and ask for each field
+   marked `required: true`; offer the optional filters as a single question, not five. The
+   per-plugin checklist is in "What can be connected to Cortex?" below.
 
 ## What can be connected to Cortex?
 
@@ -249,11 +250,26 @@ value-keyed deletion cascades.
    content-hash sync with clean retraction and abort/unlock. MCP flow:
    `cortex_sources({ action: "git_verify" })` → optional `git_browse` →
    `git_connect` → `git_sync` (`git_abort` if a run sticks).
-2. **Connector plugins — Paperless-ngx built in, third-party by the same contract.**
-   `cortex_sources({ action: "catalog" })` (or `GET /v1/connectors`) lists them with live
-   schemas. Paperless-ngx syncs incrementally on `modified`, keeps bi-temporal `validAt`,
-   and retracts deleted or untagged documents. MCP flow:
-   `cortex_sources({ action: "connector_verify", pluginId: "paperless-ngx" })` →
+2. **Connector plugins — nine built in, third-party on the same contract.** Ask
+   `cortex_sources({ action: "catalog" })` (or `GET /v1/connectors`) for the live
+   `configSchema` and request only the fields it marks `required: true`. The nine shipped
+   plugins, each with the short checklist to collect:
+
+   | Plugin (`id`) | Ask the user for |
+   |---|---|
+   | **Paperless-ngx** (`paperless-ngx`) | instance URL + read-only API token, plus optional tag / correspondent / document-type / storage-path id filters |
+   | **Web Import & Crawler** (`web-crawl`) | seed URLs, plus optional sitemap URL, crawl depth / max pages, and include / exclude URL prefixes |
+   | **WebDAV Sync** (`webdav`) | WebDAV URL, plus optional folders and username + password — Synology, QNAP, ownCloud, Koofr, Hetzner, Seafile, MagentaCLOUD, rclone, dufs |
+   | **Nextcloud Sync** (`nextcloud`) | Nextcloud URL + username + App Password, plus optional folders |
+   | **Dropbox Sync** (`dropbox`) | folders, plus an access token (or a PKCE refresh token + app key) |
+   | **Google Drive Sync** (`gdrive`) | a Service Account JSON key (zero OAuth consent), plus optional shared folder IDs |
+   | **OneDrive Sync** (`onedrive`) | folders, plus an access token (or a public-client refresh token + client ID) |
+   | **SharePoint Sync** (`sharepoint`) | tenant ID + client ID + client secret + site URL, plus optional drive names |
+   | **YouTube Transcriber** (`youtube`) | video, playlist or channel URLs / `@handle`, plus caption languages |
+
+   Every connector syncs incrementally, keeps source dates as bi-temporal `validAt`, encrypts
+   secrets AES-256-GCM at rest, and retracts documents removed upstream. MCP flow:
+   `cortex_sources({ action: "connector_verify", pluginId, config, secrets })` →
    `connector_connect` → `connector_sync`.
 3. **Local files, directories, Obsidian/Markdown vaults and codebases.**
    `POST /v1/ingest/batch` (Markdown, PDF, DOCX, PPTX, EPUB, HTML, CSV, JSON, YAML, plus
@@ -261,13 +277,20 @@ value-keyed deletion cascades.
    the CLI (`cortex ingest-file` / `ingest-dir` / `watch-dir` / `ingest-git`), and the opt-in
    `autoSeedRepo: true` cold-repo seed in the Pi and OpenCode adapters.
 4. **Memory imports and migrations.** `cortex import-cogx <dir>` (COGX 0.2),
-   `cortex import-mem0 <file>` (Mem0 JSON export), `cortex import-v1` (Cortex v1).
+   `cortex import-mem0 <file>` (Mem0 JSON export), `cortex import-v1` (Cortex v1),
+   `cortex import-letta <dir>` (Letta MemFS `MEMORY.md` plus `system/`, `persona/`, `human/`),
+   `cortex import-openclaw <dir>` (OpenClaw `memory-wiki`, retracted claims tombstoned), and
+   `cortex import-okf <dir>` (OKF v0.2 vault, trust tiers mapped onto integrity). Every
+   importer is idempotent (content-derived ids) and writes only through the gateway.
 5. **Agent harnesses, MCP and SDK bridges.** The standalone `cortex-mcp` server (the eight
-   canonical tools, stdio or HTTP), the daemon's `/mcp` (the same store plus
-   `cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`), the
-   TypeScript SDK (`@mocaos/cortex-client` with Vercel AI SDK `createCortexTools`), and the
-   zero-dependency Python SDK (`mocaos-cortex`, with OpenAI Agents, LangGraph, LiteLLM,
-   CrewAI and Pydantic AI drop-ins).
+   canonical tools, stdio or HTTP), the daemon's `/mcp` (the same store plus the operator
+   tools `cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`,
+   and the newer `cortex_conflicts`, `cortex_entity_timeline`, `cortex_deletion_cert` and
+   `cortex_prune`), the TypeScript SDK (`@mocaos/cortex-client` with Vercel AI SDK
+   `createCortexTools`), and the zero-dependency Python SDK (`mocaos-cortex`, with OpenAI
+   Agents, LangGraph, LiteLLM, CrewAI and Pydantic AI drop-ins). Signed Watch webhooks
+   (`GET|POST /v1/webhooks`) push `watch.delta`, `conflict.detected`, `sync.completed` and
+   `sync.failed` events with an HMAC-SHA256 signature.
 6. **Knowledge outputs and policy.** Living Knowledge Pages (`cortex_pages` /
    `GET|POST /v1/pages`, `PATCH /v1/pages/:slug`), traceable `SKILL.md` compilation
    (`cortex_compile_skill` / `cortex compile-skill` / `GET /v1/skills/compile`), per-scope

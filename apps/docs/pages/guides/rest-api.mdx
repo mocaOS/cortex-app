@@ -1,6 +1,6 @@
 ---
 title: REST API
-description: The implemented /v1 route surface — records, recall, graph, multi-forge Git sources, connector plugins (Paperless-ngx), knowledge pages, compiled skills and scope ontology — plus request and response envelopes and status-code mapping.
+description: The implemented /v1 route surface — records, recall, graph, multi-forge Git sources, nine built-in connector plugins, knowledge pages, compiled skills, scope ontology, signed deletion certificates, conflict resolution, bi-temporal entity timelines, TTL pruning and signed watch webhooks — plus request and response envelopes and status-code mapping.
 ---
 
 Every MCP tool is also a plain HTTP route. The REST surface is the same engine
@@ -104,12 +104,40 @@ separate `X-Curator-Token` credential.
 Inspector without an agent key; the approval action still requires the curator
 credential.
 
+## Governance and lifecycle routes
+
+The table above covers the read and write core. These routes are the lifecycle
+and accountability surface; each links to the section that documents its body.
+
+| Call | Purpose |
+| --- | --- |
+| `POST /v1/enrich/abort` | Stop an in-flight enrichment job and settle it `cancelled` |
+| `POST /v1/reembed/abort` | Stop an in-flight vector backfill and settle it `cancelled` |
+| `GET /v1/audit/deletion-certificate/:tombstoneId` | Issue a signed, content-free deletion receipt plus its Markdown rendering |
+| `POST /v1/audit/deletion-certificate/verify` | Verify a certificate offline, optionally pinned to an expected issuer key |
+| `GET /v1/conflicts` | Every open contradiction in a scope, with both sides' provenance |
+| `POST /v1/conflicts/resolve` | Resolve one contradiction as a signed curator act |
+| `GET /v1/graph/entity/:id/timeline` | Bi-temporal history for one entity |
+| `POST /v1/prune` | Accountable TTL/pin sweep, with a `dryRun` decision set |
+| `GET /v1/webhooks` | List signed watch-webhook subscriptions |
+| `POST /v1/webhooks` | Create one subscription |
+| `GET /v1/webhooks/:id` | Read one subscription (secret never returned) |
+| `PATCH /v1/webhooks/:id` | Change the endpoint, events, secret or enabled state |
+| `DELETE /v1/webhooks/:id` | Remove one subscription |
+| `POST /v1/webhooks/:id/test` | Send one signed test ping |
+
+Scoped-key roles for these routes are graded per action: enrichment and re-embed
+abort are `ingest`, deletion certificates and timelines are `read`, conflict
+resolution and pruning are `write`, and webhook mutation and the test ping are
+`admin`.
+
 ## Documents
 
 `GET /v1/documents?scope=&q=&sourceType=&enrichment=&limit=&offset=` groups active
 evidence by `source_uri` and returns real documents — `sourceUri`, `filename`,
 `title`, `sourceType` (`upload` | `github` | `gitlab` | `gitea` | `paperless-ngx` |
-`api`), `format`, `chunkCount`,
+`web-crawl` | `webdav` | `nextcloud` | `dropbox` | `gdrive` | `onedrive` |
+`sharepoint` | `youtube` | `api`), `format`, `chunkCount`,
 `totalBytes` and `recordedAt` — with `total`, `offset` and `limit` for paging.
 `limit` defaults to 50 and is capped at 200.
 
@@ -217,9 +245,26 @@ scope isolation and deletion cascades are identical to any other ingest path.
 | `POST /v1/sources/connectors/:id/abort` | Abort an in-flight sync and unlock |
 | `DELETE /v1/sources/connectors/:id` | Delete a source (optional `?purgeDocuments=true`) |
 
-**Paperless-ngx** is the built-in reference connector and adds no npm dependency
-(it speaks the Paperless REST API with `fetch`). Its config schema is a
-`baseUrl`, an API `token` secret and optional comma-separated tag, correspondent,
+Nine connectors ship built in, all as zero-dependency modules, so `GET
+/v1/connectors` is a live catalogue of exactly what this daemon can ingest — no
+build flag, no optional install. Each `configSchema` is what the generic `/ui`
+form and `cortex_sources` `catalog` read, so a new source is configured from the
+schema, never from a hardcoded route list.
+
+| `pluginId` | Ingests | Source scheme |
+| --- | --- | --- |
+| `paperless-ngx` | documents with correspondents, types, tags and the upstream creation date as `validAt` | `paperless://` |
+| `web-crawl` | seeded pages, sitemaps and same-origin documents as clean Markdown with SSRF protection | canonical page URL |
+| `webdav` | folders from any WebDAV server (Nextcloud, ownCloud, Synology, QNAP, rclone and more) with ETag skipping | `webdav://<host>/<path>` |
+| `nextcloud` | Nextcloud folders over WebDAV with an app password | `nextcloud://` |
+| `dropbox` | Dropbox folders via the incremental change feed | `dropbox://` |
+| `gdrive` | shared Google Drive folders via a service account; Docs, Sheets and Slides export to Markdown, CSV and text | `gdrive://` |
+| `onedrive` | OneDrive folders via the Microsoft Graph delta feed | `onedrive://` |
+| `sharepoint` | SharePoint document libraries with app-only Graph access | `sharepoint://` |
+| `youtube` | videos, playlists and channels as timestamped transcripts | `youtube://` |
+
+**Paperless-ngx** is the reference connector: its config schema is a `baseUrl`,
+an API `token` secret and optional comma-separated tag, correspondent,
 document-type and storage-path ids. `verify` calls
 `GET /api/documents/?page_size=1`, which works with a read-only API token. A sync
 then pages `GET /api/documents/?ordering=modified&page_size=100&modified__gt=<cursor>`,
@@ -230,8 +275,16 @@ exact source URI — a scoped `forget`, never a substring prefix, so deleting
 `documents/42` can never clobber `documents/420` — with value-keyed tombstones and
 the audit trail included.
 
+A connector source is enabled one at a time: creating a `connector_sources` row is
+the only cost, and a plugin no source references consumes zero bytes of RAM and
+zero startup ms. Disabling or deleting a source leaves every signed record and
+derivation it produced intact.
+
 Connector sources live in one generic `connector_sources` table, so a new plugin
-needs zero new SQLite tables and zero custom UI boilerplate.
+needs zero new SQLite tables and zero custom UI boilerplate. Third-party plugins
+load on demand through `ConnectorRegistry.loadDynamic()` (a package specifier, a
+filesystem path or a `file://` URL) and appear in `GET /v1/connectors` only once
+loaded.
 
 ## Living knowledge pages
 
@@ -286,6 +339,117 @@ curl -s -X PATCH http://127.0.0.1:8787/v1/scopes/team:docs \
                        "allowedPredicates":["DEPENDS_ON"]}]}}'
 ```
 
+## Signed deletion certificates
+
+A `forget` already leaves a signed tombstone, a hash-chained audit entry and a
+retracted row. A deletion certificate ties those together into one portable
+receipt that proves what was deleted, when, by whom, under what reason, and that
+the deletion actually happened — without ever re-exposing the deleted value.
+
+| Call | Returns |
+| --- | --- |
+| `GET /v1/audit/deletion-certificate/:tombstoneId` | The signed certificate plus its auditor-ready Markdown rendering |
+| `POST /v1/audit/deletion-certificate/verify` | `{ valid, issues[] }` from a pure offline check |
+
+The certificate is content-free by construction: `valueHash` is the normalized
+SHA-256 value key the tombstone ledger already compares on, and every other field
+is an id, a hash, a signature, a boolean or a timestamp. It carries
+`cryptoShredded` (true only when the target row is retracted, its plaintext is
+wiped and its per-record key is gone), the matching `forget` audit entry
+(`auditEntrySeq`, `auditEntryHash`, `auditPrevHash`), `auditChainVerified` at
+issue time, a `payloadHash` over the canonical payload and an Ed25519 `signature`
+by the issuing principal.
+
+Verification is a pure function: no database access, so a third party can check an
+exported certificate after the tombstone, audit and evidence rows are gone. Pass
+`expectedPublicKeyPem` to pin the issuer key out of band; a certificate signed by
+any other key is rejected. Any field edited after signing breaks the recomputed
+`payloadHash`, and any unexpected field is reported as a leak vector. The same
+capability is `cortex deletion-cert` and `cortex verify-cert` in the CLI.
+
+## Conflict resolution
+
+`GET /v1/conflicts?scope=` returns every open contradiction group in a scope,
+detected from the beliefs graph (`standing === "contested"`, or two competing
+active beliefs on one `claim_key`). Each candidate carries `beliefId`,
+`claimKey`, `content`, `standing`, `kind`, `assertedBy`, `validAt` / `invalidAt` /
+`recordedAt`, the verbatim `quotes` that still occur in their cited evidence, and
+`derivedFrom`.
+
+`POST /v1/conflicts/resolve` is a signed curator act. Body: `scope`, `claimKey`,
+`action` (`accept_winner` | `retract_both`), `winnerBeliefId` (required for
+`accept_winner`) and a `reason` of 3–1000 characters. Losers are retracted through
+`forget()` and the winner is promoted through `approveBelief()`, so the decision
+lands in the WriteGateway audit hash chain. The response reports
+`retractedBeliefIds` and, when a winner ends in `accepted` standing,
+`approvedBeliefId`. When the daemon was started with a curator keypair the
+curator signs; otherwise the daemon's own principal does (a private deployment).
+A supplied `X-Curator-Token` is enforced. The CLI equivalent is
+`cortex conflicts` / `cortex conflicts resolve`.
+
+## Bi-temporal entity timeline
+
+`GET /v1/graph/entity/:id/timeline?scope=&includeRetracted=true&limit=` returns
+the full history of one entity — resolved by id, canonical name or alias — as
+chronological events of `kind` `evidence`, `belief` or `relation`.
+
+Each event carries the *event* clock (`timestamp`: the stated `validAt` when the
+record has one, else its `recordedAt`) and the *ledger* clock (`recordedAt`), plus
+`invalidAt` / `expiredAt` once a record is withdrawn. That is what lets a reader
+tell when a thing was true apart from when Cortex believed it. Belief quotes are
+emitted only when the quote still occurs verbatim in the cited evidence; a quote
+that no longer matches is dropped, never attributed by guesswork. `limit` defaults
+to 500 and is capped at 5000.
+
+## Memory TTL and pinning
+
+`POST /v1/prune` runs an accountable expiry sweep. Body: `scope`, `dryRun`,
+`now`, `taskTtlMs`, `hardForget` and `limit`.
+
+- A record's lifetime comes from the persisted `expiredAt` column,
+  `metadata.staleAfter` (epoch ms or ISO-8601) or `metadata.ttlMs` (measured from
+  `recordedAt`); the earliest firing rule wins. `taskTtlMs` gives ephemeral
+  `kind: "task"` beliefs a default lifetime without one of their own.
+- `metadata.pin === true` or `metadata.pinned === true` exempts a record
+  unconditionally, even when every expiry rule fires.
+- By default expiry retracts evidence through an audited `supersedeEvidence`, so
+  the value is not banned and can return tomorrow under the same phrase.
+  `hardForget: true` opts into `forget()`, a permanent value-keyed tombstone for
+  a retention deadline that legally forbids the value. Belief expiry always uses
+  `forget(reason: "ttl_expired")` because a belief is a claim about the value,
+  not the passage itself.
+
+The report carries `now`, `dryRun`, `scannedEvidence`, `scannedBeliefs`,
+`expiredEvidenceIds`, `expiredBeliefIds`, `pinnedSkipped`, `prunedEvidenceCount`
+and `prunedBeliefCount`. `dryRun` computes the identical decision set and reports
+the exact ids that would be pruned while mutating nothing. The CLI equivalent is
+`cortex prune --dry-run`.
+
+## Signed watch webhooks
+
+`/v1/webhooks` pushes watch deltas and conflicts to an HTTP endpoint, opt-in per
+scope. A subscription pins a URL, the event types it receives
+(`watch.delta`, `conflict.detected`, `sync.completed`, `sync.failed`) and an
+optional HMAC signing secret encrypted at rest (AES-256-GCM); the record exposes
+only `hasSecret`, never the secret.
+
+A delivery is `POST <url>` with a deterministic JSON body and these headers:
+
+| Header | Meaning |
+| --- | --- |
+| `X-Cortex-Event` | The event type that fired |
+| `X-Cortex-Delivery` | Unique delivery id |
+| `X-Cortex-Signature-256` | `t=<unix seconds>,v1=<hmac-sha256 hex>`, sent when a secret is set |
+
+The signature is `HMAC-SHA256(secret, "<t>.<rawBody>")`; a receiver verifies it
+with `verifyWebhookSignature`, which enforces a freshness window and compares the
+MAC in constant time. Delivery is bounded: 5xx, 429/408 and network or timeout
+failures retry up to a cap, any other 4xx is a permanent failure, and every
+completed delivery updates `lastDeliveredAt`, `lastStatus` and
+`consecutiveFailures`. `POST /v1/webhooks/:id/test` sends one signed ping with no
+retry storm and reports `delivered` plus the delivery result. Reading the list is
+the `read` role; every mutation and the test ping are `admin`.
+
 ## Scoped API keys
 
 Keys are minted through `POST /v1/keys` with `{ "name", "role", "scopes"?, "principalId"? }`.
@@ -293,10 +457,10 @@ The role fixes the prefix and the permission floor:
 
 | Role | Prefix | Grants |
 | --- | --- | --- |
-| `read` | `cortex_ro_` | recall, graph, documents, evidence, MCP read tools |
-| `ingest` | `cortex_in_` | read plus record, batch/dir ingest, Git and connector sync |
-| `write` | `cortex_rw_` | ingest plus assert, forget, work, watches, scopes |
-| `admin` | `cortex_ad_` | write plus key CRUD, approvals, Git and connector connection CRUD, verification |
+| `read` | `cortex_ro_` | recall, graph, documents, evidence, timelines, deletion certificates, MCP read tools |
+| `ingest` | `cortex_in_` | read plus record, batch/dir ingest, Git and connector sync, enrichment and re-embed start/abort |
+| `write` | `cortex_rw_` | ingest plus assert, forget, work, watches, scopes, conflict resolution, TTL pruning |
+| `admin` | `cortex_ad_` | write plus key CRUD, approvals, Git and connector connection CRUD, verification, webhook management |
 
 The raw secret is returned once at creation (`201 { key, record }`); only its
 SHA-256 hash is stored. `record` carries `id`, `name`, `keyPrefix`, `role`,
@@ -351,7 +515,8 @@ answer `202` with a `jobId`; the graph stays readable while they run.
 - `POST /v1/enrich` starts the LLM graph path: typed entities and relations,
   quote-verified beliefs and community summaries, extracted by `concurrency`
   parallel calls. Body: optional `scope`, `mode` (`full` | `communities`),
-  `concurrency` (1–64), `chunksPerCall` (1–4), `maxChunks`, `extractBeliefs`,
+  `concurrency` (1–64), `profile` (`"fast"` | `"full"`), `chunksPerCall` (1–24),
+  `retireAutoScaffolding`, `detailPass`, `maxChunks`, `extractBeliefs`,
   and the targeting pair `sourceUri` (one document) / `sourceUris` (trimmed,
   deduplicated, at most 200 — more than that is `400 invalid_request`).
   Omitting both targets runs the scope-wide incremental pass — the body `/ui`'s
@@ -362,6 +527,40 @@ answer `202` with a `jobId`; the graph stays readable while they run.
 - `POST /v1/reembed` walks the stored evidence of a scope and writes vectors
   beside the existing rows. Body: optional `scope`, `concurrency` (1–64),
   `batchSize` (1–128, default 32) and `force`.
+
+### Fast profile
+
+`profile: "fast"` is the throughput profile for a Tier D pass. It packs up to
+12 consecutive chunks of one document — roughly a 14k-character window — into a
+single extraction call and asks for compact typed entities, canonical relations
+and verbatim-quoted claims instead of verbose per-chunk rewrites. `profile:
+"full"` (the default) keeps the historical per-chunk pacing (2 chunks and a
+3.6k-character window per call). An explicit `chunksPerCall` always wins over
+either default.
+
+On the fast profile, stale Auto-KG scaffolding is retired automatically: once
+Tier D typed entities and relations cover the scope, the `kind: "auto"` entities
+and `co_occurs` relations that only existed to make a Tier A/B graph readable are
+pruned. Curated and LLM-typed entities and relations are never touched, and no
+evidence or belief is written during the cleanup. `retireAutoScaffolding: false`
+opts out on the fast profile; `true` opts in on the full profile.
+
+### Abort and retry
+
+`POST /v1/enrich/abort` and `POST /v1/reembed/abort` stop a running job by
+`jobId` (or the active job for a `scope`). The response reports `aborted` plus
+the settled job record; a job that already finished answers `aborted: false`
+rather than an error, so an operator's stop button is always safe to press. An
+aborted job is not a failure: whatever committed stays committed, the job settles
+`cancelled`, and a fresh start resumes from the incremental state.
+
+A re-embed batch whose embed request fails is bisected down to single items, so
+one oversized or poisoned chunk can never mark its healthy neighbours failed. A
+single item gets one retry after a short delay and, when its text exceeds the
+safe per-item ceiling, a context-window-safe truncated fallback before it is
+counted failed. Accounting stays exact through every branch: `processed` always
+equals `embedded + failed` for the items actually attempted, and an aborted run
+leaves the remainder unprocessed.
 
 Both jobs are idempotent and resumable. Enrichment skips a chunk when
 `enrichment_state` already records its `(evidence_id, content_hash)` pair, so a

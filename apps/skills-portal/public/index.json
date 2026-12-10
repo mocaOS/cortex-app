@@ -8,8 +8,8 @@
     "entry": "/SKILL.md",
     "url": "https://cortexskills.org/SKILL.md",
     "path": "/SKILL.md",
-    "sha256": "46ff1bfa416eabbff38411f98f7fb6aae7c3596a094d8e98ff2626c06a517205",
-    "bytes": 21325
+    "sha256": "310c77800cec10cb4022a496b2a51cc32538dc866770d0a436ae8be3ae57a341",
+    "bytes": 23579
   },
   "skills": [
     {
@@ -75,8 +75,8 @@
       "files": [
         {
           "path": "/cortex/SKILL.md",
-          "sha256": "6de387474857e114a018868febb8b02706b7745ebe423cb9d6810c9a7ba9bed9",
-          "bytes": 40703
+          "sha256": "b98befd2430637ca2a8091b3b973f2e69124d0e70961ed374a00bc88c68b0ab6",
+          "bytes": 42637
         }
       ]
     },
@@ -134,7 +134,7 @@
     {
       "slug": "mcp",
       "name": "mcp",
-      "description": "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its source and page tools, exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, Paperless-ngx and connector plugins, files, imports, knowledge outputs), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.",
+      "description": "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its source, page, conflict, timeline, deletion-certificate and prune tools, exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, the nine built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.",
       "version": "2.0.0",
       "category": "core",
       "status": "active",
@@ -143,8 +143,8 @@
       "files": [
         {
           "path": "/mcp/SKILL.md",
-          "sha256": "92b8ac0b95bc6fde049ad999e416b7157ac4b813d502dcfc1a547a185c83860e",
-          "bytes": 32760
+          "sha256": "f504dd128f96896318730e2d31d90f0c596f9784077af74eeb58c0e4753606f5",
+          "bytes": 36943
         }
       ]
     },
@@ -253,7 +253,7 @@
     {
       "slug": "setup",
       "name": "setup",
-      "description": "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, Paperless-ngx and connector plugins, files, memory imports, MCP/SDK bridges, knowledge outputs), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
+      "description": "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, nine built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph, plus Fast Tier D and enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
       "version": "2.0.0",
       "category": "core",
       "status": "active",
@@ -262,8 +262,8 @@
       "files": [
         {
           "path": "/setup/SKILL.md",
-          "sha256": "a02614da16747fe068120156aa79ac8cb9f720861b52cd12e4f7fdffc4fde88f",
-          "bytes": 40721
+          "sha256": "a32f1a116c99e31a90149f1009db31423af93aa652febe3643f5d9930626a386",
+          "bytes": 44267
         }
       ]
     },
@@ -353,6 +353,6 @@
     "active": 16,
     "archived": 4,
     "files": 21,
-    "bytes": 314394
+    "bytes": 326311
   }
 }

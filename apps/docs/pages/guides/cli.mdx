@@ -1,6 +1,6 @@
 ---
 title: CLI reference
-description: Every cortex verb, its flags and exit codes — init, install, serve, record, recall, assert, forget, governance, feeders, COGX/Mem0 importers, the skill compiler and sync.
+description: Every cortex verb, its flags and exit codes — init, install, serve, record, recall, assert, forget, governance, feeders, COGX/Mem0/Letta/OpenClaw/OKF importers, signed deletion certificates, conflict resolution, TTL pruning, the skill compiler and sync.
 ---
 
 The `cortex` binary is the whole product in one executable: onboarding, the local
@@ -50,11 +50,20 @@ how harnesses hand Cortex a structured payload.
 | `approve <beliefId>` | Off-agent human approval of one exact `payloadHash` | `--curator-id` |
 | `worker` | Drain governed work orders with `CORTEX_BUILDER_*` | `--concurrency`, `--max-tokens`, `--max-orders` |
 | `ingest-git <repoPath>` | Feed a git repository into signed evidence | `--work-orders` |
+| `ingest-file <filePath>` | Parse one HTML/CSV/DOCX/PPTX/EPUB/PDF/JSON/YAML file into evidence | `--chunk` |
+| `ingest-dir <dirPath>` | Recursively import a document tree as evidence | `--chunk`, `--work-orders` |
 | `watch-dir <dirPath>` | Feed a directory once or continuously | `--once`, `--work-orders` |
 | `export-md <outDir>` | Export the scope as an OKF v0.2 Markdown vault | `--scope` |
 | `import-v1 <zipOrDir>` | Import a Cortex v1 library losslessly | `--dry-run`, `--include-collections` |
 | `import-cogx <dir>` | Import a COGX 0.1/0.2 archive as signed evidence, checksums validated first | `--scope`, `--dry-run`, `--no-verify-checksums`, `--require-checksums`, `--on-tamper abort\|skip` |
 | `import-mem0 <file>` | Import a Mem0 export or history log as signed evidence | `--scope`, `--dry-run`, `--json` |
+| `import-letta <dir>` | Import a Letta MemFS / Context Repository directory as signed evidence | `--scope`, `--dry-run`, `--json` |
+| `import-openclaw <dir>` | Import an OpenClaw memory wiki; retracted claims leave a tombstone | `--scope`, `--dry-run`, `--json` |
+| `import-okf <dir>` | Import an OKF v0.2 Markdown vault | `--scope`, `--dry-run`, `--json` |
+| `deletion-cert <tombstoneId>` | Issue a signed, portable deletion certificate | `--out <file.md>`, `--json` |
+| `verify-cert <file>` | Verify a deletion certificate offline | `--expected-public-key <pemFile>`, `--json` |
+| `conflicts [list\|resolve]` | Inspect or resolve contradictions in a scope | `--scope`, `--claim-key`, `--action`, `--winner`, `--reason` |
+| `prune` | Expire TTL/pin-governed memory records | `--scope`, `--dry-run`, `--now`, `--task-ttl-ms`, `--hard-forget`, `--limit` |
 | `compile-skill` | Compile a scope's beliefs into a traceable `SKILL.md` | `--name`, `--description`, `--scope`, `--out`, `--check`, `--category`, `--skill-version`, `--max-beliefs`, `--include-contested`, `--claim-key` |
 | `sync` | Live bidirectional HTTP sync with a peer daemon | `--peer`, `--direction`, `--since-seq`, `--api-key` |
 | `health` | One-shot daemon health check | `--json` |
@@ -181,6 +190,56 @@ cortex verify --scope team:docs
 the agent principal can never claim human authority. `verify` recomputes the
 hash chain offline.
 
+### Deletion certificates
+
+```bash
+cortex deletion-cert <tombstoneId> --json > deletion-receipt.json
+cortex deletion-cert <tombstoneId> --out deletion-receipt.md
+cortex verify-cert deletion-receipt.json --expected-public-key curator.pub.pem
+```
+
+`deletion-cert` issues a portable, signed, content-free receipt for one tombstone:
+the normalized `valueHash` (never plaintext), the tombstone signature, the
+matching `forget` audit entry, whether the target was crypto-shredded, and an
+Ed25519 signature over a canonical payload. `--out` writes the auditor-ready
+Markdown rendering; the JSON envelope always carries the signed certificate, and
+`verify-cert` accepts either that envelope or a bare certificate object.
+
+`verify-cert` is pure and offline — it needs no database and no daemon, so the
+receipt still verifies after the tombstone, audit and evidence rows are gone. Pass
+`--expected-public-key` to pin the issuer key out of band; a certificate signed by
+any other key is invalid. It exits `1` when the certificate is not valid.
+
+### Conflicts
+
+```bash
+cortex conflicts list --scope team:docs
+cortex conflicts resolve --claim-key deploy.day --action accept_winner \
+  --winner <beliefId> --reason "runbook supersedes the old cadence"
+```
+
+`conflicts list` prints every open contradiction group in a scope with both sides'
+standing, principals, bi-temporal stamps and verbatim quotes. `conflicts resolve`
+is a signed curator act: `accept_winner` retracts the losers and promotes the
+winner to accepted, `retract_both` withdraws every side. The `--reason` is signed
+into each retraction and approval audit entry (3–1000 characters).
+
+### Prune
+
+```bash
+cortex prune --scope team:docs --dry-run
+cortex prune --scope team:docs --task-ttl-ms 604800000 --limit 500
+```
+
+`prune` expires evidence and beliefs whose declared lifetime has elapsed, honours
+`metadata.pin` / `metadata.pinned` as an absolute exemption, and reports the exact
+decision set. Evidence expiry is audited and re-ingestible by default
+(`supersedeEvidence`); `--hard-forget` opts into a permanent value-keyed tombstone
+for a retention deadline that legally forbids the value. `--now` pins the
+reference instant for a reproducible sweep, and `--task-ttl-ms` gives ephemeral
+`task` beliefs a default lifetime. `--dry-run` mutates nothing. See the
+[REST API guide](/guides/rest-api#memory-ttl-and-pinning) for the report fields.
+
 ### Feeders, export and sync
 
 ```bash
@@ -194,11 +253,14 @@ The feeders chunk structurally, diff by deterministic chunk id, and retract
 evidence for content that disappeared. See
 [git and folder feeding](/examples/git-and-folder-feeding).
 
-### Importers: COGX and Mem0
+### Importers: COGX, Mem0 and the ecosystem vaults
 
 ```bash
 cortex import-cogx ./cogx-archive --scope team:docs
 cortex import-mem0 ./mem0-export.json --scope team:docs
+cortex import-letta ./letta-memfs --scope team:docs
+cortex import-openclaw ./openclaw-wiki --scope team:docs
+cortex import-okf ./okf-vault --scope team:docs
 ```
 
 `import-cogx` validates the manifest, the archive version and every record
@@ -210,10 +272,20 @@ skipped and reported. `import-mem0` accepts a Mem0 export object, a bare memorie
 array or a history log, writes each memory as evidence, and reports what it
 imported, skipped or deduplicated.
 
-Both importers write through the same governed path as `record`: deterministic
-content hashes, Ed25519 signatures, scope isolation and the audit chain apply, so an
-imported memory is indistinguishable from, and as retractable as, any other
-evidence.
+The ecosystem importers read another product's on-disk memory and record it as
+signed evidence under a stable scheme:
+
+| Command | Source | Provenance |
+| --- | --- | --- |
+| `cortex import-letta <dir>` | a Letta MemFS / Context Repository directory (each `.md` file) | `letta://<relPath>` |
+| `cortex import-openclaw <dir>` | an OpenClaw memory wiki; retracted or deprecated claims write a permanent value tombstone first, so they can never resurrect and any belief carrying the same text is withdrawn | `openclaw://<relPath>` |
+| `cortex import-okf <dir>` | an OKF v0.2 Markdown vault; frontmatter maps onto Cortex trust tiers, so `export-md` → `import-okf` round-trips record text byte-for-byte | `okf://<relPath>` |
+
+All five importers write through the same governed path as `record`:
+deterministic content hashes, Ed25519 signatures, scope isolation and the audit
+chain apply, so an imported memory is indistinguishable from, and as retractable
+as, any other evidence. Each takes `--dry-run` and `--json`; a replay imports
+zero duplicates because the evidence id is content-derived.
 
 ### Compiled skills
 

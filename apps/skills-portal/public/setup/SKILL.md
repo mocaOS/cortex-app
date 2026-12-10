@@ -1,7 +1,7 @@
 ---
 name: setup
 version: "2.0.0"
-description: Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, Paperless-ngx and connector plugins, files, memory imports, MCP/SDK bridges, knowledge outputs), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.
+description: Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, nine built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph, plus Fast Tier D and enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.
 category: core
 status: active
 license: Apache-2.0
@@ -98,12 +98,15 @@ cortex serve --port 8788 --host 127.0.0.1 --dir ~/.cortex
 
 Endpoints: `/health`, `/v1/recall`, `/v1/record`, `/v1/assert`, `/v1/forget`,
 `/v1/graph` plus `core`, `neighborhood`, `entity`, `communities/search`, `build`,
-`/v1/enrich` + `/v1/enrich/status`, `/v1/reembed` + `/v1/reembed/status`,
+`/v1/graph/entity/:id/timeline`, `/v1/enrich` + `/v1/enrich/status` + `/v1/enrich/abort`,
+`/v1/reembed` + `/v1/reembed/status` + `/v1/reembed/abort`,
 `/v1/ingest/batch`, `/v1/ingest/dir`, `/v1/evidence/by-source`, `/v1/documents`,
 `/v1/sources/git` (+ `verify`, `browse`, `:id/sync`, `:id/abort`) with the
 `/v1/sources/github` aliases, `/v1/connectors` and `/v1/sources/connectors`,
 `/v1/pages` (+ `:slug`, `:slug/freshness`), `/v1/skills/compile`, `/v1/keys`, `/v1/work`,
-`/v1/watch`, `/v1/scopes`, `/v1/verify`, `/mcp` (JSON-RPC bridge, protocol `2026-07-28`),
+`/v1/watch`, `/v1/webhooks` (+ `:id`, `:id/test`), `/v1/conflicts` (+ `resolve`),
+`/v1/audit/deletion-certificate/:tombstoneId` (+ `verify`), `/v1/prune`, `/v1/scopes`,
+`/v1/verify`, `/mcp` (JSON-RPC bridge, protocol `2026-07-28`),
 `/v1/curator/pending`, `/v1/approve`, and the zero-build inspector at `GET /ui`.
 
 `/ui` is the **Graph Explorer & Human Curator Workbench**: one self-contained HTML
@@ -262,7 +265,8 @@ Flags: `--home`, `--project`, `--cortex-url`, `--scope`, `--api-key`, `--dry-run
    repository URL (or browse their repos after a token), and a least-privilege PAT — name the
    exact scopes below and say that `read_user` / *User: Read* is **never** required.
 4. A connector: read its `configSchema` from the catalog and ask for each `required: true`
-   field, with the optional filters as one question.
+   field, with the optional filters as one question. The nine built-in connectors and their
+   per-plugin checklists are in "What can be connected to Cortex?" below.
 
 Exact per-client blocks for self-editing: `/mcp/SKILL.md`; per-harness detail: `/pi`,
 `/hermes`, `/openclaw`, `/opencode`, `/claude-code`.
@@ -305,29 +309,36 @@ HTTP equivalents: `POST /v1/sources/git/verify`, `POST /v1/sources/git/browse`,
 `POST /v1/sources/git/:id/sync`, `POST /v1/sources/git/:id/abort`. The legacy
 `/v1/sources/github*` routes keep working with `vendor: "github"` implied.
 
-### 2. Connector plugins — Paperless-ngx built in, third-party on the same contract
+### 2. Connector plugins — nine built in, third-party on the same contract
 
 A plugin is a small module with `id`, `label`, `description`, `configSchema`, `validateConfig`,
 `verify` and `fetchDelta`. Unused plugins cost zero bytes and zero startup time. Adding one
 needs no new SQLite table and no custom UI: the `/ui` Documents view renders the form straight
 from `configSchema`, and `cortex_sources({ action: "catalog" })` serves the same schema to an
-agent.
+agent. Ask for each field marked `required: true`, with the optional filters as one question.
 
-**Paperless-ngx** (`pluginId: "paperless-ngx"`) — pure `fetch` against the Paperless REST API:
+**The nine built-in connectors, each with the short checklist to collect:**
 
-| Field | Required | Notes |
-|---|---|---|
-| `baseUrl` | yes | instance URL, `http://` works for a LAN install; do not append `/api` |
-| `token` | yes | read-only API token from *Settings → API tokens*, sent as `Authorization: Token <token>`, encrypted at rest |
-| `tagIds` | no | comma-separated tag ids; empty means every document |
-| `correspondentIds` | no | comma-separated correspondent ids |
-| `documentTypeIds` | no | comma-separated document type ids |
-| `storagePathIds` | no | comma-separated storage path ids |
+| Plugin (`id`) | Ask the user for |
+|---|---|
+| **Paperless-ngx** (`paperless-ngx`) | instance URL + read-only API token, plus optional tag / correspondent / document-type / storage-path id filters |
+| **Web Import & Crawler** (`web-crawl`) | seed URLs, plus optional sitemap URL, crawl depth / max pages, and include / exclude URL prefixes |
+| **WebDAV Sync** (`webdav`) | WebDAV URL, plus optional folders and username + password — Synology, QNAP, ownCloud, Koofr, Hetzner, Seafile, MagentaCLOUD, rclone, dufs |
+| **Nextcloud Sync** (`nextcloud`) | Nextcloud URL + username + App Password, plus optional folders |
+| **Dropbox Sync** (`dropbox`) | folders, plus an access token (or a PKCE refresh token + app key) |
+| **Google Drive Sync** (`gdrive`) | a Service Account JSON key (zero OAuth consent), plus optional shared folder IDs |
+| **OneDrive Sync** (`onedrive`) | folders, plus an access token (or a public-client refresh token + client ID) |
+| **SharePoint Sync** (`sharepoint`) | tenant ID + client ID + client secret + site URL, plus optional drive names |
+| **YouTube Transcriber** (`youtube`) | video, playlist or channel URLs / `@handle`, plus caption languages |
 
-Sync is incremental on `modified__gt` with an ordering cursor, keeps the document's own
-`created` date as bi-temporal `validAt`, resolves tag/correspondent/document-type names into
-a Markdown header plus structured metadata, and reconciles full ids so a document deleted or
-untagged in Paperless is retracted here.
+**Shape of a sync.** Every connector reconciles on an opaque cursor (Paperless-ngx on
+`modified__gt`), keeps the source's own date as bi-temporal `validAt`, resolves names into a
+Markdown header plus structured metadata, encrypts secrets AES-256-GCM at rest, and issues
+`delete` events for documents removed or untagged upstream so they are retracted here.
+Paperless-ngx is the reference implementation: `baseUrl` (instance URL, `http://` works for a
+LAN install, do not append `/api`) + a read-only `token` from *Settings → API tokens* sent as
+`Authorization: Token <token>`, plus optional `tagIds`, `correspondentIds`, `documentTypeIds`,
+`storagePathIds`.
 
 MCP flow: `cortex_sources({ action: "connector_verify", pluginId, config, secrets })` →
 `cortex_sources({ action: "connector_connect", pluginId, config, secrets, scopeId?, name?, autoSyncMinutes? })` →
@@ -353,20 +364,38 @@ HTTP equivalents: `GET /v1/connectors` (plugins + schemas),
   `--require-checksums`, `--on-tamper abort|skip`.
 - `cortex import-mem0 <file>` — Mem0 JSON export or history log.
 - `cortex import-v1` — a Cortex v1 library export.
-All accept `--scope`, `--dry-run` and `--json`, and write signed evidence, never a silent
-overwrite.
+- `cortex import-letta <dir>` — a Letta MemFS / Context Repository tree: `MEMORY.md` plus
+  `system/`, `persona/` and `human/` Markdown. Frontmatter (`label`, `limit`, `read_only`,
+  `tags`, `pin`) is preserved and `updated_at` becomes the evidence `validAt`.
+- `cortex import-openclaw <dir>` — an OpenClaw `memory-wiki`. Each page is signed evidence and
+  quote-verified claims become beliefs; a `status: "retracted"` / `"deprecated"` claim writes a
+  permanent value tombstone, so it can never resurrect on re-ingest.
+- `cortex import-okf <dir>` — an OKF v0.2 vault (the `export-md` projection). Frontmatter trust
+  tiers map onto Cortex's integrity ladder, `stale_after` is preserved, and `retracted` /
+  `retired` entries retract their prior evidence instead of re-creating it.
+
+All accept `--scope`, `--dry-run` and `--json`. Every write goes through the gateway
+(`recordEvidence` / `assertBelief` / `forget`) and ids are content-derived, so a replay writes
+zero duplicates and never silently overwrites.
 
 ### 5. Agent harnesses, MCP and SDK bridges
 
 - `cortex-mcp` — the eight canonical tools over stdio or its own Streamable HTTP listener,
   embedding the SQLite database directly (no URL, no key).
 - daemon `/mcp` — the same store behind `cortex serve`, plus the operator tools
-  `cortex_sources`, `cortex_pages`, `cortex_compile_skill` and `cortex_scope_ontology`.
+  `cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`, and the
+  newer `cortex_conflicts` (list / resolve contradictions), `cortex_entity_timeline`
+  (bi-temporal entity history), `cortex_deletion_cert` (issue / verify a signed deletion
+  receipt) and `cortex_prune` (accountable TTL / pin sweep).
 - `@mocaos/cortex-client` — TypeScript SDK with the Vercel AI SDK `createCortexTools` bridge.
 - `mocaos-cortex` — zero-dependency Python SDK with OpenAI Agents, LangGraph, LiteLLM, CrewAI
   and Pydantic AI drop-ins.
 - `cortex install <harness|all>` — the wiring for Claude Code, OpenCode, OpenClaw, Pi and
   Hermes, described above.
+- **Signed Watch webhooks** — `GET|POST /v1/webhooks` (+ `:id`, `:id/test`) register a
+  per-scope endpoint that receives `watch.delta`, `conflict.detected`, `sync.completed` and
+  `sync.failed` events as a signed `POST`, with an `X-Cortex-Signature-256` HMAC header when a
+  secret is set.
 
 ### 6. Knowledge outputs and policy
 
@@ -451,6 +480,10 @@ Rules:
   and new spaces is refused (`embedder_mismatch`).
 - **Enrichment is background work.** It runs after the write commits, never blocks a write or a
   recall, is safe to kill, and resumes from its last checkpoint.
+- **Fast Tier D is one flag.** `POST /v1/enrich` with `profile: "fast"` packs about 12 adjacent
+  chunks of a document into one ~14k-char call instead of one call per chunk; the default
+  `profile: "full"` keeps the historical per-chunk behaviour. `POST /v1/enrich/abort` cancels a
+  running enrichment (and `POST /v1/reembed/abort` an embedding backfill) without losing progress.
 - **Downgrade is unsetting a variable.** Vectors stay under their `embedder_id`, LLM nodes/edges keep
   their claim sets, and the affected arm reports `skipped` with `embedding_unconfigured` or
   `ingest_unconfigured`, so a later re-upgrade is instant.
@@ -565,10 +598,13 @@ A missing table reads as `0` rather than throwing, so an older database still an
 Both actions are non-blocking, idempotent and resumable: the `POST` returns a job id immediately,
 `/ui` streams progress, and a second click re-attaches instead of starting a duplicate.
 
-| Action | Start | Poll | Requires |
-|---|---|---|---|
-| Backfill embeddings | `POST /v1/reembed` `{ scope, concurrency?, batchSize?, force? }` | `GET /v1/reembed/status?jobId=` (or `?scope=`) | an embedding role |
-| Enrich graph | `POST /v1/enrich` `{ scope, mode?: "full" \| "communities", concurrency?, sourceUri?, sourceUris? }` | `GET /v1/enrich/status?jobId=` (or `?scope=`) | `CORTEX_INGEST_MODEL` |
+| Action | Start | Poll | Abort | Requires |
+|---|---|---|---|---|
+| Backfill embeddings | `POST /v1/reembed` `{ scope, concurrency?, batchSize?, force? }` | `GET /v1/reembed/status?jobId=` (or `?scope=`) | `POST /v1/reembed/abort` | an embedding role |
+| Enrich graph | `POST /v1/enrich` `{ scope, mode?: "full" \| "communities", profile?: "fast" \| "full", concurrency?, sourceUri?, sourceUris? }` | `GET /v1/enrich/status?jobId=` (or `?scope=`) | `POST /v1/enrich/abort` | `CORTEX_INGEST_MODEL` |
+
+`profile: "fast"` packs about 12 adjacent chunks into one ~14k-char call; `profile: "full"` (the
+default) keeps one request per chunk, and an explicit `chunksPerCall` (1–24) always wins.
 
 `reembed` walks stored evidence in bounded batches, writes vectors **beside** the existing rows, and
 flips the scope's active `embedder_id` only when the batch completes. `enrich` runs extraction →
