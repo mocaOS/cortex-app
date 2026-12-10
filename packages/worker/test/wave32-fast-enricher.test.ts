@@ -1,19 +1,24 @@
 /**
- * Wave 32 slice 32W-3 — fast Tier D extraction profile and Auto-KG retirement.
+ * Wave 32 slice 32W-3 — Tier D extraction packing, low-signal accounting and
+ * Auto-KG retirement (updated by Wave 33B: Tier D is one unified pipeline).
  *
  * The proofs below are hermetic (in-memory SQLite, scripted model, zero network):
  *
- *  1. `profile: "fast"` packs twelve ~600-char chunks of one document into a
- *     **single** LLM call (the `"full"` profile needs six), and every verbatim
- *     quote still lands on the exact `evidence_id` chunk it came from.
- *  2. The fast prompt is `FAST_GRAPH_EXTRACT_SYSTEM_PROMPT`, never the untouched
- *     full constant, and an active ontology is compiled into it.
+ *  1. The one canonical Tier D packs twelve ~600-char chunks of one document
+ *     into a **single** LLM call, and every verbatim quote still lands on the
+ *     exact `evidence_id` chunk it came from. Passing the deprecated
+ *     `profile: "full"` / `"fast"` compat field changes nothing.
+ *  2. The extraction prompt is `GRAPH_EXTRACT_SYSTEM_PROMPT` (and
+ *     `FAST_GRAPH_EXTRACT_SYSTEM_PROMPT` is the same string), and an active
+ *     ontology is compiled into it.
  *  3. `skippedLowSignal` and `skippedAlreadyEnriched` report separate, exact
- *     counts that still sum into `skippedChunks`.
- *  4. `retireAutoScaffolding` prunes stale `ent_auto_*` / `co_occurs`
- *     scaffolding once Tier D typed entities and relations exist — leaving LLM
- *     typed knowledge (and a typed edge hung on an auto node) intact and
- *     `entity_degrees` exact. The `"full"` default never retires anything.
+ *     counts that still sum into `skippedChunks`, and a skipped stub is stamped
+ *     `enrichment_state.status = 'skipped_low_signal'` at zero LLM cost.
+ *  4. `retireAutoScaffolding` defaults to `true` and prunes stale `ent_auto_*` /
+ *     `co_occurs` scaffolding once Tier D typed entities and relations exist —
+ *     leaving LLM typed knowledge (and a typed edge hung on an auto node)
+ *     intact and `entity_degrees` exact. `retireAutoScaffolding: false` opts
+ *     out explicitly.
  *  5. A batch-level model failure (truncated JSON) never poisons healthy
  *     neighbours: a >4-chunk batch asks for the wider 4096-token budget and,
  *     when it still throws, bisects until the failing chunk is isolated — one
@@ -160,7 +165,7 @@ function extractionPayloadFor(userPrompt: string): unknown {
   };
 }
 
-async function runPackingFixture(profile: "full" | "fast"): Promise<{
+async function runPackingFixture(profile?: "full" | "fast"): Promise<{
   engine: CortexEngine;
   scopeId: string;
   result: Awaited<ReturnType<GraphEnrichmentWorker["run"]>>;
@@ -183,46 +188,53 @@ async function runPackingFixture(profile: "full" | "fast"): Promise<{
     llm: llm.client,
     scopeId,
     concurrency: 1,
-    profile,
+    ...(profile ? { profile } : {}),
   }).run();
   return { engine, scopeId, result, llm, evidenceIds };
 }
 
-/* ------------------------------------------------- 1. fast profile batching */
+/* --------------------------------------- 1. unified Tier D single-call packing */
 
-describe("Wave 32 — fast extraction profile batching", () => {
-  test("packs 12 same-document chunks into one call and keeps chunk-exact provenance", async () => {
+describe("Wave 32 — Tier D extraction packing (unified by Wave 33B)", () => {
+  test("the one Tier D packs 12 same-document chunks into one call and keeps chunk-exact provenance", async () => {
     expect(chunkText(0).length).toBeGreaterThan(500);
 
-    const fast = await runPackingFixture("fast");
-    const full = await runPackingFixture("full");
+    // No `profile` option at all: the compact pipeline is the only Tier D.
+    const unified = await runPackingFixture();
+    // The deprecated compat field is a pure no-op in both spellings.
+    const legacyFull = await runPackingFixture("full");
+    const legacyFast = await runPackingFixture("fast");
 
-    const fastCalls = fast.llm.calls.filter(
-      (call) => call.systemPrompt === FAST_GRAPH_EXTRACT_SYSTEM_PROMPT,
-    );
-    const fullCalls = full.llm.calls.filter(
-      (call) => call.systemPrompt === GRAPH_EXTRACT_SYSTEM_PROMPT,
-    );
+    const extractionCalls = (fixture: Awaited<ReturnType<typeof runPackingFixture>>) =>
+      fixture.llm.calls.filter((call) => call.systemPrompt === GRAPH_EXTRACT_SYSTEM_PROMPT);
 
-    // One call covers all twelve chunks on "fast"; "full" needs six.
-    expect(fastCalls.length).toBe(1);
-    expect(fullCalls.length).toBe(CHUNK_COUNT / 2);
-    expect(fastCalls.length * 6).toBe(fullCalls.length);
-    expect(fastCalls[0]?.userPrompt).toContain("<<<CORTEX_CHUNK_11>>>");
-    expect(fastCalls[0]?.userPrompt).toContain("value V11");
-    expect(fullCalls[0]?.userPrompt).toContain("<<<CORTEX_CHUNK_1>>>");
-    expect(fullCalls[0]?.userPrompt).not.toContain("<<<CORTEX_CHUNK_2>>>");
-    // The full constant is never mutated by the fast profile.
-    expect(GRAPH_EXTRACT_SYSTEM_PROMPT).toContain('"contexts"');
-    expect(FAST_GRAPH_EXTRACT_SYSTEM_PROMPT).not.toContain('"contexts"');
+    const unifiedCalls = extractionCalls(unified);
+    // One call covers all twelve chunks, whatever `profile` a client sent.
+    expect(unifiedCalls.length).toBe(1);
+    expect(extractionCalls(legacyFull).length).toBe(1);
+    expect(extractionCalls(legacyFast).length).toBe(1);
+    expect(unifiedCalls[0]?.userPrompt).toContain("<<<CORTEX_CHUNK_11>>>");
+    expect(unifiedCalls[0]?.userPrompt).toContain("value V11");
+    // The whole document is one batch, so every chunk rides in the same call.
+    expect(unifiedCalls[0]?.userPrompt).toContain("<<<CORTEX_CHUNK_0>>>");
+    expect(unifiedCalls[0]?.userPrompt).toContain("<<<CORTEX_CHUNK_5>>>");
+    // Single-document batches keep the historical plain fence format.
+    expect(unifiedCalls[0]?.userPrompt).not.toContain('source="');
 
-    expect(fast.result.processedChunks).toBe(CHUNK_COUNT);
-    expect(fast.result.failedChunks).toBe(0);
-    expect(full.result.processedChunks).toBe(CHUNK_COUNT);
+    // The compact prompt is *the* prompt; the deprecated alias is the same
+    // string and the verbose `contexts` rewrite is gone for good.
+    expect(FAST_GRAPH_EXTRACT_SYSTEM_PROMPT).toBe(GRAPH_EXTRACT_SYSTEM_PROMPT);
+    expect(GRAPH_EXTRACT_SYSTEM_PROMPT.startsWith("You are the Cortex graph extractor.")).toBe(true);
+    expect(GRAPH_EXTRACT_SYSTEM_PROMPT).not.toContain('"contexts"');
+
+    expect(unified.result.processedChunks).toBe(CHUNK_COUNT);
+    expect(unified.result.failedChunks).toBe(0);
+    expect(legacyFull.result.processedChunks).toBe(CHUNK_COUNT);
+    expect(legacyFast.result.processedChunks).toBe(CHUNK_COUNT);
 
     // Every claim quote resolves to its own evidence chunk: the model cited a
     // batch index, and the worker maps that index back through the batch plan.
-    const facts = fast.engine.listBeliefs(fast.scopeId).filter((belief) => belief.kind === "fact");
+    const facts = unified.engine.listBeliefs(unified.scopeId).filter((belief) => belief.kind === "fact");
     expect(facts.length).toBe(CHUNK_COUNT);
     for (let index = 0; index < CHUNK_COUNT; index += 1) {
       const pad = String(index).padStart(2, "0");
@@ -233,16 +245,16 @@ describe("Wave 32 — fast extraction profile batching", () => {
       });
       expect(belief).toBeDefined();
       if (belief === undefined) continue;
-      const parents = fast.engine.db
+      const parents = unified.engine.db
         .prepare(`SELECT parent_id FROM derivations WHERE child_id = ?`)
         .all<{ parent_id: string }>(belief.id)
         .map((row) => row.parent_id);
-      expect(parents).toEqual([fast.evidenceIds[index]!]);
+      expect(parents).toEqual([unified.evidenceIds[index]!]);
       expect(belief.content).toBe(`The Aurora Ledger records reference ${quote}.`);
     }
   }, 30_000);
 
-  test("compiles the active ontology into the fast prompt only", async () => {
+  test("compiles the active ontology into the unified prompt only", async () => {
     const ontology: ScopeOntology = {
       schemaVersion: ONTOLOGY_SCHEMA_VERSION,
       entityTypes: {
@@ -278,11 +290,11 @@ describe("Wave 32 — fast extraction profile batching", () => {
     }).run();
 
     const extraction = llm.calls.find(
-      (call) => call.systemPrompt.startsWith(FAST_GRAPH_EXTRACT_SYSTEM_PROMPT),
+      (call) => call.systemPrompt.startsWith(GRAPH_EXTRACT_SYSTEM_PROMPT),
     );
     expect(extraction).toBeDefined();
     expect(extraction?.systemPrompt).toBe(
-      `${FAST_GRAPH_EXTRACT_SYSTEM_PROMPT}\n\n${renderOntologyPromptSection(ontology)}`,
+      `${GRAPH_EXTRACT_SYSTEM_PROMPT}\n\n${renderOntologyPromptSection(ontology)}`,
     );
     expect(extraction?.systemPrompt).toContain("WORKS_FOR");
     // Neither exported constant is mutated.
@@ -342,16 +354,32 @@ describe("Wave 32 — transparent skipped reason breakdown", () => {
     expect(extractionCalls[0]?.userPrompt).toContain("value V00");
     expect(extractionCalls[0]?.userPrompt).not.toContain("value V01");
     expect(extractionCalls[0]?.userPrompt).not.toContain("Ok.");
-    // The low-signal row was never sent to the model, but it stays governed.
+    // The low-signal row was never sent to the model, but it stays governed and
+    // is now stamped `skipped_low_signal` (Wave 33B honest accounting).
     expect(lowSignal.status).toBe("active");
     const marked = engine.db
-      .prepare(`SELECT 1 AS present FROM enrichment_state WHERE evidence_id = ?`)
-      .get<{ present: number }>(fresh.id);
-    expect(marked?.present).toBe(1);
+      .prepare(
+        `SELECT status, model_id FROM enrichment_state WHERE evidence_id = ?`,
+      )
+      .get<{ status: string; model_id: string }>(fresh.id);
+    expect(marked?.status).toBe("enriched");
     const lowSignalState = engine.db
-      .prepare(`SELECT 1 AS present FROM enrichment_state WHERE evidence_id = ?`)
-      .get<{ present: number }>(lowSignal.id);
-    expect(lowSignalState ?? undefined).toBeUndefined();
+      .prepare(
+        `SELECT status, model_id, entities_extracted, relations_extracted, beliefs_extracted
+           FROM enrichment_state WHERE evidence_id = ?`,
+      )
+      .get<{
+        status: string;
+        model_id: string;
+        entities_extracted: number;
+        relations_extracted: number;
+        beliefs_extracted: number;
+      }>(lowSignal.id);
+    expect(lowSignalState?.status).toBe("skipped_low_signal");
+    expect(lowSignalState?.model_id).toBe("system:low-signal");
+    expect(lowSignalState?.entities_extracted).toBe(0);
+    expect(lowSignalState?.relations_extracted).toBe(0);
+    expect(lowSignalState?.beliefs_extracted).toBe(0);
   }, 30_000);
 });
 
@@ -576,17 +604,17 @@ describe("Wave 32 — Auto-KG scaffolding retirement", () => {
     expect(predicates(engine, scopeId)).toEqual(["co_occurs"]);
   }, 30_000);
 
-  test("the fast profile retires scaffolding by default", async () => {
+  test("every Tier D run retires scaffolding by default", async () => {
     const { engine, scopeId, agent } = await scaffoldingFixture();
     const llm = mockLlm(() => tierDPayload());
 
+    // No `profile`, no explicit `retireAutoScaffolding`: the default is on.
     const result = await new GraphEnrichmentWorker({
       engine,
       signer: agent,
       llm: llm.client,
       scopeId,
       concurrency: 1,
-      profile: "fast",
     }).run();
 
     expect(result.retiredAutoRelations).toBe(1);
@@ -597,7 +625,7 @@ describe("Wave 32 — Auto-KG scaffolding retirement", () => {
     expect(predicates(engine, scopeId)).toEqual(["MEMBER_OF", "PART_OF"]);
   }, 30_000);
 
-  test("the full profile default never retires scaffolding (backward compatible)", async () => {
+  test("retireAutoScaffolding: false opts out explicitly", async () => {
     const { engine, scopeId, agent } = await scaffoldingFixture();
     const llm = mockLlm(() => tierDPayload());
 
@@ -607,6 +635,7 @@ describe("Wave 32 — Auto-KG scaffolding retirement", () => {
       llm: llm.client,
       scopeId,
       concurrency: 1,
+      retireAutoScaffolding: false,
     }).run();
 
     expect(result.failedChunks).toBe(0);

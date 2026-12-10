@@ -94,12 +94,20 @@ import {
   type QueryLatencySample,
   type RouterTierStats,
   type SuiteScore,
+  type TierEnrichmentStats,
   type TierReport,
   type TierLadderReport,
   type UsageCounters,
 } from "./report.ts";
 
-export type { TierLadderReport, TierReport, SuiteScore, GraphRichness, UsageCounters } from "./report.ts";
+export type {
+  TierLadderReport,
+  TierReport,
+  SuiteScore,
+  GraphRichness,
+  TierEnrichmentStats,
+  UsageCounters,
+} from "./report.ts";
 
 /** Any frozen slice the ladder can execute: five core plus two Wave 28 suites. */
 export type AnySuiteSlice = SuiteSlice | ExtendedSuiteSlice;
@@ -589,7 +597,15 @@ interface MockStats {
   heavyRounds: number;
 }
 
-const CHUNK_PATTERN = /<<<CORTEX_CHUNK_(\d+)>>>\n([\s\S]*?)\n<<<END_CHUNK_\1>>>/g;
+/**
+ * One fenced chunk of an extraction prompt.
+ *
+ * Wave 33B packs short chunks from *several* documents into one call and tags
+ * each fence with its own sanitized `source` attribute; single-document batches
+ * keep the historical untagged fence. Both shapes must parse identically or the
+ * mock Tier D would silently see fewer chunks than the prompt carries.
+ */
+const CHUNK_PATTERN = /<<<CORTEX_CHUNK_(\d+)(?:\s+source="[^"]*")?>>>\n([\s\S]*?)\n<<<END_CHUNK_\1>>>/g;
 
 function normalizeMatch(text: string): string {
   return ` ${text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `;
@@ -1253,6 +1269,85 @@ export interface SuiteRunResult {
   queryTelemetry: QueryTelemetry[];
   /** Per-query scores, populated only when `--dump-queries` was requested. */
   queryRecords?: QueryScoreDump[];
+  /** Wave 33B: Tier D enrichment receipt (Tier D suites only). */
+  enrichment?: SuiteEnrichmentReceipt;
+}
+
+/**
+ * Per-suite Tier D enrichment receipt.
+ *
+ * Every field is a raw count; the rates are derived once, in the tier
+ * aggregation, so the report can always show numerator and denominator.
+ */
+interface SuiteEnrichmentReceipt {
+  pipeline: string;
+  legacyProfileFlag?: "full" | "fast";
+  chunksPerCall: number;
+  maxWindowChars: number;
+  retireAutoScaffolding: boolean;
+  llmCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  enrichMs: number;
+  totalChunks: number;
+  processedChunks: number;
+  skippedChunks: number;
+  skippedLowSignal: number;
+  skippedAlreadyEnriched: number;
+  failedChunks: number;
+  activeEvidence: number;
+  enrichedEvidence: number;
+  skippedLowSignalEvidence: number;
+}
+
+/** Stored Tier D coverage of one scope, read after the run (never throws). */
+function safeEnrichmentProgress(
+  engine: CortexEngine,
+  scopeId: string,
+): { activeEvidence: number; enrichedEvidence: number; skippedLowSignalEvidence: number } {
+  try {
+    const progress = engine.enrichmentStore.enrichmentProgress(scopeId);
+    return {
+      activeEvidence: Number(progress.activeEvidence ?? 0),
+      enrichedEvidence: Number(progress.enrichedEvidence ?? 0),
+      skippedLowSignalEvidence: Number(progress.skippedLowSignalEvidence ?? 0),
+    };
+  } catch {
+    return { activeEvidence: 0, enrichedEvidence: 0, skippedLowSignalEvidence: 0 };
+  }
+}
+
+/** Builds the receipt of one unified Tier D run from its own progress. */
+function enrichmentReceiptFrom(input: {
+  result: GraphEnrichmentResult;
+  enrichMs: number;
+  llmCalls: number;
+  chunksPerCall: number;
+  maxWindowChars: number;
+  retireAutoScaffolding: boolean;
+  legacyProfileFlag?: "full" | "fast";
+  progress: { activeEvidence: number; enrichedEvidence: number; skippedLowSignalEvidence: number };
+}): SuiteEnrichmentReceipt {
+  return {
+    pipeline: "tier-d-unified",
+    ...(input.legacyProfileFlag ? { legacyProfileFlag: input.legacyProfileFlag } : {}),
+    chunksPerCall: input.chunksPerCall,
+    maxWindowChars: input.maxWindowChars,
+    retireAutoScaffolding: input.retireAutoScaffolding,
+    llmCalls: Math.max(0, input.llmCalls),
+    inputTokens: Math.max(0, input.result.inputTokens),
+    outputTokens: Math.max(0, input.result.outputTokens),
+    enrichMs: input.enrichMs,
+    totalChunks: Math.max(0, input.result.totalChunks),
+    processedChunks: Math.max(0, input.result.processedChunks),
+    skippedChunks: Math.max(0, input.result.skippedChunks),
+    skippedLowSignal: Math.max(0, input.result.skippedLowSignal ?? 0),
+    skippedAlreadyEnriched: Math.max(0, input.result.skippedAlreadyEnriched ?? 0),
+    failedChunks: Math.max(0, input.result.failedChunks),
+    activeEvidence: input.progress.activeEvidence,
+    enrichedEvidence: input.progress.enrichedEvidence,
+    skippedLowSignalEvidence: input.progress.skippedLowSignalEvidence,
+  };
 }
 
 /**
@@ -1370,7 +1465,11 @@ export interface RunOptions {
   conformalAlpha?: number;
   /** Pass `semanticGain` to Tier D `GraphEnrichmentWorker` (default true). */
   semanticGain?: boolean;
-  /** Tier D enrichment extraction profile (`full` default, or `fast` 12-chunk batching). */
+  /**
+   * Deprecated no-op compat field. Tier D is one unified compact pipeline
+   * (Wave 33B), so `"full"` and `"fast"` behave identically; the value is only
+   * recorded in the report as the legacy flag a caller passed.
+   */
   enrichProfile?: "full" | "fast";
   /** Asymmetric query prefixing for an instruction-aware embedder (default true). */
   queryPrefixEnabled?: boolean;
@@ -1502,6 +1601,7 @@ async function runSuiteOnTier(
     let autoGraphMs = 0;
     let enrichMs = 0;
     let enrichment: GraphEnrichmentResult | undefined;
+    let enrichmentReceipt: SuiteEnrichmentReceipt | undefined;
     let retractedEvidence = 0;
     let batch = { records: [] as unknown[], blocked: [] as unknown[], duplicates: [] as unknown[] };
 
@@ -1533,7 +1633,11 @@ async function runSuiteOnTier(
         // options landing in a sibling worker, so they are typed additively:
         // this file compiles whether or not that worker revision is present,
         // and a worker that ignores them still runs its Wave 27 path.
-        const isFastProfile = options.enrichProfile === "fast";
+        //
+        // Wave 33B: Tier D is one unified compact pipeline (12 chunks / 14k
+        // chars, scaffolding retired). `--profile fast|full` is a deprecated
+        // no-op kept only so existing commands keep parsing; it is recorded in
+        // the report as a legacy flag and never selects a different path.
         const workerOptions: GraphEnrichmentOptions & {
           embedConcurrency?: number;
           semanticGain?: boolean;
@@ -1544,9 +1648,9 @@ async function runSuiteOnTier(
           llm: stack.llm,
           scopeId,
           concurrency: stack.concurrency,
-          ...(isFastProfile
-            ? { profile: "fast" as const, maxWindowChars: 14_000, retireAutoScaffolding: true }
-            : { chunksPerCall: 4, maxWindowChars: 5_000 }),
+          chunksPerCall: 12,
+          maxWindowChars: 14_000,
+          retireAutoScaffolding: true,
           extractBeliefs: true,
           minCommunitySize: 4,
           // `--no-semantic-gain` leaves the SG²RAG edge class off the graph
@@ -1556,9 +1660,20 @@ async function runSuiteOnTier(
           // ingest uses, so a Tier D run never nests unbounded embedding waves.
           embedConcurrency: stack.embedConcurrency,
         };
+        const llmCallsBefore = stack.usage.llmCalls;
         const result = await new GraphEnrichmentWorker(workerOptions).run();
         enrichment = result;
         enrichMs = Number((performance.now() - enrichStarted).toFixed(3));
+        enrichmentReceipt = enrichmentReceiptFrom({
+          result,
+          enrichMs,
+          llmCalls: stack.usage.llmCalls - llmCallsBefore,
+          chunksPerCall: 12,
+          maxWindowChars: 14_000,
+          retireAutoScaffolding: true,
+          ...(options.enrichProfile ? { legacyProfileFlag: options.enrichProfile } : {}),
+          progress: safeEnrichmentProgress(engine, scopeId),
+        });
       }
 
       if (slice.retract && slice.retract.length > 0) {
@@ -1676,11 +1791,18 @@ async function runSuiteOnTier(
       splitHash: slice.splitHash,
       router: routerAccumulator,
       queryTelemetry,
+      ...(enrichmentReceipt ? { enrichment: enrichmentReceipt } : {}),
       notes: [
         ...slice.notes,
         ...(enrichment
           ? [
               `enrichment: ${enrichment.processedChunks}/${enrichment.totalChunks} chunks, ${enrichment.beliefsAsserted} quote-verified beliefs, ${enrichment.communitiesSummarized} community summaries`,
+            ]
+          : []),
+        ...(enrichmentReceipt
+          ? [
+              `tier-d pipeline: ${enrichmentReceipt.pipeline} (chunksPerCall ${enrichmentReceipt.chunksPerCall}, maxWindowChars ${enrichmentReceipt.maxWindowChars}, retireAutoScaffolding ${enrichmentReceipt.retireAutoScaffolding ? "on" : "off"}${enrichmentReceipt.legacyProfileFlag ? `, \`--profile ${enrichmentReceipt.legacyProfileFlag}\` no-op` : ""})`,
+              `graphComplete: ${enrichmentReceipt.activeEvidence > 0 && enrichmentReceipt.enrichedEvidence + enrichmentReceipt.skippedLowSignalEvidence >= enrichmentReceipt.activeEvidence} (${enrichmentReceipt.enrichedEvidence} enriched + ${enrichmentReceipt.skippedLowSignalEvidence} skipped / ${enrichmentReceipt.activeEvidence}); skippedLowSignal ${enrichmentReceipt.skippedLowSignal}`,
             ]
           : []),
         `ingest: ${batch.records.length} recorded, ${batch.blocked.length} blocked, ${batch.duplicates.length} duplicate`,
@@ -2009,6 +2131,56 @@ export function resolvedLights(spec: TierSpec, degraded: string[], concurrency: 
   return [rerank, embeddings, llm];
 }
 
+/**
+ * Fold per-suite Tier D receipts into one tier-level report row.
+ *
+ * Returns `undefined` for a tier that ran no enrichment (A/B/C), so the report
+ * renders "no Tier D" instead of a fabricated zero row. Every rate is derived
+ * from the sums below, so `chunksPerMinute` and `outputTokensPerChunk` can
+ * always be checked against their own numerator and denominator.
+ */
+export function summarizeTierEnrichment(
+  results: readonly SuiteRunResult[],
+): TierEnrichmentStats | undefined {
+  const receipts = results
+    .map((result) => result.enrichment)
+    .filter((receipt): receipt is SuiteEnrichmentReceipt => receipt !== undefined);
+  if (receipts.length === 0) return undefined;
+  const sum = (pick: (receipt: SuiteEnrichmentReceipt) => number): number =>
+    receipts.reduce((total, receipt) => total + pick(receipt), 0);
+  const enrichMs = sum((receipt) => receipt.enrichMs);
+  const processedChunks = sum((receipt) => receipt.processedChunks);
+  const outputTokens = sum((receipt) => receipt.outputTokens);
+  const activeEvidence = sum((receipt) => receipt.activeEvidence);
+  const enrichedEvidence = sum((receipt) => receipt.enrichedEvidence);
+  const skippedLowSignalEvidence = sum((receipt) => receipt.skippedLowSignalEvidence);
+  const legacyProfileFlag = receipts.find((receipt) => receipt.legacyProfileFlag)?.legacyProfileFlag;
+  return {
+    pipeline: receipts[0]?.pipeline ?? "tier-d-unified",
+    ...(legacyProfileFlag ? { legacyProfileFlag } : {}),
+    chunksPerCall: receipts[0]?.chunksPerCall ?? 0,
+    maxWindowChars: receipts[0]?.maxWindowChars ?? 0,
+    retireAutoScaffolding: receipts.every((receipt) => receipt.retireAutoScaffolding),
+    llmCalls: sum((receipt) => receipt.llmCalls),
+    inputTokens: sum((receipt) => receipt.inputTokens),
+    outputTokens,
+    enrichMs: Number(enrichMs.toFixed(3)),
+    chunksPerMinute: enrichMs > 0 ? Number(((processedChunks * 60_000) / enrichMs).toFixed(1)) : 0,
+    outputTokensPerChunk:
+      processedChunks > 0 ? Number((outputTokens / processedChunks).toFixed(1)) : 0,
+    totalChunks: sum((receipt) => receipt.totalChunks),
+    processedChunks,
+    skippedChunks: sum((receipt) => receipt.skippedChunks),
+    skippedLowSignal: sum((receipt) => receipt.skippedLowSignal),
+    skippedAlreadyEnriched: sum((receipt) => receipt.skippedAlreadyEnriched),
+    failedChunks: sum((receipt) => receipt.failedChunks),
+    activeEvidence,
+    enrichedEvidence,
+    skippedLowSignalEvidence,
+    graphComplete: activeEvidence > 0 && enrichedEvidence + skippedLowSignalEvidence >= activeEvidence,
+  };
+}
+
 function percentile(values: number[], p: number): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((left, right) => left - right);
@@ -2187,6 +2359,7 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
         { entities: 0, typedEntities: 0, relations: 0, typedRelations: 0, beliefs: 0, communitySummaries: 0 },
       );
       const routerStats = summarizeRouter(suiteResults);
+      const enrichmentStats = summarizeTierEnrichment(suiteResults);
       tiersOut.push({
         id: spec.id,
         tier: spec.tier,
@@ -2219,6 +2392,7 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
         })),
         macroComposite: 0,
         ...(routerStats ? { routerStats } : {}),
+        ...(enrichmentStats ? { enrichment: enrichmentStats } : {}),
         deltaVsTierA: 0,
         ingestMs: Number(suiteResults.reduce((sum, result) => sum + result.ingestMs + result.autoGraphMs, 0).toFixed(3)),
         enrichMs: Number(suiteResults.reduce((sum, result) => sum + result.enrichMs, 0).toFixed(3)),
@@ -2319,7 +2493,10 @@ export interface CliOptions {
   conformalAlpha?: number;
   /** `--no-semantic-gain`: disable SG²RAG gain edges on Tier D ingest. */
   semanticGain: boolean;
-  /** `--profile full|fast`: Tier D enrichment extraction profile (default `full`). */
+  /**
+   * `--profile full|fast`: deprecated no-op kept so existing commands still
+   * parse. Every Tier D run uses the one unified compact pipeline.
+   */
   enrichProfile?: "full" | "fast";
   queryPrefixEnabled: boolean;
   rerankPrefixEnabled: boolean;
@@ -2504,7 +2681,7 @@ export function usageText(): string {
     "  --conformal-alpha <number>    CHASE conformal significance level α (default: 0.20)",
     "  --ablate <spec>               Wave 28 levers to disable, e.g. L1,L5 or hopChains",
     "  --no-semantic-gain            disable SG²RAG semantic-gain edges on Tier D ingest",
-    "  --profile full|fast           Tier D enrichment profile (default: full)",
+    "  --profile full|fast           deprecated no-op (Tier D is one unified pipeline)",
     "  --ablation '<json>'           per-request recall levers, e.g. '{\"convexFusion\":false}'",
     "  --dump-queries <path>         write per-query scores (tier/suite) for diffQueryOutcomes",
     "  --help                        this text",

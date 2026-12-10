@@ -23,6 +23,7 @@ export {
 
 export {
   COMMUNITY_SUMMARY_SYSTEM_PROMPT,
+  FAST_GRAPH_EXTRACT_SYSTEM_PROMPT,
   GRAPH_EXTRACT_SYSTEM_PROMPT,
   GraphEnrichmentWorker,
   ensureGraphEnrichmentSchema,

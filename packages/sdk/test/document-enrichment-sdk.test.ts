@@ -109,6 +109,7 @@ function pageDocument(
     recordedAt: 1_700_000_000_000,
     embeddedChunks: 0,
     enrichedChunks: 0,
+    skippedLowSignalChunks: 0,
     enrichmentStatus: "basic",
     ...overrides,
   };

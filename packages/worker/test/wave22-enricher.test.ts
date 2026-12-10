@@ -95,9 +95,11 @@ function mockEnricherLlm(latencyMs = 0): MockLlm {
         expect(systemPrompt).toBe(GRAPH_EXTRACT_SYSTEM_PROMPT);
         extraction += 1;
         counter += 1;
-        const markers = [...userPrompt.matchAll(/<<<CORTEX_CHUNK_(\d+)>>>/g)].map((match) =>
-          Number(match[1]),
-        );
+        // Tier D packs short chunks across documents too, and a cross-document
+        // batch tags each fence with its own `source` attribute.
+        const markers = [
+          ...userPrompt.matchAll(/<<<CORTEX_CHUNK_(\d+)(?:\s+source="[^"]*")?>>>/g),
+        ].map((match) => Number(match[1]));
         const chunks = markers.length > 0 ? markers : [0];
         return {
           json: {
@@ -290,7 +292,8 @@ describe("GraphEnrichmentWorker", () => {
     }).run();
     expect(first.processedChunks).toBe(2);
     const callsAfterFirst = llm.extractionCalls();
-    expect(callsAfterFirst).toBe(2);
+    // Two short 1-chunk documents pack into a single cross-document call.
+    expect(callsAfterFirst).toBe(1);
 
     const second = await new GraphEnrichmentWorker({
       engine,
@@ -345,7 +348,8 @@ describe("GraphEnrichmentWorker", () => {
 
     expect(result.processedChunks).toBe(2);
     expect(result.skippedChunks).toBeGreaterThanOrEqual(1);
-    expect(llm.extractionCalls()).toBe(2);
+    // The two capped candidates pack into one cross-document call.
+    expect(llm.extractionCalls()).toBe(1);
   }, 30_000);
 });
 
@@ -824,9 +828,10 @@ function seedCuratedEntity(
 
 /** Chunk markers a mock echo back as `chunks` indices. */
 function chunkMarkers(userPrompt: string): number[] {
-  const markers = [...userPrompt.matchAll(/<<<CORTEX_CHUNK_(\d+)>>>/g)].map((match) =>
-    Number(match[1]),
-  );
+  // Cross-document batches carry a per-chunk `source` attribute on the fence.
+  const markers = [
+    ...userPrompt.matchAll(/<<<CORTEX_CHUNK_(\d+)(?:\s+source="[^"]*")?>>>/g),
+  ].map((match) => Number(match[1]));
   return markers.length > 0 ? markers : [0];
 }
 
@@ -1010,6 +1015,9 @@ describe("GraphEnrichmentWorker Wave 28 upgrades", () => {
       llm: llm.client,
       scopeId,
       concurrency: 1,
+      // One document per call, so each sample size is asserted on its own
+      // chunk instead of being merged into one cross-document batch.
+      chunksPerCall: 1,
     });
     const first = await worker.run();
     expect(first.beliefsAsserted).toBe(2);
@@ -1167,6 +1175,9 @@ describe("GraphEnrichmentWorker Wave 28 upgrades", () => {
       llm: llm.client,
       scopeId,
       concurrency: 1,
+      // Keep the verified document's two chunks in one batch and the untrusted
+      // document in its own, so the grounded links never cross integrity.
+      chunksPerCall: 2,
     }).run();
     // FOUNDED plus the non-canonical OTHER:married_to verb; the three junk
     // predicates never become relations.

@@ -50,15 +50,17 @@ export interface GraphCoreStats {
   connectedEntities: number;
   /** Active evidence chunks carrying a dense (non-hash) vector. */
   embeddedEvidence: number;
-  /** Active evidence chunks whose `enrichment_state` hash matches the content. */
+  /** Active evidence chunks whose `enrichment_state` row is `enriched` at this content hash. */
   enrichedEvidence: number;
+  /** Active evidence chunks terminally stamped `skipped_low_signal` (0 LLM calls). */
+  skippedLowSignalEvidence: number;
   /** Active evidence chunks still awaiting Tier D enrichment. */
   unenrichedEvidence: number;
-  /** Documents whose every active chunk is Tier D enriched. */
+  /** Documents whose every active chunk is Tier D enriched or low-signal-skipped. */
   enrichedDocuments: number;
   /** Documents with at least one chunk still awaiting Tier D enrichment. */
   unenrichedDocuments: number;
-  /** True when every active chunk of the scope is enriched (final Tier D form). */
+  /** True when every active chunk of the scope is terminal (enriched or skipped). */
   graphComplete: boolean;
 }
 
@@ -140,12 +142,20 @@ const BULK_UPLOAD_CLASS = "bulk_upload";
 /**
  * How far one source document has travelled down the ingestion ladder:
  *
- * - `tier_d` — every active chunk was LLM-enriched at the current content hash;
+ * - `tier_d` — at least one chunk was LLM-enriched and every active chunk is
+ *   terminal at the current content hash (enriched or `skipped_low_signal`);
  * - `partial` — some chunks enriched, at least one still pending;
  * - `embedded` — no LLM enrichment yet, but every chunk has a dense vector;
- * - `basic` — only hash/lexical representation so far.
+ * - `basic` — only hash/lexical representation so far;
+ * - `skipped_low_signal` — no chunk was enriched because every chunk is a
+ *   terminal low-signal stub (short, garbled, code- or table-only).
  */
-export type DocumentEnrichmentStatus = "tier_d" | "partial" | "embedded" | "basic";
+export type DocumentEnrichmentStatus =
+  | "tier_d"
+  | "partial"
+  | "embedded"
+  | "basic"
+  | "skipped_low_signal";
 
 export interface ScopeDocumentSummary {
   sourceUri: string;
@@ -160,9 +170,14 @@ export interface ScopeDocumentSummary {
   embeddedChunks: number;
   /** Active chunks of this document enriched at the current content hash. */
   enrichedChunks: number;
+  /**
+   * Active chunks of this document terminally stamped `skipped_low_signal` at
+   * the current content hash. Always emitted (`0` when none).
+   */
+  skippedLowSignalChunks: number;
   /** Tier A–D status derived from the chunk counts above. */
   enrichmentStatus: DocumentEnrichmentStatus;
-  /** Latest `enrichment_state.enriched_at` across this document's chunks. */
+  /** Latest `enrichment_state.enriched_at` across this document's enriched chunks. */
   lastEnrichedAt?: number;
   /** Model that produced the latest enrichment of this document. */
   enrichmentModel?: string;
@@ -173,6 +188,10 @@ export interface ScopeDocumentSummary {
  *
  * Always describes the *whole* scope, never the requested page or filter, so
  * an operator can tell whether the graph is still in a partial state.
+ *
+ * A chunk is *terminal* when it is either `enriched` or
+ * `skipped_low_signal`; `graphComplete` is terminal coverage, and a skipped
+ * chunk is never reported as enriched.
  */
 export interface ScopeDocumentsCoverage {
   totalDocuments: number;
@@ -180,12 +199,15 @@ export interface ScopeDocumentsCoverage {
   partialDocuments: number;
   embeddedDocuments: number;
   basicDocuments: number;
-  unenrichedDocuments: number; // totalDocuments - tierDDocuments
+  /** Documents whose every chunk is a terminal `skipped_low_signal` stub. */
+  skippedLowSignalDocuments: number;
+  unenrichedDocuments: number; // documents with (enrichedChunks + skippedLowSignalChunks) < chunkCount
   totalChunks: number;
   embeddedChunks: number;
   enrichedChunks: number;
-  unenrichedChunks: number; // Math.max(0, totalChunks - enrichedChunks)
-  graphComplete: boolean; // totalChunks > 0 && enrichedChunks >= totalChunks
+  skippedLowSignalChunks: number;
+  unenrichedChunks: number; // Math.max(0, totalChunks - enrichedChunks - skippedLowSignalChunks)
+  graphComplete: boolean; // totalChunks > 0 && (enrichedChunks + skippedLowSignalChunks) >= totalChunks
 }
 
 export interface ScopeDocumentsResult {
@@ -210,7 +232,8 @@ export interface ScopeDocumentsOptions {
   offset?: number;
   /**
    * Enrichment filter: `all` (or omitted), `tier_d`/`enriched`, `unenriched`/
-   * `gaps`, `partial`, `embedded` or `basic`. Unknown values are ignored.
+   * `gaps`, `partial`, `embedded`, `basic` or `skipped_low_signal`. Unknown
+   * values are ignored.
    */
   enrichment?: string;
 }
@@ -335,6 +358,7 @@ interface DocumentGroupRow {
   source_uri: string | null;
   embedded_chunks: number | null;
   enriched_chunks: number | null;
+  skipped_low_signal_chunks?: number | null;
   last_enriched_at: number | null;
   enrichment_model: string | null;
 }
@@ -345,9 +369,12 @@ interface ScopeCoverageRow {
   partial_documents: number | null;
   embedded_documents: number | null;
   basic_documents: number | null;
+  skipped_low_signal_documents: number | null;
+  unenriched_documents: number | null;
   total_chunks: number | null;
   embedded_chunks: number | null;
   enriched_chunks: number | null;
+  skipped_low_signal_chunks: number | null;
 }
 
 interface AutoCandidateRow {
@@ -646,11 +673,13 @@ function scopeStats(db: DatabaseHandle, scopeId: string): GraphCoreStats {
              AS connected_entities`,
         [scopeId, scopeId, scopeId, scopeId, scopeId, scopeId],
       );
+  const hasEnrichmentState = tableExists(db, "enrichment_state");
   const coverage = scopeDocumentsCoverage(
     db,
     scopeId,
     tableExists(db, "vectors"),
-    tableExists(db, "enrichment_state"),
+    hasEnrichmentState,
+    hasEnrichmentState && tableHasColumn(db, "enrichment_state", "status"),
   );
   return {
     documents: coverage.totalDocuments,
@@ -662,6 +691,7 @@ function scopeStats(db: DatabaseHandle, scopeId: string): GraphCoreStats {
     connectedEntities: graph?.connected_entities ?? 0,
     embeddedEvidence: coverage.embeddedChunks,
     enrichedEvidence: coverage.enrichedChunks,
+    skippedLowSignalEvidence: coverage.skippedLowSignalChunks,
     unenrichedEvidence: coverage.unenrichedChunks,
     enrichedDocuments: coverage.tierDDocuments,
     unenrichedDocuments: coverage.unenrichedDocuments,
@@ -1247,6 +1277,21 @@ function tableExists(db: DatabaseHandle, table: string): boolean {
 }
 
 /**
+ * Cheap `PRAGMA table_info` probe for one additive column, so a bare legacy
+ * database (a table that predates the column) still answers instead of throwing
+ * `no such column` deep inside a grouped CTE.
+ */
+function tableHasColumn(db: DatabaseHandle, table: string, column: string): boolean {
+  try {
+    if (!tableExists(db, table)) return false;
+    const rows = queryAll<{ name: string }>(db, `PRAGMA table_info(${table})`, []);
+    return rows.some((row) => row.name === column);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * A vector is "dense" when a real embedder produced it. The built-in
  * `cortex-ngram-hash*` (and any other `hash*`) embedder is the Tier A lexical
  * stand-in, so it never counts as a Tier C embedding.
@@ -1267,11 +1312,19 @@ const DENSE_VECTOR_PREDICATE = denseEmbedderPredicate("v.");
  * database predates `vectors` / `enrichment_state`, so bare SQLite files and
  * legacy fixtures answer instead of throwing.
  *
+ * `hasEnrichmentStatus` is the `enrichment_state.status` column probe: when it
+ * is missing, every row is treated as `enriched` (the legacy meaning), so a
+ * database that predates the column is never misread as "nothing enriched".
+ *
  * The evidence predicate (`status = 'active' AND expired_at IS NULL`) is the
  * exact one `enrichmentProgress()` and `listUnenrichedEvidenceIds()` use, so
  * document/chunk coverage can never disagree with the enrichment queue.
  */
-function documentsCteSql(hasVectors: boolean, hasEnrichmentState: boolean): string {
+function documentsCteSql(
+  hasVectors: boolean,
+  hasEnrichmentState: boolean,
+  hasEnrichmentStatus: boolean,
+): string {
   const vectorJoin = hasVectors
     ? `LEFT JOIN vectors v
          ON v.owner_id = e.id AND v.owner_type = 'evidence' AND ${DENSE_VECTOR_PREDICATE}`
@@ -1283,16 +1336,35 @@ function documentsCteSql(hasVectors: boolean, hasEnrichmentState: boolean): stri
   const embeddedChunks = hasVectors
     ? "SUM(CASE WHEN v.owner_id IS NOT NULL THEN 1 ELSE 0 END)"
     : "0";
+  // `enriched` and `skipped_low_signal` are disjoint terminal outcomes: a
+  // skipped stub is terminal (it closes `graphComplete`) but is never reported
+  // as enriched.
   const enrichedChunks = hasEnrichmentState
-    ? "SUM(CASE WHEN s.evidence_id IS NOT NULL THEN 1 ELSE 0 END)"
+    ? hasEnrichmentStatus
+      ? "SUM(CASE WHEN s.evidence_id IS NOT NULL AND COALESCE(s.status, 'enriched') = 'enriched' THEN 1 ELSE 0 END)"
+      : "SUM(CASE WHEN s.evidence_id IS NOT NULL THEN 1 ELSE 0 END)"
     : "0";
-  const lastEnrichedAt = hasEnrichmentState ? "MAX(s.enriched_at)" : "NULL";
+  const skippedLowSignalChunks =
+    hasEnrichmentState && hasEnrichmentStatus
+      ? "SUM(CASE WHEN s.evidence_id IS NOT NULL AND s.status = 'skipped_low_signal' THEN 1 ELSE 0 END)"
+      : "0";
+  const lastEnrichedAt = hasEnrichmentState
+    ? hasEnrichmentStatus
+      ? "MAX(CASE WHEN COALESCE(s.status, 'enriched') = 'enriched' THEN s.enriched_at END)"
+      : "MAX(s.enriched_at)"
+    : "NULL";
   // The reported model must be the one that produced `last_enriched_at`.
   // `MAX(model_id)` would pick lexicographically ("zzz-older" could win over a
   // newer "aaa-newer"), so the aggregate keys on a zero-padded timestamp and
-  // strips the key back off, yielding NULL when no chunk is enriched.
+  // strips the key back off, yielding NULL when no chunk is enriched. Only
+  // really-enriched rows count, so `system:low-signal` never overwrites the
+  // model of a document that was genuinely enriched.
+  const enrichedRowPredicate =
+    "s.evidence_id IS NOT NULL AND COALESCE(s.status, 'enriched') = 'enriched'";
   const enrichmentModel = hasEnrichmentState
-    ? "SUBSTR(MAX(CASE WHEN s.evidence_id IS NOT NULL THEN printf('%020d|', s.enriched_at) || s.model_id END), 22)"
+    ? `SUBSTR(MAX(CASE WHEN ${
+        hasEnrichmentStatus ? enrichedRowPredicate : "s.evidence_id IS NOT NULL"
+      } THEN printf('%020d|', s.enriched_at) || s.model_id END), 22)`
     : "NULL";
   return `SELECT COALESCE(NULLIF(e.source_uri, ''), 'evidence://' || e.id) AS doc_key,
                  COUNT(*) AS chunk_count,
@@ -1303,6 +1375,7 @@ function documentsCteSql(hasVectors: boolean, hasEnrichmentState: boolean): stri
                  MIN(e.source_uri) AS source_uri,
                  ${embeddedChunks} AS embedded_chunks,
                  ${enrichedChunks} AS enriched_chunks,
+                 ${skippedLowSignalChunks} AS skipped_low_signal_chunks,
                  ${lastEnrichedAt} AS last_enriched_at,
                  ${enrichmentModel} AS enrichment_model
           FROM evidence e
@@ -1312,40 +1385,61 @@ function documentsCteSql(hasVectors: boolean, hasEnrichmentState: boolean): stri
           GROUP BY doc_key`;
 }
 
-/** Tier A–D status from the per-document counters. */
+/**
+ * Tier A–D status from the per-document counters.
+ *
+ * `skippedLowSignalChunks` is terminal-but-not-enriched. The statuses are
+ * mutually exclusive and mirror {@link enrichmentFilterSql} exactly, so an
+ * `?enrichment=` filter returns precisely the documents a status names.
+ */
 function enrichmentStatusOf(
   chunkCount: number,
   embeddedChunks: number,
   enrichedChunks: number,
+  skippedLowSignalChunks: number,
 ): DocumentEnrichmentStatus {
-  if (chunkCount > 0 && enrichedChunks >= chunkCount) return "tier_d";
-  if (enrichedChunks > 0 && enrichedChunks < chunkCount) return "partial";
-  if (enrichedChunks === 0 && chunkCount > 0 && embeddedChunks >= chunkCount) return "embedded";
+  const terminal = enrichedChunks + skippedLowSignalChunks;
+  if (chunkCount > 0 && enrichedChunks === 0 && skippedLowSignalChunks >= chunkCount) {
+    return "skipped_low_signal";
+  }
+  if (chunkCount > 0 && enrichedChunks > 0 && terminal >= chunkCount) return "tier_d";
+  if (enrichedChunks > 0 && terminal < chunkCount) return "partial";
+  if (
+    enrichedChunks === 0 &&
+    terminal < chunkCount &&
+    chunkCount > 0 &&
+    embeddedChunks >= chunkCount
+  ) {
+    return "embedded";
+  }
   return "basic";
 }
 
-/** SQL predicate for one `enrichment` filter value; `undefined` means no filter. */
 function enrichmentFilterSql(filter: string | undefined): string | undefined {
   const normalized = typeof filter === "string" ? filter.trim().toLowerCase() : "";
+  /** Terminal coverage: really-enriched plus honestly-skipped chunks. */
+  const terminal = "(enriched_chunks + skipped_low_signal_chunks)";
   switch (normalized) {
     case "":
     case "all":
     case "any":
       return undefined;
+    case "skipped_low_signal":
+      return "(chunk_count > 0 AND enriched_chunks = 0 AND skipped_low_signal_chunks >= chunk_count)";
     case "tier_d":
     case "tier-d":
     case "tierd":
     case "enriched":
-      return "(chunk_count > 0 AND enriched_chunks >= chunk_count)";
+      return `(chunk_count > 0 AND enriched_chunks > 0 AND ${terminal} >= chunk_count)`;
     case "unenriched":
     case "gaps":
-      return "(enriched_chunks < chunk_count)";
+      return `(${terminal} < chunk_count)`;
     case "partial":
-      return "(enriched_chunks > 0 AND enriched_chunks < chunk_count)";
+      return `(enriched_chunks > 0 AND ${terminal} < chunk_count)`;
     case "embedded":
-      return "(enriched_chunks = 0 AND embedded_chunks >= chunk_count AND chunk_count > 0)";
+      return `(enriched_chunks = 0 AND ${terminal} < chunk_count AND embedded_chunks >= chunk_count AND chunk_count > 0)`;
     case "basic":
-      return "(enriched_chunks = 0 AND embedded_chunks < chunk_count)";
+      return `(enriched_chunks = 0 AND ${terminal} < chunk_count AND embedded_chunks < chunk_count)`;
     default:
       return undefined;
   }
@@ -1358,10 +1452,12 @@ function emptyCoverage(): ScopeDocumentsCoverage {
     partialDocuments: 0,
     embeddedDocuments: 0,
     basicDocuments: 0,
+    skippedLowSignalDocuments: 0,
     unenrichedDocuments: 0,
     totalChunks: 0,
     embeddedChunks: 0,
     enrichedChunks: 0,
+    skippedLowSignalChunks: 0,
     unenrichedChunks: 0,
     graphComplete: false,
   };
@@ -1429,12 +1525,13 @@ function coverageWatermark(
   scopeId: string,
   hasVectors: boolean,
   hasEnrichmentState: boolean,
+  hasEnrichmentStatus: boolean,
 ): string | null {
   const row = queryOne<{
     max_seq: number | null;
     retracted: number | null;
-    enrichment: number | null;
-    enriched_at: number | null;
+    enrichment: string | null;
+    skipped: number | null;
     dense: number | null;
   }>(
     db,
@@ -1443,10 +1540,15 @@ function coverageWatermark(
        (SELECT COUNT(*) FROM evidence WHERE scope_id = ? AND status = 'retracted') AS retracted,
        ${
          hasEnrichmentState
-           ? `(SELECT COUNT(*) FROM enrichment_state WHERE scope_id = ?) AS enrichment,
-              (SELECT COALESCE(MAX(enriched_at), 0) FROM enrichment_state WHERE scope_id = ?)
-                AS enriched_at`
-           : "0 AS enrichment, 0 AS enriched_at"
+           ? `(SELECT COUNT(*) || ':' || COALESCE(MAX(enriched_at), 0)
+                FROM enrichment_state WHERE scope_id = ?) AS enrichment`
+           : "NULL AS enrichment"
+       },
+       ${
+         hasEnrichmentState && hasEnrichmentStatus
+           ? `(SELECT COUNT(*) FROM enrichment_state
+                WHERE scope_id = ? AND status = 'skipped_low_signal') AS skipped`
+           : "0 AS skipped"
        },
        ${
          hasVectors
@@ -1454,23 +1556,28 @@ function coverageWatermark(
                  AND ${denseEmbedderPredicate("")}) AS dense`
            : "0 AS dense"
        }`,
-    hasEnrichmentState
-      ? hasVectors
-        ? [scopeId, scopeId, scopeId, scopeId, scopeId]
-        : [scopeId, scopeId, scopeId, scopeId]
-      : hasVectors
-        ? [scopeId, scopeId, scopeId]
-        : [scopeId, scopeId],
+    [
+      scopeId,
+      scopeId,
+      ...(hasEnrichmentState ? [scopeId] : []),
+      ...(hasEnrichmentState && hasEnrichmentStatus ? [scopeId] : []),
+      ...(hasVectors ? [scopeId] : []),
+    ],
   );
   if (!row) return null;
   return [
     Number(row.max_seq ?? 0),
     Number(row.retracted ?? 0),
-    Number(row.enrichment ?? 0),
-    Number(row.enriched_at ?? 0),
+    row.enrichment ?? "-",
+    // A chunk flipping `skipped_low_signal` -> `enriched` keeps the row count
+    // and the row set unchanged, so the skipped count must take part in the
+    // fingerprint or the memo would serve a stale coverage value. The count is
+    // an index-only seek on `idx_enrichment_state_status`.
+    Number(row.skipped ?? 0),
     Number(row.dense ?? 0),
     hasVectors ? 1 : 0,
     hasEnrichmentState ? 1 : 0,
+    hasEnrichmentStatus ? 1 : 0,
   ].join(":");
 }
 
@@ -1479,10 +1586,11 @@ function scopeDocumentsCoverage(
   scopeId: string,
   hasVectors: boolean,
   hasEnrichmentState: boolean,
+  hasEnrichmentStatus: boolean,
 ): ScopeDocumentsCoverage {
   let watermark: string | null = null;
   try {
-    watermark = coverageWatermark(db, scopeId, hasVectors, hasEnrichmentState);
+    watermark = coverageWatermark(db, scopeId, hasVectors, hasEnrichmentState, hasEnrichmentStatus);
   } catch {
     // A handle that cannot answer the fingerprint always recomputes.
     watermark = null;
@@ -1494,7 +1602,13 @@ function scopeDocumentsCoverage(
     // corrupt the memo (and two callers never share one object).
     if (cached && cached.watermark === watermark) return { ...cached.value };
   }
-  const value = computeScopeDocumentsCoverage(db, scopeId, hasVectors, hasEnrichmentState);
+  const value = computeScopeDocumentsCoverage(
+    db,
+    scopeId,
+    hasVectors,
+    hasEnrichmentState,
+    hasEnrichmentStatus,
+  );
   if (memo && watermark !== null) {
     if (memo.size >= COVERAGE_MEMO_MAX_SCOPES && !memo.has(scopeId)) memo.clear();
     memo.set(scopeId, { watermark, value });
@@ -1507,24 +1621,43 @@ function computeScopeDocumentsCoverage(
   scopeId: string,
   hasVectors: boolean,
   hasEnrichmentState: boolean,
+  hasEnrichmentStatus: boolean,
 ): ScopeDocumentsCoverage {
   let row: ScopeCoverageRow | undefined;
   try {
     row = queryOne<ScopeCoverageRow>(
       db,
-      `WITH docs AS (${documentsCteSql(hasVectors, hasEnrichmentState)})
+      `WITH docs AS (${documentsCteSql(hasVectors, hasEnrichmentState, hasEnrichmentStatus)})
        SELECT COUNT(*) AS total_documents,
-              COALESCE(SUM(CASE WHEN chunk_count > 0 AND enriched_chunks >= chunk_count THEN 1 ELSE 0 END), 0)
+              COALESCE(SUM(CASE WHEN chunk_count > 0 AND enriched_chunks > 0
+                                  AND (enriched_chunks + skipped_low_signal_chunks) >= chunk_count
+                                THEN 1 ELSE 0 END), 0)
                 AS tier_d_documents,
-              COALESCE(SUM(CASE WHEN enriched_chunks > 0 AND enriched_chunks < chunk_count THEN 1 ELSE 0 END), 0)
+              COALESCE(SUM(CASE WHEN enriched_chunks > 0
+                                  AND (enriched_chunks + skipped_low_signal_chunks) < chunk_count
+                                THEN 1 ELSE 0 END), 0)
                 AS partial_documents,
-              COALESCE(SUM(CASE WHEN enriched_chunks = 0 AND chunk_count > 0 AND embedded_chunks >= chunk_count THEN 1 ELSE 0 END), 0)
+              COALESCE(SUM(CASE WHEN enriched_chunks = 0 AND chunk_count > 0
+                                  AND (enriched_chunks + skipped_low_signal_chunks) < chunk_count
+                                  AND embedded_chunks >= chunk_count
+                                THEN 1 ELSE 0 END), 0)
                 AS embedded_documents,
-              COALESCE(SUM(CASE WHEN enriched_chunks = 0 AND embedded_chunks < chunk_count THEN 1 ELSE 0 END), 0)
+              COALESCE(SUM(CASE WHEN enriched_chunks = 0
+                                  AND (enriched_chunks + skipped_low_signal_chunks) < chunk_count
+                                  AND embedded_chunks < chunk_count
+                                THEN 1 ELSE 0 END), 0)
                 AS basic_documents,
+              COALESCE(SUM(CASE WHEN chunk_count > 0 AND enriched_chunks = 0
+                                  AND skipped_low_signal_chunks >= chunk_count
+                                THEN 1 ELSE 0 END), 0)
+                AS skipped_low_signal_documents,
               COALESCE(SUM(chunk_count), 0) AS total_chunks,
               COALESCE(SUM(embedded_chunks), 0) AS embedded_chunks,
-              COALESCE(SUM(enriched_chunks), 0) AS enriched_chunks
+              COALESCE(SUM(enriched_chunks), 0) AS enriched_chunks,
+              COALESCE(SUM(skipped_low_signal_chunks), 0) AS skipped_low_signal_chunks,
+              COALESCE(SUM(CASE WHEN (enriched_chunks + skipped_low_signal_chunks) < chunk_count
+                                THEN 1 ELSE 0 END), 0)
+                AS unenriched_documents
        FROM docs`,
       [scopeId],
     );
@@ -1533,21 +1666,24 @@ function computeScopeDocumentsCoverage(
   }
   if (!row) return emptyCoverage();
   const totalDocuments = Number(row.total_documents ?? 0);
-  const tierDDocuments = Number(row.tier_d_documents ?? 0);
   const totalChunks = Number(row.total_chunks ?? 0);
   const enrichedChunks = Number(row.enriched_chunks ?? 0);
+  const skippedLowSignalChunks = Number(row.skipped_low_signal_chunks ?? 0);
+  const terminalChunks = enrichedChunks + skippedLowSignalChunks;
   return {
     totalDocuments,
-    tierDDocuments,
+    tierDDocuments: Number(row.tier_d_documents ?? 0),
     partialDocuments: Number(row.partial_documents ?? 0),
     embeddedDocuments: Number(row.embedded_documents ?? 0),
     basicDocuments: Number(row.basic_documents ?? 0),
-    unenrichedDocuments: Math.max(0, totalDocuments - tierDDocuments),
+    skippedLowSignalDocuments: Number(row.skipped_low_signal_documents ?? 0),
+    unenrichedDocuments: Math.max(0, Number(row.unenriched_documents ?? 0)),
     totalChunks,
     embeddedChunks: Number(row.embedded_chunks ?? 0),
     enrichedChunks,
-    unenrichedChunks: Math.max(0, totalChunks - enrichedChunks),
-    graphComplete: totalChunks > 0 && enrichedChunks >= totalChunks,
+    skippedLowSignalChunks,
+    unenrichedChunks: Math.max(0, totalChunks - terminalChunks),
+    graphComplete: totalChunks > 0 && terminalChunks >= totalChunks,
   };
 }
 
@@ -1587,6 +1723,7 @@ export function listScopeDocuments(
       : undefined;
   const hasVectors = tableExists(db, "vectors");
   const hasEnrichmentState = tableExists(db, "enrichment_state");
+  const hasEnrichmentStatus = hasEnrichmentState && tableHasColumn(db, "enrichment_state", "status");
 
   const filters: string[] = [];
   const filterParams: unknown[] = [];
@@ -1606,7 +1743,7 @@ export function listScopeDocuments(
   if (enrichmentFilter) filters.push(enrichmentFilter);
   const where = filters.length > 0 ? `WHERE ${filters.join(" AND ")}` : "";
 
-  const grouped = documentsCteSql(hasVectors, hasEnrichmentState);
+  const grouped = documentsCteSql(hasVectors, hasEnrichmentState, hasEnrichmentStatus);
 
   // The filtered total rides along on the page query (`COUNT(*) OVER ()`), so a
   // document list costs one grouped pass for the page plus one for the
@@ -1616,7 +1753,8 @@ export function listScopeDocuments(
     db,
     `WITH docs AS (${grouped})
      SELECT doc_key, chunk_count, total_bytes, recorded_at, source_class, metadata_json, source_uri,
-            embedded_chunks, enriched_chunks, last_enriched_at, enrichment_model,
+            embedded_chunks, enriched_chunks, skipped_low_signal_chunks,
+            last_enriched_at, enrichment_model,
             COUNT(*) OVER () AS _filtered_total
      FROM docs
      ${where}
@@ -1650,6 +1788,7 @@ export function listScopeDocuments(
     const chunkCount = row.chunk_count;
     const embeddedChunks = Math.max(0, Number(row.embedded_chunks ?? 0));
     const enrichedChunks = Math.max(0, Number(row.enriched_chunks ?? 0));
+    const skippedLowSignalChunks = Math.max(0, Number(row.skipped_low_signal_chunks ?? 0));
     const lastEnrichedAt =
       typeof row.last_enriched_at === "number" && Number.isFinite(row.last_enriched_at)
         ? row.last_enriched_at
@@ -1669,7 +1808,13 @@ export function listScopeDocuments(
       recordedAt: row.recorded_at,
       embeddedChunks,
       enrichedChunks,
-      enrichmentStatus: enrichmentStatusOf(chunkCount, embeddedChunks, enrichedChunks),
+      skippedLowSignalChunks,
+      enrichmentStatus: enrichmentStatusOf(
+        chunkCount,
+        embeddedChunks,
+        enrichedChunks,
+        skippedLowSignalChunks,
+      ),
       ...(lastEnrichedAt !== undefined ? { lastEnrichedAt } : {}),
       ...(enrichmentModel !== undefined ? { enrichmentModel } : {}),
     };
@@ -1681,7 +1826,13 @@ export function listScopeDocuments(
     offset,
     limit,
     documents,
-    coverage: scopeDocumentsCoverage(db, scopeId, hasVectors, hasEnrichmentState),
+    coverage: scopeDocumentsCoverage(
+      db,
+      scopeId,
+      hasVectors,
+      hasEnrichmentState,
+      hasEnrichmentStatus,
+    ),
   };
 }
 

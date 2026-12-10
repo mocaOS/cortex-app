@@ -173,13 +173,22 @@ function documentsCoverageFallback(
   let partial = 0;
   let embedded = 0;
   let basic = 0;
+  let skippedLowSignalDocuments = 0;
+  let unenrichedDocuments = 0;
   let totalChunks = 0;
   let embeddedChunks = 0;
   let enrichedChunks = 0;
+  let skippedLowSignalChunks = 0;
   for (const document of documents) {
     totalChunks += document.chunkCount;
     embeddedChunks += document.embeddedChunks ?? 0;
     enrichedChunks += document.enrichedChunks ?? 0;
+    skippedLowSignalChunks += document.skippedLowSignalChunks ?? 0;
+    // Terminal = really enriched + honestly skipped; a skipped stub is never
+    // reported as enriched, but it does close a document's gap.
+    if ((document.enrichedChunks ?? 0) + (document.skippedLowSignalChunks ?? 0) < document.chunkCount) {
+      unenrichedDocuments += 1;
+    }
     switch (document.enrichmentStatus) {
       case "tier_d":
         tierD += 1;
@@ -189,6 +198,9 @@ function documentsCoverageFallback(
         break;
       case "embedded":
         embedded += 1;
+        break;
+      case "skipped_low_signal":
+        skippedLowSignalDocuments += 1;
         break;
       default:
         basic += 1;
@@ -201,11 +213,13 @@ function documentsCoverageFallback(
     partialDocuments: partial,
     embeddedDocuments: embedded,
     basicDocuments: basic,
-    unenrichedDocuments: Math.max(0, documents.length - tierD),
+    skippedLowSignalDocuments,
+    unenrichedDocuments,
     totalChunks,
     embeddedChunks,
     enrichedChunks,
-    unenrichedChunks: Math.max(0, totalChunks - enrichedChunks),
+    skippedLowSignalChunks,
+    unenrichedChunks: Math.max(0, totalChunks - enrichedChunks - skippedLowSignalChunks),
     // A page against an older daemon says nothing about the scope, so it can
     // never claim the graph is complete.
     graphComplete: false,

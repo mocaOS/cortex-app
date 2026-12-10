@@ -78,6 +78,50 @@ export interface UsageCounters {
   semanticGainCalls?: number;
 }
 
+/**
+ * Tier D enrichment receipt for one tier (Wave 33B).
+ *
+ * Every rate carries its numerator and denominator so no derived number can be
+ * read without the counts behind it: `chunksPerMinute` is
+ * `processedChunks / enrichMs`, `outputTokensPerChunk` is
+ * `outputTokens / processedChunks`, and `graphComplete` is
+ * `(enrichedEvidence + skippedLowSignalEvidence) / activeEvidence`.
+ *
+ * `skippedLowSignal` is the honest count of stub chunks the extractor never
+ * paid a token for; they are terminal, never reported as enriched.
+ */
+export interface TierEnrichmentStats {
+  /**
+   * The pipeline that actually ran. Wave 33B retired the `full`/`fast` split, so
+   * a current run always reports `"tier-d-unified"`; `legacyProfileFlag` records
+   * the deprecated `--profile` spelling a caller passed (tolerated, no-op).
+   */
+  pipeline: string;
+  legacyProfileFlag?: "full" | "fast";
+  chunksPerCall: number;
+  maxWindowChars: number;
+  retireAutoScaffolding: boolean;
+  llmCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  enrichMs: number;
+  /** `processedChunks * 60_000 / enrichMs` (0 when nothing was enriched). */
+  chunksPerMinute: number;
+  /** `outputTokens / processedChunks` (0 when no chunk was processed). */
+  outputTokensPerChunk: number;
+  totalChunks: number;
+  processedChunks: number;
+  skippedChunks: number;
+  /** Stub chunks stamped `skipped_low_signal` at 0 LLM calls. */
+  skippedLowSignal: number;
+  skippedAlreadyEnriched: number;
+  failedChunks: number;
+  activeEvidence: number;
+  enrichedEvidence: number;
+  skippedLowSignalEvidence: number;
+  graphComplete: boolean;
+}
+
 export interface GraphRichness {
   entities: number;
   typedEntities: number;
@@ -258,6 +302,8 @@ export interface TierReport {
   multihopBlock?: MultihopBlockStats;
   /** Wave 28 router escalation and abstention telemetry. */
   routerStats?: RouterTierStats;
+  /** Wave 33B: Tier D enrichment receipt (absent on tiers A–C). */
+  enrichment?: TierEnrichmentStats;
   deltaVsTierA: number;
   ingestMs: number;
   enrichMs: number;
@@ -692,6 +738,47 @@ export function renderComparisonMarkdown(report: TierLadderReport): string {
     }
   }
   lines.push("");
+
+  const enrichmentTiers = report.tiers.filter(
+    (tier) => tier.enrichment !== undefined,
+  );
+  if (enrichmentTiers.length > 0) {
+    lines.push("## Tier D enrichment receipts (per tier, with numerators and denominators)");
+    lines.push("");
+    lines.push(
+      "`--profile fast|full` is a deprecated no-op: every Tier D run uses the single compact pipeline " +
+        `(chunksPerCall / maxBatchChars / retireAutoScaffolding recorded below). ` +
+        "`graphComplete` is `(enrichedEvidence + skippedLowSignalEvidence) / activeEvidence`; " +
+        "a `skipped_low_signal` stub is terminal but never counted as enriched.",
+    );
+    lines.push("");
+    lines.push(
+      "| Tier | Pipeline | chunksPerCall | maxWindowChars | retire scaffolding | Enrich wall-clock | LLM calls | Output tokens / chunk | Chunks / minute | skippedLowSignal | graphComplete |",
+    );
+    lines.push("|---|---|---|---|---|---|---|---|---|---|---|");
+    for (const tier of enrichmentTiers) {
+      const stats = tier.enrichment;
+      if (!stats) continue;
+      const complete = stats.graphComplete ? "true" : "false";
+      const legacy = stats.legacyProfileFlag ? ` (\`--profile ${stats.legacyProfileFlag}\` no-op)` : "";
+      lines.push(
+        `| **${tier.tier}** | ${stats.pipeline}${legacy} | ${stats.chunksPerCall} | ${stats.maxWindowChars} | ${stats.retireAutoScaffolding ? "on" : "off"} | ${(stats.enrichMs / 1000).toFixed(1)} s | ${stats.llmCalls} | ${stats.outputTokensPerChunk.toFixed(1)} | ${stats.chunksPerMinute.toFixed(1)} | ${stats.skippedLowSignal} | ${complete} (${stats.enrichedEvidence} enriched + ${stats.skippedLowSignalEvidence} skipped / ${stats.activeEvidence}) |`,
+      );
+    }
+    lines.push("");
+    lines.push(
+      "| Tier | Chunks total | Processed | Skipped | Skipped low-signal | Skipped already-enriched | Failed | Input tokens | Output tokens |",
+    );
+    lines.push("|---|---|---|---|---|---|---|---|---|");
+    for (const tier of enrichmentTiers) {
+      const stats = tier.enrichment;
+      if (!stats) continue;
+      lines.push(
+        `| **${tier.tier}** | ${stats.totalChunks} | ${stats.processedChunks} | ${stats.skippedChunks} | ${stats.skippedLowSignal} | ${stats.skippedAlreadyEnriched} | ${stats.failedChunks} | ${stats.inputTokens} | ${stats.outputTokens} |`,
+      );
+    }
+    lines.push("");
+  }
 
   lines.push("## Enriched graph richness (all suites, per tier)");
   lines.push("");

@@ -113,12 +113,17 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
       scope_id TEXT NOT NULL,
       content_hash TEXT NOT NULL,
       model_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'enriched',
       entities_extracted INTEGER NOT NULL DEFAULT 0,
       relations_extracted INTEGER NOT NULL DEFAULT 0,
       beliefs_extracted INTEGER NOT NULL DEFAULT 0,
       enriched_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_enrichment_state_scope ON enrichment_state(scope_id, enriched_at);
+    -- Wave 33: additive status index, so the coverage watermark can count
+    -- skipped_low_signal rows as an index-only seek instead of a per-call scan
+    -- of every enrichment_state row in the scope.
+    CREATE INDEX IF NOT EXISTS idx_enrichment_state_status ON enrichment_state(scope_id, status);
 
     CREATE TABLE IF NOT EXISTS community_summaries (
       scope_id TEXT NOT NULL,
@@ -318,6 +323,12 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
     CREATE INDEX IF NOT EXISTS idx_entity_degrees_rank
       ON entity_degrees(scope_id, degree DESC, entity_id);
   `);
+
+  // Wave 33: `enrichment_state.status` ('enriched' | 'skipped_low_signal') is
+  // what makes completion accounting honest. Additive and idempotent on every
+  // existing v2 database: legacy rows default to `enriched`, so no schema
+  // version bump and no backfill is needed.
+  ensureColumn(db, "enrichment_state", "status", "TEXT NOT NULL DEFAULT 'enriched'");
 }
 
 // ---------------------------------------------------------------------------
@@ -355,9 +366,30 @@ export interface MarkEvidenceEnrichedInput {
   now?: number;
 }
 
+/**
+ * A stub chunk the extractor never paid a token for.
+ *
+ * Stamped as `status = 'skipped_low_signal'` with the sentinel model id
+ * `system:low-signal`: it is not enrichment, so it must never be reported as
+ * `enrichedEvidence` — but it *is* terminal, so `graphComplete` can be honest.
+ */
+export interface MarkEvidenceSkippedLowSignalInput {
+  evidenceId: string;
+  scopeId: string;
+  contentHash: string;
+  now?: number;
+}
+
 export interface EnrichmentProgress {
   activeEvidence: number;
+  /** Active chunks whose `enrichment_state` row is `enriched` at this content hash. */
   enrichedEvidence: number;
+  /**
+   * Active chunks stamped `skipped_low_signal` at this content hash. Always
+   * disjoint from `enrichedEvidence`; together they are what makes
+   * `graphComplete` provable.
+   */
+  skippedLowSignalEvidence: number;
   enrichedEntities: number;
   typedRelations: number;
   communitySummaries: number;
@@ -1090,8 +1122,16 @@ export class EnrichmentStore {
       params.push(options.minChars);
     }
     const modelId = options.modelId?.trim();
+    // A chunk is done when `enrichment_state` records the *same* content hash,
+    // whether it was enriched by a model or terminally stamped
+    // `skipped_low_signal`. The model-switch re-queue only applies to real
+    // enrichments: `skipped_low_signal` rows carry `model_id = 'system:low-signal'`
+    // and must never be re-sent to every LLM model. Only a new content hash
+    // (a repair) re-queues a skipped chunk.
     conditions.push(
-      "(s.evidence_id IS NULL OR s.content_hash <> e.content_hash OR (? IS NOT NULL AND s.model_id <> ?))",
+      `(s.evidence_id IS NULL
+        OR s.content_hash <> e.content_hash
+        OR (COALESCE(s.status, 'enriched') = 'enriched' AND ? IS NOT NULL AND s.model_id <> ?))`,
     );
     params.push(modelId ?? null, modelId ?? null);
 
@@ -1125,12 +1165,13 @@ export class EnrichmentStore {
   markEvidenceEnriched(entry: MarkEvidenceEnrichedInput): void {
     this.run(
       `INSERT INTO enrichment_state
-       (evidence_id, scope_id, content_hash, model_id, entities_extracted, relations_extracted, beliefs_extracted, enriched_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       (evidence_id, scope_id, content_hash, model_id, status, entities_extracted, relations_extracted, beliefs_extracted, enriched_at)
+       VALUES (?, ?, ?, ?, 'enriched', ?, ?, ?, ?)
        ON CONFLICT(evidence_id) DO UPDATE SET
          scope_id = excluded.scope_id,
          content_hash = excluded.content_hash,
          model_id = excluded.model_id,
+         status = 'enriched',
          entities_extracted = excluded.entities_extracted,
          relations_extracted = excluded.relations_extracted,
          beliefs_extracted = excluded.beliefs_extracted,
@@ -1148,16 +1189,59 @@ export class EnrichmentStore {
     );
   }
 
+  /**
+   * Stamps a stub chunk as terminally `skipped_low_signal`.
+   *
+   * Zero entities, zero relations, zero beliefs, sentinel model
+   * `system:low-signal`. The row is terminal (a re-run costs no LLM call), and
+   * the same helper flips it back to `enriched` later only through
+   * {@link markEvidenceEnriched} after a repair changed the content hash.
+   */
+  markEvidenceSkippedLowSignal(entry: MarkEvidenceSkippedLowSignalInput): void {
+    this.run(
+      `INSERT INTO enrichment_state
+       (evidence_id, scope_id, content_hash, model_id, status, entities_extracted, relations_extracted, beliefs_extracted, enriched_at)
+       VALUES (?, ?, ?, 'system:low-signal', 'skipped_low_signal', 0, 0, 0, ?)
+       ON CONFLICT(evidence_id) DO UPDATE SET
+         scope_id = excluded.scope_id,
+         content_hash = excluded.content_hash,
+         model_id = excluded.model_id,
+         status = 'skipped_low_signal',
+         entities_extracted = 0,
+         relations_extracted = 0,
+         beliefs_extracted = 0,
+         enriched_at = excluded.enriched_at`,
+      [
+        entry.evidenceId,
+        entry.scopeId,
+        entry.contentHash,
+        this.now(entry.now),
+      ],
+    );
+  }
+
   enrichmentProgress(scopeId: string): EnrichmentProgress {
     const active = this.get<{ n: number }>(
       "SELECT COUNT(*) AS n FROM evidence WHERE scope_id = ? AND status = 'active' AND expired_at IS NULL",
       [scopeId],
     );
+    // `enrichedEvidence` counts real enrichment only: a `skipped_low_signal`
+    // row must never be reported as enriched. The skipped count is reported
+    // separately and is what closes `graphComplete` honestly.
     const enriched = this.get<{ n: number }>(
       `SELECT COUNT(*) AS n FROM evidence e
        JOIN enrichment_state s ON s.evidence_id = e.id
        WHERE e.scope_id = ? AND e.status = 'active' AND e.expired_at IS NULL
-         AND s.content_hash = e.content_hash`,
+         AND s.content_hash = e.content_hash
+         AND COALESCE(s.status, 'enriched') = 'enriched'`,
+      [scopeId],
+    );
+    const skippedLowSignal = this.get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM evidence e
+       JOIN enrichment_state s ON s.evidence_id = e.id
+       WHERE e.scope_id = ? AND e.status = 'active' AND e.expired_at IS NULL
+         AND s.content_hash = e.content_hash
+         AND s.status = 'skipped_low_signal'`,
       [scopeId],
     );
     const entities = this.get<{ n: number }>(
@@ -1173,12 +1257,14 @@ export class EnrichmentStore {
       [scopeId],
     );
     const last = this.get<{ at: number | null }>(
-      "SELECT MAX(enriched_at) AS at FROM enrichment_state WHERE scope_id = ?",
+      `SELECT MAX(enriched_at) AS at FROM enrichment_state
+        WHERE scope_id = ? AND COALESCE(status, 'enriched') = 'enriched'`,
       [scopeId],
     );
     return {
       activeEvidence: Number(active?.n ?? 0),
       enrichedEvidence: Number(enriched?.n ?? 0),
+      skippedLowSignalEvidence: Number(skippedLowSignal?.n ?? 0),
       enrichedEntities: Number(entities?.n ?? 0),
       typedRelations: Number(relations?.n ?? 0),
       communitySummaries: Number(summaries?.n ?? 0),

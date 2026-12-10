@@ -4922,8 +4922,6 @@ export interface EnrichJob {
   scopeId: string;
   status: BackgroundJobStatus;
   mode: "full" | "communities";
-  /** `"fast"` packs adjacent chunks into one call; `"full"` is per-chunk. */
-  profile: "fast" | "full";
   concurrency: number;
   /** Targeted gap-closing request: only these documents were queued. */
   sourceUris?: string[];
@@ -5067,7 +5065,6 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
         jobId: running.id,
         scopeId,
         concurrency: running.concurrency,
-        profile: running.profile,
         status: running.status,
         alreadyRunning: true,
         // The caller must be able to tell a scope-wide run from a targeted one.
@@ -5085,9 +5082,12 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
     1,
     64,
   );
-  // `"fast"` packs ~12 adjacent chunks into one call; `"full"` keeps one
-  // request per window. An explicit `chunksPerCall` always wins (1..24).
-  const profile: "fast" | "full" = pickString(payload, ["profile"]) === "fast" ? "fast" : "full";
+  // Tier D is one unified compact pipeline: `profile` is a deprecated no-op
+  // request field kept only so older clients (and their `"fast"`/`"full"`
+  // payloads) never get a 400. It is parsed — and therefore never rejected —
+  // but it no longer selects a mode and is not echoed back.
+  const legacyProfile = pickString(payload, ["profile"]);
+  void legacyProfile;
   const requestedChunksPerCall = pickNumber(payload, ["chunksPerCall", "chunks_per_call"]);
   const chunksPerCall =
     requestedChunksPerCall !== undefined
@@ -5108,7 +5108,6 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
     scopeId,
     status: "running",
     mode,
-    profile,
     concurrency,
     ...(sourceUris.length > 0 ? { sourceUris } : {}),
     controller: new AbortController(),
@@ -5122,7 +5121,6 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
     llm,
     scopeId,
     concurrency,
-    profile,
     signal: job.controller.signal,
     ...(chunksPerCall !== undefined ? { chunksPerCall } : {}),
     ...(retireAutoScaffolding !== undefined ? { retireAutoScaffolding } : {}),
@@ -5177,7 +5175,6 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
       jobId: job.id,
       scopeId,
       concurrency,
-      profile,
       ...(chunksPerCall !== undefined ? { chunksPerCall } : {}),
       ...(retireAutoScaffolding !== undefined ? { retireAutoScaffolding } : {}),
       ...(detailPass !== undefined ? { detailPass } : {}),
@@ -5247,13 +5244,19 @@ function enrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
     "SELECT COUNT(*) AS n FROM evidence WHERE scope_id = ? AND status = 'active' AND expired_at IS NULL",
   );
   let enrichedEvidence = 0;
+  let skippedLowSignalEvidence = 0;
   try {
     const progress = engine.enrichmentStore.enrichmentProgress(scopeId);
     enrichedEvidence = Math.max(0, Number(progress.enrichedEvidence ?? 0));
+    skippedLowSignalEvidence = Math.max(0, Number(progress.skippedLowSignalEvidence ?? 0));
   } catch {
     // A database without the enrichment tables reports zeros, never throws.
   }
   enrichedEvidence = Math.min(activeEvidence, enrichedEvidence);
+  skippedLowSignalEvidence = Math.min(
+    Math.max(0, activeEvidence - enrichedEvidence),
+    skippedLowSignalEvidence,
+  );
   return {
     entities: count(
       "SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND kind IS NOT NULL AND kind <> ''",
@@ -5271,10 +5274,15 @@ function enrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
     tripleVectors: count("SELECT COUNT(*) AS n FROM triple_vectors WHERE scope_id = ?"),
     synonymEdges: count("SELECT COUNT(*) AS n FROM synonym_edges WHERE scope_id = ?"),
     // Tier D coverage: how much of the scope the LLM layer has actually seen.
+    // `enrichedEvidence` is real enrichment only; a `skipped_low_signal` stub is
+    // terminal but is never reported as enriched. Together they are what makes
+    // `graphComplete` honest instead of permanently false on a noisy corpus.
     activeEvidence,
     enrichedEvidence,
-    unenrichedEvidence: Math.max(0, activeEvidence - enrichedEvidence),
-    graphComplete: activeEvidence > 0 && enrichedEvidence >= activeEvidence,
+    skippedLowSignalEvidence,
+    unenrichedEvidence: Math.max(0, activeEvidence - enrichedEvidence - skippedLowSignalEvidence),
+    graphComplete:
+      activeEvidence > 0 && enrichedEvidence + skippedLowSignalEvidence >= activeEvidence,
   };
 }
 
@@ -5321,7 +5329,6 @@ function enrichStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
       scopeId: job.scopeId,
       status: job.status,
       mode: job.mode,
-      profile: job.profile,
       concurrency: job.concurrency,
       ...(job.sourceUris && job.sourceUris.length > 0 ? { sourceUris: job.sourceUris } : {}),
       ...(job.progress ? { progress: job.progress } : {}),
@@ -5405,7 +5412,6 @@ function enrichJobView(job: EnrichJob): JsonObject {
     scopeId: job.scopeId,
     status: job.status,
     mode: job.mode,
-    profile: job.profile,
     concurrency: job.concurrency,
     ...(job.sourceUris && job.sourceUris.length > 0 ? { sourceUris: job.sourceUris } : {}),
     ...(job.abortRequested ? { abortRequested: true } : {}),

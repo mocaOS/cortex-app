@@ -2244,25 +2244,36 @@ paths:
             values:
 
             - `all` — no filter (the default).
-            - `tier_d` — every active chunk is LLM-enriched at the current
-              `content_hash` (`chunkCount > 0 && enrichedChunks >= chunkCount`).
+            - `skipped_low_signal` — no chunk was LLM-enriched because every
+              active chunk is a terminal low-signal stub
+              (`chunkCount > 0 && enrichedChunks === 0 &&
+              skippedLowSignalChunks >= chunkCount`).
+            - `tier_d` — at least one chunk LLM-enriched and every active chunk
+              terminal at the current `content_hash` (`chunkCount > 0 &&
+              enrichedChunks > 0 && enrichedChunks + skippedLowSignalChunks >=
+              chunkCount`).
             - `enriched` — alias for `tier_d`.
-            - `unenriched` — at least one active chunk still lacks an
-              up-to-date `enrichment_state` row, i.e. the set a Tier D pass
-              would pick up.
+            - `unenriched` — at least one active chunk is still pending, i.e.
+              the set a Tier D pass would pick up (`enrichedChunks +
+              skippedLowSignalChunks < chunkCount`).
             - `gaps` — alias for `unenriched`.
-            - `partial` — some but not all active chunks are LLM-enriched
-              (`enrichedChunks > 0 && enrichedChunks < chunkCount`).
-            - `embedded` — zero chunks LLM-enriched and every active chunk
-              carries a dense (non-hash) vector.
-            - `basic` — zero chunks LLM-enriched and fewer than all chunks
-              carry a dense vector: Tier A/B structural Auto-KG + FTS5,
-              including documents still awaiting vector backfill.
+            - `partial` — some but not all active chunks are terminal
+              (`enrichedChunks > 0 && enrichedChunks + skippedLowSignalChunks <
+              chunkCount`).
+            - `embedded` — zero chunks LLM-enriched, no terminal low-signal
+              coverage, and every active chunk carries a dense (non-hash)
+              vector.
+            - `basic` — zero chunks LLM-enriched, no terminal low-signal
+              coverage, and fewer than all chunks carry a dense vector: Tier
+              A/B structural Auto-KG + FTS5, including documents still awaiting
+              vector backfill.
 
-            Unknown values are ignored, never an error.
+            Every value matches `enrichmentStatusOf` exactly, so a filter
+            returns precisely the documents its status names. Unknown values are
+            ignored, never an error.
           schema:
             type: string
-            enum: [all, tier_d, enriched, unenriched, gaps, partial, embedded, basic]
+            enum: [all, tier_d, enriched, unenriched, gaps, partial, embedded, basic, skipped_low_signal]
             default: all
         - name: limit
           in: query
@@ -3105,16 +3116,24 @@ paths:
       summary: Start background LLM graph enrichment
       description: |
         Starts the Tier D path for one scope and returns immediately: a `202`
-        with a `jobId`, the resolved `scopeId`, the effective `concurrency`,
-        `profile` and `mode`. Nothing about the write path changes — enrichment
-        reads the committed evidence and adds typed entities, typed relations and
-        quote-verified beliefs in three phases (extraction, alias consolidation,
-        community summaries) in the background.
+        with a `jobId`, the resolved `scopeId`, the effective `concurrency` and
+        `mode`. There is exactly one Tier D pipeline — compact typed extraction
+        packing up to 12 chunks / 14,000 characters per call (across documents
+        for short chunks), `4,096` output tokens with batch bisection, and
+        Auto-KG scaffolding retired by default; the deprecated `profile` request
+        field is tolerated as a no-op. Nothing about the write path changes —
+        enrichment reads the committed evidence and adds typed entities, typed
+        relations and quote-verified beliefs in three phases (extraction, alias
+        consolidation, community summaries) in the background.
 
         The run is idempotent and resumable: a chunk is skipped when
         `enrichment_state` already records its `(evidence_id, content_hash)`
         pair, so unchanged chunks are never re-billed and an edited document
-        (new `content_hash`) re-queues automatically. Omit `sourceUri` /
+        (new `content_hash`) re-queues automatically. A chunk no model can read
+        — shorter than 80 characters, below a 30% letter ratio, or a pure
+        table/code/punctuation stub — is stamped `skipped_low_signal` at 0 LLM
+        calls, so re-running is free and `graphComplete` can honestly reach
+        `true`. A repair that changes the `content_hash` re-queues it. Omit `sourceUri` /
         `sourceUris` for a scope-wide incremental run (what `/ui`'s one-click
         gap buttons send as `{ scopeId }`); pass `sourceUri` or `sourceUris` to
         target specific documents (what the per-document `Enrich` row button
@@ -3137,7 +3156,6 @@ paths:
               scope: scope:private
               mode: full
               concurrency: 4
-              chunksPerCall: 2
               extractBeliefs: true
       responses:
         "202":
@@ -8211,7 +8229,7 @@ components:
       additionalProperties: false
     GraphCoreStats:
       type: object
-      required: [documents, evidence, beliefs, entities, relations, connectedEntities, embeddedEvidence, enrichedEvidence, unenrichedEvidence, enrichedDocuments, unenrichedDocuments, graphComplete]
+      required: [documents, evidence, beliefs, entities, relations, connectedEntities, embeddedEvidence, enrichedEvidence, skippedLowSignalEvidence, unenrichedEvidence, enrichedDocuments, unenrichedDocuments, graphComplete]
       properties:
         documents:
           type: integer
@@ -8230,25 +8248,30 @@ components:
           description: Active, unexpired evidence chunks carrying a dense (non-hash) vector in `vectors`. A `cortex-ngram-hash*` vector is the Tier A lexical stand-in and never counts here.
         enrichedEvidence:
           type: integer
-          description: Active, unexpired evidence chunks whose `enrichment_state` row is up to date — it exists and its `content_hash` equals the evidence `content_hash`. Always emitted; `0` when the scope was never enriched.
+          description: Active, unexpired evidence chunks whose `enrichment_state` row is up to date **and** `status = 'enriched'`. A `skipped_low_signal` stub is never counted here. Always emitted; `0` when the scope was never enriched.
+        skippedLowSignalEvidence:
+          type: integer
+          description: Active, unexpired evidence chunks terminally stamped `enrichment_state.status = 'skipped_low_signal'` at the current content hash — stubs shorter than 80 characters, below a 30% letter ratio or carrying almost no prose outside code/table punctuation. They cost 0 LLM calls and 0 tokens, and are reported here rather than hidden inside `enrichedEvidence`.
         unenrichedEvidence:
           type: integer
-          description: Active, unexpired evidence chunks still awaiting Tier D enrichment (`evidence - enrichedEvidence`). The embedded and enriched counts need not sum to `evidence`, because a chunk can be embedded, enriched, neither or both.
+          description: Active, unexpired evidence chunks still awaiting Tier D enrichment (`evidence - enrichedEvidence - skippedLowSignalEvidence`). The embedded and enriched counts need not sum to `evidence`, because a chunk can be embedded, enriched, skipped, neither or both.
         enrichedDocuments:
           type: integer
-          description: Source documents whose every active chunk has an up-to-date `enrichment_state` row. Evidence without a `source_uri` is grouped as `evidence://<id>`.
+          description: Source documents with at least one enriched chunk whose every active chunk is terminal (`enrichedChunks + skippedLowSignalChunks >= chunkCount`). Evidence without a `source_uri` is grouped as `evidence://<id>`.
         unenrichedDocuments:
           type: integer
-          description: Source documents with at least one active chunk a Tier D pass would still pick up (`documents - enrichedDocuments`).
+          description: Source documents with at least one active chunk a Tier D pass would still pick up (`enrichedChunks + skippedLowSignalChunks < chunkCount`).
         graphComplete:
           type: boolean
           description: |
             True when the scope has at least one active, unexpired chunk
-            (`evidence > 0`) and every such chunk has an up-to-date
-            `enrichment_state` row matching its `content_hash`. A scope that was
-            Tier D-enriched and whose ingest model is later switched off still
-            reports `true`; a fresh Tier A–C scope with no enrichment reports
-            `false`. Always emitted.
+            (`evidence > 0`) and every such chunk is terminal — either an
+            up-to-date `enrichment_state` row with `status = 'enriched'` or a
+            `status = 'skipped_low_signal'` stamp at the same `content_hash`
+            (`enrichedEvidence + skippedLowSignalEvidence >= evidence`). A scope
+            that was Tier D-enriched and whose ingest model is later switched
+            off still reports `true`; a fresh Tier A–C scope with no enrichment
+            reports `false`. Always emitted.
       additionalProperties: false
     GraphNeighborhoodDoc:
       type: object
@@ -8496,7 +8519,7 @@ components:
       additionalProperties: true
     ScopeDocumentSummary:
       type: object
-      required: [sourceUri, filename, title, sourceType, format, chunkCount, totalBytes, recordedAt, embeddedChunks, enrichedChunks, enrichmentStatus]
+      required: [sourceUri, filename, title, sourceType, format, chunkCount, totalBytes, recordedAt, embeddedChunks, enrichedChunks, skippedLowSignalChunks, enrichmentStatus]
       properties:
         sourceUri:
           type: string
@@ -8527,23 +8550,32 @@ components:
         enrichedChunks:
           type: integer
           minimum: 0
-          description: Active chunks of this document with an up-to-date `enrichment_state` row — one exists and its `content_hash` equals the chunk's `content_hash`.
+          description: Active chunks of this document with an up-to-date `enrichment_state` row whose `status = 'enriched'` — one exists and its `content_hash` equals the chunk's `content_hash`. A `skipped_low_signal` stub is never counted here.
+        skippedLowSignalChunks:
+          type: integer
+          minimum: 0
+          description: Active chunks of this document terminally stamped `enrichment_state.status = 'skipped_low_signal'` at the current content hash (pure table/code/punctuation stubs, 0 LLM calls). Always emitted; `0` when none.
         enrichmentStatus:
           type: string
-          enum: [tier_d, partial, embedded, basic]
+          enum: [tier_d, partial, embedded, basic, skipped_low_signal]
           description: |
-            Coverage class for this document, derived from the two counters
-            above (`enrichmentStatusOf`):
+            Coverage class for this document, derived from the counters above
+            (`enrichmentStatusOf`). "Terminal" means
+            `enrichedChunks + skippedLowSignalChunks >= chunkCount`:
 
-            - `tier_d` — every active chunk is LLM-enriched
-              (`chunkCount > 0 && enrichedChunks >= chunkCount`).
-            - `partial` — at least one, but not all, active chunks are
-              LLM-enriched (`enrichedChunks > 0 && enrichedChunks < chunkCount`).
-            - `embedded` — zero chunks LLM-enriched and every active chunk
-              carries a non-hash dense vector (`enrichedChunks === 0 &&
-              chunkCount > 0 && embeddedChunks >= chunkCount`).
-            - `basic` — zero chunks LLM-enriched and fewer than all chunks carry
-              a dense vector: Tier A/B structural Auto-KG + FTS5, including
+            - `skipped_low_signal` — no chunk was enriched because every active
+              chunk is a terminal low-signal stub
+              (`enrichedChunks === 0 && skippedLowSignalChunks >= chunkCount`).
+            - `tier_d` — at least one chunk LLM-enriched and every active chunk
+              terminal (`enrichedChunks > 0 && enrichedChunks +
+              skippedLowSignalChunks >= chunkCount`).
+            - `partial` — at least one chunk LLM-enriched and at least one still
+              pending (`enrichedChunks > 0 && enrichedChunks +
+              skippedLowSignalChunks < chunkCount`).
+            - `embedded` — no LLM enrichment and no terminal coverage yet, but
+              every active chunk carries a non-hash dense vector.
+            - `basic` — no LLM enrichment and fewer than all chunks carry a
+              dense vector: Tier A/B structural Auto-KG + FTS5, including
               documents still awaiting vector backfill.
         lastEnrichedAt:
           type: integer
@@ -8555,7 +8587,7 @@ components:
     ScopeDocumentsCoverage:
       type: object
       description: Scope-level document and chunk coverage, so an operator can see how much of the corpus the graph actually covers before starting a Tier D pass. Always describes the whole scope, never the requested page or filter.
-      required: [totalDocuments, tierDDocuments, partialDocuments, embeddedDocuments, basicDocuments, unenrichedDocuments, totalChunks, embeddedChunks, enrichedChunks, unenrichedChunks, graphComplete]
+      required: [totalDocuments, tierDDocuments, partialDocuments, embeddedDocuments, basicDocuments, skippedLowSignalDocuments, unenrichedDocuments, totalChunks, embeddedChunks, enrichedChunks, skippedLowSignalChunks, unenrichedChunks, graphComplete]
       properties:
         totalDocuments:
           type: integer
@@ -8564,23 +8596,27 @@ components:
         tierDDocuments:
           type: integer
           minimum: 0
-          description: Documents whose active, non-expired chunks are all LLM-enriched (`chunkCount > 0 && enrichedChunks >= chunkCount`).
+          description: Documents with at least one LLM-enriched chunk whose every active chunk is terminal (`chunkCount > 0 && enrichedChunks > 0 && enrichedChunks + skippedLowSignalChunks >= chunkCount`).
         partialDocuments:
           type: integer
           minimum: 0
-          description: Documents with at least one, but not all, active chunks LLM-enriched (`enrichedChunks > 0 && enrichedChunks < chunkCount`).
+          description: Documents with at least one LLM-enriched chunk and at least one still-pending chunk (`enrichedChunks > 0 && enrichedChunks + skippedLowSignalChunks < chunkCount`).
         embeddedDocuments:
           type: integer
           minimum: 0
-          description: Documents with zero LLM enrichment whose every active chunk carries a non-hash dense vector.
+          description: Documents with zero LLM enrichment, zero terminal low-signal coverage, and every active chunk carrying a non-hash dense vector.
         basicDocuments:
           type: integer
           minimum: 0
-          description: Documents with zero LLM enrichment and fewer than all chunks carrying a dense vector — Tier A/B structural Auto-KG + FTS5, including documents still awaiting vector backfill.
+          description: Documents with zero LLM enrichment, zero terminal low-signal coverage and fewer than all chunks carrying a dense vector — Tier A/B structural Auto-KG + FTS5, including documents still awaiting vector backfill.
+        skippedLowSignalDocuments:
+          type: integer
+          minimum: 0
+          description: Documents whose every active chunk is a terminal `skipped_low_signal` stub (0 LLM calls). They are terminal, so they are not counted as unenriched.
         unenrichedDocuments:
           type: integer
           minimum: 0
-          description: Documents a Tier D pass would pick up (`totalDocuments - tierDDocuments`, i.e. `partialDocuments + embeddedDocuments + basicDocuments`).
+          description: Documents a Tier D pass would still pick up — `(enrichedChunks + skippedLowSignalChunks) < chunkCount`, i.e. `partialDocuments + embeddedDocuments + basicDocuments`.
         totalChunks:
           type: integer
           minimum: 0
@@ -8591,16 +8627,23 @@ components:
         enrichedChunks:
           type: integer
           minimum: 0
+          description: Active chunks across the scope with `enrichment_state.status = 'enriched'` at the current content hash.
+        skippedLowSignalChunks:
+          type: integer
+          minimum: 0
+          description: Active chunks across the scope terminally stamped `skipped_low_signal` at the current content hash (0 LLM calls, 0 tokens).
         unenrichedChunks:
           type: integer
           minimum: 0
+          description: Active chunks still awaiting Tier D enrichment (`Math.max(0, totalChunks - enrichedChunks - skippedLowSignalChunks)`).
         graphComplete:
           type: boolean
           description: |
             True when the scope has at least one active, non-expired chunk
-            (`totalChunks > 0`) and every such chunk has an up-to-date
-            `enrichment_state` row matching its `content_hash`
-            (`enrichedChunks >= totalChunks`). A
+            (`totalChunks > 0`) and every such chunk is terminal — either
+            `enrichment_state.status = 'enriched'` or `status =
+            'skipped_low_signal'` at the same `content_hash`
+            (`enrichedChunks + skippedLowSignalChunks >= totalChunks`). A
             previously Tier D-enriched scope still reports `true` after the
             ingest model is switched off — enrichment is *stored*, not
             re-derived — while a fresh Tier A–C scope with no enrichment reports
@@ -9259,23 +9302,24 @@ components:
         profile:
           type: string
           enum: [full, fast]
-          default: full
+          deprecated: true
           description: |
-            Extraction profile. `full` keeps one prompt per chunk window.
-            `fast` packs up to 12 consecutive chunks of one document (roughly
-            14k characters) into a single call, trading verbose per-chunk
-            context rewrites and long entity descriptions for compact typed
-            entities, canonical relations and verbatim-quoted claims. Any value
-            other than `fast` runs the `full` profile.
+            Deprecated no-op retained for wire compatibility. Tier D is one
+            unified compact pipeline: `full` and `fast` both run the 12-chunk /
+            14,000-character, scaffolding-retiring extractor, so the value is
+            accepted (never a `400`) and simply ignored. It is no longer echoed
+            on the `202` body.
         chunksPerCall:
           type: integer
           minimum: 1
           maximum: 24
           description: |
-            Adjacent chunks from the same document packed into one prompt,
-            clamped 1–24. Defaults to `2` on the `full` profile and `12` on the
-            `fast` profile; an explicit value always wins (`chunks_per_call` is
-            accepted as an alias).
+            Chunks packed into one prompt, clamped 1–24, across documents as
+            well as within one: short chunks from up to this many documents
+            share a call (a 1-chunk-per-document corpus therefore costs about
+            one call per `chunksPerCall` documents), while a chunk longer than
+            3,200 characters is windowed alone. Defaults to `12`; an explicit
+            value always wins (`chunks_per_call` is accepted as an alias).
         maxChunks:
           type: integer
           minimum: 0
@@ -9292,8 +9336,8 @@ components:
             `el_auto_*` mention links) and the `co_occurs` edges that duplicate
             typed relations for an already-covered document. `ent_llm_*` and
             curated entities are never touched, and neither are typed
-            relations. Defaults to `false` on the `full` profile and `true` on
-            the `fast` profile.
+            relations. Defaults to `true` for every Tier D run; pass `false` to
+            opt out explicitly.
         retire_auto_scaffolding:
           type: boolean
           description: snake_case alias of `retireAutoScaffolding`.
@@ -9334,8 +9378,9 @@ components:
       type: object
       description: |
         Accepted `POST /v1/enrich` body. Enrichment continues in the background;
-        poll `GET /v1/enrich/status`. `profile` is always present and describes
-        the run that is actually executing. `sourceUris` is present whenever the
+        poll `GET /v1/enrich/status`. There is no `profile` any more — Tier D is
+        one unified compact pipeline — and the deprecated request field is
+        neither required nor echoed. `sourceUris` is present whenever the
         **running** job is targeted: on a fresh start whose request supplied
         `sourceUri`/`sourceUris`, and on a re-attach to an already-running
         targeted job (the list then describes that running job, not the later
@@ -9343,7 +9388,7 @@ components:
         re-attach the body also carries `alreadyRunning: true` and omits `mode`,
         the request's own `chunksPerCall` / `retireAutoScaffolding` /
         `detailPass` overrides and `startedAt`.
-      required: [success, jobId, scopeId, status, profile]
+      required: [success, jobId, scopeId, status]
       properties:
         success:
           type: boolean
@@ -9361,23 +9406,19 @@ components:
           type: integer
           minimum: 1
           maximum: 64
-        profile:
-          type: string
-          enum: [full, fast]
-          description: Extraction profile of the running job — `fast` packs adjacent chunks into fewer, larger calls.
         chunksPerCall:
           type: integer
           minimum: 1
           maximum: 24
           description: |
-            Effective adjacent-chunks-per-call override, present only when the
-            start request supplied `chunksPerCall` / `chunks_per_call`. Omitted
-            when the profile default applies.
+            Effective chunks-per-call override, present only when the start
+            request supplied `chunksPerCall` / `chunks_per_call`. Omitted when
+            the pipeline default (`12`) applies.
         retireAutoScaffolding:
           type: boolean
           description: |
             Present only when the start request supplied this override; omitted
-            when the profile default (off for `full`, on for `fast`) applies.
+            when the pipeline default (`true`) applies.
         detailPass:
           type: boolean
           description: Present only when the start request asked for the second detail pass.
@@ -9472,7 +9513,7 @@ components:
         counts:
           type: object
           description: Current stored counts for the scope (not the job's own totals). Every field is always emitted, so a caller never has to guess whether a counter is unsupported.
-          required: [entities, relations, communitySummaries, evidenceContexts, tripleVectors, synonymEdges, activeEvidence, enrichedEvidence, unenrichedEvidence, graphComplete]
+          required: [entities, relations, communitySummaries, evidenceContexts, tripleVectors, synonymEdges, activeEvidence, enrichedEvidence, skippedLowSignalEvidence, unenrichedEvidence, graphComplete]
           properties:
             entities:
               type: integer
@@ -9499,19 +9540,26 @@ components:
               description: Active, unexpired evidence rows in the scope — the denominator for the coverage counters below.
             enrichedEvidence:
               type: integer
-              description: Active, unexpired evidence rows with an up-to-date `enrichment_state` row whose `content_hash` equals the evidence `content_hash`.
+              description: Active, unexpired evidence rows with an up-to-date `enrichment_state` row whose `content_hash` equals the evidence `content_hash` **and** `status = 'enriched'`. A `skipped_low_signal` stub is never counted here.
+            skippedLowSignalEvidence:
+              type: integer
+              description: Active, unexpired evidence rows terminally stamped `enrichment_state.status = 'skipped_low_signal'` at the current content hash — stubs the extractor skipped at 0 LLM calls and 0 tokens. Reported separately, never folded into `enrichedEvidence`.
             unenrichedEvidence:
               type: integer
-              description: Active, unexpired evidence rows still waiting for enrichment (`activeEvidence - enrichedEvidence`); this is what a follow-up scope-wide `POST /v1/enrich` would pick up.
+              description: Active, unexpired evidence rows still waiting for enrichment (`activeEvidence - enrichedEvidence - skippedLowSignalEvidence`); this is what a follow-up scope-wide `POST /v1/enrich` would pick up.
             graphComplete:
               type: boolean
               description: |
                 True whenever `activeEvidence > 0` and every active, unexpired
-                chunk has an up-to-date `enrichment_state` row whose
-                `content_hash` equals the chunk's `content_hash`
-                (`unenrichedEvidence === 0`). A job that skipped
+                chunk is terminal — an up-to-date `enrichment_state` row with
+                `status = 'enriched'`, or a `status = 'skipped_low_signal'`
+                stamp at the same `content_hash`
+                (`enrichedEvidence + skippedLowSignalEvidence >= activeEvidence`,
+                i.e. `unenrichedEvidence === 0`). A job that skipped
                 already-enriched chunks still leaves it `true` when those
-                skips cover the remaining chunks. A scope enriched earlier
+                skips cover the remaining chunks, and a corpus of garbled stubs
+                reads `true` instead of staying "incomplete" forever — with the
+                skipped count reported, not hidden. A scope enriched earlier
                 still reports `true` if the ingest model is switched off
                 afterwards; a fresh Tier A–C scope with no enrichment reports
                 `false`.
@@ -9530,10 +9578,6 @@ components:
             mode:
               type: string
               enum: [full, communities]
-            profile:
-              type: string
-              enum: [full, fast]
-              description: Extraction profile of the recorded job.
             concurrency:
               type: integer
             sourceUris:

@@ -238,7 +238,9 @@ describe("wave32 abortable background jobs", () => {
       detailPass: true,
     });
     expect(started.status).toBe(202);
-    expect(started.json["profile"]).toBe("fast");
+    // Tier D has one unified pipeline now: the deprecated `profile` request
+    // field is tolerated (no 400) but no longer brands the response.
+    expect(started.json["profile"]).toBeUndefined();
     expect(started.json["chunksPerCall"]).toBe(8);
     expect(started.json["retireAutoScaffolding"]).toBe(true);
     expect(started.json["detailPass"]).toBe(true);
