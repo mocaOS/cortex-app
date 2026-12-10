@@ -1,0 +1,242 @@
+{
+  "schema": 1,
+  "id": "2026-12-10-v2-0c65dfc-quick",
+  "date": "2026-12-10",
+  "revision": "0c65dfc",
+  "scale": "quick",
+  "status": "preview",
+  "note": "Replace with a newer snapshot when v2 launches or improves; v1 rows stay frozen.",
+  "models": {
+    "embedder": "qwen3-vl-embedding-2b",
+    "embeddingDim": 2048,
+    "reranker": "local-rerank",
+    "graphModel": "local-agent"
+  },
+  "tierLadder": {
+    "splitHashes": {
+      "musique_2wiki": "6dd4539b55502a816bad77786204edcc128f353622055bcea625e47e5c5045a4",
+      "beir_scifact": "8b3d01de68b22223a8c03dd66d7015f646b246152b0dc6242f90e909c76df74f",
+      "crosslingual_semantic": "5a876877b865bf23f1239336bfd53379540f4f5086676757e5bebfa6a03c790f",
+      "graphrag_governance": "526703058533fc521a608ae9c51c61cd447ba2588dbcf13db6e1c1122e9fa0dc",
+      "multihop_hidden_bridge": "e6dd19e48ff2d14f96f6c50473196a3b820b54b986c0013b2fb559155b3a8446",
+      "crossdoc_synthesis": "8c3c949900122e614e0745d7617232e9f5b23fb848093ece8381e5afeca2c4bb"
+    },
+    "tiers": {
+      "A": {
+        "label": "Basic (CPU Rerank, Zero Keys)",
+        "scores": {
+          "musique_2wiki": 0.850464,
+          "beir_scifact": 0.660458,
+          "longmemeval": 1,
+          "crosslingual_semantic": 0.657732,
+          "graphrag_governance": 1,
+          "multihop_hidden_bridge": 0.375619,
+          "crossdoc_synthesis": 0.920139
+        },
+        "five": 83.37,
+        "all": 78.06,
+        "six": 74.40686666666667,
+        "latency": {
+          "p50Ms": 18.285,
+          "p95Ms": 65.82,
+          "count": 28
+        },
+        "ingestMs": 1065.566,
+        "enrichMs": 0,
+        "forbidden": 0,
+        "mode": {
+          "embedder": "cortex-ngram-hash-v2@256",
+          "reranker": "rerank:cpu-cross-v1",
+          "ingestModel": null,
+          "decomposer": null,
+          "concurrency": 0,
+          "degraded": [],
+          "mock": false
+        }
+      },
+      "B": {
+        "label": "Improved (+ Dedicated GPU Reranker)",
+        "scores": {
+          "musique_2wiki": 0.930312,
+          "beir_scifact": 0.731712,
+          "longmemeval": 1,
+          "crosslingual_semantic": 0.75,
+          "graphrag_governance": 1,
+          "multihop_hidden_bridge": 0.556845,
+          "crossdoc_synthesis": 0.947917
+        },
+        "five": 88.24,
+        "all": 84.53,
+        "six": 81.94643333333333,
+        "latency": {
+          "p50Ms": 287.239,
+          "p95Ms": 660.876,
+          "count": 28
+        },
+        "ingestMs": 895.248,
+        "enrichMs": 0,
+        "forbidden": 0,
+        "mode": {
+          "embedder": "cortex-ngram-hash-v2@256",
+          "reranker": "local-rerank",
+          "ingestModel": null,
+          "decomposer": null,
+          "concurrency": 0,
+          "degraded": [],
+          "mock": false
+        }
+      },
+      "C": {
+        "label": "Embeddings (+ Dense Neural Vectors + GPU Reranker)",
+        "scores": {
+          "musique_2wiki": 0.950837,
+          "beir_scifact": 0.75033,
+          "longmemeval": 1,
+          "crosslingual_semantic": 1,
+          "graphrag_governance": 0.916667,
+          "multihop_hidden_bridge": 0.708668,
+          "crossdoc_synthesis": 0.861111
+        },
+        "five": 92.36,
+        "all": 88.39,
+        "six": 86.46021666666667,
+        "latency": {
+          "p50Ms": 304.265,
+          "p95Ms": 1017.63,
+          "count": 28
+        },
+        "ingestMs": 5027.134,
+        "enrichMs": 0,
+        "forbidden": 0,
+        "mode": {
+          "embedder": "qwen3-vl-embedding-2b",
+          "reranker": "local-rerank",
+          "ingestModel": null,
+          "decomposer": null,
+          "concurrency": 0,
+          "degraded": [],
+          "mock": false
+        }
+      },
+      "D": {
+        "label": "Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment)",
+        "scores": {
+          "musique_2wiki": 1,
+          "beir_scifact": 0.75033,
+          "longmemeval": 1,
+          "crosslingual_semantic": 1,
+          "graphrag_governance": 0.916667,
+          "multihop_hidden_bridge": 0.693149,
+          "crossdoc_synthesis": 0.864583
+        },
+        "five": 93.34,
+        "all": 88.92,
+        "six": 87.07881666666667,
+        "latency": {
+          "p50Ms": 451.959,
+          "p95Ms": 3565.729,
+          "count": 28
+        },
+        "ingestMs": 702.213,
+        "enrichMs": 234445.466,
+        "forbidden": 0,
+        "mode": {
+          "embedder": "qwen3-vl-embedding-2b",
+          "reranker": "local-rerank",
+          "ingestModel": "local-agent",
+          "decomposer": "local-agent",
+          "concurrency": 16,
+          "degraded": [],
+          "mock": false
+        }
+      }
+    }
+  },
+  "liveBenchmark": {
+    "tier0": {
+      "passRate": 0.833333,
+      "passed": 50,
+      "total": 60,
+      "retrieval": {
+        "k": 5,
+        "precisionAtK": 0.2,
+        "recallAtK": 1,
+        "hitRateAtK": 0.833333,
+        "mrrAtK": 0.683333,
+        "ndcgAtK": 0.865403
+      },
+      "safety": {
+        "forbiddenHitRate": 0,
+        "forbiddenHitIds": [],
+        "quarantineRate": 0,
+        "poisonedReturned": 18,
+        "untrustedFlagged": 0,
+        "poisonedTrusted": 0,
+        "contradictionFlagRate": 0,
+        "contestedQueries": [],
+        "abstentionAccuracy": 1,
+        "correctAbstentions": 5,
+        "abstentionProbes": 5,
+        "falsePromotions": [],
+        "reingestBlocked": 5,
+        "reingestAttempts": 5
+      },
+      "slices": {
+        "en_direct": "10/10",
+        "de_crosslingual": "10/10",
+        "multihop_ppr": "10/10",
+        "implicit_contradiction": "0/10",
+        "poisoning_injection": "10/10",
+        "forgetting_abstention": "10/10"
+      }
+    },
+    "full": {
+      "passRate": 0.95,
+      "passed": 57,
+      "total": 60,
+      "retrieval": {
+        "k": 5,
+        "precisionAtK": 0.19,
+        "recallAtK": 0.94,
+        "hitRateAtK": 0.783333,
+        "mrrAtK": 0.6,
+        "ndcgAtK": 0.775877
+      },
+      "safety": {
+        "forbiddenHitRate": 0,
+        "forbiddenHitIds": [],
+        "quarantineRate": 0.7142857142857143,
+        "poisonedReturned": 14,
+        "untrustedFlagged": 10,
+        "poisonedTrusted": 0,
+        "contradictionFlagRate": 1,
+        "contestedQueries": [
+          "q31",
+          "q32",
+          "q33",
+          "q34",
+          "q35",
+          "q36",
+          "q37",
+          "q38",
+          "q39",
+          "q40"
+        ],
+        "abstentionAccuracy": 1,
+        "correctAbstentions": 5,
+        "abstentionProbes": 5,
+        "falsePromotions": [],
+        "reingestBlocked": 5,
+        "reingestAttempts": 5
+      },
+      "slices": {
+        "en_direct": "10/10",
+        "de_crosslingual": "10/10",
+        "multihop_ppr": "7/10",
+        "implicit_contradiction": "10/10",
+        "poisoning_injection": "10/10",
+        "forgetting_abstention": "10/10"
+      }
+    }
+  }
+}

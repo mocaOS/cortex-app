@@ -246,14 +246,19 @@ node apps/skills-portal/scripts/build-manifest.mjs --check
 
 ## v1 comparison proof (2026-12-10 addendum)
 
-- Added `evals/v1-comparison/{README.md,results.json}`: first comparative evidence for the
-  v1 → v2 announcement, measured on branch `v2` at `0c65dfc` against v1 `ced8620` (v1.2.1).
+- Added `evals/v1-comparison/{README.md,results.json,snapshots/}`: first comparative evidence
+  for the v1 → v2 announcement, measured on branch `v2` at `0c65dfc` against v1 `ced8620`
+  (v1.2.1). v1 values are frozen; each v2 refresh is a new file under `snapshots/`, and
+  `results.json` publishes the frozen v1 baseline against the newest v2 snapshot.
 - Same inference stack on both sides (`qwen3-vl-embedding-2b`, `local-rerank`, `local-agent`);
   `quick` frozen slices (206 docs / 28 tier-ladder queries) plus the committed 60-query live
   benchmark corpus.
 - Receipts: tier ladder 6-suite composite v1 product **53.15** / v1 plain search **79.81** /
   v2 Tier D **87.08**; live benchmark v1 best **55.0%** (33/60) vs v2 Tier 0 **83.3%** and
   v2 full **95.0%**, with contradiction, poison and abstention slices flipping 0% → 100%.
+- Head-to-head against v1's best arm: **4 wins, 1 tie, 1 loss** (BEIR quick). The README's
+  snapshot table is the publication gate; “v2 wins everything” is claimed only when every
+  row flips to v2 at `standard` scale.
 - Limits recorded in the proof: `quick` scale, one run per configuration, LongMemEval not run
-  on v1, v1 live arms used per-chunk relationships only. A `standard` v1 run remains the
-  gate before public claims.
+  on v1, v1 live arms used per-chunk relationships only. Publish v1 and v2 at the same scale;
+  a `standard` v1 baseline is the upgrade path, never a mixed-scale headline.

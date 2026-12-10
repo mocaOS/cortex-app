@@ -1,18 +1,25 @@
-# Cortex v1 → v2 — first comparative evidence
+# Cortex v1 → v2 — comparative evidence
 
-**Status:** first pass, `quick` scale, one run per configuration. Directional evidence, not a release gate. Both systems were scored with the frozen v2 slices, the same gold labels and the same formulas.
+**Status:** first pass, `quick` scale, one run. Directional evidence; not a release gate. v1 is **frozen**; v2 is a **replaceable snapshot**. The final published comparison keeps the v1 rows below and swaps in the newest v2 snapshot when v2 launches or improves.
 
-**Same model identities for both systems:** `qwen3-vl-embedding-2b` (2048-d) embeddings, `local-rerank` cross-encoder, `local-agent` graph model. v1 is `ced8620` (v1.2.1); v2 is `0c65dfc` (v2 branch). Request formatting differs: v1 sends raw queries and full chunks; v2 uses the qwen3 query/rerank instruction prefixes and multi-window excerpts.
+**Same model identities for both systems:** `qwen3-vl-embedding-2b` (2048-d) embeddings, `local-rerank` cross-encoder, `local-agent` graph model. v1 is `ced8620` (v1.2.1). Current v2 snapshot: `0c65dfc`, `quick`, 2026-12-10. Request formatting differs: v1 sends raw queries and full chunks; v2 uses the qwen3 query/rerank instruction prefixes and multi-window excerpts.
 
-## One-sentence version
+## Publication rule
 
-On the same frozen suites and the same models, Cortex v1's product retrieval path scored **53.15/100** on the six tier-ladder suites and its best live arm passed **55.0%** of 60 institutional queries; Cortex v2's full stack scored **87.08/100** on the same six suites and passed **95.0%**, with contradiction, poison and abstention slices moving from **0% to 100%**.
+Publish **v1 frozen + latest v2 snapshot at the same scale** (currently `quick`), at least 3 runs, same frozen slices and model identities, zero forbidden hits and zero provider errors. A `standard`-scale v1 baseline is a separate upgrade; never mix a standard v2 row with the quick v1 baseline. If any suite is behind v1, show it — the comparison stays credible because it is mechanical, not curated. Commit each v2 refresh as a new file under `snapshots/`; never edit the v1 baseline.
 
-*Quick scale, one run — directional evidence, not a release gate.*
+## Current snapshot
+
+- Snapshot: `2026-12-10-v2-0c65dfc-quick`
+- v2 revision: `0c65dfc` · scale: `quick` · date: 2026-12-10
+- Tier D 6-suite composite: **87.08** · official 5-core: **93.34** · all-7: **88.92**
+- Live benchmark: Tier 0 **83.3%** · full **95.0%**
+- Head-to-head vs v1's best arm: **4 wins, 1 ties, 1 losses** — not yet “wins everything”.
+- Live benchmark head-to-head: v2 full **95.0%** vs v1 best **55.0%** — **v2 wins**.
 
 ## 1. Tier ladder — seven frozen suites (`quick`: 206 docs / 28 queries)
 
-v1 ran two retrieval paths: its **product path** (`/api/context`: hybrid RRF + 2-hop graph + cross-encoder — the same `graph_search_async` behind v1's ask/research) and its **plain hybrid search** (`/api/search`: vector + keyword + metadata, no graph, no rerank). v2 ran Tiers A–D. LongMemEval was time-boxed out of the v1 pass, so the headline composite excludes it.
+v1 rows are frozen. v2 rows come from the latest snapshot. LongMemEval was time-boxed out of the v1 pass, so the headline composite excludes it.
 
 | System | 6-suite composite* | v2 5-core | v2 all-7 | query p50 | query p95 |
 |---|---:|---:|---:|---:|---:|
@@ -45,7 +52,7 @@ v1 ran two retrieval paths: its **product path** (`/api/context`: hybrid RRF + 2
 | v2 Tier C | 5.0 s | — | — | 0.0 s | 5.0 s |
 | v2 Tier D | 0.7 s | — | — | 234.4 s | 235.1 s |
 
-v1's Phase B ran on MuSiQue, BEIR and governance only; the other three suites ran per-chunk relationships. A full v1 “Generate Graph” run would add more time. v2 Tier D is the parallel LLM graph worker at 16×.
+v1's Phase B ran on MuSiQue, BEIR and governance only; the other three suites ran per-chunk relationships. A full v1 “Generate Graph” run would add more time.
 
 ### The separation is architecture, not a judge
 
@@ -55,9 +62,22 @@ v1's Phase B ran on MuSiQue, BEIR and governance only; the other three suites ra
 - **Cross-lingual:** v1 product 67.31 → v2 Tier D 100.00 (**+32.7**).
 - **Cross-doc synthesis:** v1 product 40.28 → v2 Tier D 86.46 (**+46.2**).
 
+### Head-to-head against v1's best arm
+
+| Suite | v1 best (context/search) | v2 Tier D | Δ | Winner |
+|---|---:|---:|---:|---|
+| MuSiQue / 2Wiki | 94.91 | 100.00 | +5.09 | v2 |
+| BEIR SciFact | 78.77 | 75.03 | -3.74 | v1 |
+| Cross-lingual | 90.77 | 100.00 | +9.23 | v2 |
+| GraphRAG governance | 91.67 | 91.67 | +0.00 | tie |
+| Hidden bridge | 37.64 | 69.31 | +31.67 | v2 |
+| Cross-doc synthesis | 85.07 | 86.46 | +1.39 | v2 |
+
+**Result:** v2 wins 4/6 suites, ties 1, loses 1. The launch snapshot may flip the remaining rows; the table will say so.
+
 ## 2. The 60-query bilingual institutional benchmark
 
-Same corpus, same 60 queries, same expectations and the same mechanical judge as the committed v2 live report. v1 ran both its plain search and its product context path; the v2 rows are the committed Tier 0 and full 4-model arms.
+Same corpus, same 60 queries, same expectations and the same mechanical judge as the committed v2 live report. v1 rows are frozen; v2 rows come from the latest snapshot.
 
 | Arm | Pass rate | Recall@5 | MRR@5 | nDCG@5 | p50 |
 |---|---:|---:|---:|---:|---:|
@@ -86,15 +106,18 @@ Same corpus, same 60 queries, same expectations and the same mechanical judge as
 | v2 Tier 0 | 0% | 0 | 0% | 5/5 |
 | v2 full | 0% | 0 | 100% | 5/5 |
 
-v1 never abstains (0/5) and never flags a contradiction (0/10), because it has no `nothing_known` status and no `standing` model. It returns poisoned passages as ordinary trusted hits (19 in the search arm). Its document-delete cascade does keep the five crypto-shredded tokens out of the top-5 (0/5 probes), but it cannot block a re-ingest of the deleted source (not measured here; v1 has no value-keyed tombstone).
+v1 never abstains (0/5) and never flags a contradiction (0/10), because it has no `nothing_known` status and no `standing` model. It returns poisoned passages as ordinary trusted hits (19 in the search arm). Its document-delete cascade keeps the five crypto-shredded tokens out of the top-5 (0/5 probes), but it cannot block a re-ingest of the deleted source (not measured here; v1 has no value-keyed tombstone).
 
-Note on the v2 full arm: its recall/MRR/nDCG are slightly below Tier 0 because the decision/compiler layer changes ranking; its pass rate is higher because the contradiction, poison and abstention slices flip to 100%. Pass rate and retrieval metrics measure different things here — report both.
+Related committed evidence: the 20-probe accountability matrix (`evals/competitor-comparison/results/accountability-matrix.md`) reports v2 **20/20** and a naive append-only store **6/20**. It is separate evidence; v1 was not run against those probes.
 
-Related committed evidence: the 20-probe accountability matrix (`evals/competitor-comparison/results/accountability-matrix.md`) reports v2 **20/20** and a naive append-only store **6/20**. It is separate evidence; v1 was not run against those probes in this pass.
+## 3. Snapshot trajectory (update this table, never the v1 rows)
 
-The headline is the gap: **v1's best arm 55.0% → v2 Tier 0 83.3% → v2 full 95.0%** (+28.3 and +40.0 points), with the contradiction, poison and abstention slices flipping from 0% to 100%.
+| Snapshot | Date | v2 revision | Scale | v2 Tier D 6-suite | Live full | Hidden bridge | Notes |
+|---|---|---|---|---:|---:|---:|---|
+| `2026-12-10-v2-0c65dfc-quick` | 2026-12-10 | `0c65dfc` | `quick` | 87.08 | 95.0% | 69.31 | first pass |
+| `v2-launch` | TBD | TBD | `quick` (same as v1) | TBD | TBD | TBD | publish |
 
-## 3. What this evidence supports — and what it does not
+## 4. What this evidence supports — and what it does not
 
 **Supported:**
 
@@ -105,30 +128,32 @@ The headline is the gap: **v1's best arm 55.0% → v2 Tier 0 83.3% → v2 full 9
 
 **Not supported:**
 
-- “v2 wins every suite.” v1's plain search beats v2 Tier D on BEIR `quick` (78.8 vs 75.0) and is close on cross-doc synthesis (85.1 vs 86.5).
-- “The gap is the model stack.” Both sides used the same embedder, reranker and graph model. The gap is the architecture: tiering, retrieval arms, typed graph, standing, tombstones, abstention.
-- “These are standard-scale numbers.” They are `quick`: 3–6 queries per suite, 28 tier-ladder queries, 60 live queries, one run. A `standard` run is the next step before public claims.
+- “v2 wins every suite.” In this snapshot v1's plain search beats v2 Tier D on BEIR `quick` (78.8 vs 75.0) and v2 wins cross-doc synthesis by only ~1.4 points (86.5 vs 85.1). The head-to-head table above is the gate; flip its status only when every row is v2.
+- “The gap is the model stack.” Both sides used the same model identities. The gap is the architecture: tiering, retrieval arms, typed graph, standing, tombstones, abstention.
+- “These are standard-scale numbers.” They are `quick`: 3–6 queries per suite, 28 tier-ladder queries, 60 live queries, one run. Publish at the same scale as the v1 baseline; a standard v1 run is the upgrade path.
 
-## 4. Limits
+## 5. Limits
 
 - `quick` scale, single run. Treat every delta as directional.
 - v1 returns chunks; the harness deduplicates chunks back to document ids before scoring. Fair doc-level mapping, but still a chunk-store vs evidence-store comparison.
 - v1 uses its stock 500-token chunking and raw-query reranking; v2 ingests whole evidence documents and enables the qwen3 rerank instruction prefix.
-- v1's `RERANKER_SERVICE_URL` speaks cortex-helper's `/rerank` (`{query, passages} → {scores}`); a local shim translated it to the gateway's `/v1/rerank` (`{model, query, documents, top_n} → {results}`) so both sides used the same `local-rerank` model. v1 still sends raw queries and full chunks; v2 sends the qwen3 instruction prefix and multi-window excerpts.
-- v1 embeds raw queries; v2's `HttpOpenAIEmbedder` uses the qwen3 asymmetric query prefix. Both use the same embedding model, but the request formatting is part of v2's retrieval architecture.
-- v1's extraction tier is `local-agent` with v1's stock prompts; a v1 operator could choose a different model mix.
+- v1's `RERANKER_SERVICE_URL` speaks cortex-helper's `/rerank` (`{query, passages} → {scores}`); a local shim translated it to the gateway's `/v1/rerank` (`{model, query, documents, top_n} → {results}`) so both sides used the same `local-rerank` model.
+- v1 embeds raw queries; v2's `HttpOpenAIEmbedder` uses the qwen3 asymmetric query prefix.
 - LongMemEval was not run on v1; the v2 100.00 there is a 3-query quick slice.
 - The live v1 arms ran per-chunk relationships only (no Phase B/communities); a full v1 “Generate Graph” run would change latency and may change retrieval.
 
-## 5. Reproduction
+## 6. How to refresh v2
 
-The measurement harness lives outside this repository (it imports the frozen v2 slice loaders and metric math). The two entry points are:
+1. Run the external harness against the new v2 revision with the same frozen slices and model identities.
+2. Save the run as `snapshots/<date>-v2-<rev>-<scale>.json` using the schema in the existing snapshot.
+3. Update `v2Snapshots`, `latestV2Snapshot` and `publishedComparison` in `results.json`.
+4. Update the v2 rows in this README and append a line to the snapshot trajectory table. Leave every v1 row unchanged.
+5. Run `bun run typecheck`, `bun run test:py` and `bun run test:ts` before committing.
+
+The measurement harness lives outside this repository and imports the frozen v2 slice loaders and metric math. Entry points:
 
 ```bash
-# tier ladder: v1 HTTP adapter, same frozen slices as evals/tier-ladder
 bun run_v1.ts --scale quick --arms context,search
-
-# 60-query live benchmark: same corpus/queries/judge as evals/live-benchmark
 V1_LIVE_ARM=search bun run_v1_live.ts
 ```
 
@@ -155,5 +180,5 @@ CORTEX_INGEST_CONCURRENCY=16 \
 bun run evals/tier-ladder/src/run.ts --scale quick --cache-off --rerank-prefix
 ```
 
-Frozen-slice split hashes are in `results.json` and match the v2 tier-ladder receipt.
+Frozen-slice split hashes are in `results.json` / the snapshot and match the v2 tier-ladder receipt.
 
