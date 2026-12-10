@@ -26,6 +26,7 @@
  */
 
 import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -938,7 +939,7 @@ function stringOf(record: JsonRecord, key: string): string {
 }
 
 async function startHarness(): Promise<Harness> {
-  const directory = mkdtempSync(join("/tmp/opencode", "inspector-dom-e2e-"));
+  const directory = mkdtempSync(join(tmpdir(), "inspector-dom-e2e-"));
   temporaries.push(directory);
 
   const engine = new CortexEngine({ dbPath: join(directory, "cortex.sqlite") });

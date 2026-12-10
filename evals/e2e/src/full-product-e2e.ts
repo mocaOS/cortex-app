@@ -24,6 +24,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -1903,7 +1904,7 @@ export async function runFullProductE2E(
   options: FullProductE2EOptions = {},
 ): Promise<FullProductE2EResult> {
   const startedAt = Date.now();
-  const tempRoot = options.tempRoot ?? "/tmp/opencode";
+  const tempRoot = options.tempRoot ?? tmpdir();
   const runDir = createRunDir(tempRoot);
   const selected = options.pillars && options.pillars.length > 0 ? [...options.pillars] : [...PILLAR_IDS];
   const results: PillarResult[] = [];

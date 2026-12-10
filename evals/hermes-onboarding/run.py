@@ -43,6 +43,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -67,7 +68,7 @@ def _plugin_files() -> Tuple[str, ...]:
 
 PLUGIN_FILES = _plugin_files()
 SKILL_NAMES = ("cortex", "setup", "hermes", "mcp")
-SANDBOX_ROOT = Path(os.environ.get("HERMES_EVAL_SANDBOX_ROOT", "/tmp/opencode"))
+SANDBOX_ROOT = Path(os.environ.get("HERMES_EVAL_SANDBOX_ROOT", tempfile.gettempdir()))
 CHECK_IDS = (
     "C01_plugin_discovery",
     "C02_cold_start_onboarding",
