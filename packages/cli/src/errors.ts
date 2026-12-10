@@ -159,6 +159,19 @@ export function httpStatusForCode(code: string): number {
     return 400;
   }
   if (code === "page.not_found" || code === "skill.scope_not_found") return 404;
+  // Conflict resolution: an unknown claim is a 404, every malformed or losing
+  // resolution input is a caller error.
+  if (code === "conflict.not_found") return 404;
+  if (
+    code === "conflict.invalid_action" ||
+    code === "conflict.invalid_reason" ||
+    code === "conflict.invalid_winner" ||
+    code === "conflict.winner_required" ||
+    code === "conflict.winner_not_in_conflict" ||
+    code === "conflict.winner_retracted"
+  ) {
+    return 400;
+  }
   if (/^(invalid_|invalid_request$|invalid_json$)/u.test(code)) return 400;
   if (/\.(invalid|invalid_[a-z_]+|empty|empty_[a-z_]+|no_target|no_scope|invalid_name)$/u.test(code)) {
     return 400;

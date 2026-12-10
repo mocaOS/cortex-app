@@ -823,7 +823,7 @@ export const CLIENT_CORE = `
         model: embedderModel || stackText(embedCaps && embedCaps.model),
         backfillRunning: Boolean(backfill && stackOn(backfill.running))
       },
-      llm: { active: llmActive, concurrency: concurrency, enrich: enrich }
+      llm: { active: llmActive, model: stackText(llmCaps && llmCaps.model) || ingestModel, concurrency: concurrency, enrich: enrich }
     };
   }
 
@@ -888,11 +888,24 @@ export const CLIENT_CORE = `
     }
   }
 
-  function stackSetButton(id, enabled, hint) {
-    var node = $(id);
-    if (!node) return;
-    node.disabled = !enabled;
-    node.title = hint || '';
+  /**
+   * Read-only model line for the stack drawer: the lights say *what* is on,
+   * this row says *which* model answers, so opening the 3 lights is a
+   * diagnostic read instead of a second copy of the Graph/Documents actions.
+   */
+  function stackModelsSummary(snapshot) {
+    var source = snapshot || {};
+    var rerank = source.rerank || {};
+    var embeddings = source.embeddings || {};
+    var llm = source.llm || {};
+    function label(part) {
+      var model = stackText(part.model);
+      if (!part.active) return 'off';
+      return model || 'on';
+    }
+    return 'Rerank: ' + label(rerank) +
+      ' · Embeddings: ' + label(embeddings) +
+      ' · LLM: ' + label(llm);
   }
 
   function renderStackLights(snapshot) {
@@ -920,21 +933,8 @@ export const CLIENT_CORE = `
       concurrency.value = String(workers);
     }
 
-    var embeddingsOn = Boolean(caps.embeddings && caps.embeddings.active);
-    stackSetButton(
-      'stack-reembed-btn',
-      embeddingsOn,
-      embeddingsOn
-        ? 'Embed every stored evidence chunk in this scope.'
-        : 'Embeddings are off — set CORTEX_EMBEDDING_MODEL or CORTEX_EMBEDDER.'
-    );
-    stackSetButton(
-      'stack-enrich-btn',
-      llmActive,
-      llmActive
-        ? 'Extract typed entities, relations and beliefs with CORTEX_INGEST_MODEL.'
-        : 'LLM graph is off — set CORTEX_INGEST_MODEL.'
-    );
+    var models = $('stack-models-summary');
+    if (models) models.textContent = stackModelsSummary(caps);
     return caps;
   }
 
@@ -1003,6 +1003,28 @@ export const CLIENT_CORE = `
     return label;
   }
 
+  /**
+   * Why chunks were skipped, in operator words. The enricher skips two kinds
+   * for good reasons — low-signal stubs (<80 chars or <30% letters) would burn
+   * an LLM call for nothing, and already-enriched chunks are done — so "16,528
+   * skipped" must read as a saving, never as a stuck crawl.
+   */
+  function enrichSkippedCopy(payload, skipped) {
+    var lowSignal = stackFirstNumber(payload, ['skippedLowSignal', 'lowSignalChunks'], 0);
+    var alreadyEnriched = stackFirstNumber(payload, ['skippedAlreadyEnriched', 'alreadyEnrichedChunks'], 0);
+    var total = isFinite(skipped) ? skipped : lowSignal + alreadyEnriched;
+    var parts = [];
+    if (lowSignal > 0) parts.push(stackCount(lowSignal) + ' low-signal');
+    if (alreadyEnriched > 0) parts.push(stackCount(alreadyEnriched) + ' already-enriched');
+    if (parts.length > 0) {
+      var remainder = total - lowSignal - alreadyEnriched;
+      if (remainder > 0) parts.push(stackCount(remainder) + ' done');
+      return parts.join(' + ') + ' skipped';
+    }
+    if (total > 0) return stackCount(total) + ' low-signal/done skipped';
+    return '';
+  }
+
   function formatEnrichProgress(data) {
     var payload = stackProgressSource(data);
     var label = stackEnrichPhase(payload);
@@ -1018,10 +1040,69 @@ export const CLIENT_CORE = `
     if (relations > 0) label += ' · +' + stackCount(relations) + ' relations';
     if (beliefs > 0) label += ' · +' + stackCount(beliefs) + ' beliefs';
     var skipped = stackFirstNumber(payload, ['skippedChunks', 'skipped'], 0);
+    var skippedCopy = enrichSkippedCopy(payload, skipped);
     var errors = stackFirstNumber(payload, ['failedChunks', 'errors'], 0);
-    if (skipped > 0) label += ' · skipped ' + stackCount(skipped);
+    if (skippedCopy) label += ' · ' + skippedCopy;
     if (errors > 0) label += ' · errors ' + stackCount(errors);
     return label;
+  }
+
+  /**
+   * Enrichment progress measured against the *actionable* target. The daemon
+   * skips chunks that are already enriched, so done / total lies once a run
+   * reports 16,528 skipped of 68,863: done / (total − skipped) is the only
+   * honest denominator, and it keeps the bar moving from the first chunk.
+   */
+  function enrichActionableProgress(data) {
+    var payload = stackProgressSource(data);
+    var done = stackFirstNumber(payload, ['processedChunks', 'done', 'chunksDone'], NaN);
+    var total = stackFirstNumber(payload, ['totalChunks', 'total', 'chunksTotal'], NaN);
+    var skipped = stackFirstNumber(payload, ['skippedChunks', 'skipped'], 0);
+    var actionable = total;
+    if (isFinite(total) && skipped > 0 && skipped < total) actionable = Math.max(1, total - skipped);
+    var pct = isFinite(done) && isFinite(actionable) && actionable > 0
+      ? Math.min(100, (done / actionable) * 100)
+      : NaN;
+    return { done: done, total: total, skipped: skipped, actionable: actionable, pct: pct };
+  }
+
+  /** 0.2% below one percent, a whole number above it — never a static "LIVE". */
+  function formatLivePercent(pct) {
+    if (!isFinite(pct)) return '';
+    return pct > 0 && pct < 1 ? pct.toFixed(1) + '%' : Math.round(pct) + '%';
+  }
+
+  /** A live run never renders an invisible 0-width bar: floor it from chunk 1. */
+  function liveBarWidth(pct, done) {
+    var floor = isFinite(done) && done > 0 ? 1.5 : 2;
+    return Math.round(Math.max(floor, isFinite(pct) ? pct : 0) * 10) / 10;
+  }
+
+  /**
+   * Enrichment label that says out loud which chunks the LLM is skipping, so
+   * 118/52,335 chunks (16,528 skipped) never reads as a stuck crawl.
+   */
+  function formatEnrichLiveLine(data) {
+    var progress = enrichActionableProgress(data);
+    if (!isFinite(progress.done) || !isFinite(progress.actionable) || progress.actionable <= 0) {
+      return formatEnrichProgress(data);
+    }
+    var payload = stackProgressSource(data);
+    var skippedCopy = enrichSkippedCopy(payload, progress.skipped);
+    var parts = [
+      stackEnrichPhase(payload).replace(/\\s+chunks$/, ''),
+      stackCount(progress.done) + '/' + stackCount(progress.actionable) + ' chunks' +
+        (skippedCopy ? ' (' + skippedCopy + ')' : '')
+    ];
+    var entities = stackFirstNumber(payload, ['entitiesUpserted', 'entities', 'entitiesExtracted'], 0);
+    var relations = stackFirstNumber(payload, ['relationsUpserted', 'relations', 'relationsExtracted'], 0);
+    var beliefs = stackFirstNumber(payload, ['beliefsAsserted', 'beliefs', 'beliefsExtracted'], 0);
+    if (entities > 0) parts.push('+' + stackCount(entities) + ' entities');
+    if (relations > 0) parts.push('+' + stackCount(relations) + ' relations');
+    if (beliefs > 0) parts.push('+' + stackCount(beliefs) + ' beliefs');
+    var errors = stackFirstNumber(payload, ['failedChunks', 'errors'], 0);
+    if (errors > 0) parts.push('errors ' + stackCount(errors));
+    return parts.join(' · ');
   }
 
   function stackSetJobStatus(text) {
@@ -1037,6 +1118,7 @@ export const CLIENT_CORE = `
   function publishEnrichmentProgress(data) {
     var label = formatEnrichProgress(data);
     stackSetJobStatus(label);
+    setJobStopButtons(stackJobFinished(data) ? '' : 'enrich');
     if (typeof renderDocsCoverageProgress === 'function') renderDocsCoverageProgress(data, label);
     if (typeof renderGraphEnrichProgress === 'function') renderGraphEnrichProgress(data, label);
     if (typeof renderGraphActivityProgress === 'function') renderGraphActivityProgress('enrich', data, label);
@@ -1051,6 +1133,7 @@ export const CLIENT_CORE = `
   function publishReembedProgress(data) {
     var label = formatReembedProgress(data);
     stackSetJobStatus(label);
+    setJobStopButtons(stackJobFinished(data) ? '' : 'reembed');
     if (typeof renderGraphActivityProgress === 'function') renderGraphActivityProgress('reembed', data, label);
     if (typeof renderDocsReembedProgress === 'function') renderDocsReembedProgress(data, label);
     return label;
@@ -1063,6 +1146,7 @@ export const CLIENT_CORE = `
   function refreshAfterEnrichment() {
     state.coreGraph = null;
     state.graph = null;
+    setJobStopButtons('');
     if (typeof graphSetEnrichRunning === 'function') graphSetEnrichRunning(false);
     if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
     if (state.view === 'graph' && typeof loadGraph === 'function') {
@@ -1073,6 +1157,90 @@ export const CLIENT_CORE = `
       loadDocuments(typeof docOffset === 'number' ? docOffset : 0);
     }
     if (typeof refreshGraphStatsSummary === 'function') refreshGraphStatsSummary();
+  }
+
+  // ---- inline job control ------------------------------------------------
+
+  /** Both inline Stop controls, wherever they live in the document. */
+  function jobStopNodes() {
+    return [$('graph-activity-stop'), $('docs-job-stop-btn')];
+  }
+
+  /**
+   * Surface the inline Stop control while a background job runs — and only
+   * then. "kind" is 'enrich' or 'reembed'; anything else (idle, finished, or
+   * the synchronous graph Rebuild) hides both controls again.
+   */
+  function setJobStopButtons(kind) {
+    var wanted = kind === 'enrich' || kind === 'reembed' ? kind : '';
+    var nodes = jobStopNodes();
+    for (var i = 0; i < nodes.length; i += 1) {
+      var node = nodes[i];
+      if (!node) continue;
+      if (wanted) {
+        node.hidden = false;
+        node.removeAttribute('hidden');
+        node.setAttribute('data-job', wanted);
+      } else {
+        node.hidden = true;
+        node.setAttribute('hidden', 'hidden');
+        node.removeAttribute('data-job');
+      }
+    }
+  }
+
+  /** Which background job a Stop click should address, if any. */
+  function activeJobKind(preferred) {
+    if (preferred === 'enrich' || preferred === 'reembed') return preferred;
+    if (stackJobs.enrich.id || stackJobs.enrich.timer) return 'enrich';
+    if (stackJobs.reembed.id || stackJobs.reembed.timer) return 'reembed';
+    return '';
+  }
+
+  /**
+   * Operator-initiated stop for the running background job. Graceful by
+   * design: polling stops first so a late status response cannot repaint a
+   * zombie bar, then the daemon is asked to cancel the job, then every view
+   * that job was updating is refreshed from server truth.
+   */
+  function abortActiveJob(kind) {
+    var which = activeJobKind(kind);
+    if (!which) {
+      setJobStopButtons('');
+      notify('info', 'Nothing to stop — no enrichment or backfill job is running.');
+      return Promise.resolve({ ok: false, reason: 'idle' });
+    }
+    var job = stackJobs[which];
+    var jobId = job && job.id ? String(job.id) : '';
+    var stoppedLabel = which === 'enrich' ? 'Enrichment stopped' : 'Embedding backfill stopped';
+    var finishedLabel = which === 'enrich' ? 'Enrichment already finished' : 'Embedding backfill already finished';
+    stackStopPolling(which);
+    if (job) job.id = '';
+    setJobStopButtons('');
+    if (typeof graphActivityHide === 'function') graphActivityHide();
+    if (which === 'enrich' && typeof graphSetEnrichRunning === 'function') graphSetEnrichRunning(false);
+    stackSetJobStatus('Stopping ' + (which === 'enrich' ? 'enrichment' : 'embedding backfill') + '…');
+    var body = { scopeId: scopeValue() };
+    if (jobId) body.jobId = jobId;
+    var path = which === 'enrich' ? '/v1/enrich/abort' : '/v1/reembed/abort';
+    return settle(path, { method: 'POST', body: body }).then(function (result) {
+      if (!result.ok) {
+        var message = result.error && result.error.message ? result.error.message : 'daemon did not answer';
+        stackSetJobStatus(stoppedLabel + ' failed — ' + message);
+        notify('error', (which === 'enrich' ? 'ENRICHMENT' : 'BACKFILL') + ' STOP FAILED');
+        refreshAfterEnrichment();
+        return { ok: false, reason: message };
+      }
+      var data = result.data || {};
+      // The daemon answers {success:true, aborted:false} when nothing was in
+      // flight — say so instead of claiming a stop that did not happen.
+      var aborted = data.aborted === false ? false : true;
+      stackSetJobStatus(aborted ? stoppedLabel : finishedLabel);
+      notify(aborted ? 'ok' : 'info', aborted ? stoppedLabel : finishedLabel);
+      refreshAfterEnrichment();
+      stackScheduleHide();
+      return { ok: true, aborted: aborted, jobId: jobId };
+    });
   }
 
   function stackOpenDrawer(pin) {
@@ -1156,10 +1324,11 @@ export const CLIENT_CORE = `
         stackScheduleHide();
         return;
       }
-      stackOpenDrawer(stackDrawerPinned);
       stackSchedulePoll('reembed');
     }).catch(function (error) {
       stackStopPolling('reembed');
+      stackJobs.reembed.id = '';
+      setJobStopButtons('');
       stackSetJobStatus('Backfill status failed — ' + (error && error.message ? error.message : 'daemon did not answer'));
       if (typeof graphActivityHide === 'function') graphActivityHide();
       notify('error', 'EMBEDDING BACKFILL STATUS FAILED');
@@ -1184,11 +1353,13 @@ export const CLIENT_CORE = `
         stackScheduleHide();
         return;
       }
-      stackOpenDrawer(stackDrawerPinned);
       stackSchedulePoll('enrich');
     }).catch(function (error) {
       stackStopPolling('enrich');
+      stackJobs.enrich.id = '';
+      setJobStopButtons('');
       if (typeof graphSetEnrichRunning === 'function') graphSetEnrichRunning(false);
+      if (typeof graphActivityHide === 'function') graphActivityHide();
       stackSetJobStatus('Enrichment status failed — ' + (error && error.message ? error.message : 'daemon did not answer'));
       notify('error', 'GRAPH ENRICHMENT STATUS FAILED');
     });
@@ -1199,7 +1370,6 @@ export const CLIENT_CORE = `
       notify('info', 'Embeddings are off — set CORTEX_EMBEDDING_MODEL or CORTEX_EMBEDDER first.');
       return;
     }
-    stackOpenDrawer(true);
     stackSetJobStatus('Starting embedding backfill…');
     if (typeof renderGraphActivityProgress === 'function') {
       renderGraphActivityProgress('reembed', { phase: 'starting' }, 'starting embedding backfill…');
@@ -1208,6 +1378,7 @@ export const CLIENT_CORE = `
       if (!result.ok) {
         var message = result.error && result.error.message ? result.error.message : 'daemon did not answer';
         stackSetJobStatus('Backfill failed to start — ' + message);
+        setJobStopButtons('');
         if (typeof graphActivityHide === 'function') graphActivityHide();
         notify('error', 'EMBEDDING BACKFILL FAILED TO START');
         return;
@@ -1234,17 +1405,26 @@ export const CLIENT_CORE = `
     }
     var concurrency = stackEnrichConcurrency();
     var sourceUri = options.sourceUri ? String(options.sourceUri) : '';
-    var body = { scopeId: scopeValue(), concurrency: concurrency };
+    // profile "fast" packs 12 adjacent chunks into one LLM call (~10x fewer and
+    // cheaper calls); retireAutoScaffolding prunes the noisy co_occurs edges and
+    // orphaned ent_auto_* placeholders once typed LLM entities land.
+    var body = {
+      scopeId: scopeValue(),
+      concurrency: concurrency,
+      profile: 'fast',
+      retireAutoScaffolding: true
+    };
     if (sourceUri) body.sourceUri = sourceUri;
     if (options.openDrawer) stackOpenDrawer(true);
     stackSetJobStatus(
       'Starting ' + (sourceUri ? 'Tier D enrichment for ' + sourceUri : 'Tier D gap enrichment') +
-        ' with ' + concurrency + ' worker' + (concurrency === 1 ? '' : 's') + '…'
+        ' with ' + concurrency + ' worker' + (concurrency === 1 ? '' : 's') + ' (fast profile)…'
     );
     return settle('/v1/enrich', { body: body }).then(function (result) {
       if (!result.ok) {
         var message = result.error && result.error.message ? result.error.message : 'daemon did not answer';
         stackSetJobStatus('Enrichment failed to start — ' + message);
+        setJobStopButtons('');
         notify('error', 'GRAPH ENRICHMENT FAILED TO START');
         return { ok: false, reason: message };
       }
@@ -1256,10 +1436,6 @@ export const CLIENT_CORE = `
     });
   }
 
-  function stackStartEnrich() {
-    startEnrichmentJob({ openDrawer: true });
-  }
-
   /** Re-attach to a background enrichment job already running on the server. */
   function stackResumeEnrichment() {
     settle('/v1/enrich/status?scope=' + enc(scopeValue())).then(function (result) {
@@ -1268,7 +1444,6 @@ export const CLIENT_CORE = `
       var running = Boolean(data.state || data.phase || data.jobId || data.done !== undefined);
       if (!running || stackJobFinished(data)) return;
       stackJobs.enrich = { id: String(data.jobId || data.id || ''), timer: 0 };
-      stackOpenDrawer(false);
       publishEnrichmentProgress(data);
       stackPollEnrich(stackJobs.enrich.id);
     });
@@ -1280,9 +1455,19 @@ export const CLIENT_CORE = `
       var running = Boolean(data.state || data.phase || data.jobId || data.done !== undefined || data.running === true);
       if (!running || stackJobFinished(data)) return;
       stackJobs.reembed = { id: String(data.jobId || data.id || ''), timer: 0 };
-      stackOpenDrawer(false);
       publishReembedProgress(data);
       stackPollReembed(stackJobs.reembed.id);
+    });
+  }
+
+  /** Wire one inline Stop control to the job it currently names. */
+  function bindJobStop(node) {
+    if (!node || !node.addEventListener) return;
+    node.addEventListener('click', function (event) {
+      if (event && event.preventDefault) event.preventDefault();
+      if (event && event.stopPropagation) event.stopPropagation();
+      var kind = node.getAttribute ? String(node.getAttribute('data-job') || '') : '';
+      abortActiveJob(kind);
     });
   }
 
@@ -1292,16 +1477,8 @@ export const CLIENT_CORE = `
       event.preventDefault();
       stackToggleDrawer();
     });
-    var reembed = $('stack-reembed-btn');
-    if (reembed) reembed.addEventListener('click', function (event) {
-      event.preventDefault();
-      stackStartReembed();
-    });
-    var enrich = $('stack-enrich-btn');
-    if (enrich) enrich.addEventListener('click', function (event) {
-      event.preventDefault();
-      stackStartEnrich();
-    });
+    bindJobStop($('graph-activity-stop'));
+    bindJobStop($('docs-job-stop-btn'));
     document.addEventListener('keydown', function (event) {
       if (event.key !== 'Escape' || stackDrawerPinned) return;
       var drawer = $('stack-drawer');
@@ -1319,7 +1496,6 @@ export const CLIENT_CORE = `
       if (typeof renderWave28Telemetry === 'function') renderWave28Telemetry(data || {});
       var caps = renderStackLights(capabilitySnapshot(data || {}));
       if (caps.embeddings && caps.embeddings.backfillRunning) {
-        stackOpenDrawer(false);
         stackSetJobStatus('Embedding evidence · backfill running');
       }
       if (typeof loadDocsCoverage === 'function') loadDocsCoverage();

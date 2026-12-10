@@ -19,6 +19,7 @@ import type {
   CreateApiKeyResult,
   CreateScopeInput,
   EntityLookupResult,
+  EntityTimelineResult,
   EvidenceRecord,
   ForgetBySourceResult,
   ForgetResult,
@@ -29,9 +30,15 @@ import type {
   KnowledgePage,
   KnowledgePageFreshness,
   PrincipalKeypair,
+  PruneExpiredOptions,
+  PruneExpiredReport,
   RecallResponse,
+  ResolveConflictInput,
+  ResolveConflictResult,
+  ScopeConflictGroup,
   ScopeDocumentsResult,
   ScopeRecord,
+  SignedDeletionCertificate,
   UpdateApiKeyInput,
   UpdateScopeInput,
   VerifyAuditResult,
@@ -43,6 +50,7 @@ import type {
 
 import {
   SDK_VERSION,
+  type AbortJobResponse,
   type AssertInput,
   type CommunitySearchOptions,
   type CompileSkillRequest,
@@ -60,6 +68,7 @@ import {
   type CortexProfile,
   type CreateConnectorSourceInput,
   type CreatePageInput,
+  type CreateWebhookInput,
   type CuratorCredential,
   type DeleteDocumentOptions,
   type DeleteSourceResponse,
@@ -95,7 +104,9 @@ import {
   type ReembedStatusResponse,
   type UpdateConnectorSourceInput,
   type UpdateGitSourceInput,
+  type UpdateWebhookInput,
   type WatchInput,
+  type WebhookRecord,
   type WorkOrderInput,
 } from "./types.ts";
 import { CortexProfileFacade } from "./facade.ts";
@@ -325,6 +336,81 @@ function abortFields(payload: unknown): AbortFields {
   else if (typeof obj.sourceId === "string") fields.recordId = obj.sourceId;
   else if (nested !== undefined && typeof nested.id === "string") fields.recordId = nested.id;
   return fields;
+}
+
+/** First non-empty string among the candidates; never invents a value. */
+function firstString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return undefined;
+}
+
+/**
+ * Normalise a job-abort response from either a flat or a nested envelope.
+ *
+ * `aborted` is true unless the daemon explicitly said `aborted: false`,
+ * `success: false` or returned an error; job/scope/status/message are read from
+ * the top level first, then from a nested `job` block, then from the caller.
+ */
+function abortJobResponse(
+  payload: unknown,
+  fallback: { jobId?: string; scopeId?: string } = {},
+): AbortJobResponse {
+  const obj = asObject(payload);
+  if (obj === undefined) return { aborted: payload !== false };
+  const nested = asObject(obj.job);
+  const result: AbortJobResponse = {
+    aborted: obj.aborted !== false && obj.success !== false && obj.error === undefined,
+  };
+  const jobId = firstString(obj.jobId, nested?.jobId) ?? fallback.jobId;
+  if (jobId !== undefined) result.jobId = jobId;
+  const scopeId = firstString(obj.scopeId, nested?.scopeId) ?? fallback.scopeId;
+  if (scopeId !== undefined) result.scopeId = scopeId;
+  const status = firstString(obj.status, nested?.status);
+  if (status !== undefined) result.status = status as AbortJobResponse["status"];
+  const message = firstString(obj.message, obj.error, nested?.error);
+  if (message !== undefined) result.message = message;
+  return result;
+}
+
+/**
+ * Unwrap a `{ certificate, markdown }` envelope.
+ *
+ * An older response nesting the certificate under `cert`/`result` still
+ * resolves; a bare certificate payload degrades to an empty Markdown string
+ * rather than inventing a receipt.
+ */
+function deletionCertificateEnvelope(payload: unknown): {
+  certificate: SignedDeletionCertificate;
+  markdown: string;
+} {
+  const obj = asObject(payload);
+  if (obj === undefined) {
+    return { certificate: payload as SignedDeletionCertificate, markdown: "" };
+  }
+  const candidate = obj.certificate ?? obj.cert ?? obj.result ?? payload;
+  return {
+    certificate: candidate as SignedDeletionCertificate,
+    markdown: typeof obj.markdown === "string" ? obj.markdown : "",
+  };
+}
+
+/**
+ * Normalise a certificate-verification response.
+ *
+ * The issues list is the source of truth: a payload that omits `valid` is only
+ * valid when it reported no issues at all.
+ */
+function certificateVerification(payload: unknown): { valid: boolean; issues: string[] } {
+  const obj = asObject(unwrapOne<unknown>(payload, ["verify", "result"]));
+  if (obj === undefined) return { valid: payload !== false, issues: [] };
+  const issues = Array.isArray(obj.issues)
+    ? obj.issues.filter((issue): issue is string => typeof issue === "string")
+    : [];
+  const valid =
+    typeof obj.valid === "boolean" ? obj.valid : obj.valid !== false && issues.length === 0;
+  return { valid, issues };
 }
 
 /**
@@ -610,6 +696,9 @@ export class CortexHttpClient implements CortexClientInterface {
       extractBeliefs: options.extractBeliefs,
       sourceUri: options.sourceUri,
       sourceUris: options.sourceUris ? [...options.sourceUris] : undefined,
+      profile: options.profile,
+      retireAutoScaffolding: options.retireAutoScaffolding,
+      detailPass: options.detailPass,
     });
     const payload = await this.request<unknown>("POST", "/v1/enrich", body);
     return unwrapOne<EnrichJobResponse>(payload, ["enrich", "result"]);
@@ -646,6 +735,118 @@ export class CortexHttpClient implements CortexClientInterface {
       scope: options.scope ?? (options.jobId === undefined ? this.defaultScopeId : undefined),
     };
     return this.request<ReembedStatusResponse>("GET", `/v1/reembed/status${queryString(params)}`);
+  }
+
+  /**
+   * `POST /v1/enrich/abort` — terminate the in-flight enrichment job of a
+   * scope (or one explicitly named job). Idempotent on an idle daemon.
+   */
+  async abortEnrich(options: { scopeId?: string; jobId?: string } = {}): Promise<AbortJobResponse> {
+    const body = withoutUndefined({
+      scopeId: options.scopeId ?? this.defaultScopeId,
+      jobId: options.jobId,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/enrich/abort", body);
+    return abortJobResponse(payload, {
+      scopeId: options.scopeId ?? this.defaultScopeId,
+      ...(options.jobId !== undefined ? { jobId: options.jobId } : {}),
+    });
+  }
+
+  /**
+   * `POST /v1/reembed/abort` — terminate the in-flight vector backfill of a
+   * scope (or one explicitly named job). Idempotent on an idle daemon.
+   */
+  async abortReembed(
+    options: { scopeId?: string; jobId?: string } = {},
+  ): Promise<AbortJobResponse> {
+    const body = withoutUndefined({
+      scopeId: options.scopeId ?? this.defaultScopeId,
+      jobId: options.jobId,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/reembed/abort", body);
+    return abortJobResponse(payload, {
+      scopeId: options.scopeId ?? this.defaultScopeId,
+      ...(options.jobId !== undefined ? { jobId: options.jobId } : {}),
+    });
+  }
+
+  // ---- conflicts, entity timeline & TTL pruning ----
+
+  /** `GET /v1/conflicts?scope=` — every open contradiction with both sides. */
+  async listConflicts(scopeId?: string): Promise<ScopeConflictGroup[]> {
+    const query = queryString({ scope: scopeId ?? this.defaultScopeId });
+    const payload = await this.request<unknown>("GET", `/v1/conflicts${query}`);
+    return unwrapList<ScopeConflictGroup>(payload, ["conflicts", "groups", "items", "result"]);
+  }
+
+  /**
+   * `POST /v1/conflicts/resolve` — a signed curator act: `accept_winner`
+   * retracts the loser and promotes the winner, `retract_both` withdraws both.
+   *
+   * `curatorToken` rides in `X-Curator-Token`: a daemon configured with a
+   * curator token rejects a mismatch, and one that owns a curator keypair signs
+   * the resolution with it. Either way the act never rides on the agent key.
+   */
+  async resolveConflict(
+    input: Omit<ResolveConflictInput, "scopeId"> & { scopeId?: string },
+    curatorToken?: string,
+  ): Promise<ResolveConflictResult> {
+    const body = withoutUndefined({
+      scopeId: input.scopeId ?? this.defaultScopeId,
+      claimKey: input.claimKey,
+      action: input.action,
+      winnerBeliefId: input.winnerBeliefId,
+      reason: input.reason,
+    });
+    const headers =
+      curatorToken !== undefined && curatorToken.length > 0
+        ? { "X-Curator-Token": curatorToken }
+        : undefined;
+    const payload = await this.request<unknown>("POST", "/v1/conflicts/resolve", body, headers);
+    return unwrapOne<ResolveConflictResult>(payload, ["conflict", "resolution", "result"]);
+  }
+
+  /**
+   * `GET /v1/graph/entity/:id/timeline?scope=` — chronological, bi-temporal
+   * events for one entity, resolved by id, canonical name or alias.
+   */
+  async entityTimeline(
+    entityIdOrName: string,
+    options: { scopeId?: string; includeRetracted?: boolean; limit?: number } = {},
+  ): Promise<EntityTimelineResult> {
+    const params: Record<string, string | number | boolean | undefined> = {
+      scope: options.scopeId ?? this.defaultScopeId,
+      includeRetracted: options.includeRetracted,
+      limit: options.limit,
+    };
+    const payload = await this.request<unknown>(
+      "GET",
+      `/v1/graph/entity/${encodeURIComponent(entityIdOrName)}/timeline${queryString(params)}`,
+    );
+    return unwrapOne<EntityTimelineResult>(payload, ["timeline", "result"]);
+  }
+
+  /**
+   * `POST /v1/prune` — expire records whose declared lifetime has elapsed.
+   *
+   * `dryRun` computes the report without mutating; `hardForget` retracts expired
+   * evidence through `forget()` (a permanent tombstone) instead of the audited
+   * `supersedeEvidence()` expiry.
+   */
+  async pruneExpired(
+    options: Omit<PruneExpiredOptions, "scopeId"> & { scopeId?: string } = {},
+  ): Promise<PruneExpiredReport> {
+    const body = withoutUndefined({
+      scopeId: options.scopeId ?? this.defaultScopeId,
+      now: options.now,
+      dryRun: options.dryRun,
+      taskTtlMs: options.taskTtlMs,
+      hardForget: options.hardForget,
+      limit: options.limit,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/prune", body);
+    return unwrapOne<PruneExpiredReport>(payload, ["prune", "report", "result"]);
   }
 
   // ---- scopes ----
@@ -810,6 +1011,68 @@ export class CortexHttpClient implements CortexClientInterface {
     };
     const payload = await this.request<unknown>("POST", "/v1/work", body);
     return unwrapOne<WorkOrder>(payload, ["workOrder", "work_order", "result"]);
+  }
+
+  // ---- webhooks (admin surface) ----
+
+  /** `GET /v1/webhooks?scope=` — configured webhook subscriptions. */
+  async listWebhooks(scopeId?: string): Promise<WebhookRecord[]> {
+    const query = queryString({ scope: scopeId ?? this.defaultScopeId });
+    const payload = await this.request<unknown>("GET", `/v1/webhooks${query}`);
+    return unwrapList<WebhookRecord>(payload, ["webhooks", "items", "result"]);
+  }
+
+  /** `POST /v1/webhooks` — subscribe an endpoint to watch/conflict/sync events. */
+  async createWebhook(input: CreateWebhookInput): Promise<WebhookRecord> {
+    const body = withoutUndefined({
+      scopeId: input.scopeId ?? this.defaultScopeId,
+      url: input.url,
+      name: input.name,
+      events: input.events ? [...input.events] : undefined,
+      secret: input.secret,
+      enabled: input.enabled,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/webhooks", body);
+    return unwrapOne<WebhookRecord>(payload, ["webhook", "result"]);
+  }
+
+  /** `PATCH /v1/webhooks/:id` — change the endpoint, events, secret or state. */
+  async updateWebhook(id: string, patch: UpdateWebhookInput): Promise<WebhookRecord> {
+    // `secret: null` is forwarded verbatim so it clears the stored secret,
+    // while an absent field leaves it untouched.
+    const body = withoutUndefined({
+      name: patch.name,
+      url: patch.url,
+      events: patch.events ? [...patch.events] : undefined,
+      secret: patch.secret,
+      enabled: patch.enabled,
+    });
+    const payload = await this.request<unknown>(
+      "PATCH",
+      `/v1/webhooks/${encodeURIComponent(id)}`,
+      body,
+    );
+    return unwrapOne<WebhookRecord>(payload, ["webhook", "result"]);
+  }
+
+  /** `DELETE /v1/webhooks/:id` — remove one subscription. */
+  async deleteWebhook(id: string): Promise<{ deleted: boolean; id: string }> {
+    const payload = await this.request<unknown>(
+      "DELETE",
+      `/v1/webhooks/${encodeURIComponent(id)}`,
+    );
+    const obj = asObject(payload);
+    return { deleted: obj !== undefined && obj.deleted !== false, id };
+  }
+
+  /** `POST /v1/webhooks/:id/test` — one live delivery attempt. */
+  async testWebhook(id: string): Promise<Record<string, unknown>> {
+    const payload = await this.request<unknown>(
+      "POST",
+      `/v1/webhooks/${encodeURIComponent(id)}/test`,
+      {},
+    );
+    return unwrapOne<Record<string, unknown>>(payload, ["test", "result"]);
   }
 
   // ---- scoped API keys (admin surface) ----
@@ -1245,6 +1508,39 @@ export class CortexHttpClient implements CortexClientInterface {
   }
 
   // ---- integrity ----
+
+  /**
+   * `GET /v1/audit/deletion-certificate/:tombstoneId` — a signed, content-free
+   * receipt for one deletion, plus its auditor-ready Markdown rendering.
+   */
+  async issueDeletionCertificate(
+    tombstoneId: string,
+  ): Promise<{ certificate: SignedDeletionCertificate; markdown: string }> {
+    const payload = await this.request<unknown>(
+      "GET",
+      `/v1/audit/deletion-certificate/${encodeURIComponent(tombstoneId)}`,
+    );
+    return deletionCertificateEnvelope(payload);
+  }
+
+  /**
+   * `POST /v1/audit/deletion-certificate/verify` — pure offline verification.
+   *
+   * `expectedPublicKeyPem` pins the issuer key out of band; a certificate signed
+   * by any other key is rejected.
+   */
+  async verifyDeletionCertificate(
+    certificate: SignedDeletionCertificate,
+    expectedPublicKeyPem?: string,
+  ): Promise<{ valid: boolean; issues: string[] }> {
+    const body = withoutUndefined({ certificate, expectedPublicKeyPem });
+    const payload = await this.request<unknown>(
+      "POST",
+      "/v1/audit/deletion-certificate/verify",
+      body,
+    );
+    return certificateVerification(payload);
+  }
 
   async verifyAudit(): Promise<VerifyAuditResult> {
     const payload = await this.request<unknown>("POST", "/v1/verify", {});

@@ -1118,6 +1118,8 @@ describe("Tier D enrichment UX", () => {
       expect(JSON.parse(String(calls[0]?.init.body))).toEqual({
         scopeId: "scope:private",
         concurrency: 2,
+        profile: "fast",
+        retireAutoScaffolding: true,
       });
 
       api.docStartDocEnrichment({ sourceUri: "upload://notes.md" });
@@ -1126,6 +1128,8 @@ describe("Tier D enrichment UX", () => {
       expect(JSON.parse(String(second?.init.body))).toEqual({
         scopeId: "scope:private",
         concurrency: 2,
+        profile: "fast",
+        retireAutoScaffolding: true,
         sourceUri: "upload://notes.md",
       });
       // Polling goes through the status route with the job id it was given.
@@ -1353,8 +1357,7 @@ describe("3-light stack indicator", () => {
       "light-llm-mode",
       "stack-drawer",
       "stack-tier-title",
-      "stack-reembed-btn",
-      "stack-enrich-btn",
+      "stack-models-summary",
       "stack-enrich-concurrency",
       "stack-job-status",
     ]) {
@@ -1364,10 +1367,17 @@ describe("3-light stack indicator", () => {
     expect(html).toContain('<span class="light" id="light-embeddings" data-active="false">');
     expect(html).toContain('<span class="light" id="light-llm" data-active="false">');
     expect(html).toContain('<div class="stack-drawer" id="stack-drawer" aria-label="Stack and enrichment capabilities" hidden>');
-    expect(html).toContain("Backfill embeddings");
-    expect(html).toContain("Enrich graph with LLM");
     expect(html).toContain('id="stack-enrich-concurrency"');
     expect(html).toContain('type="number"');
+    expect(html).toContain(">Workers<");
+    // The Graph and Documents views own the CTAs now: the drawer must not
+    // repeat them.
+    const drawer = html.slice(html.indexOf('id="stack-drawer"'), html.indexOf('<main id="main"'));
+    expect(drawer).not.toContain('id="stack-reembed-btn"');
+    expect(drawer).not.toContain('id="stack-enrich-btn"');
+    expect(drawer).not.toContain("Backfill embeddings");
+    expect(drawer).not.toContain("Enrich graph with LLM");
+    expect(drawer).toContain("Rerank: — · Embeddings: — · LLM: —");
     expect(html.indexOf('id="stack-drawer"')).toBeGreaterThan(html.indexOf("</header>"));
     expect(html.indexOf('id="stack-drawer"')).toBeLessThan(html.indexOf('<main id="main"'));
     expect(html).not.toContain("innerHTML");
@@ -1444,9 +1454,8 @@ describe("stack capability lights", () => {
       "light-llm",
       "light-llm-mode",
       "stack-tier-title",
+      "stack-models-summary",
       "stack-enrich-concurrency",
-      "stack-reembed-btn",
-      "stack-enrich-btn",
     ]) {
       dom[id] = fakeElement();
     }
@@ -1587,22 +1596,23 @@ describe("stack capability lights", () => {
     }
   });
 
-  test("renders green active lights, mode tags and actionable buttons", () => {
+  test("renders green active lights, mode tags and a read-only model summary", () => {
     const dom = stackDom();
     const restore = installDom(dom);
     try {
       const core = evalCore<{
         renderStackLights: (snapshot: unknown) => unknown;
+        stackModelsSummary: (snapshot: unknown) => string;
         stackRerankTag: (mode: unknown) => string;
         formatEnrichProgress: (data: unknown) => string;
         formatReembedProgress: (data: unknown) => string;
-      }>(["renderStackLights", "stackRerankTag", "formatEnrichProgress", "formatReembedProgress"]);
+      }>(["renderStackLights", "stackModelsSummary", "stackRerankTag", "formatEnrichProgress", "formatReembedProgress"]);
 
       const snapshot = {
         tier: "D",
         rerank: { active: true, mode: "gpu", model: "bge" },
         embeddings: { active: true, model: "text-embedding-3-small", backfillRunning: false },
-        llm: { active: true, concurrency: 32, enrich: null },
+        llm: { active: true, model: "qwen2.5-7b", concurrency: 32, enrich: null },
       };
       core.renderStackLights(snapshot);
       expect(dom["light-rerank"]?.attrs["data-active"]).toBe("true");
@@ -1615,23 +1625,22 @@ describe("stack capability lights", () => {
         "Full Stack · GPU Rerank + Neural Embeddings + LLM Graph (32x)",
       );
       expect(dom["stack-enrich-concurrency"]?.value).toBe("32");
-      expect(dom["stack-reembed-btn"]?.disabled).toBe(false);
-      expect(dom["stack-enrich-btn"]?.disabled).toBe(false);
+      // Clicking the lights is a diagnostic read: which model answers what.
+      expect(dom["stack-models-summary"]?.textContent).toBe(
+        "Rerank: bge · Embeddings: text-embedding-3-small · LLM: qwen2.5-7b",
+      );
 
       core.renderStackLights({
         tier: "",
         rerank: { active: true, mode: "cpu", model: "cpu" },
         embeddings: { active: false, model: "", backfillRunning: false },
-        llm: { active: false, concurrency: 0, enrich: null },
+        llm: { active: false, model: "", concurrency: 0, enrich: null },
       });
       expect(dom["light-rerank-mode"]?.textContent).toBe("CPU");
       expect(dom["light-embeddings"]?.attrs["data-active"]).toBe("false");
       expect(dom["light-llm"]?.attrs["data-active"]).toBe("false");
       expect(dom["light-llm-mode"]?.hidden).toBe(true);
-      expect(dom["stack-reembed-btn"]?.disabled).toBe(true);
-      expect(dom["stack-enrich-btn"]?.disabled).toBe(true);
-      expect(dom["stack-reembed-btn"]?.title).toContain("CORTEX_EMBEDDING_MODEL");
-      expect(dom["stack-enrich-btn"]?.title).toContain("CORTEX_INGEST_MODEL");
+      expect(dom["stack-models-summary"]?.textContent).toBe("Rerank: cpu · Embeddings: off · LLM: off");
 
       expect(
         core.formatEnrichProgress({
@@ -1927,6 +1936,33 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
     ]) {
       expect(html).toContain(`id="${id}"`);
     }
+  });
+
+  test("the confidence router pill lives in the Advanced telemetry head, not the topbar", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-router-badge-placement" });
+
+    // Never in the header: the router is an internal retrieval setting.
+    const headerOpen = html.indexOf('<header class="topbar">');
+    const headerClose = html.indexOf("</header>", headerOpen);
+    expect(headerOpen).toBeGreaterThan(-1);
+    expect(headerClose).toBeGreaterThan(headerOpen);
+    expect(html.slice(headerOpen, headerClose)).not.toContain("stack-router-badge");
+
+    // Inside the Advanced view's Evidence Engineering panel head.
+    const advancedOpen = html.indexOf('id="view-advanced"');
+    const cardOpen = html.indexOf('id="wave28-telemetry-card"');
+    expect(advancedOpen).toBeGreaterThan(-1);
+    expect(cardOpen).toBeGreaterThan(advancedOpen);
+
+    const card = html.slice(cardOpen, html.indexOf("</section>", cardOpen));
+    expect(card).toContain('id="wave28-telemetry-card"');
+    const cardHead = card.slice(
+      card.indexOf('<div class="panel__head">'),
+      card.indexOf("</div>"),
+    );
+    expect(cardHead).toContain('id="stack-router-badge"');
+    expect(cardHead).toContain('class="pill muted"');
+    expect(cardHead).toContain(">Router: —</span>");
   });
 
   test("client bundle renders Wave 28 telemetry, as-of sync and provenance", () => {
@@ -2302,7 +2338,7 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
         relationsUpserted: 480,
       });
       expect(dom["graph-activity"]?.attrs["data-mode"]).toBe("determinate");
-      expect(dom["graph-activity-fill"]?.style.width).toBe("2%");
+      expect(dom["graph-activity-fill"]?.style.width).toBe("1.8%");
       expect(dom["graph-activity-label"]?.textContent).toContain("Tier D enrichment");
       expect(dom["graph-activity-label"]?.textContent).toContain("1,240/68,863");
       expect(dom["graph-activity-label"]?.textContent).toContain("1.8%");
@@ -2312,6 +2348,72 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
       // A finished job hides the strip instead of pinning a stale bar.
       api.publishReembedProgress({ state: "complete", embedded: 1000, total: 1000 });
       expect(dom["graph-activity"]?.hidden).toBe(true);
+    } finally {
+      restore();
+    }
+  });
+
+  test("a skipped-heavy Tier D run shows its real 0.2% and a visible bar", () => {
+    const dom: Record<string, FakeNode> = {};
+    for (const id of [
+      "docs-coverage-banner",
+      "docs-coverage-title",
+      "docs-coverage-percent",
+      "docs-coverage-bar",
+      "docs-coverage-bar-fill",
+      "docs-coverage-hint",
+      "docs-close-gaps-btn",
+      "graph-activity",
+      "graph-activity-label",
+      "graph-activity-fill",
+      "graph-activity-track",
+      "stack-job-status",
+    ]) {
+      dom[id] = fakeNode();
+    }
+    const restore = installDom(dom);
+    try {
+      const docs = evalWithCore<{ renderDocsCoverageProgress: (data: unknown, label?: string) => void }>(
+        ["renderDocsCoverageProgress"],
+        CLIENT_DOCUMENTS,
+      );
+      const running = {
+        progress: {
+          state: "running",
+          phase: "extracting",
+          totalChunks: 68863,
+          processedChunks: 118,
+          skippedChunks: 16528,
+          entitiesUpserted: 270,
+          relationsUpserted: 119,
+          beliefsAsserted: 242,
+        },
+      };
+      docs.renderDocsCoverageProgress(running);
+
+      // 118 / (68,863 − 16,528) = 0.2% — a real number, never "LIVE" or 0%.
+      expect(dom["docs-coverage-percent"]?.textContent).toBe("0.2%");
+      const width = dom["docs-coverage-bar-fill"]?.style.width ?? "";
+      expect(width).toMatch(/%$/u);
+      expect(Number.parseFloat(width)).toBeGreaterThanOrEqual(1.5);
+      expect(dom["docs-coverage-bar"]?.attrs["aria-valuenow"]).toBe("0.2");
+      const title = dom["docs-coverage-title"]?.textContent ?? "";
+      expect(title).toContain("Extracting");
+      expect(title).toContain("118/52,335 chunks (16,528 low-signal/done skipped)");
+      expect(title).toContain("+270 entities");
+      expect(title).toContain("+119 relations");
+      expect(title).toContain("+242 beliefs");
+
+      // The graph strip measures against the same actionable target.
+      const graph = evalWithCore<{
+        renderGraphActivityProgress: (kind: string, data: unknown, label?: string) => void;
+      }>(["renderGraphActivityProgress"], CLIENT_GRAPH);
+      graph.renderGraphActivityProgress("enrich", running, "");
+      const line = dom["graph-activity-label"]?.textContent ?? "";
+      expect(line).toContain("118/52,335 chunks (16,528 low-signal/done skipped)");
+      expect(line).toContain("0.2%");
+      expect(dom["graph-activity"]?.attrs["data-state"]).toBe("running");
+      expect(Number.parseFloat(dom["graph-activity-fill"]?.style.width ?? "0")).toBeGreaterThanOrEqual(1.5);
     } finally {
       restore();
     }
@@ -2635,8 +2737,8 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
       );
       expect(dom["docs-coverage-banner"]?.attrs["data-state"]).toBe("running");
       expect(dom["docs-coverage-title"]?.textContent).toContain("Tier D enrichment running");
-      expect(dom["docs-coverage-title"]?.textContent).toContain("Extracting chunks · 4/10");
-      expect(dom["docs-coverage-percent"]?.textContent).toBe("LIVE");
+      expect(dom["docs-coverage-title"]?.textContent).toContain("Extracting · 4/10 chunks");
+      expect(dom["docs-coverage-percent"]?.textContent).toBe("40%");
       expect(dom["docs-close-gaps-btn"]?.disabled).toBe(true);
 
       api.renderGraphEnrichProgress(
@@ -2714,7 +2816,11 @@ describe("Inspector UX review regressions", () => {
     handlers: Record<string, Array<() => void>>;
     children: FakeNode[];
     firstChild: FakeNode | null;
-    classList: { toggle: (name: string, active: boolean) => void };
+    classList: {
+      toggle: (name: string, active: boolean) => void;
+      add?: (...names: string[]) => void;
+      remove?: (...names: string[]) => void;
+    };
     addEventListener: (name: string, handler: () => void) => void;
     setAttribute: (name: string, value: string) => void;
     removeAttribute: (name: string) => void;
@@ -3008,6 +3114,225 @@ describe("Inspector UX review regressions", () => {
     }
   });
 
+  test("inline Stop controls exist hidden and the source filter covers every built-in connector", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-job-stop" });
+    expect(html).toContain(
+      'class="btn btn--sm btn--danger graph-activity__stop" type="button" id="graph-activity-stop" hidden>Stop</button>',
+    );
+    expect(html).toContain(
+      'class="btn btn--sm btn--danger" type="button" id="docs-job-stop-btn" hidden>Stop</button>',
+    );
+    // Each Stop control lives inside the strip it belongs to.
+    const activity = html.indexOf('id="graph-activity"');
+    const activityStop = html.indexOf('id="graph-activity-stop"');
+    const cta = html.indexOf('id="graph-empty-cta"');
+    expect(activity).toBeGreaterThan(-1);
+    expect(activityStop).toBeGreaterThan(activity);
+    expect(activityStop).toBeLessThan(cta);
+    const banner = html.indexOf('id="docs-coverage-banner"');
+    const bannerStop = html.indexOf('id="docs-job-stop-btn"');
+    const bannerEnd = html.indexOf('id="docs-search"');
+    expect(bannerStop).toBeGreaterThan(banner);
+    expect(bannerStop).toBeLessThan(bannerEnd);
+
+    // Every built-in connector id is selectable next to the ingest sources.
+    for (const source of [
+      "upload",
+      "github",
+      "gitlab",
+      "gitea",
+      "paperless-ngx",
+      "api",
+      "web-crawl",
+      "webdav",
+      "nextcloud",
+      "dropbox",
+      "gdrive",
+      "onedrive",
+      "sharepoint",
+      "youtube",
+    ]) {
+      expect(html).toContain(`<option value="${source}">`);
+    }
+
+    // Zero duplicate ids after the two new controls.
+    const seen = new Set<string>();
+    for (const match of html.matchAll(/\sid="([^"]+)"/gu)) {
+      const id = match[1] ?? "";
+      expect(seen.has(id)).toBe(false);
+      seen.add(id);
+    }
+
+    // The client owns both abort routes and the fast enrichment profile.
+    expect(INSPECTOR_CLIENT_JS).toContain("/v1/enrich/abort");
+    expect(INSPECTOR_CLIENT_JS).toContain("/v1/reembed/abort");
+    expect(INSPECTOR_CLIENT_JS).toContain("profile: 'fast'");
+    expect(INSPECTOR_CLIENT_JS).toContain("retireAutoScaffolding: true");
+    expect(INSPECTOR_CLIENT_JS).toContain("abortActiveJob");
+    expect(INSPECTOR_CLIENT_JS).not.toContain("onclick=");
+  });
+
+  test("enrichment progress names why chunks were skipped", () => {
+    const restore = installDom({});
+    try {
+      const core = evalWithCore<{
+        formatEnrichProgress: (data: unknown) => string;
+        formatEnrichLiveLine: (data: unknown) => string;
+      }>(["formatEnrichProgress", "formatEnrichLiveLine"]);
+
+      // Only the aggregate is known: name the two reasons it stands for.
+      expect(
+        core.formatEnrichProgress({
+          phase: "extracting",
+          processedChunks: 118,
+          totalChunks: 68863,
+          skippedChunks: 16528,
+        }),
+      ).toBe("Extracting chunks · 118/68,863 · 16,528 low-signal/done skipped");
+
+      // The daemon's breakdown wins when it is present.
+      const breakdown = {
+        phase: "extracting",
+        processedChunks: 118,
+        totalChunks: 68863,
+        skippedChunks: 16528,
+        skippedLowSignal: 4000,
+        skippedAlreadyEnriched: 12528,
+      };
+      expect(core.formatEnrichProgress(breakdown)).toBe(
+        "Extracting chunks · 118/68,863 · 4,000 low-signal + 12,528 already-enriched skipped",
+      );
+      expect(core.formatEnrichLiveLine(breakdown)).toBe(
+        "Extracting · 118/52,335 chunks (4,000 low-signal + 12,528 already-enriched skipped)",
+      );
+
+      // A clean run says nothing about skipping at all.
+      expect(core.formatEnrichProgress({ phase: "extracting", processedChunks: 5, totalChunks: 10 })).toBe(
+        "Extracting chunks · 5/10",
+      );
+    } finally {
+      restore();
+    }
+  });
+
+  test("startEnrichmentJob asks for the fast profile and retires auto scaffolding", async () => {
+    const dom: Record<string, FakeNode> = {
+      "stack-job-status": fakeNode(),
+      "stack-enrich-concurrency": fakeNode({ value: "4" }),
+      "graph-activity-stop": fakeNode({ hidden: true }),
+      "docs-job-stop-btn": fakeNode({ hidden: true }),
+    };
+    const restore = installDom(dom);
+    const savedWindow = (globalThis as { window?: unknown }).window;
+    const savedFetch = globalThis.fetch;
+    (globalThis as { window?: unknown }).window = {
+      setTimeout: () => 1,
+      clearTimeout: () => undefined,
+      setInterval: () => 1,
+      clearInterval: () => undefined,
+      sessionStorage: { getItem: () => null, setItem: () => undefined },
+    };
+    const posts: Array<{ url: string; body: unknown }> = [];
+    globalThis.fetch = (async (url: string, init?: { body?: string }) => {
+      posts.push({ url: String(url), body: init?.body ? JSON.parse(init.body) : null });
+      return {
+        ok: true,
+        status: 202,
+        text: async () => JSON.stringify({ success: true, jobId: "enrich_1", state: "running" }),
+      };
+    }) as unknown as typeof fetch;
+    try {
+      const api = evalWithCore<{
+        state: { capabilities: unknown };
+        startEnrichmentJob: (options?: unknown) => Promise<{ ok: boolean }>;
+      }>(["state", "startEnrichmentJob"]);
+      api.state.capabilities = { llm: { active: true } };
+      const result = await api.startEnrichmentJob({});
+      expect(result.ok).toBe(true);
+
+      const start = posts.find((entry) => entry.url === "/v1/enrich");
+      if (!start) throw new Error("startEnrichmentJob never posted /v1/enrich");
+      expect(start.body).toEqual({
+        scopeId: "scope:private",
+        concurrency: 4,
+        profile: "fast",
+        retireAutoScaffolding: true,
+      });
+
+      // A running job exposes its inline Stop control, addressed to enrich.
+      expect(dom["graph-activity-stop"]?.hidden).toBe(false);
+      expect(dom["graph-activity-stop"]?.attrs["data-job"]).toBe("enrich");
+      expect(dom["docs-job-stop-btn"]?.hidden).toBe(false);
+      expect(dom["docs-job-stop-btn"]?.attrs["data-job"]).toBe("enrich");
+
+      // Drain the first status poll so no request lands after the DOM is gone.
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(posts.some((entry) => entry.url.startsWith("/v1/enrich/status?jobId="))).toBe(true);
+    } finally {
+      globalThis.fetch = savedFetch;
+      (globalThis as { window?: unknown }).window = savedWindow;
+      restore();
+    }
+  });
+
+  test("abortActiveJob stops each job through its abort route and says so", async () => {
+    const dom: Record<string, FakeNode> = {
+      "stack-job-status": fakeNode(),
+      "graph-activity-stop": fakeNode({ hidden: true }),
+      "docs-job-stop-btn": fakeNode({ hidden: true }),
+      toast: fakeNode({
+        classList: { toggle() {}, add() {}, remove() {} },
+      }),
+    };
+    const restore = installDom(dom);
+    const savedWindow = (globalThis as { window?: unknown }).window;
+    const savedFetch = globalThis.fetch;
+    (globalThis as { window?: unknown }).window = {
+      setTimeout: () => 1,
+      clearTimeout: () => undefined,
+      setInterval: () => 1,
+      clearInterval: () => undefined,
+      sessionStorage: { getItem: () => null, setItem: () => undefined },
+    };
+    const posts: Array<{ url: string; body: unknown }> = [];
+    let answer: Record<string, unknown> = { success: true, aborted: true };
+    globalThis.fetch = (async (url: string, init?: { body?: string }) => {
+      posts.push({ url: String(url), body: init?.body ? JSON.parse(init.body) : null });
+      return { ok: true, status: 200, text: async () => JSON.stringify(answer) };
+    }) as unknown as typeof fetch;
+    try {
+      const api = evalWithCore<{
+        abortActiveJob: (kind?: string) => Promise<{ ok: boolean; aborted?: boolean; jobId?: string }>;
+      }>(["abortActiveJob"]);
+
+      const enrich = await api.abortActiveJob("enrich");
+      expect(enrich).toEqual({ ok: true, aborted: true, jobId: "" });
+      expect(posts[0]?.url).toBe("/v1/enrich/abort");
+      expect(posts[0]?.body).toEqual({ scopeId: "scope:private" });
+      expect(dom["toast"]?.textContent).toBe("Enrichment stopped");
+      expect(dom["graph-activity-stop"]?.hidden).toBe(true);
+      expect(dom["graph-activity-stop"]?.attrs["hidden"]).toBe("hidden");
+      expect(dom["docs-job-stop-btn"]?.hidden).toBe(true);
+      expect(dom["stack-job-status"]?.textContent).toBe("Enrichment stopped");
+
+      const reembed = await api.abortActiveJob("reembed");
+      expect(reembed).toEqual({ ok: true, aborted: true, jobId: "" });
+      expect(posts[1]?.url).toBe("/v1/reembed/abort");
+      expect(posts[1]?.body).toEqual({ scopeId: "scope:private" });
+      expect(dom["toast"]?.textContent).toBe("Embedding backfill stopped");
+
+      // {aborted:false} means nothing was in flight: never claim a stop.
+      answer = { success: true, aborted: false };
+      const idle = await api.abortActiveJob("enrich");
+      expect(idle).toEqual({ ok: true, aborted: false, jobId: "" });
+      expect(dom["toast"]?.textContent).toBe("Enrichment already finished");
+    } finally {
+      globalThis.fetch = savedFetch;
+      (globalThis as { window?: unknown }).window = savedWindow;
+      restore();
+    }
+  });
+
   test("the topbar stays one flex row and the graph view fills the leftover height", () => {
     const html = renderInspectorHtml({ nonce: "nonce-ux-review-css" });
 
@@ -3018,7 +3343,9 @@ describe("Inspector UX review regressions", () => {
     expect(html).toContain("padding: 4px 8px; border: 1px solid var(--line);");
     expect(html).not.toContain("grid-template-columns: auto auto minmax(0, 1fr) auto");
     // Medium widths tighten, narrow widths move the counters to their own strip.
-    expect(html).toContain("  #stack-router-badge { display: none; }");
+    // The router pill left the topbar for the Advanced view, so no responsive
+    // topbar rule may hide it any more.
+    expect(html).not.toContain("#stack-router-badge { display: none; }");
     expect(html).toContain("order: 4; flex: 0 0 100%; flex-basis: 100%;");
     expect(html).toContain("border-top: 1px solid var(--line); padding-top: 6px;");
 

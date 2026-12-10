@@ -31,12 +31,20 @@ import {
   createKnowledgePage,
   DEFAULT_PRIVATE_SCOPE_ID,
   DEFAULT_ROUTER_TAU,
+  getEntityTimeline,
   inspectPageFreshness,
   isCpuRerankerId,
+  issueDeletionCertificate,
   listKnowledgePages,
+  listScopeConflicts,
   loadKnowledgePage,
+  pruneExpiredRecords,
   reembedScopeVectors,
+  renderDeletionCertificateMarkdown,
   renderKnowledgePageMarkdown,
+  resolveScopeConflict,
+  SystemOneDecisionsClient,
+  verifyDeletionCertificate,
   verifySignature,
   SKILL_CATEGORIES,
   type ApiKeyRole,
@@ -45,6 +53,7 @@ import {
   type BeliefOperation,
   type BeliefRecord,
   type CompileSkillOptions,
+  type ConflictResolutionAction,
   type CortexEngine,
   type CreateWorkOrderInput,
   type DerivationEdge,
@@ -66,6 +75,7 @@ import {
   type RelationInput,
   type ScopeKind,
   type ScopeOntology,
+  type SignedDeletionCertificate,
   type SkillCategory,
   type Standing,
   type SyncBundle,
@@ -78,6 +88,7 @@ import {
   abortGitSync,
   chunkMarkdown,
   createGitForgeProvider,
+  deliverWebhookEvent,
   detectVendorFromUrl,
   explainGitError,
   GitConnectionStore,
@@ -87,10 +98,12 @@ import {
   repoSlugFromUrl,
   syncGitConnection,
   validateForgeBaseUrl,
+  WebhookStore,
   type GitConnectionRecord,
   type GitForgeProvider,
   type GitForgeVendor,
   type GitSyncResult,
+  type WebhookRecord,
 } from "@mocaos/cortex-feeders";
 import {
   abortConnectorSync,
@@ -230,6 +243,22 @@ export interface CortexHttpOptions {
    * point the daemon at a mock forge.
    */
   gitFetchImpl?: typeof fetch;
+  /**
+   * Optional decision model that triages ambiguous entity pairs during
+   * enrichment. `cortex serve` passes its configured System One client; when it
+   * is absent the engine's own decision model is reused if it is one.
+   */
+  decisionClient?: SystemOneDecisionsClient;
+  /**
+   * Accept loopback/RFC1918 webhook targets. Off by default (webhooks are
+   * SSRF-guarded); hermetic tests opt in explicitly.
+   */
+  allowPrivateWebhooks?: boolean;
+  /**
+   * Replace the global `fetch` used to deliver signed watch webhooks. Hermetic
+   * tests use it to receive the ping without any network hop.
+   */
+  webhookFetchImpl?: typeof fetch;
 }
 
 export interface CortexHttpContext {
@@ -3750,6 +3779,74 @@ const MCP_TOOLS = [
       required: ["action"],
     },
   },
+  {
+    name: "cortex_conflicts",
+    description:
+      "Contradiction resolution: `list` returns every open conflict group in a scope with both sides' " +
+      "provenance, verbatim quotes and bi-temporal stamps; `resolve` is a signed curator act — " +
+      "`accept_winner` retracts the losers and promotes the winner, `retract_both` withdraws every side.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "resolve"] },
+        scopeId: { type: "string" },
+        claimKey: { type: "string" },
+        resolutionAction: { type: "string", enum: ["accept_winner", "retract_both"] },
+        winnerBeliefId: { type: "string" },
+        reason: { type: "string" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "cortex_entity_timeline",
+    description:
+      "Bi-temporal timeline for one entity: every evidence mention, belief and relation in event-time " +
+      "order, each with its ledger `recordedAt` and `invalidAt`/`expiredAt` when withdrawn.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        entityIdOrName: { type: "string" },
+        scopeId: { type: "string" },
+        includeRetracted: { type: "boolean" },
+        limit: { type: "number" },
+      },
+      required: ["entityIdOrName"],
+    },
+  },
+  {
+    name: "cortex_deletion_cert",
+    description:
+      "Signed deletion certificates: `issue` returns a portable, content-free receipt for a tombstone " +
+      "plus its Markdown rendering; `verify` checks a certificate offline (optionally pinned to an " +
+      "expected issuer public key) and returns every issue it finds.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["issue", "verify"] },
+        tombstoneId: { type: "string" },
+        certificate: { type: "object" },
+        expectedPublicKeyPem: { type: "string" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "cortex_prune",
+    description:
+      "Accountable TTL/pin sweep: expires evidence with `metadata.staleAfter`/`ttlMs`, forgets expired " +
+      "beliefs, exempts pinned records, and reports the exact decision set under `dryRun` without mutating.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scopeId: { type: "string" },
+        dryRun: { type: "boolean" },
+        taskTtlMs: { type: "number" },
+        hardForget: { type: "boolean" },
+        limit: { type: "number" },
+      },
+    },
+  },
 ] as const;
 
 interface McpToolResult {
@@ -3861,6 +3958,93 @@ async function callMcpTool(
     case "cortex_scope_ontology": {
       return {
         content: [{ type: "text", text: JSON.stringify(scopeOntologyFromArgs(args, ctx)) }],
+        isError: false,
+      };
+    }
+    case "cortex_conflicts": {
+      const action = pickString(args, ["action"]) ?? "list";
+      if (action === "resolve") {
+        return {
+          content: [
+            { type: "text", text: JSON.stringify(await resolveConflictFromPayload(args, ctx, auth)) },
+          ],
+          isError: false,
+        };
+      }
+      if (action !== "list") {
+        throw new CortexError("invalid_request", `unknown conflicts action ${action}`);
+      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              conflictsForScope(
+                pickString(args, ["scope", "scopeId", "scope_id"]),
+                ctx,
+                auth,
+              ),
+            ),
+          },
+        ],
+        isError: false,
+      };
+    }
+    case "cortex_entity_timeline": {
+      const entityIdOrName = pickString(args, ["entityIdOrName", "entity_id_or_name", "entityId", "entity"]);
+      if (!entityIdOrName) {
+        throw new CortexError("invalid_request", "entityIdOrName is required");
+      }
+      const limit = pickNumber(args, ["limit"]);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              entityTimelineFor(
+                ctx,
+                entityIdOrName,
+                pickString(args, ["scope", "scopeId", "scope_id"]),
+                pickBoolean(args, ["includeRetracted", "include_retracted"]) === true,
+                limit !== undefined ? Math.max(1, Math.trunc(limit)) : undefined,
+                auth,
+              ),
+            ),
+          },
+        ],
+        isError: false,
+      };
+    }
+    case "cortex_deletion_cert": {
+      const action = pickString(args, ["action"]) ?? "issue";
+      if (action === "issue") {
+        const tombstoneId = pickString(args, ["tombstoneId", "tombstone_id"]);
+        if (!tombstoneId) {
+          throw new CortexError("invalid_request", "tombstoneId is required");
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(deletionCertificateBody(ctx, tombstoneId, auth)),
+            },
+          ],
+          isError: false,
+        };
+      }
+      if (action === "verify") {
+        return {
+          content: [
+            { type: "text", text: JSON.stringify(verifyDeletionCertificateFromPayload(args)) },
+          ],
+          isError: false,
+        };
+      }
+      throw new CortexError("invalid_request", `unknown deletion-certificate action ${action}`);
+    }
+    case "cortex_prune": {
+      return {
+        content: [{ type: "text", text: JSON.stringify(pruneFromPayload(args, ctx, auth)) }],
         isError: false,
       };
     }
@@ -4731,20 +4915,26 @@ function recentIngestJobs(limit = 20): IngestJob[] {
 // background LLM enrichment + vector re-embed jobs
 // ---------------------------------------------------------------------------
 
-export type BackgroundJobStatus = "running" | "completed" | "failed";
+export type BackgroundJobStatus = "running" | "completed" | "failed" | "cancelled";
 
 export interface EnrichJob {
   id: string;
   scopeId: string;
   status: BackgroundJobStatus;
   mode: "full" | "communities";
+  /** `"fast"` packs adjacent chunks into one call; `"full"` is per-chunk. */
+  profile: "fast" | "full";
   concurrency: number;
   /** Targeted gap-closing request: only these documents were queued. */
   sourceUris?: string[];
   progress?: GraphEnrichmentProgress;
   error?: string;
+  /** Aborts the in-flight run; never serialized into a response body. */
+  controller: AbortController;
   startedAt: number;
   finishedAt?: number;
+  /** True once an operator asked this job to stop (status may still settle). */
+  abortRequested?: boolean;
 }
 
 export interface ReembedJob {
@@ -4756,8 +4946,12 @@ export interface ReembedJob {
   force: boolean;
   progress?: ReembedProgress;
   error?: string;
+  /** Aborts the in-flight backfill; never serialized into a response body. */
+  controller: AbortController;
   startedAt: number;
   finishedAt?: number;
+  /** True once an operator asked this job to stop (status may still settle). */
+  abortRequested?: boolean;
 }
 
 const BACKGROUND_JOB_HISTORY = 100;
@@ -4801,6 +4995,19 @@ function activeReembedJob(scopeId: string): ReembedJob | undefined {
     if (job.scopeId === scopeId && job.status === "running") return job;
   }
   return undefined;
+}
+
+/**
+ * Optional System One adjudicator for entity-pair triage: an injected client
+ * always wins; otherwise the engine's configured decision model is reused when
+ * it speaks the typed System One protocol. `HttpDecisionsClient` (or no model)
+ * yields `undefined`, so enrichment never gains a role the operator did not
+ * configure.
+ */
+function enrichmentDecisionClient(ctx: CortexHttpContext): SystemOneDecisionsClient | undefined {
+  if (ctx.options?.decisionClient) return ctx.options.decisionClient;
+  const model = ctx.engine.decisionModel;
+  return model instanceof SystemOneDecisionsClient ? model : undefined;
 }
 
 /**
@@ -4860,6 +5067,7 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
         jobId: running.id,
         scopeId,
         concurrency: running.concurrency,
+        profile: running.profile,
         status: running.status,
         alreadyRunning: true,
         // The caller must be able to tell a scope-wide run from a targeted one.
@@ -4877,18 +5085,33 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
     1,
     64,
   );
-  const chunksPerCall = clampInteger(pickNumber(payload, ["chunksPerCall", "chunks_per_call"]), 2, 1, 4);
+  // `"fast"` packs ~12 adjacent chunks into one call; `"full"` keeps one
+  // request per window. An explicit `chunksPerCall` always wins (1..24).
+  const profile: "fast" | "full" = pickString(payload, ["profile"]) === "fast" ? "fast" : "full";
+  const requestedChunksPerCall = pickNumber(payload, ["chunksPerCall", "chunks_per_call"]);
+  const chunksPerCall =
+    requestedChunksPerCall !== undefined
+      ? clampInteger(requestedChunksPerCall, 2, 1, 24)
+      : undefined;
+  const retireAutoScaffolding = pickBoolean(payload, [
+    "retireAutoScaffolding",
+    "retire_auto_scaffolding",
+  ]);
+  const detailPass = pickBoolean(payload, ["detailPass", "detail_pass"]);
   const mode = pickString(payload, ["mode"]) === "communities" ? "communities" : "full";
   const maxChunks = pickNumber(payload, ["maxChunks", "max_chunks"]);
   const extractBeliefs = pickBoolean(payload, ["extractBeliefs", "extract_beliefs"]);
+  const decisionClient = enrichmentDecisionClient(ctx);
 
   const job: EnrichJob = {
     id: newBackgroundJobId("enrich"),
     scopeId,
     status: "running",
     mode,
+    profile,
     concurrency,
     ...(sourceUris.length > 0 ? { sourceUris } : {}),
+    controller: new AbortController(),
     startedAt: Date.now(),
   };
   rememberBackgroundJob(ENRICH_JOBS, job);
@@ -4899,7 +5122,12 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
     llm,
     scopeId,
     concurrency,
-    chunksPerCall,
+    profile,
+    signal: job.controller.signal,
+    ...(chunksPerCall !== undefined ? { chunksPerCall } : {}),
+    ...(retireAutoScaffolding !== undefined ? { retireAutoScaffolding } : {}),
+    ...(detailPass !== undefined ? { detailPass } : {}),
+    ...(decisionClient ? { decisionClient } : {}),
     mode,
     ...(sourceUris.length > 0 ? { sourceUris } : {}),
     // Embedding pool the engine actually runs with: derived from the same
@@ -4917,11 +5145,15 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
     .run()
     .then((result) => {
       job.progress = result;
-      job.status = "completed";
+      // An aborted run resolves with its partial progress; the operator's
+      // cancellation must stay the reported outcome.
+      if (!job.abortRequested) job.status = "completed";
     })
     .catch((error: unknown) => {
-      job.status = "failed";
-      job.error = error instanceof Error ? error.message : String(error);
+      if (!job.abortRequested) {
+        job.status = "failed";
+        job.error = error instanceof Error ? error.message : String(error);
+      }
     })
     .finally(() => {
       job.finishedAt = Date.now();
@@ -4934,6 +5166,10 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
       jobId: job.id,
       scopeId,
       concurrency,
+      profile,
+      ...(chunksPerCall !== undefined ? { chunksPerCall } : {}),
+      ...(retireAutoScaffolding !== undefined ? { retireAutoScaffolding } : {}),
+      ...(detailPass !== undefined ? { detailPass } : {}),
       mode,
       ...(sourceUris.length > 0 ? { sourceUris } : {}),
       status: "running",
@@ -5074,13 +5310,160 @@ function enrichStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
       scopeId: job.scopeId,
       status: job.status,
       mode: job.mode,
+      profile: job.profile,
       concurrency: job.concurrency,
       ...(job.sourceUris && job.sourceUris.length > 0 ? { sourceUris: job.sourceUris } : {}),
       ...(job.progress ? { progress: job.progress } : {}),
       ...(job.error ? { error: job.error } : {}),
+      ...(job.abortRequested ? { abortRequested: true } : {}),
       startedAt: job.startedAt,
       ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
     },
+  };
+}
+
+/**
+ * Cancel one running enrichment job. Returns the job when it really was
+ * running, `undefined` for a terminal job (idempotent: aborting twice is a
+ * no-op, never an error). The lock is released immediately, so a fresh
+ * `POST /v1/enrich` can start at once instead of waiting for the worker loop.
+ */
+function cancelEnrichJob(job: EnrichJob): EnrichJob | undefined {
+  if (job.status !== "running") return undefined;
+  job.abortRequested = true;
+  job.controller.abort();
+  job.status = "cancelled";
+  job.finishedAt = Date.now();
+  return job;
+}
+
+function cancelReembedJob(job: ReembedJob): ReembedJob | undefined {
+  if (job.status !== "running") return undefined;
+  job.abortRequested = true;
+  job.controller.abort();
+  job.status = "cancelled";
+  job.finishedAt = Date.now();
+  return job;
+}
+
+/**
+ * Resolve a job by explicit id (404 when unknown) or the scope's active run.
+ *
+ * A scoped API key may only ever abort a job inside its own allowlist: the
+ * assert runs against the *job's* scope before anything is cancelled, and also
+ * against the resolved `scopeId` when no job is running (so a key can never
+ * probe another scope's job registry through this route).
+ */
+function backgroundJobFromRequest<T extends { id: string; scopeId: string }>(
+  url: URL,
+  payload: JsonObject,
+  jobs: Map<string, T>,
+  ctx: CortexHttpContext,
+  label: string,
+  active: (scopeId: string) => T | undefined,
+  auth: RequestAuth | undefined,
+): T | undefined {
+  const jobId =
+    pickString(payload, ["jobId", "job_id"]) ??
+    url.searchParams.get("jobId") ??
+    url.searchParams.get("job_id") ??
+    undefined;
+  if (jobId) {
+    const job = jobs.get(jobId);
+    if (!job) throw new CortexError("not_found", `unknown ${label} job ${jobId}`);
+    assertAuthAllowsScope(auth, job.scopeId);
+    return job;
+  }
+  const rawScope =
+    pickString(payload, ["scope", "scopeId", "scope_id"]) ??
+    url.searchParams.get("scope") ??
+    url.searchParams.get("scope_id") ??
+    undefined;
+  if (!rawScope) {
+    throw new CortexError("invalid_request", `scope or jobId is required to abort a ${label} job`);
+  }
+  const scopeId = resolveScopeId(ctx.engine, rawScope, ctx.options?.defaultScopeId);
+  // Scope isolation even when there is no running job to report.
+  assertAuthAllowsScope(auth, scopeId);
+  return active(scopeId);
+}
+
+function enrichJobView(job: EnrichJob): JsonObject {
+  return {
+    jobId: job.id,
+    scopeId: job.scopeId,
+    status: job.status,
+    mode: job.mode,
+    profile: job.profile,
+    concurrency: job.concurrency,
+    ...(job.sourceUris && job.sourceUris.length > 0 ? { sourceUris: job.sourceUris } : {}),
+    ...(job.abortRequested ? { abortRequested: true } : {}),
+    startedAt: job.startedAt,
+    ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+  };
+}
+
+function reembedJobView(job: ReembedJob): JsonObject {
+  return {
+    jobId: job.id,
+    scopeId: job.scopeId,
+    status: job.status,
+    concurrency: job.concurrency,
+    batchSize: job.batchSize,
+    force: job.force,
+    ...(job.progress ? { progress: job.progress } : {}),
+    ...(job.error ? { error: job.error } : {}),
+    ...(job.abortRequested ? { abortRequested: true } : {}),
+    startedAt: job.startedAt,
+    ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+  };
+}
+
+function abortEnrichment(
+  url: URL,
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth: RequestAuth | undefined,
+): JsonObject {
+  const job = backgroundJobFromRequest(
+    url,
+    payload,
+    ENRICH_JOBS,
+    ctx,
+    "enrichment",
+    activeEnrichJob,
+    auth,
+  );
+  if (!job) return { success: true, aborted: false };
+  const cancelled = cancelEnrichJob(job);
+  return {
+    success: true,
+    aborted: cancelled !== undefined,
+    ...(cancelled ? { job: enrichJobView(cancelled) } : { job: enrichJobView(job) }),
+  };
+}
+
+function abortReembed(
+  url: URL,
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth: RequestAuth | undefined,
+): JsonObject {
+  const job = backgroundJobFromRequest(
+    url,
+    payload,
+    REEMBED_JOBS,
+    ctx,
+    "reembed",
+    activeReembedJob,
+    auth,
+  );
+  if (!job) return { success: true, aborted: false };
+  const cancelled = cancelReembedJob(job);
+  return {
+    success: true,
+    aborted: cancelled !== undefined,
+    ...(cancelled ? { job: reembedJobView(cancelled) } : { job: reembedJobView(job) }),
   };
 }
 
@@ -5124,6 +5507,7 @@ function startReembed(payload: JsonObject, ctx: CortexHttpContext): StartedJobBo
     concurrency,
     batchSize,
     force,
+    controller: new AbortController(),
     startedAt: Date.now(),
   };
   rememberBackgroundJob(REEMBED_JOBS, job);
@@ -5136,17 +5520,22 @@ function startReembed(payload: JsonObject, ctx: CortexHttpContext): StartedJobBo
     concurrency,
     batchSize,
     force,
+    signal: job.controller.signal,
     onProgress: (progress) => {
       job.progress = progress;
     },
   })
     .then((progress) => {
       job.progress = progress;
-      job.status = "completed";
+      // An aborted backfill resolves with its partial progress; the operator's
+      // cancellation must stay the reported outcome.
+      if (!job.abortRequested) job.status = "completed";
     })
     .catch((error: unknown) => {
-      job.status = "failed";
-      job.error = error instanceof Error ? error.message : String(error);
+      if (!job.abortRequested) {
+        job.status = "failed";
+        job.error = error instanceof Error ? error.message : String(error);
+      }
     })
     .finally(() => {
       job.finishedAt = Date.now();
@@ -5176,18 +5565,7 @@ function reembedStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
     status: job.status,
     progress: job.progress ?? null,
     error: job.error ?? null,
-    job: {
-      jobId: job.id,
-      scopeId: job.scopeId,
-      status: job.status,
-      concurrency: job.concurrency,
-      batchSize: job.batchSize,
-      force: job.force,
-      ...(job.progress ? { progress: job.progress } : {}),
-      ...(job.error ? { error: job.error } : {}),
-      startedAt: job.startedAt,
-      ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
-    },
+    job: reembedJobView(job),
   };
 }
 
@@ -5213,6 +5591,403 @@ function assertCuratorTokenIfProvided(request: Request, options: CortexHttpOptio
   if (options.curatorToken && provided && !safeEqual(provided, options.curatorToken)) {
     throw new CortexError("approval.token_required", "invalid X-Curator-Token");
   }
+}
+
+// ---------------------------------------------------------------------------
+// signed watch webhooks
+// ---------------------------------------------------------------------------
+
+interface WebhookRuntime {
+  store: WebhookStore;
+}
+
+const WEBHOOK_RUNTIMES = new WeakMap<object, WebhookRuntime>();
+
+/**
+ * The webhook endpoint store for this daemon. Secrets are encrypted with the
+ * same at-rest key the git/connector credentials use, and the store enforces
+ * the shared SSRF guard unless the operator opted into private targets.
+ */
+function webhookRuntime(ctx: CortexHttpContext): WebhookRuntime {
+  const key = ctx.engine.db as unknown as object;
+  const existing = WEBHOOK_RUNTIMES.get(key);
+  if (existing) return existing;
+  const runtime: WebhookRuntime = {
+    store: new WebhookStore(ctx.engine.db, gitMasterKey(ctx), {
+      allowPrivate: ctx.options?.allowPrivateWebhooks === true,
+    }),
+  };
+  WEBHOOK_RUNTIMES.set(key, runtime);
+  return runtime;
+}
+
+/** Projection of a stored endpoint: never the secret, only `hasSecret`. */
+function webhookView(record: WebhookRecord): JsonObject {
+  return {
+    id: record.id,
+    scopeId: record.scopeId,
+    name: record.name,
+    url: record.url,
+    events: record.events,
+    enabled: record.enabled,
+    hasSecret: record.hasSecret,
+    ...(record.lastDeliveredAt !== undefined
+      ? { lastDeliveredAt: record.lastDeliveredAt }
+      : {}),
+    ...(record.lastStatus !== undefined ? { lastStatus: record.lastStatus } : {}),
+    ...(record.lastError !== undefined ? { lastError: record.lastError } : {}),
+    consecutiveFailures: record.consecutiveFailures,
+    createdAt: record.createdAt,
+  };
+}
+
+/** A scoped key only ever lists endpoints inside its own allowlist. */
+function authAllowsScope(auth: RequestAuth | undefined, scopeId: string): boolean {
+  if (auth?.mode !== "scoped" || !auth.record) return true;
+  return keyAllowsScopeId(auth.record, scopeId);
+}
+
+function webhookEventsFromPayload(payload: JsonObject): string[] | undefined {
+  const raw = payload["events"];
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new CortexError("invalid_request", "events must be an array of webhook event types");
+  }
+  return raw.map((entry) => String(entry));
+}
+
+async function handleWebhookRoute(
+  request: Request,
+  ctx: CortexHttpContext,
+  path: string,
+  method: string,
+  url: URL,
+  auth: RequestAuth,
+  limit: number,
+): Promise<Response> {
+  const runtime = webhookRuntime(ctx);
+  const options = ctx.options ?? {};
+
+  if (path === "/v1/webhooks") {
+    if (method === "GET" || method === "HEAD") {
+      const rawScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+      const scopeId = rawScope
+        ? resolveScopeId(ctx.engine, rawScope, options.defaultScopeId)
+        : undefined;
+      if (scopeId !== undefined) assertAuthAllowsScope(auth, scopeId);
+      const webhooks = runtime.store
+        .list(scopeId)
+        .filter((record) => authAllowsScope(auth, record.scopeId));
+      return jsonResponse({ success: true, scopeId: scopeId ?? null, webhooks: webhooks.map(webhookView) });
+    }
+    if (method === "POST") {
+      const payload = await readJsonBody(request, limit);
+      const scopeId = resolveScopeId(
+        ctx.engine,
+        firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+        options.defaultScopeId,
+      );
+      assertAuthAllowsScope(auth, scopeId);
+      const target = pickString(payload, ["url"]);
+      if (!target) throw new CortexError("invalid_request", "url is required");
+      const name = pickString(payload, ["name"]);
+      const secret = pickString(payload, ["secret"]);
+      const events = webhookEventsFromPayload(payload);
+      const enabled = pickBoolean(payload, ["enabled"]);
+      const webhook = runtime.store.create({
+        scopeId,
+        url: target,
+        ...(name ? { name } : {}),
+        ...(secret ? { secret } : {}),
+        ...(events ? { events: events as never } : {}),
+        ...(enabled !== undefined ? { enabled } : {}),
+      });
+      return jsonResponse({ success: true, webhook: webhookView(webhook) }, 201);
+    }
+    return methodNotAllowed(path, method);
+  }
+
+  const webhookMatch = /^\/v1\/webhooks\/([^/]+)(?:\/(test))?$/u.exec(path);
+  if (!webhookMatch) {
+    return jsonResponse(
+      { success: false, error: `no route for ${method} ${path}`, code: "not_found" },
+      404,
+    );
+  }
+  const webhookId = decodeURIComponent(webhookMatch[1] as string);
+  const action = webhookMatch[2];
+  const record = runtime.store.get(webhookId);
+  if (!record) throw new CortexError("not_found", `webhook ${webhookId} not found`);
+  // Scope isolation before any action, including GET and `/test`.
+  assertAuthAllowsScope(auth, record.scopeId);
+
+  if (action === "test") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    if (!record.enabled) {
+      return jsonResponse({
+        success: true,
+        delivered: false,
+        message: "webhook is disabled; enable it before sending a test ping",
+      });
+    }
+    if (!record.events.includes("watch.delta")) {
+      return jsonResponse({
+        success: true,
+        delivered: false,
+        message: "webhook does not subscribe to watch.delta",
+      });
+    }
+    const summary = await deliverWebhookEvent(
+      runtime.store,
+      {
+        type: "watch.delta",
+        scopeId: record.scopeId,
+        id: `whk_test_${Date.now().toString(36)}`,
+        data: {
+          test: true,
+          webhookId: record.id,
+          scopeId: record.scopeId,
+          message: "cortex webhook test ping",
+        },
+      },
+      {
+        // A test ping is a single attempt: no retry storm from an operator probe.
+        maxRetries: 0,
+        ...(options.webhookFetchImpl ? { fetchImpl: options.webhookFetchImpl } : {}),
+      },
+    );
+    const delivery = summary.deliveries.find((entry) => entry.webhookId === record.id);
+    return jsonResponse({
+      success: true,
+      delivered: delivery?.ok === true,
+      ...(delivery ? { delivery } : {}),
+    });
+  }
+
+  if (method === "GET" || method === "HEAD") {
+    return jsonResponse({ success: true, webhook: webhookView(record) });
+  }
+  if (method === "PATCH") {
+    const payload = await readJsonBody(request, limit);
+    const patch: {
+      name?: string;
+      url?: string;
+      events?: never;
+      secret?: string | null;
+      enabled?: boolean;
+    } = {};
+    const name = pickString(payload, ["name"]);
+    if (name !== undefined) patch.name = name;
+    const target = pickString(payload, ["url"]);
+    if (target !== undefined) patch.url = target;
+    const events = webhookEventsFromPayload(payload);
+    if (events !== undefined) patch.events = events as never;
+    if (Object.prototype.hasOwnProperty.call(payload, "secret")) {
+      patch.secret = payload["secret"] === null ? null : (pickString(payload, ["secret"]) ?? null);
+    }
+    const enabled = pickBoolean(payload, ["enabled"]);
+    if (enabled !== undefined) patch.enabled = enabled;
+    const updated = runtime.store.update(webhookId, patch);
+    if (!updated) throw new CortexError("not_found", `webhook ${webhookId} not found`);
+    return jsonResponse({ success: true, webhook: webhookView(updated) });
+  }
+  if (method === "DELETE") {
+    runtime.store.delete(webhookId);
+    return jsonResponse({ success: true, deleted: true, id: webhookId });
+  }
+  return methodNotAllowed(path, method);
+}
+
+// ---------------------------------------------------------------------------
+// signed deletion certificates, conflicts, entity timeline, TTL prune
+// ---------------------------------------------------------------------------
+
+/**
+ * `GET /v1/audit/deletion-certificate/:tombstoneId` — issue + render.
+ *
+ * The certificate names its own scope, so a scoped API key is checked against
+ * that scope before the receipt leaves the daemon: a `scope:A` key can never
+ * read `scope:B`'s tombstone through a guessed id.
+ */
+function deletionCertificateBody(
+  ctx: CortexHttpContext,
+  tombstoneId: string,
+  auth: RequestAuth | undefined,
+): JsonObject {
+  const certificate = issueDeletionCertificate(ctx.engine, ctx.signer, { tombstoneId });
+  assertAuthAllowsScope(auth, certificate.scopeId);
+  return {
+    success: true,
+    certificate,
+    markdown: renderDeletionCertificateMarkdown(certificate),
+  };
+}
+
+/** `POST /v1/audit/deletion-certificate/verify` — pure, offline verification. */
+function verifyDeletionCertificateFromPayload(payload: JsonObject): JsonObject {
+  const certificate = payload["certificate"];
+  if (typeof certificate !== "object" || certificate === null || Array.isArray(certificate)) {
+    throw new CortexError("invalid_request", "certificate must be an object");
+  }
+  const expected = pickString(payload, ["expectedPublicKeyPem", "expected_public_key_pem"]);
+  const result = verifyDeletionCertificate(
+    certificate as SignedDeletionCertificate,
+    expected,
+  );
+  return { success: true, valid: result.valid, issues: result.issues };
+}
+
+/**
+ * Every open contradiction in one scope, with full accountable provenance.
+ *
+ * The scope check runs on the RESOLVED id, so an omitted `scope` that falls
+ * back to the daemon default is still enforced for a scoped API key.
+ */
+function conflictsForScope(
+  rawScope: string | undefined,
+  ctx: CortexHttpContext,
+  auth: RequestAuth | undefined,
+): JsonObject {
+  const scopeId = resolveScopeId(ctx.engine, rawScope, ctx.options?.defaultScopeId);
+  assertAuthAllowsScope(auth, scopeId);
+  return { success: true, scopeId, conflicts: listScopeConflicts(ctx.engine, scopeId) };
+}
+
+/** `GET /v1/conflicts?scope=` — every open contradiction in one scope. */
+function conflictsBody(
+  url: URL,
+  ctx: CortexHttpContext,
+  auth: RequestAuth | undefined,
+): JsonObject {
+  return conflictsForScope(
+    url.searchParams.get("scope") ?? url.searchParams.get("scope_id") ?? undefined,
+    ctx,
+    auth,
+  );
+}
+
+const CONFLICT_ACTIONS: readonly ConflictResolutionAction[] = [
+  "accept_winner",
+  "retract_both",
+];
+
+/**
+ * `POST /v1/conflicts/resolve` — a signed curator act. The curator keypair
+ * signs the retractions/approval when the daemon was started with one,
+ * otherwise the daemon's own principal does (a private deployment).
+ */
+async function resolveConflictFromPayload(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth: RequestAuth | undefined,
+): Promise<JsonObject> {
+  const scopeId = resolveScopeId(
+    ctx.engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  // Mutation guard first: a scoped key may only resolve inside its allowlist,
+  // including when `scope` was omitted and the daemon default was used.
+  assertAuthAllowsScope(auth, scopeId);
+  const claimKey = pickString(payload, ["claimKey", "claim_key"]);
+  if (!claimKey) throw new CortexError("invalid_request", "claimKey is required");
+  // `resolutionAction` is the MCP tool's name for the resolution (its `action`
+  // selects issue/list/resolve); a REST caller sends the resolution as `action`.
+  const action = pickEnum(
+    pickString(payload, ["resolutionAction", "resolution_action", "action"]),
+    CONFLICT_ACTIONS,
+    "action",
+  );
+  if (!action) {
+    throw new CortexError(
+      "conflict.invalid_action",
+      `action must be one of ${CONFLICT_ACTIONS.join(", ")}`,
+    );
+  }
+  const reason = pickString(payload, ["reason"]);
+  if (!reason) throw new CortexError("conflict.invalid_reason", "reason is required");
+  const winnerBeliefId = pickString(payload, ["winnerBeliefId", "winner_belief_id", "winner"]);
+  const curator = ctx.options?.curatorSigner ?? ctx.signer;
+  const result = await resolveScopeConflict(ctx.engine, curator, {
+    scopeId,
+    claimKey,
+    action,
+    reason,
+    ...(winnerBeliefId ? { winnerBeliefId } : {}),
+  });
+  return { success: true, result };
+}
+
+/** Bi-temporal history for one entity, resolved by id, canonical name or alias. */
+function entityTimelineFor(
+  ctx: CortexHttpContext,
+  entityIdOrName: string,
+  rawScope: string | undefined,
+  includeRetracted: boolean,
+  limit: number | undefined,
+  auth: RequestAuth | undefined,
+): JsonObject {
+  const scopeId = resolveScopeId(ctx.engine, rawScope, ctx.options?.defaultScopeId);
+  // The resolved id is what gets read, so the default-scope fallback is checked
+  // exactly like an explicit `?scope=`.
+  assertAuthAllowsScope(auth, scopeId);
+  const timeline = getEntityTimeline(ctx.engine, scopeId, entityIdOrName, {
+    includeRetracted,
+    ...(limit !== undefined ? { limit } : {}),
+  });
+  return { success: true, timeline };
+}
+
+/** `GET /v1/graph/entity/:id/timeline` — bi-temporal entity history. */
+function entityTimelineBody(
+  url: URL,
+  ctx: CortexHttpContext,
+  entityIdOrName: string,
+  auth: RequestAuth | undefined,
+): JsonObject {
+  const includeRetracted =
+    (url.searchParams.get("includeRetracted") ?? url.searchParams.get("include_retracted")) ===
+    "true";
+  const limitRaw = Number(
+    url.searchParams.get("limit") ?? url.searchParams.get("maxEvents") ?? 0,
+  );
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.trunc(limitRaw) : undefined;
+  return entityTimelineFor(
+    ctx,
+    entityIdOrName,
+    url.searchParams.get("scope") ?? url.searchParams.get("scope_id") ?? undefined,
+    includeRetracted,
+    limit,
+    auth,
+  );
+}
+
+/** `POST /v1/prune` — accountable TTL/pin sweep (dry run computes only). */
+function pruneFromPayload(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth: RequestAuth | undefined,
+): JsonObject {
+  const scopeId = resolveScopeId(
+    ctx.engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  // A sweep retracts records: the resolved scope must be inside the caller's
+  // allowlist before a single decision is computed.
+  assertAuthAllowsScope(auth, scopeId);
+  const now = pickTimestamp(payload, ["now"]);
+  const taskTtlMs = pickNumber(payload, ["taskTtlMs", "task_ttl_ms"]);
+  const limit = pickNumber(payload, ["limit"]);
+  const report = pruneExpiredRecords(ctx.engine, ctx.signer, {
+    scopeId,
+    ...(now !== undefined ? { now } : {}),
+    dryRun: pickBoolean(payload, ["dryRun", "dry_run"]) === true,
+    ...(taskTtlMs !== undefined ? { taskTtlMs: Math.max(0, Math.trunc(taskTtlMs)) } : {}),
+    hardForget: pickBoolean(payload, ["hardForget", "hard_forget"]) === true,
+    ...(limit !== undefined ? { limit: Math.max(1, Math.trunc(limit)) } : {}),
+  });
+  return { success: true, report };
 }
 
 // ---------------------------------------------------------------------------
@@ -5427,8 +6202,22 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
         "GET /v1/ingest/jobs",
         "POST /v1/enrich",
         "GET /v1/enrich/status",
+        "POST /v1/enrich/abort",
         "POST /v1/reembed",
         "GET /v1/reembed/status",
+        "POST /v1/reembed/abort",
+        "GET /v1/audit/deletion-certificate/:tombstoneId",
+        "POST /v1/audit/deletion-certificate/verify",
+        "GET /v1/conflicts",
+        "POST /v1/conflicts/resolve",
+        "GET /v1/graph/entity/:id/timeline",
+        "POST /v1/prune",
+        "GET /v1/webhooks",
+        "POST /v1/webhooks",
+        "GET /v1/webhooks/:id",
+        "PATCH /v1/webhooks/:id",
+        "DELETE /v1/webhooks/:id",
+        "POST /v1/webhooks/:id/test",
         "POST /v1/verify",
         "POST /mcp",
       ],
@@ -6224,6 +7013,77 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
   if (path === "/v1/reembed/status") {
     if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
     return jsonResponse(reembedStatusBody(url, ctx));
+  }
+
+  if (path === "/v1/enrich/abort") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse(abortEnrichment(url, await readJsonBody(request, limit), ctx, requestAuth));
+  }
+
+  if (path === "/v1/reembed/abort") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse(abortReembed(url, await readJsonBody(request, limit), ctx, requestAuth));
+  }
+
+  // -------------------------------------------------------------------------
+  // signed deletion certificates
+  // -------------------------------------------------------------------------
+  if (path === "/v1/audit/deletion-certificate/verify") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse(
+      verifyDeletionCertificateFromPayload(await readJsonBody(request, limit)),
+    );
+  }
+
+  const deletionCertificateMatch = /^\/v1\/audit\/deletion-certificate\/([^/]+)$/u.exec(path);
+  if (deletionCertificateMatch) {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    const tombstoneId = decodeURIComponent(deletionCertificateMatch[1] as string);
+    return jsonResponse(deletionCertificateBody(ctx, tombstoneId, requestAuth));
+  }
+
+  // -------------------------------------------------------------------------
+  // conflict resolution + bi-temporal entity timeline
+  // -------------------------------------------------------------------------
+  if (path === "/v1/conflicts") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    return jsonResponse(conflictsBody(url, ctx, requestAuth));
+  }
+
+  if (path === "/v1/conflicts/resolve") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    assertCuratorTokenIfProvided(request, options);
+    return jsonResponse(
+      await resolveConflictFromPayload(await readJsonBody(request, limit), ctx, requestAuth),
+    );
+  }
+
+  const entityTimelineMatch = /^\/v1\/graph\/entity\/([^/]+)\/timeline$/u.exec(path);
+  if (entityTimelineMatch) {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    return jsonResponse(
+      entityTimelineBody(
+        url,
+        ctx,
+        decodeURIComponent(entityTimelineMatch[1] as string),
+        requestAuth,
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // memory TTL / pinning sweep
+  // -------------------------------------------------------------------------
+  if (path === "/v1/prune") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse(pruneFromPayload(await readJsonBody(request, limit), ctx, requestAuth));
+  }
+
+  // -------------------------------------------------------------------------
+  // signed watch webhooks
+  // -------------------------------------------------------------------------
+  if (path === "/v1/webhooks" || path.startsWith("/v1/webhooks/")) {
+    return handleWebhookRoute(request, ctx, path, method, url, requestAuth, limit);
   }
 
   if (path === "/v1/verify") {

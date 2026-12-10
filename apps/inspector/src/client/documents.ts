@@ -1519,34 +1519,43 @@ export const CLIENT_DOCUMENTS = `
     var banner = $('docs-coverage-banner');
     if (!banner) return;
     banner.setAttribute('data-state', 'running');
-    var text = label || (typeof formatEnrichProgress === 'function' ? formatEnrichProgress(data) : '');
+    var fallback = label || (typeof formatEnrichProgress === 'function' ? formatEnrichProgress(data) : '');
+    var live = typeof formatEnrichLiveLine === 'function' ? formatEnrichLiveLine(data) : '';
+    var text = live || fallback;
     var title = $('docs-coverage-title');
     if (title) title.textContent = 'Tier D enrichment running · ' + (text || 'starting');
+    var progress = typeof enrichActionableProgress === 'function' ? enrichActionableProgress(data) : null;
+    var percent = progress && isFinite(progress.pct) ? progress.pct : NaN;
     var percentNode = $('docs-coverage-percent');
-    if (percentNode) { percentNode.textContent = 'LIVE'; percentNode.setAttribute('data-state', 'running'); }
-    // The bar must actually advance while the job runs: mirror done/total onto
-    // the same track the coverage banner uses once the job settles.
-    var payload = data && data.progress && typeof data.progress === 'object' ? data.progress : (data || {});
-    var done = typeof stackFirstNumber === 'function'
-      ? stackFirstNumber(payload, ['processedChunks', 'done', 'chunksDone'], NaN)
-      : NaN;
-    var total = typeof stackFirstNumber === 'function'
-      ? stackFirstNumber(payload, ['totalChunks', 'total', 'chunksTotal'], NaN)
-      : NaN;
-    if (isFinite(done) && isFinite(total) && total > 0) {
-      var percent = Math.min(100, Math.round((done / total) * 100));
+    if (percentNode) {
+      // The real percentage against the actionable target — never a static
+      // "LIVE" that hides a 0.2% crawl over 52,335 chunks.
+      percentNode.textContent = isFinite(percent)
+        ? (typeof formatLivePercent === 'function' ? formatLivePercent(percent) : Math.round(percent) + '%')
+        : 'LIVE';
+      percentNode.setAttribute('data-state', 'running');
+    }
+    // The bar must actually advance while the job runs: mirror done/actionable
+    // onto the same track the coverage banner uses once the job settles, with a
+    // visible floor so chunk 1 is already a real, moving bar.
+    if (isFinite(percent) && progress) {
       var fill = $('docs-coverage-bar-fill');
       var bar = $('docs-coverage-bar');
-      if (fill && fill.style) fill.style.width = percent + '%';
+      if (fill && fill.style) {
+        fill.style.width = (typeof liveBarWidth === 'function'
+          ? liveBarWidth(percent, progress.done)
+          : percent) + '%';
+      }
       if (bar) {
-        bar.setAttribute('aria-valuenow', String(percent));
-        bar.setAttribute('aria-valuetext', stackCount(done) + ' of ' + stackCount(total) + ' chunks processed');
+        bar.setAttribute('aria-valuenow', String(Math.round(percent * 10) / 10));
+        bar.setAttribute('aria-valuetext', stackCount(progress.done) + ' of ' + stackCount(progress.actionable) + ' actionable chunks processed');
       }
     }
     var hint = $('docs-coverage-hint');
     if (hint) {
-      hint.textContent = 'Already-enriched chunks are skipped; the table and graph refresh when the job completes.';
+      hint.textContent = 'Low-signal stubs (<80 chars / <30% letters) and already-enriched chunks are skipped to save LLM calls; the table and graph refresh when the job completes.';
     }
+    if (typeof setJobStopButtons === 'function') setJobStopButtons('enrich');
     var action = $('docs-close-gaps-btn');
     if (action) action.disabled = true;
   }
@@ -1585,6 +1594,7 @@ export const CLIENT_DOCUMENTS = `
     if (hint) {
       hint.textContent = 'Already-embedded chunks are skipped; the table and graph refresh when the backfill completes.';
     }
+    if (typeof setJobStopButtons === 'function') setJobStopButtons('reembed');
     var action = $('docs-reembed-btn');
     if (action) action.disabled = true;
   }

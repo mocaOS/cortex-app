@@ -16,6 +16,7 @@ import {
   CortexEngine,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
+  SystemOneDecisionsClient,
   type EvidenceInput,
   type PrincipalKind,
   type SyncBundle,
@@ -94,6 +95,19 @@ import {
   type Wave31CommandOutcome,
   type Wave31FlagReader,
 } from "./commands-wave31.ts";
+import {
+  commandConflicts,
+  commandDeletionCert,
+  commandImportLetta,
+  commandImportOkf,
+  commandImportOpenClaw,
+  commandPrune,
+  commandVerifyCert,
+  createWave32FlagReader,
+  type Wave32CliContext,
+  type Wave32CommandOutcome,
+  type Wave32FlagReader,
+} from "./commands-wave32.ts";
 import { CORTEX_VERSION, DEFAULT_HOST, DEFAULT_PORT } from "./version.ts";
 
 type JsonObject = Record<string, unknown>;
@@ -120,6 +134,7 @@ const BOOLEAN_FLAGS = new Set([
   "no-verify-checksums",
   "require-checksums",
   "include-contested",
+  "hard-forget",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -409,6 +424,40 @@ async function runImportCommand(
   };
 }
 
+/** A Wave 32 ecosystem/certificate/conflict/prune handler. */
+type EcosystemCommandHandler = (
+  ctx: Wave32CliContext,
+  positionals: string[],
+  flags: Wave32FlagReader,
+) => Wave32CommandOutcome | Promise<Wave32CommandOutcome>;
+
+/**
+ * Adapt the CLI invocation to a `commands-wave32.ts` handler through the same
+ * structural seam the lossless importers use.
+ */
+async function runEcosystemCommand(
+  handler: EcosystemCommandHandler,
+  args: ParsedInvocation,
+  ctx: CliContext,
+): Promise<CommandOutcome> {
+  const context: Wave32CliContext = {
+    engine: ctx.engine,
+    signer: ctx.identity,
+    scopeId: ctx.scopeId,
+    env: ctx.env,
+  };
+  const outcome = await handler(
+    context,
+    args.positionals,
+    createWave32FlagReader(args.flags, args.booleans),
+  );
+  return {
+    data: outcome.data,
+    text: outcome.text,
+    ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // commands
 // ---------------------------------------------------------------------------
@@ -461,6 +510,13 @@ Commands:
   import-v1 <zipOrDir>        Import a Cortex v1 library losslessly
   import-cogx <dir>           Import a COGX archive losslessly (checksummed)
   import-mem0 <file>          Import a Mem0 export or history log
+  import-letta <dir>          Import a Letta MemFS / Context Repository directory
+  import-openclaw <dir>       Import an OpenClaw memory wiki (retractions tombstone)
+  import-okf <dir>            Import an OKF v0.2 Markdown vault
+  deletion-cert <tombstone>   Issue a signed, portable deletion certificate
+  verify-cert <file>          Verify a deletion certificate offline
+  conflicts [list|resolve]    Inspect or resolve contradictions in a scope
+  prune                       Expire TTL/pin-governed memory records
   compile-skill               Compile a scope into a traceable SKILL.md
   sync --peer <url>           Live bidirectional HTTP sync with a peer daemon
   install [agent|all]         Wire Cortex into local agent harnesses (idempotent)
@@ -511,6 +567,26 @@ Import options:
   --no-verify-checksums       Import a COGX archive without verifying checksums
   --require-checksums         Fail when a COGX record carries no checksum
   --on-tamper abort|skip      Policy for a checksum mismatch (default abort)
+
+Ecosystem import options:
+  --dry-run                   Parse and count without writing anything
+  --scope <id>                Target scope (default CORTEX_SCOPE or scope:private)
+
+Deletion certificate options:
+  --out <file.md>             Write the Markdown receipt to a file
+  --expected-public-key <pem> Pin the issuer key when verifying
+
+Conflicts options:
+  list                        Every open contradiction (default)
+  resolve --claim-key <key>   Signed curator resolution
+  --action accept_winner|retract_both  --winner <beliefId> --reason <text>
+
+Prune options:
+  --dry-run                   Report the decision set without mutating
+  --now <iso|ms>              Reference instant (default now)
+  --task-ttl-ms <n>           Lifetime for ephemeral task beliefs
+  --hard-forget               Tombstone expired evidence (default: audited expiry)
+  --limit <n>                 Cap records pruned by one call
 
 Compile-skill options:
   --name <name> --description <text> --skill-version <semver>
@@ -2214,6 +2290,11 @@ async function commandServe(
     host,
     capabilities: models.summary.capabilities,
     ...(models.builderLlm ? { builderLlm: models.builderLlm } : {}),
+    // Only the typed System One client can triage entity pairs inside the
+    // enrichment worker; a `/decisions` client keeps its write-screen role.
+    ...(models.decisionModel instanceof SystemOneDecisionsClient
+      ? { decisionClient: models.decisionModel }
+      : {}),
     defaultRerank: Boolean(models.reranker),
     onRequest: bool(args, "quiet")
       ? undefined
@@ -2401,6 +2482,34 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       case "import-mem0": {
         ctx = openCliContext(contextOptions);
         return output(await runImportCommand(commandImportMem0, args, ctx));
+      }
+      case "import-letta": {
+        ctx = openCliContext(contextOptions);
+        return output(await runEcosystemCommand(commandImportLetta, args, ctx));
+      }
+      case "import-openclaw": {
+        ctx = openCliContext(contextOptions);
+        return output(await runEcosystemCommand(commandImportOpenClaw, args, ctx));
+      }
+      case "import-okf": {
+        ctx = openCliContext(contextOptions);
+        return output(await runEcosystemCommand(commandImportOkf, args, ctx));
+      }
+      case "deletion-cert": {
+        ctx = openCliContext(contextOptions);
+        return output(await runEcosystemCommand(commandDeletionCert, args, ctx));
+      }
+      case "verify-cert": {
+        ctx = openCliContext(contextOptions);
+        return output(await runEcosystemCommand(commandVerifyCert, args, ctx));
+      }
+      case "conflicts": {
+        ctx = openCliContext(contextOptions);
+        return output(await runEcosystemCommand(commandConflicts, args, ctx));
+      }
+      case "prune": {
+        ctx = openCliContext(contextOptions);
+        return output(await runEcosystemCommand(commandPrune, args, ctx));
       }
       case "compile-skill": {
         ctx = openCliContext(contextOptions);

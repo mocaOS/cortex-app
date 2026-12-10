@@ -18,11 +18,18 @@ import {
   compileSkillFromGraph,
   createKnowledgePage,
   generateKeypair,
+  getEntityTimeline,
   inspectPageFreshness,
+  issueDeletionCertificate,
   listKnowledgePages,
+  listScopeConflicts,
   loadKnowledgePage,
+  pruneExpiredRecords,
   reembedScopeVectors,
+  renderDeletionCertificateMarkdown,
   renderKnowledgePageMarkdown,
+  resolveScopeConflict,
+  verifyDeletionCertificate,
 } from "@mocaos/cortex-core";
 import type {
   ApprovalResult,
@@ -36,6 +43,7 @@ import type {
   CreateWatchInput,
   CreateWorkOrderInput,
   EntityLookupResult,
+  EntityTimelineResult,
   EvidenceRecord,
   ForgetBySourceResult,
   ForgetInput,
@@ -50,12 +58,18 @@ import type {
   KnowledgePageFreshness,
   MarkdownExportResult,
   PrincipalKeypair,
+  PruneExpiredOptions,
+  PruneExpiredReport,
   RecallRequest,
   RecallResponse,
   RebuildResult,
   ReembedProgress,
+  ResolveConflictInput,
+  ResolveConflictResult,
+  ScopeConflictGroup,
   ScopeDocumentsResult,
   ScopeRecord,
+  SignedDeletionCertificate,
   SyncBundle,
   SyncImportResult,
   UpdateScopeInput,
@@ -337,6 +351,62 @@ export class LocalCortexClient implements CortexClientInterface {
     return this.engine.graphInspect(scopeId ?? this.defaultScopeId, { beliefId }).why;
   }
 
+  /** Chronological, bi-temporal timeline of one entity (by id, name or alias). */
+  async entityTimeline(
+    entityIdOrName: string,
+    options: { scopeId?: string; includeRetracted?: boolean; limit?: number } = {},
+  ): Promise<EntityTimelineResult> {
+    const { scopeId, ...rest } = options;
+    return getEntityTimeline(this.engine, scopeId ?? this.defaultScopeId, entityIdOrName, rest);
+  }
+
+  // ---- conflicts & TTL pruning ----
+
+  /** Every open contradiction in a scope, with both sides and full provenance. */
+  async listConflicts(scopeId?: string): Promise<ScopeConflictGroup[]> {
+    return listScopeConflicts(this.engine, scopeId ?? this.defaultScopeId);
+  }
+
+  /**
+   * Resolve one open conflict under a human/curator keypair — `accept_winner`
+   * retracts every loser through `forget()` and promotes the winner through
+   * `approveBelief()`; `retract_both` withdraws every side.
+   *
+   * A bare token is refused exactly like `approveBelief()`: embedded resolution
+   * is signed locally and audited, never authorised by a string.
+   */
+  async resolveConflict(
+    input: Omit<ResolveConflictInput, "scopeId"> & { scopeId?: string },
+    curator?: CuratorCredential,
+  ): Promise<ResolveConflictResult> {
+    if (typeof curator === "string") {
+      throw new CortexError(
+        "approval.requires_curator_signer",
+        "embedded conflict resolution needs a human or curator keypair, not a token",
+      );
+    }
+    return resolveScopeConflict(this.engine, curator ?? this.identity, {
+      ...input,
+      scopeId: input.scopeId ?? this.defaultScopeId,
+    });
+  }
+
+  /**
+   * Expire records whose declared lifetime (`expiredAt`, `metadata.staleAfter`
+   * or `metadata.ttlMs`) has elapsed. `dryRun` reports without mutating and
+   * `hardForget` retracts expired evidence through `forget()` (a permanent
+   * tombstone) instead of the audited expiry `supersedeEvidence()`.
+   */
+  async pruneExpired(
+    options: Omit<PruneExpiredOptions, "scopeId"> & { scopeId?: string } = {},
+  ): Promise<PruneExpiredReport> {
+    const { scopeId, ...rest } = options;
+    return pruneExpiredRecords(this.engine, this.identity, {
+      ...rest,
+      scopeId: scopeId ?? this.defaultScopeId,
+    });
+  }
+
   // ---- vector backfill ----
 
   /**
@@ -552,6 +622,26 @@ export class LocalCortexClient implements CortexClientInterface {
   }
 
   // ---- integrity & export ----
+
+  /**
+   * Issue a signed, content-free deletion certificate for one tombstone, plus
+   * its auditor-ready Markdown rendering. Signed by this client's principal;
+   * reads the tombstone, target row, forget audit entry and the audit chain.
+   */
+  async issueDeletionCertificate(
+    tombstoneId: string,
+  ): Promise<{ certificate: SignedDeletionCertificate; markdown: string }> {
+    const certificate = issueDeletionCertificate(this.engine, this.identity, { tombstoneId });
+    return { certificate, markdown: renderDeletionCertificateMarkdown(certificate) };
+  }
+
+  /** Pure offline verification; no database access, no network. */
+  async verifyDeletionCertificate(
+    certificate: SignedDeletionCertificate,
+    expectedPublicKeyPem?: string,
+  ): Promise<{ valid: boolean; issues: string[] }> {
+    return verifyDeletionCertificate(certificate, expectedPublicKeyPem);
+  }
 
   async verifyAudit(): Promise<VerifyAuditResult> {
     return this.engine.verifyAuditChain();

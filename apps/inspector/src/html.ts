@@ -211,7 +211,6 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
         <span class="light__tag" id="light-llm-mode" hidden></span>
       </span>
     </button>
-    <span id="stack-router-badge" class="pill muted" title="Zero-oracle confidence router">Router: —</span>
     <div class="status" id="status-pill" data-state="idle" role="status" aria-live="polite">
       <span class="status__dot" aria-hidden="true"></span>
       <span id="status-label">Connecting…</span>
@@ -226,14 +225,12 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       <p class="eyebrow">STACK CAPABILITIES</p>
       <p class="stack-drawer__title" id="stack-tier-title">Checking capabilities…</p>
     </div>
+    <p class="stack-drawer__models" id="stack-models-summary">Rerank: — · Embeddings: — · LLM: —</p>
     <div class="stack-drawer__actions">
-      <div class="stack-action">
-        <button class="btn btn--small" type="button" id="stack-reembed-btn" disabled title="Embeddings are off.">Backfill embeddings</button>
-      </div>
-      <div class="stack-action">
-        <button class="btn btn--small" type="button" id="stack-enrich-btn" disabled title="LLM graph is off.">Enrich graph with LLM</button>
+      <label class="stack-action">
+        <span class="stack-action__label">Workers</span>
         <input id="stack-enrich-concurrency" class="input input--mono input--concurrency" type="number" min="1" max="64" step="1" value="2" aria-label="Enrichment concurrency" title="Parallel enrichment workers" />
-      </div>
+      </label>
     </div>
     <p class="small muted stack-drawer__status" id="stack-job-status" role="status" aria-live="polite"></p>
   </div>
@@ -446,6 +443,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
           <div class="coverage-banner__actions">
             <button class="btn btn--accent" type="button" id="docs-close-gaps-btn" hidden>Close Tier D gaps</button>
             <button class="btn btn--small" type="button" id="docs-reembed-btn" hidden>Backfill embeddings</button>
+            <button class="btn btn--sm btn--danger" type="button" id="docs-job-stop-btn" hidden>Stop</button>
             <span class="small muted" id="docs-coverage-hint"></span>
           </div>
         </div>
@@ -463,6 +461,14 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
               <option value="gitlab">GitLab</option>
               <option value="gitea">Gitea</option>
               <option value="paperless-ngx">Paperless-ngx</option>
+              <option value="web-crawl">Web crawl</option>
+              <option value="webdav">WebDAV</option>
+              <option value="nextcloud">Nextcloud</option>
+              <option value="dropbox">Dropbox</option>
+              <option value="gdrive">Google Drive</option>
+              <option value="onedrive">OneDrive</option>
+              <option value="sharepoint">SharePoint</option>
+              <option value="youtube">YouTube</option>
               <option value="api">API</option>
             </select>
           </label>
@@ -531,6 +537,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
           <span class="graph-activity__spinner" id="graph-activity-spinner" aria-hidden="true"></span>
           <span class="graph-activity__label" id="graph-activity-label"></span>
           <div class="graph-activity__track" id="graph-activity-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Graph activity progress"><div class="graph-activity__fill" id="graph-activity-fill"></div></div>
+          <button class="btn btn--sm btn--danger graph-activity__stop" type="button" id="graph-activity-stop" hidden>Stop</button>
         </div>
 
         <div class="graph-empty-cta" id="graph-empty-cta" role="region" aria-label="Empty graph" hidden>
@@ -809,6 +816,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       <section class="panel" id="wave28-telemetry-card" aria-labelledby="wave28-telemetry-title">
         <div class="panel__head">
           <h2 class="panel__title" id="wave28-telemetry-title">Evidence Engineering</h2>
+          <span id="stack-router-badge" class="pill muted" title="Zero-oracle confidence router">Router: —</span>
           <span class="badge badge--type">router · mentions · gains</span>
         </div>
         <div class="panel__body">

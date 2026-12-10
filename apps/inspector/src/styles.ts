@@ -193,27 +193,6 @@ a:hover, a:focus-visible { text-decoration: underline; }
 }
 .stack-lights:hover { border-color: var(--line-strong); color: var(--ink-dim); }
 .stack-lights[aria-expanded="true"] { border-color: var(--line-strong); color: var(--ink-dim); background: var(--surface-2); }
-#stack-router-badge {
-  display: inline-flex; align-items: center; gap: 6px;
-  cursor: default; text-transform: none; letter-spacing: 0;
-  font-family: var(--mono); font-size: 10.5px; padding: 5px 9px;
-  color: var(--muted); background: var(--surface); border-color: var(--line);
-  transition: color 140ms ease, border-color 140ms ease;
-}
-#stack-router-badge::before {
-  content: ""; display: inline-block; width: 6px; height: 6px;
-  flex: none; border-radius: 50%; background: #52525b;
-  transition: background 160ms ease, box-shadow 160ms ease;
-}
-#stack-router-badge[data-active="true"]::before,
-#stack-router-badge[data-state="on"]::before {
-  background: var(--accent); box-shadow: 0 0 0 2px rgba(249, 115, 22, 0.18);
-}
-#stack-router-badge[data-active="true"],
-#stack-router-badge[data-state="on"] { color: var(--ink-dim); border-color: var(--line-strong); }
-#stack-router-badge[data-active="false"],
-#stack-router-badge[data-state="off"] { color: var(--muted); }
-#stack-router-badge:hover { color: var(--ink-dim); border-color: var(--line-strong); }
 .light { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
 .light__dot {
   width: 6px; height: 6px; border-radius: 50%; flex: none;
@@ -240,7 +219,13 @@ a:hover, a:focus-visible { text-decoration: underline; }
 .stack-drawer__head .eyebrow { margin: 0; }
 .stack-drawer__title { margin: 0; font-size: 13px; font-weight: 500; color: var(--ink); }
 .stack-drawer__actions { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.stack-drawer__models {
+  margin: 0; min-width: 0; flex: 1 1 260px;
+  font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+  word-break: break-word;
+}
 .stack-action { display: inline-flex; align-items: center; gap: 6px; }
+.stack-action__label { font-size: 11.5px; color: var(--muted); letter-spacing: 0.02em; }
 .input--concurrency { width: 62px; padding: 6px 8px; font-size: 12px; text-align: center; }
 .stack-drawer__status { margin: 0; flex: 1 1 100%; min-height: 1em; }
 
@@ -497,6 +482,14 @@ select.input {
 .coverage-banner__percent[data-state="running"] { color: var(--accent-hover); }
 .coverage-banner__bar { height: 8px; }
 .coverage-banner[data-state="complete"] .progress__bar { background: #22c55e; }
+/* A running job is visibly alive from chunk 1: an orange shimmer on the fill
+   even when the honest percentage is only 0.2%. */
+.coverage-banner[data-state="running"] .progress__bar {
+  background: linear-gradient(90deg, var(--accent), var(--accent-hover), var(--accent));
+  background-size: 200% 100%;
+  box-shadow: 0 0 8px rgba(249, 115, 22, 0.45);
+  animation: progress-shimmer 1600ms linear infinite;
+}
 .coverage-banner__actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .coverage-banner__actions .small { min-height: 1em; }
 /* Slim pipeline strip: 1–2 lines of status, live bar, contextual actions. */
@@ -646,12 +639,25 @@ select.input {
   border: 1px solid var(--line); border-radius: 9999px;
   background: var(--surface-2); overflow: hidden;
 }
+/* The strip is pointer-transparent so it never steals canvas drags; the Stop
+   control re-enables pointer events for itself only. */
+.graph-activity__stop { flex: none; pointer-events: auto; }
 .graph-activity__fill {
   display: block; height: 100%; width: 0; border-radius: 9999px;
   background: var(--accent); transition: width 240ms ease;
 }
 .graph-activity[data-mode="indeterminate"] .graph-activity__fill {
   width: 40%; animation: graph-activity-sweep 1200ms ease-in-out infinite;
+}
+.graph-activity[data-state="running"] .graph-activity__fill {
+  background: linear-gradient(90deg, var(--accent), var(--accent-hover), var(--accent));
+  background-size: 200% 100%;
+  box-shadow: 0 0 6px rgba(249, 115, 22, 0.5);
+  animation: progress-shimmer 1600ms linear infinite;
+}
+@keyframes progress-shimmer {
+  from { background-position: 0% 50%; }
+  to { background-position: 200% 50%; }
 }
 @keyframes graph-activity-sweep {
   0% { transform: translateX(-110%); }
@@ -950,6 +956,30 @@ body.is-graph-view .graph-shell.has-inspector-open .graph-zoom {
 }
 #wave28-telemetry-card .panel__body { display: flex; flex-direction: column; gap: 12px; }
 #wave28-telemetry-card .panel__body > p { margin: 0; }
+/* Confidence router status chip. It lives in the Advanced Evidence Engineering
+   head, not the topbar: it is a zero-oracle retrieval setting, not a control. */
+#wave28-telemetry-card .panel__head .panel__title { margin-right: auto; }
+#stack-router-badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  cursor: default; text-transform: none; letter-spacing: 0;
+  font-family: var(--mono); font-size: 10.5px; padding: 5px 9px;
+  color: var(--muted); background: var(--surface); border-color: var(--line);
+  transition: color 140ms ease, border-color 140ms ease;
+}
+#stack-router-badge::before {
+  content: ""; display: inline-block; width: 6px; height: 6px;
+  flex: none; border-radius: 50%; background: #52525b;
+  transition: background 160ms ease, box-shadow 160ms ease;
+}
+#stack-router-badge[data-active="true"]::before,
+#stack-router-badge[data-state="on"]::before {
+  background: var(--accent); box-shadow: 0 0 0 2px rgba(249, 115, 22, 0.18);
+}
+#stack-router-badge[data-active="true"],
+#stack-router-badge[data-state="on"] { color: var(--ink-dim); border-color: var(--line-strong); }
+#stack-router-badge[data-active="false"],
+#stack-router-badge[data-state="off"] { color: var(--muted); }
+#stack-router-badge:hover { color: var(--ink-dim); border-color: var(--line-strong); }
 .fence {
   margin: 0; padding: 14px; max-height: 360px; overflow: auto;
   border: 1px solid var(--line); border-radius: var(--radius-sm);
@@ -1065,9 +1095,8 @@ summary.panel__head::-webkit-details-marker { display: none; }
 
 @media (max-width: 1600px) {
   /* Laptops and 1440/1600 screens: shave the chrome so brand + nav + counters
-     + side stay on one row. The router badge is the first thing to go. */
+     + side stay on one row. */
   .topbar { gap: 6px 8px; padding: 6px clamp(12px, 1.4vw, 18px); }
-  #stack-router-badge { display: none; }
   .nav__item { padding: 6px 10px; font-size: 12.5px; }
   .topbar__side { gap: 5px; }
   .scope-select { min-width: 104px; max-width: 148px; }
@@ -1131,7 +1160,6 @@ summary.panel__head::-webkit-details-marker { display: none; }
   .topbar__side { gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
   .status { display: none; }
   .stack-lights { gap: 7px; padding: 5px 8px; }
-  #stack-router-badge { font-size: 10px; padding: 4px 8px; }
   .light__label { font-size: 10.5px; }
   .stats-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stat-compact { padding: 4px 7px; gap: 4px; }

@@ -134,6 +134,30 @@ export function requiredRoleForHttp(method: string, path: string): ApiKeyRole {
     return verb === "GET" || verb === "HEAD" ? "read" : "ingest";
   }
   if (route === "/v1/enrich/status" || route === "/v1/reembed/status") return "read";
+  // Aborting a background run is the same `ingest`-grade unlock as starting it,
+  // so a key that can enqueue work can always stop it.
+  if (route === "/v1/enrich/abort" || route === "/v1/reembed/abort") return "ingest";
+
+  // Signed deletion certificates are read-only artefacts: issuing signs a
+  // receipt, verifying is pure. Neither mutates the graph.
+  if (route.startsWith("/v1/audit/deletion-certificate")) return "read";
+
+  // Reading contradictions and timelines observes; resolving one is a signed
+  // curator act, so it sits on the `write` rung.
+  if (route === "/v1/conflicts/resolve") return "write";
+  if (route === "/v1/conflicts") {
+    return verb === "GET" || verb === "HEAD" ? "read" : "write";
+  }
+  if (/^\/v1\/graph\/entity\/[^/]+\/timeline$/u.test(route)) return "read";
+
+  // A TTL/pin sweep retracts records: `write`.
+  if (route === "/v1/prune") return "write";
+
+  // Watch webhooks: reading the endpoint list is `read`; every mutation and
+  // the signed test ping are credential-grade `admin` work.
+  if (route === "/v1/webhooks" || route.startsWith("/v1/webhooks/")) {
+    return verb === "GET" || verb === "HEAD" ? "read" : "admin";
+  }
 
   if (route === "/v1/assert" || route === "/v1/forget" || route === "/v1/forget/by-source") {
     return "write";
@@ -175,6 +199,12 @@ const MCP_TOOL_ROLES: Record<string, ApiKeyRole> = {
   cortex_pages: "write",
   cortex_compile_skill: "read",
   cortex_scope_ontology: "write",
+  // Multi-action: `list` observes while `resolve` signs a curator act, so the
+  // tool-level rung is the strictest action in `MCP_TOOL_ACTION_ROLES`.
+  cortex_conflicts: "write",
+  cortex_entity_timeline: "read",
+  cortex_deletion_cert: "read",
+  cortex_prune: "write",
 };
 
 /**
@@ -216,6 +246,15 @@ const MCP_TOOL_ACTION_ROLES: Record<string, Record<string, ApiKeyRole>> = {
     get: "read",
     set: "write",
     clear: "write",
+  },
+  cortex_conflicts: {
+    list: "read",
+    resolve: "write",
+  },
+  cortex_deletion_cert: {
+    // Issuing reads the governed rows and signs a receipt; verifying is pure.
+    issue: "read",
+    verify: "read",
   },
 };
 

@@ -1158,18 +1158,41 @@ export const CLIENT_GRAPH = `
   }
 
   /** Paint the graph-viewport live activity strip (determinate or sweeping). */
-  function graphActivityShow(label, mode, percent) {
+  function graphActivityShow(label, mode, percent, job) {
     var bar = $('graph-activity');
     if (!bar) return;
     var indeterminate = mode === 'indeterminate';
-    var width = isFinite(Number(percent)) ? Math.max(0, Math.min(100, Math.round(Number(percent)))) : 0;
+    var raw = isFinite(Number(percent)) ? Math.max(0, Math.min(100, Number(percent))) : 0;
+    var width = Math.round(raw * 10) / 10;
     bar.hidden = false;
     bar.removeAttribute('hidden');
     bar.setAttribute('data-mode', indeterminate ? 'indeterminate' : 'determinate');
+    if (indeterminate) bar.removeAttribute('data-state');
+    else bar.setAttribute('data-state', 'running');
     var text = $('graph-activity-label');
     if (text) text.textContent = label || '';
+    // Only the cancellable background jobs (Tier D enrichment, Tier C
+    // backfill) get a Stop control; the synchronous graph Rebuild does not.
+    var stop = $('graph-activity-stop');
+    if (stop) {
+      if (job === 'enrich' || job === 'reembed') {
+        stop.hidden = false;
+        stop.removeAttribute('hidden');
+        stop.setAttribute('data-job', job);
+      } else {
+        stop.hidden = true;
+        stop.setAttribute('hidden', 'hidden');
+        stop.removeAttribute('data-job');
+      }
+    }
     var fill = $('graph-activity-fill');
-    if (fill && fill.style) fill.style.width = (indeterminate ? 40 : width) + '%';
+    if (fill && fill.style) {
+      // A live job is visible from chunk 1 — never a 0%-wide invisible fill.
+      var fillPct = indeterminate
+        ? 40
+        : (typeof liveBarWidth === 'function' ? liveBarWidth(raw, raw > 0 ? 1 : 0) : Math.max(raw > 0 ? 1.5 : 2, raw));
+      fill.style.width = fillPct + '%';
+    }
     var track = $('graph-activity-track');
     if (track) {
       if (indeterminate) {
@@ -1188,10 +1211,17 @@ export const CLIENT_GRAPH = `
     bar.hidden = true;
     bar.setAttribute('hidden', 'hidden');
     bar.removeAttribute('data-mode');
+    bar.removeAttribute('data-state');
     var fill = $('graph-activity-fill');
     if (fill && fill.style) fill.style.width = '0%';
     var text = $('graph-activity-label');
     if (text) text.textContent = '';
+    var stop = $('graph-activity-stop');
+    if (stop) {
+      stop.hidden = true;
+      stop.setAttribute('hidden', 'hidden');
+      stop.removeAttribute('data-job');
+    }
   }
 
   /** done / total as an honest 0–100 percentage, or NaN when unreported. */
@@ -1216,13 +1246,20 @@ export const CLIENT_GRAPH = `
       return;
     }
     var prefix = kind === 'enrich' ? 'Tier D enrichment · ' : 'Tier C embeddings · ';
-    var text = label || (kind === 'enrich'
-      ? (typeof formatEnrichProgress === 'function' ? formatEnrichProgress(data) : '')
-      : (typeof formatReembedProgress === 'function' ? formatReembedProgress(data) : ''));
+    var text = '';
     var percent = graphActivityPercent(data);
+    if (kind === 'enrich') {
+      // Already-enriched chunks are not part of the LLM target: measure against
+      // the actionable remainder and name the skipped chunks in the label.
+      if (typeof enrichActionableProgress === 'function') percent = enrichActionableProgress(data).pct;
+      if (typeof formatEnrichLiveLine === 'function') text = formatEnrichLiveLine(data);
+      if (!text) text = label || (typeof formatEnrichProgress === 'function' ? formatEnrichProgress(data) : '');
+    } else {
+      text = label || (typeof formatReembedProgress === 'function' ? formatReembedProgress(data) : '');
+    }
     var line = prefix + (text || (kind === 'enrich' ? 'extracting…' : 'embedding…'));
     if (isFinite(percent)) line += ' · ' + percent.toFixed(1) + '%';
-    graphActivityShow(line, isFinite(percent) ? 'determinate' : 'indeterminate', percent);
+    graphActivityShow(line, isFinite(percent) ? 'determinate' : 'indeterminate', percent, kind);
   }
 
   /** The floating Tier D pill in the Graph HUD. */

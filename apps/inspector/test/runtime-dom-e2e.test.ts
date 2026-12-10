@@ -2103,6 +2103,19 @@ describe("Documents view — multi-forge Git & connector plugins live DOM E2E", 
     ).json()) as JsonRecord;
     const livePlugins = live["plugins"] as JsonRecord[];
     expect(Array.isArray(livePlugins)).toBe(true);
+    // All nine built-in zero-dependency connectors are advertised, in id order.
+    const liveIds = livePlugins.map((plugin) => String(plugin["id"] ?? ""));
+    expect(liveIds).toEqual([
+      "dropbox",
+      "gdrive",
+      "nextcloud",
+      "onedrive",
+      "paperless-ngx",
+      "sharepoint",
+      "web-crawl",
+      "webdav",
+      "youtube",
+    ]);
     const paperless = livePlugins.find((plugin) => plugin["id"] === "paperless-ngx");
     if (!paperless) throw new Error("/v1/connectors did not advertise paperless-ngx");
     const schema = paperless["configSchema"] as JsonRecord[];
@@ -2113,9 +2126,16 @@ describe("Documents view — multi-forge Git & connector plugins live DOM E2E", 
     // The <select> mirrors the live plugin catalogue exactly.
     expect(pluginSelect.disabled).toBe(false);
     expect(pluginSelect.querySelectorAll("option").map((option) => option.value)).toEqual(
-      livePlugins.map((plugin) => String(plugin["id"] ?? "")),
+      liveIds,
     );
+    // Alphabetical order puts Dropbox first; an operator picks Paperless
+    // explicitly and the schema form must follow that selection.
+    expect(pluginSelect.value).toBe("dropbox");
+    pluginSelect.value = "paperless-ngx";
+    harness.emit(pluginSelect, "change");
+    await harness.settle(3, 10);
     expect(pluginSelect.value).toBe("paperless-ngx");
+    expect(harness.text("conn-plugin-desc")).toContain("Paperless");
 
     // configSchema is the only source of form fields: every live spec rendered.
     const renderedFields = connFields.querySelectorAll("label.field");
@@ -2137,6 +2157,15 @@ describe("Documents view — multi-forge Git & connector plugins live DOM E2E", 
     expect(tokenField?.type).toBe("password");
     const tagsField = fieldByLabel("Only these tags").querySelector("input");
     expect(tagsField?.getAttribute("placeholder")).toBe("12, 34");
+
+    // The Documents source filter offers every connector id next to the
+    // ingest sources, so no connector ingest is invisible in the library.
+    const filterValues = harness
+      .byId("docs-filter")
+      .querySelectorAll("option")
+      .map((option) => option.value);
+    expect(filterValues).toEqual(expect.arrayContaining(liveIds));
+    expect(filterValues).toEqual(expect.arrayContaining(["all", "upload", "github", "gitlab", "gitea", "api"]));
 
     // ---- 3. vendor switching rewrites the least-privilege scope hint live ----
     const panel = harness.byId("view-documents");
@@ -2197,7 +2226,61 @@ describe("Documents view — multi-forge Git & connector plugins live DOM E2E", 
 });
 
 // ---------------------------------------------------------------------------
-// 9. No uncaught exception may have leaked from any flow
+// 9. Inline job control — Stop never has to mean "reload the page"
+// ---------------------------------------------------------------------------
+
+describe("inline job control — Stop in the graph strip and the Documents banner", () => {
+  test("both Stop controls ship hidden inside their strips and idle clicks stay honest", async () => {
+    harness.byId("tab-documents").click();
+    await harness.settle(5, 12);
+
+    const graphStop = harness.byId("graph-activity-stop");
+    const docsStop = harness.byId("docs-job-stop-btn");
+
+    expect(graphStop.localName).toBe("button");
+    expect(graphStop.textContent).toBe("Stop");
+    expect(graphStop.hidden).toBe(true);
+    expect(graphStop.classList.contains("btn--danger")).toBe(true);
+    expect(harness.byId("graph-activity").querySelector("#graph-activity-stop")).not.toBeNull();
+
+    expect(docsStop.localName).toBe("button");
+    expect(docsStop.textContent).toBe("Stop");
+    expect(docsStop.hidden).toBe(true);
+    expect(docsStop.classList.contains("btn--danger")).toBe(true);
+    expect(harness.byId("docs-coverage-banner").querySelector("#docs-job-stop-btn")).not.toBeNull();
+
+    // Idle: clicking Stop must say so instead of firing a phantom abort.
+    docsStop.click();
+    await harness.settle(3, 10);
+    expect(harness.text("toast")).toContain("Nothing to stop");
+    expect(docsStop.hidden).toBe(true);
+    expect(graphStop.hidden).toBe(true);
+
+    // Both abort routes exist on the live daemon and are idempotent when idle.
+    for (const route of ["/v1/enrich/abort", "/v1/reembed/abort"]) {
+      const response = await globalThis.fetch(`${harness.baseUrl}${route}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ scopeId: DEFAULT_PRIVATE_SCOPE_ID }),
+      });
+      expect(response.status).toBe(200);
+      const payload = (await response.json()) as JsonRecord;
+      expect(payload["success"]).toBe(true);
+      expect(payload["aborted"]).toBe(false);
+    }
+
+    // The fast profile request is part of the shipped client bundle.
+    expect(harness.script).toContain("profile: 'fast'");
+    expect(harness.script).toContain("retireAutoScaffolding: true");
+    expect(harness.script).toContain("/v1/enrich/abort");
+    expect(harness.script).toContain("/v1/reembed/abort");
+
+    expect(harness.errors).toEqual([]);
+  }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// 10. No uncaught exception may have leaked from any flow
 // ---------------------------------------------------------------------------
 
 describe("runtime hygiene", () => {

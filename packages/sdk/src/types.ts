@@ -22,6 +22,8 @@ export type {
   CompileSkillOptions,
   CompiledSkillArtifact,
   CompiledSkillFreshness,
+  ConflictCandidate,
+  ConflictResolutionAction,
   ContestedAlternative,
   CortexEngineOptions,
   CreateApiKeyInput,
@@ -40,6 +42,8 @@ export type {
   EntityLookupNeighbor,
   EntityLookupResult,
   EntityNode,
+  EntityTimelineEvent,
+  EntityTimelineResult,
   EvidenceInput,
   EvidenceMedia,
   EvidenceRecord,
@@ -71,6 +75,8 @@ export type {
   PrincipalKeypair,
   PrincipalKind,
   PrincipalRecord,
+  PruneExpiredOptions,
+  PruneExpiredReport,
   RebuildResult,
   RecallCitation,
   RecallItem,
@@ -82,6 +88,9 @@ export type {
   ReembedProgress,
   RelationEdge,
   RelationInput,
+  ResolveConflictInput,
+  ResolveConflictResult,
+  ScopeConflictGroup,
   ScopeDocumentSourceType,
   ScopeDocumentSummary,
   ScopeDocumentsOptions,
@@ -90,6 +99,7 @@ export type {
   ScopeOntology,
   ScopePolicy,
   ScopeRecord,
+  SignedDeletionCertificate,
   Standing,
   SyncBundle,
   SyncImportResult,
@@ -727,7 +737,7 @@ export type CompileSkillRequest = CompileSkillOptions & { scopeId?: string };
 
 
 /** Lifecycle state of a background daemon job. */
-export type BackgroundJobStatus = "running" | "completed" | "failed";
+export type BackgroundJobStatus = "running" | "completed" | "failed" | "cancelled";
 
 /** Enrichment mode: full extraction, or community summaries only. */
 export type EnrichMode = "full" | "communities";
@@ -744,6 +754,15 @@ export interface EnrichScopeOptions {
   sourceUri?: string;
   /** Target a bounded set of source documents; the daemon caps this at 200. */
   sourceUris?: readonly string[];
+  /** Enrichment depth: the cheap fast pass or the full extraction pass. */
+  profile?: "fast" | "full";
+  /**
+   * Retire graph artifacts the scaffolding produced for chunks that are no
+   * longer active, so the scope converges on the live corpus.
+   */
+  retireAutoScaffolding?: boolean;
+  /** Emit the detail pass (per-entity/relationship detail) after extraction. */
+  detailPass?: boolean;
 }
 
 /** Options for `CortexHttpClient.enrichStatus()`. */
@@ -875,6 +894,94 @@ export interface ReembedStatusResponse {
   job?: ReembedJobSnapshot;
   code?: string;
   error?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 32 — job control, signed deletion certificates, conflicts, timeline,
+// TTL pruning and webhooks
+// ---------------------------------------------------------------------------
+
+/**
+ * `POST /v1/enrich/abort` and `POST /v1/reembed/abort` — the in-flight
+ * background job was terminated.
+ *
+ * `aborted` is `true` unless the daemon explicitly reported `aborted: false`,
+ * `success: false` or an error, so a bare `{ ok: true }` cannot read as "still
+ * running".
+ */
+export interface AbortJobResponse {
+  aborted: boolean;
+  /** The job that was terminated, when the daemon names it. */
+  jobId?: string;
+  /** The scope the job was sweeping. */
+  scopeId?: string;
+  /** Lifecycle state after the abort (`cancelled` on a real cancellation). */
+  status?: BackgroundJobStatus;
+  /** Human-readable outcome, e.g. why there was nothing to abort. */
+  message?: string;
+}
+
+/**
+ * A lifecycle event a webhook can subscribe to.
+ *
+ * Mirrors the daemon's four delivery families; the widened union keeps any
+ * future event name usable without an SDK release.
+ */
+export type WebhookEventType =
+  | "watch.delta"
+  | "conflict.detected"
+  | "sync.completed"
+  | "sync.failed"
+  | (string & {});
+
+/**
+ * One configured webhook subscription as seen by callers.
+ *
+ * The signing secret and its ciphertext columns are deliberately absent: only
+ * `hasSecret` leaks that a credential exists.
+ */
+export interface WebhookRecord {
+  id: string;
+  scopeId: string;
+  name: string;
+  /** Delivery endpoint. */
+  url: string;
+  /** Subscribed events; the daemon defaults to every family. */
+  events: WebhookEventType[];
+  /** A disabled endpoint never receives a delivery, including `/test`. */
+  enabled: boolean;
+  hasSecret: boolean;
+  lastDeliveredAt?: number;
+  lastStatus?: "ok" | "error";
+  lastError?: string;
+  consecutiveFailures: number;
+  createdAt: number;
+}
+
+/** Body for `CortexHttpClient.createWebhook()`. */
+export interface CreateWebhookInput {
+  scopeId?: string;
+  url: string;
+  name?: string;
+  /** Omitted means every supported event family. */
+  events?: readonly WebhookEventType[];
+  /** Signing secret; stored encrypted and never returned. */
+  secret?: string;
+  /** Defaults to `true` on the daemon. */
+  enabled?: boolean;
+}
+
+/**
+ * PATCH body for `CortexHttpClient.updateWebhook()`.
+ *
+ * `secret: null` clears the stored secret; an absent field leaves it untouched.
+ */
+export interface UpdateWebhookInput {
+  name?: string;
+  url?: string;
+  events?: readonly WebhookEventType[];
+  secret?: string | null;
+  enabled?: boolean;
 }
 
 /**
