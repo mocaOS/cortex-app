@@ -13,10 +13,16 @@
  *
  * Roles:
  *   embedder      CORTEX_EMBEDDING_*        (HTTP or ONNX presets `granite-97m`,
- *                                           `mozilla-en-de`, alias `cpu`)
- *   reranker      CORTEX_RERANK_*           (HTTP GPU endpoint, or built-in CPU
- *                                           cross-feature reranker via `cpu`)
- *   decisionModel CORTEX_DECISION_*         (write-time injection/conflict screen)
+ *                                           `mozilla-en-de`, `hs-embed-1`,
+ *                                           alias `cpu`)
+ *   reranker      CORTEX_RERANK_*           (HTTP GPU endpoint, built-in CPU
+ *                                           cross-feature reranker via `cpu`, or
+ *                                           a local ONNX cross-encoder via
+ *                                           `onnx:<preset>`, e.g.
+ *                                           `onnx:hs-rerank-1`)
+ *   decisionModel CORTEX_DECISION_*         (write-time injection/conflict screen;
+ *                                           `/decisions` or System One
+ *                                           `hs-decide-*`/`jev-*` models)
  *   builderLlm    CORTEX_INGEST_* / CORTEX_BUILDER_* (agent-as-compiler swarm worker)
  *                 also owns the recognition filter (`recognition:<model>`) and
  *                 the Wave 28 query decomposer (`decompose:<model>`), so
@@ -35,7 +41,11 @@ import {
   HttpRecognitionFilter,
   HttpReranker,
   ONNX_EMBEDDER_PRESETS,
+  ONNX_RERANKER_PRESETS,
   OnnxLocalEmbedder,
+  OnnxLocalReranker,
+  SystemOneDecisionsClient,
+  detectDecisionProtocol,
   type DecisionModel,
   type Embedder,
   type QueryDecomposer,
@@ -142,6 +152,7 @@ const TRUE_VALUES = new Set(["1", "true", "yes", "on"]);
 const FALSE_VALUES = new Set(["0", "false", "no", "off", "none", "disabled"]);
 
 const CPU_RERANKER_ID = "rerank:cpu-local";
+const ONNX_RERANKER_PREFIX = "onnx:";
 const CPU_EMBEDDING_ALIASES = new Set(["cpu", ...Object.keys(ONNX_EMBEDDER_PRESETS)]);
 const DEFAULT_EMBED_CONCURRENCY = 4;
 const DEFAULT_INGEST_CONCURRENCY = 2;
@@ -305,6 +316,13 @@ function buildReranker(
   const model = text(env.CORTEX_RERANK_MODEL);
   const selector = text(env.CORTEX_RERANK)?.toLowerCase();
   const enabled = flagValue(env.CORTEX_RERANK);
+  // `onnx:<preset>` selects a local ONNX cross-encoder (zero key, zero egress):
+  // the same preset table the embedder uses, addressed through the existing
+  // CORTEX_RERANK_MODEL variable, so no new env knob is introduced.
+  const onnxModel = model?.startsWith(ONNX_RERANKER_PREFIX) ? model : undefined;
+  const onnxPreset = onnxModel
+    ? onnxModel.slice(ONNX_RERANKER_PREFIX.length).trim()
+    : undefined;
 
   if (enabled === false) return undefined;
 
@@ -313,12 +331,12 @@ function buildReranker(
       "reranker: CORTEX_RERANK_MODEL is required alongside CORTEX_RERANK_BASE_URL",
     );
   }
-  if (model && !baseUrl && model !== "cpu") {
+  if (model && !baseUrl && model !== "cpu" && !onnxModel) {
     throw new Error(
       "reranker: CORTEX_RERANK_BASE_URL (or CORTEX_LLM_BASE_URL) is required alongside CORTEX_RERANK_MODEL",
     );
   }
-  if (enabled === true && (!baseUrl || !model) && selector !== "cpu") {
+  if (enabled === true && (!baseUrl || !model) && selector !== "cpu" && !onnxModel) {
     throw new Error(
       "reranker: CORTEX_RERANK=on requires CORTEX_RERANK_BASE_URL (or CORTEX_LLM_BASE_URL) and CORTEX_RERANK_MODEL",
     );
@@ -326,6 +344,27 @@ function buildReranker(
 
   if (model === "cpu" || selector === "cpu") {
     return { reranker: new BuiltInCpuReranker(), mode: "cpu", model: "cpu" };
+  }
+  if (onnxModel) {
+    if (!onnxPreset) {
+      throw new Error(
+        `reranker: CORTEX_RERANK_MODEL "${ONNX_RERANKER_PREFIX}" requires a preset name (known: ${Object.keys(
+          ONNX_RERANKER_PRESETS,
+        ).join(", ")})`,
+      );
+    }
+    if (!(onnxPreset in ONNX_RERANKER_PRESETS)) {
+      throw new Error(
+        `reranker: unknown ONNX preset "${onnxPreset}" (known: ${Object.keys(
+          ONNX_RERANKER_PRESETS,
+        ).join(", ")})`,
+      );
+    }
+    return {
+      reranker: new OnnxLocalReranker({ preset: onnxPreset }),
+      mode: "cpu",
+      model: `${ONNX_RERANKER_PREFIX}${onnxPreset}`,
+    };
   }
   if (baseUrl && model) {
     const apiKey = pick(env.CORTEX_RERANK_API_KEY, env.CORTEX_LLM_API_KEY);
@@ -359,7 +398,13 @@ function buildDecisionModel(env: CliEnv, egress: Set<string>): DecisionModel | u
   if (!baseUrl || !model) return undefined;
   const apiKey = pick(env.CORTEX_DECISION_API_KEY, env.CORTEX_LLM_API_KEY);
   egress.add(originOf(baseUrl));
-  return new HttpDecisionsClient({ baseUrl, model, ...(apiKey ? { apiKey } : {}) });
+  const options = { baseUrl, model, ...(apiKey ? { apiKey } : {}) };
+  // System One models (`hs-decide-*`, `jev-*`) and `/systemone` endpoints speak
+  // the typed classifier protocol; everything else keeps `/decisions`. The
+  // selector reads the same two env vars, so this adds zero new knobs.
+  return detectDecisionProtocol(model, baseUrl) === "systemone"
+    ? new SystemOneDecisionsClient(options)
+    : new HttpDecisionsClient(options);
 }
 
 function buildBuilderLlm(env: CliEnv, egress: Set<string>): BuilderLlmConfig | undefined {

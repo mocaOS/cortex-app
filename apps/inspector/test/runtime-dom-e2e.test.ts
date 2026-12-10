@@ -41,6 +41,15 @@ import {
   type CortexHttpServer,
 } from "../../../packages/cli/src/index.ts";
 import { INSPECTOR_CLIENT_JS } from "../src/client/index.ts";
+import { CLIENT_CORE } from "../src/client/core.ts";
+import { CLIENT_GRAPH } from "../src/client/graph.ts";
+
+/** Evaluate the shipped core + graph modules against a fake document. */
+function evalGraphWithCore<T>(names: string[]): T {
+  const picks = names.map((name) => `${name}: ${name}`).join(", ");
+  const body = `return ${CLIENT_CORE.trim()}\n${CLIENT_GRAPH}\nreturn { ${picks} };\n})();`;
+  return new Function(body)() as T;
+}
 
 // ---------------------------------------------------------------------------
 // A zero-dependency DOM shim
@@ -1482,7 +1491,7 @@ describe("client boot against the live daemon", () => {
 // ---------------------------------------------------------------------------
 
 describe("view routing", () => {
-  test("Documents → Graph → API Keys → Advanced swaps the active panel cleanly", async () => {
+  test("Graph → Documents → API Keys → Advanced swaps the active panel cleanly", async () => {
     const check = (view: string): void => {
       for (const name of ["documents", "graph", "keys", "advanced"]) {
         const section = harness.byId(`view-${name}`);
@@ -1495,15 +1504,18 @@ describe("view routing", () => {
       }
     };
 
-    check("documents");
-    harness.byId("tab-documents").click();
-    await harness.settle(3, 10);
-    check("documents");
-
-    harness.byId("tab-graph").click();
-    await harness.settle();
+    // The Graph is the default view, and the shell locks the viewport for it.
     check("graph");
+    harness.byId("tab-graph").click();
+    await harness.settle(3, 10);
+    check("graph");
+    expect(harness.document.body.classList.contains("is-graph-view")).toBe(true);
     expect(harness.text("graph-hint")).toContain("entities");
+
+    harness.byId("tab-documents").click();
+    await harness.settle();
+    check("documents");
+    expect(harness.document.body.classList.contains("is-graph-view")).toBe(false);
 
     harness.byId("tab-keys").click();
     await harness.settle();
@@ -1521,6 +1533,234 @@ describe("view routing", () => {
     expect(harness.errors).toEqual([]);
   }, 20_000);
 });
+
+// ---------------------------------------------------------------------------
+// 3b. Full-screen layout, canvas sizing and the Tier D surfaces
+// ---------------------------------------------------------------------------
+
+describe("full-screen graph layout", () => {
+  test("the graph view locks the viewport and CSS owns the canvas size", () => {
+    expect(harness.html).toContain("html.is-graph-view, body.is-graph-view { height: 100dvh; overflow: hidden; }");
+    expect(harness.html).toContain("body.is-graph-view { display: flex; flex-direction: column; }");
+    expect(harness.html).toContain("body.is-graph-view .topbar { flex: 0 0 auto; }");
+    expect(harness.html).toContain("body.is-graph-view .main {");
+    // The canvas gets the exact leftover height from flex — never a hardcoded
+    // topbar offset that drifts when the topbar wraps to two rows.
+    expect(harness.html).toContain("flex: 1 1 0%; min-height: 0; height: auto;");
+    expect(harness.html).not.toContain("calc(100dvh - var(--topbar-h))");
+    expect(harness.html).toContain("body.is-graph-view .footer { display: none; }");
+    expect(harness.html).toContain("body.is-graph-view .canvas-wrap {");
+    expect(harness.html).toContain("position: absolute; inset: 0");
+    expect(harness.html).toContain("body.is-graph-view .graph-shell {");
+    expect(harness.html).toContain("body.is-graph-view #graph-canvas {");
+    expect(harness.html).toContain("body.is-graph-view .inspector {");
+    expect(harness.html).toContain('class="graph-hud"');
+    expect(harness.html).toContain('id="graph-empty-cta"');
+    expect(harness.html).toContain('id="graph-go-documents"');
+    expect(harness.html).toContain('id="graph-show-all-entities"');
+    expect(harness.html).toContain('id="graph-tier-pill"');
+    expect(harness.html).toContain('id="graph-close-gaps-btn"');
+    expect(harness.html).toContain('id="graph-inspector-close"');
+    // The old giant stats strip no longer hosts the counters.
+    expect(harness.html).not.toContain('<div class="stats-strip" id="graph-stats"');
+    expect(harness.html).toContain('id="graph-stats-more-btn"');
+    expect(harness.html).toContain('id="graph-stats-popover"');
+  });
+
+  test("resizeGraphCanvas never writes canvas style sizes and only resizes on change", () => {
+    expect(INSPECTOR_CLIENT_JS).not.toContain("canvas.style.height");
+    expect(INSPECTOR_CLIENT_JS).not.toContain("canvas.style.width");
+    expect(CLIENT_GRAPH).not.toContain("canvas.parentElement.getBoundingClientRect");
+    expect(CLIENT_GRAPH).toContain("wrap.clientWidth");
+    expect(CLIENT_GRAPH).toContain("wrap.clientHeight");
+
+    const writes: Array<[string, number]> = [];
+    let width = 0;
+    let height = 0;
+    const canvas = {
+      clientWidth: 1000,
+      clientHeight: 600,
+      style: {} as Record<string, unknown>,
+      getContext: () => new Proxy({}, { get: () => () => undefined, set: () => true }),
+      get width() {
+        return width;
+      },
+      set width(next: number) {
+        writes.push(["width", next]);
+        width = next;
+      },
+      get height() {
+        return height;
+      },
+      set height(next: number) {
+        writes.push(["height", next]);
+        height = next;
+      },
+    };
+    const wrap = { clientWidth: 1000, clientHeight: 600 };
+    Object.defineProperty(canvas, "parentElement", { value: wrap });
+
+    const savedDocument = (globalThis as { document?: unknown }).document;
+    const savedWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { document?: unknown }).document = {
+      getElementById: (id: string) => (id === "graph-canvas" ? canvas : null),
+    };
+    (globalThis as { window?: unknown }).window = { devicePixelRatio: 1 };
+    try {
+      const graph = evalGraphWithCore<{
+        resizeGraphCanvas: () => void;
+        state: Record<string, unknown>;
+      }>(["resizeGraphCanvas", "state"]);
+      graph.state.graph = null;
+      graph.resizeGraphCanvas();
+      expect(writes).toEqual([
+        ["width", 1000],
+        ["height", 600],
+      ]);
+      // A repeated resize of an unchanged box must not touch the canvas at all.
+      graph.resizeGraphCanvas();
+      expect(writes).toHaveLength(2);
+      expect(Object.keys(canvas.style)).toHaveLength(0);
+
+      // The canvas CSS carries the display size, not the backing store.
+      expect(harness.html).toContain("#graph-canvas { display: block; width: 100%; height: 100%;");
+    } finally {
+      (globalThis as { document?: unknown }).document = savedDocument;
+      (globalThis as { window?: unknown }).window = savedWindow;
+    }
+  });
+});
+
+describe("Tier D coverage surfaces", () => {
+  test("the Documents view explains Tier D coverage, filters by tier and shows per-row badges", async () => {
+    harness.byId("tab-documents").click();
+    await harness.settle(10, 15);
+
+    const banner = harness.byId("docs-coverage-banner");
+    expect(banner.getAttribute("data-state")).toBe("gaps");
+    expect(harness.text("docs-coverage-title")).toContain("Tier D coverage:");
+    expect(harness.text("docs-coverage-title")).toContain("still embedded/basic");
+    expect(harness.text("docs-coverage-banner")).toContain("Tier A–C indexing");
+    expect(harness.text("docs-coverage-banner")).toContain("Tier D runs parallel LLM extraction");
+
+    const action = harness.byId("docs-close-gaps-btn");
+    expect(action.hidden).toBe(false);
+    expect(action.textContent).toBe("Close Tier D gaps (2 docs)");
+
+    const tierFilter = harness.byId("docs-tier-filter");
+    const values = tierFilter.querySelectorAll("option").map((option) => option.getAttribute("value"));
+    expect(values).toEqual(["all", "unenriched", "tier_d", "partial", "embedded", "basic"]);
+
+    // The table gained a TIER column with an honest per-document pill.
+    const table = harness.byId("docs-table-host").querySelector("table");
+    expect(table).not.toBeNull();
+    const headers = table?.querySelectorAll("th").map((cell) => cell.textContent) ?? [];
+    expect(headers[0]).toBe("DOCUMENT");
+    expect(headers[1]).toBe("TIER");
+    const badges = harness.byId("docs-table-host").querySelectorAll(".badge--tier");
+    expect(badges.length).toBe(2);
+    for (const badge of badges) {
+      expect(["embedded", "basic"]).toContain(badge.getAttribute("data-tier") ?? "");
+    }
+    // LLM graph is configured on this daemon, so non-Tier-D rows offer Enrich.
+    expect(harness.text("docs-table-host")).toContain("Enrich");
+
+    // The tier filter really narrows the listing through &enrichment=.
+    tierFilter.value = "unenriched";
+    harness.emit(tierFilter, "change");
+    await harness.settle(8, 12);
+    expect(harness.byId("docs-table-host").querySelector("table")).not.toBeNull();
+    expect(harness.text("docs-table-host")).not.toContain("LOADING DOCUMENTS");
+    tierFilter.value = "all";
+    harness.emit(tierFilter, "change");
+    await harness.settle(8, 12);
+
+    expect(harness.errors).toEqual([]);
+  }, 30_000);
+
+  test("the More popover toggles the full breakdown and the Graph HUD reports Tier D", async () => {
+    harness.byId("tab-graph").click();
+    await harness.settle(10, 15);
+
+    const popover = harness.byId("graph-stats-popover");
+    const button = harness.byId("graph-stats-more-btn");
+    expect(popover.hidden).toBe(true);
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    button.click();
+    await harness.settle(4, 12);
+    expect(popover.hidden).toBe(false);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+
+    const rows = harness.stats("graph-stats");
+    for (const label of [
+      "Documents",
+      "Evidence",
+      "Beliefs",
+      "Entities",
+      "Relations",
+      "Connected entities",
+      "Communities",
+    ]) {
+      expect(Object.keys(rows)).toContain(label);
+    }
+    // The compact inline counters mirror the primary three.
+    expect(harness.text("stat-documents")).toBe(rows["Documents"] ?? "");
+    expect(harness.text("stat-entities")).toBe(rows["Entities"] ?? "");
+    expect(harness.text("stat-relations")).toBe(rows["Relations"] ?? "");
+
+    // Tier D is honestly reported as incomplete until every chunk is enriched.
+    const pill = harness.byId("graph-tier-pill");
+    expect(["gaps", "complete", "unknown"]).toContain(pill.getAttribute("data-state") ?? "");
+    expect(harness.text("graph-tier-pill").length).toBeGreaterThan(0);
+
+    // Escape closes the popover.
+    harness.document.dispatchTo(harness.document.createEvent("keydown", { target: harness.document.body, key: "Escape" }));
+    expect(popover.hidden).toBe(true);
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+
+    expect(harness.errors).toEqual([]);
+  }, 30_000);
+});
+
+describe("empty graph call to action", () => {
+  test("an empty scope shows the CTA and Upload documents switches to the Documents view", async () => {
+    const emptyScope = "scope:inspector-empty-dom-e2e";
+    await postJson(harness.baseUrl, "/v1/scopes", {
+      id: emptyScope,
+      name: "inspector empty scope",
+      kind: "private",
+    });
+
+    const select = harness.byId("scope-input");
+    const previous = select.value;
+    select.value = emptyScope;
+    harness.emit(select, "change");
+    await harness.settle(10, 15);
+    harness.byId("tab-graph").click();
+    await harness.settle(10, 15);
+
+    const cta = harness.byId("graph-empty-cta");
+    expect(cta.hidden).toBe(false);
+    expect(harness.text("graph-empty-title")).toBe("Your knowledge graph is empty");
+    expect(harness.text("graph-empty-text")).toContain("Tier A–C");
+    const go = harness.byId("graph-go-documents");
+    expect(go.classList.contains("btn--accent")).toBe(true);
+    go.click();
+    await harness.settle(5, 12);
+    expect(harness.byId("view-documents").hidden).toBe(false);
+    expect(harness.byId("view-graph").hidden).toBe(true);
+
+    // Restore the seeded scope so the following suites see their fixtures.
+    select.value = previous || DEFAULT_PRIVATE_SCOPE_ID;
+    harness.emit(select, "change");
+    await harness.settle(10, 15);
+    harness.byId("tab-graph").click();
+    await harness.settle(10, 15);
+    expect(harness.byId("graph-empty-cta").hidden).toBe(true);
+    expect(harness.errors).toEqual([]);
+  }, 30_000);
+});
+
 
 // ---------------------------------------------------------------------------
 // 4. Snippet tabs (MCP → curl → SDK)

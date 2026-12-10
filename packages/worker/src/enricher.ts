@@ -96,6 +96,7 @@ import {
   WORKER_MAX_WINDOW_CHARS,
 } from "./enricher-windows.ts";
 import type { CompilerLlmClient } from "./llm.ts";
+import { resolveWriteTemporalBounds } from "@mocaos/cortex-core";
 
 export type GraphEnrichmentPhase =
   | "extracting"
@@ -143,6 +144,12 @@ export interface GraphEnrichmentOptions {
   mode?: "full" | "communities";
   /** Optional cap on chunks processed in this run (default unlimited). */
   maxChunks?: number;
+  /**
+   * Restrict this run to these source documents (`sourceUri` values; evidence
+   * without a URI is addressed as `evidence://<id>`). Omitted means the whole
+   * scope, processed incrementally exactly as before.
+   */
+  sourceUris?: readonly string[];
   /**
    * Long-document window budget in characters (default 5 000, clamped
    * 200..100 000). Larger windows mean fewer LLM calls for the same document.
@@ -467,6 +474,43 @@ function clamp(value: number | undefined, min: number, max: number, fallback: nu
   return Math.min(max, Math.max(min, Math.trunc(value)));
 }
 
+/**
+ * Plausible write-clock window for a model-supplied `validAt` (Wave 30 J).
+ *
+ * 1900-01-01T00:00:00.000Z through 2200-12-31T23:59:59.999Z. A model that
+ * emits `1e300`, a negative seconds-since-epoch value or a millisecond slip
+ * lands outside it, so the value is treated as absent and the deterministic
+ * write-side resolver — never the model — owns the claim's event time.
+ */
+const MIN_MODEL_VALID_AT = Date.UTC(1900, 0, 1);
+const MAX_MODEL_VALID_AT = Date.UTC(2200, 11, 31, 23, 59, 59, 999);
+
+/** Returns the model's `validAt` only when it is a plausible instant. */
+function sanitizeModelValidAt(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const at = Math.trunc(value);
+  return at >= MIN_MODEL_VALID_AT && at <= MAX_MODEL_VALID_AT ? at : undefined;
+}
+
+/** Bound on a targeted (`sourceUris`) run; a CLI payload never fans out wider. */
+const MAX_SOURCE_URI_FILTERS = 200;
+
+/** Trims, dedupes and bounds the optional targeted-document filter. */
+function normalizeSourceUris(values: readonly string[] | undefined): readonly string[] | undefined {
+  if (!Array.isArray(values) || values.length === 0) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= MAX_SOURCE_URI_FILTERS) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -648,6 +692,7 @@ export class GraphEnrichmentWorker {
   private readonly embedConcurrency: number;
   private readonly mode: "full" | "communities";
   private readonly maxChunks?: number;
+  private readonly sourceUris?: readonly string[];
   private readonly maxWindowChars: number;
   private readonly semanticGain?: boolean;
   private readonly semanticGainNeighbors: number;
@@ -697,6 +742,7 @@ export class GraphEnrichmentWorker {
       typeof options.maxChunks === "number" && Number.isFinite(options.maxChunks)
         ? Math.max(0, Math.trunc(options.maxChunks))
         : undefined;
+    this.sourceUris = normalizeSourceUris(options.sourceUris);
     this.maxWindowChars = clamp(
       options.maxWindowChars,
       200,
@@ -811,10 +857,12 @@ export class GraphEnrichmentWorker {
     const now = Date.now();
     const all = this.engine.listEvidence(this.scopeId);
     const states = this.enrichmentState();
+    const targeted = this.targetedEvidenceIds();
     const candidates: EvidenceRecord[] = [];
     let skipped = 0;
 
     for (const evidence of all) {
+      if (targeted && !targeted.has(evidence.id)) continue;
       const content = evidence.content ?? "";
       if (evidence.status !== "active") {
         skipped += 1;
@@ -862,6 +910,27 @@ export class GraphEnrichmentWorker {
       .prepare("SELECT evidence_id, content_hash FROM enrichment_state WHERE scope_id = ?")
       .all<{ evidence_id: string; content_hash: string }>(this.scopeId);
     return new Map(rows.map((row) => [row.evidence_id, row.content_hash]));
+  }
+
+  /**
+   * Evidence ids eligible for a targeted run (`sourceUris` set).
+   *
+   * The incremental queue lives in `EnrichmentStore`, so "already enriched at
+   * this content hash" is decided once in SQL instead of by a second JS pass.
+   * A failed lookup yields an empty set: a targeted run must never silently
+   * widen into the whole scope. `undefined` means no filter at all.
+   */
+  private targetedEvidenceIds(): Set<string> | undefined {
+    const sourceUris = this.sourceUris;
+    if (!sourceUris || sourceUris.length === 0) return undefined;
+    try {
+      const pending = this.engine.enrichmentStore.listUnenrichedEvidenceIds(this.scopeId, {
+        sourceUris,
+      });
+      return new Set(pending.map((entry) => entry.id));
+    } catch {
+      return new Set<string>();
+    }
   }
 
   /**
@@ -1470,6 +1539,24 @@ export class GraphEnrichmentWorker {
       const matchKey = `${accepted}\u0000${content}`;
       if (seen.has(matchKey)) continue;
       seen.add(matchKey);
+
+      // Wave 30 (Graphiti Z1 / Cloudflare CF1): the model rarely pins event
+      // time, so the claim's own words are resolved against the evidence
+      // clock — `chunk.validAt`, else `chunk.recordedAt`. Deterministic, zero
+      // sockets, and never applied over a `validAt` the caller already gave.
+      // A model-supplied instant outside 1900..2200 is malformed, so it is
+      // dropped and the deterministic resolver owns the bound instead.
+      const explicitValidAt = sanitizeModelValidAt(record.validAt);
+      const temporal =
+        explicitValidAt === undefined
+          ? resolveWriteTemporalBounds(
+              `${content} ${quote}`.trim(),
+              chunk.validAt ?? chunk.recordedAt,
+            )
+          : undefined;
+      const validAt = explicitValidAt ?? temporal?.validAt;
+      const invalidAt = temporal?.invalidAt;
+
       inputs.push({
         scopeId: this.scopeId,
         kind,
@@ -1477,6 +1564,8 @@ export class GraphEnrichmentWorker {
         content,
         derivedFrom: [chunk.id],
         quotes: [quote],
+        ...(validAt !== undefined ? { validAt } : {}),
+        ...(invalidAt !== undefined ? { invalidAt } : {}),
         builderModel: this.llm.model,
         builderEndpoint: this.llm.endpointLabel,
       });

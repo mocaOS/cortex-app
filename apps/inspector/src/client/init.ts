@@ -19,7 +19,7 @@ export const CLIENT_INIT = `
     if (apiLabel) apiLabel.textContent = apiBase() || 'same origin';
     pingHealth();
     loadScopes();
-    activateView('documents');
+    activateView('graph');
   }
 
   if (document.readyState === 'loading') {

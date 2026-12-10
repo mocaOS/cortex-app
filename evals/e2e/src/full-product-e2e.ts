@@ -526,8 +526,8 @@ async function runUiPillar(runDir: string, checks: Checks): Promise<void> {
     const documentsAt = ui.text.indexOf(">Documents<");
     const graphAt = ui.text.indexOf(">Graph<");
     const keysAt = ui.text.indexOf(">API Keys<");
-    checks.ok("Documents tab", documentsAt >= 0);
-    checks.ok("Graph tab", graphAt > documentsAt);
+    checks.ok("Graph tab", graphAt >= 0);
+    checks.ok("Documents tab", documentsAt > graphAt);
     checks.ok("API Keys tab", keysAt > graphAt);
     checks.includes("snippet tabs", ui.text, 'id="snippet-tabs"');
     checks.includes("provenance body", ui.text, 'id="provenance-body"');

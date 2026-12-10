@@ -23,10 +23,12 @@ function evalGraph<T>(names: string[]): T {
 }
 
 describe("graph view markup", () => {
-  test("renders the stats strip, calm toolbar and canvas inspector", () => {
+  test("renders the compact stats bar, floating HUD and canvas inspector", () => {
     const html = renderInspectorHtml({ nonce: "nonce-graph" });
     for (const id of [
       "graph-stats",
+      "graph-stats-more-btn",
+      "graph-stats-popover",
       "graph-search",
       "graph-search-results",
       "graph-connected-only",
@@ -38,8 +40,17 @@ describe("graph view markup", () => {
       "graph-zoom-in",
       "graph-zoom-out",
       "graph-zoom-reset",
+      "graph-inspector",
+      "graph-inspector-close",
       "graph-inspector-title",
       "graph-inspector-body",
+      "graph-tier-pill",
+      "graph-close-gaps-btn",
+      "graph-empty-cta",
+      "graph-empty-title",
+      "graph-empty-text",
+      "graph-go-documents",
+      "graph-show-all-entities",
     ]) {
       expect(html).toContain(`id="${id}"`);
     }
@@ -49,7 +60,15 @@ describe("graph view markup", () => {
     for (const limit of ["50", "200", "350"]) {
       expect(html).toContain(`<option value="${limit}">${limit}</option>`);
     }
+    // The counters live in the topbar; the canvas owns the view body.
     expect(html.indexOf('id="graph-stats"')).toBeLessThan(html.indexOf('id="graph-canvas"'));
+    expect(html.indexOf('id="graph-stats"')).toBeLessThan(html.indexOf('id="tab-advanced"'));
+    expect(html).toContain('data-view="graph"');
+    expect(html.indexOf('data-view="graph"')).toBeLessThan(html.indexOf('data-view="documents"'));
+    // The empty-graph CTA overlays the canvas and starts hidden.
+    expect(html).toContain('id="graph-empty-cta" role="region" aria-label="Empty graph" hidden');
+    expect(html).toContain("Upload documents →");
+    expect(html).toContain("Show disconnected entities");
   });
 
   test("rebuild is uncapped: no maxEntities / maxRelations inputs remain", () => {
@@ -95,6 +114,34 @@ describe("graph client runtime", () => {
     } finally {
       global.document = saved;
     }
+  });
+
+  test("the graph view is full-screen and the canvas is sized without style writes", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-graph-full" });
+    expect(html).toContain("body.is-graph-view");
+    expect(html).toContain("html.is-graph-view, body.is-graph-view { height: 100dvh; overflow: hidden; }");
+    expect(html).toContain("body.is-graph-view .graph-shell {");
+    expect(html).toContain("body.is-graph-view .canvas-wrap {");
+    expect(html).toContain("body.is-graph-view .inspector {");
+    expect(html).toContain("body.is-graph-view .footer { display: none; }");
+
+    // The client toggles the body/html class from the tab router.
+    expect(INSPECTOR_CLIENT_JS).toContain("classList.toggle('is-graph-view'");
+    // Sizing reads the client box, never getBoundingClientRect, and never styles.
+    expect(CLIENT_GRAPH).toContain("wrap.clientWidth");
+    expect(CLIENT_GRAPH).toContain("wrap.clientHeight");
+    expect(CLIENT_GRAPH).not.toContain("canvas.style.height");
+    expect(CLIENT_GRAPH).not.toContain("canvas.style.width");
+    expect(CLIENT_GRAPH).not.toContain("parentElement.getBoundingClientRect");
+    // The empty CTA, Tier D pill and gap enrichment are wired.
+    expect(CLIENT_GRAPH).toContain("graphUpdateEmptyCta");
+    expect(CLIENT_GRAPH).toContain("graph-go-documents");
+    expect(CLIENT_GRAPH).toContain("graph-show-all-entities");
+    expect(CLIENT_GRAPH).toContain("graphUpdateTierPill");
+    expect(CLIENT_GRAPH).toContain("graph-close-gaps-btn");
+    expect(INSPECTOR_CLIENT_JS).toContain("startEnrichmentJob");
+    expect(INSPECTOR_CLIENT_JS).toContain("sourceUri");
+    expect(INSPECTOR_CLIENT_JS).not.toContain("canvas.style.height");
   });
 
   test("graphFromCore drops dangling edges and dedupes pair+predicate", () => {

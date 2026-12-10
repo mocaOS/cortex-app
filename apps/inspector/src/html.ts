@@ -157,10 +157,40 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     <img class="brand__logo" src="${CORTEX_BANNER_WHITE_DATA_URI}" alt="Cortex" />
   </a>
   <nav class="nav" role="tablist" aria-label="Inspector views">
-    <button class="nav__item" type="button" role="tab" id="tab-documents" data-view="documents" aria-controls="view-documents" aria-selected="true" tabindex="0">Documents</button>
-    <button class="nav__item" type="button" role="tab" id="tab-graph" data-view="graph" aria-controls="view-graph" aria-selected="false" tabindex="-1">Graph</button>
+    <button class="nav__item is-active" type="button" role="tab" id="tab-graph" data-view="graph" aria-controls="view-graph" aria-selected="true" tabindex="0">Graph</button>
+    <button class="nav__item" type="button" role="tab" id="tab-documents" data-view="documents" aria-controls="view-documents" aria-selected="false" tabindex="-1">Documents</button>
     <button class="nav__item" type="button" role="tab" id="tab-keys" data-view="keys" aria-controls="view-keys" aria-selected="false" tabindex="-1">API Keys</button>
   </nav>
+  <div class="topbar-stats" id="graph-stats" aria-label="Graph counters">
+    <span class="stat-compact" data-stat="documents">
+      <span class="stat__label">Documents</span>
+      <span class="stat__value" id="stat-documents">—</span>
+    </span>
+    <span class="stat-compact" data-stat="entities">
+      <span class="stat__label">Entities</span>
+      <span class="stat__value" id="stat-entities">—</span>
+    </span>
+    <span class="stat-compact" data-stat="relations">
+      <span class="stat__label">Relations</span>
+      <span class="stat__value" id="stat-relations">—</span>
+    </span>
+    <button class="stats-more" type="button" id="graph-stats-more-btn" aria-expanded="false" aria-controls="graph-stats-popover" aria-haspopup="true">More <span aria-hidden="true">▾</span></button>
+    <div class="stats-popover" id="graph-stats-popover" role="dialog" aria-label="Graph counter detail" hidden>
+      <div class="stats-popover__grid">
+        <div class="stat"><div class="stat__label">Documents</div><div class="stat__value" id="stat-pop-documents">—</div></div>
+        <div class="stat"><div class="stat__label">Evidence</div><div class="stat__value" id="stat-pop-evidence">—</div></div>
+        <div class="stat"><div class="stat__label">Beliefs</div><div class="stat__value" id="stat-pop-beliefs">—</div></div>
+        <div class="stat"><div class="stat__label">Entities</div><div class="stat__value" id="stat-pop-entities">—</div></div>
+        <div class="stat"><div class="stat__label">Relations</div><div class="stat__value" id="stat-pop-relations">—</div></div>
+        <div class="stat"><div class="stat__label">Connected entities</div><div class="stat__value" id="stat-pop-connected">—</div></div>
+        <div class="stat"><div class="stat__label">Communities</div><div class="stat__value" id="stat-pop-communities">—</div></div>
+      </div>
+      <div class="stats-popover__tier" id="graph-stats-tier">
+        <p class="eyebrow">GRAPH READINESS (TIER D)</p>
+        <p class="small muted" id="graph-stats-tier-label">Tier D status unknown — this daemon does not report enrichment coverage yet.</p>
+      </div>
+    </div>
+  </div>
   <div class="topbar__side">
     <select id="scope-input" class="scope-select" aria-label="Active scope">
       <option value="scope:private">scope:private</option>
@@ -211,7 +241,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
 
 <main id="main" class="main">
 
-  <section class="view is-active" id="view-documents" role="tabpanel" aria-labelledby="tab-documents" tabindex="0">
+  <section class="view" id="view-documents" role="tabpanel" aria-labelledby="tab-documents" tabindex="0" hidden>
     <div class="view__head">
       <div>
         <h2 class="view__title">Documents</h2>
@@ -310,6 +340,23 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
         <span class="small muted" id="docs-count">—</span>
       </div>
       <div class="panel__body">
+        <div class="coverage-banner" id="docs-coverage-banner" data-state="loading" aria-live="polite">
+          <div class="coverage-banner__head">
+            <div>
+              <p class="eyebrow">TIER D COVERAGE</p>
+              <p class="coverage-banner__title" id="docs-coverage-title">Checking Tier D coverage…</p>
+            </div>
+            <span class="coverage-banner__percent" id="docs-coverage-percent" data-state="unknown">—</span>
+          </div>
+          <p class="small muted coverage-banner__note">Tier A–C indexing (FTS5 + Auto-KG + configured embeddings) happens immediately at ingest. Tier D runs parallel LLM extraction for typed entities, semantic relations, beliefs &amp; communities.</p>
+          <div class="progress coverage-banner__bar" id="docs-coverage-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Tier D coverage">
+            <span class="progress__bar" id="docs-coverage-bar-fill"></span>
+          </div>
+          <div class="coverage-banner__actions">
+            <button class="btn btn--accent" type="button" id="docs-close-gaps-btn" hidden>Close Tier D gaps</button>
+            <span class="small muted" id="docs-coverage-hint"></span>
+          </div>
+        </div>
         <div class="toolbar">
           <label class="field" style="flex:1 1 240px">
             <span class="field__label">Search</span>
@@ -324,6 +371,17 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
               <option value="api">API</option>
             </select>
           </label>
+          <label class="field">
+            <span class="field__label">Tier</span>
+            <select id="docs-tier-filter" class="input">
+              <option value="all">All tiers</option>
+              <option value="unenriched">Needs Tier D</option>
+              <option value="tier_d">Tier D (LLM)</option>
+              <option value="partial">Partial Tier D</option>
+              <option value="embedded">Tier C (Embedded)</option>
+              <option value="basic">Tier A/B (Basic)</option>
+            </select>
+          </label>
           <button class="btn" type="button" id="docs-refresh">Refresh</button>
         </div>
         <div id="docs-table-host"></div>
@@ -332,7 +390,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     </section>
   </section>
 
-  <section class="view" id="view-graph" role="tabpanel" aria-labelledby="tab-graph" tabindex="0" hidden>
+  <section class="view is-active" id="view-graph" role="tabpanel" aria-labelledby="tab-graph" tabindex="0">
     <div class="view__head">
       <div>
         <h2 class="view__title">Graph</h2>
@@ -340,34 +398,48 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       </div>
     </div>
 
-    <div class="stats-strip" id="graph-stats" aria-label="Graph counters"></div>
-
-    <div class="toolbar toolbar--center">
-      <div class="search-wrap">
-        <input id="graph-search" class="input" placeholder="Search entities" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="graph-search-results" aria-label="Search entities" />
-        <div class="search-dropdown" id="graph-search-results" role="listbox" aria-label="Entity matches" hidden></div>
-      </div>
-      <label class="switch switch--sm">
-        <input id="graph-connected-only" type="checkbox" checked />
-        <span class="switch__track" aria-hidden="true"></span>
-        <span class="switch__label">Connected only</span>
-      </label>
-      <label class="field field--inline">
-        <span class="field__label">Nodes</span>
-        <select id="graph-limit" class="input" style="width:auto">
-          <option value="50">50</option>
-          <option value="100" selected>100</option>
-          <option value="200">200</option>
-          <option value="350">350</option>
-        </select>
-      </label>
-      <button class="btn" type="button" id="graph-reload">Reload</button>
-      <button class="btn btn--ghost" type="button" id="graph-rebuild-btn">Rebuild</button>
-    </div>
-
     <div class="graph-shell">
       <div class="canvas-wrap">
         <canvas id="graph-canvas" role="img" aria-label="Force-directed knowledge graph of connected entities"></canvas>
+
+        <div class="graph-hud" aria-label="Graph controls">
+          <div class="graph-hud__group graph-hud__group--main">
+            <div class="search-wrap">
+              <input id="graph-search" class="input" placeholder="Search entities" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="graph-search-results" aria-label="Search entities" />
+              <div class="search-dropdown" id="graph-search-results" role="listbox" aria-label="Entity matches" hidden></div>
+            </div>
+            <label class="switch switch--sm">
+              <input id="graph-connected-only" type="checkbox" checked />
+              <span class="switch__track" aria-hidden="true"></span>
+              <span class="switch__label">Connected only</span>
+            </label>
+            <label class="field field--inline">
+              <span class="field__label">Nodes</span>
+              <select id="graph-limit" class="input" style="width:auto">
+                <option value="50">50</option>
+                <option value="100" selected>100</option>
+                <option value="200">200</option>
+                <option value="350">350</option>
+              </select>
+            </label>
+            <button class="btn" type="button" id="graph-reload">Reload</button>
+            <button class="btn btn--ghost" type="button" id="graph-rebuild-btn">Rebuild</button>
+          </div>
+          <div class="graph-hud__group graph-hud__group--tier">
+            <span class="tier-pill" id="graph-tier-pill" data-state="unknown">Tier D status unknown</span>
+            <button class="btn btn--accent btn--sm" type="button" id="graph-close-gaps-btn" hidden>Enrich gaps</button>
+          </div>
+        </div>
+
+        <div class="graph-empty-cta" id="graph-empty-cta" role="region" aria-label="Empty graph" hidden>
+          <h2 class="graph-empty-cta__title" id="graph-empty-title">Your knowledge graph is empty</h2>
+          <p class="graph-empty-cta__text" id="graph-empty-text">Upload files or connect a GitHub repository to populate entities and relations immediately (Tier A–C), then enrich with an LLM for Tier D.</p>
+          <div class="actions">
+            <button class="btn btn--accent" type="button" id="graph-go-documents">Upload documents →</button>
+            <button class="btn" type="button" id="graph-show-all-entities" hidden>Show disconnected entities</button>
+          </div>
+        </div>
+
         <div class="graph-hint" id="graph-hint">Loading graph…</div>
         <div class="graph-zoom" role="group" aria-label="Graph zoom">
           <button class="btn" type="button" id="graph-zoom-out" aria-label="Zoom out">−</button>
@@ -375,10 +447,11 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
           <button class="btn" type="button" id="graph-zoom-in" aria-label="Zoom in">+</button>
         </div>
       </div>
-      <aside class="inspector" aria-label="Entity inspector">
+      <aside class="inspector" id="graph-inspector" data-open="false" aria-label="Entity inspector">
         <div class="inspector__head">
           <h2 class="panel__title" id="graph-inspector-title">Select a node</h2>
           <span class="badge badge--type" id="graph-inspector-badge">Entity</span>
+          <button class="inspector__close" type="button" id="graph-inspector-close" aria-label="Close entity inspector" title="Close inspector">×</button>
         </div>
         <div class="inspector__body" id="graph-inspector-body"></div>
         <details class="provenance-section" id="provenance-section" open>

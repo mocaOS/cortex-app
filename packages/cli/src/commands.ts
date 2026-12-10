@@ -72,6 +72,15 @@ import {
   type CortexHttpOptions,
 } from "./server.ts";
 import {
+  SUPPORTED_HARNESSES,
+  installHarness,
+  uninstallHarness,
+  type HarnessFilePlan,
+  type HarnessInstallOptions,
+  type HarnessInstallReport,
+  type InstallTarget,
+} from "./installer.ts";
+import {
   SHOWCASE_ORG_SCOPE_ID,
   seedShowcase,
   type ShowcaseSeedSummary,
@@ -410,6 +419,8 @@ Commands:
   export-md <outDir>          Export the scope as an OKF v0.2 Markdown vault
   import-v1 <zipOrDir>        Import a Cortex v1 library losslessly
   sync --peer <url>           Live bidirectional HTTP sync with a peer daemon
+  install [agent|all]         Wire Cortex into local agent harnesses (idempotent)
+  uninstall [agent|all]       Remove only Cortex-owned harness entries
   showcase                    Seed a rich demo swarm and launch the Inspector
 
 Global options:
@@ -477,6 +488,16 @@ Showcase options:
   --port <n> --host <addr>    Launcher bind address (default 127.0.0.1:8787)
   --seed-only                 Seed the database and exit (no daemon)
   --curator-token <token>     Curator token for the Inspector workbench
+
+Install / uninstall options:
+  <agent>                     claude-code | opencode | openclaw | pi | hermes
+  all                         Install every harness detected on this machine
+  --home <dir>                User config root (default ~)
+  --project <dir>             Project config root (default current directory)
+  --cortex-url <url>          Cortex base URL (default http://127.0.0.1:8787)
+  --scope <id>                Scope written into harness config
+  --api-key <key>             Literal API key (defaults to the env placeholder)
+  --dry-run                   Report planned writes and diffs, touch nothing
 `;
 
 function jsonPayloadFromStdin(stdin: string | undefined): JsonObject {
@@ -1976,6 +1997,88 @@ async function commandWatchDir(
 }
 
 // ---------------------------------------------------------------------------
+// harness installer
+// ---------------------------------------------------------------------------
+
+function harnessTarget(args: ParsedInvocation): InstallTarget {
+  const raw = args.positionals[0] ?? "all";
+  if (raw !== "all" && !(SUPPORTED_HARNESSES as readonly string[]).includes(raw)) {
+    throw new UsageError(
+      `install target must be one of ${SUPPORTED_HARNESSES.join(", ")} or "all"`,
+    );
+  }
+  return raw as InstallTarget;
+}
+
+function harnessOptions(args: ParsedInvocation): HarnessInstallOptions {
+  return {
+    homeDir: flag(args, "home", "home-dir"),
+    projectDir: flag(args, "project", "project-dir"),
+    cortexUrl: flag(args, "cortex-url"),
+    scopeId: flag(args, "scope"),
+    apiKey: flag(args, "api-key"),
+    dryRun: bool(args, "dry-run"),
+  };
+}
+
+function formatHarnessReport(
+  report: HarnessInstallReport,
+  dryRun: boolean,
+  mode: "install" | "uninstall",
+): string {
+  const state = report.installed
+    ? dryRun
+      ? "planned"
+      : mode === "uninstall"
+        ? "uninstalled"
+        : "installed"
+    : "skipped";
+  const detected = report.detected ? "" : " (not detected)";
+  const lines = [`${report.harness}: ${state}${detected}`];
+  if (report.skippedReason !== undefined) lines.push(`  ${report.skippedReason}`);
+  for (const file of report.files) {
+    lines.push(`  ${file.action.padEnd(9)} ${file.path}${backupSuffix(file)}`);
+    for (const change of file.diff.slice(0, 8)) lines.push(`      ${change}`);
+    if (file.diff.length > 8) lines.push(`      … ${file.diff.length - 8} more`);
+  }
+  return lines.join("\n");
+}
+
+function backupSuffix(file: HarnessFilePlan): string {
+  return file.backupPath !== undefined ? ` (backup ${file.backupPath})` : "";
+}
+
+/** `cortex install <agent|all>` / `cortex uninstall <agent|all>`. */
+function commandHarnessInstall(
+  args: ParsedInvocation,
+  mode: "install" | "uninstall",
+  warn: (chunk: string) => void,
+): CommandOutcome {
+  const target = harnessTarget(args);
+  const options = harnessOptions(args);
+  const reports =
+    mode === "install" ? installHarness(target, options) : uninstallHarness(target, options);
+  const dryRun = Boolean(options.dryRun);
+  for (const report of reports) {
+    for (const warning of report.warnings) {
+      warn(`cortex: warning (${report.harness}): ${warning}\n`);
+    }
+  }
+  const text = reports.map((report) => formatHarnessReport(report, dryRun, mode)).join("\n");
+  return {
+    data: {
+      command: mode,
+      target,
+      dryRun,
+      detected: reports.filter((report) => report.detected).length,
+      installed: reports.filter((report) => report.installed).length,
+      harnesses: reports,
+    },
+    text: text.length > 0 ? text : "no harnesses detected on this machine",
+  };
+}
+
+// ---------------------------------------------------------------------------
 // runner
 // ---------------------------------------------------------------------------
 
@@ -2242,6 +2345,10 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       }
       case "showcase":
         return output(await commandShowcase(args, env, io, wantsJson));
+      case "install":
+        return output(commandHarnessInstall(args, "install", writeErr));
+      case "uninstall":
+        return output(commandHarnessInstall(args, "uninstall", writeErr));
       case "health": {
         ctx = openCliContext(contextOptions);
         const body = healthBody(httpContext(ctx));

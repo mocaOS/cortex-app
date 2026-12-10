@@ -66,7 +66,7 @@ describe("renderInspectorHtml", () => {
     expect(html.trimEnd().endsWith("</html>")).toBe(true);
   });
 
-  test("contains the four calm top-level views with documents active first", () => {
+  test("contains the four calm top-level views with the Graph active first", () => {
     const html = renderInspectorHtml({ nonce: "nonce-views" });
     for (const view of ["documents", "graph", "keys", "advanced"]) {
       expect(html).toContain(`id="view-${view}"`);
@@ -75,9 +75,14 @@ describe("renderInspectorHtml", () => {
     }
     expect(html).toContain('role="tablist"');
     expect((html.match(/<section class="view[^"]*" id="view-/gu) ?? []).length).toBe(4);
-    expect(html).toContain('<section class="view is-active" id="view-documents"');
-    expect(html.indexOf('data-view="documents"')).toBeLessThan(html.indexOf('data-view="graph"'));
-    expect(INSPECTOR_CLIENT_JS).toContain("activateView('documents')");
+    expect(html).toContain('<section class="view is-active" id="view-graph"');
+    expect(html).toContain('<section class="view" id="view-documents"');
+    expect(html.indexOf('data-view="graph"')).toBeLessThan(html.indexOf('data-view="documents"'));
+    expect(html.indexOf('data-view="documents"')).toBeLessThan(html.indexOf('data-view="keys"'));
+    expect(html).toContain('id="tab-graph"');
+    expect(html).toContain('id="tab-graph" data-view="graph" aria-controls="view-graph" aria-selected="true" tabindex="0"');
+    expect(html).toContain('id="tab-documents" data-view="documents" aria-controls="view-documents" aria-selected="false" tabindex="-1"');
+    expect(INSPECTOR_CLIENT_JS).toContain("activateView('graph')");
     for (const sub of ["recall", "curator", "audit"]) {
       expect(html).toContain(`id="subview-${sub}"`);
       expect(html).toContain(`data-subview="${sub}"`);
@@ -746,6 +751,189 @@ describe("advanced view preserves governance surfaces", () => {
   });
 });
 
+describe("Tier D enrichment UX", () => {
+  test("the compact topbar carries the 3 primary counters and a More popover", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-tier-stats" });
+    for (const id of [
+      "graph-stats",
+      "stat-documents",
+      "stat-entities",
+      "stat-relations",
+      "graph-stats-more-btn",
+      "graph-stats-popover",
+      "stat-pop-documents",
+      "stat-pop-evidence",
+      "stat-pop-beliefs",
+      "stat-pop-entities",
+      "stat-pop-relations",
+      "stat-pop-connected",
+      "stat-pop-communities",
+      "graph-stats-tier",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    expect(html).toContain('data-stat="documents"');
+    expect(html).toContain('data-stat="entities"');
+    expect(html).toContain('data-stat="relations"');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain('aria-controls="graph-stats-popover"');
+    expect(html).toContain("GRAPH READINESS (TIER D)");
+    // No giant stats grid is left in the graph view body.
+    expect(html).not.toContain('<div class="stats-strip" id="graph-stats"');
+    expect(html.indexOf('id="graph-stats"')).toBeLessThan(html.indexOf('class="topbar__side"'));
+  });
+
+  test("the empty-graph CTA and the slide-over inspector are inert until used", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-empty-cta" });
+    expect(html).toContain('id="graph-empty-cta" role="region" aria-label="Empty graph" hidden');
+    expect(html).toContain('id="graph-empty-title"');
+    expect(html).toContain('id="graph-empty-text"');
+    expect(html).toContain('id="graph-go-documents">Upload documents →</button>');
+    expect(html).toContain('id="graph-show-all-entities" hidden');
+    expect(html).toContain('class="btn btn--accent" type="button" id="graph-go-documents"');
+    expect(html).toContain('id="graph-inspector" data-open="false"');
+    expect(html).toContain('id="graph-inspector-close"');
+    expect(INSPECTOR_CLIENT_JS).toContain("activateView('documents')");
+    expect(INSPECTOR_CLIENT_JS).toContain("graph-show-all-entities");
+  });
+
+  test("the Documents view ships a Tier D coverage banner, tier filter and gap action", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-docs-coverage" });
+    for (const id of [
+      "docs-coverage-banner",
+      "docs-coverage-title",
+      "docs-coverage-bar",
+      "docs-coverage-bar-fill",
+      "docs-close-gaps-btn",
+      "docs-tier-filter",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    expect(html).toContain("TIER D COVERAGE");
+    expect(html).toContain("Tier A–C indexing");
+    expect(html).toContain("Tier D runs parallel LLM extraction");
+    for (const value of ["all", "unenriched", "tier_d", "partial", "embedded", "basic"]) {
+      expect(html).toContain(`<option value="${value}">`);
+    }
+    expect(INSPECTOR_CLIENT_JS).toContain("docTierPill");
+    expect(INSPECTOR_CLIENT_JS).toContain("renderDocsCoverage");
+    expect(INSPECTOR_CLIENT_JS).toContain("loadDocsCoverage");
+    expect(INSPECTOR_CLIENT_JS).toContain("renderDocsCoverageProgress");
+    expect(INSPECTOR_CLIENT_JS).toContain("&enrichment=");
+    expect(INSPECTOR_CLIENT_JS).toContain("'PARTIAL '");
+    expect(INSPECTOR_CLIENT_JS).toContain("CORTEX_INGEST_MODEL to enable Tier D LLM enrichment");
+  });
+
+  test("Close Tier D gaps and per-row Enrich post the documented /v1/enrich body", async () => {
+    interface FetchCall {
+      url: string;
+      init: { method?: string; body?: unknown };
+    }
+    const calls: FetchCall[] = [];
+    const savedDocument = (globalThis as { document?: unknown }).document;
+    const savedWindow = (globalThis as { window?: unknown }).window;
+    const savedFetch = globalThis.fetch;
+    (globalThis as { document?: unknown }).document = {
+      getElementById: () => null,
+      addEventListener: () => undefined,
+    };
+    (globalThis as { window?: unknown }).window = {
+      sessionStorage: { getItem: () => null, setItem: () => undefined },
+      setTimeout: () => 0,
+      clearTimeout: () => undefined,
+      devicePixelRatio: 1,
+    };
+    globalThis.fetch = (async (url: string, init: { method?: string; body?: unknown }) => {
+      calls.push({ url: String(url), init });
+      const body = String(url).includes("/v1/enrich/status")
+        ? '{"status":"running","progress":{"phase":"extract","processedChunks":1,"totalChunks":2}}'
+        : '{"jobId":"job-1","status":"running"}';
+      return { ok: true, status: 200, text: async () => body };
+    }) as unknown as typeof fetch;
+    try {
+      const api = new Function(
+        `return ${CLIENT_CORE.trim()}\n${CLIENT_DOCUMENTS}\nreturn { state: state, docStartGapEnrichment: docStartGapEnrichment, docStartDocEnrichment: docStartDocEnrichment };\n})();`,
+      )() as {
+        state: Record<string, unknown>;
+        docStartGapEnrichment: () => void;
+        docStartDocEnrichment: (doc: unknown) => void;
+      };
+      api.state.capabilities = { llm: { active: true } };
+
+      api.docStartGapEnrichment();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(calls[0]?.url).toBe("/v1/enrich");
+      expect(calls[0]?.init.method).toBe("POST");
+      expect(JSON.parse(String(calls[0]?.init.body))).toEqual({
+        scopeId: "scope:private",
+        concurrency: 2,
+      });
+
+      api.docStartDocEnrichment({ sourceUri: "upload://notes.md" });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const second = calls.filter((call) => call.url === "/v1/enrich")[1];
+      expect(JSON.parse(String(second?.init.body))).toEqual({
+        scopeId: "scope:private",
+        concurrency: 2,
+        sourceUri: "upload://notes.md",
+      });
+      // Polling goes through the status route with the job id it was given.
+      expect(calls.some((call) => call.url.startsWith("/v1/enrich/status?jobId="))).toBe(true);
+    } finally {
+      globalThis.fetch = savedFetch;
+      (globalThis as { document?: unknown }).document = savedDocument;
+      (globalThis as { window?: unknown }).window = savedWindow;
+    }
+  });
+
+  test("coverage maths stays honest about gaps, completion and unknown fields", () => {
+    const docs = evalClientModule<{
+      docTierStatus: (doc: unknown) => string;
+      docCoverageNumbers: (coverage: unknown) => Record<string, number | boolean>;
+    }>(CLIENT_DOCUMENTS, ["docTierStatus", "docCoverageNumbers"]);
+
+    expect(docs.docTierStatus({ enrichmentStatus: "tier_d" })).toBe("tier_d");
+    expect(docs.docTierStatus({ enrichmentStatus: "PARTIAL" })).toBe("partial");
+    expect(docs.docTierStatus({ enrichmentStatus: "embedded" })).toBe("embedded");
+    expect(docs.docTierStatus({ enrichmentStatus: "basic" })).toBe("basic");
+    expect(docs.docTierStatus({})).toBe("unknown");
+    expect(docs.docTierStatus(null)).toBe("unknown");
+
+    const gaps = docs.docCoverageNumbers({
+      totalDocuments: 10,
+      tierDDocuments: 4,
+      partialDocuments: 1,
+      embeddedDocuments: 3,
+      basicDocuments: 2,
+      unenrichedDocuments: 6,
+      totalChunks: 40,
+      enrichedChunks: 16,
+      graphComplete: false,
+    });
+    expect(gaps.total).toBe(10);
+    expect(gaps.tierD).toBe(4);
+    expect(gaps.unenriched).toBe(6);
+    expect(gaps.percent).toBe(40);
+    expect(gaps.graphComplete).toBe(false);
+
+    const complete = docs.docCoverageNumbers({
+      totalDocuments: 2,
+      tierDDocuments: 2,
+      unenrichedDocuments: 0,
+      totalChunks: 8,
+      enrichedChunks: 8,
+      graphComplete: true,
+    });
+    expect(complete.unenriched).toBe(0);
+    expect(complete.percent).toBe(100);
+    expect(complete.graphComplete).toBe(true);
+
+    // A daemon that omits unenrichedDocuments still gets an honest gap count.
+    const derived = docs.docCoverageNumbers({ totalDocuments: 5, tierDDocuments: 3 });
+    expect(derived.unenriched).toBe(2);
+  });
+});
+
 describe("client core helpers", () => {
   function installFakeDom(elements: Record<string, unknown> = {}): () => void {
     const global = globalThis as { document?: unknown };
@@ -774,13 +962,13 @@ describe("client core helpers", () => {
     return new Function(body)() as T;
   }
 
-  test("state defaults to documents/recall with empty caches", () => {
+  test("state defaults to graph/recall with empty caches", () => {
     const restore = installFakeDom();
     try {
       const core = evalCore<{
         state: Record<string, unknown>;
       }>(["state"]);
-      expect(core.state.view).toBe("documents");
+      expect(core.state.view).toBe("graph");
       expect(core.state.subview).toBe("recall");
       expect(core.state.coreGraph).toBeNull();
       expect(core.state.graph).toBeNull();
@@ -1386,6 +1574,7 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
     textContent: string;
     title: string;
     className: string;
+    disabled: boolean;
     attrs: Record<string, string>;
     handlers: Record<string, Array<() => void>>;
     children: FakeNode[];
@@ -1407,6 +1596,7 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
       textContent: "",
       title: "",
       className: "",
+      disabled: false,
       attrs: {},
       handlers: {},
       children: [],
@@ -1661,9 +1851,25 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
     }
   });
 
-  test("graph stats expose evidence, beliefs and connected entities", () => {
-    const host = fakeNode();
-    const restore = installDom({ "graph-stats": host });
+  test("graph stats populate the compact topbar counters and the More popover", () => {
+    const ids = [
+      "stat-documents",
+      "stat-entities",
+      "stat-relations",
+      "stat-pop-documents",
+      "stat-pop-evidence",
+      "stat-pop-beliefs",
+      "stat-pop-entities",
+      "stat-pop-relations",
+      "stat-pop-connected",
+      "stat-pop-communities",
+      "graph-tier-pill",
+      "graph-close-gaps-btn",
+      "graph-stats-tier",
+    ];
+    const dom: Record<string, FakeNode> = {};
+    for (const id of ids) dom[id] = fakeNode();
+    const restore = installDom(dom);
     try {
       const graph = evalWithCore<{
         renderGraphStats: (stats: unknown) => void;
@@ -1677,22 +1883,52 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
         connectedEntities: 5,
         communities: 2,
       });
-      const labels = host.children.map((card) => card.children[0]?.textContent ?? "");
-      expect(labels).toEqual([
-        "Documents",
-        "Evidence",
-        "Beliefs",
-        "Entities",
-        "Relations",
-        "Connected entities",
-        "Communities",
-      ]);
-      const values = host.children.map((card) => card.children[1]?.textContent ?? "");
-      expect(values).toEqual(["4", "9", "3", "7", "11", "5", "2"]);
+      // The three compact inline counters in the topbar.
+      expect(dom["stat-documents"]?.textContent).toBe("4");
+      expect(dom["stat-entities"]?.textContent).toBe("7");
+      expect(dom["stat-relations"]?.textContent).toBe("11");
+      // The full breakdown in the More popover.
+      expect(dom["stat-pop-documents"]?.textContent).toBe("4");
+      expect(dom["stat-pop-evidence"]?.textContent).toBe("9");
+      expect(dom["stat-pop-beliefs"]?.textContent).toBe("3");
+      expect(dom["stat-pop-entities"]?.textContent).toBe("7");
+      expect(dom["stat-pop-relations"]?.textContent).toBe("11");
+      expect(dom["stat-pop-connected"]?.textContent).toBe("5");
+      expect(dom["stat-pop-communities"]?.textContent).toBe("2");
 
+      // A daemon that omits counters renders an honest dash, never a zero.
       graph.renderGraphStats({ documents: 1 });
-      expect(host.children[1]?.children[1]?.textContent).toBe("—");
-      expect(host.children[5]?.children[1]?.textContent).toBe("—");
+      expect(dom["stat-pop-evidence"]?.textContent).toBe("—");
+      expect(dom["stat-pop-connected"]?.textContent).toBe("—");
+      expect(dom["graph-tier-pill"]?.textContent).toBe("Tier D status unknown");
+      expect(dom["graph-tier-pill"]?.attrs["data-state"]).toBe("unknown");
+      expect(dom["graph-close-gaps-btn"]?.hidden).toBe(true);
+
+      // Tier D gaps: pill + a compact orange Enrich gaps button.
+      graph.renderGraphStats({
+        documents: 4,
+        evidence: 9,
+        enrichedDocuments: 2,
+        unenrichedDocuments: 2,
+        graphComplete: false,
+      });
+      expect(dom["graph-tier-pill"]?.textContent).toBe("2 docs unenriched");
+      expect(dom["graph-tier-pill"]?.attrs["data-state"]).toBe("gaps");
+      expect(dom["graph-close-gaps-btn"]?.hidden).toBe(false);
+      expect(textOf(dom["graph-stats-tier"])).toContain("GRAPH READINESS (TIER D)");
+      expect(textOf(dom["graph-stats-tier"])).toContain("2 / 4 docs Tier D enriched (50%)");
+
+      // Complete: no gap button, crisp complete pill.
+      graph.renderGraphStats({
+        documents: 4,
+        evidence: 9,
+        enrichedDocuments: 4,
+        unenrichedDocuments: 0,
+        graphComplete: true,
+      });
+      expect(dom["graph-tier-pill"]?.textContent).toBe("Tier D complete");
+      expect(dom["graph-tier-pill"]?.attrs["data-state"]).toBe("complete");
+      expect(dom["graph-close-gaps-btn"]?.hidden).toBe(true);
     } finally {
       restore();
     }
@@ -1735,6 +1971,90 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
       graph.graphProvenanceSection(null);
       expect(provenance.hidden).toBe(true);
       expect(provenance.attrs["hidden"]).toBe("hidden");
+    } finally {
+      restore();
+    }
+  });
+
+  test("Tier D progress and coverage states render into the banner and the Graph pill", () => {
+    const dom: Record<string, FakeNode> = {
+      "docs-coverage-banner": fakeNode(),
+      "docs-coverage-title": fakeNode(),
+      "docs-coverage-percent": fakeNode(),
+      "docs-coverage-hint": fakeNode(),
+      "docs-close-gaps-btn": fakeNode({ hidden: true }),
+      "graph-tier-pill": fakeNode(),
+    };
+    const restore = installDom(dom);
+    try {
+      const api = evalWithCore<{
+        renderDocsCoverage: (coverage: unknown, error?: unknown) => void;
+        renderDocsCoverageProgress: (data: unknown, label?: string) => void;
+        renderGraphEnrichProgress: (data: unknown, label?: string) => void;
+      }>(
+        ["renderDocsCoverage", "renderDocsCoverageProgress", "renderGraphEnrichProgress"],
+        `${CLIENT_DOCUMENTS}\n${CLIENT_GRAPH}`,
+      );
+
+      // Gaps: exact counts, percentage and an actionable orange button.
+      api.renderDocsCoverage({
+        totalDocuments: 3,
+        tierDDocuments: 1,
+        partialDocuments: 0,
+        embeddedDocuments: 1,
+        basicDocuments: 1,
+        unenrichedDocuments: 2,
+        totalChunks: 6,
+        enrichedChunks: 2,
+        graphComplete: false,
+      });
+      expect(dom["docs-coverage-banner"]?.attrs["data-state"]).toBe("gaps");
+      expect(dom["docs-coverage-title"]?.textContent).toBe(
+        "Tier D coverage: 1 / 3 documents (33%) · 2 documents still embedded/basic",
+      );
+      expect(dom["docs-coverage-percent"]?.textContent).toBe("33%");
+      expect(dom["docs-close-gaps-btn"]?.hidden).toBe(false);
+      expect(dom["docs-close-gaps-btn"]?.textContent).toBe("Close Tier D gaps (2 docs)");
+      expect(dom["docs-close-gaps-btn"]?.title).toContain("CORTEX_INGEST_MODEL");
+
+      // Complete: crisp green-ready copy and no gap button.
+      api.renderDocsCoverage({
+        totalDocuments: 2,
+        tierDDocuments: 2,
+        unenrichedDocuments: 0,
+        totalChunks: 4,
+        enrichedChunks: 4,
+        graphComplete: true,
+      });
+      expect(dom["docs-coverage-banner"]?.attrs["data-state"]).toBe("complete");
+      expect(dom["docs-coverage-title"]?.textContent).toBe(
+        "Graph complete · Tier D (2/2 documents LLM-analyzed)",
+      );
+      expect(dom["docs-close-gaps-btn"]?.hidden).toBe(true);
+
+      // A daemon without coverage must not pretend the graph is complete.
+      api.renderDocsCoverage(null);
+      expect(dom["docs-coverage-banner"]?.attrs["data-state"]).toBe("unknown");
+      expect(dom["docs-coverage-title"]?.textContent).toBe(
+        "Tier D coverage unavailable on this daemon",
+      );
+
+      // Live job progress lands in the banner and the Graph HUD pill.
+      api.renderDocsCoverageProgress(
+        { phase: "extract", processedChunks: 4, totalChunks: 10 },
+        "Extracting chunks · 4/10",
+      );
+      expect(dom["docs-coverage-banner"]?.attrs["data-state"]).toBe("running");
+      expect(dom["docs-coverage-title"]?.textContent).toContain("Tier D enrichment running");
+      expect(dom["docs-coverage-title"]?.textContent).toContain("Extracting chunks · 4/10");
+      expect(dom["docs-coverage-percent"]?.textContent).toBe("LIVE");
+      expect(dom["docs-close-gaps-btn"]?.disabled).toBe(true);
+
+      api.renderGraphEnrichProgress(
+        { phase: "extract", processedChunks: 4, totalChunks: 10 },
+        "Extracting chunks · 4/10",
+      );
+      expect(dom["graph-tier-pill"]?.textContent).toBe("Enriching · Extracting chunks · 4/10");
     } finally {
       restore();
     }
@@ -1788,5 +2108,341 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
     } finally {
       restore();
     }
+  });
+});
+
+describe("Inspector UX review regressions", () => {
+  interface FakeNode {
+    value: string;
+    hidden: boolean;
+    disabled: boolean;
+    textContent: string;
+    title: string;
+    id: string;
+    className: string;
+    style: Record<string, string>;
+    attrs: Record<string, string>;
+    handlers: Record<string, Array<() => void>>;
+    children: FakeNode[];
+    firstChild: FakeNode | null;
+    classList: { toggle: (name: string, active: boolean) => void };
+    addEventListener: (name: string, handler: () => void) => void;
+    setAttribute: (name: string, value: string) => void;
+    removeAttribute: (name: string) => void;
+    appendChild: (child: FakeNode) => FakeNode;
+    removeChild: (child: FakeNode) => void;
+    querySelectorAll: () => FakeNode[];
+  }
+
+  function fakeNode(seed: Partial<FakeNode> = {}): FakeNode {
+    const node: FakeNode = {
+      value: "",
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      title: "",
+      id: "",
+      className: "",
+      style: {},
+      attrs: {},
+      handlers: {},
+      children: [],
+      firstChild: null,
+      classList: { toggle() {} },
+      addEventListener(name: string, handler: () => void) {
+        node.handlers[name] = [...(node.handlers[name] ?? []), handler];
+      },
+      setAttribute(name: string, value: string) {
+        node.attrs[name] = String(value);
+      },
+      removeAttribute(name: string) {
+        delete node.attrs[name];
+      },
+      appendChild(child: FakeNode) {
+        node.children.push(child);
+        node.firstChild = node.children[0] ?? null;
+        return child;
+      },
+      removeChild(child: FakeNode) {
+        node.children = node.children.filter((entry) => entry !== child);
+        node.firstChild = node.children[0] ?? null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+      ...seed,
+    };
+    return node;
+  }
+
+  function installDom(
+    elements: Record<string, FakeNode>,
+    selectors: Record<string, FakeNode | null> = {},
+  ): () => void {
+    const global = globalThis as { document?: unknown };
+    const saved = global.document;
+    global.document = {
+      getElementById: (id: string) => elements[id] ?? null,
+      querySelector: (selector: string) => selectors[selector] ?? null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      activeElement: null,
+      createElement: () => fakeNode(),
+    };
+    return () => {
+      global.document = saved;
+    };
+  }
+
+  function evalWithCore<T>(names: string[], source = ""): T {
+    const picks = names.map((name) => `${name}: ${name}`).join(", ");
+    const body = `return ${CLIENT_CORE.trim()}\n${source}\nreturn { ${picks} };\n})();`;
+    return new Function(body)() as T;
+  }
+
+  function textOf(node: FakeNode | null | undefined): string {
+    if (!node) return "";
+    return [node.textContent, ...node.children.map((child) => textOf(child))].join(" ");
+  }
+
+  function statsDom(): Record<string, FakeNode> {
+    const dom: Record<string, FakeNode> = {};
+    for (const id of [
+      "stat-documents",
+      "stat-entities",
+      "stat-relations",
+      "stat-pop-documents",
+      "stat-pop-evidence",
+      "stat-pop-beliefs",
+      "stat-pop-entities",
+      "stat-pop-relations",
+      "stat-pop-connected",
+      "stat-pop-communities",
+      "graph-tier-pill",
+      "graph-stats-tier",
+    ]) {
+      dom[id] = fakeNode();
+    }
+    dom["graph-close-gaps-btn"] = fakeNode({ hidden: true });
+    dom["status-pill"] = fakeNode();
+    dom["status-label"] = fakeNode();
+    return dom;
+  }
+
+  test("refreshGraphStatsSummary keeps the top-level communities counter", async () => {
+    const dom = statsDom();
+    const restore = installDom(dom);
+    const savedFetch = globalThis.fetch;
+    globalThis.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          stats: {
+            documents: 2,
+            evidence: 4,
+            beliefs: 1,
+            entities: 3,
+            relations: 2,
+            connectedEntities: 2,
+          },
+          communities: 5,
+        }),
+    })) as unknown as typeof fetch;
+    try {
+      const graph = evalWithCore<{ refreshGraphStatsSummary: () => void }>(
+        ["refreshGraphStatsSummary"],
+        CLIENT_GRAPH,
+      );
+      graph.refreshGraphStatsSummary();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(dom["stat-documents"]?.textContent).toBe("2");
+      // /v1/graph/core reports communities next to stats — a quiet refresh must
+      // not blank the More popover row back to a dash.
+      expect(dom["stat-pop-communities"]?.textContent).toBe("5");
+      expect(dom["stat-pop-communities"]?.textContent).not.toBe("—");
+    } finally {
+      globalThis.fetch = savedFetch;
+      restore();
+    }
+  });
+
+  test("an empty modern scope says No documents yet, not an old-daemon warning", () => {
+    const dom = statsDom();
+    const restore = installDom(dom);
+    try {
+      const graph = evalWithCore<{ renderGraphStats: (stats: unknown) => void }>(
+        ["renderGraphStats"],
+        CLIENT_GRAPH,
+      );
+
+      graph.renderGraphStats({ documents: 0, enrichedDocuments: 0, graphComplete: false });
+      expect(dom["graph-tier-pill"]?.textContent).toBe("No documents yet");
+      expect(dom["graph-tier-pill"]?.attrs["data-state"]).toBe("empty");
+      expect(dom["graph-close-gaps-btn"]?.hidden).toBe(true);
+      expect(textOf(dom["graph-stats-tier"])).toContain("No documents yet");
+      expect(textOf(dom["graph-stats-tier"])).not.toContain("does not report enrichment coverage");
+
+      // A genuinely older daemon: no coverage fields at all → unknown copy.
+      graph.renderGraphStats({ documents: 1 });
+      expect(dom["graph-tier-pill"]?.textContent).toBe("Tier D status unknown");
+      expect(dom["graph-tier-pill"]?.attrs["data-state"]).toBe("unknown");
+      expect(textOf(dom["graph-stats-tier"])).toContain("does not report enrichment coverage yet");
+    } finally {
+      restore();
+    }
+  });
+
+  test("an active enrichment run disables both gap actions and advances the coverage bar", async () => {
+    const dom = statsDom();
+    dom["docs-coverage-banner"] = fakeNode();
+    dom["docs-coverage-title"] = fakeNode();
+    dom["docs-coverage-percent"] = fakeNode();
+    dom["docs-coverage-hint"] = fakeNode();
+    dom["docs-coverage-bar"] = fakeNode();
+    dom["docs-coverage-bar-fill"] = fakeNode();
+    dom["docs-close-gaps-btn"] = fakeNode({ hidden: true });
+    const restore = installDom(dom);
+    const savedFetch = globalThis.fetch;
+    const calls: string[] = [];
+    globalThis.fetch = (async (url: string) => {
+      calls.push(String(url));
+      return { ok: true, status: 200, text: async () => "{}" };
+    }) as unknown as typeof fetch;
+    const findPopAction = (): FakeNode | undefined =>
+      dom["graph-stats-tier"]?.children.find((child) => child.id === "stat-pop-enrich-btn");
+    try {
+      const api = evalWithCore<{
+        state: { capabilities: unknown };
+        renderGraphStats: (stats: unknown) => void;
+        renderGraphEnrichProgress: (data: unknown, label?: string) => void;
+        renderDocsCoverageProgress: (data: unknown, label?: string) => void;
+        graphStartGapsEnrichment: () => void;
+      }>(
+        [
+          "state",
+          "renderGraphStats",
+          "renderGraphEnrichProgress",
+          "renderDocsCoverageProgress",
+          "graphStartGapsEnrichment",
+        ],
+        `${CLIENT_DOCUMENTS}\n${CLIENT_GRAPH}`,
+      );
+      api.state.capabilities = { llm: { active: true } };
+      const gaps = {
+        documents: 4,
+        evidence: 9,
+        enrichedDocuments: 2,
+        unenrichedDocuments: 2,
+        graphComplete: false,
+      };
+
+      // Idle with gaps: both actions are live and clickable.
+      api.renderGraphStats(gaps);
+      expect(dom["graph-close-gaps-btn"]?.hidden).toBe(false);
+      expect(dom["graph-close-gaps-btn"]?.disabled).toBe(false);
+      expect(findPopAction()?.disabled).toBe(false);
+
+      // A running job disables the HUD action, the More-popover action and
+      // the Documents gap action — a second click cannot start a second poll.
+      api.renderGraphEnrichProgress(
+        { phase: "extract", processedChunks: 5, totalChunks: 10 },
+        "Extracting chunks · 5/10",
+      );
+      expect(dom["graph-close-gaps-btn"]?.disabled).toBe(true);
+      expect(dom["graph-close-gaps-btn"]?.attrs["aria-busy"]).toBe("true");
+      expect(dom["graph-close-gaps-btn"]?.title).toContain("already running");
+      // The popover is rebuilt on every counter refresh; the busy state holds.
+      api.renderGraphStats(gaps);
+      expect(findPopAction()?.disabled).toBe(true);
+      expect(findPopAction()?.attrs["aria-busy"]).toBe("true");
+
+      api.graphStartGapsEnrichment();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(calls.filter((url) => url === "/v1/enrich")).toHaveLength(0);
+
+      // The coverage bar advances live instead of sitting at zero.
+      api.renderDocsCoverageProgress(
+        { phase: "extract", processedChunks: 3, totalChunks: 12 },
+        "Extracting chunks · 3/12",
+      );
+      expect(dom["docs-coverage-banner"]?.attrs["data-state"]).toBe("running");
+      expect(dom["docs-coverage-bar-fill"]?.style.width).toBe("25%");
+      expect(dom["docs-coverage-bar"]?.attrs["aria-valuenow"]).toBe("25");
+      expect(dom["docs-close-gaps-btn"]?.disabled).toBe(true);
+      api.renderDocsCoverageProgress(
+        { phase: "extract", processedChunks: 12, totalChunks: 12 },
+        "Extracting chunks · 12/12",
+      );
+      expect(dom["docs-coverage-bar-fill"]?.style.width).toBe("100%");
+      expect(dom["docs-coverage-bar"]?.attrs["aria-valuenow"]).toBe("100");
+
+      // The job settles: the buttons come back cleanly.
+      api.renderGraphEnrichProgress(
+        { status: "done", processedChunks: 10, totalChunks: 10 },
+        "Enrichment complete",
+      );
+      expect(dom["graph-close-gaps-btn"]?.disabled).toBe(false);
+      expect(dom["graph-close-gaps-btn"]?.attrs["aria-busy"]).toBeUndefined();
+      api.renderGraphStats(gaps);
+      expect(findPopAction()?.disabled).toBe(false);
+    } finally {
+      globalThis.fetch = savedFetch;
+      restore();
+    }
+  });
+
+  test("opening the inspector flags the shell so the zoom controls shift clear", () => {
+    const toggles: Array<[string, boolean]> = [];
+    const shell = fakeNode({
+      classList: {
+        toggle(name: string, active: boolean) {
+          toggles.push([name, active]);
+        },
+      },
+    });
+    const aside = fakeNode();
+    const restore = installDom({ "graph-inspector": aside }, { ".graph-shell": shell });
+    try {
+      const graph = evalWithCore<{ graphSetInspectorOpen: (open: boolean) => void }>(
+        ["graphSetInspectorOpen"],
+        CLIENT_GRAPH,
+      );
+      graph.graphSetInspectorOpen(true);
+      expect(aside.attrs["data-open"]).toBe("true");
+      expect(toggles).toContainEqual(["has-inspector-open", true]);
+      graph.graphSetInspectorOpen(false);
+      expect(aside.attrs["data-open"]).toBe("false");
+      expect(toggles).toContainEqual(["has-inspector-open", false]);
+    } finally {
+      restore();
+    }
+  });
+
+  test("the topbar stays one flex row and the graph view fills the leftover height", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-ux-review-css" });
+
+    // One-row flex topbar with nowrap counters and side controls.
+    expect(html).toContain(".topbar {\n  position: sticky; top: 0; z-index: 30;\n  display: flex; flex-wrap: wrap; align-items: center;");
+    expect(html).toContain("gap: 6px 10px; min-height: var(--topbar-h);");
+    expect(html).toContain("display: flex; flex-wrap: nowrap; flex-shrink: 0;");
+    expect(html).toContain("padding: 4px 8px; border: 1px solid var(--line);");
+    expect(html).not.toContain("grid-template-columns: auto auto minmax(0, 1fr) auto");
+    // Medium widths tighten, narrow widths move the counters to their own strip.
+    expect(html).toContain("  #stack-router-badge { display: none; }");
+    expect(html).toContain("order: 4; flex: 0 0 100%; flex-basis: 100%;");
+    expect(html).toContain("border-top: 1px solid var(--line); padding-top: 6px;");
+
+    // The graph view is a flex column: the canvas takes exactly what is left.
+    expect(html).toContain("body.is-graph-view { display: flex; flex-direction: column; }");
+    expect(html).toContain("body.is-graph-view .topbar { flex: 0 0 auto; }");
+    expect(html).toContain("flex: 1 1 0%; min-height: 0; height: auto;");
+    expect(html).not.toContain("calc(100dvh - var(--topbar-h))");
+
+    // Zoom controls shift clear of the open drawer, and stay reachable on mobile.
+    expect(html).toContain("transition: right 160ms ease, bottom 160ms ease;");
+    expect(html).toContain('body.is-graph-view .graph-shell:has(.inspector[data-open="true"]) .graph-zoom,');
+    expect(html).toContain("body.is-graph-view .graph-shell.has-inspector-open .graph-zoom {\n  right: 382px;\n}");
+    expect(html).toContain("bottom: calc(48vh + 20px); z-index: 13;");
   });
 });

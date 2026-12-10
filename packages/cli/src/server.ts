@@ -1043,11 +1043,13 @@ export function listDocumentsFromPayload(payload: JsonObject, ctx: CortexHttpCon
   );
   const query = pickString(payload, ["query", "q"]);
   const sourceType = pickString(payload, ["sourceType", "source_type"]);
+  const enrichment = pickString(payload, ["enrichment", "tier"]);
   const limit = pickNumber(payload, ["limit"]);
   const offset = pickNumber(payload, ["offset"]);
   const result = engine.listDocuments(scopeId, {
     ...(query ? { query } : {}),
     ...(sourceType ? { sourceType } : {}),
+    ...(enrichment ? { enrichment } : {}),
     ...(limit !== undefined ? { limit } : {}),
     ...(offset !== undefined ? { offset } : {}),
   });
@@ -2883,6 +2885,8 @@ export interface EnrichJob {
   status: BackgroundJobStatus;
   mode: "full" | "communities";
   concurrency: number;
+  /** Targeted gap-closing request: only these documents were queued. */
+  sourceUris?: string[];
   progress?: GraphEnrichmentProgress;
   error?: string;
   startedAt: number;
@@ -2990,6 +2994,9 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
     firstDefined(payload, ["scope", "scopeId", "scope_id"]),
     ctx.options?.defaultScopeId,
   );
+  // Parse and validate the targeted source list *before* the running-job check,
+  // so a malformed/oversized request is rejected even while a job is active.
+  const sourceUris = normalizeTargetSourceUris(payload);
   const running = activeEnrichJob(scopeId);
   if (running) {
     return {
@@ -3001,6 +3008,8 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
         concurrency: running.concurrency,
         status: running.status,
         alreadyRunning: true,
+        // The caller must be able to tell a scope-wide run from a targeted one.
+        ...(running.sourceUris ? { sourceUris: running.sourceUris } : {}),
       },
     };
   }
@@ -3025,6 +3034,7 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
     status: "running",
     mode,
     concurrency,
+    ...(sourceUris.length > 0 ? { sourceUris } : {}),
     startedAt: Date.now(),
   };
   rememberBackgroundJob(ENRICH_JOBS, job);
@@ -3037,6 +3047,7 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
     concurrency,
     chunksPerCall,
     mode,
+    ...(sourceUris.length > 0 ? { sourceUris } : {}),
     // Embedding pool the engine actually runs with: derived from the same
     // `createModelsFromEnv` summary, so enrichment fans out exactly as wide.
     ...(typeof ctx.options?.capabilities?.embeddings.concurrency === "number"
@@ -3070,10 +3081,53 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
       scopeId,
       concurrency,
       mode,
+      ...(sourceUris.length > 0 ? { sourceUris } : {}),
       status: "running",
       startedAt: job.startedAt,
     },
   };
+}
+
+/**
+ * Normalizes a targeted enrichment request into a bounded `sourceUris` list.
+ *
+ * `sourceUri`/`source_uri` is always exactly one element and `sourceUris`/
+ * `source_uris` is an array of trimmed, non-empty, deduplicated entries. Values
+ * are never split on commas: `upload://notes, part 2.md` is one valid filename.
+ * More than {@link MAX_ENRICH_TARGET_SOURCES} distinct sources is a caller
+ * error instead of a silent truncation that would look like success.
+ */
+const MAX_ENRICH_TARGET_SOURCES = 200;
+
+function normalizeTargetSourceUris(payload: JsonObject): string[] {
+  const values: string[] = [];
+  const single = firstDefined(payload, ["sourceUri", "source_uri"]);
+  if (typeof single === "string" && single.trim().length > 0) values.push(single);
+  const list = firstDefined(payload, ["sourceUris", "source_uris"]);
+  if (Array.isArray(list)) {
+    for (const entry of list) {
+      if (typeof entry === "string" && entry.trim().length > 0) values.push(entry);
+    }
+  } else if (typeof list === "string" && list.trim().length > 0) {
+    // A bare string is one source document, never a comma-separated list.
+    values.push(list);
+  }
+
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of values) {
+    const trimmed = entry.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  if (out.length > MAX_ENRICH_TARGET_SOURCES) {
+    throw new CortexError(
+      "invalid_request",
+      `sourceUris supports at most ${MAX_ENRICH_TARGET_SOURCES} items`,
+    );
+  }
+  return out;
 }
 
 /** Current SQLite counts that tell an operator how far enrichment got. */
@@ -3085,6 +3139,20 @@ function enrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
       return 0;
     }
   };
+  // The denominator is counted straight off `evidence` — the same predicate
+  // `enrichmentProgress()` uses — so a legacy database without the additive
+  // `enrichment_state` table still reports an honest active/unenriched count.
+  const activeEvidence = count(
+    "SELECT COUNT(*) AS n FROM evidence WHERE scope_id = ? AND status = 'active' AND expired_at IS NULL",
+  );
+  let enrichedEvidence = 0;
+  try {
+    const progress = engine.enrichmentStore.enrichmentProgress(scopeId);
+    enrichedEvidence = Math.max(0, Number(progress.enrichedEvidence ?? 0));
+  } catch {
+    // A database without the enrichment tables reports zeros, never throws.
+  }
+  enrichedEvidence = Math.min(activeEvidence, enrichedEvidence);
   return {
     entities: count(
       "SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND kind IS NOT NULL AND kind <> ''",
@@ -3101,6 +3169,11 @@ function enrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
     ),
     tripleVectors: count("SELECT COUNT(*) AS n FROM triple_vectors WHERE scope_id = ?"),
     synonymEdges: count("SELECT COUNT(*) AS n FROM synonym_edges WHERE scope_id = ?"),
+    // Tier D coverage: how much of the scope the LLM layer has actually seen.
+    activeEvidence,
+    enrichedEvidence,
+    unenrichedEvidence: Math.max(0, activeEvidence - enrichedEvidence),
+    graphComplete: activeEvidence > 0 && enrichedEvidence >= activeEvidence,
   };
 }
 
@@ -3148,6 +3221,7 @@ function enrichStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
       status: job.status,
       mode: job.mode,
       concurrency: job.concurrency,
+      ...(job.sourceUris && job.sourceUris.length > 0 ? { sourceUris: job.sourceUris } : {}),
       ...(job.progress ? { progress: job.progress } : {}),
       ...(job.error ? { error: job.error } : {}),
       startedAt: job.startedAt,
@@ -3846,6 +3920,8 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
             "query",
             "sourceType",
             "source_type",
+            "enrichment",
+            "tier",
             "limit",
             "offset",
           ]),

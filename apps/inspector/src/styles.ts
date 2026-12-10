@@ -21,6 +21,7 @@ export const INSPECTOR_CSS = `
   --danger: #ef4444;
   --radius: 10px;
   --radius-sm: 6px;
+  --topbar-h: 58px;
   --shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
   --sans: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -55,29 +56,31 @@ a:hover, a:focus-visible { text-decoration: underline; }
 .skip-link:focus { top: 14px; }
 
 /* ---------- header ---------- */
+/* One flex row: brand, nav, compact counters, side controls. Everything is
+   nowrap and shrink-proof so the bar never stacks into narrow columns. */
 .topbar {
   position: sticky; top: 0; z-index: 30;
-  display: grid; grid-template-columns: auto 1fr auto;
-  gap: 14px 20px; align-items: center;
-  padding: 10px clamp(16px, 3vw, 32px);
+  display: flex; flex-wrap: wrap; align-items: center;
+  gap: 6px 10px; min-height: var(--topbar-h);
+  padding: 6px clamp(14px, 2vw, 24px);
   border-bottom: 1px solid var(--line);
   background: rgba(12, 12, 13, 0.88);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
 }
-.brand { display: flex; align-items: center; min-width: 0; }
-.brand__logo { display: block; height: 26px; width: auto; max-width: 100%; }
+.brand { display: flex; align-items: center; flex: 0 0 auto; min-width: 0; }
+.brand__logo { display: block; height: 24px; width: auto; max-width: 100%; }
 .nav {
-  justify-self: center;
+  flex: 0 0 auto;
   display: flex; align-items: center; gap: 2px;
-  padding: 4px; border: 1px solid var(--line);
+  padding: 3px; border: 1px solid var(--line);
   border-radius: 9999px; background: var(--surface);
-  max-width: 100%; overflow-x: auto;
+  max-width: 100%; overflow-x: auto; white-space: nowrap;
 }
 .nav__item {
   appearance: none; border: 0; background: transparent;
-  color: var(--ink-dim); font: 500 13.5px/1 var(--sans);
-  padding: 9px 16px; border-radius: 9999px; cursor: pointer;
+  color: var(--ink-dim); font: 500 13px/1 var(--sans);
+  padding: 7px 12px; border-radius: 9999px; cursor: pointer;
   white-space: nowrap;
   transition: color 140ms ease, background 140ms ease;
 }
@@ -85,32 +88,93 @@ a:hover, a:focus-visible { text-decoration: underline; }
 .nav__item[aria-selected="true"] { background: var(--accent); color: var(--accent-ink); }
 .nav__advanced {
   appearance: none; background: transparent; border: 1px solid var(--line);
-  color: var(--ink-dim); font: 500 12.5px/1 var(--sans);
-  padding: 8px 13px; border-radius: 9999px; cursor: pointer;
+  color: var(--ink-dim); font: 500 12px/1 var(--sans);
+  padding: 6px 10px; border-radius: 9999px; cursor: pointer;
   white-space: nowrap; transition: color 140ms ease, border-color 140ms ease;
 }
 .nav__advanced:hover { color: var(--ink); border-color: var(--line-strong); }
 .nav__advanced[aria-selected="true"] { color: var(--ink); border-color: var(--line-strong); background: var(--surface-2); }
-.topbar__side { justify-self: end; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; row-gap: 8px; min-width: 0; }
+.topbar__side {
+  display: flex; flex-wrap: nowrap; align-items: center;
+  gap: 8px; margin-left: auto; min-width: 0;
+  white-space: nowrap; justify-content: flex-end;
+}
+
+/* ---------- compact topbar graph stats + More popover ---------- */
+.topbar-stats {
+  position: relative; flex: 0 0 auto;
+  display: flex; flex-wrap: nowrap; flex-shrink: 0;
+  align-items: center; gap: 6px; min-width: 0;
+  white-space: nowrap;
+}
+.stat-compact {
+  display: inline-flex; align-items: baseline; gap: 4px;
+  padding: 4px 8px; border: 1px solid var(--line);
+  border-radius: 9999px; background: var(--surface);
+  white-space: nowrap; min-width: 0; font-size: 11.5px;
+}
+.stat-compact .stat__label {
+  font-size: 9.5px; font-weight: 500; letter-spacing: 0.05em;
+  text-transform: uppercase; color: var(--muted);
+}
+.stat-compact .stat__value {
+  margin: 0; font-size: 11.5px; font-weight: 600; letter-spacing: -0.01em;
+  color: var(--ink); font-variant-numeric: tabular-nums;
+}
+.stats-more {
+  appearance: none; border: 1px solid var(--line); background: var(--surface);
+  color: var(--ink-dim); cursor: pointer; white-space: nowrap;
+  font: 500 11px/1 var(--sans); padding: 5px 9px; border-radius: 9999px;
+  transition: color 140ms ease, border-color 140ms ease;
+}
+.stats-more:hover { color: var(--ink); border-color: var(--line-strong); }
+.stats-more[aria-expanded="true"] { color: var(--ink); border-color: var(--line-strong); background: var(--surface-2); }
+.stats-popover {
+  position: absolute; top: calc(100% + 8px); left: 0; z-index: 45;
+  width: min(430px, calc(100vw - 32px));
+  display: flex; flex-direction: column; gap: 12px;
+  padding: 14px; border: 1px solid var(--line-strong);
+  border-radius: var(--radius); background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.stats-popover__grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px; background: var(--line);
+  border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden;
+}
+.stats-popover .stat { background: var(--surface); padding: 9px 11px; }
+.stats-popover .stat__label { font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.stats-popover .stat__value {
+  margin-top: 2px; font-size: 15px; font-weight: 600; letter-spacing: -0.015em;
+  color: var(--ink); font-variant-numeric: tabular-nums; word-break: break-word;
+}
+.stats-popover__tier { display: flex; flex-direction: column; gap: 4px; border-top: 1px solid var(--line); padding-top: 12px; }
+.stats-popover__tier .eyebrow { margin: 0; }
+.stats-popover__tier p { margin: 0; }
+.stats-popover__tier .btn { align-self: flex-start; margin-top: 6px; }
 .scope-select {
-  appearance: none; max-width: 210px; min-width: 120px;
+  appearance: none; max-width: 180px; min-width: 118px;
   border: 1px solid var(--line-strong); border-radius: var(--radius-sm);
   background: var(--surface-2); color: var(--ink);
-  font: 500 12.5px/1.2 var(--sans); padding: 8px 26px 8px 10px;
+  font: 500 12px/1.2 var(--sans); padding: 7px 24px 7px 9px;
   background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
     linear-gradient(135deg, var(--muted) 50%, transparent 50%);
-  background-position: calc(100% - 14px) 52%, calc(100% - 10px) 52%;
+  background-position: calc(100% - 13px) 52%, calc(100% - 9px) 52%;
   background-size: 4px 4px, 4px 4px;
   background-repeat: no-repeat;
 }
 .scope-select:hover { border-color: var(--muted); }
 .status {
-  display: inline-flex; align-items: center; gap: 7px;
-  padding: 7px 11px; border: 1px solid var(--line);
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 10px; border: 1px solid var(--line);
   border-radius: 9999px; background: var(--surface);
-  font-size: 12px; font-weight: 500; color: var(--muted);
-  white-space: nowrap;
+  font-size: 11.5px; font-weight: 500; color: var(--muted);
+  white-space: nowrap; flex: 0 1 auto; min-width: 0;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis;
 }
+/* A long "CONNECTED · version · driver" label must compress instead of
+   pushing the topbar onto a second row. */
+#status-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .status__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); flex: none; }
 .status[data-state="online"] { color: var(--ink-dim); border-color: var(--line-strong); }
 .status[data-state="online"] .status__dot { background: var(--ink-dim); }
@@ -121,10 +185,10 @@ a:hover, a:focus-visible { text-decoration: underline; }
 
 /* ---------- stack lights + enrichment drawer ---------- */
 .stack-lights {
-  appearance: none; display: inline-flex; align-items: center; gap: 10px;
-  padding: 6px 10px; border: 1px solid var(--line); border-radius: 9999px;
+  appearance: none; display: inline-flex; align-items: center; gap: 8px;
+  padding: 5px 9px; border: 1px solid var(--line); border-radius: 9999px;
   background: var(--surface); color: var(--muted); cursor: pointer;
-  font: 500 11px/1 var(--sans); white-space: nowrap;
+  font: 500 10.5px/1 var(--sans); white-space: nowrap;
   transition: border-color 140ms ease, color 140ms ease;
 }
 .stack-lights:hover { border-color: var(--line-strong); color: var(--ink-dim); }
@@ -326,6 +390,32 @@ select.input {
 .gh-row__body { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 200px; }
 .gh-row__name { font-size: 13px; font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gh-row__meta { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.coverage-banner {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 14px 16px; border: 1px solid var(--line);
+  border-radius: var(--radius); background: var(--surface-2);
+}
+.coverage-banner[data-state="complete"] { border-color: rgba(34, 197, 94, 0.35); }
+.coverage-banner[data-state="gaps"] { border-color: rgba(249, 115, 22, 0.4); }
+.coverage-banner[data-state="running"] { border-color: rgba(249, 115, 22, 0.55); }
+.coverage-banner__head {
+  display: flex; flex-wrap: wrap; gap: 8px 14px;
+  align-items: flex-start; justify-content: space-between;
+}
+.coverage-banner__head .eyebrow { margin: 0; }
+.coverage-banner__title { margin: 2px 0 0; font-size: 13.5px; font-weight: 600; color: var(--ink); }
+.coverage-banner__note { margin: 0; max-width: 84ch; }
+.coverage-banner__percent {
+  font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums;
+  color: var(--muted); white-space: nowrap;
+}
+.coverage-banner__percent[data-state="complete"] { color: #86efac; }
+.coverage-banner__percent[data-state="gaps"] { color: #fdba74; }
+.coverage-banner__percent[data-state="running"] { color: var(--accent-hover); }
+.coverage-banner__bar { height: 8px; }
+.coverage-banner[data-state="complete"] .progress__bar { background: #22c55e; }
+.coverage-banner__actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.coverage-banner__actions .small { min-height: 1em; }
 
 /* ---------- tables & pills ---------- */
 .table-wrap, #docs-table-host, #keys-list { overflow-x: auto; }
@@ -358,6 +448,12 @@ select.input {
 .badge[data-standing="contested"] { color: #fdba74; border-color: rgba(249, 115, 22, 0.45); background: rgba(249, 115, 22, 0.1); }
 .badge[data-standing="superseded"] { color: var(--muted); }
 .badge[data-standing="retracted"] { color: #fca5a5; border-color: rgba(239, 68, 68, 0.4); text-decoration: line-through; }
+.badge--tier { border-color: var(--line-strong); font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.04em; }
+.badge--tier[data-tier="tier_d"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.badge--tier[data-tier="partial"] { color: #fdba74; border-color: rgba(249, 115, 22, 0.45); border-style: dashed; background: rgba(249, 115, 22, 0.1); }
+.badge--tier[data-tier="embedded"] { color: var(--ink-dim); border-color: var(--line-strong); background: var(--surface-2); }
+.badge--tier[data-tier="basic"] { color: var(--muted); border-style: dashed; background: transparent; }
+.badge--tier[data-tier="unknown"] { color: var(--muted); border-style: dashed; background: transparent; }
 
 /* ---------- graph ---------- */
 .stats-strip {
@@ -395,7 +491,103 @@ select.input {
   background: radial-gradient(circle at 50% 45%, #121214 0%, var(--bg) 72%);
 }
 #graph-canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
-#graph-canvas:active { cursor: grabbing; }
+
+/* Floating graph HUD: the graph flows edge-to-edge underneath. */
+.graph-hud {
+  position: absolute; top: 14px; left: 16px; right: 16px; z-index: 10;
+  display: flex; flex-wrap: wrap; gap: 8px 12px;
+  align-items: flex-start; justify-content: space-between;
+  pointer-events: none;
+}
+.graph-hud__group {
+  display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center;
+  pointer-events: auto; padding: 8px 10px;
+  border: 1px solid var(--line-strong); border-radius: 9999px;
+  background: rgba(12, 12, 13, 0.82);
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  min-width: 0;
+}
+.graph-hud__group--main { border-radius: var(--radius); }
+.graph-hud__group--tier { border-radius: 9999px; padding: 6px 10px; }
+.graph-hud .search-wrap { flex: 1 1 200px; max-width: 320px; min-width: 150px; }
+.graph-hud .field--inline .field__label { font-size: 10.5px; }
+.graph-hud .btn { padding: 7px 11px; font-size: 12px; }
+.tier-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 9px; border-radius: 9999px;
+  border: 1px solid var(--line); background: var(--surface);
+  color: var(--muted); font: 500 11px/1 var(--sans); white-space: nowrap;
+}
+.tier-pill::before {
+  content: ""; width: 6px; height: 6px; border-radius: 50%;
+  background: #52525b; flex: none;
+}
+.tier-pill[data-state="complete"] { color: var(--ink-dim); border-color: rgba(34, 197, 94, 0.4); }
+.tier-pill[data-state="complete"]::before { background: #22c55e; }
+.tier-pill[data-state="gaps"] { color: #fdba74; border-color: rgba(249, 115, 22, 0.45); background: rgba(249, 115, 22, 0.1); }
+.tier-pill[data-state="gaps"]::before { background: var(--accent); }
+
+/* Prominent empty-graph call to action. */
+.graph-empty-cta {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  z-index: 8; width: min(460px, calc(100vw - 48px));
+  display: flex; flex-direction: column; gap: 10px; align-items: flex-start;
+  padding: 22px; border: 1px solid var(--line-strong);
+  border-radius: var(--radius); background: rgba(19, 19, 21, 0.95);
+  box-shadow: var(--shadow);
+}
+.graph-empty-cta__title { margin: 0; font-size: 1.05rem; font-weight: 600; letter-spacing: -0.015em; }
+.graph-empty-cta__text { margin: 0; font-size: 13px; line-height: 1.6; color: var(--ink-dim); }
+.graph-empty-cta .actions { width: 100%; }
+
+/* Full-screen Graph: the canvas owns the whole viewport edge-to-edge. The
+   viewport is a flex column so #view-graph always gets exactly the space the
+   topbar leaves over — no hardcoded topbar height anywhere. */
+html.is-graph-view, body.is-graph-view { height: 100dvh; overflow: hidden; }
+body.is-graph-view { display: flex; flex-direction: column; }
+body.is-graph-view .topbar { flex: 0 0 auto; }
+body.is-graph-view .main {
+  flex: 1 1 0%; min-height: 0; height: auto;
+  max-width: none; width: 100%; margin: 0; padding: 0; overflow: hidden;
+}
+body.is-graph-view .footer { display: none; }
+body.is-graph-view #view-graph.is-active {
+  position: relative; width: 100%; height: 100%;
+  padding: 0; gap: 0; min-height: 0; overflow: hidden;
+}
+body.is-graph-view #view-graph .view__head { display: none; }
+body.is-graph-view .graph-shell {
+  position: relative; width: 100%; height: 100%;
+  display: block; flex: 1 1 auto;
+  min-height: 0; gap: 0; overflow: hidden;
+}
+body.is-graph-view .canvas-wrap {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  min-height: 0; border: 0; border-radius: 0; overflow: hidden;
+}
+body.is-graph-view #graph-canvas {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  display: block; cursor: grab; touch-action: none;
+}
+body.is-graph-view .inspector {
+  position: absolute; top: 72px; right: 16px; bottom: 16px;
+  width: 350px; max-width: calc(100vw - 32px); max-height: none;
+  z-index: 12; border: 1px solid var(--line-strong);
+  border-radius: var(--radius); background: rgba(19, 19, 21, 0.97);
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  box-shadow: var(--shadow);
+}
+body.is-graph-view .inspector[data-open="false"] { display: none; }
+.inspector__close {
+  appearance: none; margin-left: auto; border: 1px solid var(--line);
+  background: var(--surface-2); color: var(--ink-dim); cursor: pointer;
+  width: 26px; height: 26px; border-radius: 9999px;
+  font: 500 14px/1 var(--sans); display: inline-flex;
+  align-items: center; justify-content: center; padding: 0;
+  transition: color 140ms ease, border-color 140ms ease;
+}
+.inspector__close:hover { color: var(--ink); border-color: var(--line-strong); }
+
 .graph-hint {
   position: absolute; left: 12px; bottom: 12px; z-index: 4;
   max-width: 78%; padding: 6px 10px;
@@ -404,13 +596,21 @@ select.input {
   font-size: 11.5px; pointer-events: none;
 }
 .graph-zoom {
-  position: absolute; right: 12px; bottom: 12px; z-index: 5;
+  position: absolute; right: 12px; bottom: 12px; z-index: 6;
   display: flex; gap: 4px; padding: 4px;
   border: 1px solid var(--line); border-radius: 9999px;
   background: rgba(12, 12, 13, 0.85);
+  transition: right 160ms ease, bottom 160ms ease;
 }
 .graph-zoom .btn { padding: 6px 10px; border-radius: 9999px; background: transparent; border-color: transparent; color: var(--ink-dim); font-size: 12px; }
 .graph-zoom .btn:hover { background: var(--surface-2); color: var(--ink); }
+/* The entity drawer must never cover the zoom controls: shift them left of the
+   open drawer. The :has() selector is the declarative rule; graphSetInspectorOpen
+   also toggles .has-inspector-open so browsers without :has() get the same. */
+body.is-graph-view .graph-shell:has(.inspector[data-open="true"]) .graph-zoom,
+body.is-graph-view .graph-shell.has-inspector-open .graph-zoom {
+  right: 382px;
+}
 .inspector {
   display: flex; flex-direction: column; min-height: 0;
   max-height: min(64vh, 720px); overflow: hidden;
@@ -732,6 +932,47 @@ summary.panel__head::-webkit-details-marker { display: none; }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 @keyframes fade-in { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: none; } }
 
+@media (max-width: 1600px) {
+  /* Laptops and 1440/1600 screens: shave the chrome so brand + nav + counters
+     + side stay on one row. The router badge is the first thing to go. */
+  .topbar { gap: 6px 8px; padding: 6px clamp(12px, 1.4vw, 18px); }
+  #stack-router-badge { display: none; }
+  .nav__item { padding: 6px 10px; font-size: 12.5px; }
+  .topbar__side { gap: 5px; }
+  .scope-select { min-width: 104px; max-width: 148px; }
+  .light__label { font-size: 10px; }
+  .stat-compact { padding: 3px 7px; }
+}
+@media (max-width: 1400px) {
+  /* The lights collapse to dot + mode tag; the counters lose a few pixels. */
+  .light__label { display: none; }
+  .stack-lights { gap: 6px; padding: 3px 7px; }
+  .stat-compact { padding: 3px 6px; }
+  .topbar-stats { gap: 4px; }
+}
+@media (max-width: 1240px) {
+  /* Medium: tighter labels and gaps, and the counters drop onto their own
+     full-width strip so nothing can ever collide with the scope picker. */
+  .topbar { gap: 6px 8px; }
+  .topbar__side { gap: 4px; }
+  .stat-compact { padding: 3px 5px; gap: 3px; }
+  .status { font-size: 10.5px; padding: 5px 7px; }
+  .scope-select { min-width: 96px; max-width: 122px; }
+  .stat-compact .stat__label { font-size: 9px; }
+  .nav__item { padding: 5px 9px; }
+  .topbar-stats {
+    order: 4; flex: 0 0 100%; flex-basis: 100%;
+    justify-content: flex-start; gap: 6px;
+    border-top: 1px solid var(--line); padding-top: 6px;
+  }
+}
+@media (max-width: 1120px) {
+  /* Narrow (1024 px laptops): the same neat strip, tightened a little more. */
+  .topbar { gap: 6px; padding: 6px 12px; }
+  .nav__item { padding: 5px 8px; font-size: 12px; }
+  .topbar-stats { gap: 4px; padding-top: 5px; }
+  .stat-compact { padding: 3px 5px; }
+}
 @media (max-width: 1100px) {
   .graph-shell { grid-template-columns: minmax(0, 1fr); }
   .inspector { max-height: none; }
@@ -739,9 +980,17 @@ summary.panel__head::-webkit-details-marker { display: none; }
 }
 @media (max-width: 980px) {
   .docs-grid, .keys-grid { grid-template-columns: minmax(0, 1fr); }
-  .topbar { grid-template-columns: 1fr auto; }
-  .nav { grid-column: 1 / -1; grid-row: 2; justify-self: stretch; }
-  .topbar__side { grid-column: 2; grid-row: 1; }
+  .topbar__side { flex-wrap: wrap; gap: 6px; }
+  body.is-graph-view .inspector {
+    top: auto; left: 12px; right: 12px; bottom: 12px;
+    width: auto; max-width: none; max-height: 48vh;
+  }
+  /* Keep the zoom controls clickable above the mobile bottom sheet. */
+  body.is-graph-view .graph-shell.has-inspector-open .graph-zoom,
+  body.is-graph-view .graph-shell:has(.inspector[data-open="true"]) .graph-zoom {
+    right: 12px; bottom: calc(48vh + 20px); z-index: 13;
+  }
+  body.is-graph-view .graph-hud__group--main { border-radius: var(--radius); }
 }
 @media (max-width: 640px) {
   body { font-size: 14.5px; }
@@ -754,10 +1003,15 @@ summary.panel__head::-webkit-details-marker { display: none; }
   #stack-router-badge { font-size: 10px; padding: 4px 8px; }
   .light__label { font-size: 10.5px; }
   .stats-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat-compact { padding: 4px 7px; gap: 4px; }
+  .stat-compact .stat__label { font-size: 9.5px; }
+  .stat-compact .stat__value { font-size: 11.5px; }
   .panel__head, .panel__body { padding-left: 14px; padding-right: 14px; }
   .view__head { align-items: flex-start; }
   .toolbar { width: 100%; }
   .search-wrap { max-width: none; }
+  body.is-graph-view .graph-hud { left: 8px; right: 8px; top: 8px; }
+  body.is-graph-view .graph-hud__group { flex-wrap: wrap; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }

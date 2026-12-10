@@ -17,6 +17,7 @@ export const CLIENT_DOCUMENTS = `
   var docTotal = 0;
   var docSearchTimer = 0;
   var docPollTimer = 0;
+  var docCoverage = null;
   var DOC_MAX_FILES = 2000;
   var DOC_BATCH_FILES = 100;
   var DOC_BATCH_BYTES = 6 * 1024 * 1024;
@@ -221,6 +222,8 @@ export const CLIENT_DOCUMENTS = `
     state.graph = null;
     docSetProgress(100, 'COMPLETE · REFRESHING DOCUMENTS');
     loadDocuments(0);
+    loadDocsCoverage();
+    if (typeof refreshGraphStatsSummary === 'function') refreshGraphStatsSummary();
   }
 
   function docStartUpload() {
@@ -464,6 +467,261 @@ export const CLIENT_DOCUMENTS = `
     });
   }
 
+  // ---- Tier D coverage, per-document status and gap enrichment -----------
+
+  var DOC_TIER_LABELS = {
+    tier_d: 'TIER D',
+    partial: 'PARTIAL',
+    embedded: 'EMBEDDED',
+    basic: 'BASIC'
+  };
+
+  function docTierStatus(doc) {
+    var raw = doc && doc.enrichmentStatus ? String(doc.enrichmentStatus).toLowerCase() : '';
+    if (raw === 'tier_d' || raw === 'partial' || raw === 'embedded' || raw === 'basic') return raw;
+    return 'unknown';
+  }
+
+  function docTierCount(value) {
+    var numeric = Number(value);
+    return isFinite(numeric) && numeric >= 0 ? Math.round(numeric) : 0;
+  }
+
+  /**
+   * One honest status pill per document. The daemon's additive
+   * enrichmentStatus is authoritative; a daemon that predates it renders an
+   * explicit dash instead of pretending the document is complete.
+   */
+  function docTierPill(doc) {
+    var status = docTierStatus(doc);
+    var total = docTierCount(doc && doc.chunkCount);
+    var enriched = docTierCount(doc && doc.enrichedChunks);
+    var embedded = docTierCount(doc && doc.embeddedChunks);
+    var pill;
+    if (status === 'partial') {
+      pill = el('span', 'badge badge--tier',
+        'PARTIAL ' + docCountLabel(enriched) + '/' + docCountLabel(total));
+      pill.title = docCountLabel(enriched) + ' of ' + docCountLabel(total) +
+        ' chunks LLM-analyzed · the rest are still embedded/basic.';
+    } else if (status === 'unknown') {
+      pill = el('span', 'badge badge--tier', '—');
+      pill.title = 'Tier D status unavailable on this daemon.';
+    } else {
+      pill = el('span', 'badge badge--tier', DOC_TIER_LABELS[status] || status.toUpperCase());
+      if (status === 'tier_d') {
+        pill.title = 'LLM-analyzed · ' +
+          docCountLabel(enriched > 0 ? enriched : total) + '/' + docCountLabel(total) + ' chunks';
+      } else if (status === 'embedded') {
+        pill.title = 'Tier C dense vectors ready · not yet LLM-analyzed' +
+          (embedded > 0 ? ' (' + docCountLabel(embedded) + ' embedded chunks)' : '');
+      } else {
+        pill.title = 'Tier A/B instant index · not yet LLM-analyzed';
+      }
+    }
+    pill.setAttribute('data-tier', status);
+    return pill;
+  }
+
+  function docLlmActive() {
+    return Boolean(state.capabilities && state.capabilities.llm && state.capabilities.llm.active);
+  }
+
+  function docCoverageNumbers(coverage) {
+    var source = coverage || {};
+    var total = Math.max(0, docTierCount(source.totalDocuments));
+    var tierD = Math.max(0, docTierCount(source.tierDDocuments));
+    var partial = Math.max(0, docTierCount(source.partialDocuments));
+    var embedded = Math.max(0, docTierCount(source.embeddedDocuments));
+    var basic = Math.max(0, docTierCount(source.basicDocuments));
+    var unenriched = source.unenrichedDocuments === undefined || source.unenrichedDocuments === null
+      ? Math.max(0, total - tierD)
+      : Math.max(0, docTierCount(source.unenrichedDocuments));
+    var percent = total > 0 ? Math.max(0, Math.min(100, Math.round((tierD / total) * 100))) : 0;
+    return {
+      total: total,
+      tierD: tierD,
+      partial: partial,
+      embedded: embedded,
+      basic: basic,
+      unenriched: unenriched,
+      percent: percent,
+      totalChunks: docTierCount(source.totalChunks),
+      enrichedChunks: docTierCount(source.enrichedChunks),
+      embeddedChunks: docTierCount(source.embeddedChunks),
+      unenrichedChunks: docTierCount(source.unenrichedChunks),
+      graphComplete: source.graphComplete === true
+    };
+  }
+
+  function docCoverageHideAction(action) {
+    if (!action) return;
+    action.hidden = true;
+    action.setAttribute('hidden', 'hidden');
+  }
+
+  function docCoverageShowAction(action) {
+    if (!action) return;
+    action.hidden = false;
+    action.removeAttribute('hidden');
+  }
+
+  /** Paint the Documents-view Tier D banner from /v1/documents.coverage. */
+  function renderDocsCoverage(coverage, error) {
+    var banner = $('docs-coverage-banner');
+    if (!banner) return;
+    var title = $('docs-coverage-title');
+    var percentNode = $('docs-coverage-percent');
+    var fill = $('docs-coverage-bar-fill');
+    var bar = $('docs-coverage-bar');
+    var action = $('docs-close-gaps-btn');
+    var hint = $('docs-coverage-hint');
+    var llmOn = docLlmActive();
+    docCoverage = coverage && typeof coverage === 'object' ? coverage : null;
+    if (error) {
+      banner.setAttribute('data-state', 'unknown');
+      if (title) title.textContent = 'Tier D coverage unavailable — ' +
+        (error && error.message ? error.message : 'daemon did not answer');
+      if (percentNode) { percentNode.textContent = '—'; percentNode.setAttribute('data-state', 'unknown'); }
+      if (fill) fill.style.width = '0%';
+      if (bar) bar.setAttribute('aria-valuenow', '0');
+      docCoverageHideAction(action);
+      if (hint) hint.textContent = '';
+      return;
+    }
+    if (!docCoverage) {
+      banner.setAttribute('data-state', 'unknown');
+      if (title) title.textContent = 'Tier D coverage unavailable on this daemon';
+      if (percentNode) { percentNode.textContent = '—'; percentNode.setAttribute('data-state', 'unknown'); }
+      if (fill) fill.style.width = '0%';
+      if (bar) bar.setAttribute('aria-valuenow', '0');
+      docCoverageHideAction(action);
+      if (hint) {
+        hint.textContent = 'This daemon does not report enrichment coverage yet — upgrade it to track Tier D.';
+      }
+      return;
+    }
+    var n = docCoverageNumbers(docCoverage);
+    if (fill) fill.style.width = n.percent + '%';
+    if (bar) {
+      bar.setAttribute('aria-valuenow', String(n.percent));
+      bar.setAttribute('aria-valuetext', n.tierD + ' of ' + n.total + ' documents Tier D enriched');
+    }
+    if (n.total === 0) {
+      banner.setAttribute('data-state', 'unknown');
+      if (title) title.textContent = 'No documents yet — upload files to start Tier A–C indexing';
+      if (percentNode) { percentNode.textContent = '0%'; percentNode.setAttribute('data-state', 'unknown'); }
+      docCoverageHideAction(action);
+      if (hint) hint.textContent = '';
+      return;
+    }
+    if (n.unenriched === 0) {
+      banner.setAttribute('data-state', 'complete');
+      if (title) {
+        title.textContent = 'Graph complete · Tier D (' +
+          docCountLabel(n.total) + '/' + docCountLabel(n.total) + ' documents LLM-analyzed)';
+      }
+      if (percentNode) { percentNode.textContent = n.percent + '%'; percentNode.setAttribute('data-state', 'complete'); }
+      docCoverageHideAction(action);
+      if (hint) {
+        hint.textContent = docCountLabel(n.enrichedChunks) + ' / ' + docCountLabel(n.totalChunks) +
+          ' chunks LLM-analyzed · every gap closed.';
+      }
+      return;
+    }
+    banner.setAttribute('data-state', 'gaps');
+    if (title) {
+      title.textContent = 'Tier D coverage: ' + docCountLabel(n.tierD) + ' / ' + docCountLabel(n.total) +
+        ' documents (' + n.percent + '%) · ' + docCountLabel(n.unenriched) +
+        ' document' + (n.unenriched === 1 ? '' : 's') + ' still embedded/basic';
+    }
+    if (percentNode) { percentNode.textContent = n.percent + '%'; percentNode.setAttribute('data-state', 'gaps'); }
+    docCoverageShowAction(action);
+    if (action) {
+      action.textContent = 'Close Tier D gaps (' + docCountLabel(n.unenriched) + ' docs)';
+      action.disabled = !llmOn;
+      action.title = llmOn
+        ? 'Run Tier D LLM extraction for the remaining documents in this scope.'
+        : 'Configure CORTEX_INGEST_MODEL to enable Tier D LLM enrichment';
+    }
+    if (hint) {
+      hint.textContent = llmOn
+        ? 'Tier D extraction runs incrementally · already-enriched chunks are skipped.'
+        : 'Configure CORTEX_INGEST_MODEL to enable Tier D LLM enrichment';
+    }
+  }
+
+  /** Fetch the coverage summary without disturbing the paged table. */
+  function loadDocsCoverage() {
+    var banner = $('docs-coverage-banner');
+    if (!banner) return;
+    settle('/v1/documents?scope=' + enc(scopeValue()) + '&limit=1&offset=0').then(function (result) {
+      if (!result.ok) {
+        renderDocsCoverage(null, result.error);
+        return;
+      }
+      var data = result.data || {};
+      var coverage = data.coverage && typeof data.coverage === 'object' ? data.coverage : null;
+      renderDocsCoverage(coverage);
+    });
+  }
+
+  /** Live job progress rendered straight into the banner. */
+  function renderDocsCoverageProgress(data, label) {
+    var banner = $('docs-coverage-banner');
+    if (!banner) return;
+    banner.setAttribute('data-state', 'running');
+    var text = label || (typeof formatEnrichProgress === 'function' ? formatEnrichProgress(data) : '');
+    var title = $('docs-coverage-title');
+    if (title) title.textContent = 'Tier D enrichment running · ' + (text || 'starting');
+    var percentNode = $('docs-coverage-percent');
+    if (percentNode) { percentNode.textContent = 'LIVE'; percentNode.setAttribute('data-state', 'running'); }
+    // The bar must actually advance while the job runs: mirror done/total onto
+    // the same track the coverage banner uses once the job settles.
+    var payload = data && data.progress && typeof data.progress === 'object' ? data.progress : (data || {});
+    var done = typeof stackFirstNumber === 'function'
+      ? stackFirstNumber(payload, ['processedChunks', 'done', 'chunksDone'], NaN)
+      : NaN;
+    var total = typeof stackFirstNumber === 'function'
+      ? stackFirstNumber(payload, ['totalChunks', 'total', 'chunksTotal'], NaN)
+      : NaN;
+    if (isFinite(done) && isFinite(total) && total > 0) {
+      var percent = Math.min(100, Math.round((done / total) * 100));
+      var fill = $('docs-coverage-bar-fill');
+      var bar = $('docs-coverage-bar');
+      if (fill && fill.style) fill.style.width = percent + '%';
+      if (bar) {
+        bar.setAttribute('aria-valuenow', String(percent));
+        bar.setAttribute('aria-valuetext', stackCount(done) + ' of ' + stackCount(total) + ' chunks processed');
+      }
+    }
+    var hint = $('docs-coverage-hint');
+    if (hint) {
+      hint.textContent = 'Already-enriched chunks are skipped; the table and graph refresh when the job completes.';
+    }
+    var action = $('docs-close-gaps-btn');
+    if (action) action.disabled = true;
+  }
+
+  function docStartGapEnrichment() {
+    var action = $('docs-close-gaps-btn');
+    if (action) action.disabled = true;
+    if (typeof startEnrichmentJob !== 'function') {
+      notify('info', 'LLM graph is off — set CORTEX_INGEST_MODEL first.');
+      return;
+    }
+    startEnrichmentJob({});
+  }
+
+  function docStartDocEnrichment(doc) {
+    var sourceUri = doc && doc.sourceUri ? String(doc.sourceUri) : '';
+    if (!sourceUri) return;
+    if (typeof startEnrichmentJob !== 'function') {
+      notify('info', 'LLM graph is off — set CORTEX_INGEST_MODEL first.');
+      return;
+    }
+    startEnrichmentJob({ sourceUri: sourceUri });
+  }
+
   function docDocumentName(doc) {
     var name = doc.filename || doc.title || doc.sourceUri || '';
     return docSafeName(name);
@@ -511,9 +769,14 @@ export const CLIENT_DOCUMENTS = `
     if (docOffset < 0) docOffset = 0;
     var search = $('docs-search');
     var filter = $('docs-filter');
+    var tierFilter = $('docs-tier-filter');
     var q = search ? String(search.value || '').trim() : '';
     var sourceType = filter ? String(filter.value || '').trim() : '';
-    var path = '/v1/documents?scope=' + enc(scopeValue()) + '&q=' + enc(q) + '&sourceType=' + enc(sourceType) + '&limit=' + docLimit + '&offset=' + docOffset;
+    var tier = tierFilter ? String(tierFilter.value || '').trim() : '';
+    if (tier === 'all') tier = '';
+    var path = '/v1/documents?scope=' + enc(scopeValue()) + '&q=' + enc(q) +
+      '&sourceType=' + enc(sourceType) + '&enrichment=' + enc(tier) +
+      '&limit=' + docLimit + '&offset=' + docOffset;
     clear(host);
     host.appendChild(loading('LOADING DOCUMENTS'));
     settle(path).then(function (result) {
@@ -536,7 +799,7 @@ export const CLIENT_DOCUMENTS = `
       }
       var table = el('table', 'data-table');
       var head = el('tr');
-      ['DOCUMENT', 'SOURCE', 'CHUNKS', 'SIZE', 'UPDATED', ''].forEach(function (title) {
+      ['DOCUMENT', 'TIER', 'SOURCE', 'CHUNKS', 'SIZE', 'UPDATED', ''].forEach(function (title) {
         head.appendChild(el('th', null, title));
       });
       table.appendChild(head);
@@ -547,6 +810,9 @@ export const CLIENT_DOCUMENTS = `
         var uri = doc.sourceUri ? String(doc.sourceUri) : '';
         if (uri) nameCell.appendChild(mono(shortId(uri), 'small muted'));
         row.appendChild(nameCell);
+        var tierCell = el('td');
+        tierCell.appendChild(docTierPill(doc));
+        row.appendChild(tierCell);
         var sourceCell = el('td');
         var sourceType2 = String(doc.sourceType || 'api').toLowerCase();
         var pill = el('span', 'badge badge--source', sourceType2.toUpperCase());
@@ -557,6 +823,11 @@ export const CLIENT_DOCUMENTS = `
         row.appendChild(el('td', null, docBytesLabel(doc.totalBytes || doc.bytes || 0)));
         row.appendChild(el('td', null, doc.recordedAt ? formatTime(doc.recordedAt) : '—'));
         var actionCell = el('td');
+        if (docTierStatus(doc) !== 'tier_d' && docLlmActive() && doc.sourceUri) {
+          var enrichBtn = button('Enrich', 'btn--sm', function () { docStartDocEnrichment(doc); });
+          enrichBtn.title = 'Run Tier D LLM extraction for this document only.';
+          actionCell.appendChild(enrichBtn);
+        }
         actionCell.appendChild(button('Delete', 'btn--danger btn--sm', function () { docDeleteDocument(doc); }));
         row.appendChild(actionCell);
         table.appendChild(row);
@@ -574,6 +845,8 @@ export const CLIENT_DOCUMENTS = `
     var ghConnect = $('gh-connect-btn');
     var search = $('docs-search');
     var filter = $('docs-filter');
+    var tierFilter = $('docs-tier-filter');
+    var closeGaps = $('docs-close-gaps-btn');
     var refresh = $('docs-refresh');
     if (input) {
       input.addEventListener('change', function () {
@@ -603,8 +876,11 @@ export const CLIENT_DOCUMENTS = `
     if (dirStart) dirStart.addEventListener('click', function () { docStartDirectory(); });
     if (ghConnect) ghConnect.addEventListener('click', function () { docConnectGithub(); });
     if (filter) filter.addEventListener('change', function () { loadDocuments(0); });
+    if (tierFilter) tierFilter.addEventListener('change', function () { loadDocuments(0); });
+    if (closeGaps) closeGaps.addEventListener('click', function () { docStartGapEnrichment(); });
     if (refresh) refresh.addEventListener('click', function () {
       loadDocuments(docOffset);
+      loadDocsCoverage();
       loadGithubConnections();
     });
     if (search) search.addEventListener('input', function () {
@@ -613,6 +889,7 @@ export const CLIENT_DOCUMENTS = `
     });
     docSelectedLabel();
     loadDocuments(0);
+    loadDocsCoverage();
     loadGithubConnections();
   }
 `;

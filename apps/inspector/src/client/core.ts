@@ -5,7 +5,7 @@
  * Concatenated with the other client modules into one inline script. No
  * template literals or import syntax so the bundle stays build-free.
  *
- * The 4 top-level views are `documents` (default), `graph`, `keys` and
+ * The 4 top-level views are `graph` (the default), `documents`, `keys` and
  * `advanced`; the advanced view hosts the recall/curator/audit sub-views.
  */
 
@@ -16,7 +16,7 @@ export const CLIENT_CORE = `
   var cfg = readConfig();
   var state = {
     scope: cfg.defaultScope || 'scope:private',
-    view: 'documents',
+    view: 'graph',
     subview: 'recall',
     graph: null,
     coreGraph: null,
@@ -549,6 +549,13 @@ export const CLIENT_CORE = `
   function activateView(name) {
     if (!name) return;
     state.view = name;
+    var graphView = name === 'graph';
+    if (document.body && document.body.classList) {
+      document.body.classList.toggle('is-graph-view', graphView);
+    }
+    if (document.documentElement && document.documentElement.classList) {
+      document.documentElement.classList.toggle('is-graph-view', graphView);
+    }
     tabs.forEach(function (tab) {
       var active = tab.getAttribute('data-view') === name;
       tab.setAttribute('aria-selected', active ? 'true' : 'false');
@@ -562,6 +569,7 @@ export const CLIENT_CORE = `
     });
     if (name === 'documents') {
       if (typeof loadDocuments === 'function') loadDocuments(0);
+      if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
       if (typeof loadGithubConnections === 'function') loadGithubConnections();
     } else if (name === 'graph') {
       if (typeof loadGraph !== 'function') return;
@@ -625,6 +633,8 @@ export const CLIENT_CORE = `
         resetScopeCaches();
         loadScopes();
         activateView(state.view);
+        if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
+        if (typeof refreshGraphStatsSummary === 'function') refreshGraphStatsSummary();
         if (typeof stackResumeEnrichment === 'function') stackResumeEnrichment();
       });
     }
@@ -1018,6 +1028,38 @@ export const CLIENT_CORE = `
     if (node) node.textContent = text || '';
   }
 
+  /**
+   * Fan enrichment progress out to every surface that reports it: the stack
+   * drawer, the Documents Tier D banner and the Graph Tier D pill. Any surface
+   * absent from the document is simply skipped.
+   */
+  function publishEnrichmentProgress(data) {
+    var label = formatEnrichProgress(data);
+    stackSetJobStatus(label);
+    if (typeof renderDocsCoverageProgress === 'function') renderDocsCoverageProgress(data, label);
+    if (typeof renderGraphEnrichProgress === 'function') renderGraphEnrichProgress(data, label);
+    return label;
+  }
+
+  /**
+   * After an enrichment job settles, repaint every view that depends on it so
+   * the operator never has to reload the page by hand.
+   */
+  function refreshAfterEnrichment() {
+    state.coreGraph = null;
+    state.graph = null;
+    if (typeof graphSetEnrichRunning === 'function') graphSetEnrichRunning(false);
+    if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
+    if (state.view === 'graph' && typeof loadGraph === 'function') {
+      loadGraph();
+      return;
+    }
+    if (state.view === 'documents' && typeof loadDocuments === 'function') {
+      loadDocuments(typeof docOffset === 'number' ? docOffset : 0);
+    }
+    if (typeof refreshGraphStatsSummary === 'function') refreshGraphStatsSummary();
+  }
+
   function stackOpenDrawer(pin) {
     var drawer = $('stack-drawer');
     var toggle = $('stack-lights');
@@ -1108,7 +1150,7 @@ export const CLIENT_CORE = `
   function stackPollEnrich(jobId) {
     var path = '/v1/enrich/status?jobId=' + enc(jobId || '');
     request(path).then(function (data) {
-      stackSetJobStatus(formatEnrichProgress(data));
+      publishEnrichmentProgress(data);
       if (stackJobFinished(data)) {
         stackStopPolling('enrich');
         stackJobs.enrich.id = '';
@@ -1117,9 +1159,9 @@ export const CLIENT_CORE = `
         if (failed) {
           notify('error', 'GRAPH ENRICHMENT FAILED');
         } else {
-          state.coreGraph = null;
-          notify('ok', 'GRAPH ENRICHMENT COMPLETE · reload the Graph view to see the enriched entities');
+          notify('ok', 'GRAPH ENRICHMENT COMPLETE · graph refreshed');
         }
+        refreshAfterEnrichment();
         stackScheduleHide();
         return;
       }
@@ -1127,6 +1169,7 @@ export const CLIENT_CORE = `
       stackSchedulePoll('enrich');
     }).catch(function (error) {
       stackStopPolling('enrich');
+      if (typeof graphSetEnrichRunning === 'function') graphSetEnrichRunning(false);
       stackSetJobStatus('Enrichment status failed — ' + (error && error.message ? error.message : 'daemon did not answer'));
       notify('error', 'GRAPH ENRICHMENT STATUS FAILED');
     });
@@ -1153,26 +1196,45 @@ export const CLIENT_CORE = `
     });
   }
 
-  function stackStartEnrich() {
-    if (!state.capabilities || !state.capabilities.llm || !state.capabilities.llm.active) {
+  /**
+   * Start POST /v1/enrich and drive live progress everywhere it is shown.
+   * Without sourceUri the daemon incrementally closes every Tier D gap in the
+   * scope (already-enriched chunks are skipped); with sourceUri it targets a
+   * single document. Returns a promise for the start attempt.
+   */
+  function startEnrichmentJob(options) {
+    options = options || {};
+    var llmOn = Boolean(state.capabilities && state.capabilities.llm && state.capabilities.llm.active);
+    if (!llmOn) {
       notify('info', 'LLM graph is off — set CORTEX_INGEST_MODEL first.');
-      return;
+      return Promise.resolve({ ok: false, reason: 'llm-off' });
     }
     var concurrency = stackEnrichConcurrency();
-    stackOpenDrawer(true);
-    stackSetJobStatus('Starting graph enrichment with ' + concurrency + ' worker' + (concurrency === 1 ? '' : 's') + '…');
-    settle('/v1/enrich', { body: { scopeId: scopeValue(), concurrency: concurrency } }).then(function (result) {
+    var sourceUri = options.sourceUri ? String(options.sourceUri) : '';
+    var body = { scopeId: scopeValue(), concurrency: concurrency };
+    if (sourceUri) body.sourceUri = sourceUri;
+    if (options.openDrawer) stackOpenDrawer(true);
+    stackSetJobStatus(
+      'Starting ' + (sourceUri ? 'Tier D enrichment for ' + sourceUri : 'Tier D gap enrichment') +
+        ' with ' + concurrency + ' worker' + (concurrency === 1 ? '' : 's') + '…'
+    );
+    return settle('/v1/enrich', { body: body }).then(function (result) {
       if (!result.ok) {
         var message = result.error && result.error.message ? result.error.message : 'daemon did not answer';
         stackSetJobStatus('Enrichment failed to start — ' + message);
         notify('error', 'GRAPH ENRICHMENT FAILED TO START');
-        return;
+        return { ok: false, reason: message };
       }
       var data = result.data || {};
       stackJobs.enrich = { id: String(data.jobId || data.id || data.job_id || ''), timer: 0 };
-      stackSetJobStatus(formatEnrichProgress(data));
+      publishEnrichmentProgress(data);
       stackPollEnrich(stackJobs.enrich.id);
+      return { ok: true, jobId: stackJobs.enrich.id };
     });
+  }
+
+  function stackStartEnrich() {
+    startEnrichmentJob({ openDrawer: true });
   }
 
   /** Re-attach to a background enrichment job already running on the server. */
@@ -1184,7 +1246,7 @@ export const CLIENT_CORE = `
       if (!running || stackJobFinished(data)) return;
       stackJobs.enrich = { id: String(data.jobId || data.id || ''), timer: 0 };
       stackOpenDrawer(false);
-      stackSetJobStatus(formatEnrichProgress(data));
+      publishEnrichmentProgress(data);
       stackPollEnrich(stackJobs.enrich.id);
     });
   }
@@ -1224,6 +1286,10 @@ export const CLIENT_CORE = `
       if (caps.embeddings && caps.embeddings.backfillRunning) {
         stackOpenDrawer(false);
         stackSetJobStatus('Embedding evidence · backfill running');
+      }
+      if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
+      if (typeof graphUpdateTierPill === 'function' && state.coreGraph && state.coreGraph.stats) {
+        graphUpdateTierPill(state.coreGraph.stats);
       }
       stackResumeEnrichment();
     }).catch(function (error) {

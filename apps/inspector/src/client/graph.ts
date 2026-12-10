@@ -44,6 +44,11 @@ export const CLIENT_GRAPH = `
   var graphNeighborBusy = {};
   var graphTopHubs = {};
   var graphControlsBound = false;
+  var graphStatsSeq = 0;
+  var graphLoaded = false;
+  var graphEnrichRunning = false;
+  var graphPopGapButton = null;
+  var GRAPH_ENRICH_BUSY_TITLE = 'Tier D enrichment is already running — the graph refreshes when it finishes.';
 
   function graphNum(value, fallback) {
     var numeric = Number(value);
@@ -601,17 +606,30 @@ export const CLIENT_GRAPH = `
     ctx.restore();
   }
 
+  /**
+   * Size the canvas backing store from the CSS box.
+   *
+   * The wrap's client box is read (never getBoundingClientRect, which includes
+   * the border) and only canvas.width / canvas.height are assigned, and only
+   * when they actually differ. CSS owns the displayed size
+   * (width: 100%; height: 100%), so there is no style.height write-back and
+   * therefore no ResizeObserver feedback loop.
+   */
   function resizeGraphCanvas() {
     var canvas = $('graph-canvas');
-    if (!canvas || !canvas.parentElement) return;
-    var rect = canvas.parentElement.getBoundingClientRect();
-    var cssWidth = rect.width > 0 ? rect.width : 800;
-    var cssHeight = rect.height > 0 ? rect.height : 520;
+    if (!canvas) return;
+    var wrap = canvas.parentElement;
+    var cssWidth = wrap && wrap.clientWidth ? Math.floor(wrap.clientWidth) : 0;
+    var cssHeight = wrap && wrap.clientHeight ? Math.floor(wrap.clientHeight) : 0;
+    if (!cssWidth || !cssHeight) {
+      graphDraw();
+      return;
+    }
     var dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.max(320, Math.floor(cssWidth * dpr));
-    canvas.height = Math.max(320, Math.floor(cssHeight * dpr));
-    canvas.style.width = cssWidth + 'px';
-    canvas.style.height = cssHeight + 'px';
+    var targetW = Math.max(320, Math.floor(cssWidth * dpr));
+    var targetH = Math.max(320, Math.floor(cssHeight * dpr));
+    if (canvas.width !== targetW) canvas.width = targetW;
+    if (canvas.height !== targetH) canvas.height = targetH;
     graphDraw();
   }
 
@@ -943,6 +961,7 @@ export const CLIENT_GRAPH = `
     var body = $('graph-inspector-body');
     var title = $('graph-inspector-title');
     var badgeNode = $('graph-inspector-badge');
+    graphSetInspectorOpen(Boolean(node) || Boolean(errorText));
     if (title) title.textContent = node ? (node.name || shortId(node.id)) : 'Select a node';
     if (badgeNode) badgeNode.textContent = node ? String(node.kind || 'entity') : 'Entity';
     if (!body) return;
@@ -986,25 +1005,289 @@ export const CLIENT_GRAPH = `
 
   // ---- network -----------------------------------------------------------
 
-  function renderGraphStats(stats) {
-    var host = $('graph-stats');
-    if (!host) return;
-    clear(host);
+  // ---- stats, Tier D readiness and the compact topbar bar ----------------
+
+  function graphStatText(value) {
+    return value === undefined || value === null ? '—' : graphCountLabel(value);
+  }
+
+  /**
+   * Normalize the additive Tier D readiness counters of /v1/graph/core.
+   * Older daemons omit them entirely; that is reported as *unknown*, never as
+   * a fabricated "complete".
+   */
+  function graphEnrichmentView(stats) {
     var source = stats || {};
-    [
-      ['Documents', source.documents],
-      ['Evidence', source.evidence],
-      ['Beliefs', source.beliefs],
-      ['Entities', source.entities],
-      ['Relations', source.relations],
-      ['Connected entities', source.connectedEntities],
-      ['Communities', source.communities]
-    ].forEach(function (row) {
-      var card = el('div', 'stat');
-      card.appendChild(el('div', 'stat__label', row[0]));
-      card.appendChild(el('div', 'stat__value', row[1] === undefined || row[1] === null ? '—' : graphCountLabel(row[1])));
-      host.appendChild(card);
+    var view = {
+      known: false,
+      empty: false,
+      complete: false,
+      totalDocs: NaN,
+      enrichedDocs: NaN,
+      gapDocs: 0,
+      totalChunks: NaN,
+      enrichedChunks: NaN,
+      gapChunks: 0,
+      percent: 0
+    };
+    var explicit = source.graphComplete === true || source.graphComplete === false;
+    var hasDocs = source.unenrichedDocuments !== undefined && source.unenrichedDocuments !== null;
+    var hasChunks = source.unenrichedEvidence !== undefined && source.unenrichedEvidence !== null;
+    var hasEnrichedDocs = source.enrichedDocuments !== undefined && source.enrichedDocuments !== null;
+    if (!explicit && !hasDocs && !hasChunks && !hasEnrichedDocs) return view;
+    view.known = true;
+    view.totalDocs = graphNum(source.documents, NaN);
+    view.enrichedDocs = graphNum(source.enrichedDocuments, NaN);
+    view.totalChunks = graphNum(source.evidence, NaN);
+    view.enrichedChunks = graphNum(source.enrichedEvidence, NaN);
+    var gapDocs = graphNum(source.unenrichedDocuments, NaN);
+    if (!isFinite(gapDocs) && isFinite(view.enrichedDocs) && isFinite(view.totalDocs)) {
+      gapDocs = Math.max(0, view.totalDocs - view.enrichedDocs);
+    }
+    var gapChunks = graphNum(source.unenrichedEvidence, NaN);
+    if (!isFinite(gapChunks) && isFinite(view.enrichedChunks) && isFinite(view.totalChunks)) {
+      gapChunks = Math.max(0, view.totalChunks - view.enrichedChunks);
+    }
+    view.gapDocs = isFinite(gapDocs) ? Math.max(0, Math.round(gapDocs)) : 0;
+    view.gapChunks = isFinite(gapChunks) ? Math.max(0, Math.round(gapChunks)) : 0;
+    // An empty but *reported* scope has no gaps yet and must not be mistaken
+    // for an old daemon: the coverage fields are there, there is simply
+    // nothing to enrich. Older daemons stay unknown above.
+    if (view.totalDocs === 0 && view.gapDocs === 0 && view.gapChunks === 0) {
+      view.empty = true;
+      view.percent = 0;
+      view.complete = false;
+      return view;
+    }
+    view.percent = isFinite(view.enrichedDocs) && isFinite(view.totalDocs) && view.totalDocs > 0
+      ? Math.max(0, Math.min(100, Math.round((view.enrichedDocs / view.totalDocs) * 100)))
+      : 0;
+    if (source.graphComplete === true) view.complete = true;
+    else if (source.graphComplete === false) view.complete = false;
+    else view.complete = view.gapDocs === 0 && view.gapChunks === 0;
+    return view;
+  }
+
+  function graphLlmActive() {
+    return Boolean(state.capabilities && state.capabilities.llm && state.capabilities.llm.active);
+  }
+
+  function graphPlural(count, word) {
+    return graphCountLabel(count) + ' ' + word + (Math.round(graphNum(count, 0)) === 1 ? '' : 's');
+  }
+
+  function graphStartGapsEnrichment() {
+    // A disabled button should already block this, but a double click or a
+    // keyboard repeat must never start a second poll loop.
+    if (graphEnrichRunning) return;
+    if (typeof startEnrichmentJob === 'function') {
+      startEnrichmentJob({});
+      return;
+    }
+    notify('info', 'LLM graph is off — set CORTEX_INGEST_MODEL first.');
+  }
+
+  /** Every gap-enrichment action in the Graph HUD and the More popover. */
+  function graphGapActionNodes() {
+    return [$('graph-close-gaps-btn'), graphPopGapButton];
+  }
+
+  /**
+   * Toggle the enrichment-busy state of both gap buttons. While a job runs a
+   * second click could only start duplicate polling, so both are disabled —
+   * exactly like the Documents banner's own gap action.
+   */
+  function graphSetEnrichRunning(running) {
+    graphEnrichRunning = Boolean(running);
+    var nodes = graphGapActionNodes();
+    for (var i = 0; i < nodes.length; i += 1) {
+      var node = nodes[i];
+      if (!node) continue;
+      if (graphEnrichRunning) {
+        node.disabled = true;
+        node.setAttribute('aria-busy', 'true');
+        node.title = GRAPH_ENRICH_BUSY_TITLE;
+        continue;
+      }
+      node.removeAttribute('aria-busy');
+      node.disabled = !graphLlmActive();
+      node.title = graphLlmActive()
+        ? 'Incrementally enrich every Tier D gap in this scope — already-enriched chunks are skipped.'
+        : 'LLM graph is off — set CORTEX_INGEST_MODEL to enable Tier D enrichment.';
+    }
+  }
+
+  function graphTierButton(button, show) {
+    if (!button) return;
+    if (show) {
+      button.hidden = false;
+      button.removeAttribute('hidden');
+    } else {
+      button.hidden = true;
+      button.setAttribute('hidden', 'hidden');
+    }
+  }
+
+  /** The floating Tier D pill in the Graph HUD. */
+  function graphUpdateTierPill(stats) {
+    var pill = $('graph-tier-pill');
+    var button = $('graph-close-gaps-btn');
+    var view = graphEnrichmentView(stats);
+    if (!pill) {
+      graphTierButton(button, false);
+      return;
+    }
+    if (!view.known) {
+      pill.textContent = 'Tier D status unknown';
+      pill.setAttribute('data-state', 'unknown');
+      pill.title = 'This daemon does not report Tier D enrichment coverage yet.';
+      graphTierButton(button, false);
+      return;
+    }
+    if (view.empty) {
+      // A modern daemon on an empty scope: nothing to enrich yet, and this is
+      // *known*, so it must not read as an old-daemon coverage gap.
+      pill.textContent = 'No documents yet';
+      pill.setAttribute('data-state', 'empty');
+      pill.title = 'No documents in this scope yet — upload documents to start Tier A–C indexing, then enrich with an LLM for Tier D.';
+      graphTierButton(button, false);
+      return;
+    }
+    if (view.complete) {
+      pill.textContent = 'Tier D complete';
+      pill.setAttribute('data-state', 'complete');
+      pill.title = 'Every document in this scope is Tier D LLM-analyzed.';
+      graphTierButton(button, false);
+      return;
+    }
+    var label = view.gapDocs > 0
+      ? graphPlural(view.gapDocs, 'doc') + ' unenriched'
+      : view.gapChunks > 0
+        ? graphPlural(view.gapChunks, 'chunk') + ' unenriched'
+        : 'Tier D incomplete';
+    pill.textContent = label;
+    pill.setAttribute('data-state', 'gaps');
+    pill.title = 'Tier D gaps: ' + graphPlural(view.gapDocs, 'document') + ' · ' +
+      graphPlural(view.gapChunks, 'chunk') + ' still embedded/basic.';
+    var show = view.gapDocs > 0 || view.gapChunks > 0;
+    graphTierButton(button, show);
+    if (button && show) {
+      var llmOn = graphLlmActive();
+      button.disabled = graphEnrichRunning || !llmOn;
+      button.title = graphEnrichRunning
+        ? GRAPH_ENRICH_BUSY_TITLE
+        : llmOn
+          ? 'Incrementally enrich every Tier D gap in this scope — already-enriched chunks are skipped.'
+          : 'LLM graph is off — set CORTEX_INGEST_MODEL to enable Tier D enrichment.';
+      if (graphEnrichRunning) button.setAttribute('aria-busy', 'true');
+      else button.removeAttribute('aria-busy');
+    }
+  }
+
+  /** The "Graph Readiness (Tier D)" block inside the More popover. */
+  function graphUpdateStatsTier(stats) {
+    var host = $('graph-stats-tier');
+    if (!host) return;
+    graphPopGapButton = null;
+    clear(host);
+    host.appendChild(el('p', 'eyebrow', 'GRAPH READINESS (TIER D)'));
+    var view = graphEnrichmentView(stats);
+    if (!view.known) {
+      host.appendChild(el('p', 'small muted', 'Tier D status unknown — this daemon does not report enrichment coverage yet.'));
+      return;
+    }
+    if (view.empty) {
+      host.appendChild(el('p', 'small', 'No documents yet'));
+      host.appendChild(el('p', 'small muted', 'Upload documents to start Tier A–C indexing, then enrich with an LLM for Tier D.'));
+      return;
+    }
+    if (view.complete) {
+      host.appendChild(el('p', 'small', 'Graph complete · Tier D (' +
+        graphCountLabel(view.totalDocs) + '/' + graphCountLabel(view.totalDocs) + ' docs LLM-analyzed)'));
+      host.appendChild(el('p', 'small muted', 'Every chunk in this scope is embedded and LLM-analyzed.'));
+      return;
+    }
+    host.appendChild(el('p', 'small', graphCountLabel(view.enrichedDocs) + ' / ' +
+      graphCountLabel(view.totalDocs) + ' docs Tier D enriched (' + view.percent + '%)'));
+    if (isFinite(view.enrichedChunks) && isFinite(view.totalChunks)) {
+      host.appendChild(el('p', 'small muted', graphCountLabel(view.enrichedChunks) + ' / ' +
+        graphCountLabel(view.totalChunks) + ' chunks enriched'));
+    }
+    if (view.gapDocs > 0 || view.gapChunks > 0) {
+      var llmOn = graphLlmActive();
+      var action = button('Close Tier D gaps', 'btn--accent btn--small', graphStartGapsEnrichment);
+      action.id = 'stat-pop-enrich-btn';
+      action.disabled = graphEnrichRunning || !llmOn;
+      if (graphEnrichRunning) {
+        action.setAttribute('aria-busy', 'true');
+        action.title = GRAPH_ENRICH_BUSY_TITLE;
+      } else {
+        action.title = llmOn
+          ? 'Incrementally enrich every Tier D gap in this scope.'
+          : 'LLM graph is off — set CORTEX_INGEST_MODEL to enable Tier D enrichment.';
+      }
+      host.appendChild(action);
+      graphPopGapButton = action;
+    }
+  }
+
+  /**
+   * Paint both the 3 compact inline counters in the topbar and all 7 rows of
+   * the "More" popover from one /v1/graph/core stats object.
+   */
+  function renderGraphStats(stats) {
+    var source = stats || {};
+    var rows = [
+      ['documents', 'stat-documents', 'stat-pop-documents'],
+      ['evidence', null, 'stat-pop-evidence'],
+      ['beliefs', null, 'stat-pop-beliefs'],
+      ['entities', 'stat-entities', 'stat-pop-entities'],
+      ['relations', 'stat-relations', 'stat-pop-relations'],
+      ['connectedEntities', null, 'stat-pop-connected'],
+      ['communities', null, 'stat-pop-communities']
+    ];
+    rows.forEach(function (row) {
+      var text = graphStatText(source[row[0]]);
+      if (row[1]) {
+        var inline = $(row[1]);
+        if (inline) inline.textContent = text;
+      }
+      var pop = $(row[2]);
+      if (pop) pop.textContent = text;
     });
+    graphUpdateTierPill(source);
+    graphUpdateStatsTier(source);
+    return source;
+  }
+
+  /** Quietly refresh the counters without touching the canvas (other views). */
+  function refreshGraphStatsSummary() {
+    var seq = ++graphStatsSeq;
+    var path = '/v1/graph/core?scope=' + enc(scopeValue()) + '&limit=1&connectedOnly=true';
+    settle(path).then(function (result) {
+      if (seq !== graphStatsSeq || !result.ok) return;
+      var data = result.data || {};
+      // /v1/graph/core reports communities as a top-level counter next to
+      // stats; merge it the same way graphApplyCore does so the More popover
+      // never blanks the Communities row.
+      var stats = Object.assign({}, data.stats || {});
+      if (stats.communities === undefined && typeof data.communities === 'number') {
+        stats.communities = data.communities;
+      }
+      renderGraphStats(stats);
+    });
+  }
+
+  /** Live progress from GET /v1/enrich/status while a job runs. */
+  function renderGraphEnrichProgress(data, label) {
+    var finished = typeof stackJobFinished === 'function' ? stackJobFinished(data) : false;
+    graphSetEnrichRunning(!finished);
+    var pill = $('graph-tier-pill');
+    if (!pill) return;
+    var text = label || (typeof formatEnrichProgress === 'function' ? formatEnrichProgress(data) : '');
+    pill.textContent = text ? 'Enriching · ' + text : 'Enriching…';
+    pill.setAttribute('data-state', 'gaps');
+    pill.title = 'Tier D enrichment is running. The graph reloads automatically when it completes.';
   }
 
   function graphUpdateHint() {
@@ -1019,6 +1302,139 @@ export const CLIENT_GRAPH = `
       graphCountLabel(graph.links.length) + ' relations · click to inspect · double-click to expand';
   }
 
+  function graphToggleHidden(node, show) {
+    if (!node) return;
+    if (show) {
+      node.hidden = false;
+      node.removeAttribute('hidden');
+    } else {
+      node.hidden = true;
+      node.setAttribute('hidden', 'hidden');
+    }
+  }
+
+  /**
+   * The prominent empty-graph call to action: it explains *why* the canvas is
+   * empty (no documents vs. nothing connected in this view) and offers the one
+   * action that fixes it.
+   */
+  function graphUpdateEmptyCta() {
+    var cta = $('graph-empty-cta');
+    if (!cta) return;
+    var graph = state.graph;
+    var nodes = graph && graph.nodes ? graph.nodes.length : 0;
+    var stats = (state.coreGraph && state.coreGraph.stats) || (graph && graph.stats) || {};
+    var documents = graphNum(stats.documents, 0);
+    var connectedOnly = graphConnectedOnlyValue();
+    graphToggleHidden(cta, graphLoaded && nodes === 0);
+    var title = $('graph-empty-title');
+    var text = $('graph-empty-text');
+    var showAll = $('graph-show-all-entities');
+    if (nodes > 0) {
+      graphToggleHidden(showAll, false);
+      return;
+    }
+    if (documents === 0) {
+      if (title) title.textContent = 'Your knowledge graph is empty';
+      if (text) {
+        text.textContent = 'Upload files or connect a GitHub repository to populate entities and relations immediately (Tier A–C), then enrich with an LLM for Tier D.';
+      }
+    } else if (connectedOnly) {
+      if (title) title.textContent = 'No connected entities in this view yet';
+      if (text) {
+        text.textContent = 'Every entity in this scope is disconnected at the current node limit. Upload more documents to connect them, or show the disconnected entities.';
+      }
+    } else {
+      if (title) title.textContent = 'No entities in this scope yet';
+      if (text) {
+        text.textContent = 'Upload files or connect a GitHub repository to populate entities and relations, or rebuild the graph.';
+      }
+    }
+    graphToggleHidden(showAll, documents > 0 && connectedOnly);
+  }
+
+  /** The entity inspector is an overlay drawer: open only on selection. */
+  function graphSetInspectorOpen(open) {
+    var aside = $('graph-inspector');
+    if (aside) aside.setAttribute('data-open', open ? 'true' : 'false');
+    graphMarkInspectorOpen(Boolean(open));
+  }
+
+  /**
+   * Mirror the drawer state onto .graph-shell so the zoom controls can shift
+   * clear of an open drawer even in browsers without :has() support.
+   */
+  function graphMarkInspectorOpen(open) {
+    var shell = document && document.querySelector ? document.querySelector('.graph-shell') : null;
+    if (!shell || !shell.classList) return;
+    if (shell.classList.toggle) shell.classList.toggle('has-inspector-open', open);
+    else if (open && shell.classList.add) shell.classList.add('has-inspector-open');
+    else if (!open && shell.classList.remove) shell.classList.remove('has-inspector-open');
+  }
+
+  function graphOpenStatsPopover() {
+    var popover = $('graph-stats-popover');
+    var button = $('graph-stats-more-btn');
+    graphToggleHidden(popover, true);
+    if (button) button.setAttribute('aria-expanded', 'true');
+    refreshGraphStatsSummary();
+  }
+
+  function graphCloseStatsPopover() {
+    var popover = $('graph-stats-popover');
+    var button = $('graph-stats-more-btn');
+    graphToggleHidden(popover, false);
+    if (button) button.setAttribute('aria-expanded', 'false');
+  }
+
+  function graphBindEmptyCta() {
+    var go = $('graph-go-documents');
+    if (go) go.addEventListener('click', function (event) {
+      if (event && event.preventDefault) event.preventDefault();
+      activateView('documents');
+    });
+    var showAll = $('graph-show-all-entities');
+    if (showAll) showAll.addEventListener('click', function (event) {
+      if (event && event.preventDefault) event.preventDefault();
+      var box = $('graph-connected-only');
+      if (box) box.checked = false;
+      loadGraph();
+    });
+    var gaps = $('graph-close-gaps-btn');
+    if (gaps) gaps.addEventListener('click', function (event) {
+      if (event && event.preventDefault) event.preventDefault();
+      graphStartGapsEnrichment();
+    });
+    var close = $('graph-inspector-close');
+    if (close) close.addEventListener('click', function (event) {
+      if (event && event.preventDefault) event.preventDefault();
+      graphSelectNode(null);
+    });
+  }
+
+  function graphBindStatsPopover() {
+    var button = $('graph-stats-more-btn');
+    var popover = $('graph-stats-popover');
+    if (button && button.addEventListener) {
+      button.addEventListener('click', function (event) {
+        if (event && event.preventDefault) event.preventDefault();
+        if (event && event.stopPropagation) event.stopPropagation();
+        if (popover && popover.hidden) graphOpenStatsPopover();
+        else graphCloseStatsPopover();
+      });
+    }
+    if (!document.addEventListener) return;
+    document.addEventListener('click', function (event) {
+      if (!popover || popover.hidden) return;
+      if (popover.contains && popover.contains(event.target)) return;
+      if (event.target === button) return;
+      graphCloseStatsPopover();
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event && event.key === 'Escape') graphCloseStatsPopover();
+    });
+  }
+
   function graphApplyCore(data) {
     var graph = graphFromCore(data || {});
     var stats = (data && data.stats) || {};
@@ -1026,6 +1442,7 @@ export const CLIENT_GRAPH = `
     graph.stats = stats;
     state.coreGraph = data || null;
     state.graph = graph;
+    graphLoaded = true;
     state.selected = null;
     graphFocusId = null;
     graphHoverId = null;
@@ -1039,6 +1456,7 @@ export const CLIENT_GRAPH = `
     resizeGraphCanvas();
     graphRenderInspector(null);
     graphUpdateHint();
+    graphUpdateEmptyCta();
     graphStartLoop(140);
   }
 
@@ -1046,6 +1464,7 @@ export const CLIENT_GRAPH = `
     state.coreGraph = null;
     state.graph = graphNewGraph({});
     state.selected = null;
+    graphLoaded = false;
     graphFocusId = null;
     graphHoverId = null;
     graphDocCache = {};
@@ -1058,6 +1477,7 @@ export const CLIENT_GRAPH = `
     graphRenderInspector(null, detail);
     var hint = $('graph-hint');
     if (hint) hint.textContent = detail;
+    graphUpdateEmptyCta();
     graphStartLoop(0);
     graphDraw();
   }
@@ -1117,6 +1537,7 @@ export const CLIENT_GRAPH = `
       if (options && options.focus) graphCenterOn(center);
     }
     graphUpdateHint();
+    graphUpdateEmptyCta();
     graphStartLoop(120);
     var newNodes = graph.nodes.length - beforeNodes;
     var newLinks = graph.links.length - beforeLinks;
@@ -1349,6 +1770,8 @@ export const CLIENT_GRAPH = `
     graphControlsBound = true;
     graphBindToolbar();
     graphBindSearch();
+    graphBindEmptyCta();
+    graphBindStatsPopover();
     var canvas = $('graph-canvas');
     if (!canvas) return;
     graphBindCanvas(canvas);

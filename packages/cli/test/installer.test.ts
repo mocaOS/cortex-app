@@ -1,0 +1,531 @@
+/**
+ * Wave 30 Slice D — `cortex install` / `cortex uninstall`.
+ *
+ * Every assertion runs in temp home/project directories, so the real machine
+ * config is never read or written. The four properties from the brief are
+ * pinned per harness: backup before mutation, non-clobbering deep merge,
+ * byte-identical second run (idempotency), and a clean uninstall that leaves
+ * user settings intact.
+ */
+
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  SUPPORTED_HARNESSES,
+  installHarness,
+  uninstallHarness,
+  type HarnessInstallReport,
+} from "../src/installer.ts";
+import { runCli } from "../src/index.ts";
+
+const cleanups: Array<() => void> = [];
+
+afterEach(() => {
+  while (cleanups.length > 0) (cleanups.pop() as () => void)();
+});
+
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function writeJson(path: string, value: unknown): void {
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function readJson(path: string): Record<string, unknown> {
+  return JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+}
+
+function single(reports: HarnessInstallReport[], harness: string): HarnessInstallReport {
+  const report = reports.find((entry) => entry.harness === harness);
+  if (!report) throw new Error(`no report for ${harness}`);
+  return report;
+}
+
+function actions(report: HarnessInstallReport): string[] {
+  return report.files.map((file) => file.action);
+}
+
+// ---------------------------------------------------------------------------
+// claude-code
+// ---------------------------------------------------------------------------
+
+describe("install claude-code", () => {
+  function fixture() {
+    const home = tempDir("cortex-install-home-");
+    const project = tempDir("cortex-install-project-");
+    const settingsPath = join(home, ".claude", "settings.json");
+    const mcpPath = join(project, ".mcp.json");
+    const userSettings = {
+      theme: "dark",
+      permissions: { allow: ["Bash(git status)"] },
+      hooks: {
+        SessionStart: [
+          { hooks: [{ type: "command", command: "echo user-session", timeout: 5 }] },
+        ],
+        Stop: [{ hooks: [{ type: "command", command: "echo user-stop", timeout: 5 }] }],
+      },
+    };
+    const userMcp = {
+      mcpServers: { github: { type: "stdio", command: "github-mcp" } },
+      customTopLevel: true,
+    };
+    writeJson(settingsPath, userSettings);
+    writeJson(mcpPath, userMcp);
+    return { home, project, settingsPath, mcpPath, userSettings, userMcp };
+  }
+
+  test("backs up, deep-merges beside user hooks/servers, and is idempotent", () => {
+    const { home, project, settingsPath, mcpPath } = fixture();
+    const originalSettings = readFileSync(settingsPath, "utf8");
+    const originalMcp = readFileSync(mcpPath, "utf8");
+
+    const [report] = installHarness("claude-code", { homeDir: home, projectDir: project });
+    expect(report?.detected).toBe(true);
+    expect(actions(report as HarnessInstallReport)).toEqual(["update", "update"]);
+    expect((report as HarnessInstallReport).files.every((file) => file.backupPath)).toBe(true);
+    expect(readFileSync(`${settingsPath}.cortex.bak`, "utf8")).toBe(originalSettings);
+    expect(readFileSync(`${mcpPath}.cortex.bak`, "utf8")).toBe(originalMcp);
+
+    const settings = readJson(settingsPath);
+    expect(settings.theme).toBe("dark");
+    expect(settings.permissions).toEqual({ allow: ["Bash(git status)"] });
+    const hooks = settings.hooks as Record<string, unknown[]>;
+    expect(hooks.SessionStart).toHaveLength(2);
+    expect(JSON.stringify(hooks.SessionStart?.[0])).toContain("echo user-session");
+    expect(JSON.stringify(hooks.SessionStart?.[1])).toContain("cortex recall");
+    expect(JSON.stringify(hooks.UserPromptSubmit?.[0])).toContain("cortex recall");
+    expect(JSON.stringify(hooks.PreCompact?.[0])).toContain("cortex record");
+    expect(JSON.stringify(hooks.Stop?.[0])).toContain("echo user-stop");
+
+    const mcp = readJson(mcpPath);
+    expect(mcp.customTopLevel).toBe(true);
+    const servers = mcp.mcpServers as Record<string, Record<string, unknown>>;
+    expect(servers.github).toEqual({ type: "stdio", command: "github-mcp" });
+    expect(servers.cortex?.type).toBe("http");
+    expect(servers.cortex?.url).toBe("http://127.0.0.1:8787/mcp");
+    expect(servers["cortex-local"]?.command).toBe("npx");
+
+    const firstSettings = readFileSync(settingsPath, "utf8");
+    const firstMcp = readFileSync(mcpPath, "utf8");
+    const [again] = installHarness("claude-code", { homeDir: home, projectDir: project });
+    expect(actions(again as HarnessInstallReport)).toEqual(["unchanged", "unchanged"]);
+    expect(readFileSync(settingsPath, "utf8")).toBe(firstSettings);
+    expect(readFileSync(mcpPath, "utf8")).toBe(firstMcp);
+    expect((again as HarnessInstallReport).files.every((file) => file.backupPath === undefined)).toBe(
+      true,
+    );
+  });
+
+  test("uninstall removes only Cortex-owned entries", () => {
+    const { home, project, settingsPath, mcpPath } = fixture();
+    installHarness("claude-code", { homeDir: home, projectDir: project });
+    const report = single(
+      uninstallHarness("claude-code", { homeDir: home, projectDir: project }),
+      "claude-code",
+    );
+    expect(report.installed).toBe(true);
+
+    const settings = readJson(settingsPath);
+    expect(settings.theme).toBe("dark");
+    expect(settings.permissions).toEqual({ allow: ["Bash(git status)"] });
+    const hooks = settings.hooks as Record<string, unknown[]>;
+    expect(hooks.SessionStart).toHaveLength(1);
+    expect(JSON.stringify(hooks.SessionStart?.[0])).toContain("echo user-session");
+    expect(hooks.UserPromptSubmit).toBeUndefined();
+    expect(hooks.PreCompact).toBeUndefined();
+    expect(JSON.stringify(hooks.Stop?.[0])).toContain("echo user-stop");
+
+    const mcp = readJson(mcpPath);
+    expect(mcp.customTopLevel).toBe(true);
+    expect(mcp.mcpServers).toEqual({ github: { type: "stdio", command: "github-mcp" } });
+  });
+
+  test("--dry-run reports the plan and writes nothing", () => {
+    const home = tempDir("cortex-install-dry-home-");
+    const project = tempDir("cortex-install-dry-project-");
+    const [report] = installHarness("claude-code", {
+      homeDir: home,
+      projectDir: project,
+      dryRun: true,
+    });
+    expect(actions(report as HarnessInstallReport)).toEqual(["create", "create"]);
+    expect((report as HarnessInstallReport).files[0]?.diff).toContain("+ mcpServers");
+    expect(existsSync(join(home, ".claude", "settings.json"))).toBe(false);
+    expect(existsSync(join(project, ".mcp.json"))).toBe(false);
+    expect(existsSync(join(project, ".mcp.json.cortex.bak"))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// opencode
+// ---------------------------------------------------------------------------
+
+describe("install opencode", () => {
+  test("preserves providers/agents, unions plugins, and is idempotent", () => {
+    const home = tempDir("cortex-install-oc-home-");
+    const project = tempDir("cortex-install-oc-project-");
+    const path = join(project, "opencode.json");
+    writeJson(path, {
+      $schema: "https://example.com/custom.json",
+      model: "anthropic/claude-sonnet-4",
+      provider: { anthropic: { options: { apiKey: "{env:ANTHROPIC_API_KEY}" } } },
+      mcp: {
+        servers: {
+          github: { type: "remote", url: "https://example.com/github/mcp" },
+        },
+      },
+      plugin: ["@other/existing-plugin"],
+      skills: [".opencode/skills", "./team-skills"],
+      permissions: [{ action: "tool", resource: "github_*", effect: "allow" }],
+    });
+    const original = readFileSync(path, "utf8");
+
+    const [first] = installHarness("opencode", { homeDir: home, projectDir: project });
+    expect(actions(first as HarnessInstallReport)).toEqual(["update"]);
+    expect(readFileSync(`${path}.cortex.bak`, "utf8")).toBe(original);
+
+    const merged = readJson(path);
+    expect(merged.$schema).toBe("https://example.com/custom.json");
+    expect(merged.provider).toEqual({ anthropic: { options: { apiKey: "{env:ANTHROPIC_API_KEY}" } } });
+    expect(merged.plugin).toEqual(["@other/existing-plugin", "@mocaos/cortex-opencode"]);
+    expect(merged.skills).toEqual([".opencode/skills", "./team-skills"]);
+    const servers = (merged.mcp as Record<string, Record<string, unknown>>).servers as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(servers.github).toEqual({ type: "remote", url: "https://example.com/github/mcp" });
+    expect(servers.cortex?.headers).toEqual({ "X-API-Key": "{env:CORTEX_API_KEY}" });
+    expect(servers["cortex-local"]?.command).toEqual(["npx", "-y", "@mocaos/cortex-mcp"]);
+
+    const text = readFileSync(path, "utf8");
+    const [second] = installHarness("opencode", { homeDir: home, projectDir: project });
+    expect(actions(second as HarnessInstallReport)).toEqual(["unchanged"]);
+    expect(readFileSync(path, "utf8")).toBe(text);
+
+    uninstallHarness("opencode", { homeDir: home, projectDir: project });
+    const removed = readJson(path);
+    expect(removed.provider).toBeDefined();
+    // `$schema` and skills are user config: uninstall must never remove them.
+    expect(removed.$schema).toBe("https://example.com/custom.json");
+    expect(removed.plugin).toEqual(["@other/existing-plugin"]);
+    expect(removed.skills).toEqual([".opencode/skills", "./team-skills"]);
+    const remaining = (removed.mcp as Record<string, Record<string, unknown>>).servers as Record<
+      string,
+      unknown
+    >;
+    expect(remaining.github).toBeDefined();
+    expect(remaining.cortex).toBeUndefined();
+    expect(remaining["cortex-local"]).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// openclaw
+// ---------------------------------------------------------------------------
+
+describe("install openclaw", () => {
+  test("merges MCP + skill env beside agents and channels", () => {
+    const home = tempDir("cortex-install-claw-home-");
+    const project = tempDir("cortex-install-claw-project-");
+    const path = join(home, ".openclaw", "openclaw.json");
+    writeJson(path, {
+      agents: { builder: { model: "anthropic/claude-sonnet-4" } },
+      channels: { slack: { enabled: true } },
+      mcp: { servers: { other: { command: "other-mcp" } } },
+      skills: { entries: { other: { enabled: true, env: { OTHER: "1" } } } },
+    });
+    const original = readFileSync(path, "utf8");
+
+    const [first] = installHarness("openclaw", { homeDir: home, projectDir: project });
+    expect(actions(first as HarnessInstallReport)).toEqual(["update"]);
+    expect(readFileSync(`${path}.cortex.bak`, "utf8")).toBe(original);
+
+    const merged = readJson(path);
+    expect(merged.agents).toEqual({ builder: { model: "anthropic/claude-sonnet-4" } });
+    expect(merged.channels).toEqual({ slack: { enabled: true } });
+    const servers = (merged.mcp as Record<string, Record<string, unknown>>).servers as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(servers.other).toEqual({ command: "other-mcp" });
+    expect(servers.cortex?.transport).toBe("streamable-http");
+    expect(servers["cortex-local"]?.command).toBe("npx");
+    const entries = (merged.skills as Record<string, Record<string, unknown>>).entries as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(entries.other).toEqual({ enabled: true, env: { OTHER: "1" } });
+    expect((entries.cortex?.env as Record<string, string>).CORTEX_SCOPE).toBe("private");
+
+    const text = readFileSync(path, "utf8");
+    const [second] = installHarness("openclaw", { homeDir: home, projectDir: project });
+    expect(actions(second as HarnessInstallReport)).toEqual(["unchanged"]);
+    expect(readFileSync(path, "utf8")).toBe(text);
+
+    uninstallHarness("openclaw", { homeDir: home, projectDir: project });
+    const removed = readJson(path);
+    expect(removed.agents).toEqual({ builder: { model: "anthropic/claude-sonnet-4" } });
+    const remaining = (removed.mcp as Record<string, Record<string, unknown>>).servers as Record<
+      string,
+      unknown
+    >;
+    expect(remaining.other).toBeDefined();
+    expect(remaining.cortex).toBeUndefined();
+    const remainingEntries = (removed.skills as Record<string, Record<string, unknown>>)
+      .entries as Record<string, unknown>;
+    expect(remainingEntries.other).toBeDefined();
+    expect(remainingEntries.cortex).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// pi
+// ---------------------------------------------------------------------------
+
+describe("install pi", () => {
+  test("extends .pi/settings.json and .pi/mcp.json without clobbering", () => {
+    const home = tempDir("cortex-install-pi-home-");
+    const project = tempDir("cortex-install-pi-project-");
+    mkdirSync(join(project, ".pi"), { recursive: true });
+    const settingsPath = join(project, ".pi", "settings.json");
+    const mcpPath = join(project, ".pi", "mcp.json");
+    writeJson(settingsPath, { extensions: ["@other/extension"], theme: "light" });
+    writeJson(mcpPath, { mcpServers: { other: { command: "other-mcp" } } });
+
+    const [first] = installHarness("pi", { homeDir: home, projectDir: project });
+    expect(actions(first as HarnessInstallReport)).toEqual(["update", "update"]);
+    expect(readFileSync(`${settingsPath}.cortex.bak`, "utf8")).toContain("@other/extension");
+
+    const settings = readJson(settingsPath);
+    expect(settings.theme).toBe("light");
+    expect(settings.extensions).toEqual(["@other/extension", "@mocaos/cortex-pi"]);
+    const mcp = readJson(mcpPath);
+    const servers = mcp.mcpServers as Record<string, Record<string, unknown>>;
+    expect(servers.other).toEqual({ command: "other-mcp" });
+    expect(servers.cortex?.exposure).toBe("direct");
+    expect(servers["cortex-local"]?.exposure).toBe("direct");
+
+    const text = readFileSync(mcpPath, "utf8");
+    const [second] = installHarness("pi", { homeDir: home, projectDir: project });
+    expect(actions(second as HarnessInstallReport)).toEqual(["unchanged", "unchanged"]);
+    expect(readFileSync(mcpPath, "utf8")).toBe(text);
+
+    uninstallHarness("pi", { homeDir: home, projectDir: project });
+    const after = readJson(settingsPath);
+    expect(after.theme).toBe("light");
+    expect(after.extensions).toEqual(["@other/extension"]);
+    const afterMcp = readJson(mcpPath);
+    expect(Object.keys(afterMcp.mcpServers as Record<string, unknown>)).toEqual(["other"]);
+  });
+
+  test("honours an explicit URL, scope and literal API key", () => {
+    const home = tempDir("cortex-install-pi2-home-");
+    const project = tempDir("cortex-install-pi2-project-");
+    installHarness("pi", {
+      homeDir: home,
+      projectDir: project,
+      cortexUrl: "https://cortex.example.com/",
+      scopeId: "scope:team_platform",
+      apiKey: "cortex_rw_literal",
+    });
+    const mcp = readJson(join(project, ".pi", "mcp.json"));
+    const servers = mcp.mcpServers as Record<string, Record<string, unknown>>;
+    expect(servers.cortex?.url).toBe("https://cortex.example.com/mcp");
+    expect(servers.cortex?.headers).toEqual({ "X-API-Key": "cortex_rw_literal" });
+    expect((servers["cortex-local"]?.env as Record<string, string>).CORTEX_SCOPE).toBe(
+      "scope:team_platform",
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// hermes and `all`
+// ---------------------------------------------------------------------------
+
+describe("install hermes", () => {
+  test("writes the sidecar and status marker, then removes them cleanly", () => {
+    const home = tempDir("cortex-install-hermes-home-");
+    const project = tempDir("cortex-install-hermes-project-");
+    mkdirSync(join(home, ".hermes", "plugins", "cortex"), { recursive: true });
+    const sidecar = join(home, ".hermes", "cortex.json");
+    writeJson(sidecar, { cli: "/usr/local/bin/cortex", timeout_s: 5 });
+
+    installHarness("hermes", { homeDir: home, projectDir: project });
+    const config = readJson(sidecar);
+    expect(config.cli).toBe("/usr/local/bin/cortex");
+    expect(config.url).toBe("http://127.0.0.1:8787");
+    expect(config.scope).toBe("private");
+    const status = readJson(join(home, ".hermes", "plugins", "cortex", "status.json"));
+    expect(status.provider).toBe("cortex");
+
+    uninstallHarness("hermes", { homeDir: home, projectDir: project });
+    const after = readJson(sidecar);
+    expect(after.url).toBeUndefined();
+    expect(after.scope).toBeUndefined();
+    expect(after.cli).toBe("/usr/local/bin/cortex");
+    expect(existsSync(join(home, ".hermes", "plugins", "cortex", "status.json"))).toBe(false);
+  });
+});
+
+describe("install all", () => {
+  test("detects only what exists on the machine", () => {
+    const home = tempDir("cortex-install-all-home-");
+    const project = tempDir("cortex-install-all-project-");
+    mkdirSync(join(home, ".openclaw"), { recursive: true });
+
+    const reports = installHarness("all", { homeDir: home, projectDir: project });
+    expect(reports.map((report) => report.harness)).toEqual([...SUPPORTED_HARNESSES]);
+    const installed = reports.filter((report) => report.installed);
+    expect(installed.map((report) => report.harness)).toEqual(["openclaw"]);
+    for (const report of reports.filter((entry) => !entry.installed)) {
+      expect(report.skippedReason).toContain("not detected");
+    }
+    expect(existsSync(join(home, ".openclaw", "openclaw.json"))).toBe(true);
+    expect(existsSync(join(project, ".mcp.json"))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// installer hygiene
+// ---------------------------------------------------------------------------
+
+describe("installer hygiene", () => {
+  test("invalid JSON aborts loudly, leaves the file intact and writes no backup", () => {
+    const home = tempDir("cortex-install-badjson-home-");
+    const project = tempDir("cortex-install-badjson-project-");
+    const mcpPath = join(project, ".mcp.json");
+    const original = "{ this is not valid json\n";
+    writeFileSync(mcpPath, original);
+
+    expect(() =>
+      installHarness("claude-code", { homeDir: home, projectDir: project }),
+    ).toThrow(/not valid JSON/);
+    expect(readFileSync(mcpPath, "utf8")).toBe(original);
+    expect(existsSync(`${mcpPath}.cortex.bak`)).toBe(false);
+    expect(existsSync(join(home, ".claude", "settings.json"))).toBe(false);
+  });
+
+  test("the first .cortex.bak is preserved across later runs and written 0600", () => {
+    const home = tempDir("cortex-install-backup-home-");
+    const project = tempDir("cortex-install-backup-project-");
+    const settingsPath = join(home, ".claude", "settings.json");
+    writeJson(settingsPath, { theme: "dark" });
+
+    installHarness("claude-code", { homeDir: home, projectDir: project });
+    const backupPath = `${settingsPath}.cortex.bak`;
+    const firstBackup = readFileSync(backupPath, "utf8");
+    expect(firstBackup).toContain('"theme": "dark"');
+    expect(statSync(backupPath).mode & 0o777).toBe(0o600);
+
+    // A later user edit must not replace the original backup.
+    writeJson(settingsPath, { theme: "dark", userAddedAfterInstall: true });
+    const [second] = installHarness("claude-code", { homeDir: home, projectDir: project });
+    expect(second?.files.some((file) => file.action === "update")).toBe(true);
+    expect(readFileSync(backupPath, "utf8")).toBe(firstBackup);
+    expect(readFileSync(backupPath, "utf8")).not.toContain("userAddedAfterInstall");
+    expect(readFileSync(settingsPath, "utf8")).toContain("userAddedAfterInstall");
+  });
+
+  test("a literal --api-key warns about committed project config", async () => {
+    const home = tempDir("cortex-install-key-home-");
+    const project = tempDir("cortex-install-key-project-");
+    const [report] = installHarness("opencode", {
+      homeDir: home,
+      projectDir: project,
+      apiKey: "cortex_rw_literal",
+    });
+    expect(report?.warnings).toHaveLength(1);
+    expect(report?.warnings[0]).toContain("literal --api-key");
+    expect(report?.warnings[0]).toContain("opencode.json");
+    expect(report?.warnings[0]).toContain("{env:CORTEX_API_KEY}");
+    const servers = (readJson(join(project, "opencode.json")).mcp as Record<
+      string,
+      Record<string, unknown>
+    >).servers as Record<string, Record<string, unknown>>;
+    expect(servers.cortex?.headers).toEqual({ "X-API-Key": "cortex_rw_literal" });
+
+    const cli = await runCli(
+      [
+        "install",
+        "claude-code",
+        "--home",
+        home,
+        "--project",
+        project,
+        "--api-key",
+        "cortex_rw_literal",
+      ],
+      { env: {} },
+    );
+    expect(cli.exitCode).toBe(0);
+    expect(cli.stderr).toContain("cortex: warning (claude-code)");
+    expect(cli.stderr).toContain("literal --api-key");
+    expect(cli.stderr).toContain(".mcp.json");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CLI wiring
+// ---------------------------------------------------------------------------
+
+describe("cortex install CLI", () => {
+  test("installs via flags and prints a plan with --dry-run", async () => {
+    const home = tempDir("cortex-install-cli-home-");
+    const project = tempDir("cortex-install-cli-project-");
+    const result = await runCli(
+      ["install", "opencode", "--home", home, "--project", project, "--dry-run", "--json"],
+      { env: {} },
+    );
+    expect(result.exitCode).toBe(0);
+    const payload = JSON.parse(result.stdout.trim()) as Record<string, unknown>;
+    expect(payload.command).toBe("install");
+    expect(payload.dryRun).toBe(true);
+    expect(existsSync(join(project, "opencode.json"))).toBe(false);
+
+    const real = await runCli(["install", "opencode", "--home", home, "--project", project], {
+      env: {},
+    });
+    expect(real.exitCode).toBe(0);
+    expect(real.stdout).toContain("opencode: installed");
+    expect(existsSync(join(project, "opencode.json"))).toBe(true);
+
+    const removed = await runCli(["uninstall", "opencode", "--home", home, "--project", project], {
+      env: {},
+    });
+    expect(removed.exitCode).toBe(0);
+    expect(removed.stdout).toContain("opencode: uninstalled");
+    // `$schema` and `.opencode/skills` survive: only Cortex entries are removed.
+    expect(existsSync(join(project, "opencode.json"))).toBe(true);
+    const remaining = readJson(join(project, "opencode.json"));
+    expect(remaining.mcp).toBeUndefined();
+    expect(remaining.plugin).toBeUndefined();
+    expect(remaining.skills).toEqual([".opencode/skills"]);
+    expect(remaining.$schema).toBe("https://opencode.ai/config.json");
+  });
+
+  test("rejects an unknown harness with exit code 2", async () => {
+    const home = tempDir("cortex-install-bad-home-");
+    const project = tempDir("cortex-install-bad-project-");
+    const result = await runCli(
+      ["install", "cursor", "--home", home, "--project", project],
+      { env: {} },
+    );
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain("install target must be one of");
+  });
+});
