@@ -7,9 +7,11 @@
  *   - `entries` is the *byte* log — every MCP request body, every MCP response
  *     body, every agent utterance, every operator answer, every error string,
  *     every daemon request log line the harness observes.
- *   - `events` is the *typed* log — the protocol facts (catalog answered,
- *     verify succeeded, connect created id X, sync upserted N, …) the scorers
- *     reason about without re-parsing JSON.
+ *   - `events` is the *ordered protocol* log — tool calls and daemon answers
+ *     exactly as the bridge saw them, plus the operator channel (prompt,
+ *     credential request/answer, upstream delete). `facts.ts` re-pairs the
+ *     bridge pairs into the graded facts, so the agent's own narration can never
+ *     turn a check green.
  *
  * `entries` entries may name the exact credential values they are *allowed* to
  * carry in raw form (an MCP `tools/call` body legitimately contains the PAT it
@@ -50,25 +52,10 @@ export type AgentEvent =
       sourceId: string;
       requested: string[];
       required: string[];
+      /** The question the agent asked, in the catalog's own words. */
+      questions: string[];
     }
   | { kind: "operator-answer"; sourceId: string; fields: Record<string, string> }
-  | { kind: "verify"; sourceId: string; via: string; ok: boolean; message: string }
-  | { kind: "connect"; sourceId: string; via: string; id: string }
-  | {
-      kind: "sync";
-      sourceId: string;
-      via: string;
-      itemsUpserted: number;
-      itemsDeleted: number;
-      evidenceCount: number;
-    }
-  | { kind: "listing"; via: string; ids: string[] }
-  | {
-      kind: "recall";
-      query: string;
-      phase: "initial" | "after-delete";
-      hits: Array<{ sourceUri: string; excerpt: string }>;
-    }
   | { kind: "upstream-delete"; sourceId: string; removed: string[] }
   | { kind: "error"; text: string }
   | { kind: "note"; text: string };

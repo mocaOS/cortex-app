@@ -70,7 +70,6 @@ export function buildOperatorAnswers(input: {
       token: input.gitlabPat,
       baseUrl: input.gitlabBaseUrl,
       repoUrl: input.gitlabRepoUrl,
-      globs: "**/*.md",
     },
     webdav: {
       baseUrl: input.webdavBaseUrl,

@@ -154,6 +154,7 @@ async function executeToolCall(name: string, args: Json, options: LiveAgentOptio
       sourceId,
       requested: fields,
       required: fields,
+      questions: fields.map((key) => `${key}: requested by the model`),
     });
     return operator.ask(
       sourceId,

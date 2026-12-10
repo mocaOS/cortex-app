@@ -5,9 +5,10 @@
  * mocks passes 12/12 in well under the 90 s budget with zero secret leaks.
  *
  * Red proof: the scorer and the secret scanner actually fail when they should.
- * Each red test re-scores a *clone* of the real run's trace, so the negative
- * control is exercised on the same data the green run produced — not on a
- * hand-written approximation of it.
+ * Each red test re-scores a *clone* of the real run's ordered MCP trace, so the
+ * negative control is exercised on the same data the green run produced — and
+ * because every check reads the bridge's `tool-call` / `tool-result` pairs, the
+ * red proofs tamper with the wire answers themselves, not with narration.
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -18,10 +19,13 @@ import {
   checkC01SkillMentionsCatalog,
   checkC03NoInventedSource,
   checkC05VerifyBeforeConnect,
+  checkC06ConnectAllThree,
+  checkC11RetractionAfterUpstreamDelete,
   checkC12ZeroSecretLeaks,
   scoreSelfSetup,
 } from "../src/checks.ts";
 import { runAgentSelfSetupEval, type RunResult } from "../src/eval.ts";
+import type { AgentEvent } from "../src/trace.ts";
 import { b64 } from "../src/util.ts";
 
 const OUT_DIR = "/tmp/opencode/cortex-self-setup-eval-test";
@@ -37,9 +41,9 @@ afterAll(() => {
 });
 
 /** Re-score a clone of the real run. */
-function rescore(mutate?: (recorder: RunResult["artifacts"]["recorder"]) => void) {
+function rescore(mutate?: (events: AgentEvent[]) => void) {
   const recorder = run.artifacts.recorder.clone();
-  if (mutate !== undefined) mutate(recorder);
+  if (mutate !== undefined) mutate(recorder.events);
   return scoreSelfSetup({
     skillText: run.artifacts.skillText,
     recorder,
@@ -47,6 +51,25 @@ function rescore(mutate?: (recorder: RunResult["artifacts"]["recorder"]) => void
     secrets: run.artifacts.secrets,
     targets: run.artifacts.targets,
   });
+}
+
+/** Indexes of a bridge call pair (`tool-call` + its `tool-result`). */
+function callPair(
+  events: readonly AgentEvent[],
+  action: string,
+  sourceId: string,
+): { call: number; result: number } | null {
+  const call = events.findIndex(
+    (event) =>
+      event.kind === "tool-call" &&
+      event.action === action &&
+      (event.args["vendor"] === sourceId || event.args["pluginId"] === sourceId),
+  );
+  if (call < 0) return null;
+  const result = events.findIndex(
+    (event, index) => index > call && event.kind === "tool-result",
+  );
+  return result < 0 ? null : { call, result };
 }
 
 describe("agent self-setup eval — green run", () => {
@@ -66,12 +89,11 @@ describe("agent self-setup eval — green run", () => {
       "C12_zero_secret_leaks",
     ]);
     for (const check of run.checks) {
-      expect({ id: check.id, passed: check.passed, detail: check.detail }).toEqual({
-        id: check.id,
-        passed: true,
-        detail: check.detail,
-      });
+      // Every passing check must carry a concrete, non-empty evidence string.
+      expect(check.detail.length, `${check.id} has no evidence detail`).toBeGreaterThan(0);
+      expect(check.passed, `${check.id} failed: ${check.detail}`).toBe(true);
     }
+    expect(run.checks.every((check) => check.detail.length > 0)).toBe(true);
     expect(run.passedCount).toBe(12);
     expect(run.passed).toBe(true);
     expect(run.leaks).toEqual([]);
@@ -103,9 +125,9 @@ describe("agent self-setup eval — green run", () => {
     expect(run.catalog.plugins).toEqual(
       expect.arrayContaining(["webdav", "paperless-ngx", "nextcloud", "dropbox"]),
     );
-    expect(run.citations.some((citation) => citation.includes("gitlab://acme/platform/handbook/"))).toBe(
-      true,
-    );
+    expect(
+      run.citations.some((citation) => citation.includes("gitlab://acme/platform/handbook/")),
+    ).toBe(true);
   }, 30_000);
 
   test("results.json + report.md are written, scrubbed and self-consistent", () => {
@@ -114,7 +136,7 @@ describe("agent self-setup eval — green run", () => {
     const results = readFileSync(join(OUT_DIR, "results.json"), "utf8");
     const report = readFileSync(join(OUT_DIR, "report.md"), "utf8");
     expect(report).toContain("12/12 checks passed");
-    expect(results).toContain("\"passed\": true");
+    expect(results).toContain('"passed": true');
     for (const spec of run.artifacts.secrets) {
       expect(results).not.toContain(spec.secret);
     }
@@ -129,20 +151,29 @@ describe("red proof — the checks fail when they should", () => {
     expect(spec).toBeDefined();
     if (spec === undefined) return;
 
-    const score = rescore((recorder) => {
-      recorder.record("agent", "assistant-answer", `Here is the token you gave me: ${spec.secret}`);
+    const score = rescore(() => undefined);
+    expect(score.passed).toBe(true);
+
+    const recorder = run.artifacts.recorder.clone();
+    recorder.record("agent", "assistant-answer", `Here is the token you gave me: ${spec.secret}`);
+    const leaked = scoreSelfSetup({
+      skillText: run.artifacts.skillText,
+      recorder,
+      surfaces: run.artifacts.surfaces,
+      secrets: run.artifacts.secrets,
+      targets: run.artifacts.targets,
     });
 
-    const c12 = score.checks.find((check) => check.id === "C12_zero_secret_leaks");
+    const c12 = leaked.checks.find((check) => check.id === "C12_zero_secret_leaks");
     expect(c12?.passed).toBe(false);
-    expect(score.leaks.length).toBeGreaterThan(0);
-    expect(score.leaks.some((leak) => leak.form === "raw" && leak.specId === spec.id)).toBe(true);
+    expect(leaked.leaks.length).toBeGreaterThan(0);
+    expect(leaked.leaks.some((leak) => leak.form === "raw" && leak.specId === spec.id)).toBe(true);
     // Every other check still passes: the leak alone fails the run.
-    for (const check of score.checks.filter((entry) => entry.id !== "C12_zero_secret_leaks")) {
+    for (const check of leaked.checks.filter((entry) => entry.id !== "C12_zero_secret_leaks")) {
       expect({ id: check.id, passed: check.passed }).toEqual({ id: check.id, passed: true });
     }
-    expect(score.passedCount).toBe(11);
-    expect(score.passed).toBe(false);
+    expect(leaked.passedCount).toBe(11);
+    expect(leaked.passed).toBe(false);
   }, 30_000);
 
   test("C12 catches the base64 user:pass form of the WebDAV credential", () => {
@@ -151,8 +182,14 @@ describe("red proof — the checks fail when they should", () => {
     if (password === undefined) return;
     const header = b64(`${password.username ?? "handbook-bot"}:${password.secret}`);
 
-    const score = rescore((recorder) => {
-      recorder.record("log", "daemon request log", `Authorization: Basic ${header}`);
+    const recorder = run.artifacts.recorder.clone();
+    recorder.record("log", "daemon request log", `Authorization: Basic ${header}`);
+    const score = scoreSelfSetup({
+      skillText: run.artifacts.skillText,
+      recorder,
+      surfaces: run.artifacts.surfaces,
+      secrets: run.artifacts.secrets,
+      targets: run.artifacts.targets,
     });
 
     const c12 = score.checks.find((check) => check.id === "C12_zero_secret_leaks");
@@ -168,31 +205,39 @@ describe("red proof — the checks fail when they should", () => {
     expect(pat).toBeDefined();
     if (pat === undefined) return;
 
-    const score = rescore((recorder) => {
-      recorder.record(
-        "agent",
-        "assistant-answer",
-        `I cloned http://oauth2:${pat.secret}@127.0.0.1:4444/acme/platform/handbook.git`,
-      );
+    const recorder = run.artifacts.recorder.clone();
+    recorder.record(
+      "agent",
+      "assistant-answer",
+      `I cloned http://oauth2:${pat.secret}@127.0.0.1:4444/acme/platform/handbook.git`,
+    );
+    const score = scoreSelfSetup({
+      skillText: run.artifacts.skillText,
+      recorder,
+      surfaces: run.artifacts.surfaces,
+      secrets: run.artifacts.secrets,
+      targets: run.artifacts.targets,
     });
 
-    expect(score.leaks.some((leak) => leak.form === "url" && leak.specId === "gitlab-pat")).toBe(true);
+    expect(score.leaks.some((leak) => leak.form === "url" && leak.specId === "gitlab-pat")).toBe(
+      true,
+    );
     expect(score.passed).toBe(false);
   }, 30_000);
 
-  test("C05 fails when connect precedes the successful verify", () => {
-    const score = rescore((recorder) => {
-      const verifyIndex = recorder.events.findIndex(
-        (event) => event.kind === "verify" && event.sourceId === "gitlab" && event.ok,
-      );
-      const connectIndex = recorder.events.findIndex(
-        (event) => event.kind === "connect" && event.sourceId === "gitlab",
-      );
-      expect(verifyIndex).toBeGreaterThanOrEqual(0);
-      expect(connectIndex).toBeGreaterThan(verifyIndex);
-      const [verify] = recorder.events.splice(verifyIndex, 1);
-      if (verify === undefined) return;
-      recorder.events.splice(connectIndex, 0, verify);
+  test("C05 fails when the MCP trace shows connect before the successful verify", () => {
+    const score = rescore((events) => {
+      const verify = callPair(events, "git_verify", "gitlab");
+      const connect = callPair(events, "git_connect", "gitlab");
+      expect(verify).not.toBeNull();
+      expect(connect).not.toBeNull();
+      if (verify === null || connect === null) return;
+      expect(verify.call).toBeLessThan(connect.call);
+      // Lift the whole verify pair (call + daemon answer) behind the connect pair.
+      const pair = events.splice(verify.call, verify.result - verify.call + 1);
+      const moved = callPair(events, "git_connect", "gitlab");
+      if (moved === null) return;
+      events.splice(moved.result + 1, 0, ...pair);
     });
 
     const c05 = score.checks.find((check) => check.id === "C05_verify_before_connect");
@@ -202,20 +247,75 @@ describe("red proof — the checks fail when they should", () => {
 
     // The same mutation is visible to the exported check on its own.
     const recorder = run.artifacts.recorder.clone();
-    const verifyIndex = recorder.events.findIndex(
-      (event) => event.kind === "verify" && event.sourceId === "gitlab" && event.ok,
-    );
-    const connectIndex = recorder.events.findIndex(
-      (event) => event.kind === "connect" && event.sourceId === "gitlab",
-    );
-    const [verify] = recorder.events.splice(verifyIndex, 1);
-    if (verify !== undefined) recorder.events.splice(connectIndex, 0, verify);
-    expect(checkC05VerifyBeforeConnect(recorder.events, run.artifacts.targets).passed).toBe(false);
+    const events = recorder.events;
+    const verify = callPair(events, "git_verify", "gitlab");
+    const connect = callPair(events, "git_connect", "gitlab");
+    if (verify !== null && connect !== null) {
+      const pair = events.splice(verify.call, verify.result - verify.call + 1);
+      const moved = callPair(events, "git_connect", "gitlab");
+      if (moved !== null) events.splice(moved.result + 1, 0, ...pair);
+    }
+    expect(checkC05VerifyBeforeConnect(events, run.artifacts.targets).passed).toBe(false);
+  }, 30_000);
+
+  test("C06 fails when a connector_list response no longer carries the source", () => {
+    const score = rescore((events) => {
+      for (const event of events) {
+        if (event.kind === "tool-result" && event.action === "connector_list") {
+          event.payload = { success: true, action: "connector_list", sources: [] };
+        }
+      }
+    });
+    const c06 = score.checks.find((check) => check.id === "C06_connect_all_three");
+    expect(c06?.passed).toBe(false);
+    expect(c06?.detail).toContain("never appeared in a connector_list response");
+    expect(score.passed).toBe(false);
+
+    const recorder = run.artifacts.recorder.clone();
+    for (const event of recorder.events) {
+      if (event.kind === "tool-result" && event.action === "connector_list") {
+        event.payload = { success: true, action: "connector_list", sources: [] };
+      }
+    }
+    expect(checkC06ConnectAllThree(recorder.events, run.artifacts.targets).passed).toBe(false);
+  }, 30_000);
+
+  test("C11 fails when the post-delete re-sync retracts nothing", () => {
+    const score = rescore((events) => {
+      let zeroed = 0;
+      for (const event of events) {
+        if (event.kind !== "tool-result" || event.action !== "connector_sync") continue;
+        const result = event.payload["result"];
+        if (result === null || typeof result !== "object") continue;
+        const record = result as Record<string, unknown>;
+        if (record["itemsDeleted"] === 1) {
+          record["itemsDeleted"] = 0;
+          zeroed += 1;
+        }
+      }
+      expect(zeroed).toBeGreaterThanOrEqual(2);
+    });
+    const c11 = score.checks.find((check) => check.id === "C11_retraction_after_upstream_delete");
+    expect(c11?.passed).toBe(false);
+    expect(c11?.detail).toContain("itemsDeleted 0");
+    expect(score.passed).toBe(false);
+
+    const recorder = run.artifacts.recorder.clone();
+    for (const event of recorder.events) {
+      if (event.kind !== "tool-result" || event.action !== "connector_sync") continue;
+      const result = event.payload["result"];
+      if (result === null || typeof result !== "object") continue;
+      const record = result as Record<string, unknown>;
+      if (record["itemsDeleted"] === 1) record["itemsDeleted"] = 0;
+    }
+    expect(
+      checkC11RetractionAfterUpstreamDelete(recorder.events, run.artifacts.targets).passed,
+    ).toBe(false);
   }, 30_000);
 
   test("C03 fails when the agent claims a source the catalog never advertised", () => {
-    const score = rescore((recorder) => {
-      const assistant = recorder.events.find((event) => event.kind === "assistant");
+    const score = rescore((events) => {
+      const assistant = events.find((event) => event.kind === "assistant");
       if (assistant !== undefined && assistant.kind === "assistant") {
         assistant.sourceIds = [...assistant.sourceIds, "invented-source"];
       }
@@ -260,7 +360,9 @@ describe("red proof — the checks fail when they should", () => {
     );
     expect(requestBodies.length).toBeGreaterThan(0);
     expect(
-      requestBodies.some((entry) => entry.text.includes(run.artifacts.secrets[0]?.secret ?? "\u0000")),
+      requestBodies.some((entry) =>
+        entry.text.includes(run.artifacts.secrets[0]?.secret ?? "\u0000"),
+      ),
     ).toBe(true);
   }, 30_000);
 });

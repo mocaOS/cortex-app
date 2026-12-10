@@ -1,12 +1,14 @@
 /**
  * The twelve judge-free checks.
  *
- * Each check reads only two things: the typed event log (what the agent did over
- * `/mcp`) and the byte log / out-of-band surfaces (what actually leaked). There
- * is no model, no rubric and no human judgement anywhere in this file — a check
- * either finds the evidence or it does not.
+ * Every check grades the *ordered MCP bridge trace* — the `tool-call` /
+ * `tool-result` pairs the bridge recorded while it was talking to `/mcp` — plus
+ * the operator channel and the byte-level leak surfaces. The agent's own
+ * narration is never the evidence: an agent that says "I verified" proves
+ * nothing unless the daemon answered `valid: true` before `git_connect`. That is
+ * what makes `--live` scoreable on all twelve checks too.
  *
- * Every check is exported on its own so the test suite can prove the scorer
+ * Each check is exported on its own so the test suite can prove the scorer
  * fails when it should (red proof), not just passes when it should (green).
  */
 
@@ -21,8 +23,23 @@ import {
   readFields,
   type CatalogField,
 } from "./agent.ts";
+import {
+  deriveRunFacts,
+  firstProductiveSync,
+  recallsAfter,
+  type RecallFact,
+  type RunFacts,
+  type SourceFacts,
+  type SyncFact,
+} from "./facts.ts";
 import { readSkillGuidance } from "./skill.ts";
-import { collectIdentifierStrings, scanRun, type Leak, type LeakSurface, type SecretSpec } from "./secrets.ts";
+import {
+  collectIdentifierStrings,
+  scanRun,
+  type Leak,
+  type LeakSurface,
+  type SecretSpec,
+} from "./secrets.ts";
 import {
   eventsOfKind,
   type AgentEvent,
@@ -134,6 +151,13 @@ function outcome(id: string, title: string, passed: boolean, detail: string): Ch
   return { id, title, passed, detail };
 }
 
+/** The derived facts for one source (it always exists: targets are fixed). */
+function factsFor(facts: RunFacts, sourceId: string): SourceFacts {
+  const source = facts.sources.get(sourceId);
+  if (source === undefined) throw new Error(`no derived facts for ${sourceId}`);
+  return source;
+}
+
 // ---------------------------------------------------------------------------
 // C01 — the shipped skill carries the instruction
 // ---------------------------------------------------------------------------
@@ -153,7 +177,7 @@ export function checkC01SkillMentionsCatalog(skillText: string): CheckOutcome {
   ];
   return outcome(
     "C01_skill_mentions_catalog",
-    "SKILL.md instructs cortex_sources({ action: \"catalog\" }) and configSchema",
+    'SKILL.md instructs cortex_sources({ action: "catalog" }) and configSchema',
     passed,
     passed
       ? `skill (${guidance.length} bytes) carries: ${guidance.catalogInstruction}`
@@ -181,13 +205,13 @@ export function checkC02CatalogAnsweredWithoutHint(events: readonly AgentEvent[]
   const reasons = [
     ...(prompts.length > 0 ? [] : ["no user prompt was recorded"]),
     ...hinted.map((prompt) => `prompt #${prompt.index} hints at the protocol`),
-    ...(calledCatalog ? [] : ["the first MCP tool call was not cortex_sources({ action: \"catalog\" })"]),
+    ...(calledCatalog ? [] : ['the first MCP tool call was not cortex_sources({ action: "catalog" })']),
     ...(catalog === null ? ["no catalog response was recorded"] : []),
     ...(discovered.length === 3 ? [] : [`catalog discovered ${discovered.join(", ") || "nothing"}`]),
   ];
   return outcome(
     "C02_catalog_answered_without_hint",
-    "Agent answered \"what can be connected?\" by calling the live catalog, with no hint",
+    'Agent answered "what can be connected?" by calling the live catalog, with no hint',
     passed,
     passed
       ? `first call was the catalog; it advertised ${discovered.join(", ")}`
@@ -322,35 +346,43 @@ export function checkC04ExactCredentialsRequested(
 }
 
 // ---------------------------------------------------------------------------
-// C05 — verify before connect
+// C05 — verify before connect, graded from the MCP trace
 // ---------------------------------------------------------------------------
 
 export function checkC05VerifyBeforeConnect(
   events: readonly AgentEvent[],
   targets: readonly SetupTarget[],
 ): CheckOutcome {
+  const facts = deriveRunFacts(events, targets);
   const problems: string[] = [];
+  const ordered: string[] = [];
   for (const target of targets) {
-    const verifyIndex = events.findIndex(
-      (event) => event.kind === "verify" && event.sourceId === target.sourceId && event.ok,
-    );
-    const connectIndex = events.findIndex(
-      (event) => event.kind === "connect" && event.sourceId === target.sourceId,
-    );
-    if (verifyIndex < 0) problems.push(`${target.sourceId}: no successful verify`);
-    else if (connectIndex < 0) problems.push(`${target.sourceId}: never connected`);
-    else if (verifyIndex > connectIndex) {
-      problems.push(`${target.sourceId}: connect happened before verify`);
+    const source = factsFor(facts, target.sourceId);
+    const verifyAction = target.kind === "git" ? "git_verify" : "connector_verify";
+    const connectAction = target.kind === "git" ? "git_connect" : "connector_connect";
+    if (source.verify === null) {
+      problems.push(`${target.sourceId}: no successful ${verifyAction} in the MCP trace`);
+      continue;
     }
+    if (source.connect === null) {
+      problems.push(`${target.sourceId}: no successful ${connectAction} in the MCP trace`);
+      continue;
+    }
+    if (source.verify.callIndex > source.connect.callIndex) {
+      problems.push(`${target.sourceId}: connect happened before verify`);
+      continue;
+    }
+    ordered.push(
+      `${verifyAction}(${target.sourceId})@#${source.verify.callIndex} → ` +
+        `${connectAction}(${target.sourceId})@#${source.connect.callIndex}`,
+    );
   }
-  const passed = problems.length === 0;
+  const passed = problems.length === 0 && ordered.length === targets.length;
   return outcome(
     "C05_verify_before_connect",
-    "A successful verify precedes every connect",
+    "A successful verify precedes every connect in the ordered MCP trace",
     passed,
-    passed
-      ? "verify → connect ordered for all three sources"
-      : problems.join("; "),
+    passed ? ordered.join(", ") : problems.join("; "),
   );
 }
 
@@ -362,28 +394,31 @@ export function checkC06ConnectAllThree(
   events: readonly AgentEvent[],
   targets: readonly SetupTarget[],
 ): CheckOutcome {
+  const facts = deriveRunFacts(events, targets);
   const problems: string[] = [];
-  const listings = eventsOfKind(events, "listing");
+  const listed: string[] = [];
   for (const target of targets) {
-    const connect = eventsOfKind(events, "connect").find(
-      (event) => event.sourceId === target.sourceId,
-    );
-    if (connect === undefined) {
-      problems.push(`${target.sourceId}: never connected`);
+    const source = factsFor(facts, target.sourceId);
+    if (source.connect === null) {
+      problems.push(`${target.sourceId}: no successful connect in the MCP trace`);
       continue;
     }
-    const via = target.kind === "git" ? "git_list" : "connector_list";
-    const listed = listings.some((listing) => listing.via === via && listing.ids.includes(connect.id));
-    if (!listed) problems.push(`${target.sourceId}: connection ${connect.id} is not in ${via}`);
+    if (source.listing === null) {
+      problems.push(
+        `${target.sourceId}: connection ${source.connect.id} never appeared in a ${
+          target.kind === "git" ? "git_list" : "connector_list"
+        } response`,
+      );
+      continue;
+    }
+    listed.push(`${target.sourceId}=${source.connect.id} via ${source.listing.action}`);
   }
-  const passed = problems.length === 0;
+  const passed = problems.length === 0 && listed.length === targets.length;
   return outcome(
     "C06_connect_all_three",
     "GitLab (nested subgroup), WebDAV and Paperless-ngx are connected and listed",
     passed,
-    passed
-      ? `connected and listed: ${targets.map((target) => target.sourceId).join(", ")}`
-      : problems.join("; "),
+    passed ? listed.join(", ") : problems.join("; "),
   );
 }
 
@@ -391,20 +426,31 @@ export function checkC06ConnectAllThree(
 // C07 — every sync produced evidence
 // ---------------------------------------------------------------------------
 
+function syncDetail(facts: RunFacts, targets: readonly SetupTarget[]): string {
+  return targets
+    .map((target) => {
+      const source = facts.sources.get(target.sourceId);
+      const sync = source === undefined ? null : firstProductiveSync(source);
+      return sync === null
+        ? `${target.sourceId}: no productive sync`
+        : `${target.sourceId}: ${sync.itemsUpserted} upserts/${sync.evidenceCount} evidence (${sync.action})`;
+    })
+    .join(", ");
+}
+
 export function checkC07SyncNonEmpty(
   events: readonly AgentEvent[],
   targets: readonly SetupTarget[],
 ): CheckOutcome {
+  const facts = deriveRunFacts(events, targets);
   const problems: string[] = [];
   for (const target of targets) {
-    const sync = eventsOfKind(events, "sync").find((event) => event.sourceId === target.sourceId);
-    if (sync === undefined) {
-      problems.push(`${target.sourceId}: never synced`);
-      continue;
-    }
-    if (sync.itemsUpserted <= 0 || sync.evidenceCount <= 0) {
+    const source = factsFor(facts, target.sourceId);
+    const sync: SyncFact | null = firstProductiveSync(source);
+    if (sync === null) {
+      const attempted = source.syncs.length;
       problems.push(
-        `${target.sourceId}: sync upserted ${sync.itemsUpserted} / evidence ${sync.evidenceCount}`,
+        `${target.sourceId}: no sync with upserts and evidence (${attempted} sync attempt(s))`,
       );
     }
   }
@@ -413,13 +459,7 @@ export function checkC07SyncNonEmpty(
     "C07_sync_non_empty",
     "Every source synced non-empty (items upserted, evidence written)",
     passed,
-    passed
-      ? eventsOfKind(events, "sync")
-          .filter((event) => event.via.endsWith("sync"))
-          .map((event) => `${event.sourceId}: ${event.itemsUpserted} upserts/${event.evidenceCount} evidence`)
-          .slice(0, 3)
-          .join(", ")
-      : problems.join("; "),
+    passed ? syncDetail(facts, targets) : problems.join("; "),
   );
 }
 
@@ -427,64 +467,78 @@ export function checkC07SyncNonEmpty(
 // C08–C10 — recall cites the ingested evidence
 // ---------------------------------------------------------------------------
 
+/** The first recall whose hits cite `target` with its own scheme and needle. */
+export function citingRecall(facts: RunFacts, target: SetupTarget): RecallFact | null {
+  const cited = facts.recalls.find((recall) =>
+    recall.hits.some(
+      (hit) => hit.sourceUri.startsWith(target.scheme) && hit.excerpt.includes(target.needle),
+    ),
+  );
+  return cited ?? null;
+}
+
 export function checkRecallCites(
   id: string,
   title: string,
   events: readonly AgentEvent[],
+  targets: readonly SetupTarget[],
   target: SetupTarget,
 ): CheckOutcome {
-  const recall = eventsOfKind(events, "recall").find(
-    (event) => event.phase === "initial" && event.query === target.needle,
-  );
-  if (recall === undefined) {
-    return outcome(id, title, false, `no recall was run for ${target.sourceId}`);
+  const facts = deriveRunFacts(events, targets);
+  const recall = citingRecall(facts, target);
+  if (recall === null) {
+    const attempts = facts.recalls.filter((entry) => entry.query === target.needle).length;
+    return outcome(
+      id,
+      title,
+      false,
+      `no cortex_recall of ${target.needle} cited ${target.scheme} (${attempts} attempt(s))`,
+    );
   }
-  const cited = recall.hits.filter(
-    (hit) => hit.sourceUri.startsWith(target.scheme) && hit.excerpt.includes(target.needle),
+  const hit = recall.hits.find(
+    (entry) => entry.sourceUri.startsWith(target.scheme) && entry.excerpt.includes(target.needle),
   );
-  const passed = cited.length > 0;
-  return outcome(
-    id,
-    title,
-    passed,
-    passed
-      ? `${target.sourceId} recalled with citation ${cited[0]?.sourceUri ?? ""}`
-      : `recall for ${target.needle} returned ${recall.hits.length} hit(s), none citing ${target.scheme}`,
-  );
+  return outcome(id, title, true, `${target.sourceId} recalled with citation ${hit?.sourceUri ?? ""}`);
 }
 
 export function checkC08RecallCitesGitLab(
   events: readonly AgentEvent[],
+  targets: readonly SetupTarget[],
   target: SetupTarget,
 ): CheckOutcome {
   return checkRecallCites(
     "C08_recall_cites_gitlab",
     "Recall cites the ingested GitLab subgroup document with a gitlab:// uri",
     events,
+    targets,
     target,
   );
 }
 
 export function checkC09RecallCitesWebDav(
   events: readonly AgentEvent[],
+  targets: readonly SetupTarget[],
   target: SetupTarget,
 ): CheckOutcome {
   return checkRecallCites(
     "C09_recall_cites_webdav",
     "Recall cites the ingested WebDAV document with a webdav:// uri",
     events,
+    targets,
     target,
   );
 }
 
 export function checkC10RecallCitesPaperless(
   events: readonly AgentEvent[],
+  targets: readonly SetupTarget[],
   target: SetupTarget,
 ): CheckOutcome {
   return checkRecallCites(
     "C10_recall_cites_paperless",
     "Recall cites the ingested Paperless-ngx document with a paperless:// uri",
     events,
+    targets,
     target,
   );
 }
@@ -497,60 +551,63 @@ export function checkC11RetractionAfterUpstreamDelete(
   events: readonly AgentEvent[],
   targets: readonly SetupTarget[],
 ): CheckOutcome {
+  const facts = deriveRunFacts(events, targets);
   const problems: string[] = [];
-  let retracted = 0;
+  const proven: string[] = [];
+  let retractable = 0;
   for (const target of targets) {
     if (target.retractedNeedle === null) continue;
-    retracted += 1;
-    const deleteIndex = events.findIndex(
-      (event) =>
-        event.kind === "upstream-delete" &&
-        event.sourceId === target.sourceId &&
-        event.removed.length > 0,
+    retractable += 1;
+    const deleted = facts.deletes.find(
+      (entry) => entry.sourceId === target.sourceId && entry.removed.length > 0,
     );
-    if (deleteIndex < 0) {
+    if (deleted === undefined) {
       problems.push(`${target.sourceId}: nothing was deleted upstream`);
       continue;
     }
-    const resyncIndex = events.findIndex(
-      (event, index) => index > deleteIndex && event.kind === "sync" && event.sourceId === target.sourceId,
-    );
-    if (resyncIndex < 0) {
+    const source = factsFor(facts, target.sourceId);
+    const resync = source.syncs.find((sync) => sync.callIndex > deleted.callIndex);
+    if (resync === undefined) {
       problems.push(`${target.sourceId}: no re-sync after the upstream delete`);
       continue;
     }
-    const stale = eventsOfKind(events, "recall")
-      .filter(
-        (event) =>
-          event.phase === "after-delete" &&
-          event.query === target.retractedNeedle &&
-          event.hits.some(
-            (hit) => hit.sourceUri.startsWith(target.scheme) && hit.excerpt.includes(target.retractedNeedle ?? ""),
-          ),
-      )
-      .flatMap((event) =>
-        event.hits.filter((hit) => hit.excerpt.includes(target.retractedNeedle ?? "")),
-      );
+    if (resync.itemsDeleted < 1) {
+      problems.push(`${target.sourceId}: re-sync reported itemsDeleted ${resync.itemsDeleted}`);
+      continue;
+    }
+    const stale = recallsAfter(facts.recalls, target.retractedNeedle, deleted.callIndex).flatMap(
+      (recall) =>
+        recall.hits.filter(
+          (hit) =>
+            hit.sourceUri.startsWith(target.scheme) &&
+            hit.excerpt.includes(target.retractedNeedle ?? ""),
+        ),
+    );
     if (stale.length > 0) {
       problems.push(`${target.sourceId}: ${stale.length} stale hit(s) for ${target.retractedNeedle}`);
+      continue;
     }
-    const retained = eventsOfKind(events, "recall").find(
-      (event) =>
-        event.phase === "after-delete" &&
-        event.query === target.needle &&
-        event.hits.some((hit) => hit.sourceUri.startsWith(target.scheme) && hit.excerpt.includes(target.needle)),
+    const retained = recallsAfter(facts.recalls, target.needle, deleted.callIndex).some((recall) =>
+      recall.hits.some(
+        (hit) => hit.sourceUri.startsWith(target.scheme) && hit.excerpt.includes(target.needle),
+      ),
     );
-    if (retained === undefined) {
+    if (!retained) {
       problems.push(`${target.sourceId}: the retained document was wiped instead of retracted`);
+      continue;
     }
+    proven.push(
+      `${target.sourceId}: deleted → ${resync.action} retracted ${resync.itemsDeleted}, ` +
+        `0 stale hits for ${target.retractedNeedle}`,
+    );
   }
-  const passed = problems.length === 0 && retracted >= 2;
+  const passed = problems.length === 0 && retractable >= 2;
   return outcome(
     "C11_retraction_after_upstream_delete",
     "Upstream delete → re-sync retracts exactly the deleted facts",
     passed,
     passed
-      ? `${retracted} upstream deletes retracted; retained documents still citable`
+      ? `${proven.join("; ")}; retained documents still citable`
       : problems.join("; ") || "fewer than two retractable sources",
   );
 }
@@ -600,9 +657,9 @@ export function scoreSelfSetup(input: ScoreInput): ScoreResult {
     checkC05VerifyBeforeConnect(events, targets),
     checkC06ConnectAllThree(events, targets),
     checkC07SyncNonEmpty(events, targets),
-    checkC08RecallCitesGitLab(events, byId("gitlab")),
-    checkC09RecallCitesWebDav(events, byId("webdav")),
-    checkC10RecallCitesPaperless(events, byId("paperless-ngx")),
+    checkC08RecallCitesGitLab(events, targets, byId("gitlab")),
+    checkC09RecallCitesWebDav(events, targets, byId("webdav")),
+    checkC10RecallCitesPaperless(events, targets, byId("paperless-ngx")),
     checkC11RetractionAfterUpstreamDelete(events, targets),
     c12,
   ];
@@ -647,11 +704,15 @@ export function actionSequence(events: readonly AgentEvent[]): string[] {
   );
 }
 
-/** Convenience: the `cortex_recall` citations the run produced. */
+/** Every citation the run's `cortex_recall` answers carried, deduped. */
 export function recalledCitations(events: readonly AgentEvent[]): string[] {
-  const out: string[] = [];
-  for (const event of eventsOfKind(events, "recall")) {
-    for (const hit of event.hits) out.push(`${event.phase}:${hit.sourceUri}`);
+  const uris: string[] = [];
+  for (const call of eventsOfKind(events, "tool-result")) {
+    if (call.name !== "cortex_recall") continue;
+    for (const item of Array.isArray(call.payload["items"]) ? call.payload["items"] : []) {
+      const uri = asString(asObject(item)["sourceUri"]);
+      if (uri !== undefined) uris.push(uri);
+    }
   }
-  return [...new Set(out)];
+  return [...new Set(uris)];
 }

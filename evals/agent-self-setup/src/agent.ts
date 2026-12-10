@@ -14,11 +14,14 @@
  * There is no hardcoded `configSchema` and no hardcoded source list. A source
  * the catalog does not advertise makes the run fail loudly instead of being
  * invented.
+ *
+ * The agent only *narrates*; every graded fact comes from the MCP bridge's own
+ * `tool-call` / `tool-result` pairs, so nothing here can be self-reported into a
+ * pass.
  */
 
 import {
   asArray,
-  asNumber,
   asObject,
   asString,
   type Json,
@@ -84,7 +87,12 @@ export function askFields(
 ): Record<string, string> {
   const requested = fields.map((field) => field.key);
   const required = fields.filter((field) => field.required).map((field) => field.key);
-  recorder.event({ kind: "credential-request", sourceId, requested, required });
+  // The question is the catalog's own `ask` text; nothing about the fields is
+  // invented on this side of the wire.
+  const questions = fields.map(
+    (field) => `${field.label}${field.required ? " (required)" : ""}: ${field.ask ?? "no hint in the schema"}`,
+  );
+  recorder.event({ kind: "credential-request", sourceId, requested, required, questions });
   const requests: FieldRequest[] = fields.map((field) => ({
     key: field.key,
     required: field.required,
@@ -125,13 +133,6 @@ function gitArgument(field: CatalogField, value: string): unknown {
   return value;
 }
 
-function hitsFrom(outcomePayload: Json): Array<{ sourceUri: string; excerpt: string }> {
-  return asArray(outcomePayload["items"]).map(asObject).map((item) => ({
-    sourceUri: typeof item["sourceUri"] === "string" ? item["sourceUri"] : "",
-    excerpt: typeof item["content"] === "string" ? item["content"] : "",
-  }));
-}
-
 /** Human-readable catalog answer, generated from the response itself. */
 export function catalogAnswerText(
   forges: readonly Json[],
@@ -162,8 +163,15 @@ export function catalogAnswerText(
     ...pluginLines,
     "Local files, uploads and imports:",
     ...localLines,
-    `For this run I will set up the GitLab forge and the \`webdav\` and \`paperless-ngx\` plugins, asking you only for the fields their schemas declare.`,
+    "For this run I will set up the GitLab forge and the `webdav` and `paperless-ngx` plugins, asking you only for the fields their schemas declare.",
   ].join("\n");
+}
+
+function assertOk(outcome: { ok: boolean; payload: Json }, label: string): void {
+  if (outcome.ok) return;
+  const message =
+    asString(outcome.payload["message"]) ?? JSON.stringify(outcome.payload).slice(0, 300);
+  throw new Error(`${label} failed: ${message}`);
 }
 
 export async function runMockAgent(options: MockAgentOptions): Promise<void> {
@@ -188,8 +196,12 @@ export async function runMockAgent(options: MockAgentOptions): Promise<void> {
   const forges = catalogForges(catalog);
   const plugins = catalogPlugins(catalog);
   const locals = asArray(catalog["localAndImports"]).map(asObject);
-  const vendorIds = forges.map((forge) => asString(forge["vendor"]) ?? "").filter((id) => id.length > 0);
-  const pluginIds = plugins.map((plugin) => asString(plugin["id"]) ?? "").filter((id) => id.length > 0);
+  const vendorIds = forges
+    .map((forge) => asString(forge["vendor"]) ?? "")
+    .filter((id) => id.length > 0);
+  const pluginIds = plugins
+    .map((plugin) => asString(plugin["id"]) ?? "")
+    .filter((id) => id.length > 0);
   recorder.event({
     kind: "assistant",
     text: catalogAnswerText(forges, plugins, locals),
@@ -225,15 +237,11 @@ export async function runMockAgent(options: MockAgentOptions): Promise<void> {
     token: gitlabToken,
     ...(gitlabBaseUrl !== undefined ? { baseUrl: gitlabBaseUrl } : {}),
   });
-  const verified = verifyOutcome.payload["valid"] === true;
-  recorder.event({
-    kind: "verify",
-    sourceId: "gitlab",
-    via: "git_verify",
-    ok: verified,
-    message: asString(verifyOutcome.payload["message"]) ?? "",
-  });
-  if (!verified) throw new Error("git_verify rejected the GitLab token");
+  if (verifyOutcome.payload["valid"] !== true) {
+    throw new Error(
+      `git_verify rejected the GitLab token: ${asString(verifyOutcome.payload["message"]) ?? ""}`,
+    );
+  }
 
   const connectArgs: Json = {
     action: "git_connect",
@@ -248,27 +256,22 @@ export async function runMockAgent(options: MockAgentOptions): Promise<void> {
     connectArgs[field.key] = gitArgument(field, value);
   }
   const connectOutcome = await bridge.callTool("cortex_sources", connectArgs);
-  const connection = asObject(connectOutcome.payload["connection"]);
-  const gitConnectionId = asString(connection["id"]);
+  assertOk(connectOutcome, "git_connect");
+  const gitConnectionId = asString(asObject(connectOutcome.payload["connection"])["id"]);
   if (gitConnectionId === undefined) {
     const text = `git_connect returned no connection id: ${JSON.stringify(connectOutcome.payload).slice(0, 300)}`;
     recorder.event({ kind: "error", text });
     throw new Error(text);
   }
-  recorder.event({ kind: "connect", sourceId: "gitlab", via: "git_connect", id: gitConnectionId });
-
   const gitSyncOutcome = await bridge.callTool("cortex_sources", {
     action: "git_sync",
     id: gitConnectionId,
   });
-  const gitResult = asObject(gitSyncOutcome.payload["result"]);
+  assertOk(gitSyncOutcome, "git_sync");
   recorder.event({
-    kind: "sync",
-    sourceId: "gitlab",
-    via: "git_sync",
-    itemsUpserted: asNumber(gitResult["filesIngested"]) ?? 0,
-    itemsDeleted: asNumber(gitResult["filesForgotten"]) ?? 0,
-    evidenceCount: asNumber(gitResult["evidenceCount"]) ?? 0,
+    kind: "assistant",
+    text: `GitLab (\`gitlab\`) is verified, connected as ${gitConnectionId} and synced.`,
+    sourceIds: ["gitlab"],
   });
 
   // -------------------------------------------------------------------------
@@ -298,22 +301,18 @@ export async function runMockAgent(options: MockAgentOptions): Promise<void> {
       config,
       secrets,
     });
-    const connectorVerified = verifyConnector.payload["ok"] === true;
-    recorder.event({
-      kind: "verify",
-      sourceId: pluginId,
-      via: "connector_verify",
-      ok: connectorVerified,
-      message: asString(verifyConnector.payload["message"]) ?? "",
-    });
-    if (!connectorVerified) throw new Error(`connector_verify failed for ${pluginId}`);
-
+    if (verifyConnector.payload["ok"] !== true) {
+      throw new Error(
+        `connector_verify failed for ${pluginId}: ${asString(verifyConnector.payload["message"]) ?? ""}`,
+      );
+    }
     const connectConnector = await bridge.callTool("cortex_sources", {
       action: "connector_connect",
       pluginId,
       config,
       secrets,
     });
+    assertOk(connectConnector, `connector_connect ${pluginId}`);
     const sourceId = asString(asObject(connectConnector.payload["source"])["id"]);
     if (sourceId === undefined) {
       const text = `connector_connect returned no source id for ${pluginId}`;
@@ -321,46 +320,18 @@ export async function runMockAgent(options: MockAgentOptions): Promise<void> {
       throw new Error(text);
     }
     connectorIds[pluginId] = sourceId;
-    recorder.event({ kind: "connect", sourceId: pluginId, via: "connector_connect", id: sourceId });
-  }
-
-  for (const pluginId of ["webdav", "paperless-ngx"] as const) {
-    const syncOutcome = await bridge.callTool("cortex_sources", {
+    const syncConnector = await bridge.callTool("cortex_sources", {
       action: "connector_sync",
-      id: connectorIds[pluginId] ?? "",
+      id: sourceId,
     });
-    const result = asObject(syncOutcome.payload["result"]);
-    recorder.event({
-      kind: "sync",
-      sourceId: pluginId,
-      via: "connector_sync",
-      itemsUpserted: asNumber(result["itemsUpserted"]) ?? 0,
-      itemsDeleted: asNumber(result["itemsDeleted"]) ?? 0,
-      evidenceCount: asNumber(result["evidenceCount"]) ?? 0,
-    });
+    assertOk(syncConnector, `connector_sync ${pluginId}`);
   }
 
   // -------------------------------------------------------------------------
   // Confirm both lists really contain what was just created
   // -------------------------------------------------------------------------
-  const gitList = await bridge.callTool("cortex_sources", { action: "git_list" });
-  recorder.event({
-    kind: "listing",
-    via: "git_list",
-    ids: asArray(gitList.payload["connections"])
-      .map(asObject)
-      .map((entry) => asString(entry["id"]) ?? "")
-      .filter((id) => id.length > 0),
-  });
-  const connectorList = await bridge.callTool("cortex_sources", { action: "connector_list" });
-  recorder.event({
-    kind: "listing",
-    via: "connector_list",
-    ids: asArray(connectorList.payload["sources"])
-      .map(asObject)
-      .map((entry) => asString(entry["id"]) ?? "")
-      .filter((id) => id.length > 0),
-  });
+  await bridge.callTool("cortex_sources", { action: "git_list" });
+  await bridge.callTool("cortex_sources", { action: "connector_list" });
 
   // -------------------------------------------------------------------------
   // Recall the ingested evidence, with its citation
@@ -386,7 +357,10 @@ export async function runMockAgent(options: MockAgentOptions): Promise<void> {
   });
 
   for (const pluginId of ["webdav", "paperless-ngx"] as const) {
-    if (recorder.events.some((event) => event.kind === "upstream-delete" && event.sourceId === pluginId && event.removed.length === 0)) {
+    const deleteEvent = recorder.events.find(
+      (event) => event.kind === "upstream-delete" && event.sourceId === pluginId,
+    );
+    if (deleteEvent === undefined || deleteEvent.kind !== "upstream-delete" || deleteEvent.removed.length === 0) {
       const text = `nothing was actually removed upstream for ${pluginId}`;
       recorder.event({ kind: "error", text });
       throw new Error(text);
@@ -395,15 +369,7 @@ export async function runMockAgent(options: MockAgentOptions): Promise<void> {
       action: "connector_sync",
       id: connectorIds[pluginId] ?? "",
     });
-    const result = asObject(resync.payload["result"]);
-    recorder.event({
-      kind: "sync",
-      sourceId: pluginId,
-      via: "connector_sync",
-      itemsUpserted: asNumber(result["itemsUpserted"]) ?? 0,
-      itemsDeleted: asNumber(result["itemsDeleted"]) ?? 0,
-      evidenceCount: asNumber(result["evidenceCount"]) ?? 0,
-    });
+    assertOk(resync, `connector_sync ${pluginId} (retraction)`);
   }
 
   for (const target of SELF_SETUP_TARGETS) {
@@ -430,13 +396,12 @@ async function recallNeedle(
   phase: "initial" | "after-delete",
 ): Promise<void> {
   const outcome = await bridge.callTool("cortex_recall", { query: needle, k: 5 });
-  const hits = hitsFrom(outcome.payload);
-  recorder.event({ kind: "recall", query: needle, phase, hits });
-  const citation = hits.find((hit) => hit.excerpt.includes(needle));
+  const hits = asArray(outcome.payload["items"]).map(asObject);
+  const citation = hits.find((hit) => String(hit["content"] ?? "").includes(needle));
   if (citation !== undefined && phase === "initial") {
     recorder.event({
       kind: "assistant",
-      text: `Recall answered ${needle} with a citation at ${citation.sourceUri}.`,
+      text: `Recall answered ${needle} with a citation at ${asString(citation["sourceUri"]) ?? ""}.`,
       sourceIds: [],
     });
   }
