@@ -1537,6 +1537,13 @@ beforeAll(async () => {
   });
 
   gdriveMock = startGoogleDriveServer();
+  // The service-account JSON carries the same key with JSON-escaped newlines;
+  // scan both encodings so an echoed credential cannot hide in the escape.
+  trackSecret("gdrive.serviceAccountJson", gdriveMock.serviceAccountJson);
+  trackSecret(
+    "gdrive.serviceAccountKeyEscaped",
+    GDRIVE_SERVICE_ACCOUNT.privateKeyPem.replace(/\n/gu, "\\n"),
+  );
   gdriveMock.files.set("drive-note-1", {
     id: "drive-note-1",
     name: "w32-note.md",
