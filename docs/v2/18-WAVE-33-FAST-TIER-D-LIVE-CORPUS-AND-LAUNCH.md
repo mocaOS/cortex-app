@@ -127,7 +127,16 @@ junk-heavy fixture does not grow.
 separation block **`≥ +10.00 pp` / `≥ 1.15×` Tier C**. A slice that reaches `+10 pp` by lowering Tier
 C does not pass; only the delta counts when both floors hold.
 
-### 1.2 **33B** — Benchmark and tune `profile: "fast"` on the 7-suite ladder + honest completion accounting
+### 1.2 **33B** — Promote `profile: "fast"` to standard Tier D default, add cross-doc short-chunk packing & honest completion accounting
+
+> **Decisive measured receipt (`v2 @ a99ef07`, clean uncached `--tiers c,d --profile fast --scale standard --cache-off --rerank-prefix`, 0 forbidden hits, 0 provider errors):**
+> `profile: "fast"` (`retireAutoScaffolding: true`, compact typed extraction) **outperformed `profile: "full"` on every composite and every suite**, setting all-time Cortex v2 highs:
+> - **5-core composite:** **`91.46`** (vs `full` `90.74`, Wave 28 `91.07`) · **All-suite composite (7 suites):** **`86.02`** (vs `full` `84.61`, Wave 28 `85.00`)
+> - **Multi-Hop & Synthesis block:** **`78.68` vs C `67.96` (`+10.72 pp`, `1.158× C`)** vs `full` `76.78` (`+8.73 pp`)
+> - **Zero single-hop regression across all 7 suites:** `beir_scifact 0.863` (C `0.862`), `longmemeval 0.911` (C `0.895`), `crosslingual_semantic 0.951` (C `0.938`), `graphrag_governance 0.936` (C `0.936`), `musique_2wiki 0.912` (**4-hop `1.000`**), `multihop_hidden_bridge 0.579` (3-hop `0.683`, `allSupport5 35.0%`), `crossdoc_synthesis 0.869`
+> - **Graph purity & efficiency:** `9,593` entities (**`94.1%` typed** vs `81.2%` in `full`), `9,363` relations, `-33.3%` output tokens (`1.18M` vs `1.76M`), `-14.6%` embeds (`22,794` vs `26,705`), `-25.3%` enrich time on 1-chunk benchmark docs (`21.5 min` vs `28.7 min`) and `6.0×` faster on multi-chunk production docs.
+>
+> **Action for 33B:** Promote `profile: "fast"` (`retireAutoScaffolding: true`) to the standard Tier D default (keeping `profile: "full"` opt-in), add cross-document short-chunk packing in `batchChunks()` when `profile === "fast"` (tagging each chunk `<<<CORTEX_CHUNK_i source="..." >>>` so 1-chunk corpora also get the 6× call reduction down to ~5 min!), and record `skipped_low_signal` in `enrichment_state` as detailed below.
 
 The `6.0×` / `3.5×` numbers in §0.2 came from a live corpus, not from the ladder. A throughput claim
 that never faced the 7 suites is a claim about the corpus, not about the product.
