@@ -408,11 +408,11 @@ export const CLIENT_GOVERNANCE = `
 
       var outcome = el('div', 'webhook-outcome');
       var actions = el('div', 'actions');
-      var ping = gateWriteControl(button('TEST PING', 'btn--accent btn--small', function () {
+      var ping = gateAdminControl(button('TEST PING', 'btn--accent btn--small', function () {
         governanceTestWebhook(hook, outcome, ping);
       }));
       actions.appendChild(ping);
-      actions.appendChild(gateWriteControl(button('DELETE', 'btn--danger btn--small', function () {
+      actions.appendChild(gateAdminControl(button('DELETE', 'btn--danger btn--small', function () {
         governanceDeleteWebhook(hook, card);
       })));
       card.appendChild(actions);
@@ -433,6 +433,10 @@ export const CLIENT_GOVERNANCE = `
   }
 
   function governanceCreateWebhook() {
+    if (typeof hasAdminCapability === 'function' && !hasAdminCapability()) {
+      notify('error', 'Admin key required to manage webhooks.');
+      return Promise.resolve();
+    }
     var urlNode = $('webhook-url');
     var url = urlNode ? String(urlNode.value || '').trim() : '';
     var note = $('webhooks-note');
@@ -601,6 +605,9 @@ export const CLIENT_GOVERNANCE = `
 
   function governanceResetPrune() {
     state.pruneReview = null;
+    // A stale preview must never survive an option/scope change.
+    var preview = $('prune-preview');
+    if (preview) clear(preview);
     var banner = $('prune-warning');
     if (banner) {
       banner.hidden = true;
@@ -718,7 +725,8 @@ export const CLIENT_GOVERNANCE = `
             : 'Evidence is superseded (audited, no tombstone); beliefs get value tombstones.',
           'The run is signed and appended to the hash-chained audit log.'
         ],
-        requireReason: true,
+        requireReason: false,
+        optionalReason: true,
         danger: true,
         confirmLabel: 'RUN DESTRUCTIVE PRUNE',
         onConfirm: function (reason) {

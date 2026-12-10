@@ -156,6 +156,69 @@ export const CLIENT_CORE = `
     return 'This daemon requires an API key and none is set — governance writes are hidden until you enter a write or admin key.';
   }
 
+  /**
+   * True when the active key may administer daemon-level governance surfaces
+   * (watch webhooks): the admin role only. cortex_ad_ and any custom
+   * non-cortex_* operator key qualify; read/ingest/write keys do not.
+   */
+  function hasAdminCapability() {
+    var role = apiKeyRole(apiKeyValue());
+    if (!role) return !(state.health && state.health.apiKeyRequired === true);
+    return role === 'admin' || role === 'custom';
+  }
+
+  /** Plain-language reason the admin-only controls are hidden, or ''. */
+  function adminCapabilityReason() {
+    if (hasAdminCapability()) return '';
+    if (!hasWriteCapability()) return '';
+    return 'Admin key required to manage webhooks.';
+  }
+
+  /**
+   * Mark one dynamically built control as a governance write. When the active
+   * key cannot write it is hidden + disabled immediately (before it is even
+   * attached), so no panel can leak a mutating button for a read-only key.
+   */
+  function gateWriteControl(node) {
+    if (!node) return node;
+    node.setAttribute('data-requires-write', 'true');
+    if (!hasWriteCapability()) {
+      node.disabled = true;
+      node.hidden = true;
+      node.setAttribute('hidden', 'hidden');
+    }
+    return node;
+  }
+
+  /** Mark one dynamically built control as admin-only (watch webhooks). */
+  function gateAdminControl(node) {
+    if (!node) return node;
+    node.setAttribute('data-requires-admin', 'true');
+    if (!hasAdminCapability()) {
+      node.disabled = true;
+      node.hidden = true;
+      node.setAttribute('hidden', 'hidden');
+    }
+    return node;
+  }
+
+  /**
+   * Apply the capability gate to one module-owned control whose *visibility*
+   * the panel decides (e.g. "Enrich gaps" only while gaps exist). Disabled
+   * whenever the key cannot write; hidden unless both visible and writable.
+   */
+  function applyWriteGate(node, visible) {
+    if (!node) return node;
+    node.setAttribute('data-requires-write', 'self');
+    var allow = hasWriteCapability();
+    var show = Boolean(visible) && allow;
+    node.disabled = !allow;
+    node.hidden = !show;
+    if (show) node.removeAttribute('hidden');
+    else node.setAttribute('hidden', 'hidden');
+    return node;
+  }
+
   /** Every mutating control the capability gate owns. */
   function writeCapabilityNodes() {
     if (!document || typeof document.querySelectorAll !== 'function') return [];
@@ -185,6 +248,7 @@ export const CLIENT_CORE = `
         if (node.setAttribute) node.setAttribute('hidden', 'hidden');
       }
     }
+    applyAdminCapability();
     var note = $('write-capability-note');
     if (note) {
       var reason = allow ? '' : writeCapabilityReason();
@@ -199,23 +263,56 @@ export const CLIENT_CORE = `
       }
     }
     if (typeof applyGovernanceGates === 'function') applyGovernanceGates();
+    if (typeof refreshScopeOwnedControls === 'function') refreshScopeOwnedControls();
     return allow;
   }
 
   /**
-   * Mark one dynamically built control as a governance write. When the active
-   * key cannot write it is hidden + disabled immediately (before it is even
-   * attached), so no panel can leak a mutating button for a read-only key.
+   * Modules that own a control's visibility ("Enrich gaps" only while gaps
+   * exist, "Backfill embeddings" only while chunks lack vectors) re-apply their
+   * gate whenever the capability changes.
    */
-  function gateWriteControl(node) {
-    if (!node) return node;
-    node.setAttribute('data-requires-write', 'true');
-    if (!hasWriteCapability()) {
-      node.disabled = true;
-      node.hidden = true;
-      node.setAttribute('hidden', 'hidden');
+  function refreshScopeOwnedControls() {
+    if (typeof docApplyActionGates === 'function') docApplyActionGates();
+    if (typeof graphApplyActionGates === 'function') graphApplyActionGates();
+  }
+
+  /** The admin-only gate for daemon-level surfaces (watch webhooks). */
+  function applyAdminCapability() {
+    var allow = hasAdminCapability();
+    var nodes = [];
+    try {
+      if (document && typeof document.querySelectorAll === 'function') {
+        nodes = Array.prototype.slice.call(document.querySelectorAll('[data-requires-admin]'));
+      }
+    } catch (err) { nodes = []; }
+    for (var i = 0; i < nodes.length; i += 1) {
+      var node = nodes[i];
+      if (!node) continue;
+      node.disabled = !allow;
+      if (node.getAttribute && node.getAttribute('data-requires-admin') === 'self') continue;
+      if (allow) {
+        node.hidden = false;
+        if (node.removeAttribute) node.removeAttribute('hidden');
+      } else {
+        node.hidden = true;
+        if (node.setAttribute) node.setAttribute('hidden', 'hidden');
+      }
     }
-    return node;
+    var note = $('webhooks-admin-note');
+    if (note) {
+      var reason = adminCapabilityReason();
+      if (reason) {
+        note.textContent = reason;
+        note.hidden = false;
+        note.removeAttribute('hidden');
+      } else {
+        note.textContent = '';
+        note.hidden = true;
+        note.setAttribute('hidden', 'hidden');
+      }
+    }
+    return allow;
   }
 
   /**
@@ -365,6 +462,38 @@ export const CLIENT_CORE = `
     var legacy = $('connection-text');
     if (box) box.setAttribute('data-state', kind || 'idle');
     if (legacy) legacy.textContent = text || '—';
+    // The top bar carries no "connected" noise: a slim strip appears only when
+    // the daemon is actually unreachable.
+    setOfflineBanner(kind === 'offline', text);
+  }
+
+  /**
+   * The offline alert strip. Hidden while the daemon answers; a single line
+   * with a retry control otherwise. It never shows a green "connected" state.
+   */
+  function setOfflineBanner(down, detail) {
+    var banner = $('offline-banner');
+    if (!banner) return;
+    if (!down) {
+      banner.hidden = true;
+      banner.setAttribute('hidden', 'hidden');
+      return;
+    }
+    banner.hidden = false;
+    banner.removeAttribute('hidden');
+    var text = $('offline-banner-text');
+    if (text) {
+      text.textContent = 'Daemon unreachable — ' + (detail ? String(detail) : 'no answer from /health') +
+        '. What you see may be stale.';
+    }
+  }
+
+  function bindOfflineBanner() {
+    var retry = $('offline-retry');
+    if (retry) retry.addEventListener('click', function (event) {
+      if (event && event.preventDefault) event.preventDefault();
+      pingHealth();
+    });
   }
 
   function sanitizeModelId(value) {
@@ -618,7 +747,15 @@ export const CLIENT_CORE = `
       }
     }
     var reasonWrap = $('confirm-reason-wrap');
-    if (reasonWrap) reasonWrap.hidden = !options.requireReason;
+    // requireReason blocks on >= 3 chars; optionalReason shows the same
+    // input without ever blocking the action.
+    if (reasonWrap) reasonWrap.hidden = !(options.requireReason || options.optionalReason);
+    var reasonLabel = $('confirm-reason-label');
+    if (reasonLabel) {
+      reasonLabel.textContent = options.requireReason
+        ? 'Reason (signed into the audit chain)'
+        : 'Reason (optional)';
+    }
     var reason = $('confirm-reason');
     if (reason) reason.value = '';
     if (!dialog) {
@@ -851,6 +988,9 @@ export const CLIENT_CORE = `
         storageSet('cortex.apiKey', apiKey.value.trim());
         // The capability gate follows the key the operator actually holds.
         applyWriteCapability();
+        // A key change invalidates every governance read: a boot-time 401/403
+        // card must clear itself once a usable key is entered.
+        scheduleGovernanceReload();
       };
       apiKey.addEventListener('change', persistKey);
       apiKey.addEventListener('input', persistKey);
@@ -877,6 +1017,29 @@ export const CLIENT_CORE = `
 
   // Kept for legacy bootstrap callers.
   function bindCuratorToken() { bindAuthInputs(); }
+
+  // ---- governance reload after a key change ------------------------------
+
+  var governanceReloadTimer = 0;
+
+  /** Re-read every open governance list once the operator stops typing. */
+  function scheduleGovernanceReload() {
+    if (governanceReloadTimer) window.clearTimeout(governanceReloadTimer);
+    governanceReloadTimer = window.setTimeout(function () {
+      governanceReloadTimer = 0;
+      refreshGovernanceLists();
+    }, 350);
+  }
+
+  /**
+   * Refresh the lists a wrong/absent key may have failed to load. Only panels
+   * that are already rendered are touched, so a key edit never triggers a
+   * hidden network round trip.
+   */
+  function refreshGovernanceLists() {
+    if (typeof loadConflicts === 'function' && $('conflicts-list')) loadConflicts();
+    if (typeof governanceLoadWebhooks === 'function' && $('webhooks-list')) governanceLoadWebhooks();
+  }
 
   // ---- stack lights + enrichment controls -------------------------------
 
@@ -1268,32 +1431,269 @@ export const CLIENT_CORE = `
   }
 
   /**
-   * Fan enrichment progress out to every surface that reports it: the stack
-   * drawer, the Documents Tier D banner and the Graph Tier D pill. Any surface
-   * absent from the document is simply skipped.
+   * Fan progress out to the ONE global job bar plus the quiet secondary
+   * surfaces (stack drawer text, the Tier D pill). The bar itself is the only
+   * place a running percentage lives; the Documents banner shows strictly
+   * static corpus coverage.
    */
   function publishEnrichmentProgress(data) {
     var label = formatEnrichProgress(data);
     stackSetJobStatus(label);
     setJobStopButtons(stackJobFinished(data) ? '' : 'enrich');
+    renderGlobalJobBar('enrich', data, label);
     if (typeof renderDocsCoverageProgress === 'function') renderDocsCoverageProgress(data, label);
     if (typeof renderGraphEnrichProgress === 'function') renderGraphEnrichProgress(data, label);
-    if (typeof renderGraphActivityProgress === 'function') renderGraphActivityProgress('enrich', data, label);
     return label;
   }
 
   /**
    * Mirror publishEnrichmentProgress for the Tier C embedding backfill so the
-   * stack drawer, the Documents banner and the Graph viewport all show the
-   * same live percentage instead of a silent disabled button.
+   * same global bar reports it instead of a second progress wall.
    */
   function publishReembedProgress(data) {
     var label = formatReembedProgress(data);
     stackSetJobStatus(label);
     setJobStopButtons(stackJobFinished(data) ? '' : 'reembed');
-    if (typeof renderGraphActivityProgress === 'function') renderGraphActivityProgress('reembed', data, label);
+    renderGlobalJobBar('reembed', data, label);
     if (typeof renderDocsReembedProgress === 'function') renderDocsReembedProgress(data, label);
     return label;
+  }
+
+  // ---- the one global job bar (docked under the top bar) -----------------
+
+  var globalJobKind = '';
+  var globalJobDetailsOpen = false;
+
+  function globalJobText(id, text) {
+    var node = $(id);
+    if (node) node.textContent = text === undefined || text === null ? '' : String(text);
+  }
+
+  function globalJobVisible(show) {
+    var bar = $('global-job-bar');
+    if (!bar) return;
+    bar.hidden = !show;
+    if (show) bar.removeAttribute('hidden');
+    else bar.setAttribute('hidden', 'hidden');
+  }
+
+  /** Show the docked bar in its collapsed, low-density form. */
+  function showGlobalJobBar(options) {
+    options = options || {};
+    var bar = $('global-job-bar');
+    if (!bar) return;
+    var kind = String(options.kind || '');
+    var indeterminate = options.mode === 'indeterminate';
+    var percent = Number(options.percent);
+    var hasPercent = !indeterminate && isFinite(percent);
+    globalJobKind = kind;
+    bar.setAttribute('data-kind', kind || 'job');
+    bar.setAttribute('data-mode', indeterminate ? 'indeterminate' : 'determinate');
+    if (indeterminate) bar.removeAttribute('data-state');
+    else bar.setAttribute('data-state', 'running');
+    globalJobText('global-job-label', options.label || 'Working');
+    var percentNode = $('global-job-percent');
+    if (percentNode) {
+      percentNode.textContent = hasPercent
+        ? (typeof formatLivePercent === 'function' ? formatLivePercent(Math.max(0, Math.min(100, percent))) : Math.round(percent) + '%')
+        : 'LIVE';
+    }
+    var fill = $('global-job-fill');
+    if (fill && fill.style) {
+      fill.style.width = indeterminate
+        ? '40%'
+        : (typeof liveBarWidth === 'function'
+            ? liveBarWidth(hasPercent ? percent : 0, options.done)
+            : Math.max(2, hasPercent ? percent : 0)) + '%';
+    }
+    var track = $('global-job-track');
+    if (track) {
+      if (indeterminate) {
+        track.removeAttribute('aria-valuenow');
+        track.setAttribute('aria-valuetext', options.label || 'working');
+      } else {
+        track.setAttribute('aria-valuenow', String(Math.round((hasPercent ? percent : 0) * 10) / 10));
+        track.setAttribute('aria-valuetext', options.label || String(Math.round(percent)) + '% complete');
+      }
+    }
+    var stop = $('global-job-stop');
+    if (stop) {
+      var stoppable = kind === 'enrich' || kind === 'reembed';
+      stop.hidden = !stoppable;
+      if (stoppable) {
+        stop.removeAttribute('hidden');
+        stop.setAttribute('data-job', kind);
+      } else {
+        stop.setAttribute('hidden', 'hidden');
+        stop.removeAttribute('data-job');
+      }
+    }
+    var toggle = $('global-job-details-toggle');
+    if (toggle) toggle.hidden = false;
+    globalJobVisible(true);
+    globalJobSetDetails(options.details || []);
+  }
+
+  /** Hide the bar and forget the job; the details panel collapses with it. */
+  function hideGlobalJobBar() {
+    globalJobKind = '';
+    globalJobVisible(false);
+    var bar = $('global-job-bar');
+    if (bar) {
+      bar.removeAttribute('data-mode');
+      bar.removeAttribute('data-state');
+      bar.removeAttribute('data-kind');
+    }
+    var fill = $('global-job-fill');
+    if (fill && fill.style) fill.style.width = '0%';
+    globalJobText('global-job-label', '');
+    globalJobText('global-job-percent', '');
+    var track = $('global-job-track');
+    if (track) track.removeAttribute('aria-valuenow');
+    var stop = $('global-job-stop');
+    if (stop) {
+      stop.hidden = true;
+      stop.setAttribute('hidden', 'hidden');
+      stop.removeAttribute('data-job');
+    }
+    globalJobDetails(false);
+  }
+
+  /** Fill the unfolded detail rows; never part of the header line. */
+  function globalJobSetDetails(rows) {
+    var list = rows || [];
+    var seen = {};
+    for (var i = 0; i < list.length; i += 1) {
+      var row = list[i];
+      if (!row) continue;
+      seen[row[0]] = true;
+      globalJobText(row[0], row[1]);
+    }
+    var ids = [
+      'global-job-detail-chunks',
+      'global-job-detail-entities',
+      'global-job-detail-relations',
+      'global-job-detail-beliefs',
+      'global-job-detail-skipped',
+      'global-job-detail-errors'
+    ];
+    for (var j = 0; j < ids.length; j += 1) {
+      if (!seen[ids[j]]) globalJobText(ids[j], '—');
+    }
+  }
+
+  /** Expand / collapse the low-density detail rows. */
+  function globalJobDetails(open) {
+    var panel = $('global-job-details');
+    var toggle = $('global-job-details-toggle');
+    var next = open === undefined ? !globalJobDetailsOpen : Boolean(open);
+    globalJobDetailsOpen = next;
+    if (panel) {
+      panel.hidden = !next;
+      if (next) panel.removeAttribute('hidden');
+      else panel.setAttribute('hidden', 'hidden');
+    }
+    if (toggle) {
+      toggle.setAttribute('aria-expanded', next ? 'true' : 'false');
+      toggle.textContent = next ? 'Hide ▴' : 'Details ▾';
+    }
+    return next;
+  }
+
+  function toggleGlobalJobDetails() {
+    return globalJobDetails(!globalJobDetailsOpen);
+  }
+
+  /**
+   * ONE renderer for every background job. Collapsed: a short label + % and a
+   * Stop. Unfolded: chunk counts, entity/relation/belief totals, the
+   * skipped_low_signal / already-enriched split and the error count.
+   */
+  function renderGlobalJobBar(kind, data, label) {
+    var bar = $('global-job-bar');
+    if (!bar) return;
+    var finished = typeof stackJobFinished === 'function' ? stackJobFinished(data) : false;
+    if (finished) {
+      hideGlobalJobBar();
+      return;
+    }
+    var payload = data && data.progress && typeof data.progress === 'object' ? data.progress : (data || {});
+    var mode = 'determinate';
+    var percent = NaN;
+    var shortLabel = 'Working';
+    var chunks = '';
+    var entities = '';
+    var relations = '';
+    var beliefs = '';
+    var skipped = '';
+    var errors = 0;
+    if (kind === 'build') {
+      mode = 'indeterminate';
+      shortLabel = 'Rebuilding graph…';
+      chunks = 'recomputing degrees';
+    } else if (kind === 'reembed') {
+      var embedded = stackFirstNumber(payload, ['embedded', 'done', 'processed'], NaN);
+      var total = stackFirstNumber(payload, ['total', 'evidence'], NaN);
+      if (isFinite(embedded) && isFinite(total) && total > 0) percent = (embedded / total) * 100;
+      shortLabel = 'Embedding';
+      chunks = isFinite(embedded) && isFinite(total)
+        ? stackCount(embedded) + ' / ' + stackCount(total) + ' chunks embedded'
+        : (label || 'embedding…');
+      var skippedReembed = stackFirstNumber(payload, ['skipped', 'skippedChunks'], 0);
+      if (skippedReembed > 0) skipped = 'already-embedded skipped · ' + stackCount(skippedReembed);
+      errors = stackFirstNumber(payload, ['failed', 'errors', 'failedChunks'], 0);
+    } else {
+      var progress = typeof enrichActionableProgress === 'function'
+        ? enrichActionableProgress(payload)
+        : { done: NaN, actionable: NaN, skipped: 0, pct: NaN };
+      percent = progress.pct;
+      shortLabel = 'Enriching';
+      chunks = isFinite(progress.done) && isFinite(progress.actionable) && progress.actionable > 0
+        ? stackCount(progress.done) + ' / ' + stackCount(progress.actionable) + ' actionable chunks'
+        : (label || 'extracting…');
+      entities = stackCount(stackFirstNumber(payload, ['entitiesUpserted', 'entities', 'entitiesExtracted'], 0)) + ' entities';
+      relations = stackCount(stackFirstNumber(payload, ['relationsUpserted', 'relations', 'relationsExtracted'], 0)) + ' relations';
+      beliefs = stackCount(stackFirstNumber(payload, ['beliefsAsserted', 'beliefs', 'beliefsExtracted'], 0)) + ' beliefs';
+      var lowSignal = stackFirstNumber(payload, ['skippedLowSignal', 'lowSignalChunks', 'skipped_low_signal'], 0);
+      var already = stackFirstNumber(payload, ['skippedAlreadyEnriched', 'alreadyEnrichedChunks'], 0);
+      var skippedTotal = stackFirstNumber(payload, ['skippedChunks', 'skipped'], 0);
+      var skipParts = [];
+      if (lowSignal > 0) skipParts.push(stackCount(lowSignal) + ' skipped_low_signal');
+      if (already > 0) skipParts.push(stackCount(already) + ' already-enriched');
+      if (skipParts.length === 0 && skippedTotal > 0) {
+        skipParts.push(stackCount(skippedTotal) + ' low-signal/already-enriched');
+      }
+      skipped = skipParts.join(' · ');
+      errors = stackFirstNumber(payload, ['failedChunks', 'errors'], 0);
+    }
+    showGlobalJobBar({
+      kind: kind,
+      mode: mode,
+      label: shortLabel,
+      percent: percent,
+      done: kind === 'enrich'
+        ? (typeof enrichActionableProgress === 'function' ? enrichActionableProgress(payload).done : 0)
+        : (kind === 'reembed' ? stackFirstNumber(payload, ['embedded', 'processed'], 0) : 0),
+      details: [
+        ['global-job-detail-chunks', chunks],
+        ['global-job-detail-entities', entities || '—'],
+        ['global-job-detail-relations', relations || '—'],
+        ['global-job-detail-beliefs', beliefs || '—'],
+        ['global-job-detail-skipped', skipped || 'none'],
+        ['global-job-detail-errors', stackCount(errors)]
+      ]
+    });
+    // The legacy inline strips stay in the document for id parity but never
+    // paint a second progress wall.
+    if (typeof graphActivityHideLegacy === 'function') graphActivityHideLegacy();
+  }
+
+  function bindGlobalJobBar() {
+    var toggle = $('global-job-details-toggle');
+    if (toggle) toggle.addEventListener('click', function (event) {
+      if (event && event.preventDefault) event.preventDefault();
+      toggleGlobalJobDetails();
+    });
   }
 
   /**
@@ -1304,6 +1704,7 @@ export const CLIENT_CORE = `
     state.coreGraph = null;
     state.graph = null;
     setJobStopButtons('');
+    hideGlobalJobBar();
     if (typeof graphSetEnrichRunning === 'function') graphSetEnrichRunning(false);
     if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
     if (state.view === 'graph' && typeof loadGraph === 'function') {
@@ -1318,9 +1719,9 @@ export const CLIENT_CORE = `
 
   // ---- inline job control ------------------------------------------------
 
-  /** Both inline Stop controls, wherever they live in the document. */
+  /** The single Stop control now lives in the global job bar. */
   function jobStopNodes() {
-    return [$('graph-activity-stop'), $('docs-job-stop-btn')];
+    return [$('global-job-stop')];
   }
 
   /**
@@ -1633,8 +2034,8 @@ export const CLIENT_CORE = `
       event.preventDefault();
       stackToggleDrawer();
     });
-    bindJobStop($('graph-activity-stop'));
-    bindJobStop($('docs-job-stop-btn'));
+    bindJobStop($('global-job-stop'));
+    bindOfflineBanner();
     document.addEventListener('keydown', function (event) {
       if (event.key !== 'Escape' || stackDrawerPinned) return;
       var drawer = $('stack-drawer');
@@ -1665,6 +2066,8 @@ export const CLIENT_CORE = `
       stackResumeEnrichment();
     }).catch(function (error) {
       setStatus('offline', error && error.status ? 'HTTP ' + error.status : 'OFFLINE');
+      // A reconnect must clear the strip on its own.
+      window.setTimeout(function () { pingHealth(); }, 15000);
     });
   }
 `;

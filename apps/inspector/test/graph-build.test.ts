@@ -66,9 +66,15 @@ describe("graph view markup", () => {
     for (const limit of ["50", "200", "350"]) {
       expect(html).toContain(`<option value="${limit}">${limit}</option>`);
     }
-    // The counters live in the topbar; the canvas owns the view body.
+    // The counters live in the topbar (with the four nav tabs and the tiny
+    // stack lights); the canvas owns the view body.
     expect(html.indexOf('id="graph-stats"')).toBeLessThan(html.indexOf('id="graph-canvas"'));
-    expect(html.indexOf('id="graph-stats"')).toBeLessThan(html.indexOf('id="tab-advanced"'));
+    const headerOpen = html.indexOf('<header class="topbar">');
+    const headerClose = html.indexOf("</header>");
+    expect(html.indexOf('id="graph-stats"')).toBeGreaterThan(headerOpen);
+    expect(html.indexOf('id="graph-stats"')).toBeLessThan(headerClose);
+    expect(html.indexOf('id="tab-advanced"')).toBeGreaterThan(headerOpen);
+    expect(html.indexOf('id="tab-advanced"')).toBeLessThan(headerClose);
     expect(html).toContain('data-view="graph"');
     expect(html.indexOf('data-view="graph"')).toBeLessThan(html.indexOf('data-view="documents"'));
     // The empty-graph CTA overlays the canvas and starts hidden.
@@ -96,7 +102,10 @@ describe("graph view markup", () => {
     expect(html).toContain("animation: spin 780ms linear infinite");
     expect(html).toContain("border-top-color: var(--accent)");
     expect(CLIENT_GRAPH).toContain("'Rebuilding… '");
-    expect(CLIENT_GRAPH).toContain("Rebuilding auto-graph · pruning noise & recomputing degrees…");
+    // One short label for the global bar, no duplicated verbose wall.
+    expect(CLIENT_GRAPH).toContain("'Rebuilding graph…'");
+    expect(CLIENT_GRAPH).toContain("showGlobalJobBar");
+    expect(CLIENT_GRAPH).toContain("graphActivityHideLegacy");
     expect(CLIENT_GRAPH).toContain("graphRebuildStopTimer");
     expect(CLIENT_GRAPH).toContain("renderGraphActivityProgress");
     expect(INSPECTOR_CLIENT_JS).toContain("publishReembedProgress");

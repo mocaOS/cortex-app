@@ -1076,6 +1076,101 @@ summary.panel__head::-webkit-details-marker { display: none; }
 .dialog__body p { margin: 0; }
 .dialog__actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 
+/* ---------- top-bar dock: one global job bar + offline strip ---------- */
+.topbar-dock { position: sticky; top: var(--topbar-h); z-index: 29; }
+.topbar-dock:empty { display: none; }
+.global-job-bar {
+  display: flex; align-items: center; gap: 10px;
+  width: 100%; padding: 6px clamp(14px, 2vw, 24px);
+  border-bottom: 1px solid var(--line);
+  background: rgba(19, 19, 21, 0.94);
+  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  font-size: 12px; color: var(--ink-dim);
+  min-height: 34px;
+}
+.global-job-bar[hidden] { display: none !important; }
+.global-job-bar__spinner {
+  flex: none; width: 11px; height: 11px; border-radius: 50%;
+  border: 2px solid rgba(249, 115, 22, 0.25); border-top-color: var(--accent);
+  animation: spin 780ms linear infinite;
+}
+.global-job-bar__label { color: var(--ink); font-weight: 500; white-space: nowrap; }
+.global-job-bar__sep { color: var(--muted); }
+.global-job-bar__percent {
+  font-family: var(--mono); font-size: 11.5px; color: var(--ink);
+  font-variant-numeric: tabular-nums; white-space: nowrap; min-width: 3ch;
+}
+.global-job-bar__track {
+  flex: 1 1 auto; min-width: 60px; height: 4px;
+  border: 1px solid var(--line); border-radius: 9999px;
+  background: var(--surface-2); overflow: hidden;
+}
+.global-job-bar__fill {
+  display: block; height: 100%; width: 0; border-radius: 9999px;
+  background: var(--accent); transition: width 240ms ease;
+}
+.global-job-bar[data-mode="indeterminate"] .global-job-bar__fill {
+  width: 40%; animation: graph-activity-sweep 1200ms ease-in-out infinite;
+}
+.global-job-bar[data-state="running"] .global-job-bar__fill {
+  background: linear-gradient(90deg, var(--accent), var(--accent-hover), var(--accent));
+  background-size: 200% 100%;
+  animation: progress-shimmer 1600ms linear infinite;
+}
+.global-job-bar__stop { flex: none; }
+.global-job-bar__details-toggle { flex: none; color: var(--ink-dim); }
+.global-job-details {
+  padding: 8px clamp(14px, 2vw, 24px) 10px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(12, 12, 13, 0.96);
+}
+.global-job-details[hidden] { display: none !important; }
+.global-job-details__grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 4px 18px; margin: 0;
+}
+.global-job-details__row { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+.global-job-details__row dt {
+  margin: 0; font-size: 10.5px; letter-spacing: 0.06em; text-transform: uppercase;
+  color: var(--muted); white-space: nowrap;
+}
+.global-job-details__row dd {
+  margin: 0; font-family: var(--mono); font-size: 11.5px; color: var(--ink-dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.offline-banner {
+  display: flex; align-items: center; gap: 10px;
+  padding: 6px clamp(14px, 2vw, 24px);
+  border-bottom: 1px solid rgba(239, 68, 68, 0.4);
+  background: rgba(239, 68, 68, 0.08);
+  font-size: 12px; color: #fca5a5;
+}
+.offline-banner[hidden] { display: none !important; }
+.offline-banner__dot {
+  flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--danger);
+}
+.offline-banner__text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.offline-banner .btn { flex: none; }
+
+/* Slim, single-row corpus coverage strip (running % lives in the job bar). */
+.coverage-banner__status { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.coverage-banner__meta { margin: 0; font-size: 11.5px; }
+.coverage-banner__meta:empty { display: none; }
+.coverage-banner { gap: 8px; padding: 11px 14px; }
+.coverage-banner .coverage-banner__title { font-size: 13px; }
+.coverage-banner__actions { gap: 8px; align-items: center; }
+.auth-bar__status { flex: 0 0 auto; }
+@media (max-width: 1240px) {
+  /* The topbar wraps to two rows below this width: pin the dock statically
+     instead of guessing an offset. */
+  .topbar-dock { position: static; }
+}
+@media (max-width: 640px) {
+  .global-job-bar { gap: 7px; padding: 5px 10px; }
+  .global-job-bar__track { min-width: 40px; }
+  .global-job-details { padding: 7px 10px 9px; }
+}
+
 /* ---------- governance: capability, conflicts, timeline, certificates ---------- */
 .capability-note {
   margin: 0; flex: 1 1 100%;

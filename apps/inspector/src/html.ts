@@ -160,6 +160,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     <button class="nav__item is-active" type="button" role="tab" id="tab-graph" data-view="graph" aria-controls="view-graph" aria-selected="true" tabindex="0">Graph</button>
     <button class="nav__item" type="button" role="tab" id="tab-documents" data-view="documents" aria-controls="view-documents" aria-selected="false" tabindex="-1">Documents</button>
     <button class="nav__item" type="button" role="tab" id="tab-keys" data-view="keys" aria-controls="view-keys" aria-selected="false" tabindex="-1">API Keys</button>
+    <button class="nav__item" type="button" role="tab" id="tab-advanced" data-view="advanced" aria-controls="view-advanced" aria-selected="false" tabindex="-1">Advanced</button>
   </nav>
   <div class="topbar-stats" id="graph-stats" aria-label="Graph counters">
     <span class="stat-compact" data-stat="documents">
@@ -192,9 +193,6 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     </div>
   </div>
   <div class="topbar__side">
-    <select id="scope-input" class="scope-select" aria-label="Active scope">
-      <option value="scope:private">scope:private</option>
-    </select>
     <button class="stack-lights" id="stack-lights" type="button" aria-expanded="false" aria-controls="stack-drawer" aria-label="Stack capabilities">
       <span class="light" id="light-rerank" data-active="false">
         <span class="light__dot" aria-hidden="true"></span>
@@ -211,13 +209,35 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
         <span class="light__tag" id="light-llm-mode" hidden></span>
       </span>
     </button>
-    <div class="status" id="status-pill" data-state="idle" role="status" aria-live="polite">
-      <span class="status__dot" aria-hidden="true"></span>
-      <span id="status-label">Connecting…</span>
-    </div>
-    <button class="nav__advanced" type="button" role="tab" id="tab-advanced" data-view="advanced" aria-controls="view-advanced" aria-selected="false" tabindex="-1">Advanced</button>
   </div>
 </header>
+
+<div class="topbar-dock" aria-label="Job and connection status">
+  <div class="global-job-bar" id="global-job-bar" data-mode="determinate" role="status" aria-live="polite" hidden>
+    <span class="global-job-bar__spinner" id="global-job-spinner" aria-hidden="true"></span>
+    <span class="global-job-bar__label" id="global-job-label">Working</span>
+    <span class="global-job-bar__sep" aria-hidden="true">·</span>
+    <span class="global-job-bar__percent" id="global-job-percent">0%</span>
+    <div class="global-job-bar__track" id="global-job-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Job progress"><span class="global-job-bar__fill" id="global-job-fill"></span></div>
+    <button class="btn btn--sm btn--danger global-job-bar__stop" type="button" id="global-job-stop" hidden>Stop</button>
+    <button class="btn btn--sm btn--ghost global-job-bar__details-toggle" type="button" id="global-job-details-toggle" aria-expanded="false" aria-controls="global-job-details">Details ▾</button>
+  </div>
+  <div class="global-job-details" id="global-job-details" aria-label="Job detail" hidden>
+    <dl class="global-job-details__grid">
+      <div class="global-job-details__row"><dt>Chunks</dt><dd id="global-job-detail-chunks">—</dd></div>
+      <div class="global-job-details__row"><dt>Entities</dt><dd id="global-job-detail-entities">—</dd></div>
+      <div class="global-job-details__row"><dt>Relations</dt><dd id="global-job-detail-relations">—</dd></div>
+      <div class="global-job-details__row"><dt>Beliefs</dt><dd id="global-job-detail-beliefs">—</dd></div>
+      <div class="global-job-details__row"><dt>Skipped</dt><dd id="global-job-detail-skipped">none</dd></div>
+      <div class="global-job-details__row"><dt>Errors</dt><dd id="global-job-detail-errors">0</dd></div>
+    </dl>
+  </div>
+  <div class="offline-banner" id="offline-banner" role="alert" hidden>
+    <span class="offline-banner__dot" aria-hidden="true"></span>
+    <span class="offline-banner__text" id="offline-banner-text">Daemon unreachable — what you see may be stale.</span>
+    <button class="btn btn--sm" type="button" id="offline-retry">Retry</button>
+  </div>
+</div>
 
 <div class="stack-drawer" id="stack-drawer" aria-label="Stack and enrichment capabilities" hidden>
   <div class="stack-drawer__inner">
@@ -242,13 +262,16 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     <div class="view__head">
       <div>
         <h2 class="view__title">Documents</h2>
-        <p class="view__sub">Your document library, front and center. Add uploads, Git repositories or connector sources in one collapsible panel.</p>
+        <p class="view__sub">Your document library, ready to query.</p>
       </div>
-      <button class="btn btn--accent" type="button" id="docs-add-source-btn" aria-controls="docs-sources-panel" aria-expanded="false">+ Add source</button>
+      <div class="actions">
+        <button class="btn btn--accent" type="button" id="docs-add-source-btn" aria-controls="docs-sources-panel" aria-expanded="false" title="Upload files or folders once to feed your graph">Upload files</button>
+        <button class="btn btn--ghost" type="button" id="docs-connect-btn" aria-controls="docs-sources-panel" aria-expanded="false" title="Connect Git repos or apps to keep your graph synced">Connect source</button>
+      </div>
     </div>
 
     <div class="docs-sources-strip" id="docs-sources-strip" aria-label="Connected sources">
-      <button class="source-chip" type="button" id="docs-chip-upload" data-source-tab="upload">Upload files</button>
+      <button class="source-chip" type="button" id="docs-chip-upload" data-source-tab="upload">Files</button>
       <button class="source-chip" type="button" id="docs-chip-git" data-source-tab="git">Git repos: <span id="docs-chip-git-count">0</span></button>
       <button class="source-chip" type="button" id="docs-chip-connectors" data-source-tab="connectors">Connectors: <span id="docs-chip-conn-count">0</span></button>
     </div>
@@ -283,7 +306,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
                 <span class="switch__label">Split long files into chunks</span>
               </label>
               <div class="toolbar">
-                <button class="btn btn--accent" type="button" id="doc-upload-start" disabled>Upload</button>
+                <button class="btn btn--accent" type="button" id="doc-upload-start" data-requires-write="self" disabled>Upload</button>
               </div>
               <div class="progress" id="doc-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Upload progress">
                 <span class="progress__bar" id="doc-progress-bar"></span>
@@ -299,7 +322,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
                   </label>
                   <p class="small muted">Allowed roots: <span class="mono">/data</span>, <span class="mono">/data/imports</span> and <span class="mono">CORTEX_INGEST_DIR</span>.</p>
                   <div class="toolbar">
-                    <button class="btn" type="button" id="doc-dir-start">Import directory</button>
+                    <button class="btn" type="button" id="doc-dir-start" data-requires-write="true">Import directory</button>
                   </div>
                 </div>
               </details>
@@ -365,7 +388,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
               <div class="toolbar">
                 <button class="btn" type="button" id="gh-verify-btn">Test token</button>
                 <button class="btn" type="button" id="gh-browse-btn">Browse repos</button>
-                <button class="btn btn--accent" type="button" id="gh-connect-btn">Connect repository</button>
+                <button class="btn btn--accent" type="button" id="gh-connect-btn" data-requires-write="true">Connect repository</button>
               </div>
               <div class="notice" id="gh-verify-status" data-state="idle" role="status" aria-live="polite" hidden></div>
               <div class="notice notice--error" id="gh-error-notice" data-state="idle" role="alert" hidden></div>
@@ -410,7 +433,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
                   <div class="conn-fields" id="conn-fields"></div>
                   <div class="toolbar">
                     <button class="btn" type="button" id="conn-verify-btn">Test connection</button>
-                    <button class="btn btn--accent" type="button" id="conn-connect-btn">Connect</button>
+                    <button class="btn btn--accent" type="button" id="conn-connect-btn" data-requires-write="true">Connect</button>
                   </div>
                   <div class="notice" id="conn-verify-status" data-state="idle" role="status" aria-live="polite" hidden></div>
                 </div>
@@ -430,21 +453,19 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       <div class="panel__body">
         <div class="coverage-banner" id="docs-coverage-banner" data-state="loading" aria-live="polite">
           <div class="coverage-banner__head">
-            <div>
-              <p class="eyebrow">TIER D COVERAGE</p>
+            <div class="coverage-banner__status">
               <p class="coverage-banner__title" id="docs-coverage-title">Checking Tier D coverage…</p>
+              <p class="coverage-banner__meta small muted" id="docs-coverage-hint"></p>
             </div>
             <span class="coverage-banner__percent" id="docs-coverage-percent" data-state="unknown">—</span>
           </div>
-          <p class="small muted coverage-banner__note">Tier A–C indexing (FTS5 + Auto-KG + configured embeddings) happens immediately at ingest. Tier D runs parallel LLM extraction for typed entities, semantic relations, beliefs &amp; communities.</p>
-          <div class="progress coverage-banner__bar" id="docs-coverage-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Tier D coverage">
+          <div class="progress coverage-banner__bar" id="docs-coverage-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Tier D corpus coverage">
             <span class="progress__bar" id="docs-coverage-bar-fill"></span>
           </div>
           <div class="coverage-banner__actions">
-            <button class="btn btn--accent" type="button" id="docs-close-gaps-btn" hidden>Close Tier D gaps</button>
-            <button class="btn btn--small" type="button" id="docs-reembed-btn" hidden>Backfill embeddings</button>
+            <button class="btn btn--accent btn--small" type="button" id="docs-close-gaps-btn" data-requires-write="self" hidden>Enrich gaps</button>
+            <button class="btn btn--small" type="button" id="docs-reembed-btn" data-requires-write="self" hidden>Backfill embeddings</button>
             <button class="btn btn--sm btn--danger" type="button" id="docs-job-stop-btn" hidden>Stop</button>
-            <span class="small muted" id="docs-coverage-hint"></span>
           </div>
         </div>
         <div class="toolbar">
@@ -481,6 +502,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
               <option value="partial">Partial Tier D</option>
               <option value="embedded">Tier C (Embedded)</option>
               <option value="basic">Tier A/B (Basic)</option>
+              <option value="skipped_low_signal">Low-signal skipped</option>
             </select>
           </label>
           <button class="btn" type="button" id="docs-refresh">Refresh</button>
@@ -524,12 +546,12 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
               </select>
             </label>
             <button class="btn" type="button" id="graph-reload">Reload</button>
-            <button class="btn btn--ghost" type="button" id="graph-rebuild-btn">Rebuild</button>
+            <button class="btn btn--ghost" type="button" id="graph-rebuild-btn" data-requires-write="true">Rebuild</button>
           </div>
           <div class="graph-hud__group graph-hud__group--tier">
             <span class="tier-pill" id="graph-tier-pill" data-state="unknown">Tier D status unknown</span>
-            <button class="btn btn--accent btn--sm" type="button" id="graph-close-gaps-btn" hidden>Enrich gaps</button>
-            <button class="btn btn--sm" type="button" id="graph-reembed-btn" hidden>Backfill embeddings</button>
+            <button class="btn btn--accent btn--sm" type="button" id="graph-close-gaps-btn" data-requires-write="self" hidden>Enrich gaps</button>
+            <button class="btn btn--sm" type="button" id="graph-reembed-btn" data-requires-write="self" hidden>Backfill embeddings</button>
           </div>
         </div>
 
@@ -630,7 +652,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
             </label>
           </div>
           <div class="toolbar">
-            <button class="btn btn--accent" type="button" id="key-create-btn">Create key</button>
+            <button class="btn btn--accent" type="button" id="key-create-btn" data-requires-write="true">Create key</button>
           </div>
         </div>
       </section>
@@ -673,7 +695,13 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       </div>
     </div>
 
-    <div class="auth-bar" aria-label="Auth settings">
+    <div class="auth-bar" aria-label="Connection and auth settings">
+      <label class="field">
+        <span class="field__label">Scope</span>
+        <select id="scope-input" class="input scope-select" aria-label="Active scope">
+          <option value="scope:private">scope:private</option>
+        </select>
+      </label>
       <label class="field">
         <span class="field__label">Agent API key</span>
         <input id="api-key-input" class="input input--mono" type="password" autocomplete="off" spellcheck="false" placeholder="cortex_ro_…" aria-label="Agent API key" />
@@ -682,6 +710,10 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
         <span class="field__label">Curator token</span>
         <input id="curator-token-input" class="input input--mono" type="password" autocomplete="off" spellcheck="false" placeholder="human / curator key" aria-label="Curator token, separate from agent API keys" />
       </label>
+      <div class="status auth-bar__status" id="status-pill" data-state="idle" role="status" aria-live="polite">
+        <span class="status__dot" aria-hidden="true"></span>
+        <span id="status-label">Connecting…</span>
+      </div>
       <div class="tier-badge" id="tier-badge" data-tier="unknown" role="status" aria-live="polite">
         <span class="tier-badge__dot" aria-hidden="true"></span>
         <span id="tier-badge-label">Models · syncing</span>
@@ -857,8 +889,8 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
             </div>
           </div>
           <div class="toolbar">
-            <button class="btn btn--accent" type="button" id="webhook-create-btn" data-requires-write="true">Add webhook</button>
-            <span class="small muted">No write capability? Every mutating control on this card is hidden.</span>
+            <button class="btn btn--accent" type="button" id="webhook-create-btn" data-requires-admin="true">Add webhook</button>
+            <span class="small muted" id="webhooks-admin-note" hidden></span>
           </div>
           <div class="notice" id="webhooks-note" role="status" aria-live="polite" hidden></div>
           <div id="webhooks-list"></div>
@@ -992,7 +1024,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     <h2 class="dialog__title" id="confirm-title">Confirm</h2>
     <div class="dialog__body" id="confirm-body"></div>
     <label class="field" id="confirm-reason-wrap" hidden>
-      <span class="field__label">Reason (signed into the audit chain)</span>
+      <span class="field__label" id="confirm-reason-label">Reason (signed into the audit chain)</span>
       <textarea id="confirm-reason" class="input" rows="3" spellcheck="false"></textarea>
     </label>
     <div class="dialog__actions">

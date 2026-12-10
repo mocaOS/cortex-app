@@ -1823,18 +1823,27 @@ describe("Tier D coverage surfaces", () => {
 
     const banner = harness.byId("docs-coverage-banner");
     expect(banner.getAttribute("data-state")).toBe("gaps");
-    expect(harness.text("docs-coverage-title")).toContain("Tier D coverage:");
-    expect(harness.text("docs-coverage-title")).toContain("still embedded/basic");
-    expect(harness.text("docs-coverage-banner")).toContain("Tier A–C indexing");
-    expect(harness.text("docs-coverage-banner")).toContain("Tier D runs parallel LLM extraction");
+    // Compact single row: enriched / total docs · pending.
+    expect(harness.text("docs-coverage-title")).toContain("docs enriched");
+    expect(harness.text("docs-coverage-title")).toContain("pending");
+    expect(harness.text("docs-coverage-banner")).not.toContain("Tier A–C indexing");
+    expect(harness.text("docs-coverage-banner")).not.toContain("Tier D runs parallel LLM extraction");
 
     const action = harness.byId("docs-close-gaps-btn");
     expect(action.hidden).toBe(false);
-    expect(action.textContent).toBe("Close Tier D gaps (2 docs)");
+    expect(action.textContent).toBe("Enrich gaps");
 
     const tierFilter = harness.byId("docs-tier-filter");
     const values = tierFilter.querySelectorAll("option").map((option) => option.getAttribute("value"));
-    expect(values).toEqual(["all", "unenriched", "tier_d", "partial", "embedded", "basic"]);
+    expect(values).toEqual([
+      "all",
+      "unenriched",
+      "tier_d",
+      "partial",
+      "embedded",
+      "basic",
+      "skipped_low_signal",
+    ]);
 
     // The table gained a TIER column with an honest per-document pill.
     const table = harness.byId("docs-table-host").querySelector("table");
@@ -2138,23 +2147,27 @@ describe("graph explorer", () => {
     await harness.settle(6, 12);
 
     const rebuild = harness.byId("graph-rebuild-btn");
-    const activity = harness.byId("graph-activity");
+    const jobBar = harness.byId("global-job-bar");
     expect(rebuild.textContent).toBe("Rebuild");
-    expect(activity.hidden).toBe(true);
+    expect(jobBar.hidden).toBe(true);
+    expect(harness.byId("graph-activity").hidden).toBe(true);
 
     rebuild.click();
-    // The feedback is synchronous: the button counts and the strip appears
-    // before the daemon has answered.
+    // The feedback is synchronous: the button counts and the ONE docked bar
+    // appears before the daemon has answered.
     expect(rebuild.disabled).toBe(true);
     expect(rebuild.textContent).toContain("Rebuilding…");
-    expect(activity.hidden).toBe(false);
-    expect(activity.getAttribute("data-mode")).toBe("indeterminate");
-    expect(harness.text("graph-activity-label")).toContain("Rebuilding auto-graph");
+    expect(jobBar.hidden).toBe(false);
+    expect(jobBar.getAttribute("data-mode")).toBe("indeterminate");
+    expect(harness.text("global-job-label")).toContain("Rebuilding graph");
+    expect(harness.text("global-job-percent")).toBe("LIVE");
+    // Still exactly one progress surface: the legacy strip stays hidden.
+    expect(harness.byId("graph-activity").hidden).toBe(true);
 
     await harness.settle(10, 20);
     expect(rebuild.textContent).toBe("Rebuild");
     expect(rebuild.disabled).toBe(false);
-    expect(activity.hidden).toBe(true);
+    expect(jobBar.hidden).toBe(true);
     expect(harness.text("toast")).toContain("Graph rebuilt");
     expect(harness.text("toast")).toContain("ms");
 
@@ -2349,27 +2362,24 @@ describe("inline job control — Stop in the graph strip and the Documents banne
     harness.byId("tab-documents").click();
     await harness.settle(5, 12);
 
-    const graphStop = harness.byId("graph-activity-stop");
-    const docsStop = harness.byId("docs-job-stop-btn");
-
-    expect(graphStop.localName).toBe("button");
-    expect(graphStop.textContent).toBe("Stop");
-    expect(graphStop.hidden).toBe(true);
-    expect(graphStop.classList.contains("btn--danger")).toBe(true);
+    const jobStop = harness.byId("global-job-stop");
+    expect(harness.byId("global-job-bar").hidden).toBe(true);
+    expect(jobStop.localName).toBe("button");
+    expect(jobStop.textContent).toBe("Stop");
+    expect(jobStop.hidden).toBe(true);
+    expect(jobStop.classList.contains("btn--danger")).toBe(true);
+    expect(harness.byId("global-job-bar").querySelector("#global-job-stop")).not.toBeNull();
+    // The legacy inline stops survive for parity but never show.
     expect(harness.byId("graph-activity").querySelector("#graph-activity-stop")).not.toBeNull();
-
-    expect(docsStop.localName).toBe("button");
-    expect(docsStop.textContent).toBe("Stop");
-    expect(docsStop.hidden).toBe(true);
-    expect(docsStop.classList.contains("btn--danger")).toBe(true);
     expect(harness.byId("docs-coverage-banner").querySelector("#docs-job-stop-btn")).not.toBeNull();
+    expect(harness.byId("graph-activity-stop").hidden).toBe(true);
+    expect(harness.byId("docs-job-stop-btn").hidden).toBe(true);
 
     // Idle: clicking Stop must say so instead of firing a phantom abort.
-    docsStop.click();
+    jobStop.click();
     await harness.settle(3, 10);
     expect(harness.text("toast")).toContain("Nothing to stop");
-    expect(docsStop.hidden).toBe(true);
-    expect(graphStop.hidden).toBe(true);
+    expect(jobStop.hidden).toBe(true);
 
     // Both abort routes exist on the live daemon and are idempotent when idle.
     for (const route of ["/v1/enrich/abort", "/v1/reembed/abort"]) {
@@ -2398,6 +2408,69 @@ describe("inline job control — Stop in the graph strip and the Documents banne
 // ---------------------------------------------------------------------------
 // 10. No uncaught exception may have leaked from any flow
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 10b. Decluttered chrome + the single docked job bar
+// ---------------------------------------------------------------------------
+
+describe("decluttered chrome and the one global job bar", () => {
+  test("scope and status live in Advanced; the dock is invisible while idle", async () => {
+    harness.byId("tab-graph").click();
+    await harness.settle(4, 12);
+
+    // The top bar carries no scope picker and no status pill.
+    expect(harness.byId("scope-input").closest(".topbar")).toBeNull();
+    expect(harness.byId("status-pill").closest(".topbar")).toBeNull();
+    expect(harness.byId("scope-input").closest("#view-advanced")).not.toBeNull();
+    expect(harness.byId("status-pill").closest("#view-advanced")).not.toBeNull();
+    // Advanced is one of the four nav tabs.
+    expect(harness.byId("tab-advanced").closest(".nav")).not.toBeNull();
+
+    // Idle: zero job noise, zero connected/"green" strip.
+    expect(harness.byId("global-job-bar").hidden).toBe(true);
+    expect(harness.byId("global-job-details").hidden).toBe(true);
+    expect(harness.byId("offline-banner").hidden).toBe(true);
+    expect(harness.byId("graph-activity").hidden).toBe(true);
+    // The status pill still tracks the live daemon, it is just out of the way.
+    expect(harness.byId("status-pill").getAttribute("data-state")).toBe("online");
+
+    // Details stays folded by default and unfolds on demand — never in the header.
+    const toggle = harness.byId("global-job-details-toggle");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent).toContain("Details");
+    toggle.click();
+    await harness.settle(2, 8);
+    expect(harness.byId("global-job-details").hidden).toBe(false);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.textContent).toContain("Hide");
+    expect(harness.byId("global-job-detail-chunks").textContent.length).toBeGreaterThan(0);
+    toggle.click();
+    await harness.settle(2, 8);
+    expect(harness.byId("global-job-details").hidden).toBe(true);
+
+    // The dock is part of the document, not of one view: it survives tab changes.
+    harness.byId("tab-documents").click();
+    await harness.settle(4, 12);
+    expect(harness.byId("global-job-bar").closest(".topbar-dock")).not.toBeNull();
+    expect(harness.byId("offline-banner").closest(".topbar-dock")).not.toBeNull();
+
+    // Documents: the primary CTA uploads, the secondary CTA connects.
+    harness.byId("docs-connect-btn").click();
+    await harness.settle(2, 8);
+    expect(harness.byId("docs-sources-panel").hidden).toBe(false);
+    expect(harness.byId("docs-pane-git").hidden).toBe(false);
+    expect(harness.byId("docs-pane-upload").hidden).toBe(true);
+    harness.byId("docs-add-source-btn").click();
+    await harness.settle(2, 8);
+    expect(harness.byId("docs-sources-panel").hidden).toBe(false);
+    expect(harness.byId("docs-pane-upload").hidden).toBe(false);
+    expect(harness.byId("docs-pane-git").hidden).toBe(true);
+    harness.byId("docs-sources-close").click();
+    await harness.settle(2, 8);
+
+    expect(harness.errors).toEqual([]);
+  }, 30_000);
+});
 
 // ---------------------------------------------------------------------------
 // 11. Wave 33D governance surfaces: conflicts, timeline, certificates,
@@ -2707,6 +2780,41 @@ describe("governance surfaces — live daemon DOM E2E", () => {
       expect(node.hidden).toBe(true);
       expect(node.disabled).toBe(true);
     }
+
+    // Documents: the library is readable, but nothing in it mutates.
+    harness.byId("tab-documents").click();
+    await harness.settle(10, 15);
+    expect(harness.byId("docs-close-gaps-btn").hidden).toBe(true);
+    expect(harness.byId("docs-reembed-btn").hidden).toBe(true);
+    const docMutations = buttonsIn("docs-table-host").filter((node) =>
+      ["Delete", "Enrich"].includes((node.textContent ?? "").trim()),
+    );
+    for (const node of docMutations) {
+      expect(node.hidden).toBe(true);
+      expect(node.disabled).toBe(true);
+    }
+    // The CTA that opens the upload/connect panel is navigation, not a write.
+    expect(harness.byId("docs-add-source-btn").hidden).toBe(false);
+
+    // API keys: creating, disabling and revoking are writes. The daemon even
+    // requires admin to list keys, so a read-only key reads an honest panel.
+    harness.byId("tab-keys").click();
+    await harness.settle(10, 15);
+    expect(harness.byId("key-create-btn").hidden).toBe(true);
+    expect(harness.byId("key-create-btn").disabled).toBe(true);
+    const keyMutations = buttonsIn("keys-list").filter((node) =>
+      ["Disable", "Enable", "Revoke"].includes((node.textContent ?? "").trim()),
+    );
+    for (const node of keyMutations) {
+      expect(node.hidden).toBe(true);
+      expect(node.disabled).toBe(true);
+    }
+    if (keyMutations.length === 0) {
+      // Honest degradation: the list says *why* it is empty, never a fake zero.
+      expect(harness.text("keys-list")).toContain("KEYS UNAVAILABLE");
+    }
+    harness.byId("tab-advanced").click();
+    await harness.settle(6, 12);
 
     // A write key scoped elsewhere: the control is visible, the daemon answers
     // 403, and the panel renders it inline without clearing the key.

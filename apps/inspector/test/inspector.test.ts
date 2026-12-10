@@ -845,8 +845,10 @@ describe("Tier D enrichment UX", () => {
     expect(html).toContain(
       'class="graph-activity" id="graph-activity" role="status" aria-live="polite" hidden',
     );
-    expect(html).toContain('id="graph-reembed-btn" hidden>Backfill embeddings</button>');
-    expect(html).toContain('id="docs-reembed-btn" hidden>Backfill embeddings</button>');
+    expect(html).toContain('id="graph-reembed-btn" data-requires-write="self" hidden>Backfill embeddings</button>');
+    expect(html).toContain('id="docs-reembed-btn" data-requires-write="self" hidden>Backfill embeddings</button>');
+    // Rebuild and the backfill actions are writes: read-only keys never see them.
+    expect(html).toContain('id="graph-rebuild-btn" data-requires-write="true"');
     // The strip sits under the HUD, inside the canvas wrap, above the CTA.
     const hud = html.indexOf('class="graph-hud"');
     const activity = html.indexOf('id="graph-activity"');
@@ -939,10 +941,15 @@ describe("Tier D enrichment UX", () => {
     ]) {
       expect(html).toContain(`id="${id}"`);
     }
-    expect(html).toContain("TIER D COVERAGE");
-    expect(html).toContain("Tier A–C indexing");
-    expect(html).toContain("Tier D runs parallel LLM extraction");
-    for (const value of ["all", "unenriched", "tier_d", "partial", "embedded", "basic"]) {
+    // Slim strip: compact static corpus status, no technical paragraph.
+    expect(html).toContain('id="docs-coverage-hint"');
+    const coverageStart = html.indexOf('id="docs-coverage-banner"');
+    const coverageEnd = html.indexOf('id="docs-search"');
+    const coverageMarkup = html.slice(coverageStart, coverageEnd);
+    expect(coverageMarkup).not.toContain("Tier A–C indexing");
+    expect(coverageMarkup).not.toContain("Tier D runs parallel LLM extraction");
+    expect(coverageMarkup).not.toContain("coverage-banner__note");
+    for (const value of ["all", "unenriched", "tier_d", "partial", "embedded", "basic", "skipped_low_signal"]) {
       expect(html).toContain(`<option value="${value}">`);
     }
     expect(INSPECTOR_CLIENT_JS).toContain("docTierPill");
@@ -1167,8 +1174,28 @@ describe("Tier D enrichment UX", () => {
     expect(gaps.total).toBe(10);
     expect(gaps.tierD).toBe(4);
     expect(gaps.unenriched).toBe(6);
-    expect(gaps.percent).toBe(40);
+    // Coverage counts enriched + partial docs; skipped_low_signal is terminal.
+    expect(gaps.enriched).toBe(5);
+    expect(gaps.percent).toBe(50);
     expect(gaps.graphComplete).toBe(false);
+
+    const skipped = docs.docCoverageNumbers({
+      totalDocuments: 10,
+      tierDDocuments: 0,
+      embeddedDocuments: 3,
+      basicDocuments: 1,
+      skippedLowSignalDocuments: 6,
+      unenrichedDocuments: 4,
+      skippedLowSignalChunks: 30,
+      totalChunks: 40,
+      enrichedChunks: 0,
+      graphComplete: false,
+    });
+    expect(skipped.skippedDocs).toBe(6);
+    expect(skipped.skippedChunks).toBe(30);
+    expect(skipped.covered).toBe(6);
+    expect(skipped.unenriched).toBe(4);
+    expect(skipped.percent).toBe(60);
 
     const complete = docs.docCoverageNumbers({
       totalDocuments: 2,
@@ -1185,6 +1212,7 @@ describe("Tier D enrichment UX", () => {
     // A daemon that omits unenrichedDocuments still gets an honest gap count.
     const derived = docs.docCoverageNumbers({ totalDocuments: 5, tierDDocuments: 3 });
     expect(derived.unenriched).toBe(2);
+    expect(derived.covered).toBe(3);
   });
 });
 
@@ -2286,14 +2314,25 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
     }
   });
 
-  test("reembed and enrichment progress drive the determinate activity and coverage bars", () => {
+  test("reembed and enrichment progress drive the single global job bar", () => {
     const dom: Record<string, FakeNode> = {};
     for (const id of [
       "stack-job-status",
+      "global-job-bar",
+      "global-job-label",
+      "global-job-percent",
+      "global-job-fill",
+      "global-job-track",
+      "global-job-stop",
+      "global-job-details",
+      "global-job-details-toggle",
+      "global-job-detail-chunks",
+      "global-job-detail-entities",
+      "global-job-detail-relations",
+      "global-job-detail-beliefs",
+      "global-job-detail-skipped",
+      "global-job-detail-errors",
       "graph-activity",
-      "graph-activity-label",
-      "graph-activity-fill",
-      "graph-activity-track",
       "docs-coverage-banner",
       "docs-coverage-title",
       "docs-coverage-percent",
@@ -2305,28 +2344,40 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
     ]) {
       dom[id] = fakeNode();
     }
+    dom["global-job-details"]!.hidden = true;
     const restore = installDom(dom);
     try {
       const api = evalWithCore<{
         state: { capabilities: unknown };
         publishReembedProgress: (data: unknown) => string;
         publishEnrichmentProgress: (data: unknown) => string;
+        toggleGlobalJobDetails: () => boolean;
       }>(
-        ["state", "publishReembedProgress", "publishEnrichmentProgress"],
+        ["state", "publishReembedProgress", "publishEnrichmentProgress", "toggleGlobalJobDetails"],
         `${CLIENT_GRAPH}\n${CLIENT_DOCUMENTS}`,
       );
       api.state.capabilities = { embeddings: { active: true }, llm: { active: true } };
 
       api.publishReembedProgress({ state: "running", embedded: 250, total: 1000 });
-      expect(dom["graph-activity"]?.hidden).toBe(false);
-      expect(dom["graph-activity"]?.attrs["data-mode"]).toBe("determinate");
-      expect(dom["graph-activity-fill"]?.style.width).toBe("25%");
-      expect(dom["graph-activity-track"]?.attrs["aria-valuenow"]).toBe("25");
-      expect(dom["graph-activity-label"]?.textContent).toContain("Tier C embeddings");
-      expect(dom["graph-activity-label"]?.textContent).toContain("25.0%");
-      expect(dom["docs-coverage-bar-fill"]?.style.width).toBe("25%");
-      expect(dom["docs-coverage-percent"]?.textContent).toBe("25%");
-      expect(dom["docs-coverage-title"]?.textContent).toContain("Tier C embedding backfill running");
+      expect(dom["global-job-bar"]?.hidden).toBe(false);
+      expect(dom["global-job-bar"]?.attrs["data-mode"]).toBe("determinate");
+      expect(dom["global-job-label"]?.textContent).toBe("Embedding");
+      expect(dom["global-job-percent"]?.textContent).toBe("25%");
+      expect(dom["global-job-fill"]?.style.width).toBe("25%");
+      expect(dom["global-job-track"]?.attrs["aria-valuenow"]).toBe("25");
+      expect(dom["global-job-stop"]?.hidden).toBe(false);
+      expect(dom["global-job-stop"]?.attrs["data-job"]).toBe("reembed");
+      // Low density: the detail rows stay folded until asked for.
+      expect(dom["global-job-details"]?.hidden).toBe(true);
+      expect(dom["global-job-detail-chunks"]?.textContent).toBe("250 / 1,000 chunks embedded");
+      expect(api.toggleGlobalJobDetails()).toBe(true);
+      expect(dom["global-job-details"]?.hidden).toBe(false);
+      expect(dom["global-job-details-toggle"]?.textContent).toBe("Hide ▴");
+      api.toggleGlobalJobDetails();
+      expect(dom["global-job-details"]?.hidden).toBe(true);
+      // The Documents strip stays strictly static: no running % written there.
+      expect(dom["docs-coverage-bar-fill"]?.style.width).toBe("");
+      expect(dom["docs-coverage-percent"]?.textContent).toBe("");
       expect(dom["stack-job-status"]?.textContent).toContain("250/1,000");
 
       api.publishEnrichmentProgress({
@@ -2337,25 +2388,47 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
         entitiesUpserted: 310,
         relationsUpserted: 480,
       });
-      expect(dom["graph-activity"]?.attrs["data-mode"]).toBe("determinate");
-      expect(dom["graph-activity-fill"]?.style.width).toBe("1.8%");
-      expect(dom["graph-activity-label"]?.textContent).toContain("Tier D enrichment");
-      expect(dom["graph-activity-label"]?.textContent).toContain("1,240/68,863");
-      expect(dom["graph-activity-label"]?.textContent).toContain("1.8%");
-      expect(dom["graph-activity-label"]?.textContent).toContain("+310 entities");
-      expect(dom["graph-activity-label"]?.textContent).toContain("+480 relations");
-
-      // A finished job hides the strip instead of pinning a stale bar.
-      api.publishReembedProgress({ state: "complete", embedded: 1000, total: 1000 });
+      expect(dom["global-job-bar"]?.attrs["data-mode"]).toBe("determinate");
+      expect(dom["global-job-label"]?.textContent).toBe("Enriching");
+      // 1,240 / 68,863 = 1.8% — displayed rounded, tracked to one decimal.
+      expect(dom["global-job-percent"]?.textContent).toBe("2%");
+      expect(dom["global-job-fill"]?.style.width).toBe("1.8%");
+      expect(dom["global-job-stop"]?.attrs["data-job"]).toBe("enrich");
+      expect(dom["global-job-detail-chunks"]?.textContent).toBe("1,240 / 68,863 actionable chunks");
+      expect(dom["global-job-detail-entities"]?.textContent).toBe("310 entities");
+      expect(dom["global-job-detail-relations"]?.textContent).toBe("480 relations");
+      expect(dom["global-job-detail-beliefs"]?.textContent).toBe("0 beliefs");
+      expect(dom["global-job-detail-errors"]?.textContent).toBe("0");
+      // One bar only: the legacy graph strip never paints a second wall.
       expect(dom["graph-activity"]?.hidden).toBe(true);
+
+      // A finished job hides the bar instead of pinning a stale track.
+      api.publishReembedProgress({ state: "complete", embedded: 1000, total: 1000 });
+      expect(dom["global-job-bar"]?.hidden).toBe(true);
+      expect(dom["global-job-stop"]?.hidden).toBe(true);
+      expect(dom["global-job-details"]?.hidden).toBe(true);
     } finally {
       restore();
     }
   });
 
-  test("a skipped-heavy Tier D run shows its real 0.2% and a visible bar", () => {
+  test("a skipped-heavy Tier D run shows its real 0.2% in the global bar only", () => {
     const dom: Record<string, FakeNode> = {};
     for (const id of [
+      "global-job-bar",
+      "global-job-label",
+      "global-job-percent",
+      "global-job-fill",
+      "global-job-track",
+      "global-job-stop",
+      "global-job-details",
+      "global-job-details-toggle",
+      "global-job-detail-chunks",
+      "global-job-detail-entities",
+      "global-job-detail-relations",
+      "global-job-detail-beliefs",
+      "global-job-detail-skipped",
+      "global-job-detail-errors",
       "docs-coverage-banner",
       "docs-coverage-title",
       "docs-coverage-percent",
@@ -2364,19 +2437,12 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
       "docs-coverage-hint",
       "docs-close-gaps-btn",
       "graph-activity",
-      "graph-activity-label",
-      "graph-activity-fill",
-      "graph-activity-track",
       "stack-job-status",
     ]) {
       dom[id] = fakeNode();
     }
     const restore = installDom(dom);
     try {
-      const docs = evalWithCore<{ renderDocsCoverageProgress: (data: unknown, label?: string) => void }>(
-        ["renderDocsCoverageProgress"],
-        CLIENT_DOCUMENTS,
-      );
       const running = {
         progress: {
           state: "running",
@@ -2384,50 +2450,70 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
           totalChunks: 68863,
           processedChunks: 118,
           skippedChunks: 16528,
+          skippedLowSignal: 4000,
+          skippedAlreadyEnriched: 12528,
           entitiesUpserted: 270,
           relationsUpserted: 119,
           beliefsAsserted: 242,
+          failedChunks: 2,
         },
       };
+
+      // The Documents strip only states that a job runs; it never writes a %.
+      const docs = evalWithCore<{ renderDocsCoverageProgress: (data: unknown, label?: string) => void }>(
+        ["renderDocsCoverageProgress"],
+        CLIENT_DOCUMENTS,
+      );
       docs.renderDocsCoverageProgress(running);
+      expect(dom["docs-coverage-banner"]?.attrs["data-state"]).toBe("running");
+      expect(dom["docs-coverage-hint"]?.textContent).toBe("Enriching — live progress is in the bar above.");
+      expect(dom["docs-coverage-percent"]?.textContent).toBe("");
+      expect(dom["docs-coverage-bar-fill"]?.style.width).toBe("");
+      expect(dom["docs-close-gaps-btn"]?.disabled).toBe(true);
 
-      // 118 / (68,863 − 16,528) = 0.2% — a real number, never "LIVE" or 0%.
-      expect(dom["docs-coverage-percent"]?.textContent).toBe("0.2%");
-      const width = dom["docs-coverage-bar-fill"]?.style.width ?? "";
-      expect(width).toMatch(/%$/u);
-      expect(Number.parseFloat(width)).toBeGreaterThanOrEqual(1.5);
-      expect(dom["docs-coverage-bar"]?.attrs["aria-valuenow"]).toBe("0.2");
-      const title = dom["docs-coverage-title"]?.textContent ?? "";
-      expect(title).toContain("Extracting");
-      expect(title).toContain("118/52,335 chunks (16,528 low-signal/done skipped)");
-      expect(title).toContain("+270 entities");
-      expect(title).toContain("+119 relations");
-      expect(title).toContain("+242 beliefs");
-
-      // The graph strip measures against the same actionable target.
+      // The one global bar carries 118 / (68,863 − 16,528) = 0.2%.
       const graph = evalWithCore<{
         renderGraphActivityProgress: (kind: string, data: unknown, label?: string) => void;
       }>(["renderGraphActivityProgress"], CLIENT_GRAPH);
       graph.renderGraphActivityProgress("enrich", running, "");
-      const line = dom["graph-activity-label"]?.textContent ?? "";
-      expect(line).toContain("118/52,335 chunks (16,528 low-signal/done skipped)");
-      expect(line).toContain("0.2%");
-      expect(dom["graph-activity"]?.attrs["data-state"]).toBe("running");
-      expect(Number.parseFloat(dom["graph-activity-fill"]?.style.width ?? "0")).toBeGreaterThanOrEqual(1.5);
+      expect(dom["global-job-bar"]?.hidden).toBe(false);
+      expect(dom["global-job-bar"]?.attrs["data-state"]).toBe("running");
+      expect(dom["global-job-label"]?.textContent).toBe("Enriching");
+      expect(dom["global-job-percent"]?.textContent).toBe("0.2%");
+      expect(Number.parseFloat(dom["global-job-fill"]?.style.width ?? "0")).toBeGreaterThanOrEqual(1.5);
+      expect(dom["global-job-track"]?.attrs["aria-valuenow"]).toBe("0.2");
+      expect(dom["global-job-detail-chunks"]?.textContent).toBe("118 / 52,335 actionable chunks");
+      expect(dom["global-job-detail-skipped"]?.textContent).toBe(
+        "4,000 skipped_low_signal · 12,528 already-enriched",
+      );
+      expect(dom["global-job-detail-entities"]?.textContent).toBe("270 entities");
+      expect(dom["global-job-detail-beliefs"]?.textContent).toBe("242 beliefs");
+      expect(dom["global-job-detail-errors"]?.textContent).toBe("2");
     } finally {
       restore();
     }
   });
 
-  test("graphRebuild shows an elapsed timer and the sweeping activity bar, then restores", async () => {
+  test("graphRebuild shows an elapsed timer and the sweeping global bar, then restores", async () => {
     const dom: Record<string, FakeNode> = {};
     for (const id of [
       "graph-rebuild-btn",
       "graph-hint",
+      "global-job-bar",
+      "global-job-label",
+      "global-job-percent",
+      "global-job-fill",
+      "global-job-track",
+      "global-job-stop",
+      "global-job-details",
+      "global-job-details-toggle",
+      "global-job-detail-chunks",
+      "global-job-detail-entities",
+      "global-job-detail-relations",
+      "global-job-detail-beliefs",
+      "global-job-detail-skipped",
+      "global-job-detail-errors",
       "graph-activity",
-      "graph-activity-label",
-      "graph-activity-fill",
-      "graph-activity-track",
       "toast",
     ]) {
       dom[id] = fakeNode();
@@ -2477,15 +2563,18 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
       expect(buildCalls).toBe(1);
       expect(dom["graph-rebuild-btn"]?.textContent).toBe("Rebuilding… 0s");
       expect(dom["graph-rebuild-btn"]?.disabled).toBe(true);
-      expect(dom["graph-activity"]?.hidden).toBe(false);
-      expect(dom["graph-activity"]?.attrs["data-mode"]).toBe("indeterminate");
-      expect(dom["graph-activity-label"]?.textContent).toContain("Rebuilding auto-graph");
-      expect(dom["graph-activity-label"]?.textContent).toContain("pruning noise");
+      expect(dom["global-job-bar"]?.hidden).toBe(false);
+      expect(dom["global-job-bar"]?.attrs["data-mode"]).toBe("indeterminate");
+      expect(dom["global-job-label"]?.textContent).toContain("Rebuilding graph");
+      expect(dom["global-job-percent"]?.textContent).toBe("LIVE");
+      expect(dom["global-job-stop"]?.hidden).toBe(true);
+      // One bar: the legacy in-viewport strip stays hidden.
+      expect(dom["graph-activity"]?.hidden).toBe(true);
       expect(ticks.length).toBe(1);
 
       ticks[0]?.();
       expect(dom["graph-rebuild-btn"]?.textContent).toMatch(/^Rebuilding… \d+s$/u);
-      expect(dom["graph-activity-label"]?.textContent).toMatch(/\(\d+s\)$/u);
+      expect(dom["global-job-label"]?.textContent).toMatch(/\(\d+s\)$/u);
 
       settleBuild({ entities: 4210, relations: 9876 });
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -2494,7 +2583,7 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
 
       expect(dom["graph-rebuild-btn"]?.textContent).toBe("Rebuild");
       expect(dom["graph-rebuild-btn"]?.disabled).toBe(false);
-      expect(dom["graph-activity"]?.hidden).toBe(true);
+      expect(dom["global-job-bar"]?.hidden).toBe(true);
       expect(cleared.length).toBeGreaterThanOrEqual(1);
       const toast = dom["toast"]?.textContent ?? "";
       expect(toast).toContain("+4,210 entities");
@@ -2700,12 +2789,11 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
         graphComplete: false,
       });
       expect(dom["docs-coverage-banner"]?.attrs["data-state"]).toBe("gaps");
-      expect(dom["docs-coverage-title"]?.textContent).toBe(
-        "Tier D coverage: 1 / 3 documents (33%) · 2 documents still embedded/basic",
-      );
+      // Compact single line: enriched / total docs · pending.
+      expect(dom["docs-coverage-title"]?.textContent).toBe("1 / 3 docs enriched · 2 pending");
       expect(dom["docs-coverage-percent"]?.textContent).toBe("33%");
       expect(dom["docs-close-gaps-btn"]?.hidden).toBe(false);
-      expect(dom["docs-close-gaps-btn"]?.textContent).toBe("Close Tier D gaps (2 docs)");
+      expect(dom["docs-close-gaps-btn"]?.textContent).toBe("Enrich gaps");
       expect(dom["docs-close-gaps-btn"]?.title).toContain("CORTEX_INGEST_MODEL");
 
       // Complete: crisp green-ready copy and no gap button.
@@ -2718,9 +2806,8 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
         graphComplete: true,
       });
       expect(dom["docs-coverage-banner"]?.attrs["data-state"]).toBe("complete");
-      expect(dom["docs-coverage-title"]?.textContent).toBe(
-        "Graph complete · Tier D (2/2 documents LLM-analyzed)",
-      );
+      expect(dom["docs-coverage-title"]?.textContent).toBe("2 docs · 100% Tier D");
+      expect(dom["docs-coverage-hint"]?.textContent).toContain("4 / 4 chunks analyzed");
       expect(dom["docs-close-gaps-btn"]?.hidden).toBe(true);
 
       // A daemon without coverage must not pretend the graph is complete.
@@ -2730,15 +2817,15 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
         "Tier D coverage unavailable on this daemon",
       );
 
-      // Live job progress lands in the banner and the Graph HUD pill.
+      // A running job only flags the banner; the % lives in the global bar.
       api.renderDocsCoverageProgress(
         { phase: "extract", processedChunks: 4, totalChunks: 10 },
         "Extracting chunks · 4/10",
       );
       expect(dom["docs-coverage-banner"]?.attrs["data-state"]).toBe("running");
-      expect(dom["docs-coverage-title"]?.textContent).toContain("Tier D enrichment running");
-      expect(dom["docs-coverage-title"]?.textContent).toContain("Extracting · 4/10 chunks");
-      expect(dom["docs-coverage-percent"]?.textContent).toBe("40%");
+      expect(dom["docs-coverage-hint"]?.textContent).toBe("Enriching — live progress is in the bar above.");
+      // The static percent is whatever the corpus read last said (— here).
+      expect(dom["docs-coverage-percent"]?.textContent).toBe("—");
       expect(dom["docs-close-gaps-btn"]?.disabled).toBe(true);
 
       api.renderGraphEnrichProgress(
@@ -2988,14 +3075,33 @@ describe("Inspector UX review regressions", () => {
     }
   });
 
-  test("an active enrichment run disables both gap actions and advances the coverage bar", async () => {
+  test("an active enrichment run disables both gap actions and advances the global bar", async () => {
     const dom = statsDom();
-    dom["docs-coverage-banner"] = fakeNode();
-    dom["docs-coverage-title"] = fakeNode();
-    dom["docs-coverage-percent"] = fakeNode();
-    dom["docs-coverage-hint"] = fakeNode();
-    dom["docs-coverage-bar"] = fakeNode();
-    dom["docs-coverage-bar-fill"] = fakeNode();
+    for (const id of [
+      "docs-coverage-banner",
+      "docs-coverage-title",
+      "docs-coverage-percent",
+      "docs-coverage-hint",
+      "docs-coverage-bar",
+      "docs-coverage-bar-fill",
+      "global-job-bar",
+      "global-job-label",
+      "global-job-percent",
+      "global-job-fill",
+      "global-job-track",
+      "global-job-stop",
+      "global-job-details",
+      "global-job-details-toggle",
+      "global-job-detail-chunks",
+      "global-job-detail-entities",
+      "global-job-detail-relations",
+      "global-job-detail-beliefs",
+      "global-job-detail-skipped",
+      "global-job-detail-errors",
+      "graph-activity",
+    ]) {
+      dom[id] = fakeNode();
+    }
     dom["docs-close-gaps-btn"] = fakeNode({ hidden: true });
     const restore = installDom(dom);
     const savedFetch = globalThis.fetch;
@@ -3011,6 +3117,7 @@ describe("Inspector UX review regressions", () => {
         state: { capabilities: unknown };
         renderGraphStats: (stats: unknown) => void;
         renderGraphEnrichProgress: (data: unknown, label?: string) => void;
+        renderGraphActivityProgress: (kind: string, data: unknown, label?: string) => void;
         renderDocsCoverageProgress: (data: unknown, label?: string) => void;
         graphStartGapsEnrichment: () => void;
       }>(
@@ -3018,6 +3125,7 @@ describe("Inspector UX review regressions", () => {
           "state",
           "renderGraphStats",
           "renderGraphEnrichProgress",
+          "renderGraphActivityProgress",
           "renderDocsCoverageProgress",
           "graphStartGapsEnrichment",
         ],
@@ -3056,21 +3164,30 @@ describe("Inspector UX review regressions", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(calls.filter((url) => url === "/v1/enrich")).toHaveLength(0);
 
-      // The coverage bar advances live instead of sitting at zero.
+      // The ONE global bar advances; the Documents strip stays static.
       api.renderDocsCoverageProgress(
         { phase: "extract", processedChunks: 3, totalChunks: 12 },
         "Extracting chunks · 3/12",
       );
       expect(dom["docs-coverage-banner"]?.attrs["data-state"]).toBe("running");
-      expect(dom["docs-coverage-bar-fill"]?.style.width).toBe("25%");
-      expect(dom["docs-coverage-bar"]?.attrs["aria-valuenow"]).toBe("25");
+      expect(Number.parseFloat(String(dom["docs-coverage-bar-fill"]?.style.width || "0"))).toBe(0);
       expect(dom["docs-close-gaps-btn"]?.disabled).toBe(true);
-      api.renderDocsCoverageProgress(
+      api.renderGraphActivityProgress(
+        "enrich",
+        { phase: "extract", processedChunks: 3, totalChunks: 12 },
+        "Extracting chunks · 3/12",
+      );
+      expect(dom["global-job-bar"]?.hidden).toBe(false);
+      expect(dom["global-job-percent"]?.textContent).toBe("25%");
+      expect(dom["global-job-fill"]?.style.width).toBe("25%");
+      expect(dom["global-job-track"]?.attrs["aria-valuenow"]).toBe("25");
+      api.renderGraphActivityProgress(
+        "enrich",
         { phase: "extract", processedChunks: 12, totalChunks: 12 },
         "Extracting chunks · 12/12",
       );
-      expect(dom["docs-coverage-bar-fill"]?.style.width).toBe("100%");
-      expect(dom["docs-coverage-bar"]?.attrs["aria-valuenow"]).toBe("100");
+      expect(dom["global-job-percent"]?.textContent).toBe("100%");
+      expect(dom["global-job-track"]?.attrs["aria-valuenow"]).toBe("100");
 
       // The job settles: the buttons come back cleanly.
       api.renderGraphEnrichProgress(
@@ -3219,8 +3336,21 @@ describe("Inspector UX review regressions", () => {
     const dom: Record<string, FakeNode> = {
       "stack-job-status": fakeNode(),
       "stack-enrich-concurrency": fakeNode({ value: "4" }),
-      "graph-activity-stop": fakeNode({ hidden: true }),
-      "docs-job-stop-btn": fakeNode({ hidden: true }),
+      "global-job-bar": fakeNode({ hidden: true }),
+      "global-job-label": fakeNode(),
+      "global-job-percent": fakeNode(),
+      "global-job-fill": fakeNode(),
+      "global-job-track": fakeNode(),
+      "global-job-stop": fakeNode({ hidden: true }),
+      "global-job-details": fakeNode({ hidden: true }),
+      "global-job-details-toggle": fakeNode(),
+      "global-job-detail-chunks": fakeNode(),
+      "global-job-detail-entities": fakeNode(),
+      "global-job-detail-relations": fakeNode(),
+      "global-job-detail-beliefs": fakeNode(),
+      "global-job-detail-skipped": fakeNode(),
+      "global-job-detail-errors": fakeNode(),
+      "graph-activity": fakeNode({ hidden: true }),
     };
     const restore = installDom(dom);
     const savedWindow = (globalThis as { window?: unknown }).window;
@@ -3258,11 +3388,11 @@ describe("Inspector UX review regressions", () => {
         retireAutoScaffolding: true,
       });
 
-      // A running job exposes its inline Stop control, addressed to enrich.
-      expect(dom["graph-activity-stop"]?.hidden).toBe(false);
-      expect(dom["graph-activity-stop"]?.attrs["data-job"]).toBe("enrich");
-      expect(dom["docs-job-stop-btn"]?.hidden).toBe(false);
-      expect(dom["docs-job-stop-btn"]?.attrs["data-job"]).toBe("enrich");
+      // A running job exposes the global Stop control, addressed to enrich.
+      expect(dom["global-job-bar"]?.hidden).toBe(false);
+      expect(dom["global-job-label"]?.textContent).toBe("Enriching");
+      expect(dom["global-job-stop"]?.hidden).toBe(false);
+      expect(dom["global-job-stop"]?.attrs["data-job"]).toBe("enrich");
 
       // Drain the first status poll so no request lands after the DOM is gone.
       await new Promise((resolve) => setTimeout(resolve, 5));
@@ -3277,8 +3407,15 @@ describe("Inspector UX review regressions", () => {
   test("abortActiveJob stops each job through its abort route and says so", async () => {
     const dom: Record<string, FakeNode> = {
       "stack-job-status": fakeNode(),
-      "graph-activity-stop": fakeNode({ hidden: true }),
-      "docs-job-stop-btn": fakeNode({ hidden: true }),
+      "global-job-bar": fakeNode(),
+      "global-job-label": fakeNode(),
+      "global-job-percent": fakeNode(),
+      "global-job-fill": fakeNode(),
+      "global-job-track": fakeNode(),
+      "global-job-stop": fakeNode({ hidden: true }),
+      "global-job-details": fakeNode({ hidden: true }),
+      "global-job-details-toggle": fakeNode(),
+      "graph-activity": fakeNode({ hidden: true }),
       toast: fakeNode({
         classList: { toggle() {}, add() {}, remove() {} },
       }),
@@ -3309,9 +3446,9 @@ describe("Inspector UX review regressions", () => {
       expect(posts[0]?.url).toBe("/v1/enrich/abort");
       expect(posts[0]?.body).toEqual({ scopeId: "scope:private" });
       expect(dom["toast"]?.textContent).toBe("Enrichment stopped");
-      expect(dom["graph-activity-stop"]?.hidden).toBe(true);
-      expect(dom["graph-activity-stop"]?.attrs["hidden"]).toBe("hidden");
-      expect(dom["docs-job-stop-btn"]?.hidden).toBe(true);
+      expect(dom["global-job-stop"]?.hidden).toBe(true);
+      expect(dom["global-job-stop"]?.attrs["hidden"]).toBe("hidden");
+      expect(dom["global-job-bar"]?.hidden).toBe(true);
       expect(dom["stack-job-status"]?.textContent).toBe("Enrichment stopped");
 
       const reembed = await api.abortActiveJob("reembed");
@@ -3566,9 +3703,10 @@ describe("governance surfaces markup, CSP and capability gate", () => {
     ]) {
       expect(html).toContain(`id="${id}"`);
     }
-    // The two mutating panels are marked for the capability gate.
-    expect(html).toContain('id="webhook-create-btn" data-requires-write="true"');
+    // The mutating panels are marked for the capability/admin gates.
+    expect(html).toContain('id="webhook-create-btn" data-requires-admin="true"');
     expect(html).toContain('id="prune-execute-btn" data-requires-write="self" hidden');
+    expect(html).toContain('id="webhooks-admin-note"');
     // Both routes of every governance surface are referenced.
     for (const route of [
       "/v1/conflicts",
@@ -3613,6 +3751,306 @@ describe("governance surfaces markup, CSP and capability gate", () => {
       expect(surface).not.toContain("(fast profile)");
     }
     expect(INSPECTOR_CLIENT_JS).toContain("retireAutoScaffolding: true");
+  });
+
+  test("the top bar is decluttered and the one global job bar is docked under it", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-w33d-declutter" });
+    const headerOpen = html.indexOf('<header class="topbar">');
+    const headerClose = html.indexOf("</header>");
+    const header = html.slice(headerOpen, headerClose);
+
+    // Four nav tabs, and Advanced is one of them.
+    for (const view of ["graph", "documents", "keys", "advanced"]) {
+      expect(header).toContain(`data-view="${view}"`);
+    }
+    expect(header).toContain('id="tab-advanced"');
+    // Brand, counters and the three tiny stack lights only: no scope picker,
+    // no status pill, no separate Advanced button.
+    expect(header).toContain('class="brand"');
+    expect(header).toContain('id="graph-stats"');
+    expect(header).toContain('id="stack-lights"');
+    expect(header).not.toContain('id="scope-input"');
+    expect(header).not.toContain('id="status-pill"');
+    expect(header).not.toContain("nav__advanced");
+
+    // Scope + status live in the Advanced auth bar.
+    const authOpen = html.indexOf('class="auth-bar"');
+    const authClose = html.indexOf('id="subtab-recall"');
+    const authBar = html.slice(authOpen, authClose);
+    expect(authBar).toContain('id="scope-input"');
+    expect(authBar).toContain('id="status-pill"');
+    expect(authBar).toContain('id="api-key-input"');
+    expect(authBar).toContain('id="curator-token-input"');
+    expect(authBar).toContain(">Scope</span>");
+
+    // The single docked job bar + the offline strip sit right under the header.
+    const dock = html.indexOf('class="topbar-dock"');
+    expect(dock).toBeGreaterThan(headerClose);
+    for (const id of [
+      "global-job-bar",
+      "global-job-spinner",
+      "global-job-label",
+      "global-job-percent",
+      "global-job-track",
+      "global-job-fill",
+      "global-job-stop",
+      "global-job-details-toggle",
+      "global-job-details",
+      "global-job-detail-chunks",
+      "global-job-detail-entities",
+      "global-job-detail-relations",
+      "global-job-detail-beliefs",
+      "global-job-detail-skipped",
+      "global-job-detail-errors",
+      "offline-banner",
+      "offline-banner-text",
+      "offline-retry",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    expect(html).toContain('id="global-job-bar" data-mode="determinate" role="status" aria-live="polite" hidden');
+    expect(html).toContain('id="global-job-stop" hidden>Stop</button>');
+    expect(html).toContain(">Details ▾</button>");
+    expect(html).toMatch(/id="global-job-details"[^>]*hidden/u);
+    expect(html).toMatch(/id="offline-banner"[^>]*hidden/u);
+    // The legacy strips survive for id parity but never paint a second wall.
+    expect(html).toContain('id="graph-activity"');
+    expect(html).toContain('id="docs-job-stop-btn"');
+
+    // Documents: one primary Upload files + one secondary Connect source.
+    expect(html).toContain('class="btn btn--accent" type="button" id="docs-add-source-btn"');
+    expect(html).toContain('id="docs-add-source-btn"');
+    expect(html).toContain(">Upload files</button>");
+    expect(html).toContain('class="btn btn--ghost" type="button" id="docs-connect-btn"');
+    expect(html).toContain(">Connect source</button>");
+    expect(INSPECTOR_CLIENT_JS).toContain("docOpenSourcesPanel('upload')");
+    expect(INSPECTOR_CLIENT_JS).toContain("docOpenSourcesPanel('git')");
+    expect(INSPECTOR_CLIENT_JS).toContain("global-job-details-toggle");
+    expect(INSPECTOR_CLIENT_JS).toContain("offline-banner");
+    expect(INSPECTOR_CLIENT_JS).toContain("setOfflineBanner");
+  });
+
+  test("opening the Documents view costs exactly one documents read", async () => {
+    resetCreated();
+    const dom: Record<string, FakeNode> = {};
+    for (const id of [
+      "docs-table-host",
+      "docs-search",
+      "docs-filter",
+      "docs-tier-filter",
+      "docs-count",
+      "docs-pagination",
+      "docs-sources-panel",
+      "docs-pane-upload",
+      "docs-pane-git",
+      "docs-pane-connectors",
+      "docs-coverage-banner",
+      "docs-coverage-title",
+      "docs-coverage-percent",
+      "docs-coverage-hint",
+      "docs-coverage-bar",
+      "docs-coverage-bar-fill",
+      "docs-close-gaps-btn",
+      "docs-reembed-btn",
+    ]) {
+      dom[id] = fakeNode();
+    }
+    dom["docs-sources-panel"]!.hidden = true;
+    const restore = installDom(dom);
+    const savedFetch = globalThis.fetch;
+    const calls: string[] = [];
+    globalThis.fetch = (async (url: string) => {
+      calls.push(String(url));
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            success: true,
+            total: 0,
+            documents: [],
+            coverage: {
+              totalDocuments: 0,
+              tierDDocuments: 0,
+              unenrichedDocuments: 0,
+              totalChunks: 0,
+              enrichedChunks: 0,
+              graphComplete: false,
+            },
+          }),
+      };
+    }) as unknown as typeof fetch;
+    try {
+      const api = evalWithCore<{
+        loadDocuments: (offset?: number) => Promise<unknown>;
+        loadDocsCoverage: () => Promise<unknown>;
+      }>(["loadDocuments", "loadDocsCoverage"], CLIENT_DOCUMENTS);
+
+      const table = api.loadDocuments(0);
+      // The activation path calls both; the coverage read joins the table one.
+      api.loadDocsCoverage();
+      await table;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      const documentReads = calls.filter((url) => url.startsWith("/v1/documents"));
+      expect(documentReads).toHaveLength(1);
+      expect(dom["docs-coverage-title"]?.textContent).toBe("No documents yet");
+      expect(dom["docs-coverage-banner"]?.attrs["data-state"]).toBe("unknown");
+
+      // A later explicit refresh is allowed to read once more.
+      await api.loadDocsCoverage();
+      expect(calls.filter((url) => url.startsWith("/v1/documents"))).toHaveLength(2);
+    } finally {
+      globalThis.fetch = savedFetch;
+      restore();
+    }
+  });
+
+  test("Upload files opens the upload pane and Connect source opens the sync panes", () => {
+    resetCreated();
+    const panel = fakeNode({ hidden: true });
+    const uploadPane = fakeNode();
+    const gitPane = fakeNode({ hidden: true });
+    const connectorsPane = fakeNode({ hidden: true });
+    const uploadCta = fakeNode();
+    const connectCta = fakeNode();
+    const dom: Record<string, FakeNode> = {
+      "docs-sources-panel": panel,
+      "docs-add-source-btn": uploadCta,
+      "docs-connect-btn": connectCta,
+      "docs-sources-close": fakeNode(),
+      "docs-pane-upload": uploadPane,
+      "docs-pane-git": gitPane,
+      "docs-pane-connectors": connectorsPane,
+      "docs-tab-upload": fakeNode(),
+      "docs-tab-git": fakeNode(),
+      "docs-tab-connectors": fakeNode(),
+      "docs-chip-upload": fakeNode(),
+      "docs-chip-git": fakeNode(),
+      "docs-chip-connectors": fakeNode(),
+    };
+    const restore = installDom(dom);
+    try {
+      const api = evalWithCore<{ docBindSourcesPanel: () => void }>(["docBindSourcesPanel"], CLIENT_DOCUMENTS);
+      api.docBindSourcesPanel();
+
+      uploadCta.handlers["click"]?.[0]?.({ preventDefault() {} });
+      expect(panel.hidden).toBe(false);
+      expect(uploadPane.hidden).toBe(false);
+      expect(gitPane.hidden).toBe(true);
+      expect(dom["docs-tab-upload"]?.attrs["aria-selected"]).toBe("true");
+
+      connectCta.handlers["click"]?.[0]?.({ preventDefault() {} });
+      expect(panel.hidden).toBe(false);
+      expect(gitPane.hidden).toBe(false);
+      expect(uploadPane.hidden).toBe(true);
+      expect(dom["docs-tab-git"]?.attrs["aria-selected"]).toBe("true");
+    } finally {
+      restore();
+    }
+  });
+
+  test("editing the API key reloads the open governance lists", async () => {
+    resetCreated();
+    const dom: Record<string, FakeNode> = {
+      "api-key-input": fakeNode({ value: "cortex_ad_demo" }),
+      "conflicts-list": fakeNode(),
+      "conflicts-note": fakeNode({ hidden: true }),
+      "webhooks-list": fakeNode(),
+      "webhooks-note": fakeNode({ hidden: true }),
+      "write-capability-note": fakeNode({ hidden: true }),
+      toast: fakeNode({ classList: { toggle() {}, add() {}, remove() {}, contains: () => false } }),
+    };
+    const restore = installDom(dom);
+    const savedWindow = (globalThis as { window?: unknown }).window;
+    const savedFetch = globalThis.fetch;
+    const timers: Array<() => void> = [];
+    (globalThis as { window?: unknown }).window = {
+      setTimeout: (callback: () => void) => {
+        timers.push(callback);
+        return timers.length;
+      },
+      clearTimeout: () => undefined,
+      sessionStorage: { getItem: () => null, setItem: () => undefined },
+    };
+    const calls: string[] = [];
+    globalThis.fetch = (async (url: string) => {
+      calls.push(String(url));
+      return { ok: true, status: 200, text: async () => "{}" };
+    }) as unknown as typeof fetch;
+    try {
+      const api = evalWithCore<{
+        state: { health: unknown };
+        scheduleGovernanceReload: () => void;
+        refreshGovernanceLists: () => void;
+      }>(
+        ["state", "scheduleGovernanceReload", "refreshGovernanceLists"],
+        `${CLIENT_CURATOR}\n${CLIENT_GOVERNANCE}`,
+      );
+      api.state.health = { apiKeyRequired: false };
+      api.scheduleGovernanceReload();
+      expect(timers.length).toBe(1);
+      // Nothing is read until the operator stops typing.
+      expect(calls).toHaveLength(0);
+      timers[0]?.();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(calls.some((url) => url.startsWith("/v1/conflicts?scope="))).toBe(true);
+      expect(calls.some((url) => url.startsWith("/v1/webhooks?scope="))).toBe(true);
+    } finally {
+      globalThis.fetch = savedFetch;
+      (globalThis as { window?: unknown }).window = savedWindow;
+      restore();
+    }
+  });
+
+  test("webhooks are admin-gated with clear copy for a write-only key", () => {
+    const create = fakeNode();
+    create.attrs["data-requires-admin"] = "true";
+    const note = fakeNode({ hidden: true });
+    const dom: Record<string, FakeNode> = {
+      "api-key-input": fakeNode({ value: "cortex_rw_demo" }),
+      "webhooks-admin-note": note,
+      "webhook-create-btn": create,
+      "webhook-secret-reveal": fakeNode(),
+    };
+    const restore = installDom(dom, []);
+    const savedDocument = (globalThis as { document?: unknown }).document as {
+      querySelectorAll?: (selector: string) => FakeNode[];
+    };
+    (savedDocument as { querySelectorAll?: unknown }).querySelectorAll = (selector: string) =>
+      selector === "[data-requires-admin]" ? [create] : [];
+    try {
+      const api = evalWithCore<{
+        state: { health: unknown };
+        hasWriteCapability: () => boolean;
+        hasAdminCapability: () => boolean;
+        applyAdminCapability: () => boolean;
+      }>(["state", "hasWriteCapability", "hasAdminCapability", "applyAdminCapability"]);
+      api.state.health = { apiKeyRequired: false };
+
+      expect(api.hasWriteCapability()).toBe(true);
+      expect(api.hasAdminCapability()).toBe(false);
+      expect(api.applyAdminCapability()).toBe(false);
+      expect(create.hidden).toBe(true);
+      expect(create.disabled).toBe(true);
+      expect(note.hidden).toBe(false);
+      expect(note.textContent).toBe("Admin key required to manage webhooks.");
+
+      // An admin key (or a custom operator key) may manage webhooks.
+      dom["api-key-input"]!.value = "cortex_ad_demo";
+      expect(api.hasAdminCapability()).toBe(true);
+      expect(api.applyAdminCapability()).toBe(true);
+      expect(create.hidden).toBe(false);
+      expect(create.disabled).toBe(false);
+      expect(note.hidden).toBe(true);
+      dom["api-key-input"]!.value = "operator-custom-key";
+      expect(api.hasAdminCapability()).toBe(true);
+      dom["api-key-input"]!.value = "cortex_in_demo";
+      expect(api.hasAdminCapability()).toBe(false);
+    } finally {
+      delete (savedDocument as { querySelectorAll?: unknown }).querySelectorAll;
+      restore();
+    }
   });
 
   test("the capability gate maps every key prefix the daemon mints", () => {
@@ -4075,6 +4513,136 @@ describe("governance surfaces markup, CSP and capability gate", () => {
     }
   });
 
+  test("a read-only key hides the library and key mutations too", async () => {
+    resetCreated();
+    const tableHost = fakeNode();
+    const keysList = fakeNode();
+    const dom: Record<string, FakeNode> = {
+      "api-key-input": fakeNode({ value: "cortex_ro_demo" }),
+      "docs-table-host": tableHost,
+      "docs-search": fakeNode({ value: "" }),
+      "docs-filter": fakeNode({ value: "all" }),
+      "docs-tier-filter": fakeNode({ value: "all" }),
+      "docs-count": fakeNode(),
+      "docs-pagination": fakeNode(),
+      "docs-sources-panel": fakeNode({ hidden: true }),
+      "docs-pane-upload": fakeNode({ hidden: false }),
+      "docs-pane-git": fakeNode({ hidden: true }),
+      "docs-pane-connectors": fakeNode({ hidden: true }),
+      "docs-coverage-banner": fakeNode(),
+      "docs-coverage-title": fakeNode(),
+      "docs-coverage-percent": fakeNode(),
+      "docs-coverage-hint": fakeNode(),
+      "docs-coverage-bar": fakeNode(),
+      "docs-coverage-bar-fill": fakeNode(),
+      "docs-close-gaps-btn": fakeNode({ hidden: true }),
+      "docs-reembed-btn": fakeNode({ hidden: true }),
+      "doc-upload-start": fakeNode({ disabled: true }),
+      "keys-list": keysList,
+      "keys-refresh": fakeNode(),
+      "key-create-btn": fakeNode(),
+      "write-capability-note": fakeNode({ hidden: true }),
+      toast: fakeNode({ classList: { toggle() {}, add() {}, remove() {}, contains: () => false } }),
+    };
+    const restore = installDom(dom, [dom["key-create-btn"]!]);
+    const savedWindow = (globalThis as { window?: unknown }).window;
+    const savedFetch = globalThis.fetch;
+    (globalThis as { window?: unknown }).window = {
+      setTimeout: () => 1,
+      clearTimeout: () => undefined,
+      sessionStorage: { getItem: () => null, setItem: () => undefined },
+    };
+    globalThis.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          success: true,
+          total: 1,
+          documents: [
+            {
+              sourceUri: "file:///seed/a.md",
+              filename: "a.md",
+              chunkCount: 2,
+              enrichedChunks: 0,
+              enrichmentStatus: "embedded",
+            },
+          ],
+          coverage: {
+            totalDocuments: 1,
+            tierDDocuments: 0,
+            embeddedDocuments: 1,
+            unenrichedDocuments: 1,
+            totalChunks: 2,
+            enrichedChunks: 0,
+          },
+        }),
+    })) as unknown as typeof fetch;
+    try {
+      const api = evalWithCore<{
+        state: { capabilities: unknown; health: unknown };
+        applyWriteCapability: () => boolean;
+        loadDocuments: (offset?: number) => Promise<unknown>;
+        renderDocsCoverage: (coverage: unknown) => void;
+        renderKeys: (keys: unknown[]) => void;
+      }>(
+        ["state", "applyWriteCapability", "loadDocuments", "renderDocsCoverage", "renderKeys"],
+        `${CLIENT_DOCUMENTS}\n${CLIENT_KEYS}`,
+      );
+      api.state.health = { apiKeyRequired: false };
+      api.state.capabilities = { llm: { active: true }, embeddings: { active: true } };
+      expect(api.applyWriteCapability()).toBe(false);
+
+      await api.loadDocuments(0);
+      const rowMutations = created.filter(
+        (node) => /^(Delete|Enrich)$/u.test(node.textContent) && node.getAttribute("data-requires-write") !== null,
+      );
+      expect(rowMutations.length).toBeGreaterThanOrEqual(2);
+      for (const node of rowMutations) {
+        expect(node.hidden).toBe(true);
+        expect(node.disabled).toBe(true);
+      }
+
+      // The corpus gap actions stay gated even when a panel decides to show them.
+      api.renderDocsCoverage({
+        totalDocuments: 4,
+        tierDDocuments: 1,
+        embeddedDocuments: 3,
+        unenrichedDocuments: 3,
+        totalChunks: 8,
+        enrichedChunks: 2,
+      });
+      expect(dom["docs-close-gaps-btn"]?.hidden).toBe(true);
+      expect(dom["docs-close-gaps-btn"]?.disabled).toBe(true);
+      expect(dom["doc-upload-start"]?.disabled).toBe(true);
+
+      // API keys: create, disable and revoke are writes.
+      expect(dom["key-create-btn"]?.hidden).toBe(true);
+      expect(dom["key-create-btn"]?.disabled).toBe(true);
+      api.renderKeys([{ id: "key_1", name: "ops-read", role: "read", isActive: true }]);
+      const keyMutations = created.filter((node) => /^(Disable|Enable|Revoke)$/u.test(node.textContent));
+      expect(keyMutations).toHaveLength(2);
+      for (const node of keyMutations) {
+        expect(node.hidden).toBe(true);
+        expect(node.disabled).toBe(true);
+      }
+
+      // Positive control: an admin key sees the very same controls live.
+      dom["api-key-input"]!.value = "cortex_ad_demo";
+      expect(api.applyWriteCapability()).toBe(true);
+      api.renderKeys([{ id: "key_2", name: "ops-admin", role: "admin", isActive: true }]);
+      const adminKeyMutations = created.filter(
+        (node) => /^(Disable|Enable|Revoke)$/u.test(node.textContent) && node.hidden === false,
+      );
+      expect(adminKeyMutations).toHaveLength(2);
+      for (const node of adminKeyMutations) expect(node.disabled).toBe(false);
+    } finally {
+      globalThis.fetch = savedFetch;
+      (globalThis as { window?: unknown }).window = savedWindow;
+      restore();
+    }
+  });
+
   test("the certificate card downloads signed JSON and verifies offline", async () => {
     resetCreated();
     const result = fakeNode();
@@ -4183,7 +4751,7 @@ describe("governance surfaces markup, CSP and capability gate", () => {
     const reveal = fakeNode({ hidden: true });
     const revealValue = fakeNode();
     const dom: Record<string, FakeNode> = {
-      "api-key-input": fakeNode({ value: "cortex_rw_demo" }),
+      "api-key-input": fakeNode({ value: "cortex_ad_demo" }),
       "webhooks-list": list,
       "webhooks-note": note,
       "webhook-secret-reveal": reveal,
@@ -4488,13 +5056,20 @@ describe("governance surfaces markup, CSP and capability gate", () => {
       await api.loadConflicts();
       await api.governanceLoadWebhooks();
 
-      const mutating = created.filter((node) => node.getAttribute("data-requires-write") !== null);
+      const mutating = created.filter(
+        (node) =>
+          node.getAttribute("data-requires-write") !== null ||
+          node.getAttribute("data-requires-admin") !== null,
+      );
       expect(mutating.length).toBeGreaterThanOrEqual(5);
       for (const node of mutating) {
         expect(node.hidden).toBe(true);
         expect(node.disabled).toBe(true);
         expect(node.attrs["hidden"]).toBe("hidden");
       }
+      // Webhooks are admin-only: the list controls are admin-gated.
+      const adminOnly = created.filter((node) => node.getAttribute("data-requires-admin") !== null);
+      expect(adminOnly.length).toBeGreaterThanOrEqual(1);
       expect(dom["write-capability-note"]?.hidden).toBe(false);
       expect(dom["write-capability-note"]?.textContent).toContain("Read-only API key");
 

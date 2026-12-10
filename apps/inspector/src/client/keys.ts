@@ -402,11 +402,11 @@ export const CLIENT_KEYS = `
 
       var actions = el('td');
       var toggleLabel = keyIsActive(key) ? 'Disable' : 'Enable';
-      actions.appendChild(button(toggleLabel, 'btn--small', function () { keyToggle(key); }));
+      actions.appendChild(gateWriteControl(button(toggleLabel, 'btn--small', function () { keyToggle(key); })));
       var spacer = el('span', null, ' ');
       spacer.setAttribute('aria-hidden', 'true');
       actions.appendChild(spacer);
-      actions.appendChild(button('Revoke', 'btn--small btn--danger', function () { keyRevoke(key); }));
+      actions.appendChild(gateWriteControl(button('Revoke', 'btn--small btn--danger', function () { keyRevoke(key); })));
       row.appendChild(actions);
 
       body.appendChild(row);
@@ -439,6 +439,10 @@ export const CLIENT_KEYS = `
   }
 
   function keyCreate() {
+    if (typeof hasWriteCapability === 'function' && !hasWriteCapability()) {
+      notify('error', 'A write or admin key is required to mint API keys.');
+      return;
+    }
     var nameInput = $('key-name');
     var name = nameInput ? String(nameInput.value || '').trim() : '';
     if (!name) {

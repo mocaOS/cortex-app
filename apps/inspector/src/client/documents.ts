@@ -72,7 +72,7 @@ export const CLIENT_DOCUMENTS = `
       ? docFiles.length + ' FILE' + (docFiles.length === 1 ? '' : 'S') + ' · ' + docBytesLabel(bytes) + ' SELECTED'
       : 'NO FILES SELECTED';
     var start = $('doc-upload-start');
-    if (start) start.disabled = docFiles.length === 0;
+    if (start) start.disabled = docFiles.length === 0 || !docCanWrite();
   }
 
   function docAddFiles(list) {
@@ -852,12 +852,12 @@ export const CLIENT_DOCUMENTS = `
     ]));
     if (connection.lastError) row.appendChild(docGitErrorNode(connection.lastError));
     var actions = el('div', 'claim-card__actions');
-    actions.appendChild(button('Sync now', 'btn--accent', function () { docSyncGit(connection); }));
-    var abortBtn = button('Abort', '', function () { docAbortGit(connection); });
+    actions.appendChild(gateWriteControl(button('Sync now', 'btn--accent', function () { docSyncGit(connection); })));
+    var abortBtn = gateWriteControl(button('Abort', '', function () { docAbortGit(connection); }));
     abortBtn.title = 'Abort an in-flight sync and unlock the connection.';
     abortBtn.setAttribute('data-active', String(connection.lastStatus || '').toLowerCase() === 'syncing' ? 'true' : 'false');
     actions.appendChild(abortBtn);
-    actions.appendChild(button('Remove', 'btn--danger', function () { docRemoveGit(connection); }));
+    actions.appendChild(gateWriteControl(button('Remove', 'btn--danger', function () { docRemoveGit(connection); })));
     row.appendChild(actions);
     return row;
   }
@@ -1212,12 +1212,12 @@ export const CLIENT_DOCUMENTS = `
     ]));
     if (source.lastError) row.appendChild(connErrorNode(source.lastError));
     var actions = el('div', 'claim-card__actions');
-    actions.appendChild(button('Sync now', 'btn--accent', function () { connSync(source); }));
-    var abortBtn = button('Abort', '', function () { connAbort(source); });
+    actions.appendChild(gateWriteControl(button('Sync now', 'btn--accent', function () { connSync(source); })));
+    var abortBtn = gateWriteControl(button('Abort', '', function () { connAbort(source); }));
     abortBtn.title = 'Abort an in-flight connector sync and unlock it.';
     abortBtn.setAttribute('data-active', String(source.lastStatus || '').toLowerCase() === 'syncing' ? 'true' : 'false');
     actions.appendChild(abortBtn);
-    actions.appendChild(button('Remove', 'btn--danger', function () { connRemove(source); }));
+    actions.appendChild(gateWriteControl(button('Remove', 'btn--danger', function () { connRemove(source); })));
     row.appendChild(actions);
     return row;
   }
@@ -1286,6 +1286,25 @@ export const CLIENT_DOCUMENTS = `
         host.appendChild(connRow(source));
       });
     });
+  }
+
+  // ---- write capability for the library actions --------------------------
+
+  function docCanWrite() {
+    return typeof hasWriteCapability === 'function' ? hasWriteCapability() : true;
+  }
+
+  var docGapsVisible = false;
+  var docReembedVisible = false;
+
+  /** Re-apply the capability gate to the controls this module owns. */
+  function docApplyActionGates() {
+    var gaps = $('docs-close-gaps-btn');
+    if (gaps) applyWriteGate(gaps, docGapsVisible);
+    var reembed = $('docs-reembed-btn');
+    if (reembed) applyWriteGate(reembed, docReembedVisible);
+    var start = $('doc-upload-start');
+    if (start) start.disabled = docFiles.length === 0 || !docCanWrite();
   }
 
   // ---- Tier D coverage, per-document status and gap enrichment -----------
@@ -1359,19 +1378,27 @@ export const CLIENT_DOCUMENTS = `
   function docSetReembedAction(show) {
     var action = $('docs-reembed-btn');
     if (!action) return;
+    docReembedVisible = Boolean(show);
     if (!show) {
       docCoverageHideAction(action);
+      docApplyActionGates();
       return;
     }
     docCoverageShowAction(action);
     var running = Boolean(state.capabilities && state.capabilities.embeddings && state.capabilities.embeddings.backfillRunning);
-    action.disabled = running;
     action.textContent = running ? 'Backfilling embeddings…' : 'Backfill embeddings';
     action.title = running
       ? 'An embedding backfill is already running — live progress is shown above.'
       : 'Embed every Tier C gap in this scope — already-embedded chunks are skipped.';
+    docApplyActionGates();
+    if (running) action.disabled = true;
   }
 
+  /**
+   * Normalize the coverage summary. skipped_low_signal is a TERMINAL
+   * outcome (no LLM call was owed), so it counts as covered — never as a gap
+   * the operator still has to close.
+   */
   function docCoverageNumbers(coverage) {
     var source = coverage || {};
     var total = Math.max(0, docTierCount(source.totalDocuments));
@@ -1379,16 +1406,26 @@ export const CLIENT_DOCUMENTS = `
     var partial = Math.max(0, docTierCount(source.partialDocuments));
     var embedded = Math.max(0, docTierCount(source.embeddedDocuments));
     var basic = Math.max(0, docTierCount(source.basicDocuments));
+    var skippedDocs = Math.max(0, docTierCount(source.skippedLowSignalDocuments));
+    var skippedChunks = Math.max(0, docTierCount(source.skippedLowSignalChunks));
+    var enrichedDocs = source.enrichedDocuments === undefined || source.enrichedDocuments === null
+      ? tierD + partial
+      : Math.max(0, docTierCount(source.enrichedDocuments));
+    var covered = Math.max(0, enrichedDocs + skippedDocs);
     var unenriched = source.unenrichedDocuments === undefined || source.unenrichedDocuments === null
-      ? Math.max(0, total - tierD)
+      ? Math.max(0, total - covered)
       : Math.max(0, docTierCount(source.unenrichedDocuments));
-    var percent = total > 0 ? Math.max(0, Math.min(100, Math.round((tierD / total) * 100))) : 0;
+    var percent = total > 0 ? Math.max(0, Math.min(100, Math.round((covered / total) * 100))) : 0;
     return {
       total: total,
       tierD: tierD,
       partial: partial,
       embedded: embedded,
       basic: basic,
+      enriched: enrichedDocs,
+      covered: covered,
+      skippedDocs: skippedDocs,
+      skippedChunks: skippedChunks,
       unenriched: unenriched,
       percent: percent,
       totalChunks: docTierCount(source.totalChunks),
@@ -1411,7 +1448,11 @@ export const CLIENT_DOCUMENTS = `
     action.removeAttribute('hidden');
   }
 
-  /** Paint the Documents-view Tier D banner from /v1/documents.coverage. */
+  /**
+   * Paint the Documents-view coverage strip. It is strictly STATIC corpus
+   * coverage: a running job's percentage lives only in the global job bar, so
+   * this strip can never jump between two contradictory numbers.
+   */
   function renderDocsCoverage(coverage, error) {
     var banner = $('docs-coverage-banner');
     if (!banner) return;
@@ -1433,6 +1474,8 @@ export const CLIENT_DOCUMENTS = `
       docCoverageHideAction(action);
       docSetReembedAction(false);
       if (hint) hint.textContent = '';
+      docGapsVisible = false;
+      docApplyActionGates();
       return;
     }
     if (!docCoverage) {
@@ -1443,9 +1486,9 @@ export const CLIENT_DOCUMENTS = `
       if (bar) bar.setAttribute('aria-valuenow', '0');
       docCoverageHideAction(action);
       docSetReembedAction(false);
-      if (hint) {
-        hint.textContent = 'This daemon does not report enrichment coverage yet — upgrade it to track Tier D.';
-      }
+      if (hint) hint.textContent = 'Upgrade the daemon to report per-document Tier D coverage.';
+      docGapsVisible = false;
+      docApplyActionGates();
       return;
     }
     var n = docCoverageNumbers(docCoverage);
@@ -1453,57 +1496,63 @@ export const CLIENT_DOCUMENTS = `
     if (fill) fill.style.width = n.percent + '%';
     if (bar) {
       bar.setAttribute('aria-valuenow', String(n.percent));
-      bar.setAttribute('aria-valuetext', n.tierD + ' of ' + n.total + ' documents Tier D enriched');
+      bar.setAttribute('aria-valuetext', n.covered + ' of ' + n.total + ' documents Tier D covered');
     }
     if (n.total === 0) {
       banner.setAttribute('data-state', 'unknown');
-      if (title) title.textContent = 'No documents yet — upload files to start Tier A–C indexing';
+      if (title) title.textContent = 'No documents yet';
       if (percentNode) { percentNode.textContent = '0%'; percentNode.setAttribute('data-state', 'unknown'); }
       docCoverageHideAction(action);
-      if (hint) hint.textContent = '';
+      if (hint) hint.textContent = 'Upload files or connect a source to start indexing.';
+      docGapsVisible = false;
+      docApplyActionGates();
       return;
     }
     if (n.unenriched === 0) {
       banner.setAttribute('data-state', 'complete');
-      if (title) {
-        title.textContent = 'Graph complete · Tier D (' +
-          docCountLabel(n.total) + '/' + docCountLabel(n.total) + ' documents LLM-analyzed)';
-      }
+      if (title) title.textContent = docCountLabel(n.total) + ' docs · 100% Tier D';
       if (percentNode) { percentNode.textContent = n.percent + '%'; percentNode.setAttribute('data-state', 'complete'); }
       docCoverageHideAction(action);
+      docGapsVisible = false;
       if (hint) {
-        hint.textContent = docCountLabel(n.enrichedChunks) + ' / ' + docCountLabel(n.totalChunks) +
-          ' chunks LLM-analyzed · every gap closed.';
+        hint.textContent = docCountLabel(n.enrichedChunks) + ' / ' + docCountLabel(n.totalChunks) + ' chunks analyzed' +
+          (n.skippedChunks > 0 ? ' · ' + docCountLabel(n.skippedChunks) + ' low-signal skipped' : ' ' + '· every gap closed');
       }
+      docApplyActionGates();
       return;
     }
     banner.setAttribute('data-state', 'gaps');
     if (title) {
-      title.textContent = 'Tier D coverage: ' + docCountLabel(n.tierD) + ' / ' + docCountLabel(n.total) +
-        ' documents (' + n.percent + '%) · ' + docCountLabel(n.unenriched) +
-        ' document' + (n.unenriched === 1 ? '' : 's') + ' still embedded/basic';
+      title.textContent = docCountLabel(n.enriched) + ' / ' + docCountLabel(n.total) + ' docs enriched · ' +
+        docCountLabel(n.unenriched) + ' pending';
     }
     if (percentNode) { percentNode.textContent = n.percent + '%'; percentNode.setAttribute('data-state', 'gaps'); }
     docCoverageShowAction(action);
     if (action) {
-      action.textContent = 'Close Tier D gaps (' + docCountLabel(n.unenriched) + ' docs)';
+      action.textContent = 'Enrich gaps';
       action.disabled = !llmOn;
       action.title = llmOn
-        ? 'Run Tier D LLM extraction for the remaining documents in this scope.'
+        ? 'Run Tier D LLM extraction for the ' + docCountLabel(n.unenriched) + ' remaining document' + (n.unenriched === 1 ? '' : 's') + ' in this scope.'
         : 'Configure CORTEX_INGEST_MODEL to enable Tier D LLM enrichment';
     }
     if (hint) {
-      hint.textContent = llmOn
-        ? 'Tier D extraction runs incrementally · already-enriched chunks are skipped.'
-        : 'Configure CORTEX_INGEST_MODEL to enable Tier D LLM enrichment';
+      hint.textContent = (n.skippedChunks > 0 ? docCountLabel(n.skippedChunks) + ' low-signal skipped · ' : '') +
+        (llmOn ? 'enrich runs incrementally' : 'set CORTEX_INGEST_MODEL to enrich');
     }
+    docGapsVisible = true;
+    docApplyActionGates();
   }
 
-  /** Fetch the coverage summary without disturbing the paged table. */
+  /**
+   * Refresh the coverage summary. The table read already returns coverage,
+   * so a table load in flight is joined instead of issuing a second
+   * GET /v1/documents — opening the Documents view costs exactly one read.
+   */
   function loadDocsCoverage() {
     var banner = $('docs-coverage-banner');
     if (!banner) return;
-    settle('/v1/documents?scope=' + enc(scopeValue()) + '&limit=1&offset=0').then(function (result) {
+    if (docTableInFlight) return docTableInFlight;
+    return settle('/v1/documents?scope=' + enc(scopeValue()) + '&limit=1&offset=0').then(function (result) {
       if (!result.ok) {
         renderDocsCoverage(null, result.error);
         return;
@@ -1514,87 +1563,36 @@ export const CLIENT_DOCUMENTS = `
     });
   }
 
-  /** Live job progress rendered straight into the banner. */
+  /**
+   * A job is running. The Documents strip says so in ONE short line and
+   * disables its action; the percentage belongs to the global job bar only, so
+   * the two surfaces can never show contradictory numbers.
+   */
   function renderDocsCoverageProgress(data, label) {
     var banner = $('docs-coverage-banner');
     if (!banner) return;
     banner.setAttribute('data-state', 'running');
-    var fallback = label || (typeof formatEnrichProgress === 'function' ? formatEnrichProgress(data) : '');
-    var live = typeof formatEnrichLiveLine === 'function' ? formatEnrichLiveLine(data) : '';
-    var text = live || fallback;
-    var title = $('docs-coverage-title');
-    if (title) title.textContent = 'Tier D enrichment running · ' + (text || 'starting');
-    var progress = typeof enrichActionableProgress === 'function' ? enrichActionableProgress(data) : null;
-    var percent = progress && isFinite(progress.pct) ? progress.pct : NaN;
-    var percentNode = $('docs-coverage-percent');
-    if (percentNode) {
-      // The real percentage against the actionable target — never a static
-      // "LIVE" that hides a 0.2% crawl over 52,335 chunks.
-      percentNode.textContent = isFinite(percent)
-        ? (typeof formatLivePercent === 'function' ? formatLivePercent(percent) : Math.round(percent) + '%')
-        : 'LIVE';
-      percentNode.setAttribute('data-state', 'running');
-    }
-    // The bar must actually advance while the job runs: mirror done/actionable
-    // onto the same track the coverage banner uses once the job settles, with a
-    // visible floor so chunk 1 is already a real, moving bar.
-    if (isFinite(percent) && progress) {
-      var fill = $('docs-coverage-bar-fill');
-      var bar = $('docs-coverage-bar');
-      if (fill && fill.style) {
-        fill.style.width = (typeof liveBarWidth === 'function'
-          ? liveBarWidth(percent, progress.done)
-          : percent) + '%';
-      }
-      if (bar) {
-        bar.setAttribute('aria-valuenow', String(Math.round(percent * 10) / 10));
-        bar.setAttribute('aria-valuetext', stackCount(progress.done) + ' of ' + stackCount(progress.actionable) + ' actionable chunks processed');
-      }
-    }
     var hint = $('docs-coverage-hint');
-    if (hint) {
-      hint.textContent = 'Low-signal stubs (<80 chars / <30% letters) and already-enriched chunks are skipped to save LLM calls; the table and graph refresh when the job completes.';
-    }
-    if (typeof setJobStopButtons === 'function') setJobStopButtons('enrich');
+    if (hint) hint.textContent = 'Enriching — live progress is in the bar above.';
     var action = $('docs-close-gaps-btn');
     if (action) action.disabled = true;
+    if (typeof setJobStopButtons === 'function') {
+      var finished = typeof stackJobFinished === 'function' ? stackJobFinished(data) : false;
+      setJobStopButtons(finished ? '' : 'enrich');
+    }
   }
 
-  /** Live Tier C backfill progress rendered into the same coverage banner. */
+  /** Live Tier C backfill progress: same one-line hint, never the % bar. */
   function renderDocsReembedProgress(data, label) {
     var banner = $('docs-coverage-banner');
     if (!banner) return;
     banner.setAttribute('data-state', 'running');
-    var text = label || (typeof formatReembedProgress === 'function' ? formatReembedProgress(data) : '');
-    var title = $('docs-coverage-title');
-    if (title) title.textContent = 'Tier C embedding backfill running · ' + (text || 'starting');
-    var payload = data && data.progress && typeof data.progress === 'object' ? data.progress : (data || {});
-    var done = typeof stackFirstNumber === 'function'
-      ? stackFirstNumber(payload, ['embedded', 'done', 'processed'], NaN)
-      : NaN;
-    var total = typeof stackFirstNumber === 'function'
-      ? stackFirstNumber(payload, ['total', 'evidence'], NaN)
-      : NaN;
-    var percentNode = $('docs-coverage-percent');
-    if (isFinite(done) && isFinite(total) && total > 0) {
-      var percent = Math.min(100, Math.round((done / total) * 100));
-      var fill = $('docs-coverage-bar-fill');
-      var bar = $('docs-coverage-bar');
-      if (fill && fill.style) fill.style.width = percent + '%';
-      if (bar) {
-        bar.setAttribute('aria-valuenow', String(percent));
-        bar.setAttribute('aria-valuetext', stackCount(done) + ' of ' + stackCount(total) + ' chunks embedded');
-      }
-      if (percentNode) { percentNode.textContent = percent + '%'; percentNode.setAttribute('data-state', 'running'); }
-    } else if (percentNode) {
-      percentNode.textContent = 'LIVE';
-      percentNode.setAttribute('data-state', 'running');
-    }
     var hint = $('docs-coverage-hint');
-    if (hint) {
-      hint.textContent = 'Already-embedded chunks are skipped; the table and graph refresh when the backfill completes.';
+    if (hint) hint.textContent = 'Embedding — live progress is in the bar above.';
+    if (typeof setJobStopButtons === 'function') {
+      var finished = typeof stackJobFinished === 'function' ? stackJobFinished(data) : false;
+      setJobStopButtons(finished ? '' : 'reembed');
     }
-    if (typeof setJobStopButtons === 'function') setJobStopButtons('reembed');
     var action = $('docs-reembed-btn');
     if (action) action.disabled = true;
   }
@@ -1659,6 +1657,8 @@ export const CLIENT_DOCUMENTS = `
     host.appendChild(next);
   }
 
+  var docTableInFlight = null;
+
   function loadDocuments(offset) {
     var host = $('docs-table-host');
     if (!host) return;
@@ -1680,13 +1680,16 @@ export const CLIENT_DOCUMENTS = `
     path += '&limit=' + docLimit + '&offset=' + docOffset;
     clear(host);
     host.appendChild(loading('LOADING DOCUMENTS'));
-    settle(path).then(function (result) {
+    var tableRequest = settle(path).then(function (result) {
+      docTableInFlight = null;
       clear(host);
       if (!result.ok) {
         host.appendChild(errorPanel('DOCUMENTS UNAVAILABLE', result.error));
         return;
       }
       var data = result.data || {};
+      // The same read carries the coverage summary: one GET, never two.
+      if (data.coverage && typeof data.coverage === "object") renderDocsCoverage(data.coverage);
       var documents = data.documents || data.items || [];
       if (!Array.isArray(documents)) documents = [];
       docTotal = Number(data.total);
@@ -1733,17 +1736,20 @@ export const CLIENT_DOCUMENTS = `
         row.appendChild(el('td', null, doc.recordedAt ? formatTime(doc.recordedAt) : '—'));
         var actionCell = el('td');
         if (docTierStatus(doc) !== 'tier_d' && docLlmActive() && doc.sourceUri) {
-          var enrichBtn = button('Enrich', 'btn--sm', function () { docStartDocEnrichment(doc); });
+          var enrichBtn = gateWriteControl(button('Enrich', 'btn--sm', function () { docStartDocEnrichment(doc); }));
           enrichBtn.title = 'Run Tier D LLM extraction for this document only.';
           actionCell.appendChild(enrichBtn);
         }
-        actionCell.appendChild(button('Delete', 'btn--danger btn--sm', function () { docDeleteDocument(doc); }));
+        actionCell.appendChild(gateWriteControl(button('Delete', 'btn--danger btn--sm', function () { docDeleteDocument(doc); })));
         row.appendChild(actionCell);
         table.appendChild(row);
       });
       host.appendChild(table);
       docRenderPagination(docTotal, docOffset, documents.length);
+      docApplyActionGates();
     });
+    docTableInFlight = tableRequest;
+    return tableRequest;
   }
 
   // ---- Library-first sources strip and collapsible tabbed panel -----------
@@ -1824,11 +1830,22 @@ export const CLIENT_DOCUMENTS = `
   }
 
   function docBindSourcesPanel() {
+    // Primary CTA: one-time files/folders upload.
     var addSource = $('docs-add-source-btn');
     if (addSource) addSource.addEventListener('click', function (event) {
       if (event && event.preventDefault) event.preventDefault();
-      if (docSourcesOpen()) docSetSourcesOpen(false, null);
-      else docOpenSourcesPanel(docSourcesTab);
+      if (docSourcesOpen() && docSourcesTab === 'upload') docSetSourcesOpen(false, null);
+      else docOpenSourcesPanel('upload');
+    });
+    // Secondary CTA: ongoing sync through Git repos or a connector.
+    var connect = $('docs-connect-btn');
+    if (connect) connect.addEventListener('click', function (event) {
+      if (event && event.preventDefault) event.preventDefault();
+      if (docSourcesOpen() && (docSourcesTab === 'git' || docSourcesTab === 'connectors')) {
+        docSetSourcesOpen(false, null);
+      } else {
+        docOpenSourcesPanel('git');
+      }
     });
     var close = $('docs-sources-close');
     if (close) close.addEventListener('click', function (event) {
