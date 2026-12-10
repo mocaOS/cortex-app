@@ -146,6 +146,23 @@ describe("isNearDuplicateParaphrase — positive equivalence gate", () => {
     expect(isNearDuplicateParaphrase(a, b)).toBe(true);
   });
 
+  test("a one-sided relational preposition is still not an asymmetry", () => {
+    // The passive reorder drops `by`; the infinitive shortening drops `to`.
+    // Only a *differing* pair of relational prepositions vetoes.
+    expect(
+      isNearDuplicateParaphrase(
+        "The installation was curated by Benjamin Orlow.",
+        "Benjamin Orlow curated the installation.",
+      ),
+    ).toBe(true);
+    expect(
+      isNearDuplicateParaphrase(
+        "A.L. Crego has been using loops to represent mental images in GIF format since 2014.",
+        "A.L. Crego has been using loops in GIF format since 2014.",
+      ),
+    ).toBe(true);
+  });
+
   test("is pure: no network, no clock, stable on replay", () => {
     const a = "A.L. Crego has been using loops to represent mental images in GIF format since 2014.";
     const b = "A.L. Crego has been using loops in GIF format since 2014.";
@@ -569,7 +586,105 @@ describe("isNearDuplicateParaphrase — bounds, direction, frequency never colla
   });
 });
 
-describe("isNearDuplicateParaphrase — safety veto 3: distinct proper nouns", () => {
+describe("isNearDuplicateParaphrase — safety veto 3: relational preposition asymmetry", () => {
+  /**
+   * Relational prepositions are grammatical, so they are dropped from the
+   * content-token comparison — but `from` vs `to`, `for` vs `with`,
+   * `by` vs `for`, `at` vs `with`, DE `von` vs `zu`, `mit` vs `bei` express
+   * opposite directions/relations. Every pair below is identical except for
+   * the preposition, so without the veto it would collapse.
+   */
+  test("opposite directions of travel veto", () => {
+    expect(
+      isNearDuplicateParaphrase(
+        "The night train runs from Montreal through the frozen valley every winter.",
+        "The night train runs to Montreal through the frozen valley every winter.",
+      ),
+    ).toBe(false);
+    expect(
+      isNearDuplicateParaphrase(
+        "The cargo ferry sails from Berlin across the northern sea every summer.",
+        "The cargo ferry sails to Berlin across the northern sea every summer.",
+      ),
+    ).toBe(false);
+  });
+
+  test("different relations to the same person veto", () => {
+    expect(
+      isNearDuplicateParaphrase(
+        "Alice works for the studio on the third floor every weekday.",
+        "Alice works with the studio on the third floor every weekday.",
+      ),
+    ).toBe(false);
+    expect(
+      isNearDuplicateParaphrase(
+        "The exhibition was curated by Alice during the long winter season.",
+        "The exhibition was curated for Alice during the long winter season.",
+      ),
+    ).toBe(false);
+    expect(
+      isNearDuplicateParaphrase(
+        "The panel met with Alice in the main gallery on Monday.",
+        "The panel met at Alice in the main gallery on Monday.",
+      ),
+    ).toBe(false);
+  });
+
+  test("a shared preposition keeps a passive reorder collapsible", () => {
+    // `{by, for}` vs `{for}`: `by` is one-sided (passive reorder), so the two
+    // sides are not *mutually* exclusive and the pair still collapses.
+    expect(
+      isNearDuplicateParaphrase(
+        "The installation was curated by Benjamin Orlow for the museum.",
+        "Benjamin Orlow curated the installation for the museum.",
+      ),
+    ).toBe(true);
+  });
+
+  test("a reversed directional frame vetoes", () => {
+    // Same prepositions (`from`, `to`) and the same two places, only the
+    // endpoints are swapped — no token is exclusive, so the endpoint pairing
+    // is the only thing that can keep the two directions apart.
+    expect(
+      isNearDuplicateParaphrase(
+        "The night train runs from Montreal to Toronto daily.",
+        "The night train runs from Toronto to Montreal daily.",
+      ),
+    ).toBe(false);
+    expect(
+      isNearDuplicateParaphrase(
+        "Der Nachtzug fährt von Berlin zu Hamburg täglich.",
+        "Der Nachtzug fährt von Hamburg zu Berlin täglich.",
+      ),
+    ).toBe(false);
+  });
+
+  test("German relational asymmetry vetoes", () => {
+    expect(
+      isNearDuplicateParaphrase(
+        "Der Nachtzug fährt von Berlin durch das ganze Tal jeden Winter.",
+        "Der Nachtzug fährt zu Berlin durch das ganze Tal jeden Winter.",
+      ),
+    ).toBe(false);
+    expect(
+      isNearDuplicateParaphrase(
+        "Alice arbeitet mit dem Studio im dritten Stock jeden Werktag.",
+        "Alice arbeitet bei dem Studio im dritten Stock jeden Werktag.",
+      ),
+    ).toBe(false);
+    // The contracted forms name the same relation, so this pair still collapses
+    // once the rest of the sentence agrees (the veto is asymmetry, not `von`).
+    expect(
+      isNearDuplicateParaphrase(
+        "Der Nachtzug fährt vom Berliner Hauptbahnhof durch das ganze Tal.",
+        "Der Nachtzug fährt von Berliner Hauptbahnhof durch das ganze Tal.",
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("isNearDuplicateParaphrase — safety veto 4: distinct proper nouns", () => {
+
   test("different co-panellists veto", () => {
     expect(
       isNearDuplicateParaphrase(

@@ -35,7 +35,19 @@
  *     (`may` vs `june`, `Mai` vs `Juni`), … must appear with identical
  *     multiplicities. Negation contractions are canonicalised (`isn't` →
  *     `not`) so an equivalent rewrite still compares equal.
- *  3. **Distinct proper nouns / identifiers** — a capitalised name, e-mail,
+ *  3. **Relational preposition asymmetry** — `from`/`to`, `for`/`with`,
+ *     `by`/`for`, `at`/`with`, DE `von`/`zu`, `mit`/`bei` express different
+ *     directions and relations even though the tokens themselves are
+ *     grammatical. When *both* sides carry a preposition the other side
+ *     lacks, the pair is never a paraphrase (`"runs from Montreal"` vs
+ *     `"runs to Montreal"`). A one-sided preposition still collapses, because
+ *     that is how a passive reorder (`"curated by X"` / `"X curated"`, even
+ *     with a shared `for the museum`) and an infinitive shortening (`"loops
+ *     to represent"` / `"loops in GIF format"`) drop it. A reversed
+ *     directional frame that keeps both prepositions and both endpoints
+ *     (`"from Montreal to Toronto"` vs `"from Toronto to Montreal"`) is
+ *     vetoed by comparing the `prep → endpoint` pairs.
+ *  4. **Distinct proper nouns / identifiers** — a capitalised name, e-mail,
  *     URL or quoted title that only one side mentions vetoes the match
  *     (`London` vs `Berlin`, `Alice` vs `Bob`, `Crego` vs `Pablo`). Case and
  *     possessive variants of the same name are trivial. A token contained in
@@ -44,7 +56,7 @@
  *     veto proves *different* names differ; it does not prove that a
  *     truncated form is the same person.
  *
- * Only when all three vetoes pass does the positive gate apply, and it is a
+ * Only when all four vetoes pass does the positive gate apply, and it is a
  * **pure containment** test, not a similarity score:
  *
  *  - both sides need at least {@link MIN_CONTENT_TOKENS} content words (so
@@ -71,7 +83,9 @@
  * side, so `min(|A \ B|, |B \ A|) >= 1` and the pair cannot collapse. Changes
  * that hide inside function words (`before`/`after`, `on`/`off`, `an`/`aus`,
  * `may`/`june`, `more`/`less`, `up`/`down`, `always`/`often`,
- * `currently`/`previously`) are caught by the mandatory veto set in step 2.
+ * `currently`/`previously`) are caught by the mandatory veto set in step 2,
+ * and a change of *relation* (`from`/`to`, `for`/`with`, `by`/`for`,
+ * `von`/`zu`, `mit`/`bei`) by the relational-preposition veto in step 3.
  *
  * Nothing here reads a clock, a model or the network: identical inputs produce
  * an identical boolean on every replay (OB-09 / L4 write determinism).
@@ -391,6 +405,114 @@ const MODIFIER_CANONICAL: ReadonlyMap<string, string> = new Map([
   ["koennte", "could"],
 ]);
 
+/**
+ * Relational prepositions: grammatical in form, but value-bearing in
+ * direction/relation (`runs from` vs `runs to`, `works for` vs `works with`,
+ * `curated by` vs `curated for`, DE `fährt von` vs `fährt zu`, `arbeitet mit`
+ * vs `arbeitet bei`). They are dropped from {@link contentTokens} like the
+ * other neutral structural prepositions, so the asymmetry veto below is what
+ * keeps an opposite relation from collapsing.
+ *
+ * German contracted forms are canonicalised (`vom` → `von`, `zum`/`zur` →
+ * `zu`) so an equivalent contraction still compares equal.
+ */
+const RELATIONAL_PREPOSITIONS: ReadonlySet<string> = new Set([
+  "from",
+  "to",
+  "for",
+  "with",
+  "at",
+  "by",
+  "von",
+  "vom",
+  "zu",
+  "zum",
+  "zur",
+  "mit",
+  "bei",
+  "für",
+  "fur",
+]);
+
+/** `vom`/`von` and `zum`/`zur`/`zu` name the same relation. */
+const RELATIONAL_CANONICAL: ReadonlyMap<string, string> = new Map([
+  ["vom", "von"],
+  ["zum", "zu"],
+  ["zur", "zu"],
+  ["fur", "für"],
+]);
+
+/**
+ * Relational-preposition set of one text, lowercased and contraction-normalised.
+ *
+ * `"The night train runs from Montreal…"` → `{from}`,
+ * `"…runs to Montreal…"` → `{to}`.
+ */
+function relationalPrepositions(text: string): Set<string> {
+  const found = new Set<string>();
+  for (const match of text.normalize("NFKC").toLowerCase().matchAll(WORD_RE)) {
+    const token = RELATIONAL_CANONICAL.get(match[0]) ?? match[0];
+    if (RELATIONAL_PREPOSITIONS.has(token)) found.add(token);
+  }
+  return found;
+}
+
+/**
+ * Directional prepositions whose *endpoint* can be swapped without changing
+ * the token set: `"from Montreal to Toronto"` and `"from Toronto to Montreal"`
+ * carry the same two prepositions and the same two places, so only the
+ * `prep → endpoint` pairing tells the two directions apart.
+ */
+const DIRECTIONAL_PREPOSITIONS: ReadonlySet<string> = new Set(["from", "to", "von", "zu"]);
+
+/** Articles skipped when reading the endpoint that follows a preposition. */
+const ENDPOINT_SKIP_WORDS: ReadonlySet<string> = new Set([
+  "the",
+  "a",
+  "an",
+  "der",
+  "die",
+  "das",
+  "dem",
+  "den",
+]);
+
+/**
+ * Sorted `prep→endpoint` pairs of one text, or `undefined` unless the text
+ * carries a *complete* directional frame (a `from`/`von` AND a `to`/`zu`).
+ * A bare one-sided `to` (the infinitive in `"loops to represent"`) therefore
+ * never takes part in an endpoint comparison.
+ */
+function directionalEndpoints(text: string): string[] | undefined {
+  const tokens: string[] = [];
+  for (const match of text.normalize("NFKC").toLowerCase().matchAll(WORD_RE)) {
+    tokens.push(RELATIONAL_CANONICAL.get(match[0]) ?? match[0]);
+  }
+  const hasSource = tokens.some((token) => token === "from" || token === "von");
+  const hasTarget = tokens.some((token) => token === "to" || token === "zu");
+  if (!hasSource || !hasTarget) return undefined;
+  const pairs: string[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index] as string;
+    if (!DIRECTIONAL_PREPOSITIONS.has(token)) continue;
+    let next = index + 1;
+    while (next < tokens.length && ENDPOINT_SKIP_WORDS.has(tokens[next] as string)) next += 1;
+    const endpoint = tokens[next];
+    if (endpoint === undefined) continue;
+    pairs.push(`${token}\u2192${endpoint}`);
+  }
+  return pairs.sort();
+}
+
+/** Compare two sorted `prep→endpoint` pair lists. */
+function sameTokenSequence(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index] !== b[index]) return false;
+  }
+  return true;
+}
+
 /** English and German month names and abbreviations, canonicalised to `month:N`. */
 const MONTH_CANONICAL: ReadonlyMap<string, string> = new Map(
   (
@@ -622,7 +744,33 @@ export function isNearDuplicateParaphrase(
   // 2. Negation / polarity / status / temporal direction / month must agree.
   if (!sameTokenMultiset(mandatoryTokens(existing), mandatoryTokens(candidate))) return false;
 
-  // 3. No proper noun may appear on only one side.
+  // 3. Two *mutually exclusive* relational prepositions express two different
+  //    directions/relations (`from` vs `to`, `for` vs `with`, `by` vs `for`,
+  //    DE `von` vs `zu`, `mit` vs `bei`). A preposition only one side carries
+  //    stays allowed: that is the passive reorder (`curated by X` / `X
+  //    curated`, even when both sides also say `for the museum`) and the
+  //    infinitive shortening (`loops to represent` / `loops`).
+  const leftPreps = relationalPrepositions(existing);
+  const rightPreps = relationalPrepositions(candidate);
+  const leftOnlyPreps = [...leftPreps].filter((prep) => !rightPreps.has(prep));
+  const rightOnlyPreps = [...rightPreps].filter((prep) => !leftPreps.has(prep));
+  if (leftOnlyPreps.length > 0 && rightOnlyPreps.length > 0) return false;
+
+  // 3b. A reversed directional frame keeps the same prepositions *and* the
+  //     same endpoints (`from Montreal to Toronto` vs `from Toronto to
+  //     Montreal`), so only the `prep→endpoint` pairing can veto it. Both
+  //     sides must carry a complete frame for the comparison to be meaningful.
+  const leftEndpoints = directionalEndpoints(existing);
+  const rightEndpoints = directionalEndpoints(candidate);
+  if (
+    leftEndpoints !== undefined &&
+    rightEndpoints !== undefined &&
+    !sameTokenSequence(leftEndpoints, rightEndpoints)
+  ) {
+    return false;
+  }
+
+  // 4. No proper noun may appear on only one side.
   if (
     !properNounsAgree(
       properNouns(existing),

@@ -279,11 +279,22 @@ function mcpActionOf(args: Record<string, unknown> | undefined): string | undefi
  * Passing `args` opts into the action-aware ladder: `cortex_sources` `catalog`
  * is a `read` while `git_connect` is `admin`. Omitting `args` keeps the
  * historical tool-level answer, so every existing caller is unaffected.
+ *
+ * `cortex_graph { mode: "audit" }` is the one mode-based exception: it returns
+ * `engine.verifyAuditChain()`, which is *global* (unscoped, cross-scope counts
+ * and failure ids), so it demands `admin` exactly like `POST /v1/verify`
+ * instead of the tool's ordinary `read`. Every other graph mode stays `read`.
  */
 export function requiredRoleForMcpTool(
   name: string,
   args?: Record<string, unknown>,
 ): ApiKeyRole {
+  if (name === "cortex_graph") {
+    const rawMode = args?.["mode"];
+    if (typeof rawMode === "string" && rawMode.trim().toLowerCase() === "audit") {
+      return "admin";
+    }
+  }
   const base = MCP_TOOL_ROLES[name] ?? "write";
   const action = mcpActionOf(args);
   if (!action) return base;

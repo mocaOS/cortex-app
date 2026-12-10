@@ -25,6 +25,7 @@ import {
   API_KEY_ROLES,
   ApiKeyStore,
   applyPageDelta,
+  authorizeApiKey,
   canonicalize,
   compileSkillFromGraph,
   CortexError,
@@ -1614,7 +1615,20 @@ export function mcpGraphFromPayload(
 
   if (mode === "audit") {
     // Parity with the canonical `cortex-mcp` surface: verifying the hash chain
-    // is a pure, scope-wide read, so it answers exactly the engine's report.
+    // is a pure read, so it answers exactly the engine's report.
+    //
+    // `verifyAuditChain()` is *global*: `auditEntries`, `evidenceChecked` and
+    // the failure ids span every scope, so a scoped key below `admin` could
+    // read cross-scope counts. MCP enforces this in `requiredRoleForMcpTool`;
+    // REST `/v1/graph` is a static `read` route, so the mode is gated here —
+    // matching `POST /v1/verify`. Open loopback mode, a legacy key and a
+    // scoped `admin` key all keep answering.
+    if (auth?.mode === "scoped" && auth.record) {
+      const decision = authorizeApiKey(auth.record, "admin");
+      if (!decision.allowed) {
+        throw new CortexError(decision.code, decision.message);
+      }
+    }
     return {
       success: true,
       mode,

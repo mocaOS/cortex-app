@@ -538,6 +538,97 @@ describe("wave34 cortex_graph modes", () => {
     expect(rest.json["audit"]["ok"]).toBe(true);
   });
 
+  test("mode audit is admin-only for scoped keys over MCP and REST", async () => {
+    const runtime = await startServer();
+    const scopeId = newScope(runtime.engine, runtime.signer, "scope:w34-graph-audit-role", "graph audit role");
+    await runtime.engine.recordEvidence(
+      { scopeId, content: "An audited wave34 note." },
+      runtime.signer,
+    );
+
+    // `verifyAuditChain()` is global: a scoped `read` key must not see the
+    // cross-scope entry counts or failure ids through any transport.
+    const readHeaders = scopedKey(runtime.engine, "wave34 audit read", scopeId, "read");
+
+    const mcpDenied = await mcpCall(
+      runtime.url,
+      "cortex_graph",
+      { mode: "audit", scope: scopeId },
+      readHeaders,
+    );
+    expect(mcpDenied.isError).toBe(true);
+    expect(mcpDenied.body["code"]).toBe("insufficient_role");
+    expect(mcpDenied.body["audit"]).toBeUndefined();
+
+    const getDenied = await call(
+      runtime.url,
+      "GET",
+      `/v1/graph?scope=${scopeId}&mode=audit`,
+      undefined,
+      readHeaders,
+    );
+    expect(getDenied.status).toBe(403);
+    expect(getDenied.json["code"]).toBe("insufficient_role");
+    expect(getDenied.json["audit"]).toBeUndefined();
+
+    const postDenied = await call(
+      runtime.url,
+      "POST",
+      "/v1/graph",
+      { mode: "audit", scope: scopeId },
+      readHeaders,
+    );
+    expect(postDenied.status).toBe(403);
+    expect(postDenied.json["code"]).toBe("insufficient_role");
+    expect(postDenied.json["audit"]).toBeUndefined();
+
+    // The same key still reaches every other (scoped) graph mode, so the gate
+    // is the audit mode, not the key's whole read surface.
+    const stats = await mcpCall(runtime.url, "cortex_graph", { mode: "stats", scope: scopeId }, readHeaders);
+    expect(stats.isError).toBe(false);
+    expect((await call(runtime.url, "GET", `/v1/graph?scope=${scopeId}&mode=stats`, undefined, readHeaders)).status).toBe(200);
+
+    // A scoped `admin` key satisfies the gate over MCP and over REST.
+    const adminHeaders = scopedKey(runtime.engine, "wave34 audit admin", scopeId, "admin");
+    const adminMcp = await mcpCall(
+      runtime.url,
+      "cortex_graph",
+      { mode: "audit", scope: scopeId },
+      adminHeaders,
+    );
+    expect(adminMcp.isError).toBe(false);
+    expect(adminMcp.body["mode"]).toBe("audit");
+    expect(adminMcp.body["audit"]["ok"]).toBe(true);
+
+    const adminGet = await call(
+      runtime.url,
+      "GET",
+      `/v1/graph?scope=${scopeId}&mode=audit`,
+      undefined,
+      adminHeaders,
+    );
+    expect(adminGet.status).toBe(200);
+    expect(adminGet.json["audit"]["ok"]).toBe(true);
+
+    const adminPost = await call(
+      runtime.url,
+      "POST",
+      "/v1/graph",
+      { mode: "audit", scope: scopeId },
+      adminHeaders,
+    );
+    expect(adminPost.status).toBe(200);
+    expect(adminPost.json["audit"]["ok"]).toBe(true);
+
+    // Open loopback mode (no credential) keeps answering, like the legacy key.
+    const openMcp = await mcpCall(runtime.url, "cortex_graph", { mode: "audit", scope: scopeId });
+    expect(openMcp.isError).toBe(false);
+    expect(openMcp.body["audit"]["ok"]).toBe(true);
+    const openGet = await call(runtime.url, "GET", `/v1/graph?scope=${scopeId}&mode=audit`);
+    expect(openGet.status).toBe(200);
+    expect(openGet.json["audit"]["ok"]).toBe(true);
+  });
+
   test("contested and stats stay tiny on a many-entity scope", async () => {
     const runtime = await startServer();
     const scopeId = newScope(runtime.engine, runtime.signer, "scope:w34-graph-modes", "graph modes");
@@ -816,13 +907,17 @@ describe("wave34 cortex_conflicts pagination", () => {
     for (const args of [
       { mode: "why", scope: scopeA, belief_id: foreign.sideA },
       { mode: "stats", scope: scopeA },
-      { mode: "audit", scope: scopeA },
       { scope: scopeA, entity: "Hub" },
     ]) {
       const denied = await mcpCall(runtime.url, "cortex_graph", args, headers);
       expect(denied.isError).toBe(true);
       expect(denied.body["code"]).toBe("scope_forbidden");
     }
+    // `mode: "audit"` is `admin`-gated, and the role is checked before the
+    // scope, so a scoped `read` key fails with `insufficient_role`.
+    const auditDenied = await mcpCall(runtime.url, "cortex_graph", { mode: "audit", scope: scopeA }, headers);
+    expect(auditDenied.isError).toBe(true);
+    expect(auditDenied.body["code"]).toBe("insufficient_role");
     // The same key still answers for its own scope.
     expect((await mcpCall(runtime.url, "cortex_graph", { mode: "stats", scope: scopeB }, headers)).isError).toBe(
       false,
@@ -1188,6 +1283,13 @@ describe("wave34 cortex_evidence", () => {
   test("the read rungs are pinned in the auth ladder", () => {
     expect(requiredRoleForMcpTool("cortex_evidence")).toBe("read");
     expect(requiredRoleForMcpTool("cortex_graph")).toBe("read");
+    // `mode: "audit"` reports the global hash chain, so it demands `admin`
+    // exactly like `POST /v1/verify`; every other mode stays a `read`.
+    expect(requiredRoleForMcpTool("cortex_graph", { mode: "audit" })).toBe("admin");
+    expect(requiredRoleForMcpTool("cortex_graph", { mode: " AUDIT " })).toBe("admin");
+    expect(requiredRoleForMcpTool("cortex_graph", { mode: "stats" })).toBe("read");
+    expect(requiredRoleForMcpTool("cortex_graph", {})).toBe("read");
+    expect(requiredRoleForMcpTool("cortex_recall", { mode: "audit" })).toBe("read");
     expect(requiredRoleForHttp("GET", "/v1/evidence")).toBe("read");
     expect(requiredRoleForHttp("GET", "/v1/evidence/ev_wave34")).toBe("read");
     expect(requiredRoleForHttp("GET", "/v1/evidence/by-source")).toBe("read");
