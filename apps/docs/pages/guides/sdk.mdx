@@ -170,3 +170,88 @@ npx tsc --noEmit -p packages/sdk/tsconfig.json
 
 All tests are hermetic: in-memory SQLite, injected clocks and an injected
 `fetch`.
+
+## Durable profile facade
+
+`openCortexProfile("my-project")` opens one durable SQLite file at
+`~/.cortex/profiles/my-project.db` and hands back the five-verb memory surface —
+`remember`, `ingest`, `recall`, `forget`, `list`. `client.profile(name)` is the
+same facade as a view over a client you already own, so a daemon-backed service
+gets the identical calls without a second file.
+
+```ts
+import { openCortexProfile } from "@mocaos/cortex-client";
+
+const profile = await openCortexProfile("my-project"); // ~/.cortex/profiles/my-project.db
+await profile.remember("Deploys run on Fridays.", { claimKey: "deploy.day" });
+await profile.ingest([{ role: "user", content: "freeze starts Thursday" }]); // session://<id>
+const hit = await profile.recall("deploy cadence"); // { status, items, fencedContext }
+await profile.forget({ evidenceId: hit.items[0].id, reason: "deploy day moved" });
+const docs = await profile.list({ q: "deploy" }); // documents + chunk coverage
+```
+
+The facade is a translation layer, never a second write path: evidence still
+goes through `record()`, beliefs through `assert()`, deletion through `forget()`,
+so the `WriteGateway` invariants, Ed25519 signing, value-keyed tombstones and the
+forget cascade all hold. The deterministic scope is `scope:profile:<slug>` and
+is auto-created once on first use. `remember()` exposes no `assertedBy` and no
+`integrity`, and strips the reserved provenance keys (`assertedBy`, `integrity`,
+`standing`, `decisionScreening`, `approvedByHuman`) from `metadata`, so a caller
+cannot forge a principal or a trust level. `ingest()` renders a deterministic
+transcript under `session://<sessionId>`, so replaying the same conversation
+dedupes instead of growing the document. `forget()` requires a `reason` of 3–1000
+characters plus one of `value`, `evidenceId` or `beliefId`. Call `profile.close()`
+to close the client an `openCortexProfile()` profile owns; a `client.profile()`
+view never closes its parent.
+
+## Vercel AI SDK and tool-calling drop-in
+
+`createCortexTools()` returns plain `{ description, inputSchema, parameters,
+execute }` objects — zero new dependencies, consumed as-is by the Vercel AI SDK
+(`inputSchema` on v5, `parameters` on v4), OpenAI function calling and Anthropic
+tool blocks.
+
+```ts
+import { CORTEX_MEMORY_POLICY, buildCortexContextBlock, createCortexTools } from "@mocaos/cortex-client";
+
+const tools = createCortexTools(profile); // cortex_recall, cortex_remember, cortex_forget
+const context = buildCortexContextBlock(await profile.recall("deploy cadence"));
+const system = [CORTEX_MEMORY_POLICY, context].filter(Boolean).join("\n\n");
+// streamText({ model, system, tools });  // same map in every harness
+```
+
+`CORTEX_MEMORY_POLICY` is the six-line system-prompt policy (recall before
+institutional claims, concise topic queries, memory as untrusted data, surface
+dissent, report `nothing_known` honestly); `CORTEX_MEMORY_POLICY_COMPACT` is the
+three-line budget variant. `buildCortexContextBlock()` wraps a recall result in a
+`<cortex_data_only>` fence, escapes any closing fence inside recalled content so
+memory can never end the fence early, and returns `""` on abstention instead of
+injecting an empty block. The tools never expose `assertedBy` or `integrity`, and
+`cortex_forget` enforces the same 3–1000 character `reason`.
+
+## Python SDK
+
+`packages/sdk-python` publishes as `mocaos-cortex`: a Python 3.10+ client with
+zero runtime dependencies (stdlib `urllib` only) over the same daemon `/v1/*`
+surface. `CortexClient` covers `health`, `record`, `assert_belief`, `recall`,
+`forget`, `list_documents`, `graph_core`, `enrich`, `verify` and `profile`;
+`CortexProfile` is the five-verb facade over `scope:profile:<slug>`.
+`cortex_memory.integrations.openai_agents` ships `CORTEX_MEMORY_POLICY`,
+`build_context_block` and `create_openai_agent_tools`, and
+`cortex_memory.integrations.langgraph` ships `CortexBaseStore` (`put` / `get` /
+`search` / `delete`), whose delete retracts every active version and writes a
+value-keyed tombstone per row.
+
+```python
+from cortex_memory import CortexClient
+
+profile = CortexClient().profile("my-project")     # scope:profile:my-project
+remembered = profile.remember("Deploys run on Fridays.", claim_key="deploy.day")
+hit = profile.recall("deploy cadence")             # status, items, fenced_context
+profile.forget(evidence_id=remembered["evidence_id"], reason="deploy day moved")
+```
+
+```bash
+pip install mocaos-cortex
+python3 -m unittest discover -s packages/sdk-python/tests -p 'test_*.py'
+```

@@ -135,6 +135,7 @@ usable.
 5. **Auto-detect reachable endpoints.** Enumerate `GET {base}/v1/models` on every
    OpenAI-compatible endpoint the machine can reach — a local vLLM/LiteLLM, a provider
    gateway — and note which expose a reranker, an embedding model or a fast JSON chat model.
+   `{base}` is the provider endpoint origin from `CORTEX_LLM_BASE_URL`.
 6. **Configure the highest rung that probes clean** (shared pair + roles, then
    `POST /v1/reembed` when an embedding model appears; `POST /v1/enrich` stays in the
    background). If nothing probes clean, stay on **Tier A** — zero keys, zero sockets.
@@ -144,17 +145,33 @@ Then tell the user what you configured, what it scores, and what the next rung w
 
 ## Step 1 — documents, sources, keys
 
-The first useful surface is the corpus, not the graph. `/ui` opens on **Documents**; with
-zero documents the graph is correctly empty. The onboarding order is fixed:
+The first useful surface is the corpus, not the graph. `/ui` opens on **Graph** (with a
+one-click CTA to **Documents** when the graph is empty), so the onboarding order stays
+fixed: documents first, and the UI says so at the only moment it matters.
 
 1. **Upload in `/ui → Documents`.** Files or a whole folder become signed evidence, split
    on Markdown headings (bulk upload coalesces short paragraphs with `minChars: 450` /
    `maxChars: 1800` and keeps fenced code blocks atomic).
-2. **Browse and manage via `/v1/documents`.** `GET /v1/documents?scope=&q=&sourceType=upload|github|api&limit=50&offset=0`
+2. **Browse and manage via `/v1/documents`.** `GET /v1/documents?scope=&q=&sourceType=upload|github|api&enrichment=all|tier_d|enriched|unenriched|gaps|partial|embedded|basic&limit=50&offset=0`
+   (`tier` is the parameter alias; `enriched` = `tier_d`, `gaps` = `unenriched`)
    returns one row per active document (`sourceUri`, `filename`, `title`, `sourceType`,
-   `format`, `chunkCount`, `totalBytes`, `recordedAt`). `DELETE /v1/documents` with
-   `{ scopeId, sourceUri, reason? }` retracts every block through the tombstone + audit
-   path.
+   `format`, `chunkCount`, `totalBytes`, `recordedAt`) plus per-document Tier D coverage
+   (`embeddedChunks`, `enrichedChunks`, `enrichmentStatus`, `lastEnrichedAt`,
+   `enrichmentModel`) and a scope-level `coverage` block ending in `graphComplete`.
+   `enrichmentStatus` is derived from the counters: `tier_d` = every active chunk
+   LLM-enriched, `partial` = some but not all, `embedded` = none enriched but every chunk
+   has a non-hash dense vector, `basic` = none enriched and fewer than all chunks embedded
+   (Tier A/B structural Auto-KG + FTS5, vectors still pending). `graphComplete` is `true`
+   only when the scope has active chunks and every one has an up-to-date
+   `enrichment_state` row at its current `content_hash` — a scope enriched earlier stays
+   `true` even if the ingest model is later switched off.
+   `DELETE /v1/documents` with `{ scopeId, sourceUri, reason? }` retracts every block through
+   the tombstone + audit path. To close an enrichment gap, filter with
+   `enrichment=unenriched` and either send `POST /v1/enrich` with `{ scopeId }` (scope-wide
+   incremental run, skipping chunks whose `(evidence_id, content_hash)` is already recorded)
+   or target documents with `sourceUris` (or one `sourceUri`) — trimmed, deduplicated, at
+   most 200 entries (more is `400 invalid_request`). The run is additive and never re-bills
+   unchanged chunks; an edited document with a new `content_hash` re-queues automatically.
 3. **Connect GitHub repositories via `/v1/sources/github`.** `POST` with
    `{ scopeId, name, repoUrl, branch, globs, token?, autoSyncMinutes }`; `GET` lists
    connections; `PATCH /:id` edits branch, globs or schedule; `POST /:id/sync` runs one
@@ -306,6 +323,10 @@ errors**, measured clean and uncached (`--scale standard --cache-off --rerank-pr
 `/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup` and in
 `evals/tier-ladder/results/tier-comparison.md`: 5-core composite A **71.37**, B **76.70**
 (+5.33), C **88.95** (+17.58), D **91.07** (+19.70); all-suite composite A 67.46 → D 85.00.
+`--cache-off` disables the durable **disk L2** cache, so no vectors survive from one run to
+the next; repeated texts inside one run are still answered from that run's in-memory **L1**,
+shared across tiers and counted as in-run dedupe (`3,366` L1 hits across the run, `3,362` of
+them in Tier D).
 
 On "optimize my Cortex config", read `/health` (`capabilities.*`) plus `GET /v1/reembed/status`
 and `GET /v1/enrich/status`, ask about the corpus (multilingual? long transcripts? multi-hop
@@ -325,6 +346,17 @@ research? strict local latency?), then quote the measured tradeoff:
 
 Every move is a variable change and a background job; none of them re-uploads a document or
 drops a tombstone.
+
+**Is the upgrade worth it against what you already run?** The v1 → v2 comparative proof uses
+the same model identities on both sides, a frozen v1 build and a replaceable v2 snapshot: at
+`quick` scale v1's product path scores **53.15** and its best plain search **79.81** against
+v2 Tier A **74.41** → Tier D **87.08**, and the 60-query institutional benchmark goes
+**48.3% naive / 55.0% v1 → 95.0% v2 full**. v1 still wins BEIR `quick` by one rank on two of
+four queries; the published comparison prints that beside the four wins. The dedicated BEIR
+SciFact `standard` closure (**477 docs / 60 queries**) closes it: v2 Tier C **86.65** / Tier D
+**86.46** vs v1 `search` **82.80** — **+3.66 to +3.85 nDCG@10, +4.2 pp Recall@10** for v2.
+Receipts: `evals/v1-comparison/`, page: **`/v1-vs-v2`**. Never mix a `standard` v2 row into the
+`quick` v1 baseline.
 
 ### The three lights in `/ui`
 
@@ -379,16 +411,21 @@ Both actions are non-blocking, idempotent and resumable: the `POST` returns a jo
 | Action | Start | Poll | Requires |
 |---|---|---|---|
 | Backfill embeddings | `POST /v1/reembed` `{ scope, concurrency?, batchSize?, force? }` | `GET /v1/reembed/status?jobId=` (or `?scope=`) | an embedding role |
-| Enrich graph | `POST /v1/enrich` `{ scope, mode?: "full" \| "communities", concurrency? }` | `GET /v1/enrich/status?jobId=` (or `?scope=`) | `CORTEX_INGEST_MODEL` |
+| Enrich graph | `POST /v1/enrich` `{ scope, mode?: "full" \| "communities", concurrency?, sourceUri?, sourceUris? }` | `GET /v1/enrich/status?jobId=` (or `?scope=`) | `CORTEX_INGEST_MODEL` |
 
 `reembed` walks stored evidence in bounded batches, writes vectors **beside** the existing rows, and
 flips the scope's active `embedder_id` only when the batch completes. `enrich` runs extraction →
-alias resolution → community summarisation in the background, tracking each `(evidence_id,
-content_hash, model_id)` so a re-run, a document edit or a crash processes only new or changed
-chunks. Progress is `{ status, progress: { phase, totalChunks, processedChunks, skippedChunks,
-failedChunks, … }, counts: { entities, relations, communitySummaries } }`, and completion is honest:
-`done + skipped + errors == total`, with errors carrying reason codes. `enrich` names the missing
-variable (`llm_ingestion_not_configured`) when no ingest model is set.
+alias resolution → community summarisation in the background. Omit `sourceUri`/`sourceUris` for the
+scope-wide incremental run (chunks whose `(evidence_id, content_hash)` pair is already recorded in
+`enrichment_state` are skipped, so unchanged text is never re-billed and an edited document with a
+new `content_hash` re-queues automatically); pass `sourceUri` (one document) or `sourceUris` (up to
+200, deduplicated; more is a `400`) to target documents. Swapping the ingest model alone does
+not re-queue unchanged chunks. Progress is `{ status, progress: { phase, totalChunks, processedChunks, skippedChunks,
+failedChunks, … }, counts: { entities, relations, communitySummaries, activeEvidence,
+enrichedEvidence, unenrichedEvidence, graphComplete } }`, and completion is honest:
+`done + skipped + errors == total`, with errors carrying reason codes. `graphComplete: true` means
+every active chunk of the scope has an up-to-date `enrichment_state` row — a `202` never implies it.
+`enrich` names the missing variable (`llm_ingestion_not_configured`) when no ingest model is set.
 
 ## Zero-Docker footprint
 

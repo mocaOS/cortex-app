@@ -269,3 +269,30 @@ node apps/skills-portal/scripts/build-manifest.mjs --check
 - Limits recorded in the proof: `quick` scale, one run per configuration, LongMemEval not run
   on v1, v1 live arms used per-chunk relationships only. Publish v1 and v2 at the same scale;
   never a mixed-scale headline.
+
+## Wave 30 & BEIR standard closure (2026-12-10)
+
+- **Closed BEIR `standard` proof (`evals/v1-comparison/snapshots/2026-12-10-v2-beir-standard.json`, `results.json`, `README.md`, `DIAGNOSTICS.md`):**
+  On the decisive 60-query / 477-doc frozen slice (`splitHash: 157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c`, identical models `qwen3-vl-embedding-2b`, `local-rerank`, `local-agent`, 0 forbidden hits, 0 query/provider errors), v2 beats v1's best BEIR arm (`search`, **82.80** nDCG@10, 94.1% Recall@10, 80.2% MRR@10) decisively: Tier C **86.65** (+3.85 pts, 98.3% Recall@10, 83.3% MRR@10) and Tier D **86.46** (+3.66 pts, 98.3% Recall@10, 83.0% MRR@10, 60/60 routed fast at `0.930×` Tier C p50). Durable raw receipts archived at `~/.local/state/agent-orchestration/cortex-v1-bench/results-standard-beir/`.
+- **Published Wave 28 + Launch Comparison + Skills Manifest:**
+  Added `apps/docs/pages/v1-vs-v2.mdx`, updated OpenAPI 3.1 + `validate-docs.mjs` (615 checks / 26 pages / 0 failures, 30/30 self-tests), rebuilt Zudoku (`51` routes), synced `apps/skills-portal/public/{SKILL,cortex/SKILL,setup/SKILL,graph/SKILL}.md` + manifest (`16 active, 4 archived, 21 files hashed`), and built `apps/skills-portal` cleanly.
+- **Cortex Chat v2 (`demos/cortex-chat/`):**
+  v1-parity clickable citations (`[1]`, `[1][3]`, `[1, 3]`, `[src_1]`, etc. with multi-turn `data-msg-index` resolution & orphan cleanup) and full-source highlighted auto-scrolling popup via `/v1/evidence/by-source` in both local and remote servers (`source-doc.ts`, `isSafeHttpUrl` scheme guard, text-only `markInHtml`, remote `why()` hydration).
+- **Cortex Inspector (`/ui`, `apps/inspector/`) + Core/CLI/SDK Tier D Coverage API:**
+  Graph-first menu order with empty-graph CTA to Documents, full-screen flex-locked Graph viewport eliminating the `ResizeObserver` growth loop, compact topbar stats (`Documents · Entities · Relations` + `More ▾` popover), per-document Tier D/Partial/Embedded/Basic status + scope `coverage` + `?enrichment=` filter + targeted `sourceUri`/`sourceUris` on `POST /v1/enrich`, and one-click gap-closing UX with live progress (verified in headless Chromium & Firefox across 640–1920 px).
+- **Wave 30 Competitor-Gap Closers (15-agent source-code audit + 12 slices, all independently reviewed):**
+  - **30A (`core`):** `claim_key` indexed in `belief_fts` + exact `claim_key` RRF arm; `asOfValid` historical recall fix (both evidence & beliefs); B-1 single & intra-batch idempotent belief assertion.
+  - **30B (`core`, `cli`):** MIT 8-language offline ONNX presets `hs-embed-1` & `hs-rerank-1` (`dtype: "fp32"`, unconditional sigmoid) + `SystemOneDecisionsClient` (`/v1/systemone`) for Apache-2.0 `hs-decide-1-flash` — 0 new `CORTEX_*` env vars (`arch.env_budget` intact).
+  - **30C (`sdk`):** Durable-by-default `openCortexProfile` / `client.profile(name)` 5-verb facade (anti-spoofing + 3–1000 char reason) + Vercel AI SDK `createCortexTools()` & fence-escaped `buildCortexContextBlock()`.
+  - **30D (`cli`, `feeders`, `adapters/{pi,opencode}`):** Idempotent `cortex install <agent|all>` & `uninstall` with `0600` `.cortex.bak` backups + `--api-key` warning, subprocess-free worktree-safe `detectGitRepoLayout`, idle-debounced compaction & cache-split `MEMORY_POLICY`.
+  - **30E (`core`):** Lossless COGX 0.2 & Mem0 importers (`WriteGateway`-only, checksum/major-version refusal, skips `permissions.json`, DELETE → tombstones) + deterministic traceable `compileSkillFromGraph` / `checkCompiledSkillFreshness`.
+  - **30F (`docs/v2/01`):** Resolved §9 #1/#3/#5 directly from competitor OSS heads (`hindsight@1c80461`, `cognee@0ecd6d9`, `graphiti@73499b8`, `mem0@50d6f44`).
+  - **30G (`packages/sdk-python/`):** Installable zero-dep Python SDK (`mocaos-cortex`, wheel-verified, redirect auth stripping) + OpenAI Agents tools + LangGraph `CortexBaseStore`, wired into `bun run test:py` and `.github/workflows/ci.yml`.
+  - **30H (`parsers`, `feeders`):** Pluggable `LoaderRegistry`, deterministic zero-LLM Code-as-Graph (`TS/JS/Py/Go/Rust` symbols, imports, calls, exact line spans), and `verifyChunkTiling` / `assertChunkTiling`.
+  - **30I (`core`):** Living Knowledge Pages (`knowledge-pages.ts`) with section-level `derived_from` DAG, transitive "pages never read pages" guard, zero-drift `applyPageDelta`, pre-write tombstone checks, deep `why()` freshness, and Sybil-resistant `proofCount`.
+  - **30J (`core`, `worker`):** Pure-UTC write-side temporal resolver + Graphiti soft-deadline guard wired into `GraphEnrichmentWorker`.
+  - **30K (`core`):** Per-scope `ScopeOntology` (`cortex/ontology@1`) with deterministic write-time `edgeTypeMap` + inheritance enforcement and sanitized prompt compiler.
+  - **30L (`core`):** Deterministic 3-way entity candidate blocking + Shannon-entropy-gated 32-perm MinHash / 4-band LSH.
+- **Final integrated verification (2026-12-10, branch `v2` uncommitted):**
+  `bun run typecheck` **clean** · `bun run test:ts` **2,035 pass / 8 skip / 0 fail (17,504 expects, 116 files)** · `bun run test:py` **278 pass / 0 fail** (32 + 83 + 97 + 66) · `bun run test:conformance` **41/41** · `bun run test:e2e` **9/9 (8 pillars)** · `bun run test:hermes-onboarding` **42/42** · `validate-docs.mjs` **615 checks / 26 pages / 0 fail** (`--test` **30 pass / 0 fail**) · `build-manifest.mjs --check` **in sync** · `apps/docs` **51 routes** · `apps/skills-portal` **Next.js build clean** · `scripts/release/test` **10/10**.
+- **Next action:** Review `git status` and commit/push the verified tree on branch `v2` when ready.

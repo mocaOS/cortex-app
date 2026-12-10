@@ -10,6 +10,10 @@ content and additive for provenance: nothing is overwritten, every imported
 record names the v1 export it came from, and a re-run of the same archive is
 idempotent.
 
+Import is the *content* half of the move. The *capability* half — what you gain
+by leaving a Neo4j + FastAPI + Next.js stack for one process, and the one suite
+v1 still wins — is measured on [v1 vs v2](/v1-vs-v2).
+
 ## The archive
 
 A v1 export is a ZIP with a `manifest.json` and NDJSON sections. Import never

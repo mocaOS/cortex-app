@@ -26,7 +26,14 @@
  *      `/v1/recall` actually emit or accept has a schema property, every field a
  *      schema documents is really accepted, and the recall telemetry schemas
  *      (RecallStats, RecallRouterStats, RecallTraversalStats) match
- *      packages/core/src/types.ts field for field, required for required
+ *      packages/core/src/types.ts field for field, required for required. The
+ *      Tier A–D coverage surfaces are covered the same way:
+ *      `ScopeDocumentSummary`, `ScopeDocumentsCoverage` and `GraphCoreStats`
+ *      against `packages/core/src/graph-queries.ts`, the `enrichmentStatus`
+ *      enum against `DocumentEnrichmentStatus`, the `?enrichment=` filter enum
+ *      against `enrichmentFilterSql`, and the `/v1/enrich` request/start/status
+ *      shapes (`EnrichRequest`, `EnrichStarted`, `EnrichStatus.counts`) against
+ *      `packages/cli/src/server.ts`
  *   9. --test runs the sibling self-test suite and reports its counts
  *  10. --live verifies the deployed llms.txt and llms-full.txt
  */
@@ -251,6 +258,29 @@ const RECALL_TELEMETRY_SCHEMAS = [
   ["RecallTraversalStats", "RecallTraversalStats"],
 ];
 
+/** Tier A–D document coverage interfaces in
+ * packages/core/src/graph-queries.ts (`listScopeDocuments`, `graphCore`) and the
+ * OpenAPI schema each one has to match field for field, required for required. */
+const DOCUMENT_COVERAGE_SCHEMAS = [
+  ["ScopeDocumentSummary", "ScopeDocumentSummary"],
+  ["ScopeDocumentsCoverage", "ScopeDocumentsCoverage"],
+  ["GraphCoreStats", "GraphCoreStats"],
+];
+
+/** Wire aliases the enrich handler accepts that are not the documented names. */
+const ENRICH_FIELD_ALIASES = {
+  scopeId: "scope",
+  scope_id: "scope",
+  chunks_per_call: "chunksPerCall",
+  max_chunks: "maxChunks",
+  extract_beliefs: "extractBeliefs",
+  source_uri: "sourceUri",
+  source_uris: "sourceUris",
+};
+
+/** `enrichment` filter spellings the daemon accepts beyond the documented set. */
+const ENRICHMENT_FILTER_ALIASES = new Set(["any", "tier-d", "tierd"]);
+
 const WAVE28_SPEC_DOC = "16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md";
 
 function escapeRegExp(text) {
@@ -399,6 +429,193 @@ function parseOpenApiSchema(yamlSource, schemaName) {
   return { required: schemaRequired(block, 4), properties: schemaProperties(block, 4) };
 }
 
+/**
+ * One property inside a component schema: its nested properties, `required`
+ * list and `enum` values, parsed at the same indent rules as the schema itself.
+ */
+function parseOpenApiProperty(yamlSource, schemaName, propertyName) {
+  const lines = yamlSource.split(/\r?\n/u);
+  const start = lines.findIndex((line) => new RegExp(`^ {4}${escapeRegExp(schemaName)}:\\s*$`, "u").test(line));
+  if (start < 0) return undefined;
+  const schemaBlock = [];
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (/^\s*$/u.test(lines[i])) continue;
+    if (indentOf(lines[i]) <= 4) break;
+    schemaBlock.push(lines[i]);
+  }
+  const propsAt = schemaBlock.findIndex((line) => /^ {6}properties:\s*$/u.test(line));
+  if (propsAt < 0) return undefined;
+  const propPattern = new RegExp(`^ {8}${escapeRegExp(propertyName)}:\\s*(.*)$`, "u");
+  let propIndex = -1;
+  for (let i = propsAt + 1; i < schemaBlock.length; i += 1) {
+    const indent = indentOf(schemaBlock[i]);
+    if (indent <= 6) break;
+    if (indent === 8 && propPattern.test(schemaBlock[i])) {
+      propIndex = i;
+      break;
+    }
+  }
+  if (propIndex < 0) return undefined;
+  const block = [];
+  for (let i = propIndex + 1; i < schemaBlock.length; i += 1) {
+    if (indentOf(schemaBlock[i]) <= 8) break;
+    block.push(schemaBlock[i]);
+  }
+  const enumMatch = /\benum:\s*\[([^\]]*)\]/u.exec(block.join("\n"));
+  const values = enumMatch
+    ? enumMatch[1]
+        .split(",")
+        .map((value) => value.trim().replace(/^["']|["']$/gu, ""))
+        .filter(Boolean)
+    : undefined;
+  return {
+    block,
+    properties: schemaProperties(block, 8),
+    required: schemaRequired(block, 8),
+    values,
+  };
+}
+
+/** Enum values of one query parameter of one documented operation. */
+function parseOpenApiQueryParamEnum(yamlSource, path, method, paramName) {
+  const lines = yamlSource.split(/\r?\n/u);
+  const pathPattern = new RegExp(`^ {2}${escapeRegExp(path)}:\\s*$`, "u");
+  const pathIndex = lines.findIndex((line) => pathPattern.test(line));
+  if (pathIndex < 0) return undefined;
+  const methodPattern = new RegExp(`^ {4}${method}:\\s*$`, "u");
+  let methodIndex = -1;
+  for (let i = pathIndex + 1; i < lines.length; i += 1) {
+    if (/^\s*$/u.test(lines[i])) continue;
+    if (indentOf(lines[i]) <= 2) break;
+    if (methodPattern.test(lines[i])) {
+      methodIndex = i;
+      break;
+    }
+  }
+  if (methodIndex < 0) return undefined;
+  const namePattern = new RegExp(`^ {8}- name:\\s*${escapeRegExp(paramName)}\\s*$`, "u");
+  let paramIndex = -1;
+  for (let i = methodIndex + 1; i < lines.length; i += 1) {
+    if (/^\s*$/u.test(lines[i])) continue;
+    const indent = indentOf(lines[i]);
+    if (indent < 4) break;
+    if (indent === 8 && /^- name:/u.test(lines[i].trim()) && !namePattern.test(lines[i])) {
+      if (paramIndex >= 0) break;
+      continue;
+    }
+    if (namePattern.test(lines[i])) {
+      paramIndex = i;
+      break;
+    }
+  }
+  if (paramIndex < 0) return undefined;
+  const block = [];
+  for (let i = paramIndex + 1; i < lines.length; i += 1) {
+    if (/^\s*$/u.test(lines[i])) continue;
+    if (indentOf(lines[i]) <= 8) break;
+    block.push(lines[i]);
+  }
+  const enumMatch = /\benum:\s*\[([^\]]*)\]/u.exec(block.join("\n"));
+  if (!enumMatch) return undefined;
+  return enumMatch[1]
+    .split(",")
+    .map((value) => value.trim().replace(/^["']|["']$/gu, ""))
+    .filter(Boolean);
+}
+
+/** Key of an object-literal line, including ES shorthand (`scopeId,`). */
+function objectKeyOf(line) {
+  const withColon = /^\s*([A-Za-z_$][A-Za-z0-9_$]*):/u.exec(line);
+  if (withColon) return withColon[1];
+  const shorthand = /^\s*([A-Za-z_$][A-Za-z0-9_$]*),\s*$/u.exec(line);
+  return shorthand ? shorthand[1] : undefined;
+}
+
+/** Payload field names a handler accepts — canonical names plus wire aliases. */function derivePayloadFields(source, functionNames) {
+  const accepted = new Set();
+  for (const name of functionNames) {
+    const body = functionBody(source, name);
+    for (const match of body.matchAll(/(?:pick[A-Za-z]*|firstDefined)\(\s*payload\s*,\s*\[([^\]]*)\]/gu)) {
+      for (const alias of match[1].matchAll(/"([^"]+)"/gu)) accepted.add(alias[1]);
+    }
+  }
+  return accepted;
+}
+
+/** Keys of the success bodies `startEnrichment` builds (`status: 202` → `body`). */
+function deriveEnrichStartBodyKeys(serverSource) {
+  const body = functionBody(serverSource, "startEnrichment");
+  const keys = new Set();
+  if (!body) return keys;
+  const lines = body.split(/\r?\n/u);
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!/^\s*status:\s*202,\s*$/u.test(lines[i])) continue;
+    const statusIndent = indentOf(lines[i]);
+    let bodyIndex = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (/^\s*$/u.test(lines[j])) continue;
+      if (indentOf(lines[j]) < statusIndent) break;
+      if (indentOf(lines[j]) === statusIndent && /^\s*body:\s*\{\s*$/u.test(lines[j])) {
+        bodyIndex = j;
+        break;
+      }
+      if (indentOf(lines[j]) === statusIndent && !/^[},\s]*$/u.test(lines[j])) break;
+    }
+    if (bodyIndex < 0) continue;
+    const bodyIndent = indentOf(lines[bodyIndex]);
+    for (let j = bodyIndex + 1; j < lines.length; j += 1) {
+      const line = lines[j];
+      if (/^\s*$/u.test(line)) continue;
+      if (indentOf(line) <= bodyIndent) break;
+      if (indentOf(line) !== bodyIndent + 2) continue;
+      const key = objectKeyOf(line);
+      if (key) {
+        keys.add(key);
+        continue;
+      }
+      for (const spread of line.matchAll(/\{\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*[}:]/gu)) keys.add(spread[1]);
+    }
+  }
+  return keys;
+}
+
+/** Keys of the object literal `enrichmentCounts` returns. */
+function deriveEnrichmentCountKeys(serverSource) {
+  const body = functionBody(serverSource, "enrichmentCounts");
+  const keys = new Set();
+  if (!body) return keys;
+  const lines = body.split(/\r?\n/u);
+  const returnIndex = lines.findIndex((line) => /^ {2}return \{\s*$/u.test(line));
+  if (returnIndex < 0) return keys;
+  const base = indentOf(lines[returnIndex]);
+  for (let i = returnIndex + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^\s*$/u.test(line)) continue;
+    if (indentOf(line) <= base) break;
+    if (indentOf(line) !== base + 2) continue;
+    const key = objectKeyOf(line);
+    if (key) keys.add(key);
+  }
+  return keys;
+}
+
+/** String-literal union of one exported type alias (`"a" | "b"`). */
+function deriveStringUnion(source, typeName) {
+  const match = new RegExp(`export type ${escapeRegExp(typeName)}\\s*=\\s*([^;]+);`, "u").exec(source);
+  if (!match) return undefined;
+  const values = new Set();
+  for (const literal of match[1].matchAll(/"([^"]+)"/gu)) values.add(literal[1]);
+  return values.size > 0 ? values : undefined;
+}
+
+/** `case` labels of the enrichment filter switch, so docs and SQL cannot drift. */
+function deriveEnrichmentFilterValues(graphQueriesSource) {
+  const body = functionBody(graphQueriesSource, "enrichmentFilterSql");
+  const values = new Set();
+  for (const match of body.matchAll(/case\s+"([^"]*)":/gu)) values.add(match[1]);
+  return values;
+}
+
 function schemaProperties(block, baseIndent) {
   const propsIndent = baseIndent + 2;
   const keyIndent = baseIndent + 4;
@@ -515,6 +732,157 @@ function checkOpenApiSchemaParity(root, openapiSource, serverSource, failures) {
             } to match ${interfaceName}`,
           );
         }
+      }
+    }
+  }
+
+  // Tier A–D document coverage: graph-queries.ts ⇄ the documents/graph schemas.
+  const graphQueriesPath = join(root, "packages/core/src/graph-queries.ts");
+  const graphQueriesSource = existsSync(graphQueriesPath) ? readText(graphQueriesPath) : "";
+  if (graphQueriesSource) {
+    for (const [schemaName, interfaceName] of DOCUMENT_COVERAGE_SCHEMAS) {
+      const iface = deriveInterfaceFields(graphQueriesSource, interfaceName);
+      const schema = parseOpenApiSchema(openapiSource, schemaName);
+      if (!iface || !schema) continue;
+      for (const [field, meta] of iface) {
+        checks += 1;
+        if (!schema.properties.has(field)) {
+          failures.push(
+            `openapi: ${interfaceName}.${field} is emitted by graph-queries.ts but components.schemas.${schemaName} does not document it`,
+          );
+          continue;
+        }
+        if (!schema.required) continue;
+        checks += 1;
+        if (schema.required.has(field) === meta.optional) {
+          failures.push(
+            `openapi: components.schemas.${schemaName}.${field} must be ${
+              meta.optional ? "optional" : "required"
+            } to match ${interfaceName}`,
+          );
+        }
+      }
+    }
+
+    // The enrichmentStatus enum is `DocumentEnrichmentStatus`, not a free string.
+    const statusUnion = deriveStringUnion(graphQueriesSource, "DocumentEnrichmentStatus");
+    const statusProperty = parseOpenApiProperty(openapiSource, "ScopeDocumentSummary", "enrichmentStatus");
+    if (statusUnion && statusProperty) {
+      const documented = new Set(statusProperty.values ?? []);
+      for (const value of statusUnion) {
+        checks += 1;
+        if (!documented.has(value)) {
+          failures.push(
+            `openapi: ScopeDocumentSummary.enrichmentStatus does not list "${value}" from DocumentEnrichmentStatus`,
+          );
+        }
+      }
+      for (const value of documented) {
+        checks += 1;
+        if (!statusUnion.has(value)) {
+          failures.push(
+            `openapi: ScopeDocumentSummary.enrichmentStatus documents "${value}" but DocumentEnrichmentStatus never returns it`,
+          );
+        }
+      }
+    }
+
+    // `GET /v1/documents?enrichment=` must document every filter the SQL accepts.
+    const filterValues = deriveEnrichmentFilterValues(graphQueriesSource);
+    const documentedFilters = parseOpenApiQueryParamEnum(openapiSource, "/v1/documents", "get", "enrichment");
+    if (filterValues.size > 0) {
+      checks += 1;
+      if (!documentedFilters) {
+        failures.push("openapi: GET /v1/documents does not document an `enrichment` parameter enum");
+      } else {
+        const documented = new Set(documentedFilters);
+        for (const value of filterValues) {
+          if (value === "" || ENRICHMENT_FILTER_ALIASES.has(value)) continue;
+          checks += 1;
+          if (!documented.has(value)) {
+            failures.push(
+              `openapi: GET /v1/documents?enrichment does not document "${value}" that enrichmentFilterSql accepts`,
+            );
+          }
+        }
+        for (const value of documented) {
+          checks += 1;
+          if (!filterValues.has(value)) {
+            failures.push(
+              `openapi: GET /v1/documents?enrichment documents "${value}" but enrichmentFilterSql does not accept it`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // `POST /v1/enrich`: request fields, start body and status counters.
+  const enrichRequest = parseOpenApiSchema(openapiSource, "EnrichRequest");
+  const acceptedEnrichFields = derivePayloadFields(serverSource, ["startEnrichment", "normalizeTargetSourceUris"]);
+  if (enrichRequest && acceptedEnrichFields.size > 0) {
+    const canonical = new Set([...acceptedEnrichFields].map((field) => ENRICH_FIELD_ALIASES[field] ?? field));
+    const documented = new Set(enrichRequest.properties.keys());
+    for (const field of documented) {
+      checks += 1;
+      if (!canonical.has(field)) {
+        failures.push(`openapi: EnrichRequest documents "${field}" but POST /v1/enrich does not accept it`);
+      }
+    }
+    for (const field of canonical) {
+      checks += 1;
+      if (!documented.has(field)) {
+        failures.push(`openapi: POST /v1/enrich accepts "${field}" but EnrichRequest does not document it`);
+      }
+    }
+  }
+
+  const enrichStarted = parseOpenApiSchema(openapiSource, "EnrichStarted");
+  const startBodyKeys = deriveEnrichStartBodyKeys(serverSource);
+  if (enrichStarted && startBodyKeys.size > 0) {
+    const documented = new Set(enrichStarted.properties.keys());
+    for (const key of startBodyKeys) {
+      checks += 1;
+      if (!documented.has(key)) {
+        failures.push(`openapi: POST /v1/enrich returns "${key}" but components.schemas.EnrichStarted does not document it`);
+      }
+    }
+    for (const key of documented) {
+      checks += 1;
+      if (!startBodyKeys.has(key)) {
+        failures.push(`openapi: EnrichStarted documents "${key}" but POST /v1/enrich never returns it`);
+      }
+    }
+  }
+
+  const enrichStatus = parseOpenApiSchema(openapiSource, "EnrichStatus");
+  const countKeys = deriveEnrichmentCountKeys(serverSource);
+  const countsProperty =
+    enrichStatus && enrichStatus.properties.has("counts")
+      ? parseOpenApiProperty(openapiSource, "EnrichStatus", "counts")
+      : undefined;
+  if (countsProperty && countKeys.size > 0) {
+    const documented = new Set(countsProperty.properties.keys());
+    for (const key of countKeys) {
+      checks += 1;
+      if (!documented.has(key)) {
+        failures.push(
+          `openapi: GET /v1/enrich/status counts.${key} is emitted by server.ts but EnrichStatus.counts does not document it`,
+        );
+        continue;
+      }
+      if (!countsProperty.required) continue;
+      checks += 1;
+      if (!countsProperty.required.has(key)) {
+        failures.push(`openapi: EnrichStatus.counts.${key} is always emitted but not listed as required`);
+      }
+    }
+    for (const key of documented) {
+      checks += 1;
+      if (!countKeys.has(key)) {
+        failures.push(
+          `openapi: EnrichStatus.counts documents "${key}" but GET /v1/enrich/status never emits it`,
+        );
       }
     }
   }

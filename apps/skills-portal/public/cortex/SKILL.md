@@ -459,6 +459,10 @@ never a migration, a re-upload or a re-index. Wave 28 measured all four tiers cl
 **1,776 documents, 280 queries, 0 forbidden hits, 0 provider errors**, with the public model
 roles `Qwen/Qwen3-VL-Reranker-2B` (rerank), `Qwen/Qwen3-VL-Embedding-2B` (2048-d dense
 embeddings) and `jcartu/WARMIND-1017-DUO-FLARE-gb202` (parallel LLM graph ingest, 16×).
+`--cache-off` disables the durable **disk L2** cache, so no vectors survive from one run to the
+next; repeated texts inside a single run are still answered from that run's in-memory **L1**,
+shared across tiers and counted as in-run dedupe (`3,366` L1 hits across the run, `3,362` of
+them in Tier D).
 Composite (5-core) = 100 × mean of the five frozen Wave 27 suite scores, so it stays
 apples-to-apples with `W27F`; the all-suite composite adds the two Wave 28 separation suites.
 Δ is percentage points against Tier A. Receipts:
@@ -514,6 +518,26 @@ escalated 116 (`41.4%`) to at most **3 Heavy LLM calls** on escalated queries on
 
 Downgrading is unsetting a variable. Vectors stay under their `embedder_id`, enrichment keeps
 its claim sets, and the affected arm reports `skipped` — so a later re-upgrade is instant.
+
+### Compared with v1
+
+The ladder above is v2 only, at `standard` scale. The **v1 → v2 comparative proof** runs the
+same model identities on both sides, with a frozen v1 build and a replaceable v2 snapshot:
+
+- `quick` scale (206 documents, 28 tier-ladder queries): v1's product `context` path **53.15**,
+  v1's best plain `search` **79.81**, against v2 Tier A **74.41** → Tier D **87.08**.
+- 60-query bilingual institutional benchmark: naive **48.3%** → v1 search **55.0%** → v2
+  Tier 0 **83.3%** → v2 full **95.0%**, with the step change on the accountability slices —
+  implicit contradiction `0/10 → 10/10`, poisoning & injection `0–1/10 → 10/10`, correct
+  abstentions `0/5 → 5/5`.
+- v1 still wins BEIR `quick` (`78.77` vs `75.03`) by one rank on two of four queries; the
+  published comparison prints that loss beside the four wins. The dedicated BEIR SciFact
+  `standard` closure (**477 docs / 60 queries**) closes it: v2 Tier C **86.65** / Tier D
+  **86.46** vs v1 `search` **82.80** — **+3.66 to +3.85 nDCG@10, +4.2 pp Recall@10** for v2.
+
+Receipts: `evals/v1-comparison/README.md` and `evals/v1-comparison/DIAGNOSTICS.md`. The
+published page is **`/v1-vs-v2`** on the docs site. Never mix a `standard` v2 row into the
+`quick` v1 rows.
 
 ### Progressive onboarding — "Set up Cortex the best way you can"
 

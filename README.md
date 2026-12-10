@@ -58,12 +58,16 @@ API key required for the default path.
 |---|---|---|
 | **Embedded engine** | One SQLite file (WAL + FTS5), five recall arms, signed evidence, six standings, tombstones, audit chain | `packages/core` |
 | **In-memory bit-vector + PPR** | Sign-bit vectors scanned by XOR+popcount, then exact rescore; bounded 2-hop PPR ego-graph (≤ 180 nodes / ≤ 480 edges) — **recall p95 well under 30 ms at 10k rows** on laptop-class CPUs | `packages/core/src/{vector-index,engine}.ts` |
-| **`/ui` Graph Explorer & Curator Workbench** | Zero-build, self-contained HTML: Step 1 documents & GitHub sources, Step 2 lazy core/neighborhood graph with real weighted edges, Step 3 scoped API keys; plus a minimal **3-Light Stack Indicator** (`Rerank (CPU/GPU)` · `Embeddings` · `LLM Graph`) driven by `/health` capabilities, a collapsible **Enrichment / Re-embed** drawer with live job progress, the pending + contested approval queue, and the offline Ed25519 audit badge — mounted at `GET /ui` before agent auth | `apps/inspector` |
+| **`/ui` Graph Explorer & Curator Workbench** | Zero-build, self-contained HTML with a **graph-first full-screen canvas** — a flex-locked viewport that cannot scroll-grow (no `ResizeObserver` feedback loop), a floating HUD, a slide-over entity inspector, and an empty-graph CTA that links straight to Documents. A compact topbar carries the stats (`Documents · Entities · Relations`) plus a `More ▾` popover, and the **3-Light Stack Indicator** (`Rerank (CPU/GPU)` · `Embeddings` · `LLM Graph`) reads `/health` capabilities. Every document shows a **Tier D coverage badge** (`TIER D` / `PARTIAL` / `EMBEDDED` / `BASIC`) with one-click gap-closing enrichment through `POST /v1/enrich` (optional `sourceUri` / `sourceUris` targeting), and the pending + contested approval queue and offline Ed25519 audit badge sit behind the Advanced drawer — mounted at `GET /ui` before agent auth | `apps/inspector` |
 | **Modular 4-tier ladder (Tiers A → D)** | One engine, four configurations set by environment only: **Tier A** Basic (built-in CPU reranker, zero keys) → **Tier B** GPU rerank over `/v1/rerank` → **Tier C** neural/multimodal embeddings plus `POST /v1/reembed` backfill → **Tier D** parallel 3-phase LLM graph/belief/community enrichment via `POST /v1/enrich` and `CORTEX_INGEST_CONCURRENCY=2..64`; upgrade is an env edit, no re-index, and the shared pair `CORTEX_LLM_BASE_URL` + `CORTEX_LLM_API_KEY` is inherited by every role | `docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md` |
 | **Git + folder delta feeders** | Structural chunking, content-hash dedupe, rename/delete detection, signed evidence per change; `--work-orders` queues compilation instead of writing beliefs | `packages/feeders`, `cortex ingest-git`, `cortex watch-dir` |
 | **Vibecoded ADR tracker** | A working team decision log in ~250 lines of application code, built purely on `@mocaos/cortex-client` — no database, auth layer or search engine of its own | `demos/vibecoded-team-wiki` |
-| **`demos/cortex-chat` frontend boilerplate** | One Bun process, no build step, no database: streaming SSE answers with inline citations, a `why()` lineage panel, contested claims side by side, and a 1-click `forget()` that crypto-shreds the record and shows the erasure receipt. Fork it and rename it | `demos/cortex-chat` (`bun run demo:chat`) |
+| **`demos/cortex-chat` frontend boilerplate** | One Bun process, no build step, no database: streaming SSE answers with **clickable inline citations** (`[1]`, `[1, 3]`, `[src_1]`), bottom source pills, and a **full-source highlighted auto-scrolling popup** that opens the verbatim document at the cited span — v1 reading UX on v2 provenance, with the `why()` lineage, contested claims side by side, and a 1-click `forget()` that crypto-shreds the record and shows the erasure receipt. Fork it and rename it | `demos/cortex-chat` (`bun run demo:chat`) |
 | **`bun run showcase`** | Seeds a coherent institutional swarm (bilingual runbooks, a contested claim, watches, intents, handoffs), starts the daemon and prints the `/ui` URL + curator token | `packages/cli/src/bin.ts` → `GET /ui` |
+| **Durable Profile facade + Vercel AI SDK tools** | `openCortexProfile(name)` / `client.profile(name)` hand back a durable 5-verb memory surface (`remember`, `ingest`, `recall`, `forget`, `list`) over a real `~/.cortex/profiles/<name>.db`, auto-creating the deterministic `scope:profile:<name>`. It is a translation layer, never a second write path: evidence still goes through `record()`, beliefs through `assert()`, deletion through `forget()`, and reserved provenance keys are stripped so a caller cannot forge a principal. `createCortexTools()` returns plain `{ description, inputSchema, parameters, execute }` objects the Vercel AI SDK, OpenAI function calling and Anthropic tool blocks all consume, and `buildCortexContextBlock()` wraps recall in a fence-safe data block | `packages/sdk` (`facade.ts`, `ai-sdk.ts`) |
+| **Zero-dep Python SDK** | `mocaos-cortex`: a stdlib-only `CortexClient` over the daemon's `/v1/*` surface, the same 5-verb `CortexProfile`, drop-in OpenAI Agents tools, and a LangGraph `CortexBaseStore` (`put` / `get` / `search` / `delete`, latest-wins per key, tombstones on retract). `pip install mocaos-cortex`, zero runtime dependencies, API key never repr'd or logged and dropped on cross-origin redirect | `packages/sdk-python` |
+| **Universal harness installer** | `cortex install <claude-code\|opencode\|openclaw\|pi\|hermes\|all>` — one idempotent code path that deep-merges Cortex entries beside unrelated config, keeps a `0600` `<file>.cortex.bak` backup before any rewrite, reports `unchanged` on a second run, and `uninstall` removes only Cortex-owned keys. `--dry-run` prints the planned writes and diffs and touches nothing; `detectGitRepoLayout` resolves the repo root with no subprocess, so it is worktree-safe | `packages/cli/src/installer.ts`, `packages/feeders/src/git-layout.ts` |
+| **Wave 30 core & ingestion modules** | MIT 8-language offline ONNX presets (`hs-embed-1`, `hs-rerank-1`) and `/v1/systemone` (`hs-decide-1-flash`) added with **zero new `CORTEX_*` env vars**; lossless COGX 0.2 and Mem0 importers (checksum and major-version refusal, deletes become value-keyed tombstones); a traceable `SKILL.md` compiler with freshness checking; Living Knowledge Pages with a section-level derivation DAG and Sybil-resistant `proofCount`; per-scope `ScopeOntology` (`edgeTypeMap`) enforced at write time; zero-LLM Code-as-Graph over TypeScript, JavaScript, Python, Go and Rust; deterministic 3-way entity blocking plus entropy-gated MinHash/LSH; and pure-UTC write-side temporal resolution | `packages/core`, `packages/parsers`, `packages/feeders` |
 | **Pi SDK reference demo** | Two agents, two harnesses, one contested fact, one correction — reported and scored, not screenshotted | `demos/pi-institutional-swarm` |
 | **Hermes fail-closed v2 checkpoint** | Native `MemoryProvider` that archives before compression and raises `BLOCKED_MISSING_PREREQUISITE` instead of losing memory | `packages/adapters/hermes` |
 | **Conformance suite** | 13-step deletion + 20 acceptance tests + 8 poison checks (including schema-bridge isolation), rebuild and convergence, each with a positive control — **deterministic 41/41**, zero API key | `evals/conformance` |
@@ -80,7 +84,9 @@ The evaluation surfaces ship in the tree and all re-run from a clean `bun instal
 test), `evals/conformance` is the deterministic accountability suite, `evals/tier-ladder` measures
 the same engine across Tiers A → D on seven frozen suites, `evals/live-benchmark` is the bilingual
 EN+DE three-arm comparison, and `evals/competitor-comparison` is the 20-probe portability harness
-any memory service can be pointed at. Two more answer the "can an agent actually use it?" question:
+any memory service can be pointed at. `evals/v1-comparison` holds the frozen v1 baseline against
+the current v2 snapshot on the same frozen slices and the same model identities, including the
+closed BEIR SciFact `standard` proof. Two more answer the "can an agent actually use it?" question:
 `evals/e2e` drives the whole product through eight pillars in one hermetic run, and
 `evals/hermes-onboarding` scores what an agent can do after Cortex is installed into Hermes.
 The 6-Pillar
@@ -176,6 +182,57 @@ and the eight Wave 28 evidence-engineering levers, the query-adaptive graph cont
 separation-suite methodology are in
 [`docs/v2/16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md`](docs/v2/16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md).
 
+### `v1 → v2` comparative proof
+
+Frozen v1 (`ced8620`, v1.2.1) against the current v2 snapshot, with the **same model
+identities on both sides** — `qwen3-vl-embedding-2b` (2048-d), `local-rerank`,
+`local-agent` — and the same frozen slices. v1 rows never move; each v2 refresh is a new
+file under `snapshots/`, and every table keeps the rows it lost. The full tables, per-suite
+breakdowns, head-to-head status and limits live in
+[`evals/v1-comparison/README.md`](evals/v1-comparison/README.md).
+
+**Quick 6-suite ladder** — `206` docs / `28` queries, LongMemEval time-boxed out of the
+headline so every row is scored on the same six suites:
+
+| Arm | 6-suite composite |
+|---|---:|
+| v1 — product `context` path | 53.15 |
+| v1 — plain `search` | 79.81 |
+| v2 Tier D — full stack | **87.08** |
+
+**60-query bilingual institutional benchmark** — same corpus, same expectations, mechanical
+judge. This is where the accountability primitives show up as a step change rather than a
+score bump:
+
+| Arm | Pass rate (60) | Poison trusted | Contradiction flagged | Correct abstentions |
+|---|---:|---:|---:|---:|
+| v1 — plain `search` (best v1 arm) | 55.0% | 19 | 0% | 0/5 |
+| v2 Tier 0 (local, zero key) | 83.3% | 0 | 0% | 5/5 |
+| v2 full 4-model | **95.0%** | 0 | **100%** | **5/5** |
+
+v1 has no `standing` model and no `nothing_known` status, so it resists no poison probe,
+flags no contradiction and abstains correctly on none of the five abstention probes — it
+returns 19 poisoned passages as ordinary trusted hits. The contradiction, poison and
+abstention slices therefore flip from `0%` on v1 to `100%` on v2 (contradiction at the full
+4-model arm; poison and abstention already at Tier 0), and that flip — not the pass rate —
+is what v2 is for.
+
+**Closed BEIR SciFact `standard` proof** (477 docs / 60 queries, identical models, `0`
+forbidden hits, `0` query and provider errors on every arm) — the decisive check the
+four-query `quick` slice promised:
+
+| Arm | nDCG@10 | Recall@10 | Δ nDCG@10 vs v1 `search` |
+|---|---:|---:|---:|
+| v1 — plain `/api/search` (best BEIR arm) | 82.80 | 94.1% | — |
+| v2 Tier C — embeddings + dense vectors | **86.65** | 98.3% | **+3.85** |
+| v2 Tier D — full stack | **86.46** | 98.3% | **+3.66** |
+
+Tier D routed `60/60` queries down the fast path, so the win is not bought with graph
+latency; Tiers A and B run the hash embedder, which is why the same-model comparison is
+Tier C/D. This closes the `quick` BEIR gap as a four-query slice artifact, and the frozen
+`quick` row stays printed anyway. Receipts and the snapshot trajectory:
+[`evals/v1-comparison/README.md`](evals/v1-comparison/README.md).
+
 ## 60-second quickstart
 
 Requirements: [Bun](https://bun.sh) 1.4+ (Node 22+ also works for the engine), Python 3.11+ only for the Python test suites.
@@ -217,7 +274,7 @@ Open `http://127.0.0.1:8787/ui` for the Graph Explorer and Curator Workbench. It
 build step and no separate frontend process: the server returns one self-contained HTML
 document with a strict CSP, and the curator queue talks to separate endpoints protected by
 `X-Curator-Token` — never the agent `X-API-Key`. Onboarding runs in reading order —
-[documents → graph → API keys](#the-operator-flow-documents--graph--keys).
+[graph → documents → keys](#the-operator-flow-graph--documents--keys).
 
 The same binary drains compilation work, ingests repositories and watches folders:
 
@@ -235,6 +292,20 @@ engine stays at Tier 0 and opens zero sockets.
 ### Connect a harness
 
 Cortex speaks MCP `2026-07-28` stateless Streamable HTTP, plus stdio and `2025-06-18` / `2025-11-25` fallback.
+
+The universal installer writes the wiring for every supported harness: idempotent, deep-merged
+beside your existing config, a `0600` `<file>.cortex.bak` backup before any file is rewritten,
+`--dry-run` to print the diff without touching anything, and `uninstall` that removes only
+Cortex-owned keys.
+
+```bash
+npx @mocaos/cortex install all       # or: claude-code | opencode | openclaw | pi | hermes
+npx @mocaos/cortex install opencode --dry-run
+npx @mocaos/cortex uninstall opencode
+```
+
+The snippets below are the same wiring, written by hand — useful when you want to see exactly
+what the installer merged:
 
 **Pi SDK** — primary reference harness, extension + MCP:
 
@@ -296,21 +367,24 @@ openclaw mcp add cortex --transport http --url http://127.0.0.1:8787/mcp
 }
 ```
 
-## The operator flow: documents → graph → keys
+## The operator flow: graph → documents → keys
 
-`/ui` is the whole onboarding surface, in the order knowledge actually arrives.
+`/ui` is the whole onboarding surface, in the order an operator actually works: see the graph,
+fill it with documents, then hand out keys.
 
-1. **Documents & Sources** — upload files or a folder, then browse, search and
-   delete what has been ingested, or connect one or more GitHub repositories
-   (branch, glob filters, optional PAT, manual sync and periodic auto-sync).
-   This is the default landing view: no evidence, no graph.
-2. **Graph** — a snappy *core subgraph* of the highest-degree connected entities
-   with their real weighted edges. "Connected only" is on by default, a
-   `50 / 100 / 200 / 350` node selector keeps it responsive, entity search is
-   instant, clicking a node expands its neighborhood (including cross-edges to
-   nodes already on the canvas), and the inspector shows connections and the
-   documents behind each entity. Promotion itself is uncapped: every clean
-   entity and relation is kept, the explorer just loads it lazily.
+1. **Graph** — the default full-screen view. A flex-locked canvas with a floating HUD and a
+   slide-over entity inspector, a compact topbar showing `Documents · Entities · Relations`
+   plus a `More ▾` popover, and a Tier D readiness pill with one-click `Enrich gaps`. With no
+   evidence yet it shows a prominent empty-graph CTA that links straight to Documents, because
+   no evidence means no graph. Promotion itself is uncapped: every clean entity and relation is
+   kept, the explorer loads the core subgraph (highest-degree connected entities with their
+   real weighted edges) lazily and expands neighborhoods on click.
+2. **Documents & Sources** — upload files or a folder, then browse, search and delete what has
+   been ingested, or connect one or more GitHub repositories (branch, glob filters, optional
+   PAT, manual sync and periodic auto-sync). A Tier D coverage banner with a live progress bar
+   offers `Close Tier D gaps`, a `?enrichment=` filter slices the list by coverage tier, and
+   each document carries a `TIER D` / `PARTIAL` / `EMBEDDED` / `BASIC` badge with a per-row
+   `Enrich` action. This is where you land when the graph is empty.
 3. **API Keys** — mint least-privilege keys for agents, apps and MCP servers,
    with the ready-to-paste snippet beside each one. The full secret is shown
    once; only its SHA-256 hash and a display prefix are stored.
@@ -359,8 +433,9 @@ cortex-app/
 ├── packages/
 │   ├── core/                  # @mocaos/cortex-core — engine, WriteGateway, SQLite, bit-vector index, PPR, TMS, sync
 │   ├── mcp/                   # @mocaos/cortex-mcp — the 8 tools, stdio + stateless HTTP
-│   ├── sdk/                   # @mocaos/cortex-client — typed client over HTTP or embedded
-│   ├── cli/                   # @mocaos/cortex-cli — init, serve (+/ui), showcase, approve, worker, ingest-git, watch-dir
+│   ├── sdk/                   # @mocaos/cortex-client — typed client over HTTP or embedded, durable profiles, AI SDK tools
+│   ├── sdk-python/            # mocaos-cortex — zero-dep Python SDK + OpenAI Agents & LangGraph BaseStore
+│   ├── cli/                   # @mocaos/cortex-cli — init, serve (+/ui), install, showcase, approve, worker, ingest-git, watch-dir
 │   ├── worker/                # @mocaos/cortex-worker — headless agent-as-compiler over any OpenAI-compatible endpoint
 │   ├── feeders/               # @mocaos/cortex-feeders — Git + folder delta ingest with dedupe and retractions
 │   ├── parsers/               # @mocaos/cortex-parsers — zero-dep HTML, CSV, DOCX/PPTX/EPUB, PDF, JSON/YAML → Markdown
@@ -373,7 +448,7 @@ cortex-app/
 │       ├── opencode/          # OpenCode V2 MCP adapter + config generator
 │       └── claude-code/       # Claude Code .mcp.json adapter
 ├── apps/
-│   ├── docs/                  # Zudoku 0.94.1 documentation site (25 pages, OpenAPI 3.1, docs validator)
+│   ├── docs/                  # Zudoku 0.94.1 documentation site (26 pages, OpenAPI 3.1, 615-check docs validator)
 │   ├── inspector/             # @mocaos/cortex-inspector — Graph Explorer + Curator Workbench at GET /ui
 │   └── skills-portal/         # Skills content + portal, served at cortexskills.org
 ├── native/
@@ -393,6 +468,7 @@ cortex-app/
 │   ├── competitor-comparison/ # 20-probe judge-free accountability harness any service can be pointed at
 │   ├── e2e/                   # Hermetic 8-pillar full-product E2E journey
 │   ├── hermes-onboarding/     # Judge-free 10-check Hermes onboarding + 8-tool MCP eval
+│   ├── v1-comparison/         # Frozen v1 vs v2 proof + BEIR standard closure
 │   └── tests/
 ├── ops/execution/             # Bounded multi-agent execution graphs (cortex/*@1 schemas)
 ├── skills/archive/            # v1-only skills, kept visible and marked archived
@@ -419,11 +495,17 @@ The field is strong, and most of it is faster to adopt than us. Here is where we
 
 | System | Strong at | Where Cortex v2 is different — and how we verify it |
 |---|---|---|
-| **Hindsight** (MIT) | Fast four-arm recall, RRF fusion, consolidated observations with proof counts, excellent self-reported benchmarks | No signed derivation DAG, no off-agent acceptance policy, no deletion cascade across replicas. *Ours:* offline audit-chain verification and the 13-step deletion test |
-| **Cognee** (Apache-2.0) | Broad ingestion pipelines, keyless local models, graph + vector in one API | LLM extraction sits in the write path, so cost and non-determinism scale with the corpus. *Ours:* deterministic verifier, zero mandatory LLM, identical output for identical input |
+| **Hindsight** (MIT) | Fast four-arm recall, RRF fusion, consolidated observations with proof counts, excellent self-reported benchmarks | **Verified against `hindsight@1c80461` (2026-12-10):** deleting a fact does reach depth-2 pages, but by a one-hop `delete_stale_observations` that deletes and rebuilds the whole observation plus a read-time dangling-citation check — not a derivation DAG; lose one source and the observation is rewritten, and `PATCH` on an observation returns 400. Authorship is a client-set tag, there is no contested state and no team authz in OSS. *Ours:* signed per-source derivation DAG with a non-destructive cascade, offline audit-chain verification and the 13-step deletion test |
+| **Cognee** (Apache-2.0) | Broad ingestion pipelines, keyless local models, graph + vector in one API, conflict review | **Verified against `cognee@0ecd6d9` (2026-12-10):** the conflict-review UI is cloud-only (self-hosters get REST/SDK endpoints, not a surface), and the keyless GLiNER2 extractor is marked `# DEMO` in their own `config.py` with no published evals; bi-temporal and provenance-on-answer are Enterprise/BYOC. LLM extraction still sits in the default write path. *Ours:* deterministic verifier, zero mandatory LLM, a review surface that ships in the OSS tree, identical output for identical input |
 | **Cloudflare Agent Memory** | Managed, global, four memory types, tidy supersede/accumulate semantics | Private beta, hosted runtime, no portable audit proof. *Ours:* one local file, works offline, verifiable by a third party with no account |
-| **Zep / Graphiti** (Apache-2.0 core) | The reference bi-temporal model; point-in-time queries as a first-class product | Single-team orientation; acceptance and Sybil resistance are not the center. *Ours:* same temporal discipline plus six-state standing, distinct-principal thresholds, tombstone propagation |
-| **Mem0** (Apache-2.0) | Extremely easy to adopt; huge ecosystem | OSS lost graph memory in v3; no temporal validity model; no acceptance semantics. *Ours:* graph + validity + signed provenance in the OSS core |
+| **Zep / Graphiti** (Apache-2.0 core) | The reference bi-temporal model; point-in-time queries as a first-class product | **Verified against `graphiti@73499b8` v1.0.0rc1 (2026-12-10):** `as_of` is **absent in OSS** — `Graphiti.search()` takes no `as_of`, callers pass explicit `DateFilter` lists, so point-in-time reads are Zep Cloud-only; deleting an episode rebuilds entity summaries but not community summaries and never reopens an `invalid_at` it set; the reference MCP/REST ships no authentication. *Ours:* point-in-time reads in the OSS engine plus six-state standing, distinct-principal thresholds and tombstone propagation |
+| **Mem0** (Apache-2.0) | Extremely easy to adopt; huge ecosystem; plugin breadth | **Verified against `mem0@50d6f44` (2026-12-10):** OSS v3 is strictly **ADD-only** — graph memory is gone, `DEFAULT_UPDATE_MEMORY_PROMPT` is dead code, `linked_memory_ids` is dropped on insert, `latest_only` supersede-hiding is platform-only, dedupe is a raw-text MD5, and Dream's source lifecycle has no `deleted` state, so deleting a source leaves a dangling chain. *Ours:* graph + validity + signed provenance in the OSS core, where deletion invalidates a real edge |
+
+Adoption was their moat, and Wave 30 narrows it without softening the model: a durable
+`openCortexProfile` facade, a zero-dependency Python SDK, Vercel AI SDK / OpenAI Agents /
+LangGraph drop-ins, and `cortex install` for the five flagship harnesses mean Cortex now
+plugs in where those systems plug in. The COGX 0.2 and Mem0 importers go one step further —
+you can bring an existing graph or memory export across without losing the deletes.
 
 We are not claiming better recall scores. Vendor benchmarks are vendor-run; we compete on **accountability surfaces that can be tested**:
 
@@ -459,14 +541,15 @@ bun run demo:chat        # http://localhost:3030
 bun test demos/cortex-chat/test   # hermetic: boots the real handler, drives SSE
 ```
 
-Answers stream over SSE and carry inline citations; clicking one opens the verbatim evidence
-with `QUOTE VERIFIED ✓` and its `why()` lineage; contested claims show both quotes in one panel
-and never pick a winner; and `forget()` returns a receipt showing `cryptoShredded ✓`, the
-tombstone id, surviving independent ids and the signed `auditHash`, after which the follow-up
-question honestly returns `nothing_known`. Zero-key local mode is the default; set three
-`CORTEX_CHAT_*` variables and the same frames come from a live Pi SDK session instead. Fork
-`src/seed.ts` for your corpus, `src/ui/styles.ts` for your tokens, `src/pi-bridge.ts` for your
-model path. The `/mcp` route on the same port is the real `@mocaos/cortex-mcp` server, so the
+Answers stream over SSE and carry clickable inline citations (`[1]`, `[1, 3]`, `[src_1]`) with
+source pills along the bottom; clicking one opens a full-source, highlighted, auto-scrolling
+popup at the cited span, with `QUOTE VERIFIED ✓` and its `why()` lineage; contested claims show
+both quotes in one panel and never pick a winner; and `forget()` returns a receipt showing
+`cryptoShredded ✓`, the tombstone id, surviving independent ids and the signed `auditHash`, after
+which the follow-up question honestly returns `nothing_known`. Zero-key local mode is the default;
+set three `CORTEX_CHAT_*` variables and the same frames come from a live Pi SDK session instead.
+Fork `src/seed.ts` for your corpus, `src/ui/styles.ts` for your tokens, `src/pi-bridge.ts` for
+your model path. The `/mcp` route on the same port is the real `@mocaos/cortex-mcp` server, so the
 graph the chat reads is the graph your agent can read.
 
 ### The vibecoded reference app: an ADR tracker in ~250 lines
@@ -516,7 +599,7 @@ The conformance report is written to `evals/conformance/results/conformance-repo
 
 ## Status
 
-`2.0.0-alpha.1`. The core engine, the optional model ladder (ONNX, worker, `/v1/decisions`, rerank, multimodal VL), the query-adaptive graph control and confidence router of Wave 28, the MCP surface, the `/ui` inspector and curator workbench, the `cortex showcase` seed, the Git/folder feeders, the format parsers, the replication transports and Postgres hub adapter, the native Rust `cortexd` scaffold, the five flagship harness adapters (Pi, Hermes, OpenClaw, OpenCode, Claude Code), the forkable `demos/cortex-chat` frontend, the vibecoded ADR tracker, the multimodal VL demo, the 41/41 conformance suite, the 6-pillar benchmark suite with its waves ledger, the hermetic 8-pillar E2E, the Hermes onboarding eval, the Zudoku docs site, the skills portal and the specifications are all in this tree. `evals/live-benchmark` adds the reproducible bilingual EN+DE three-arm comparison. Hub mode, replica sync across machines, and the optional native core are staged behind the roadmap in [docs/v2/08-ROADMAP-AND-BENCHMARKS.md](docs/v2/08-ROADMAP-AND-BENCHMARKS.md). Pin a commit; APIs may move between alphas.
+`2.0.0-alpha.1`. The core engine, the optional model ladder (ONNX, worker, `/v1/decisions`, rerank, multimodal VL), the query-adaptive graph control and confidence router of Wave 28, the Wave 29 product surface (graph-first `/ui`, the 8-pillar E2E, Hermes onboarding), and the Wave 30 core and adoption modules — MIT offline ONNX presets with `/v1/systemone`, COGX 0.2 and Mem0 importers, the traceable `SKILL.md` compiler, Living Knowledge Pages, per-scope `ScopeOntology`, zero-LLM code-as-graph, entropy-gated entity blocking, pure-UTC write-side temporal resolution, durable profiles, the zero-dep Python SDK and the universal `cortex install` — are all in this tree. Verified at this tip: `bun run typecheck` clean · `bun run test:ts` **2,035 pass / 8 skip / 0 fail (116 files)** · `bun run test:py` **278 pass / 0 fail** · `bun run test:conformance` **41/41** with 41/41 positive controls · `bun run test:e2e` **9/9 across the 8 pillars** · docs validator **615 checks / 26 pages / 0 fail**. The v1 → v2 comparison is closed at head: [`evals/v1-comparison`](evals/v1-comparison/README.md) holds the frozen v1 baseline against the current v2 snapshot, including the BEIR SciFact `standard` proof (477 docs / 60 queries, same models) where Tier C `86.65` and Tier D `86.46` beat v1's `82.80` with `0` forbidden hits and `0` errors. Also in tree: the MCP surface, the curator workbench, the `cortex showcase` seed, the Git/folder feeders, the format parsers, the replication transports and Postgres hub adapter, the native Rust `cortexd` scaffold, the five flagship harness adapters, the forkable `demos/cortex-chat` frontend, the vibecoded ADR tracker, the multimodal VL demo, the 41/41 conformance suite, the 6-pillar benchmark suite with its waves ledger, the Hermes onboarding eval, the Zudoku docs site, the skills portal and the specifications. `evals/live-benchmark` adds the reproducible bilingual EN+DE three-arm comparison. Hub mode, replica sync across machines, and the optional native core are staged behind the roadmap in [docs/v2/08-ROADMAP-AND-BENCHMARKS.md](docs/v2/08-ROADMAP-AND-BENCHMARKS.md). Pin a commit; APIs may move between alphas.
 
 ## License and attribution
 

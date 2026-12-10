@@ -80,11 +80,38 @@ credential.
 
 ## Documents
 
-`GET /v1/documents?scope=&q=&sourceType=&limit=&offset=` groups active evidence by
-`source_uri` and returns real documents — `sourceUri`, `filename`, `title`,
-`sourceType` (`upload` | `github` | `api`), `format`, `chunkCount`, `totalBytes`
-and `recordedAt` — with `total`, `offset` and `limit` for paging. `limit` defaults
-to 50 and is capped at 200.
+`GET /v1/documents?scope=&q=&sourceType=&enrichment=&limit=&offset=` groups active
+evidence by `source_uri` and returns real documents — `sourceUri`, `filename`,
+`title`, `sourceType` (`upload` | `github` | `api`), `format`, `chunkCount`,
+`totalBytes` and `recordedAt` — with `total`, `offset` and `limit` for paging.
+`limit` defaults to 50 and is capped at 200.
+
+Each row also carries its Tier D state: `embeddedChunks` (active chunks with a
+non-hash dense vector), `enrichedChunks` (active chunks with an up-to-date
+`enrichment_state` row at their current `content_hash`), `enrichmentStatus`,
+`lastEnrichedAt` and `enrichmentModel`. `enrichmentStatus` is derived from the two
+counters, exactly as the engine classifies it:
+
+| `enrichmentStatus` | Meaning |
+| --- | --- |
+| `tier_d` | Every active chunk is LLM-enriched (`chunkCount > 0 && enrichedChunks >= chunkCount`) |
+| `partial` | At least one, but not all, active chunks are LLM-enriched |
+| `embedded` | Zero chunks LLM-enriched; every active chunk carries a non-hash dense vector |
+| `basic` | Zero chunks LLM-enriched and fewer than all chunks embedded — Tier A/B structural Auto-KG + FTS5, including documents still awaiting vector backfill |
+
+The response also carries `coverage`, a scope-wide block (`totalDocuments`,
+`tierDDocuments`, `partialDocuments`, `embeddedDocuments`, `basicDocuments`,
+`unenrichedDocuments`, `totalChunks`, `embeddedChunks`, `enrichedChunks`,
+`unenrichedChunks`, `graphComplete`). It always describes the whole scope, never
+the requested page or filter. `graphComplete` is `true` only when the scope has at
+least one active, non-expired chunk and every such chunk has an up-to-date
+`enrichment_state` row at its current `content_hash` — a scope enriched earlier stays `true` if the
+ingest model is later switched off, and a fresh Tier A–C scope reports `false`.
+
+`enrichment` filters the page (the parameter alias is `tier`): `all` (default),
+`tier_d` / `enriched`, `unenriched` / `gaps`, `partial`, `embedded` and `basic`.
+"Needs Tier D" is therefore a query rather than a client-side scan. Unknown values
+are ignored, never an error.
 
 `DELETE /v1/documents` takes `{ "sourceUri": "upload://handbook.md", "reason"?: "…" }`
 and retracts every active chunk of that document through `forgetBySourcePrefix`,
@@ -176,26 +203,36 @@ answer `202` with a `jobId`; the graph stays readable while they run.
 - `POST /v1/enrich` starts the LLM graph path: typed entities and relations,
   quote-verified beliefs and community summaries, extracted by `concurrency`
   parallel calls. Body: optional `scope`, `mode` (`full` | `communities`),
-  `concurrency` (1–64), `chunksPerCall` (1–4), `maxChunks`, `extractBeliefs`.
-  Without an ingest model the answer is `503 llm_ingestion_not_configured` naming
-  `CORTEX_LLM_BASE_URL` and `CORTEX_INGEST_MODEL`.
+  `concurrency` (1–64), `chunksPerCall` (1–4), `maxChunks`, `extractBeliefs`,
+  and the targeting pair `sourceUri` (one document) / `sourceUris` (trimmed,
+  deduplicated, at most 200 — more than that is `400 invalid_request`).
+  Omitting both targets runs the scope-wide incremental pass — the body `/ui`'s
+  one-click gap buttons send as `{ scopeId }`; passing `sourceUri` is what the
+  per-document `Enrich` row button sends as `{ scopeId, sourceUri }`. Without an ingest model the answer is
+  `503 llm_ingestion_not_configured` naming `CORTEX_LLM_BASE_URL` and
+  `CORTEX_INGEST_MODEL`.
 - `POST /v1/reembed` walks the stored evidence of a scope and writes vectors
   beside the existing rows. Body: optional `scope`, `concurrency` (1–64),
   `batchSize` (1–128, default 32) and `force`.
 
-Both jobs are idempotent and resumable. Enrichment tracks work per
-`(evidence, content_hash, model)`, so a re-run after a crash or a model change
-processes only new or changed chunks; a backfill skips rows that already carry a
-vector for the current `embedder_id` unless `force` is set. A second start call
-for a scope that already has a running job re-attaches and returns
-`alreadyRunning: true` instead of opening a parallel job.
+Both jobs are idempotent and resumable. Enrichment skips a chunk when
+`enrichment_state` already records its `(evidence_id, content_hash)` pair, so a
+re-run after a crash or an edit processes only new or changed chunks and counts
+the rest `skipped`; unchanged chunks are never re-billed, while an edited document
+with a new `content_hash` re-queues automatically (a model swap alone does not
+re-queue unchanged text). A backfill skips rows that already carry a vector for
+the current `embedder_id` unless `force` is set. A second start call for a scope
+that already has a running job re-attaches and returns `alreadyRunning: true`
+instead of opening a parallel job.
 
 `GET /v1/enrich/status` and `GET /v1/reembed/status` take an optional `jobId`
 (else the most recent job, optionally filtered by `scope`) and return `status`
 (`running` | `completed` | `failed`), the latest `progress` snapshot, `error`
 when failed and the job record. The enrichment status also carries live `counts`
-(`entities`, `relations`, `communitySummaries`) so a caller can watch the graph
-fill up.
+(`entities`, `relations`, `communitySummaries`, plus the coverage counters
+`activeEvidence`, `enrichedEvidence`, `unenrichedEvidence` and `graphComplete`) so
+a caller can watch the graph fill up. `job.sourceUris` echoes the target list of a
+targeted run, and a re-attach response for a targeted job reports it too.
 
 Starting a job is the `ingest` role (`cortex_in_`); polling is the `read` role
 (`cortex_ro_`). `CORTEX_AUTO_ENRICH=on` fires the enrichment job automatically

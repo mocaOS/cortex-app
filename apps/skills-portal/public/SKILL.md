@@ -1,7 +1,7 @@
 ---
 name: cortex-skills
 version: "2.0.0"
-description: Root skill — the entry point for AI agents building on Cortex v2, with the capability map, the eight core MCP tools, exact install lines for five harnesses, and the index of every sub-skill.
+description: Root skill — the entry point for AI agents building on Cortex v2, with the capability map, the eight core MCP tools, exact install lines for five harnesses, the verified 4-tier ladder (A→D) with its v1 comparison, and the index of every sub-skill.
 category: core
 status: active
 license: Apache-2.0
@@ -103,6 +103,65 @@ codes — including `tombstone_blocked`, `citations_unresolved`, `cross_scope_pa
 only on the daemon's legacy 12-tool `/mcp` or behind curator-only REST routes. Full
 schemas, transports, scoped `X-API-Key` headers, and per-harness configs:
 `cortexskills.org/mcp/SKILL.md`.
+
+## Tiers and the measured ladder
+
+Four tiers, one engine, one SQLite schema, five retrieval arms, one `WriteGateway`. A tier
+change is an environment edit — never a migration, a re-upload or a re-index.
+
+**Scale: `standard`** — the table below is the clean uncached run
+(`--scale standard --cache-off --rerank-prefix`) on **1,776 documents, 280 queries, 7 frozen
+suites, 0 forbidden hits, 0 provider errors**. `--cache-off` disables the durable **disk L2**
+cache, so no vectors survive from one run to the next; repeated texts inside one run are still
+answered from that run's in-memory **L1**, which is shared across tiers and counted as in-run
+dedupe (`3,366` L1 hits across the run, `3,362` of them in Tier D). Composite (5-core) = 100 ×
+mean of the five frozen Wave 27 suites; the all-suite composite adds the two Wave 28 separation
+suites.
+
+| Tier | You add | 5-core composite | All suites | Δ vs A | Query p50 / p95 |
+|---|---|---|---|---|---|
+| **A** Basic | nothing — CPU rerank, 0 keys, 0 sockets | **71.37** | 67.46 | 0.00 pts | 32.8 / 177.9 ms |
+| **B** Improved | a GPU reranker | **76.70** | 69.80 | +5.33 pts | 675.3 / 2146.1 ms |
+| **C** Embeddings | + dense neural vectors | **88.95** | 80.66 | +17.58 pts | 567.6 / 1332.3 ms |
+| **D** Full stack | + 16× parallel LLM graph ingest | **91.07** | 85.00 | +19.70 pts | 1085.2 / 3814.8 ms |
+
+**The multi-hop separation is where Tier D earns its cost.** On `musique_2wiki`,
+`multihop_hidden_bridge` and `crossdoc_synthesis` — the suites that need traversal and
+cross-document synthesis — Tier D scores **77.12** against Tier C's **67.00**: **+10.12 pp**,
+**1.151× C**. The 5-core headline moves only **+2.12** points, so sell Tier D on multi-hop and
+graph structure, never on a headline. `multihop_hidden_bridge` and `crossdoc_synthesis` are
+Cortex-authored Wave 28 separation suites, not external vendor claims.
+
+**Progressive onboarding — "set up Cortex the best way you can".** Never block the first
+upload on a model:
+
+1. **Probe** `GET /health` for `capabilities.tier` and the three lights, then `GET
+   {base}/v1/models` on every OpenAI-compatible endpoint the machine can reach (`{base}` is
+   the provider endpoint origin from `CORTEX_LLM_BASE_URL`, e.g. `http://localhost:4000/v1`).
+2. **Upload immediately on Tier A** (`/ui → Documents`, `cortex ingest-file`,
+   `cortex watch-dir`) — zero keys, zero sockets, signed and searchable in the same minute.
+3. **Configure the highest rung that probes clean**, run `POST /v1/reembed` when an embedding
+   model appears, leave `POST /v1/enrich` in the background — or stay on Tier A and say so.
+   Upgrading never re-uploads.
+
+Full per-suite, per-hop, router and τ tables: `/cortex/SKILL.md` and
+`evals/tier-ladder/results/tier-comparison.md`.
+
+## Compared with v1
+
+The v1 → v2 comparison runs the **same model identities on both sides** (qwen3 embedder,
+`local-rerank` cross-encoder, `local-agent` graph model), with a **frozen** v1 build and a
+**replaceable** v2 snapshot. At `quick` scale (206 documents, 28 tier-ladder queries) v1's
+product path scores **53.15** and its best plain search **79.81** against v2 Tier A
+**74.41** → Tier D **87.08**. On the 60-query bilingual institutional benchmark the pass rate
+goes naive **48.3%** → v1 **55.0%** → v2 full **95.0%**, and the accountability slices are the
+step change: implicit contradiction 0/10 → 10/10, poisoning 0–1/10 → 10/10, correct
+abstentions 0/5 → 5/5. v1 wins BEIR `quick` by one rank on two of four queries — the
+comparison prints that loss next to the four wins — but the dedicated BEIR SciFact `standard`
+closure (**477 docs / 60 queries**, same model identities) has v2 **86.65** (Tier C) and
+**86.46** (Tier D) against v1 `search` **82.80**: v2 wins **+3.66 to +3.85 nDCG@10** and
+**+4.2 pp Recall@10**, closing the four-query artifact. Receipts: `evals/v1-comparison/`; the
+published page is `/v1-vs-v2` on the docs site.
 
 ## Install in one line per harness
 

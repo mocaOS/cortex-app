@@ -201,9 +201,10 @@ entities (`Person`, `Organization`, `Work`, `Product`, `Concept`, `Event`, `Tech
 through `assertBelief`. A non-verbatim quote rejects only its operation
 (`quote_not_verbatim`), never the batch.
 
-Work is tracked in `enrichment_state` keyed by `(evidence_id, content_hash, model_id)`. A re-run
-after a model change, a document edit or a crash processes only new or changed chunks; unchanged
-chunks count `skipped` and are never re-billed. Every node and edge stores its
+Work is tracked in `enrichment_state` keyed by `(evidence_id, content_hash)` — the producing
+`model_id` is stored beside it, but is not part of the skip key. A re-run after a crash or a
+document edit therefore processes only new or changed chunks; unchanged chunks count `skipped`
+and are never re-billed, and swapping the ingest model does not re-queue them. Every node and edge stores its
 `source_evidence_ids_json` plus the `builder_model`, `builder_endpoint` and producing
 `content_hash` — never values parsed from model output.
 

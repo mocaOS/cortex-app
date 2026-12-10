@@ -1,6 +1,6 @@
 # 13 — Operator UX, Uncapped Graph, Scoped Keys & Agentic Research
 
-Status: Canonical implementation specification for Waves 16–20.
+Status: Canonical implementation specification for Waves 16–20, extended after Wave 29 (graph-first layout and Tier D coverage; see §3.5).
 
 ## 1. Why this specification exists
 
@@ -18,8 +18,8 @@ Cortex v2 already proved the engine: SQLite/FTS5 + HippoRAG-2 PPR + Ed25519 prov
 - **Monochrome OKLCh + single orange accent.** Backgrounds, surfaces, borders, text, and muted indicators stay strictly neutral grayscale (chroma `0`), matching Cortex's calm aesthetic. One accent (`#f97316` / OKLCh orange) highlights the primary action and active state. Red is reserved strictly for destructive actions and hard errors.
 - **Official Cortex branding.** Display the official Cortex banner (`cortex_banner_white.png`, bundled locally as a `data:image/png;base64` asset under `img-src 'self' data:` — zero external CDN dependency) in the top-left header of `/ui` and `demos/cortex-chat`.
 - **Progressive disclosure.** Show only what operators need at each step:
-  - **Step 1 — Documents** (default landing view): Upload files/folders, browse/search/delete ingested documents, and connect/sync GitHub repositories.
-  - **Step 2 — Graph**: Core connected subgraph with real weighted edges, "Connected only" toggle (ON by default), node-count selector (`50 / 100 / 200 / 350`), instant entity search, click-to-expand neighborhood, and a clean right-hand inspector showing connections and source documents. Simple top-line stats: `Documents · Entities · Relations · Communities`.
+  - **Step 1 — Documents** (the only correct first move): Upload files/folders, browse/search/delete ingested documents, and connect/sync GitHub repositories. It is reachable from the graph-first landing view through a prominent empty-state call to action, never hidden behind a menu.
+  - **Step 2 — Graph** (the landing view once the corpus exists): full-screen connected core graph with real weighted edges, "Connected only" toggle (ON by default), node-count selector (`50 / 100 / 200 / 350`), instant entity search, click-to-inspect, double-click-to-expand neighborhood, and a right-hand inspector showing connections, provenance and source documents. Compact top-line stats in the topbar: `Documents · Entities · Relations`, with a `More` popover carrying `Evidence`, `Beliefs`, `Connected entities`, `Communities` and the Tier D readiness line.
   - **Step 3 — API Keys**: Mint, toggle, and revoke scoped keys (`read`, `ingest`, `write`, `admin`) with scope restrictions and copyable MCP / curl / SDK snippets.
   - **Secondary — Advanced** (via compact header icon/link): Cortex v2's governance & assurance surfaces — Curator Approvals & Contested Claims, Recall Playground, Ed25519 Audit Verification, Air-Gap Sync — cleanly organized without cluttering first-time users.
 - **No legacy apps ecosystem.** Do not reintroduce v1's `/apps/*` runtime or app store; keep Cortex focused on the knowledge graph, sources, access keys, MCP, and governance.
@@ -49,7 +49,9 @@ Cortex v2 already proved the engine: SQLite/FTS5 + HippoRAG-2 PPR + Ed25519 prov
 ### 3.2 Documents Browser & GitHub Auto-Ingest (`packages/core`, `packages/feeders`, `packages/cli`)
 
 - **Documents API**:
-  - `GET /v1/documents?scope=&q=&sourceType=&limit=50&offset=0`: aggregates active `evidence` grouped by `source_uri` to return real documents (`sourceUri`, `filename`, `title`, `sourceType` (`upload` | `github` | `api`), `format`, `chunkCount`, `totalBytes`, `recordedAt`).
+  - `GET /v1/documents?scope=&q=&sourceType=&enrichment=&limit=50&offset=0`: aggregates active `evidence` grouped by `source_uri` to return real documents (`sourceUri`, `filename`, `title`, `sourceType` (`upload` | `github` | `api`), `format`, `chunkCount`, `totalBytes`, `recordedAt`) plus per-document Tier D coverage (`embeddedChunks`, `enrichedChunks`, `enrichmentStatus` (`tier_d` | `partial` | `embedded` | `basic`), `lastEnrichedAt`, `enrichmentModel`).
+  - `enrichment` filters the page (`all`, `tier_d`/`enriched`, `unenriched`/`gaps`, `partial`, `embedded`, `basic`; `tier` is the parameter alias), so "Needs Tier D" is a query, not a client-side scan.
+  - The response also carries a scope-wide `coverage` block — `totalDocuments`, `tierDDocuments`, `partialDocuments`, `embeddedDocuments`, `basicDocuments`, `unenrichedDocuments`, `totalChunks`, `embeddedChunks`, `enrichedChunks`, `unenrichedChunks` and `graphComplete`. It always describes the **whole scope**, never the requested page or filter, so an operator cannot mistake a filtered view for corpus-wide coverage.
   - `DELETE /v1/documents`: body `{ scopeId, sourceUri, reason? }` retracts every chunk of that document through `forgetBySourcePrefix()` with full tombstone + audit trail.
 - **Chunker Coalescing (`packages/feeders/src/chunker.ts`)**:
   - `chunkMarkdown` supports optional `minChars` (default `0` for backwards-compatible diffing; bulk upload & GitHub sync pass `minChars: 450`, `maxChars: 1800`) to coalesce consecutive short paragraphs, metadata lines, and captions inside the same heading section while keeping fenced code blocks atomic.
@@ -94,6 +96,69 @@ Cortex v2 already proved the engine: SQLite/FTS5 + HippoRAG-2 PPR + Ed25519 prov
       - Synthesizes from the curated, deduplicated, filename-labeled Evidence Bank + Entity Graph Context + conversation history, streaming markdown tokens live over SSE (`stream: true`) with inline `[n]` citations.
       - Source chips display clean document filenames (e.g. `fortune.com (7).md`, `www.thenftmag.io.md`) rather than fragmented section titles.
 
+### 3.5 Graph-first layout & Tier D coverage (`apps/inspector`, `packages/cli`)
+
+The current `/ui` changes the *shape* of the inspector: the graph is the product, so it gets
+the viewport, and coverage becomes a number an operator can close rather than a state they
+have to infer.
+
+- **Graph-first navigation.** `Graph` is the default tab and the landing view; `Documents`,
+  `API Keys` and `Advanced` are ordered after it. This is a layout decision, not a claim that
+  an empty graph is a starting point — with zero documents the graph view shows a prominent
+  empty-state call to action (`Upload documents →`) that switches to the Documents tab. The
+  onboarding order stays *Documents first*, and the UI says so at the only moment it matters.
+- **Full-screen graph viewport.** In the graph view the shell takes `calc(100dvh − topbar)`
+  and page scrolling is suppressed (`html.is-graph-view` / `body.is-graph-view`), so the
+  canvas is the page. HUD controls (search, connected-only, node count, reload/rebuild, zoom,
+  tier pill) float over the canvas; the entity inspector is a right-hand panel that only
+  occupies space when something is selected.
+- **Compact topbar stats.** Three counters stay visible — `Documents · Entities · Relations` —
+  and everything else moves into a `More ▾` popover (`Evidence`, `Beliefs`,
+  `Connected entities`, `Communities`, plus a **Graph readiness (Tier D)** line). The popover
+  is a real `aria-expanded` disclosure with `role="dialog"`, so the "simple stats" do not cost
+  screen readers anything.
+- **Tier D coverage, per document and per scope.** The Documents tab renders a coverage
+  banner from `GET /v1/documents` → `coverage` (percentage, progress bar, `graphComplete`),
+  a `Tier` filter (`Needs Tier D`, `Tier D (LLM)`, `Partial Tier D`, `Tier C (Embedded)`,
+  `Tier A/B (Basic)`) and a per-row status. `enrichmentStatus` is derived, never stored:
+  `tier_d` = every active chunk LLM-enriched (`chunkCount > 0 && enrichedChunks >=
+  chunkCount`), `partial` = at least one but not all (`enrichedChunks > 0 && enrichedChunks
+  < chunkCount`), `embedded` = zero chunks LLM-enriched with every active chunk carrying a
+  non-hash dense vector, `basic` = zero chunks LLM-enriched and fewer than all chunks
+  embedded (Tier A/B structural Auto-KG + FTS5, including documents still awaiting vector
+  backfill). `GET /v1/graph/core` → `stats` carries the same coverage as counters
+  (`embeddedEvidence`, `enrichedEvidence`, `unenrichedEvidence`, `enrichedDocuments`,
+  `unenrichedDocuments`, `graphComplete`), so the graph view can show a tier pill without a
+  second documents round-trip.
+- **One-click gap closing.** The *scope-level* buttons — `Close Tier D gaps` in the Documents
+  banner, `Enrich gaps` in the graph HUD, and the same `Close Tier D gaps` action inside the
+  `More ▾` popover — all send `POST /v1/enrich` with `{ scopeId }`. That is the scope-wide
+  incremental run: every active chunk without an up-to-date `enrichment_state` row is queued,
+  and already-enriched chunks are skipped automatically. The *per-document* `Enrich` row
+  button in Documents sends `POST /v1/enrich` with `{ scopeId, sourceUri }`, so only that
+  document's chunks are queued; the API also accepts `sourceUris` (trimmed,
+  deduplicated, at most 200 — more than that is a `400 invalid_request`) for
+  several documents in one job. Both shapes are the ordinary background job
+  — idempotent, resumable, skipping any chunk whose `(evidence_id, content_hash)` pair is
+  already recorded in `enrichment_state`. So unchanged chunks are never re-billed, while an
+  edited document with a new `content_hash` re-queues automatically; swapping the ingest model
+  does not by itself re-queue unchanged chunks. The job reports `activeEvidence` /
+  `enrichedEvidence` / `unenrichedEvidence` / `graphComplete` on `GET /v1/enrich/status`.
+- **What `graphComplete` means.** `graphComplete` is `true` when the scope has at least one
+  active, non-expired chunk (`totalChunks > 0`) and every such chunk has an
+  up-to-date `enrichment_state` row matching its `content_hash` (`enrichedChunks >=
+  totalChunks`). A
+  scope that was Tier D-enriched earlier still reports `graphComplete: true` after the ingest
+  model is switched off — enrichment is stored, not re-derived — while a fresh Tier A–C scope
+  with no enrichment reports `false`; a `202` never implies it.
+- **Honest coverage on legacy data.** Coverage is computed from the additive tables, so a
+  database that predates them still answers instead of throwing: a legacy DB opened by a
+  current daemon returns a real `coverage` block with zero Tier D counts, and the Documents
+  banner correctly shows `0%` with every document listed as a gap rather than inventing a
+  number. Only an *older daemon* — one that omits `coverage` from `GET /v1/documents` or the
+  enrichment counters from `GET /v1/graph/core` — makes `/ui` fall back to "Tier D status
+  unknown — this daemon does not report enrichment coverage yet."
+
 ## 4. Wave Delivery Structure
 
 - **Wave 16 — Core Data Layer & Retrieval Foundation**: Uncapped `promoteAutoGraph`, `graphCore`, `graphNeighborhood`, `listDocuments`, `api_keys` store/verifier, `git_connections` + `github-sync.ts`, retrieval/chunker tests.
@@ -101,3 +166,4 @@ Cortex v2 already proved the engine: SQLite/FTS5 + HippoRAG-2 PPR + Ed25519 prov
 - **Wave 18 — Minimal, Approachable `/ui` Redesign**: Official Cortex logo, calm monochrome OKLCh + single orange accent, Step 1 Documents & GitHub, Step 2 Lazy Core/Neighborhood Graph Explorer with real edges & Connected-only toggle, Step 3 API Keys & Agent Access with MCP snippets, clean Advanced/Governance drawer/tab.
 - **Wave 19 — Documentation, OpenAPI & Skills Portal**: Zudoku docs, OpenAPI 3.1 spec, skills portal updates, deployment & chat READMEs.
 - **Wave 20 — Full Verification & Live Coolify Deployment**: Full test suites + CI gates + Coolify deploy with cross-encoder reranking enabled + live end-to-end verification on a 1,614-document corpus.
+- **Post-Wave-29 — Graph-first `/ui` & Tier D coverage**: Graph as the landing view with a full-screen viewport and a prominent empty-state call to action into Documents, compact topbar stats (`Documents · Entities · Relations`) plus a `More` popover carrying Tier D readiness, per-document enrichment status and a scope-wide `coverage` block on `GET /v1/documents`, matching counters on `GET /v1/graph/core` and `GET /v1/enrich/status`, and one-click gap closing via `POST /v1/enrich` (scope-wide `{ scopeId }` from the banner/HUD/More buttons, `{ scopeId, sourceUri }` from a per-document row, `sourceUris` for a bounded set).

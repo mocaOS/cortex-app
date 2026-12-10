@@ -475,6 +475,157 @@ test("an optional telemetry field marked required is rejected", () => {
   );
 });
 
+test("a coverage field graph-queries.ts emits must be in the documents schema", () => {
+  const root = buildFixture({
+    "packages/core/src/graph-queries.ts": `export interface ScopeDocumentSummary {
+  sourceUri: string;
+  coveragePercent: number;
+}
+
+function enrichmentFilterSql(filter: string | undefined): string | undefined {
+  switch (filter) {
+    case "all":
+      return undefined;
+    default:
+      return undefined;
+  }
+}
+`,
+    "apps/docs/apis/openapi.yaml": `${FIXTURE_OPENAPI_PATHS}components:
+  schemas:
+    ScopeDocumentSummary:
+      type: object
+      required: [sourceUri]
+      properties:
+        sourceUri:
+          type: string
+`,
+  });
+  assertFail(
+    runValidator(["--root", root]),
+    /ScopeDocumentSummary\.coveragePercent is emitted by graph-queries\.ts but components\.schemas\.ScopeDocumentSummary does not document it/u,
+  );
+});
+
+test("a new enrichment filter value the SQL accepts must be documented", () => {
+  const root = buildFixture({
+    "packages/core/src/graph-queries.ts": `function enrichmentFilterSql(filter: string | undefined): string | undefined {
+  switch (filter) {
+    case "all":
+      return undefined;
+    case "backfilled":
+      return "(1)";
+    default:
+      return undefined;
+  }
+}
+`,
+    "apps/docs/apis/openapi.yaml": `openapi: 3.1.0
+info:
+  title: Fixture
+  version: 1.0.0
+paths:
+  /health:
+    get:
+      operationId: health
+  /v1/record:
+    post:
+      operationId: record
+  /v1/documents:
+    get:
+      operationId: listDocuments
+      parameters:
+        - name: enrichment
+          in: query
+          schema:
+            type: string
+            enum: [all]
+      responses:
+        "200":
+          description: ok
+`,
+  });
+  assertFail(
+    runValidator(["--root", root]),
+    /GET \/v1\/documents\?enrichment does not document "backfilled"/u,
+  );
+});
+
+test("an enrich request field the daemon accepts must be documented", () => {
+  const root = buildFixture({
+    "packages/cli/src/server.ts": `export function startEnrichment(payload: JsonObject) {
+  const scopeId = firstDefined(payload, ["scope", "scopeId"]);
+  const dryRun = pickBoolean(payload, ["dryRun"]);
+  return { status: 202, body: { success: true, jobId: "enrich_1", scopeId } };
+}
+
+function dispatch(path: string, method: string) {
+  if (path === "/health") {
+    if (method !== "GET") return methodNotAllowed(path, method);
+    return jsonResponse({ status: "ok" });
+  }
+  if (path === "/v1/record") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse({ success: true });
+  }
+  return jsonResponse({ success: false }, 404);
+}
+`,
+    "apps/docs/apis/openapi.yaml": `${FIXTURE_OPENAPI_PATHS}components:
+  schemas:
+    EnrichRequest:
+      type: object
+      properties:
+        scope:
+          type: string
+`,
+  });
+  assertFail(
+    runValidator(["--root", root]),
+    /POST \/v1\/enrich accepts "dryRun" but EnrichRequest does not document it/u,
+  );
+});
+
+test("an enrichment counter the daemon emits must be in EnrichStatus.counts", () => {
+  const root = buildFixture({
+    "packages/cli/src/server.ts": `function enrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
+  return {
+    entities: 0,
+    newCounter: 1,
+  };
+}
+
+function dispatch(path: string, method: string) {
+  if (path === "/health") {
+    if (method !== "GET") return methodNotAllowed(path, method);
+    return jsonResponse({ status: "ok" });
+  }
+  if (path === "/v1/record") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse({ success: true });
+  }
+  return jsonResponse({ success: false }, 404);
+}
+`,
+    "apps/docs/apis/openapi.yaml": `${FIXTURE_OPENAPI_PATHS}components:
+  schemas:
+    EnrichStatus:
+      type: object
+      properties:
+        counts:
+          type: object
+          required: [entities]
+          properties:
+            entities:
+              type: integer
+`,
+  });
+  assertFail(
+    runValidator(["--root", root]),
+    /GET \/v1\/enrich\/status counts\.newCounter is emitted by server\.ts but EnrichStatus\.counts does not document it/u,
+  );
+});
+
 test("a spec doc linking to a missing sibling is rejected", () => {
   const root = buildFixture({
     "docs/v2/16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md": `# 16 — Fixture wave doc

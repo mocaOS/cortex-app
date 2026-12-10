@@ -93,7 +93,7 @@ origins, never a URL with a query string and never a key.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CORTEX_EMBEDDING_ONNX_PRESET` | unset | Local CPU ONNX preset: `granite-97m` (384-d) or `mozilla-en-de` (256-d); `cpu` is an alias for `granite-97m` |
+| `CORTEX_EMBEDDING_ONNX_PRESET` | unset | Local CPU ONNX preset: `granite-97m` (384-d), `mozilla-en-de` (256-d) or `hs-embed-1` (384-d, `fp32`); `cpu` is an alias for `granite-97m` |
 | `CORTEX_EMBEDDING_BASE_URL` | `CORTEX_LLM_BASE_URL` | OpenAI-compatible embedding base URL; client appends `/embeddings` |
 | `CORTEX_EMBEDDING_MODEL` | unset | Wire `model` field; required with the base URL. `cpu` selects the built-in ONNX preset instead of a remote endpoint |
 | `CORTEX_EMBEDDING_DIM` | auto-detected | Optional expected width; unset means the width of the first successful response is learned and stamped into `embedder_id`/`dim` |
@@ -124,7 +124,7 @@ clamped, invalid values are a startup error.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CORTEX_RERANK_MODEL` | `cpu` under `cortex serve` | `cpu` forces the built-in CPU reranker; any other value names the remote `/rerank` model |
+| `CORTEX_RERANK_MODEL` | `cpu` under `cortex serve` | `cpu` forces the built-in CPU reranker; `onnx:<preset>` (for example `onnx:hs-rerank-1`) loads a local ONNX cross-encoder; any other value names the remote `/rerank` model |
 | `CORTEX_RERANK_BASE_URL` | `CORTEX_LLM_BASE_URL` | Rerank endpoint; client appends `/rerank` |
 | `CORTEX_RERANK_API_KEY` | `CORTEX_LLM_API_KEY` | Bearer token for the rerank endpoint |
 | `CORTEX_RERANK` | unset | `off`/`false`/`0` disables reranking entirely; `cpu` selects the built-in CPU reranker |
@@ -140,6 +140,12 @@ remote GPU `/rerank` path, inheriting `CORTEX_LLM_BASE_URL` /
 `CORTEX_LLM_API_KEY` unless the role-specific pair overrides them.
 `CORTEX_RERANK=off` disables reranking, which is the surprising state: the light
 turns off and recall returns the fused order unchanged.
+
+`CORTEX_RERANK_MODEL=onnx:<preset>` keeps reranking local with no download at
+boot beyond the pinned weights: `onnx:hs-rerank-1` loads
+`hindsight-ai/hs-rerank-1` (MIT, 114M ModernBERT, 8,192 ctx, eight languages) as
+`fp32` and applies an unconditional sigmoid to its single-label logits, so scores
+are always calibrated probabilities in `[0, 1]`.
 
 Rerank is also opt-in per call (`recall({ rerank: true })`). Configuring a
 reranker never makes default recall slower.
@@ -196,13 +202,20 @@ origin, not a URL with query parameters, is stamped onto every derived belief.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CORTEX_DECISION_BASE_URL` | `CORTEX_LLM_BASE_URL` | Decision endpoint; client appends `/decisions` |
-| `CORTEX_DECISION_MODEL` | unset | Wire `model` field |
+| `CORTEX_DECISION_MODEL` | unset | Wire `model` field; `hs-decide-*` / `jev-*` ids (or a `/systemone` base URL) auto-select the `/v1/systemone` protocol |
 | `CORTEX_DECISION_API_KEY` | `CORTEX_LLM_API_KEY` | Bearer token for the decision endpoint |
 
 The decision model must return a probability or a label. A response that reports
 completion tokens is treated as a builder wearing a decision costume and cannot
 demote a record. Base URL and model are required together; `CORTEX_DECISION_*`
 stays available as a per-role override of the shared provider.
+
+The wire protocol comes from the model id, not from a variable:
+`hs-decide-*` and `jev-*` models (for example the Apache-2.0 `hs-decide-1-flash`)
+or a base URL that already names `/systemone` post to `POST {base}/v1/systemone`;
+every other value keeps the `/decisions` spec. Both protocols reject a response
+with completion tokens, and a returned `calibration` stamp is carried through
+verbatim so a stale stamp is visible rather than assumed.
 
 ## Recall and retrieval knobs
 

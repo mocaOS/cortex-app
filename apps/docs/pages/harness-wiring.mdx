@@ -14,6 +14,27 @@ npx @mocaos/cortex serve
 # REST http://127.0.0.1:8787/v1/*
 ```
 
+## One-command install
+
+The installer writes the wiring for you, and it is safe to re-run:
+
+```bash
+npx @mocaos/cortex install claude-code    # or: opencode | openclaw | pi | hermes | all
+npx @mocaos/cortex install all --dry-run  # print planned files and diffs, write nothing
+npx @mocaos/cortex uninstall opencode     # remove only Cortex-owned entries
+```
+
+- `all` wires every harness detected on the machine and skips the rest with a
+  reason; naming one harness installs it even when detection is inconclusive.
+- Idempotent: existing config is deep-merged, and a second run reports
+  `unchanged` with byte-identical files — no duplicated servers, hooks or
+  extensions.
+- Reversible: `<file>.cortex.bak` is written once with mode `0600` before the
+  first rewrite, and `uninstall` removes only Cortex-owned keys.
+- Options: `--home`, `--project`, `--cortex-url`, `--scope`, `--api-key`,
+  `--dry-run`. The per-harness sections below are exactly what the installer
+  writes; see [CLI reference](/guides/cli) for the full contract.
+
 ## The credential contract
 
 Identical everywhere. Nothing else is invented per harness.

@@ -133,9 +133,10 @@ resume at any point:
    entities; and quote-verified atomic beliefs written through `assertBelief`.
    A non-verbatim quote rejects only its operation (`quote_not_verbatim`), never
    the batch. Work is tracked in `enrichment_state` by
-   `(evidence_id, content_hash, model_id)`, so a re-run after a crash, an edit or
-   a model change processes only new or changed chunks and counts the rest
-   `skipped`.
+   `(evidence_id, content_hash)`: a re-run after a crash or an edit processes
+   only new or changed chunks and counts the rest `skipped`, so unchanged chunks
+   are never re-billed. Swapping the ingest model does **not** re-queue chunks
+   whose content hash is unchanged; only edited text re-queues automatically.
 2. **Alias resolution and noise pruning.** Alias-equivalent entities (`"MOCA"`
    and `"Museum of Crypto Art"`) merge when an exact normalised key matches —
    never by string similarity alone — and the merge rewires edges and unions
@@ -162,6 +163,50 @@ authority remains demotion.
 Downgrade is unsetting variables: vectors stay under their `embedder_id`, LLM
 nodes and edges stay with their claim sets, and the affected arm reports
 `skipped` instead of failing the recall, which makes a later re-upgrade instant.
+
+### Closing enrichment gaps in `/ui`
+
+Enrichment is incremental, so a scope is normally part-enriched and the honest
+question is *which documents still lack the graph*. `/ui` is graph-first, but the
+empty state points at the only answer that works: ingest documents first, then read
+coverage per document. The same numbers are on the wire:
+
+- `GET /v1/documents` returns `embeddedChunks`, `enrichedChunks`,
+  `enrichmentStatus` and `lastEnrichedAt` per document, plus a scope-wide
+  `coverage` block (`totalDocuments`, `tierDDocuments`, `partialDocuments`,
+  `embeddedDocuments`, `basicDocuments`, `unenrichedDocuments`, chunk totals and
+  `graphComplete`).
+- `enrichmentStatus` is derived, not stored. `tier_d` means every active chunk is
+  LLM-enriched (`chunkCount > 0 && enrichedChunks >= chunkCount`); `partial`
+  means at least one but not all (`enrichedChunks > 0 && enrichedChunks <
+  chunkCount`); `embedded` means zero chunks LLM-enriched and every active chunk
+  carries a non-hash dense vector (`enrichedChunks === 0 && chunkCount > 0 &&
+  embeddedChunks >= chunkCount`); `basic` is everything else — Tier A/B
+  structural Auto-KG plus FTS5, which includes documents still awaiting vector
+  backfill.
+- `?enrichment=unenriched` (alias `gaps`, and `tier` as the parameter alias)
+  filters to exactly the documents a Tier D pass would pick up; `tier_d`
+  (`enriched`), `partial`, `embedded`, `basic` and `all` are the other values.
+- The **one-click scope buttons** — `Close Tier D gaps` in Documents, `Enrich
+  gaps` in the graph HUD, and the same `Close Tier D gaps` action inside the
+  `More ▾` popover — send `POST /v1/enrich` with `{ scopeId }`. That is the
+  scope-wide incremental run: it queues every active chunk without an up-to-date
+  `enrichment_state` row and automatically skips already-enriched ones.
+- The **per-document `Enrich` row button** in Documents sends `POST /v1/enrich`
+  with `{ scopeId, sourceUri }`, so only that document's chunks are queued. The
+  API also accepts `sourceUris` for a set of documents (trimmed, deduplicated,
+  at most 200 — more than that is a `400 invalid_request`) when an integration
+  wants to close several gaps in one job.
+
+Chunks are skipped when `enrichment_state` already records their
+`(evidence_id, content_hash)` pair, so a re-run is additive and never re-bills
+unchanged text, while an edited document with a new `content_hash` re-queues
+automatically. `graphComplete` is `true` only when the scope has at least one
+active, non-expired chunk (`totalChunks > 0`) and every such chunk has an up-to-date
+`enrichment_state` row matching its `content_hash`. So a previously Tier
+D-enriched scope still reports `graphComplete: true` after the ingest model is
+switched off — enrichment is stored, not re-derived — while a fresh Tier A–C
+scope with no enrichment reports `false`. A `202` never implies completion.
 
 ## Configuration: two shared variables, one name per role
 
@@ -231,8 +276,18 @@ All four tiers run the identical frozen slices on the same engine and the same
 hardware record — scale `standard`, **280 queries across 1,776 documents in seven
 frozen suites**, five frozen in Wave 27 and two added in Wave 28 to measure the
 separation the five-suite composite hides. The numbers below are the clean
-uncached run (`--scale standard --cache-off --rerank-prefix`): no embedding cache
-reuse between Tier C and Tier D, so what is reported is what a cold start sees.
+uncached run (`--scale standard --cache-off --rerank-prefix`). `--cache-off` disables the
+durable **disk L2** cache, so no vectors survive from one run to the next; repeated texts
+inside a single run are still answered from that run's in-memory **L1**, which is shared
+across tiers within the invocation and remains counted as in-run dedupe (`3,366` L1 hits
+across the run, `3,362` of them in the Tier D tier). What is reported is therefore the run's
+own embedding work plus its in-run dedupe — never reuse inherited from an earlier run.
+
+For the same-model comparison against the frozen v1 build — including the BEIR `quick` slice
+where v1's plain search still leads, and its `standard` closure where v2 wins by `+3.66` to
+`+3.85` nDCG@10 on 60 queries — see [v1 vs v2](/v1-vs-v2); the `standard`-scale block below is
+v2 only, because there is no standard-scale v1 ladder yet.
+
 Wave 27 and Wave 28 changed retrieval and indexing only: the five frozen slices are
 byte-identical, and every lever is additive beside the record — an evidence row,
 its `content_hash` and its Ed25519 signature are never rewritten by indexing. So a
@@ -550,14 +605,22 @@ tiers — the graph is background work, not a re-index.
 
 **The honest Tier C vs Tier D tradeoff.** Tier C saturates single-document
 lookup: `crosslingual_semantic 0.938`, `beir_scifact 0.861`, `longmemeval 0.900`
-at p50 `567.6 ms`. Tier D does not buy a better top-1 on those slices — it is
-byte-identical there by router contract. It buys multi-hop and synthesis:
+at p50 `567.6 ms`. Tier D buys no top-1 improvement on those slices: routed-fast
+queries return the Tier C result unchanged by router contract, and the measured
+single-hop scores are equal or a hair better (`beir_scifact 0.861 == 0.861`,
+`crosslingual_semantic 0.938 == 0.938`, `longmemeval 0.901` against `0.900`) —
+zero single-hop regression. It buys multi-hop and synthesis:
 `musique_2wiki 0.811 → 0.917`, `multihop_hidden_bridge 0.361 → 0.558` (`0.425 →
 0.678` at 3 hops), the block `1.151×` Tier C. If your questions are
 single-document lookups, Tier C is the right ceiling and Tier D's escalation is
 latency you do not need. If they need two or more documents joined through an
 entity that neither passage names, Tier D is the only tier that closes the gap —
 and it now charges for that only on the queries that need it.
+
+The rung you are on also decides how much of the comparison applies to you: the
+same-model evidence against v1 is on [v1 vs v2](/v1-vs-v2), including the BEIR
+`quick` slice where v1's plain search still leads — and the BEIR `standard` closure
+(477 docs / 60 queries) where v2 wins `86.65` / `86.46` against v1 `search` `82.80`.
 
 ### Reproduce it
 
@@ -593,20 +656,39 @@ calibrated default — see [configuration](/reference/configuration).
 ### Local CPU ONNX embedder
 
 A Tier C embedding role that opens no socket: local ONNX inference from one of
-two pinned presets, chosen with `CORTEX_EMBEDDING_ONNX_PRESET`.
+three pinned presets, chosen with `CORTEX_EMBEDDING_ONNX_PRESET`.
 
 | Preset | Model | Licence | Dim | Size |
 | --- | --- | --- | ---: | --- |
 | `granite-97m` | `ibm-granite/granite-embedding-97m-multilingual-r2` | Apache-2.0 | 384 | ~98 MB |
 | `mozilla-en-de` | `Mozilla/en-de-embedding-distilled` | MIT | 256 | 31.6 MB |
+| `hs-embed-1` | `hindsight-ai/hs-embed-1` | MIT | 384 | 112M params |
 
 ```bash
 CORTEX_EMBEDDING_ONNX_PRESET=granite-97m cortex serve
+CORTEX_EMBEDDING_ONNX_PRESET=hs-embed-1 cortex serve   # fp32, no instruction prefixes
 ```
+
+`hs-embed-1` is the zero-key modern multilingual option: a 112M ModernBERT
+encoder, 384-d, 8,192-token context, eight languages (EN/ES/FR/DE/PT/JA/KO/ZH).
+Its HF repo ships `onnx/model.onnx` only, so the preset pins `dtype: "fp32"`
+instead of the default int8 fetch, and it is mean-pooled plus L2-normalised with
+empty query and document prefixes.
 
 The stored `embedder_id` includes the quantisation, because a differently
 quantised copy of the same weights is a different vector space. A query vector
 from another `embedder_id` is refused `embedder_mismatch`, never compared.
+
+The reranker has the same zero-key shape: `CORTEX_RERANK_MODEL=onnx:hs-rerank-1`
+loads the local ONNX cross-encoder `hindsight-ai/hs-rerank-1` (MIT, 114M
+ModernBERT, 8,192 ctx, eight languages), also pinned `fp32` because the repo ships
+`onnx/model.onnx` only. Its single-label head emits raw logits through ONNX, so
+scores are passed unconditionally through a sigmoid to land in `[0, 1]` — there is
+no calibration toggle to misconfigure.
+
+```bash
+CORTEX_RERANK_MODEL=onnx:hs-rerank-1 cortex serve
+```
 
 ### Ingest, the worker and agent-as-compiler
 
@@ -639,6 +721,19 @@ demote a record.
 
 ```bash
 CORTEX_DECISION_MODEL=guardrail-8b cortex serve
+```
+
+The wire protocol is auto-detected, never configured. A model id matching
+`hs-decide-*` or `jev-*` — for example the Apache-2.0 `hs-decide-1-flash` — or a
+base URL that already names `/systemone` selects the System One client, which
+posts `{ model, state, questions }` to `POST {base}/v1/systemone` and reads
+`{ answers, usage, calibration }`; every other model keeps the `/decisions`
+spec. It reuses the same `CORTEX_DECISION_MODEL` + `CORTEX_LLM_BASE_URL` pair, so
+there are zero new environment variables, and the zero-output-token rule and the
+returned calibration stamp are enforced on both protocols.
+
+```bash
+CORTEX_DECISION_MODEL=hindsight-ai/hs-decide-1-flash cortex serve   # -> /v1/systemone
 ```
 
 Two fail-open screening sites:

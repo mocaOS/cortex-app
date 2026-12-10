@@ -123,6 +123,8 @@ long-horizon memory 0.945, P2 BEIR SciFact 0.878 with 92% Recall@10.
 
 The report is written by the runner, not by hand: per-wave verdicts, paired 95% CIs and the
 frozen manifest hash live beside the code, so a change in the numbers is a change in the diff.
+The v1 → v2 arm is measured the same way, with the same model identities on both sides and the
+frozen v1 build as the baseline — see [v1 vs v2](/v1-vs-v2).
 
 ## What Cortex refuses to do
 
@@ -136,6 +138,7 @@ The scope is as deliberate as the feature list.
 ## Where to go next
 
 - [Why Cortex v2 exists](/why-cortex-v2) — the v1 post-mortem and the eight-element wedge, stated so it can be attacked.
+- [v1 vs v2](/v1-vs-v2) — the measured comparison: same model identities on both sides, the frozen v1 baseline, the four wins, and the one `quick`-slice loss now closed on 60 queries at BEIR `standard` scale — v2 `86.65` (Tier C) and `86.46` (Tier D) against v1 `search` `82.80`.
 - [Quickstart](/quickstart) — evidence in, cited beliefs out, in four commands.
 - [The record model](/concepts/record-model) — what persists, and what is merely rebuildable.
 - [Retrieval](/concepts/retrieval) — the five arms, the PPR reset vector and the abstention gates.

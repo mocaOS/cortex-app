@@ -2185,9 +2185,16 @@ paths:
       description: |
         Aggregates active evidence by `source_uri` so a caller sees documents,
         not chunks: `filename`, `title`, `sourceType` (`upload` | `github` |
-        `api`), `format`, `chunkCount`, `totalBytes` and `recordedAt`. `q`
-        filters by source uri or metadata text; `limit` defaults to 50 (max 200)
-        and `offset` pages.
+        `api`), `format`, `chunkCount`, `totalBytes`, `recordedAt`, plus the
+        per-document enrichment coverage the graph view reads (`embeddedChunks`,
+        `enrichedChunks`, `enrichmentStatus`, `lastEnrichedAt`,
+        `enrichmentModel`). The response also carries a scope-level `coverage`
+        block so an operator can see how much of the corpus the graph actually
+        covers before starting a Tier D pass. `q` filters by source uri or
+        metadata text, `enrichment` filters by coverage class (`tier` is a query
+        alias); `limit` defaults to 50 (max 200) and `offset` pages. The
+        `coverage` block is always scope-wide: it is never narrowed by `q`,
+        `sourceType`, `enrichment`, `limit` or `offset`.
       operationId: listDocuments
       parameters:
         - name: scope
@@ -2209,6 +2216,35 @@ paths:
           schema:
             type: string
             enum: [upload, github, api]
+        - name: enrichment
+          in: query
+          required: false
+          description: |
+            Filter by enrichment coverage; `tier` is accepted as a query alias
+            and the value is trimmed and lower-cased before matching. Accepted
+            values:
+
+            - `all` — no filter (the default).
+            - `tier_d` — every active chunk is LLM-enriched at the current
+              `content_hash` (`chunkCount > 0 && enrichedChunks >= chunkCount`).
+            - `enriched` — alias for `tier_d`.
+            - `unenriched` — at least one active chunk still lacks an
+              up-to-date `enrichment_state` row, i.e. the set a Tier D pass
+              would pick up.
+            - `gaps` — alias for `unenriched`.
+            - `partial` — some but not all active chunks are LLM-enriched
+              (`enrichedChunks > 0 && enrichedChunks < chunkCount`).
+            - `embedded` — zero chunks LLM-enriched and every active chunk
+              carries a dense (non-hash) vector.
+            - `basic` — zero chunks LLM-enriched and fewer than all chunks
+              carry a dense vector: Tier A/B structural Auto-KG + FTS5,
+              including documents still awaiting vector backfill.
+
+            Unknown values are ignored, never an error.
+          schema:
+            type: string
+            enum: [all, tier_d, enriched, unenriched, gaps, partial, embedded, basic]
+            default: all
         - name: limit
           in: query
           required: false
@@ -2226,7 +2262,7 @@ paths:
             default: 0
       responses:
         "200":
-          description: One page of grouped documents.
+          description: One page of grouped documents plus scope-level enrichment coverage.
           content:
             application/json:
               schema:
@@ -2246,6 +2282,23 @@ paths:
                     chunkCount: 18
                     totalBytes: 42110
                     recordedAt: 1789257600000
+                    embeddedChunks: 18
+                    enrichedChunks: 18
+                    enrichmentStatus: tier_d
+                    lastEnrichedAt: 1789257612000
+                    enrichmentModel: local-agent
+                coverage:
+                  totalDocuments: 2
+                  tierDDocuments: 1
+                  partialDocuments: 0
+                  embeddedDocuments: 1
+                  basicDocuments: 0
+                  unenrichedDocuments: 1
+                  totalChunks: 26
+                  embeddedChunks: 18
+                  enrichedChunks: 18
+                  unenrichedChunks: 8
+                  graphComplete: false
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -3039,10 +3092,15 @@ paths:
         quote-verified beliefs in three phases (extraction, alias consolidation,
         community summaries) in the background.
 
-        The run is idempotent and resumable: work is tracked per
-        `(evidence, content_hash, model)`, so a re-run after a crash or a model
-        change processes only new or changed chunks. A second call for a scope
-        that already has a running job re-attaches and returns
+        The run is idempotent and resumable: a chunk is skipped when
+        `enrichment_state` already records its `(evidence_id, content_hash)`
+        pair, so unchanged chunks are never re-billed and an edited document
+        (new `content_hash`) re-queues automatically. Omit `sourceUri` /
+        `sourceUris` for a scope-wide incremental run (what `/ui`'s one-click
+        gap buttons send as `{ scopeId }`); pass `sourceUri` or `sourceUris` to
+        target specific documents (what the per-document `Enrich` row button
+        sends as `{ scopeId, sourceUri }`). A second call for a scope that
+        already has a running job re-attaches and returns
         `alreadyRunning: true` rather than starting a parallel job.
 
         Requires an ingest model: `CORTEX_INGEST_MODEL` plus
@@ -3070,7 +3128,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/EnrichStarted"
         "400":
-          description: Body is not JSON or an argument has the wrong type.
+          description: |
+            Body is not JSON, an argument has the wrong type, or a targeted
+            request names more than 200 distinct `sourceUris`
+            (`invalid_request`, `sourceUris supports at most 200 items`).
           content:
             application/json:
               schema:
@@ -3184,7 +3245,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/ReembedStarted"
         "400":
-          description: Body is not JSON or an argument has the wrong type.
+          description: |
+            Body is not JSON or an argument has the wrong type
+            (`invalid_request`). `POST /v1/reembed` walks stored evidence and has
+            no `sourceUris` target list.
           content:
             application/json:
               schema:
@@ -5494,7 +5558,7 @@ components:
       additionalProperties: false
     GraphCoreStats:
       type: object
-      required: [documents, evidence, beliefs, entities, relations, connectedEntities]
+      required: [documents, evidence, beliefs, entities, relations, connectedEntities, embeddedEvidence, enrichedEvidence, unenrichedEvidence, enrichedDocuments, unenrichedDocuments, graphComplete]
       properties:
         documents:
           type: integer
@@ -5508,6 +5572,30 @@ components:
           type: integer
         connectedEntities:
           type: integer
+        embeddedEvidence:
+          type: integer
+          description: Active, unexpired evidence chunks carrying a dense (non-hash) vector in `vectors`. A `cortex-ngram-hash*` vector is the Tier A lexical stand-in and never counts here.
+        enrichedEvidence:
+          type: integer
+          description: Active, unexpired evidence chunks whose `enrichment_state` row is up to date — it exists and its `content_hash` equals the evidence `content_hash`. Always emitted; `0` when the scope was never enriched.
+        unenrichedEvidence:
+          type: integer
+          description: Active, unexpired evidence chunks still awaiting Tier D enrichment (`evidence - enrichedEvidence`). The embedded and enriched counts need not sum to `evidence`, because a chunk can be embedded, enriched, neither or both.
+        enrichedDocuments:
+          type: integer
+          description: Source documents whose every active chunk has an up-to-date `enrichment_state` row. Evidence without a `source_uri` is grouped as `evidence://<id>`.
+        unenrichedDocuments:
+          type: integer
+          description: Source documents with at least one active chunk a Tier D pass would still pick up (`documents - enrichedDocuments`).
+        graphComplete:
+          type: boolean
+          description: |
+            True when the scope has at least one active, unexpired chunk
+            (`evidence > 0`) and every such chunk has an up-to-date
+            `enrichment_state` row matching its `content_hash`. A scope that was
+            Tier D-enriched and whose ingest model is later switched off still
+            reports `true`; a fresh Tier A–C scope with no enrichment reports
+            `false`. Always emitted.
       additionalProperties: false
     GraphNeighborhoodDoc:
       type: object
@@ -5755,7 +5843,7 @@ components:
       additionalProperties: true
     ScopeDocumentSummary:
       type: object
-      required: [sourceUri, filename, title, sourceType, format, chunkCount, totalBytes, recordedAt]
+      required: [sourceUri, filename, title, sourceType, format, chunkCount, totalBytes, recordedAt, embeddedChunks, enrichedChunks, enrichmentStatus]
       properties:
         sourceUri:
           type: string
@@ -5774,10 +5862,95 @@ components:
           type: integer
         recordedAt:
           type: integer
+        embeddedChunks:
+          type: integer
+          minimum: 0
+          description: Active chunks of this document carrying a non-hash dense vector in `vectors` (the same predicate as `GraphCoreStats.embeddedEvidence`).
+        enrichedChunks:
+          type: integer
+          minimum: 0
+          description: Active chunks of this document with an up-to-date `enrichment_state` row — one exists and its `content_hash` equals the chunk's `content_hash`.
+        enrichmentStatus:
+          type: string
+          enum: [tier_d, partial, embedded, basic]
+          description: |
+            Coverage class for this document, derived from the two counters
+            above (`enrichmentStatusOf`):
+
+            - `tier_d` — every active chunk is LLM-enriched
+              (`chunkCount > 0 && enrichedChunks >= chunkCount`).
+            - `partial` — at least one, but not all, active chunks are
+              LLM-enriched (`enrichedChunks > 0 && enrichedChunks < chunkCount`).
+            - `embedded` — zero chunks LLM-enriched and every active chunk
+              carries a non-hash dense vector (`enrichedChunks === 0 &&
+              chunkCount > 0 && embeddedChunks >= chunkCount`).
+            - `basic` — zero chunks LLM-enriched and fewer than all chunks carry
+              a dense vector: Tier A/B structural Auto-KG + FTS5, including
+              documents still awaiting vector backfill.
+        lastEnrichedAt:
+          type: integer
+          description: Epoch milliseconds of the most recent enrichment for this document; omitted when it has never been enriched.
+        enrichmentModel:
+          type: string
+          description: Model id that produced the stored enrichment; omitted when no chunk of this document is enriched.
+      additionalProperties: false
+    ScopeDocumentsCoverage:
+      type: object
+      description: Scope-level document and chunk coverage, so an operator can see how much of the corpus the graph actually covers before starting a Tier D pass. Always describes the whole scope, never the requested page or filter.
+      required: [totalDocuments, tierDDocuments, partialDocuments, embeddedDocuments, basicDocuments, unenrichedDocuments, totalChunks, embeddedChunks, enrichedChunks, unenrichedChunks, graphComplete]
+      properties:
+        totalDocuments:
+          type: integer
+          minimum: 0
+          description: Distinct active, non-expired source documents in the scope (evidence is grouped by `source_uri`, falling back to `evidence://<id>`).
+        tierDDocuments:
+          type: integer
+          minimum: 0
+          description: Documents whose active, non-expired chunks are all LLM-enriched (`chunkCount > 0 && enrichedChunks >= chunkCount`).
+        partialDocuments:
+          type: integer
+          minimum: 0
+          description: Documents with at least one, but not all, active chunks LLM-enriched (`enrichedChunks > 0 && enrichedChunks < chunkCount`).
+        embeddedDocuments:
+          type: integer
+          minimum: 0
+          description: Documents with zero LLM enrichment whose every active chunk carries a non-hash dense vector.
+        basicDocuments:
+          type: integer
+          minimum: 0
+          description: Documents with zero LLM enrichment and fewer than all chunks carrying a dense vector — Tier A/B structural Auto-KG + FTS5, including documents still awaiting vector backfill.
+        unenrichedDocuments:
+          type: integer
+          minimum: 0
+          description: Documents a Tier D pass would pick up (`totalDocuments - tierDDocuments`, i.e. `partialDocuments + embeddedDocuments + basicDocuments`).
+        totalChunks:
+          type: integer
+          minimum: 0
+          description: Active, non-expired chunks across those documents — the denominator for `graphComplete`.
+        embeddedChunks:
+          type: integer
+          minimum: 0
+        enrichedChunks:
+          type: integer
+          minimum: 0
+        unenrichedChunks:
+          type: integer
+          minimum: 0
+        graphComplete:
+          type: boolean
+          description: |
+            True when the scope has at least one active, non-expired chunk
+            (`totalChunks > 0`) and every such chunk has an up-to-date
+            `enrichment_state` row matching its `content_hash`
+            (`enrichedChunks >= totalChunks`). A
+            previously Tier D-enriched scope still reports `true` after the
+            ingest model is switched off — enrichment is *stored*, not
+            re-derived — while a fresh Tier A–C scope with no enrichment reports
+            `false`. A job returning `202` never implies it.
       additionalProperties: false
     DocumentsResult:
       type: object
-      required: [success, scopeId, total, offset, limit, documents]
+      required: [success, scopeId, total, offset, limit, documents, coverage]
       properties:
         success:
           type: boolean
@@ -5794,6 +5967,8 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/ScopeDocumentSummary"
+        coverage:
+          $ref: "#/components/schemas/ScopeDocumentsCoverage"
       additionalProperties: true
     DocumentDeleteRequest:
       type: object
@@ -6370,9 +6545,23 @@ components:
       type: object
       description: |
         Body for `POST /v1/enrich`. Every field is optional; the snake_case wire
-        aliases (`scope_id`, `chunks_per_call`, `max_chunks`, `extract_beliefs`)
-        are accepted too. `concurrency` defaults to the configured
-        `CORTEX_INGEST_CONCURRENCY` and is clamped 1–64.
+        aliases (`scope_id`, `chunks_per_call`, `max_chunks`, `extract_beliefs`,
+        `source_uri`, `source_uris`) are accepted too. `concurrency` defaults to
+        the configured `CORTEX_INGEST_CONCURRENCY` and is clamped 1–64.
+
+        Two shapes matter for coverage work:
+
+        - **Scope-wide incremental run** — omit `sourceUri` / `sourceUris`. Every
+          active chunk without an up-to-date `enrichment_state` row is queued, so
+          this is how `/ui` closes every Tier D gap in one click.
+        - **Targeted run** — pass `sourceUri` (one document) or `sourceUris`
+          (several). Only those documents' chunks are queued, which is how the
+          per-document `Enrich` row button avoids re-walking a finished corpus.
+
+        Both shapes are incremental: a chunk is skipped when `enrichment_state`
+        already records its `(evidence_id, content_hash)` pair, so unchanged
+        chunks are never re-billed, while an edited document with a new
+        `content_hash` re-queues automatically.
       properties:
         scope:
           type: string
@@ -6401,9 +6590,37 @@ components:
           type: boolean
           default: true
           description: Assert quote-verified beliefs from high-confidence factual claims.
+        sourceUri:
+          type: string
+          description: Enrich one document only (`source_uri` accepted). Leave `mode` at `full` to close that document's gap. This is the body the per-document `Enrich` row button in `/ui → Documents` sends.
+        sourceUris:
+          type: array
+          items:
+            type: string
+          maxItems: 200
+          description: |
+            Enrich a bounded set of documents (`source_uris` accepted; a bare
+            string is one source and is never split on commas). Entries are
+            trimmed and deduplicated, and more than 200 distinct sources is a
+            `400 invalid_request` (`sourceUris supports at most 200 items`)
+            rather than a silent truncation. An empty array (`[]`) is accepted
+            and behaves exactly like omitting `sourceUris`: the run is
+            scope-wide, not an empty targeted set. The effective list is echoed
+            back as `sourceUris` on the `202` body for a targeted run. Chunks
+            already recorded in `enrichment_state` for the same
+            `(evidence_id, content_hash)` count `skipped`, so a re-run is
+            additive.
     EnrichStarted:
       type: object
-      description: Accepted `POST /v1/enrich` body. Enrichment continues in the background; poll `GET /v1/enrich/status`.
+      description: |
+        Accepted `POST /v1/enrich` body. Enrichment continues in the background;
+        poll `GET /v1/enrich/status`. `sourceUris` is present whenever the
+        **running** job is targeted: on a fresh start whose request supplied
+        `sourceUri`/`sourceUris`, and on a re-attach to an already-running
+        targeted job (the list then describes that running job, not the later
+        request). It is omitted when re-attaching to a scope-wide job. On
+        re-attach the body also carries `alreadyRunning: true` and omits `mode`
+        and `startedAt`.
       required: [success, jobId, scopeId, status]
       properties:
         success:
@@ -6432,6 +6649,16 @@ components:
         alreadyRunning:
           type: boolean
           description: Present only when the scope already had a running job and this call re-attached to it.
+        sourceUris:
+          type: array
+          items:
+            type: string
+          description: |
+            Present whenever the **running** job is targeted — on a fresh start
+            that supplied `sourceUri`/`sourceUris`, or on a re-attach to a
+            targeted job — carrying the trimmed, deduplicated, ≤200-entry
+            document list that job is scoped to. Omitted when re-attaching to a
+            scope-wide job, and omitted for a scope-wide incremental run.
     EnrichStatus:
       type: object
       description: Response of `GET /v1/enrich/status`, including live scope counters so a caller can watch the graph fill up.
@@ -6486,8 +6713,8 @@ components:
           description: Failure message when `status` is `failed`; `null` otherwise.
         counts:
           type: object
-          description: Current stored counts for the scope (not the job's own totals).
-          required: [entities, relations, communitySummaries]
+          description: Current stored counts for the scope (not the job's own totals). Every field is always emitted, so a caller never has to guess whether a counter is unsupported.
+          required: [entities, relations, communitySummaries, evidenceContexts, tripleVectors, synonymEdges, activeEvidence, enrichedEvidence, unenrichedEvidence, graphComplete]
           properties:
             entities:
               type: integer
@@ -6509,6 +6736,27 @@ components:
             synonymEdges:
               type: integer
               description: Stored synonym edges (`synonym_edges`) for this scope. `0` until a build has run.
+            activeEvidence:
+              type: integer
+              description: Active, unexpired evidence rows in the scope — the denominator for the coverage counters below.
+            enrichedEvidence:
+              type: integer
+              description: Active, unexpired evidence rows with an up-to-date `enrichment_state` row whose `content_hash` equals the evidence `content_hash`.
+            unenrichedEvidence:
+              type: integer
+              description: Active, unexpired evidence rows still waiting for enrichment (`activeEvidence - enrichedEvidence`); this is what a follow-up scope-wide `POST /v1/enrich` would pick up.
+            graphComplete:
+              type: boolean
+              description: |
+                True whenever `activeEvidence > 0` and every active, unexpired
+                chunk has an up-to-date `enrichment_state` row whose
+                `content_hash` equals the chunk's `content_hash`
+                (`unenrichedEvidence === 0`). A job that skipped
+                already-enriched chunks still leaves it `true` when those
+                skips cover the remaining chunks. A scope enriched earlier
+                still reports `true` if the ingest model is switched off
+                afterwards; a fresh Tier A–C scope with no enrichment reports
+                `false`.
           additionalProperties: false
         job:
           type: object
@@ -6526,6 +6774,11 @@ components:
               enum: [full, communities]
             concurrency:
               type: integer
+            sourceUris:
+              type: array
+              items:
+                type: string
+              description: Present only when the job runs against a bounded document set (`sourceUri` / `sourceUris`); omitted for a scope-wide incremental run.
             progress:
               type: object
               additionalProperties: true

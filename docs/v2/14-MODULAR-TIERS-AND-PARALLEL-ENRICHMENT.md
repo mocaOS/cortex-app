@@ -134,9 +134,11 @@ safe to kill and resume at any point. No phase may run ahead of the data it depe
 ### 3.1 Phase 1 — parallel chunk extraction
 
 `concurrency` workers pull batches of **1–3 chunks from the same source document** per prompt
-(same-document batching keeps pronoun and alias context). Work is tracked in `enrichment_state` keyed
-by `(evidence_id, content_hash, model_id)`, so a re-run after a model change, a document edit or a
-crash processes **only new or changed chunks**; unchanged chunks count `skipped`, never re-billed.
+(same-document batching keeps pronoun and alias context). Work is tracked in `enrichment_state`
+keyed by `(evidence_id, content_hash)`; the producing `model_id` is stored beside it but is not part
+of the skip key. A re-run after a document edit or a crash therefore processes **only new or changed
+chunks**; unchanged chunks count `skipped`, never re-billed, and swapping the ingest model does not
+re-queue them on its own.
 Each batch returns strict JSON with **typed entities** (`Person`, `Organization`, `Work`, `Product`,
 `Concept`, `Event`, `Technology`, `Location`) carrying a terse grounded description and verbatim
 aliases; **directed typed relations** (`FOUNDED`, `CREATED_BY`, `COLLECTED`, `HOSTS`,

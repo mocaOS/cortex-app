@@ -1,6 +1,6 @@
 ---
 title: CLI reference
-description: Every cortex verb, its flags and exit codes — init, serve, record, recall, assert, forget, governance, feeders and sync.
+description: Every cortex verb, its flags and exit codes — init, install, serve, record, recall, assert, forget, governance, feeders and sync.
 ---
 
 The `cortex` binary is the whole product in one executable: onboarding, the local
@@ -34,6 +34,8 @@ how harnesses hand Cortex a structured payload.
 | Verb | What it does | Main flags |
 | --- | --- | --- |
 | `init` | Create `identity.json`, `cortex.db` and `scope:private` | `--principal`, `--dir`, `--json` |
+| `install <agent\|all>` | Wire Cortex into a local agent harness, idempotently | `--home`, `--project`, `--cortex-url`, `--scope`, `--api-key`, `--dry-run` |
+| `uninstall <agent\|all>` | Remove only the Cortex-owned harness entries | `--home`, `--project`, `--dry-run` |
 | `serve` | Start the local HTTP + MCP daemon and the `/ui` Inspector | `--port`, `--host`, `--api-key`, `--curator-token`, `--curator-id` |
 | `showcase` | Seed a rich demo swarm and launch the Inspector | `--port`, `--host`, `--seed-only`, `--curator-token` |
 | `record <text>` | Record immutable, signed Evidence | `--source-uri`, `--source-class`, `--idempotency-key`, `--valid-at`, `--metadata`, `--integrity` |
@@ -55,6 +57,37 @@ how harnesses hand Cortex a structured payload.
 | `health` | One-shot daemon health check | `--json` |
 
 `export` is accepted as an alias for `export-md` by the dispatcher.
+
+### install and uninstall
+
+```bash
+cortex install claude-code          # or: opencode | openclaw | pi | hermes | all
+cortex install all --dry-run        # print the planned files and diffs, write nothing
+cortex uninstall opencode           # remove only Cortex-owned entries
+```
+
+`install` supports `claude-code`, `opencode`, `openclaw`, `pi`, `hermes` and
+`all` (every harness detected on the machine); `uninstall` takes one harness or
+`all`. Point it elsewhere with `--home <dir>` and `--project <dir>`, and at
+another daemon with `--cortex-url`, `--scope` and `--api-key`.
+
+Three properties the installer never breaks:
+
+- **Idempotent merging.** Existing config is read first and Cortex entries are
+  deep-merged beside unrelated providers, agents, servers and hooks. A second run
+  produces byte-identical files and reports `unchanged`, so no duplicate MCP
+  server, hook group, extension or plugin entry ever appears.
+- **Backups before writes.** Rewriting an existing file first copies it to
+  `<file>.cortex.bak`, written once with mode `0600` and never overwritten by a
+  later run, so the first original stays recoverable.
+- **Reversible.** `uninstall` deletes only Cortex-owned keys (and containers it
+  created), removes a file that becomes empty, and leaves user settings intact.
+
+`--dry-run` reports each file as `create`, `update`, `unchanged` or `remove`
+with a `+`/`-`/`~` key diff and touches nothing. Passing a literal `--api-key`
+into a project-committed file prints a warning to use the `${CORTEX_API_KEY}` /
+`{env:CORTEX_API_KEY}` placeholder instead. See
+[harness wiring](/harness-wiring) for what each harness receives.
 
 ### `init` and `serve`
 

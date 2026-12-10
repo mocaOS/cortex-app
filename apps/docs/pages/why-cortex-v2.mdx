@@ -41,6 +41,13 @@ Each element names its nearest occupant in the Dec-2026 field and the proof we p
 
 Plus the cost element that makes 1–8 adoptable: **zero mandatory server LLM bill**, and the price falls when the caller brings a better model — the inverse of every vendor that runs models inside and bills per token.
 
+## Does the rewrite actually work?
+
+Named failures are a design argument, not proof. The measured argument is
+[v1 vs v2](/v1-vs-v2): the frozen v1 build against the latest v2 snapshot, the same embedding,
+rerank and graph model identities on both sides, the six-suite `quick` ladder, the 60-query
+bilingual benchmark, and the one suite v1 still wins printed next to the four it loses.
+
 ## What is not the wedge
 
 Stated plainly, because over-claiming is how this category loses credibility.
