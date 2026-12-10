@@ -490,7 +490,7 @@ self-edit: `/mcp/SKILL.md`.
    a **least-privilege PAT** carrying only the scopes in the menu below. Say it plainly:
    `read_user` / *User: Read* is **never** required.
 4. **A connector plugin:** read the `configSchema` you fetched in Step 1 and ask for each
-   field marked `required: true`, offering the optional filters as one question. The nine
+   field marked `required: true`, offering the optional filters as one question. The thirteen
    built-in connectors and their per-plugin checklists are in the connectable menu below.
 
 ### The connectable menu — answer "what can be connected?" from here
@@ -510,10 +510,11 @@ self-edit: `/mcp/SKILL.md`.
    `cortex_sources({ action: "git_sync", id })`, and `cortex_sources({ action: "git_abort", id })`
    when a sync sticks. HTTP equivalents: `POST /v1/sources/git/verify|browse`,
    `POST /v1/sources/git`, `POST /v1/sources/git/:id/sync|abort`, `GET|PATCH|DELETE /v1/sources/git*`.
-2. **Connector plugins: nine built in, third-party on the same contract.** The catalog is live,
+2. **Connector plugins: thirteen built in, third-party on the same contract.** The catalog is live,
    so never hard-code a form: `cortex_sources({ action: "catalog" })` → `GET /v1/connectors`
    gives each plugin's `configSchema` — ask for every `required: true` field and offer the
-   optional filters as one question. The nine shipped plugins and their short checklists:
+   optional filters as one question. The thirteen shipped zero-dependency plugins and their
+   short checklists:
 
    | Plugin (`id`) | Ask the user for |
    |---|---|
@@ -526,6 +527,10 @@ self-edit: `/mcp/SKILL.md`.
    | **OneDrive Sync** (`onedrive`) | folders, plus an access token (or a public-client refresh token + client ID) |
    | **SharePoint Sync** (`sharepoint`) | tenant ID + client ID + client secret + site URL, plus optional drive names |
    | **YouTube Transcriber** (`youtube`) | video, playlist or channel URLs / `@handle`, plus caption languages |
+   | **Notion** (`notion`) | an integration token (share each page or database with it), plus optional page ids to scope the sync, databases on/off, and a search page cap |
+   | **Slack** (`slack`) | a bot token with `channels:history` (and `channels:read` to discover channels), plus optional channel ids, bot-message and private-channel toggles, and a per-channel message cap |
+   | **S3 / MinIO / R2** (`s3`) | bucket name + access key id + secret access key, plus optional region, custom endpoint, key prefix, path-style toggle, file extensions and a max file size |
+   | **Linear** (`linear`) | a personal API key, plus optional team keys, archived-issue toggle and an issue cap |
 
    Every connector syncs incrementally, keeps the source date as bi-temporal `validAt`, encrypts
    secrets AES-256-GCM at rest, and retracts documents removed upstream. Paperless-ngx
@@ -557,6 +562,31 @@ self-edit: `/mcp/SKILL.md`.
    `cortex compile-skill`, `GET /v1/skills/compile`), per-scope `ScopeOntology`
    (`cortex_scope_ontology`, `PATCH /v1/scopes/:id`), and the ephemeral FTS-only `task` belief
    kind.
+
+### Governance and cancellation over `/mcp` and REST
+
+Current daemons expose four governance operator tools on `/mcp`; each is self-contained and
+maps to the same `/v1/*` route if your client predates it:
+
+| `/mcp` tool | Argument spelling | REST equivalent |
+|---|---|---|
+| `cortex_conflicts` | `action` (`list` \| `resolve`), `scope`, `claimKey`, `resolutionAction` (`accept_winner` \| `retract_both`), `winnerBeliefId`, `reason` | `GET /v1/conflicts`, `POST /v1/conflicts/resolve` |
+| `cortex_entity_timeline` | `entityIdOrName` **required**, `scope`, `includeRetracted`, `limit` | `GET /v1/graph/entity/:id/timeline` |
+| `cortex_deletion_cert` | `action` (`issue` \| `verify`), `tombstoneId`, `certificate`, `expectedPublicKeyPem` | `GET /v1/audit/deletion-certificate/:tombstoneId`, `POST /v1/audit/deletion-certificate/verify` |
+| `cortex_prune` | `scope`, `dryRun`, `taskTtlMs`, `hardForget`, `limit` | `POST /v1/prune` |
+
+`cortex_conflicts` `resolve` is a signed curator act; `cortex_deletion_cert` `issue` returns a
+portable content-free receipt that `verify` checks offline; `cortex_prune` expires
+`metadata.staleAfter` / `ttlMs` evidence, forgets expired beliefs, exempts pinned records, and
+under `dryRun` reports the exact decision set without mutating.
+
+Both background backfills cancel on the wire, not between batches: `POST /v1/enrich/abort` and
+`POST /v1/reembed/abort` tear down an in-flight request immediately, leave already-committed
+batches committed (evidence-first, no rollback), never double-count usage for a cancelled body,
+and let the next run start cleanly. Opt-in `lazyEnrichOnEscalation` (default `false`) enqueues a
+**background** `POST /v1/enrich` for the unenriched documents the confidence router escalated —
+the recall response is never blocked, jobs are deduped per `(scope, document)`, and
+`GET /v1/enrich/status` reports `lazyEnqueued` / `lazySkipped` / `lazyFailed`.
 
 Whenever you connect a source, report what you connected, into which scope, how it will stay
 fresh (`autoSyncMinutes` or a one-shot sync), and that deletion upstream retracts downstream.
@@ -630,9 +660,21 @@ total), at p95 **4228.8 ms**. Escalations are reported, never folded into the co
   9,877 beliefs and 153 community summaries. It pays in background ingest tokens (`2,913` LLM
   calls, ≈3.31M in / 1.76M out at `32×` concurrency for the whole 280-query run) and a heavier
   escalated tail (`p95 4228.8 ms`), never in a rewritten corpus: `POST /v1/enrich` runs after
-  the write commits and is safe to kill. A `profile: "fast"` packs about 12 adjacent chunks into
-  one call — roughly `6×` faster ingest at about `3.5×` fewer output tokens — and
-  `POST /v1/enrich/abort` cancels a run in flight.
+  the write commits and is safe to kill.
+
+**Tier D is one canonical pipeline.** There is no `fast` versus `full` split any more: compact
+typed extraction packs up to **12 chunks** per call (`14,000` chars), so same-document windows
+and cross-document short chunks both ride the same batch, with `4,096` output tokens and
+automatic **batch bisection** (a truncated reply is split and retried, never silently
+shortened). Auto-KG scaffolding is retired once typed entities land
+(`retireAutoScaffolding: true` by default), and low-signal stubs — garbled blocks, sub-minimum
+prose, code/table-only content — are stamped `skipped_low_signal` at zero LLM calls and zero
+tokens instead of being reported as enriched. `graphComplete` then means what it says:
+`activeEvidence > 0 && enriched + skipped >= activeEvidence`, so an honest backfill reaches
+`100%` and a re-run after a stub becomes prose flips that row to `enriched`.
+`POST /v1/enrich/abort` cancels a run in flight and `POST /v1/reembed/abort` an embedding
+backfill. The `profile` field is still accepted as a deprecated no-op for older clients; do not
+send it.
 
 Downgrading is unsetting a variable. Vectors stay under their `embedder_id`, enrichment keeps
 its claim sets, and the affected arm reports `skipped` — so a later re-upgrade is instant.

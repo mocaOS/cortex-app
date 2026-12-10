@@ -1,7 +1,7 @@
 ---
 name: mcp
 version: "2.0.0"
-description: Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its source, page, conflict, timeline, deletion-certificate and prune tools, exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, the nine built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.
+description: Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its source, page, conflict, timeline, deletion-certificate and prune tools, exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.
 category: core
 status: active
 license: Apache-2.0
@@ -241,6 +241,15 @@ portable content-free receipt (plus its Markdown rendering) that `verify` checks
 `cortex_prune` expires evidence with `metadata.staleAfter`/`ttlMs`, forgets expired beliefs,
 exempts pinned records, and reports the exact decision set under `dryRun` without mutating.
 
+Background work cancels on the wire too, not between batches: `POST /v1/enrich/abort` and
+`POST /v1/reembed/abort` tear down the in-flight request immediately, leave already-committed
+batches committed, never double-count usage for a cancelled body, and let the next run start
+cleanly. Opt-in `lazyEnrichOnEscalation` (default `false`) enqueues a **background**
+`POST /v1/enrich` for the unenriched documents a confidence-routed recall escalated — the recall
+response is never blocked and its scores are unchanged, jobs are deduped per `(scope, document)`,
+concurrency is bounded, and `GET /v1/enrich/status` reports `lazyEnqueued` / `lazySkipped` /
+`lazyFailed`.
+
 Two consequences a cold-start agent must internalise: the daemon surface uses a bare
 `scope` argument (resolved `private` → `scope:private`), and its `cortex_assert` demands
 `claim_key` + `derived_from` even though the canonical schema marks `claim_key` optional.
@@ -309,7 +318,7 @@ HTTP equivalents: `POST /v1/sources/git/verify`, `POST /v1/sources/git/browse`,
 `POST /v1/sources/git/:id/sync`, `POST /v1/sources/git/:id/abort`. The legacy
 `/v1/sources/github*` routes remain 100% compatible and default `vendor: "github"`.
 
-### Connector plugins — nine built in, third-party by the same contract
+### Connector plugins — thirteen built in, third-party by the same contract
 
 A plugin declares `id`, `label`, `description`, `configSchema`, `validateConfig`, `verify` and
 `fetchDelta`. Unused plugins cost zero bytes and zero startup time; adding one needs no new
@@ -317,7 +326,7 @@ SQLite table and no custom UI, because `/ui` renders its form from `configSchema
 `cortex_sources({ action: "catalog" })` serves the same schema to you. Ask for each
 `required: true` field and offer the optional filters as one question.
 
-**The nine built-in connectors, each with the short checklist to collect:**
+**The thirteen built-in zero-dependency connectors, each with the short checklist to collect:**
 
 | Plugin (`id`) | Ask the user for |
 |---|---|
@@ -330,6 +339,10 @@ SQLite table and no custom UI, because `/ui` renders its form from `configSchema
 | **OneDrive Sync** (`onedrive`) | folders, plus an access token (or a public-client refresh token + client ID) |
 | **SharePoint Sync** (`sharepoint`) | tenant ID + client ID + client secret + site URL, plus optional drive names |
 | **YouTube Transcriber** (`youtube`) | video, playlist or channel URLs / `@handle`, plus caption languages |
+| **Notion** (`notion`) | an integration token (share each page or database with it), plus optional page ids to scope the sync, databases on/off, and a search page cap |
+| **Slack** (`slack`) | a bot token with `channels:history` (and `channels:read` to discover channels), plus optional channel ids, bot-message and private-channel toggles, and a per-channel message cap |
+| **S3 / MinIO / R2** (`s3`) | bucket name + access key id + secret access key, plus optional region, custom endpoint, key prefix, path-style toggle, file extensions and a max file size |
+| **Linear** (`linear`) | a personal API key, plus optional team keys, archived-issue toggle and an issue cap |
 
 Every connector reconciles on an opaque cursor (Paperless-ngx queries `modified__gt`), keeps the
 source date as bi-temporal `validAt`, resolves names into a Markdown header and structured
@@ -399,9 +412,14 @@ server.
 
 ### Background enrichment jobs
 
-`POST /v1/enrich` accepts `profile: "fast"` to pack about 12 adjacent chunks into one call
-(`"full"` keeps one request per chunk), and `POST /v1/enrich/abort` cancels a run in flight —
-mirroring `POST /v1/reembed` and `POST /v1/reembed/abort` for embedding backfills.
+Tier D is one canonical pipeline: `POST /v1/enrich` packs up to **12 chunks** (`14,000` chars)
+per call — same-document windows and cross-document short chunks both ride the batch — at
+`4,096` output tokens with automatic batch bisection on a truncated reply, and retires Auto-KG
+scaffolding once typed entities land (`retireAutoScaffolding: true` default; `chunksPerCall`
+1–24 stays a tuning knob). Low-signal stubs are stamped `skipped_low_signal` at `0` LLM calls /
+`0` tokens, so `graphComplete` honestly reaches `100%`. `POST /v1/enrich/abort` cancels a run in
+flight, mirroring `POST /v1/reembed` and `POST /v1/reembed/abort` for embedding backfills. A
+legacy `profile` field is accepted as a no-op; do not send it.
 
 Whenever you connect something, report: what you connected, into which scope, how it stays
 fresh (`autoSyncMinutes` or one-shot), and that an upstream deletion retracts downstream.
@@ -448,8 +466,8 @@ for what a probe cannot answer:
    repository URL (or browse their repos after a token), and a least-privilege PAT — state the
    exact scopes and that `read_user` / *User: Read* is **never** required.
 4. A connector: every `required: true` field from its live `configSchema`, with optional filters
-   asked as one question. The nine built-in connectors and their per-plugin checklists are in
-   "Connectable sources over MCP" above.
+   asked as one question. The thirteen built-in connectors and their per-plugin checklists are
+   in "Connectable sources over MCP" above.
 
 ## Pi
 

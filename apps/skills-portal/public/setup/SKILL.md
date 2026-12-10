@@ -1,7 +1,7 @@
 ---
 name: setup
 version: "2.0.0"
-description: Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, nine built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → full LLM graph, plus Fast Tier D and enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.
+description: Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, thirteen zero-dependency built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → unified Tier D LLM graph with wire-level enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.
 category: core
 status: active
 license: Apache-2.0
@@ -265,8 +265,8 @@ Flags: `--home`, `--project`, `--cortex-url`, `--scope`, `--api-key`, `--dry-run
    repository URL (or browse their repos after a token), and a least-privilege PAT — name the
    exact scopes below and say that `read_user` / *User: Read* is **never** required.
 4. A connector: read its `configSchema` from the catalog and ask for each `required: true`
-   field, with the optional filters as one question. The nine built-in connectors and their
-   per-plugin checklists are in "What can be connected to Cortex?" below.
+   field, with the optional filters as one question. The thirteen built-in connectors and
+   their per-plugin checklists are in "What can be connected to Cortex?" below.
 
 Exact per-client blocks for self-editing: `/mcp/SKILL.md`; per-harness detail: `/pi`,
 `/hermes`, `/openclaw`, `/opencode`, `/claude-code`.
@@ -309,7 +309,7 @@ HTTP equivalents: `POST /v1/sources/git/verify`, `POST /v1/sources/git/browse`,
 `POST /v1/sources/git/:id/sync`, `POST /v1/sources/git/:id/abort`. The legacy
 `/v1/sources/github*` routes keep working with `vendor: "github"` implied.
 
-### 2. Connector plugins — nine built in, third-party on the same contract
+### 2. Connector plugins — thirteen built in, third-party on the same contract
 
 A plugin is a small module with `id`, `label`, `description`, `configSchema`, `validateConfig`,
 `verify` and `fetchDelta`. Unused plugins cost zero bytes and zero startup time. Adding one
@@ -317,7 +317,7 @@ needs no new SQLite table and no custom UI: the `/ui` Documents view renders the
 from `configSchema`, and `cortex_sources({ action: "catalog" })` serves the same schema to an
 agent. Ask for each field marked `required: true`, with the optional filters as one question.
 
-**The nine built-in connectors, each with the short checklist to collect:**
+**The thirteen built-in zero-dependency connectors, each with the short checklist to collect:**
 
 | Plugin (`id`) | Ask the user for |
 |---|---|
@@ -330,6 +330,10 @@ agent. Ask for each field marked `required: true`, with the optional filters as 
 | **OneDrive Sync** (`onedrive`) | folders, plus an access token (or a public-client refresh token + client ID) |
 | **SharePoint Sync** (`sharepoint`) | tenant ID + client ID + client secret + site URL, plus optional drive names |
 | **YouTube Transcriber** (`youtube`) | video, playlist or channel URLs / `@handle`, plus caption languages |
+| **Notion** (`notion`) | an integration token (share each page or database with it), plus optional page ids to scope the sync, databases on/off, and a search page cap |
+| **Slack** (`slack`) | a bot token with `channels:history` (and `channels:read` to discover channels), plus optional channel ids, bot-message and private-channel toggles, and a per-channel message cap |
+| **S3 / MinIO / R2** (`s3`) | bucket name + access key id + secret access key, plus optional region, custom endpoint, key prefix, path-style toggle, file extensions and a max file size |
+| **Linear** (`linear`) | a personal API key, plus optional team keys, archived-issue toggle and an issue cap |
 
 **Shape of a sync.** Every connector reconciles on an opaque cursor (Paperless-ngx on
 `modified__gt`), keeps the source's own date as bi-temporal `validAt`, resolves names into a
@@ -480,11 +484,16 @@ Rules:
   and new spaces is refused (`embedder_mismatch`).
 - **Enrichment is background work.** It runs after the write commits, never blocks a write or a
   recall, is safe to kill, and resumes from its last checkpoint.
-- **Fast Tier D is one flag.** `POST /v1/enrich` with `profile: "fast"` packs about 12 adjacent
-  chunks of a document into one ~14k-char call instead of one call per chunk — roughly `6×`
-  faster live ingest at about `3.5×` fewer output tokens; the default
-  `profile: "full"` keeps the historical per-chunk behaviour. `POST /v1/enrich/abort` cancels a
-  running enrichment (and `POST /v1/reembed/abort` an embedding backfill) without losing progress.
+- **Tier D is one pipeline.** `POST /v1/enrich` runs the single canonical compact pipeline:
+  up to `12` chunks (`14,000` chars) per call — same-document windows and cross-document short
+  chunks both pack — at `4,096` output tokens with automatic **batch bisection** on a truncated
+  reply, retiring Auto-KG scaffolding once typed entities land (`retireAutoScaffolding: true`
+  by default). Low-signal stubs are stamped `skipped_low_signal` at `0` LLM calls / `0` tokens,
+  so `graphComplete` reaches `100%` honestly. `POST /v1/enrich/abort` cancels a running
+  enrichment on the wire (and `POST /v1/reembed/abort` an embedding backfill) without losing
+  committed progress. `profile` is accepted as a deprecated no-op; do not send it.
+  Opt-in `lazyEnrichOnEscalation` (default `false`) enqueues background enrichment for the
+  unenriched documents a confidence-routed recall escalated, deduped per `(scope, document)`.
 - **Downgrade is unsetting a variable.** Vectors stay under their `embedder_id`, LLM nodes/edges keep
   their claim sets, and the affected arm reports `skipped` with `embedding_unconfigured` or
   `ingest_unconfigured`, so a later re-upgrade is instant.
@@ -604,10 +613,11 @@ Both actions are non-blocking, idempotent and resumable: the `POST` returns a jo
 | Action | Start | Poll | Abort | Requires |
 |---|---|---|---|---|
 | Backfill embeddings | `POST /v1/reembed` `{ scope, concurrency?, batchSize?, force? }` | `GET /v1/reembed/status?jobId=` (or `?scope=`) | `POST /v1/reembed/abort` | an embedding role |
-| Enrich graph | `POST /v1/enrich` `{ scope, mode?: "full" \| "communities", profile?: "fast" \| "full", concurrency?, sourceUri?, sourceUris? }` | `GET /v1/enrich/status?jobId=` (or `?scope=`) | `POST /v1/enrich/abort` | `CORTEX_INGEST_MODEL` |
+| Enrich graph | `POST /v1/enrich` `{ scope, mode?: "full" \| "communities", concurrency?, chunksPerCall?, retireAutoScaffolding?, sourceUri?, sourceUris? }` | `GET /v1/enrich/status?jobId=` (or `?scope=`) | `POST /v1/enrich/abort` | `CORTEX_INGEST_MODEL` |
 
-`profile: "fast"` packs about 12 adjacent chunks into one ~14k-char call; `profile: "full"` (the
-default) keeps one request per chunk, and an explicit `chunksPerCall` (1–24) always wins.
+`chunksPerCall` (1–24, default `12`) sizes the compact batch; `retireAutoScaffolding` defaults to
+`true`. Both are tuning knobs on one pipeline — there is no `profile` to choose, and a legacy
+`profile` field is tolerated as a no-op.
 
 `reembed` walks stored evidence in bounded batches, writes vectors **beside** the existing rows, and
 flips the scope's active `embedder_id` only when the batch completes. `enrich` runs extraction →
@@ -619,8 +629,11 @@ new `content_hash` re-queues automatically); pass `sourceUri` (one document) or 
 not re-queue unchanged chunks. Progress is `{ status, progress: { phase, totalChunks, processedChunks, skippedChunks,
 failedChunks, … }, counts: { entities, relations, communitySummaries, activeEvidence,
 enrichedEvidence, unenrichedEvidence, graphComplete } }`, and completion is honest:
-`done + skipped + errors == total`, with errors carrying reason codes. `graphComplete: true` means
-every active chunk of the scope has an up-to-date `enrichment_state` row — a `202` never implies it.
+`done + skipped + errors == total`, with errors carrying reason codes. A skipped chunk is
+`skipped_already_enriched` (content hash already recorded) or `skipped_low_signal` (garbled,
+sub-minimum prose, or code/table-only content at `0` LLM calls / `0` tokens) — never counted as
+enriched. `graphComplete: true` means `activeEvidence > 0 && enriched + skipped >= activeEvidence`,
+so it can honestly reach `100%`; a `202` never implies it.
 `enrich` names the missing variable (`llm_ingestion_not_configured`) when no ingest model is set.
 
 ## Zero-Docker footprint

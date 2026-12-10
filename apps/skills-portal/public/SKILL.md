@@ -145,9 +145,14 @@ upload on a model:
    `cortex watch-dir`) — zero keys, zero sockets, signed and searchable in the same minute.
 3. **Configure the highest rung that probes clean**, run `POST /v1/reembed` when an embedding
    model appears, leave `POST /v1/enrich` in the background — or stay on Tier A and say so.
-   Upgrading never re-uploads. Tier D enrichment also offers a `profile: "fast"` that packs
-   about 12 adjacent chunks into one call — roughly `6×` faster ingest at about `3.5×` fewer
-   output tokens — and `POST /v1/enrich/abort` to cancel a run mid-flight.
+   Upgrading never re-uploads. Tier D is **one** canonical enrichment pipeline: compact typed
+   extraction packs up to **12 chunks** (`14,000` chars) per call — same-document and
+   cross-document short chunks alike — at `4,096` output tokens with automatic batch
+   bisection on a truncated reply, retires the Auto-KG scaffolding once typed entities land
+   (`retireAutoScaffolding: true` by default), and stamps low-signal stubs
+   `skipped_low_signal` so `graphComplete` honestly reaches `100%`.
+   `POST /v1/enrich/abort` cancels a run mid-flight on the wire; `POST /v1/reembed/abort`
+   does the same for an embedding backfill.
 
 Full per-suite, per-hop, router and τ tables: `/cortex/SKILL.md` and
 `evals/tier-ladder/results/tier-comparison.md`.
@@ -236,11 +241,12 @@ Everything else is discoverable. Ask for these, briefly, one group at a time:
    browse their repos once a token is provided — and a **least-privilege personal access
    token** with only the scopes listed in "What can be connected to Cortex?" below. Say
    plainly that `read_user` / *User: Read* is **never** required.
-4. **A connector plugin** — the nine built in (Paperless-ngx, Web Import & Crawler, WebDAV,
-   Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint, YouTube) plus any third-party
-   plugin the catalog lists. Read its `configSchema` from Step 1 and ask for each field
-   marked `required: true`; offer the optional filters as a single question, not five. The
-   per-plugin checklist is in "What can be connected to Cortex?" below.
+4. **A connector plugin** — the **13** zero-dependency connectors built in (Paperless-ngx,
+   Web Import & Crawler, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint,
+   YouTube, Notion, Slack, S3 / MinIO / R2, Linear) plus any third-party plugin the catalog
+   lists. Read its `configSchema` from Step 1 and ask for each field marked `required: true`;
+   offer the optional filters as a single question, not five. The per-plugin checklist is in
+   "What can be connected to Cortex?" below.
 
 ## What can be connected to Cortex?
 
@@ -254,10 +260,10 @@ value-keyed deletion cascades.
    content-hash sync with clean retraction and abort/unlock. MCP flow:
    `cortex_sources({ action: "git_verify" })` → optional `git_browse` →
    `git_connect` → `git_sync` (`git_abort` if a run sticks).
-2. **Connector plugins — nine built in, third-party on the same contract.** Ask
+2. **Connector plugins — thirteen built in, third-party on the same contract.** Ask
    `cortex_sources({ action: "catalog" })` (or `GET /v1/connectors`) for the live
-   `configSchema` and request only the fields it marks `required: true`. The nine shipped
-   plugins, each with the short checklist to collect:
+   `configSchema` and request only the fields it marks `required: true`. The thirteen shipped
+   zero-dependency plugins, each with the short checklist to collect:
 
    | Plugin (`id`) | Ask the user for |
    |---|---|
@@ -270,6 +276,10 @@ value-keyed deletion cascades.
    | **OneDrive Sync** (`onedrive`) | folders, plus an access token (or a public-client refresh token + client ID) |
    | **SharePoint Sync** (`sharepoint`) | tenant ID + client ID + client secret + site URL, plus optional drive names |
    | **YouTube Transcriber** (`youtube`) | video, playlist or channel URLs / `@handle`, plus caption languages |
+   | **Notion** (`notion`) | an integration token (share each page or database with it), plus optional page ids to scope the sync, databases on/off, and a search page cap |
+   | **Slack** (`slack`) | a bot token with `channels:history` (and `channels:read` to discover channels), plus optional channel ids, bot-message and private-channel toggles, and a per-channel message cap |
+   | **S3 / MinIO / R2** (`s3`) | bucket name + access key id + secret access key, plus optional region, custom endpoint, key prefix, path-style toggle, file extensions and a max file size |
+   | **Linear** (`linear`) | a personal API key, plus optional team keys, archived-issue toggle and an issue cap |
 
    Every connector syncs incrementally, keeps source dates as bi-temporal `validAt`, encrypts
    secrets AES-256-GCM at rest, and retracts documents removed upstream. MCP flow:
