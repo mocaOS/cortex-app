@@ -30,6 +30,34 @@ export interface WorkerTokenUsage {
   totalTokens: number;
 }
 
+/**
+ * Wave 34 — per-phase call receipts of one graph-enrichment run.
+ *
+ * Every counter is an *observed* count of the run that produced it, never an
+ * estimate, so a future wave can prove which phase spent the calls:
+ *
+ *  - `extract` — extraction LLM calls (one per batch, bisected retry included).
+ *  - `bisections` — batches split because a call failed or because a salvaged
+ *    answer left chunks with zero attributed output.
+ *  - `salvaged` — batches recovered from a truncated JSON answer instead of
+ *    being retried from scratch.
+ *  - `semanticGainLlm` — SG²RAG calls for the narrow ambiguous band only.
+ *  - `semanticGainDet` — pairs labelled by the deterministic classifier
+ *    (zero sockets; the number is a CPU-work receipt, not a call count).
+ *  - `communities` — community-summary LLM calls.
+ *
+ * Additive and optional on every progress/result payload: a reader that predates
+ * the field simply does not see it.
+ */
+export interface GraphEnrichmentPhaseCalls {
+  extract: number;
+  bisections: number;
+  salvaged: number;
+  semanticGainLlm: number;
+  semanticGainDet: number;
+  communities: number;
+}
+
 export interface OperationRejection {
   /** Zero-based index of the operation in the model's proposed batch. */
   operationIndex: number;

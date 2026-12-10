@@ -4,12 +4,14 @@
  * Three things are proven here, hermetically (in-memory SQLite, scripted model,
  * zero network):
  *
- *  1. **Cross-document short-chunk packing.** Twelve 1-chunk documents share a
- *     *single* extraction call (they used to cost twelve), each fence carries
- *     its own `source` attribute, and every claim still lands on the exact
- *     `evidence_id` of its own document. A truncated cross-document batch
- *     bisects cleanly and isolates one poison document without dropping its
- *     eleven neighbours, and a long document still windows alone.
+ *  1. **Cross-document short-chunk packing.** Twelve 1-chunk documents pack
+ *     four coherent documents per extraction call (Wave 34 lowered the
+ *     cross-document cap from 12 to 4 after 12-document packs truncated their
+ *     JSON), each fence carries its own `source` attribute, and every claim
+ *     still lands on the exact `evidence_id` of its own document. A truncated
+ *     cross-document batch bisects cleanly and isolates one poison document
+ *     without dropping its eleven neighbours, and a long document still
+ *     windows alone.
  *  2. **Unified Tier D.** There is no `full`/`fast` split any more: the default
  *     worker uses the compact `GRAPH_EXTRACT_SYSTEM_PROMPT`, packs 12 chunks,
  *     retires Auto-KG scaffolding, and the deprecated `profile` field is a
@@ -47,6 +49,7 @@ import {
   ensureGraphEnrichmentSchema,
   type CompilerLlmClient,
 } from "../src/index.ts";
+import { extractionOutputTokenBudget } from "../src/enricher.ts";
 
 const engines: CortexEngine[] = [];
 const tempDirs: string[] = [];
@@ -208,18 +211,32 @@ describe("Wave 33B — cross-document short-chunk packing", () => {
     }).run();
 
     const extraction = llm.extractionCalls();
-    // One call covers all twelve documents (was twelve single-chunk calls).
-    expect(extraction.length).toBe(1);
-    const prompt = extraction[0]?.userPrompt ?? "";
-    expect(prompt).toContain("source: (multiple documents)");
-    // Every chunk is tagged with its own sanitized source.
-    for (let index = 0; index < 12; index += 1) {
-      expect(prompt).toContain(`<<<CORTEX_CHUNK_${index} source="${shortDocSource(index)}">>>`);
+    // Wave 34: four *coherent* documents per call (three calls for twelve
+    // one-chunk documents) instead of one 12-document call whose ~340 output
+    // tokens per document truncated its JSON and lost half the graph.
+    expect(extraction.length).toBe(3);
+    for (const call of extraction) {
+      const prompt = call.userPrompt;
+      expect(prompt).toContain("source: (multiple documents)");
+      const chunks = fencedChunks(prompt);
+      expect(chunks.length).toBeGreaterThanOrEqual(1);
+      expect(chunks.length).toBeLessThanOrEqual(4);
     }
-    expect(prompt).toContain("entry K11");
-    expect(fencedChunks(prompt).length).toBe(12);
-    // A twelve-chunk batch asks for the wider output budget, never 2 048.
-    expect(extraction[0]?.maxTokens).toBe(4_096);
+    // Every document appears in exactly one prompt, under its own source tag.
+    for (let index = 0; index < 12; index += 1) {
+      const pad = String(index).padStart(2, "0");
+      const carrying = extraction.filter((call) =>
+        call.userPrompt.includes(`source="${shortDocSource(index)}"`),
+      );
+      expect(carrying.length).toBe(1);
+      expect(carrying[0]?.userPrompt).toContain(`entry K${pad}`);
+    }
+    // The output budget scales with the pack instead of a fixed 4 096.
+    for (const call of extraction) {
+      expect(call.maxTokens).toBe(extractionOutputTokenBudget(fencedChunks(call.userPrompt).length));
+      expect(call.maxTokens).toBeGreaterThanOrEqual(1_536);
+      expect(call.maxTokens).toBeLessThanOrEqual(8_192);
+    }
 
     expect(result.failedChunks).toBe(0);
     expect(result.processedChunks).toBe(12);
@@ -297,12 +314,12 @@ describe("Wave 33B — cross-document short-chunk packing", () => {
     expect(enrichedIds.sort()).toEqual([...healthyIds].sort());
     expect(enrichedIds).not.toContain(brokenId);
 
-    // Bisection really walked down to the single poisoned document: the batch
-    // sizes shrink 12 -> 6 -> 3 -> 2 -> 1 and the isolated call falls back to
-    // the single-document header/plain fence format.
+    // Bisection really walked down to the single poisoned document: Wave 34
+    // packs at most four documents per call, so the sizes shrink 4 -> 2 -> 1 and
+    // the isolated call falls back to the single-document header/plain fence.
     const sizes = llm.extractionCalls().map((call) => fencedChunks(call.userPrompt).length);
-    expect(sizes).toContain(12);
-    expect(sizes).toContain(6);
+    expect(sizes).toContain(4);
+    expect(sizes).toContain(2);
     expect(sizes).toContain(1);
     const isolated = llm
       .extractionCalls()
@@ -499,8 +516,9 @@ describe("Wave 33B — unified Tier D", () => {
     const bare = await run();
     const legacyFull = await run("full");
     const legacyFast = await run("fast");
-    // Identical behaviour: one call, the same compact prompt, the same budget.
-    expect(bare.calls).toBe(1);
+    // Identical behaviour: the same coherent 4-document packs, the same prompt,
+    // the same per-pack budget.
+    expect(bare.calls).toBe(3);
     expect(legacyFull).toEqual(bare);
     expect(legacyFast).toEqual(bare);
     expect(bare.systemPrompt).toBe(GRAPH_EXTRACT_SYSTEM_PROMPT);

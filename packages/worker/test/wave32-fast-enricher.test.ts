@@ -45,7 +45,7 @@ import {
   ensureGraphEnrichmentSchema,
   type CompilerLlmClient,
 } from "../src/index.ts";
-import { FAST_GRAPH_EXTRACT_SYSTEM_PROMPT } from "../src/enricher.ts";
+import { FAST_GRAPH_EXTRACT_SYSTEM_PROMPT, extractionOutputTokenBudget } from "../src/enricher.ts";
 
 const engines: CortexEngine[] = [];
 
@@ -748,19 +748,24 @@ describe("Wave 32 — batch-level failure bisection", () => {
 
     const wide = llm.calls.filter((call) => fencedChunkCount(call.userPrompt) === 8);
     expect(wide.length).toBe(1);
-    // A >4-chunk batch asks for the wider output budget instead of 2 048.
-    expect(wide[0]?.maxTokens).toBeGreaterThanOrEqual(4_096);
+    // Wave 34: the output budget scales with the pack — an 8-chunk call asks
+    // for 768 + 8·420 = 4,128 tokens, well above the old fixed 4,096 ceiling.
+    expect(wide[0]?.maxTokens).toBe(extractionOutputTokenBudget(8));
+    expect(wide[0]?.maxTokens).toBeGreaterThan(4_096);
 
     // The bisecting retry shows up as two independent 4-chunk calls, and every
-    // extraction call keeps the wide budget (a dense post-bisection batch can
+    // extraction call keeps the scaled budget (a dense post-bisection batch can
     // need it just as much as the parent).
     const halves = llm.calls.filter((call) => fencedChunkCount(call.userPrompt) === 4);
     expect(halves.length).toBeGreaterThanOrEqual(2);
-    expect(halves.every((call) => call.maxTokens === 4_096)).toBe(true);
+    expect(halves.every((call) => call.maxTokens === extractionOutputTokenBudget(4))).toBe(true);
     expect(
       llm.calls
         .filter((call) => call.systemPrompt === GRAPH_EXTRACT_SYSTEM_PROMPT)
-        .every((call) => call.maxTokens === 4_096),
+        .every(
+          (call) =>
+            call.maxTokens === extractionOutputTokenBudget(fencedChunkCount(call.userPrompt)),
+        ),
     ).toBe(true);
     // The two halves together carry all eight chunks exactly once.
     const covered = halves

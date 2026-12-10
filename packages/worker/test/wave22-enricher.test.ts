@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   CortexEngine,
   DEFAULT_PRIVATE_SCOPE_ID,
+  DETERMINISTIC_SEMANTIC_GAIN_MODEL_ID,
   DeterministicMultilingualEmbedder,
   generateKeypair,
   normalizeAutoEntityName,
@@ -1232,7 +1233,7 @@ describe("GraphEnrichmentWorker Wave 28 upgrades", () => {
     }
   }, 30_000);
 
-  test("L6 + I11: SG²RAG gain edges batch two chunks per call, stamp integrity, and replay for free", async () => {
+  test("L6 + I11: deterministic SG²RAG gain edges stamp integrity, spend zero calls, and replay for free", async () => {
     const { engine, human, agent, scopeId } = setup();
     const shared = [
       "Museum of Crypto Art weekly operations note.",
@@ -1306,18 +1307,11 @@ describe("GraphEnrichmentWorker Wave 28 upgrades", () => {
       semanticGain: true,
     }).run();
 
-    // Four chunks, four uncached cross-document pairs -> two batched calls.
-    expect(gainCalls.length).toBe(2);
-    for (const prompt of gainCalls) {
-      const blocks = prompt.match(/\[chunk #\d+/g) ?? [];
-      expect(blocks.length).toBeLessThanOrEqual(2);
-      expect(blocks.length).toBeGreaterThanOrEqual(1);
-    }
-    const totalBlocks = gainCalls.reduce(
-      (sum, prompt) => sum + (prompt.match(/\[chunk #\d+/g) ?? []).length,
-      0,
-    );
-    expect(totalBlocks).toBeGreaterThan(gainCalls.length);
+    // Wave 34: four chunks, four uncached cross-document pairs, all in a
+    // deterministic band -> zero SG²RAG LLM calls (was two batched calls).
+    expect(gainCalls.length).toBe(0);
+    expect(first.phaseCalls?.semanticGainLlm).toBe(0);
+    expect(first.phaseCalls?.semanticGainDet).toBe(4);
 
     const edges = engine.db
       .prepare(
@@ -1330,9 +1324,11 @@ describe("GraphEnrichmentWorker Wave 28 upgrades", () => {
     expect(edges.length).toBe(4);
     expect(first.semanticGainEdgesUpserted).toBe(4);
     for (const edge of edges) {
-      expect(edge.gain).toBe(0.6);
+      // These four documents add a same-register paragraph to each other
+      // (`Minor`), so the deterministic weight is 0.25 and never inflated.
+      expect(edge.gain).toBe(0.25);
+      expect(edge.modelId).toBe(DETERMINISTIC_SEMANTIC_GAIN_MODEL_ID);
       expect(edge.src).not.toBe(edge.dst);
-      expect(edge.modelId).toBe(llm.client.model);
       if (edge.src === untrustedId || edge.dst === untrustedId) {
         expect(edge.integrity).toBe("untrusted_external");
       } else {

@@ -120,6 +120,19 @@ export interface TierEnrichmentStats {
   enrichedEvidence: number;
   skippedLowSignalEvidence: number;
   graphComplete: boolean;
+  /**
+   * Wave 34: per-phase call receipts of the run that produced this tier.
+   * Additive and optional — a run payload that predates the counters renders
+   * "—" rather than a fabricated zero.
+   */
+  phaseCalls?: {
+    extract: number;
+    bisections: number;
+    salvaged: number;
+    semanticGainLlm: number;
+    semanticGainDet: number;
+    communities: number;
+  };
 }
 
 export interface GraphRichness {
@@ -778,6 +791,31 @@ export function renderComparisonMarkdown(report: TierLadderReport): string {
       );
     }
     lines.push("");
+
+    const phaseTiers = enrichmentTiers.filter(
+      (tier) => tier.enrichment?.phaseCalls !== undefined,
+    );
+    if (phaseTiers.length > 0) {
+      lines.push("### Per-phase call receipts (Wave 34)");
+      lines.push("");
+      lines.push(
+        "`bisections` counts batches split after a failed or partly salvaged answer, `salvaged` counts answers recovered from truncated JSON. " +
+          "`SG²RAG deterministic pairs` is a CPU-work receipt (zero sockets), `SG²RAG LLM calls` the compact digest adjudication only.",
+      );
+      lines.push("");
+      lines.push(
+        "| Tier | Extraction calls | Bisections | Salvaged answers | SG²RAG LLM calls | SG²RAG deterministic pairs | Community calls |",
+      );
+      lines.push("|---|---|---|---|---|---|---|");
+      for (const tier of phaseTiers) {
+        const phaseCalls = tier.enrichment?.phaseCalls;
+        if (phaseCalls === undefined) continue;
+        lines.push(
+          `| **${tier.tier}** | ${phaseCalls.extract} | ${phaseCalls.bisections} | ${phaseCalls.salvaged} | ${phaseCalls.semanticGainLlm} | ${phaseCalls.semanticGainDet} | ${phaseCalls.communities} |`,
+        );
+      }
+      lines.push("");
+    }
   }
 
   lines.push("## Enriched graph richness (all suites, per tier)");
