@@ -19,7 +19,8 @@
  *     (`auto`-only) scope.
  *  4. `listScopeDocuments()` classifies and filters multi-forge (`gitlab`,
  *     `gitea`), connector (`paperless-ngx`, plugin ids) and legacy
- *     (`github`, `upload`, `api`) sources consistently.
+ *     (`github`, `upload`, `api`) sources consistently, and reads the
+ *     `all` / `*` sentinels `/ui` sends as "no source-type filter".
  */
 
 import { describe, expect, test } from "bun:test";
@@ -719,6 +720,34 @@ describe("listScopeDocuments source classification", () => {
       const searched = listScopeDocuments(engine.db, scopeId, { sourceType: "upload", query: "leave" });
       expect(searched.total).toBe(1);
       expect(searched.documents[0]?.filename).toBe("leave.md");
+    } finally {
+      engine.close();
+    }
+  });
+
+  // Live regression: `/ui` sends `?sourceType=all` for its unfiltered Documents
+  // tab. Binding that literal produced `WHERE sourceType = 'all'` and an empty
+  // page; `all` / `*` / empty must mean "no filter", like `enrichment: "all"`.
+  test("treats `all`, `*` and empty sourceType as unfiltered", () => {
+    const { engine, scopeId } = setup("documents-sentinel");
+    try {
+      DOCUMENTS.forEach((document, index) => {
+        insertDocument(engine, scopeId, index, document.uri, document.sourceClass);
+      });
+
+      for (const sourceType of ["all", "ALL", "*", "", "  "]) {
+        const listed = listScopeDocuments(engine.db, scopeId, { sourceType });
+        expect(listed.total).toBe(DOCUMENTS.length);
+        expect(listed.documents).toHaveLength(DOCUMENTS.length);
+        for (const document of DOCUMENTS) {
+          expect(listed.documents.some((entry) => entry.sourceUri === document.uri)).toBe(true);
+        }
+      }
+
+      // Still composes with the other filters.
+      const withQuery = listScopeDocuments(engine.db, scopeId, { sourceType: "all", query: "leave" });
+      expect(withQuery.total).toBe(1);
+      expect(withQuery.documents[0]?.filename).toBe("leave.md");
     } finally {
       engine.close();
     }

@@ -352,6 +352,40 @@ select.input {
 .docs-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: start; }
 .docs-grid .panel { height: 100%; display: flex; flex-direction: column; }
 .docs-grid .panel__body { display: flex; flex-direction: column; gap: 14px; flex: 1; }
+
+/* Library-first Documents view: the add-source forms live behind one compact
+   strip + a collapsible tabbed panel so the document table owns the fold. */
+.docs-sources-strip { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.source-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 12px; border-radius: 9999px;
+  border: 1px solid var(--line-strong); background: var(--surface);
+  color: var(--ink-dim); font: 500 12px/1 var(--sans); cursor: pointer;
+  transition: color 140ms ease, border-color 140ms ease, background 140ms ease;
+}
+.source-chip:hover, .source-chip:focus-visible {
+  color: var(--ink); border-color: var(--accent); background: rgba(249, 115, 22, 0.08);
+}
+.source-chip span { color: var(--ink); font-variant-numeric: tabular-nums; }
+.docs-sources-panel { display: flex; flex-direction: column; overflow: hidden; }
+.docs-sources-panel[hidden] { display: none; }
+.docs-sources-panel__head {
+  display: flex; flex-wrap: wrap; gap: 8px 12px;
+  align-items: center; justify-content: space-between;
+  padding: 6px 12px 0; border-bottom: 1px solid var(--line);
+}
+.docs-source-tabs { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.docs-source-tab {
+  appearance: none; border: 0; background: transparent;
+  padding: 9px 12px; margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+  color: var(--muted); font: 500 12.5px/1 var(--sans); cursor: pointer;
+  transition: color 140ms ease, border-color 140ms ease;
+}
+.docs-source-tab:hover { color: var(--ink); }
+.docs-source-tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
+.docs-source-pane[hidden] { display: none; }
+.docs-source-pane > .panel { border: 0; border-radius: 0; background: transparent; }
 .dropzone {
   display: flex; flex-direction: column; align-items: center; gap: 8px;
   padding: 28px 18px; text-align: center;
@@ -465,6 +499,15 @@ select.input {
 .coverage-banner[data-state="complete"] .progress__bar { background: #22c55e; }
 .coverage-banner__actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .coverage-banner__actions .small { min-height: 1em; }
+/* Slim pipeline strip: 1–2 lines of status, live bar, contextual actions. */
+.coverage-banner { padding: 12px 14px; gap: 8px; }
+.coverage-banner__title { font-size: 13px; }
+.coverage-banner__note {
+  font-size: 11.5px; line-height: 1.5;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.coverage-banner__bar { height: 6px; }
 
 /* ---------- tables & pills ---------- */
 .table-wrap, #docs-table-host, #keys-list { overflow-x: auto; }
@@ -575,6 +618,45 @@ select.input {
 .tier-pill[data-state="complete"]::before { background: #22c55e; }
 .tier-pill[data-state="gaps"] { color: #fdba74; border-color: rgba(249, 115, 22, 0.45); background: rgba(249, 115, 22, 0.1); }
 .tier-pill[data-state="gaps"]::before { background: var(--accent); }
+
+/* Live activity strip under the HUD: a rebuild is never silent again. The
+   track is determinate (real %) for reembed/enrich and indeterminate for the
+   variable-length graph rebuild. */
+.graph-activity {
+  position: absolute; top: 64px; left: 16px; right: 16px; z-index: 9;
+  display: flex; align-items: center; gap: 10px;
+  padding: 7px 12px; border-radius: 9999px;
+  border: 1px solid rgba(249, 115, 22, 0.4);
+  background: rgba(12, 12, 13, 0.9);
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  color: var(--ink-dim); font-size: 12px; pointer-events: none;
+}
+.graph-activity[hidden] { display: none; }
+.graph-activity__spinner {
+  flex: none; width: 13px; height: 13px; border-radius: 50%;
+  border: 2px solid rgba(249, 115, 22, 0.25); border-top-color: var(--accent);
+  animation: spin 780ms linear infinite;
+}
+.graph-activity__label {
+  flex: 1 1 auto; min-width: 0; color: var(--ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.graph-activity__track {
+  flex: 0 0 clamp(80px, 20vw, 220px); height: 5px;
+  border: 1px solid var(--line); border-radius: 9999px;
+  background: var(--surface-2); overflow: hidden;
+}
+.graph-activity__fill {
+  display: block; height: 100%; width: 0; border-radius: 9999px;
+  background: var(--accent); transition: width 240ms ease;
+}
+.graph-activity[data-mode="indeterminate"] .graph-activity__fill {
+  width: 40%; animation: graph-activity-sweep 1200ms ease-in-out infinite;
+}
+@keyframes graph-activity-sweep {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(260%); }
+}
 
 /* Prominent empty-graph call to action. */
 .graph-empty-cta {
@@ -1061,8 +1143,13 @@ summary.panel__head::-webkit-details-marker { display: none; }
   .search-wrap { max-width: none; }
   body.is-graph-view .graph-hud { left: 8px; right: 8px; top: 8px; }
   body.is-graph-view .graph-hud__group { flex-wrap: wrap; }
+  .graph-activity { top: 92px; left: 8px; right: 8px; gap: 8px; padding: 6px 10px; }
+  .graph-activity__track { flex-basis: 72px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+  .graph-activity[data-mode="indeterminate"] .graph-activity__fill {
+    animation: none !important; transform: none; width: 100%; opacity: 0.45;
+  }
 }
 `;

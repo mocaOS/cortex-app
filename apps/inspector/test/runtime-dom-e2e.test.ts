@@ -1532,6 +1532,68 @@ describe("view routing", () => {
 
     expect(harness.errors).toEqual([]);
   }, 20_000);
+
+  test("the default All sources filter lists the seeded corpus instead of zero documents", async () => {
+    harness.byId("tab-documents").click();
+    await harness.settle(8, 15);
+
+    // Defaults are All sources + All tiers: the client must omit both
+    // parameters, never forward the literal "all" to the daemon.
+    expect(harness.byId("docs-filter").querySelectorAll("option")[0]?.value).toBe("all");
+    expect(harness.byId("docs-tier-filter").querySelectorAll("option")[0]?.value).toBe("all");
+
+    const host = harness.byId("docs-table-host");
+    expect(host.querySelector("table")).not.toBeNull();
+    const body = harness.text("docs-table-host");
+    expect(body).not.toContain("No documents yet");
+    expect(body).not.toContain("LOADING DOCUMENTS");
+    expect(body).toContain("helios-vault");
+    expect(body).toContain("helios-audit");
+    expect(harness.text("docs-count")).toBe("2 documents");
+
+    // A populated library keeps the add-source panel collapsed...
+    const panel = harness.byId("docs-sources-panel");
+    expect(panel.hidden).toBe(true);
+    // ...and the compact strip counts the connected sources honestly.
+    expect(harness.text("docs-chip-git-count")).toBe("0");
+    expect(harness.text("docs-chip-conn-count")).toBe("0");
+
+    // + Add source opens the panel on the current (Upload) tab.
+    const addSource = harness.byId("docs-add-source-btn");
+    addSource.click();
+    await harness.settle(2, 8);
+    expect(harness.byId("docs-sources-panel").hidden).toBe(false);
+    expect(addSource.getAttribute("aria-expanded")).toBe("true");
+    expect(harness.byId("docs-pane-upload").hidden).toBe(false);
+    expect(harness.byId("docs-pane-git").hidden).toBe(true);
+
+    // Switching to the Git tab hides Upload and shows the Git pane.
+    const gitTab = harness.byId("docs-tab-git");
+    gitTab.click();
+    await harness.settle(2, 8);
+    expect(gitTab.getAttribute("aria-selected")).toBe("true");
+    expect(harness.byId("docs-tab-upload").getAttribute("aria-selected")).toBe("false");
+    expect(harness.byId("docs-pane-git").hidden).toBe(false);
+    expect(harness.byId("docs-pane-upload").hidden).toBe(true);
+    expect(harness.byId("gh-repo-url").localName).toBe("input");
+
+    // The Connectors chip jumps straight to the connector pane.
+    harness.byId("docs-chip-connectors").click();
+    await harness.settle(2, 8);
+    expect(harness.byId("docs-pane-connectors").hidden).toBe(false);
+    expect(harness.byId("docs-tab-connectors").getAttribute("aria-selected")).toBe("true");
+    expect(harness.byId("docs-pane-git").hidden).toBe(true);
+    expect(harness.byId("connectors-panel").localName).toBe("section");
+
+    // Done collapses the panel and leaves the library above the fold again.
+    harness.byId("docs-sources-close").click();
+    await harness.settle(2, 8);
+    expect(harness.byId("docs-sources-panel").hidden).toBe(true);
+    expect(addSource.getAttribute("aria-expanded")).toBe("false");
+    expect(harness.byId("docs-table-host").querySelector("table")).not.toBeNull();
+
+    expect(harness.errors).toEqual([]);
+  }, 20_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -1560,7 +1622,15 @@ describe("full-screen graph layout", () => {
     expect(harness.html).toContain('id="graph-show-all-entities"');
     expect(harness.html).toContain('id="graph-tier-pill"');
     expect(harness.html).toContain('id="graph-close-gaps-btn"');
-    expect(harness.html).toContain('id="graph-inspector-close"');
+    expect(harness.html).toContain('id="graph-activity"');
+    expect(harness.html).toContain('id="graph-activity-spinner"');
+    expect(harness.html).toContain('id="graph-activity-label"');
+    expect(harness.html).toContain('id="graph-activity-fill"');
+    expect(harness.html).toContain('id="graph-reembed-btn"');
+    expect(harness.html).toContain('id="docs-reembed-btn"');
+    // The live activity strip is inert until a job actually runs.
+    expect(harness.byId("graph-activity").hidden).toBe(true);
+    expect(harness.byId("graph-inspector-close").localName).toBe("button");
     // The old giant stats strip no longer hosts the counters.
     expect(harness.html).not.toContain('<div class="stats-strip" id="graph-stats"');
     expect(harness.html).toContain('id="graph-stats-more-btn"');
@@ -1944,6 +2014,34 @@ describe("graph explorer", () => {
     expect(harness.text("graph-hint")).toContain(`${nodes.length} entities`);
     expect(harness.text("graph-hint")).toContain(`${edges.length} relations`);
     expect(harness.text("graph-inspector-body")).not.toContain("Unable to load graph");
+
+    expect(harness.errors).toEqual([]);
+  }, 30_000);
+
+  test("Rebuild paints the live activity strip while in flight and restores it after", async () => {
+    harness.byId("tab-graph").click();
+    await harness.settle(6, 12);
+
+    const rebuild = harness.byId("graph-rebuild-btn");
+    const activity = harness.byId("graph-activity");
+    expect(rebuild.textContent).toBe("Rebuild");
+    expect(activity.hidden).toBe(true);
+
+    rebuild.click();
+    // The feedback is synchronous: the button counts and the strip appears
+    // before the daemon has answered.
+    expect(rebuild.disabled).toBe(true);
+    expect(rebuild.textContent).toContain("Rebuilding…");
+    expect(activity.hidden).toBe(false);
+    expect(activity.getAttribute("data-mode")).toBe("indeterminate");
+    expect(harness.text("graph-activity-label")).toContain("Rebuilding auto-graph");
+
+    await harness.settle(10, 20);
+    expect(rebuild.textContent).toBe("Rebuild");
+    expect(rebuild.disabled).toBe(false);
+    expect(activity.hidden).toBe(true);
+    expect(harness.text("toast")).toContain("Graph rebuilt");
+    expect(harness.text("toast")).toContain("ms");
 
     expect(harness.errors).toEqual([]);
   }, 30_000);

@@ -245,159 +245,182 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     <div class="view__head">
       <div>
         <h2 class="view__title">Documents</h2>
-        <p class="view__sub">Upload files, connect a Git repository (GitHub · GitLab · Gitea) or attach a connector to populate your knowledge graph.</p>
+        <p class="view__sub">Your document library, front and center. Add uploads, Git repositories or connector sources in one collapsible panel.</p>
       </div>
+      <button class="btn btn--accent" type="button" id="docs-add-source-btn" aria-controls="docs-sources-panel" aria-expanded="false">+ Add source</button>
     </div>
 
-    <div class="docs-grid">
-      <section class="panel" aria-labelledby="doc-upload-title">
-        <div class="panel__head">
-          <h2 class="panel__title" id="doc-upload-title">Upload files</h2>
-          <span class="badge badge--type">Files &amp; folders</span>
+    <div class="docs-sources-strip" id="docs-sources-strip" aria-label="Connected sources">
+      <button class="source-chip" type="button" id="docs-chip-upload" data-source-tab="upload">Upload files</button>
+      <button class="source-chip" type="button" id="docs-chip-git" data-source-tab="git">Git repos: <span id="docs-chip-git-count">0</span></button>
+      <button class="source-chip" type="button" id="docs-chip-connectors" data-source-tab="connectors">Connectors: <span id="docs-chip-conn-count">0</span></button>
+    </div>
+
+    <section class="panel docs-sources-panel" id="docs-sources-panel" aria-label="Add or manage sources" hidden>
+      <div class="docs-sources-panel__head">
+        <div class="docs-source-tabs" role="tablist" aria-label="Source types">
+          <button class="docs-source-tab" type="button" role="tab" id="docs-tab-upload" aria-controls="docs-pane-upload" aria-selected="true" data-source-tab="upload">Upload files</button>
+          <button class="docs-source-tab" type="button" role="tab" id="docs-tab-git" aria-controls="docs-pane-git" aria-selected="false" data-source-tab="git">Git repos</button>
+          <button class="docs-source-tab" type="button" role="tab" id="docs-tab-connectors" aria-controls="docs-pane-connectors" aria-selected="false" data-source-tab="connectors">Connectors</button>
         </div>
-        <div class="panel__body">
-          <div class="dropzone" id="doc-drop" role="button" tabindex="0" aria-label="Drop files or folders here, or press Enter to choose files">
-            <p class="dropzone__title">Drop files or folders here</p>
-            <p class="small muted">Markdown · PDF · DOCX · PPTX · HTML · CSV · TXT</p>
-            <label class="btn" for="doc-file-input">Choose files</label>
-            <input id="doc-file-input" class="visually-hidden" type="file" multiple webkitdirectory aria-label="Choose files or a folder to upload" />
-          </div>
-          <p class="dropzone__summary" id="doc-selection" role="status" aria-live="polite">No files selected</p>
-          <label class="switch">
-            <input id="doc-chunk" type="checkbox" checked />
-            <span class="switch__track" aria-hidden="true"></span>
-            <span class="switch__label">Split long files into chunks</span>
-          </label>
-          <div class="toolbar">
-            <button class="btn btn--accent" type="button" id="doc-upload-start" disabled>Upload</button>
-          </div>
-          <div class="progress" id="doc-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Upload progress">
-            <span class="progress__bar" id="doc-progress-bar"></span>
-          </div>
-          <p class="small muted" id="doc-progress-label" role="status" aria-live="polite">No upload running</p>
-          <div class="sync-result" id="doc-upload-result"></div>
-          <details class="details">
-            <summary>Server directory import</summary>
-            <div class="details__body">
-              <label class="field">
-                <span class="field__label">Allowlisted directory</span>
-                <input id="doc-dir-path" class="input input--mono" value="/data/imports" spellcheck="false" autocomplete="off" aria-label="Server directory to import" />
+        <button class="btn btn--ghost btn--small" type="button" id="docs-sources-close" aria-label="Close add source panel">× Done</button>
+      </div>
+      <div class="docs-source-panes">
+        <div class="docs-source-pane" id="docs-pane-upload" role="tabpanel" aria-labelledby="docs-tab-upload">
+          <section class="panel" aria-labelledby="doc-upload-title">
+            <div class="panel__head">
+              <h2 class="panel__title" id="doc-upload-title">Upload files</h2>
+              <span class="badge badge--type">Files &amp; folders</span>
+            </div>
+            <div class="panel__body">
+              <div class="dropzone" id="doc-drop" role="button" tabindex="0" aria-label="Drop files or folders here, or press Enter to choose files">
+                <p class="dropzone__title">Drop files or folders here</p>
+                <p class="small muted">Markdown · PDF · DOCX · PPTX · HTML · CSV · TXT</p>
+                <label class="btn" for="doc-file-input">Choose files</label>
+                <input id="doc-file-input" class="visually-hidden" type="file" multiple webkitdirectory aria-label="Choose files or a folder to upload" />
+              </div>
+              <p class="dropzone__summary" id="doc-selection" role="status" aria-live="polite">No files selected</p>
+              <label class="switch">
+                <input id="doc-chunk" type="checkbox" checked />
+                <span class="switch__track" aria-hidden="true"></span>
+                <span class="switch__label">Split long files into chunks</span>
               </label>
-              <p class="small muted">Allowed roots: <span class="mono">/data</span>, <span class="mono">/data/imports</span> and <span class="mono">CORTEX_INGEST_DIR</span>.</p>
               <div class="toolbar">
-                <button class="btn" type="button" id="doc-dir-start">Import directory</button>
+                <button class="btn btn--accent" type="button" id="doc-upload-start" disabled>Upload</button>
+              </div>
+              <div class="progress" id="doc-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Upload progress">
+                <span class="progress__bar" id="doc-progress-bar"></span>
+              </div>
+              <p class="small muted" id="doc-progress-label" role="status" aria-live="polite">No upload running</p>
+              <div class="sync-result" id="doc-upload-result"></div>
+              <details class="details">
+                <summary>Server directory import</summary>
+                <div class="details__body">
+                  <label class="field">
+                    <span class="field__label">Allowlisted directory</span>
+                    <input id="doc-dir-path" class="input input--mono" value="/data/imports" spellcheck="false" autocomplete="off" aria-label="Server directory to import" />
+                  </label>
+                  <p class="small muted">Allowed roots: <span class="mono">/data</span>, <span class="mono">/data/imports</span> and <span class="mono">CORTEX_INGEST_DIR</span>.</p>
+                  <div class="toolbar">
+                    <button class="btn" type="button" id="doc-dir-start">Import directory</button>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </section>
+        </div>
+
+        <div class="docs-source-pane" id="docs-pane-git" role="tabpanel" aria-labelledby="docs-tab-git" hidden>
+          <section class="panel" aria-labelledby="gh-title">
+            <div class="panel__head">
+              <h2 class="panel__title" id="gh-title">Git repositories (GitHub · GitLab · Gitea)</h2>
+              <span class="badge badge--type">Auto-ingest</span>
+            </div>
+            <div class="panel__body">
+              <div class="toolbar">
+                <label class="field" style="flex:0 1 150px">
+                  <span class="field__label">Forge</span>
+                  <select id="gh-vendor" class="input">
+                    <option value="github">GitHub</option>
+                    <option value="gitlab">GitLab</option>
+                    <option value="gitea">Gitea</option>
+                  </select>
+                </label>
+                <label class="field" id="gh-base-url-wrap" style="flex:1 1 220px">
+                  <span class="field__label">Instance URL (optional)</span>
+                  <input id="gh-base-url" class="input input--mono" placeholder="https://github.example.org (optional — leave blank for github.com)" autocomplete="off" spellcheck="false" />
+                </label>
+              </div>
+              <p class="scope-hint" id="gh-scope-hint" role="note">Fine-grained: Contents (Read-only) + Metadata (Read-only). Wikis need classic repo scope.</p>
+              <label class="field">
+                <span class="field__label">Repository URL</span>
+                <input id="gh-repo-url" class="input" placeholder="https://github.com/owner/repo" autocomplete="off" spellcheck="false" />
+              </label>
+              <div class="toolbar">
+                <label class="field" style="flex:1 1 120px">
+                  <span class="field__label">Branch</span>
+                  <input id="gh-branch" class="input input--mono" placeholder="Auto (default branch)" autocomplete="off" spellcheck="false" />
+                </label>
+                <label class="field" style="flex:1 1 160px">
+                  <span class="field__label">Auto-sync</span>
+                  <select id="gh-interval" class="input">
+                    <option value="0">Manual only</option>
+                    <option value="15">Every 15 minutes</option>
+                    <option value="60">Every hour</option>
+                    <option value="360">Every 6 hours</option>
+                    <option value="1440">Every day</option>
+                  </select>
+                </label>
+              </div>
+              <label class="field">
+                <span class="field__label">Glob filters</span>
+                <input id="gh-globs" class="input input--mono" value="**/*.md, **/*.pdf, **/*.txt" autocomplete="off" spellcheck="false" />
+              </label>
+              <label class="field">
+                <span class="field__label">Personal access token (optional)</span>
+                <input id="gh-token" class="input input--mono" type="password" autocomplete="off" spellcheck="false" placeholder="ghp_… · stored encrypted" />
+              </label>
+              <label class="switch switch--sm">
+                <input id="gh-wiki-enabled" type="checkbox" />
+                <span class="switch__track" aria-hidden="true"></span>
+                <span class="switch__label">Include wiki</span>
+              </label>
+              <div class="toolbar">
+                <button class="btn" type="button" id="gh-verify-btn">Test token</button>
+                <button class="btn" type="button" id="gh-browse-btn">Browse repos</button>
+                <button class="btn btn--accent" type="button" id="gh-connect-btn">Connect repository</button>
+              </div>
+              <div class="notice" id="gh-verify-status" data-state="idle" role="status" aria-live="polite" hidden></div>
+              <div class="notice notice--error" id="gh-error-notice" data-state="idle" role="alert" hidden></div>
+              <div class="gh-browse-list" id="gh-browse-list"></div>
+              <div class="gh-list" id="gh-list"></div>
+            </div>
+          </section>
+        </div>
+
+        <div class="docs-source-pane" id="docs-pane-connectors" role="tabpanel" aria-labelledby="docs-tab-connectors" hidden>
+          <section class="panel" id="connectors-panel" aria-labelledby="connectors-title">
+            <div class="panel__head">
+              <h2 class="panel__title" id="connectors-title">Connectors (Paperless-ngx &amp; Plugins)</h2>
+              <span class="badge badge--type">Opt-in</span>
+            </div>
+            <div class="panel__body">
+              <div class="connectors-grid">
+                <div class="connector-form">
+                  <label class="field">
+                    <span class="field__label">Plugin</span>
+                    <select id="conn-plugin" class="input">
+                      <option value="">No connector plugins on this daemon</option>
+                    </select>
+                  </label>
+                  <p class="small muted" id="conn-plugin-desc">Connector plugins are discovered from the daemon — nothing is loaded until one is configured.</p>
+                  <div class="toolbar">
+                    <label class="field" style="flex:1 1 180px">
+                      <span class="field__label">Connection name</span>
+                      <input id="conn-name" class="input" placeholder="Paperless-ngx" autocomplete="off" spellcheck="false" />
+                    </label>
+                    <label class="field" style="flex:0 1 180px">
+                      <span class="field__label">Auto-sync</span>
+                      <select id="conn-interval" class="input">
+                        <option value="0">Manual only</option>
+                        <option value="15">Every 15 minutes</option>
+                        <option value="60">Every hour</option>
+                        <option value="360">Every 6 hours</option>
+                        <option value="1440">Every day</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="conn-fields" id="conn-fields"></div>
+                  <div class="toolbar">
+                    <button class="btn" type="button" id="conn-verify-btn">Test connection</button>
+                    <button class="btn btn--accent" type="button" id="conn-connect-btn">Connect</button>
+                  </div>
+                  <div class="notice" id="conn-verify-status" data-state="idle" role="status" aria-live="polite" hidden></div>
+                </div>
+                <div class="connector-list" id="conn-list"></div>
               </div>
             </div>
-          </details>
-        </div>
-      </section>
-
-      <section class="panel" aria-labelledby="gh-title">
-        <div class="panel__head">
-          <h2 class="panel__title" id="gh-title">Git repositories (GitHub · GitLab · Gitea)</h2>
-          <span class="badge badge--type">Auto-ingest</span>
-        </div>
-        <div class="panel__body">
-          <div class="toolbar">
-            <label class="field" style="flex:0 1 150px">
-              <span class="field__label">Forge</span>
-              <select id="gh-vendor" class="input">
-                <option value="github">GitHub</option>
-                <option value="gitlab">GitLab</option>
-                <option value="gitea">Gitea</option>
-              </select>
-            </label>
-            <label class="field" id="gh-base-url-wrap" style="flex:1 1 220px">
-              <span class="field__label">Instance URL (optional)</span>
-              <input id="gh-base-url" class="input input--mono" placeholder="https://github.example.org (optional — leave blank for github.com)" autocomplete="off" spellcheck="false" />
-            </label>
-          </div>
-          <p class="scope-hint" id="gh-scope-hint" role="note">Fine-grained: Contents (Read-only) + Metadata (Read-only). Wikis need classic repo scope.</p>
-          <label class="field">
-            <span class="field__label">Repository URL</span>
-            <input id="gh-repo-url" class="input" placeholder="https://github.com/owner/repo" autocomplete="off" spellcheck="false" />
-          </label>
-          <div class="toolbar">
-            <label class="field" style="flex:1 1 120px">
-              <span class="field__label">Branch</span>
-              <input id="gh-branch" class="input input--mono" placeholder="Auto (default branch)" autocomplete="off" spellcheck="false" />
-            </label>
-            <label class="field" style="flex:1 1 160px">
-              <span class="field__label">Auto-sync</span>
-              <select id="gh-interval" class="input">
-                <option value="0">Manual only</option>
-                <option value="15">Every 15 minutes</option>
-                <option value="60">Every hour</option>
-                <option value="360">Every 6 hours</option>
-                <option value="1440">Every day</option>
-              </select>
-            </label>
-          </div>
-          <label class="field">
-            <span class="field__label">Glob filters</span>
-            <input id="gh-globs" class="input input--mono" value="**/*.md, **/*.pdf, **/*.txt" autocomplete="off" spellcheck="false" />
-          </label>
-          <label class="field">
-            <span class="field__label">Personal access token (optional)</span>
-            <input id="gh-token" class="input input--mono" type="password" autocomplete="off" spellcheck="false" placeholder="ghp_… · stored encrypted" />
-          </label>
-          <label class="switch switch--sm">
-            <input id="gh-wiki-enabled" type="checkbox" />
-            <span class="switch__track" aria-hidden="true"></span>
-            <span class="switch__label">Include wiki</span>
-          </label>
-          <div class="toolbar">
-            <button class="btn" type="button" id="gh-verify-btn">Test token</button>
-            <button class="btn" type="button" id="gh-browse-btn">Browse repos</button>
-            <button class="btn btn--accent" type="button" id="gh-connect-btn">Connect repository</button>
-          </div>
-          <div class="notice" id="gh-verify-status" data-state="idle" role="status" aria-live="polite" hidden></div>
-          <div class="notice notice--error" id="gh-error-notice" data-state="idle" role="alert" hidden></div>
-          <div class="gh-browse-list" id="gh-browse-list"></div>
-          <div class="gh-list" id="gh-list"></div>
-        </div>
-      </section>
-    </div>
-
-    <section class="panel" id="connectors-panel" aria-labelledby="connectors-title">
-      <div class="panel__head">
-        <h2 class="panel__title" id="connectors-title">Connectors (Paperless-ngx &amp; Plugins)</h2>
-        <span class="badge badge--type">Opt-in</span>
-      </div>
-      <div class="panel__body">
-        <div class="connectors-grid">
-          <div class="connector-form">
-            <label class="field">
-              <span class="field__label">Plugin</span>
-              <select id="conn-plugin" class="input">
-                <option value="">No connector plugins on this daemon</option>
-              </select>
-            </label>
-            <p class="small muted" id="conn-plugin-desc">Connector plugins are discovered from the daemon — nothing is loaded until one is configured.</p>
-            <div class="toolbar">
-              <label class="field" style="flex:1 1 180px">
-                <span class="field__label">Connection name</span>
-                <input id="conn-name" class="input" placeholder="Paperless-ngx" autocomplete="off" spellcheck="false" />
-              </label>
-              <label class="field" style="flex:0 1 180px">
-                <span class="field__label">Auto-sync</span>
-                <select id="conn-interval" class="input">
-                  <option value="0">Manual only</option>
-                  <option value="15">Every 15 minutes</option>
-                  <option value="60">Every hour</option>
-                  <option value="360">Every 6 hours</option>
-                  <option value="1440">Every day</option>
-                </select>
-              </label>
-            </div>
-            <div class="conn-fields" id="conn-fields"></div>
-            <div class="toolbar">
-              <button class="btn" type="button" id="conn-verify-btn">Test connection</button>
-              <button class="btn btn--accent" type="button" id="conn-connect-btn">Connect</button>
-            </div>
-            <div class="notice" id="conn-verify-status" data-state="idle" role="status" aria-live="polite" hidden></div>
-          </div>
-          <div class="connector-list" id="conn-list"></div>
+          </section>
         </div>
       </div>
     </section>
@@ -422,6 +445,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
           </div>
           <div class="coverage-banner__actions">
             <button class="btn btn--accent" type="button" id="docs-close-gaps-btn" hidden>Close Tier D gaps</button>
+            <button class="btn btn--small" type="button" id="docs-reembed-btn" hidden>Backfill embeddings</button>
             <span class="small muted" id="docs-coverage-hint"></span>
           </div>
         </div>
@@ -499,12 +523,19 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
           <div class="graph-hud__group graph-hud__group--tier">
             <span class="tier-pill" id="graph-tier-pill" data-state="unknown">Tier D status unknown</span>
             <button class="btn btn--accent btn--sm" type="button" id="graph-close-gaps-btn" hidden>Enrich gaps</button>
+            <button class="btn btn--sm" type="button" id="graph-reembed-btn" hidden>Backfill embeddings</button>
           </div>
+        </div>
+
+        <div class="graph-activity" id="graph-activity" role="status" aria-live="polite" hidden>
+          <span class="graph-activity__spinner" id="graph-activity-spinner" aria-hidden="true"></span>
+          <span class="graph-activity__label" id="graph-activity-label"></span>
+          <div class="graph-activity__track" id="graph-activity-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Graph activity progress"><div class="graph-activity__fill" id="graph-activity-fill"></div></div>
         </div>
 
         <div class="graph-empty-cta" id="graph-empty-cta" role="region" aria-label="Empty graph" hidden>
           <h2 class="graph-empty-cta__title" id="graph-empty-title">Your knowledge graph is empty</h2>
-          <p class="graph-empty-cta__text" id="graph-empty-text">Upload files or connect a GitHub repository to populate entities and relations immediately (Tier A–C), then enrich with an LLM for Tier D.</p>
+          <p class="graph-empty-cta__text" id="graph-empty-text">Upload files or connect a Git repository or connector to populate entities and relations immediately (Tier A–C), then enrich with an LLM for Tier D.</p>
           <div class="actions">
             <button class="btn btn--accent" type="button" id="graph-go-documents">Upload documents →</button>
             <button class="btn" type="button" id="graph-show-all-entities" hidden>Show disconnected entities</button>

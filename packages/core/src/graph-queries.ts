@@ -1575,9 +1575,15 @@ export function listScopeDocuments(
   const query = typeof options.query === "string" ? options.query.trim() : "";
   // Any non-empty source type is honoured: the historic three, the multi-forge
   // schemes (`gitlab`, `gitea`, `paperless-ngx`) and connector plugin ids.
+  // `all` / `*` (case-insensitive) and the empty string mean "no filter", exactly
+  // like `enrichment: "all"` — `/ui` sends `sourceType=all` for its unfiltered
+  // Documents tab, and binding that literal would filter on `sourceType = 'all'`
+  // and return zero documents.
+  const rawSourceType =
+    typeof options.sourceType === "string" ? options.sourceType.trim().toLowerCase() : "";
   const sourceType =
-    typeof options.sourceType === "string" && options.sourceType.trim().length > 0
-      ? options.sourceType.trim().toLowerCase()
+    rawSourceType.length > 0 && rawSourceType !== "all" && rawSourceType !== "*"
+      ? rawSourceType
       : undefined;
   const hasVectors = tableExists(db, "vectors");
   const hasEnrichmentState = tableExists(db, "enrichment_state");

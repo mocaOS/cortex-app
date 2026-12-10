@@ -29,6 +29,12 @@ function names(content: string): string[] {
   return extractAutoEntities(content).map((mention) => mention.normalizedName);
 }
 
+/** Surface display form of one normalized mention, or `undefined`. */
+function displayOf(content: string, normalizedName: string): string | undefined {
+  return extractAutoEntities(content).find((mention) => mention.normalizedName === normalizedName)
+    ?.displayName;
+}
+
 /** Normalized junk that must never become an entity, in any document type. */
 const JUNK = [
   "yeah", "yep", "yup", "nope", "nah", "okay", "ok", "alright", "sure", "yes",
@@ -311,5 +317,55 @@ describe("isNoiseAutoEntity", () => {
     for (const entity of ["kubernetes cluster", "postgresql", "frankfurt"]) {
       expect(extracted).toContain(entity);
     }
+  });
+});
+
+describe("stray surrounding punctuation in display names", () => {
+  test("trailing apostrophes are stripped, interior apostrophes are kept", () => {
+    expect(displayOf("The Art' collective met in New York.", "art")).toBe("Art");
+    expect(displayOf("The NFTs' ledger sold in New York.", "nfts")).toBe("NFTs");
+    // Genuine apostrophe names keep their spelling — including the possessive.
+    expect(displayOf("O'Reilly", "o reilly")).toBe("O'Reilly");
+    expect(displayOf("McDonald's", "mcdonald s")).toBe("McDonald's");
+    expect(displayOf("Tiffany's", "tiffany s")).toBe("Tiffany's");
+  });
+
+  test("wrapping brackets and trailing bangs are stripped, balanced ones survive", () => {
+    expect(displayOf("[Twitter]", "twitter")).toBe("Twitter");
+    expect(displayOf("## MOCA LIVE !!!", "moca live")).toBe("MOCA LIVE");
+    // A balanced inner parenthetical is part of the title, not stray punctuation.
+    expect(displayOf("Mercury (planet)", "mercury planet")).toBe("Mercury (planet)");
+  });
+});
+
+describe("standalone metadata and calendar headers are universal noise", () => {
+  test("isNoiseAutoEntity rejects bare metadata labels, months and weekdays", () => {
+    for (const value of [
+      "Url", "URL", "url", "Author", "author", "Timestamp", "timestamp",
+      "Permalink", "http", "https", "www", "Markdown", "html", "json", "csv", "pdf",
+      "April", "april", "August", "august", "January", "December",
+      "Montag", "montag", "Sonntag", "Monday", "Friday",
+    ]) {
+      expect(isNoiseAutoEntity(value)).toBe(true);
+    }
+    // Multi-word names that share a token stay extractable.
+    for (const value of ["May Day", "April Fools", "Black Friday", "August Wilson"]) {
+      expect(isNoiseAutoEntity(value)).toBe(false);
+    }
+  });
+
+  test("extractAutoEntities drops them but keeps the surrounding people", () => {
+    const content = [
+      "Meeting Notes",
+      "Url: https://example.test/notes",
+      "Author: Rene Weber",
+      "April",
+      "August",
+    ].join("\n");
+    const extracted = names(content);
+    for (const noise of ["url", "author", "april", "august"]) {
+      expect(extracted).not.toContain(noise);
+    }
+    expect(extracted).toContain("rene weber");
   });
 });

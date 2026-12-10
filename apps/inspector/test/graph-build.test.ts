@@ -46,6 +46,12 @@ describe("graph view markup", () => {
       "graph-inspector-body",
       "graph-tier-pill",
       "graph-close-gaps-btn",
+      "graph-reembed-btn",
+      "graph-activity",
+      "graph-activity-spinner",
+      "graph-activity-label",
+      "graph-activity-track",
+      "graph-activity-fill",
       "graph-empty-cta",
       "graph-empty-title",
       "graph-empty-text",
@@ -78,6 +84,23 @@ describe("graph view markup", () => {
     expect(INSPECTOR_CLIENT_JS).not.toContain("maxEntities");
     expect(INSPECTOR_CLIENT_JS).not.toContain("maxRelations");
     expect(INSPECTOR_CLIENT_JS).toContain("/v1/graph/build");
+  });
+
+  test("the activity strip carries both determinate and indeterminate modes in one accent", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-graph-activity-css" });
+    expect(html).toContain(".graph-activity {");
+    expect(html).toContain(".graph-activity__spinner {");
+    expect(html).toContain(".graph-activity__fill {");
+    expect(html).toContain('.graph-activity[data-mode="indeterminate"] .graph-activity__fill');
+    expect(html).toContain("@keyframes graph-activity-sweep");
+    expect(html).toContain("animation: spin 780ms linear infinite");
+    expect(html).toContain("border-top-color: var(--accent)");
+    expect(CLIENT_GRAPH).toContain("'Rebuilding… '");
+    expect(CLIENT_GRAPH).toContain("Rebuilding auto-graph · pruning noise & recomputing degrees…");
+    expect(CLIENT_GRAPH).toContain("graphRebuildStopTimer");
+    expect(CLIENT_GRAPH).toContain("renderGraphActivityProgress");
+    expect(INSPECTOR_CLIENT_JS).toContain("publishReembedProgress");
+    expect(INSPECTOR_CLIENT_JS).toContain("/v1/reembed/status?scope=");
   });
 });
 
@@ -139,6 +162,9 @@ describe("graph client runtime", () => {
     expect(CLIENT_GRAPH).toContain("graph-show-all-entities");
     expect(CLIENT_GRAPH).toContain("graphUpdateTierPill");
     expect(CLIENT_GRAPH).toContain("graph-close-gaps-btn");
+    expect(CLIENT_GRAPH).toContain("graph-reembed-btn");
+    expect(CLIENT_GRAPH).toContain("graph-activity");
+    expect(html).toContain('id="docs-reembed-btn"');
     expect(INSPECTOR_CLIENT_JS).toContain("startEnrichmentJob");
     expect(INSPECTOR_CLIENT_JS).toContain("sourceUri");
     expect(INSPECTOR_CLIENT_JS).not.toContain("canvas.style.height");

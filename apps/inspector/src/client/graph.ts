@@ -1027,6 +1027,7 @@ export const CLIENT_GRAPH = `
       gapDocs: 0,
       totalChunks: NaN,
       enrichedChunks: NaN,
+      embeddedChunks: NaN,
       gapChunks: 0,
       percent: 0
     };
@@ -1040,6 +1041,7 @@ export const CLIENT_GRAPH = `
     view.enrichedDocs = graphNum(source.enrichedDocuments, NaN);
     view.totalChunks = graphNum(source.evidence, NaN);
     view.enrichedChunks = graphNum(source.enrichedEvidence, NaN);
+    view.embeddedChunks = graphNum(source.embeddedEvidence, NaN);
     var gapDocs = graphNum(source.unenrichedDocuments, NaN);
     if (!isFinite(gapDocs) && isFinite(view.enrichedDocs) && isFinite(view.totalDocs)) {
       gapDocs = Math.max(0, view.totalDocs - view.enrichedDocs);
@@ -1128,11 +1130,107 @@ export const CLIENT_GRAPH = `
     }
   }
 
+  /** Tier C embeddings are on for this daemon. */
+  function graphEmbeddingsActive() {
+    return Boolean(state.capabilities && state.capabilities.embeddings && state.capabilities.embeddings.active);
+  }
+
+  /** A later Tier C backfill is only offered while chunks are still unembedded. */
+  function graphReembedPending(view) {
+    if (!graphEmbeddingsActive()) return false;
+    if (!view || !isFinite(view.totalChunks) || view.totalChunks <= 0) return false;
+    if (!isFinite(view.embeddedChunks)) return false;
+    return view.embeddedChunks < view.totalChunks;
+  }
+
+  function graphUpdateReembedButton(view) {
+    var button = $('graph-reembed-btn');
+    if (!button) return;
+    var show = graphReembedPending(view);
+    graphTierButton(button, show);
+    if (!show) return;
+    var running = Boolean(state.capabilities && state.capabilities.embeddings && state.capabilities.embeddings.backfillRunning);
+    button.disabled = running;
+    button.textContent = running ? 'Backfilling embeddings…' : 'Backfill embeddings';
+    button.title = running
+      ? 'An embedding backfill is already running — progress is shown below the HUD.'
+      : 'Embed every Tier C gap in this scope — already-embedded chunks are skipped.';
+  }
+
+  /** Paint the graph-viewport live activity strip (determinate or sweeping). */
+  function graphActivityShow(label, mode, percent) {
+    var bar = $('graph-activity');
+    if (!bar) return;
+    var indeterminate = mode === 'indeterminate';
+    var width = isFinite(Number(percent)) ? Math.max(0, Math.min(100, Math.round(Number(percent)))) : 0;
+    bar.hidden = false;
+    bar.removeAttribute('hidden');
+    bar.setAttribute('data-mode', indeterminate ? 'indeterminate' : 'determinate');
+    var text = $('graph-activity-label');
+    if (text) text.textContent = label || '';
+    var fill = $('graph-activity-fill');
+    if (fill && fill.style) fill.style.width = (indeterminate ? 40 : width) + '%';
+    var track = $('graph-activity-track');
+    if (track) {
+      if (indeterminate) {
+        track.removeAttribute('aria-valuenow');
+        track.setAttribute('aria-valuetext', label || 'working');
+      } else {
+        track.setAttribute('aria-valuenow', String(width));
+        track.setAttribute('aria-valuetext', label || (width + '% complete'));
+      }
+    }
+  }
+
+  function graphActivityHide() {
+    var bar = $('graph-activity');
+    if (!bar) return;
+    bar.hidden = true;
+    bar.setAttribute('hidden', 'hidden');
+    bar.removeAttribute('data-mode');
+    var fill = $('graph-activity-fill');
+    if (fill && fill.style) fill.style.width = '0%';
+    var text = $('graph-activity-label');
+    if (text) text.textContent = '';
+  }
+
+  /** done / total as an honest 0–100 percentage, or NaN when unreported. */
+  function graphActivityPercent(data) {
+    var payload = data && data.progress && typeof data.progress === 'object' ? data.progress : (data || {});
+    if (typeof stackFirstNumber !== 'function') return NaN;
+    var done = stackFirstNumber(payload, ['embedded', 'processedChunks', 'done', 'processed', 'chunksDone'], NaN);
+    var total = stackFirstNumber(payload, ['total', 'evidence', 'totalChunks', 'chunksTotal'], NaN);
+    if (!isFinite(done) || !isFinite(total) || total <= 0) return NaN;
+    return Math.max(0, Math.min(100, (done / total) * 100));
+  }
+
+  /**
+   * Live Tier C / Tier D progress on the graph viewport. Reembed and enrich
+   * both advance the same determinate track so the operator never has to open
+   * the stack drawer to know what is happening.
+   */
+  function renderGraphActivityProgress(kind, data, label) {
+    var finished = typeof stackJobFinished === 'function' ? stackJobFinished(data) : false;
+    if (finished) {
+      graphActivityHide();
+      return;
+    }
+    var prefix = kind === 'enrich' ? 'Tier D enrichment · ' : 'Tier C embeddings · ';
+    var text = label || (kind === 'enrich'
+      ? (typeof formatEnrichProgress === 'function' ? formatEnrichProgress(data) : '')
+      : (typeof formatReembedProgress === 'function' ? formatReembedProgress(data) : ''));
+    var percent = graphActivityPercent(data);
+    var line = prefix + (text || (kind === 'enrich' ? 'extracting…' : 'embedding…'));
+    if (isFinite(percent)) line += ' · ' + percent.toFixed(1) + '%';
+    graphActivityShow(line, isFinite(percent) ? 'determinate' : 'indeterminate', percent);
+  }
+
   /** The floating Tier D pill in the Graph HUD. */
   function graphUpdateTierPill(stats) {
     var pill = $('graph-tier-pill');
     var button = $('graph-close-gaps-btn');
     var view = graphEnrichmentView(stats);
+    graphUpdateReembedButton(view);
     if (!pill) {
       graphTierButton(button, false);
       return;
@@ -1154,10 +1252,41 @@ export const CLIENT_GRAPH = `
       return;
     }
     if (view.complete) {
-      pill.textContent = 'Tier D complete';
+      pill.textContent = 'Tier D complete · ' + graphCountLabel(view.totalDocs) + '/' + graphCountLabel(view.totalDocs);
       pill.setAttribute('data-state', 'complete');
       pill.title = 'Every document in this scope is Tier D LLM-analyzed.';
       graphTierButton(button, false);
+      return;
+    }
+    // Tier C and Tier D are two different finish lines: show both so nobody
+    // wonders why embeddings are not done yet when the LLM is working.
+    var enrichedFraction = graphCountLabel(view.enrichedDocs) + '/' + graphCountLabel(view.totalDocs) + ' enriched';
+    var embeddedPercent = isFinite(view.totalChunks) && view.totalChunks > 0 && isFinite(view.embeddedChunks)
+      ? Math.max(0, Math.min(100, Math.round((view.embeddedChunks / view.totalChunks) * 100)))
+      : NaN;
+    var embeddingLabel = graphEmbeddingsActive() && isFinite(embeddedPercent)
+      ? embeddedPercent + '% embedded · ' + enrichedFraction
+      : '';
+    if (embeddingLabel) {
+      pill.textContent = embeddingLabel;
+      pill.setAttribute('data-state', 'gaps');
+      pill.title = 'Tier C embeddings: ' + graphCountLabel(view.embeddedChunks) + ' / ' +
+        graphCountLabel(view.totalChunks) + ' chunks embedded · Tier D: ' + enrichedFraction +
+        '. Tier D gaps: ' + graphPlural(view.gapDocs, 'document') + ' · ' +
+        graphPlural(view.gapChunks, 'chunk') + ' still embedded/basic.';
+      var showTierD = view.gapDocs > 0 || view.gapChunks > 0;
+      graphTierButton(button, showTierD);
+      if (button && showTierD) {
+        var llmOn = graphLlmActive();
+        button.disabled = graphEnrichRunning || !llmOn;
+        button.title = graphEnrichRunning
+          ? GRAPH_ENRICH_BUSY_TITLE
+          : llmOn
+            ? 'Incrementally enrich every Tier D gap in this scope — already-enriched chunks are skipped.'
+            : 'LLM graph is off — set CORTEX_INGEST_MODEL to enable Tier D enrichment.';
+        if (graphEnrichRunning) button.setAttribute('aria-busy', 'true');
+        else button.removeAttribute('aria-busy');
+      }
       return;
     }
     var label = view.gapDocs > 0
@@ -1337,7 +1466,7 @@ export const CLIENT_GRAPH = `
     if (documents === 0) {
       if (title) title.textContent = 'Your knowledge graph is empty';
       if (text) {
-        text.textContent = 'Upload files or connect a GitHub repository to populate entities and relations immediately (Tier A–C), then enrich with an LLM for Tier D.';
+        text.textContent = 'Upload files or connect a Git repository or connector to populate entities and relations immediately (Tier A–C), then enrich with an LLM for Tier D.';
       }
     } else if (connectedOnly) {
       if (title) title.textContent = 'No connected entities in this view yet';
@@ -1347,7 +1476,7 @@ export const CLIENT_GRAPH = `
     } else {
       if (title) title.textContent = 'No entities in this scope yet';
       if (text) {
-        text.textContent = 'Upload files or connect a GitHub repository to populate entities and relations, or rebuild the graph.';
+        text.textContent = 'Upload files or connect a Git repository or connector to populate entities and relations, or rebuild the graph.';
       }
     }
     graphToggleHidden(showAll, documents > 0 && connectedOnly);
@@ -1404,6 +1533,12 @@ export const CLIENT_GRAPH = `
     if (gaps) gaps.addEventListener('click', function (event) {
       if (event && event.preventDefault) event.preventDefault();
       graphStartGapsEnrichment();
+    });
+    var reembed = $('graph-reembed-btn');
+    if (reembed) reembed.addEventListener('click', function (event) {
+      if (event && event.preventDefault) event.preventDefault();
+      if (typeof stackStartReembed === 'function') stackStartReembed();
+      else notify('info', 'Embeddings are off — set CORTEX_EMBEDDING_MODEL first.');
     });
     var close = $('graph-inspector-close');
     if (close) close.addEventListener('click', function (event) {
@@ -1590,23 +1725,65 @@ export const CLIENT_GRAPH = `
     });
   }
 
+  var graphRebuildTimer = 0;
+
+  function graphRebuildStopTimer() {
+    if (graphRebuildTimer) window.clearInterval(graphRebuildTimer);
+    graphRebuildTimer = 0;
+  }
+
+  function graphDurationLabel(ms) {
+    var elapsed = Math.max(0, Math.round(graphNum(ms, 0)));
+    if (elapsed < 1000) return elapsed + 'ms';
+    return (elapsed / 1000).toFixed(1) + 's';
+  }
+
+  function graphRebuildTick(button, startedAt) {
+    var seconds = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+    if (button) button.textContent = 'Rebuilding… ' + seconds + 's';
+    graphActivityShow(
+      'Rebuilding auto-graph · pruning noise & recomputing degrees… (' + seconds + 's)',
+      'indeterminate'
+    );
+  }
+
+  function graphRebuildStop(button) {
+    graphRebuildStopTimer();
+    graphActivityHide();
+    if (button) {
+      button.textContent = 'Rebuild';
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+    }
+  }
+
   function graphRebuild() {
     var rebuild = $('graph-rebuild-btn');
     var hint = $('graph-hint');
-    if (rebuild) rebuild.disabled = true;
+    var startedAt = Date.now();
+    if (rebuild) {
+      rebuild.disabled = true;
+      rebuild.setAttribute('aria-busy', 'true');
+      rebuild.textContent = 'Rebuilding… 0s';
+    }
     if (hint) hint.textContent = 'Rebuilding graph — promoting every clean entity and relation...';
+    graphActivityShow('Rebuilding auto-graph · pruning noise & recomputing degrees… (0s)', 'indeterminate');
+    graphRebuildStopTimer();
+    graphRebuildTimer = window.setInterval(function () { graphRebuildTick(rebuild, startedAt); }, 1000);
     request('/v1/graph/build', { body: { scopeId: scopeValue() } }).then(function (data) {
       var result = data || {};
+      var elapsedMs = Math.max(0, Date.now() - startedAt);
+      graphRebuildStop(rebuild);
       notify('ok', 'Graph rebuilt · +' + graphCountLabel(result.entities) + ' entities · +' +
-        graphCountLabel(result.relations) + ' relations');
+        graphCountLabel(result.relations) + ' relations · ' + graphDurationLabel(elapsedMs) +
+        ' (' + graphCountLabel(elapsedMs) + 'ms)');
       state.coreGraph = null;
       state.graph = null;
       loadGraph();
     }).catch(function (error) {
+      graphRebuildStop(rebuild);
       notify('error', 'Graph rebuild failed — ' + graphErrorMessage(error));
       graphUpdateHint();
-    }).then(function () {
-      if (rebuild) rebuild.disabled = false;
     });
   }
 

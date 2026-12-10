@@ -1039,6 +1039,20 @@ export const CLIENT_CORE = `
     stackSetJobStatus(label);
     if (typeof renderDocsCoverageProgress === 'function') renderDocsCoverageProgress(data, label);
     if (typeof renderGraphEnrichProgress === 'function') renderGraphEnrichProgress(data, label);
+    if (typeof renderGraphActivityProgress === 'function') renderGraphActivityProgress('enrich', data, label);
+    return label;
+  }
+
+  /**
+   * Mirror publishEnrichmentProgress for the Tier C embedding backfill so the
+   * stack drawer, the Documents banner and the Graph viewport all show the
+   * same live percentage instead of a silent disabled button.
+   */
+  function publishReembedProgress(data) {
+    var label = formatReembedProgress(data);
+    stackSetJobStatus(label);
+    if (typeof renderGraphActivityProgress === 'function') renderGraphActivityProgress('reembed', data, label);
+    if (typeof renderDocsReembedProgress === 'function') renderDocsReembedProgress(data, label);
     return label;
   }
 
@@ -1122,9 +1136,11 @@ export const CLIENT_CORE = `
   }
 
   function stackPollReembed(jobId) {
-    var path = '/v1/reembed/status?jobId=' + enc(jobId || '');
+    var path = jobId
+      ? '/v1/reembed/status?jobId=' + enc(jobId)
+      : '/v1/reembed/status?scope=' + enc(scopeValue());
     request(path).then(function (data) {
-      stackSetJobStatus(formatReembedProgress(data));
+      publishReembedProgress(data);
       if (stackJobFinished(data)) {
         stackStopPolling('reembed');
         stackJobs.reembed.id = '';
@@ -1132,9 +1148,10 @@ export const CLIENT_CORE = `
         stackSetJobStatus(formatReembedProgress(data) + (failed ? ' · failed' : ' · complete'));
         if (failed) {
           notify('error', 'EMBEDDING BACKFILL FAILED');
+          if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
         } else {
-          state.coreGraph = null;
-          notify('ok', 'EMBEDDING BACKFILL COMPLETE');
+          notify('ok', 'EMBEDDING BACKFILL COMPLETE · coverage refreshed');
+          refreshAfterEnrichment();
         }
         stackScheduleHide();
         return;
@@ -1144,6 +1161,7 @@ export const CLIENT_CORE = `
     }).catch(function (error) {
       stackStopPolling('reembed');
       stackSetJobStatus('Backfill status failed — ' + (error && error.message ? error.message : 'daemon did not answer'));
+      if (typeof graphActivityHide === 'function') graphActivityHide();
       notify('error', 'EMBEDDING BACKFILL STATUS FAILED');
     });
   }
@@ -1183,16 +1201,20 @@ export const CLIENT_CORE = `
     }
     stackOpenDrawer(true);
     stackSetJobStatus('Starting embedding backfill…');
+    if (typeof renderGraphActivityProgress === 'function') {
+      renderGraphActivityProgress('reembed', { phase: 'starting' }, 'starting embedding backfill…');
+    }
     settle('/v1/reembed', { body: { scopeId: scopeValue() } }).then(function (result) {
       if (!result.ok) {
         var message = result.error && result.error.message ? result.error.message : 'daemon did not answer';
         stackSetJobStatus('Backfill failed to start — ' + message);
+        if (typeof graphActivityHide === 'function') graphActivityHide();
         notify('error', 'EMBEDDING BACKFILL FAILED TO START');
         return;
       }
       var data = result.data || {};
       stackJobs.reembed = { id: String(data.jobId || data.id || data.job_id || ''), timer: 0 };
-      stackSetJobStatus(formatReembedProgress(data));
+      publishReembedProgress(data);
       stackPollReembed(stackJobs.reembed.id);
     });
   }
@@ -1249,6 +1271,18 @@ export const CLIENT_CORE = `
       stackOpenDrawer(false);
       publishEnrichmentProgress(data);
       stackPollEnrich(stackJobs.enrich.id);
+    });
+    // A reload during a Tier C backfill must re-attach too, not silently drop
+    // the progress bar the operator was watching.
+    settle('/v1/reembed/status?scope=' + enc(scopeValue())).then(function (result) {
+      if (!result.ok) return;
+      var data = result.data || {};
+      var running = Boolean(data.state || data.phase || data.jobId || data.done !== undefined || data.running === true);
+      if (!running || stackJobFinished(data)) return;
+      stackJobs.reembed = { id: String(data.jobId || data.id || ''), timer: 0 };
+      stackOpenDrawer(false);
+      publishReembedProgress(data);
+      stackPollReembed(stackJobs.reembed.id);
     });
   }
 

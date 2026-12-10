@@ -867,11 +867,13 @@ export const CLIENT_DOCUMENTS = `
     if (!host) return;
     clear(host);
     if (error) {
+      docSetSourceCount('docs-chip-git-count', '—');
       host.appendChild(errorPanel('REPOSITORIES UNAVAILABLE', error));
       return;
     }
     var connections = (data && (data.connections || data.sources)) || [];
     if (!Array.isArray(connections)) connections = [];
+    docSetSourceCount('docs-chip-git-count', connections.length);
     if (!connections.length) {
       host.appendChild(el('div', 'empty', 'No repositories connected yet — pick a forge above and paste a repo URL, or browse the repositories this token can read.'));
       return;
@@ -1265,13 +1267,16 @@ export const CLIENT_DOCUMENTS = `
       if (!result.ok) {
         // Older daemons: stay quiet instead of painting a red error panel.
         if (result.error && result.error.status === 404) {
+          docSetSourceCount('docs-chip-conn-count', 0);
           host.appendChild(el('div', 'empty', 'No connectors available on this daemon yet.'));
           return;
         }
+        docSetSourceCount('docs-chip-conn-count', '—');
         host.appendChild(errorPanel('CONNECTORS UNAVAILABLE', result.error));
         return;
       }
       var sources = result.data && Array.isArray(result.data.sources) ? result.data.sources : [];
+      docSetSourceCount('docs-chip-conn-count', sources.length);
       if (!sources.length) {
         host.appendChild(el('div', 'empty', 'No connectors configured yet — pick a plugin to connect Paperless-ngx or another document system.'));
         return;
@@ -1342,6 +1347,31 @@ export const CLIENT_DOCUMENTS = `
     return Boolean(state.capabilities && state.capabilities.llm && state.capabilities.llm.active);
   }
 
+  function docEmbeddingsActive() {
+    return Boolean(state.capabilities && state.capabilities.embeddings && state.capabilities.embeddings.active);
+  }
+
+  /**
+   * Surface the Tier C backfill where the corpus state is shown. It is only
+   * offered while embeddings are on and chunks are still unembedded, so the
+   * banner stays clutter-free once the backfill is done.
+   */
+  function docSetReembedAction(show) {
+    var action = $('docs-reembed-btn');
+    if (!action) return;
+    if (!show) {
+      docCoverageHideAction(action);
+      return;
+    }
+    docCoverageShowAction(action);
+    var running = Boolean(state.capabilities && state.capabilities.embeddings && state.capabilities.embeddings.backfillRunning);
+    action.disabled = running;
+    action.textContent = running ? 'Backfilling embeddings…' : 'Backfill embeddings';
+    action.title = running
+      ? 'An embedding backfill is already running — live progress is shown above.'
+      : 'Embed every Tier C gap in this scope — already-embedded chunks are skipped.';
+  }
+
   function docCoverageNumbers(coverage) {
     var source = coverage || {};
     var total = Math.max(0, docTierCount(source.totalDocuments));
@@ -1401,6 +1431,7 @@ export const CLIENT_DOCUMENTS = `
       if (fill) fill.style.width = '0%';
       if (bar) bar.setAttribute('aria-valuenow', '0');
       docCoverageHideAction(action);
+      docSetReembedAction(false);
       if (hint) hint.textContent = '';
       return;
     }
@@ -1411,12 +1442,14 @@ export const CLIENT_DOCUMENTS = `
       if (fill) fill.style.width = '0%';
       if (bar) bar.setAttribute('aria-valuenow', '0');
       docCoverageHideAction(action);
+      docSetReembedAction(false);
       if (hint) {
         hint.textContent = 'This daemon does not report enrichment coverage yet — upgrade it to track Tier D.';
       }
       return;
     }
     var n = docCoverageNumbers(docCoverage);
+    docSetReembedAction(docEmbeddingsActive() && n.totalChunks > 0 && n.embeddedChunks < n.totalChunks);
     if (fill) fill.style.width = n.percent + '%';
     if (bar) {
       bar.setAttribute('aria-valuenow', String(n.percent));
@@ -1518,6 +1551,44 @@ export const CLIENT_DOCUMENTS = `
     if (action) action.disabled = true;
   }
 
+  /** Live Tier C backfill progress rendered into the same coverage banner. */
+  function renderDocsReembedProgress(data, label) {
+    var banner = $('docs-coverage-banner');
+    if (!banner) return;
+    banner.setAttribute('data-state', 'running');
+    var text = label || (typeof formatReembedProgress === 'function' ? formatReembedProgress(data) : '');
+    var title = $('docs-coverage-title');
+    if (title) title.textContent = 'Tier C embedding backfill running · ' + (text || 'starting');
+    var payload = data && data.progress && typeof data.progress === 'object' ? data.progress : (data || {});
+    var done = typeof stackFirstNumber === 'function'
+      ? stackFirstNumber(payload, ['embedded', 'done', 'processed'], NaN)
+      : NaN;
+    var total = typeof stackFirstNumber === 'function'
+      ? stackFirstNumber(payload, ['total', 'evidence'], NaN)
+      : NaN;
+    var percentNode = $('docs-coverage-percent');
+    if (isFinite(done) && isFinite(total) && total > 0) {
+      var percent = Math.min(100, Math.round((done / total) * 100));
+      var fill = $('docs-coverage-bar-fill');
+      var bar = $('docs-coverage-bar');
+      if (fill && fill.style) fill.style.width = percent + '%';
+      if (bar) {
+        bar.setAttribute('aria-valuenow', String(percent));
+        bar.setAttribute('aria-valuetext', stackCount(done) + ' of ' + stackCount(total) + ' chunks embedded');
+      }
+      if (percentNode) { percentNode.textContent = percent + '%'; percentNode.setAttribute('data-state', 'running'); }
+    } else if (percentNode) {
+      percentNode.textContent = 'LIVE';
+      percentNode.setAttribute('data-state', 'running');
+    }
+    var hint = $('docs-coverage-hint');
+    if (hint) {
+      hint.textContent = 'Already-embedded chunks are skipped; the table and graph refresh when the backfill completes.';
+    }
+    var action = $('docs-reembed-btn');
+    if (action) action.disabled = true;
+  }
+
   function docStartGapEnrichment() {
     var action = $('docs-close-gaps-btn');
     if (action) action.disabled = true;
@@ -1589,10 +1660,14 @@ export const CLIENT_DOCUMENTS = `
     var q = search ? String(search.value || '').trim() : '';
     var sourceType = filter ? String(filter.value || '').trim() : '';
     var tier = tierFilter ? String(tierFilter.value || '').trim() : '';
+    // "All" is the absence of a filter, never a literal value the daemon has
+    // to understand: omitting the parameter keeps old daemons honest.
+    if (sourceType === 'all') sourceType = '';
     if (tier === 'all') tier = '';
-    var path = '/v1/documents?scope=' + enc(scopeValue()) + '&q=' + enc(q) +
-      '&sourceType=' + enc(sourceType) + '&enrichment=' + enc(tier) +
-      '&limit=' + docLimit + '&offset=' + docOffset;
+    var path = '/v1/documents?scope=' + enc(scopeValue()) + '&q=' + enc(q);
+    if (sourceType) path += '&sourceType=' + enc(sourceType);
+    if (tier) path += '&enrichment=' + enc(tier);
+    path += '&limit=' + docLimit + '&offset=' + docOffset;
     clear(host);
     host.appendChild(loading('LOADING DOCUMENTS'));
     settle(path).then(function (result) {
@@ -1606,6 +1681,14 @@ export const CLIENT_DOCUMENTS = `
       if (!Array.isArray(documents)) documents = [];
       docTotal = Number(data.total);
       if (!isFinite(docTotal) || docTotal < 0) docTotal = docOffset + documents.length;
+      // First run on an empty scope opens the add-source panel; a populated
+      // library keeps it collapsed so the documents table owns the fold.
+      var sourcesFiltered = Boolean(q) || Boolean(sourceType) || Boolean(tier) || docOffset > 0;
+      if (docTotal === 0 && documents.length === 0 && !sourcesFiltered && !docSourcesDismissed) {
+        docSetSourcesOpen(true, docSourcesTab, true);
+      } else if (docTotal > 0 && docSourcesAutoOpened) {
+        docSetSourcesOpen(false, null);
+      }
       var countBox = $('docs-count');
       if (countBox) countBox.textContent = docCountLabel(docTotal) + ' document' + (docTotal === 1 ? '' : 's');
       if (!documents.length) {
@@ -1653,6 +1736,112 @@ export const CLIENT_DOCUMENTS = `
     });
   }
 
+  // ---- Library-first sources strip and collapsible tabbed panel -----------
+
+  var DOC_SOURCE_TABS = ['upload', 'git', 'connectors'];
+  var docSourcesTab = 'upload';
+  var docSourcesDismissed = false;
+  var docSourcesAutoOpened = false;
+
+  function docSourceTabName(name) {
+    var wanted = String(name || '').trim();
+    return DOC_SOURCE_TABS.indexOf(wanted) >= 0 ? wanted : 'upload';
+  }
+
+  function docSourcesOpen() {
+    var panel = $('docs-sources-panel');
+    return Boolean(panel && !panel.hidden);
+  }
+
+  function docSetSourceCount(id, count) {
+    var node = $(id);
+    if (!node) return;
+    node.textContent = String(count);
+  }
+
+  /** Activate one source tab: aria-selected on the tab, hidden on the panes. */
+  function docSetSourceTab(name) {
+    var active = docSourceTabName(name);
+    docSourcesTab = active;
+    for (var i = 0; i < DOC_SOURCE_TABS.length; i += 1) {
+      var tab = DOC_SOURCE_TABS[i];
+      var selected = tab === active;
+      var tabButton = $('docs-tab-' + tab);
+      if (tabButton) {
+        tabButton.setAttribute('aria-selected', selected ? 'true' : 'false');
+        tabButton.setAttribute('tabindex', selected ? '0' : '-1');
+      }
+      var pane = $('docs-pane-' + tab);
+      if (pane) {
+        if (selected) {
+          pane.hidden = false;
+          pane.removeAttribute('hidden');
+        } else {
+          pane.hidden = true;
+          pane.setAttribute('hidden', 'hidden');
+        }
+      }
+    }
+  }
+
+  function docSetSourcesOpen(open, tabName, auto) {
+    var panel = $('docs-sources-panel');
+    var toggle = $('docs-add-source-btn');
+    if (!panel) return;
+    if (tabName) docSetSourceTab(tabName);
+    if (open) {
+      panel.hidden = false;
+      panel.removeAttribute('hidden');
+      if (toggle) toggle.setAttribute('aria-expanded', 'true');
+      docSourcesAutoOpened = Boolean(auto);
+    } else {
+      panel.hidden = true;
+      panel.setAttribute('hidden', 'hidden');
+      if (toggle) toggle.setAttribute('aria-expanded', 'false');
+      docSourcesAutoOpened = false;
+    }
+  }
+
+  function docOpenSourcesPanel(tabName) {
+    docSourcesDismissed = false;
+    docSourcesAutoOpened = false;
+    docSetSourcesOpen(true, tabName || docSourcesTab);
+  }
+
+  function docCloseSourcesPanel() {
+    docSourcesDismissed = true;
+    docSetSourcesOpen(false, null);
+  }
+
+  function docBindSourcesPanel() {
+    var addSource = $('docs-add-source-btn');
+    if (addSource) addSource.addEventListener('click', function (event) {
+      if (event && event.preventDefault) event.preventDefault();
+      if (docSourcesOpen()) docSetSourcesOpen(false, null);
+      else docOpenSourcesPanel(docSourcesTab);
+    });
+    var close = $('docs-sources-close');
+    if (close) close.addEventListener('click', function (event) {
+      if (event && event.preventDefault) event.preventDefault();
+      docCloseSourcesPanel();
+    });
+    for (var i = 0; i < DOC_SOURCE_TABS.length; i += 1) {
+      (function (tab) {
+        var chip = $('docs-chip-' + tab);
+        if (chip) chip.addEventListener('click', function (event) {
+          if (event && event.preventDefault) event.preventDefault();
+          docOpenSourcesPanel(tab);
+        });
+        var tabButton = $('docs-tab-' + tab);
+        if (tabButton) tabButton.addEventListener('click', function (event) {
+          if (event && event.preventDefault) event.preventDefault();
+          docSetSourceTab(tab);
+        });
+      })(DOC_SOURCE_TABS[i]);
+    }
+    docSetSourceTab(docSourcesTab);
+  }
+
   function bindDocuments() {
     var drop = $('doc-drop');
     var input = $('doc-file-input');
@@ -1669,6 +1858,7 @@ export const CLIENT_DOCUMENTS = `
     var filter = $('docs-filter');
     var tierFilter = $('docs-tier-filter');
     var closeGaps = $('docs-close-gaps-btn');
+    var reembed = $('docs-reembed-btn');
     var refresh = $('docs-refresh');
     if (input) {
       input.addEventListener('change', function () {
@@ -1712,6 +1902,10 @@ export const CLIENT_DOCUMENTS = `
     if (filter) filter.addEventListener('change', function () { loadDocuments(0); });
     if (tierFilter) tierFilter.addEventListener('change', function () { loadDocuments(0); });
     if (closeGaps) closeGaps.addEventListener('click', function () { docStartGapEnrichment(); });
+    if (reembed) reembed.addEventListener('click', function () {
+      if (typeof stackStartReembed === 'function') stackStartReembed();
+      else notify('info', 'Embeddings are off — set CORTEX_EMBEDDING_MODEL first.');
+    });
     if (refresh) refresh.addEventListener('click', function () {
       loadDocuments(docOffset);
       loadDocsCoverage();
@@ -1724,6 +1918,7 @@ export const CLIENT_DOCUMENTS = `
     });
     docSelectedLabel();
     docSyncGitVendorUi();
+    docBindSourcesPanel();
     loadDocuments(0);
     loadDocsCoverage();
     loadGitConnections();

@@ -211,6 +211,20 @@ const UNIVERSAL_SINGLE_WORD_NOISE: ReadonlySet<string> = new Set([
   // dangling contraction clitics: stored as names when a contraction slipped
   // through ("I've" → "i ve" → "ve" also promoted on its own)
   "ve", "ll", "re",
+  // calendar headers: a bare month or weekday names a date, not an entity.
+  // Multi-word names that merely *share* a token ("May Day", "April Fools",
+  // "Black Friday", "August Wilson") are untouched — this set only gates
+  // single-word candidates.
+  "january", "february", "march", "april", "may", "june", "july", "august",
+  "september", "october", "november", "december",
+  "januar", "februar", "märz", "maerz", "mai", "juni", "juli", "oktober",
+  "dezember",
+  "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+  "montag", "dienstag", "mittwoch", "donnerstag", "freitag", "samstag", "sonntag",
+  // document scaffolding that a page header or metadata block capitalizes:
+  // "Url", "Author", "Timestamp", "Permalink" name no thing in any corpus.
+  "url", "http", "https", "www", "author", "editor", "timestamp", "permalink",
+  "markdown", "html", "json", "csv", "pdf",
 ]);
 
 /**
@@ -654,6 +668,38 @@ function countMidSentenceCapitalized(text: string, word: string): number {
 }
 
 /**
+ * Stray punctuation a capitalization span drags along from the surrounding
+ * prose: `"Art'"`, `"NFTs'"`, `"[Twitter]"`, `"MOCA LIVE !!!"`, `"Notes:"`.
+ * Leading runs are removed outright; trailing characters are removed one at a
+ * time so an *unmatched* closer goes while a balanced one stays
+ * (`"Mercury (planet)"` survives, `"[Twitter]"` → `"Twitter"`).
+ *
+ * Apostrophes inside a name are never touched: `O'Reilly`, `McDonald's`,
+ * `Tiffany's` and `D'Angelo` keep their spelling. Returns `null` when fewer
+ * than two characters remain — a lone punctuation scar is not an entity.
+ */
+const SURROUNDING_PUNCTUATION = /['’"\[\]()!:]/u;
+const LEADING_SURROUNDING_PUNCTUATION = /^['’"\[\]()!:]+/u;
+
+function cleanEntityDisplay(display: string): string | null {
+  let value = display.trim();
+  const lead = LEADING_SURROUNDING_PUNCTUATION.exec(value);
+  if (lead) value = value.slice(lead[0].length);
+  while (value.length > 0) {
+    const last = value[value.length - 1] as string;
+    if (!SURROUNDING_PUNCTUATION.test(last)) break;
+    if (last === ")" || last === "]") {
+      const opener = last === ")" ? "(" : "[";
+      // A closer whose opener is still inside the span belongs to the name.
+      if (value.lastIndexOf(opener) !== -1) break;
+    }
+    value = value.slice(0, -1);
+  }
+  value = value.trim();
+  return value.length >= 2 ? value : null;
+}
+
+/**
  * Extracts up to {@link AUTO_ENTITY_LIMIT} deduplicated entity mentions from a
  * raw document, ordered by structural weight (title first).
  */
@@ -664,6 +710,12 @@ export function extractAutoEntities(content: string): AutoEntityMention[] {
   const found = new Map<string, AutoEntityMention>();
   const transcript = looksLikeTranscript(text);
   const consider = (display: string, weight: number, isTitle: boolean): void => {
+    // Stray punctuation dragged in from the surrounding prose is not part of
+    // the name: "Art'" → "Art", "NFTs'" → "NFTs", "[Twitter]" → "Twitter",
+    // "MOCA LIVE !!!" → "MOCA LIVE". A balanced inner bracket survives.
+    const cleanedDisplay = cleanEntityDisplay(display);
+    if (cleanedDisplay === null) return;
+    display = cleanedDisplay;
     // A span that opens inside a contraction is a clause, not a name:
     // "I've Got" → nothing, "We're Going to Frankfurt" → "Frankfurt",
     // "Don't Forget the Kubernetes" → "Kubernetes".

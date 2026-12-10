@@ -828,6 +828,104 @@ describe("Tier D enrichment UX", () => {
     expect(INSPECTOR_CLIENT_JS).toContain("graph-show-all-entities");
   });
 
+  test("the Graph viewport carries a live activity strip and contextual embedding backfill buttons", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-graph-activity" });
+    for (const id of [
+      "graph-activity",
+      "graph-activity-spinner",
+      "graph-activity-label",
+      "graph-activity-track",
+      "graph-activity-fill",
+      "graph-reembed-btn",
+      "docs-reembed-btn",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    expect(html).toContain(
+      'class="graph-activity" id="graph-activity" role="status" aria-live="polite" hidden',
+    );
+    expect(html).toContain('id="graph-reembed-btn" hidden>Backfill embeddings</button>');
+    expect(html).toContain('id="docs-reembed-btn" hidden>Backfill embeddings</button>');
+    // The strip sits under the HUD, inside the canvas wrap, above the CTA.
+    const hud = html.indexOf('class="graph-hud"');
+    const activity = html.indexOf('id="graph-activity"');
+    const cta = html.indexOf('id="graph-empty-cta"');
+    expect(hud).toBeGreaterThan(-1);
+    expect(activity).toBeGreaterThan(hud);
+    expect(activity).toBeLessThan(cta);
+    expect(html).toContain("connect a Git repository or connector");
+    expect(INSPECTOR_CLIENT_JS).toContain("renderGraphActivityProgress");
+    expect(INSPECTOR_CLIENT_JS).toContain("publishReembedProgress");
+    expect(INSPECTOR_CLIENT_JS).toContain("/v1/reembed/status?scope=");
+    // Zero duplicate ids in the rendered document.
+    const seen = new Set<string>();
+    for (const match of html.matchAll(/\sid="([^"]+)"/gu)) {
+      const id = match[1] ?? "";
+      expect(seen.has(id)).toBe(false);
+      seen.add(id);
+    }
+    expect(seen.size).toBeGreaterThan(100);
+  });
+
+  test("the Documents view is library-first: sources strip, collapsible tabs, table above the fold", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-docs-library-first" });
+    for (const id of [
+      "docs-add-source-btn",
+      "docs-sources-strip",
+      "docs-chip-upload",
+      "docs-chip-git",
+      "docs-chip-git-count",
+      "docs-chip-connectors",
+      "docs-chip-conn-count",
+      "docs-sources-panel",
+      "docs-tab-upload",
+      "docs-tab-git",
+      "docs-tab-connectors",
+      "docs-pane-upload",
+      "docs-pane-git",
+      "docs-pane-connectors",
+      "docs-sources-close",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    // The panel starts collapsed so a populated library is immediately visible.
+    expect(html).toMatch(/id="docs-sources-panel"[^>]*hidden/u);
+    expect(html).toContain('role="tablist"');
+    expect(html).toContain('aria-controls="docs-pane-upload"');
+    expect(html).toContain('aria-controls="docs-pane-git"');
+    expect(html).toContain('aria-controls="docs-pane-connectors"');
+    expect(html).toContain('id="docs-tab-upload"');
+    expect(html).toMatch(/id="docs-tab-upload"[^>]*aria-selected="true"/u);
+    expect(html).toMatch(/id="docs-tab-git"[^>]*aria-selected="false"/u);
+    // Inactive panes start hidden; the default tab is Upload files.
+    expect(html).toMatch(/id="docs-pane-git"[^>]*hidden/u);
+    expect(html).toMatch(/id="docs-pane-connectors"[^>]*hidden/u);
+    expect(html).not.toMatch(/id="docs-pane-upload"[^>]*hidden/u);
+    // Chips launch the matching tab.
+    expect(html).toContain('id="docs-chip-upload" data-source-tab="upload"');
+    expect(html).toContain('id="docs-chip-git" data-source-tab="git"');
+    expect(html).toContain('id="docs-chip-connectors" data-source-tab="connectors"');
+    // Order: header → strip → collapsed sources panel → ingested documents.
+    const addSource = html.indexOf('id="docs-add-source-btn"');
+    const strip = html.indexOf('id="docs-sources-strip"');
+    const panel = html.indexOf('id="docs-sources-panel"');
+    const table = html.indexOf('id="docs-table-host"');
+    expect(addSource).toBeGreaterThan(-1);
+    expect(strip).toBeGreaterThan(addSource);
+    expect(panel).toBeGreaterThan(strip);
+    expect(table).toBeGreaterThan(panel);
+    // The existing Upload / Git / Connector surfaces survived the move intact.
+    expect(html).toContain('id="doc-drop"');
+    expect(html).toContain('id="gh-repo-url"');
+    expect(html).toContain('id="connectors-panel"');
+    expect(INSPECTOR_CLIENT_JS).toContain("docOpenSourcesPanel");
+    expect(INSPECTOR_CLIENT_JS).toContain("docCloseSourcesPanel");
+    expect(INSPECTOR_CLIENT_JS).toContain("docBindSourcesPanel");
+    expect(INSPECTOR_CLIENT_JS).toContain("docSetSourceTab");
+    expect(INSPECTOR_CLIENT_JS).toContain("docs-chip-git-count");
+    expect(INSPECTOR_CLIENT_JS).toContain("docs-chip-conn-count");
+  });
+
   test("the Documents view ships a Tier D coverage banner, tier filter and gap action", () => {
     const html = renderInspectorHtml({ nonce: "nonce-docs-coverage" });
     for (const id of [
@@ -1728,11 +1826,16 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
     title: string;
     className: string;
     disabled: boolean;
+    style: { width: string };
     attrs: Record<string, string>;
     handlers: Record<string, Array<() => void>>;
     children: FakeNode[];
     firstChild: FakeNode | null;
-    classList: { toggle: (name: string, active: boolean) => void };
+    classList: {
+      toggle: (name: string, active: boolean) => void;
+      add: (name: string) => void;
+      remove: (name: string) => void;
+    };
     addEventListener: (name: string, handler: () => void) => void;
     setAttribute: (name: string, value: string) => void;
     removeAttribute: (name: string) => void;
@@ -1750,11 +1853,12 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
       title: "",
       className: "",
       disabled: false,
+      style: { width: "" },
       attrs: {},
       handlers: {},
       children: [],
       firstChild: null,
-      classList: { toggle() {} },
+      classList: { toggle() {}, add() {}, remove() {} },
       addEventListener(name: string, handler: () => void) {
         node.handlers[name] = [...(node.handlers[name] ?? []), handler];
       },
@@ -2079,11 +2183,343 @@ describe("Wave 28 telemetry, as-of sync and provenance", () => {
         unenrichedDocuments: 0,
         graphComplete: true,
       });
-      expect(dom["graph-tier-pill"]?.textContent).toBe("Tier D complete");
+      expect(dom["graph-tier-pill"]?.textContent).toBe("Tier D complete · 4/4");
       expect(dom["graph-tier-pill"]?.attrs["data-state"]).toBe("complete");
       expect(dom["graph-close-gaps-btn"]?.hidden).toBe(true);
     } finally {
       restore();
+    }
+  });
+
+  test("the contextual embedding backfill button appears only while embeddings are active and incomplete", () => {
+    const dom: Record<string, FakeNode> = {};
+    for (const id of [
+      "graph-tier-pill",
+      "graph-close-gaps-btn",
+      "graph-reembed-btn",
+      "graph-stats-tier",
+    ]) {
+      dom[id] = fakeNode();
+    }
+    const restore = installDom(dom);
+    try {
+      const graph = evalWithCore<{
+        state: { capabilities: unknown };
+        renderGraphStats: (stats: unknown) => void;
+      }>(["state", "renderGraphStats"], CLIENT_GRAPH);
+      const stats = {
+        documents: 1000,
+        evidence: 68863,
+        embeddedEvidence: 0,
+        enrichedDocuments: 12,
+        unenrichedDocuments: 988,
+        graphComplete: false,
+      };
+      // Embeddings off: the backfill action stays hidden, the honest gap pill remains.
+      graph.state.capabilities = { embeddings: { active: false }, llm: { active: true } };
+      graph.renderGraphStats(stats);
+      expect(dom["graph-reembed-btn"]?.hidden).toBe(true);
+      expect(dom["graph-tier-pill"]?.textContent).toBe("988 docs unenriched");
+
+      // Embeddings on but zero chunks embedded: the operator sees both tiers.
+      graph.state.capabilities = { embeddings: { active: true }, llm: { active: true } };
+      graph.renderGraphStats(stats);
+      expect(dom["graph-reembed-btn"]?.hidden).toBe(false);
+      expect(dom["graph-tier-pill"]?.textContent).toBe("0% embedded · 12/1,000 enriched");
+      expect(dom["graph-tier-pill"]?.attrs["data-state"]).toBe("gaps");
+
+      // Fully embedded, Tier D still partial: 100% embedded, no backfill action.
+      graph.renderGraphStats({ ...stats, embeddedEvidence: 68863 });
+      expect(dom["graph-tier-pill"]?.textContent).toBe("100% embedded · 12/1,000 enriched");
+      expect(dom["graph-reembed-btn"]?.hidden).toBe(true);
+
+      // Tier D complete: one crisp line, no actions.
+      graph.renderGraphStats({
+        ...stats,
+        embeddedEvidence: 68863,
+        enrichedDocuments: 1000,
+        unenrichedDocuments: 0,
+        graphComplete: true,
+      });
+      expect(dom["graph-tier-pill"]?.textContent).toBe("Tier D complete · 1,000/1,000");
+      expect(dom["graph-tier-pill"]?.attrs["data-state"]).toBe("complete");
+      expect(dom["graph-reembed-btn"]?.hidden).toBe(true);
+      expect(dom["graph-close-gaps-btn"]?.hidden).toBe(true);
+    } finally {
+      restore();
+    }
+  });
+
+  test("reembed and enrichment progress drive the determinate activity and coverage bars", () => {
+    const dom: Record<string, FakeNode> = {};
+    for (const id of [
+      "stack-job-status",
+      "graph-activity",
+      "graph-activity-label",
+      "graph-activity-fill",
+      "graph-activity-track",
+      "docs-coverage-banner",
+      "docs-coverage-title",
+      "docs-coverage-percent",
+      "docs-coverage-bar",
+      "docs-coverage-bar-fill",
+      "docs-coverage-hint",
+      "docs-reembed-btn",
+      "docs-close-gaps-btn",
+    ]) {
+      dom[id] = fakeNode();
+    }
+    const restore = installDom(dom);
+    try {
+      const api = evalWithCore<{
+        state: { capabilities: unknown };
+        publishReembedProgress: (data: unknown) => string;
+        publishEnrichmentProgress: (data: unknown) => string;
+      }>(
+        ["state", "publishReembedProgress", "publishEnrichmentProgress"],
+        `${CLIENT_GRAPH}\n${CLIENT_DOCUMENTS}`,
+      );
+      api.state.capabilities = { embeddings: { active: true }, llm: { active: true } };
+
+      api.publishReembedProgress({ state: "running", embedded: 250, total: 1000 });
+      expect(dom["graph-activity"]?.hidden).toBe(false);
+      expect(dom["graph-activity"]?.attrs["data-mode"]).toBe("determinate");
+      expect(dom["graph-activity-fill"]?.style.width).toBe("25%");
+      expect(dom["graph-activity-track"]?.attrs["aria-valuenow"]).toBe("25");
+      expect(dom["graph-activity-label"]?.textContent).toContain("Tier C embeddings");
+      expect(dom["graph-activity-label"]?.textContent).toContain("25.0%");
+      expect(dom["docs-coverage-bar-fill"]?.style.width).toBe("25%");
+      expect(dom["docs-coverage-percent"]?.textContent).toBe("25%");
+      expect(dom["docs-coverage-title"]?.textContent).toContain("Tier C embedding backfill running");
+      expect(dom["stack-job-status"]?.textContent).toContain("250/1,000");
+
+      api.publishEnrichmentProgress({
+        state: "running",
+        phase: "extracting",
+        processedChunks: 1240,
+        totalChunks: 68863,
+        entitiesUpserted: 310,
+        relationsUpserted: 480,
+      });
+      expect(dom["graph-activity"]?.attrs["data-mode"]).toBe("determinate");
+      expect(dom["graph-activity-fill"]?.style.width).toBe("2%");
+      expect(dom["graph-activity-label"]?.textContent).toContain("Tier D enrichment");
+      expect(dom["graph-activity-label"]?.textContent).toContain("1,240/68,863");
+      expect(dom["graph-activity-label"]?.textContent).toContain("1.8%");
+      expect(dom["graph-activity-label"]?.textContent).toContain("+310 entities");
+      expect(dom["graph-activity-label"]?.textContent).toContain("+480 relations");
+
+      // A finished job hides the strip instead of pinning a stale bar.
+      api.publishReembedProgress({ state: "complete", embedded: 1000, total: 1000 });
+      expect(dom["graph-activity"]?.hidden).toBe(true);
+    } finally {
+      restore();
+    }
+  });
+
+  test("graphRebuild shows an elapsed timer and the sweeping activity bar, then restores", async () => {
+    const dom: Record<string, FakeNode> = {};
+    for (const id of [
+      "graph-rebuild-btn",
+      "graph-hint",
+      "graph-activity",
+      "graph-activity-label",
+      "graph-activity-fill",
+      "graph-activity-track",
+      "toast",
+    ]) {
+      dom[id] = fakeNode();
+    }
+    if (dom["graph-rebuild-btn"]) dom["graph-rebuild-btn"].textContent = "Rebuild";
+    const restoreDom = installDom(dom);
+
+    const global = globalThis as { window?: unknown; fetch?: unknown };
+    const savedWindow = global.window;
+    const savedFetch = global.fetch;
+    const ticks: Array<() => void> = [];
+    const cleared: number[] = [];
+    global.window = {
+      setInterval: (callback: () => void) => {
+        ticks.push(callback);
+        return ticks.length;
+      },
+      clearInterval: (handle: number) => {
+        cleared.push(handle);
+      },
+      setTimeout: () => 1,
+      clearTimeout: () => undefined,
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => undefined,
+      devicePixelRatio: 1,
+      sessionStorage: { getItem: () => null, setItem: () => undefined },
+    };
+    let settleBuild: (payload: unknown) => void = () => undefined;
+    let buildCalls = 0;
+    global.fetch = (input: string) => {
+      if (String(input).includes("/v1/graph/build")) {
+        buildCalls += 1;
+        return new Promise((resolve) => {
+          settleBuild = (payload: unknown) =>
+            resolve({
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify(payload),
+            });
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, text: async () => "{}" });
+    };
+    try {
+      const graph = evalWithCore<{ graphRebuild: () => void }>(["graphRebuild"], CLIENT_GRAPH);
+      graph.graphRebuild();
+      expect(buildCalls).toBe(1);
+      expect(dom["graph-rebuild-btn"]?.textContent).toBe("Rebuilding… 0s");
+      expect(dom["graph-rebuild-btn"]?.disabled).toBe(true);
+      expect(dom["graph-activity"]?.hidden).toBe(false);
+      expect(dom["graph-activity"]?.attrs["data-mode"]).toBe("indeterminate");
+      expect(dom["graph-activity-label"]?.textContent).toContain("Rebuilding auto-graph");
+      expect(dom["graph-activity-label"]?.textContent).toContain("pruning noise");
+      expect(ticks.length).toBe(1);
+
+      ticks[0]?.();
+      expect(dom["graph-rebuild-btn"]?.textContent).toMatch(/^Rebuilding… \d+s$/u);
+      expect(dom["graph-activity-label"]?.textContent).toMatch(/\(\d+s\)$/u);
+
+      settleBuild({ entities: 4210, relations: 9876 });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(dom["graph-rebuild-btn"]?.textContent).toBe("Rebuild");
+      expect(dom["graph-rebuild-btn"]?.disabled).toBe(false);
+      expect(dom["graph-activity"]?.hidden).toBe(true);
+      expect(cleared.length).toBeGreaterThanOrEqual(1);
+      const toast = dom["toast"]?.textContent ?? "";
+      expect(toast).toContain("+4,210 entities");
+      expect(toast).toContain("9,876 relations");
+      expect(toast).toContain("ms");
+    } finally {
+      restoreDom();
+      global.window = savedWindow;
+      global.fetch = savedFetch;
+    }
+  });
+
+  test("loadDocuments omits sourceType and enrichment for the All defaults", async () => {
+    const dom: Record<string, FakeNode> = {};
+    for (const id of [
+      "docs-table-host",
+      "docs-search",
+      "docs-filter",
+      "docs-tier-filter",
+      "docs-count",
+      "docs-pagination",
+    ]) {
+      dom[id] = fakeNode();
+    }
+    const restore = installDom(dom);
+    const global = globalThis as { fetch?: unknown };
+    const savedFetch = global.fetch;
+    const urls: string[] = [];
+    global.fetch = (input: string) => {
+      urls.push(String(input));
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ documents: [], total: 0 }),
+      });
+    };
+    try {
+      const docs = evalWithCore<{ loadDocuments: (offset?: number) => void }>(
+        ["loadDocuments"],
+        CLIENT_DOCUMENTS,
+      );
+      docs.loadDocuments(0);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(urls.length).toBe(1);
+      expect(urls[0]).toContain("/v1/documents?scope=");
+      expect(urls[0]).not.toContain("sourceType=");
+      expect(urls[0]).not.toContain("enrichment=");
+    } finally {
+      restore();
+      global.fetch = savedFetch;
+    }
+  });
+
+  test("an empty scope auto-opens the sources panel; a populated one keeps it collapsed", async () => {
+    const dom: Record<string, FakeNode> = {};
+    for (const id of [
+      "docs-table-host",
+      "docs-search",
+      "docs-filter",
+      "docs-tier-filter",
+      "docs-count",
+      "docs-pagination",
+      "docs-sources-panel",
+      "docs-add-source-btn",
+      "docs-sources-close",
+      "docs-tab-upload",
+      "docs-tab-git",
+      "docs-tab-connectors",
+      "docs-pane-upload",
+      "docs-pane-git",
+      "docs-pane-connectors",
+    ]) {
+      dom[id] = fakeNode();
+    }
+    if (dom["docs-sources-panel"]) dom["docs-sources-panel"].hidden = true;
+    for (const tab of ["git", "connectors"]) {
+      const pane = dom[`docs-pane-${tab}`];
+      if (pane) pane.hidden = true;
+    }
+    const restore = installDom(dom);
+    const global = globalThis as { fetch?: unknown };
+    const savedFetch = global.fetch;
+    let payload: unknown = { documents: [], total: 0 };
+    global.fetch = () =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(payload),
+      });
+    try {
+      const docs = evalWithCore<{
+        loadDocuments: (offset?: number) => void;
+        docCloseSourcesPanel: () => void;
+        docOpenSourcesPanel: (tab?: string) => void;
+      }>(["loadDocuments", "docCloseSourcesPanel", "docOpenSourcesPanel"], CLIENT_DOCUMENTS);
+
+      docs.loadDocuments(0);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      // Empty scope: the panel opens so first-time users see where to add data.
+      expect(dom["docs-sources-panel"]?.hidden).toBe(false);
+      expect(dom["docs-pane-upload"]?.hidden).toBe(false);
+      expect(dom["docs-pane-git"]?.hidden).toBe(true);
+
+      // Populated library: the panel stays collapsed.
+      payload = { documents: [{ sourceUri: "file:///seed/a.md", chunkCount: 1 }], total: 2 };
+      docs.loadDocuments(0);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(dom["docs-sources-panel"]?.hidden).toBe(true);
+      expect(dom["docs-table-host"]?.children.length).toBeGreaterThan(0);
+
+      // A manual dismissal wins over the empty-scope auto-expand.
+      docs.docOpenSourcesPanel("git");
+      expect(dom["docs-sources-panel"]?.hidden).toBe(false);
+      expect(dom["docs-pane-git"]?.hidden).toBe(false);
+      expect(dom["docs-tab-git"]?.attrs["aria-selected"]).toBe("true");
+      docs.docCloseSourcesPanel();
+      payload = { documents: [], total: 0 };
+      docs.loadDocuments(0);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(dom["docs-sources-panel"]?.hidden).toBe(true);
+    } finally {
+      restore();
+      global.fetch = savedFetch;
     }
   });
 

@@ -212,6 +212,23 @@ describe("documents view markup", () => {
     }
     expect(html).toContain("Ingested documents");
   });
+
+  test("moves the add-source forms behind a compact strip and collapsible tabs", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-documents-library-first" });
+    expect(html).toContain('class="docs-sources-strip"');
+    expect(html).toMatch(/id="docs-sources-panel"[^>]*hidden/u);
+    // The ingested-documents card is rendered after the (collapsed) sources
+    // panel, so the library owns the fold when documents exist.
+    expect(html.indexOf('id="docs-table-host"')).toBeGreaterThan(
+      html.indexOf('id="docs-sources-panel"'),
+    );
+    expect(html.indexOf('id="doc-drop"')).toBeGreaterThan(html.indexOf('id="docs-sources-panel"'));
+    expect(html.indexOf('id="doc-drop"')).toBeLessThan(html.indexOf('id="docs-table-host"'));
+    expect(html).toContain('id="docs-tab-git"');
+    expect(html).toContain('id="docs-pane-git"');
+    expect(INSPECTOR_CLIENT_JS).toContain("docSourcesDismissed");
+    expect(INSPECTOR_CLIENT_JS).toContain("docs-pane-");
+  });
 });
 
 describe("documents client runtime", () => {
