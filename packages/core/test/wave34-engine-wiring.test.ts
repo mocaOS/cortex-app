@@ -13,9 +13,9 @@
  *     document with a zero-similarity dense arm (zero sockets).
  *  3. B1 — the Tier B uncalibrated blend keeps pre-rerank coverage when a
  *     pointwise GPU cross-encoder disagrees, and the CPU stabiliser skips a
- *     concentrated GPU head / a cross-lingual query.
- *  4. A4/C1 — calibrated multi-result recall dedups near-duplicates at the
- *     conservative `0.90` default *with tail backfill* (exact `k`, never a
+ *     cross-lingual query.
+ *  4. A4/C1 — calibrated global-synthesis recall dedups near-duplicates at the
+ *     conservative `0.93` default *with tail backfill* (exact `k`, never a
  *     shrunken window), and an explicit `dedupCosineThreshold: 0` opts out.
  *  5. A7 — an ISO-date-prefixed passage earns a temporal anchor without any
  *     write-path mutation of `validAt`.
@@ -423,19 +423,27 @@ describe("Wave 34 B1: Tier B uncalibrated rerank blend", () => {
     }
   });
 
-  test("a concentrated GPU head is not damped by the CPU lexical arm", async () => {
-    // GPU: the head is 0.9, every other passage 0.6. Its 0.30 lead over the
-    // window mean is above the 0.12 skip threshold, so the CPU damper never
-    // runs. The old unconditional 0.65 / 0.35 blend let a lexically-strong but
-    // GPU-mediocre passage (CPU ~1.0, GPU 0.6) overtake the 0.9 head
-    // (0.65·0.6 + 0.35·1.0 = 0.74 > 0.65·0.9 + 0.35·0.1 = 0.62).
+  test("a concentrated GPU head is still damped by the CPU lexical arm (Wave 34 skip reverted)", async () => {
+    // Wave 34 shipped a `0.85 / 0.15` split plus a `top1 - mean >= 0.12`
+    // concentration skip. The live Wave 34 ablation proved the skip fired on
+    // ~95 % of queries (a pointwise cross-encoder's top-1 almost always leads
+    // its own window mean), which silently removed the Tier B damper
+    // (`beir_scifact 0.769 -> 0.749`, `crosslingual 0.524 -> 0.488`). Wave 35
+    // restores `0.65 / 0.35` with only the genuine cross-lingual skip, so a
+    // concentrated GPU head is damped again:
+    //
+    //   GPU: the head is 0.9, every other passage 0.6 (its 0.30 lead over the
+    //   window mean would have skipped the damper under the reverted rule).
+    //   CPU: the lexically-strong passage is ~1.0 and the head ~0.1, so the
+    //   damped blend lifts the lexical passage above the head:
+    //   0.65·0.6 + 0.35·1.0 = 0.74 > 0.65·0.9 + 0.35·0.1 = 0.62.
     const reranker = new ScriptedReranker((document) =>
       document.includes("SEVENTH") ? 0.9 : 0.6,
     );
     const fixture = setup("scope:w34-b1-stabiliser", { reranker });
     try {
       const head = await record(fixture, "ev-b1-head", "SEVENTH regional review.");
-      await record(
+      const lexical = await record(
         fixture,
         "ev-b1-lexical",
         "cobalt lattice rollout region planning note.",
@@ -453,7 +461,11 @@ describe("Wave 34 B1: Tier B uncalibrated rerank blend", () => {
         k: 5,
         rerank: true,
       });
-      expect(response.items[0]?.id).toBe(head);
+      const ids = response.items.map((item) => item.id);
+      // Both passages stay in the window; the CPU damper decides the order.
+      expect(ids).toContain(head);
+      expect(ids).toContain(lexical);
+      expect(ids.indexOf(lexical)).toBeLessThan(ids.indexOf(head));
     } finally {
       fixture.engine.close();
     }
@@ -469,7 +481,7 @@ describe("Wave 34 B1: Tier B uncalibrated rerank blend", () => {
  * Calibrated keyed embedder: the query is `[1,0,…]`, the duplicate group shares
  * one near-identical vector (cosine `1.0` between members, `0.75` with the
  * query), and each distinct document takes its own direction on a circle so
- * two distinct docs stay below the `0.90` dedup threshold.
+ * two distinct docs stay below the `0.93` dedup threshold.
  */
 class ClusterEmbedder implements Embedder {
   readonly id = "test-wave34-cluster@8";
@@ -530,7 +542,13 @@ describe("Wave 34 A4/C1: calibrated dedup with tail backfill", () => {
     return { duplicates, distinct };
   }
 
-  test("default 0.90 dedup keeps the exact k by backfilling from the ranked pool", async () => {
+  test("default 0.93 dedup keeps the exact k by backfilling from the ranked pool", async () => {
+    // Wave 35 (live Wave 34 ablation): the default threshold is `0.93` and it
+    // applies *strictly* to an `isGlobalQuery` synthesis shape. The `0.90`
+    // default that also fired on `isGlobalSynthesisQuery` and every non-simple
+    // decomposition dropped gold supporting passages of multi-clause MuSiQue /
+    // 2Wiki questions (`musique_2wiki` C 0.837 -> 0.807). A paraphrase of one
+    // passage is still collapsed here: the duplicate group sits at cosine 1.0.
     const fixture = setup("scope:w34-c1-default", { embedder: new ClusterEmbedder() });
     try {
       const { duplicates } = await build(fixture);
@@ -574,8 +592,9 @@ describe("Wave 34 A4/C1: calibrated dedup with tail backfill", () => {
     try {
       const { duplicates } = await build(fixture);
       // The duplicate cluster matches the query lexically, so a simple lookup
-      // retrieves several near-identical members. The default `0.90` is gated
-      // to multi-result query shapes, so it does NOT collapse this window.
+      // retrieves several near-identical members. The default (0.93, strictly
+      // `isGlobalQuery`) is gated to a synthesis shape, so it does NOT collapse
+      // this window.
       const plain = await fixture.engine.recall({
         scopeId: fixture.scopeId,
         query: "duplicate governance note",

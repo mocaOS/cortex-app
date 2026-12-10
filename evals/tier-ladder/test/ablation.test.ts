@@ -9,6 +9,8 @@ import {
   ABLATION_LEVERS,
   WAVE28_LEVERS,
   WAVE28_LEVER_FLAG_MAP,
+  WAVE35_LEVERS,
+  WAVE35_LEVER_FLAG_MAP,
   DiskCachedEmbedder,
   DiskEmbeddingCache,
   diffQueryOutcomes,
@@ -25,6 +27,7 @@ import {
   type QueryScoreRecord,
   type Wave28AblationRow,
   type Wave28LeverId,
+  type Wave35LeverId,
 } from "../src/ablation.ts";
 
 /* ------------------------------------------------------------- test utils */
@@ -609,6 +612,54 @@ describe("WAVE28_LEVERS", () => {
   });
 });
 
+describe("WAVE35_LEVERS", () => {
+  test("orders 35A1..35B4 with a total code-to-flags map", () => {
+    const expectedIds: Wave35LeverId[] = [
+      "35A1",
+      "35A2",
+      "35A3",
+      "35A4",
+      "35B1",
+      "35B2",
+      "35B3",
+      "35B4",
+    ];
+    expect(WAVE35_LEVERS.map((lever) => lever.id)).toEqual(expectedIds);
+    expect(WAVE35_LEVERS.every((lever) => lever.name.trim().length > 0)).toBe(true);
+    expect(Object.keys(WAVE35_LEVER_FLAG_MAP).sort()).toEqual([...expectedIds].sort());
+
+    // `flag` is the primary (first) flag of the code's map entry, so a report
+    // row and the parser can never disagree about what a code names.
+    for (const lever of WAVE35_LEVERS) {
+      const flags = WAVE35_LEVER_FLAG_MAP[lever.id];
+      expect(flags[0]).toBe(lever.flag);
+      expect(flags.length).toBeGreaterThan(0);
+      for (const flag of flags) expect(typeof flag).toBe("string");
+    }
+    // Every Wave 35 flag is reachable through exactly one code.
+    const mapped = WAVE35_LEVERS.flatMap((lever) => [...WAVE35_LEVER_FLAG_MAP[lever.id]]);
+    expect(new Set(mapped).size).toBe(mapped.length);
+    expect(mapped).toEqual(
+      expect.arrayContaining([
+        "selectiveBm25",
+        "rm3Prf",
+        "timeBuckets",
+        "aspectCoverage",
+        "densePrf",
+        "trigraph",
+        "paths",
+        "setRisk",
+        "gbr",
+        "aspectMatrix",
+        "timelineChangePoints",
+      ]),
+    );
+    expect(mapped).toHaveLength(11);
+    // Wave 27's grid stays frozen.
+    for (const flag of mapped) expect(ABLATION_LEVERS).not.toContain(flag);
+  });
+});
+
 describe("parseAblateArg", () => {
   test("accepts Wave 28 codes case-insensitively and disables them", () => {
     expect(parseAblateArg("L1")).toEqual({ subjectMentions: false });
@@ -634,6 +685,59 @@ describe("parseAblateArg", () => {
     }
   });
 
+  test("accepts Wave 35 codes and disables every flag the lever names", () => {
+    expect(parseAblateArg("35A1")).toEqual({
+      selectiveBm25: false,
+      rm3Prf: false,
+    });
+    expect(parseAblateArg("35a2")).toEqual({
+      timeBuckets: false,
+      aspectCoverage: false,
+    });
+    expect(parseAblateArg("35B4")).toEqual({
+      aspectMatrix: false,
+      timelineChangePoints: false,
+    });
+    // Single-flag codes stay single.
+    expect(parseAblateArg("35A3")).toEqual({ densePrf: false });
+    expect(parseAblateArg("35B1")).toEqual({ paths: false });
+    expect(parseAblateArg("35B3")).toEqual({ gbr: false });
+    // Every code names exactly its own mapped flags, and nothing else.
+    for (const lever of WAVE35_LEVERS) {
+      const flags = parseAblateArg(lever.id.toLowerCase());
+      expect(Object.keys(flags).sort()).toEqual([...WAVE35_LEVER_FLAG_MAP[lever.id]].sort());
+      for (const flag of WAVE35_LEVER_FLAG_MAP[lever.id]) expect(flags[flag]).toBe(false);
+    }
+  });
+
+  test("accepts the pre-registered kebab-case levers as single flags", () => {
+    expect(parseAblateArg("set-risk")).toEqual({ setRisk: false });
+    expect(parseAblateArg("time-buckets")).toEqual({ timeBuckets: false });
+    expect(parseAblateArg("selective-bm25")).toEqual({ selectiveBm25: false });
+    expect(parseAblateArg("rm3-prf")).toEqual({ rm3Prf: false });
+    expect(parseAblateArg("aspect-coverage")).toEqual({ aspectCoverage: false });
+    expect(parseAblateArg("dense-prf")).toEqual({ densePrf: false });
+    expect(parseAblateArg("aspect-matrix")).toEqual({ aspectMatrix: false });
+    expect(parseAblateArg("timeline-change-points")).toEqual({
+      timelineChangePoints: false,
+    });
+    expect(parseAblateArg("paths")).toEqual({ paths: false });
+    expect(parseAblateArg("gbr")).toEqual({ gbr: false });
+    expect(parseAblateArg("trigraph")).toEqual({ trigraph: false });
+    // Underscores and mixed case fold to the same flag.
+    expect(parseAblateArg("set_risk")).toEqual({ setRisk: false });
+    expect(parseAblateArg("TIMELINE-CHANGE-POINTS")).toEqual({
+      timelineChangePoints: false,
+    });
+    // A doc-style grid mixes codes and kebab flags.
+    expect(parseAblateArg("35A1,set-risk,gbr")).toEqual({
+      selectiveBm25: false,
+      rm3Prf: false,
+      setRisk: false,
+      gbr: false,
+    });
+  });
+
   test("mixes codes and flag names without duplicating keys", () => {
     expect(parseAblateArg("L1, writeInvariant, l8")).toEqual({
       subjectMentions: false,
@@ -648,7 +752,9 @@ describe("parseAblateArg", () => {
   test("throws on unknown or empty lever names", () => {
     expect(() => parseAblateArg("L9")).toThrow(/unknown lever "L9"/);
     expect(() => parseAblateArg("L1,bogusFlag")).toThrow(/unknown lever "bogusFlag"/);
-    expect(() => parseAblateArg("proposition-lift")).toThrow(/unknown lever/);
+    expect(() => parseAblateArg("bogus-flag")).toThrow(/unknown lever/);
+    // A kebab-case spelling of a real flag is a lever, not an unknown token.
+    expect(parseAblateArg("proposition-lift")).toEqual({ propositionLift: false });
     expect(() => parseAblateArg("")).toThrow(/no levers named/);
     expect(() => parseAblateArg("  ,  ")).toThrow(/no levers named/);
     // The error names the levers it would have accepted, so a typo is fixable.

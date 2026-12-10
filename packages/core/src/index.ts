@@ -169,6 +169,109 @@ export { anchorMatchRatio, extractQueryAnchors } from "./cpu-reranker.ts";
 export { hasNamedComparisonTargets, isComparativeQuery } from "./confidence-router.ts";
 export { computeSetFragmentation, reserveHopLayerSlots } from "./hop-chain.ts";
 
+// ---- Wave 35-1 / 35-2 pure retrieval helpers ----
+//
+// The 35-1 Tier A/B/C leaves (selective BM25 + gated RM3, eight-bucket temporal
+// window coverage / aspect-covered dedup, zero-call dense PRF, context headers,
+// LinearRAG mention activation) and the 35-2 Tier D leaves (PathRAG flow paths,
+// common-neighbor gap closure, GBR bridge grounding, aspect×entity matrix and
+// change-point timeline). `export *` above already carries them; the explicit
+// list documents the engine-wiring surface as a public entry point.
+export {
+  buildRm3Expansion,
+  selectSelectiveBm25Tokens,
+  type DroppedHighDfToken,
+  type Rm3ExpansionInput,
+  type Rm3ExpansionOptions,
+  type Rm3ExpansionResult,
+  type Rm3HeadDocument,
+  type SelectiveBm25Input,
+  type SelectiveBm25Result,
+} from "./query-prf.ts";
+export {
+  DAY_MS,
+  DEFAULT_TEMPORAL_BUCKETS,
+  hasTemporalCue,
+  selectAspectCoveredWithDedup,
+  selectCoverageShaped,
+  selectWithTemporalCoverage,
+  type AspectCoveredInput,
+  type AspectCoveredResult,
+  type CoveringFacet,
+  type CoverageShapedCandidate,
+  type CoverageShapedInput,
+  type CoverageShapedResult,
+  type TemporalCoverageOptions,
+  type TemporalCoverageResult,
+  type TemporalCueInput,
+  type TimeWindowCandidate,
+} from "./window-coverage.ts";
+export {
+  blendQueryCentroid,
+  DEFAULT_CENTROID_BETA,
+  type QueryCentroidBlendInput,
+  type QueryCentroidBlendResult,
+} from "./dense-prf.ts";
+export * from "./context-header.ts";
+export {
+  activateMentionBridges,
+  CONVERGENCE_EPSILON,
+  DEFAULT_MAX_ACTIVATED_ENTITIES,
+  DEFAULT_MENTION_DAMPING,
+  DEFAULT_MENTION_ITERATIONS,
+  DEFAULT_MIN_ACTIVATION,
+  MENTION_CLASS_WEIGHTS,
+  type EntityActivation,
+  type MentionActivationInput,
+  type MentionBridgeSeed,
+  type MentionClass,
+  type SentenceMention,
+} from "./mention-activation.ts";
+export {
+  DEFAULT_FLOW_ALPHA,
+  DEFAULT_FLOW_THETA,
+  DEFAULT_MAX_BRIDGES,
+  DEFAULT_MAX_FLOW_PATHS,
+  DEFAULT_MIN_FRAGMENTATION,
+  enumerateFlowPaths,
+  findCommonNeighborBridges,
+  MAX_ENUMERATED_PATHS,
+  MAX_FLOW_PATH_DEPTH,
+  partitionSlotsByPathEndpoint,
+  proposeFragmentationRepair,
+  type AdjacencyNeighbor,
+  type CommonNeighborBridge,
+  type CommonNeighborBridgeOptions,
+  type FlowEdge,
+  type FlowPath,
+  type FlowPathOptions,
+  type FlowPathResult,
+  type FragmentationRepair,
+  type FragmentationRepairOptions,
+} from "./path-flow.ts";
+export {
+  DEFAULT_MAX_BRIDGE_HITS,
+  DEFAULT_MAX_DOC_FREQ,
+  DEFAULT_MIN_DOC_FREQ,
+  groundBridgeNames,
+  orderByChainCitation,
+  type BridgeNameIndexEntry,
+  type GroundBridgeNamesOptions,
+  type GroundedBridgeName,
+} from "./bridge-grounding.ts";
+export {
+  assembleAspectEntityMatrix,
+  assembleChangePointTimeline,
+  type AspectCandidate,
+  type AspectCell,
+  type AspectMatrixOptions,
+  type AspectMatrixResult,
+  type ChangePointTimelineOptions,
+  type ChangePointTimelineResult,
+  type SupersessionPair,
+  type TimedCandidate,
+} from "./aspect-matrix.ts";
+
 // ---- Wave 35 zero-token cross-document bridges ----
 //
 // `claim-algebra.ts` plans the SUPERSEDES/CORROBORATES/CONTRADICTS/COMPARES

@@ -74,6 +74,18 @@ export interface AblationLeverFlags {
   semanticGain?: boolean;
   corefSchema?: boolean;
   conformalSizing?: boolean;
+  /* Wave 35 — Tier A/B/C retrieval lifts and Tier D separation levers. */
+  selectiveBm25?: boolean;
+  rm3Prf?: boolean;
+  timeBuckets?: boolean;
+  aspectCoverage?: boolean;
+  densePrf?: boolean;
+  trigraph?: boolean;
+  paths?: boolean;
+  setRisk?: boolean;
+  gbr?: boolean;
+  aspectMatrix?: boolean;
+  timelineChangePoints?: boolean;
 }
 
 /**
@@ -182,27 +194,131 @@ export const WAVE28_LEVER_FLAG_MAP: Record<Wave28LeverId, keyof AblationLeverFla
   L8: "conformalSizing",
 };
 
+/* ------------------------------------------------------- Wave 35 levers */
+
+/**
+ * Ordered Wave 35 lever codes, as the engine wiring names them.
+ *
+ * `A` codes are the Tier A/B/C lifts (query-side selective BM25 + gated RM3,
+ * eight-bucket temporal window coverage / aspect-covered dedup, the zero-call
+ * dense PRF centroid, LinearRAG mention bridging) and `B` codes are the Tier D
+ * separation levers (PathRAG flow paths, common-neighbor `R_G` repair, GBR
+ * bridge grounding, and the aspect×entity / change-point organizers).
+ */
+export type Wave35LeverId =
+  | "35A1"
+  | "35A2"
+  | "35A3"
+  | "35A4"
+  | "35B1"
+  | "35B2"
+  | "35B3"
+  | "35B4";
+
+export interface Wave35LeverSpec {
+  id: Wave35LeverId;
+  /**
+   * Primary presence flag of the lever — the first entry of
+   * {@link WAVE35_LEVER_FLAG_MAP} for the same code, used for report columns.
+   * A code disables *every* flag it maps to; a single mechanism is still
+   * named individually by its own flag (e.g. `--ablate rm3-prf`).
+   */
+  flag: keyof AblationLeverFlags;
+  name: string;
+}
+
+/**
+ * Wave 35 lever metadata, ordered as the wiring landed.
+ *
+ * A code names one *lever*, which may be more than one switch (see
+ * {@link WAVE35_LEVER_FLAG_MAP}): `--ablate 35A1` turns off both the selective
+ * BM25 broad-OR pass and the gated RM3 expansion, because they are one
+ * query-side mechanism shipped together.
+ */
+export const WAVE35_LEVERS: readonly Wave35LeverSpec[] = [
+  { id: "35A1", flag: "selectiveBm25", name: "selective BM25 / gated RM3" },
+  { id: "35A2", flag: "timeBuckets", name: "temporal window coverage" },
+  { id: "35A3", flag: "densePrf", name: "zero-call dense PRF centroid" },
+  { id: "35A4", flag: "trigraph", name: "LinearRAG mention bridging" },
+  { id: "35B1", flag: "paths", name: "PathRAG flow paths" },
+  { id: "35B2", flag: "setRisk", name: "common-neighbor R_G repair" },
+  { id: "35B3", flag: "gbr", name: "GBR bridge grounding" },
+  { id: "35B4", flag: "aspectMatrix", name: "aspect×entity / timeline organizer" },
+];
+
+/** The flags one Wave 35 lever code disables. */
+export type Wave35LeverFlags = readonly (keyof AblationLeverFlags)[];
+
+/**
+ * Code-to-flags lookup; total over `Wave35LeverId` so a lever cannot lack a
+ * flag and every flag stays reachable by its own name.
+ *
+ * The Wave 35 wiring shipped paired mechanisms as one lever: selective BM25
+ * and gated RM3 are both query-side PRF work (`35A1`), temporal window
+ * coverage and the aspect-covered dedup are both set-shape selection
+ * (`35A2`), and the aspect×entity matrix and the change-point timeline are
+ * both post-selection organizers (`35B4`). `--ablate 35A1` therefore disables
+ * the pair, while `--ablate rm3-prf` disables exactly the RM3 arm.
+ */
+export const WAVE35_LEVER_FLAG_MAP: Record<Wave35LeverId, Wave35LeverFlags> = {
+  "35A1": ["selectiveBm25", "rm3Prf"],
+  "35A2": ["timeBuckets", "aspectCoverage"],
+  "35A3": ["densePrf"],
+  "35A4": ["trigraph"],
+  "35B1": ["paths"],
+  "35B2": ["setRisk"],
+  "35B3": ["gbr"],
+  "35B4": ["aspectMatrix", "timelineChangePoints"],
+};
+
 /** Every flag this module knows, Wave 27 first so old grids keep their order. */
 const ALL_LEVER_FLAGS: readonly (keyof AblationLeverFlags)[] = [
   ...ABLATION_LEVERS,
   ...WAVE28_LEVERS.map((lever) => lever.flag),
+  ...WAVE35_LEVERS.flatMap((lever) => WAVE35_LEVER_FLAG_MAP[lever.id]),
 ];
 
-function resolveLeverToken(token: string): keyof AblationLeverFlags | undefined {
+/**
+ * Normalizes one `--ablate` token for comparison: case-folded with every
+ * `-` / `_` / whitespace run removed, so the kebab-case spellings the Wave 34 /
+ * 35 docs pre-register (`--ablate set-risk`, `--ablate time-buckets`,
+ * `--ablate rm3-prf`, `--ablate timeline-change-points`) and their camelCase
+ * flag names are the same token.
+ */
+function normalizeLeverToken(token: string): string {
+  return token.toLowerCase().replace(/[-_\s]+/gu, "");
+}
+
+/**
+ * Resolves one `--ablate` token into the flags it disables.
+ *
+ * Wave 28 codes (`L1`..`L8`) and Wave 35 codes (`35A1`..`35B4`) resolve through
+ * their maps (a Wave 35 code may name two flags); anything else is matched
+ * against a known flag name, separators and case folded.
+ */
+function resolveLeverFlags(
+  token: string,
+): readonly (keyof AblationLeverFlags)[] | undefined {
   const folded = token.toLowerCase();
-  const byCode = WAVE28_LEVERS.find((lever) => lever.id.toLowerCase() === folded);
-  if (byCode) return byCode.flag;
-  const exact = ALL_LEVER_FLAGS.find((flag) => flag === token);
-  if (exact) return exact;
-  return ALL_LEVER_FLAGS.find((flag) => flag.toLowerCase() === folded);
+  const byWave28Code = WAVE28_LEVER_FLAG_MAP[folded.toUpperCase() as Wave28LeverId];
+  if (byWave28Code !== undefined) return [byWave28Code];
+  const byWave35Code = WAVE35_LEVER_FLAG_MAP[folded.toUpperCase() as Wave35LeverId];
+  if (byWave35Code !== undefined) return byWave35Code;
+  const normalized = normalizeLeverToken(token);
+  const flag = ALL_LEVER_FLAGS.find(
+    (candidate) => normalizeLeverToken(candidate) === normalized,
+  );
+  return flag === undefined ? undefined : [flag];
 }
 
 /**
  * Parse a `--ablate` argument into a presence-flag map with the named levers
  * *disabled* (`false`), because an ablation is defined by what it removes.
  *
- * Accepts Wave 28 codes (`L1`, `l3,l5` — case-insensitive) and flag names
- * (`hopChains`, `propositionLift`), comma-separated, trimmed. An unknown token
+ * Accepts Wave 28 codes (`L1`, `l3,l5` — case-insensitive), Wave 35 codes
+ * (`35A1`..`35B4`, each disabling every flag it names) and flag names in
+ * camelCase or kebab-case (`hopChains` / `hop-chains`, `set-risk`,
+ * `time-buckets`, `rm3-prf`), comma-separated, trimmed. An unknown token
  * throws rather than being ignored: a silently dropped lever would make a
  * variant look ablated when it still had every mechanism on.
  */
@@ -213,19 +329,22 @@ export function parseAblateArg(raw: string): AblationLeverFlags {
     .filter((token) => token.length > 0);
   if (tokens.length === 0) {
     throw new Error(
-      `parseAblateArg: no levers named in "${raw}"; expected Wave 28 codes L1-L8 or flag names`,
+      `parseAblateArg: no levers named in "${raw}"; expected Wave 28 codes L1-L8, Wave 35 codes 35A1-35B4 or flag names`,
     );
   }
 
   const flags: AblationLeverFlags = {};
   for (const token of tokens) {
-    const flag = resolveLeverToken(token);
-    if (!flag) {
+    const resolved = resolveLeverFlags(token);
+    if (!resolved || resolved.length === 0) {
       throw new Error(
-        `parseAblateArg: unknown lever "${token}"; expected Wave 28 codes L1-L8 or one of: ${ALL_LEVER_FLAGS.join(", ")}`,
+        `parseAblateArg: unknown lever "${token}"; expected Wave 28 codes L1-L8, Wave 35 codes 35A1-35B4 or one of: ${ALL_LEVER_FLAGS.join(", ")}`,
       );
     }
-    flags[flag] = false;
+    // A code may name a paired mechanism (`35A1` = selective BM25 + RM3), so
+    // every flag it resolves to is disabled; a `Map` key makes a token that
+    // repeats a flag idempotent.
+    for (const flag of resolved) flags[flag] = false;
   }
   return flags;
 }

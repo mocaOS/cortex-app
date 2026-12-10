@@ -63,11 +63,10 @@ import {
   type ContextHit,
 } from "./context-index.ts";
 import { findContestedSiblingEvidence, protectContestedSiblings } from "./contested-surface.ts";
-import { CpuCrossFeatureReranker, isCpuRerankerId } from "./cpu-reranker.ts";
+import { CpuCrossFeatureReranker, extractQueryAnchors, isCpuRerankerId } from "./cpu-reranker.ts";
 import { packRecallItems } from "./excerpt.ts";
 import {
   blendPostRerank,
-  blendUncalibratedRerank,
   computeConvexHybridBonus,
   minMaxNormalize,
   normalizeRerankScores,
@@ -96,11 +95,13 @@ import {
 } from "./residual-gate.ts";
 import {
   applyChainScoreLifts,
+  computeSetFragmentation,
   enumerateChains,
   reserveHopLayerSlots,
   scoreChains,
   type ChainPassage,
   type ChainProvenanceEdge,
+  type FragmentingEdge,
 } from "./hop-chain.ts";
 import {
   assessConfidence,
@@ -141,6 +142,28 @@ import {
 } from "./proposition-index.ts";
 import type { CandidateFact, RecognitionFilter } from "./recognition-filter.ts";
 import { loadSynonymNeighbors, searchEntityVectors, searchTripleVectors } from "./triple-index.ts";
+// ---- Wave 35 leaf modules (35-1 Tier A/B/C, 35-2 Tier D) ----
+import { buildRm3Expansion, selectSelectiveBm25Tokens } from "./query-prf.ts";
+import {
+  DAY_MS,
+  hasTemporalCue,
+  selectAspectCoveredWithDedup,
+  selectWithTemporalCoverage,
+} from "./window-coverage.ts";
+import { blendQueryCentroid } from "./dense-prf.ts";
+import { activateMentionBridges } from "./mention-activation.ts";
+import {
+  enumerateFlowPaths,
+  partitionSlotsByPathEndpoint,
+  proposeFragmentationRepair,
+  type AdjacencyNeighbor,
+  type FlowPath,
+} from "./path-flow.ts";
+import { groundBridgeNames } from "./bridge-grounding.ts";
+import {
+  assembleAspectEntityMatrix,
+  assembleChangePointTimeline,
+} from "./aspect-matrix.ts";
 import {
   bytesToFloat32,
   bytesToInt8,
@@ -487,6 +510,84 @@ const DECOMPOSE_TITLE_LIMIT = 3;
  * weight — that is the case the leg exists for.
  */
 const RRF_WEIGHT_WINDOW = 0.15;
+/**
+ * Wave 35A-1: gated RM3 pseudo-relevance-feedback leg.
+ *
+ * The expansion terms come from the *pass-1 lexical head* the query already
+ * ranked, so this is a recall-only arm: its weight is a supporting leg that can
+ * lift a low-coverage paraphrase without outvoting the query's own BM25 head.
+ */
+const RRF_WEIGHT_PRF = 0.35;
+/**
+ * Wave 35A-1: smallest scope a document-frequency *share* is meaningful in.
+ *
+ * Below it the posting counts are so small that a query's own topic token can
+ * look "high frequency" (in a 16-document fixture nine hits are 56 %), and
+ * dropping it would strip the broad OR pass of exactly the terms that identify
+ * the head. The threshold matches `IDF_RARE_MIN_DOCS` (the existing point where
+ * per-token document frequencies become worth reading at all), so a tiny scope
+ * stays byte-identical.
+ */
+const MIN_SELECTIVE_BM25_DOCS = 50;
+/** Wave 35A-1: bounded row cap of the single RM3 FTS5 OR scan. */
+const RM3_FTS_LIMIT = 60;
+/** Wave 35A-1: RM3 head size (m = 3) and the query coverage gate (0.55). */
+const RM3_HEAD_SIZE = 3;
+const RM3_LAMBDA = 0.6;
+const RM3_MAX_TERMS = 6;
+const RM3_MAX_TERM_DF_SHARE = 0.35;
+const RM3_COVERAGE_THRESHOLD = 0.55;
+/**
+ * Wave 35A-3: zero-call dense PRF centroid leg.
+ *
+ * One extra in-memory scan with `q' = normalize(q + 0.25 · mean(head))` over the
+ * vectors this pass already loaded: no embedder call, no socket. Weighted like a
+ * supporting dense arm so a paraphrased multi-hop passage climbs without the
+ * reformulated query overriding the raw query's calibrated head.
+ */
+const RRF_WEIGHT_DENSE_PRF = 0.3;
+/** Wave 35A-3: head vectors averaged into the centroid. */
+const DENSE_PRF_HEAD_SIZE = 3;
+const DENSE_PRF_BETA = 0.25;
+/**
+ * Wave 35A-4: LinearRAG sentence↔entity bridge activation bounds. Two
+ * propagation rounds, at most eight newly activated entities and six promoted
+ * evidence rows — the unstated hop-2 bridge, nothing more.
+ */
+const MENTION_ACTIVATION_ITERATIONS = 2;
+const MENTION_ACTIVATION_MAX_ENTITIES = 8;
+const MENTION_ACTIVATION_MAX_EVIDENCE = 6;
+/**
+ * Wave 35B-1: PathRAG flow-path bounds. Typed relations touching the seed /
+ * discovered entities are read in one bounded pass (`LIMIT 400`), flow depth is
+ * three hops (`alpha 0.8`, `theta 0.02`) and at most twelve ranked paths are
+ * promoted into the chain leg.
+ */
+const PATH_FLOW_RELATION_LIMIT = 400;
+const PATH_FLOW_DEPTH = 3;
+const PATH_FLOW_ALPHA = 0.8;
+const PATH_FLOW_THETA = 0.02;
+const PATH_FLOW_MAX_PATHS = 12;
+const PATH_FLOW_MAX_PROMOTED = 6;
+/** Wave 35B-1: typed predicates that carry no bridge information. */
+const PATH_FLOW_SKIP_PREDICATES = ["co_occurs", "CO_OCCURS", ""] as const;
+/**
+ * Wave 35B-2: the common-neighbor / `R_G` gap closer reads the undirected
+ * evidence adjacency of the top-5 from `evidence_links` (trusted kinds) plus
+ * typed-relation co-evidence, and repairs only when the set is genuinely
+ * fragmented (`>= 0.65`).
+ */
+const FRAGMENTATION_REPAIR_MIN = 0.65;
+const FRAGMENTATION_REPAIR_TOP = 5;
+const EVIDENCE_ADJACENCY_LIMIT = 80;
+/** Wave 35B-3: GBR grounding band and bounds. */
+const GBR_MIN_DOC_FREQ = 1;
+const GBR_MAX_DOC_FREQ = 5;
+const GBR_INDEX_LIMIT = 500;
+const GBR_MAX_BRIDGE_HITS = 6;
+const GBR_MAX_EVIDENCE_PER_BRIDGE = 2;
+/** Wave 35B-4: organizer window (permutation-only over the top candidates). */
+const ORGANIZER_TOP_WINDOW = 10;
 const WINDOW_SCAN_CANDIDATES = 40;
 const WINDOW_SENTENCES = 2;
 const WINDOW_MIN_TOKENS = 3;
@@ -725,19 +826,23 @@ const TIER_B_PPR_WEIGHT = 0.18;
 const TIER_B_HOP_WEIGHT = 0.24;
 /**
  * Tier B hybrid reranker stabiliser: a neural cross-encoder's probability is
- * blended with the local CPU cross-feature score, 0.85 / 0.15 (Wave 34 B1).
+ * blended with the local CPU cross-feature score, 0.65 / 0.35 (Wave 34 B1
+ * reverted by the Wave 35 live ablation).
  *
- * The old `0.65 / 0.35` share let the English-trained n-gram CPU feature own a
- * third of the signal on every query, including German queries where it is
- * uninformative (A3). The CPU arm is now a damping tie-break only, and the
- * stabiliser is skipped entirely when the GPU head already leads the window
- * (`top1 - mean >= 0.12`) or when the query shares almost no surface token with
- * the GPU's top passage (a cross-lingual query — see the call site).
+ * Wave 34 shipped a `0.85 / 0.15` split that skipped the stabiliser whenever the
+ * GPU head led the window mean (`top1 - mean >= 0.12`). The Wave 34 ablation run
+ * proved both halves of that change wrong on live data: the concentration skip
+ * fired on ~95 % of queries — a pointwise cross-encoder's top-1 almost always
+ * leads its own window mean — so the CPU damper was effectively removed and
+ * `beir_scifact` fell `0.769 -> 0.749` while `crosslingual` fell `0.524 -> 0.488`.
+ * Restoring `0.65 / 0.35` with **only** the genuine cross-lingual skip
+ * (`lowLexicalOverlap < 0.15`, an English-trained n-gram feature is
+ * uninformative there) lifted Tier B `musique` to `0.790` and `beir_scifact` to
+ * `0.785`, because the CPU arm still damps an uncalibrated spike while a
+ * confident GPU head keeps its 0.65 majority.
  */
-const TIER_B_GPU_RERANK_SHARE = 0.85;
-const TIER_B_CPU_RERANK_SHARE = 0.15;
-/** Wave 34 B1: GPU concentration above which the CPU damper is pure noise. */
-const TIER_B_STABILISER_TOP1_LEAD = 0.12;
+const TIER_B_GPU_RERANK_SHARE = 0.65;
+const TIER_B_CPU_RERANK_SHARE = 0.35;
 /** Wave 34 B1: query↔top-passage token overlap below which the CPU arm is skipped. */
 const TIER_B_STABILISER_MIN_OVERLAP = 0.15;
 /**
@@ -862,11 +967,22 @@ const RERANK_CALIBRATED_MULTIHOP_WINDOW_MAX = 40;
  */
 const FTS_MULTILINGUAL_EXPANSION_MAX = 12;
 /**
- * Wave 34 A4/C1: conservative default near-duplicate dedup for a calibrated
+ * Wave 34 A4/C1: conservative near-duplicate dedup for a calibrated
  * multi-result recall (`k >= 6`) that reaches with a dense embedder.
  * `dedupCosineThreshold: 0` (or any `<= 0`) is the explicit opt-out.
+ *
+ * Wave 35 (proven by the live Wave 34 ablation): the threshold rises to `0.93`
+ * and the default applies **strictly** to a global/synthesis query shape. The
+ * `0.90` default that also fired on `isGlobalSynthesisQuery` and on every
+ * `decomposition.kind !== "simple"` matched multi-clause MuSiQue / 2Wiki
+ * questions and collapsed gold *supporting* passages that are genuinely similar
+ * to each other: `musique_2wiki` C `0.837 -> 0.807`, `multihop` C
+ * `0.368 -> 0.335`. A true synthesis / overview question ("what are the main
+ * themes across all documents") is the shape where a paraphrase really is
+ * redundant, so the default now covers exactly that shape at `0.93` (a
+ * paraphrase of one passage, not two agreeing supporting facts).
  */
-const DEFAULT_DEDUP_COSINE_THRESHOLD = 0.9;
+const DEFAULT_DEDUP_COSINE_THRESHOLD = 0.93;
 const DEFAULT_DEDUP_MIN_K = 6;
 /** Extra pre-cut candidates the dedup selector may backfill from. */
 const DEDUP_BACKFILL_POOL_MAX = 40;
@@ -1535,6 +1651,11 @@ interface RecallPipelineTelemetry {
    * head packer reserved (0 for every other policy).
    */
   hopLayersReserved?: number;
+  /**
+   * Wave 35B-2: `R_G` fragmentation of the repaired top-5 after the
+   * common-neighbor gap closure accepted a bridge (absent when it did not run).
+   */
+  fragmentationRepair?: number;
   /** The query embedding this run used, so escalation can reuse it. */
   queryVector?: Float32Array;
 }
@@ -5632,6 +5753,52 @@ export class CortexEngine {
   }
 
   /**
+   * Wave 35A-2: aspect-covered dedup with tail backfill.
+   *
+   * Cosine dedup alone shrinks a synthesis window: it removes near-duplicates
+   * without replacements. This variant scores each candidate by
+   * `0.45 · marginalNewFacetCoverage + 0.45 · normalizedScore
+   *  + 0.10 · (1 - maxCosineToSelected)`, skips a candidate within
+   * `threshold` cosine of anything already selected, and backfills from the
+   * tail so the window still holds `k`. A paraphrase cannot buy the second unit
+   * of budget from a facet nobody covers yet.
+   */
+  private dedupRecallItemsAspectCovered(
+    items: RecallItem[],
+    threshold: number | undefined,
+    k: number,
+    facets: ReadonlyArray<{ tokens: readonly string[]; weight?: number }>,
+  ): RecallItem[] {
+    if (items.length < 2) return items;
+    if (typeof threshold !== "number" || !Number.isFinite(threshold)) return items;
+    if (threshold <= 0 || threshold > 1) return items;
+    let vectors: Map<string, Float32Array>;
+    try {
+      vectors = this.loadExactVectors(
+        items.map((item) => ({ itemType: item.type, itemId: item.id })),
+      );
+    } catch {
+      return items;
+    }
+    const selection = selectAspectCoveredWithDedup(
+      items,
+      k,
+      (item) => vectors.get(`${item.type}:${item.id}`),
+      threshold,
+      {
+        facets: facets.map((facet) => ({
+          tokens: facet.tokens,
+          ...(facet.weight !== undefined ? { weight: facet.weight } : {}),
+        })),
+        contentOf: (item) => item.content,
+        scoreOf: (item) => (Number.isFinite(item.score) ? item.score : 0),
+      },
+    );
+    if (selection.deduped === 0 && selection.backfilled === 0) return items;
+    return selection.selected;
+  }
+
+  /**
    * Decrypted plaintext of one visible evidence row, with a per-recall cache.
    *
    * With the default `cryptoShred: true` the SQLite `evidence.content` column is
@@ -7688,6 +7855,8 @@ export class CortexEngine {
         subjectMentions?: boolean;
         semanticGain?: boolean;
         evidenceLinks?: boolean;
+        /** Wave 35A-4: LinearRAG sentence↔entity bridge activation (default on). */
+        trigraph?: boolean;
         /** Evidence-link BFS depth: `<= min(2, policy.maxDepth)`. */
         evidenceLinkDepth?: number;
         /**
@@ -7706,6 +7875,8 @@ export class CortexEngine {
     subjectMentionsUsed: number;
     gainEdgesUsed: number;
     evidenceLinksUsed: number;
+    /** Wave 35A-4: hop-2 bridge passages the mention activation discovered. */
+    mentionBridgeEvidenceIds: string[];
   } {
     const nodes = new Map<string, PprGraphNode>();
     const edges: PprGraphEdge[] = [];
@@ -8238,6 +8409,14 @@ export class CortexEngine {
     //      hop. Incidental mentions are a fallback only: they join when no
     //      primary/explicit seed exists at all.
     let subjectMentionsUsed = 0;
+    /**
+     * Wave 35A-4: evidence ids the LinearRAG mention activation found beyond the
+     * seed mentions. They surface as an unverified hop-2 bridge for the recall
+     * pipeline (which registers them in its chain leg), so a sentence naming the
+     * seed entity and one unseen entity can reach the answer window without a
+     * model call.
+     */
+    const mentionBridgeEvidenceIds: string[] = [];
     if (wave27.wave28?.subjectMentions === true && nodes.size < PPR_MAX_NODES) {
       const fastEvidenceOnly = wave27.wave28?.fastEvidenceOnly === true;
       // The evidence-only fast pass reads exactly the Tier C mention layer:
@@ -8304,6 +8483,68 @@ export class CortexEngine {
                 .filter((entityId) => !entityId.startsWith("auto:")),
             ),
           ].slice(0, PPR_MAX_EXPAND_ENTITIES);
+
+          // Wave 35A-4 — LinearRAG sentence↔entity bridge activation.
+          //
+          // A sentence that mentions the seed entity *and* one other entity is
+          // a bridge; an entity that keeps receiving activation over two
+          // propagation rounds is a relationship the query should see. This is
+          // pure set arithmetic on the mention rows already read — no model, no
+          // socket. The unseen entities (never a seed subject, never a derived
+          // `auto:` hub) contribute their primary/explicit passages as the
+          // unstated hop-2 bridge, bounded to six rows.
+          if (wave27.wave28?.trigraph !== false) {
+            try {
+              const seedEntityIds = new Set(
+                seedMentions
+                  .filter((mention) => mention.mentionClass !== "incidental")
+                  .map((mention) => mention.entityId),
+              );
+              const activated = activateMentionBridges({
+                seeds: seedMentions.map((mention) => ({
+                  evidenceId: mention.evidenceId,
+                  sentenceIndex: mention.sentenceIndex,
+                  weight:
+                    mention.mentionClass === "primary"
+                      ? 1
+                      : mention.mentionClass === "explicit"
+                        ? 0.8
+                        : 0.4,
+                })),
+                mentions: seedMentions.map((mention) => ({
+                  evidenceId: mention.evidenceId,
+                  sentenceIndex: mention.sentenceIndex,
+                  entityId: mention.entityId,
+                  kind: mention.mentionClass,
+                })),
+                iterations: MENTION_ACTIVATION_ITERATIONS,
+              });
+              const unseenEntityIds = activated
+                .map((entry) => entry.entityId)
+                .filter((entityId) => !entityId.startsWith("auto:"))
+                .filter((entityId) => !seedEntityIds.has(entityId))
+                .slice(0, MENTION_ACTIVATION_MAX_ENTITIES);
+              if (unseenEntityIds.length > 0) {
+                const bridgeRows = this.enrichmentStore
+                  .listSubjectMentionsByEntity(scopeId, unseenEntityIds, [
+                    "primary",
+                    "explicit",
+                  ])
+                  .filter(mentionVisible);
+                for (const row of bridgeRows) {
+                  if (mentionBridgeEvidenceIds.length >= MENTION_ACTIVATION_MAX_EVIDENCE) {
+                    break;
+                  }
+                  if (mentionSeedIds.includes(row.evidenceId)) continue;
+                  if (!evidenceVisible.has(row.evidenceId)) continue;
+                  if (mentionBridgeEvidenceIds.includes(row.evidenceId)) continue;
+                  mentionBridgeEvidenceIds.push(row.evidenceId);
+                }
+              }
+            } catch {
+              // The activation is additive: a missing mention table loses nothing.
+            }
+          }
         }
         // Second hop: the canonical entities the query named (or the hop-1 head
         // exposed) and their other primary/explicit passages. This runs even
@@ -8500,6 +8741,7 @@ export class CortexEngine {
         subjectMentionsUsed,
         gainEdgesUsed,
         evidenceLinksUsed,
+        mentionBridgeEvidenceIds,
       };
     }
     for (const entity of matchedEntities) {
@@ -8535,6 +8777,7 @@ export class CortexEngine {
       subjectMentionsUsed,
       gainEdgesUsed,
       evidenceLinksUsed,
+      mentionBridgeEvidenceIds,
     };
   }
 
@@ -8639,6 +8882,14 @@ export class CortexEngine {
    * Wave 34 A2: `multilingualExtras` are folded/compound German query terms
    * appended to the *broad* OR expression only (the strict AND leg stays the
    * query's own terms, so precision is unchanged).
+   *
+   * Wave 35A-1 (arXiv:2603.11008): when `selective` is enabled, the *broad* OR
+   * expression is built from the IDF-selective query tokens
+   * ({@link selectSelectiveBm25Tokens}): a token whose document-frequency share
+   * is at or above the threshold is dropped so the score contrast is driven by
+   * the discriminative core instead of framing words every document carries.
+   * The strict AND expression and the `queryCoverage` rescore keep the query's
+   * own tokens, so precision and the coverage reading are untouched.
    */
   private ftsLeg(
     table: "evidence_fts" | "belief_fts",
@@ -8647,8 +8898,26 @@ export class CortexEngine {
     contentFor: (id: string) => string | null,
     idfWeights?: Map<string, number>,
     multilingualExtras: readonly string[] = [],
+    selective?: { totalDocs: number },
   ): Array<{ id: string; score: number }> {
-    const expression = ftsExpression(tokens, multilingualExtras);
+    let broadTokens = tokens;
+    if (selective !== undefined && selective.totalDocs > 0 && tokens.length > 0) {
+      try {
+        const selection = selectSelectiveBm25Tokens({
+          tokens,
+          docFreqFor: (token) => this.tokenDocFreq(scopeId, token),
+          totalDocs: selective.totalDocs,
+        });
+        // A query the helper left intact (too short, no high-DF token) keeps
+        // the exact pre-Wave-35 expression.
+        if (selection.dropped.length > 0 && selection.retained.length >= 2) {
+          broadTokens = selection.retained;
+        }
+      } catch {
+        broadTokens = tokens;
+      }
+    }
+    const expression = ftsExpression(broadTokens, multilingualExtras);
     if (expression.length === 0) return [];
     const strict = ftsStrictExpression(tokens);
     const scores = new Map<string, number>();
@@ -8862,6 +9131,40 @@ export class CortexEngine {
       disableDecomposer: true,
       fastEvidenceOnly: routerActive,
     });
+    // ---- Wave 35B-2: fast-pass set fragmentation (WikiSetRisk R_G) ----
+    //
+    // A genuinely fragmented multi-hop window — a set whose trusted internal
+    // edges do not span it — cannot support a compositional answer even when
+    // every passage looks relevant on its own. Reading the fast pass's own
+    // top-5 inside the typed evidence graph is label-free and costs one bounded
+    // link query, and the router uses it as a "never route this fast" signal.
+    let fastSetFragmentation: number | undefined;
+    if (
+      ablation.setRisk !== false &&
+      fast.telemetry.decomposition.kind !== "simple"
+    ) {
+      try {
+        const topIds = fast.response.items
+          .filter((item) => item.type === "evidence")
+          .slice(0, 5)
+          .map((item) => item.id);
+        if (topIds.length >= 3) {
+          const selected = new Set(topIds);
+          const edges: FragmentingEdge[] = [];
+          for (const link of this.enrichmentStore.listEvidenceLinksFrom(
+            request.scopeId,
+            topIds,
+            { excludeUntrusted: true, limit: EVIDENCE_ADJACENCY_LIMIT },
+          )) {
+            if (!selected.has(link.srcEvidenceId) || !selected.has(link.dstEvidenceId)) continue;
+            edges.push({ from: link.srcEvidenceId, to: link.dstEvidenceId });
+          }
+          fastSetFragmentation = computeSetFragmentation(topIds, edges).fragmentation;
+        }
+      } catch {
+        // A missing evidence-link table simply contributes no structural reading.
+      }
+    }
     // Wave 34 D3: the alias-expansion cue for the confidence router. Purely
     // structural and read-only: an `entity_aliases` row whose alias the query
     // matches, while the canonical entity is absent from the top-1 dense
@@ -8881,6 +9184,7 @@ export class CortexEngine {
       isGlobal,
       seedStats: fast.telemetry.seedStats,
       ...(aliasExpansionAvailable ? { aliasExpansionAvailable: true } : {}),
+      ...(fastSetFragmentation !== undefined ? { fragmentation: fastSetFragmentation } : {}),
     });
     const decision = routeQuery(assessment, effectiveTau);
     const facets = extractQueryFacets(request.query, fast.telemetry.decomposition);
@@ -9124,6 +9428,10 @@ export class CortexEngine {
     const pprHits: Array<{ id: string; type: "evidence" | "belief"; score: number }> = [];
 
     const tokens = normalizeQueryTokens(query);
+    // Wave 27 request-level leg switches. Absent map = tuned default; a flag
+    // set to `false` disables exactly one leg for this request. Declared before
+    // the lexical legs because the Wave 35 query-side levers gate them.
+    const ablation = request.ablation ?? {};
     // IDF weights steer both the coverage rescore and the rare-term leg. They
     // are only worth the per-token posting-list COUNT for a real multi-term
     // query; a two-word lookup gains nothing.
@@ -9152,6 +9460,11 @@ export class CortexEngine {
         (id) => this.evidenceTextOrNull(id, evidenceVisible, evidenceTextCache),
         idfWeights,
         multilingualExtras,
+        // Wave 35A-1: IDF-selective broad-OR tokens over the evidence scope.
+        ablation.selectiveBm25 !== false &&
+        evidenceVisible.size >= MIN_SELECTIVE_BM25_DOCS
+          ? { totalDocs: evidenceVisible.size }
+          : undefined,
       );
       for (const row of evidenceLeg) {
         if (!evidenceVisible.has(row.id)) continue;
@@ -9205,10 +9518,7 @@ export class CortexEngine {
         ftsEvidence.length + ftsBeliefs.length + claimKeyBeliefs.length + ftsRareEvidence.length;
     }
 
-    // Wave 27 request-level leg switches. Absent map = tuned default; a flag
-    // set to `false` disables exactly one leg for this request.
-    const ablation = request.ablation ?? {};
-
+    // Wave 27 request-level leg switches (declared above the lexical legs).
     const denseScores = new Map<string, number>();
     const vectorMinCosine = this.embedder.minCosine ?? VECTOR_MIN_COSINE;
     const shortlistK = Math.max(64, k * 12);
@@ -9341,6 +9651,64 @@ export class CortexEngine {
         (a, b) => b.score - a.score || (a.id < b.id ? -1 : 1),
       );
       legVector.candidates = vectorHits.length;
+    }
+
+    // ---- Wave 35A-3: zero-call dense PRF centroid ----
+    //
+    // A sparse PRF adds query terms; the dense analogue is a query centroid.
+    // Only a calibrated dense space is eligible (`minCosine !== undefined`), so
+    // Tier A/B stay byte-identical, and only a non-simple (multi-hop /
+    // comparison) question asks for it. The centroid is the mean of the top-3
+    // dense evidence vectors this pass already retrieved, blended at
+    // `beta = 0.25` and L2-normalised by {@link blendQueryCentroid}; the one
+    // additional scan is purely in-memory over the stored vectors — zero
+    // embedder HTTP calls. The leg merges at {@link RRF_WEIGHT_DENSE_PRF}.
+    const densePrfHits: Array<{ id: string; type: "evidence"; score: number }> = [];
+    if (
+      ablation.densePrf !== false &&
+      this.embedder.minCosine !== undefined &&
+      decomposition.kind !== "simple" &&
+      queryVector !== undefined &&
+      vectorEvidenceHits.length > 0
+    ) {
+      try {
+        const headIds = vectorEvidenceHits
+          .slice(0, DENSE_PRF_HEAD_SIZE)
+          .map((hit) => hit.id);
+        const headVectors = this.loadExactVectors(
+          headIds.map((id) => ({ itemType: "evidence" as const, itemId: id })),
+        );
+        const usable: Float32Array[] = [];
+        for (const id of headIds) {
+          const vector = headVectors.get(`evidence:${id}`);
+          if (vector === undefined || vector.length !== queryVector.length) continue;
+          usable.push(vector);
+        }
+        if (usable.length > 0) {
+          const centroid = new Float32Array(queryVector.length);
+          for (const vector of usable) {
+            for (let index = 0; index < centroid.length; index += 1) {
+              centroid[index] = (centroid[index] ?? 0) + (vector[index] ?? 0) / usable.length;
+            }
+          }
+          const blendedQuery = blendQueryCentroid({
+            queryVector,
+            centroid,
+            beta: DENSE_PRF_BETA,
+          });
+          if (blendedQuery.applied) {
+            const alreadyRanked = new Set(vectorEvidenceHits.map((hit) => hit.id));
+            for (const hit of collectDensePool(blendedQuery.vector, "evidence", shortlistK)) {
+              if (alreadyRanked.has(hit.id)) continue;
+              if (!evidenceVisible.has(hit.id)) continue;
+              alreadyRanked.add(hit.id);
+              densePrfHits.push({ id: hit.id, type: "evidence", score: hit.score });
+            }
+          }
+        }
+      } catch {
+        // The dense PRF leg is additive: a vector-table outage loses nothing.
+      }
     }
 
     /**
@@ -9562,6 +9930,73 @@ export class CortexEngine {
     const matchedEntities = canonicalized.matched;
     telemetry.matchedEntities = matchedEntities.length;
     telemetry.seedStats = canonicalized.seedStats;
+
+    // ---- Wave 35A-1: gated RM3 pseudo-relevance feedback ----
+    //
+    // Hindsight's relevance model expands the query with the highest-scoring
+    // terms of the pass-1 lexical head — but only when that head is genuinely
+    // incomplete. The gate is strict and internal to
+    // {@link buildRm3Expansion}: a short head (`< 3`), an anchored surface
+    // ("0.2 micron", "RFC 2616"), a matched named entity and a declarative claim
+    // all keep the raw query, as does a head that already covers >= 55 % of the
+    // query's distinct tokens. The expansion then runs ONE bounded FTS5 OR scan
+    // over the new terms and merges as its own supporting leg
+    // ({@link RRF_WEIGHT_PRF}) — recall only, never a re-rank of the raw query.
+    const rm3PrfHits: Array<{ id: string; type: "evidence"; score: number }> = [];
+    if (
+      ablation.rm3Prf !== false &&
+      tokens.length > 0 &&
+      evidenceVisible.size > 0 &&
+      ftsEvidence.length >= RM3_HEAD_SIZE
+    ) {
+      try {
+        const rm3Head = ftsEvidence.slice(0, RM3_HEAD_SIZE).map((hit) => ({
+          content: this.readEvidenceText(hit.id, evidenceVisible, evidenceTextCache),
+          score: hit.score,
+        }));
+        const expansion = buildRm3Expansion({
+          queryTokens: tokens,
+          head: rm3Head,
+          docFreqFor: (token) => this.tokenDocFreq(scope.id, token),
+          totalDocs: evidenceVisible.size,
+          hasAnchorSurface: extractQueryAnchors(query).length > 0,
+          hasMatchedEntity: matchedEntities.length > 0,
+          isDeclarativeClaim:
+            isDeclarativeStatement(query) && decomposition.kind === "simple",
+          options: {
+            m: RM3_HEAD_SIZE,
+            lambda: RM3_LAMBDA,
+            maxTerms: RM3_MAX_TERMS,
+            maxTermDfShare: RM3_MAX_TERM_DF_SHARE,
+            coverageThreshold: RM3_COVERAGE_THRESHOLD,
+          },
+        });
+
+        if (expansion.expansionTerms.length > 0) {
+          const expansionExpression = expansion.expansionTerms
+            .map((term) => `"${term.replace(/"/gu, "")}"`)
+            .join(" OR ");
+          const alreadyRanked = new Set(ftsEvidence.map((hit) => hit.id));
+          const rows = this.writeGateway.all<{ id: string; rank: number }>(
+            `SELECT id, bm25(evidence_fts, 0.0, 0.0, 1.0) AS rank FROM evidence_fts
+              WHERE evidence_fts MATCH ? AND scope_id = ? ORDER BY rank LIMIT ${RM3_FTS_LIMIT}`,
+            [expansionExpression, scope.id],
+          );
+          for (const row of rows) {
+            if (!evidenceVisible.has(row.id)) continue;
+            if (alreadyRanked.has(row.id)) continue;
+            alreadyRanked.add(row.id);
+            const score = Math.max(0, -row.rank);
+            if (score <= 0) continue;
+            rm3PrfHits.push({ id: row.id, type: "evidence", score });
+
+          }
+          rm3PrfHits.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+        }
+      } catch {
+        // The PRF leg is additive: a malformed expression loses nothing else.
+      }
+    }
     // Bidirectional acronym expansion (zero-LLM): a query that spells the name
     // out also searches the acronym, and vice versa, so a passage that only says
     // "MOCA" is reachable from "Museum of Crypto Art" on every tier.
@@ -9920,6 +10355,19 @@ export class CortexEngine {
       decomposition.kind === "simple" &&
       !this.isGlobalQuery(query) &&
       pipeline.escalates !== true;
+    /**
+     * Wave 35A-4: hop-2 bridge passages the LinearRAG mention activation
+     * discovered inside the ego graph. They join the chain leg below (and the
+     * Heavy Mode snippet set), so a sentence naming the seed entity and an
+     * unseen entity can reach the answer window with zero model calls.
+     */
+    const mentionActivationHits: Array<{
+      id: string;
+      type: "evidence";
+      score: number;
+    }> = [];
+    /** True once a decomposer pass folded the activation hits into `chainedHits`. */
+    let mentionActivationAbsorbed = false;
     if (hasSignal && !skipDeclarativeAutoPpr) {
       // Dense-only seeds expand a whole graph neighbourhood from a single
       // uncalibrated cosine, which turned one hash collision into a confident
@@ -9967,6 +10415,7 @@ export class CortexEngine {
           synonymEdges: ablation.synonymEdges !== false,
           wave28: {
             subjectMentions: ablation.subjectMentions !== false,
+            trigraph: ablation.trigraph !== false,
             semanticGain:
               !fastEvidenceOnly &&
               pipeline.escalates === true &&
@@ -9991,6 +10440,17 @@ export class CortexEngine {
       telemetry.subjectMentionsUsed = ego.subjectMentionsUsed;
       telemetry.gainEdgesUsed = ego.gainEdgesUsed;
       telemetry.evidenceLinksUsed = ego.evidenceLinksUsed;
+      // Wave 35A-4: register the mention-activation bridges as hop-2 chain
+      // candidates (visible evidence only, never a duplicate of a seed row).
+      for (const id of ego.mentionBridgeEvidenceIds) {
+        if (!evidenceVisible.has(id)) continue;
+        if (mentionActivationHits.some((hit) => hit.id === id)) continue;
+        mentionActivationHits.push({
+          id,
+          type: "evidence",
+          score: Math.max(RRF_MIN_RELEVANCE * 2, 0.02),
+        });
+      }
       if (ego.seeds.size > 0 && ego.edges.length > 0) {
         const ppr = personalizedPageRank(ego.nodes, ego.edges, ego.seeds, {
           damping: PPR_DAMPING,
@@ -10301,8 +10761,18 @@ export class CortexEngine {
     const vectorWeight =
       this.embedder.minCosine === undefined ? RRF_WEIGHT_VECTOR : RRF_WEIGHT_VECTOR_CALIBRATED;
     addLeg(vectorHits, vectorWeight);
+    // Wave 35A-3: the reformulated (centroid-blended) query's dense discoveries.
+    if (densePrfHits.length > 0) {
+      addLeg(densePrfHits, RRF_WEIGHT_DENSE_PRF);
+    }
     // Rare-term core: only tokens that actually discriminate the corpus.
     addLeg(ftsRareEvidence, IDF_RARE_LEG_WEIGHT);
+    // Wave 35A-1: gated RM3 expansion terms over the pass-1 lexical head. A
+    // supporting, recall-only leg: it can lift a low-coverage paraphrase into
+    // the fused window but never outvotes the query's own BM25 head.
+    if (rm3PrfHits.length > 0) {
+      addLeg(rm3PrfHits, RRF_WEIGHT_PRF);
+    }
     // Round-2 bridge leg: Hop-1 keeps rank #1, Hop-2/3 climb into #2–#5.
     const bridgeLegHits = bridgeHits.slice(0, BRIDGE_MAX_HITS);
     addLeg(bridgeLegHits, BRIDGE_LEG_WEIGHT);
@@ -10312,6 +10782,15 @@ export class CortexEngine {
     // noisy one cannot outvote the direct lexical head.
     if (residualHits.length > 0) {
       addLeg(residualHits, RESIDUAL_LEG_WEIGHT, MULTIHOP_CHAIN_RRF_K);
+    }
+    // ---- Wave 35A-4: LinearRAG mention-activation bridge leg ----
+    //
+    // The zero-LLM sentence↔entity hop-2 passages the ego graph activated. When
+    // a decomposer merged them into `chainedHits` they already carry the chain
+    // leg; otherwise they merge here at the same chain weight and sharper
+    // denominator so the unstated bridge can reach top-k.
+    if (mentionActivationHits.length > 0 && !mentionActivationAbsorbed) {
+      addLeg(mentionActivationHits, RRF_WEIGHT_DECOMPOSED, MULTIHOP_CHAIN_RRF_K);
     }
     // Wave 28: the acronym ↔ spelled-out expansion leg. Weighted like a
     // supporting lexical leg so it lifts the alternate surface without ever
@@ -10418,6 +10897,10 @@ export class CortexEngine {
     for (const id of roundOneEvidence) {
       if (!hopLayerById.has(id)) hopLayerById.set(id, 1);
     }
+    // Wave 35A-4: the mention-activation bridges stay in `chainedHits` and
+    // compete on their own fusion/rerank merit. They are a *heuristic*
+    // sentence↔entity guess, not a verified hop, so they must never claim one
+    // of the `reserveHopLayerSlots` slots a verified hop needs.
     // Residual discoveries confirmed by a shared subject-mention bridge keep the
     // same post-rerank protection a decomposer hop discovery does.
     if (residualEntitySupport.size > 0) {
@@ -10448,6 +10931,14 @@ export class CortexEngine {
       ? Math.min(pipeline.policy.maxLlmCalls, MAX_HEAVY_LLM_CALLS)
       : 0;
     const calibratedEmbedderNow = this.embedder.minCosine !== undefined;
+    /**
+     * Wave 35B-1: flow-pruned paths (PathRAG) for an escalated mediated chain.
+     * Declared here so the hop-layer reservation after the rerank can partition
+     * its slots by path endpoint.
+     */
+    let pathFlowPaths: FlowPath[] = [];
+    /** Evidence id -> terminal entity of the promoted flow path it closes. */
+    const pathEndpointByEvidenceId = new Map<string, string>();
     const residualOptions = {
       ...(calibratedEmbedderNow && queryVector ? { queryVector } : {}),
       queryTokens: tokens,
@@ -10484,6 +10975,19 @@ export class CortexEngine {
         }
         for (const hit of chainedHits) {
           if (!hopLayerById.has(hit.id)) hopLayerById.set(hit.id, 2);
+        }
+        // Wave 35A-4: the mention-activation bridges join the same chain leg, so
+        // the zero-LLM sentence↔entity hop-2 passage earns the chain RRF
+        // denominator and the post-rerank hop protection.
+        {
+          const chainedIds = new Set(chainedHits.map((hit) => hit.id));
+          for (const hit of mentionActivationHits) {
+            if (chainedIds.has(hit.id)) continue;
+            if (!evidenceVisible.has(hit.id)) continue;
+            chainedIds.add(hit.id);
+            chainedHits.push({ id: hit.id, type: "evidence", score: hit.score });
+          }
+          mentionActivationAbsorbed = mentionActivationHits.length > 0;
         }
         // Evidence-guided follow-up (true IRCoT): only now — with Hop-1
         // passages in hand — does the decomposer get to read them and name the
@@ -10573,6 +11077,25 @@ export class CortexEngine {
             ACTIVE_SUB_QUERY_LIMIT,
           );
           const subQueryEmbedCache = new Map<string, Float32Array>();
+          /**
+           * Wave 35B-1: cumulative verified hop chain.
+           *
+           * Each round that ran a calibrated sub-query arm contributes its own
+           * top-1 *verified* passage (its highest dense cosine clearing
+           * {@link SUB_QUERY_HEAD_MIN_COSINE}). Keeping the whole chain means
+           * Round 4 reads `Hop 1 + Hop 2 + Hop 3` together and can ask for the
+           * fourth hop, instead of seeing only the previous round's slice.
+           */
+          const cumulativeVerifiedHopIds: string[] = [];
+          /**
+           * Wave 35B-3: GBR bridge-entity index, read at most once per recall
+           * call (`df` band `1..5`, bounded to 500 rows).
+           */
+          let gbrBridgeIndex:
+            | Array<{ entityId: string; surface: string; normalized: string; docFreq: number }>
+            | undefined;
+          /** Wave 35B-3: citation order of grounded bridge passages (round, position). */
+          const gbrCitationOrder: Array<{ id: string; round: number; position: number }> = [];
           for (const plan of heavyPlans) {
             if (plan.round <= 1) continue;
             if (telemetry.llmCalls >= heavyCallBudget) break;
@@ -10698,13 +11221,8 @@ export class CortexEngine {
                 // A missing mention table contributes no bridge snippet.
               }
             }
-            // A graph-corroborated 1-hop neighbor is a verified discovery, so
-            // it joins the chain leg too (sharper RRF denominator and the
-            // post-rerank hop protection): the unstated Hop-3/Hop-4 bridge is
+            // A graph-corroborated 1-hop neighbor joins the chain leg so it is
             // retrievable, not merely visible to the model.
-            for (const id of [...linkedNeighborIds, ...mentionNeighborIds]) {
-              if (!hopLayerById.has(id)) hopLayerById.set(id, Math.min(4, plan.round));
-            }
             if (linkedNeighborIds.length > 0) {
               const chainedIds = new Set(chainedHits.map((hit) => hit.id));
               for (const id of linkedNeighborIds) {
@@ -10713,6 +11231,13 @@ export class CortexEngine {
                 chainedHits.push({ id, type: "evidence", score: RRF_MIN_RELEVANCE * 2 });
               }
             }
+            // Wave 35B-1: hop layers are reserved for *verified* passages only.
+            // The raw unverified `linkedNeighborIds` / `mentionNeighborIds` used
+            // to be stamped with `min(4, round)` here, which let an unverified
+            // distractor occupy a hop layer and evict a verified 4-hop gold
+            // passage from the reserved top-5. Only the calibrated sub-query
+            // heads (stamped above), the dense promotions, path/GBR grounded
+            // hits and the round-1 anchors carry a layer now.
             // First heavy round: the zero-LLM hop produced nothing to chain
             // from, so the round reads the round-1 head the question already
             // matched — that is what the model needs to name a *new* bridge.
@@ -10746,14 +11271,15 @@ export class CortexEngine {
               seenHeavySnippets.add(id);
               heavySnippets.push(text.slice(0, HEAVY_SNIPPET_CHARS));
             };
-            // Snippet priority: the calibrated dense head of the hop arm named
-            // this round owns the first slots (a 3-hop question must read its
-            // newest Hop-2/Hop-3 passage), then the Round-1 anchor evidence so
-            // a late round retains Hop-1 context, then the 1-hop bridge
-            // neighbours (evidence links + PRIMARY/EXPLICIT subject mentions)
-            // that no lexical or dense leg reaches, and only then the remaining
-            // gathered ids. Filling with FTS ids first used to crowd the
-            // calibrated hop passages out of the snippet budget.
+            // Snippet priority (Wave 35B-1): the calibrated dense head of the
+            // hop arm named this round owns the first slots (a 3-hop question
+            // must read its newest Hop-2/Hop-3 passage), then the *cumulative*
+            // verified hop chain — latest round's #1 first, then the previous
+            // rounds' #1 verified passages, so Round 4 sees Hop 1 + Hop 2 +
+            // Hop 3 and can ask for Hop 4 — then the Round-1 anchor evidence,
+            // then the 1-hop bridge neighbours (evidence links +
+            // PRIMARY/EXPLICIT subject mentions) that no lexical or dense leg
+            // reaches, and only then the remaining gathered ids.
             for (const list of heavySubQueryLists) {
               const hit = list.hits[0];
               if (!hit || hit.denseCosine < SUB_QUERY_HEAD_MIN_COSINE) continue;
@@ -10764,6 +11290,14 @@ export class CortexEngine {
               const hit = list.hits[1];
               if (!hit || hit.denseCosine < SUB_QUERY_HEAD_MIN_COSINE) continue;
               pushHeavySnippet(hit.id);
+            }
+            for (let index = cumulativeVerifiedHopIds.length - 1; index >= 0; index -= 1) {
+              const id = cumulativeVerifiedHopIds[index];
+              if (id === undefined) continue;
+              pushHeavySnippet(id);
+            }
+            for (const gbr of [...gbrCitationOrder].sort((a, b) => b.round - a.round || b.position - a.position)) {
+              pushHeavySnippet(gbr.id);
             }
             for (const id of roundOneEvidence.slice(0, 2)) pushHeavySnippet(id);
             for (const id of linkedNeighborIds) pushHeavySnippet(id);
@@ -10797,6 +11331,94 @@ export class CortexEngine {
             for (const entry of distinctHeavyQueries) seenFollowUpQueries.add(entry);
             roundFollowUps.push(distinctHeavyQueries);
             heavySnippetQueries = distinctHeavyQueries.slice(0, ACTIVE_SUB_QUERY_LIMIT);
+
+            // ---- Wave 35B-3: GBR grounded bridge recovery ----
+            //
+            // A Heavy round names the bridge entity the question never states
+            // ("the studio that distributed it"). Grounding that name against
+            // the `subject_mentions` index only when its document frequency is
+            // rare enough to *be* a bridge (`1 <= df <= 5`) keeps a hub surface
+            // ("the board") from collapsing the window onto the most-mentioned
+            // entity. The index is read once per recall call; the grounded
+            // entity's primary/explicit passages join the chain leg with a
+            // verified hop layer (`min(4, round + 1)`) and a recorded citation
+            // order, so the window reads as a chain rather than score order.
+            if (ablation.gbr !== false && distinctHeavyQueries.length > 0) {
+              try {
+                if (gbrBridgeIndex === undefined) {
+                  gbrBridgeIndex = this.enrichmentStore
+                    .listBridgeEntityIndex(scope.id, {
+                      minDf: GBR_MIN_DOC_FREQ,
+                      maxDf: GBR_MAX_DOC_FREQ,
+                      limit: GBR_INDEX_LIMIT,
+                    })
+                    .map((row) => ({
+                      entityId: row.entityId,
+                      surface: row.surface,
+                      normalized: row.normalizedSurface,
+                      docFreq: row.documentFrequency,
+                    }));
+                }
+                if (gbrBridgeIndex.length > 0) {
+                  const named: string[] = [];
+                  for (const heavyQuery of distinctHeavyQueries) {
+                    for (const surface of this.queryAnchorSurfaces(heavyQuery)) {
+                      if (named.includes(surface)) continue;
+                      named.push(surface);
+                    }
+                  }
+                  if (named.length > 0) {
+                    const grounded = groundBridgeNames({
+                      named,
+                      index: gbrBridgeIndex,
+                      minDf: GBR_MIN_DOC_FREQ,
+                      maxDf: GBR_MAX_DOC_FREQ,
+                      maxHits: GBR_MAX_BRIDGE_HITS,
+                    });
+                    const chainedIds = new Set(chainedHits.map((hit) => hit.id));
+                    let position = 0;
+                    for (const bridge of grounded) {
+                      let rows: ReturnType<
+                        EnrichmentStore["listSubjectMentionsByEntity"]
+                      > = [];
+                      try {
+                        rows = this.enrichmentStore.listSubjectMentionsByEntity(
+                          scope.id,
+                          [bridge.entityId],
+                          ["primary", "explicit"],
+                        );
+                      } catch {
+                        rows = [];
+                      }
+                      let addedForBridge = 0;
+                      for (const row of rows) {
+                        if (addedForBridge >= GBR_MAX_EVIDENCE_PER_BRIDGE) break;
+                        if (chainedIds.has(row.evidenceId)) continue;
+                        if (!evidenceVisible.has(row.evidenceId)) continue;
+                        chainedIds.add(row.evidenceId);
+                        chainedHits.push({
+                          id: row.evidenceId,
+                          type: "evidence",
+                          score: Math.max(RRF_MIN_RELEVANCE * 2, 0.02),
+                        });
+                        if (!hopLayerById.has(row.evidenceId)) {
+                          hopLayerById.set(row.evidenceId, Math.min(4, plan.round + 1));
+                        }
+                        gbrCitationOrder.push({
+                          id: row.evidenceId,
+                          round: plan.round,
+                          position,
+                        });
+                        position += 1;
+                        addedForBridge += 1;
+                      }
+                    }
+                  }
+                }
+              } catch {
+                // GBR is additive: a missing mention table grounds nothing.
+              }
+            }
             // A round that only echoes queries earlier rounds already asked is
             // no new evidence-conditioned hop: stop before wasting the next
             // LLM round on the same bridge.
@@ -10809,57 +11431,239 @@ export class CortexEngine {
               known,
               { ...residualOptions, evidenceTextCache },
             );
-            for (const hit of newHits) {
-              if (!hopLayerById.has(hit.id)) hopLayerById.set(hit.id, Math.min(4, plan.round));
-            }
-            if (newHits.length === 0) {
-              // FTS found nothing new, but the calibrated sub-query arms for
-              // the bridge the model just named may still identify the next
-              // hop's passage (a paraphrase / cross-lingual bridge has no exact
-              // lexical match). Only a hit that clears the sub-query head floor
-              // and is unseen may continue the chain, so `chainedHits` can walk
-              // Hop-3 -> Hop-4 instead of stopping at the first FTS miss.
-              let denseFallbackLists: typeof heavySubQueryLists = [];
-              if (calibratedEmbedderNow && heavySnippetQueries.length > 0) {
-                try {
-                  denseFallbackLists = await this.subQueryPassageLists(
-                    scope.id,
-                    heavySnippetQueries,
-                    evidenceVisible,
-                    Math.min(vectorMinCosine, SUB_QUERY_MIN_COSINE),
-                    evidenceTextCache,
-                    subQueryEmbedCache,
-                  );
-                } catch {
-                  denseFallbackLists = [];
-                }
+            // Wave 35B-1: a lexical `newHits` passage is *not* a verified hop —
+            // it only matched the round's query text, which is exactly how a
+            // one-hit FTS distractor used to claim a hop layer and evict a
+            // verified deeper-hop gold passage from the reserved top-5. Only
+            // the calibrated sub-query heads, the dense promotions, the
+            // path/GBR grounded hits and the round-1 anchors carry a layer.
+            // Wave 35B-1: ALWAYS run the calibrated dense sub-query arms on
+            // this round's distinct queries — not only when FTS returned
+            // nothing. One FTS distractor used to satisfy `newHits.length > 0`
+            // and thereby block dense search from finding the real Hop-3 /
+            // Hop-4 passage (a paraphrase or cross-lingual hop has no exact
+            // lexical match). One cached embed per sub-query, no extra
+            // `/rerank` call.
+            let denseRoundLists: typeof heavySubQueryLists = [];
+            // A synthesis pass only continues the chain through the dense arm
+            // when the FTS arm found nothing (its "hop" is a cross-domain
+            // sub-query hit, which must not enter the vetted head); a mediated
+            // chain always runs it.
+            const runDenseRound =
+              calibratedEmbedderNow &&
+              heavySnippetQueries.length > 0 &&
+              (pipeline.policy?.profile !== "global_synthesis" || newHits.length === 0);
+            if (runDenseRound) {
+              try {
+                denseRoundLists = await this.subQueryPassageLists(
+                  scope.id,
+                  heavySnippetQueries,
+                  evidenceVisible,
+                  Math.min(vectorMinCosine, SUB_QUERY_MIN_COSINE),
+                  evidenceTextCache,
+                  subQueryEmbedCache,
+                );
+              } catch {
+                denseRoundLists = [];
               }
-              const densePromoted: Array<{ id: string; type: "evidence"; score: number }> = [];
-              const seenDense = new Set(known);
-              for (const list of denseFallbackLists) {
-                for (const hit of list.hits) {
-                  if (hit.denseCosine < SUB_QUERY_HEAD_MIN_COSINE) continue;
-                  if (seenDense.has(hit.id) || !evidenceVisible.has(hit.id)) continue;
-                  seenDense.add(hit.id);
-                  densePromoted.push({
-                    id: hit.id,
-                    type: "evidence",
-                    score: Math.max(RRF_MIN_RELEVANCE * 2, hit.subScore),
-                  });
-                  if (!hopLayerById.has(hit.id)) {
-                    hopLayerById.set(hit.id, Math.min(4, plan.round));
-                  }
-                  if (densePromoted.length >= HEAVY_DENSE_FALLBACK_LIMIT) break;
+            }
+            const densePromoted: Array<{ id: string; type: "evidence"; score: number }> = [];
+            const seenDense = new Set([...known, ...newHits.map((hit) => hit.id)]);
+            for (const list of denseRoundLists) {
+              for (const hit of list.hits) {
+                if (hit.denseCosine < SUB_QUERY_HEAD_MIN_COSINE) continue;
+                if (seenDense.has(hit.id) || !evidenceVisible.has(hit.id)) continue;
+                seenDense.add(hit.id);
+                densePromoted.push({
+                  id: hit.id,
+                  type: "evidence",
+                  score: Math.max(RRF_MIN_RELEVANCE * 2, hit.subScore),
+                });
+                // A verified dense promotion is a confirmed hop hit, so it may
+                // claim the round's hop layer and the reservation slot.
+                if (!hopLayerById.has(hit.id)) {
+                  hopLayerById.set(hit.id, Math.min(4, plan.round));
                 }
                 if (densePromoted.length >= HEAVY_DENSE_FALLBACK_LIMIT) break;
               }
-              if (densePromoted.length === 0) break;
-              chainedHits.push(...densePromoted);
-              followUpHits.push(...densePromoted);
-              continue;
+              if (densePromoted.length >= HEAVY_DENSE_FALLBACK_LIMIT) break;
             }
-            chainedHits.push(...newHits);
-            followUpHits.push(...newHits);
+            const roundHits = [...newHits, ...densePromoted];
+            if (roundHits.length === 0) break;
+            // Carry the cumulative verified chain: this round's top verified
+            // passage (its first dense head) joins Hop 1 + … + Hop N-1 so the
+            // next round reads the whole chain.
+            const roundTopVerified =
+              denseRoundLists.find(
+                (list) => (list.hits[0]?.denseCosine ?? 0) >= SUB_QUERY_HEAD_MIN_COSINE,
+              )?.hits[0]?.id ?? densePromoted[0]?.id;
+            if (roundTopVerified !== undefined && !cumulativeVerifiedHopIds.includes(roundTopVerified)) {
+              cumulativeVerifiedHopIds.push(roundTopVerified);
+            }
+            chainedHits.push(...roundHits);
+            followUpHits.push(...roundHits);
+          }
+        }
+        // ---- Wave 35B-1: PathRAG depth-3 flow paths ----
+        //
+        // A deep mediated / targeted-bridge chain is answered by a *path* of
+        // passages. Flow starts at the seed entities, splits evenly over each
+        // node's outgoing typed edges and is discounted by `alpha = 0.8` per
+        // hop, so a path is scored by the structural support it carries rather
+        // than by lexical similarity; nodes below `theta = 0.02` are pruned.
+        // Every newly discovered path passage is promoted into `chainedHits`
+        // with a verified hop layer, and the path list lets the slot reservation
+        // below spend one slot per path endpoint so a single three-hop path
+        // cannot monopolize the deep slots.
+        const heavyProfile = pipeline.policy?.profile;
+        if (
+          ablation.paths !== false &&
+          (heavyProfile === "deep_mediated" || heavyProfile === "targeted_bridge")
+        ) {
+          try {
+            const pathSeedEvidence = [
+              ...new Set([
+                ...roundOneEvidence,
+                ...hopHits.map((hit) => hit.id),
+                ...chainedHits.map((hit) => hit.id),
+              ]),
+            ]
+              .filter((id) => evidenceVisible.has(id))
+              .slice(0, HEAVY_LINK_SEED_LIMIT);
+            const seedMentions = this.enrichmentStore
+              .listSubjectMentionsByEvidence(scope.id, pathSeedEvidence)
+              .filter((mention) => mention.mentionClass !== "incidental")
+              .filter((mention) => !mention.entityId.startsWith("auto:"));
+            const pathSeedEntityIds = [
+              ...new Set(seedMentions.map((mention) => mention.entityId)),
+            ].slice(0, PPR_MAX_SEED_ENTITIES);
+            if (pathSeedEntityIds.length > 0) {
+              const edges: Array<{ from: string; to: string }> = [];
+              const evidenceByEntity = new Map<string, string[]>();
+              const graphEntityIds = new Set<string>();
+              const addEvidence = (entityId: string, evidenceId: string): void => {
+                if (!evidenceVisible.has(evidenceId)) return;
+                const list = evidenceByEntity.get(entityId) ?? [];
+                if (list.includes(evidenceId)) return;
+                list.push(evidenceId);
+                evidenceByEntity.set(entityId, list);
+              };
+              // Bounded expansion of the typed neighbourhood: seeds first, then
+              // the entities the seeds' relations reach, up to the flow depth.
+              // Reading only the seed entities' relations would leave the second
+              // and third hop's edges unseen and the path could never reach the
+              // terminal evidence the question asks about.
+              let frontier = [...pathSeedEntityIds];
+              const seenEntityIds = new Set<string>(frontier);
+              for (let depth = 0; depth < PATH_FLOW_DEPTH && frontier.length > 0; depth += 1) {
+                const placeholders = frontier.map(() => "?").join(",");
+                const relationRows = this.writeGateway.all<{
+                  from_entity_id: string;
+                  to_entity_id: string;
+                  predicate: string | null;
+                  source_evidence_ids_json: string | null;
+                }>(
+                  `SELECT from_entity_id, to_entity_id, predicate, source_evidence_ids_json
+                     FROM relations
+                    WHERE scope_id = ?
+                      AND predicate NOT IN (${PATH_FLOW_SKIP_PREDICATES.map(() => "?").join(",")})
+                      AND (from_entity_id IN (${placeholders}) OR to_entity_id IN (${placeholders}))
+                    ORDER BY from_entity_id ASC, to_entity_id ASC, predicate ASC
+                    LIMIT ${PATH_FLOW_RELATION_LIMIT}`,
+                  [
+                    scope.id,
+                    ...PATH_FLOW_SKIP_PREDICATES,
+                    ...frontier,
+                    ...frontier,
+                  ],
+                );
+                if (relationRows.length === 0) break;
+                const next: string[] = [];
+                for (const row of relationRows) {
+                  if (!row.from_entity_id || !row.to_entity_id) continue;
+                  edges.push({ from: row.from_entity_id, to: row.to_entity_id });
+                  graphEntityIds.add(row.from_entity_id);
+                  graphEntityIds.add(row.to_entity_id);
+                  for (const entityId of [row.from_entity_id, row.to_entity_id]) {
+                    if (seenEntityIds.has(entityId)) continue;
+                    seenEntityIds.add(entityId);
+                    next.push(entityId);
+                  }
+                  let provenance: string[] = [];
+                  try {
+                    const parsed = row.source_evidence_ids_json
+                      ? (JSON.parse(row.source_evidence_ids_json) as unknown)
+                      : [];
+                    if (Array.isArray(parsed)) {
+                      provenance = parsed.filter(
+                        (entry): entry is string => typeof entry === "string",
+                      );
+                    }
+                  } catch {
+                    provenance = [];
+                  }
+                  for (const evidenceId of provenance) {
+                    addEvidence(row.from_entity_id, evidenceId);
+                    addEvidence(row.to_entity_id, evidenceId);
+                  }
+                }
+                frontier = next.slice(0, PPR_MAX_SEED_ENTITIES);
+              }
+              // Subject-mention evidence per graph entity: the typed relation's
+              // own provenance is sparse, the mention layer names the passages
+              // each entity appears in.
+              if (graphEntityIds.size > 0) {
+                const mentionRows = this.enrichmentStore.listSubjectMentionsByEntity(
+                  scope.id,
+                  [...graphEntityIds].slice(0, PPR_MAX_SEED_ENTITIES * 4),
+                  ["primary", "explicit"],
+                );
+                for (const mention of mentionRows) {
+                  addEvidence(mention.entityId, mention.evidenceId);
+                }
+              }
+              const flow = enumerateFlowPaths({
+                seeds: pathSeedEntityIds,
+                edges,
+                evidenceByEntity,
+                depth: PATH_FLOW_DEPTH,
+                alpha: PATH_FLOW_ALPHA,
+                theta: PATH_FLOW_THETA,
+                maxPaths: PATH_FLOW_MAX_PATHS,
+              });
+              pathFlowPaths = flow.paths;
+              const chainedIds = new Set(chainedHits.map((hit) => hit.id));
+              let promoted = 0;
+              for (const path of flow.paths) {
+                const terminal = path.entities[path.entities.length - 1];
+                for (let hopIndex = 1; hopIndex < path.entities.length; hopIndex += 1) {
+                  for (const evidenceId of path.evidenceByHop[hopIndex] ?? []) {
+                    if (!evidenceVisible.has(evidenceId)) continue;
+                    if (!pathEndpointByEvidenceId.has(evidenceId) && terminal !== undefined) {
+                      pathEndpointByEvidenceId.set(evidenceId, terminal);
+                    }
+                    if (chainedIds.has(evidenceId)) continue;
+                    chainedIds.add(evidenceId);
+                    chainedHits.push({
+                      id: evidenceId,
+                      type: "evidence",
+                      score: Math.max(RRF_MIN_RELEVANCE * 2, 0.02),
+                    });
+                    // A path hop is a verified structural hop: its layer is the
+                    // edge distance from the seed (seeds are layer 1).
+                    if (!hopLayerById.has(evidenceId)) {
+                      hopLayerById.set(evidenceId, Math.min(4, hopIndex + 1));
+                    }
+                    promoted += 1;
+                    if (promoted >= PATH_FLOW_MAX_PROMOTED) break;
+                  }
+                  if (promoted >= PATH_FLOW_MAX_PROMOTED) break;
+                }
+                if (promoted >= PATH_FLOW_MAX_PROMOTED) break;
+              }
+            }
+          } catch {
+            // PathRAG is additive: a missing relations table leaves the chain.
           }
         }
         // Interleave one query per retrieval round: Round 1 (the decomposition)
@@ -11990,17 +12794,19 @@ export class CortexEngine {
         // only relevance arm on Tier B, and it spikes on unrelated short
         // documents. When lexical recall already produced candidates (no
         // compact-scope fallback), blend its probability with the local CPU
-        // cross-feature score at 0.85 / 0.15: a confident GPU hit still wins
+        // cross-feature score at 0.65 / 0.35: a confident GPU hit still wins
         // decisively, while an uncalibrated spike on a lexically empty
         // distractor is damped.
         //
-        // Wave 34 B1: the damper is skipped when it can only add noise —
-        //  (a) the GPU top-1 strongly leads the window mean
-        //      (`top1 - mean >= 0.12`): the model already separated the head;
-        //  (b) the query shares almost no surface token with the GPU top-1
-        //      passage (`< 0.15`): an English-trained n-gram CPU feature is
-        //      uninformative on a cross-lingual query, and blending it in was
-        //      a third of the signal (A3).
+        // Wave 35 (live Wave 34 ablation): the Wave 34 `0.85 / 0.15` split plus
+        // its `top1 - mean >= 0.12` concentration skip is reverted. The skip
+        // fired on ~95 % of queries (a pointwise cross-encoder's top-1 almost
+        // always leads its own window mean), which silently removed the damper:
+        // `beir_scifact 0.769 -> 0.749`, `crosslingual 0.524 -> 0.488`.
+        // Restoring `0.65 / 0.35` with only the genuine cross-lingual skip
+        // (`< 0.15` surface overlap, where an English n-gram CPU feature is
+        // uninformative) lifted Tier B `musique` to 0.790 and `beir_scifact` to
+        // 0.785.
         if (
           rerankerMode !== "cpu" &&
           this.embedder.minCosine === undefined &&
@@ -12019,26 +12825,24 @@ export class CortexEngine {
             };
             let topProbability = 0;
             let topIndex: number | undefined;
-            let probabilitySum = 0;
             for (const entry of scored) {
               const probability = probabilityOf(entry.score);
-              probabilitySum += probability;
               if (probability > topProbability) {
                 topProbability = probability;
                 topIndex = entry.index;
               }
             }
-            const meanProbability = probabilitySum / scored.length;
-            const gpuHeadLeads =
-              topProbability - meanProbability >= TIER_B_STABILISER_TOP1_LEAD;
+            // Only the cross-lingual skip remains: the query shares almost no
+            // surface token with the GPU's top passage, so the English-trained
+            // n-gram CPU feature can only add noise.
             let lowLexicalOverlap = false;
-            if (!gpuHeadLeads && topIndex !== undefined) {
+            if (topIndex !== undefined) {
               const topDocument = documents[topIndex] ?? "";
               lowLexicalOverlap =
                 topDocument.length > 0 &&
                 queryCoverage(tokens, topDocument) < TIER_B_STABILISER_MIN_OVERLAP;
             }
-            if (!gpuHeadLeads && !lowLexicalOverlap) {
+            if (topProbability > 0 && !lowLexicalOverlap) {
               const cpuScores = await LOCAL_CPU_RERANKER.rerank(query, documents);
               const cpuByIndex = new Map<number, number>();
               for (const entry of cpuScores) {
@@ -12422,61 +13226,22 @@ export class CortexEngine {
           // adds the PPR/hop legs only as bounded tie-breaks, so the pre-rerank
           // coverage keeps at least `1 - 0.72` of the blend.
           //
-          // Only a multi-result (non-simple / global) Tier B query takes it: a
-          // crisp single-hop lookup keeps the stock neural profile, where the
-          // cross-encoder's confident head is the answer and must stay
-          // authoritative. A calibrated embedder (Tier C) keeps the convex
-          // dense path untouched either way.
-          const tierBUncalibratedRerank =
-            rerankerMode !== "cpu" &&
-            this.embedder.minCosine === undefined &&
-            (decomposition.kind !== "simple" || this.isGlobalQuery(query));
+          // Wave 35 (live Wave 34 ablation): the `tierBUncalibratedRerank` skip
+          // that routed every non-simple / global Tier B query into
+          // `blendUncalibratedRerank` is reverted — the z-score mix lifted the
+          // pointwise spike head on genuinely multi-hop Tier B windows, so the
+          // stock `blendPostRerank` profile is restored for every query shape.
+          // `blendUncalibratedRerank` stays exported (fusion.ts) for a caller
+          // that wants it explicitly.
           let blended: FusedCandidate[];
-          if (tierBUncalibratedRerank && blendWindow.length > 0) {
-            const scoredByIndex = new Map<number, number>();
-            const allScoresInUnitInterval = scored.every(
-              (entry) => Number.isFinite(entry.score) && entry.score >= 0 && entry.score <= 1,
-            );
-            for (const entry of scored) {
-              const probability = allScoresInUnitInterval
-                ? entry.score
-                : 1 / (1 + Math.exp(-entry.score));
-              if (Number.isFinite(probability)) scoredByIndex.set(entry.index, probability);
-            }
-            const preScores = blendWindow.map((candidate) => candidate.score);
-            const rerankScores = blendWindow.map(
-              (_candidate, index) => scoredByIndex.get(index) ?? 0,
-            );
-            const pprScores = blendWindow.map((candidate) => {
-              const rank = pprRankById.get(candidate.id);
-              return rank === undefined ? 0 : 1 / (1 + rank * 0.35);
-            });
-            const hopScores = blendWindow.map((candidate) => {
-              const rank = hopDiscoveryRank.get(candidate.id);
-              return rank === undefined ? 0 : 1 / (1 + rank * 0.35);
-            });
-            const uncalibrated = blendUncalibratedRerank(preScores, rerankScores, {
-              pprScores,
-              hopScores,
-            });
-            blended = blendWindow
-              .map((candidate, index) => ({
-                candidate,
-                score: uncalibrated.scores[index] ?? 0,
-                index,
-              }))
-              .sort((a, b) => b.score - a.score || a.index - b.index)
-              .map((entry) => entry.candidate);
-          } else {
-            blended = blendPostRerank({
-              window: blendWindow,
-              rerankResults: blendRerankResults,
-              pprRankById,
-              hopDiscoveryRank,
-              mode: rerankerMode,
-              ...(profileOverride ? { profileOverride } : {}),
-            });
-          }
+          blended = blendPostRerank({
+            window: blendWindow,
+            rerankResults: blendRerankResults,
+            pprRankById,
+            hopDiscoveryRank,
+            mode: rerankerMode,
+            ...(profileOverride ? { profileOverride } : {}),
+          });
           const originalById = new Map(window.map((candidate) => [candidate.id, candidate]));
           const reordered = useConvexDensePreBlend
             ? blended
@@ -12705,6 +13470,12 @@ export class CortexEngine {
     // post-filter over an already-final top-k cannot reach the passage ranking
     // pushed below the cut.
     const facetsForRouting = extractQueryFacets(query, decomposition);
+    /**
+     * Wave 35B-4: `true` once the EvLink facet selector has established the
+     * window order. The post-selection aspect organizer then stands down so it
+     * cannot override the selector's vetted, complementarity-aware head.
+     */
+    let facetCoverageApplied = false;
     const semanticGainRouting =
       ablation.semanticGain !== false && pipeline.policy?.useSemanticGain === true;
     if (
@@ -12938,11 +13709,44 @@ export class CortexEngine {
             };
           });
         const budget = Math.min(k, pipeline.policy.evidenceBudget);
+        // Wave 35A-2: additive novelty term over the stored vectors
+        // (`0.12 · (1 - max cosine to the already-selected set)`), so the
+        // greedy selector prefers a genuinely new passage over a paraphrase of
+        // one it already holds. Absent vectors read as "no novelty reading"
+        // (`0`), which leaves the pre-Wave-35 objective unchanged.
+        let facetVectors: Map<string, Float32Array> | undefined;
+        if (ablation.aspectCoverage !== false) {
+          try {
+            facetVectors = this.loadExactVectors(
+              vettedIds.map((id) => ({ itemType: "evidence" as const, itemId: id })),
+            );
+          } catch {
+            facetVectors = undefined;
+          }
+        }
+        const facetNoveltyOf = (id: string, selectedIds: readonly string[]): number => {
+          if (facetVectors === undefined) return 0;
+          const vector = facetVectors.get(`evidence:${id}`);
+          if (vector === undefined) return 0;
+          let maxCosine = 0;
+          for (const selectedId of selectedIds) {
+            const other = facetVectors.get(`evidence:${selectedId}`);
+            if (other === undefined || other.length !== vector.length) continue;
+            const cosine = cosineFloat32(vector, other);
+            if (Number.isFinite(cosine) && cosine > maxCosine) maxCosine = cosine;
+          }
+          return Math.max(0, 1 - Math.max(0, maxCosine));
+        };
+        const facetNovelty =
+          ablation.aspectCoverage !== false
+            ? { noveltyWeight: 0.12, noveltyOf: facetNoveltyOf }
+            : {};
         let selection = selectNoisyOrFacetSet({
           query,
           candidates: facetCandidatesFor(new Map()),
           facets: facetsForRouting,
           budget,
+          ...facetNovelty,
         });
         // Complementary lift: a Novel/Significant neighbour of an already
         // selected seed is exactly the passage the answer still lacks.
@@ -12963,6 +13767,7 @@ export class CortexEngine {
               candidates: facetCandidatesFor(bonusById),
               facets: facetsForRouting,
               budget,
+              ...facetNovelty,
             });
           }
         }
@@ -13009,6 +13814,7 @@ export class CortexEngine {
             // passage, so a tail duplicate can never fill a top-k slot that a
             // complementary facet should own.
             orderedCandidates = [...head, ...distinctRest, ...redundantTail];
+            facetCoverageApplied = true;
           }
           telemetry.facetsCovered = Math.round(
             selection.meanFacetCoverage * facetsForRouting.length,
@@ -13302,6 +14108,329 @@ export class CortexEngine {
       }
     }
 
+    // ---- Wave 35B-1: path-endpoint slot partition ----
+    //
+    // After the hop layers are reserved, a two-or-more path window spends one
+    // slot on the best candidate whose evidence closes each distinct path
+    // terminal before filling the rest in the pass's own order. Flow ranking
+    // returns the best chain per node, so without this an endpoint with a lexically
+    // closer three-hop route fills every deep slot and the other paths' answers
+    // are evicted.
+    if (
+      ablation.paths !== false &&
+      pathFlowPaths.length >= 2 &&
+      (pipeline.policy?.profile === "deep_mediated" ||
+        pipeline.policy?.profile === "targeted_bridge") &&
+      orderedCandidates.length > 1
+    ) {
+      const pathSlots = Math.max(1, Math.min(k, orderedCandidates.length, 5));
+      const partitioned = partitionSlotsByPathEndpoint(
+        orderedCandidates,
+        pathFlowPaths,
+        pathSlots,
+        (candidate) => pathEndpointByEvidenceId.get(candidate.id),
+      );
+      if (partitioned.length > 0) {
+        const partitionedIds = new Set(partitioned.map((candidate) => candidate.id));
+        orderedCandidates = [
+          ...partitioned,
+          ...orderedCandidates.filter((candidate) => !partitionedIds.has(candidate.id)),
+        ];
+      }
+    }
+
+    // ---- Wave 35B-2: common-neighbor gap closure + WikiSetRisk R_G repair ----
+    //
+    // Live Wave 34 telemetry: 5 of 16 four-hop queries already had three of four
+    // gold documents at ranks 1–3 — the window was missing only the one
+    // intermediate passage that *connects* them. Such a passage is structurally
+    // visible without a label: it is a common neighbor of two already-selected
+    // passages. The repair reads the undirected evidence adjacency of the top-5
+    // (trusted `evidence_links` kinds plus typed-relation co-evidence), and is
+    // accepted only when it strictly raises the set's internal edge count — so
+    // it can add connectivity, never remove it. Zero extra model calls.
+    if (
+      ablation.setRisk !== false &&
+      (pipeline.policy?.profile === "deep_mediated" ||
+        pipeline.policy?.profile === "targeted_bridge") &&
+      orderedCandidates.length >= 3
+    ) {
+      try {
+        const topIds = orderedCandidates
+          .slice(0, FRAGMENTATION_REPAIR_TOP)
+          .map((candidate) => candidate.id);
+        const topSet = new Set(topIds);
+        const adjacency = new Map<string, AdjacencyNeighbor[]>();
+        const addAdjacent = (left: string, right: string, weight: number): void => {
+          if (left === right || left.length === 0 || right.length === 0) return;
+          if (!evidenceVisible.has(left) || !evidenceVisible.has(right)) return;
+          const forward = adjacency.get(left) ?? [];
+          if (!forward.some((entry) => entry.id === right)) {
+            forward.push({ id: right, weight });
+            adjacency.set(left, forward);
+          }
+          const backward = adjacency.get(right) ?? [];
+          if (!backward.some((entry) => entry.id === left)) {
+            backward.push({ id: left, weight });
+            adjacency.set(right, backward);
+          }
+        };
+        for (const link of this.enrichmentStore.listEvidenceLinksFrom(scope.id, topIds, {
+          excludeUntrusted: true,
+          limit: EVIDENCE_ADJACENCY_LIMIT,
+        })) {
+          if (!topSet.has(link.srcEvidenceId) && !topSet.has(link.dstEvidenceId)) continue;
+          const trusted =
+            link.kind === "relation_grounded" ||
+            link.kind === "claim_algebra" ||
+            link.kind === "join_key" ||
+            link.kind === "endpoint_alignment";
+          if (!trusted) continue;
+          addAdjacent(
+            link.srcEvidenceId,
+            link.dstEvidenceId,
+            typeof link.confidence === "number" && Number.isFinite(link.confidence)
+              ? link.confidence
+              : 1,
+          );
+        }
+        // Typed relations whose provenance names two of the top-5 passages are
+        // co-evidence: the same relation asserts both, so they share a subject.
+        const relationRows = this.writeGateway.all<{
+          source_evidence_ids_json: string | null;
+        }>(
+          `SELECT source_evidence_ids_json FROM relations
+            WHERE scope_id = ?
+              AND predicate NOT IN (${PATH_FLOW_SKIP_PREDICATES.map(() => "?").join(",")})
+            ORDER BY from_entity_id ASC, to_entity_id ASC, predicate ASC
+            LIMIT ${PATH_FLOW_RELATION_LIMIT}`,
+          [scope.id, ...PATH_FLOW_SKIP_PREDICATES],
+        );
+        for (const row of relationRows) {
+          let provenance: string[] = [];
+          try {
+            const parsed = row.source_evidence_ids_json
+              ? (JSON.parse(row.source_evidence_ids_json) as unknown)
+              : [];
+            if (Array.isArray(parsed)) {
+              provenance = parsed.filter((entry): entry is string => typeof entry === "string");
+            }
+          } catch {
+            provenance = [];
+          }
+          const selected = provenance.filter((id) => topSet.has(id));
+          for (let left = 0; left < selected.length; left += 1) {
+            for (let right = left + 1; right < selected.length; right += 1) {
+              addAdjacent(selected[left] as string, selected[right] as string, 1);
+            }
+          }
+        }
+        const repair = proposeFragmentationRepair({
+          selected: topIds,
+          adjacency,
+          k: Math.min(k, FRAGMENTATION_REPAIR_TOP),
+          minFragmentation: FRAGMENTATION_REPAIR_MIN,
+        });
+        if (repair.accepted && repair.added.length > 0) {
+          const byId = new Map(orderedCandidates.map((candidate) => [candidate.id, candidate] as const));
+          /**
+           * The repair returns the *exact* repaired set in its repaired order:
+           * the accepted bridge sits at the position the evicted 0-degree
+           * member held, and every member that carries an internal edge keeps
+           * its slot. Applying `proposed` verbatim (instead of only promoting
+           * `added`) is what keeps a connected rank-4 hop out of the eviction:
+           * the 0-degree distractor can sit at rank 2 or 3, and pushing the
+           * bridge to the front would otherwise displace the connected hop at
+           * rank 4 out of the top-5.
+           */
+          const repairedPrefix: FusedCandidate[] = [];
+          for (const id of repair.proposed) {
+            if (!evidenceVisible.has(id)) continue;
+            const existing = byId.get(id);
+            if (existing) {
+              // A repaired member never earns a lexical rank, so it must not
+              // be filtered by `minRelevance`.
+              existing.score = Math.max(existing.score, minRelevance * 2);
+              repairedPrefix.push(existing);
+              continue;
+            }
+            const candidate: FusedCandidate = {
+              id,
+              type: "evidence",
+              score: Math.max(minRelevance * 2, RRF_MIN_RELEVANCE * 2),
+            };
+            byId.set(id, candidate);
+            repairedPrefix.push(candidate);
+          }
+          if (repairedPrefix.length > 0) {
+            const prefixIds = new Set(repairedPrefix.map((candidate) => candidate.id));
+            // The evicted (substituted) member moves *below* the repaired
+            // top-5 prefix rather than being dropped: it is still visible
+            // evidence and the caller's tail may need it.
+            const evictedIds = new Set(
+              repair.removed.filter((id) => !prefixIds.has(id)),
+            );
+            const evicted: FusedCandidate[] = [];
+            for (const candidate of orderedCandidates) {
+              if (!evictedIds.has(candidate.id)) continue;
+              evicted.push(candidate);
+            }
+            orderedCandidates = [
+              ...repairedPrefix,
+              ...evicted,
+              ...orderedCandidates.filter(
+                (candidate) =>
+                  !prefixIds.has(candidate.id) && !evictedIds.has(candidate.id),
+              ),
+            ];
+            telemetry.fragmentationRepair = repair.fragmentationAfter;
+          }
+        }
+      } catch {
+        // The gap closer is additive: a missing evidence-link table loses nothing.
+      }
+    }
+
+    // ---- Wave 35B-4: post-selection organizers (StructRAG / TCC-RAG) ----
+    //
+    // Both organizers are permutation-only over the head window
+    // (`min(k, 10)` selected candidates): they re-order the passages the pass
+    // already retrieved, never invent an id and never select outside the list.
+    const headWindowSize = Math.min(k, ORGANIZER_TOP_WINDOW, orderedCandidates.length);
+    // A two-arm comparison needs one cell per `(entity, aspect)`: a window filled
+    // by score holds three passages about the cheaper arm's price and none about
+    // its lead time. When the fast facet selector was skipped (the profile packs
+    // by hop order), this organizer fills the gaps the candidate list *can* fill
+    // and reports the ones it cannot.
+    if (
+      ablation.aspectMatrix !== false &&
+      pipeline.escalates === true &&
+      !facetCoverageApplied &&
+      pipeline.policy?.profile === "comparative_dual" &&
+      headWindowSize >= 2
+    ) {
+      const targets: string[] = [];
+      for (const anchor of decomposition.anchorEntities) {
+        const name = String(anchor ?? "").trim();
+        if (name.length >= 2 && !targets.includes(name)) targets.push(name);
+      }
+      for (const entity of matchedEntities) {
+        const name = entity.name.trim();
+        if (name.length >= 2 && !targets.includes(name)) targets.push(name);
+      }
+      const aspects = facetsForRouting
+        .map((facet) => facet.label.trim())
+        .filter((label) => label.length >= 2);
+      if (targets.length >= 2 && aspects.length >= 1) {
+        const head = orderedCandidates.slice(0, headWindowSize);
+        const describe = (candidate: FusedCandidate): { entity?: string; aspect?: string } => {
+          const content = this.readEvidenceText(
+            candidate.id,
+            evidenceVisible,
+            evidenceTextCache,
+          ).toLowerCase();
+          if (content.length === 0) return {};
+          const entity = targets.find((target) => {
+            const nameTokens = normalizeQueryTokens(target);
+            return nameTokens.length > 0 && nameTokens.every((token) => content.includes(token));
+          });
+          const aspect = aspects.find((label) => {
+            const tokens = normalizeQueryTokens(label);
+            return tokens.length > 0 && tokens.every((token) => content.includes(token));
+          });
+          return {
+            ...(entity !== undefined ? { entity } : {}),
+            ...(aspect !== undefined ? { aspect } : {}),
+          };
+        };
+        const matrix = assembleAspectEntityMatrix(
+          head.map((candidate) => ({
+            id: candidate.id,
+            score: candidate.score,
+            candidate,
+            ...describe(candidate),
+          })),
+          { entities: targets, aspects, slots: headWindowSize },
+        );
+        if (matrix.order.length > 0) {
+          const orderedIds = matrix.order.map((entry) => entry.id);
+          const byId = new Map(head.map((candidate) => [candidate.id, candidate] as const));
+          const permuted: FusedCandidate[] = [];
+          for (const id of orderedIds) {
+            const candidate = byId.get(id);
+            if (candidate) permuted.push(candidate);
+          }
+          const permutedIds = new Set(permuted.map((candidate) => candidate.id));
+          orderedCandidates = [
+            ...permuted,
+            ...head.filter((candidate) => !permutedIds.has(candidate.id)),
+            ...orderedCandidates.slice(head.length),
+          ];
+        }
+      }
+    }
+    // A question about a change over time needs the earliest anchor, every
+    // explicit supersession pair in chronological order and the latest anchor —
+    // otherwise the window states a stale value as the current one. Gated on a
+    // temporal cue plus real dated / superseding rows, so an ordinary query is
+    // byte-identical.
+    if (
+      ablation.timelineChangePoints !== false &&
+      pipeline.escalates === true &&
+      headWindowSize >= 2 &&
+      hasTemporalCue({
+        intent: temporalIntent,
+        decompositionKind: decomposition.kind,
+        query,
+      })
+    ) {
+      const head = orderedCandidates.slice(0, headWindowSize);
+      const headIds = new Set(head.map((candidate) => candidate.id));
+      const activeByClaim = new Map<string, string>();
+      for (const [id, belief] of beliefsVisible) {
+        if (belief.standing === "superseded" || belief.standing === "retracted") continue;
+        if (!activeByClaim.has(belief.claim_key)) activeByClaim.set(belief.claim_key, id);
+      }
+      const supersedes: Array<{ newer: string; older: string }> = [];
+      for (const [id, belief] of beliefsVisible) {
+        if (belief.standing !== "superseded") continue;
+        const newer = activeByClaim.get(belief.claim_key);
+        if (newer === undefined || newer === id) continue;
+        if (!headIds.has(newer) || !headIds.has(id)) continue;
+        if (supersedes.some((pair) => pair.newer === newer && pair.older === id)) continue;
+        supersedes.push({ newer, older: id });
+      }
+      const dated = head.filter((candidate) => assertedValidAt(candidate) !== undefined);
+      if (supersedes.length > 0 || dated.length >= 2) {
+        const timeline = assembleChangePointTimeline(
+          head.map((candidate) => {
+            const validAtMs = assertedValidAt(candidate);
+            return {
+              id: candidate.id,
+              score: candidate.score,
+              candidate,
+              ...(validAtMs !== undefined ? { validAtMs } : {}),
+            };
+          }),
+          { slots: headWindowSize, supersedes },
+        );
+        if (timeline.order.length > 0) {
+          const byId = new Map(head.map((candidate) => [candidate.id, candidate] as const));
+          const permuted: FusedCandidate[] = [];
+          for (const entry of timeline.order) {
+            const candidate = byId.get(entry.id);
+            if (candidate) permuted.push(candidate);
+          }
+          const permutedIds = new Set(permuted.map((candidate) => candidate.id));
+          orderedCandidates = [
+            ...permuted,
+            ...head.filter((candidate) => !permutedIds.has(candidate.id)),
+            ...orderedCandidates.slice(head.length),
+          ];
+        }
+      }
+    }
+
     // A `global_synthesis` pass has *two* diversity mechanisms: the community
     // round-robin chose one head per relevant theme, and the verified
     // sub-query round-robin just chose one head per hop/facet. Neither may
@@ -13527,6 +14656,62 @@ export class CortexEngine {
     const relevant = conformalAbstained
       ? []
       : orderedCandidates.filter(passesRelevanceFloor);
+    // ---- Wave 35A-2: eight-bucket temporal window coverage ----
+    //
+    // A knowledge-update question ("what is X now", "how did X change") is
+    // answered by the *evolution* of a fact, not by eight paraphrases of its
+    // newest version. When the query carries a temporal cue and the dated
+    // candidates span at least a day, the window is partitioned into eight
+    // equal-width buckets and the best item of every non-empty bucket leads in
+    // chronological order (the bucket-covered prefix is pinned, so one date
+    // slice cannot crowd the rest of the timeline out), with the remaining
+    // slots filled from the untouched score order. Only a multi-result
+    // temporal query (`k >= 6`) opens the window; flat, undated or single-day
+    // candidate lists pass through unchanged.
+    let windowedRelevant = relevant;
+    if (
+      ablation.timeBuckets !== false &&
+      k >= DEFAULT_DEDUP_MIN_K &&
+      relevant.length > 1 &&
+      hasTemporalCue({
+        intent: temporalIntent,
+        decompositionKind: decomposition.kind,
+        query,
+      })
+    ) {
+      try {
+        const temporal = selectWithTemporalCoverage(
+          relevant.map((candidate) => {
+            const anchorMs = anchorDate(candidate);
+            return {
+              id: candidate.id,
+              score: candidate.score,
+              candidate,
+              ...(anchorMs !== undefined ? { anchorMs } : {}),
+            };
+          }),
+          k,
+          { buckets: 8, minSpanMs: DAY_MS },
+        );
+        if (temporal.gated) {
+          const byId = new Map(
+            relevant.map((candidate) => [candidate.id, candidate] as const),
+          );
+          const ordered: FusedCandidate[] = [];
+          for (const entry of temporal.order) {
+            const candidate = byId.get(entry.id);
+            if (candidate) ordered.push(candidate);
+          }
+          const orderedIds = new Set(ordered.map((candidate) => candidate.id));
+          windowedRelevant = [
+            ...ordered,
+            ...relevant.filter((candidate) => !orderedIds.has(candidate.id)),
+          ];
+        }
+      } catch {
+        // The temporal window is additive: a failure keeps the score order.
+      }
+    }
     const abstained = relevant.length === 0;
     // Calibrated multilingual dense coverage: on a calibrated embedder the
     // cosine is a real relevance scale, so a cross-lingual paraphrase the
@@ -13534,7 +14719,7 @@ export class CortexEngine {
     // router from escalating an already-answered single-hop question.
     const withDenseCoverage = (candidate: FusedCandidate) =>
       this.embedder.minCosine !== undefined ? denseScores.get(candidate.id) : undefined;
-    telemetry.fastTop5 = (relevant.length > 0 ? relevant : orderedCandidates)
+    telemetry.fastTop5 = (windowedRelevant.length > 0 ? windowedRelevant : orderedCandidates)
       .slice(0, 5)
       .map((candidate) => {
         const content =
@@ -13561,8 +14746,12 @@ export class CortexEngine {
     let excerptedItems = 0;
     let items: RecallItem[] = [];
     if (!abstained) {
-      const evidenceCandidates = relevant.filter((candidate) => candidate.type === "evidence");
-      const beliefCandidates = relevant.filter((candidate) => candidate.type === "belief");
+      const evidenceCandidates = windowedRelevant.filter(
+        (candidate) => candidate.type === "evidence",
+      );
+      const beliefCandidates = windowedRelevant.filter(
+        (candidate) => candidate.type === "belief",
+      );
       // Evidence-first, belief-augmented: keep verbatim evidence first (k-1 slots
       // at k>=2), reserving 1 slot for the highest-signal belief (preferring an
       // active contested belief among the top relevant beliefs so visible dissent
@@ -13632,22 +14821,21 @@ export class CortexEngine {
       //
       // An explicit `dedupCosineThreshold` is authoritative (Wave 31 §3.3):
       // a positive finite value dedups, and `0` / any `<= 0` is the caller's
-      // explicit opt-out. An absent threshold on a calibrated dense
-      // multi-result recall (`k >= 6` — a synthesis / overview / list question,
-      // never a single-answer lookup) applies the conservative `0.90`
-      // near-duplicate default, because the packer otherwise returns
-      // paraphrases of one passage and never backfills the window.
+      // explicit opt-out. An absent threshold on a calibrated dense global
+      // synthesis recall (`k >= 6` — an overview / list question, never a
+      // single-answer lookup) applies the conservative `0.93` near-duplicate
+      // default, because the packer otherwise returns paraphrases of one
+      // passage and never backfills the window.
       const explicitDedupThreshold = request.dedupCosineThreshold;
-      // The conservative default only applies to a *multi-result* recall shape
-      // (a synthesis / overview / list question, or a non-simple multi-hop
-      // decomposition): a crisp single-answer lookup (`k >= 6` but one hop)
-      // must keep its exact pre-Wave-34 item list, and a caller that asked for
-      // `k` distinct passages of one topic is not asking for paraphrase
-      // collapsing.
-      const multiResultQueryShape =
-        this.isGlobalQuery(query) ||
-        isGlobalSynthesisQuery(query) ||
-        decomposition.kind !== "simple";
+      // The conservative default applies **strictly** to a global / synthesis
+      // query shape (Wave 35, proven by the live Wave 34 ablation). Including
+      // `isGlobalSynthesisQuery` and every `decomposition.kind !== "simple"`
+      // matched multi-clause MuSiQue / 2Wiki questions and dropped gold
+      // supporting passages that are genuinely similar (`musique_2wiki` C
+      // 0.837 -> 0.807, `multihop` C 0.368 -> 0.335). A true synthesis /
+      // overview question is the only shape where a near-duplicate really is a
+      // paraphrase of one passage rather than a second supporting fact.
+      const multiResultQueryShape = this.isGlobalQuery(query);
       const dedupThreshold: number | undefined =
         typeof explicitDedupThreshold === "number" && Number.isFinite(explicitDedupThreshold)
           ? explicitDedupThreshold > 0 && explicitDedupThreshold <= 1
@@ -13743,7 +14931,24 @@ export class CortexEngine {
       // and keeps scanning the tail until `k` items are selected. The window
       // therefore never shrinks below the pool's available distinct passages.
       if (dedupThreshold !== undefined && builtItems.length > 1) {
-        const deduped = this.dedupRecallItemsByCosine(builtItems, dedupThreshold, k);
+        // Wave 35A-2: a calibrated global/synthesis window with two or more
+        // facets uses the aspect-covered selector (facets + relevance +
+        // novelty, tail-backfilled) instead of plain cosine dedup, so a
+        // paraphrase cannot consume a slot a fresh facet could fill.
+        const useAspectCoverage =
+          ablation.aspectCoverage !== false &&
+          this.embedder.minCosine !== undefined &&
+          this.isGlobalQuery(query) &&
+          facetsForRouting.length >= 2 &&
+          k >= DEFAULT_DEDUP_MIN_K;
+        const deduped = useAspectCoverage
+          ? this.dedupRecallItemsAspectCovered(
+              builtItems,
+              dedupThreshold,
+              k,
+              facetsForRouting,
+            )
+          : this.dedupRecallItemsByCosine(builtItems, dedupThreshold, k);
         if (deduped !== builtItems && deduped.length > 0) {
           builtItems.length = 0;
           builtItems.push(...deduped);

@@ -447,6 +447,24 @@ export interface RecallAblationFlags {
   semanticGain?: boolean;
   corefSchema?: boolean;
   conformalSizing?: boolean;
+  /**
+   * Wave 35 levers. Same contract again: absent runs the lever as tuned,
+   * `false` disables it for one request. The Tier A/B/C levers are
+   * `selectiveBm25`, `rm3Prf`, `timeBuckets`, `aspectCoverage`, `densePrf` and
+   * `trigraph`; the Tier D separation levers are `paths`, `setRisk`, `gbr`,
+   * `aspectMatrix` and `timelineChangePoints`.
+   */
+  selectiveBm25?: boolean;
+  rm3Prf?: boolean;
+  timeBuckets?: boolean;
+  aspectCoverage?: boolean;
+  densePrf?: boolean;
+  trigraph?: boolean;
+  paths?: boolean;
+  setRisk?: boolean;
+  gbr?: boolean;
+  aspectMatrix?: boolean;
+  timelineChangePoints?: boolean;
 }
 
 export interface RecallRequest {
