@@ -85,6 +85,15 @@ import {
   seedShowcase,
   type ShowcaseSeedSummary,
 } from "./showcase.ts";
+import {
+  commandCompileSkill,
+  commandImportCogx,
+  commandImportMem0,
+  createWave31FlagReader,
+  type Wave31CliContext,
+  type Wave31CommandOutcome,
+  type Wave31FlagReader,
+} from "./commands-wave31.ts";
 import { CORTEX_VERSION, DEFAULT_HOST, DEFAULT_PORT } from "./version.ts";
 
 type JsonObject = Record<string, unknown>;
@@ -108,6 +117,9 @@ const BOOLEAN_FLAGS = new Set([
   "seed-only",
   "chunk",
   "require-receipts",
+  "no-verify-checksums",
+  "require-checksums",
+  "include-contested",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -368,6 +380,35 @@ function httpContext(ctx: CliContext, options: CortexHttpOptions = {}): CortexHt
   };
 }
 
+type LosslessImportHandler = (
+  ctx: Wave31CliContext,
+  positionals: string[],
+  flags: Wave31FlagReader,
+) => Promise<Wave31CommandOutcome>;
+
+/**
+ * Adapt the CLI invocation to a lossless-import / skill-compile handler.
+ *
+ * The handlers live in `commands-wave31.ts` behind a tiny structural context so
+ * they never import this module; this is the one seam that binds them.
+ */
+async function runImportCommand(
+  handler: LosslessImportHandler,
+  args: ParsedInvocation,
+  ctx: CliContext,
+): Promise<CommandOutcome> {
+  const outcome = await handler(
+    { engine: ctx.engine, signer: ctx.identity, scopeId: ctx.scopeId, env: ctx.env },
+    args.positionals,
+    createWave31FlagReader(args.flags, args.booleans),
+  );
+  return {
+    data: outcome.data,
+    text: outcome.text,
+    ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // commands
 // ---------------------------------------------------------------------------
@@ -418,6 +459,9 @@ Commands:
   watch-dir <dirPath>         Feed a directory once (--once) or continuously
   export-md <outDir>          Export the scope as an OKF v0.2 Markdown vault
   import-v1 <zipOrDir>        Import a Cortex v1 library losslessly
+  import-cogx <dir>           Import a COGX archive losslessly (checksummed)
+  import-mem0 <file>          Import a Mem0 export or history log
+  compile-skill               Compile a scope into a traceable SKILL.md
   sync --peer <url>           Live bidirectional HTTP sync with a peer daemon
   install [agent|all]         Wire Cortex into local agent harnesses (idempotent)
   uninstall [agent|all]       Remove only Cortex-owned harness entries
@@ -463,6 +507,17 @@ Worker / feeder options:
 
 Import options:
   --dry-run --include-collections
+  --scope <id>                Target scope (default CORTEX_SCOPE or scope:private)
+  --no-verify-checksums       Import a COGX archive without verifying checksums
+  --require-checksums         Fail when a COGX record carries no checksum
+  --on-tamper abort|skip      Policy for a checksum mismatch (default abort)
+
+Compile-skill options:
+  --name <name> --description <text> --skill-version <semver>
+  --category <core|features|harnesses|ecosystem|design>
+  --max-beliefs <n> --include-contested --claim-key <key> (repeatable)
+  --out <SKILL.md>            Write the rendered skill to a file
+  --check <artifact.json>     Verify a previously compiled artifact is fresh
 
 Sync options:
   --peer <http://host:port>    Peer daemon base URL
@@ -2338,6 +2393,18 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       case "import-v1": {
         ctx = openCliContext(contextOptions);
         return output(await commandImport(args, ctx));
+      }
+      case "import-cogx": {
+        ctx = openCliContext(contextOptions);
+        return output(await runImportCommand(commandImportCogx, args, ctx));
+      }
+      case "import-mem0": {
+        ctx = openCliContext(contextOptions);
+        return output(await runImportCommand(commandImportMem0, args, ctx));
+      }
+      case "compile-skill": {
+        ctx = openCliContext(contextOptions);
+        return output(await runImportCommand(commandCompileSkill, args, ctx));
       }
       case "sync": {
         ctx = openCliContext(contextOptions);

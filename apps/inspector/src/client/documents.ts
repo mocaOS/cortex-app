@@ -5,9 +5,12 @@
  * 100-file / ≤6 MB batches and submitted sequentially to the shared ingest
  * job model (`POST /v1/ingest/batch`), with live progress polled from
  * `GET /v1/ingest/status`. The same model backs allowlisted server directory
- * imports (`POST /v1/ingest/dir`). GitHub connections are managed through
- * `/v1/sources/github*`. Every filename reaches the DOM through `textContent`
- * — never innerHTML.
+ * imports (`POST /v1/ingest/dir`). Git connections for GitHub, GitLab and
+ * Gitea are managed through `/v1/sources/git*` (tolerant of least-privilege
+ * tokens, with plain-language error notices), and opt-in connector plugins
+ * (Paperless-ngx first) render straight from `/v1/connectors` schemas. Every
+ * filename and provider message reaches the DOM through `textContent` — never
+ * innerHTML.
  */
 
 export const CLIENT_DOCUMENTS = `
@@ -331,44 +334,405 @@ export const CLIENT_DOCUMENTS = `
     });
   }
 
-  function docConnectGithub() {
+  // ---- Git forges (GitHub / GitLab / Gitea) ------------------------------
+
+  var DOC_GIT_VENDOR_LABELS = { github: 'GitHub', gitlab: 'GitLab', gitea: 'Gitea' };
+
+  var DOC_GIT_SCOPE_HINTS = {
+    github: 'Fine-grained: Contents (Read-only) + Metadata (Read-only). Wikis need classic repo scope.',
+    gitlab: 'Classic: read_api + read_repository (read_user not needed). Fine-grained: Code: Download, Project: Read, Repository: Read (+ Wiki: Read).',
+    gitea: 'Repository: Read (read:user not needed).'
+  };
+
+  var DOC_GIT_REPO_PLACEHOLDERS = {
+    github: 'https://github.com/owner/repo',
+    gitlab: 'https://gitlab.com/group/subgroup/project',
+    gitea: 'https://gitea.example.org/owner/repo'
+  };
+
+  var DOC_GIT_BASE_PLACEHOLDERS = {
+    github: 'https://github.example.org (optional — leave blank for github.com)',
+    gitlab: 'https://gitlab.example.org (optional — defaults to gitlab.com)',
+    gitea: 'https://gitea.example.org or http://192.168.x.x:3000'
+  };
+
+  var DOC_GIT_TOKEN_PLACEHOLDERS = {
+    github: 'ghp_… · stored encrypted',
+    gitlab: 'glpat-… · stored encrypted',
+    gitea: 'Gitea token · stored encrypted'
+  };
+
+  var docGitActiveVendor = '';
+
+  function docGitVendor() {
+    var select = $('gh-vendor');
+    var raw = select ? String(select.value || '').toLowerCase() : 'github';
+    return DOC_GIT_VENDOR_LABELS[raw] ? raw : 'github';
+  }
+
+  function docGitVendorLabel(vendor) {
+    var raw = String(vendor === undefined || vendor === null ? '' : vendor).trim();
+    var key = raw.toLowerCase();
+    if (DOC_GIT_VENDOR_LABELS[key]) return DOC_GIT_VENDOR_LABELS[key];
+    // Never relabel an unknown forge as GitHub — show it safely instead.
+    return raw || 'git';
+  }
+
+  function docGitBaseLooksLikeVendor(value, vendor) {
+    var text = String(value || '').trim().toLowerCase();
+    if (!text) return true;
+    var host = text.replace(/^[a-z][a-z0-9+.-]*:\\/\\//, '').split('/')[0];
+    if (vendor === 'github') return host.indexOf('github') !== -1;
+    if (vendor === 'gitlab') return host.indexOf('gitlab') !== -1;
+    if (vendor === 'gitea') return host.indexOf('gitea') !== -1 || host.indexOf('codeberg') !== -1;
+    return false;
+  }
+
+  /**
+   * A GitLab URL must never be submitted as GitHub after a vendor switch:
+   * on change, the instance URL only survives when it already names the
+   * newly selected forge (or is empty).
+   */
+  function docGitClearBaseUrlForVendor(vendor) {
+    var input = $('gh-base-url');
+    if (!input) return false;
+    var value = String(input.value || '').trim();
+    if (!value) return false;
+    if (docGitBaseLooksLikeVendor(value, vendor)) return false;
+    input.value = '';
+    return true;
+  }
+
+  function docGitBaseUrl() {
+    var input = $('gh-base-url');
+    if (!input) return '';
+    return String(input.value || '').trim().replace(/\\/+$/, '');
+  }
+
+  function docGitWikiEnabled() {
+    var box = $('gh-wiki-enabled');
+    return Boolean(box && box.checked);
+  }
+
+  /**
+   * The instance URL stays visible for every vendor (GitHub Enterprise too);
+   * one vendor switch drives the placeholders, hint and safe URL clearing.
+   */
+  function docSyncGitVendorUi() {
+    var vendor = docGitVendor();
+    var wrap = $('gh-base-url-wrap');
+    if (wrap) {
+      wrap.hidden = false;
+      wrap.removeAttribute('hidden');
+    }
+    var previous = docGitActiveVendor;
+    docGitActiveVendor = vendor;
+    if (previous && previous !== vendor) docGitClearBaseUrlForVendor(vendor);
+    var baseInput = $('gh-base-url');
+    if (baseInput) baseInput.placeholder = DOC_GIT_BASE_PLACEHOLDERS[vendor];
+    var tokenInput = $('gh-token');
+    if (tokenInput) tokenInput.placeholder = DOC_GIT_TOKEN_PLACEHOLDERS[vendor];
+    var repoInput = $('gh-repo-url');
+    if (repoInput) repoInput.placeholder = DOC_GIT_REPO_PLACEHOLDERS[vendor];
+    var hint = $('gh-scope-hint');
+    if (hint) hint.textContent = DOC_GIT_SCOPE_HINTS[vendor];
+    var panel = $('view-documents');
+    if (panel) panel.setAttribute('data-git-vendor', vendor);
+    return vendor;
+  }
+
+  function docGitRawText(raw) {
+    if (raw === undefined || raw === null) return '';
+    if (typeof raw === 'string') return raw;
+    if (typeof raw === 'object' && raw.message !== undefined) return String(raw.message);
+    try { return JSON.stringify(raw); } catch (err) { return String(raw); }
+  }
+
+  /**
+   * Client-side mirror of the daemon's explainGitError: when a response does
+   * not come back with an 'explained' field, the operator still gets plain language and
+   * the exact minimum scopes instead of opaque provider JSON.
+   */
+  function docExplainGitError(raw) {
+    var text = docGitRawText(raw);
+    var lower = text.toLowerCase();
+    if (/insufficient_granular_scope|insufficient_scope|required scope|missing.*scope/.test(lower)) {
+      return {
+        title: 'Token is authenticated but is missing a required scope',
+        fix: 'GitLab: classic read_api + read_repository (read_user is not needed) or fine-grained Code: Download, Project: Read, Repository: Read (+ Wiki: Read). Gitea: Repository: Read (read:user is not needed). GitHub: Contents (Read-only) + Metadata (Read-only); wikis need the classic repo scope.',
+        raw: text
+      };
+    }
+    if (/resource not accessible|forbidden|\\b403\\b/.test(lower)) {
+      return {
+        title: 'Token cannot read this repository',
+        fix: 'Grant the token read access to the repository contents (GitHub: Contents + Metadata read-only; a classic token needs repo scope for wikis). Private repositories must be explicitly selected when the token is created.',
+        raw: text
+      };
+    }
+    if (/\\b401\\b|bad credentials|unauthorized|authentication failed|could not read username/.test(lower)) {
+      return {
+        title: 'The token was rejected or has expired',
+        fix: 'Create a fresh personal access token for this forge, paste it again and retry. Tokens are stored encrypted and never returned by the API.',
+        raw: text
+      };
+    }
+    if (/\\b404\\b|not found|project not found|repository not found/.test(lower)) {
+      return {
+        title: 'Repository not found (or hidden from this token)',
+        fix: 'Check the repository URL and the branch, and make sure the token can see this repository. For self-hosted forges set the Instance URL so the right API is queried.',
+        raw: text
+      };
+    }
+    if (/could not resolve host|econnrefused|connection refused|network|timeout|timed out|ssrf|certificate|fetch failed/.test(lower)) {
+      return {
+        title: 'The forge is unreachable from this daemon',
+        fix: 'Check the Instance URL, that the forge is running, and that this daemon can reach it on the network. Plain http:// is allowed for self-hosted LAN forges.',
+        raw: text
+      };
+    }
+    if (/terminal prompts disabled|could not read from remote|fatal:.*clone|clone failed/.test(lower)) {
+      return {
+        title: 'Git clone authentication failed',
+        fix: 'The token may be valid for the REST API but not for git clone. Use a token with repository read access and check the branch name exists.',
+        raw: text
+      };
+    }
+    return {
+      title: 'Git repository sync failed',
+      fix: 'Check the repository URL, the branch name and the token, then retry. Expand the raw provider response for the exact wording.',
+      raw: text
+    };
+  }
+
+  function docNoticeNode(info) {
+    var box = el('div', 'notice notice--error');
+    box.setAttribute('data-state', 'error');
+    box.appendChild(el('p', 'notice__title', info && info.title ? info.title : 'Sync failed'));
+    if (info && info.fix) box.appendChild(el('p', 'notice__fix', info.fix));
+    var details = el('details', 'details notice__raw');
+    details.appendChild(el('summary', null, 'Raw provider response'));
+    var body = el('div', 'details__body');
+    var raw = info && info.raw !== undefined && info.raw !== null ? info.raw : '';
+    body.appendChild(el('pre', 'notice__pre', String(raw || 'no provider detail')));
+    details.appendChild(body);
+    box.appendChild(details);
+    return box;
+  }
+
+  function docGitErrorNode(raw) {
+    return docNoticeNode(docExplainGitError(raw));
+  }
+
+  function docGitExplained(error) {
+    var data = error && error.data ? error.data : null;
+    var nested = data && data.error && typeof data.error === 'object' ? data.error : null;
+    var explained = (nested && nested.explained) || (data && data.explained) || null;
+    var code = (nested && nested.code) || (data && data.code) || '';
+    var message = (nested && nested.message) || (data && data.message) || (error && error.message) || '';
+    if (code === 'forge_auth_failed') {
+      // A forge 401 is forwarded as 403 so it never logs the operator out;
+      // the code is authoritative — the PAT itself is invalid or expired.
+      return {
+        title: 'The token was rejected or has expired',
+        fix: 'Create a fresh personal access token for this forge, paste it again and retry. Tokens are stored encrypted and never returned by the API.',
+        raw: docGitRawText(message)
+      };
+    }
+    if (explained) return explained;
+    return docExplainGitError(message || error);
+  }
+
+  function docRenderGitError(explained) {
+    var host = $('gh-error-notice');
+    if (!host) return;
+    clear(host);
+    var info = explained && explained.title ? explained : docExplainGitError(explained);
+    host.hidden = false;
+    host.removeAttribute('hidden');
+    host.setAttribute('data-state', 'error');
+    host.appendChild(el('p', 'notice__title', info.title || 'Git repository sync failed'));
+    if (info.fix) host.appendChild(el('p', 'notice__fix', info.fix));
+    var details = el('details', 'details notice__raw');
+    details.appendChild(el('summary', null, 'Raw provider response'));
+    var body = el('div', 'details__body');
+    body.appendChild(el('pre', 'notice__pre', String(info.raw || 'no provider detail')));
+    details.appendChild(body);
+    host.appendChild(details);
+  }
+
+  function docClearGitError() {
+    var host = $('gh-error-notice');
+    if (!host) return;
+    clear(host);
+    host.hidden = true;
+    host.setAttribute('hidden', 'hidden');
+    host.setAttribute('data-state', 'idle');
+  }
+
+  function docGitVerifyStatus(state, text) {
+    var box = $('gh-verify-status');
+    if (!box) return;
+    clear(box);
+    if (!state || state === 'idle') {
+      box.hidden = true;
+      box.setAttribute('data-state', 'idle');
+      return;
+    }
+    box.hidden = false;
+    box.removeAttribute('hidden');
+    box.setAttribute('data-state', state);
+    box.textContent = text || '';
+  }
+
+  function docVerifyGitToken() {
+    var tokenInput = $('gh-token');
+    var token = tokenInput ? String(tokenInput.value || '').trim() : '';
+    var btn = $('gh-verify-btn');
+    docClearGitError();
+    if (!token) {
+      docGitVerifyStatus('error', 'Paste a personal access token first.');
+      notify('error', 'PASTE A TOKEN BEFORE TESTING');
+      return;
+    }
+    var body = { vendor: docGitVendor(), token: token };
+    var baseUrl = docGitBaseUrl();
+    if (baseUrl) body.baseUrl = baseUrl;
+    if (btn) btn.disabled = true;
+    docGitVerifyStatus('pending', 'Testing token…');
+    settle('/v1/sources/git/verify', { method: 'POST', body: body }).then(function (result) {
+      if (btn) btn.disabled = false;
+      if (!result.ok) {
+        var message = result.error && result.error.message ? result.error.message : 'daemon did not answer';
+        docGitVerifyStatus('error', 'Token test failed · ' + message);
+        docRenderGitError(docGitExplained(result.error));
+        return;
+      }
+      var data = result.data || {};
+      if (data.valid) {
+        // Least-privilege tokens return 403 on GET /user; the token is still
+        // accepted and repository access is verified on connect.
+        var suffix = data.login ? ' · ' + String(data.login) : '';
+        docGitVerifyStatus('ok', 'Token accepted' + suffix + (data.message ? ' · ' + String(data.message) : ''));
+        notify('ok', 'TOKEN ACCEPTED');
+        return;
+      }
+      docGitVerifyStatus('error', 'Token rejected · ' + (data.message || 'check the token and scopes'));
+      docRenderGitError(data.explained || docExplainGitError(data.message || data.raw || 'Token rejected'));
+    });
+  }
+
+  function docPickGitRepo(repo) {
+    if (!repo) return;
+    var url = repo.cloneUrl || repo.webUrl || ((repo.owner ? repo.owner + '/' : '') + (repo.name || ''));
+    var repoInput = $('gh-repo-url');
+    if (repoInput && url) repoInput.value = String(url);
+    var branchInput = $('gh-branch');
+    if (branchInput && repo.defaultBranch) branchInput.value = String(repo.defaultBranch);
+    var browseHost = $('gh-browse-list');
+    if (browseHost) {
+      clear(browseHost);
+      browseHost.removeAttribute('data-page');
+    }
+    docClearGitError();
+    notify('ok', 'REPOSITORY SELECTED · ' + (repo.fullName || repo.name || url));
+  }
+
+  function docBrowseGitRepos() {
+    var host = $('gh-browse-list');
+    var btn = $('gh-browse-btn');
+    if (!host) return;
+    var vendor = docGitVendor();
+    var tokenInput = $('gh-token');
+    var token = tokenInput ? String(tokenInput.value || '').trim() : '';
+    var body = { vendor: vendor, page: Number(host.getAttribute('data-page')) || 1 };
+    var baseUrl = docGitBaseUrl();
+    if (baseUrl) body.baseUrl = baseUrl;
+    if (token) body.token = token;
+    if (btn) btn.disabled = true;
+    clear(host);
+    host.appendChild(loading('BROWSING ' + docGitVendorLabel(vendor).toUpperCase() + ' REPOSITORIES'));
+    settle('/v1/sources/git/browse', { method: 'POST', body: body }).then(function (result) {
+      if (btn) btn.disabled = false;
+      clear(host);
+      if (!result.ok) {
+        docRenderGitError(docGitExplained(result.error));
+        host.appendChild(errorPanel('REPOSITORIES UNAVAILABLE', result.error));
+        return;
+      }
+      var data = result.data || {};
+      var repos = Array.isArray(data.repos) ? data.repos : [];
+      if (!repos.length) {
+        host.appendChild(el('div', 'empty', 'No repositories visible to this token — check the token scopes and the Instance URL.'));
+        return;
+      }
+      repos.forEach(function (repo) {
+        if (!repo) return;
+        var name = String(repo.fullName || ((repo.owner ? repo.owner + '/' : '') + (repo.name || '')) || 'repository');
+        var option = button(name, 'gh-repo-option', function () { docPickGitRepo(repo); });
+        var meta = [repo.isPrivate ? 'PRIVATE' : 'PUBLIC'];
+        if (repo.defaultBranch) meta.push(String(repo.defaultBranch));
+        option.appendChild(el('span', 'badge badge--source', meta.join(' · ')));
+        host.appendChild(option);
+      });
+      // Ask for the next page only when the forge filled this one.
+      if (repos.length >= 50) {
+        host.setAttribute('data-page', String(body.page + 1));
+        host.appendChild(button('Next page of repositories', 'btn--ghost', function () { docBrowseGitRepos(); }));
+      } else {
+        host.removeAttribute('data-page');
+      }
+    });
+  }
+
+  function docConnectGit() {
     var repoInput = $('gh-repo-url');
     var branchInput = $('gh-branch');
     var globsInput = $('gh-globs');
     var tokenInput = $('gh-token');
     var intervalInput = $('gh-interval');
+    var vendor = docSyncGitVendorUi();
     var repoUrl = repoInput ? String(repoInput.value || '').trim() : '';
     var branch = branchInput ? String(branchInput.value || '').trim() : '';
     var globs = docParseGlobs(globsInput ? globsInput.value : '');
     var token = tokenInput ? String(tokenInput.value || '').trim() : '';
     var interval = intervalInput ? parseInt(String(intervalInput.value || '0'), 10) : 0;
-    if (tokenInput) tokenInput.value = '';
+    var wikiEnabled = docGitWikiEnabled();
+    docClearGitError();
     if (!repoUrl) {
-      notify('error', 'ENTER A REPOSITORY URL · e.g. https://github.com/org/repo');
+      notify('error', 'ENTER A REPOSITORY URL · e.g. ' + DOC_GIT_REPO_PLACEHOLDERS[vendor]);
       return;
     }
     if (isNaN(interval) || interval < 0) interval = 0;
     var body = {
       scopeId: scopeValue(),
+      vendor: vendor,
       repoUrl: repoUrl,
-      branch: branch || 'main',
       globs: globs.length ? globs : ['**/*.md', '**/*.mdx', '**/*.txt', '**/*.pdf'],
-      autoSyncMinutes: interval
+      autoSyncMinutes: interval,
+      wikiEnabled: wikiEnabled
     };
+    // Blank branch lets the daemon resolve the repo's default branch.
+    if (branch) body.branch = branch;
+    var baseUrl = docGitBaseUrl();
+    if (baseUrl) body.baseUrl = baseUrl;
     if (token) body.token = token;
     var connect = $('gh-connect-btn');
     if (connect) connect.disabled = true;
-    notify('info', 'CONNECTING REPOSITORY');
-    request('/v1/sources/github', { method: 'POST', body: body }).then(function (data) {
+    notify('info', 'CONNECTING REPOSITORY · ' + docGitVendorLabel(vendor).toUpperCase());
+    request('/v1/sources/git', { method: 'POST', body: body }).then(function (data) {
       var connection = data && data.connection ? data.connection : data;
       var id = connection && connection.id ? String(connection.id) : '';
       if (connect) connect.disabled = false;
+      // Only a successful connect may consume the pasted token.
+      if (tokenInput) tokenInput.value = '';
       notify('ok', 'REPOSITORY CONNECTED · ' + (connection && (connection.name || connection.repoUrl) ? (connection.name || connection.repoUrl) : repoUrl));
-      loadGithubConnections();
+      loadGitConnections();
       if (id) docOfferFirstSync(id);
     }).catch(function (error) {
       if (connect) connect.disabled = false;
-      notify('error', 'GITHUB CONNECT FAILED · ' + (error && error.message ? error.message : 'daemon did not answer'));
+      notify('error', 'CONNECT FAILED · ' + (error && error.message ? error.message : 'daemon did not answer'));
+      docRenderGitError(docGitExplained(error));
     });
   }
 
@@ -378,31 +742,63 @@ export const CLIENT_DOCUMENTS = `
       'Immediate sync clones the branch and ingests matching files into the current scope.'
     ], 'Sync now').then(function (yes) {
       if (!yes) return;
-      docSyncGithub(id);
+      docSyncGit(id);
     });
   }
 
-  function docSyncGithub(id) {
+  function docGitAfterSync(data) {
+    var payload = data && data.result ? data.result : (data || {});
+    var failure = payload.error || payload.lastError || (data && data.connection && data.connection.lastError);
+    var documents = Number(payload.documentsIngested || payload.documents || payload.evidenceCount || payload.ingested || 0);
+    if (failure) {
+      notify('error', 'SYNC FAILED · ' + String(failure));
+      docRenderGitError(docExplainGitError(failure));
+    } else if (isFinite(documents) && documents > 0) {
+      notify('ok', 'SYNC COMPLETE · ' + docCountLabel(documents) + ' DOCUMENTS');
+      docAfterIngest();
+    } else {
+      notify('ok', 'SYNC COMPLETE');
+    }
+    loadGitConnections();
+  }
+
+  function docSyncGit(connection) {
+    var id = connection && connection.id ? String(connection.id) : (connection ? String(connection) : '');
+    if (!id) return;
     notify('info', 'SYNC STARTING');
-    request('/v1/sources/github/' + enc(id) + '/sync', { method: 'POST' }).then(function (data) {
-      notify('ok', 'SYNC ACCEPTED');
+    request('/v1/sources/git/' + enc(id) + '/sync', { method: 'POST' }).then(function (data) {
       if (data && data.jobId) {
+        notify('ok', 'SYNC ACCEPTED');
         docPollJob(String(data.jobId)).then(function () {
           docAfterIngest();
-          loadGithubConnections();
+          loadGitConnections();
         }).catch(function (error) {
           notify('error', 'SYNC FAILED · ' + (error && error.message ? error.message : 'unknown'));
-          loadGithubConnections();
+          loadGitConnections();
         });
-      } else {
-        window.setTimeout(loadGithubConnections, 1200);
+        return;
       }
+      docGitAfterSync(data);
     }).catch(function (error) {
       notify('error', 'SYNC FAILED · ' + (error && error.message ? error.message : 'daemon did not answer'));
+      docRenderGitError(docGitExplained(error));
+      loadGitConnections();
     });
   }
 
-  function docRemoveGithub(connection) {
+  function docAbortGit(connection) {
+    var id = connection && connection.id ? String(connection.id) : (connection ? String(connection) : '');
+    if (!id) return;
+    request('/v1/sources/git/' + enc(id) + '/abort', { method: 'POST' }).then(function () {
+      notify('ok', 'SYNC ABORTED · CONNECTION UNLOCKED');
+      loadGitConnections();
+    }).catch(function (error) {
+      notify('error', 'ABORT FAILED · ' + (error && error.message ? error.message : 'daemon did not answer'));
+      loadGitConnections();
+    });
+  }
+
+  function docRemoveGit(connection) {
     var id = connection && connection.id ? String(connection.id) : '';
     if (!id) return;
     var name = connection.name || connection.repoUrl || id;
@@ -411,9 +807,9 @@ export const CLIENT_DOCUMENTS = `
       'Already ingested documents stay until you delete them in the documents table.'
     ], 'Remove').then(function (yes) {
       if (!yes) return;
-      request('/v1/sources/github/' + enc(id), { method: 'DELETE' }).then(function () {
+      request('/v1/sources/git/' + enc(id), { method: 'DELETE' }).then(function () {
         notify('ok', 'REPOSITORY REMOVED');
-        loadGithubConnections();
+        loadGitConnections();
       }).catch(function (error) {
         notify('error', 'REMOVE FAILED · ' + (error && error.message ? error.message : 'daemon did not answer'));
       });
@@ -428,41 +824,461 @@ export const CLIENT_DOCUMENTS = `
     return pill;
   }
 
-  function loadGithubConnections() {
+  function docVendorBadge(vendor) {
+    var raw = String(vendor === undefined || vendor === null || vendor === '' ? 'git' : vendor).trim();
+    var badge = el('span', 'badge badge--vendor', docGitVendorLabel(raw).toUpperCase());
+    badge.setAttribute('data-vendor', raw.toLowerCase());
+    return badge;
+  }
+
+  function docGitRow(connection) {
+    var row = el('div', 'claim-card gh-row');
+    var head = el('div', 'claim-card__head');
+    var body = el('div', 'gh-row__body');
+    body.appendChild(el('strong', 'gh-row__name', connection.name || connection.repoUrl || 'repository'));
+    body.appendChild(el('p', 'gh-row__meta', connection.repoUrl || connection.baseUrl || ''));
+    head.appendChild(body);
+    var tags = el('div', 'gh-row__tags');
+    tags.appendChild(docVendorBadge(connection.vendor));
+    if (connection.wikiEnabled) tags.appendChild(el('span', 'badge badge--wiki', 'WIKI'));
+    tags.appendChild(docStatusPill(connection.lastStatus));
+    head.appendChild(tags);
+    row.appendChild(head);
+    row.appendChild(kv([
+      ['BRANCH', connection.branch || 'main'],
+      ['DOCUMENTS', docCountLabel(connection.documentCount || 0)],
+      ['LAST COMMIT', connection.lastCommitSha ? String(connection.lastCommitSha).slice(0, 7) : '—'],
+      ['LAST SYNC', connection.lastSyncedAt ? formatTime(connection.lastSyncedAt) : 'never']
+    ]));
+    if (connection.lastError) row.appendChild(docGitErrorNode(connection.lastError));
+    var actions = el('div', 'claim-card__actions');
+    actions.appendChild(button('Sync now', 'btn--accent', function () { docSyncGit(connection); }));
+    var abortBtn = button('Abort', '', function () { docAbortGit(connection); });
+    abortBtn.title = 'Abort an in-flight sync and unlock the connection.';
+    abortBtn.setAttribute('data-active', String(connection.lastStatus || '').toLowerCase() === 'syncing' ? 'true' : 'false');
+    actions.appendChild(abortBtn);
+    actions.appendChild(button('Remove', 'btn--danger', function () { docRemoveGit(connection); }));
+    row.appendChild(actions);
+    return row;
+  }
+
+  function docRenderGitConnections(data, error) {
+    var host = $('gh-list');
+    if (!host) return;
+    clear(host);
+    if (error) {
+      host.appendChild(errorPanel('REPOSITORIES UNAVAILABLE', error));
+      return;
+    }
+    var connections = (data && (data.connections || data.sources)) || [];
+    if (!Array.isArray(connections)) connections = [];
+    if (!connections.length) {
+      host.appendChild(el('div', 'empty', 'No repositories connected yet — pick a forge above and paste a repo URL, or browse the repositories this token can read.'));
+      return;
+    }
+    connections.forEach(function (connection) {
+      if (!connection) return;
+      host.appendChild(docGitRow(connection));
+    });
+  }
+
+  function loadGitConnections() {
     var host = $('gh-list');
     if (!host) return;
     clear(host);
     host.appendChild(loading('LOADING REPOSITORIES'));
-    settle('/v1/sources/github?scope=' + enc(scopeValue())).then(function (result) {
+    settle('/v1/sources/git?scope=' + enc(scopeValue())).then(function (result) {
+      if (result.ok) {
+        docRenderGitConnections(result.data);
+        return;
+      }
+      var status = result.error && result.error.status;
+      // Older daemons only expose the backwards-compatible GitHub alias.
+      if (status === 404 || status === 405 || status === 400) {
+        settle('/v1/sources/github?scope=' + enc(scopeValue())).then(function (legacy) {
+          docRenderGitConnections(legacy.ok ? legacy.data : null, legacy.ok ? null : legacy.error);
+        });
+        return;
+      }
+      docRenderGitConnections(null, result.error);
+    });
+  }
+
+  /** Backwards-compatible alias for the pre-multi-forge loader name. */
+  function loadGithubConnections() {
+    return loadGitConnections();
+  }
+
+  // ---- Generic connector plugins (Paperless-ngx first) -------------------
+
+  var connPlugins = [];
+  var connFieldNodes = [];
+
+  function connPluginById(id) {
+    var wanted = String(id || '');
+    for (var i = 0; i < connPlugins.length; i += 1) {
+      if (String(connPlugins[i].id || '') === wanted) return connPlugins[i];
+    }
+    return null;
+  }
+
+  function connSelectedPlugin() {
+    var select = $('conn-plugin');
+    return select ? connPluginById(select.value) : null;
+  }
+
+  function connSetStatus(state, text) {
+    var box = $('conn-verify-status');
+    if (!box) return;
+    clear(box);
+    if (!state || state === 'idle') {
+      box.hidden = true;
+      box.setAttribute('data-state', 'idle');
+      return;
+    }
+    box.hidden = false;
+    box.removeAttribute('hidden');
+    box.setAttribute('data-state', state);
+    box.textContent = text || '';
+  }
+
+  function connSchema(plugin) {
+    return plugin && Array.isArray(plugin.configSchema) ? plugin.configSchema : [];
+  }
+
+  /** The plugin's configSchema is the only source of form fields. */
+  function connRenderFields(plugin) {
+    var host = $('conn-fields');
+    if (!host) return;
+    clear(host);
+    connFieldNodes = [];
+    var fields = connSchema(plugin);
+    if (!fields.length) {
+      host.appendChild(el('p', 'small muted', plugin
+        ? 'This connector needs no extra configuration.'
+        : 'Pick a connector plugin to render its configuration form.'));
+      return;
+    }
+    fields.forEach(function (spec) {
+      var key = spec && spec.key !== undefined && spec.key !== null ? String(spec.key) : '';
+      if (!key) return;
+      var type = String(spec.type || 'text').toLowerCase();
+      var input = el('input', 'input');
+      if (type === 'secret') input.className = 'input input--mono';
+      else if (type === 'url' || type === 'csv') input.className = 'input input--mono';
+      input.type = type === 'secret' ? 'password' : (type === 'number' ? 'number' : (type === 'boolean' ? 'checkbox' : 'text'));
+      if (spec.placeholder) input.placeholder = String(spec.placeholder);
+      if (spec.required) {
+        input.required = true;
+        input.setAttribute('aria-required', 'true');
+      }
+      if (spec.defaultValue !== undefined && spec.defaultValue !== null && type !== 'boolean') {
+        input.value = String(spec.defaultValue);
+      }
+      var label;
+      if (type === 'boolean') {
+        label = el('label', 'switch switch--sm');
+        var text = String(spec.label || key);
+        if (spec.required) text += ' (required)';
+        label.appendChild(input);
+        var track = el('span', 'switch__track');
+        track.setAttribute('aria-hidden', 'true');
+        label.appendChild(track);
+        label.appendChild(el('span', 'switch__label', text));
+        if (spec.defaultValue === true) input.checked = true;
+      } else {
+        label = el('label', 'field');
+        var title = String(spec.label || key);
+        label.appendChild(el('span', 'field__label', spec.required ? title + ' *' : title));
+        label.appendChild(input);
+        if (spec.description) label.appendChild(el('p', 'small muted', String(spec.description)));
+      }
+      host.appendChild(label);
+      connFieldNodes.push({ key: key, type: type, secret: type === 'secret', node: input });
+    });
+  }
+
+  function connRenderPlugin(plugin) {
+    var desc = $('conn-plugin-desc');
+    var nameInput = $('conn-name');
+    if (desc) {
+      desc.textContent = plugin && plugin.description
+        ? String(plugin.description)
+        : 'Connector plugins are discovered from the daemon — nothing is loaded until one is configured.';
+    }
+    if (nameInput && plugin && !String(nameInput.value || '').trim()) {
+      nameInput.value = String(plugin.label || plugin.id || '');
+    }
+    connRenderFields(plugin);
+  }
+
+  function connCollect() {
+    var config = {};
+    var secrets = {};
+    connFieldNodes.forEach(function (field) {
+      if (!field || !field.node) return;
+      var node = field.node;
+      var value;
+      if (field.type === 'boolean') {
+        value = node.checked === true;
+      } else {
+        value = String(node.value === undefined || node.value === null ? '' : node.value).trim();
+        if (!value.length) return;
+        if (field.type === 'number') {
+          var numeric = Number(value);
+          value = isFinite(numeric) ? numeric : value;
+        } else if (field.type === 'csv') {
+          value = value.split(',').map(function (item) { return item.trim(); }).filter(function (item) { return item.length > 0; });
+        }
+      }
+      if (field.secret) secrets[field.key] = value;
+      else config[field.key] = value;
+    });
+    return { config: config, secrets: secrets };
+  }
+
+  function connExplainError(raw) {
+    var text = docGitRawText(raw);
+    var lower = text.toLowerCase();
+    if (/\\b401\\b|unauthorized|invalid token|authentication/.test(lower)) {
+      return { title: 'The connector token was rejected', fix: 'Create a fresh API token in the source system and paste it again — tokens are stored encrypted and never returned by the API.', raw: text };
+    }
+    if (/\\b403\\b|forbidden|permission/.test(lower)) {
+      return { title: 'The connector token is missing a permission', fix: 'Grant the token read access to documents. Paperless-ngx only needs a read-only API token.', raw: text };
+    }
+    if (/\\b404\\b|not found/.test(lower)) {
+      return { title: 'The connector endpoint was not found', fix: 'Check the instance URL — it should point at the source system root (e.g. https://paperless.example.org).', raw: text };
+    }
+    if (/could not resolve|econnrefused|connection refused|timeout|timed out|fetch failed|network|ssrf/.test(lower)) {
+      return { title: 'The source system is unreachable', fix: 'Check the instance URL, that the service is running and that this daemon can reach it on the network.', raw: text };
+    }
+    return { title: 'Connector sync failed', fix: 'Check the instance URL, the API token and its permissions, then retry. Expand the raw response for the exact wording.', raw: text };
+  }
+
+  function connErrorNode(raw) {
+    return docNoticeNode(connExplainError(raw));
+  }
+
+  function docErrorText(error) {
+    return error && error.message ? String(error.message) : 'daemon did not answer';
+  }
+
+  function connVerify() {
+    var plugin = connSelectedPlugin();
+    var btn = $('conn-verify-btn');
+    if (!plugin) {
+      connSetStatus('error', 'No connector plugin available on this daemon.');
+      return;
+    }
+    var payload = connCollect();
+    if (btn) btn.disabled = true;
+    connSetStatus('pending', 'Testing connection…');
+    settle('/v1/connectors/' + enc(plugin.id) + '/verify', { method: 'POST', body: { config: payload.config, secrets: payload.secrets } }).then(function (result) {
+      if (btn) btn.disabled = false;
+      if (!result.ok) {
+        connSetStatus('error', 'Test failed · ' + docErrorText(result.error));
+        return;
+      }
+      var data = result.data || {};
+      if (data.ok) {
+        connSetStatus('ok', data.message ? String(data.message) : 'Connection verified.');
+        notify('ok', 'CONNECTION VERIFIED');
+      } else {
+        connSetStatus('error', data.message ? String(data.message) : 'Connection rejected — check the token and permissions.');
+      }
+    });
+  }
+
+  function connConnect() {
+    var plugin = connSelectedPlugin();
+    var btn = $('conn-connect-btn');
+    if (!plugin) {
+      notify('error', 'NO CONNECTOR PLUGIN AVAILABLE');
+      return;
+    }
+    var nameInput = $('conn-name');
+    var name = nameInput ? String(nameInput.value || '').trim() : '';
+    var intervalInput = $('conn-interval');
+    var interval = intervalInput ? parseInt(String(intervalInput.value || '0'), 10) : 0;
+    if (isNaN(interval) || interval < 0) interval = 0;
+    var payload = connCollect();
+    var body = {
+      pluginId: String(plugin.id || ''),
+      scopeId: scopeValue(),
+      name: name || String(plugin.label || plugin.id || 'connector'),
+      config: payload.config,
+      autoSyncMinutes: interval
+    };
+    if (Object.keys(payload.secrets).length) body.secrets = payload.secrets;
+    if (btn) btn.disabled = true;
+    notify('info', 'CONNECTING ' + body.name.toUpperCase());
+    request('/v1/sources/connectors', { method: 'POST', body: body }).then(function () {
+      if (btn) btn.disabled = false;
+      // Secrets are stored server-side; never leave them in the DOM.
+      connFieldNodes.forEach(function (field) {
+        if (field && field.secret && field.node) field.node.value = '';
+      });
+      notify('ok', 'CONNECTOR CONNECTED · ' + body.name);
+      connSetStatus('ok', 'Connector saved.');
+      loadConnectorSources();
+    }).catch(function (error) {
+      if (btn) btn.disabled = false;
+      notify('error', 'CONNECT FAILED · ' + docErrorText(error));
+      connSetStatus('error', 'Connect failed · ' + docErrorText(error));
+    });
+  }
+
+  function connSync(source) {
+    var id = source && source.id ? String(source.id) : (source ? String(source) : '');
+    if (!id) return;
+    notify('info', 'SYNC STARTING');
+    request('/v1/sources/connectors/' + enc(id) + '/sync', { method: 'POST' }).then(function (data) {
+      if (data && data.jobId) {
+        notify('ok', 'SYNC ACCEPTED');
+        docPollJob(String(data.jobId)).then(function () {
+          docAfterIngest();
+          loadConnectorSources();
+        }).catch(function (error) {
+          notify('error', 'SYNC FAILED · ' + docErrorText(error));
+          loadConnectorSources();
+        });
+        return;
+      }
+      var result = data && data.result ? data.result : (data || {});
+      var failure = result.error || result.lastError || (data && data.source && data.source.lastError);
+      var documents = Number(result.documentsIngested || result.documents || result.evidenceCount || result.ingested || 0);
+      if (failure) {
+        notify('error', 'SYNC FAILED · ' + String(failure));
+      } else {
+        notify('ok', documents > 0 ? 'SYNC COMPLETE · ' + docCountLabel(documents) + ' DOCUMENTS' : 'SYNC COMPLETE');
+      }
+      if (!failure && documents > 0) docAfterIngest();
+      loadConnectorSources();
+    }).catch(function (error) {
+      notify('error', 'SYNC FAILED · ' + docErrorText(error));
+      loadConnectorSources();
+    });
+  }
+
+  function connAbort(source) {
+    var id = source && source.id ? String(source.id) : (source ? String(source) : '');
+    if (!id) return;
+    request('/v1/sources/connectors/' + enc(id) + '/abort', { method: 'POST' }).then(function () {
+      notify('ok', 'SYNC ABORTED · CONNECTOR UNLOCKED');
+      loadConnectorSources();
+    }).catch(function (error) {
+      notify('error', 'ABORT FAILED · ' + docErrorText(error));
+      loadConnectorSources();
+    });
+  }
+
+  function connRemove(source) {
+    var id = source && source.id ? String(source.id) : '';
+    if (!id) return;
+    var name = source.name || source.pluginId || id;
+    docConfirm('Remove connector?', [
+      'Disconnect ' + name + ' from the current scope.',
+      'Already ingested documents stay until you delete them in the documents table.'
+    ], 'Remove').then(function (yes) {
+      if (!yes) return;
+      request('/v1/sources/connectors/' + enc(id), { method: 'DELETE' }).then(function () {
+        notify('ok', 'CONNECTOR REMOVED');
+        loadConnectorSources();
+      }).catch(function (error) {
+        notify('error', 'REMOVE FAILED · ' + docErrorText(error));
+      });
+    });
+  }
+
+  function connRow(source) {
+    var row = el('div', 'claim-card gh-row');
+    var head = el('div', 'claim-card__head');
+    var body = el('div', 'gh-row__body');
+    body.appendChild(el('strong', 'gh-row__name', source.name || source.pluginId || 'connector'));
+    body.appendChild(el('p', 'gh-row__meta', String(source.pluginId || 'connector')));
+    head.appendChild(body);
+    var tags = el('div', 'gh-row__tags');
+    var pluginBadge = el('span', 'badge badge--vendor', String(source.pluginId || 'connector').toUpperCase());
+    pluginBadge.setAttribute('data-vendor', String(source.pluginId || 'connector').toLowerCase());
+    tags.appendChild(pluginBadge);
+    tags.appendChild(docStatusPill(source.lastStatus));
+    head.appendChild(tags);
+    row.appendChild(head);
+    row.appendChild(kv([
+      ['DOCUMENTS', docCountLabel(source.documentCount || 0)],
+      ['LAST SYNC', source.lastSyncedAt ? formatTime(source.lastSyncedAt) : 'never']
+    ]));
+    if (source.lastError) row.appendChild(connErrorNode(source.lastError));
+    var actions = el('div', 'claim-card__actions');
+    actions.appendChild(button('Sync now', 'btn--accent', function () { connSync(source); }));
+    var abortBtn = button('Abort', '', function () { connAbort(source); });
+    abortBtn.title = 'Abort an in-flight connector sync and unlock it.';
+    abortBtn.setAttribute('data-active', String(source.lastStatus || '').toLowerCase() === 'syncing' ? 'true' : 'false');
+    actions.appendChild(abortBtn);
+    actions.appendChild(button('Remove', 'btn--danger', function () { connRemove(source); }));
+    row.appendChild(actions);
+    return row;
+  }
+
+  function loadConnectorPlugins() {
+    var select = $('conn-plugin');
+    var connect = $('conn-connect-btn');
+    var verify = $('conn-verify-btn');
+    if (!select) return;
+    settle('/v1/connectors').then(function (result) {
+      connPlugins = result.ok && result.data && Array.isArray(result.data.plugins) ? result.data.plugins : [];
+      clear(select);
+      if (!connPlugins.length) {
+        var empty = el('option', null, result.ok ? 'No connector plugins enabled' : 'Connectors unavailable on this daemon');
+        empty.value = '';
+        select.appendChild(empty);
+        select.disabled = true;
+        if (connect) connect.disabled = true;
+        if (verify) verify.disabled = true;
+        connRenderPlugin(null);
+        return;
+      }
+      select.disabled = false;
+      if (connect) connect.disabled = false;
+      if (verify) verify.disabled = false;
+      connPlugins.forEach(function (plugin) {
+        var option = el('option', null, plugin.label || plugin.id || 'connector');
+        option.value = String(plugin.id || '');
+        select.appendChild(option);
+      });
+      var current = connPluginById(select.value);
+      if (!current) {
+        select.value = String(connPlugins[0].id || '');
+        current = connPlugins[0];
+      }
+      connRenderPlugin(current);
+    });
+  }
+
+  function loadConnectorSources() {
+    var host = $('conn-list');
+    if (!host) return;
+    clear(host);
+    host.appendChild(loading('LOADING CONNECTORS'));
+    settle('/v1/sources/connectors?scope=' + enc(scopeValue())).then(function (result) {
       clear(host);
       if (!result.ok) {
-        host.appendChild(errorPanel('REPOSITORIES UNAVAILABLE', result.error));
+        // Older daemons: stay quiet instead of painting a red error panel.
+        if (result.error && result.error.status === 404) {
+          host.appendChild(el('div', 'empty', 'No connectors available on this daemon yet.'));
+          return;
+        }
+        host.appendChild(errorPanel('CONNECTORS UNAVAILABLE', result.error));
         return;
       }
-      var connections = (result.data && (result.data.connections || result.data.sources)) || [];
-      if (!Array.isArray(connections)) connections = [];
-      if (!connections.length) {
-        host.appendChild(el('div', 'empty', 'No repositories connected yet — paste a repo URL above to sync a branch.'));
+      var sources = result.data && Array.isArray(result.data.sources) ? result.data.sources : [];
+      if (!sources.length) {
+        host.appendChild(el('div', 'empty', 'No connectors configured yet — pick a plugin to connect Paperless-ngx or another document system.'));
         return;
       }
-      connections.forEach(function (connection) {
-        var row = el('div', 'claim-card gh-row');
-        var head = el('div', 'claim-card__head');
-        head.appendChild(el('strong', null, connection.name || connection.repoUrl || 'repository'));
-        head.appendChild(docStatusPill(connection.lastStatus));
-        row.appendChild(head);
-        row.appendChild(kv([
-          ['BRANCH', connection.branch || 'main'],
-          ['DOCUMENTS', docCountLabel(connection.documentCount || 0)],
-          ['LAST COMMIT', connection.lastCommitSha ? String(connection.lastCommitSha).slice(0, 7) : '—'],
-          ['LAST SYNC', connection.lastSyncedAt ? formatTime(connection.lastSyncedAt) : 'never']
-        ]));
-        if (connection.lastError) row.appendChild(el('p', 'small muted', 'LAST ERROR · ' + connection.lastError));
-        var actions = el('div', 'claim-card__actions');
-        actions.appendChild(button('Sync now', 'btn--accent', function () { docSyncGithub(connection.id); }));
-        actions.appendChild(button('Remove', 'btn--danger', function () { docRemoveGithub(connection); }));
-        row.appendChild(actions);
-        host.appendChild(row);
+      sources.forEach(function (source) {
+        if (!source) return;
+        host.appendChild(connRow(source));
       });
     });
   }
@@ -793,7 +1609,7 @@ export const CLIENT_DOCUMENTS = `
       var countBox = $('docs-count');
       if (countBox) countBox.textContent = docCountLabel(docTotal) + ' document' + (docTotal === 1 ? '' : 's');
       if (!documents.length) {
-        host.appendChild(el('div', 'empty', 'No documents yet — upload files or connect a GitHub repository above.'));
+        host.appendChild(el('div', 'empty', 'No documents yet — upload files, connect a Git repository or attach a connector above.'));
         docRenderPagination(0, 0, 0);
         return;
       }
@@ -842,7 +1658,13 @@ export const CLIENT_DOCUMENTS = `
     var input = $('doc-file-input');
     var start = $('doc-upload-start');
     var dirStart = $('doc-dir-start');
+    var ghVendor = $('gh-vendor');
+    var ghVerify = $('gh-verify-btn');
+    var ghBrowse = $('gh-browse-btn');
     var ghConnect = $('gh-connect-btn');
+    var connPlugin = $('conn-plugin');
+    var connVerifyBtn = $('conn-verify-btn');
+    var connConnectBtn = $('conn-connect-btn');
     var search = $('docs-search');
     var filter = $('docs-filter');
     var tierFilter = $('docs-tier-filter');
@@ -874,22 +1696,38 @@ export const CLIENT_DOCUMENTS = `
     }
     if (start) start.addEventListener('click', function () { docStartUpload(); });
     if (dirStart) dirStart.addEventListener('click', function () { docStartDirectory(); });
-    if (ghConnect) ghConnect.addEventListener('click', function () { docConnectGithub(); });
+    if (ghVendor) ghVendor.addEventListener('change', function () {
+      docSyncGitVendorUi();
+      docClearGitError();
+    });
+    if (ghVerify) ghVerify.addEventListener('click', function () { docVerifyGitToken(); });
+    if (ghBrowse) ghBrowse.addEventListener('click', function () { docBrowseGitRepos(); });
+    if (ghConnect) ghConnect.addEventListener('click', function () { docConnectGit(); });
+    if (connPlugin) connPlugin.addEventListener('change', function () {
+      connRenderPlugin(connSelectedPlugin());
+      connSetStatus('idle');
+    });
+    if (connVerifyBtn) connVerifyBtn.addEventListener('click', function () { connVerify(); });
+    if (connConnectBtn) connConnectBtn.addEventListener('click', function () { connConnect(); });
     if (filter) filter.addEventListener('change', function () { loadDocuments(0); });
     if (tierFilter) tierFilter.addEventListener('change', function () { loadDocuments(0); });
     if (closeGaps) closeGaps.addEventListener('click', function () { docStartGapEnrichment(); });
     if (refresh) refresh.addEventListener('click', function () {
       loadDocuments(docOffset);
       loadDocsCoverage();
-      loadGithubConnections();
+      loadGitConnections();
+      loadConnectorSources();
     });
     if (search) search.addEventListener('input', function () {
       if (docSearchTimer) window.clearTimeout(docSearchTimer);
       docSearchTimer = window.setTimeout(function () { loadDocuments(0); }, 250);
     });
     docSelectedLabel();
+    docSyncGitVendorUi();
     loadDocuments(0);
     loadDocsCoverage();
-    loadGithubConnections();
+    loadGitConnections();
+    loadConnectorPlugins();
+    loadConnectorSources();
   }
 `;

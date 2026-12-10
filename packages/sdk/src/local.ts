@@ -14,14 +14,22 @@ import {
   CortexEngine,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
+  applyPageDelta,
+  compileSkillFromGraph,
+  createKnowledgePage,
   generateKeypair,
+  inspectPageFreshness,
+  listKnowledgePages,
+  loadKnowledgePage,
   reembedScopeVectors,
+  renderKnowledgePageMarkdown,
 } from "@mocaos/cortex-core";
 import type {
   ApprovalResult,
   BeliefInput,
   BeliefRecord,
   CommunitySearchResult,
+  CompiledSkillArtifact,
   CreateHandoffInput,
   CreateIntentInput,
   CreateScopeInput,
@@ -38,6 +46,8 @@ import type {
   GraphNeighborhoodResult,
   HandoffRecord,
   IntentRecord,
+  KnowledgePage,
+  KnowledgePageFreshness,
   MarkdownExportResult,
   PrincipalKeypair,
   RecallRequest,
@@ -48,6 +58,7 @@ import type {
   ScopeRecord,
   SyncBundle,
   SyncImportResult,
+  UpdateScopeInput,
   V1ImportOptions,
   V1ImportSummary,
   VerifyAuditResult,
@@ -61,9 +72,11 @@ import {
   SDK_VERSION,
   type AssertInput,
   type CommunitySearchOptions,
+  type CompileSkillRequest,
   type CortexClientInterface,
   type CortexHealth,
   type CortexProfile,
+  type CreatePageInput,
   type CuratorCredential,
   type DeleteDocumentOptions,
   type ForgetRequest,
@@ -72,6 +85,7 @@ import {
   type ListDocumentsOptions,
   type LocalCortexOptions,
   type LookupEntityOptions,
+  type PagePatchInput,
   type ProfileOptions,
   type RecallInput,
   type RecordInput,
@@ -353,6 +367,71 @@ export class LocalCortexClient implements CortexClientInterface {
 
   async createScope(input: CreateScopeInput, signer?: PrincipalKeypair): Promise<ScopeRecord> {
     return this.engine.createScope(input, this.signer(signer));
+  }
+
+  /**
+   * Patch one scope: name, thresholds, approval policy, allowed models/endpoints
+   * and the optional declarative `ontology` (`null` removes it).
+   */
+  async updateScope(
+    scopeId: string,
+    patch: UpdateScopeInput,
+    signer?: PrincipalKeypair,
+  ): Promise<ScopeRecord> {
+    return this.engine.updateScope(scopeId, patch, this.signer(signer));
+  }
+
+  // ---- knowledge pages & skill compiler ----
+
+  /** Every live knowledge page in a scope, reconstructed from active beliefs. */
+  async listPages(scopeId?: string): Promise<KnowledgePage[]> {
+    return listKnowledgePages(this.engine, scopeId ?? this.defaultScopeId);
+  }
+
+  /** Create one page from evidence-backed sections and render its Markdown. */
+  async createPage(input: CreatePageInput): Promise<{ page: KnowledgePage; markdown: string }> {
+    const { scopeId, ...rest } = input;
+    const page = await createKnowledgePage(this.engine, this.identity, {
+      ...rest,
+      scopeId: scopeId ?? this.defaultScopeId,
+    });
+    return { page, markdown: renderKnowledgePageMarkdown(page) };
+  }
+
+  /** Load one page (a pure function of the live graph) and render its Markdown. */
+  async getPage(
+    slug: string,
+    scopeId?: string,
+  ): Promise<{ page: KnowledgePage; markdown: string }> {
+    const page = loadKnowledgePage(this.engine, scopeId ?? this.defaultScopeId, slug);
+    return { page, markdown: renderKnowledgePageMarkdown(page) };
+  }
+
+  /** Apply structured delta ops to one page and render the new Markdown. */
+  async patchPage(
+    slug: string,
+    input: PagePatchInput,
+  ): Promise<{ page: KnowledgePage; markdown: string }> {
+    const page = await applyPageDelta(
+      this.engine,
+      this.identity,
+      input.scopeId ?? this.defaultScopeId,
+      slug,
+      input.ops,
+      input.reason !== undefined ? { reason: input.reason } : {},
+    );
+    return { page, markdown: renderKnowledgePageMarkdown(page) };
+  }
+
+  /** Freshness report for one page: stale sections and the ids responsible. */
+  async pageFreshness(slug: string, scopeId?: string): Promise<KnowledgePageFreshness> {
+    return inspectPageFreshness(this.engine, scopeId ?? this.defaultScopeId, slug);
+  }
+
+  /** Compile the scope's belief graph into a ready-to-write `SKILL.md` artifact. */
+  async compileSkill(options: CompileSkillRequest): Promise<CompiledSkillArtifact> {
+    const { scopeId, ...rest } = options;
+    return compileSkillFromGraph(this.engine, scopeId ?? this.defaultScopeId, rest);
   }
 
   // ---- watches ----

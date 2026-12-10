@@ -19,12 +19,16 @@ export type {
   BeliefRecord,
   CommunitySearchHit,
   CommunitySearchResult,
+  CompileSkillOptions,
+  CompiledSkillArtifact,
+  CompiledSkillFreshness,
   ContestedAlternative,
   CortexEngineOptions,
   CreateApiKeyInput,
   CreateApiKeyResult,
   CreateHandoffInput,
   CreateIntentInput,
+  CreateKnowledgePageInput,
   CreateScopeInput,
   CreateWatchInput,
   CreateWorkOrderInput,
@@ -55,7 +59,15 @@ export type {
   HandoffRecord,
   IntegrityLevel,
   IntentRecord,
+  KnowledgePage,
+  KnowledgePageFreshness,
+  KnowledgePageQuote,
+  KnowledgePageSection,
+  KnowledgePageSectionInput,
   MarkdownExportResult,
+  PageDeltaOp,
+  PageDeltaOptions,
+  PageSectionFreshnessReport,
   PrincipalKeypair,
   PrincipalKind,
   PrincipalRecord,
@@ -75,6 +87,7 @@ export type {
   ScopeDocumentsOptions,
   ScopeDocumentsResult,
   ScopeKind,
+  ScopeOntology,
   ScopePolicy,
   ScopeRecord,
   Standing,
@@ -82,6 +95,7 @@ export type {
   SyncImportResult,
   TombstoneRecord,
   UpdateApiKeyInput,
+  UpdateScopeInput,
   V1ImportOptions,
   V1ImportSummary,
   VerifyAuditResult,
@@ -112,6 +126,9 @@ import type {
   BeliefInput,
   BeliefRecord,
   CommunitySearchResult,
+  CompileSkillOptions,
+  CompiledSkillArtifact,
+  CreateKnowledgePageInput,
   CreateScopeInput,
   CreateWatchInput,
   CreateWorkOrderInput,
@@ -128,6 +145,9 @@ import type {
   GraphInspectResult,
   GraphNeighborhoodOptions,
   GraphNeighborhoodResult,
+  KnowledgePage,
+  KnowledgePageFreshness,
+  PageDeltaOp,
   PrincipalKeypair,
   PrincipalKind,
   RecallItem,
@@ -139,6 +159,7 @@ import type {
   ScopeDocumentsOptions,
   ScopeDocumentsResult,
   ScopeRecord,
+  UpdateScopeInput,
   VerifyAuditResult,
   WatchRecord,
   WhyNode,
@@ -440,6 +461,271 @@ export interface ConnectGithubSourceInput {
 /** Loose record for GitHub source responses (connections are daemon-shaped). */
 export type GithubSourceRecord = Record<string, unknown>;
 
+// ---------------------------------------------------------------------------
+// Multi-forge git sources (Wave 31)
+// ---------------------------------------------------------------------------
+
+/** Git forge vendor Cortex can connect: GitHub, GitLab or Gitea. */
+export type GitForgeVendor = "github" | "gitlab" | "gitea";
+
+/** Lifecycle state of one configured repository connection. */
+export type GitSourceStatus = "idle" | "syncing" | "ok" | "error";
+
+/** A repository the token can reach, normalised across the three forges. */
+export interface GitRepoRef {
+  owner: string;
+  name: string;
+  fullName: string;
+  defaultBranch?: string | null;
+  isPrivate: boolean;
+  webUrl?: string | null;
+  cloneUrl: string;
+}
+
+/** Body for `CortexHttpClient.verifyGitSource()`. */
+export interface GitVerifyInput {
+  vendor: GitForgeVendor;
+  /** PAT sent only to the forge, never persisted by the SDK. */
+  token?: string;
+  /** Self-hosted forge origin, e.g. `https://git.example.org`. */
+  baseUrl?: string;
+}
+
+/** `POST /v1/sources/git/verify` — credential check (403 least-privilege is valid). */
+export interface GitVerifyResult {
+  valid: boolean;
+  login?: string | null;
+  message?: string;
+}
+
+/** Body for `CortexHttpClient.browseGitRepos()`. */
+export interface GitBrowseInput {
+  vendor: GitForgeVendor;
+  token?: string;
+  baseUrl?: string;
+  /** 1-based page, forges that paginate. */
+  page?: number;
+}
+
+/** `POST /v1/sources/git/browse` — repositories the token can reach. */
+export interface GitBrowseResult {
+  vendor: GitForgeVendor;
+  repos: GitRepoRef[];
+  page?: number;
+  hasMore?: boolean;
+}
+
+/**
+ * A configured repository connection as seen by callers.
+ *
+ * The decrypted token and its ciphertext columns are deliberately absent: only
+ * `hasToken` and the optional `tokenLast4` hint leak that a credential exists.
+ */
+export interface GitSourceRecord {
+  id: string;
+  scopeId: string;
+  name: string;
+  vendor: GitForgeVendor;
+  repoUrl: string;
+  baseUrl?: string;
+  branch: string;
+  globs: string[];
+  hasToken: boolean;
+  tokenLast4?: string;
+  wikiEnabled: boolean;
+  autoSyncMinutes: number;
+  consecutiveFailures: number;
+  nextSyncDue?: number;
+  lastCommitSha?: string;
+  lastSyncedAt?: number;
+  lastStatus: GitSourceStatus;
+  lastError?: string;
+  documentCount: number;
+  createdAt: number;
+}
+
+/** Body for `CortexHttpClient.connectGitSource()`. */
+export interface ConnectGitSourceInput {
+  scopeId?: string;
+  name?: string;
+  repoUrl: string;
+  /** Omitted → the daemon auto-detects the vendor from `repoUrl`/`baseUrl`. */
+  vendor?: GitForgeVendor;
+  baseUrl?: string;
+  branch?: string;
+  globs?: string[];
+  token?: string;
+  autoSyncMinutes?: number;
+  wikiEnabled?: boolean;
+  allowLocalRepo?: boolean;
+}
+
+/** PATCH body for `CortexHttpClient.updateGitSource()`. */
+export interface UpdateGitSourceInput {
+  name?: string;
+  branch?: string;
+  globs?: string[];
+  /** `null` clears the stored token; `undefined` leaves it untouched. */
+  token?: string | null;
+  autoSyncMinutes?: number;
+  /** `null` clears the forge origin. */
+  baseUrl?: string | null;
+  wikiEnabled?: boolean;
+}
+
+/** `POST /v1/sources/git/:id/sync` — one incremental sync result. */
+export interface GitSourceSyncResponse {
+  success?: boolean;
+  connectionId: string;
+  scopeId: string;
+  commitSha?: string;
+  filesScanned: number;
+  filesIngested: number;
+  filesSkipped: number;
+  filesForgotten: number;
+  evidenceCount: number;
+  wikiPagesIngested?: number;
+  elapsedMs: number;
+}
+
+/** `POST /v1/sources/git/:id/abort` — the in-flight sync was terminated. */
+export interface GitSourceAbortResponse {
+  aborted: boolean;
+  connectionId?: string;
+  status?: GitSourceStatus;
+  message?: string;
+}
+
+/** `DELETE /v1/sources/{git,connectors}/:id` — deletion (and optional purge) result. */
+export interface DeleteSourceResponse {
+  deleted: boolean;
+  /** Evidence chunks purged alongside the connection (`purgeDocuments=true`). */
+  purgedEvidenceCount?: number;
+  /** Compatibility alias for `purgedEvidenceCount`; both carry the real count. */
+  purgedDocuments?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Connector plugins (Wave 31)
+// ---------------------------------------------------------------------------
+
+/** One field of a connector plugin's configuration form. */
+export interface ConnectorFieldSpec {
+  key: string;
+  label: string;
+  type: "text" | "url" | "secret" | "number" | "boolean" | "csv";
+  required?: boolean;
+  placeholder?: string;
+  description?: string;
+  defaultValue?: string | number | boolean;
+}
+
+/** Plugin metadata returned by `GET /v1/connectors`. */
+export interface ConnectorPluginDescriptor {
+  id: string;
+  label: string;
+  description: string;
+  configSchema: readonly ConnectorFieldSpec[];
+}
+
+/** Lifecycle state of one configured connector source. */
+export type ConnectorStatus = "idle" | "syncing" | "ok" | "error";
+
+/**
+ * A configured connector source as seen by callers.
+ *
+ * Plaintext secrets are absent: only `hasSecrets` and the secret *key names*
+ * leak that a credential exists.
+ */
+export interface ConnectorSourceRecord {
+  id: string;
+  pluginId: string;
+  scopeId: string;
+  name: string;
+  config: Record<string, unknown>;
+  hasSecrets: boolean;
+  secretKeys: string[];
+  autoSyncMinutes: number;
+  lastSyncedAt?: number;
+  lastStatus: ConnectorStatus;
+  lastError?: string;
+  consecutiveFailures: number;
+  nextSyncDue?: number;
+  documentCount: number;
+  createdAt: number;
+}
+
+/** Body for `CortexHttpClient.connectConnectorSource()`. */
+export interface CreateConnectorSourceInput {
+  scopeId?: string;
+  pluginId: string;
+  name: string;
+  config: Record<string, unknown>;
+  secrets?: Record<string, string>;
+  autoSyncMinutes?: number;
+}
+
+/** PATCH body for `CortexHttpClient.updateConnectorSource()`. */
+export interface UpdateConnectorSourceInput {
+  name?: string;
+  config?: Record<string, unknown>;
+  /** `null` clears the stored secrets; `undefined` leaves them untouched. */
+  secrets?: Record<string, string> | null;
+  autoSyncMinutes?: number;
+}
+
+/** Body for `CortexHttpClient.verifyConnector()`. */
+export interface ConnectorVerifyInput {
+  config: Record<string, unknown>;
+  secrets?: Record<string, string>;
+}
+
+/** `POST /v1/connectors/:pluginId/verify` — one cheap authenticated read. */
+export interface ConnectorVerifyResult {
+  ok: boolean;
+  message: string;
+  statusCode?: number;
+}
+
+/** `POST /v1/sources/connectors/:id/sync` — one connector delta sync result. */
+export interface ConnectorSourceSyncResponse {
+  success?: boolean;
+  sourceId: string;
+  pluginId: string;
+  scopeId: string;
+  itemsUpserted: number;
+  itemsSkipped: number;
+  itemsDeleted: number;
+  evidenceCount: number;
+  elapsedMs: number;
+}
+
+/** `POST /v1/sources/connectors/:id/abort` — the in-flight sync was terminated. */
+export interface ConnectorSourceAbortResponse {
+  aborted: boolean;
+  sourceId?: string;
+  status?: ConnectorStatus;
+  message?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Knowledge pages & skill compiler requests (Wave 31 live wiring)
+// ---------------------------------------------------------------------------
+
+/** `createPage()` input: the caller's scope falls back to the client default. */
+export type CreatePageInput = Omit<CreateKnowledgePageInput, "scopeId"> & { scopeId?: string };
+
+/** `patchPage()` input: structured delta ops applied to the page manifest. */
+export interface PagePatchInput {
+  scopeId?: string;
+  ops: PageDeltaOp[];
+  reason?: string;
+}
+
+/** `compileSkill()` input: `CompileSkillOptions` plus the client's scope. */
+export type CompileSkillRequest = CompileSkillOptions & { scopeId?: string };
+
+
 /** Lifecycle state of a background daemon job. */
 export type BackgroundJobStatus = "running" | "completed" | "failed";
 
@@ -633,6 +919,27 @@ export interface CortexClientInterface {
 
   listScopes(): Promise<ScopeRecord[]>;
   createScope(input: CreateScopeInput, signer?: PrincipalKeypair): Promise<ScopeRecord>;
+  /**
+   * Patch one scope (name, thresholds, approvals, allowed models/endpoints and
+   * the optional declarative `ontology`). Optional on the shared surface so a
+   * third-party mock keeps compiling.
+   */
+  updateScope?(scopeId: string, patch: UpdateScopeInput, signer?: PrincipalKeypair): Promise<ScopeRecord>;
+
+  // ---- knowledge pages & skill compiler (optional on the shared surface) ----
+
+  /** Every live knowledge page in a scope. */
+  listPages?(scopeId?: string): Promise<KnowledgePage[]>;
+  /** Create one page plus its rendered Markdown. */
+  createPage?(input: CreatePageInput): Promise<{ page: KnowledgePage; markdown: string }>;
+  /** Load one page (reconstructed from live beliefs) plus its Markdown. */
+  getPage?(slug: string, scopeId?: string): Promise<{ page: KnowledgePage; markdown: string }>;
+  /** Apply structured delta ops to one page plus its rendered Markdown. */
+  patchPage?(slug: string, input: PagePatchInput): Promise<{ page: KnowledgePage; markdown: string }>;
+  /** Freshness report for one page, never a page read. */
+  pageFreshness?(slug: string, scopeId?: string): Promise<KnowledgePageFreshness>;
+  /** Compile the scope's belief graph into a ready-to-write `SKILL.md` artifact. */
+  compileSkill?(options: CompileSkillRequest): Promise<CompiledSkillArtifact>;
 
   createWatch(input: WatchInput, signer?: PrincipalKeypair): Promise<WatchRecord>;
   listWatches(scopeId?: string): Promise<WatchRecord[]>;

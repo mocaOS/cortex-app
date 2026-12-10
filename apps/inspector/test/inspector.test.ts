@@ -100,7 +100,11 @@ describe("renderInspectorHtml", () => {
       "/v1/recall",
       "/v1/scopes",
       "/v1/documents",
-      "/v1/sources/github",
+      "/v1/sources/git",
+      "/v1/sources/git/verify",
+      "/v1/sources/git/browse",
+      "/v1/connectors",
+      "/v1/sources/connectors",
       "/v1/graph/core",
       "/v1/graph/neighborhood",
       "/v1/graph/entity",
@@ -232,6 +236,33 @@ describe("renderInspectorHtml", () => {
     expect(nonce).not.toContain("script-src");
     expect(nonce.length).toBeGreaterThan(10);
     expect(html).not.toContain("script-src *");
+  });
+
+  test("the /ui never leaks internal wave jargon", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-no-wave-jargon" });
+    expect(html).not.toContain("Wave ");
+    expect(html).not.toContain("WAVE ");
+    expect(INSPECTOR_CLIENT_JS).not.toContain("Wave ");
+    expect(INSPECTOR_CLIENT_JS).not.toContain("WAVE ");
+    // Clean product copy replaces the internal release name.
+    expect(html).toContain('title="Zero-oracle confidence router"');
+    expect(html).toContain(">Evidence Engineering</h2>");
+    expect(INSPECTOR_CLIENT_JS).toContain("CONFIDENCE ROUTER & TRAVERSAL");
+    expect(INSPECTOR_CLIENT_JS).toContain(
+      "Evidence-engineering counters are read from GET /health",
+    );
+    expect(html).toContain("No retrieval telemetry yet — run a recall or the audit.");
+    expect(INSPECTOR_CLIENT_JS).toContain("Confidence router enabled · default τ=");
+  });
+
+  test("returning to the Documents view refreshes forge and connector state", () => {
+    expect(CLIENT_CORE).toContain(
+      "if (typeof loadGitConnections === 'function') loadGitConnections();",
+    );
+    expect(CLIENT_CORE).toContain(
+      "if (typeof loadConnectorSources === 'function') loadConnectorSources();",
+    );
+    expect(INSPECTOR_CLIENT_JS).toContain("function loadGithubConnections()");
   });
 
   test("creates unique nonces when none is supplied", () => {
@@ -822,6 +853,128 @@ describe("Tier D enrichment UX", () => {
     expect(INSPECTOR_CLIENT_JS).toContain("&enrichment=");
     expect(INSPECTOR_CLIENT_JS).toContain("'PARTIAL '");
     expect(INSPECTOR_CLIENT_JS).toContain("CORTEX_INGEST_MODEL to enable Tier D LLM enrichment");
+  });
+
+  test("the Documents view ships a multi-forge Git panel with scope hints, browse and abort", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-docs-git" });
+    for (const id of [
+      "gh-vendor",
+      "gh-base-url-wrap",
+      "gh-base-url",
+      "gh-scope-hint",
+      "gh-repo-url",
+      "gh-branch",
+      "gh-globs",
+      "gh-token",
+      "gh-interval",
+      "gh-wiki-enabled",
+      "gh-verify-btn",
+      "gh-verify-status",
+      "gh-browse-btn",
+      "gh-browse-list",
+      "gh-error-notice",
+      "gh-connect-btn",
+      "gh-list",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    expect(html).toContain("Git repositories (GitHub · GitLab · Gitea)");
+    for (const vendor of ["github", "gitlab", "gitea"]) {
+      expect(html).toContain(`<option value="${vendor}">`);
+    }
+    expect(html).toContain("Instance URL (optional)");
+    expect(html).toContain('placeholder="Auto (default branch)"');
+    expect(html).toContain("Include wiki");
+    expect(html).toContain("Test token");
+    expect(html).toContain("Browse repos");
+    // Source filter gains the new forges and the first connector plugin.
+    for (const source of ["gitlab", "gitea", "paperless-ngx"]) {
+      expect(html).toContain(`<option value="${source}">`);
+    }
+    for (const fragment of [
+      "DOC_GIT_SCOPE_HINTS",
+      "docGitVendor",
+      "docSyncGitVendorUi",
+      "docExplainGitError",
+      "docPickGitRepo",
+      "docAbortGit",
+      "Token accepted",
+      "Raw provider response",
+      "/v1/sources/git/verify",
+      "/v1/sources/git/browse",
+      "'/abort'",
+    ]) {
+      expect(INSPECTOR_CLIENT_JS).toContain(fragment);
+    }
+    // Least-privilege tokens that cannot read /user are still accepted.
+    expect(INSPECTOR_CLIENT_JS).toContain("data.login ? ' · ' + String(data.login) : ''");
+  });
+
+  test("the Documents view ships a schema-driven connectors panel", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-docs-connectors" });
+    for (const id of [
+      "connectors-panel",
+      "conn-plugin",
+      "conn-plugin-desc",
+      "conn-name",
+      "conn-interval",
+      "conn-fields",
+      "conn-verify-btn",
+      "conn-verify-status",
+      "conn-connect-btn",
+      "conn-list",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    expect(html).toContain("Connectors (Paperless-ngx &amp; Plugins)");
+    for (const fragment of [
+      "/v1/connectors",
+      "/v1/sources/connectors",
+      "loadConnectorPlugins",
+      "loadConnectorSources",
+      "connRenderFields",
+      "connCollect",
+      "connVerify",
+      "connConnect",
+      "connAbort",
+      "configSchema",
+      "type === 'secret' ? 'password'",
+      "type === 'boolean' ? 'checkbox' : 'text'",
+      "value.split(',')",
+      "Connectors unavailable on this daemon",
+    ]) {
+      expect(INSPECTOR_CLIENT_JS).toContain(fragment);
+    }
+  });
+
+  test("plain-language forge errors name the exact minimum scopes and keep raw detail", () => {
+    const docs = evalClientModule<{
+      docExplainGitError(raw: unknown): { title: string; fix: string; raw: string };
+    }>(CLIENT_DOCUMENTS, ["docExplainGitError"]);
+
+    const granular = docs.docExplainGitError(
+      '{"message":"403 insufficient_granular_scope"}',
+    );
+    expect(granular.title.toLowerCase()).toContain("scope");
+    expect(granular.fix).toContain("read_api + read_repository");
+    expect(granular.fix).toContain("read_user is not needed");
+    expect(granular.fix).toContain("Code: Download");
+    expect(granular.raw).toContain("insufficient_granular_scope");
+
+    const rejected = docs.docExplainGitError("HTTP 401 Bad credentials");
+    expect(rejected.title).toContain("rejected");
+
+    const hidden = docs.docExplainGitError("404 repository not found");
+    expect(hidden.title.toLowerCase()).toContain("not found");
+
+    const offline = docs.docExplainGitError("could not resolve host git.example.org");
+    expect(offline.title.toLowerCase()).toContain("unreachable");
+
+    // The operator-facing notice expands raw provider text via createElement.
+    expect(CLIENT_DOCUMENTS).not.toContain(".innerHTML");
+    expect(CLIENT_DOCUMENTS).toContain("'Raw provider response'");
+    expect(CLIENT_DOCUMENTS).toContain("el('details', 'details notice__raw')");
+    expect(CLIENT_DOCUMENTS).toContain("el('pre', 'notice__pre'");
   });
 
   test("Close Tier D gaps and per-row Enrich post the documented /v1/enrich body", async () => {

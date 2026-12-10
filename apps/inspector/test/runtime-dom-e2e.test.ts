@@ -1950,7 +1950,156 @@ describe("graph explorer", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 8. No uncaught exception may have leaked from any flow
+// 8. Documents view — multi-forge Git & connector plugins
+// ---------------------------------------------------------------------------
+
+describe("Documents view — multi-forge Git & connector plugins live DOM E2E", () => {
+  test("drives the shipped Documents view against the live daemon: forges, scope hints and connector plugins", async () => {
+    harness.byId("tab-documents").click();
+    await harness.settle(8, 15);
+
+    // The real client routed to the Documents panel.
+    expect(harness.byId("view-documents").hidden).toBe(false);
+    expect(harness.byId("tab-documents").getAttribute("aria-selected")).toBe("true");
+
+    // ---- 1. the static Git + connector surfaces exist, clean and populated ----
+    const vendor = harness.byId("gh-vendor");
+    const baseWrap = harness.byId("gh-base-url-wrap");
+    const scopeHint = harness.byId("gh-scope-hint");
+    const wiki = harness.byId("gh-wiki-enabled");
+    const verifyBtn = harness.byId("gh-verify-btn");
+    const browseBtn = harness.byId("gh-browse-btn");
+
+    expect(vendor.localName).toBe("select");
+    expect(vendor.querySelectorAll("option").map((option) => option.value)).toEqual([
+      "github",
+      "gitlab",
+      "gitea",
+    ]);
+
+    // The instance URL stays visible for every forge (GitHub Enterprise too).
+    expect(baseWrap.hidden).toBe(false);
+    expect(baseWrap.hasAttribute("hidden")).toBe(false);
+
+    // Boot leaves the GitHub least-privilege hint painted, not an empty node.
+    expect(scopeHint.textContent.length).toBeGreaterThan(20);
+    expect(scopeHint.textContent).toContain("Contents (Read-only)");
+
+    expect(wiki.getAttribute("type")).toBe("checkbox");
+    expect(verifyBtn.localName).toBe("button");
+    expect(verifyBtn.disabled).toBe(false);
+    expect(browseBtn.localName).toBe("button");
+    expect(browseBtn.disabled).toBe(false);
+
+    const pluginSelect = harness.byId("conn-plugin");
+    const connFields = harness.byId("conn-fields");
+    const connList = harness.byId("conn-list");
+    expect(pluginSelect.localName).toBe("select");
+    expect(connList.textContent).not.toContain("LOADING CONNECTORS");
+    expect(connList.textContent).not.toContain("CONNECTORS UNAVAILABLE");
+    expect(connList.textContent.trim().length).toBeGreaterThan(0);
+
+    // ---- 2. GET /v1/connectors drives the plugin list + configSchema form ----
+    const live = (await (
+      await globalThis.fetch(`${harness.baseUrl}/v1/connectors`)
+    ).json()) as JsonRecord;
+    const livePlugins = live["plugins"] as JsonRecord[];
+    expect(Array.isArray(livePlugins)).toBe(true);
+    const paperless = livePlugins.find((plugin) => plugin["id"] === "paperless-ngx");
+    if (!paperless) throw new Error("/v1/connectors did not advertise paperless-ngx");
+    const schema = paperless["configSchema"] as JsonRecord[];
+    expect(schema.length).toBeGreaterThanOrEqual(3);
+    const schemaKeys = schema.map((spec) => String(spec["key"] ?? ""));
+    expect(schemaKeys).toEqual(expect.arrayContaining(["baseUrl", "token", "tagIds"]));
+
+    // The <select> mirrors the live plugin catalogue exactly.
+    expect(pluginSelect.disabled).toBe(false);
+    expect(pluginSelect.querySelectorAll("option").map((option) => option.value)).toEqual(
+      livePlugins.map((plugin) => String(plugin["id"] ?? "")),
+    );
+    expect(pluginSelect.value).toBe("paperless-ngx");
+
+    // configSchema is the only source of form fields: every live spec rendered.
+    const renderedFields = connFields.querySelectorAll("label.field");
+    expect(renderedFields.length).toBe(schema.length);
+    const fieldByLabel = (needle: string): ShimNode => {
+      const match = renderedFields.find((label) => label.textContent.includes(needle));
+      if (!match) throw new Error(`connector form is missing the "${needle}" field`);
+      return match;
+    };
+    for (const spec of schema) {
+      const key = String(spec["key"] ?? "");
+      const label = String(spec["label"] ?? key);
+      expect(fieldByLabel(label).querySelector("input")).not.toBeNull();
+    }
+    const baseField = fieldByLabel("Paperless-ngx URL").querySelector("input");
+    expect(baseField?.getAttribute("placeholder")).toBe("https://paperless.example.org");
+    expect(baseField?.type).toBe("text");
+    const tokenField = fieldByLabel("API token").querySelector("input");
+    expect(tokenField?.type).toBe("password");
+    const tagsField = fieldByLabel("Only these tags").querySelector("input");
+    expect(tagsField?.getAttribute("placeholder")).toBe("12, 34");
+
+    // ---- 3. vendor switching rewrites the least-privilege scope hint live ----
+    const panel = harness.byId("view-documents");
+    const repoInput = harness.byId("gh-repo-url");
+    const forgeSteps = [
+      {
+        vendor: "github",
+        hint: "Contents (Read-only)",
+        placeholder: "https://github.com/owner/repo",
+      },
+      {
+        vendor: "gitlab",
+        hint: "read_api + read_repository",
+        placeholder: "https://gitlab.com/group/subgroup/project",
+      },
+      {
+        vendor: "gitea",
+        hint: "Repository: Read",
+        placeholder: "https://gitea.example.org/owner/repo",
+      },
+    ];
+    for (const step of forgeSteps) {
+      vendor.value = step.vendor;
+      harness.emit(vendor, "change");
+      await harness.settle(3, 10);
+      expect(scopeHint.textContent).toContain(step.hint);
+      expect(repoInput.getAttribute("placeholder")).toBe(step.placeholder);
+      expect(panel.getAttribute("data-git-vendor")).toBe(step.vendor);
+      // The instance URL field never hides on a forge switch.
+      expect(baseWrap.hidden).toBe(false);
+      expect(baseWrap.hasAttribute("hidden")).toBe(false);
+    }
+
+    // Least-privilege tokens: GitLab/Gitea must say read_user/read:user is not needed.
+    vendor.value = "gitlab";
+    harness.emit(vendor, "change");
+    await harness.settle(2, 10);
+    expect(scopeHint.textContent).toContain("read_user not needed");
+    expect(scopeHint.textContent).toContain("read_api + read_repository");
+
+    vendor.value = "gitea";
+    harness.emit(vendor, "change");
+    await harness.settle(2, 10);
+    expect(scopeHint.textContent).toContain("read:user not needed");
+    expect(scopeHint.textContent).toContain("Repository: Read");
+
+    // ---- 4. zero uncaught errors / unhandled rejections from the whole flow ----
+    await harness.settle(4, 10);
+    const described = harness.errors.map((error) =>
+      error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+    );
+    expect(described).toEqual([]);
+
+    // ---- 5. no user-visible "Wave " / "WAVE " leakage in the rendered /ui ----
+    expect(harness.html).not.toContain("Wave ");
+    expect(harness.html).not.toContain("WAVE ");
+  }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// 9. No uncaught exception may have leaked from any flow
 // ---------------------------------------------------------------------------
 
 describe("runtime hygiene", () => {

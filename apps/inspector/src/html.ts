@@ -141,7 +141,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta name="color-scheme" content="dark" />
-<meta name="description" content="Cortex Inspector — upload documents, connect GitHub repositories, explore the connected knowledge graph, mint scoped API keys and audit the signed evidence chain." />
+<meta name="description" content="Cortex Inspector — upload documents, connect Git repositories (GitHub, GitLab, Gitea) and plugins, explore the connected knowledge graph, mint scoped API keys and audit the signed evidence chain." />
 <title>${title}</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -211,7 +211,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
         <span class="light__tag" id="light-llm-mode" hidden></span>
       </span>
     </button>
-    <span id="stack-router-badge" class="pill muted" title="Wave 28 zero-oracle confidence router">Router: —</span>
+    <span id="stack-router-badge" class="pill muted" title="Zero-oracle confidence router">Router: —</span>
     <div class="status" id="status-pill" data-state="idle" role="status" aria-live="polite">
       <span class="status__dot" aria-hidden="true"></span>
       <span id="status-label">Connecting…</span>
@@ -245,7 +245,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     <div class="view__head">
       <div>
         <h2 class="view__title">Documents</h2>
-        <p class="view__sub">Upload files or connect a GitHub repository to populate your knowledge graph.</p>
+        <p class="view__sub">Upload files, connect a Git repository (GitHub · GitLab · Gitea) or attach a connector to populate your knowledge graph.</p>
       </div>
     </div>
 
@@ -294,10 +294,25 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
 
       <section class="panel" aria-labelledby="gh-title">
         <div class="panel__head">
-          <h2 class="panel__title" id="gh-title">GitHub repositories</h2>
+          <h2 class="panel__title" id="gh-title">Git repositories (GitHub · GitLab · Gitea)</h2>
           <span class="badge badge--type">Auto-ingest</span>
         </div>
         <div class="panel__body">
+          <div class="toolbar">
+            <label class="field" style="flex:0 1 150px">
+              <span class="field__label">Forge</span>
+              <select id="gh-vendor" class="input">
+                <option value="github">GitHub</option>
+                <option value="gitlab">GitLab</option>
+                <option value="gitea">Gitea</option>
+              </select>
+            </label>
+            <label class="field" id="gh-base-url-wrap" style="flex:1 1 220px">
+              <span class="field__label">Instance URL (optional)</span>
+              <input id="gh-base-url" class="input input--mono" placeholder="https://github.example.org (optional — leave blank for github.com)" autocomplete="off" spellcheck="false" />
+            </label>
+          </div>
+          <p class="scope-hint" id="gh-scope-hint" role="note">Fine-grained: Contents (Read-only) + Metadata (Read-only). Wikis need classic repo scope.</p>
           <label class="field">
             <span class="field__label">Repository URL</span>
             <input id="gh-repo-url" class="input" placeholder="https://github.com/owner/repo" autocomplete="off" spellcheck="false" />
@@ -305,7 +320,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
           <div class="toolbar">
             <label class="field" style="flex:1 1 120px">
               <span class="field__label">Branch</span>
-              <input id="gh-branch" class="input input--mono" value="main" autocomplete="off" spellcheck="false" />
+              <input id="gh-branch" class="input input--mono" placeholder="Auto (default branch)" autocomplete="off" spellcheck="false" />
             </label>
             <label class="field" style="flex:1 1 160px">
               <span class="field__label">Auto-sync</span>
@@ -326,13 +341,66 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
             <span class="field__label">Personal access token (optional)</span>
             <input id="gh-token" class="input input--mono" type="password" autocomplete="off" spellcheck="false" placeholder="ghp_… · stored encrypted" />
           </label>
+          <label class="switch switch--sm">
+            <input id="gh-wiki-enabled" type="checkbox" />
+            <span class="switch__track" aria-hidden="true"></span>
+            <span class="switch__label">Include wiki</span>
+          </label>
           <div class="toolbar">
+            <button class="btn" type="button" id="gh-verify-btn">Test token</button>
+            <button class="btn" type="button" id="gh-browse-btn">Browse repos</button>
             <button class="btn btn--accent" type="button" id="gh-connect-btn">Connect repository</button>
           </div>
+          <div class="notice" id="gh-verify-status" data-state="idle" role="status" aria-live="polite" hidden></div>
+          <div class="notice notice--error" id="gh-error-notice" data-state="idle" role="alert" hidden></div>
+          <div class="gh-browse-list" id="gh-browse-list"></div>
           <div class="gh-list" id="gh-list"></div>
         </div>
       </section>
     </div>
+
+    <section class="panel" id="connectors-panel" aria-labelledby="connectors-title">
+      <div class="panel__head">
+        <h2 class="panel__title" id="connectors-title">Connectors (Paperless-ngx &amp; Plugins)</h2>
+        <span class="badge badge--type">Opt-in</span>
+      </div>
+      <div class="panel__body">
+        <div class="connectors-grid">
+          <div class="connector-form">
+            <label class="field">
+              <span class="field__label">Plugin</span>
+              <select id="conn-plugin" class="input">
+                <option value="">No connector plugins on this daemon</option>
+              </select>
+            </label>
+            <p class="small muted" id="conn-plugin-desc">Connector plugins are discovered from the daemon — nothing is loaded until one is configured.</p>
+            <div class="toolbar">
+              <label class="field" style="flex:1 1 180px">
+                <span class="field__label">Connection name</span>
+                <input id="conn-name" class="input" placeholder="Paperless-ngx" autocomplete="off" spellcheck="false" />
+              </label>
+              <label class="field" style="flex:0 1 180px">
+                <span class="field__label">Auto-sync</span>
+                <select id="conn-interval" class="input">
+                  <option value="0">Manual only</option>
+                  <option value="15">Every 15 minutes</option>
+                  <option value="60">Every hour</option>
+                  <option value="360">Every 6 hours</option>
+                  <option value="1440">Every day</option>
+                </select>
+              </label>
+            </div>
+            <div class="conn-fields" id="conn-fields"></div>
+            <div class="toolbar">
+              <button class="btn" type="button" id="conn-verify-btn">Test connection</button>
+              <button class="btn btn--accent" type="button" id="conn-connect-btn">Connect</button>
+            </div>
+            <div class="notice" id="conn-verify-status" data-state="idle" role="status" aria-live="polite" hidden></div>
+          </div>
+          <div class="connector-list" id="conn-list"></div>
+        </div>
+      </div>
+    </section>
 
     <section class="panel" aria-labelledby="docs-list-title">
       <div class="panel__head">
@@ -368,6 +436,9 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
               <option value="all">All sources</option>
               <option value="upload">Uploads</option>
               <option value="github">GitHub</option>
+              <option value="gitlab">GitLab</option>
+              <option value="gitea">Gitea</option>
+              <option value="paperless-ngx">Paperless-ngx</option>
               <option value="api">API</option>
             </select>
           </label>
@@ -706,7 +777,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
 
       <section class="panel" id="wave28-telemetry-card" aria-labelledby="wave28-telemetry-title">
         <div class="panel__head">
-          <h2 class="panel__title" id="wave28-telemetry-title">Evidence Engineering (Wave 28)</h2>
+          <h2 class="panel__title" id="wave28-telemetry-title">Evidence Engineering</h2>
           <span class="badge badge--type">router · mentions · gains</span>
         </div>
         <div class="panel__body">

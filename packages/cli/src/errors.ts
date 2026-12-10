@@ -7,12 +7,25 @@
  */
 
 import { CortexError } from "@mocaos/cortex-core";
+import { GitForgeError } from "@mocaos/cortex-feeders";
+
+/** Plain-language forge diagnosis attached to a failure (`explainGitError`). */
+export interface ExplainedError {
+  title: string;
+  fix: string;
+  raw: string;
+}
 
 export interface ErrorEnvelope {
   success: false;
   error: string;
   code: string;
   details?: Record<string, unknown>;
+  /**
+   * Present when the failure came from a git forge (or carried a pre-computed
+   * diagnosis): a one-line title, a concrete fix and the scrubbed raw detail.
+   */
+  explained?: ExplainedError;
 }
 
 /** Caller error (bad flags, unknown subcommand). Exit code 2 on the CLI. */
@@ -50,13 +63,63 @@ export function errorDetails(error: unknown): Record<string, unknown> | undefine
   return isCortexError(error) ? error.details : undefined;
 }
 
+function isExplained(value: unknown): value is ExplainedError {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Partial<ExplainedError>;
+  return (
+    typeof candidate.title === "string" &&
+    typeof candidate.fix === "string" &&
+    typeof candidate.raw === "string"
+  );
+}
+
+/**
+ * Remove every credential shape a forge diagnosis could echo: `Authorization`
+ * headers, bare bearer/token credentials, query-string tokens and URL userinfo.
+ */
+function scrubExplainedText(text: string): string {
+  return String(text ?? "")
+    .replace(/(authorization:\s*(?:basic|bearer|token)\s+)[^\s"',;]+/gi, "$1***")
+    .replace(/(\bbearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1***")
+    .replace(/(\btoken\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1***")
+    .replace(/([?&](?:access_)?token=)[^&\s]+/gi, "$1***")
+    .replace(/(https?:\/\/)[^/@\s]+@/gi, "$1");
+}
+
+function sanitizeExplained(explained: ExplainedError): ExplainedError {
+  return {
+    title: scrubExplainedText(explained.title),
+    fix: scrubExplainedText(explained.fix),
+    raw: scrubExplainedText(explained.raw),
+  };
+}
+
+/**
+ * The forge diagnosis carried by a failure, if any.
+ *
+ * A `GitForgeError` always carries one; a plain error may carry it directly or
+ * inside `details.explained` (for example a scrubbed `git_sync_failed` that the
+ * daemon re-raises). The text is scrubbed again here so no token can travel
+ * through an envelope.
+ */
+export function explainedError(error: unknown): ExplainedError | undefined {
+  if (error instanceof GitForgeError) return sanitizeExplained(error.explained);
+  const direct = (error as { explained?: unknown } | null | undefined)?.explained;
+  if (isExplained(direct)) return sanitizeExplained(direct);
+  const fromDetails = errorDetails(error)?.["explained"];
+  if (isExplained(fromDetails)) return sanitizeExplained(fromDetails);
+  return undefined;
+}
+
 export function toErrorEnvelope(error: unknown): ErrorEnvelope {
   const details = errorDetails(error);
+  const explained = explainedError(error);
   return {
     success: false,
     error: errorMessage(error),
     code: errorCode(error),
     ...(details ? { details } : {}),
+    ...(explained ? { explained } : {}),
   };
 }
 
@@ -66,10 +129,36 @@ export function httpStatusForCode(code: string): number {
   if (code === "forbidden" || code === "insufficient_role" || code === "scope_forbidden") {
     return 403;
   }
+  // A rejected upstream forge PAT is a *credential* failure, never a session
+  // logout: the browser/session caller keeps the 403 and re-enters the token.
+  if (code === "forge_auth_failed") return 403;
   if (code === "payload_too_large") return 413;
   if (code === "method_not_allowed") return 405;
   if (code === "not_found") return 404;
   if (code === "internal_error") return 500;
+  // Upstream forges/connectors answered, but with a server-side failure.
+  if (
+    code === "git_sync_failed" ||
+    code === "connector_sync_failed" ||
+    code === "forge_unreachable"
+  ) {
+    return 502;
+  }
+  if (code === "conflict" || code === "git_sync_conflict" || code === "aborted") return 409;
+  // Knowledge-page and compiled-skill contract violations are caller errors.
+  if (
+    code === "page.cyclic_or_nested_page" ||
+    code === "page.invalid_slug" ||
+    code === "page.invalid_section" ||
+    code === "page.empty_sections" ||
+    code === "skill.invalid_name" ||
+    code === "skill.invalid_version" ||
+    code === "skill.invalid_description" ||
+    code === "skill.invalid_category"
+  ) {
+    return 400;
+  }
+  if (code === "page.not_found" || code === "skill.scope_not_found") return 404;
   if (/^(invalid_|invalid_request$|invalid_json$)/u.test(code)) return 400;
   if (/\.(invalid|invalid_[a-z_]+|empty|empty_[a-z_]+|no_target|no_scope|invalid_name)$/u.test(code)) {
     return 400;

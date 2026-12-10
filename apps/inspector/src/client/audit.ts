@@ -230,7 +230,7 @@ export const CLIENT_AUDIT = `
   }
 
   /**
-   * Wave 28 counters inside Audit & Sync. Reads the additive /health fields and
+   * Evidence-engineering counters inside Audit & Sync. Reads the additive /health fields and
    * degrades to a dash for any field an older daemon omits.
    */
   function renderWave28Telemetry(payload) {
@@ -257,7 +257,7 @@ export const CLIENT_AUDIT = `
     host.appendChild(el(
       'p',
       'small muted',
-      'Wave 28 counters are read from GET /health. Missing tables read as an honest dash, never a fabricated zero.'
+      'Evidence-engineering counters are read from GET /health. Missing tables read as an honest dash, never a fabricated zero.'
     ));
   }
 

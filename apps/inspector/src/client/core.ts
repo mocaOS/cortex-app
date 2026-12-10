@@ -129,7 +129,7 @@ export const CLIENT_CORE = `
     return value + ' B';
   }
 
-  // ---- Wave 28 telemetry -------------------------------------------------
+  // ---- Evidence-engineering telemetry ------------------------------------
 
   function telemetryFlag(value) {
     return value === true || value === 1 || value === '1' || value === 'on' || value === 'true';
@@ -150,7 +150,7 @@ export const CLIENT_CORE = `
   }
 
   /**
-   * Normalize the additive Wave 28 fields of GET /health. Every counter is
+   * Normalize the additive evidence-engineering fields of GET /health. Every counter is
    * optional: a daemon on an older database omits them, so an absent field
    * becomes null (rendered as an honest dash) instead of a fabricated zero.
    */
@@ -188,7 +188,7 @@ export const CLIENT_CORE = `
 
   /**
    * Compact router pill in the header/drawer. The dot stays grey when the
-   * Wave 28 confidence router is off and turns orange when escalation is armed.
+   * Confidence router is off and turns orange when escalation is armed.
    */
   function renderStackRouterBadge(payload) {
     var node = $('stack-router-badge');
@@ -197,10 +197,10 @@ export const CLIENT_CORE = `
     node.setAttribute('data-active', router.enabled ? 'true' : 'false');
     if (router.enabled) {
       node.textContent = 'Router: τ=' + formatTau(router.defaultTau);
-      node.title = 'Wave 28 confidence router enabled · default τ=' + formatTau(router.defaultTau);
+      node.title = 'Confidence router enabled · default τ=' + formatTau(router.defaultTau);
     } else {
       node.textContent = 'Router: off';
-      node.title = 'Wave 28 confidence router disabled · configure the ingest model to arm escalation';
+      node.title = 'Confidence router disabled · configure the ingest model to arm escalation';
     }
   }
 
@@ -570,7 +570,8 @@ export const CLIENT_CORE = `
     if (name === 'documents') {
       if (typeof loadDocuments === 'function') loadDocuments(0);
       if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
-      if (typeof loadGithubConnections === 'function') loadGithubConnections();
+      if (typeof loadGitConnections === 'function') loadGitConnections();
+      if (typeof loadConnectorSources === 'function') loadConnectorSources();
     } else if (name === 'graph') {
       if (typeof loadGraph !== 'function') return;
       if (state.graph) { if (typeof refreshGraphView === 'function') refreshGraphView(); else loadGraph(); }

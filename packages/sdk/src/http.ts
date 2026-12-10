@@ -14,6 +14,7 @@ import type {
   ApprovalResult,
   BeliefRecord,
   CommunitySearchResult,
+  CompiledSkillArtifact,
   CreateApiKeyInput,
   CreateApiKeyResult,
   CreateScopeInput,
@@ -25,11 +26,14 @@ import type {
   GraphInspectQuery,
   GraphInspectResult,
   GraphNeighborhoodResult,
+  KnowledgePage,
+  KnowledgePageFreshness,
   PrincipalKeypair,
   RecallResponse,
   ScopeDocumentsResult,
   ScopeRecord,
   UpdateApiKeyInput,
+  UpdateScopeInput,
   VerifyAuditResult,
   WatchRecord,
   WhyNode,
@@ -41,18 +45,39 @@ import {
   SDK_VERSION,
   type AssertInput,
   type CommunitySearchOptions,
+  type CompileSkillRequest,
+  type ConnectGitSourceInput,
   type ConnectGithubSourceInput,
+  type ConnectorPluginDescriptor,
+  type ConnectorSourceAbortResponse,
+  type ConnectorSourceRecord,
+  type ConnectorSourceSyncResponse,
+  type ConnectorVerifyInput,
+  type ConnectorVerifyResult,
   type CortexClientInterface,
   type CortexHealth,
   type CortexHttpOptions,
   type CortexProfile,
+  type CreateConnectorSourceInput,
+  type CreatePageInput,
   type CuratorCredential,
   type DeleteDocumentOptions,
+  type DeleteSourceResponse,
   type EnrichJobResponse,
   type EnrichScopeOptions,
   type EnrichStatusOptions,
   type EnrichStatusResponse,
   type ForgetRequest,
+  type GitBrowseInput,
+  type GitBrowseResult,
+  type GitForgeVendor,
+  type GitRepoRef,
+  type GitSourceAbortResponse,
+  type GitSourceRecord,
+  type GitSourceStatus,
+  type GitSourceSyncResponse,
+  type GitVerifyInput,
+  type GitVerifyResult,
   type GithubSourceRecord,
   type GraphCoreInput,
   type GraphNeighborhoodInput,
@@ -60,6 +85,7 @@ import {
   type ListApiKeysOptions,
   type ListDocumentsOptions,
   type LookupEntityOptions,
+  type PagePatchInput,
   type ProfileOptions,
   type RecallInput,
   type RecordInput,
@@ -67,6 +93,8 @@ import {
   type ReembedScopeOptions,
   type ReembedStatusOptions,
   type ReembedStatusResponse,
+  type UpdateConnectorSourceInput,
+  type UpdateGitSourceInput,
   type WatchInput,
   type WorkOrderInput,
 } from "./types.ts";
@@ -202,6 +230,101 @@ function withoutUndefined(record: Record<string, unknown>): Record<string, unkno
     if (value !== undefined) out[key] = value;
   }
   return out;
+}
+
+/**
+ * Unwrap a `{ page, markdown }` envelope.
+ *
+ * The daemon returns the live page plus its rendered Markdown; an older
+ * response that nests under `result` still resolves, and a bare page payload
+ * degrades to an empty Markdown string rather than inventing content.
+ */
+function pageEnvelope(payload: unknown): { page: KnowledgePage; markdown: string } {
+  const obj = asObject(payload);
+  if (obj === undefined) return { page: payload as KnowledgePage, markdown: "" };
+  const candidate = obj.page ?? obj.result ?? payload;
+  return {
+    page: candidate as KnowledgePage,
+    markdown: typeof obj.markdown === "string" ? obj.markdown : "",
+  };
+}
+
+/**
+ * Unwrap a deletion response.
+ *
+ * The daemon reports the real purge count as `purgedEvidenceCount`; the
+ * `purgedDocuments` alias is populated from the same value (or an explicit
+ * legacy field) so a caller reading either name gets the exact real count.
+ */
+function deleteResponse(payload: unknown): DeleteSourceResponse {
+  const obj = asObject(payload);
+  if (obj === undefined) return { deleted: payload !== false };
+  const result: DeleteSourceResponse = {
+    deleted: obj.deleted !== false && obj.success !== false,
+  };
+  const purgedEvidenceCount =
+    typeof obj.purgedEvidenceCount === "number"
+      ? obj.purgedEvidenceCount
+      : typeof obj.purged_evidence_count === "number"
+        ? obj.purged_evidence_count
+        : undefined;
+  if (purgedEvidenceCount !== undefined) {
+    result.purgedEvidenceCount = purgedEvidenceCount;
+  }
+  const purgedDocuments =
+    typeof obj.purgedDocuments === "number"
+      ? obj.purgedDocuments
+      : typeof obj.purged === "number"
+        ? obj.purged
+        : purgedEvidenceCount;
+  if (purgedDocuments !== undefined) result.purgedDocuments = purgedDocuments;
+  return result;
+}
+
+interface AbortFields {
+  aborted: boolean;
+  status?: string;
+  message?: string;
+  /** The id of the nested `connection`/`source` record the daemon returned. */
+  recordId?: string;
+  [key: string]: unknown;
+}
+
+/**
+ * Normalise an abort response: `aborted` is true unless the daemon explicitly
+ * reported `aborted: false`, `success: false` or an error.
+ *
+ * The daemon returns `{ success, aborted, connection }` (or `source`), with the
+ * post-abort lifecycle state nested as `lastStatus` / `lastError`; top-level
+ * fields win when present.
+ */
+function abortFields(payload: unknown): AbortFields {
+  const obj = asObject(payload);
+  if (obj === undefined) return { aborted: payload !== false };
+  const nested = asObject(obj.connection) ?? asObject(obj.source);
+  const fields: AbortFields = {
+    aborted: obj.aborted !== false && obj.success !== false && obj.error === undefined,
+  };
+  const status =
+    typeof obj.status === "string"
+      ? obj.status
+      : nested !== undefined && typeof nested.lastStatus === "string"
+        ? nested.lastStatus
+        : undefined;
+  if (status !== undefined) fields.status = status;
+  const message =
+    typeof obj.message === "string"
+      ? obj.message
+      : typeof obj.lastError === "string"
+        ? obj.lastError
+        : nested !== undefined && typeof nested.lastError === "string"
+          ? nested.lastError
+          : undefined;
+  if (message !== undefined) fields.message = message;
+  if (typeof obj.connectionId === "string") fields.recordId = obj.connectionId;
+  else if (typeof obj.sourceId === "string") fields.recordId = obj.sourceId;
+  else if (nested !== undefined && typeof nested.id === "string") fields.recordId = nested.id;
+  return fields;
 }
 
 /**
@@ -542,8 +665,37 @@ export class CortexHttpClient implements CortexClientInterface {
       require_human_approval: input.requireHumanApproval,
       allowed_models: input.allowedModels,
       allowed_endpoints: input.allowedEndpoints,
+      ontology: input.ontology,
     });
     const payload = await this.request<unknown>("POST", "/v1/scopes", body);
+    return unwrapOne<ScopeRecord>(payload, ["scope", "result"]);
+  }
+
+  /**
+   * `PATCH /v1/scopes/:id` — patch one scope.
+   *
+   * `ontology: null` is forwarded verbatim so it removes the schema, while an
+   * absent field keeps the current one.
+   */
+  async updateScope(
+    scopeId: string,
+    patch: UpdateScopeInput,
+    _signer?: PrincipalKeypair,
+  ): Promise<ScopeRecord> {
+    const body = withoutUndefined({
+      name: patch.name,
+      min_distinct_principals: patch.minDistinctPrincipals,
+      min_distinct_evidence_roots: patch.minDistinctEvidenceRoots,
+      require_human_approval: patch.requireHumanApproval,
+      allowed_models: patch.allowedModels,
+      allowed_endpoints: patch.allowedEndpoints,
+      ontology: patch.ontology,
+    });
+    const payload = await this.request<unknown>(
+      "PATCH",
+      `/v1/scopes/${encodeURIComponent(scopeId)}`,
+      body,
+    );
     return unwrapOne<ScopeRecord>(payload, ["scope", "result"]);
   }
 
@@ -758,6 +910,338 @@ export class CortexHttpClient implements CortexClientInterface {
     );
     const obj = asObject(payload);
     return { deleted: obj !== undefined && obj.deleted !== false };
+  }
+
+  // ---- multi-forge git sources (admin surface) ----
+
+  /** `POST /v1/sources/git/verify` — test vendor + optional `baseUrl` + `token`. */
+  async verifyGitSource(input: GitVerifyInput): Promise<GitVerifyResult> {
+    const body = withoutUndefined({
+      vendor: input.vendor,
+      token: input.token,
+      baseUrl: input.baseUrl,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/sources/git/verify", body);
+    return unwrapOne<GitVerifyResult>(payload, ["verify", "result"]);
+  }
+
+  /** `POST /v1/sources/git/browse` — repositories the token can reach. */
+  async browseGitRepos(input: GitBrowseInput): Promise<GitBrowseResult> {
+    const body = withoutUndefined({
+      vendor: input.vendor,
+      token: input.token,
+      baseUrl: input.baseUrl,
+      page: input.page,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/sources/git/browse", body);
+    const result: GitBrowseResult = {
+      vendor: input.vendor,
+      repos: unwrapList<GitRepoRef>(payload, ["repos", "repositories", "items", "result"]),
+    };
+    const meta = asObject(payload);
+    if (meta !== undefined) {
+      if (typeof meta.page === "number") result.page = meta.page;
+      if (typeof meta.hasMore === "boolean") result.hasMore = meta.hasMore;
+    }
+    return result;
+  }
+
+  /** `GET /v1/sources/git?scope=&vendor=` — configured repository connections. */
+  async listGitSources(
+    options: { scopeId?: string; vendor?: GitForgeVendor } = {},
+  ): Promise<GitSourceRecord[]> {
+    const params: Record<string, string | undefined> = {
+      scope: options.scopeId ?? this.defaultScopeId,
+      vendor: options.vendor,
+    };
+    const payload = await this.request<unknown>("GET", `/v1/sources/git${queryString(params)}`);
+    return unwrapList<GitSourceRecord>(payload, ["connections", "sources", "items", "result"]);
+  }
+
+  /** `POST /v1/sources/git` — connect a repository for auto-ingest. */
+  async connectGitSource(input: ConnectGitSourceInput): Promise<GitSourceRecord> {
+    const body = withoutUndefined({
+      scopeId: input.scopeId ?? this.defaultScopeId,
+      name: input.name,
+      repoUrl: input.repoUrl,
+      vendor: input.vendor,
+      baseUrl: input.baseUrl,
+      branch: input.branch,
+      globs: input.globs,
+      token: input.token,
+      autoSyncMinutes: input.autoSyncMinutes,
+      wikiEnabled: input.wikiEnabled,
+      allowLocalRepo: input.allowLocalRepo,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/sources/git", body);
+    return unwrapOne<GitSourceRecord>(payload, ["connection", "source", "result"]);
+  }
+
+  /** `PATCH /v1/sources/git/:id` — update branch/globs/token/interval/wiki. */
+  async updateGitSource(id: string, patch: UpdateGitSourceInput): Promise<GitSourceRecord> {
+    const body = withoutUndefined({
+      name: patch.name,
+      branch: patch.branch,
+      globs: patch.globs,
+      token: patch.token,
+      autoSyncMinutes: patch.autoSyncMinutes,
+      baseUrl: patch.baseUrl,
+      wikiEnabled: patch.wikiEnabled,
+    });
+    const payload = await this.request<unknown>(
+      "PATCH",
+      `/v1/sources/git/${encodeURIComponent(id)}`,
+      body,
+    );
+    return unwrapOne<GitSourceRecord>(payload, ["connection", "source", "result"]);
+  }
+
+  /** `POST /v1/sources/git/:id/sync` — run one incremental sync now. */
+  async syncGitSource(id: string): Promise<GitSourceSyncResponse> {
+    const payload = await this.request<unknown>(
+      "POST",
+      `/v1/sources/git/${encodeURIComponent(id)}/sync`,
+      {},
+    );
+    return unwrapOne<GitSourceSyncResponse>(payload, ["result", "sync", "connection"]);
+  }
+
+  /** `POST /v1/sources/git/:id/abort` — abort an in-flight sync and unlock. */
+  async abortGitSource(id: string): Promise<GitSourceAbortResponse> {
+    const payload = await this.request<unknown>(
+      "POST",
+      `/v1/sources/git/${encodeURIComponent(id)}/abort`,
+      {},
+    );
+    const fields = abortFields(payload);
+    return {
+      aborted: fields.aborted,
+      connectionId: typeof fields.recordId === "string" ? fields.recordId : id,
+      ...(typeof fields.status === "string" ? { status: fields.status as GitSourceStatus } : {}),
+      ...(typeof fields.message === "string" ? { message: fields.message } : {}),
+    };
+  }
+
+  /** `DELETE /v1/sources/git/:id?purgeDocuments=true` — remove a connection. */
+  async deleteGitSource(
+    id: string,
+    options: { purgeDocuments?: boolean } = {},
+  ): Promise<DeleteSourceResponse> {
+    const query = options.purgeDocuments ? queryString({ purgeDocuments: true }) : "";
+    const payload = await this.request<unknown>(
+      "DELETE",
+      `/v1/sources/git/${encodeURIComponent(id)}${query}`,
+    );
+    return deleteResponse(payload);
+  }
+
+  // ---- connector plugins (admin surface) ----
+
+  /** `GET /v1/connectors` — available plugins and their config schemas. */
+  async listConnectors(): Promise<ConnectorPluginDescriptor[]> {
+    const payload = await this.request<unknown>("GET", "/v1/connectors");
+    return unwrapList<ConnectorPluginDescriptor>(payload, [
+      "connectors",
+      "plugins",
+      "items",
+      "result",
+    ]);
+  }
+
+  /** `POST /v1/connectors/:pluginId/verify` — one cheap authenticated read. */
+  async verifyConnector(
+    pluginId: string,
+    input: ConnectorVerifyInput,
+  ): Promise<ConnectorVerifyResult> {
+    const body = withoutUndefined({ config: input.config, secrets: input.secrets });
+    const payload = await this.request<unknown>(
+      "POST",
+      `/v1/connectors/${encodeURIComponent(pluginId)}/verify`,
+      body,
+    );
+    return unwrapOne<ConnectorVerifyResult>(payload, ["verify", "result"]);
+  }
+
+  /** `GET /v1/sources/connectors?scope=&pluginId=` — configured connector sources. */
+  async listConnectorSources(
+    options: { scopeId?: string; pluginId?: string } = {},
+  ): Promise<ConnectorSourceRecord[]> {
+    const params: Record<string, string | undefined> = {
+      scope: options.scopeId ?? this.defaultScopeId,
+      pluginId: options.pluginId,
+    };
+    const payload = await this.request<unknown>(
+      "GET",
+      `/v1/sources/connectors${queryString(params)}`,
+    );
+    return unwrapList<ConnectorSourceRecord>(payload, ["sources", "connections", "items", "result"]);
+  }
+
+  /** `POST /v1/sources/connectors` — create a configured connector source. */
+  async connectConnectorSource(input: CreateConnectorSourceInput): Promise<ConnectorSourceRecord> {
+    const body = withoutUndefined({
+      scopeId: input.scopeId ?? this.defaultScopeId,
+      pluginId: input.pluginId,
+      name: input.name,
+      config: input.config,
+      secrets: input.secrets,
+      autoSyncMinutes: input.autoSyncMinutes,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/sources/connectors", body);
+    return unwrapOne<ConnectorSourceRecord>(payload, ["source", "connection", "result"]);
+  }
+
+  /** `PATCH /v1/sources/connectors/:id` — update name/config/secrets/interval. */
+  async updateConnectorSource(
+    id: string,
+    patch: UpdateConnectorSourceInput,
+  ): Promise<ConnectorSourceRecord> {
+    const body = withoutUndefined({
+      name: patch.name,
+      config: patch.config,
+      secrets: patch.secrets,
+      autoSyncMinutes: patch.autoSyncMinutes,
+    });
+    const payload = await this.request<unknown>(
+      "PATCH",
+      `/v1/sources/connectors/${encodeURIComponent(id)}`,
+      body,
+    );
+    return unwrapOne<ConnectorSourceRecord>(payload, ["source", "connection", "result"]);
+  }
+
+  /** `POST /v1/sources/connectors/:id/sync` — run one delta sync now. */
+  async syncConnectorSource(id: string): Promise<ConnectorSourceSyncResponse> {
+    const payload = await this.request<unknown>(
+      "POST",
+      `/v1/sources/connectors/${encodeURIComponent(id)}/sync`,
+      {},
+    );
+    return unwrapOne<ConnectorSourceSyncResponse>(payload, ["result", "sync"]);
+  }
+
+  /** `POST /v1/sources/connectors/:id/abort` — abort an in-flight sync and unlock. */
+  async abortConnectorSource(id: string): Promise<ConnectorSourceAbortResponse> {
+    const payload = await this.request<unknown>(
+      "POST",
+      `/v1/sources/connectors/${encodeURIComponent(id)}/abort`,
+      {},
+    );
+    const fields = abortFields(payload);
+    return {
+      aborted: fields.aborted,
+      sourceId: typeof fields.recordId === "string" ? fields.recordId : id,
+      ...(typeof fields.status === "string"
+        ? { status: fields.status as ConnectorSourceAbortResponse["status"] }
+        : {}),
+      ...(typeof fields.message === "string" ? { message: fields.message } : {}),
+    };
+  }
+
+  /** `DELETE /v1/sources/connectors/:id?purgeDocuments=true` — remove a source. */
+  async deleteConnectorSource(
+    id: string,
+    options: { purgeDocuments?: boolean } = {},
+  ): Promise<DeleteSourceResponse> {
+    const query = options.purgeDocuments ? queryString({ purgeDocuments: true }) : "";
+    const payload = await this.request<unknown>(
+      "DELETE",
+      `/v1/sources/connectors/${encodeURIComponent(id)}${query}`,
+    );
+    return deleteResponse(payload);
+  }
+
+  // ---- knowledge pages & skill compiler ----
+
+  /** `GET /v1/pages?scope=` — every live knowledge page in a scope. */
+  async listPages(scopeId?: string): Promise<KnowledgePage[]> {
+    const query = queryString({ scope: scopeId ?? this.defaultScopeId });
+    const payload = await this.request<unknown>("GET", `/v1/pages${query}`);
+    return unwrapList<KnowledgePage>(payload, ["pages", "items", "result"]);
+  }
+
+  /** `POST /v1/pages` — create one page and return its rendered Markdown. */
+  async createPage(input: CreatePageInput): Promise<{ page: KnowledgePage; markdown: string }> {
+    const body = withoutUndefined({
+      scopeId: input.scopeId ?? this.defaultScopeId,
+      slug: input.slug,
+      title: input.title,
+      sections: input.sections,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/pages", body);
+    return pageEnvelope(payload);
+  }
+
+  /** `GET /v1/pages/:slug?scope=` — load one page and its rendered Markdown. */
+  async getPage(
+    slug: string,
+    scopeId?: string,
+  ): Promise<{ page: KnowledgePage; markdown: string }> {
+    const query = queryString({ scope: scopeId ?? this.defaultScopeId });
+    const payload = await this.request<unknown>(
+      "GET",
+      `/v1/pages/${encodeURIComponent(slug)}${query}`,
+    );
+    return pageEnvelope(payload);
+  }
+
+  /** `PATCH /v1/pages/:slug` — apply structured delta ops and return the new page. */
+  async patchPage(
+    slug: string,
+    input: PagePatchInput,
+  ): Promise<{ page: KnowledgePage; markdown: string }> {
+    const body = withoutUndefined({
+      scopeId: input.scopeId ?? this.defaultScopeId,
+      ops: input.ops,
+      reason: input.reason,
+    });
+    const payload = await this.request<unknown>(
+      "PATCH",
+      `/v1/pages/${encodeURIComponent(slug)}`,
+      body,
+    );
+    return pageEnvelope(payload);
+  }
+
+  /** `GET /v1/pages/:slug/freshness?scope=` — stale sections, never a page read. */
+  async pageFreshness(slug: string, scopeId?: string): Promise<KnowledgePageFreshness> {
+    const query = queryString({ scope: scopeId ?? this.defaultScopeId });
+    const payload = await this.request<unknown>(
+      "GET",
+      `/v1/pages/${encodeURIComponent(slug)}/freshness${query}`,
+    );
+    return unwrapOne<KnowledgePageFreshness>(payload, ["freshness", "result"]);
+  }
+
+  /** `GET /v1/skills/compile?...` — compile the scope graph into a `SKILL.md` artifact. */
+  async compileSkill(options: CompileSkillRequest): Promise<CompiledSkillArtifact> {
+    // `claimKeys` is emitted as repeated `claimKey=<k>` entries, matching the
+    // daemon's `getAll("claimKey")` parser; `standings` stays comma-separated
+    // and `compiledAt` is explicit for deterministic compiles.
+    const search = new URLSearchParams();
+    search.set("scope", options.scopeId ?? this.defaultScopeId);
+    if (options.name !== undefined) search.set("name", options.name);
+    if (options.description !== undefined) search.set("description", options.description);
+    if (options.version !== undefined) search.set("version", options.version);
+    if (options.category !== undefined) search.set("category", options.category);
+    for (const claimKey of options.claimKeys ?? []) {
+      if (claimKey.length > 0) search.append("claimKey", claimKey);
+    }
+    if (options.standings !== undefined && options.standings.length > 0) {
+      search.set("standings", options.standings.join(","));
+    }
+    if (options.maxBeliefs !== undefined) search.set("maxBeliefs", String(options.maxBeliefs));
+    if (options.includeContested !== undefined) {
+      search.set("includeContested", String(options.includeContested));
+    }
+    const compiledAt = options.compiledAt ?? options.now;
+    if (compiledAt !== undefined) search.set("compiledAt", String(compiledAt));
+    const encoded = search.toString();
+    const payload = await this.request<unknown>(
+      "GET",
+      `/v1/skills/compile${encoded ? `?${encoded}` : ""}`,
+    );
+    return unwrapOne<CompiledSkillArtifact>(payload, ["artifact", "skill", "result"]);
   }
 
   // ---- integrity ----

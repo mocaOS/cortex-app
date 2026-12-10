@@ -18,6 +18,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
+    "@mocaos/cortex-connectors": "workspace:*",
     "@mocaos/cortex-core": "workspace:*",
     "@mocaos/cortex-feeders": "workspace:*",
     "@mocaos/cortex-inspector": "workspace:*",

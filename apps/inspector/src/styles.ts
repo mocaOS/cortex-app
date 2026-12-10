@@ -390,6 +390,55 @@ select.input {
 .gh-row__body { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 200px; }
 .gh-row__name { font-size: 13px; font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gh-row__meta { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gh-row__tags { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.gh-row .btn[data-active="true"] { border-color: var(--accent); color: var(--accent-hover); }
+.badge--vendor, .badge--wiki { border-color: var(--line-strong); font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.04em; }
+.badge--vendor[data-vendor="github"] { color: var(--ink-dim); }
+.badge--vendor[data-vendor="gitlab"] { color: #fdba74; border-color: rgba(249, 115, 22, 0.4); }
+.badge--vendor[data-vendor="gitea"] { color: var(--ink-dim); border-style: dashed; }
+.badge--wiki { color: var(--accent-hover); border-color: rgba(249, 115, 22, 0.45); background: rgba(249, 115, 22, 0.08); }
+.scope-hint {
+  margin: 0; padding: 9px 12px;
+  border: 1px dashed var(--line-strong); border-radius: var(--radius-sm);
+  background: var(--bg); color: var(--muted);
+  font-size: 11.5px; line-height: 1.5;
+}
+.gh-browse-list { display: flex; flex-direction: column; gap: 6px; }
+.gh-browse-list:empty { display: none; }
+.gh-repo-option {
+  display: flex; flex-wrap: wrap; gap: 6px 10px;
+  align-items: center; justify-content: space-between;
+  width: 100%; text-align: left; cursor: pointer;
+  padding: 9px 12px; border: 1px solid var(--line);
+  border-radius: var(--radius-sm); background: var(--surface-2);
+  color: var(--ink-dim); font: 500 12.5px/1.3 var(--mono);
+  transition: border-color 140ms ease, color 140ms ease;
+}
+.gh-repo-option:hover, .gh-repo-option:focus-visible { border-color: var(--accent); color: var(--ink); }
+.notice {
+  display: flex; flex-direction: column; gap: 5px;
+  padding: 10px 12px; border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm); background: var(--surface-2);
+  font-size: 12.5px; color: var(--ink-dim);
+}
+.notice[data-state="ok"] { border-color: rgba(34, 197, 94, 0.4); }
+.notice[data-state="ok"] .notice__title { color: #86efac; }
+.notice[data-state="pending"] { border-color: rgba(249, 115, 22, 0.45); color: var(--muted); }
+.notice[data-state="error"], .notice--error { border-color: rgba(239, 68, 68, 0.4); }
+.notice[data-state="error"] .notice__title, .notice__title { color: var(--ink); font-weight: 600; }
+.notice--error .notice__title { color: #fca5a5; }
+.notice__fix { margin: 0; color: var(--ink-dim); }
+.notice__raw { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 2px; }
+.notice__pre {
+  margin: 0; padding: 8px 10px; max-height: 220px; overflow: auto;
+  border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: var(--bg); color: var(--muted);
+  font: 400 11px/1.5 var(--mono); white-space: pre-wrap; word-break: break-word;
+}
+.connectors-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px; align-items: start; }
+.connector-form { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.connector-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.conn-fields { display: flex; flex-direction: column; gap: 12px; }
 .coverage-banner {
   display: flex; flex-direction: column; gap: 10px;
   padding: 14px 16px; border: 1px solid var(--line);
@@ -812,7 +861,7 @@ body.is-graph-view .graph-shell.has-inspector-open .graph-zoom {
 .kv-grid > .kv { display: grid; grid-template-columns: minmax(90px, 34%) minmax(0, 1fr); gap: 7px 12px; margin: 0; }
 .kv-grid > p { margin: 0; }
 .kv-grid:empty::before {
-  content: "No Wave 28 telemetry yet — run a recall or the audit.";
+  content: "No retrieval telemetry yet — run a recall or the audit.";
   display: block;
   padding: 14px; border: 1px dashed var(--line-strong); border-radius: var(--radius-sm);
   color: var(--muted); font-size: 12.5px; text-align: center;
@@ -979,7 +1028,7 @@ summary.panel__head::-webkit-details-marker { display: none; }
   .canvas-wrap { min-height: 54vh; }
 }
 @media (max-width: 980px) {
-  .docs-grid, .keys-grid { grid-template-columns: minmax(0, 1fr); }
+  .docs-grid, .keys-grid, .connectors-grid { grid-template-columns: minmax(0, 1fr); }
   .topbar__side { flex-wrap: wrap; gap: 6px; }
   body.is-graph-view .inspector {
     top: auto; left: 12px; right: 12px; bottom: 12px;

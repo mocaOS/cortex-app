@@ -77,14 +77,46 @@ export function requiredRoleForHttp(method: string, path: string): ApiKeyRole {
 
   if (route === "/health" || route === "/" || route === "/mcp") return "read";
   if (route === "/v1/keys" || route.startsWith("/v1/keys/")) return "admin";
+
+  // Multi-forge git connections (GitHub / GitLab / Gitea). Credential checks
+  // and repo browsing are admin work; a sync writes evidence, so `ingest`.
+  if (route === "/v1/sources/git") return verb === "POST" ? "admin" : "read";
+  if (route.startsWith("/v1/sources/git/")) {
+    if (route === "/v1/sources/git/verify" || route === "/v1/sources/git/browse") return "admin";
+    if (route.endsWith("/sync") || route.endsWith("/abort")) return "ingest";
+    return verb === "GET" || verb === "HEAD" ? "read" : "admin";
+  }
+
   if (route === "/v1/sources/github") {
     if (verb === "POST") return "admin";
     return "read";
   }
   if (route.startsWith("/v1/sources/github/")) {
-    if (route.endsWith("/sync")) return "ingest";
+    // `/abort` is the same `ingest`-grade unlock as the canonical git route,
+    // so a scoped key that can sync a connection can always abort it.
+    if (route.endsWith("/sync") || route.endsWith("/abort")) return "ingest";
     return "admin";
   }
+
+  // Connector plugins: the catalogue is public read, verifying a credential is
+  // admin, and syncing one writes evidence (`ingest`).
+  if (route === "/v1/connectors") return "read";
+  if (route.startsWith("/v1/connectors/")) {
+    if (route.endsWith("/verify")) return "admin";
+    return "read";
+  }
+  if (route === "/v1/sources/connectors") return verb === "POST" ? "admin" : "read";
+  if (route.startsWith("/v1/sources/connectors/")) {
+    if (route.endsWith("/sync") || route.endsWith("/abort")) return "ingest";
+    return verb === "GET" || verb === "HEAD" ? "read" : "admin";
+  }
+
+  // Knowledge pages read freely and are authored by `write` holders.
+  if (route === "/v1/pages" || route.startsWith("/v1/pages/")) {
+    return verb === "GET" || verb === "HEAD" ? "read" : "write";
+  }
+  if (route === "/v1/skills/compile") return "read";
+
   if (route.startsWith("/v1/sync/")) return "admin";
   if (route === "/v1/verify") return "admin";
 
@@ -115,6 +147,10 @@ export function requiredRoleForHttp(method: string, path: string): ApiKeyRole {
   if (route === "/v1/watch" || route === "/v1/work" || route === "/v1/scopes") {
     return verb === "GET" || verb === "HEAD" ? "read" : "write";
   }
+  // One scope: read policy freely, change it as `write`.
+  if (route.startsWith("/v1/scopes/")) {
+    return verb === "GET" || verb === "HEAD" ? "read" : "write";
+  }
 
   if (verb === "GET" || verb === "HEAD") return "read";
   return "write";
@@ -133,11 +169,79 @@ const MCP_TOOL_ROLES: Record<string, ApiKeyRole> = {
   cortex_assert: "write",
   cortex_forget: "write",
   cortex_watch: "write",
+  // Self-configuration tools are multi-action; their tool-level role is the
+  // strictest rung of the per-action ladder in `MCP_TOOL_ACTION_ROLES`.
+  cortex_sources: "admin",
+  cortex_pages: "write",
+  cortex_compile_skill: "read",
+  cortex_scope_ontology: "write",
 };
 
-/** Minimum role for one MCP tool; unknown tools default to `write`. */
-export function requiredRoleForMcpTool(name: string): ApiKeyRole {
-  return MCP_TOOL_ROLES[name] ?? "write";
+/**
+ * Per-action role ladder for the multi-action self-configuration tools.
+ *
+ * An omitted or unknown action falls back to the tool-level role in
+ * `MCP_TOOL_ROLES`, so a caller can never discover a *weaker* path by
+ * misspelling `action`.
+ */
+const MCP_TOOL_ACTION_ROLES: Record<string, Record<string, ApiKeyRole>> = {
+  cortex_sources: {
+    catalog: "read",
+    git_list: "read",
+    connector_list: "read",
+    // A sync writes evidence (and promotes the graph), so `ingest`.
+    git_sync: "ingest",
+    git_abort: "ingest",
+    connector_sync: "ingest",
+    connector_abort: "ingest",
+    // Credential checks, repo browsing and every source mutation are `admin`.
+    git_verify: "admin",
+    git_browse: "admin",
+    git_connect: "admin",
+    git_update: "admin",
+    git_delete: "admin",
+    connector_verify: "admin",
+    connector_connect: "admin",
+    connector_update: "admin",
+    connector_delete: "admin",
+  },
+  cortex_pages: {
+    list: "read",
+    get: "read",
+    freshness: "read",
+    create: "write",
+    patch: "write",
+  },
+  cortex_scope_ontology: {
+    get: "read",
+    set: "write",
+    clear: "write",
+  },
+};
+
+function mcpActionOf(args: Record<string, unknown> | undefined): string | undefined {
+  if (!args) return undefined;
+  const raw = args["action"] ?? args["op"];
+  if (typeof raw !== "string") return undefined;
+  const action = raw.trim().toLowerCase();
+  return action.length > 0 ? action : undefined;
+}
+
+/**
+ * Minimum role for one MCP tool; unknown tools default to `write`.
+ *
+ * Passing `args` opts into the action-aware ladder: `cortex_sources` `catalog`
+ * is a `read` while `git_connect` is `admin`. Omitting `args` keeps the
+ * historical tool-level answer, so every existing caller is unaffected.
+ */
+export function requiredRoleForMcpTool(
+  name: string,
+  args?: Record<string, unknown>,
+): ApiKeyRole {
+  const base = MCP_TOOL_ROLES[name] ?? "write";
+  const action = mcpActionOf(args);
+  if (!action) return base;
+  return MCP_TOOL_ACTION_ROLES[name]?.[action] ?? base;
 }
 
 /**
@@ -243,14 +347,20 @@ export function authenticateRequest(
   return { ok: true, auth: { mode: "open" } };
 }
 
-/** Enforce a tool role and scope for an already-authenticated MCP caller. */
+/**
+ * Enforce a tool role and scope for an already-authenticated MCP caller.
+ *
+ * `args` is optional; when supplied the required role is resolved per action
+ * (`cortex_sources { action: "catalog" }` is `read`, `git_connect` is `admin`).
+ */
 export function authorizeMcpCall(
   auth: RequestAuth,
   toolName: string,
   scopeId?: string,
+  args?: Record<string, unknown>,
 ): void {
   if (auth.mode !== "scoped" || !auth.record) return;
-  const required = requiredRoleForMcpTool(toolName);
+  const required = requiredRoleForMcpTool(toolName, args);
   const decision = authorizeApiKey(auth.record, required, undefined);
   const code = !decision.allowed
     ? decision.code

@@ -70,7 +70,7 @@ export const CLIENT_RECALL = `
     clear(host);
     var abstained = Boolean(data && data.status === 'nothing_known');
     host.setAttribute('data-state', abstained ? 'abstained' : 'routed');
-    host.appendChild(el('p', 'eyebrow', 'WAVE 28 · CONFIDENCE ROUTER & TRAVERSAL'));
+    host.appendChild(el('p', 'eyebrow', 'CONFIDENCE ROUTER & TRAVERSAL'));
     if (router) {
       host.appendChild(recallTelemetryRows([
         ['ROUTE', router.route !== undefined ? String(router.route) : '—'],
