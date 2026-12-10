@@ -1151,6 +1151,65 @@ export function loadKnowledgePage(
 }
 
 // ---------------------------------------------------------------------------
+// Listing pages
+// ---------------------------------------------------------------------------
+
+/**
+ * Every live knowledge page in one scope, sorted by slug.
+ *
+ * The slug set comes from active beliefs whose `claimKey` starts with
+ * `page:` (a section `page:<slug>#<sectionKey>` or a page manifest `page:<slug>`)
+ * — never from a page-specific table, because the beliefs are the source of
+ * truth and a page whose last section was retracted must disappear. Each slug
+ * is then loaded through {@link loadKnowledgePage}; a slug with zero active
+ * sections (manifest only, or every section removed) is skipped.
+ *
+ * Resilience: `loadKnowledgePage` selects history via `metadata.pageSlug`, so a
+ * hand-written `claimKey: "page:<slug>"` belief that carries no (or a
+ * mismatched) `pageSlug` metadata is an **orphan**, not a page. The listing
+ * therefore requires the metadata to corroborate the claim key — otherwise one
+ * stray row would make `loadKnowledgePage` throw `page.not_found` and take the
+ * whole scope's listing down with it. The load step is guarded for the same
+ * reason: a slug that disappears between the scan and the load is skipped.
+ */
+export function listKnowledgePages(engine: CortexEngine, scopeId: string): KnowledgePage[] {
+  requireScope(engine, scopeId);
+  const slugs = new Set<string>();
+  for (const belief of engine.listBeliefs(scopeId, true)) {
+    if (!isLive(belief)) continue;
+    const metaSlug = pageSlugOf(belief);
+    const claimKey = belief.claimKey ?? "";
+    if (!claimKey.startsWith(KNOWLEDGE_PAGE_CLAIM_PREFIX)) {
+      if (metaSlug !== undefined) slugs.add(metaSlug);
+      continue;
+    }
+    // No `pageSlug` metadata: `page:<slug>` alone proves nothing.
+    if (metaSlug === undefined) continue;
+    const claimSlug = claimKey.slice(KNOWLEDGE_PAGE_CLAIM_PREFIX.length).split("#")[0] ?? "";
+    // Mismatched metadata: the claim key names a different slug than the
+    // metadata, so neither is trustworthy — treat the row as an orphan.
+    if (claimSlug.length > 0 && claimSlug !== metaSlug) continue;
+    slugs.add(metaSlug);
+  }
+  const pages: KnowledgePage[] = [];
+  for (const slug of [...slugs].sort()) {
+    if (!SLUG_PATTERN.test(slug)) continue;
+    let page: KnowledgePage;
+    try {
+      page = loadKnowledgePage(engine, scopeId, slug);
+    } catch (error) {
+      // A page whose live history vanished between scan and load is absent,
+      // never a fatal error for every other page in the scope.
+      if (error instanceof CortexError && error.code === "page.not_found") continue;
+      throw error;
+    }
+    if (page.sections.length === 0) continue;
+    pages.push(page);
+  }
+  return pages;
+}
+
+// ---------------------------------------------------------------------------
 // Structured deltas
 // ---------------------------------------------------------------------------
 

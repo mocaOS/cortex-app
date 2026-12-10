@@ -46,6 +46,7 @@ import {
   type ReembedProgress,
 } from "./reembed.ts";
 import { parseTemporalIntent, type TemporalIntent } from "./temporal.ts";
+import { validateScopeOntology, type ScopeOntology } from "./ontology.ts";
 import {
   liftCommunityEvidenceRoundRobin,
   searchCommunityIndex,
@@ -220,6 +221,8 @@ import {
   type Standing,
   type SyncBundle,
   type SyncImportResult,
+  type SupersedeEvidenceInput,
+  type SupersedeEvidenceResult,
   type TombstoneRecord,
   type V1ImportOptions,
   type V1ImportSummary,
@@ -1249,6 +1252,29 @@ export interface CreateScopeInput {
   requireHumanApproval?: boolean;
   allowedModels?: string[];
   allowedEndpoints?: string[];
+  /**
+   * Optional declarative per-scope ontology (Wave 30 `ScopeOntology`). It is
+   * validated before the scope row is written (`invalid_request` on a bad
+   * schema) and persisted inside the scope's `policy_json`.
+   */
+  ontology?: ScopeOntology;
+}
+
+/**
+ * Patch accepted by `updateScope()`.
+ *
+ * Every field is optional and absent means "keep the current value".
+ * `ontology: null` is the explicit *remove* form; `ontology: undefined` keeps
+ * the current schema.
+ */
+export interface UpdateScopeInput {
+  name?: string;
+  minDistinctPrincipals?: number;
+  minDistinctEvidenceRoots?: number;
+  requireHumanApproval?: boolean;
+  allowedModels?: string[];
+  allowedEndpoints?: string[];
+  ontology?: ScopeOntology | null;
 }
 
 export interface GraphInspectQuery {
@@ -2167,6 +2193,10 @@ export class CortexEngine {
     const existing = this.writeGateway.getScope(id);
     if (existing) return this.toScopeRecord(existing);
     const defaults = this.defaultPolicy(kind);
+    const ontology =
+      input.ontology === undefined
+        ? undefined
+        : this.requireValidOntology(input.ontology, "createScope");
     const policy: ScopePolicy = {
       id,
       name: input.name.trim(),
@@ -2178,6 +2208,7 @@ export class CortexEngine {
         kind === "org" ? true : (input.requireHumanApproval ?? defaults.requireHumanApproval),
       ...(input.allowedModels ? { allowedModels: [...input.allowedModels] } : {}),
       ...(input.allowedEndpoints ? { allowedEndpoints: [...input.allowedEndpoints] } : {}),
+      ...(ontology ? { ontology } : {}),
     };
     const scope: ScopeRecord = {
       ...policy,
@@ -2196,6 +2227,78 @@ export class CortexEngine {
       }
     });
     return scope;
+  }
+
+  /**
+   * Validates an optional scope ontology before it is persisted, converting the
+   * issue list into one `invalid_request` error (never a partial write).
+   */
+  private requireValidOntology(ontology: ScopeOntology, method: string): ScopeOntology {
+    const result = validateScopeOntology(ontology);
+    if (!result.valid) {
+      throw new CortexError("invalid_request", `${method}: scope ontology is invalid`, {
+        issues: result.issues,
+      });
+    }
+    return ontology;
+  }
+
+  /**
+   * Updates one scope's policy in place.
+   *
+   * `patch.ontology === null` removes the schema; an object is validated before
+   * the row is written and an absent field keeps the current value. A
+   * `signer`, when supplied, appends one `scope.update` audit entry inside the
+   * same transaction as the UPDATE, so the policy change and its accountability
+   * record commit or roll back together.
+   */
+  updateScope(scopeId: string, patch: UpdateScopeInput, signer?: PrincipalKeypair): ScopeRecord {
+    const existing = this.writeGateway.getScope(scopeId);
+    if (!existing) {
+      throw new CortexError("scope.not_found", `scope ${scopeId} does not exist`, { scopeId });
+    }
+    if (signer) this.requirePrincipal(signer);
+    if (patch.name !== undefined && patch.name.trim().length === 0) {
+      throw new CortexError("scope.invalid_name", "scope name is required");
+    }
+    const next: ScopeRecord = {
+      ...this.toScopeRecord(existing),
+      ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
+      ...(patch.minDistinctPrincipals !== undefined
+        ? { minDistinctPrincipals: patch.minDistinctPrincipals }
+        : {}),
+      ...(patch.minDistinctEvidenceRoots !== undefined
+        ? { minDistinctEvidenceRoots: patch.minDistinctEvidenceRoots }
+        : {}),
+      ...(patch.requireHumanApproval !== undefined
+        ? { requireHumanApproval: patch.requireHumanApproval }
+        : {}),
+      ...(patch.allowedModels !== undefined
+        ? { allowedModels: [...patch.allowedModels] }
+        : {}),
+      ...(patch.allowedEndpoints !== undefined
+        ? { allowedEndpoints: [...patch.allowedEndpoints] }
+        : {}),
+    };
+    if (patch.ontology !== undefined) {
+      if (patch.ontology === null) {
+        delete (next as { ontology?: ScopeOntology }).ontology;
+      } else {
+        next.ontology = this.requireValidOntology(patch.ontology, "updateScope");
+      }
+    }
+    this.writeGateway.transaction(() => {
+      this.writeGateway.updateScope(next);
+      if (signer) {
+        this.writeGateway.appendAudit(signer, {
+          scopeId,
+          entryType: "scope.update",
+          targetId: scopeId,
+          payloadHash: sha256Hex(canonicalize(next)),
+        });
+      }
+    });
+    return this.toScopeRecord(next);
   }
 
   private defaultPolicy(kind: ScopeKind): ScopePolicy {
@@ -2229,6 +2332,7 @@ export class CortexEngine {
       requireHumanApproval: scope.requireHumanApproval,
       ...(scope.allowedModels ? { allowedModels: scope.allowedModels } : {}),
       ...(scope.allowedEndpoints ? { allowedEndpoints: scope.allowedEndpoints } : {}),
+      ...(scope.ontology ? { ontology: scope.ontology } : {}),
       createdAt: scope.createdAt,
       createdBy: scope.createdBy,
     };
@@ -3672,7 +3776,10 @@ export class CortexEngine {
     const principal = this.requirePrincipal(signer);
     const scope = this.requireScope(input.scopeId);
     const prepared = await this.prepareBeliefAssertion(input, principal, scope, signer);
-    const vector = await this.embedOne(prepared.content);
+    // Wave 31: `task` beliefs are ephemeral and FTS-only — they never pay an
+    // embedding round-trip and never enter the dense `vectors` table.
+    const vector =
+      prepared.belief.kind === "task" ? undefined : await this.embedOne(prepared.content);
     return this.commitValidatedBelief(prepared, signer, vector);
   }
 
@@ -3953,7 +4060,7 @@ export class CortexEngine {
   private commitValidatedBelief(
     prepared: PreparedBeliefAssertion,
     signer: PrincipalKeypair,
-    vector: Float32Array,
+    vector: Float32Array | undefined,
   ): BeliefRecord {
     if (prepared.idempotentTarget) {
       return this.commitIdempotentBelief(prepared, prepared.idempotentTarget, signer);
@@ -3978,7 +4085,9 @@ export class CortexEngine {
     } = prepared;
     const id = belief.id;
     const payloadHash = belief.payloadHash;
-    this.insertBeliefVector(scope.id, id, vector);
+    // `task` stays FTS-only even when a caller passes a vector: no dense row,
+    // so `recall()` finds it lexically and `reembedScope()` never touches it.
+    if (vector && belief.kind !== "task") this.insertBeliefVector(scope.id, id, vector);
 
     const seq = this.writeGateway.transaction(() => {
       const nextSeq = this.writeGateway.nextSeq("beliefs", scope.id);
@@ -4242,23 +4351,25 @@ export class CortexEngine {
     }
 
     // Embed every valid belief content in bounded parallel chunks. An embedder
-    // with a synchronous path needs no batching (and no HTTP at all).
+    // with a synchronous path needs no batching (and no HTTP at all). Wave 31:
+    // `task` beliefs are skipped entirely — they are FTS-only by contract.
     const vectors = new Map<number, Float32Array>();
-    if (preparedEntries.length > 0) {
+    const embeddable: Array<{ position: number; text: string }> = [];
+    preparedEntries.forEach((entry, position) => {
+      if (entry.prepared.belief.kind === "task") return;
+      embeddable.push({ position, text: entry.prepared.content });
+    });
+    if (embeddable.length > 0) {
       if (this.embedder.embedSync) {
-        for (let position = 0; position < preparedEntries.length; position += 1) {
-          const entry = preparedEntries[position];
-          if (!entry) continue;
-          vectors.set(position, await this.embedOne(entry.prepared.content));
+        for (const item of embeddable) {
+          vectors.set(item.position, await this.embedOne(item.text));
         }
       } else {
         const slices: Array<{ start: number; chunk: string[] }> = [];
-        for (let start = 0; start < preparedEntries.length; start += BATCH_EMBED_CHUNK) {
+        for (let start = 0; start < embeddable.length; start += BATCH_EMBED_CHUNK) {
           slices.push({
             start,
-            chunk: preparedEntries
-              .slice(start, start + BATCH_EMBED_CHUNK)
-              .map((entry) => entry.prepared.content),
+            chunk: embeddable.slice(start, start + BATCH_EMBED_CHUNK).map((item) => item.text),
           });
         }
         const workerCount = Math.min(this.embedConcurrency, slices.length);
@@ -4278,7 +4389,8 @@ export class CortexEngine {
               );
             }
             embedded.forEach((vector, offset) => {
-              vectors.set(slice.start + offset, vector);
+              const source = embeddable[slice.start + offset];
+              if (source) vectors.set(source.position, vector);
             });
           }
         };
@@ -4291,8 +4403,9 @@ export class CortexEngine {
     for (let position = 0; position < preparedEntries.length; position += 1) {
       const entry = preparedEntries[position];
       if (!entry) continue;
+      const isTask = entry.prepared.belief.kind === "task";
       const vector = vectors.get(position);
-      if (!vector) {
+      if (!vector && !isTask) {
         result.failed.push({
           index: entry.index,
           claimKey: entry.prepared.claimKey,
@@ -4695,6 +4808,177 @@ export class CortexEngine {
     return result;
   }
 
+  /**
+   * Retract ONE evidence row because a newer version of the same source
+   * replaced it — the *edit supersession* counterpart of {@link forget}.
+   *
+   * `forget()` is a ban: it writes a permanent value-keyed tombstone, so the
+   * exact text can never be recorded again (`OB-09` immutable rejection
+   * ledger). Replacing a chunk because its file changed is NOT a ban — a later
+   * `v1 → v2 → v1` git revert must be able to re-record the same text. This
+   * method therefore performs the same retrieval/provenance retraction and the
+   * same dependent-belief cascade as `forget()`, but writes **no** tombstone.
+   * Deletions (file removed, explicit `forget`) keep going through `forget()`
+   * and stay permanently tombstoned.
+   *
+   * The whole retraction is one `writeGateway.transaction` ending in a signed,
+   * hash-chained `evidence.supersede` audit entry.
+   */
+  supersedeEvidence(
+    input: SupersedeEvidenceInput,
+    signer: PrincipalKeypair,
+  ): SupersedeEvidenceResult {
+    this.tokenDocFreqCache.clear();
+    this.evidencePlaintextCache.clear();
+    this.requirePrincipal(signer);
+    if (!input.evidenceId) {
+      throw new CortexError("supersede.no_target", "evidenceId is required");
+    }
+    if (typeof input.reason !== "string" || input.reason.trim().length === 0) {
+      throw new CortexError("supersede.no_reason", "reason is required");
+    }
+    const targetEvidence = this.getEvidenceRow(input.evidenceId);
+    if (!targetEvidence) {
+      throw new CortexError(
+        "supersede.evidence_not_found",
+        `evidence ${input.evidenceId} not found`,
+      );
+    }
+    const scope = this.requireScope(input.scopeId ?? targetEvidence.scope_id);
+    if (targetEvidence.scope_id !== scope.id) {
+      throw new CortexError("supersede.scope_mismatch", "evidence belongs to another scope");
+    }
+
+    const now = this.nowFn();
+    const result: SupersedeEvidenceResult = {
+      scopeId: scope.id,
+      supersededEvidenceId: targetEvidence.id,
+      retractedBeliefIds: [],
+      survivingIndependentIds: [],
+      rebuildWorkOrderIds: [],
+      auditHash: "",
+      signature: "",
+    };
+
+    const auditHash = this.writeGateway.transaction(() => {
+      // Retract the replaced row exactly like `forget()` — but WITHOUT a value
+      // tombstone: supersession marks an edit, it does not ban the value.
+      if (targetEvidence.status === "active") {
+        this.writeGateway.setEvidenceRetracted(targetEvidence.id, now);
+        this.writeGateway.deleteEvidenceFts(targetEvidence.id);
+        this.writeGateway.deleteVector(targetEvidence.id);
+        this.writeGateway.deleteAutoEntityLinksForOwner(targetEvidence.id);
+      }
+
+      // Same dependent-belief cascade as `forget()`: rebuilds/retracts every
+      // derived belief that lost its support, keeping independently supported
+      // descendants alive.
+      const children = this.childrenByParent(scope.id);
+      const descendants: string[] = [];
+      const seen = new Set<string>();
+      const queue = [targetEvidence.id];
+      while (queue.length > 0) {
+        const current = queue.shift() as string;
+        for (const childId of children.get(current) ?? []) {
+          if (seen.has(childId)) continue;
+          seen.add(childId);
+          descendants.push(childId);
+          queue.push(childId);
+        }
+      }
+
+      const retract = new Set<string>();
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const beliefId of descendants) {
+          if (retract.has(beliefId)) continue;
+          const row = this.getBeliefRow(beliefId);
+          if (!row) continue;
+          const parents = this.derivationsForChild(beliefId);
+          const activeParents = parents.filter((edge) => {
+            if (edge.parent_type === "evidence") {
+              const evidence = this.getEvidenceRow(edge.parent_id);
+              return Boolean(evidence && evidence.status === "active");
+            }
+            if (retract.has(edge.parent_id)) return false;
+            const parent = this.getBeliefRow(edge.parent_id);
+            return Boolean(
+              parent &&
+                parent.standing !== "retracted" &&
+                parent.standing !== "superseded" &&
+                parent.expired_at === null,
+            );
+          });
+          const anyInvalidParent = activeParents.length !== parents.length;
+          const mustWithdrawSummary =
+            (row.kind === "summary" || row.kind === "community") && anyInvalidParent;
+          if (parents.length === 0 || activeParents.length === 0 || mustWithdrawSummary) {
+            retract.add(beliefId);
+            changed = true;
+          }
+        }
+      }
+
+      for (const beliefId of descendants) {
+        if (!retract.has(beliefId)) {
+          result.survivingIndependentIds.push(beliefId);
+          continue;
+        }
+        const row = this.getBeliefRow(beliefId);
+        if (!row) continue;
+        this.writeGateway.updateBelief(beliefId, { standing: "retracted", expiredAt: now });
+        this.writeGateway.deleteBeliefFts(beliefId);
+        this.writeGateway.deleteVector(beliefId);
+        this.writeGateway.deleteEntityLinksBySubject(scope.id, "belief", beliefId);
+        this.writeGateway.deleteRelationsByBelief(beliefId);
+        result.retractedBeliefIds.push(beliefId);
+        if (row.kind === "summary" || row.kind === "community") {
+          const evidenceIds = this.ancestorEvidenceIds(beliefId);
+          const order = this.insertWorkOrderInternal(
+            scope.id,
+            "rebuild_summary",
+            { beliefId, kind: row.kind, evidenceIds },
+            signer,
+          );
+          result.rebuildWorkOrderIds.push(order.id);
+        }
+      }
+
+      // Provenance conservation, identical to `forget()`: the superseded id is
+      // scrubbed from every enriched claim set in the same transaction.
+      this.enrichmentStore.scrubEvidenceProvenance(scope.id, [targetEvidence.id]);
+
+      const body = {
+        scopeId: scope.id,
+        evidenceId: targetEvidence.id,
+        sourceUri: targetEvidence.source_uri ?? null,
+        reason: input.reason,
+        retractedBeliefIds: result.retractedBeliefIds,
+        survivingIndependentIds: result.survivingIndependentIds,
+        rebuildWorkOrderIds: result.rebuildWorkOrderIds,
+        tombstones: 0,
+      };
+      const entry = this.writeGateway.appendAudit(signer, {
+        scopeId: scope.id,
+        entryType: "evidence.supersede",
+        targetId: targetEvidence.id,
+        payloadHash: sha256Hex(canonicalize(body)),
+        metadata: {
+          retractedBeliefs: result.retractedBeliefIds.length,
+          rebuildWorkOrders: result.rebuildWorkOrderIds.length,
+          // Explicit: supersession never adds to the immutable tombstone ledger.
+          tombstones: 0,
+        },
+      });
+      result.signature = signPayload(canonicalize(body), signer.privateKeyPem);
+      return entry.entryHash;
+    });
+
+    result.auditHash = auditHash;
+    return result;
+  }
+
   async rebuildFromEvidence(scopeId?: string, signer?: PrincipalKeypair): Promise<RebuildResult> {
     this.tokenDocFreqCache.clear();
     this.evidencePlaintextCache.clear();
@@ -4778,9 +5062,14 @@ export class CortexEngine {
           scope.id,
           beliefFtsText(row.claim_key, row.content),
         ]);
-        await this.storeVector("belief", row.id, scope.id, row.content);
+        // `task` stays FTS-only across a rebuild: it is lexically recallable
+        // through the row just written above, but a rebuild must never hand it
+        // a dense vector that the assert path deliberately withheld.
+        if (row.kind !== "task") {
+          await this.storeVector("belief", row.id, scope.id, row.content);
+          totals.vectorsIndexed += 1;
+        }
         totals.beliefsIndexed += 1;
-        totals.vectorsIndexed += 1;
       }
 
       if (auditSigner) {
@@ -4822,6 +5111,49 @@ export class CortexEngine {
       if (vector) map.set(`${candidate.itemType}:${candidate.itemId}`, vector);
     }
     return map;
+  }
+
+  /**
+   * Wave 31 §3.3 — opt-in greedy cosine de-duplication of ranked recall items.
+   *
+   * Walks the already-ranked list from best to worst, keeps every item, and
+   * drops a lower-ranked item whose **stored** dense vector has a cosine
+   * `>= threshold` against an item that is already kept. Items without a
+   * stored vector (e.g. FTS-only `task` beliefs) are never dropped: cosine
+   * dedup needs vectors on both sides. An absent/invalid threshold returns the
+   * input array by identity, so callers can tell nothing happened.
+   */
+  private dedupRecallItemsByCosine(
+    items: RecallItem[],
+    threshold: number | undefined,
+  ): RecallItem[] {
+    if (items.length < 2) return items;
+    if (typeof threshold !== "number" || !Number.isFinite(threshold)) return items;
+    if (threshold <= 0 || threshold > 1) return items;
+    const vectors = this.loadExactVectors(
+      items.map((item) => ({ itemType: item.type, itemId: item.id })),
+    );
+    if (vectors.size < 2) return items;
+    const kept: RecallItem[] = [];
+    for (const item of items) {
+      const vector = vectors.get(`${item.type}:${item.id}`);
+      if (vector) {
+        let duplicate = false;
+        for (const survivor of kept) {
+          const keptVector = vectors.get(`${survivor.type}:${survivor.id}`);
+          if (!keptVector || keptVector.length !== vector.length) continue;
+          const cosine = cosineFloat32(vector, keptVector);
+          if (Number.isFinite(cosine) && cosine >= threshold) {
+            duplicate = true;
+            break;
+          }
+        }
+        if (duplicate) continue;
+      }
+      kept.push(item);
+    }
+    if (kept.length === items.length) return items;
+    return kept;
   }
 
   /**
@@ -12569,6 +12901,13 @@ export class CortexEngine {
       items = packed.items;
       usedTokens = packed.usedTokens;
       excerptedItems = packed.excerptedCount;
+      // Wave 31 §3.3: opt-in cosine de-duplication of the ranked set. Absent
+      // threshold keeps the exact pre-Wave-31 result.
+      const deduped = this.dedupRecallItemsByCosine(items, request.dedupCosineThreshold);
+      if (deduped !== items) {
+        items = deduped;
+        usedTokens = items.reduce((sum, item) => sum + estimateTokens(item.content), 0);
+      }
     }
 
     const lines = items.map((item) =>
@@ -13669,6 +14008,17 @@ export class CortexEngine {
     return queryGraphCore(this.db, scope.id, options);
   }
 
+  /**
+   * Rebuilds the `entity_degrees` cache for one scope from `relations`.
+   *
+   * The enricher worker calls this after a bulk relation merge
+   * (`mergeEntityInto`) so the fast `/v1/graph/core` path never serves a stale
+   * incidence count. Delegates to the single write door (`WriteGateway`).
+   */
+  recomputeScopeDegrees(scopeId: string): number {
+    return this.writeGateway.recomputeScopeDegrees(scopeId);
+  }
+
   /** Lazy 1-hop neighborhood expansion for click-to-traverse graph navigation. */
   graphNeighborhood(scopeId: string, options: GraphNeighborhoodOptions = {}): GraphNeighborhoodResult {
     const scope = this.requireScope(scopeId);
@@ -14582,8 +14932,13 @@ export class CortexEngine {
       }
       const seq = this.writeGateway.nextSeq("beliefs", scope.id);
       const imported: BeliefRecord = { ...record, scopeId: scope.id, seq };
+      // `insertBelief` also writes the `belief_fts` row, so a `task` imported
+      // into a fresh engine stays lexically recallable without a dense vector —
+      // the same FTS-only contract the assert path enforces.
       this.writeGateway.insertBelief(imported);
-      await this.storeVector("belief", record.id, scope.id, record.content);
+      if (imported.kind !== "task") {
+        await this.storeVector("belief", record.id, scope.id, record.content);
+      }
       result.beliefsImported += 1;
       maxSeq = Math.max(maxSeq, seq);
     }
@@ -14601,21 +14956,10 @@ export class CortexEngine {
     }
 
     for (const relation of bundle.relations) {
-      this.writeGateway.run(
-        `INSERT OR IGNORE INTO relations
-         (id, scope_id, from_entity_id, to_entity_id, predicate, belief_id, weight, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          relation.id,
-          scope.id,
-          relation.fromEntityId,
-          relation.toEntityId,
-          relation.predicate,
-          relation.beliefId ?? null,
-          relation.weight ?? 1,
-          relation.createdAt,
-        ],
-      );
+      // Wave 31: the import is a relation write like any other, so it goes
+      // through the gateway (`insertRelation`) and keeps `entity_degrees`
+      // accurate instead of inserting rows behind the cache's back.
+      this.writeGateway.insertRelation({ ...relation, scopeId: scope.id });
       result.relationsImported += 1;
     }
     for (const link of bundle.entityLinks) {

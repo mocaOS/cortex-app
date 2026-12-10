@@ -13,6 +13,7 @@
  * the document list behind it.
  */
 
+import { isNoiseAutoEntity } from "./auto-graph.ts";
 import { normalizeValueText, sha256Hex } from "./crypto.ts";
 import type { WriteGateway } from "./gateway.ts";
 import { bindParams, type DatabaseHandle } from "./sqlite.ts";
@@ -101,7 +102,40 @@ export interface GraphNeighborhoodOptions {
   resolveContent?: (evidenceId: string, rawContent: string | null) => string | null;
 }
 
-export type ScopeDocumentSourceType = "upload" | "github" | "api";
+/**
+ * Where one source document came from.
+ *
+ * The three historic values (`github`, `upload`, `api`) stay first-class, and
+ * the widened union (`string & {}`) keeps any other connector plugin id
+ * (`gitlab`, `gitea`, `paperless-ngx`, …) addressable instead of silently
+ * degrading to `api`. Classification lives in {@link inferSourceType} and is
+ * mirrored in SQL by {@link sourceTypeCaseSql}, so the filter and the reported
+ * type can never disagree.
+ */
+export type ScopeDocumentSourceType = "github" | "gitlab" | "gitea" | "upload" | "api" | (string & {});
+
+/**
+ * `source_class` values that describe *how* a document was ingested rather
+ * than *which* connector produced it: they carry no source-type signal, so
+ * classification falls through to the URI scheme (and finally to `api`).
+ */
+const GENERIC_SOURCE_CLASSES: ReadonlySet<string> = new Set([
+  "",
+  "api",
+  "upload",
+  "manual",
+  "note",
+  "transcript",
+  "ingest",
+]);
+
+/** The same set rendered as a SQL `IN` list, so the two can never drift. */
+const GENERIC_SOURCE_CLASS_SQL = [...GENERIC_SOURCE_CLASSES]
+  .map((value) => `'${value}'`)
+  .join(", ");
+
+/** `source_class` of the bulk/file uploader: always an `upload` document. */
+const BULK_UPLOAD_CLASS = "bulk_upload";
 
 /**
  * How far one source document has travelled down the ingestion ladder:
@@ -166,6 +200,11 @@ export interface ScopeDocumentsResult {
 
 export interface ScopeDocumentsOptions {
   query?: string;
+  /**
+   * Source-type filter: `github`, `gitlab`, `gitea`, `paperless-ngx`,
+   * `upload`, `api` or any connector plugin id. Empty/omitted means no filter;
+   * an unknown value filters its own classification instead of being ignored.
+   */
   sourceType?: string;
   limit?: number;
   offset?: number;
@@ -213,6 +252,49 @@ const PROMOTE_EVIDENCE_ENTITY_HEAD = 2_000;
 const PROMOTE_MAX_EVIDENCE_LINKS = 20_000;
 const PROMOTE_CANDIDATE_OVERFETCH = 4;
 const PROMOTE_CANDIDATE_MAX = 200_000;
+/**
+ * Corpora above this many active documents switch to the large-corpus
+ * defaults: `minCooccurrence` defaults to 2 (a genuine cross-document signal)
+ * and ultra-generic hub names stop generating `co_occurs` edges. Small corpora
+ * keep the permissive threshold of 1, so their promoted graph is unchanged.
+ */
+const PROMOTE_LARGE_SCOPE_DOCS = 50;
+/** Hub damping starts only once a corpus is big enough for filler to dominate. */
+const PROMOTE_HUB_MIN_DOCS = 40;
+/** A name in more than this share of the documents is generic filler, not an entity. */
+const PROMOTE_HUB_DOC_FRACTION = 0.25;
+/** …but a low-document corpus must not turn a real name into a hub. */
+const PROMOTE_HUB_DOC_FLOOR = 25;
+/** Bound on the id list of one prune statement (SQLite variable limit is 999). */
+const PROMOTE_PRUNE_BATCH = 400;
+
+/**
+ * Top-K candidate window for `queryGraphCore`: a small overfetch over the
+ * requested page, so the index seek stays O(limit) even at 10^6 entities. The
+ * window only grows when noise rows (filtered in JS) would otherwise leave the
+ * page short.
+ */
+const CORE_CANDIDATE_OVERFETCH = 4;
+const CORE_CANDIDATE_WINDOW_PAD = 400;
+const CORE_CANDIDATE_WINDOW_MAX = 8_000;
+const CORE_CANDIDATE_WINDOW_RETRIES = 6;
+
+/**
+ * From this many nodes on, the "both endpoints on screen" check binds the node
+ * set into a temp table instead of two `IN (...)` lists. `relations` is then
+ * walked by `idx_relations_scope_from (scope_id, from_entity_id)`, which is
+ * ~2.3x faster than the 120x120 point-probe plan SQLite picks for the nested
+ * `IN` form at 10^5 entities / 5x10^5 relations (13 ms vs 31 ms).
+ */
+const CORE_TEMP_NODE_SET_MIN = 24;
+
+/**
+ * Below this many cached degree rows the per-row "does the entity still exist"
+ * probe is cheap enough to run exactly; above it the cache is trusted, because
+ * `adjustEntityDegrees` / `recomputeScopeDegrees` keep it transactionally
+ * consistent with `entities` (a 100k-row `EXISTS` probe costs ~60 ms).
+ */
+const DEGREE_ORPHAN_CHECK_MAX_ROWS = 5_000;
 
 interface NodeRow {
   id: string;
@@ -340,7 +422,197 @@ const DEGREE_CTE = `SELECT entity_id, COUNT(*) AS degree FROM (
   )
   GROUP BY entity_id`;
 
+/**
+ * Wave 31: the additive `entity_degrees` cache DDL, created here only for a
+ * database that predates it (the WriteGateway schema and
+ * `ensureEnrichmentSchema()` both create it; this keeps a raw legacy handle
+ * answering instead of throwing).
+ */
+const ENTITY_DEGREES_DDL = `CREATE TABLE IF NOT EXISTS entity_degrees (
+  scope_id TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  degree INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (scope_id, entity_id)
+);
+CREATE INDEX IF NOT EXISTS idx_entity_degrees_rank
+  ON entity_degrees(scope_id, degree DESC, entity_id);`;
+
+/** `entity_degrees` exists for this handle (a `sqlite_master` name lookup). */
+function hasEntityDegreesTable(db: DatabaseHandle): boolean {
+  return tableExists(db, "entity_degrees");
+}
+
+/**
+ * Wave 31 lazy degree-cache population.
+ *
+ * The hot path is an O(1) `LIMIT 1` probe on the `(scope_id, entity_id)` primary
+ * key: a populated scope costs one index seek, never a scan. Only a scope with
+ * **zero** cached rows *and* at least one relation is rebuilt, in a single
+ * `INSERT ... SELECT` over `relations` — the 4.9 s `GROUP BY` that ran on every
+ * `/v1/graph/core` call is therefore paid once, not per request.
+ */
+export function ensureScopeEntityDegrees(db: DatabaseHandle, scopeId: string): void {
+  if (!hasEntityDegreesTable(db)) {
+    db.exec(ENTITY_DEGREES_DDL);
+  }
+  const cached = queryOne<{ present: number }>(
+    db,
+    "SELECT 1 AS present FROM entity_degrees WHERE scope_id = ? LIMIT 1",
+    [scopeId],
+  );
+  if (cached) return;
+  const hasRelations = queryOne<{ present: number }>(
+    db,
+    "SELECT 1 AS present FROM relations WHERE scope_id = ? LIMIT 1",
+    [scopeId],
+  );
+  if (!hasRelations) return;
+  db.transaction(() => {
+    db.prepare("DELETE FROM entity_degrees WHERE scope_id = ?").run(...bindParams([scopeId]));
+    db.prepare(
+      `INSERT INTO entity_degrees (scope_id, entity_id, degree)
+       SELECT scope_id, entity_id, COUNT(*) AS degree FROM (
+         SELECT scope_id, from_entity_id AS entity_id FROM relations WHERE scope_id = ?
+         UNION ALL
+         SELECT scope_id, to_entity_id AS entity_id FROM relations WHERE scope_id = ?
+       )
+       GROUP BY entity_id`,
+    ).run(...bindParams([scopeId, scopeId]));
+  });
+}
+
 const EDGE_ORDER = `CASE WHEN predicate <> 'co_occurs' THEN 0 ELSE 1 END ASC, COALESCE(weight, 1) DESC, id ASC`;
+
+/**
+ * A stale noise entity: an `auto` (zero-LLM) node whose name is a filler,
+ * contraction or discourse marker (`"Yeah"`, `"I've"`, `"I'll"`).
+ *
+ * Live corpora promoted these as graph hubs before `isNoiseAutoEntity()` gated
+ * the extractor, so the read path hides any that are still persisted. Real
+ * typed entities (`kind` other than `auto`) are never filtered, and a pure
+ * Tier A scope keeps every clean `auto` node.
+ */
+function isNoiseAutoNode(row: { kind: string | null; normalized_name: string }): boolean {
+  return row.kind === "auto" && isNoiseAutoEntity(row.normalized_name);
+}
+
+/** Drop stale noise `auto` rows from a candidate page, preserving order. */
+function withoutNoiseAutoNodes(rows: NodeRow[]): NodeRow[] {
+  return rows.some((row) => row.kind === "auto") ? rows.filter((row) => !isNoiseAutoNode(row)) : rows;
+}
+
+/**
+ * Typed-entity preference shared by every node page: LLM-extracted / curated
+ * entities (`kind` present and not `auto`) sort ahead of legacy `auto`
+ * fallbacks, then degree, then document frequency, then the deterministic
+ * normalized name. On a pure Tier A scope every row is `auto`, so the first
+ * key is constant and the order is the historic degree ranking.
+ */
+const TYPED_FIRST = `CASE WHEN e.kind IS NULL OR e.kind = 'auto' THEN 1 ELSE 0 END ASC`;
+
+/**
+ * Fetches one candidate window and, when noise rows would leave the page
+ * short, retries with a wider window (bounded). The caller passes a
+ * `fetch(window)` that honours the window as a SQL `LIMIT`.
+ */
+function fetchNodePage(fetch: (window: number) => NodeRow[], limit: number): NodeRow[] {
+  let window = Math.min(limit * CORE_CANDIDATE_OVERFETCH, limit + CORE_CANDIDATE_WINDOW_PAD);
+  for (let attempt = 0; ; attempt += 1) {
+    const rows = fetch(window);
+    const kept = withoutNoiseAutoNodes(rows);
+    const exhausted = rows.length < window;
+    if (kept.length >= limit || exhausted || attempt + 1 >= CORE_CANDIDATE_WINDOW_RETRIES || window >= CORE_CANDIDATE_WINDOW_MAX) {
+      return kept.slice(0, limit);
+    }
+    window = Math.min(window * 4, CORE_CANDIDATE_WINDOW_MAX);
+  }
+}
+
+/**
+ * Binds the rendered node ids into the connection-scoped temp table the core
+ * edges query joins against (the same `CREATE TEMP TABLE IF NOT EXISTS` pattern
+ * the promotion path uses for its working sets).
+ *
+ * Returns `false` when the handle refuses temp DDL (e.g. `PRAGMA query_only`),
+ * so the caller falls back to the nested `IN (...)` form instead of failing.
+ */
+function fillCoreNodeSet(db: DatabaseHandle, ids: readonly string[]): boolean {
+  try {
+    db.exec(
+      `CREATE TEMP TABLE IF NOT EXISTS __cortex_core_nodes (node_id TEXT PRIMARY KEY);
+       DELETE FROM __cortex_core_nodes;`,
+    );
+    const insert = db.prepare("INSERT OR IGNORE INTO __cortex_core_nodes (node_id) VALUES (?)");
+    for (const nodeId of ids) insert.run(nodeId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Cached degree-cache counters for one scope, in one covering-index pass.
+ *
+ * `COUNT(*)` + `SUM(degree)` over `idx_entity_degrees_rank (scope_id, degree
+ * DESC, entity_id)` is an index-only scan (~6 ms at 100k cached entities,
+ * against ~64 ms for a per-row `EXISTS` probe against `entities` and ~19 ms for
+ * `COUNT(*)` over 500k `relations`). Every relation contributes exactly two
+ * incidence increments (one per endpoint, twice for a self-loop), so the sum is
+ * the exact relation count.
+ *
+ * `connectedEntities` is the number of cached rows — i.e. entities with degree
+ * > 0 — which is exactly what the `entity_degrees` cache holds: it is only ever
+ * written by `adjustEntityDegrees` (which drops a row at degree <= 0) and
+ * `recomputeScopeDegrees` (which rebuilds from `relations`). Small scopes still
+ * verify row existence per entity, so a hand-corrupted tiny fixture answers
+ * exactly as before; a 100k-entity scope trusts the transactionally maintained
+ * invariant instead of paying the probe.
+ */
+function cachedGraphCounts(
+  db: DatabaseHandle,
+  scopeId: string,
+): {
+  beliefs: number | null;
+  entities: number | null;
+  relations: number | null;
+  connected_entities: number | null;
+} | undefined {
+  const cached = queryOne<{
+    beliefs: number | null;
+    entities: number | null;
+    cached_entities: number | null;
+    degree_sum: number | null;
+  }>(
+    db,
+    `SELECT b.beliefs AS beliefs,
+            e.entities AS entities,
+            d.cached_entities AS cached_entities,
+            d.degree_sum AS degree_sum
+     FROM (SELECT COUNT(*) AS beliefs FROM beliefs WHERE scope_id = ?) b,
+          (SELECT COUNT(*) AS entities FROM entities WHERE scope_id = ?) e,
+          (SELECT COUNT(*) AS cached_entities, COALESCE(SUM(degree), 0) AS degree_sum
+             FROM entity_degrees WHERE scope_id = ?) d`,
+    [scopeId, scopeId, scopeId],
+  );
+  if (!cached) return undefined;
+  const cachedEntities = Number(cached.cached_entities ?? 0);
+  const connected =
+    cachedEntities > DEGREE_ORPHAN_CHECK_MAX_ROWS
+      ? cachedEntities
+      : (queryOne<{ n: number | null }>(
+          db,
+          `SELECT COUNT(*) AS n FROM entity_degrees d
+            WHERE d.scope_id = ? AND d.degree > 0
+              AND EXISTS (SELECT 1 FROM entities e WHERE e.id = d.entity_id AND e.scope_id = d.scope_id)`,
+          [scopeId],
+        )?.n ?? 0);
+  return {
+    beliefs: cached.beliefs,
+    entities: cached.entities,
+    relations: Math.floor(Number(cached.degree_sum ?? 0) / 2),
+    connected_entities: Number(connected),
+  };
+}
 
 /**
  * Graph + Tier A–D counters for one scope.
@@ -350,26 +622,30 @@ const EDGE_ORDER = `CASE WHEN predicate <> 'co_occurs' THEN 0 ELSE 1 END ASC, CO
  * expired_at IS NULL`), so `documents`, `evidence`, `embeddedEvidence`,
  * `enrichedEvidence`, `unenrichedEvidence` and `graphComplete` agree 100% with
  * `enrichmentProgress()` and `listUnenrichedEvidenceIds()`. One grouped pass
- * answers all six; the curated graph counts are one further indexed query.
+ * answers all six; the curated graph counts are one further indexed query
+ * ({@link cachedGraphCounts} when the degree cache exists).
  */
 function scopeStats(db: DatabaseHandle, scopeId: string): GraphCoreStats {
-  const graph = queryOne<{
-    beliefs: number | null;
-    entities: number | null;
-    relations: number | null;
-    connected_entities: number | null;
-  }>(
-    db,
-    `WITH degree AS (${DEGREE_CTE})
-     SELECT
-       (SELECT COUNT(*) FROM beliefs WHERE scope_id = ?) AS beliefs,
-       (SELECT COUNT(*) FROM entities WHERE scope_id = ?) AS entities,
-       (SELECT COUNT(*) FROM relations WHERE scope_id = ?) AS relations,
-       (SELECT COUNT(*) FROM degree d
-          WHERE EXISTS (SELECT 1 FROM entities e WHERE e.id = d.entity_id AND e.scope_id = ?))
-         AS connected_entities`,
-    [scopeId, scopeId, scopeId, scopeId, scopeId, scopeId],
-  );
+  const hasDegrees = hasEntityDegreesTable(db);
+  const graph = hasDegrees
+    ? cachedGraphCounts(db, scopeId)
+    : queryOne<{
+        beliefs: number | null;
+        entities: number | null;
+        relations: number | null;
+        connected_entities: number | null;
+      }>(
+        db,
+        `WITH degree AS (${DEGREE_CTE})
+         SELECT
+           (SELECT COUNT(*) FROM beliefs WHERE scope_id = ?) AS beliefs,
+           (SELECT COUNT(*) FROM entities WHERE scope_id = ?) AS entities,
+           (SELECT COUNT(*) FROM relations WHERE scope_id = ?) AS relations,
+           (SELECT COUNT(*) FROM degree d
+              WHERE EXISTS (SELECT 1 FROM entities e WHERE e.id = d.entity_id AND e.scope_id = ?))
+             AS connected_entities`,
+        [scopeId, scopeId, scopeId, scopeId, scopeId, scopeId],
+      );
   const coverage = scopeDocumentsCoverage(
     db,
     scopeId,
@@ -401,6 +677,13 @@ function scopeStats(db: DatabaseHandle, scopeId: string): GraphCoreStats {
  * view never renders a field of isolated name-stubs. When a scope has no
  * connected entities the result is an honest empty core — the caller can flip
  * `connectedOnly: false` to browse the unconnected names instead.
+ *
+ * Two visual-quality rules ride on the selection: real typed entities
+ * (LLM-extracted or curated, `kind` other than `auto`) are preferred over
+ * legacy `auto` fallbacks *within the candidate page*, and stale noise `auto`
+ * nodes (`"Yeah"`, `"I've"`, …) are dropped entirely. A pure Tier A scope — all
+ * entities `kind: "auto"` — is unaffected: every row shares the typed key, so
+ * the historic degree ranking stands.
  */
 export function queryGraphCore(
   db: DatabaseHandle,
@@ -411,9 +694,39 @@ export function queryGraphCore(
   const connectedOnly = options.connectedOnly ?? true;
   const maxEdges = clampInt(options.maxEdges, CORE_DEFAULT_MAX_EDGES, 0, CORE_HARD_MAX_EDGES);
 
-  const nodeRows = queryAll<NodeRow>(
-    db,
-    `WITH degree AS (${DEGREE_CTE})
+  // Wave 31: one O(1) probe + (first call only) one populate pass, so the
+  // top-degree selection below is an index seek on `idx_entity_degrees_rank`
+  // instead of a `GROUP BY` over every relation in the scope.
+  ensureScopeEntityDegrees(db, scopeId);
+  const degreeSource = hasEntityDegreesTable(db);
+
+  /**
+   * Fast top-K: the CTE walks `idx_entity_degrees_rank (scope_id, degree DESC,
+   * entity_id)` and stops after `window` rows, so the join to `entities` and
+   * `auto_entity_stats` sees a page-sized candidate set — never the whole
+   * 100k-entity cache (which cost an extra 100k-row temp B-tree sort).
+   */
+  const degreeCandidatesSql = `WITH top AS (
+       SELECT entity_id, degree FROM entity_degrees
+        WHERE scope_id = ? AND degree > 0
+        ORDER BY degree DESC, entity_id ASC
+        LIMIT ?
+     )
+     SELECT e.id AS id,
+            e.name AS name,
+            e.normalized_name AS normalized_name,
+            e.kind AS kind,
+            e.description AS description,
+            e.aliases_json AS aliases_json,
+            t.degree AS degree,
+            COALESCE(s.doc_freq, 0) AS doc_freq
+     FROM top t
+     JOIN entities e ON e.id = t.entity_id AND e.scope_id = ?
+     LEFT JOIN auto_entity_stats s
+       ON s.scope_id = e.scope_id AND s.normalized_name = e.normalized_name
+     ORDER BY ${TYPED_FIRST}, t.degree DESC, COALESCE(s.doc_freq, 0) DESC, e.normalized_name ASC
+     LIMIT ?`;
+  const legacyNodesSql = `WITH degree AS (${DEGREE_CTE})
      SELECT e.id AS id,
             e.name AS name,
             e.normalized_name AS normalized_name,
@@ -427,10 +740,62 @@ export function queryGraphCore(
      LEFT JOIN auto_entity_stats s
        ON s.scope_id = e.scope_id AND s.normalized_name = e.normalized_name
      WHERE e.scope_id = ?${connectedOnly ? " AND d.degree > 0" : ""}
-     ORDER BY degree DESC, doc_freq DESC, e.normalized_name ASC
-     LIMIT ?`,
-    [scopeId, scopeId, scopeId, limit],
-  );
+     ORDER BY ${TYPED_FIRST}, degree DESC, doc_freq DESC, e.normalized_name ASC
+     LIMIT ?`;
+  /** Unconnected name-stubs, for `connectedOnly: false` when the page is short. */
+  const unconnectedFillSql = `SELECT e.id AS id,
+            e.name AS name,
+            e.normalized_name AS normalized_name,
+            e.kind AS kind,
+            e.description AS description,
+            e.aliases_json AS aliases_json,
+            0 AS degree,
+            COALESCE(s.doc_freq, 0) AS doc_freq
+     FROM entities e
+     LEFT JOIN auto_entity_stats s
+       ON s.scope_id = e.scope_id AND s.normalized_name = e.normalized_name
+     WHERE e.scope_id = ?
+       AND e.id NOT IN (
+         SELECT d.entity_id FROM entity_degrees d
+          WHERE d.scope_id = ? AND d.degree > 0
+            AND EXISTS (SELECT 1 FROM entities ce WHERE ce.id = d.entity_id AND ce.scope_id = d.scope_id)
+       )
+     ORDER BY ${TYPED_FIRST}, COALESCE(s.doc_freq, 0) DESC, e.normalized_name ASC
+     LIMIT ?`;
+
+  let nodeRows: NodeRow[];
+  if (!degreeSource) {
+    nodeRows = fetchNodePage(
+      (window) =>
+        queryAll<NodeRow>(
+          db,
+          legacyNodesSql,
+          connectedOnly ? [scopeId, scopeId, scopeId, window] : [scopeId, scopeId, window],
+        ),
+      limit,
+    );
+  } else if (connectedOnly) {
+    nodeRows = fetchNodePage(
+      (window) => queryAll<NodeRow>(db, degreeCandidatesSql, [scopeId, window, scopeId, window]),
+      limit,
+    );
+  } else {
+    // Connected entities first (they own every positive degree), then the
+    // unconnected name-stubs ordered by document frequency and name — the exact
+    // deterministic order the pre-Wave-31 `LEFT JOIN degree` produced.
+    const connected = fetchNodePage(
+      (window) => queryAll<NodeRow>(db, degreeCandidatesSql, [scopeId, window, scopeId, window]),
+      limit,
+    );
+    nodeRows = connected;
+    if (connected.length < limit) {
+      const fill = fetchNodePage(
+        (window) => queryAll<NodeRow>(db, unconnectedFillSql, [scopeId, scopeId, window]),
+        limit - connected.length,
+      );
+      nodeRows = [...connected, ...fill];
+    }
+  }
   const nodes = nodeRows.map(mapNode);
   const stats = scopeStats(db, scopeId);
 
@@ -441,22 +806,36 @@ export function queryGraphCore(
   // Every returned edge must have both endpoints on screen.
   const ids = nodes.map((node) => node.id);
   const idList = placeholders(ids.length);
-  const edgeRows = queryAll<EdgeRow>(
-    db,
-    `SELECT id AS id,
+  const useTempNodeSet = ids.length >= CORE_TEMP_NODE_SET_MIN && fillCoreNodeSet(db, ids);
+  const edgeSelect = `SELECT id AS id,
             from_entity_id AS source,
             to_entity_id AS target,
             predicate AS predicate,
             COALESCE(weight, 1) AS weight,
-            description AS description
+            description AS description`;
+  const edgeRows = useTempNodeSet
+    ? queryAll<EdgeRow>(
+        db,
+        `${edgeSelect}
+     FROM relations r
+     JOIN __cortex_core_nodes t ON t.node_id = r.to_entity_id
+     WHERE r.scope_id = ?
+       AND r.from_entity_id IN (${idList})
+     ORDER BY ${EDGE_ORDER}
+     LIMIT ?`,
+        [scopeId, ...ids, maxEdges],
+      )
+    : queryAll<EdgeRow>(
+        db,
+        `${edgeSelect}
      FROM relations
      WHERE scope_id = ?
        AND from_entity_id IN (${idList})
        AND to_entity_id IN (${idList})
      ORDER BY ${EDGE_ORDER}
      LIMIT ?`,
-    [scopeId, ...ids, ...ids, maxEdges],
-  );
+        [scopeId, ...ids, ...ids, maxEdges],
+      );
   const seen = new Set<string>();
   const edges: GraphCoreEdge[] = [];
   for (const row of edgeRows) {
@@ -770,29 +1149,67 @@ export function queryGraphNeighborhood(
   };
 }
 
+/**
+ * Classifies one document's source.
+ *
+ * Precedence: URI scheme first (a connector's own scheme is authoritative),
+ * then the explicit connector `source_class` (`gitlab`, `gitea`, `github`,
+ * `paperless-ngx`), then the ingest-method classes (`bulk_upload` → `upload`),
+ * and finally any other non-empty `source_class` is returned as-is — that is
+ * how a connector plugin id (`immich`, `nextcloud`, …) survives instead of
+ * silently becoming `api`.
+ */
 function inferSourceType(sourceUri: string, sourceClass: string): ScopeDocumentSourceType {
-  if (sourceUri.startsWith("github://")) return "github";
+  const uri = sourceUri.toLowerCase();
+  const sourceTypeClass = sourceClass.trim().toLowerCase();
+  if (uri.startsWith("gitlab://") || sourceTypeClass === "gitlab") return "gitlab";
+  if (uri.startsWith("gitea://") || sourceTypeClass === "gitea") return "gitea";
+  if (uri.startsWith("github://") || sourceTypeClass === "github") return "github";
+  if (uri.startsWith("paperless://") || sourceTypeClass === "paperless-ngx") return "paperless-ngx";
   if (
-    sourceUri.startsWith("upload://") ||
-    sourceUri.startsWith("file://") ||
-    sourceClass === "bulk_upload"
+    uri.startsWith("upload://") ||
+    uri.startsWith("file://") ||
+    uri.startsWith("dir://") ||
+    sourceTypeClass === BULK_UPLOAD_CLASS
   ) {
     return "upload";
   }
-  return "api";
+  if (GENERIC_SOURCE_CLASSES.has(sourceTypeClass)) return "api";
+  return sourceTypeClass;
 }
 
-function sourceTypeFilter(sourceType: ScopeDocumentSourceType): string {
-  const github = "source_uri LIKE 'github://%'";
-  const uploadUris = "(source_uri LIKE 'upload://%' OR source_uri LIKE 'file://%')";
-  switch (sourceType) {
-    case "github":
-      return github;
-    case "upload":
-      return `(NOT (${github}) AND (${uploadUris} OR source_class = 'bulk_upload'))`;
-    default:
-      return `(NOT (${github} OR ${uploadUris} OR source_class = 'bulk_upload'))`;
-  }
+/**
+ * The SQL twin of {@link inferSourceType}, evaluated over the grouped `docs`
+ * CTE (which exposes `doc_key`, `source_uri` and `source_class`).
+ *
+ * One expression answers both the reported type and the filter, so a requested
+ * `sourceType` can never disagree with the value on the returned row.
+ */
+function sourceTypeCaseSql(): string {
+  const uri = "LOWER(COALESCE(doc_key, source_uri, ''))";
+  const sourceTypeClass = "LOWER(TRIM(COALESCE(source_class, '')))";
+  return `CASE
+    WHEN ${uri} LIKE 'gitlab://%' OR ${sourceTypeClass} = 'gitlab' THEN 'gitlab'
+    WHEN ${uri} LIKE 'gitea://%' OR ${sourceTypeClass} = 'gitea' THEN 'gitea'
+    WHEN ${uri} LIKE 'github://%' OR ${sourceTypeClass} = 'github' THEN 'github'
+    WHEN ${uri} LIKE 'paperless://%' OR ${sourceTypeClass} = 'paperless-ngx' THEN 'paperless-ngx'
+    WHEN ${uri} LIKE 'upload://%' OR ${uri} LIKE 'file://%' OR ${uri} LIKE 'dir://%'
+      OR ${sourceTypeClass} = '${BULK_UPLOAD_CLASS}' THEN 'upload'
+    WHEN ${sourceTypeClass} IN (${GENERIC_SOURCE_CLASS_SQL}) THEN 'api'
+    ELSE ${sourceTypeClass}
+  END`;
+}
+
+/**
+ * Filter for any requested source type — `github`, `gitlab`, `gitea`,
+ * `paperless-ngx`, `upload`, `api` or a connector plugin id.
+ *
+ * The requested value is bound as a parameter and compared against the same
+ * classification the row reports, so an unknown connector id filters its own
+ * documents instead of being silently dropped.
+ */
+function sourceTypeFilter(sourceType: string): { sql: string; params: unknown[] } {
+  return { sql: `(${sourceTypeCaseSql()} = ?)`, params: [sourceType.trim().toLowerCase()] };
 }
 
 function parseMetadata(raw: string | null): Record<string, unknown> {
@@ -833,9 +1250,16 @@ function tableExists(db: DatabaseHandle, table: string): boolean {
  * A vector is "dense" when a real embedder produced it. The built-in
  * `cortex-ngram-hash*` (and any other `hash*`) embedder is the Tier A lexical
  * stand-in, so it never counts as a Tier C embedding.
+ *
+ * The predicate is parameterized by table alias because the coverage memo
+ * fingerprints exactly the same rows the coverage query counts — the two can
+ * never disagree about what "embedded" means.
  */
-const DENSE_VECTOR_PREDICATE =
-  "v.embedder_id NOT LIKE 'cortex-ngram-hash%' AND v.embedder_id NOT LIKE 'hash%'";
+function denseEmbedderPredicate(alias: string): string {
+  return `${alias}embedder_id NOT LIKE 'cortex-ngram-hash%' AND ${alias}embedder_id NOT LIKE 'hash%'`;
+}
+
+const DENSE_VECTOR_PREDICATE = denseEmbedderPredicate("v.");
 
 /**
  * Documents grouped by `source_uri`, one row per document, with the additive
@@ -946,8 +1370,139 @@ function emptyCoverage(): ScopeDocumentsCoverage {
 /**
  * Full-scope Tier A–D coverage: one grouped pass over the scope's active
  * evidence, never narrowed by search, paging or the enrichment filter.
+ *
+ * The grouped pass is the most expensive read on a live scope (68,863 chunks
+ * across 1,615 documents is ~200 ms), and `/v1/graph/core` asks for it on every
+ * call — so the answer is memoized per `(connection, scope)` behind a
+ * {@link coverageWatermark}: a hit costs one cheap index-only fingerprint
+ * (< 1 ms of work plus ~8 ms of counting at 68,863 chunks) instead of the full
+ * regroup, and ANY evidence, enrichment or embedding change moves the
+ * watermark immediately, so the cached object can never be stale.
  */
+const COVERAGE_MEMO = new WeakMap<DatabaseHandle, Map<string, CoverageMemoEntry>>();
+/** Bounded per connection; scopes are few, but a long-lived process must not grow forever. */
+const COVERAGE_MEMO_MAX_SCOPES = 256;
+
+interface CoverageMemoEntry {
+  watermark: string;
+  value: ScopeDocumentsCoverage;
+}
+
+function coverageMemoFor(db: DatabaseHandle): Map<string, CoverageMemoEntry> {
+  let memo = COVERAGE_MEMO.get(db);
+  if (!memo) {
+    memo = new Map();
+    COVERAGE_MEMO.set(db, memo);
+  }
+  return memo;
+}
+
+/**
+ * The exact inputs of the coverage value, as one cheap fingerprint.
+ *
+ * Every component is an index-only scan (or an O(1) seek) on an existing
+ * per-scope index, so the fingerprint costs ~8 ms at 68,863 chunks instead of
+ * the ~200 ms regroup it validates:
+ *
+ *  - `max_seq` — the scope's monotonic sequence (`MAX(seq)`, a single index
+ *    seek): every append to the scope moves it. Evidence is append-only
+ *    (nothing in the engine issues `DELETE FROM evidence`; `forget()` retracts),
+ *    so an append can never hide behind an unchanged watermark.
+ *  - `retracted` — `COUNT(*) … status = 'retracted'` (an index seek on the
+ *    `(scope_id, status)` index, so it reads only the retracted rows, not all
+ *    68,863): a retraction or un-retraction changes it immediately. `active`
+ *    is `total - retracted`, and the row count only changes through appends —
+ *    which move `max_seq` — so the active/inactive counts of the brief are
+ *    covered by this O(1) pair. (A payload wipe always retracts in the same
+ *    transaction, so the unindexed `expired_at` column never needs a scan.)
+ *  - `enrichment` / `enriched_at` — `enrichment_state` rows and their latest
+ *    timestamp: Tier D enrichment added, removed or re-run.
+ *  - `dense` — vectors that count as Tier C by the exact
+ *    {@link DENSE_VECTOR_PREDICATE} the coverage query uses: an embedding
+ *    added, deleted, or replaced hash → dense.
+ *
+ * A `null` return means "cannot fingerprint this handle" (legacy schema), and
+ * the caller then always recomputes instead of trusting a memo.
+ */
+function coverageWatermark(
+  db: DatabaseHandle,
+  scopeId: string,
+  hasVectors: boolean,
+  hasEnrichmentState: boolean,
+): string | null {
+  const row = queryOne<{
+    max_seq: number | null;
+    retracted: number | null;
+    enrichment: number | null;
+    enriched_at: number | null;
+    dense: number | null;
+  }>(
+    db,
+    `SELECT
+       (SELECT COALESCE(MAX(seq), 0) FROM evidence WHERE scope_id = ?) AS max_seq,
+       (SELECT COUNT(*) FROM evidence WHERE scope_id = ? AND status = 'retracted') AS retracted,
+       ${
+         hasEnrichmentState
+           ? `(SELECT COUNT(*) FROM enrichment_state WHERE scope_id = ?) AS enrichment,
+              (SELECT COALESCE(MAX(enriched_at), 0) FROM enrichment_state WHERE scope_id = ?)
+                AS enriched_at`
+           : "0 AS enrichment, 0 AS enriched_at"
+       },
+       ${
+         hasVectors
+           ? `(SELECT COUNT(*) FROM vectors WHERE scope_id = ?
+                 AND ${denseEmbedderPredicate("")}) AS dense`
+           : "0 AS dense"
+       }`,
+    hasEnrichmentState
+      ? hasVectors
+        ? [scopeId, scopeId, scopeId, scopeId, scopeId]
+        : [scopeId, scopeId, scopeId, scopeId]
+      : hasVectors
+        ? [scopeId, scopeId, scopeId]
+        : [scopeId, scopeId],
+  );
+  if (!row) return null;
+  return [
+    Number(row.max_seq ?? 0),
+    Number(row.retracted ?? 0),
+    Number(row.enrichment ?? 0),
+    Number(row.enriched_at ?? 0),
+    Number(row.dense ?? 0),
+    hasVectors ? 1 : 0,
+    hasEnrichmentState ? 1 : 0,
+  ].join(":");
+}
+
 function scopeDocumentsCoverage(
+  db: DatabaseHandle,
+  scopeId: string,
+  hasVectors: boolean,
+  hasEnrichmentState: boolean,
+): ScopeDocumentsCoverage {
+  let watermark: string | null = null;
+  try {
+    watermark = coverageWatermark(db, scopeId, hasVectors, hasEnrichmentState);
+  } catch {
+    // A handle that cannot answer the fingerprint always recomputes.
+    watermark = null;
+  }
+  const memo = watermark === null ? undefined : coverageMemoFor(db);
+  if (memo && watermark !== null) {
+    const cached = memo.get(scopeId);
+    // The value is copied out, so a caller mutating its result can never
+    // corrupt the memo (and two callers never share one object).
+    if (cached && cached.watermark === watermark) return { ...cached.value };
+  }
+  const value = computeScopeDocumentsCoverage(db, scopeId, hasVectors, hasEnrichmentState);
+  if (memo && watermark !== null) {
+    if (memo.size >= COVERAGE_MEMO_MAX_SCOPES && !memo.has(scopeId)) memo.clear();
+    memo.set(scopeId, { watermark, value });
+  }
+  return { ...value };
+}
+
+function computeScopeDocumentsCoverage(
   db: DatabaseHandle,
   scopeId: string,
   hasVectors: boolean,
@@ -1003,6 +1558,12 @@ function scopeDocumentsCoverage(
  * back to `evidence://<id>` so it is still addressable. Search, source-type and
  * enrichment filters run in SQL over the grouped rows, so only the requested
  * page crosses into JS. The returned `coverage` is always scope-wide.
+ *
+ * Source type is classified by {@link inferSourceType} (URI scheme, then the
+ * connector `source_class`, then the ingest-method classes) and filtered with
+ * the identical SQL expression, so any requested type — `github`, `gitlab`,
+ * `gitea`, `paperless-ngx`, `upload`, `api` or a connector plugin id — both
+ * reports and filters consistently.
  */
 export function listScopeDocuments(
   db: DatabaseHandle,
@@ -1012,9 +1573,11 @@ export function listScopeDocuments(
   const limit = clampInt(options.limit, DOCUMENTS_DEFAULT_LIMIT, 1, DOCUMENTS_MAX_LIMIT);
   const offset = clampInt(options.offset, 0, 0, 1_000_000_000);
   const query = typeof options.query === "string" ? options.query.trim() : "";
+  // Any non-empty source type is honoured: the historic three, the multi-forge
+  // schemes (`gitlab`, `gitea`, `paperless-ngx`) and connector plugin ids.
   const sourceType =
-    options.sourceType === "github" || options.sourceType === "upload" || options.sourceType === "api"
-      ? options.sourceType
+    typeof options.sourceType === "string" && options.sourceType.trim().length > 0
+      ? options.sourceType.trim().toLowerCase()
       : undefined;
   const hasVectors = tableExists(db, "vectors");
   const hasEnrichmentState = tableExists(db, "enrichment_state");
@@ -1029,7 +1592,9 @@ export function listScopeDocuments(
     filterParams.push(pattern, pattern);
   }
   if (sourceType) {
-    filters.push(sourceTypeFilter(sourceType));
+    const filter = sourceTypeFilter(sourceType);
+    filters.push(filter.sql);
+    filterParams.push(...filter.params);
   }
   const enrichmentFilter = enrichmentFilterSql(options.enrichment);
   if (enrichmentFilter) filters.push(enrichmentFilter);
@@ -1132,6 +1697,83 @@ function isPromotableAutoName(name: string): boolean {
 }
 
 /**
+ * Number of distinct *active source documents* in a scope — the corpus size the
+ * Auto-KG defaults scale with (1,615 meeting transcripts, not 68,863 chunks).
+ *
+ * Grouped exactly like `listScopeDocuments`, and read once per promotion, so
+ * the adaptive thresholds cost one scan of `evidence` rather than a pass over
+ * every link row.
+ */
+function scopeDocumentTotal(gateway: WriteGateway, scopeId: string): number {
+  try {
+    return (
+      gateway.get<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM (
+           SELECT COALESCE(NULLIF(source_uri, ''), 'evidence://' || id) AS doc_key
+           FROM evidence
+           WHERE scope_id = ? AND status = 'active' AND expired_at IS NULL
+           GROUP BY doc_key
+         )`,
+        [scopeId],
+      )?.n ?? 0
+    );
+  } catch {
+    // A legacy database without the active/expiry columns cannot size the
+    // corpus; the small-corpus defaults are the safe fallback.
+    return 0;
+  }
+}
+
+/**
+ * Deletes the stale junk `auto` entities a pre-hygiene promotion left behind
+ * (`"Yeah"`, `"I've"`, `"I'll"`, `"It's"`, …) together with **every** relation
+ * that lists them as an endpoint and their mention links.
+ *
+ * Scoped so it can never touch real knowledge: only `kind = 'auto'` rows whose
+ * deterministic `ent_auto_*` id marks them as zero-LLM promotions, and only
+ * when `isNoiseAutoEntity()` rejects the stored name. Runs on rebuild, so an
+ * existing database loses `"Yeah"` when the operator clicks Rebuild Graph —
+ * without re-ingesting a single document.
+ *
+ * The relation delete is deliberately *not* limited to `co_occurs`: an older
+ * build (or a hand-written fixture) may have attached a typed edge to a junk
+ * node, and deleting the entity alone would leave an orphan relation — and an
+ * orphan `entity_degrees` row — that no read path could ever resolve. Removing
+ * every referencing edge first is what makes the prune total.
+ */
+function pruneStaleAutoEntities(gateway: WriteGateway, scopeId: string): number {
+  const rows = gateway.all<{ id: string; normalized_name: string }>(
+    `SELECT id, normalized_name FROM entities
+      WHERE scope_id = ? AND kind = 'auto' AND id LIKE 'ent\\_auto\\_%' ESCAPE '\\'
+      ORDER BY id ASC`,
+    [scopeId],
+  );
+  const junk: string[] = [];
+  for (const row of rows) {
+    if (isNoiseAutoEntity(row.normalized_name)) junk.push(row.id);
+  }
+  for (let start = 0; start < junk.length; start += PROMOTE_PRUNE_BATCH) {
+    const batch = junk.slice(start, start + PROMOTE_PRUNE_BATCH);
+    const list = placeholders(batch.length);
+    gateway.run(
+      `DELETE FROM relations
+        WHERE scope_id = ?
+          AND (from_entity_id IN (${list}) OR to_entity_id IN (${list}))`,
+      [scopeId, ...batch, ...batch],
+    );
+    gateway.run(`DELETE FROM entity_links WHERE scope_id = ? AND entity_id IN (${list})`, [
+      scopeId,
+      ...batch,
+    ]);
+    gateway.run(`DELETE FROM entities WHERE scope_id = ? AND kind = 'auto' AND id IN (${list})`, [
+      scopeId,
+      ...batch,
+    ]);
+  }
+  return junk.length;
+}
+
+/**
  * Uncapped Auto-KG promotion.
  *
  * The engine's `promoteAutoGraph()` keeps to a fixed head (2k entities / 20k
@@ -1141,6 +1783,23 @@ function isPromotableAutoName(name: string): boolean {
  * co-occurrence pair at or above `minCooccurrence` is promoted. Explicit
  * positive caps are respected and, unless `preserveHead` is set, the promoted
  * set is trimmed to exactly that cap.
+ *
+ * Four corpus-hygiene rules keep a 10^5-name graph readable:
+ *
+ * 1. `isNoiseAutoEntity()` rejects fillers and contractions (`"Yeah"`,
+ *    `"I've"`) before promotion, and the same gate prunes stale junk
+ *    `ent_auto_*` rows already persisted in `entities` on rebuild;
+ * 2. ultra-generic hubs keep their entity row but generate no `co_occurs`
+ *    edges, so filler can no longer form a quadratic cross-meeting hairball.
+ *    A name is a hub when `doc_freq > max(25, floor(totalDocs * 0.25))` **and**
+ *    the scope has more than 40 active documents. The floor is `25` documents,
+ *    so damping only ever starts at 26 (or more) documents — never at a
+ *    quarter of a tiny corpus — and the `max()` makes the threshold
+ *    monotonic in corpus size: 40 docs → 26+, 100 docs → 26+, 200 docs → 51+,
+ *    1,615 docs → 404+;
+ * 3. `minCooccurrence` defaults to 2 for corpora above 50 documents (a genuine
+ *    cross-document signal) and to 1 for smaller ones;
+ * 4. `entity_degrees` is rebuilt once at the end from the final `relations`.
  *
  * Idempotent: rows are deterministic (`ent_auto_<hash>`) and inserted with
  * `INSERT OR IGNORE` / `upsertEntity`, so repeated calls only add what is
@@ -1161,7 +1820,16 @@ export function promoteAutoGraphUncapped(
     typeof options.maxRelations === "number" && Number.isFinite(options.maxRelations) && options.maxRelations > 0
       ? Math.trunc(options.maxRelations)
       : undefined;
-  const minCooccurrence = clampInt(options.minCooccurrence, 2, 1, 1_000);
+  // Corpus size drives the defaults, never the caller's explicit threshold: a
+  // >50-document corpus needs two documents of evidence before a pair is a
+  // signal, while a small corpus keeps the permissive threshold of 1.
+  const totalDocs = scopeDocumentTotal(gateway, scopeId);
+  const minCooccurrence =
+    typeof options.minCooccurrence === "number" && Number.isFinite(options.minCooccurrence)
+      ? clampInt(options.minCooccurrence, 1, 1, 1_000)
+      : totalDocs > PROMOTE_LARGE_SCOPE_DOCS
+        ? 2
+        : 1;
   const preserveHead = options.preserveHead ?? false;
   const now = options.now ?? gateway.now();
 
@@ -1188,6 +1856,9 @@ export function promoteAutoGraphUncapped(
       : Math.min(Math.max(keptEntityLimit * PROMOTE_CANDIDATE_OVERFETCH, 100), PROMOTE_CANDIDATE_MAX);
 
   const counts = gateway.transaction(() => {
+    // Stale junk from a pre-hygiene build leaves before any counting, so the
+    // returned deltas and the rebuilt degree cache describe the clean graph.
+    pruneStaleAutoEntities(gateway, scopeId);
     const candidates = gateway
       .all<AutoCandidateRow>(
         `SELECT s.normalized_name AS normalized_name,
@@ -1204,9 +1875,23 @@ export function promoteAutoGraphUncapped(
          LIMIT ?`,
         [scopeId, candidateLimit],
       )
-      .filter((row) => isPromotableAutoName(row.normalized_name));
+      // Two independent gates: the lexical quality gate (parser debris) and the
+      // universal noise gate (fillers and contractions).
+      .filter((row) => isPromotableAutoName(row.normalized_name) && !isNoiseAutoEntity(row.normalized_name));
     const keptCandidates =
       explicitEntities === undefined ? candidates : candidates.slice(0, keptEntityLimit);
+
+    // Ultra-generic names: present in more than `max(25, 25% of documents)` of a
+    // >40-document corpus. They keep an entity row (they *are* mentioned) but
+    // generate no `co_occurs` edges, which is what turned a 1,615-transcript
+    // corpus into a 500k-edge hairball.
+    const hubDocFreq =
+      totalDocs > PROMOTE_HUB_MIN_DOCS
+        ? Math.max(PROMOTE_HUB_DOC_FLOOR, Math.floor(totalDocs * PROMOTE_HUB_DOC_FRACTION))
+        : Number.POSITIVE_INFINITY;
+    const hubNames = keptCandidates
+      .filter((row) => row.doc_freq > hubDocFreq)
+      .map((row) => row.normalized_name);
 
     const autoEntityCount = (): number =>
       gateway.get<{ n: number }>(
@@ -1251,17 +1936,22 @@ export function promoteAutoGraphUncapped(
     // number of link rows instead of quadratic in the live table.
     gateway.db.exec(
       `CREATE TEMP TABLE IF NOT EXISTS __cortex_promote_top (normalized_name TEXT PRIMARY KEY);
+       CREATE TEMP TABLE IF NOT EXISTS __cortex_promote_hub (normalized_name TEXT PRIMARY KEY);
        CREATE TEMP TABLE IF NOT EXISTS __cortex_promote_links (owner_id TEXT NOT NULL, normalized_name TEXT NOT NULL);
        CREATE INDEX IF NOT EXISTS __cortex_promote_links_owner
          ON __cortex_promote_links(owner_id, normalized_name);
        DELETE FROM __cortex_promote_links;
-       DELETE FROM __cortex_promote_top;`,
+       DELETE FROM __cortex_promote_top;
+       DELETE FROM __cortex_promote_hub;`,
     );
     for (const row of keptCandidates) {
       if (row.normalized_name.length < 2) continue;
       gateway.run("INSERT OR IGNORE INTO __cortex_promote_top (normalized_name) VALUES (?)", [
         row.normalized_name,
       ]);
+    }
+    for (const name of hubNames) {
+      gateway.run("INSERT OR IGNORE INTO __cortex_promote_hub (normalized_name) VALUES (?)", [name]);
     }
     gateway.run(
       `INSERT INTO __cortex_promote_links (owner_id, normalized_name)
@@ -1278,6 +1968,8 @@ export function promoteAutoGraphUncapped(
        CROSS JOIN __cortex_promote_links b
        WHERE b.owner_id = a.owner_id
          AND b.normalized_name > a.normalized_name
+         AND a.normalized_name NOT IN (SELECT normalized_name FROM __cortex_promote_hub)
+         AND b.normalized_name NOT IN (SELECT normalized_name FROM __cortex_promote_hub)
        GROUP BY a.normalized_name, b.normalized_name
        HAVING COUNT(*) >= ?
        ORDER BY co DESC, a.normalized_name ASC, b.normalized_name ASC
@@ -1297,7 +1989,9 @@ export function promoteAutoGraphUncapped(
         createdAt: now,
       });
     }
-    gateway.db.exec("DELETE FROM __cortex_promote_links; DELETE FROM __cortex_promote_top");
+    gateway.db.exec(
+      "DELETE FROM __cortex_promote_links; DELETE FROM __cortex_promote_top; DELETE FROM __cortex_promote_hub",
+    );
 
     // An existing over-cap graph must not keep edges created by an earlier,
     // differently-thresholded build: trim to the strongest explicit cap.
@@ -1365,6 +2059,11 @@ export function promoteAutoGraphUncapped(
         evidenceLinks += 1;
       }
     }
+
+    // Wave 31: the promotion inserts, replaces and trims relations inside this
+    // transaction, so the degree cache is rebuilt once at the end from the
+    // final `relations` state (never incrementally per insert).
+    gateway.recomputeScopeDegrees(scopeId);
 
     return {
       entities: autoEntityCount() - entitiesBefore,

@@ -14,6 +14,10 @@
  * `resolveEvidenceContent` (usually `engine.getEvidence(id)?.content`) to
  * decrypt it. Rows that stay unresolved are counted as `skipped`.
  *
+ * Wave 31: `kind = 'task'` beliefs are FTS-only by contract, so the belief scan
+ * excludes them — a re-embed pass never gives an ephemeral task a dense vector.
+ * `kind = 'instruction'` is embedded exactly like every other kind.
+ *
  * Media-bearing evidence is embedded from its text (and caption when the
  * resolved content includes it); multimodal embedding stays on the write path.
  */
@@ -119,6 +123,7 @@ export async function reembedScopeVectors(request: ReembedRequest): Promise<Reem
   const beliefRows = gateway.all<BeliefScanRow>(
     `SELECT id, content FROM beliefs
       WHERE scope_id = ? AND standing NOT IN ('retracted','superseded') AND expired_at IS NULL
+        AND kind != 'task'
       ORDER BY seq`,
     [scopeId],
   );

@@ -6,6 +6,8 @@
  * no adapter can bypass signing, tombstone checks or the audit hash chain.
  */
 
+import type { ScopeOntology } from "./ontology.ts";
+
 export type ScopeKind = "private" | "team" | "org";
 
 export interface ScopePolicy {
@@ -17,6 +19,12 @@ export interface ScopePolicy {
   requireHumanApproval: boolean;
   allowedModels?: string[];
   allowedEndpoints?: string[];
+  /**
+   * Optional declarative per-scope entity/edge schema (Wave 30
+   * `ScopeOntology`). Persisted inside `scopes.policy_json`, so a scope without
+   * one keeps the built-in Cortex vocabulary and a byte-identical policy row.
+   */
+  ontology?: ScopeOntology;
 }
 
 export interface ScopeRecord extends ScopePolicy {
@@ -70,13 +78,24 @@ export const STANDING_ORDER: readonly Standing[] = [
   "superseded",
 ] as const;
 
+/**
+ * Belief kinds.
+ *
+ * `"task"` is ephemeral and **FTS-only**: it is written to `beliefs` and
+ * `belief_fts` (so `recall()` finds it lexically) but never gets a dense
+ * vector, because a short-lived task would otherwise pollute semantic recall
+ * and be re-embedded by every `reembedScope()` pass. `"instruction"` is a
+ * normal embedded kind.
+ */
 export type BeliefKind =
   | "fact"
   | "entity"
   | "relation"
   | "procedure"
   | "summary"
-  | "community";
+  | "community"
+  | "task"
+  | "instruction";
 
 export type PrincipalKind = "human" | "agent" | "curator" | "service";
 
@@ -308,12 +327,14 @@ export interface TombstoneRecord {
 
 export type AuditEntryType =
   | "scope.create"
+  | "scope.update"
   | "principal.register"
   | "evidence.record"
   | "belief.assert"
   | "belief.approve"
   | "belief.retract"
   | "forget"
+  | "evidence.supersede"
   | "tombstone"
   | "work_order.create"
   | "work_order.claim"
@@ -481,6 +502,14 @@ export interface RecallRequest {
   conformalCalibration?: import("./evidence-set.ts").ConformalCalibration;
   /** Optional flag to record a traversal trace row in `traversal_traces` (default false to keep hot-path writes zero-overhead unless opted in). */
   recordTrace?: boolean;
+  /**
+   * Opt-in Wave 31 cosine de-duplication of the ranked recall items. When set
+   * to a threshold in `(0, 1]` (e.g. `0.65`), a lower-ranked item whose stored
+   * dense vector has cosine `>= threshold` against an already-kept
+   * higher-ranked item is greedily dropped. Absent/`undefined` keeps the
+   * existing result byte-identical.
+   */
+  dedupCosineThreshold?: number;
 }
 
 export interface RecallCitation {
@@ -631,6 +660,37 @@ export interface ForgetResult {
   survivingIndependentIds: string[];
   rebuildWorkOrderIds: string[];
   cryptoShredded: boolean;
+  auditHash: string;
+  signature: string;
+}
+
+/**
+ * Retract ONE evidence row because a newer version of the same source replaced
+ * it (an edited file, a rewritten wiki page) — never because the value is
+ * banned.
+ *
+ * `ForgetInput` is a ban: it writes a permanent value-keyed tombstone (`OB-09`
+ * immutable rejection ledger). Supersession is an *edit marker*, so it writes
+ * no tombstone and a later `v1 → v2 → v1` revert can re-record the exact same
+ * text, while an explicit `forget({ value })` keeps blocking it forever.
+ */
+export interface SupersedeEvidenceInput {
+  /** Defaults to the owning scope of `evidenceId`. */
+  scopeId?: string;
+  evidenceId: string;
+  reason: string;
+}
+
+export interface SupersedeEvidenceResult {
+  scopeId: string;
+  /** The replaced evidence row: retracted, never deleted, never tombstoned. */
+  supersededEvidenceId: string;
+  /** Descendant beliefs withdrawn because their support disappeared. */
+  retractedBeliefIds: string[];
+  /** Descendant beliefs that kept independent support and stayed active. */
+  survivingIndependentIds: string[];
+  /** `rebuild_summary` work orders queued for withdrawn derived beliefs. */
+  rebuildWorkOrderIds: string[];
   auditHash: string;
   signature: string;
 }

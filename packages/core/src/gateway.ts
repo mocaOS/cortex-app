@@ -294,6 +294,20 @@ CREATE TABLE IF NOT EXISTS relations (
 CREATE INDEX IF NOT EXISTS idx_relations_scope_from ON relations(scope_id, from_entity_id);
 CREATE INDEX IF NOT EXISTS idx_relations_belief ON relations(belief_id);
 
+-- Wave 31: additive, self-maintaining incidence-degree cache. One row per
+-- entity that has at least one relation, maintained incrementally by every
+-- gateway relation write and rebuilt lazily / on demand
+-- (recomputeScopeDegrees). The covering index makes "top-degree entities of
+-- a scope" an index scan instead of a 500k-row GROUP BY over relations.
+CREATE TABLE IF NOT EXISTS entity_degrees (
+  scope_id TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  degree INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (scope_id, entity_id)
+);
+CREATE INDEX IF NOT EXISTS idx_entity_degrees_rank
+  ON entity_degrees(scope_id, degree DESC, entity_id);
+
 CREATE TABLE IF NOT EXISTS tombstones (
   id TEXT PRIMARY KEY,
   scope_id TEXT NOT NULL,
@@ -554,6 +568,20 @@ export class WriteGateway {
       const parsed = JSON.parse(row.policy_json) as ScopeRecord;
       return { ...parsed, createdAt: row.created_at, createdBy: row.created_by };
     });
+  }
+
+  /**
+   * Persists an edited scope (name + full policy row, including an optional
+   * `ontology`). The `scopes` table is the single source of policy truth, so a
+   * policy change is one UPDATE — never a delete/re-insert — and the
+   * `policy_json` blob stays the exact `ScopeRecord` a reader reconstructs.
+   */
+  updateScope(scope: ScopeRecord): void {
+    this.run("UPDATE scopes SET name = ?, policy_json = ? WHERE id = ?", [
+      scope.name,
+      canonicalize(scope),
+      scope.id,
+    ]);
   }
 
   insertPrincipal(principal: PrincipalRecord): void {
@@ -1050,6 +1078,9 @@ export class WriteGateway {
       this.run("DELETE FROM evidence_fts WHERE scope_id = ?", [scopeId]);
       this.run("DELETE FROM belief_fts WHERE scope_id = ?", [scopeId]);
       this.run("DELETE FROM vectors WHERE scope_id = ?", [scopeId]);
+      // The degree cache is derived from `relations`; a rebuild drops it and
+      // the next `queryGraphCore` repopulates it lazily.
+      this.run("DELETE FROM entity_degrees WHERE scope_id = ?", [scopeId]);
       this.deleteAutoEntityLinksForScope(scopeId);
       this.vectorIndex?.clear(scopeId);
     } else {
@@ -1058,6 +1089,7 @@ export class WriteGateway {
       this.run("DELETE FROM vectors");
       this.run("DELETE FROM auto_entity_links");
       this.run("DELETE FROM auto_entity_stats");
+      this.run("DELETE FROM entity_degrees");
       this.vectorIndex?.clear();
     }
   }
@@ -1190,7 +1222,7 @@ export class WriteGateway {
   }
 
   insertRelation(relation: RelationEdge): void {
-    this.run(
+    const result = this.run(
       `INSERT OR IGNORE INTO relations
        (id, scope_id, from_entity_id, to_entity_id, predicate, belief_id, weight, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1205,10 +1237,98 @@ export class WriteGateway {
         relation.createdAt,
       ],
     );
+    // `INSERT OR IGNORE` can be a no-op on a UNIQUE(scope, from, to, predicate)
+    // collision; the degree cache must only move when a row was really written.
+    if (Number(result.changes) > 0) {
+      this.adjustEntityDegrees(relation.scopeId, [
+        { entityId: relation.fromEntityId, delta: 1 },
+        { entityId: relation.toEntityId, delta: 1 },
+      ]);
+    }
   }
 
   deleteRelationsByBelief(beliefId: string): void {
+    const doomed = this.all<{ scope_id: string; from_entity_id: string; to_entity_id: string }>(
+      "SELECT scope_id, from_entity_id, to_entity_id FROM relations WHERE belief_id = ?",
+      [beliefId],
+    );
     this.run("DELETE FROM relations WHERE belief_id = ?", [beliefId]);
+    if (doomed.length === 0) return;
+    const deltasByScope = new Map<string, Array<{ entityId: string; delta: number }>>();
+    for (const row of doomed) {
+      let deltas = deltasByScope.get(row.scope_id);
+      if (!deltas) {
+        deltas = [];
+        deltasByScope.set(row.scope_id, deltas);
+      }
+      deltas.push({ entityId: row.from_entity_id, delta: -1 });
+      deltas.push({ entityId: row.to_entity_id, delta: -1 });
+    }
+    for (const [scopeId, deltas] of deltasByScope) this.adjustEntityDegrees(scopeId, deltas);
+  }
+
+  // ---- entity degrees (Wave 31 large-graph cache) ----
+
+  /**
+   * Atomically applies incidence-degree deltas to `entity_degrees`.
+   *
+   * Positive deltas upsert; a row whose degree drops to `<= 0` is deleted, so
+   * the cache only ever holds connected entities (an absent row means degree
+   * 0). The update runs inside a transaction, so a relation insert and its two
+   * degree bumps are one atomic unit.
+   */
+  adjustEntityDegrees(
+    scopeId: string,
+    deltas: ReadonlyArray<{ entityId: string; delta: number }>,
+  ): void {
+    if (deltas.length === 0) return;
+    this.transaction(() => {
+      const upsert = this.db.prepare(
+        `INSERT INTO entity_degrees (scope_id, entity_id, degree) VALUES (?, ?, ?)
+         ON CONFLICT(scope_id, entity_id) DO UPDATE SET degree = degree + excluded.degree`,
+      );
+      const drop = this.db.prepare(
+        "DELETE FROM entity_degrees WHERE scope_id = ? AND entity_id = ? AND degree <= 0",
+      );
+      for (const entry of deltas) {
+        if (!Number.isFinite(entry.delta) || entry.delta === 0) continue;
+        upsert.run(scopeId, entry.entityId, Math.trunc(entry.delta));
+        if (entry.delta < 0) drop.run(scopeId, entry.entityId);
+      }
+    });
+  }
+
+  /**
+   * Rebuilds the `entity_degrees` cache for one scope from `relations` in a
+   * single `INSERT ... SELECT`: one `UNION ALL` incidence pass (`from` + `to`,
+   * so a self-loop counts twice) grouped per entity. Used by the lazy
+   * population, by the enricher after bulk promotion, and by the enricher
+   * worker after an entity merge. Returns the number of cached entities.
+   */
+  recomputeScopeDegrees(scopeId: string): number {
+    return this.transaction(() => {
+      this.run("DELETE FROM entity_degrees WHERE scope_id = ?", [scopeId]);
+      const result = this.run(
+        `INSERT INTO entity_degrees (scope_id, entity_id, degree)
+         SELECT scope_id, entity_id, COUNT(*) AS degree FROM (
+           SELECT scope_id, from_entity_id AS entity_id FROM relations WHERE scope_id = ?
+           UNION ALL
+           SELECT scope_id, to_entity_id AS entity_id FROM relations WHERE scope_id = ?
+         )
+         GROUP BY entity_id`,
+        [scopeId, scopeId],
+      );
+      return Number(result.changes);
+    });
+  }
+
+  /** True when `entity_degrees` already holds at least one row for the scope (O(1) probe). */
+  hasEntityDegrees(scopeId: string): boolean {
+    const row = this.get<{ present: number }>(
+      "SELECT 1 AS present FROM entity_degrees WHERE scope_id = ? LIMIT 1",
+      [scopeId],
+    );
+    return Boolean(row);
   }
 
   // ---- coordination ----

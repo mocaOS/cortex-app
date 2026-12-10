@@ -167,6 +167,53 @@ const DIALOG_NOISE_WORDS = new Set([
 ]);
 
 /**
+ * Single-word conversational fillers, discourse markers, adverbs, quantifiers
+ * and indefinite pronouns that are never a standalone entity in *any* document
+ * type. Unlike {@link DIALOG_NOISE_WORDS} this set is not gated on the
+ * transcript shape: a live corpus of 1,615 meeting transcripts and memos made
+ * "Yeah" (1,359 relations across 1,116 documents), "Okay", "Sure" and
+ * "Actually" the top-degree hubs of the derived graph.
+ *
+ * It applies to **single-word** candidates only, so real multi-word names that
+ * share a token with it ("New York", "Well Fargo", "Good Friday",
+ * "No Country for Old Men") keep being extracted.
+ */
+const UNIVERSAL_SINGLE_WORD_NOISE: ReadonlySet<string> = new Set([
+  // interjections / acknowledgements
+  "yeah", "yep", "yup", "nope", "nah", "okay", "ok", "alright", "uh", "um",
+  "umm", "hmm", "hm", "ah", "oh", "ooh", "wow", "hey", "hi", "hello", "bye",
+  "thanks", "thank", "please", "sorry", "sure", "yes", "no",
+  // discourse markers / stance adverbs
+  "actually", "basically", "honestly", "literally", "obviously", "apparently",
+  "anyway", "anyways", "whatever", "whenever", "wherever", "meanwhile",
+  "otherwise", "furthermore", "moreover", "nonetheless", "nevertheless",
+  "therefore", "however", "although", "though", "because", "unless", "until",
+  "besides", "instead", "maybe", "perhaps", "probably", "definitely",
+  "certainly", "totally", "exactly", "precisely", "absolutely", "really",
+  "truly", "just", "still", "already", "almost", "always", "never", "often",
+  "sometimes", "usually", "again",
+  // deictic place / time adverbs
+  "here", "there", "now", "then", "today", "tomorrow", "yesterday", "tonight",
+  // indefinite pronouns / generic fillers
+  "something", "anything", "everything", "nothing", "someone", "anyone",
+  "everyone", "nobody", "somebody", "everybody", "stuff", "things", "thing",
+  // bare adjectives / quantifiers that only ever qualify a name
+  "right", "well", "fine", "true", "false", "great", "nice", "cool", "good",
+  "bad", "best", "better", "worse", "worst", "very", "much", "more", "most",
+  "less", "least", "many", "few", "several", "both", "either", "neither",
+  "each", "every", "other", "another", "same", "different", "such", "own",
+  "first", "second", "third", "last", "next", "new", "old", "big", "small",
+  "long", "short", "high", "low",
+  // German equivalents (incl. ASCII spellings)
+  "ja", "nein", "genau", "also", "halt", "eigentlich", "irgendwie", "natürlich",
+  "natuerlich", "vielleicht", "trotzdem", "allerdings", "übrigens", "uebrigens",
+  "hallo", "danke", "bitte", "klar", "gut", "super",
+  // dangling contraction clitics: stored as names when a contraction slipped
+  // through ("I've" → "i ve" → "ve" also promoted on its own)
+  "ve", "ll", "re",
+]);
+
+/**
  * Prepositions that join two unrelated names into one capitalized span
  * ("Aurora in Frankfurt", "Breakfast at Tiffany's"). Both sides are separate
  * mentions; the joined span alone would lose both anchors.
@@ -185,13 +232,55 @@ const TRANSCRIPT_ROLES = new Set([
   "speaker", "interviewer", "interviewee", "participant", "moderator", "narrator",
 ]);
 
-/** True when the head of the document is a role-labelled dialogue. */
+/**
+ * Real meeting transcripts rarely use `User:` / `Assistant:`. They are either
+ * timestamped (`[00:12]`, `00:12:34`) or turn-labelled with the participants'
+ * own names (`Rene: …`, `Alex Weber: …`). Both shapes are dialogue scaffolding
+ * just like the chat roles above, so they must enable the same hygiene pass.
+ */
+const TRANSCRIPT_TIMESTAMP =
+  /(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|\b\d{1,2}:\d{2}:\d{2}\b)/gu;
+const TRANSCRIPT_TIMESTAMP_MIN = 3;
+const TRANSCRIPT_SPEAKER_TURN =
+  /(?:^|\n)[ \t>*_~-]*\p{Lu}[\p{Ll}]{1,18}(?: \p{Lu}[\p{Ll}]{1,18})?[ \t]*:/gu;
+const TRANSCRIPT_SPEAKER_TURN_MIN = 4;
+
+/**
+ * Section labels that share the `Label:` shape with a speaker turn but name no
+ * entity: meeting *notes* repeat them across thousands of documents, which is
+ * exactly the fake-hub shape this module exists to prevent. Speaker names,
+ * by contrast, are the anchors a personal-memory recall needs.
+ */
+const SECTION_LABEL_NOISE: ReadonlySet<string> = new Set([
+  "action", "actions", "decision", "decisions", "status", "owner", "owners",
+  "update", "updates", "topic", "topics", "risk", "risks", "todo", "task",
+  "tasks", "issue", "issues", "blocker", "blockers", "date", "time",
+  "attendees", "participants", "location", "goal", "goals", "item", "items",
+  "discussion", "takeaway", "takeaways", "deadline", "due", "budget",
+  "metrics", "demo", "intro", "recap", "outcome", "outcomes", "follow",
+  "timeline", "scope", "cost", "costs", "learnings", "homework",
+]);
+
+/**
+ * True when the document is (or is headed by) a dialogue: any two role labels,
+ * three timestamps, or four name-labelled turn lines.
+ */
 function looksLikeTranscript(text: string): boolean {
   let labels = 0;
   for (const match of text.matchAll(TRANSCRIPT_LABEL)) {
     if (!TRANSCRIPT_ROLES.has((match[1] as string).toLowerCase())) continue;
     labels += 1;
     if (labels >= TRANSCRIPT_MIN_LABELS) return true;
+  }
+  let timestamps = 0;
+  for (const _ of text.matchAll(TRANSCRIPT_TIMESTAMP)) {
+    timestamps += 1;
+    if (timestamps >= TRANSCRIPT_TIMESTAMP_MIN) return true;
+  }
+  let turns = 0;
+  for (const _ of text.matchAll(TRANSCRIPT_SPEAKER_TURN)) {
+    turns += 1;
+    if (turns >= TRANSCRIPT_SPEAKER_TURN_MIN) return true;
   }
   return false;
 }
@@ -252,7 +341,6 @@ const PHRASE_PATTERN = new RegExp(
 );
 const ACRONYM_PATTERN = /[A-Z]{2,}[0-9]*/gu;
 const CODE_PATTERN = /[\p{L}]{1,8}-[\p{L}\p{N}]{1,10}/gu;
-const SENTENCE_BREAK = /[.!?。！？\n]/u;
 
 /**
  * Canonical storage key. `normalizedName` is what query n-grams match and what
@@ -265,6 +353,68 @@ export function normalizeAutoEntityName(displayName: string): string {
     .replace(/[^\p{L}\p{N}\s-]+/gu, " ")
     .replace(/\s+/gu, " ")
     .trim();
+}
+
+/**
+ * English contractions and German colloquial elisions.
+ *
+ * `CAP_WORD` allows apostrophes, so `I've`, `It's` or `Don't` reach
+ * {@link isStopEntity} as `"i ve"`, `"it s"`, `"don t"` — and `ve`, `ll`, `re`,
+ * `m`, `d`, `t` are not retrieval stopwords, which let them through as graph
+ * hubs. Every form is registered both as written and in its normalized
+ * (apostrophe-stripped) shape so display and stored names are covered.
+ *
+ * Genuine apostrophe names are *not* listed: `O'Reilly` → `"o reilly"`,
+ * `McDonald's` → `"mcdonald s"`, `D'Angelo` → `"d angelo"` survive.
+ */
+const CONTRACTION_FORMS: ReadonlyArray<string> = [
+  "I've", "I'll", "I'm", "I'd", "It's", "That's", "This's", "There's",
+  "Here's", "What's", "Who's", "Where's", "When's", "How's", "He's", "She's",
+  "We're", "You're", "They're", "We've", "You've", "They've", "We'll",
+  "You'll", "They'll", "He'll", "She'll", "We'd", "You'd", "They'd", "He'd",
+  "She'd", "Don't", "Doesn't", "Didn't", "Won't", "Wouldn't", "Can't",
+  "Couldn't", "Shouldn't", "Isn't", "Aren't", "Wasn't", "Weren't", "Hasn't",
+  "Haven't", "Hadn't", "Mustn't", "Let's", "Ain't", "Y'all",
+  // German colloquial elisions ("gibt's", "geht's", …)
+  "Gibt's", "Geht's", "Ist's", "Hab's", "Mach's",
+];
+
+/**
+ * Display + normalized contraction shapes, plus the bare normalized elisions
+ * (`"gibt s"`, `"geht s"`, …) the brief calls out explicitly.
+ */
+const CONTRACTION_NOISE: ReadonlySet<string> = new Set([
+  ...CONTRACTION_FORMS.flatMap((form) => [form.toLowerCase(), normalizeAutoEntityName(form)]),
+  "gibt s", "geht s", "ist s", "hab s", "mach s",
+]);
+
+/**
+ * Universal entity-hygiene test over a display *or* already-normalized name.
+ *
+ * Returns true when the name is a contraction (`"I've"` / `"i ve"`, and any
+ * span that *starts* with one: `"Don't Forget"` / `"don t forget"`), a
+ * single-word conversational filler / discourse marker / generic pronoun
+ * (`"Yeah"`, `"Okay"`, `"natürlich"`), or empty. Multi-word names are only
+ * rejected for the contraction shape, so `"New York"`, `"Well Fargo"`,
+ * `"Good Friday"` and `"No Country for Old Men"` stay extractable.
+ *
+ * Exported so the uncapped Auto-KG promotion (`promoteAutoGraphUncapped`) can
+ * apply the same gate to stored `auto_entity_stats` names and prune junk
+ * `ent_auto_*` rows on rebuild.
+ */
+export function isNoiseAutoEntity(displayOrNormalized: string): boolean {
+  const raw = String(displayOrNormalized ?? "").normalize("NFKC").trim();
+  if (raw.length === 0) return true;
+  if (CONTRACTION_NOISE.has(raw.toLowerCase())) return true;
+  const normalizedName = normalizeAutoEntityName(raw);
+  if (normalizedName.length < 2) return true;
+  if (CONTRACTION_NOISE.has(normalizedName)) return true;
+  const words = normalizedName.split(" ").filter((word) => word.length > 0);
+  // A span that opens with a contraction is a clause, not a name:
+  // "Don't Forget" → "don t forget", "We're Going to Frankfurt" → "we re …".
+  if (words.length >= 2 && CONTRACTION_NOISE.has(`${words[0]} ${words[1]}`)) return true;
+  if (words.length === 1) return UNIVERSAL_SINGLE_WORD_NOISE.has(words[0] as string);
+  return false;
 }
 
 /** True when a whole normalized name is nothing but function words. */
@@ -283,6 +433,81 @@ function stripLeadStopwords(words: string[]): string[] {
     start += 1;
   }
   return start === 0 ? words : words.slice(start);
+}
+
+/**
+ * Clause-head verbs / participles that may follow a contraction at the start of
+ * a capitalized span ("I've **got**", "We're **going** to Frankfurt",
+ * "Don't **forget** the Kubernetes"). Only consulted *after* a leading
+ * contraction was removed, so it can never eat a name on its own.
+ */
+const CONTRACTION_CLAUSE_HEADS: ReadonlySet<string> = new Set([
+  "got", "get", "gets", "getting", "go", "goes", "going", "gone",
+  "forget", "forgot", "forgotten", "think", "thought", "know", "knew",
+  "known", "see", "saw", "seen", "check", "checking", "checked", "tell",
+  "told", "say", "said", "saying", "ask", "asked", "take", "took", "taken",
+  "make", "made", "making", "want", "wanted", "need", "needed", "try",
+  "tried", "look", "looked", "looking", "keep", "kept", "bring", "brought",
+  "do", "did", "done", "put", "come", "came", "coming", "work", "worked",
+  "working", "use", "used", "using", "call", "called", "send", "sent",
+  "add", "added", "update", "updated", "book", "booked", "move", "moved",
+  "plan", "planned", "schedule", "scheduled", "review", "reviewed", "fix",
+  "fixed", "run", "ran", "running", "start", "started", "finish",
+  "finished", "handle", "handled", "install", "installed", "deploy",
+  "deployed", "migrate", "migrated", "push", "pushed", "ship", "shipped",
+  "confirm", "confirmed", "follow", "following", "hold", "held", "wait",
+  "waiting", "leave", "left", "meet", "met", "sign", "signed", "approve",
+  "approved", "discuss", "discussed", "agree", "agreed", "remind",
+  "reminded", "ping", "pinged", "email", "emailed", "write", "wrote",
+  "written", "read", "cover", "covered", "mention", "mentioned", "include",
+  "included", "open", "opened", "close", "closed",
+]);
+
+/** True when a head token carries no name signal in a clause remnant. */
+function isClauseHeadNoise(word: string): boolean {
+  const core = wordCore(word);
+  if (core.length === 0) return true;
+  return (
+    CONTRACTION_CLAUSE_HEADS.has(core) ||
+    SENTENCE_LEAD_STOPWORDS.has(core) ||
+    CONNECTOR_WORDS.has(core) ||
+    isRetrievalStopword(core)
+  );
+}
+
+/**
+ * Removes a leading contraction — and the clause head it opens — from a
+ * candidate span: `"We're Going to Frankfurt"` → `"Frankfurt"`,
+ * `"Don't Forget the Kubernetes"` → `"Kubernetes"`. Returns `null` when only
+ * clause scaffolding is left (`"I've Got"`), and the span unchanged when it
+ * does not start with a contraction, so `O'Reilly`, `McDonald's`,
+ * `Tiffany's`, `D'Angelo` and `St. John's` are untouched.
+ */
+function stripContractionHead(display: string): string | null {
+  const words = display.split(/[ \t]+/u).filter((word) => word.length > 0);
+  if (words.length === 0) return null;
+  let start = 0;
+  let stripped = false;
+  while (start < words.length) {
+    const head = words[start] as string;
+    if (CONTRACTION_NOISE.has(normalizeAutoEntityName(head))) {
+      start += 1;
+      stripped = true;
+      continue;
+    }
+    // A span that already carries the normalized two-token shape ("i ve got").
+    const next = words[start + 1];
+    if (next !== undefined && CONTRACTION_NOISE.has(`${wordCore(head)} ${wordCore(next)}`)) {
+      start += 2;
+      stripped = true;
+      continue;
+    }
+    break;
+  }
+  if (!stripped) return words.join(" ");
+  while (start < words.length && isClauseHeadNoise(words[start] as string)) start += 1;
+  if (start >= words.length) return null;
+  return words.slice(start).join(" ");
 }
 
 interface TitleCandidate {
@@ -342,6 +567,93 @@ function parentheticalBase(title: string): string | null {
 }
 
 /**
+ * Escapes a literal for `new RegExp(...)`. Only called with single-word
+ * candidates, but the full set keeps hyphenated / apostrophe names safe.
+ */
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+/**
+ * True when the character at `index` opens a sentence / list item / turn:
+ * start of text, a terminator (`.!?` incl. CJK), a newline, a speaker colon
+ * (`": "`), or a Markdown bullet / blockquote / emphasis marker (`- `, `* `,
+ * `> `).
+ */
+function isSentenceStartAt(text: string, index: number): boolean {
+  if (index <= 0) return true;
+  let cursor = index - 1;
+  let skipped = 0;
+  while (cursor >= 0 && (text[cursor] === " " || text[cursor] === "\t")) {
+    cursor -= 1;
+    skipped += 1;
+  }
+  if (cursor < 0) return true;
+  const last = text[cursor] as string;
+  if (last === "\n") return true;
+  if (last === "." || last === "!" || last === "?" || last === "。" || last === "！" || last === "？") {
+    return true;
+  }
+  if (skipped === 0) return false;
+  if (last === ":") return true;
+  if (last === "-" || last === "*" || last === ">" || last === "_" || last === "~") {
+    return /(?:^|\n)[ \t>*_~-]*[-*>_~]$/u.test(text.slice(0, cursor + 1));
+  }
+  return false;
+}
+
+/**
+ * Words that look like an identifier rather than an ordinary sentence-initial
+ * word: acronyms (`GDPR`, `FBI`), CamelCase / clitic names (`McDonald`,
+ * `PostgreSQL`, `O'Reilly`), hyphenated or alphanumeric identifiers
+ * (`SARS-CoV-2`, `IL-6`).
+ */
+function isDistinctiveSingleWord(word: string): boolean {
+  if (/[0-9-]/u.test(word)) return true;
+  const uppercase = (word.match(/\p{Lu}/gu) ?? []).length;
+  return uppercase >= 2;
+}
+
+/**
+ * True when `word` also appears as a `Name:` turn label at the start of a line.
+ * In a real meeting transcript that is the strongest proper-noun signal there
+ * is: the label lists the participants, even when the body never repeats the
+ * name mid-sentence. Section labels (`Action:`, `Status:`, …) are excluded.
+ */
+function isSpeakerTurnLabel(text: string, word: string): boolean {
+  if (SECTION_LABEL_NOISE.has(wordCore(word))) return false;
+  const pattern = new RegExp(
+    `(?:^|\\n)[ \\t>*_~-]*${escapeRegExp(word)}[ \\t]*:`,
+    "gu",
+  );
+  return pattern.test(text);
+}
+
+/**
+ * Counts whole-word occurrences of `word` (case-insensitive) that are
+ * capitalized **mid-sentence** — i.e. recur as a proper noun, not merely as a
+ * sentence-initial capital. A lone `"Frankfurt"` that only ever opens a
+ * sentence is ordinary prose; `"Aurora"` that recurs as `"Aurora"` inside a
+ * sentence is a name.
+ */
+function countMidSentenceCapitalized(text: string, word: string): number {
+  if (!/\p{L}/u.test(word)) return 0;
+  const pattern = new RegExp(
+    `(?<![\\p{L}\\p{N}])${escapeRegExp(word)}(?![\\p{L}\\p{N}])`,
+    "giu",
+  );
+  let count = 0;
+  for (const match of text.matchAll(pattern)) {
+    const surface = match[0];
+    const first = [...surface][0] ?? "";
+    if (!/\p{Lu}/u.test(first)) continue;
+    if (isSentenceStartAt(text, match.index ?? 0)) continue;
+    count += 1;
+  }
+  return count;
+}
+
+/**
  * Extracts up to {@link AUTO_ENTITY_LIMIT} deduplicated entity mentions from a
  * raw document, ordered by structural weight (title first).
  */
@@ -352,13 +664,25 @@ export function extractAutoEntities(content: string): AutoEntityMention[] {
   const found = new Map<string, AutoEntityMention>();
   const transcript = looksLikeTranscript(text);
   const consider = (display: string, weight: number, isTitle: boolean): void => {
+    // A span that opens inside a contraction is a clause, not a name:
+    // "I've Got" → nothing, "We're Going to Frankfurt" → "Frankfurt",
+    // "Don't Forget the Kubernetes" → "Kubernetes".
+    const decontracted = stripContractionHead(display);
+    if (decontracted === null) return;
+    display = decontracted;
     // Dialog roles, weekdays/months and conversational fillers are structural
     // noise in a diarised session, never entities: drop the span (or just its
     // noisy head).
     if (transcript) {
       const cleaned = stripDialogNoise(display);
       if (cleaned === null) return;
-      display = cleaned;
+      // Stripping a noisy head ("Basically the Frankfurt replica" → "the
+      // Frankfurt") can expose a fresh lead stopword; strip that too. Titles
+      // keep their surface form — they are what the passage is about.
+      display = isTitle
+        ? cleaned
+        : stripLeadStopwords(cleaned.split(/[ \t]+/u).filter((word) => word.length > 0)).join(" ");
+      if (display.length === 0) return;
     }
     const normalizedName = normalizeAutoEntityName(display);
     // A title is structurally meaningful even when every word is a function
@@ -366,6 +690,10 @@ export function extractAutoEntities(content: string): AutoEntityMention[] {
     // *about*, so it stays as an entity.
     const titleLike = isTitle && normalizedName.split(" ").length >= 2;
     if (isStopEntity(normalizedName) && !titleLike) return;
+    // Contractions and single-word conversational fillers are never entities,
+    // in any document type: "Yeah", "I've" and "Okay" must not become hubs.
+    // A multi-word title is exempt (`"Good Friday"`, `"New York"`).
+    if (!titleLike && isNoiseAutoEntity(display)) return;
     const existing = found.get(normalizedName);
     if (!existing) {
       found.set(normalizedName, {
@@ -396,7 +724,6 @@ export function extractAutoEntities(content: string): AutoEntityMention[] {
   }
 
   // 2) Proper-noun multi-word spans.
-  let lowerText: string | null = null;
   let candidates = 0;
   PHRASE_PATTERN.lastIndex = 0;
   for (const match of text.matchAll(PHRASE_PATTERN)) {
@@ -415,17 +742,21 @@ export function extractAutoEntities(content: string): AutoEntityMention[] {
     const distinct = kept.filter((word) => !isRetrievalStopword(word.toLowerCase()));
     if (distinct.length === 0) continue;
 
-    const sentenceStart =
-      start === 0 || SENTENCE_BREAK.test(text.slice(Math.max(0, start - 2), start));
     if (kept.length === 1) {
       const word = kept[0] as string;
-      const wordLower = word.toLowerCase();
-      // A lone capitalized word at a sentence start is usually just the first
-      // ordinary word of the sentence unless the term recurs in the document.
-      if (sentenceStart && wordLower.length > 2) {
-        if (lowerText === null) lowerText = text.toLowerCase();
-        const recurred = lowerText.indexOf(wordLower, start + raw.length) !== -1;
-        if (!recurred) continue;
+      // A lone capitalized word that only ever opens a sentence is ordinary
+      // prose: "Yeah, I've been…", "Really, that happened?" or a paragraph
+      // starting "Frankfurt is cold." are *not* names. It is a real
+      // single-word name only when it recurs capitalized mid-sentence
+      // ("… at Aurora …"), or is an acronym / CamelCase / hyphenated
+      // identifier. (The old rule kept any sentence-initial word that merely
+      // appeared again in lowercase, which inverted the signal.)
+      if (word.length > 2 && isSentenceStartAt(text, start) && !isDistinctiveSingleWord(word)) {
+        if (countMidSentenceCapitalized(text, word) === 0) {
+          // A `Name:` turn label (real meeting transcript) is a name even when
+          // the body never repeats it mid-sentence.
+          if (!(transcript && isSpeakerTurnLabel(text, word))) continue;
+        }
       }
     }
 

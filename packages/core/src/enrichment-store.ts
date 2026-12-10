@@ -31,6 +31,7 @@
  */
 
 import { normalizeValueText, sha256Hex } from "./crypto.ts";
+import { WriteGateway } from "./gateway.ts";
 import { bindParams, type DatabaseHandle } from "./sqlite.ts";
 
 const ENTITY_DESCRIPTION_LIMIT = 600;
@@ -303,6 +304,19 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_traversal_traces_scope_created ON traversal_traces(scope_id, created_at);
+
+    -- Wave 31: additive incidence-degree cache shared with the WriteGateway
+    -- schema. The enrichment write path routes every mutation through its own
+    -- WriteGateway (adjustEntityDegrees / recomputeScopeDegrees), so the
+    -- cache has exactly one owner: the gateway.
+    CREATE TABLE IF NOT EXISTS entity_degrees (
+      scope_id TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      degree INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (scope_id, entity_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_entity_degrees_rank
+      ON entity_degrees(scope_id, degree DESC, entity_id);
   `);
 }
 
@@ -1018,12 +1032,19 @@ function clampUnit(value: number): number {
 
 export class EnrichmentStore {
   readonly db: DatabaseHandle;
+  /**
+   * The store's own single write door (`OB-02`). Degree-cache mutations from
+   * this module go through it so no SQL in `enrichment-store.ts` writes
+   * `entity_degrees` directly.
+   */
+  private readonly writeGateway: WriteGateway;
   private readonly nowFn: () => number;
 
   constructor(db: DatabaseHandle, options: { now?: () => number } = {}) {
     ensureEnrichmentSchema(db);
     this.db = db;
     this.nowFn = options.now ?? (() => Date.now());
+    this.writeGateway = new WriteGateway({ db, now: this.nowFn });
   }
 
   // ---- low-level helpers ----
@@ -1185,7 +1206,10 @@ export class EnrichmentStore {
     const now = this.now(input.now);
     const providedEvidenceIds = uniqueExact(input.evidenceIds);
 
-    return this.db.transaction(() => {
+    // Set when a loose row is folded into a typed sibling: the merge rewires
+    // and deletes relations, so the degree cache is rebuilt after the commit.
+    let degreesDirty = false;
+    const result = this.db.transaction(() => {
       const rows = this.entityRows(scopeId, normalizedName);
       let target: EntityDbRow | undefined = rows[0];
       let upgraded = false;
@@ -1199,6 +1223,7 @@ export class EnrichmentStore {
         );
         if ((target.kind === "auto" || target.kind === null) && typedSibling) {
           this.mergeEntityRows(typedSibling, target);
+          degreesDirty = true;
           target = this.entityById(typedSibling.id);
         }
       }
@@ -1302,6 +1327,8 @@ export class EnrichmentStore {
       if (!fresh) throw new Error("upsertEnrichedEntity: update lost its row");
       return this.toEnrichedEntity(fresh, created, upgraded);
     });
+    if (degreesDirty) this.writeGateway.recomputeScopeDegrees(scopeId);
+    return result;
   }
 
   // ---- enriched relations ----
@@ -1380,6 +1407,12 @@ export class EnrichmentStore {
           JSON.stringify(providedEvidenceIds),
         ],
       );
+      // Wave 31: a *new* relation row (the update branch above never adds one)
+      // raises both endpoints' cached incidence degree by exactly one.
+      this.writeGateway.adjustEntityDegrees(scopeId, [
+        { entityId: fromEntityId, delta: 1 },
+        { entityId: toEntityId, delta: 1 },
+      ]);
       return {
         id,
         scopeId,
@@ -1406,7 +1439,7 @@ export class EnrichmentStore {
    * self-loops and unique-key collisions are folded into the surviving edge.
    */
   consolidateAliases(scopeId: string): ConsolidateAliasesResult {
-    return this.db.transaction(() => {
+    const result = this.db.transaction(() => {
       let mergedEntities = 0;
       let rewiredRelations = 0;
       const merged = new Set<string>();
@@ -1452,6 +1485,14 @@ export class EnrichmentStore {
 
       return { mergedEntities, rewiredRelations };
     });
+
+    // A merge rewires and folds relations (`mergeRelationRows` deletes the
+    // loser's edge), so the cached incidence degrees are rebuilt once after the
+    // commit instead of being patched per folded edge.
+    if (result.mergedEntities > 0 || result.rewiredRelations > 0) {
+      this.writeGateway.recomputeScopeDegrees(scopeId);
+    }
+    return result;
   }
 
   // ---- provenance scrub ----
@@ -1569,6 +1610,10 @@ export class EnrichmentStore {
            AND LOWER(predicate) <> 'co_occurs'`,
         [scopeId],
       );
+      // Wave 31: any relation deletion moves the cached incidence degrees, and
+      // the exact set is only known after the cascade below, so the degree
+      // cache is rebuilt once at the end of this transaction.
+      let degreesDirty = false;
       for (const row of relationRows) {
         const provenance = parseStringArray(row.source_evidence_ids_json);
         if (provenance.length === 0) continue;
@@ -1581,6 +1626,7 @@ export class EnrichmentStore {
           !this.hasCuratedBeliefReferenceForRelation(scopeId, row)
         ) {
           this.run("DELETE FROM relations WHERE id = ?", [row.id]);
+          degreesDirty = true;
           result.relationsRemoved += 1;
           result.tripleVectorsRemoved =
             (result.tripleVectorsRemoved ?? 0) +
@@ -1609,6 +1655,13 @@ export class EnrichmentStore {
           llmCreated &&
           !this.hasCuratedBeliefReference(scopeId, row.id)
         ) {
+          const affectedRelations =
+            this.get<{ n: number }>(
+              `SELECT COUNT(*) AS n FROM relations
+               WHERE scope_id = ? AND (from_entity_id = ? OR to_entity_id = ?)`,
+              [scopeId, row.id, row.id],
+            )?.n ?? 0;
+          if (affectedRelations > 0) degreesDirty = true;
           const cascade = this.deleteEntityRow(row);
           result.entitiesRemoved += 1;
           result.entityVectorsRemoved =
@@ -1678,6 +1731,10 @@ export class EnrichmentStore {
           [JSON.stringify(remaining), scopeId, row.community_id],
         );
       }
+
+      // Wave 31: rebuild (never patch) the incidence-degree cache once the
+      // relation/entity deletions above are final for this transaction.
+      if (degreesDirty) this.writeGateway.recomputeScopeDegrees(scopeId);
 
       return result;
     });
