@@ -447,7 +447,7 @@ Per-role overrides (`CORTEX_EMBEDDING_BASE_URL`/`_API_KEY`, `CORTEX_RERANK_BASE_
 | **A** Basic | nothing | FTS5 BM25 + zero-LLM Auto-KG + HippoRAG-2 PPR + built-in CPU cross-feature rerank; zero keys, zero sockets, works unplugged | shipped default |
 | **B** Improved | `CORTEX_RERANK_MODEL=<model>` (endpoint from the shared pair) | dedicated GPU reranker over `/v1/rerank`; 15–250 ms on opted-in recall; no ingest latency or cost | set one variable — instant, in place |
 | **C** Embeddings | `CORTEX_EMBEDDING_MODEL=<model>` | paraphrase, cross-lingual and multimodal recall via arm 2 | `POST /v1/reembed` |
-| **D** Full Stack | `CORTEX_INGEST_MODEL=<model>` + `CORTEX_INGEST_CONCURRENCY` | 16× parallel LLM graph and belief ingestion, entity descriptions/aliases and human-readable community summaries | `POST /v1/enrich`, or `CORTEX_AUTO_ENRICH=on` |
+| **D** Full Stack | `CORTEX_INGEST_MODEL=<model>` + `CORTEX_INGEST_CONCURRENCY` | 32× parallel LLM graph and belief ingestion, entity descriptions/aliases and human-readable community summaries | `POST /v1/enrich`, or `CORTEX_AUTO_ENRICH=on` |
 
 ```bash
 # Rung B — a GPU reranker on the shared provider; an existing Tier A database upgrades instantly
@@ -462,10 +462,10 @@ CORTEX_EMBEDDING_MODEL=Qwen/Qwen3-VL-Embedding-2B \
 curl -X POST http://127.0.0.1:8787/v1/reembed \
   -H "X-API-Key: $CORTEX_API_KEY" -d '{"scope":"scope:private"}'
 
-# Rung D — background LLM graph enrichment, 16 chunks in flight
+# Rung D — background LLM graph enrichment, 32 chunks in flight
 CORTEX_LLM_BASE_URL=http://127.0.0.1:4000/v1 CORTEX_LLM_API_KEY=... \
 CORTEX_EMBEDDING_MODEL=Qwen/Qwen3-VL-Embedding-2B \
-CORTEX_INGEST_MODEL=jcartu/WARMIND-1017-DUO-FLARE-gb202 CORTEX_INGEST_CONCURRENCY=16 \
+CORTEX_INGEST_MODEL=jcartu/WARMIND-1017-DUO-FLARE-gb202 CORTEX_INGEST_CONCURRENCY=32 \
   cortex serve &
 curl -X POST http://127.0.0.1:8787/v1/enrich \
   -H "X-API-Key: $CORTEX_API_KEY" -d '{"scope":"scope:private"}'
@@ -481,7 +481,8 @@ Rules:
 - **Enrichment is background work.** It runs after the write commits, never blocks a write or a
   recall, is safe to kill, and resumes from its last checkpoint.
 - **Fast Tier D is one flag.** `POST /v1/enrich` with `profile: "fast"` packs about 12 adjacent
-  chunks of a document into one ~14k-char call instead of one call per chunk; the default
+  chunks of a document into one ~14k-char call instead of one call per chunk — roughly `6×`
+  faster live ingest at about `3.5×` fewer output tokens; the default
   `profile: "full"` keeps the historical per-chunk behaviour. `POST /v1/enrich/abort` cancels a
   running enrichment (and `POST /v1/reembed/abort` an embedding backfill) without losing progress.
 - **Downgrade is unsetting a variable.** Vectors stay under their `embedder_id`, LLM nodes/edges keep
@@ -511,27 +512,29 @@ errors**, measured clean and uncached (`--scale standard --cache-off --rerank-pr
 `Qwen/Qwen3-VL-Reranker-2B`, `Qwen/Qwen3-VL-Embedding-2B` and
 `jcartu/WARMIND-1017-DUO-FLARE-gb202` — is scored in full in
 `/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup` and in
-`evals/tier-ladder/results/tier-comparison.md`: 5-core composite A **71.37**, B **76.70**
-(+5.33), C **88.95** (+17.58), D **91.07** (+19.70); all-suite composite A 67.46 → D 85.00.
+`evals/tier-ladder/results/tier-comparison.md`: 5-core composite A **71.07**, B **76.01**
+(+4.94), C **89.50** (+18.43), D **90.74** (+19.67); all-suite composite A 66.97 → D 84.61.
 `--cache-off` disables the durable **disk L2** cache, so no vectors survive from one run to
 the next; repeated texts inside one run are still answered from that run's in-memory **L1**,
-shared across tiers and counted as in-run dedupe (`3,366` L1 hits across the run, `3,362` of
+shared across tiers and counted as in-run dedupe (`3,394` L1 hits across the run, `3,390` of
 them in Tier D).
 
 On "optimize my Cortex config", read `/health` (`capabilities.*`) plus `GET /v1/reembed/status`
 and `GET /v1/enrich/status`, ask about the corpus (multilingual? long transcripts? multi-hop
 research? strict local latency?), then quote the measured tradeoff:
 
-- **A → B**: **+5.33 pts** 5-core (`longmemeval 0.749 → 0.833`, `scifact 0.724 → 0.791`),
-  zero ingest cost, query p50 `32.8 → 675.3 ms`.
-- **B → C**: **+12.25 pts** 5-core, most on cross-lingual `0.504 → 0.938`, via in-place
+- **A → B**: **+4.94 pts** 5-core (`longmemeval 0.748 → 0.808`, `scifact 0.723 → 0.761`),
+  zero ingest cost, query p50 `35.6 → 673.4 ms`.
+- **B → C**: **+13.49 pts** 5-core, most on cross-lingual `0.525 → 0.938`, via in-place
   `POST /v1/reembed` with zero re-uploads.
-- **C → D**: **+2.12 pts** on the 5-core headline, but **+10.12 pp** on the multi-hop/synthesis
-  block (`77.12` vs `67.00`, `1.151× C`): `multihop_hidden_bridge 0.361 → 0.558` (3-hop
-  `0.425 → 0.678`), `musique_2wiki 0.811 → 0.917`, community summaries `0 → 61.8%`. Paid for in
-  background ingest tokens and a heavier escalated tail (`p95 4147.2 ms`, escalation rate
-  `41.4%`) — the fast path still answers at p50 `571.2 ms`.
-- **Stay at A** when zero keys, offline, or sub-200 ms p95 (`177.9 ms` measured) is the
+- **C → D**: **+1.24 pts** on the 5-core headline, but **+8.73 pp** on the multi-hop/synthesis
+  block (`76.78` vs `68.05`, `1.128× C`): `multihop_hidden_bridge 0.368 → 0.517` (3-hop
+  `0.438 → 0.599`), `musique_2wiki 0.846 → 0.918` (`allSupport5 70.0% → 85.0%`),
+  `crossdoc_synthesis 0.828 → 0.868`, community summaries `0 → 52.9%`. Paid for in
+  background ingest tokens (`2,913` LLM calls, ≈3.31M in / 1.76M out at `32×` concurrency) and a
+  heavier escalated tail (`p95 4228.8 ms`, escalation rate `41.8%`) — the fast path still
+  answers at p50 `572.1 ms` (`0.814×` matched Tier C).
+- **Stay at A** when zero keys, offline, or sub-200 ms p95 (`109.4 ms` measured) is the
   requirement.
 
 Every move is a variable change and a background job; none of them re-uploads a document or

@@ -29,6 +29,7 @@ The one-sentence thesis, which every document below must be able to falsify: **e
 | 15 | [`15-HIGH-SIGNAL-RETRIEVAL-AND-PROPOSITION-GRAPH.md`](./15-HIGH-SIGNAL-RETRIEVAL-AND-PROPOSITION-GRAPH.md) | Why the fourth tier was not paying for itself (A `60.45` → B `62.24` → C `75.04` → D `76.16`, i.e. `+1.12` for 32-way enrichment) and the nine research-backed levers L1–L9 that lift all four tiers monotonically: proposition-to-evidence propagation, query-to-triple indexing with weighted PPR, contextual chunk headers, asymmetric query prefixes, calibrated fusion, dual-level community retrieval, fair excerpt packing, multi-window CPU reranking, batched enrichment embedding | L1–L9 levers, additive index schema, provenance conservation + anti-overfitting ablation rule, target gates |
 | 16 | [`16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md`](./16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md) | Why Tier D's Wave 27 gain (`+2.19` at `2.4×` latency) was not a graph tier earning its cost, and the eight levers L1–L8 that fix it in two phases: Phase 1 zero-LLM evidence engineering (sentence-scoped primary/explicit/incidental subject mentions with acronym and demonym canonicalisation, vector-and-lexical residual gating for hop 2/3, provenance-conditioned cross-encoder and two-hop passage-chain reranking, a deterministic write-path invariant with explicit `supersedes` chains) plus Phase 2 query-adaptive graph control (a zero-oracle confidence router with bounded exploration and Heavy Mode, a semantic-gain edge class with schema-level poisoning isolation, coreference-first schema-guided extraction with relation-grounded evidence links and noisy-OR facet coverage, conformal evidence-set sizing and accountable abstention) — measured as Tier D `77.12` against Tier C `67.00` on the separation block (`+10.12 pp`, `1.151×`) with zero single-hop regression and a fast path at `0.978×` Tier C latency | L1–L8 levers, additive evidence index schema, frozen module interface contract, I1–I11 invariants, the two separation suites and their acceptance matrix |
 | 17 | [`17-WAVE-31-MULTI-FORGE-PLUGINS-AND-LIVE-WIRING.md`](./17-WAVE-31-MULTI-FORGE-PLUGINS-AND-LIVE-WIRING.md) | Pure self-hosted open-source direction (no Cortex SaaS; dynamic pay-for-what-you-use footprint), native Multi-Forge Git (GitHub, GitLab, Gitea with least-privilege 403-tolerant verify, subgroups, wikis, plain-language errors, abort/unlock, and full E2E), lean opt-in Connector Plugin system with Paperless-ngx first, live runtime wiring of Wave 30 primitives (`entity-resolution`, `ontology`, `code-graph`, `importers`, `skill-compiler`, `knowledge-pages`, cold-repo auto-seed), `/v1/graph/core` `< 50 ms` scaling on 500k+ relations, and OSS package release readiness | Multi-forge provider & `/v1/sources/git*` contract, `ConnectorPlugin` & Paperless-ngx contract, `entity_degrees` cache, Wave 31A–31I slice map & E2E acceptance gates |
+| 18 | [`18-WAVE-33-FAST-TIER-D-LIVE-CORPUS-AND-LAUNCH.md`](./18-WAVE-33-FAST-TIER-D-LIVE-CORPUS-AND-LAUNCH.md) | The measured Wave 31/32 baseline (`A 71.07 → B 76.01 → C 89.50 → D 90.74`, separation `+8.73 pp`, `2,913` LLM calls / `28.7 min`) and the four gaps it exposed: visual-graph pruning that costs L1 `subject_mentions`, `graphComplete` that can never read `true` while `isGarbledContent` skips ~16,528 stubs unrecorded, abort that cancels between batches but not on the wire, and Wave 32 governance APIs missing from `/ui`. Wave 33 decouples retrieval recall from the visual filter (Tier C `≥ 89.5`, `multihop_hidden_bridge ≥ 0.56`, Tier D `≥ 91.2`, `≥ +10 pp` separation), puts `profile: "fast"` on the 7-suite ladder (`≥ 5×`, `≤ 700` calls, five-core `≥ 90.0`) with honest `skipped_low_signal` accounting, threads `AbortSignal` to the socket and adds opt-in `lazyEnrichOnEscalation`, surfaces Conflicts / Entity Timeline / Signed Deletion Certificates / Webhooks + TTL Prune inside the Inspector, and closes with agent self-setup proof, Notion/Slack/S3/Linear connectors, and OSS launch readiness | Fast-profile ladder gate, `skipped_low_signal` & `graphComplete` rule, wire-abort bound, `lazyEnrichOnEscalation` contract, `/ui` governance panel contracts, Wave 33A–33H slice map |
 
 Engineering doctrine lives in `docs/engineering/`; `CLAUDE.md` is the operating contract for the repository; `AGENTS.md` is the thin read-adapter.
 
@@ -40,7 +41,10 @@ Read `13` for the operator surface, `14` for the tier ladder and enrichment pipe
 configures the engine, `15` for the retrieval and indexing levers that must lift every
 tier before the next benchmark wave counts, and `16` for the Wave 28 evidence-engineering
 levers and query-adaptive graph control that must make the fourth tier *separate* where a
-graph pays — and stay byte-identical to Tier C where it does not.
+graph pays — and stay byte-identical to Tier C where it does not. Read `17` for the
+multi-forge and connector-plugin contracts, and `18` for the measured Wave 33 waves: fast
+Tier D on the ladder, retrieval-vs-visual decoupling, wire-level cancellation, the `/ui`
+governance surfaces, the agent self-setup eval and the OSS launch gate.
 
 ---
 
@@ -54,6 +58,8 @@ packages/sdk               @mocaos/cortex-client    TypeScript client, embedded 
 packages/cli               @mocaos/cortex-cli       init, serve (+/ui), recall, record, approve, worker, ingest-git, watch-dir, verify
 packages/worker            @mocaos/cortex-worker    headless agent-as-compiler: drains work orders against any OpenAI-compatible endpoint
 packages/feeders           @mocaos/cortex-feeders   Git + folder delta feeders: structural chunking, dedupe, retraction-aware sync
+packages/connectors        @mocaos/cortex-connectors  zero-dep ConnectorPlugin registry: paperless-ngx, web-crawl, webdav, nextcloud,
+                                                   dropbox, gdrive, onedrive, sharepoint, youtube (configSchema drives the /ui form)
 packages/adapters/pi        @mocaos/cortex-pi           Pi SDK extension (tools + session brief + compaction checkpoint)
 packages/adapters/hermes    cortex (Python)             MemoryProvider: $HERMES_HOME/plugins/cortex/, checkpoint API v2
 packages/adapters/openclaw  @mocaos/cortex-openclaw     skill + mcp.servers registry + skills.entries env + cron heartbeat
@@ -74,7 +80,7 @@ evals/competitor-comparison 20-probe judge-free accountability harness, one adap
 evals/lib/stats.py         judge-free statistics: Rogan–Gladen, bootstrap CIs, paired comparisons
 evals/tests, ops/execution/tests        stdlib `unittest` suites (zero third-party dependencies)
 ops/execution/graph_runner.py                       bounded multi-agent compile graphs, CG-01..CG-11
-docs/v2                                             this suite (docs 01–16)
+docs/v2                                             this suite (docs 01–18)
 ```
 
 Dependency rule: `core` depends on nothing but an embedder and a SQLite driver. `mcp`, `sdk`,

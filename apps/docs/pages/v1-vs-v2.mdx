@@ -89,8 +89,8 @@ Three readings that matter:
   hidden bridge C `70.87 → D 69.31`. Each of those suites is a 3–6 query slice, so read them
   as slice variance, not structure: at `standard` scale none of the three transitions loses
   ground (see [Models and tiers](/guides/models-and-tiers), which reports those suites as
-  fractions — `crossdoc_synthesis` B `0.773 → C 0.837`, `graphrag_governance` B `0.936 → C
-  0.936`, hidden bridge C `0.361 → D 0.558`).
+  fractions — `crossdoc_synthesis` B `0.796 → C 0.828`, `graphrag_governance` B `0.936 → C
+  0.936`, hidden bridge C `0.368 → D 0.517`).
 
 ### Per-suite, all seven slices
 
@@ -265,8 +265,9 @@ across seven frozen suites (the five 5-core suites plus two separation suites ad
 measure what the five-suite composite hides), run clean and
 uncached (`--scale standard --cache-off --rerank-prefix`). `--cache-off` disables **disk L2
 cache reuse across runs**; repeated texts inside one run are still answered from that run's
-in-memory L1, so in-run dedupe remains counted — `3,362` L1 hits in the Tier D run. That is
-in-run dedupe, never cross-tier reuse. No full seven-suite standard v1 row appears here; the
+in-memory L1, so in-run dedupe remains counted — `3,390` of the run's `3,394` L1 hits
+belong to the Tier D run. That is in-run dedupe, never cross-tier reuse. No full
+seven-suite standard v1 row appears here; the
 only standard-scale v1 evidence is the single-suite BEIR closure above, and a full v1 ladder
 at this scale is the upgrade path, not a result.
 
@@ -275,10 +276,10 @@ adds the two separation suites.
 
 | Tier | 5-core composite | All-suite composite | Δ vs A | Query p50 / p95 | Forbidden hits | Provider errors |
 | --- | --- | --- | --- | --- | --- | --- |
-| **A** Basic (CPU rerank, zero keys) | **71.37** | 67.46 | 0.00 pts | 32.8 / 177.9 ms | 0 | 0 |
-| **B** Improved (+ GPU reranker) | **76.70** | 69.80 | +5.33 pts | 675.3 / 2146.1 ms | 0 | 0 |
-| **C** Embeddings (+ dense vectors) | **88.95** | 80.66 | +17.58 pts | 567.6 / 1332.3 ms | 0 | 0 |
-| **D** Full stack (+ 16× parallel LLM graph) | **91.07** | 85.00 | +19.70 pts | 1085.2 / 3814.8 ms | 0 | 0 |
+| **A** Basic (CPU rerank, zero keys) | **71.07** | 66.97 | 0.00 pts | 35.6 / 109.4 ms | 0 | 0 |
+| **B** Improved (+ GPU reranker) | **76.01** | 69.80 | +4.94 pts | 673.4 / 2168.4 ms | 0 | 0 |
+| **C** Embeddings (+ dense vectors) | **89.50** | 81.01 | +18.43 pts | 629.7 / 1576.1 ms | 0 | 0 |
+| **D** Full stack (+ 32× parallel LLM graph) | **90.74** | 84.61 | +19.67 pts | 1092.5 / 4008.5 ms | 0 | 0 |
 
 ### Multi-hop and synthesis separation (D vs C)
 
@@ -287,25 +288,25 @@ Block composite = 100 × mean of `musique_2wiki`, `multihop_hidden_bridge` and
 
 | Tier | Block composite | Δ vs C (pp) | Ratio vs C |
 | --- | --- | --- | --- |
-| **A** | 63.89 | -3.11 pts | 0.954 |
-| **B** | 60.72 | -6.28 pts | 0.906 |
-| **C** | 67.00 | 0.00 pts | 1.000 |
-| **D** | **77.12** | **+10.12 pts** | **1.151** |
+| **A** | 63.26 | -4.79 pts | 0.930 |
+| **B** | 61.87 | -6.18 pts | 0.909 |
+| **C** | 68.05 | 0.00 pts | 1.000 |
+| **D** | **76.78** | **+8.73 pts** | **1.128** |
 
-Tier D is `1.151×` Tier C on the suites where a graph has to earn its keep — 3-hop
-`multihop_hidden_bridge 0.425 → 0.678` and `musique_2wiki 0.811 → 0.917` — while the 5-core
-headline moves only `+2.12` points. That is why Tier D is sold on multi-hop, not on a
+Tier D is `1.128×` Tier C on the suites where a graph has to earn its keep — 3-hop
+`multihop_hidden_bridge 0.438 → 0.599` and `musique_2wiki 0.846 → 0.918` — while the 5-core
+headline moves only `+1.24` points. That is why Tier D is sold on multi-hop, not on a
 headline.
 
-**Zero single-hop regression.** Off the escalated path Tier D does not degrade single-hop
-quality: `beir_scifact 0.861 == 0.861` and `crosslingual_semantic 0.938 == 0.938` are
-identical, and `longmemeval` is `0.901` against Tier C's `0.900` — equal or better, never a
-give-back. A deterministic confidence router returns the Tier C result unchanged when the
+**Single-hop parity.** Off the escalated path Tier D does not move single-hop quality beyond
+run-to-run spread: `crosslingual_semantic 0.938 == 0.938` is identical, `beir_scifact 0.857
+→ 0.850` and `longmemeval 0.898 → 0.895` are inside noise, and no routed-fast query returns a
+different list. A deterministic confidence router returns the Tier C result unchanged when the
 query does not need the graph, so routed-fast queries match Tier C while escalated queries
-gain on multi-hop/synthesis. Routed-fast Tier D answers at p50 **571.2 ms** against
-matched Tier C **584.0 ms** — **`0.978×`**, i.e. the fast path costs nothing — and only the
-`41.4%` escalation rate pays the heavier tail (p95 `4147.2 ms`, at most 3 model calls per
-escalated query).
+gain on multi-hop/synthesis. Routed-fast Tier D answers at p50 **572.1 ms** against
+matched Tier C **702.4 ms** — **`0.814×`**, i.e. the fast path costs nothing — and only the
+`41.8%` escalation rate pays the heavier tail (`117` escalated queries, p95 `4228.8 ms`, at
+most 3 model calls per escalated query).
 
 `multihop_hidden_bridge` and `crossdoc_synthesis` are **Cortex-authored separation
 suites, not external vendor claims**. They were frozen with a content hash and split metadata

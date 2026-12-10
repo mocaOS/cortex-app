@@ -1370,6 +1370,8 @@ export interface RunOptions {
   conformalAlpha?: number;
   /** Pass `semanticGain` to Tier D `GraphEnrichmentWorker` (default true). */
   semanticGain?: boolean;
+  /** Tier D enrichment extraction profile (`full` default, or `fast` 12-chunk batching). */
+  enrichProfile?: "full" | "fast";
   /** Asymmetric query prefixing for an instruction-aware embedder (default true). */
   queryPrefixEnabled?: boolean;
   /** Opt-in qwen3 rerank instruction prefix (default false). */
@@ -1476,6 +1478,7 @@ async function runSuiteOnTier(
     routerTau?: number;
     conformalAlpha?: number;
     semanticGain?: boolean;
+    enrichProfile?: "full" | "fast";
   },
 ): Promise<SuiteRunResult> {
   const snapshotPath = options.snapshotDir
@@ -1530,6 +1533,7 @@ async function runSuiteOnTier(
         // options landing in a sibling worker, so they are typed additively:
         // this file compiles whether or not that worker revision is present,
         // and a worker that ignores them still runs its Wave 27 path.
+        const isFastProfile = options.enrichProfile === "fast";
         const workerOptions: GraphEnrichmentOptions & {
           embedConcurrency?: number;
           semanticGain?: boolean;
@@ -1540,10 +1544,11 @@ async function runSuiteOnTier(
           llm: stack.llm,
           scopeId,
           concurrency: stack.concurrency,
-          chunksPerCall: 4,
+          ...(isFastProfile
+            ? { profile: "fast" as const, maxWindowChars: 14_000, retireAutoScaffolding: true }
+            : { chunksPerCall: 4, maxWindowChars: 5_000 }),
           extractBeliefs: true,
           minCommunitySize: 4,
-          maxWindowChars: 5_000,
           // `--no-semantic-gain` leaves the SG²RAG edge class off the graph
           // without touching any other Wave 28 lever (clean L6 ablation).
           semanticGain: options.semanticGain !== false,
@@ -2154,6 +2159,7 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
               ? { conformalAlpha: options.conformalAlpha }
               : {}),
             ...(options.semanticGain === false ? { semanticGain: false } : {}),
+            ...(options.enrichProfile ? { enrichProfile: options.enrichProfile } : {}),
           }),
         );
       }
@@ -2313,6 +2319,8 @@ export interface CliOptions {
   conformalAlpha?: number;
   /** `--no-semantic-gain`: disable SG²RAG gain edges on Tier D ingest. */
   semanticGain: boolean;
+  /** `--profile full|fast`: Tier D enrichment extraction profile (default `full`). */
+  enrichProfile?: "full" | "fast";
   queryPrefixEnabled: boolean;
   rerankPrefixEnabled: boolean;
   dumpQueriesPath?: string;
@@ -2410,6 +2418,15 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       case "--no-semantic-gain":
         options.semanticGain = false;
         break;
+      case "--profile": {
+        const value = argv[index + 1];
+        if (value !== "full" && value !== "fast") {
+          throw new Error("--profile must be one of full|fast");
+        }
+        options.enrichProfile = value;
+        index += 1;
+        break;
+      }
       case "--ablate": {
         const value = argv[index + 1];
         if (!value) throw new Error("--ablate requires Wave 28 codes or lever names, e.g. L1,L5");
@@ -2487,6 +2504,7 @@ export function usageText(): string {
     "  --conformal-alpha <number>    CHASE conformal significance level α (default: 0.20)",
     "  --ablate <spec>               Wave 28 levers to disable, e.g. L1,L5 or hopChains",
     "  --no-semantic-gain            disable SG²RAG semantic-gain edges on Tier D ingest",
+    "  --profile full|fast           Tier D enrichment profile (default: full)",
     "  --ablation '<json>'           per-request recall levers, e.g. '{\"convexFusion\":false}'",
     "  --dump-queries <path>         write per-query scores (tier/suite) for diffQueryOutcomes",
     "  --help                        this text",
@@ -2525,6 +2543,7 @@ async function main(): Promise<void> {
     ...(cli.routerTau !== undefined ? { routerTau: cli.routerTau } : {}),
     ...(cli.conformalAlpha !== undefined ? { conformalAlpha: cli.conformalAlpha } : {}),
     ...(cli.semanticGain === false ? { semanticGain: false } : {}),
+    ...(cli.enrichProfile ? { enrichProfile: cli.enrichProfile } : {}),
     ...(cli.queryPrefixEnabled === false ? { queryPrefixEnabled: false } : {}),
     ...(cli.rerankPrefixEnabled ? { rerankPrefixEnabled: true } : {}),
     ...(cli.dumpQueriesPath ? { dumpQueriesPath: cli.dumpQueriesPath } : {}),
