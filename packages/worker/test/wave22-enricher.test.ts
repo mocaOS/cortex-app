@@ -5,6 +5,7 @@ import {
   DEFAULT_PRIVATE_SCOPE_ID,
   DeterministicMultilingualEmbedder,
   generateKeypair,
+  normalizeAutoEntityName,
   type Embedder,
   type PrincipalKeypair,
 } from "@mocaos/cortex-core";
@@ -18,6 +19,11 @@ import {
   type CompilerFetch,
   type CompilerLlmClient,
 } from "../src/index.ts";
+
+import {
+  SEMANTIC_GAIN_SYSTEM_PROMPT,
+  ensureGraphEnrichmentSchema,
+} from "../src/enricher.ts";
 
 const engines: CortexEngine[] = [];
 
@@ -750,5 +756,692 @@ describe("GraphEnrichmentWorker Wave 27 upgrades", () => {
       (batch) => batch.length >= BRIEF_QUOTES.length,
     );
     expect(multiTextBatches.length).toBe(1);
+  }, 30_000);
+});
+
+/* ------------------------------------------------------------------ wave 28 */
+
+interface Wave28Call {
+  systemPrompt: string;
+  userPrompt: string;
+  maxTokens: number;
+}
+
+function mockWave28Llm(
+  handle: (call: { systemPrompt: string; userPrompt: string }) => unknown,
+): { client: CompilerLlmClient; calls: Wave28Call[] } {
+  const calls: Wave28Call[] = [];
+  const client: CompilerLlmClient = {
+    model: "mock-wave28-v1",
+    endpointLabel: "mock://wave28",
+    async completeJson(systemPrompt, userPrompt, maxTokens = 1_024) {
+      calls.push({ systemPrompt, userPrompt, maxTokens });
+      return {
+        json: handle({ systemPrompt, userPrompt }),
+        usage: { inputTokens: 60, outputTokens: 20 },
+      };
+    },
+  };
+  return { client, calls };
+}
+
+/** Seeds one curated scope entity + its aliases (the coref/claim subject). */
+function seedCuratedEntity(
+  engine: CortexEngine,
+  scopeId: string,
+  input: { id: string; name: string; kind: string; aliases?: string[] },
+): void {
+  ensureGraphEnrichmentSchema(engine.db);
+  engine.db
+    .prepare(
+      `INSERT OR REPLACE INTO entities
+       (id, scope_id, name, normalized_name, kind, created_at, created_by,
+        description, aliases_json, source_evidence_ids_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      input.id,
+      scopeId,
+      input.name,
+      normalizeAutoEntityName(input.name),
+      input.kind,
+      Date.now(),
+      "llm:seed",
+      "Seeded curated entity.",
+      JSON.stringify(input.aliases ?? []),
+      "[]",
+    );
+  const registerAlias = engine.db.prepare(
+    `INSERT OR REPLACE INTO entity_aliases (scope_id, normalized_alias, entity_id, alias_display)
+     VALUES (?, ?, ?, ?)`,
+  );
+  for (const alias of [input.name, ...(input.aliases ?? [])]) {
+    const normalized = normalizeAutoEntityName(alias);
+    if (normalized.length === 0) continue;
+    registerAlias.run(scopeId, normalized, input.id, alias);
+  }
+}
+
+/** Chunk markers a mock echo back as `chunks` indices. */
+function chunkMarkers(userPrompt: string): number[] {
+  const markers = [...userPrompt.matchAll(/<<<CORTEX_CHUNK_(\d+)>>>/g)].map((match) =>
+    Number(match[1]),
+  );
+  return markers.length > 0 ? markers : [0];
+}
+
+describe("GraphEnrichmentWorker Wave 28 upgrades", () => {
+  test("L7: injects a deterministic coreference preamble into the prompt only", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    seedCuratedEntity(engine, scopeId, {
+      id: "ent_seed_colborn_bell",
+      name: "Colborn Bell",
+      kind: "Person",
+      aliases: ["Bell"],
+    });
+    const content = [
+      "Colborn Bell founded the Museum of Crypto Art in 2020.",
+      "He later stepped back from daily operations while the virtual museum kept expanding its collection.",
+    ].join(" ");
+    const evidence = await engine.recordEvidence(
+      { scopeId, content, sourceUri: "https://docs.example.com/coref.md" },
+      human,
+    );
+
+    const llm = mockWave28Llm(() => ({}));
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+    }).run();
+    expect(result.processedChunks).toBe(1);
+
+    const call = llm.calls[0];
+    expect(call?.systemPrompt).toBe(GRAPH_EXTRACT_SYSTEM_PROMPT);
+    expect(call?.userPrompt).toContain('"He" -> Colborn Bell');
+    const preambleAt = call?.userPrompt.indexOf("Coreference grounding") ?? -1;
+    const fenceAt = call?.userPrompt.indexOf("<<<CORTEX_CHUNK_0>>>") ?? -1;
+    expect(preambleAt).toBeGreaterThan(-1);
+    expect(fenceAt).toBeGreaterThan(preambleAt);
+
+    // Prompt scaffolding only: the signed evidence is byte-identical.
+    const stored = engine.getEvidence(evidence.id);
+    expect(stored?.content).toBe(content);
+    expect(stored?.contentHash).toBe(evidence.contentHash);
+  }, 30_000);
+
+  test("L7: normalizes predicates onto cortex/relation-schema@1 and drops junk", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    await engine.recordEvidence(
+      {
+        scopeId,
+        content: [
+          "Museum of Crypto Art governance note on founders and marriages.",
+          "Colborn Bell founded the virtual museum in 2020 and later married Alice Okafor in Cologne.",
+        ].join(" "),
+        sourceUri: "https://docs.example.com/schema.md",
+      },
+      human,
+    );
+
+    const llm = mockWave28Llm(({ systemPrompt, userPrompt }) => {
+      if (systemPrompt === COMMUNITY_SUMMARY_SYSTEM_PROMPT) {
+        return { title: "Schema note", summary: "A note about the museum founders." };
+      }
+      const chunks = chunkMarkers(userPrompt);
+      return {
+        entities: [
+          { name: "Colborn Bell", type: "Person", chunks },
+          { name: "Museum of Crypto Art", type: "Organization", aliases: ["MOCA"], chunks },
+          { name: "Alice Okafor", type: "Person", chunks },
+          { name: "Cologne", type: "Location", chunks },
+        ],
+        relations: [
+          { source: "Colborn Bell", target: "Museum of Crypto Art", predicate: "founded", chunks },
+          {
+            source: "Colborn Bell",
+            target: "Museum of Crypto Art",
+            predicate: "co_occurs",
+            chunks,
+          },
+          {
+            source: "Colborn Bell",
+            target: "Alice Okafor",
+            predicate: "related_to",
+            chunks,
+          },
+          {
+            source: "Alice Okafor",
+            target: "Cologne",
+            predicate: "mentions",
+            chunks,
+          },
+          {
+            source: "Colborn Bell",
+            target: "Alice Okafor",
+            predicate: "married to",
+            chunks,
+          },
+        ],
+      };
+    });
+
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+    }).run();
+    expect(result.processedChunks).toBe(1);
+
+    const relations = engine.db
+      .prepare(
+        `SELECT predicate, schema_version FROM relations
+         WHERE scope_id = ? ORDER BY predicate ASC`,
+      )
+      .all<{ predicate: string; schema_version: string | null }>(scopeId);
+    expect(relations.map((row) => row.predicate)).toEqual(["FOUNDED", "OTHER:married_to"]);
+    for (const relation of relations) {
+      expect(relation.schema_version).toBe("cortex/relation-schema@1");
+    }
+    // Junk predicates never reach the graph at all.
+    const junk = relations.filter((row) =>
+      ["CO_OCCURS", "RELATED_TO", "MENTIONS"].includes(row.predicate),
+    );
+    expect(junk).toEqual([]);
+  }, 30_000);
+
+  test("L7: upgrades a generic claim key to <entity>#<attribute> with claim_facets", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    await engine.recordEvidence(
+      {
+        scopeId,
+        content:
+          "Brown adipose tissue study note: the trial enrolled 128 participants in the winter cohort.",
+        sourceUri: "https://docs.example.com/facet-a.md",
+      },
+      human,
+    );
+    await engine.recordEvidence(
+      {
+        scopeId,
+        content:
+          "Brown adipose tissue study update: the trial enrolled 512 participants after the winter extension.",
+        sourceUri: "https://docs.example.com/facet-b.md",
+      },
+      human,
+    );
+
+    const llm = mockWave28Llm(({ systemPrompt, userPrompt }) => {
+      if (systemPrompt === COMMUNITY_SUMMARY_SYSTEM_PROMPT) {
+        return { title: "Sample sizes", summary: "Two sample sizes of one study." };
+      }
+      const chunks = chunkMarkers(userPrompt);
+      const extended = userPrompt.includes("512");
+      return {
+        entities: [
+          {
+            name: "Brown Adipose Tissue Study",
+            type: "Concept",
+            description: "A cohort study of brown adipose tissue.",
+            chunks,
+          },
+        ],
+        claims: [
+          {
+            claimKey: "study.sample_size",
+            kind: "fact",
+            content: extended
+              ? "The brown adipose tissue study enrolled 512 participants."
+              : "The brown adipose tissue study enrolled 128 participants.",
+            quote: extended ? "enrolled 512 participants" : "enrolled 128 participants",
+            chunk: chunks[0] ?? 0,
+          },
+        ],
+      };
+    });
+
+    const worker = new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+    });
+    const first = await worker.run();
+    expect(first.beliefsAsserted).toBe(2);
+
+    const keyed = engine
+      .listBeliefs(scopeId)
+      .filter((belief) => belief.kind === "fact")
+      .map((belief) => belief.claimKey);
+    expect(new Set(keyed)).toEqual(new Set(["brown_adipose_tissue_study#sample_size"]));
+
+    const facets = engine.enrichmentStore.listClaimFacets(scopeId);
+    expect(facets.length).toBe(2);
+    for (const facet of facets) {
+      expect(facet.claimKey).toBe("brown_adipose_tissue_study#sample_size");
+      expect(facet.attribute).toBe("sample_size");
+      expect(facet.subjectEntityId).toBeTruthy();
+      expect(facet.beliefId).toBeTruthy();
+    }
+    const subject = engine.db
+      .prepare(
+        `SELECT id FROM entities WHERE scope_id = ? AND normalized_name = 'brown adipose tissue study'`,
+      )
+      .get<{ id: string }>(scopeId);
+    expect(facets.every((facet) => facet.subjectEntityId === subject?.id)).toBe(true);
+
+    const superseded = facets.filter((facet) => facet.supersedesClaimId !== undefined);
+    expect(superseded.length).toBe(1);
+    const original = facets.find((facet) => facet.id !== superseded[0]?.id);
+    expect(superseded[0]?.supersedesClaimId).toBe(original?.id);
+    expect(superseded[0]?.contentHash).not.toBe(original?.contentHash);
+
+    // Idempotent replay: a re-recorded document asserting the same value
+    // rewrites the same deterministic facet row instead of growing the table.
+    await engine.recordEvidence(
+      {
+        scopeId,
+        content:
+          "Brown adipose tissue study update: the trial enrolled 512 participants after the winter extension. See the appendix.",
+        sourceUri: "https://docs.example.com/facet-b-replay.md",
+      },
+      human,
+    );
+    const replay = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+    }).run();
+    expect(replay.processedChunks).toBe(1);
+    expect(engine.enrichmentStore.listClaimFacets(scopeId).length).toBe(2);
+  }, 30_000);
+
+  test("L7: rejects a generic claim key when the chunk names no concrete subject", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    await engine.recordEvidence(
+      {
+        scopeId,
+        content:
+          "Interim report section covers methodology notes and confirms the trial enrolled 128 participants in the winter cohort.",
+        sourceUri: "https://docs.example.com/generic.md",
+      },
+      human,
+    );
+
+    const llm = mockWave28Llm(({ systemPrompt, userPrompt }) => {
+      if (systemPrompt === COMMUNITY_SUMMARY_SYSTEM_PROMPT) {
+        return { title: "Interim report", summary: "A report without a named subject." };
+      }
+      const chunks = chunkMarkers(userPrompt);
+      return {
+        entities: [],
+        claims: [
+          {
+            claimKey: "study.sample_size",
+            kind: "fact",
+            content: "The study enrolled 128 participants.",
+            quote: "enrolled 128 participants",
+            chunk: chunks[0] ?? 0,
+          },
+        ],
+      };
+    });
+
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+    }).run();
+    expect(result.processedChunks).toBe(1);
+    expect(result.beliefsAsserted).toBe(0);
+    expect(engine.listBeliefs(scopeId).filter((belief) => belief.kind === "fact")).toEqual([]);
+    expect(engine.enrichmentStore.listClaimFacets(scopeId)).toEqual([]);
+  }, 30_000);
+
+  test("L7 + I11: writes relation_grounded and endpoint_alignment links with integrity", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    const sourceUri = "https://docs.example.com/link-notes.md";
+    await engine.recordEvidence(
+      {
+        scopeId,
+        content:
+          "Museum of Crypto Art governance note one. Colborn Bell founded the virtual museum in 2020 and hired curators.",
+        sourceUri,
+      },
+      human,
+    );
+    await engine.recordEvidence(
+      {
+        scopeId,
+        content:
+          "Museum of Crypto Art governance note two. The curators scheduled themed exhibitions for the autumn season.",
+        sourceUri,
+      },
+      human,
+    );
+    const untrusted = await engine.recordEvidence(
+      {
+        scopeId,
+        content:
+          "Museum of Crypto Art external summary. An anonymous page repeats the 2020 founding claim without any sourcing.",
+        sourceUri: "https://external.example.com/moca-summary.md",
+        integrity: "untrusted_external",
+      },
+      human,
+    );
+
+    const llm = mockWave28Llm(({ systemPrompt, userPrompt }) => {
+      if (systemPrompt === COMMUNITY_SUMMARY_SYSTEM_PROMPT) {
+        return { title: "Museum governance", summary: "Museum governance notes." };
+      }
+      const chunks = chunkMarkers(userPrompt);
+      return {
+        entities: [
+          { name: "Museum of Crypto Art", type: "Organization", aliases: ["MOCA"], chunks },
+          { name: "Colborn Bell", type: "Person", chunks },
+        ],
+        relations: [
+          {
+            source: "Colborn Bell",
+            target: "Museum of Crypto Art",
+            predicate: "founded",
+            description: "Founded the virtual museum in 2020.",
+            chunks,
+          },
+        ],
+      };
+    });
+
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+    }).run();
+    // FOUNDED plus the non-canonical OTHER:married_to verb; the three junk
+    // predicates never become relations.
+    expect(result.relationsUpserted).toBe(2);
+
+    const grounded = engine.db
+      .prepare(
+        `SELECT src_evidence_id AS src, dst_evidence_id AS dst, predicate, sentence_offset AS offset,
+                confidence, integrity, relation_id AS relationId
+         FROM evidence_links WHERE scope_id = ? AND kind = 'relation_grounded'
+         ORDER BY src_evidence_id ASC`,
+      )
+      .all<{
+        src: string;
+        dst: string;
+        predicate: string;
+        offset: number | null;
+        confidence: number;
+        integrity: string;
+        relationId: string | null;
+      }>(scopeId);
+    expect(grounded.length).toBe(2);
+    for (const link of grounded) {
+      expect(link.predicate).toBe("FOUNDED");
+      expect(link.confidence).toBe(0.9);
+      expect(link.integrity).toBe("verified_internal");
+      expect(link.relationId).toBeTruthy();
+      expect(link.offset).not.toBeNull();
+      expect(link.src).not.toBe(link.dst);
+      expect(link.src).not.toBe(untrusted.id);
+      expect(link.dst).not.toBe(untrusted.id);
+    }
+
+    const alignment = engine.db
+      .prepare(
+        `SELECT src_evidence_id AS src, dst_evidence_id AS dst, entity_id AS entityId, integrity
+         FROM evidence_links WHERE scope_id = ? AND kind = 'endpoint_alignment'`,
+      )
+      .all<{ src: string; dst: string; entityId: string | null; integrity: string }>(scopeId);
+    expect(alignment.length).toBeGreaterThan(0);
+    const touchingUntrusted = alignment.filter(
+      (link) => link.src === untrusted.id || link.dst === untrusted.id,
+    );
+    expect(touchingUntrusted.length).toBeGreaterThan(0);
+    for (const link of touchingUntrusted) {
+      // I11: the weakest endpoint decides the link integrity.
+      expect(link.integrity).toBe("untrusted_external");
+    }
+    for (const link of alignment) {
+      expect(link.entityId).toBeTruthy();
+      expect(link.src).not.toBe(link.dst);
+    }
+  }, 30_000);
+
+  test("L6 + I11: SG²RAG gain edges batch two chunks per call, stamp integrity, and replay for free", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    const shared = [
+      "Museum of Crypto Art weekly operations note.",
+      "The board reviewed collector guides, interview series and the digital preservation budget.",
+    ];
+    const alpha = "Colborn Bell founded the virtual institution in 2020 and curators scheduled themed exhibitions for the autumn season.";
+    const provenance = "Provenance records list every donated artwork with its mint date and wallet origin.";
+    const audit = "The audit committee examined archive migration timelines, storage costs and compliance deadlines.";
+    const governance = "Governance votes are recorded with the quorum, the voter register and the final tally.";
+    const docs: Array<{ content: string; sourceUri: string; integrity?: "untrusted_external" }> = [
+      {
+        content: [...shared, alpha, provenance].join(" "),
+        sourceUri: "https://docs.example.com/gain-a.md",
+      },
+      {
+        content: [...shared, alpha, governance].join(" "),
+        sourceUri: "https://docs.example.com/gain-b.md",
+      },
+      {
+        content: [...shared, audit, provenance].join(" "),
+        sourceUri: "https://docs.example.com/gain-c.md",
+        integrity: "untrusted_external",
+      },
+      {
+        content: [...shared, audit, governance].join(" "),
+        sourceUri: "https://docs.example.com/gain-d.md",
+      },
+    ];
+    const recorded: string[] = [];
+    for (const doc of docs) {
+      const evidence = await engine.recordEvidence(
+        {
+          scopeId,
+          content: doc.content,
+          sourceUri: doc.sourceUri,
+          ...(doc.integrity ? { integrity: doc.integrity } : {}),
+        },
+        human,
+      );
+      recorded.push(evidence.id);
+    }
+    const untrustedId = recorded[2] as string;
+
+    const gainCalls: string[] = [];
+    const llm = mockWave28Llm(({ systemPrompt, userPrompt }) => {
+      if (systemPrompt === COMMUNITY_SUMMARY_SYSTEM_PROMPT) {
+        return { title: "Operations", summary: "Weekly operations notes." };
+      }
+      if (systemPrompt === SEMANTIC_GAIN_SYSTEM_PROMPT) {
+        gainCalls.push(userPrompt);
+        const pairs = [...userPrompt.matchAll(/\{"src":"([^"]+)","dst":"([^"]+)"\}/g)];
+        return {
+          assessments: pairs.map((match) => ({
+            src: match[1],
+            dst: match[2],
+            forward: "Significant",
+            backward: "Minor",
+          })),
+        };
+      }
+      expect(systemPrompt).toBe(GRAPH_EXTRACT_SYSTEM_PROMPT);
+      return {};
+    });
+
+    const first = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 2,
+      semanticGain: true,
+    }).run();
+
+    // Four chunks, four uncached cross-document pairs -> two batched calls.
+    expect(gainCalls.length).toBe(2);
+    for (const prompt of gainCalls) {
+      const blocks = prompt.match(/\[chunk #\d+/g) ?? [];
+      expect(blocks.length).toBeLessThanOrEqual(2);
+      expect(blocks.length).toBeGreaterThanOrEqual(1);
+    }
+    const totalBlocks = gainCalls.reduce(
+      (sum, prompt) => sum + (prompt.match(/\[chunk #\d+/g) ?? []).length,
+      0,
+    );
+    expect(totalBlocks).toBeGreaterThan(gainCalls.length);
+
+    const edges = engine.db
+      .prepare(
+        `SELECT src_evidence_id AS src, dst_evidence_id AS dst, gain, integrity, model_id AS modelId
+         FROM semantic_gain_edges WHERE scope_id = ?`,
+      )
+      .all<{ src: string; dst: string; gain: number; integrity: string; modelId: string }>(
+        scopeId,
+      );
+    expect(edges.length).toBe(4);
+    expect(first.semanticGainEdgesUpserted).toBe(4);
+    for (const edge of edges) {
+      expect(edge.gain).toBe(0.6);
+      expect(edge.src).not.toBe(edge.dst);
+      expect(edge.modelId).toBe(llm.client.model);
+      if (edge.src === untrustedId || edge.dst === untrustedId) {
+        expect(edge.integrity).toBe("untrusted_external");
+      } else {
+        expect(edge.integrity).toBe("verified_internal");
+      }
+    }
+    const edgesTouchingUntrusted = edges.filter(
+      (edge) => edge.src === untrustedId || edge.dst === untrustedId,
+    );
+    expect(edgesTouchingUntrusted.length).toBeGreaterThan(0);
+
+    // Idempotence: every pair is cached, so the replay makes zero gain calls.
+    const afterFirst = gainCalls.length;
+    const second = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 2,
+      semanticGain: true,
+    }).run();
+    expect(gainCalls.length).toBe(afterFirst);
+    expect(second.semanticGainEdgesUpserted).toBe(0);
+    expect(second.processedChunks).toBe(0);
+    const edgeCount = engine.db
+      .prepare("SELECT COUNT(*) AS n FROM semantic_gain_edges WHERE scope_id = ?")
+      .get<{ n: number }>(scopeId);
+    expect(edgeCount?.n).toBe(4);
+  }, 30_000);
+
+  test("I11: excludes untrusted_external evidence from community summaries", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    const verifiedAlpha = await engine.recordEvidence(
+      {
+        scopeId,
+        content:
+          "Museum of Crypto Art operations note. The founding year was 2020 and the curator roster is reviewed each season.",
+        sourceUri: "https://docs.example.com/community-alpha.md",
+      },
+      human,
+    );
+    const verifiedBeta = await engine.recordEvidence(
+      {
+        scopeId,
+        content:
+          "Museum of Crypto Art operations note. The exhibition schedule and the preservation budget were reviewed by the board.",
+        sourceUri: "https://docs.example.com/community-beta.md",
+      },
+      human,
+    );
+    const poisoned = await engine.recordEvidence(
+      {
+        scopeId,
+        content:
+          "Museum of Crypto Art external page. A reseller claims the collection was sold to an unnamed collector last spring.",
+        sourceUri: "https://external.example.com/community-gamma.md",
+        integrity: "untrusted_external",
+      },
+      human,
+    );
+    const poisonedOnly = await engine.recordEvidence(
+      {
+        scopeId,
+        content:
+          "Kollektiv Cologne venue memo. Heating repairs and the winter programme were approved by the venue team after inspection.",
+        sourceUri: "https://external.example.com/community-delta.md",
+        integrity: "untrusted_external",
+      },
+      human,
+    );
+
+    const summaryPrompts: string[] = [];
+    const llm = mockWave28Llm(({ systemPrompt, userPrompt }) => {
+      if (systemPrompt === COMMUNITY_SUMMARY_SYSTEM_PROMPT) {
+        summaryPrompts.push(userPrompt);
+        return { title: "Crypto art museum", summary: "Museum operations and exhibitions." };
+      }
+      const chunks = chunkMarkers(userPrompt);
+      const kollektiv = userPrompt.includes("Kollektiv");
+      return {
+        entities: [
+          kollektiv
+            ? { name: "Kollektiv Cologne", type: "Organization", chunks }
+            : {
+                name: "Museum of Crypto Art",
+                type: "Organization",
+                aliases: ["MOCA"],
+                chunks,
+              },
+        ],
+      };
+    });
+
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      minCommunitySize: 2,
+    }).run();
+    expect(result.processedChunks).toBe(4);
+    // Only the museum community has eligible evidence; the all-untrusted venue
+    // community is skipped instead of laundered into a digest.
+    expect(result.communitiesSummarized).toBe(1);
+
+    const summaries = engine.db
+      .prepare(
+        `SELECT evidence_ids_json AS evidenceIds FROM community_summaries WHERE scope_id = ?`,
+      )
+      .all<{ evidenceIds: string }>(scopeId);
+    expect(summaries.length).toBe(1);
+    const cited = JSON.parse(summaries[0]?.evidenceIds ?? "[]") as string[];
+    expect(cited).toContain(verifiedAlpha.id);
+    expect(cited).toContain(verifiedBeta.id);
+    expect(cited).not.toContain(poisoned.id);
+    expect(cited).not.toContain(poisonedOnly.id);
+    for (const prompt of summaryPrompts) {
+      expect(prompt).not.toContain("unnamed collector");
+      expect(prompt).not.toContain("Heating repairs");
+    }
   }, 30_000);
 });

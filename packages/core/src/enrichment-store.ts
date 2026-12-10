@@ -20,6 +20,12 @@
  * provenance scrubbing: forgetting an evidence row removes the derived rows
  * that only it supported, and never the ones a surviving claim shares.
  *
+ * Wave 28 adds the additive proposition layer: sentence-level subject mentions,
+ * semantic-gain edges between evidence chunks, evidence links, claim facets and
+ * traversal traces. They are evidence-keyed rather than claim-keyed, so the
+ * forget scrub deletes them outright when a retracted evidence id appears in
+ * any of their endpoints, inside the same transaction as the claim trim.
+ *
  * Everything here is additive and idempotent: `ensureEnrichmentSchema()` runs on
  * existing databases and only adds columns/tables that are missing.
  */
@@ -32,7 +38,29 @@ const RELATION_DESCRIPTION_LIMIT = 600;
 const MAX_ALIASES = 16;
 const MAX_SOURCE_EVIDENCE_IDS = 200;
 const DEFAULT_SUMMARY_LIMIT = 200;
+const DEFAULT_TRACE_LIMIT = 200;
 const CONSOLIDATION_ROUNDS = 16;
+
+const SUBJECT_MENTION_CLASSES: readonly SubjectMentionClass[] = [
+  "primary",
+  "explicit",
+  "incidental",
+];
+
+const SEMANTIC_GAIN_LABELS: readonly SemanticGainLabel[] = [
+  "Redundant",
+  "Minor",
+  "Significant",
+  "Novel",
+];
+
+const EVIDENCE_LINK_KINDS: readonly EvidenceLinkKind[] = [
+  "relation_grounded",
+  "endpoint_alignment",
+];
+
+const DEFAULT_INTEGRITY = "verified_internal";
+const UNTRUSTED_INTEGRITY = "untrusted_external";
 
 // ---------------------------------------------------------------------------
 // Schema
@@ -64,6 +92,10 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
   ensureColumn(db, "entities", "source_evidence_ids_json", "TEXT");
   ensureColumn(db, "relations", "description", "TEXT");
   ensureColumn(db, "relations", "source_evidence_ids_json", "TEXT");
+  // Wave 28 additive columns: a relation remembers which schema revision
+  // produced it, and a belief can point at the belief it replaced.
+  ensureColumn(db, "relations", "schema_version", "TEXT");
+  ensureColumn(db, "beliefs", "supersedes_belief_id", "TEXT");
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS entity_aliases (
@@ -184,6 +216,93 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
       content,
       tokenize = 'porter unicode61 remove_diacritics 2'
     );
+
+    -- Wave 28: additive proposition-layer tables. Every one of them is
+    -- scope-partitioned and rebuildable from evidence plus the model, and every
+    -- one of them participates in the atomic forget scrub below.
+
+    CREATE TABLE IF NOT EXISTS subject_mentions (
+      id TEXT PRIMARY KEY,
+      scope_id TEXT NOT NULL,
+      evidence_id TEXT NOT NULL,
+      sentence_index INTEGER NOT NULL,
+      start_offset INTEGER NOT NULL,
+      end_offset INTEGER NOT NULL,
+      entity_id TEXT NOT NULL,
+      surface TEXT NOT NULL,
+      normalized_surface TEXT NOT NULL,
+      mention_class TEXT NOT NULL,
+      sentence_text TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_subject_mentions_scope_entity ON subject_mentions(scope_id, entity_id, mention_class);
+    CREATE INDEX IF NOT EXISTS idx_subject_mentions_scope_evidence ON subject_mentions(scope_id, evidence_id, sentence_index);
+
+    CREATE TABLE IF NOT EXISTS semantic_gain_edges (
+      scope_id TEXT NOT NULL,
+      src_evidence_id TEXT NOT NULL,
+      dst_evidence_id TEXT NOT NULL,
+      gain REAL NOT NULL,
+      label_forward TEXT NOT NULL,
+      label_backward TEXT NOT NULL,
+      model_id TEXT NOT NULL,
+      src_content_hash TEXT NOT NULL,
+      dst_content_hash TEXT NOT NULL,
+      integrity TEXT NOT NULL DEFAULT 'verified_internal',
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (scope_id, src_evidence_id, dst_evidence_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_semantic_gain_src ON semantic_gain_edges(scope_id, src_evidence_id);
+    CREATE INDEX IF NOT EXISTS idx_semantic_gain_dst ON semantic_gain_edges(scope_id, dst_evidence_id);
+
+    CREATE TABLE IF NOT EXISTS evidence_links (
+      id TEXT PRIMARY KEY,
+      scope_id TEXT NOT NULL,
+      src_evidence_id TEXT NOT NULL,
+      dst_evidence_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      relation_id TEXT,
+      entity_id TEXT,
+      predicate TEXT,
+      sentence_offset INTEGER,
+      confidence REAL NOT NULL,
+      integrity TEXT NOT NULL DEFAULT 'verified_internal',
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_evidence_links_src ON evidence_links(scope_id, src_evidence_id);
+    CREATE INDEX IF NOT EXISTS idx_evidence_links_dst ON evidence_links(scope_id, dst_evidence_id);
+    CREATE INDEX IF NOT EXISTS idx_evidence_links_entity ON evidence_links(scope_id, entity_id);
+
+    CREATE TABLE IF NOT EXISTS claim_facets (
+      id TEXT PRIMARY KEY,
+      scope_id TEXT NOT NULL,
+      evidence_id TEXT NOT NULL,
+      belief_id TEXT,
+      subject_entity_id TEXT NOT NULL,
+      claim_key TEXT NOT NULL,
+      attribute TEXT NOT NULL,
+      value_summary TEXT,
+      supersedes_claim_id TEXT,
+      content_hash TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_claim_facets_scope_subject ON claim_facets(scope_id, subject_entity_id, claim_key);
+    CREATE INDEX IF NOT EXISTS idx_claim_facets_scope_evidence ON claim_facets(scope_id, evidence_id);
+
+    CREATE TABLE IF NOT EXISTS traversal_traces (
+      id TEXT PRIMARY KEY,
+      scope_id TEXT NOT NULL,
+      query_hash TEXT NOT NULL,
+      confidence REAL NOT NULL,
+      tau REAL NOT NULL,
+      policy_json TEXT NOT NULL,
+      reason_codes_json TEXT NOT NULL,
+      rounds INTEGER NOT NULL DEFAULT 0,
+      llm_calls INTEGER NOT NULL DEFAULT 0,
+      evidence_ids_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_traversal_traces_scope_created ON traversal_traces(scope_id, created_at);
   `);
 }
 
@@ -293,6 +412,12 @@ export interface ScrubProvenanceResult {
   entityVectorsRemoved?: number;
   synonymEdgesRemoved?: number;
   communitiesRemoved?: number;
+  /** Wave 28 proposition-layer rows removed alongside the retracted evidence. */
+  subjectMentionsRemoved?: number;
+  semanticGainEdgesRemoved?: number;
+  evidenceLinksRemoved?: number;
+  claimFacetsRemoved?: number;
+  traversalTracesRemoved?: number;
 }
 
 export interface UpsertCommunitySummaryInput {
@@ -401,6 +526,191 @@ export interface UpsertCommunitySummaryVectorInput {
 }
 
 // ---------------------------------------------------------------------------
+// Wave 28 public shapes: subject mentions, semantic gain, evidence links,
+// claim facets and traversal traces
+// ---------------------------------------------------------------------------
+
+/** How strongly a mention is bound to the sentence's subject. */
+export type SubjectMentionClass = "primary" | "explicit" | "incidental";
+
+export interface UpsertSubjectMentionInput {
+  scopeId: string;
+  evidenceId: string;
+  sentenceIndex: number;
+  startOffset: number;
+  endOffset: number;
+  entityId: string;
+  /** Surface form exactly as written in the sentence. */
+  surface: string;
+  /** Folded form used for matching; defaults to `surface` when empty. */
+  normalizedSurface: string;
+  mentionClass: SubjectMentionClass;
+  sentenceText: string;
+  now?: number;
+}
+
+export interface SubjectMentionRow {
+  id: string;
+  scopeId: string;
+  evidenceId: string;
+  sentenceIndex: number;
+  startOffset: number;
+  endOffset: number;
+  entityId: string;
+  surface: string;
+  normalizedSurface: string;
+  mentionClass: SubjectMentionClass;
+  sentenceText: string;
+  createdAt: number;
+}
+
+/** Ordinal semantic-gain label for one direction of an evidence pair. */
+export type SemanticGainLabel = "Redundant" | "Minor" | "Significant" | "Novel";
+
+export interface UpsertSemanticGainEdgeInput {
+  scopeId: string;
+  srcEvidenceId: string;
+  dstEvidenceId: string;
+  /** Symmetric gain in [0, 1]; stored once per unordered pair. */
+  gain: number;
+  labelForward: SemanticGainLabel;
+  labelBackward: SemanticGainLabel;
+  modelId: string;
+  /** Content hash of `srcEvidenceId` at scoring time; validates the edge. */
+  srcContentHash: string;
+  /** Content hash of `dstEvidenceId` at scoring time; validates the edge. */
+  dstContentHash: string;
+  integrity?: string;
+  now?: number;
+}
+
+export interface SemanticGainEdgeRow {
+  scopeId: string;
+  srcEvidenceId: string;
+  dstEvidenceId: string;
+  gain: number;
+  labelForward: SemanticGainLabel;
+  labelBackward: SemanticGainLabel;
+  modelId: string;
+  srcContentHash: string;
+  dstContentHash: string;
+  integrity: string;
+  createdAt: number;
+}
+
+export interface ListSemanticGainNeighborsOptions {
+  /**
+   * Validate both endpoints against the live `evidence` table (default true):
+   * a stale content hash or a non-active endpoint drops the edge.
+   */
+  validateHashes?: boolean;
+  /** Skip edges stamped `untrusted_external`. */
+  excludeUntrusted?: boolean;
+  limit?: number;
+}
+
+export type EvidenceLinkKind = "relation_grounded" | "endpoint_alignment";
+
+export interface UpsertEvidenceLinkInput {
+  scopeId: string;
+  srcEvidenceId: string;
+  dstEvidenceId: string;
+  kind: EvidenceLinkKind;
+  relationId?: string;
+  entityId?: string;
+  predicate?: string;
+  sentenceOffset?: number;
+  confidence: number;
+  integrity?: string;
+  now?: number;
+}
+
+export interface EvidenceLinkRow {
+  id: string;
+  scopeId: string;
+  srcEvidenceId: string;
+  dstEvidenceId: string;
+  kind: EvidenceLinkKind;
+  relationId?: string;
+  entityId?: string;
+  predicate?: string;
+  sentenceOffset?: number;
+  confidence: number;
+  integrity: string;
+  createdAt: number;
+}
+
+export interface ListEvidenceLinksOptions {
+  kind?: EvidenceLinkKind;
+  excludeUntrusted?: boolean;
+  limit?: number;
+}
+
+export interface UpsertClaimFacetInput {
+  scopeId: string;
+  evidenceId: string;
+  beliefId?: string;
+  subjectEntityId: string;
+  claimKey: string;
+  attribute: string;
+  valueSummary?: string;
+  supersedesClaimId?: string;
+  /** Hash of the normalized claim value; part of the deterministic id. */
+  contentHash: string;
+  now?: number;
+}
+
+export interface ClaimFacetRow {
+  id: string;
+  scopeId: string;
+  evidenceId: string;
+  beliefId?: string;
+  subjectEntityId: string;
+  claimKey: string;
+  attribute: string;
+  valueSummary?: string;
+  supersedesClaimId?: string;
+  contentHash: string;
+  createdAt: number;
+}
+
+export interface ListClaimFacetsOptions {
+  evidenceIds?: readonly string[];
+  subjectEntityId?: string;
+  claimKey?: string;
+}
+
+export interface RecordTraversalTraceInput {
+  scopeId: string;
+  queryHash: string;
+  confidence: number;
+  /** Threshold the traversal stopped at. */
+  tau: number;
+  /** Serialized traversal policy blob; opaque to the store. */
+  policyJson: string;
+  reasonCodes: string[];
+  rounds?: number;
+  llmCalls?: number;
+  /** Evidence ids the traversal touched; scrubbed on forget. */
+  evidenceIds: string[];
+  now?: number;
+}
+
+export interface TraversalTraceRow {
+  id: string;
+  scopeId: string;
+  queryHash: string;
+  confidence: number;
+  tau: number;
+  policyJson: string;
+  reasonCodes: string[];
+  rounds: number;
+  llmCalls: number;
+  evidenceIds: string[];
+  createdAt: number;
+}
+
+// ---------------------------------------------------------------------------
 // Internal row shapes
 // ---------------------------------------------------------------------------
 
@@ -470,6 +780,78 @@ interface EntityCascadeCounts {
   entityVectors: number;
   synonymEdges: number;
   tripleVectors: number;
+}
+
+interface SubjectMentionDbRow {
+  id: string;
+  scope_id: string;
+  evidence_id: string;
+  sentence_index: number;
+  start_offset: number;
+  end_offset: number;
+  entity_id: string;
+  surface: string;
+  normalized_surface: string;
+  mention_class: string;
+  sentence_text: string;
+  created_at: number;
+}
+
+interface SemanticGainEdgeDbRow {
+  scope_id: string;
+  src_evidence_id: string;
+  dst_evidence_id: string;
+  gain: number;
+  label_forward: string;
+  label_backward: string;
+  model_id: string;
+  src_content_hash: string;
+  dst_content_hash: string;
+  integrity: string;
+  created_at: number;
+}
+
+interface EvidenceLinkDbRow {
+  id: string;
+  scope_id: string;
+  src_evidence_id: string;
+  dst_evidence_id: string;
+  kind: string;
+  relation_id: string | null;
+  entity_id: string | null;
+  predicate: string | null;
+  sentence_offset: number | null;
+  confidence: number;
+  integrity: string;
+  created_at: number;
+}
+
+interface ClaimFacetDbRow {
+  id: string;
+  scope_id: string;
+  evidence_id: string;
+  belief_id: string | null;
+  subject_entity_id: string;
+  claim_key: string;
+  attribute: string;
+  value_summary: string | null;
+  supersedes_claim_id: string | null;
+  content_hash: string;
+  created_at: number;
+}
+
+interface TraversalTraceDbRow {
+  id: string;
+  scope_id: string;
+  query_hash: string;
+  confidence: number;
+  tau: number;
+  policy_json: string;
+  reason_codes_json: string;
+  rounds: number;
+  llm_calls: number;
+  evidence_ids_json: string;
+  created_at: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -559,6 +941,56 @@ function requireBlob(value: Uint8Array, method: string, field: string): Uint8Arr
   if (!(value instanceof Uint8Array) || value.length === 0) {
     throw new Error(`${method}: ${field} must be a non-empty Uint8Array`);
   }
+  return value;
+}
+
+/** `?, ?, ?` for an `IN (...)` list; callers guarantee `count > 0`. */
+function placeholders(count: number): string {
+  return new Array(count).fill("?").join(", ");
+}
+
+function optionalText(value: string | undefined): string | null {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function requireMentionClass(value: SubjectMentionClass, method: string): SubjectMentionClass {
+  if (!SUBJECT_MENTION_CLASSES.includes(value)) {
+    throw new Error(
+      `${method}: mentionClass must be one of ${SUBJECT_MENTION_CLASSES.join(", ")}`,
+    );
+  }
+  return value;
+}
+
+function requireSemanticGainLabel(
+  value: SemanticGainLabel,
+  method: string,
+  field: string,
+): SemanticGainLabel {
+  if (!SEMANTIC_GAIN_LABELS.includes(value)) {
+    throw new Error(`${method}: ${field} must be one of ${SEMANTIC_GAIN_LABELS.join(", ")}`);
+  }
+  return value;
+}
+
+function requireEvidenceLinkKind(value: EvidenceLinkKind, method: string): EvidenceLinkKind {
+  if (!EVIDENCE_LINK_KINDS.includes(value)) {
+    throw new Error(`${method}: kind must be one of ${EVIDENCE_LINK_KINDS.join(", ")}`);
+  }
+  return value;
+}
+
+function requireInteger(value: number, method: string, field: string): number {
+  if (!Number.isFinite(value)) throw new Error(`${method}: ${field} must be a finite number`);
+  return Math.floor(value);
+}
+
+/** Clamp a confidence/gain into [0, 1]; non-finite input becomes 0. */
+function clampUnit(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  if (value < 0) return 0;
+  if (value > 1) return 1;
   return value;
 }
 
@@ -1009,6 +1441,12 @@ export class EnrichmentStore {
    * `triple_vector` or `community_summary_vector` row disappears with the last
    * claim it supported, and a surviving claim keeps its vectors with a trimmed
    * provenance list.
+   *
+   * Wave 28's proposition layer is evidence-keyed rather than claim-keyed, so
+   * every row that points at a retracted evidence id is deleted inside the same
+   * transaction: subject mentions, semantic-gain edges (either endpoint),
+   * evidence links (either endpoint) and claim facets. A traversal trace is
+   * deleted whole as soon as any evidence id it touched is retracted.
    */
   scrubEvidenceProvenance(
     scopeId: string,
@@ -1025,6 +1463,11 @@ export class EnrichmentStore {
       entityVectorsRemoved: 0,
       synonymEdgesRemoved: 0,
       communitiesRemoved: 0,
+      subjectMentionsRemoved: 0,
+      semanticGainEdgesRemoved: 0,
+      evidenceLinksRemoved: 0,
+      claimFacetsRemoved: 0,
+      traversalTracesRemoved: 0,
     };
     if (retracted.size === 0) return result;
 
@@ -1044,6 +1487,47 @@ export class EnrichmentStore {
           evidenceId,
           scopeId,
         ]);
+
+        // Wave 28: the proposition layer is keyed by evidence, so it follows
+        // the retraction directly instead of being rebuilt around it.
+        result.subjectMentionsRemoved =
+          (result.subjectMentionsRemoved ?? 0) +
+          this.runChanges("DELETE FROM subject_mentions WHERE scope_id = ? AND evidence_id = ?", [
+            scopeId,
+            evidenceId,
+          ]);
+        result.semanticGainEdgesRemoved =
+          (result.semanticGainEdgesRemoved ?? 0) +
+          this.runChanges(
+            `DELETE FROM semantic_gain_edges
+             WHERE scope_id = ? AND (src_evidence_id = ? OR dst_evidence_id = ?)`,
+            [scopeId, evidenceId, evidenceId],
+          );
+        result.evidenceLinksRemoved =
+          (result.evidenceLinksRemoved ?? 0) +
+          this.runChanges(
+            `DELETE FROM evidence_links
+             WHERE scope_id = ? AND (src_evidence_id = ? OR dst_evidence_id = ?)`,
+            [scopeId, evidenceId, evidenceId],
+          );
+        result.claimFacetsRemoved =
+          (result.claimFacetsRemoved ?? 0) +
+          this.runChanges("DELETE FROM claim_facets WHERE scope_id = ? AND evidence_id = ?", [
+            scopeId,
+            evidenceId,
+          ]);
+      }
+
+      // A traversal trace is only meaningful while every evidence row it
+      // touched still stands; one retracted id invalidates the whole trace.
+      for (const row of this.all<{ id: string; evidence_ids_json: string }>(
+        "SELECT id, evidence_ids_json FROM traversal_traces WHERE scope_id = ?",
+        [scopeId],
+      )) {
+        const touched = parseStringArray(row.evidence_ids_json);
+        if (!touched.some((id) => retracted.has(id))) continue;
+        this.run("DELETE FROM traversal_traces WHERE scope_id = ? AND id = ?", [scopeId, row.id]);
+        result.traversalTracesRemoved = (result.traversalTracesRemoved ?? 0) + 1;
       }
 
       const entityRows = this.all<EntityDbRow>(
@@ -1483,6 +1967,9 @@ export class EnrichmentStore {
    * Drops every derived index row for `scopeId`. The curated graph, the human
    * community summaries and the enrichment state are left untouched: only the
    * rebuildable Wave 27 artifacts (and the community FTS mirror) are cleared.
+   *
+   * Wave 28's proposition layer is derived too, so all five of its tables are
+   * cleared for the same scope.
    */
   clearAdditiveIndices(scopeId: string): void {
     const scope = requireText(scopeId, "clearAdditiveIndices", "scopeId");
@@ -1494,7 +1981,518 @@ export class EnrichmentStore {
       this.run("DELETE FROM synonym_edges WHERE scope_id = ?", [scope]);
       this.run("DELETE FROM community_summary_vectors WHERE scope_id = ?", [scope]);
       this.run("DELETE FROM community_summaries_fts WHERE scope_id = ?", [scope]);
+      this.run("DELETE FROM subject_mentions WHERE scope_id = ?", [scope]);
+      this.run("DELETE FROM semantic_gain_edges WHERE scope_id = ?", [scope]);
+      this.run("DELETE FROM evidence_links WHERE scope_id = ?", [scope]);
+      this.run("DELETE FROM claim_facets WHERE scope_id = ?", [scope]);
+      this.run("DELETE FROM traversal_traces WHERE scope_id = ?", [scope]);
     });
+  }
+
+  // ---- wave 28 additive proposition layer ----
+
+  /**
+   * Replaces every subject mention extracted for one evidence row.
+   *
+   * The delete-then-insert pair runs in one transaction, and each id is a
+   * deterministic `sm_<sha256_16>` over the mention identity, so replaying the
+   * same extraction writes exactly the same rows instead of growing the table.
+   */
+  upsertSubjectMentions(
+    scopeId: string,
+    evidenceId: string,
+    mentions: readonly Omit<UpsertSubjectMentionInput, "scopeId" | "evidenceId">[],
+    now?: number,
+  ): number {
+    const method = "upsertSubjectMentions";
+    const scope = requireText(scopeId, method, "scopeId");
+    const evidence = requireText(evidenceId, method, "evidenceId");
+    const timestamp = this.now(now);
+    return this.db.transaction(() => {
+      this.run("DELETE FROM subject_mentions WHERE scope_id = ? AND evidence_id = ?", [
+        scope,
+        evidence,
+      ]);
+      const written = new Set<string>();
+      for (const mention of mentions) {
+        const sentenceIndex = requireInteger(mention.sentenceIndex, method, "sentenceIndex");
+        const startOffset = requireInteger(mention.startOffset, method, "startOffset");
+        const endOffset = requireInteger(mention.endOffset, method, "endOffset");
+        const entityId = requireText(mention.entityId, method, "entityId");
+        const surface = requireText(mention.surface, method, "surface");
+        const mentionClass = requireMentionClass(mention.mentionClass, method);
+        const providedNormalized =
+          typeof mention.normalizedSurface === "string" ? mention.normalizedSurface.trim() : "";
+        const normalizedSurface =
+          providedNormalized.length > 0
+            ? providedNormalized
+            : normalizeValueText(surface) || surface.toLowerCase();
+        const sentenceText =
+          typeof mention.sentenceText === "string" ? mention.sentenceText : "";
+        const id = `sm_${sha256Hex(
+          [
+            scope,
+            evidence,
+            String(sentenceIndex),
+            String(startOffset),
+            String(endOffset),
+            entityId,
+            mentionClass,
+          ].join("\u0000"),
+        ).slice(0, 16)}`;
+        this.run(
+          `INSERT INTO subject_mentions
+           (id, scope_id, evidence_id, sentence_index, start_offset, end_offset, entity_id,
+            surface, normalized_surface, mention_class, sentence_text, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             surface = excluded.surface,
+             normalized_surface = excluded.normalized_surface,
+             sentence_text = excluded.sentence_text,
+             created_at = excluded.created_at`,
+          [
+            id,
+            scope,
+            evidence,
+            sentenceIndex,
+            startOffset,
+            endOffset,
+            entityId,
+            surface,
+            normalizedSurface,
+            mentionClass,
+            sentenceText,
+            timestamp,
+          ],
+        );
+        written.add(id);
+      }
+      return written.size;
+    });
+  }
+
+  listSubjectMentionsByEntity(
+    scopeId: string,
+    entityIds: readonly string[],
+    classes?: readonly SubjectMentionClass[],
+  ): SubjectMentionRow[] {
+    const method = "listSubjectMentionsByEntity";
+    const scope = requireText(scopeId, method, "scopeId");
+    const entities = uniqueExact(entityIds, Number.MAX_SAFE_INTEGER);
+    if (entities.length === 0) return [];
+    const conditions = [`scope_id = ?`, `entity_id IN (${placeholders(entities.length)})`];
+    const params: unknown[] = [scope, ...entities];
+    const classFilter = (classes ?? []).filter((value) =>
+      SUBJECT_MENTION_CLASSES.includes(value),
+    );
+    if (classFilter.length > 0) {
+      conditions.push(`mention_class IN (${placeholders(classFilter.length)})`);
+      params.push(...classFilter);
+    }
+    return this.all<SubjectMentionDbRow>(
+      `SELECT * FROM subject_mentions
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY entity_id ASC, sentence_index ASC, start_offset ASC, id ASC`,
+      params,
+    ).map((row) => this.toSubjectMention(row));
+  }
+
+  listSubjectMentionsByEvidence(
+    scopeId: string,
+    evidenceIds: readonly string[],
+  ): SubjectMentionRow[] {
+    const method = "listSubjectMentionsByEvidence";
+    const scope = requireText(scopeId, method, "scopeId");
+    const evidence = uniqueExact(evidenceIds, Number.MAX_SAFE_INTEGER);
+    if (evidence.length === 0) return [];
+    return this.all<SubjectMentionDbRow>(
+      `SELECT * FROM subject_mentions
+       WHERE scope_id = ? AND evidence_id IN (${placeholders(evidence.length)})
+       ORDER BY evidence_id ASC, sentence_index ASC, start_offset ASC, id ASC`,
+      [scope, ...evidence],
+    ).map((row) => this.toSubjectMention(row));
+  }
+
+  /**
+   * Stores one symmetric semantic-gain edge.
+   *
+   * The pair is canonicalized to `src < dst` (the directional labels swap with
+   * it), so scoring `A->B` and then `B->A` collides on the same primary key and
+   * updates in place instead of double-counting. A self-edge is meaningless and
+   * skipped.
+   */
+  upsertSemanticGainEdge(input: UpsertSemanticGainEdgeInput): void {
+    const method = "upsertSemanticGainEdge";
+    const scopeId = requireText(input.scopeId, method, "scopeId");
+    const src = requireText(input.srcEvidenceId, method, "srcEvidenceId");
+    const dst = requireText(input.dstEvidenceId, method, "dstEvidenceId");
+    if (src === dst) return;
+    const modelId = requireText(input.modelId, method, "modelId");
+    const srcHash = requireText(input.srcContentHash, method, "srcContentHash");
+    const dstHash = requireText(input.dstContentHash, method, "dstContentHash");
+    const gain = clampUnit(input.gain);
+    const forward = requireSemanticGainLabel(input.labelForward, method, "labelForward");
+    const backward = requireSemanticGainLabel(input.labelBackward, method, "labelBackward");
+    const integrity = optionalText(input.integrity) ?? DEFAULT_INTEGRITY;
+    const reversed = src > dst;
+    this.run(
+      `INSERT INTO semantic_gain_edges
+       (scope_id, src_evidence_id, dst_evidence_id, gain, label_forward, label_backward,
+        model_id, src_content_hash, dst_content_hash, integrity, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scope_id, src_evidence_id, dst_evidence_id) DO UPDATE SET
+         gain = excluded.gain,
+         label_forward = excluded.label_forward,
+         label_backward = excluded.label_backward,
+         model_id = excluded.model_id,
+         src_content_hash = excluded.src_content_hash,
+         dst_content_hash = excluded.dst_content_hash,
+         integrity = excluded.integrity,
+         created_at = excluded.created_at`,
+      [
+        scopeId,
+        reversed ? dst : src,
+        reversed ? src : dst,
+        gain,
+        reversed ? backward : forward,
+        reversed ? forward : backward,
+        modelId,
+        reversed ? dstHash : srcHash,
+        reversed ? srcHash : dstHash,
+        integrity,
+        this.now(input.now),
+      ],
+    );
+  }
+
+  /**
+   * Neighbours reachable out of `srcEvidenceIds`.
+   *
+   * By default each endpoint is validated against the live `evidence` table: an
+   * edge is dropped when either stored content hash no longer matches the
+   * current row, or when either endpoint is no longer `active`. When the
+   * database has no `evidence` table at all there is nothing to validate
+   * against, so the edges are returned as stored.
+   */
+  listSemanticGainNeighbors(
+    scopeId: string,
+    srcEvidenceIds: readonly string[],
+    options: ListSemanticGainNeighborsOptions = {},
+  ): SemanticGainEdgeRow[] {
+    const method = "listSemanticGainNeighbors";
+    const scope = requireText(scopeId, method, "scopeId");
+    const sources = uniqueExact(srcEvidenceIds, Number.MAX_SAFE_INTEGER);
+    if (sources.length === 0) return [];
+    const conditions = [
+      `g.scope_id = ?`,
+      `g.src_evidence_id IN (${placeholders(sources.length)})`,
+    ];
+    const params: unknown[] = [scope, ...sources];
+    if (options.excludeUntrusted === true) {
+      conditions.push(`g.integrity <> ?`);
+      params.push(UNTRUSTED_INTEGRITY);
+    }
+    if (options.validateHashes !== false && tableExists(this.db, "evidence")) {
+      conditions.push(
+        `EXISTS (SELECT 1 FROM evidence s
+                 WHERE s.id = g.src_evidence_id AND s.scope_id = g.scope_id
+                   AND s.status = 'active' AND s.content_hash = g.src_content_hash)`,
+      );
+      conditions.push(
+        `EXISTS (SELECT 1 FROM evidence d
+                 WHERE d.id = g.dst_evidence_id AND d.scope_id = g.scope_id
+                   AND d.status = 'active' AND d.content_hash = g.dst_content_hash)`,
+      );
+    }
+    let sql = `SELECT g.* FROM semantic_gain_edges g
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY g.src_evidence_id ASC, g.gain DESC, g.dst_evidence_id ASC`;
+    if (typeof options.limit === "number" && options.limit > 0) {
+      sql += " LIMIT ?";
+      params.push(Math.floor(options.limit));
+    }
+    return this.all<SemanticGainEdgeDbRow>(sql, params).map((row) => this.toSemanticGainEdge(row));
+  }
+
+  countSemanticGainEdges(scopeId: string): number {
+    const scope = requireText(scopeId, "countSemanticGainEdges", "scopeId");
+    const row = this.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM semantic_gain_edges WHERE scope_id = ?",
+      [scope],
+    );
+    return Number(row?.n ?? 0);
+  }
+
+  /**
+   * Stores one evidence-to-evidence link and returns its deterministic
+   * `el2_<sha256_16>` id. A self-link is skipped and returns `""` because no
+   * row was written.
+   */
+  upsertEvidenceLink(input: UpsertEvidenceLinkInput): string {
+    const method = "upsertEvidenceLink";
+    const scopeId = requireText(input.scopeId, method, "scopeId");
+    const src = requireText(input.srcEvidenceId, method, "srcEvidenceId");
+    const dst = requireText(input.dstEvidenceId, method, "dstEvidenceId");
+    const kind = requireEvidenceLinkKind(input.kind, method);
+    if (src === dst) return "";
+    const relationId = optionalText(input.relationId);
+    const entityId = optionalText(input.entityId);
+    const confidence = clampUnit(input.confidence);
+    const integrity = optionalText(input.integrity) ?? DEFAULT_INTEGRITY;
+    const predicate = optionalText(input.predicate);
+    const sentenceOffset =
+      typeof input.sentenceOffset === "number" && Number.isFinite(input.sentenceOffset)
+        ? Math.floor(input.sentenceOffset)
+        : null;
+    const id = `el2_${sha256Hex(
+      [scopeId, src, dst, kind, relationId ?? "", entityId ?? ""].join("\u0000"),
+    ).slice(0, 16)}`;
+    this.run(
+      `INSERT INTO evidence_links
+       (id, scope_id, src_evidence_id, dst_evidence_id, kind, relation_id, entity_id,
+        predicate, sentence_offset, confidence, integrity, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         predicate = excluded.predicate,
+         sentence_offset = excluded.sentence_offset,
+         confidence = excluded.confidence,
+         integrity = excluded.integrity,
+         created_at = excluded.created_at`,
+      [
+        id,
+        scopeId,
+        src,
+        dst,
+        kind,
+        relationId,
+        entityId,
+        predicate,
+        sentenceOffset,
+        confidence,
+        integrity,
+        this.now(input.now),
+      ],
+    );
+    return id;
+  }
+
+  listEvidenceLinksFrom(
+    scopeId: string,
+    srcEvidenceIds: readonly string[],
+    options: ListEvidenceLinksOptions = {},
+  ): EvidenceLinkRow[] {
+    const method = "listEvidenceLinksFrom";
+    const scope = requireText(scopeId, method, "scopeId");
+    const sources = uniqueExact(srcEvidenceIds, Number.MAX_SAFE_INTEGER);
+    if (sources.length === 0) return [];
+    const conditions = [`scope_id = ?`, `src_evidence_id IN (${placeholders(sources.length)})`];
+    const params: unknown[] = [scope, ...sources];
+    if (options.kind !== undefined) {
+      conditions.push("kind = ?");
+      params.push(requireEvidenceLinkKind(options.kind, method));
+    }
+    if (options.excludeUntrusted === true) {
+      conditions.push("integrity <> ?");
+      params.push(UNTRUSTED_INTEGRITY);
+    }
+    let sql = `SELECT * FROM evidence_links
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY src_evidence_id ASC, dst_evidence_id ASC, kind ASC, id ASC`;
+    if (typeof options.limit === "number" && options.limit > 0) {
+      sql += " LIMIT ?";
+      params.push(Math.floor(options.limit));
+    }
+    return this.all<EvidenceLinkDbRow>(sql, params).map((row) => this.toEvidenceLink(row));
+  }
+
+  /**
+   * Stores one claim facet under a deterministic `cf_<sha256_16>` id derived
+   * from `(scopeId, subjectEntityId, claimKey, contentHash)`.
+   *
+   * Re-upserting the same claim value updates the row in place and keeps a
+   * previously recorded `supersedesClaimId` (and `beliefId`) when the replay
+   * omits it, so a replayed extraction never erases the supersession chain.
+   */
+  upsertClaimFacet(input: UpsertClaimFacetInput): ClaimFacetRow {
+    const method = "upsertClaimFacet";
+    const scopeId = requireText(input.scopeId, method, "scopeId");
+    const evidenceId = requireText(input.evidenceId, method, "evidenceId");
+    const subjectEntityId = requireText(input.subjectEntityId, method, "subjectEntityId");
+    const claimKey = requireText(input.claimKey, method, "claimKey");
+    const attribute = requireText(input.attribute, method, "attribute");
+    const contentHash = requireText(input.contentHash, method, "contentHash");
+    const beliefId = optionalText(input.beliefId);
+    const valueSummary = optionalText(input.valueSummary);
+    const supersedesClaimId = optionalText(input.supersedesClaimId);
+    const now = this.now(input.now);
+    const id = `cf_${sha256Hex(
+      [scopeId, subjectEntityId, claimKey, contentHash].join("\u0000"),
+    ).slice(0, 16)}`;
+    this.run(
+      `INSERT INTO claim_facets
+       (id, scope_id, evidence_id, belief_id, subject_entity_id, claim_key, attribute,
+        value_summary, supersedes_claim_id, content_hash, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         evidence_id = excluded.evidence_id,
+         belief_id = COALESCE(excluded.belief_id, claim_facets.belief_id),
+         attribute = excluded.attribute,
+         value_summary = excluded.value_summary,
+         supersedes_claim_id = COALESCE(excluded.supersedes_claim_id, claim_facets.supersedes_claim_id)`,
+      [
+        id,
+        scopeId,
+        evidenceId,
+        beliefId,
+        subjectEntityId,
+        claimKey,
+        attribute,
+        valueSummary,
+        supersedesClaimId,
+        contentHash,
+        now,
+      ],
+    );
+    const row = this.get<ClaimFacetDbRow>("SELECT * FROM claim_facets WHERE id = ?", [id]);
+    if (!row) throw new Error(`${method}: insert failed`);
+    return this.toClaimFacet(row);
+  }
+
+  listClaimFacets(
+    scopeId: string,
+    options: ListClaimFacetsOptions = {},
+  ): ClaimFacetRow[] {
+    const scope = requireText(scopeId, "listClaimFacets", "scopeId");
+    const conditions = ["scope_id = ?"];
+    const params: unknown[] = [scope];
+    if (options.evidenceIds !== undefined) {
+      const evidence = uniqueExact(options.evidenceIds, Number.MAX_SAFE_INTEGER);
+      if (evidence.length === 0) return [];
+      conditions.push(`evidence_id IN (${placeholders(evidence.length)})`);
+      params.push(...evidence);
+    }
+    const subjectEntityId = optionalText(options.subjectEntityId);
+    if (subjectEntityId) {
+      conditions.push("subject_entity_id = ?");
+      params.push(subjectEntityId);
+    }
+    const claimKey = optionalText(options.claimKey);
+    if (claimKey) {
+      conditions.push("claim_key = ?");
+      params.push(claimKey);
+    }
+    return this.all<ClaimFacetDbRow>(
+      `SELECT * FROM claim_facets
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY subject_entity_id ASC, claim_key ASC, created_at DESC, id ASC`,
+      params,
+    ).map((row) => this.toClaimFacet(row));
+  }
+
+  /** The most recently recorded facet for one subject/claim pair. */
+  findStandingClaimFacet(
+    scopeId: string,
+    subjectEntityId: string,
+    claimKey: string,
+  ): ClaimFacetRow | undefined {
+    const method = "findStandingClaimFacet";
+    const scope = requireText(scopeId, method, "scopeId");
+    const subject = requireText(subjectEntityId, method, "subjectEntityId");
+    const key = requireText(claimKey, method, "claimKey");
+    const row = this.get<ClaimFacetDbRow>(
+      `SELECT * FROM claim_facets
+       WHERE scope_id = ? AND subject_entity_id = ? AND claim_key = ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1`,
+      [scope, subject, key],
+    );
+    return row ? this.toClaimFacet(row) : undefined;
+  }
+
+  /**
+   * Records one traversal trace. The id is deterministic over the query, the
+   * policy, the touched evidence set and the timestamp, so replaying the same
+   * measurement updates the row instead of double-counting the audit trail.
+   */
+  recordTraversalTrace(input: RecordTraversalTraceInput): TraversalTraceRow {
+    const method = "recordTraversalTrace";
+    const scopeId = requireText(input.scopeId, method, "scopeId");
+    const queryHash = requireText(input.queryHash, method, "queryHash");
+    const policyJson = requireText(input.policyJson, method, "policyJson");
+    const evidenceIds = uniqueExact(input.evidenceIds, Number.MAX_SAFE_INTEGER);
+    const reasonCodes = uniqueExact(input.reasonCodes, Number.MAX_SAFE_INTEGER);
+    const now = this.now(input.now);
+    const confidence = clampUnit(input.confidence);
+    const tau = Number.isFinite(input.tau) ? input.tau : 0;
+    const rounds =
+      typeof input.rounds === "number" && Number.isFinite(input.rounds)
+        ? Math.max(0, Math.floor(input.rounds))
+        : 0;
+    const llmCalls =
+      typeof input.llmCalls === "number" && Number.isFinite(input.llmCalls)
+        ? Math.max(0, Math.floor(input.llmCalls))
+        : 0;
+    const id = `tt_${sha256Hex(
+      [
+        scopeId,
+        queryHash,
+        policyJson,
+        reasonCodes.join("\u0001"),
+        evidenceIds.join("\u0001"),
+        String(now),
+      ].join("\u0000"),
+    ).slice(0, 16)}`;
+    const reasonCodesJson = JSON.stringify(reasonCodes);
+    const evidenceIdsJson = JSON.stringify(evidenceIds);
+    this.run(
+      `INSERT INTO traversal_traces
+       (id, scope_id, query_hash, confidence, tau, policy_json, reason_codes_json, rounds,
+        llm_calls, evidence_ids_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         confidence = excluded.confidence,
+         tau = excluded.tau,
+         rounds = excluded.rounds,
+         llm_calls = excluded.llm_calls`,
+      [
+        id,
+        scopeId,
+        queryHash,
+        confidence,
+        tau,
+        policyJson,
+        reasonCodesJson,
+        rounds,
+        llmCalls,
+        evidenceIdsJson,
+        now,
+      ],
+    );
+    return {
+      id,
+      scopeId,
+      queryHash,
+      confidence,
+      tau,
+      policyJson,
+      reasonCodes,
+      rounds,
+      llmCalls,
+      evidenceIds,
+      createdAt: now,
+    };
+  }
+
+  listTraversalTraces(scopeId: string, limit = DEFAULT_TRACE_LIMIT): TraversalTraceRow[] {
+    const scope = requireText(scopeId, "listTraversalTraces", "scopeId");
+    const bounded = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : DEFAULT_TRACE_LIMIT;
+    return this.all<TraversalTraceDbRow>(
+      `SELECT * FROM traversal_traces
+       WHERE scope_id = ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT ?`,
+      [scope, bounded],
+    ).map((row) => this.toTraversalTrace(row));
   }
 
   // ---- internals: entities ----
@@ -1733,6 +2731,19 @@ export class EnrichmentStore {
     );
     this.run("DELETE FROM entity_links WHERE entity_id = ?", [row.id]);
     this.run("DELETE FROM entity_aliases WHERE entity_id = ?", [row.id]);
+    // Wave 28 rows that name the entity dangle once it is gone.
+    this.run("DELETE FROM subject_mentions WHERE scope_id = ? AND entity_id = ?", [
+      row.scope_id,
+      row.id,
+    ]);
+    this.run("DELETE FROM evidence_links WHERE scope_id = ? AND entity_id = ?", [
+      row.scope_id,
+      row.id,
+    ]);
+    this.run("DELETE FROM claim_facets WHERE scope_id = ? AND subject_entity_id = ?", [
+      row.scope_id,
+      row.id,
+    ]);
     this.run("DELETE FROM entities WHERE id = ?", [row.id]);
     return { entityVectors, synonymEdges, tripleVectors };
   }
@@ -1813,6 +2824,96 @@ export class EnrichmentStore {
       ...(row.belief_id ? { beliefId: row.belief_id } : {}),
       modelId: row.model_id,
       updatedAt: Number(row.updated_at),
+    };
+  }
+
+  private toSubjectMention(row: SubjectMentionDbRow): SubjectMentionRow {
+    return {
+      id: row.id,
+      scopeId: row.scope_id,
+      evidenceId: row.evidence_id,
+      sentenceIndex: Number(row.sentence_index),
+      startOffset: Number(row.start_offset),
+      endOffset: Number(row.end_offset),
+      entityId: row.entity_id,
+      surface: row.surface,
+      normalizedSurface: row.normalized_surface,
+      mentionClass: row.mention_class as SubjectMentionClass,
+      sentenceText: row.sentence_text,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  private toSemanticGainEdge(row: SemanticGainEdgeDbRow): SemanticGainEdgeRow {
+    return {
+      scopeId: row.scope_id,
+      srcEvidenceId: row.src_evidence_id,
+      dstEvidenceId: row.dst_evidence_id,
+      gain: Number(row.gain),
+      labelForward: row.label_forward as SemanticGainLabel,
+      labelBackward: row.label_backward as SemanticGainLabel,
+      modelId: row.model_id,
+      srcContentHash: row.src_content_hash,
+      dstContentHash: row.dst_content_hash,
+      integrity: row.integrity,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  private toEvidenceLink(row: EvidenceLinkDbRow): EvidenceLinkRow {
+    const relationId = row.relation_id ?? undefined;
+    const entityId = row.entity_id ?? undefined;
+    const predicate = row.predicate ?? undefined;
+    const sentenceOffset =
+      typeof row.sentence_offset === "number" ? Number(row.sentence_offset) : undefined;
+    return {
+      id: row.id,
+      scopeId: row.scope_id,
+      srcEvidenceId: row.src_evidence_id,
+      dstEvidenceId: row.dst_evidence_id,
+      kind: row.kind as EvidenceLinkKind,
+      ...(relationId ? { relationId } : {}),
+      ...(entityId ? { entityId } : {}),
+      ...(predicate ? { predicate } : {}),
+      ...(sentenceOffset !== undefined ? { sentenceOffset } : {}),
+      confidence: Number(row.confidence),
+      integrity: row.integrity,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  private toClaimFacet(row: ClaimFacetDbRow): ClaimFacetRow {
+    const beliefId = row.belief_id ?? undefined;
+    const valueSummary = row.value_summary ?? undefined;
+    const supersedesClaimId = row.supersedes_claim_id ?? undefined;
+    return {
+      id: row.id,
+      scopeId: row.scope_id,
+      evidenceId: row.evidence_id,
+      ...(beliefId ? { beliefId } : {}),
+      subjectEntityId: row.subject_entity_id,
+      claimKey: row.claim_key,
+      attribute: row.attribute,
+      ...(valueSummary ? { valueSummary } : {}),
+      ...(supersedesClaimId ? { supersedesClaimId } : {}),
+      contentHash: row.content_hash,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  private toTraversalTrace(row: TraversalTraceDbRow): TraversalTraceRow {
+    return {
+      id: row.id,
+      scopeId: row.scope_id,
+      queryHash: row.query_hash,
+      confidence: Number(row.confidence),
+      tau: Number(row.tau),
+      policyJson: row.policy_json,
+      reasonCodes: parseStringArray(row.reason_codes_json),
+      rounds: Number(row.rounds),
+      llmCalls: Number(row.llm_calls),
+      evidenceIds: parseStringArray(row.evidence_ids_json),
+      createdAt: Number(row.created_at),
     };
   }
 }

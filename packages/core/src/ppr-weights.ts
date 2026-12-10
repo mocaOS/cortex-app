@@ -22,6 +22,20 @@
  *    (`0.05` by default) so a long tail of passages cannot outvote a handful of
  *    specific entities.
  *
+ * Wave 28 adds two evidence-driven edge families on top of that hierarchy
+ * without changing any Wave 27 weight:
+ *
+ *  - {@link semanticGainEdgeWeight} prices an explored neighbor by how much
+ *    *novel* information it would add (SG²RAG): a `Novel` neighbor gains weight
+ *    while a `Redundant` one is nearly free, yet a typed relation edge always
+ *    stays the primary signal.
+ *  - {@link evidenceLinkEdgeWeight} prices an EvLink-style evidence link by how
+ *    strongly it grounds a claim (relation-grounded vs endpoint alignment).
+ *
+ * Both apply the I11 poisoning cap: an `untrusted_external` endpoint only ever
+ * contributes a tenth of its nominal weight, so a planted external bridge
+ * cannot hijack the top of a PPR ranking.
+ *
  * Typical usage:
  *
  * ```ts
@@ -33,6 +47,8 @@
  * const result = personalizedPageRank(nodes, edges, seeds);
  * ```
  */
+
+import type { IntegrityLevel } from "./types.ts";
 
 /**
  * Edge-weight multipliers, ordered strongest to weakest.
@@ -109,6 +125,114 @@ export function derivationEdgeWeight(edgeStrength?: "strict" | "weak" | string |
   return edgeStrength === "weak"
     ? PPR_EDGE_WEIGHTS.derivation * 0.6
     : PPR_EDGE_WEIGHTS.derivation;
+}
+
+/**
+ * Ceiling of a typed relation edge: `PPR_EDGE_WEIGHTS.typedRelation * 1.8`.
+ *
+ * This is exactly the cap {@link relationEdgeWeight} already enforces for an
+ * arbitrarily repeated typed relation (`2.4 * 1.8 = 4.32`). Wave 28 re-exports
+ * it so the semantic-gain ceiling can be expressed relative to the strongest
+ * possible typed edge instead of a magic number.
+ */
+export const MAX_TYPED_RELATION_WEIGHT = PPR_EDGE_WEIGHTS.typedRelation * 1.8;
+
+/**
+ * Hard spec cap for {@link semanticGainEdgeWeight}: `1.5 * 4.32 = 6.48`.
+ *
+ * A semantic-gain edge may never be worth more than 1.5x the strongest typed
+ * relation edge. The actual gain multiplier is far below this ceiling
+ * (`semanticGainBase = 1.8`), so the cap is a guard against future tuning, not
+ * a weight any current input reaches.
+ */
+export const SEMANTIC_GAIN_WEIGHT_CAP = MAX_TYPED_RELATION_WEIGHT * 1.5;
+
+/**
+ * Wave 28 edge-weight bases.
+ *
+ * Kept in a separate object (rather than added to {@link PPR_EDGE_WEIGHTS}) so
+ * the Wave 27 weight table and its key set stay exactly as they were.
+ *
+ *  - `semanticGainBase` (1.8) scales a fully `Novel` neighbor. At `gain = 1`
+ *    that is `1.8`, still below a single typed relation
+ *    (`2.4 * 1.25 = 3.0`), so typed relations keep precedence while novel
+ *    neighbors sit well above the `co_occurs` band (`0.6`).
+ *  - `relationGroundedLink` (2.1) is an EvLink evidence link backed by an
+ *    explicit relation; `endpointAlignmentLink` (1.2) only aligns endpoints.
+ *  - `untrustedBridgeCap` (0.1) is the I11 poisoning cap applied to any edge
+ *    whose endpoint is `untrusted_external`.
+ */
+export const WAVE28_PPR_EDGE_WEIGHTS = {
+  semanticGainBase: 1.8,
+  relationGroundedLink: 2.1,
+  endpointAlignmentLink: 1.2,
+  untrustedBridgeCap: 0.1,
+} as const;
+
+/** Clamp into `[0, 1]`; non-finite input falls back to `fallback`. */
+function clampUnit(value: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(1, Math.max(0, value));
+}
+
+/** Apply the I11 `0.1x` poisoning cap for `untrusted_external` endpoints. */
+function applyIntegrityCap(weight: number, integrity?: IntegrityLevel): number {
+  return integrity === "untrusted_external"
+    ? weight * WAVE28_PPR_EDGE_WEIGHTS.untrustedBridgeCap
+    : weight;
+}
+
+/**
+ * Weight for a semantic-gain edge (SG²RAG exploration bonus).
+ *
+ * `gain` is the normalized novelty of the neighbor in `[0, 1]` — `Novel` 1.0,
+ * `Significant` 0.6, `Minor` 0.25, `Redundant` 0.05 — so
+ * {@link semanticGainEdgeWeight} is monotone in gain:
+ *
+ *   `Novel 1.8 > Significant 1.08 > Minor 0.45 > Redundant 0.09`
+ *
+ * (`Redundant` deliberately lands on the same `0.09` band the Wave 27
+ * `typedRelation`/`synonym` helpers reserve for near-worthless links.)
+ *
+ * Non-finite gains are treated as `0`; finite gains are clamped into `[0, 1]`
+ * and the result is hard-capped at {@link SEMANTIC_GAIN_WEIGHT_CAP}. An
+ * `untrusted_external` neighbor is capped to a tenth of that value (I11), so a
+ * planted external bridge cannot outrank a genuine relation or a `Novel`
+ * internal neighbor.
+ */
+export function semanticGainEdgeWeight(gain: number, integrity?: IntegrityLevel): number {
+  const clamped = clampUnit(gain, 0);
+  const raw = Math.min(
+    SEMANTIC_GAIN_WEIGHT_CAP,
+    WAVE28_PPR_EDGE_WEIGHTS.semanticGainBase * clamped,
+  );
+  return applyIntegrityCap(raw, integrity);
+}
+
+/**
+ * Weight for an EvLink-style evidence link.
+ *
+ * `kind` selects the base: a `relation_grounded` link (an explicit relation
+ * backs the claim) starts at `2.1`, an `endpoint_alignment` link (the evidence
+ * merely shares endpoints) starts at `1.2`. `confidence` in `[0, 1]` scales the
+ * base by `0.5 + 0.5 * confidence`, so a fully confident link keeps its full
+ * base weight — below a typed relation (`3.0` at base weight 1) and well above
+ * the `co_occurs` band — while an unconfident one still carries half.
+ *
+ * Non-finite confidences fall back to `0.5`. `untrusted_external` endpoints are
+ * capped to a tenth of the resulting weight (I11 poisoning cap).
+ */
+export function evidenceLinkEdgeWeight(
+  kind: "relation_grounded" | "endpoint_alignment",
+  confidence = 1,
+  integrity?: IntegrityLevel,
+): number {
+  const clamped = clampUnit(confidence, 0.5);
+  const base =
+    kind === "relation_grounded"
+      ? WAVE28_PPR_EDGE_WEIGHTS.relationGroundedLink
+      : WAVE28_PPR_EDGE_WEIGHTS.endpointAlignmentLink;
+  return applyIntegrityCap(base * (0.5 + 0.5 * clamped), integrity);
 }
 
 /** Input for {@link computeBalancedPprSeeds}. */

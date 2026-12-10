@@ -207,6 +207,18 @@ function integerFlag(args: ParsedInvocation, name: string): number | undefined {
   return Math.trunc(value);
 }
 
+/**
+ * Non-negative watch cursor, matching `GET /v1/watch`: `--since-seq` wins over
+ * the `--json` stdin payload (`since_seq` / `sinceSeq`), and anything absent or
+ * unparseable reads as `0` instead of throwing.
+ */
+function sinceSeqFrom(args: ParsedInvocation, stdin: JsonObject): number {
+  const fromFlag = integerFlag(args, "since-seq");
+  const raw = fromFlag ?? stdin["since_seq"] ?? stdin["sinceSeq"] ?? 0;
+  const value = typeof raw === "number" ? raw : Number(String(raw));
+  return Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+}
+
 function jsonFlag(args: ParsedInvocation, name: string): JsonObject | undefined {
   const raw = flag(args, name);
   if (raw === undefined) return undefined;
@@ -272,6 +284,7 @@ export function openCliContext(options: CliContextOptions = {}): CliContext {
     ...(models.reranker ? { reranker: models.reranker } : {}),
     ...(models.decisionModel ? { decisionModel: models.decisionModel } : {}),
     ...(models.recognitionFilter ? { recognitionFilter: models.recognitionFilter } : {}),
+    ...(models.queryDecomposer ? { queryDecomposer: models.queryDecomposer } : {}),
     embedConcurrency: models.summary.capabilities.embeddings.concurrency,
   });
   engine.registerPrincipal(identity);
@@ -744,8 +757,15 @@ async function commandWatch(
 ): Promise<CommandOutcome> {
   const action = (args.positionals[0] ?? flag(args, "action") ?? "list").toLowerCase();
   if (action === "list") {
-    const since = integerFlag(args, "since-seq") ?? 0;
-    const body = listWatchState(ctx.engine, ctx.scopeId, Math.max(0, since));
+    // Parity with `GET /v1/watch`: the scope and the `since_seq` cursor come
+    // from the same two sources, an explicit flag first and then the `--json`
+    // stdin payload, so the Hermes CLI fallback sees identical results.
+    const scopeId = resolveScopeId(
+      ctx.engine,
+      flag(args, "scope") ?? stdin["scope"] ?? stdin["scopeId"] ?? stdin["scope_id"],
+      ctx.scopeId,
+    );
+    const body = listWatchState(ctx.engine, scopeId, sinceSeqFrom(args, stdin));
     const watches = Array.isArray(body["watches"]) ? (body["watches"] as JsonObject[]) : [];
     const deltas = Array.isArray(body["deltas"]) ? (body["deltas"] as JsonObject[]) : [];
     const lines = [
@@ -764,7 +784,7 @@ async function commandWatch(
     ];
     return {
       data: { command: "watch", action, ...body },
-      text: lines.length === 0 ? `No watches in ${ctx.scopeId}.` : lines.join("\n"),
+      text: lines.length === 0 ? `No watches in ${scopeId}.` : lines.join("\n"),
     };
   }
   if (action === "add" || action === "create") {

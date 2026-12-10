@@ -4,12 +4,13 @@
  *
  * `CpuCrossFeatureReranker` is pure TypeScript: no network, no model download,
  * no native dependency. It scores genuine query↔document interactions that a
- * single BM25 or RRF arm cannot see — IDF-weighted title/body coverage,
- * ordered bigram/ phrase matches, minimal-span proximity across all query
- * terms, and an answer-bearing prose-quality gate that demotes captions,
- * headers and symbol soup. Long documents (over 2,500 chars) are additionally
- * scored on their best local ~1,500-char window, so a tight answer buried in a
- * long transcript is not diluted by unrelated turns.
+ * single BM25 or RRF arm cannot see — BM25+-floored IDF over length-normalised
+ * title/body coverage, ordered bigram/phrase matches, participation-weighted
+ * minimal-span proximity across the query terms, and an answer-bearing
+ * prose-quality gate that demotes captions, headers and symbol soup. Long
+ * documents (over 2,500 chars) are additionally scored on their best local
+ * ~1,500-char window, so a tight answer buried in a long transcript is not
+ * diluted by unrelated turns.
  *
  * `OnnxLocalReranker` dynamically imports `@huggingface/transformers` on first
  * use (never a mandatory dependency). Missing installs either fall back to the
@@ -22,12 +23,54 @@ import type { RerankResult, Reranker } from "./reranker.ts";
 import { isRetrievalStopword, retrievalStem } from "./stopwords.ts";
 
 const TOKEN_PATTERN = /[\p{L}\p{N}]+/gu;
+/** ASCII fast path: for pure-ASCII text `\p{L}` is exactly `[a-z]`. */
+const ASCII_TOKEN_PATTERN = /[a-z0-9]+/g;
 /** Title (heading/first-line) term frequency is weighted 1.6x body matches. */
 const TITLE_WEIGHT = 1.6;
 /** BM25F-style saturation constant; stops repeated terms from running away. */
 const TF_SATURATION = 1.2;
 /** Prefix hits count less than an exact stem hit. */
-const PREFIX_MATCH_WEIGHT = 0.6;
+const PREFIX_MATCH_WEIGHT = 0.45;
+/**
+ * Minimum query-stem length for prefix matching. Short stems ("rate", "cell")
+ * otherwise swallow unrelated longer stems ("rational", "cellulite"); 6+ char
+ * stems are distinctive enough that a prefix hit is real evidence.
+ */
+const PREFIX_MATCH_MIN_STEM = 6;
+
+/**
+ * Scoring mix. Coverage dominates so a document that answers *all* query
+ * concepts beats one that only repeats a partial bigram; phrase and proximity
+ * break ties between documents that already cover the same concepts.
+ */
+const COVERAGE_WEIGHT = 0.56;
+const PHRASE_WEIGHT = 0.22;
+const PROXIMITY_WEIGHT = 0.17;
+/** Prose quality gates the lexical signal instead of adding a large free bonus. */
+const QUALITY_GATE_BASE = 0.25;
+const QUALITY_GATE_SCALE = 0.75;
+/** Small query-independent prior so factual short answers are not buried. */
+const QUALITY_PRIOR_WEIGHT = 0.05;
+/**
+ * Bottom of the prose range. `proseQuality` only falls below this for glyph
+ * noise (letter ratio < 0.35, e.g. "@@@ ###"), never for terse real answers.
+ * The gate's base floor exists for terse answers, so a non-prose document is
+ * additionally collapsed toward zero instead of keeping a quarter of its
+ * keyword-stuffed lexical score.
+ */
+const PROSE_QUALITY_FLOOR = 0.15;
+
+/** Lexical mix shared by whole-document and best-local-window scoring. */
+function lexicalScore(coverage: number, phrase: number, proximity: number): number {
+  return COVERAGE_WEIGHT * coverage + PHRASE_WEIGHT * phrase + PROXIMITY_WEIGHT * proximity;
+}
+
+/** Quality gate: the mandated floor, collapsed for non-prose glyph soup. */
+function qualityGate(quality: number): number {
+  return (
+    (QUALITY_GATE_BASE + QUALITY_GATE_SCALE * quality) * clamp01(quality / PROSE_QUALITY_FLOOR)
+  );
+}
 
 /**
  * Documents longer than this are also scored on their best local window
@@ -46,6 +89,13 @@ const MAX_WINDOWS = 24;
  * help a local window without letting a title alone fake a body match.
  */
 const WINDOW_TITLE_WEIGHT = 0.5 * TITLE_WEIGHT;
+/**
+ * Term-frequency saturation inside a local window. A ~240-token passage is
+ * evidence of *presence*, not of corpus frequency: one clean mention of a
+ * query concept in the answer sentence is the signal, so it should not be
+ * discounted to 0.45 the way a heavy document-wide TF must be.
+ */
+const WINDOW_TF_SATURATION = 0.8;
 /** Blend of the best local window score with the whole-document score. */
 const WINDOW_BLEND = 0.85;
 
@@ -65,10 +115,15 @@ function tokenize(text: string): string[] {
 
 /** Append the normalized tokens of `text` to `out` (one pass, no join copies). */
 function tokenizeInto(text: string, out: string[]): void {
-  const normalized = NON_ASCII_PATTERN.test(text)
-    ? text.normalize("NFKC").toLowerCase()
-    : text.toLowerCase();
-  const matches = normalized.match(TOKEN_PATTERN);
+  if (NON_ASCII_PATTERN.test(text)) {
+    const matches = text.normalize("NFKC").toLowerCase().match(TOKEN_PATTERN);
+    if (!matches) return;
+    for (const match of matches) out.push(match);
+    return;
+  }
+  // `\p{L}\p{N}` in a Unicode property class is several times slower than a
+  // plain ASCII range, and ASCII is the overwhelming case for rerank batches.
+  const matches = text.toLowerCase().match(ASCII_TOKEN_PATTERN);
   if (!matches) return;
   for (const match of matches) out.push(match);
 }
@@ -95,15 +150,141 @@ function stem(token: string): string {
 
 const LETTER_PATTERN = /\p{L}/gu;
 
-function countLetters(text: string): number {
-  if (NON_ASCII_PATTERN.test(text)) return text.match(LETTER_PATTERN)?.length ?? 0;
-  // ASCII fast path: `\p{L}` is exactly A-Z/a-z here, counted without a match array.
-  let letters = 0;
+function isAsciiSpace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 11 || code === 12 || code === 13;
+}
+
+/**
+ * Character classes for the two hot ASCII scanners.
+ *
+ * {@link ASCII_TOKEN_CLASS}: `1` = ASCII whitespace, `2` = lowercased token
+ * character `[a-z0-9]`. {@link ASCII_PROSE_CLASS}: `1` = whitespace, `2` =
+ * letter, `3` = sentence terminator `[.!?]`. A single table load replaces a
+ * handful of range comparisons per character, and both tables are exact for
+ * `code < 128` (`0` elsewhere), which is all a verified-ASCII string can hold.
+ */
+const ASCII_TOKEN_CLASS = new Uint8Array(256);
+const ASCII_PROSE_CLASS = new Uint8Array(256);
+for (let code = 0; code < 256; code += 1) {
+  if (isAsciiSpace(code)) {
+    ASCII_TOKEN_CLASS[code] = 1;
+    ASCII_PROSE_CLASS[code] = 1;
+    continue;
+  }
+  if ((code >= 97 && code <= 122) || (code >= 48 && code <= 57)) ASCII_TOKEN_CLASS[code] = 2;
+  if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) ASCII_PROSE_CLASS[code] = 2;
+  else if (code === 46 || code === 33 || code === 63) ASCII_PROSE_CLASS[code] = 3;
+}
+
+/**
+ * True when the trimmed ASCII span `[start, end)` of `line` matches
+ * `/^#{1,6}\s+\S/u` — one to six leading hashes, whitespace, then content.
+ *
+ * For verified-ASCII text `\s` is exactly {@link isAsciiSpace}, so the heading
+ * test needs no regex and no trimmed copy of the line.
+ */
+function isAsciiHeading(line: string, start: number, end: number): boolean {
+  let index = start;
+  let hashes = 0;
+  while (index < end && line.charCodeAt(index) === 35) {
+    hashes += 1;
+    index += 1;
+  }
+  if (hashes === 0 || hashes > 6 || index >= end) return false;
+  if (!isAsciiSpace(line.charCodeAt(index))) return false;
+  while (index < end && isAsciiSpace(line.charCodeAt(index))) index += 1;
+  return index < end;
+}
+
+/**
+ * Word and sentence counts with the original parity rules.
+ *
+ * The ASCII path treats a sentence terminator as a word break (`"a.b"` is two
+ * words), which `split(/\s+/)` does not, so it keeps its own character loop.
+ * Non-ASCII text keeps the regex path so `\s` semantics are exact.
+ */
+function countWordAndSentenceShape(text: string): { words: number; sentences: number } {
+  if (NON_ASCII_PATTERN.test(text)) {
+    let sentences = 0;
+    for (const segment of text.split(/[.!?]+/u)) {
+      if (segment.trim().length > 0) sentences += 1;
+    }
+    return { words: text.split(/\s+/u).length, sentences };
+  }
+  let words = 0;
+  let sentences = 0;
+  let inWord = false;
+  let segmentHasContent = false;
   for (let index = 0; index < text.length; index += 1) {
     const code = text.charCodeAt(index);
-    if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) letters += 1;
+    if (code === 46 || code === 33 || code === 63) {
+      if (segmentHasContent) sentences += 1;
+      segmentHasContent = false;
+      inWord = false;
+      continue;
+    }
+    if (isAsciiSpace(code)) {
+      inWord = false;
+      continue;
+    }
+    if (!inWord) {
+      words += 1;
+      inWord = true;
+    }
+    segmentHasContent = true;
   }
-  return letters;
+  if (segmentHasContent) sentences += 1;
+  return { words, sentences };
+}
+
+interface ProseShape {
+  /** Letters in the trimmed region (`\p{L}` is exactly A-Z/a-z for ASCII). */
+  letters: number;
+  words: number;
+  sentences: number;
+  /** Length of the trimmed region. */
+  length: number;
+}
+
+/**
+ * Letter count and word/sentence shape in one pass over the trimmed region.
+ *
+ * `trim()` only strips ASCII whitespace when the text is pure ASCII, so the
+ * trimmed bounds are found with {@link ASCII_PROSE_CLASS} and the 6,000-char
+ * body is scanned once instead of twice (and without a `trim()` copy).
+ */
+function asciiProseShape(text: string): ProseShape {
+  let start = 0;
+  let stop = text.length;
+  while (start < stop && ASCII_PROSE_CLASS[text.charCodeAt(start)] === 1) start += 1;
+  while (stop > start && ASCII_PROSE_CLASS[text.charCodeAt(stop - 1)] === 1) stop -= 1;
+  const length = stop - start;
+  let letters = 0;
+  let words = 0;
+  let sentences = 0;
+  let inWord = false;
+  let segmentHasContent = false;
+  for (let index = start; index < stop; index += 1) {
+    const klass = ASCII_PROSE_CLASS[text.charCodeAt(index)];
+    if (klass === 1) {
+      inWord = false;
+      continue;
+    }
+    if (klass === 3) {
+      if (segmentHasContent) sentences += 1;
+      segmentHasContent = false;
+      inWord = false;
+      continue;
+    }
+    if (klass === 2) letters += 1;
+    if (!inWord) {
+      words += 1;
+      inWord = true;
+    }
+    segmentHasContent = true;
+  }
+  if (segmentHasContent) sentences += 1;
+  return { letters, words, sentences, length };
 }
 
 /**
@@ -115,84 +296,319 @@ function countLetters(text: string): number {
  * (letter ratio < 0.35) collapses to near zero.
  */
 function proseQuality(text: string): number {
-  const trimmed = text.trim();
-  if (trimmed.length === 0) return 0;
-  const letterRatio = countLetters(trimmed) / trimmed.length;
+  let letters: number;
+  let words: number;
+  let sentences: number;
+  let length: number;
+  if (NON_ASCII_PATTERN.test(text)) {
+    const trimmed = text.trim();
+    length = trimmed.length;
+    if (length === 0) return 0;
+    letters = trimmed.match(LETTER_PATTERN)?.length ?? 0;
+    const shape = countWordAndSentenceShape(trimmed);
+    words = shape.words;
+    sentences = shape.sentences;
+  } else {
+    const shape = asciiProseShape(text);
+    length = shape.length;
+    if (length === 0) return 0;
+    letters = shape.letters;
+    words = shape.words;
+    sentences = shape.sentences;
+  }
+
+  const letterRatio = letters / length;
   if (letterRatio < 0.35) return clamp01((letterRatio - 0.05) * 0.5);
 
-  const lengthScore = Math.min(1, trimmed.length / 120);
+  const lengthScore = Math.min(1, length / 120);
   const lettersScore = clamp01((letterRatio - 0.35) / 0.45);
-  const segments = trimmed.split(/[.!?]+/u);
-  let sentenceCount = 0;
-  for (const segment of segments) {
-    if (segment.trim().length > 0) sentenceCount += 1;
-  }
-  const words = trimmed.split(/\s+/u).length;
-  const averageSentenceWords = sentenceCount > 0 ? words / sentenceCount : words;
+  const averageSentenceWords = sentences > 0 ? words / sentences : words;
   const sentenceScore = clamp01((averageSentenceWords - 4) / 12);
 
   let quality = 0.6 * lengthScore + 0.3 * lettersScore + 0.1 * sentenceScore;
-  if (trimmed.length < 80) quality *= 0.55;
+  if (length < 80) quality *= 0.55;
   return clamp01(quality);
 }
 
 interface AnalyzedDocument {
+  /**
+   * Per-region stem frequencies, restricted to the stems any query term can
+   * read: the query stems themselves and the document stems that prefix-extend
+   * a query stem. Every other token is invisible to the scorers, so the tables
+   * stay tiny without changing any frequency.
+   */
   titleCounts: Map<string, number>;
   bodyCounts: Map<string, number>;
-  /** Title + body tokens in reading order; window scanning slices these. */
-  allTokens: string[];
-  /** {@link allTokens} stems, computed once so window scoring never re-stems. */
-  allStems: string[];
+  /** Title + body token count in reading order; window scoring slices this. */
+  tokenCount: number;
   quality: number;
+  /** Exact query-stem occurrence positions (ascending) per query term. */
+  exactPositions: number[][];
+  /** Prefix-stem occurrence positions per query term (empty for short stems). */
+  prefixPositions: number[][];
+  /** Document title term frequency per query term. */
+  titleFrequencies: number[];
 }
 
-/** Stem every token once and build its frequency map in the same pass. */
-function stemAndCount(tokens: string[]): { stems: string[]; counts: Map<string, number> } {
-  const stems: string[] = new Array<string>(tokens.length);
-  const counts = new Map<string, number>();
-  for (let index = 0; index < tokens.length; index += 1) {
-    const stemmed = stem(tokens[index] ?? "");
-    stems[index] = stemmed;
-    counts.set(stemmed, (counts.get(stemmed) ?? 0) + 1);
+/**
+ * Query stems pre-indexed once per rerank call.
+ *
+ * Documents in a batch share the query, so the stem→term map and the
+ * prefix-match table are built once and only read by each analysis pass.
+ */
+interface QueryStemIndex {
+  termIndexOfStem: Map<string, number>;
+  /** Term indices whose stem is long enough for conservative prefix matching. */
+  prefixTermIndices: number[];
+  /** The prefix stems, aligned with {@link prefixTermIndices}. */
+  prefixStems: string[];
+}
+
+function buildQueryStemIndex(terms: QueryTerm[]): QueryStemIndex {
+  const termIndexOfStem = new Map<string, number>();
+  const prefixTermIndices: number[] = [];
+  const prefixStems: string[] = [];
+  for (let termIndex = 0; termIndex < terms.length; termIndex += 1) {
+    const term = terms[termIndex];
+    if (!term) continue;
+    termIndexOfStem.set(term.stem, termIndex);
+    if (term.stem.length >= PREFIX_MATCH_MIN_STEM) {
+      prefixTermIndices.push(termIndex);
+      prefixStems.push(term.stem);
+    }
   }
-  return { stems, counts };
+  return { termIndexOfStem, prefixTermIndices, prefixStems };
+}
+
+/**
+ * Query-relative facts about one token, cached across documents.
+ *
+ * Tokenisation repeats the same vocabulary over and over (Zipf), and a fresh
+ * string key per token costs a hash + allocation at every occurrence. Keying a
+ * fixed-size open-addressing table by the token's characters, verified
+ * character by character, keeps the stem and the query-relative hit flags one
+ * integer comparison away. The cache is lossy by design (misses recompute), so
+ * its contents never change a score.
+ */
+interface TokenFacts {
+  /** Lowercased token text; also the hash-table verification key. */
+  token: string;
+  stem: string;
+  /** Query index {@link termIndex} / {@link prefixSlots} were computed for. */
+  queryIndex: QueryStemIndex | undefined;
+  /** Exact query-term index, or -1. */
+  termIndex: number;
+  /** Query terms whose stem is a proper prefix of this token's stem. */
+  prefixSlots: number[];
+}
+
+const TOKEN_FACTS_SLOTS = 1 << 13;
+const TOKEN_FACTS_MASK = TOKEN_FACTS_SLOTS - 1;
+const TOKEN_FACTS_PROBES = 16;
+const TOKEN_FACTS_STRING_LIMIT = 50_000;
+const tokenFactsTable: Array<TokenFacts | undefined> = new Array(TOKEN_FACTS_SLOTS);
+/** String-keyed fallback for NFKC-normalised tokens and saturated hash buckets. */
+const tokenFactsByString = new Map<string, TokenFacts>();
+/** FNV-1a offset basis, mixed with each lowercased token character. */
+const TOKEN_HASH_SEED = 0x811c9dc5;
+
+function createTokenFacts(token: string): TokenFacts {
+  return { token, stem: stem(token), queryIndex: undefined, termIndex: -1, prefixSlots: [] };
+}
+
+/** Point a cached entry at `queryIndex`, recomputing its hit flags if stale. */
+function refreshTokenFacts(facts: TokenFacts, queryIndex: QueryStemIndex): void {
+  facts.queryIndex = queryIndex;
+  facts.termIndex = queryIndex.termIndexOfStem.get(facts.stem) ?? -1;
+  const slots = facts.prefixSlots;
+  slots.length = 0;
+  for (let slot = 0; slot < queryIndex.prefixTermIndices.length; slot += 1) {
+    const termIndex = queryIndex.prefixTermIndices[slot];
+    if (termIndex === undefined || termIndex === facts.termIndex) continue;
+    if (facts.stem.startsWith(queryIndex.prefixStems[slot] ?? "")) slots.push(termIndex);
+  }
+}
+
+/** Token facts for an already-normalised token string (non-ASCII path). */
+function tokenFactsForString(token: string): TokenFacts {
+  const cached = tokenFactsByString.get(token);
+  if (cached !== undefined) return cached;
+  const created = createTokenFacts(token);
+  if (tokenFactsByString.size >= TOKEN_FACTS_STRING_LIMIT) tokenFactsByString.clear();
+  tokenFactsByString.set(token, created);
+  return created;
+}
+
+/** Token facts for the lowercased span `[start, end)` already hashed as `hash`. */
+function tokenFactsForSpan(lowered: string, start: number, end: number, hash: number): TokenFacts {
+  const length = end - start;
+  let slot = hash & TOKEN_FACTS_MASK;
+  for (let probe = 0; probe < TOKEN_FACTS_PROBES; probe += 1) {
+    const facts = tokenFactsTable[slot];
+    if (facts === undefined) {
+      const token = lowered.slice(start, end);
+      const created = createTokenFacts(token);
+      tokenFactsTable[slot] = created;
+      return created;
+    }
+    if (facts.token.length === length) {
+      let matches = true;
+      for (let offset = 0; offset < length; offset += 1) {
+        if (facts.token.charCodeAt(offset) !== lowered.charCodeAt(start + offset)) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) return facts;
+    }
+    slot = (slot + 1) & TOKEN_FACTS_MASK;
+  }
+  return tokenFactsForString(lowered.slice(start, end));
 }
 
 /**
  * Split a document into a title region (first non-empty line + markdown
  * headings) and a body region, then pre-compute everything the scorers need.
- * Tokens are normalized, stemmed and counted in a single pass per region.
+ *
+ * Tokens are normalized, stemmed and matched against the query in a single pass
+ * per line: the exact/prefix occurrence positions of every query stem and the
+ * per-region stem frequencies are recorded there, so whole-document *and* every
+ * local window read O(hits) position slices instead of re-scanning the token
+ * stream. Pure-ASCII lines (the overwhelming case) are scanned by character
+ * code with no per-line match array; non-ASCII lines keep the NFKC/regex path
+ * so behaviour is unchanged.
  */
-function analyzeDocument(text: string): AnalyzedDocument {
-  const lines = text.split(/\r?\n/u);
-  const titleLines: string[] = [];
-  const bodyLines: string[] = [];
-  let titleStarted = false;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.length === 0) continue;
-    const isHeading = /^#{1,6}\s+\S/u.test(trimmed);
-    if (!titleStarted) {
-      titleLines.push(line);
-      titleStarted = true;
-      continue;
-    }
-    if (isHeading) titleLines.push(line);
-    else bodyLines.push(line);
+function analyzeDocument(
+  text: string,
+  terms: QueryTerm[],
+  queryIndex: QueryStemIndex,
+): AnalyzedDocument {
+  const termCount = terms.length;
+  const titleCounts = new Map<string, number>();
+  const bodyCounts = new Map<string, number>();
+  const exactPositions: number[][] = [];
+  const prefixPositions: number[][] = [];
+  for (let termIndex = 0; termIndex < termCount; termIndex += 1) {
+    exactPositions.push([]);
+    prefixPositions.push([]);
   }
 
-  const titleTokens: string[] = [];
-  for (const line of titleLines) tokenizeInto(line, titleTokens);
-  const bodyTokens: string[] = [];
-  for (const line of bodyLines) tokenizeInto(line, bodyTokens);
-  const title = stemAndCount(titleTokens);
-  const body = stemAndCount(bodyTokens);
+  let tokenCount = 0;
+  let counts = titleCounts;
+
+  const registerToken = (facts: TokenFacts): void => {
+    if (facts.queryIndex !== queryIndex) refreshTokenFacts(facts, queryIndex);
+    const exactIndex = facts.termIndex;
+    const prefixSlots = facts.prefixSlots;
+    // Only query stems and their prefix extensions feed coverage, so tokens
+    // nothing can read from skip the count map entirely.
+    if (exactIndex >= 0 || prefixSlots.length > 0) {
+      const previous = counts.get(facts.stem);
+      counts.set(facts.stem, previous === undefined ? 1 : previous + 1);
+    }
+    if (exactIndex >= 0) exactPositions[exactIndex]?.push(tokenCount);
+    for (let slot = 0; slot < prefixSlots.length; slot += 1) {
+      prefixPositions[prefixSlots[slot] ?? 0]?.push(tokenCount);
+    }
+    tokenCount += 1;
+  };
+
+  const scratch: string[] = [];
+  const collectLine = (line: string): void => {
+    if (NON_ASCII_PATTERN.test(line)) {
+      scratch.length = 0;
+      tokenizeInto(line, scratch);
+      for (const token of scratch) registerToken(tokenFactsForString(token));
+      return;
+    }
+    // `[a-z0-9]+` over the lowercased line, walked by character code: the same
+    // tokens as the ASCII regex, without materialising a match array per line.
+    // The token hash is accumulated during the same walk.
+    const lowered = line.toLowerCase();
+    const length = lowered.length;
+    let tokenStart = -1;
+    let hash = TOKEN_HASH_SEED;
+    for (let index = 0; index < length; index += 1) {
+      const code = lowered.charCodeAt(index);
+      if (ASCII_TOKEN_CLASS[code] === 2) {
+        if (tokenStart < 0) {
+          tokenStart = index;
+          hash = TOKEN_HASH_SEED;
+        }
+        hash = Math.imul(hash ^ code, 0x01000193);
+        continue;
+      }
+      if (tokenStart >= 0) {
+        registerToken(tokenFactsForSpan(lowered, tokenStart, index, hash));
+        tokenStart = -1;
+      }
+    }
+    if (tokenStart >= 0) {
+      registerToken(tokenFactsForSpan(lowered, tokenStart, length, hash));
+    }
+  };
+
+  let titleStarted = false;
+  let lineStart = 0;
+  const titleLines: string[] = [];
+  const bodyLines: string[] = [];
+  while (lineStart <= text.length) {
+    // `text.split(/\r?\n/u)` semantics, but located with the native string
+    // search instead of a per-character scan of the whole document.
+    const newline = text.indexOf("\n", lineStart);
+    const lineStop = newline < 0 ? text.length : newline;
+    let lineEnd = lineStop;
+    if (lineEnd > lineStart && text.charCodeAt(lineEnd - 1) === 13) lineEnd -= 1;
+    const line = text.slice(lineStart, lineEnd);
+    if (newline < 0) lineStart = text.length + 1;
+    else lineStart = newline + 1;
+    const isFirst = !titleStarted;
+    let isHeading: boolean;
+    if (NON_ASCII_PATTERN.test(line)) {
+      const trimmed = line.trim();
+      if (trimmed.length === 0) continue;
+      isHeading = /^#{1,6}\s+\S/u.test(trimmed);
+    } else {
+      // Trimmed bounds without the `trim()` copy; the blank test is exact for
+      // ASCII because `trim()` only strips ASCII whitespace from ASCII text.
+      let contentStart = 0;
+      let contentEnd = line.length;
+      while (contentStart < contentEnd && ASCII_TOKEN_CLASS[line.charCodeAt(contentStart)] === 1) {
+        contentStart += 1;
+      }
+      while (
+        contentEnd > contentStart &&
+        ASCII_TOKEN_CLASS[line.charCodeAt(contentEnd - 1)] === 1
+      ) {
+        contentEnd -= 1;
+      }
+      if (contentStart === contentEnd) continue;
+      isHeading = isAsciiHeading(line, contentStart, contentEnd);
+    }
+    if (isFirst) titleStarted = true;
+    // Title-region tokens keep their existing global order: every title line
+    // (first non-empty line + markdown headings) precedes the body region.
+    if (isFirst || isHeading) titleLines.push(line);
+    else bodyLines.push(line);
+  }
+  for (const line of titleLines) collectLine(line);
+  counts = bodyCounts;
+  for (const line of bodyLines) collectLine(line);
+
+  const titleFrequencies = new Array<number>(termCount).fill(0);
+  for (let termIndex = 0; termIndex < termCount; termIndex += 1) {
+    const term = terms[termIndex];
+    if (term) titleFrequencies[termIndex] = termFrequency(titleCounts, term.stem);
+  }
+
   return {
-    titleCounts: title.counts,
-    bodyCounts: body.counts,
-    allTokens: titleTokens.concat(bodyTokens),
-    allStems: title.stems.concat(body.stems),
+    titleCounts,
+    bodyCounts,
+    tokenCount,
     quality: proseQuality(text),
+    exactPositions,
+    prefixPositions,
+    titleFrequencies,
   };
 }
 
@@ -216,7 +632,7 @@ function queryTerms(query: string): QueryTerm[] {
 /** Term frequency in one region, with conservative prefix matching. */
 function termFrequency(counts: Map<string, number>, stem: string): number {
   let frequency = counts.get(stem) ?? 0;
-  if (stem.length >= 4) {
+  if (stem.length >= PREFIX_MATCH_MIN_STEM) {
     for (const [documentStem, count] of counts) {
       if (documentStem === stem) continue;
       if (documentStem.startsWith(stem)) frequency += count * PREFIX_MATCH_WEIGHT;
@@ -225,28 +641,54 @@ function termFrequency(counts: Map<string, number>, stem: string): number {
   return frequency;
 }
 
+/**
+ * BM25+/Lucene-smoothed IDF with a hard floor of 1.
+ *
+ * Reranking only ever sees a short candidate batch, so a genuine query concept
+ * ("myocardial", "aspirin") appears in most of the batch and a plain IDF
+ * collapses to ~0.01 while one incidental word gets ~190x its weight. The
+ * `1 + 0.5 * log(...)` floor keeps every query term at least unit weight while
+ * still letting discriminative rare terms earn up to ~2.5x more.
+ */
 function inverseDocumentFrequency(documentCount: number, documentFrequency: number): number {
-  return Math.log(1 + (documentCount - documentFrequency + 0.5) / (documentFrequency + 0.5));
+  return (
+    1.0 + 0.5 * Math.log(1 + (documentCount - documentFrequency + 0.5) / (documentFrequency + 0.5))
+  );
 }
 
 /**
- * IDF-weighted exact/prefix/stem coverage with length-saturated BM25F term
- * frequency, counting title matches at {@link TITLE_WEIGHT}.
+ * BM25 length-normalisation factor `b`. Reranking sees a candidate batch whose
+ * hard negatives are term-rich by construction, so raw TF rewards the wrong
+ * document; normalising by length relative to the batch average keeps a sparse
+ * but on-topic abstract competitive with a long repeat-heavy one.
+ */
+const COVERAGE_LENGTH_B = 0.75;
+
+/**
+ * IDF-weighted exact/prefix/stem coverage with length-normalised, saturating
+ * BM25F term frequency, counting title matches at {@link TITLE_WEIGHT}.
+ *
+ * The per-region count tables only hold query-relevant stems, so this stays a
+ * small arithmetic pass over the query terms.
  */
 function coverageScore(
   terms: QueryTerm[],
   idf: Map<string, number>,
-  documentCount: number,
+  averageLength: number,
   analysis: AnalyzedDocument,
 ): number {
+  const documentLength = analysis.tokenCount;
+  const lengthNorm =
+    1 - COVERAGE_LENGTH_B + (COVERAGE_LENGTH_B * documentLength) / Math.max(1, averageLength);
   let weighted = 0;
   let total = 0;
   for (const term of terms) {
     const termIdf = idf.get(term.stem) ?? 0;
     total += termIdf;
     const frequency =
-      TITLE_WEIGHT * termFrequency(analysis.titleCounts, term.stem) +
-      termFrequency(analysis.bodyCounts, term.stem);
+      (TITLE_WEIGHT * termFrequency(analysis.titleCounts, term.stem) +
+        termFrequency(analysis.bodyCounts, term.stem)) /
+      lengthNorm;
     if (frequency <= 0) continue;
     weighted += termIdf * (frequency / (frequency + TF_SATURATION));
   }
@@ -254,22 +696,36 @@ function coverageScore(
   return clamp01(weighted / total);
 }
 
+/** Shared empty position list for terms with no occurrence; never mutated. */
+const EMPTY_POSITIONS: number[] = [];
+
 /**
- * Ordered bigram boost: consecutive query content tokens that appear adjacent
- * in the document score 1, and within three intervening words score 0.6.
- * Operates on pre-stemmed tokens so window scoring re-stems nothing.
+ * Scratch buffers for {@link proximityScoreFromPositions}. Rerank scoring is
+ * single-threaded and this helper never recurses, so one set is reused across
+ * every document and window instead of allocating per call.
  */
-function phraseScoreStems(terms: QueryTerm[], stems: string[]): number {
-  return phraseScoreRange(terms, stems, 0, stems.length);
+let proximityCursors = new Int32Array(8);
+let proximityLimits = new Int32Array(8);
+let proximityCounts = new Int32Array(8);
+const proximityEvents: number[] = [];
+
+function ensureProximityScratch(size: number): void {
+  if (proximityCursors.length >= size) return;
+  proximityCursors = new Int32Array(size);
+  proximityLimits = new Int32Array(size);
+  proximityCounts = new Int32Array(size);
 }
 
 /**
- * {@link phraseScoreStems} over the `[start, end)` slice of `stems`, so window
- * scoring can read the token stream in place instead of copying it.
+ * Ordered bigram boost from the pre-computed exact term positions.
+ *
+ * Equivalent to scanning every token of the range, but only visits real hit
+ * positions: adjacent query stems score 1, two to four tokens apart score 0.6,
+ * and five apart (the scanner's `position + 6` exclusive bound) score nothing.
  */
-function phraseScoreRange(
+function phraseScoreFromPositions(
   terms: QueryTerm[],
-  stems: string[],
+  exactPositions: number[][],
   start: number,
   end: number,
 ): number {
@@ -281,18 +737,26 @@ function phraseScoreRange(
     const second = terms[index + 1];
     if (!first || !second) continue;
     bigrams += 1;
+    const firstPositions = exactPositions[index] ?? EMPTY_POSITIONS;
+    const secondPositions = exactPositions[index + 1] ?? EMPTY_POSITIONS;
+    const firstLimit = lowerBound(firstPositions, end);
+    const secondLimit = lowerBound(secondPositions, end);
+    let secondCursor = lowerBound(secondPositions, start);
     let best = 0;
-    for (let position = start; position < end; position += 1) {
-      if (stems[position] !== first.stem) continue;
-      const limit = Math.min(end, position + 6);
-      for (let next = position + 1; next < limit; next += 1) {
-        if (stems[next] !== second.stem) continue;
-        const distance = next - position;
-        if (distance === 1) best = 1;
-        else if (distance <= 4) best = Math.max(best, 0.6);
+    for (let cursor = lowerBound(firstPositions, start); cursor < firstLimit; cursor += 1) {
+      const position = firstPositions[cursor] ?? 0;
+      // Hits are ascending, so the first second-stem hit after `position` is
+      // also the first one after every later first-stem hit: one shared cursor.
+      while (secondCursor < secondLimit && (secondPositions[secondCursor] ?? 0) <= position) {
+        secondCursor += 1;
+      }
+      if (secondCursor >= secondLimit) break;
+      const distance = (secondPositions[secondCursor] ?? 0) - position;
+      if (distance === 1) {
+        best = 1;
         break;
       }
-      if (best >= 1) break;
+      if (distance <= 4) best = 0.6;
     }
     matched += best;
   }
@@ -300,46 +764,70 @@ function phraseScoreRange(
 }
 
 /**
- * Minimal-span proximity: the inverse of the shortest token window that
- * covers *all* distinct query content terms present in the document. A tight
- * sentence answering the whole question beats scattered mentions 1,500 chars
- * apart. Operates on pre-stemmed tokens.
+ * Minimal-span proximity from the pre-computed exact term positions.
+ *
+ * Builds the same `position * termCount + termIndex` event stream as the token
+ * scanner — but from the real hits inside `[start, end)` — and runs the
+ * identical sliding window: the shortest span covering every query term
+ * present, scaled by the share of query terms the range covers at all.
+ *
+ * The per-term hit slices are already ascending, so a k-way merge produces the
+ * scanner's event order without sorting. `terms` is the deduplicated query-term
+ * list, so each stem occupies exactly one term index.
  */
-function proximityScoreStems(terms: QueryTerm[], stems: string[]): number {
-  return proximityScoreRange(terms, stems, 0, stems.length);
-}
-
-/** {@link proximityScoreStems} over the `[start, end)` slice of `stems`. */
-function proximityScoreRange(
+function proximityScoreFromPositions(
   terms: QueryTerm[],
-  stems: string[],
+  exactPositions: number[][],
   start: number,
   end: number,
 ): number {
   const termCount = terms.length;
   if (termCount === 0) return 0;
-  const termIndexByStem = new Map<string, number>();
+  ensureProximityScratch(termCount);
+  const cursors = proximityCursors;
+  const limits = proximityLimits;
+  let need = 0;
+  let hitCount = 0;
   for (let termIndex = 0; termIndex < termCount; termIndex += 1) {
     const term = terms[termIndex];
-    if (term) termIndexByStem.set(term.stem, termIndex);
+    if (!term) {
+      cursors[termIndex] = 0;
+      limits[termIndex] = 0;
+      continue;
+    }
+    const positions = exactPositions[termIndex] ?? EMPTY_POSITIONS;
+    const begin = lowerBound(positions, start);
+    const finish = lowerBound(positions, end);
+    cursors[termIndex] = begin;
+    limits[termIndex] = finish;
+    if (finish > begin) {
+      need += 1;
+      hitCount += finish - begin;
+    }
+  }
+  if (need < 2) return 0;
+
+  const events = proximityEvents;
+  events.length = 0;
+  for (let emitted = 0; emitted < hitCount; emitted += 1) {
+    let bestTerm = -1;
+    let bestPosition = Number.POSITIVE_INFINITY;
+    for (let termIndex = 0; termIndex < termCount; termIndex += 1) {
+      const cursor = cursors[termIndex] ?? 0;
+      if (cursor >= (limits[termIndex] ?? 0)) continue;
+      const position = exactPositions[termIndex]?.[cursor] ?? 0;
+      if (position < bestPosition) {
+        bestPosition = position;
+        bestTerm = termIndex;
+      }
+    }
+    if (bestTerm < 0) break;
+    cursors[bestTerm] = (cursors[bestTerm] ?? 0) + 1;
+    events.push(bestPosition * termCount + bestTerm);
   }
 
-  // Events are packed as `position * termCount + termIndex`, so a plain
-  // numeric sort yields the exact (position, termIndex) order the sliding
-  // window needs without allocating one object per occurrence.
-  const events: number[] = [];
-  const present = new Set<number>();
-  for (let position = start; position < end; position += 1) {
-    const termIndex = termIndexByStem.get(stems[position] ?? "");
-    if (termIndex === undefined) continue;
-    present.add(termIndex);
-    events.push(position * termCount + termIndex);
-  }
-  if (present.size < 2) return 0;
-  events.sort((a, b) => a - b);
-
-  const need = present.size;
-  const counts = new Array<number>(termCount).fill(0);
+  const counts = proximityCounts;
+  counts.fill(0, 0, termCount);
   let covered = 0;
   let left = 0;
   let best = Number.POSITIVE_INFINITY;
@@ -366,21 +854,29 @@ function proximityScoreRange(
   }
   if (!Number.isFinite(best)) return 0;
   const slack = Math.max(0, best - need);
-  return clamp01(1 / (1 + slack / 3));
+  // Proximity is worth its tightness times the share of query terms the
+  // document actually covers: two adjacent unrelated query words must not
+  // out-score a paragraph that answers 5 of 6 concepts.
+  const participation = need / termCount;
+  return clamp01(participation * clamp01(1 / (1 + slack / 3)));
 }
 
 function scoreDocument(
   terms: QueryTerm[],
   idf: Map<string, number>,
-  documentCount: number,
+  averageLength: number,
   analysis: AnalyzedDocument,
 ): number {
-  const coverage = coverageScore(terms, idf, documentCount, analysis);
-  const phrase = phraseScoreStems(terms, analysis.allStems);
-  const proximity = proximityScoreStems(terms, analysis.allStems);
-  const qualityGate = 0.15 + 0.85 * analysis.quality;
-  const lexical = 0.42 * coverage + 0.24 * phrase + 0.2 * proximity;
-  return lexical * qualityGate + 0.12 * analysis.quality;
+  const coverage = coverageScore(terms, idf, averageLength, analysis);
+  const phrase = phraseScoreFromPositions(terms, analysis.exactPositions, 0, analysis.tokenCount);
+  const proximity = proximityScoreFromPositions(
+    terms,
+    analysis.exactPositions,
+    0,
+    analysis.tokenCount,
+  );
+  const lexical = lexicalScore(coverage, phrase, proximity);
+  return lexical * qualityGate(analysis.quality) + QUALITY_PRIOR_WEIGHT * analysis.quality;
 }
 
 /**
@@ -409,38 +905,41 @@ function windowStarts(tokenCount: number): number[] {
   return starts;
 }
 
+/** First index in the ascending `positions` array whose value is `>= value`. */
+function lowerBound(positions: ArrayLike<number>, value: number): number {
+  let low = 0;
+  let high = positions.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if ((positions[mid] ?? 0) < value) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+/** Occurrences inside `[start, end)` of an ascending position list. */
+function countInRange(positions: ArrayLike<number>, start: number, end: number): number {
+  if (positions.length === 0) return 0;
+  return lowerBound(positions, end) - lowerBound(positions, start);
+}
+
 /**
- * Coverage of one window: local body stem counts plus the document's title
- * counts at {@link WINDOW_TITLE_WEIGHT}. Same saturation and prefix rules as
- * {@link coverageScore} so window and full-document numbers stay comparable.
+ * Coverage of one window: local body stem hits plus the document's title counts
+ * at {@link WINDOW_TITLE_WEIGHT}, with the same prefix rules as
+ * {@link coverageScore} and the window's own saturation.
+ *
+ * The per-window exact/prefix counts are computed once by
+ * {@link bestLocalWindowScore} (two binary searches per query term on the
+ * positions recorded during analysis) and shared with the phrase/proximity
+ * gate, so a window never re-scans the token stream.
  */
 function windowCoverageScore(
   terms: QueryTerm[],
   idf: Map<string, number>,
-  windowStems: string[],
-  start: number,
-  end: number,
-  titleCounts: Map<string, number>,
-  exact: number[],
-  prefix: number[],
+  exactCounts: number[],
+  prefixCounts: number[],
+  titleFrequencies: number[],
 ): number {
-  for (let termIndex = 0; termIndex < terms.length; termIndex += 1) {
-    exact[termIndex] = 0;
-    prefix[termIndex] = 0;
-  }
-  // One pass: count exact and (conservative) prefix hits per query term,
-  // mirroring `termFrequency` without materialising a per-window count map.
-  for (let position = start; position < end; position += 1) {
-    const documentStem = windowStems[position] ?? "";
-    for (let termIndex = 0; termIndex < terms.length; termIndex += 1) {
-      const term = terms[termIndex];
-      if (!term) continue;
-      if (documentStem === term.stem) exact[termIndex] = (exact[termIndex] ?? 0) + 1;
-      else if (term.stem.length >= 4 && documentStem.startsWith(term.stem)) {
-        prefix[termIndex] = (prefix[termIndex] ?? 0) + 1;
-      }
-    }
-  }
   let weighted = 0;
   let total = 0;
   for (let termIndex = 0; termIndex < terms.length; termIndex += 1) {
@@ -449,11 +948,11 @@ function windowCoverageScore(
     const termIdf = idf.get(term.stem) ?? 0;
     total += termIdf;
     const frequency =
-      WINDOW_TITLE_WEIGHT * termFrequency(titleCounts, term.stem) +
-      (exact[termIndex] ?? 0) +
-      PREFIX_MATCH_WEIGHT * (prefix[termIndex] ?? 0);
+      WINDOW_TITLE_WEIGHT * (titleFrequencies[termIndex] ?? 0) +
+      (exactCounts[termIndex] ?? 0) +
+      PREFIX_MATCH_WEIGHT * (prefixCounts[termIndex] ?? 0);
     if (frequency <= 0) continue;
-    weighted += termIdf * (frequency / (frequency + TF_SATURATION));
+    weighted += termIdf * (frequency / (frequency + WINDOW_TF_SATURATION));
   }
   if (total <= 0) return 0;
   return clamp01(weighted / total);
@@ -462,54 +961,48 @@ function windowCoverageScore(
 /**
  * Best local window score for a long document.
  *
- * `allStems` is pre-computed once by the caller, so this performs zero
- * re-tokenization and zero re-stemming. A prefix-hit table skips windows with
- * no query stem in a single pass; windows with a single query-stem hit cannot
- * form a bigram or a multi-term span, so they skip phrase/proximity entirely.
- * Surviving windows are scored with the same weighted lexical mix used
- * document-wide, against the document quality gate.
+ * Every position slice this needs was recorded once during
+ * {@link analyzeDocument}, so a window costs two binary searches per query term
+ * plus O(hits) phrase/proximity work — zero re-tokenization and zero
+ * re-stemming. Windows with no exact query-stem hit are skipped; windows with a
+ * single hit cannot form a bigram or a multi-term span, so they skip
+ * phrase/proximity entirely. Surviving windows are scored with the same
+ * weighted lexical mix used document-wide, against the document quality gate.
  */
 function bestLocalWindowScore(
   terms: QueryTerm[],
   idf: Map<string, number>,
   analysis: AnalyzedDocument,
-  allStems: string[],
 ): number {
-  const tokenCount = allStems.length;
+  const tokenCount = analysis.tokenCount;
   if (tokenCount === 0) return 0;
 
-  const queryStems = new Set<string>();
-  for (const term of terms) queryStems.add(term.stem);
-  const hitPrefix = new Uint32Array(tokenCount + 1);
-  for (let position = 0; position < tokenCount; position += 1) {
-    const stem = allStems[position];
-    const hit = stem !== undefined && queryStems.has(stem) ? 1 : 0;
-    hitPrefix[position + 1] = (hitPrefix[position] ?? 0) + hit;
-  }
-
+  const { exactPositions, prefixPositions, titleFrequencies } = analysis;
+  const termCount = terms.length;
   const windowLength = Math.min(WINDOW_TOKENS, tokenCount);
-  const qualityGate = 0.15 + 0.85 * analysis.quality;
-  const exact = new Array<number>(terms.length).fill(0);
-  const prefix = new Array<number>(terms.length).fill(0);
+  const gate = qualityGate(analysis.quality);
+  const exactCounts = new Array<number>(termCount).fill(0);
+  const prefixCounts = new Array<number>(termCount).fill(0);
   let best = 0;
   for (const start of windowStarts(tokenCount)) {
     const end = Math.min(tokenCount, start + windowLength);
-    const hits = (hitPrefix[end] ?? 0) - (hitPrefix[start] ?? 0);
+    let hits = 0;
+    for (let termIndex = 0; termIndex < termCount; termIndex += 1) {
+      const exact = countInRange(exactPositions[termIndex] ?? EMPTY_POSITIONS, start, end);
+      exactCounts[termIndex] = exact;
+      prefixCounts[termIndex] = countInRange(
+        prefixPositions[termIndex] ?? EMPTY_POSITIONS,
+        start,
+        end,
+      );
+      hits += exact;
+    }
     if (hits === 0) continue;
-    const coverage = windowCoverageScore(
-      terms,
-      idf,
-      allStems,
-      start,
-      end,
-      analysis.titleCounts,
-      exact,
-      prefix,
-    );
-    const phrase = hits > 1 ? phraseScoreRange(terms, allStems, start, end) : 0;
-    const proximity = hits > 1 ? proximityScoreRange(terms, allStems, start, end) : 0;
-    const lexical = 0.42 * coverage + 0.24 * phrase + 0.2 * proximity;
-    const score = lexical * qualityGate + 0.12 * analysis.quality;
+    const coverage = windowCoverageScore(terms, idf, exactCounts, prefixCounts, titleFrequencies);
+    const phrase = hits > 1 ? phraseScoreFromPositions(terms, exactPositions, start, end) : 0;
+    const proximity = hits > 1 ? proximityScoreFromPositions(terms, exactPositions, start, end) : 0;
+    const lexical = lexicalScore(coverage, phrase, proximity);
+    const score = lexical * gate + QUALITY_PRIOR_WEIGHT * analysis.quality;
     if (score > best) best = score;
   }
   return best;
@@ -526,15 +1019,15 @@ function bestLocalWindowScore(
 function scoreDocumentForText(
   terms: QueryTerm[],
   idf: Map<string, number>,
-  documentCount: number,
+  averageLength: number,
   text: string,
   analysis: AnalyzedDocument,
 ): number {
-  const fullScore = scoreDocument(terms, idf, documentCount, analysis);
-  if (text.length <= LONG_DOCUMENT_CHARS || analysis.allStems.length <= WINDOW_TOKENS) {
+  const fullScore = scoreDocument(terms, idf, averageLength, analysis);
+  if (text.length <= LONG_DOCUMENT_CHARS || analysis.tokenCount <= WINDOW_TOKENS) {
     return fullScore;
   }
-  const bestWindow = bestLocalWindowScore(terms, idf, analysis, analysis.allStems);
+  const bestWindow = bestLocalWindowScore(terms, idf, analysis);
   if (bestWindow <= 0) return fullScore;
   return Math.max(fullScore, WINDOW_BLEND * bestWindow + (1 - WINDOW_BLEND) * fullScore);
 }
@@ -558,9 +1051,17 @@ export class CpuCrossFeatureReranker implements Reranker {
     if (terms.length === 0) {
       return documents.map((_, index) => ({ index, score: 0 }));
     }
+    // The query is identical for every document in the batch: index its stems
+    // once so each analysis pass is a single lookup per token.
+    const queryIndex = buildQueryStemIndex(terms);
 
-    const analyses = documents.map(analyzeDocument);
+    const analyses = documents.map((document) =>
+      analyzeDocument(document, terms, queryIndex),
+    );
     const documentCount = documents.length;
+    let totalLength = 0;
+    for (const analysis of analyses) totalLength += analysis.tokenCount;
+    const averageLength = totalLength / Math.max(1, documentCount);
 
     const documentFrequency = new Map<string, number>();
     for (const term of terms) {
@@ -585,7 +1086,7 @@ export class CpuCrossFeatureReranker implements Reranker {
       const document = documents[index];
       const score =
         analysis && document !== undefined
-          ? scoreDocumentForText(terms, idf, documentCount, document, analysis)
+          ? scoreDocumentForText(terms, idf, averageLength, document, analysis)
           : 0;
       return { index, score };
     });

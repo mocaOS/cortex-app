@@ -27,6 +27,7 @@ import {
   canonicalize,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
+  DEFAULT_ROUTER_TAU,
   isCpuRerankerId,
   reembedScopeVectors,
   verifySignature,
@@ -648,6 +649,22 @@ export async function recallFromPayload(
     STANDINGS,
     "minStanding",
   );
+  // Wave 28 confidence router / evidence set / trace knobs. Each is forwarded
+  // only when it is a valid value for its domain; an invalid or absent field
+  // keeps the engine default so existing payloads stay byte-for-byte unchanged.
+  const routerTau = pickNumber(payload, ["routerTau", "router_tau"]);
+  const evidenceBudget = pickNumber(payload, ["evidenceBudget", "evidence_budget"]);
+  const conformalAlpha = pickNumber(payload, ["conformalAlpha", "conformal_alpha"]);
+  const recordTrace = pickBoolean(payload, ["recordTrace", "record_trace"]);
+  // Heavy mode is opt-in per request. An explicit boolean wins; otherwise the
+  // daemon defaults it on exactly when a decomposer is reachable (the ingest
+  // role), so Tier 0 recall never consults a model.
+  const explicitUseDecomposer = pickBoolean(payload, ["useDecomposer", "use_decomposer"]);
+  const decomposerConfigured =
+    (engine as unknown as { queryDecomposer?: { id?: string } }).queryDecomposer !==
+      undefined || ctx.options?.builderLlm !== undefined;
+  const useDecomposer =
+    explicitUseDecomposer ?? (decomposerConfigured ? true : undefined);
   const request: RecallRequest = {
     scopeId,
     query,
@@ -671,6 +688,17 @@ export async function recallFromPayload(
       ? { minRelevance: pickNumber(payload, ["minRelevance", "min_relevance"]) }
       : {}),
     rerank: pickBoolean(payload, ["rerank"]) ?? ctx.options?.defaultRerank === true,
+    ...(routerTau !== undefined && routerTau >= 0 ? { routerTau } : {}),
+    ...(evidenceBudget !== undefined &&
+    Number.isInteger(evidenceBudget) &&
+    evidenceBudget > 0
+      ? { evidenceBudget }
+      : {}),
+    ...(conformalAlpha !== undefined && conformalAlpha > 0 && conformalAlpha < 1
+      ? { conformalAlpha }
+      : {}),
+    ...(recordTrace !== undefined ? { recordTrace } : {}),
+    ...(useDecomposer !== undefined ? { useDecomposer } : {}),
   };
   const response = await engine.recall(request);
   return { success: true, scope: scopeId, ...response };
@@ -1417,6 +1445,18 @@ export function healthBody(ctx: CortexHttpContext): JsonObject {
   const scopes = engine.listScopes();
   const count = (table: string): number =>
     engine.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get<{ n: number }>()?.n ?? 0;
+  /**
+   * Additive Wave 28 counters: a daemon on an older database (or one whose
+   * enrichment schema has not been created yet) must still answer `/health`,
+   * so a missing table reads as `0` instead of throwing.
+   */
+  const safeCount = (sql: string): number => {
+    try {
+      return engine.db.prepare(sql).get<{ n: number }>()?.n ?? 0;
+    } catch {
+      return 0;
+    }
+  };
   const evidenceCount = count("evidence");
   const beliefCount = count("beliefs");
   const startedAt = STARTED_AT.get(engine) ?? Date.now();
@@ -1440,6 +1480,19 @@ export function healthBody(ctx: CortexHttpContext): JsonObject {
       recognitionFilter: engine.recognitionFilter?.id ?? null,
     },
     capabilities: deriveCapabilities(ctx),
+    // Wave 28 heavy-mode telemetry: the router only escalates when the ingest
+    // role is configured, so `enabled` mirrors the daemon's Tier D state.
+    router: {
+      enabled: Boolean(ctx.options?.builderLlm),
+      defaultTau: DEFAULT_ROUTER_TAU,
+    },
+    gainEdges: safeCount("SELECT COUNT(*) AS n FROM semantic_gain_edges"),
+    evidenceLinks: safeCount("SELECT COUNT(*) AS n FROM evidence_links"),
+    subjectMentions: safeCount("SELECT COUNT(*) AS n FROM subject_mentions"),
+    claimFacets: safeCount("SELECT COUNT(*) AS n FROM claim_facets"),
+    abstentions: safeCount(
+      "SELECT COUNT(*) AS n FROM traversal_traces WHERE reason_codes_json LIKE '%beyond_reachability%'",
+    ),
     uptimeMs: Math.max(0, Date.now() - startedAt),
   };
 }

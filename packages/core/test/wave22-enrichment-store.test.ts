@@ -13,7 +13,12 @@
 
 import { describe, expect, test } from "bun:test";
 
-import { EnrichmentStore, ensureEnrichmentSchema } from "../src/enrichment-store.ts";
+import {
+  EnrichmentStore,
+  ensureEnrichmentSchema,
+  type RecordTraversalTraceInput,
+  type UpsertSubjectMentionInput,
+} from "../src/enrichment-store.ts";
 import { normalizeValueText } from "../src/crypto.ts";
 import { WriteGateway } from "../src/gateway.ts";
 import { openDatabase, type DatabaseHandle } from "../src/sqlite.ts";
@@ -80,6 +85,72 @@ function addEvidence(
     },
     input.content,
   );
+}
+
+function addScope(fixture: Fixture, scopeId: string): void {
+  fixture.gateway.insertScope({
+    id: scopeId,
+    name: scopeId,
+    kind: "private",
+    minDistinctPrincipals: 1,
+    minDistinctEvidenceRoots: 1,
+    requireHumanApproval: false,
+    createdAt: 1_000,
+    createdBy: "human:wave22",
+  });
+}
+
+function addEvidenceIn(
+  fixture: Fixture,
+  scopeId: string,
+  input: {
+    id: string;
+    content: string;
+    contentHash?: string;
+    sourceUri?: string;
+    seq: number;
+    status?: "active" | "retracted";
+  },
+): void {
+  fixture.gateway.insertEvidence(
+    {
+      id: input.id,
+      scopeId,
+      content: input.content,
+      contentHash: input.contentHash ?? `hash:${input.id}:${input.content.length}`,
+      sourceUri: input.sourceUri ?? "doc-a.md",
+      sourceClass: "test",
+      recordedBy: "human:wave22",
+      assertedBy: "human:wave22",
+      retrievedAt: 1_000,
+      recordedAt: 1_000,
+      status: input.status ?? "active",
+      integrity: "verified_internal",
+      embedderId: "test:fts-only",
+      dim: 0,
+      cryptoShred: false,
+      signature: "sig",
+      seq: input.seq,
+    },
+    input.content,
+  );
+}
+
+/** Default subject-mention extraction payload; override only what a test needs. */
+function mentionInput(
+  overrides: Partial<Omit<UpsertSubjectMentionInput, "scopeId" | "evidenceId">> = {},
+): Omit<UpsertSubjectMentionInput, "scopeId" | "evidenceId"> {
+  return {
+    sentenceIndex: 0,
+    startOffset: 0,
+    endOffset: 6,
+    entityId: "ent_a",
+    surface: "Museum",
+    normalizedSurface: "museum",
+    mentionClass: "explicit",
+    sentenceText: "The Museum opened.",
+    ...overrides,
+  };
 }
 
 function addAutoEntity(fixture: Fixture, id: string, name: string): string {
@@ -1361,6 +1432,1075 @@ describe("scrubEvidenceProvenance — additive indices", () => {
       expect(ftsMatches(fixture, "community_summaries_fts", "market")).toEqual([
         "community:independent",
       ]);
+    } finally {
+      fixture.db.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Wave 28 — additive proposition layer
+// ---------------------------------------------------------------------------
+
+const SCOPE_W28_B = "scope:wave28-other";
+
+describe("wave 28 schema", () => {
+  test("adds the five tables and two columns idempotently, even on a bare database", () => {
+    const fixture = setup();
+    try {
+      ensureEnrichmentSchema(fixture.db);
+      ensureEnrichmentSchema(fixture.db);
+      const names = new Set(
+        fixture.db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+          .all<{ name: string }>()
+          .map((row) => row.name),
+      );
+      for (const table of [
+        "subject_mentions",
+        "semantic_gain_edges",
+        "evidence_links",
+        "claim_facets",
+        "traversal_traces",
+      ]) {
+        expect(names.has(table)).toBe(true);
+      }
+
+      const relationColumns = fixture.db
+        .prepare("PRAGMA table_info(relations)")
+        .all<{ name: string }>()
+        .map((row) => row.name);
+      expect(relationColumns).toContain("schema_version");
+      expect(relationColumns).toContain("source_evidence_ids_json");
+
+      const beliefColumns = fixture.db
+        .prepare("PRAGMA table_info(beliefs)")
+        .all<{ name: string }>()
+        .map((row) => row.name);
+      expect(beliefColumns).toContain("supersedes_belief_id");
+
+      // The column guard must stay silent when the curated tables are absent.
+      const bare = openDatabase(":memory:");
+      try {
+        ensureEnrichmentSchema(bare);
+        ensureEnrichmentSchema(bare);
+        expect(
+          bare
+            .prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'subject_mentions'")
+            .get<{ n: number }>()?.n,
+        ).toBe(1);
+      } finally {
+        bare.close();
+      }
+    } finally {
+      fixture.db.close();
+    }
+  });
+});
+
+describe("subject_mentions", () => {
+  test("replaces the mention set per evidence with deterministic ids", () => {
+    const fixture = setup();
+    try {
+      const extraction = [
+        mentionInput({
+          entityId: "ent_museum",
+          surface: "Museum of Crypto Art",
+          normalizedSurface: "museum of crypto art",
+          mentionClass: "primary",
+          startOffset: 4,
+          endOffset: 30,
+          sentenceText: "The Museum of Crypto Art opened in 2018.",
+        }),
+        mentionInput({
+          entityId: "ent_moca",
+          surface: "MOCA",
+          normalizedSurface: "",
+          mentionClass: "incidental",
+          startOffset: 38,
+          endOffset: 42,
+          sentenceText: "The Museum of Crypto Art (MOCA) opened in 2018.",
+        }),
+      ];
+      expect(fixture.store.upsertSubjectMentions(fixture.scopeId, "ev_1", extraction)).toBe(2);
+
+      const stored = fixture.store.listSubjectMentionsByEvidence(fixture.scopeId, ["ev_1"]);
+      expect(stored.length).toBe(2);
+      expect(stored[0]?.id.startsWith("sm_")).toBe(true);
+      expect(stored[0]?.scopeId).toBe(fixture.scopeId);
+      expect(stored[0]?.evidenceId).toBe("ev_1");
+      expect(stored[0]?.entityId).toBe("ent_museum");
+      expect(stored[0]?.surface).toBe("Museum of Crypto Art");
+      expect(stored[0]?.normalizedSurface).toBe("museum of crypto art");
+      expect(stored[0]?.mentionClass).toBe("primary");
+      expect(stored[0]?.startOffset).toBe(4);
+      expect(stored[0]?.endOffset).toBe(30);
+      expect(stored[0]?.sentenceText).toContain("opened in 2018");
+      expect(stored[0]?.createdAt).toBe(NOW);
+      // An empty normalized surface folds down to the alias-table normalization.
+      expect(stored[1]?.normalizedSurface).toBe("moca");
+      expect(stored[1]?.mentionClass).toBe("incidental");
+
+      // Replaying the same extraction is a no-op: same ids, same row count.
+      expect(fixture.store.upsertSubjectMentions(fixture.scopeId, "ev_1", extraction)).toBe(2);
+      expect(
+        countRows(
+          fixture,
+          "SELECT COUNT(*) AS n FROM subject_mentions WHERE scope_id = ?",
+          fixture.scopeId,
+        ),
+      ).toBe(2);
+      expect(
+        fixture.store
+          .listSubjectMentionsByEvidence(fixture.scopeId, ["ev_1"])
+          .map((row) => row.id),
+      ).toEqual(stored.map((row) => row.id));
+
+      // A fresh extraction for the same evidence replaces the old set.
+      expect(
+        fixture.store.upsertSubjectMentions(fixture.scopeId, "ev_1", [
+          mentionInput({ entityId: "ent_other", sentenceIndex: 2 }),
+        ]),
+      ).toBe(1);
+      const replaced = fixture.store.listSubjectMentionsByEvidence(fixture.scopeId, ["ev_1"]);
+      expect(replaced.length).toBe(1);
+      expect(replaced[0]?.entityId).toBe("ent_other");
+      expect(replaced[0]?.sentenceIndex).toBe(2);
+    } finally {
+      fixture.db.close();
+    }
+  });
+
+  test("filters by entity and class and never crosses scope boundaries", () => {
+    const fixture = setup();
+    try {
+      fixture.store.upsertSubjectMentions(fixture.scopeId, "ev_1", [
+        mentionInput({ entityId: "ent_a", mentionClass: "primary", sentenceIndex: 0 }),
+        mentionInput({
+          entityId: "ent_a",
+          mentionClass: "explicit",
+          sentenceIndex: 1,
+          startOffset: 10,
+          endOffset: 16,
+        }),
+      ]);
+      fixture.store.upsertSubjectMentions(fixture.scopeId, "ev_2", [
+        mentionInput({ entityId: "ent_b", mentionClass: "primary" }),
+      ]);
+      fixture.store.upsertSubjectMentions(SCOPE_W28_B, "ev_1", [
+        mentionInput({ entityId: "ent_a", mentionClass: "primary" }),
+      ]);
+
+      expect(fixture.store.listSubjectMentionsByEntity(fixture.scopeId, ["ent_a"]).length).toBe(2);
+      expect(
+        fixture.store.listSubjectMentionsByEntity(fixture.scopeId, ["ent_a"], ["primary"]).length,
+      ).toBe(1);
+      expect(
+        fixture.store.listSubjectMentionsByEntity(fixture.scopeId, ["ent_a", "ent_b"]).length,
+      ).toBe(3);
+      expect(fixture.store.listSubjectMentionsByEntity(fixture.scopeId, []).length).toBe(0);
+      expect(fixture.store.listSubjectMentionsByEntity(fixture.scopeId, ["ent_missing"]).length).toBe(
+        0,
+      );
+
+      // Scope B writes the same evidence id under the same entity id.
+      const otherScope = fixture.store.listSubjectMentionsByEntity(SCOPE_W28_B, ["ent_a"]);
+      expect(otherScope.length).toBe(1);
+      expect(otherScope[0]?.scopeId).toBe(SCOPE_W28_B);
+      expect(fixture.store.listSubjectMentionsByEvidence(SCOPE_W28_B, ["ev_1"]).length).toBe(1);
+      expect(fixture.store.listSubjectMentionsByEvidence(fixture.scopeId, ["ev_1"]).length).toBe(2);
+      expect(fixture.store.listSubjectMentionsByEvidence(fixture.scopeId, ["ev_missing"]).length).toBe(
+        0,
+      );
+    } finally {
+      fixture.db.close();
+    }
+  });
+});
+
+describe("semantic_gain_edges", () => {
+  test("canonicalizes the pair, updates in place and skips self-edges", () => {
+    const fixture = setup();
+    try {
+      addEvidence(fixture, { id: "ev_1", content: "alpha text", contentHash: "hash-1", seq: 1 });
+      addEvidence(fixture, { id: "ev_2", content: "beta text", contentHash: "hash-2", seq: 2 });
+
+      fixture.store.upsertSemanticGainEdge({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_2",
+        dstEvidenceId: "ev_1",
+        gain: 0.7,
+        labelForward: "Novel",
+        labelBackward: "Redundant",
+        modelId: MODEL,
+        srcContentHash: "hash-2",
+        dstContentHash: "hash-1",
+        now: NOW + 1,
+      });
+
+      expect(fixture.store.countSemanticGainEdges(fixture.scopeId)).toBe(1);
+      const stored = fixture.store.listSemanticGainNeighbors(fixture.scopeId, ["ev_1"]);
+      expect(stored.length).toBe(1);
+      expect(stored[0]?.srcEvidenceId).toBe("ev_1");
+      expect(stored[0]?.dstEvidenceId).toBe("ev_2");
+      // Canonical order swaps the directional labels with the endpoints.
+      expect(stored[0]?.labelForward).toBe("Redundant");
+      expect(stored[0]?.labelBackward).toBe("Novel");
+      expect(stored[0]?.gain).toBeCloseTo(0.7, 6);
+      expect(stored[0]?.integrity).toBe("verified_internal");
+      expect(stored[0]?.srcContentHash).toBe("hash-1");
+      expect(stored[0]?.dstContentHash).toBe("hash-2");
+      expect(stored[0]?.createdAt).toBe(NOW + 1);
+      // The reversed direction is not a second out-edge.
+      expect(fixture.store.listSemanticGainNeighbors(fixture.scopeId, ["ev_2"]).length).toBe(0);
+
+      fixture.store.upsertSemanticGainEdge({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_1",
+        dstEvidenceId: "ev_1",
+        gain: 1,
+        labelForward: "Novel",
+        labelBackward: "Novel",
+        modelId: MODEL,
+        srcContentHash: "hash-1",
+        dstContentHash: "hash-1",
+      });
+      expect(fixture.store.countSemanticGainEdges(fixture.scopeId)).toBe(1);
+
+      // Re-scoring the forward direction collides on the canonical pair.
+      fixture.store.upsertSemanticGainEdge({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_1",
+        dstEvidenceId: "ev_2",
+        gain: 0.9,
+        labelForward: "Significant",
+        labelBackward: "Minor",
+        modelId: MODEL,
+        srcContentHash: "hash-1",
+        dstContentHash: "hash-2",
+        now: NOW + 2,
+      });
+      expect(
+        countRows(
+          fixture,
+          "SELECT COUNT(*) AS n FROM semantic_gain_edges WHERE scope_id = ?",
+          fixture.scopeId,
+        ),
+      ).toBe(1);
+      const rerated = fixture.store.listSemanticGainNeighbors(fixture.scopeId, ["ev_1"])[0];
+      expect(rerated?.gain).toBeCloseTo(0.9, 6);
+      expect(rerated?.labelForward).toBe("Significant");
+      expect(rerated?.labelBackward).toBe("Minor");
+      expect(rerated?.createdAt).toBe(NOW + 2);
+    } finally {
+      fixture.db.close();
+    }
+  });
+
+  test("drops stale hashes and inactive endpoints unless validation is disabled", () => {
+    const fixture = setup();
+    try {
+      addEvidence(fixture, { id: "ev_1", content: "alpha text", contentHash: "hash-1", seq: 1 });
+      addEvidence(fixture, { id: "ev_2", content: "beta text", contentHash: "hash-2", seq: 2 });
+      fixture.store.upsertSemanticGainEdge({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_1",
+        dstEvidenceId: "ev_2",
+        gain: 0.6,
+        labelForward: "Significant",
+        labelBackward: "Minor",
+        modelId: MODEL,
+        srcContentHash: "hash-1",
+        dstContentHash: "hash-2",
+      });
+      const neighbors = (options?: {
+        validateHashes?: boolean;
+        excludeUntrusted?: boolean;
+      }): number =>
+        fixture.store.listSemanticGainNeighbors(fixture.scopeId, ["ev_1"], options).length;
+
+      expect(neighbors()).toBe(1);
+
+      // A changed source hash invalidates the stored edge immediately.
+      fixture.db.prepare("UPDATE evidence SET content_hash = ? WHERE id = ?").run(
+        "hash-1-bumped",
+        "ev_1",
+      );
+      expect(neighbors()).toBe(0);
+      expect(neighbors({ validateHashes: false })).toBe(1);
+      fixture.db.prepare("UPDATE evidence SET content_hash = ? WHERE id = ?").run("hash-1", "ev_1");
+      expect(neighbors()).toBe(1);
+
+      // A changed destination hash does the same.
+      fixture.db.prepare("UPDATE evidence SET content_hash = ? WHERE id = ?").run(
+        "hash-2-bumped",
+        "ev_2",
+      );
+      expect(neighbors()).toBe(0);
+      fixture.db.prepare("UPDATE evidence SET content_hash = ? WHERE id = ?").run("hash-2", "ev_2");
+      expect(neighbors()).toBe(1);
+
+      // A retracted endpoint drops the edge even with matching hashes.
+      fixture.db.prepare("UPDATE evidence SET status = 'retracted' WHERE id = ?").run("ev_2");
+      expect(neighbors()).toBe(0);
+      expect(neighbors({ validateHashes: false })).toBe(1);
+      fixture.db.prepare("UPDATE evidence SET status = 'active' WHERE id = ?").run("ev_2");
+      expect(neighbors()).toBe(1);
+
+      // The raw counter is unaffected by validation.
+      expect(fixture.store.countSemanticGainEdges(fixture.scopeId)).toBe(1);
+    } finally {
+      fixture.db.close();
+    }
+  });
+
+  test("stamps integrity, filters untrusted edges and isolates scopes", () => {
+    const fixture = setup();
+    try {
+      addEvidence(fixture, { id: "ev_1", content: "alpha text", contentHash: "hash-1", seq: 1 });
+      addEvidence(fixture, { id: "ev_2", content: "beta text", contentHash: "hash-2", seq: 2 });
+      addEvidence(fixture, { id: "ev_3", content: "gamma text", contentHash: "hash-3", seq: 3 });
+      fixture.store.upsertSemanticGainEdge({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_1",
+        dstEvidenceId: "ev_2",
+        gain: 0.4,
+        labelForward: "Minor",
+        labelBackward: "Minor",
+        modelId: MODEL,
+        srcContentHash: "hash-1",
+        dstContentHash: "hash-2",
+      });
+      fixture.store.upsertSemanticGainEdge({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_1",
+        dstEvidenceId: "ev_3",
+        gain: 0.8,
+        labelForward: "Novel",
+        labelBackward: "Redundant",
+        modelId: MODEL,
+        srcContentHash: "hash-1",
+        dstContentHash: "hash-3",
+        integrity: "untrusted_external",
+      });
+
+      const all = fixture.store.listSemanticGainNeighbors(fixture.scopeId, ["ev_1"]);
+      expect(all.length).toBe(2);
+      expect(all.find((edge) => edge.dstEvidenceId === "ev_2")?.integrity).toBe(
+        "verified_internal",
+      );
+      expect(all.find((edge) => edge.dstEvidenceId === "ev_3")?.integrity).toBe(
+        "untrusted_external",
+      );
+      const trusted = fixture.store.listSemanticGainNeighbors(fixture.scopeId, ["ev_1"], {
+        excludeUntrusted: true,
+      });
+      expect(trusted.length).toBe(1);
+      expect(trusted[0]?.dstEvidenceId).toBe("ev_2");
+
+      addScope(fixture, SCOPE_W28_B);
+      addEvidenceIn(fixture, SCOPE_W28_B, {
+        id: "ev_b1",
+        content: "other alpha",
+        contentHash: "hash-b1",
+        seq: 1,
+      });
+      addEvidenceIn(fixture, SCOPE_W28_B, {
+        id: "ev_b2",
+        content: "other beta",
+        contentHash: "hash-b2",
+        seq: 2,
+      });
+      fixture.store.upsertSemanticGainEdge({
+        scopeId: SCOPE_W28_B,
+        srcEvidenceId: "ev_b1",
+        dstEvidenceId: "ev_b2",
+        gain: 0.5,
+        labelForward: "Significant",
+        labelBackward: "Significant",
+        modelId: MODEL,
+        srcContentHash: "hash-b1",
+        dstContentHash: "hash-b2",
+      });
+      // Scope A only sees its own edges and vice versa.
+      expect(fixture.store.listSemanticGainNeighbors(fixture.scopeId, ["ev_1"]).length).toBe(2);
+      expect(fixture.store.listSemanticGainNeighbors(SCOPE_W28_B, ["ev_b1"]).length).toBe(1);
+      expect(
+        fixture.store.listSemanticGainNeighbors(SCOPE_W28_B, ["ev_b1"])[0]?.scopeId,
+      ).toBe(SCOPE_W28_B);
+      expect(fixture.store.countSemanticGainEdges(fixture.scopeId)).toBe(2);
+      expect(fixture.store.countSemanticGainEdges(SCOPE_W28_B)).toBe(1);
+    } finally {
+      fixture.db.close();
+    }
+  });
+});
+
+describe("evidence_links", () => {
+  test("dedupes by deterministic id, filters by kind and skips self-links", () => {
+    const fixture = setup();
+    try {
+      const grounded = fixture.store.upsertEvidenceLink({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_1",
+        dstEvidenceId: "ev_2",
+        kind: "relation_grounded",
+        relationId: "rel_llm_x",
+        predicate: "FOUNDED",
+        sentenceOffset: 3,
+        confidence: 0.8,
+        now: NOW + 1,
+      });
+      expect(grounded.startsWith("el2_")).toBe(true);
+
+      // Replay with the same identity returns the same id and one row.
+      const replay = fixture.store.upsertEvidenceLink({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_1",
+        dstEvidenceId: "ev_2",
+        kind: "relation_grounded",
+        relationId: "rel_llm_x",
+        predicate: "FOUNDED",
+        sentenceOffset: 3,
+        confidence: 0.95,
+        now: NOW + 2,
+      });
+      expect(replay).toBe(grounded);
+      expect(
+        countRows(
+          fixture,
+          "SELECT COUNT(*) AS n FROM evidence_links WHERE scope_id = ?",
+          fixture.scopeId,
+        ),
+      ).toBe(1);
+
+      const alignment = fixture.store.upsertEvidenceLink({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_1",
+        dstEvidenceId: "ev_3",
+        kind: "endpoint_alignment",
+        entityId: "ent_a",
+        confidence: 0.5,
+      });
+      expect(alignment).not.toBe(grounded);
+      expect(
+        countRows(
+          fixture,
+          "SELECT COUNT(*) AS n FROM evidence_links WHERE scope_id = ?",
+          fixture.scopeId,
+        ),
+      ).toBe(2);
+
+      const fromOne = fixture.store.listEvidenceLinksFrom(fixture.scopeId, ["ev_1"]);
+      expect(fromOne.length).toBe(2);
+      const groundedRow = fromOne.find((link) => link.kind === "relation_grounded");
+      expect(groundedRow?.id).toBe(grounded);
+      expect(groundedRow?.relationId).toBe("rel_llm_x");
+      expect(groundedRow?.predicate).toBe("FOUNDED");
+      expect(groundedRow?.sentenceOffset).toBe(3);
+      expect(groundedRow?.confidence).toBeCloseTo(0.95, 6);
+      expect(groundedRow?.integrity).toBe("verified_internal");
+      expect(groundedRow?.createdAt).toBe(NOW + 2);
+      expect(fromOne.find((link) => link.kind === "endpoint_alignment")?.entityId).toBe("ent_a");
+
+      expect(
+        fixture.store.listEvidenceLinksFrom(fixture.scopeId, ["ev_1"], { kind: "relation_grounded" })
+          .length,
+      ).toBe(1);
+      expect(
+        fixture.store.listEvidenceLinksFrom(fixture.scopeId, ["ev_1"], { limit: 1 }).length,
+      ).toBe(1);
+
+      // An update that omits the predicate clears it but keeps the same row.
+      const cleared = fixture.store.upsertEvidenceLink({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_1",
+        dstEvidenceId: "ev_2",
+        kind: "relation_grounded",
+        relationId: "rel_llm_x",
+        confidence: 0.9,
+        now: NOW + 3,
+      });
+      expect(cleared).toBe(grounded);
+      expect(
+        countRows(
+          fixture,
+          "SELECT COUNT(*) AS n FROM evidence_links WHERE scope_id = ?",
+          fixture.scopeId,
+        ),
+      ).toBe(2);
+      expect(
+        fixture.store
+          .listEvidenceLinksFrom(fixture.scopeId, ["ev_1"], { kind: "relation_grounded" })[0]
+          ?.predicate,
+      ).toBeUndefined();
+
+      // Self-links are skipped without writing a row.
+      expect(
+        fixture.store.upsertEvidenceLink({
+          scopeId: fixture.scopeId,
+          srcEvidenceId: "ev_1",
+          dstEvidenceId: "ev_1",
+          kind: "endpoint_alignment",
+          confidence: 1,
+        }),
+      ).toBe("");
+      expect(
+        countRows(
+          fixture,
+          "SELECT COUNT(*) AS n FROM evidence_links WHERE scope_id = ?",
+          fixture.scopeId,
+        ),
+      ).toBe(2);
+      expect(fixture.store.listEvidenceLinksFrom(fixture.scopeId, []).length).toBe(0);
+      expect(fixture.store.listEvidenceLinksFrom(fixture.scopeId, ["ev_2"]).length).toBe(0);
+    } finally {
+      fixture.db.close();
+    }
+  });
+
+  test("filters untrusted links and isolates scopes", () => {
+    const fixture = setup();
+    try {
+      fixture.store.upsertEvidenceLink({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_1",
+        dstEvidenceId: "ev_2",
+        kind: "relation_grounded",
+        confidence: 0.8,
+      });
+      fixture.store.upsertEvidenceLink({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_1",
+        dstEvidenceId: "ev_3",
+        kind: "endpoint_alignment",
+        confidence: 0.6,
+        integrity: "untrusted_external",
+      });
+      expect(fixture.store.listEvidenceLinksFrom(fixture.scopeId, ["ev_1"]).length).toBe(2);
+      const trusted = fixture.store.listEvidenceLinksFrom(fixture.scopeId, ["ev_1"], {
+        excludeUntrusted: true,
+      });
+      expect(trusted.length).toBe(1);
+      expect(trusted[0]?.dstEvidenceId).toBe("ev_2");
+      expect(trusted[0]?.integrity).toBe("verified_internal");
+
+      fixture.store.upsertEvidenceLink({
+        scopeId: SCOPE_W28_B,
+        srcEvidenceId: "ev_1",
+        dstEvidenceId: "ev_2",
+        kind: "relation_grounded",
+        confidence: 0.8,
+      });
+      expect(fixture.store.listEvidenceLinksFrom(fixture.scopeId, ["ev_1"]).length).toBe(2);
+      const otherScope = fixture.store.listEvidenceLinksFrom(SCOPE_W28_B, ["ev_1"]);
+      expect(otherScope.length).toBe(1);
+      expect(otherScope[0]?.scopeId).toBe(SCOPE_W28_B);
+    } finally {
+      fixture.db.close();
+    }
+  });
+});
+
+describe("claim_facets", () => {
+  test("dedupes by content hash, preserves supersession and finds the standing facet", () => {
+    const fixture = setup();
+    try {
+      const first = fixture.store.upsertClaimFacet({
+        scopeId: fixture.scopeId,
+        evidenceId: "ev_1",
+        subjectEntityId: "ent_museum",
+        claimKey: "founded_year",
+        attribute: "year",
+        valueSummary: "2018",
+        contentHash: "ch-2018",
+        now: NOW,
+      });
+      expect(first.id.startsWith("cf_")).toBe(true);
+      expect(first.supersedesClaimId).toBeUndefined();
+      expect(first.beliefId).toBeUndefined();
+      expect(first.createdAt).toBe(NOW);
+
+      const withSupersession = fixture.store.upsertClaimFacet({
+        scopeId: fixture.scopeId,
+        evidenceId: "ev_1",
+        subjectEntityId: "ent_museum",
+        claimKey: "founded_year",
+        attribute: "year",
+        valueSummary: "2018",
+        contentHash: "ch-2018",
+        supersedesClaimId: "cf_older",
+        beliefId: "bel_wave28",
+        now: NOW + 1,
+      });
+      expect(withSupersession.id).toBe(first.id);
+      expect(withSupersession.supersedesClaimId).toBe("cf_older");
+      expect(withSupersession.beliefId).toBe("bel_wave28");
+      // The first observation time is preserved on a re-upsert.
+      expect(withSupersession.createdAt).toBe(NOW);
+      expect(
+        countRows(
+          fixture,
+          "SELECT COUNT(*) AS n FROM claim_facets WHERE scope_id = ?",
+          fixture.scopeId,
+        ),
+      ).toBe(1);
+
+      // A replay that omits supersession/belief must not erase them.
+      const replayed = fixture.store.upsertClaimFacet({
+        scopeId: fixture.scopeId,
+        evidenceId: "ev_2",
+        subjectEntityId: "ent_museum",
+        claimKey: "founded_year",
+        attribute: "year",
+        valueSummary: "2018",
+        contentHash: "ch-2018",
+        now: NOW + 2,
+      });
+      expect(replayed.id).toBe(first.id);
+      expect(replayed.supersedesClaimId).toBe("cf_older");
+      expect(replayed.beliefId).toBe("bel_wave28");
+      expect(replayed.evidenceId).toBe("ev_2");
+      expect(
+        countRows(
+          fixture,
+          "SELECT COUNT(*) AS n FROM claim_facets WHERE scope_id = ?",
+          fixture.scopeId,
+        ),
+      ).toBe(1);
+
+      const newer = fixture.store.upsertClaimFacet({
+        scopeId: fixture.scopeId,
+        evidenceId: "ev_3",
+        subjectEntityId: "ent_museum",
+        claimKey: "founded_year",
+        attribute: "year",
+        valueSummary: "2019",
+        contentHash: "ch-2019",
+        supersedesClaimId: first.id,
+        now: NOW + 3,
+      });
+      expect(newer.id).not.toBe(first.id);
+      expect(
+        countRows(
+          fixture,
+          "SELECT COUNT(*) AS n FROM claim_facets WHERE scope_id = ?",
+          fixture.scopeId,
+        ),
+      ).toBe(2);
+      expect(fixture.store.findStandingClaimFacet(fixture.scopeId, "ent_museum", "founded_year")?.id).toBe(
+        newer.id,
+      );
+      expect(
+        fixture.store.findStandingClaimFacet(fixture.scopeId, "ent_missing", "founded_year"),
+      ).toBeUndefined();
+
+      const otherSubject = fixture.store.upsertClaimFacet({
+        scopeId: fixture.scopeId,
+        evidenceId: "ev_1",
+        subjectEntityId: "ent_founder",
+        claimKey: "founded_year",
+        attribute: "year",
+        valueSummary: "2017",
+        contentHash: "ch-founder",
+      });
+      expect(otherSubject.id).not.toBe(first.id);
+      expect(fixture.store.listClaimFacets(fixture.scopeId).length).toBe(3);
+      expect(
+        fixture.store.listClaimFacets(fixture.scopeId, { subjectEntityId: "ent_museum" }).length,
+      ).toBe(2);
+      expect(
+        fixture.store.listClaimFacets(fixture.scopeId, {
+          subjectEntityId: "ent_museum",
+          claimKey: "founded_year",
+        }).length,
+      ).toBe(2);
+      expect(
+        fixture.store.listClaimFacets(fixture.scopeId, { claimKey: "founded_year" }).length,
+      ).toBe(3);
+      const byEvidence = fixture.store.listClaimFacets(fixture.scopeId, { evidenceIds: ["ev_3"] });
+      expect(byEvidence.length).toBe(1);
+      expect(byEvidence[0]?.id).toBe(newer.id);
+      expect(fixture.store.listClaimFacets(fixture.scopeId, { evidenceIds: [] }).length).toBe(0);
+
+      // The same subject/key/hash in another scope is a separate facet.
+      fixture.store.upsertClaimFacet({
+        scopeId: SCOPE_W28_B,
+        evidenceId: "ev_1",
+        subjectEntityId: "ent_museum",
+        claimKey: "founded_year",
+        attribute: "year",
+        valueSummary: "2018",
+        contentHash: "ch-2018",
+      });
+      expect(fixture.store.listClaimFacets(SCOPE_W28_B).length).toBe(1);
+      expect(fixture.store.listClaimFacets(fixture.scopeId).length).toBe(3);
+      expect(
+        fixture.store.findStandingClaimFacet(SCOPE_W28_B, "ent_museum", "founded_year")?.scopeId,
+      ).toBe(SCOPE_W28_B);
+    } finally {
+      fixture.db.close();
+    }
+  });
+});
+
+describe("traversal_traces", () => {
+  test("records replayable traces and lists the newest first", () => {
+    const fixture = setup();
+    try {
+      const trace: RecordTraversalTraceInput = {
+        scopeId: fixture.scopeId,
+        queryHash: "query:wave28",
+        confidence: 0.72,
+        tau: 0.35,
+        policyJson: '{"maxRounds":3}',
+        reasonCodes: ["tau_reached", "tau_reached"],
+        rounds: 2,
+        llmCalls: 1,
+        evidenceIds: ["ev_1", "ev_2"],
+        now: NOW,
+      };
+      const first = fixture.store.recordTraversalTrace(trace);
+      expect(first.id.startsWith("tt_")).toBe(true);
+      expect(first.scopeId).toBe(fixture.scopeId);
+      expect(first.queryHash).toBe("query:wave28");
+      expect(first.confidence).toBeCloseTo(0.72, 6);
+      expect(first.tau).toBeCloseTo(0.35, 6);
+      expect(first.policyJson).toBe('{"maxRounds":3}');
+      expect(first.reasonCodes).toEqual(["tau_reached"]);
+      expect(first.rounds).toBe(2);
+      expect(first.llmCalls).toBe(1);
+      expect(first.evidenceIds).toEqual(["ev_1", "ev_2"]);
+      expect(first.createdAt).toBe(NOW);
+
+      // Replaying the same measurement updates the row instead of duplicating.
+      const replay = fixture.store.recordTraversalTrace(trace);
+      expect(replay.id).toBe(first.id);
+      expect(fixture.store.listTraversalTraces(fixture.scopeId).length).toBe(1);
+
+      const second = fixture.store.recordTraversalTrace({
+        ...trace,
+        evidenceIds: ["ev_3"],
+        now: NOW + 10,
+      });
+      expect(second.id).not.toBe(first.id);
+      const listed = fixture.store.listTraversalTraces(fixture.scopeId);
+      expect(listed.length).toBe(2);
+      expect(listed[0]?.id).toBe(second.id);
+      expect(listed[1]?.id).toBe(first.id);
+      expect(listed[1]?.policyJson).toBe('{"maxRounds":3}');
+      expect(listed[1]?.evidenceIds).toEqual(["ev_1", "ev_2"]);
+
+      const limited = fixture.store.listTraversalTraces(fixture.scopeId, 1);
+      expect(limited.length).toBe(1);
+      expect(limited[0]?.id).toBe(second.id);
+
+      fixture.store.recordTraversalTrace({ ...trace, scopeId: SCOPE_W28_B });
+      expect(fixture.store.listTraversalTraces(fixture.scopeId).length).toBe(2);
+      const otherScope = fixture.store.listTraversalTraces(SCOPE_W28_B);
+      expect(otherScope.length).toBe(1);
+      expect(otherScope[0]?.scopeId).toBe(SCOPE_W28_B);
+    } finally {
+      fixture.db.close();
+    }
+  });
+});
+
+describe("wave 28 scrub", () => {
+  test("scrubs all five proposition tables atomically and keeps unrelated siblings", () => {
+    const fixture = setup();
+    try {
+      addEvidence(fixture, { id: "ev_1", content: "alpha text", contentHash: "hash-1", seq: 1 });
+      addEvidence(fixture, { id: "ev_2", content: "beta text", contentHash: "hash-2", seq: 2 });
+      addEvidence(fixture, { id: "ev_3", content: "gamma text", contentHash: "hash-3", seq: 3 });
+
+      fixture.store.upsertSubjectMentions(fixture.scopeId, "ev_1", [
+        mentionInput({ entityId: "ent_a" }),
+      ]);
+      fixture.store.upsertSubjectMentions(fixture.scopeId, "ev_2", [
+        mentionInput({ entityId: "ent_a" }),
+      ]);
+
+      fixture.store.upsertSemanticGainEdge({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_1",
+        dstEvidenceId: "ev_2",
+        gain: 0.6,
+        labelForward: "Significant",
+        labelBackward: "Minor",
+        modelId: MODEL,
+        srcContentHash: "hash-1",
+        dstContentHash: "hash-2",
+      });
+      fixture.store.upsertSemanticGainEdge({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_2",
+        dstEvidenceId: "ev_3",
+        gain: 0.5,
+        labelForward: "Minor",
+        labelBackward: "Minor",
+        modelId: MODEL,
+        srcContentHash: "hash-2",
+        dstContentHash: "hash-3",
+      });
+
+      fixture.store.upsertEvidenceLink({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_1",
+        dstEvidenceId: "ev_2",
+        kind: "relation_grounded",
+        confidence: 0.8,
+      });
+      fixture.store.upsertEvidenceLink({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_2",
+        dstEvidenceId: "ev_3",
+        kind: "endpoint_alignment",
+        confidence: 0.7,
+      });
+
+      fixture.store.upsertClaimFacet({
+        scopeId: fixture.scopeId,
+        evidenceId: "ev_1",
+        subjectEntityId: "ent_museum",
+        claimKey: "founded_year",
+        attribute: "year",
+        valueSummary: "2018",
+        contentHash: "ch-2018",
+      });
+      fixture.store.upsertClaimFacet({
+        scopeId: fixture.scopeId,
+        evidenceId: "ev_2",
+        subjectEntityId: "ent_museum",
+        claimKey: "founded_year",
+        attribute: "year",
+        valueSummary: "2019",
+        contentHash: "ch-2019",
+      });
+
+      const shared = { confidence: 0.6, tau: 0.3, policyJson: '{"maxRounds":2}' };
+      const droppedTrace = fixture.store.recordTraversalTrace({
+        scopeId: fixture.scopeId,
+        queryHash: "q-drop",
+        reasonCodes: ["tau_reached"],
+        evidenceIds: ["ev_1", "ev_2"],
+        ...shared,
+      });
+      const keptTrace = fixture.store.recordTraversalTrace({
+        scopeId: fixture.scopeId,
+        queryHash: "q-keep",
+        reasonCodes: [],
+        evidenceIds: ["ev_2", "ev_3"],
+        ...shared,
+        now: NOW + 1,
+      });
+
+      const result = fixture.store.scrubEvidenceProvenance(fixture.scopeId, ["ev_1"]);
+      expect(result.subjectMentionsRemoved).toBe(1);
+      expect(result.semanticGainEdgesRemoved).toBe(1);
+      expect(result.evidenceLinksRemoved).toBe(1);
+      expect(result.claimFacetsRemoved).toBe(1);
+      expect(result.traversalTracesRemoved).toBe(1);
+
+      // Positive controls: every sibling row that never touched ev_1 survives.
+      const mentionsKept = fixture.store.listSubjectMentionsByEvidence(fixture.scopeId, ["ev_2"]);
+      expect(mentionsKept.length).toBe(1);
+      expect(mentionsKept[0]?.evidenceId).toBe("ev_2");
+
+      const gainKept = fixture.store.listSemanticGainNeighbors(fixture.scopeId, ["ev_2"]);
+      expect(gainKept.length).toBe(1);
+      expect(gainKept[0]?.dstEvidenceId).toBe("ev_3");
+
+      const linksKept = fixture.store.listEvidenceLinksFrom(fixture.scopeId, ["ev_2"]);
+      expect(linksKept.length).toBe(1);
+      expect(linksKept[0]?.dstEvidenceId).toBe("ev_3");
+
+      const facetsKept = fixture.store.listClaimFacets(fixture.scopeId);
+      expect(facetsKept.length).toBe(1);
+      expect(facetsKept[0]?.evidenceId).toBe("ev_2");
+      expect(facetsKept[0]?.valueSummary).toBe("2019");
+
+      const tracesKept = fixture.store.listTraversalTraces(fixture.scopeId);
+      expect(tracesKept.length).toBe(1);
+      expect(tracesKept[0]?.id).toBe(keptTrace.id);
+      expect(tracesKept[0]?.evidenceIds).toEqual(["ev_2", "ev_3"]);
+
+      // Raw table counts confirm the deletes actually happened.
+      expect(
+        countRows(
+          fixture,
+          "SELECT COUNT(*) AS n FROM subject_mentions WHERE evidence_id = ?",
+          "ev_1",
+        ),
+      ).toBe(0);
+      expect(
+        countRows(
+          fixture,
+          "SELECT COUNT(*) AS n FROM semantic_gain_edges WHERE src_evidence_id = ? OR dst_evidence_id = ?",
+          "ev_1",
+          "ev_1",
+        ),
+      ).toBe(0);
+      expect(
+        countRows(
+          fixture,
+          "SELECT COUNT(*) AS n FROM evidence_links WHERE src_evidence_id = ? OR dst_evidence_id = ?",
+          "ev_1",
+          "ev_1",
+        ),
+      ).toBe(0);
+      expect(
+        countRows(fixture, "SELECT COUNT(*) AS n FROM claim_facets WHERE evidence_id = ?", "ev_1"),
+      ).toBe(0);
+      expect(
+        countRows(fixture, "SELECT COUNT(*) AS n FROM traversal_traces WHERE id = ?", droppedTrace.id),
+      ).toBe(0);
+
+      // A second scrub of the same evidence finds nothing left to remove.
+      const again = fixture.store.scrubEvidenceProvenance(fixture.scopeId, ["ev_1"]);
+      expect(again.subjectMentionsRemoved).toBe(0);
+      expect(again.semanticGainEdgesRemoved).toBe(0);
+      expect(again.evidenceLinksRemoved).toBe(0);
+      expect(again.claimFacetsRemoved).toBe(0);
+      expect(again.traversalTracesRemoved).toBe(0);
+    } finally {
+      fixture.db.close();
+    }
+  });
+
+  test("cascades proposition rows that name a deleted entity", () => {
+    const fixture = setup();
+    try {
+      addEvidence(fixture, { id: "ev_1", content: "alpha text", contentHash: "hash-1", seq: 1 });
+      addEvidence(fixture, { id: "ev_3", content: "gamma text", contentHash: "hash-3", seq: 3 });
+      const entity = fixture.store.upsertEnrichedEntity({
+        scopeId: fixture.scopeId,
+        name: "Museum of Crypto Art",
+        kind: "Organization",
+        evidenceIds: ["ev_1"],
+        modelId: MODEL,
+      });
+
+      // These rows are supported by ev_3 (which is *not* retracted), so only
+      // the entity cascade can remove them.
+      fixture.store.upsertSubjectMentions(fixture.scopeId, "ev_3", [
+        mentionInput({ entityId: entity.id }),
+        mentionInput({ entityId: "ent_bystander", sentenceIndex: 3 }),
+      ]);
+      fixture.store.upsertEvidenceLink({
+        scopeId: fixture.scopeId,
+        srcEvidenceId: "ev_3",
+        dstEvidenceId: "ev_2",
+        kind: "relation_grounded",
+        entityId: entity.id,
+        confidence: 0.8,
+      });
+      fixture.store.upsertClaimFacet({
+        scopeId: fixture.scopeId,
+        evidenceId: "ev_3",
+        subjectEntityId: entity.id,
+        claimKey: "founded_year",
+        attribute: "year",
+        valueSummary: "2018",
+        contentHash: "ch-2018",
+      });
+
+      const result = fixture.store.scrubEvidenceProvenance(fixture.scopeId, ["ev_1"]);
+      expect(result.entitiesRemoved).toBe(1);
+      expect(
+        countRows(
+          fixture,
+          "SELECT COUNT(*) AS n FROM subject_mentions WHERE entity_id = ?",
+          entity.id,
+        ),
+      ).toBe(0);
+      expect(
+        countRows(fixture, "SELECT COUNT(*) AS n FROM evidence_links WHERE entity_id = ?", entity.id),
+      ).toBe(0);
+      expect(
+        countRows(
+          fixture,
+          "SELECT COUNT(*) AS n FROM claim_facets WHERE subject_entity_id = ?",
+          entity.id,
+        ),
+      ).toBe(0);
+      // The bystander mention for the surviving evidence is untouched.
+      expect(
+        countRows(
+          fixture,
+          "SELECT COUNT(*) AS n FROM subject_mentions WHERE entity_id = ?",
+          "ent_bystander",
+        ),
+      ).toBe(1);
+    } finally {
+      fixture.db.close();
+    }
+  });
+
+  test("clearAdditiveIndices clears all five wave 28 tables for one scope only", () => {
+    const fixture = setup();
+    try {
+      const seed = (scopeId: string): void => {
+        fixture.store.upsertSubjectMentions(scopeId, "ev_x", [mentionInput({ entityId: "ent_x" })]);
+        fixture.store.upsertSemanticGainEdge({
+          scopeId,
+          srcEvidenceId: "ev_x",
+          dstEvidenceId: "ev_y",
+          gain: 0.5,
+          labelForward: "Minor",
+          labelBackward: "Minor",
+          modelId: MODEL,
+          srcContentHash: "hash-x",
+          dstContentHash: "hash-y",
+        });
+        fixture.store.upsertEvidenceLink({
+          scopeId,
+          srcEvidenceId: "ev_x",
+          dstEvidenceId: "ev_y",
+          kind: "relation_grounded",
+          confidence: 0.5,
+        });
+        fixture.store.upsertClaimFacet({
+          scopeId,
+          evidenceId: "ev_x",
+          subjectEntityId: "ent_x",
+          claimKey: "founded_year",
+          attribute: "year",
+          contentHash: "ch-x",
+        });
+        fixture.store.recordTraversalTrace({
+          scopeId,
+          queryHash: "query:x",
+          confidence: 0.5,
+          tau: 0.3,
+          policyJson: "{}",
+          reasonCodes: [],
+          evidenceIds: ["ev_x"],
+        });
+      };
+      seed(fixture.scopeId);
+      seed(SCOPE_W28_B);
+
+      fixture.store.clearAdditiveIndices(fixture.scopeId);
+
+      for (const table of [
+        "subject_mentions",
+        "semantic_gain_edges",
+        "evidence_links",
+        "claim_facets",
+        "traversal_traces",
+      ]) {
+        expect(
+          countRows(
+            fixture,
+            `SELECT COUNT(*) AS n FROM ${table} WHERE scope_id = ?`,
+            fixture.scopeId,
+          ),
+        ).toBe(0);
+        expect(
+          countRows(fixture, `SELECT COUNT(*) AS n FROM ${table} WHERE scope_id = ?`, SCOPE_W28_B),
+        ).toBe(1);
+      }
     } finally {
       fixture.db.close();
     }

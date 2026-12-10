@@ -18,8 +18,10 @@
  *                                           cross-feature reranker via `cpu`)
  *   decisionModel CORTEX_DECISION_*         (write-time injection/conflict screen)
  *   builderLlm    CORTEX_INGEST_* / CORTEX_BUILDER_* (agent-as-compiler swarm worker)
- *                 also owns the recognition filter (`recognition:<model>`), so
- *                 HippoRAG-2 online screening needs no extra env var.
+ *                 also owns the recognition filter (`recognition:<model>`) and
+ *                 the Wave 28 query decomposer (`decompose:<model>`), so
+ *                 HippoRAG-2 online screening and heavy-mode escalation need
+ *                 no extra env var.
  *
  * Secrets stay in `env`: the returned ids name the model space only, never a
  * URL, and `summary.egressHosts` records origins (scheme://host:port).
@@ -29,12 +31,14 @@ import {
   CpuCrossFeatureReranker,
   HttpDecisionsClient,
   HttpOpenAIEmbedder,
+  HttpQueryDecomposer,
   HttpRecognitionFilter,
   HttpReranker,
   ONNX_EMBEDDER_PRESETS,
   OnnxLocalEmbedder,
   type DecisionModel,
   type Embedder,
+  type QueryDecomposer,
   type RecognitionFilter,
   type RerankResult,
   type Reranker,
@@ -96,6 +100,11 @@ export interface ModelStackSummary {
   builder: string | null;
   /** 3-light capability view plus derived tier. */
   capabilities: StackCapabilities;
+  /**
+   * Model-space id of the query decomposer (`decompose:<model>`), or `null`
+   * when no ingest role is configured. Never a URL, key or key path.
+   */
+  queryDecomposer?: string | null;
 }
 
 export interface ModelStack {
@@ -109,6 +118,13 @@ export interface ModelStack {
    * var and no egress host beyond the ingest role.
    */
   recognitionFilter?: RecognitionFilter;
+  /**
+   * Wave 28 model-assisted query decomposer (Heavy Mode / Confidence Router
+   * escalation). Present exactly when `builderLlm` is configured: it reuses the
+   * same endpoint, model and key, so it adds no env var and no egress host
+   * beyond the ingest role. Off the hot path until a request opts in.
+   */
+  queryDecomposer?: QueryDecomposer;
   summary: ModelStackSummary;
 }
 
@@ -482,12 +498,25 @@ export function createModelsFromEnv(
       })
     : undefined;
 
+  // Wave 28 heavy-mode decomposition reuses the exact same ingest endpoint,
+  // model and key as the recognition filter: zero new env vars, zero new
+  // egress hosts. Tier 0 (no ingest role) keeps it undefined so recall stays
+  // byte-for-byte deterministic.
+  const queryDecomposer = builderLlm
+    ? new HttpQueryDecomposer({
+        baseUrl: builderLlm.baseUrl,
+        model: builderLlm.model,
+        ...(builderLlm.apiKey ? { apiKey: builderLlm.apiKey } : {}),
+      })
+    : undefined;
+
   return {
     ...(embedderBuild ? { embedder: embedderBuild.embedder } : {}),
     ...(rerankerBuild ? { reranker: rerankerBuild.reranker } : {}),
     ...(decisionModel ? { decisionModel } : {}),
     ...(builderLlm ? { builderLlm } : {}),
     ...(recognitionFilter ? { recognitionFilter } : {}),
+    ...(queryDecomposer ? { queryDecomposer } : {}),
     summary: {
       mode: roles.length === 0 ? "local-deterministic" : "configured",
       roles,
@@ -504,6 +533,7 @@ export function createModelsFromEnv(
         ingestConcurrency,
         autoEnrich,
       ),
+      queryDecomposer: queryDecomposer?.id ?? null,
     },
   };
 }

@@ -271,9 +271,12 @@ describe("iterative multi-hop IRCoT expansion", () => {
         useDecomposer: true,
         ...FTS_ONLY,
       });
-      // One evidence-guided call, and it saw the Hop-1 text that names the
-      // bridge — not the question, which never does.
-      expect(expander.followUpCalls).toBe(1);
+      // A targeted_bridge policy plans up to two evidence-conditioned rounds
+      // (`heavyRounds: 3`): the first reads Hop-1 and names the bridge, the
+      // second reads that hop's passage. The duplicate-follow-up early stop
+      // keeps it to two, never a third call that only echoes a seen query.
+      expect(expander.followUpCalls).toBeGreaterThanOrEqual(1);
+      expect(expander.followUpCalls).toBeLessThanOrEqual(2);
       expect(expander.seenSnippets[0]!.join(" ")).toContain("Ilya Marnov");
       const ids = guided.items.map((item) => item.id);
       expect(ids).toContain(discovery.id);

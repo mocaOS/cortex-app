@@ -105,6 +105,249 @@ describe("syntactic query decomposition", () => {
   });
 });
 
+describe("HttpQueryDecomposer wire budget", () => {
+  test("every JSON completion sends the thinking-off template flag and a 768-token ceiling", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fakeFetch = (async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '{"sub_queries":[],"synonyms":[]}' } }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+    const decomposer = new HttpQueryDecomposer({
+      baseUrl: "http://127.0.0.1:9/v1",
+      model: "test-model",
+      fetch: fakeFetch,
+    });
+
+    await decomposer.expand("Which film, Alpha or Beta?");
+    await decomposer.followUp("Which film was directed by Director Alder?", [
+      "Alpha\nAlpha is a 1975 film directed by Director Alder.",
+    ]);
+
+    expect(bodies.length).toBe(2);
+    for (const body of bodies) {
+      expect(body.chat_template_kwargs).toEqual({ enable_thinking: false });
+      expect(body.max_tokens).toBe(768);
+      expect(body.response_format).toEqual({ type: "json_object" });
+    }
+  });
+
+  test("think blocks stay stripped when a model emits them anyway", async () => {
+    const fakeFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content:
+                  '<think>weighing options for many seconds</think>' +
+                  '{"sub_queries":["film alpha"],"synonyms":[]}',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as unknown as typeof fetch;
+    const decomposer = new HttpQueryDecomposer({
+      baseUrl: "http://127.0.0.1:9/v1",
+      model: "test-model",
+      fetch: fakeFetch,
+    });
+
+    await expect(decomposer.decompose("Which film, Alpha or Beta?")).resolves.toEqual([
+      "film alpha",
+    ]);
+  });
+});
+
+describe("reasoning-first JSON schema", () => {
+  function stubCompletion(content: string) {
+    const prompts: string[] = [];
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      prompts.push(body.messages[0]?.content ?? "");
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    return { prompts, fetchImpl };
+  }
+
+  test("a leading reasoning field still parses sub_queries and synonyms", async () => {
+    const wire = stubCompletion(
+      '{"reasoning":"Resolve the film, then compare the two directors.",' +
+        '"sub_queries":["film alpha","film beta"],"synonyms":["film","movie"]}',
+    );
+    const decomposer = new HttpQueryDecomposer({
+      baseUrl: "http://127.0.0.1:9/v1",
+      model: "test-model",
+      fetch: wire.fetchImpl,
+    });
+
+    const expansion = await decomposer.expand("Which film, Alpha or Beta, came first?");
+    expect(expansion.subQueries).toEqual(["film alpha", "film beta"]);
+    expect(expansion.synonyms).toEqual(["film", "movie"]);
+    expect(wire.prompts[0]).toContain('"reasoning"');
+    expect(wire.prompts[0]).toContain('"sub_queries"');
+  });
+
+  test("a leading reasoning field still parses follow_up_queries", async () => {
+    const wire = stubCompletion(
+      '{"reasoning":"The evidence names Director Alder; the bridge lookup is his birth year.",' +
+        '"follow_up_queries":["Director Alder born"]}',
+    );
+    const decomposer = new HttpQueryDecomposer({
+      baseUrl: "http://127.0.0.1:9/v1",
+      model: "test-model",
+      fetch: wire.fetchImpl,
+    });
+
+    const followUp = await decomposer.followUp("Which film was directed by Director Alder?", [
+      "Alpha\nAlpha is a 1975 film directed by Director Alder.",
+    ]);
+    expect(followUp).toEqual(["Director Alder born"]);
+    expect(wire.prompts[0]).toContain('"reasoning"');
+    expect(wire.prompts[0]).toContain('"follow_up_queries"');
+  });
+});
+
+describe("IRCoT follow-up contract", () => {
+  function stubWire(content: string) {
+    const calls: Array<{ system: string; user: string }> = [];
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      calls.push({
+        system: body.messages[0]?.content ?? "",
+        user: body.messages[1]?.content ?? "",
+      });
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    return { calls, fetchImpl };
+  }
+
+  function decomposerFor(wire: ReturnType<typeof stubWire>) {
+    return new HttpQueryDecomposer({
+      baseUrl: "http://127.0.0.1:9/v1",
+      model: "test-model",
+      fetch: wire.fetchImpl,
+    });
+  }
+
+  const NESTED_QUESTION =
+    "In what county is the birthplace of the director of the film Meridian located?";
+  const NESTED_EVIDENCE = [
+    "Meridian\nMeridian is a film directed by Elena Vasquez and produced by Northwind Pictures.",
+  ];
+
+  test("the prompt demands typed-edge reading, an entity-anchored bridge and no repeats", async () => {
+    const wire = stubWire('{"reasoning":"The county is still missing.","follow_up_queries":[]}');
+    await decomposerFor(wire).followUp(NESTED_QUESTION, NESTED_EVIDENCE);
+
+    const { system, user } = wire.calls[0]!;
+    expect(system).toContain("IRCoT");
+    expect(system).toContain("[Entity A] --(PREDICATE)--> [Entity B]");
+    expect(system).toContain("intermediate bridge entity");
+    expect(system).toContain("Entity1 -> Entity2 -> Entity3 -> Answer");
+    expect(system).toContain("1-3 concise, entity-anchored");
+    expect(system).toContain('"who directed the film?"');
+    expect(system).toContain('"what is the date?"');
+    expect(system).toContain("NEVER repeat");
+    expect(system).toContain("every supporting fact");
+    expect(system).toContain('{"reasoning": "...", "follow_up_queries": ["..."]}');
+    expect(user).toContain("Question:");
+    expect(user).toContain("Hop-1 evidence:");
+    expect(user).toContain("Elena Vasquez");
+  });
+
+  test("typed graph edges keep their own block instead of being crowded out by snippets", async () => {
+    const wire = stubWire('{"reasoning":"Nothing new.","follow_up_queries":[]}');
+    await decomposerFor(wire).followUp("Who founded the Museum of Crypto Art?", [
+      "MOCA\nMOCA is a museum of digital art.",
+      "Art notes\nA note about a museum collection.",
+      "Crypto notes\nA note about a token collection.",
+      "[Museum of Crypto Art] --(FOUNDED_BY)--> [Colborn Bell]",
+    ]);
+
+    const user = wire.calls[0]!.user;
+    expect(user).toContain("Typed graph edges:");
+    expect(user).toContain("[Museum of Crypto Art] --(FOUNDED_BY)--> [Colborn Bell]");
+    // One snippet slot is reserved for the edge list, so the third prose
+    // snippet is the one that falls out of the window.
+    expect(user).not.toContain("Crypto notes");
+  });
+
+  test("think blocks and markdown fences are stripped before JSON parsing", async () => {
+    const wire = stubWire(
+      "<think>consulting the evidence for many seconds</think>\n```json\n" +
+        '{"reasoning":"Elena leads to the county.","follow_up_queries":["Elena Vasquez birthplace county"]}\n```',
+    );
+    const result = await decomposerFor(wire).followUp(NESTED_QUESTION, NESTED_EVIDENCE);
+    expect(result).toEqual(["Elena Vasquez birthplace county"]);
+  });
+
+  test("only 1-3 entity-anchored queries survive; vague and repeated hops are dropped", async () => {
+    const wire = stubWire(
+      JSON.stringify({
+        reasoning: "Elena Vasquez is the bridge; the county is still missing.",
+        follow_up_queries: [
+          "who directed the film?",
+          "what is the date?",
+          "the birthplace of the director of the film Meridian",
+          "1. Elena Vasquez birthplace county",
+          "- Elena Vasquez birthplace county",
+          "elena vasquez birthplace county",
+          "Cook County",
+          "Riverton county seat",
+        ],
+      }),
+    );
+    const result = await decomposerFor(wire).followUp(NESTED_QUESTION, NESTED_EVIDENCE);
+    expect(result).toEqual([
+      "Elena Vasquez birthplace county",
+      "Cook County",
+      "Riverton county seat",
+    ]);
+  });
+
+  test("an empty follow_up_queries list terminates the chain", async () => {
+    const wire = stubWire(
+      '{"reasoning":"The snippet already names the county.","follow_up_queries":[]}',
+    );
+    const result = await decomposerFor(wire).followUp(NESTED_QUESTION, NESTED_EVIDENCE);
+    expect(result).toEqual([]);
+  });
+
+  test("malformed JSON fails open to an empty list", async () => {
+    const wire = stubWire('{"reasoning":"truncated", "follow_up_queries":["Cook County"');
+    const result = await decomposerFor(wire).followUp(NESTED_QUESTION, NESTED_EVIDENCE);
+    expect(result).toEqual([]);
+  });
+
+  test("the expand prompt asks for entity-anchored atomic sub-queries", async () => {
+    const wire = stubWire('{"reasoning":"Simple.","sub_queries":[],"synonyms":[]}');
+    await decomposerFor(wire).expand("Which film, Alpha or Beta, came first?");
+
+    const { system, user } = wire.calls[0]!;
+    expect(system).toContain('{"reasoning": "...", "sub_queries": ["..."], "synonyms": ["..."]}');
+    expect(system).toContain("Every sub-query must name a concrete entity");
+    expect(system).toContain("never a generic entity-free phrase");
+    expect(system).toContain("innermost concrete clause first");
+    expect(user).toBe("Which film, Alpha or Beta, came first?");
+  });
+});
+
 describe("comparison retrieval", () => {
   test("both films and both directors land in top-5", async () => {
     const { engine, human, scopeId } = setup();

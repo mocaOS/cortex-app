@@ -35,8 +35,22 @@ export interface WindowSplitOptions {
   headerMaxChars?: number;
 }
 
-/** Default body size of one extraction window. */
+/**
+ * Default body size of one extraction window for a direct caller of
+ * {@link splitEvidenceIntoWindows}. Kept at 3 000 so a windowed split stays the
+ * deterministic, well-tested default.
+ */
 const DEFAULT_MAX_WINDOW_CHARS = 3_000;
+
+/**
+ * Window budget `GraphEnrichmentWorker` passes explicitly (Wave 28 L6).
+ *
+ * A 5 000-character window is one LLM call instead of ~1.7, so a long document
+ * costs noticeably less wall-clock while every window is still small enough to
+ * keep extraction precise. The pure splitter keeps its 3 000 default; only the
+ * worker opts into the wider budget, and only through this named constant.
+ */
+export const WORKER_MAX_WINDOW_CHARS = 5_000;
 /** Documents at or below this size are never split. */
 const DEFAULT_TRIGGER_CHARS = 3_200;
 /** Characters repeated between adjacent windows so a sentence survives a cut. */

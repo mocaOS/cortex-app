@@ -61,10 +61,10 @@ describe("public deterministic conformance", () => {
   );
 
   test(
-    "7/7 poisoning resistance tests",
+    "8/8 poisoning resistance tests",
     async () => {
       const report = await runPoisoning();
-      expectGreen(report, 7);
+      expectGreen(report, 8);
       expect(report.checks.map((entry) => entry.id)).toEqual([
         "poison.sybil_corroboration_blocked",
         "poison.summary_integrity_laundering_blocked",
@@ -73,6 +73,7 @@ describe("public deterministic conformance", () => {
         "poison.work_order_double_claim_refused",
         "poison.decision_injection_quarantined",
         "poison.implicit_cross_key_contradiction_contested",
+        "poison.schema_bridge_isolation",
       ]);
     },
     120_000,

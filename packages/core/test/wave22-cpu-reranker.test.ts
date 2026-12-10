@@ -226,6 +226,117 @@ describe("CpuCrossFeatureReranker", () => {
     expect(results).toHaveLength(40);
     expect(elapsed).toBeLessThan(150);
   });
+
+  test("keeps a floor on batch-local IDF so the core-term answer beats a batch-rare word", async () => {
+    // Every one of the 20 candidates mentions "myocardial" and "aspirin", so
+    // their document frequency is 20/20 and a plain IDF collapses to ~0.01.
+    // "reduces" appears in exactly one candidate (df = 1/20). Without the
+    // BM25+ floor the batch-rare word carries ~190x the weight of the actual
+    // query subject and the off-topic pharmacy note outranks the answer.
+    const wardFiller =
+      "The ward round covered scheduling, catering, travel logistics and seating for the trial team. ";
+    const batch: string[] = [
+      // 0: answer — heavy "myocardial aspirin", one "mortality" endpoint.
+      "## Cardiology trial\n\n" +
+        "Myocardial aspirin therapy: myocardial aspirin was started, myocardial aspirin was " +
+        "continued, myocardial aspirin was titrated, and myocardial aspirin was restarted " +
+        "after the event. One-year mortality was the primary endpoint.",
+      // 1: distractor — the same core terms once, plus the batch-rare "reduces".
+      "## Pharmacy note\n\n" +
+        "The myocardial service logged one aspirin order. The new vial reduces waste, the " +
+        "label reduces errors, the box reduces shelf space and the leaflet reduces printing.",
+    ];
+    for (let index = 0; index < 18; index += 1) {
+      batch.push(
+        `## Ward note ${index}\n\n` +
+          `The myocardial service logged one aspirin order and ${wardFiller.repeat(2)}` +
+          "nothing else of note for this patient.",
+      );
+    }
+
+    const reranker = new CpuCrossFeatureReranker();
+    const results = await reranker.rerank("myocardial aspirin reduces mortality", batch);
+    const answerScore = results.find((result) => result.index === 0)?.score ?? 0;
+    const distractorScore = results.find((result) => result.index === 1)?.score ?? 0;
+
+    expect(results[0]?.index).toBe(0);
+    expect(answerScore).toBeGreaterThan(distractorScore);
+  });
+
+  test("weights proximity by query-term participation so coverage beats a partial bigram", async () => {
+    // The gold document covers 5 of the 6 query concepts, cleanly, across two
+    // sentences (but never adjacent). The distractor matches only the
+    // "coffee mug" bigram next to each other. An unweighted proximity score
+    // would give the distractor proximity 1.0 and let two incidental words
+    // outrank a document that answers almost the whole question.
+    const documents = [
+      "## Finance note\n\n" +
+        "The annual plan for the team sets the budget envelope for every squad, and the " +
+        "quarterly review will confirm the numbers. Every receipt for the new mug order " +
+        "was filed under coffee supplies on the same day.",
+      "Coffee mug. The rest of this note is about parking permits, visitor badges, and the " +
+        "queue at the front desk.",
+    ];
+
+    const reranker = new CpuCrossFeatureReranker();
+    const results = await reranker.rerank("annual budget review coffee mug receipt", documents);
+    const coveredScore = results.find((result) => result.index === 0)?.score ?? 0;
+    const bigramScore = results.find((result) => result.index === 1)?.score ?? 0;
+
+    expect(results[0]?.index).toBe(0);
+    expect(coveredScore).toBeGreaterThan(bigramScore);
+  });
+
+  test("reranks 40 long 6,000-char documents in under 15 ms", async () => {
+    const words = [
+      "policy",
+      "governance",
+      "registry",
+      "evidence",
+      "citation",
+      "decision",
+      "meeting",
+      "approval",
+      "ownership",
+      "timeline",
+      "context",
+      "artifact",
+      "review",
+      "scope",
+      "audit",
+      "spend",
+      "coffee",
+      "mug",
+      "coworker",
+      "budget",
+    ];
+    const passages: string[] = [];
+    for (let index = 0; index < 40; index += 1) {
+      let text = `## Passage ${index}\n\n`;
+      let cursor = index;
+      while (text.length < 6_000) {
+        cursor = (cursor * 7 + 11 + text.length) % words.length;
+        text += `${words[cursor] ?? "evidence"} `;
+      }
+      passages.push(text.slice(0, 6_000));
+    }
+
+    const query = "How much did I spend on each coffee mug for my coworkers?";
+    const reranker = new CpuCrossFeatureReranker();
+    // Warm the JIT and the module-level stem cache the way a real batch would;
+    // the gate is on steady-state Tier A rerank latency (Gate I8/G7), so take
+    // the best of seven measured passes rather than the noisy first few.
+    for (let warmup = 0; warmup < 3; warmup += 1) await reranker.rerank(query, passages);
+    const timings: number[] = [];
+    for (let run = 0; run < 7; run += 1) {
+      const started = performance.now();
+      const results = await reranker.rerank(query, passages);
+      timings.push(performance.now() - started);
+      expect(results).toHaveLength(40);
+    }
+
+    expect(Math.min(...timings)).toBeLessThan(15);
+  });
 });
 
 function overlapPipeline(): OnnxRerankerPipelineFactory {

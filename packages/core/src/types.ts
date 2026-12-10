@@ -242,6 +242,12 @@ export interface BeliefRecord {
   recordedAt: number;
   expiredAt?: number;
   supersededBy?: string;
+  /**
+   * Explicit L4 `supersedes` chain: the belief this record was written to
+   * replace. Distinct from `supersededBy`, which is set on the superseded
+   * record; this field points forward from the replacement.
+   */
+  supersedesBeliefId?: string;
   payloadHash: string;
   signature: string;
   seq: number;
@@ -408,6 +414,18 @@ export interface RecallAblationFlags {
   communityIndex?: boolean;
   contestedSurface?: boolean;
   fairPacking?: boolean;
+  /**
+   * Wave 28 levers. Same contract as the Wave 27 flags above: absent (or
+   * `undefined`) runs the lever as tuned, `false` disables it for one request.
+   */
+  subjectMentions?: boolean;
+  residualGating?: boolean;
+  hopChains?: boolean;
+  writeInvariant?: boolean;
+  confidenceRouter?: boolean;
+  semanticGain?: boolean;
+  corefSchema?: boolean;
+  conformalSizing?: boolean;
 }
 
 export interface RecallRequest {
@@ -453,6 +471,16 @@ export interface RecallRequest {
   useRecognitionFilter?: boolean;
   /** Per-request Wave 27 leg ablations; every absent flag means "leg enabled". */
   ablation?: RecallAblationFlags;
+  /** Optional Wave 28 confidence router threshold τ (0 disables escalation / always fast; default comes from engine or 0.55). */
+  routerTau?: number;
+  /** Optional explicit evidence-set budget (bounded by k and MAX_EVIDENCE_BUDGET). */
+  evidenceBudget?: number;
+  /** Optional CHASE conformal significance level α (default 0.20). */
+  conformalAlpha?: number;
+  /** Optional pre-calibrated CHASE conformal threshold for evidence-set sizing. */
+  conformalCalibration?: import("./evidence-set.ts").ConformalCalibration;
+  /** Optional flag to record a traversal trace row in `traversal_traces` (default false to keep hot-path writes zero-overhead unless opted in). */
+  recordTrace?: boolean;
 }
 
 export interface RecallCitation {
@@ -495,6 +523,42 @@ export interface RecallLegStats {
   bestScore: number;
 }
 
+/**
+ * Wave 28 confidence-router telemetry for one recall call.
+ *
+ * `route` says whether the fast (zero-LLM) leg answered or the heavy rounds
+ * were escalated to; `tau` is the threshold that was in force, so an
+ * evaluation can prove which side of the router a query landed on.
+ */
+export interface RecallRouterStats {
+  route: "routed_fast" | "escalated";
+  confidence: number;
+  tau: number;
+  policy: string;
+  reasonCodes: string[];
+  rounds: number;
+  llmCalls: number;
+}
+
+/**
+ * Wave 28 traversal telemetry for one recall call: the bounded policy that was
+ * chosen, how much of the beam/evidence budget it consumed, and — when the
+ * evidence set was conformal-sized — whether the certificate held.
+ */
+export interface RecallTraversalStats {
+  maxDepth: number;
+  beamWidth: number;
+  evidenceBudget: number;
+  chainsScored: number;
+  gainEdgesUsed: number;
+  evidenceLinksUsed: number;
+  subjectMentionsUsed: number;
+  facetsCovered?: number;
+  facetsTotal?: number;
+  conformalCertified?: boolean;
+  abstentionReason?: string;
+}
+
 export interface RecallStats {
   scopeId: string;
   query: string;
@@ -528,6 +592,10 @@ export interface RecallStats {
   excerptedItems?: number;
   /** Estimated tokens consumed by the returned items. */
   usedTokens?: number;
+  /** Wave 28 confidence-router outcome, when the router ran. */
+  router?: RecallRouterStats;
+  /** Wave 28 traversal-policy telemetry, when bounded traversal ran. */
+  traversal?: RecallTraversalStats;
 }
 
 export interface RecallResponse {
@@ -537,6 +605,12 @@ export interface RecallResponse {
   fencedContext: string;
   stats: RecallStats;
   instruction: false;
+  /**
+   * Machine-readable reason for an honest `status === "nothing_known"`
+   * abstention (for example `"beyond_reachability"` or
+   * `"below_min_relevance"`), so callers never have to parse prose.
+   */
+  abstentionReason?: string;
 }
 
 export interface ForgetInput {
@@ -890,6 +964,12 @@ export interface CortexEngineOptions {
    * (default 4, clamped 1–64).
    */
   embedConcurrency?: number;
+  /** Default confidence-router threshold τ when `queryDecomposer` is configured (default 0.55; 0 = always fast). */
+  routerTau?: number;
+  /** Default CHASE conformal α (default 0.20). */
+  conformalAlpha?: number;
+  /** Optional pre-calibrated CHASE conformal parameters. */
+  conformalCalibration?: import("./evidence-set.ts").ConformalCalibration;
 }
 
 /** Structured, machine-readable engine failure. */

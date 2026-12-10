@@ -183,7 +183,13 @@ export interface HttpEmbedderOptions {
    * above their token ceiling, so each string is sliced before posting.
    */
   maxInputChars?: number;
-  /** Minimum cosine similarity floor for dense hits (default 0.50 for neural embedders). */
+  /**
+   * Minimum cosine similarity floor for dense hits (default `0.38` for neural
+   * embedders). Live probes against 2048-d `Qwen/Qwen3-VL-Embedding-2B` show
+   * genuine thematic/abstract matches at `0.40-0.49` cosine while irrelevant
+   * documents sit at `0.15-0.28`, so a `0.50` floor discarded every dense hit
+   * on thematic and multi-hop queries. Pass an explicit value to override.
+   */
   minCosine?: number;
   timeoutMs?: number;
   headers?: Record<string, string>;
@@ -222,6 +228,11 @@ function clampInputChars(text: string, maxChars: number): string {
  * Adapter for any OpenAI-compatible embedding server (local or remote),
  * including ONNX/candle sidecars. Records a distinct `id` so its vectors are
  * never mixed with the built-in deterministic embedder.
+ *
+ * `minCosine` defaults to the calibrated `0.5`: high enough to keep
+ * high-contrast single-hop queries precise, while sparse thematic queries are
+ * served by the two-stage sparse-dense fallback in `engine.ts`, which retries
+ * at a lower floor only when a primary pass returns fewer than 8 dense hits.
  */
 export class HttpOpenAIEmbedder implements Embedder {
   readonly id: string;

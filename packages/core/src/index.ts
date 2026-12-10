@@ -66,3 +66,46 @@ export {
   type CommunityEvidenceLift,
   type CommunitySearchHit as CommunityIndexHit,
 } from "./community-index.ts";
+
+// ---- Wave 28 evidence-engineering leaf modules ----
+export * from "./subject-mentions.ts";
+export * from "./residual-gate.ts";
+export * from "./hop-chain.ts";
+export * from "./write-invariant.ts";
+export * from "./confidence-router.ts";
+export * from "./traversal-policy.ts";
+export * from "./coref.ts";
+export * from "./facet-coverage.ts";
+export * from "./evidence-set.ts";
+// `semantic-gain.ts` re-declares `SemanticGainLabel`, which
+// `enrichment-store.ts` already exports above as the same four-value union.
+// The explicit list keeps `export *` unambiguous (no TS2308) and the store's
+// declaration — which the persisted gain-edge rows are typed against — is the
+// public one.
+export {
+  aggregateGainScore,
+  buildSemanticGain,
+  buildSemanticGainBatch,
+  buildSemanticGainPrompt,
+  effectiveBridgeWeight,
+  isEligibleForCommunitySummary,
+  isSameDocumentSource,
+  normalizeGainLabel,
+  parseGainLabel,
+  parseSemanticGainResponse,
+  selectGainNeighbors,
+  semanticGainCacheKey,
+  SEMANTIC_GAIN_CHUNKS_PER_CALL,
+  SEMANTIC_GAIN_DEFAULT_NEIGHBORS,
+  SEMANTIC_GAIN_HARD_MAX_NEIGHBORS,
+  SEMANTIC_GAIN_MAX_COSINE,
+  SEMANTIC_GAIN_MIN_COSINE,
+  SEMANTIC_GAIN_WEIGHTS,
+  UNTRUSTED_BRIDGE_WEIGHT_CAP,
+  type BuildSemanticGainInput,
+  type GainChunkDescriptor,
+  type GainLlmRunner,
+  type GainNeighborCandidate,
+  type SemanticGainAssessment,
+  type SemanticGainEdgeDraft,
+} from "./semantic-gain.ts";
