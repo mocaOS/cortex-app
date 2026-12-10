@@ -122,6 +122,18 @@
         "@mocaos/cortex-core": "workspace:*",
       },
     },
+    "evals/e2e": {
+      "name": "@mocaos/cortex-e2e",
+      "version": "2.0.0-alpha.1",
+      "dependencies": {
+        "@mocaos/cortex": "workspace:*",
+        "@mocaos/cortex-cli": "workspace:@mocaos/cortex@*",
+        "@mocaos/cortex-core": "workspace:*",
+        "@mocaos/cortex-inspector": "workspace:*",
+        "@mocaos/cortex-mcp": "workspace:*",
+        "@mocaos/cortex-worker": "workspace:*",
+      },
+    },
     "evals/live-benchmark": {
       "name": "@mocaos/cortex-live-benchmark",
       "version": "2.0.0-alpha.1",
@@ -580,6 +592,8 @@
 
     "@mocaos/cortex-claude-code": ["@mocaos/cortex-claude-code@workspace:packages/adapters/claude-code"],
 
+    "@mocaos/cortex-cli": ["@mocaos/cortex@workspace:packages/cli"],
+
     "@mocaos/cortex-client": ["@mocaos/cortex-client@workspace:packages/sdk"],
 
     "@mocaos/cortex-conformance": ["@mocaos/cortex-conformance@workspace:evals/conformance"],
@@ -589,6 +603,8 @@
     "@mocaos/cortex-demo-pi-swarm": ["@mocaos/cortex-demo-pi-swarm@workspace:demos/pi-institutional-swarm"],
 
     "@mocaos/cortex-docs": ["@mocaos/cortex-docs@workspace:apps/docs"],
+
+    "@mocaos/cortex-e2e": ["@mocaos/cortex-e2e@workspace:evals/e2e"],
 
     "@mocaos/cortex-feeders": ["@mocaos/cortex-feeders@workspace:packages/feeders"],
 

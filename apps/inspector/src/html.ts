@@ -181,6 +181,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
         <span class="light__tag" id="light-llm-mode" hidden></span>
       </span>
     </button>
+    <span id="stack-router-badge" class="pill muted" title="Wave 28 zero-oracle confidence router">Router: —</span>
     <div class="status" id="status-pill" data-state="idle" role="status" aria-live="polite">
       <span class="status__dot" aria-hidden="true"></span>
       <span id="status-label">Connecting…</span>
@@ -380,7 +381,12 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
           <span class="badge badge--type" id="graph-inspector-badge">Entity</span>
         </div>
         <div class="inspector__body" id="graph-inspector-body"></div>
-        <div id="provenance-body" hidden></div>
+        <details class="provenance-section" id="provenance-section" open>
+          <summary class="provenance-section__summary">Provenance · chain, mentions &amp; evidence links</summary>
+          <div class="provenance-section__body" id="provenance-body">
+            <p class="small muted">Select a node to inspect its derivation chain, subject mentions and evidence links.</p>
+          </div>
+        </details>
       </aside>
     </div>
   </section>
@@ -446,7 +452,11 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
           <span class="badge badge--type">MCP · curl · SDK</span>
         </div>
         <div class="panel__body">
-          <div id="snippet-tabs" role="tablist" aria-label="Connection snippets"></div>
+          <div id="snippet-tabs" role="tablist" aria-label="Connection snippets">
+            <button type="button" class="tab-pill active" data-snippet="mcp" role="tab" aria-selected="true">MCP</button>
+            <button type="button" class="tab-pill" data-snippet="curl" role="tab" aria-selected="false">curl</button>
+            <button type="button" class="tab-pill" data-snippet="sdk" role="tab" aria-selected="false">SDK</button>
+          </div>
           <pre id="snippet-code" class="snippet__code"></pre>
           <div class="toolbar" style="margin-top:12px">
             <button class="btn btn--small" type="button" id="snippet-copy">Copy snippet</button>
@@ -542,6 +552,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
           </div>
         </div>
       </form>
+      <div id="recall-router-summary" class="router-summary" hidden></div>
       <div id="recall-results"></div>
       <div id="recall-telemetry" hidden></div>
       <pre id="recall-fence" class="fence" hidden></pre>
@@ -619,6 +630,17 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
           <div class="panel__body" id="swarm-watch"></div>
         </section>
       </div>
+
+      <section class="panel" id="wave28-telemetry-card" aria-labelledby="wave28-telemetry-title">
+        <div class="panel__head">
+          <h2 class="panel__title" id="wave28-telemetry-title">Evidence Engineering (Wave 28)</h2>
+          <span class="badge badge--type">router · mentions · gains</span>
+        </div>
+        <div class="panel__body">
+          <p class="small muted">Zero-oracle confidence router, subject-mention classes, evidence links, semantic gain edges, claim facets and accountable abstentions. Refreshed with the audit run.</p>
+          <div id="wave28-telemetry-body" class="kv-grid"></div>
+        </div>
+      </section>
 
       <div id="audit-results"></div>
     </section>

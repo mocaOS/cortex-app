@@ -859,6 +859,86 @@ export const CLIENT_GRAPH = `
     return wrap;
   }
 
+  function graphNodeProvenanceType(node) {
+    var kind = String((node && (node.type || node.kind)) || '').toLowerCase();
+    if (kind === 'belief' || kind === 'beliefs') return 'belief';
+    if (kind === 'evidence') return 'evidence';
+    return 'entity';
+  }
+
+  function graphProvenanceNode(node) {
+    var type = graphNodeProvenanceType(node);
+    return {
+      id: node.id,
+      type: type,
+      label: node.name,
+      content: node.description || '',
+      standing: node.standing || 'corroborated',
+      data: {
+        name: node.name,
+        kind: node.kind,
+        description: node.description,
+        normalizedName: node.normalizedName,
+        createdAt: node.createdAt
+      }
+    };
+  }
+
+  /**
+   * Keep the aside's '#provenance-body' alive for every graph selection:
+   * belief/evidence nodes delegate to the shared provenance inspector, while
+   * entities render an explicit mention/evidence-link list so operators can
+   * see what backs the node they clicked.
+   */
+  function graphProvenanceSection(node) {
+    var body = $('provenance-body');
+    if (!body) return;
+    if (!node) {
+      clear(body);
+      body.hidden = true;
+      body.setAttribute('hidden', 'hidden');
+      return;
+    }
+    body.hidden = false;
+    body.removeAttribute('hidden');
+    var type = graphNodeProvenanceType(node);
+    if ((type === 'belief' || type === 'evidence') && typeof renderProvenance === 'function') {
+      renderProvenance(graphProvenanceNode(node));
+      return;
+    }
+    clear(body);
+    body.appendChild(el('p', 'eyebrow', 'ENTITY PROVENANCE'));
+    var docs = graphDocCache[node.id];
+    var loaded = Array.isArray(docs);
+    body.appendChild(kv([
+      ['ENTITY ID', node.id],
+      ['MENTIONS', graphCountLabel(node.docFreq) + ' documents'],
+      ['EVIDENCE LINKS', loaded ? graphCountLabel(docs.length) : (graphDocPending[node.id] ? 'LOADING' : '—')],
+      ['RELATIONS', graphCountLabel(node.degree)]
+    ]));
+    if (!loaded) {
+      if (graphDocPending[node.id]) body.appendChild(loading('LOADING EVIDENCE LINKS'));
+      else body.appendChild(el('p', 'small muted', 'Evidence links load with the neighborhood.'));
+      return;
+    }
+    body.appendChild(el('p', 'section-label', 'EVIDENCE LINKS · ' + docs.length));
+    if (!docs.length) {
+      body.appendChild(el('p', 'small muted', 'No evidence links recorded for this entity yet.'));
+      return;
+    }
+    docs.slice(0, GRAPH_MAX_DOC_CARDS).forEach(function (doc) {
+      var card = el('div', 'result-card');
+      var top = el('div', 'result-card__top');
+      top.appendChild(el('span', 'badge', 'EVIDENCE'));
+      top.appendChild(mono(doc.filename || doc.sourceUri || doc.evidenceId || 'evidence'));
+      card.appendChild(top);
+      if (doc.snippet) card.appendChild(el('p', 'result-card__content', doc.snippet));
+      if (doc.sourceUri) card.appendChild(el('p', 'result-card__meta', doc.sourceUri));
+      card.appendChild(mono('RECORDED ' + formatTime(doc.recordedAt), 'muted small'));
+      body.appendChild(card);
+    });
+  }
+
   function graphRenderInspector(node, errorText) {
     var body = $('graph-inspector-body');
     var title = $('graph-inspector-title');
@@ -870,12 +950,14 @@ export const CLIENT_GRAPH = `
     if (errorText) {
       body.appendChild(el('div', 'empty', errorText));
       body.appendChild(button('Retry', 'btn--small', function () { loadGraph(); }));
+      graphProvenanceSection(null);
       return;
     }
     if (!node) {
       var graph = state.graph;
       if (!graph || !graph.nodes.length) body.appendChild(el('p', 'inspector__empty', GRAPH_EMPTY_TEXT));
       else body.appendChild(el('p', 'inspector__empty', 'Select a node on the canvas to inspect its entity, connections and source documents.'));
+      graphProvenanceSection(null);
       return;
     }
     var top = el('div', 'actions');
@@ -899,6 +981,7 @@ export const CLIENT_GRAPH = `
     body.appendChild(actions);
     body.appendChild(graphNeighborSection(node));
     body.appendChild(graphDocSection(node));
+    graphProvenanceSection(node);
   }
 
   // ---- network -----------------------------------------------------------
@@ -910,8 +993,11 @@ export const CLIENT_GRAPH = `
     var source = stats || {};
     [
       ['Documents', source.documents],
+      ['Evidence', source.evidence],
+      ['Beliefs', source.beliefs],
       ['Entities', source.entities],
       ['Relations', source.relations],
+      ['Connected entities', source.connectedEntities],
       ['Communities', source.communities]
     ].forEach(function (row) {
       var card = el('div', 'stat');

@@ -181,7 +181,10 @@ export const CLIENT_AUDIT = `
       var work = results[2];
       var watch = results[3];
 
-      if (health.ok) renderModelTier(health.data && health.data.models);
+      if (health.ok) {
+        renderModelTier(health.data && health.data.models);
+        renderWave28Telemetry(health.data || {});
+      }
       state.auditProof = verify.ok ? verify.data : { ok: false, failures: [verify.error && verify.error.message ? verify.error.message : 'daemon did not answer'] };
       host.appendChild(renderVerifyHero(verify));
       var grid = el('div', 'card-grid');
@@ -200,6 +203,62 @@ export const CLIENT_AUDIT = `
       if (submit) submit.disabled = false;
       setStatus('online', 'CONNECTED');
     });
+  }
+
+  function wave28TelemetryValue(value) {
+    if (typeof formatTelemetryCount === 'function') return formatTelemetryCount(value);
+    if (value === undefined || value === null || value === '') return '—';
+    var numeric = Number(value);
+    return isFinite(numeric) ? String(Math.round(numeric)) : '—';
+  }
+
+  function wave28TelemetrySnapshot(payload) {
+    if (typeof wave28Telemetry === 'function') return wave28Telemetry(payload);
+    return {
+      router: { enabled: false, defaultTau: null },
+      gainEdges: null,
+      evidenceLinks: null,
+      subjectMentions: null,
+      claimFacets: null,
+      abstentions: null
+    };
+  }
+
+  function wave28TauLabel(value) {
+    if (value === undefined || value === null || !isFinite(Number(value))) return '';
+    return ' · τ=' + String(Math.round(Number(value) * 100) / 100);
+  }
+
+  /**
+   * Wave 28 counters inside Audit & Sync. Reads the additive /health fields and
+   * degrades to a dash for any field an older daemon omits.
+   */
+  function renderWave28Telemetry(payload) {
+    var host = $('wave28-telemetry-body');
+    if (!host) return;
+    var telemetry = wave28TelemetrySnapshot(payload);
+    var router = telemetry.router || {};
+    clear(host);
+    var strip = el('div', 'stats-strip');
+    [
+      ['ROUTER', (router.enabled ? 'ON' : 'OFF') + wave28TauLabel(router.defaultTau)],
+      ['SUBJECT MENTIONS', wave28TelemetryValue(telemetry.subjectMentions)],
+      ['EVIDENCE LINKS', wave28TelemetryValue(telemetry.evidenceLinks)],
+      ['SEMANTIC-GAIN EDGES', wave28TelemetryValue(telemetry.gainEdges)],
+      ['CLAIM FACETS', wave28TelemetryValue(telemetry.claimFacets)],
+      ['ABSTENTIONS', wave28TelemetryValue(telemetry.abstentions)]
+    ].forEach(function (row) {
+      var stat = el('div', 'stat');
+      stat.appendChild(el('div', 'stat__label', row[0]));
+      stat.appendChild(el('div', 'stat__value', row[1]));
+      strip.appendChild(stat);
+    });
+    host.appendChild(strip);
+    host.appendChild(el(
+      'p',
+      'small muted',
+      'Wave 28 counters are read from GET /health. Missing tables read as an honest dash, never a fabricated zero.'
+    ));
   }
 
   function renderVerifyHero(result) {

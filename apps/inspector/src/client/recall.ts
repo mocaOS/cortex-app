@@ -10,6 +10,95 @@ export const CLIENT_RECALL = `
     });
   }
 
+  function recallAsOfValue() {
+    var ids = ['asof-date', 'recall-as-of'];
+    for (var i = 0; i < ids.length; i += 1) {
+      var node = $(ids[i]);
+      var value = node && node.value ? String(node.value).trim() : '';
+      if (/^\\d{4}-\\d{2}-\\d{2}$/.test(value)) return value;
+    }
+    return '';
+  }
+
+  function recallReasonCodes(data) {
+    var stats = (data && data.stats) || {};
+    var router = stats.router || {};
+    var codes = router.reasonCodes !== undefined ? router.reasonCodes : data && data.reasonCodes;
+    if (!Array.isArray(codes)) return [];
+    return codes.map(function (code) { return String(code); }).filter(function (code) { return code.length > 0; });
+  }
+
+  function recallAbstentionReason(data) {
+    var stats = (data && data.stats) || {};
+    var traversal = stats.traversal || {};
+    var reason = (data && (data.abstentionReason || data.reason)) || traversal.abstentionReason || '';
+    return String(reason || '').trim();
+  }
+
+  function recallNumberLabel(value, digits) {
+    if (value === undefined || value === null || value === '' || !isFinite(Number(value))) return '—';
+    if (digits === 0) return String(Math.round(Number(value)));
+    return Number(value).toFixed(digits);
+  }
+
+  function recallTelemetryRows(entries) {
+    var strip = el('div', 'stats-strip');
+    entries.forEach(function (row) {
+      var stat = el('div', 'stat');
+      stat.appendChild(el('div', 'stat__label', row[0]));
+      stat.appendChild(el('div', 'stat__value', row[1]));
+      strip.appendChild(stat);
+    });
+    return strip;
+  }
+
+  function renderRecallRouterSummary(data) {
+    var host = $('recall-router-summary');
+    if (!host) return;
+    var stats = (data && data.stats) || {};
+    var router = stats.router || null;
+    var traversal = stats.traversal || null;
+    if (!router && !traversal) {
+      clear(host);
+      host.hidden = true;
+      host.setAttribute('hidden', 'hidden');
+      host.removeAttribute('data-state');
+      return;
+    }
+    host.hidden = false;
+    host.removeAttribute('hidden');
+    clear(host);
+    var abstained = Boolean(data && data.status === 'nothing_known');
+    host.setAttribute('data-state', abstained ? 'abstained' : 'routed');
+    host.appendChild(el('p', 'eyebrow', 'WAVE 28 · CONFIDENCE ROUTER & TRAVERSAL'));
+    if (router) {
+      host.appendChild(recallTelemetryRows([
+        ['ROUTE', router.route !== undefined ? String(router.route) : '—'],
+        ['CONFIDENCE', recallNumberLabel(router.confidence, 2)],
+        ['TAU', recallNumberLabel(router.tau !== undefined ? router.tau : 0.55, 2)],
+        ['POLICY', router.policy !== undefined ? String(router.policy) : '—'],
+        ['ROUNDS', recallNumberLabel(router.rounds, 0)],
+        ['LLM CALLS', recallNumberLabel(router.llmCalls, 0)]
+      ]));
+    }
+    if (traversal) {
+      host.appendChild(recallTelemetryRows([
+        ['MAX DEPTH', recallNumberLabel(traversal.maxDepth, 0)],
+        ['BEAM WIDTH', recallNumberLabel(traversal.beamWidth, 0)],
+        ['CHAINS SCORED', recallNumberLabel(traversal.chainsScored, 0)],
+        ['GAIN EDGES USED', recallNumberLabel(traversal.gainEdgesUsed, 0)],
+        ['EVIDENCE LINKS USED', recallNumberLabel(traversal.evidenceLinksUsed, 0)],
+        ['SUBJECT MENTIONS USED', recallNumberLabel(traversal.subjectMentionsUsed, 0)]
+      ]));
+    }
+    var codes = recallReasonCodes(data);
+    host.appendChild(el('p', 'small mono', 'REASON CODES · ' + (codes.length ? codes.join(' · ') : '—')));
+    var reason = recallAbstentionReason(data);
+    if (reason) {
+      host.appendChild(el('p', 'small', (abstained ? 'ABSTAINED · ' : 'TRAVERSAL NOTE · ') + reason));
+    }
+  }
+
   function recallPayload() {
     var payload = {
       scope: scopeValue(),
@@ -19,7 +108,7 @@ export const CLIENT_RECALL = `
       includeHistory: Boolean($('recall-history') && $('recall-history').checked),
       rerank: Boolean($('recall-rerank') && $('recall-rerank').checked)
     };
-    var asOf = $('recall-as-of') && $('recall-as-of').value;
+    var asOf = recallAsOfValue();
     if (asOf) {
       var parsed = new Date(asOf + 'T00:00:00Z').getTime();
       if (!isNaN(parsed)) payload.asOfValid = parsed;
@@ -32,6 +121,7 @@ export const CLIENT_RECALL = `
     if (!host) return;
     var submit = $('recall-submit');
     clear(host);
+    renderRecallRouterSummary(null);
     host.appendChild(el('div', 'panel__body')).appendChild(loading('RUNNING 5-ARM RECALL'));
     if (submit) submit.disabled = true;
     setStatus('busy', 'RECALLING');
@@ -41,6 +131,7 @@ export const CLIENT_RECALL = `
       renderRecall(data, payload);
     }).catch(function (error) {
       clear(host);
+      renderRecallRouterSummary(null);
       host.appendChild(errorPanel('RECALL FAILED', error));
       notify('error', 'RECALL FAILED · ' + error.message);
     }).then(function () {
@@ -56,6 +147,7 @@ export const CLIENT_RECALL = `
     var items = (data && data.items) || [];
     var stats = (data && data.stats) || {};
     var abstained = Boolean(data && (data.status === 'nothing_known' || stats.abstained));
+    renderRecallRouterSummary(data);
 
     var summary = el('div', 'stats-strip');
     [
@@ -78,6 +170,10 @@ export const CLIENT_RECALL = `
       abstain.appendChild(el('h2', 'abstain__title', 'NOTHING KNOWN'));
       abstain.appendChild(el('p', 'small', 'Cortex abstained honestly: no item cleared the fused relevance floor for "' + (requestEcho.query || '') + '" in ' + (requestEcho.scope || scopeValue()) + '.'));
       abstain.appendChild(el('p', 'small muted', 'An empty result is a signal, not a failure. Record evidence or lower minRelevance deliberately.'));
+      var abstainReason = recallAbstentionReason(data);
+      if (abstainReason) abstain.appendChild(el('p', 'small mono', 'REASON · ' + abstainReason));
+      var abstainCodes = recallReasonCodes(data);
+      if (abstainCodes.length) abstain.appendChild(el('p', 'small muted', 'ROUTER CODES · ' + abstainCodes.join(' · ')));
       host.appendChild(abstain);
     }
 

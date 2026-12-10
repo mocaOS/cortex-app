@@ -1,0 +1,1723 @@
+/**
+ * Runtime DOM E2E — executes the *rendered* `/ui` client JavaScript against a
+ * real, live `cortex` daemon.
+ *
+ * Static HTML grep alone cannot prove the Inspector works: a typo inside the
+ * inline client bundle, a renamed id or a broken endpoint wiring all keep the
+ * document byte-identical in shape. This suite therefore:
+ *
+ *  1. boots a real daemon (`createCortexHttpServer`) on `127.0.0.1:0` with an
+ *     isolated SQLite database under `/tmp/opencode/inspector-dom-e2e-<uuid>`
+ *     and seeds evidence, beliefs, graph entities/relations and the Wave 28
+ *     tables (`subject_mentions`, `evidence_links`, `semantic_gain_edges`,
+ *     `claim_facets`, plus one accountable abstention trace);
+ *  2. fetches `GET /ui` over HTTP and asserts the hardening headers;
+ *  3. extracts the inline `<script nonce=…>` payload and runs *that exact
+ *     string* inside a zero-dependency DOM shim whose `fetch` is the real
+ *     `globalThis.fetch` pointed at the live daemon;
+ *  4. drives real interactive flows (health/wave-28 telemetry, tab routing,
+ *     snippet tabs, as-of time travel, the recall playground and the graph
+ *     explorer) and asserts the resulting DOM state;
+ *  5. fails on any uncaught exception, unhandled rejection or syntax error.
+ *
+ * The shim is deliberately tiny: it implements only the DOM surface the client
+ * runtime actually uses, so an accidental new browser API shows up as a hard
+ * failure instead of being silently degraded.
+ */
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+
+import {
+  CortexEngine,
+  DEFAULT_PRIVATE_SCOPE_ID,
+  generateKeypair,
+} from "../../../packages/core/src/index.ts";
+import {
+  createCortexHttpServer,
+  type CortexHttpServer,
+} from "../../../packages/cli/src/index.ts";
+import { INSPECTOR_CLIENT_JS } from "../src/client/index.ts";
+
+// ---------------------------------------------------------------------------
+// A zero-dependency DOM shim
+// ---------------------------------------------------------------------------
+
+type EventListener = (event: ShimEvent) => void;
+
+interface ShimEvent {
+  type: string;
+  target: ShimNode | null;
+  currentTarget: ShimNode | null;
+  defaultPrevented: boolean;
+  stopped: boolean;
+  [key: string]: unknown;
+}
+
+/** Errors captured from timers, animation frames, listeners and rejections. */
+const runtimeErrors: unknown[] = [];
+
+function record(error: unknown): void {
+  runtimeErrors.push(error);
+}
+
+function runGuarded(run: () => void): void {
+  try {
+    run();
+  } catch (error) {
+    record(error);
+  }
+}
+
+const VOID_ELEMENTS = new Set([
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+
+const RAW_TEXT_ELEMENTS = new Set(["script", "style", "textarea", "title"]);
+
+const HTML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  "#39": "'",
+  "#96": "`",
+};
+
+function decodeEntities(value: string): string {
+  return value.replace(/&(#?[A-Za-z0-9]+);/gu, (whole, name: string) => HTML_ENTITIES[name] ?? whole);
+}
+
+/** Matches the subset of CSS selectors the Inspector client actually uses. */
+function matchesSelector(node: ShimNode, selector: string): boolean {
+  for (const part of selector.split(",")) {
+    const single = part.trim();
+    if (single && matchesSimple(node, single)) return true;
+  }
+  return false;
+}
+
+function matchesSimple(node: ShimNode, selector: string): boolean {
+  if (node.nodeType !== 1) return false;
+  let rest = selector;
+  const tag = /^[A-Za-z][A-Za-z0-9-]*/u.exec(rest);
+  if (tag) {
+    if (node.localName !== tag[0].toLowerCase()) return false;
+    rest = rest.slice(tag[0].length);
+  }
+  while (rest.length > 0) {
+    if (rest.startsWith(".")) {
+      const match = /^\.([A-Za-z0-9_-]+)/u.exec(rest);
+      if (!match) return false;
+      if (!node.classList.contains(match[1] ?? "")) return false;
+      rest = rest.slice(match[0].length);
+      continue;
+    }
+    if (rest.startsWith("#")) {
+      const match = /^#([A-Za-z0-9_-]+)/u.exec(rest);
+      if (!match) return false;
+      if (node.id !== (match[1] ?? "")) return false;
+      rest = rest.slice(match[0].length);
+      continue;
+    }
+    if (rest.startsWith("[")) {
+      const close = rest.indexOf("]");
+      if (close < 0) return false;
+      const body = rest.slice(1, close);
+      const eq = body.indexOf("=");
+      if (eq < 0) {
+        if (!node.hasAttribute(body.trim())) return false;
+      } else {
+        const name = body.slice(0, eq).trim();
+        let raw = body.slice(eq + 1).trim();
+        if (
+          raw.length >= 2 &&
+          ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'")))
+        ) {
+          raw = raw.slice(1, -1);
+        }
+        if (node.getAttribute(name) !== raw) return false;
+      }
+      rest = rest.slice(close + 1);
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+class ShimClassList {
+  constructor(private readonly node: ShimNode) {}
+
+  private list(): string[] {
+    return (this.node.getAttribute("class") ?? "").split(/\s+/u).filter((entry) => entry.length > 0);
+  }
+
+  private write(values: string[]): void {
+    if (values.length > 0) this.node.setAttribute("class", values.join(" "));
+    else this.node.removeAttribute("class");
+  }
+
+  add(...names: string[]): void {
+    const values = this.list();
+    for (const name of names) if (name && !values.includes(name)) values.push(name);
+    this.write(values);
+  }
+
+  remove(...names: string[]): void {
+    this.write(this.list().filter((entry) => !names.includes(entry)));
+  }
+
+  contains(name: string): boolean {
+    return this.list().includes(name);
+  }
+
+  toggle(name: string, force?: boolean): boolean {
+    const active = this.contains(name);
+    const next = force === undefined ? !active : Boolean(force);
+    if (next && !active) this.add(name);
+    if (!next && active) this.remove(name);
+    return next;
+  }
+
+  get length(): number {
+    return this.list().length;
+  }
+
+  item(index: number): string | null {
+    return this.list()[index] ?? null;
+  }
+
+  get value(): string {
+    return this.list().join(" ");
+  }
+
+  toString(): string {
+    return this.value;
+  }
+}
+
+function createStyle(): Record<string, unknown> {
+  const style: Record<string, unknown> = {};
+  style["setProperty"] = (name: string, value: string): void => {
+    style[String(name)] = String(value);
+  };
+  style["removeProperty"] = (name: string): void => {
+    delete style[String(name)];
+  };
+  return style;
+}
+
+function createCanvasContext(): Record<string, unknown> {
+  const state: Record<string, unknown> = {};
+  const noop = (): void => undefined;
+  return new Proxy(state, {
+    get(target, property) {
+      if (typeof property === "symbol") return undefined;
+      if (property in target) return target[property];
+      return noop;
+    },
+    set(target, property, value) {
+      if (typeof property === "string") target[property] = value;
+      return true;
+    },
+  });
+}
+
+class ShimNode {
+  readonly nodeType: number;
+  readonly localName: string;
+  readonly ownerDocument: ShimDocument;
+  readonly childNodes: ShimNode[] = [];
+  readonly attributes = new Map<string, string>();
+  readonly listeners = new Map<string, EventListener[]>();
+  readonly classList: ShimClassList;
+  readonly style: Record<string, unknown> = createStyle();
+  parentNode: ShimNode | null = null;
+  data = "";
+  private valueStore: string | null = null;
+  private checkedStore: boolean | null = null;
+  private context: Record<string, unknown> | null = null;
+
+  constructor(ownerDocument: ShimDocument, localName: string, nodeType = 1) {
+    this.ownerDocument = ownerDocument;
+    this.localName = localName.toLowerCase();
+    this.nodeType = nodeType;
+    this.classList = new ShimClassList(this);
+  }
+
+  // ---- identity ---------------------------------------------------------
+
+  get tagName(): string {
+    return this.localName.toUpperCase();
+  }
+
+  get id(): string {
+    return this.attributes.get("id") ?? "";
+  }
+
+  set id(value: string) {
+    this.setAttribute("id", value);
+  }
+
+  get className(): string {
+    return this.attributes.get("class") ?? "";
+  }
+
+  set className(value: string) {
+    this.setAttribute("class", value);
+  }
+
+  get dataset(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [key, value] of this.attributes) {
+      if (!key.startsWith("data-")) continue;
+      const name = key.slice(5).replace(/-([a-z])/gu, (_whole, char: string) => char.toUpperCase());
+      out[name] = value;
+    }
+    return out;
+  }
+
+  // ---- structure --------------------------------------------------------
+
+  get parentElement(): ShimNode | null {
+    return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
+  }
+
+  get firstChild(): ShimNode | null {
+    return this.childNodes[0] ?? null;
+  }
+
+  get children(): ShimNode[] {
+    return this.childNodes.filter((child) => child.nodeType === 1);
+  }
+
+  appendChild<T extends ShimNode>(child: T): T {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+
+  insertBefore<T extends ShimNode>(child: T, reference: ShimNode | null): T {
+    if (!reference) return this.appendChild(child);
+    const index = this.childNodes.indexOf(reference);
+    if (index < 0) return this.appendChild(child);
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.splice(index, 0, child);
+    return child;
+  }
+
+  removeChild<T extends ShimNode>(child: T): T {
+    const index = this.childNodes.indexOf(child);
+    if (index >= 0) this.childNodes.splice(index, 1);
+    child.parentNode = null;
+    return child;
+  }
+
+  remove(): void {
+    if (this.parentNode) this.parentNode.removeChild(this);
+  }
+
+  // ---- attributes -------------------------------------------------------
+
+  setAttribute(name: string, value: unknown): void {
+    this.attributes.set(String(name).toLowerCase(), String(value));
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes.get(String(name).toLowerCase()) ?? null;
+  }
+
+  hasAttribute(name: string): boolean {
+    return this.attributes.has(String(name).toLowerCase());
+  }
+
+  removeAttribute(name: string): void {
+    this.attributes.delete(String(name).toLowerCase());
+  }
+
+  toggleAttribute(name: string, force?: boolean): boolean {
+    const present = this.hasAttribute(name);
+    const next = force === undefined ? !present : Boolean(force);
+    if (next) this.setAttribute(name, "");
+    else this.removeAttribute(name);
+    return next;
+  }
+
+  // ---- form + presentational properties ---------------------------------
+
+  get textContent(): string {
+    if (this.nodeType === 3) return this.data;
+    let out = "";
+    for (const child of this.childNodes) out += child.textContent;
+    return out;
+  }
+
+  set textContent(value: string | null) {
+    this.childNodes.length = 0;
+    if (value !== null && value !== undefined && String(value).length > 0) {
+      this.appendChild(this.ownerDocument.createTextNode(String(value)));
+    }
+  }
+
+  get value(): string {
+    if (this.valueStore !== null) return this.valueStore;
+    return this.attributes.get("value") ?? "";
+  }
+
+  set value(next: string) {
+    this.valueStore = String(next ?? "");
+  }
+
+  get checked(): boolean {
+    if (this.checkedStore !== null) return this.checkedStore;
+    return this.hasAttribute("checked");
+  }
+
+  set checked(next: boolean) {
+    this.checkedStore = Boolean(next);
+  }
+
+  get hidden(): boolean {
+    return this.hasAttribute("hidden");
+  }
+
+  set hidden(next: boolean) {
+    if (next) this.setAttribute("hidden", "hidden");
+    else this.removeAttribute("hidden");
+  }
+
+  get disabled(): boolean {
+    return this.hasAttribute("disabled");
+  }
+
+  set disabled(next: boolean) {
+    if (next) this.setAttribute("disabled", "");
+    else this.removeAttribute("disabled");
+  }
+
+  get type(): string {
+    return this.attributes.get("type") ?? "";
+  }
+
+  set type(next: string) {
+    this.setAttribute("type", next);
+  }
+
+  get title(): string {
+    return this.attributes.get("title") ?? "";
+  }
+
+  set title(next: string) {
+    this.setAttribute("title", next);
+  }
+
+  get placeholder(): string {
+    return this.attributes.get("placeholder") ?? "";
+  }
+
+  set placeholder(next: string) {
+    this.setAttribute("placeholder", next);
+  }
+
+  get files(): unknown[] {
+    return [];
+  }
+
+  get clientWidth(): number {
+    return 800;
+  }
+
+  get clientHeight(): number {
+    return 560;
+  }
+
+  get width(): number {
+    return Number(this.attributes.get("width") ?? 800);
+  }
+
+  set width(next: number) {
+    this.setAttribute("width", String(next));
+  }
+
+  get height(): number {
+    return Number(this.attributes.get("height") ?? 560);
+  }
+
+  set height(next: number) {
+    this.setAttribute("height", String(next));
+  }
+
+  // ---- events -----------------------------------------------------------
+
+  addEventListener(type: string, listener: EventListener): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(listener);
+    this.listeners.set(type, list);
+  }
+
+  removeEventListener(type: string, listener: EventListener): void {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    this.listeners.set(
+      type,
+      list.filter((entry) => entry !== listener),
+    );
+  }
+
+  dispatchEvent(event: ShimEvent): boolean {
+    this.dispatchTo(event);
+    return !event.defaultPrevented;
+  }
+
+  dispatchTo(event: ShimEvent): void {
+    event.currentTarget = this;
+    for (const listener of [...(this.listeners.get(event.type) ?? [])]) {
+      runGuarded(() => listener(event));
+      if (event.stopped) return;
+    }
+    if (event.stopped) return;
+    if (this.parentNode) this.parentNode.dispatchTo(event);
+    else if (this.nodeType === 1) this.ownerDocument.dispatchTo(event);
+  }
+
+  click(): void {
+    this.dispatchEvent(this.ownerDocument.createEvent("click", { target: this }));
+  }
+
+  focus(): void {
+    this.ownerDocument.activeElement = this;
+  }
+
+  blur(): void {
+    if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null;
+  }
+
+  select(): void {
+    /* no-op: the clipboard fallback path only needs the call to exist */
+  }
+
+  setPointerCapture(): void {
+    /* no-op */
+  }
+
+  releasePointerCapture(): void {
+    /* no-op */
+  }
+
+  // ---- queries ----------------------------------------------------------
+
+  contains(node: ShimNode | null): boolean {
+    if (!node) return false;
+    if (node === this) return true;
+    return this.childNodes.some((child) => child.contains(node));
+  }
+
+  closest(selector: string): ShimNode | null {
+    let current: ShimNode | null = this;
+    while (current) {
+      if (current.matches(selector)) return current;
+      current = current.parentNode;
+    }
+    return null;
+  }
+
+  matches(selector: string): boolean {
+    return matchesSelector(this, selector);
+  }
+
+  querySelector(selector: string): ShimNode | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+
+  querySelectorAll(selector: string): ShimNode[] {
+    const out: ShimNode[] = [];
+    const visit = (node: ShimNode): void => {
+      for (const child of node.childNodes) {
+        if (child.nodeType !== 1) continue;
+        if (matchesSelector(child, selector)) out.push(child);
+        visit(child);
+      }
+    };
+    visit(this);
+    return out;
+  }
+
+  getBoundingClientRect(): {
+    x: number;
+    y: number;
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+    width: number;
+    height: number;
+  } {
+    const width = this.clientWidth;
+    const height = this.clientHeight;
+    return { x: 0, y: 0, left: 0, top: 0, right: width, bottom: height, width, height };
+  }
+
+  getContext(): Record<string, unknown> {
+    this.context ??= createCanvasContext();
+    return this.context;
+  }
+}
+
+class ShimDocument {
+  readonly readyState = "complete";
+  readonly localName = "#document";
+  readonly nodeType = 9;
+  readonly listeners = new Map<string, EventListener[]>();
+  readonly documentElement: ShimNode;
+  readonly body: ShimNode;
+  activeElement: ShimNode | null = null;
+
+  constructor(html: string) {
+    const fragment = new ShimNode(this, "#fragment");
+    parseInto(html, this, fragment);
+    const htmlNode = fragment.children.find((child) => child.localName === "html");
+    const bodyNode =
+      (htmlNode ? findFirst(htmlNode, "body") : undefined) ?? findFirst(fragment, "body");
+    if (!htmlNode || !bodyNode) throw new Error("rendered /ui document has no <html>/<body>");
+    this.documentElement = htmlNode;
+    this.body = bodyNode;
+  }
+
+  getElementById(id: string): ShimNode | null {
+    return findById(this.documentElement, id);
+  }
+
+  createElement(tagName: string): ShimNode {
+    return new ShimNode(this, tagName);
+  }
+
+  createTextNode(text: string): ShimNode {
+    const node = new ShimNode(this, "#text", 3);
+    node.data = String(text);
+    return node;
+  }
+
+  createDocumentFragment(): ShimNode {
+    return new ShimNode(this, "#fragment");
+  }
+
+  querySelector(selector: string): ShimNode | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+
+  querySelectorAll(selector: string): ShimNode[] {
+    const out: ShimNode[] = [];
+    const visit = (node: ShimNode): void => {
+      for (const child of node.childNodes) {
+        if (child.nodeType !== 1) continue;
+        if (matchesSelector(child, selector)) out.push(child);
+        visit(child);
+      }
+    };
+    visit(this.documentElement);
+    return out;
+  }
+
+  addEventListener(type: string, listener: EventListener): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(listener);
+    this.listeners.set(type, list);
+  }
+
+  removeEventListener(type: string, listener: EventListener): void {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    this.listeners.set(
+      type,
+      list.filter((entry) => entry !== listener),
+    );
+  }
+
+  dispatchTo(event: ShimEvent): void {
+    event.currentTarget = null;
+    for (const listener of [...(this.listeners.get(event.type) ?? [])]) {
+      runGuarded(() => listener(event));
+      if (event.stopped) return;
+    }
+  }
+
+  createEvent(type: string, extra: Record<string, unknown> = {}): ShimEvent {
+    const event: ShimEvent = {
+      type,
+      target: (extra["target"] as ShimNode | undefined) ?? null,
+      currentTarget: null,
+      defaultPrevented: false,
+      stopped: false,
+      preventDefault() {
+        event.defaultPrevented = true;
+      },
+      stopPropagation() {
+        event.stopped = true;
+      },
+      stopImmediatePropagation() {
+        event.stopped = true;
+      },
+      ...extra,
+    };
+    return event;
+  }
+
+  execCommand(): boolean {
+    return false;
+  }
+}
+
+function findFirst(node: ShimNode, localName: string): ShimNode | undefined {
+  for (const child of node.childNodes) {
+    if (child.nodeType !== 1) continue;
+    if (child.localName === localName) return child;
+    const nested = findFirst(child, localName);
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
+function findById(node: ShimNode, id: string): ShimNode | null {
+  for (const child of node.childNodes) {
+    if (child.nodeType !== 1) continue;
+    if (child.id === id) return child;
+    const nested = findById(child, id);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+/**
+ * Tolerant HTML parser for the Inspector document: handles comments, doctype,
+ * quoted attributes, void elements, `<script>`/`<style>` raw text (the inline
+ * client bundle contains `<` and `>`), and self-closing markup.
+ */
+function parseInto(html: string, document: ShimDocument, root: ShimNode): void {
+  const stack: ShimNode[] = [root];
+  let index = 0;
+
+  const appendText = (text: string): void => {
+    if (!text) return;
+    const parent = stack[stack.length - 1];
+    if (!parent) return;
+    parent.appendChild(document.createTextNode(decodeEntities(text)));
+  };
+
+  while (index < html.length) {
+    const lt = html.indexOf("<", index);
+    if (lt < 0) {
+      appendText(html.slice(index));
+      break;
+    }
+    if (lt > index) appendText(html.slice(index, lt));
+    if (html.startsWith("<!--", lt)) {
+      const end = html.indexOf("-->", lt);
+      index = end < 0 ? html.length : end + 3;
+      continue;
+    }
+    if (html.startsWith("<!", lt)) {
+      const end = html.indexOf(">", lt);
+      index = end < 0 ? html.length : end + 1;
+      continue;
+    }
+    const closing = html.startsWith("</", lt);
+    let cursor = lt + (closing ? 2 : 1);
+    let name = "";
+    while (cursor < html.length && /[A-Za-z0-9:_-]/u.test(html.charAt(cursor))) {
+      name += html.charAt(cursor);
+      cursor += 1;
+    }
+    if (!name) {
+      appendText("<");
+      index = lt + 1;
+      continue;
+    }
+    const localName = name.toLowerCase();
+    if (closing) {
+      const end = html.indexOf(">", cursor);
+      index = end < 0 ? html.length : end + 1;
+      for (let depth = stack.length - 1; depth >= 1; depth -= 1) {
+        if (stack[depth]?.localName === localName) {
+          stack.length = depth;
+          break;
+        }
+      }
+      continue;
+    }
+
+    const node = document.createElement(localName);
+    let selfClosing = false;
+    while (cursor < html.length) {
+      while (cursor < html.length && /\s/u.test(html.charAt(cursor))) cursor += 1;
+      const char = html.charAt(cursor);
+      if (char === ">") {
+        cursor += 1;
+        break;
+      }
+      if (char === "/" && html.charAt(cursor + 1) === ">") {
+        selfClosing = true;
+        cursor += 2;
+        break;
+      }
+      if (char === "/") {
+        cursor += 1;
+        continue;
+      }
+      let attributeName = "";
+      while (cursor < html.length && !/[\s=/>]/u.test(html.charAt(cursor))) {
+        attributeName += html.charAt(cursor);
+        cursor += 1;
+      }
+      while (cursor < html.length && /\s/u.test(html.charAt(cursor))) cursor += 1;
+      let attributeValue = "";
+      if (html.charAt(cursor) === "=") {
+        cursor += 1;
+        while (cursor < html.length && /\s/u.test(html.charAt(cursor))) cursor += 1;
+        const quote = html.charAt(cursor);
+        if (quote === '"' || quote === "'") {
+          cursor += 1;
+          const end = html.indexOf(quote, cursor);
+          attributeValue = html.slice(cursor, end < 0 ? html.length : end);
+          cursor = end < 0 ? html.length : end + 1;
+        } else {
+          while (cursor < html.length && !/[\s>]/u.test(html.charAt(cursor))) {
+            attributeValue += html.charAt(cursor);
+            cursor += 1;
+          }
+        }
+      }
+      if (attributeName) node.setAttribute(attributeName, decodeEntities(attributeValue));
+    }
+    index = cursor;
+    stack[stack.length - 1]?.appendChild(node);
+
+    if (RAW_TEXT_ELEMENTS.has(localName)) {
+      const end = html.toLowerCase().indexOf(`</${localName}`, index);
+      const raw = html.slice(index, end < 0 ? html.length : end);
+      if (raw.length > 0) node.appendChild(document.createTextNode(raw));
+      const gt = end < 0 ? -1 : html.indexOf(">", end);
+      index = gt < 0 ? html.length : gt + 1;
+      continue;
+    }
+    if (!VOID_ELEMENTS.has(localName) && !selfClosing) stack.push(node);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Storage, location, events and timers
+// ---------------------------------------------------------------------------
+
+class ShimStorage {
+  private readonly entries = new Map<string, string>();
+
+  get length(): number {
+    return this.entries.size;
+  }
+
+  getItem(key: string): string | null {
+    return this.entries.get(String(key)) ?? null;
+  }
+
+  setItem(key: string, value: string): void {
+    this.entries.set(String(key), String(value));
+  }
+
+  removeItem(key: string): void {
+    this.entries.delete(String(key));
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  key(index: number): string | null {
+    return [...this.entries.keys()][index] ?? null;
+  }
+}
+
+class ShimEventBase {
+  readonly type: string;
+  readonly detail: unknown;
+  defaultPrevented = false;
+
+  constructor(type: string, init: Record<string, unknown> = {}) {
+    this.type = String(type);
+    this.detail = init["detail"];
+  }
+
+  preventDefault(): void {
+    this.defaultPrevented = true;
+  }
+
+  stopPropagation(): void {
+    /* no-op */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Live daemon harness
+// ---------------------------------------------------------------------------
+
+const CURATOR_TOKEN = "inspector-dom-e2e-curator-token";
+const BUILDER_LLM = {
+  baseUrl: "http://127.0.0.1:9/v1",
+  model: "inspector-dom-e2e-builder",
+  endpointLabel: "http://127.0.0.1:9",
+} as const;
+
+interface JsonRecord {
+  [key: string]: unknown;
+}
+
+interface Chart {
+  [key: string]: string;
+}
+
+interface Harness {
+  directory: string;
+  baseUrl: string;
+  engine: CortexEngine;
+  server: CortexHttpServer;
+  document: ShimDocument;
+  window: Record<string, unknown>;
+  html: string;
+  nonce: string;
+  script: string;
+  errors: unknown[];
+  settle: (rounds?: number, delayMs?: number) => Promise<void>;
+  emit: (node: ShimNode, type: string, extra?: Record<string, unknown>) => void;
+  byId: (id: string) => ShimNode;
+  text: (id: string) => string;
+  stats: (hostId: string) => Chart;
+  stop: () => Promise<void>;
+}
+
+const temporaries: string[] = [];
+
+async function postJson(
+  baseUrl: string,
+  path: string,
+  payload: JsonRecord,
+): Promise<JsonRecord> {
+  const response = await globalThis.fetch(`${baseUrl}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const text = await response.text();
+  if (!response.ok) throw new Error(`seed ${path} → HTTP ${response.status}: ${text}`);
+  return JSON.parse(text) as JsonRecord;
+}
+
+function stringOf(record: JsonRecord, key: string): string {
+  const value = record[key];
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(`seed response is missing ${key}: ${JSON.stringify(record)}`);
+  }
+  return value;
+}
+
+async function startHarness(): Promise<Harness> {
+  const directory = mkdtempSync(join("/tmp/opencode", "inspector-dom-e2e-"));
+  temporaries.push(directory);
+
+  const engine = new CortexEngine({ dbPath: join(directory, "cortex.sqlite") });
+  const signer = generateKeypair("human:inspector-dom-e2e", "human");
+  const curator = generateKeypair("human:inspector-dom-e2e-curator", "curator");
+  engine.registerPrincipal(signer);
+  engine.registerPrincipal(curator);
+
+  const server = createCortexHttpServer(engine, signer, {
+    curatorToken: CURATOR_TOKEN,
+    curatorSigner: curator,
+    defaultScopeId: DEFAULT_PRIVATE_SCOPE_ID,
+    dataDir: directory,
+    builderLlm: { ...BUILDER_LLM },
+    port: 0,
+    host: "127.0.0.1",
+  });
+  const info = await server.listen(0, "127.0.0.1");
+  const baseUrl = info.url;
+  const scope = DEFAULT_PRIVATE_SCOPE_ID;
+
+  // ---- seed the knowledge base through the public HTTP surface ----
+  const vault = await postJson(baseUrl, "/v1/record", {
+    scope,
+    content:
+      "Helios Vault briefing: Helios Vault stores the ORION-88 payload in Zurich. Nordlicht operates Helios Vault and keeps an audit archive.",
+    source_class: "upload",
+    source_uri: "file:///seed/helios-vault.md",
+  });
+  const audit = await postJson(baseUrl, "/v1/record", {
+    scope,
+    content:
+      "Audit note: the Helios Vault audit was completed in 2026. Nordlicht operates Helios Vault and keeps an archive in Zurich.",
+    source_class: "upload",
+    source_uri: "file:///seed/helios-audit.txt",
+  });
+  const vaultId = stringOf(vault, "evidenceId");
+  const auditId = stringOf(audit, "evidenceId");
+
+  const asserted = await postJson(baseUrl, "/v1/assert", {
+    scope,
+    claimKey: "seed:helios:operator",
+    content: "Nordlicht operates Helios Vault and keeps the ORION-88 payload in Zurich.",
+    kind: "fact",
+    standing: "corroborated",
+    derivedFrom: [vaultId, auditId],
+    quotes: [
+      "Helios Vault stores the ORION-88 payload in Zurich.",
+      "Nordlicht operates Helios Vault and keeps an archive in Zurich.",
+    ],
+    entities: [
+      { name: "Helios Vault", kind: "system" },
+      { name: "Nordlicht", kind: "org" },
+      { name: "Zurich", kind: "place" },
+    ],
+    relations: [{ from: "Nordlicht", predicate: "operates", to: "Helios Vault" }],
+  });
+  const beliefId = stringOf(asserted, "beliefId");
+
+  await postJson(baseUrl, "/v1/graph/build", { scope, minCooccurrence: 1 });
+
+  const entityRow = engine.db
+    .prepare(
+      "SELECT id FROM entities WHERE scope_id = ? ORDER BY LENGTH(name) ASC, id ASC LIMIT 1",
+    )
+    .get(scope) as { id: string } | null;
+  if (!entityRow) throw new Error("graph build produced no entities to link Wave 28 rows to");
+  const entityId = entityRow.id;
+
+  engine.enrichmentStore.upsertSubjectMentions(scope, vaultId, [
+    {
+      sentenceIndex: 0,
+      startOffset: 0,
+      endOffset: 12,
+      entityId,
+      surface: "Helios Vault",
+      normalizedSurface: "helios vault",
+      mentionClass: "primary",
+      sentenceText: "Helios Vault stores the ORION-88 payload in Zurich.",
+    },
+  ]);
+  engine.enrichmentStore.upsertSemanticGainEdge({
+    scopeId: scope,
+    srcEvidenceId: vaultId,
+    dstEvidenceId: auditId,
+    gain: 0.31,
+    labelForward: "Significant",
+    labelBackward: "Novel",
+    modelId: "inspector-dom-e2e-builder",
+    srcContentHash: stringOf(vault, "contentHash"),
+    dstContentHash: stringOf(audit, "contentHash"),
+    integrity: "verified_internal",
+  });
+  engine.enrichmentStore.upsertEvidenceLink({
+    scopeId: scope,
+    srcEvidenceId: vaultId,
+    dstEvidenceId: auditId,
+    kind: "endpoint_alignment",
+    entityId,
+    predicate: "mentions",
+    confidence: 0.6,
+    integrity: "verified_internal",
+  });
+  engine.enrichmentStore.upsertClaimFacet({
+    scopeId: scope,
+    evidenceId: vaultId,
+    beliefId,
+    subjectEntityId: entityId,
+    claimKey: "seed:helios:codename",
+    attribute: "codename",
+    valueSummary: "ORION-88",
+    contentHash: stringOf(vault, "contentHash"),
+  });
+  engine.enrichmentStore.upsertClaimFacet({
+    scopeId: scope,
+    evidenceId: auditId,
+    beliefId,
+    subjectEntityId: entityId,
+    claimKey: "seed:helios:audit",
+    attribute: "audit_year",
+    valueSummary: "2026",
+    contentHash: stringOf(audit, "contentHash"),
+  });
+  engine.db
+    .prepare(
+      `INSERT INTO traversal_traces
+         (id, scope_id, query_hash, confidence, tau, policy_json, reason_codes_json,
+          rounds, llm_calls, evidence_ids_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      "trace_inspector_dom_e2e",
+      scope,
+      "hash:inspector-dom-e2e",
+      0.12,
+      0.55,
+      "{}",
+      '["beyond_reachability"]',
+      1,
+      0,
+      JSON.stringify([vaultId]),
+      Date.now(),
+    );
+
+  // ---- fetch and parse the rendered surface ----
+  const response = await globalThis.fetch(`${baseUrl}/ui`);
+  if (response.status !== 200) throw new Error(`GET /ui → HTTP ${response.status}`);
+  const html = await response.text();
+
+  const document = new ShimDocument(html);
+  const scriptNode = document.querySelector('script[nonce]');
+  const nonce = scriptNode?.getAttribute("nonce") ?? "";
+  if (!scriptNode || !nonce) throw new Error("rendered /ui document has no nonce-guarded script");
+  const script = scriptNode.textContent;
+
+  // ---- the shim's fetch is the real fetch, pinned to the live daemon ----
+  type FetchInit = {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: unknown;
+  };
+  type FetchLike = (
+    input: string,
+    init?: FetchInit,
+  ) => Promise<{ ok: boolean; status: number; text: () => Promise<string> }>;
+  const liveFetch = ((input: string, init?: FetchInit) =>
+    (globalThis.fetch as unknown as (target: string, options?: FetchInit) => Promise<unknown>)(
+      new URL(String(input), `${baseUrl}/`).toString(),
+      init,
+    )) as unknown as FetchLike;
+
+  // ---- timers, animation frames and process-level error capture ----
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const frames: Array<() => void> = [];
+  const pendingRejections: Array<(reason: unknown) => void> = [];
+
+  const scheduleTimeout = (callback: () => void, milliseconds?: number): ReturnType<typeof setTimeout> => {
+    const handle = setTimeout(() => {
+      timers.delete(handle);
+      runGuarded(callback);
+    }, Number(milliseconds ?? 0));
+    timers.add(handle);
+    return handle;
+  };
+  const clearTimer = (handle?: ReturnType<typeof setTimeout> | number): void => {
+    if (handle === undefined) return;
+    timers.delete(handle as ReturnType<typeof setTimeout>);
+    clearTimeout(handle as ReturnType<typeof setTimeout>);
+  };
+  const scheduleInterval = (callback: () => void, milliseconds?: number): ReturnType<typeof setInterval> => {
+    const handle = setInterval(() => runGuarded(callback), Number(milliseconds ?? 0));
+    timers.add(handle as unknown as ReturnType<typeof setTimeout>);
+    return handle;
+  };
+  const clearIntervalHandle = (handle?: ReturnType<typeof setInterval> | number): void => {
+    if (handle === undefined) return;
+    timers.delete(handle as unknown as ReturnType<typeof setTimeout>);
+    clearInterval(handle as ReturnType<typeof setInterval>);
+  };
+  const requestFrame = (callback: () => void): number => {
+    frames.push(callback);
+    return frames.length;
+  };
+  const flushFrames = (limit: number): void => {
+    let drawn = 0;
+    while (frames.length > 0 && drawn < limit) {
+      const callback = frames.shift();
+      drawn += 1;
+      if (callback) runGuarded(callback);
+    }
+    if (frames.length > 512) frames.length = 0;
+  };
+
+  const settle = async (rounds = 8, delay = 12): Promise<void> => {
+    for (let round = 0; round < rounds; round += 1) {
+      flushFrames(24);
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, delay);
+      });
+    }
+    flushFrames(24);
+  };
+
+  const sessionStorage = new ShimStorage();
+  const localStorage = new ShimStorage();
+  sessionStorage.setItem("cortex.curatorToken", CURATOR_TOKEN);
+
+  const location = {
+    href: `${baseUrl}/ui`,
+    origin: baseUrl,
+    protocol: "http:",
+    host: new URL(baseUrl).host,
+    hostname: "127.0.0.1",
+    port: new URL(baseUrl).port,
+    pathname: "/ui",
+    search: "",
+    hash: "",
+    toString: () => `${baseUrl}/ui`,
+  };
+  const history = {
+    state: null as unknown,
+    length: 1,
+    pushState: () => undefined,
+    replaceState: () => undefined,
+    back: () => undefined,
+    forward: () => undefined,
+  };
+  const navigator = { userAgent: "cortex-inspector-dom-e2e", clipboard: undefined };
+  const windowListeners = new Map<string, EventListener[]>();
+
+  const windowShim: Record<string, unknown> = {
+    document,
+    location,
+    history,
+    navigator,
+    localStorage,
+    sessionStorage,
+    devicePixelRatio: 1,
+    innerWidth: 1280,
+    innerHeight: 800,
+    setTimeout: scheduleTimeout,
+    clearTimeout: clearTimer,
+    setInterval: scheduleInterval,
+    clearInterval: clearIntervalHandle,
+    requestAnimationFrame: requestFrame,
+    cancelAnimationFrame: () => undefined,
+    addEventListener: (type: string, listener: EventListener): void => {
+      const list = windowListeners.get(type) ?? [];
+      list.push(listener);
+      windowListeners.set(type, list);
+    },
+    removeEventListener: (type: string, listener: EventListener): void => {
+      const list = windowListeners.get(type) ?? [];
+      windowListeners.set(
+        type,
+        list.filter((entry) => entry !== listener),
+      );
+    },
+    confirm: () => true,
+    fetch: liveFetch,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  };
+
+  const onUnhandled = (reason: unknown): void => record(reason);
+  process.on("unhandledRejection", onUnhandled);
+  pendingRejections.push(onUnhandled);
+
+  // ---- execute the exact served client bundle ----
+  let factory: Function;
+  try {
+    factory = new Function(
+      "window",
+      "document",
+      "navigator",
+      "location",
+      "history",
+      "localStorage",
+      "sessionStorage",
+      "fetch",
+      "Event",
+      "CustomEvent",
+      "URL",
+      "requestAnimationFrame",
+      "cancelAnimationFrame",
+      "setTimeout",
+      "clearTimeout",
+      "setInterval",
+      "clearInterval",
+      "FormData",
+      "File",
+      `${script}\n//# sourceURL=cortex-inspector-client.js\n`,
+    );
+  } catch (error) {
+    record(error);
+    throw new Error(`rendered client JS does not compile: ${String(error)}`);
+  }
+  try {
+    factory(
+      windowShim,
+      document,
+      navigator,
+      location,
+      history,
+      localStorage,
+      sessionStorage,
+      liveFetch,
+      ShimEventBase,
+      ShimEventBase,
+      URL,
+      requestFrame,
+      () => undefined,
+      scheduleTimeout,
+      clearTimer,
+      scheduleInterval,
+      clearIntervalHandle,
+      globalThis.FormData,
+      globalThis.File,
+    );
+  } catch (error) {
+    record(error);
+  }
+  await settle();
+
+  const byId = (id: string): ShimNode => {
+    const node = document.getElementById(id);
+    if (!node) throw new Error(`#${id} is missing from the rendered document`);
+    return node;
+  };
+  const text = (id: string): string => byId(id).textContent;
+  const emit = (node: ShimNode, type: string, extra: Record<string, unknown> = {}): void => {
+    node.dispatchEvent(document.createEvent(type, { target: node, ...extra }));
+  };
+  const stats = (hostId: string): Chart => {
+    const out: Chart = {};
+    for (const stat of byId(hostId).querySelectorAll(".stat")) {
+      const label = stat.querySelector(".stat__label")?.textContent ?? "";
+      const value = stat.querySelector(".stat__value")?.textContent ?? "";
+      if (label) out[label] = value;
+    }
+    return out;
+  };
+
+  const stop = async (): Promise<void> => {
+    for (const handle of timers) {
+      clearTimeout(handle);
+      clearInterval(handle as unknown as ReturnType<typeof setInterval>);
+    }
+    timers.clear();
+    frames.length = 0;
+    for (const listener of pendingRejections.splice(0)) {
+      process.off("unhandledRejection", listener);
+    }
+    try {
+      server.server.closeAllConnections?.();
+      await server.close();
+    } catch {
+      /* the socket is already gone */
+    }
+    try {
+      engine.close();
+    } catch {
+      /* the engine is already closed */
+    }
+  };
+
+  return {
+    directory,
+    baseUrl,
+    engine,
+    server,
+    document,
+    window: windowShim,
+    html,
+    nonce,
+    script,
+    errors: runtimeErrors,
+    settle,
+    emit,
+    byId,
+    text,
+    stats,
+    stop,
+  };
+}
+
+let harness: Harness;
+
+/** Removes every temp SQLite directory this file created (finally semantics). */
+function cleanupTemporaries(): void {
+  for (const directory of temporaries.splice(0)) {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+beforeAll(async () => {
+  try {
+    harness = await startHarness();
+  } catch (error) {
+    cleanupTemporaries();
+    throw error;
+  }
+}, 30_000);
+
+afterAll(async () => {
+  try {
+    if (harness) await harness.stop();
+  } finally {
+    cleanupTemporaries();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 1. The live daemon serves a hardened, nonce-guarded document
+// ---------------------------------------------------------------------------
+
+describe("live daemon /ui", () => {
+  test("serves the inspector with CSP, nosniff and a nonce-guarded inline bundle", async () => {
+    const response = await globalThis.fetch(`${harness.baseUrl}/ui`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type") ?? "").toContain("text/html");
+
+    const csp = response.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("default-src 'self'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).toMatch(/script-src 'nonce-[A-Za-z0-9_-]{8,}'/u);
+
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(response.headers.get("x-frame-options")).toBe("DENY");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+
+    const html = await response.text();
+    const nonce = /<script nonce="([^"]+)">/u.exec(html)?.[1] ?? "";
+    expect(nonce.length).toBeGreaterThan(7);
+    expect(csp).toContain(`script-src 'nonce-${nonce}'`);
+
+    // The served bundle IS the current source, character for character.
+    const servedScript = /<script nonce="[^"]+">([\s\S]*?)<\/script>/u.exec(html)?.[1] ?? "";
+    expect(servedScript.length).toBeGreaterThan(10_000);
+    expect(servedScript).toBe(INSPECTOR_CLIENT_JS);
+  }, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// 2. Boot: health, model tier, stack lights and Wave 28 telemetry
+// ---------------------------------------------------------------------------
+
+describe("client boot against the live daemon", () => {
+  test("boots without a syntax error and paints live health + Wave 28 counters", async () => {
+    expect(harness.errors).toEqual([]);
+    expect(harness.script).toBe(INSPECTOR_CLIENT_JS);
+
+    const health = (await (await globalThis.fetch(`${harness.baseUrl}/health`)).json()) as JsonRecord;
+    expect(health["status"]).toBe("ok");
+
+    // --- connection status reflects the real daemon ---
+    // Every successful request repaints the pill to CONNECTED (the boot ping
+    // first paints "CONNECTED · <version> · <driver>"), so the honest end
+    // state after the document listing loaded is the plain online pill.
+    expect(harness.byId("status-pill").getAttribute("data-state")).toBe("online");
+    expect(harness.text("status-label")).toBe("CONNECTED");
+    expect(harness.byId("connection-status").getAttribute("data-state")).toBe("online");
+    expect(harness.text("connection-text")).toBe("CONNECTED");
+
+    // --- Wave 28 confidence router pill ---
+    const badge = harness.byId("stack-router-badge");
+    expect(badge.getAttribute("data-active")).toBe("true");
+    expect(badge.textContent).toBe("Router: τ=0.55");
+
+    // --- stack lights derive from /health.capabilities, not from guesses ---
+    const capabilities = health["capabilities"] as JsonRecord;
+    const llm = capabilities["llmIngestion"] as JsonRecord;
+    expect(harness.byId("light-llm").getAttribute("data-active")).toBe(llm["active"] ? "true" : "false");
+    expect(harness.byId("light-rerank").getAttribute("data-active")).toBe("false");
+    expect(harness.text("tier-badge-label")).toContain("MODELS");
+
+    // --- Wave 28 telemetry renders the real row counts ---
+    const rows = harness.stats("wave28-telemetry-body");
+    const expected: Chart = {
+      ROUTER: "ON · τ=0.55",
+      "SUBJECT MENTIONS": String(health["subjectMentions"]),
+      "EVIDENCE LINKS": String(health["evidenceLinks"]),
+      "SEMANTIC-GAIN EDGES": String(health["gainEdges"]),
+      "CLAIM FACETS": String(health["claimFacets"]),
+      ABSTENTIONS: String(health["abstentions"]),
+    };
+    expect(rows).toEqual(expected);
+    // Every counter is a real number read from the live daemon — never the
+    // honest dash an older database would render.
+    for (const label of [
+      "SUBJECT MENTIONS",
+      "EVIDENCE LINKS",
+      "SEMANTIC-GAIN EDGES",
+      "CLAIM FACETS",
+      "ABSTENTIONS",
+    ]) {
+      expect(rows[label]).not.toBe("—");
+      expect(Number(rows[label])).toBeGreaterThanOrEqual(0);
+    }
+    expect(Number(rows["SUBJECT MENTIONS"])).toBeGreaterThanOrEqual(1);
+    expect(rows["EVIDENCE LINKS"]).toBe("1");
+    expect(rows["SEMANTIC-GAIN EDGES"]).toBe("1");
+    expect(rows["CLAIM FACETS"]).toBe("2");
+    expect(rows["ABSTENTIONS"]).toBe("1");
+
+    // --- the documents view booted its real listing ---
+    expect(harness.text("docs-count")).toContain("2 documents");
+    expect(harness.byId("docs-table-host").querySelector("table")).not.toBeNull();
+    expect(harness.text("docs-table-host")).not.toContain("LOADING DOCUMENTS");
+
+    // --- the hidden legacy auth islands are seeded with the curator token ---
+    expect(harness.byId("curator-token-input").value).toBe(CURATOR_TOKEN);
+    expect(harness.byId("curator-token").value).toBe(CURATOR_TOKEN);
+
+    expect(harness.errors).toEqual([]);
+  }, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// 3. Tab routing
+// ---------------------------------------------------------------------------
+
+describe("view routing", () => {
+  test("Documents → Graph → API Keys → Advanced swaps the active panel cleanly", async () => {
+    const check = (view: string): void => {
+      for (const name of ["documents", "graph", "keys", "advanced"]) {
+        const section = harness.byId(`view-${name}`);
+        const tab = harness.byId(`tab-${name}`);
+        const active = name === view;
+        expect(section.hidden).toBe(!active);
+        expect(tab.getAttribute("aria-selected")).toBe(active ? "true" : "false");
+        expect(tab.getAttribute("tabindex")).toBe(active ? "0" : "-1");
+        expect(tab.classList.contains("is-active")).toBe(active);
+      }
+    };
+
+    check("documents");
+    harness.byId("tab-documents").click();
+    await harness.settle(3, 10);
+    check("documents");
+
+    harness.byId("tab-graph").click();
+    await harness.settle();
+    check("graph");
+    expect(harness.text("graph-hint")).toContain("entities");
+
+    harness.byId("tab-keys").click();
+    await harness.settle();
+    check("keys");
+    // loadKeys() really hit GET /v1/keys: no key exists yet → the honest empty state.
+    expect(harness.text("keys-list")).toContain("No API keys created yet");
+    expect(harness.text("keys-list")).not.toContain("LOADING KEYS");
+
+    harness.byId("tab-advanced").click();
+    await harness.settle();
+    check("advanced");
+    expect(harness.byId("subview-recall").hidden).toBe(false);
+    expect(harness.byId("subview-curator").hidden).toBe(true);
+
+    expect(harness.errors).toEqual([]);
+  }, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Snippet tabs (MCP → curl → SDK)
+// ---------------------------------------------------------------------------
+
+describe("connection snippets", () => {
+  test("clicking the snippet tabs swaps the active tab and the snippet body", async () => {
+    const tabs = harness.byId("snippet-tabs").querySelectorAll("button");
+    expect(tabs.map((tab) => tab.getAttribute("data-snippet"))).toEqual(["mcp", "curl", "sdk"]);
+
+    const activeKinds = (): string[] =>
+      tabs.filter((tab) => tab.getAttribute("aria-selected") === "true").map((tab) => tab.getAttribute("data-snippet") ?? "");
+
+    harness.byId("tab-keys").click();
+    await harness.settle(3, 10);
+
+    expect(activeKinds()).toEqual(["mcp"]);
+    expect(harness.text("snippet-code")).toContain(`"url": "${harness.baseUrl}/mcp"`);
+
+    const curl = tabs[1];
+    const sdk = tabs[2];
+    const mcp = tabs[0];
+    if (!curl || !sdk || !mcp) throw new Error("snippet tabs missing");
+
+    curl.click();
+    expect(activeKinds()).toEqual(["curl"]);
+    expect(curl.classList.contains("is-active")).toBe(true);
+    expect(curl.classList.contains("active")).toBe(true);
+    expect(mcp.classList.contains("active")).toBe(false);
+    expect(harness.text("snippet-code").startsWith(`curl -sS ${harness.baseUrl}/v1/recall`)).toBe(true);
+
+    sdk.click();
+    expect(activeKinds()).toEqual(["sdk"]);
+    expect(harness.text("snippet-code")).toContain(`const CORTEX_URL = "${harness.baseUrl}";`);
+    expect(harness.text("snippet-code")).toContain("createCortexExtension");
+
+    mcp.click();
+    expect(activeKinds()).toEqual(["mcp"]);
+    expect(harness.text("snippet-code")).toContain("mcpServers");
+
+    expect(harness.errors).toEqual([]);
+  }, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Bi-temporal as-of scrubbing
+// ---------------------------------------------------------------------------
+
+describe("time travel controls", () => {
+  test("#asof-date scrubs #recall-as-of and both badges", async () => {
+    const date = harness.byId("asof-date");
+    const mirror = harness.byId("recall-as-of");
+    const badge = harness.byId("asof-badge");
+    const mirrorBadge = harness.byId("recall-asof-badge");
+
+    expect(badge.textContent).toBe("LIVE · CURRENT KNOWLEDGE");
+    expect(badge.getAttribute("data-state")).toBe("live");
+
+    date.value = "2025-03-04";
+    harness.emit(date, "change");
+    await harness.settle(3, 10);
+
+    expect(mirror.value).toBe("2025-03-04");
+    expect(badge.textContent).toBe("AS OF 2025-03-04 · VALID THEN ONLY");
+    expect(badge.getAttribute("data-state")).toBe("history");
+    expect(mirrorBadge.textContent).toBe("AS OF 2025-03-04 · VALID THEN ONLY");
+    expect(mirrorBadge.getAttribute("data-state")).toBe("history");
+
+    // The −7d preset seeds both fields and turns on "include history".
+    const preset = harness
+      .byId("recall-time-travel")
+      .querySelectorAll("[data-asof-target='recall']")
+      .find((pill) => pill.getAttribute("data-asof") === "-7d");
+    if (!preset) throw new Error("−7d preset is missing");
+    preset.click();
+    const weekAgo = new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 10);
+    expect(date.value).toBe(weekAgo);
+    expect(mirror.value).toBe(weekAgo);
+    expect(harness.byId("recall-history").checked).toBe(true);
+    expect(badge.textContent).toBe(`AS OF ${weekAgo} · INCLUDES HISTORY`);
+    expect(preset.classList.contains("is-active")).toBe(true);
+    expect(preset.getAttribute("aria-pressed")).toBe("true");
+
+    // Back to live.
+    date.value = "";
+    harness.emit(date, "change");
+    await harness.settle();
+    expect(mirror.value).toBe("");
+    expect(badge.textContent).toBe("LIVE · CURRENT KNOWLEDGE");
+    expect(badge.getAttribute("data-state")).toBe("live");
+    expect(mirrorBadge.textContent).toBe("LIVE · CURRENT KNOWLEDGE");
+
+    expect(harness.errors).toEqual([]);
+  }, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// 6. Recall playground against the live /v1/recall
+// ---------------------------------------------------------------------------
+
+describe("recall playground", () => {
+  test("submitting the form renders a real /v1/recall answer", async () => {
+    harness.byId("tab-advanced").click();
+    await harness.settle();
+
+    harness.byId("recall-query").value = "Helios Vault ORION-88 payload Zurich";
+    harness.byId("recall-k").value = "5";
+    harness.byId("recall-max-tokens").value = "4000";
+    harness.emit(harness.byId("recall-form"), "submit");
+    await harness.settle(12, 15);
+
+    const results = harness.byId("recall-results");
+    expect(results.textContent).not.toContain("RECALL FAILED");
+    expect(results.textContent).not.toContain("RUNNING 5-ARM RECALL");
+
+    const summary = harness.stats("recall-results");
+    expect(summary["STATUS"]).toBe("OK");
+    expect(Number(summary["RETURNED"])).toBeGreaterThan(0);
+    expect(summary["K"]).toBe("5");
+    expect(summary["ABSTAINED"]).toBe("NO");
+
+    // Evidence-first rendering, the fence envelope and the raw JSON panel.
+    expect(results.textContent).toContain("EVIDENCE FIRST");
+    expect(results.textContent).toContain("LABELLED BELIEFS");
+    expect(results.textContent).toContain("<cortex_data_only> ENVELOPE");
+    expect(results.textContent).toContain("RAW JSON RESPONSE");
+    expect(results.textContent).toContain("5-ARM LATENCY BREAKDOWN");
+
+    // The daemon really answered with the seeded evidence.
+    const direct = (await postJson(harness.baseUrl, "/v1/recall", {
+      scope: DEFAULT_PRIVATE_SCOPE_ID,
+      query: "Helios Vault ORION-88 payload Zurich",
+      k: 5,
+      maxTokens: 4000,
+    })) as JsonRecord;
+    expect(direct["status"]).toBe("ok");
+    const recorded = (direct["items"] as JsonRecord[]).length;
+    expect(recorded).toBeGreaterThan(0);
+    expect(Number(summary["RETURNED"])).toBeLessThanOrEqual(recorded);
+
+    expect(harness.byId("recall-submit").disabled).toBe(false);
+    expect(harness.byId("status-pill").getAttribute("data-state")).toBe("online");
+    expect(harness.errors).toEqual([]);
+  }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// 7. Graph explorer
+// ---------------------------------------------------------------------------
+
+describe("graph explorer", () => {
+  test("Loading the Graph view renders the live Documents/Evidence/Beliefs/Entities/Relations counts", async () => {
+    harness.byId("tab-graph").click();
+    await harness.settle(10, 15);
+
+    const direct = (await (
+      await globalThis.fetch(
+        `${harness.baseUrl}/v1/graph/core?scope=${encodeURIComponent(DEFAULT_PRIVATE_SCOPE_ID)}&limit=100&connectedOnly=true`,
+      )
+    ).json()) as JsonRecord;
+    const live = direct["stats"] as JsonRecord;
+    const nodes = direct["nodes"] as JsonRecord[];
+    const edges = direct["edges"] as JsonRecord[];
+    expect(nodes.length).toBeGreaterThan(0);
+    expect(edges.length).toBeGreaterThan(0);
+
+    const rendered = harness.stats("graph-stats");
+    expect(rendered["Documents"]).toBe(String(live["documents"]));
+    expect(rendered["Evidence"]).toBe(String(live["evidence"]));
+    expect(rendered["Beliefs"]).toBe(String(live["beliefs"]));
+    expect(rendered["Entities"]).toBe(String(live["entities"]));
+    expect(rendered["Relations"]).toBe(String(live["relations"]));
+    expect(rendered["Connected entities"]).toBe(String(live["connectedEntities"]));
+
+    expect(rendered["Documents"]).toBe("2");
+    expect(rendered["Evidence"]).toBe("2");
+    expect(Number(rendered["Beliefs"])).toBeGreaterThanOrEqual(1);
+    expect(Number(rendered["Entities"])).toBeGreaterThanOrEqual(3);
+    expect(Number(rendered["Relations"])).toBeGreaterThanOrEqual(1);
+
+    expect(harness.text("graph-hint")).toContain(`${nodes.length} entities`);
+    expect(harness.text("graph-hint")).toContain(`${edges.length} relations`);
+    expect(harness.text("graph-inspector-body")).not.toContain("Unable to load graph");
+
+    expect(harness.errors).toEqual([]);
+  }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// 8. No uncaught exception may have leaked from any flow
+// ---------------------------------------------------------------------------
+
+describe("runtime hygiene", () => {
+  test("every executed client flow left zero uncaught exceptions and rejections", async () => {
+    await harness.settle(4, 10);
+    const described = harness.errors.map((error) =>
+      error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+    );
+    expect(described).toEqual([]);
+  }, 20_000);
+});

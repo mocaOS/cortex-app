@@ -30,7 +30,8 @@ export const CLIENT_CORE = `
     auditProof: null,
     auditRan: false,
     graphAsOf: null,
-    clusterMode: false
+    clusterMode: false,
+    wave28: null
   };
   var tabs = [];
   var views = [];
@@ -126,6 +127,81 @@ export const CLIENT_CORE = `
     if (value >= 1048576) return (value / 1048576).toFixed(1) + ' MB';
     if (value >= 1024) return (value / 1024).toFixed(1) + ' KB';
     return value + ' B';
+  }
+
+  // ---- Wave 28 telemetry -------------------------------------------------
+
+  function telemetryFlag(value) {
+    return value === true || value === 1 || value === '1' || value === 'on' || value === 'true';
+  }
+
+  function telemetryCount(value) {
+    if (value === undefined || value === null || value === '') return null;
+    var numeric = Number(value);
+    if (!isFinite(numeric) || numeric < 0) return null;
+    return Math.round(numeric);
+  }
+
+  function telemetryTau(value) {
+    if (value === undefined || value === null || value === '') return null;
+    var numeric = Number(value);
+    if (!isFinite(numeric) || numeric < 0 || numeric > 1) return null;
+    return Math.round(numeric * 1000) / 1000;
+  }
+
+  /**
+   * Normalize the additive Wave 28 fields of GET /health. Every counter is
+   * optional: a daemon on an older database omits them, so an absent field
+   * becomes null (rendered as an honest dash) instead of a fabricated zero.
+   */
+  function wave28Telemetry(payload) {
+    var data = payload || {};
+    var router = data.router && typeof data.router === 'object' ? data.router : {};
+    return {
+      router: {
+        enabled: telemetryFlag(router.enabled !== undefined ? router.enabled : router.active),
+        defaultTau: telemetryTau(router.defaultTau !== undefined ? router.defaultTau : router.tau)
+      },
+      gainEdges: telemetryCount(data.gainEdges !== undefined ? data.gainEdges : data.gain_edges),
+      evidenceLinks: telemetryCount(
+        data.evidenceLinks !== undefined ? data.evidenceLinks : data.evidence_links
+      ),
+      subjectMentions: telemetryCount(
+        data.subjectMentions !== undefined ? data.subjectMentions : data.subject_mentions
+      ),
+      claimFacets: telemetryCount(
+        data.claimFacets !== undefined ? data.claimFacets : data.claim_facets
+      ),
+      abstentions: telemetryCount(data.abstentions)
+    };
+  }
+
+  function formatTelemetryCount(value) {
+    if (value === undefined || value === null || !isFinite(Number(value))) return '—';
+    return stackCount(value);
+  }
+
+  function formatTau(value) {
+    if (value === undefined || value === null || !isFinite(Number(value))) return '0.55';
+    return String(Math.round(Number(value) * 100) / 100);
+  }
+
+  /**
+   * Compact router pill in the header/drawer. The dot stays grey when the
+   * Wave 28 confidence router is off and turns orange when escalation is armed.
+   */
+  function renderStackRouterBadge(payload) {
+    var node = $('stack-router-badge');
+    if (!node) return;
+    var router = wave28Telemetry(payload).router;
+    node.setAttribute('data-active', router.enabled ? 'true' : 'false');
+    if (router.enabled) {
+      node.textContent = 'Router: τ=' + formatTau(router.defaultTau);
+      node.title = 'Wave 28 confidence router enabled · default τ=' + formatTau(router.defaultTau);
+    } else {
+      node.textContent = 'Router: off';
+      node.title = 'Wave 28 confidence router disabled · configure the ingest model to arm escalation';
+    }
   }
 
   function setStatus(kind, text) {
@@ -1140,6 +1216,10 @@ export const CLIENT_CORE = `
     request('/health').then(function (data) {
       setStatus('online', 'CONNECTED · ' + (data.version || 'cortex') + ' · ' + (data.driver || 'sqlite'));
       renderModelTier(data && data.models);
+      var telemetry = wave28Telemetry(data || {});
+      state.wave28 = telemetry;
+      renderStackRouterBadge(data || {});
+      if (typeof renderWave28Telemetry === 'function') renderWave28Telemetry(data || {});
       var caps = renderStackLights(capabilitySnapshot(data || {}));
       if (caps.embeddings && caps.embeddings.backfillRunning) {
         stackOpenDrawer(false);

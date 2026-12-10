@@ -137,12 +137,31 @@ export const CLIENT_KEYS = `
       tab.setAttribute('aria-selected', active ? 'true' : 'false');
       tab.setAttribute('tabindex', active ? '0' : '-1');
       tab.classList.toggle('is-active', active);
+      tab.classList.toggle('active', active);
+    });
+  }
+
+  function keyEnsureSnippetTabs(host) {
+    var kinds = [['mcp', 'MCP'], ['curl', 'curl'], ['sdk', 'SDK']];
+    var present = {};
+    Array.prototype.slice.call(host.querySelectorAll('button, [role="tab"]')).forEach(function (tab) {
+      var kind = keySnippetKindFor(tab);
+      if (kind) present[kind] = true;
+    });
+    kinds.forEach(function (entry) {
+      if (present[entry[0]]) return;
+      var tab = el('button', 'snippet__tab', entry[1]);
+      tab.type = 'button';
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('data-snippet', entry[0]);
+      host.appendChild(tab);
     });
   }
 
   function bindSnippetTabs() {
     var host = $('snippet-tabs');
     if (!host) return;
+    keyEnsureSnippetTabs(host);
     var tabs = Array.prototype.slice.call(host.querySelectorAll('button, [role="tab"]'));
     tabs.forEach(function (tab) {
       tab.addEventListener('click', function () {

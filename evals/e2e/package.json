@@ -1,0 +1,20 @@
+{
+  "name": "@mocaos/cortex-e2e",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Hermetic full-product E2E suite for Cortex v2: daemon, auth, operator UI, ingest, recall, curator governance, crypto-shredding and the canonical MCP server.",
+  "scripts": {
+    "start": "bun run src/full-product-e2e.ts",
+    "test": "bun test test"
+  },
+  "dependencies": {
+    "@mocaos/cortex": "workspace:*",
+    "@mocaos/cortex-cli": "workspace:@mocaos/cortex@*",
+    "@mocaos/cortex-core": "workspace:*",
+    "@mocaos/cortex-inspector": "workspace:*",
+    "@mocaos/cortex-mcp": "workspace:*",
+    "@mocaos/cortex-worker": "workspace:*"
+  }
+}

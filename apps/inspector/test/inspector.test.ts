@@ -1377,3 +1377,416 @@ describe("enriched entity & relation display", () => {
     expect(CLIENT_GRAPH).not.toContain(".innerHTML");
   });
 });
+
+describe("Wave 28 telemetry, as-of sync and provenance", () => {
+  interface FakeNode {
+    value: string;
+    checked: boolean;
+    hidden: boolean;
+    textContent: string;
+    title: string;
+    className: string;
+    attrs: Record<string, string>;
+    handlers: Record<string, Array<() => void>>;
+    children: FakeNode[];
+    firstChild: FakeNode | null;
+    classList: { toggle: (name: string, active: boolean) => void };
+    addEventListener: (name: string, handler: () => void) => void;
+    setAttribute: (name: string, value: string) => void;
+    removeAttribute: (name: string) => void;
+    appendChild: (child: FakeNode) => FakeNode;
+    removeChild: (child: FakeNode) => void;
+    querySelectorAll: () => FakeNode[];
+  }
+
+  function fakeNode(seed: Partial<FakeNode> = {}): FakeNode {
+    const node: FakeNode = {
+      value: "",
+      checked: false,
+      hidden: false,
+      textContent: "",
+      title: "",
+      className: "",
+      attrs: {},
+      handlers: {},
+      children: [],
+      firstChild: null,
+      classList: { toggle() {} },
+      addEventListener(name: string, handler: () => void) {
+        node.handlers[name] = [...(node.handlers[name] ?? []), handler];
+      },
+      setAttribute(name: string, value: string) {
+        node.attrs[name] = String(value);
+      },
+      removeAttribute(name: string) {
+        delete node.attrs[name];
+      },
+      appendChild(child: FakeNode) {
+        node.children.push(child);
+        node.firstChild = node.children[0] ?? null;
+        return child;
+      },
+      removeChild(child: FakeNode) {
+        node.children = node.children.filter((entry) => entry !== child);
+        node.firstChild = node.children[0] ?? null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+      ...seed,
+    };
+    return node;
+  }
+
+  function installDom(elements: Record<string, FakeNode>): () => void {
+    const global = globalThis as { document?: unknown };
+    const saved = global.document;
+    global.document = {
+      getElementById: (id: string) => elements[id] ?? null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      activeElement: null,
+      createElement: () => fakeNode(),
+    };
+    return () => {
+      global.document = saved;
+    };
+  }
+
+  function evalWithCore<T>(names: string[], source = ""): T {
+    const picks = names.map((name) => `${name}: ${name}`).join(", ");
+    const body = `return ${CLIENT_CORE.trim()}\n${source}\nreturn { ${picks} };\n})();`;
+    return new Function(body)() as T;
+  }
+
+  function textOf(node: FakeNode | null | undefined): string {
+    if (!node) return "";
+    return [node.textContent, ...node.children.map((child) => textOf(child))].join(" ");
+  }
+
+  test("renders the new DOM contract: snippet tabs, router badge and Wave 28 hosts", () => {
+    const html = renderInspectorHtml({ nonce: "nonce-wave28-dom" });
+    for (const kind of ["mcp", "curl", "sdk"]) {
+      expect(html).toContain(`data-snippet="${kind}"`);
+    }
+    for (const id of [
+      "snippet-tabs",
+      "stack-router-badge",
+      "wave28-telemetry-card",
+      "wave28-telemetry-body",
+      "recall-router-summary",
+      "provenance-body",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+  });
+
+  test("client bundle renders Wave 28 telemetry, as-of sync and provenance", () => {
+    for (const marker of [
+      "wave28Telemetry",
+      "renderStackRouterBadge",
+      "renderWave28Telemetry",
+      "gainEdges",
+      "evidenceLinks",
+      "subjectMentions",
+      "claimFacets",
+      "abstentions",
+      "router",
+    ]) {
+      expect(INSPECTOR_CLIENT_JS).toContain(marker);
+    }
+    for (const marker of [
+      "renderRecallRouterSummary",
+      "traversal",
+      "reasonCodes",
+      "abstentionReason",
+      "chainsScored",
+      "gainEdgesUsed",
+      "evidenceLinksUsed",
+      "subjectMentionsUsed",
+    ]) {
+      expect(INSPECTOR_CLIENT_JS).toContain(marker);
+    }
+    for (const marker of [
+      "asof-date",
+      "recall-as-of",
+      "recall-asof-badge",
+      "bindAsOfField",
+      "setAsOfDateValue",
+    ]) {
+      expect(INSPECTOR_CLIENT_JS).toContain(marker);
+    }
+    for (const marker of [
+      "provenance-body",
+      "renderProvenance",
+      "graphProvenanceSection",
+      "ENTITY PROVENANCE",
+      "EVIDENCE LINKS",
+    ]) {
+      expect(INSPECTOR_CLIENT_JS).toContain(marker);
+    }
+    for (const marker of [
+      "keyEnsureSnippetTabs",
+      "data-snippet",
+      "aria-selected",
+      "/mcp",
+      "/v1/recall",
+      "scope:private",
+    ]) {
+      expect(INSPECTOR_CLIENT_JS).toContain(marker);
+    }
+    expect(INSPECTOR_CLIENT_JS).not.toContain("innerHTML");
+  });
+
+  test("normalizes optional /health Wave 28 counters without inventing zeros", () => {
+    const restore = installDom({});
+    try {
+      const core = evalWithCore<{
+        wave28Telemetry: (payload: unknown) => {
+          router: { enabled: boolean; defaultTau: number | null };
+          gainEdges: number | null;
+          evidenceLinks: number | null;
+          subjectMentions: number | null;
+          claimFacets: number | null;
+          abstentions: number | null;
+        };
+        formatTelemetryCount: (value: unknown) => string;
+        formatTau: (value: unknown) => string;
+      }>(["wave28Telemetry", "formatTelemetryCount", "formatTau"]);
+
+      const full = core.wave28Telemetry({
+        router: { enabled: true, defaultTau: 0.55 },
+        gainEdges: 12,
+        evidenceLinks: 4,
+        subjectMentions: 7,
+        claimFacets: 2,
+        abstentions: 1,
+      });
+      expect(full.router.enabled).toBe(true);
+      expect(full.router.defaultTau).toBe(0.55);
+      expect(full.gainEdges).toBe(12);
+      expect(full.evidenceLinks).toBe(4);
+      expect(full.subjectMentions).toBe(7);
+      expect(full.claimFacets).toBe(2);
+      expect(full.abstentions).toBe(1);
+      expect(core.formatTelemetryCount(full.gainEdges)).toBe("12");
+      expect(core.formatTau(0.55)).toBe("0.55");
+
+      const missing = core.wave28Telemetry({});
+      expect(missing.router.enabled).toBe(false);
+      expect(missing.router.defaultTau).toBeNull();
+      expect(missing.gainEdges).toBeNull();
+      expect(core.formatTelemetryCount(missing.gainEdges)).toBe("—");
+
+      const snake = core.wave28Telemetry({
+        router: { active: "true", tau: 0.7 },
+        gain_edges: 3,
+        evidence_links: 2,
+        subject_mentions: 6,
+        claim_facets: 1,
+      });
+      expect(snake.router.enabled).toBe(true);
+      expect(snake.router.defaultTau).toBe(0.7);
+      expect(snake.gainEdges).toBe(3);
+      expect(snake.evidenceLinks).toBe(2);
+      expect(snake.subjectMentions).toBe(6);
+      expect(snake.claimFacets).toBe(1);
+    } finally {
+      restore();
+    }
+  });
+
+  test("the router badge mirrors /health router state with an orange active dot", () => {
+    const badge = fakeNode();
+    const restore = installDom({ "stack-router-badge": badge });
+    try {
+      const core = evalWithCore<{
+        renderStackRouterBadge: (payload: unknown) => void;
+      }>(["renderStackRouterBadge"]);
+
+      core.renderStackRouterBadge({ router: { enabled: true, defaultTau: 0.55 } });
+      expect(badge.textContent).toBe("Router: τ=0.55");
+      expect(badge.attrs["data-active"]).toBe("true");
+
+      core.renderStackRouterBadge({ router: { enabled: false, defaultTau: 0.55 } });
+      expect(badge.textContent).toBe("Router: off");
+      expect(badge.attrs["data-active"]).toBe("false");
+
+      // A daemon that omits router entirely must not throw.
+      core.renderStackRouterBadge({});
+      expect(badge.textContent).toBe("Router: off");
+      core.renderStackRouterBadge(null);
+      expect(badge.textContent).toBe("Router: off");
+    } finally {
+      restore();
+    }
+  });
+
+  test("a preset and a typed date keep both date fields and both badges in sync", () => {
+    const dom: Record<string, FakeNode> = {
+      "asof-date": fakeNode(),
+      "recall-as-of": fakeNode(),
+      "asof-badge": fakeNode(),
+      "recall-asof-badge": fakeNode(),
+      "recall-history": fakeNode(),
+    };
+    const restore = installDom(dom);
+    try {
+      const asof = evalWithCore<{
+        applyAsOfPreset: (target: string, preset: string) => void;
+        asOfIsoForPreset: (preset: string) => string;
+        bindTimeTravelControls: () => void;
+      }>(["applyAsOfPreset", "asOfIsoForPreset", "bindTimeTravelControls"], CLIENT_ASOF);
+
+      const expected = asof.asOfIsoForPreset("-7d");
+      asof.applyAsOfPreset("recall", "-7d");
+      expect(dom["asof-date"]?.value).toBe(expected);
+      expect(dom["recall-as-of"]?.value).toBe(expected);
+      expect(dom["asof-badge"]?.textContent).toContain(`AS OF ${expected}`);
+      expect(dom["recall-asof-badge"]?.textContent).toContain(`AS OF ${expected}`);
+      expect(dom["recall-history"]?.checked).toBe(true);
+
+      asof.bindTimeTravelControls();
+      const handlers = dom["asof-date"]?.handlers["change"] ?? [];
+      expect(handlers.length).toBe(1);
+      if (dom["asof-date"]) dom["asof-date"].value = "2026-01-02";
+      handlers[0]?.();
+      expect(dom["recall-as-of"]?.value).toBe("2026-01-02");
+      expect(dom["asof-date"]?.value).toBe("2026-01-02");
+      expect(dom["asof-badge"]?.textContent).toContain("AS OF 2026-01-02");
+      expect(dom["recall-asof-badge"]?.attrs["data-state"]).toBe("history");
+    } finally {
+      restore();
+    }
+  });
+
+  test("graph stats expose evidence, beliefs and connected entities", () => {
+    const host = fakeNode();
+    const restore = installDom({ "graph-stats": host });
+    try {
+      const graph = evalWithCore<{
+        renderGraphStats: (stats: unknown) => void;
+      }>(["renderGraphStats"], CLIENT_GRAPH);
+      graph.renderGraphStats({
+        documents: 4,
+        evidence: 9,
+        beliefs: 3,
+        entities: 7,
+        relations: 11,
+        connectedEntities: 5,
+        communities: 2,
+      });
+      const labels = host.children.map((card) => card.children[0]?.textContent ?? "");
+      expect(labels).toEqual([
+        "Documents",
+        "Evidence",
+        "Beliefs",
+        "Entities",
+        "Relations",
+        "Connected entities",
+        "Communities",
+      ]);
+      const values = host.children.map((card) => card.children[1]?.textContent ?? "");
+      expect(values).toEqual(["4", "9", "3", "7", "11", "5", "2"]);
+
+      graph.renderGraphStats({ documents: 1 });
+      expect(host.children[1]?.children[1]?.textContent).toBe("—");
+      expect(host.children[5]?.children[1]?.textContent).toBe("—");
+    } finally {
+      restore();
+    }
+  });
+
+  test("the graph inspector writes an entity provenance evidence list", () => {
+    const provenance = fakeNode({ hidden: true });
+    const inspector = fakeNode();
+    const restore = installDom({
+      "provenance-body": provenance,
+      "graph-inspector-body": inspector,
+      "graph-inspector-title": fakeNode(),
+      "graph-inspector-badge": fakeNode(),
+    });
+    try {
+      const graph = evalWithCore<{
+        graphProvenanceSection: (node: unknown) => void;
+        graphDocCache: Record<string, Array<Record<string, unknown>>>;
+        graphDocPending: Record<string, boolean>;
+      }>(["graphProvenanceSection", "graphDocCache", "graphDocPending"], CLIENT_GRAPH);
+      const node = {
+        id: "entity-1",
+        name: "Museum of Crypto Art",
+        kind: "Organization",
+        degree: 4,
+        docFreq: 2,
+      };
+      graph.graphDocCache["entity-1"] = [
+        { evidenceId: "ev-1", filename: "notes.md", sourceUri: "upload://notes.md", snippet: "MOCA opened." },
+      ];
+      graph.graphProvenanceSection(node);
+      expect(provenance.hidden).toBe(false);
+      expect(provenance.attrs["hidden"]).toBeUndefined();
+      const text = textOf(provenance);
+      expect(text).toContain("ENTITY PROVENANCE");
+      expect(text).toContain("MENTIONS");
+      expect(text).toContain("EVIDENCE LINKS · 1");
+      expect(text).toContain("notes.md");
+
+      graph.graphProvenanceSection(null);
+      expect(provenance.hidden).toBe(true);
+      expect(provenance.attrs["hidden"]).toBe("hidden");
+    } finally {
+      restore();
+    }
+  });
+
+  test("recall router summary hides without telemetry and shows router/traversal when present", () => {
+    const host = fakeNode();
+    const restore = installDom({ "recall-router-summary": host });
+    try {
+      const recall = evalWithCore<{
+        renderRecallRouterSummary: (data: unknown) => void;
+      }>(["renderRecallRouterSummary"], CLIENT_RECALL);
+
+      recall.renderRecallRouterSummary({ status: "ok", stats: {} });
+      expect(host.hidden).toBe(true);
+      expect(host.attrs["hidden"]).toBe("hidden");
+
+      recall.renderRecallRouterSummary({
+        status: "nothing_known",
+        abstentionReason: "beyond_reachability",
+        stats: {
+          router: {
+            route: "escalated",
+            confidence: 0.42,
+            tau: 0.55,
+            policy: "mosaic_balanced",
+            rounds: 2,
+            llmCalls: 3,
+            reasonCodes: ["low_confidence", "beyond_reachability"],
+          },
+          traversal: {
+            maxDepth: 2,
+            beamWidth: 6,
+            chainsScored: 18,
+            gainEdgesUsed: 4,
+            evidenceLinksUsed: 2,
+            subjectMentionsUsed: 5,
+            abstentionReason: "beyond_reachability",
+          },
+        },
+      });
+      expect(host.hidden).toBe(false);
+      expect(host.attrs["data-state"]).toBe("abstained");
+      const text = textOf(host);
+      expect(text).toContain("CONFIDENCE ROUTER & TRAVERSAL");
+      expect(text).toContain("escalated");
+      expect(text).toContain("mosaic_balanced");
+      expect(text).toContain("GAIN EDGES USED");
+      expect(text).toContain("SUBJECT MENTIONS USED");
+      expect(text).toContain("beyond_reachability");
+    } finally {
+      restore();
+    }
+  });
+});

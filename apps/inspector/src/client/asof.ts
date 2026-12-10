@@ -14,13 +14,46 @@ export const CLIENT_ASOF = `
   var AS_OF_PRESETS = ["now", "-7d", "-30d", "-1y"];
   var AS_OF_DAY_MS = 86400000;
 
+  function asOfInputIds(target) {
+    if (target === 'recall') return ['asof-date', 'recall-as-of'];
+    return [target + '-as-of'];
+  }
+
+  function asOfBadgeIds(target) {
+    if (target === 'recall') return ['asof-badge', 'recall-asof-badge'];
+    return [target + '-asof-badge'];
+  }
+
   function asOfInput(target) { return $(target + '-as-of'); }
   function asOfHistoryInput(target) { return $(target + '-history'); }
 
+  function asOfIsoValue(value) {
+    var text = value === undefined || value === null ? '' : String(value).trim();
+    return /^\\d{4}-\\d{2}-\\d{2}$/.test(text) ? text : '';
+  }
+
+  /**
+   * The Recall Playground exposes the visible '#asof-date' and keeps the
+   * canonical '#recall-as-of' in sync with it (and vice versa). Either field
+   * can seed the effective cut-off, so a preset click and a typed date behave
+   * identically and both badges stay honest.
+   */
   function asOfDateValue(target) {
-    var input = asOfInput(target);
-    var value = input && input.value ? String(input.value).trim() : '';
-    return /^\\d{4}-\\d{2}-\\d{2}$/.test(value) ? value : '';
+    var ids = asOfInputIds(target);
+    for (var i = 0; i < ids.length; i += 1) {
+      var input = $(ids[i]);
+      var iso = asOfIsoValue(input && input.value);
+      if (iso) return iso;
+    }
+    return '';
+  }
+
+  function setAsOfDateValue(target, iso) {
+    var value = asOfIsoValue(iso);
+    asOfInputIds(target).forEach(function (id) {
+      var input = $(id);
+      if (input) input.value = value;
+    });
   }
 
   function asOfMillis(target) {
@@ -56,24 +89,24 @@ export const CLIENT_ASOF = `
   }
 
   function updateAsOfBadge(target) {
-    var badgeNode = $(target + '-asof-badge');
-    if (!badgeNode) return;
     var history = asOfHistoryInput(target);
     var iso = asOfDateValue(target);
-    if (!iso) {
-      badgeNode.textContent = 'LIVE · CURRENT KNOWLEDGE';
-      badgeNode.setAttribute('data-state', 'live');
-      return;
-    }
-    badgeNode.textContent = 'AS OF ' + iso + ' · ' + (history && history.checked ? 'INCLUDES HISTORY' : 'VALID THEN ONLY');
-    badgeNode.setAttribute('data-state', 'history');
+    var text = iso
+      ? 'AS OF ' + iso + ' · ' + (history && history.checked ? 'INCLUDES HISTORY' : 'VALID THEN ONLY')
+      : 'LIVE · CURRENT KNOWLEDGE';
+    var stateName = iso ? 'history' : 'live';
+    asOfBadgeIds(target).forEach(function (id) {
+      var badgeNode = $(id);
+      if (!badgeNode) return;
+      badgeNode.textContent = text;
+      badgeNode.setAttribute('data-state', stateName);
+    });
   }
 
   function applyAsOfPreset(target, preset) {
-    var input = asOfInput(target);
     var history = asOfHistoryInput(target);
     var iso = asOfIsoForPreset(preset);
-    if (input) input.value = iso;
+    setAsOfDateValue(target, iso);
     if (history) history.checked = Boolean(iso);
     syncAsOfPills(target, preset);
     updateAsOfBadge(target);
@@ -83,7 +116,7 @@ export const CLIENT_ASOF = `
   function dispatchAsOf(target) {
     if (target === 'graph') { scrubGraphAsOf(); return; }
     updateAsOfBadge(target);
-    if (state.recall) runRecall();
+    if (typeof state !== 'undefined' && state && state.recall && typeof runRecall === 'function') runRecall();
   }
 
   function scrubGraphAsOf() {
@@ -138,6 +171,20 @@ export const CLIENT_ASOF = `
     });
   }
 
+  function bindAsOfField(target, id) {
+    var input = $(id);
+    if (!input) return;
+    input.addEventListener('change', function () {
+      var raw = input.value ? String(input.value).trim() : '';
+      // Empty clears the cut-off; a partial/typed value waits for a real date.
+      if (raw && !asOfIsoValue(raw)) return;
+      setAsOfDateValue(target, raw);
+      syncAsOfPills(target, presetForDate(target));
+      updateAsOfBadge(target);
+      dispatchAsOf(target);
+    });
+  }
+
   function bindTimeTravelControls() {
     var pills = document.querySelectorAll('[data-asof-target]');
     Array.prototype.forEach.call(pills, function (pill) {
@@ -147,21 +194,19 @@ export const CLIENT_ASOF = `
       });
     });
     ['graph', 'recall'].forEach(function (target) {
-      var input = asOfInput(target);
-      if (input) {
-        input.addEventListener('change', function () {
-          syncAsOfPills(target, presetForDate(target));
-          updateAsOfBadge(target);
-          dispatchAsOf(target);
-        });
-      }
+      asOfInputIds(target).forEach(function (id) { bindAsOfField(target, id); });
       var history = asOfHistoryInput(target);
       if (history) {
         history.addEventListener('change', function () {
           updateAsOfBadge(target);
-          if (target === 'recall' && state.recall) runRecall();
+          if (target === 'recall' && typeof state !== 'undefined' && state && state.recall && typeof runRecall === 'function') runRecall();
         });
       }
+      // Seed both fields and both badges from whichever one already carries a
+      // date, so switching views never shows two different time cut-offs.
+      var iso = asOfDateValue(target);
+      if (iso) setAsOfDateValue(target, iso);
+      syncAsOfPills(target, presetForDate(target));
       updateAsOfBadge(target);
     });
   }
