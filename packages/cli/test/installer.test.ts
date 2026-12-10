@@ -18,11 +18,12 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 import {
   SUPPORTED_HARNESSES,
+  detectHarness,
   installHarness,
   uninstallHarness,
   type HarnessInstallReport,
@@ -379,6 +380,168 @@ describe("install hermes", () => {
     expect(after.scope).toBeUndefined();
     expect(after.cli).toBe("/usr/local/bin/cortex");
     expect(existsSync(join(home, ".hermes", "plugins", "cortex", "status.json"))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// hermes HERMES_HOME (isolated / multi-profile installs)
+// ---------------------------------------------------------------------------
+
+describe("install hermes HERMES_HOME", () => {
+  /** Run with a temporary ambient `HERMES_HOME`, restoring it in `finally`. */
+  function withHermesHome<T>(value: string | undefined, run: () => T): T {
+    const previous = process.env.HERMES_HOME;
+    if (value === undefined) delete process.env.HERMES_HOME;
+    else process.env.HERMES_HOME = value;
+    try {
+      return run();
+    } finally {
+      if (previous === undefined) delete process.env.HERMES_HOME;
+      else process.env.HERMES_HOME = previous;
+    }
+  }
+
+  function hermesFiles(home: string): { sidecar: string; status: string } {
+    return {
+      sidecar: join(home, "cortex.json"),
+      status: join(home, "plugins", "cortex", "status.json"),
+    };
+  }
+
+  test("uses $HERMES_HOME for detect, dry-run, install and uninstall without homeDir", () => {
+    const profile = tempDir("cortex-hermes-env-profile-");
+    const project = tempDir("cortex-hermes-env-project-");
+    const { sidecar, status } = hermesFiles(profile);
+
+    withHermesHome(profile, () => {
+      expect(detectHarness("hermes", { projectDir: project })).toBe(true);
+
+      const dry = single(
+        installHarness("hermes", { projectDir: project, dryRun: true }),
+        "hermes",
+      );
+      expect(actions(dry)).toEqual(["create", "create"]);
+      expect(dry.files.map((file) => file.path)).toEqual([sidecar, status]);
+      expect(existsSync(sidecar)).toBe(false);
+      expect(existsSync(status)).toBe(false);
+    });
+
+    withHermesHome(profile, () => {
+      const [report] = installHarness("hermes", { projectDir: project });
+      expect(report?.detected).toBe(true);
+      expect(actions(report as HarnessInstallReport)).toEqual(["create", "create"]);
+      expect(readJson(sidecar).url).toBe("http://127.0.0.1:8787");
+      expect(readJson(status).provider).toBe("cortex");
+
+      const [again] = installHarness("hermes", { projectDir: project });
+      expect(actions(again as HarnessInstallReport)).toEqual(["unchanged", "unchanged"]);
+
+      uninstallHarness("hermes", { projectDir: project });
+      // Cortex-owned keys were the only content, so the files are removed.
+      expect(existsSync(sidecar)).toBe(false);
+      expect(existsSync(status)).toBe(false);
+    });
+
+    // A non-existent ambient profile is reported as "not detected", never written.
+    const absent = join(tempDir("cortex-hermes-env-absent-"), "profile");
+    withHermesHome(absent, () => {
+      expect(detectHarness("hermes", { projectDir: project })).toBe(false);
+    });
+  });
+
+  test("explicit hermesHome overrides both homeDir and $HERMES_HOME", () => {
+    const home = tempDir("cortex-hermes-opt-home-");
+    const ambient = tempDir("cortex-hermes-opt-ambient-");
+    const explicit = tempDir("cortex-hermes-opt-explicit-");
+    const project = tempDir("cortex-hermes-opt-project-");
+    const { sidecar, status } = hermesFiles(explicit);
+    writeJson(sidecar, { cli: "/usr/local/bin/cortex", timeout_s: 5 });
+
+    withHermesHome(ambient, () => {
+      const [report] = installHarness("hermes", {
+        homeDir: home,
+        projectDir: project,
+        // Surrounding whitespace must be trimmed, not written as a path.
+        hermesHome: `  ${explicit}  `,
+      });
+      expect(report?.detected).toBe(true);
+      expect(report?.files.map((file) => file.path)).toEqual([sidecar, status]);
+      expect(readJson(sidecar).url).toBe("http://127.0.0.1:8787");
+
+      expect(existsSync(hermesFiles(ambient).sidecar)).toBe(false);
+      expect(existsSync(join(home, ".hermes", "cortex.json"))).toBe(false);
+
+      uninstallHarness("hermes", { homeDir: home, projectDir: project, hermesHome: explicit });
+      const after = readJson(sidecar);
+      expect(after.url).toBeUndefined();
+      expect(after.scope).toBeUndefined();
+      expect(after.cli).toBe("/usr/local/bin/cortex");
+      expect(existsSync(status)).toBe(false);
+    });
+  });
+
+  test("an explicit homeDir stays isolated from an ambient $HERMES_HOME", () => {
+    const home = tempDir("cortex-hermes-iso-home-");
+    const ambient = tempDir("cortex-hermes-iso-ambient-");
+    const project = tempDir("cortex-hermes-iso-project-");
+
+    mkdirSync(join(home, ".hermes"), { recursive: true });
+    withHermesHome(ambient, () => {
+      const [report] = installHarness("hermes", { homeDir: home, projectDir: project });
+      expect(report?.detected).toBe(true);
+      expect(readJson(join(home, ".hermes", "cortex.json")).url).toBe("http://127.0.0.1:8787");
+      expect(existsSync(join(home, ".hermes", "plugins", "cortex", "status.json"))).toBe(true);
+
+      expect(existsSync(hermesFiles(ambient).sidecar)).toBe(false);
+      expect(existsSync(hermesFiles(ambient).status)).toBe(false);
+    });
+  });
+
+  test("a whitespace-only hermesHome falls back to $HERMES_HOME", () => {
+    const profile = tempDir("cortex-hermes-blank-profile-");
+    const project = tempDir("cortex-hermes-blank-project-");
+
+    withHermesHome(profile, () => {
+      const [report] = installHarness("hermes", { projectDir: project, hermesHome: "   " });
+      expect(report?.files.map((file) => file.path)).toEqual([
+        hermesFiles(profile).sidecar,
+        hermesFiles(profile).status,
+      ]);
+    });
+  });
+
+  test("expands a leading ~ in hermesHome and in $HERMES_HOME", () => {
+    const home = tempDir("cortex-hermes-tilde-home-");
+    const project = tempDir("cortex-hermes-tilde-project-");
+    // What a literal `~/...` path would resolve to: a `~` directory under cwd.
+    const literalTilde = join(resolve(process.cwd()), "~");
+
+    // Explicit option: `~` expands against the caller's home, not the cwd.
+    withHermesHome(undefined, () => {
+      installHarness("hermes", {
+        homeDir: home,
+        projectDir: project,
+        hermesHome: "~/profiles/work",
+      });
+      const expected = hermesFiles(join(home, "profiles", "work"));
+      expect(readJson(expected.sidecar).url).toBe("http://127.0.0.1:8787");
+      expect(existsSync(expected.status)).toBe(true);
+      expect(existsSync(join(literalTilde, "profiles", "work", "cortex.json"))).toBe(false);
+    });
+
+    // Ambient env without homeDir expands against `os.homedir()`; `--dry-run`
+    // keeps the assertion from writing into the real home directory.
+    withHermesHome("~/.hermes-slice-a2", () => {
+      const dry = single(
+        installHarness("hermes", { projectDir: project, dryRun: true }),
+        "hermes",
+      );
+      const expected = hermesFiles(join(resolve(homedir()), ".hermes-slice-a2"));
+      expect(dry.files.map((file) => file.path)).toEqual([expected.sidecar, expected.status]);
+      expect(actions(dry)).toEqual(["create", "create"]);
+      expect(existsSync(expected.sidecar)).toBe(false);
+      expect(existsSync(join(literalTilde, ".hermes-slice-a2", "cortex.json"))).toBe(false);
+    });
   });
 });
 

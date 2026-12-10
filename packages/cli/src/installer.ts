@@ -15,7 +15,9 @@
  *    containers we created), leaving user settings untouched.
  *
  * The module is hermetic: no network, no clock, no `CORTEX_*` environment
- * reads. Paths and the Cortex URL are injected, so tests run in temp dirs.
+ * reads, and paths are injected so tests run in temp dirs. The single ambient
+ * read is Hermes's own `HERMES_HOME` (see `resolveHermesHome`): an isolated or
+ * multi-profile Hermes install must be wired where Hermes itself looks.
  */
 
 import {
@@ -51,6 +53,12 @@ export const CORTEX_BACKUP_SUFFIX = ".cortex.bak";
 export interface HarnessInstallOptions {
   /** Home directory used for user-scope config. Defaults to `os.homedir()`. */
   homeDir?: string;
+  /**
+   * Hermes profile directory (`HERMES_HOME`) for the `hermes` harness.
+   * Precedence: this option, then `process.env.HERMES_HOME` when `homeDir` is
+   * omitted, then `<home>/.hermes`.
+   */
+  hermesHome?: string;
   /** Project directory used for project-scope config. Defaults to `process.cwd()`. */
   projectDir?: string;
   /** Cortex daemon base URL, without the `/mcp` suffix. */
@@ -236,7 +244,7 @@ function isSupportedHarness(value: unknown): value is SupportedHarness {
 function resolvePaths(options: HarnessInstallOptions): HarnessPaths {
   const home = resolve(options.homeDir ?? homedir());
   const project = resolve(options.projectDir ?? process.cwd());
-  const hermesHome = join(home, ".hermes");
+  const hermesHome = resolveHermesHome(home, options);
   return {
     home,
     project,
@@ -251,6 +259,44 @@ function resolvePaths(options: HarnessInstallOptions): HarnessPaths {
     hermesSidecar: join(hermesHome, "cortex.json"),
     hermesPluginDir: join(hermesHome, "plugins", "cortex"),
   };
+}
+
+/**
+ * Where Hermes keeps its profile. Hermes honours its own `HERMES_HOME`
+ * environment variable, so an isolated or multi-profile Hermes install must be
+ * wired there instead of `$HOME/.hermes`.
+ *
+ * Precedence:
+ * 1. an explicit `options.hermesHome`;
+ * 2. ambient `process.env.HERMES_HOME` — only when the caller did not pin a
+ *    hermetic `homeDir`, so tests and scripts passing `homeDir` stay isolated
+ *    from the machine's environment while a real `HERMES_HOME=/custom cortex
+ *    install hermes` run automatically targets `$HERMES_HOME`;
+ * 3. `<home>/.hermes`.
+ *
+ * Values are `~`-expanded like Hermes itself does (`Path.expanduser`) and like
+ * `identity.ts` does: against `home`, which is `homedir()` in a real run.
+ */
+function resolveHermesHome(home: string, options: HarnessInstallOptions): string {
+  if (options.hermesHome !== undefined && options.hermesHome.trim().length > 0) {
+    return resolve(expandHome(options.hermesHome.trim(), home));
+  }
+  const ambient = process.env.HERMES_HOME;
+  if (
+    options.homeDir === undefined &&
+    ambient !== undefined &&
+    ambient.trim().length > 0
+  ) {
+    return resolve(expandHome(ambient.trim(), home));
+  }
+  return join(home, ".hermes");
+}
+
+/** Expand a leading `~` / `~/` against `homeDir`; other paths pass through. */
+function expandHome(raw: string, homeDir: string): string {
+  if (raw === "~") return homeDir;
+  if (raw.startsWith("~/") || raw.startsWith("~\\")) return join(homeDir, raw.slice(2));
+  return raw;
 }
 
 function resolveConfig(options: HarnessInstallOptions): ResolvedConfig {
