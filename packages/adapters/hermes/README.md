@@ -14,7 +14,7 @@ the transcript as signed evidence *before* any lossy rewrite.
 - The server's structured error codes (`tombstone_blocked`, `scope_forbidden`,
   `insufficient_role`, …) survive into the tool envelope and the raised error.
 - `hermes cortex verify` / `status --advice` render live tier advice from
-  `/health` — the 3 capability lights, the model ids and the Wave 28 counters,
+  `/health` — the 3 capability lights, the model ids and the retrieval counters,
   with no benchmark number, URL or key baked in.
 
 ## 1-minute install
@@ -211,7 +211,7 @@ failure to `http_error`:
 object also carries `status`/`http_status` and `transport`, so a caller can
 branch on the contract instead of parsing prose.
 
-## Tier advice from live `/health` (Wave 28)
+## Tier advice from live `/health`
 
 `format_tier_advice(health)` in `client.py` turns the daemon's own `/health`
 payload into progressive guidance — no benchmark number, URL or key is baked in:
@@ -223,7 +223,7 @@ payload into progressive guidance — no benchmark number, URL or key is baked i
   `embeddings`→C, `full`→D), derived from the lights when the field is absent;
 - `models` (model-space ids only — endpoint-looking or key-looking values are
   scrubbed);
-- Wave 28 telemetry — `router`, `gainEdges`, `evidenceLinks`, `subjectMentions`,
+- retrieval telemetry — `router`, `gainEdges`, `evidenceLinks`, `subjectMentions`,
   `abstentions` — plus `evidenceCount`/`beliefCount`/`scopes`;
 - **`now`**: what works at this instant (uploads are searchable immediately, no
   re-index or re-upload at any tier);

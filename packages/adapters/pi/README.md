@@ -92,6 +92,9 @@ createCortexExtension({
   recallMaxTokens: 1200,
   minStanding: "proposed",
   failClosedOnCheckpoint: true, // cancel compaction if the checkpoint fails
+  autoSeedRepo: false,     // opt-in cold-repo seed on session_start
+  autoSeedInclude: [],     // optional globs forwarded to the seed feeder
+  autoSeedExclude: [],
   sessionTelemetry: true,
   cryptoShred: true,
   logger: (message) => console.warn(message),
@@ -101,11 +104,28 @@ createCortexExtension({
 The factory itself opens nothing. The engine binds on `session_start`, so a Pi
 invocation that never starts a session pays no cost.
 
+### Cold-repo auto-seed (opt-in)
+
+Set `autoSeedRepo: true` and `session_start` seeds a fresh checkout instead of
+starting from an empty scope. `detectGitRepoLayout(cwd)` resolves the enclosing
+repository **with no subprocess** (worktree-safe), and when the scope holds no
+`git://<repo>/…` evidence yet, one background `GitFeeder` sync records the
+tracked files as signed evidence with the usual source URIs.
+
+`session_start` never awaits it: the layout probe and the sync run inside a
+detached microtask, at most one seed per extension instance, and every failure
+is swallowed into `logger` instead of surfacing as an unhandled rejection.
+A warm scope is left alone — and because the check is by repo slug, a linked
+worktree never re-ingests the main checkout. `session_shutdown` lets a running
+seed settle before it closes an owned SQLite handle, and `autoSeedInclude` /
+`autoSeedExclude` globs narrow what is fed. Default `false`: nothing is detected
+and nothing is spawned.
+
 ## What the extension does
 
 | Hook | Behaviour |
 |---|---|
-| `session_start` | Opens/binds the engine, verifies the registered public key, creates the scope if needed, records signed session telemetry. |
+| `session_start` | Opens/binds the engine, verifies the registered public key, creates the scope if needed, records signed session telemetry, and — with `autoSeedRepo: true` — starts one detached cold-repo seed. |
 | `before_agent_start` | Runs evidence-first recall for the prompt, injects one cache-stable fenced block with citations and pending watch deltas. Returns nothing when `status === "nothing_known"`. |
 | `turn_end` | Queues the turn's user + assistant text as signed evidence with a deterministic id. Non-blocking; failures never interrupt the turn. |
 | `session_before_compact` | Flushes pending writes, then archives the branch entries as `sourceClass: "pi_compaction_checkpoint"` **before** Pi rewrites context. Idempotent by transcript digest. Fails closed by default. |

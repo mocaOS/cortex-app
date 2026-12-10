@@ -20,7 +20,8 @@
     "README.md"
   ],
   "dependencies": {
-    "@mocaos/cortex-core": "workspace:*"
+    "@mocaos/cortex-core": "workspace:*",
+    "@mocaos/cortex-feeders": "workspace:*"
   },
   "scripts": {
     "test": "bun test test",

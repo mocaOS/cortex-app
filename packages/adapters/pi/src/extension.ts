@@ -12,7 +12,7 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 
 import {
   CortexEngine,
@@ -31,6 +31,11 @@ import {
   type Standing,
   type WatchDelta,
 } from "@mocaos/cortex-core";
+
+// The feeder stays a private implementation detail of this module: it is never
+// re-exported, so the published `@mocaos/cortex-pi` declarations do not leak
+// the unpublished `@mocaos/cortex-feeders` specifier.
+import { GitFeeder, detectGitRepoLayout } from "@mocaos/cortex-feeders";
 
 import type {
   AgentToolResult,
@@ -181,6 +186,18 @@ export interface CortexPiExtensionOptions {
    * Defaults to `false`.
    */
   emitWorkOrderOnCompact?: boolean;
+  /**
+   * Opt-in cold-repository auto-seed. When true, `session_start` probes the
+   * enclosing git repository (subprocess-free layout detection) and, if the
+   * scope holds no `git://<repo>/...` evidence yet, ingests the tracked files
+   * with a background git feeder sync. `session_start` never awaits it.
+   * Defaults to `false`.
+   */
+  autoSeedRepo?: boolean;
+  /** Include globs forwarded to the auto-seed git feeder. */
+  autoSeedInclude?: readonly string[];
+  /** Exclude globs forwarded to the auto-seed git feeder. */
+  autoSeedExclude?: readonly string[];
   /** Optional diagnostic sink; never receives prompt or belief text. */
   logger?: CortexPiLogger;
   /** Clock injection, forwarded to a locally opened engine. */
@@ -219,6 +236,8 @@ interface ExtensionState {
   bufferedTurns: BufferedTurn[];
   ingestTimer?: ReturnType<typeof setTimeout>;
   emittedWorkOrders: Set<string>;
+  /** Detached cold-repo auto-seed; never awaited by `session_start`. */
+  autoSeedPromise?: Promise<void>;
 }
 
 interface BoundCortex {
@@ -245,6 +264,9 @@ interface BoundOptions {
   cryptoShred: boolean;
   memoryIngestDelayMs: number;
   emitWorkOrderOnCompact: boolean;
+  autoSeedRepo: boolean;
+  autoSeedInclude?: readonly string[];
+  autoSeedExclude?: readonly string[];
   logger: CortexPiLogger;
   now?: () => number;
 }
@@ -320,6 +342,10 @@ async function onSessionStart(
     state.deliveredDeltas.clear();
     state.identityError = undefined;
 
+    // Opt-in, detached: the layout probe and the feeder sync both run off the
+    // `session_start` path, so a cold repository never delays a run.
+    startBackgroundAutoSeed(state, config, { engine, principal, scopeId });
+
     if (config.sessionTelemetry) {
       const digest = sha256Hex(
         `pi-session-start:${state.sessionKey}:${event.reason}:${engine.now()}`,
@@ -346,6 +372,73 @@ async function onSessionStart(
     state.identityError = error instanceof Error ? error.message : String(error);
     config.logger("cortex-pi: session_start failed", error);
   }
+}
+
+/**
+ * Opt-in cold-repository auto-seed (Wave 31).
+ *
+ * `session_start` must stay non-blocking, so both the subprocess-free layout
+ * probe and the `GitFeeder` sync run inside a detached microtask. At most one
+ * seed runs per extension instance; the promise is kept on the state so
+ * `session_shutdown` can let it settle before an owned engine closes, and every
+ * failure is swallowed into the logger instead of escaping as an unhandled
+ * rejection.
+ */
+function startBackgroundAutoSeed(
+  state: ExtensionState,
+  config: BoundOptions,
+  bound: BoundCortex,
+): void {
+  if (!config.autoSeedRepo) return;
+  if (state.autoSeedPromise !== undefined) return;
+
+  state.autoSeedPromise = new Promise<void>((resolve) => {
+    queueMicrotask(() => {
+      seedColdRepo(config, bound)
+        .catch((error: unknown) => {
+          try {
+            config.logger("cortex-pi: repo auto-seed failed", error);
+          } catch {
+            // Fail open: a broken logger must not surface as a rejection.
+          }
+        })
+        .then(resolve);
+    });
+  });
+}
+
+async function seedColdRepo(config: BoundOptions, bound: BoundCortex): Promise<void> {
+  const layout = detectGitRepoLayout(config.cwd);
+  if (!layout || !layout.repoRoot) return;
+
+  const repoName = layout.repoSlug ?? basename(layout.repoRoot);
+  if (repoName.length === 0) return;
+
+  // Warm-repo check: any *active* evidence already attributed to this repo (or
+  // to another checkout sharing its slug) means the ingest is done — a linked
+  // worktree must not re-ingest the main checkout's files.
+  const prefix = `git://${repoName}/`;
+  const warm = bound.engine
+    .listEvidence(bound.scopeId)
+    .some(
+      (evidence) =>
+        typeof evidence.sourceUri === "string" && evidence.sourceUri.startsWith(prefix),
+    );
+  if (warm) return;
+
+  const feeder = new GitFeeder({
+    repoDir: layout.repoRoot,
+    engine: bound.engine,
+    signer: bound.principal,
+    scopeId: bound.scopeId,
+    repoName,
+    ...(config.autoSeedInclude ? { include: config.autoSeedInclude } : {}),
+    ...(config.autoSeedExclude ? { exclude: config.autoSeedExclude } : {}),
+  });
+  const stats = await feeder.sync();
+  config.logger(
+    `cortex-pi: auto-seeded ${repoName} (${stats.filesAdded} file(s) added, ${stats.chunksAdded} chunk(s))`,
+  );
 }
 
 function onBeforeAgentStart(
@@ -556,6 +649,17 @@ async function onSessionShutdown(
   await flushBufferedTurns(state, config);
   await flushPending(state);
 
+  // Let a detached auto-seed settle before the owned engine closes: the feeder
+  // writes evidence, and the promise already absorbs its own failures.
+  if (state.autoSeedPromise !== undefined) {
+    try {
+      await state.autoSeedPromise;
+    } catch (error) {
+      config.logger("cortex-pi: repo auto-seed flush failed", error);
+    }
+    state.autoSeedPromise = undefined;
+  }
+
   if (state.ownsEngine && state.engine) {
     try {
       state.engine.close();
@@ -599,6 +703,9 @@ function normalizeOptions(options: CortexPiExtensionOptions): BoundOptions {
     cryptoShred: options.cryptoShred ?? true,
     memoryIngestDelayMs: resolveIngestDelayMs(options),
     emitWorkOrderOnCompact: options.emitWorkOrderOnCompact ?? false,
+    autoSeedRepo: options.autoSeedRepo ?? false,
+    ...(options.autoSeedInclude ? { autoSeedInclude: options.autoSeedInclude } : {}),
+    ...(options.autoSeedExclude ? { autoSeedExclude: options.autoSeedExclude } : {}),
     logger: options.logger ?? (() => {}),
     ...(options.now ? { now: options.now } : {}),
   };
@@ -1164,7 +1271,16 @@ function assertTool(
         content: { type: "string", description: "The claim" },
         kind: {
           type: "string",
-          enum: ["fact", "entity", "relation", "procedure", "summary", "community"],
+          enum: [
+            "fact",
+            "entity",
+            "relation",
+            "procedure",
+            "summary",
+            "community",
+            "task",
+            "instruction",
+          ],
           default: "fact",
         },
         claim_key: {
@@ -1610,7 +1726,16 @@ function optionalBeliefKind(
   return optionalEnum(
     params,
     key,
-    ["fact", "entity", "relation", "procedure", "summary", "community"] as const,
+    [
+      "fact",
+      "entity",
+      "relation",
+      "procedure",
+      "summary",
+      "community",
+      "task",
+      "instruction",
+    ] as const,
     fallback,
   );
 }

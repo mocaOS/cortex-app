@@ -55,5 +55,7 @@ export type {
   OpenCodeCortexPluginOptions,
   OpenCodePromptInput,
   OpenCodePromptResult,
+  OpenCodeSessionStartInput,
+  OpenCodeSessionStartResult,
   OpenCodeShutdownInput,
 } from "./plugin.ts";

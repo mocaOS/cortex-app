@@ -12,7 +12,9 @@
   "dependencies": {
     "@mocaos/cortex": "workspace:*",
     "@mocaos/cortex-cli": "workspace:@mocaos/cortex@*",
+    "@mocaos/cortex-connectors": "workspace:*",
     "@mocaos/cortex-core": "workspace:*",
+    "@mocaos/cortex-feeders": "workspace:*",
     "@mocaos/cortex-inspector": "workspace:*",
     "@mocaos/cortex-mcp": "workspace:*",
     "@mocaos/cortex-worker": "workspace:*"
