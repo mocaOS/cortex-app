@@ -183,6 +183,34 @@ Reading raw evidence stays available: `GET /v1/evidence?id=<evidenceId>` returns
 one record, and `GET /v1/evidence/by-source?scope=&sourceUri=&limit=` lists the
 active chunks for one source.
 
+## Recall
+
+`POST /v1/recall` is the evidence-first read; the body is `RecallRequest` and the
+field-by-field schema is in the [API reference](/api). `query` is required
+(1–4096 characters). Optional fields: `scope`, `k` (1–100, default 8),
+`maxTokens` (default 2000), `minStanding`, `includeHistory`, `asOf` /
+`asOfRecorded`, `embedderId`, `minRelevance`, `rerank` (default `false`),
+`useDecomposer`, `routerTau`, `evidenceBudget`, `conformalAlpha`, `recordTrace`
+(default `false`) and `lazyEnrichOnEscalation`; the snake_case aliases are
+accepted. The response carries `status` (`ok` | `nothing_known`), `items`,
+`fencedContext`, `watchDeltas` and `stats`, and every item is `instruction:
+false` — an empty scope answers `status: "nothing_known"` rather than a
+low-similarity guess.
+
+`lazyEnrichOnEscalation` is a **recall** field, not an enrichment one. Per
+request it opts into lazy Tier D: when the confidence router actually escalates
+the query and its top-K candidates include unenriched documents that hold real
+prose, the daemon queues one bounded background enrichment for exactly those
+documents. The recall answer itself is unchanged — same items, same scores, same
+bytes — because the enqueue is deferred behind the response. Jobs are deduped per
+`(scope, document)` for an hour, concurrency is bounded by the existing worker
+setting, and failures are counted, never retried in a loop. Omitting the field
+inherits the daemon setting (`CortexHttpOptions.lazyEnrichOnEscalation`, default
+`false`). A per-request `true` on a daemon whose flag is off spends model calls,
+so it requires at least the `ingest` role (`cortex_in_`) when a scoped key is
+presented; an open local daemon with no keys stays usable. There are zero new
+environment variables.
+
 ## Git sources: GitHub, GitLab and Gitea
 
 Repository connections are first-class and vendor-neutral. `POST /v1/sources/git`
@@ -537,7 +565,7 @@ answer `202` with a `jobId`; the graph stays readable while they run.
   quote-verified beliefs and community summaries, extracted by `concurrency`
   parallel calls. Body: optional `scope`, `mode` (`full` | `communities`),
   `concurrency` (1–64), `chunksPerCall` (1–24), `retireAutoScaffolding`,
-  `detailPass`, `maxChunks`, `extractBeliefs`, `lazyEnrichOnEscalation`,
+  `detailPass`, `maxChunks`, `extractBeliefs`,
   and the targeting pair `sourceUri` (one document) / `sourceUris` (trimmed,
   deduplicated, at most 200 — more than that is `400 invalid_request`).
   Omitting both targets runs the scope-wide incremental pass — the body `/ui`'s
@@ -572,18 +600,21 @@ never touched, and no evidence or belief is written during the cleanup. Pass
 
 ### Lazy Tier D
 
-`lazyEnrichOnEscalation` (default `false`) is the opt-in on-demand path. When the
-confidence router escalates a query and the top-K candidates include documents
-holding real prose but no recent enrichment, the daemon enqueues a background
-enrichment for exactly those documents. Recall is never blocked and the response's
-own scores are unchanged by the enqueue; jobs are deduped per `(scope, document)`
-so a document queued or enriched within the last hour is not re-queued;
-concurrency is bounded by the existing worker setting; failures are counted, never
-retried in a loop. The setting adds **zero new environment variables** and
-defaults off, so a fresh install stays Tier C until an operator opts in.
-`GET /v1/enrich/status` reports `lazyEnqueued`, `lazySkipped` and `lazyFailed`,
-and `/health` reports `capabilities.lazyEnrich` (`{ enabled, queued }`) without
-changing the three-light contract.
+Lazy Tier D is the opt-in on-demand counterpart of the recall flag — set it per
+request with `lazyEnrichOnEscalation` on `POST /v1/recall` (see [Recall](#recall))
+or for the whole daemon with `CortexHttpOptions.lazyEnrichOnEscalation`. When an
+escalated query's top-K candidates include documents holding real prose but no
+recent enrichment, the daemon enqueues a background enrichment for exactly those
+documents. Recall is never blocked and the response's own scores are unchanged by
+the enqueue; jobs are deduped per `(scope, document)` so a document queued or
+enriched within the last hour is not re-queued; concurrency is bounded by the
+existing worker setting; failures are counted, never retried in a loop. Both
+switches default off and add **zero new environment variables**, so a fresh
+install stays Tier C until an operator opts in. `GET /v1/enrich/status` reports
+`lazyEnqueued`, `lazySkipped` and `lazyFailed` for the resolved scope — even when
+that scope has no job of its own yet — and `/health` reports
+`capabilities.lazyEnrich` (`{ enabled, queued }`) without changing the
+three-light contract.
 
 ### Abort is wire-level
 
@@ -592,12 +623,14 @@ changing the three-light contract.
 at the socket: the abort trips the job's `AbortSignal`, which is threaded into the
 extraction `completeJson` call and the embedder's batch request, so an in-flight
 body is torn down instead of awaited and no further batch of spend is streamed.
-The route answers `{ status: "aborted" }`; a job that already finished answers
-`aborted: false` rather than an error, so an operator's stop button is always safe
-to press. An aborted job is not a failure: whatever committed stays committed, the
-job settles `cancelled` with the batch index it reached, usage for a batch
-cancelled mid-body is never double-counted, and a fresh start resumes from the
-incremental state.
+The route answers `{ status: "aborted", aborted: true, job }` when it really
+stopped a run. With no active job it answers `status: "idle"`, and a job that
+already finished reports its settled status, both with `aborted: false` rather
+than an error, so an operator's stop button is always safe to press. An aborted
+job is not a failure: whatever committed stays committed, the job settles
+`status: "cancelled"` with `lastStatus: "aborted"` and the batch index it
+reached, usage for a batch cancelled mid-body is never double-counted, and a
+fresh start resumes from the incremental state.
 
 A re-embed batch whose embed request fails is bisected down to single items, so
 one oversized or poisoned chunk can never mark its healthy neighbours failed. A
@@ -621,7 +654,9 @@ a scope that already has a running job re-attaches and returns
 
 `GET /v1/enrich/status` and `GET /v1/reembed/status` take an optional `jobId`
 (else the most recent job, optionally filtered by `scope`) and return `status`
-(`running` | `completed` | `failed` | `aborted`), the latest `progress` snapshot,
+(`running` | `completed` | `failed` | `cancelled`, or `idle` when the scope has
+no job of its own yet), a separate `lastStatus` (an aborted run is `aborted`
+there while `status` stays `cancelled`), the latest `progress` snapshot,
 `error` when failed and the job record. The enrichment status also carries live
 `counts` (`entities`, `relations`, `communitySummaries`, plus the coverage
 counters `activeEvidence`, `enrichedEvidence`, `skippedLowSignalEvidence`,

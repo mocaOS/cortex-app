@@ -184,8 +184,8 @@ is the default, so once Tier D typed entities and relations cover the scope the
 Tier A/B graph readable are pruned. Curated and LLM-typed entities and relations
 are never touched, and no evidence or belief is written during the cleanup. Pass
 `retireAutoScaffolding: false` to keep the co-occurrence scaffolding. The legacy
-`profile` request field is still accepted as a **deprecated no-op**, so an older
-client never fails with a `400`; it no longer selects anything.
+`profile` request field is accepted as a deprecated no-op (see the
+[REST API](/guides/rest-api#the-canonical-tier-d-pipeline)).
 
 ### Abort is wire-level, and lazy Tier D is opt-in
 
@@ -193,14 +193,18 @@ client never fails with a `400`; it no longer selects anything.
 `jobId` or `scope`, and the teardown happens at the socket: the abort route trips
 the job's `AbortSignal`, so an in-flight extraction or embed body is torn down
 instead of being awaited and the connection closes rather than streaming one
-more batch of spend. The route answers `{ status: "aborted" }`; an idle daemon
-answers `aborted: false` rather than an error, so a stop button is always safe to
-press. A stopped job settles `cancelled`, keeps whatever committed, never
-double-counts a batch cancelled mid-body, and a fresh start resumes from the
-incremental `enrichment_state` state. Unchanged chunks are never re-billed.
+more batch of spend. The route answers `{ status: "aborted", aborted: true }` when
+it really stopped a run; with no active job it answers `status: "idle"`, and a
+job that already finished reports its settled status, both with `aborted: false`
+rather than an error, so a stop button is always safe to press. A stopped job
+settles `status: "cancelled"` with `lastStatus: "aborted"`, keeps whatever
+committed, never double-counts a batch cancelled mid-body, and a fresh start
+resumes from the incremental `enrichment_state` state. Unchanged chunks are never
+re-billed.
 
-`lazyEnrichOnEscalation` (default `false`) lets the confidence router file work
-instead of only reading: when a query escalates and its top-K candidates include
+Lazy Tier D is opt-in and **off by default**: `lazyEnrichOnEscalation` is set per
+recall request or once on the daemon, and it lets the confidence router file work
+instead of only reading. When a query escalates and its top-K candidates include
 documents that hold real prose but no recent enrichment, the daemon enqueues a
 **background** enrichment for exactly those documents. Recall is never blocked
 and the response's own scores are unchanged by the enqueue, so switching it on
@@ -208,7 +212,9 @@ can only improve the *next* answer's graph. Jobs are deduped per
 `(scope, document)` — a document queued or enriched within the last hour is not
 re-queued — concurrency is bounded by the existing worker setting, failures are
 counted rather than retried in a loop, and there are **zero new environment
-variables**. A fresh install stays Tier C until an operator opts in.
+variables**. A fresh install stays Tier C until an operator opts in; a
+per-request `true` on a daemon whose flag is off needs at least the `ingest` role
+when a scoped key is presented.
 
 **Claim-set provenance conservation.** Entities and relations store their support
 as a claim set, not one parent. `forget()` — or a document update superseding a

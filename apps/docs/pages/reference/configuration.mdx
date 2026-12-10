@@ -262,7 +262,7 @@ documented default, never a silent behaviour change:
 | `conformalAlpha` | `CortexEngineOptions`, `RecallRequest` | `0.20` | CHASE significance level α for conformal evidence-set sizing; `1 − α` is the coverage that must be certified or abstained |
 | `conformalCalibration` | `CortexEngineOptions`, `RecallRequest` | unset | A pre-calibrated threshold; unset means the selector reports `uncertified` instead of claiming a certificate |
 | `recordTrace` | `RecallRequest` | `false` | Write one `traversal_traces` row for the request; off by default so the hot path pays no write |
-| `lazyEnrichOnEscalation` | `CortexEngineOptions` | `false` | Opt-in on-demand Tier D: when a query escalates and its top-K includes unenriched documents that hold real prose, enqueue a background enrichment for exactly those. Recall is never blocked, jobs are deduped per `(scope, document)` for one hour, failures are counted not retried, and the setting adds no `CORTEX_*` variable |
+| `lazyEnrichOnEscalation` | `CortexHttpOptions` (daemon) and the `POST /v1/recall` body (`RecallRequest`) | `false` | Opt-in lazy Tier D. As a daemon option it applies to every caller; as a per-request recall flag on a daemon whose flag is off it spends model calls, so it needs at least the `ingest` role when a scoped key is presented (an open keyless daemon stays usable). When an escalated query's top-K names unenriched prose documents, one bounded background enrichment is queued for exactly those, deduped per `(scope, document)` for an hour, never blocking or changing the recall answer. No `CORTEX_*` variable |
 
 Heavy Mode uses the **existing** ingest role: `CORTEX_INGEST_MODEL` is what makes
 escalation possible, and with the role unset the router never escalates — the
