@@ -49,6 +49,133 @@ const GRAM_WEIGHT = 0.35;
 const MIN_GRAM = 3;
 const MAX_GRAM = 5;
 
+/**
+ * Wave 34: German diacritic folding for the *lexical* helper only.
+ *
+ * `DeterministicMultilingualEmbedder` keeps its original `v2` feature set and
+ * vectors bit-identical: hashing folded companions under `v2@256` would mutate
+ * a stamped vector space. FTS query expansion uses these pure string helpers
+ * instead, so recall gains the cognate bridge with zero vector drift.
+ */
+const UMLAUT_TRANSLITERATION: Readonly<Record<string, string>> = {
+  ä: "ae",
+  ö: "oe",
+  ü: "ue",
+  ß: "ss",
+};
+const UMLAUT_STRIPPED: Readonly<Record<string, string>> = {
+  ä: "a",
+  ö: "o",
+  ü: "u",
+  ß: "ss",
+};
+
+/** German linking morphemes and frequent compound suffixes used by FTS expansion. */
+const GERMAN_COMPOUND_SUFFIXES: ReadonlyArray<string> = [
+  "forschung",
+  "politik",
+  "vertrag",
+  "system",
+  "schutz",
+  "gesetz",
+  "analyse",
+  "prüfung",
+  "kontrolle",
+  "sicherheit",
+  "speicher",
+  "verwaltung",
+];
+const GERMAN_LINKING_MORPHEMES: ReadonlyArray<string> = ["es", "en", "s", "n"];
+const MIN_COMPOUND_PART = 4;
+
+/** Fold every umlaut/eszett with the `ae/oe/ue/ss` transliteration. */
+function transliterateGerman(word: string): string {
+  return word.replace(/[äöüß]/gu, (character) => UMLAUT_TRANSLITERATION[character] ?? character);
+}
+
+/** Fold every umlaut to its base vowel (`ä→a`) and `ß→ss`. */
+function stripGermanUmlauts(word: string): string {
+  return word.replace(/[äöüß]/gu, (character) => UMLAUT_STRIPPED[character] ?? character);
+}
+
+/** Both deterministic ASCII foldings of a word, deduplicated (never the input twice). */
+function foldGermanWordVariants(word: string): string[] {
+  const variants: string[] = [];
+  const push = (value: string): void => {
+    if (value.length === 0 || value === word || variants.includes(value)) return;
+    variants.push(value);
+  };
+  push(transliterateGerman(word));
+  push(stripGermanUmlauts(word));
+  return variants;
+}
+
+/**
+ * Lexical expansions for German compound queries: umlaut/eszett-folded
+ * variants plus compound constituents found on frequent suffix boundaries.
+ *
+ * This is deliberately *additive* for FTS query expansion — the original term
+ * stays in the query, and this helper returns only the extra ASCII/constituent
+ * terms. It never touches {@link DeterministicMultilingualEmbedder.id} or the
+ * stored vectors, so existing byte-equality and cosine assertions stay valid.
+ *
+ * Example: `expandMultilingualLexicalTerms("Kündigungsfrist")` returns
+ * `kuendigungsfrist`, `kundigungsfrist`, and the `kündigung`/`kuendigung`/
+ * `kundigung`/`frist` constituents.
+ */
+export function expandMultilingualLexicalTerms(text: string): string[] {
+  const normalized = String(text ?? "")
+    .normalize("NFKC")
+    .toLowerCase();
+  const words = normalized.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const expansions: string[] = [];
+  const seen = new Set<string>();
+  const push = (term: string): void => {
+    if (term.length < 2 || seen.has(term)) return;
+    seen.add(term);
+    expansions.push(term);
+  };
+
+  for (const word of words) {
+    const foldedVariants = [word, ...foldGermanWordVariants(word)];
+    for (const variant of foldedVariants) {
+      if (variant !== word) push(variant);
+    }
+
+    // Compound constituents: reuse the shared conservative splitter (it folds
+    // umlauts internally), then add their ASCII variants too.
+    if (word.length >= 10 && /^\p{L}+$/u.test(word)) {
+      for (const part of splitGermanCompound(word)) {
+        push(part);
+        for (const folded of foldGermanWordVariants(part)) push(folded);
+      }
+    }
+
+    // Suffix-boundary split on frequent German compound heads. Works on both
+    // foldings so `Prüfungsordnung` and `Pruefungsordnung` behave the same; a
+    // short word is not a compound and is left alone.
+    for (const folded of foldedVariants) {
+      if (folded.length < 10) continue;
+      for (const suffix of GERMAN_COMPOUND_SUFFIXES) {
+        for (const suffixVariant of [suffix, ...foldGermanWordVariants(suffix)]) {
+          if (!folded.endsWith(suffixVariant)) continue;
+          const prefix = folded.slice(0, folded.length - suffixVariant.length);
+          if (prefix.length < MIN_COMPOUND_PART) continue;
+          push(prefix);
+          push(suffixVariant);
+          for (const linking of GERMAN_LINKING_MORPHEMES) {
+            if (!prefix.endsWith(linking)) continue;
+            const stripped = prefix.slice(0, prefix.length - linking.length);
+            if (stripped.length >= MIN_COMPOUND_PART) push(stripped);
+            break;
+          }
+        }
+      }
+    }
+  }
+  return expansions;
+}
+
 function fnv1a(input: string, seed = 0x811c9dc5): number {
   let hash = seed >>> 0;
   for (let i = 0; i < input.length; i += 1) {

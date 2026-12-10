@@ -304,6 +304,321 @@ export function blendPostRerank<T extends PostRerankCandidate>(
     .map((entry) => entry.candidate);
 }
 
+// ---- Wave 34: interior-supervised fusion for uncalibrated pre-rerank arms ----
+
+/**
+ * Z-score standardise a score window and map it through a logistic into the
+ * *interior* of `(0, 1)`.
+ *
+ * `minMaxNormalize` is rank-preserving but not gap-preserving: it forces the
+ * window's best item to `1` and its worst to `0` even when the underlying
+ * scores differ by `0.003` (`0.033 vs 0.030`). That is exactly the failure
+ * RidgeRank (arXiv:2609.34192, Prop 1) describes for uncalibrated RRF arms: the
+ * fusion then treats a noise-level gap as certainty and lets the reranker
+ * overrule real pre-rerank coverage.
+ *
+ * Z-scores keep the size of the gap (in standard deviations) and the logistic
+ * keeps every value strictly inside `(0, 1)`, so no single arm can own an
+ * endpoint. A flat window (population `std < 1e-9`) or fewer than two values
+ * carries no ordering evidence and returns the neutral `0.5`.
+ */
+export function zScoreNormalize(values: readonly number[]): number[] {
+  const out: number[] = new Array<number>(values.length).fill(0.5);
+  if (values.length <= 1) return out;
+
+  let count = 0;
+  let sum = 0;
+  for (const value of values) {
+    if (!Number.isFinite(value)) continue;
+    count += 1;
+    sum += value;
+  }
+  if (count <= 1) return out;
+  const mean = sum / count;
+  let squared = 0;
+  for (const value of values) {
+    if (!Number.isFinite(value)) continue;
+    const delta = value - mean;
+    squared += delta * delta;
+  }
+  const std = Math.sqrt(squared / count);
+  if (!(std >= 1e-9)) return out;
+
+  // Keep the logistic strictly inside `(0, 1)`: `Math.exp(-740)` underflows to
+  // zero, which would round a huge but finite z-score to exactly `1`.
+  const interiorMin = 1e-12;
+  const interiorMax = 1 - 1e-12;
+  for (let index = 0; index < values.length; index += 1) {
+    const value = values[index];
+    if (value === undefined || !Number.isFinite(value)) continue;
+    const logistic = sigmoid((value - mean) / std);
+    out[index] = Math.min(interiorMax, Math.max(interiorMin, logistic));
+  }
+  return out;
+}
+
+/**
+ * Pearson correlation of two aligned score windows in `[-1, 1]`.
+ *
+ * This is the observable, label-free "interior agreement" signal the adaptive
+ * rerank weight reads: no relevance labels, no model-specific calibration,
+ * just whether the reranker and the pre-rerank arms order the same window the
+ * same way. Degenerate input (fewer than three pairs, mismatched length,
+ * non-finite values, zero variance) carries no agreement evidence and returns
+ * `0`, which the weight policy treats as "disagreement / unknown".
+ */
+export function pearsonCorrelation(xs: readonly number[], ys: readonly number[]): number {
+  // Pearson correlation is defined on *paired* samples: a length mismatch is
+  // degenerate evidence, not an implicit prefix correlation.
+  if (xs.length !== ys.length) return 0;
+  const length = xs.length;
+  if (length < 3) return 0;
+  let sumX = 0;
+  let sumY = 0;
+  for (let index = 0; index < length; index += 1) {
+    const x = xs[index];
+    const y = ys[index];
+    if (x === undefined || y === undefined || !Number.isFinite(x) || !Number.isFinite(y)) return 0;
+    sumX += x;
+    sumY += y;
+  }
+  const meanX = sumX / length;
+  const meanY = sumY / length;
+  let covariance = 0;
+  let varianceX = 0;
+  let varianceY = 0;
+  for (let index = 0; index < length; index += 1) {
+    const dx = (xs[index] ?? meanX) - meanX;
+    const dy = (ys[index] ?? meanY) - meanY;
+    covariance += dx * dy;
+    varianceX += dx * dx;
+    varianceY += dy * dy;
+  }
+  if (varianceX <= 1e-18 || varianceY <= 1e-18) return 0;
+  const rho = covariance / Math.sqrt(varianceX * varianceY);
+  if (!Number.isFinite(rho)) return 0;
+  return Math.max(-1, Math.min(1, rho));
+}
+
+export interface AdaptiveRerankWeightBounds {
+  min?: number;
+  max?: number;
+  base?: number;
+  slope?: number;
+}
+
+/** Defaults for a *pointwise, uncalibrated* pre-rerank arm (RidgeRank, R3 A4). */
+const ADAPTIVE_WEIGHT_DEFAULT_BASE = 0.5;
+const ADAPTIVE_WEIGHT_DEFAULT_SLOPE = 0.22;
+const ADAPTIVE_WEIGHT_DEFAULT_MIN = 0.45;
+const ADAPTIVE_WEIGHT_DEFAULT_MAX = 0.72;
+
+/**
+ * Agreement-adaptive rerank weight for an uncalibrated pre-rerank arm.
+ *
+ * `weight = clamp(base + slope * max(0, rho), min, max)` with defaults
+ * `base = 0.50`, `slope = 0.22`, `min = 0.45`, `max = 0.72`.
+ *
+ * When the reranker and the pre-rerank ordering disagree (`rho ≈ 0`) the
+ * pre-rerank coverage keeps at least its `0.50` share; when they agree
+ * (`rho → 1`) the reranker may grow to `0.72`, never `1.0`. The brief's
+ * `-6.8 pp` Tier B regression on `crossdoc_synthesis` came from a
+ * min-max-amplified, pointwise rerank arm taking over the window; an interior
+ * ceiling keeps the graph/coverage legs alive even for a confident reranker.
+ */
+export function adaptiveRerankWeight(
+  preScores: readonly number[],
+  rerankScores: readonly number[],
+  bounds: AdaptiveRerankWeightBounds = {},
+): number {
+  const base =
+    bounds.base !== undefined && Number.isFinite(bounds.base)
+      ? bounds.base
+      : ADAPTIVE_WEIGHT_DEFAULT_BASE;
+  const slope =
+    bounds.slope !== undefined && Number.isFinite(bounds.slope)
+      ? bounds.slope
+      : ADAPTIVE_WEIGHT_DEFAULT_SLOPE;
+  const requestedMin =
+    bounds.min !== undefined && Number.isFinite(bounds.min)
+      ? bounds.min
+      : ADAPTIVE_WEIGHT_DEFAULT_MIN;
+  const requestedMax =
+    bounds.max !== undefined && Number.isFinite(bounds.max)
+      ? bounds.max
+      : ADAPTIVE_WEIGHT_DEFAULT_MAX;
+  // Normalise an inverted range (`min > max`) instead of returning `NaN` or
+  // silently ignoring one bound; every result stays inside the sorted bounds.
+  const min = Math.min(requestedMin, requestedMax);
+  const max = Math.max(requestedMin, requestedMax);
+  const rho = pearsonCorrelation(preScores, rerankScores);
+  const weight = base + slope * Math.max(0, rho);
+  return Math.min(max, Math.max(min, weight));
+}
+
+export interface BlendUncalibratedRerankOptions {
+  /** Optional PPR scores, aligned with `preScores`, as a bounded tie-break. */
+  pprScores?: readonly number[];
+  /** Optional hop-discovery scores, aligned with `preScores`, as a tie-break. */
+  hopScores?: readonly number[];
+  /** Optional upper bound for the adaptive rerank weight (`<= 0.72` by default). */
+  maxRerankWeight?: number;
+}
+
+export interface BlendUncalibratedRerankResult {
+  scores: number[];
+  rerankWeight: number;
+  correlation: number;
+}
+
+/** Bounded tie-break weights: graph legs may nudge, never own the window. */
+const BLEND_PPR_TIEBREAK_WEIGHT = 0.06;
+const BLEND_HOP_TIEBREAK_WEIGHT = 0.05;
+
+/**
+ * Blend z-score-standardised pre-rerank and rerank arms with the adaptive
+ * interior weight, plus optional bounded PPR/hop tie-breaks.
+ *
+ * All terms are already in `(0, 1)`; the sum is divided by the total weight so
+ * the result stays bounded, and every returned value is finite (non-finite
+ * inputs normalise to the neutral `0.5`). The pre-rerank arm always keeps at
+ * least `1 - maxWeight` of the blend, which is the coverage protection the
+ * min-max path lost.
+ */
+export function blendUncalibratedRerank(
+  preScores: readonly number[],
+  rerankScores: readonly number[],
+  options: BlendUncalibratedRerankOptions = {},
+): BlendUncalibratedRerankResult {
+  const length = Math.max(preScores.length, rerankScores.length);
+  const correlation = pearsonCorrelation(preScores, rerankScores);
+  if (length === 0) {
+    return { scores: [], rerankWeight: adaptiveRerankWeight(preScores, rerankScores), correlation };
+  }
+
+  const maxWeight =
+    options.maxRerankWeight !== undefined && Number.isFinite(options.maxRerankWeight)
+      ? Math.min(1, Math.max(0, options.maxRerankWeight))
+      : undefined;
+  let rerankWeight = adaptiveRerankWeight(preScores, rerankScores);
+  if (maxWeight !== undefined) rerankWeight = Math.min(rerankWeight, maxWeight);
+  rerankWeight = Math.min(1, Math.max(0, rerankWeight));
+
+  const preNorm = zScoreNormalize(preScores);
+  const rerankNorm = zScoreNormalize(rerankScores);
+  const pprNorm = options.pprScores ? zScoreNormalize(options.pprScores) : undefined;
+  const hopNorm = options.hopScores ? zScoreNormalize(options.hopScores) : undefined;
+
+  const pprWeight = pprNorm ? BLEND_PPR_TIEBREAK_WEIGHT : 0;
+  const hopWeight = hopNorm ? BLEND_HOP_TIEBREAK_WEIGHT : 0;
+  const totalWeight = 1 + pprWeight + hopWeight;
+
+  const scores: number[] = new Array<number>(length);
+  for (let index = 0; index < length; index += 1) {
+    const pre = preNorm[index] ?? 0.5;
+    const rerank = rerankNorm[index] ?? 0.5;
+    let blended = (1 - rerankWeight) * pre + rerankWeight * rerank;
+    if (pprNorm) blended += pprWeight * (pprNorm[index] ?? 0.5);
+    if (hopNorm) blended += hopWeight * (hopNorm[index] ?? 0.5);
+    const normalized = blended / totalWeight;
+    scores[index] = Number.isFinite(normalized) ? normalized : 0.5;
+  }
+  return { scores, rerankWeight, correlation };
+}
+
+export interface CosineDedupSelection<T> {
+  selected: T[];
+  dropped: number;
+}
+
+function cosineOfVectors(
+  a: Float32Array | readonly number[],
+  b: Float32Array | readonly number[],
+): number {
+  const length = Math.min(a.length, b.length);
+  if (length === 0) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let index = 0; index < length; index += 1) {
+    const x = a[index] ?? 0;
+    const y = b[index] ?? 0;
+    dot += x * y;
+    normA += x * x;
+    normB += y * y;
+  }
+  if (normA === 0 || normB === 0) return 0;
+  const cosine = dot / Math.sqrt(normA * normB);
+  return Number.isFinite(cosine) ? Math.max(-1, Math.min(1, cosine)) : 0;
+}
+
+/**
+ * Greedy cosine-dedup selection that **backfills from the tail**.
+ *
+ * The historical post-`k` dedup shrank `k = 10` windows to 6–9 items: it cut
+ * the window to `k`, then removed near-duplicates without replacements. This
+ * selector walks the *whole* candidate list in order, skips an item only when
+ * its cosine similarity to an already-selected item is `>= threshold`, and
+ * keeps scanning until `selected.length === k` or the list is exhausted.
+ *
+ * Items without a vector are not comparable and are always selectable;
+ * `dropped` counts only real near-duplicate skips. `k = Infinity` keeps the
+ * whole list (still deduplicated), `threshold = Infinity` disables dedup, and
+ * an inverted/invalid bound never yields `NaN`. Deterministic and
+ * allocation-light (one cosine pass per candidate against the selected set).
+ */
+export function selectWithCosineDedupAndBackfill<T>(
+  items: readonly T[],
+  k: number,
+  getVector: (item: T) => Float32Array | readonly number[] | undefined,
+  threshold: number,
+): CosineDedupSelection<T> {
+  const selected: T[] = [];
+  let limit: number;
+  if (k === Number.POSITIVE_INFINITY) {
+    // "Keep everything": the selector still dedups, but exhausts the input.
+    limit = items.length;
+  } else if (!Number.isFinite(k) || k <= 0) {
+    return { selected, dropped: 0 };
+  } else {
+    limit = Math.floor(k);
+  }
+  // `threshold === Infinity` disables dedup: cosine is bounded by 1, so
+  // `cosine >= Infinity` is never true and no pair is dropped.
+  const similarityThreshold = Number.isFinite(threshold)
+    ? threshold
+    : threshold === Number.POSITIVE_INFINITY
+      ? Number.POSITIVE_INFINITY
+      : 1;
+
+  const vectors: Array<Float32Array | readonly number[] | undefined> = [];
+  let dropped = 0;
+  for (const item of items) {
+    if (selected.length >= limit) break;
+    const vector = getVector(item);
+    if (vector === undefined || vector.length === 0) {
+      selected.push(item);
+      vectors.push(undefined);
+      continue;
+    }
+    let duplicate = false;
+    for (const accepted of vectors) {
+      if (accepted === undefined) continue;
+      if (cosineOfVectors(vector, accepted) >= similarityThreshold) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) {
+      dropped += 1;
+      continue;
+    }
+    selected.push(item);
+    vectors.push(vector);
+  }
+  return { selected, dropped };
+}
+
 export interface ConvexPreRerankInput {
   bm25Scores: ReadonlyMap<string, number>;
   denseScores: ReadonlyMap<string, number>;

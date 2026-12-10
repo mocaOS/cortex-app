@@ -100,6 +100,39 @@ const WINDOW_TF_SATURATION = 0.8;
 /** Blend of the best local window score with the whole-document score. */
 const WINDOW_BLEND = 0.85;
 
+/**
+ * Wave 34 (R3 A4): per-sentence peak coverage. A tight answer sentence that
+ * covers most query concepts is strong evidence the flat bag-of-words score
+ * cannot see, but it must only nudge the established lexical mix: 0.12 of the
+ * remaining headroom, applied monotonically so no document ever loses score.
+ */
+const SENTENCE_PEAK_WEIGHT = 0.12;
+/** Only the first 24 sentences are considered; deterministic and bounded. */
+const SENTENCE_PEAK_MAX_SENTENCES = 24;
+/** Never scan more than the first 2,400 chars for sentence evidence. */
+const SENTENCE_PEAK_SCAN_CHARS = 2_400;
+/**
+ * A "sentence" longer than this is a punctuation-free passage, not an answer
+ * sentence. Skipping it keeps the feature off the hot path for padded
+ * 6,000-char benchmark documents while real sentences stay well below the cap.
+ */
+const SENTENCE_PEAK_MAX_SENTENCE_CHARS = 600;
+/**
+ * A sentence is only a *peak* when it covers at least this share of the query
+ * concepts. A 3-of-4 sentence is already visible to the flat coverage score;
+ * the per-sentence signal exists to reward the tight answer sentence that
+ * covers essentially the whole question, and the floor keeps the feature from
+ * perturbing windows whose lexical heads are already near-identical.
+ */
+const SENTENCE_PEAK_MIN_COVERAGE = 0.8;
+/**
+ * Exact numeric/year/percent/unit/code match bonus. Query anchors are rare and
+ * highly discriminative (`18`, `2023`, `25%`, `node-3`, `v2`, `pge2`), so a
+ * verbatim match is worth up to 0.08 — bounded so it can never overpower the
+ * coverage mix and capped to keep scores in `[0, 1]`.
+ */
+const ANCHOR_BONUS_SCALE = 0.08;
+
 function clamp01(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
   if (value >= 1) return 1;
@@ -1010,12 +1043,192 @@ function bestLocalWindowScore(
 }
 
 /**
+ * Best single-sentence query-concept coverage in `[0, 1]`.
+ *
+ * Splits only on the documented sentence boundaries (`/[.!?\n]+/`), considers
+ * the first {@link SENTENCE_PEAK_MAX_SENTENCES} non-empty sentences within the
+ * first {@link SENTENCE_PEAK_SCAN_CHARS} characters, and scores each by
+ * distinct query-stem coverage normalised by the query length (a one-token
+ * sentence cannot claim to answer a six-concept query). This is the per-sentence
+ * peak signal a flat bag-of-words coverage score cannot see.
+ *
+ * The scan cap, the early delimiter test and the max-sentence-length cap keep
+ * the feature cheap: punctuation-free long passages pay zero second
+ * tokenization, and no candidate is scanned beyond 2,400 chars.
+ */
+function sentencePeakCoverage(
+  text: string,
+  queryIndex: QueryStemIndex,
+  termCount: number,
+  hits: Uint8Array,
+): number {
+  // A single-concept query has no "one sentence answers it" gap to close.
+  if (termCount < 2 || text.length === 0) return 0;
+  const scanEnd = Math.min(text.length, SENTENCE_PEAK_SCAN_CHARS);
+  let hasDelimiter = false;
+  for (let index = 0; index < scanEnd; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 46 || code === 33 || code === 63 || code === 10) {
+      hasDelimiter = true;
+      break;
+    }
+  }
+  if (!hasDelimiter) return 0;
+  const scratch: string[] = [];
+  let best = 0;
+  let sentences = 0;
+  let segmentStart = 0;
+  for (let index = 0; index <= scanEnd; index += 1) {
+    const atEnd = index === scanEnd;
+    if (!atEnd) {
+      const code = text.charCodeAt(index);
+      if (code !== 46 && code !== 33 && code !== 63 && code !== 10) continue;
+    }
+    if (index > segmentStart) {
+      const segmentLength = index - segmentStart;
+      if (segmentLength <= SENTENCE_PEAK_MAX_SENTENCE_CHARS) {
+        scratch.length = 0;
+        tokenizeInto(text.slice(segmentStart, index), scratch);
+        if (scratch.length > 0) {
+          hits.fill(0, 0, termCount);
+          let matched = 0;
+          for (const token of scratch) {
+            const termIndex = queryIndex.termIndexOfStem.get(tokenFactsForString(token).stem);
+            if (termIndex === undefined || termIndex >= termCount) continue;
+            if (hits[termIndex] === 0) {
+              hits[termIndex] = 1;
+              matched += 1;
+            }
+          }
+          if (matched > 0) {
+            const coverage = matched / termCount;
+            if (coverage >= SENTENCE_PEAK_MIN_COVERAGE) {
+              // Query-length normalisation: a sentence shorter than the query
+              // can only cover the share of concepts it has room for.
+              const lengthFactor = Math.min(1, scratch.length / Math.max(1, termCount));
+              const peak = coverage * lengthFactor;
+              if (peak > best) best = peak;
+            }
+          }
+          sentences += 1;
+          if (sentences >= SENTENCE_PEAK_MAX_SENTENCES) break;
+        }
+      } else {
+        // A punctuation-free span is not a sentence; count it against the
+        // 24-sentence budget but do not pay a second tokenization for it.
+        sentences += 1;
+        if (sentences >= SENTENCE_PEAK_MAX_SENTENCES) break;
+      }
+    }
+    segmentStart = index + 1;
+  }
+  return clamp01(best);
+}
+
+/**
+ * Query numeric/year/percent/code anchors.
+ *
+ * Numeric anchors treat letters, digits, `_` and `-` as the same word, so
+ * `node-3` is one code anchor and does not also contribute a bare `3`. Code
+ * anchors are letter+digit tokens (`v2`, `pge2`, `3d`), separator-joined
+ * identifiers (`node-3`, dates) and all-caps acronyms (`IBP`). Order is
+ * first-seen and deduplicated.
+ */
+export function extractQueryAnchors(query: string): string[] {
+  const anchors: string[] = [];
+  const seen = new Set<string>();
+  const push = (value: string): void => {
+    if (value.length === 0 || seen.has(value)) return;
+    seen.add(value);
+    anchors.push(value);
+  };
+  const normalized = query.normalize("NFKC").toLowerCase();
+  for (const match of normalized.match(NUMERIC_ANCHOR_PATTERN) ?? []) push(match);
+  for (const match of normalized.match(CODE_ANCHOR_PATTERN) ?? []) {
+    if (!/\d/u.test(match)) continue;
+    if (!/[\p{L}]/u.test(match) && !/[-_.]/u.test(match)) continue;
+    push(match);
+  }
+  for (const match of query.normalize("NFKC").match(ACRONYM_ANCHOR_PATTERN) ?? []) {
+    const anchor = match.toLowerCase();
+    if (isRetrievalStopword(anchor)) continue;
+    push(anchor);
+  }
+  return anchors;
+}
+
+const NUMERIC_ANCHOR_PATTERN =
+  /(?<![\p{L}\p{N}_-])\d+(?:[.,]\d+)?%?(?![\p{L}\p{N}_-])/gu;
+const CODE_ANCHOR_PATTERN = /[\p{L}\p{N}]+(?:[-_.][\p{L}\p{N}]+)*/gu;
+const ACRONYM_ANCHOR_PATTERN = /\b[A-Z][A-Z0-9]{1,5}\b/gu;
+
+/**
+ * True when the character at `index` belongs to an identifier token
+ * (letter, digit, `_` or `-`), matching the anchor extraction boundaries.
+ */
+function isAnchorWordChar(text: string, index: number): boolean {
+  if (index < 0 || index >= text.length) return false;
+  const code = text.charCodeAt(index);
+  if (code >= 97 && code <= 122) return true;
+  if (code >= 48 && code <= 57) return true;
+  if (code === 95 || code === 45) return true;
+  if (code < 128) return false;
+  return /[\p{L}\p{N}]/u.test(text[index] ?? "");
+}
+
+/** Verbatim, word-boundary match of one anchor inside lowercased `text`. */
+function containsAnchor(text: string, anchor: string): boolean {
+  let index = text.indexOf(anchor);
+  while (index >= 0) {
+    const before = index - 1;
+    const after = index + anchor.length;
+    if (!isAnchorWordChar(text, before) && !isAnchorWordChar(text, after)) return true;
+    index = text.indexOf(anchor, index + 1);
+  }
+  return false;
+}
+
+/** Share of query anchors the candidate matches verbatim, in `[0, 1]`. */
+export function anchorMatchRatio(text: string, anchors: readonly string[]): number {
+  if (anchors.length === 0) return 0;
+  const lowered = NON_ASCII_PATTERN.test(text)
+    ? text.normalize("NFKC").toLowerCase()
+    : text.toLowerCase();
+  let matched = 0;
+  for (const anchor of anchors) {
+    if (containsAnchor(lowered, anchor)) matched += 1;
+  }
+  return clamp01(matched / anchors.length);
+}
+
+/**
+ * Apply the Wave 34 interior evidence signals on top of the established score.
+ *
+ * Both additions are monotone and only use remaining headroom, so the existing
+ * `max(flat, local)` floor invariant holds: a document's score can rise, never
+ * fall. The anchor bonus is a bounded additive term and the final value is
+ * clamped into `[0, 1]`.
+ */
+function applyInteriorEvidence(
+  baseScore: number,
+  sentencePeak: number,
+  anchorRatio: number,
+): number {
+  const boundedBase = clamp01(baseScore);
+  const headroom = Math.max(0, 1 - boundedBase);
+  let score = boundedBase + SENTENCE_PEAK_WEIGHT * sentencePeak * headroom;
+  if (anchorRatio > 0) score += ANCHOR_BONUS_SCALE * anchorRatio;
+  return clamp01(score);
+}
+
+/**
  * Full document score for any length, plus best-local-window rescue for long
  * documents (multi-session transcripts and long notes) where the answer sits in
  * one tight passage surrounded by unrelated turns.
  *
  * Documents at or under {@link LONG_DOCUMENT_CHARS} keep the original score
  * exactly; longer ones take `max(fullScore, 0.85 * bestWindow + 0.15 * full)`.
+ * The per-sentence peak and exact-anchor signals then nudge that floor upward.
  */
 function scoreDocumentForText(
   terms: QueryTerm[],
@@ -1023,14 +1236,21 @@ function scoreDocumentForText(
   averageLength: number,
   text: string,
   analysis: AnalyzedDocument,
+  queryIndex: QueryStemIndex,
+  anchors: readonly string[],
+  sentenceHits: Uint8Array,
 ): number {
   const fullScore = scoreDocument(terms, idf, averageLength, analysis);
-  if (text.length <= LONG_DOCUMENT_CHARS || analysis.tokenCount <= WINDOW_TOKENS) {
-    return fullScore;
+  let baseScore = fullScore;
+  if (text.length > LONG_DOCUMENT_CHARS && analysis.tokenCount > WINDOW_TOKENS) {
+    const bestWindow = bestLocalWindowScore(terms, idf, analysis);
+    if (bestWindow > 0) {
+      baseScore = Math.max(fullScore, WINDOW_BLEND * bestWindow + (1 - WINDOW_BLEND) * fullScore);
+    }
   }
-  const bestWindow = bestLocalWindowScore(terms, idf, analysis);
-  if (bestWindow <= 0) return fullScore;
-  return Math.max(fullScore, WINDOW_BLEND * bestWindow + (1 - WINDOW_BLEND) * fullScore);
+  const sentencePeak = sentencePeakCoverage(text, queryIndex, terms.length, sentenceHits);
+  const anchorRatio = anchorMatchRatio(text, anchors);
+  return applyInteriorEvidence(baseScore, sentencePeak, anchorRatio);
 }
 
 /**
@@ -1055,6 +1275,12 @@ export class CpuCrossFeatureReranker implements Reranker {
     // The query is identical for every document in the batch: index its stems
     // once so each analysis pass is a single lookup per token.
     const queryIndex = buildQueryStemIndex(terms);
+    // Query anchors are shared by the whole batch (`18`, `2023`, `25%`,
+    // `node-3`, `v2`, `IBP`), so extract them once.
+    const anchors = extractQueryAnchors(query);
+    // Per-call sentence-hit scratch: one small allocation per rerank batch,
+    // never mutable module state shared across requests.
+    const sentenceHits = new Uint8Array(terms.length);
 
     const analyses = documents.map((document) =>
       analyzeDocument(document, terms, queryIndex),
@@ -1087,7 +1313,16 @@ export class CpuCrossFeatureReranker implements Reranker {
       const document = documents[index];
       const score =
         analysis && document !== undefined
-          ? scoreDocumentForText(terms, idf, averageLength, document, analysis)
+          ? scoreDocumentForText(
+              terms,
+              idf,
+              averageLength,
+              document,
+              analysis,
+              queryIndex,
+              anchors,
+              sentenceHits,
+            )
           : 0;
       return { index, score };
     });

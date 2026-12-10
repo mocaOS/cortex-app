@@ -2038,7 +2038,25 @@ export function promoteAutoGraphUncapped(
            ON l.scope_id = s.scope_id AND l.normalized_name = s.normalized_name
          WHERE s.scope_id = ? AND s.doc_freq > 0
          GROUP BY s.normalized_name, s.doc_freq
-         ORDER BY s.doc_freq DESC, s.normalized_name ASC
+         ORDER BY
+           -- Wave 34 (F1 §5): a capped promotion must spend its head on
+           -- cross-document BRIDGES, not on mega-hubs. An entity in 2..12
+           -- documents is the exact band the hop chain accepts as a bridge
+           -- (HOP_CHAIN_AUTO_BRIDGE_MAX_DOCS = 12): a person, book, town or
+           -- event that can connect hop 1 -> hop 2 -> hop 3. An entity in 150
+           -- documents ("United States", "January") is a generic hub that PPR
+           -- and hop-chain already reject at read time
+           -- (AUTO_HUB_DOC_FREQ_FLOOR = 30). Mega-hubs keep their entity row
+           -- when the promotion is uncapped; a capped head simply spends its
+           -- slots on bridges first, then 13..30, then >30, then singletons.
+           CASE
+             WHEN s.doc_freq BETWEEN 2 AND 12 THEN 0
+             WHEN s.doc_freq BETWEEN 13 AND 30 THEN 1
+             WHEN s.doc_freq > 30 THEN 2
+             ELSE 3
+           END ASC,
+           s.doc_freq DESC,
+           s.normalized_name ASC
          LIMIT ?`,
         [scopeId, candidateLimit],
       )
