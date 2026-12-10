@@ -21,8 +21,14 @@ import {
   type IntegrityLevel,
   type PrincipalKeypair,
 } from "@mocaos/cortex-core";
+import {
+  detectCodeLanguage,
+  extractCodeGraph,
+  renderCodeGraphMarkdown,
+  type CodeLanguage,
+} from "@mocaos/cortex-parsers";
 
-import { DEFAULT_MAX_CHARS } from "./chunker.ts";
+import { DEFAULT_MAX_CHARS, chunkMarkdown, verifyChunkTiling } from "./chunker.ts";
 import { DEFAULT_EXCLUDE_GLOBS, DEFAULT_INCLUDE_GLOBS } from "./folder-feeder.ts";
 import { createPathFilter } from "./glob.ts";
 import { forgetChunks, ingestText, type ChunkEvidenceMap } from "./ingest.ts";
@@ -84,6 +90,13 @@ export interface GitFeederOptions {
   maxChars?: number;
   enqueueWorkOrders?: boolean;
   integrity?: IntegrityLevel;
+  /**
+   * Extract deterministic zero-LLM Code-as-Graph evidence for tracked files
+   * whose path resolves to a supported code language (`.ts/.tsx/.js/.jsx/.py/
+   * .go/.rs`). Non-code files are always ingested as plain text. Defaults to
+   * `true`; set `false` to ingest code files as raw text instead.
+   */
+  codeGraph?: boolean;
   /** Defaults to `<git-dir>/cortex-feeders/git-feeder.json`. */
   statePath?: string;
 }
@@ -128,6 +141,7 @@ export class GitFeeder {
   private readonly maxChars: number;
   private readonly enqueueWorkOrders: boolean;
   private readonly integrity?: IntegrityLevel;
+  private readonly codeGraph: boolean;
   private readonly filter: ReturnType<typeof createPathFilter>;
   private readonly authorCache = new Map<string, string>();
   private running?: Promise<GitSyncStats>;
@@ -141,6 +155,7 @@ export class GitFeeder {
     this.maxChars = options.maxChars ?? DEFAULT_MAX_CHARS;
     this.enqueueWorkOrders = options.enqueueWorkOrders ?? false;
     this.integrity = options.integrity;
+    this.codeGraph = options.codeGraph ?? true;
     this.filter = createPathFilter(
       options.include ?? DEFAULT_INCLUDE_GLOBS,
       options.exclude ?? DEFAULT_EXCLUDE_GLOBS,
@@ -272,6 +287,40 @@ export class GitFeeder {
     delete source.files[path];
   }
 
+  /**
+   * Render a supported code file as deterministic Code-as-Graph Markdown.
+   *
+   * Returns `undefined` when the file is not a supported code language or the
+   * structural Markdown would not tile cleanly (so the caller falls back to
+   * plain-text ingestion instead of losing provenance).
+   */
+  private codeGraphSource(
+    text: string,
+    path: string,
+    language: CodeLanguage,
+  ): { markdown: string; metadata: Record<string, unknown> } | undefined {
+    const extraction = extractCodeGraph(text, path, language);
+    const rendered = renderCodeGraphMarkdown(extraction);
+    const sourceUri = `git://${this.repoName}/${path}`;
+    const tiling = verifyChunkTiling(
+      rendered.markdown,
+      chunkMarkdown(sourceUri, rendered.markdown, { maxChars: this.maxChars }),
+    );
+    if (!tiling.ok) return undefined;
+    return {
+      markdown: rendered.markdown,
+      metadata: {
+        codeLanguage: extraction.language,
+        codeSymbolCount: extraction.symbols.length,
+        codeEdgeCount: extraction.edges.length,
+        codeImportCount: extraction.imports.length,
+        codeSymbols: extraction.symbols.map(
+          (symbol) => `${symbol.kind}:${symbol.name}:${symbol.startLine}-${symbol.endLine}`,
+        ),
+      },
+    };
+  }
+
   private async ingestPath(
     source: GitFeederState,
     path: string,
@@ -288,7 +337,11 @@ export class GitFeeder {
       return;
     }
     const previous = source.files[path];
-    const hash = sha256Hex(text);
+    const language = detectCodeLanguage(path);
+    const useCodeGraph = this.codeGraph && language !== "unknown";
+    // Code files hash their graph mode too, so opting in/out (or upgrading a
+    // previously raw-text code file) is a real delta instead of "unchanged".
+    const hash = useCodeGraph ? sha256Hex(`code\0${text}`) : sha256Hex(text);
     if (previous && previous.hash === hash) {
       stats.filesUnchanged += 1;
       stats.chunksRetained += Object.keys(previous.chunks).length;
@@ -296,21 +349,30 @@ export class GitFeeder {
       return;
     }
     const sourceUri = `git://${this.repoName}/${path}`;
-    const outcome = await ingestText(this.engine, this.signer, this.scopeId, text, previous?.chunks, {
-      sourceUri,
-      sourceClass: "git_commit",
-      metadata: {
-        feeder: "git",
-        gitRepo: this.repoName,
-        gitCommit: commit,
-        gitPath: path,
-        gitAuthor: this.authorFor(path),
+    const codeGraph = useCodeGraph ? this.codeGraphSource(text, path, language) : undefined;
+    const outcome = await ingestText(
+      this.engine,
+      this.signer,
+      this.scopeId,
+      codeGraph?.markdown ?? text,
+      previous?.chunks,
+      {
+        sourceUri,
+        sourceClass: "git_commit",
+        metadata: {
+          feeder: "git",
+          gitRepo: this.repoName,
+          gitCommit: commit,
+          gitPath: path,
+          gitAuthor: this.authorFor(path),
+          ...(codeGraph?.metadata ?? {}),
+        },
+        maxChars: this.maxChars,
+        ...(this.integrity ? { integrity: this.integrity } : {}),
+        enqueueWorkOrders: this.enqueueWorkOrders,
+        removedReason: "chunk_removed",
       },
-      maxChars: this.maxChars,
-      ...(this.integrity ? { integrity: this.integrity } : {}),
-      enqueueWorkOrders: this.enqueueWorkOrders,
-      removedReason: "chunk_removed",
-    });
+    );
     source.files[path] = { hash, size: text.length, chunks: outcome.chunks };
     stats.chunksAdded += outcome.chunksAdded;
     stats.chunksRetained += outcome.chunksRetained;

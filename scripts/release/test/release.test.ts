@@ -231,7 +231,7 @@ describe("real tarball release gate", () => {
             if (entry.isDirectory()) stack.push(path);
             else if (path.endsWith(".d.ts")) {
               const source = readFileSync(path, "utf8");
-              for (const bundled of ["@mocaos/cortex-feeders", "@mocaos/cortex-parsers", "@mocaos/cortex-sync", "@mocaos/cortex-worker", "@mocaos/cortex-inspector"]) {
+              for (const bundled of ["@mocaos/cortex-feeders", "@mocaos/cortex-connectors", "@mocaos/cortex-parsers", "@mocaos/cortex-sync", "@mocaos/cortex-worker", "@mocaos/cortex-inspector"]) {
                 if (path.includes("vendor")) continue;
                 expect(source).not.toContain(`"${bundled}"`);
               }

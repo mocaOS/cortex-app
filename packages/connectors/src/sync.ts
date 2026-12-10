@@ -1,0 +1,646 @@
+/**
+ * Connector sync orchestration.
+ *
+ * One function turns a plugin's delta stream into signed evidence:
+ *
+ * - unchanged items are skipped before any chunking (content-hash compare),
+ * - modified items are diffed chunk-by-chunk: unchanged chunks are retained
+ *   untouched (never forgotten, or their value tombstones would block the very
+ *   same text), vanished chunks are forgotten, new chunks are recorded,
+ * - deleted items cascade through an exact-URI forget (never the substring
+ *   `forgetBySourcePrefix`, which would clobber `documents/420` when deleting
+ *   `documents/42`),
+ * - the cursor advances only after a complete, non-aborted pass,
+ * - failures are scrubbed of secrets and backed off exponentially,
+ * - one in-memory lock and `AbortController` per source make concurrent syncs
+ *   a clean 409 and stop a stuck sync immediately.
+ *
+ * Every write goes through `CortexEngine` (`recordEvidenceBatch` /
+ * `forgetBySourcePrefix` / `forget`) — the single write door (`OB-02`).
+ */
+
+import {
+  CortexError,
+  sha256Hex,
+  type CortexEngine,
+  type EvidenceInput,
+  type PrincipalKeypair,
+} from "@mocaos/cortex-core";
+
+import type { ConnectorRegistry } from "./registry.ts";
+import { scrubConnectorSecrets, type ConnectorSourceStore } from "./store.ts";
+import type {
+  ConnectorDocument,
+  ConnectorPlugin,
+  ConnectorSourceRecord,
+  ConnectorSyncCursor,
+  ConnectorSyncResult,
+} from "./types.ts";
+
+/** Source chunks above this many characters are split on structure. */
+export const CONNECTOR_CHUNK_MAX_CHARS = 1800;
+
+interface ActiveConnectorSync {
+  controller: AbortController;
+}
+
+/** source id → in-flight sync. Presence is the lock. */
+const activeSyncs = new Map<string, ActiveConnectorSync>();
+
+/** True while a sync for this source is running (or has an abort pending). */
+export function isConnectorSyncActive(sourceId: string): boolean {
+  return activeSyncs.has(sourceId);
+}
+
+/**
+ * Abort an in-flight sync and unlock the source immediately.
+ *
+ * The source is marked `error` / `Sync aborted` right away and the lock is
+ * released before the generator unwinds, so an operator can retry (or a
+ * scheduler can move on) without waiting for a stuck upstream request. The
+ * cursor is never advanced by an aborted run.
+ */
+export function abortConnectorSync(sourceId: string, store: ConnectorSourceStore): boolean {
+  const active = activeSyncs.get(sourceId);
+  if (!active) return false;
+  active.controller.abort();
+  activeSyncs.delete(sourceId);
+  // An aborted attempt is not a sync: status/error change, `last_synced_at`
+  // and the cursor stay exactly where the last successful run left them.
+  store.markStatus(sourceId, "error", { error: "Sync aborted" });
+  return true;
+}
+
+export interface SyncConnectorSourceOptions {
+  engine: CortexEngine;
+  signer: PrincipalKeypair;
+  store: ConnectorSourceStore;
+  registry: ConnectorRegistry;
+  sourceId: string;
+  signal?: AbortSignal;
+}
+
+function emptyResult(
+  source: ConnectorSourceRecord,
+  elapsedMs: number,
+): ConnectorSyncResult {
+  return {
+    sourceId: source.id,
+    pluginId: source.pluginId,
+    scopeId: source.scopeId,
+    itemsUpserted: 0,
+    itemsSkipped: 0,
+    itemsDeleted: 0,
+    itemsBlocked: 0,
+    evidenceCount: 0,
+    elapsedMs,
+  };
+}
+
+interface ConnectorChunk {
+  headingPath: string[];
+  /** Breadcrumb prefix + body: the text that is signed as Evidence. */
+  context: string;
+  content: string;
+  startLine: number;
+  endLine: number;
+}
+
+interface ContentBlock {
+  text: string;
+  headingPath: string[];
+  startLine: number;
+  endLine: number;
+  /** A block containing a fenced code block is never split. */
+  atomic: boolean;
+}
+
+const CONNECTOR_HEADING_RE = /^(#{1,4})\s+(.+?)\s*#*\s*$/;
+const CONNECTOR_FENCE_RE = /^\s{0,3}(`{3,}|~{3,})/;
+
+interface FenceMarker {
+  char: string;
+  length: number;
+}
+
+function fenceMarker(line: string): FenceMarker | undefined {
+  const match = CONNECTOR_FENCE_RE.exec(line);
+  if (!match) return undefined;
+  const fence = match[1] as string;
+  return { char: fence[0] as string, length: fence.length };
+}
+
+function isFenceClose(line: string, open: FenceMarker): boolean {
+  const marker = fenceMarker(line);
+  return marker !== undefined && marker.char === open.char && marker.length >= open.length;
+}
+
+function splitContentBlocks(text: string): ContentBlock[] {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const blocks: ContentBlock[] = [];
+  let headingStack: string[] = [];
+  let pendingHeadings: string[] = [];
+  let buffer: string[] = [];
+  let startLine = 0;
+  let endLine = 0;
+  let blockAtomic = false;
+  let fence: FenceMarker | undefined;
+
+  const flush = (): void => {
+    if (buffer.some((line) => line.trim().length > 0)) {
+      blocks.push({
+        text: buffer.join("\n").replace(/^\n+|\n+$/g, ""),
+        headingPath: headingStack.slice(),
+        startLine: startLine === 0 ? 1 : startLine,
+        endLine: endLine === 0 ? startLine : endLine,
+        atomic: blockAtomic,
+      });
+      buffer = [];
+      pendingHeadings = [];
+      startLine = 0;
+      endLine = 0;
+      blockAtomic = false;
+      return;
+    }
+    buffer = [];
+    startLine = 0;
+    endLine = 0;
+    blockAtomic = false;
+  };
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] as string;
+    const lineNo = index + 1;
+
+    if (fence) {
+      // Inside a fence: `# comment` is body text, blank lines never split the
+      // block, and the block stays atomic until the closing marker.
+      endLine = lineNo;
+      buffer.push(line);
+      if (isFenceClose(line, fence)) fence = undefined;
+      continue;
+    }
+
+    const marker = fenceMarker(line);
+    if (marker) {
+      // A fence always starts a fresh atomic block so it is never split.
+      flush();
+      const pending = pendingHeadings;
+      pendingHeadings = [];
+      startLine = lineNo;
+      if (pending.length > 0) buffer.push(...pending);
+      blockAtomic = true;
+      fence = marker;
+      endLine = lineNo;
+      buffer.push(line);
+      continue;
+    }
+
+    const heading = CONNECTOR_HEADING_RE.exec(line);
+    if (heading) {
+      flush();
+      const level = (heading[1] as string).length;
+      headingStack = [...headingStack.slice(0, level - 1), (heading[2] as string).trim()];
+      // The heading marker travels with the following block so a one-chunk
+      // document keeps its `# Title` line verbatim.
+      pendingHeadings.push(line.trim());
+      continue;
+    }
+    if (line.trim().length === 0) {
+      flush();
+      continue;
+    }
+    if (startLine === 0) {
+      startLine = lineNo;
+      if (pendingHeadings.length > 0) buffer.push(...pendingHeadings);
+      pendingHeadings = [];
+    }
+    endLine = lineNo;
+    buffer.push(line);
+  }
+  flush();
+  if (pendingHeadings.length > 0) {
+    blocks.push({
+      text: pendingHeadings.join("\n"),
+      headingPath: headingStack.slice(),
+      startLine: lines.length,
+      endLine: lines.length,
+      atomic: false,
+    });
+  }
+  return blocks;
+}
+
+function splitOversizedBlock(block: ContentBlock, maxChars: number): ContentBlock[] {
+  if (block.atomic) return [block];
+  const lines = block.text.split("\n");
+  const pieces: ContentBlock[] = [];
+  let current: string[] = [];
+  let currentLength = 0;
+  let currentStart = block.startLine;
+  let currentEnd = block.startLine;
+
+  const flush = (): void => {
+    if (current.length > 0) {
+      pieces.push({
+        text: current.join("\n"),
+        headingPath: block.headingPath.slice(),
+        startLine: currentStart,
+        endLine: currentEnd,
+        atomic: false,
+      });
+    }
+    current = [];
+    currentLength = 0;
+  };
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] as string;
+    if (line.length > maxChars) {
+      flush();
+      const lineNo = Math.min(block.startLine + index, block.endLine);
+      for (let offset = 0; offset < line.length; offset += maxChars) {
+        pieces.push({
+          text: line.slice(offset, offset + maxChars),
+          headingPath: block.headingPath.slice(),
+          startLine: lineNo,
+          endLine: lineNo,
+          atomic: false,
+        });
+      }
+      continue;
+    }
+    const added = current.length === 0 ? line.length : line.length + 1;
+    if (currentLength + added > maxChars) flush();
+    if (current.length === 0) currentStart = Math.min(block.startLine + index, block.endLine);
+    currentEnd = Math.min(block.startLine + index, block.endLine);
+    current.push(line);
+    currentLength = current.length === 1 ? line.length : currentLength + added;
+  }
+  flush();
+  return pieces.filter((piece) => piece.text.trim().length > 0);
+}
+
+/**
+ * Structural chunker for connector documents.
+ *
+ * Keeps Markdown heading breadcrumbs on every chunk, keeps fenced code blocks
+ * atomic (a `# comment` inside a fence is body text, never a heading), and
+ * never splits inside a blank-line paragraph unless the paragraph alone
+ * exceeds `maxChars`. A document below the limit yields exactly one chunk.
+ */
+export function chunkConnectorContent(
+  text: string,
+  maxChars: number = CONNECTOR_CHUNK_MAX_CHARS,
+): ConnectorChunk[] {
+  const normalized = text.replace(/\r\n?/g, "\n");
+  if (normalized.trim().length === 0) return [];
+  const blocks = splitContentBlocks(normalized).flatMap((block) =>
+    !block.atomic && block.text.length > maxChars ? splitOversizedBlock(block, maxChars) : [block],
+  );
+
+  const chunks: ConnectorChunk[] = [];
+  let current: ContentBlock | undefined;
+
+  const push = (block: ContentBlock): void => {
+    const breadcrumb = block.headingPath.join(" > ");
+    chunks.push({
+      headingPath: block.headingPath.slice(),
+      content: block.text,
+      context: breadcrumb.length > 0 ? `${breadcrumb}\n\n${block.text}` : block.text,
+      startLine: block.startLine,
+      endLine: block.endLine,
+    });
+  };
+
+  for (const block of blocks) {
+    if (block.text.trim().length === 0) continue;
+    if (block.atomic) {
+      if (current) {
+        push(current);
+        current = undefined;
+      }
+      push(block);
+      continue;
+    }
+    if (!current) {
+      current = { ...block, headingPath: block.headingPath.slice() };
+      continue;
+    }
+    const joinedLength = current.text.length + 2 + block.text.length;
+    const sameSection =
+      current.headingPath.join("\u0000") === block.headingPath.join("\u0000");
+    if (sameSection && joinedLength <= maxChars) {
+      current.text = `${current.text}\n\n${block.text}`;
+      current.endLine = block.endLine;
+      continue;
+    }
+    push(current);
+    current = { ...block, headingPath: block.headingPath.slice() };
+  }
+  if (current) push(current);
+  return chunks;
+}
+
+/**
+ * Build the evidence inputs for one document.
+ *
+ * Small documents stay one record; documents above `CONNECTOR_CHUNK_MAX_CHARS`
+ * are chunked structurally (headings and fenced code preserved) so recall gets
+ * contextual breadcrumbs instead of one oversized record.
+ */
+export function buildConnectorEvidenceInputs(
+  source: ConnectorSourceRecord,
+  pluginId: string,
+  doc: ConnectorDocument,
+): EvidenceInput[] {
+  const content = String(doc.content ?? "");
+  if (content.trim().length === 0) return [];
+
+  const chunks = chunkConnectorContent(content, CONNECTOR_CHUNK_MAX_CHARS);
+
+  return chunks.map((chunk) => {
+    const input: EvidenceInput = {
+      scopeId: source.scopeId,
+      content: chunk.context,
+      sourceUri: doc.sourceUri,
+      sourceClass: pluginId,
+      metadata: {
+        connectorId: source.id,
+        pluginId,
+        externalId: doc.externalId,
+        title: doc.title,
+        contentHash: doc.contentHash,
+        ...doc.metadata,
+        chunkId: `ch_${sha256Hex(`${doc.sourceUri}\0${chunk.headingPath.join(" > ")}\0${chunk.content}`)}`,
+        headingPath: chunk.headingPath,
+        startLine: chunk.startLine,
+        endLine: chunk.endLine,
+        chunkHash: sha256Hex(chunk.content),
+      },
+    };
+    if (doc.validAt !== undefined) input.validAt = doc.validAt;
+    return input;
+  });
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Retract every active chunk of EXACTLY one `sourceUri`.
+ *
+ * `engine.forgetBySourcePrefix()` matches with `substr(source_uri, 1, n) = prefix`,
+ * so `…/documents/42` also matches `…/documents/420`. Connector provenance ids
+ * have that shape, so deletes and updates must retract by exact URI only.
+ */
+export function forgetExactSourceUri(
+  engine: CortexEngine,
+  signer: PrincipalKeypair,
+  scopeId: string,
+  sourceUri: string,
+  reason: string,
+): number {
+  let forgotten = 0;
+  for (let pass = 0; pass < 100; pass += 1) {
+    const exact = engine
+      .listEvidenceBySource(scopeId, sourceUri, 500)
+      .filter((record) => record.sourceUri === sourceUri);
+    if (exact.length === 0) break;
+    for (const record of exact) {
+      engine.forget({ scopeId, evidenceId: record.id, reason }, signer);
+      forgotten += 1;
+    }
+    if (exact.length < 500) break;
+  }
+  return forgotten;
+}
+
+interface ChunkDiff {
+  /** Chunks that are not active yet and must be recorded. */
+  toRecord: EvidenceInput[];
+  forgotten: number;
+  retained: number;
+}
+
+/**
+ * Diff one document's new chunk set against its currently active chunks.
+ *
+ * Unchanged chunks are RETAINED untouched: forgetting them first would insert
+ * value-keyed tombstones (`OB-09`) that silently block re-recording the very
+ * same text, so a metadata-only update (e.g. a new tag) would wipe every body
+ * chunk except the header chunk. Only chunks whose content disappeared are
+ * forgotten; only chunks that are not already active are recorded.
+ */
+function applyChunkDiff(
+  engine: CortexEngine,
+  signer: PrincipalKeypair,
+  scopeId: string,
+  sourceUri: string,
+  inputs: readonly EvidenceInput[],
+): ChunkDiff {
+  const newHashes = new Set(inputs.map((input) => sha256Hex(String(input.content))));
+  const retained = new Set<string>();
+  let forgotten = 0;
+
+  for (let pass = 0; pass < 100; pass += 1) {
+    const exact = engine
+      .listEvidenceBySource(scopeId, sourceUri, 500)
+      .filter((record) => record.sourceUri === sourceUri);
+    if (exact.length === 0) break;
+    let progress = 0;
+    for (const record of exact) {
+      const hash =
+        typeof record.contentHash === "string" && record.contentHash.length > 0
+          ? record.contentHash
+          : sha256Hex(record.content ?? "");
+      if (newHashes.has(hash)) {
+        retained.add(hash);
+        continue;
+      }
+      engine.forget({ scopeId, evidenceId: record.id, reason: "updated in connector source" }, signer);
+      forgotten += 1;
+      progress += 1;
+    }
+    // `listEvidenceBySource` caps at 500 rows; keep paging by retracting what is
+    // gone. Without progress the remaining rows are all retained (a single
+    // document with >500 retained chunks), which is a safe stopping point.
+    if (exact.length < 500 || progress === 0) break;
+  }
+
+  const toRecord = inputs.filter((input) => !retained.has(sha256Hex(String(input.content))));
+  return { toRecord, forgotten, retained: retained.size };
+}
+
+/**
+ * Run one incremental sync for a connector source.
+ *
+ * Throws `conflict` when another sync for the same source is running,
+ * `not_found` for unknown sources/plugins, `aborted` when the run was aborted,
+ * and `connector_sync_failed` (scrubbed) for upstream failures.
+ */
+export async function syncConnectorSource(
+  options: SyncConnectorSourceOptions,
+): Promise<ConnectorSyncResult> {
+  const started = Date.now();
+  const { engine, signer, store, registry, sourceId, signal } = options;
+
+  if (activeSyncs.has(sourceId)) {
+    throw new CortexError("conflict", "connector sync already running");
+  }
+
+  const controller = new AbortController();
+  const active: ActiveConnectorSync = { controller };
+  activeSyncs.set(sourceId, active);
+  const release = (): void => {
+    if (activeSyncs.get(sourceId) === active) activeSyncs.delete(sourceId);
+  };
+
+  const forwardAbort = (): void => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener("abort", forwardAbort, { once: true });
+  }
+
+  let secrets: Record<string, string> = {};
+
+  try {
+    const source = store.get(sourceId);
+    if (!source) {
+      throw new CortexError("not_found", `connector source ${sourceId} not found`);
+    }
+    const plugin = registry.get(source.pluginId);
+    if (!plugin) {
+      throw new CortexError(
+        "not_found",
+        `connector plugin ${source.pluginId} is not registered`,
+      );
+    }
+    plugin.validateConfig(source.config);
+
+    secrets = store.decryptSecretsFor(sourceId);
+    const cursor = store.getCursor(sourceId);
+    const working: ConnectorSyncCursor = {
+      itemHashes: { ...cursor.itemHashes },
+    };
+    if (cursor.cursor !== undefined) working.cursor = cursor.cursor;
+
+    store.markStatus(sourceId, "syncing");
+
+    const result = emptyResult(source, 0);
+
+    for await (const event of plugin.fetchDelta(
+      source.config,
+      secrets,
+      working,
+      controller.signal,
+    )) {
+      if (controller.signal.aborted) break;
+
+      if (event.kind === "upsert") {
+        const doc = event.doc;
+        const priorHash = working.itemHashes[doc.externalId];
+        if (priorHash !== undefined && priorHash === doc.contentHash) {
+          result.itemsSkipped += 1;
+          continue;
+        }
+        // Diff-based update: retain chunks whose text is already active, forget
+        // only vanished chunks, record only genuinely new chunks. Never
+        // forget-then-re-record, or the engine's value tombstones block every
+        // unchanged chunk forever.
+        const inputs = buildConnectorEvidenceInputs(source, plugin.id, doc);
+        if (inputs.length > 0) {
+          const diff = applyChunkDiff(engine, signer, source.scopeId, doc.sourceUri, inputs);
+          if (diff.toRecord.length > 0) {
+            const batch = await engine.recordEvidenceBatch(diff.toRecord, signer);
+            result.evidenceCount += batch.records.length + batch.duplicates.length;
+            result.itemsBlocked += batch.blocked.length;
+          }
+        } else {
+          // The document became empty upstream: retract its chunks, exactly.
+          forgetExactSourceUri(
+            engine,
+            signer,
+            source.scopeId,
+            doc.sourceUri,
+            "updated in connector source",
+          );
+        }
+        working.itemHashes[doc.externalId] = doc.contentHash;
+        result.itemsUpserted += 1;
+        continue;
+      }
+
+      // Exact URI retraction: `…/documents/42` must never touch
+      // `…/documents/420` (forgetBySourcePrefix is substring-based).
+      forgetExactSourceUri(
+        engine,
+        signer,
+        source.scopeId,
+        event.sourceUri,
+        "removed from connector source",
+      );
+      delete working.itemHashes[event.externalId];
+      result.itemsDeleted += 1;
+    }
+
+    if (controller.signal.aborted) {
+      throw new CortexError("aborted", "Sync aborted");
+    }
+
+    // The cursor only advances after a complete pass: an aborted or failed run
+    // re-reads the same window next time instead of silently dropping items.
+    store.saveCursor(sourceId, working);
+    store.recordSuccess(sourceId, {
+      syncedAt: Date.now(),
+      documentCount: Object.keys(working.itemHashes).length,
+    });
+    if (result.itemsBlocked > 0) {
+      // Tombstones from earlier deletes/extractions blocked re-recorded text:
+      // surface it instead of silently claiming a clean sync.
+      store.markStatus(sourceId, "ok", {
+        error:
+          `${result.itemsBlocked} chunk(s) blocked by value tombstones; ` +
+          "clear the tombstone or re-import the document to re-activate them",
+      });
+    }
+
+    result.elapsedMs = Date.now() - started;
+    return result;
+  } catch (error) {
+    const aborted = controller.signal.aborted;
+    const message = scrubConnectorSecrets(errorMessage(error), secrets);
+    if (aborted) {
+      // `abortConnectorSync()` already marked the row when it released the
+      // lock; an externally cancelled sync marks it here. An aborted attempt
+      // did not sync, so `last_synced_at` stays untouched.
+      if (activeSyncs.get(sourceId) === active) {
+        store.markStatus(sourceId, "error", { error: "Sync aborted" });
+      }
+      throw new CortexError("aborted", "Sync aborted");
+    }
+    store.recordFailure(sourceId, message);
+    if (error instanceof CortexError) {
+      throw new CortexError(error.code, message, error.details);
+    }
+    throw new CortexError("connector_sync_failed", message);
+  } finally {
+    if (signal) signal.removeEventListener("abort", forwardAbort);
+    release();
+  }
+}
+
+/**
+ * Convenience type guard used by schedulers and diagnostics: does this plugin
+ * advertise a usable delta stream?
+ */
+export function isConnectorPlugin(value: unknown): value is ConnectorPlugin<Record<string, unknown>> {
+  if (value === null || typeof value !== "object") return false;
+  const candidate = value as Partial<ConnectorPlugin<Record<string, unknown>>>;
+  return (
+    typeof candidate.id === "string" &&
+    typeof candidate.label === "string" &&
+    typeof candidate.fetchDelta === "function"
+  );
+}

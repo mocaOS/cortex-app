@@ -73,6 +73,7 @@ export const PUBLISHED = new Set(PACKAGES.map((pkg) => pkg.name));
 export const CLI_BUNDLED = [
   { short: "parsers", dir: "packages/parsers", name: "@mocaos/cortex-parsers" },
   { short: "feeders", dir: "packages/feeders", name: "@mocaos/cortex-feeders" },
+  { short: "connectors", dir: "packages/connectors", name: "@mocaos/cortex-connectors" },
   { short: "sync", dir: "packages/sync", name: "@mocaos/cortex-sync" },
   { short: "worker", dir: "packages/worker", name: "@mocaos/cortex-worker" },
   { short: "inspector", dir: "apps/inspector", name: "@mocaos/cortex-inspector" },

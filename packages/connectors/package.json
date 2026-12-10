@@ -1,0 +1,21 @@
+{
+  "name": "@mocaos/cortex-connectors",
+  "version": "2.0.0-alpha.1",
+  "type": "module",
+  "description": "Lean opt-in connector plugin engine and Paperless-ngx reference connector for Cortex v2",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "bun test test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@mocaos/cortex-core": "workspace:*",
+    "@mocaos/cortex-parsers": "workspace:*"
+  }
+}
