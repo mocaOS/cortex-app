@@ -138,22 +138,19 @@ export function renderChatHtml(options: RenderChatOptions = {}): string {
       <img class="brand__logo" src="${CORTEX_BANNER_WHITE_DATA_URI}" alt="Cortex" />
       <div class="brand__sub">Institutional memory</div>
     </div>
+    <!-- Legacy scope pill kept hidden (not removed) so the client binding stays
+         total; the sidebar owns the scope switcher. -->
+    <button class="pill pill--scope pill--button" id="header-scope" type="button" hidden aria-label="Active scope, open scope switcher" aria-controls="sidebar">
+      <span class="pill__dot" aria-hidden="true"></span>
+      <span data-scope-name>${scopeName}</span>
+    </button>
     <div class="header__spacer"></div>
     <div class="header__cluster">
-      <button class="icon-btn" id="evidence-open" type="button" aria-label="Open evidence drawer" title="Record evidence">
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 11.5 12.5 20a5 5 0 0 1-7-7L14 4.5a3.5 3.5 0 0 1 5 5L10.5 18a2 2 0 0 1-3-3l8-8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      </button>
       <button class="icon-btn" id="new-chat-btn" type="button" aria-label="New chat" title="New chat">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke-linecap="round"/></svg>
       </button>
-      <button class="pill pill--scope pill--button" id="header-scope" type="button" aria-label="Active scope, open scope switcher" aria-controls="sidebar">
-        <span class="pill__dot" aria-hidden="true"></span>
-        <span data-scope-name>${scopeName}</span>
-      </button>
-      <span class="pill pill--mode" id="header-mode" data-mode="${escapeHtml(mode)}" role="status" aria-live="polite">${modeLabel}</span>
-      <button class="pill pill--graph pill--button" id="graph-btn" type="button" aria-label="Open scope graph summary" aria-controls="graph-drawer" aria-expanded="false" title="Scope graph, communities and audit chain">
-        <span class="pill__dot" aria-hidden="true"></span>
-        <span>Graph</span>
+      <button class="icon-btn" id="evidence-open" type="button" aria-label="Open evidence drawer" title="Record evidence">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 11.5 12.5 20a5 5 0 0 1-7-7L14 4.5a3.5 3.5 0 0 1 5 5L10.5 18a2 2 0 0 1-3-3l8-8" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
       <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle dark and light theme" title="Toggle theme">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6l1.4 1.4m10 10 1.4 1.4m0-12.8-1.4 1.4m-10 10L5.6 18.4"/><circle cx="12" cy="12" r="4"/></svg>
@@ -186,6 +183,28 @@ export function renderChatHtml(options: RenderChatOptions = {}): string {
         </div>
         <div class="session-list" id="session-list"></div>
       </section>
+      <section class="sidebar__section" aria-labelledby="tools-label">
+        <div class="sidebar__label">
+          <span class="eyebrow" id="tools-label">Workspace</span>
+          <span class="eyebrow mono" data-scope-id>${scopeId}</span>
+        </div>
+        <div class="sidebar__tools">
+          <button class="btn btn--full btn--small" id="graph-btn" type="button" aria-label="Open scope graph summary" aria-controls="graph-drawer" aria-expanded="false" title="Scope graph, communities and audit chain">
+            <span class="dot" data-standing="accepted" aria-hidden="true"></span>
+            <span>Graph &amp; communities</span>
+          </button>
+          <span class="sidebar__mode" id="header-mode" data-mode="${escapeHtml(mode)}" role="status" aria-live="polite">${modeLabel}</span>
+        </div>
+        <details class="sidebar__details">
+          <summary class="eyebrow">Bi-temporal recall · AS OF date</summary>
+          <label class="field"><span>As of date</span><input class="input" id="asof-input" type="date" /></label>
+          <p class="hint">Only beliefs and evidence valid on this date are recalled. Now clears the pin.</p>
+          <div class="sidebar__asof-actions">
+            <button class="btn btn--small" id="asof-clear" type="button">Now</button>
+            <button class="btn btn--accent btn--small" id="asof-apply" type="button">Apply</button>
+          </div>
+        </details>
+      </section>
     </div>
     <div class="sidebar__foot">
       <button class="btn btn--full btn--small" id="reset-seed" type="button">Reset demo seed</button>
@@ -211,32 +230,18 @@ export function renderChatHtml(options: RenderChatOptions = {}): string {
         <button class="mode-pill" id="mode-chat" type="button" data-mode="chat" aria-pressed="true">Chat</button>
         <button class="mode-pill" id="mode-deep" type="button" data-mode="deep" aria-pressed="false">Deep research</button>
       </div>
+      <div class="composer__pin" id="asof-badge" hidden>
+        <span>As of <span class="mono" id="asof-badge-value"></span></span>
+        <button class="composer__pin-clear" id="asof-badge-clear" type="button" aria-label="Clear the as-of date" title="Clear the bi-temporal pin">×</button>
+      </div>
       <form class="composer__bar" id="composer" autocomplete="off">
         <label class="sr-only" for="composer-input">Ask Cortex</label>
         <input class="composer__input" id="composer-input" type="text" placeholder="Ask about decisions, contracts, incidents…" maxlength="2000" />
-        <span class="composer__scope" id="scope-chip" title="Recall blast radius">${scopeName}</span>
-        <button class="composer__asof" id="asof-chip" type="button" aria-expanded="false" aria-controls="asof-pop" title="Bi-temporal recall: ask as of a date">
-          <span class="composer__asof-key">AS OF</span>
-          <span id="asof-chip-value">NOW</span>
-        </button>
         <button class="send" id="send-btn" type="submit" aria-label="Send message" disabled>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
         <button class="stop" id="stop-btn" type="button" aria-label="Stop streaming" hidden>Stop</button>
       </form>
-      <div class="composer__caption">
-        <span aria-hidden="true">⌕</span>
-        <span>Searching in <strong id="composer-scope-name">${scopeName}</strong> · <span class="mono" id="composer-scope-id">${scopeId}</span> · <span class="mono" id="composer-asof-note">now</span></span>
-      </div>
-      <div class="asof-pop" id="asof-pop" hidden>
-        <div class="eyebrow">Bi-temporal recall</div>
-        <label class="field"><span>As of date</span><input class="input" id="asof-input" type="date" /></label>
-        <p class="hint">Only beliefs and evidence valid on this date are recalled. Now clears the pin.</p>
-        <div class="asof-pop__actions">
-          <button class="btn btn--small" id="asof-clear" type="button">Now</button>
-          <button class="btn btn--accent btn--small" id="asof-apply" type="button">Apply</button>
-        </div>
-      </div>
     </div>
   </div>
 </div>

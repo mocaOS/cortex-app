@@ -190,8 +190,6 @@ a { color: var(--accent); text-decoration: underline dotted; text-underline-offs
 }
 .pill--scope { max-width: 190px; }
 .pill__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: 0 0 auto; }
-.pill--mode { border-color: color-mix(in oklch, var(--accent) 45%, var(--border)); color: var(--fg1); }
-.pill--mode[data-mode="live-pi-sdk"] { border-color: color-mix(in oklch, var(--success) 50%, var(--border)); }
 .pill--button { cursor: pointer; }
 .pill--button:hover { border-color: var(--ring); color: var(--fg1); }
 
@@ -474,13 +472,6 @@ a { color: var(--accent); text-decoration: underline dotted; text-underline-offs
   color: var(--fg1); font-size: 14px; outline: none;
 }
 .composer__input::placeholder { color: var(--fg3); }
-.composer__scope {
-  display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px;
-  border-radius: 999px; border: 1px solid var(--border); background: var(--card);
-  color: var(--fg2); font-family: var(--font-mono); font-size: 10px; letter-spacing: .04em;
-  max-width: 160px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
-}
-.composer__scope::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); flex: 0 0 auto; }
 .send {
   width: 34px; height: 34px; flex: 0 0 auto; border-radius: 999px; border: 0;
   background: color-mix(in oklch, var(--accent) 30%, var(--muted)); color: var(--fg3);
@@ -495,8 +486,6 @@ a { color: var(--accent); text-decoration: underline dotted; text-underline-offs
   background: color-mix(in oklch, var(--destructive) 18%, var(--card)); color: var(--destructive);
   font-family: var(--font-mono); font-size: 10px; letter-spacing: .06em; text-transform: uppercase;
 }
-.composer__caption { display: flex; align-items: center; justify-content: center; gap: 5px; font-family: var(--font-mono); font-size: 10.5px; color: var(--fg3); }
-.composer__caption strong { color: var(--fg2); font-weight: 500; }
 
 /* ---------- modal / drawer ---------- */
 .modal {
@@ -676,29 +665,37 @@ button.why-row:hover { background: var(--muted); border-color: var(--border); co
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* ---------- bi-temporal as-of chip ---------- */
-.composer { position: relative; }
-.composer__asof {
-  display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px;
-  border-radius: 999px; border: 1px dashed var(--border); background: transparent;
-  color: var(--fg3); font-family: var(--font-mono); font-size: 10px; letter-spacing: .04em;
-  white-space: nowrap; flex: 0 0 auto;
+/* ---------- sidebar workspace tools ---------- */
+.sidebar__tools { display: grid; gap: 8px; }
+.sidebar__mode { font-family: var(--font-mono); font-size: 9.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--fg3); }
+.sidebar__details {
+  margin-top: 8px; display: grid; gap: 8px; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--card);
 }
-.composer__asof:hover { border-color: var(--ring); color: var(--fg1); }
-.composer__asof[data-active="true"] {
-  border-style: solid; border-color: var(--ring); color: var(--accent);
-  background: color-mix(in oklch, var(--accent) 10%, var(--card));
+.sidebar__details > summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 6px; color: var(--fg2); }
+.sidebar__details > summary::-webkit-details-marker { display: none; }
+.sidebar__details[open] > summary { color: var(--fg1); }
+.sidebar__details .field { margin: 0; }
+.sidebar__details .hint { margin: 0; }
+.sidebar__asof-actions { display: flex; justify-content: flex-end; gap: 6px; }
+
+/* ---------- composer: pinned as-of badge (only when a date is pinned) ---------- */
+.composer__pin {
+  justify-self: start; display: inline-flex; align-items: center; gap: 6px;
+  height: 24px; padding: 0 5px 0 9px; border-radius: 999px;
+  border: 1px solid color-mix(in oklch, var(--accent) 45%, var(--border));
+  background: color-mix(in oklch, var(--accent) 10%, var(--card)); color: var(--accent);
+  font-family: var(--font-mono); font-size: 10px; letter-spacing: .04em;
 }
-.composer__asof-key { color: var(--fg3); }
-.composer__asof[data-active="true"] .composer__asof-key { color: var(--accent); }
-.asof-pop {
-  position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 25;
-  width: min(290px, 100%); display: grid; gap: 8px;
-  padding: 12px; border-radius: var(--radius); border: 1px solid var(--border);
-  background: var(--popover); box-shadow: var(--shadow-xl);
+.composer__pin[hidden] { display: none !important; }
+.composer__pin-clear {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 16px; height: 16px; border-radius: 999px; border: 0;
+  background: transparent; color: inherit; font-size: 12px; line-height: 1;
 }
-.asof-pop[hidden] { display: none !important; }
-.asof-pop__actions { display: flex; justify-content: flex-end; gap: 6px; }
+.composer__pin-clear:hover { background: color-mix(in oklch, var(--accent) 22%, transparent); }
+
+/* ---------- transcript as-of badge ---------- */
 .asof-badge {
   margin-left: auto; display: inline-flex; align-items: center; height: 17px; padding: 0 7px;
   border-radius: 999px; border: 1px solid color-mix(in oklch, var(--accent) 45%, var(--border));
@@ -766,8 +763,6 @@ button.why-row:hover { background: var(--muted); border-color: var(--border); co
 @media (max-width: 720px) {
   .suggestions { grid-template-columns: 1fr; }
   .contested-panel { grid-template-columns: 1fr; }
-  .header__cluster .pill--mode { display: none; }
-  .composer__scope { max-width: 110px; }
   .bubble-user { max-width: 100%; }
 }
 @media (prefers-reduced-motion: reduce) {

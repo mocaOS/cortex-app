@@ -55,10 +55,12 @@ re-seeded on every boot; **Reset demo seed** in the sidebar re-seeds without a r
 5. **Multimodal evidence.** Open the **Evidence drawer**, attach a PNG/JPEG/WebP image with a
    caption, and record it. The payload is stored AES-256-GCM encrypted with a `sha256` badge in
    the **Source inspector**; **Forget & crypto-shred** verifies that the image payload is gone.
-6. **Time travel + live graph.** Click **AS OF** in the composer, pick a date and ask again —
-   `asOfValid` pins recall to what the institution believed on that date. The **Graph** button in
-   the header opens the active scope's entities, detected communities, contested beliefs (click
-   one to open its `why()` inspector) and the offline Ed25519 audit-chain status.
+6. **Time travel + live graph.** Open the sidebar, expand **Bi-temporal recall · AS OF date**,
+   pick a date and ask again — `asOfValid` pins recall to what the institution believed on that
+   date. The composer then shows a single dismissible `As of <date> ×` badge (it stays hidden
+   while recall is `now`). The sidebar's **Graph & communities** button opens the active scope's
+   entities, detected communities, contested beliefs (click one to open its `why()` inspector)
+   and the offline Ed25519 audit-chain status.
 
 Switch **Scopes** in the sidebar to see the blast radius change. `scope:acme-eng` holds the
 engineering documents; `scope:acme-exec` holds the signed MSA and an untrusted vendor press
@@ -79,7 +81,7 @@ bun run dev
 
 The server then spins up `@earendil-works/pi-coding-agent` `createAgentSession()` with
 `createCortexExtension()` (tools + fenced `before_agent_start` recall), streams the same SSE
-frames, and the header badge flips to `PI SDK LIVE`. If the SDK is missing, the stream reports
+frames, and the sidebar runtime caption flips to `PI SDK LIVE`. If the SDK is missing, the stream reports
 `pi_sdk_unavailable` instead of pretending. See `.env.example`; no key is ever printed or sent
 to the client.
 

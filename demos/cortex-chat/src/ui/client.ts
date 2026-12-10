@@ -852,10 +852,7 @@ export const CLIENT_JS = String.raw`
     var scope = activeScope();
     var name = scope.name || scope.id;
     Array.prototype.forEach.call(document.querySelectorAll("[data-scope-name]"), function (node) { node.textContent = name; });
-    $("scope-chip").textContent = name;
-    $("composer-scope-name").textContent = name;
-    $("composer-scope-id").textContent = scope.id;
-    $("scope-chip").title = "Recall blast radius: " + scope.id;
+    Array.prototype.forEach.call(document.querySelectorAll("[data-scope-id]"), function (node) { node.textContent = scope.id; });
     document.querySelector("[data-scope-count]").textContent = String(state.scopes.length);
   }
   function renderScopes() {
@@ -1840,20 +1837,19 @@ export const CLIENT_JS = String.raw`
   }
 
   // ---------------------------------------------------------------------
-  // bi-temporal as-of chip
+  // bi-temporal as-of pin (sidebar picker + composer badge)
   // ---------------------------------------------------------------------
-  function updateAsOfChip() {
-    var chip = $("asof-chip");
-    var value = $("asof-chip-value");
-    var note = $("composer-asof-note");
+  function updateAsOfPin() {
+    var badge = $("asof-badge");
+    var value = $("asof-badge-value");
+    var input = $("asof-input");
     if (state.asOf) {
-      chip.setAttribute("data-active", "true");
+      if (badge) badge.hidden = false;
       if (value) value.textContent = state.asOfIso;
-      if (note) note.textContent = "as of " + state.asOfIso;
+      if (input) input.value = state.asOfIso;
     } else {
-      chip.setAttribute("data-active", "false");
-      if (value) value.textContent = "NOW";
-      if (note) note.textContent = "now";
+      if (badge) badge.hidden = true;
+      if (value) value.textContent = "";
     }
   }
   function setAsOf(ms, iso) {
@@ -1861,38 +1857,30 @@ export const CLIENT_JS = String.raw`
     state.asOfIso = ms ? (iso || shortDate(ms)) : "";
     var input = $("asof-input");
     if (input) input.value = state.asOfIso;
-    updateAsOfChip();
+    updateAsOfPin();
   }
-  function closeAsOf() {
-    var pop = $("asof-pop");
-    if (!pop) return;
-    pop.hidden = true;
-    $("asof-chip").setAttribute("aria-expanded", "false");
-  }
-  function toggleAsOf() {
-    var pop = $("asof-pop");
-    if (!pop) return;
-    var open = !pop.hidden;
-    if (open) { closeAsOf(); return; }
-    pop.hidden = false;
-    $("asof-chip").setAttribute("aria-expanded", "true");
-    $("asof-input").value = state.asOfIso;
-    $("asof-input").focus();
+  function clearAsOf() {
+    setAsOf(null, "");
+    toast("Bi-temporal pin cleared");
   }
   function applyAsOf() {
-    var value = ($("asof-input").value || "").trim();
-    if (!value) { setAsOf(null, ""); closeAsOf(); return; }
+    var input = $("asof-input");
+    var value = ((input && input.value) || "").trim();
+    if (!value) { clearAsOf(); return; }
     var ms = Date.parse(value + "T12:00:00.000Z");
     if (!Number.isFinite(ms)) { toast("Pick a valid date"); return; }
     setAsOf(ms, value);
-    closeAsOf();
     toast("Bi-temporal recall pinned to " + value);
+    closeSidebar();
   }
 
   // ---------------------------------------------------------------------
   // live scope graph drawer
   // ---------------------------------------------------------------------
   function openGraph() {
+    // The trigger lives in the sidebar: close the drawer before the graph
+    // overlay so the two panels never stack.
+    closeSidebar();
     $("graph-drawer").setAttribute("data-open", "true");
     $("graph-drawer").setAttribute("aria-hidden", "false");
     $("graph-backdrop").hidden = false;
@@ -2043,9 +2031,9 @@ export const CLIENT_JS = String.raw`
     $("graph-btn").addEventListener("click", openGraph);
     $("graph-close").addEventListener("click", closeGraph);
     $("graph-backdrop").addEventListener("click", closeGraph);
-    $("asof-chip").addEventListener("click", toggleAsOf);
     $("asof-apply").addEventListener("click", applyAsOf);
-    $("asof-clear").addEventListener("click", function () { setAsOf(null, ""); closeAsOf(); toast("Bi-temporal pin cleared"); });
+    $("asof-clear").addEventListener("click", clearAsOf);
+    $("asof-badge-clear").addEventListener("click", clearAsOf);
     $("asof-input").addEventListener("keydown", function (event) {
       if (event.key === "Enter") { event.preventDefault(); applyAsOf(); }
     });
@@ -2099,7 +2087,6 @@ export const CLIENT_JS = String.raw`
     bindDrawer();
     document.addEventListener("keydown", function (event) {
       if (event.key !== "Escape") return;
-      if (!$("asof-pop").hidden) { closeAsOf(); return; }
       if (!$("forget-dialog").hidden) { closeForget(); return; }
       if ($("inspector").hidden === false) { closeInspector(); return; }
       if ($("graph-drawer").getAttribute("data-open") === "true") { closeGraph(); return; }
@@ -2109,7 +2096,6 @@ export const CLIENT_JS = String.raw`
     document.addEventListener("click", function (event) {
       var target = event.target;
       if (!target || !target.closest) return;
-      if (!$("asof-pop").hidden && !target.closest("#asof-pop") && !target.closest("#asof-chip")) closeAsOf();
       var cite = target.closest("[data-cite]");
       if (cite) {
         var session = activeSession();
@@ -2161,7 +2147,7 @@ export const CLIENT_JS = String.raw`
   if (bootSession && bootSession.scopeId) state.scopeId = bootSession.scopeId;
   bind();
   setModePills();
-  updateAsOfChip();
+  updateAsOfPin();
   renderScopes();
   renderScopeLabels();
   renderSessions();
