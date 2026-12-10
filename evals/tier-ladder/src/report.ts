@@ -13,6 +13,54 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { Scale, SuiteId } from "./suites.ts";
+import type { ExtendedSuiteId, SynthesisType } from "./suites-multihop.ts";
+
+/** Any suite the Wave 28 ladder can run: five frozen core plus two additive. */
+export type AnySuiteId = SuiteId | ExtendedSuiteId;
+
+/**
+ * The five frozen Wave 27 core suites.
+ *
+ * `TierReport.macroComposite` stays a mean over exactly these, so a Wave 28
+ * `A/B/C/D` composite compares apples-to-apples against `W27F`
+ * (`68.10 / 72.81 / 85.85 / 88.04`). The additive Wave 28 suites are reported
+ * beside it as `allSuitesComposite` and as the multi-hop separation block.
+ */
+export const CORE_SUITE_IDS: readonly SuiteId[] = [
+  "musique_2wiki",
+  "beir_scifact",
+  "longmemeval",
+  "crosslingual_semantic",
+  "graphrag_governance",
+] as const;
+
+/** Suites in the Tier C → Tier D separation block (`D vs C`). */
+export const MULTIHOP_BLOCK_SUITE_IDS: readonly AnySuiteId[] = [
+  "musique_2wiki",
+  "multihop_hidden_bridge",
+  "crossdoc_synthesis",
+] as const;
+
+/**
+ * The two suites Cortex authored for Wave 28. They are never presented as an
+ * external vendor benchmark (WAVE28-SPEC §4 rule 2).
+ */
+export const CORTEX_AUTHORED_SUITE_IDS: readonly AnySuiteId[] = [
+  "multihop_hidden_bridge",
+  "crossdoc_synthesis",
+] as const;
+
+/**
+ * Display order for synthesis families. A label outside the four known shapes
+ * sorts after them instead of being dropped, so a new family never disappears
+ * from the rendered breakdown.
+ */
+export const SYNTHESIS_TYPE_ORDER: readonly SynthesisType[] = [
+  "comparative",
+  "causal_chain",
+  "thematic_overview",
+  "temporal_evolution",
+] as const;
 
 export interface UsageCounters {
   embedTexts: number;
@@ -22,6 +70,12 @@ export interface UsageCounters {
   llmInputTokens: number;
   llmOutputTokens: number;
   decomposerCalls: number;
+  /** Real provider HTTP 4xx/5xx responses observed (I5 zero-error tracking). */
+  providerErrors?: number;
+  /** Online escalated Heavy Mode LLM calls (router escalations only). */
+  heavyLlmCalls?: number;
+  /** Offline SG²RAG semantic-gain assessment calls. */
+  semanticGainCalls?: number;
 }
 
 export interface GraphRichness {
@@ -31,10 +85,108 @@ export interface GraphRichness {
   typedRelations: number;
   beliefs: number;
   communitySummaries: number;
+  /** Wave 28 L1: stored sentence-scoped subject mentions. */
+  subjectMentions?: number;
+  /** Wave 28 L6: semantic-gain edges between evidence chunks. */
+  semanticGainEdges?: number;
+  /** Wave 28 L3: passage hop-chain evidence links. */
+  evidenceLinks?: number;
+  /** Wave 28 L8: claim facets extracted for conformal evidence sizing. */
+  claimFacets?: number;
+}
+
+/**
+ * Wave 28 router telemetry for one tier: how many queries the zero-oracle
+ * confidence router answered on the fast path, how many it escalated, the
+ * latency of each side, and how many abstentions were honest.
+ */
+export interface RouterTierStats {
+  routedFast: number;
+  escalated: number;
+  escalationRate: number;
+  fastP50Ms: number;
+  escalatedP50Ms: number;
+  escalatedP95Ms: number;
+  abstentions: number;
+  beyondReachabilityAbstentions: number;
+  /**
+   * Median Tier C (`tier-c-embeddings`) latency over exactly the
+   * `(suite, queryId)` set this tier answered on the fast path.
+   *
+   * Present only when a Tier C baseline ran beside this tier and at least one
+   * fast query had a baseline counterpart. Comparing the fast path against
+   * Tier C's *overall* p50 is a Simpson's-paradox trap: the router tends to
+   * keep long queries fast and escalate short ones, so C's overall p50 can sit
+   * on a completely different query mix.
+   */
+  matchedFastCP50Ms?: number;
+  /** `fastP50Ms / matchedFastCP50Ms`; ~1.0 means the fast path costs nothing. */
+  fastVsMatchedCRatio?: number;
+}
+
+/**
+ * One query's latency sample, keyed by the identical `(suite, queryId)` pair the
+ * ladder executes on every tier. Router telemetry may extend this shape; the
+ * matched-baseline join only needs the identity and the latency.
+ */
+export interface QueryLatencySample {
+  suite: string;
+  queryId: string;
+  latencyMs: number;
+}
+
+/** Nearest-rank percentile, identical to the ladder's own latency reporting. */
+function nearestRank(values: readonly number[], p: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((left, right) => left - right);
+  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return Number((sorted[index] ?? 0).toFixed(3));
+}
+
+/**
+ * Median latency of `baseline` on exactly the queries in `fastQueries`.
+ *
+ * The join key is `(suite, queryId)`, so a query the router answered fast is
+ * compared against the *same* query on the baseline tier — never against the
+ * baseline's overall median, which is a different query mix. Returns
+ * `undefined` when no fast query has a baseline counterpart instead of folding
+ * a missing sample in as zero.
+ */
+export function matchedFastBaselineP50(
+  fastQueries: readonly QueryLatencySample[],
+  baseline: readonly QueryLatencySample[],
+): number | undefined {
+  if (fastQueries.length === 0 || baseline.length === 0) return undefined;
+  const byKey = new Map<string, number>();
+  for (const sample of baseline) {
+    byKey.set(`${sample.suite}::${sample.queryId}`, sample.latencyMs);
+  }
+  const matched: number[] = [];
+  for (const sample of fastQueries) {
+    const latency = byKey.get(`${sample.suite}::${sample.queryId}`);
+    if (latency !== undefined) matched.push(latency);
+  }
+  if (matched.length === 0) return undefined;
+  return nearestRank(matched, 50);
+}
+
+/**
+ * The Tier C → Tier D separation block: a composite over whichever of
+ * `musique_2wiki`, `multihop_hidden_bridge` and `crossdoc_synthesis` ran, plus
+ * the delta and ratio against Tier C's identical block.
+ */
+export interface MultihopBlockStats {
+  suites: string[];
+  /** 0–100 block composite, same scale as `macroComposite`. */
+  score: number;
+  /** Percentage points versus Tier C's block (`100 * (tier - c)`). */
+  deltaVsC?: number;
+  /** `tier / c` on the [0,1] block mean; `0` when Tier C scored 0. */
+  ratioVsC?: number;
 }
 
 export interface SuiteScore {
-  suite: SuiteId;
+  suite: AnySuiteId;
   label: string;
   primaryMetric: string;
   score: number;
@@ -42,10 +194,30 @@ export interface SuiteScore {
   documents: number;
   metrics: Record<string, number>;
   extra?: Record<string, number>;
+  /**
+   * Wave 28: the same suite split by reasoning hop depth (`2hop`, `3hop`,
+   * `4hop`). Attached for `musique_2wiki` (by required-passage count) and
+   * `multihop_hidden_bridge` (by chain depth).
+   */
+  byHopDepth?: Record<
+    string,
+    { queries: number; score: number; allSupport5?: number; ndcg10?: number }
+  >;
+  /** Wave 28: `crossdoc_synthesis` split by synthesis family. */
+  bySynthesisType?: Record<
+    string,
+    {
+      queries: number;
+      score: number;
+      themeCoverage8: number;
+      evidenceRecall8: number;
+      nonRedundancy8: number;
+    }
+  >;
 }
 
 export interface SuiteDetail {
-  suite: SuiteId;
+  suite: AnySuiteId;
   documents: number;
   queries: number;
   source: "cache" | "authored";
@@ -78,7 +250,14 @@ export interface TierReport {
   mode: TierMode;
   suites: SuiteScore[];
   suiteDetail: SuiteDetail[];
+  /** 0–100 mean over the five frozen core suites (W27F-comparable). */
   macroComposite: number;
+  /** 0–100 mean over every executed suite, additive Wave 28 suites included. */
+  allSuitesComposite?: number;
+  /** Tier C → Tier D separation block over the multi-hop & synthesis suites. */
+  multihopBlock?: MultihopBlockStats;
+  /** Wave 28 router escalation and abstention telemetry. */
+  routerStats?: RouterTierStats;
   deltaVsTierA: number;
   ingestMs: number;
   enrichMs: number;
@@ -91,7 +270,7 @@ export interface TierReport {
 }
 
 export interface SuiteManifest {
-  id: SuiteId;
+  id: AnySuiteId;
   label: string;
   primaryMetric: string;
   documents: number;
@@ -146,16 +325,69 @@ function round2(value: number): number {
   return Number(value.toFixed(2));
 }
 
+function round3(value: number): number {
+  return Number(value.toFixed(3));
+}
+
+/** Suite score for one id, or `undefined` when this tier never ran it. */
+function scoreOf(tier: TierReport, id: AnySuiteId): number | undefined {
+  return tier.suites.find((suite) => suite.suite === id)?.score;
+}
+
 /**
- * Finalize the report: macro composite (0–100), delta versus Tier A, and the
- * tier ordering A→D regardless of the requested run order.
+ * Finalize the report: composite, delta versus Tier A, the Wave 28 separation
+ * block, and the tier ordering A→D regardless of the requested run order.
+ *
+ * `macroComposite` is deliberately a mean over the five frozen *core* suites so
+ * a Wave 28 composite is comparable to `W27F`; `allSuitesComposite` is the mean
+ * over every executed suite and is the only place the two additive Wave 28
+ * suites move the number.
  */
 export function buildComparisonReport(input: BuildReportInput): TierLadderReport {
   const order: Record<string, number> = { A: 1, B: 2, C: 3, D: 4 };
   const tiers = [...input.tiers].sort((left, right) => (order[left.tier] ?? 9) - (order[right.tier] ?? 9));
   for (const tier of tiers) {
-    tier.macroComposite = round2(100 * mean(tier.suites.map((suite) => suite.score)));
+    const core = tier.suites.filter((suite) =>
+      (CORE_SUITE_IDS as readonly string[]).includes(suite.suite),
+    );
+    // Falling back to every suite keeps an extended-only run meaningful instead
+    // of reporting a 0 composite over an empty core selection.
+    const basis = core.length > 0 ? core : tier.suites;
+    tier.macroComposite = round2(100 * mean(basis.map((suite) => suite.score)));
+    tier.allSuitesComposite = round2(100 * mean(tier.suites.map((suite) => suite.score)));
   }
+
+  // The separation block: whichever of the three suites this tier actually ran.
+  const blockScores = new Map<TierReport, number>();
+  const blockSuites = new Map<TierReport, string[]>();
+  for (const tier of tiers) {
+    const selected: string[] = [];
+    const fractions: number[] = [];
+    for (const id of MULTIHOP_BLOCK_SUITE_IDS) {
+      const score = scoreOf(tier, id);
+      if (score === undefined) continue;
+      selected.push(id);
+      fractions.push(score);
+    }
+    if (selected.length === 0) continue;
+    const blockMean = mean(fractions);
+    blockScores.set(tier, blockMean);
+    blockSuites.set(tier, selected);
+    tier.multihopBlock = {
+      suites: selected,
+      score: round2(100 * blockMean),
+    };
+  }
+  const baselineBlockTier = tiers.find((tier) => tier.tier === "C");
+  const cBlock = baselineBlockTier === undefined ? undefined : blockScores.get(baselineBlockTier);
+  for (const [tier, blockMean] of blockScores.entries()) {
+    const stats = tier.multihopBlock;
+    if (!stats) continue;
+    if (cBlock === undefined) continue;
+    stats.deltaVsC = round2(100 * (blockMean - cBlock));
+    stats.ratioVsC = cBlock > 0 ? round3(blockMean / cBlock) : 0;
+  }
+
   const baseline = tiers.find((tier) => tier.tier === "A");
   for (const tier of tiers) {
     tier.deltaVsTierA =
@@ -223,6 +455,29 @@ function lightLine(tier: TierReport): string {
   return tier.lights.join(" ");
 }
 
+/** Optional integer cell: an absent additive count is a dash, never a fake 0. */
+function optInt(value: number | undefined): string {
+  return value === undefined ? "—" : String(value);
+}
+
+/** Optional fixed cell for the additive breakdown tables. */
+function optFixed(value: number | undefined, digits: number): string {
+  return value === undefined || !Number.isFinite(value) ? "—" : value.toFixed(digits);
+}
+
+function isCortexAuthoredSuite(id: string): boolean {
+  return (CORTEX_AUTHORED_SUITE_IDS as readonly string[]).includes(id);
+}
+
+/** Index of a synthesis family in the canonical display order; unknown last. */
+function synthesisOrder(type: string): number {
+  const index = SYNTHESIS_TYPE_ORDER.indexOf(type as SynthesisType);
+  return index === -1 ? SYNTHESIS_TYPE_ORDER.length : index;
+}
+
+const CORTEX_AUTHORED_NOTE =
+  "`multihop_hidden_bridge` and `crossdoc_synthesis` are Cortex-authored Wave 28 separation suites (not external vendor claims).";
+
 export function renderComparisonMarkdown(report: TierLadderReport): string {
   const lines: string[] = [];
   lines.push("# Cortex v2 — 4-Tier RAG & Knowledge-Graph Ladder");
@@ -232,17 +487,19 @@ export function renderComparisonMarkdown(report: TierLadderReport): string {
   );
   lines.push("");
   lines.push(
-    "All four tiers run the identical frozen slices. Composite = 100 × mean(per-suite primary score); delta is percentage points versus Tier A.",
+    "All four tiers run the identical frozen slices. Composite (5-core) = 100 × mean of the five frozen Wave 27 suite scores, so it stays apples-to-apples with `W27F`; all-suite composite adds the two Wave 28 suites. Delta is percentage points versus Tier A.",
   );
   lines.push("");
 
   lines.push("## Headline matrix");
   lines.push("");
-  lines.push("| Tier | Lights | Composite | Δ vs A | Ingest | Enrich | Query p50 / p95 | Forbidden hits |");
-  lines.push("|---|---|---|---|---|---|---|---|");
+  lines.push(
+    "| Tier | Lights | Composite (5-core) | Composite (all suites) | Δ vs A | Ingest | Enrich | Query p50 / p95 | Forbidden hits |",
+  );
+  lines.push("|---|---|---|---|---|---|---|---|---|");
   for (const tier of report.tiers) {
     lines.push(
-      `| **${tier.tier}** ${tier.label} | ${lightLine(tier)} | **${tier.macroComposite.toFixed(2)}** | ${points(tier.deltaVsTierA)} | ${tier.ingestMs.toFixed(0)} ms | ${tier.enrichMs.toFixed(0)} ms | ${tier.queryLatency.p50Ms.toFixed(1)} / ${tier.queryLatency.p95Ms.toFixed(1)} ms | ${tier.forbiddenHits} |`,
+      `| **${tier.tier}** ${tier.label} | ${lightLine(tier)} | **${tier.macroComposite.toFixed(2)}** | ${tier.allSuitesComposite === undefined ? "—" : tier.allSuitesComposite.toFixed(2)} | ${points(tier.deltaVsTierA)} | ${tier.ingestMs.toFixed(0)} ms | ${tier.enrichMs.toFixed(0)} ms | ${tier.queryLatency.p50Ms.toFixed(1)} / ${tier.queryLatency.p95Ms.toFixed(1)} ms | ${tier.forbiddenHits} |`,
     );
   }
   lines.push("");
@@ -260,9 +517,18 @@ export function renderComparisonMarkdown(report: TierLadderReport): string {
     lines.push(`| **${tier.tier}** | ${cells.join(" | ")} |`);
   }
   lines.push("");
+  if (report.suites.some((suite) => isCortexAuthoredSuite(suite.id))) {
+    lines.push(CORTEX_AUTHORED_NOTE);
+    lines.push("");
+  }
   lines.push(
     report.suites
-      .map((suite) => `- \`${suite.id}\`: ${suite.primaryMetric} (${suite.queries} queries / ${suite.documents} docs, ${suite.source})`)
+      .map((suite) => {
+        const attribution = isCortexAuthoredSuite(suite.id)
+          ? " · Cortex-authored Wave 28 separation suite (not an external vendor claim)"
+          : "";
+        return `- \`${suite.id}\`: ${suite.primaryMetric} (${suite.queries} queries / ${suite.documents} docs, ${suite.source})${attribution}`;
+      })
       .join("\n"),
   );
   lines.push("");
@@ -293,25 +559,176 @@ export function renderComparisonMarkdown(report: TierLadderReport): string {
   }
   lines.push("");
 
+  lines.push("## Multi-Hop & Synthesis Separation Block (D vs C)");
+  lines.push("");
+  lines.push(
+    "Block composite = 100 × mean of whichever of `musique_2wiki`, `multihop_hidden_bridge` and `crossdoc_synthesis` the tier ran. `Δ vs C` is percentage points, `ratio` is `tier / C` on the [0,1] mean.",
+  );
+  lines.push("");
+  const blockTiers = report.tiers.filter((tier) => tier.multihopBlock !== undefined);
+  if (blockTiers.length === 0) {
+    lines.push("_No multi-hop block suites were executed._");
+  } else {
+    lines.push("| Tier | Suites in block | Block composite | Δ vs C (pp) | Ratio vs C |");
+    lines.push("|---|---|---|---|---|");
+    for (const tier of blockTiers) {
+      const block = tier.multihopBlock;
+      if (!block) continue;
+      const delta = block.deltaVsC === undefined ? "—" : points(block.deltaVsC);
+      const ratio = block.ratioVsC === undefined ? "—" : block.ratioVsC.toFixed(3);
+      lines.push(
+        `| **${tier.tier}** | ${block.suites.join(", ")} | ${block.score.toFixed(2)} | ${delta} | ${ratio} |`,
+      );
+    }
+  }
+  lines.push("");
+  lines.push(CORTEX_AUTHORED_NOTE);
+  lines.push("");
+
+  lines.push("## Per-hop-depth breakdown (2/3/4-hop)");
+  lines.push("");
+  const hopRows: Array<{
+    tier: string;
+    suite: AnySuiteId;
+    depth: string;
+    depthValue: number;
+    bucket: { queries: number; score: number; allSupport5?: number; ndcg10?: number };
+  }> = [];
+  for (const tier of report.tiers) {
+    for (const suite of tier.suites) {
+      for (const [depth, bucket] of Object.entries(suite.byHopDepth ?? {})) {
+        hopRows.push({
+          tier: tier.tier,
+          suite: suite.suite,
+          depth,
+          depthValue: Number.parseInt(depth, 10) || Number.MAX_SAFE_INTEGER,
+          bucket,
+        });
+      }
+    }
+  }
+  if (hopRows.length === 0) {
+    lines.push("_No hop-depth-labelled suites were executed._");
+  } else {
+    hopRows.sort(
+      (left, right) =>
+        (left.tier < right.tier ? -1 : left.tier > right.tier ? 1 : 0) ||
+        left.suite.localeCompare(right.suite) ||
+        left.depthValue - right.depthValue,
+    );
+    lines.push("| Tier | Suite | Hop depth | Queries | Score | AllSupport@5 | nDCG@10 |");
+    lines.push("|---|---|---|---|---|---|---|");
+    for (const row of hopRows) {
+      lines.push(
+        `| **${row.tier}** | ${row.suite} | ${row.depth} | ${row.bucket.queries} | ${optFixed(row.bucket.score, 3)} | ${optFixed(row.bucket.allSupport5, 3)} | ${optFixed(row.bucket.ndcg10, 3)} |`,
+      );
+    }
+  }
+  lines.push("");
+
+  lines.push("## Per-synthesis-type breakdown");
+  lines.push("");
+  const synthesisRows: Array<{
+    tier: string;
+    suite: AnySuiteId;
+    type: string;
+    bucket: {
+      queries: number;
+      score: number;
+      themeCoverage8: number;
+      evidenceRecall8: number;
+      nonRedundancy8: number;
+    };
+  }> = [];
+  for (const tier of report.tiers) {
+    for (const suite of tier.suites) {
+      for (const [type, bucket] of Object.entries(suite.bySynthesisType ?? {})) {
+        synthesisRows.push({ tier: tier.tier, suite: suite.suite, type, bucket });
+      }
+    }
+  }
+  if (synthesisRows.length === 0) {
+    lines.push("_No synthesis-type-labelled suites were executed._");
+  } else {
+    synthesisRows.sort(
+      (left, right) =>
+        (left.tier < right.tier ? -1 : left.tier > right.tier ? 1 : 0) ||
+        left.suite.localeCompare(right.suite) ||
+        synthesisOrder(left.type) - synthesisOrder(right.type) ||
+        left.type.localeCompare(right.type),
+    );
+    lines.push(
+      "| Tier | Suite | Synthesis | Queries | Score | ThemeCoverage@8 | EvidenceRecall@8 | NonRedundancy@8 |",
+    );
+    lines.push("|---|---|---|---|---|---|---|---|");
+    for (const row of synthesisRows) {
+      lines.push(
+        `| **${row.tier}** | ${row.suite} | ${row.type} | ${row.bucket.queries} | ${optFixed(row.bucket.score, 3)} | ${optFixed(row.bucket.themeCoverage8, 3)} | ${optFixed(row.bucket.evidenceRecall8, 3)} | ${optFixed(row.bucket.nonRedundancy8, 3)} |`,
+      );
+    }
+  }
+  lines.push("");
+
+  lines.push("## Router escalation, fast vs escalated latency & abstentions");
+  lines.push("");
+  const routerTiers = report.tiers.filter((tier) => tier.routerStats !== undefined);
+  if (routerTiers.length === 0) {
+    lines.push("_The Wave 28 confidence router reported no telemetry on this run._");
+  } else {
+    lines.push(
+      "| Tier | Routed fast | Escalated | Escalation rate | Fast p50 | Matched C p50 | Fast / Matched C | Escalated p50 | Escalated p95 | Abstentions | Beyond-reachability abstentions |",
+    );
+    lines.push("|---|---|---|---|---|---|---|---|---|---|---|");
+    for (const tier of routerTiers) {
+      const stats = tier.routerStats;
+      if (!stats) continue;
+      const matchedP50 =
+        stats.matchedFastCP50Ms === undefined ? "—" : `${stats.matchedFastCP50Ms.toFixed(1)} ms`;
+      const matchedRatio =
+        stats.fastVsMatchedCRatio === undefined ? "—" : stats.fastVsMatchedCRatio.toFixed(3);
+      lines.push(
+        `| **${tier.tier}** | ${stats.routedFast} | ${stats.escalated} | ${pct(stats.escalationRate)} | ${stats.fastP50Ms.toFixed(1)} ms | ${matchedP50} | ${matchedRatio} | ${stats.escalatedP50Ms.toFixed(1)} ms | ${stats.escalatedP95Ms.toFixed(1)} ms | ${stats.abstentions} | ${stats.beyondReachabilityAbstentions} |`,
+      );
+    }
+  }
+  lines.push("");
+
   lines.push("## Enriched graph richness (all suites, per tier)");
   lines.push("");
-  lines.push("| Tier | Entities | Typed entities | Relations | Typed relations | Beliefs | Community summaries |");
-  lines.push("|---|---|---|---|---|---|---|");
+  lines.push(
+    "| Tier | Entities | Typed entities | Relations | Typed relations | Beliefs | Community summaries | Subject mentions | Semantic-gain edges | Evidence links | Claim facets |",
+  );
+  lines.push("|---|---|---|---|---|---|---|---|---|---|---|");
   for (const tier of report.tiers) {
     lines.push(
-      `| **${tier.tier}** | ${tier.graph.entities} | ${tier.graph.typedEntities} | ${tier.graph.relations} | ${tier.graph.typedRelations} | ${tier.graph.beliefs} | ${tier.graph.communitySummaries} |`,
+      `| **${tier.tier}** | ${tier.graph.entities} | ${tier.graph.typedEntities} | ${tier.graph.relations} | ${tier.graph.typedRelations} | ${tier.graph.beliefs} | ${tier.graph.communitySummaries} | ${optInt(tier.graph.subjectMentions)} | ${optInt(tier.graph.semanticGainEdges)} | ${optInt(tier.graph.evidenceLinks)} | ${optInt(tier.graph.claimFacets)} |`,
     );
   }
   lines.push("");
 
   lines.push("## Model / token usage");
   lines.push("");
-  lines.push("| Tier | Embedded texts | Embed cache hits | Rerank calls | LLM calls | LLM in / out tokens | Decomposer calls |");
-  lines.push("|---|---|---|---|---|---|---|");
+  lines.push(
+    "| Tier | Embedded texts | Embed cache hits | Rerank calls | LLM calls | LLM in / out tokens | Decomposer calls | Heavy LLM calls | SG²RAG calls |",
+  );
+  lines.push("|---|---|---|---|---|---|---|---|---|");
   for (const tier of report.tiers) {
     lines.push(
-      `| **${tier.tier}** | ${tier.usage.embedTexts} | ${tier.usage.embedCacheHits} | ${tier.usage.rerankCalls} | ${tier.usage.llmCalls} | ${tier.usage.llmInputTokens} / ${tier.usage.llmOutputTokens} | ${tier.usage.decomposerCalls} |`,
+      `| **${tier.tier}** | ${tier.usage.embedTexts} | ${tier.usage.embedCacheHits} | ${tier.usage.rerankCalls} | ${tier.usage.llmCalls} | ${tier.usage.llmInputTokens} / ${tier.usage.llmOutputTokens} | ${tier.usage.decomposerCalls} | ${optInt(tier.usage.heavyLlmCalls)} | ${optInt(tier.usage.semanticGainCalls)} |`,
     );
+  }
+  lines.push("");
+
+  lines.push("## Provider errors");
+  lines.push("");
+  lines.push(
+    "I5 zero-error tracking: every non-OK HTTP status a configured provider role returns is counted here, so a run can prove it did not silently degrade through a 4xx/5xx.",
+  );
+  lines.push("");
+  lines.push("| Tier | Provider errors |");
+  lines.push("|---|---|");
+  for (const tier of report.tiers) {
+    lines.push(`| **${tier.tier}** | ${optInt(tier.usage.providerErrors)} |`);
   }
   lines.push("");
 

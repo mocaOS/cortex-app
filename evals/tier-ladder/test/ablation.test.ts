@@ -6,15 +6,25 @@ import { join } from "node:path";
 import { openDatabase, type Embedder, type EvidenceMedia } from "@mocaos/cortex-core";
 
 import {
+  ABLATION_LEVERS,
+  WAVE28_LEVERS,
+  WAVE28_LEVER_FLAG_MAP,
   DiskCachedEmbedder,
   DiskEmbeddingCache,
   diffQueryOutcomes,
+  diffQueryOutcomesByDepth,
   formatAblationSummary,
+  formatDepthDiffSummary,
+  formatWave28AblationMatrix,
+  parseAblateArg,
   vecCacheKey,
   VEC_CACHE_FILE,
   type AblationRunRow,
+  type DepthDiffReport,
   type DiskEmbeddingCacheEntry,
   type QueryScoreRecord,
+  type Wave28AblationRow,
+  type Wave28LeverId,
 } from "../src/ablation.ts";
 
 /* ------------------------------------------------------------- test utils */
@@ -565,3 +575,466 @@ describe("formatAblationSummary", () => {
     expect(empty).not.toContain("| Variant |");
   });
 });
+
+/* -------------------------------------------------------- Wave 28 levers */
+
+describe("WAVE28_LEVERS", () => {
+  test("orders L1..L8 with a total code-to-flag map and leaves Wave 27 intact", () => {
+    const expectedIds: Wave28LeverId[] = ["L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8"];
+    expect(WAVE28_LEVERS.map((lever) => lever.id)).toEqual(expectedIds);
+    expect(WAVE28_LEVERS.map((lever) => lever.phase)).toEqual([1, 1, 1, 1, 2, 2, 2, 2]);
+    expect(WAVE28_LEVERS.every((lever) => lever.name.trim().length > 0)).toBe(true);
+    expect(Object.keys(WAVE28_LEVER_FLAG_MAP).sort()).toEqual([...expectedIds].sort());
+
+    // One flag per lever, and every code resolves to the spec it names.
+    expect(new Set(WAVE28_LEVERS.map((lever) => lever.flag)).size).toBe(WAVE28_LEVERS.length);
+    for (const lever of WAVE28_LEVERS) {
+      expect(WAVE28_LEVER_FLAG_MAP[lever.id]).toBe(lever.flag);
+      // Wave 27's grid is frozen: new flags get their own metadata list.
+      expect(ABLATION_LEVERS).not.toContain(lever.flag);
+    }
+    expect(ABLATION_LEVERS).toEqual([
+      "propositionLift",
+      "tripleIndex",
+      "synonymEdges",
+      "recognitionFilter",
+      "contextualRetrieval",
+      "queryPrefix",
+      "convexFusion",
+      "communityIndex",
+      "contestedSurface",
+      "fairPacking",
+      "cpuMultiWindow",
+    ]);
+  });
+});
+
+describe("parseAblateArg", () => {
+  test("accepts Wave 28 codes case-insensitively and disables them", () => {
+    expect(parseAblateArg("L1")).toEqual({ subjectMentions: false });
+    expect(parseAblateArg("l3,l5")).toEqual({ hopChains: false, confidenceRouter: false });
+    expect(parseAblateArg(" L2 , l8 ")).toEqual({
+      residualGating: false,
+      conformalSizing: false,
+    });
+    // Every code names exactly its own flag, and nothing else.
+    for (const lever of WAVE28_LEVERS) {
+      const flags = parseAblateArg(lever.id.toLowerCase());
+      expect(Object.keys(flags)).toEqual([lever.flag]);
+      expect(flags[lever.flag]).toBe(false);
+    }
+  });
+
+  test("accepts flag names, including the Wave 27 grid", () => {
+    expect(parseAblateArg("hopChains")).toEqual({ hopChains: false });
+    expect(parseAblateArg("propositionLift")).toEqual({ propositionLift: false });
+    expect(parseAblateArg("HOPCHAINS")).toEqual({ hopChains: false });
+    for (const flag of ABLATION_LEVERS) {
+      expect(parseAblateArg(flag)).toEqual({ [flag]: false });
+    }
+  });
+
+  test("mixes codes and flag names without duplicating keys", () => {
+    expect(parseAblateArg("L1, writeInvariant, l8")).toEqual({
+      subjectMentions: false,
+      writeInvariant: false,
+      conformalSizing: false,
+    });
+    const duplicated = parseAblateArg("L1,L1,subjectMentions");
+    expect(duplicated).toEqual({ subjectMentions: false });
+    expect(Object.keys(duplicated)).toHaveLength(1);
+  });
+
+  test("throws on unknown or empty lever names", () => {
+    expect(() => parseAblateArg("L9")).toThrow(/unknown lever "L9"/);
+    expect(() => parseAblateArg("L1,bogusFlag")).toThrow(/unknown lever "bogusFlag"/);
+    expect(() => parseAblateArg("proposition-lift")).toThrow(/unknown lever/);
+    expect(() => parseAblateArg("")).toThrow(/no levers named/);
+    expect(() => parseAblateArg("  ,  ")).toThrow(/no levers named/);
+    // The error names the levers it would have accepted, so a typo is fixable.
+    expect(() => parseAblateArg("L9")).toThrow(/L1-L8/);
+    expect(() => parseAblateArg("L9")).toThrow(/propositionLift/);
+  });
+});
+
+/* ------------------------------------------------------ depth-bucketed diff */
+
+const depthBaseline: QueryScoreRecord[] = [
+  { queryId: "h1-a", suite: "multi_hop", score: 0.6, topIds: ["d1"], hopDepth: 1, synthesisType: "single_fact" },
+  { queryId: "h1-b", suite: "multi_hop", score: 0.6, topIds: ["d2"], hopDepth: 1, synthesisType: "single_fact" },
+  { queryId: "h2-a", suite: "multi_hop", score: 0.5, topIds: ["d3"], hopDepth: 2, synthesisType: "comparison" },
+  { queryId: "h2-b", suite: "multi_hop", score: 0.7, topIds: ["d4"], hopDepth: 2, synthesisType: "comparison" },
+  { queryId: "h3-a", suite: "multi_hop", score: 0.4, topIds: ["d5"], hopDepth: 3, synthesisType: "aggregation" },
+  { queryId: "h4-a", suite: "multi_hop", score: 0.2, topIds: ["d6"], hopDepth: 4 },
+  // No hopDepth means single-hop, and this query has no synthesis label.
+  { queryId: "plain", suite: "flat", score: 0.5, topIds: ["d7"] },
+];
+
+const depthCandidate: QueryScoreRecord[] = [
+  { queryId: "h1-a", suite: "multi_hop", score: 0.8, topIds: ["d1"], hopDepth: 1, synthesisType: "single_fact" },
+  { queryId: "h1-b", suite: "multi_hop", score: 0.6, topIds: ["d2"], hopDepth: 1, synthesisType: "single_fact" },
+  { queryId: "h2-a", suite: "multi_hop", score: 0.4, topIds: ["d3"], hopDepth: 2, synthesisType: "comparison" },
+  { queryId: "h2-b", suite: "multi_hop", score: 0.8, topIds: ["d4"], hopDepth: 2, synthesisType: "comparison" },
+  { queryId: "h3-a", suite: "multi_hop", score: 0.9, topIds: ["d5"], hopDepth: 3, synthesisType: "aggregation" },
+  { queryId: "h4-a", suite: "multi_hop", score: 0.2, topIds: ["d6"], hopDepth: 4 },
+  { queryId: "plain", suite: "flat", score: 0.5 + 1e-15, topIds: ["d7"] },
+  // Candidate-only query: it must not enter `overall` or any bucket.
+  { queryId: "h9", suite: "multi_hop", score: 1, topIds: ["d9"], hopDepth: 2, synthesisType: "comparison" },
+];
+
+describe("diffQueryOutcomesByDepth", () => {
+  test("keeps the overall diff identical to diffQueryOutcomes", () => {
+    const report = diffQueryOutcomesByDepth(depthBaseline, depthCandidate);
+    expect(report.overall).toEqual(diffQueryOutcomes(depthBaseline, depthCandidate));
+    expect(report.overall.total).toBe(7);
+    expect(report.overall.improved).toBe(3);
+    expect(report.overall.regressed).toBe(1);
+    expect(report.overall.tied).toBe(3);
+    expect(report.overall.baselineMean).toBeCloseTo(0.5, 12);
+    expect(report.overall.candidateMean).toBeCloseTo(0.6, 12);
+    expect(report.overall.meanDelta).toBeCloseTo(0.1, 12);
+  });
+
+  test("buckets by hop depth in ascending order and sums back to the whole", () => {
+    const report = diffQueryOutcomesByDepth(depthBaseline, depthCandidate);
+    expect(report.byDepth.map((bucket) => bucket.hopDepth)).toEqual([1, 2, 3, 4]);
+    expect(report.byDepth.map((bucket) => bucket.total)).toEqual([3, 2, 1, 1]);
+    expect(report.byDepth.map((bucket) => bucket.improved)).toEqual([1, 1, 1, 0]);
+    expect(report.byDepth.map((bucket) => bucket.regressed)).toEqual([0, 1, 0, 0]);
+    expect(report.byDepth.map((bucket) => bucket.tied)).toEqual([2, 0, 0, 1]);
+    expect(report.byDepth.reduce((sum, bucket) => sum + bucket.total, 0)).toBe(report.overall.total);
+    expect(report.byDepth.reduce((sum, bucket) => sum + bucket.improved, 0)).toBe(
+      report.overall.improved,
+    );
+
+    const oneHop = report.byDepth[0];
+    // Baseline 0.6 + 0.6 + 0.5, candidate 0.8 + 0.6 + 0.5.
+    expect(oneHop?.baselineMean).toBeCloseTo(1.7 / 3, 12);
+    expect(oneHop?.candidateMean).toBeCloseTo(1.9 / 3, 12);
+    expect(oneHop?.meanDelta).toBeCloseTo(0.2 / 3, 12);
+    expect(oneHop?.topRegressions).toHaveLength(0);
+
+    const twoHop = report.byDepth[1];
+    expect(twoHop?.baselineMean).toBeCloseTo(0.6, 12);
+    expect(twoHop?.candidateMean).toBeCloseTo(0.6, 12);
+    expect(twoHop?.meanDelta).toBe(0);
+    // A flat 2-hop mean hides one win and one loss: the bucket names the loss.
+    expect(twoHop?.topRegressions.map((entry) => entry.queryId)).toEqual(["h2-a"]);
+    expect(twoHop?.topRegressions[0]?.delta).toBeCloseTo(-0.1, 12);
+
+    const threeHop = report.byDepth[2];
+    expect(threeHop?.meanDelta).toBeCloseTo(0.5, 12);
+    expect(threeHop?.topRegressions).toHaveLength(0);
+
+    const fourHop = report.byDepth[3];
+    expect(fourHop?.meanDelta).toBe(0);
+    expect(fourHop?.tied).toBe(1);
+  });
+
+  test("carries depth and synthesis labels on deltas and slices by synthesis type", () => {
+    const report = diffQueryOutcomesByDepth(depthBaseline, depthCandidate);
+    expect(Object.keys(report.bySynthesisType).sort()).toEqual([
+      "aggregation",
+      "comparison",
+      "single_fact",
+    ]);
+    expect(report.bySynthesisType.single_fact?.total).toBe(2);
+    expect(report.bySynthesisType.single_fact?.improved).toBe(1);
+    expect(report.bySynthesisType.single_fact?.tied).toBe(1);
+    expect(report.bySynthesisType.comparison?.total).toBe(2);
+    expect(report.bySynthesisType.comparison?.regressed).toBe(1);
+    expect(report.bySynthesisType.aggregation?.improved).toBe(1);
+    expect(report.bySynthesisType.aggregation?.meanDelta).toBeCloseTo(0.5, 12);
+
+    const comparisonRegressions = report.bySynthesisType.comparison?.topRegressions ?? [];
+    expect(comparisonRegressions.map((entry) => entry.queryId)).toEqual(["h2-a"]);
+    // The delta itself carries the labels, so a caller can re-slice without
+    // re-reading the score records.
+    expect(comparisonRegressions[0]?.hopDepth).toBe(2);
+    expect(comparisonRegressions[0]?.synthesisType).toBe("comparison");
+    expect(comparisonRegressions[0]?.baselineTopIds).toEqual(["d3"]);
+  });
+
+  test("groups unlabelled depth as 1-hop and sorts depths numerically", () => {
+    const report = diffQueryOutcomesByDepth(depthBaseline, depthCandidate);
+    const plainBucket = report.byDepth.find((bucket) => bucket.hopDepth === 1);
+    expect(plainBucket?.total).toBe(3); // h1-a, h1-b, plain
+
+    const nanBaseline: QueryScoreRecord[] = [
+      { queryId: "n1", suite: "s", score: 0.5, topIds: [], hopDepth: Number.NaN },
+      { queryId: "n2", suite: "s", score: 0.5, topIds: [], hopDepth: 2 },
+      { queryId: "n3", suite: "s", score: 0.5, topIds: [], hopDepth: 10 },
+    ];
+    const nanCandidate: QueryScoreRecord[] = nanBaseline.map((record) => ({ ...record }));
+    const nanReport = diffQueryOutcomesByDepth(nanBaseline, nanCandidate);
+    // Numeric ascending: 1 before 2 before 10, not "1", "10", "2".
+    expect(nanReport.byDepth.map((bucket) => bucket.hopDepth)).toEqual([1, 2, 10]);
+    expect(nanReport.byDepth.every((bucket) => bucket.tied === bucket.total)).toBe(true);
+  });
+
+  test("limits per-bucket regressions without changing counts", () => {
+    const baseline: QueryScoreRecord[] = [
+      { queryId: "deep-a", suite: "s", score: 0.9, topIds: [], hopDepth: 3 },
+      { queryId: "deep-b", suite: "s", score: 0.9, topIds: [], hopDepth: 3 },
+      { queryId: "deep-c", suite: "s", score: 0.9, topIds: [], hopDepth: 3 },
+    ];
+    const candidate: QueryScoreRecord[] = [
+      { queryId: "deep-a", suite: "s", score: 0.4, topIds: [], hopDepth: 3 },
+      { queryId: "deep-b", suite: "s", score: 0.85, topIds: [], hopDepth: 3 },
+      { queryId: "deep-c", suite: "s", score: 0.6, topIds: [], hopDepth: 3 },
+    ];
+    const report = diffQueryOutcomesByDepth(baseline, candidate, 1);
+    expect(report.byDepth).toHaveLength(1);
+    const bucket = report.byDepth[0];
+    expect(bucket?.total).toBe(3);
+    expect(bucket?.regressed).toBe(3);
+    expect(bucket?.topRegressions).toHaveLength(1);
+    expect(bucket?.topRegressions[0]?.queryId).toBe("deep-a");
+
+    const none = diffQueryOutcomesByDepth(baseline, candidate, 0);
+    expect(none.byDepth[0]?.topRegressions).toHaveLength(0);
+    expect(none.byDepth[0]?.regressed).toBe(3);
+  });
+
+  test("reports empty buckets for empty or disjoint runs", () => {
+    const report = diffQueryOutcomesByDepth([], []);
+    expect(report.overall.total).toBe(0);
+    expect(report.byDepth).toEqual([]);
+    expect(report.bySynthesisType).toEqual({});
+
+    const disjoint = diffQueryOutcomesByDepth(
+      [{ queryId: "a", suite: "s", score: 0.5, topIds: [], hopDepth: 2 }],
+      [{ queryId: "b", suite: "s", score: 0.5, topIds: [], hopDepth: 2 }],
+    );
+    expect(disjoint.overall.total).toBe(0);
+    expect(disjoint.byDepth).toEqual([]);
+  });
+
+  test("keeps deltas free of label keys when the records omit them", () => {
+    // Existing callers (run.ts) do not emit hopDepth or synthesisType; adding
+    // the fields must not add keys to their deltas.
+    const summary = diffQueryOutcomes(baselineRecords, candidateRecords);
+    expect(summary.topWins[0]).not.toHaveProperty("hopDepth");
+    expect(summary.topWins[0]).not.toHaveProperty("synthesisType");
+    expect(summary.topRegressions[0]).not.toHaveProperty("hopDepth");
+    const legacyReport = diffQueryOutcomesByDepth(baselineRecords, candidateRecords);
+    expect(legacyReport.byDepth.map((bucket) => bucket.hopDepth)).toEqual([1]);
+    expect(legacyReport.bySynthesisType).toEqual({});
+  });
+});
+
+/* ------------------------------------------------------ depth diff rendering */
+
+describe("formatDepthDiffSummary", () => {
+  const report = diffQueryOutcomesByDepth(depthBaseline, depthCandidate);
+
+  test("renders a GFM table keyed by hop depth with signed deltas", () => {
+    const markdown = formatDepthDiffSummary(report);
+    const lines = markdown.split("\n");
+    expect(lines[0]).toBe("### Depth diff summary");
+    expect(markdown).toContain(
+      "| Hop depth | Queries | Improved | Regressed | Tied | Baseline mean | Candidate mean | Δ mean |",
+    );
+    expect(markdown).toContain("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    expect(markdown).toContain("| 1-hop | 3 | 1 | 0 | 2 | 0.567 | 0.633 | +0.067 |");
+    expect(markdown).toContain("| 2-hop | 2 | 1 | 1 | 0 | 0.600 | 0.600 | 0.000 |");
+    expect(markdown).toContain("| 3-hop | 1 | 1 | 0 | 0 | 0.400 | 0.900 | +0.500 |");
+    expect(markdown).toContain("| 4-hop | 1 | 0 | 0 | 1 | 0.200 | 0.200 | 0.000 |");
+    expect(markdown).toContain("| all | 7 | 3 | 1 | 3 | 0.500 | 0.600 | +0.100 |");
+
+    // Row order is the depth ladder, and `all` closes the table.
+    const dataRows = lines.filter((line) => /^\| (?:[0-9.]+-hop|all) \|/.test(line));
+    expect(dataRows.map((line) => line.split("|")[1]?.trim())).toEqual([
+      "1-hop",
+      "2-hop",
+      "3-hop",
+      "4-hop",
+      "all",
+    ]);
+
+    // Every table row has the header's column count.
+    const headerLine = lines.find((line) => line.startsWith("| Hop depth |"));
+    const width = (headerLine as string).split("|").length;
+    for (const line of lines.filter((entry) => entry.startsWith("| "))) {
+      expect(line.split("|").length).toBe(width);
+    }
+  });
+
+  test("appends a synthesis-type table only when records carry labels", () => {
+    const markdown = formatDepthDiffSummary(report);
+    expect(markdown).toContain("### Diff by synthesis type");
+    expect(markdown).toContain("| aggregation | 1 | 1 | 0 | 0 | 0.400 | 0.900 | +0.500 |");
+    expect(markdown).toContain("| comparison | 2 | 1 | 1 | 0 | 0.600 | 0.600 | 0.000 |");
+    expect(markdown).toContain("| single_fact | 2 | 1 | 0 | 1 | 0.600 | 0.700 | +0.100 |");
+    // Sorted keys, so two runs render the same artifact.
+    const typeRows = markdown
+      .split("\n")
+      .filter((line) => /^\| (?:aggregation|comparison|single_fact) \|/.test(line))
+      .map((line) => line.split("|")[1]?.trim());
+    expect(typeRows).toEqual(["aggregation", "comparison", "single_fact"]);
+
+    const unlabelled = diffQueryOutcomesByDepth(baselineRecords, candidateRecords);
+    const unlabelledMarkdown = formatDepthDiffSummary(unlabelled);
+    expect(unlabelledMarkdown).toContain("### Depth diff summary");
+    expect(unlabelledMarkdown).not.toContain("Diff by synthesis type");
+  });
+
+  test("describes an empty report instead of rendering an empty table", () => {
+    const empty: DepthDiffReport = diffQueryOutcomesByDepth([], []);
+    const markdown = formatDepthDiffSummary(empty);
+    expect(markdown).toContain("### Depth diff summary");
+    expect(markdown).toContain("_No depth-bucketed queries._");
+    expect(markdown).not.toContain("| Hop depth |");
+    expect(markdown).not.toContain("### Diff by synthesis type");
+  });
+});
+
+/* ------------------------------------------------- Wave 28 matrix rendering */
+
+const matrixRows: Wave28AblationRow[] = [
+  {
+    leverId: "L1",
+    label: "- ontology subject mentions",
+    status: "dropped",
+    composite: 77.5,
+    deltaVsBaseline: -2.5,
+    suites: { musique_2wiki: 0.77 },
+    escalationRate: 0.125,
+    llmCalls: 3.24,
+  },
+  {
+    leverId: "L2",
+    label: "- residual mention gating",
+    status: "kept",
+    composite: 81,
+    deltaVsBaseline: 1,
+    suites: { musique_2wiki: 0.81, longmemeval: 0.88 },
+    escalationRate: 0.075,
+    llmCalls: 2.5,
+  },
+  {
+    label: "baseline (all levers)",
+    status: "baseline",
+    composite: 80,
+    deltaVsBaseline: 0,
+    suites: { musique_2wiki: 0.8, beir_scifact: 0.84 },
+    escalationRate: 0.1,
+    llmCalls: 3,
+  },
+  {
+    // Unlabelled probe: no lever code, no status, no cost counters.
+    label: "unlabelled probe",
+    composite: 79,
+    deltaVsBaseline: -1,
+    suites: { longmemeval: 0.87 },
+  },
+];
+
+describe("formatWave28AblationMatrix", () => {
+  test("renders lever, status, signed delta, cost and suite columns", () => {
+    const markdown = formatWave28AblationMatrix(matrixRows);
+    const lines = markdown.split("\n");
+    expect(lines[0]).toBe("### Wave 28 ablation matrix");
+    expect(markdown).toContain(
+      "| Lever | Variant | Status | Composite | Δ vs baseline (pts) | Escalation | LLM calls | musique_2wiki | longmemeval | beir_scifact |",
+    );
+    expect(markdown).toContain(
+      "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    );
+    // Dropped levers keep their row, with the delta that dropped them.
+    expect(markdown).toContain(
+      "| L1 | - ontology subject mentions | dropped | 77.50 | -2.50 | 12.5% | 3.2 | 0.770 | — | — |",
+    );
+    expect(markdown).toContain(
+      "| L2 | - residual mention gating | kept | 81.00 | +1.00 | 7.5% | 2.5 | 0.810 | 0.880 | — |",
+    );
+    expect(markdown).toContain(
+      "| — | baseline (all levers) | baseline | 80.00 | 0.00 | 10.0% | 3.0 | 0.800 | — | 0.840 |",
+    );
+    expect(markdown).toContain("| — | unlabelled probe | — | 79.00 | -1.00 | — | — | — | 0.870 | — |");
+    expect(markdown).toContain("_A dropped lever keeps the delta that dropped it");
+  });
+
+  test("keeps suite columns in first-seen order and row width constant", () => {
+    const markdown = formatWave28AblationMatrix(matrixRows);
+    const lines = markdown.split("\n");
+    const headerLine = lines.find((line) => line.startsWith("| Lever |")) as string;
+    const headerCells = headerLine.split("|").map((cell) => cell.trim());
+    const suiteIndexes = ["musique_2wiki", "longmemeval", "beir_scifact"].map((id) => {
+      const index = headerCells.indexOf(id);
+      expect(index).toBeGreaterThan(0);
+      return index;
+    });
+    expect(suiteIndexes).toEqual([...suiteIndexes].sort((left, right) => left - right));
+
+    const width = headerLine.split("|").length;
+    for (const line of lines.filter((entry) => entry.startsWith("| "))) {
+      expect(line.split("|").length).toBe(width);
+    }
+
+    // Input order is the lever order the run walked; never re-sorted.
+    const labels = lines
+      .filter((line) => /^\| (?:L\d|—) \|/.test(line))
+      .map((line) => line.split("|")[2]?.trim());
+    expect(labels).toEqual([
+      "- ontology subject mentions",
+      "- residual mention gating",
+      "baseline (all levers)",
+      "unlabelled probe",
+    ]);
+  });
+
+  test("normalizes negative zero, missing cells and the dropped-lever note", () => {
+    const markdown = formatWave28AblationMatrix([
+      {
+        label: "no cost measured",
+        composite: -0,
+        deltaVsBaseline: -0,
+        suites: {},
+        escalationRate: -0,
+      },
+    ]);
+    expect(markdown).toContain("| — | no cost measured | — | 0.00 | 0.00 | 0.0% | — |");
+    expect(markdown).not.toContain("-0.00");
+    expect(markdown).not.toContain("-0.0%");
+    expect(markdown).not.toContain("_A dropped lever");
+
+    const empty = formatWave28AblationMatrix([]);
+    expect(empty).toContain("### Wave 28 ablation matrix");
+    expect(empty).toContain("_No ablation rows._");
+    expect(empty).not.toContain("| Lever |");
+  });
+
+  test("escapes a pipe in a variant label instead of adding a column", () => {
+    const markdown = formatWave28AblationMatrix([
+      { label: "L1 | L2 stack", composite: 80, deltaVsBaseline: 0, suites: { s: 0.8 } },
+    ]);
+    expect(markdown).toContain("| L1 \\| L2 stack |");
+    const lines = markdown.split("\n");
+    const headerLine = lines.find((line) => line.startsWith("| Lever |")) as string;
+    const dataRow = lines.find((line) => line.includes("L1 \\| L2 stack")) as string;
+    // Logical width: 7 fixed columns + 1 suite column, plus the two leading and
+    // trailing delimiters. The escaped pipe is still a physical "|", so only
+    // the data row's raw split is wider — a renderer sees one cell.
+    expect(headerLine.split("|").length).toBe(10);
+    expect(dataRow.split("|").length).toBe(headerLine.split("|").length + 1);
+    expect(dataRow).toContain("| 0.800 |");
+  });
+
+  test("renders every Wave 28 lever code when a full sweep is supplied", () => {
+    const sweep: Wave28AblationRow[] = WAVE28_LEVERS.map((lever) => ({
+      leverId: lever.id,
+      label: `- ${lever.name}`,
+      status: "kept",
+      composite: 80,
+      deltaVsBaseline: 0,
+      suites: { multi_hop: 0.8 },
+    }));
+    const markdown = formatWave28AblationMatrix(sweep);
+    for (const lever of WAVE28_LEVERS) {
+      expect(markdown).toContain(`| ${lever.id} | - ${lever.name} | kept |`);
+    }
+    expect(markdown).not.toContain("_A dropped lever");
+  });
+});
+

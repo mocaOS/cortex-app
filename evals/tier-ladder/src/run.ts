@@ -12,11 +12,12 @@
  *   C  Embeddings   B + HttpOpenAIEmbedder (`CORTEX_EMBEDDING_MODEL`, per-run vector cache)
  *   D  Full         C + GraphEnrichmentWorker (`CORTEX_INGEST_MODEL`, parallel) + query decomposer
  *
- * Every tier runs the identical frozen slices from `suites.ts`, so a delta is a
- * model-role delta, never a data delta. `--mock` swaps every network role for a
- * deterministic mock transport (real `HttpReranker` / `HttpOpenAIEmbedder` /
- * `HttpQueryDecomposer` / `OpenAICompatibleCompilerClient` code paths, zero
- * sockets), which keeps the hermetic test under the 5 s budget.
+ * Every tier runs the identical frozen slices (`suites.ts` plus the additive
+ * Wave 28 `suites-multihop.ts`), so a delta is a model-role delta, never a data
+ * delta. `--mock` swaps every network role for a deterministic mock transport
+ * (real `HttpReranker` / `HttpOpenAIEmbedder` / `HttpQueryDecomposer` /
+ * `OpenAICompatibleCompilerClient` code paths, zero sockets), which keeps the
+ * hermetic test under the 5 s budget even across all seven suites.
  *
  * Only model *names* are reported: no URL, host, IP or key is ever written.
  */
@@ -57,7 +58,7 @@ import {
   type GraphEnrichmentResult,
 } from "@mocaos/cortex-worker";
 
-import { DiskEmbeddingCache, type EmbeddingKind, type QueryScoreRecord } from "./ablation.ts";
+import { DiskEmbeddingCache, parseAblateArg, type EmbeddingKind, type QueryScoreRecord } from "./ablation.ts";
 import {
   CONCEPT_LEXICON,
   ENTITY_HINTS,
@@ -75,10 +76,23 @@ import {
   type SuiteSlice,
 } from "./suites.ts";
 import {
+  EXTENDED_SUITE_ORDER,
+  extendedDocumentSourceUri,
+  loadExtendedSuite,
+  scoreCrossdocSynthesis,
+  scoreMultihopHiddenBridge,
+  type ExtendedSuiteId,
+  type ExtendedSuiteSlice,
+} from "./suites-multihop.ts";
+import {
   buildComparisonReport,
+  matchedFastBaselineP50,
   renderComparisonMarkdown,
   writeComparisonReport,
+  type AnySuiteId,
   type GraphRichness,
+  type QueryLatencySample,
+  type RouterTierStats,
   type SuiteScore,
   type TierReport,
   type TierLadderReport,
@@ -86,6 +100,31 @@ import {
 } from "./report.ts";
 
 export type { TierLadderReport, TierReport, SuiteScore, GraphRichness, UsageCounters } from "./report.ts";
+
+/** Any frozen slice the ladder can execute: five core plus two Wave 28 suites. */
+export type AnySuiteSlice = SuiteSlice | ExtendedSuiteSlice;
+
+/**
+ * Every suite in Wave 28 order: the five frozen Wave 27 core suites first, then
+ * the two additive multi-hop / synthesis separation suites.
+ *
+ * `runTierLadder` and `parseCliArgs` default to this full order, so a standard
+ * run exercises all seven suites (280 queries by quota) and a quick run up to
+ * 28.
+ */
+export const ALL_SUITE_ORDER: readonly AnySuiteId[] = [
+  ...SUITE_ORDER,
+  ...EXTENDED_SUITE_ORDER,
+] as const;
+
+function isExtendedSuiteId(id: AnySuiteId): id is ExtendedSuiteId {
+  return (EXTENDED_SUITE_ORDER as readonly string[]).includes(id);
+}
+
+/** Slice-level narrowing: an extended suite id makes the slice extended. */
+function isExtendedSlice(slice: AnySuiteSlice): slice is ExtendedSuiteSlice {
+  return isExtendedSuiteId(slice.id);
+}
 
 /* ------------------------------------------------------------------- tiers */
 
@@ -192,6 +231,12 @@ export function freshUsage(): UsageCounters {
     llmInputTokens: 0,
     llmOutputTokens: 0,
     decomposerCalls: 0,
+    // Wave 28 additive counters start at an explicit zero so a run can assert
+    // "no provider error, no escalated heavy call" instead of reading a missing
+    // field as unknown.
+    providerErrors: 0,
+    heavyLlmCalls: 0,
+    semanticGainCalls: 0,
   };
 }
 
@@ -256,6 +301,12 @@ export class CachedEmbedder implements Embedder {
   private readonly inner: Embedder;
   private readonly cache: RunEmbeddingCache;
   private readonly queryCacheKeyPrefix: string;
+  /**
+   * Width learned from a *served* vector when the inner embedder reports
+   * `dim = 0` (a remote embedder's width is only known after its first answer;
+   * with a warm disk cache that answer may never be asked for).
+   */
+  private observedDim = 0;
 
   constructor(inner: Embedder, cache: RunEmbeddingCache, queryCacheTag = "default") {
     this.inner = inner;
@@ -268,16 +319,27 @@ export class CachedEmbedder implements Embedder {
   }
 
   get dim(): number {
-    return this.inner.dim;
+    return this.inner.dim > 0 ? this.inner.dim : this.observedDim;
   }
 
   get minCosine(): number | undefined {
     return this.inner.minCosine;
   }
 
+  /**
+   * Learn the vector width from any non-empty vector this wrapper actually
+   * serves — cache hit or model answer. A cache hit is a real answer of the
+   * same width, so `warm()` over a warm L2 must still teach `dim`.
+   */
+  private observe(vector: Float32Array | undefined): void {
+    if (vector && vector.length > 0 && this.observedDim === 0) {
+      this.observedDim = vector.length;
+    }
+  }
+
   async embed(text: string): Promise<Float32Array> {
     const [vector] = await this.embedBatch([text]);
-    if (!vector) return new Float32Array(this.inner.dim);
+    if (!vector) return new Float32Array(this.dim);
     return vector;
   }
 
@@ -289,6 +351,7 @@ export class CachedEmbedder implements Embedder {
       const hit = this.cache.get(modelId, text);
       if (hit) {
         this.cache.counters.embedCacheHits += 1;
+        this.observe(hit);
         out[index] = hit;
       } else {
         missing.push({ index, text });
@@ -299,6 +362,7 @@ export class CachedEmbedder implements Embedder {
       this.cache.counters.embedTexts += missing.length;
       for (const [offset, entry] of missing.entries()) {
         const vector = vectors[offset] ?? new Float32Array(this.inner.dim);
+        this.observe(vector);
         this.cache.set(modelId, entry.text, vector);
         out[entry.index] = vector;
       }
@@ -325,11 +389,13 @@ export class CachedEmbedder implements Embedder {
     const hit = this.cache.get(modelId, cacheText, "query");
     if (hit) {
       this.cache.counters.embedCacheHits += 1;
+      this.observe(hit);
       return hit;
     }
     const vector = this.inner.embedQuery
       ? await this.inner.embedQuery(query)
       : await this.inner.embed(query);
+    this.observe(vector);
     this.cache.counters.embedTexts += 1;
     this.cache.set(modelId, cacheText, vector, "query");
     return vector;
@@ -437,11 +503,47 @@ class CountingLlm implements CompilerLlmClient {
 
   async completeJson(systemPrompt: string, userPrompt: string, maxTokens?: number) {
     this.counters.llmCalls += 1;
+    // Offline SG²RAG assessment calls are an LLM call *and* their own counter,
+    // so the usage table can separate offline graph engineering from the
+    // online enrichment calls it sits next to.
+    if (isSemanticGainPrompt(systemPrompt, userPrompt)) {
+      this.counters.semanticGainCalls = (this.counters.semanticGainCalls ?? 0) + 1;
+    }
     const completion = await this.inner.completeJson(systemPrompt, userPrompt, maxTokens);
     this.counters.llmInputTokens += completion.usage.inputTokens;
     this.counters.llmOutputTokens += completion.usage.outputTokens;
     return completion;
   }
+}
+
+/**
+ * True for the SG²RAG semantic-gain assessment prompt (mirrors the model-facing
+ * vocabulary of `buildSemanticGainPrompt`), so the usage counter notices the
+ * offline call without importing the core prompt constant.
+ */
+function isSemanticGainPrompt(systemPrompt: string, userPrompt: string): boolean {
+  const haystack = `${systemPrompt}\n${userPrompt}`;
+  return (
+    systemPrompt.includes("semantic-gain assessor") ||
+    haystack.includes('"assessments"') ||
+    (haystack.includes("Redundant") && haystack.includes("Significant"))
+  );
+}
+
+/**
+ * Wrap the platform `fetch` so every non-OK provider response is counted.
+ *
+ * The mock transport is never wrapped: a mock 404 is a fixture bug, not a
+ * provider error, and the hermetic run must be able to assert zero errors.
+ */
+function countedFetch(counters: UsageCounters): FetchLike {
+  return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const response = await fetch(input as Parameters<typeof fetch>[0], init);
+    if (!response.ok) {
+      counters.providerErrors = (counters.providerErrors ?? 0) + 1;
+    }
+    return response;
+  };
 }
 
 class CountingDecomposer implements QueryDecomposer {
@@ -483,6 +585,8 @@ interface MockStats {
   summaries: number;
   decompositions: number;
   recognitions: number;
+  semanticGains: number;
+  heavyRounds: number;
 }
 
 const CHUNK_PATTERN = /<<<CORTEX_CHUNK_(\d+)>>>\n([\s\S]*?)\n<<<END_CHUNK_\1>>>/g;
@@ -634,6 +738,69 @@ function decompositionPayload(query: string): Record<string, unknown> {
   return { sub_queries: [], synonyms };
 }
 
+/**
+ * Deterministic SG²RAG answer: label every ordered pair the prompt listed.
+ *
+ * The pair list is the authoritative shape of the call, so the mock echoes
+ * exactly those ids with a fixed, defensible label pair (`Significant` forward,
+ * `Minor` backward) instead of inventing neighbours. A prompt with no parsable
+ * pairs still returns the valid `{"assessments":[]}` shape.
+ */
+function semanticGainPayload(userPrompt: string): Record<string, unknown> {
+  const assessments: Array<{
+    src: string;
+    dst: string;
+    forward: string;
+    backward: string;
+  }> = [];
+  const seen = new Set<string>();
+  for (const match of userPrompt.matchAll(/\{"src":("(?:[^"\\]|\\.)*"),"dst":("(?:[^"\\]|\\.)*")\}/g)) {
+    let src = "";
+    let dst = "";
+    try {
+      src = String(JSON.parse(match[1] ?? '""'));
+      dst = String(JSON.parse(match[2] ?? '""'));
+    } catch {
+      continue;
+    }
+    if (src.length === 0 || dst.length === 0 || src === dst) continue;
+    const key = `${src}\u0000${dst}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    assessments.push({ src, dst, forward: "Significant", backward: "Minor" });
+  }
+  return { assessments };
+}
+
+/** True when the prompt asks for SG²RAG semantic-gain assessments. */
+function isSemanticGainChat(system: string, user: string): boolean {
+  const haystack = `${system}\n${user}`;
+  return (
+    system.includes("semantic-gain assessor") ||
+    haystack.includes('"assessments"') ||
+    (haystack.includes("Redundant") && haystack.includes("Significant") && haystack.includes("assessments"))
+  );
+}
+
+/**
+ * True when the chat call is a Cortex Heavy Mode traversal round.
+ *
+ * Heavy Mode hands the planner retrieved snippets plus a typed subgraph
+ * rendered as `[Entity] --(PREDICATE)--> [Entity]`, so both the planner prompt
+ * and that edge shape must be recognised and answered with the round schema
+ * (`{"follow_up_queries": [...], "done": boolean}`) rather than a decomposer
+ * payload.
+ */
+function isHeavyModeChat(system: string, user: string): boolean {
+  const haystack = `${system}\n${user}`;
+  return (
+    haystack.includes("Heavy Mode") ||
+    haystack.includes("receiver-typed traversal planner") ||
+    (haystack.includes("follow_up_queries") && haystack.includes("done")) ||
+    /\[[^\]]+\]\s*--\([A-Za-z0-9_:]+\)-->/u.test(haystack)
+  );
+}
+
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 export function createMockFetch(stats: MockStats): FetchLike {
@@ -687,6 +854,12 @@ export function createMockFetch(stats: MockStats): FetchLike {
       } else if (system === COMMUNITY_SUMMARY_SYSTEM_PROMPT || system.includes("You are the Cortex community summarizer")) {
         stats.summaries += 1;
         payload = summaryPayload(user);
+      } else if (isSemanticGainChat(system, user)) {
+        stats.semanticGains += 1;
+        payload = semanticGainPayload(user);
+      } else if (isHeavyModeChat(system, user)) {
+        stats.heavyRounds += 1;
+        payload = { follow_up_queries: [], done: true };
       } else if (system.includes("IRCoT")) {
         payload = { follow_up_queries: [] };
       } else {
@@ -722,6 +895,8 @@ export function freshMockStats(): MockStats {
     summaries: 0,
     decompositions: 0,
     recognitions: 0,
+    semanticGains: 0,
+    heavyRounds: 0,
   };
 }
 
@@ -775,6 +950,10 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
   const env = options.envConfig;
   const degraded: string[] = [];
   const mockFetch = options.mockFetch;
+  // In live mode every provider call goes through a counting wrapper, so a
+  // 4xx/5xx is reported as a provider error instead of silently degrading.
+  const fetchImpl = mockFetch ?? (options.mock ? undefined : countedFetch(options.usage));
+  const fetchOption = fetchImpl ? { fetch: fetchImpl as unknown as typeof fetch } : {};
   const spec = TIERS.find((entry) => entry.id === tier);
   if (!spec) throw new Error(`unknown tier ${tier}`);
 
@@ -795,6 +974,7 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
         ...(env.embeddingDim > 0 ? { dim: env.embeddingDim } : {}),
         ...(env.embedding.apiKey ? { apiKey: env.embedding.apiKey } : {}),
         queryPrefixEnabled: options.queryPrefixEnabled ?? true,
+        ...fetchOption,
       });
       embedderLabel = sanitizeModelName(model);
     } else {
@@ -823,7 +1003,7 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
         baseUrl,
         model,
         ...(!options.mock && env.rerank.apiKey ? { apiKey: env.rerank.apiKey } : {}),
-        ...(mockFetch ? { fetch: mockFetch as unknown as typeof fetch } : {}),
+        ...fetchOption,
         ...(options.rerankPrefixEnabled === true
           ? { queryPrefixEnabled: true, forceQueryPrefix: true }
           : {}),
@@ -850,7 +1030,7 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
         baseUrl,
         model,
         ...(!options.mock && env.ingest.apiKey ? { apiKey: env.ingest.apiKey } : {}),
-        ...(mockFetch ? { fetch: mockFetch as unknown as typeof fetch } : {}),
+        ...fetchOption,
       });
       llm = new CountingLlm(client, options.usage);
       ingestModel = sanitizeModelName(model);
@@ -859,7 +1039,7 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
           baseUrl,
           model,
           ...(!options.mock && env.ingest.apiKey ? { apiKey: env.ingest.apiKey } : {}),
-          ...(mockFetch ? { fetch: mockFetch as unknown as typeof fetch } : {}),
+          ...fetchOption,
         }),
         options.usage,
       );
@@ -873,7 +1053,7 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
           baseUrl,
           model,
           ...(!options.mock && env.ingest.apiKey ? { apiKey: env.ingest.apiKey } : {}),
-          ...(mockFetch ? { fetch: mockFetch as unknown as typeof fetch } : {}),
+          ...fetchOption,
         }),
       );
     } else {
@@ -899,6 +1079,33 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
 
 /* ------------------------------------------------------------- graph metrics */
 
+/** Wave 28 additive index tables (`sqlite_master`-checked; absent = unknown). */
+const WAVE28_GRAPH_TABLES: ReadonlyArray<{ key: keyof GraphRichness; table: string }> = [
+  { key: "subjectMentions", table: "subject_mentions" },
+  { key: "semanticGainEdges", table: "semantic_gain_edges" },
+  { key: "evidenceLinks", table: "evidence_links" },
+  { key: "claimFacets", table: "claim_facets" },
+] as const;
+
+/**
+ * Count rows of one additive table for one scope.
+ *
+ * The table name is a literal from `WAVE28_GRAPH_TABLES` (never user input) and
+ * the table is probed through `sqlite_master` first, so a run against a schema
+ * that predates the table reports `undefined` (an honest "not instrumented")
+ * instead of throwing on the hot path.
+ */
+function countScopeRows(engine: CortexEngine, table: string, scopeId: string): number | undefined {
+  const present = engine.db
+    .prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get<{ present: number }>(table);
+  if (present === undefined || present === null) return undefined;
+  const row = engine.db
+    .prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE scope_id = ?`)
+    .get<{ n: number }>(scopeId);
+  return Number(row?.n ?? 0);
+}
+
 export function graphRichness(engine: CortexEngine, scopeId: string, beliefs: number): GraphRichness {
   const row = engine.db
     .prepare(
@@ -916,7 +1123,7 @@ export function graphRichness(engine: CortexEngine, scopeId: string, beliefs: nu
       typed_relations: number;
       community_summaries: number;
     }>(scopeId, scopeId, scopeId, scopeId, scopeId);
-  return {
+  const richness: GraphRichness = {
     entities: Number(row?.entities ?? 0),
     typedEntities: Number(row?.typed_entities ?? 0),
     relations: Number(row?.relations ?? 0),
@@ -924,6 +1131,19 @@ export function graphRichness(engine: CortexEngine, scopeId: string, beliefs: nu
     beliefs,
     communitySummaries: Number(row?.community_summaries ?? 0),
   };
+  for (const { key, table } of WAVE28_GRAPH_TABLES) {
+    const count = countScopeRows(engine, table, scopeId);
+    if (count !== undefined) {
+      (richness as unknown as Record<string, unknown>)[key] = count;
+    }
+  }
+  return richness;
+}
+
+/** Additive optional counter: absent stays absent, present values sum. */
+function addOptionalCount(total: number | undefined, value: number | undefined): number | undefined {
+  if (value === undefined) return total;
+  return (total ?? 0) + value;
 }
 
 function communitySummaryQuality(engine: CortexEngine, scopeId: string, queries: SuiteQuery[]): number {
@@ -954,10 +1174,65 @@ interface QueryOutcome {
   ranked: string[];
   status: string;
   contents: string[];
+  /** Wave 28 confidence-router telemetry, when the engine reported it. */
+  router?: {
+    route: "routed_fast" | "escalated";
+    /** Retrieval confidence the router scored this query at, in [0, 1]. */
+    confidence?: number;
+    /** Chosen traversal policy (e.g. `fast_single`); opaque to the ladder. */
+    policy?: string;
+    llmCalls?: number;
+  };
+  /** Machine-readable abstention reason (`beyond_reachability`, …). */
+  abstentionReason?: string;
+}
+
+/**
+ * Per-tier router accumulator: counts plus the latency samples of each side so
+ * `runTierLadder` can report fast p50 versus escalated p50/p95 honestly.
+ */
+export interface RouterRunAccumulator {
+  routedFast: number;
+  escalated: number;
+  fastLatencies: number[];
+  escalatedLatencies: number[];
+  abstentions: number;
+  beyondReachabilityAbstentions: number;
+  heavyLlmCalls: number;
+}
+
+export function freshRouterAccumulator(): RouterRunAccumulator {
+  return {
+    routedFast: 0,
+    escalated: 0,
+    fastLatencies: [],
+    escalatedLatencies: [],
+    abstentions: 0,
+    beyondReachabilityAbstentions: 0,
+    heavyLlmCalls: 0,
+  };
+}
+
+/**
+ * Per-query telemetry the ladder always records for every suite: the recall
+ * latency plus whatever the confidence router decided. It is the join key for
+ * the matched-query fast-vs-C baseline (`attachMatchedFastBaseline`), so it is
+ * captured even when `--dump-queries` is off.
+ */
+export interface QueryTelemetry extends QueryLatencySample {
+  suite: AnySuiteId;
+  /** Router decision for this query; absent when the engine ran no router. */
+  route?: "routed_fast" | "escalated";
+  /** Retrieval confidence in [0, 1], when the router reported it. */
+  confidence?: number;
+  /** Chosen traversal policy, when the router reported it. */
+  policy?: string;
+  /** Online Heavy Mode LLM calls this query consumed. */
+  llmCalls?: number;
 }
 
 export interface SuiteRunResult {
-  suite: SuiteId;
+  suite: AnySuiteId;
   score: SuiteScore;
   ingestMs: number;
   enrichMs: number;
@@ -972,8 +1247,25 @@ export interface SuiteRunResult {
   source: SuiteSlice["source"];
   splitHash: string;
   notes: string[];
+  /** Wave 28 router/admission telemetry for this suite. */
+  router: RouterRunAccumulator;
+  /** Per-query latency + router telemetry, always recorded (matched baseline). */
+  queryTelemetry: QueryTelemetry[];
   /** Per-query scores, populated only when `--dump-queries` was requested. */
-  queryRecords?: QueryScoreRecord[];
+  queryRecords?: QueryScoreDump[];
+}
+
+/**
+ * A `QueryScoreRecord` (the `diffQueryOutcomes` schema) plus the additive
+ * per-query latency and router telemetry. Extra fields are ignored by the diff
+ * tooling, so `queries.json` stays backward-compatible.
+ */
+export interface QueryScoreDump extends QueryScoreRecord {
+  /** Wall-clock recall latency, in milliseconds. */
+  latencyMs: number;
+  route?: "routed_fast" | "escalated";
+  confidence?: number;
+  policy?: string;
 }
 
 function round(value: number): number {
@@ -1007,10 +1299,10 @@ function themeCoverage(
  */
 function queryScoreRecord(
   stack: TierStack,
-  slice: SuiteSlice,
+  slice: AnySuiteSlice,
   query: SuiteQuery,
   outcome: QueryOutcome | undefined,
-): QueryScoreRecord {
+): QueryScoreDump {
   const ranked = outcome?.ranked ?? [];
   const relevant = new Map(Object.entries(query.relevance));
   let score = ndcgAtK(ranked, relevant, 10);
@@ -1018,13 +1310,34 @@ function queryScoreRecord(
     const required = query.required ?? [...relevant.keys()];
     score = 0.5 * recallAtK(ranked, new Set(required), 5) + 0.5 * score;
   }
-  return {
+  const extended = query as ExtendedSuiteQueryLike;
+  const hopDepth = extended.hopDepth ?? ((query.required ?? []).length || undefined);
+  const record: QueryScoreDump = {
     queryId: query.id,
     suite: `${stack.tier}/${slice.id}`,
     score: round(score),
     topIds: [...ranked],
     goldIds: [...relevant.keys()],
+    latencyMs: outcome?.latencyMs ?? 0,
   };
+  // Depth/synthesis labels travel with the record so `diffQueryOutcomesByDepth`
+  // can regroup a Wave 28 ablation without re-deriving the slice.
+  if (typeof hopDepth === "number" && hopDepth > 0) record.hopDepth = hopDepth;
+  if (typeof extended.synthesisType === "string" && extended.synthesisType.length > 0) {
+    record.synthesisType = extended.synthesisType;
+  }
+  // Additive per-query router telemetry: a downstream analysis can correlate a
+  // score change with the exact route/confidence/policy that produced it.
+  if (outcome?.router?.route !== undefined) record.route = outcome.router.route;
+  if (typeof outcome?.router?.confidence === "number") record.confidence = outcome.router.confidence;
+  if (typeof outcome?.router?.policy === "string") record.policy = outcome.router.policy;
+  return record;
+}
+
+/** The additive Wave 28 query labels, read structurally from a core query. */
+interface ExtendedSuiteQueryLike {
+  hopDepth?: number;
+  synthesisType?: string;
 }
 
 /* ------------------------------------------------------------------ runner */
@@ -1033,7 +1346,7 @@ export interface RunOptions {
   scale?: Scale;
   mock?: boolean;
   tiers?: readonly TierId[];
-  suites?: readonly SuiteId[];
+  suites?: readonly AnySuiteId[];
   cacheDir?: string;
   outDir?: string;
   env?: Record<string, string | undefined>;
@@ -1043,10 +1356,20 @@ export interface RunOptions {
   write?: boolean;
   /** Back the per-run vector cache with a durable disk L2. Default FALSE. */
   diskCache?: boolean;
+  /** Force the disk cache off even when `diskCache` is set (`--cache-off`). */
+  cacheOff?: boolean;
   /** Directory holding `vec-cache.sqlite` when `diskCache` is on. */
   diskCacheDir?: string;
   /** Per-request recall ablations forwarded verbatim to `engine.recall()`. */
   ablation?: RecallAblationFlags;
+  /** Wave 28 `--ablate` lever map (L1..L8 / named flags), merged into `ablation`. */
+  ablate?: RecallAblationFlags;
+  /** Confidence-router threshold τ for Tier D recall (default: engine default). */
+  routerTau?: number;
+  /** CHASE conformal significance level α forwarded to recall. */
+  conformalAlpha?: number;
+  /** Pass `semanticGain` to Tier D `GraphEnrichmentWorker` (default true). */
+  semanticGain?: boolean;
   /** Asymmetric query prefixing for an instruction-aware embedder (default true). */
   queryPrefixEnabled?: boolean;
   /** Opt-in qwen3 rerank instruction prefix (default false). */
@@ -1070,7 +1393,7 @@ interface EngineSession {
 
 function openSession(
   stack: TierStack,
-  suite: SuiteId,
+  suite: AnySuiteId,
   now: number,
   dbPath = ":memory:",
 ): EngineSession {
@@ -1100,6 +1423,7 @@ async function recallFor(
   stack: TierStack,
   useDecomposer: boolean,
   ablation?: RecallAblationFlags,
+  wave28?: { routerTau?: number; conformalAlpha?: number },
 ): Promise<QueryOutcome> {
   const started = performance.now();
   const response = await session.engine.recall({
@@ -1109,25 +1433,49 @@ async function recallFor(
     rerank: true,
     ...(useDecomposer ? { useDecomposer: true } : {}),
     ...(ablation ? { ablation } : {}),
+    ...(wave28?.routerTau !== undefined ? { routerTau: wave28.routerTau } : {}),
+    ...(wave28?.conformalAlpha !== undefined ? { conformalAlpha: wave28.conformalAlpha } : {}),
   });
   const latencyMs = Math.max(0, performance.now() - started);
+  const stats = response.stats;
+  // The response-level reason wins; the bounded-traversal telemetry carries the
+  // same fact when a pipeline stamped it there instead.
+  const abstentionReason = response.abstentionReason ?? stats?.traversal?.abstentionReason;
   return {
     id: query.id,
     latencyMs: Number(latencyMs.toFixed(3)),
     ranked: response.items.map((item) => item.id),
     status: response.status,
     contents: response.items.map((item) => item.content ?? ""),
+    ...(stats?.router
+      ? {
+          router: {
+            route: stats.router.route,
+            ...(typeof stats.router.confidence === "number"
+              ? { confidence: stats.router.confidence }
+              : {}),
+            ...(typeof stats.router.policy === "string" ? { policy: stats.router.policy } : {}),
+            ...(typeof stats.router.llmCalls === "number"
+              ? { llmCalls: stats.router.llmCalls }
+              : {}),
+          },
+        }
+      : {}),
+    ...(abstentionReason ? { abstentionReason } : {}),
   };
 }
 
 async function runSuiteOnTier(
   stack: TierStack,
-  slice: SuiteSlice,
+  slice: AnySuiteSlice,
   options: Required<Pick<RunOptions, "now">> & {
     cacheDir?: string;
     ablation?: RecallAblationFlags;
     dumpQueries?: boolean;
     snapshotDir?: string;
+    routerTau?: number;
+    conformalAlpha?: number;
+    semanticGain?: boolean;
   },
 ): Promise<SuiteRunResult> {
   const snapshotPath = options.snapshotDir
@@ -1156,14 +1504,17 @@ async function runSuiteOnTier(
 
     if (!reuseSnapshot) {
       const ingestStarted = performance.now();
+      const suiteId = slice.id;
       batch = await engine.recordEvidenceBatch(
         slice.docs.map((doc) => ({
           scopeId,
           evidenceId: doc.id,
           content: `${doc.title}. ${doc.text}`,
-          sourceUri: documentSourceUri(slice.id, doc.id),
+          sourceUri: isExtendedSuiteId(suiteId)
+            ? extendedDocumentSourceUri(suiteId, doc.id)
+            : documentSourceUri(suiteId, doc.id),
           sourceClass: "benchmark_document",
-          metadata: { suite: slice.id, ...(doc.theme ? { theme: doc.theme } : {}) },
+          metadata: { suite: suiteId, ...(doc.theme ? { theme: doc.theme } : {}) },
         })),
         human,
       );
@@ -1175,7 +1526,15 @@ async function runSuiteOnTier(
 
       if (stack.tier === "tier-d-full" && stack.llm) {
         const enrichStarted = performance.now();
-        const workerOptions: GraphEnrichmentOptions & { embedConcurrency?: number } = {
+        // `semanticGain` and `maxWindowChars` are Wave 28 GraphEnrichment
+        // options landing in a sibling worker, so they are typed additively:
+        // this file compiles whether or not that worker revision is present,
+        // and a worker that ignores them still runs its Wave 27 path.
+        const workerOptions: GraphEnrichmentOptions & {
+          embedConcurrency?: number;
+          semanticGain?: boolean;
+          maxWindowChars?: number;
+        } = {
           engine,
           signer: agent,
           llm: stack.llm,
@@ -1184,6 +1543,10 @@ async function runSuiteOnTier(
           chunksPerCall: 4,
           extractBeliefs: true,
           minCommunitySize: 4,
+          maxWindowChars: 5_000,
+          // `--no-semantic-gain` leaves the SG²RAG edge class off the graph
+          // without touching any other Wave 28 lever (clean L6 ablation).
+          semanticGain: options.semanticGain !== false,
           // Enrichment embeds triples/context headers at the same bounded width
           // ingest uses, so a Tier D run never nests unbounded embedding waves.
           embedConcurrency: stack.embedConcurrency,
@@ -1211,17 +1574,68 @@ async function runSuiteOnTier(
     }
 
     const outcomes: QueryOutcome[] = [];
+    const routerAccumulator = freshRouterAccumulator();
+    // The confidence router and CHASE sizing are Tier D concerns: only Tier D
+    // carries a decomposer/LLM role, so a τ on the request is forwarded there.
+    const wave28 =
+      stack.tier === "tier-d-full"
+        ? {
+            ...(options.routerTau !== undefined ? { routerTau: options.routerTau } : {}),
+            ...(options.conformalAlpha !== undefined ? { conformalAlpha: options.conformalAlpha } : {}),
+          }
+        : options.conformalAlpha !== undefined
+          ? { conformalAlpha: options.conformalAlpha }
+          : undefined;
     for (const query of slice.queries) {
-      outcomes.push(await recallFor(session, query, stack, useDecomposer, options.ablation));
+      const outcome = await recallFor(session, query, stack, useDecomposer, options.ablation, wave28);
+      outcomes.push(outcome);
+      if (outcome.router?.route === "escalated") {
+        routerAccumulator.escalated += 1;
+        routerAccumulator.escalatedLatencies.push(outcome.latencyMs);
+      } else if (outcome.router?.route === "routed_fast") {
+        routerAccumulator.routedFast += 1;
+        routerAccumulator.fastLatencies.push(outcome.latencyMs);
+      }
+      const heavyCalls = outcome.router?.llmCalls ?? 0;
+      if (heavyCalls > 0) {
+        routerAccumulator.heavyLlmCalls += heavyCalls;
+        stack.usage.heavyLlmCalls = (stack.usage.heavyLlmCalls ?? 0) + heavyCalls;
+      }
+      if (outcome.status === "nothing_known" || outcome.abstentionReason !== undefined) {
+        routerAccumulator.abstentions += 1;
+        if (outcome.abstentionReason === "beyond_reachability") {
+          routerAccumulator.beyondReachabilityAbstentions += 1;
+        }
+      }
     }
 
     const themeByDoc = new Map(slice.docs.map((doc) => [doc.id, doc.theme ?? ""]));
 
-    const score = scoreSuite(slice, engine, scopeId, outcomes, themeByDoc);
+    const score = isExtendedSlice(slice)
+      ? scoreExtendedSuite(slice, outcomes)
+      : scoreSuite(slice, engine, scopeId, outcomes, themeByDoc);
 
     const beliefs = engine.listBeliefs(scopeId).length;
     const graph = graphRichness(engine, scopeId, beliefs);
     const latencies = outcomes.map((outcome) => outcome.latencyMs);
+    // Per-query latency + router telemetry, independent of `--dump-queries`:
+    // the matched-query fast-vs-C baseline needs a sample for every fast query.
+    const queryTelemetry: QueryTelemetry[] = slice.queries.map((query, index) => {
+      const outcome = outcomes[index];
+      return {
+        suite: slice.id,
+        queryId: query.id,
+        latencyMs: outcome?.latencyMs ?? 0,
+        ...(outcome?.router?.route !== undefined ? { route: outcome.router.route } : {}),
+        ...(typeof outcome?.router?.confidence === "number"
+          ? { confidence: outcome.router.confidence }
+          : {}),
+        ...(typeof outcome?.router?.policy === "string" ? { policy: outcome.router.policy } : {}),
+        ...(typeof outcome?.router?.llmCalls === "number"
+          ? { llmCalls: outcome.router.llmCalls }
+          : {}),
+      };
+    });
 
     // Zero forbidden hits is a hard governance invariant, not a soft metric.
     const forbiddenTokens = new Set<string>();
@@ -1255,6 +1669,8 @@ async function runSuiteOnTier(
       queries: slice.queries.length,
       source: slice.source,
       splitHash: slice.splitHash,
+      router: routerAccumulator,
+      queryTelemetry,
       notes: [
         ...slice.notes,
         ...(enrichment
@@ -1287,6 +1703,70 @@ async function runSuiteOnTier(
   }
 }
 
+function scoreExtendedSuite(slice: ExtendedSuiteSlice, outcomes: QueryOutcome[]): SuiteScore {
+  const extendedOutcomes = outcomes.map((outcome) => ({ id: outcome.id, ranked: outcome.ranked }));
+  switch (slice.id) {
+    case "multihop_hidden_bridge": {
+      const result = scoreMultihopHiddenBridge(slice, extendedOutcomes);
+      return {
+        suite: slice.id,
+        label: slice.label,
+        primaryMetric: slice.primaryMetric,
+        score: result.score,
+        queries: slice.queries.length,
+        documents: slice.docs.length,
+        metrics: {
+          allSupport5: result.metrics.allSupport5,
+          ndcg10: result.metrics.ndcg10,
+          supportRecall5: result.metrics.supportRecall5,
+        },
+        byHopDepth: result.byHopDepth,
+      };
+    }
+    case "crossdoc_synthesis": {
+      const result = scoreCrossdocSynthesis(slice, extendedOutcomes);
+      const bySynthesisType: Record<
+        string,
+        {
+          queries: number;
+          score: number;
+          themeCoverage8: number;
+          evidenceRecall8: number;
+          nonRedundancy8: number;
+        }
+      > = {};
+      for (const [type, bucket] of Object.entries(result.bySynthesisType)) {
+        bySynthesisType[type] = {
+          queries: bucket.queries,
+          score: bucket.score,
+          themeCoverage8: bucket.themeCoverage8,
+          evidenceRecall8: bucket.evidenceRecall8,
+          nonRedundancy8: bucket.nonRedundancy8,
+        };
+      }
+      return {
+        suite: slice.id,
+        label: slice.label,
+        primaryMetric: slice.primaryMetric,
+        score: result.score,
+        queries: slice.queries.length,
+        documents: slice.docs.length,
+        metrics: {
+          themeCoverage8: result.metrics.themeCoverage8,
+          evidenceRecall8: result.metrics.evidenceRecall8,
+          nonRedundancy8: result.metrics.nonRedundancy8,
+          redundancy8: result.metrics.redundancy8,
+        },
+        bySynthesisType,
+      };
+    }
+    default: {
+      const exhaustive: never = slice.id;
+      throw new Error(`no scorer for extended suite ${String(exhaustive)}`);
+    }
+  }
+}
+
 function scoreSuite(
   slice: SuiteSlice,
   engine: CortexEngine,
@@ -1299,7 +1779,12 @@ function scoreSuite(
 
   switch (slice.id) {
     case "musique_2wiki": {
-      const perQuery: Array<{ supportRecall5: number; ndcg10: number; allSupport5: number }> = [];
+      const perQuery: Array<{
+        requiredCount: number;
+        supportRecall5: number;
+        ndcg10: number;
+        allSupport5: number;
+      }> = [];
       for (const [index, outcome] of outcomes.entries()) {
         const query = slice.queries[index];
         if (!query) continue;
@@ -1309,7 +1794,30 @@ function scoreSuite(
         const ndcg10 = ndcg(outcome.ranked, relevant, 10);
         const top5 = new Set(outcome.ranked.slice(0, 5));
         const allSupport5 = required.length > 0 && required.every((id) => top5.has(id)) ? 1 : 0;
-        perQuery.push({ supportRecall5, ndcg10, allSupport5 });
+        perQuery.push({ requiredCount: required.length, supportRecall5, ndcg10, allSupport5 });
+      }
+      // Wave 28: split the suite by how many supporting passages the question
+      // needs, so a lift on 3/4-hop chains cannot hide behind a flat mean.
+      const byHopDepth: Record<
+        string,
+        { queries: number; score: number; allSupport5: number; ndcg10: number }
+      > = {};
+      for (const row of perQuery) {
+        const key = `${row.requiredCount || 1}hop`;
+        const bucket = byHopDepth[key] ?? { queries: 0, score: 0, allSupport5: 0, ndcg10: 0 };
+        bucket.queries += 1;
+        bucket.score += 0.5 * row.supportRecall5 + 0.5 * row.ndcg10;
+        bucket.allSupport5 += row.allSupport5;
+        bucket.ndcg10 += row.ndcg10;
+        byHopDepth[key] = bucket;
+      }
+      for (const [key, bucket] of Object.entries(byHopDepth)) {
+        byHopDepth[key] = {
+          queries: bucket.queries,
+          score: round(bucket.queries === 0 ? 0 : bucket.score / bucket.queries),
+          allSupport5: round(bucket.queries === 0 ? 0 : bucket.allSupport5 / bucket.queries),
+          ndcg10: round(bucket.queries === 0 ? 0 : bucket.ndcg10 / bucket.queries),
+        };
       }
       return {
         suite: slice.id,
@@ -1323,6 +1831,7 @@ function scoreSuite(
           ndcg10: round(mean(perQuery.map((row) => row.ndcg10))),
           allSupport5: round(mean(perQuery.map((row) => row.allSupport5))),
         },
+        byHopDepth,
       };
     }
     case "beir_scifact": {
@@ -1502,6 +2011,75 @@ function percentile(values: number[], p: number): number {
   return Number((sorted[index] ?? 0).toFixed(3));
 }
 
+/**
+ * Fold per-suite router accumulators into the tier report.
+ *
+ * Returns `undefined` when the router made no decision and nothing abstained,
+ * so a schema that predates the router renders "no telemetry" instead of a
+ * fabricated zero-escalation row.
+ */
+export function summarizeRouter(results: readonly SuiteRunResult[]): RouterTierStats | undefined {
+  let routedFast = 0;
+  let escalated = 0;
+  let abstentions = 0;
+  let beyondReachabilityAbstentions = 0;
+  const fastLatencies: number[] = [];
+  const escalatedLatencies: number[] = [];
+  for (const result of results) {
+    const router = result.router;
+    routedFast += router.routedFast;
+    escalated += router.escalated;
+    abstentions += router.abstentions;
+    beyondReachabilityAbstentions += router.beyondReachabilityAbstentions;
+    fastLatencies.push(...router.fastLatencies);
+    escalatedLatencies.push(...router.escalatedLatencies);
+  }
+  const decisions = routedFast + escalated;
+  if (decisions === 0 && abstentions === 0) return undefined;
+  return {
+    routedFast,
+    escalated,
+    escalationRate: decisions === 0 ? 0 : Number((escalated / decisions).toFixed(4)),
+    fastP50Ms: percentile(fastLatencies, 50),
+    escalatedP50Ms: percentile(escalatedLatencies, 50),
+    escalatedP95Ms: percentile(escalatedLatencies, 95),
+    abstentions,
+    beyondReachabilityAbstentions,
+  };
+}
+
+/**
+ * Fill `matchedFastCP50Ms` / `fastVsMatchedCRatio` on every tier whose router
+ * reported decisions, using the Tier C (`tier-c-embeddings`) baseline.
+ *
+ * Simpson's paradox, made visible: the confidence router keeps *long* queries
+ * on the fast path and escalates *short* ones, so Tier D's raw fast p50 can
+ * exceed Tier C's overall p50 even though the fast path costs nothing on the
+ * queries it actually answers. The honest comparison is the same query set —
+ * the median Tier C latency over exactly the queries routed `routed_fast` —
+ * and that is what this attaches. A single-tier or C-less run is untouched.
+ */
+export function attachMatchedFastBaseline(
+  tierReports: readonly TierReport[],
+  telemetryByTier: ReadonlyMap<string, readonly QueryTelemetry[]>,
+): void {
+  const baseline = telemetryByTier.get("tier-c-embeddings") ?? [];
+  if (baseline.length === 0) return;
+  for (const report of tierReports) {
+    const stats = report.routerStats;
+    if (!stats) continue;
+    const samples = telemetryByTier.get(report.id);
+    if (!samples) continue;
+    const fast = samples.filter((sample) => sample.route === "routed_fast");
+    if (fast.length === 0) continue;
+    const matched = matchedFastBaselineP50(fast, baseline);
+    if (matched === undefined) continue;
+    stats.matchedFastCP50Ms = matched;
+    stats.fastVsMatchedCRatio =
+      matched > 0 ? Number((stats.fastP50Ms / matched).toFixed(3)) : 0;
+  }
+}
+
 export async function runTierLadder(options: RunOptions = {}): Promise<TierLadderReport> {
   const scale = options.scale ?? "standard";
   const mock = options.mock ?? false;
@@ -1512,9 +2090,10 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
   const usage = freshUsage();
   // `--disk-cache` is deliberately OFF for a clean final verification run: a
   // warm L2 turns "embedded texts" into cache hits and hides a regression in
-  // the embedding role. When on, it is a durable L2 behind this run's L1.
+  // the embedding role. When on, it is a durable L2 behind this run's L1, and
+  // `--cache-off` wins over it so a final clean run cannot inherit a warm L2.
   const diskCache =
-    options.diskCache === true
+    options.cacheOff !== true && options.diskCache === true
       ? new DiskEmbeddingCache(
           options.diskCacheDir ? { cacheDir: options.diskCacheDir } : {},
         )
@@ -1522,15 +2101,31 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
   const cache = new RunEmbeddingCache(usage, diskCache);
   const mockStats = freshMockStats();
   const mockFetch = mock ? createMockFetch(mockStats) : undefined;
+  const ablation: RecallAblationFlags | undefined =
+    options.ablation !== undefined || options.ablate !== undefined
+      ? { ...(options.ablation ?? {}), ...(options.ablate ?? {}) }
+      : undefined;
 
   try {
-    const slices = (await loadSuites(scale, { cacheDir: options.cacheDir })).filter((slice) =>
-      (options.suites ?? SUITE_ORDER).includes(slice.id),
-    );
+    const selectedSuites = options.suites ?? ALL_SUITE_ORDER;
+    // Core slices and the additive Wave 28 slices come from separate loaders
+    // (`suites.ts` stays byte-identical), then run in `ALL_SUITE_ORDER`.
+    const needsCore = selectedSuites.some((id) => !isExtendedSuiteId(id));
+    const coreSlices = needsCore ? await loadSuites(scale, { cacheDir: options.cacheDir }) : [];
+    const slices: AnySuiteSlice[] = [];
+    for (const id of selectedSuites) {
+      if (isExtendedSuiteId(id)) {
+        slices.push(await loadExtendedSuite(id, { scale, cacheDir: options.cacheDir }));
+      } else {
+        const slice = coreSlices.find((candidate) => candidate.id === id);
+        if (slice) slices.push(slice);
+      }
+    }
     if (slices.length === 0) throw new Error("tier-ladder: no suites selected");
 
     const tiersOut: TierReport[] = [];
     const queryRecords: QueryScoreRecord[] = [];
+    const telemetryByTier = new Map<string, QueryTelemetry[]>();
     for (const tierId of tiers) {
       const spec = TIERS.find((entry) => entry.id === tierId);
       if (!spec) throw new Error(`tier-ladder: unknown tier ${tierId}`);
@@ -1551,15 +2146,24 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
           await runSuiteOnTier(stack, slice, {
             now,
             ...(options.cacheDir ? { cacheDir: options.cacheDir } : {}),
-            ...(options.ablation ? { ablation: options.ablation } : {}),
+            ...(ablation ? { ablation } : {}),
             ...(options.dumpQueriesPath ? { dumpQueries: true } : {}),
             ...(options.snapshotDir ? { snapshotDir: options.snapshotDir } : {}),
+            ...(options.routerTau !== undefined ? { routerTau: options.routerTau } : {}),
+            ...(options.conformalAlpha !== undefined
+              ? { conformalAlpha: options.conformalAlpha }
+              : {}),
+            ...(options.semanticGain === false ? { semanticGain: false } : {}),
           }),
         );
       }
       for (const result of suiteResults) {
         if (result.queryRecords) queryRecords.push(...result.queryRecords);
       }
+      telemetryByTier.set(
+        tierId,
+        suiteResults.flatMap((result) => result.queryTelemetry),
+      );
       const latencies = suiteResults.flatMap((result) => result.latencies);
       const graph: GraphRichness = suiteResults.reduce<GraphRichness>(
         (total, result) => ({
@@ -1569,9 +2173,14 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
           typedRelations: total.typedRelations + result.graph.typedRelations,
           beliefs: total.beliefs + result.graph.beliefs,
           communitySummaries: total.communitySummaries + result.graph.communitySummaries,
+          subjectMentions: addOptionalCount(total.subjectMentions, result.graph.subjectMentions),
+          semanticGainEdges: addOptionalCount(total.semanticGainEdges, result.graph.semanticGainEdges),
+          evidenceLinks: addOptionalCount(total.evidenceLinks, result.graph.evidenceLinks),
+          claimFacets: addOptionalCount(total.claimFacets, result.graph.claimFacets),
         }),
         { entities: 0, typedEntities: 0, relations: 0, typedRelations: 0, beliefs: 0, communitySummaries: 0 },
       );
+      const routerStats = summarizeRouter(suiteResults);
       tiersOut.push({
         id: spec.id,
         tier: spec.tier,
@@ -1603,6 +2212,7 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
           notes: result.notes,
         })),
         macroComposite: 0,
+        ...(routerStats ? { routerStats } : {}),
         deltaVsTierA: 0,
         ingestMs: Number(suiteResults.reduce((sum, result) => sum + result.ingestMs + result.autoGraphMs, 0).toFixed(3)),
         enrichMs: Number(suiteResults.reduce((sum, result) => sum + result.enrichMs, 0).toFixed(3)),
@@ -1616,12 +2226,19 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
           llmInputTokens: usage.llmInputTokens - before.llmInputTokens,
           llmOutputTokens: usage.llmOutputTokens - before.llmOutputTokens,
           decomposerCalls: usage.decomposerCalls - before.decomposerCalls,
+          providerErrors: (usage.providerErrors ?? 0) - (before.providerErrors ?? 0),
+          heavyLlmCalls: (usage.heavyLlmCalls ?? 0) - (before.heavyLlmCalls ?? 0),
+          semanticGainCalls: (usage.semanticGainCalls ?? 0) - (before.semanticGainCalls ?? 0),
         },
         forbiddenHits: suiteResults.reduce((sum, result) => sum + result.forbiddenHits, 0),
         documents: suiteResults.reduce((sum, result) => sum + result.documents, 0),
         queries: suiteResults.reduce((sum, result) => sum + result.queries, 0),
       });
     }
+
+    // Matched-query fast-vs-C baseline: only meaningful once every requested
+    // tier has run, and a no-op when Tier C was not part of this run.
+    attachMatchedFastBaseline(tiersOut, telemetryByTier);
 
     const report = buildComparisonReport({
       scale,
@@ -1647,7 +2264,9 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
       notes: [
         "Metrics are judge-free retrieval metrics: nDCG@10/5, Recall@k, MRR@10, All-Support@k, theme coverage, alias resolution and a governance gate.",
         "Tier A/B/C community-summary quality is 0 because those tiers run no LLM enrichment; it is measured, not assumed.",
-        "Composite = 100 × mean(per-suite primary score); delta is percentage points versus Tier A.",
+        "Composite (5-core) = 100 × mean of the five frozen Wave 27 suite scores, so it compares apples-to-apples with W27F; the all-suite composite adds `multihop_hidden_bridge` and `crossdoc_synthesis`.",
+        "`multihop_hidden_bridge` and `crossdoc_synthesis` are Cortex-authored Wave 28 separation suites (not external vendor claims).",
+        "Tier D is byte-identical to Tier C where the confidence router keeps the fast path; escalations, Heavy Mode calls and provider errors are reported, never hidden behind the composite.",
         "Only model names are recorded — never a URL, host, IP or API key.",
       ],
     });
@@ -1680,17 +2299,32 @@ export interface CliOptions {
   scale: Scale;
   mock: boolean;
   tiers: TierId[];
-  suites: SuiteId[];
+  suites: AnySuiteId[];
   outDir?: string;
   cacheDir?: string;
   help: boolean;
   diskCache: boolean;
+  cacheOff: boolean;
   diskCacheDir?: string;
   ablation?: RecallAblationFlags;
+  /** Wave 28 `--ablate L1,L5` lever map (levers named are disabled). */
+  ablate?: RecallAblationFlags;
+  routerTau?: number;
+  conformalAlpha?: number;
+  /** `--no-semantic-gain`: disable SG²RAG gain edges on Tier D ingest. */
+  semanticGain: boolean;
   queryPrefixEnabled: boolean;
   rerankPrefixEnabled: boolean;
   dumpQueriesPath?: string;
   snapshotDir?: string;
+}
+
+/** Parse a finite numeric flag value, rejecting a missing or malformed one. */
+function numericFlag(name: string, raw: string | undefined): number {
+  if (raw === undefined || raw.trim().length === 0) throw new Error(`${name} requires a number`);
+  const value = Number(raw);
+  if (!Number.isFinite(value)) throw new Error(`${name} must be a finite number`);
+  return value;
 }
 
 export function parseCliArgs(argv: readonly string[]): CliOptions {
@@ -1698,9 +2332,11 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     scale: "standard",
     mock: false,
     tiers: [...TIER_ORDER],
-    suites: [...SUITE_ORDER],
+    suites: [...ALL_SUITE_ORDER],
     help: false,
     diskCache: false,
+    cacheOff: false,
+    semanticGain: true,
     queryPrefixEnabled: true,
     rerankPrefixEnabled: false,
   };
@@ -1735,8 +2371,10 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
         if (!value) throw new Error("--suites requires a comma list");
         options.suites = value.split(",").map((id) => {
           const trimmed = id.trim();
-          if (!SUITE_ORDER.includes(trimmed as SuiteId)) throw new Error(`unknown suite: ${trimmed}`);
-          return trimmed as SuiteId;
+          if (!(ALL_SUITE_ORDER as readonly string[]).includes(trimmed)) {
+            throw new Error(`unknown suite: ${trimmed}`);
+          }
+          return trimmed as AnySuiteId;
         });
         index += 1;
         break;
@@ -1752,10 +2390,35 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       case "--disk-cache":
         options.diskCache = true;
         break;
+      case "--cache-off":
+        // Final clean-run switch: it wins over `--disk-cache` regardless of order.
+        options.cacheOff = true;
+        options.diskCache = false;
+        break;
       case "--disk-cache-dir":
         options.diskCacheDir = argv[index + 1];
         index += 1;
         break;
+      case "--router-tau":
+        options.routerTau = numericFlag("--router-tau", argv[index + 1]);
+        index += 1;
+        break;
+      case "--conformal-alpha":
+        options.conformalAlpha = numericFlag("--conformal-alpha", argv[index + 1]);
+        index += 1;
+        break;
+      case "--no-semantic-gain":
+        options.semanticGain = false;
+        break;
+      case "--ablate": {
+        const value = argv[index + 1];
+        if (!value) throw new Error("--ablate requires Wave 28 codes or lever names, e.g. L1,L5");
+        // `parseAblateArg` names the levers to disable and throws on an unknown
+        // token, so a typo never silently leaves the lever on.
+        options.ablate = parseAblateArg(value);
+        index += 1;
+        break;
+      }
       case "--no-query-prefix":
         options.queryPrefixEnabled = false;
         break;
@@ -1811,19 +2474,24 @@ export function usageText(): string {
     "  --scale quick|standard|full   frozen-slice size (default: standard)",
     "  --mock                        deterministic mock transports, zero network",
     "  --tiers a,b,c,d               which tiers to run",
-    "  --suites <id,...>             which suites to run",
+    "  --suites <id,...>             which suites to run (default: all seven)",
     "  --out <dir>                   report directory (default: evals/tier-ladder/results)",
     "  --cache-dir <dir>             dataset cache (default: $CORTEX_BENCH_CACHE_DIR or",
     "                                ~/.local/state/cortex-bench-cache)",
     "  --disk-cache                  persist embedding vectors across runs (OFF by default)",
+    "  --cache-off                   force the disk cache off for a clean final run",
     "  --disk-cache-dir <dir>        directory for vec-cache.sqlite (with --disk-cache)",
     "  --no-query-prefix             disable asymmetric query prefixes in embedQuery()",
     "  --rerank-prefix               enable the qwen3 rerank instruction prefix",
+    "  --router-tau <number>         Tier D confidence-router threshold τ (default: engine)",
+    "  --conformal-alpha <number>    CHASE conformal significance level α (default: 0.20)",
+    "  --ablate <spec>               Wave 28 levers to disable, e.g. L1,L5 or hopChains",
+    "  --no-semantic-gain            disable SG²RAG semantic-gain edges on Tier D ingest",
     "  --ablation '<json>'           per-request recall levers, e.g. '{\"convexFusion\":false}'",
     "  --dump-queries <path>         write per-query scores (tier/suite) for diffQueryOutcomes",
     "  --help                        this text",
     "",
-    `  suites: ${SUITE_ORDER.join(", ")}`,
+    `  suites: ${ALL_SUITE_ORDER.join(", ")}`,
     `  tiers:  ${TIERS.map((tier) => `${tier.tier}=${tier.id}`).join(", ")}`,
   ].join("\n");
 }
@@ -1850,8 +2518,13 @@ async function main(): Promise<void> {
     ...(cli.outDir ? { outDir: cli.outDir } : {}),
     ...(cli.cacheDir ? { cacheDir: cli.cacheDir } : {}),
     ...(cli.diskCache ? { diskCache: true } : {}),
+    ...(cli.cacheOff ? { cacheOff: true } : {}),
     ...(cli.diskCacheDir ? { diskCacheDir: cli.diskCacheDir } : {}),
     ...(cli.ablation ? { ablation: cli.ablation } : {}),
+    ...(cli.ablate ? { ablate: cli.ablate } : {}),
+    ...(cli.routerTau !== undefined ? { routerTau: cli.routerTau } : {}),
+    ...(cli.conformalAlpha !== undefined ? { conformalAlpha: cli.conformalAlpha } : {}),
+    ...(cli.semanticGain === false ? { semanticGain: false } : {}),
     ...(cli.queryPrefixEnabled === false ? { queryPrefixEnabled: false } : {}),
     ...(cli.rerankPrefixEnabled ? { rerankPrefixEnabled: true } : {}),
     ...(cli.dumpQueriesPath ? { dumpQueriesPath: cli.dumpQueriesPath } : {}),

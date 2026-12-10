@@ -18,6 +18,11 @@
  *   3. `diffQueryOutcomes` / `formatAblationSummary` — per-query deltas, not
  *      just means, and a Markdown table with a signed delta column so a
  *      regression is visible in the artifact instead of buried in a JSON file.
+ *   4. `diffQueryOutcomesByDepth` / `formatDepthDiffSummary` — the same deltas
+ *      regrouped by reasoning hop depth and synthesis shape, because a lever
+ *      that lifts 1-hop recall while collapsing 3-hop chains can hold the
+ *      composite flat. `formatWave28AblationMatrix` renders a Wave 28 lever
+ *      sweep with the dropped rows and their losing deltas still on record.
  *
  * Only model *names* live in the cache key. No URL, host, IP or key is ever
  * written to the database or the rendered summary.
@@ -48,6 +53,7 @@ import {
  * can silently inherit a different default per depth.
  */
 export interface AblationLeverFlags {
+  /* Wave 27 — retrieval and index levers. */
   propositionLift?: boolean;
   tripleIndex?: boolean;
   synonymEdges?: boolean;
@@ -59,9 +65,26 @@ export interface AblationLeverFlags {
   contestedSurface?: boolean;
   fairPacking?: boolean;
   cpuMultiWindow?: boolean;
+  /* Wave 28 — evidence engineering and query-adaptive graph control. */
+  subjectMentions?: boolean;
+  residualGating?: boolean;
+  hopChains?: boolean;
+  writeInvariant?: boolean;
+  confidenceRouter?: boolean;
+  semanticGain?: boolean;
+  corefSchema?: boolean;
+  conformalSizing?: boolean;
 }
 
-/** Ordered lever names, so a report row can name exactly what was disabled. */
+/**
+ * Ordered Wave 27 lever names, so a report row can name exactly what was
+ * disabled.
+ *
+ * Deliberately frozen at the Wave 27 set: an ablation grid computed last wave
+ * keeps its column meanings, and Wave 28 levers carry their own ordered
+ * metadata in `WAVE28_LEVERS` (with `--ablate L1..L8` shorthand) instead of
+ * being spliced into this list.
+ */
 export const ABLATION_LEVERS: readonly (keyof AblationLeverFlags)[] = [
   "propositionLift",
   "tripleIndex",
@@ -75,6 +98,137 @@ export const ABLATION_LEVERS: readonly (keyof AblationLeverFlags)[] = [
   "fairPacking",
   "cpuMultiWindow",
 ];
+
+/* ------------------------------------------------------- Wave 28 levers */
+
+/** Ordered Wave 28 lever codes, as the checkpoint numbers them. */
+export type Wave28LeverId = "L1" | "L2" | "L3" | "L4" | "L5" | "L6" | "L7" | "L8";
+
+export interface Wave28LeverSpec {
+  id: Wave28LeverId;
+  flag: keyof AblationLeverFlags;
+  name: string;
+  /** Rollout phase: `1` ships the evidence/graph base, `2` the adaptive layer on top. */
+  phase: 1 | 2;
+}
+
+/**
+ * Wave 28 lever metadata, ordered L1..L8.
+ *
+ * `phase` is what a `--ablate` run needs to answer honestly: a phase-2 lever
+ * ablated without its phase-1 dependency measures a missing prerequisite, not
+ * the lever. Names describe the mechanism, not a dataset.
+ */
+export const WAVE28_LEVERS: readonly Wave28LeverSpec[] = [
+  {
+    id: "L1",
+    flag: "subjectMentions",
+    name: "ontology subject mentions",
+    phase: 1,
+  },
+  {
+    id: "L2",
+    flag: "residualGating",
+    name: "residual mention gating",
+    phase: 1,
+  },
+  {
+    id: "L3",
+    flag: "hopChains",
+    name: "passage hop chains",
+    phase: 1,
+  },
+  {
+    id: "L4",
+    flag: "writeInvariant",
+    name: "write-path invariant",
+    phase: 1,
+  },
+  {
+    id: "L5",
+    flag: "confidenceRouter",
+    name: "confidence router",
+    phase: 2,
+  },
+  {
+    id: "L6",
+    flag: "semanticGain",
+    name: "semantic gain graph",
+    phase: 2,
+  },
+  {
+    id: "L7",
+    flag: "corefSchema",
+    name: "coreference-first schema",
+    phase: 2,
+  },
+  {
+    id: "L8",
+    flag: "conformalSizing",
+    name: "conformal evidence sizing",
+    phase: 2,
+  },
+];
+
+/** Code-to-flag lookup; total over `Wave28LeverId` so a lever cannot lack a flag. */
+export const WAVE28_LEVER_FLAG_MAP: Record<Wave28LeverId, keyof AblationLeverFlags> = {
+  L1: "subjectMentions",
+  L2: "residualGating",
+  L3: "hopChains",
+  L4: "writeInvariant",
+  L5: "confidenceRouter",
+  L6: "semanticGain",
+  L7: "corefSchema",
+  L8: "conformalSizing",
+};
+
+/** Every flag this module knows, Wave 27 first so old grids keep their order. */
+const ALL_LEVER_FLAGS: readonly (keyof AblationLeverFlags)[] = [
+  ...ABLATION_LEVERS,
+  ...WAVE28_LEVERS.map((lever) => lever.flag),
+];
+
+function resolveLeverToken(token: string): keyof AblationLeverFlags | undefined {
+  const folded = token.toLowerCase();
+  const byCode = WAVE28_LEVERS.find((lever) => lever.id.toLowerCase() === folded);
+  if (byCode) return byCode.flag;
+  const exact = ALL_LEVER_FLAGS.find((flag) => flag === token);
+  if (exact) return exact;
+  return ALL_LEVER_FLAGS.find((flag) => flag.toLowerCase() === folded);
+}
+
+/**
+ * Parse a `--ablate` argument into a presence-flag map with the named levers
+ * *disabled* (`false`), because an ablation is defined by what it removes.
+ *
+ * Accepts Wave 28 codes (`L1`, `l3,l5` — case-insensitive) and flag names
+ * (`hopChains`, `propositionLift`), comma-separated, trimmed. An unknown token
+ * throws rather than being ignored: a silently dropped lever would make a
+ * variant look ablated when it still had every mechanism on.
+ */
+export function parseAblateArg(raw: string): AblationLeverFlags {
+  const tokens = raw
+    .split(",")
+    .map((token) => token.trim())
+    .filter((token) => token.length > 0);
+  if (tokens.length === 0) {
+    throw new Error(
+      `parseAblateArg: no levers named in "${raw}"; expected Wave 28 codes L1-L8 or flag names`,
+    );
+  }
+
+  const flags: AblationLeverFlags = {};
+  for (const token of tokens) {
+    const flag = resolveLeverToken(token);
+    if (!flag) {
+      throw new Error(
+        `parseAblateArg: unknown lever "${token}"; expected Wave 28 codes L1-L8 or one of: ${ALL_LEVER_FLAGS.join(", ")}`,
+      );
+    }
+    flags[flag] = false;
+  }
+  return flags;
+}
 
 /* ------------------------------------------------------- disk vector cache */
 
@@ -394,6 +548,10 @@ export interface QueryScoreRecord {
   /** Ranked evidence ids, best first, as the run actually returned them. */
   topIds: string[];
   goldIds?: string[];
+  /** Reasoning hops this query exercises; absent means single-hop (`1`). */
+  hopDepth?: number;
+  /** Answer synthesis shape (e.g. `"comparison"`); absent means unlabelled. */
+  synthesisType?: string;
 }
 
 export interface QueryDelta {
@@ -404,6 +562,10 @@ export interface QueryDelta {
   delta: number;
   baselineTopIds: string[];
   candidateTopIds: string[];
+  /** Hop depth carried from the scored records, candidate first. */
+  hopDepth?: number;
+  /** Synthesis type carried from the scored records, candidate first. */
+  synthesisType?: string;
 }
 
 export interface QueryDiffSummary {
@@ -438,20 +600,35 @@ function average(values: readonly number[]): number {
   return values.length === 0 ? 0 : values.reduce((sum, value) => sum + value, 0) / values.length;
 }
 
+/** One paired delta, carrying the depth/synthesis labels the run recorded. */
+function buildDelta(prior: QueryScoreRecord, record: QueryScoreRecord): QueryDelta {
+  const delta: QueryDelta = {
+    queryId: record.queryId,
+    suite: record.suite,
+    baseline: prior.score,
+    candidate: record.score,
+    delta: zero(record.score - prior.score),
+    baselineTopIds: [...prior.topIds],
+    candidateTopIds: [...record.topIds],
+  };
+  // The candidate is the variant under test, so its label wins; the baseline
+  // label is the fallback when a variant forwards fewer fields than it scored.
+  const hopDepth = record.hopDepth ?? prior.hopDepth;
+  if (hopDepth !== undefined) delta.hopDepth = hopDepth;
+  const synthesisType = record.synthesisType ?? prior.synthesisType;
+  if (synthesisType !== undefined) delta.synthesisType = synthesisType;
+  return delta;
+}
+
 /**
- * Compare two runs query by query.
- *
- * Only queries scored in *both* runs are counted (`total` is the intersection):
- * a query a variant skipped entirely has no comparable outcome, and folding it
- * in as a zero would turn a harness bug into a fabricated regression. Wins and
- * losses are ordered by absolute delta with a stable `suite::queryId` tie-break,
- * so the same inputs always render the same table.
+ * Pair the two runs. Only queries scored in *both* runs survive: a query a
+ * variant skipped entirely has no comparable outcome, and folding it in as a
+ * zero would turn a harness bug into a fabricated regression.
  */
-export function diffQueryOutcomes(
+function collectDeltas(
   baseline: readonly QueryScoreRecord[],
   candidate: readonly QueryScoreRecord[],
-  topN = 10,
-): QueryDiffSummary {
+): QueryDelta[] {
   const before = new Map<string, QueryScoreRecord>();
   for (const record of baseline) before.set(recordKey(record), record);
 
@@ -459,17 +636,17 @@ export function diffQueryOutcomes(
   for (const record of candidate) {
     const prior = before.get(recordKey(record));
     if (!prior) continue;
-    deltas.push({
-      queryId: record.queryId,
-      suite: record.suite,
-      baseline: prior.score,
-      candidate: record.score,
-      delta: zero(record.score - prior.score),
-      baselineTopIds: [...prior.topIds],
-      candidateTopIds: [...record.topIds],
-    });
+    deltas.push(buildDelta(prior, record));
   }
+  return deltas;
+}
 
+/**
+ * Summarize a set of paired deltas. Wins and losses are ordered by absolute
+ * delta with a stable `suite::queryId` tie-break, so the same inputs always
+ * render the same table.
+ */
+function summarizeDeltas(deltas: readonly QueryDelta[], topN: number): QueryDiffSummary {
   const limit = Number.isFinite(topN) ? Math.max(0, Math.trunc(topN)) : 0;
   const wins = deltas
     .filter((entry) => entry.delta > DELTA_EPSILON)
@@ -491,6 +668,122 @@ export function diffQueryOutcomes(
     meanDelta: denoise(average(deltas.map((entry) => entry.delta))),
     topWins: wins.slice(0, limit),
     topRegressions: losses.slice(0, limit),
+  };
+}
+
+/**
+ * Compare two runs query by query.
+ *
+ * `total` is the intersection of both runs, means are over that intersection
+ * only, and a delta inside float noise is a tie rather than a tiny win.
+ */
+export function diffQueryOutcomes(
+  baseline: readonly QueryScoreRecord[],
+  candidate: readonly QueryScoreRecord[],
+  topN = 10,
+): QueryDiffSummary {
+  return summarizeDeltas(collectDeltas(baseline, candidate), topN);
+}
+
+/* ------------------------------------------------------ depth-bucketed diff */
+
+/** One hop-depth slice of a diff; `hopDepth` is `1` when the run was unlabelled. */
+export interface DepthDiffBucket {
+  hopDepth: number;
+  total: number;
+  improved: number;
+  regressed: number;
+  tied: number;
+  baselineMean: number;
+  candidateMean: number;
+  meanDelta: number;
+  topRegressions: QueryDelta[];
+}
+
+/**
+ * Overall diff plus two slices that a single mean hides: by reasoning depth and
+ * by synthesis shape.
+ *
+ * A lever that lifts 1-hop recall while collapsing 3-hop chains can hold the
+ * composite flat; only the per-depth row names the trade. Buckets are sorted by
+ * ascending hop depth so a reader sees the ladder a multi-hop suite walks.
+ */
+export interface DepthDiffReport {
+  overall: QueryDiffSummary;
+  byDepth: DepthDiffBucket[];
+  /** Keyed by synthesis type; records without a non-empty label are excluded. */
+  bySynthesisType: Record<string, QueryDiffSummary>;
+}
+
+/** Unlabelled or non-finite depth is single-hop; a depth is a count, not a score. */
+function normalizeHopDepth(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return 1;
+  return value;
+}
+
+function synthesisTypeOf(delta: QueryDelta): string | undefined {
+  const type = delta.synthesisType;
+  return typeof type === "string" && type.length > 0 ? type : undefined;
+}
+
+/**
+ * Diff two runs with the same intersection rule as `diffQueryOutcomes`, then
+ * regroup that same intersection by hop depth and synthesis type.
+ *
+ * Grouping never re-pairs or re-weights: every record counted in a bucket is a
+ * record counted in `overall`, so the buckets sum back to the whole.
+ */
+export function diffQueryOutcomesByDepth(
+  baseline: readonly QueryScoreRecord[],
+  candidate: readonly QueryScoreRecord[],
+  topN = 10,
+): DepthDiffReport {
+  const deltas = collectDeltas(baseline, candidate);
+
+  const depthGroups = new Map<number, QueryDelta[]>();
+  for (const delta of deltas) {
+    const hopDepth = normalizeHopDepth(delta.hopDepth);
+    const group = depthGroups.get(hopDepth);
+    if (group) group.push(delta);
+    else depthGroups.set(hopDepth, [delta]);
+  }
+
+  const byDepth: DepthDiffBucket[] = [...depthGroups.entries()]
+    .sort(([left], [right]) => left - right)
+    .map(([hopDepth, group]) => {
+      const summary = summarizeDeltas(group, topN);
+      return {
+        hopDepth,
+        total: summary.total,
+        improved: summary.improved,
+        regressed: summary.regressed,
+        tied: summary.tied,
+        baselineMean: summary.baselineMean,
+        candidateMean: summary.candidateMean,
+        meanDelta: summary.meanDelta,
+        topRegressions: summary.topRegressions,
+      };
+    });
+
+  const typeGroups = new Map<string, QueryDelta[]>();
+  for (const delta of deltas) {
+    const type = synthesisTypeOf(delta);
+    if (type === undefined) continue;
+    const group = typeGroups.get(type);
+    if (group) group.push(delta);
+    else typeGroups.set(type, [delta]);
+  }
+
+  const bySynthesisType: Record<string, QueryDiffSummary> = {};
+  for (const type of [...typeGroups.keys()].sort((left, right) => left.localeCompare(right))) {
+    const group = typeGroups.get(type);
+    if (group) bySynthesisType[type] = summarizeDeltas(group, topN);
+  }
+
+  return {
+    overall: summarizeDeltas(deltas, topN),
+    byDepth,
+    bySynthesisType,
   };
 }
 
@@ -527,6 +820,30 @@ function optionalFixed(value: number | undefined, digits: number): string {
     : fixed(value, digits);
 }
 
+/** Percent of a [0, 1] rate; an absent or non-finite rate is a missing cell. */
+function percent(value: number | undefined, digits: number): string {
+  if (value === undefined || value === null || !Number.isFinite(value)) return MISSING_CELL;
+  const scaled = Number((value * 100).toFixed(digits));
+  const normalized = Object.is(scaled, -0) ? 0 : scaled;
+  return `${normalized.toFixed(digits)}%`;
+}
+
+/** Suite columns are the union in first-seen order, so rows stay comparable. */
+function unionSuiteIds(rows: readonly { suites: Record<string, number> }[]): string[] {
+  const suiteIds: string[] = [];
+  for (const row of rows) {
+    for (const id of Object.keys(row.suites)) {
+      if (!suiteIds.includes(id)) suiteIds.push(id);
+    }
+  }
+  return suiteIds;
+}
+
+/** Keep a label from breaking the table: a raw `|` would add a phantom column. */
+function cellText(value: string): string {
+  return value.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+}
+
 /**
  * Render an ablation grid as GitHub-flavored Markdown.
  *
@@ -536,12 +853,7 @@ function optionalFixed(value: number | undefined, digits: number): string {
  * signed and labeled in points so "+1.20" cannot be read as a ratio.
  */
 export function formatAblationSummary(rows: readonly AblationRunRow[]): string {
-  const suiteIds: string[] = [];
-  for (const row of rows) {
-    for (const id of Object.keys(row.suites)) {
-      if (!suiteIds.includes(id)) suiteIds.push(id);
-    }
-  }
+  const suiteIds = unionSuiteIds(rows);
 
   const header = [
     "Variant",
@@ -574,6 +886,164 @@ export function formatAblationSummary(rows: readonly AblationRunRow[]): string {
       optionalFixed(row.p95Ms, 1),
     ];
     lines.push(`| ${cells.join(" | ")} |`);
+  }
+  return lines.join("\n");
+}
+
+/* ------------------------------------------------------ depth diff table */
+
+const DEPTH_HEADER = [
+  "Hop depth",
+  "Queries",
+  "Improved",
+  "Regressed",
+  "Tied",
+  "Baseline mean",
+  "Candidate mean",
+  "Δ mean",
+];
+
+const DEPTH_DIVIDER = ["---", "---:", "---:", "---:", "---:", "---:", "---:", "---:"];
+
+const SYNTHESIS_HEADER = ["Synthesis", ...DEPTH_HEADER.slice(1)];
+
+type DepthRowMetrics = Pick<
+  DepthDiffBucket,
+  | "total"
+  | "improved"
+  | "regressed"
+  | "tied"
+  | "baselineMean"
+  | "candidateMean"
+  | "meanDelta"
+>;
+
+function depthDiffRow(label: string, metrics: DepthRowMetrics): string {
+  const cells = [
+    cellText(label),
+    String(metrics.total),
+    String(metrics.improved),
+    String(metrics.regressed),
+    String(metrics.tied),
+    fixed(metrics.baselineMean, 3),
+    fixed(metrics.candidateMean, 3),
+    signed(metrics.meanDelta, 3),
+  ];
+  return `| ${cells.join(" | ")} |`;
+}
+
+/**
+ * Render a depth-bucketed diff as GitHub-flavored Markdown.
+ *
+ * One row per hop depth, ascending, plus an `all` row so a bucket can be read
+ * against the whole intersection. `Δ mean` is signed and in score units (not
+ * percentage points): a 3-hop row is where a multi-hop lever either pays or
+ * hides behind a flat composite. Synthesis-type slices follow when the run
+ * labelled them.
+ */
+export function formatDepthDiffSummary(report: DepthDiffReport): string {
+  const lines: string[] = ["### Depth diff summary", ""];
+
+  if (report.byDepth.length === 0) {
+    lines.push("_No depth-bucketed queries._");
+  } else {
+    lines.push(`| ${DEPTH_HEADER.join(" | ")} |`);
+    lines.push(`| ${DEPTH_DIVIDER.join(" | ")} |`);
+    for (const bucket of report.byDepth) {
+      lines.push(depthDiffRow(`${bucket.hopDepth}-hop`, bucket));
+    }
+    lines.push(depthDiffRow("all", report.overall));
+  }
+
+  const types = Object.keys(report.bySynthesisType);
+  if (types.length > 0) {
+    lines.push("", "### Diff by synthesis type", "");
+    lines.push(`| ${SYNTHESIS_HEADER.join(" | ")} |`);
+    lines.push(`| ${DEPTH_DIVIDER.join(" | ")} |`);
+    for (const type of types) {
+      const summary = report.bySynthesisType[type];
+      if (summary) lines.push(depthDiffRow(type, summary));
+    }
+  }
+
+  return lines.join("\n");
+}
+
+/* ------------------------------------------------- Wave 28 ablation matrix */
+
+/** An ablation row that also names the Wave 28 lever and its fate. */
+export interface Wave28AblationRow extends AblationRunRow {
+  leverId?: Wave28LeverId;
+  /** `baseline` is the all-levers reference; `dropped` keeps a loss on record. */
+  status?: "kept" | "dropped" | "baseline";
+  /** Escalation rate in [0, 1], rendered as a percentage. */
+  escalationRate?: number;
+  /** Mean LLM calls per query for this variant. */
+  llmCalls?: number;
+}
+
+/**
+ * Render the Wave 28 lever matrix as GitHub-flavored Markdown.
+ *
+ * Input order is preserved, because the row order *is* the lever order the run
+ * walked. `Lever` and `Status` render an em dash when a row does not name them,
+ * suite columns are a first-seen union like `formatAblationSummary`, and a
+ * dropped lever keeps its row: a matrix that shows only wins has not proven its
+ * losses were measured.
+ */
+export function formatWave28AblationMatrix(rows: readonly Wave28AblationRow[]): string {
+  const suiteIds = unionSuiteIds(rows);
+  const header = [
+    "Lever",
+    "Variant",
+    "Status",
+    "Composite",
+    "Δ vs baseline (pts)",
+    "Escalation",
+    "LLM calls",
+    ...suiteIds,
+  ];
+  const divider = [
+    "---",
+    "---",
+    "---",
+    "---:",
+    "---:",
+    "---:",
+    "---:",
+    ...suiteIds.map(() => "---:"),
+  ];
+  const lines: string[] = ["### Wave 28 ablation matrix", ""];
+
+  if (rows.length === 0) {
+    lines.push("_No ablation rows._");
+    return lines.join("\n");
+  }
+
+  lines.push(`| ${header.join(" | ")} |`);
+  lines.push(`| ${divider.join(" | ")} |`);
+  for (const row of rows) {
+    const cells = [
+      row.leverId === undefined ? MISSING_CELL : cellText(row.leverId),
+      cellText(row.label),
+      row.status === undefined ? MISSING_CELL : cellText(row.status),
+      fixed(row.composite, 2),
+      signed(row.deltaVsBaseline, 2),
+      percent(row.escalationRate, 1),
+      optionalFixed(row.llmCalls, 1),
+      ...suiteIds.map((id) => {
+        const score = row.suites[id];
+        return score === undefined ? MISSING_CELL : fixed(score, 3);
+      }),
+    ];
+    lines.push(`| ${cells.join(" | ")} |`);
+  }
+
+  if (rows.some((row) => row.status === "dropped")) {
+    lines.push(
+      "",
+      "_A dropped lever keeps the delta that dropped it; a matrix that reports only wins has not measured its losses._",
+    );
   }
   return lines.join("\n");
 }
