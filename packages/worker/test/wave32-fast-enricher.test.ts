@@ -14,6 +14,10 @@
  *     scaffolding once Tier D typed entities and relations exist — leaving LLM
  *     typed knowledge (and a typed edge hung on an auto node) intact and
  *     `entity_degrees` exact. The `"full"` default never retires anything.
+ *  5. A batch-level model failure (truncated JSON) never poisons healthy
+ *     neighbours: a >4-chunk batch asks for the wider 4096-token budget and,
+ *     when it still throws, bisects until the failing chunk is isolated — one
+ *     broken chunk counts as exactly one `failedChunks`, never a whole batch.
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
@@ -612,5 +616,199 @@ describe("Wave 32 — Auto-KG scaffolding retirement", () => {
     expect(ids).toContain("ent_auto_zephyr_beacon");
     expect(ids).toContain("ent_auto_quartz_lantern");
     expect(predicates(engine, scopeId)).toContain("co_occurs");
+  }, 30_000);
+});
+
+/* ------------------------------- 5. batch-level failure bisection */
+
+interface BisectCall {
+  systemPrompt: string;
+  userPrompt: string;
+  maxTokens: number;
+}
+
+/**
+ * Scripted extraction model that also records the `maxTokens` budget of every
+ * call, so a test can prove the output cap a batch was given. `handle` answers
+ * every non-community prompt; throwing from it models a truncated completion.
+ */
+function mockBisectLlm(handle: (call: { userPrompt: string; maxTokens: number }) => unknown): {
+  client: CompilerLlmClient;
+  calls: BisectCall[];
+} {
+  const calls: BisectCall[] = [];
+  const client: CompilerLlmClient = {
+    model: "mock-wave32w3-bisect-v1",
+    endpointLabel: "mock://wave32w3-bisect",
+    async completeJson(systemPrompt, userPrompt, maxTokens) {
+      calls.push({ systemPrompt, userPrompt, maxTokens: maxTokens ?? 0 });
+      if (systemPrompt === COMMUNITY_SUMMARY_SYSTEM_PROMPT) {
+        return {
+          json: {
+            title: "Wave 32 cluster",
+            summary: "A cluster summary for the bisection test.",
+          },
+          usage: { inputTokens: 10, outputTokens: 5 },
+        };
+      }
+      return {
+        json: handle({ userPrompt, maxTokens: maxTokens ?? 0 }),
+        usage: { inputTokens: 30, outputTokens: 10 },
+      };
+    },
+  };
+  return { client, calls };
+}
+
+/** Records one evidence row per content string, in order, and returns their ids. */
+async function recordChunks(
+  engine: CortexEngine,
+  human: PrincipalKeypair,
+  scopeId: string,
+  contents: readonly string[],
+  sourceUri: string,
+): Promise<string[]> {
+  const ids: string[] = [];
+  for (const content of contents) {
+    const evidence = await engine.recordEvidence({ scopeId, content, sourceUri }, human);
+    ids.push(evidence.id);
+  }
+  return ids;
+}
+
+function enrichedEvidenceIds(engine: CortexEngine, scopeId: string): string[] {
+  return engine.db
+    .prepare(`SELECT evidence_id FROM enrichment_state WHERE scope_id = ? ORDER BY evidence_id ASC`)
+    .all<{ evidence_id: string }>(scopeId)
+    .map((row) => row.evidence_id);
+}
+
+/** The number of fenced chunks a prompt carries. */
+function fencedChunkCount(userPrompt: string): number {
+  return fencedChunks(userPrompt).length;
+}
+
+const TRUNCATION_ERROR = new Error(
+  "LLM JSON truncated: Unexpected end of JSON input while parsing object",
+);
+
+describe("Wave 32 — batch-level failure bisection", () => {
+  test("a truncated 8-chunk fast batch is bisected into 4 + 4 and enriches every chunk", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    const contents = Array.from({ length: 8 }, (_, index) => chunkText(index));
+    const evidenceIds = await recordChunks(engine, human, scopeId, contents, PACK_SOURCE);
+
+    // A >4-chunk call always "truncates" — exactly the production failure.
+    const llm = mockBisectLlm(({ userPrompt }) => {
+      if (fencedChunkCount(userPrompt) > 4) throw TRUNCATION_ERROR;
+      return extractionPayloadFor(userPrompt);
+    });
+
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      profile: "fast",
+    }).run();
+
+    // Nobody is booked as failed: the parent 8-chunk batch was never counted.
+    expect(result.failedChunks).toBe(0);
+    expect(result.processedChunks).toBe(8);
+
+    const wide = llm.calls.filter((call) => fencedChunkCount(call.userPrompt) === 8);
+    expect(wide.length).toBe(1);
+    // A >4-chunk batch asks for the wider output budget instead of 2 048.
+    expect(wide[0]?.maxTokens).toBeGreaterThanOrEqual(4_096);
+
+    // The bisecting retry shows up as two independent 4-chunk calls.
+    const halves = llm.calls.filter((call) => fencedChunkCount(call.userPrompt) === 4);
+    expect(halves.length).toBeGreaterThanOrEqual(2);
+    expect(halves.every((call) => call.maxTokens === 2_048)).toBe(true);
+    // The two halves together carry all eight chunks exactly once.
+    const covered = halves
+      .flatMap((call) => fencedChunks(call.userPrompt))
+      .map((chunk) => /value V(\d\d)/.exec(chunk.text)?.[1])
+      .filter((token): token is string => token !== undefined)
+      .sort();
+    expect(covered).toEqual(["00", "01", "02", "03", "04", "05", "06", "07"]);
+
+    // All eight chunks are marked enriched, and each one carries its belief.
+    expect(enrichedEvidenceIds(engine, scopeId).sort()).toEqual([...evidenceIds].sort());
+    const facts = engine.listBeliefs(scopeId).filter((belief) => belief.kind === "fact");
+    for (let index = 0; index < 8; index += 1) {
+      const quote = `value V${String(index).padStart(2, "0")}`;
+      const belief = facts.find((candidate) => {
+        const quotes = candidate.metadata?.quotes;
+        return Array.isArray(quotes) && quotes.length === 1 && quotes[0] === quote;
+      });
+      expect(belief).toBeDefined();
+    }
+  }, 30_000);
+
+  test("bisection isolates one permanently broken chunk instead of failing its neighbours", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    const brokenIndex = 2;
+    const brokenMarker = "BROKEN-SENTINEL";
+    const contents = Array.from({ length: 4 }, (_, index) =>
+      index === brokenIndex
+        ? `${chunkText(index)} ${brokenMarker}`
+        : chunkText(index),
+    );
+    const evidenceIds = await recordChunks(
+      engine,
+      human,
+      scopeId,
+      contents,
+      "https://docs.example.com/bisect-broken.md",
+    );
+
+    // The model chokes on the one poisoned chunk in any multi-chunk call; every
+    // batch without it answers normally.
+    const llm = mockBisectLlm(({ userPrompt }) => {
+      const poisoned = fencedChunks(userPrompt).some((chunk) =>
+        chunk.text.includes(brokenMarker),
+      );
+      if (poisoned) throw TRUNCATION_ERROR;
+      return extractionPayloadFor(userPrompt);
+    });
+
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      profile: "fast",
+    }).run();
+
+    // Exactly one chunk failed — never the whole 4-chunk batch.
+    expect(result.failedChunks).toBe(1);
+    expect(result.processedChunks).toBe(3);
+
+    const brokenId = evidenceIds[brokenIndex]!;
+    const healthyIds = evidenceIds.filter((_, index) => index !== brokenIndex);
+    expect(enrichedEvidenceIds(engine, scopeId).sort()).toEqual([...healthyIds].sort());
+    expect(enrichedEvidenceIds(engine, scopeId)).not.toContain(brokenId);
+
+    // Bisection actually walked down to the single poisoned chunk.
+    const sizes = llm.calls
+      .filter((call) => call.systemPrompt === FAST_GRAPH_EXTRACT_SYSTEM_PROMPT)
+      .map((call) => fencedChunkCount(call.userPrompt));
+    expect(sizes).toContain(4);
+    expect(sizes).toContain(2);
+    expect(sizes).toContain(1);
+
+    // The three healthy chunks still carry their own beliefs.
+    const facts = engine.listBeliefs(scopeId).filter((belief) => belief.kind === "fact");
+    for (const index of [0, 1, 3]) {
+      const quote = `value V${String(index).padStart(2, "0")}`;
+      const belief = facts.find((candidate) => {
+        const quotes = candidate.metadata?.quotes;
+        return Array.isArray(quotes) && quotes.length === 1 && quotes[0] === quote;
+      });
+      expect(belief).toBeDefined();
+    }
   }, 30_000);
 });

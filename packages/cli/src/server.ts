@@ -5141,23 +5141,34 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
       job.progress = progress;
     },
   });
-  void worker
-    .run()
-    .then((result) => {
-      job.progress = result;
-      // An aborted run resolves with its partial progress; the operator's
-      // cancellation must stay the reported outcome.
-      if (!job.abortRequested) job.status = "completed";
-    })
-    .catch((error: unknown) => {
-      if (!job.abortRequested) {
-        job.status = "failed";
-        job.error = error instanceof Error ? error.message : String(error);
-      }
-    })
-    .finally(() => {
-      job.finishedAt = Date.now();
-    });
+  // Defer the run by one macrotask so the HTTP `202` can be flushed to the
+  // socket first: `worker.run()` starts with a *synchronous* SQLite scan
+  // (`extractPhase` walks every evidence row in the scope), which on a large
+  // store would otherwise be paid inside the request handler and turn a
+  // `202 Accepted` into a multi-second call. The job is already registered
+  // above, so the lock and status surfaces behave exactly as before.
+  setTimeout(() => {
+    // An abort can land while the timer is still queued: never start a run the
+    // operator already cancelled (`cancelEnrichJob` settles the job itself).
+    if (job.controller.signal.aborted) return;
+    void worker
+      .run()
+      .then((result) => {
+        job.progress = result;
+        // An aborted run resolves with its partial progress; the operator's
+        // cancellation must stay the reported outcome.
+        if (!job.abortRequested) job.status = "completed";
+      })
+      .catch((error: unknown) => {
+        if (!job.abortRequested) {
+          job.status = "failed";
+          job.error = error instanceof Error ? error.message : String(error);
+        }
+      })
+      .finally(() => {
+        job.finishedAt = Date.now();
+      });
+  }, 0);
 
   return {
     status: 202,
@@ -5512,34 +5523,40 @@ function startReembed(payload: JsonObject, ctx: CortexHttpContext): StartedJobBo
   };
   rememberBackgroundJob(REEMBED_JOBS, job);
 
-  void reembedScopeVectors({
-    gateway: ctx.engine.writeGateway,
-    embedder: ctx.engine.embedder,
-    scopeId,
-    resolveEvidenceContent: (id, raw) => raw ?? ctx.engine.getEvidence(id)?.content ?? null,
-    concurrency,
-    batchSize,
-    force,
-    signal: job.controller.signal,
-    onProgress: (progress) => {
-      job.progress = progress;
-    },
-  })
-    .then((progress) => {
-      job.progress = progress;
-      // An aborted backfill resolves with its partial progress; the operator's
-      // cancellation must stay the reported outcome.
-      if (!job.abortRequested) job.status = "completed";
+  // Same macrotask deferral as enrichment: `reembedScopeVectors` scans every
+  // evidence row of the scope synchronously before its first `await`, so the
+  // `202` must reach the socket first to keep `POST /v1/reembed` fast.
+  setTimeout(() => {
+    if (job.controller.signal.aborted) return;
+    void reembedScopeVectors({
+      gateway: ctx.engine.writeGateway,
+      embedder: ctx.engine.embedder,
+      scopeId,
+      resolveEvidenceContent: (id, raw) => raw ?? ctx.engine.getEvidence(id)?.content ?? null,
+      concurrency,
+      batchSize,
+      force,
+      signal: job.controller.signal,
+      onProgress: (progress) => {
+        job.progress = progress;
+      },
     })
-    .catch((error: unknown) => {
-      if (!job.abortRequested) {
-        job.status = "failed";
-        job.error = error instanceof Error ? error.message : String(error);
-      }
-    })
-    .finally(() => {
-      job.finishedAt = Date.now();
-    });
+      .then((progress) => {
+        job.progress = progress;
+        // An aborted backfill resolves with its partial progress; the operator's
+        // cancellation must stay the reported outcome.
+        if (!job.abortRequested) job.status = "completed";
+      })
+      .catch((error: unknown) => {
+        if (!job.abortRequested) {
+          job.status = "failed";
+          job.error = error instanceof Error ? error.message : String(error);
+        }
+      })
+      .finally(() => {
+        job.finishedAt = Date.now();
+      });
+  }, 0);
 
   return {
     status: 202,

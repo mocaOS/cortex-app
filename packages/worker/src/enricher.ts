@@ -1301,16 +1301,33 @@ export class GraphEnrichmentWorker {
 
     let payload: Record<string, unknown>;
     try {
+      // A twelve-chunk fast batch asks for far more JSON than a 2k-token cap
+      // allows; the completion was then truncated mid-object and parsed as a
+      // hard failure for *every* chunk in the batch. Large batches get the
+      // wider budget, small ones keep the historical one.
+      const maxOutputTokens = batch.chunks.length > 4 ? 4_096 : 2_048;
       const completion = await this.llm.completeJson(
         this.extractSystemPrompt(),
         userPrompt,
-        2_048,
+        maxOutputTokens,
       );
       this.progress.inputTokens += completion.usage.inputTokens;
       this.progress.outputTokens += completion.usage.outputTokens;
       payload = asRecord(completion.json) ?? {};
     } catch {
-      this.completeFailedBatch(batch);
+      // A truncated or unparseable answer is a *batch* failure, not proof that
+      // every chunk in it is unextractable: one oversized call must not poison
+      // eleven healthy neighbours. Split the batch and retry the halves — only
+      // a single chunk (or a single document window) that still fails is
+      // booked as failed, so `failedChunks` is never double-counted.
+      const halves = this.bisectFailedBatch(batch);
+      if (halves === undefined) {
+        this.completeFailedBatch(batch);
+        return;
+      }
+      await this.extractBatch(halves[0]);
+      if (this.cancelled()) return;
+      await this.extractBatch(halves[1]);
       return;
     }
 
@@ -1923,6 +1940,28 @@ export class GraphEnrichmentWorker {
     this.progress.relationsUpserted += totals.relations;
     this.progress.beliefsAsserted += totals.beliefs;
     this.emit();
+  }
+
+  /**
+   * Splits a failed multi-chunk batch into two recursive retries.
+   *
+   * Returns `undefined` when the batch cannot be bisected: a single-document
+   * window carries its own prompt/window bookkeeping (`batch.evidence`) and a
+   * one-chunk batch has nothing left to isolate, so both are booked as a hard
+   * failure by the caller. A cancelled run also stops splitting — the halves
+   * would never be attempted.
+   */
+  private bisectFailedBatch(
+    batch: ExtractionBatch,
+  ): [ExtractionBatch, ExtractionBatch] | undefined {
+    if (batch.evidence !== undefined) return undefined;
+    if (batch.chunks.length <= 1) return undefined;
+    if (this.cancelled()) return undefined;
+    const mid = Math.floor(batch.chunks.length / 2);
+    return [
+      { ...batch, key: `${batch.key}\u0000bisect:0`, chunks: batch.chunks.slice(0, mid) },
+      { ...batch, key: `${batch.key}\u0000bisect:1`, chunks: batch.chunks.slice(mid) },
+    ];
   }
 
   /** Bookkeeping when a batch (or one of its windows) failed. */

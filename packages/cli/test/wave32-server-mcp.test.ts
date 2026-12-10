@@ -309,6 +309,195 @@ describe("wave32 abortable background jobs", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Background job hand-off latency
+// ---------------------------------------------------------------------------
+
+/**
+ * Holds the macrotask that `POST /v1/enrich` / `POST /v1/reembed` use to hand
+ * the run to the event loop, so a test can observe the HTTP answer *before* the
+ * worker executes. Only timers scheduled from `startEnrichment`/`startReembed`
+ * are held (their stack frame is the fingerprint); every other timer — fetch
+ * internals, polling, abort idempotency — keeps running normally.
+ */
+function holdDeferredJobStarts(): {
+  held: Array<() => void>;
+  release: () => void;
+  restore: () => void;
+} {
+  const realSetTimeout = globalThis.setTimeout;
+  const held: Array<() => void> = [];
+  globalThis.setTimeout = ((
+    handler: ((...a: unknown[]) => void) | string,
+    timeout?: number,
+    ...args: unknown[]
+  ): unknown => {
+    const stack = new Error().stack ?? "";
+    if (stack.includes("startEnrichment") || stack.includes("startReembed")) {
+      held.push(() => {
+        if (typeof handler === "function") (handler as (...a: unknown[]) => void)(...args);
+      });
+      return 0;
+    }
+    return (realSetTimeout as (...a: unknown[]) => unknown)(handler, timeout, ...args);
+  }) as typeof setTimeout;
+  return {
+    held,
+    release: () => {
+      for (const start of held.splice(0)) start();
+    },
+    restore: () => {
+      globalThis.setTimeout = realSetTimeout;
+    },
+  };
+}
+
+async function waitFor(condition: () => boolean, label: string, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+describe("wave32 background job hand-off", () => {
+  test("POST /v1/enrich answers 202 before the worker executes", async () => {
+    let llmCalls = 0;
+    const runtime = await startServer({
+      // Never answers, so the job stays observably running after it starts.
+      compilerLlm: {
+        model: "wave32-hand-off",
+        endpointLabel: "test:wave32-hand-off",
+        completeJson: () => {
+          llmCalls += 1;
+          return new Promise<never>(() => undefined);
+        },
+      },
+    });
+    const scopeId = newScope(runtime.engine, runtime.signer, "scope:w32-hand-off", "hand-off enrich");
+    await runtime.engine.recordEvidence(
+      {
+        scopeId,
+        content:
+          "The Apollo guidance computer ran at 2.048 MHz and used 36K words of rope-core memory in 1969.",
+        sourceUri: "https://example.test/apollo/guidance",
+      },
+      runtime.signer,
+    );
+
+    const gate = holdDeferredJobStarts();
+    let started: { status: number; json: Json };
+    try {
+      started = await call(runtime.url, "POST", "/v1/enrich", { scope: scopeId });
+      expect(started.status).toBe(202);
+      expect(started.json["status"]).toBe("running");
+      // The regression: `worker.run()` (and with it the synchronous evidence
+      // scan plus the first LLM call) ran *inside* the request handler, so the
+      // 202 only arrived after the whole scan. It must not have run yet.
+      expect(llmCalls).toBe(0);
+      const status = await call(runtime.url, "GET", `/v1/enrich/status?scope=${scopeId}`);
+      expect(status.json["status"]).toBe("running");
+      expect(status.json["progress"] ?? null).toBeNull();
+    } finally {
+      gate.restore();
+    }
+    expect(gate.held.length).toBe(1);
+
+    // Releasing the deferred hand-off starts the worker exactly once.
+    gate.release();
+    await waitFor(() => llmCalls > 0, "the enrichment worker to call the LLM");
+    expect(llmCalls).toBeGreaterThan(0);
+
+    const aborted = await call(runtime.url, "POST", "/v1/enrich/abort", { scope: scopeId });
+    expect(aborted.json["aborted"]).toBe(true);
+  });
+
+  test("an abort that lands before the deferred start never runs the worker", async () => {
+    let llmCalls = 0;
+    const runtime = await startServer({
+      compilerLlm: {
+        model: "wave32-hand-off-abort",
+        endpointLabel: "test:wave32-hand-off-abort",
+        completeJson: () => {
+          llmCalls += 1;
+          return new Promise<never>(() => undefined);
+        },
+      },
+    });
+    const scopeId = newScope(
+      runtime.engine,
+      runtime.signer,
+      "scope:w32-hand-off-abort",
+      "hand-off abort",
+    );
+    await runtime.engine.recordEvidence(
+      { scopeId, content: "The Saturn V first stage burned RP-1 and liquid oxygen." },
+      runtime.signer,
+    );
+
+    const gate = holdDeferredJobStarts();
+    let jobId: string;
+    try {
+      const started = await call(runtime.url, "POST", "/v1/enrich", { scope: scopeId });
+      expect(started.status).toBe(202);
+      jobId = started.json["jobId"] as string;
+      // Cancel while the run is still queued: the deferred start must notice the
+      // aborted signal instead of firing a worker for a cancelled job.
+      const aborted = await call(runtime.url, "POST", "/v1/enrich/abort", { jobId });
+      expect(aborted.json["aborted"]).toBe(true);
+    } finally {
+      gate.restore();
+    }
+    expect(gate.held.length).toBe(1);
+    gate.release();
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(llmCalls).toBe(0);
+    const status = await call(runtime.url, "GET", `/v1/enrich/status?jobId=${jobId}`);
+    expect(status.json["status"]).toBe("cancelled");
+    expect(status.json["progress"] ?? null).toBeNull();
+  });
+
+  test("POST /v1/reembed answers 202 before the backfill scans the scope", async () => {
+    const base = new DeterministicMultilingualEmbedder();
+    let batchCalls = 0;
+    const embedder: Embedder = {
+      id: base.id,
+      dim: base.dim,
+      embed: (text: string) => base.embed(text),
+      embedBatch: (texts: string[]) => {
+        batchCalls += 1;
+        return new Promise<Float32Array[]>(() => undefined);
+      },
+    };
+    const runtime = await startServerWithEngine(new CortexEngine({ embedder }));
+    const scopeId = newScope(runtime.engine, runtime.signer, "scope:w32-hand-off-reembed", "hand-off reembed");
+    await runtime.engine.recordEvidence(
+      { scopeId, content: "The Saturn V first stage burned RP-1 and liquid oxygen for 168 seconds." },
+      runtime.signer,
+    );
+
+    const gate = holdDeferredJobStarts();
+    let jobId: string;
+    try {
+      const started = await call(runtime.url, "POST", "/v1/reembed", { scope: scopeId, force: true });
+      expect(started.status).toBe(202);
+      expect(started.json["status"]).toBe("running");
+      jobId = started.json["jobId"] as string;
+      expect(batchCalls).toBe(0);
+    } finally {
+      gate.restore();
+    }
+    expect(gate.held.length).toBe(1);
+
+    gate.release();
+    await waitFor(() => batchCalls > 0, "the reembed backfill to embed a batch");
+
+    const aborted = await call(runtime.url, "POST", "/v1/reembed/abort", { jobId });
+    expect(aborted.json["aborted"]).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Signed deletion certificates
 // ---------------------------------------------------------------------------
 
