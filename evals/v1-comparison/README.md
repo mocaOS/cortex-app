@@ -75,6 +75,10 @@ v1's Phase B ran on MuSiQue, BEIR and governance only; the other three suites ra
 
 **Result:** v2 wins 4/6 suites, ties 1, loses 1. The launch snapshot may flip the remaining rows; the table will say so.
 
+### BEIR-quick diagnostic
+
+v1's one remaining lead is BEIR `quick` (78.77 vs 75.03 over **four** queries). The gap is one rank on two citation-style labels (`q:sf:13`, `q:sf:36`); v2's reranker helps overall (0.6754 → 0.7503), and query-prefix / fusion-weight / ablation experiments did not close it. Read [`DIAGNOSTICS.md`](DIAGNOSTICS.md) before treating this as a single-hop architecture gap; the decisive check is BEIR `standard` (60 queries).
+
 ## 2. The 60-query bilingual institutional benchmark
 
 Same corpus, same 60 queries, same expectations and the same mechanical judge as the committed v2 live report. v1 rows are frozen; v2 rows come from the latest snapshot.

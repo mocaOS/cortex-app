@@ -258,7 +258,14 @@ node apps/skills-portal/scripts/build-manifest.mjs --check
   v2 full **95.0%**, with contradiction, poison and abstention slices flipping 0% → 100%.
 - Head-to-head against v1's best arm: **4 wins, 1 tie, 1 loss** (BEIR quick). The README's
   snapshot table is the publication gate; “v2 wins everything” is claimed only when every
-  row flips to v2 at `standard` scale.
+  row flips to v2 at the same scale; a `standard` v1 baseline is the upgrade path.
+- BEIR `quick` diagnostic in `DIAGNOSTICS.md`: v1's lead is one rank on two citation-style
+  labels (`q:sf:13`, `q:sf:36`) across four queries; v2 rerank helps overall (0.6754 →
+  0.7503), and query-prefix / fusion-weight / ablation experiments did not close it. The
+  decisive check is BEIR `standard` (60 queries), not the quick slice.
+- External harness snapshot: `~/.local/state/agent-orchestration/cortex-v1-bench/` (durable;
+  `/tmp/opencode/v1-ladder` is ephemeral). It carries the v1 runner, live arm, rerank shim,
+  diagnostics and raw result JSONs; the v2 branch carries only the proof.
 - Limits recorded in the proof: `quick` scale, one run per configuration, LongMemEval not run
   on v1, v1 live arms used per-chunk relationships only. Publish v1 and v2 at the same scale;
-  a `standard` v1 baseline is the upgrade path, never a mixed-scale headline.
+  never a mixed-scale headline.

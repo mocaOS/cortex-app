@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "generatedAt": "2026-12-10T09:10:50",
+  "generatedAt": "2026-12-10T09:18:01",
   "status": "first pass: quick scale, single run, directional; v1 frozen, v2 replaceable",
   "policy": {
     "v1Baseline": "Frozen at ced8620 (v1.2.1). Never edit these values when refreshing v2.",
@@ -6856,6 +6856,57 @@
         "poisoning_injection": "0/10",
         "forgetting_abstention": "0/10"
       }
+    }
+  },
+  "diagnostics": {
+    "beirQuick": {
+      "document": "DIAGNOSTICS.md",
+      "v1SearchNdcg": 0.7877,
+      "v2TierDNdcg": 0.7503,
+      "v2NoRerankNdcg": 0.6754,
+      "v2RawRerankNdcg": 0.7317,
+      "goldRanks": {
+        "q:sf:5": {
+          "v1": 1,
+          "v2": 1
+        },
+        "q:sf:13": {
+          "v1": 3,
+          "v2": 4,
+          "v2NoRerank": 3
+        },
+        "q:sf:36": {
+          "v1": [
+            2,
+            4
+          ],
+          "v2": [
+            3,
+            4
+          ]
+        },
+        "q:sf:49": {
+          "v1": 1,
+          "v2": 1,
+          "v2NoRerank": 2
+        }
+      },
+      "conclusion": "Four-query slice; v1's edge is one rank on two citation-style labels (q:sf:13, q:sf:36). v2's reranker helps overall (0.6754 -> 0.7503). Not evidence of a broad single-hop gap; re-run BEIR standard before tuning.",
+      "ruledOut": [
+        "rerank on/off: rerank helps",
+        "query embedding prefix: no effect",
+        "rerank instruction prefix: v2 already uses the better one",
+        "fusion weights FTS 2->0.3 / PPR 1.4->0.2: no change",
+        "convexFusion=false: worse",
+        "fairPacking=false / propositionLift=false: no change"
+      ],
+      "hypotheses": [
+        "citation-label vs semantic ranking on SciFact",
+        "FTS5 Porter BM25 vs Neo4j Lucene analyzer differences",
+        "chunking / vector-index differences",
+        "calibrate rerank fusion with a pre-rerank rank blend",
+        "re-run BEIR standard (60 queries) before tuning"
+      ]
     }
   }
 }
