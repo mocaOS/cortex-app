@@ -3373,7 +3373,11 @@ async function runSourcesAction(request: SourcesActionRequest): Promise<JsonObje
         } catch {
           /* promotion is derived; the evidence commit already succeeded */
         }
-        maybeAutoEnrich(ctx, source.scopeId);
+      }
+      // Wave 33 (perf): a no-op sync starts zero enrichment work, and an
+      // incremental one targets exactly the documents it replaced.
+      if (result.changedSourceUris.length > 0) {
+        maybeAutoEnrich(ctx, source.scopeId, result.changedSourceUris);
       }
       return { success: true, action, result, source: runtime.store.get(sourceId) };
     } catch (error) {
@@ -5837,18 +5841,44 @@ function reembedStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
   };
 }
 
+/** Changed documents one incremental connector sync may target in one run. */
+const MAX_SCOPED_AUTO_ENRICH_URIS = 200;
+
 /**
  * Fire-and-forget enrichment after ingest commits. Enabled only when the
  * operator turned on `CORTEX_AUTO_ENRICH` (the `llmIngestion.autoEnrich`
  * light) and an LLM is actually configured. Never blocks or fails ingest.
+ *
+ * Wave 33 (perf): an incremental connector sync passes the `sourceUris` it
+ * actually changed, so the run enriches those documents only instead of
+ * rescanning a whole 68k-chunk scope. Zero changed documents means zero work
+ * (the caller skips the call entirely). An over-wide list falls back to the
+ * historical full-scope run, exactly like a call with no `sourceUris` at all.
  */
-function maybeAutoEnrich(ctx: CortexHttpContext, scopeId: string): void {
+function maybeAutoEnrich(
+  ctx: CortexHttpContext,
+  scopeId: string,
+  sourceUris?: readonly string[],
+): void {
   try {
     const capabilities = deriveCapabilities(ctx);
     if (capabilities.llmIngestion.autoEnrich !== true) return;
     if (!enrichmentLlm(ctx)) return;
     if (activeEnrichJob(scopeId)) return;
-    startEnrichment({ scope: scopeId, concurrency: capabilities.llmIngestion.concurrency }, ctx);
+    const targeted =
+      sourceUris !== undefined &&
+      sourceUris.length > 0 &&
+      sourceUris.length <= MAX_SCOPED_AUTO_ENRICH_URIS
+        ? [...sourceUris]
+        : undefined;
+    startEnrichment(
+      {
+        scope: scopeId,
+        concurrency: capabilities.llmIngestion.concurrency,
+        ...(targeted !== undefined ? { sourceUris: targeted } : {}),
+      },
+      ctx,
+    );
   } catch {
     /* derived background work must never break the completed ingest */
   }
@@ -7064,7 +7094,11 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
           } catch {
             /* promotion is derived; the evidence commit already succeeded */
           }
-          maybeAutoEnrich(ctx, source.scopeId);
+        }
+        // Wave 33 (perf): target exactly the documents this sync changed; a
+        // no-op sync enriches nothing at all.
+        if (result.changedSourceUris.length > 0) {
+          maybeAutoEnrich(ctx, source.scopeId, result.changedSourceUris);
         }
         return jsonResponse({
           success: true,
@@ -7855,7 +7889,11 @@ export function createCortexHttpServer(
             } catch {
               /* promotion is derived; the evidence commit already succeeded */
             }
-            maybeAutoEnrich(ctx, source.scopeId);
+          }
+          // Wave 33 (perf): scheduled incremental syncs enrich only what they
+          // changed; a no-op tick schedules zero enrichment work.
+          if (result.changedSourceUris.length > 0) {
+            maybeAutoEnrich(ctx, source.scopeId, result.changedSourceUris);
           }
         } catch {
           /* status + scrubbed error live on the source row */

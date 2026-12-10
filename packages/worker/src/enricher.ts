@@ -58,6 +58,7 @@ import {
   buildEntitySynonymEdges,
   buildSemanticGainBatch,
   buildSemanticGainPrompt,
+  buildSurfaceResolutionIndex,
   bytesToFloat32,
   compileSubjectMentions,
   cosineFloat32,
@@ -104,6 +105,7 @@ import {
   type ResolvedMention,
   type ScopeOntology,
   type SemanticGainEdgeDraft,
+  type SurfaceResolutionIndex,
   type SystemOneDecisionsClient,
 } from "@mocaos/cortex-core";
 
@@ -310,6 +312,24 @@ const MAX_RESOLUTION_ENTITIES = 5_000;
 const MAX_RESOLUTION_EMBEDDINGS = 1_000;
 /** Ids per `IN (...)` list, keeping SQLite's parameter count far below its cap. */
 const SQL_IN_CHUNK = 400;
+/** Merger pairs applied inside one micro-transaction before yielding. */
+const CONSOLIDATION_BATCH = 100;
+/** Upper bound on how long Phase 2 may hold the event loop before yielding. */
+const PHASE_YIELD_INTERVAL_MS = 15;
+
+/**
+ * The one cooperative yield used by every batched Phase 2 pass.
+ *
+ * `setImmediate` hands control back to the libuv check phase, so the HTTP
+ * handlers of `/health`, `/ui` and `/v1/recall` run between two batches instead
+ * of waiting for a 68k-chunk scope's retirement scan to finish.
+ */
+function yieldEventLoop(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+}
+
 /** Hard ceiling on ambiguous pairs adjudicated by the decision client per run. */
 const MAX_DECISION_TRIAGE_PAIRS = 64;
 /** Ambiguous pairs buffered before triage (bounded: resolution runs per level). */
@@ -320,6 +340,41 @@ const DECISION_SAME_ENTITY_THRESHOLD = 0.75;
 const SAME_ENTITY_QUESTION_ID = "same_entity";
 /** Entities upserted from one detail pass (a compact, value-focused payload). */
 const MAX_DETAIL_ENTITIES = 32;
+
+/**
+ * The orphan probe of {@link GraphEnrichmentWorker.retireAutoScaffoldingPhase}:
+ * `kind = 'auto'` scaffolding entities that are left with no relation in either
+ * direction and no *non-auto* `entity_links` row.
+ *
+ * Wave 33 (perf): the two relation directions are **separate** `NOT EXISTS`
+ * clauses, so each one is a covering index seek on
+ * `idx_relations_scope_from` / `idx_relations_scope_to`, and the
+ * `entity_links` probe seeks `idx_entity_links_scope_entity`. Written as one
+ * `r.from_entity_id = e.id OR r.to_entity_id = e.id` predicate, SQLite falls
+ * back to a full `relations` scan *per candidate entity* — the
+ * 92,000-entities × 500,000-relations Phase 2 freeze observed on the live
+ * corpus.
+ *
+ * Exported so the EXPLAIN QUERY PLAN regression test pins the shipped SQL and
+ * never a copy of it.
+ */
+export const RETIRED_ORPHAN_ENTITY_QUERY = `SELECT e.id AS id FROM entities e
+   WHERE e.scope_id = ? AND e.kind = 'auto'
+     AND e.id LIKE 'ent\\_auto\\_%' ESCAPE '\\'
+     AND NOT EXISTS (
+       SELECT 1 FROM relations r
+       WHERE r.scope_id = e.scope_id AND r.from_entity_id = e.id
+     )
+     AND NOT EXISTS (
+       SELECT 1 FROM relations r
+       WHERE r.scope_id = e.scope_id AND r.to_entity_id = e.id
+     )
+     AND NOT EXISTS (
+       SELECT 1 FROM entity_links l
+       WHERE l.scope_id = e.scope_id AND l.entity_id = e.id
+         AND l.id NOT LIKE 'el\\_auto\\_%' ESCAPE '\\'
+     )
+   ORDER BY e.id ASC LIMIT ?`;
 
 /**
  * System prompt of the SG²RAG semantic-gain assessor (Wave 28 L6).
@@ -568,6 +623,10 @@ export function ensureGraphEnrichmentSchema(db: DatabaseHandle): void {
       UNIQUE(scope_id, from_entity_id, to_entity_id, predicate)
     );
     CREATE INDEX IF NOT EXISTS idx_relations_scope_from ON relations(scope_id, from_entity_id);
+    -- Wave 33 (perf): the reverse endpoint. Without it the orphan probe in
+    -- retireAutoScaffoldingPhase() had to scan the relations table for every
+    -- scaffolding entity of a 92k-entity scope.
+    CREATE INDEX IF NOT EXISTS idx_relations_scope_to ON relations(scope_id, to_entity_id);
 
     CREATE TABLE IF NOT EXISTS entity_links (
       id TEXT PRIMARY KEY,
@@ -581,6 +640,9 @@ export function ensureGraphEnrichmentSchema(db: DatabaseHandle): void {
     );
     CREATE INDEX IF NOT EXISTS idx_entity_links_subject ON entity_links(subject_type, subject_id);
     CREATE INDEX IF NOT EXISTS idx_entity_links_entity ON entity_links(entity_id);
+    -- Wave 33 (perf): the scope-leading probe the retirement pass seeks per
+    -- candidate entity instead of scanning every link of the scope.
+    CREATE INDEX IF NOT EXISTS idx_entity_links_scope_entity ON entity_links(scope_id, entity_id);
 
     CREATE TABLE IF NOT EXISTS entity_aliases (
       scope_id TEXT NOT NULL,
@@ -921,6 +983,13 @@ interface CorefScope {
   byId: Map<string, KnownEntity>;
   /** Entity kind per id: the type gate that keeps `He` out of an org. */
   kinds: Map<string, string>;
+  /**
+   * Wave 33 (perf): the O(1) surface-resolution index built **once** for this
+   * entity universe + alias table (see `buildSurfaceResolutionIndex`), reused
+   * by every chunk of every batch instead of rebuilding the cascade per
+   * document. Absent on an empty scope.
+   */
+  index?: SurfaceResolutionIndex;
 }
 
 /** One entity-scoped claim key accepted for write time. */
@@ -1150,7 +1219,7 @@ export class GraphEnrichmentWorker {
       if (this.cancelled()) return this.finish("cancelled");
       // Wave 32: once Tier D typed entities/relations exist in the scope, the
       // stale Tier A (`ent_auto_*` / `co_occurs`) scaffolding is retired.
-      this.retireAutoScaffoldingPhase();
+      await this.retireAutoScaffoldingPhase();
       if (this.cancelled()) return this.finish("cancelled");
       await this.vectorizeGraphPhase();
       if (this.cancelled()) return this.finish("cancelled");
@@ -1822,7 +1891,10 @@ export class GraphEnrichmentWorker {
    * Loads the scope's curated entity universe once per run (Wave 28 L7).
    *
    * Bounded and fail-open: subject-mention compilation is pure string work, so
-   * the only cost is these two indexed reads.
+   * the only cost is these two indexed reads. Wave 33 (perf): the O(1)
+   * `SurfaceResolutionIndex` is built exactly once here and reused by every
+   * chunk of the run — building it per chunk was the 15,589 ms `corefPreamble`
+   * of a 12-chunk batch on the live corpus.
    */
   private loadCorefScope(): CorefScope {
     const scope: CorefScope = {
@@ -1881,6 +1953,13 @@ export class GraphEnrichmentWorker {
     } catch {
       // Alias table absent: no aliases, still no failure.
     }
+    if (scope.entities.length > 0) {
+      try {
+        scope.index = buildSurfaceResolutionIndex(scope.entities, scope.aliases);
+      } catch {
+        // Index build is an optimisation: extraction still grounds linearly.
+      }
+    }
     return scope;
   }
 
@@ -1918,21 +1997,58 @@ export class GraphEnrichmentWorker {
    * `compileSubjectMentions` + `resolveCoref` run on the exact window text the
    * model is about to read; only `resolved` bindings survive, so an ambiguous
    * "John met David. He left." contributes nothing instead of a guess.
+   *
+   * Wave 33 (perf): exactly **one** `SurfaceResolutionIndex` serves the whole
+   * batch. When the batch's auto-entity universe adds nothing to the curated
+   * scope (every scope with `>= MAX_COREF_ENTITIES` curated entities, i.e. the
+   * live corpus), the index built once per run is passed straight through; when
+   * a chunk does add auto names, one extended universe — and therefore one
+   * index — is built per batch instead of per chunk.
    */
   private corefPreamble(prompts: readonly string[], batch: ExtractionBatch): string {
-    if (this.corefScope.entities.length === 0) return "";
+    const curated = this.corefScope.entities;
+    if (curated.length === 0) return "";
     const resolved: ResolvedMention[] = [];
     try {
+      const universes: KnownEntity[][] = [];
+      let pureUniverse = true;
+      for (const prompt of prompts) {
+        const text = prompt ?? "";
+        if (text.trim().length < 2) {
+          universes.push([]);
+          continue;
+        }
+        const entities = this.corefEntityUniverse(text);
+        universes.push(entities);
+        if (entities.length > curated.length) pureUniverse = false;
+      }
+      let batchEntities: KnownEntity[] | undefined;
+      let batchIndex: SurfaceResolutionIndex | undefined;
+      if (!pureUniverse) {
+        const merged: KnownEntity[] = [...curated];
+        const seen = new Set(merged.map((entity) => entity.id));
+        for (const entities of universes) {
+          for (const entity of entities) {
+            if (seen.has(entity.id)) continue;
+            seen.add(entity.id);
+            merged.push(entity);
+          }
+        }
+        batchEntities = merged;
+        batchIndex = buildSurfaceResolutionIndex(merged, this.corefScope.aliases);
+      }
       for (let index = 0; index < prompts.length; index += 1) {
         const text = prompts[index] ?? "";
-        if (text.trim().length < 2) continue;
-        const entities = this.corefEntityUniverse(text);
-        if (entities.length === 0) continue;
+        const universe = universes[index] ?? [];
+        if (universe.length === 0) continue;
+        const entities = batchEntities ?? universe;
+        const surfaceIndex = batchIndex ?? this.corefScope.index;
         const evidenceId = batch.chunks[index]?.id;
         const mentions = compileSubjectMentions({
           text,
           entities,
           aliases: this.corefScope.aliases,
+          ...(surfaceIndex !== undefined ? { index: surfaceIndex } : {}),
           ...(evidenceId !== undefined ? { evidenceId } : {}),
         });
         if (mentions.length === 0) continue;
@@ -2705,7 +2821,7 @@ export class GraphEnrichmentWorker {
 
   private async consolidatePhase(): Promise<void> {
     this.emit("consolidating");
-    let merged = this.consolidateAliasJoins();
+    let merged = await this.consolidateAliasJoins();
     if (merged > 0) this.progress.aliasesMerged += merged;
     try {
       // Wave 31: deterministic 3-way blocking + MinHash/LSH resolution runs
@@ -2775,121 +2891,146 @@ export class GraphEnrichmentWorker {
    * Guarantees: `ent_llm_*` and curated entities are never touched, typed
    * relations are never touched, and no evidence or belief write happens here —
    * the graph cleanup runs directly against the scaffolding rows only.
+   *
+   * Wave 33 (perf): the pass is `async` and never holds one transaction across
+   * the whole scaffolding layer. Every `SQL_IN_CHUNK` batch of relation and
+   * entity deletes runs inside its own micro-transaction and the event loop is
+   * yielded between batches (abort checked first), so `/health`, `/ui` and
+   * `/v1/recall` keep answering while a 500k-edge corpus is retired. The orphan
+   * probe itself is {@link RETIRED_ORPHAN_ENTITY_QUERY}: two separate indexed
+   * `NOT EXISTS` clauses instead of one `OR`, which is what keeps the pass O(1)
+   * per candidate entity on a 92k-entity scope.
    */
-  private retireAutoScaffoldingPhase(): void {
+  private async retireAutoScaffoldingPhase(): Promise<void> {
     if (!this.retireAutoScaffolding) return;
     if (!this.hasTypedLlmKnowledge()) return;
     let retiredRelations = 0;
     let retiredEntities = 0;
     try {
-      this.engine.db.transaction(() => {
-        const autoRows = this.engine.db
-          .prepare(
-            `SELECT id FROM entities
-             WHERE scope_id = ? AND kind = 'auto'`,
-          )
-          .all<{ id: string }>(this.scopeId);
-        if (autoRows.length === 0) return;
-        /** Tier A endpoints: `kind = 'auto'` is the derived-scaffolding marker. */
-        const autoIds = new Set(autoRows.map((row) => row.id));
+      const autoRows = this.engine.db
+        .prepare(
+          `SELECT id FROM entities
+           WHERE scope_id = ? AND kind = 'auto'`,
+        )
+        .all<{ id: string }>(this.scopeId);
+      if (autoRows.length === 0) return;
+      /** Tier A endpoints: `kind = 'auto'` is the derived-scaffolding marker. */
+      const autoIds = new Set(autoRows.map((row) => row.id));
 
-        // Documents already covered by a typed LLM relation: a co-occurrence
-        // edge between an auto entity and a typed one is redundant there.
-        const typedCoverage = new Set<string>();
-        const typedRows = this.engine.db
-          .prepare(
-            `SELECT source_evidence_ids_json FROM relations
-             WHERE scope_id = ? AND LOWER(predicate) <> 'co_occurs'
-               AND (from_entity_id LIKE 'ent\\_llm\\_%' ESCAPE '\\'
-                 OR to_entity_id LIKE 'ent\\_llm\\_%' ESCAPE '\\')`,
-          )
-          .all<{ source_evidence_ids_json: string | null }>(this.scopeId);
-        for (const row of typedRows) {
-          for (const id of parseStringArray(row.source_evidence_ids_json, MAX_SOURCE_IDS)) {
-            typedCoverage.add(id);
-          }
+      // Documents already covered by a typed LLM relation: a co-occurrence
+      // edge between an auto entity and a typed one is redundant there.
+      const typedCoverage = new Set<string>();
+      const typedRows = this.engine.db
+        .prepare(
+          `SELECT source_evidence_ids_json FROM relations
+           WHERE scope_id = ? AND LOWER(predicate) <> 'co_occurs'
+             AND (from_entity_id LIKE 'ent\\_llm\\_%' ESCAPE '\\'
+               OR to_entity_id LIKE 'ent\\_llm\\_%' ESCAPE '\\')`,
+        )
+        .all<{ source_evidence_ids_json: string | null }>(this.scopeId);
+      for (const row of typedRows) {
+        for (const id of parseStringArray(row.source_evidence_ids_json, MAX_SOURCE_IDS)) {
+          typedCoverage.add(id);
         }
+      }
 
-        const scaffoldRelations = this.engine.db
-          .prepare(
-            `SELECT id, from_entity_id, to_entity_id, source_evidence_ids_json
-             FROM relations
-             WHERE scope_id = ? AND LOWER(predicate) = 'co_occurs'
-             ORDER BY id ASC`,
-          )
-          .all<{
-            id: string;
-            from_entity_id: string;
-            to_entity_id: string;
-            source_evidence_ids_json: string | null;
-          }>(this.scopeId);
-        const deleteRelation = this.engine.db.prepare("DELETE FROM relations WHERE id = ?");
-        for (const relation of scaffoldRelations) {
-          const fromAuto = autoIds.has(relation.from_entity_id);
-          const toAuto = autoIds.has(relation.to_entity_id);
-          let stale = fromAuto && toAuto;
-          if (!stale && (fromAuto || toAuto) && typedCoverage.size > 0) {
-            const evidenceIds = parseStringArray(
-              relation.source_evidence_ids_json,
-              MAX_SOURCE_IDS,
-            );
-            stale = evidenceIds.length > 0 && evidenceIds.every((id) => typedCoverage.has(id));
-          }
-          if (!stale) continue;
-          const result = deleteRelation.run(relation.id);
-          retiredRelations += Number(result.changes);
+      const scaffoldRelations = this.engine.db
+        .prepare(
+          `SELECT id, from_entity_id, to_entity_id, source_evidence_ids_json
+           FROM relations
+           WHERE scope_id = ? AND LOWER(predicate) = 'co_occurs'
+           ORDER BY id ASC`,
+        )
+        .all<{
+          id: string;
+          from_entity_id: string;
+          to_entity_id: string;
+          source_evidence_ids_json: string | null;
+        }>(this.scopeId);
+      const staleRelationIds: string[] = [];
+      for (const relation of scaffoldRelations) {
+        const fromAuto = autoIds.has(relation.from_entity_id);
+        const toAuto = autoIds.has(relation.to_entity_id);
+        let stale = fromAuto && toAuto;
+        if (!stale && (fromAuto || toAuto) && typedCoverage.size > 0) {
+          const evidenceIds = parseStringArray(
+            relation.source_evidence_ids_json,
+            MAX_SOURCE_IDS,
+          );
+          stale = evidenceIds.length > 0 && evidenceIds.every((id) => typedCoverage.has(id));
         }
+        if (stale) staleRelationIds.push(relation.id);
+      }
 
-        // Orphaned scaffolding nodes: no relation left *and* no non-auto link.
-        const orphans = this.engine.db
-          .prepare(
-            `SELECT e.id AS id FROM entities e
-             WHERE e.scope_id = ? AND e.kind = 'auto'
-               AND e.id LIKE 'ent\\_auto\\_%' ESCAPE '\\'
-               AND NOT EXISTS (
-                 SELECT 1 FROM relations r
-                 WHERE r.scope_id = e.scope_id
-                   AND (r.from_entity_id = e.id OR r.to_entity_id = e.id)
-               )
-               AND NOT EXISTS (
-                 SELECT 1 FROM entity_links l
-                 WHERE l.scope_id = e.scope_id AND l.entity_id = e.id
-                   AND l.id NOT LIKE 'el\\_auto\\_%' ESCAPE '\\'
-               )
-             ORDER BY e.id ASC LIMIT ?`,
-          )
-          .all<{ id: string }>(this.scopeId, MAX_RETIRED_AUTO_ENTITIES);
-        if (orphans.length === 0) return;
-        const orphanIds = orphans.map((row) => row.id);
-        for (let start = 0; start < orphanIds.length; start += SQL_IN_CHUNK) {
-          const batch = orphanIds.slice(start, start + SQL_IN_CHUNK);
-          const list = batch.map(() => "?").join(", ");
-          this.engine.db
-            .prepare(
-              `DELETE FROM entity_links
-               WHERE scope_id = ? AND entity_id IN (${list})
-                 AND id LIKE 'el\\_auto\\_%' ESCAPE '\\'`,
-            )
-            .run(this.scopeId, ...batch);
-          this.engine.db
-            .prepare(`DELETE FROM entity_aliases WHERE scope_id = ? AND entity_id IN (${list})`)
-            .run(this.scopeId, ...batch);
-          try {
+      // Wave 33 (perf): never one giant transaction across the whole
+      // scaffolding layer. Each chunk is its own micro-transaction and the
+      // event loop is yielded between chunks, so `/health`, `/ui` and
+      // `/v1/recall` answer while a 500k-edge corpus is retired.
+      for (let start = 0; start < staleRelationIds.length; start += SQL_IN_CHUNK) {
+        if (this.cancelled()) break;
+        const batch = staleRelationIds.slice(start, start + SQL_IN_CHUNK);
+        const list = batch.map(() => "?").join(", ");
+        try {
+          retiredRelations += this.engine.db.transaction(() =>
+            Number(
+              this.engine.db
+                .prepare(
+                  `DELETE FROM relations
+                   WHERE scope_id = ? AND LOWER(predicate) = 'co_occurs' AND id IN (${list})`,
+                )
+                .run(this.scopeId, ...batch).changes,
+            ),
+          );
+        } catch {
+          // One failed chunk never aborts the retirement pass.
+        }
+        await yieldEventLoop();
+      }
+
+      // Orphaned scaffolding nodes: no relation left *and* no non-auto link.
+      // Both directions are separate indexed probes (see
+      // {@link RETIRED_ORPHAN_ENTITY_QUERY}).
+      const orphans = this.engine.db
+        .prepare(RETIRED_ORPHAN_ENTITY_QUERY)
+        .all<{ id: string }>(this.scopeId, MAX_RETIRED_AUTO_ENTITIES);
+      const orphanIds = orphans.map((row) => row.id);
+      for (let start = 0; start < orphanIds.length; start += SQL_IN_CHUNK) {
+        if (this.cancelled()) break;
+        const batch = orphanIds.slice(start, start + SQL_IN_CHUNK);
+        const list = batch.map(() => "?").join(", ");
+        try {
+          retiredEntities += this.engine.db.transaction(() => {
             this.engine.db
-              .prepare(`DELETE FROM entity_vectors WHERE entity_id IN (${list})`)
-              .run(...batch);
-          } catch {
-            // No derived vector table: nothing to clean.
-          }
-          const deleted = this.engine.db
-            .prepare(
-              `DELETE FROM entities
-               WHERE scope_id = ? AND kind = 'auto' AND id IN (${list})`,
-            )
-            .run(this.scopeId, ...batch);
-          retiredEntities += Number(deleted.changes);
+              .prepare(
+                `DELETE FROM entity_links
+                 WHERE scope_id = ? AND entity_id IN (${list})
+                   AND id LIKE 'el\\_auto\\_%' ESCAPE '\\'`,
+              )
+              .run(this.scopeId, ...batch);
+            this.engine.db
+              .prepare(`DELETE FROM entity_aliases WHERE scope_id = ? AND entity_id IN (${list})`)
+              .run(this.scopeId, ...batch);
+            try {
+              this.engine.db
+                .prepare(`DELETE FROM entity_vectors WHERE entity_id IN (${list})`)
+                .run(...batch);
+            } catch {
+              // No derived vector table: nothing to clean.
+            }
+            return Number(
+              this.engine.db
+                .prepare(
+                  `DELETE FROM entities
+                   WHERE scope_id = ? AND kind = 'auto' AND id IN (${list})`,
+                )
+                .run(this.scopeId, ...batch).changes,
+            );
+          });
+        } catch {
+          // One failed chunk never aborts the retirement pass.
         }
-      });
+        await yieldEventLoop();
+      }
     } catch {
       // Cleanup is best-effort: a failed pass leaves the graph unchanged.
     }
@@ -2909,8 +3050,12 @@ export class GraphEnrichmentWorker {
    * The pre-Wave-31 alias-table consolidation: an entity whose normalized name
    * is registered as another entity's alias is folded into that canonical node.
    * Returns the number of merges this run performed.
+   *
+   * Wave 33 (perf): merges are applied in `CONSOLIDATION_BATCH` micro-transactions
+   * with the event loop yielded between them, so a large alias table never
+   * blocks the daemon for the duration of the whole pass.
    */
-  private consolidateAliasJoins(): number {
+  private async consolidateAliasJoins(): Promise<number> {
     const pairs = this.engine.db
       .prepare(
         `SELECT b.id AS duplicate_id, a.entity_id AS canonical_id
@@ -2922,14 +3067,21 @@ export class GraphEnrichmentWorker {
       .all<{ duplicate_id: string; canonical_id: string }>(this.scopeId);
     if (pairs.length === 0) return 0;
     let merged = 0;
-    try {
-      this.engine.db.transaction(() => {
-        for (const pair of pairs) {
-          if (this.mergeEntityInto(pair.canonical_id, pair.duplicate_id)) merged += 1;
-        }
-      });
-    } catch {
-      // Consolidation is best-effort; the next run retries the remaining pairs.
+    for (let start = 0; start < pairs.length; start += CONSOLIDATION_BATCH) {
+      if (this.cancelled()) break;
+      const batch = pairs.slice(start, start + CONSOLIDATION_BATCH);
+      try {
+        merged += this.engine.db.transaction(() => {
+          let applied = 0;
+          for (const pair of batch) {
+            if (this.mergeEntityInto(pair.canonical_id, pair.duplicate_id)) applied += 1;
+          }
+          return applied;
+        });
+      } catch {
+        // Consolidation is best-effort; the next run retries the remaining pairs.
+      }
+      await yieldEventLoop();
     }
     return merged;
   }
@@ -3077,8 +3229,18 @@ export class GraphEnrichmentWorker {
      * abort signal is honoured on every iteration.
      */
     const groups: ResolutionNode[][] = [nodes];
+    // Wave 33 (perf): a 5,000-node recursive LSH pass is pure CPU work, so the
+    // loop yields to the event loop every {@link PHASE_YIELD_INTERVAL_MS} ms.
+    // `/health`, `/ui` and `/v1/recall` therefore never wait more than ~15 ms,
+    // even while the whole candidate window is compared.
+    let lastYieldAt = Date.now();
     while (groups.length > 0) {
       if (this.cancelled()) break;
+      if (Date.now() - lastYieldAt >= PHASE_YIELD_INTERVAL_MS) {
+        await yieldEventLoop();
+        lastYieldAt = Date.now();
+        if (this.cancelled()) break;
+      }
       const group = groups.pop() as ResolutionNode[];
       if (group.length < 2) continue;
       const mid = Math.floor(group.length / 2);
@@ -3131,22 +3293,32 @@ export class GraphEnrichmentWorker {
       if (right.length >= 2 && right.some((node) => node.auto)) groups.push(right);
     }
 
-    // Pass 2 — apply the discovered merges inside one short write transaction.
+    // Pass 2 — apply the discovered merges in bounded micro-transactions, with
+    // the event loop yielded between batches (Wave 33 perf: never hold one
+    // write transaction across thousands of endpoint rewrites).
     let merged = 0;
     let lshMerged = 0;
-    if (merges.length > 0 && !this.cancelled()) {
+    for (let start = 0; start < merges.length; start += CONSOLIDATION_BATCH) {
+      if (this.cancelled()) break;
+      const batch = merges.slice(start, start + CONSOLIDATION_BATCH);
       try {
-        this.engine.db.transaction(() => {
-          for (const merge of merges) {
+        const applied = this.engine.db.transaction(() => {
+          let count = 0;
+          let auto = 0;
+          for (const merge of batch) {
             if (this.cancelled()) break;
             if (!mergePair(merge.winnerId, merge.loserId)) continue;
-            merged += 1;
-            if (merge.lsh) lshMerged += 1;
+            count += 1;
+            if (merge.lsh) auto += 1;
           }
+          return { count, auto };
         });
+        merged += applied.count;
+        lshMerged += applied.auto;
       } catch {
-        // Best-effort: a failed transaction leaves the graph unchanged.
+        // Best-effort: a failed batch leaves the graph unchanged.
       }
+      await yieldEventLoop();
     }
     if (merged > 0) this.progress.aliasesMerged += merged;
     if (lshMerged > 0) this.progress.lshAutoMerged = (this.progress.lshAutoMerged ?? 0) + lshMerged;
