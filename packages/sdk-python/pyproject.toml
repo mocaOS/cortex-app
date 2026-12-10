@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mocaos-cortex"
+version = "2.0.0a1"
+description = "Cortex v2 Python SDK — accountable, signed memory for agents. Zero runtime dependencies."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+authors = [{ name = "Moca OS" }]
+keywords = ["cortex", "memory", "agents", "knowledge-graph", "provenance"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = []
+
+[project.urls]
+Homepage = "https://github.com/mocaos/cortex"
+
+[tool.setuptools]
+packages = ["cortex_memory", "cortex_memory.integrations"]
+
+[tool.setuptools.package-data]
+cortex_memory = ["py.typed"]
