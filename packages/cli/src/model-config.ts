@@ -96,6 +96,19 @@ export interface StackCapabilities {
     concurrency: number;
     autoEnrich: boolean;
   };
+  /**
+   * Opt-in lazy Tier D: does the daemon enrich the unenriched documents of an
+   * escalated recall in the background, and how deep is its queue?
+   *
+   * Additive and optional on purpose: the three lights above stay untouched, and
+   * a caller that constructed its own `StackCapabilities` (or persisted one)
+   * keeps compiling — the daemon only adds this object when lazy mode is on or
+   * when the summary already carries it.
+   */
+  lazyEnrich?: {
+    enabled: boolean;
+    queued: number;
+  };
 }
 
 export interface ModelStackSummary {

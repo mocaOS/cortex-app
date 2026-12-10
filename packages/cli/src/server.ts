@@ -43,6 +43,7 @@ import {
   renderDeletionCertificateMarkdown,
   renderKnowledgePageMarkdown,
   resolveScopeConflict,
+  roleSatisfies,
   SystemOneDecisionsClient,
   verifyDeletionCertificate,
   verifySignature,
@@ -733,6 +734,7 @@ export async function assertFromPayload(
 export async function recallFromPayload(
   payload: JsonObject,
   ctx: CortexHttpContext,
+  auth?: RequestAuth,
 ): Promise<JsonObject> {
   const engine = ctx.engine;
   const scopeId = resolveScopeId(
@@ -799,10 +801,10 @@ export async function recallFromPayload(
   };
   const response = await engine.recall(request);
   /**
-   * Wave 33 opt-in lazy Tier D: only an **escalated** route is worth a
-   * background enrichment, and only when a model is configured. The enqueue is
-   * deferred by one macrotask (inside {@link maybeQueueLazyEnrich}), so the
-   * response below is already final: same items, same scores, same bytes.
+   * Opt-in lazy Tier D: only an **escalated** route is worth a background
+   * enrichment, and only when a model is configured. The enqueue is deferred by
+   * one macrotask (inside {@link maybeQueueLazyEnrich}), so the response below
+   * is already final: same items, same scores, same bytes.
    */
   try {
     const escalated =
@@ -817,7 +819,7 @@ export async function recallFromPayload(
         ctx,
         scopeId,
         response.items,
-        lazyEnrichEnabled(ctx, requestFlag),
+        lazyEnrichAllowedForRequest(ctx, requestFlag, auth),
       );
     }
   } catch {
@@ -2389,21 +2391,19 @@ function envFlag(name: string): boolean {
  */
 export function deriveCapabilities(ctx: CortexHttpContext): StackCapabilities {
   /**
-   * Wave 33: opt-in lazy Tier D is reported next to the three lights but never
-   * changes them. A caller that passed an explicit summary gets the lazy view
-   * added only when it is actually enabled (or already present), so an
-   * untouched 3-light summary stays byte-identical (Doc 18 §1.3, rule 3).
+   * Opt-in lazy Tier D is reported next to the three lights but never changes
+   * them. A caller that passed an explicit summary gets the lazy view added
+   * only when it is actually enabled (or already present), so an untouched
+   * 3-light summary stays byte-identical.
    */
   const lazyView = {
     enabled: ctx.options?.lazyEnrichOnEscalation === true,
     queued: lazyQueueDepth(ctx.engine),
   };
   if (ctx.options?.capabilities) {
-    const provided = ctx.options.capabilities as StackCapabilities & {
-      lazyEnrich?: { enabled: boolean; queued: number };
-    };
+    const provided = ctx.options.capabilities;
     if (provided.lazyEnrich !== undefined || lazyView.enabled) {
-      return { ...provided, lazyEnrich: { ...lazyView } } as StackCapabilities;
+      return { ...provided, lazyEnrich: { ...lazyView } };
     }
     return provided;
   }
@@ -2471,10 +2471,10 @@ export function deriveCapabilities(ctx: CortexHttpContext): StackCapabilities {
       concurrency: envPositiveInt("CORTEX_INGEST_CONCURRENCY", DEFAULT_INGESTION_CONCURRENCY),
       autoEnrich: envFlag("CORTEX_AUTO_ENRICH"),
     },
-    // Wave 33 additive capability: the 3 lights above are untouched, this only
-    // says whether opt-in lazy Tier D is on and how deep its queue is.
+    // Additive capability: the 3 lights above are untouched, this only says
+    // whether opt-in lazy Tier D is on and how deep its queue is.
     lazyEnrich: { ...lazyView },
-  } as StackCapabilities;
+  };
 }
 
 export function healthBody(ctx: CortexHttpContext): JsonObject {
@@ -3974,7 +3974,9 @@ async function callMcpTool(
     }
     case "cortex_recall": {
       return {
-        content: [{ type: "text", text: JSON.stringify(await recallFromPayload(args, ctx)) }],
+        content: [
+          { type: "text", text: JSON.stringify(await recallFromPayload(args, ctx, auth)) },
+        ],
         isError: false,
       };
     }
@@ -5478,14 +5480,22 @@ function jobFromQuery<T extends { scopeId: string; startedAt: number }>(
 
 function enrichStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
   const enabled = lazyEnrichEnabled(ctx);
+  const requestedJobId = url.searchParams.get("jobId") ?? url.searchParams.get("job_id");
+  const requestedScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
   let job: EnrichJob | undefined;
   try {
     job = jobFromQuery(url, ENRICH_JOBS, ctx, "enrichment");
   } catch (error) {
+    // An explicit `jobId` names exactly one job: an unknown id is a 404, never a
+    // lazy-only 200 (that would silently answer a different question).
+    if (requestedJobId) throw error;
+    // Resolve the *same* scope the 404 was about, so one scope's lazy counters
+    // can never surface on another scope's status call.
+    const scopeId = resolveScopeId(ctx.engine, requestedScope, ctx.options?.defaultScopeId);
     // Preserve the long-standing `404 no enrichment job` answer — except once
-    // opt-in lazy Tier D has actually done something, where the lazy counters
-    // are the only observable state that exists (Doc 18 §1.3, rule 3).
-    const counters = lazyEnrichCounters(ctx.engine, undefined, enabled);
+    // opt-in lazy Tier D has actually done something *for this scope*, where the
+    // lazy counters are the only observable state that exists.
+    const counters = lazyEnrichCounters(ctx.engine, scopeId, enabled);
     const active =
       Number(counters["lazyEnqueued"] ?? 0) > 0 ||
       Number(counters["lazySkipped"] ?? 0) > 0 ||
@@ -5495,14 +5505,14 @@ function enrichStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
     return {
       success: true,
       jobId: null,
-      scopeId: null,
-      status: null,
+      scopeId,
+      status: "idle",
       progress: null,
       error: null,
-      counts: null,
-      job: null,
+      counts: enrichmentCounts(ctx.engine, scopeId),
       ...counters,
       lazy: counters,
+      job: null,
     };
   }
   const counters = lazyEnrichCounters(ctx.engine, job.scopeId, enabled);
@@ -5914,6 +5924,31 @@ function lazyQueueDepth(engine: CortexEngine): number {
 function lazyEnrichEnabled(ctx: CortexHttpContext, payloadFlag?: boolean): boolean {
   if (payloadFlag !== undefined) return payloadFlag;
   return ctx.options?.lazyEnrichOnEscalation === true;
+}
+
+/**
+ * Whether this caller may spend a model call on background enrichment.
+ *
+ * `lazyEnrichOnEscalation` is an LLM-spend switch. A daemon that has it on
+ * (`ctx.options.lazyEnrichOnEscalation`) is the operator's own decision, so
+ * every caller inherits it. A **per-request** `true` on a daemon that has it
+ * off is the caller's decision, so it sits on at least the `ingest` rung — the
+ * same rung `POST /v1/enrich` needs. A read-only (`cortex_ro_*`) key can
+ * therefore never force unbudgeted enrichment, and an open local daemon
+ * (no keys configured, no credential presented) stays usable.
+ */
+function lazyEnrichAllowedForRequest(
+  ctx: CortexHttpContext,
+  payloadFlag: boolean | undefined,
+  auth: RequestAuth | undefined,
+): boolean {
+  if (!lazyEnrichEnabled(ctx, payloadFlag)) return false;
+  if (ctx.options?.lazyEnrichOnEscalation === true) return true;
+  // Open (no keys, nothing presented) and legacy single-key (admin) modes are
+  // not narrowed; only a scoped key has to prove an ingest-grade role.
+  if (auth === undefined || auth.mode !== "scoped") return true;
+  const role = auth.record?.role;
+  return role !== undefined && roleSatisfies(role, "ingest");
 }
 
 function lazyEnrichCounters(
@@ -7202,7 +7237,9 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
 
   if (path === "/v1/recall") {
     if (method !== "POST") return methodNotAllowed(path, method);
-    return jsonResponse(await recallFromPayload(await readJsonBody(request, limit), ctx));
+    return jsonResponse(
+      await recallFromPayload(await readJsonBody(request, limit), ctx, requestAuth),
+    );
   }
 
   if (path === "/v1/assert") {

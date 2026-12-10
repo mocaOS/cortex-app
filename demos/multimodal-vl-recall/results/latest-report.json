@@ -1,7 +1,7 @@
 {
   "suite_version": "cortex/multimodal-vl-recall-demo@1",
-  "run_id": "2026-12-09T07:45:19.074Z-7a449cd",
-  "generated_at": "2026-12-09T07:45:19.074Z",
+  "run_id": "2026-12-10T17:28:26.461Z-c345316",
+  "generated_at": "2026-12-10T17:28:26.461Z",
   "live": false,
   "environment": {
     "runtime": "bun 1.2.22",
@@ -108,7 +108,7 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.045726
+            "score": 0.045591
           },
           {
             "id": "ev_d3e990e9998d1a85e624168b",
@@ -129,9 +129,9 @@
             "score": 0.032813
           },
           {
-            "id": "bl_6ab27ee9b7239e3f201f0d51",
+            "id": "bl_0e114dda7fa3c01bd6c013a4",
             "type": "belief",
-            "score": 0.046093
+            "score": 0.046227
           }
         ]
       },
@@ -168,12 +168,12 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.045726
+            "score": 0.045591
           },
           {
             "id": "ev_d23c261750d541669b954295",
             "type": "evidence",
-            "score": 0.04412
+            "score": 0.043998
           },
           {
             "id": "ev_d3e990e9998d1a85e624168b",
@@ -189,9 +189,9 @@
             }
           },
           {
-            "id": "bl_6ab27ee9b7239e3f201f0d51",
+            "id": "bl_0e114dda7fa3c01bd6c013a4",
             "type": "belief",
-            "score": 0.046093
+            "score": 0.046227
           }
         ]
       },
@@ -228,7 +228,7 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.045726
+            "score": 0.045591
           },
           {
             "id": "ev_f9be79693b6e99076143a0f4",
@@ -257,9 +257,9 @@
             }
           },
           {
-            "id": "bl_c64cbe76fbf33a594c75e975",
+            "id": "bl_7b21f88ae79128be15c308de",
             "type": "belief",
-            "score": 0.046093
+            "score": 0.046227
           }
         ]
       },
@@ -296,7 +296,7 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.045672
+            "score": 0.045538
           },
           {
             "id": "ev_f9be79693b6e99076143a0f4",
@@ -325,9 +325,9 @@
             }
           },
           {
-            "id": "bl_c64cbe76fbf33a594c75e975",
+            "id": "bl_7b21f88ae79128be15c308de",
             "type": "belief",
-            "score": 0.046147
+            "score": 0.046281
           }
         ]
       },
@@ -385,7 +385,7 @@
             "score": 0.037204
           },
           {
-            "id": "bl_c04d87cb8195b3707668e909",
+            "id": "bl_77c93160cce88d4042d8f909",
             "type": "belief",
             "score": 0.046147
           }
@@ -442,7 +442,7 @@
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
             "type": "evidence",
-            "score": 0.02738,
+            "score": 0.026991,
             "label": "Frankfurt Failover Runbook Card",
             "media": {
               "mimeType": "image/png",
@@ -453,7 +453,7 @@
             }
           },
           {
-            "id": "bl_c04d87cb8195b3707668e909",
+            "id": "bl_77c93160cce88d4042d8f909",
             "type": "belief",
             "score": 0.046147
           }
@@ -490,7 +490,7 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.045726
+            "score": 0.045591
           },
           {
             "id": "ev_d23c261750d541669b954295",
@@ -511,9 +511,9 @@
             }
           },
           {
-            "id": "bl_6ab27ee9b7239e3f201f0d51",
+            "id": "bl_0e114dda7fa3c01bd6c013a4",
             "type": "belief",
-            "score": 0.046093
+            "score": 0.046227
           }
         ]
       },
@@ -546,7 +546,7 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.045726
+            "score": 0.045591
           },
           {
             "id": "ev_d23c261750d541669b954295",
@@ -567,9 +567,9 @@
             }
           },
           {
-            "id": "bl_6ab27ee9b7239e3f201f0d51",
+            "id": "bl_0e114dda7fa3c01bd6c013a4",
             "type": "belief",
-            "score": 0.046093
+            "score": 0.046227
           }
         ]
       },
@@ -602,7 +602,7 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.045726
+            "score": 0.045591
           },
           {
             "id": "ev_f9be79693b6e99076143a0f4",
@@ -618,9 +618,9 @@
             }
           },
           {
-            "id": "bl_c64cbe76fbf33a594c75e975",
+            "id": "bl_7b21f88ae79128be15c308de",
             "type": "belief",
-            "score": 0.046093
+            "score": 0.046227
           }
         ]
       },
@@ -653,7 +653,7 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.045672
+            "score": 0.045538
           },
           {
             "id": "ev_f9be79693b6e99076143a0f4",
@@ -669,9 +669,9 @@
             }
           },
           {
-            "id": "bl_c64cbe76fbf33a594c75e975",
+            "id": "bl_7b21f88ae79128be15c308de",
             "type": "belief",
-            "score": 0.046147
+            "score": 0.046281
           }
         ]
       },
@@ -790,7 +790,7 @@
     "otherDiagramsIntact": true,
     "database": {
       "path": "multimodal-demo.sqlite",
-      "fileBytes": 368640,
+      "fileBytes": 655360,
       "contentNull": true,
       "mediaJsonNull": false,
       "mediaPayloadWiped": true,
@@ -798,7 +798,7 @@
       "encryptionKeysForEvidence": 0,
       "ciphertextRawOccurrencesBefore": 1,
       "ciphertextRawOccurrencesAfter": 0,
-      "secretRawOccurrencesBefore": 1,
+      "secretRawOccurrencesBefore": 8,
       "secretRawOccurrencesAfter": 0,
       "base64RawOccurrencesBefore": 0,
       "base64RawOccurrencesAfter": 0
@@ -810,7 +810,7 @@
       "beliefChecked": 3,
       "tombstoneChecked": 1,
       "failures": [],
-      "headHash": "575f8e7b0a41b6197432147af6f9ee243c3a1a4229183a3921950f3264a44be8"
+      "headHash": "60d0b5d775ce0127fb01baa7511c2346e591755a0fd098e80b9b85e0fd20a83b"
     }
   },
   "gates": [
@@ -853,7 +853,7 @@
       "id": "shred.raw-bytes",
       "name": "Raw SQLite bytes hold no plaintext, payload, ciphertext or key",
       "threshold": "payload/ciphertext 0 after, >0 before, key 0",
-      "observed": "secret 1->0, ciphertext 1->0, png 0->0, keys 0",
+      "observed": "secret 8->0, ciphertext 1->0, png 0->0, keys 0",
       "pass": true
     },
     {
@@ -869,7 +869,7 @@
     "failures": []
   },
   "performance": {
-    "recallMs": 85.94,
-    "elapsedMs": 143.68
+    "recallMs": 147.47,
+    "elapsedMs": 218.58
   }
 }

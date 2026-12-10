@@ -3218,12 +3218,14 @@ paths:
         job record itself. A run stopped through `POST /v1/enrich/abort` keeps
         its partial `progress` and reports `cancelled`, never `failed`, with
         `lastStatus: "aborted"` and the `batchIndexReached` /
-        `batchesCompleted` it got to. Wave 33 adds the opt-in lazy Tier D
-        counters (`lazyEnqueued`, `lazySkipped`, `lazyFailed`, and the grouped
-        `lazy` object) to every answer: once lazy escalation has actually run,
-        they are returned even when the scope has no job of its own yet.
-        Without `jobId` the most recent job is used, filtered by `scope` when
-        given. Polling is a `read` role (`cortex_ro_`).
+        `batchesCompleted` it got to. The opt-in lazy Tier D counters
+        (`lazyEnqueued`, `lazySkipped`, `lazyFailed`, and the grouped `lazy`
+        object) ride on every answer: once lazy escalation has actually run for
+        the resolved scope, they are returned even when that scope has no job of
+        its own yet, with `status: "idle"`, a `null` `jobId`/`job`, and the
+        scope's live `counts`. Without `jobId` the most recent job is used,
+        filtered by `scope` when given; an explicit unknown `jobId` is always a
+        `404`. Polling is a `read` role (`cortex_ro_`).
       operationId: getEnrichmentStatus
       parameters:
         - name: jobId
@@ -9280,7 +9282,7 @@ components:
         lazyEnrich:
           type: object
           description: |
-            Additive Wave 33 capability: opt-in lazy Tier D. Reported next to the
+            Additive capability view of opt-in lazy Tier D. Reported next to the
             three lights, never folded into them — `tier`/`tierLabel` stay exactly
             what the configured roles imply.
           required: [enabled, queued]
@@ -9479,19 +9481,28 @@ components:
             scope-wide job, and omitted for a scope-wide incremental run.
     EnrichStatus:
       type: object
-      description: Response of `GET /v1/enrich/status`, including live scope counters so a caller can watch the graph fill up.
+      description: |
+        Response of `GET /v1/enrich/status`, including live scope counters so a
+        caller can watch the graph fill up. Two shapes exist: the normal one
+        describes a job, and the lazy-only one is emitted when the resolved
+        scope has opt-in lazy Tier D activity but no job of its own yet —
+        `status: "idle"`, `jobId: null`, `job: null`, and the scope's live
+        `counts` next to the lazy counters.
       required: [success, jobId, scopeId, status, progress, error, counts, job]
       properties:
         success:
           type: boolean
           const: true
         jobId:
-          type: string
+          type: [string, "null"]
+          description: The job id; `null` on the lazy-only answer, where no job exists for the scope yet.
         scopeId:
           type: string
+          description: The scope the answer is about — always the resolved scope, never another scope's counters.
         status:
           type: string
-          enum: [running, completed, failed, cancelled]
+          enum: [running, completed, failed, cancelled, idle]
+          description: The job's coarse lifecycle; `idle` on the lazy-only answer (lazy counters, no job).
         progress:
           type: [object, "null"]
           description: Latest progress snapshot, or `null` before the first batch lands.
@@ -9672,7 +9683,10 @@ components:
                 `false`.
           additionalProperties: false
         job:
-          type: object
+          type: [object, "null"]
+          description: |
+            The job record itself; `null` on the lazy-only answer, where the
+            scope has lazy activity but no enrichment job yet.
           required: [jobId, scopeId, status, mode, concurrency, startedAt]
           properties:
             jobId:

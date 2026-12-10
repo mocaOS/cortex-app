@@ -31,10 +31,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  ApiKeyStore,
   CortexEngine,
   DEFAULT_PRIVATE_SCOPE_ID,
   generateKeypair,
   HttpOpenAIEmbedder,
+  type ApiKeyRole,
   type PrincipalKeypair,
   type QueryDecomposer,
 } from "@mocaos/cortex-core";
@@ -104,10 +106,11 @@ async function call(
   method: string,
   path: string,
   body?: unknown,
+  headers: Record<string, string> = {},
 ): Promise<{ status: number; json: Json }> {
-  const init: RequestInit = { method };
+  const init: RequestInit = { method, headers: { ...headers } };
   if (body !== undefined) {
-    init.headers = { "content-type": "application/json" };
+    init.headers = { ...headers, "content-type": "application/json" };
     init.body = JSON.stringify(body);
   }
   const response = await fetch(`${url}${path}`, init);
@@ -825,5 +828,170 @@ describe("wave33 live-corpus hot paths", () => {
     expect(hotMs).toBeLessThan(1_000);
 
     await call(runtime.url, "POST", "/v1/enrich/abort", { scope: scopeId });
+  }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Status-answer scope isolation + read-only lazy guard (review regressions)
+// ---------------------------------------------------------------------------
+
+function scopedKey(
+  engine: CortexEngine,
+  name: string,
+  scopeId: string,
+  role: ApiKeyRole,
+): Record<string, string> {
+  const created = new ApiKeyStore(engine.db).create({ name, role, scopes: [scopeId] });
+  return { "x-api-key": created.key };
+}
+
+/**
+ * Holds the macrotask that `maybeQueueLazyEnrich` uses to hand a queued batch to
+ * the background pump, so a test can observe the lazy-only `/v1/enrich/status`
+ * shape (counters, no job) before any run exists.
+ */
+function holdLazyQueuePumps(): { release: () => void; restore: () => void } {
+  const realSetTimeout = globalThis.setTimeout;
+  const held: Array<() => void> = [];
+  globalThis.setTimeout = ((
+    handler: ((...a: unknown[]) => void) | string,
+    timeout?: number,
+    ...args: unknown[]
+  ): unknown => {
+    const stack = new Error().stack ?? "";
+    if (stack.includes("maybeQueueLazyEnrich")) {
+      held.push(() => {
+        if (typeof handler === "function") (handler as (...a: unknown[]) => void)(...args);
+      });
+      return 0;
+    }
+    return (realSetTimeout as (...a: unknown[]) => unknown)(handler, timeout, ...args);
+  }) as typeof setTimeout;
+  return {
+    release: () => {
+      for (const start of held.splice(0)) start();
+    },
+    restore: () => {
+      globalThis.setTimeout = realSetTimeout;
+    },
+  };
+}
+
+describe("wave33 enrich status scope isolation", () => {
+  test("an unknown jobId is a 404, another scope never sees lazy counters, and the lazy-only answer is schema-shaped", async () => {
+    let enrichCalls = 0;
+    const runtime = await startServer(
+      {
+        compilerLlm: {
+          model: "status-isolation-mock",
+          endpointLabel: "test:status-isolation-mock",
+          async completeJson() {
+            enrichCalls += 1;
+            return { json: EXTRACTION_REPLY, usage: { inputTokens: 3, outputTokens: 1 } };
+          },
+        },
+        lazyEnrichOnEscalation: true,
+      },
+      { queryDecomposer: emptyDecomposer() },
+    );
+    const lazyScope = newScope(runtime.engine, runtime.signer, "scope:w33-status-lazy");
+    const quietScope = newScope(runtime.engine, runtime.signer, "scope:w33-status-quiet");
+    await seedLazyCorpus(runtime, lazyScope);
+
+    const held = holdLazyQueuePumps();
+    let firstStatus: { status: number; json: Json };
+    try {
+      const recalled = await call(runtime.url, "POST", "/v1/recall", {
+        scope: lazyScope,
+        ...ESCALATING_RECALL,
+      });
+      expect(recalled.status).toBe(200);
+      expect(isEscalated(recalled.json)).toBe(true);
+
+      // The batch is queued but the pump has not run: no job exists yet.
+      firstStatus = await call(runtime.url, "GET", `/v1/enrich/status?scope=${lazyScope}`);
+    } finally {
+      held.restore();
+    }
+
+    // Lazy-only answer: schema-valid `EnrichStatus`, scoped to THIS scope.
+    expect(firstStatus.status).toBe(200);
+    expect(firstStatus.json["success"]).toBe(true);
+    expect(firstStatus.json["scopeId"]).toBe(lazyScope);
+    expect(firstStatus.json["status"]).toBe("idle");
+    expect(firstStatus.json["jobId"]).toBeNull();
+    expect(firstStatus.json["job"]).toBeNull();
+    expect(firstStatus.json["progress"]).toBeNull();
+    expect(firstStatus.json["error"]).toBeNull();
+    expect(typeof firstStatus.json["counts"]).toBe("object");
+    expect(firstStatus.json["counts"]).not.toBeNull();
+    expect(Number(firstStatus.json["lazyEnqueued"])).toBeGreaterThanOrEqual(1);
+    expect(Number(firstStatus.json["queued"])).toBeGreaterThanOrEqual(1);
+    expect(firstStatus.json["lazy"]["enabled"]).toBe(true);
+
+    // An explicit unknown jobId is always a 404 — never a lazy-only 200.
+    const unknown = await call(runtime.url, "GET", "/v1/enrich/status?jobId=does-not-exist");
+    expect(unknown.status).toBe(404);
+    expect(unknown.json["code"]).toBe("not_found");
+
+    // Another scope never inherits this scope's lazy counters.
+    const quiet = await call(runtime.url, "GET", `/v1/enrich/status?scope=${quietScope}`);
+    expect(quiet.status).toBe(404);
+    expect(quiet.json["code"]).toBe("not_found");
+    expect(quiet.json["lazyEnqueued"]).toBeUndefined();
+    expect(quiet.json["queued"]).toBeUndefined();
+
+    // Released pump: the queued batch really enriches, and status then reports
+    // the job for the same scope.
+    held.release();
+    await waitFor(() => enrichCalls >= 1, "released lazy pump", 5_000);
+    const afterRun = await call(runtime.url, "GET", `/v1/enrich/status?scope=${lazyScope}`);
+    expect(afterRun.status).toBe(200);
+    expect(afterRun.json["scopeId"]).toBe(lazyScope);
+    expect(Number(afterRun.json["lazyEnqueued"])).toBeGreaterThanOrEqual(1);
+  }, 30_000);
+});
+
+describe("wave33 read-only key lazy guard", () => {
+  test("a read-only key cannot force lazy enrichment on a daemon that has it off", async () => {
+    let enrichCalls = 0;
+    const runtime = await startServer(
+      {
+        compilerLlm: {
+          model: "readonly-guard-mock",
+          endpointLabel: "test:readonly-guard-mock",
+          async completeJson() {
+            enrichCalls += 1;
+            return { json: EXTRACTION_REPLY, usage: { inputTokens: 3, outputTokens: 1 } };
+          },
+        },
+      },
+      { queryDecomposer: emptyDecomposer() },
+    );
+    const scopeId = newScope(runtime.engine, runtime.signer, "scope:w33-lazy-readonly");
+    await seedLazyCorpus(runtime, scopeId);
+    const readKey = scopedKey(runtime.engine, "wave33 lazy read", scopeId, "read");
+    const ingestKey = scopedKey(runtime.engine, "wave33 lazy ingest", scopeId, "ingest");
+    const scopedRecall = { scope: scopeId, ...ESCALATING_RECALL, lazyEnrichOnEscalation: true };
+
+    // Daemon lazy mode is off: only an ingest-grade caller may spend on it.
+    const asRead = await call(runtime.url, "POST", "/v1/recall", scopedRecall, readKey);
+    expect(asRead.status).toBe(200);
+    expect(isEscalated(asRead.json)).toBe(true);
+    await sleep(250);
+    expect(enrichCalls).toBe(0);
+    // Nothing was enqueued for the scope at all.
+    const afterRead = await call(runtime.url, "GET", `/v1/enrich/status?scope=${scopeId}`);
+    expect(afterRead.status).toBe(404);
+
+    // Control: the same per-request flag from an `ingest` key does enqueue, so
+    // the guard narrows the caller and not the flag itself.
+    const asIngest = await call(runtime.url, "POST", "/v1/recall", scopedRecall, ingestKey);
+    expect(asIngest.status).toBe(200);
+    expect(isEscalated(asIngest.json)).toBe(true);
+    await waitFor(() => enrichCalls >= 1, "ingest-key lazy enqueue", 5_000);
+    const afterIngest = await call(runtime.url, "GET", `/v1/enrich/status?scope=${scopeId}`);
+    expect(afterIngest.status).toBe(200);
+    expect(Number(afterIngest.json["lazyEnqueued"])).toBeGreaterThanOrEqual(1);
   }, 30_000);
 });
