@@ -243,3 +243,17 @@ node apps/skills-portal/scripts/build-manifest.mjs --check
   branch `v2`; every index keeps `scope_id` partitioning and the atomic `forget()` scrub; a
   lever that lowers a suite beyond the wave spread is tuned to neutral-or-positive or dropped
   with its delta named.
+
+## v1 comparison proof (2026-12-10 addendum)
+
+- Added `evals/v1-comparison/{README.md,results.json}`: first comparative evidence for the
+  v1 → v2 announcement, measured on branch `v2` at `0c65dfc` against v1 `ced8620` (v1.2.1).
+- Same inference stack on both sides (`qwen3-vl-embedding-2b`, `local-rerank`, `local-agent`);
+  `quick` frozen slices (206 docs / 28 tier-ladder queries) plus the committed 60-query live
+  benchmark corpus.
+- Receipts: tier ladder 6-suite composite v1 product **53.15** / v1 plain search **79.81** /
+  v2 Tier D **87.08**; live benchmark v1 best **55.0%** (33/60) vs v2 Tier 0 **83.3%** and
+  v2 full **95.0%**, with contradiction, poison and abstention slices flipping 0% → 100%.
+- Limits recorded in the proof: `quick` scale, one run per configuration, LongMemEval not run
+  on v1, v1 live arms used per-chunk relationships only. A `standard` v1 run remains the
+  gate before public claims.
