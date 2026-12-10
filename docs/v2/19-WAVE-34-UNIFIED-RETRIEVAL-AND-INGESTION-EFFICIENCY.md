@@ -433,7 +433,7 @@ cannot cite its commit does not exist.
 | Wave | Commit | A | B | C | D | Block C → D | 4-hop `allSup@5` | Stopping check |
 |---|---|---|---|---|---|---|---|---|
 | **33** | `6dc0767` / `0dc56ec` | `71.32` | `76.13` | `89.26` | `90.97` | `67.91 → 77.24` (`+9.34 pp`, `1.137×`) | `6.3 %` (`1/16`) | neither (a) nor (b): A/B/C not converged, `D/C = 1.137 < 1.20` |
-| **34** | *pending* | — | — | — | — | — | — | — |
+| **34** | `64f2484` | `71.04` | `75.13` | `89.04` | `90.44` | `66.54 → 76.04` (`+9.50 pp`, `1.143×`) | `0.0 %` (`0/16`) | continue to Wave 35: huge ingestion win (`-46%` calls, `0` bisections, `+46%` beliefs, `3-hop D 0.660`), but 4 retrieval levers caused regressions caught by ablation (`0.90` dedup on multihop, Tier B `gpuHeadLeads` disabling stabiliser, `promoteAutoGraph` bucket, unverified `hopLayerById` in `reserveHopLayerSlots`) → pruned/tuned in Wave 35 alongside F1–F6 |
 | **35** | *pending* | — | — | — | — | — | — | — |
 | **36** | *pending* | — | — | — | — | — | — | — |
 
@@ -442,7 +442,7 @@ Efficiency ledger — the same rows, the columns that decide whether Tier D earn
 | Wave | All-suite A / B / C / D | C `redundancy@8` | Enrich wall (s) | LLM calls | SG²RAG calls | `gainCoverage` | Beliefs | `communitySummaryQuality` |
 |---|---|---|---|---|---|---|---|---|
 | **33** | `67.33 / 70.03 / 80.91 / 85.40` | `23.1 %` | `814.1` | `1,252` | `836` (`66.8 %`) | `≤ 600` chunks (capped) | `3,475` | `52.5 %` |
-| **34** | *pending* | — | — | — | — | — | — | — |
+| **34** | `67.09 / 68.83 / 80.44 / 84.76` | `17.2 %` | `611.5` | `673` | `4` (`0.6 %`) | `≤ 2,500` chunks (`6,483` det pairs → `6,512` edges) | `5,056` | `56.5 %` |
 | **35** | *pending* | — | — | — | — | — | — | — |
 | **36** | *pending* | — | — | — | — | — | — | — |
 
