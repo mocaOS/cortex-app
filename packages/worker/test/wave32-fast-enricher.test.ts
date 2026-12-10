@@ -751,10 +751,17 @@ describe("Wave 32 — batch-level failure bisection", () => {
     // A >4-chunk batch asks for the wider output budget instead of 2 048.
     expect(wide[0]?.maxTokens).toBeGreaterThanOrEqual(4_096);
 
-    // The bisecting retry shows up as two independent 4-chunk calls.
+    // The bisecting retry shows up as two independent 4-chunk calls, and every
+    // extraction call keeps the wide budget (a dense post-bisection batch can
+    // need it just as much as the parent).
     const halves = llm.calls.filter((call) => fencedChunkCount(call.userPrompt) === 4);
     expect(halves.length).toBeGreaterThanOrEqual(2);
-    expect(halves.every((call) => call.maxTokens === 2_048)).toBe(true);
+    expect(halves.every((call) => call.maxTokens === 4_096)).toBe(true);
+    expect(
+      llm.calls
+        .filter((call) => call.systemPrompt === GRAPH_EXTRACT_SYSTEM_PROMPT)
+        .every((call) => call.maxTokens === 4_096),
+    ).toBe(true);
     // The two halves together carry all eight chunks exactly once.
     const covered = halves
       .flatMap((call) => fencedChunks(call.userPrompt))

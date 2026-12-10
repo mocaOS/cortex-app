@@ -23,6 +23,10 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   CortexEngine,
@@ -45,10 +49,22 @@ import {
 } from "../src/index.ts";
 
 const engines: CortexEngine[] = [];
+const tempDirs: string[] = [];
 
 afterEach(() => {
   while (engines.length > 0) engines.pop()?.close();
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
 });
+
+/** A throwaway directory the fixture owns (removed in `afterEach`). */
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "cortex-w33b-"));
+  tempDirs.push(dir);
+  return dir;
+}
 
 function setup(): {
   engine: CortexEngine;
@@ -813,5 +829,293 @@ describe("Wave 33B — skipped_low_signal honest completion", () => {
     expect(progress.skippedLowSignalEvidence).toBe(1);
     expect(enrichmentStateRow(engine, prose.id)?.status).toBe("enriched");
     expect(enrichmentStateRow(engine, stub.id)?.status).toBe("skipped_low_signal");
+  }, 30_000);
+});
+
+/* ------------------------------------- 4. legacy database migration ordering */
+
+/**
+ * The exact pre-33B `enrichment_state` layout: no `status` column and no
+ * status index. Every production database older than Wave 33 looks like this.
+ */
+const LEGACY_ENRICHMENT_STATE_DDL = `
+  CREATE TABLE enrichment_state (
+    evidence_id TEXT PRIMARY KEY,
+    scope_id TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    entities_extracted INTEGER NOT NULL DEFAULT 0,
+    relations_extracted INTEGER NOT NULL DEFAULT 0,
+    beliefs_extracted INTEGER NOT NULL DEFAULT 0,
+    enriched_at INTEGER NOT NULL
+  );
+  CREATE INDEX idx_enrichment_state_scope ON enrichment_state(scope_id, enriched_at);
+`;
+
+describe("Wave 33B — legacy database migration", () => {
+  test("a pre-33B database opens, gains `status`, its index, and keeps its rows", async () => {
+    const dir = tempDir();
+    const dbPath = join(dir, "legacy-33b.sqlite");
+    const legacyScope = "scope:legacy-33b";
+
+    // Build the old layout with one already-enriched chunk in it.
+    const raw = new Database(dbPath);
+    raw.exec(LEGACY_ENRICHMENT_STATE_DDL);
+    raw
+      .prepare(
+        `INSERT INTO enrichment_state
+         (evidence_id, scope_id, content_hash, model_id, entities_extracted,
+          relations_extracted, beliefs_extracted, enriched_at)
+         VALUES (?, ?, ?, ?, 3, 2, 1, ?)`,
+      )
+      .run("ev_legacy_33b", legacyScope, "legacy-hash", "legacy-model", 1_700_000_000_000);
+    const beforeColumns = (
+      raw.prepare(`PRAGMA table_info(enrichment_state)`).all() as Array<{ name: string }>
+    ).map((row) => row.name);
+    expect(beforeColumns).not.toContain("status");
+    raw.close();
+
+    // Opening the database must not throw `no such column: status` — the status
+    // index is created strictly after the additive column migration.
+    const engine = new CortexEngine({ dbPath });
+    engines.push(engine);
+    expect(() => ensureGraphEnrichmentSchema(engine.db)).not.toThrow();
+    // Re-opening an already-migrated database is idempotent too.
+    expect(() => ensureGraphEnrichmentSchema(engine.db)).not.toThrow();
+
+    const columns = engine.db
+      .prepare(`PRAGMA table_info(enrichment_state)`)
+      .all<{ name: string }>()
+      .map((row) => row.name);
+    expect(columns).toContain("status");
+
+    const index = engine.db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`)
+      .get<{ name: string }>("idx_enrichment_state_status");
+    expect(index?.name).toBe("idx_enrichment_state_status");
+
+    // Legacy rows default to the only honest value: `enriched`.
+    const migrated = engine.db
+      .prepare(`SELECT status, model_id, entities_extracted FROM enrichment_state WHERE evidence_id = ?`)
+      .get<{ status: string; model_id: string; entities_extracted: number }>("ev_legacy_33b");
+    expect(migrated?.status).toBe("enriched");
+    expect(migrated?.model_id).toBe("legacy-model");
+    expect(migrated?.entities_extracted).toBe(3);
+
+    // Both read surfaces the daemon uses must answer on the migrated database.
+    const progress = engine.enrichmentStore.enrichmentProgress(legacyScope);
+    expect(progress.enrichedEvidence).toBe(0);
+    expect(progress.skippedLowSignalEvidence).toBe(0);
+    expect(progress.lastEnrichedAt).toBe(1_700_000_000_000);
+    const docs = listScopeDocuments(engine.db, legacyScope);
+    expect(docs.total).toBe(0);
+    expect(docs.coverage.graphComplete).toBe(false);
+
+    // And a full Tier D run on it still works.
+    const human = generateKeypair("human:legacy-33b", "human");
+    engine.registerPrincipal(human);
+    const agent = generateKeypair("agent:legacy-33b", "agent", "machine-1", "human:legacy-33b");
+    engine.registerPrincipal(agent);
+    const scope = engine.createScope({ name: "Legacy 33B", kind: "private" }, human);
+    await engine.recordEvidence(
+      { scopeId: scope.id, content: proseText("LEGACY-09"), sourceUri: "https://docs.example.com/w33/legacy.md" },
+      human,
+    );
+    await engine.recordEvidence(
+      { scopeId: scope.id, content: "Ok.", sourceUri: "https://docs.example.com/w33/legacy-stub.md" },
+      human,
+    );
+    const llm = mockLlm(({ userPrompt }) => markerPayload(userPrompt));
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId: scope.id,
+      concurrency: 1,
+    }).run();
+    expect(result.processedChunks).toBe(1);
+    expect(result.skippedLowSignal).toBe(1);
+    expect(listScopeDocuments(engine.db, scope.id).coverage.graphComplete).toBe(true);
+  }, 30_000);
+});
+
+/* ------------------------------------------ 5. low-signal rule is not anti-code */
+
+describe("Wave 33B — low-signal rule keeps real code", () => {
+  test("a fenced code chunk with docstrings is enriched, not skipped", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    // 266-char Python/TS chunk: high letter ratio, and the natural language
+    // lives *inside* the fence. Stripping the fence wholesale used to stamp
+    // this as `skipped_low_signal` forever.
+    const codeChunk = [
+      "```python",
+      "def resolve_ledger_entry(settlement_id):",
+      '    """Resolve one settlement against the shared ledger.',
+      "",
+      "    The resolver returns the stored entry or None when the settlement",
+      "    has not been recorded yet, and never raises for a missing row.",
+      '    """',
+      "    return LEDGER.get(settlement_id)",
+      "```",
+    ].join("\n");
+    expect(codeChunk.length).toBeGreaterThan(200);
+    const code = await engine.recordEvidence(
+      { scopeId, content: codeChunk, sourceUri: "https://docs.example.com/w33/resolver.py" },
+      human,
+    );
+
+    const llm = mockLlm(() => ({ entities: [], relations: [], claims: [] }));
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+    }).run();
+
+    // The code chunk went to the model…
+    expect(llm.extractionCalls().length).toBe(1);
+    expect(llm.extractionCalls()[0]?.userPrompt).toContain("resolve_ledger_entry");
+    expect(result.processedChunks).toBe(1);
+    expect(result.skippedLowSignal).toBeUndefined();
+    expect(enrichmentStateRow(engine, code.id)?.status).toBe("enriched");
+    // …and the scope is complete because it is really enriched.
+    const docs = listScopeDocuments(engine.db, scopeId);
+    expect(docs.documents[0]?.enrichmentStatus).toBe("tier_d");
+    expect(docs.coverage.graphComplete).toBe(true);
+  }, 30_000);
+
+  test("pure separator tables, numeric tables and < 80-char stubs are still skipped", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    const twice = "|---|---|---|";
+    const separatorOnly = await engine.recordEvidence(
+      { scopeId, content: `${twice}\n${twice}\n${twice}\n${twice}`, sourceUri: "https://docs.example.com/w33/sep.md" },
+      human,
+    );
+    const numericTable = await engine.recordEvidence(
+      {
+        scopeId,
+        content: [
+          "| 12 | 34 | 56 |",
+          "|---|---|---|",
+          "| 78 | 90 | 12 |",
+          "| 34 | 56 | 78 |",
+        ].join("\n"),
+        sourceUri: "https://docs.example.com/w33/numbers.md",
+      },
+      human,
+    );
+    const shortStub = await engine.recordEvidence(
+      { scopeId, content: "Ok.", sourceUri: "https://docs.example.com/w33/short-stub.md" },
+      human,
+    );
+    const symbolSoup = await engine.recordEvidence(
+      {
+        scopeId,
+        content: "{|} => )); ;; ,,, ... {{{ }}} <<< >>> ### %%% +++ === --- ***".repeat(2),
+        sourceUri: "https://docs.example.com/w33/symbols.md",
+      },
+      human,
+    );
+
+    const llm = mockLlm(() => ({ entities: [], relations: [], claims: [] }));
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+    }).run();
+
+    // Zero LLM calls: every one of these is a stub.
+    expect(llm.extractionCalls().length).toBe(0);
+    expect(result.processedChunks).toBe(0);
+    expect(result.skippedLowSignal).toBe(4);
+    for (const stub of [separatorOnly, numericTable, shortStub, symbolSoup]) {
+      expect(enrichmentStateRow(engine, stub.id)?.status).toBe("skipped_low_signal");
+      expect(enrichmentStateRow(engine, stub.id)?.model_id).toBe("system:low-signal");
+    }
+    const docs = listScopeDocuments(engine.db, scopeId);
+    expect(docs.coverage.graphComplete).toBe(true);
+    expect(docs.coverage.skippedLowSignalChunks).toBe(4);
+    expect(docs.coverage.enrichedChunks).toBe(0);
+    expect(docs.documents.every((doc) => doc.enrichmentStatus === "skipped_low_signal")).toBe(true);
+  }, 30_000);
+});
+
+/* ------------------------------- 6. skipped rows are immune to model switches */
+
+describe("Wave 33B — skipped rows are terminal across models", () => {
+  test("a different modelId never re-queues a skipped_low_signal row", async () => {
+    const { engine, human, agent, scopeId, ids } = await seedTwoProseTwoStubs();
+    const llm = mockLlm(({ userPrompt }) => markerPayload(userPrompt));
+    await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+    }).run();
+
+    // A model switch re-queues real enrichments only…
+    const switched = engine.enrichmentStore.listUnenrichedEvidenceIds(scopeId, {
+      modelId: "different-model",
+    });
+    expect(switched.map((entry) => entry.id).sort()).toEqual([ids.proseA, ids.proseB].sort());
+    expect(switched.map((entry) => entry.id)).not.toContain(ids.stubA);
+    expect(switched.map((entry) => entry.id)).not.toContain(ids.stubB);
+
+    // …and the scope-wide queue (no modelId) is empty: nothing is pending.
+    expect(engine.enrichmentStore.listUnenrichedEvidenceIds(scopeId)).toEqual([]);
+    expect(ids.stubA.length).toBeGreaterThan(0);
+    expect(human.principalId).toBeTruthy();
+  }, 30_000);
+});
+
+/* -------------------------------- 7. the coverage memo watches skipped flips */
+
+describe("Wave 33B — coverage watermark watches the skipped count", () => {
+  test("flipping a row between skipped_low_signal and enriched invalidates immediately", async () => {
+    const { engine, human, agent, scopeId, ids } = await seedTwoProseTwoStubs();
+    const llm = mockLlm(({ userPrompt }) => markerPayload(userPrompt));
+    await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+    }).run();
+
+    // Prime the memo with the settled answer.
+    const first = listScopeDocuments(engine.db, scopeId).coverage;
+    expect(first.enrichedChunks).toBe(2);
+    expect(first.skippedLowSignalChunks).toBe(2);
+    expect(first.graphComplete).toBe(true);
+
+    // Flip ONE stub to `enriched` in place: same row, same `content_hash`, same
+    // `enriched_at` — only `status` changes, so only the skipped component of
+    // the watermark can catch it.
+    engine.db
+      .prepare(`UPDATE enrichment_state SET status = 'enriched' WHERE evidence_id = ?`)
+      .run(ids.stubA);
+    const flipped = listScopeDocuments(engine.db, scopeId).coverage;
+    expect(flipped.enrichedChunks).toBe(3);
+    expect(flipped.skippedLowSignalChunks).toBe(1);
+    expect(flipped.graphComplete).toBe(true);
+    const coreAfterFlip = queryGraphCore(engine.db, scopeId).stats;
+    expect(coreAfterFlip.enrichedEvidence).toBe(3);
+    expect(coreAfterFlip.skippedLowSignalEvidence).toBe(1);
+
+    // Flip it back: the memo must move again, immediately.
+    engine.db
+      .prepare(`UPDATE enrichment_state SET status = 'skipped_low_signal' WHERE evidence_id = ?`)
+      .run(ids.stubA);
+    const restored = listScopeDocuments(engine.db, scopeId).coverage;
+    expect(restored.enrichedChunks).toBe(2);
+    expect(restored.skippedLowSignalChunks).toBe(2);
+    expect(queryGraphCore(engine.db, scopeId).stats.skippedLowSignalEvidence).toBe(2);
+    expect(enrichmentStateRow(engine, ids.stubA)?.status).toBe("skipped_low_signal");
+    expect(ids.stubB.length).toBeGreaterThan(0);
+    expect(human.principalId).toBeTruthy();
   }, 30_000);
 });

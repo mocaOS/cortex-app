@@ -3410,7 +3410,6 @@ paths:
                   scopeId: scope:private
                   status: cancelled
                   mode: full
-                  profile: full
                   concurrency: 4
                   abortRequested: true
                   startedAt: 1789257100000
@@ -9475,10 +9474,17 @@ components:
             skippedLowSignal:
               type: integer
               description: |
-                Chunks skipped as low-signal: shorter than 80 characters or
-                below a 30% letter ratio. Always part of `skippedChunks`; the
-                breakdown lets a caller tell a noisy corpus apart from an
-                already-enriched one. Omitted when zero or not yet computed.
+                Chunks skipped as low-signal and terminally stamped
+                `enrichment_state.status = 'skipped_low_signal'` at 0 LLM calls
+                and 0 tokens. A chunk is low-signal when it is shorter than 80
+                characters, falls below a 30% letter ratio, or carries fewer
+                than 40 letters of word-like prose outside markdown-table rows
+                and fence markers (a pure separator/numeric-code stub) — while
+                fenced code whose docstrings, comments or identifiers carry real
+                natural-language words is kept and enriched. Always part of
+                `skippedChunks`; the breakdown lets a caller tell a noisy corpus
+                apart from an already-enriched one. Omitted when zero or not yet
+                computed.
             skippedAlreadyEnriched:
               type: integer
               description: Chunks skipped because this `(evidence_id, content_hash)` pair was already enriched. Part of `skippedChunks`; omitted when zero.
@@ -10935,8 +10941,12 @@ components:
       additionalProperties: false
     EnrichJobView:
       type: object
-      description: One enrichment job as the daemon records it. Cancelling a job never drops its partial progress.
-      required: [jobId, scopeId, status, mode, profile, concurrency, startedAt]
+      description: |
+        One enrichment job as the daemon records it. Cancelling a job never
+        drops its partial progress. There is no `profile` any more: Tier D is
+        one unified compact pipeline, so the deprecated request field is neither
+        stored on the job nor echoed back.
+      required: [jobId, scopeId, status, mode, concurrency, startedAt]
       properties:
         jobId:
           type: string
@@ -10948,9 +10958,6 @@ components:
         mode:
           type: string
           enum: [full, communities]
-        profile:
-          type: string
-          enum: [full, fast]
         concurrency:
           type: integer
           minimum: 1

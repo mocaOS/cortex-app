@@ -120,10 +120,6 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
       enriched_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_enrichment_state_scope ON enrichment_state(scope_id, enriched_at);
-    -- Wave 33: additive status index, so the coverage watermark can count
-    -- skipped_low_signal rows as an index-only seek instead of a per-call scan
-    -- of every enrichment_state row in the scope.
-    CREATE INDEX IF NOT EXISTS idx_enrichment_state_status ON enrichment_state(scope_id, status);
 
     CREATE TABLE IF NOT EXISTS community_summaries (
       scope_id TEXT NOT NULL,
@@ -329,6 +325,14 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
   // existing v2 database: legacy rows default to `enriched`, so no schema
   // version bump and no backfill is needed.
   ensureColumn(db, "enrichment_state", "status", "TEXT NOT NULL DEFAULT 'enriched'");
+  // The index must be created AFTER the column exists: on a pre-33B database
+  // `CREATE INDEX ... (status)` would otherwise fail with `no such column:
+  // status` — before `ensureColumn` ever got the chance to add it. It also
+  // keeps the coverage watermark's skipped-count an index-only seek instead of
+  // a per-call scan of every `enrichment_state` row in the scope.
+  db.exec(
+    `CREATE INDEX IF NOT EXISTS idx_enrichment_state_status ON enrichment_state(scope_id, status)`,
+  );
 }
 
 // ---------------------------------------------------------------------------

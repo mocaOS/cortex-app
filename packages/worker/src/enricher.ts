@@ -267,10 +267,11 @@ const LONG_DOCUMENT_TRIGGER_CHARS = 3_200;
 const MIN_CHUNK_CHARS = 80;
 const MIN_LETTER_RATIO = 0.3;
 /**
- * Prose characters a chunk must keep outside fenced code and markdown-table
- * rows before it is treated as a real document rather than a stub. Pure
- * table-separator / code-fence-only blocks carry < 40 prose characters, while
- * a document that merely *contains* a table keeps its prose lines.
+ * Letters of word-like prose a chunk must keep outside markdown-table rows and
+ * fence markers before it is treated as a real document rather than a stub.
+ * Pure separator / numeric-code stubs carry fewer than 40, while real prose —
+ * and fenced code whose docstrings, comments or identifiers spell words —
+ * clears it comfortably.
  */
 const MIN_PROSE_CHARS = 40;
 const MAX_ENTITY_NAME_CHARS = 120;
@@ -594,7 +595,6 @@ export function ensureGraphEnrichmentSchema(db: DatabaseHandle): void {
       enriched_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_enrichment_state_scope ON enrichment_state(scope_id, enriched_at);
-    CREATE INDEX IF NOT EXISTS idx_enrichment_state_status ON enrichment_state(scope_id, status);
 
     CREATE TABLE IF NOT EXISTS community_summaries (
       scope_id TEXT NOT NULL,
@@ -627,6 +627,12 @@ export function ensureGraphEnrichmentSchema(db: DatabaseHandle): void {
   if (!stateColumns.has("status")) {
     db.exec(`ALTER TABLE enrichment_state ADD COLUMN status TEXT NOT NULL DEFAULT 'enriched'`);
   }
+  // Strictly after the column exists: a pre-33B database has no `status` yet,
+  // so creating this index in the block above would abort the whole migration
+  // with `no such column: status`.
+  db.exec(
+    `CREATE INDEX IF NOT EXISTS idx_enrichment_state_status ON enrichment_state(scope_id, status)`,
+  );
 }
 
 /* --------------------------------------------------------------- utilities */
@@ -755,28 +761,42 @@ function isGarbledContent(content: string): boolean {
  * skipped, never real prose and never a benchmark document.
  */
 function proseCharCount(content: string): number {
-  const withoutCode = content.replace(/```[\s\S]*?(?:```|$)/gu, " ");
-  const proseLines = withoutCode
+  const withoutTables = content
     .split(/\r?\n/u)
     .filter((line) => {
       const trimmed = line.trim();
       if (trimmed.length === 0) return false;
       // A markdown table row is either a separator (`|---|:--:|`) or a row that
-      // starts and ends with a pipe.
+      // starts and ends with a pipe: pipes and dashes are structure, not prose.
       if (/^\|?[\s:|-]+\|?$/u.test(trimmed)) return false;
       if (/^\|.*\|$/u.test(trimmed)) return false;
       return true;
     })
-    .join(" ");
-  return (proseLines.match(/[\p{L}\p{N}]/gu) ?? []).length;
+    .join("\n");
+  // Fence markers are structure; their *contents* still count, because a fenced
+  // code block often carries the only natural language in the chunk (docstrings,
+  // comments, log messages). Stripping whole fences used to throw a 266-char
+  // Python/TS chunk with real docstrings away as "low signal".
+  const withoutFenceMarkers = withoutTables.replace(/^[ \t]*```.*$/gmu, " ");
+  // Count letters inside word-like runs (runs of >= 2 letters): sentences,
+  // docstrings, comments and identifiers qualify; `{|}`, `=>`, `);`, `1.2.3`
+  // and separator tables do not.
+  let letters = 0;
+  for (const word of withoutFenceMarkers.match(/\p{L}{2,}/gu) ?? []) letters += word.length;
+  return letters;
 }
 
 /**
  * `skipped_low_signal` predicate: content the extractor would only burn tokens
  * on. It keeps the historic `isGarbledContent` gate (< 80 chars or < 30% letter
- * ratio) and adds obvious non-prose stubs (pure table separators, code-fence
- * only, punctuation soup) that keep a high letter ratio but carry fewer than
- * {@link MIN_PROSE_CHARS} prose characters outside code/table punctuation.
+ * ratio) and adds obvious non-prose stubs — pure markdown separators, numeric
+ * tables and symbol soup — that keep a high letter ratio but carry fewer than
+ * {@link MIN_PROSE_CHARS} letters of word-like prose outside table rows and
+ * fence markers.
+ *
+ * Fenced code is never dropped wholesale: a code chunk whose docstrings,
+ * comments or identifiers spell real words clears the threshold and is
+ * enriched, while a chunk of pure syntax (`{`, `}`, `=>`, `);`) does not.
  */
 function isLowSignalContent(content: string): boolean {
   if (isGarbledContent(content)) return true;
@@ -797,6 +817,10 @@ function evidenceDocKey(evidence: { id: string; sourceUri?: string | null }): st
 function sanitizeFenceSource(source: string): string {
   return source
     .replace(/"/gu, "%22")
+    // Angle brackets are escaped too: a hostile `sourceUri` must never be able
+    // to emit `>>>` (or `<<<`) inside the fence tag and break the block.
+    .replace(/</gu, "%3C")
+    .replace(/>/gu, "%3E")
     .replace(/[\r\n\t]+/gu, " ")
     .trim()
     .slice(0, 300);
@@ -1447,11 +1471,11 @@ export class GraphEnrichmentWorker {
 
     let payload: Record<string, unknown>;
     try {
-      // A twelve-chunk fast batch asks for far more JSON than a 2k-token cap
-      // allows; the completion was then truncated mid-object and parsed as a
-      // hard failure for *every* chunk in the batch. Large batches get the
-      // wider budget, small ones keep the historical one.
-      const maxOutputTokens = batch.chunks.length > 4 ? 4_096 : 2_048;
+      // Every extraction call gets the wide budget: a dense 1–4 chunk batch
+      // (exactly what bisection produces) can still ask for more JSON than the
+      // old 2,048-token cap allowed, and a truncated completion would fail the
+      // whole batch again. 4,096 is cheap insurance, not a new ceiling.
+      const maxOutputTokens = 4_096;
       const completion = await this.llm.completeJson(
         this.extractSystemPrompt(),
         userPrompt,
@@ -2641,25 +2665,16 @@ export class GraphEnrichmentWorker {
    * counting the same garbled stubs as permanent gaps. A repair (new
    * `content_hash` with real prose) enters `candidates`, runs the LLM and is
    * overwritten by {@link markEnriched} with `status = 'enriched'`.
+   *
+   * The write goes through the one `EnrichmentStore` helper (never duplicated
+   * SQL), so the worker and the store can never disagree about the row shape.
    */
   private markSkippedLowSignal(evidence: EvidenceRecord): void {
-    this.engine.db
-      .prepare(
-        `INSERT INTO enrichment_state
-         (evidence_id, scope_id, content_hash, model_id, status, entities_extracted,
-          relations_extracted, beliefs_extracted, enriched_at)
-         VALUES (?, ?, ?, 'system:low-signal', 'skipped_low_signal', 0, 0, 0, ?)
-         ON CONFLICT(evidence_id) DO UPDATE SET
-           scope_id = excluded.scope_id,
-           content_hash = excluded.content_hash,
-           model_id = excluded.model_id,
-           status = 'skipped_low_signal',
-           entities_extracted = 0,
-           relations_extracted = 0,
-           beliefs_extracted = 0,
-           enriched_at = excluded.enriched_at`,
-      )
-      .run(evidence.id, this.scopeId, evidence.contentHash, Date.now());
+    this.engine.enrichmentStore.markEvidenceSkippedLowSignal({
+      evidenceId: evidence.id,
+      scopeId: this.scopeId,
+      contentHash: evidence.contentHash,
+    });
   }
 
   /* --------------------------------------------------- phase 2: consolidate */
