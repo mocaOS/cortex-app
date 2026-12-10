@@ -1,0 +1,294 @@
+name: release-packages
+
+# Distribution gate for the five publishable `@mocaos/*` npm packages and the
+# `mocaos-cortex` PyPI wheel.
+#
+# Triggered ONLY by a semver release tag (`v2.0.0`, `v2.0.0-alpha.1`) or by a
+# manual dispatch, which defaults to `dry_run: true`. A branch push must never
+# publish anything: the npm/PyPI artefact has to be traceable to an immutable
+# tag, and `main` still carries v1 while `v2` is promoted (see
+# docs/engineering/RELEASE-RUNBOOK.md).
+#
+# Least privilege: `contents: read` plus the OIDC token. npm publishes with an
+# automation token (NPM_TOKEN, scope `@mocaos`) and `--provenance` over OIDC;
+# PyPI publishes with OIDC Trusted Publishing and no stored credential at all.
+# Publishing only ever happens on a tag push: a manual dispatch is a pure dry
+# run (build + pack + smoke), even with `dry_run: false`.
+
+"on":
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build + smoke only (skip npm and PyPI publish)"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: release-packages-${{ github.ref }}
+  # A release is never cancelled halfway through a publish sequence.
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  # OIDC: `npm publish --provenance` and PyPI trusted publishing.
+  id-token: write
+
+env:
+  BUN_VERSION: "1.4.4"
+  NODE_VERSION: "22"
+  PYTHON_VERSION: "3.13"
+
+jobs:
+  verify-gates:
+    name: Release gates (TypeScript, Python, docs, skills)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Assert the tag matches the packed version
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#v}"
+          packed_version="$(node -e '
+            const fs = require("node:fs");
+            const source = fs.readFileSync("scripts/release/lib.ts", "utf8");
+            const match = source.match(/export const VERSION = "([^"]+)"/u);
+            if (!match) { console.error("missing VERSION in scripts/release/lib.ts"); process.exit(1); }
+            process.stdout.write(match[1]);
+          ')"
+          if [ "$tag_version" != "$packed_version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME (version $tag_version) does not match the packed version $packed_version" >&2
+            exit 1
+          fi
+          echo "tag $GITHUB_REF_NAME matches packed version $packed_version"
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: TypeScript test suites
+        run: bun run test:ts
+
+      - name: Python suites (evaluation stats, execution graphs, Hermes adapter, Python SDK)
+        run: bun run test:py
+
+      - name: Conformance suites
+        run: bun run test:conformance
+
+      - name: End-to-end suites
+        run: bun run test:e2e
+
+      - name: Docs validated against source
+        run: node apps/docs/scripts/validate-docs.mjs --root .
+
+      - name: Skills manifest is current
+        run: node apps/skills-portal/scripts/build-manifest.mjs --check
+
+      # Distribution artefacts are built, not assumed: the docs site compiles
+      # (Zudoku SSR + prerender) and the five npm tarballs are packed and
+      # smoke-tested on Bun and Node 22 before anything can be published.
+      - name: Docs site build
+        env:
+          DOCS_URL: https://docs.cortex.eco
+        run: |
+          bun install --cwd apps/docs --frozen-lockfile
+          bun run --cwd apps/docs build
+
+      - name: npm client packages build and consumer smoke
+        run: bun run scripts/release/pack-and-smoke.ts
+
+  npm-packages:
+    name: npm packages (@mocaos/*)
+    needs: verify-gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          registry-url: https://registry.npmjs.org
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      # Packs all five publishable packages, installs the real tarballs into an
+      # empty consumer directory outside the workspace and drives the CLI, the
+      # MCP stdio server and the consumer imports on Bun AND Node 22. Nothing is
+      # published if this step fails.
+      - name: Pack and smoke (Bun + Node 22 consumers)
+        run: bun run scripts/release/pack-and-smoke.ts
+
+      - name: Resolve the staged package set
+        id: staged
+        run: |
+          set -euo pipefail
+          latest="$(ls -dt /tmp/opencode/cortex-pack-* | head -n 1)"
+          result="$(node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const reportPath = path.join(process.argv[1], "report", "report.json");
+            const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
+            if (report.ok !== true) { console.error("pack-and-smoke report is not ok"); process.exit(1); }
+            process.stdout.write(`${report.packRoot}\n${report.version}\n`);
+          ' "$latest")"
+          pack_root="$(printf '%s\n' "$result" | sed -n '1p')"
+          version="$(printf '%s\n' "$result" | sed -n '2p')"
+          test -d "$pack_root/packages/core"
+          echo "pack_root=$pack_root" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "staged $version in $pack_root"
+
+      - name: Confirm NPM_TOKEN is configured
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NPM_TOKEN:-}" ]; then
+            echo "::error::tag $GITHUB_REF_NAME expects a publish, but NPM_TOKEN is not configured for this repository" >&2
+            exit 1
+          fi
+
+      # Publishes exactly the staged, smoke-tested directories — never the
+      # workspace sources. Dependency order is load-bearing: a later package's
+      # exact version range only resolves once the earlier one is on the
+      # registry. The dist-tag comes from the packed version, so a prerelease can
+      # never move `latest`. Strictly tag-gated: a manual dispatch never publishes.
+      - name: Publish to npm
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          pack_root="${{ steps.staged.outputs.pack_root }}"
+          version="${{ steps.staged.outputs.version }}"
+          case "$version" in
+            *-*) dist_tag=alpha ;;
+            *) dist_tag=latest ;;
+          esac
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [ "$tag_version" != "$version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match the smoke-tested version $version" >&2
+              exit 1
+            fi
+          fi
+          echo "publishing $version with --tag $dist_tag"
+          for short in core mcp sdk cli pi; do
+            dir="$pack_root/packages/$short"
+            test -f "$dir/package.json" || { echo "::error::missing staged package $short" >&2; exit 1; }
+            name="$(node -p 'require(process.argv[1]).name' "$dir/package.json")"
+            echo "--- npm publish $name@$version ---"
+            ( cd "$dir" && npm publish --access public --provenance --tag "$dist_tag" )
+          done
+
+      - name: Verify the registry serves what was published
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${{ steps.staged.outputs.version }}"
+          case "$version" in
+            *-*) dist_tag=alpha ;;
+            *) dist_tag=latest ;;
+          esac
+          for name in @mocaos/cortex-core @mocaos/cortex-mcp @mocaos/cortex-client @mocaos/cortex @mocaos/cortex-pi; do
+            resolved="$(npm view "$name@$dist_tag" version)"
+            echo "$name@$dist_tag -> $resolved"
+            if [ "$resolved" != "$version" ]; then
+              echo "::error::$name@$dist_tag resolved to $resolved, expected $version" >&2
+              exit 1
+            fi
+          done
+
+  pypi-package:
+    name: PyPI wheel (mocaos-cortex)
+    needs: verify-gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # `build` lives in its own venv so the wheel is produced by an isolated
+      # backend, not by whatever the runner image happens to ship.
+      - name: Build sdist + wheel in a clean venv
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/build-venv"
+          "$RUNNER_TEMP/build-venv/bin/python" -m pip install --disable-pip-version-check --upgrade pip build
+          "$RUNNER_TEMP/build-venv/bin/python" -m build --outdir "$RUNNER_TEMP/dist" packages/sdk-python
+          ls -l "$RUNNER_TEMP/dist"
+
+      # A second, independent venv: the wheel must import from a machine that
+      # has nothing but the wheel installed (`--no-deps`, because the SDK
+      # declares zero runtime dependencies).
+      - name: Install the wheel into a second clean venv (no dependencies)
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/verify-venv"
+          "$RUNNER_TEMP/verify-venv/bin/python" -m pip install --disable-pip-version-check --upgrade pip
+          "$RUNNER_TEMP/verify-venv/bin/python" -m pip install --no-deps --disable-pip-version-check "$RUNNER_TEMP"/dist/*.whl
+
+      - name: Import check (core + every framework bridge)
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/verify-venv/bin/python" - <<'PY'
+          import importlib
+
+          modules = (
+              "cortex_memory",
+              "cortex_memory.integrations.openai_agents",
+              "cortex_memory.integrations.langgraph",
+              "cortex_memory.integrations.litellm",
+              "cortex_memory.integrations.crewai",
+              "cortex_memory.integrations.pydantic_ai",
+          )
+          for name in modules:
+              importlib.import_module(name)
+              print(f"import ok: {name}")
+          PY
+
+      - name: Python SDK unit tests
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/verify-venv/bin/python" -m unittest discover \
+            -s packages/sdk-python/tests -p 'test_*.py' -v
+
+      # PyPI trusted publishing (OIDC). Strictly tag-gated: a manual dispatch is
+      # a dry run, and re-publishing an existing version is always a new tag.
+      - name: Publish to PyPI
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: ${{ runner.temp }}/dist

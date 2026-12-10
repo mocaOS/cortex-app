@@ -22,7 +22,8 @@ node_modules
 *.sqlite-shm
 .env
 .env.*
-apps/docs
+# apps/docs stays in the context: deploy/coolify/Dockerfile.docs builds the
+# Zudoku site from these sources (its node_modules/dist are excluded above).
 apps/skills-portal
 native
 evals
