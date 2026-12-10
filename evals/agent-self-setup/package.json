@@ -1,0 +1,16 @@
+{
+  "name": "@mocaos/cortex-agent-self-setup",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Judge-free agent self-setup evaluation: an agent that receives only SKILL.md and the daemon's /mcp endpoint must discover, verify, connect, sync, recall and retract GitLab, WebDAV and Paperless-ngx sources without any hardcoded source list.",
+  "scripts": {
+    "test": "bun test test",
+    "run": "bun run src/run.ts --mock"
+  },
+  "dependencies": {
+    "@mocaos/cortex": "workspace:*",
+    "@mocaos/cortex-core": "workspace:*"
+  }
+}
