@@ -27,6 +27,8 @@ __all__ = [
     "DEFAULT_URL",
     "DEFAULT_SCOPE",
     "DEFAULT_TIMEOUT_S",
+    "DEFAULT_READ_ONLY",
+    "DEFAULT_SYNC_TURNS",
     "config_path",
     "load_config",
     "save_config",
@@ -35,6 +37,8 @@ __all__ = [
 DEFAULT_URL = "http://127.0.0.1:8787"
 DEFAULT_SCOPE = "private"
 DEFAULT_TIMEOUT_S = 5
+DEFAULT_READ_ONLY = False
+DEFAULT_SYNC_TURNS = True
 
 #: Panel descriptor. Field vocabulary is the one Hermes documents for
 #: ``get_config_schema()``: key, description, secret, required, env_var, url,
@@ -80,6 +84,27 @@ CONFIG_SCHEMA = [
         "step": 1,
     },
     {
+        "key": "read_only",
+        "description": (
+            "The Cortex role is read-only: skip automatic transcript capture "
+            "(explicit cortex_record/cortex_assert/cortex_forget still try and "
+            "surface the server's insufficient_role envelope)"
+        ),
+        "type": "boolean",
+        "default": DEFAULT_READ_ONLY,
+        "required": False,
+    },
+    {
+        "key": "sync_turns",
+        "description": (
+            "Record each primary turn automatically as hermes_turn evidence "
+            "(turn off to keep recall without per-turn writes)"
+        ),
+        "type": "boolean",
+        "default": DEFAULT_SYNC_TURNS,
+        "required": False,
+    },
+    {
         "key": "api_key",
         "description": "Cortex API key (written to .env by Hermes, never to cortex.json)",
         "type": "string",
@@ -97,6 +122,42 @@ SECRET_KEYS = frozenset({"api_key", "token", "secret", "password"})
 CONFIG_KEYS = frozenset(
     field["key"] for field in CONFIG_SCHEMA if field["key"] not in SECRET_KEYS
 )
+
+#: Keys stored as JSON booleans, coerced so a panel string never lands raw.
+BOOLEAN_KEYS = frozenset(
+    field["key"] for field in CONFIG_SCHEMA if field.get("type") == "boolean"
+)
+
+_TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
+_FALSE_WORDS = frozenset({"0", "false", "no", "off"})
+
+
+def _is_blank(value: Any) -> bool:
+    """True for an empty/whitespace panel string (means "use the default")."""
+    return isinstance(value, str) and not value.strip()
+
+
+def _coerce_value(name: str, value: Any) -> Any:
+    """Normalize a panel value for one sidecar key (booleans stay booleans).
+
+    A blank string never becomes ``False``: ``save_config`` drops the stored
+    key so the field falls back to its default, matching
+    ``client._sidecar_bool("", default)``.
+    """
+    if name not in BOOLEAN_KEYS:
+        return value
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if _is_blank(value):
+        return value
+    raw = str(value).strip().lower()
+    if raw in _TRUE_WORDS:
+        return True
+    if raw in _FALSE_WORDS:
+        return False
+    return bool(raw)
 
 
 def _home(hermes_home: str = "") -> Path:
@@ -136,7 +197,9 @@ def save_config(values: Mapping[str, Any], hermes_home: str = "") -> Path:
     """Merge non-secret ``values`` into ``cortex.json`` atomically with mode 0600.
 
     Secret keys (and ``None`` values) are skipped without touching them; the
-    existing file is preserved for keys the panel did not send.
+    existing file is preserved for keys the panel did not send. A blank string
+    for a boolean key means "use the default", so any stored override of that
+    key is dropped instead of being persisted as ``False``.
     """
     path = config_path(hermes_home)
     existing: Dict[str, Any] = dict(load_config(hermes_home))
@@ -144,7 +207,10 @@ def save_config(values: Mapping[str, Any], hermes_home: str = "") -> Path:
         name = str(key)
         if name in SECRET_KEYS or name not in CONFIG_KEYS or value is None:
             continue
-        existing[name] = value
+        if name in BOOLEAN_KEYS and _is_blank(value):
+            existing.pop(name, None)
+            continue
+        existing[name] = _coerce_value(name, value)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(existing, indent=2, sort_keys=True) + "\n", encoding="utf-8")

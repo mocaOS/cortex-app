@@ -64,8 +64,9 @@ memory:
 ```
 
 Non-secret settings can also live in the provider-owned sidecar
-`$HERMES_HOME/cortex.json` (`url`, `scope`, `cli`, `timeout_s`). Secrets stay in
-`~/.hermes/.env`.
+`$HERMES_HOME/cortex.json` (`url`, `scope`, `cli`, `timeout_s`, `read_only`,
+`sync_turns`). Secrets stay in `~/.hermes/.env`; the two write-policy flags are
+sidecar-only and read no new environment variable.
 
 ### Transport and the split-brain rule
 
@@ -85,7 +86,9 @@ when the operator really does share one store between the two.
   *every* operation — a 2 s request never waits 15 s for a `forget`.
 - Unset: per-operation defaults apply and are never shortened below the
   configured (default `5`) value — `record`/`assert` 10 s, `forget` 15 s,
-  `recall`/`watch`/`health` 5 s.
+  `recall` 20 s (an explicit Tier D recall escalates through up to three
+  decomposition rounds and takes 6–20 s on large corpora), `watch` 5 s,
+  `health` 5 s (the 2 s health floor never shortens the configured default).
 
 `config_schema.py` is the dashboard panel descriptor Hermes reads next to
 `__init__.py`. Its `load_config()` / `save_config()` helpers read and atomically
@@ -142,6 +145,25 @@ institutional memory). Checkpoints still archive forks, as the v2 gate requires.
 `sync_turn` never blocks the turn: it records
 `source_class="hermes_turn"` evidence on a context-aware daemon thread, keyed by
 the turn digest so replays dedupe.
+
+Automatic writes are skipped when the Cortex role cannot write. Set
+`"read_only": true` in `cortex.json` for a read-only key, or `"sync_turns":
+false` to keep recall without per-turn writes; a **record** write that comes
+back `insufficient_role` (or an HTTP 403 naming the role restriction) — from
+automatic `sync_turn` / `on_session_end` archiving or from an explicit
+`cortex_record` — latches the same behaviour for the rest of the instance, so
+later turns stop repeating the 403. `cortex_assert` / `cortex_forget` failures
+never latch, because ingest and write are separate roles and an `ingest`-only
+key may still be allowed to record. Explicit `cortex_record` / `cortex_assert` /
+`cortex_forget` calls always reach the server and still surface the structured
+error envelope, and `on_pre_compress(…, require_checkpoint=True)` stays
+fail-closed.
+
+Ambient prefetch (`prefetch` / `queue_prefetch`) always asks for the fast
+recall path (`use_decomposer: false`, ~0.6–1.5 s) so a pre-turn recall never
+triggers a three-round Tier D escalation or blocks the turn. An explicit
+`cortex_recall` call keeps the server default unless it passes
+`use_decomposer` itself.
 
 ## Recall shape
 

@@ -34,6 +34,15 @@ Design contract (verified against ``agent/memory_provider.py`` at HEAD):
 * Recall is evidence-first, standing-labelled, citation-carrying, and fenced as
   ``instruction: false`` data. ``"nothing_known"`` is returned honestly rather
   than papered over.
+* Ambient prefetch (``prefetch`` / ``queue_prefetch``) always asks the server
+  for the **fast** recall path (``use_decomposer=False``), so a pre-turn recall
+  costs ~0.6–1.5 s instead of a three-round Tier D escalation; the explicit
+  ``cortex_recall`` tool keeps the server default (or forwards an explicit
+  ``use_decomposer`` argument).
+* Read-only roles are honoured: sidecar ``read_only``/``sync_turns`` (or a
+  per-instance latch set by an ``insufficient_role`` write) stop automatic
+  transcript writes without weakening ``on_pre_compress`` fail-closed
+  behaviour and without hiding explicit tool errors.
 * Structured server error codes (``tombstone_blocked``, ``scope_forbidden``,
   ``insufficient_role``, ``citations_unresolved``, ``belief.empty_claim_key`` …)
   survive the client into the tool envelope's ``code`` field, so the agent can
@@ -112,6 +121,11 @@ _ERASURE_MARKER_RE = re.compile(
     r"cortex[_\s-]?forget|\bforget(?:ting)?\b|crypto[_\s-]?shred|retract|tombstone",
     re.IGNORECASE,
 )
+
+#: Config keys persisted as JSON booleans by the dashboard save path.
+_BOOLEAN_CONFIG_KEYS = frozenset({"read_only", "sync_turns"})
+_TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
+_FALSE_WORDS = frozenset({"0", "false", "no", "off"})
 
 
 # ---------------------------------------------------------------------------
@@ -340,6 +354,45 @@ def _redact_forgotten(text: str, tokens: Sequence[str]) -> str:
     return _normalize_text(redacted)
 
 
+def _coerce_config_bool(name: str, value: Any) -> Any:
+    """Keep boolean sidecar fields booleans even when a panel sends a string.
+
+    A blank string never becomes ``False``: the provider's ``save_config``
+    drops the stored key so the field falls back to its default, matching
+    ``client._sidecar_bool("", default)``.
+    """
+    if name not in _BOOLEAN_CONFIG_KEYS:
+        return value
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str) and not value.strip():
+        return value
+    raw = str(value).strip().lower()
+    if raw in _TRUE_WORDS:
+        return True
+    if raw in _FALSE_WORDS:
+        return False
+    return bool(raw)
+
+
+def _is_insufficient_role(exc: BaseException) -> bool:
+    """True when ``exc`` says the configured role may not write.
+
+    Covers the structured envelope (``code="insufficient_role"``) and an HTTP
+    403 whose message names the role restriction, so a read-only key stops
+    producing one 403 per turn.
+    """
+    if str(getattr(exc, "code", "") or "").strip().lower() == "insufficient_role":
+        return True
+    message = str(exc).lower()
+    if "insufficient_role" in message:
+        return True
+    status = getattr(exc, "status", None)
+    return bool(status == 403 and "role read" in message)
+
+
 # ---------------------------------------------------------------------------
 # Provider
 # ---------------------------------------------------------------------------
@@ -363,6 +416,9 @@ class CortexMemoryProvider(MemoryProvider):
         self._cwd = ""
         self._resumed = False
         self._notice_callback: Any = None
+        #: Per-instance latch: set once a write is refused for role reasons, so
+        #: later turns stop spamming 403 POST /v1/record attempts.
+        self._read_only_latched = False
         self._lock = threading.RLock()
         self._prefetch_cache: Dict[str, str] = {}
         self._prefetch_order: List[str] = []
@@ -417,6 +473,47 @@ class CortexMemoryProvider(MemoryProvider):
         if self._client is None:
             self._client = CortexClient(self._config())
         return self._client
+
+    # -- read-only / auto-sync policy ---------------------------------------
+
+    def _is_read_only(self) -> bool:
+        """True when writes are known to be refused for this instance.
+
+        Either the operator declared a read-only role in the sidecar or a write
+        already came back ``insufficient_role`` (latched per instance — never
+        module-level, per the multiplexed-gateway isolation rule).
+        """
+        if self._read_only_latched:
+            return True
+        try:
+            return bool(self._config().read_only)
+        except Exception:  # pragma: no cover - defensive
+            return False
+
+    def _should_auto_sync(self) -> bool:
+        """True when automatic transcript writes may be attempted."""
+        if self._read_only_latched:
+            return False
+        if self._is_read_only():
+            return False
+        try:
+            return bool(self._config().sync_turns)
+        except Exception:  # pragma: no cover - defensive
+            return True
+
+    def _note_write_refusal(self, exc: BaseException) -> bool:
+        """Latch read-only when the server refuses a write for role reasons."""
+        if not _is_insufficient_role(exc):
+            return False
+        with self._lock:
+            self._read_only_latched = True
+        logger.info("cortex writes latched read-only: server refused the write role")
+        return True
+
+    def _record_write_error(self, exc: BaseException) -> None:
+        """Bookkeeping for a failed automatic write (status + read-only latch)."""
+        self._status["last_error"] = str(exc)
+        self._note_write_refusal(exc)
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -545,6 +642,9 @@ class CortexMemoryProvider(MemoryProvider):
             "last_item_count": int(self._status.get("last_item_count", 0)),
             "last_checkpoint_id": self._status.get("last_checkpoint_id", ""),
             "checkpoint_api_version": CHECKPOINT_API_VERSION,
+            # Read path stays live in both cases; only automatic writes stop.
+            "read_only": self._is_read_only(),
+            "sync_turns": self._should_auto_sync(),
         }
         if self._status.get("last_error"):
             payload["last_error"] = self._status["last_error"]
@@ -592,6 +692,9 @@ class CortexMemoryProvider(MemoryProvider):
                 self._forget_called_in_turn = False
             logger.info("cortex sync_turn skipped: erasure turn")
             return
+        if not self._should_auto_sync():
+            logger.info("cortex sync_turn skipped: read-only / sync_turns off")
+            return
         sid = str(session_id or self._session_id or "")
         digest = hashlib.sha256(
             f"{sid}\x1f{user_text}\x1f{assistant_text}".encode("utf-8")
@@ -629,6 +732,9 @@ class CortexMemoryProvider(MemoryProvider):
                     idempotency_key=digest,
                     metadata=metadata,
                 )
+            except CortexError as exc:
+                self._record_write_error(exc)
+                logger.debug("cortex sync_turn failed: %s", exc)
             except Exception as exc:
                 self._status["last_error"] = str(exc)
                 logger.debug("cortex sync_turn failed: %s", exc)
@@ -637,6 +743,10 @@ class CortexMemoryProvider(MemoryProvider):
 
     def on_session_end(self, messages: List[dict]) -> None:
         if self._agent_context == "subagent":
+            self._drain_threads(timeout=2.0)
+            return
+        if not self._should_auto_sync():
+            logger.info("cortex on_session_end skipped: read-only / sync_turns off")
             self._drain_threads(timeout=2.0)
             return
         rows = _evidence_rows(messages)
@@ -659,6 +769,9 @@ class CortexMemoryProvider(MemoryProvider):
                         "message_count": len(rows),
                     },
                 )
+            except CortexError as exc:
+                self._record_write_error(exc)
+                logger.warning("cortex on_session_end archive failed: %s", exc)
             except Exception as exc:
                 self._status["last_error"] = str(exc)
                 logger.warning("cortex on_session_end archive failed: %s", exc)
@@ -752,6 +865,14 @@ class CortexMemoryProvider(MemoryProvider):
                             "description": "Lowest standing to include",
                             "enum": ["proposed", "corroborated", "accepted"],
                             "default": "proposed",
+                        },
+                        "use_decomposer": {
+                            "type": "boolean",
+                            "description": (
+                                "Override multi-round query decomposition for this call. "
+                                "Omit to use the server default (escalating Tier D recall, "
+                                "up to ~20 s); false forces the fast single-pass recall."
+                            ),
                         },
                     },
                     "required": ["query"],
@@ -883,6 +1004,10 @@ class CortexMemoryProvider(MemoryProvider):
             if tool_name == "cortex_watch":
                 return json.dumps(self._tool_watch(args))
         except CortexError as exc:
+            if tool_name == "cortex_record":
+                # An explicit write still surfaces the structured error; it also
+                # teaches the instance to stop attempting automatic writes.
+                self._note_write_refusal(exc)
             envelope: Dict[str, Any] = {
                 "success": False,
                 "error": str(exc),
@@ -905,10 +1030,19 @@ class CortexMemoryProvider(MemoryProvider):
         k = int(args.get("k") or 6)
         max_tokens = int(args.get("max_tokens") or 1600)
         min_standing = str(args.get("min_standing") or "proposed")
+        # Explicit tool calls keep the server default (full Tier D escalation,
+        # 20 s timeout) unless the agent asks for the fast path by name.
+        use_decomposer = args.get("use_decomposer")
+        if not isinstance(use_decomposer, bool):
+            use_decomposer = None
         response = self._client_call(
             "recall",
             lambda client: client.recall(
-                query, k=k, max_tokens=max_tokens, min_standing=min_standing
+                query,
+                k=k,
+                max_tokens=max_tokens,
+                min_standing=min_standing,
+                use_decomposer=use_decomposer,
             ),
         )
         items, status = self._normalize_items(response)
@@ -1110,6 +1244,27 @@ class CortexMemoryProvider(MemoryProvider):
                 "step": 1,
             },
             {
+                "key": "read_only",
+                "description": (
+                    "The Cortex role is read-only: skip automatic transcript capture "
+                    "(explicit cortex_record/cortex_assert/cortex_forget still try and "
+                    "surface the server's insufficient_role envelope)"
+                ),
+                "type": "boolean",
+                "default": False,
+                "required": False,
+            },
+            {
+                "key": "sync_turns",
+                "description": (
+                    "Record each primary turn automatically as hermes_turn evidence "
+                    "(turn off to keep recall without per-turn writes)"
+                ),
+                "type": "boolean",
+                "default": True,
+                "required": False,
+            },
+            {
                 "key": "api_key",
                 "description": "Cortex API key (only needed when the server enforces auth)",
                 "secret": True,
@@ -1120,7 +1275,11 @@ class CortexMemoryProvider(MemoryProvider):
         ]
 
     def save_config(self, values: dict, hermes_home: str) -> None:
-        """Persist non-secret config to ``$HERMES_HOME/cortex.json`` only."""
+        """Persist non-secret config to ``$HERMES_HOME/cortex.json`` only.
+
+        Boolean fields are stored as JSON booleans. A blank string ("use the
+        default") drops any stored override instead of persisting ``False``.
+        """
         path = Path(hermes_home or self._hermes_home or os.path.expanduser("~/.hermes")) / "cortex.json"
         existing: Dict[str, Any] = {}
         try:
@@ -1131,9 +1290,13 @@ class CortexMemoryProvider(MemoryProvider):
             existing = {}
         secret_keys = {"api_key", "token", "secret"}
         for key, value in (values or {}).items():
-            if key in secret_keys or value is None:
+            name = str(key)
+            if name in secret_keys or value is None:
                 continue
-            existing[str(key)] = value
+            if name in _BOOLEAN_CONFIG_KEYS and isinstance(value, str) and not value.strip():
+                existing.pop(name, None)
+                continue
+            existing[name] = _coerce_config_bool(name, value)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
@@ -1149,7 +1312,12 @@ class CortexMemoryProvider(MemoryProvider):
         try:
             response = self._client_call(
                 "recall",
-                lambda client: client.recall(query, k=k, max_tokens=max_tokens),
+                # Ambient pre-turn prefetch must never block a turn: the fast
+                # single-pass path is ~0.6–1.5 s, while a decomposed Tier D
+                # recall runs up to three LLM rounds (6–20 s).
+                lambda client: client.recall(
+                    query, k=k, max_tokens=max_tokens, use_decomposer=False
+                ),
             )
         except Exception as exc:
             self._status["last_error"] = str(exc)

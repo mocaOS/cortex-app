@@ -472,6 +472,229 @@ class TestSyncTurn(ProviderTestBase):
         self.assertEqual("session_end", body["metadata"]["kind"])
 
 
+class TestReadOnlyAndAutoSync(ProviderTestBase):
+    """Slice A1: fast ambient prefetch + read-only session latch."""
+
+    def _latching_turn(self, provider, *, content: str = "a durable turn") -> None:
+        provider.sync_turn(content, "recorded", session_id="sess-1")
+
+    def test_prefetch_uses_the_fast_recall_path(self) -> None:
+        provider = self.provider()
+        self.assertIn("[evidence ev_0001]", provider.prefetch("when do releases train leave?"))
+        body = self.state.ops("/v1/recall")[0]["body"]
+        self.assertIs(False, body["use_decomposer"])
+
+    def test_queue_prefetch_uses_the_fast_recall_path(self) -> None:
+        provider = self.provider()
+        provider.queue_prefetch("when do releases train leave?")
+        self.assertTrue(_wait_for(lambda: len(self.state.ops("/v1/recall")) == 1))
+        body = self.state.ops("/v1/recall")[0]["body"]
+        self.assertIs(False, body["use_decomposer"])
+
+    def test_cortex_recall_tool_keeps_the_server_default(self) -> None:
+        provider = self.provider()
+        payload = json.loads(
+            provider.handle_tool_call("cortex_recall", {"query": "release train"})
+        )
+        self.assertTrue(payload["success"])
+        body = self.state.ops("/v1/recall")[0]["body"]
+        self.assertNotIn("use_decomposer", body)
+
+    def test_cortex_recall_tool_forwards_an_explicit_use_decomposer(self) -> None:
+        provider = self.provider()
+        provider.handle_tool_call(
+            "cortex_recall", {"query": "release train", "use_decomposer": False}
+        )
+        self.assertIs(False, self.state.ops("/v1/recall")[0]["body"]["use_decomposer"])
+        provider.handle_tool_call(
+            "cortex_recall", {"query": "release train again", "use_decomposer": True}
+        )
+        self.assertIs(True, self.state.ops("/v1/recall")[1]["body"]["use_decomposer"])
+
+    def test_recall_tool_schema_declares_an_optional_use_decomposer(self) -> None:
+        schema = {
+            entry["name"]: entry for entry in plugin.CortexMemoryProvider().get_tool_schemas()
+        }["cortex_recall"]
+        prop = schema["parameters"]["properties"]["use_decomposer"]
+        self.assertEqual("boolean", prop["type"])
+        self.assertTrue(prop["description"])
+        self.assertNotIn("use_decomposer", schema["parameters"]["required"])
+
+    def test_insufficient_role_latches_read_only_after_sync_turn(self) -> None:
+        self.state.fail = True
+        self.state.error_status = 403
+        self.state.error_code = "insufficient_role"
+        self.state.error_message = "api key role 'ro' cannot write"
+        provider = self.provider()
+        self.assertFalse(provider._is_read_only())
+        self._latching_turn(provider)
+        self.assertTrue(
+            _wait_for(lambda: provider._read_only_latched),
+            "the insufficient_role write never latched the instance",
+        )
+        self.assertEqual(1, len(self.state.ops("/v1/record")))
+
+        # Subsequent turns stop attempting the 403 write entirely.
+        self.state.fail = False
+        self._latching_turn(provider, content="a second turn after the refusal")
+        provider.on_session_end([{"role": "user", "content": "session fact"}])
+        time.sleep(0.2)
+        self.assertEqual(1, len(self.state.ops("/v1/record")))
+
+        status = provider.recall_status()
+        self.assertTrue(status["read_only"])
+        self.assertFalse(status["sync_turns"])
+
+    def test_403_role_read_message_latches_read_only_at_session_end(self) -> None:
+        self.state.fail = True
+        self.state.error_status = 403
+        self.state.error_code = ""
+        self.state.error_message = "api key role read-only cannot write"
+        provider = self.provider()
+        provider.on_session_end([{"role": "user", "content": "session fact"}])
+        self.assertTrue(provider._read_only_latched)
+        self.assertEqual(1, len(self.state.ops("/v1/record")))
+
+        self.state.fail = False
+        provider.on_session_end([{"role": "user", "content": "another session fact"}])
+        self.assertEqual(1, len(self.state.ops("/v1/record")))
+
+    def test_read_only_sidecar_skips_auto_writes_and_keeps_explicit_tools(self) -> None:
+        (self.home / "cortex.json").write_text(
+            json.dumps({"url": self.url, "scope": "private", "read_only": True})
+        )
+        provider = self.provider()
+        provider.sync_turn("what did we decide?", "we ship on Tuesday", session_id="sess-1")
+        provider.on_session_end([{"role": "user", "content": "session fact"}])
+        time.sleep(0.2)
+        self.assertEqual(0, len(self.state.ops("/v1/record")))
+
+        # The read path stays live.
+        self.assertIn("[evidence ev_0001]", provider.prefetch("when do releases train leave?"))
+
+        # Explicit tools still reach the server and keep their receipts.
+        recorded = json.loads(
+            provider.handle_tool_call("cortex_record", {"content": "a durable note"})
+        )
+        self.assertTrue(recorded["success"])
+        self.assertEqual(1, len(self.state.ops("/v1/record")))
+        asserted = json.loads(
+            provider.handle_tool_call(
+                "cortex_assert",
+                {
+                    "content": "Release trains are weekly.",
+                    "claim_key": "release-train#cadence",
+                    "derived_from": ["ev_0001"],
+                },
+            )
+        )
+        self.assertTrue(asserted["success"])
+        forgot = json.loads(
+            provider.handle_tool_call(
+                "cortex_forget", {"value": "release day", "reason": "corrected"}
+            )
+        )
+        self.assertTrue(forgot["success"])
+        self.assertEqual(1, len(self.state.ops("/v1/assert")))
+        self.assertEqual(1, len(self.state.ops("/v1/forget")))
+
+        status = provider.recall_status()
+        self.assertTrue(status["read_only"])
+        self.assertFalse(status["sync_turns"])
+
+    def test_sync_turns_false_skips_writes_without_claiming_read_only(self) -> None:
+        (self.home / "cortex.json").write_text(
+            json.dumps({"url": self.url, "scope": "private", "sync_turns": False})
+        )
+        provider = self.provider()
+        provider.sync_turn("what did we decide?", "we ship on Tuesday", session_id="sess-1")
+        provider.on_session_end([{"role": "user", "content": "session fact"}])
+        time.sleep(0.2)
+        self.assertEqual(0, len(self.state.ops("/v1/record")))
+        self.assertIn("[evidence ev_0001]", provider.prefetch("when do releases train leave?"))
+        status = provider.recall_status()
+        self.assertFalse(status["read_only"])
+        self.assertFalse(status["sync_turns"])
+
+    def test_explicit_cortex_record_surfaces_insufficient_role_and_latches(self) -> None:
+        self.state.fail = True
+        self.state.error_status = 403
+        self.state.error_code = "insufficient_role"
+        self.state.error_message = "api key role 'ro' cannot write"
+        provider = self.provider()
+        payload = json.loads(
+            provider.handle_tool_call("cortex_record", {"content": "a durable note"})
+        )
+        self.assertFalse(payload["success"])
+        self.assertEqual("insufficient_role", payload["code"])
+        self.assertTrue(provider._read_only_latched)
+        self.assertTrue(provider._is_read_only())
+
+    def test_insufficient_role_on_assert_or_forget_does_not_latch(self) -> None:
+        # ingest and write are separate roles: an ingest-only key may still be
+        # allowed to record, so only record failures may latch read-only.
+        self.state.fail = True
+        self.state.error_status = 403
+        self.state.error_code = "insufficient_role"
+        self.state.error_message = "api key role 'ingest' cannot assert"
+        provider = self.provider()
+        asserted = json.loads(
+            provider.handle_tool_call(
+                "cortex_assert",
+                {
+                    "content": "Release trains are weekly.",
+                    "claim_key": "release-train#cadence",
+                    "derived_from": ["ev_0001"],
+                },
+            )
+        )
+        self.assertFalse(asserted["success"])
+        self.assertEqual("insufficient_role", asserted["code"])
+        forgot = json.loads(
+            provider.handle_tool_call(
+                "cortex_forget", {"value": "release day", "reason": "corrected"}
+            )
+        )
+        self.assertFalse(forgot["success"])
+        self.assertEqual("insufficient_role", forgot["code"])
+        self.assertFalse(provider._read_only_latched)
+        self.assertTrue(provider._should_auto_sync())
+
+    def test_on_pre_compress_stays_fail_closed_when_read_only_latched(self) -> None:
+        self.state.fail = True
+        self.state.error_status = 403
+        self.state.error_code = "insufficient_role"
+        self.state.error_message = "api key role 'ro' cannot write"
+        provider = self.provider()
+        self._latching_turn(provider)
+        self.assertTrue(_wait_for(lambda: provider._read_only_latched))
+
+        with self.assertRaises(RuntimeError) as caught:
+            provider.on_pre_compress(CHECKPOINT_MESSAGES, require_checkpoint=True)
+        self.assertIn("BLOCKED_MISSING_PREREQUISITE", str(caught.exception))
+        self.assertFalse((self.home / "cortex" / "checkpoints.json").exists())
+
+        # The checkpoint write itself is not suppressed by the latch: once the
+        # server accepts writes again the same retry succeeds.
+        self.state.fail = False
+        result = provider.on_pre_compress(CHECKPOINT_MESSAGES, require_checkpoint=True)
+        self.assertIn("ckpt_", result)
+
+    def test_read_only_latch_is_per_instance(self) -> None:
+        self.state.fail = True
+        self.state.error_status = 403
+        self.state.error_code = "insufficient_role"
+        latched = self.provider()
+        self._latching_turn(latched)
+        self.assertTrue(_wait_for(lambda: latched._read_only_latched))
+
+        fresh = plugin.CortexMemoryProvider()
+        self.assertFalse(fresh._read_only_latched)
+        fresh.initialize("sess-2", hermes_home=str(self.home), agent_context="primary")
+        self.assertFalse(fresh._is_read_only())
+        self.assertTrue(fresh._should_auto_sync())
+
+
 class TestForgetErasureCascade(ProviderTestBase):
     """Regression for C09_mcp_forget_cascade (live Hermes Agent v0.19.0).
 
@@ -1020,7 +1243,25 @@ class TestTimeouts(ProviderTestBase):
         self.assertFalse(config.timeout_explicit)
         self.assertEqual(10.0, config.timeout_for("record"))
         self.assertEqual(15.0, config.timeout_for("forget"))
-        self.assertEqual(5.0, config.timeout_for("recall"))
+        # Slice A1: the recall default moved 5.0 -> 20.0 so an explicit Tier D
+        # recall (6-20 s on large corpora) never hits a socket timeout.
+        self.assertEqual(20.0, config.timeout_for("recall"))
+        self.assertEqual(5.0, config.timeout_for("watch"))
+        # health: never shorter than the configured (default 5 s) timeout.
+        self.assertEqual(5.0, config.timeout_for("health"))
+
+    def test_recall_default_timeout_covers_escalated_tier_d_recalls(self) -> None:
+        config = plugin.CortexConfig()
+        self.assertGreaterEqual(config.timeout_for("recall"), 20.0)
+        # ... and an explicit timeout still wins for recall (precedence kept).
+        for explicit in (
+            plugin.CortexConfig(timeout_s=2.0, timeout_explicit=True),
+            plugin.CortexConfig.resolve(env={"CORTEX_TIMEOUT_S": "2"}, sidecar={}),
+            plugin.CortexConfig.resolve(env={}, sidecar={"timeout_s": 2}),
+        ):
+            self.assertTrue(explicit.timeout_explicit)
+            self.assertEqual(2.0, explicit.timeout_for("recall"))
+            self.assertEqual(2.0, explicit.timeout_for("forget"))
 
     def test_env_timeout_is_marked_explicit(self) -> None:
         config = plugin.CortexConfig.resolve(env={"CORTEX_TIMEOUT_S": "3"}, sidecar={})
@@ -1067,6 +1308,112 @@ class TestTimeouts(ProviderTestBase):
         self.assertLess(elapsed, 1.0, "the configured timeout was ignored")
         self.assertEqual("unreachable", caught.exception.code)
         self.state.delay_s = 0.0
+
+
+class TestRecallPayloadAndSidecarFlags(ProviderTestBase):
+    """Slice A1: fast-path switch + sidecar read_only/sync_turns (no env vars)."""
+
+    def _capturing_client(self) -> tuple:
+        client = plugin.CortexClient(
+            plugin.CortexConfig(
+                url=self.url, timeout_s=2.0, timeout_explicit=True, allow_cli_fallback=False
+            )
+        )
+        seen: list = []
+
+        def fake_http(method, path, body, timeout):
+            seen.append({"method": method, "path": path, "body": dict(body or {})})
+            return {"items": []}
+
+        client._http = fake_http  # type: ignore[assignment]
+        return client, seen
+
+    def test_recall_omits_use_decomposer_unless_the_caller_states_it(self) -> None:
+        client, seen = self._capturing_client()
+        client.recall("release train")
+        self.assertNotIn("use_decomposer", seen[-1]["body"])
+        client.recall("release train", use_decomposer=False)
+        self.assertIs(False, seen[-1]["body"]["use_decomposer"])
+        client.recall("release train", use_decomposer=True)
+        self.assertIs(True, seen[-1]["body"]["use_decomposer"])
+        self.assertEqual(client.ROUTE_RECALL, seen[-1]["path"])
+
+    def test_recall_use_decomposer_reaches_the_server_over_http(self) -> None:
+        provider = self.provider()
+        provider.prefetch("when do releases train leave?")
+        body = self.state.ops("/v1/recall")[0]["body"]
+        self.assertIs(False, body["use_decomposer"])
+
+    def test_sidecar_flags_default_to_write_enabled(self) -> None:
+        config = plugin.CortexConfig.resolve(env={}, sidecar={})
+        self.assertFalse(config.read_only)
+        self.assertTrue(config.sync_turns)
+        self.assertEqual(False, plugin.CortexConfig().read_only)
+        self.assertEqual(True, plugin.CortexConfig().sync_turns)
+
+    def test_sidecar_reads_read_only_and_sync_turns(self) -> None:
+        config = plugin.CortexConfig.resolve(
+            env={}, sidecar={"read_only": True, "sync_turns": False}
+        )
+        self.assertTrue(config.read_only)
+        self.assertFalse(config.sync_turns)
+        # JSON-ish string forms from a hand-edited file are coerced too.
+        config = plugin.CortexConfig.resolve(
+            env={}, sidecar={"read_only": "true", "sync_turns": "false"}
+        )
+        self.assertTrue(config.read_only)
+        self.assertFalse(config.sync_turns)
+        config = plugin.CortexConfig.resolve(
+            env={}, sidecar={"read_only": False, "sync_turns": True}
+        )
+        self.assertFalse(config.read_only)
+        self.assertTrue(config.sync_turns)
+
+    def test_no_new_environment_variables_are_read(self) -> None:
+        config = plugin.CortexConfig.resolve(
+            env={"CORTEX_READ_ONLY": "1", "CORTEX_SYNC_TURNS": "0"}, sidecar={}
+        )
+        self.assertFalse(config.read_only)
+        self.assertTrue(config.sync_turns)
+
+    def test_sidecar_file_flags_reach_the_provider(self) -> None:
+        (self.home / "cortex.json").write_text(
+            json.dumps({"url": self.url, "scope": "private", "read_only": True})
+        )
+        provider = self.provider()
+        self.assertTrue(provider._is_read_only())
+        self.assertFalse(provider._should_auto_sync())
+        status = provider.recall_status()
+        self.assertTrue(status["read_only"])
+        self.assertFalse(status["sync_turns"])
+
+    def test_provider_save_config_persists_boolean_flags_without_secrets(self) -> None:
+        provider = plugin.CortexMemoryProvider()
+        provider.save_config(
+            {
+                "read_only": "true",
+                "sync_turns": False,
+                "api_key": "cortex_rw_secret",
+            },
+            str(self.home),
+        )
+        raw = (self.home / "cortex.json").read_text(encoding="utf-8")
+        data = json.loads(raw)
+        self.assertIs(True, data["read_only"])
+        self.assertIs(False, data["sync_turns"])
+        self.assertNotIn("api_key", data)
+        self.assertNotIn("cortex_rw_secret", raw)
+
+    def test_provider_save_config_blank_boolean_values_use_the_default(self) -> None:
+        provider = plugin.CortexMemoryProvider()
+        provider.save_config({"sync_turns": False, "read_only": True}, str(self.home))
+        provider.save_config({"sync_turns": " ", "read_only": ""}, str(self.home))
+        data = json.loads((self.home / "cortex.json").read_text(encoding="utf-8"))
+        self.assertNotIn("sync_turns", data)
+        self.assertNotIn("read_only", data)
+        config = plugin.CortexConfig.resolve(env={}, sidecar=data)
+        self.assertTrue(config.sync_turns)
+        self.assertFalse(config.read_only)
 
 
 class TestCliFallbackPolicy(ProviderTestBase):
@@ -1412,6 +1759,57 @@ class TestConfigSchemaModule(unittest.TestCase):
         self.assertNotIn("cortex_rw_secret", raw)
         self.assertEqual(0o600, stat.S_IMODE(path.stat().st_mode))
 
+    def test_boolean_flags_are_non_secret_panel_fields(self) -> None:
+        fields = {field["key"]: field for field in config_schema.CONFIG_SCHEMA}
+        for key, default in (("read_only", False), ("sync_turns", True)):
+            field = fields[key]
+            self.assertEqual("boolean", field["type"])
+            self.assertIs(default, field["default"])
+            self.assertTrue(field["description"])
+            self.assertFalse(field.get("secret", False))
+            self.assertIn(key, config_schema.CONFIG_KEYS)
+            self.assertNotIn(key, config_schema.SECRET_KEYS)
+
+    def test_save_config_persists_boolean_flags_without_secrets(self) -> None:
+        path = config_schema.save_config(
+            {
+                "read_only": True,
+                "sync_turns": "false",
+                "api_key": "cortex_rw_secret",
+                "unknown": "value",
+            },
+            str(self.home),
+        )
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        self.assertIs(True, data["read_only"])
+        self.assertIs(False, data["sync_turns"])
+        self.assertNotIn("api_key", data)
+        self.assertNotIn("unknown", data)
+        self.assertNotIn("cortex_rw_secret", raw)
+        self.assertEqual(0o600, stat.S_IMODE(path.stat().st_mode))
+        loaded = config_schema.load_config(str(self.home))
+        self.assertTrue(loaded["read_only"])
+        self.assertFalse(loaded["sync_turns"])
+
+    def test_blank_boolean_values_fall_back_to_the_default(self) -> None:
+        # A cleared panel field ("") means "use the default", never False:
+        # the stored override is dropped and the effective config is the
+        # documented default (matching client._sidecar_bool("", default)).
+        config_schema.save_config({"sync_turns": False, "read_only": True}, str(self.home))
+        path = config_schema.save_config(
+            {"sync_turns": "", "read_only": "   "}, str(self.home)
+        )
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertNotIn("sync_turns", data)
+        self.assertNotIn("read_only", data)
+        loaded = config_schema.load_config(str(self.home))
+        self.assertNotIn("sync_turns", loaded)
+        self.assertNotIn("read_only", loaded)
+        config = plugin.CortexConfig.resolve(env={}, sidecar=loaded)
+        self.assertTrue(config.sync_turns)
+        self.assertFalse(config.read_only)
+
 
 class TestCli(ProviderTestBase):
     def _argv(self, *parts: str) -> list:
@@ -1557,6 +1955,135 @@ class TestCli(ProviderTestBase):
         self.assertEqual(1, code)
         self.assertFalse(payload["success"])
         self.assertIn("cortex HTTP 500", payload["error"])
+
+
+class TestCliHermesRegistration(ProviderTestBase):
+    """Slice A1: Hermes v0.19 hands over the ``cortex`` parser it built itself."""
+
+    def _cortex_parser(self) -> argparse.ArgumentParser:
+        parser = argparse.ArgumentParser(prog="hermes cortex")
+        self.assertIs(parser, cli.register_cli(parser))
+        return parser
+
+    def test_register_cli_reuses_the_hermes_cortex_parser(self) -> None:
+        parser = self._cortex_parser()
+        args = parser.parse_args(["--hermes-home", str(self.home), "status", "--json"])
+        self.assertEqual("status", args.cortex_command)
+        self.assertIs(cli.cmd_status, args.handler)
+        self.assertIs(cli.cmd_status, args.func)
+
+    def test_no_nested_cortex_level_remains(self) -> None:
+        parser = self._cortex_parser()
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                parser.parse_args(["cortex", "status"])
+        self.assertEqual(2, caught.exception.code)
+
+    def test_cortex_command_dispatches_the_selected_subcommand(self) -> None:
+        parser = self._cortex_parser()
+        args = parser.parse_args(["--hermes-home", str(self.home), "status", "--json"])
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = cli.cortex_command(args)
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(0, code)
+        self.assertEqual("cortex", payload["provider"])
+        self.assertEqual(self.url, payload["url"])
+
+    def test_cortex_command_without_a_subcommand_prints_help(self) -> None:
+        parser = self._cortex_parser()
+        before = len(self.state.requests)
+        args = parser.parse_args(["--hermes-home", str(self.home)])
+        self.assertIsNone(args.handler)
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = cli.cortex_command(args)
+        self.assertEqual(0, code)
+        out = buffer.getvalue()
+        self.assertIn("usage:", out)
+        for command in ("status", "verify", "recall", "sync"):
+            self.assertIn(command, out)
+        self.assertEqual(before, len(self.state.requests), "help must not touch the network")
+
+    def test_hermes_v019_dispatch_runs_every_command(self) -> None:
+        # Mirrors plugins/memory/__init__.py + hermes_cli/main.py: the host
+        # builds the `cortex` parser, calls register_cli, looks up
+        # `cortex_command` by name and dispatches args.func(args).
+        root = argparse.ArgumentParser(prog="hermes")
+        subparsers = root.add_subparsers(dest="command")
+        plugin_parser = subparsers.add_parser("cortex", help="Cortex", description="Cortex")
+        cli.register_cli(plugin_parser)
+        handler_fn = getattr(cli, "cortex_command", None)
+        self.assertTrue(callable(handler_fn))
+        plugin_parser.set_defaults(func=handler_fn)
+
+        cases = {"status": [], "verify": [], "recall": ["release train"], "sync": []}
+        for command, extra in cases.items():
+            args = root.parse_args(
+                ["cortex", "--hermes-home", str(self.home), command, *extra]
+            )
+            self.assertEqual(command, args.cortex_command)
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                code = int(args.func(args) or 0)
+            self.assertEqual(0, code, buffer.getvalue())
+            self.assertTrue(buffer.getvalue().strip())
+
+        # A bare `hermes cortex` prints help and still succeeds.
+        args = root.parse_args(["cortex"])
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = int(args.func(args) or 0)
+        self.assertEqual(0, code)
+        self.assertIn("usage:", buffer.getvalue())
+
+    def test_register_cli_still_accepts_a_standalone_parser(self) -> None:
+        parser = argparse.ArgumentParser(prog="hermes")
+        cortex = cli.register_cli(parser)
+        self.assertIsNot(parser, cortex)
+        self.assertEqual("hermes", parser.prog)
+        args = parser.parse_args(["cortex", "status"])
+        self.assertEqual("status", args.cortex_command)
+        self.assertIs(cli.cmd_status, args.handler)
+        self.assertIs(cli.cmd_status, args.func)
+
+    def test_register_cli_still_accepts_a_subparsers_action(self) -> None:
+        parser = argparse.ArgumentParser(prog="hermes")
+        action = parser.add_subparsers(dest="command")
+        cli.register_cli(action)
+        args = parser.parse_args(["cortex", "verify"])
+        self.assertEqual("verify", args.cortex_command)
+        self.assertIs(cli.cmd_verify, args.handler)
+
+    def test_every_subcommand_carries_func_and_handler(self) -> None:
+        parser = self._cortex_parser()
+        cases = {
+            "status": [],
+            "verify": [],
+            "recall": ["query"],
+            "sync": [],
+        }
+        for command, extra in cases.items():
+            args = parser.parse_args([command, *extra])
+            self.assertEqual(command, args.cortex_command)
+            self.assertIs(getattr(cli, f"cmd_{command}"), args.handler)
+            self.assertIs(getattr(cli, f"cmd_{command}"), args.func)
+
+    def test_cortex_command_is_exported(self) -> None:
+        self.assertIn("cortex_command", cli.__all__)
+        self.assertTrue(callable(cli.cortex_command))
+        self.assertIn("register_cli", cli.__all__)
+        self.assertIn("main", cli.__all__)
+
+    def test_main_keeps_working_for_standalone_callers(self) -> None:
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = cli.main(
+                ["cortex", "--hermes-home", str(self.home), "status", "--json"]
+            )
+        self.assertEqual(0, code)
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual("cortex", payload["provider"])
 
 
 class TestPluginCatalogEntry(unittest.TestCase):

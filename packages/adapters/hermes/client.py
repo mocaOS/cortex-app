@@ -33,7 +33,16 @@ Timeout precedence (documented, not implicit):
   ``forget``.
 * Otherwise the per-operation defaults below apply, never shorter than the
   configured (default) timeout: ``record``/``assert`` 10 s, ``forget`` 15 s,
-  ``recall``/``watch``/``health`` 5 s.
+  ``recall`` 20 s (an explicit Tier D recall escalates through up to three
+  decomposition rounds and takes 6–20 s on large corpora, so a shorter default
+  broke the read path with socket timeouts), ``watch`` 5 s, ``health`` 5 s
+  (the 2 s health floor never shortens the configured default).
+
+Read-only / sync policy (sidecar only — **no new environment variables**):
+``$HERMES_HOME/cortex.json`` may carry ``"read_only": true`` (server role is
+read-only: skip automatic transcript writes) and ``"sync_turns": false``
+(retain automatic recall but stop writing turns). Both default to write-enabled
+so an untouched profile behaves exactly as before.
 
 Errors carry the **structured server code**. When an HTTP error body is the
 Cortex envelope ``{"success": false, "error": "…", "code": "…"}`` the raised
@@ -84,7 +93,10 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"}
 _OP_TIMEOUTS = {
     "record": 10.0,
     "assert": 10.0,
-    "recall": 5.0,
+    # Tier D recalls escalate through up to three decomposition rounds and
+    # legitimately take 6–20 s on large corpora; 5 s produced socket timeouts
+    # (and spurious CLI fallbacks) on the read path.
+    "recall": 20.0,
     "forget": 15.0,
     "watch": 5.0,
     "health": 2.0,
@@ -188,6 +200,20 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
+def _sidecar_bool(value: Any, default: bool) -> bool:
+    """Coerce a sidecar JSON value to a bool; ``None``/blank keeps ``default``."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    raw = _clean(value).lower()
+    if not raw:
+        return default
+    return raw not in {"0", "false", "no", "off"}
+
+
 @dataclass(frozen=True)
 class CortexConfig:
     """Resolved, immutable client configuration (one per provider instance)."""
@@ -202,6 +228,10 @@ class CortexConfig:
     allow_cli_fallback: bool = True
     #: True when the operator forced the fallback (env or explicit override).
     allow_cli_forced: bool = False
+    #: Sidecar ``read_only``: the server role cannot write, skip auto-sync.
+    read_only: bool = False
+    #: Sidecar ``sync_turns``: keep automatic per-turn transcript writes.
+    sync_turns: bool = True
 
     @classmethod
     def resolve(
@@ -282,6 +312,10 @@ class CortexConfig:
             cli=cli_path,
             allow_cli_fallback=bool(allow_cli),
             allow_cli_forced=bool(allow_cli_forced),
+            # Provider-owned sidecar flags only (zero environment-variable
+            # budget): write-enabled defaults keep untouched profiles identical.
+            read_only=_sidecar_bool(side.get("read_only"), False),
+            sync_turns=_sidecar_bool(side.get("sync_turns"), True),
         )
 
     @property
@@ -397,7 +431,15 @@ class CortexClient:
         scope: Optional[str] = None,
         as_of: str = "",
         include_history: bool = False,
+        use_decomposer: Optional[bool] = None,
     ) -> Dict[str, Any]:
+        """Evidence-first recall.
+
+        ``use_decomposer`` is only sent when the caller states it: ``False``
+        forces the fast single-pass path (ambient prefetch), ``True`` forces
+        multi-round decomposition, ``None`` leaves the server default (Tier D
+        escalation for an explicit tool call).
+        """
         payload: Dict[str, Any] = {
             "query": query,
             "k": max(1, int(k)),
@@ -408,6 +450,8 @@ class CortexClient:
         }
         if as_of:
             payload["as_of"] = as_of
+        if use_decomposer is not None:
+            payload["use_decomposer"] = bool(use_decomposer)
         return self._call("recall", "POST", self.ROUTE_RECALL, payload)
 
     def assert_belief(

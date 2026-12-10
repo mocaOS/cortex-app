@@ -1,8 +1,14 @@
 """``hermes cortex`` CLI commands for the Cortex v2 memory provider.
 
 Hermes discovers this file next to ``__init__.py`` and calls
-``register_cli(subparser)`` so the provider can add top-level commands. Four
-commands are registered, all speaking to Cortex **only** through
+``register_cli(subparser)`` so the provider can add top-level commands. Hermes
+v0.19 builds the ``cortex`` parser itself (``subparsers.add_parser("cortex")``,
+``prog`` ending in ``cortex``) and dispatches through
+``getattr(cli_module, "cortex_command")``; older hosts pass the raw subparsers
+action; standalone callers (tests, :func:`main`) pass a plain argument parser.
+All three shapes are supported — the ``cortex`` parser is never nested twice.
+
+Four commands are registered, all speaking to Cortex **only** through
 :class:`client.CortexClient` (no direct HTTP, no third-party deps):
 
 ``hermes cortex status``   local configuration/availability probe (no network;
@@ -29,10 +35,28 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, TextIO
 
-__all__ = ["register_cli", "main"]
+__all__ = ["register_cli", "main", "cortex_command"]
 
 PLUGIN_DIR = Path(__file__).resolve().parent
 CLI_VERSION = "2.0.0-alpha.1"
+
+CORTEX_USAGE = (
+    "usage: hermes cortex {status,verify,recall,sync} ...\n"
+    "\n"
+    "Cortex v2 institutional memory (evidence-first recall, fail-closed\n"
+    "checkpoints, local sync).\n"
+    "\n"
+    "commands:\n"
+    "  status   show local configuration/availability (--advice: one /health probe)\n"
+    "  verify   probe server health and the read path\n"
+    "  recall   evidence-first recall with standing and citations\n"
+    "  sync     show deltas since a sequence, or record a note as evidence\n"
+)
+
+_CORTEX_DESCRIPTION = (
+    "Cortex v2 institutional memory: evidence-first recall with "
+    "standing and citations, fail-closed checkpoints and local sync."
+)
 
 
 def _load_client_module() -> Any:
@@ -62,11 +86,42 @@ format_tier_advice = _client_module.format_tier_advice
 # helpers
 # ---------------------------------------------------------------------------
 
-def _add_parser(container: Any, name: str, **kwargs: Any) -> argparse.ArgumentParser:
-    """Accept either a subparsers action or a bare top-level parser."""
+def _is_cortex_parser(candidate: Any) -> bool:
+    """True when ``candidate`` already *is* the ``cortex`` command parser.
+
+    Hermes v0.19 does ``plugin_parser = subparsers.add_parser("cortex", ...)``
+    and hands that parser (``prog`` like ``"hermes cortex"``) straight to
+    ``register_cli``. Nesting a second ``cortex`` level there is what made
+    ``hermes cortex status`` fail with ``invalid choice: 'status'``.
+    """
+    if not isinstance(candidate, argparse.ArgumentParser):
+        return False
+    prog = str(getattr(candidate, "prog", "") or "")
+    return prog.strip().split()[-1:] == ["cortex"]
+
+
+def _cortex_parser(container: Any) -> argparse.ArgumentParser:
+    """Return the parser that owns the ``status|verify|recall|sync`` commands.
+
+    * a subparsers action (older Hermes) → ``add_parser("cortex")``;
+    * a parser whose ``prog`` already ends in ``cortex`` (Hermes v0.19) → used
+      as-is, never nested again;
+    * anything else (standalone tests, :func:`main`) → a nested ``cortex``
+      subparser, exactly as before.
+    """
     if hasattr(container, "add_parser"):
-        return container.add_parser(name, **kwargs)
-    return container.add_subparsers(dest=f"{name}_parser").add_parser(name, **kwargs)
+        return container.add_parser(
+            "cortex",
+            help="Cortex v2 institutional memory (recall, verify, sync)",
+            description=_CORTEX_DESCRIPTION,
+        )
+    if _is_cortex_parser(container):
+        return container
+    return container.add_subparsers(dest="cortex_parser").add_parser(
+        "cortex",
+        help="Cortex v2 institutional memory (recall, verify, sync)",
+        description=_CORTEX_DESCRIPTION,
+    )
 
 
 def _hermes_home(args: argparse.Namespace) -> str:
@@ -351,18 +406,13 @@ def cmd_sync(args: argparse.Namespace) -> int:
 def register_cli(subparser: Any) -> argparse.ArgumentParser:
     """Register ``hermes cortex status|verify|recall|sync``.
 
-    ``subparser`` may be the top-level ``argparse`` subparsers action Hermes
-    passes in, or a plain parser (used by tests and ``main``).
+    ``subparser`` may be the ``cortex`` parser Hermes v0.19 creates itself, the
+    top-level ``argparse`` subparsers action older hosts pass in, or a plain
+    parser (used by tests and ``main``). The ``cortex`` parser is used directly
+    whenever the host already made one, so ``hermes cortex status`` never turns
+    into a nested ``hermes cortex cortex status``.
     """
-    cortex = _add_parser(
-        subparser,
-        "cortex",
-        help="Cortex v2 institutional memory (recall, verify, sync)",
-        description=(
-            "Cortex v2 institutional memory: evidence-first recall with "
-            "standing and citations, fail-closed checkpoints and local sync."
-        ),
-    )
+    cortex = _cortex_parser(subparser)
     cortex.add_argument(
         "--hermes-home",
         default=os.environ.get("HERMES_HOME", "").strip(),
@@ -380,12 +430,12 @@ def register_cli(subparser: Any) -> argparse.ArgumentParser:
         action="store_true",
         help="probe /health once and print live 3-light tier advice (network)",
     )
-    status.set_defaults(handler=cmd_status, cortex_command="status")
+    status.set_defaults(handler=cmd_status, func=cmd_status, cortex_command="status")
 
     verify = commands.add_parser("verify", help="probe server health and the read path")
     verify.add_argument("--query", default="cortex verify", help="recall probe query")
     verify.add_argument("--json", action="store_true", help="machine-readable output")
-    verify.set_defaults(handler=cmd_verify, cortex_command="verify")
+    verify.set_defaults(handler=cmd_verify, func=cmd_verify, cortex_command="verify")
 
     recall = commands.add_parser("recall", help="evidence-first recall")
     recall.add_argument("query", help="entity names and concrete keywords")
@@ -400,7 +450,7 @@ def register_cli(subparser: Any) -> argparse.ArgumentParser:
         help="lowest standing to include",
     )
     recall.add_argument("--json", action="store_true", help="machine-readable output")
-    recall.set_defaults(handler=cmd_recall, cortex_command="recall")
+    recall.set_defaults(handler=cmd_recall, func=cmd_recall, cortex_command="recall")
 
     sync = commands.add_parser("sync", help="show deltas since a sequence or record a note")
     sync.add_argument("content", nargs="?", default="", help="note to record as evidence")
@@ -408,10 +458,29 @@ def register_cli(subparser: Any) -> argparse.ArgumentParser:
         "--since-seq", type=_non_negative_int, default=None, help="last seen change sequence"
     )
     sync.add_argument("--json", action="store_true", help="machine-readable output")
-    sync.set_defaults(handler=cmd_sync, cortex_command="sync")
+    sync.set_defaults(handler=cmd_sync, func=cmd_sync, cortex_command="sync")
 
-    cortex.set_defaults(handler=None, cortex_command="")
+    # A bare `hermes cortex` prints help; the host dispatches `args.func(args)`
+    # (Hermes v0.19) while `main`/older hosts read `args.handler`.
+    cortex.set_defaults(handler=None, func=cortex_command, cortex_command="")
     return cortex
+
+
+def cortex_command(args: argparse.Namespace) -> int:
+    """Hermes v0.19 dispatch point: run the selected ``cortex`` subcommand.
+
+    Hermes looks this function up by name (``getattr(cli_mod,
+    "cortex_command")``), binds it as ``func`` and calls ``args.func(args)``.
+    With no subcommand selected it prints the command summary and succeeds so
+    a bare ``hermes cortex`` is never an error.
+    """
+    handler = getattr(args, "handler", None)
+    if not callable(handler):
+        handler = getattr(args, "func", None)
+    if callable(handler) and handler is not cortex_command:
+        return int(handler(args) or 0)
+    sys.stdout.write(CORTEX_USAGE)
+    return 0
 
 
 def _build_parser(prog: str = "hermes") -> argparse.ArgumentParser:
