@@ -320,6 +320,24 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
       ON entity_degrees(scope_id, degree DESC, entity_id);
   `);
 
+  // Wave 33 (perf): the two graph lookups that had no index to seek into —
+  // `mergeEntityInto`'s `UPDATE relations ... WHERE scope_id = ? AND
+  // to_entity_id = ?`, the orphan-entity probes, and the scope-partitioned
+  // `entity_links` readers — scanned whole tables (500k relations / 92k
+  // entities on the live corpus). Purely additive and idempotent: no schema
+  // version bump, no backfill; a bare database without the curated tables is
+  // simply skipped because `ensureEnrichmentSchema` also runs on those.
+  if (tableExists(db, "relations")) {
+    db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_relations_scope_to ON relations(scope_id, to_entity_id)`,
+    );
+  }
+  if (tableExists(db, "entity_links")) {
+    db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_entity_links_scope_entity ON entity_links(scope_id, entity_id)`,
+    );
+  }
+
   // Wave 33: `enrichment_state.status` ('enriched' | 'skipped_low_signal') is
   // what makes completion accounting honest. Additive and idempotent on every
   // existing v2 database: legacy rows default to `enriched`, so no schema

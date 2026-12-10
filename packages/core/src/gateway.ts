@@ -165,6 +165,13 @@ CREATE TABLE IF NOT EXISTS evidence (
 );
 CREATE INDEX IF NOT EXISTS idx_evidence_scope_seq ON evidence(scope_id, seq);
 CREATE INDEX IF NOT EXISTS idx_evidence_scope_status ON evidence(scope_id, status);
+-- Wave 33 (perf): connector incremental sync groups the chunk hashes of one
+-- already-stored source document (SELECT content_hash, COUNT(*) FROM evidence
+-- WHERE scope_id = ? AND source_uri = ? GROUP BY content_hash). Without this
+-- index every call walks the whole scope (68,863 chunks on the live corpus);
+-- with it the scan is a covering index seek on the single changed source_uri,
+-- and the trailing content_hash column also supplies the GROUP BY order.
+CREATE INDEX IF NOT EXISTS idx_evidence_scope_uri_hash ON evidence(scope_id, source_uri, content_hash);
 
 CREATE TABLE IF NOT EXISTS encryption_keys (
   key_id TEXT PRIMARY KEY,
@@ -260,6 +267,12 @@ CREATE TABLE IF NOT EXISTS entity_links (
 );
 CREATE INDEX IF NOT EXISTS idx_entity_links_subject ON entity_links(subject_type, subject_id);
 CREATE INDEX IF NOT EXISTS idx_entity_links_entity ON entity_links(entity_id);
+-- Wave 33 (perf): the pre-33 index is (entity_id) alone, so a
+-- scope-partitioned probe — the orphan-entity check and every entity_links
+-- reader filtered by scope_id and entity_id — could not seek on its leading
+-- column and fell back to scanning links of every scope. (scope_id,
+-- entity_id) makes that an O(1) covering seek.
+CREATE INDEX IF NOT EXISTS idx_entity_links_scope_entity ON entity_links(scope_id, entity_id);
 
 CREATE TABLE IF NOT EXISTS auto_entity_links (
   scope_id TEXT NOT NULL,
@@ -292,6 +305,12 @@ CREATE TABLE IF NOT EXISTS relations (
   UNIQUE(scope_id, from_entity_id, to_entity_id, predicate)
 );
 CREATE INDEX IF NOT EXISTS idx_relations_scope_from ON relations(scope_id, from_entity_id);
+-- Wave 33 (perf): the reverse incidence had no index at all, so the
+-- mergeEntityInto retarget (UPDATE relations SET to_entity_id = ? WHERE
+-- scope_id = ? AND to_entity_id = ?) and the orphan-entity probe scanned the
+-- entire relations table (500k rows on the live corpus). (scope_id,
+-- to_entity_id) turns both into a seek.
+CREATE INDEX IF NOT EXISTS idx_relations_scope_to ON relations(scope_id, to_entity_id);
 CREATE INDEX IF NOT EXISTS idx_relations_belief ON relations(belief_id);
 
 -- Wave 31: additive, self-maintaining incidence-degree cache. One row per
