@@ -21,6 +21,8 @@ export * from "./csv.ts";
 export * from "./office.ts";
 export * from "./pdf.ts";
 export * from "./json-yaml.ts";
+export * from "./code-graph.ts";
+export * from "./loader-registry.ts";
 
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
 
