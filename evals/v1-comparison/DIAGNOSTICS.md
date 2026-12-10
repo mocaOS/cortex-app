@@ -1,5 +1,32 @@
 # BEIR-quick diagnostic — why v1 plain search leads v2 Tier D on four queries
 
+## Resolution — BEIR `standard` (60 queries, 477 docs)
+
+The decisive check ran. On the **same 60-query BEIR SciFact `standard` slice** (477 documents,
+split hash `157bb2be…7ca2c`) with the **same model identities** on both sides
+(`qwen3-vl-embedding-2b` 2048-d, `local-rerank`, `local-agent`), v2 Tiers C and D beat v1's best
+BEIR arm — its plain `/api/search`, the arm that led on `quick`. Zero forbidden hits, zero query
+errors and zero provider errors on every arm and tier.
+
+| System | nDCG@10 | Recall@10 | MRR@10 | Query p50 / p95 | Δ nDCG@10 vs v1 `search` |
+|---|---:|---:|---:|---:|---:|
+| v1 — plain `/api/search` (best BEIR arm) | **82.80** | 94.1% | 80.2% | 103.4 / 151.7 ms | — |
+| v2 Tier A — Basic (CPU rerank, zero keys) | 72.36 | 88.4% | 68.9% | 68.5 / 95.1 ms | −10.44 pts |
+| v2 Tier B — Improved (+ GPU reranker) | 79.85 | 93.3% | 76.8% | 1193.0 / 1502.9 ms | −2.95 pts |
+| v2 Tier C — Embeddings (+ dense vectors) | **86.65** | 98.3% | 83.3% | 714.1 / 1004.7 ms | **+3.85 pts** |
+| v2 Tier D — Full stack (+ parallel LLM graph, 8×) | **86.46** | 98.3% | 83.0% | 663.9 / 1020.0 ms | **+3.66 pts** |
+
+**Verdict: the four-query `quick` lead was a slice artifact.** v2 wins **+3.66 to +3.85 nDCG@10**
+and **+4.2 pp Recall@10** on the 60-query slice, at both tiers that use the same embedding model
+as v1. Tier D routed all 60 queries fast and answered at `0.930×` Tier C's p50, so the closure
+is not bought with graph latency. Tier A and Tier B are measured on a hash embedder and sit below
+v1 on BEIR; they are tiers, not the fair same-model comparison.
+
+Honest limits on this check: single run per configuration; v1 `search` was scored after Phase A
+completed (477/477 documents, 0 failed) with per-chunk relationships only; v1 `context` (which
+scored `25.00` on `quick`) was not re-scored after Phase B was stopped. Receipt:
+`snapshots/2026-12-10-v2-beir-standard.json`.
+
 **Question.** In the first comparison, v1's plain `/api/search` scores **78.77 nDCG@10** on the
 BEIR `quick` slice while v2 Tier D scores **75.03**. Is v1 genuinely better at single-hop
 retrieval, or is this slice noise?
@@ -7,8 +34,8 @@ retrieval, or is this slice noise?
 **Short answer.** It is a **four-query slice artifact** dominated by citation-style labels.
 v1 wins one query (`q:sf:13`) by one rank and another (`q:sf:36`) by one rank; v2's reranker
 helps overall. There is no evidence of a broad single-hop gap, and no simple prefix/weight
-knob fixes it. Do not quote this as “v1 beats v2 on single-hop” without the `standard` BEIR
-slice.
+knob fixes it. The `standard` BEIR slice has now been measured (Resolution above): v2 Tiers C/D
+beat v1's best BEIR arm by `+3.66` to `+3.85` nDCG@10, which confirms this was slice noise.
 
 ## Measured numbers (same 21 documents, 4 queries, same models)
 
@@ -65,8 +92,9 @@ v2's reranker **helps** overall (`0.6754 → 0.7503`). It is not the cause of th
 
 ## Improvement hypotheses for future sessions
 
-1. **Re-run BEIR `standard` (60 queries) before tuning.** If v2 is behind there, it is a real
-   single-hop gap; if not, this diagnostic is only a quick-slice artifact.
+1. **Re-run BEIR `standard` (60 queries) before tuning.** Done — see the Resolution section
+   above: v2 wins by `+3.66` to `+3.85` nDCG@10, so this diagnostic is only a quick-slice
+   artifact and there is no single-hop gap to tune.
 2. **Add a citation/lexical-prior arm or analyzer experiment.** Try a Lucene-like exact-term
    arm or a citation-style prior on scientific text; measure on `standard`, not `quick`.
 3. **Calibrate the rerank fusion.** A reciprocal-rank blend of pre-rerank and post-rerank
@@ -95,5 +123,6 @@ CORTEX_LLM_API_KEY=… CORTEX_LLM_BASE_URL=… bun diag_beir_weights.ts
 CORTEX_LLM_API_KEY=… CORTEX_LLM_BASE_URL=… bun diag_beir_ablate.ts
 ```
 
-The decisive next run is `--suite beir_scifact --scale standard` on both systems; do not
-promote the quick-slice delta into the published comparison.
+The decisive next run is `--suite beir_scifact --scale standard` on both systems; it ran
+(`snapshots/2026-12-10-v2-beir-standard.json`) and closed this diagnostic in v2's favour, so do
+not promote the quick-slice delta into the published comparison.

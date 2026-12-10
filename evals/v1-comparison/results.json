@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "generatedAt": "2026-12-10T09:18:01",
-  "status": "first pass: quick scale, single run, directional; v1 frozen, v2 replaceable",
+  "status": "first pass: quick scale plus a single-suite BEIR standard closure, single run, directional; v1 frozen, v2 replaceable",
   "policy": {
     "v1Baseline": "Frozen at ced8620 (v1.2.1). Never edit these values when refreshing v2.",
     "v2Values": "One JSON file per v2 run under snapshots/. The newest snapshot is the published comparison.",
@@ -3376,6 +3376,20 @@
         "hiddenBridge": 0.693149,
         "liveFullPassRate": 0.95,
         "liveTier0PassRate": 0.833333
+      }
+    },
+    {
+      "id": "2026-12-10-v2-beir-standard",
+      "file": "snapshots/2026-12-10-v2-beir-standard.json",
+      "date": "2026-12-10",
+      "revision": "20cd50d + Wave 30 tree",
+      "scale": "standard",
+      "scope": "single suite (beir_scifact, 477 docs / 60 queries)",
+      "headline": {
+        "v2TierCNdcg10": 0.86648,
+        "v2TierDNdcg10": 0.864616,
+        "v1SearchNdcg10": 0.828019,
+        "deltaVsV1Search": "+3.66 to +3.85 nDCG@10, +4.2 pp Recall@10"
       }
     }
   ],
@@ -6857,6 +6871,106 @@
         "forgetting_abstention": "0/10"
       }
     }
+  },
+  "beirStandardClosure": {
+    "snapshot": "snapshots/2026-12-10-v2-beir-standard.json",
+    "status": "closed",
+    "scope": "Dedicated single-suite closure, never mixed into the frozen `quick` rows. Both systems scored on the identical BEIR SciFact `standard` slice; the `quick` v1 baseline below is untouched.",
+    "slice": {
+      "suite": "beir_scifact",
+      "documents": 477,
+      "queries": 60,
+      "primaryMetric": "nDCG@10",
+      "splitHash": "157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c"
+    },
+    "models": {
+      "embedder": "qwen3-vl-embedding-2b",
+      "embeddingDim": 2048,
+      "reranker": "local-rerank",
+      "graphModel": "local-agent",
+      "sameIdentitiesOnBothSides": true
+    },
+    "v1": {
+      "revision": "ced8620 (v1.2.1)",
+      "arm": "plain /api/search",
+      "note": "v1's best arm on BEIR; scored after Phase A completed (477/477 documents, 0 failed). Phase B was stopped, so this is not a full Generate Graph run. The v1 `context` product path (25.00 on `quick`) was not re-scored at `standard`.",
+      "metrics": {
+        "ndcg10": 0.828019,
+        "recall10": 0.941111,
+        "mrr10": 0.801548
+      },
+      "latencyMs": {
+        "p50": 103.448,
+        "p95": 151.703
+      },
+      "ingest": {
+        "documents": 477,
+        "chunks": 1215,
+        "entities": 4284,
+        "perChunkRelationships": 8591
+      },
+      "forbiddenHits": 0,
+      "queryErrors": 0,
+      "providerErrors": 0
+    },
+    "v2": {
+      "revision": "20cd50d + Wave 30 tree",
+      "command": "bun run evals/tier-ladder/src/run.ts --scale standard --suites beir_scifact --cache-off --rerank-prefix",
+      "tiers": {
+        "A": {
+          "label": "Basic (CPU Rerank, Zero Keys)",
+          "metrics": { "ndcg10": 0.72359, "recall10": 0.883611, "mrr10": 0.688796 },
+          "latencyMs": { "p50": 68.471, "p95": 95.064 },
+          "ingestMs": 2444.828,
+          "forbiddenHits": 0,
+          "providerErrors": 0,
+          "queryErrors": 0
+        },
+        "B": {
+          "label": "Improved (+ Dedicated GPU Reranker)",
+          "metrics": { "ndcg10": 0.798503, "recall10": 0.932778, "mrr10": 0.768333 },
+          "latencyMs": { "p50": 1193.022, "p95": 1502.883 },
+          "ingestMs": 2650.649,
+          "forbiddenHits": 0,
+          "providerErrors": 0,
+          "queryErrors": 0
+        },
+        "C": {
+          "label": "Embeddings (+ Dense Neural Vectors + GPU Reranker)",
+          "metrics": { "ndcg10": 0.86648, "recall10": 0.983333, "mrr10": 0.832798 },
+          "latencyMs": { "p50": 714.069, "p95": 1004.746 },
+          "ingestMs": 12315.403,
+          "forbiddenHits": 0,
+          "providerErrors": 0,
+          "queryErrors": 0
+        },
+        "D": {
+          "label": "Full Stack (+ Parallel LLM Graph, 8x)",
+          "metrics": { "ndcg10": 0.864616, "recall10": 0.983333, "mrr10": 0.83002 },
+          "latencyMs": { "p50": 663.93, "p95": 1019.986 },
+          "ingestMs": 2318.822,
+          "enrichMs": 1571593.333,
+          "router": { "routedFast": 60, "escalated": 0, "fastVsMatchedCRatio": 0.93 },
+          "forbiddenHits": 0,
+          "providerErrors": 0,
+          "queryErrors": 0
+        }
+      }
+    },
+    "deltaVsV1Search": {
+      "A": { "ndcg10Points": -10.44, "recall10Pp": -5.8, "mrr10Pp": -11.3 },
+      "B": { "ndcg10Points": -2.95, "recall10Pp": -0.8, "mrr10Pp": -3.3 },
+      "C": { "ndcg10Points": 3.85, "recall10Pp": 4.2, "mrr10Pp": 3.1 },
+      "D": { "ndcg10Points": 3.66, "recall10Pp": 4.2, "mrr10Pp": 2.8 }
+    },
+    "verdict": "v2 wins +3.66 to +3.85 nDCG@10, +4.2 pp Recall@10, closing the 4-query quick-slice artifact.",
+    "honestLimits": [
+      "Single run per configuration.",
+      "v1 `search` is the only v1 arm scored at `standard`; the v1 `context` arm was not re-scored after Phase B was stopped.",
+      "v1 was scored after Phase A completed (477/477 documents, 0 failed) with per-chunk relationships only; a full v1 Generate Graph run would add time and may change retrieval.",
+      "Request shaping differs: v1 sends raw queries and full chunks; v2 uses the qwen3 query/rerank instruction prefixes and multi-window excerpts.",
+      "`--cache-off` disables disk L2 reuse across runs; in-run L1 embedding dedupe remains counted (537 hits in the Tier D run)."
+    ]
   },
   "diagnostics": {
     "beirQuick": {

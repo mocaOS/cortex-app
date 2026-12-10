@@ -1,12 +1,12 @@
 # Cortex v1 → v2 — comparative evidence
 
-**Status:** first pass, `quick` scale, one run. Directional evidence; not a release gate. v1 is **frozen**; v2 is a **replaceable snapshot**. The final published comparison keeps the v1 rows below and swaps in the newest v2 snapshot when v2 launches or improves.
+**Status:** first pass, `quick` scale, one run — plus a single-suite BEIR SciFact `standard` closure (Section 1b). Directional evidence; not a release gate. v1 is **frozen**; v2 is a **replaceable snapshot**. The final published comparison keeps the v1 rows below and swaps in the newest v2 snapshot when v2 launches or improves.
 
-**Same model identities for both systems:** `qwen3-vl-embedding-2b` (2048-d) embeddings, `local-rerank` cross-encoder, `local-agent` graph model. v1 is `ced8620` (v1.2.1). Current v2 snapshot: `0c65dfc`, `quick`, 2026-12-10. Request formatting differs: v1 sends raw queries and full chunks; v2 uses the qwen3 query/rerank instruction prefixes and multi-window excerpts.
+**Same model identities for both systems:** `qwen3-vl-embedding-2b` (2048-d) embeddings, `local-rerank` cross-encoder, `local-agent` graph model. v1 is `ced8620` (v1.2.1). Current v2 quick snapshot: `0c65dfc`, `quick`, 2026-12-10; BEIR `standard` closure: `20cd50d` + Wave 30 tree, `standard`, 2026-12-10. Request formatting differs: v1 sends raw queries and full chunks; v2 uses the qwen3 query/rerank instruction prefixes and multi-window excerpts.
 
 ## Publication rule
 
-Publish **v1 frozen + latest v2 snapshot at the same scale** (currently `quick`), at least 3 runs, same frozen slices and model identities, zero forbidden hits and zero provider errors. A `standard`-scale v1 baseline is a separate upgrade; never mix a standard v2 row with the quick v1 baseline. If any suite is behind v1, show it — the comparison stays credible because it is mechanical, not curated. Commit each v2 refresh as a new file under `snapshots/`; never edit the v1 baseline.
+Publish **v1 frozen + latest v2 snapshot at the same scale** (currently `quick`), at least 3 runs, same frozen slices and model identities, zero forbidden hits and zero provider errors. A `standard`-scale v1 baseline is a separate upgrade; never mix a standard v2 row with the quick v1 baseline. The one exception is scoped and labelled: the BEIR SciFact `standard` closure in Section 1b scores **both** systems on the identical 60-query / 477-document slice and lives in its own table, never merged into the `quick` rows. If any suite is behind v1, show it — the comparison stays credible because it is mechanical, not curated. Commit each v2 refresh as a new file under `snapshots/`; never edit the v1 baseline.
 
 ## Current snapshot
 
@@ -16,6 +16,7 @@ Publish **v1 frozen + latest v2 snapshot at the same scale** (currently `quick`)
 - Live benchmark: Tier 0 **83.3%** · full **95.0%**
 - Head-to-head vs v1's best arm: **4 wins, 1 ties, 1 losses** — not yet “wins everything”.
 - Live benchmark head-to-head: v2 full **95.0%** vs v1 best **55.0%** — **v2 wins**.
+- BEIR `standard` closure (Section 1b): v2 Tier C **86.65** / Tier D **86.46** vs v1 `search` **82.80** — **v2 wins +3.66 to +3.85 nDCG@10, +4.2 pp Recall@10**.
 
 ## 1. Tier ladder — seven frozen suites (`quick`: 206 docs / 28 queries)
 
@@ -77,7 +78,38 @@ v1's Phase B ran on MuSiQue, BEIR and governance only; the other three suites ra
 
 ### BEIR-quick diagnostic
 
-v1's one remaining lead is BEIR `quick` (78.77 vs 75.03 over **four** queries). The gap is one rank on two citation-style labels (`q:sf:13`, `q:sf:36`); v2's reranker helps overall (0.6754 → 0.7503), and query-prefix / fusion-weight / ablation experiments did not close it. Read [`DIAGNOSTICS.md`](DIAGNOSTICS.md) before treating this as a single-hop architecture gap; the decisive check is BEIR `standard` (60 queries).
+v1's one remaining lead is BEIR `quick` (78.77 vs 75.03 over **four** queries). The gap is one rank on two citation-style labels (`q:sf:13`, `q:sf:36`); v2's reranker helps overall (0.6754 → 0.7503), and query-prefix / fusion-weight / ablation experiments did not close it. Read [`DIAGNOSTICS.md`](DIAGNOSTICS.md) before treating this as a single-hop architecture gap. The decisive check — BEIR `standard` (60 queries) — has now run; Section 1b records the result.
+
+## 1b. BEIR SciFact `standard` closure (477 docs / 60 queries)
+
+Same frozen slice on both systems — `beir_scifact`, scale `standard`, **477 documents / 60
+queries**, split hash `157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c` — and
+the same model identities (`qwen3-vl-embedding-2b` 2048-d, `local-rerank`, `local-agent`). This
+is the check the `quick` diagnostic promised: it either confirms the four-query lead was slice
+noise or exposes a real single-hop gap. It confirms the artifact. Zero forbidden hits, zero query
+errors and zero provider errors on every arm and tier.
+
+| System | nDCG@10 | Recall@10 | MRR@10 | Query p50 / p95 | Ingest | Δ nDCG@10 vs v1 `search` |
+|---|---:|---:|---:|---:|---:|---:|
+| v1 — plain `/api/search` (best BEIR arm) | **82.80** | 94.1% | 80.2% | 103.4 / 151.7 ms | Phase A complete (477/477) | — |
+| v2 Tier A — Basic (CPU rerank, zero keys) | 72.36 | 88.4% | 68.9% | 68.5 / 95.1 ms | 2.44 s | −10.44 pts |
+| v2 Tier B — Improved (+ GPU reranker) | 79.85 | 93.3% | 76.8% | 1193.0 / 1502.9 ms | 2.65 s | −2.95 pts |
+| v2 Tier C — Embeddings (+ dense vectors) | **86.65** | 98.3% | 83.3% | 714.1 / 1004.7 ms | 12.32 s | **+3.85 pts** |
+| v2 Tier D — Full stack (+ parallel LLM graph, 8×) | **86.46** | 98.3% | 83.0% | 663.9 / 1020.0 ms | 2.32 s build + 26.2 min enrich | **+3.66 pts** |
+
+**Verdict: v2 wins on the 60-query slice.** Against v1's best BEIR arm, Tier C scores `86.65`
+(`+3.85`) and Tier D `86.46` (`+3.66`), with **+4.2 pp Recall@10** and **+3.1 / +2.8 pp MRR@10**.
+Tier D routed all 60 queries fast and answered at `0.930×` Tier C's p50, so the win is not bought
+with graph latency. Tier A and Tier B sit below v1 because they run the hash embedder; the
+same-model comparison is Tier C/D, which use the same `qwen3-vl-embedding-2b` as v1.
+
+Honest limits: single run per configuration; v1's `search` arm was scored after Phase A completed
+(477/477 documents, 0 failed) with per-chunk relationships only; v1 `context` — which scored
+`25.00` on `quick` — was not re-scored after Phase B was stopped. Receipt:
+[`snapshots/2026-12-10-v2-beir-standard.json`](snapshots/2026-12-10-v2-beir-standard.json).
+
+The `quick` BEIR row above therefore stays exactly as frozen (it is a real four-query result) but
+it is no longer evidence about single-hop retrieval: at `standard` scale v2 wins.
 
 ## 2. The 60-query bilingual institutional benchmark
 
@@ -119,6 +151,7 @@ Related committed evidence: the 20-probe accountability matrix (`evals/competito
 | Snapshot | Date | v2 revision | Scale | v2 Tier D 6-suite | Live full | Hidden bridge | Notes |
 |---|---|---|---|---:|---:|---:|---|
 | `2026-12-10-v2-0c65dfc-quick` | 2026-12-10 | `0c65dfc` | `quick` | 87.08 | 95.0% | 69.31 | first pass |
+| `2026-12-10-v2-beir-standard` | 2026-12-10 | `20cd50d` + Wave 30 tree | `standard` (single suite) | — | — | — | BEIR SciFact closure: 4 tiers + v1 `search`; v2 C/D beat v1 by +3.66 to +3.85 nDCG@10 |
 | `v2-launch` | TBD | TBD | `quick` (same as v1) | TBD | TBD | TBD | publish |
 
 ## 4. What this evidence supports — and what it does not
@@ -132,9 +165,9 @@ Related committed evidence: the 20-probe accountability matrix (`evals/competito
 
 **Not supported:**
 
-- “v2 wins every suite.” In this snapshot v1's plain search beats v2 Tier D on BEIR `quick` (78.8 vs 75.0) and v2 wins cross-doc synthesis by only ~1.4 points (86.5 vs 85.1). The head-to-head table above is the gate; flip its status only when every row is v2.
+- “v2 wins every suite.” In this snapshot v1's plain search beats v2 Tier D on BEIR `quick` (78.8 vs 75.0) and v2 wins cross-doc synthesis by only ~1.4 points (86.5 vs 85.1). The head-to-head table above is the gate; flip its status only when every row is v2. The BEIR `quick` row is now known to be a four-query slice artifact — at `standard` scale v2 wins by +3.66 to +3.85 and +4.2 pp Recall@10 (Section 1b) — but the frozen `quick` row stays printed until a same-scale refresh replaces it.
 - “The gap is the model stack.” Both sides used the same model identities. The gap is the architecture: tiering, retrieval arms, typed graph, standing, tombstones, abstention.
-- “These are standard-scale numbers.” They are `quick`: 3–6 queries per suite, 28 tier-ladder queries, 60 live queries, one run. Publish at the same scale as the v1 baseline; a standard v1 run is the upgrade path.
+- “These are standard-scale numbers.” The comparison rows are `quick`: 3–6 queries per suite, 28 tier-ladder queries, 60 live queries, one run. Section 1b is the one `standard`-scale comparison and it is confined to BEIR SciFact (477 docs / 60 queries); a full standard v1 baseline is still the upgrade path.
 
 ## 5. Limits
 
@@ -145,6 +178,7 @@ Related committed evidence: the 20-probe accountability matrix (`evals/competito
 - v1 embeds raw queries; v2's `HttpOpenAIEmbedder` uses the qwen3 asymmetric query prefix.
 - LongMemEval was not run on v1; the v2 100.00 there is a 3-query quick slice.
 - The live v1 arms ran per-chunk relationships only (no Phase B/communities); a full v1 “Generate Graph” run would change latency and may change retrieval.
+- The BEIR `standard` closure is one suite and one run per configuration. v1's `search` arm was scored after Phase A completed (477/477 documents, 0 failed); v1's `context` arm was not re-scored after Phase B was stopped, so it has no `standard` row.
 
 ## 6. How to refresh v2
 

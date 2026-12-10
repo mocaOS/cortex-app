@@ -1,0 +1,180 @@
+{
+  "schema": 1,
+  "id": "2026-12-10-v2-beir-standard",
+  "date": "2026-12-10",
+  "scale": "standard",
+  "suite": "beir_scifact",
+  "status": "closure",
+  "note": "Dedicated BEIR SciFact `standard` head-to-head. Never mixed into the frozen `quick` rows: this file records one suite at `standard` scale for both systems, because the decisive check after the `quick` diagnostic is the same 60-query slice on both builds.",
+  "slice": {
+    "suite": "beir_scifact",
+    "label": "Dense Scientific Retrieval (BEIR SciFact)",
+    "primaryMetric": "nDCG@10",
+    "documents": 477,
+    "queries": 60,
+    "splitHash": "157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c",
+    "sameSliceOnBothSides": true
+  },
+  "models": {
+    "embedder": "qwen3-vl-embedding-2b",
+    "embeddingDim": 2048,
+    "reranker": "local-rerank",
+    "graphModel": "local-agent",
+    "sameIdentitiesOnBothSides": true
+  },
+  "v1": {
+    "build": "ced8620 (v1.2.1)",
+    "arm": "plain /api/search",
+    "armNote": "v1's best arm on BEIR (it led on the `quick` slice and is re-scored here at the same scale); the v1 `context` product path was not re-scored at `standard`.",
+    "revision": "ced8620",
+    "metrics": {
+      "ndcg10": 0.828019,
+      "recall10": 0.941111,
+      "mrr10": 0.801548
+    },
+    "latencyMs": {
+      "n": 60,
+      "p50": 103.448,
+      "p95": 151.703,
+      "mean": 111.042733
+    },
+    "ingest": {
+      "documents": 477,
+      "documentsFailed": 0,
+      "chunks": 1215,
+      "entities": 4284,
+      "relationships": 9177,
+      "perChunkRelationships": 8591,
+      "communities": 0,
+      "note": "Scored after Phase A completed: 477/477 documents ingested, 0 failed. Phase B was stopped, so this is the plain search arm, not a full Generate Graph run."
+    },
+    "forbiddenHits": 0,
+    "queryErrors": 0,
+    "providerErrors": 0
+  },
+  "v2": {
+    "build": "20cd50d + Wave 30 tree",
+    "command": "bun run evals/tier-ladder/src/run.ts --scale standard --suites beir_scifact --cache-off --rerank-prefix",
+    "tiers": {
+      "A": {
+        "label": "Basic (CPU Rerank, Zero Keys)",
+        "metrics": {
+          "ndcg10": 0.72359,
+          "recall10": 0.883611,
+          "mrr10": 0.688796
+        },
+        "composite": 72.36,
+        "latencyMs": {
+          "n": 60,
+          "p50": 68.471,
+          "p95": 95.064
+        },
+        "ingestMs": 2444.828,
+        "enrichMs": 0,
+        "forbiddenHits": 0,
+        "providerErrors": 0,
+        "queryErrors": 0
+      },
+      "B": {
+        "label": "Improved (+ Dedicated GPU Reranker)",
+        "metrics": {
+          "ndcg10": 0.798503,
+          "recall10": 0.932778,
+          "mrr10": 0.768333
+        },
+        "composite": 79.85,
+        "latencyMs": {
+          "n": 60,
+          "p50": 1193.022,
+          "p95": 1502.883
+        },
+        "ingestMs": 2650.649,
+        "enrichMs": 0,
+        "forbiddenHits": 0,
+        "providerErrors": 0,
+        "queryErrors": 0
+      },
+      "C": {
+        "label": "Embeddings (+ Dense Neural Vectors + GPU Reranker)",
+        "metrics": {
+          "ndcg10": 0.86648,
+          "recall10": 0.983333,
+          "mrr10": 0.832798
+        },
+        "composite": 86.65,
+        "latencyMs": {
+          "n": 60,
+          "p50": 714.069,
+          "p95": 1004.746
+        },
+        "ingestMs": 12315.403,
+        "enrichMs": 0,
+        "forbiddenHits": 0,
+        "providerErrors": 0,
+        "queryErrors": 0
+      },
+      "D": {
+        "label": "Full Stack (+ Parallel LLM Graph, 8x)",
+        "metrics": {
+          "ndcg10": 0.864616,
+          "recall10": 0.983333,
+          "mrr10": 0.83002
+        },
+        "composite": 86.46,
+        "latencyMs": {
+          "n": 60,
+          "p50": 663.93,
+          "p95": 1019.986
+        },
+        "ingestMs": 2318.822,
+        "enrichMs": 1571593.333,
+        "router": {
+          "routedFast": 60,
+          "escalated": 0,
+          "escalationRate": 0,
+          "fastVsMatchedCRatio": 0.93,
+          "note": "60/60 queries routed fast; Tier D p50 is 0.930x Tier C p50."
+        },
+        "forbiddenHits": 0,
+        "providerErrors": 0,
+        "queryErrors": 0
+      }
+    }
+  },
+  "deltaVsV1Search": {
+    "A": {
+      "ndcg10Points": -10.44,
+      "recall10Pp": -5.8,
+      "mrr10Pp": -11.3
+    },
+    "B": {
+      "ndcg10Points": -2.95,
+      "recall10Pp": -0.8,
+      "mrr10Pp": -3.3
+    },
+    "C": {
+      "ndcg10Points": 3.85,
+      "recall10Pp": 4.2,
+      "mrr10Pp": 3.1
+    },
+    "D": {
+      "ndcg10Points": 3.66,
+      "recall10Pp": 4.2,
+      "mrr10Pp": 2.8
+    }
+  },
+  "verdict": "On the same 60-query BEIR SciFact `standard` slice with the same model identities, v2 Tiers C and D beat v1's best BEIR arm by +3.85 and +3.66 nDCG@10 points and +4.2 pp Recall@10. The `quick` v1 lead (78.77 vs 75.03 over four queries) was a four-query slice artifact, not a single-hop architecture gap.",
+  "honestLimits": [
+    "Single run per configuration; treat the deltas as measured direction, not a confidence interval.",
+    "v1's `search` arm is the only v1 arm scored here; it was v1's best arm on BEIR and led on the `quick` slice. The v1 `context` product path (25.00 nDCG@10 on `quick`) was not re-scored after Phase B was stopped.",
+    "The v1 arm was scored after Phase A completed (477/477 documents, 0 failed) and ran per-chunk relationships only; a full v1 Generate Graph run would add time and may change retrieval.",
+    "Request shaping differs: v1 sends raw queries and full chunks; v2 uses the qwen3 query/rerank instruction prefixes and multi-window excerpts.",
+    "Tier A and Tier B are measured on a hash embedder, so they are below v1 on BEIR; the parity and above-parity rows are Tier C and Tier D, which use the same qwen3-vl-embedding-2b model as v1.",
+    "`--cache-off` disables disk L2 reuse across runs; in-run L1 embedding dedupe inside a single tier run remains counted (537 hits in the Tier D run)."
+  ],
+  "receipts": {
+    "v1": "results-standard-beir/v1-beir-standard-search.json",
+    "v2": "results-standard-beir/v2-beir-standard.json",
+    "splitHashMatchesV2TierLadderReceipt": true
+  }
+}
