@@ -2039,22 +2039,18 @@ export function promoteAutoGraphUncapped(
          WHERE s.scope_id = ? AND s.doc_freq > 0
          GROUP BY s.normalized_name, s.doc_freq
          ORDER BY
-           -- Wave 34 (F1 §5): a capped promotion must spend its head on
-           -- cross-document BRIDGES, not on mega-hubs. An entity in 2..12
-           -- documents is the exact band the hop chain accepts as a bridge
-           -- (HOP_CHAIN_AUTO_BRIDGE_MAX_DOCS = 12): a person, book, town or
-           -- event that can connect hop 1 -> hop 2 -> hop 3. An entity in 150
-           -- documents ("United States", "January") is a generic hub that PPR
-           -- and hop-chain already reject at read time
-           -- (AUTO_HUB_DOC_FREQ_FLOOR = 30). Mega-hubs keep their entity row
-           -- when the promotion is uncapped; a capped head simply spends its
-           -- slots on bridges first, then 13..30, then >30, then singletons.
-           CASE
-             WHEN s.doc_freq BETWEEN 2 AND 12 THEN 0
-             WHEN s.doc_freq BETWEEN 13 AND 30 THEN 1
-             WHEN s.doc_freq > 30 THEN 2
-             ELSE 3
-           END ASC,
+           -- Wave 35 (F1 5 ablation): the Wave 34 bridge-bucket ordering
+           -- (2..12 docs before 13..30 before >30) was reverted. On the two
+           -- capped scopes it was measured on (musique_2wiki,
+           -- graphrag_governance) the bucket promoted generic 2..12-document
+           -- phrases ahead of the focal subject entities a capped head is
+           -- supposed to keep: a subject named in every document of a small
+           -- scope has doc_freq > 12 there, so the bucket demoted exactly the
+           -- nodes PPR and hop-chain need at hop 1. The read-time hub guards
+           -- (AUTO_HUB_DOC_FREQ_FLOOR = 30 in the hop chain) already reject
+           -- mega-hubs on their own, so a clean doc_freq DESC head is the
+           -- behaviour that survived the ablation: highest-document-frequency
+           -- names first, ties by normalized_name ASC.
            s.doc_freq DESC,
            s.normalized_name ASC
          LIMIT ?`,

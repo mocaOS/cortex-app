@@ -12,6 +12,11 @@
  *     FTS; `DeterministicMultilingualEmbedder` vectors stay bit-identical `v2`.
  *  4. `graph-queries.ts`: bridge-specificity candidate ordering in
  *     `promoteAutoGraph` (2..12-doc bridges before >30-doc mega-hubs).
+ *
+ * Wave 35 ablation follow-up: the module-4 bucket ordering was reverted to
+ * `ORDER BY s.doc_freq DESC, s.normalized_name ASC`. The two capped-head tests
+ * below now pin the reverted (surviving) behaviour and keep the Wave 34
+ * measurements visible as the reason.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -481,16 +486,19 @@ function insertAutoCandidate(
   );
 }
 
-describe("promoteAutoGraph bridge-specificity ordering", () => {
-  test("a capped head promotes 2..12-doc bridges before >30-doc mega-hubs and singletons", () => {
+describe("promoteAutoGraph bridge-specificity ordering (Wave 34 bucket, reverted by the Wave 35 ablation)", () => {
+  test("a capped head keeps the highest doc_freq names; the 2..12-doc bridge bucket is gone", () => {
     const fixture = graphFixture("bridge");
     try {
-      // Bridge sweet spot: entities mentioned in 4 documents.
+      // Bridge band: entities mentioned in 4 documents. Wave 34 promoted these
+      // ahead of the hubs; the ablation on `musique_2wiki` and
+      // `graphrag_governance` showed that is exactly how a capped head loses
+      // its focal subject entities.
       insertAutoCandidate(fixture, "bridge alpha", 4, 0);
       insertAutoCandidate(fixture, "bridge beta", 4, 1);
       insertAutoCandidate(fixture, "bridge gamma", 4, 2);
-      // Generic mega-hubs: the old `ORDER BY doc_freq DESC` head promoted these
-      // 800 biggest hubs first, which PPR and hop-chain then rejected.
+      // Generic mega-hubs: the restored `ORDER BY doc_freq DESC` head promotes
+      // the 50-document names first; read-time hub guards reject them later.
       insertAutoCandidate(fixture, "hub continent", 50, 3);
       insertAutoCandidate(fixture, "hub january", 50, 4);
       insertAutoCandidate(fixture, "hub country", 50, 5);
@@ -508,15 +516,18 @@ describe("promoteAutoGraph bridge-specificity ordering", () => {
         .graphInspect(fixture.scopeId)
         .entities.map((entity) => entity.normalizedName)
         .sort();
-      expect(names).toEqual(["bridge alpha", "bridge beta", "bridge gamma"]);
-      expect(names).not.toContain("hub continent");
+      // Wave 34 expected `["bridge alpha", "bridge beta", "bridge gamma"]`.
+      // The ablation reverted that: equal `doc_freq` ties now resolve by
+      // `normalized_name ASC`, so the three hubs head the capped promotion.
+      expect(names).toEqual(["hub continent", "hub country", "hub january"]);
+      expect(names).not.toContain("bridge alpha");
       expect(names).not.toContain("singleton note");
     } finally {
       fixture.engine.close();
     }
   });
 
-  test("medium-frequency entities (13..30 docs) outrank >30-doc hubs but not bridges", () => {
+  test("medium-frequency entities (13..30 docs) outrank bridges under the restored doc_freq head", () => {
     const fixture = graphFixture("medium");
     try {
       insertAutoCandidate(fixture, "bridge alpha", 5, 0);
@@ -531,7 +542,10 @@ describe("promoteAutoGraph bridge-specificity ordering", () => {
         .graphInspect(fixture.scopeId)
         .entities.map((entity) => entity.normalizedName)
         .sort();
-      expect(names).toEqual(["bridge alpha", "medium topic"]);
+      // Wave 34 expected `["bridge alpha", "medium topic"]` (bridge bucket
+      // first). The ablation reverted the bucket: 50 docs, then 20 docs.
+      expect(names).toEqual(["hub continent", "medium topic"]);
+      expect(names).not.toContain("bridge alpha");
     } finally {
       fixture.engine.close();
     }

@@ -350,6 +350,17 @@ export interface NoisyOrSelectionInput {
   /** Weight of the facet-coverage gain; defaults to `0.65`. */
   relevanceWeight?: number;
   coverageWeight?: number;
+  /**
+   * Additive novelty term: `noveltyWeight * clamp01(noveltyOf(id, selectedIds))`
+   * is added to the greedy objective. Defaults to `0`, and at `0` the selection
+   * is byte-identical to the module's pre-novelty behaviour.
+   */
+  noveltyWeight?: number;
+  /**
+   * Novelty of one candidate given the ids selected so far, in `[0, 1]` (values
+   * outside are clamped). Ignored while `noveltyWeight` is `0` or absent.
+   */
+  noveltyOf?: (id: string, selectedIds: readonly string[]) => number;
 }
 
 export interface NoisyOrSelectionResult {
@@ -591,6 +602,12 @@ function resolveWeight(value: number | undefined, fallback: number): number {
  * high-scoring near-duplicate loses to a lower-scoring passage covering a fresh
  * facet, and the loop never returns more than `budget` items.
  *
+ * **Optional novelty term.** When `noveltyWeight` is set (default `0`) and
+ * `noveltyOf` is supplied, the greedy objective gains `noveltyWeight *
+ * clamp01(noveltyOf(id, selectedIds))`. At the default weight the term is not
+ * evaluated at all, so the selection stays byte-identical to the pre-novelty
+ * behaviour.
+ *
  * **Governance.** A contested claim is only useful next to its other side; a
  * one-sided answer hides the disagreement. When a selected candidate names a
  * `contestedSiblingOf` that is present in `candidates` and not selected, the
@@ -608,6 +625,7 @@ export function selectNoisyOrFacetSet(
   );
   const coverageWeight = resolveWeight(input.coverageWeight, DEFAULT_COVERAGE_WEIGHT);
   const relevanceWeight = resolveWeight(input.relevanceWeight, DEFAULT_RELEVANCE_WEIGHT);
+  const noveltyWeight = resolveWeight(input.noveltyWeight, 0);
   const weights = facets.map((facet) => facet.weight);
   let totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
   if (totalWeight <= 0) {
@@ -657,13 +675,22 @@ export function selectNoisyOrFacetSet(
   const chosen = new Set<number>();
   while (selected.length < budget) {
     const fail = failureFor(selected);
+    const selectedIds =
+      noveltyWeight > 0
+        ? selected.map((index) => candidates[index]?.id ?? "")
+        : [];
     let bestIndex = -1;
     let bestValue = 0;
     for (let index = 0; index < candidates.length; index += 1) {
       if (chosen.has(index)) continue;
+      const noveltyBonus =
+        noveltyWeight > 0 && typeof input.noveltyOf === "function"
+          ? noveltyWeight * clamp01(input.noveltyOf(candidates[index]?.id ?? "", selectedIds))
+          : 0;
       const value =
         coverageWeight * marginalGain(fail, index) +
-        relevanceWeight * relevanceOf(index);
+        relevanceWeight * relevanceOf(index) +
+        noveltyBonus;
       if (bestIndex === -1) {
         bestIndex = index;
         bestValue = value;
