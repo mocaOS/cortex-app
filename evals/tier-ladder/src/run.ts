@@ -1298,6 +1298,20 @@ interface SuiteEnrichmentReceipt {
   activeEvidence: number;
   enrichedEvidence: number;
   skippedLowSignalEvidence: number;
+  /**
+   * Wave 34 E-6: per-phase LLM call receipt of this run, forwarded from
+   * `GraphEnrichmentResult.phaseCalls`. Additive and optional — a run payload
+   * that predates the counters renders "—" in the report instead of a
+   * fabricated zero.
+   */
+  phaseCalls?: {
+    extract: number;
+    bisections: number;
+    salvaged: number;
+    semanticGainLlm: number;
+    semanticGainDet: number;
+    communities: number;
+  };
 }
 
 /** Stored Tier D coverage of one scope, read after the run (never throws). */
@@ -1347,6 +1361,22 @@ function enrichmentReceiptFrom(input: {
     activeEvidence: input.progress.activeEvidence,
     enrichedEvidence: input.progress.enrichedEvidence,
     skippedLowSignalEvidence: input.progress.skippedLowSignalEvidence,
+    // Wave 34 E-6: forward the per-phase call receipt so `tier-comparison.md`
+    // can render the breakdown instead of a blended per-chunk figure. Every
+    // field is normalised (`Number(raw) || 0`) so a partial or non-numeric
+    // counter can never reach the report as `NaN`.
+    ...(input.result.phaseCalls !== undefined
+      ? {
+          phaseCalls: {
+            extract: Number(input.result.phaseCalls.extract) || 0,
+            bisections: Number(input.result.phaseCalls.bisections) || 0,
+            salvaged: Number(input.result.phaseCalls.salvaged) || 0,
+            semanticGainLlm: Number(input.result.phaseCalls.semanticGainLlm) || 0,
+            semanticGainDet: Number(input.result.phaseCalls.semanticGainDet) || 0,
+            communities: Number(input.result.phaseCalls.communities) || 0,
+          },
+        }
+      : {}),
   };
 }
 
@@ -2155,6 +2185,31 @@ export function summarizeTierEnrichment(
   const enrichedEvidence = sum((receipt) => receipt.enrichedEvidence);
   const skippedLowSignalEvidence = sum((receipt) => receipt.skippedLowSignalEvidence);
   const legacyProfileFlag = receipts.find((receipt) => receipt.legacyProfileFlag)?.legacyProfileFlag;
+  // Wave 34 E-6: accumulate the per-phase call receipt across every enriched
+  // suite. Present only when at least one run reported the counters, so a
+  // payload that predates them renders "—" rather than a fabricated zero.
+  // `Number(raw) || 0` normalises every field so a partial counter (or a
+  // non-numeric value in a legacy payload) can never produce `NaN`.
+  const phaseReceipts = receipts.filter(
+    (receipt): receipt is SuiteEnrichmentReceipt & {
+      phaseCalls: NonNullable<SuiteEnrichmentReceipt["phaseCalls"]>;
+    } => receipt.phaseCalls !== undefined,
+  );
+  const sumPhase = (
+    pick: (phase: NonNullable<SuiteEnrichmentReceipt["phaseCalls"]>) => number | undefined,
+  ): number =>
+    phaseReceipts.reduce((total, receipt) => total + (Number(pick(receipt.phaseCalls)) || 0), 0);
+  const phaseCalls =
+    phaseReceipts.length === 0
+      ? undefined
+      : {
+          extract: sumPhase((phase) => phase.extract),
+          bisections: sumPhase((phase) => phase.bisections),
+          salvaged: sumPhase((phase) => phase.salvaged),
+          semanticGainLlm: sumPhase((phase) => phase.semanticGainLlm),
+          semanticGainDet: sumPhase((phase) => phase.semanticGainDet),
+          communities: sumPhase((phase) => phase.communities),
+        };
   return {
     pipeline: receipts[0]?.pipeline ?? "tier-d-unified",
     ...(legacyProfileFlag ? { legacyProfileFlag } : {}),
@@ -2177,6 +2232,7 @@ export function summarizeTierEnrichment(
     activeEvidence,
     enrichedEvidence,
     skippedLowSignalEvidence,
+    ...(phaseCalls ? { phaseCalls } : {}),
     graphComplete: activeEvidence > 0 && enrichedEvidence + skippedLowSignalEvidence >= activeEvidence,
   };
 }

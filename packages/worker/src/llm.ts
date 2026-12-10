@@ -149,6 +149,11 @@ export function extractJsonFromText(text: string): unknown {
 
   throw new CompilerLlmError("llm.invalid_json", "model did not return parseable JSON", {
     preview: trimmed.slice(0, 240),
+    // Wave 34 E-2: the enricher's `salvageTruncatedExtractionJson` re-reads the
+    // well-formed records of a truncated body from the raw completion, so the
+    // transport must carry it (bounded to 32 KiB — one extraction call's output
+    // ceiling) instead of only a 240-char preview.
+    rawText: trimmed.slice(0, 32_768),
   });
 }
 

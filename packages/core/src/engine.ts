@@ -67,9 +67,11 @@ import { CpuCrossFeatureReranker, isCpuRerankerId } from "./cpu-reranker.ts";
 import { packRecallItems } from "./excerpt.ts";
 import {
   blendPostRerank,
+  blendUncalibratedRerank,
   computeConvexHybridBonus,
   minMaxNormalize,
   normalizeRerankScores,
+  selectWithCosineDedupAndBackfill,
   type RerankerMode,
 } from "./fusion.ts";
 import {
@@ -95,6 +97,7 @@ import {
 import {
   applyChainScoreLifts,
   enumerateChains,
+  reserveHopLayerSlots,
   scoreChains,
   type ChainPassage,
   type ChainProvenanceEdge,
@@ -102,8 +105,10 @@ import {
 import {
   assessConfidence,
   DEFAULT_ROUTER_TAU,
+  hasNamedComparisonTargets,
   hasPossessiveOrChainedBridge,
   hasRelativeBridgeClause,
+  isComparativeQuery,
   isDeclarativeStatement,
   isGlobalSynthesisQuery,
   routeQuery,
@@ -142,6 +147,7 @@ import {
   bytesToUint32,
   cosineFloat32,
   DeterministicMultilingualEmbedder,
+  expandMultilingualLexicalTerms,
   float32ToBytes,
   hammingDistance,
   int8ToBytes,
@@ -290,6 +296,23 @@ const RRF_WEIGHT_PPR = 1.4;
 const RRF_WEIGHT_PPR_ECHO = 0.5;
 
 const VECTOR_MIN_COSINE = 0.15;
+/**
+ * Wave 34 A1 — dense-only abstention floor for an *uncalibrated* embedder.
+ *
+ * An uncalibrated vector hit scores `RRF_WEIGHT_VECTOR / (RRF_K + 1) =
+ * 0.2 / 61 = 0.00328`, below the fused `RRF_MIN_RELEVANCE = 0.01`, so a
+ * dense-only answer (Tier A/B: no lexical arm fired, no graph leg fired) was
+ * filtered at the floor and the query abstained on the only correct candidate.
+ * A hashed 256-d n-gram cosine carries real similarity from `0.35` upward
+ * (shared content words); random query/doc hash collisions peak around `0.31`
+ * (measured: `"nurbvunvun skabblat"` against an unrelated bulletin), so the
+ * exemption starts at `0.35`. Below it, every candidate is still filtered and
+ * the query abstains. An explicit stricter caller floor
+ * (`request.minRelevance > RRF_MIN_RELEVANCE`) always wins over the exemption.
+ */
+const DENSE_ONLY_ABSTENTION_MIN_COSINE = 0.35;
+/** Wave 34 D3: bounded alias rows read by the router's alias-expansion probe. */
+const ALIAS_EXPANSION_SCAN_LIMIT = 256;
 /**
  * PPR damping. A raw-corpus multi-hop answer can sit three or four bipartite
  * hops away from the query entity (`query -> passage -> bridge -> passage`), so
@@ -625,6 +648,16 @@ const SUBJECT_MENTION_SEED_EVIDENCE = 8;
 const SUBJECT_MENTION_BRIDGE_ROW_LIMIT = 400;
 /** Evidence-link BFS depth inside the ego graph (bounded, L7). */
 const SUBJECT_MENTION_DEPTH_LIMIT = 2;
+/**
+ * Wave 34 D1: depth-3 evidence-link BFS, strictly for `deep_mediated`.
+ *
+ * `deep_mediated` declares `maxDepth: 4` and needs the graph to reach a hop-3
+ * neighbour that no evidence-link row from the seeds names (a 4-hop chain's
+ * third bridge). Every other profile — `global_synthesis` / `targeted_bridge` /
+ * `comparative_dual` and the unescalated pass — keeps the historical depth 2;
+ * this is only the hard ceiling a `deep_mediated` bound may reach.
+ */
+const EVIDENCE_LINK_DEPTH_LIMIT_DEEP = 3;
 /** Mention-incidence edge weights: a subject mention outweighs a parenthetical. */
 const SUBJECT_MENTION_WEIGHT_PRIMARY = 2.2;
 const SUBJECT_MENTION_WEIGHT_EXPLICIT = 1.6;
@@ -692,13 +725,21 @@ const TIER_B_PPR_WEIGHT = 0.18;
 const TIER_B_HOP_WEIGHT = 0.24;
 /**
  * Tier B hybrid reranker stabiliser: a neural cross-encoder's probability is
- * blended with the local CPU cross-feature score, 0.65 / 0.35. A confident GPU
- * hit (0.95) still beats a lexical twin decisively (0.65·0.95 = 0.6175 vs
- * 0.65·0.05 + 0.35·0.5 = 0.2075), while an uncalibrated 0.85 spike on a
- * lexically zero-overlap distractor is damped by the CPU arm.
+ * blended with the local CPU cross-feature score, 0.85 / 0.15 (Wave 34 B1).
+ *
+ * The old `0.65 / 0.35` share let the English-trained n-gram CPU feature own a
+ * third of the signal on every query, including German queries where it is
+ * uninformative (A3). The CPU arm is now a damping tie-break only, and the
+ * stabiliser is skipped entirely when the GPU head already leads the window
+ * (`top1 - mean >= 0.12`) or when the query shares almost no surface token with
+ * the GPU's top passage (a cross-lingual query — see the call site).
  */
-const TIER_B_GPU_RERANK_SHARE = 0.65;
-const TIER_B_CPU_RERANK_SHARE = 0.35;
+const TIER_B_GPU_RERANK_SHARE = 0.85;
+const TIER_B_CPU_RERANK_SHARE = 0.15;
+/** Wave 34 B1: GPU concentration above which the CPU damper is pure noise. */
+const TIER_B_STABILISER_TOP1_LEAD = 0.12;
+/** Wave 34 B1: query↔top-passage token overlap below which the CPU arm is skipped. */
+const TIER_B_STABILISER_MIN_OVERLAP = 0.15;
 /**
  * Tier C fusion: calibrated dense cosine *and* cross-encoder, convexly fused.
  *
@@ -802,6 +843,33 @@ const DENSE_FALLBACK_MIN_HITS = 4;
  * Tier A/B keep the full 40-slot window.
  */
 const RERANK_CALIBRATED_WINDOW_MAX = 32;
+/**
+ * Wave 34 A5/C1: escalated (non-simple) calibrated queries widen the rerank
+ * window to 40 documents so a 4-hop chain whose four supports are spread across
+ * the corpus can fit. A routed-fast simple query keeps its 32-slot window (and
+ * the crisp single-hop query its own smaller one), so `NORC-9` holds byte for
+ * byte.
+ */
+const RERANK_CALIBRATED_MULTIHOP_WINDOW_MAX = 40;
+/**
+ * Wave 34 A2: multilingual lexical FTS expansion cap.
+ *
+ * German umlaut/eszett foldings and compound constituents are appended as
+ * extra OR terms to the FTS5 expression so a folded or decompounded query term
+ * matches the stored text without any model call. The original tokens stay in
+ * front, so ranking is unchanged on an English query (the helper returns no
+ * extra term there) and bounded on a German one.
+ */
+const FTS_MULTILINGUAL_EXPANSION_MAX = 12;
+/**
+ * Wave 34 A4/C1: conservative default near-duplicate dedup for a calibrated
+ * multi-result recall (`k >= 6`) that reaches with a dense embedder.
+ * `dedupCosineThreshold: 0` (or any `<= 0`) is the explicit opt-out.
+ */
+const DEFAULT_DEDUP_COSINE_THRESHOLD = 0.9;
+const DEFAULT_DEDUP_MIN_K = 6;
+/** Extra pre-cut candidates the dedup selector may backfill from. */
+const DEDUP_BACKFILL_POOL_MAX = 40;
 /**
  * A crisp single-hop query with a high calibrated top-1 cosine needs no
  * 32-document window: recall@20 on a 2048-d dense tier is effectively complete,
@@ -1003,6 +1071,14 @@ const HOP_CHAIN_RARE_BRIDGE_TOP1_SHARE = 0.96;
 const HOP_CHAIN_RARE_BRIDGE_CONFIRMED_SCORE = 0.6;
 const HOP_CHAIN_RARE_BRIDGE_MAX_PROTECTED = 2;
 const HOP_CHAIN_RARE_BRIDGE_MAX_SLOT = 3;
+/**
+ * Wave 34 D1: a 4-hop chain has three bridges, so a deep_mediated pass may
+ * protect all three inside `#2..#4`. Every other profile — Tiers A/B/C and
+ * `global_synthesis` / `targeted_bridge` / `comparative_dual` — keeps the
+ * historical `2 / 3` bounds untouched.
+ */
+const HOP_CHAIN_RARE_BRIDGE_MAX_PROTECTED_DEEP = 3;
+const HOP_CHAIN_RARE_BRIDGE_MAX_SLOT_DEEP = 4;
 /** Heavy Mode (L5) snippet and subgraph budgets. */
 const HEAVY_SNIPPET_COUNT = 8;
 const HEAVY_SNIPPET_CHARS = 420;
@@ -1454,6 +1530,11 @@ interface RecallPipelineTelemetry {
   decomposition: QueryDecomposition;
   /** Query-matched curated + canonicalized entities (named-entity signal). */
   matchedEntities: number;
+  /**
+   * Wave 34 D1: number of distinct hop layers whose slot the `deep_mediated`
+   * head packer reserved (0 for every other policy).
+   */
+  hopLayersReserved?: number;
   /** The query embedding this run used, so escalation can reuse it. */
   queryVector?: Float32Array;
 }
@@ -1610,6 +1691,42 @@ function intersects(a: Set<string>, b: Set<string>): boolean {
   return false;
 }
 
+/**
+ * Wave 34 A7 — an explicit ISO date asserted at the head of a passage.
+ *
+ * LongMemEval dates live in prose ("2019-05-21 — the vendor raised the cap")
+ * and the write path never parsed them into `valid_at`, so every as-of/recency
+ * query was answered from an unordered bag. A leading `YYYY-MM-DD` within the
+ * first 80 characters is an explicitly asserted date: a *read-only* in-memory
+ * anchor for the recall scorer, never a mutation of the stored row or of
+ * `valid_at` in SQLite. Irrecoverable or out-of-range dates return `undefined`
+ * so the recorded timestamp stands.
+ */
+export function parseLeadingIsoDate(content: string): number | undefined {
+  if (content.length === 0) return undefined;
+  const head = content.trimStart().slice(0, 80);
+  // A date must be the first token and end on a real boundary — whitespace, an
+  // ISO `T` separator (`2024-01-02T10:00:00Z`), punctuation or the head end.
+  // The old trailing `\b` rejected the `T` form.
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?=$|[\sT.,;:!?)\]])/u.exec(head);
+  if (!match) return undefined;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  // `Date.UTC` rolls impossible calendar days over (`2024-02-31` → 2 March), so
+  // a UTC round-trip is the only honest validation.
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    return undefined;
+  }
+  const timestamp = parsed.getTime();
+  return Number.isFinite(timestamp) ? timestamp : undefined;
+}
+
 /** One FTS5 term: quoted, prefix-expanded only for genuinely long tokens. */
 function ftsTerm(token: string): string {
   const quoted = `"${token.replace(/"/gu, "")}"`;
@@ -1625,13 +1742,36 @@ function ftsTerm(token: string): string {
  * matched every row, drowned the real BM25 terms and turned a 1 ms lookup into
  * a 50-90 ms scan. FTS5's `porter` tokenizer already stems both sides, so
  * `"differentiation"` still finds `differentiates` without wildcards.
+ *
+ * Wave 34 A2: `extras` are multilingual lexical expansions (umlaut/eszett
+ * foldings and German compound constituents, see
+ * {@link expandMultilingualLexicalTerms}) appended as additional OR arms after
+ * the query's own tokens. The original tokens keep every bigram and their
+ * leading BM25 position, so an English query — where `extras` is empty — is
+ * byte-identical, and a German query gains the folded/constituent match with
+ * zero model calls.
  */
-function ftsExpression(tokens: string[]): string {
+function ftsExpression(tokens: string[], extras: readonly string[] = []): string {
   if (tokens.length === 0) return "";
   const arms = tokens.map(ftsTerm);
   if (tokens.length >= 2 && tokens.length <= 16) {
     for (let i = 0; i + 1 < tokens.length; i += 1) {
       arms.push(`"${tokens[i]} ${tokens[i + 1]}"`);
+    }
+  }
+  if (extras.length > 0) {
+    const seen = new Set(tokens);
+    let added = 0;
+    for (const extra of extras) {
+      if (added >= FTS_MULTILINGUAL_EXPANSION_MAX) break;
+      const term = extra.trim();
+      if (term.length < 2 || seen.has(term)) continue;
+      // A multi-token extra would need its own quoting rules; the helper only
+      // ever emits single folded/constituent terms.
+      if (!/^[\p{L}\p{N}]+$/u.test(term)) continue;
+      seen.add(term);
+      arms.push(ftsTerm(term));
+      added += 1;
     }
   }
   return arms.join(" OR ");
@@ -1996,13 +2136,14 @@ function pinHopCandidates(
 function protectRareBridgeDestinations(
   order: readonly FusedCandidate[],
   protectedIds: readonly string[],
+  maxSlot: number = HOP_CHAIN_RARE_BRIDGE_MAX_SLOT,
 ): FusedCandidate[] {
   if (protectedIds.length === 0 || order.length < 2) return [...order];
   const result = [...order];
   const head = result[0];
   if (head === undefined) return result;
   const cap = head.score * HOP_CHAIN_RARE_BRIDGE_TOP1_SHARE;
-  const lastSlot = Math.max(1, Math.min(HOP_CHAIN_RARE_BRIDGE_MAX_SLOT, result.length - 1));
+  const lastSlot = Math.max(1, Math.min(maxSlot, result.length - 1));
   const bandFloor = (result[lastSlot]?.score ?? 0) + 1e-4;
   let slot = 1;
   for (const id of protectedIds) {
@@ -5450,46 +5591,44 @@ export class CortexEngine {
   }
 
   /**
-   * Wave 31 §3.3 — opt-in greedy cosine de-duplication of ranked recall items.
+   * Wave 31 §3.3 / Wave 34 A4 — greedy cosine de-duplication with tail
+   * backfill.
    *
-   * Walks the already-ranked list from best to worst, keeps every item, and
+   * Walks the **pre-cut** ranked pool from best to worst, keeps every item and
    * drops a lower-ranked item whose **stored** dense vector has a cosine
-   * `>= threshold` against an item that is already kept. Items without a
-   * stored vector (e.g. FTS-only `task` beliefs) are never dropped: cosine
-   * dedup needs vectors on both sides. An absent/invalid threshold returns the
-   * input array by identity, so callers can tell nothing happened.
+   * `>= threshold` against an item that is already kept, then keeps scanning
+   * the pool until `k` items are selected. The historical post-cut variant
+   * shrank a `k = 10` window to 6–9 items; this one preserves the full `k`.
+   * Items without a stored vector (e.g. FTS-only `task` beliefs) are never
+   * dropped: cosine dedup needs vectors on both sides. An absent/invalid
+   * threshold returns the input array by identity, so callers can tell nothing
+   * happened.
    */
   private dedupRecallItemsByCosine(
     items: RecallItem[],
     threshold: number | undefined,
+    k: number = Number.POSITIVE_INFINITY,
   ): RecallItem[] {
     if (items.length < 2) return items;
     if (typeof threshold !== "number" || !Number.isFinite(threshold)) return items;
     if (threshold <= 0 || threshold > 1) return items;
-    const vectors = this.loadExactVectors(
-      items.map((item) => ({ itemType: item.type, itemId: item.id })),
-    );
-    if (vectors.size < 2) return items;
-    const kept: RecallItem[] = [];
-    for (const item of items) {
-      const vector = vectors.get(`${item.type}:${item.id}`);
-      if (vector) {
-        let duplicate = false;
-        for (const survivor of kept) {
-          const keptVector = vectors.get(`${survivor.type}:${survivor.id}`);
-          if (!keptVector || keptVector.length !== vector.length) continue;
-          const cosine = cosineFloat32(vector, keptVector);
-          if (Number.isFinite(cosine) && cosine >= threshold) {
-            duplicate = true;
-            break;
-          }
-        }
-        if (duplicate) continue;
-      }
-      kept.push(item);
+    let vectors: Map<string, Float32Array>;
+    try {
+      vectors = this.loadExactVectors(
+        items.map((item) => ({ itemType: item.type, itemId: item.id })),
+      );
+    } catch {
+      return items;
     }
-    if (kept.length === items.length) return items;
-    return kept;
+    if (vectors.size < 2) return items;
+    const selection = selectWithCosineDedupAndBackfill(
+      items,
+      k,
+      (item) => vectors.get(`${item.type}:${item.id}`),
+      threshold,
+    );
+    if (selection.dropped === 0) return items;
+    return selection.selected;
   }
 
   /**
@@ -8256,7 +8395,7 @@ export class CortexEngine {
         const linkDepth = Math.max(
           1,
           Math.min(
-            SUBJECT_MENTION_DEPTH_LIMIT,
+            EVIDENCE_LINK_DEPTH_LIMIT_DEEP,
             Math.floor(wave27.wave28.evidenceLinkDepth ?? SUBJECT_MENTION_DEPTH_LIMIT),
           ),
         );
@@ -8496,6 +8635,10 @@ export class CortexEngine {
    * `bm25(..., 0.0, 0.0, 1.0)` pins the column weights to `content` only, so
    * the `id` / `scope_id` columns can never distort BM25 IDF or length
    * normalisation.
+   *
+   * Wave 34 A2: `multilingualExtras` are folded/compound German query terms
+   * appended to the *broad* OR expression only (the strict AND leg stays the
+   * query's own terms, so precision is unchanged).
    */
   private ftsLeg(
     table: "evidence_fts" | "belief_fts",
@@ -8503,8 +8646,9 @@ export class CortexEngine {
     tokens: string[],
     contentFor: (id: string) => string | null,
     idfWeights?: Map<string, number>,
+    multilingualExtras: readonly string[] = [],
   ): Array<{ id: string; score: number }> {
-    const expression = ftsExpression(tokens);
+    const expression = ftsExpression(tokens, multilingualExtras);
     if (expression.length === 0) return [];
     const strict = ftsStrictExpression(tokens);
     const scores = new Map<string, number>();
@@ -8696,10 +8840,19 @@ export class CortexEngine {
     // memory is a single-document lookup, never a corpus synthesis: scope words
     // inside the claim ("across", "patients", "development") must not route it
     // into `global_synthesis`.
+    //
+    // Wave 34 D2: a comparative question that names *both* compared subjects is
+    // a two-arm retrieval problem, never a corpus overview. The engine's own
+    // `GLOBAL_QUERY_PATTERN` matches the word "compare", so the explicit global
+    // flag used to be forced on such a query and only `choosePolicy`'s
+    // comparative rung saved it; the flag now agrees with the router.
+    const comparativeWithNamedTargets =
+      isComparativeQuery(request.query) && hasNamedComparisonTargets(request.query);
     const isGlobal =
       !isDeclarativeStatement(request.query) &&
       !isFirstPersonPersonal(request.query) &&
-      (this.isGlobalQuery(request.query) || isGlobalSynthesisQuery(request.query));
+      (this.isGlobalQuery(request.query) || isGlobalSynthesisQuery(request.query)) &&
+      !comparativeWithNamedTargets;
 
     // Phase A — the fast Tier C pass. One pipeline run with the decomposer legs
     // forced off, so the assessment sees exactly the evidence a Tier C engine
@@ -8709,12 +8862,25 @@ export class CortexEngine {
       disableDecomposer: true,
       fastEvidenceOnly: routerActive,
     });
+    // Wave 34 D3: the alias-expansion cue for the confidence router. Purely
+    // structural and read-only: an `entity_aliases` row whose alias the query
+    // matches, while the canonical entity is absent from the top-1 dense
+    // document, is exactly the two-document institutional bridge the dense
+    // single-hop floor hides. Only the Tier D path reaches this code (the
+    // no-decomposer path returned above), and an empty alias table costs one
+    // indexed `LIMIT 1` lookup.
+    const aliasExpansionAvailable = this.hasUnusedAliasExpansion(
+      request.scopeId,
+      request.query,
+      fast.telemetry.fastTop5[0]?.content ?? "",
+    );
     const assessment = assessConfidence({
       query: request.query,
       fusedTop5: fast.telemetry.fastTop5,
       decomposition: fast.telemetry.decomposition,
       isGlobal,
       seedStats: fast.telemetry.seedStats,
+      ...(aliasExpansionAvailable ? { aliasExpansionAvailable: true } : {}),
     });
     const decision = routeQuery(assessment, effectiveTau);
     const facets = extractQueryFacets(request.query, fast.telemetry.decomposition);
@@ -8724,6 +8890,7 @@ export class CortexEngine {
       confidence: assessment.confidence,
       tau: effectiveTau,
       isGlobal,
+      isComparison: isComparativeQuery(request.query),
       facetCount: facets.length,
       hasNamedEntities:
         fast.telemetry.decomposition.anchorEntities.length > 0 ||
@@ -8966,12 +9133,25 @@ export class CortexEngine {
         : new Map<string, number>();
     const ftsRareEvidence: Array<{ id: string; type: "evidence"; score: number }> = [];
     if (tokens.length > 0) {
+      // Wave 34 A2: German diacritic/compound foldings as extra FTS OR terms.
+      // Pure and deterministic; returns `[]` for an English/no-umlaut query, so
+      // the FTS expression is unchanged there.
+      let multilingualExtras: string[] = [];
+      try {
+        multilingualExtras = expandMultilingualLexicalTerms(query).slice(
+          0,
+          FTS_MULTILINGUAL_EXPANSION_MAX,
+        );
+      } catch {
+        multilingualExtras = [];
+      }
       const evidenceLeg = this.ftsLeg(
         "evidence_fts",
         scope.id,
         tokens,
         (id) => this.evidenceTextOrNull(id, evidenceVisible, evidenceTextCache),
         idfWeights,
+        multilingualExtras,
       );
       for (const row of evidenceLeg) {
         if (!evidenceVisible.has(row.id)) continue;
@@ -8985,6 +9165,7 @@ export class CortexEngine {
           tokens,
           (id) => beliefsVisible.get(id)?.content ?? null,
           idfWeights,
+          multilingualExtras,
         );
         for (const row of beliefLeg) {
           if (!beliefsVisible.has(row.id)) continue;
@@ -9795,8 +9976,13 @@ export class CortexEngine {
               pipeline.escalates === true &&
               ablation.corefSchema !== false,
             fastEvidenceOnly,
+            // Wave 34 D1: depth 3 is strictly a `deep_mediated` (4-hop) bound;
+            // every other escalated profile — including `global_synthesis`
+            // (`maxDepth: 3`) — keeps the historical depth 2.
             evidenceLinkDepth: Math.min(
-              SUBJECT_MENTION_DEPTH_LIMIT,
+              pipeline.policy?.profile === "deep_mediated"
+                ? EVIDENCE_LINK_DEPTH_LIMIT_DEEP
+                : SUBJECT_MENTION_DEPTH_LIMIT,
               pipeline.policy?.maxDepth ?? SUBJECT_MENTION_DEPTH_LIMIT,
             ),
           },
@@ -10219,6 +10405,19 @@ export class CortexEngine {
     // Graph-Bridge-Aware hop protection: the ranks of iterative hop
     // discoveries are kept for the post-rerank fusion below.
     const hopDiscoveryRank = new Map<string, number>();
+    /**
+     * Wave 34 D1 — ROPE-style hop layer per discovered candidate.
+     *
+     * `1` = the round-1 seeds / the decomposer's hop-1 sub-query hits; `2..4`
+     * = the Heavy round (or the depth-3 graph neighbour) that reached the
+     * passage. The `deep_mediated` head packer spends one top-`k` slot on the
+     * best candidate of every present layer, so hop 1 cannot crowd hop 3 and
+     * hop 4 out of a five-slot window.
+     */
+    const hopLayerById = new Map<string, number>();
+    for (const id of roundOneEvidence) {
+      if (!hopLayerById.has(id)) hopLayerById.set(id, 1);
+    }
     // Residual discoveries confirmed by a shared subject-mention bridge keep the
     // same post-rerank protection a decomposer hop discovery does.
     if (residualEntitySupport.size > 0) {
@@ -10278,6 +10477,14 @@ export class CortexEngine {
           evidenceVisible,
           residualOptions,
         );
+        // Wave 34 D1 hop layers: the decomposer's own sub-query hits are hop 1;
+        // the bridge-chained discoveries its hop expansion walked to are hop 2.
+        for (const hit of hopHits) {
+          if (!hopLayerById.has(hit.id)) hopLayerById.set(hit.id, 1);
+        }
+        for (const hit of chainedHits) {
+          if (!hopLayerById.has(hit.id)) hopLayerById.set(hit.id, 2);
+        }
         // Evidence-guided follow-up (true IRCoT): only now — with Hop-1
         // passages in hand — does the decomposer get to read them and name the
         // bridge the question never states. Anything it finds is merged into
@@ -10413,6 +10620,9 @@ export class CortexEngine {
             // Hop-4 bridge often has no FTS match at all, but the graph already
             // knows the passage the current hop links to. Untrusted endpoints
             // never qualify (I11).
+            for (const id of verifiedSubQueryIds) {
+              if (!hopLayerById.has(id)) hopLayerById.set(id, Math.min(4, plan.round));
+            }
             const bridgeSeedIds = [
               ...new Set([...verifiedSubQueryIds, ...discoveredIds]),
             ].slice(0, HEAVY_LINK_SEED_LIMIT);
@@ -10492,6 +10702,9 @@ export class CortexEngine {
             // it joins the chain leg too (sharper RRF denominator and the
             // post-rerank hop protection): the unstated Hop-3/Hop-4 bridge is
             // retrievable, not merely visible to the model.
+            for (const id of [...linkedNeighborIds, ...mentionNeighborIds]) {
+              if (!hopLayerById.has(id)) hopLayerById.set(id, Math.min(4, plan.round));
+            }
             if (linkedNeighborIds.length > 0) {
               const chainedIds = new Set(chainedHits.map((hit) => hit.id));
               for (const id of linkedNeighborIds) {
@@ -10596,6 +10809,9 @@ export class CortexEngine {
               known,
               { ...residualOptions, evidenceTextCache },
             );
+            for (const hit of newHits) {
+              if (!hopLayerById.has(hit.id)) hopLayerById.set(hit.id, Math.min(4, plan.round));
+            }
             if (newHits.length === 0) {
               // FTS found nothing new, but the calibrated sub-query arms for
               // the bridge the model just named may still identify the next
@@ -10630,6 +10846,9 @@ export class CortexEngine {
                     type: "evidence",
                     score: Math.max(RRF_MIN_RELEVANCE * 2, hit.subScore),
                   });
+                  if (!hopLayerById.has(hit.id)) {
+                    hopLayerById.set(hit.id, Math.min(4, plan.round));
+                  }
                   if (densePromoted.length >= HEAVY_DENSE_FALLBACK_LIMIT) break;
                 }
                 if (densePromoted.length >= HEAVY_DENSE_FALLBACK_LIMIT) break;
@@ -10820,13 +11039,34 @@ export class CortexEngine {
       request.asOfValid === undefined && request.asOfRecorded === undefined
         ? parseTemporalIntent(query, now)
         : null;
-    const anchorDate = (candidate: FusedCandidate): number | undefined => {
+    /**
+     * Wave 34 A7 — the date a passage *asserts*, in memory only.
+     *
+     * A parsed `valid_at` is authoritative; an evidence passage that starts
+     * with an explicit ISO date (a dated log line or transcript turn) supplies
+     * the same anchor without any write-path change. Beliefs keep the stored
+     * period only.
+     */
+    const assertedValidAt = (candidate: FusedCandidate): number | undefined => {
       const row =
         candidate.type === "evidence"
           ? evidenceVisible.get(candidate.id)
           : beliefsVisible.get(candidate.id);
       if (!row) return undefined;
-      return row.valid_at ?? row.recorded_at;
+      if (row.valid_at !== null && row.valid_at !== undefined) return row.valid_at;
+      if (candidate.type !== "evidence") return undefined;
+      return parseLeadingIsoDate(
+        this.readEvidenceText(candidate.id, evidenceVisible, evidenceTextCache),
+      );
+    };
+    const anchorDate = (candidate: FusedCandidate): number | undefined => {
+      const asserted = assertedValidAt(candidate);
+      if (asserted !== undefined) return asserted;
+      const row =
+        candidate.type === "evidence"
+          ? evidenceVisible.get(candidate.id)
+          : beliefsVisible.get(candidate.id);
+      return row?.recorded_at;
     };
     const titleAnchorBoosts = this.titleAnchorBoosts(scope.id, autoSeeds, fused);
     // ---- L5: score-calibrated convex hybrid bonus ----
@@ -10863,15 +11103,21 @@ export class CortexEngine {
           else if (ageDays <= 7) factor += MILD_RECENCY_MAX * 0.5;
           else if (ageDays > 90) factor -= MILD_RECENCY_MAX;
         }
+        const assertedDate =
+          temporalIntent?.targetStartMs !== undefined &&
+          temporalIntent.targetEndMs !== undefined
+            ? assertedValidAt(candidate)
+            : undefined;
         if (
+          assertedDate !== undefined &&
           temporalIntent?.targetStartMs !== undefined &&
           temporalIntent.targetEndMs !== undefined &&
-          row?.valid_at !== null &&
-          row?.valid_at !== undefined &&
-          row.valid_at >= temporalIntent.targetStartMs &&
-          row.valid_at <= temporalIntent.targetEndMs
+          assertedDate >= temporalIntent.targetStartMs &&
+          assertedDate <= temporalIntent.targetEndMs
         ) {
-          // An explicit period ("in 2019", "May 2023") is a hard anchor.
+          // An explicit period ("in 2019", "May 2023") is a hard anchor; a
+          // passage that *asserts* a date in its own head counts the same as a
+          // parsed `valid_at` (Wave 34 A7, read-only).
           factor += TEMPORAL_WINDOW_BOOST;
         }
         if (candidate.type === "belief") {
@@ -11030,7 +11276,12 @@ export class CortexEngine {
                 return topDense >= CALIBRATED_SIMPLE_WINDOW_MIN_DENSE;
               })()
               ? RERANK_CALIBRATED_SIMPLE_WINDOW_MAX
-              : RERANK_CALIBRATED_WINDOW_MAX
+              : // Wave 34 A5/C1: an escalated non-simple query widens to 40
+                // documents so a 4-hop chain's spread-out supports can fit;
+                // a routed-fast simple query keeps its 32-slot window.
+                decomposition.kind === "simple" && pipeline.escalates !== true
+                ? RERANK_CALIBRATED_WINDOW_MAX
+                : RERANK_CALIBRATED_MULTIHOP_WINDOW_MAX
             : RERANK_MAX_CANDIDATES,
           candidates.length,
         );
@@ -11646,7 +11897,12 @@ export class CortexEngine {
                         b.rawChainScore - a.rawChainScore ||
                         (a.chain.dstPassageId < b.chain.dstPassageId ? -1 : 1),
                     )
-                    .slice(0, HOP_CHAIN_RARE_BRIDGE_MAX_PROTECTED);
+                    .slice(
+                      0,
+                      pipeline.policy?.profile === "deep_mediated"
+                        ? HOP_CHAIN_RARE_BRIDGE_MAX_PROTECTED_DEEP
+                        : HOP_CHAIN_RARE_BRIDGE_MAX_PROTECTED,
+                    );
                   for (const scoredChain of confirmed) {
                     const id = scoredChain.chain.dstPassageId;
                     if (!rareBridgeProtectedIds.includes(id)) rareBridgeProtectedIds.push(id);
@@ -11734,8 +11990,17 @@ export class CortexEngine {
         // only relevance arm on Tier B, and it spikes on unrelated short
         // documents. When lexical recall already produced candidates (no
         // compact-scope fallback), blend its probability with the local CPU
-        // cross-feature score: a confident GPU hit still wins decisively, while
-        // an uncalibrated spike on a lexically empty distractor is damped.
+        // cross-feature score at 0.85 / 0.15: a confident GPU hit still wins
+        // decisively, while an uncalibrated spike on a lexically empty
+        // distractor is damped.
+        //
+        // Wave 34 B1: the damper is skipped when it can only add noise —
+        //  (a) the GPU top-1 strongly leads the window mean
+        //      (`top1 - mean >= 0.12`): the model already separated the head;
+        //  (b) the query shares almost no surface token with the GPU top-1
+        //      passage (`< 0.15`): an English-trained n-gram CPU feature is
+        //      uninformative on a cross-lingual query, and blending it in was
+        //      a third of the signal (A3).
         if (
           rerankerMode !== "cpu" &&
           this.embedder.minCosine === undefined &&
@@ -11744,30 +12009,55 @@ export class CortexEngine {
           documents.length === window.length
         ) {
           try {
-            const cpuScores = await LOCAL_CPU_RERANKER.rerank(query, documents);
-            const cpuByIndex = new Map<number, number>();
-            for (const entry of cpuScores) {
-              if (Number.isFinite(entry.index)) cpuByIndex.set(entry.index, entry.score);
+            const allScoresInUnitInterval = scored.every(
+              (entry) =>
+                Number.isFinite(entry.score) && entry.score >= 0 && entry.score <= 1,
+            );
+            const probabilityOf = (raw: number): number => {
+              if (!Number.isFinite(raw)) return 0;
+              return allScoresInUnitInterval ? raw : 1 / (1 + Math.exp(-raw));
+            };
+            let topProbability = 0;
+            let topIndex: number | undefined;
+            let probabilitySum = 0;
+            for (const entry of scored) {
+              const probability = probabilityOf(entry.score);
+              probabilitySum += probability;
+              if (probability > topProbability) {
+                topProbability = probability;
+                topIndex = entry.index;
+              }
             }
-            if (cpuByIndex.size > 0) {
-              const allScoresInUnitInterval = scored.every(
-                (entry) =>
-                  Number.isFinite(entry.score) && entry.score >= 0 && entry.score <= 1,
-              );
-              scored = scored.map((entry) => {
-                const cpu = cpuByIndex.get(entry.index);
-                if (cpu === undefined) return entry;
-                const gpuProbability = allScoresInUnitInterval
-                  ? entry.score
-                  : 1 / (1 + Math.exp(-entry.score));
-                const cpuProbability = Math.min(1, Math.max(0, cpu));
-                return {
-                  index: entry.index,
-                  score:
-                    TIER_B_GPU_RERANK_SHARE * gpuProbability +
-                    TIER_B_CPU_RERANK_SHARE * cpuProbability,
-                };
-              });
+            const meanProbability = probabilitySum / scored.length;
+            const gpuHeadLeads =
+              topProbability - meanProbability >= TIER_B_STABILISER_TOP1_LEAD;
+            let lowLexicalOverlap = false;
+            if (!gpuHeadLeads && topIndex !== undefined) {
+              const topDocument = documents[topIndex] ?? "";
+              lowLexicalOverlap =
+                topDocument.length > 0 &&
+                queryCoverage(tokens, topDocument) < TIER_B_STABILISER_MIN_OVERLAP;
+            }
+            if (!gpuHeadLeads && !lowLexicalOverlap) {
+              const cpuScores = await LOCAL_CPU_RERANKER.rerank(query, documents);
+              const cpuByIndex = new Map<number, number>();
+              for (const entry of cpuScores) {
+                if (Number.isFinite(entry.index)) cpuByIndex.set(entry.index, entry.score);
+              }
+              if (cpuByIndex.size > 0) {
+                scored = scored.map((entry) => {
+                  const cpu = cpuByIndex.get(entry.index);
+                  if (cpu === undefined) return entry;
+                  const gpuProbability = probabilityOf(entry.score);
+                  const cpuProbability = Math.min(1, Math.max(0, cpu));
+                  return {
+                    index: entry.index,
+                    score:
+                      TIER_B_GPU_RERANK_SHARE * gpuProbability +
+                      TIER_B_CPU_RERANK_SHARE * cpuProbability,
+                  };
+                });
+              }
             }
           } catch {
             // Fail-open: the GPU score stands on its own.
@@ -12121,14 +12411,72 @@ export class CortexEngine {
                   index: sortedIndex.get(entry.index) ?? entry.index,
                   score: entry.score,
                 }));
-          const blended = blendPostRerank({
-            window: blendWindow,
-            rerankResults: blendRerankResults,
-            pprRankById,
-            hopDiscoveryRank,
-            mode: rerankerMode,
-            ...(profileOverride ? { profileOverride } : {}),
-          });
+          // Wave 34 B1: Tier B blends an *uncalibrated* pre-rerank arm with a
+          // pointwise neural cross-encoder. The min–max convex mix below forces
+          // the window's best item to `1` and its worst to `0` even when the
+          // pre-rerank scores differ by `0.003`, so a confident-but-pointwise
+          // reranker overruled real theme & temporal coverage (the measured
+          // cross-document synthesis regression and the temporal-slice
+          // collapse). `blendUncalibratedRerank` z-score-standardises both
+          // arms, takes the agreement-adaptive interior weight (`<= 0.72`) and
+          // adds the PPR/hop legs only as bounded tie-breaks, so the pre-rerank
+          // coverage keeps at least `1 - 0.72` of the blend.
+          //
+          // Only a multi-result (non-simple / global) Tier B query takes it: a
+          // crisp single-hop lookup keeps the stock neural profile, where the
+          // cross-encoder's confident head is the answer and must stay
+          // authoritative. A calibrated embedder (Tier C) keeps the convex
+          // dense path untouched either way.
+          const tierBUncalibratedRerank =
+            rerankerMode !== "cpu" &&
+            this.embedder.minCosine === undefined &&
+            (decomposition.kind !== "simple" || this.isGlobalQuery(query));
+          let blended: FusedCandidate[];
+          if (tierBUncalibratedRerank && blendWindow.length > 0) {
+            const scoredByIndex = new Map<number, number>();
+            const allScoresInUnitInterval = scored.every(
+              (entry) => Number.isFinite(entry.score) && entry.score >= 0 && entry.score <= 1,
+            );
+            for (const entry of scored) {
+              const probability = allScoresInUnitInterval
+                ? entry.score
+                : 1 / (1 + Math.exp(-entry.score));
+              if (Number.isFinite(probability)) scoredByIndex.set(entry.index, probability);
+            }
+            const preScores = blendWindow.map((candidate) => candidate.score);
+            const rerankScores = blendWindow.map(
+              (_candidate, index) => scoredByIndex.get(index) ?? 0,
+            );
+            const pprScores = blendWindow.map((candidate) => {
+              const rank = pprRankById.get(candidate.id);
+              return rank === undefined ? 0 : 1 / (1 + rank * 0.35);
+            });
+            const hopScores = blendWindow.map((candidate) => {
+              const rank = hopDiscoveryRank.get(candidate.id);
+              return rank === undefined ? 0 : 1 / (1 + rank * 0.35);
+            });
+            const uncalibrated = blendUncalibratedRerank(preScores, rerankScores, {
+              pprScores,
+              hopScores,
+            });
+            blended = blendWindow
+              .map((candidate, index) => ({
+                candidate,
+                score: uncalibrated.scores[index] ?? 0,
+                index,
+              }))
+              .sort((a, b) => b.score - a.score || a.index - b.index)
+              .map((entry) => entry.candidate);
+          } else {
+            blended = blendPostRerank({
+              window: blendWindow,
+              rerankResults: blendRerankResults,
+              pprRankById,
+              hopDiscoveryRank,
+              mode: rerankerMode,
+              ...(profileOverride ? { profileOverride } : {}),
+            });
+          }
           const originalById = new Map(window.map((candidate) => [candidate.id, candidate]));
           const reordered = useConvexDensePreBlend
             ? blended
@@ -12201,11 +12549,16 @@ export class CortexEngine {
           // A confirmed rare-bridge destination keeps a slot inside `#2..#4`:
           // the chain scored `p1 (+) p2` jointly, which a single-passage fusion
           // score can no longer represent once the sharp dense profile diluted
-          // the rerank arm. Slot `#1` is never touched.
+          // the rerank arm. Slot `#1` is never touched. Only a `deep_mediated`
+          // 4-hop pass protects three bridges; every other profile keeps the
+          // historical two-in-`#2..#3` bound.
           if (rareBridgeProtectedIds.length > 0) {
             orderedCandidates = protectRareBridgeDestinations(
               orderedCandidates,
               rareBridgeProtectedIds,
+              pipeline.policy?.profile === "deep_mediated"
+                ? HOP_CHAIN_RARE_BRIDGE_MAX_SLOT_DEEP
+                : HOP_CHAIN_RARE_BRIDGE_MAX_SLOT,
             );
           }
           reranked = true;
@@ -12398,8 +12751,34 @@ export class CortexEngine {
           0,
         );
         const vettedFloor = top1EvidenceScore * FACET_VETTING_RELEVANCE_FLOOR;
+        // Wave 34 D2 — arm-local vetting for a two-arm comparison.
+        //
+        // `comparative_dual` retrieves each compared subject independently; an
+        // arm's Hop-2 bridge (a biography whose subject the question never
+        // names) sits well below the *full-query* top-1 and the `0.70 × top1`
+        // facet floor would drop it, leaving one arm in the window. With
+        // `perArmSlots` the pool also admits a passage that scored high on its
+        // *own* arm's calibrated sub-query, so both compared sides survive.
+        const comparisonPerArmSlots =
+          pipeline.policy.profile === "comparative_dual" &&
+          pipeline.policy.perArmSlots === true;
+        const armDenseById = new Map<string, number>();
+        if (comparisonPerArmSlots) {
+          for (const list of subQueryLists) {
+            for (const hit of list.hits) {
+              if (hit.denseCosine < SUB_QUERY_COMPARISON_ARM_MIN_COSINE) continue;
+              armDenseById.set(
+                hit.id,
+                Math.max(armDenseById.get(hit.id) ?? 0, hit.denseCosine),
+              );
+            }
+          }
+        }
         let vettedPool = evidencePool.filter(
-          (candidate) => (scoreByCandidateId.get(candidate.id) ?? 0) >= vettedFloor,
+          (candidate) =>
+            (scoreByCandidateId.get(candidate.id) ?? 0) >= vettedFloor ||
+            (comparisonPerArmSlots &&
+              (armDenseById.get(candidate.id) ?? 0) >= SUB_QUERY_COMPARISON_ARM_MIN_COSINE),
         );
         if (vettedPool.length < Math.max(k, FACET_VETTING_MIN_POOL)) {
           vettedPool = evidencePool.slice(0, Math.max(k, FACET_VETTING_MIN_POOL));
@@ -12696,12 +13075,31 @@ export class CortexEngine {
       // keeps rank 0 and 1; a two-arm comparison is the same shape (each arm
       // plus its bridge biography). All stay bounded and gated by the
       // calibrated dense cosine, so a hallucinated sub-query injects nothing.
+      //
+      // Wave 34 D2: `comparative_dual` honours its own `armHeadDepth` rather
+      // than the generic chain depth. With `perArmSlots` the head cap grows to
+      // `subQueryLists × armHeadDepth` (bounded to 8, and never below the
+      // historical `SUB_QUERY_CHAIN_MAX = 5`) so both compared arms plus a third
+      // facet fit inside the top-8 instead of the second arm's bridge being
+      // capped at slot 5.
+      const armHeadDepth = Math.max(
+        1,
+        Math.floor(pipeline.policy?.armHeadDepth ?? SUB_QUERY_ROUND_ROBIN_DEPTH),
+      );
+      const perArmSlots =
+        comparisonRoundRobinProfile && pipeline.policy?.perArmSlots === true;
       const headCap = synthesisRoundRobinProfile
         ? Math.min(SUB_QUERY_SYNTHESIS_MAX, subQueryLists.length)
         : comparisonRoundRobinProfile
-          ? SUB_QUERY_CHAIN_MAX
+          ? perArmSlots
+            ? Math.min(8, Math.max(SUB_QUERY_CHAIN_MAX, subQueryLists.length * armHeadDepth))
+            : SUB_QUERY_CHAIN_MAX
           : Math.min(SUB_QUERY_CHAIN_MAX, subQueryLists.length + 1);
-      const headDepth = synthesisRoundRobinProfile ? 1 : SUB_QUERY_ROUND_ROBIN_DEPTH;
+      const headDepth = synthesisRoundRobinProfile
+        ? 1
+        : comparisonRoundRobinProfile
+          ? Math.max(SUB_QUERY_ROUND_ROBIN_DEPTH, armHeadDepth)
+          : SUB_QUERY_ROUND_ROBIN_DEPTH;
       const headCosineFloor = synthesisRoundRobinProfile
         ? SUB_QUERY_SYNTHESIS_MIN_COSINE
         : comparisonRoundRobinProfile
@@ -12762,6 +13160,7 @@ export class CortexEngine {
         ensureExactFullQueryCosines(unreadArmHits);
       }
       for (let rank = 0; rank < headDepth; rank += 1) {
+        let armIndex = 0;
         for (const list of distinctArms) {
           if (roundRobinHead.length >= headCap) break;
           const hit = list.hits[rank];
@@ -12802,7 +13201,14 @@ export class CortexEngine {
               top1FullDense > 0 && exactReading !== undefined ? denseVetted : fusedVetted;
             if (!vetted) continue;
           }
+          // Wave 34 D1: a verified hop hit's layer follows its arm position
+          // (arm 1 = hop 1), so the head packer below can reserve a slot for
+          // every present hop layer.
+          if (!hopLayerById.has(hit.id)) {
+            hopLayerById.set(hit.id, Math.min(4, armIndex + 1));
+          }
           roundRobinHead.push(hit.id);
+          armIndex += 1;
         }
         if (roundRobinHead.length >= headCap) break;
       }
@@ -12854,6 +13260,46 @@ export class CortexEngine {
         ...promoted,
         ...orderedCandidates.filter((candidate) => !promotedIds.has(candidate.id)),
       ];
+    }
+
+    // ---- Wave 34 D1: hop-layer slot reservation (deep_mediated) ----
+    //
+    // A five-slot evidence window filled by global score collapses onto the hop
+    // the seeds retrieve best: hop 1 holds the lexical and dense mass, so hop 3
+    // and hop 4 — the bridge passages the escalated walk just verified — are
+    // evicted before the answer can read them, and a 4-hop chain is answered
+    // from its first hop. `reserveHopLayerSlots` spends one top-`k` slot on the
+    // best candidate of every hop layer present (including the graph-discovered
+    // deep-hop passages that passed the chain/dense/rerank checks), then fills
+    // the rest by the pass's own order. Membership changes, the caller's order
+    // still decides placement.
+    if (
+      pipeline.policy?.profile === "deep_mediated" &&
+      hopLayerById.size > 0 &&
+      orderedCandidates.length > 1
+    ) {
+      const presentLayers = new Set<number>();
+      for (const candidate of orderedCandidates) {
+        const layer = hopLayerById.get(candidate.id);
+        if (layer !== undefined && layer >= 1 && layer <= 4) presentLayers.add(layer);
+      }
+      if (presentLayers.size >= 2) {
+        const slots = Math.max(1, Math.min(k, orderedCandidates.length, 5));
+        const layerScored = orderedCandidates.map((candidate, index) => ({
+          candidate,
+          hopLayer: hopLayerById.get(candidate.id) ?? 1,
+          score: orderedCandidates.length - index,
+        }));
+        const reserved = reserveHopLayerSlots(layerScored, slots);
+        if (reserved.length > 0) {
+          const reservedIds = new Set(reserved.map((entry) => entry.candidate.id));
+          orderedCandidates = [
+            ...reserved.map((entry) => entry.candidate),
+            ...orderedCandidates.filter((candidate) => !reservedIds.has(candidate.id)),
+          ];
+          telemetry.hopLayersReserved = presentLayers.size;
+        }
+      }
     }
 
     // A `global_synthesis` pass has *two* diversity mechanisms: the community
@@ -13049,9 +13495,38 @@ export class CortexEngine {
     // candidate over the floor that one supporting leg alone cannot clear.
     // A conformal `beyond_reachability` abstention suppresses the set entirely:
     // an uncalibrated backfill would defeat the certificate.
+    //
+    // Wave 34 A1: the floor is *per arm*. On an uncalibrated embedder
+    // (`minCosine === undefined`) a dense-only pass scores
+    // `RRF_WEIGHT_VECTOR / (RRF_K + 1) = 0.2 / 61 = 0.00328 < 0.01`, so the
+    // one correct dense candidate was filtered and the query returned
+    // `nothing_known` even though Tier A/B has no calibrated leg that could
+    // ever clear the fused constant. When *no* lexical and *no* graph leg fired,
+    // a dense candidate with a real similarity
+    // (`>= DENSE_ONLY_ABSTENTION_MIN_COSINE = 0.35`) is exempt from the fused
+    // floor. Everything below 0.35 — random hash-collision noise peaks around
+    // 0.31 — still abstains, so an out-of-domain query stays honestly empty.
+    // An explicit stricter caller floor (`request.minRelevance` above the
+    // engine default) is an authority and always disables the exemption.
+    const callerStricterFloor =
+      request.minRelevance !== undefined && request.minRelevance > RRF_MIN_RELEVANCE;
+    const denseOnlyFloorExempt =
+      !callerStricterFloor &&
+      this.embedder.minCosine === undefined &&
+      ftsEvidence.length === 0 &&
+      ftsBeliefs.length === 0 &&
+      ftsRareEvidence.length === 0 &&
+      claimKeyBeliefs.length === 0 &&
+      pprHits.length === 0;
+    const passesRelevanceFloor = (candidate: FusedCandidate): boolean => {
+      if (candidate.score >= minRelevance) return true;
+      if (!denseOnlyFloorExempt) return false;
+      const dense = denseScores.get(candidate.id);
+      return dense !== undefined && dense >= DENSE_ONLY_ABSTENTION_MIN_COSINE;
+    };
     const relevant = conformalAbstained
       ? []
-      : orderedCandidates.filter((candidate) => candidate.score >= minRelevance);
+      : orderedCandidates.filter(passesRelevanceFloor);
     const abstained = relevant.length === 0;
     // Calibrated multilingual dense coverage: on a calibrated embedder the
     // cosine is a real relevance scale, so a cross-lingual paraphrase the
@@ -13153,8 +13628,48 @@ export class CortexEngine {
               ...liftedOnlyCandidates,
               ...orderedBeliefs.slice(beliefReserve),
             ];
+      // Wave 34 A4/C1: resolve the dedup threshold *before* the pool is cut.
+      //
+      // An explicit `dedupCosineThreshold` is authoritative (Wave 31 §3.3):
+      // a positive finite value dedups, and `0` / any `<= 0` is the caller's
+      // explicit opt-out. An absent threshold on a calibrated dense
+      // multi-result recall (`k >= 6` — a synthesis / overview / list question,
+      // never a single-answer lookup) applies the conservative `0.90`
+      // near-duplicate default, because the packer otherwise returns
+      // paraphrases of one passage and never backfills the window.
+      const explicitDedupThreshold = request.dedupCosineThreshold;
+      // The conservative default only applies to a *multi-result* recall shape
+      // (a synthesis / overview / list question, or a non-simple multi-hop
+      // decomposition): a crisp single-answer lookup (`k >= 6` but one hop)
+      // must keep its exact pre-Wave-34 item list, and a caller that asked for
+      // `k` distinct passages of one topic is not asking for paraphrase
+      // collapsing.
+      const multiResultQueryShape =
+        this.isGlobalQuery(query) ||
+        isGlobalSynthesisQuery(query) ||
+        decomposition.kind !== "simple";
+      const dedupThreshold: number | undefined =
+        typeof explicitDedupThreshold === "number" && Number.isFinite(explicitDedupThreshold)
+          ? explicitDedupThreshold > 0 && explicitDedupThreshold <= 1
+            ? explicitDedupThreshold
+            : undefined
+          : this.embedder.minCosine !== undefined &&
+              k >= DEFAULT_DEDUP_MIN_K &&
+              multiResultQueryShape
+            ? DEFAULT_DEDUP_COSINE_THRESHOLD
+            : undefined;
+      // Dedup selects from the *pre-cut* ranked pool (`k`..`2k`, bounded) so it
+      // can backfill from the tail and keep the full `k`; deduping the already
+      // cut `k`-item window was what shrank it to 6–9.
+      const candidatePoolLimit =
+        dedupThreshold !== undefined
+          ? Math.min(
+              selectedCandidates.length,
+              Math.max(k, Math.min(2 * k, DEDUP_BACKFILL_POOL_MAX)),
+            )
+          : k;
       for (const candidate of selectedCandidates) {
-        if (builtItems.length >= k) break;
+        if (builtItems.length >= candidatePoolLimit) break;
         let item: RecallItem | undefined;
         if (candidate.type === "evidence") {
           const row = evidenceVisible.get(candidate.id);
@@ -13221,6 +13736,20 @@ export class CortexEngine {
         usedTokens += estimateTokens(item.content);
       }
 
+      // ---- Wave 34 A4/C1: cosine dedup with tail backfill ----
+      //
+      // The selection walks the pre-cut pool in rank order, skips an item whose
+      // stored vector is a near-duplicate (`>= threshold`) of one already kept,
+      // and keeps scanning the tail until `k` items are selected. The window
+      // therefore never shrinks below the pool's available distinct passages.
+      if (dedupThreshold !== undefined && builtItems.length > 1) {
+        const deduped = this.dedupRecallItemsByCosine(builtItems, dedupThreshold, k);
+        if (deduped !== builtItems && deduped.length > 0) {
+          builtItems.length = 0;
+          builtItems.push(...deduped);
+        }
+      }
+
       // ---- L7: fair per-item token packing ----
       //
       // The legacy loop stopped at the first item that overflowed, so ten
@@ -13237,13 +13766,6 @@ export class CortexEngine {
       items = packed.items;
       usedTokens = packed.usedTokens;
       excerptedItems = packed.excerptedCount;
-      // Wave 31 §3.3: opt-in cosine de-duplication of the ranked set. Absent
-      // threshold keeps the exact pre-Wave-31 result.
-      const deduped = this.dedupRecallItemsByCosine(items, request.dedupCosineThreshold);
-      if (deduped !== items) {
-        items = deduped;
-        usedTokens = items.reduce((sum, item) => sum + estimateTokens(item.content), 0);
-      }
     }
 
     const lines = items.map((item) =>
@@ -13307,6 +13829,88 @@ export class CortexEngine {
   /** Broad / aggregation query detection (shared by both diversity passes). */
   private isGlobalQuery(query: string): boolean {
     return GLOBAL_QUERY_PATTERN.test(query);
+  }
+
+  /**
+   * Wave 34 D3 — does the scope hold an alias the answer's own head lacks?
+   *
+   * A two-document institutional question ("What did the Aurel scanner report
+   * before the Node-3 silicon run?") is bridged by an acronym whose canonical
+   * entity the dense head never spells out; the confidence router may then
+   * raise confidence on dense grounding alone and hide the alias hop (D5). The
+   * probe is one indexed `entity_aliases` read (bounded) plus a token test: an
+   * alias the query matches, whose canonical entity is *not* mentioned in the
+   * top-1 dense document, is an available expansion. An empty alias table —
+   * every Tier A/B/C scope and most Tier D scopes — returns `false` at the
+   * first read.
+   */
+  private hasUnusedAliasExpansion(
+    scopeId: string,
+    query: string,
+    topDocument: string,
+  ): boolean {
+    const tokens = normalizeQueryTokens(query);
+    if (tokens.length === 0) return false;
+    const normalizedQuery = String(query ?? "").toLowerCase();
+    /**
+     * Alias match on Unicode word boundaries.
+     *
+     * A raw `includes()` matched a two-character alias inside an ordinary word
+     * (`"us"` inside `"must"`), hiding the alias cue behind a false positive.
+     * A 3+-character alias must appear as its own token in the normalised
+     * query; a 1–2-character alias is an acronym and only matches as an exact
+     * standalone *uppercase* token of the raw query (`US`, `EU`).
+     */
+    const matchesAlias = (alias: string): boolean => {
+      if (alias.length === 0) return false;
+      const escaped = alias.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+      if (alias.length >= 3) {
+        return new RegExp(
+          `(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`,
+          "iu",
+        ).test(normalizedQuery);
+      }
+      const upper = alias.toUpperCase();
+      if (upper === alias.toLowerCase()) return false;
+      return new RegExp(
+        `(?<![\\p{L}\\p{N}])${upper.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}(?![\\p{L}\\p{N}])`,
+        "u",
+      ).test(query);
+    };
+    try {
+      const rows = this.writeGateway.all<{
+        normalized_alias: string;
+        normalized_name: string;
+      }>(
+        `SELECT a.normalized_alias, e.normalized_name
+           FROM entity_aliases a
+           JOIN entities e ON e.id = a.entity_id AND e.scope_id = a.scope_id
+          WHERE a.scope_id = ?
+          LIMIT ${ALIAS_EXPANSION_SCAN_LIMIT}`,
+        [scopeId],
+      );
+      if (rows.length === 0) return false;
+      const docLower = topDocument.toLowerCase();
+      const docTokenSet = new Set(normalizeQueryTokens(topDocument));
+      for (const row of rows) {
+        const alias = row.normalized_alias.trim();
+        if (!matchesAlias(alias)) continue;
+        const canonical = row.normalized_name.trim();
+        if (canonical.length === 0) continue;
+        const canonicalTokens = normalizeQueryTokens(canonical);
+        const canonicalInDoc =
+          docLower.includes(canonical) ||
+          (canonicalTokens.length > 0 &&
+            canonicalTokens.every(
+              (token) => docTokenSet.has(token) || docLower.includes(token),
+            ));
+        if (!canonicalInDoc) return true;
+      }
+      return false;
+    } catch {
+      // A missing alias table contributes no cue, never an error.
+      return false;
+    }
   }
 
   /**

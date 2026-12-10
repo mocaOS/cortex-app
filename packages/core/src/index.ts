@@ -149,3 +149,22 @@ export * from "./conflicts-timeline.ts";
 export * from "./conflict-paraphrase.ts";
 export * from "./ttl-prune.ts";
 export * from "./importers-ecosystem.ts";
+
+// ---- Wave 34 pure retrieval helpers ----
+//
+// `export *` above already carries these; the explicit list documents the
+// Wave 34-1/34-2 engine-wiring surface (interior fusion calibration, dedup with
+// tail backfill, multilingual lexical expansion, CPU anchor features,
+// comparative routing, R_G fragmentation and ROPE hop-layer slots) as a public
+// entry point rather than an incidental side effect of the star.
+export {
+  adaptiveRerankWeight,
+  blendUncalibratedRerank,
+  pearsonCorrelation,
+  selectWithCosineDedupAndBackfill,
+  zScoreNormalize,
+} from "./fusion.ts";
+export { expandMultilingualLexicalTerms } from "./embedder.ts";
+export { anchorMatchRatio, extractQueryAnchors } from "./cpu-reranker.ts";
+export { hasNamedComparisonTargets, isComparativeQuery } from "./confidence-router.ts";
+export { computeSetFragmentation, reserveHopLayerSlots } from "./hop-chain.ts";
