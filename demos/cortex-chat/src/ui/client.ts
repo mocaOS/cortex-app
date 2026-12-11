@@ -18,12 +18,15 @@ export const CLIENT_JS = String.raw`
   var $ = function (id) { return document.getElementById(id); };
   var LS_KEY = "cortex-chat:v2";
   var THEME_KEY = "cortex-chat:theme";
+  var ALL_SCOPES_ID = "*";
 
   var state = {
     sessions: [],
     activeId: null,
     scopeId: CFG.defaultScopeId || "scope:acme-eng",
     scopes: Array.isArray(CFG.scopes) ? CFG.scopes : [],
+    allScopesSupported: Boolean(CFG.allScopesSupported),
+    allScopes: CFG.allScopes || null,
     presets: Array.isArray(CFG.presets) ? CFG.presets : [],
     suggestions: Array.isArray(CFG.suggestions) ? CFG.suggestions : [],
     presetId: "cortex",
@@ -100,13 +103,37 @@ export const CLIENT_JS = String.raw`
     }
     return null;
   }
+  function allScopesFallback(summary) {
+    var source = summary || state.allScopes || {};
+    var counts = source.counts || {};
+    return {
+      id: ALL_SCOPES_ID,
+      name: "All scopes",
+      kind: "all",
+      counts: counts,
+      policyHint: source.policyHint || "Recall every scope you can read."
+    };
+  }
+  // "All scopes" (scope id "*") is always the first selector option when
+  // supported; the concrete scope list behind it stays exactly what
+  // /api/scopes returned.
+  function withAllScopes(list, summary) {
+    var concrete = [];
+    for (var i = 0; i < list.length; i += 1) {
+      if (list[i] && list[i].id !== ALL_SCOPES_ID) concrete.push(list[i]);
+    }
+    if (!state.allScopesSupported) return concrete;
+    return [allScopesFallback(summary)].concat(concrete);
+  }
   function activeScope() {
     for (var i = 0; i < state.scopes.length; i += 1) {
       if (state.scopes[i].id === state.scopeId) return state.scopes[i];
     }
+    if (state.scopeId === ALL_SCOPES_ID) return allScopesFallback(null);
     return state.scopes[0] || { id: state.scopeId, name: "Acme Engineering", kind: "team", counts: {} };
   }
   function scopeName(id) {
+    if (id === ALL_SCOPES_ID) return "All scopes";
     for (var i = 0; i < state.scopes.length; i += 1) {
       if (state.scopes[i].id === id) return state.scopes[i].name;
     }
@@ -199,7 +226,8 @@ export const CLIENT_JS = String.raw`
   }
   function citeButton(n, source) {
     var name = source && (source.title || source.sourceUri);
-    var title = name ? "Source " + n + ": " + name : "Open source " + n;
+    var scope = source && source.scopeId ? scopeName(source.scopeId) : "";
+    var title = name ? "Source " + n + ": " + name + (scope ? " · " + scope : "") : "Open source " + n;
     return '<button class="cite" type="button" data-cite="' + n +
       '" aria-label="Open source ' + n + '" title="' + esc(title) + '">' + n + "</button>";
   }
@@ -565,6 +593,11 @@ export const CLIENT_JS = String.raw`
       chip.setAttribute("title", "Open source " + source.index + ": " + source.title + " — full source with the cited passage highlighted");
       chip.appendChild(el("span", "source-chip__index", String(source.index)));
       chip.appendChild(el("span", "source-chip__title", source.title));
+      // A federated answer cites records from several scopes: each chip shows
+      // the scope it belongs to so treating them as one blast radius is visible.
+      if (source.scopeId && (state.scopeId === ALL_SCOPES_ID || source.scopeId !== state.scopeId)) {
+        chip.appendChild(el("span", "source-chip__scope", scopeName(source.scopeId)));
+      }
       if (source.type === "belief" && source.standing) chip.appendChild(badge(source.standing));
       if (source.contestedCount) chip.appendChild(contestedBadge(source.contestedCount));
       chip.addEventListener("click", function () { openSource(source); });
@@ -837,7 +870,9 @@ export const CLIENT_JS = String.raw`
   function refreshScopes(notify) {
     fetch("/api/scopes").then(function (r) { return r.json(); }).then(function (payload) {
       if (payload && Array.isArray(payload.scopes)) {
-        state.scopes = payload.scopes;
+        state.allScopesSupported = Boolean(payload.allScopesSupported);
+        state.allScopes = payload.allScopes || state.allScopes;
+        state.scopes = withAllScopes(payload.scopes, payload.allScopes);
         if (payload.mode) {
           $("header-mode").setAttribute("data-mode", payload.mode);
           $("header-mode").textContent = payload.mode === "live-pi-sdk" ? "PI SDK LIVE" : payload.mode === "remote" ? "REMOTE GRAPH" : "ZERO-KEY LOCAL";
@@ -853,7 +888,12 @@ export const CLIENT_JS = String.raw`
     var name = scope.name || scope.id;
     Array.prototype.forEach.call(document.querySelectorAll("[data-scope-name]"), function (node) { node.textContent = name; });
     Array.prototype.forEach.call(document.querySelectorAll("[data-scope-id]"), function (node) { node.textContent = scope.id; });
-    document.querySelector("[data-scope-count]").textContent = String(state.scopes.length);
+    var scopeCount = 0;
+    for (var i = 0; i < state.scopes.length; i += 1) {
+      if (state.scopes[i].id !== ALL_SCOPES_ID) scopeCount += 1;
+    }
+    var countNode = document.querySelector("[data-scope-count]");
+    if (countNode) countNode.textContent = String(scopeCount);
   }
   function renderScopes() {
     var host = $("scope-list");
@@ -877,13 +917,15 @@ export const CLIENT_JS = String.raw`
         session.scopeId = scope.id;
         session.messages.push({
           id: uid("msg"), role: "assistant", ts: Date.now(), done: true, system: true,
-          content: "**Scope switched to " + scope.name + ".** Recall now reads " + (counts.evidence || 0) + " evidence items and " + (counts.beliefs || 0) + " beliefs. Nothing outside [" + scope.id + "] can be recalled.",
+          content: scope.id === ALL_SCOPES_ID
+            ? "**Scope switched to All scopes.** Recall now federates across every readable scope; each citation still carries its own scope and opens the exact record."
+            : "**Scope switched to " + scope.name + ".** Recall now reads " + (counts.evidence || 0) + " evidence items and " + (counts.beliefs || 0) + " beliefs. Nothing outside [" + scope.id + "] can be recalled.",
           sources: [], thinking: [], nothingKnown: false
         });
         saveSessions();
         renderAll(); renderScopes(); renderScopeLabels(); closeSidebar();
         if ($("graph-drawer").getAttribute("data-open") === "true") loadGraph();
-        toast("Recall blast radius: " + scope.name);
+        toast(scope.id === ALL_SCOPES_ID ? "Recall across all scopes" : "Recall blast radius: " + scope.name);
       });
       host.appendChild(b);
     });
@@ -1389,7 +1431,10 @@ export const CLIENT_JS = String.raw`
     if (!isBack) pushInspector({ type: "belief", id: id });
     body.appendChild(el("p", "hint", "Loading why() tree…"));
     inspectorOpen();
-    fetch("/api/why/" + encodeURIComponent(id))
+    // The source's own scope resolves the belief when one answer federated
+    // across scopes; without it the server searches the readable scopes.
+    var scopeQuery = source && source.scopeId ? "?scope=" + encodeURIComponent(source.scopeId) : "";
+    fetch("/api/why/" + encodeURIComponent(id) + scopeQuery)
       .then(function (r) { if (!r.ok) throw new Error("belief not found"); return r.json(); })
       .then(function (detail) {
         if (reqSeq !== inspectorReqSeq) return;
@@ -2001,7 +2046,7 @@ export const CLIENT_JS = String.raw`
         button.appendChild(el("div", "claim__author", belief.authorPrincipalId || "unknown author"));
         button.addEventListener("click", function () {
           closeGraph();
-          openWhy(belief.id);
+          openWhy(belief.id, belief);
         });
         contestedSection.appendChild(button);
       });
@@ -2148,6 +2193,7 @@ export const CLIENT_JS = String.raw`
   bind();
   setModePills();
   updateAsOfPin();
+  state.scopes = withAllScopes(state.scopes, state.allScopes);
   renderScopes();
   renderScopeLabels();
   renderSessions();
