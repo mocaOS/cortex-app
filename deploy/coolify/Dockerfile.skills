@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1
+# Cortex Skills Portal (cortexskills.org, apps/skills-portal) for Coolify.
+# Build: docker build -f deploy/coolify/Dockerfile.skills -t cortex-skills .
+# Run:   docker run -p 3000:3000 cortex-skills
+
+FROM docker.io/library/node:22-alpine AS builder
+WORKDIR /app
+ENV NEXT_TELEMETRY_DISABLED=1
+
+COPY apps/skills-portal/package.json apps/skills-portal/package.json
+WORKDIR /app/apps/skills-portal
+RUN npm install --no-audit --no-fund --no-progress
+
+WORKDIR /app
+COPY apps/skills-portal apps/skills-portal
+WORKDIR /app/apps/skills-portal
+RUN npx next build
+
+FROM docker.io/library/node:22-alpine AS runtime
+WORKDIR /app
+ENV NODE_ENV=production
+ENV NEXT_TELEMETRY_DISABLED=1
+ENV HOSTNAME=0.0.0.0
+ENV PORT=3000
+
+COPY --from=builder /app/apps/skills-portal/package.json ./package.json
+COPY --from=builder /app/apps/skills-portal/node_modules ./node_modules
+COPY --from=builder /app/apps/skills-portal/.next ./.next
+COPY --from=builder /app/apps/skills-portal/public ./public
+COPY --from=builder /app/apps/skills-portal/next.config.ts ./next.config.ts
+
+EXPOSE 3000
+CMD ["npx", "next", "start", "-H", "0.0.0.0", "-p", "3000"]

@@ -14,6 +14,51 @@ Import is the *content* half of the move. The *capability* half — what you gai
 by leaving a Neo4j + FastAPI + Next.js stack for one process, and the one suite
 v1 still wins — is measured on [v1 vs v2](/v1-vs-v2).
 
+## Staying on v1 (`legacy` branches)
+
+Both repositories preserve the final v1 codebase on a dedicated **`legacy`** branch so
+existing v1 operators can continue deploying, patching, or rebuilding v1 without disruption
+once `main` moves to the current release:
+
+| Repository | `main` branch | `legacy` branch |
+| --- | --- | --- |
+| `mocaOS/cortex-app` | Current Cortex (embedded SQLite, Tiers A–D, MCP, `/ui`) | Final v1 (Neo4j + FastAPI + Haystack) |
+| `mocaOS/cortex-chat` | Current Cortex Chat (wired to `/v1/recall`, `/v1/evidence`, Venice/OpenAI-compatible synthesis) | Final v1 Cortex Chat (wired to v1 `/api/ask/stream`) |
+
+If you want to keep an existing v1 stack running as-is, pin your Coolify / Docker Compose /
+Git deployment to **`legacy`** before pulling updates.
+
+---
+
+## Migrating Cortex Chat (`mocaOS/cortex-chat`)
+
+Upgrading an existing **Cortex Chat** instance after migrating your Cortex backend is a
+straightforward image/branch update plus environment refresh:
+
+1. **Pull the latest `mocaOS/cortex-chat` image** (or switch your Coolify / Docker Compose app
+   to `main`, keeping `legacy` only if you are still targeting a v1 backend).
+2. **Mint a dedicated read-only key** on your new Cortex instance (`POST /v1/keys` with
+   `{"name":"cortex-chat-ro","role":"read"}` or via `/ui` → **API Keys**). Never give a public
+   chat frontend the admin key.
+3. **Update the chat service's environment variables:**
+
+```bash
+# Point at your migrated Cortex instance with its read-only key
+CORTEX_API_URL=https://your-cortex-host.example
+CORTEX_API_KEY=cortex_ro_...
+
+# Chat synthesis model (Venice.ai or any OpenAI-compatible /chat/completions endpoint)
+CORTEX_CHAT_LLM_BASE_URL=https://api.venice.ai/api/v1
+CORTEX_CHAT_LLM_API_KEY=your-llm-key
+CORTEX_CHAT_LLM_MODEL=deepseek-v4-1-flash-1017-uncensored
+```
+
+4. **Redeploy and verify:** ask a known question from your archive, confirm inline `[src_N]`
+   citations stream cleanly, and click a citation to verify the full source document opens
+   with the cited passage highlighted.
+
+---
+
 ## Live API migration (for agents and remote instances)
 
 If your v1 instance is still running and reachable over HTTP, an agent can
