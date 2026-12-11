@@ -1,7 +1,7 @@
 ---
 name: cortex-skills
 version: "2.0.0"
-description: Root skill — the entry point for AI agents building on Cortex v2, with the capability map, the eight core MCP tools, self-service harness wiring (cortex install plus auto-detection), the complete connectable-sources catalogue, the verified 4-tier ladder (A→D) with its v1 comparison, and the index of every sub-skill.
+description: Root skill — the entry point for AI agents building on Cortex, with the capability map, the eight core MCP tools, self-service harness wiring (cortex install plus auto-detection), the complete connectable-sources catalogue, the verified 4-tier ladder (A→D) with its v1 comparison, and the index of every sub-skill.
 category: core
 status: active
 license: Apache-2.0
@@ -9,7 +9,7 @@ license: Apache-2.0
 
 # Cortex Skills (v2)
 
-Cortex v2 is an **accountable institutional knowledge graph** for swarms of agents and
+Cortex is an **accountable institutional knowledge graph** for swarms of agents and
 human teams. Every belief traces to Ed25519-signed immutable evidence, every acceptance
 names who allowed it under an explicit scope policy, and every correction or deletion
 cascades deterministically through derived facts, summaries, vectors, and synced copies.
@@ -26,7 +26,7 @@ cortexskills.org/index.json        ← manifest_version 2: status, version, sha2
 
 ## What you probably got wrong
 
-1. **Cortex v2 is local-first and zero-Docker.** `npx @mocaos/cortex init` creates a
+1. **Cortex is local-first and zero-Docker.** `npx @mocaos/cortex init` creates a
    SQLite + FTS5 store and a built-in multilingual CPU embedder. No Neo4j, no server LLM
    bill, no API key required. Hub and replica modes are optional.
 2. **It is not a vector database with a graph bolted on.** Evidence and beliefs are
@@ -116,25 +116,25 @@ change is an environment edit — never a migration, a re-upload or a re-index.
 suites, 0 forbidden hits, 0 provider errors**. `--cache-off` disables the durable **disk L2**
 cache, so no vectors survive from one run to the next; repeated texts inside one run are still
 answered from that run's in-memory **L1**, which is shared across tiers and counted as in-run
-dedupe (`3,441` L1 hits across the run, `3,437` of them in Tier D). Composite (5-core) = 100 ×
+dedupe (`3,597` L1 hits across the run, `3,593` of them in Tier D). Composite (5-core) = 100 ×
 mean of the five frozen 5-core suites; the all-suite composite adds the two Cortex-authored
 multi-hop & synthesis separation suites.
 
 | Tier | You add | 5-core composite | All suites | Δ vs A | Query p50 / p95 |
 |---|---|---|---|---|---|
-| **A** Basic | nothing — CPU rerank, 0 keys, 0 sockets | **72.62** | 67.54 | 0.00 pts | 54.6 / 315.0 ms |
-| **B** Improved | a GPU reranker | **76.08** | 69.82 | +3.46 pts | 796.3 / 2213.7 ms |
-| **C** Embeddings | + dense neural vectors | **89.19** | 80.67 | +16.57 pts | 611.4 / 1441.2 ms |
-| **D** Full stack | + 32× parallel LLM graph ingest | **91.62** | 85.69 | +19.00 pts | 1066.1 / 6210.8 ms |
+| **A** Basic | nothing — CPU rerank, 0 keys, 0 sockets | **72.62** | 67.54 | 0.00 pts | 40.2 / 274.2 ms |
+| **B** Improved | a GPU reranker | **75.96** | 69.50 | +3.34 pts | 798.2 / 2153.5 ms |
+| **C** Embeddings | + dense neural vectors | **89.98** | 81.38 | +17.36 pts | 613.6 / 1436.0 ms |
+| **D** Full stack | + 32× parallel LLM graph ingest | **93.66** | 88.28 | +21.04 pts | 1403.1 / 6068.4 ms |
 
 **The multi-hop separation is where Tier D earns its cost.** On `musique_2wiki`,
 `multihop_hidden_bridge` and `crossdoc_synthesis` — the suites that need traversal and
-cross-document synthesis — Tier D scores **77.88** against Tier C's **67.49**: **+10.39 pp**,
-**1.154× C**. The lift is specific: `musique_2wiki 0.838 → 0.919` (`allSupport5 70.0% → 87.5%`,
-4-hop `0.965`), `multihop_hidden_bridge 0.344 → 0.544` (3-hop `0.395 → 0.622`, 4-hop `0.266 →
-0.428`), `crossdoc_synthesis 0.843 → 0.873` (non-redundancy `78.4% → 87.2%`), `graphrag_governance
-0.936 → 0.969` (`95%` alias resolution), and community-summary quality `0 → 55.3%`. The 5-core
-headline moves **+2.43** points, so sell Tier D on multi-hop and graph structure, never on a
+cross-document synthesis — Tier D scores **81.17** against Tier C's **67.74**: **+13.43 pp**,
+**1.198× C**. The lift is specific: `musique_2wiki 0.835 → 0.939` (`allSupport5 67.5% → 87.5%`,
+4-hop `1.000`), `multihop_hidden_bridge 0.356 → 0.641` (3-hop `0.420 → 0.717`, 4-hop `0.261 →
+0.526`), `crossdoc_synthesis 0.841 → 0.856` (non-redundancy `77.8% → 87.2%`), `graphrag_governance
+0.936 → 0.953` (`90.0%` alias resolution), and community-summary quality `0 → 54.9%`. The 5-core
+headline moves **+3.68** points, so sell Tier D on multi-hop and graph structure, never on a
 headline. `multihop_hidden_bridge` and `crossdoc_synthesis` are Cortex-authored multi-hop &
 synthesis separation suites, not external vendor claims.
 
@@ -165,15 +165,15 @@ Full per-suite, per-hop, router and τ tables: `/cortex/SKILL.md` and
 The comparison against v1 runs the **same model identities on both sides** (`Qwen/Qwen3-VL-Embedding-2B`,
 `Qwen/Qwen3-VL-Reranker-2B` cross-encoder, `jcartu/WARMIND-1017-DUO-FLARE-gb202` graph model), with a **frozen** v1 build and a
 **replaceable** current snapshot. At `quick` scale (206 documents, 28 tier-ladder queries) v1's
-plain search arm scores **79.81** against Tier A **75.56** → Tier D **88.45** (`+8.64`,
-winning 5 of 6 suites including `100.00` on MuSiQue/2Wiki, Cross-lingual, and GraphRAG
-governance). On the
+plain search arm scores **79.81** against Tier A **75.56** → Tier D **85.29** (`+5.48` on the
+six-suite composite, winning 3 of 6 suites — Cross-lingual, GraphRAG governance and Hidden
+bridge — while the three quick losses are 3–4-query slices). On the
 60-query bilingual institutional benchmark the pass rate goes naive **48.3%** → v1 **55.0%** →
 full **95.0%**, and the accountability slices are the step change: implicit contradiction
-0/10 → 10/10, poisoning 0/10 → 10/10, correct abstentions 0/5 → 5/5. v1 wins BEIR `quick` by one rank on two of four queries — the
-comparison prints that loss next to the four wins — but the dedicated BEIR SciFact `standard`
-closure (**477 docs / 60 queries**, same model identities) has Tier C **85.71** and
-Tier D **86.39** against v1 `search` **82.80**: **+2.91 to +3.59 nDCG@10** and
+0/10 → 10/10, poisoning 0/10 → 10/10, correct abstentions 0/5 → 5/5. v1 wins BEIR `quick` (`78.77`
+vs `76.77`) — the comparison prints that loss next to the wins — but the dedicated BEIR SciFact
+`standard` closure (**477 docs / 60 queries**, same model identities) has Tier C **86.26** and
+Tier D **92.11** against v1 `search` **82.80**: **+3.46 to +9.31 nDCG@10** and
 **+4.2 pp Recall@10**, closing the four-query artifact. Receipts: `evals/v1-comparison/`; the
 published page is `/v1-vs-v2` on the docs site.
 
@@ -353,7 +353,7 @@ and `/mcp/SKILL.md` (MCP tools and per-client configs).
 
 | Skill | Fetch | Use it for |
 |---|---|---|
-| `vibecode` | `/vibecode/SKILL.md` | Building custom apps *around* Cortex v2 — SDK, MCP, scoped keys, evidence-first UI |
+| `vibecode` | `/vibecode/SKILL.md` | Building custom apps *around* Cortex — SDK, MCP, scoped keys, evidence-first UI |
 | `cortex-design` | `/cortex-design/SKILL.md` | Design tokens and patterns for native-feeling Cortex dashboards |
 
 ## What the manifest guarantees

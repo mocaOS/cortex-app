@@ -30,7 +30,7 @@ export const skills: Skill[] = [
   {
     slug: "cortex",
     name: "cortex",
-    description: "Use this skill for everyday work against a Cortex v2 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, reading standing honestly, wiring your harness with cortex install, and connecting git, connector, file and memory sources.",
+    description: "Use this skill for everyday work against a Cortex instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, reading standing honestly, wiring your harness with cortex install, and connecting git, connector, file and memory sources.",
     version: "2.0.0",
     category: "core",
     status: "active",
@@ -50,7 +50,7 @@ export const skills: Skill[] = [
   {
     slug: "setup",
     name: "setup",
-    description: "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, thirteen zero-dependency built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → unified Tier D LLM graph with wire-level enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
+    description: "Use this skill to install Cortex in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, thirteen zero-dependency built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → unified Tier D LLM graph with wire-level enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
     version: "2.0.0",
     category: "core",
     status: "active",
@@ -110,7 +110,7 @@ export const skills: Skill[] = [
   {
     slug: "hermes",
     name: "hermes",
-    description: "Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — one-command `cortex install hermes` that honours `$HERMES_HOME`, correct plugin path and all six files, the `hermes cortex status|verify|recall|sync` CLI, fail-closed pre-compress checkpoint, fast ambient prefetch with a 20 s Tier D recall timeout, read-only key latching and curated-scope hygiene, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it over stdio or remote Streamable HTTP.",
+    description: "Use this skill to install and operate the Cortex native MemoryProvider for Hermes — one-command `cortex install hermes` that honours `$HERMES_HOME`, correct plugin path and all six files, the `hermes cortex status|verify|recall|sync` CLI, fail-closed pre-compress checkpoint, fast ambient prefetch with a 20 s Tier D recall timeout, read-only key latching and curated-scope hygiene, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it over stdio or remote Streamable HTTP.",
     version: "2.0.0",
     category: "harnesses",
     status: "active",
@@ -174,7 +174,7 @@ export const catalogueMeta = {
   rootVersion: "2.0.0",
   active: 16,
   files: 17,
-  bytes: 320300,
+  bytes: 320628,
 } as const;
 
 export const skillCounts = {

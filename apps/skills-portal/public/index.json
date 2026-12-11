@@ -8,8 +8,8 @@
     "entry": "/SKILL.md",
     "url": "https://cortexskills.org/SKILL.md",
     "path": "/SKILL.md",
-    "sha256": "fcb55d05a84398a7e2055b3ed3b55465ccbc047d5c171578a589e122f5b83160",
-    "bytes": 25217
+    "sha256": "bad569a3e6fdfc97ce2eaa6327a6645ba6f16e857e4cd9af3263dd0999c72345",
+    "bytes": 25252
   },
   "skills": [
     {
@@ -66,7 +66,7 @@
     {
       "slug": "cortex",
       "name": "cortex",
-      "description": "Use this skill for everyday work against a Cortex v2 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, reading standing honestly, wiring your harness with cortex install, and connecting git, connector, file and memory sources.",
+      "description": "Use this skill for everyday work against a Cortex instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, reading standing honestly, wiring your harness with cortex install, and connecting git, connector, file and memory sources.",
       "version": "2.0.0",
       "category": "core",
       "status": "active",
@@ -75,8 +75,8 @@
       "files": [
         {
           "path": "/cortex/SKILL.md",
-          "sha256": "26ea8afd5aaaa5cdbbef77e2c3a53646c980c4d31924ccd32daf208e47b61ee5",
-          "bytes": 49277
+          "sha256": "fd41d1dd74ffbdb3d31c78c0078f9bd642be1e262612017eaaaea453a6e67ffc",
+          "bytes": 49459
         }
       ]
     },
@@ -117,7 +117,7 @@
     {
       "slug": "hermes",
       "name": "hermes",
-      "description": "Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — one-command `cortex install hermes` that honours `$HERMES_HOME`, correct plugin path and all six files, the `hermes cortex status|verify|recall|sync` CLI, fail-closed pre-compress checkpoint, fast ambient prefetch with a 20 s Tier D recall timeout, read-only key latching and curated-scope hygiene, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it over stdio or remote Streamable HTTP.",
+      "description": "Use this skill to install and operate the Cortex native MemoryProvider for Hermes — one-command `cortex install hermes` that honours `$HERMES_HOME`, correct plugin path and all six files, the `hermes cortex status|verify|recall|sync` CLI, fail-closed pre-compress checkpoint, fast ambient prefetch with a 20 s Tier D recall timeout, read-only key latching and curated-scope hygiene, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it over stdio or remote Streamable HTTP.",
       "version": "2.0.0",
       "category": "harnesses",
       "status": "active",
@@ -126,8 +126,8 @@
       "files": [
         {
           "path": "/hermes/SKILL.md",
-          "sha256": "1a09f223a16ed34ed00460e4a93c79a369bc1a6dc129a89cef710f64050b70a4",
-          "bytes": 30187
+          "sha256": "a7266db0113c402a47af3086804e2803440c77a4f491f2bec897c5126c1bdc69",
+          "bytes": 30181
         }
       ]
     },
@@ -253,7 +253,7 @@
     {
       "slug": "setup",
       "name": "setup",
-      "description": "Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, thirteen zero-dependency built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → unified Tier D LLM graph with wire-level enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
+      "description": "Use this skill to install Cortex in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, thirteen zero-dependency built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → unified Tier D LLM graph with wire-level enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
       "version": "2.0.0",
       "category": "core",
       "status": "active",
@@ -262,8 +262,8 @@
       "files": [
         {
           "path": "/setup/SKILL.md",
-          "sha256": "c07b03605ae200f1981d9f6a736e42d6096ea807cae8bb3bef65ceddc3835156",
-          "bytes": 46893
+          "sha256": "4519aa20469349035e7a7a44fac2a3062dce9c69f9ded30027a1938196d56be6",
+          "bytes": 47010
         }
       ]
     },
@@ -289,6 +289,6 @@
     "active": 16,
     "archived": 0,
     "files": 17,
-    "bytes": 320300
+    "bytes": 320628
   }
 }

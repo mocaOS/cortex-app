@@ -1,13 +1,13 @@
 ---
 name: hermes
 version: "2.0.0"
-description: Use this skill to install and operate the Cortex v2 native MemoryProvider for Hermes — one-command `cortex install hermes` that honours `$HERMES_HOME`, correct plugin path and all six files, the `hermes cortex status|verify|recall|sync` CLI, fail-closed pre-compress checkpoint, fast ambient prefetch with a 20 s Tier D recall timeout, read-only key latching and curated-scope hygiene, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it over stdio or remote Streamable HTTP.
+description: Use this skill to install and operate the Cortex native MemoryProvider for Hermes — one-command `cortex install hermes` that honours `$HERMES_HOME`, correct plugin path and all six files, the `hermes cortex status|verify|recall|sync` CLI, fail-closed pre-compress checkpoint, fast ambient prefetch with a 20 s Tier D recall timeout, read-only key latching and curated-scope hygiene, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it over stdio or remote Streamable HTTP.
 category: harnesses
 status: active
 license: Apache-2.0
 ---
 
-# Hermes — Native Memory Provider for Cortex v2
+# Hermes — Native Memory Provider for Cortex
 
 `packages/adapters/hermes` is a native Hermes `MemoryProvider`. It is not a skill that
 shells out to `curl`; it plugs into the agent runtime, receives `initialize`, `prefetch`,
@@ -466,9 +466,9 @@ provider first, then raise the server's tier deliberately, in two steps:
 The verified 4-tier table — 1,776 documents, 280 queries, 7 frozen suites, 0 forbidden hits,
 0 provider errors, measured with `Qwen/Qwen3-VL-Reranker-2B`, `Qwen/Qwen3-VL-Embedding-2B` and
 `jcartu/WARMIND-1017-DUO-FLARE-gb202` — lives in
-`/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup`: A **72.62**, B **76.08**
-(+3.46), C **89.19** (+16.57), D **91.62** (+19.00) 5-core composite (all-suite A 67.54 → D
-85.69; multi-hop/synthesis block D **77.88** vs C **67.49**, +10.39 pp / 1.154×). What each rung
+`/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup`: A **72.62**, B **75.96**
+(+3.34), C **89.98** (+17.36), D **93.66** (+21.04) 5-core composite (all-suite A 67.54 → D
+88.28; multi-hop/synthesis block D **81.17** vs C **67.74**, +13.43 pp / 1.198×). What each rung
 means for a Hermes profile:
 
 | Server tier | What changes in Hermes |
@@ -480,12 +480,12 @@ means for a Hermes profile:
 
 On "optimize my Cortex config", check `hermes cortex status` (expect `provider=cortex`,
 `available: true`, the intended `url` and `scope`) plus `/health`, then quote the measured
-tradeoff: A → B **+3.46 pts** at zero ingest cost; B → C **+13.11 pts**, most on cross-lingual
-`0.520 → 0.938`, in-place `POST /v1/reembed` with zero re-uploads; C → D **+10.39 pp** on the
-multi-hop/synthesis block (`77.88` vs `67.49`, `1.154× C`: `multihop_hidden_bridge 0.344 → 0.544`,
-`musique_2wiki 0.838 → 0.919`, `crossdoc_synthesis 0.843 → 0.873`, `graphrag_governance 0.936 →
-0.969`), paid for in background ingest tokens and an escalated tail while routed-fast queries
-stay at `0.963×` matched Tier C p50. State
+tradeoff: A → B **+3.34 pts** at zero ingest cost; B → C **+14.02 pts**, most on cross-lingual
+`0.519 → 0.975`, in-place `POST /v1/reembed` with zero re-uploads; C → D **+13.43 pp** on the
+multi-hop/synthesis block (`81.17` vs `67.74`, `1.198× C`: `multihop_hidden_bridge 0.356 → 0.641`,
+`musique_2wiki 0.835 → 0.939`, `crossdoc_synthesis 0.841 → 0.856`, `graphrag_governance 0.936 →
+0.953`), paid for in background ingest tokens and an escalated tail while routed-fast queries
+stay at `1.051×` matched Tier C p50. State
 what the corpus justifies and what it does not; do not upgrade a zero-egress profile for points it
 cannot use.
 

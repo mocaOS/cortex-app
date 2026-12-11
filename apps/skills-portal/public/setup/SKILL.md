@@ -1,13 +1,13 @@
 ---
 name: setup
 version: "2.0.0"
-description: Use this skill to install Cortex v2 in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, thirteen zero-dependency built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → unified Tier D LLM graph with wire-level enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.
+description: Use this skill to install Cortex in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, thirteen zero-dependency built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → unified Tier D LLM graph with wire-level enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.
 category: core
 status: active
 license: Apache-2.0
 ---
 
-# Setup — Install Cortex v2
+# Setup — Install Cortex
 
 One command, no Docker, no Neo4j, no API key:
 
@@ -531,30 +531,30 @@ errors**, measured clean and uncached (`--scale standard --cache-off --rerank-pr
 `Qwen/Qwen3-VL-Reranker-2B`, `Qwen/Qwen3-VL-Embedding-2B` and
 `jcartu/WARMIND-1017-DUO-FLARE-gb202` — is scored in full in
 `/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup` and in
-`evals/tier-ladder/results/tier-comparison.md`: 5-core composite A **72.62**, B **76.08**
-(+3.46), C **89.19** (+16.57), D **91.62** (+19.00); all-suite composite A 67.54 → D 85.69.
+`evals/tier-ladder/results/tier-comparison.md`: 5-core composite A **72.62**, B **75.96**
+(+3.34), C **89.98** (+17.36), D **93.66** (+21.04); all-suite composite A 67.54 → D 88.28.
 `--cache-off` disables the durable **disk L2** cache, so no vectors survive from one run to
 the next; repeated texts inside one run are still answered from that run's in-memory **L1**,
-shared across tiers and counted as in-run dedupe (`3,616` L1 hits across the run, `3,609` of
+shared across tiers and counted as in-run dedupe (`3,597` L1 hits across the run, `3,593` of
 them in Tier D).
 
 On "optimize my Cortex config", read `/health` (`capabilities.*`) plus `GET /v1/reembed/status`
 and `GET /v1/enrich/status`, ask about the corpus (multilingual? long transcripts? multi-hop
 research? strict local latency?), then quote the measured tradeoff:
 
-- **A → B**: **+3.46 pts** 5-core (`longmemeval 0.764 → 0.816`, `scifact 0.737 → 0.787`),
-  zero ingest cost, query p50 `54.6 → 796.3 ms`.
-- **B → C**: **+13.11 pts** 5-core, most on cross-lingual `0.520 → 0.938`, via in-place
+- **A → B**: **+3.34 pts** 5-core (`longmemeval 0.764 → 0.812`, `scifact 0.737 → 0.796`),
+  zero ingest cost, query p50 `40.2 → 798.2 ms`.
+- **B → C**: **+14.02 pts** 5-core, most on cross-lingual `0.519 → 0.975`, via in-place
   `POST /v1/reembed` with zero re-uploads.
-- **C → D**: **+2.43 pts** on the 5-core headline, and **+10.39 pp** on the multi-hop/synthesis
-  block (`77.88` vs `67.49`, `1.154× C`): `multihop_hidden_bridge 0.344 → 0.544` (3-hop
-  `0.395 → 0.622`, 4-hop `0.266 → 0.428`), `musique_2wiki 0.838 → 0.919` (`allSupport5 70.0% →
-  87.5%`, 4-hop `0.965`), `crossdoc_synthesis 0.843 → 0.873`, `graphrag_governance 0.936 →
-  0.969` (`95%` alias resolution), community summaries `0 → 55.3%`. Paid for in background
-  ingest tokens (`589` LLM calls, ≈1.36M in / 446k out at `32×` concurrency on the unified
-  pipeline, `0` dropped quotes) and a heavier escalated tail (`p95 8103.4 ms`, escalation rate
-  `42.1%`) — the fast path still answers at p50 `578.6 ms` (`0.963×` matched Tier C).
-- **Stay at A** when zero keys, offline, or sub-350 ms p95 (`315.0 ms` measured) is the
+- **C → D**: **+3.68 pts** on the 5-core headline, and **+13.43 pp** on the multi-hop/synthesis
+  block (`81.17` vs `67.74`, `1.198× C`): `multihop_hidden_bridge 0.356 → 0.641` (3-hop
+  `0.420 → 0.717`, 4-hop `0.261 → 0.526`), `musique_2wiki 0.835 → 0.939` (`allSupport5 67.5% →
+  87.5%`, 4-hop `1.000`), `crossdoc_synthesis 0.841 → 0.856`, `graphrag_governance 0.936 →
+  0.953` (`90.0%` alias resolution), community summaries `0 → 54.9%`. Paid for in background
+  ingest tokens (`579` LLM calls, ≈1.34M in / 432k out at `32×` concurrency on the unified
+  pipeline, `0` dropped quotes) and a heavier escalated tail (`p95 6301.2 ms`, escalation rate
+  `60.7%`) — the fast path still answers at p50 `392.4 ms` (`1.051×` matched Tier C).
+- **Stay at A** when zero keys, offline, or sub-300 ms p95 (`274.2 ms` measured) is the
   requirement.
 
 Every move is a variable change and a background job; none of them re-uploads a document or
@@ -562,11 +562,13 @@ drops a tombstone.
 
 **Is the upgrade worth it against what you already run?** The comparison against v1 uses
 the same model identities on both sides, a frozen v1 build and a replaceable current snapshot: at
-`quick` scale v1's plain search scores **79.81** against Tier A **75.56** → Tier D **88.45**
-(`+8.64`, winning 5 of 6 suites), and the 60-query institutional benchmark goes **48.3% naive / 55.0% v1 → 95.0% full**. v1 still
-wins BEIR `quick` by one rank on two of four queries; the published comparison prints that beside
-the four wins. The dedicated BEIR SciFact `standard` closure (**477 docs / 60 queries**) closes
-it: Tier C **85.71** / Tier D **86.39** vs v1 `search` **82.80** — **+2.91 to +3.59 nDCG@10,
+`quick` scale v1's plain search scores **79.81** against Tier A **75.56** → Tier D **85.29**
+(`+5.48` on the six-suite composite, winning 3 of 6 suites — Cross-lingual, GraphRAG governance
+and Hidden bridge — while the three quick losses are 3–4-query slices), and the 60-query
+institutional benchmark goes **48.3% naive / 55.0% v1 → 95.0% full**. v1 still
+wins BEIR `quick` (`78.77` vs `76.77`); the published comparison prints that beside the wins.
+The dedicated BEIR SciFact `standard` closure (**477 docs / 60 queries**) closes
+it: Tier C **86.26** / Tier D **92.11** vs v1 `search` **82.80** — **+3.46 to +9.31 nDCG@10,
 +4.2 pp Recall@10**.
 Receipts: `evals/v1-comparison/`, page: **`/v1-vs-v2`**. Never mix a `standard` v2 row into the
 `quick` v1 baseline.
