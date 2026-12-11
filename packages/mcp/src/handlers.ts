@@ -10,6 +10,7 @@
 import { readFileSync, statSync } from "node:fs";
 
 import {
+  ALL_SCOPES_WILDCARD,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   canonicalize,
@@ -20,6 +21,7 @@ import {
   type CortexEngine,
   type EvidenceMedia,
   type PrincipalKeypair,
+  type RecallResponse,
   type ScopeRecord,
   type IntegrityLevel,
   type Standing,
@@ -43,6 +45,15 @@ export interface ToolContext {
   engine: CortexEngine;
   signer: PrincipalKeypair;
   defaultScopeId?: string;
+  /**
+   * Caller's scope allowlist (`cortex/multi-scope@1` R2/R3/R4).
+   *
+   * Unset means the caller is unrestricted. When set, it is the only set of
+   * scopes the caller may read or discover: `"*"` grants every scope, a
+   * concrete list grants exactly those scope ids. Explicit reads outside the
+   * allowlist fail closed with `scope_violation` before any existence check.
+   */
+  allowedScopes?: readonly string[];
 }
 
 export interface ToolOutcome {
@@ -70,9 +81,33 @@ const WIRE_TO_STORE_STATUS: Record<string, WorkOrderStatus> = {
   expired: "failed",
 };
 
+/** True when the caller's allowlist (unset = unrestricted) covers `scopeId`. */
+function callerAllowsScope(ctx: ToolContext, scopeId: string): boolean {
+  const allowed = ctx.allowedScopes;
+  if (allowed === undefined) return true;
+  return allowed.includes(ALL_SCOPES_WILDCARD) || allowed.includes(scopeId);
+}
+
+/**
+ * R5 — writes stay strictly single-scope.
+ *
+ * `scope_id: "*"` is never a write target; a concrete explicit scope must be
+ * inside the caller's allowlist (when one is set) and must exist. Omitting
+ * `scope_id` keeps the historical single-scope default.
+ */
 function scopeOf(ctx: ToolContext, args: Args): string {
   const requested = args.scope_id;
   if (typeof requested === "string" && requested.length > 0) {
+    if (requested === ALL_SCOPES_WILDCARD) {
+      throw new ToolError("invalid_argument", 'scope_id "*" is a read wildcard and is not valid on a write', {
+        details: { scope_id: requested },
+      });
+    }
+    if (!callerAllowsScope(ctx, requested)) {
+      throw new ToolError("scope_violation", `scope ${requested} is outside the caller's allowed scopes`, {
+        details: { scope_id: requested, allowed_scopes: [...(ctx.allowedScopes ?? [])] },
+      });
+    }
     if (requested !== DEFAULT_PRIVATE_SCOPE_ID && !ctx.engine.getScope(requested)) {
       throw new ToolError("scope_unknown", `scope ${requested} does not exist`, {
         details: { scope_id: requested },
@@ -80,7 +115,133 @@ function scopeOf(ctx: ToolContext, args: Args): string {
     }
     return requested;
   }
-  return ctx.defaultScopeId ?? DEFAULT_PRIVATE_SCOPE_ID;
+  const fallback = ctx.defaultScopeId ?? DEFAULT_PRIVATE_SCOPE_ID;
+  if (!callerAllowsScope(ctx, fallback)) {
+    throw new ToolError("scope_violation", `scope ${fallback} is outside the caller's allowed scopes`, {
+      details: { scope_id: fallback, allowed_scopes: [...(ctx.allowedScopes ?? [])] },
+    });
+  }
+  return fallback;
+}
+
+/** Resolved target scopes for one multi-scope read (`cortex/multi-scope@1` R1–R3). */
+interface ResolvedMcpReadScopes {
+  /** Deduplicated, authorization-clipped target scopes. */
+  scopeIds: string[];
+  /** True when the caller passed a plain concrete `scope_id` and nothing else. */
+  isExplicitSingle: boolean;
+  /** True when the request used `"*"`, a plural list or omitted both parameters. */
+  wasMultiRequest: boolean;
+}
+
+function dedupeScopeIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of ids) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+/**
+ * R1–R3 — resolve a read request to its authorized target scopes.
+ *
+ * - `scope_id` and `scope_ids` are mutually exclusive, a plural empty array is
+ *   rejected and only the exact `"*"` / `["*"]` form is a wildcard;
+ * - explicit concrete scopes are checked against the caller's allowlist
+ *   *first* (fail closed, no scope-existence leak) and then against the store;
+ * - omitted parameters, `"*"` and `["*"]` all resolve to every existing scope,
+ *   clipped to the caller's allowlist when one is set.
+ */
+function resolveMcpReadScopes(ctx: ToolContext, args: Args): ResolvedMcpReadScopes {
+  const rawScopeId = args.scope_id;
+  const rawScopeIds = args.scope_ids;
+
+  if (rawScopeId !== undefined && rawScopeIds !== undefined) {
+    throw new ToolError("invalid_argument", "scope_id cannot be combined with scope_ids", {
+      details: { scope_id: rawScopeId, scope_ids: rawScopeIds },
+    });
+  }
+  if (Array.isArray(rawScopeIds) && rawScopeIds.length === 0) {
+    throw new ToolError("invalid_argument", "scope_ids must not be an empty array");
+  }
+  if (
+    Array.isArray(rawScopeIds) &&
+    rawScopeIds.length > 1 &&
+    rawScopeIds.some((entry) => entry === ALL_SCOPES_WILDCARD)
+  ) {
+    throw new ToolError("invalid_argument", 'a wildcard scope_ids array must be exactly ["*"]', {
+      details: { scope_ids: rawScopeIds },
+    });
+  }
+
+  const wildcard =
+    rawScopeId === ALL_SCOPES_WILDCARD ||
+    rawScopeIds === ALL_SCOPES_WILDCARD ||
+    (Array.isArray(rawScopeIds) && rawScopeIds.length === 1 && rawScopeIds[0] === ALL_SCOPES_WILDCARD) ||
+    (rawScopeId === undefined && rawScopeIds === undefined);
+
+  if (wildcard) {
+    const existing = ctx.engine.listScopes().map((scope) => scope.id);
+    const allowed =
+      ctx.allowedScopes === undefined || ctx.allowedScopes.includes(ALL_SCOPES_WILDCARD)
+        ? existing
+        : existing.filter((id) => ctx.allowedScopes?.includes(id));
+    return { scopeIds: dedupeScopeIds(allowed), isExplicitSingle: false, wasMultiRequest: true };
+  }
+
+  if (Array.isArray(rawScopeIds)) {
+    const requested = dedupeScopeIds(rawScopeIds.filter((entry): entry is string => typeof entry === "string"));
+    for (const id of requested) {
+      if (!callerAllowsScope(ctx, id)) {
+        throw new ToolError("scope_violation", `scope ${id} is outside the caller's allowed scopes`, {
+          details: { scope_id: id, allowed_scopes: [...(ctx.allowedScopes ?? [])] },
+        });
+      }
+    }
+    for (const id of requested) {
+      if (!ctx.engine.getScope(id)) {
+        throw new ToolError("scope_unknown", `scope ${id} does not exist`, {
+          details: { scope_id: id },
+        });
+      }
+    }
+    return { scopeIds: requested, isExplicitSingle: false, wasMultiRequest: true };
+  }
+
+  const scopeId = rawScopeId as string;
+  if (!callerAllowsScope(ctx, scopeId)) {
+    throw new ToolError("scope_violation", `scope ${scopeId} is outside the caller's allowed scopes`, {
+      details: { scope_id: scopeId, allowed_scopes: [...(ctx.allowedScopes ?? [])] },
+    });
+  }
+  if (!ctx.engine.getScope(scopeId)) {
+    throw new ToolError("scope_unknown", `scope ${scopeId} does not exist`, {
+      details: { scope_id: scopeId },
+    });
+  }
+  return { scopeIds: [scopeId], isExplicitSingle: true, wasMultiRequest: false };
+}
+
+/** `{ id: "*", name: "All scopes" }` — the scope ref for a multi-scope read. */
+function allScopesRef(): Record<string, unknown> {
+  return { id: ALL_SCOPES_WILDCARD, name: "All scopes" };
+}
+
+/** Distinct scopes behind returned items, `count DESC, scopeId ASC`. */
+function scopeFacetsFromItems(
+  items: ReadonlyArray<{ scope_id: unknown }>,
+): Array<{ scope_id: string; count: number }> {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    if (typeof item.scope_id !== "string") continue;
+    counts.set(item.scope_id, (counts.get(item.scope_id) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([scope_id, count]) => ({ scope_id, count }))
+    .sort((a, b) => b.count - a.count || a.scope_id.localeCompare(b.scope_id));
 }
 
 function scopeRef(scope: ScopeRecord): Record<string, unknown> {
@@ -518,30 +679,75 @@ const CHANGE_OF_EVENT: Record<string, string> = {
 };
 
 async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
-  const scopeId = scopeOf(ctx, args);
-  const scope = ctx.engine.getScope(scopeId);
-  if (!scope) throw new ToolError("scope_unknown", `scope ${scopeId} does not exist`);
-
+  const scopes = resolveMcpReadScopes(ctx, args);
   const query = requireString(args, "query");
   const k = (args.k as number | undefined) ?? 10;
   const maxTokens = (args.max_tokens as number | undefined) ?? 4000;
   const includeEvidence = (args.include_evidence as boolean | undefined) ?? true;
   const includeBeliefs = (args.include_beliefs as boolean | undefined) ?? true;
   const kinds = args.kinds as string[] | undefined;
+  const recallQuery = typeof args.entity === "string" ? `${query} ${args.entity}` : query;
 
-  let response;
-  try {
-    response = await ctx.engine.recall({
-      scopeId,
-      query: typeof args.entity === "string" ? `${query} ${args.entity}` : query,
+  // R3 — an authorized set that is empty is answered honestly, never widened.
+  if (scopes.scopeIds.length === 0) {
+    const stats = {
+      candidates: 0,
+      returned: 0,
+      arms: {
+        bm25: { candidates: 0 },
+        dense: { candidates: 0 },
+        ppr: { candidates: 0 },
+        temporal: { candidates: 0 },
+      },
+      fused: 0,
+      boosted: 0,
+      abstained: true,
+      abstain_reason: "scope_empty" as const,
+      latency_ms: 0,
+      reranked: false,
+      rerank_ms: 0,
+      embedder_id: ctx.engine.embedder.id,
+      embedder_ids: [ctx.engine.embedder.id],
+      as_of: {
+        valid: (args.as_of_valid as string | null | undefined) ?? null,
+        recorded: (args.as_of_recorded as string | null | undefined) ?? null,
+      },
+      tokens: { budget: maxTokens, evidence: 0, beliefs: 0 },
+      fused_with: ["rrf_k60", "recency_pm10", "standing_pm5"],
+      scopes_queried: [] as string[],
+    };
+    const structuredContent = {
+      status: "nothing_known" as const,
       k,
-      maxTokens,
-      minStanding: (args.min_standing as Standing | undefined) ?? "proposed",
-      includeHistory: (args.include_history as boolean | undefined) ?? false,
-      asOfValid: parseTime(args.as_of_valid as string | null | undefined),
-      asOfRecorded: parseTime(args.as_of_recorded as string | null | undefined),
-      ...(args.rerank === true ? { rerank: true } : {}),
-    });
+      recall_id: handle("rc", { query, scope_id: ALL_SCOPES_WILDCARD, k, ids: [] }),
+      scope: allScopesRef(),
+      items: [] as unknown[],
+      fenced_context: "",
+      watch_deltas: [] as unknown[],
+      scopes_queried: [] as string[],
+      scope_facets: [] as Array<{ scope_id: string; count: number }>,
+      stats,
+      next_watch_cursor: "w:0",
+    };
+    return { structuredContent, text: renderJson({ status: structuredContent.status, stats }) };
+  }
+
+  const request = {
+    query: recallQuery,
+    k,
+    maxTokens,
+    minStanding: (args.min_standing as Standing | undefined) ?? "proposed",
+    includeHistory: (args.include_history as boolean | undefined) ?? false,
+    asOfValid: parseTime(args.as_of_valid as string | null | undefined),
+    asOfRecorded: parseTime(args.as_of_recorded as string | null | undefined),
+    ...(args.rerank === true ? { rerank: true } : {}),
+  };
+
+  let response: RecallResponse;
+  try {
+    response = scopes.isExplicitSingle
+      ? await ctx.engine.recall({ ...request, scopeId: scopes.scopeIds[0] })
+      : await ctx.engine.recall({ ...request, scopeIds: scopes.scopeIds });
   } catch (error) {
     throw toToolError(error);
   }
@@ -607,6 +813,9 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     };
   });
 
+  const scopesQueried = [...(response.scopesQueried ?? scopes.scopeIds)];
+  const scopeFacets = scopeFacetsFromItems(wireItems);
+
   const maxDeltaSeq = response.watchDeltas.reduce((max, delta) => Math.max(max, delta.seq), 0);
   const watchDeltas = response.watchDeltas.map((delta) => ({
     watch_id: delta.watchId,
@@ -616,8 +825,14 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     summary: delta.summary.slice(0, 400),
   }));
 
-  const storedEvidence = ctx.engine.listEvidence(scopeId, true).length;
-  const storedBeliefs = ctx.engine.listBeliefs(scopeId, true).length;
+  const storedEvidence = scopesQueried.reduce(
+    (sum, id) => sum + ctx.engine.listEvidence(id, true).length,
+    0,
+  );
+  const storedBeliefs = scopesQueried.reduce(
+    (sum, id) => sum + ctx.engine.listBeliefs(id, true).length,
+    0,
+  );
   const empty = storedEvidence === 0 && storedBeliefs === 0;
   const status: "ok" | "nothing_known" | "partial" =
     wireItems.length === 0 ? "nothing_known" : filtered ? "partial" : "ok";
@@ -659,12 +874,27 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     },
     tokens: { budget: maxTokens, evidence: evidenceTokens, beliefs: beliefTokens },
     fused_with: ["rrf_k60", "recency_pm10", "standing_pm5"],
+    scopes_queried: scopesQueried,
+    ...(response.stats.scopesScreened !== undefined
+      ? { scopes_screened: response.stats.scopesScreened }
+      : {}),
+    ...(response.stats.crossScopeScoring !== undefined
+      ? { cross_scope_scoring: response.stats.crossScopeScoring }
+      : {}),
   };
 
-  const storeSeq = ctx.engine
-    .listWatches(scopeId)
-    .reduce((max, watch) => Math.max(max, watch.lastSeenSeq), 0);
+  const storeSeq = scopesQueried.reduce(
+    (max, id) =>
+      Math.max(
+        max,
+        ctx.engine.listWatches(id).reduce((inner, watch) => Math.max(inner, watch.lastSeenSeq), 0),
+      ),
+    0,
+  );
 
+  // Single-scope recall keeps the pre-multi-scope fence bytes; every
+  // multi-scope / wildcard / default read stamps `scope=<id>` on each line.
+  const multiScopeRead = !scopes.isExplicitSingle;
   const fencedContext =
     status === "nothing_known"
       ? ""
@@ -672,25 +902,31 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
           wireItems
             .map(
               (item) =>
-                `[${item.type} ${item.id} score=${item.score.fused.toFixed(2)}` +
+                `[${item.type} ${item.id}${multiScopeRead ? ` scope=${item.scope_id}` : ""}` +
+                ` score=${item.score.fused.toFixed(2)}` +
                 `${item.standing ? ` standing=${item.standing}` : ""}] ${item.text}`,
             )
             .join("\n"),
         );
+
+  const singleScopeId = scopes.scopeIds.length === 1 ? scopes.scopeIds[0] : undefined;
+  const singleScope = singleScopeId ? ctx.engine.getScope(singleScopeId) : undefined;
 
   const structuredContent = {
     status,
     k,
     recall_id: handle("rc", {
       query,
-      scope_id: scopeId,
+      scope_id: singleScopeId ?? ALL_SCOPES_WILDCARD,
       k,
       ids: wireItems.map((item) => item.id),
     }),
-    scope: scopeRef(scope),
+    scope: singleScope ? scopeRef(singleScope) : allScopesRef(),
     items: wireItems,
     fenced_context: fencedContext,
     watch_deltas: watchDeltas,
+    scopes_queried: scopesQueried,
+    scope_facets: scopeFacets,
     stats,
     next_watch_cursor: `w:${Math.max(maxDeltaSeq, storeSeq)}`,
   };
@@ -801,14 +1037,232 @@ function flattenWhy(
   return chain;
 }
 
+function databaseBytes(ctx: ToolContext): number {
+  return ctx.engine.db.path !== ":memory:" ? statSync(ctx.engine.db.path).size : 0;
+}
+
+interface GraphAggregate {
+  stats: Record<string, unknown>;
+  contested: BeliefRecord[];
+}
+
+/**
+ * Aggregate the counters `cortex_graph` advertises across an ordered list of
+ * scopes. Entities and relations are summed, standing counts are merged and
+ * contested beliefs are collected (honouring the same kind/standing/as_of
+ * filter the single-scope view applies).
+ */
+function aggregateGraphStats(
+  ctx: ToolContext,
+  scopeIds: readonly string[],
+  filter: GraphFilter | undefined,
+): GraphAggregate {
+  let evidence = 0;
+  let entities = 0;
+  let relations = 0;
+  let tombstones = 0;
+  const beliefs: Record<string, number> = {};
+  const contested: BeliefRecord[] = [];
+  for (const scopeId of scopeIds) {
+    const inspected = ctx.engine.graphInspect(scopeId);
+    evidence += inspected.stats.evidence;
+    entities += inspected.stats.entities;
+    relations += inspected.stats.relations;
+    tombstones += inspected.stats.tombstones;
+    for (const belief of ctx.engine.listBeliefs(scopeId, true)) {
+      beliefs[belief.standing] = (beliefs[belief.standing] ?? 0) + 1;
+    }
+    for (const belief of inspected.contested) {
+      if (!filter || beliefPassesFilter(belief, filter)) contested.push(belief);
+    }
+  }
+  return {
+    stats: {
+      evidence,
+      beliefs,
+      entities,
+      relations,
+      tombstones,
+      contested_claims: contested.length,
+      bytes: databaseBytes(ctx),
+      index_bytes: 0,
+    },
+    contested,
+  };
+}
+
+function contestedGroupsView(
+  ctx: ToolContext,
+  contested: readonly BeliefRecord[],
+): Array<{ claim_key: string; belief_ids: string[]; since: string | null }> {
+  const groups = new Map<string, BeliefRecord[]>();
+  for (const belief of contested) {
+    const group = groups.get(belief.claimKey) ?? [];
+    group.push(belief);
+    groups.set(belief.claimKey, group);
+  }
+  return [...groups.entries()].map(([claimKey, beliefs]) => ({
+    claim_key: claimKey,
+    belief_ids: beliefs.map((belief) => belief.id),
+    since: iso(Math.min(...beliefs.map((belief) => belief.recordedAt))) ?? iso(ctx.engine.now()),
+  }));
+}
+
+/** `mode: "entity"` across several scopes: every matching node carries its scope. */
+function graphEntityAcrossScopes(
+  ctx: ToolContext,
+  args: Args,
+  scopeIds: readonly string[],
+  filter: GraphFilter | undefined,
+  base: Record<string, unknown>,
+): ToolOutcome {
+  const needle = requireString(args, "entity").trim().toLowerCase();
+  const matches: Array<{
+    scopeId: string;
+    entity: { id: string; name: string; kind?: string; normalizedName: string };
+    mentionCount: number;
+    beliefIds: string[];
+  }> = [];
+  for (const scopeId of scopeIds) {
+    const inspected = ctx.engine.graphInspect(scopeId);
+    for (const entity of inspected.entities) {
+      if (!entity.normalizedName.includes(needle)) continue;
+      const links = ctx.engine.writeGateway.all<{ subject_id: string }>(
+        "SELECT subject_id FROM entity_links WHERE entity_id = ? AND scope_id = ?",
+        [entity.id, scopeId],
+      );
+      matches.push({
+        scopeId,
+        entity,
+        mentionCount: links.length,
+        beliefIds: filterBeliefIds(
+          ctx.engine,
+          links.map((link) => link.subject_id),
+          filter,
+        ),
+      });
+    }
+  }
+  matches.sort(
+    (a, b) =>
+      a.entity.normalizedName.localeCompare(b.entity.normalizedName) ||
+      a.scopeId.localeCompare(b.scopeId) ||
+      a.entity.id.localeCompare(b.entity.id),
+  );
+  const first = matches[0];
+  return {
+    structuredContent: {
+      ...base,
+      entity: first
+        ? {
+            id: first.entity.id,
+            name: first.entity.name,
+            type: first.entity.kind ?? "entity",
+            aliases: [],
+            mention_count: first.mentionCount,
+            belief_ids: first.beliefIds,
+            scope_id: first.scopeId,
+          }
+        : null,
+      nodes: matches.map((match) => ({
+        id: match.entity.id,
+        type: "entity",
+        label: match.entity.name,
+        scope_id: match.scopeId,
+      })),
+      edges: [],
+      truncated: false,
+    },
+  };
+}
+
 function graph(ctx: ToolContext, args: Args): ToolOutcome {
-  const scopeId = scopeOf(ctx, args);
-  const scope = ctx.engine.getScope(scopeId);
-  if (!scope) throw new ToolError("scope_unknown", `scope ${scopeId} does not exist`);
   const mode = args.mode as string;
   const limit = (args.limit as number | undefined) ?? 50;
   const depth = (args.depth as number | undefined) ?? 1;
   const filter = graphFilter(args);
+
+  // `entity` and `stats` accept the full multi-scope read surface; `why`,
+  // `neighborhood`, `contested` and `audit` stay strictly single-scope.
+  const multiRead = mode === "entity" || mode === "stats";
+  let scopeIds: string[];
+  if (multiRead) {
+    scopeIds = resolveMcpReadScopes(ctx, args).scopeIds;
+  } else {
+    if (args.scope_ids !== undefined) {
+      throw new ToolError(
+        "invalid_argument",
+        `scope_ids is only supported for mode entity and mode stats, not mode ${mode}`,
+        { details: { mode } },
+      );
+    }
+    if (args.scope_id === ALL_SCOPES_WILDCARD) {
+      throw new ToolError(
+        "invalid_argument",
+        `mode ${mode} is strictly single-scope; scope_id "*" is not allowed`,
+        { details: { mode } },
+      );
+    }
+    scopeIds = [scopeOf(ctx, args)];
+  }
+  const scopeId = scopeIds.length === 1 ? scopeIds[0] : undefined;
+
+  // R3 — an authorized set that is empty gets an honest, zeroed answer.
+  if (scopeIds.length === 0) {
+    const base = {
+      mode,
+      scope: allScopesRef(),
+      stats: {
+        evidence: 0,
+        beliefs: {} as Record<string, number>,
+        entities: 0,
+        relations: 0,
+        tombstones: 0,
+        contested_claims: 0,
+        bytes: 0,
+        index_bytes: 0,
+      },
+      scopes_queried: [] as string[],
+      truncated: false,
+    };
+    if (mode === "entity") {
+      return { structuredContent: { ...base, entity: null, nodes: [], edges: [] } };
+    }
+    return { structuredContent: { ...base, contested: [], nodes: [], edges: [] } };
+  }
+
+  const scope = scopeId ? ctx.engine.getScope(scopeId) : undefined;
+  const scopeViewForResult = scopeId ? (scope ? scopeRef(scope) : allScopesRef()) : allScopesRef();
+
+  // Multi-scope `stats` / `entity` — merged read projections, zero synthetic
+  // cross-scope edges.
+  if (scopeIds.length > 1) {
+    const aggregate = aggregateGraphStats(ctx, scopeIds, filter);
+    const base: Record<string, unknown> = {
+      mode,
+      scope: allScopesRef(),
+      stats: aggregate.stats,
+      scopes_queried: [...scopeIds],
+      truncated: false,
+    };
+    if (mode === "entity") {
+      return graphEntityAcrossScopes(ctx, args, scopeIds, filter, base);
+    }
+    const contested = contestedGroupsView(ctx, aggregate.contested);
+    return {
+      structuredContent: {
+        ...base,
+        contested,
+        nodes: [],
+        edges: [],
+        truncated: contested.length > limit,
+      },
+    };
+  }
+
+  if (!scope || !scopeId) {
+    throw new ToolError("scope_unknown", "scope does not exist");
+  }
 
   let inspected;
   try {
@@ -854,7 +1308,7 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
 
   const base: Record<string, unknown> = {
     mode,
-    scope: scopeRef(scope),
+    scope: scopeViewForResult,
     stats: {
       evidence: inspected.stats.evidence,
       beliefs: beliefStandingCounts(ctx.engine.listBeliefs(scopeId, true)),
@@ -862,12 +1316,10 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
       relations: inspected.stats.relations,
       tombstones: inspected.stats.tombstones,
       contested_claims: visibleContested.length,
-      bytes:
-        ctx.engine.db.path !== ":memory:"
-          ? statSync(ctx.engine.db.path).size
-          : 0,
+      bytes: databaseBytes(ctx),
       index_bytes: 0,
     },
+    ...(multiRead ? { scopes_queried: [...scopeIds] } : {}),
     truncated: false,
   };
 
@@ -882,8 +1334,8 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
       };
     }
     const links = ctx.engine.writeGateway.all<{ subject_id: string }>(
-      "SELECT subject_id FROM entity_links WHERE entity_id = ?",
-      [entity.id],
+      "SELECT subject_id FROM entity_links WHERE entity_id = ? AND scope_id = ?",
+      [entity.id, scopeId],
     );
     const beliefIds = filterBeliefIds(
       ctx.engine,
@@ -900,12 +1352,14 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
           aliases: [],
           mention_count: links.length,
           belief_ids: beliefIds,
+          scope_id: scopeId,
         },
         nodes: [
           {
             id: entity.id,
             type: "entity",
             label: entity.name,
+            scope_id: scopeId,
           },
         ],
         edges: [],
@@ -919,13 +1373,15 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
       return { structuredContent: { ...base, nodes: [], edges: [], truncated: false } };
     }
     const entityIds = new Set(neighborhood.entityIds.slice(0, limit));
-    const nodes: Array<{ id: string; type: "entity" | "belief"; label: string }> = inspected.entities
-      .filter((entity) => entityIds.has(entity.id))
-      .map((entity) => ({
-        id: entity.id,
-        type: "entity" as const,
-        label: entity.name,
-      }));
+    const nodes: Array<{ id: string; type: "entity" | "belief"; label: string; scope_id: string }> =
+      inspected.entities
+        .filter((entity) => entityIds.has(entity.id))
+        .map((entity) => ({
+          id: entity.id,
+          type: "entity" as const,
+          label: entity.name,
+          scope_id: scopeId,
+        }));
     const beliefIds = filterBeliefIds(ctx.engine, neighborhood.beliefIds, filter);
     for (const beliefId of beliefIds) {
       const belief = ctx.engine.getBelief(beliefId);
@@ -933,6 +1389,7 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
         id: beliefId,
         type: "belief",
         label: belief?.claimKey ?? beliefId,
+        scope_id: scopeId,
       });
     }
     const relationIds = new Set(neighborhood.relationIds);
@@ -989,6 +1446,7 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
           id: hop.id,
           type: hop.type,
           label: hop.id,
+          scope_id: scopeId,
         })),
         edges: [],
         truncated: chain.length > limit,
@@ -996,18 +1454,7 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
     };
   }
 
-  const contestedGroups = new Map<string, BeliefRecord[]>();
-  for (const belief of visibleContested) {
-    const group = contestedGroups.get(belief.claimKey) ?? [];
-    group.push(belief);
-    contestedGroups.set(belief.claimKey, group);
-  }
-  const contested = [...contestedGroups.entries()].map(([claimKey, beliefs]) => ({
-    claim_key: claimKey,
-    belief_ids: beliefs.map((belief) => belief.id),
-    since: iso(Math.min(...beliefs.map((belief) => belief.recordedAt))) ?? iso(ctx.engine.now()),
-  }));
-
+  const contested = contestedGroupsView(ctx, visibleContested);
   return {
     structuredContent: {
       ...base,
@@ -1527,12 +1974,19 @@ async function watch(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
 // cortex_scopes
 // ---------------------------------------------------------------------------
 
+/** Scope discovery is clipped to the caller's allowlist (R4). */
+function visibleScopes(ctx: ToolContext): ScopeRecord[] {
+  const all = ctx.engine.listScopes();
+  if (ctx.allowedScopes === undefined) return all;
+  return all.filter((scope) => callerAllowsScope(ctx, scope.id));
+}
+
 function scopes(ctx: ToolContext, args: Args): ToolOutcome {
   const action = args.action as string;
 
   try {
     if (action === "list" || action === "stats") {
-      const all = ctx.engine.listScopes().map((scope) => scopeView(ctx.engine, scope));
+      const all = visibleScopes(ctx).map((scope) => scopeView(ctx.engine, scope));
       const principals = ctx.engine.listPrincipals().map((principal) => ({
         principal_id: principal.principalId,
         kind: principal.kind,
@@ -1565,7 +2019,13 @@ function scopes(ctx: ToolContext, args: Args): ToolOutcome {
     }
 
     if (action === "get") {
-      const scope = ctx.engine.getScope(requireString(args, "id"));
+      const id = requireString(args, "id");
+      if (!callerAllowsScope(ctx, id)) {
+        throw new ToolError("scope_violation", `scope ${id} is outside the caller's allowed scopes`, {
+          details: { scope_id: id, allowed_scopes: [...(ctx.allowedScopes ?? [])] },
+        });
+      }
+      const scope = ctx.engine.getScope(id);
       if (!scope) throw new ToolError("not_found", "scope not found");
       return {
         structuredContent: {
@@ -1611,6 +2071,11 @@ function scopes(ctx: ToolContext, args: Args): ToolOutcome {
 
     if (action === "set_policy") {
       const id = requireString(args, "id");
+      if (!callerAllowsScope(ctx, id)) {
+        throw new ToolError("scope_violation", `scope ${id} is outside the caller's allowed scopes`, {
+          details: { scope_id: id, allowed_scopes: [...(ctx.allowedScopes ?? [])] },
+        });
+      }
       const scope = ctx.engine.getScope(id);
       if (!scope) throw new ToolError("not_found", "scope not found");
       const policy = (args.policy as Record<string, unknown> | undefined) ?? {};
@@ -1684,7 +2149,7 @@ function scopes(ctx: ToolContext, args: Args): ToolOutcome {
             principal_id: ctx.signer.principalId,
             kind: ctx.signer.kind,
             default_scope_id: ctx.defaultScopeId ?? DEFAULT_PRIVATE_SCOPE_ID,
-            allowed_scopes: ctx.engine.listScopes().map((scope) => scope.id),
+            allowed_scopes: visibleScopes(ctx).map((scope) => scope.id),
             can_approve: ctx.signer.kind !== "agent",
           },
         },
@@ -1693,7 +2158,7 @@ function scopes(ctx: ToolContext, args: Args): ToolOutcome {
 
     // pending_approvals
     const pending: Array<Record<string, unknown>> = [];
-    for (const scope of ctx.engine.listScopes()) {
+    for (const scope of visibleScopes(ctx)) {
       if (!scope.requireHumanApproval) continue;
       for (const belief of ctx.engine.listBeliefs(scope.id)) {
         if (belief.standing !== "proposed" && belief.standing !== "corroborated") continue;

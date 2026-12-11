@@ -61,6 +61,12 @@ export interface ServerContext {
   engine: CortexEngine;
   signer: PrincipalKeypair;
   defaultScopeId?: string;
+  /**
+   * Caller's scope allowlist (`cortex/multi-scope@1` R2–R4). Unset means the
+   * caller is unrestricted; `"*"` grants every scope. Multi-scope reads clip
+   * to it, writes fail closed outside it and scope discovery filters by it.
+   */
+  allowedScopes?: readonly string[];
   /** Live mutation fan-out; one hub per server instance. */
   subscriptions?: SubscriptionHub;
 }
@@ -223,6 +229,7 @@ export async function dispatch(message: JsonRpcRequest, ctx: ServerContext): Pro
     engine: ctx.engine,
     signer: ctx.signer,
     ...(ctx.defaultScopeId ? { defaultScopeId: ctx.defaultScopeId } : {}),
+    ...(ctx.allowedScopes ? { allowedScopes: ctx.allowedScopes } : {}),
   };
 
   if (message.jsonrpc !== "2.0" || typeof method !== "string") {
@@ -656,13 +663,14 @@ function subscriptionResponse(
 export function createMcpHttpHandler(
   engine: CortexEngine,
   signer: PrincipalKeypair,
-  options: { defaultScopeId?: string } = {},
+  options: { defaultScopeId?: string; allowedScopes?: readonly string[] } = {},
 ): (req: Request) => Promise<Response> {
   const ctx: ServerContext = {
     engine,
     signer,
     subscriptions: new SubscriptionHub(),
     ...(options.defaultScopeId ? { defaultScopeId: options.defaultScopeId } : {}),
+    ...(options.allowedScopes ? { allowedScopes: options.allowedScopes } : {}),
   };
 
   return async function handle(req: Request): Promise<Response> {
@@ -774,6 +782,8 @@ export interface StdioIo {
   input: NodeJS.ReadableStream;
   output: NodeJS.WritableStream;
   defaultScopeId?: string;
+  /** Caller's scope allowlist; see {@link ServerContext.allowedScopes}. */
+  allowedScopes?: readonly string[];
 }
 
 /** Newline-delimited JSON-RPC over stdin/stdout, for `npx @mocaos/cortex-mcp`. */
@@ -788,6 +798,7 @@ export async function runStdioServer(
     signer,
     subscriptions: hub,
     ...(io.defaultScopeId ? { defaultScopeId: io.defaultScopeId } : {}),
+    ...(io.allowedScopes ? { allowedScopes: io.allowedScopes } : {}),
   };
 
   const write = (message: unknown): void => {
