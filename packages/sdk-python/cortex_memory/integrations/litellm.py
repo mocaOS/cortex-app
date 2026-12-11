@@ -49,7 +49,7 @@ import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..client import CortexError
-from ..profile import CortexProfile, as_profile, profile_scope_id
+from ..profile import CortexProfile, as_profile, profile_scope_id, recall_for_tool
 from .openai_agents import DATA_FENCE_OPEN, build_context_block
 
 __all__ = [
@@ -269,6 +269,8 @@ class CortexLiteLLMCallback:
         messages: Sequence[Any],
         query: Optional[str] = None,
         k: Optional[int] = None,
+        *,
+        scope_ids: Optional[Any] = None,
     ) -> List[Any]:
         """Return a new message list with a fenced Cortex memory block.
 
@@ -276,7 +278,8 @@ class CortexLiteLLMCallback:
         ``build_context_block`` output, so recalled content can never close the
         ``<cortex_data_only>`` fence early. An abstained or empty recall returns
         the messages unchanged (a copy, never the caller's list) instead of
-        injecting noise.
+        injecting noise. ``scope_ids`` optionally recalls across several scopes
+        (a list of ids or ``"*"``); omitted, the profile scope is used.
         """
         copied = list(messages or [])
         if not copied:
@@ -284,7 +287,7 @@ class CortexLiteLLMCallback:
         topic = str(query or "").strip() or _latest_user_text(copied)
         if not topic:
             return copied
-        block = self._context_block(topic, k)
+        block = self._context_block(topic, k, scope_ids=scope_ids)
         if not block:
             return copied
         return _with_system_block(copied, block)
@@ -385,12 +388,20 @@ class CortexLiteLLMCallback:
         self.last_turn = recorded
         return recorded
 
-    def _context_block(self, topic: str, k: Optional[int]) -> str:
+    def _context_block(
+        self,
+        topic: str,
+        k: Optional[int],
+        *,
+        scope_ids: Optional[Any] = None,
+    ) -> str:
         try:
-            recalled = self.profile.recall(
+            recalled = recall_for_tool(
+                self.profile,
                 topic,
                 k=self._k(k),
                 max_tokens=self.max_tokens,
+                scope_ids=scope_ids,
             )
         except CortexError:
             if self.fail_open:

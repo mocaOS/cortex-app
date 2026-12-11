@@ -856,7 +856,10 @@ class ClientOperationsTest(MockDaemonTest):
         self.assertEqual(error.code, "belief.empty_claim_key")
 
     def test_recall_sends_scope_and_budget_and_returns_fenced_context(self) -> None:
-        client = self.client()
+        # A pinned client keeps the single-scope recall byte-identical; an
+        # unpinned client omits `scope` (full authorized scope) — see
+        # tests/test_multi_scope_python.py::RecallScopeTest for that default.
+        client = self.client(scope=DEFAULT_SCOPE)
         client.record("Deploys run on Fridays.")
         recalled = client.recall(
             "deploy cadence",
@@ -931,7 +934,7 @@ class ClientOperationsTest(MockDaemonTest):
         self.assertEqual(error.code, "invalid_request")
 
     def test_list_documents_forwards_enrichment_filter_and_pagination(self) -> None:
-        client = self.client()
+        client = self.client(scope=DEFAULT_SCOPE)
         client.record("One chunk", source_uri="doc://one", metadata={"title": "One"})
         listed = client.list_documents(enrichment="unenriched", limit=5, offset=0)
         params = _query(self.state.calls("/v1/documents")[0]["path"])

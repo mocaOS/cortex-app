@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from ..client import MAX_REASON_LENGTH, MIN_REASON_LENGTH, CortexError
-from ..profile import as_profile
+from ..profile import as_profile, recall_for_tool
 
 __all__ = [
     "CORTEX_MEMORY_POLICY",
@@ -229,12 +229,15 @@ def create_openai_agent_tools(
         k: Optional[int] = None,
         max_tokens: Optional[int] = None,
         rerank: Optional[bool] = None,
+        scope_ids: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Search Cortex memory for evidence and beliefs.
 
         Phrase the query as a concise topic, not a full question. Returns
         ``status: "nothing_known"`` honestly when memory has no relevant,
-        reachable item.
+        reachable item. ``scope_ids`` optionally searches several scopes at once
+        (a list of ids or ``"*"``); omitted, the search stays in the tool's own
+        scope.
         """
         args: Dict[str, Any] = {"query": query, "k": k, "max_tokens": max_tokens}
         topic = _require_string(args, "query", "cortex_recall")
@@ -245,11 +248,13 @@ def create_openai_agent_tools(
             if requested_tokens is not None
             else None
         )
-        recalled = profile.recall(
+        recalled = recall_for_tool(
+            profile,
             topic,
             k=max(1, requested_k),
             max_tokens=budget,
             rerank=rerank if isinstance(rerank, bool) else default_rerank,
+            scope_ids=scope_ids,
         )
         result: Dict[str, Any] = {
             "status": recalled["status"],
@@ -352,6 +357,14 @@ def create_openai_agent_tools(
             "rerank": {
                 "type": "boolean",
                 "description": "Opt into cross-encoder reranking of the fused candidates.",
+            },
+            "scope_ids": {
+                "type": ["array", "string"],
+                "items": {"type": "string"},
+                "description": (
+                    'Search several scopes at once: a list of scope ids or "*" for every '
+                    "authorized scope. Omit to search only this tool's own scope."
+                ),
             },
         },
         ["query"],

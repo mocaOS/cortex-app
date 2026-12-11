@@ -36,7 +36,9 @@ __all__ = [
     "PROFILE_SCOPE_PREFIX",
     "RESERVED_METADATA_KEYS",
     "as_profile",
+    "normalize_recall",
     "profile_scope_id",
+    "recall_for_tool",
     "sanitize_profile_name",
 ]
 
@@ -151,6 +153,62 @@ def _documents(payload: Mapping[str, Any]) -> List[Dict[str, Any]]:
     if not isinstance(documents, list):
         return []
     return [dict(item) for item in documents if isinstance(item, Mapping)]
+
+
+def normalize_recall(payload: Mapping[str, Any]) -> Dict[str, Any]:
+    """Normalize a ``/v1/recall`` payload into the profile-shaped result.
+
+    Returns ``{"status", "items", "texts", "fenced_context", "stats", "raw"}``
+    plus ``abstention_reason`` when the daemon reported one. ``"nothing_known"``
+    is preserved verbatim and never upgraded to an invented answer.
+    """
+    items = payload.get("items")
+    item_list: List[Dict[str, Any]] = (
+        [dict(item) for item in items if isinstance(item, Mapping)]
+        if isinstance(items, list)
+        else []
+    )
+    status = _text_field(payload, "status") or ("ok" if item_list else "nothing_known")
+    abstention = _text_field(payload, "abstentionReason", "abstention_reason")
+    result: Dict[str, Any] = {
+        "status": status,
+        "items": item_list,
+        "texts": [_text_field(item, "content") for item in item_list],
+        "fenced_context": _field(payload, "fencedContext", "fenced_context") or "",
+        "stats": payload.get("stats") if isinstance(payload.get("stats"), Mapping) else {},
+        "raw": payload,
+    }
+    if abstention:
+        result["abstention_reason"] = abstention
+    return result
+
+
+def recall_for_tool(
+    profile: "CortexProfile",
+    topic: str,
+    *,
+    k: int,
+    max_tokens: Optional[int] = None,
+    rerank: Optional[bool] = None,
+    scope_ids: Any = None,
+) -> Dict[str, Any]:
+    """Recall through a profile, widening only when ``scope_ids`` is given.
+
+    Without ``scope_ids`` the call stays strictly pinned to the profile's own
+    scope. With ``scope_ids`` (a list of scope ids, a comma-separated string or
+    ``"*"``) it goes through the client's multi-scope read and the profile scope
+    is *not* silently added — the caller asked for exactly those scopes.
+    """
+    if scope_ids is None:
+        return profile.recall(topic, k=k, max_tokens=max_tokens, rerank=rerank)
+    payload = profile.client.recall(
+        topic,
+        scope_ids=scope_ids,
+        k=k,
+        max_tokens=max_tokens,
+        rerank=rerank,
+    )
+    return normalize_recall(payload)
 
 
 def _iso_from_ms(stamp: float) -> str:
@@ -322,40 +380,24 @@ class CortexProfile:
         rerank: Optional[bool] = None,
         as_of_valid: Any = None,
     ) -> Dict[str, Any]:
-        """Recall from this profile, preserving ``nothing_known`` verbatim.
+        """Recall from this profile scope, preserving ``nothing_known`` verbatim.
 
-        Returns ``{"status", "items", "texts", "fenced_context",
-        "abstention_reason", "stats", "raw"}``. ``status == "nothing_known"`` is
-        never upgraded to an invented answer.
+        A profile is **one named scope**, so the recall is strictly pinned to
+        ``self.scope_id``: it never widens to the client's other scopes even when
+        the client is unpinned. Returns ``{"status", "items", "texts",
+        "fenced_context", "abstention_reason", "stats", "raw"}``;
+        ``status == "nothing_known"`` is never upgraded to an invented answer.
         """
         self._ensure_scope()
         payload = self.client.recall(
             str(query or ""),
-            scope_id=self.scope_id,
+            scope=self.scope_id,
             k=k,
             max_tokens=max_tokens,
             rerank=rerank,
             as_of_valid=as_of_valid,
         )
-        items = payload.get("items")
-        item_list: List[Dict[str, Any]] = (
-            [dict(item) for item in items if isinstance(item, Mapping)]
-            if isinstance(items, list)
-            else []
-        )
-        status = _text_field(payload, "status") or ("ok" if item_list else "nothing_known")
-        abstention = _text_field(payload, "abstentionReason", "abstention_reason")
-        result: Dict[str, Any] = {
-            "status": status,
-            "items": item_list,
-            "texts": [_text_field(item, "content") for item in item_list],
-            "fenced_context": _field(payload, "fencedContext", "fenced_context") or "",
-            "stats": payload.get("stats") if isinstance(payload.get("stats"), Mapping) else {},
-            "raw": payload,
-        }
-        if abstention:
-            result["abstention_reason"] = abstention
-        return result
+        return normalize_recall(payload)
 
     def list(
         self,
@@ -367,7 +409,7 @@ class CortexProfile:
         """List this profile's source documents, paginated and searchable."""
         self._ensure_scope()
         payload = self.client.list_documents(
-            scope_id=self.scope_id,
+            scope=self.scope_id,
             q=q,
             limit=limit,
             offset=offset,
@@ -399,7 +441,7 @@ class CortexProfile:
 
     def _count_session_chunks(self, source_uri: str) -> int:
         page = self.client.list_documents(
-            scope_id=self.scope_id,
+            scope=self.scope_id,
             q=source_uri,
             limit=SESSION_CHUNK_PROBE_LIMIT,
         )

@@ -21,16 +21,35 @@ Transport rules:
   ``scheme://host:port`` origin, so a hub (or an attacker-controlled ``Location``)
   cannot collect the key.
 
+Scopes (``cortex/multi-scope@1``):
+
+* **Writes stay strictly single-scope.** ``record``, ``assert_belief``,
+  ``forget``, ``evidence_by_source``, ``enrich`` and ``enrich_status`` target
+  exactly one concrete scope. Omitting the scope falls back to the client's
+  pinned scope, then to ``scope:private``; ``"*"`` and scope arrays raise
+  :class:`CortexScopeError` (a ``ValueError``) before a request is sent.
+* **Reads support one scope, a subset, or the full authorized scope.** A client
+  constructed without a pinned ``scope`` (the default) omits the scope
+  restriction so the server searches every scope the API key may read — exactly
+  like passing ``"*"``. ``CortexClient(scope="scope:team")`` pins the default
+  read scope, and an explicit ``scope`` / ``scope_ids`` argument always wins.
+* Passing both a concrete ``scope`` and ``scope_ids``, or an empty
+  ``scope_ids=[]``, raises :class:`CortexScopeError`.
+
 Example::
 
     from cortex_memory import CortexClient
 
     client = CortexClient()                       # http://127.0.0.1:8787
-    ev = client.record("Deploys happen on Fridays.")
+    ev = client.record("Deploys happen on Fridays.")      # scope:private
     client.assert_belief("deploy.day", "Deploys happen on Fridays.",
                          derived_from=[ev["evidenceId"]],
                          quotes=["Deploys happen on Fridays."])
-    print(client.recall("deploy cadence")["fencedContext"])
+    print(client.recall("deploy cadence")["fencedContext"])   # all authorized scopes
+    print(client.recall("deploy cadence", scope_ids=["scope:repo-a", "scope:repo-b"]))
+
+    team = CortexClient(scope="scope:team-platform")      # pinned default read scope
+    print(team.list_documents()["total"])                 # reads scope:team-platform
 """
 
 from __future__ import annotations
@@ -40,13 +59,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timezone
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import Any, Dict, Mapping, Optional, Sequence, Union
 
 __all__ = [
+    "ALL_SCOPES_WILDCARD",
     "AuthStrippingRedirectHandler",
     "CortexClient",
     "CortexError",
+    "CortexScopeError",
     "DEFAULT_BASE_URL",
+    "DEFAULT_PRIVATE_SCOPE_ID",
     "DEFAULT_SCOPE_ID",
     "DEFAULT_TIMEOUT_S",
     "MAX_REASON_LENGTH",
@@ -60,6 +82,13 @@ SDK_VERSION = "2.0.0"
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8787"
 DEFAULT_SCOPE_ID = "scope:private"
+
+#: The single scope a write falls back to when nothing else names one.
+DEFAULT_PRIVATE_SCOPE_ID = DEFAULT_SCOPE_ID
+
+#: Read wildcard: every scope the caller is authorized to read.
+ALL_SCOPES_WILDCARD = "*"
+
 DEFAULT_TIMEOUT_S = 30.0
 
 #: A forget reason is mandatory and bounded, exactly as the daemon requires.
@@ -92,6 +121,19 @@ class CortexError(Exception):
 
     def __str__(self) -> str:  # keep messages single-line for logs
         return str(self.message).replace("\n", " ")
+
+
+class CortexScopeError(CortexError, ValueError):
+    """A scope selection rejected locally, before any request is sent.
+
+    Subclasses :class:`CortexError` (so ``code``/``status`` handling and
+    ``except CortexError`` keep working) *and* :class:`ValueError`, because an
+    invalid scope argument is a programming error the caller can branch on. The
+    code is ``invalid_request`` — the same code the daemon would return.
+    """
+
+    def __init__(self, message: str, *, code: str = "invalid_request", detail: str = "") -> None:
+        super().__init__(message, code=code, status=None, detail=detail)
 
 
 def validate_forget_reason(reason: Any) -> str:
@@ -170,6 +212,107 @@ def _dict(value: Any) -> Dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
+# ---------------------------------------------------------------------------
+# Scope normalization (cortex/multi-scope@1, rules R1/R3/R5)
+# ---------------------------------------------------------------------------
+
+
+def _singular_scope(value: Any) -> Optional[str]:
+    """Normalize one singular scope argument, or ``None`` when omitted.
+
+    A collection is rejected: a plural selection must arrive through
+    ``scope_ids`` (or a comma-separated string), never through ``scope``.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray, list, tuple, set, frozenset, Mapping)):
+        raise CortexScopeError(
+            "scope must be a single scope id (or '*' on a read); "
+            "pass plural scopes through scope_ids",
+            code="invalid_request",
+        )
+    text = str(value).strip()
+    return text or None
+
+
+def _plural_scope(value: Any) -> Any:
+    """Normalize a plural read selection to ``"*"`` or an ordered id list.
+
+    Accepts ``"*"``, a comma-separated string (``"scope:a,scope:b"``), or a
+    sequence of scope ids. Empty input is rejected rather than silently widened
+    to every scope, and duplicates are dropped while caller order is kept.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray)):
+        raise CortexScopeError("scope_ids must be a sequence of strings or '*'", code="invalid_request")
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise CortexScopeError(
+                "scope_ids must be '*' or a non-empty list of scope ids", code="invalid_request"
+            )
+        if text == ALL_SCOPES_WILDCARD:
+            return ALL_SCOPES_WILDCARD
+        entries: Sequence[Any] = text.split(",")
+    elif isinstance(value, Sequence):
+        entries = value
+    else:
+        raise CortexScopeError(
+            "scope_ids must be a sequence of strings or '*'", code="invalid_request"
+        )
+    ordered: list = []
+    seen = set()
+    for entry in entries:
+        if not isinstance(entry, str):
+            raise CortexScopeError("scope_ids entries must be strings", code="invalid_request")
+        text = entry.strip()
+        if not text:
+            continue
+        if text == ALL_SCOPES_WILDCARD:
+            return ALL_SCOPES_WILDCARD
+        if text not in seen:
+            seen.add(text)
+            ordered.append(text)
+    if not ordered:
+        raise CortexScopeError("scope_ids must not be empty", code="invalid_request")
+    return ordered
+
+
+def _resolve_read_scope(
+    scope: Any,
+    scope_ids: Any,
+    scope_id: Any = None,
+) -> "tuple[Optional[str], Any]":
+    """Resolve a multi-scope read into a ``(body_key, value)`` pair.
+
+    Returns ``("scope", id)`` for one concrete scope (including ``"*"``),
+    ``("scopeIds", "*" | [ids])`` for a plural selection, or ``(None, None)``
+    when the caller asked for no restriction (the server searches every
+    authorized scope). ``scope_id`` is the backwards-compatible alias of the
+    singular ``scope`` argument.
+    """
+    singular = _singular_scope(scope)
+    alias = _singular_scope(scope_id)
+    if singular is not None and alias is not None and singular != alias:
+        raise CortexScopeError(
+            "pass either scope or scope_id, not both with different values",
+            code="invalid_request",
+        )
+    single = singular if singular is not None else alias
+    plural = _plural_scope(scope_ids)
+    if plural is not None:
+        if single is not None and single != ALL_SCOPES_WILDCARD:
+            raise CortexScopeError(
+                "pass either a concrete scope or scope_ids, not both",
+                code="invalid_request",
+            )
+        return ("scopeIds", plural)
+    if single is not None:
+        return ("scope", single)
+    return (None, None)
+
+
 #: Header names that carry a credential and must never cross an origin boundary.
 AUTH_HEADER_NAMES = frozenset({"x-api-key", "authorization"})
 
@@ -238,14 +381,19 @@ class CortexClient:
         POST /v1/scopes          create (or re-attach to) a scope
         POST /v1/verify          audit-chain verification
         GET  /health             liveness probe
+
+    Reads are multi-scope (`recall`, `list_documents`, `graph_core`,
+    `lookup_entity`, `search_communities`); writes are strictly single-scope.
     """
 
     def __init__(
         self,
         base_url: str = DEFAULT_BASE_URL,
         api_key: Optional[str] = None,
-        scope_id: str = DEFAULT_SCOPE_ID,
+        scope_id: Optional[str] = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        *,
+        scope: Optional[str] = None,
     ) -> None:
         base = str(base_url or "").strip().rstrip("/")
         if not base:
@@ -253,9 +401,23 @@ class CortexClient:
         scheme = urllib.parse.urlparse(base).scheme
         if scheme not in {"http", "https"}:
             raise CortexError(f"base_url must be http(s), got {base!r}", code="invalid_options")
+        pinned = _singular_scope(scope_id)
+        alias = _singular_scope(scope)
+        if pinned is not None and alias is not None and pinned != alias:
+            raise CortexScopeError(
+                "pass either scope or scope_id, not both with different values",
+                code="invalid_options",
+            )
+        requested = pinned if pinned is not None else alias
+        if requested == ALL_SCOPES_WILDCARD:
+            requested = None
         self.base_url = base
         self.api_key = _clean_id(api_key) or None
-        self.scope_id = _clean_id(scope_id) or DEFAULT_SCOPE_ID
+        #: The pinned default read scope; ``None`` means every authorized scope.
+        self.scope = requested
+        self._pinned_scope = requested
+        #: The concrete single scope writes and profiles fall back to.
+        self.scope_id = requested or DEFAULT_SCOPE_ID
         self.timeout_s = float(timeout_s)
         # Private opener so credential stripping on redirects is always on and
         # the process-wide urllib opener is never mutated.
@@ -263,7 +425,7 @@ class CortexClient:
 
     def __repr__(self) -> str:  # never reveal the key
         return (
-            f"CortexClient(base_url={self.base_url!r}, scope_id={self.scope_id!r}, "
+            f"CortexClient(base_url={self.base_url!r}, scope_id={self.scope!r}, "
             f"api_key={'set' if self.api_key else 'none'})"
         )
 
@@ -310,16 +472,17 @@ class CortexClient:
         content: str,
         *,
         scope_id: Optional[str] = None,
+        scope: Optional[str] = None,
         source_uri: Optional[str] = None,
         source_class: Optional[str] = None,
         valid_at: Any = None,
         metadata: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """``POST /v1/record`` — record immutable evidence."""
+        """``POST /v1/record`` — record immutable evidence in exactly one scope."""
         text = str(content or "")
         if not text.strip():
             raise CortexError("record requires non-empty content", code="invalid_request")
-        body: Dict[str, Any] = {"scope": self._scope(scope_id), "content": text}
+        body: Dict[str, Any] = {"scope": self._write_scope(scope_id, scope), "content": text}
         if _clean_id(source_uri):
             body["source_uri"] = _clean_id(source_uri)
         if _clean_id(source_class):
@@ -339,6 +502,7 @@ class CortexClient:
         quotes: Optional[Sequence[str]] = None,
         *,
         scope_id: Optional[str] = None,
+        scope: Optional[str] = None,
         valid_at: Any = None,
         operation: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -350,7 +514,7 @@ class CortexClient:
         if not text.strip():
             raise CortexError("assert_belief requires non-empty content", code="belief.empty_content")
         body: Dict[str, Any] = {
-            "scope": self._scope(scope_id),
+            "scope": self._write_scope(scope_id, scope),
             "claim_key": key,
             "content": text,
             "derived_from": [str(item) for item in (derived_from or [])],
@@ -367,6 +531,8 @@ class CortexClient:
         self,
         query: str,
         *,
+        scope: Optional[str] = None,
+        scope_ids: Optional[Union[Sequence[str], str]] = None,
         scope_id: Optional[str] = None,
         k: Optional[int] = None,
         max_tokens: Optional[int] = None,
@@ -374,8 +540,18 @@ class CortexClient:
         as_of_valid: Any = None,
         include_history: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """``POST /v1/recall`` — evidence-first, data-fenced recall."""
-        body: Dict[str, Any] = {"scope": self._scope(scope_id), "query": str(query or "")}
+        """``POST /v1/recall`` — evidence-first, data-fenced, multi-scope recall.
+
+        Omitting both ``scope`` and ``scope_ids`` searches every scope the
+        caller is authorized to read (unless the client pinned one). Pass a
+        concrete ``scope`` for one scope, ``scope_ids=[...]`` for a subset,
+        or either ``"*"`` for the full authorized scope. Sending a concrete
+        ``scope`` together with ``scope_ids`` raises :class:`CortexScopeError`.
+        """
+        body: Dict[str, Any] = {"query": str(query or "")}
+        key, value = self._read_scope(scope, scope_ids, scope_id)
+        if key is not None:
+            body[key] = value
         if k is not None:
             body["k"] = max(1, int(k))
         if max_tokens is not None:
@@ -397,11 +573,13 @@ class CortexClient:
         evidence_id: Optional[str] = None,
         belief_id: Optional[str] = None,
         scope_id: Optional[str] = None,
+        scope: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """``POST /v1/forget`` — retract, tombstone and cascade.
+        """``POST /v1/forget`` — retract, tombstone and cascade in one scope.
 
         ``reason`` is mandatory and must be 3-1000 characters; one of ``value``,
-        ``evidence_id`` or ``belief_id`` names the target.
+        ``evidence_id`` or ``belief_id`` names the target. ``scope="*"`` and
+        scope arrays are rejected locally: a mutation is strictly single-scope.
         """
         text = validate_forget_reason(reason)
         target_value = None if value is None else str(value)
@@ -410,7 +588,7 @@ class CortexClient:
                 "forget requires a value, evidence_id or belief_id",
                 code="forget.no_target",
             )
-        body: Dict[str, Any] = {"scope": self._scope(scope_id), "reason": text}
+        body: Dict[str, Any] = {"scope": self._write_scope(scope_id, scope), "reason": text}
         if target_value:
             body["value"] = target_value
         if _clean_id(evidence_id):
@@ -424,6 +602,8 @@ class CortexClient:
     def list_documents(
         self,
         *,
+        scope: Optional[str] = None,
+        scope_ids: Optional[Union[Sequence[str], str]] = None,
         scope_id: Optional[str] = None,
         q: Optional[str] = None,
         source_type: Optional[str] = None,
@@ -431,8 +611,13 @@ class CortexClient:
         limit: Optional[int] = None,
         offset: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """``GET /v1/documents`` — one row per distinct active source document."""
-        params: Dict[str, Any] = {"scope": self._scope(scope_id)}
+        """``GET /v1/documents`` — one row per distinct active source document.
+
+        Multi-scope: ``scope`` (including ``"*"``) or ``scope_ids``; omitted on
+        an unpinned client searches every authorized scope.
+        """
+        params: Dict[str, Any] = {}
+        self._apply_read_scope(params, scope, scope_ids, scope_id)
         if _clean_id(q):
             params["q"] = _clean_id(q)
         if _clean_id(source_type):
@@ -450,6 +635,7 @@ class CortexClient:
         source_uri: str,
         *,
         scope_id: Optional[str] = None,
+        scope: Optional[str] = None,
         limit: int = 200,
     ) -> Dict[str, Any]:
         """``GET /v1/evidence/by-source`` — active evidence rows for one source.
@@ -459,13 +645,13 @@ class CortexClient:
         so the last item is the newest active record for that document. This is
         an exact lookup, not a ranked recall: a caller that stores structured
         values under one ``sourceUri`` can resolve the current version without
-        similarity scoring.
+        similarity scoring. It is strictly single-scope (``"*"`` is rejected).
         """
         uri = _clean_id(source_uri)
         if not uri:
             raise CortexError("source_uri must be non-empty", code="invalid_request")
         params: Dict[str, Any] = {
-            "scope": self._scope(scope_id),
+            "scope": self._write_scope(scope_id, scope),
             "sourceUri": uri,
             "limit": max(1, int(limit)),
         }
@@ -474,17 +660,78 @@ class CortexClient:
     def graph_core(
         self,
         *,
+        scope: Optional[str] = None,
+        scope_ids: Optional[Union[Sequence[str], str]] = None,
         scope_id: Optional[str] = None,
         limit: Optional[int] = None,
         connected_only: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """``GET /v1/graph/core`` — highest-degree connected entities + real edges."""
-        params: Dict[str, Any] = {"scope": self._scope(scope_id)}
+        """``GET /v1/graph/core`` — highest-degree connected entities + real edges.
+
+        Multi-scope: ``scope`` (including ``"*"``) or ``scope_ids``; omitted on
+        an unpinned client searches every authorized scope. Merged nodes carry
+        their ``scopeId`` and never gain synthetic cross-scope edges.
+        """
+        params: Dict[str, Any] = {}
+        self._apply_read_scope(params, scope, scope_ids, scope_id)
         if limit is not None:
             params["limit"] = max(0, int(limit))
         if connected_only is not None:
             params["connectedOnly"] = "true" if connected_only else "false"
         return self._request("GET", f"/v1/graph/core{_query_string(params)}")
+
+    def lookup_entity(
+        self,
+        query: str,
+        *,
+        scope: Optional[str] = None,
+        scope_ids: Optional[Union[Sequence[str], str]] = None,
+        scope_id: Optional[str] = None,
+        limit: Optional[int] = None,
+        neighbor_limit: Optional[int] = None,
+        evidence_limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/graph/entity`` — indexed entity lookup across scopes.
+
+        Multi-scope like :meth:`recall`: omitted on an unpinned client searches
+        every authorized scope and every match carries its ``scopeId``.
+        """
+        name = _clean_id(query)
+        if not name:
+            raise CortexError("query must be non-empty", code="invalid_request")
+        params: Dict[str, Any] = {}
+        self._apply_read_scope(params, scope, scope_ids, scope_id)
+        params["q"] = name
+        if limit is not None:
+            params["limit"] = max(0, int(limit))
+        if neighbor_limit is not None:
+            params["neighbor_limit"] = max(0, int(neighbor_limit))
+        if evidence_limit is not None:
+            params["evidence_limit"] = max(0, int(evidence_limit))
+        return self._request("GET", f"/v1/graph/entity{_query_string(params)}")
+
+    def search_communities(
+        self,
+        query: str = "",
+        *,
+        scope: Optional[str] = None,
+        scope_ids: Optional[Union[Sequence[str], str]] = None,
+        scope_id: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/graph/communities/search`` — memoized community search.
+
+        Multi-scope like :meth:`recall`: omitted on an unpinned client searches
+        every authorized scope and every hit carries its ``scopeId``.
+        """
+        params: Dict[str, Any] = {}
+        self._apply_read_scope(params, scope, scope_ids, scope_id)
+        text = _clean_id(query)
+        if text:
+            params["q"] = text
+        if limit is not None:
+            params["limit"] = max(0, int(limit))
+        return self._request("GET", f"/v1/graph/communities/search{_query_string(params)}")
 
     # -- tiers ---------------------------------------------------------------
 
@@ -492,6 +739,7 @@ class CortexClient:
         self,
         *,
         scope_id: Optional[str] = None,
+        scope: Optional[str] = None,
         concurrency: Optional[int] = None,
         source_uri: Optional[str] = None,
         source_uris: Optional[Sequence[str]] = None,
@@ -499,14 +747,14 @@ class CortexClient:
         """``POST /v1/enrich`` — start (or re-attach to) LLM graph enrichment.
 
         Pass ``source_uri`` for one document or ``source_uris`` for a bounded
-        batch; omit both to enrich the whole scope. The call returns the job id
-        immediately — poll :meth:`enrich_status` for progress.
+        batch; omit both to enrich the whole (single) scope. The call returns the
+        job id immediately — poll :meth:`enrich_status` for progress.
         """
         if _clean_id(source_uri) and source_uris:
             raise CortexError(
                 "pass source_uri or source_uris, not both", code="invalid_request"
             )
-        body: Dict[str, Any] = {"scope": self._scope(scope_id)}
+        body: Dict[str, Any] = {"scope": self._write_scope(scope_id, scope)}
         if concurrency is not None:
             body["concurrency"] = max(1, int(concurrency))
         if _clean_id(source_uri):
@@ -520,19 +768,68 @@ class CortexClient:
         *,
         job_id: Optional[str] = None,
         scope_id: Optional[str] = None,
+        scope: Optional[str] = None,
     ) -> Dict[str, Any]:
         """``GET /v1/enrich/status`` — job state plus artifact counts."""
         params: Dict[str, Any] = {}
         if _clean_id(job_id):
             params["jobId"] = _clean_id(job_id)
-        if scope_id is not None or not _clean_id(job_id):
-            params["scope"] = self._scope(scope_id)
+        if scope_id is not None or scope is not None or not _clean_id(job_id):
+            params["scope"] = self._write_scope(scope_id, scope)
         return self._request("GET", f"/v1/enrich/status{_query_string(params)}")
 
     # -- transport -----------------------------------------------------------
 
-    def _scope(self, scope_id: Optional[str]) -> str:
-        return _clean_id(scope_id) or self.scope_id
+    def _write_scope(self, scope_id: Optional[str], scope: Optional[str] = None) -> str:
+        """Resolve the single concrete scope a mutation targets.
+
+        Explicit ``scope_id``/``scope`` wins, then the client's pinned scope,
+        then ``scope:private``. A wildcard or an array is a local, non-retryable
+        error — a write never fans out across scopes (rule R5).
+        """
+        explicit = _singular_scope(scope_id)
+        alias = _singular_scope(scope)
+        if explicit is not None and alias is not None and explicit != alias:
+            raise CortexScopeError(
+                "pass either scope or scope_id, not both with different values",
+                code="invalid_request",
+            )
+        chosen = explicit if explicit is not None else alias
+        if chosen == ALL_SCOPES_WILDCARD:
+            raise CortexScopeError(
+                "writes require exactly one concrete scope; '*' is read-only",
+                code="invalid_request",
+            )
+        return chosen or self._pinned_scope or DEFAULT_SCOPE_ID
+
+    def _read_scope(
+        self,
+        scope: Optional[str],
+        scope_ids: Any = None,
+        scope_id: Optional[str] = None,
+    ) -> "tuple[Optional[str], Any]":
+        """Resolve a read's scope parameters, applying the pinned default."""
+        key, value = _resolve_read_scope(scope, scope_ids, scope_id)
+        if key is None and self._pinned_scope:
+            return ("scope", self._pinned_scope)
+        return (key, value)
+
+    def _apply_read_scope(
+        self,
+        params: Dict[str, Any],
+        scope: Optional[str],
+        scope_ids: Any = None,
+        scope_id: Optional[str] = None,
+    ) -> None:
+        """Encode a resolved read scope as query parameters (``scope``/``scopes``)."""
+        key, value = self._read_scope(scope, scope_ids, scope_id)
+        if key == "scopeIds":
+            if value == ALL_SCOPES_WILDCARD:
+                params["scope"] = ALL_SCOPES_WILDCARD
+            else:
+                params["scopes"] = ",".join(value)
+        elif key == "scope":
+            params["scope"] = value
 
     def _request(
         self,

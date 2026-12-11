@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from ..client import MAX_REASON_LENGTH, MIN_REASON_LENGTH, CortexError
-from ..profile import CortexProfile, as_profile, profile_scope_id
+from ..profile import CortexProfile, as_profile, profile_scope_id, recall_for_tool
 from .openai_agents import build_context_block
 
 __all__ = [
@@ -292,18 +292,22 @@ def create_pydantic_ai_tools(
         query: str,
         k: Optional[int] = None,
         max_tokens: Optional[int] = None,
+        scope_ids: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Search Cortex memory for evidence and beliefs.
 
         Phrase the query as a concise topic, not a full question. Returns
         ``status: "nothing_known"`` honestly when memory has no relevant item,
         and ``context`` is a fenced ``<cortex_data_only>`` block (empty when
-        memory abstains).
+        memory abstains). ``scope_ids`` optionally searches several scopes at
+        once (a list of ids or ``"*"``); omitted, the search stays in the
+        toolset's own scope.
         """
         topic = _coerce_topic(query, tool="cortex_recall")
         requested = _optional_int(k)
         tokens = _optional_int(max_tokens)
-        recalled = resolved.recall(
+        recalled = recall_for_tool(
+            resolved,
             topic,
             k=max(1, requested) if requested is not None else recall_k,
             max_tokens=(
@@ -311,6 +315,7 @@ def create_pydantic_ai_tools(
                 if tokens is not None
                 else budget
             ),
+            scope_ids=scope_ids,
         )
         result: Dict[str, Any] = {
             "status": recalled["status"],
@@ -406,9 +411,10 @@ def create_pydantic_ai_tools(
         query: str,
         k: Optional[int] = None,
         max_tokens: Optional[int] = None,
+        scope_ids: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Pydantic AI tool: recall with a ``RunContext`` first argument."""
-        return cortex_recall(query=query, k=k, max_tokens=max_tokens)
+        return cortex_recall(query=query, k=k, max_tokens=max_tokens, scope_ids=scope_ids)
 
     def remember_with_context(
         ctx: Any,
@@ -460,6 +466,14 @@ def create_pydantic_ai_tools(
                 "description": "Optional token budget for the returned context.",
                 "minimum": 1,
                 "maximum": MAX_RECALL_TOKENS,
+            },
+            "scope_ids": {
+                "type": ["array", "string"],
+                "items": {"type": "string"},
+                "description": (
+                    'Search several scopes at once: a list of scope ids or "*" for every '
+                    "authorized scope. Omit to search only this toolset's own scope."
+                ),
             },
         },
         ["query"],
