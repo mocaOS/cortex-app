@@ -158,7 +158,7 @@ export const CLIENT_INGEST = `
     if (current.length) batches.push(current);
     var chunkBox = $('ingest-chunk');
     var chunk = chunkBox && chunkBox.checked;
-    var scopeId = scopeValue();
+    var scopeId = writeScopeValue();
     var start = $('ingest-start');
     if (start) start.disabled = true;
     var totalEvidence = 0;
@@ -242,7 +242,7 @@ export const CLIENT_INGEST = `
       notify('error', 'ENTER AN ALLOWLISTED SERVER DIRECTORY');
       return;
     }
-    var body = { path: path, scopeId: scopeValue() };
+    var body = { path: path, scopeId: writeScopeValue() };
     var chunk = $('ingest-chunk');
     if (chunk && chunk.checked) body.chunk = true;
     postIngest('/v1/ingest/dir', {

@@ -118,7 +118,7 @@ export const CLIENT_PROVENANCE = `
   }
 
   function loadWhy(node, host) {
-    var scope = scopeValue();
+    var scope = (node && node.scopeId) || writeScopeValue();
     request('/v1/graph?scope=' + enc(scope) + '&belief_id=' + enc(node.id) + '&depth=4').then(function (data) {
       if (!state.selected || state.selected.id !== node.id) return;
       clear(host);
@@ -236,7 +236,7 @@ export const CLIENT_PROVENANCE = `
       requireReason: true,
       confirmLabel: 'RETRACT / FORGET',
       onConfirm: function (reason) {
-        var payload = { scope: scopeValue(), reason: reason };
+        var payload = { scope: (node && node.scopeId) || writeScopeValue(), reason: reason };
         if (kind === 'evidence') payload.evidenceId = node.id; else payload.beliefId = node.id;
         request('/v1/forget', { body: payload }).then(function (data) {
           var retractedBeliefs = data.retracted_belief_ids || data.retractedBeliefIds || [];

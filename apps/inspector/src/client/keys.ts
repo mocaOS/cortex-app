@@ -43,7 +43,7 @@ export const CLIENT_KEYS = `
   }
 
   function keyScope() {
-    return String(scopeValue() || 'scope:private');
+    return String(writeScopeValue() || 'scope:private');
   }
 
   function keySecretOrPlaceholder() {

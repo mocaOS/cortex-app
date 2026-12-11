@@ -351,12 +351,15 @@ export const CLIENT_GOVERNANCE = `
     var note = $('webhooks-note');
     if (!host) return Promise.resolve();
     clear(host);
-    host.appendChild(loading('LOADING WATCH WEBHOOKS · ' + scopeValue()));
-    return settle('/v1/webhooks?scope=' + enc(scopeValue())).then(function (result) {
+    var label = scopeLabel(scopeValue());
+    host.appendChild(loading('LOADING WATCH WEBHOOKS · ' + label));
+    var path = '/v1/webhooks';
+    if (!isAllScopes(scopeValue())) path += '?scope=' + enc(scopeValue());
+    return settle(path).then(function (result) {
       clear(host);
       if (!result.ok) {
         if (note) {
-          note.textContent = 'Webhooks could not be read for ' + scopeValue() + '.';
+          note.textContent = 'Webhooks could not be read for ' + label + '.';
           note.hidden = false;
           note.removeAttribute('hidden');
         }
@@ -377,7 +380,7 @@ export const CLIENT_GOVERNANCE = `
     if (!host) return;
     clear(host);
     if (!hooks.length) {
-      host.appendChild(el('div', 'empty', 'NO WATCH WEBHOOKS IN ' + scopeValue().toUpperCase() + ' YET'));
+      host.appendChild(el('div', 'empty', 'NO WATCH WEBHOOKS IN ' + scopeLabel(scopeValue()).toUpperCase() + ' YET'));
       return;
     }
     hooks.forEach(function (hook) {
@@ -455,7 +458,7 @@ export const CLIENT_GOVERNANCE = `
     var secretNode = $('webhook-secret');
     var secret = secretNode ? String(secretNode.value || '').trim() : '';
     var events = webhookEventsSelected();
-    var payload = { scopeId: scopeValue(), url: url };
+    var payload = { scopeId: writeScopeValue(), url: url };
     if (name) payload.name = name;
     if (secret) payload.secret = secret;
     if (events.length) payload.events = events;
@@ -577,7 +580,7 @@ export const CLIENT_GOVERNANCE = `
     var reasonNode = $('prune-reason');
     var reason = reasonNode ? String(reasonNode.value || '').trim() : '';
     var options = {
-      scopeId: scopeValue(),
+      scopeId: writeScopeValue(),
       now: Date.now() + days * 86400000,
       dryRun: dryRun === true
     };
@@ -590,7 +593,7 @@ export const CLIENT_GOVERNANCE = `
 
   function governancePruneSignature() {
     return JSON.stringify([
-      scopeValue(),
+      writeScopeValue(),
       governancePruneNumber('prune-stale-days', 0),
       governancePruneNumber('prune-limit', 0),
       governancePruneNumber('prune-task-ttl-days', 0),
@@ -692,7 +695,7 @@ export const CLIENT_GOVERNANCE = `
         banner.hidden = false;
         banner.removeAttribute('hidden');
         banner.textContent = 'DRY RUN ONLY · A DESTRUCTIVE RUN RETRACTS ' + evidence.length + ' EVIDENCE + ' + beliefs.length +
-          ' BELIEFS FOR ' + scopeValue() + ' AND WRITES SIGNED TOMBSTONES. REVIEW THE PREVIEW ABOVE, THEN RUN IT.';
+          ' BELIEFS FOR ' + scopeLabel(writeScopeValue()) + ' AND WRITES SIGNED TOMBSTONES. REVIEW THE PREVIEW ABOVE, THEN RUN IT.';
       }
       applyGovernanceGates();
       notify('ok', 'PRUNE PREVIEW READY · ' + evidence.length + ' evidence · ' + beliefs.length + ' beliefs');
@@ -716,7 +719,7 @@ export const CLIENT_GOVERNANCE = `
       var beliefs = Array.isArray(report.expiredBeliefIds) ? report.expiredBeliefIds : [];
       openConfirm({
         eyebrow: 'DESTRUCTIVE · SIGNED TTL SWEEP',
-        title: 'Run the prune sweep for ' + scopeValue() + '?',
+        title: 'Run the prune sweep for ' + scopeLabel(writeScopeValue()) + '?',
         lines: [
           'This is destructive: ' + evidence.length + ' evidence and ' + beliefs.length + ' beliefs are retracted with signed tombstones.',
           'A retracted record is never resurrected silently — an expired claim key blocks the identical re-assert.',
@@ -732,7 +735,7 @@ export const CLIENT_GOVERNANCE = `
         onConfirm: function (reason) {
           if (reason) options.reason = reason;
           clear(host);
-          host.appendChild(loading('RUNNING THE SIGNED TTL SWEEP · ' + scopeValue()));
+          host.appendChild(loading('RUNNING THE SIGNED TTL SWEEP · ' + scopeLabel(writeScopeValue())));
           settle('/v1/prune', { body: options }).then(function (result) {
             clear(host);
             state.pruneReview = null;

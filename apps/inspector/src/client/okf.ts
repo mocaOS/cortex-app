@@ -117,7 +117,7 @@ export const CLIENT_OKF = `
   }
 
   function copyOkfMarkdown(node) {
-    var markdown = buildOkfMarkdown(node, { scope: scopeValue(), citations: okfCitations(node) });
+    var markdown = buildOkfMarkdown(node, { scope: (node && node.scopeId) || writeScopeValue(), citations: okfCitations(node) });
     copyLongText(markdown, 'OKF V0.2 MARKDOWN COPIED · PASTE INTO OBSIDIAN / NOTION');
   }
 `;

@@ -1,13 +1,88 @@
 /** Client runtime, part 5: recall playground and 5-arm telemetry. */
 
 export const CLIENT_RECALL = `
+  var recallScopeSubset = [];
+  var recallScopeTouched = false;
+
+  function recallConcreteScopes() {
+    var out = [];
+    var active = scopeValue();
+    if (!isAllScopes(active)) out.push(String(active));
+    var scopes = state && Array.isArray(state.scopes) ? state.scopes : [];
+    scopes.forEach(function (scope) {
+      if (!scope) return;
+      var id = scope.id || scope.name ? String(scope.id || scope.name) : '';
+      if (id && !isAllScopes(id) && out.indexOf(id) === -1) out.push(id);
+    });
+    return out;
+  }
+
+  function recallSelectedScopes() {
+    return recallScopeSubset.filter(function (id) { return !isAllScopes(id); });
+  }
+
+  /** A concrete active scope seeds the chip bar; All scopes clears it. */
+  function resetRecallScopeSubset() {
+    recallScopeTouched = false;
+    recallScopeSubset = [];
+    var active = scopeValue();
+    if (!isAllScopes(active)) recallScopeSubset = [String(active)];
+    renderRecallScopeChips();
+  }
+
+  function recallToggleScope(scopeId) {
+    var value = String(scopeId === undefined || scopeId === null ? '' : scopeId);
+    if (isAllScopes(value)) {
+      recallScopeSubset = [];
+      recallScopeTouched = true;
+      renderRecallScopeChips();
+      return;
+    }
+    var index = recallScopeSubset.indexOf(value);
+    if (index >= 0) recallScopeSubset.splice(index, 1);
+    else recallScopeSubset.push(value);
+    recallScopeTouched = true;
+    renderRecallScopeChips();
+  }
+
+  function recallScopeChip(label, active, scopeId) {
+    var node = el('button', 'recall-scope-chip' + (active ? ' is-active' : ''), label);
+    node.type = 'button';
+    node.setAttribute('data-scope', scopeId);
+    node.setAttribute('aria-pressed', active ? 'true' : 'false');
+    node.addEventListener('click', function () { recallToggleScope(scopeId); });
+    return node;
+  }
+
+  /**
+   * The calm scope-chip bar above the query: All scopes plus one toggle per
+   * concrete scope. All is active when no concrete scope is selected.
+   */
+  function renderRecallScopeChips() {
+    var host = $('recall-scope-chips');
+    if (!host) return;
+    if (!recallScopeTouched) {
+      var active = scopeValue();
+      recallScopeSubset = isAllScopes(active) ? [] : [String(active)];
+    }
+    var selected = recallSelectedScopes();
+    clear(host);
+    host.appendChild(recallScopeChip('All scopes', selected.length === 0, '*'));
+    recallConcreteScopes().forEach(function (id) {
+      host.appendChild(recallScopeChip(id, selected.indexOf(id) >= 0, id));
+    });
+    host.setAttribute('data-count', String(selected.length));
+  }
+
   function bindRecallForm() {
     var form = $('recall-form');
-    if (!form) return;
-    form.addEventListener('submit', function (event) {
-      event.preventDefault();
-      runRecall();
-    });
+    if (form) {
+      form.addEventListener('submit', function (event) {
+        event.preventDefault();
+        runRecall();
+      });
+    }
+    renderRecallScopeChips();
   }
 
   function recallAsOfValue() {
@@ -101,13 +176,16 @@ export const CLIENT_RECALL = `
 
   function recallPayload() {
     var payload = {
-      scope: scopeValue(),
       query: ($('recall-query') && $('recall-query').value ? $('recall-query').value : '').trim(),
       k: Math.max(1, Math.min(100, Math.trunc(Number($('recall-k') && $('recall-k').value) || 8))),
       maxTokens: Math.max(1, Math.trunc(Number($('recall-max-tokens') && $('recall-max-tokens').value) || 2000)),
       includeHistory: Boolean($('recall-history') && $('recall-history').checked),
       rerank: Boolean($('recall-rerank') && $('recall-rerank').checked)
     };
+    var selected = recallSelectedScopes();
+    if (selected.length === 0) payload.scope = '*';
+    else if (selected.length === 1) payload.scope = selected[0];
+    else payload.scopeIds = selected.slice();
     var asOf = recallAsOfValue();
     if (asOf) {
       var parsed = new Date(asOf + 'T00:00:00Z').getTime();
@@ -140,6 +218,21 @@ export const CLIENT_RECALL = `
     });
   }
 
+  function renderRecallScopeFacets(facets) {
+    var box = el('div', 'scope-facets');
+    box.setAttribute('role', 'status');
+    box.setAttribute('aria-label', 'Scope facets');
+    box.appendChild(el('p', 'eyebrow', 'SCOPE FACETS'));
+    var row = el('div', 'scope-facets__row');
+    facets.forEach(function (facet) {
+      if (!facet) return;
+      var label = String(facet.scopeId || '—') + ' · ' + String(facet.count !== undefined ? facet.count : '—');
+      row.appendChild(el('span', 'scope-facets__chip mono', label));
+    });
+    box.appendChild(row);
+    return box;
+  }
+
   function renderRecall(data, requestEcho) {
     var host = $('recall-results');
     if (!host) return;
@@ -165,10 +258,16 @@ export const CLIENT_RECALL = `
     });
     host.appendChild(summary);
 
+    var facets = Array.isArray(data && data.scopeFacets) ? data.scopeFacets : [];
+    if (facets.length) host.appendChild(renderRecallScopeFacets(facets));
+
     if (abstained) {
       var abstain = el('div', 'abstain');
       abstain.appendChild(el('h2', 'abstain__title', 'NOTHING KNOWN'));
-      abstain.appendChild(el('p', 'small', 'Cortex abstained honestly: no item cleared the fused relevance floor for "' + (requestEcho.query || '') + '" in ' + (requestEcho.scope || scopeValue()) + '.'));
+      var queriedLabel = requestEcho.scope
+        ? String(requestEcho.scope)
+        : (Array.isArray(requestEcho.scopeIds) ? requestEcho.scopeIds.join(', ') : scopeLabel(scopeValue()));
+      abstain.appendChild(el('p', 'small', 'Cortex abstained honestly: no item cleared the fused relevance floor for "' + (requestEcho.query || '') + '" in ' + queriedLabel + '.'));
       abstain.appendChild(el('p', 'small muted', 'An empty result is a signal, not a failure. Record evidence or lower minRelevance deliberately.'));
       var abstainReason = recallAbstentionReason(data);
       if (abstainReason) abstain.appendChild(el('p', 'small mono', 'REASON · ' + abstainReason));
@@ -239,6 +338,7 @@ export const CLIENT_RECALL = `
     var tags = el('div', 'actions');
     tags.appendChild(typeBadge('evidence'));
     tags.appendChild(el('span', 'badge', String(item.integrity || 'unknown').toUpperCase()));
+    if (item.scopeId) tags.appendChild(el('span', 'badge badge--scope mono', String(item.scopeId)));
     top.appendChild(tags);
     top.appendChild(mono(Number(item.score || 0).toFixed(4) + ' ●'));
     card.appendChild(top);
@@ -254,6 +354,7 @@ export const CLIENT_RECALL = `
     var top = el('div', 'result-card__top');
     var tags = el('div', 'actions');
     tags.appendChild(badge(item.standing));
+    if (item.scopeId) tags.appendChild(el('span', 'badge badge--scope mono', String(item.scopeId)));
     tags.appendChild(mono(item.claimKey || shortId(item.id)));
     top.appendChild(tags);
     top.appendChild(mono(Number(item.score || 0).toFixed(4) + ' ●'));
