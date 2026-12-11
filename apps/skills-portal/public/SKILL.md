@@ -49,6 +49,11 @@ cortexskills.org/index.json        ← manifest_version 2: status, version, sha2
    `scope:team:platform` are valid; `scope_private_default`, `scope_team_platform` and a
    bare `private` are not MCP scope ids. Creating a scope without an explicit `id` yields
    `scope_<16 hex>`, which the MCP validator rejects — always pass `id` in a legal shape.
+8. **Reads span scopes; writes do not.** One scope per repository or project
+   (`scope:repo-auth`, `scope:repo-billing`). `cortex_recall` searches every authorized scope
+   by default (full Cortex, clipped to the API key), narrows with `scope_id` / `scope_ids`, and
+   any explicit scope outside the key fails closed (`403 scope_forbidden`). Record, assert,
+   forget, watch and work stay strictly single-scope, so no graph edge crosses a scope.
 
 ## Sixty-second quickstart
 
@@ -62,7 +67,8 @@ npx @mocaos/cortex-mcp --transport stdio --db "$HOME/.cortex/cortex.db" --scope 
 
 # 3. Or use the CLI directly
 cortex ingest-file notes.md --scope scope:private
-cortex recall "what did we decide about the pricing page?"
+cortex recall "what did we decide about the pricing page?"       # all authorized scopes by default
+cortex recall "pricing page" --scopes scope:repo-pricing,scope:repo-billing
 cortex record "Decision: annual-first pricing page ships 2026-12-15." \
   --source-uri "meeting://2026-12-08/pricing" --source-class human_document --scope scope:private
 cortex assert --claim-key pricing_page#layout \
@@ -81,7 +87,7 @@ one surface per client and stay on it.
 
 | Tool | What it does | Typical call |
 |---|---|---|
-| `cortex_recall` | Evidence-first hybrid recall in **one** scope, with standing and citations | `{ query, scope_id?, k?, max_tokens?, min_standing?, as_of_valid?, as_of_recorded?, include_evidence?, include_beliefs?, rerank? }` |
+| `cortex_recall` | Evidence-first hybrid recall across every authorized scope by default (or one scope / a subset), with standing and citations | `{ query, scope_id?, scope_ids?, k?, max_tokens?, min_standing?, as_of_valid?, as_of_recorded?, include_evidence?, include_beliefs?, rerank? }` |
 | `cortex_record` | Record immutable signed evidence (text or file) | `{ source_class, content \| content_path, scope_id?, source_uri?, integrity_level?, crypto_shred? }` |
 | `cortex_assert` | Assert, corroborate, supersede, or contest a belief | `{ operation, kind, content, derived_from[], claim_key?, quotes?: [{ evidence_id, quote }] }` |
 | `cortex_forget` | Tombstone exactly one target; cascade invalidation | `{ reason, claim_key \| belief_id \| evidence_id \| value, scope_id?, crypto_shred?, dry_run? }` |
@@ -98,6 +104,12 @@ schema-optional but should always be `<entity>#<attribute>`. A failed call retur
 codes — including `tombstone_blocked`, `citations_unresolved`, `cross_scope_parent`,
 `scope_unknown`, `invalid_argument`, `claim_conflict`, `lease_expired` and
 `unsupported_action`.
+
+`cortex_recall` (and `cortex_graph` `entity` / `stats`) reads across every authorized scope by
+default: omit the scope or pass `scope_id: "*"` for full authorized recall, `scope_id` for one
+repo, `scope_ids: ["scope:repo-a", "scope:repo-b"]` for a subset. On the `cortex_record`,
+`cortex_assert`, `cortex_forget`, `cortex_watch` and `cortex_work` writes, the scope is single —
+`"*"` or an array is rejected. Full scope rules: `/mcp/SKILL.md` and `/collections/SKILL.md`.
 
 `cortex_health`, `cortex_graph_core`, `cortex_entity_lookup`, `cortex_community_search`,
 `cortex_graph_build` and `cortex_enrich` are **not** on the canonical surface; they exist

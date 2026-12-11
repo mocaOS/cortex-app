@@ -114,11 +114,14 @@ understand, and you can assert a belief whose evidence was recorded by another a
 ## Scope ids
 
 Scope ids are validated on the MCP surface against
-`^(sc_[A-Za-z0-9]{8,32}|scope[:A-Za-z0-9_:-]{1,64})$`.
+`^(sc_[A-Za-z0-9]{8,32}|scope[:A-Za-z0-9_:-]{1,64})$`. Concrete ids must match that regex;
+`"*"` and the `scope_ids` array are **read-only exceptions**, accepted on `cortex_recall` and
+`cortex_graph` `entity`/`stats` and rejected on every write.
 
 | Form | Example | Notes |
 |---|---|---|
-| default private | `scope:private` | created by `cortex init`; also the bound default |
+| default private | `scope:private` | created by `cortex init`; also the bound write default |
+| repo / project | `scope:repo-auth` | one repository or project per scope; create with an explicit id |
 | team | `scope:team:platform` | create with an explicit id: `cortex_scopes({ action: "create", id: "scope:team:platform", name: "Platform", kind: "team" })` |
 | explicit id | `sc_9f3c1a7b` | 8–32 alphanumerics after `sc_` |
 
@@ -127,10 +130,35 @@ engine's generated default is `scope_<16 hex>`, which the MCP `scope_id` validat
 (`scope_` is neither the `sc_` prefix nor the `scope:` prefix). The same id works for
 `cortex_scopes`, `cortex_record`, `cortex_recall` and the CLI `--scope` flag.
 
-Omit `scope_id` to use the connection's bound default. On the REST/daemon surface a bare
-`private` or `team_platform` is resolved to `scope:private` / `scope:team_platform`, which
-is why the Hermes provider defaults `CORTEX_SCOPE=private` — but write the canonical form
-in tool arguments and you never have to think about the alias.
+On a **write**, omit `scope_id` to use the connection's bound default (`scope:private`). On a
+**read**, omitting `scope_id` (or passing `"*"`) means every authorized scope. On the
+REST/daemon surface a bare `private` or `team_platform` is resolved to `scope:private` /
+`scope:team_platform`, which is why the Hermes provider defaults `CORTEX_SCOPE=private` — but
+write the canonical form in tool arguments and you never have to think about the alias.
+
+### Reads span scopes, writes stay single-scope
+
+Organize each repository, project or domain as its own scope (`scope:repo-auth`,
+`scope:repo-billing`, `scope:team-platform`) so each unit keeps its own policy, tombstone
+ledger, audit chain and key grant. Reads then span the whole brain by default:
+
+- **Full Cortex (default).** `cortex_recall` (and `/v1/recall`, `/v1/documents`,
+  `/v1/graph/core`, `/v1/graph/entity`) with no scope, or `scope_id: "*"`, searches **every
+  authorized scope**, automatically clipped to the API key's allowlist. On the standalone 8-tool
+  MCP server the answer reports `scopes_queried` and `scope_facets`; REST and the core engine use
+  the camelCase `scopesQueried` / `scopeFacets`. Either way you can see which repos answered.
+- **One repo.** `scope_id: "scope:repo-auth"` runs the exact single-scope pipeline.
+- **A subset.** `scope_ids: ["scope:repo-auth", "scope:repo-billing"]` narrows to those scopes
+  with a globally comparable ranking; it cannot be combined with a concrete `scope_id`.
+- **Fail closed.** An explicit scope outside the key's allowlist returns `403 scope_forbidden`
+  — no data, no leak of whether the scope exists.
+- **Writes stay single-scope.** `cortex_record`, `cortex_assert`, `cortex_forget`,
+  `cortex_watch`, `cortex_work` and `cortex_scopes` target one concrete scope; `"*"` or an
+  array is rejected, and a cross-scope `derived_from` is `cross_scope_parent`.
+
+The CLI mirrors reads: `cortex recall --scope scope:repo-auth`,
+`cortex recall --scopes scope:repo-auth,scope:repo-billing`, or `cortex recall --all-scopes`.
+Writes keep their single `--scope`.
 
 ## Record
 
@@ -251,7 +279,8 @@ Returns:
 ```
 cortex_recall({
   query: "pricing page layout decision",
-  scope_id: "scope:team:platform",   // single scope per call
+  scope_id: "scope:team:platform",   // one scope; omit, or scope_id: "*", for every authorized scope
+  // scope_ids: ["scope:repo-auth", "scope:repo-billing"], // subset instead of one scope (never both)
   k: 8,                              // 1..50, default 10
   max_tokens: 4000,                  // 200..32000
   min_standing: "proposed",          // proposed | corroborated | accepted
@@ -262,8 +291,9 @@ cortex_recall({
 })
 ```
 
-`scope_ids[]` and a generic `as_of` are v1 shapes. The real keys are one `scope_id`,
-`as_of_valid` and `as_of_recorded`.
+A generic `as_of` and a bare `scope` string are v1/daemon shapes. The canonical keys are one
+`scope_id` (or `"*"` / omitted for full authorized scope), `scope_ids` (`string[] | "*"` for a
+subset — never combined with a concrete `scope_id`), `as_of_valid` and `as_of_recorded`.
 
 Response shape (exact wire contract):
 
@@ -344,12 +374,16 @@ Read it in this order:
 3. `citations[].verified_at` and `quote_digest` — a citation without a verified quote is
    unproven; treat the claim as unsupported rather than re-quoting it from memory.
 4. `contested_alternatives[]` — the other side; report it.
-5. `stats.abstain_reason` when `status` is `nothing_known` (`scope_empty`,
+5. `scopes_queried` / `scope_facets` / each item's `scope_id` on the standalone 8-tool MCP
+   server — REST and the core engine spell them `scopesQueried` / `scopeFacets` / item
+   `scopeId`. A multi-scope read says which scopes it searched and which contributed, so
+   attribute the answer to the right repo.
+6. `stats.abstain_reason` when `status` is `nothing_known` (`scope_empty`,
    `no_candidates`, `below_threshold`, `filtered_by_as_of`, `filtered_by_standing`,
    `budget_exhausted`).
 
 `fenced_context` is empty when `status` is `nothing_known`. `watch_deltas` reports changes the
-watch subsystem saw in this scope; for explicit polling call `cortex_watch({ action: "poll" })`
+watch subsystem saw in the queried scope(s); for explicit polling call `cortex_watch({ action: "poll" })`
 and keep the `cursor` it returns. The recall input accepts `watch_cursor`, but the current
 handler recomputes deltas from the scope rather than seeking a stored cursor.
 
@@ -413,6 +447,9 @@ up with `cortex_work`.
 
 ## Scope etiquette
 
+- **Reads span scopes, writes do not.** Recall searches every authorized scope by default;
+  record/assert/forget each write one scope. Keep one repository or project per scope so
+  policy, audit and key grants stay clean.
 - Default to writing into your `private` scope. Promotion to `team` or `org` is a
   deliberate act, not a side effect of recording.
 - Read the scope's policy before promising a teammate that "Cortex now knows" something.
