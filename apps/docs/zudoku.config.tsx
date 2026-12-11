@@ -10,6 +10,24 @@ const GitHubIcon = () => (
   </svg>
 );
 
+// One component, two slots: the desktop header (`head-navigation-end`, next to
+// the theme switch) and the mobile top bar (`mobile-top-bar-end`, the sticky
+// bar with the Menu button) so GitHub stays reachable on small screens now that
+// the Resources menu is gone.
+const GitHubLink = () => (
+  <Button variant="ghost" size="icon" asChild>
+    <a
+      href="https://github.com/mocaOS/cortex-app"
+      target="_blank"
+      rel="noopener noreferrer"
+      aria-label="Cortex on GitHub"
+      title="Cortex on GitHub"
+    >
+      <GitHubIcon />
+    </a>
+  </Button>
+);
+
 const config: ZudokuConfig = {
   site: {
     logo: {
@@ -20,24 +38,15 @@ const config: ZudokuConfig = {
     sidebar: { collapsible: true },
     // No `footer`: Zudoku renders <Footer/> unconditionally in its layout but
     // returns null when `site.footer` is absent, so the page ends at the
-    // content. `head-navigation-end` below is the only GitHub affordance.
+    // content. The two header slots below are the only GitHub affordances.
   },
   slots: {
     // Rendered by Zudoku's Header immediately before the theme switch in the
     // top-right group, so the GitHub icon sits next to the dark/light toggle.
-    "head-navigation-end": (
-      <Button variant="ghost" size="icon" asChild>
-        <a
-          href="https://github.com/mocaos/cortex-app"
-          target="_blank"
-          rel="noopener noreferrer"
-          aria-label="Cortex on GitHub"
-          title="Cortex on GitHub"
-        >
-          <GitHubIcon />
-        </a>
-      </Button>
-    ),
+    "head-navigation-end": <GitHubLink />,
+    // Zudoku's mobile top bar (Main.tsx) renders this at the end of the sticky
+    // Menu bar; `mobile-top-bar-end` is a predefined slot in Slot.d.ts.
+    "mobile-top-bar-end": <GitHubLink />,
   },
   metadata: {
     title: "Cortex Docs",

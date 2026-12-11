@@ -20,7 +20,9 @@
 # auto-detection; this app builds from `apps/docs` with `bun install` in the
 # workspace root and `bun run --cwd apps/docs build` (see README).
 #
-# Build env for the deploy: DOCS_URL=https://docs.cortex.eco so llms.txt links
-# are absolute and pagefind/sitemap URLs are not localhost.
+# Build env for the deploy: DOCS_URL=https://docs.cortex.eco. `zudoku.config.tsx`
+# no longer reads it (the llms.txt links lived in the removed Resources menu); it
+# is still required as a build arg by `deploy/coolify/Dockerfile.docs` and used by
+# `node apps/docs/scripts/validate-docs.mjs --live`, which fails closed without it.
 [phases.setup]
 nixPkgs = ["nodejs_22", "openssl"]

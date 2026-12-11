@@ -998,7 +998,7 @@ Serving the dashboard over plain HTTP (e.g. a LAN self-host without TLS terminat
 
 - **New `SESSION_COOKIE_SECURE` env var** (`true`/`false`, read at container runtime) — overrides the session cookie's `Secure` flag; set `false` for TLS-less HTTP setups, leave unset behind HTTPS. Default unchanged (`Secure` in production builds).
 - Mapped through the frontend service in all compose files (local, prod, Coolify, Dokploy) — a `.env` edit plus container restart is enough; no image rebuild, no compose patches.
-- Documented in the [configuration reference](/reference/configuration) and the [authentication guide](/concepts/approval-and-standing).
+- Documented in the [configuration reference](/reference/configuration) and the authentication guide.
 - No API or schema breakage; behavior with the variable unset is identical to the previous release.
 
 ### Missing `ADMIN_EMAIL` fails loudly instead of silently defaulting
