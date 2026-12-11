@@ -693,3 +693,491 @@ describe("mergeCommunitySearchesAcrossScopes", () => {
     }
   });
 });
+
+/**
+ * Deep-pagination fixture: 250 documents in `repo-a` and 140 in `repo-b`, with
+ * `repo-a` strictly older than `repo-b`. The merged list is therefore
+ * `repo-b`'s 140 newest rows followed by `repo-a`'s 250, so a page at
+ * `offset: 220` lands inside `repo-a`'s *second* single-scope page — exactly the
+ * region a single clamped `listScopeDocuments({ limit: offset + limit })` call
+ * would have lost.
+ */
+const PAGING_A_COUNT = 250;
+const PAGING_B_COUNT = 140;
+const PAGING_A_BASE = 10_000;
+const PAGING_B_BASE = 20_000;
+
+interface PagingSpec {
+  scopeId: string;
+  sourceUri: string;
+  recordedAt: number;
+}
+
+function pagingSpecs(scopeId: string, count: number, base: number): PagingSpec[] {
+  return Array.from({ length: count }, (_, index) => ({
+    scopeId,
+    sourceUri: `upload://ms-w1b/paging/${scopeId}/doc-${index}.md`,
+    recordedAt: base + index,
+  }));
+}
+
+async function seedManyDocuments(engine: CortexEngine, human: PrincipalKeypair): Promise<void> {
+  const batches: Array<{ scopeId: string; count: number; base: number; label: string }> = [
+    { scopeId: REPO_A, count: PAGING_A_COUNT, base: PAGING_A_BASE, label: "repo-a" },
+    { scopeId: REPO_B, count: PAGING_B_COUNT, base: PAGING_B_BASE, label: "repo-b" },
+  ];
+  for (const batch of batches) {
+    const result = await engine.recordEvidenceBatch(
+      Array.from({ length: batch.count }, (_, index) => ({
+        scopeId: batch.scopeId,
+        content: `Paging note ${index} for ${batch.label} describes the deployment ledger record ${index}.`,
+        sourceUri: `upload://ms-w1b/paging/${batch.scopeId}/doc-${index}.md`,
+        sourceClass: "upload",
+        assertedBy: human.principalId,
+        cryptoShred: false,
+        recordedAt: batch.base + index,
+      })),
+      human,
+    );
+    expect(result.records.length).toBe(batch.count);
+    expect(result.duplicates).toEqual([]);
+  }
+}
+
+/** Deterministic oracle: `(recordedAt DESC, scopeId ASC, sourceUri ASC)`. */
+function expectedDocuments(
+  specs: readonly PagingSpec[],
+  offset: number,
+  limit: number,
+): string[] {
+  return [...specs]
+    .sort(
+      (a, b) =>
+        b.recordedAt - a.recordedAt ||
+        a.scopeId.localeCompare(b.scopeId) ||
+        a.sourceUri.localeCompare(b.sourceUri),
+    )
+    .slice(offset, offset + limit)
+    .map((spec) => `${spec.scopeId}|${spec.sourceUri}`);
+}
+
+describe("listScopeDocumentsAcrossScopes deep pagination", () => {
+  test("single-scope pages stay exact well past the 200-row reader cap", async () => {
+    const { engine, human } = setup();
+    try {
+      await seedManyDocuments(engine, human);
+
+      const aSpecs = pagingSpecs(REPO_A, PAGING_A_COUNT, PAGING_A_BASE);
+      const deep = listScopeDocumentsAcrossScopes(engine.db, [REPO_A], {
+        offset: 220,
+        limit: 30,
+      });
+      expect(deep.total).toBe(PAGING_A_COUNT);
+      expect(deep.limit).toBe(30);
+      expect(deep.offset).toBe(220);
+      expect(deep.documents.length).toBe(30);
+      expect(deep.documents.map((doc) => `${doc.scopeId}|${doc.sourceUri}`)).toEqual(
+        expectedDocuments(aSpecs, 220, 30),
+      );
+      // Concrete check across the 200-row boundary: positions 220..249 of a
+      // desc-by-recordedAt list are indices 29..0.
+      expect(deep.documents[0]?.sourceUri).toBe(
+        `upload://ms-w1b/paging/${REPO_A}/doc-29.md`,
+      );
+      expect(deep.documents.at(-1)?.sourceUri).toBe(
+        `upload://ms-w1b/paging/${REPO_A}/doc-0.md`,
+      );
+
+      // A page that straddles row 200 is still exact and complete.
+      const straddle = listScopeDocumentsAcrossScopes(engine.db, [REPO_A], {
+        offset: 190,
+        limit: 50,
+      });
+      expect(straddle.documents.length).toBe(50);
+      expect(straddle.documents.map((doc) => `${doc.scopeId}|${doc.sourceUri}`)).toEqual(
+        expectedDocuments(aSpecs, 190, 50),
+      );
+
+      // The echoed limit mirrors the single-scope reader ceiling (200), never 500.
+      const capped = listScopeDocumentsAcrossScopes(engine.db, [REPO_A], { limit: 500 });
+      expect(capped.limit).toBe(200);
+      expect(capped.documents.length).toBe(200);
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("skewed two-scope pagination pages each scope instead of truncating at 200", async () => {
+    const { engine, human } = setup();
+    try {
+      await seedManyDocuments(engine, human);
+
+      const specs = [
+        ...pagingSpecs(REPO_A, PAGING_A_COUNT, PAGING_A_BASE),
+        ...pagingSpecs(REPO_B, PAGING_B_COUNT, PAGING_B_BASE),
+      ];
+
+      // `repo-b`'s 140 newest rows occupy merged positions 0..139. Position 220
+      // lands inside `repo-a`'s first 200-row window ...
+      const boundary = listScopeDocumentsAcrossScopes(engine.db, [REPO_A, REPO_B], {
+        offset: 220,
+        limit: 30,
+      });
+      expect(boundary.documents.length).toBe(30);
+      expect(boundary.documents.map((doc) => `${doc.scopeId}|${doc.sourceUri}`)).toEqual(
+        expectedDocuments(specs, 220, 30),
+      );
+      expect(boundary.documents[0]?.sourceUri).toBe(
+        `upload://ms-w1b/paging/${REPO_A}/doc-169.md`,
+      );
+
+      // ... while position 340 lands on `repo-a` index 49..20, i.e. *past* the
+      // first 200-row single-scope page: only per-scope paging can serve it.
+      const page = listScopeDocumentsAcrossScopes(engine.db, [REPO_A, REPO_B], {
+        offset: 340,
+        limit: 30,
+      });
+      expect(page.scopeId).toBe("*");
+      expect(page.scopesQueried).toEqual([REPO_A, REPO_B]);
+      expect(page.total).toBe(PAGING_A_COUNT + PAGING_B_COUNT);
+      expect(page.documents.length).toBe(30);
+      expect(page.documents.map((doc) => `${doc.scopeId}|${doc.sourceUri}`)).toEqual(
+        expectedDocuments(specs, 340, 30),
+      );
+      expect(page.documents.every((doc) => doc.scopeId === REPO_A)).toBe(true);
+      expect(page.documents[0]?.sourceUri).toBe(
+        `upload://ms-w1b/paging/${REPO_A}/doc-49.md`,
+      );
+      expect(page.documents.at(-1)?.sourceUri).toBe(
+        `upload://ms-w1b/paging/${REPO_A}/doc-20.md`,
+      );
+
+      // Every offset is reproducible and contiguous with its neighbours,
+      // including the tail of the merged list.
+      const previous = listScopeDocumentsAcrossScopes(engine.db, [REPO_A, REPO_B], {
+        offset: 310,
+        limit: 30,
+      });
+      const tail = listScopeDocumentsAcrossScopes(engine.db, [REPO_A, REPO_B], {
+        offset: 370,
+        limit: 20,
+      });
+      expect(previous.documents.length).toBe(30);
+      expect(tail.documents.length).toBe(20);
+      const contiguous = [...previous.documents, ...page.documents, ...tail.documents].map(
+        (doc) => `${doc.scopeId}|${doc.sourceUri}`,
+      );
+      expect(contiguous).toEqual(expectedDocuments(specs, 310, 80));
+      expect(new Set(contiguous).size).toBe(80);
+      expect(page.documents[29]?.sourceUri).toBe(
+        `upload://ms-w1b/paging/${REPO_A}/doc-20.md`,
+      );
+
+      // Coverage and total are summed once per scope, from each first page.
+      expect(page.coverage.totalDocuments).toBe(PAGING_A_COUNT + PAGING_B_COUNT);
+      expect(page.coverage.totalChunks).toBe(PAGING_A_COUNT + PAGING_B_COUNT);
+      expect(page.coverage.graphComplete).toBe(
+        page.coverage.totalChunks > 0 && page.coverage.unenrichedChunks === 0,
+      );
+
+      // `repo-c` was never requested and stays out of total and coverage.
+      const withC = listScopeDocumentsAcrossScopes(engine.db, [REPO_A], { limit: 1 });
+      expect(withC.total).toBe(PAGING_A_COUNT);
+    } finally {
+      engine.close();
+    }
+  });
+});
+
+/**
+ * Large-edge fixture: `repo-a` owns 400 light (`weight: 1`) relations, `repo-b`
+ * owns 300 heavy (`weight: 5`) relations. Without an explicit budget every
+ * intra-scope edge must survive; with one, the global weight ranking must keep
+ * `repo-b`'s heavy edges instead of filling the budget from `repo-a` first.
+ */
+function seedEdgeBudget(engine: CortexEngine, human: PrincipalKeypair): void {
+  addEntity(engine, human, REPO_A, "ent:eb:a:hub", "Repo A Hub");
+  for (let index = 0; index < 29; index += 1) {
+    addEntity(engine, human, REPO_A, `ent:eb:a:leaf-${index}`, `Repo A Leaf ${index}`);
+  }
+  for (let index = 0; index < 400; index += 1) {
+    addRelation(
+      engine,
+      REPO_A,
+      `rel:eb:a:${index}`,
+      "ent:eb:a:hub",
+      `ent:eb:a:leaf-${index % 29}`,
+      `p${index}`,
+      1,
+    );
+  }
+
+  addEntity(engine, human, REPO_B, "ent:eb:b:hub", "Repo B Hub");
+  for (let index = 0; index < 39; index += 1) {
+    addEntity(engine, human, REPO_B, `ent:eb:b:leaf-${index}`, `Repo B Leaf ${index}`);
+  }
+  for (let index = 0; index < 300; index += 1) {
+    addRelation(
+      engine,
+      REPO_B,
+      `rel:eb:b:${index}`,
+      "ent:eb:b:hub",
+      `ent:eb:b:leaf-${index % 39}`,
+      `p${index}`,
+      5,
+    );
+  }
+}
+
+describe("queryGraphCoreAcrossScopes edge budget", () => {
+  test("keeps every intra-scope edge without maxEdges and ranks a budget globally", () => {
+    const { engine, human } = setup();
+    try {
+      seedEdgeBudget(engine, human);
+
+      const unbounded = queryGraphCoreAcrossScopes(engine.db, [REPO_A, REPO_B], {
+        limit: 500,
+      });
+      expect(unbounded.nodes.length).toBe(70);
+      expect(unbounded.edges.length).toBe(700);
+      expect(new Set(unbounded.edges.map((edge) => edge.scopeId))).toEqual(
+        new Set([REPO_A, REPO_B]),
+      );
+      for (const edge of unbounded.edges) {
+        const nodeScope = unbounded.nodes.find((node) => node.id === edge.source)?.scopeId;
+        expect(nodeScope).toBe(edge.scopeId);
+      }
+
+      // Budget smaller than `repo-b`'s heavy set: the light `repo-a` edges are
+      // ranked out even though `repo-a` is queried first.
+      const budgeted = queryGraphCoreAcrossScopes(engine.db, [REPO_A, REPO_B], {
+        limit: 500,
+        maxEdges: 10,
+      });
+      expect(budgeted.edges.length).toBe(10);
+      for (const edge of budgeted.edges) {
+        expect(edge.scopeId).toBe(REPO_B);
+        expect(edge.weight).toBe(5);
+      }
+      const budgetedIds = budgeted.edges.map((edge) => edge.id);
+      expect(budgetedIds).toEqual([...budgetedIds].sort((a, b) => a.localeCompare(b)));
+
+      // Budget between the two sets: all heavy edges plus a slice of the light
+      // ones, never one scope twice and the other not at all.
+      const mixed = queryGraphCoreAcrossScopes(engine.db, [REPO_A, REPO_B], {
+        limit: 500,
+        maxEdges: 350,
+      });
+      expect(mixed.edges.length).toBe(350);
+      expect(mixed.edges.filter((edge) => edge.scopeId === REPO_B).length).toBe(300);
+      expect(mixed.edges.filter((edge) => edge.scopeId === REPO_A).length).toBe(50);
+
+      // Explicit zero is an honest empty edge list; a budget above the total
+      // keeps everything.
+      const zero = queryGraphCoreAcrossScopes(engine.db, [REPO_A, REPO_B], {
+        limit: 500,
+        maxEdges: 0,
+      });
+      expect(zero.edges).toEqual([]);
+      expect(zero.nodes.length).toBe(70);
+      const generous = queryGraphCoreAcrossScopes(engine.db, [REPO_A, REPO_B], {
+        limit: 500,
+        maxEdges: 700,
+      });
+      expect(generous.edges.length).toBe(700);
+    } finally {
+      engine.close();
+    }
+  });
+});
+
+describe("mergeEntityLookupsAcrossScopes exactness", () => {
+  test("normalizes diacritics and punctuation before ranking exact matches", async () => {
+    const { engine, human } = setup();
+    try {
+      await record(
+        engine,
+        human,
+        REPO_A,
+        "upload://ms-w1b/exact/repo-a/skoda.md",
+        "Škoda Auto operates the Mladá Boleslav plant.",
+      );
+      await record(
+        engine,
+        human,
+        REPO_B,
+        "upload://ms-w1b/exact/repo-b/skoda.md",
+        "Skoda-Auto runs the Kvasiny line for repo-b.",
+      );
+      await record(
+        engine,
+        human,
+        REPO_C,
+        "upload://ms-w1b/exact/repo-c/skoda-legacy.md",
+        "Škoda Auto Legacy keeps the pre-1991 records.",
+      );
+
+      addEntity(engine, human, REPO_A, "ent:x:a:skoda", "Škoda Auto");
+      addEntity(engine, human, REPO_A, "ent:x:a:helper", "Helper");
+      addEntity(engine, human, REPO_B, "ent:x:b:skoda", "Skoda-Auto");
+      addEntity(engine, human, REPO_B, "ent:x:b:helper", "Helper");
+      addEntity(engine, human, REPO_C, "ent:x:c:skoda-legacy", "Škoda Auto Legacy");
+      addEntity(engine, human, REPO_C, "ent:x:c:helper-1", "Helper One");
+      addEntity(engine, human, REPO_C, "ent:x:c:helper-2", "Helper Two");
+
+      addRelation(engine, REPO_A, "rel:x:a:1", "ent:x:a:skoda", "ent:x:a:helper", "runs", 1);
+      addRelation(engine, REPO_B, "rel:x:b:1", "ent:x:b:skoda", "ent:x:b:helper", "runs", 1);
+      addRelation(engine, REPO_B, "rel:x:b:2", "ent:x:b:helper", "ent:x:b:skoda", "serves", 1);
+      // The substring-only legacy node carries the *highest* relation count, so
+      // it wins on the tie-breakers but must still lose to the exact matches.
+      addRelation(engine, REPO_C, "rel:x:c:1", "ent:x:c:skoda-legacy", "ent:x:c:helper-1", "keeps", 1);
+      addRelation(engine, REPO_C, "rel:x:c:2", "ent:x:c:skoda-legacy", "ent:x:c:helper-2", "keeps", 1);
+      addRelation(engine, REPO_C, "rel:x:c:3", "ent:x:c:helper-1", "ent:x:c:skoda-legacy", "feeds", 1);
+
+      const perScope = [REPO_A, REPO_B, REPO_C].map((scopeId) => ({
+        scopeId,
+        result: engine.lookupEntity(scopeId, "škoda auto"),
+      }));
+      expect(perScope[0]!.result.matches[0]?.normalizedName).toBe("skoda auto");
+      expect(perScope[1]!.result.matches[0]?.normalizedName).toBe("skoda auto");
+
+      const merged = mergeEntityLookupsAcrossScopes(perScope, "ŠKODA-Auto");
+      expect(merged.scopesQueried).toEqual([REPO_A, REPO_B, REPO_C]);
+      expect(merged.matches[0]?.normalizedName).toBe("skoda auto");
+      expect(merged.matches[1]?.normalizedName).toBe("skoda auto");
+      expect(mergedScopeIds(merged.matches).slice(0, 2)).toEqual([REPO_B, REPO_A]);
+      expect(merged.matches.at(-1)?.normalizedName).toBe("skoda auto legacy");
+      expect(mergedScopeIds(merged.matches).at(-1)).toBe(REPO_C);
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("treats an entity alias as an exact match", async () => {
+    const { engine, human } = setup();
+    try {
+      await record(
+        engine,
+        human,
+        REPO_A,
+        "upload://ms-w1b/alias/repo-a/broker.md",
+        "Identity Broker issues tokens for repo-a.",
+      );
+      await record(
+        engine,
+        human,
+        REPO_B,
+        "upload://ms-w1b/alias/repo-b/auth.md",
+        "Auth validates sessions for repo-b.",
+      );
+      await record(
+        engine,
+        human,
+        REPO_C,
+        "upload://ms-w1b/alias/repo-c/gateway.md",
+        "Auth Gateway fronts the legacy services.",
+      );
+
+      addEntity(engine, human, REPO_A, "ent:al:a:broker", "Identity Broker");
+      addEntity(engine, human, REPO_A, "ent:al:a:helper", "Helper");
+      addEntity(engine, human, REPO_B, "ent:al:b:auth", "Auth");
+      addEntity(engine, human, REPO_B, "ent:al:b:helper", "Helper");
+      addEntity(engine, human, REPO_C, "ent:al:c:gateway", "Auth Gateway");
+      addEntity(engine, human, REPO_C, "ent:al:c:helper-1", "Helper One");
+      addEntity(engine, human, REPO_C, "ent:al:c:helper-2", "Helper Two");
+
+      addRelation(engine, REPO_A, "rel:al:a:1", "ent:al:a:broker", "ent:al:a:helper", "issues", 1);
+      addRelation(engine, REPO_B, "rel:al:b:1", "ent:al:b:auth", "ent:al:b:helper", "gates", 1);
+      addRelation(engine, REPO_C, "rel:al:c:1", "ent:al:c:gateway", "ent:al:c:helper-1", "fronts", 1);
+      addRelation(engine, REPO_C, "rel:al:c:2", "ent:al:c:gateway", "ent:al:c:helper-2", "fronts", 1);
+      addRelation(engine, REPO_C, "rel:al:c:3", "ent:al:c:helper-1", "ent:al:c:gateway", "feeds", 1);
+
+      // Mirror what the enrichment layer writes for an alias: the searchable
+      // `entity_aliases` row plus the display aliases on the entity row.
+      engine.writeGateway.run(
+        "INSERT OR IGNORE INTO entity_aliases (scope_id, normalized_alias, entity_id, alias_display) VALUES (?, ?, ?, ?)",
+        [REPO_A, "auth", "ent:al:a:broker", "Auth"],
+      );
+      engine.writeGateway.run(
+        "UPDATE entities SET aliases_json = ? WHERE scope_id = ? AND id = ?",
+        [JSON.stringify(["Auth"]), REPO_A, "ent:al:a:broker"],
+      );
+
+      const perScope = [REPO_A, REPO_B, REPO_C].map((scopeId) => ({
+        scopeId,
+        result: engine.lookupEntity(scopeId, "Auth"),
+      }));
+      const aliasMatch = perScope[0]!.result.matches[0];
+      expect(aliasMatch?.id).toBe("ent:al:a:broker");
+      expect(aliasMatch?.aliases).toEqual(["Auth"]);
+
+      const merged = mergeEntityLookupsAcrossScopes(perScope, "Auth");
+      // Alias-exact `repo-a` and name-exact `repo-b` both rank above the
+      // substring-only `repo-c` node, which carries three relations.
+      expect(merged.matches.slice(0, 2).map((match) => match.id)).toEqual([
+        "ent:al:a:broker",
+        "ent:al:b:auth",
+      ]);
+      expect(merged.matches.at(-1)?.id).toBe("ent:al:c:gateway");
+      expect(mergedScopeIds(merged.matches).at(-1)).toBe(REPO_C);
+    } finally {
+      engine.close();
+    }
+  });
+});
+
+describe("duplicate scope entries", () => {
+  test("are collapsed before merging entity lookups", async () => {
+    const { engine, human } = setup();
+    try {
+      await seedEntityLookup(engine, human);
+      const scopeA = { scopeId: REPO_A, result: engine.lookupEntity(REPO_A, "Auth Service") };
+      const scopeB = { scopeId: REPO_B, result: engine.lookupEntity(REPO_B, "Auth Service") };
+
+      const once = mergeEntityLookupsAcrossScopes([scopeA, scopeB], "Auth Service");
+      const duplicated = mergeEntityLookupsAcrossScopes(
+        [scopeA, scopeA, scopeB, scopeA, scopeB],
+        "Auth Service",
+      );
+      expect(duplicated.scopeId).toBe("*");
+      expect(duplicated.scopesQueried).toEqual([REPO_A, REPO_B]);
+      expect(duplicated.matches).toEqual(once.matches);
+      expect(duplicated.matches.map((match) => `${mergedScopeIds([match])[0]}|${match.id}`)).toEqual(
+        once.matches.map((match) => `${mergedScopeIds([match])[0]}|${match.id}`),
+      );
+      expect(new Set(duplicated.matches.map((match) => match.id)).size).toBe(
+        duplicated.matches.length,
+      );
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("are collapsed before merging community searches", async () => {
+    const { engine, human } = setup();
+    try {
+      await seedCommunities(engine, human);
+      const scopeA = { scopeId: REPO_A, result: engine.searchCommunities(REPO_A, "Aurora") };
+      const scopeB = { scopeId: REPO_B, result: engine.searchCommunities(REPO_B, "Aurora") };
+      expect(scopeA.result.matches.length).toBeGreaterThan(0);
+      expect(scopeB.result.matches.length).toBeGreaterThan(0);
+
+      const once = mergeCommunitySearchesAcrossScopes([scopeA, scopeB], "Aurora");
+      const duplicated = mergeCommunitySearchesAcrossScopes(
+        [scopeA, scopeA, scopeB, scopeB, scopeA],
+        "Aurora",
+      );
+      expect(duplicated.scopesQueried).toEqual([REPO_A, REPO_B]);
+      expect(duplicated.totalCommunities).toBe(
+        scopeA.result.totalCommunities + scopeB.result.totalCommunities,
+      );
+      expect(duplicated.totalCommunities).toBe(once.totalCommunities);
+      expect(duplicated.matches).toEqual(once.matches);
+      expect(duplicated.matches.length).toBe(
+        scopeA.result.matches.length + scopeB.result.matches.length,
+      );
+    } finally {
+      engine.close();
+    }
+  });
+});

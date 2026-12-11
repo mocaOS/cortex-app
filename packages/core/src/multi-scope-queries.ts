@@ -3,10 +3,12 @@
  * lookup and one community search merged over an ordered set of scopes.
  *
  * Contract: `docs/v2/20-MULTI-SCOPE-SEARCH.md` §4. Every function here is a
- * **pure read**: the per-scope work is delegated to the existing single-scope
- * readers (`queryGraphCore`, `listScopeDocuments`, `engine.lookupEntity`,
- * `engine.searchCommunities`), then the rows are stamped with their owning
- * `scopeId` and merged deterministically in JS.
+ * read projection: **no new mutations** are introduced. The per-scope work is
+ * delegated to the existing single-scope readers (`queryGraphCore`,
+ * `listScopeDocuments`, `engine.lookupEntity`, `engine.searchCommunities`),
+ * then the rows are stamped with their owning `scopeId` and merged
+ * deterministically in JS. `queryGraphCore` still lazily populates its derived
+ * `entity_degrees` cache on a first call, exactly as the single-scope path does.
  *
  * Two invariants ride on the merge:
  *
@@ -35,6 +37,7 @@ import {
   type ScopeDocumentsOptions,
   type ScopeDocumentsResult,
 } from "./graph-queries.ts";
+import { normalizeValueText } from "./crypto.ts";
 import type { DatabaseHandle } from "./sqlite.ts";
 import type {
   CommunitySearchHit,
@@ -49,19 +52,22 @@ export const MULTI_SCOPE_WILDCARD = "*" as const;
 /** Mirrors `queryGraphCore` bounds so the merge can never widen them. */
 const CORE_DEFAULT_LIMIT = 120;
 const CORE_MAX_LIMIT = 500;
-/** Edge budget of the merged core: `limit * 4` with a 600 floor. */
-const CORE_EDGE_MULTIPLIER = 4;
-const CORE_EDGE_FLOOR = 600;
 
-/** Bounds of the merged document page. */
-const DOCUMENTS_DEFAULT_LIMIT = 50;
-const DOCUMENTS_MAX_LIMIT = 500;
 /**
- * Per-scope over-fetch bound for a paginated merge. A scope is asked for
- * `offset + limit` rows so the merged slice starts at the right global offset;
- * the window is capped so a deep page never scans an unbounded page per scope.
+ * Bounds of the merged document page. `DOCUMENTS_MAX_LIMIT` mirrors
+ * `graph-queries.ts`'s own page cap (`DOCUMENTS_MAX_LIMIT = 200`), so the
+ * echoed `limit` is a page this projection can actually deliver.
  */
-const DOCUMENTS_WINDOW_MAX = 2_000;
+const DOCUMENTS_DEFAULT_LIMIT = 50;
+const DOCUMENTS_MAX_LIMIT = 200;
+/**
+ * Rows per single-scope page while a multi-scope merge over-fetches. Each scope
+ * is paged in this many rows until it has contributed the `offset + limit` rows
+ * the merged slice needs (or the scope runs out), because `listScopeDocuments`
+ * itself clamps `limit` to this same ceiling — a single call with
+ * `limit: offset + limit` would silently drop every row past 200.
+ */
+const DOCUMENTS_PAGE_SIZE = 200;
 const DOCUMENTS_OFFSET_MAX = 1_000_000_000;
 
 /** Bounds of the merged lookup lists. */
@@ -102,6 +108,22 @@ function dedupeScopes(scopeIds: readonly string[]): string[] {
     if (seen.has(scopeId)) continue;
     seen.add(scopeId);
     out.push(scopeId);
+  }
+  return out;
+}
+
+/**
+ * Deduplicates per-scope result entries by `scopeId`, preserving the first
+ * occurrence, so a duplicated scope argument can never double-count a match, a
+ * community total or a `scopesQueried` entry.
+ */
+function dedupePerScope<T extends { scopeId: string }>(entries: ReadonlyArray<T>): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const entry of entries) {
+    if (seen.has(entry.scopeId)) continue;
+    seen.add(entry.scopeId);
+    out.push(entry);
   }
   return out;
 }
@@ -201,8 +223,10 @@ function stampEdge(scopeId: string, edge: GraphCoreEdge): GraphCoreEdge {
  *
  * The merge re-ranks only the rows each single-scope reader already selected
  * (its typed-first page of `limit` nodes) — the global sort never widens a
- * per-scope scan. Edges keep each scope's own deterministic single-scope order,
- * concatenated in `scopesQueried` order.
+ * per-scope scan. Without an explicit `maxEdges` every intra-scope edge with
+ * both endpoints selected is kept (no arbitrary cap); with one, the kept edges
+ * are ranked by `(weight DESC, scopeId ASC, id ASC)` across *all* scopes and
+ * only then sliced, so a later scope is never dropped wholesale.
  */
 export function queryGraphCoreAcrossScopes(
   db: DatabaseHandle,
@@ -212,10 +236,13 @@ export function queryGraphCoreAcrossScopes(
   const scopes = dedupeScopes(scopeIds);
   const limit = clampInt(options.limit, CORE_DEFAULT_LIMIT, 1, CORE_MAX_LIMIT);
   const connectedOnly = options.connectedOnly ?? true;
-  const maxEdges = Math.max(
-    0,
-    Math.trunc(options.maxEdges ?? Math.max(limit * CORE_EDGE_MULTIPLIER, CORE_EDGE_FLOOR)),
-  );
+  // `undefined` means "no budget": every intra-scope edge is kept, matching the
+  // single-scope `queryGraphCore` contract (its own 1500 default only bounds
+  // the per-scope SQL page, never the merged projection).
+  const edgeBudget =
+    options.maxEdges === undefined || !Number.isFinite(options.maxEdges)
+      ? undefined
+      : Math.max(0, Math.trunc(options.maxEdges));
 
   if (scopes.length === 0) {
     return {
@@ -265,20 +292,33 @@ export function queryGraphCoreAcrossScopes(
 
   // Intra-scope edges only. Dedupe on `(scopeId, edgeId)` so two scopes that
   // derive the same deterministic edge id keep their own edge.
-  const edges: GraphCoreEdge[] = [];
+  const keptEdges: GraphCoreEdge[] = [];
   const seenEdges = new Set<string>();
   for (const entry of perScope) {
     const selected = selectedByScope.get(entry.scopeId);
     if (!selected || selected.size === 0) continue;
     for (const edge of entry.edges) {
-      if (edges.length >= maxEdges) break;
       if (!selected.has(edge.source) || !selected.has(edge.target)) continue;
       const key = `${entry.scopeId}\u0000${edge.id}`;
       if (seenEdges.has(key)) continue;
       seenEdges.add(key);
-      edges.push(edge);
+      keptEdges.push(edge);
     }
-    if (edges.length >= maxEdges) break;
+  }
+
+  // An explicit `maxEdges` is a *global* budget: rank by weight across every
+  // scope first, so a heavy edge in the last scope is never starved by the page
+  // order of the first one.
+  let edges: GraphCoreEdge[] = keptEdges;
+  if (edgeBudget !== undefined) {
+    edges = [...keptEdges]
+      .sort(
+        (a, b) =>
+          b.weight - a.weight ||
+          (a.scopeId ?? "").localeCompare(b.scopeId ?? "") ||
+          a.id.localeCompare(b.id),
+      )
+      .slice(0, edgeBudget);
   }
 
   const stats = emptyCoreStats();
@@ -299,16 +339,25 @@ export function queryGraphCoreAcrossScopes(
 /**
  * Document list over an ordered scope set.
  *
- * Each scope is queried with the unchanged single-scope `listScopeDocuments`,
- * over-fetching `offset + limit` rows at offset 0 so the merged slice can start
- * at the caller's global offset. The merged rows sort by
- * `(recordedAt DESC, scopeId ASC, sourceUri ASC)`, `total` sums each scope's
- * filtered total, and `coverage` sums the scope-wide counters of every queried
- * scope (then recomputes `graphComplete` from the merged totals).
+ * `limit` is clamped to `1..200`, mirroring the single-scope reader's own page
+ * cap (`listScopeDocuments` clamps `limit` to `DOCUMENTS_MAX_LIMIT = 200`).
  *
- * The over-fetch window is bounded (`offset + limit`, capped at 2000) *and*
- * each scope keeps its own documented page cap, so a merged page is honest
- * about the rows it could see instead of silently widening a per-scope scan.
+ * **One scope** delegates straight to `listScopeDocuments` with the caller's
+ * own `offset` and `limit`, so single-scope pagination is exact at any depth
+ * (a deep page is a SQL `OFFSET`, never a truncated in-memory window).
+ *
+ * **Several scopes** page each scope in `DOCUMENTS_PAGE_SIZE`-row chunks until
+ * that scope has contributed `offset + limit` rows (bounded by its own filtered
+ * `total`), merge, sort by `(recordedAt DESC, scopeId ASC, sourceUri ASC)` and
+ * then slice `[offset, offset + limit)`. Paging — rather than one over-fetch —
+ * is what keeps a page past row 200 exact, because a single
+ * `listScopeDocuments({ limit: offset + limit })` call would be clamped to 200
+ * and silently drop the middle of the merged list.
+ *
+ * `total` and `coverage` are summed exactly once per queried scope (from that
+ * scope's first page); `coverage` stays scope-wide, so it describes the whole
+ * merged corpus rather than the requested page or filter. `graphComplete` is
+ * recomputed from the merged totals.
  */
 export function listScopeDocumentsAcrossScopes(
   db: DatabaseHandle,
@@ -331,23 +380,64 @@ export function listScopeDocumentsAcrossScopes(
     };
   }
 
-  const window = Math.min(DOCUMENTS_WINDOW_MAX, offset + limit);
+  const stampAll = (documents: readonly ScopeDocumentSummary[], scopeId: string) =>
+    documents.map((document): ScopedScopeDocumentSummary => ({ ...document, scopeId }));
+
+  // Single scope: the unchanged reader already pages exactly, so delegate.
+  if (scopes.length === 1) {
+    const scopeId = scopes[0]!;
+    const result = listScopeDocuments(db, scopeId, { ...options, limit, offset });
+    return {
+      scopeId: MULTI_SCOPE_WILDCARD,
+      scopesQueried: [scopeId],
+      total: result.total,
+      limit,
+      offset,
+      documents: stampAll(result.documents, scopeId),
+      coverage: result.coverage,
+    };
+  }
+
+  const needed = offset + limit;
   const merged: ScopedScopeDocumentSummary[] = [];
   const coverage = emptyCoverage();
   let total = 0;
   for (const scopeId of scopes) {
-    const result = listScopeDocuments(db, scopeId, { ...options, limit: window, offset: 0 });
-    total += result.total;
-    addCoverage(coverage, result.coverage);
-    for (const document of result.documents) merged.push({ ...document, scopeId });
+    let collected = 0;
+    let pageOffset = 0;
+    // Starts at `needed` and is lowered to the scope's own filtered total once
+    // the first page reports it; a scope can never contribute more rows than
+    // it matches.
+    let scopeTarget = needed;
+    let firstPage = true;
+    while (collected < scopeTarget) {
+      const pageSize = Math.min(DOCUMENTS_PAGE_SIZE, scopeTarget - collected);
+      const page = listScopeDocuments(db, scopeId, {
+        ...options,
+        limit: pageSize,
+        offset: pageOffset,
+      });
+      if (firstPage) {
+        total += page.total;
+        addCoverage(coverage, page.coverage);
+        scopeTarget = Math.min(needed, page.total);
+        firstPage = false;
+      }
+      if (page.documents.length === 0) break;
+      merged.push(...stampAll(page.documents, scopeId));
+      collected += page.documents.length;
+      pageOffset += page.documents.length;
+      if (page.documents.length < pageSize) break;
+      if (pageOffset >= page.total) break;
+    }
   }
   coverage.graphComplete = coverage.totalChunks > 0 && coverage.unenrichedChunks === 0;
 
   merged.sort((a, b) => {
     if (a.recordedAt !== b.recordedAt) return b.recordedAt - a.recordedAt;
-    const scopeOrder = (a.scopeId ?? "").localeCompare(b.scopeId ?? "");
+    const scopeOrder = a.scopeId.localeCompare(b.scopeId);
     if (scopeOrder !== 0) return scopeOrder;
-    return (a.sourceUri ?? "").localeCompare(b.sourceUri ?? "");
+    return a.sourceUri.localeCompare(b.sourceUri);
   });
 
   const documents = merged.slice(offset, offset + limit);
@@ -379,24 +469,33 @@ function compareEntityMatches(
 /**
  * Merge of per-scope `lookupEntity` results.
  *
- * Exact normalized-name matches rank above substring matches, then
- * `relationCount DESC`, `docFreq DESC`, `scopeId ASC`, `id ASC`. Every match is
- * stamped with its owning scope and the list is capped at `limit`
- * (default 10, bounded to `1..100`).
+ * Exact matches rank above substring matches, then `relationCount DESC`,
+ * `docFreq DESC`, `scopeId ASC`, `id ASC`. "Exact" is judged with the same
+ * `normalizeValueText` the engine's `lookupEntity` uses, so `"Škoda Auto"`,
+ * `"skoda-auto"` and an alias spelled either way all compare equal to the
+ * normalized query. Every match is stamped with its owning scope, duplicate
+ * `scopeId` entries are collapsed to their first occurrence (so a repeated
+ * scope cannot double-count its `scopesQueried` or matches), and the list is
+ * capped at `limit` (default 10, bounded to `1..100`).
  */
 export function mergeEntityLookupsAcrossScopes(
   perScopeResults: ReadonlyArray<PerScopeEntityLookup>,
   query: string,
   limit?: number,
 ): EntityLookupResult & { scopesQueried: string[] } {
-  const qNorm = query.trim().toLowerCase();
+  const qNorm = normalizeValueText(query);
   const cap = clampLimit(limit, ENTITY_DEFAULT_LIMIT, ENTITY_MAX_LIMIT);
+  const entries = dedupePerScope(perScopeResults);
   const ranked: Array<{ scopeId: string; exact: number; match: ScopedEntityLookupMatch }> = [];
-  for (const entry of perScopeResults) {
+  for (const entry of entries) {
     for (const match of entry.result.matches) {
+      const exact =
+        match.normalizedName === qNorm ||
+        normalizeValueText(match.name) === qNorm ||
+        (match.aliases ?? []).some((alias) => normalizeValueText(alias) === qNorm);
       ranked.push({
         scopeId: entry.scopeId,
-        exact: match.normalizedName === qNorm ? 1 : 0,
+        exact: exact ? 1 : 0,
         match: { ...match, scopeId: entry.scopeId },
       });
     }
@@ -405,7 +504,7 @@ export function mergeEntityLookupsAcrossScopes(
   const matches: EntityLookupMatch[] = ranked.slice(0, cap).map((entry) => entry.match);
   return {
     scopeId: MULTI_SCOPE_WILDCARD,
-    scopesQueried: perScopeResults.map((entry) => entry.scopeId),
+    scopesQueried: entries.map((entry) => entry.scopeId),
     query,
     matches,
   };
@@ -428,7 +527,9 @@ function compareCommunityHits(
  * Hits sort by `(score DESC, size DESC, scopeId ASC, id ASC)`, every hit is
  * stamped with its owning scope, `totalCommunities` sums the detected cluster
  * count of every queried scope, and the list is capped at `limit`
- * (default 8, bounded to `1..100`).
+ * (default 8, bounded to `1..100`). Duplicate `scopeId` entries are collapsed
+ * to their first occurrence, so a repeated scope is neither counted twice nor
+ * merged twice.
  */
 export function mergeCommunitySearchesAcrossScopes(
   perScopeResults: ReadonlyArray<PerScopeCommunitySearch>,
@@ -436,9 +537,10 @@ export function mergeCommunitySearchesAcrossScopes(
   limit?: number,
 ): CommunitySearchResult & { scopesQueried: string[] } {
   const cap = clampLimit(limit, COMMUNITY_DEFAULT_LIMIT, COMMUNITY_MAX_LIMIT);
+  const entries = dedupePerScope(perScopeResults);
   const ranked: Array<{ scopeId: string; match: ScopedCommunitySearchHit }> = [];
   let totalCommunities = 0;
-  for (const entry of perScopeResults) {
+  for (const entry of entries) {
     totalCommunities += entry.result.totalCommunities;
     for (const match of entry.result.matches) {
       ranked.push({ scopeId: entry.scopeId, match: { ...match, scopeId: entry.scopeId } });
@@ -448,7 +550,7 @@ export function mergeCommunitySearchesAcrossScopes(
   const matches: CommunitySearchHit[] = ranked.slice(0, cap).map((entry) => entry.match);
   return {
     scopeId: MULTI_SCOPE_WILDCARD,
-    scopesQueried: perScopeResults.map((entry) => entry.scopeId),
+    scopesQueried: entries.map((entry) => entry.scopeId),
     query,
     totalCommunities,
     matches,
