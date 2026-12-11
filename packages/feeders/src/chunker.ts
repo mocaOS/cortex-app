@@ -66,6 +66,18 @@ interface Section {
   blocks: Block[];
 }
 
+/**
+ * One open heading level.
+ *
+ * Stacking `(level, title)` pairs instead of bare titles keeps the breadcrumb
+ * honest when a document starts below H1 (a changelog that opens at `##`) or
+ * skips a level (`#` → `###`): the stack is popped by level, never by index.
+ */
+interface HeadingFrame {
+  level: number;
+  title: string;
+}
+
 const HEADING_RE = /^(#{1,4})\s+(.+?)\s*#*\s*$/;
 const FENCE_RE = /^\s{0,3}(`{3,}|~{3,})/;
 
@@ -82,7 +94,7 @@ function isFenceClose(line: string, marker: string): boolean {
 /** Split into sections by heading, then into blank-line blocks. */
 function splitSections(lines: string[]): Section[] {
   const sections: Section[] = [];
-  let headingStack: string[] = [];
+  const headingStack: HeadingFrame[] = [];
   let current: Section = { headingPath: [], blocks: [] };
   let blockLines: string[] = [];
   let blockLineNumbers: number[] = [];
@@ -129,9 +141,17 @@ function splitSections(lines: string[]): Section[] {
       flushBlock();
       const level = (heading[1] as string).length;
       const title = (heading[2] as string).trim();
-      headingStack = [...headingStack.slice(0, level - 1), title];
+      // Pop every open heading at this level or deeper, then push — the stack
+      // is keyed by level, so `##` never lands under a stale sibling `##`.
+      while (
+        headingStack.length > 0 &&
+        (headingStack[headingStack.length - 1] as HeadingFrame).level >= level
+      ) {
+        headingStack.pop();
+      }
+      headingStack.push({ level, title });
       if (current.blocks.length > 0) sections.push(current);
-      current = { headingPath: headingStack.slice(), blocks: [] };
+      current = { headingPath: headingStack.map((frame) => frame.title), blocks: [] };
       continue;
     }
 

@@ -198,6 +198,66 @@ describe("chunkMarkdown", () => {
     expect(joined).toContain(sentence);
     for (const chunk of chunks) expect(chunk.headingPath).toEqual(["Long"]);
   });
+
+  test("keeps sibling H2 changelog weeks flat instead of nesting them", () => {
+    // A changelog that opens at `##` (no H1): a bare-title stack sliced by
+    // `level - 1` leaves last week's H2 at index 0, so the second week nests
+    // under the first. The stack must be popped by level instead.
+    const text = [
+      "## Week of 7 December 2026",
+      "",
+      "### Improved",
+      "",
+      "First week improvement paragraph.",
+      "",
+      "## Week of 30 November 2026",
+      "",
+      "### Improved",
+      "",
+      "Second week improvement paragraph.",
+    ].join("\n");
+    const chunks = chunkMarkdown("file://CHANGELOG.md", text);
+    const first = chunks.find((chunk) =>
+      chunk.content.includes("First week improvement paragraph."),
+    ) as Chunk;
+    const second = chunks.find((chunk) =>
+      chunk.content.includes("Second week improvement paragraph."),
+    ) as Chunk;
+    expect(first.headingPath).toEqual(["Week of 7 December 2026", "Improved"]);
+    expect(second.headingPath).toEqual(["Week of 30 November 2026", "Improved"]);
+    expect(second.headingPath).not.toContain("Week of 7 December 2026");
+    expect(second.breadcrumb).toBe("Week of 30 November 2026 > Improved");
+  });
+
+  test("pops skipped heading levels by level, not by index", () => {
+    const text = [
+      "# Top",
+      "",
+      "Top body paragraph.",
+      "",
+      "### Sub A",
+      "",
+      "Sub A body paragraph.",
+      "",
+      "### Sub B",
+      "",
+      "Sub B body paragraph.",
+      "",
+      "## Sibling",
+      "",
+      "Sibling body paragraph.",
+    ].join("\n");
+    const chunks = chunkMarkdown("file://levels.md", text);
+    const headingPathFor = (needle: string): string[] =>
+      (chunks.find((chunk) => chunk.content.includes(needle)) as Chunk).headingPath;
+    // `#` → `###` skips a level; the breadcrumb records the real ancestors.
+    expect(headingPathFor("Sub A body paragraph.")).toEqual(["Top", "Sub A"]);
+    // A sibling `###` pops the previous `###` but keeps `# Top`.
+    expect(headingPathFor("Sub B body paragraph.")).toEqual(["Top", "Sub B"]);
+    // `##` pops both `###` frames back to its own level.
+    expect(headingPathFor("Sibling body paragraph.")).toEqual(["Top", "Sibling"]);
+    expect(headingPathFor("Sibling body paragraph.")).not.toContain("Sub B");
+  });
 });
 
 describe("FolderFeeder", () => {

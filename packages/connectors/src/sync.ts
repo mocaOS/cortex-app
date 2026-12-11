@@ -139,6 +139,18 @@ interface ContentBlock {
   atomic: boolean;
 }
 
+/**
+ * One open heading level.
+ *
+ * Stacking `(level, title)` pairs instead of bare titles keeps the breadcrumb
+ * honest when a document starts below H1 (a changelog that opens at `##`) or
+ * skips a level (`#` → `###`): the stack is popped by level, never by index.
+ */
+interface HeadingFrame {
+  level: number;
+  title: string;
+}
+
 const CONNECTOR_HEADING_RE = /^(#{1,4})\s+(.+?)\s*#*\s*$/;
 const CONNECTOR_FENCE_RE = /^\s{0,3}(`{3,}|~{3,})/;
 
@@ -162,7 +174,7 @@ function isFenceClose(line: string, open: FenceMarker): boolean {
 function splitContentBlocks(text: string): ContentBlock[] {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const blocks: ContentBlock[] = [];
-  let headingStack: string[] = [];
+  const headingStack: HeadingFrame[] = [];
   let pendingHeadings: string[] = [];
   let buffer: string[] = [];
   let startLine = 0;
@@ -174,7 +186,7 @@ function splitContentBlocks(text: string): ContentBlock[] {
     if (buffer.some((line) => line.trim().length > 0)) {
       blocks.push({
         text: buffer.join("\n").replace(/^\n+|\n+$/g, ""),
-        headingPath: headingStack.slice(),
+        headingPath: headingStack.map((frame) => frame.title),
         startLine: startLine === 0 ? 1 : startLine,
         endLine: endLine === 0 ? startLine : endLine,
         atomic: blockAtomic,
@@ -224,7 +236,15 @@ function splitContentBlocks(text: string): ContentBlock[] {
     if (heading) {
       flush();
       const level = (heading[1] as string).length;
-      headingStack = [...headingStack.slice(0, level - 1), (heading[2] as string).trim()];
+      // Pop every open heading at this level or deeper, then push — the stack
+      // is keyed by level, so `##` never lands under a stale sibling `##`.
+      while (
+        headingStack.length > 0 &&
+        (headingStack[headingStack.length - 1] as HeadingFrame).level >= level
+      ) {
+        headingStack.pop();
+      }
+      headingStack.push({ level, title: (heading[2] as string).trim() });
       // The heading marker travels with the following block so a one-chunk
       // document keeps its `# Title` line verbatim.
       pendingHeadings.push(line.trim());
@@ -246,7 +266,7 @@ function splitContentBlocks(text: string): ContentBlock[] {
   if (pendingHeadings.length > 0) {
     blocks.push({
       text: pendingHeadings.join("\n"),
-      headingPath: headingStack.slice(),
+      headingPath: headingStack.map((frame) => frame.title),
       startLine: lines.length,
       endLine: lines.length,
       atomic: false,

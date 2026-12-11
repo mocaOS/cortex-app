@@ -1048,6 +1048,135 @@ describe("wave34 cortex_evidence", () => {
     expect(middle.body["hasMore"]).toBe(true);
   });
 
+  test("defaults to a 10-chunk, byte-budgeted page so a big document fits a host line", async () => {
+    const runtime = await startServer();
+    const scopeId = newScope(runtime.engine, runtime.signer, "scope:w39-evidence-default", "evidence default");
+    const sourceUri = "gitlab://org/repo-a/CHANGELOG.md";
+    const ids: string[] = [];
+    for (let index = 0; index < 60; index += 1) {
+      const row = await runtime.engine.recordEvidence(
+        { scopeId, content: `Changelog entry ${index} about the ledger repair.`, sourceUri },
+        runtime.signer,
+      );
+      ids.push(row.id);
+    }
+
+    // No `limit`: the old default of 25 chunks could serialize past an MCP
+    // host's 50 KB line cap; the new default is 10 and the envelope is explicit
+    // about how to resume.
+    const page = await mcpCall(runtime.url, "cortex_evidence", { scopeId, sourceUri });
+    expect(page.isError).toBe(false);
+    expect(page.body["total"]).toBe(60);
+    expect(page.body["offset"]).toBe(0);
+    expect(page.body["limit"]).toBe(10);
+    expect((page.body["items"] as Json[]).length).toBe(10);
+    expect(page.body["returned"]).toBe(10);
+    expect(page.body["hasMore"]).toBe(true);
+    expect(page.body["nextOffset"]).toBe(10);
+    expect(page.body["truncatedByByteBudget"]).toBe(false);
+    expect((page.body["items"] as Json[])[0]!["id"]).toBe(ids[0]);
+
+    // Backwards-compatible explicit callers still get their page size (and the
+    // hard cap still holds) — the byte budget is not a hidden page shrink.
+    const explicit = await mcpCall(runtime.url, "cortex_evidence", {
+      scopeId,
+      sourceUri,
+      limit: 20,
+    });
+    expect(explicit.body["limit"]).toBe(20);
+    expect((explicit.body["items"] as Json[]).length).toBe(20);
+  });
+
+  test("trims a page by maxBytes and resumes gaplessly through nextOffset", async () => {
+    const runtime = await startServer();
+    const scopeId = newScope(runtime.engine, runtime.signer, "scope:w39-evidence-bytes", "evidence bytes");
+    const sourceUri = "gitlab://org/repo-b/CHANGELOG.md";
+    const ids: string[] = [];
+    const filler = "Ledger repair notes with enough prose to make a chunk serialized record sizeable.";
+    for (let index = 0; index < 40; index += 1) {
+      const row = await runtime.engine.recordEvidence(
+        { scopeId, content: `Chunk ${index}. ${filler.repeat(4)}`, sourceUri },
+        runtime.signer,
+      );
+      ids.push(row.id);
+    }
+
+    const first = await mcpCall(runtime.url, "cortex_evidence", {
+      scopeId,
+      sourceUri,
+      limit: 40,
+      maxBytes: 4_096,
+    });
+    expect(first.isError).toBe(false);
+    expect(first.body["total"]).toBe(40);
+    expect(first.body["limit"]).toBe(40);
+    const firstItems = first.body["items"] as Json[];
+    // The budget stops the page early, but never at zero items.
+    expect(firstItems.length).toBeGreaterThan(0);
+    expect(firstItems.length).toBeLessThan(40);
+    expect(first.body["returned"]).toBe(firstItems.length);
+    expect(first.body["truncatedByByteBudget"]).toBe(true);
+    expect(first.body["hasMore"]).toBe(true);
+    expect(first.body["nextOffset"]).toBe(firstItems.length);
+    // The serialized page honors the requested budget.
+    expect(Buffer.byteLength(JSON.stringify(firstItems), "utf8")).toBeLessThanOrEqual(4_096);
+
+    // Resume at `nextOffset` until `hasMore` is false: every chunk exactly once.
+    const seen: string[] = [];
+    let offset = 0;
+    for (let guard = 0; guard < 100; guard += 1) {
+      const page = await mcpCall(runtime.url, "cortex_evidence", {
+        scopeId,
+        sourceUri,
+        limit: 40,
+        offset,
+        maxBytes: 4_096,
+      });
+      expect(page.isError).toBe(false);
+      const items = page.body["items"] as Json[];
+      expect(items.length).toBeGreaterThan(0);
+      for (const item of items) seen.push(item["id"] as string);
+      if (page.body["hasMore"] !== true) break;
+      expect(page.body["nextOffset"]).toBe(offset + items.length);
+      offset = page.body["nextOffset"] as number;
+    }
+    expect(seen).toEqual(ids);
+    expect(new Set(seen).size).toBe(40);
+  });
+
+  test("a single oversized chunk is still returned as one item instead of an empty page", async () => {
+    const runtime = await startServer();
+    const scopeId = newScope(runtime.engine, runtime.signer, "scope:w39-evidence-giant", "evidence giant");
+    const sourceUri = "gitlab://org/repo-c/CHANGELOG.md";
+    const giant = await runtime.engine.recordEvidence(
+      { scopeId, content: `Giant chunk. ${"oversized prose ".repeat(600)}`, sourceUri },
+      runtime.signer,
+    );
+    for (let index = 0; index < 3; index += 1) {
+      await runtime.engine.recordEvidence(
+        { scopeId, content: `Small chunk ${index}.`, sourceUri },
+        runtime.signer,
+      );
+    }
+
+    const page = await mcpCall(runtime.url, "cortex_evidence", {
+      scopeId,
+      sourceUri,
+      limit: 10,
+      maxBytes: 4_096,
+    });
+    expect(page.isError).toBe(false);
+    const items = page.body["items"] as Json[];
+    // One item, even though it alone exceeds the budget: an empty page would
+    // loop a paginating caller forever.
+    expect(items.length).toBe(1);
+    expect(items[0]!["id"]).toBe(giant.id);
+    expect(page.body["returned"]).toBe(1);
+    expect(page.body["truncatedByByteBudget"]).toBe(true);
+    expect(page.body["hasMore"]).toBe(true);
+    expect(page.body["nextOffset"]).toBe(1);
+  });
+
   test("GET /v1/evidence/:id resolves the record and maps a miss to 404", async () => {
     const runtime = await startServer();
     const scopeId = newScope(runtime.engine, runtime.signer, "scope:w34-evidence-rest", "evidence rest");
@@ -1172,6 +1301,8 @@ describe("wave34 cortex_evidence", () => {
       "include_beliefs",
       "rerank",
       "use_decomposer",
+      "sourcePrefix",
+      "source_prefix",
     ]) {
       expect(properties[field]).toBeDefined();
     }
@@ -1179,7 +1310,17 @@ describe("wave34 cortex_evidence", () => {
     const evidenceTool = tools.find((tool) => tool["name"] === "cortex_evidence");
     expect(evidenceTool).toBeDefined();
     const evidenceProps = evidenceTool?.["inputSchema"]["properties"] as Json;
-    for (const field of ["id", "evidence_id", "sourceUri", "source_uri", "scope", "limit", "offset"]) {
+    for (const field of [
+      "id",
+      "evidence_id",
+      "sourceUri",
+      "source_uri",
+      "scope",
+      "limit",
+      "offset",
+      "maxBytes",
+      "max_bytes",
+    ]) {
       expect(evidenceProps[field]).toBeDefined();
     }
 
@@ -1278,6 +1419,85 @@ describe("wave34 cortex_evidence", () => {
     expect(filteredAll.body["stats"]["abstained"]).toBe(true);
     expect(filteredAll.body["stats"]["abstainReason"]).toBe("filtered_by_type");
     expect(filteredAll.body["abstentionReason"]).toBe("filtered_by_type");
+  });
+
+  test("narrows recall to one repository with sourcePrefix and reports sourceFacets", async () => {
+    const runtime = await startServer();
+    const scopeId = newScope(runtime.engine, runtime.signer, "scope:w39-recall-source", "recall source");
+    const repoA = "gitlab://org/repo-a/CHANGELOG.md";
+    const repoB = "gitlab://org/repo-b/CHANGELOG.md";
+    for (const [sourceUri, label] of [
+      [repoA, "Repo A repaired the ledger in week 49."],
+      [repoB, "Repo B repaired the ledger in week 49."],
+    ] as const) {
+      await runtime.engine.recordEvidence({ scopeId, content: label, sourceUri }, runtime.signer);
+    }
+
+    // Unfiltered: both repositories answer the same question, and the facets
+    // say so instead of blending them into one unattributable answer.
+    const all = await mcpCall(runtime.url, "cortex_recall", {
+      scope: scopeId,
+      query: "ledger repair week 49",
+      k: 5,
+    });
+    expect(all.isError).toBe(false);
+    expect((all.body["items"] as Json[]).length).toBe(2);
+    const allFacets = all.body["sourceFacets"] as Json[];
+    expect(allFacets.map((facet) => facet["sourceUri"]).sort()).toEqual([repoA, repoB].sort());
+    expect(allFacets.every((facet) => facet["count"] === 1)).toBe(true);
+
+    // `sourcePrefix` with a scheme is an exact prefix match: repo-b is gone.
+    const narrowed = await mcpCall(runtime.url, "cortex_recall", {
+      scope: scopeId,
+      query: "ledger repair week 49",
+      k: 5,
+      sourcePrefix: "gitlab://org/repo-a/",
+    });
+    expect(narrowed.isError).toBe(false);
+    expect(narrowed.body["sourcePrefix"]).toBe("gitlab://org/repo-a/");
+    const narrowedItems = narrowed.body["items"] as Json[];
+    expect(narrowedItems.length).toBe(1);
+    expect(narrowedItems.every((item) => item["sourceUri"] === repoA)).toBe(true);
+    expect(narrowed.body["sourceFacets"]).toEqual([{ sourceUri: repoA, count: 1 }]);
+    expect(narrowed.body["fencedContext"]).toContain(`source=${repoA}`);
+    expect(narrowed.body["fencedContext"]).not.toContain("repo-b");
+    expect(narrowed.body["itemsReturned"]).toBe(1);
+
+    // A bare path is a substring match, so the same narrowing works without a
+    // scheme — this is the form an agent can copy from a repo name.
+    const bare = await mcpCall(runtime.url, "cortex_recall", {
+      scope: scopeId,
+      query: "ledger repair week 49",
+      k: 5,
+      source_prefix: "org/repo-b",
+    });
+    expect(bare.isError).toBe(false);
+    expect((bare.body["items"] as Json[]).map((item) => item["sourceUri"])).toEqual([repoB]);
+
+    // REST `/v1/recall` carries the same filter, so both surfaces agree.
+    const rest = await call(runtime.url, "POST", "/v1/recall", {
+      scope: scopeId,
+      query: "ledger repair week 49",
+      k: 5,
+      sourcePrefix: "gitlab://org/repo-b/",
+    });
+    expect(rest.status).toBe(200);
+    expect((rest.json["items"] as Json[]).map((item) => item["sourceUri"])).toEqual([repoB]);
+    expect(rest.json["sourceFacets"]).toEqual([{ sourceUri: repoB, count: 1 }]);
+
+    // A prefix nobody owns is an honest abstention, not a silent `ok`.
+    const none = await mcpCall(runtime.url, "cortex_recall", {
+      scope: scopeId,
+      query: "ledger repair week 49",
+      k: 5,
+      sourcePrefix: "gitlab://org/repo-z/",
+    });
+    expect(none.isError).toBe(false);
+    expect(none.body["items"]).toEqual([]);
+    expect(none.body["status"]).toBe("nothing_known");
+    expect(none.body["fencedContext"]).toBe("");
+    expect(none.body["stats"]["abstainReason"]).toBe("filtered_by_source");
+    expect(none.body["abstentionReason"]).toBe("filtered_by_source");
   });
 
   test("the read rungs are pinned in the auth ladder", () => {
