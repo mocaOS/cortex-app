@@ -345,6 +345,212 @@ export function reserveHopLayerSlots<T extends HopLayerScored>(
     .map((entry) => entry.candidate);
 }
 
+// ---------------------------------------------------------------------------
+// Coverage-aware hop-window completion (SetR / GroundRAG, submodular)
+// ---------------------------------------------------------------------------
+
+/** Default width of the deep evidence window. */
+export const DEFAULT_COVERAGE_HOP_SLOTS = 5;
+/** Default weight of newly covered required hop layers in the greedy objective. */
+export const DEFAULT_COVERAGE_HOP_WEIGHT = 1.5;
+
+/** Only verified hop layers `1..4` can ever be covered. */
+const VERIFIED_HOP_LAYERS: readonly number[] = [1, 2, 3, 4];
+
+export interface CoverageAwareHopWindowInput<T extends { id: string }> {
+  /** Candidates in the caller's score order (rank 0 first). */
+  candidates: readonly T[];
+  /** Score of one candidate in the caller's own scale (higher is better). */
+  scoreOf: (candidate: T) => number;
+  /**
+   * Hop layers (`1..4`) the candidate *verified* it carries. Unverified or
+   * out-of-range layers must not be returned by the caller.
+   */
+  verifiedLayersOf: (candidate: T) => readonly number[];
+  /** Hop layers the question needs at minimum (the coverage target). */
+  requiredLayers: ReadonlySet<number> | readonly number[];
+  /** Window width; defaults to {@link DEFAULT_COVERAGE_HOP_SLOTS}. */
+  slots?: number;
+  /** Coverage weight in the greedy objective; defaults to 1.5. */
+  coverageWeight?: number;
+  /** Pin `candidates[0]` at index 0; defaults to `true`. */
+  pinRankZero?: boolean;
+}
+
+export interface CoverageAwareHopWindowResult<T> {
+  /** The window first, then every remaining candidate in original order. */
+  order: T[];
+  /** Ids selected into the window, in selection order (rank 0 first). */
+  selectedIds: string[];
+  /** Required layers represented in the window, ascending. */
+  coveredLayers: number[];
+  /** Required layers still unrepresented, ascending. */
+  missingLayers: number[];
+  /** Ids selected from beyond the cut (they would have been evicted by rank). */
+  promotedIds: string[];
+}
+
+function sanitizeSlotBudget(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.floor(value));
+}
+
+function verifiedLayers(value: readonly number[] | undefined): number[] {
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const layer of value ?? []) {
+    if (typeof layer !== "number" || !Number.isFinite(layer)) continue;
+    const floored = Math.floor(layer);
+    if (!VERIFIED_HOP_LAYERS.includes(floored)) continue;
+    if (seen.has(floored)) continue;
+    seen.add(floored);
+    out.push(floored);
+  }
+  return out.sort((a, b) => a - b);
+}
+
+/**
+ * SetR / GroundRAG submodular coverage-aware hop-window completion.
+ *
+ * A five-slot deep window filled purely by rank collapses onto the hop the
+ * seed retrieves best, and (Wave 35) a naive "novelty" reorder can even push the
+ * *seed itself* off index 0. This selector does neither:
+ *
+ * 1. Rank 0 is **pinned** at index 0 (`pinRankZero`, default `true`), so the
+ *    anchor passage never loses its position.
+ * 2. Candidate scores are min-max normalised over the pool into `[0, 1]`; then
+ *    the remaining slots are filled greedily by
+ *
+ *        normScore(c) + coverageWeight * (newlyCovered(c) / max(1, |required|))
+ *
+ *    where `newlyCovered(c)` counts *verified* hop layers (`1..4`) carried by
+ *    `c` that the window does not already cover. A verified hop-4 passage behind
+ *    three distractors therefore wins a slot the pure-rank fill would spend on
+ *    another hop-1 sibling.
+ * 3. Every remaining candidate is appended in original order, so the output is
+ *    a strict permutation of the input: no id is invented, dropped or
+ *    duplicated, and the input array is never mutated.
+ *
+ * Deterministic: greedy ties resolve to the lower input index. `slots <= 0`
+ * returns an empty window (but still appends nothing); an empty pool returns an
+ * empty order.
+ */
+export function selectCoverageAwareHopWindow<T extends { id: string }>(
+  input: CoverageAwareHopWindowInput<T>,
+): CoverageAwareHopWindowResult<T> {
+  const candidates = input.candidates ?? [];
+  const required = new Set<number>();
+  for (const layer of input.requiredLayers ?? []) {
+    if (typeof layer !== "number" || !Number.isFinite(layer)) continue;
+    const floored = Math.floor(layer);
+    if (VERIFIED_HOP_LAYERS.includes(floored)) required.add(floored);
+  }
+  const requiredLayers = [...required].sort((a, b) => a - b);
+
+  const budget = Math.min(
+    candidates.length,
+    sanitizeSlotBudget(input.slots, DEFAULT_COVERAGE_HOP_SLOTS),
+  );
+  const pinRankZero = input.pinRankZero !== false;
+  if (budget === 0) {
+    return {
+      order: [],
+      selectedIds: [],
+      coveredLayers: [],
+      missingLayers: requiredLayers,
+      promotedIds: [],
+    };
+  }
+
+  const rawWeight = input.coverageWeight;
+  const coverageWeight =
+    rawWeight === undefined || !Number.isFinite(rawWeight)
+      ? DEFAULT_COVERAGE_HOP_WEIGHT
+      : Math.max(0, rawWeight);
+
+  const layers = candidates.map((candidate) => verifiedLayers(input.verifiedLayersOf(candidate)));
+
+  const rawScores = candidates.map((candidate) => {
+    const score = input.scoreOf(candidate);
+    return typeof score === "number" && Number.isFinite(score) ? score : Number.NEGATIVE_INFINITY;
+  });
+  const finiteScores = rawScores.filter((score) => Number.isFinite(score));
+  const lowest = finiteScores.length === 0 ? 0 : Math.min(...finiteScores);
+  const highest = finiteScores.length === 0 ? 0 : Math.max(...finiteScores);
+  const span = highest - lowest;
+  const normalize = (index: number): number => {
+    const score = rawScores[index] ?? Number.NEGATIVE_INFINITY;
+    if (!Number.isFinite(score) || span <= 0) return 0;
+    return Math.min(1, Math.max(0, (score - lowest) / span));
+  };
+
+  const selected: number[] = [];
+  const chosen = new Set<number>();
+  if (pinRankZero) {
+    selected.push(0);
+    chosen.add(0);
+  }
+
+  const covered = new Set<number>();
+  for (const index of selected) {
+    for (const layer of layers[index] ?? []) {
+      if (required.has(layer)) covered.add(layer);
+    }
+  }
+
+  const denominator = Math.max(1, required.size);
+  while (selected.length < budget) {
+    let bestIndex = -1;
+    let bestValue = Number.NEGATIVE_INFINITY;
+    for (let index = 0; index < candidates.length; index += 1) {
+      if (chosen.has(index)) continue;
+      let newlyCovered = 0;
+      for (const layer of layers[index] ?? []) {
+        if (!required.has(layer)) continue;
+        if (covered.has(layer)) continue;
+        newlyCovered += 1;
+      }
+      const value =
+        normalize(index) + coverageWeight * (newlyCovered / denominator);
+      if (
+        bestIndex === -1 ||
+        value > bestValue + 1e-12 ||
+        (Math.abs(value - bestValue) <= 1e-12 && index < bestIndex)
+      ) {
+        bestIndex = index;
+        bestValue = value;
+      }
+    }
+    if (bestIndex === -1) break;
+    selected.push(bestIndex);
+    chosen.add(bestIndex);
+    for (const layer of layers[bestIndex] ?? []) {
+      if (required.has(layer)) covered.add(layer);
+    }
+  }
+
+  const window = selected.map((index) => candidates[index] as T);
+  const order = window.slice();
+  for (let index = 0; index < candidates.length; index += 1) {
+    if (chosen.has(index)) continue;
+    order.push(candidates[index] as T);
+  }
+
+  const coveredLayers = requiredLayers.filter((layer) => covered.has(layer));
+  const missingLayers = requiredLayers.filter((layer) => !covered.has(layer));
+  const promotedIds = selected
+    .filter((index) => index >= budget)
+    .map((index) => (candidates[index] as T).id);
+
+  return {
+    order,
+    selectedIds: window.map((candidate) => candidate.id),
+    coveredLayers,
+    missingLayers,
+    promotedIds,
+  };
+}
+
 /** Trim `text` to at most `maxChars`, snapping back to a word boundary. */
 function trimToWordBoundary(text: string, maxChars: number): string {
   const trimmed = text.trim();
