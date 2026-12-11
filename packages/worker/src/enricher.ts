@@ -5120,7 +5120,11 @@ export class GraphEnrichmentWorker {
       .prepare(
         `SELECT id, from_entity_id, to_entity_id, predicate, description,
                 source_evidence_ids_json, weight
-         FROM relations WHERE scope_id = ? AND (from_entity_id = ? OR to_entity_id = ?)`,
+         FROM relations WHERE scope_id = ? AND from_entity_id = ?
+         UNION ALL
+         SELECT id, from_entity_id, to_entity_id, predicate, description,
+                source_evidence_ids_json, weight
+         FROM relations WHERE scope_id = ? AND to_entity_id = ? AND from_entity_id <> ?`,
       )
       .all<{
         id: string;
@@ -5130,7 +5134,7 @@ export class GraphEnrichmentWorker {
         description: string | null;
         source_evidence_ids_json: string | null;
         weight: number | null;
-      }>(this.scopeId, duplicateId, duplicateId);
+      }>(this.scopeId, duplicateId, this.scopeId, duplicateId, duplicateId);
 
     for (const relation of relations) {
       const nextFrom = relation.from_entity_id === duplicateId ? canonicalId : relation.from_entity_id;
@@ -5390,29 +5394,36 @@ export class GraphEnrichmentWorker {
         row.description ?? undefined,
       ),
     );
-    const vectors = await embedTextsInParallel(embedder, texts, {
-      batchSize: 32,
-      concurrency: this.embedConcurrency,
-      signal: this.signal,
-    });
     const store = this.engine.enrichmentStore;
-    this.engine.db.transaction(() => {
-      for (let index = 0; index < rows.length; index += 1) {
-        const row = rows[index];
-        const text = texts[index];
-        const vector = vectors[index];
-        if (!row || text === undefined || !vector || vector.length === 0) continue;
-        store.upsertEntityVector({
-          entityId: row.id,
-          scopeId: this.scopeId,
-          embedderId: embedder.id,
-          dim: vector.length,
-          textSummary: text,
-          binary: uint32ToBytes(quantizeBinary(vector)),
-          float: float32ToBytes(vector),
-        });
-      }
-    });
+    const SLICE = 512;
+    for (let start = 0; start < rows.length; start += SLICE) {
+      if (this.cancelled()) break;
+      const rowSlice = rows.slice(start, start + SLICE);
+      const textSlice = texts.slice(start, start + SLICE);
+      const vectors = await embedTextsInParallel(embedder, textSlice, {
+        batchSize: 32,
+        concurrency: this.embedConcurrency,
+        signal: this.signal,
+      });
+      this.engine.db.transaction(() => {
+        for (let index = 0; index < rowSlice.length; index += 1) {
+          const row = rowSlice[index];
+          const text = textSlice[index];
+          const vector = vectors[index];
+          if (!row || text === undefined || !vector || vector.length === 0) continue;
+          store.upsertEntityVector({
+            entityId: row.id,
+            scopeId: this.scopeId,
+            embedderId: embedder.id,
+            dim: vector.length,
+            textSummary: text,
+            binary: uint32ToBytes(quantizeBinary(vector)),
+            float: float32ToBytes(vector),
+          });
+        }
+      });
+      await yieldEventLoop();
+    }
   }
 
   /**
@@ -5480,34 +5491,39 @@ export class GraphEnrichmentWorker {
    * triage became a no-op.
    */
   private loadGraphActiveEntityIds(): Set<string> {
-    const rows = this.engine.db
-      .prepare(
-        `SELECT e.id AS id FROM entities e
-         WHERE e.scope_id = ?
-           AND (
-             EXISTS (
-               SELECT 1 FROM relations r
-               WHERE r.scope_id = e.scope_id
-                 AND (r.from_entity_id = e.id OR r.to_entity_id = e.id)
-             )
-             OR EXISTS (
-               SELECT 1 FROM claim_facets cf
-               WHERE cf.scope_id = e.scope_id AND cf.subject_entity_id = e.id
-             )
-             OR EXISTS (
-               SELECT 1 FROM entity_aliases ea
-               WHERE ea.scope_id = e.scope_id AND ea.entity_id = e.id
-                 AND ea.normalized_alias <> e.normalized_name
-             )
-             OR (
-               SELECT COUNT(DISTINCT sm.evidence_id) FROM subject_mentions sm
-               WHERE sm.scope_id = e.scope_id AND sm.entity_id = e.id
-             ) >= 2
-           )`,
-      )
-      .all<{ id: string }>(this.scopeId);
+    const db = this.engine.db;
     const ids = new Set<string>();
-    for (const row of rows) if (row.id.length > 0) ids.add(row.id);
+    const collect = (sql: string): void => {
+      try {
+        const rows = db.prepare(sql).all<{ id: string | null }>(this.scopeId);
+        for (const row of rows) {
+          if (typeof row.id === "string" && row.id.length > 0) ids.add(row.id);
+        }
+      } catch {
+        // An unmigrated or minimal fixture DB may lack optional derived tables.
+      }
+    };
+    // Single-pass linear scans (never correlated EXISTS / OR across two columns,
+    // which turns quadratic on 50k+ entity production scopes).
+    collect(`SELECT DISTINCT from_entity_id AS id FROM relations WHERE scope_id = ?`);
+    collect(`SELECT DISTINCT to_entity_id AS id FROM relations WHERE scope_id = ?`);
+    collect(
+      `SELECT DISTINCT subject_entity_id AS id FROM claim_facets
+       WHERE scope_id = ? AND subject_entity_id IS NOT NULL`,
+    );
+    collect(
+      `SELECT DISTINCT ea.entity_id AS id
+       FROM entity_aliases ea
+       JOIN entities e ON e.id = ea.entity_id
+       WHERE ea.scope_id = ? AND e.scope_id = ea.scope_id
+         AND ea.normalized_alias <> e.normalized_name`,
+    );
+    collect(
+      `SELECT entity_id AS id FROM subject_mentions
+       WHERE scope_id = ?
+       GROUP BY entity_id
+       HAVING COUNT(DISTINCT evidence_id) >= 2`,
+    );
     return ids;
   }
 
@@ -5549,33 +5565,40 @@ export class GraphEnrichmentWorker {
     const texts = rows.map((row) =>
       buildTripleText(row.from_name, row.predicate, row.to_name, row.description ?? undefined),
     );
-    const vectors = await embedTextsInParallel(embedder, texts, {
-      batchSize: 32,
-      concurrency: this.embedConcurrency,
-      signal: this.signal,
-    });
     const store = this.engine.enrichmentStore;
-    this.engine.db.transaction(() => {
-      for (let index = 0; index < rows.length; index += 1) {
-        const row = rows[index];
-        const text = texts[index];
-        const vector = vectors[index];
-        if (!row || text === undefined || !vector || vector.length === 0) continue;
-        store.upsertTripleVector({
-          relationId: row.id,
-          scopeId: this.scopeId,
-          fromEntityId: row.from_entity_id,
-          toEntityId: row.to_entity_id,
-          predicate: row.predicate,
-          tripleText: text,
-          sourceEvidenceIds: parseStringArray(row.source_evidence_ids_json, MAX_SOURCE_IDS),
-          embedderId: embedder.id,
-          dim: vector.length,
-          binary: uint32ToBytes(quantizeBinary(vector)),
-          float: float32ToBytes(vector),
-        });
-      }
-    });
+    const SLICE = 512;
+    for (let start = 0; start < rows.length; start += SLICE) {
+      if (this.cancelled()) break;
+      const rowSlice = rows.slice(start, start + SLICE);
+      const textSlice = texts.slice(start, start + SLICE);
+      const vectors = await embedTextsInParallel(embedder, textSlice, {
+        batchSize: 32,
+        concurrency: this.embedConcurrency,
+        signal: this.signal,
+      });
+      this.engine.db.transaction(() => {
+        for (let index = 0; index < rowSlice.length; index += 1) {
+          const row = rowSlice[index];
+          const text = textSlice[index];
+          const vector = vectors[index];
+          if (!row || text === undefined || !vector || vector.length === 0) continue;
+          store.upsertTripleVector({
+            relationId: row.id,
+            scopeId: this.scopeId,
+            fromEntityId: row.from_entity_id,
+            toEntityId: row.to_entity_id,
+            predicate: row.predicate,
+            tripleText: text,
+            sourceEvidenceIds: parseStringArray(row.source_evidence_ids_json, MAX_SOURCE_IDS),
+            embedderId: embedder.id,
+            dim: vector.length,
+            binary: uint32ToBytes(quantizeBinary(vector)),
+            float: float32ToBytes(vector),
+          });
+        }
+      });
+      await yieldEventLoop();
+    }
   }
 
   /**
