@@ -560,14 +560,14 @@ research? strict local latency?), then quote the measured tradeoff:
 Every move is a variable change and a background job; none of them re-uploads a document or
 drops a tombstone.
 
-**Is the upgrade worth it against what you already run?** The v1 → v2 comparative proof uses
-the same model identities on both sides, a frozen v1 build and a replaceable v2 snapshot: at
-`quick` scale v1's product path scores **53.15** and its best plain search **79.81** against
-v2 Tier A **74.41** → Tier D **87.08**, and the 60-query institutional benchmark goes
-**48.3% naive / 55.0% v1 → 95.0% v2 full**. v1 still wins BEIR `quick` by one rank on two of
-four queries; the published comparison prints that beside the four wins. The dedicated BEIR
-SciFact `standard` closure (**477 docs / 60 queries**) closes it: v2 Tier C **86.65** / Tier D
-**86.46** vs v1 `search` **82.80** — **+3.66 to +3.85 nDCG@10, +4.2 pp Recall@10** for v2.
+**Is the upgrade worth it against what you already run?** The comparison against v1 uses
+the same model identities on both sides, a frozen v1 build and a replaceable current snapshot: at
+`quick` scale v1's plain search scores **79.81** against Tier A **74.41** → Tier D **87.08**,
+and the 60-query institutional benchmark goes **48.3% naive / 55.0% v1 → 95.0% full**. v1 still
+wins BEIR `quick` by one rank on two of four queries; the published comparison prints that beside
+the four wins. The dedicated BEIR SciFact `standard` closure (**477 docs / 60 queries**) closes
+it: Tier C **86.65** / Tier D **86.46** vs v1 `search` **82.80** — **+3.66 to +3.85 nDCG@10,
++4.2 pp Recall@10**.
 Receipts: `evals/v1-comparison/`, page: **`/v1-vs-v2`**. Never mix a `standard` v2 row into the
 `quick` v1 baseline.
 

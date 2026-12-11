@@ -162,14 +162,13 @@ Full per-suite, per-hop, router and τ tables: `/cortex/SKILL.md` and
 
 ## Compared with v1
 
-The v1 → v2 comparison runs the **same model identities on both sides** (qwen3 embedder,
+The comparison against v1 runs the **same model identities on both sides** (qwen3 embedder,
 `local-rerank` cross-encoder, `local-agent` graph model), with a **frozen** v1 build and a
-**replaceable** v2 snapshot. At `quick` scale (206 documents, 28 tier-ladder queries) v1's
-product path scores **53.15** and its best plain search **79.81** against v2 Tier A
-**74.41** → Tier D **87.08**. On the 60-query bilingual institutional benchmark the pass rate
-goes naive **48.3%** → v1 **55.0%** → v2 full **95.0%**, and the accountability slices are the
-step change: implicit contradiction 0/10 → 10/10, poisoning 0–1/10 → 10/10, correct
-abstentions 0/5 → 5/5. v1 wins BEIR `quick` by one rank on two of four queries — the
+**replaceable** current snapshot. At `quick` scale (206 documents, 28 tier-ladder queries) v1's
+plain search arm scores **79.81** against Tier A **74.41** → Tier D **87.08** (`+7.27`). On the
+60-query bilingual institutional benchmark the pass rate goes naive **48.3%** → v1 **55.0%** →
+full **95.0%**, and the accountability slices are the step change: implicit contradiction
+0/10 → 10/10, poisoning 0/10 → 10/10, correct abstentions 0/5 → 5/5. v1 wins BEIR `quick` by one rank on two of four queries — the
 comparison prints that loss next to the four wins — but the dedicated BEIR SciFact `standard`
 closure (**477 docs / 60 queries**, same model identities) has v2 **86.65** (Tier C) and
 **86.46** (Tier D) against v1 `search` **82.80**: v2 wins **+3.66 to +3.85 nDCG@10** and

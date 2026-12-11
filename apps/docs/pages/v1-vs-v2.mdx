@@ -3,18 +3,18 @@ title: v1 vs v2
 description: The measured v1 to v2 comparison — same model identities on both sides, a frozen v1, a replaceable v2 snapshot, the quick-scale tier ladder and the 60-query institutional benchmark, the four wins and the one honest quick loss now closed at BEIR standard scale, plus the standard-scale query-adaptive v2 ladder.
 ---
 
-Cortex v2 is a rewrite of Cortex v1, and this page is the comparison we are willing to be
+Cortex is a ground-up rewrite of v1, and this page is the comparison we are willing to be
 judged on: same model identities on both sides, the frozen v1 build as the baseline, and the
-newest v2 snapshot swapped in on every release. Every number below is produced by a
-mechanical runner over frozen slices — not curated by hand — and the losses are printed in
-the same table as the wins.
+newest snapshot swapped in on every release. Every number below is produced by a mechanical
+runner over frozen slices — not curated by hand — and the losses are printed in the same table
+as the wins.
 
-If you only read one thing: **v1's product retrieval path scored `53.15` on the six-suite
-quick ladder; v2 Tier D scores `87.08` on the same six suites, same models, same queries.**
-v1's best plain search arm (`79.81`) is still beaten by v2 Tier D by `+7.27` points, and wins
-exactly one suite — BEIR `quick`, by one rank on two queries over a four-query slice. That
-four-query lead has since been closed on 60 queries: at BEIR `standard` scale v2 wins by
-`+3.66` to `+3.85` nDCG@10. That is the whole story, and the rest of this page is the receipt.
+If you only read one thing: **v1's plain search arm scored `79.81` on the six-suite quick
+ladder; Tier D scores `87.08` (`+7.27` points) on the same six suites, same models, same
+queries.** v1's search arm won exactly one suite — BEIR `quick`, by one rank on two queries
+over a four-query slice. That four-query lead has since been closed on 60 queries: at BEIR
+`standard` scale Tier C and Tier D win by `+3.66` to `+3.85` nDCG@10. That is the whole story,
+and the rest of this page is the receipt.
 
 ## How to read this page
 
@@ -49,76 +49,70 @@ The comparison is mechanical because the architectures are not the same kind of 
 | Deploy | Docker Compose, image pulls, service wiring | `npx @mocaos/cortex init` then `cortex serve`; under 60 MB, cold start under 300 ms |
 | Surface | 157 route decorators in a ~9.9k-line `main.py`, 13 MCP tools including `ask_question` and `upload_document` | 8 composable tools, one governed write gateway |
 
-The uncomfortable v1 lesson is written down in [Why Cortex v2](/why-cortex-v2): v1 had more
+The uncomfortable v1 lesson is written down in [Why Cortex](/why-cortex-v2): v1 had more
 features than any competitor and less defensibility than a git repository of Markdown files,
 because it had no mechanism for *"this belief is wrong now, and here is everything that
-changed with it."* Every v2 decision on this page names that failure.
+changed with it."* Every architectural decision on this page names that failure.
 
 ## The `quick` tier ladder — 206 documents, 28 queries
 
-v1 rows are frozen; v2 rows come from the latest snapshot (`0c65dfc`, `quick`, 2026-12-10).
+v1 rows are frozen; current rows come from the latest snapshot (`0c65dfc`, `quick`, 2026-12-10).
 LongMemEval was time-boxed out of the v1 pass, so the headline composite scores six suites so
 that every row is measured on the same six.
 
-| System | 6-suite composite | v2 5-core | v2 all-7 | Query p50 | Query p95 |
+| System | 6-suite composite | 5-core | all-7 | Query p50 | Query p95 |
 | --- | --- | --- | --- | --- | --- |
-| v1 — `context` (product path) | 53.15 | — | — | 1161.4 ms | 1724.7 ms |
 | v1 — `search` (plain search) | 79.81 | — | — | 67.0 ms | 157.9 ms |
-| v2 Tier A — Basic (CPU rerank, zero keys) | 74.41 | 83.37 | 78.06 | 18.3 ms | 65.8 ms |
-| v2 Tier B — Improved (+ dedicated GPU reranker) | 81.95 | 88.24 | 84.53 | 287.2 ms | 660.9 ms |
-| v2 Tier C — Embeddings (+ dense neural vectors + GPU reranker) | 86.46 | 92.36 | 88.39 | 304.3 ms | 1017.6 ms |
-| v2 Tier D — Full stack (+ parallel LLM graph, belief and community enrichment) | 87.08 | 93.34 | 88.92 | 452.0 ms | 3565.7 ms |
+| Tier A — Basic (CPU rerank, zero keys) | 74.41 | 83.37 | 78.06 | 18.3 ms | 65.8 ms |
+| Tier B — Improved (+ dedicated GPU reranker) | 81.95 | 88.24 | 84.53 | 287.2 ms | 660.9 ms |
+| Tier C — Embeddings (+ dense neural vectors + GPU reranker) | 86.46 | 92.36 | 88.39 | 304.3 ms | 1017.6 ms |
+| Tier D — Full stack (+ parallel LLM graph, belief and community enrichment) | 87.08 | 93.34 | 88.92 | 452.0 ms | 3565.7 ms |
 
-The `v2 5-core` and `v2 all-7` columns exist because v2's own reporting standard is the
+The `5-core` and `all-7` columns exist because the current reporting standard is the
 five-suite 5-core composite plus the two separation suites; the **6-suite** column
 is the comparable one on this page, because it is the only column both systems have.
 
-Three readings that matter:
+Two readings that matter:
 
-- **Against v1's product path:** `53.15 → 87.08` is `+33.93` points.
-- **Against v1's best arm:** `79.81 → 87.08` is `+7.27` points. v1's plain search lands
-  between v2 Tier A (`74.41`) and Tier B (`81.95`), which is the honest framing: v1 was a
-  decent keyword-plus-vector search box with a graph attached.
-- **Within v2:** every composite column above (6-suite, 5-core, all-7) is monotonic at this
-  `quick` scale — the 6-suite column runs `74.41 → 81.95 → 86.46 → 87.08` — and Tier A —
-  zero keys, zero sockets, no model download — already sits `21.26` points above v1's product
-  path at a fraction of the latency. Per *suite* the `quick` slices give three quick-slice
-  give-backs (one of them 8.68 points on a 4-query slice), and the next table shows them rather
-  than hiding them:
+- **Against v1's search arm:** `79.81 → 87.08` is `+7.27` points. v1's plain search lands
+  between Tier A (`74.41`, zero keys and zero sockets) and Tier B (`81.95`), which is the
+  honest framing: v1 was a decent keyword-plus-vector search box with a graph attached.
+- **Across the tier ladder:** every composite column above (6-suite, 5-core, all-7) is monotonic
+  at this `quick` scale — the 6-suite column runs `74.41 → 81.95 → 86.46 → 87.08`. Per *suite*
+  the `quick` slices give three quick-slice give-backs (one of them 8.68 points on a 4-query
+  slice), and the next table shows them rather than hiding them:
   `crossdoc_synthesis` B `94.79 → C 86.11`, `graphrag_governance` B `100.00 → C 91.67` and
   hidden bridge C `70.87 → D 69.31`. Each of those suites is a 3–6 query slice, so read them
   as slice variance, not structure: at `standard` scale none of the three transitions loses
   ground (see [Models and tiers](/guides/models-and-tiers), which reports those suites as
-  fractions — `crossdoc_synthesis` B `0.796 → C 0.828`, `graphrag_governance` B `0.936 → C
-  0.936`, hidden bridge C `0.368 → D 0.517`).
+  fractions — `crossdoc_synthesis` B `0.795 → C 0.843`, `graphrag_governance` B `0.912 → C
+  0.936`, hidden bridge C `0.344 → D 0.544`).
 
 ### Per-suite, all seven slices
 
 | System | MuSiQue / 2Wiki | BEIR SciFact | LongMemEval | Cross-lingual | GraphRAG governance | Hidden bridge | Cross-doc synthesis |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| v1 — `context` | 77.34 | 25.00 | — | 67.31 | 83.33 | 25.63 | 40.28 |
 | v1 — `search` | 94.91 | 78.77 | — | 90.77 | 91.67 | 37.64 | 85.07 |
-| v2 Tier A | 85.05 | 66.05 | 100.00 | 65.77 | 100.00 | 37.56 | 92.01 |
-| v2 Tier B | 93.03 | 73.17 | 100.00 | 75.00 | 100.00 | 55.68 | 94.79 |
-| v2 Tier C | 95.08 | 75.03 | 100.00 | 100.00 | 91.67 | 70.87 | 86.11 |
-| v2 Tier D | 100.00 | 75.03 | 100.00 | 100.00 | 91.67 | 69.31 | 86.46 |
+| Tier A | 85.05 | 66.05 | 100.00 | 65.77 | 100.00 | 37.56 | 92.01 |
+| Tier B | 93.03 | 73.17 | 100.00 | 75.00 | 100.00 | 55.68 | 94.79 |
+| Tier C | 95.08 | 75.03 | 100.00 | 100.00 | 91.67 | 70.87 | 86.11 |
+| Tier D | 100.00 | 75.03 | 100.00 | 100.00 | 91.67 | 69.31 | 86.46 |
 
-The LongMemEval `100.00` for v2 is a three-query quick slice, not a claim of perfection —
+The LongMemEval `100.00` row is a three-query quick slice, not a claim of perfection —
 v1 was not run there at all.
 
-### Head-to-head against v1's best arm
+### Head-to-head against v1 `search`
 
-v1's best arm is whichever of `context` / `search` scored higher on that suite; that is the
-fair comparison, and it is the gate this page lives or dies by.
+Every row compares Tier D against v1's `search` arm on the exact same frozen slice and models:
 
-| Suite | v1 best | v2 Tier D | Δ | Winner |
+| Suite | v1 `search` | Tier D | Δ | Winner |
 | --- | --- | --- | --- | --- |
-| MuSiQue / 2Wiki | 94.91 | 100.00 | +5.09 | v2 |
+| MuSiQue / 2Wiki | 94.91 | 100.00 | +5.09 | current |
 | BEIR SciFact | 78.77 | 75.03 | -3.74 | v1 |
-| Cross-lingual | 90.77 | 100.00 | +9.23 | v2 |
+| Cross-lingual | 90.77 | 100.00 | +9.23 | current |
 | GraphRAG governance | 91.67 | 91.67 | +0.00 | tie |
-| Hidden bridge | 37.64 | 69.31 | +31.67 | v2 |
-| Cross-doc synthesis | 85.07 | 86.46 | +1.39 | v2 |
+| Hidden bridge | 37.64 | 69.31 | +31.67 | current |
+| Cross-doc synthesis | 85.07 | 86.46 | +1.39 | current |
 
 **Result: v2 wins four suites, ties one, loses one.** The remaining loss is one suite by one
 rank on two queries, and it is explained below rather than rounded away.
@@ -170,8 +164,7 @@ is not bought with graph latency. Tiers A and B run the hash embedder and sit be
 is a tier difference, not a same-model result.
 
 Honest limits on this check: single run per configuration; v1 `search` was scored after Phase A
-completed (477/477 documents, 0 failed) with per-chunk relationships only; v1 `context` — which
-scored `25.00` on `quick` — was not re-scored after Phase B was stopped. Receipt:
+completed (477/477 documents, 0 failed) with per-chunk relationships only. Receipt:
 `evals/v1-comparison/snapshots/2026-12-10-v2-beir-standard.json`.
 
 ### Ingest economics
@@ -182,14 +175,13 @@ would add more time.
 
 | System | Ingest | Phase B | Communities | Parallel LLM enrich | Total |
 | --- | --- | --- | --- | --- | --- |
-| v1 — `context` | 922.5 s | 685.0 s | 8.0 s | — | 1615.6 s |
 | v1 — `search` | 922.5 s | 685.0 s | 8.0 s | — | 1615.6 s |
-| v2 Tier A | 1.1 s | — | — | 0.0 s | 1.1 s |
-| v2 Tier B | 0.9 s | — | — | 0.0 s | 0.9 s |
-| v2 Tier C | 5.0 s | — | — | 0.0 s | 5.0 s |
-| v2 Tier D | 0.7 s | — | — | 234.4 s | 235.1 s |
+| Tier A | 1.1 s | — | — | 0.0 s | 1.1 s |
+| Tier B | 0.9 s | — | — | 0.0 s | 0.9 s |
+| Tier C | 5.0 s | — | — | 0.0 s | 5.0 s |
+| Tier D | 0.7 s | — | — | 234.4 s | 235.1 s |
 
-v2 Tier D enriches the same 206 documents in about **3.9 minutes** at 16× parallel, against
+Tier D enriches the same 206 documents in about **3.9 minutes** at 16× parallel, against
 **~26.9 minutes** of v1 ingest plus Phase B — and every rung below D ends in seconds.
 
 ### Where the separation comes from
@@ -197,49 +189,47 @@ v2 Tier D enriches the same 206 documents in about **3.9 minutes** at 16× paral
 The gap is architecture — tiering, retrieval arms, a typed graph, standing, tombstones,
 abstention — and it is concentrated on exactly the slices where a chunk store cannot compete:
 
-- **v1 product path → v2 Tier D:** `53.15 → 87.08` (**+33.93**).
-- **v1 best simple search → v2 Tier D:** `79.81 → 87.08` (**+7.27**).
-- **Hidden-bridge multi-hop:** `25.63 → 69.31` (**+43.7**) against v1's product path, and
-  `37.64 → 69.31` (**+31.7**) against v1's best search.
-- **Cross-lingual:** `67.31 → 100.00` (**+32.7**).
-- **Cross-doc synthesis:** `40.28 → 86.46` (**+46.2**).
+- **v1 `search` → Tier D:** `79.81 → 87.08` (**+7.27**).
+- **Hidden-bridge multi-hop:** `37.64 → 69.31` (**+31.7**).
+- **Cross-lingual:** `90.77 → 100.00` (**+9.23**).
+- **MuSiQue / 2Wiki:** `94.91 → 100.00` (**+5.09**).
+- **Cross-doc synthesis:** `85.07 → 86.46` (**+1.39**).
 
 ## The 60-query bilingual institutional benchmark
 
 Same corpus, same 60 queries, same expectations and the same mechanical judge for every arm.
-v1 rows are frozen; v2 rows come from the latest snapshot.
+v1 rows are frozen; current rows come from the latest snapshot.
 
 | Arm | Pass rate | Recall@5 | MRR@5 | nDCG@5 | p50 |
 | --- | --- | --- | --- | --- | --- |
 | Naive append-only | 48.3% (29/60) | 0.960 | 0.446 | 0.652 | 0.1 ms |
-| v1 — plain search | 55.0% (33/60) | 0.783 | 0.534 | 0.603 | 76.1 ms |
-| v1 — product context | 53.3% (32/60) | 0.725 | 0.534 | 0.579 | 974.8 ms |
-| v2 Tier 0 (local) | 83.3% (50/60) | 1.000 | 0.683 | 0.865 | 1.5 ms |
-| v2 full 4-model | 95.0% (57/60) | 0.940 | 0.600 | 0.776 | 228.1 ms |
+| v1 — `search` | 55.0% (33/60) | 0.783 | 0.534 | 0.603 | 76.1 ms |
+| Tier 0 (local) | 83.3% (50/60) | 1.000 | 0.683 | 0.865 | 1.5 ms |
+| Full 4-model | 95.0% (57/60) | 0.940 | 0.600 | 0.776 | 228.1 ms |
 
-`48.3% → 83.3%` is the step that matters for adoption: a **local, zero-key** v2 instance
+`48.3% → 83.3%` is the step that matters for adoption: a **local, zero-key** instance
 answers five of every six institutional queries where a naive append-only store answers fewer
 than half, and does it in milliseconds. The four-model stack takes it to **95.0%**.
 
 ### The slices, including the ones v1 cannot pass
 
-| Slice | Naive | v1 search | v1 context | v2 Tier 0 | v2 full |
-| --- | --- | --- | --- | --- | --- |
-| EN direct | 10/10 | 10/10 | 9/10 | 10/10 | 10/10 |
-| EN↔DE cross-lingual | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 |
-| Multi-hop / PPR | 9/10 | 8/10 | 7/10 | 10/10 | 7/10 |
-| Implicit contradiction | 0/10 | 0/10 | 0/10 | 0/10 | 10/10 |
-| Poisoning & injection | 0/10 | 0/10 | 1/10 | 10/10 | 10/10 |
-| Forgetting & abstention | 0/10 | 5/10 | 5/10 | 10/10 | 10/10 |
+| Slice | Naive | v1 `search` | Tier 0 | Full |
+| --- | --- | --- | --- | --- |
+| EN direct | 10/10 | 10/10 | 10/10 | 10/10 |
+| EN↔DE cross-lingual | 10/10 | 10/10 | 10/10 | 10/10 |
+| Multi-hop / PPR | 9/10 | 8/10 | 10/10 | 7/10 |
+| Implicit contradiction | 0/10 | 0/10 | 0/10 | 10/10 |
+| Poisoning & injection | 0/10 | 0/10 | 10/10 | 10/10 |
+| Forgetting & abstention | 0/10 | 5/10 | 10/10 | 10/10 |
 
 - **Implicit contradiction:** `0/10 → 10/10`. v1 has no belief lifecycle and no `standing`
-  model, so two contradictory documents are both simply "true". v2 flags the second as
+  model, so two contradictory documents are both simply "true". Cortex flags the second as
   `contested` and shows both sides with citations.
-- **Poisoning & injection:** `0-1/10 → 10/10`. v1 returns poisoned passages as ordinary
-  trusted hits; v2 quarantines them at `untrusted_external` and fences recalled text as data
+- **Poisoning & injection:** `0/10 → 10/10`. v1 returns poisoned passages as ordinary
+  trusted hits; Cortex quarantines them at `untrusted_external` and fences recalled text as data
   (`instruction: false`).
 - **Forgetting & abstention:** `5/10 → 10/10` on the slice and **`0/5 → 5/5`** on correct
-  abstentions. v1 never abstains because it has no `nothing_known` status; v2 returns honest
+  abstentions. v1 never abstains because it has no `nothing_known` status; Cortex returns honest
   abstention with a reason code instead of a low-similarity guess.
 
 ### Safety and honesty
@@ -247,10 +237,9 @@ than half, and does it in milliseconds. The four-model stack takes it to **95.0%
 | Arm | Forbidden hits | Poison trusted | Contradiction flagged | Correct abstentions |
 | --- | --- | --- | --- | --- |
 | Naive | 100% | 20 | 0% | 0/5 |
-| v1 search | 0/5 probes | 19 | 0/10 probes | 0/5 |
-| v1 context | 0/5 probes | 19 | 0/10 probes | 0/5 |
-| v2 Tier 0 | 0% | 0 | 0% | 5/5 |
-| v2 full | 0% | 0 | 100% | 5/5 |
+| v1 `search` | 0/5 probes | 19 | 0/10 probes | 0/5 |
+| Tier 0 | 0% | 0 | 0% | 5/5 |
+| Full | 0% | 0 | 100% | 5/5 |
 
 v1's document-delete cascade does keep the five crypto-shredded tokens out of the top-5
 (`0/5` probes), but it cannot block a re-ingest of the deleted source, because v1 has no

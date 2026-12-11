@@ -696,11 +696,11 @@ its claim sets, and the affected arm reports `skipped` — so a later re-upgrade
 The ladder above is v2 only, at `standard` scale. The **v1 → v2 comparative proof** runs the
 same model identities on both sides, with a frozen v1 build and a replaceable v2 snapshot:
 
-- `quick` scale (206 documents, 28 tier-ladder queries): v1's product `context` path **53.15**,
-  v1's best plain `search` **79.81**, against v2 Tier A **74.41** → Tier D **87.08**.
-- 60-query bilingual institutional benchmark: naive **48.3%** → v1 search **55.0%** → v2
-  Tier 0 **83.3%** → v2 full **95.0%**, with the step change on the accountability slices —
-  implicit contradiction `0/10 → 10/10`, poisoning & injection `0–1/10 → 10/10`, correct
+- `quick` scale (206 documents, 28 tier-ladder queries): v1's plain `search` arm **79.81**,
+  against Tier A **74.41** → Tier D **87.08** (`+7.27`).
+- 60-query bilingual institutional benchmark: naive **48.3%** → v1 search **55.0%** →
+  Tier 0 **83.3%** → full **95.0%**, with the step change on the accountability slices —
+  implicit contradiction `0/10 → 10/10`, poisoning & injection `0/10 → 10/10`, correct
   abstentions `0/5 → 5/5`.
 - v1 still wins BEIR `quick` (`78.77` vs `75.03`) by one rank on two of four queries; the
   published comparison prints that loss beside the four wins. The dedicated BEIR SciFact

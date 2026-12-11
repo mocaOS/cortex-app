@@ -18,7 +18,7 @@ const config: ZudokuConfig = {
     },
   },
   metadata: {
-    title: "Cortex v2 Docs",
+    title: "Cortex Docs",
     description: "Accountable institutional knowledge graph for agent swarms",
     favicon: "/favicon.svg",
     keywords: ["cortex", "MCP", "knowledge graph", "provenance", "agents"],
@@ -60,7 +60,7 @@ const config: ZudokuConfig = {
       llmsTxt: true,
       llmsTxtFull: true,
       includeProtected: false,
-      title: "Cortex v2",
+      title: "Cortex",
       description: "Accountable institutional knowledge graph",
     },
   },

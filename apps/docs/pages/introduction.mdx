@@ -1,14 +1,11 @@
 ---
 title: Introduction
-description: Cortex v2 is an accountable institutional knowledge graph for agent swarms — signed evidence, explicit standing, cascading correction.
+description: Cortex is an accountable institutional knowledge graph for agent swarms — signed evidence, explicit standing, cascading correction.
 ---
 
-<picture>
-  <source srcSet="/banner-dark.svg" media="(prefers-color-scheme: dark)" />
-  <img src="/banner.svg" alt="Cortex v2 — accountable institutional knowledge graph" width="757" height="270" />
-</picture>
+<img src="/banner.jpg" alt="Cortex — accountable institutional knowledge graph" />
 
-**Cortex v2 is the memory an organization can check: every belief traces to signed, immutable evidence, every acceptance names the principal and the policy that allowed it, and every correction cascades deterministically through every derived artifact and every shared copy — offline, in milliseconds.**
+**Cortex is the memory an organization can check: every belief traces to signed, immutable evidence, every acceptance names the principal and the policy that allowed it, and every correction cascades deterministically through every derived artifact and every shared copy — offline, in milliseconds.**
 
 Most memory layers store what an agent said. Cortex stores what an organization is willing to stand behind: an Ed25519-signed evidence record underneath every belief, a six-state standing, a named human behind every org-level acceptance, and a deletion path that provably reaches every summary, vector, edge, replica and projection derived from it.
 
@@ -30,7 +27,7 @@ There is no Docker, no Neo4j, no mandatory server-side model and no API key on l
 
 ## Self-hosted, open source, and only as heavy as what you enable
 
-Cortex v2 is pure open-source, self-hosted infrastructure: no hosted control plane, no
+Cortex is pure open-source, self-hosted infrastructure: no hosted control plane, no
 multi-tenant billing, no telemetry. The baseline is one Bun/Node process over one embedded
 SQLite file — Tier A, zero API keys, zero mandatory external services, zero added
 dependencies.
@@ -180,7 +177,7 @@ The scope is as deliberate as the feature list.
 
 ## Where to go next
 
-- [Why Cortex v2 exists](/why-cortex-v2) — the v1 post-mortem and the eight-element wedge, stated so it can be attacked.
+- [Why Cortex exists](/why-cortex-v2) — the v1 post-mortem and the eight-element wedge, stated so it can be attacked.
 - [v1 vs v2](/v1-vs-v2) — the measured comparison: same model identities on both sides, the frozen v1 baseline, the four wins, and the one `quick`-slice loss now closed on 60 queries at BEIR `standard` scale — v2 `86.65` (Tier C) and `86.46` (Tier D) against v1 `search` `82.80`.
 - [Quickstart](/quickstart) — evidence in, cited beliefs out, in four commands.
 - [The record model](/concepts/record-model) — what persists, and what is merely rebuildable.
