@@ -40,11 +40,91 @@
 import { normalizeValueText, sha256Hex } from "./crypto.ts";
 import { WriteGateway } from "./gateway.ts";
 import { bindParams, type DatabaseHandle } from "./sqlite.ts";
+import { isRetrievalStopword } from "./stopwords.ts";
 
 const ENTITY_DESCRIPTION_LIMIT = 600;
 const RELATION_DESCRIPTION_LIMIT = 600;
 const MAX_ALIASES = 16;
 const MAX_SOURCE_EVIDENCE_IDS = 200;
+/**
+ * Shortest normalized surface the bridge-entity index keeps (Wave 37, W37-1).
+ * A two-character surface is a function word far more often than a name.
+ */
+const MIN_BRIDGE_SURFACE_CHARS = 3;
+/**
+ * Bare number words. A quantifier sentence ("two documents") leaves a mention
+ * whose surface is the number word; live inspection of a Wave 35 snapshot found
+ * `auto:two` (df = 5) indexed as a bridge. `one` already sits in the shared
+ * retrieval stopword list; the rest are the same kind of non-name and stay local
+ * so that list keeps its single review point for retrieval vocabulary. English
+ * and German cardinals are both covered because the mention index is bilingual.
+ */
+const BRIDGE_NUMBER_WORDS: ReadonlySet<string> = new Set([
+  // English
+  "zero",
+  "two",
+  "three",
+  "four",
+  "five",
+  "six",
+  "seven",
+  "eight",
+  "nine",
+  "ten",
+  "eleven",
+  "twelve",
+  "thirteen",
+  "fourteen",
+  "fifteen",
+  "sixteen",
+  "seventeen",
+  "eighteen",
+  "nineteen",
+  "twenty",
+  "thirty",
+  "forty",
+  "fifty",
+  "sixty",
+  "seventy",
+  "eighty",
+  "ninety",
+  "hundred",
+  "thousand",
+  "million",
+  "billion",
+  "trillion",
+  "dozen",
+  // German
+  "eins",
+  "zwei",
+  "drei",
+  "vier",
+  "fünf",
+  "sechs",
+  "sieben",
+  "acht",
+  "neun",
+  "zehn",
+  "elf",
+  "zwölf",
+  "zwanzig",
+  "dreißig",
+  "hundert",
+  "tausend",
+]);
+
+/**
+ * True when a normalized mention surface is junk rather than a bridge entity
+ * name: too short, carrying no letter at all (a pure number/punctuation surface
+ * is a join key), a bilingual retrieval stopword, or a bare number word.
+ */
+function isBridgeJunkSurface(normalized: string): boolean {
+  if (normalized.length < MIN_BRIDGE_SURFACE_CHARS) return true;
+  if (!/\p{L}/u.test(normalized)) return true;
+  if (isRetrievalStopword(normalized)) return true;
+  return BRIDGE_NUMBER_WORDS.has(normalized);
+}
+
 const DEFAULT_SUMMARY_LIMIT = 200;
 const DEFAULT_TRACE_LIMIT = 200;
 /**
@@ -2550,6 +2630,21 @@ export class EnrichmentStore {
    * a hub the caller's `maxDf` cuts. `primary`/`explicit` mentions are the
    * default because an incidental mention of a common word is not a bridge
    * signal.
+   *
+   * Wave 37 (W37-1): junk surfaces — shorter than three characters, letterless,
+   * a bilingual retrieval stopword or a bare number word — are filtered out
+   * before the `limit` cap, so a stopword mention can never be grounded as a
+   * bridge entity.
+   *
+   * The cap stays a bound on the *scan*, not only on the answer: the SQL layer
+   * keeps `Math.max(4·limit, 2_000)` ordered rows and the junk filter plus the
+   * caller's `limit` are applied to that oversample in JavaScript. The fourfold
+   * oversample leaves room for rejected surfaces (a huge scope's `df = 1` band
+   * is mostly unique names, and a stopword row can outrank a real bridge), while
+   * `2_000` is the floor a small `limit` never drops below. Without it a
+   * `68k`-chunk scope would materialize hundreds of thousands of `df = 1`
+   * groups per recall; with it, memory stays bounded and the answer is exact
+   * whenever the rejected share of the top oversample is under `75%`.
    */
   listBridgeEntityIndex(
     scopeId: string,
@@ -2573,7 +2668,26 @@ export class EnrichmentStore {
       SUBJECT_MENTION_CLASSES.includes(value),
     );
     if (classFilter.length === 0) return [];
-    return this.all<{
+    /**
+     * Bounded oversample: the SQL scan keeps `Math.max(4·limit, 2_000)` ordered
+     * groups so a huge `df = 1` band is never materialized in memory, and the
+     * junk filter below still runs before the caller's `limit` is applied.
+     */
+    const sqlLimit = Math.max(limit * 4, 2_000);
+    /**
+     * Wave 37 (W37-1) — junk surfaces never reach the bridge index.
+     *
+     * Live SQLite inspection of Wave 35 snapshots found `subject_mentions`
+     * carrying stopword entities (`auto:the`, df 132; `auto:two`, df 5, `"a"`
+     * with df 3) inside this reader, so a grounded bridge name could be a
+     * function word. {@link isBridgeJunkSurface} rejects them: a surface is a
+     * bridge candidate only when it is at least three characters, carries a
+     * letter, is not a bilingual retrieval stopword and is not a bare number
+     * word. The structural length test runs in SQL; the rest runs here, and the
+     * caller's `limit` is applied *after* the filter so a rejected row never
+     * consumes a slot.
+     */
+    const rows = this.all<{
       entity_id: string;
       normalized_surface: string;
       surface: string;
@@ -2586,18 +2700,23 @@ export class EnrichmentStore {
          FROM subject_mentions
         WHERE scope_id = ?
           AND mention_class IN (${placeholders(classFilter.length)})
+          AND length(normalized_surface) >= ?
         GROUP BY entity_id, normalized_surface
        HAVING COUNT(DISTINCT evidence_id) BETWEEN ? AND ?
         ORDER BY COUNT(DISTINCT evidence_id) DESC, entity_id ASC, normalized_surface ASC
         LIMIT ?`,
-      [scope, ...classFilter, minDf, maxDf, limit],
-    ).map((row) => ({
-      entityId: row.entity_id,
-      normalizedSurface: row.normalized_surface,
-      documentFrequency: Number(row.document_frequency),
-      mentionCount: Number(row.mention_count),
-      surface: row.surface,
-    }));
+      [scope, ...classFilter, MIN_BRIDGE_SURFACE_CHARS, minDf, maxDf, sqlLimit],
+    );
+    return rows
+      .filter((row) => !isBridgeJunkSurface(row.normalized_surface))
+      .slice(0, limit)
+      .map((row) => ({
+        entityId: row.entity_id,
+        normalizedSurface: row.normalized_surface,
+        documentFrequency: Number(row.document_frequency),
+        mentionCount: Number(row.mention_count),
+        surface: row.surface,
+      }));
   }
 
   // ---- wave 35 join-key index (W35-J3) ----

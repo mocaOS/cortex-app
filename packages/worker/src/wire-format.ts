@@ -71,13 +71,13 @@ const MIN_WIRE_NAME_CHARS = 3;
  */
 export const EXTRACTION_WIRE_PREAMBLE = [
   "cortex/extract-wire@1 — answer in indexed wire form: exactly one JSON object, no prose.",
-  'Shape: {"v":1,"e":[["N1","Exact Name","Type",["alias"],[0,2]]],"t":[["E1","E2","PREDICATE",0]],"c":[["E1","attribute","one-sentence content","chunk"]]}',
+  'Shape: {"v":1,"e":[["N1","Exact Name","Type",["alias"],[0,2]]],"t":[["E1","E2","PREDICATE",0]],"c":[["E1","attribute","one-sentence content","exact verbatim quote from chunk",0]]}',
   'e: only entities this pack has not indexed yet — "N1", "N2", … counting up from 1, at most 16. Never redefine an E-ref.',
   "t: relations — the two endpoints are E-refs or N-refs, then a predicate from the closed Cortex relation schema, then the 0-based chunk index.",
-  'c: claims — subject ref, then the attribute after "#", then the content, then the 0-based chunk index.',
-  'A 5-slot claim adds the quote before the index: ["E1","attribute","content","exact verbatim quote","chunk"].',
-  "Prefer the compact 4-slot claim whenever the content appears verbatim in the chunk; use the 5-slot form only when the content paraphrases the quote.",
-  "The quote is copied character-for-character from that chunk. A 4-slot claim is filled in only when its content appears verbatim in the cited chunk, otherwise the claim is dropped.",
+  'c: claims — subject ref, then the attribute after "#", then the content, then the exact verbatim quote, then the 0-based chunk index.',
+  'Always write the 5-slot claim ["E1","attribute","claim text","exact verbatim quote from chunk",chunk].',
+  "The quote is copied character-for-character from that chunk, so the claim text may paraphrase while the quote stays exact; never drop the quote.",
+  "A 4-slot claim without a quote is still accepted, but only when its content appears verbatim in the cited chunk — otherwise the claim is dropped.",
   'The chunk slot accepts the plain index: 0 or "0", never a name. In a one-chunk pack the index may be omitted.',
   "Use the lowest ref number that fits, never invent a ref, an index or a value, and omit what the evidence does not state.",
 ].join("\n");

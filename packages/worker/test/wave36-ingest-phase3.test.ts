@@ -11,7 +11,8 @@
  *  2. **No failed chunk from a wire rejection.** A single-chunk answer that
  *     cannot be bisected retries once in the legacy JSON form, so
  *     `failedChunks` stays `0` (`graphComplete` reaches 100%).
- *  3. **L1 coherent packs.** Ten coherent cross-document chunks per call.
+ *  3. **L1 coherent packs.** Ten coherent cross-document chunks per call when a
+ *     caller opts in (`maxCrossDocChunks: 10`); the Wave 37 default is four.
  *  4. **L7 content-proportional output budget.** The 1-argument budget is
  *     unchanged; a long window asks for a budget that scales with its content.
  *  5. **Entity vectors before resolution.** A constant embedder makes two
@@ -315,11 +316,17 @@ describe("Wave 36 — wire-shape tolerance", () => {
     expect(claims).toHaveLength(2);
   });
 
-  test("the preamble keeps its constants and defaults to the 4-slot claim", () => {
+  test("the preamble keeps its constants and defaults to the 5-slot claim", () => {
     expect(EXTRACTION_WIRE_PREAMBLE.startsWith("cortex/extract-wire@1")).toBe(true);
     expect(EXTRACTION_WIRE_PREAMBLE).not.toContain('source="');
     expect(EXTRACTION_WIRE_PREAMBLE).not.toContain("<<<CORTEX_CHUNK");
-    expect(EXTRACTION_WIRE_PREAMBLE).toContain("Prefer the compact 4-slot claim");
+    // Wave 37 W37-1: the 5-slot tuple with the verbatim quote is the default
+    // instruction again; the quote-omitting 4-slot form stays supported by the
+    // decoder but is no longer preferred (it cost 424 dropped quotes live).
+    expect(EXTRACTION_WIRE_PREAMBLE).toContain(
+      '["E1","attribute","claim text","exact verbatim quote from chunk",chunk]',
+    );
+    expect(EXTRACTION_WIRE_PREAMBLE).not.toContain("Prefer the compact 4-slot claim");
   });
 });
 
@@ -390,21 +397,32 @@ function shortDoc(index: number): string {
 }
 
 describe("Wave 36 — coherent packs and content-proportional budget", () => {
-  test("clusterCoherentChunks defaults to ten coherent documents per pack", () => {
+  test("clusterCoherentChunks defaults to four coherent documents; ten is explicit", () => {
     const docs = Array.from({ length: 25 }, (_, index) => ({
       id: `doc-${index}`,
       content: shortDoc(index),
     }));
+    // Wave 37 W37-1: ten documents per pack diluted extraction attention
+    // (-44% typed relations, -40% beliefs), so the default is the four-document
+    // Wave 34 width again: 25 short documents form seven packs of four.
     const packs = clusterCoherentChunks(docs);
-    expect(packs.map((pack) => pack.length)).toEqual([10, 10, 5]);
+    expect(packs.map((pack) => pack.length)).toEqual([4, 4, 4, 4, 4, 4, 1]);
     expect(packs.flat()).toHaveLength(25);
     for (const pack of packs) {
+      expect(pack.length).toBeLessThanOrEqual(4);
+      expect(pack.reduce((sum, doc) => sum + doc.content.length, 0)).toBeLessThanOrEqual(7_500);
+    }
+    // An explicit ten-document pack stays supported (the ceiling is 12).
+    const widePacks = clusterCoherentChunks(docs, { maxPerPack: 10 });
+    expect(widePacks.map((pack) => pack.length)).toEqual([10, 10, 5]);
+    expect(widePacks.flat()).toHaveLength(25);
+    for (const pack of widePacks) {
       expect(pack.length).toBeLessThanOrEqual(10);
-      expect(pack.reduce((sum, doc) => sum + doc.content.length, 0)).toBeLessThanOrEqual(11_000);
+      expect(pack.reduce((sum, doc) => sum + doc.content.length, 0)).toBeLessThanOrEqual(7_500);
     }
   });
 
-  test("ten one-chunk documents share one extraction call", async () => {
+  test("ten one-chunk documents share one extraction call when the caller opts in", async () => {
     const { engine, human, agent, scopeId } = setup();
     for (let index = 0; index < 10; index += 1) {
       await engine.recordEvidence(
@@ -424,6 +442,9 @@ describe("Wave 36 — coherent packs and content-proportional budget", () => {
       scopeId,
       concurrency: 1,
       minCommunitySize: 50,
+      // The default is four documents since Wave 37; a ten-document pack is an
+      // explicit opt-in.
+      maxCrossDocChunks: 10,
     }).run();
 
     const extraction = llm.calls.filter(

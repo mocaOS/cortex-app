@@ -23,7 +23,8 @@
  *     both directions of every link it touched, and `clearAdditiveIndices`
  *     empties the index for a rebuild.
  *  6. **Track 35-4 readers.** `listBridgeEntityIndex` groups `subject_mentions`
- *     by `(entity, surface)` with a document-frequency window, and
+ *     by `(entity, surface)` with a document-frequency window and drops
+ *     stopword/sub-3-char junk surfaces before its cap, and
  *     `listDeterministicContextTargets` / `ensureDeterministicContext(s)` let
  *     ingest skip evidence that already carries a context.
  */
@@ -507,6 +508,98 @@ describe("Wave 35 — additive store readers for Track 35-4", () => {
     expect(store.listBridgeEntityIndex(scopeId, { minDf: 1, maxDf: 1 })).toHaveLength(1);
     // An incidental mention is not counted by default.
     expect(store.listBridgeEntityIndex(scopeId, { classes: ["incidental"] })).toHaveLength(0);
+
+    engine.close();
+  }, 30_000);
+
+  test("listBridgeEntityIndex drops stopword and sub-3-char surfaces before the cap", async () => {
+    const { engine, scopeId, evidenceIds } = await fixture([
+      "Kosovo and Aleksandar Petrović discuss the two sites in Montmorency County.",
+      "Montmorency County and Kosovo share the report Aleksandar Petrović wrote on two sites.",
+      "Aleksandar Petrović filed the Kosovo report, and the two sites stay in Montmorency County.",
+    ]);
+    const store = engine.enrichmentStore;
+    const mention = (surface: string, entityId: string) => ({
+      sentenceIndex: 0,
+      startOffset: 0,
+      endOffset: surface.length,
+      entityId,
+      surface,
+      normalizedSurface: surface.toLowerCase(),
+      mentionClass: "primary" as const,
+      sentenceText: `${surface} …`,
+    });
+    // Wave 37 W37-1: the same df = 3 carries real entity bridges *and* the
+    // function words a live Wave 35 snapshot had indexed (`auto:the` df 132,
+    // `auto:two` df 5, `"a"` df 3).
+    for (const evidenceId of evidenceIds) {
+      store.upsertSubjectMentions(scopeId, evidenceId, [
+        mention("Kosovo", "ent_kosovo"),
+        mention("Aleksandar Petrović", "ent_aleksandar"),
+        mention("Montmorency County", "ent_montmorency"),
+        mention("the", "auto:the"),
+        mention("two", "auto:two"),
+        mention("a", "auto:a"),
+      ]);
+    }
+
+    const rows = store.listBridgeEntityIndex(scopeId, { minDf: 1, maxDf: 10 });
+    expect(rows.map((row) => row.normalizedSurface)).toEqual([
+      "aleksandar petrović",
+      "kosovo",
+      "montmorency county",
+    ]);
+    expect(rows.map((row) => row.documentFrequency)).toEqual([3, 3, 3]);
+    // The junk never occupies a slot: the cap applies to the filtered set.
+    expect(store.listBridgeEntityIndex(scopeId, { minDf: 1, maxDf: 10, limit: 2 })).toHaveLength(2);
+    // A wider band still finds no junk surface at any frequency.
+    for (const row of store.listBridgeEntityIndex(scopeId, { minDf: 1, maxDf: 500 })) {
+      expect(["the", "two", "a"]).not.toContain(row.normalizedSurface);
+    }
+
+    engine.close();
+  }, 30_000);
+
+  test("a high-df stopword never crowds a real bridge out of the limit", async () => {
+    const { engine, scopeId, evidenceIds } = await fixture([
+      "Kosovo and the two delegations met.",
+      "The two delegations met again.",
+      "The two delegations signed in Pristina.",
+      "The two delegations reviewed the annex.",
+      "The two delegations closed the session.",
+    ]);
+    const store = engine.enrichmentStore;
+    const mention = (surface: string, entityId: string) => ({
+      sentenceIndex: 0,
+      startOffset: 0,
+      endOffset: surface.length,
+      entityId,
+      surface,
+      normalizedSurface: surface.toLowerCase(),
+      mentionClass: "primary" as const,
+      sentenceText: `${surface} …`,
+    });
+    for (const evidenceId of evidenceIds) {
+      store.upsertSubjectMentions(scopeId, evidenceId, [
+        mention("the", "auto:the"),
+        mention("two", "auto:two"),
+      ]);
+    }
+    const first = evidenceIds[0];
+    if (first === undefined) throw new Error("fixture");
+    store.upsertSubjectMentions(scopeId, first, [mention("Kosovo", "ent_kosovo")]);
+
+    // `the` (df = 5) and `two` (df = 3) outrank the real df = 1 bridge, yet the
+    // filter runs before the caller's limit, so the single slot is Kosovo.
+    expect(store.listBridgeEntityIndex(scopeId, { minDf: 1, maxDf: 10, limit: 1 })).toEqual([
+      {
+        entityId: "ent_kosovo",
+        normalizedSurface: "kosovo",
+        documentFrequency: 1,
+        mentionCount: 1,
+        surface: "Kosovo",
+      },
+    ]);
 
     engine.close();
   }, 30_000);

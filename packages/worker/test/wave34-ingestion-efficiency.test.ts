@@ -501,7 +501,7 @@ describe("Wave 34 — coherent cross-document packing", () => {
     return text;
   }
 
-  test("clusterCoherentChunks packs at most ten coherent documents per pack", () => {
+  test("clusterCoherentChunks packs at most four coherent documents per pack", () => {
     // Interleaved input order: cohesion, not adjacency, must decide the packs.
     const chunks: Array<{ id: string; content: string; topic: number }> = [];
     for (let docIndex = 0; docIndex < 4; docIndex += 1) {
@@ -514,30 +514,33 @@ describe("Wave 34 — coherent cross-document packing", () => {
       }
     }
 
-    // Wave 36 L1: the default pack is ten *coherent* documents (twelve short
-    // documents cost 10 + 2 calls instead of 4 + 4 + 4), and the pack still
-    // seeds on one topic and keeps its documents together.
+    // Wave 37 W37-1: the default pack is four *coherent* documents, so twelve
+    // short documents form three single-topic packs. Ten documents per call
+    // diluted extraction attention (-44% typed relations, -40% beliefs), so the
+    // default stays at the Wave 34 width.
     const packs = clusterCoherentChunks(chunks);
-    expect(packs).toHaveLength(2);
+    expect(packs).toHaveLength(3);
     for (const pack of packs) {
-      expect(pack.length).toBeLessThanOrEqual(10);
-    }
-    expect(packs[0]?.slice(0, 4).map((chunk) => chunk.topic)).toEqual([0, 0, 0, 0]);
-
-    // A caller can still pin the Wave 34 four-document shape explicitly, and
-    // that shape stays topic-homogeneous.
-    const fourPacks = clusterCoherentChunks(chunks, { maxPerPack: 4 });
-    expect(fourPacks).toHaveLength(3);
-    for (const pack of fourPacks) {
       expect(pack.length).toBeLessThanOrEqual(4);
+      expect(pack).toHaveLength(4);
       const topics = new Set(pack.map((chunk) => chunk.topic));
       expect(topics.size).toBe(1);
     }
+    expect(packs[0]?.map((chunk) => chunk.topic)).toEqual([0, 0, 0, 0]);
+
+    // A wider pack is the caller's explicit choice, never the default, and it
+    // still seeds on one topic and keeps its documents together.
+    const widePacks = clusterCoherentChunks(chunks, { maxPerPack: 10 });
+    expect(widePacks).toHaveLength(2);
+    for (const pack of widePacks) {
+      expect(pack.length).toBeLessThanOrEqual(10);
+    }
+    expect(widePacks[0]?.slice(0, 4).map((chunk) => chunk.topic)).toEqual([0, 0, 0, 0]);
     // Deterministic: the same input yields the same packs.
     expect(clusterCoherentChunks(chunks)).toEqual(packs);
   });
 
-  test("a 12-document corpus packs into two coherent calls, not one random one", async () => {
+  test("a 12-document corpus packs into three coherent four-document calls", async () => {
     const { engine, human, agent, scopeId } = setup();
     for (let docIndex = 0; docIndex < 4; docIndex += 1) {
       for (let topicIndex = 0; topicIndex < 3; topicIndex += 1) {
@@ -564,37 +567,29 @@ describe("Wave 34 — coherent cross-document packing", () => {
     const extraction = llm.calls.filter(
       (call) => call.systemPrompt !== COMMUNITY_SUMMARY_SYSTEM_PROMPT,
     );
-    // Wave 36 L1: ten coherent documents per call, so twelve one-chunk
-    // documents cost two calls (10 + 2) instead of three (4 + 4 + 4).
-    expect(extraction).toHaveLength(2);
+    // Wave 37 W37-1: four coherent documents per call, so twelve one-chunk
+    // documents cost three calls (4 + 4 + 4), each one topic-homogeneous.
+    expect(extraction).toHaveLength(3);
     let packed = 0;
     for (const call of extraction) {
       const chunks = fencedChunks(call.userPrompt);
       packed += chunks.length;
-      expect(chunks.length).toBeGreaterThan(0);
-      expect(chunks.length).toBeLessThanOrEqual(10);
+      expect(chunks).toHaveLength(4);
       expect(call.userPrompt).toContain("source: (multiple documents)");
+      const packTopics = new Set<string | undefined>();
       for (const chunk of chunks) {
-        expect(
-          TOPICS.find((topic) => chunk.text.startsWith(`${topic} runbook`)),
-        ).toBeDefined();
+        const topic = TOPICS.find((candidate) => chunk.text.startsWith(`${candidate} runbook`));
+        expect(topic).toBeDefined();
+        packTopics.add(topic);
       }
+      // Coherence: one call carries one topic's four documents, never a mix.
+      expect(packTopics.size).toBe(1);
       // The pack stays inside the cross-document character ceiling.
       expect(chunks.reduce((sum, chunk) => sum + chunk.text.length, 0)).toBeLessThanOrEqual(
-        11_000,
+        7_500,
       );
     }
     expect(packed).toBe(12);
-    // Coherence: the pack seeds on one topic and keeps its four documents
-    // together instead of mixing a random document into the window.
-    const firstChunks = fencedChunks(extraction[0]?.userPrompt ?? "");
-    const firstTopic = TOPICS.find((topic) =>
-      firstChunks[0]?.text.startsWith(`${topic} runbook`),
-    );
-    expect(firstTopic).toBeDefined();
-    for (const chunk of firstChunks.slice(0, 4)) {
-      expect(chunk.text.startsWith(`${firstTopic} runbook`)).toBe(true);
-    }
     expect(result.processedChunks).toBe(12);
     expect(result.failedChunks).toBe(0);
   }, 30_000);

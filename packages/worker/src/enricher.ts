@@ -101,8 +101,9 @@
  *    scaffold and strips a duplicated `<subject>#` attribute prefix. A
  *    single-chunk wire rejection retries once in the legacy JSON form before a
  *    chunk is ever booked failed, so `graphComplete` stays 100%.
- *  - **L1 coherent packs.** Ten coherent cross-document chunks / 11,000 chars
- *    per call (from four / 7,500), still clustered by shared Auto-KG entities.
+ *  - **L1 coherent packs.** Four coherent cross-document chunks / 7,500 chars
+ *    per call (Wave 36's ten / 11,000 diluted attention; restored in Wave 37),
+ *    still clustered by shared Auto-KG entities.
  *  - **L7 content-proportional budget.** A pack's output budget also scales
  *    with its content length, so one 14,000-char window is not starved.
  *  - **L3 deterministic value claims.** `extractDeterministicValueClaims`
@@ -307,12 +308,14 @@ export interface GraphEnrichmentOptions {
   chunksPerCall?: number;
   /**
    * Wave 34: short chunks from *different* documents packed into one
-   * extraction call (default 10 since Wave 36, clamped 1..12) and `11,000`
-   * characters per cross-document pack. Candidates are clustered by shared
+   * extraction call (default 4, clamped 1..12) and `7,500` characters per
+   * cross-document pack. Candidates are clustered by shared
    * Auto-KG entities before packing, so a pack carries topically related
-   * documents rather than random ones. Same-document packs keep the full
-   * {@link chunksPerCall} budget; this cap applies to cross-document packs
-   * only.
+   * documents rather than random ones. Wave 37 restored the four-document
+   * default after live forensics showed ten diluted extraction attention; a
+   * caller that wants a wider pack passes this option explicitly. Same-document
+   * packs keep the full {@link chunksPerCall} budget; this cap applies to
+   * cross-document packs only.
    */
   maxCrossDocChunks?: number;
   /**
@@ -434,20 +437,22 @@ const MAX_BATCH_CHARS = 14_000;
 /**
  * Wave 34 — cross-document short-chunk packing.
  *
- * Wave 36 (L1) raises the default from four to ten *coherent* documents and the
- * pack ceiling from `7,500` to `11,000` characters (~2,750 content tokens):
- * one pack now pays the prompt overhead once for a real topical cluster
- * instead of four times, which cut short-document extract calls from ~533 to
- * ~240 on the ladder corpus. Coherent clustering is unchanged — ten *random*
- * documents would truncate every answer, ten *related* documents give each one
- * ~500–1,000 output tokens. Same-document packs keep the full
- * {@link MAX_CHUNKS_PER_CALL} budget.
+ * Wave 37 (W37-1) restores the Wave 34 defaults after live forensics on the
+ * Wave 36 ten-document packs: raising the default from four to ten *coherent*
+ * documents diluted the `local-agent` attention window and cost typed relations
+ * `4,244 → 2,361` (`-44%`) and LLM beliefs `4,893 → 2,938` (`-40%`), which
+ * showed up as `-3.5 pp` `crossdoc_synthesis` and `-3.0 pp` `multihop`. Four
+ * coherent documents / `7,500` characters keep each document a real output
+ * budget while still paying the prompt overhead once per topical cluster.
+ * Ten-document packs stay available: a caller passes `maxCrossDocChunks`
+ * explicitly (up to {@link MAX_CROSS_DOC_CHUNKS_CEILING}) and owns the trade.
+ * Same-document packs keep the full {@link MAX_CHUNKS_PER_CALL} budget.
  */
-const DEFAULT_MAX_CROSS_DOC_CHUNKS = 10;
+const DEFAULT_MAX_CROSS_DOC_CHUNKS = 4;
 /** Hard ceiling on a cross-document pack size (a caller may lower it, never raise past this). */
 const MAX_CROSS_DOC_CHUNKS_CEILING = 12;
 /** Characters of fenced evidence per *cross-document* call. */
-const MAX_CROSS_DOC_PACK_CHARS = 11_000;
+const MAX_CROSS_DOC_PACK_CHARS = 7_500;
 /** Neighbour candidates kept per chunk before `selectGainNeighbors` runs. */
 const MAX_GAIN_CANDIDATE_BUFFER = 32;
 /** Stale auto scaffolding entities retired per run (a bounded cleanup pass). */
@@ -1285,8 +1290,9 @@ function coherenceScore(
  *
  * Coherence is the point: topically related documents put their bridge passages
  * side by side in the same window, which is what recovers the graph density that
- * twelve random documents lost. Wave 36 raises the default pack from four to
- * ten coherent documents (same clustering, same coherence order).
+ * twelve random documents lost. Wave 37 restores the four-document default
+ * (same clustering, same coherence order) after live forensics showed ten
+ * documents per pack diluted extraction attention.
  */
 export function clusterCoherentChunks<T extends { id: string }>(
   chunks: readonly T[],
@@ -2415,10 +2421,10 @@ export class GraphEnrichmentWorker {
    *     twelve chunks are one call.
    *  3. Documents that contribute a single short chunk are clustered by
    *     {@link clusterCoherentChunks} (shared Auto-KG entities first) and packed
-   *     up to `maxCrossDocChunks` (10 by default since Wave 36) / `11,000`
-   *     characters. Ten *coherent* documents per call give each one a real
-   *     output budget instead of the ~340 tokens twelve random documents got,
-   *     while still cutting calls ~2.2x versus four per call.
+   *     up to `maxCrossDocChunks` (4 by default, 12 as the explicit ceiling) /
+   *     `7,500` characters. Four *coherent* documents per call keep extraction
+   *     attention on each document's real relations and beliefs; a caller may
+   *     opt into a wider pack explicitly.
    *
    * Provenance stays exact in every shape: each chunk keeps its own fence index
    * and, in a cross-document batch, its own sanitized `source` attribute.
