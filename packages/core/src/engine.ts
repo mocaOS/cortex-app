@@ -21,7 +21,6 @@ import {
 import { beliefFtsText, ZERO_HASH, WriteGateway } from "./gateway.ts";
 import {
   computeScopeFacets,
-  multiScopeItemKey,
   recallAcrossScopes,
   resolveCoreRecallScopes,
   type MultiScopeRecallAdapter,
@@ -224,6 +223,7 @@ import type { Reranker } from "./reranker.ts";
 import { openDatabase, type DatabaseHandle } from "./sqlite.ts";
 import { InMemoryVectorIndex } from "./vector-index.ts";
 import {
+  ALL_SCOPES_WILDCARD,
   CortexError,
   integrityRank,
   lowestIntegrity,
@@ -3045,6 +3045,12 @@ export class CortexEngine {
   createScope(input: CreateScopeInput, signer?: PrincipalKeypair): ScopeRecord {
     if (!input.name || input.name.trim().length === 0) {
       throw new CortexError("scope.invalid_name", "scope name is required");
+    }
+    if (input.id === ALL_SCOPES_WILDCARD) {
+      throw new CortexError(
+        "scope.invalid_name",
+        '"*" is reserved as the all-scopes read wildcard',
+      );
     }
     if (signer) this.requirePrincipal(signer);
     const kind = input.kind ?? "private";
@@ -9862,9 +9868,8 @@ export class CortexEngine {
    *  - everything else federates through {@link recallAcrossScopes}.
    */
   async recall(request: RecallRequest): Promise<RecallResponse> {
-    const allScopeIds = this.listScopes().map((scope) => scope.id);
     const resolved = resolveCoreRecallScopes(
-      allScopeIds,
+      () => this.listScopes().map((scope) => scope.id),
       (scopeId) => this.writeGateway.getScope(scopeId) !== undefined,
       request,
     );
@@ -9881,6 +9886,7 @@ export class CortexEngine {
         ...response,
         scopesQueried: [single],
         scopeFacets: computeScopeFacets(response.items),
+        stats: { ...response.stats, scopesQueried: [single] },
       };
     }
     return recallAcrossScopes(this.multiScopeRecallAdapter(), request, resolved.scopeIds);
@@ -9906,6 +9912,7 @@ export class CortexEngine {
       rerankCandidates: (query, items) => this.rerankMultiScopeCandidates(query, items),
       lexicalScores: async (query, items) => this.multiScopeLexicalScores(query, items),
       denseScores: async (items, queryVector) => this.multiScopeDenseScores(items, queryVector),
+      now: () => this.now(),
     };
   }
 
@@ -10080,17 +10087,11 @@ export class CortexEngine {
   private async rerankMultiScopeCandidates(
     query: string,
     items: readonly RecallItem[],
-  ): Promise<Map<string, number>> {
-    const scores = new Map<string, number>();
-    if (!this.reranker || items.length === 0) return scores;
+  ): Promise<Array<{ index: number; score: number }>> {
+    if (!this.reranker || items.length === 0) return [];
     const documents = items.map((item) => item.content ?? "");
-    const results = await this.reranker.rerank(query, documents);
-    for (const result of results) {
-      const item = items[result.index];
-      if (item === undefined) continue;
-      scores.set(multiScopeItemKey(item), result.score);
-    }
-    return scores;
+    // Raw, unbounded scores: `recallAcrossScopes` normalizes them monotonically.
+    return this.reranker.rerank(query, documents);
   }
 
   /**

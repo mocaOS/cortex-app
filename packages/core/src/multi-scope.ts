@@ -31,6 +31,8 @@ import {
   type ScopeFacet,
   type WatchDelta,
 } from "./types.ts";
+import { packRecallItems } from "./excerpt.ts";
+import { normalizeRerankScores } from "./fusion.ts";
 
 /** Above this many candidate scopes a zero-LLM probe narrows the active set. */
 export const MULTI_SCOPE_PRESCREEN_THRESHOLD = 6;
@@ -75,8 +77,16 @@ export interface MultiScopeRecallAdapter {
     query: string,
     queryVector: Float32Array | undefined,
   ): Promise<MultiScopeScopeSignal[]>;
-  /** One cross-encoder pass over the merged candidate window; scores keyed by item key. */
-  rerankCandidates(query: string, items: readonly RecallItem[]): Promise<Map<string, number>>;
+  /**
+   * One cross-encoder pass over the merged candidate window.
+   *
+   * Returns the reranker's raw scores (unbounded logits for `HttpReranker`),
+   * indexed into `items`; `recallAcrossScopes` normalizes them monotonically.
+   */
+  rerankCandidates(
+    query: string,
+    items: readonly RecallItem[],
+  ): Promise<Array<{ index: number; score: number }>>;
   /** Globally comparable BM25 scores (`[0, 1]`) keyed by item key. */
   lexicalScores(query: string, items: readonly RecallItem[]): Promise<Map<string, number>>;
   /** Exact raw cosine scores (`[-1, 1]`) keyed by item key. */
@@ -84,6 +94,8 @@ export interface MultiScopeRecallAdapter {
     items: readonly RecallItem[],
     queryVector: Float32Array | undefined,
   ): Promise<Map<string, number>>;
+  /** Injected clock so multi-scope telemetry is deterministic in tests. */
+  now(): number;
 }
 
 /** Stable candidate identity used for de-duplication and score maps. */
@@ -106,14 +118,6 @@ export interface ResolvedCoreRecallScopes {
   isExplicitSingle: boolean;
 }
 
-function isWildcardList(scopeIds: readonly string[] | "*" | undefined): boolean {
-  if (scopeIds === ALL_SCOPES_WILDCARD) return true;
-  if (Array.isArray(scopeIds)) {
-    return scopeIds.length === 1 && scopeIds[0] === ALL_SCOPES_WILDCARD;
-  }
-  return false;
-}
-
 function nonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -121,49 +125,74 @@ function nonEmptyString(value: unknown): value is string {
 /**
  * R1 — resolve a recall request to its target scopes.
  *
- * - a concrete singular `scopeId` and a plural `scopeIds` together are rejected;
+ * - any singular + plural combination is rejected (never both);
  * - an explicit empty list is rejected;
- * - `"*"` (either form) or both omitted resolve to every existing scope;
+ * - `"*"` / `["*"]` (or both omitted) resolve to every existing scope;
+ * - a mixed array such as `["scope:a", "*"]` is rejected — only the exact
+ *   `"*"` / `["*"]` form is a wildcard;
  * - a concrete list is validated, deduplicated preserving caller order and
  *   fail-closed on unknown scopes;
- * - a concrete singular `scopeId` keeps the exact historical lookup error.
+ * - a concrete singular `scopeId` keeps the exact historical lookup error and
+ *   never enumerates the store (`getAllScopeIds` is lazy).
  */
 export function resolveCoreRecallScopes(
-  allScopeIds: readonly string[],
+  getAllScopeIds: () => readonly string[],
   hasScope: (id: string) => boolean,
   request: Pick<RecallRequest, "scopeId" | "scopeIds">,
 ): ResolvedCoreRecallScopes {
-  const rawScopeId = request.scopeId;
-  const rawScopeIds = request.scopeIds;
-  const singular =
-    nonEmptyString(rawScopeId) && rawScopeId !== ALL_SCOPES_WILDCARD ? rawScopeId : undefined;
+  const rawScopeId: unknown = request.scopeId;
+  const rawScopeIds: unknown = request.scopeIds;
 
-  if (singular !== undefined && rawScopeIds !== undefined) {
-    throw new CortexError(
-      "invalid_request",
-      "scopeId cannot be combined with scopeIds on a read request",
-      { scopeId: singular },
-    );
+  if (rawScopeId === null) {
+    throw new CortexError("invalid_request", "scopeId must be a string");
   }
-  if (Array.isArray(rawScopeIds) && rawScopeIds.length === 0) {
-    throw new CortexError("invalid_request", "scopeIds must not be an empty array");
+  if (rawScopeIds === null) {
+    throw new CortexError("invalid_request", 'scopeIds must be an array or "*"');
   }
-  if (rawScopeId !== undefined && rawScopeId !== null && typeof rawScopeId !== "string") {
+  if (rawScopeId !== undefined && typeof rawScopeId !== "string") {
     throw new CortexError("invalid_request", "scopeId must be a string");
   }
   if (typeof rawScopeId === "string" && rawScopeId.trim().length === 0) {
     throw new CortexError("invalid_request", "scopeId must be a non-empty string");
   }
-  if (
-    rawScopeIds !== undefined &&
-    typeof rawScopeIds === "string" &&
-    rawScopeIds !== ALL_SCOPES_WILDCARD
-  ) {
-    throw new CortexError("invalid_request", "scopeIds must be an array or \"*\"");
+  if (rawScopeIds !== undefined && rawScopeIds !== null) {
+    if (typeof rawScopeIds === "string" && rawScopeIds !== ALL_SCOPES_WILDCARD) {
+      throw new CortexError("invalid_request", 'scopeIds must be an array or "*"');
+    }
+    if (!Array.isArray(rawScopeIds) && rawScopeIds !== ALL_SCOPES_WILDCARD) {
+      throw new CortexError("invalid_request", 'scopeIds must be an array or "*"');
+    }
+    if (Array.isArray(rawScopeIds) && rawScopeIds.length === 0) {
+      throw new CortexError("invalid_request", "scopeIds must not be an empty array");
+    }
   }
 
-  const wildcard = isWildcardList(rawScopeIds) || rawScopeId === ALL_SCOPES_WILDCARD;
-  if (wildcard || (rawScopeId === undefined && rawScopeIds === undefined)) {
+  const scopeId = typeof rawScopeId === "string" ? rawScopeId : undefined;
+  const scopeIds = rawScopeIds as readonly string[] | "*" | undefined;
+
+  // Never combine a singular and a plural scope parameter, not even "*" forms.
+  if (scopeId !== undefined && scopeIds !== undefined) {
+    throw new CortexError(
+      "invalid_request",
+      "scopeId cannot be combined with scopeIds on a read request",
+      { scopeId },
+    );
+  }
+
+  const wildcardArray =
+    Array.isArray(scopeIds) && scopeIds.some((entry) => entry === ALL_SCOPES_WILDCARD);
+  if (wildcardArray && scopeIds.length > 1) {
+    throw new CortexError(
+      "invalid_request",
+      'a wildcard scopeIds array must be exactly ["*"]',
+    );
+  }
+  const wildcard =
+    scopeIds === ALL_SCOPES_WILDCARD ||
+    wildcardArray ||
+    scopeId === ALL_SCOPES_WILDCARD;
+  if (wildcard || (scopeId === undefined && scopeIds === undefined)) {
+    const allScopeIds = getAllScopeIds();
     return {
       scopeIds: [...allScopeIds],
       isSingleScope: allScopeIds.length === 1,
@@ -172,28 +201,20 @@ export function resolveCoreRecallScopes(
     };
   }
 
-  if (Array.isArray(rawScopeIds)) {
+  if (Array.isArray(scopeIds)) {
     const deduped: string[] = [];
     const seen = new Set<string>();
-    for (const entry of rawScopeIds) {
+    for (const entry of scopeIds) {
       if (!nonEmptyString(entry)) {
         throw new CortexError("invalid_request", "scopeIds entries must be non-empty strings");
-      }
-      if (entry === ALL_SCOPES_WILDCARD) {
-        return {
-          scopeIds: [...allScopeIds],
-          isSingleScope: allScopeIds.length === 1,
-          wasMultiRequest: true,
-          isExplicitSingle: false,
-        };
       }
       if (seen.has(entry)) continue;
       seen.add(entry);
       deduped.push(entry);
     }
-    for (const scopeId of deduped) {
-      if (!hasScope(scopeId)) {
-        throw new CortexError("scope.not_found", `scope ${scopeId} does not exist`, { scopeId });
+    for (const id of deduped) {
+      if (!hasScope(id)) {
+        throw new CortexError("scope.not_found", `scope ${id} does not exist`, { scopeId: id });
       }
     }
     return {
@@ -205,7 +226,9 @@ export function resolveCoreRecallScopes(
   }
 
   // Concrete singular scope: keep the exact historical single-scope behaviour.
-  const scopeId = singular as string;
+  if (scopeId === undefined) {
+    throw new CortexError("invalid_request", "a scope must be specified");
+  }
   if (!hasScope(scopeId)) {
     throw new CortexError("scope.not_found", `scope ${scopeId} does not exist`, { scopeId });
   }
@@ -319,7 +342,7 @@ function mergeWatchDeltas(groups: ReadonlyArray<readonly WatchDelta[]>): WatchDe
   );
 }
 
-function maxLeg(a: RecallLegStats, b: RecallLegStats): RecallLegStats {
+function mergeLegStats(a: RecallLegStats, b: RecallLegStats): RecallLegStats {
   return {
     candidates: a.candidates + b.candidates,
     bestScore: Math.max(a.bestScore, b.bestScore),
@@ -348,7 +371,7 @@ export async function recallAcrossScopes(
   request: RecallRequest,
   targetScopeIds: readonly string[],
 ): Promise<RecallResponse> {
-  const startedAt = Date.now();
+  const startedAt = adapter.now();
   const query = String(request.query ?? "");
   const k = Math.max(1, Math.min(100, request.k ?? 8));
   const maxTokens = request.maxTokens ?? 2000;
@@ -356,10 +379,11 @@ export async function recallAcrossScopes(
 
   // (a) No authorized/existing scope: honest empty answer, never a fallback.
   if (targetScopeIds.length === 0) {
-    return abstainedResponse(query, k, Date.now() - startedAt, "scope_empty", [], []);
+    return abstainedResponse(query, k, adapter.now() - startedAt, "scope_empty", [], []);
   }
 
-  // (b) Single target: delegate to the exact single-scope pipeline.
+  // (b) Single target: delegate to the exact single-scope pipeline and keep the
+  // multi-scope projections consistent between the body and `stats`.
   if (targetScopeIds.length === 1) {
     const scopeId = targetScopeIds[0] as string;
     const response = await adapter.recallSingleScope({ ...request, scopeId });
@@ -367,6 +391,7 @@ export async function recallAcrossScopes(
       ...response,
       scopesQueried: [scopeId],
       scopeFacets: computeScopeFacets(response.items),
+      stats: { ...response.stats, scopesQueried: [scopeId] },
     };
   }
 
@@ -392,7 +417,7 @@ export async function recallAcrossScopes(
     }
     const byScope = new Map<string, MultiScopeScopeSignal>();
     for (const signal of signals) byScope.set(signal.scopeId, signal);
-    const ranked = targetScopeIds
+    const rankedScopes = targetScopeIds
       .map((scopeId) => byScope.get(scopeId) ?? { scopeId, lexical: 0, dense: 0, nonEmpty: false })
       // Deterministic: combined probe score desc, then scopeId asc.
       .sort(
@@ -400,13 +425,21 @@ export async function recallAcrossScopes(
           b.lexical + b.dense - (a.lexical + a.dense) ||
           a.scopeId.localeCompare(b.scopeId),
       );
-    const positive = ranked.filter((signal) => signal.lexical > 0 || signal.dense > 0);
+    const positive = rankedScopes.filter((signal) => signal.lexical > 0 || signal.dense > 0);
     const chosen =
       positive.length > 0
         ? positive.slice(0, MULTI_SCOPE_MAX_ACTIVE)
-        : ranked.filter((signal) => signal.nonEmpty).slice(0, MULTI_SCOPE_MAX_ACTIVE);
+        : rankedScopes.filter((signal) => signal.nonEmpty).slice(0, MULTI_SCOPE_MAX_ACTIVE);
     if (chosen.length === 0) {
-      return abstainedResponse(query, k, Date.now() - startedAt, "scope_empty", [], [], scopesScreened);
+      return abstainedResponse(
+        query,
+        k,
+        adapter.now() - startedAt,
+        "scope_empty",
+        [],
+        [],
+        scopesScreened,
+      );
     }
     activeScopeIds = chosen.map((signal) => signal.scopeId);
   }
@@ -448,7 +481,7 @@ export async function recallAcrossScopes(
     return abstainedResponse(
       query,
       k,
-      Date.now() - startedAt,
+      adapter.now() - startedAt,
       "no_candidates",
       [...activeScopeIds],
       [],
@@ -456,8 +489,8 @@ export async function recallAcrossScopes(
     );
   }
 
-  let ranked: RankedCandidate[];
-  let crossScopeScoring: RecallStats["crossScopeScoring"];
+  let ranked: RankedCandidate[] | undefined;
+  let crossScopeScoring: NonNullable<RecallStats["crossScopeScoring"]> | undefined;
   let reranked = false;
   let rerankMs = 0;
 
@@ -477,28 +510,42 @@ export async function recallAcrossScopes(
         if (window.length >= MULTI_SCOPE_RERANK_WINDOW) break;
       }
     }
-    const rerankStartedAt = Date.now();
-    let scores = new Map<string, number>();
+    const rerankStartedAt = adapter.now();
+    let rawScores: Array<{ index: number; score: number }> | undefined;
     try {
-      scores = await adapter.rerankCandidates(query, window);
+      rawScores = await adapter.rerankCandidates(query, window);
     } catch {
-      scores = new Map();
+      rawScores = undefined;
     }
-    rerankMs = Date.now() - rerankStartedAt;
-    reranked = true;
-    crossScopeScoring = "reranker";
-    ranked = window
-      .map((item) => ({
-        item: { ...item, score: clamp01(scores.get(multiScopeItemKey(item)) ?? 0) },
-        score: clamp01(scores.get(multiScopeItemKey(item)) ?? 0),
-      }))
-      .sort(
-        (a, b) =>
-          b.score - a.score ||
-          a.item.scopeId.localeCompare(b.item.scopeId) ||
-          (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0),
-      );
-  } else {
+    const rerankElapsed = Math.max(0, adapter.now() - rerankStartedAt);
+    // A cross-encoder emits unbounded logits (`6.2`, `2.1`, `-0.5`); clamping
+    // would flatten `6.2` and `2.1` to `1.0`. `normalizeRerankScores` maps any
+    // score set to a strictly monotone `[0, 1]` scale instead.
+    const normalized =
+      rawScores !== undefined && rawScores.length > 0
+        ? normalizeRerankScores(rawScores)
+        : new Map<number, number>();
+    if (normalized.size > 0) {
+      ranked = window
+        .map((item, index) => {
+          const score = normalized.get(index) ?? 0;
+          return { item: { ...item, score }, score };
+        })
+        .sort(
+          (a, b) =>
+            b.score - a.score ||
+            a.item.scopeId.localeCompare(b.item.scopeId) ||
+            (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0),
+        );
+      crossScopeScoring = "reranker";
+      reranked = true;
+      rerankMs = rerankElapsed;
+    }
+    // A throwing / empty / unusable reranker falls through to Regime 2 below
+    // with `reranked: false`, never a page of all-zero scores.
+  }
+
+  if (ranked === undefined) {
     // Regime 2 — global FTS5 BM25 + global dense cosine.
     const queryVector = await getQueryVector();
     const [lexical, dense] = await Promise.all([
@@ -530,27 +577,17 @@ export async function recallAcrossScopes(
       );
   }
 
-  // (f) `k` upper bound + `maxTokens` budget (never drop everything).
-  const selected: RecallItem[] = [];
-  let usedTokens = 0;
-  for (const entry of ranked) {
-    if (selected.length >= k) break;
-    const text = entry.item.content ?? "";
-    const tokens = Math.ceil(text.length / 4);
-    if (usedTokens + tokens <= maxTokens) {
-      selected.push(entry.item);
-      usedTokens += tokens;
-      continue;
-    }
-    if (selected.length === 0) {
-      const remaining = Math.max(1, maxTokens - usedTokens);
-      const maxChars = Math.max(1, Math.floor(remaining * 4));
-      const truncated = text.length > maxChars ? text.slice(0, maxChars) : text;
-      selected.push({ ...entry.item, content: truncated });
-      usedTokens += Math.ceil(truncated.length / 4);
-    }
-    break;
-  }
+  // (f) `k` upper bound + the exact fair token packer single-scope recall uses.
+  const packed = packRecallItems(
+    ranked.map((entry) => entry.item),
+    {
+      query,
+      k,
+      maxTokens,
+      fullContent: request.fullContent === true,
+    },
+  );
+  const selected = packed.items;
 
   // (g) Fencing, facets and aggregated stats.
   const scopeFacets = computeScopeFacets(selected);
@@ -558,9 +595,9 @@ export async function recallAcrossScopes(
   let vector = emptyLeg();
   let ppr = emptyLeg();
   for (const group of groups) {
-    fts = maxLeg(fts, group.response.stats.fts);
-    vector = maxLeg(vector, group.response.stats.vector);
-    ppr = maxLeg(ppr, group.response.stats.ppr);
+    fts = mergeLegStats(fts, group.response.stats.fts);
+    vector = mergeLegStats(vector, group.response.stats.vector);
+    ppr = mergeLegStats(ppr, group.response.stats.ppr);
   }
   const abstained = selected.length === 0;
   const response: RecallResponse = {
@@ -580,9 +617,11 @@ export async function recallAcrossScopes(
       fusedCandidates: candidates.length,
       returned: selected.length,
       abstained,
-      elapsedMs: Date.now() - startedAt,
+      elapsedMs: Math.max(0, adapter.now() - startedAt),
       reranked,
       rerankMs,
+      usedTokens: packed.usedTokens,
+      excerptedItems: packed.excerptedCount,
       scopesQueried: [...activeScopeIds],
       ...(scopesScreened !== undefined ? { scopesScreened } : {}),
       crossScopeScoring,

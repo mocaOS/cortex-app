@@ -14,11 +14,13 @@ import {
   computeScopeFacets,
   CortexEngine,
   CortexError,
+  DeterministicMultilingualEmbedder,
   fenceMultiScopeItems,
   generateKeypair,
   MULTI_SCOPE_MAX_ACTIVE,
   MULTI_SCOPE_PRESCREEN_THRESHOLD,
   resolveCoreRecallScopes,
+  type Embedder,
   type PrincipalKeypair,
   type RecallItem,
   type Reranker,
@@ -37,11 +39,14 @@ afterEach(() => {
 interface Harness {
   engine: CortexEngine;
   human: PrincipalKeypair;
-  scope: (kind?: ScopeKind) => ScopeRecord;
+  scope: (kind?: ScopeKind, id?: string) => ScopeRecord;
 }
 
-function setup(reranker?: Reranker): Harness {
-  const engine = new CortexEngine(reranker ? { reranker } : {});
+function setup(options: { reranker?: Reranker; embedder?: Embedder } = {}): Harness {
+  const engine = new CortexEngine({
+    ...(options.reranker ? { reranker: options.reranker } : {}),
+    ...(options.embedder ? { embedder: options.embedder } : {}),
+  });
   engines.push(engine);
   const human = generateKeypair("human:curator", "human");
   engine.registerPrincipal(human);
@@ -49,10 +54,13 @@ function setup(reranker?: Reranker): Harness {
   return {
     engine,
     human,
-    scope: (kind: ScopeKind = "team") => {
+    scope: (kind: ScopeKind = "team", id?: string) => {
       const index = (kindCounters.get(kind) ?? 0) + 1;
       kindCounters.set(kind, index);
-      return engine.createScope({ name: `${kind} scope ${index}`, kind }, human);
+      return engine.createScope(
+        { name: `${kind} scope ${index}`, kind, ...(id ? { id } : {}) },
+        human,
+      );
     },
   };
 }
@@ -78,12 +86,21 @@ describe("multi-scope scope resolution", () => {
     const inA = await record(harness, a.id, "Orchid budget approval for the platform team.");
     const inB = await record(harness, b.id, "Orchid budget approval for the payroll team.");
 
+    // A concrete single-scope recall must not enumerate the store at all.
+    const originalListScopes = engine.listScopes.bind(engine);
+    let listScopesCalls = 0;
+    engine.listScopes = () => {
+      listScopesCalls += 1;
+      return originalListScopes();
+    };
+
     const response = await engine.recall({
       scopeId: a.id,
       query: "orchid budget approval",
       k: 5,
       ...FTS_ONLY,
     });
+    expect(listScopesCalls).toBe(0);
     expect(response.status).toBe("ok");
     expect(response.items.length).toBeGreaterThan(0);
     expect(response.items[0]?.id).toBe(inA);
@@ -162,6 +179,7 @@ describe("multi-scope scope resolution", () => {
     expect(one.items.every((item) => item.scopeId === a.id)).toBe(true);
     expect(one.scopesQueried).toEqual([a.id]);
     expect(one.scopeFacets).toEqual([{ scopeId: a.id, count: one.items.length }]);
+    expect(one.stats.scopesQueried).toEqual([a.id]);
   });
 
   test("rejects an empty scopeIds list, mixed singular/plural and unknown scopes", async () => {
@@ -191,6 +209,28 @@ describe("multi-scope scope resolution", () => {
       .catch((error: unknown) => error);
     expect(unknownSingular).toBeInstanceOf(CortexError);
     expect((unknownSingular as CortexError).code).toBe("scope.not_found");
+
+    for (const request of [
+      { scopeIds: [a.id, "*"], query: "orchid", k: 5 },
+      { scopeIds: ["*", "scope:does-not-exist"], query: "orchid", k: 5 },
+      { scopeId: "*", scopeIds: [a.id], query: "orchid", k: 5 },
+      { scopeId: null, query: "orchid", k: 5 },
+    ] as unknown as Array<Parameters<CortexEngine["recall"]>[0]>) {
+      const error = await engine.recall(request).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(CortexError);
+      expect((error as CortexError).code).toBe("invalid_request");
+    }
+
+    const reservedCreate = (() => {
+      try {
+        engine.createScope({ id: "*", name: "bad" });
+      } catch (error) {
+        return error;
+      }
+      return undefined;
+    })();
+    expect(reservedCreate).toBeInstanceOf(CortexError);
+    expect((reservedCreate as CortexError).code).toBe("scope.invalid_name");
   });
 });
 
@@ -201,8 +241,8 @@ describe("globally comparable cross-scope ranking", () => {
 
   test("an exact hit in scope B outranks a weak local rank #1 in scope A without a reranker", async () => {
     const { engine, human, scope } = setup();
-    const a = scope();
-    const b = scope();
+    const a = scope("team", "scope_a");
+    const b = scope("team", "scope_b");
     const harness = { engine, human, scope };
     const weakId = await record(harness, a.id, WEAK);
     const exactId = await record(harness, b.id, EXACT);
@@ -223,21 +263,25 @@ describe("globally comparable cross-scope ranking", () => {
     expect(response.items[0]?.scopeId).toBe(b.id);
   });
 
-  test("one cross-encoder pass over the merged pool puts the exact hit first", async () => {
+  test("unbounded cross-encoder logits keep their order and put the exact hit first", async () => {
     let rerankCalls = 0;
+    // `HttpReranker` emits raw logits, not probabilities: 6.2, 2.1, -0.5.
+    // Clamping would flatten 6.2 and 2.1 to 1.0 and destroy the ordering.
     const reranker: Reranker = {
       id: "mock:cross-encoder",
       async rerank(_query, documents) {
         rerankCalls += 1;
         return documents.map((document, index) => ({
           index,
-          score: document.includes("QX-42") ? 0.96 : 0.21,
+          score: document.includes("QX-42") ? 6.2 : 2.1,
         }));
       },
     };
-    const { engine, human, scope } = setup(reranker);
-    const a = scope();
-    const b = scope();
+    const { engine, human, scope } = setup({ reranker });
+    // `scope_a` sorts alphabetically before `scope_b`, so only a genuinely
+    // comparable global score can put the exact scope_b hit at rank #1.
+    const a = scope("team", "scope_a");
+    const b = scope("team", "scope_b");
     const harness = { engine, human, scope };
     await record(harness, a.id, WEAK);
     const exactId = await record(harness, b.id, EXACT);
@@ -254,6 +298,60 @@ describe("globally comparable cross-scope ranking", () => {
     expect(response.stats.reranked).toBe(true);
     // Inner per-scope passes skip the reranker: exactly one global pass runs.
     expect(rerankCalls).toBe(1);
+    expect(response.items[0]?.id).toBe(exactId);
+    expect(response.items[0]?.scopeId).toBe(b.id);
+    // Monotone normalization preserves 6.2 > 2.1.
+    expect(response.items[0]!.score).toBeGreaterThan(response.items[1]!.score);
+  });
+
+  test("a throwing reranker falls back to global BM25 + dense scoring", async () => {
+    let rerankCalls = 0;
+    const reranker: Reranker = {
+      id: "mock:throwing",
+      async rerank() {
+        rerankCalls += 1;
+        throw new Error("reranker down");
+      },
+    };
+    const { engine, human, scope } = setup({ reranker });
+    const a = scope("team", "scope_a");
+    const b = scope("team", "scope_b");
+    const harness = { engine, human, scope };
+    await record(harness, a.id, WEAK);
+    const exactId = await record(harness, b.id, EXACT);
+
+    const response = await engine.recall({
+      scopeIds: [a.id, b.id],
+      query: QUERY,
+      k: 5,
+      rerank: true,
+      ...FTS_ONLY,
+    });
+    expect(rerankCalls).toBe(1);
+    expect(response.status).toBe("ok");
+    expect(response.stats.reranked).toBe(false);
+    expect(response.stats.crossScopeScoring).not.toBe("reranker");
+    expect(response.stats.crossScopeScoring).toBe("bm25_score");
+    expect(response.items[0]?.id).toBe(exactId);
+    expect(response.items[0]!.score).toBeGreaterThan(0);
+  });
+
+  test("a calibrated dense embedder uses the dense_bm25 regime and ranks the exact match first", async () => {
+    const embedder = new CalibratedEmbedder();
+    const { engine, human, scope } = setup({ embedder });
+    const a = scope("team", "scope_a");
+    const b = scope("team", "scope_b");
+    const harness = { engine, human, scope };
+    await record(harness, a.id, WEAK);
+    const exactId = await record(harness, b.id, EXACT);
+
+    const response = await engine.recall({
+      scopeIds: [a.id, b.id],
+      query: QUERY,
+      k: 5,
+    });
+    expect(response.status).toBe("ok");
+    expect(response.stats.crossScopeScoring).toBe("dense_bm25");
     expect(response.items[0]?.id).toBe(exactId);
     expect(response.items[0]?.scopeId).toBe(b.id);
   });
@@ -280,66 +378,110 @@ describe("globally comparable cross-scope ranking", () => {
   });
 });
 
+/** A deterministic embedder with a calibrated abstention floor. */
+class CalibratedEmbedder implements Embedder {
+  readonly inner = new DeterministicMultilingualEmbedder(256);
+  readonly id = `${this.inner.id}-calibrated`;
+  readonly dim = this.inner.dim;
+  readonly minCosine = 0.2;
+
+  embed(text: string): Promise<Float32Array> {
+    return this.inner.embed(text);
+  }
+
+  embedBatch(texts: string[]): Promise<Float32Array[]> {
+    return this.inner.embedBatch(texts);
+  }
+
+  embedSync(text: string): Float32Array {
+    return this.inner.embedSync(text);
+  }
+}
+
 describe("pure multi-scope helpers", () => {
   const all = ["scope:private", "scope:a", "scope:b"];
+  const allScopeIds = () => all;
   const has = (id: string) => all.includes(id);
+
+  function resolveError(request: {
+    scopeId?: unknown;
+    scopeIds?: unknown;
+  }): string {
+    try {
+      resolveCoreRecallScopes(
+        allScopeIds,
+        has,
+        request as Parameters<typeof resolveCoreRecallScopes>[2],
+      );
+    } catch (error) {
+      expect(error).toBeInstanceOf(CortexError);
+      return (error as CortexError).code;
+    }
+    throw new Error("expected resolveCoreRecallScopes to throw");
+  }
 
   test("resolves wildcard, subset, singular and one-element lists", () => {
     expect(MULTI_SCOPE_PRESCREEN_THRESHOLD).toBe(6);
     expect(MULTI_SCOPE_MAX_ACTIVE).toBe(8);
 
-    const omitted = resolveCoreRecallScopes(all, has, {});
+    const omitted = resolveCoreRecallScopes(allScopeIds, has, {});
     expect(omitted.scopeIds).toEqual(all);
     expect(omitted.wasMultiRequest).toBe(true);
     expect(omitted.isExplicitSingle).toBe(false);
 
-    expect(resolveCoreRecallScopes(all, has, { scopeIds: "*" }).scopeIds).toEqual(all);
-    expect(resolveCoreRecallScopes(all, has, { scopeIds: ["*"] }).scopeIds).toEqual(all);
-    expect(resolveCoreRecallScopes(all, has, { scopeId: "*" }).scopeIds).toEqual(all);
+    expect(resolveCoreRecallScopes(allScopeIds, has, { scopeIds: "*" }).scopeIds).toEqual(all);
+    expect(resolveCoreRecallScopes(allScopeIds, has, { scopeIds: ["*"] }).scopeIds).toEqual(all);
+    expect(resolveCoreRecallScopes(allScopeIds, has, { scopeId: "*" }).scopeIds).toEqual(all);
 
-    const deduped = resolveCoreRecallScopes(all, has, {
+    const deduped = resolveCoreRecallScopes(allScopeIds, has, {
       scopeIds: ["scope:b", "scope:a", "scope:b"],
     });
     expect(deduped.scopeIds).toEqual(["scope:b", "scope:a"]);
     expect(deduped.isSingleScope).toBe(false);
     expect(deduped.wasMultiRequest).toBe(true);
 
-    const single = resolveCoreRecallScopes(all, has, { scopeIds: ["scope:a"] });
+    const single = resolveCoreRecallScopes(allScopeIds, has, { scopeIds: ["scope:a"] });
     expect(single.scopeIds).toEqual(["scope:a"]);
     expect(single.isSingleScope).toBe(true);
     expect(single.wasMultiRequest).toBe(true);
 
-    const explicit = resolveCoreRecallScopes(all, has, { scopeId: "scope:a" });
+    const explicit = resolveCoreRecallScopes(allScopeIds, has, { scopeId: "scope:a" });
     expect(explicit.scopeIds).toEqual(["scope:a"]);
     expect(explicit.isSingleScope).toBe(true);
     expect(explicit.wasMultiRequest).toBe(false);
     expect(explicit.isExplicitSingle).toBe(true);
   });
 
-  test("rejects empty lists, mixed singular/plural and unknown scopes", () => {
-    for (const request of [
-      { scopeIds: [] },
-      { scopeId: "scope:a", scopeIds: ["scope:a"] },
-      { scopeIds: ["scope:missing"] },
-      { scopeId: "scope:missing" },
-      { scopeId: "" },
-    ] as const) {
-      let thrown: unknown;
-      try {
-        resolveCoreRecallScopes(all, has, request);
-      } catch (error) {
-        thrown = error;
-      }
-      expect(thrown).toBeInstanceOf(CortexError);
-      const code = (thrown as CortexError).code;
-      expect(["invalid_request", "scope.not_found"]).toContain(code);
-      if ("scopeId" in request && request.scopeId === "scope:missing") {
-        expect(code).toBe("scope.not_found");
-      }
-      if ("scopeIds" in request && Array.isArray(request.scopeIds) && request.scopeIds[0] === "scope:missing") {
-        expect(code).toBe("scope.not_found");
-      }
-    }
+  test("never enumerates the store on a concrete single-scope request", () => {
+    let enumerations = 0;
+    const lazy = () => {
+      enumerations += 1;
+      return all;
+    };
+    const explicit = resolveCoreRecallScopes(lazy, has, { scopeId: "scope:a" });
+    expect(explicit.scopeIds).toEqual(["scope:a"]);
+    expect(enumerations).toBe(0);
+
+    resolveCoreRecallScopes(lazy, has, { scopeIds: ["scope:a", "scope:b"] });
+    expect(enumerations).toBe(0);
+
+    resolveCoreRecallScopes(lazy, has, {});
+    expect(enumerations).toBe(1);
+  });
+
+  test("rejects empty, mixed and invalid scope parameters with exact codes", () => {
+    expect(resolveError({ scopeIds: [] })).toBe("invalid_request");
+    expect(resolveError({ scopeId: "scope:a", scopeIds: ["scope:a"] })).toBe("invalid_request");
+    expect(resolveError({ scopeId: "*", scopeIds: ["scope:a"] })).toBe("invalid_request");
+    expect(resolveError({ scopeId: "*", scopeIds: "*" })).toBe("invalid_request");
+    expect(resolveError({ scopeIds: ["scope:a", "*"] })).toBe("invalid_request");
+    expect(resolveError({ scopeIds: ["*", "scope:missing"] })).toBe("invalid_request");
+    expect(resolveError({ scopeIds: ["scope:a", ""] })).toBe("invalid_request");
+    expect(resolveError({ scopeId: "" })).toBe("invalid_request");
+    expect(resolveError({ scopeId: null })).toBe("invalid_request");
+    expect(resolveError({ scopeIds: null as unknown as string[] })).toBe("invalid_request");
+    expect(resolveError({ scopeIds: ["scope:missing"] })).toBe("scope.not_found");
+    expect(resolveError({ scopeId: "scope:missing" })).toBe("scope.not_found");
   });
 
   test("computes facets and fences every line with its scope", () => {
@@ -425,8 +567,42 @@ describe("budgets, pre-screening and watch deltas", () => {
       maxTokens: 20,
       ...FTS_ONLY,
     });
-    expect(tight.items.length).toBe(1);
-    expect(Math.ceil((tight.items[0]?.content.length ?? 0) / 4)).toBeLessThanOrEqual(20);
+    expect(tight.items.length).toBeGreaterThanOrEqual(1);
+    expect(tight.stats.usedTokens).toBeLessThanOrEqual(20);
+    expect(typeof tight.stats.excerptedItems).toBe("number");
+    expect(
+      tight.items.reduce((sum, item) => sum + Math.ceil(item.content.length / 4), 0),
+    ).toBeLessThanOrEqual(20);
+  });
+
+  test("fair packing excerpts long items and reports usedTokens honestly", async () => {
+    const { engine, human, scope } = setup();
+    const a = scope();
+    const b = scope();
+    const harness = { engine, human, scope };
+    const longBody = (team: string) =>
+      `Orchid budget approval memo for the ${team} team. ` +
+      `${team} planning detail with many words about quarterly orchid budget approval, ` +
+      `headcount, vendors and the review calendar. `.repeat(40);
+    await record(harness, a.id, longBody("platform"));
+    await record(harness, b.id, longBody("payroll"));
+
+    const packed = await engine.recall({
+      scopeIds: [a.id, b.id],
+      query: "orchid budget approval",
+      k: 4,
+      maxTokens: 200,
+      ...FTS_ONLY,
+    });
+    expect(packed.status).toBe("ok");
+    expect(packed.items.length).toBeGreaterThanOrEqual(1);
+    expect(packed.stats.usedTokens).toBeLessThanOrEqual(200);
+    expect(packed.stats.excerptedItems).toBeGreaterThanOrEqual(1);
+    const totalTokens = packed.items.reduce(
+      (sum, item) => sum + Math.max(1, Math.ceil(item.content.length / 4)),
+      0,
+    );
+    expect(totalTokens).toBeLessThanOrEqual(200);
   });
 
   test("pre-screening finds a needle among 20 scopes and bounds the active set", async () => {

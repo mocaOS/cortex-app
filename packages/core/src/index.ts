@@ -63,7 +63,6 @@ export * from "./v1.ts";
 // `export *` from `types.ts` already carries `ALL_SCOPES_WILDCARD` and
 // `ScopeFacet`; this block documents the federated recall surface as a public
 // entry point rather than an incidental side effect of the star re-exports.
-export * from "./multi-scope.ts";
 export { ALL_SCOPES_WILDCARD, type ScopeFacet } from "./types.ts";
 export {
   computeScopeFacets,
