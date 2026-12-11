@@ -129,16 +129,39 @@ export const CLIENT_CORE = `
   }
 
   /**
+   * Role the daemon granted to this browser's /ui session cookie, or ''.
+   *
+   * When auth is enforced the workspace is served only to a signed-in
+   * browser, so /health reports { session: { authenticated, role } }.
+   * That role is the authority once no explicit key is typed — a signed-in
+   * read/ingest operator sees exactly the surfaces their key allows.
+   */
+  function sessionRole() {
+    var health = state.health;
+    var session = health && health.session;
+    if (!session || session.authenticated !== true) return '';
+    var role = String(session.role || '').trim();
+    if (role === 'read' || role === 'ingest' || role === 'write' || role === 'admin') return role;
+    return '';
+  }
+
+  /**
    * True when the active key may perform governance writes.
    *
-   * - no key: write in local mode, unless /health says the daemon requires one;
+   * - no key + signed-in session: the session role decides;
+   * - no key + no session: write in local mode, unless /health says the daemon
+   *   requires one;
    * - cortex_ro_: never;
    * - cortex_in_: read-only for governance writes (it may still ingest);
    * - cortex_rw_ / cortex_ad_ / a custom key: yes.
    */
   function hasWriteCapability() {
     var role = apiKeyRole(apiKeyValue());
-    if (!role) return !(state.health && state.health.apiKeyRequired === true);
+    if (!role) {
+      var session = sessionRole();
+      if (session) return session === 'admin' || session === 'write';
+      return !(state.health && state.health.apiKeyRequired === true);
+    }
     if (role === 'read' || role === 'ingest') return false;
     return true;
   }
@@ -153,6 +176,13 @@ export const CLIENT_CORE = `
     if (role === 'ingest') {
       return 'Ingest-only API key — governance writes (conflicts, prune, webhooks) are hidden. Enter a write or admin key to act.';
     }
+    var session = sessionRole();
+    if (session === 'read') {
+      return 'Signed in read-only — governance writes (conflicts, prune, webhooks) are hidden. Sign in with a write or admin key to act.';
+    }
+    if (session === 'ingest') {
+      return 'Signed in as ingest — governance writes (conflicts, prune, webhooks) are hidden. Sign in with a write or admin key to act.';
+    }
     return 'This daemon requires an API key and none is set — governance writes are hidden until you enter a write or admin key.';
   }
 
@@ -163,7 +193,11 @@ export const CLIENT_CORE = `
    */
   function hasAdminCapability() {
     var role = apiKeyRole(apiKeyValue());
-    if (!role) return !(state.health && state.health.apiKeyRequired === true);
+    if (!role) {
+      var session = sessionRole();
+      if (session) return session === 'admin';
+      return !(state.health && state.health.apiKeyRequired === true);
+    }
     return role === 'admin' || role === 'custom';
   }
 
@@ -171,6 +205,7 @@ export const CLIENT_CORE = `
   function adminCapabilityReason() {
     if (hasAdminCapability()) return '';
     if (!hasWriteCapability()) return '';
+    if (sessionRole()) return 'Admin session required to manage webhooks.';
     return 'Admin key required to manage webhooks.';
   }
 
@@ -2058,6 +2093,52 @@ export const CLIENT_CORE = `
     });
   }
 
+  /**
+   * A key persisted by an older session can outlive its revocation and shadow
+   * the fresh HttpOnly cookie (it is sent as X-API-Key, so /health would 401).
+   * Signing out drops it from both web storages before the cookie is cleared.
+   */
+  function clearStaleKeys() {
+    try {
+      if (window.localStorage) window.localStorage.removeItem('cortex.apiKey');
+    } catch (err) {}
+    try {
+      if (window.sessionStorage) window.sessionStorage.removeItem('cortex.apiKey');
+    } catch (err) {}
+  }
+
+  function bindSignOut() {
+    var button = $('ui-signout-btn');
+    if (!button || !button.addEventListener) return;
+    button.addEventListener('click', function (event) {
+      if (event && event.preventDefault) event.preventDefault();
+      clearStaleKeys();
+      request('/ui/logout', { method: 'POST' }).then(function () {
+        window.location.reload();
+      }, function () {
+        window.location.reload();
+      });
+    });
+  }
+
+  /**
+   * Reveal the Sign out control only for a browser-authenticated session — a
+   * daemon presenting a typed key has nothing to sign out of.
+   */
+  function refreshSignOut() {
+    var button = $('ui-signout-btn');
+    if (!button) return;
+    var active = Boolean(sessionRole());
+    if (active) {
+      button.hidden = false;
+      if (button.removeAttribute) button.removeAttribute('hidden');
+    } else {
+      button.hidden = true;
+      if (button.setAttribute) button.setAttribute('hidden', 'hidden');
+    }
+    return active;
+  }
+
   function pingHealth() {
     request('/health').then(function (data) {
       state.health = data || null;
@@ -2077,6 +2158,7 @@ export const CLIENT_CORE = `
       }
       // /health is the only place the daemon says whether a key is required;
       // the gate is re-applied before any governance panel is trusted.
+      refreshSignOut();
       applyWriteCapability();
       stackResumeEnrichment();
     }).catch(function (error) {

@@ -67,7 +67,7 @@ export function createInspectorNonce(): string {
   return randomBytes(18).toString("base64url");
 }
 
-function normalizeApiBase(apiBase: string | undefined): string {
+export function normalizeApiBase(apiBase: string | undefined): string {
   if (!apiBase) return "";
   return apiBase.trim().replace(/\/+$/u, "");
 }
@@ -193,6 +193,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     </div>
   </div>
   <div class="topbar__side">
+    <button class="btn btn--small btn--ghost" type="button" id="ui-signout-btn" hidden>Sign out</button>
     <button class="stack-lights" id="stack-lights" type="button" aria-expanded="false" aria-controls="stack-drawer" aria-label="Stack capabilities">
       <span class="light" id="light-rerank" data-active="false">
         <span class="light__dot" aria-hidden="true"></span>

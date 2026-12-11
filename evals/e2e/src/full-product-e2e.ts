@@ -515,8 +515,27 @@ async function waitForIngest(
 
 async function runUiPillar(runDir: string, checks: Checks): Promise<void> {
   await withDaemon(runDir, { name: "ui" }, async (daemon) => {
-    // `/ui` is mounted before agent auth so a browser can load it unauthenticated.
-    const ui = await httpRequest(daemon.url, "GET", "/ui");
+    // `/ui` is mounted before agent auth so a browser can reach it; when the
+    // daemon enforces a key the anonymous request gets the Sign-In document
+    // (never the workspace DOM), and `POST /ui/login` trades the key for the
+    // signed `cortex_ui_session` cookie the workspace then runs on.
+    const anonymous = await httpRequest(daemon.url, "GET", "/ui");
+    checks.equal("/ui sign-in status", anonymous.status, 200);
+    checks.includes("/ui content-type", String(anonymous.headers.get("content-type")), "text/html");
+    checks.includes("/ui sign-in title", anonymous.text, "Cortex Inspector");
+    checks.includes("/ui sign-in form", anonymous.text, 'id="signin-form"');
+    checks.ok(
+      "/ui sign-in leaks no workspace DOM",
+      anonymous.text.indexOf("view-graph") < 0 && anonymous.text.indexOf("api-key-input") < 0,
+    );
+
+    const login = await httpRequest(daemon.url, "POST", "/ui/login", { password: ADMIN_KEY });
+    checks.equal("POST /ui/login", login.status, 200);
+    checks.equal("login role", login.json.role, "admin");
+    const cookie = String(login.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    checks.ok("login sets cortex_ui_session", cookie.startsWith("cortex_ui_session="));
+
+    const ui = await httpRequest(daemon.url, "GET", "/ui", undefined, { cookie });
     checks.equal("/ui status", ui.status, 200);
     checks.includes("/ui content-type", String(ui.headers.get("content-type")), "text/html");
     const csp = String(ui.headers.get("content-security-policy") ?? "");
