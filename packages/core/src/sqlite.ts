@@ -115,6 +115,17 @@ class UniversalDatabase implements DatabaseHandle {
     this.exec("PRAGMA busy_timeout = 5000");
     this.exec("PRAGMA synchronous = NORMAL");
     this.exec("PRAGMA temp_store = MEMORY");
+    // Recall hot path (doc 21 §1.2): a 64 MiB page cache keeps the scope's hot
+    // b-tree pages resident instead of re-reading them from disk on every leg,
+    // and the 256 MiB memory map removes the per-page read syscall on the
+    // covering-index scans the recall legs issue. Both are per-connection and
+    // purely additive — no schema, no data and no query semantics change.
+    this.exec("PRAGMA cache_size = -65536");
+    this.exec("PRAGMA mmap_size = 268435456");
+    // A larger WAL autocheckpoint interval turns 1,000-page checkpoint bursts
+    // into one 2,000-page burst: fewer fsync stalls on a write-heavy import
+    // while the WAL still stays bounded at the default journal size limit.
+    this.exec("PRAGMA wal_autocheckpoint = 2000");
   }
 
   exec(sql: string): void {

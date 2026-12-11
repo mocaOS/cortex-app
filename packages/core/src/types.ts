@@ -677,6 +677,37 @@ export interface RecallTraversalStats {
   abstentionReason?: string;
 }
 
+/**
+ * Additive recall phase timings (doc 21 §1.3).
+ *
+ * Every field is optional so existing consumers and snapshots stay
+ * backwards-compatible. Durations are wall-clock milliseconds rounded to two
+ * decimals; `fusedCandidates`-style counts are plain integers. The fields
+ * separate costs that `RecallStats.rerankMs` used to lump together: a
+ * cross-encoder HTTP round-trip (`rerankHttpMs`) is a network cost, while hop
+ * chain scoring (`chainScoringMs`) is SQL plus decrypts.
+ */
+export interface RecallPhaseStats {
+  visibilityMs?: number;
+  embedMs?: number;
+  ftsMs?: number;
+  vectorMs?: number;
+  contextMs?: number;
+  tripleMs?: number;
+  pprMs?: number;
+  propositionLiftMs?: number;
+  fusionMs?: number;
+  rerankHttpMs?: number;
+  chainScoringMs?: number;
+  excerptMs?: number;
+  decryptMs?: number;
+  dbMs?: number;
+  /** True when every query embedding of this pass came from the LRU. */
+  embedCacheHit?: boolean;
+  /** Documents whose cross-encoder score was served from the rerank LRU. */
+  rerankCacheHits?: number;
+}
+
 export interface RecallStats {
   scopeId: string;
   query: string;
@@ -720,6 +751,8 @@ export interface RecallStats {
   scopesScreened?: number;
   /** Globally comparable scoring regime used to merge cross-scope hits. */
   crossScopeScoring?: "reranker" | "dense_bm25" | "bm25_score";
+  /** Additive per-phase latency breakdown (doc 21 §1.3). */
+  phases?: RecallPhaseStats;
 }
 
 export interface RecallResponse {

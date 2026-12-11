@@ -250,6 +250,12 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
       updated_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_evidence_context_scope ON evidence_context(scope_id);
+    -- Wave 4 (perf, doc 21 §1.1): the two-stage dense scan reads only
+    -- (evidence_id, binary) over the whole scope/embedder/dim partition and
+    -- fetches the 8 KiB float blob by PK for the shortlist. This covering
+    -- index answers stage 1 without touching the row heap (and its blobs).
+    CREATE INDEX IF NOT EXISTS idx_evidence_context_scan
+      ON evidence_context(scope_id, embedder_id, dim, evidence_id);
 
     CREATE VIRTUAL TABLE IF NOT EXISTS evidence_context_fts USING fts5(
       evidence_id UNINDEXED,
@@ -269,6 +275,8 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
       updated_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_entity_vectors_scope ON entity_vectors(scope_id, embedder_id, dim);
+    CREATE INDEX IF NOT EXISTS idx_entity_vectors_scan
+      ON entity_vectors(scope_id, embedder_id, dim, entity_id);
 
     CREATE TABLE IF NOT EXISTS triple_vectors (
       relation_id TEXT PRIMARY KEY,
@@ -285,6 +293,8 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
       updated_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_triple_vectors_scope ON triple_vectors(scope_id, embedder_id, dim);
+    CREATE INDEX IF NOT EXISTS idx_triple_vectors_scan
+      ON triple_vectors(scope_id, embedder_id, dim, relation_id);
 
     CREATE TABLE IF NOT EXISTS synonym_edges (
       scope_id TEXT NOT NULL,
@@ -420,6 +430,7 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
       rounds INTEGER NOT NULL DEFAULT 0,
       llm_calls INTEGER NOT NULL DEFAULT 0,
       evidence_ids_json TEXT NOT NULL,
+      beyond_reachability INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_traversal_traces_scope_created ON traversal_traces(scope_id, created_at);
@@ -468,6 +479,23 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
   // a per-call scan of every `enrichment_state` row in the scope.
   db.exec(
     `CREATE INDEX IF NOT EXISTS idx_enrichment_state_status ON enrichment_state(scope_id, status)`,
+  );
+
+  // Wave 4 (perf, doc 21 §1.4): `/health` counted reason-code occurrences with
+  // an unindexed `LIKE '%beyond_reachability%'` over every trace row. The flag
+  // is now an indexed column, migrated additively here (idempotent on every
+  // start) and backfilled once from the JSON it was derived from, so a legacy
+  // database keeps answering the same count. `reason_codes_json` stays the
+  // source of truth for the full reason list.
+  ensureColumn(db, "traversal_traces", "beyond_reachability", "INTEGER NOT NULL DEFAULT 0");
+  db.exec(
+    `UPDATE traversal_traces SET beyond_reachability = 1
+      WHERE beyond_reachability = 0
+        AND reason_codes_json LIKE '%beyond_reachability%'`,
+  );
+  db.exec(
+    `CREATE INDEX IF NOT EXISTS idx_traversal_traces_beyond
+       ON traversal_traces(beyond_reachability)`,
   );
 }
 
@@ -2582,6 +2610,7 @@ export class EnrichmentStore {
     scopeId: string,
     entityIds: readonly string[],
     classes?: readonly SubjectMentionClass[],
+    limit?: number,
   ): SubjectMentionRow[] {
     const method = "listSubjectMentionsByEntity";
     const scope = requireText(scopeId, method, "scopeId");
@@ -2596,10 +2625,20 @@ export class EnrichmentStore {
       conditions.push(`mention_class IN (${placeholders(classFilter.length)})`);
       params.push(...classFilter);
     }
+    // Wave 4 (perf, doc 21 §1.2): the bridge census only ever needs a bounded
+    // head of the deterministic order, so the cap belongs in SQL (an index-only
+    // seek that stops early) instead of materializing every mention row of the
+    // entities and slicing in JavaScript. `undefined` keeps the legacy
+    // unbounded read for callers that genuinely want the whole set.
+    const bounded =
+      typeof limit === "number" && Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : undefined;
+    if (bounded === 0) return [];
+    const limitClause = bounded === undefined ? "" : " LIMIT ?";
+    if (bounded !== undefined) params.push(bounded);
     return this.all<SubjectMentionDbRow>(
       `SELECT * FROM subject_mentions
        WHERE ${conditions.join(" AND ")}
-       ORDER BY entity_id ASC, sentence_index ASC, start_offset ASC, id ASC`,
+       ORDER BY entity_id ASC, sentence_index ASC, start_offset ASC, id ASC${limitClause}`,
       params,
     ).map((row) => this.toSubjectMention(row));
   }
@@ -3150,16 +3189,18 @@ export class EnrichmentStore {
     ).slice(0, 16)}`;
     const reasonCodesJson = JSON.stringify(reasonCodes);
     const evidenceIdsJson = JSON.stringify(evidenceIds);
+    const beyondReachability = reasonCodes.includes("beyond_reachability") ? 1 : 0;
     this.run(
       `INSERT INTO traversal_traces
        (id, scope_id, query_hash, confidence, tau, policy_json, reason_codes_json, rounds,
-        llm_calls, evidence_ids_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        llm_calls, evidence_ids_json, beyond_reachability, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          confidence = excluded.confidence,
          tau = excluded.tau,
          rounds = excluded.rounds,
-         llm_calls = excluded.llm_calls`,
+         llm_calls = excluded.llm_calls,
+         beyond_reachability = excluded.beyond_reachability`,
       [
         id,
         scopeId,
@@ -3171,6 +3212,7 @@ export class EnrichmentStore {
         rounds,
         llmCalls,
         evidenceIdsJson,
+        beyondReachability,
         now,
       ],
     );
