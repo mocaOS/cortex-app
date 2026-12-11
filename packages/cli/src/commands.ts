@@ -29,6 +29,7 @@ import {
   type Standing,
   type SyncBundle,
   type SyncImportResult,
+  type V1ImportOptions,
 } from "@mocaos/cortex-core";
 import { FolderFeeder, GitFeeder, chunkMarkdown } from "@mocaos/cortex-feeders";
 import { parseDocument } from "@mocaos/cortex-parsers";
@@ -91,6 +92,17 @@ import {
   type InstallTarget,
 } from "./installer.ts";
 import {
+  DEFAULT_ENV_FILE,
+  defaultCliEntrypoint,
+  installUserService,
+  resolveServeBinding,
+  uninstallUserService,
+  userServiceStatus,
+  type ServiceInstallResult,
+  type ServiceStatusResult,
+  type ServiceUninstallResult,
+} from "./service.ts";
+import {
   SHOWCASE_ORG_SCOPE_ID,
   seedShowcase,
   type ShowcaseSeedSummary,
@@ -117,7 +129,7 @@ import {
   type Wave32CommandOutcome,
   type Wave32FlagReader,
 } from "./commands-wave32.ts";
-import { CORTEX_VERSION, DEFAULT_HOST, DEFAULT_PORT } from "./version.ts";
+import { CORTEX_VERSION } from "./version.ts";
 
 type JsonObject = Record<string, unknown>;
 
@@ -145,6 +157,7 @@ const BOOLEAN_FLAGS = new Set([
   "include-contested",
   "hard-forget",
   "all-scopes",
+  "allow-default-embedder",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -277,6 +290,80 @@ function jsonFlag(args: ParsedInvocation, name: string): JsonObject | undefined 
     /* fall through */
   }
   throw new UsageError(`--${name} must be a JSON object`);
+}
+
+// ---------------------------------------------------------------------------
+// `--env-file <path>`
+// ---------------------------------------------------------------------------
+
+/** Expand the handful of escapes a double-quoted `.env` value may carry. */
+function unescapeEnvValue(value: string): string {
+  const escapes: Record<string, string> = { n: "\n", r: "\r", t: "\t" };
+  return value.replace(/\\([nrt"\\])/gu, (_match, ch: string) => escapes[ch] ?? ch);
+}
+
+/**
+ * Parse a systemd-style `KEY=VALUE` environment file.
+ *
+ * Accepted: blank lines, `#` comment lines, optional `export ` prefixes,
+ * `KEY=VALUE`, single/double quoted values (quotes stripped, simple `\n`/`\r`/
+ * `\t`/`\"`/`\\` escapes honored inside double quotes) and trailing ` # …`
+ * comments after unquoted values. Lines without an `=` or with a non-identifier
+ * key (e.g. a stray paragraph) are ignored rather than rejected, so an operator's
+ * hand-maintained daemon env file never blocks the CLI.
+ */
+export function parseEnvFileContent(raw: string): Record<string, string> {
+  const values: Record<string, string> = {};
+  for (const rawLine of raw.split(/\r?\n/u)) {
+    let line = rawLine.trim();
+    if (line.length === 0 || line.startsWith("#")) continue;
+    if (line.startsWith("export ")) line = line.slice("export ".length).trim();
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) continue;
+    let value = line.slice(eq + 1).trim();
+    const quote = value[0];
+    if ((quote === '"' || quote === "'") && value.length >= 2) {
+      let end = 1;
+      while (end < value.length) {
+        if (quote === '"' && value[end] === "\\") {
+          end += 2;
+          continue;
+        }
+        if (value[end] === quote) break;
+        end += 1;
+      }
+      const inner = value.slice(1, end);
+      value = quote === '"' ? unescapeEnvValue(inner) : inner;
+    } else {
+      const comment = value.search(/\s#/u);
+      if (comment >= 0) value = value.slice(0, comment).trimEnd();
+    }
+    values[key] = value;
+  }
+  return values;
+}
+
+/**
+ * Read `--env-file <path>` into a plain object.
+ *
+ * Fails closed with `invalid_request` when the file is missing or unreadable:
+ * an operator who explicitly names a daemon env file must not silently get a
+ * hash-embedder fallback because a typo swallowed the path.
+ */
+export function parseEnvFile(filePath: string): Record<string, string> {
+  const resolved = resolve(filePath);
+  let raw: string;
+  try {
+    raw = readFileSync(resolved, "utf8");
+  } catch (error) {
+    throw new CortexError(
+      "invalid_request",
+      `--env-file ${resolved} could not be read: ${(error as Error).message}`,
+    );
+  }
+  return parseEnvFileContent(raw);
 }
 
 // ---------------------------------------------------------------------------
@@ -508,6 +595,7 @@ Usage: cortex <command> [options]
 Commands:
   init                        Create identity.json + cortex.db + scope:private
   serve                       Start the local HTTP/MCP daemon
+  service [install|status|uninstall]  Manage the systemd --user daemon unit
   record <text>               Record immutable evidence
   recall <query>              Evidence-first, fenced recall
   assert                      Assert a belief from evidence or beliefs
@@ -546,6 +634,7 @@ Global options:
   --db <path>                 Explicit SQLite database path
   --scope <id>                Concrete scope id (default scope:private or CORTEX_SCOPE)
   --principal <id>            Principal id used on first init
+  --env-file <path>           Load KEY=VALUE operator env for this invocation only
   -h, --help                  Show this help
   -V, --version               Print the version
 
@@ -575,6 +664,19 @@ Forget options:
 Serve options:
   --port <n> --host <addr> --api-key <key>
   --curator-token <token> --curator-id <principal>   (off-agent approval)
+  Defaults come from the existing daemon host/port env vars, then
+  127.0.0.1:8787; explicit flags always win.
+
+Service options:
+  install                     Write ~/.config/systemd/user/cortex.service and enable it
+  status                      Show unit file presence, enabled state and active state
+  uninstall                   Disable and remove the unit file
+  --dir <dataDir>             Data directory rendered into the unit's serve command
+  --host <addr> --port <n>    Bind address rendered into the unit
+  --env-file <path>           EnvironmentFile= written into the unit, loaded with - (optional)
+  --unit-dir <dir>            Unit directory (default ~/.config/systemd/user)
+  --name <name>               Unit basename (default cortex)
+  --dry-run                   Render the unit and report, write nothing
 
 Approve options:
   --curator-id <principal>    Curator principal id (default human:curator)
@@ -585,8 +687,9 @@ Worker / feeder options:
   --once                      Run one folder sync instead of watching
 
 Import options:
-  --dry-run --include-collections
+  --dry-run --include-collections --allow-default-embedder
   --scope <id>                Target scope (default CORTEX_SCOPE or scope:private)
+  --env-file <path>           Load the daemon's embedder env for this import
   --no-verify-checksums       Import a COGX archive without verifying checksums
   --require-checksums         Fail when a COGX record carries no checksum
   --on-tamper abort|skip      Policy for a checksum mismatch (default abort)
@@ -1535,25 +1638,93 @@ function commandExport(
   };
 }
 
+/** Active embedder identity an import writes with (never a URL or a secret). */
+function activeEmbedder(ctx: CliContext): { id: string; dim: number } {
+  const configured = ctx.models.embedder;
+  return {
+    id: configured?.id ?? ctx.engine.embedder.id,
+    dim: configured?.dim ?? ctx.engine.embedder.dim,
+  };
+}
+
 async function commandImport(
   args: ParsedInvocation,
   ctx: CliContext,
 ): Promise<CommandOutcome> {
   const source = args.positionals.join(" ").trim() || flag(args, "path");
   if (!source) throw new UsageError("import-v1 requires <zipOrDir>");
-  const summary = await ctx.engine.importV1Library(source, ctx.scopeId, ctx.identity, {
-    dryRun: bool(args, "dry-run"),
-    includeCollections: bool(args, "include-collections"),
-  });
-  const prefix = summary.dryRun ? "Dry run: " : "Imported ";
+  const dryRun = bool(args, "dry-run");
+  const includeCollections = bool(args, "include-collections");
+  const allowDefaultEmbedder = bool(args, "allow-default-embedder");
+  const embedder = activeEmbedder(ctx);
+  const embeddings = ctx.models.summary.capabilities.embeddings;
+  const tier = ctx.models.summary.capabilities.tier;
+
+  /**
+   * `allowDefaultEmbedder` is the explicit escape hatch for the fail-closed
+   * embedder check (core adds it to `V1ImportOptions`); the intersection keeps
+   * this package type-checking cleanly before that core change lands here.
+   */
+  const options = {
+    dryRun,
+    includeCollections,
+    allowDefaultEmbedder,
+  } as V1ImportOptions & { allowDefaultEmbedder?: boolean };
+
+  const summary = await ctx.engine.importV1Library(source, ctx.scopeId, ctx.identity, options);
+
+  const warnings = [...summary.warnings];
+  if (!dryRun) {
+    if (embeddings.mode === "hash") {
+      warnings.push(
+        `no embedding endpoint was active for this invocation, so ${embedder.id} ` +
+          `(${embedder.dim}-d) wrote the vectors of ${ctx.dbPath}; if the v1 library was ` +
+          `embedded with a real model, re-run with --env-file <path> (or the matching ` +
+          `CORTEX_EMBEDDING_* variables) so import and serve share one embedder space`,
+      );
+    }
+    warnings.push(
+      `import-v1 writes ${ctx.dbPath} directly — stop any running cortex serve daemon ` +
+        `against the same DB before importing, and run with the same embedder env ` +
+        `(--env-file) to avoid embedder_mismatch.`,
+    );
+  }
+
+  const reembedHint = summary.embeddingCompatible
+    ? undefined
+    : "POST /v1/reembed on the daemon once the matching embedder env is active";
+  const verification = {
+    command: `cortex verify --dir ${ctx.dataDir}`,
+    ...(reembedHint !== undefined ? { reembed: reembedHint } : {}),
+  };
+
+  const text = [
+    `${dryRun ? "Dry run: " : "Imported "}${summary.evidenceCreated} evidence, ` +
+      `${summary.beliefsCreated} beliefs, ${summary.relationsCreated} relations from ` +
+      `${summary.sourcePath}` +
+      (summary.skipped > 0 ? ` (${summary.skipped} skipped)` : ""),
+    `  database : ${ctx.dbPath}`,
+    `  embedder : ${embedder.id} (dim ${embedder.dim})`,
+    `  tier     : ${tier}`,
+    ...(warnings.length > 0 ? ["warnings:", ...warnings.map((w) => `- ${w}`)] : []),
+    ...(summary.errors.length > 0 ? ["errors:", ...summary.errors.map((e) => `- ${e}`)] : []),
+    `next: ${verification.command}` +
+      (reembedHint !== undefined ? `; ${reembedHint}` : ""),
+  ].join("\n");
+
   return {
-    data: { command: "import-v1", ...summary },
-    text:
-      `${prefix}${summary.evidenceCreated} evidence, ${summary.beliefsCreated} beliefs, ` +
-      `${summary.relationsCreated} relations from ${summary.sourcePath}` +
-      (summary.skipped > 0 ? ` (${summary.skipped} skipped)` : "") +
-      (summary.warnings.length > 0 ? `\nwarnings: ${summary.warnings.join("; ")}` : "") +
-      (summary.errors.length > 0 ? `\nerrors: ${summary.errors.join("; ")}` : ""),
+    data: {
+      command: "import-v1",
+      ...summary,
+      warnings,
+      targetDb: ctx.dbPath,
+      embedderId: embedder.id,
+      embedderDim: embedder.dim,
+      tier,
+      allowDefaultEmbedder,
+      verification,
+    },
+    text,
   };
 }
 
@@ -2776,8 +2947,17 @@ async function commandServe(
   // `cortex serve` boots green in Basic mode unless `CORTEX_RERANK=off`.
   const models = createModelsFromEnv(env, { defaultCpuReranker: true });
   const ctx = openCliContext({ ...contextOptionsFromArgs(args, env), env, models });
-  const port = integerFlag(args, "port") ?? DEFAULT_PORT;
-  const host = flag(args, "host") ?? DEFAULT_HOST;
+  // Bind precedence: `--host`/`--port` > the already-shipped daemon host/port
+  // env vars > 127.0.0.1:8787. The resolver lives in `service.ts` so
+  // `cortex service install` renders the exact address this command would use.
+  const hostFlag = flag(args, "host");
+  const portFlag = integerFlag(args, "port");
+  const binding = resolveServeBinding(env, {
+    ...(hostFlag !== undefined ? { host: hostFlag } : {}),
+    ...(portFlag !== undefined ? { port: portFlag } : {}),
+  });
+  const port = binding.port;
+  const host = binding.host;
   const apiKey = flag(args, "api-key", "apiKey") ?? env.CORTEX_API_KEY;
   // Off-agent human governance: a separate curator keypair + separate token.
   // The agent X-API-Key is never accepted on POST /v1/approve.
@@ -2810,13 +2990,27 @@ async function commandServe(
           io.stderr?.(`${info.method} ${info.path} ${info.status} ${info.elapsedMs}ms\n`);
         },
   });
-  const info = await server.listen(port, host);
+  let info: { url: string; host: string; port: number };
+  try {
+    info = await server.listen(port, host);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === "EADDRINUSE") {
+      throw new CortexError(
+        "invalid_request",
+        `cannot bind ${host}:${port}: address already in use — another cortex serve ` +
+          `(or any other process) is listening there; stop it or pass --port <n>`,
+      );
+    }
+    throw error;
+  }
   const body = {
     success: true,
     command: "serve",
     url: info.url,
     host: info.host,
     port: info.port,
+    hostSource: binding.hostSource,
+    portSource: binding.portSource,
     ui: `${info.url}/ui`,
     scopeId: ctx.scopeId,
     principalId: ctx.identity.principalId,
@@ -2851,6 +3045,122 @@ async function commandServe(
   return { data: { ...body }, text: "", silent: true };
 }
 
+const SERVICE_ACTIONS = ["install", "status", "uninstall"] as const;
+type ServiceAction = (typeof SERVICE_ACTIONS)[number];
+
+function serviceAction(raw: string | undefined): ServiceAction {
+  const action = (raw ?? "status").toLowerCase();
+  if (!SERVICE_ACTIONS.includes(action as ServiceAction)) {
+    throw new UsageError(
+      `unknown service action "${action}" (expected install, status or uninstall)`,
+    );
+  }
+  return action as ServiceAction;
+}
+
+/**
+ * `cortex service install|status|uninstall` — the `systemd --user` lifecycle of
+ * the local daemon.
+ *
+ * The unit is rendered from exactly the values `cortex serve` would use: the
+ * same `--dir`, the same host/port precedence (flag > daemon env > default) and
+ * the same absolute interpreter. `--dry-run` prints the unit and touches
+ * nothing; an absent user systemd bus installs the unit and reports the manual
+ * activation command instead of pretending the service is running.
+ */
+async function commandService(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+): Promise<CommandOutcome> {
+  const action = serviceAction(args.positionals[0]);
+  const serviceName = flag(args, "name", "service-name");
+  const unitDir = flag(args, "unit-dir");
+  const dryRun = bool(args, "dry-run");
+  const dataDir = resolveDataDir(flag(args, "dir", "data-dir"), env);
+  const hostFlag = flag(args, "host");
+  const portFlag = integerFlag(args, "port");
+  if (portFlag !== undefined && (portFlag < 1 || portFlag > 65_535)) {
+    throw new UsageError("--port must be an integer between 1 and 65535");
+  }
+  const binding = resolveServeBinding(env, {
+    ...(hostFlag !== undefined ? { host: hostFlag } : {}),
+    ...(portFlag !== undefined ? { port: portFlag } : {}),
+  });
+  const envFilePath = flag(args, "env-file");
+  const manage = {
+    ...(serviceName !== undefined ? { serviceName } : {}),
+    ...(unitDir !== undefined ? { unitDir } : {}),
+    dryRun,
+  };
+
+  if (action === "install") {
+    const result: ServiceInstallResult = await installUserService({
+      runtimePath: process.execPath,
+      cliEntrypoint: defaultCliEntrypoint(),
+      dataDir,
+      host: binding.host,
+      port: binding.port,
+      ...(envFilePath !== undefined ? { envFilePath } : {}),
+      ...manage,
+    });
+    const headline = result.dryRun
+      ? `Cortex service dry run for ${result.serviceName}.service (nothing written)`
+      : `Cortex service installed at ${result.unitPath}`;
+    const text = [
+      headline,
+      `  runtime : ${result.runtimePath}`,
+      `  data dir: ${dataDir}`,
+      `  bind    : ${binding.host}:${binding.port} ` +
+        `(host from ${binding.hostSource}, port from ${binding.portSource})`,
+      `  env file: ${envFilePath ?? DEFAULT_ENV_FILE} (optional, EnvironmentFile=-)`,
+      `  enabled : ${result.enabled ? "yes" : "no"}`,
+      `  active  : ${result.active ? "yes" : "no"}`,
+      ...(result.enabled && result.active
+        ? []
+        : [`  manual  : ${result.manualCommand}`]),
+      ...result.warnings.map((warning) => `  warning: ${warning}`),
+      ...(result.dryRun ? ["", result.unit.trimEnd()] : []),
+    ].join("\n");
+    return {
+      data: { command: "service", action, dataDir, ...result },
+      text,
+    };
+  }
+
+  if (action === "uninstall") {
+    const result: ServiceUninstallResult = await uninstallUserService(manage);
+    const text = [
+      result.dryRun
+        ? `Cortex service dry run for ${result.serviceName}.service (nothing removed)`
+        : result.removed
+          ? `Cortex service removed at ${result.unitPath}`
+          : `Cortex service already absent at ${result.unitPath}`,
+      `  enabled : no`,
+      `  active  : no`,
+      ...result.warnings.map((warning) => `  warning: ${warning}`),
+    ].join("\n");
+    return { data: { command: "service", action, ...result }, text };
+  }
+
+  const result: ServiceStatusResult = await userServiceStatus({
+    ...manage,
+    runtimePath: process.execPath,
+  });
+  const text = [
+    `Cortex service ${result.serviceName}.service: ` +
+      `${result.unitFilePresent ? "unit file present" : "unit file missing"}, ` +
+      `${result.enabledState}, ${result.activeState}`,
+    `  unit file: ${result.unitPath}`,
+    `  enabled  : ${result.enabledState}`,
+    `  active   : ${result.activeState}`,
+    `  runtime  : ${result.runtimePath ?? process.execPath} ` +
+      `(${result.runtimeValid === false ? "not executable" : "executable"})`,
+    `  manual   : ${result.manualCommand}`,
+    ...result.warnings.map((warning) => `  warning: ${warning}`),
+  ].join("\n");
+  return { data: { command: "service", action, ...result }, text };
+}
+
 /**
  * Run the CLI. Returns captured output instead of printing so callers (and
  * tests) can assert on it; `bin.ts` forwards the capture to stdio.
@@ -2867,7 +3177,7 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
     io.stderr?.(chunk);
   };
   const wantsJson = argv.includes("--json") || argv.includes("-j");
-  const env = io.env ?? process.env;
+  let env = io.env ?? process.env;
 
   let args: ParsedInvocation;
   try {
@@ -2877,6 +3187,26 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
     if (wantsJson) writeOut(`${JSON.stringify(envelope)}\n`);
     else writeErr(`cortex: ${envelope.error}\n`);
     return { exitCode: 2, stdout, stderr, result: envelope };
+  }
+
+  /**
+   * `--env-file <path>` loads an operator's daemon env (`KEY=VALUE`, systemd
+   * style) as the base environment of THIS invocation only. It never mutates
+   * `process.env`, it is not a new `CORTEX_*` knob, and every command
+   * (`import-v1`, `serve`, `recall`, …) sees the same values through the normal
+   * env lookup. `cortex service` is the exception: there `--env-file` names the
+   * `EnvironmentFile=` written into the unit and is not read here.
+   */
+  const envFileFlag = flag(args, "env-file", "envFile");
+  if (envFileFlag !== undefined && args.command !== "service") {
+    try {
+      env = { ...env, ...parseEnvFile(envFileFlag) };
+    } catch (error) {
+      const envelope = toErrorEnvelope(error);
+      if (wantsJson) writeOut(`${JSON.stringify(envelope)}\n`);
+      else writeErr(`cortex: ${envelope.error}\n`);
+      return { exitCode: 1, stdout, stderr, result: envelope };
+    }
   }
 
   if (bool(args, "version") || args.command === "version") {
@@ -2931,6 +3261,8 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
         return output(await commandInit(args, env));
       case "serve":
         return output(await commandServe(args, env, io, wantsJson));
+      case "service":
+        return output(await commandService(args, env));
       case "record": {
         ctx = openCliContext(contextOptions);
         return output(await commandRecord(args, ctx, stdin));
