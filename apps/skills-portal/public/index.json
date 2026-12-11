@@ -8,8 +8,8 @@
     "entry": "/SKILL.md",
     "url": "https://cortexskills.org/SKILL.md",
     "path": "/SKILL.md",
-    "sha256": "6c2a0fdb3ddf97c8cddb2d611a41565a63e2c31dae469fa5d86833832ddb31c4",
-    "bytes": 25448
+    "sha256": "fcb55d05a84398a7e2055b3ed3b55465ccbc047d5c171578a589e122f5b83160",
+    "bytes": 25217
   },
   "skills": [
     {
@@ -41,8 +41,8 @@
       "files": [
         {
           "path": "/claude-code/SKILL.md",
-          "sha256": "158246cd13742b4d74dd605fbb3aa8e686feebeadc40e24450871f8e48a5b622",
-          "bytes": 8736
+          "sha256": "c60796408c3973b847188486686c466f88993fbfe9b71189ba6e6663800061ae",
+          "bytes": 8869
         }
       ]
     },
@@ -177,8 +177,8 @@
       "files": [
         {
           "path": "/migrate-v1/SKILL.md",
-          "sha256": "3890e55df83b22eee25b30c9a73f6af9fe7532f5882e083b390ab1f16a7451b5",
-          "bytes": 8458
+          "sha256": "80bc9eed773d599ee21b61365506d215c754c3fecd205d56a0edc5c40fdabe36",
+          "bytes": 8448
         }
       ]
     },
@@ -194,8 +194,8 @@
       "files": [
         {
           "path": "/openclaw/SKILL.md",
-          "sha256": "2fe578e82287cd348560aea4c1426fc8fdafe63616b6b980747cbb1cc0c9e99e",
-          "bytes": 9437
+          "sha256": "1819ec37ef42383132a29a78ffa5582c7f9ccbb675ee8ed76f6b435935455e2f",
+          "bytes": 9537
         }
       ]
     },
@@ -211,8 +211,8 @@
       "files": [
         {
           "path": "/opencode/SKILL.md",
-          "sha256": "a08675bab637aa34d16727df2f2195ffa26901ebbf8ed906dfa71766abed5507",
-          "bytes": 8463
+          "sha256": "5335d90db8ae9bd1eec7e246e4059371b8e4483cb4388a8b733cb096424078ea",
+          "bytes": 8635
         }
       ]
     },
@@ -228,8 +228,8 @@
       "files": [
         {
           "path": "/pi/SKILL.md",
-          "sha256": "6e155095ff79c9dd91a16fe963ad3826d1ae3b662dec4d719693e3d685654a17",
-          "bytes": 9505
+          "sha256": "8113c3a88c50237173ec25485013085dd2d046b9bbcf5871221aedad9a6c25bf",
+          "bytes": 9564
         }
       ]
     },
@@ -283,76 +283,12 @@
           "bytes": 9075
         }
       ]
-    },
-    {
-      "slug": "apps",
-      "name": "apps",
-      "description": "Archived v1-only skill for the in-instance apps platform that Cortex v2 dropped — registry installs, sandbox and proxy model, platform capabilities, and first-party app catalog.",
-      "version": "1.0.0",
-      "category": "ecosystem",
-      "status": "archived",
-      "entry": "skills/archive/apps/SKILL.md",
-      "files": [
-        {
-          "path": "skills/archive/apps/SKILL.md",
-          "sha256": "f336f231b193395e1ef0e3c378565d862023cb3c6e511d58ccba69cbba12db15",
-          "bytes": 7876
-        }
-      ]
-    },
-    {
-      "slug": "trainings",
-      "name": "trainings",
-      "description": "Archived v1-only skill for the standalone Cortex Trainings app — researched curriculum, generated media, and an offline HTML course artifact.",
-      "version": "1.0.0",
-      "category": "ecosystem",
-      "status": "archived",
-      "entry": "skills/archive/trainings/SKILL.md",
-      "files": [
-        {
-          "path": "skills/archive/trainings/SKILL.md",
-          "sha256": "22871faebeb97a56e1e3c99b889eecad91e05ee5e2abaf78bfc5bdaf6a513198",
-          "bytes": 9089
-        }
-      ]
-    },
-    {
-      "slug": "videogen",
-      "name": "videogen",
-      "description": "Archived v1-only skill for the standalone Cortex Videogen app — 16:9 and 9:16 marketing videos generated from a Cortex instance.",
-      "version": "1.0.0",
-      "category": "ecosystem",
-      "status": "archived",
-      "entry": "skills/archive/videogen/SKILL.md",
-      "files": [
-        {
-          "path": "skills/archive/videogen/SKILL.md",
-          "sha256": "e11869429156939310d651340e45a0916efe377f59c96d92ebbe6ff0fb702d2b",
-          "bytes": 4436
-        }
-      ]
-    },
-    {
-      "slug": "x402",
-      "name": "x402",
-      "description": "Archived v1-only skill for x402 pay-per-query micropayments — the 402 to EIP-3009 to receipt handshake, operator configuration, verification, and earnings.",
-      "version": "1.0.0",
-      "category": "ecosystem",
-      "status": "archived",
-      "entry": "skills/archive/x402/SKILL.md",
-      "files": [
-        {
-          "path": "skills/archive/x402/SKILL.md",
-          "sha256": "1c81d47fb3086a8dce44e858badb64bd34ce8bb97ce804ad0b1c93d115104245",
-          "bytes": 10969
-        }
-      ]
     }
   ],
   "totals": {
     "active": 16,
-    "archived": 4,
-    "files": 21,
-    "bytes": 352447
+    "archived": 0,
+    "files": 17,
+    "bytes": 320300
   }
 }

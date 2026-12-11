@@ -169,56 +169,12 @@ export const skills: Skill[] = [
   },
 ];
 
-export const archivedSkills: Skill[] = [
-  {
-    slug: "apps",
-    name: "apps",
-    description: "Archived v1-only skill for the in-instance apps platform that Cortex v2 dropped — registry installs, sandbox and proxy model, platform capabilities, and first-party app catalog.",
-    version: "1.0.0",
-    category: "ecosystem",
-    status: "archived",
-    entry: "skills/archive/apps/SKILL.md",
-    url: "skills/archive/apps/SKILL.md",
-  },
-  {
-    slug: "trainings",
-    name: "trainings",
-    description: "Archived v1-only skill for the standalone Cortex Trainings app — researched curriculum, generated media, and an offline HTML course artifact.",
-    version: "1.0.0",
-    category: "ecosystem",
-    status: "archived",
-    entry: "skills/archive/trainings/SKILL.md",
-    url: "skills/archive/trainings/SKILL.md",
-  },
-  {
-    slug: "videogen",
-    name: "videogen",
-    description: "Archived v1-only skill for the standalone Cortex Videogen app — 16:9 and 9:16 marketing videos generated from a Cortex instance.",
-    version: "1.0.0",
-    category: "ecosystem",
-    status: "archived",
-    entry: "skills/archive/videogen/SKILL.md",
-    url: "skills/archive/videogen/SKILL.md",
-  },
-  {
-    slug: "x402",
-    name: "x402",
-    description: "Archived v1-only skill for x402 pay-per-query micropayments — the 402 to EIP-3009 to receipt handshake, operator configuration, verification, and earnings.",
-    version: "1.0.0",
-    category: "ecosystem",
-    status: "archived",
-    entry: "skills/archive/x402/SKILL.md",
-    url: "skills/archive/x402/SKILL.md",
-  },
-];
-
 export const catalogueMeta = {
   manifestVersion: MANIFEST_VERSION,
   rootVersion: "2.0.0",
   active: 16,
-  archived: 4,
-  files: 21,
-  bytes: 352447,
+  files: 17,
+  bytes: 320300,
 } as const;
 
 export const skillCounts = {

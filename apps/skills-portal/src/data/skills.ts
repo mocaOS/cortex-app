@@ -10,14 +10,13 @@ export type { Skill, SkillCategory, SkillStatus, SkillCategoryMeta } from "./ski
 export { categories } from "./skill-types";
 
 export {
-  archivedSkills,
   catalogueMeta,
   MANIFEST_VERSION,
   skillCounts,
   skills,
 } from "./skills.generated";
 
-import { archivedSkills, skills } from "./skills.generated";
+import { skills } from "./skills.generated";
 import type { Skill, SkillCategory } from "./skill-types";
 
 /** Active skills for one category, in generated (alphabetical) order. */
@@ -25,7 +24,7 @@ export function skillsInCategory(category: SkillCategory): Skill[] {
   return skills.filter((skill) => skill.category === category);
 }
 
-/** Look up any skill by slug, active first, then archived. */
+/** Look up a served skill by slug. */
 export function findSkill(slug: string): Skill | undefined {
-  return skills.find((skill) => skill.slug === slug) ?? archivedSkills.find((skill) => skill.slug === slug);
+  return skills.find((skill) => skill.slug === slug);
 }

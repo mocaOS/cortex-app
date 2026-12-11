@@ -273,25 +273,6 @@ a:hover {
   padding: 0.05rem 0.35rem;
 }
 
-.muted-badge {
-  color: var(--dim);
-  text-transform: uppercase;
-}
-
-.archived-section .section-heading h2 {
-  color: var(--dim);
-}
-
-.archived-item {
-  background: transparent;
-}
-
-.archive-path {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.72rem;
-  color: var(--dim);
-}
-
 .modal-overlay {
   position: fixed;
   inset: 0;

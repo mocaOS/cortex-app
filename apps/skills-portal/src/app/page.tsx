@@ -1,4 +1,4 @@
-import { archivedSkills, categories, catalogueMeta, skills, skillsInCategory } from "@/data/skills";
+import { categories, catalogueMeta, skills, skillsInCategory } from "@/data/skills";
 import { SkillsClient } from "./skills-client";
 
 export default function Home() {
@@ -64,7 +64,7 @@ export default function Home() {
         </p>
         <p className="meta-line">
           v{catalogueMeta.rootVersion} · {catalogueMeta.active} active skills ·{" "}
-          {catalogueMeta.archived} archived · {catalogueMeta.files} hashed files
+          {catalogueMeta.files} hashed files
         </p>
       </header>
 
@@ -89,16 +89,6 @@ export default function Home() {
               </ul>
             </section>
           ))}
-          <section>
-            <h2>ARCHIVED</h2>
-            <ul>
-              {archivedSkills.map((skill) => (
-                <li key={skill.slug}>
-                  <strong>{skill.name}</strong> — {skill.description} ({skill.entry})
-                </li>
-              ))}
-            </ul>
-          </section>
         </main>
       </noscript>
 

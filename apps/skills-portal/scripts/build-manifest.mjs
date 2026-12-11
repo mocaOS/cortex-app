@@ -16,6 +16,10 @@
  * `cortexskills.org/{skill}/SKILL.md` stays fetchable, `index.json` stays at a
  * stable URL, and regeneration is byte-for-byte idempotent.
  *
+ * The v2 catalogue is active-only: the four archived v1-only skills (`apps`,
+ * `trainings`, `videogen`, `x402`) were dropped, so `totals.archived` is a
+ * constant 0 and no repository path is ever advertised to a visiting agent.
+ *
  * Run:   node apps/skills-portal/scripts/build-manifest.mjs
  * Check: node apps/skills-portal/scripts/build-manifest.mjs --check
  *
@@ -36,7 +40,6 @@ import { fileURLToPath } from "node:url";
 const ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const REPO_ROOT = join(ROOT, "..", "..");
 const PUBLIC_DIR = join(ROOT, "public");
-const ARCHIVE_DIR = join(REPO_ROOT, "skills", "archive");
 const INDEX_FILE = join(PUBLIC_DIR, "index.json");
 const GENERATED_FILE = join(ROOT, "src", "data", "skills.generated.ts");
 
@@ -70,12 +73,11 @@ const EXCLUDED_EXTENSIONS = new Set([
 
 /** Skills are grouped for the portal; the set is closed on purpose. */
 const CATEGORIES = ["core", "features", "harnesses", "ecosystem", "design"];
-const STATUSES = ["active", "archived"];
+const STATUSES = ["active"];
 const REQUIRED_FIELDS = ["name", "version", "description", "category", "status"];
 const SEMVER = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 
 const errors = [];
-const warnings = [];
 
 /**
  * Minimal YAML frontmatter reader: top-level `key: value` scalars only.
@@ -110,8 +112,8 @@ function parseFrontmatter(markdown) {
   return out;
 }
 
-/** Validate one SKILL.md; `strict` turns warnings into hard failures. */
-function readSkillMeta(absPath, { strict }) {
+/** Validate one SKILL.md; a problem is always a hard failure. */
+function readSkillMeta(absPath) {
   const markdown = readFileSync(absPath, "utf8");
   const meta = parseFrontmatter(markdown);
   const label = relative(REPO_ROOT, absPath).split(sep).join("/");
@@ -134,9 +136,7 @@ function readSkillMeta(absPath, { strict }) {
   }
 
   if (problems.length) {
-    const message = `${label}: ${problems.join("; ")}`;
-    if (strict) errors.push(message);
-    else warnings.push(message);
+    errors.push(`${label}: ${problems.join("; ")}`);
   }
 
   return {
@@ -144,7 +144,7 @@ function readSkillMeta(absPath, { strict }) {
     version: meta.version ?? null,
     description: meta.description ?? null,
     category: meta.category ?? null,
-    status: meta.status ?? (strict ? "active" : "archived"),
+    status: meta.status ?? "active",
     markdown,
   };
 }
@@ -162,11 +162,11 @@ function walkFiles(dir) {
   return files;
 }
 
-function fileRecord(absPath, baseDir, { leadingSlash = true } = {}) {
+function fileRecord(absPath, baseDir) {
   const data = readFileSync(absPath);
   const rel = relative(baseDir, absPath).split(sep).join("/");
   return {
-    path: leadingSlash ? "/" + rel : rel,
+    path: "/" + rel,
     sha256: createHash("sha256").update(data).digest("hex"),
     bytes: data.length,
   };
@@ -180,12 +180,12 @@ function isSkillDir(absPath) {
   }
 }
 
-function hashSkillFiles(dir, baseDir, { leadingSlash = true } = {}) {
+function hashSkillFiles(dir, baseDir) {
   return walkFiles(dir)
     .filter((f) => !EXCLUDED_EXTENSIONS.has(f.slice(f.lastIndexOf(".")).toLowerCase()))
     .filter((f) => !EXCLUDED_FILES.has(f.split(sep).pop() ?? ""))
     .sort()
-    .map((f) => fileRecord(f, baseDir, { leadingSlash }));
+    .map((f) => fileRecord(f, baseDir));
 }
 
 const activeSkills = [];
@@ -201,7 +201,7 @@ for (const entry of readdirSync(PUBLIC_DIR, { withFileTypes: true }).sort((a, b)
     continue;
   }
 
-  const meta = readSkillMeta(join(dir, "SKILL.md"), { strict: true });
+  const meta = readSkillMeta(join(dir, "SKILL.md"));
   if (meta.status !== "active") {
     errors.push(`public/${entry.name}/SKILL.md: active public skill must declare \`status: active\``);
   }
@@ -224,42 +224,12 @@ if (!existsSync(rootSkillPath)) {
   errors.push("public/SKILL.md: missing root skill");
 }
 const rootMeta = existsSync(rootSkillPath)
-  ? readSkillMeta(rootSkillPath, { strict: true })
+  ? readSkillMeta(rootSkillPath)
   : { name: null, version: null, description: null, category: null, status: "active" };
 const rootFile = existsSync(rootSkillPath) ? fileRecord(rootSkillPath, PUBLIC_DIR) : null;
 
-const archivedSkills = [];
-if (existsSync(ARCHIVE_DIR)) {
-  for (const entry of readdirSync(ARCHIVE_DIR, { withFileTypes: true }).sort((a, b) =>
-    a.name.localeCompare(b.name),
-  )) {
-    if (!entry.isDirectory() || EXCLUDED_DIRS.has(entry.name)) continue;
-    const dir = join(ARCHIVE_DIR, entry.name);
-    if (!isSkillDir(dir)) {
-      warnings.push(`skills/archive/${entry.name}/: directory has no SKILL.md`);
-      continue;
-    }
-
-    const meta = readSkillMeta(join(dir, "SKILL.md"), { strict: false });
-    archivedSkills.push({
-      slug: entry.name,
-      name: meta.name,
-      description: meta.description,
-      version: meta.version,
-      category: meta.category,
-      status: "archived",
-      entry: `skills/archive/${entry.name}/SKILL.md`,
-      files: hashSkillFiles(dir, REPO_ROOT, { leadingSlash: false }),
-    });
-  }
-}
-
-const allSkills = [...activeSkills, ...archivedSkills];
-const allFiles = [
-  ...activeSkills.flatMap((s) => s.files),
-  ...archivedSkills.flatMap((s) => s.files),
-  ...(rootFile ? [rootFile] : []),
-];
+const allSkills = activeSkills;
+const allFiles = [...activeSkills.flatMap((s) => s.files), ...(rootFile ? [rootFile] : [])];
 
 const manifest = {
   $schema: "https://cortexskills.org/index.json",
@@ -275,7 +245,8 @@ const manifest = {
   skills: allSkills,
   totals: {
     active: activeSkills.length,
-    archived: archivedSkills.length,
+    // Schema-stable in manifest_version 2; the v2 surface is active-only.
+    archived: 0,
     files: allFiles.length,
     bytes: allFiles.reduce((n, f) => n + f.bytes, 0),
   },
@@ -318,28 +289,10 @@ ${portalSkills
   .join("\n")}
 ];
 
-export const archivedSkills: Skill[] = [
-${archivedSkills
-  .map(
-    (s) => `  {
-    slug: ${tsValue(s.slug)},
-    name: ${tsValue(s.name)},
-    description: ${tsValue(s.description)},
-    version: ${tsValue(s.version)},
-    category: ${tsValue(s.category)},
-    status: ${tsValue(s.status)},
-    entry: ${tsValue(s.entry)},
-    url: ${tsValue(s.entry)},
-  },`,
-  )
-  .join("\n")}
-];
-
 export const catalogueMeta = {
   manifestVersion: MANIFEST_VERSION,
   rootVersion: ${tsValue(rootMeta.version)},
   active: ${manifest.totals.active},
-  archived: ${manifest.totals.archived},
   files: ${manifest.totals.files},
   bytes: ${manifest.totals.bytes},
 } as const;
@@ -358,7 +311,6 @@ if (errors.length) {
   for (const error of errors) console.error(`  - ${error}`);
   process.exit(1);
 }
-for (const warning of warnings) console.warn(`WARNING: ${warning}`);
 
 if (CHECK) {
   const stale = [];

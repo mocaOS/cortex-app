@@ -146,7 +146,7 @@ Re-provision:
 | API keys (`cortex_ro_`, `cortex_rw_`, `cortex_pub_`) | Scoped keys bound to principals and scopes |
 | Webhooks | `cortex_watch` consumers or replica sync; run a poller if a receiver must be pushed |
 | Git connectors | Re-create as ingestion scripts using `cortex record` |
-| x402 monetised keys | Archived with the `x402` skill; mint a read-only key for the same surface |
+| x402 monetised keys | Dropped in v2; mint a scoped read-only key for the same surface |
 
 Never copy v1 API key strings into v2 and expect them to work. Prefixes and permission
 models changed.

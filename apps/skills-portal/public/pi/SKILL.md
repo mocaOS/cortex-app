@@ -45,11 +45,12 @@ pi update --extensions
 The extension expects a running instance: `npx @mocaos/cortex init` once, then either
 `cortex serve` (HTTP) or the extension's embedded client over the local SQLite file.
 
-Skills for Pi live in `~/.agents/skills/<name>/SKILL.md` or `.agents/skills/`. This
-monorepo makes them installable in one line:
+Skills for Pi live in `~/.agents/skills/<name>/SKILL.md` or `.agents/skills/`.
+`cortexskills.org` serves each one, so an install is a fetch per skill:
 
 ```bash
-npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a pi -g
+npx skills add https://cortexskills.org/cortex -a pi -g
+npx skills add https://cortexskills.org/mcp -a pi -g
 ```
 
 ## Self-service setup (agent-driven)

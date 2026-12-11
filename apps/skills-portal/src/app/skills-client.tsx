@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { archivedSkills, categories, skillsInCategory } from "@/data/skills";
+import { categories, skillsInCategory } from "@/data/skills";
 import { renderMarkdown } from "@/lib/markdown";
 
 type OpenSkill = { slug: string; title: string } | null;
@@ -144,25 +144,6 @@ export function SkillsClient() {
           </section>
         );
       })}
-
-      <section className="skill-section archived-section">
-        <div className="section-heading">
-          <h2>ARCHIVED</h2>
-          <p>v1-only skills, kept for v1 operators — not installed by v2 agents</p>
-        </div>
-        <ul className="skill-list">
-          {archivedSkills.map((skill) => (
-            <li key={skill.slug} className="skill-item archived-item">
-              <span className="skill-title-row">
-                <span className="skill-name">{skill.name}</span>
-                <span className="version-badge muted-badge">archived</span>
-              </span>
-              <span className="skill-desc">{skill.description}</span>
-              <code className="archive-path">{skill.entry}</code>
-            </li>
-          ))}
-        </ul>
-      </section>
 
       {open && (
         <div

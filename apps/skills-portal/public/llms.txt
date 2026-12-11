@@ -52,7 +52,3 @@ through derived artifacts. Recall abstains with `nothing_known` instead of guess
   the SDK, MCP, scoped keys, evidence-first UI patterns, and Cortex design tokens.
 - `cortexskills.org/cortex-design/SKILL.md` — Bold Typography tokens and components for
   vibecoded dashboards and graph inspectors.
-
-## Archived
-`apps`, `x402`, `trainings`, `videogen` — v1-only skills, kept at
-`skills/archive/<slug>/SKILL.md` and listed in `/index.json` with `"status": "archived"`.

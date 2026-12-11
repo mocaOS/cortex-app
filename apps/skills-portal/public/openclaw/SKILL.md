@@ -41,8 +41,10 @@ openclaw skills install ./apps/skills-portal/public/openclaw --as cortex
 # All agents
 openclaw skills install ./apps/skills-portal/public/openclaw --as cortex --global
 
-# From a registry / git source
-openclaw skills install skills-sh:mocaOS/cortex-skills/openclaw --as cortex
+# From cortexskills.org
+mkdir -p ./.cortex-skills/openclaw
+curl -fsSL https://cortexskills.org/openclaw/SKILL.md -o ./.cortex-skills/openclaw/SKILL.md
+openclaw skills install ./.cortex-skills/openclaw --as cortex
 
 openclaw skills update --all
 ```
@@ -58,7 +60,7 @@ session sees `cortex` in the skill list.
 `skills.entries.cortex.env` block (`CORTEX_URL`, `CORTEX_API_KEY`, `CORTEX_SCOPE`); it
 deep-merges beside unrelated servers and skills, backs up any rewritten file to
 `<file>.cortex.bak`, and repeats byte-identically. The skill directory itself still comes from
-`openclaw skills install` (or `npx skills add mocaOS/cortex-skills --skill cortex -a openclaw`).
+`openclaw skills install` (or download it from `https://cortexskills.org/openclaw` first).
 
 ```bash
 cortex install openclaw                          # or --dry-run for the plan and key diff

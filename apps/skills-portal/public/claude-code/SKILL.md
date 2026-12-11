@@ -124,10 +124,12 @@ The complete source menu with every MCP action and HTTP route is in `/setup/SKIL
 
 ```bash
 # Project skills → .claude/skills/
-npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a claude-code
+npx skills add https://cortexskills.org/cortex -a claude-code
+npx skills add https://cortexskills.org/mcp -a claude-code
 
 # Personal skills → ~/.claude/skills/
-npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a claude-code -g
+npx skills add https://cortexskills.org/cortex -a claude-code -g
+npx skills add https://cortexskills.org/mcp -a claude-code -g
 ```
 
 Claude Code walks parent directories to the repo root, so a project install covers
@@ -162,9 +164,10 @@ const commands = buildClaudeInstallCommands({ baseUrl: "http://127.0.0.1:8787" }
 console.log(commands); // claude mcp add --transport http, stdio install, npx skills add
 ```
 
-`npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a claude-code` is the verified
-one-command skill install; `claude mcp add --transport http cortex http://127.0.0.1:8787/mcp
---header "X-API-Key: ${CORTEX_API_KEY}"` is the verified one-command MCP install.
+`npx skills add https://cortexskills.org/cortex -a claude-code` fetches the skill (with
+`npx @mocaos/cortex install claude-code` for the MCP server and hooks);
+`claude mcp add --transport http cortex http://127.0.0.1:8787/mcp
+--header "X-API-Key: ${CORTEX_API_KEY}"` is the verified manual one-command MCP install.
 
 Skill frontmatter fields that matter for Cortex skills: `name`, `description`,
 `when_to_use`, `disable-model-invocation`, `allowed-tools`, `disallowed-tools`, `model`,

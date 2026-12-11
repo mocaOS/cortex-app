@@ -117,10 +117,12 @@ menu with every MCP action and HTTP route is in `/setup/SKILL.md` and `/mcp/SKIL
 
 ```bash
 # Project skills → .agents/skills/ (or .opencode/skills/)
-npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a opencode
+npx skills add https://cortexskills.org/cortex -a opencode
+npx skills add https://cortexskills.org/mcp -a opencode
 
 # Global → ~/.config/opencode/skills/
-npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a opencode -g
+npx skills add https://cortexskills.org/cortex -a opencode -g
+npx skills add https://cortexskills.org/mcp -a opencode -g
 ```
 
 Or copy a directory manually:
@@ -158,9 +160,10 @@ console.log(buildOpenCodeInstallCommands({ baseUrl: "http://127.0.0.1:8787" }).c
 export const CortexMemory = createOpenCodeCortexPlugin({ dbPath: ".cortex/scope.db" });
 ```
 
-`npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a opencode` is the verified
-one-command skill install; `opencode mcp add cortex --url http://127.0.0.1:8787/mcp --header
-'X-API-Key={env:CORTEX_API_KEY}'` is the verified one-command MCP install.
+`curl -fsSL https://cortexskills.org/cortex/SKILL.md` (or `npx skills add
+https://cortexskills.org/cortex -a opencode`) fetches the skill; `npx @mocaos/cortex install
+opencode` wires the MCP server and `opencode mcp add cortex --url http://127.0.0.1:8787/mcp
+--header 'X-API-Key={env:CORTEX_API_KEY}'` is the verified manual one-command MCP install.
 
 Hide a skill from auto-selection while keeping it invocable:
 

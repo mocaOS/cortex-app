@@ -27,8 +27,9 @@ public/<skill>/SKILL.md   ──build-manifest.mjs──▶  public/index.json
   `description`, `category`, `status`) and fails non-zero if an active skill is missing a
   required field, declares an unknown category/status, or a `public/` directory has no
   `SKILL.md`.
-- It hashes every distributable file (sha256 + bytes), emits `manifest_version: 2`, and
-  includes archived skills from `skills/archive/` with `"status": "archived"`.
+- It hashes every distributable file (sha256 + bytes) and emits `manifest_version: 2`.
+  The catalogue is active-only: every `public/<skill>/` folder is a served skill, and
+  `totals.archived` stays `0`.
 - It writes the portal catalogue. `src/data/skills.ts` only re-exports it — never
   hand-maintain a second catalogue.
 
@@ -68,8 +69,8 @@ artifacts differ.
 3. Run `npm run manifest` and commit the two generated artifacts with the skill.
 4. `npm run check:manifest` must exit 0.
 
-Archived v1-only skills live outside `public/` at `skills/archive/<slug>/SKILL.md` with
-`status: archived`; they still appear in `index.json`, pointing at the repository path.
+Every skill under `public/<slug>/SKILL.md` declares `status: active`; the portal lists
+exactly those folders, so a removed skill disappears from the UI and from `index.json`.
 
 ## Dependencies
 

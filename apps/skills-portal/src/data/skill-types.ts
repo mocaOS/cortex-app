@@ -8,7 +8,7 @@
 
 export type SkillCategory = "core" | "features" | "harnesses" | "ecosystem" | "design";
 
-export type SkillStatus = "active" | "archived";
+export type SkillStatus = "active";
 
 export interface Skill {
   slug: string;
@@ -17,9 +17,9 @@ export interface Skill {
   version: string;
   category: SkillCategory;
   status: SkillStatus;
-  /** Manifest path: `/cortex/SKILL.md` for active, `skills/archive/...` for archived. */
+  /** Manifest path, e.g. `/cortex/SKILL.md`. */
   entry: string;
-  /** Public fetch URL for active skills; repository path for archived skills. */
+  /** Public fetch URL, e.g. `https://cortexskills.org/cortex/SKILL.md`. */
   url: string;
 }
 
