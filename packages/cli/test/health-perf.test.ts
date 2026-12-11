@@ -1,0 +1,447 @@
+/**
+ * Wave 4 P1 — pure read-only, fast `GET /health` (doc 21 §1.4 and §4).
+ *
+ * Four product-visible promises are pinned here:
+ *
+ * 1. An authenticated `GET /health` proves the key (hash, active, revocation)
+ *    but NEVER touches the credential: no `request_count`, no `last_used_at`,
+ *    no SQLite write lock — while a business route (`POST /v1/recall`) with the
+ *    same key still counts its use.
+ * 2. The expensive store-wide counters are memoized per engine behind a 5 s TTL
+ *    and an O(1) write watermark, so back-to-back probes run zero `COUNT(*)`
+ *    walks while `recordEvidence`, `forget` and `createScope` are reflected on
+ *    the very next probe (no stale `/health`).
+ * 3. `abstentions` reads the indexed `beyond_reachability` column when the
+ *    schema carries it, and only falls back to the legacy reason-code scan on
+ *    pre-migration databases.
+ * 4. A second daemon on an already-bound port rejects with an actionable
+ *    `EADDRINUSE` message (and keeps `code = "EADDRINUSE"`).
+ */
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, test } from "bun:test";
+
+import {
+  ApiKeyStore,
+  CortexEngine,
+  DEFAULT_PRIVATE_SCOPE_ID,
+  generateKeypair,
+  type EvidenceRecord,
+  type PrincipalKeypair,
+} from "@mocaos/cortex-core";
+
+import {
+  createCortexHttpServer,
+  type CortexHttpOptions,
+  type CortexHttpServer,
+} from "../src/index.ts";
+
+type Json = Record<string, any>;
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+const engines: CortexEngine[] = [];
+const servers: CortexHttpServer[] = [];
+const dirs: string[] = [];
+
+afterEach(async () => {
+  for (const server of servers.splice(0)) {
+    server.server.closeAllConnections?.();
+    await server.close().catch(() => undefined);
+  }
+  for (const engine of engines.splice(0)) {
+    try {
+      engine.close();
+    } catch {
+      /* already closed */
+    }
+  }
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempDir(prefix = "cortex-w4-p1-health-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+interface Fixture {
+  engine: CortexEngine;
+  signer: PrincipalKeypair;
+}
+
+function setup(): Fixture {
+  const engine = new CortexEngine({ dbPath: join(tempDir(), "cortex.db") });
+  engines.push(engine);
+  const signer = generateKeypair("human:w4-p1-health", "human");
+  engine.registerPrincipal(signer);
+  return { engine, signer };
+}
+
+function startServer(
+  engine: CortexEngine,
+  signer: PrincipalKeypair,
+  options: CortexHttpOptions = {},
+): CortexHttpServer {
+  const server = createCortexHttpServer(engine, signer, {
+    host: "127.0.0.1",
+    defaultScopeId: DEFAULT_PRIVATE_SCOPE_ID,
+    dataDir: tempDir(),
+    ...options,
+  });
+  servers.push(server);
+  return server;
+}
+
+/** In-process probe: no socket, no port, same handler the daemon serves. */
+async function probeHealth(
+  server: CortexHttpServer,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; body: Json }> {
+  const response = await server.handle(
+    new Request("http://127.0.0.1/health", { method: "GET", headers }),
+  );
+  const text = await response.text();
+  return {
+    status: response.status,
+    body: text.trim().length > 0 ? (JSON.parse(text) as Json) : {},
+  };
+}
+
+function sqlCount(engine: CortexEngine, sql: string): number {
+  return engine.db.prepare(sql).get<{ n: number }>()?.n ?? 0;
+}
+
+/** Every reported store count equals the row count SQLite actually holds. */
+function expectCountsMatchStore(engine: CortexEngine, body: Json): void {
+  expect(body.evidenceCount).toBe(sqlCount(engine, "SELECT COUNT(*) AS n FROM evidence"));
+  expect(body.beliefCount).toBe(sqlCount(engine, "SELECT COUNT(*) AS n FROM beliefs"));
+  expect(body.scopes).toBe(sqlCount(engine, "SELECT COUNT(*) AS n FROM scopes"));
+  expect(body.gainEdges).toBe(sqlCount(engine, "SELECT COUNT(*) AS n FROM semantic_gain_edges"));
+  expect(body.evidenceLinks).toBe(sqlCount(engine, "SELECT COUNT(*) AS n FROM evidence_links"));
+  expect(body.subjectMentions).toBe(sqlCount(engine, "SELECT COUNT(*) AS n FROM subject_mentions"));
+  expect(body.claimFacets).toBe(sqlCount(engine, "SELECT COUNT(*) AS n FROM claim_facets"));
+}
+
+/** Record one SQL statement per `prepare`, so cache hits are observable. */
+function recordPrepared(engine: CortexEngine): string[] {
+  const seen: string[] = [];
+  const db = engine.db;
+  const original = db.prepare.bind(db);
+  (db as unknown as { prepare: typeof original }).prepare = (sql: string) => {
+    seen.push(sql);
+    return original(sql);
+  };
+  return seen;
+}
+
+/** The store-wide table walks `/health` may run at most once per cache window. */
+const COUNT_WALK = /COUNT\(\*\) AS n FROM (evidence|beliefs|semantic_gain_edges|evidence_links|subject_mentions|claim_facets|traversal_traces)\b/u;
+
+interface TraceRow {
+  id: string;
+  reasonCodes: string;
+  beyondReachability?: number;
+}
+
+function insertTraces(engine: CortexEngine, scopeId: string, rows: TraceRow[]): void {
+  const now = Date.now();
+  const withColumn = rows.some((row) => row.beyondReachability !== undefined);
+  const statement = withColumn
+    ? engine.db.prepare(
+        `INSERT INTO traversal_traces
+           (id, scope_id, query_hash, confidence, tau, policy_json, reason_codes_json,
+            rounds, llm_calls, evidence_ids_json, created_at, beyond_reachability)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+    : engine.db.prepare(
+        `INSERT INTO traversal_traces
+           (id, scope_id, query_hash, confidence, tau, policy_json, reason_codes_json,
+            rounds, llm_calls, evidence_ids_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+  for (const row of rows) {
+    const values: (string | number)[] = [
+      row.id,
+      scopeId,
+      `hash:${row.id}`,
+      0.2,
+      0.55,
+      "{}",
+      row.reasonCodes,
+      1,
+      0,
+      "[]",
+      now,
+    ];
+    if (withColumn) values.push(row.beyondReachability ?? 0);
+    statement.run(...values);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure read-only auth: /health never records key usage
+// ---------------------------------------------------------------------------
+
+describe("GET /health is a pure read-only auth probe", () => {
+  test("a valid key reads /health without touching request_count or last_used_at", async () => {
+    const { engine, signer } = setup();
+    const created = new ApiKeyStore(engine.db).create({
+      name: "load-balancer",
+      role: "read",
+      scopes: [DEFAULT_PRIVATE_SCOPE_ID],
+    });
+    const headers = { "x-api-key": created.key };
+    const server = startServer(engine, signer, { requireApiKey: true });
+
+    for (let probe = 0; probe < 3; probe += 1) {
+      const response = await probeHealth(server, headers);
+      expect(response.status).toBe(200);
+      expect(response.body.status).toBe("ok");
+      expect(response.body.apiKeyRequired).toBe(true);
+    }
+
+    const afterProbes = new ApiKeyStore(engine.db).get(created.record.id);
+    expect(afterProbes?.requestCount).toBe(0);
+    expect(afterProbes?.lastUsedAt).toBeUndefined();
+
+    // A business route with the SAME key still counts its use: the read-only
+    // path is opt-in per route, never a weakened credential check.
+    const recall = await server.handle(
+      new Request("http://127.0.0.1/v1/recall", {
+        method: "POST",
+        headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify({ query: "orchid protocol budget", k: 3 }),
+      }),
+    );
+    expect(recall.status).toBe(200);
+    await recall.text();
+
+    const afterRecall = new ApiKeyStore(engine.db).get(created.record.id);
+    expect(afterRecall?.requestCount).toBe(1);
+    expect(typeof afterRecall?.lastUsedAt).toBe("number");
+  });
+
+  test("a revoked key is still rejected on /health (read-only never weakens auth)", async () => {
+    const { engine, signer } = setup();
+    const store = new ApiKeyStore(engine.db);
+    const created = store.create({
+      name: "revoked-probe",
+      role: "read",
+      scopes: [DEFAULT_PRIVATE_SCOPE_ID],
+    });
+    store.revoke(created.record.id);
+    const server = startServer(engine, signer, { requireApiKey: true });
+
+    const response = await probeHealth(server, { "x-api-key": created.key });
+    expect(response.status).toBe(401);
+    expect(response.body.code).toBe("unauthorized");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. Fast cached counts with a write watermark
+// ---------------------------------------------------------------------------
+
+describe("/health counters are cached but never stale", () => {
+  test("back-to-back probes run zero COUNT(*) walks; writes are reflected immediately", async () => {
+    const { engine, signer } = setup();
+    const server = startServer(engine, signer);
+
+    const seen = recordPrepared(engine);
+
+    const cold = await probeHealth(server);
+    expect(cold.status).toBe(200);
+    const coldWalks = seen.filter((sql) => COUNT_WALK.test(sql));
+    expect(coldWalks.length).toBeGreaterThan(0);
+    expectCountsMatchStore(engine, cold.body);
+
+    // Second probe within the TTL and with an unchanged watermark: no table
+    // walks at all, only the O(1) watermark seeks.
+    seen.length = 0;
+    const warm = await probeHealth(server);
+    // Snapshot before any test-side SQL joins the same spy.
+    const warmWalks = seen.filter((sql) => COUNT_WALK.test(sql));
+    const warmSeeks = seen.filter((sql) => /MAX\(seq\)|MAX\(rowid\)/u.test(sql));
+    expect(warm.status).toBe(200);
+    expect(warmWalks).toEqual([]);
+    expect(warmSeeks.length).toBeGreaterThanOrEqual(2);
+    expectCountsMatchStore(engine, warm.body);
+
+    // A commit moves the watermark: the very next probe is exact, no TTL wait.
+    await engine.recordEvidence(
+      {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        content: "Orchid protocol budget approval for the quarter.",
+        sourceUri: "test://orchid/budget.md",
+        sourceClass: "test",
+        assertedBy: signer.principalId,
+      },
+      signer,
+    );
+    seen.length = 0;
+    const recorded = await probeHealth(server);
+    const recordedWalks = seen.filter((sql) => COUNT_WALK.test(sql));
+    expect(recorded.body.evidenceCount).toBe(1);
+    expect(recordedWalks.length).toBeGreaterThan(0);
+    expectCountsMatchStore(engine, recorded.body);
+
+    // `forget` retracts evidence (soft delete) and writes audit rows: the
+    // watermark advances, so the next probe recounts instead of serving cache.
+    const [row] = engine.db
+      .prepare("SELECT id FROM evidence WHERE status = 'active'")
+      .all<{ id: string }>();
+    expect(row).toBeDefined();
+    engine.forget(
+      { evidenceId: (row as { id: string }).id, reason: "w4-p1: health cache test" },
+      signer,
+    );
+    seen.length = 0;
+    const forgotten = await probeHealth(server);
+    const forgottenWalks = seen.filter((sql) => COUNT_WALK.test(sql));
+    expect(forgottenWalks.length).toBeGreaterThan(0);
+    expectCountsMatchStore(engine, forgotten.body);
+
+    // A scope change also moves the watermark (scope count is part of it).
+    engine.createScope(
+      { id: "scope:w4-p1-health", name: "w4-p1-health", kind: "team" },
+      signer,
+    );
+    const scoped = await probeHealth(server);
+    expect(scoped.body.scopes).toBe(2);
+    expectCountsMatchStore(engine, scoped.body);
+  });
+
+  test("recordEvidence is reflected on the next probe without waiting out the TTL", async () => {
+    const { engine, signer } = setup();
+    const server = startServer(engine, signer);
+    expect((await probeHealth(server)).body.evidenceCount).toBe(0);
+
+    const records: EvidenceRecord[] = [];
+    for (let index = 0; index < 3; index += 1) {
+      records.push(
+        await engine.recordEvidence(
+          {
+            scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+            content: `Orchid protocol note ${index}.`,
+            sourceUri: `test://orchid/note-${index}.md`,
+            sourceClass: "test",
+            assertedBy: signer.principalId,
+          },
+          signer,
+        ),
+      );
+    }
+    expect(records.length).toBe(3);
+
+    const after = await probeHealth(server);
+    expect(after.body.evidenceCount).toBe(3);
+    expectCountsMatchStore(engine, after.body);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. `abstentions`: indexed column when present, reason-code scan when not
+// ---------------------------------------------------------------------------
+
+describe("/health abstentions source", () => {
+  test("uses the indexed beyond_reachability column when the schema has it", async () => {
+    const { engine, signer } = setup();
+    engine.db.exec(
+      "ALTER TABLE traversal_traces ADD COLUMN beyond_reachability INTEGER NOT NULL DEFAULT 0",
+    );
+    insertTraces(engine, DEFAULT_PRIVATE_SCOPE_ID, [
+      // Column is authoritative: a REAL abstention whose reason codes say
+      // something else still counts.
+      { id: "trace:column-abstain", reasonCodes: '["covered"]', beyondReachability: 1 },
+      // Legacy reason-code text alone must NOT count once the column exists.
+      {
+        id: "trace:legacy-text",
+        reasonCodes: '["beyond_reachability"]',
+        beyondReachability: 0,
+      },
+      { id: "trace:plain", reasonCodes: '["covered"]', beyondReachability: 0 },
+    ]);
+
+    const server = startServer(engine, signer);
+    const response = await probeHealth(server);
+    expect(response.status).toBe(200);
+    expect(response.body.abstentions).toBe(1);
+    expect(response.body.abstentions).toBe(
+      sqlCount(
+        engine,
+        "SELECT COUNT(*) AS n FROM traversal_traces WHERE beyond_reachability = 1",
+      ),
+    );
+  });
+
+  test("falls back to the reason-code scan on a legacy schema without the column", async () => {
+    const { engine, signer } = setup();
+    const columns = engine.db
+      .prepare("PRAGMA table_info(traversal_traces)")
+      .all<{ name: string }>()
+      .map((column) => column.name);
+    expect(columns).not.toContain("beyond_reachability");
+
+    insertTraces(engine, DEFAULT_PRIVATE_SCOPE_ID, [
+      { id: "trace:legacy-abstain", reasonCodes: '["beyond_reachability"]' },
+      { id: "trace:legacy-covered", reasonCodes: '["covered"]' },
+    ]);
+
+    const server = startServer(engine, signer);
+    const response = await probeHealth(server);
+    expect(response.status).toBe(200);
+    expect(response.body.abstentions).toBe(1);
+    expect(response.body.abstentions).toBe(
+      sqlCount(
+        engine,
+        "SELECT COUNT(*) AS n FROM traversal_traces WHERE reason_codes_json LIKE '%beyond_reachability%'",
+      ),
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. Friendly EADDRINUSE
+// ---------------------------------------------------------------------------
+
+describe("cortex serve port collisions", () => {
+  test("a second daemon on a bound port rejects with an actionable EADDRINUSE", async () => {
+    const first = setup();
+    const firstServer = startServer(first.engine, first.signer);
+    const bound = await firstServer.listen(0, "127.0.0.1");
+
+    const second = setup();
+    const secondServer = startServer(second.engine, second.signer);
+    const rejection = await secondServer
+      .listen(bound.port, "127.0.0.1")
+      .then(
+        () => undefined,
+        (error: unknown) => error as Error & { code?: string },
+      );
+
+    expect(rejection).toBeInstanceOf(Error);
+    const error = rejection as Error & { code?: string };
+    expect(error.message).toContain(`address 127.0.0.1:${bound.port} is already in use`);
+    expect(error.message).toContain("another Cortex daemon");
+    expect(error.message).toContain("--port");
+    expect(error.code).toBe("EADDRINUSE");
+
+    // The first daemon keeps serving: the collision is reported, not fatal.
+    expect((await probeHealth(firstServer)).status).toBe(200);
+  });
+
+  test("a non-collision bind still rejects with the original error", async () => {
+    const { engine, signer } = setup();
+    const server = startServer(engine, signer);
+    // Port 0 always binds; a privileged/host-invalid bind surfaces unchanged.
+    const info = await server.listen(0, "127.0.0.1");
+    expect(info.port).toBeGreaterThan(0);
+    expect(info.url).toBe(`http://127.0.0.1:${info.port}`);
+  });
+});

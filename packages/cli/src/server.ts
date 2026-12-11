@@ -3768,9 +3768,100 @@ export function deriveCapabilities(ctx: CortexHttpContext): StackCapabilities {
   };
 }
 
-export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObject {
-  const engine = ctx.engine;
-  const scopes = engine.listScopes();
+/**
+ * Expensive store-wide counters reported by `GET /health`.
+ *
+ * Load balancers and the systemd watchdog poll this route, so the `COUNT(*)`
+ * table walks are memoized per engine behind a short TTL **and** an O(1)
+ * write watermark: `PRAGMA data_version`, `MAX(seq)` on `audit_log`,
+ * `MAX(rowid)` on `traversal_traces` and `COUNT(*)` on the tiny `scopes`
+ * table. All four are rightmost-leaf / small-table seeks (< 0.05 ms), so a
+ * cached answer costs microseconds while any write, forget, scope change or
+ * new traversal trace moves the watermark and the next probe is exact.
+ */
+interface HealthCounts {
+  scopes: number;
+  evidenceCount: number;
+  beliefCount: number;
+  gainEdges: number;
+  evidenceLinks: number;
+  subjectMentions: number;
+  claimFacets: number;
+  abstentions: number;
+}
+
+interface HealthWatermark {
+  dataVersion: number;
+  auditMaxSeq: number;
+  traceMaxRowid: number;
+  scopeCount: number;
+}
+
+interface CachedHealthCounts extends HealthWatermark {
+  counts: HealthCounts;
+  cachedAt: number;
+}
+
+const HEALTH_COUNTS_TTL_MS = 5_000;
+
+const HEALTH_COUNTS_CACHE = new WeakMap<CortexEngine, CachedHealthCounts>();
+
+/** Whether this engine's `traversal_traces` carries the indexed column. */
+const HEALTH_TRACE_COLUMN_CACHE = new WeakMap<CortexEngine, boolean>();
+
+/** First numeric column of a one-row scalar query; `0` when it cannot answer. */
+function healthScalar(engine: CortexEngine, sql: string): number {
+  try {
+    const row = engine.db.prepare(sql).get<Record<string, unknown>>();
+    if (!row) return 0;
+    const value = Object.values(row)[0];
+    return typeof value === "number" && Number.isFinite(value) ? value : 0;
+  } catch {
+    /* a pre-enrichment / pre-api-key database answers `0`, never a 500 */
+    return 0;
+  }
+}
+
+/** O(1) write epoch: every reported count moves at least one of these. */
+function healthWatermark(engine: CortexEngine): HealthWatermark {
+  return {
+    // Bumped by any OTHER connection's commit; own writes are covered by the
+    // two B-tree rightmost-leaf seeks and the tiny `scopes` count below.
+    dataVersion: healthScalar(engine, "PRAGMA data_version"),
+    auditMaxSeq: healthScalar(engine, "SELECT COALESCE(MAX(seq), 0) AS n FROM audit_log"),
+    traceMaxRowid: healthScalar(
+      engine,
+      "SELECT COALESCE(MAX(rowid), 0) AS n FROM traversal_traces",
+    ),
+    scopeCount: healthScalar(engine, "SELECT COUNT(*) AS n FROM scopes"),
+  };
+}
+
+/**
+ * True when `traversal_traces` was migrated with the indexed
+ * `beyond_reachability` column (doc 21 §1.4). Probed once per engine and
+ * cached: the schema of a live database is stable for the process lifetime.
+ */
+function traversalTracesHaveBeyondReachability(engine: CortexEngine): boolean {
+  const cached = HEALTH_TRACE_COLUMN_CACHE.get(engine);
+  if (cached !== undefined) return cached;
+  let present = false;
+  try {
+    const columns = engine.db
+      .prepare("PRAGMA table_info(traversal_traces)")
+      .all<{ name: unknown }>();
+    present = columns.some((column) => column.name === "beyond_reachability");
+  } catch {
+    present = false;
+  }
+  HEALTH_TRACE_COLUMN_CACHE.set(engine, present);
+  return present;
+}
+
+function computeHealthCounts(
+  engine: CortexEngine,
+  hasBeyondReachability: boolean,
+): HealthCounts {
   const count = (table: string): number =>
     engine.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get<{ n: number }>()?.n ?? 0;
   /**
@@ -3785,8 +3876,48 @@ export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObje
       return 0;
     }
   };
-  const evidenceCount = count("evidence");
-  const beliefCount = count("beliefs");
+  return {
+    scopes: engine.listScopes().length,
+    evidenceCount: count("evidence"),
+    beliefCount: count("beliefs"),
+    gainEdges: safeCount("SELECT COUNT(*) AS n FROM semantic_gain_edges"),
+    evidenceLinks: safeCount("SELECT COUNT(*) AS n FROM evidence_links"),
+    subjectMentions: safeCount("SELECT COUNT(*) AS n FROM subject_mentions"),
+    claimFacets: safeCount("SELECT COUNT(*) AS n FROM claim_facets"),
+    // Indexed column when the schema has it (fast index scan); the legacy
+    // unindexed `LIKE` table scan is the fallback for pre-migration DBs only.
+    abstentions: hasBeyondReachability
+      ? safeCount("SELECT COUNT(*) AS n FROM traversal_traces WHERE beyond_reachability = 1")
+      : safeCount(
+          "SELECT COUNT(*) AS n FROM traversal_traces WHERE reason_codes_json LIKE '%beyond_reachability%'",
+        ),
+  };
+}
+
+/** Memoized counts, or a fresh exact read when the watermark moved / TTL lapsed. */
+function healthCounts(engine: CortexEngine): HealthCounts {
+  const hasBeyondReachability = traversalTracesHaveBeyondReachability(engine);
+  const now = Date.now();
+  const watermark = healthWatermark(engine);
+  const cached = HEALTH_COUNTS_CACHE.get(engine);
+  if (
+    cached !== undefined &&
+    now - cached.cachedAt < HEALTH_COUNTS_TTL_MS &&
+    cached.dataVersion === watermark.dataVersion &&
+    cached.auditMaxSeq === watermark.auditMaxSeq &&
+    cached.traceMaxRowid === watermark.traceMaxRowid &&
+    cached.scopeCount === watermark.scopeCount
+  ) {
+    return cached.counts;
+  }
+  const counts = computeHealthCounts(engine, hasBeyondReachability);
+  HEALTH_COUNTS_CACHE.set(engine, { counts, cachedAt: now, ...watermark });
+  return counts;
+}
+
+export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObject {
+  const engine = ctx.engine;
+  const counts = healthCounts(engine);
   const startedAt = STARTED_AT.get(engine) ?? Date.now();
   /**
    * `apiKeyRequired` mirrors the exact predicate `/ui` and `/v1/*` enforce, so
@@ -3813,9 +3944,9 @@ export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObje
     version: CORTEX_VERSION,
     engine: "sqlite",
     driver: engine.db.driver,
-    scopes: scopes.length,
-    evidenceCount,
-    beliefCount,
+    scopes: counts.scopes,
+    evidenceCount: counts.evidenceCount,
+    beliefCount: counts.beliefCount,
     principalId: ctx.signer.principalId,
     scope: ctx.options?.defaultScopeId ?? DEFAULT_PRIVATE_SCOPE_ID,
     apiKeyRequired,
@@ -3837,13 +3968,11 @@ export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObje
       enabled: Boolean(ctx.options?.builderLlm),
       defaultTau: DEFAULT_ROUTER_TAU,
     },
-    gainEdges: safeCount("SELECT COUNT(*) AS n FROM semantic_gain_edges"),
-    evidenceLinks: safeCount("SELECT COUNT(*) AS n FROM evidence_links"),
-    subjectMentions: safeCount("SELECT COUNT(*) AS n FROM subject_mentions"),
-    claimFacets: safeCount("SELECT COUNT(*) AS n FROM claim_facets"),
-    abstentions: safeCount(
-      "SELECT COUNT(*) AS n FROM traversal_traces WHERE reason_codes_json LIKE '%beyond_reachability%'",
-    ),
+    gainEdges: counts.gainEdges,
+    evidenceLinks: counts.evidenceLinks,
+    subjectMentions: counts.subjectMentions,
+    claimFacets: counts.claimFacets,
+    abstentions: counts.abstentions,
     uptimeMs: Math.max(0, Date.now() - startedAt),
   };
 }
@@ -8691,6 +8820,10 @@ async function dispatch(
       keyStore,
       requiredRoleForHttp(method, path),
       scopeHint,
+      // `/health` is a pure probe: authenticate with `recordUsage: false` so a
+      // load balancer or systemd watchdog can never execute `UPDATE api_keys`
+      // (and never take a SQLite WAL write lock) just to learn liveness.
+      path === "/health" ? { recordUsage: false } : undefined,
     );
     if (!result.ok) {
       return jsonResponse(
@@ -9884,6 +10017,32 @@ async function handleNodeRequest(
 }
 
 /**
+ * Map a bind failure onto an actionable `EADDRINUSE` error.
+ *
+ * Both Node and Bun report a taken port as `err.code = "EADDRINUSE"`, but
+ * drivers and libuv wrappers occasionally only carry the message, so both are
+ * matched. The returned error keeps `code = "EADDRINUSE"` (and the original as
+ * `cause`) so programmatic callers keep detecting it while a human reads a
+ * sentence that says what to do.
+ */
+function addressInUseError(
+  error: Error,
+  host: string,
+  port: number,
+): (Error & { code: "EADDRINUSE" }) | undefined {
+  const code = (error as Error & { code?: unknown }).code;
+  const message = typeof error.message === "string" ? error.message : String(error);
+  const inUse = code === "EADDRINUSE" || /EADDRINUSE|address already in use/iu.test(message);
+  if (!inUse) return undefined;
+  const friendly = new Error(
+    `cortex serve: address ${host}:${port} is already in use — is another Cortex daemon already running? Stop it or pass --port <other>.`,
+    { cause: error },
+  ) as Error & { code: "EADDRINUSE" };
+  friendly.code = "EADDRINUSE";
+  return friendly;
+}
+
+/**
  * Create a local Cortex daemon bound to an existing engine and signing
  * principal. The returned handle owns the socket, not the engine.
  */
@@ -9980,7 +10139,7 @@ export function createCortexHttpServer(
     new Promise<{ url: string; host: string; port: number }>((resolvePromise, reject) => {
       const onError = (error: Error): void => {
         server.off("listening", onListening);
-        reject(error);
+        reject(addressInUseError(error, host, port) ?? error);
       };
       const onListening = (): void => {
         server.off("error", onError);

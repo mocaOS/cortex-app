@@ -502,6 +502,11 @@ function withSession(result: AuthResult, session: UiSessionSummary): AuthResult 
  * `scopeId` is the request's target scope when the transport can supply it
  * (query string, JSON body or MCP arguments). It is only consulted for scoped
  * keys; a legacy key and open mode are scope-omnipotent.
+ *
+ * `verifyOptions` is forwarded verbatim into `keyStore.verify`, so a pure
+ * read-only route (`GET /health`) can authenticate with `{ recordUsage: false }`
+ * and never execute `UPDATE api_keys` — no request counter, no `last_used_at`,
+ * no SQLite WAL write lock. Omitted, behaviour is byte-for-byte unchanged.
  */
 export function authenticateRequest(
   request: Request,
@@ -509,6 +514,7 @@ export function authenticateRequest(
   keyStore: ApiKeyStore,
   requiredRole: ApiKeyRole,
   scopeId?: string,
+  verifyOptions?: { recordUsage?: boolean },
 ): AuthResult {
   const presented = presentedApiKey(request);
 
@@ -557,7 +563,7 @@ export function authenticateRequest(
     if (safeEqual(presented, options.apiKey)) {
       return { ok: true, auth: { mode: "legacy" } };
     }
-    const verified = keyStore.verify(presented);
+    const verified = keyStore.verify(presented, verifyOptions);
     if (!verified.ok) {
       return { ok: false, status: 403, code: "invalid_api_key", message: "invalid X-API-Key" };
     }
@@ -567,7 +573,7 @@ export function authenticateRequest(
   // No legacy key. A presented credential is ALWAYS verified and enforced —
   // a revocable key must never degrade into open mode.
   if (presented) {
-    const verified = keyStore.verify(presented);
+    const verified = keyStore.verify(presented, verifyOptions);
     if (!verified.ok) {
       const message =
         verified.reason === "missing"
