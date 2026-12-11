@@ -6570,6 +6570,16 @@ components:
           type: boolean
           default: false
           description: Opt-in cross-encoder rerank of the top fused candidates; only effective when the daemon has a reranker.
+        sourcePrefix:
+          type: string
+          description: |
+            Keep only items from this source (`source_prefix` accepted).
+            A URI value (`gitlab://org/repo-a`) is a path-boundary prefix
+            match — the sibling `gitlab://org/repo-ab/…` never matches; a value
+            ending in `/` is a plain prefix; a bare path (`org/repo`) is a
+            path-segment match, so `org/repo-old` never matches. Beliefs follow
+            their citations. The answer reports `sourceFacets` and
+            `stats.abstainReason: "filtered_by_source"` when nothing survives.
         useDecomposer:
           type: boolean
           description: |
@@ -6892,6 +6902,30 @@ components:
         instruction:
           type: boolean
           const: false
+        sourcePrefix:
+          type: string
+          description: Present when the caller narrowed recall by `sourcePrefix`.
+        sourceFacets:
+          type: array
+          description: |
+            Distinct sources behind the returned items, most-cited first. Present
+            only when at least one returned item (or its citations) names a
+            `sourceUri`; a compact disambiguation aid for multi-repository scopes.
+          items:
+            type: object
+            required: [sourceUri, count]
+            properties:
+              sourceUri:
+                type: string
+              count:
+                type: integer
+                minimum: 1
+        itemsFiltered:
+          type: boolean
+          description: Present when the daemon rebuilt `items`/`fencedContext` (type or `sourcePrefix` filter).
+        itemsReturned:
+          type: integer
+          description: Number of items in the rebuilt page.
       additionalProperties: false
     AssertRequest:
       type: object

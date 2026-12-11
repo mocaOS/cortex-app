@@ -93,11 +93,23 @@ takes effect when the daemon has a reranker configured; the result reports
 
 The daemon's `/mcp` bridge accepts the fuller argument set: `query`, `scope`,
 `scope_id`, `k`, `max_tokens`, `min_standing`, `include_history`, `as_of`,
-`as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `rerank`
-and `use_decomposer`. Setting `include_evidence: false` or `include_beliefs: false`
-rebuilds `fencedContext` from the remaining item types and reports
-`status: "partial"`; when the filter empties the answer it is
-`status: "nothing_known"` with `stats.abstainReason: "filtered_by_type"`.
+`as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `rerank`,
+`use_decomposer` and `sourcePrefix` (`source_prefix`). Setting
+`include_evidence: false` or `include_beliefs: false` rebuilds `fencedContext`
+from the remaining item types and reports `status: "partial"`; when the filter
+empties the answer it is `status: "nothing_known"` with
+`stats.abstainReason: "filtered_by_type"`.
+
+`sourcePrefix` narrows a scope-wide answer to one document or repository before
+the page is rebuilt: a URI value (`gitlab://org/repo-a`) is a path-boundary
+prefix match — the sibling `gitlab://org/repo-ab/…` never matches — while a bare
+path (`org/repo`) is a path-segment match (`org/repo-old` never matches), and a
+value ending in `/` is a plain prefix. Belief items travel with their citations:
+a belief that cites filtered evidence is kept, an uncited one is dropped. The
+answer reports `sourcePrefix`, `itemsFiltered`, `itemsReturned`, rebuilt
+`fencedContext` evidence lines with sanitized `source=` metadata, and a compact
+`sourceFacets` array (`[{ sourceUri, count }]`) naming every distinct source
+behind the returned items so sibling repositories stay distinguishable.
 
 ### `cortex_assert`
 
@@ -196,7 +208,7 @@ knows without leaving the conversation.
 | `cortex_scope_ontology` | `get`, `set` or `clear` the per-scope entity/edge ontology that every LLM relation write is validated against | mutating · additive · idempotent |
 | `cortex_conflicts` | `list` open contradiction groups — paginated with `limit` (default 50, max 200)/`offset`, filtered by `claimKey` or `query`, and reporting `totalGroups`/`hasMore` — with both sides' provenance, quotes and bi-temporal stamps; `resolve` with `accept_winner` (retract losers, promote winner) or `retract_both` | mutating · signed curator act |
 | `cortex_entity_timeline` | Bi-temporal timeline for one entity: every evidence mention, belief and relation in event-time order, each with its `hasExplicitValidAt` stamp and ledger `recordedAt` and `invalidAt`/`expiredAt` when withdrawn; `datedOnly` keeps real dated history and drops bulk ingest-time rows, while `totalEvents`/`truncated` report what the page left out | read-only · idempotent |
-| `cortex_evidence` | Read full evidence text and metadata by `id`/`evidence_id`, or page every chunk of one document by `sourceUri`/`source_uri` with `limit` (default 25, max 200), `offset`, `total` and `hasMore` | read-only · idempotent |
+| `cortex_evidence` | Read full evidence text and metadata by `id`/`evidence_id`, or page every chunk of one document by `sourceUri`/`source_uri` with `limit` (default 10, max 200), `offset`, `maxBytes` (default 32000, clamped 4096–100000) and an envelope of `total`, `returned`, `hasMore`, `nextOffset`, `truncatedByByteBudget` and `pageBytes` | read-only · idempotent |
 | `cortex_deletion_cert` | `issue` a portable, content-free receipt for a tombstone plus its Markdown; `verify` checks a certificate offline, optionally pinned to an expected issuer key | read-only · idempotent |
 | `cortex_prune` | Accountable TTL/pin sweep: expires evidence with `metadata.staleAfter` / `ttlMs`, forgets expired beliefs, exempts pinned records, and reports the exact decision set under `dryRun` without mutating | mutating · governed sweep |
 
@@ -254,7 +266,16 @@ The five governance/read tools follow the same rule. `cortex_conflicts` needs
 `cortex_entity_timeline` takes `entityIdOrName` plus optional `scopeId`,
 `includeRetracted`, `datedOnly` (`dated_only`) and `limit`. `cortex_evidence`
 takes `id`/`evidence_id` for one record, or `sourceUri`/`source_uri` plus
-`limit` (default 25, max 200) and `offset` to page a document's chunks.
+`limit` (default 10, max 200), `offset` and `maxBytes` (default 32000, clamped
+4096–100000) to page a document's chunks. Each page stops before exceeding the
+serialized byte budget — the full response, envelope included — always returns at
+least one chunk, and reports `total`, `returned`, `hasMore`, `nextOffset`,
+`truncatedByByteBudget` and `pageBytes`; resume with `offset: nextOffset` until
+`hasMore` is false. A chunk that alone exceeds `maxBytes` comes back as one item
+with `truncatedByByteBudget: true` and `pageBytes > maxBytes` instead of an empty
+page that would loop forever. An exact `sourceUri` pages unlimited chunks in SQL
+(a 600-chunk document reaches its tail); the bare-filename fallback is capped at
+500 chunks and says so with `totalCapped: true`.
 `cortex_deletion_cert` takes `action: "issue"`
 with a `tombstoneId`, or `action: "verify"` with a `certificate` and an optional
 `expectedPublicKeyPem`; verification is offline. `cortex_prune` takes optional

@@ -573,7 +573,7 @@ self-contained and maps to the same `/v1/*` route if your client predates it:
 |---|---|---|
 | `cortex_conflicts` | `action` (`list` \| `resolve`), `scope`/`scopeId`, `claimKey`, `query`, `limit` (default 50, max 200), `offset`, `resolutionAction` (`accept_winner` \| `retract_both`), `winnerBeliefId`, `reason` | `GET /v1/conflicts`, `POST /v1/conflicts/resolve` |
 | `cortex_entity_timeline` | `entityIdOrName` **required**, `scope`/`scopeId`, `includeRetracted`, `datedOnly` (`dated_only`), `limit` | `GET /v1/graph/entity/:id/timeline` |
-| `cortex_evidence` | `id`/`evidence_id` for one record, or `sourceUri`/`source_uri` + `scope`, `limit` (default 25, max 200), `offset` | `GET /v1/evidence/:id`, `GET /v1/evidence?id=`, `GET /v1/evidence/by-source` |
+| `cortex_evidence` | `id`/`evidence_id` for one record, or `sourceUri`/`source_uri` + `scope`, `limit` (default 10, max 200), `offset`, `maxBytes` (default 32000, clamped 4096–100000) | `GET /v1/evidence/:id`, `GET /v1/evidence?id=`, `GET /v1/evidence/by-source` |
 | `cortex_deletion_cert` | `action` (`issue` \| `verify`), `tombstoneId`, `certificate`, `expectedPublicKeyPem` | `GET /v1/audit/deletion-certificate/:tombstoneId`, `POST /v1/audit/deletion-certificate/verify` |
 | `cortex_prune` | `scope`, `dryRun`, `taskTtlMs`, `hardForget`, `limit` | `POST /v1/prune` |
 
@@ -582,7 +582,18 @@ conflicts }`, filtered by exact `claimKey` or a case-insensitive `query` — and
 signed curator act. `cortex_entity_timeline` reports `hasExplicitValidAt` per event plus
 `totalEvents`/`truncated`, keeps the real event-time history when `datedOnly` is set, and drops
 bulk ingest-time rows first when it has to truncate. `cortex_evidence` is a pure read of one
-record by id or every chunk of a document by `sourceUri`, paginated with `total`/`hasMore`.
+record by id or every chunk of a document by `sourceUri`, paginated with `total`, `returned`,
+`hasMore`, `nextOffset`, `truncatedByByteBudget` and `pageBytes`. Each page stops before
+exceeding `maxBytes` (default 32000, clamped 4096–100000, envelope included) and always returns
+at least one chunk, so one oversized chunk arrives as a single item with
+`truncatedByByteBudget: true` and `pageBytes > maxBytes`; resume with `offset: nextOffset`
+until `hasMore` is false. An exact `sourceUri` pages unlimited chunks in SQL; the
+bare-filename fallback is capped at 500 chunks and flags `totalCapped: true`.
+`cortex_recall` accepts `sourcePrefix` (`source_prefix`) to narrow a scope-wide answer to one
+document or repository — path-boundary for URIs (`gitlab://org/repo-a` never matches
+`gitlab://org/repo-ab/…`), path-segment for bare paths (`org/repo` never matches `org/repo-old`)
+— keeps beliefs only when their citations match, and reports `sourceFacets`
+(`[{ sourceUri, count }]`) plus sanitized `source=` metadata on rebuilt fenced evidence lines.
 `cortex_deletion_cert` `issue` returns a
 portable content-free receipt that `verify` checks offline; `cortex_prune` expires
 `metadata.staleAfter` / `ttlMs` evidence, forgets expired beliefs, exempts pinned records, and

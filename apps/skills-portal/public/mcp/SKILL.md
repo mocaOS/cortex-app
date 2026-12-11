@@ -215,7 +215,7 @@ the stateless revision. Its twelve tools:
 |---|---|---|
 | `cortex_health` | — | `GET /health` |
 | `cortex_record` | `content` **required**, `scope`, `source_class`, `source_uri`, `valid_at`, `idempotency_key`, `metadata` | `cortex_record` |
-| `cortex_recall` | `query` **required**, `scope`, `scope_id`, `k`, `max_tokens`, `min_standing`, `include_history`, `as_of`, `as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `rerank`, `use_decomposer` | `cortex_recall` |
+| `cortex_recall` | `query` **required**, `scope`, `scope_id`, `k`, `max_tokens`, `min_standing`, `include_history`, `as_of`, `as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `rerank`, `use_decomposer`, `sourcePrefix` (`source_prefix`) | `cortex_recall` |
 | `cortex_assert` | `content`, `claim_key`, `derived_from` **all required**; `quotes` is `string[]` | `cortex_assert` |
 | `cortex_forget` | `reason` **required**, `evidence_id`, `belief_id`, `value`, `scope`, `crypto_shred` | `cortex_forget` |
 | `cortex_watch` | `scope`, `since_seq` | `cortex_watch` |
@@ -231,6 +231,17 @@ the stateless revision. Its twelve tools:
 reports `status: "partial"`; if the filter removes everything that cleared the floor the answer
 is `status: "nothing_known"` with `stats.abstainReason: "filtered_by_type"` — an honest empty
 result, not an error.
+
+`sourcePrefix` (`source_prefix`) narrows a scope-wide answer to one document or repository
+before the block is rebuilt. A URI value (`gitlab://org/repo-a`) is a path-boundary prefix
+match — the sibling `gitlab://org/repo-ab/…` never matches — a value ending in `/` is a plain
+prefix, and a bare path (`org/repo`) is a path-segment match, so `org/repo-old` never matches
+either. Beliefs follow their citations: a belief citing filtered evidence is kept, an uncited
+one is dropped. The rebuilt answer reports `sourcePrefix`, `itemsFiltered`, `itemsReturned`,
+sanitized `source=` metadata on `fencedContext` evidence lines, and a compact `sourceFacets`
+array (`[{ sourceUri, count }]`, most-cited first) so sibling repositories stay
+distinguishable; when nothing survives, `status: "nothing_known"` with
+`stats.abstainReason: "filtered_by_source"`.
 
 `cortex_graph` is bounded in every mode — never an unbounded full-graph dump. `why` returns
 one belief's derivation lineage (with `belief_id`), `neighborhood`/`entity` a capped subgraph
@@ -250,7 +261,7 @@ lifecycle — self-contained, no `/v1/*` round-trip needed:
 | `cortex_scope_ontology` | `action` (`get` \| `set` \| `clear`), `scopeId`, `ontology` | `GET`/`PATCH /v1/scopes/:id` |
 | `cortex_conflicts` | `action` (`list` \| `resolve`), `scope`/`scopeId`, `claimKey`, `query`, `limit` (default 50, max 200), `offset`, `resolutionAction` (`accept_winner` \| `retract_both`), `winnerBeliefId`, `reason` | `GET /v1/conflicts`, `POST /v1/conflicts/resolve` |
 | `cortex_entity_timeline` | `entityIdOrName` **required**, `scope`/`scopeId`, `includeRetracted`, `datedOnly` (`dated_only`), `limit` | `GET /v1/graph/entity/:id/timeline` |
-| `cortex_evidence` | `id`/`evidence_id` for one record, or `sourceUri`/`source_uri` + `scope`/`scopeId`, `limit` (default 25, max 200), `offset` to page a document's chunks | `GET /v1/evidence/:id`, `GET /v1/evidence?id=`, `GET /v1/evidence/by-source` |
+| `cortex_evidence` | `id`/`evidence_id` for one record, or `sourceUri`/`source_uri` + `scope`/`scopeId`, `limit` (default 10, max 200), `offset`, `maxBytes` (default 32000, clamped 4096–100000) to page a document's chunks; the envelope reports `total`, `returned`, `hasMore`, `nextOffset`, `truncatedByByteBudget`, `pageBytes` and (on the capped bare-filename fallback) `totalCapped` | `GET /v1/evidence/:id`, `GET /v1/evidence?id=`, `GET /v1/evidence/by-source` |
 | `cortex_deletion_cert` | `action` (`issue` \| `verify`), `tombstoneId`, `certificate`, `expectedPublicKeyPem` | `GET /v1/audit/deletion-certificate/:tombstoneId`, `POST /v1/audit/deletion-certificate/verify` |
 | `cortex_prune` | `scope`, `dryRun`, `taskTtlMs`, `hardForget`, `limit` | `POST /v1/prune` |
 
@@ -259,8 +270,13 @@ lifecycle — self-contained, no `/v1/*` round-trip needed:
 case-insensitive `query`; `resolve` is a signed curator act. `cortex_entity_timeline` answers
 `hasExplicitValidAt`, `totalEvents` and `truncated`, and when the page has to truncate it keeps
 explicitly dated events and drops bulk ingest-time rows first. `cortex_evidence` is a pure
-read: one record by id, or every chunk of a document by `sourceUri` with `total`/`hasMore`
-pagination. `cortex_deletion_cert` `issue` returns a portable content-free receipt (plus its
+read: one record by id, or every chunk of a document by `sourceUri`, paginated with `total`,
+`returned`, `hasMore`, `nextOffset`, `truncatedByByteBudget` and `pageBytes`. Each page stops
+before exceeding `maxBytes` (default 32000, clamped 4096–100000) — envelope included — and
+always returns at least one chunk, so a single oversized chunk arrives as one item with
+`truncatedByByteBudget: true` and `pageBytes > maxBytes`; resume with `offset: nextOffset`
+until `hasMore` is false. An exact `sourceUri` pages unlimited chunks in SQL, while the
+bare-filename fallback is capped at 500 chunks and flags `totalCapped: true`. `cortex_deletion_cert` `issue` returns a portable content-free receipt (plus its
 Markdown rendering) that `verify` checks offline; `cortex_prune` expires evidence with
 `metadata.staleAfter`/`ttlMs`, forgets expired beliefs, exempts pinned records, and reports the
 exact decision set under `dryRun` without mutating.

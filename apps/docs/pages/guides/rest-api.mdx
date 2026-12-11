@@ -185,7 +185,17 @@ path twin `GET /v1/evidence/<evidenceId>` return one record, and
 `GET /v1/evidence/by-source?scope=&sourceUri=&limit=` lists the active chunks for
 one source. The daemon's `/mcp` bridge exposes the same reads as
 `cortex_evidence` (`id` for one record, or `sourceUri` + `limit`/`offset` to page a
-document's chunks with `total`/`hasMore`).
+document's chunks). Reading by `sourceUri` is always paginated: `limit` defaults
+to **10** (max 200) and each page stops before exceeding `maxBytes` serialized
+bytes (default **32000**, clamped to 4096–100000, envelope included), always
+returning at least one chunk. The envelope reports `total`, `offset`, `limit`,
+`items`, `returned`, `hasMore`, `nextOffset`, `truncatedByByteBudget` and
+`pageBytes`; resume with `offset: nextOffset` until `hasMore` is false to walk
+every chunk exactly once, without duplicates or gaps. A single chunk larger than
+the budget is still returned as one item with `truncatedByByteBudget: true` and
+`pageBytes > maxBytes`. An exact `sourceUri` pages unlimited chunks in SQL, while
+the bare-filename fallback is capped at 500 chunks and says so with
+`totalCapped: true`.
 
 ## Recall
 
@@ -195,11 +205,27 @@ field-by-field schema is in the [API reference](/api). `query` is required
 `maxTokens` (default 2000), `minStanding`, `includeHistory`, `asOf` /
 `asOfRecorded`, `embedderId`, `minRelevance`, `rerank` (default `false`),
 `useDecomposer`, `routerTau`, `evidenceBudget`, `conformalAlpha`, `recordTrace`
-(default `false`) and `lazyEnrichOnEscalation`; the snake_case aliases are
-accepted. The response carries `status` (`ok` | `nothing_known`), `items`,
-`fencedContext`, `watchDeltas` and `stats`, and every item is `instruction:
+(default `false`), `lazyEnrichOnEscalation`, `includeEvidence`,
+`includeBeliefs` and `sourcePrefix`; the snake_case aliases are accepted. The
+response carries `status` (`ok` | `nothing_known`), `items`, `fencedContext`,
+`watchDeltas` and `stats`, and every item is `instruction:
 false` — an empty scope answers `status: "nothing_known"` rather than a
 low-similarity guess.
+
+Recall is scope-wide, so a question that only one repository answers still returns
+every peer repository's matching chunk. `sourcePrefix` (`source_prefix`) narrows
+the answer to one document or repository: a URI value such as
+`gitlab://org/repo-a` is a path-boundary prefix match (it matches the repo and
+`gitlab://org/repo-a/CHANGELOG.md`, never the sibling `gitlab://org/repo-ab/…`),
+a value ending in `/` is a plain prefix, and a bare path such as `org/repo` is a
+path-segment match (never `org/repo-old`). Belief items follow their citations —
+a belief that cites filtered evidence is kept, one that cites only other repos or
+nothing at all is dropped. The response then reports `sourcePrefix`,
+`itemsFiltered`, `itemsReturned` and a compact `sourceFacets` array
+(`[{ sourceUri, count }]`, most-cited first) naming every distinct source behind
+the returned items; rebuilt `fencedContext` evidence lines carry sanitized
+`source=` metadata. With a `sourcePrefix` and no surviving item the answer is
+`status: "nothing_known"` with `stats.abstainReason: "filtered_by_source"`.
 
 `lazyEnrichOnEscalation` is a **recall** field, not an enrichment one. Per
 request it opts into lazy Tier D: when the confidence router actually escalates
