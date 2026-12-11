@@ -18,6 +18,8 @@ an operator can see the intended surface without guessing.
 | --- | --- | --- |
 | `CORTEX_DATA_DIR` | `~/.cortex` | Data directory: identity, curator key, database |
 | `CORTEX_DB` | `<dataDir>/cortex.db` | Explicit SQLite path; also read by the stdio MCP server |
+| `CORTEX_HOST` | `127.0.0.1` | Bind address for `cortex serve` when `--host` is omitted |
+| `CORTEX_PORT` | `8787` | TCP port for `cortex serve` when `--port` is omitted |
 | `CORTEX_PRINCIPAL_ID` | `human:<hostname>` | Principal id used when `init` generates an identity |
 | `CORTEX_PRINCIPAL_KIND` | `human` | One of `human`, `agent`, `curator`, `service` |
 | `CORTEX_SCOPE` | `scope:private` | Default scope for CLI calls that omit `--scope` |
