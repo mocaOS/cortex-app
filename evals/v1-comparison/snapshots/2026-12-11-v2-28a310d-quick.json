@@ -212,6 +212,7 @@
     "The 6-suite composite excludes LongMemEval (v1 never ran it) and is the only row comparable across tiers; the 5-core and all-7 composites are printed for continuity with the standard receipt.",
     "Tier A/B run the deterministic hash embedder; only Tiers C and D use the same 2048-d embedding model as v1.",
     "The BEIR SciFact quick loss survives here as printed (76.77 vs v1 78.77 over four queries); the 60-query standard closure (92.15 vs 82.80) is the decisive number.",
-    "The run is uncached end to end (--cache-off); no tier reused a prior snapshot."
+    "The run is uncached end to end (--cache-off); no tier reused a prior snapshot.",
+    "Live benchmark: committed published baseline unchanged (Tier 0 83.3% / full 95.0%); the Wave 40 live calibration run is not republished in this snapshot."
   ]
 }

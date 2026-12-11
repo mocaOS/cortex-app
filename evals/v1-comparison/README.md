@@ -13,7 +13,7 @@ Publish **v1 frozen + latest v2 snapshot at the same scale** (currently `quick`)
 - Snapshot: `2026-12-11-v2-28a310d-quick`
 - v2 revision: `28a310d` · scale: `quick` · date: 2026-12-11
 - Tier D 6-suite composite: **89.43** · official 5-core: **95.35** · all-7: **90.94**
-- Live benchmark: Tier 0 **83.3%** · full **95.0%** (unchanged published live corpus; not re-run this wave)
+- Live benchmark: Tier 0 **83.3%** · full **95.0%** (committed published baseline unchanged; the Wave 40 live calibration run is not republished in this snapshot)
 - Head-to-head vs v1's best arm: **5 wins, 1 loss** on the frozen `quick` slices — MuSiQue/2Wiki **100.00**, cross-lingual **100.00**, GraphRAG governance **100.00**, hidden bridge **71.63**, cross-doc synthesis **88.19**. The sole loss is BEIR SciFact (**76.77** vs **78.77**), four queries; read Section 1b before drawing conclusions.
 - Live benchmark head-to-head: v2 full **95.0%** vs v1 best **55.0%** — **v2 wins**.
 - BEIR `standard` closure (Section 1b): v2 Tier D **92.15** / Tier C **86.34** vs v1 `search` **82.80** — **v2 wins +9.35 / +3.54 nDCG@10, 98.3% Recall@10, 91.0% MRR@10**. The same suite inside the full seven-suite `standard` matrix reproduces Tier D **91.89** (`+9.09`) with **98.3% Recall@10** and **90.2% MRR@10**.
@@ -58,7 +58,7 @@ v1 rows are frozen. v2 rows come from the latest snapshot. LongMemEval was time-
 | v2 Tier C | 6.0 s | — | — | 0.0 s | 6.0 s |
 | v2 Tier D | 2.3 s | — | — | 115.1 s | 117.5 s |
 
-v1's Phase B ran on MuSiQue, BEIR and governance only; the other three suites ran per-chunk relationships. A full v1 “Generate Graph” run would add more time. Tier D's `117.5 s` total (2.3 s ingest build + 115.1 s enrich) is **13.8× faster** than v1's `1615.6 s` ingest + Phase B, and completes with 89 LLM calls, 62/62 wire-form answers, 0 legacy answers and 0 dropped quotes.
+v1's Phase B ran on MuSiQue, BEIR and governance only; the other three suites ran per-chunk relationships. A full v1 “Generate Graph” run would add more time. Tier D's `117.5 s` total (2.3 s ingest build + 115.1 s enrich) is **13.8× faster** than v1's `1615.6 s` ingest + Phase B, and completes with 89 LLM calls, 62 wire answers (1 wire-rejected, 0 legacy, 0 dropped quotes).
 
 ### The separation is architecture, not a judge
 
@@ -73,7 +73,7 @@ v1's Phase B ran on MuSiQue, BEIR and governance only; the other three suites ra
 | Suite | v1 best (context/search) | v2 Tier D | Δ | Winner |
 |---|---:|---:|---:|---|
 | MuSiQue / 2Wiki | 94.91 | 100.00 | +5.09 | v2 |
-| BEIR SciFact | 78.77 | 76.77 | -2.00 | v1 |
+| BEIR SciFact | 78.77 | 76.77 | -2.01 | v1 |
 | Cross-lingual | 90.77 | 100.00 | +9.23 | v2 |
 | GraphRAG governance | 91.67 | 100.00 | +8.33 | v2 |
 | Hidden bridge | 37.64 | 71.63 | +33.99 | v2 |
