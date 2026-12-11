@@ -1,6 +1,16 @@
 /**
  * Multi-scope conformance suite (`cortex/multi-scope@1` §6).
  *
+ * Coverage split: this suite owns the six core-engine §6 checks
+ * (`explicit_single_never_leaks`, `global_score_beats_weak_local_rank1`,
+ * `abstained_scope_silent`, `k_upper_bound_and_fencing`,
+ * `prescreen_scales_many_scopes`, `graph_core_no_synthetic_cross_edges`) plus
+ * three additional core invariants (`subset_strictly_bounded`,
+ * `documents_exact_pagination_and_coverage`, `tombstone_and_deletion_respected`).
+ * The §6 HTTP/auth and surface checks — `restricted_key_default_clipped`,
+ * `explicit_forbidden_fails_closed`, `write_wildcard_rejected` and
+ * `e2e_surfaces` — live in the server and E2E suites, not here.
+ *
  * Every check here asserts an absence, a bound or an invariant that a
  * degenerate implementation could satisfy by returning nothing at all, so each
  * one is paired with a `positive_control` that must pass at the same time
@@ -9,14 +19,14 @@
  *
  * Everything is hermetic and deterministic: in-memory SQLite, fixed clock,
  * generated Ed25519 principals, a foreign `embedderId` where lexical-only
- * behaviour is what the invariant is about, and a mock cross-encoder that
+ * behaviour is what the invariant is about, a calibrated stub embedder whose
+ * cosine gap is designed (`0.98` vs `0.25`), and a mock cross-encoder that
  * emits raw unbounded logits (`6.4` / `1.8`) exactly like `HttpReranker`.
  * Zero network, zero sleeps.
  */
 
 import {
   CortexEngine,
-  DeterministicMultilingualEmbedder,
   generateKeypair,
   type Embedder,
   type PrincipalKeypair,
@@ -258,41 +268,140 @@ async function subsetStrictlyBounded(): Promise<Check> {
 
 // 3 ------------------------------------------------------------------------
 
-const GHOST_QUERY = "quantum flux capacitor calibration procedure";
+/**
+ * The uncalibrated regime's query. `quasarwick` is a store-rare token: it
+ * appears in exactly one passage, so the shared FTS5 `bm25()` table gives that
+ * passage a high IDF weight while the tangential passage only matches common
+ * vocabulary — the global signal the per-scope ranking cannot see.
+ */
+const GHOST_QUERY = "quantum flux capacitor calibration procedure runbook quasarwick";
 const WEAK_LOCAL_RANK1 =
-  "The calibration meeting reviewed flux metrics and quantum lab scheduling.";
+  "The calibration procedure meeting reviewed flux metrics and quantum lab scheduling for the quarter with no capacitor decision.";
 const EXACT_CROSS_SCOPE =
-  "The quantum flux capacitor calibration procedure is documented in runbook QX-42.";
+  "The quantum flux capacitor calibration procedure is documented in runbook quasarwick.";
+const RERANK_MARKER = "quasarwick";
+const FILLER_NOTE = (index: number): string =>
+  `Routine operations filler note ${index} about shipping logistics and warehouse pallets.`;
+/**
+ * Above the engine's 500-document large-scope threshold. Only a large scope
+ * discounts a short passage's per-scope score, which is what lets the weak
+ * tangential rank #1 in `repo-a` outscore the exact hit in `repo-b` locally.
+ */
+const LARGE_SCOPE_FILLERS = 500;
 
-/** A deterministic embedder with the calibrated abstention floor the brief names. */
-class CalibratedEmbedder implements Embedder {
-  private readonly inner = new DeterministicMultilingualEmbedder(256);
-  readonly id = `${this.inner.id}-conformance-calibrated`;
-  readonly dim = this.inner.dim;
+const DENSE_QUERY = "orbital telemetry calibration lattice nebula";
+const DENSE_LEXICAL_LOCAL =
+  "Orbital telemetry calibration lattice nebula guidance note for the constellation review.";
+const DENSE_ANCHOR =
+  "The nebula dossier dense-anchor confirms the orbital launch window.";
+const DENSE_MARKER = "dense-anchor";
+
+/**
+ * A calibrated stub embedder whose cosine to every query is a *designed*
+ * value: `0.98` for the anchored passage and `0.25` for everything else, both
+ * above the `minCosine: 0.2` floor so retrieval never silently abstains.
+ * `id`/`dim` are fixed, so stored vectors are stamped into this exact space.
+ */
+class CalibratedStubEmbedder implements Embedder {
+  readonly id = "conformance:calibrated-stub";
+  readonly dim = 4;
   readonly minCosine = 0.2;
 
+  embedQuery(_query: string): Promise<Float32Array> {
+    return Promise.resolve(Float32Array.from([1, 0, 0, 0]));
+  }
+
   embed(text: string): Promise<Float32Array> {
-    return this.inner.embed(text);
+    return Promise.resolve(this.embedSync(text));
   }
 
   embedBatch(texts: string[]): Promise<Float32Array[]> {
-    return this.inner.embedBatch(texts);
+    return Promise.resolve(texts.map((text) => this.embedSync(text)));
   }
 
   embedSync(text: string): Float32Array {
-    return this.inner.embedSync(text);
+    const cosine = text.toLowerCase().includes(DENSE_MARKER) ? 0.98 : 0.25;
+    return Float32Array.from([cosine, Math.sqrt(1 - cosine * cosine), 0, 0]);
+  }
+}
+
+/**
+ * An **uncalibrated** stub embedder whose document vectors are orthogonal to
+ * every query vector, so the global dense cosine contributes exactly `0` in
+ * the `bm25_score` regime (no `minCosine`, no dense signal). That isolates the
+ * global FTS5 BM25 signal: with the dense leg flat, only BM25 can put `repo-b`
+ * first, so zeroing `multiScopeLexicalScores` alone must break the check.
+ */
+class UncalibratedOrthogonalEmbedder implements Embedder {
+  readonly id = "conformance:uncalibrated-orthogonal";
+  readonly dim = 4;
+
+  embedQuery(_query: string): Promise<Float32Array> {
+    return Promise.resolve(Float32Array.from([1, 0, 0, 0]));
+  }
+
+  embed(_text: string): Promise<Float32Array> {
+    return Promise.resolve(Float32Array.from([0, 1, 0, 0]));
+  }
+
+  embedBatch(texts: string[]): Promise<Float32Array[]> {
+    return Promise.resolve(
+      texts.map(() => Float32Array.from([0, 1, 0, 0])),
+    );
+  }
+
+  embedSync(_text: string): Float32Array {
+    return Float32Array.from([0, 1, 0, 0]);
+  }
+}
+
+/**
+ * Fill a scope past the engine's large-scope threshold.
+ *
+ * A short passage in a large scope is quality-discounted *inside* its own
+ * single-scope score, while the global lexical/dense signals are computed from
+ * rank, IDF and cosine alone. That asymmetry is the fixture's lever: the exact
+ * hit's per-scope score drops below the weak tangential rank #1 of `repo-a`,
+ * so only a real global ranking pass can put `repo-b` first.
+ */
+async function seedLargeScope(
+  harness: ConformanceHarness,
+  scopeId: string,
+  count = LARGE_SCOPE_FILLERS,
+): Promise<void> {
+  const result = await harness.engine.recordEvidenceBatch(
+    Array.from({ length: count }, (_, index) => ({
+      scopeId,
+      content: FILLER_NOTE(index),
+      sourceClass: "upload",
+      assertedBy: harness.human.principalId,
+      cryptoShred: false,
+    })),
+    harness.human,
+  );
+  if (result.records.length !== count || result.duplicates.length !== 0) {
+    throw new Error(
+      `seeding ${count} filler(s) into ${scopeId} produced ${result.records.length} records and ${result.duplicates.length} duplicates`,
+    );
   }
 }
 
 /**
  * Per-scope RRF ranks are normalized *inside* one scope, so a weak tangential
  * rank-#1 hit in `repo-a` must never outrank a dead-center exact hit in
- * `repo-b`. All three regimes are pinned: global BM25 (no reranker), one
- * cross-encoder pass over unbounded logits, and a calibrated dense embedder.
+ * `repo-b`. The fixture makes that load-bearing in BOTH non-reranked regimes:
+ * `repo-b` is a large scope, so its short exact passage scores *below*
+ * `repo-a`'s weak rank #1 inside its own scope. A broken implementation that
+ * zeroes the global lexical/dense signals therefore regresses to per-scope
+ * order and ranks `repo-a` first; only the global signal flips `repo-b` to
+ * rank #1. The third regime pins one cross-encoder pass over unbounded logits.
  */
 async function globalScoreBeatsWeakLocalRank1(): Promise<Check> {
   let rerankCalls = 0;
-  const plain = setup();
+  // The bm25 fixture flattens the dense signal completely, so only the
+  // globally comparable FTS5 BM25 score can flip the merged order.
+  const bm25Harness = setup({ embedder: new UncalibratedOrthogonalEmbedder() });
+  const denseHarness = setup({ embedder: new CalibratedStubEmbedder() });
   const reranked = setup({
     reranker: {
       id: "conformance:mock-cross-encoder",
@@ -301,31 +410,49 @@ async function globalScoreBeatsWeakLocalRank1(): Promise<Check> {
         // Raw logits, not probabilities: clamping would flatten 6.4 and 1.8.
         return documents.map((document, index) => ({
           index,
-          score: document.includes("QX-42") ? 6.4 : 1.8,
+          score: document.includes(RERANK_MARKER) ? 6.4 : 1.8,
         }));
       },
     },
   });
-  const calibrated = setup({ embedder: new CalibratedEmbedder() });
   const failures: string[] = [];
+  const perScopeEvidence: string[] = [];
   let localRank1 = false;
   try {
-    // Regime 0 — the naive hypothesis: inside `repo-a` the weak doc really is #1.
-    plain.scope(REPO_A);
-    plain.scope(REPO_B);
-    const weakId = await record(plain, REPO_A, WEAK_LOCAL_RANK1);
-    const exactId = await record(plain, REPO_B, EXACT_CROSS_SCOPE);
-    const local = await plain.engine.recall({
+    // Regime 2a — global FTS5 BM25 with an uncalibrated embedder.
+    bm25Harness.scope(REPO_A);
+    bm25Harness.scope(REPO_B);
+    const weakId = await record(bm25Harness, REPO_A, WEAK_LOCAL_RANK1);
+    const bm25ExactId = await record(bm25Harness, REPO_B, EXACT_CROSS_SCOPE);
+    await seedLargeScope(bm25Harness, REPO_B);
+    const bm25LocalA = await bm25Harness.engine.recall({
       scopeId: REPO_A,
       query: GHOST_QUERY,
-      k: 5,
+      k: 10,
       ...FTS_ONLY,
     });
-    localRank1 = local.items[0]?.id === weakId;
+    const bm25LocalB = await bm25Harness.engine.recall({
+      scopeId: REPO_B,
+      query: GHOST_QUERY,
+      k: 10,
+      ...FTS_ONLY,
+    });
+    localRank1 = bm25LocalA.items[0]?.id === weakId;
     if (!localRank1) failures.push("precondition: weak doc is not repo-a rank #1");
-
-    // Regime 2a — global FTS5 BM25 with an uncalibrated embedder.
-    const bm25 = await plain.engine.recall({
+    if (bm25LocalB.items[0]?.id !== bm25ExactId) {
+      failures.push("precondition: exact doc is not repo-b rank #1");
+    }
+    const bm25PerScopeA = bm25LocalA.items[0]?.score ?? 0;
+    const bm25PerScopeB = bm25LocalB.items[0]?.score ?? 0;
+    if (!(bm25PerScopeA > bm25PerScopeB)) {
+      failures.push(
+        `bm25 fixture: per-scope score alone already prefers repo-b (a=${bm25PerScopeA.toFixed(5)}, b=${bm25PerScopeB.toFixed(5)})`,
+      );
+    }
+    perScopeEvidence.push(
+      `bm25 per-scope a=${bm25PerScopeA.toFixed(5)} > b=${bm25PerScopeB.toFixed(5)}`,
+    );
+    const bm25 = await bm25Harness.engine.recall({
       scopeIds: [REPO_A, REPO_B],
       query: GHOST_QUERY,
       k: 5,
@@ -333,11 +460,62 @@ async function globalScoreBeatsWeakLocalRank1(): Promise<Check> {
     });
     if (
       bm25.stats.crossScopeScoring !== "bm25_score" ||
-      bm25.items[0]?.id !== exactId ||
+      bm25.items[0]?.id !== bm25ExactId ||
       bm25.items[0]?.scopeId !== REPO_B
     ) {
       failures.push(
         `bm25_score regime: scoring=${bm25.stats.crossScopeScoring}, rank1=${bm25.items[0]?.scopeId ?? "none"}`,
+      );
+    }
+
+    // Regime 2b — calibrated dense cosine + global BM25.
+    //
+    // The local passage matches the whole query lexically; the anchor only
+    // carries the calibrated dense marker. Per-scope order still prefers the
+    // local passage, and only `0.62 * denseCos` (0.98 vs 0.25) can flip it.
+    denseHarness.scope(REPO_A);
+    denseHarness.scope(REPO_B);
+    const denseLocalId = await record(denseHarness, REPO_A, DENSE_LEXICAL_LOCAL);
+    const denseAnchorId = await record(denseHarness, REPO_B, DENSE_ANCHOR);
+    await seedLargeScope(denseHarness, REPO_B);
+    const denseLocalA = await denseHarness.engine.recall({
+      scopeId: REPO_A,
+      query: DENSE_QUERY,
+      k: 5,
+    });
+    const denseLocalB = await denseHarness.engine.recall({
+      scopeId: REPO_B,
+      query: DENSE_QUERY,
+      k: 5,
+    });
+    if (denseLocalA.items[0]?.id !== denseLocalId) {
+      failures.push("precondition: lexical passage is not repo-a rank #1");
+    }
+    if (denseLocalB.items[0]?.id !== denseAnchorId) {
+      failures.push("precondition: dense anchor is not repo-b rank #1");
+    }
+    const densePerScopeA = denseLocalA.items[0]?.score ?? 0;
+    const densePerScopeB = denseLocalB.items[0]?.score ?? 0;
+    if (!(densePerScopeA > densePerScopeB)) {
+      failures.push(
+        `dense fixture: per-scope score alone already prefers repo-b (a=${densePerScopeA.toFixed(5)}, b=${densePerScopeB.toFixed(5)})`,
+      );
+    }
+    perScopeEvidence.push(
+      `dense per-scope a=${densePerScopeA.toFixed(5)} > b=${densePerScopeB.toFixed(5)}`,
+    );
+    const dense = await denseHarness.engine.recall({
+      scopeIds: [REPO_A, REPO_B],
+      query: DENSE_QUERY,
+      k: 5,
+    });
+    if (
+      dense.stats.crossScopeScoring !== "dense_bm25" ||
+      dense.items[0]?.id !== denseAnchorId ||
+      dense.items[0]?.scopeId !== REPO_B
+    ) {
+      failures.push(
+        `dense_bm25 regime: scoring=${dense.stats.crossScopeScoring}, rank1=${dense.items[0]?.scopeId ?? "none"}`,
       );
     }
 
@@ -368,39 +546,19 @@ async function globalScoreBeatsWeakLocalRank1(): Promise<Check> {
       failures.push("reranker regime: unbounded logits lost their order");
     }
 
-    // Regime 2b — calibrated dense cosine + global BM25.
-    calibrated.scope(REPO_A);
-    calibrated.scope(REPO_B);
-    await record(calibrated, REPO_A, WEAK_LOCAL_RANK1);
-    const exactCalibratedId = await record(calibrated, REPO_B, EXACT_CROSS_SCOPE);
-    const dense = await calibrated.engine.recall({
-      scopeIds: [REPO_A, REPO_B],
-      query: GHOST_QUERY,
-      k: 5,
-    });
-    if (
-      dense.stats.crossScopeScoring !== "dense_bm25" ||
-      dense.items[0]?.id !== exactCalibratedId ||
-      dense.items[0]?.scopeId !== REPO_B
-    ) {
-      failures.push(
-        `dense_bm25 regime: scoring=${dense.stats.crossScopeScoring}, rank1=${dense.items[0]?.scopeId ?? "none"}`,
-      );
-    }
-
     return controlled(
       "multi_scope.global_score_beats_weak_local_rank1",
       failures.length === 0,
       failures.length === 0
-        ? "exact repo-b hit ranked #1 in bm25_score, reranker (6.4 vs 1.8, one pass) and dense_bm25 regimes"
+        ? `${perScopeEvidence.join("; ")}, yet global bm25_score, one-pass reranker (6.4 vs 1.8) and dense_bm25 all rank repo-b #1`
         : failures.join("; "),
       localRank1,
       `querying ${REPO_A} alone still ranks its weak local hit #1`,
     );
   } finally {
-    plain.dispose();
+    bm25Harness.dispose();
+    denseHarness.dispose();
     reranked.dispose();
-    calibrated.dispose();
   }
 }
 
@@ -447,7 +605,14 @@ async function abstainedScopeSilent(): Promise<Check> {
     });
 
     const bItems = merged.items.filter((item) => item.scopeId === REPO_B);
-    const bFacets = (merged.scopeFacets ?? []).filter((facet) => facet.scopeId === REPO_B);
+    const facets = merged.scopeFacets;
+    // Dropping `scopeFacets` (undefined) or flattening it to `[]` must fail:
+    // the surviving scope has to be reported exactly, with its true count.
+    const facetsExact =
+      Array.isArray(facets) &&
+      facets.length === 1 &&
+      facets[0]?.scopeId === REPO_A &&
+      facets[0]?.count === merged.items.length;
     const bSilent = isolatedB.status === "nothing_known" || isolatedB.items.length === 0;
 
     return controlled(
@@ -455,11 +620,11 @@ async function abstainedScopeSilent(): Promise<Check> {
       merged.status === "ok" &&
         merged.items.some((item) => item.id === matching) &&
         bItems.length === 0 &&
-        bFacets.length === 0 &&
+        facetsExact &&
         bSilent &&
         !merged.fencedContext.toLowerCase().includes("tomato") &&
         !merged.fencedContext.toLowerCase().includes("garlic"),
-      `merged recall returned ${merged.items.length} item(s); repo-b contributed ${bItems.length} item(s) and ${bFacets.length} facet(s); repo-b alone abstained=${bSilent}`,
+      `merged recall returned ${merged.items.length} item(s); repo-b contributed ${bItems.length} item(s); facets=${JSON.stringify(facets)} (exact repo-a-only projection=${facetsExact}); repo-b alone abstained=${bSilent}`,
       ownTopic.status === "ok" && ownTopic.items.some((item) => item.id === unrelated),
       `repo-b still answers its own topic (${ownTopic.items.length} item(s), control id present)`,
     );
