@@ -682,3 +682,111 @@ export function computeConvexHybridBonus(input: ConvexPreRerankInput): Map<strin
 
   return out;
 }
+
+// ---- Wave 36: Hindsight rank-space arm boosting ----
+
+/** One retrieval arm: an ordered item list and an optional confidence weight. */
+export interface RankSpaceRrfLeg {
+  items: ReadonlyArray<{ id: string }>;
+  /**
+   * Positive, finite arm weight (`1` when omitted). Non-positive, `NaN` or
+   * infinite weights are skipped rather than clamped, so a broken arm can
+   * never dominate the fusion.
+   */
+  weight?: number;
+}
+
+export interface RankSpaceRrfOptions {
+  /** RRF rank constant; defaults to `60` (the standard Hindsight value). */
+  k?: number;
+  /** Drops rows below this fused score; defaults to `0` (keep everything). */
+  minScore?: number;
+}
+
+export interface RankSpaceRrfRow {
+  id: string;
+  score: number;
+  /** Number of legs that contributed a positive rank term for this id. */
+  matchedLegs: number;
+}
+
+const RANK_SPACE_DEFAULT_K = 60;
+
+/**
+ * Hindsight rank-space RRF: boost an arm by *compressing its ranks* instead of
+ * scaling its score.
+ *
+ * The score-space weighted variant `w / (k + r)` looks equivalent but is not:
+ * its crossover moves with `k`. A weighted rank `r` at weight `w` beats an
+ * unweighted rank `s` only when `w (k + s) - k > r`, so at `w = 2`, `k = 60`
+ * the boosted arm's reach grows to rank 61 and rank 61 can outrank rank 1 —
+ * the constant `k` silently becomes a weight multiplier.
+ *
+ * Dividing the *rank* by the weight,
+ *
+ *     contribution = 1 / (k + r / w)
+ *
+ * gives the cleaner invariant: for a boosted rank `r` (weight `w`) and an
+ * unboosted rank `s` (weight `1`),
+ *
+ *     r < w * s  ⟺  boosted wins
+ *
+ * independent of `k`, because both terms share the same `k` and the comparison
+ * reduces to `r / w < s`. At `w = 2` the boosted arm reaches exactly twice as
+ * deep (rank 1 beats rank 2, rank 2 does not), at every `k` — the constant
+ * stays a *smoothing* constant instead of a leverage knob.
+ *
+ * Deterministic by construction: legs are read in input order, repeated ids
+ * inside one leg keep their best (lowest) rank, and ties break by
+ * `(score desc, matchedLegs desc, id asc)`.
+ */
+export function fuseRankSpaceRrf(
+  legs: readonly RankSpaceRrfLeg[],
+  options: RankSpaceRrfOptions = {},
+): RankSpaceRrfRow[] {
+  const requestedK = options.k;
+  const k =
+    requestedK !== undefined && Number.isFinite(requestedK) && requestedK >= 0
+      ? requestedK
+      : RANK_SPACE_DEFAULT_K;
+  const minScore =
+    options.minScore !== undefined && Number.isFinite(options.minScore) ? options.minScore : 0;
+
+  const fused = new Map<string, { score: number; matchedLegs: number }>();
+
+  for (const leg of legs) {
+    const weight = leg.weight === undefined ? 1 : leg.weight;
+    if (!Number.isFinite(weight) || weight <= 0) continue;
+
+    const seen = new Set<string>();
+    let rank = 0;
+    for (const item of leg.items) {
+      rank += 1;
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+
+      const contribution = 1 / (k + rank / weight);
+      const existing = fused.get(item.id);
+      if (existing === undefined) {
+        fused.set(item.id, { score: contribution, matchedLegs: 1 });
+      } else {
+        existing.score += contribution;
+        existing.matchedLegs += 1;
+      }
+    }
+  }
+
+  const rows: RankSpaceRrfRow[] = [];
+  for (const [id, entry] of fused) {
+    if (!Number.isFinite(entry.score) || entry.score < minScore) continue;
+    rows.push({ id, score: entry.score, matchedLegs: entry.matchedLegs });
+  }
+
+  rows.sort((left, right) => {
+    if (right.score !== left.score) return right.score - left.score;
+    if (right.matchedLegs !== left.matchedLegs) return right.matchedLegs - left.matchedLegs;
+    if (left.id === right.id) return 0;
+    return left.id < right.id ? -1 : 1;
+  });
+  return rows;
+}
