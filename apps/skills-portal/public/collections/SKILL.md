@@ -56,7 +56,7 @@ cortex scopes create team_platform --kind team --min-principals 2 --min-evidence
   "minDistinctPrincipals": 2,
   "minDistinctEvidenceRoots": 2,
   "requireHumanApproval": false,
-  "allowedModels": ["local-agent", "claude-code"],
+  "allowedModels": ["qwen-4-35b-a3b", "claude-code"],
   "allowedEndpoints": ["local", "hub"]
 }
 ```

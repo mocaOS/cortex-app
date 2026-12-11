@@ -28,8 +28,8 @@ Two scales appear here and they are never mixed:
 - v1 is **frozen** at `ced8620` (v1.2.1). It never moves, so its rows are the fixed pole.
 - v2 is a **replaceable snapshot**. The published comparison keeps the v1 rows and swaps in
   the newest v2 snapshot when v2 launches or improves.
-- Both sides used the **same model identities**: `qwen3-vl-embedding-2b` (2048-d)
-  embeddings, the `local-rerank` cross-encoder and the `local-agent` graph model. The gap is
+- Both sides used the **same model identities**: `Qwen/Qwen3-VL-Embedding-2B` (2048-d)
+  embeddings, `Qwen/Qwen3-VL-Reranker-2B` cross-encoder and `jcartu/WARMIND-1017-DUO-FLARE-gb202` graph model. The gap is
   therefore not a model-stack gap.
 - Request formatting does differ and is disclosed: v1 sends raw queries and full chunks; v2
   uses the qwen3 query/rerank instruction prefixes and multi-window excerpts.
@@ -155,7 +155,7 @@ errors on every arm and tier.
 | v2 Tier C — Embeddings (+ dense vectors) | **86.65** | 98.3% | 83.3% | 714.1 / 1004.7 ms | **+3.85 pts** |
 | v2 Tier D — Full stack (+ parallel LLM graph, 8×) | **86.46** | 98.3% | 83.0% | 663.9 / 1020.0 ms | **+3.66 pts** |
 
-**Verdict: v2 wins on 60 queries.** Because both sides use `qwen3-vl-embedding-2b`, Tier C and
+**Verdict: v2 wins on 60 queries.** Because both sides use `Qwen/Qwen3-VL-Embedding-2B`, Tier C and
 Tier D are the same-model comparison, and both beat v1's best BEIR arm by **`+3.66` to `+3.85`
 nDCG@10** with **`+4.2` pp Recall@10** and **`+3.1` / `+2.8` pp MRR@10**. The four-query
 `quick` lead was a slice artifact: one rank on `q:sf:13` and one on `q:sf:36` does not survive

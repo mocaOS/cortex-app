@@ -195,7 +195,14 @@ export function selectGrounded(
     if (decisiveHits === 0) continue;
     scored.push({ item, matches, decisive: decisiveHits, weight });
   }
-  scored.sort((a, b) => b.weight - a.weight || b.decisive - a.decisive || b.matches - a.matches || b.item.score - a.item.score);
+  scored.sort(
+    (a, b) =>
+      b.weight - a.weight ||
+      b.decisive - a.decisive ||
+      b.matches - a.matches ||
+      (b.item.type === "belief" ? 1 : 0) - (a.item.type === "belief" ? 1 : 0) ||
+      b.item.score - a.item.score,
+  );
   const top = scored[0]?.weight ?? 0;
   const min = top * 0.5;
   const kept = scored.filter((entry) => entry.weight >= min);

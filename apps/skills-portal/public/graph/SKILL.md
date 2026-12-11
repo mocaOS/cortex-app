@@ -85,7 +85,7 @@ Evidence ──mentions──▶ Entity ◀──mentions── Evidence
   "recorded_at": "2026-12-02T10:00:00Z",
   "expired_at": null,
   "integrity_level": "verified_internal",
-  "builder_model": "local-agent",
+  "builder_model": "qwen-4-35b-a3b",
   "builder_endpoint": "local"
 }
 ```

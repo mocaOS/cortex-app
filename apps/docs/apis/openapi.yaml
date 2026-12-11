@@ -2357,7 +2357,7 @@ paths:
                     enrichedChunks: 18
                     enrichmentStatus: tier_d
                     lastEnrichedAt: 1789257612000
-                    enrichmentModel: local-agent
+                    enrichmentModel: jcartu/WARMIND-1017-DUO-FLARE-gb202
                 coverage:
                   totalDocuments: 2
                   tierDDocuments: 1
