@@ -190,10 +190,27 @@ def _failure(exc: BaseException) -> Dict[str, Any]:
     return payload
 
 
+def _circuit_summary(client: Any) -> Dict[str, Any]:
+    """Runtime transport/circuit fields (local only — never touches the network)."""
+    try:
+        status = client.circuit_status()
+    except Exception:  # pragma: no cover - defensive
+        status = {}
+    return {
+        "transport": status.get("transport", "none"),
+        "daemon_reachable": status.get("daemon_reachable"),
+        "circuit_state": status.get("circuit_state", "closed"),
+        "circuit_open_until": status.get("circuit_open_until", ""),
+        "circuit_retry_in_s": status.get("circuit_retry_in_s", 0),
+        "last_error": status.get("last_error", ""),
+        "last_error_code": status.get("last_error_code", ""),
+    }
+
+
 def _config_summary(client: Any) -> Dict[str, Any]:
     config = client.config
     permitted = bool(config.cli_fallback_permitted())
-    return {
+    summary: Dict[str, Any] = {
         "provider": "cortex",
         "available": bool(client.available()),
         "url": config.url,
@@ -206,9 +223,11 @@ def _config_summary(client: Any) -> Dict[str, Any]:
         "cli_fallback_forced": bool(config.allow_cli_forced),
         "cli_fallback_permitted": permitted,
         "url_is_loopback": bool(config.loopback),
-        "transport": "http+cli" if permitted else "http",
+        "configured_transport": "http+cli" if permitted else "http",
         "version": CLI_VERSION,
     }
+    summary.update(_circuit_summary(client))
+    return summary
 
 
 def _render_item(item: Dict[str, Any]) -> List[str]:
@@ -245,21 +264,33 @@ def _fallback_line(summary: Dict[str, Any]) -> str:
     return f"cli: {summary['cli'] or '(none)'}; fallback={state}{note}"
 
 
+def _circuit_line(summary: Dict[str, Any]) -> str:
+    """One human line for the per-instance HTTP circuit breaker."""
+    reachable = summary.get("daemon_reachable")
+    reachable_text = "unknown" if reachable is None else ("yes" if reachable else "no")
+    line = (
+        f"circuit: {summary.get('circuit_state', 'closed')} "
+        f"(daemon_reachable={reachable_text}"
+    )
+    if summary.get("circuit_retry_in_s"):
+        line += f", retry_in_s={int(summary['circuit_retry_in_s'])}"
+    if summary.get("circuit_open_until"):
+        line += f", open_until={summary['circuit_open_until']}"
+    if summary.get("last_error_code"):
+        line += f", last_error_code={summary['last_error_code']}"
+    return line + ")"
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     """Local configuration probe — never touches the network unless ``--advice``.
 
     ``--advice`` opts into one ``/health`` probe so the operator sees the live
     3-light tier, what already works and which environment edit buys the next
     tier. Plain ``status`` stays offline and therefore stays safe in a panel.
+    Both modes report the per-instance circuit breaker state (doc 21 §3).
     """
     client = _client(args)
     summary = _config_summary(client)
-    state = "available" if summary["available"] else "unavailable"
-    lines = [
-        f"cortex: {state} (url={summary['url']}, scope={summary['scope']}, "
-        f"transport={summary['transport']})",
-        _fallback_line(summary),
-    ]
     failed = False
     if bool(getattr(args, "advice", False)):
         try:
@@ -268,10 +299,25 @@ def cmd_status(args: argparse.Namespace) -> int:
             failed = True
             summary["tier_advice"] = {"ok": False, "error": str(exc),
                                       "code": exc.code}
-            lines.append(f"tier advice FAILED — {exc}")
+            advice = None
         else:
             summary["tier_advice"] = advice
-            lines.extend(advice.get("lines") or [])
+    else:
+        advice = None
+    # Refresh after any probe so transport/daemon_reachable are truthful.
+    summary.update(_circuit_summary(client))
+    state = "available" if summary["available"] else "unavailable"
+    lines = [
+        f"cortex: {state} (url={summary['url']}, scope={summary['scope']}, "
+        f"transport={summary['transport']})",
+        _fallback_line(summary),
+        _circuit_line(summary),
+    ]
+    if bool(getattr(args, "advice", False)):
+        if failed:
+            lines.append(f"tier advice FAILED — {summary['tier_advice']['error']}")
+        else:
+            lines.extend((advice or {}).get("lines") or [])
     _emit(summary, as_json=bool(getattr(args, "json", False)), lines=lines)
     return 0 if summary["available"] and not failed else 1
 

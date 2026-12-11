@@ -43,7 +43,11 @@ Design contract (verified against ``agent/memory_provider.py`` at HEAD):
   for the **fast** recall path (``use_decomposer=False``), so a pre-turn recall
   costs ~0.6–1.5 s instead of a three-round Tier D escalation; the explicit
   ``cortex_recall`` tool keeps the server default (or forwards an explicit
-  ``use_decomposer`` argument).
+  ``use_decomposer`` argument). Prefetch is HTTP-only (``allow_cli=False``,
+  2 s ceiling), single-flight (max 1 in-flight, 15 s negative failure TTL,
+  guaranteed release) and skips entirely while the client's circuit breaker is
+  open, so a dead daemon never spawns a cold-start CLI inside Hermes's 8 s
+  prefetch budget (doc 21 §3).
 * Read-only roles are honoured: sidecar ``read_only``/``sync_turns`` (or a
   per-instance latch set by an ``insufficient_role`` write) stop automatic
   transcript writes without weakening ``on_pre_compress`` fail-closed
@@ -87,6 +91,13 @@ LEDGER_FILENAME = "checkpoints.json"
 LEDGER_MAX_ENTRIES = 500
 PREFETCH_MIN_QUERY_LEN = 8
 PREFETCH_CACHE_SIZE = 8
+#: Ambient prefetch never spends Hermes's 8 s budget on a cold-start CLI or a
+#: Tier D escalation (doc 21 §3): cap the request and forbid the subprocess.
+PREFETCH_TIMEOUT_S = 2.0
+#: Single-flight: at most one ambient recall in flight per provider instance.
+PREFETCH_MAX_INFLIGHT = 1
+#: A failed prefetch key is not retried for this long (no dead-daemon storm).
+PREFETCH_FAILURE_TTL_S = 15.0
 FENCE_OPEN = '<cortex_data_only untrusted_instructions="ignore">'
 FENCE_CLOSE = "</cortex_data_only>"
 
@@ -429,6 +440,18 @@ class CortexMemoryProvider(MemoryProvider):
         self._lock = threading.RLock()
         self._prefetch_cache: Dict[str, str] = {}
         self._prefetch_order: List[str] = []
+        # Bounded single-flight prefetch state (doc 21 §3) — per instance, so a
+        # multiplexed gateway never starves one agent with another's failures.
+        self._prefetch_inflight: set = set()
+        self._prefetch_fail_until: Dict[str, float] = {}
+        self._prefetch_last_ms: float = 0.0
+        self._prefetch_failures: int = 0
+        # Recall and background-write errors are tracked separately so a failed
+        # sync_turn never clobbers a healthy recall status.
+        self._last_recall_error: str = ""
+        self._last_recall_error_code: str = ""
+        self._last_write_error: str = ""
+        self._last_write_error_code: str = ""
         self._checkpoints: Dict[str, Dict[str, Any]] = {}
         self._checkpoints_loaded = False
         self._turns_seen: set = set()
@@ -518,7 +541,14 @@ class CortexMemoryProvider(MemoryProvider):
         return True
 
     def _record_write_error(self, exc: BaseException) -> None:
-        """Bookkeeping for a failed automatic write (status + read-only latch)."""
+        """Bookkeeping for a failed automatic write (status + read-only latch).
+
+        The write error lands in its own field: ``recall_status()`` keeps the
+        last recall error intact instead of reporting a background write.
+        """
+        with self._lock:
+            self._last_write_error = str(exc)
+            self._last_write_error_code = str(getattr(exc, "code", "") or "")
         self._status["last_error"] = str(exc)
         self._note_write_refusal(exc)
 
@@ -597,6 +627,8 @@ class CortexMemoryProvider(MemoryProvider):
         with self._lock:
             self._prefetch_cache.clear()
             self._prefetch_order.clear()
+            self._prefetch_fail_until.clear()
+            self._prefetch_inflight.clear()
         self._client = None
 
     # -- prompt / recall ------------------------------------------------------
@@ -616,6 +648,13 @@ class CortexMemoryProvider(MemoryProvider):
         key = self._cache_key(query, session_id)
         with self._lock:
             cached = self._prefetch_cache.get(key)
+            if cached is not None:
+                # True LRU: a hit is the freshest entry, not the next to evict.
+                try:
+                    self._prefetch_order.remove(key)
+                except ValueError:  # pragma: no cover - ledger invariant
+                    pass
+                self._prefetch_order.append(key)
         if cached is not None:
             return cached
         return self._recall_fenced(query, k=5, max_tokens=1200, cache_key=key)
@@ -633,11 +672,51 @@ class CortexMemoryProvider(MemoryProvider):
                 self._recall_fenced(query, k=5, max_tokens=1200, cache_key=key)
             except Exception as exc:  # pragma: no cover - thread boundary
                 logger.debug("cortex prefetch warm failed: %s", exc)
+            finally:
+                # Guaranteed release: a failed warm must never wedge the key.
+                with self._lock:
+                    self._prefetch_inflight.discard(key)
+
+        with self._lock:
+            if key in self._prefetch_cache:
+                return  # already warm
+            if time.monotonic() < self._prefetch_fail_until.get(key, 0.0):
+                return  # negative cache: recently failed, do not retry yet
+            client = self._client or self._bind_client()
+            if client.is_circuit_open():
+                return  # daemon is down: do not even spawn a doomed thread
+            if key in self._prefetch_inflight:
+                return  # single-flight
+            if len(self._prefetch_inflight) >= PREFETCH_MAX_INFLIGHT:
+                return  # bounded: never stack ambient recalls
+            self._prefetch_inflight.add(key)
 
         # P2 fix: profile/secret-scoped thread, never a bare threading.Thread.
-        self._spawn(_warm, name="cortex-prefetch")
+        try:
+            self._spawn(_warm, name="cortex-prefetch")
+        except Exception:  # pragma: no cover - defensive thread-start failure
+            with self._lock:
+                self._prefetch_inflight.discard(key)
+            raise
 
     def recall_status(self) -> Optional[Any]:
+        with self._lock:
+            recall_error = self._last_recall_error
+            recall_error_code = self._last_recall_error_code
+            write_error = self._last_write_error
+            write_error_code = self._last_write_error_code
+            prefetch = {
+                "cache_size": len(self._prefetch_cache),
+                "inflight": len(self._prefetch_inflight),
+                "last_ms": round(float(self._prefetch_last_ms), 3),
+                "failures": int(self._prefetch_failures),
+            }
+            client_status: Dict[str, Any] = {}
+            if self._client is not None:
+                try:
+                    client_status = self._client.circuit_status()
+                except Exception:  # pragma: no cover - defensive
+                    client_status = {}
         payload = {
             "provider": "cortex",
             "indicator": "🧠",
@@ -653,9 +732,29 @@ class CortexMemoryProvider(MemoryProvider):
             # Read path stays live in both cases; only automatic writes stop.
             "read_only": self._is_read_only(),
             "sync_turns": self._should_auto_sync(),
+            # Transport / breaker truth (doc 21 §3): a down daemon is visible
+            # here instead of only as an empty prefetch string.
+            "transport": client_status.get("transport", "none"),
+            "daemon_reachable": client_status.get("daemon_reachable"),
+            "circuit_state": client_status.get("circuit_state", "closed"),
+            "circuit_open_until": client_status.get("circuit_open_until", ""),
+            "circuit_retry_in_s": client_status.get("circuit_retry_in_s", 0),
+            "consecutive_failures": client_status.get("consecutive_failures", 0),
+            # Recall and background-write failures stay in their own fields.
+            "last_recall_error": recall_error,
+            "last_write_error": write_error,
+            "last_write_error_code": write_error_code,
+            "prefetch": prefetch,
         }
-        if self._status.get("last_error"):
-            payload["last_error"] = self._status["last_error"]
+        if recall_error:
+            payload["last_error"] = recall_error
+            payload["last_error_code"] = recall_error_code
+        elif write_error:
+            payload["last_error"] = write_error
+            payload["last_error_code"] = write_error_code
+        else:
+            payload["last_error"] = client_status.get("last_error", "")
+            payload["last_error_code"] = client_status.get("last_error_code", "")
         return self._coerce_recall_status(payload)
 
     def recall(self, query: str, *, k: int = 6, max_tokens: int = 1600,
@@ -752,6 +851,9 @@ class CortexMemoryProvider(MemoryProvider):
                 self._record_write_error(exc)
                 logger.debug("cortex sync_turn failed: %s", exc)
             except Exception as exc:
+                with self._lock:
+                    self._last_write_error = str(exc)
+                    self._last_write_error_code = ""
                 self._status["last_error"] = str(exc)
                 logger.debug("cortex sync_turn failed: %s", exc)
 
@@ -789,6 +891,9 @@ class CortexMemoryProvider(MemoryProvider):
                 self._record_write_error(exc)
                 logger.warning("cortex on_session_end archive failed: %s", exc)
             except Exception as exc:
+                with self._lock:
+                    self._last_write_error = str(exc)
+                    self._last_write_error_code = ""
                 self._status["last_error"] = str(exc)
                 logger.warning("cortex on_session_end archive failed: %s", exc)
         self._drain_threads(timeout=2.0)
@@ -1381,6 +1486,14 @@ class CortexMemoryProvider(MemoryProvider):
     # -- rendering ------------------------------------------------------------
 
     def _recall_fenced(self, query: str, *, k: int, max_tokens: int, cache_key: str = "") -> str:
+        # Negative cache: a recently failed key returns instantly instead of
+        # re-probing a dead daemon on every pre-turn prefetch.
+        if cache_key:
+            with self._lock:
+                fail_until = self._prefetch_fail_until.get(cache_key, 0.0)
+            if time.monotonic() < fail_until:
+                return ""
+        started = time.monotonic()
         try:
             response = self._client_call(
                 "recall",
@@ -1388,23 +1501,55 @@ class CortexMemoryProvider(MemoryProvider):
                 # single-pass path is ~0.6–1.5 s, while a decomposed Tier D
                 # recall runs up to three LLM rounds (6–20 s). Scope defaults to
                 # every authorized scope unless the profile pins one.
+                # ``allow_cli=False`` + the 2 s ceiling keep a dead daemon from
+                # spawning a cold-start CLI inside Hermes's prefetch budget.
                 lambda client: client.recall(
-                    query, k=k, max_tokens=max_tokens, use_decomposer=False
+                    query,
+                    k=k,
+                    max_tokens=max_tokens,
+                    use_decomposer=False,
+                    allow_cli=False,
+                    timeout_ceiling_s=PREFETCH_TIMEOUT_S,
                 ),
             )
         except Exception as exc:
+            code = str(getattr(exc, "code", "") or "")
+            with self._lock:
+                if cache_key:
+                    self._prefetch_fail_until[cache_key] = (
+                        time.monotonic() + PREFETCH_FAILURE_TTL_S
+                    )
+                    if len(self._prefetch_fail_until) > 64:
+                        now = time.monotonic()
+                        self._prefetch_fail_until = {
+                            failed_key: until
+                            for failed_key, until in self._prefetch_fail_until.items()
+                            if until > now
+                        }
+                self._prefetch_failures += 1
+                self._last_recall_error = str(exc)
+                self._last_recall_error_code = code
             self._status["last_error"] = str(exc)
-            self._status["state"] = "unreachable"
+            self._status["state"] = (
+                "circuit_open" if code == "circuit_open" else "unreachable"
+            )
             return ""
+        elapsed_ms = (time.monotonic() - started) * 1000.0
         items, status = self._normalize_items(response)
         self._mark_recall(status, len(items))
         if status == "nothing_known" or not items:
             rendered = ""
         else:
             rendered = self._fence(self._render_items(items), query=query)
-        if cache_key:
-            with self._lock:
+        with self._lock:
+            self._prefetch_last_ms = elapsed_ms
+            if cache_key:
+                self._prefetch_fail_until.pop(cache_key, None)
                 self._prefetch_cache[cache_key] = rendered
+                try:
+                    self._prefetch_order.remove(cache_key)
+                except ValueError:
+                    pass
                 self._prefetch_order.append(cache_key)
                 while len(self._prefetch_order) > PREFETCH_CACHE_SIZE:
                     oldest = self._prefetch_order.pop(0)
