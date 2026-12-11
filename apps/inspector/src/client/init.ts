@@ -5,6 +5,7 @@ export const CLIENT_INIT = `
     bindScope();
     bindAuthInputs();
     bindStackControls();
+    bindSignOut();
     bindGlobalJobBar();
     bindTabs();
     bindDialog();

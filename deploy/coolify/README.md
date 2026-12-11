@@ -162,6 +162,12 @@ and `/mcp` call must present `X-API-Key` or `Authorization: Bearer …`, and the
 per request. Presenting any key also enables enforcement for that request, even with the
 variable unset.
 
+`/ui` itself is gated by the same rule: once enforcement is on, an anonymous browser gets the
+Sign-In page and enters the key (or a password) at `POST /ui/login`; the daemon returns a
+signed, 7-day `cortex_ui_session` cookie (`HttpOnly; SameSite=Lax`), the workspace loads, and
+**Sign out** in the top bar clears it. A keyless loopback install still opens `/ui` with zero
+login friction.
+
 ### GitHub repository sync
 
 Connect repositories from **Step 1 → GitHub** in `/ui` or `POST /v1/sources/github`: repo URL,

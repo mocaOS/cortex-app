@@ -22,6 +22,8 @@ import {
   type ApiKeyRole,
 } from "@mocaos/cortex-core";
 
+import { presentedUiSession, verifyUiSession, type UiSessionSummary } from "./ui-auth.ts";
+
 export type AuthMode = "open" | "legacy" | "scoped";
 
 /** Identity a request proved, for downstream scope checks. */
@@ -29,13 +31,21 @@ export interface RequestAuth {
   mode: AuthMode;
   /** Present only for `mode: "scoped"`. */
   record?: ApiKeyRecord;
+  /**
+   * Present when the credential was a `cortex_ui_session` cookie: the browser
+   * signed in through `/ui/login` instead of presenting a key. `GET /health`
+   * surfaces it so the Inspector can honour the session role.
+   */
+  session?: UiSessionSummary;
 }
 
 export type AuthFailureCode =
   | "unauthorized"
   | "invalid_api_key"
   | "insufficient_role"
-  | "scope_forbidden";
+  | "scope_forbidden"
+  /** Cookie-authenticated mutating request whose Origin / Sec-Fetch-Site lied. */
+  | "csrf_forbidden";
 
 export interface AuthFailure {
   ok: false;
@@ -320,6 +330,72 @@ function isEnforcedByEnv(): boolean {
   return ["on", "true", "1", "yes"].includes(raw.trim().toLowerCase());
 }
 
+/**
+ * True when this daemon actually demands a credential.
+ *
+ * A legacy `CORTEX_API_KEY` always locks the daemon; `requireApiKey` (or
+ * `CORTEX_REQUIRE_API_KEY`) only locks it once at least one active scoped key
+ * exists, so a fresh keyless install stays open. `/ui`, `/v1/curator/pending`
+ * and `/health` all read this one predicate.
+ */
+export function isAuthEnforced(options: AuthOptions, keyStore: ApiKeyStore): boolean {
+  if (options.apiKey) return true;
+  const enforced = options.requireApiKey === true || isEnforcedByEnv();
+  if (!enforced) return false;
+  try {
+    return keyStore.hasActiveKeys();
+  } catch {
+    // A pre-`api_keys` database answers `false` instead of taking the daemon down.
+    return false;
+  }
+}
+
+/** Methods where a cookie credential needs CSRF evidence. */
+const CSRF_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+/**
+ * The request's effective origin, honouring a TLS-terminating proxy, so a
+ * same-origin browser POST behind `x-forwarded-proto` compares correctly.
+ */
+function effectiveOrigin(request: Request): { protocol: string; host: string } {
+  const url = new URL(request.url);
+  const forwardedProto = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
+  const forwardedHost = request.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
+  const host = (forwardedHost || request.headers.get("host") || url.host).toLowerCase();
+  const protocol = (forwardedProto || url.protocol.replace(/:$/u, "")).toLowerCase();
+  return { protocol, host };
+}
+
+/**
+ * CSRF veto for cookie-authenticated mutations.
+ *
+ * Browsers attach the session cookie to cross-site POSTs; a presented key is
+ * never attached automatically and stays unaffected. A `cross-site`
+ * `Sec-Fetch-Site` is rejected outright, and an `Origin` header must match the
+ * origin this request effectively reached.
+ */
+function cookieCsrfViolation(request: Request): string | undefined {
+  if (!CSRF_METHODS.has(request.method.toUpperCase())) return undefined;
+  const site = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (site === "cross-site") return "cross-site cookie request rejected";
+  const origin = request.headers.get("origin");
+  if (origin === null) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return `origin ${JSON.stringify(origin)} is not a URL`;
+  }
+  const expected = effectiveOrigin(request);
+  if (parsed.protocol.replace(/:$/u, "").toLowerCase() !== expected.protocol) {
+    return `origin ${parsed.origin} does not match ${expected.protocol}://${expected.host}`;
+  }
+  if (parsed.host.toLowerCase() !== expected.host) {
+    return `origin ${parsed.origin} does not match ${expected.protocol}://${expected.host}`;
+  }
+  return undefined;
+}
+
 function enforceScoped(
   record: ApiKeyRecord,
   requiredRole: ApiKeyRole,
@@ -347,6 +423,17 @@ export interface AuthOptions {
   apiKey?: string;
   /** Force `401` for unauthenticated requests when active scoped keys exist. */
   requireApiKey?: boolean;
+  /**
+   * HMAC secret for `cortex_ui_session` cookies (see `deriveUiSessionSecret`).
+   * Supplied by the daemon from its own key material — zero new env vars. When
+   * absent, cookie credentials are simply not honoured.
+   */
+  sessionSecret?: Buffer | Uint8Array;
+}
+
+function withSession(result: AuthResult, session: UiSessionSummary): AuthResult {
+  if (!result.ok) return result;
+  return { ok: true, auth: { ...result.auth, session } };
 }
 
 /**
@@ -364,6 +451,38 @@ export function authenticateRequest(
   scopeId?: string,
 ): AuthResult {
   const presented = presentedApiKey(request);
+
+  // A `cortex_ui_session` cookie is only consulted when no explicit header was
+  // presented: a typed key always wins, and a cookie can never widen one.
+  if (!presented && options.sessionSecret) {
+    const token = presentedUiSession(request);
+    const payload = token ? verifyUiSession(token, options.sessionSecret, keyStore) : undefined;
+    if (payload) {
+      const csrf = cookieCsrfViolation(request);
+      if (csrf) {
+        return { ok: false, status: 403, code: "csrf_forbidden", message: csrf };
+      }
+      if (payload.mode === "scoped") {
+        const record = payload.keyId ? keyStore.get(payload.keyId) : undefined;
+        if (record) {
+          // The live record wins: a revoked key already failed verification and
+          // a downgraded role is enforced as the downgrade, not the snapshot.
+          return withSession(
+            enforceScoped(record, requiredRole, scopeId),
+            { authenticated: true, role: record.role },
+          );
+        }
+      } else {
+        return {
+          ok: true,
+          auth: {
+            mode: "legacy",
+            session: { authenticated: true, role: payload.role },
+          },
+        };
+      }
+    }
+  }
 
   // Legacy single-key mode: the static key is an all-scope admin, and a
   // scoped key minted through `/v1/keys` is accepted on its own terms.
@@ -397,8 +516,7 @@ export function authenticateRequest(
 
   // Zero-credential requests: enforce only when the operator asked for it and
   // at least one active scoped key actually exists.
-  const enforced = options.requireApiKey === true || isEnforcedByEnv();
-  if (enforced && keyStore.hasActiveKeys()) {
+  if (isAuthEnforced(options, keyStore)) {
     return { ok: false, status: 401, code: "unauthorized", message: "missing X-API-Key" };
   }
   return { ok: true, auth: { mode: "open" } };

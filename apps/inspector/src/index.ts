@@ -20,11 +20,20 @@ export {
   createInspectorNonce,
   escapeHtml,
   inspectorContentSecurityPolicy,
+  normalizeApiBase,
   renderInspectorHtml,
   resolveInspectorOptions,
   serializeInspectorConfig,
 } from "./html.ts";
 export type { InspectorCspOptions, InspectorOptions } from "./html.ts";
+export {
+  SIGN_IN_CSS,
+  SIGN_IN_JS,
+  SIGN_IN_TITLE,
+  renderSignInHtml,
+  signInHtmlResponse,
+} from "./login.ts";
+export type { SignInOptions } from "./login.ts";
 
 export type InspectorHandlerOptions = InspectorOptions;
 

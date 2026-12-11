@@ -86,7 +86,7 @@ import {
   type WorkOrderStatus,
 } from "@mocaos/cortex-core";
 
-import { createInspectorHandler } from "@mocaos/cortex-inspector";
+import { createInspectorHandler, signInHtmlResponse } from "@mocaos/cortex-inspector";
 import {
   abortGitSync,
   chunkMarkdown,
@@ -148,11 +148,19 @@ import {
 import {
   authenticateRequest,
   authorizeMcpCall,
+  isAuthEnforced,
   keyAllowsScopeId,
   presentedApiKey,
   requiredRoleForHttp,
+  type AuthOptions,
   type RequestAuth,
 } from "./auth.ts";
+import {
+  deriveUiSessionSecret,
+  handleUiLogin,
+  handleUiLogout,
+  isSecureRequest,
+} from "./ui-auth.ts";
 import {
   CORTEX_VERSION,
   DEFAULT_HOST,
@@ -300,6 +308,38 @@ const CORS_HEADERS: Record<string, string> = {
 
 /** Inspector surface paths; `/` stays the daemon's JSON root. */
 const INSPECTOR_PATHS = new Set(["/ui", "/ui/", "/ui/index.html"]);
+
+/**
+ * Session-signing secrets, one per daemon context.
+ *
+ * Derived from material the daemon already owns — the legacy `CORTEX_API_KEY`
+ * plus its signing identity, keyed by the same master key that encrypts
+ * repository tokens (`CORTEX_DATA_KEY` when set). Zero new env vars: rotating
+ * the legacy key or the identity re-keys every `/ui` session.
+ */
+const UI_SESSION_SECRETS = new WeakMap<CortexHttpContext, Buffer>();
+
+function uiSessionSecret(ctx: CortexHttpContext): Buffer {
+  const cached = UI_SESSION_SECRETS.get(ctx);
+  if (cached) return cached;
+  const secret = deriveUiSessionSecret(
+    gitMasterKey(ctx),
+    ctx.options?.apiKey,
+    ctx.signer.privateKeyPem || ctx.signer.principalId,
+  );
+  UI_SESSION_SECRETS.set(ctx, secret);
+  return secret;
+}
+
+/** The credential rules this daemon enforces, in one place. */
+function authOptionsFor(ctx: CortexHttpContext): AuthOptions {
+  const options = ctx.options ?? {};
+  return {
+    ...(options.apiKey ? { apiKey: options.apiKey } : {}),
+    ...(options.requireApiKey === true ? { requireApiKey: true } : {}),
+    sessionSecret: uiSessionSecret(ctx),
+  };
+}
 
 const DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024;
 const AUX_SCHEMA_READY = new WeakSet<CortexEngine>();
@@ -3140,7 +3180,7 @@ export function deriveCapabilities(ctx: CortexHttpContext): StackCapabilities {
   };
 }
 
-export function healthBody(ctx: CortexHttpContext): JsonObject {
+export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObject {
   const engine = ctx.engine;
   const scopes = engine.listScopes();
   const count = (table: string): number =>
@@ -3160,6 +3200,26 @@ export function healthBody(ctx: CortexHttpContext): JsonObject {
   const evidenceCount = count("evidence");
   const beliefCount = count("beliefs");
   const startedAt = STARTED_AT.get(engine) ?? Date.now();
+  /**
+   * `apiKeyRequired` mirrors the exact predicate `/ui` and `/v1/*` enforce, so
+   * the Inspector never guesses: a legacy key always locks the daemon, a
+   * `requireApiKey` daemon locks it once a scoped key exists, and a keyless
+   * loopback install stays open.
+   */
+  let apiKeyRequired = Boolean(ctx.options?.apiKey);
+  if (!apiKeyRequired) {
+    try {
+      apiKeyRequired = isAuthEnforced(
+        {
+          ...(ctx.options?.apiKey ? { apiKey: ctx.options.apiKey } : {}),
+          ...(ctx.options?.requireApiKey === true ? { requireApiKey: true } : {}),
+        },
+        new ApiKeyStore(engine.db),
+      );
+    } catch {
+      /* a pre-`api_keys` database answers open, never 500 */
+    }
+  }
   return {
     status: "ok",
     version: CORTEX_VERSION,
@@ -3170,8 +3230,11 @@ export function healthBody(ctx: CortexHttpContext): JsonObject {
     beliefCount,
     principalId: ctx.signer.principalId,
     scope: ctx.options?.defaultScopeId ?? DEFAULT_PRIVATE_SCOPE_ID,
-    apiKeyRequired: Boolean(ctx.options?.apiKey),
+    apiKeyRequired,
     curatorTokenRequired: Boolean(ctx.options?.curatorToken),
+    // A cookie-authenticated browser says who it is; a key is already visible
+    // in the request, so it is not echoed here.
+    ...(auth?.session ? { session: auth.session } : {}),
     // Model space ids only — never endpoint URLs, API keys or key paths.
     models: {
       embedder: engine.embedder.id,
@@ -7563,15 +7626,55 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
   const url = new URL(request.url);
   const path = url.pathname.length > 1 ? url.pathname.replace(/\/+$/u, "") : url.pathname;
   const method = request.method.toUpperCase();
+  const keyStore = new ApiKeyStore(ctx.engine.db);
+  const authOptions = authOptionsFor(ctx);
+  /** One predicate decides open mode everywhere: `/ui`, curator, `/v1/*`. */
+  const authEnforced = isAuthEnforced(authOptions, keyStore);
 
   if (method === "OPTIONS") {
     return new Response(null, { status: 204, headers: corsHeaders() });
   }
 
-  // The Inspector surface is mounted BEFORE auth so a browser can load the
-  // Graph Explorer / Curator Workbench without an agent key. `POST
-  // /v1/approve` carries its own separate curator credential.
+  // `POST /ui/login` — password / key → signed `cortex_ui_session` cookie.
+  // Mounted before agent auth for the same reason `/ui` is: the browser has no
+  // key yet, only a human at the keyboard.
+  if (path === "/ui/login") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return handleUiLogin({
+      request,
+      ...(options.apiKey ? { apiKey: options.apiKey } : {}),
+      secret: uiSessionSecret(ctx),
+      keyStore,
+      open: !authEnforced,
+      url,
+    });
+  }
+
+  // `POST /ui/logout` — the session is stateless, so clearing the cookie is
+  // the whole logout. Always succeeds, even with no cookie.
+  if (path === "/ui/logout") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return handleUiLogout();
+  }
+
+  // The Inspector surface is mounted BEFORE agent auth so a browser can load
+  // the Graph Explorer / Curator Workbench without an agent key. When the
+  // daemon enforces auth, an anonymous browser gets the Sign-In document
+  // instead of the workspace; a valid session cookie or a presented key walks
+  // straight through. `POST /v1/approve` carries its own separate curator
+  // credential.
   if (INSPECTOR_PATHS.has(path)) {
+    if (authEnforced) {
+      const gate = authenticateRequest(request, authOptions, keyStore, "read");
+      if (!gate.ok) {
+        if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+        const signIn = signInHtmlResponse();
+        if (method === "HEAD") {
+          return new Response(null, { status: signIn.status, headers: signIn.headers });
+        }
+        return signIn;
+      }
+    }
     const inspector = createInspectorHandler({
       ...(options.defaultScopeId ? { defaultScope: options.defaultScopeId } : {}),
     });
@@ -7582,8 +7685,28 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
   if (path === "/v1/curator/pending") {
     if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
     const providedToken = request.headers.get("x-curator-token");
-    if (options.curatorToken && providedToken && !safeEqual(providedToken, options.curatorToken)) {
-      throw new CortexError("approval.token_required", "invalid X-Curator-Token");
+    let curatorOk = false;
+    if (options.curatorToken && providedToken) {
+      curatorOk = safeEqual(providedToken, options.curatorToken);
+      if (!curatorOk) {
+        throw new CortexError("approval.token_required", "invalid X-Curator-Token");
+      }
+    }
+    // The curator queue names who is allowed to approve, so it is not public
+    // once the daemon enforces auth: a curator token, an API key or a `/ui`
+    // session cookie must prove the caller.
+    if (authEnforced && !curatorOk) {
+      const gate = authenticateRequest(request, authOptions, keyStore, "read");
+      if (!gate.ok) {
+        return jsonResponse(
+          {
+            success: false,
+            error: "GET /v1/curator/pending requires a curator token, API key or /ui session",
+            code: gate.code,
+          },
+          401,
+        );
+      }
     }
     const rawScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
     const scopeFilter = rawScope
@@ -7603,7 +7726,6 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
   // -------------------------------------------------------------------------
   // scoped API-key auth (legacy CORTEX_API_KEY stays a first-class admin)
   // -------------------------------------------------------------------------
-  const keyStore = new ApiKeyStore(ctx.engine.db);
   let requestAuth: RequestAuth = { mode: "open" };
   const rootDescriptor = path === "/" && method === "GET";
   if (!rootDescriptor) {
@@ -7611,10 +7733,7 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
       path === "/mcp" ? undefined : await requestScopeHint(request, method, url);
     const result = authenticateRequest(
       request,
-      {
-        ...(options.apiKey ? { apiKey: options.apiKey } : {}),
-        ...(options.requireApiKey === true ? { requireApiKey: true } : {}),
-      },
+      authOptions,
       keyStore,
       requiredRoleForHttp(method, path),
       scopeHint,
@@ -7736,7 +7855,7 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
 
   if (path === "/health") {
     if (method !== "GET") return methodNotAllowed(path, method);
-    return jsonResponse(healthBody(ctx));
+    return jsonResponse(healthBody(ctx, requestAuth));
   }
 
   if (path === "/mcp") {
