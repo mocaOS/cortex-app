@@ -397,8 +397,8 @@ paths:
         **Scope.** One scope per repository, project or domain keeps its own
         acceptance policy, tombstone ledger, audit chain and API-key grant.
         Recall reads one scope, an explicit subset, or — by default — every scope
-        the caller is authorised to read. Omit `scope` / `scopes` (or pass
-        `"*"`) to search the whole authorised brain, clipped to the API key
+        the caller is authorized to read. Omit `scope` / `scopes` (or pass
+        `"*"`) to search the whole authorized brain, clipped to the API key
         allowlist; pass `scope: "scope:repo-auth"` for one scope or
         `scopes: ["scope:repo-auth", "scope:repo-billing"]` (aliases `scopeIds`
         / `scope_ids`) for a subset. A single concrete scope runs the
@@ -850,7 +850,7 @@ paths:
         dump. `mode: "audit"` requires the `admin` role.
 
         `stats` and `entity` read one scope, a subset (`scopes=a,b` /
-        `scopeIds` / `scope_ids`) or every authorised scope (omit the selector,
+        `scopeIds` / `scope_ids`) or every authorized scope (omit the selector,
         or pass `"*"`); a merged answer reports `scopesQueried` and stamps
         `scopeId` on every returned node. An explicit scope outside the key's
         allowlist is `403 scope_forbidden`. Writes (`POST /v1/graph/build`) stay
@@ -888,7 +888,7 @@ paths:
           required: false
           description: |
             One scope id or alias (`scopeId` / `scope_id` accepted), or `"*"`
-            for every authorised scope. Omitted reads all authorized scopes for
+            for every authorized scope. Omitted reads all authorized scopes for
             the `stats` and `entity` modes; the single-target modes (`why`,
             `neighborhood`, `contested`, `audit`, `full`) stay scope-bound.
           schema:
@@ -1200,7 +1200,7 @@ paths:
 
         A scoped API key only sees the scopes in its own allowlist here: the
         list is filtered before it is returned, so a restricted key never
-        discovers unauthorised tenant scope names. `GET /v1/scopes/:id` and
+        discovers unauthorized tenant scope names. `GET /v1/scopes/:id` and
         `PATCH /v1/scopes/:id` apply the same allowlist and answer
         `403 scope_forbidden` for a scope the key does not hold.
       operationId: listScopes
@@ -1826,11 +1826,11 @@ paths:
         isolated entities are omitted unless asked for.
 
         Read one scope, a subset (`scopes=a,b` / `scopeIds` / `scope_ids`) or
-        every authorised scope (omit the selector, or pass `"*"`). A merged
+        every authorized scope (omit the selector, or pass `"*"`). A merged
         answer selects the global top `limit` nodes, stamps `scopeId` on every
         node and edge, reports `scopesQueried`, sums the counters across the
         queried scopes and keeps **only intra-scope edges** — never a synthetic
-        edge linking two scopes. An explicit unauthorised scope is
+        edge linking two scopes. An explicit unauthorized scope is
         `403 scope_forbidden`.
 
         The sibling `communities` total is memoized. A small, quiet scope
@@ -1847,7 +1847,7 @@ paths:
           required: false
           description: |
             One scope id or alias (`scopeId` / `scope_id` accepted), or `"*"`
-            for every authorised scope. Omitting it reads all authorized
+            for every authorized scope. Omitting it reads all authorized
             scopes, clipped to the caller's API-key allowlist.
           schema:
             type: string
@@ -2017,9 +2017,9 @@ paths:
         carries its connected neighbours and diverse substantive evidence.
 
         Read one scope, a subset (`scopes=a,b` / `scopeIds` / `scope_ids`) or
-        every authorised scope (omit the selector, or pass `"*"`). Matches from
+        every authorized scope (omit the selector, or pass `"*"`). Matches from
         several scopes are merged, each stamped with its own `scopeId`, and the
-        response reports `scopesQueried`. An explicit unauthorised scope is
+        response reports `scopesQueried`. An explicit unauthorized scope is
         `403 scope_forbidden`.
       operationId: lookupEntity
       x-mcp-tool: cortex_entity_lookup
@@ -2029,7 +2029,7 @@ paths:
           required: false
           description: |
             One scope id or alias (`scopeId` / `scope_id` accepted), or `"*"`
-            for every authorised scope. Omitting it looks up all authorized
+            for every authorized scope. Omitting it looks up all authorized
             scopes, clipped to the caller's API-key allowlist.
           schema:
             type: string
@@ -2152,10 +2152,10 @@ paths:
         An empty query returns the largest communities. `limit` is capped at 50.
 
         Read one scope, a subset (`scopes=a,b` / `scopeIds` / `scope_ids`) or
-        every authorised scope (omit the selector, or pass `"*"`). Hits from
+        every authorized scope (omit the selector, or pass `"*"`). Hits from
         several scopes are merged, each stamped with its own `scopeId`, and the
         response reports `scopesQueried` plus the summed `totalCommunities`. An
-        explicit unauthorised scope is `403 scope_forbidden`.
+        explicit unauthorized scope is `403 scope_forbidden`.
       operationId: searchCommunities
       x-mcp-tool: cortex_community_search
       parameters:
@@ -2164,7 +2164,7 @@ paths:
           required: false
           description: |
             One scope id or alias (`scopeId` / `scope_id` accepted), or `"*"`
-            for every authorised scope. Omitted searches all authorized scopes.
+            for every authorized scope. Omitted searches all authorized scopes.
           schema:
             type: string
           example: scope:repo-auth
@@ -2356,7 +2356,7 @@ paths:
         `sourceType`, `enrichment`, `limit` or `offset`.
 
         Read one scope, a subset (`scopes=a,b` / `scopeIds` / `scope_ids`) or
-        every authorised scope (omit `scope` / `scopes`, or pass `"*"`). Each
+        every authorized scope (omit `scope` / `scopes`, or pass `"*"`). Each
         returned document carries its own `scopeId`, the response reports
         `scopesQueried`, and `total` / `coverage` are aggregated across the
         queried scopes. An explicit scope outside the key's allowlist is
@@ -2369,7 +2369,7 @@ paths:
           required: false
           description: |
             One scope id or alias (`scopeId` / `scope_id` accepted), or `"*"`
-            for every authorised scope. Omitting it lists documents across all
+            for every authorized scope. Omitting it lists documents across all
             authorized scopes, clipped to the caller's API-key allowlist; an
             explicit scope outside that allowlist is `403 scope_forbidden`.
           schema:
@@ -2380,7 +2380,7 @@ paths:
           required: false
           description: |
             Comma-separated scope ids to read together (`scopeIds` / `scope_ids`
-            accepted), or `*` for every authorised scope. Cannot be combined
+            accepted), or `*` for every authorized scope. Cannot be combined
             with a concrete `scope`; an empty value is `400 invalid_request`.
           schema:
             type: string
@@ -2704,7 +2704,7 @@ paths:
         Every scope with its policy and counts (`evidence`, `beliefs`,
         `contested`, `retractedEvidence`, `entities`, `relations`). A scoped API
         key only sees the scopes in its own allowlist, so a restricted key never
-        discovers unauthorised tenant scope names or counts.
+        discovers unauthorized tenant scope names or counts.
       operationId: getScopeStats
       responses:
         "200":
@@ -5285,8 +5285,15 @@ paths:
         One scope with its acceptance policy, creator and — when the operator
         declared one — its `ontology`: the entity types, relation predicates,
         synonym map and `(sourceType, targetType)` edge rules the enrichment
-        pass enforces. Scope ids are the privacy boundary; recall never crosses
-        one.
+        pass enforces.
+
+        Scope ids are the privacy boundary. Writes and governance stay strictly
+        single-scope; reads may span scopes — recall, documents and the graph
+        reads take one scope, a subset, or every authorized scope by default
+        (clipped to the caller's API-key allowlist), and an explicit
+        unauthorized scope fails closed with `403 scope_forbidden`. This route
+        applies the same allowlist: a scope the key does not hold is
+        `403 scope_forbidden`.
       parameters:
         - $ref: "#/components/parameters/ScopeId"
       responses:
@@ -6662,12 +6669,13 @@ components:
     MultiScopeReadSelection:
       type: object
       description: |
-        Plural half of the read-side scope selector, composed into the request
-        bodies of every multi-scope read (`POST /v1/recall`, `POST /v1/graph`,
-        `POST /v1/graph/entity`, `POST /v1/graph/communities/search`). The
-        singular half is `scope` / `scopeId` / `scope_id` on those bodies.
+        Plural half of the read-side scope selector, composed into
+        `RecallRequest` (the body of `POST /v1/recall`). The graph read bodies
+        (`GraphQuery`, `EntityLookupRequest`, `CommunitySearchRequest`) document
+        the same three plural fields inline, and every one of them takes the
+        singular `scope` / `scopeId` / `scope_id` alongside.
 
-        Omitting both halves reads every scope the caller is authorised to read;
+        Omitting both halves reads every scope the caller is authorized to read;
         `"*"` is the same request, clipped to the API-key allowlist. Combining a
         concrete singular scope with a plural list, or sending an empty array,
         is `400 invalid_request`. A concrete scope outside a scoped key's
@@ -6685,8 +6693,8 @@ components:
       description: |
         A non-empty list of concrete scope ids to read together, or the literal
         `"*"` for every scope the caller's API key may read. On a query string
-        the same value is a comma-separated list (`scopes=scope:a,scope:b`) or
-        `scopes=*`.
+        the same value is a comma-separated list
+        (`scopes=scope:repo-auth,scope:repo-billing`) or `scopes=*`.
       oneOf:
         - type: array
           minItems: 1
@@ -6716,7 +6724,7 @@ components:
         `router_tau`, `evidence_budget`, `conformal_alpha`, `record_trace`,
         `use_decomposer`, `scope_id`, `scope_ids`) are accepted.
 
-        Recall reads one scope, a subset of scopes, or every authorised scope.
+        Recall reads one scope, a subset of scopes, or every authorized scope.
         A single concrete `scope` executes the byte-identical single-scope
         pipeline; omitting the scope selector reads all authorized scopes,
         clipped to the caller's API-key allowlist. An explicit scope the key
@@ -6733,7 +6741,7 @@ components:
         scope:
           type: string
           description: |
-            One scope id or alias to read, or `"*"` for every authorised scope.
+            One scope id or alias to read, or `"*"` for every authorized scope.
             `scopeId` and `scope_id` are accepted aliases. Omitting it reads all
             authorized scopes (clipped to the API-key allowlist); an explicit
             scope outside that allowlist is `403 scope_forbidden`.
@@ -6984,8 +6992,8 @@ components:
           description: |
             Ordered scope ids actually searched. Present on a multi-scope recall
             (one concrete scope keeps the historical single-scope shape); `[]`
-            with `abstainReason: "scope_empty"` when the authorised scope set is
-            empty.
+            with the response-level `abstentionReason: "scope_empty"` when the
+            authorized scope set is empty.
         scopesScreened:
           type: integer
           minimum: 0
@@ -7136,8 +7144,9 @@ components:
           type: array
           description: |
             Distinct scopes behind the returned `items`, ordered by `count`
-            descending then `scopeId` ascending. Absent when no items were
-            returned.
+            descending then `scopeId` ascending. Present on a multi-scope
+            recall; an empty array `[]` when no items were returned, never
+            omitted.
           items:
             $ref: "#/components/schemas/ScopeFacet"
         status:
@@ -7641,7 +7650,7 @@ components:
       description: |
         Body for `POST /v1/graph`. Present fields select the inspection mode;
         `mode` opts into the same bounded reader as the query-parameter form.
-        `stats` and `entity` read one scope, a subset or every authorised scope
+        `stats` and `entity` read one scope, a subset or every authorized scope
         (omitted selector); a merged answer reports `scopesQueried`.
       properties:
         scope:

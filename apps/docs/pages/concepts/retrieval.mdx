@@ -130,10 +130,10 @@ searches every scope the caller is allowed to read, clipped to the API key's
 allowlist; a single concrete `scope` runs the byte-identical single-scope
 pipeline with zero cross-scope overhead.
 
-| Rule | Behaviour |
+| Rule | Behavior |
 | --- | --- |
 | Narrow | `scope: "scope:repo-auth"` reads one scope; `scopeIds: ["scope:repo-auth", "scope:repo-billing"]` (aliases `scopes`, `scope_ids`) reads exactly those. A concrete singular scope plus a plural list, or an empty list, is `400 invalid_request`. |
-| Widen safely | `"*"` or an omitted selector resolves to every existing scope, filtered to the caller's allowlist. A scoped key for `[auth, billing]` never sees `scope:private`. |
+| Widen safely | `"*"` or an omitted selector resolves to every existing scope, filtered to the caller's allowlist. A scoped key for `[scope:repo-auth, scope:repo-billing]` never sees `scope:private`. |
 | Fail closed | An explicitly requested scope outside the key's allowlist is `403 scope_forbidden`, decided before any existence check — never silently dropped, and the error never reveals whether that scope exists. |
 | Writes stay single | `record`, `assert`, `forget`, approvals, watches, work orders, ingest, enrichment, rebuilds and sync target exactly one concrete scope. `"*"` or a scope array on a mutation is `400 invalid_request`. |
 

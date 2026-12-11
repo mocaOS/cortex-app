@@ -198,8 +198,7 @@ Implemented flags:
 | Flag | Behaviour |
 | --- | --- |
 | `--dry-run` | Plan and report: counts, mapping, warnings, sample rows. No writes |
-| `--include-collections` | Import v1 collections as v2 scopes |
-| `--split-collections` | Give each repository inside a v1 collection its own v2 scope |
+| `--include-collections` | Accepted; currently a no-op — the import writes the whole archive into the target `--scope` and does not create one v2 scope per v1 collection |
 | `--scope <id>` / `--dir` / `--db` | Target scope and data directory |
 | `--json` | Machine-readable summary |
 
@@ -207,7 +206,7 @@ Implemented flags:
 
 | v1 record | v2 record |
 | --- | --- |
-| Collection | Scope + `ScopePolicy` |
+| Collection | A scope boundary: the import lands in the target `--scope`, so choose one scope per collection or repository |
 | Document root | Evidence with `source_uri` and the document hash |
 | Chunk | Evidence plus a strict derivation from the document root, then vectors |
 | Entity | Entity node plus an entity belief |
@@ -226,23 +225,34 @@ accepted only through the ordinary v2 policy.
 
 v1 gave you one library plus collections: a query could be narrowed to a subset
 of collections or search the whole library. v2 keeps both capabilities with one
-boundary concept. Import maps each v1 collection onto a v2 scope
-(`--include-collections`), and `--split-collections` goes one step further,
-giving each repository inside a collection its own scope:
+boundary concept — the scope — and the boundary is chosen when content lands, not
+by rewriting the index later.
+
+`cortex import-v1` writes the whole archive into the `--scope` you name, so the
+per-repository split is a workflow, not an import flag: create one scope per
+repository or project, then import (or ingest) each repository into its own
+scope.
 
 ```bash
-# one scope per v1 collection
-cortex import-v1 /backups/cortex-v1-export.zip --include-collections
+# 1. one scope per repository or project
+cortex scopes create "Repo auth" --kind team --id scope:repo-auth
+cortex scopes create "Repo billing" --kind team --id scope:repo-billing
 
-# one scope per repository, when a collection holds several repositories
-cortex import-v1 /backups/cortex-v1-export.zip --split-collections
+# 2. import or ingest each repository into its own scope
+cortex import-v1 /backups/cortex-auth-export.zip --scope scope:repo-auth
+cortex ingest-git /path/to/repo-billing --scope scope:repo-billing
+
+# 3. recall across every authorized scope by default, or narrow explicitly
+cortex recall "who approved the Q3 price change"
+cortex recall "who approved the Q3 price change" --scope scope:repo-auth
+cortex recall "who approved the Q3 price change" --scopes scope:repo-auth,scope:repo-billing
 ```
 
 | v1 habit | v2 equivalent |
 | --- | --- |
 | Search the whole library | Omit the selector — recall reads every authorized scope |
-| Query a subset of collections | `scopeIds: ["scope:repo-a", "scope:repo-b"]` (CLI `--scopes repo:a,repo:b`) |
-| Query one collection | `scope: "scope:repo-a"` (CLI `--scope repo:a`) |
+| Query a subset of collections | `scopeIds: ["scope:repo-auth", "scope:repo-billing"]` (CLI `--scopes scope:repo-auth,scope:repo-billing`) |
+| Query one collection | `scope: "scope:repo-auth"` (CLI `--scope scope:repo-auth`) |
 | A public library app | a scoped read key whose allowlist is exactly the published scopes |
 
 Why one repository per scope: each scope carries its own acceptance policy
@@ -258,9 +268,9 @@ the hits with globally comparable scoring. Narrowing stays explicit and additive
 (`scope` or `scopeIds`), never a second index or a re-created collection list.
 
 Writes stay single-scope: `record`, `assert`, `forget`, `ingest-*` and every
-governance verb target exactly one scope. A multi-repository collection that
-really shares one acceptance policy can stay one scope — splitting is for
-isolation, not for organisation.
+governance verb target exactly one scope, so choose the scope at ingest time. A
+multi-repository collection that really shares one acceptance policy can stay one
+scope — splitting is for isolation, not for organization.
 
 ## Embeddings: re-embed by default
 

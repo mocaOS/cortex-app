@@ -132,8 +132,8 @@ Repeating an `--idempotency-key` returns the stored response with
 cortex recall "when do deploys happen?" --k 8 --max-tokens 2000
 
 # narrow to one scope, or to an explicit subset
-cortex recall "deploy day" --scope team:docs
-cortex recall "who approved the Q3 price" --scopes repo:auth,repo:billing
+cortex recall "deploy day" --scope scope:team-docs
+cortex recall "who approved the Q3 price" --scopes scope:repo-auth,scope:repo-billing
 
 # the explicit wildcard: the same authorized set as the default
 cortex recall "deploy day" --all-scopes

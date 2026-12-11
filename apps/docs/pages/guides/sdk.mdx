@@ -114,8 +114,8 @@ const subset = await cortex.recall({
 
 const docs = await cortex.listDocuments({ scopeIds: ["scope:repo-auth"] });
 const core = await cortex.graphCore({ scopeIds: "*" });
-const hits = await cortex.lookupEntity({ query: "Weber", scopeIds: ["scope:repo-auth"] });
-const themes = await cortex.searchCommunities({ query: "pricing", scopeIds: ["scope:repo-auth"] });
+const hits = await cortex.lookupEntity("Weber", { scopeIds: ["scope:repo-auth"] });
+const themes = await cortex.searchCommunities("pricing", { scopeIds: ["scope:repo-auth"] });
 ```
 
 The TypeScript surface is `RecallInput.scopeIds`, `ListDocumentsOptions.scopeIds`,

@@ -272,10 +272,12 @@ scopes the zero-LLM pre-screen ranked when more than six were targeted) and
 `crossScopeScoring` (`reranker`, `dense_bm25` or `bm25_score`) — the globally
 comparable regime used to merge hits, so a weak rank-one hit in an irrelevant
 scope cannot outrank an exact hit in the right one. A single concrete scope runs
-the unchanged single-scope pipeline; every item, and every line of
-`fencedContext`, still names its own `scopeId`. Writes are unaffected: `record`,
-`assert`, `forget` and every other mutation reject `"*"` or a scope array with
-`400 invalid_request`.
+the unchanged single-scope pipeline and keeps its existing `fencedContext`
+format, so a focused recall is byte-identical to before; a multi-scope answer
+lists `scopesQueried` and stamps `scope=<scopeId>` on each line of
+`fencedContext`, and every item keeps its own `scopeId`. Writes are unaffected:
+`record`, `assert`, `forget` and every other mutation reject `"*"` or a scope
+array with `400 invalid_request`.
 
 Recall is scope-wide, so a question that only one repository answers still returns
 every peer repository's matching chunk. `sourcePrefix` (`source_prefix`) narrows
