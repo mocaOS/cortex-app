@@ -39,9 +39,12 @@ Hermes has **three** Cortex tiers, and they compose:
 5. **Compaction is fail-closed, not best-effort.** With
    `compression.checkpoint_required: true`, a failed archive blocks compaction with
    `BLOCKED_MISSING_PREREQUISITE` instead of silently producing a lossy summary.
-6. **`CORTEX_SCOPE` defaults to `private`, not to the profile name.** The client sends it
+6. **`CORTEX_SCOPE` pins writes, not reads.** It defaults to `private` and the client sends it
    to the daemon, which resolves the bare alias to `scope:private`; set an explicit
-   `scope:team:…` when a profile should share a team scope.
+   `scope:team:…` (or a per-repo `scope:repo-…`) when a profile should write there. `prefetch`
+   and explicit recall search **every authorized scope by default** unless the operator pins
+   one; narrow per call with `scope_ids` (`string[] | "*"`), or from the CLI with
+   `cortex recall --scopes scope:repo-a,scope:repo-b`.
 7. **`cortex_assert` needs more than `content` here.** The REST route this plugin calls
    requires `content`, `claim_key` **and** `derived_from`; `quotes` is a plain `string[]`
    (not `{ evidence_id, quote }` objects — that shape belongs to the canonical MCP server).
@@ -232,6 +235,16 @@ approved record — otherwise every turn becomes new evidence in the corpus a hu
 On a read-only profile also set `compression.checkpoint_required: false`, so compaction does
 not fail closed on an archive the key is not allowed to write.
 
+**Reads span scopes; writes stay single-scope.** One repository or project per scope
+(`scope:repo-auth`, `scope:repo-billing`) keeps each corpus's policy and audit clean. Ambient
+`prefetch` and explicit `cortex_recall` (and `client.recall()`) search every authorized scope by
+default — full Cortex, clipped to the profile's key allowlist — unless the operator pins a
+scope. Narrow per call with `scope_ids: ["scope:repo-a", "scope:repo-b"]` or `scope="*"` for the
+full authorized set; an explicit scope outside the key fails closed with `scope_forbidden`.
+Everything the provider writes — `sync_turn`, `on_session_end`, `on_pre_compress`,
+`cortex_record`, `cortex_assert`, `cortex_forget` — stays strictly inside one scope, so a turn
+never leaks into another repo's graph.
+
 ## Fail-closed checkpoint
 
 ```yaml
@@ -259,7 +272,7 @@ cannot trust is worse than a blocked compaction.
 
 | Tool | Use |
 |---|---|
-| `cortex_recall` | Explicit recall with `query`, `k`, `max_tokens`, `min_standing`, optional `use_decomposer` (omit it for full Tier D escalation); fenced, citations, `status` |
+| `cortex_recall` | Explicit recall with `query`, `k`, `max_tokens`, `min_standing`, optional `scope`/`scope_ids` (omitted = full authorized scope), optional `use_decomposer` (omit it for full Tier D escalation); fenced, citations, `status` |
 | `cortex_record` | Record durable signed evidence (`content` required; `source_class`, `source_uri` optional) |
 | `cortex_assert` | Assert/corroborate/supersede/contest a belief |
 | `cortex_forget` | Tombstone one of `evidence_id` / `belief_id` / `value` with a required `reason` |

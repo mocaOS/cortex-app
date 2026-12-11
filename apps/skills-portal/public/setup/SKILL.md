@@ -89,6 +89,28 @@ signed evidence per structural block.
 If recall returns `nothing_known` right after a record, you are reading a different scope
 or a different database. Compare `cortex health` for both.
 
+## Scopes — read-wide, write-narrow
+
+Organize each repository or project as its own scope (`scope:repo-auth`, `scope:repo-billing`,
+`scope:team-platform`) so each unit keeps its own acceptance policy, tombstone ledger, audit
+chain and API-key grant. Reads span the whole brain by default; writes do not:
+
+```bash
+# reads default to every authorized scope — no --scope needed
+cortex recall "pricing page decision"
+cortex recall "pricing page decision" --scope scope:repo-pricing          # one repo
+cortex recall "pricing page decision" --scopes scope:repo-pricing,scope:repo-billing   # subset
+```
+
+- `cortex_recall`, `/v1/recall`, `/v1/documents`, `/v1/graph/core` and `/v1/graph/entity`
+  search every scope the caller's key can read when the scope is omitted or `"*"` — full
+  Cortex, automatically clipped to the key's allowlist.
+- Narrow with `scope_id: "scope:repo-a"` (one scope, byte-identical single-scope pipeline) or
+  `scope_ids: ["scope:repo-a", "scope:repo-b"]` (a subset, one globally comparable ranking).
+  An explicit scope outside the key's allowlist fails closed with `403 scope_forbidden`.
+- `cortex_record`, `cortex_assert`, `cortex_forget`, approvals, watches and graph edges stay
+  strictly single-scope; `"*"` or an array on a mutation is `400 invalid_request`.
+
 ## Run as a service
 
 ```bash

@@ -30,9 +30,10 @@ front of the same database when you already run `cortex serve`.
    `@cortex/mcp-server`.
 2. **The canonical server is not a bridge to a URL.** It reads `--db <path>` (or `CORTEX_DB`,
    default `./cortex.db`) and `--scope <scopeId>` (or `CORTEX_SCOPE`, default `scope:private`);
-   flags win over environment. It does **not** read `CORTEX_URL` or `CORTEX_API_KEY`. Point it
-   at the same database file the daemon uses, or use the hub `/mcp` for a shared remote
-   instance.
+   that flag is the write/connection default — reads still default to every authorized scope
+   unless the tool call pins one. Flags win over environment. It does **not** read `CORTEX_URL`
+   or `CORTEX_API_KEY`. Point it at the same database file the daemon uses, or use the hub
+   `/mcp` for a shared remote instance.
 3. **MCP `2026-07-28` is stateless.** No `initialize` handshake, no `Mcp-Session-Id`.
    Clients may probe with `server/discover`, and list/read responses carry `ttlMs` and
    `cacheScope`. `subscriptions/listen` streams change notifications. Older clients get the
@@ -49,8 +50,10 @@ front of the same database when you already run `cortex serve`.
 6. **`cortex_recall` can abstain.** `status: "nothing_known"` is a correct answer. Do not loop
    the same query hoping for a different result.
 7. **Scope ids are validated:** `sc_[A-Za-z0-9]{8,32}` or `scope[:A-Za-z0-9_:-]{1,64}`.
-   Omit `scope_id` to use the connection's bound default. Creating a scope without an explicit
-   id yields `scope_<16 hex>`, which this validator rejects — pass `id` in a legal shape.
+   On a read, omit `scope_id` / `scope_ids` (or pass `"*"`) to search every authorized scope;
+   on a write, omitting `scope_id` uses the connection's bound default. Creating a scope
+   without an explicit id yields `scope_<16 hex>`, which this validator rejects — pass `id` in
+   a legal shape.
 8. **`cortex_forget` takes one target, not a `target` object.** Set exactly one of
    `claim_key`, `evidence_id`, `belief_id` or `value`, plus a mandatory `reason`.
 9. **Connecting sources is a daemon operation, not a canonical tool.** Git forges, connector
@@ -70,8 +73,8 @@ Annotations are the MCP behavioural hints.
 |---|---|---|---|---|
 | `cortex_assert` | `operation`, `kind`, `content`, `derived_from` | `claim_key`, `quotes[]`, `entities[]`, `relations[]`, `valid_at`, `invalid_at`, `builder_model`, `builder_endpoint`, `scope_id`, `supersedes`, `standing`, `approved_by_human`, `idempotency_key` | `belief_id`, `standing`, `integrity_level`, `payload_hash`, `verifier`, `signature` | mutating · additive · non-idempotent |
 | `cortex_forget` | `reason` | `evidence_id`, `belief_id`, `value`, `claim_key`, `scope_id`, `crypto_shred`, `dry_run`, `idempotency_key` | `tombstone_id`, `retracted_evidence_ids`, `retracted_belief_ids`, `surviving_independent_ids`, `audit_hash`, `signature` | mutating · destructive · idempotent |
-| `cortex_graph` | `mode` | `scope_id`, `entity`, `belief_id`, `depth`, `kind`, `min_standing`, `as_of_valid`, `limit` | `mode`, `scope`, `truncated` | read-only · additive · idempotent |
-| `cortex_recall` | `query` | `scope_id`, `k`, `max_tokens`, `kinds[]`, `entity`, `min_standing`, `include_history`, `as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `watch_cursor`, `explain`, `rerank` | `status`, `items`, `stats`, `fenced_context`, `recall_id`, `k` | read-only · additive · idempotent |
+| `cortex_graph` | `mode` | `scope_id`, `scope_ids`, `entity`, `belief_id`, `depth`, `kind`, `min_standing`, `as_of_valid`, `limit` | `mode`, `scope`, `truncated` | read-only · additive · idempotent |
+| `cortex_recall` | `query` | `scope_id`, `scope_ids`, `k`, `max_tokens`, `kinds[]`, `entity`, `min_standing`, `include_history`, `as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `watch_cursor`, `explain`, `rerank` | `status`, `items`, `stats`, `fenced_context`, `recall_id`, `k` (plus `scopes_queried` / `scope_facets` on multi-scope reads) | read-only · additive · idempotent |
 | `cortex_record` | `source_class` (+ exactly one of `content` / `content_path`) | `content`, `content_path`, `title`, `source_uri`, `asserted_by`, `retrieved_at`, `valid_at`, `invalid_at`, `scope_id`, `integrity_level`, `crypto_shred`, `media_type`, `media`, `tags[]`, `metadata`, `idempotency_key` | `evidence_id`, `content_hash`, `signature`, `recorded_at`, `seq`, `inserted` | mutating · additive · idempotent |
 | `cortex_scopes` | `action` | `id`, `name`, `kind`, `policy`, `principal` | `scopes` | mutating · additive · idempotent |
 | `cortex_watch` | `action` | `scope_id`, `id`, `query`, `claim_key`, `entity`, `cursor`, `limit`, `subject`, `content`, `ttl_seconds`, `to_principal`, `belief_ids[]`, `note` | `watches`, `deltas`, `cursor` | mutating · additive · non-idempotent |
@@ -92,6 +95,28 @@ Enumerations (identical on every tool that uses them):
 | `cortex_work.action` | `create`, `list`, `get`, `claim`, `release`, `submit` |
 | `cortex_work.kind` | `compile`, `repair`, `rebuild_summary`, `verify`, `review`, `review_poison`, `handoff` |
 | `cortex_work.status` (filter) | `open`, `claimed`, `submitted`, `accepted`, `rejected`, `expired` |
+
+### Scopes on the eight tools: read-wide, write-narrow
+
+The 8-tool contract is unchanged; scope handling is additive. Organize each repository or
+project as its own scope (`scope:repo-auth`, `scope:repo-billing`) so each keeps its own
+policy, audit chain and key grant.
+
+- **Reads span scopes.** On `cortex_recall` — and on `cortex_graph` for `mode: "entity"` and
+  `mode: "stats"` — `scope_id` accepts `"*"` and `scope_ids` accepts `string[] | "*"`.
+  Omitting both defaults to **every authorized scope** (full Cortex, clipped to the API key's
+  allowlist). One concrete `scope_id` stays byte-identical to single-scope recall; a
+  `scope_ids` subset narrows to those scopes with a globally comparable ranking. A read
+  returns `scopes_queried`, and `cortex_recall` adds `scope_facets`
+  (`[{ scopeId, count }]`, count desc then `scopeId` asc).
+- **Writes stay single-scope.** `cortex_record`, `cortex_assert`, `cortex_forget`,
+  `cortex_watch`, `cortex_work` and `cortex_scopes` target exactly one scope; passing `"*"` or
+  an array is `invalid_argument` (wire `400 invalid_request`). `cortex_graph` `why`,
+  `neighborhood`, `contested` and `audit` stay single-scope too, so no graph edge ever crosses
+  a scope boundary.
+- **Explicit scopes fail closed.** A scope outside the key's allowlist — alone or inside
+  `scope_ids` — returns `scope_forbidden`; a missing one is `scope_unknown`. `scope_id` and
+  `scope_ids` are mutually exclusive, and an empty `scope_ids` array is `invalid_argument`.
 
 ### Quirks that cost a first attempt
 
@@ -215,16 +240,23 @@ the stateless revision. Its twelve tools:
 |---|---|---|
 | `cortex_health` | — | `GET /health` |
 | `cortex_record` | `content` **required**, `scope`, `source_class`, `source_uri`, `valid_at`, `idempotency_key`, `metadata` | `cortex_record` |
-| `cortex_recall` | `query` **required**, `scope`, `scope_id`, `k`, `max_tokens`, `min_standing`, `include_history`, `as_of`, `as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `rerank`, `use_decomposer`, `sourcePrefix` (`source_prefix`) | `cortex_recall` |
+| `cortex_recall` | `query` **required**, `scope`/`scope_id` (`"*"` allowed), `scopes`/`scope_ids` (`string[] \| "*"`), `k`, `max_tokens`, `min_standing`, `include_history`, `as_of`, `as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `rerank`, `use_decomposer`, `sourcePrefix` (`source_prefix`) | `cortex_recall` |
 | `cortex_assert` | `content`, `claim_key`, `derived_from` **all required**; `quotes` is `string[]` | `cortex_assert` |
 | `cortex_forget` | `reason` **required**, `evidence_id`, `belief_id`, `value`, `scope`, `crypto_shred` | `cortex_forget` |
 | `cortex_watch` | `scope`, `since_seq` | `cortex_watch` |
-| `cortex_graph` | `mode` (`why` \| `neighborhood` \| `entity` \| `contested` \| `stats` \| `audit` \| `full`), `scope`/`scope_id`, `entity`, `belief_id`, `depth`, `limit` (default 50, max 200), `offset` | `cortex_graph` |
+| `cortex_graph` | `mode` (`why` \| `neighborhood` \| `entity` \| `contested` \| `stats` \| `audit` \| `full`), `scope`/`scope_id` (`"*"` for `entity`/`stats`), `scopes`/`scope_ids`, `entity`, `belief_id`, `depth`, `limit` (default 50, max 200), `offset` | `cortex_graph` |
 | `cortex_graph_build` | `scope`, `max_entities`, `max_relations`, `min_cooccurrence` | graph promotion (no canonical tool) |
-| `cortex_graph_core` | `scope`, `limit`, `connected_only` | graph core subgraph |
-| `cortex_entity_lookup` | `query` **required**, `scope`, `limit`, `neighbor_limit`, `evidence_limit` | entity search |
-| `cortex_community_search` | `query`, `scope`, `limit` | community search |
+| `cortex_graph_core` | `scope` (or `*`) / `scopes`, `limit`, `connected_only` | graph core subgraph |
+| `cortex_entity_lookup` | `query` **required**, `scope` (or `*`) / `scopes`, `limit`, `neighbor_limit`, `evidence_limit` | entity search |
+| `cortex_community_search` | `query`, `scope` (or `*`) / `scopes`, `limit` | community search |
 | `cortex_enrich` | `scope`, `mode` (`full`/`communities`), `concurrency` | background `POST /v1/enrich` |
+
+The daemon's read tools follow the same scope rule as the canonical server. `cortex_recall`,
+`cortex_graph_core`, `cortex_entity_lookup`, `cortex_community_search` and `cortex_graph`
+(`mode: "entity"` / `"stats"`) accept `scope_id: "*"` or omit the scope to search **every
+authorized scope**, or narrow with `scope`/`scopes`; the answer reports `scopesQueried` and
+(recall) `scopeFacets`. Mutation tools — `cortex_record`, `cortex_assert`, `cortex_forget`,
+`cortex_watch`, `cortex_graph_build`, `cortex_enrich` — stay strictly single-scope.
 
 `cortex_recall` keeps two read shapes on the daemon. Passing `include_evidence: false` or
 `include_beliefs: false` rebuilds `fencedContext` from only the remaining item types and
