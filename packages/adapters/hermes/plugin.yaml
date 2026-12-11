@@ -1,5 +1,5 @@
 name: cortex
-version: 2.0.0-alpha.1
+version: 2.0.0
 description: >-
   Cortex v2 institutional memory for Hermes Agent — accountable, evidence-first
   recall with standing and citations, fail-closed pre-compress checkpoints that

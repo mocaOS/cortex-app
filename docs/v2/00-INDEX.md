@@ -1,7 +1,7 @@
 # Cortex v2 — Specification Index
 
 **Status:** normative for anything marked *MUST*; everything else is design commentary.
-**Spec version:** `cortex/spec@2.0.0-alpha.1` · **Engine schema:** `cortex/record@2` · **Evidence base:** verified 2026-12-08.
+**Spec version:** `cortex/spec@2.0.0` · **Engine schema:** `cortex/record@2` · **Evidence base:** verified 2026-12-08.
 **Scope of this suite:** the record model, the engine, the protocol, the harnesses, migration, the optional model stack and the conformance suite for *Cortex v2 — an accountable institutional knowledge graph for swarms of agents and the teams that own them.*
 
 The one-sentence thesis, which every document below must be able to falsify: **every belief traces to signed, immutable evidence; every acceptance names the policy and the principal that allowed it; every correction cascades deterministically through every derived artifact and every shared copy; and all of it runs offline in milliseconds with no mandatory server-side model.**

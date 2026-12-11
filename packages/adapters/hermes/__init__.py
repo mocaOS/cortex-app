@@ -66,7 +66,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
-__version__ = "2.0.0-alpha.1"
+__version__ = "2.0.0"
 __all__ = [
     "CortexMemoryProvider",
     "MemoryProvider",

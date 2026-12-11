@@ -94,7 +94,7 @@ npx skills add mocaOS/cortex-app --skill cortex -a pi -g
 ```json
 {
   "name": "@mocaos/cortex-pi",
-  "version": "2.0.0-alpha.1",
+  "version": "2.0.0",
   "type": "module",
   "pi": {
     "extensions": ["./dist/extension.js"],
@@ -106,7 +106,7 @@ npx skills add mocaOS/cortex-app --skill cortex -a pi -g
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"
   },
-  "dependencies": { "@mocaos/cortex-client": "2.0.0-alpha.1" }
+  "dependencies": { "@mocaos/cortex-client": "2.0.0" }
 }
 ```
 

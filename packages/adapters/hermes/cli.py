@@ -38,7 +38,7 @@ from typing import Any, Dict, List, Optional, Sequence, TextIO
 __all__ = ["register_cli", "main", "cortex_command"]
 
 PLUGIN_DIR = Path(__file__).resolve().parent
-CLI_VERSION = "2.0.0-alpha.1"
+CLI_VERSION = "2.0.0"
 
 CORTEX_USAGE = (
     "usage: hermes cortex {status,verify,recall,sync} ...\n"

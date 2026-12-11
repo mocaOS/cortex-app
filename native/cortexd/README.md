@@ -11,7 +11,7 @@ three concrete problems, not a language preference (docs/v2/11 §6.1):
 3. the vector and PPR kernels, where a runtime without `popcnt` leaves
    measurable performance on the table.
 
-> **Status: alpha scaffold (`2.0.0-alpha.1`).** The engine boundary, schema,
+> **Status: alpha scaffold (`2.0.0`).** The engine boundary, schema,
 > crypto, vector and PPR kernels are ported; the arms that are not yet ported
 > return a stable reason code rather than a plausible number. See
 > [What is ported](#what-is-ported-and-what-is-not).

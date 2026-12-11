@@ -1,6 +1,6 @@
 {
   "name": "@mocaos/demo-vibecoded-adr",
-  "version": "2.0.0-alpha.1",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "description": "Vibecoded engineering ADR & team knowledge tracker built only on @mocaos/cortex-client",

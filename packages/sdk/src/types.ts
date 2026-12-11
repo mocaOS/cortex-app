@@ -179,7 +179,7 @@ import type {
 import type { DatabaseHandle } from "@mocaos/cortex-core";
 
 /** Version reported by `health()` on both clients. */
-export const SDK_VERSION = "2.0.0-alpha.1";
+export const SDK_VERSION = "2.0.0";
 
 /**
  * Options for the zero-server, in-process client.

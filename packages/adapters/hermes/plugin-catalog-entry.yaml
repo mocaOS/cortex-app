@@ -4,7 +4,7 @@
 # `commit` to the full 40-character SHA of the merge commit that contains the
 # submitted `packages/adapters/hermes/` tree (no branch, no tag, no self-updater).
 name: cortex
-version: 2.0.0-alpha.1
+version: 2.0.0
 category: memory
 description: >-
   Cortex v2 institutional memory — accountable, evidence-first recall with

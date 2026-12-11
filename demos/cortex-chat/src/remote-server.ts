@@ -25,7 +25,7 @@ import type { Preset, SuggestedQuestion } from "./ui/presets.ts";
 import { runRemoteResearch, type HistoryMessage } from "./researcher.ts";
 import { assembleSourceDoc, verbatimSlice, type SourceDocRecord } from "./source-doc.ts";
 
-export const REMOTE_CHAT_VERSION = "2.0.0-alpha.1";
+export const REMOTE_CHAT_VERSION = "2.0.0";
 
 const REMOTE_PRESETS: Preset[] = [
   {

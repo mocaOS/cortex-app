@@ -15,7 +15,7 @@
     },
     "apps/docs": {
       "name": "@mocaos/cortex-docs",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "mermaid": "^11",
         "react": "^19.3.0",
@@ -28,11 +28,11 @@
     },
     "apps/inspector": {
       "name": "@mocaos/cortex-inspector",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
     },
     "apps/skills-portal": {
       "name": "@mocaos/cortex-skills-portal",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "clsx": "^2.1.1",
         "next": "16.1.6",
@@ -53,7 +53,7 @@
     },
     "demos/cortex-chat": {
       "name": "@mocaos/demo-cortex-chat",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
         "@mocaos/cortex-mcp": "workspace:*",
@@ -62,14 +62,14 @@
     },
     "demos/multimodal-vl-recall": {
       "name": "@mocaos/demo-multimodal-vl",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
       },
     },
     "demos/pi-institutional-swarm": {
       "name": "@mocaos/cortex-demo-pi-swarm",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
       },
@@ -85,7 +85,7 @@
     },
     "demos/vibecoded-team-wiki": {
       "name": "@mocaos/demo-vibecoded-adr",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-client": "workspace:*",
         "@mocaos/cortex-core": "workspace:*",
@@ -93,7 +93,7 @@
     },
     "demos/zero-key-onnx": {
       "name": "@mocaos/demo-zero-key-onnx",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
       },
@@ -103,7 +103,7 @@
     },
     "evals/agent-self-setup": {
       "name": "@mocaos/cortex-agent-self-setup",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex": "workspace:*",
         "@mocaos/cortex-core": "workspace:*",
@@ -111,28 +111,28 @@
     },
     "evals/benchmarks": {
       "name": "@mocaos/cortex-benchmarks",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
       },
     },
     "evals/competitor-comparison": {
       "name": "@mocaos/cortex-accountability-compare",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
       },
     },
     "evals/conformance": {
       "name": "@mocaos/cortex-conformance",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
       },
     },
     "evals/e2e": {
       "name": "@mocaos/cortex-e2e",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex": "workspace:*",
         "@mocaos/cortex-cli": "workspace:@mocaos/cortex@*",
@@ -146,7 +146,7 @@
     },
     "evals/live-benchmark": {
       "name": "@mocaos/cortex-live-benchmark",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
         "@mocaos/cortex-worker": "workspace:*",
@@ -154,7 +154,7 @@
     },
     "evals/tier-ladder": {
       "name": "@mocaos/cortex-tier-ladder",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
         "@mocaos/cortex-worker": "workspace:*",
@@ -162,22 +162,22 @@
     },
     "ops/recovery": {
       "name": "@mocaos/cortex-recovery",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
       },
     },
     "packages/adapters/claude-code": {
       "name": "@mocaos/cortex-claude-code",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
     },
     "packages/adapters/openclaw": {
       "name": "@mocaos/cortex-openclaw",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
     },
     "packages/adapters/opencode": {
       "name": "@mocaos/cortex-opencode",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
         "@mocaos/cortex-feeders": "workspace:*",
@@ -185,7 +185,7 @@
     },
     "packages/adapters/pi": {
       "name": "@mocaos/cortex-pi",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
         "@mocaos/cortex-feeders": "workspace:*",
@@ -199,7 +199,7 @@
     },
     "packages/cli": {
       "name": "@mocaos/cortex",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "bin": {
         "cortex": "./src/bin.ts",
       },
@@ -215,7 +215,7 @@
     },
     "packages/connectors": {
       "name": "@mocaos/cortex-connectors",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
         "@mocaos/cortex-parsers": "workspace:*",
@@ -223,11 +223,11 @@
     },
     "packages/core": {
       "name": "@mocaos/cortex-core",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
     },
     "packages/feeders": {
       "name": "@mocaos/cortex-feeders",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
         "@mocaos/cortex-parsers": "workspace:*",
@@ -235,7 +235,7 @@
     },
     "packages/hub": {
       "name": "@mocaos/cortex-hub",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "bin": {
         "cortex-hub": "./src/bin.ts",
       },
@@ -248,7 +248,7 @@
     },
     "packages/mcp": {
       "name": "@mocaos/cortex-mcp",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "bin": {
         "cortex-mcp": "./src/cli.ts",
       },
@@ -259,32 +259,32 @@
     },
     "packages/parsers": {
       "name": "@mocaos/cortex-parsers",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
     },
     "packages/sdk": {
       "name": "@mocaos/cortex-client",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
       },
     },
     "packages/storage-postgres": {
       "name": "@mocaos/cortex-storage-postgres",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
       },
     },
     "packages/sync": {
       "name": "@mocaos/cortex-sync",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
       },
     },
     "packages/worker": {
       "name": "@mocaos/cortex-worker",
-      "version": "2.0.0-alpha.1",
+      "version": "2.0.0",
       "dependencies": {
         "@mocaos/cortex-core": "workspace:*",
       },

@@ -99,7 +99,7 @@ Every result carries `resultType`. Clients MUST treat a missing `resultType` as 
     "resultType": "complete",
     "structuredContent": { "...": "tool output, see §6" },
     "content": [{ "type": "text", "text": "<rendered fenced text>" }],
-    "serverInfo": { "name": "cortex", "version": "2.0.0-alpha.1" },
+    "serverInfo": { "name": "cortex", "version": "2.0.0" },
     "_meta": { "ttlMs": 0, "cacheScope": "private" }
   }
 }

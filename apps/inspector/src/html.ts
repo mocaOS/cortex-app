@@ -12,7 +12,7 @@ import { INSPECTOR_CLIENT_JS } from "./client/index.ts";
 import { CORTEX_BANNER_WHITE_DATA_URI } from "./logo.ts";
 import { INSPECTOR_CSS } from "./styles.ts";
 
-export const INSPECTOR_VERSION = "2.0.0-alpha.1";
+export const INSPECTOR_VERSION = "2.0.0";
 export const INSPECTOR_TITLE = "Cortex Inspector";
 
 export interface InspectorOptions {

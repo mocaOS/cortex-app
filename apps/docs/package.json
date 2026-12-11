@@ -1,6 +1,6 @@
 {
   "name": "@mocaos/cortex-docs",
-  "version": "2.0.0-alpha.1",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "description": "Cortex documentation site (Zudoku)",

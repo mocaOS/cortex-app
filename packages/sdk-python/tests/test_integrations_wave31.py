@@ -186,7 +186,7 @@ class _Handler(BaseHTTPRequestHandler):
         query = _query(self.path)
 
         if method == "GET" and route == "/health":
-            self._send(200, {"ok": True, "mode": "http", "version": "2.0.0-alpha.1"})
+            self._send(200, {"ok": True, "mode": "http", "version": "2.0.0"})
             return
 
         if method == "POST" and route == "/v1/scopes":

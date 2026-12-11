@@ -591,7 +591,7 @@ function installHermes(paths: HarnessPaths, config: ResolvedConfig): HarnessFile
   const statusPath = join(paths.hermesPluginDir, "status.json");
   const status = {
     provider: "cortex",
-    version: "2.0.0-alpha.1",
+    version: "2.0.0",
     url: config.baseUrl,
     scope: config.scopeId,
     entry: "__init__.py",

@@ -80,7 +80,7 @@ __all__ = [
     "format_tier_advice",
 ]
 
-CLIENT_VERSION = "2.0.0-alpha.1"
+CLIENT_VERSION = "2.0.0"
 DEFAULT_URL = "http://127.0.0.1:8787"
 DEFAULT_SCOPE = "private"
 DEFAULT_TIMEOUT_S = 5.0

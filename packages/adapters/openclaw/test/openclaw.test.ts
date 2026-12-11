@@ -44,7 +44,7 @@ describe("manifest", () => {
 
   test("is a born-native ESM adapter package", () => {
     expect(manifest.name).toBe("@mocaos/cortex-openclaw");
-    expect(manifest.version).toBe("2.0.0-alpha.1");
+    expect(manifest.version).toBe("2.0.0");
     expect(manifest.type).toBe("module");
     expect(manifest.license).toBe("Apache-2.0");
     expect(manifest.exports).toEqual({ ".": "./src/index.ts" });

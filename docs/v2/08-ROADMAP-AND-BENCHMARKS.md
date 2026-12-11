@@ -47,7 +47,7 @@ demos/pi-institutional-swarm/
 {
   "suite_version": "cortex/conformance@1",
   "run_id": "2026-12-08T10:00:00Z-abc1234",
-  "target": { "name": "cortex", "version": "2.0.0-alpha.1", "transport": "embedded" },
+  "target": { "name": "cortex", "version": "2.0.0", "transport": "embedded" },
   "environment": { "os": "linux-x64", "cpu": "…", "ram_gb": 16, "bun": "1.4.4", "node": "22.14",
                    "embedder": "cortex-ngram-hash-v2@256", "network": "none" },
   "tests": [

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mocaos-cortex"
-version = "2.0.0a1"
+version = "2.0.0"
 description = "Cortex v2 Python SDK — accountable, signed memory for agents. Zero runtime dependencies."
 readme = "README.md"
 license = "Apache-2.0"

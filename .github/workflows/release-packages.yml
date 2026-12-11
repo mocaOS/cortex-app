@@ -3,7 +3,7 @@ name: release-packages
 # Distribution gate for the five publishable `@mocaos/*` npm packages and the
 # `mocaos-cortex` PyPI wheel.
 #
-# Triggered ONLY by a semver release tag (`v2.0.0`, `v2.0.0-alpha.1`) or by a
+# Triggered ONLY by a semver release tag (`v2.0.0`) or by a
 # manual dispatch, which defaults to `dry_run: true`. A branch push must never
 # publish anything: the npm/PyPI artefact has to be traceable to an immutable
 # tag, and `main` still carries v1 while `v2` is promoted (see
@@ -121,6 +121,11 @@ jobs:
   npm-packages:
     name: npm packages (@mocaos/*)
     needs: verify-gates
+    # The tag is immutable, so a release still completes when NPM_TOKEN has not
+    # been configured yet: npm is skipped (the registry keeps the last version)
+    # while the GitHub Release still lands. Once NPM_TOKEN exists, a re-run of
+    # the same tag publishes only what is still missing (npm view resumability).
+    if: ${{ secrets.NPM_TOKEN != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -353,3 +358,53 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: ${{ runner.temp }}/dist
+
+  github-release:
+    name: GitHub Release (tag)
+    # Deliberately only `verify-gates`: a missing NPM_TOKEN or a PyPI trusted-
+    # publisher outage must never block the release note for an immutable tag.
+    needs: [verify-gates]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # The GitHub Release needs to write a tag body; every other job stays read-only.
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Publish the GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Cortex ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: false
+          body: |
+            Cortex ${{ github.ref_name }} — the open-source institutional memory layer for AI agents.
+
+            ## Install
+
+            ```bash
+            npx @mocaos/cortex init
+            npx @mocaos/cortex serve
+            ```
+
+            Or point any agent at [cortexskills.org](https://cortexskills.org) and let it install and configure Cortex on its own.
+
+            ## Packages
+
+            - npm: [`@mocaos/cortex`](https://www.npmjs.com/package/@mocaos/cortex), `@mocaos/cortex-core`, `@mocaos/cortex-mcp`, `@mocaos/cortex-client`, `@mocaos/cortex-pi`
+            - PyPI: [`mocaos-cortex`](https://pypi.org/project/mocaos-cortex/) (zero-dependency Python SDK)
+
+            ## Benchmarks (7-suite `standard`, 1,776 docs / 280 queries, `0` forbidden hits, `0` provider errors)
+
+            | Tier | 5-Core | All-Suite | Multi-Hop & Synthesis | Query p50 |
+            | :--- | ---: | ---: | ---: | ---: |
+            | **Tier A** (Zero keys) | 72.62 | 67.54 | 62.07 | 40.2 ms |
+            | **Tier B** (+ GPU reranker) | 75.96 | 69.50 | 60.87 | 798.2 ms |
+            | **Tier C** (+ 2048-d embeddings) | 89.98 | 81.38 | 67.74 (`1.000×`) | 613.6 ms |
+            | **Tier D** (+ Parallel LLM graph) | **93.66** | **88.28** | **81.17 (`1.198×`)** | 392.4 ms fast / 1403.1 ms all |
+
+            Full [methodology and per-suite tables](https://github.com/mocaOS/cortex-app#one-agent-its-own-stack-tier-a-to-d) · [v1 vs v2](https://docs.cortex.eco/v1-vs-v2) · [docs.cortex.eco](https://docs.cortex.eco)
+
+            v1 is frozen and archived on the [`legacy`](https://github.com/mocaOS/cortex-app/tree/legacy) branch; the [migration guide](https://docs.cortex.eco/guides/migrating-from-v1) walks v1 operators through the upgrade.

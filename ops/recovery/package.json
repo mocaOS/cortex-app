@@ -1,6 +1,6 @@
 {
   "name": "@mocaos/cortex-recovery",
-  "version": "2.0.0-alpha.1",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "description": "Quiesced slow-layer backup, fail-closed restore and crash-recovery rehearsal for Cortex data directories",

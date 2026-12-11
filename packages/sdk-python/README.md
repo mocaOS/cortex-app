@@ -158,7 +158,7 @@ pip install -e packages/sdk-python          # or: pip install ./packages/sdk-pyt
 
 `packages/sdk-python/pyproject.toml` declares `dependencies = []`, so the
 published `mocaos-cortex` wheel pulls in nothing. Bump the PEP 440 pre-release
-(`2.0.0a1` → `2.0.0a2`) in `pyproject.toml` and `cortex_memory/client.py`
+(`2.0.1` → `2.0.2`) in `pyproject.toml` and `cortex_memory/client.py`
 (`SDK_VERSION`) in lockstep before uploading.
 
 ## Tests

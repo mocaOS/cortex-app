@@ -76,7 +76,7 @@ describe("createLocalCortex", () => {
     const health: CortexHealth = await first.health();
     expect(health.ok).toBe(true);
     expect(health.mode).toBe("local");
-    expect(health.version).toBe("2.0.0-alpha.1");
+    expect(health.version).toBe("2.0.0");
     expect(health.principalId).toBe("agent:sdk-test");
     expect(health.scopeId).toBe(DEFAULT_PRIVATE_SCOPE_ID);
     expect(existsSync(identityPath)).toBe(true);
@@ -447,7 +447,7 @@ function createMockCortex(
 
     switch (`${method} ${url.pathname}`) {
       case "GET /health":
-        return jsonResponse({ ok: true, version: "2.0.0-alpha.1", scopes: engine.listScopes().length });
+        return jsonResponse({ ok: true, version: "2.0.0", scopes: engine.listScopes().length });
       case "POST /v1/record": {
         const evidence = await engine.recordEvidence(
           {
@@ -815,7 +815,7 @@ describe("CortexHttpClient", () => {
       if (attempts < 3) {
         return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
       }
-      return jsonResponse({ ok: true, version: "2.0.0-alpha.1" });
+      return jsonResponse({ ok: true, version: "2.0.0" });
     };
     const http = new CortexHttpClient({
       baseUrl: "http://cortex.test",
@@ -834,7 +834,7 @@ describe("CortexHttpClient", () => {
     const fetchImpl: HttpFetch = async () => {
       attempts += 1;
       if (attempts === 1) throw new TypeError("connection reset");
-      return jsonResponse({ ok: true, version: "2.0.0-alpha.1" });
+      return jsonResponse({ ok: true, version: "2.0.0" });
     };
     const http = new CortexHttpClient({
       baseUrl: "http://cortex.test",

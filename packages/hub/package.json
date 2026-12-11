@@ -1,6 +1,6 @@
 {
   "name": "@mocaos/cortex-hub",
-  "version": "2.0.0-alpha.1",
+  "version": "2.0.0",
   "type": "module",
   "description": "Cortex v2 always-on multi-tenant institutional Team Hub — scoped API keys, OIDC principal binding, Prometheus metrics, GDPR erasure certificates and the Inspector/MCP surfaces on one Web-Standard HTTP daemon",
   "license": "Apache-2.0",

@@ -2,7 +2,7 @@
 
 Everything needed to prove that the Cortex npm packages publish as **real,
 self-contained tarballs** that run on Bun and Node 22+ without a TypeScript
-loader, and the exact runbook for cutting `2.0.0-alpha.1`.
+loader, and the exact runbook for cutting `2.0.0`.
 
 ```
 scripts/release/
@@ -77,7 +77,7 @@ manifests still need before a real `npm publish`:
    specifiers inside declarations are rewritten to `.js`.
 3. Bin shebangs are normalised to `#!/usr/bin/env node` and the files are
    `0755` (npm then uses them from `node_modules/.bin`).
-4. `"workspace:*"` becomes the exact `2.0.0-alpha.1`, `exports`/`types`/`bin`
+4. `"workspace:*"` becomes the exact `2.0.0`, `exports`/`types`/`bin`
    point at `dist/`, `files` is `["dist", "README.md", "LICENSE", …]`, and
    `repository`/`homepage`/`bugs`/`engines` are filled in.
 5. `pi.extensions` points at `./dist/index.js` (not `./src/index.ts`).
@@ -88,7 +88,7 @@ declarations are vendored under `dist/vendor/` so the CLI's types do not
 reference packages that are not on the registry. **Gap:** either publish those
 workspace packages alongside the CLI, or keep bundling them deliberately.
 
-## Prerelease runbook — `2.0.0-alpha.1`
+## Prerelease runbook — `2.0.0`
 
 Prerequisites: clean tree, green `bun run typecheck`, green `bun test`, the gate
 above passing, and `npm login` for the `@mocaos` scope (`npm whoami`).
@@ -98,7 +98,7 @@ above passing, and `npm login` for the `@mocaos` scope (`npm whoami`).
 ```bash
 # 1. Version, once, in every workspace manifest this wave publishes:
 #    packages/{core,mcp,sdk,cli}/package.json and packages/adapters/pi/package.json
-#    -> "version": "2.0.0-alpha.1" (root package.json too, for reference)
+#    -> "version": "2.0.0" (root package.json too, for reference)
 #    (this gate asserts the version matches VERSION in scripts/release/lib.ts)
 
 # 2. Run the gate on a clean checkout. Copy the tarball hashes into the release note.
@@ -121,19 +121,19 @@ npx --yes cortex-mcp --help
 npm view @mocaos/cortex dist-tags
 
 # 5. Tag the release.
-git tag -s v2.0.0-alpha.1 -m "Cortex 2.0.0-alpha.1"
-git push origin v2.0.0-alpha.1
+git tag -s v2.0.0 -m "Cortex 2.0.0"
+git push origin v2.0.0
 ```
 
 Notes:
 
 - Publish order matters: `core` first (everyone depends on it), then `mcp`,
-  `client`, CLI, `pi`. `2.0.0-alpha.1` dependencies are exact, so a partial
+  `client`, CLI, `pi`. `2.0.0` dependencies are exact, so a partial
   publish leaves later packages uninstallable until the earlier one lands.
 - `--provenance` requires a public GitHub repo and `id-token: write` in CI.
 - If a publish must be undone, prefer a new patch (`2.0.0-alpha.2`) over
   `npm unpublish`; alpha tarballs are cheap to leave installed.
-- `dist-tags` must end at `alpha=2.0.0-alpha.1`; `latest` stays on v1 until the
+- `dist-tags` must end at `alpha=2.0.0`; `latest` stays on v1 until the
   v2 GA decision.
 
 ## Troubleshooting

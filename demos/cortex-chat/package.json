@@ -1,6 +1,6 @@
 {
   "name": "@mocaos/demo-cortex-chat",
-  "version": "2.0.0-alpha.1",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "description": "Forkable Cortex v2 chat frontend: cited answers, standing, why() lineage, contested claims and forget() crypto-shred on a zero-key Bun server",

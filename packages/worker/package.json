@@ -1,6 +1,6 @@
 {
   "name": "@mocaos/cortex-worker",
-  "version": "2.0.0-alpha.1",
+  "version": "2.0.0",
   "type": "module",
   "description": "Cortex v2 agent-as-compiler swarm worker — drains governed work orders under strict token budgets and fail-closed citation verification",
   "license": "Apache-2.0",

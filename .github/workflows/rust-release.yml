@@ -6,11 +6,11 @@ name: rust-release
 "on":
   push:
     tags:
-      - "v*"
+      - "cortexd-v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build (e.g. v2.0.0-alpha.1)"
+        description: "Release tag to build (e.g. v2.0.0)"
         required: true
         type: string
 

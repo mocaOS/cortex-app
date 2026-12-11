@@ -447,7 +447,7 @@ receipts/                    # optional erasure receipts (--receipts)
   "format": "cortex/export@2",
   "export_id": "sha256:…",
   "created_at": "2026-12-08T10:00:00.000Z",
-  "engine_version": "2.0.0-alpha.1",
+  "engine_version": "2.0.0",
   "protocol_version": "2026-07-28",
   "scopes": [{ "id": "sc_team", "kind": "team", "policy": { "…": "…" }, "counts": { "evidence": 18244, "beliefs": 7114 } }],
   "embedders": [{ "id": "cortex-ngram-hash-v2@256", "dim": 256 }],
