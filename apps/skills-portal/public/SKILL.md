@@ -172,8 +172,8 @@ governance). On the
 full **95.0%**, and the accountability slices are the step change: implicit contradiction
 0/10 → 10/10, poisoning 0/10 → 10/10, correct abstentions 0/5 → 5/5. v1 wins BEIR `quick` by one rank on two of four queries — the
 comparison prints that loss next to the four wins — but the dedicated BEIR SciFact `standard`
-closure (**477 docs / 60 queries**, same model identities) has v2 **86.65** (Tier C) and
-**86.46** (Tier D) against v1 `search` **82.80**: v2 wins **+3.66 to +3.85 nDCG@10** and
+closure (**477 docs / 60 queries**, same model identities) has Tier C **85.71** and
+Tier D **86.39** against v1 `search` **82.80**: **+2.91 to +3.59 nDCG@10** and
 **+4.2 pp Recall@10**, closing the four-query artifact. Receipts: `evals/v1-comparison/`; the
 published page is `/v1-vs-v2` on the docs site.
 

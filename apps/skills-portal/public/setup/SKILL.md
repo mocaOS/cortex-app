@@ -566,7 +566,7 @@ the same model identities on both sides, a frozen v1 build and a replaceable cur
 (`+8.64`, winning 5 of 6 suites), and the 60-query institutional benchmark goes **48.3% naive / 55.0% v1 → 95.0% full**. v1 still
 wins BEIR `quick` by one rank on two of four queries; the published comparison prints that beside
 the four wins. The dedicated BEIR SciFact `standard` closure (**477 docs / 60 queries**) closes
-it: Tier C **86.65** / Tier D **86.46** vs v1 `search` **82.80** — **+3.66 to +3.85 nDCG@10,
+it: Tier C **85.71** / Tier D **86.39** vs v1 `search` **82.80** — **+2.91 to +3.59 nDCG@10,
 +4.2 pp Recall@10**.
 Receipts: `evals/v1-comparison/`, page: **`/v1-vs-v2`**. Never mix a `standard` v2 row into the
 `quick` v1 baseline.
