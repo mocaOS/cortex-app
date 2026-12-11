@@ -91,16 +91,25 @@ const COMPARISON_SEPARATOR = /(?:\s+or\s+|\s+vs\.?\s+|\s+versus\s+|\s+compared\s
 const COMPARISON_AND_LEAD =
   /^(?:are|is|were|was|do|does|did)\s+both\b|^compare\b|^contrast\b|^which\s+of\b|^what\s+(?:are|is)\s+the\s+differences?\b/iu;
 const COMPARISON_AND_SEPARATOR = /\s+and\s+/iu;
+/**
+ * A comparison cue: "differ", "difference(s)", "compare" or "contrast".
+ *
+ * The cue is what makes a non-canonical lead ("How do X and Y differ?") or a
+ * `between` frame ("the difference between X and Y") into a two-arm question
+ * instead of an ordinary conjunction.
+ */
+const COMPARISON_DIFFER_CUE =
+  /\b(?:differ(?:s|ed|ing|ence|ences)?|compare|contrast)\b/iu;
 
 /** Clauses that look like a chained relation rather than ordinary prose. */
 const NESTED_MARKER =
   /\b(scored\s+by|directed\s+by|written\s+by|produced\s+by|performed\s+by|in\s+which|located\s+in|born\s+in|of\s+the|from\s+the|by\s+the|in\s+the|of|by|who|which|that|where)\b/giu;
 /**
  * A nested chain needs at least one *relational* marker; bare prepositions
- * ("effect of X in Y") are ordinary prose, not a hop.
+ * ("effect of X in Y") are ordinary prose, not a hop. Bare `who` is handled
+ * separately in {@link decomposeNested} because it is ambiguous between a
+ * relative-clause hop and an indirect wh-complement.
  */
-const STRONG_NESTED_MARKER =
-  /\b(scored\s+by|directed\s+by|written\s+by|produced\s+by|performed\s+by|in\s+which|located\s+in|born\s+in|of\s+the|from\s+the|by\s+the|who)\b/giu;
 
 /** Lead-ins that carry no retrieval signal in a clause. */
 const CLAUSE_LEAD =
@@ -378,11 +387,27 @@ interface ComparisonParts {
 function findComparison(query: string): ComparisonParts | null {
   const text = clampText(query).replace(/[?\s]+$/u, "");
   if (text.length === 0) return null;
-  const separator = COMPARISON_SEPARATOR.exec(text)
-    ?? (COMPARISON_AND_LEAD.test(text) ? COMPARISON_AND_SEPARATOR.exec(text) : null);
+  const differCue = COMPARISON_DIFFER_CUE.test(text);
+  // "How do X and Y differ?" is a comparison even though its lead is not one of
+  // the canonical `are both` / `compare` forms; `difference(s) between X and Y`
+  // is one too, and the `between` frame only names the pair, never an arm.
+  const howDoDiffer = differCue && /^how\s+(?:do|does|did)\b/iu.test(text);
+  const betweenCue =
+    /\bbetween\b/iu.test(text) &&
+    /\b(?:differ(?:ence|ences)?|compar(?:e|ison)|contrast)\b/iu.test(text);
+  const leadMatches = COMPARISON_AND_LEAD.test(text) || howDoDiffer || betweenCue;
+  // The compared pair may be introduced by "between"; the lead-in ("How do",
+  // "What is the difference between") names no arm and must not pollute one.
+  let armText = text;
+  if (betweenCue) {
+    const between = /\bbetween\b/iu.exec(text);
+    if (between) armText = clampText(text.slice(between.index + between[0].length));
+  }
+  const separator = COMPARISON_SEPARATOR.exec(armText)
+    ?? (leadMatches ? COMPARISON_AND_SEPARATOR.exec(armText) : null);
   if (!separator) return null;
-  const leftRaw = clampText(text.slice(0, separator.index));
-  const rightRaw = clampText(text.slice(separator.index + separator[0].length));
+  const leftRaw = clampText(armText.slice(0, separator.index));
+  const rightRaw = clampText(armText.slice(separator.index + separator[0].length));
   if (leftRaw.length < 2 || rightRaw.length < 2) return null;
   const left = comparisonArmEntity(leftRaw, "last");
   const right = comparisonArmEntity(rightRaw, "first");
@@ -412,13 +437,63 @@ function splitNestedPieces(query: string): NestedPiece[] {
   return pieces;
 }
 
+/**
+ * A bare `who` preceded by an indirect-question frame ("about who owns …",
+ * "regarding who signed …") is a wh-complement, not a relative-clause hop: the
+ * outer clause already has its own verb and the `who` clause is the object of a
+ * preposition, never a second entity hop.
+ */
+const INDIRECT_WHO_COMPLEMENT =
+  /\b(?:about|over|regarding|concerning|on|whether)\s+who\b/iu;
+/**
+ * Every strong nested marker *except* bare `who`. A later relative `who`
+ * ("the collector who bought …") is handled separately by
+ * {@link hasStrongRelativeWho} because its structural meaning depends on where
+ * it sits: a sentence-initial `who` is the interrogative head, an indirect
+ * wh-complement is not a hop, and only a mid-sentence relative `who` names a
+ * second entity.
+ */
+const STRONG_NESTED_MARKER_NO_WHO =
+  /\b(scored\s+by|directed\s+by|written\s+by|produced\s+by|performed\s+by|in\s+which|located\s+in|born\s+in|of\s+the|from\s+the|by\s+the)\b/iu;
+/**
+ * A coordinate second wh-clause ("… and where was that recorded?", "…, which
+ * the director won") is an unambiguous chained hop even when the first clause
+ * opens with a bare `who` and the question anchors no proper noun: the two
+ * clauses ask for two different facts.
+ */
+const COORDINATE_WH_CLAUSE = /(?:\band\b|,)\s+(?:where|when|which|who)\b/iu;
+
+/**
+ * Does the question contain a strong `who` bridge clause?
+ *
+ * `splitNestedPieces` already requires at least two clauses, so a
+ * sentence-initial `"Who …?"` only reaches here when a second clause follows
+ * (`that Verri scored`, `the artist who painted …`). Base decomposition treated
+ * every `who` as strong; the only false positive is an indirect wh-complement
+ * ("What disagreement arose *about who* owns the artwork?"), where `who` is the
+ * object of a preposition rather than a second entity hop.
+ */
+function hasStrongWho(text: string): boolean {
+  for (const match of text.matchAll(/\bwho\b/giu)) {
+    const before = text.slice(0, match.index ?? 0);
+    if (!INDIRECT_WHO_COMPLEMENT.test(`${before.slice(-24)}who`)) return true;
+  }
+  return false;
+}
+
 function decomposeNested(query: string): QueryDecomposition | null {
   const pieces = splitNestedPieces(query);
   if (pieces.length < 2) return null;
-  STRONG_NESTED_MARKER.lastIndex = 0;
-  const strong =
-    STRONG_NESTED_MARKER.test(query) || /\b(?:of|by|in|from|for)\s+\p{Lu}/u.test(query);
-  if (!strong) return null;
+  const hasUnambiguousMarker =
+    STRONG_NESTED_MARKER_NO_WHO.test(query) ||
+    /\b(?:of|by|in|from|for)\s+\p{Lu}/u.test(query) ||
+    COORDINATE_WH_CLAUSE.test(query);
+  // Every `who` counts as a strong hop except an indirect wh-complement. The
+  // `pieces.length >= 2` guard above already excludes a bare single-clause
+  // "Who …?" question, so this restores base decomposition for anchored
+  // chains ("Who directed the film that Verri scored?") while keeping
+  // "… about who owns …" simple.
+  if (!hasUnambiguousMarker && !hasStrongWho(query)) return null;
   const cleaned = pieces.map((piece) => cleanClause(piece.clause));
   const reversed = [...cleaned].reverse();
   const inner = clauseQuery(reversed[0] ?? "");

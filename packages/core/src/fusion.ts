@@ -531,6 +531,24 @@ export interface CosineDedupSelection<T> {
   dropped: number;
 }
 
+/** Optional canonical-over-paraphrase + on-topic backfill controls (Wave 40C). */
+export interface CosineDedupOptions<T> {
+  /**
+   * Called when `candidate` is a near-duplicate of an already-selected
+   * `incumbent`. Returning `true` swaps `candidate` into the incumbent's slot
+   * instead of dropping it, so a richer canonical document never loses to a
+   * shorter paraphrase stub that merely ranked one slot ahead.
+   */
+  preferReplacement?: (incumbent: T, candidate: T) => boolean;
+  /**
+   * Gates *tail* candidates (position `>= k` in the input list). When it
+   * returns `false` a tail candidate is skipped, so backfilling the slot a
+   * near-duplicate consumed never pulls an off-domain document from deep in
+   * the list into the window.
+   */
+  canBackfill?: (candidate: T) => boolean;
+}
+
 function cosineOfVectors(
   a: Float32Array | readonly number[],
   b: Float32Array | readonly number[],
@@ -572,6 +590,7 @@ export function selectWithCosineDedupAndBackfill<T>(
   k: number,
   getVector: (item: T) => Float32Array | readonly number[] | undefined,
   threshold: number,
+  options: CosineDedupOptions<T> = {},
 ): CosineDedupSelection<T> {
   const selected: T[] = [];
   let limit: number;
@@ -593,24 +612,53 @@ export function selectWithCosineDedupAndBackfill<T>(
 
   const vectors: Array<Float32Array | readonly number[] | undefined> = [];
   let dropped = 0;
-  for (const item of items) {
+  for (let index = 0; index < items.length; index += 1) {
     if (selected.length >= limit) break;
+    const item = items[index] as T;
+    // A candidate past the cut is a *tail backfill*: only the callers that pass
+    // `canBackfill` restrict which tail passages may refill a deduped slot.
+    if (
+      index >= limit &&
+      options.canBackfill !== undefined &&
+      !options.canBackfill(item)
+    ) {
+      continue;
+    }
     const vector = getVector(item);
     if (vector === undefined || vector.length === 0) {
       selected.push(item);
       vectors.push(undefined);
       continue;
     }
-    let duplicate = false;
-    for (const accepted of vectors) {
-      if (accepted === undefined) continue;
-      if (cosineOfVectors(vector, accepted) >= similarityThreshold) {
-        duplicate = true;
+    let duplicateIndex = -1;
+    for (let accepted = 0; accepted < vectors.length; accepted += 1) {
+      const reference = vectors[accepted];
+      if (reference === undefined) continue;
+      if (cosineOfVectors(vector, reference) >= similarityThreshold) {
+        duplicateIndex = accepted;
         break;
       }
     }
-    if (duplicate) {
-      dropped += 1;
+    if (duplicateIndex >= 0) {
+      const incumbent = selected[duplicateIndex] as T;
+      if (
+        options.preferReplacement !== undefined &&
+        !vectors.some((reference, index) => {
+          if (index === duplicateIndex || reference === undefined) return false;
+          // The replacement must stay pairwise-distinct from every *other*
+          // already-selected item: a candidate that is also a near-duplicate of
+          // a different incumbent cannot take this slot.
+          return cosineOfVectors(vector, reference) >= similarityThreshold;
+        }) &&
+        options.preferReplacement(incumbent, item) === true
+      ) {
+        // Canonical-over-paraphrase: the richer candidate takes the slot the
+        // shorter near-duplicate incumbent held; nothing is dropped.
+        selected[duplicateIndex] = item;
+        vectors[duplicateIndex] = vector;
+      } else {
+        dropped += 1;
+      }
       continue;
     }
     selected.push(item);

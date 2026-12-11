@@ -852,9 +852,12 @@ describe("phase 4 calibration", () => {
     expect(decision.reasonCodes).toEqual(["routed_fast"]);
   });
 
-  test("a crisp single-document dense hit overrides a tentative nested decomposition, but a 3-hop chain still escalates", () => {
-    // The decomposer does flag a "who" clause, but one passage answers whole.
-    expect(decomposeQuery(PARAPHRASE_QUERY).kind).toBe("nested_multihop");
+  test("a crisp single-document dense hit keeps a wh-complement question fast, but a 3-hop chain still escalates", () => {
+    // Wave 40C: a bare `who` after an indirect-question preposition ("about who
+    // owns …") with zero anchors is a wh-complement, not a relative-clause hop,
+    // so the decomposer now correctly leaves it `"simple"`; the crisp dense hit
+    // still routes fast.
+    expect(decomposeQuery(PARAPHRASE_QUERY).kind).toBe("simple");
     expect(PARAPHRASE_WINDOW[0]?.denseScore).toBe(0.84);
     expect(PARAPHRASE_WINDOW[1]?.denseScore).toBe(0.68);
 
@@ -877,6 +880,24 @@ describe("phase 4 calibration", () => {
     const decision = routeQuery(chain);
     expect(decision.route).toBe("escalated");
     expect(decision.reasonCodes).toContain("multihop_or_global_cue");
+  });
+
+  test("a genuine two-sub-query nested chain still takes the crisp dense floor", () => {
+    // Positive coverage of `CRISP_DENSE_MAX_SUBQUERIES = 2`: a question the
+    // decomposer genuinely splits into two micro-queries ("archive record" /
+    // "which year") is still answerable by one crisp passage when no relative
+    // clause or possessive bridge names a second hop.
+    const query = "What did the archive record in which year?";
+    const decomposition = decomposeQuery(query);
+    expect(decomposition.kind).toBe("nested_multihop");
+    expect(decomposition.subQueries.length).toBe(2);
+    expect(hasRelativeBridgeClause(query)).toBe(false);
+    expect(hasPossessiveOrChainedBridge(query)).toBe(false);
+
+    const assessment = assessConfidence({ query, fusedTop5: PARAPHRASE_WINDOW });
+    expect(assessment.components.isMultihopOrGlobal).toBe(false);
+    expect(assessment.confidence).toBeGreaterThanOrEqual(DEFAULT_ROUTER_TAU);
+    expect(routeQuery(assessment).route).toBe("routed_fast");
   });
 });
 
