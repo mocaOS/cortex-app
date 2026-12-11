@@ -300,7 +300,12 @@ function buildEmbedder(env: CliEnv, egress: Set<string>): EmbedderBuild | undefi
       embedder: new HttpOpenAIEmbedder({
         baseUrl,
         model,
-        ...(dim > 0 ? { dim } : {}),
+        // An explicit `CORTEX_EMBEDDING_DIM` is an operator request for a
+        // Matryoshka width (e.g. 2048 on Venice's 4096-d
+        // `text-embedding-qwen3-8b`). The embedder remembers a fixed-width
+        // server's 400/422 rejection and retries once without the field, so the
+        // same env works on vLLM endpoints that do not truncate.
+        ...(dim > 0 ? { dim, sendDimensions: true } : {}),
         ...(apiKey ? { apiKey } : {}),
         multimodal: flagValue(env.CORTEX_EMBEDDING_MULTIMODAL) ?? false,
       }),

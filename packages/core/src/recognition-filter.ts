@@ -32,6 +32,8 @@
  * route it through this filter.
  */
 
+import { isVeniceEndpointUrl, rejectsReasoningEffort } from "./decompose.ts";
+
 /** One candidate fact offered for recognition. */
 export interface CandidateFact {
   /** Stable id; the only field echoed back in {@link RecognitionFilterResult}. */
@@ -231,8 +233,12 @@ export class HttpRecognitionFilter implements RecognitionFilter {
   private readonly maxFacts: number;
   private readonly extraHeaders: Record<string, string>;
   private readonly fetchImpl: typeof fetch;
+  /** Venice rejects `chat_template_kwargs` and injects a persona prompt by default. */
+  private readonly veniceEndpoint: boolean;
   /** `true` once this endpoint rejected `chat_template_kwargs`. */
   private thinkingKnobUnsupported = false;
+  /** `true` once a Venice endpoint rejected `reasoning_effort`. */
+  private reasoningEffortUnsupported = false;
 
   constructor(options: HttpRecognitionFilterOptions) {
     if (!options || typeof options.baseUrl !== "string" || options.baseUrl.trim().length === 0) {
@@ -242,6 +248,7 @@ export class HttpRecognitionFilter implements RecognitionFilter {
       throw new Error("HttpRecognitionFilter: model required");
     }
     this.endpoint = options.baseUrl.trim().replace(/\/+$/u, "") + "/chat/completions";
+    this.veniceEndpoint = isVeniceEndpointUrl(this.endpoint);
     this.model = options.model;
     this.apiKey = options.apiKey;
     this.timeoutMs =
@@ -306,7 +313,8 @@ export class HttpRecognitionFilter implements RecognitionFilter {
     query: string,
     screened: readonly CandidateFact[],
   ): Promise<ModelOutcome> {
-    let includeThinkingFlag = !this.thinkingKnobUnsupported;
+    let includeThinkingFlag = !this.veniceEndpoint && !this.thinkingKnobUnsupported;
+    let includeReasoningEffort = this.veniceEndpoint && !this.reasoningEffortUnsupported;
 
     for (let attempt = 0; ; attempt += 1) {
       const controller = new AbortController();
@@ -339,6 +347,13 @@ export class HttpRecognitionFilter implements RecognitionFilter {
             ...(includeThinkingFlag
               ? { chat_template_kwargs: { enable_thinking: false } }
               : {}),
+            // Venice: disable the ~1,100-token persona system prompt and keep
+            // thinking off with `reasoning_effort` instead of the vLLM-only
+            // `chat_template_kwargs` field it answers HTTP 400 for.
+            ...(this.veniceEndpoint
+              ? { venice_parameters: { include_venice_system_prompt: false } }
+              : {}),
+            ...(includeReasoningEffort ? { reasoning_effort: "none" as const } : {}),
             messages,
           }),
         });
@@ -354,6 +369,17 @@ export class HttpRecognitionFilter implements RecognitionFilter {
       }
 
       if (status < 200 || status >= 300) {
+        // Venice may reject `reasoning_effort`: remember the rejection and
+        // retry exactly once without it (`venice_parameters` stays set).
+        if (
+          includeReasoningEffort &&
+          attempt === 0 &&
+          rejectsReasoningEffort(status, bodyText)
+        ) {
+          this.reasoningEffortUnsupported = true;
+          includeReasoningEffort = false;
+          continue;
+        }
         // Endpoints on older templates reject the thinking knob: remember the
         // rejection and retry exactly once without it.
         if (includeThinkingFlag && attempt === 0 && rejectsThinkingKnob(status, bodyText)) {

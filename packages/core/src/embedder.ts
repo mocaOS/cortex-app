@@ -347,6 +347,26 @@ export interface HttpEmbedderOptions {
 
 const DEFAULT_MAX_INPUT_CHARS = 20_000;
 
+/** Error carrying the upstream status and body for a narrow, typed retry decision. */
+interface HttpErrorWithBody extends Error {
+  status?: number;
+  bodyText?: string;
+}
+
+/**
+ * True when an endpoint rejected the optional `dimensions` field.
+ *
+ * Fixed-width embedders (vLLM/LiteLLM serving `qwen3-vl-embedding-2b`) answer
+ * HTTP 400/422 and blame `dimensions` in the body; a batch then retries once
+ * without the field and the model's own width wins.
+ */
+function rejectsDimensionsField(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const { status, bodyText } = error as HttpErrorWithBody;
+  if (status !== 400 && status !== 422) return false;
+  return typeof bodyText === "string" && /dimensions/iu.test(bodyText);
+}
+
 /** Clamps one input string to the provider char budget without splitting a surrogate pair. */
 function clampInputChars(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -381,6 +401,16 @@ export class HttpOpenAIEmbedder implements Embedder {
   private readonly queryInstruction?: string;
   private readonly queryPrefixEnabled: boolean;
   private readonly fetchImpl?: typeof fetch;
+  /**
+   * Whether this endpoint honours `dimensions` (Matryoshka truncation).
+   *
+   * `null` = not yet observed. A fixed-width server such as a vLLM
+   * `qwen3-vl-embedding-2b` (2048-d) answers HTTP 400/422 when the field is
+   * present; that rejection is remembered so every later batch skips the field
+   * instead of paying a failed round-trip. Venice's Matryoshka models accept it
+   * and keep their requested width.
+   */
+  private dimensionsAccepted: boolean | null = null;
 
   constructor(options: HttpEmbedderOptions) {
     if (!options.baseUrl) throw new Error("HttpOpenAIEmbedder: baseUrl required");
@@ -482,8 +512,22 @@ export class HttpOpenAIEmbedder implements Embedder {
   ): Promise<Float32Array[]> {
     const input = texts.map((text) => clampInputChars(String(text ?? ""), this.maxInputChars));
     const body: Record<string, unknown> = { model: this.model, input };
-    if (this.sendDimensions && this.dim > 0) body.dimensions = this.dim;
-    return this.requestPayload(body, expected, signal);
+    const sendDimensions =
+      this.sendDimensions && this.dim > 0 && this.dimensionsAccepted !== false;
+    if (sendDimensions) body.dimensions = this.dim;
+    try {
+      return await this.requestPayload(body, expected, signal);
+    } catch (error) {
+      if (sendDimensions && rejectsDimensionsField(error)) {
+        // Fixed-width server (vLLM `qwen3-vl-embedding-2b`, older LiteLLM
+        // builds): remember the rejection and retry exactly once without the
+        // field. The model owns its width from here on, so a later batch never
+        // repeats the failed request.
+        this.dimensionsAccepted = false;
+        return this.requestPayload({ model: this.model, input }, expected, signal);
+      }
+      throw error;
+    }
   }
 
   private async requestPayload(
@@ -520,7 +564,13 @@ export class HttpOpenAIEmbedder implements Embedder {
         signal: controller.signal,
       });
       if (!response.ok) {
-        throw new Error(`HttpOpenAIEmbedder: HTTP ${response.status} ${await response.text()}`);
+        const bodyText = await response.text();
+        const error = new Error(
+          `HttpOpenAIEmbedder: HTTP ${response.status} ${bodyText}`,
+        ) as HttpErrorWithBody;
+        error.status = response.status;
+        error.bodyText = bodyText;
+        throw error;
       }
       const payload = (await response.json()) as {
         data?: Array<{ index?: number; embedding?: number[] }>;
@@ -533,7 +583,7 @@ export class HttpOpenAIEmbedder implements Embedder {
       }
       const sorted = [...rows].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
       const vectors = sorted.map((row) => Float32Array.from(row.embedding ?? []));
-      if (this.sendDimensions && this.dim > 0) {
+      if (body.dimensions !== undefined && this.dim > 0) {
         // Matryoshka endpoint: validate the server honoured the requested width
         // and truncate defensively if it returned a wider vector.
         for (let i = 0; i < vectors.length; i += 1) {

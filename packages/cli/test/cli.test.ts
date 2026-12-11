@@ -970,6 +970,34 @@ describe("model stack from env", () => {
       loadModelStackFromEnv({ CORTEX_EMBEDDING_BASE_URL: "http://localhost:4000/v1" }),
     ).toThrow(/CORTEX_EMBEDDING_MODEL/);
   });
+
+  test("Venice Matryoshka env sends dimensions: 2048 on the embedder request", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: string | URL, init?: { body?: unknown }) => {
+      calls.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      const embedding = Array.from({ length: 2048 }, (_, index) => Math.sin(index) + 0.5);
+      return new Response(JSON.stringify({ data: [{ index: 0, embedding }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    try {
+      const stack = loadModelStackFromEnv({
+        CORTEX_LLM_BASE_URL: "https://api.venice.ai/api/v1",
+        CORTEX_EMBEDDING_MODEL: "text-embedding-qwen3-8b",
+        CORTEX_EMBEDDING_DIM: "2048",
+      });
+      const vector = await stack.embedder?.embed("hello");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.model).toBe("text-embedding-qwen3-8b");
+      // An explicit CORTEX_EMBEDDING_DIM is a Matryoshka request, not a hint.
+      expect(calls[0]!.dimensions).toBe(2048);
+      expect(vector?.length).toBe(2048);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
 
 describe("inspector UI mounting", () => {

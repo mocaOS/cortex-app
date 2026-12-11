@@ -42,7 +42,13 @@ export const DEFAULT_QWEN3_RERANK_INSTRUCTION =
  * VL chat templates and empirically degrade (-2.3 pts on MuSiQue + CrossLingual)
  * when given plain-text `Instruct:` prefixes, so VL models stay unprefixed.
  */
-const QWEN3_EMBED_PATTERNS: readonly RegExp[] = [/qwen3[-_a-z0-9/]*embed/i];
+const QWEN3_EMBED_PATTERNS: readonly RegExp[] = [
+  /qwen3[-_a-z0-9/]*embed/i,
+  // Provider catalogue ids put the modality first (`text-embedding-qwen3-8b`,
+  // `text-embedding-qwen3-0-6b`): the family name still decides the query
+  // convention even though `embed` precedes `qwen3`.
+  /embed(?:ding)?[-_a-z0-9/]*qwen3/i,
+];
 const QWEN3_VL_PATTERN = /[-_/]vl([-_/]|$)/i;
 
 const E5_PATTERNS: readonly RegExp[] = [

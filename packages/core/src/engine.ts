@@ -1164,6 +1164,35 @@ const CPU_SIMPLE_PPR_WEIGHT = 0.05;
 const CPU_SIMPLE_PPR_SUPPORT_WEIGHT = 0.02;
 const CPU_SIMPLE_HOP_WEIGHT = 0.15;
 
+/**
+ * "Venice Mode": calibrated neural embeddings + the built-in CPU reranker.
+ *
+ * A self-hoster can point `CORTEX_EMBEDDING_*` at a calibrated dense model
+ * (e.g. Venice `text-embedding-qwen3-8b` truncated to 2048-d) while running
+ * `CORTEX_RERANK=cpu` — no GPU reranker endpoint. The CPU cross-feature
+ * reranker only reads surface tokens, so the stock `CPU_SIMPLE_*` profile
+ * (rerank 0.50 / pre 0.45) lets exact-keyword distractors outvote an 8B
+ * semantic match: live `crosslingual` Recall@5 stayed 100 % but nDCG fell to
+ * 0.823 because the paraphrase gold was pushed under the lexical heads.
+ * The calibrated dense cosine is a real relevance scale, so it takes the
+ * pre-rerank arm (0.75 share) and the CPU reranker keeps a 0.20 tie-breaker.
+ * Tier A/B (`minCosine === undefined`) and Tier C/D (`rerankerMode !== "cpu"`)
+ * never enter this profile: `calibratedDenseCpuMode` is `false` there and the
+ * existing branches stay byte-identical.
+ */
+const CALIBRATED_DENSE_CPU_DENSE_SHARE = 0.75;
+const CALIBRATED_DENSE_CPU_SIMPLE_RERANK_WEIGHT = 0.2;
+const CALIBRATED_DENSE_CPU_SIMPLE_PRE_WEIGHT = 0.72;
+const CALIBRATED_DENSE_CPU_SIMPLE_PPR_WEIGHT = 0.04;
+const CALIBRATED_DENSE_CPU_SIMPLE_PPR_SUPPORT_WEIGHT = 0.02;
+const CALIBRATED_DENSE_CPU_SIMPLE_HOP_WEIGHT = 0.04;
+/** Multi-hop / comparison / synthesis: keep the graph and hop traversal strong. */
+const CALIBRATED_DENSE_CPU_GRAPH_RERANK_WEIGHT = 0.2;
+const CALIBRATED_DENSE_CPU_GRAPH_PRE_WEIGHT = 0.56;
+const CALIBRATED_DENSE_CPU_GRAPH_PPR_WEIGHT = 0.12;
+const CALIBRATED_DENSE_CPU_GRAPH_PPR_SUPPORT_WEIGHT = 0.06;
+const CALIBRATED_DENSE_CPU_GRAPH_HOP_WEIGHT = 0.12;
+
 /** How sharply the window head separates: see the Tier C constants above. */
 export type SharpDenseProfile = "none" | "damped" | "echo";
 
@@ -14150,8 +14179,17 @@ export class CortexEngine {
           // `blendPostRerank` reads `candidate.score`, and `minRelevance` must
           // keep seeing the untouched fused score, so the convex pre-blend runs
           // over a read-only copy and the result is mapped back by id.
+          //
+          // Venice Mode: a calibrated dense embedder *plus* the built-in CPU
+          // cross-feature reranker. The CPU reranker only reads surface tokens,
+          // so the calibrated cosine must still reach the pre-rerank arm; the
+          // dedicated profile below keeps it authoritative. Tier A/B
+          // (`minCosine === undefined`) and Tier C/D (`rerankerMode !== "cpu"`)
+          // leave `calibratedDenseCpuMode` false and keep the old branches.
+          const calibratedDenseCpuMode =
+            rerankerMode === "cpu" && this.embedder.minCosine !== undefined;
           const useConvexDensePreBlend =
-            rerankerMode !== "cpu" &&
+            (rerankerMode !== "cpu" || calibratedDenseCpuMode) &&
             this.embedder.minCosine !== undefined &&
             denseScores.size > 0;
           // Sub-query dense max-pool: the original question never names a
@@ -14316,7 +14354,13 @@ export class CortexEngine {
             const sharpSimpleCase =
               decomposition.kind === "simple" &&
               (sharpEligible || semanticParaphraseSharpLead);
-            sharpDenseProfile = sharpSimpleCase ? "echo" : sharpEligible ? "damped" : "none";
+            sharpDenseProfile = calibratedDenseCpuMode
+              ? "none"
+              : sharpSimpleCase
+                ? "echo"
+                : sharpEligible
+                  ? "damped"
+                  : "none";
             const sharpDenseCase = sharpDenseProfile !== "none";
             const baseDenseShare =
               this.isGlobalQuery(query) ||
@@ -14356,7 +14400,13 @@ export class CortexEngine {
                 sortedBlend.map((entry, sortedIndex) => [entry.origIndex, sortedIndex] as const),
               );
             };
-            applyPreBlend(sharpDenseCase ? TIER_C_DENSE_SHARE_SHARP : baseDenseShare);
+            applyPreBlend(
+              calibratedDenseCpuMode
+                ? CALIBRATED_DENSE_CPU_DENSE_SHARE
+                : sharpDenseCase
+                  ? TIER_C_DENSE_SHARE_SHARP
+                  : baseDenseShare,
+            );
           }
           // Crowded dense / decisive rerank: the cosine cannot separate the
           // window head, but the cross-encoder can. Rebuild the pre-blend with
@@ -14365,6 +14415,7 @@ export class CortexEngine {
           let crowdedDenseRerankBalance = false;
           if (
             applyPreBlend !== undefined &&
+            !calibratedDenseCpuMode &&
             !sharpDenseMarginForBalance &&
             denseSpread5 < DENSE_CROWDED_SPREAD5
           ) {
@@ -14439,7 +14490,36 @@ export class CortexEngine {
                     pprWeight: TIER_B_PPR_WEIGHT,
                     hopWeight: TIER_B_HOP_WEIGHT,
                   }
-                : // CPU rank-only fusion on a *simple* query: the rank-only profile
+                : // Venice Mode (calibrated dense + built-in CPU reranker): the
+                  // 8B/2048-d cosine is a real relevance scale while the CPU
+                  // cross-feature reranker only reads surface tokens, so the
+                  // calibrated preScore stays authoritative (pre 0.72) and the
+                  // CPU arm is a sharp lexical tie-breaker (rerank 0.20). A
+                  // multi-hop / comparison / synthesis query keeps the graph
+                  // and hop weights that carried its bridge recall.
+                  calibratedDenseCpuMode
+                  ? decomposition.kind === "simple"
+                    ? {
+                        // The pre-rerank arm is the calibrated dense score, so
+                        // the convex blend (not rank-only RRF) is the only
+                        // shape where a 0.88-cosine paraphrase outranks a
+                        // keyword distractor's CPU rerank spike.
+                        useCalibratedScores: true,
+                        rerankWeight: CALIBRATED_DENSE_CPU_SIMPLE_RERANK_WEIGHT,
+                        preWeight: CALIBRATED_DENSE_CPU_SIMPLE_PRE_WEIGHT,
+                        pprWeight: CALIBRATED_DENSE_CPU_SIMPLE_PPR_WEIGHT,
+                        pprSupportWeight: CALIBRATED_DENSE_CPU_SIMPLE_PPR_SUPPORT_WEIGHT,
+                        hopWeight: CALIBRATED_DENSE_CPU_SIMPLE_HOP_WEIGHT,
+                      }
+                    : {
+                        useCalibratedScores: true,
+                        rerankWeight: CALIBRATED_DENSE_CPU_GRAPH_RERANK_WEIGHT,
+                        preWeight: CALIBRATED_DENSE_CPU_GRAPH_PRE_WEIGHT,
+                        pprWeight: CALIBRATED_DENSE_CPU_GRAPH_PPR_WEIGHT,
+                        pprSupportWeight: CALIBRATED_DENSE_CPU_GRAPH_PPR_SUPPORT_WEIGHT,
+                        hopWeight: CALIBRATED_DENSE_CPU_GRAPH_HOP_WEIGHT,
+                      }
+                  : // CPU rank-only fusion on a *simple* query: the rank-only profile
                   // adds `pprWeight`/`pprSupportWeight` on top of a `preWeight`
                   // that already contains the PPR mass, so a crisp single-hop
                   // lookup double-counts the Auto-KG `co_occurs` bridge and that

@@ -573,6 +573,38 @@ export interface HttpQueryDecomposerOptions {
   fetch?: typeof fetch;
 }
 
+/**
+ * True when a base/chat URL targets Venice's hosted API.
+ *
+ * Venice rejects the vLLM/SGLang `chat_template_kwargs` field with HTTP 400 and
+ * prepends a ~1,100-token persona system prompt unless
+ * `venice_parameters.include_venice_system_prompt` is `false`. Both the
+ * decomposer and the recognition filter branch on this one predicate so a
+ * self-hosted OpenAI-compatible endpoint keeps its exact existing wire shape.
+ * Invalid URLs are simply "not Venice".
+ */
+export function isVeniceEndpointUrl(url: string): boolean {
+  let hostname: string;
+  try {
+    hostname = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return hostname === "api.venice.ai" || hostname.endsWith(".venice.ai");
+}
+
+/**
+ * True when a 400/422 body blames the optional `reasoning_effort` field.
+ *
+ * Venice accepts `reasoning_effort: "none"` with zero reasoning tokens on its
+ * current chat models; an older/other Venice model that rejects the field gets
+ * exactly one retry with `venice_parameters` still set.
+ */
+export function rejectsReasoningEffort(status: number, body: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  return body.toLowerCase().includes("reasoning_effort");
+}
+
 interface ChatCompletionPayload {
   choices?: Array<{ message?: { content?: string | null } }>;
 }
@@ -695,6 +727,10 @@ export class HttpQueryDecomposer implements QueryDecomposer {
   private readonly timeoutMs: number;
   private readonly extraHeaders: Record<string, string>;
   private readonly fetchImpl: typeof fetch;
+  /** Venice rejects `chat_template_kwargs` and injects a persona prompt by default. */
+  private readonly veniceEndpoint: boolean;
+  /** `true` once this Venice endpoint rejected `reasoning_effort`. */
+  private reasoningEffortUnsupported = false;
 
   constructor(options: HttpQueryDecomposerOptions) {
     if (!options.baseUrl) throw new Error("HttpQueryDecomposer: baseUrl required");
@@ -705,6 +741,7 @@ export class HttpQueryDecomposer implements QueryDecomposer {
     this.timeoutMs = options.timeoutMs ?? 15_000;
     this.extraHeaders = options.headers ?? {};
     this.id = options.id ?? `decompose:${options.model}`;
+    this.veniceEndpoint = isVeniceEndpointUrl(this.endpoint);
     const injected = options.fetch ?? (globalThis.fetch as typeof fetch | undefined);
     if (!injected) throw new Error("HttpQueryDecomposer: no fetch implementation available");
     this.fetchImpl = injected;
@@ -802,51 +839,77 @@ export class HttpQueryDecomposer implements QueryDecomposer {
 
   /** One OpenAI-compatible JSON chat completion; `""` when content is absent. */
   private async completeJson(systemPrompt: string, userContent: string): Promise<string> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    try {
-      const headers: Record<string, string> = {
-        "content-type": "application/json",
-        ...this.extraHeaders,
-      };
-      if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
-      const response = await this.fetchImpl(this.endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          model: this.model,
-          temperature: 0,
-          // Deterministic decomposition: the same question must yield the same
-          // sub-queries on every run, or a multi-hop benchmark score becomes
-          // sampling noise instead of a measurement.
-          seed: DECOMPOSER_SEED,
-          max_tokens: DECOMPOSER_MAX_TOKENS,
-          // Same knob as HttpRecognitionFilter and OpenAICompatibleCompilerClient:
-          // a thinking-capable template must not spend its budget on reasoning
-          // tokens for a deterministic JSON plan.
-          chat_template_kwargs: { enable_thinking: false },
-          response_format: { type: "json_object" },
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userContent },
-          ],
-        }),
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        throw new Error(`HttpQueryDecomposer: HTTP ${response.status} ${await response.text()}`);
+    const payload: Record<string, unknown> = {
+      model: this.model,
+      temperature: 0,
+      // Deterministic decomposition: the same question must yield the same
+      // sub-queries on every run, or a multi-hop benchmark score becomes
+      // sampling noise instead of a measurement.
+      seed: DECOMPOSER_SEED,
+      max_tokens: DECOMPOSER_MAX_TOKENS,
+    };
+    if (this.veniceEndpoint) {
+      // Venice: HTTP 400 on `chat_template_kwargs`, and a ~1,100-token persona
+      // system prompt is prepended unless explicitly disabled. `reasoning_effort`
+      // keeps thinking off with zero reasoning tokens (live probe: HTTP 200,
+      // reasoning_tokens 0 on deepseek-v4-1-flash and qwen-4-35b-a3b); it is
+      // dropped for later calls if this model rejects it.
+      payload.venice_parameters = { include_venice_system_prompt: false };
+      if (!this.reasoningEffortUnsupported) payload.reasoning_effort = "none";
+    } else {
+      // Same knob as HttpRecognitionFilter and OpenAICompatibleCompilerClient:
+      // a thinking-capable template must not spend its budget on reasoning
+      // tokens for a deterministic JSON plan.
+      payload.chat_template_kwargs = { enable_thinking: false };
+    }
+    payload.response_format = { type: "json_object" };
+    payload.messages = [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: userContent },
+    ];
+    for (let attempt = 0; ; attempt += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      try {
+        const headers: Record<string, string> = {
+          "content-type": "application/json",
+          ...this.extraHeaders,
+        };
+        if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
+        const response = await this.fetchImpl(this.endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          const bodyText = await response.text();
+          // One retry when a Venice model rejects `reasoning_effort`; the
+          // rejected field is never sent again and `venice_parameters` stays.
+          if (
+            this.veniceEndpoint &&
+            payload.reasoning_effort !== undefined &&
+            attempt === 0 &&
+            rejectsReasoningEffort(response.status, bodyText)
+          ) {
+            this.reasoningEffortUnsupported = true;
+            delete payload.reasoning_effort;
+            continue;
+          }
+          throw new Error(`HttpQueryDecomposer: HTTP ${response.status} ${bodyText}`);
+        }
+        const payloadBody = (await response.json()) as ChatCompletionPayload;
+        const raw = payloadBody.choices?.[0]?.message?.content ?? "";
+        if (typeof raw !== "string") return "";
+        return raw
+          .replace(/<think>[\s\S]*?<\/think>/giu, "")
+          .trim()
+          .replace(/^```(?:json)?\s*/iu, "")
+          .replace(/\s*```\s*$/u, "")
+          .trim();
+      } finally {
+        clearTimeout(timer);
       }
-      const payload = (await response.json()) as ChatCompletionPayload;
-      const raw = payload.choices?.[0]?.message?.content ?? "";
-      if (typeof raw !== "string") return "";
-      return raw
-        .replace(/<think>[\s\S]*?<\/think>/giu, "")
-        .trim()
-        .replace(/^```(?:json)?\s*/iu, "")
-        .replace(/\s*```\s*$/u, "")
-        .trim();
-    } finally {
-      clearTimeout(timer);
     }
   }
 }
