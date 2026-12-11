@@ -288,6 +288,16 @@ export class ApiKeyStore {
     return row !== undefined && row !== null;
   }
 
+  /**
+   * Verify one presented key.
+   *
+   * `recordUsage` defaults to `true`, so every ordinary API call keeps its
+   * historical counter/`last_used_at` behaviour. A pure read-only probe (the
+   * daemon's `GET /health`) passes `{ recordUsage: false }` to verify the hash,
+   * active flag and revocation state without the `UPDATE api_keys` statement —
+   * no row churn, no SQLite WAL write lock, so health polling can never queue
+   * behind (or block) a writer.
+   */
   verify(rawKey: string | undefined | null, options: { recordUsage?: boolean } = {}): ApiKeyVerifyResult {
     const candidate = typeof rawKey === "string" ? rawKey.trim() : "";
     if (candidate.length === 0) return { ok: false, reason: "missing" };
