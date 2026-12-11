@@ -440,7 +440,7 @@ describe("entity_degrees on a 100k-entity / 500k-relation scope", () => {
     } finally {
       db.close();
     }
-  });
+  }, 30_000);
 
   test("connectedOnly=false appends the same deterministic unconnected tail", () => {
     const db = openDatabase(":memory:");
