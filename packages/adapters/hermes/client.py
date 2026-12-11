@@ -20,7 +20,9 @@ Configuration (environment wins over the provider-owned sidecar
 
     CORTEX_URL        base URL of the local Cortex v2 server
     CORTEX_API_KEY    optional bearer/API key (``X-API-Key`` header)
-    CORTEX_SCOPE      default recall/write scope id (default ``private``)
+    CORTEX_SCOPE      explicitly pin reads *and* writes to this one scope
+                      (unset ⇒ recall searches every authorized scope; writes
+                      keep the single-scope default ``private``)
     CORTEX_TIMEOUT_S  per-request timeout in seconds (default ``5``)
     CORTEX_CLI        path to a ``cortex`` binary for the CLI fallback
     CORTEX_ALLOW_CLI  ``0`` disables the CLI fallback (``1`` forces it on
@@ -43,6 +45,20 @@ Read-only / sync policy (sidecar only — **no new environment variables**):
 read-only: skip automatic transcript writes) and ``"sync_turns": false``
 (retain automatic recall but stop writing turns). Both default to write-enabled
 so an untouched profile behaves exactly as before.
+
+Multi-scope reads (``cortex/multi-scope@1``, doc 20 §5)
+======================================================
+
+* **Reads** — :meth:`CortexClient.recall` accepts ``scope`` (one id, ``"*"``
+  allowed) or ``scope_ids`` (a list of ids or ``"*"``). When neither is given
+  and the operator never pinned ``CORTEX_SCOPE`` / the sidecar ``scope``, the
+  request carries **no** scope field at all: the server searches every scope
+  the API key may read (fail-closed inside the server, never widened here).
+  Pinning a concrete scope keeps the exact old single-scope read.
+* **Writes** — ``record`` / ``assert`` / ``forget`` / ``watch`` stay strictly
+  single-scope (default ``private``); a wildcard or a scope list is rejected
+  locally with ``invalid_request`` before any HTTP call.
+* Zero new environment variables and zero third-party dependencies.
 
 Errors carry the **structured server code**. When an HTTP error body is the
 Cortex envelope ``{"success": false, "error": "…", "code": "…"}`` the raised
@@ -75,6 +91,7 @@ __all__ = [
     "CortexClient",
     "DEFAULT_URL",
     "CLIENT_VERSION",
+    "ALL_SCOPES_WILDCARD",
     "LOOPBACK_HOSTS",
     "is_loopback_url",
     "format_tier_advice",
@@ -83,6 +100,8 @@ __all__ = [
 CLIENT_VERSION = "2.0.0"
 DEFAULT_URL = "http://127.0.0.1:8787"
 DEFAULT_SCOPE = "private"
+#: Read-side wildcard: search every scope the caller is authorized to read.
+ALL_SCOPES_WILDCARD = "*"
 DEFAULT_TIMEOUT_S = 5.0
 MIN_TIMEOUT_S = 0.1
 
@@ -149,6 +168,56 @@ class CortexError(RuntimeError):
 
 def _clean(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _normalize_scope_ids(value: Any) -> Any:
+    """Normalize a read-side scope list to ``"*"`` or a deduped ``list[str]``.
+
+    ``None`` means "not supplied" (distinct from an empty list, which is an
+    explicit contract violation — ``400 invalid_request``, doc 20 §2 R1).
+    A comma-separated string is accepted so a CLI/query-string form forwards
+    unchanged; ``["*"]`` collapses to the wildcard, and a wildcard mixed with
+    concrete ids is rejected because it would make the request ambiguous.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw == ALL_SCOPES_WILDCARD:
+            return ALL_SCOPES_WILDCARD
+        parts = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        parts = []
+        for item in value:
+            if not isinstance(item, str):
+                raise CortexError(
+                    "scope_ids must be a list of scope id strings or '*'",
+                    code="invalid_request",
+                )
+            text = item.strip()
+            if text:
+                parts.append(text)
+    else:
+        raise CortexError(
+            "scope_ids must be a list of scope id strings or '*'",
+            code="invalid_request",
+        )
+    if not parts:
+        raise CortexError("scope_ids must not be empty", code="invalid_request")
+    if ALL_SCOPES_WILDCARD in parts:
+        if len(parts) > 1:
+            raise CortexError(
+                "scope_ids '*' cannot be combined with concrete scope ids",
+                code="invalid_request",
+            )
+        return ALL_SCOPES_WILDCARD
+    seen = set()
+    ordered: List[str] = []
+    for part in parts:
+        if part not in seen:
+            seen.add(part)
+            ordered.append(part)
+    return ordered
 
 
 def _structured_error(body: str) -> Tuple[str, str]:
@@ -221,6 +290,10 @@ class CortexConfig:
     url: str = DEFAULT_URL
     api_key: str = ""
     scope: str = DEFAULT_SCOPE
+    #: True when the operator explicitly pinned ``scope`` (override, env or
+    #: sidecar) to a non-wildcard value. Unpinned reads search every authorized
+    #: scope; writes still default to ``scope``/``DEFAULT_SCOPE``.
+    scope_pinned: bool = False
     timeout_s: float = DEFAULT_TIMEOUT_S
     #: True when the operator set ``CORTEX_TIMEOUT_S`` / sidecar ``timeout_s``.
     timeout_explicit: bool = False
@@ -261,12 +334,17 @@ class CortexConfig:
 
         key = _clean(api_key) if api_key is not None else _clean(environ.get("CORTEX_API_KEY"))
 
-        resolved_scope = (
-            scope
+        # A scope only counts as "pinned" when the operator named it; the
+        # built-in default keeps recall unpinned (full authorized scope) while
+        # writes still land in DEFAULT_SCOPE. An explicit "*" is a wildcard
+        # pin, i.e. still not a single concrete read scope.
+        explicit_scope = (
+            _clean(scope)
             or _clean(environ.get("CORTEX_SCOPE"))
             or _clean(side.get("scope"))
-            or DEFAULT_SCOPE
         )
+        resolved_scope = explicit_scope or DEFAULT_SCOPE
+        scope_pinned = bool(explicit_scope) and explicit_scope != ALL_SCOPES_WILDCARD
 
         timeout_raw = _clean(environ.get("CORTEX_TIMEOUT_S")) or _clean(side.get("timeout_s"))
         timeout_explicit = False
@@ -307,6 +385,7 @@ class CortexConfig:
             url=base,
             api_key=key,
             scope=resolved_scope,
+            scope_pinned=scope_pinned,
             timeout_s=timeout_s,
             timeout_explicit=timeout_explicit,
             cli=cli_path,
@@ -355,7 +434,7 @@ class CortexClient:
     a parity view of MCP::
 
         POST /v1/record   recorder evidence
-        POST /v1/recall   evidence-first, fenced recall
+        POST /v1/recall   evidence-first, fenced recall (one scope, a subset, or all)
         POST /v1/assert   assert a belief
         POST /v1/forget   retract + tombstone
         GET  /v1/watch    local recall-time change deltas
@@ -387,9 +466,42 @@ class CortexClient:
     def scope(self) -> str:
         return self._config.scope
 
+    @property
+    def scope_pinned(self) -> bool:
+        """True when the operator pinned recall to one concrete scope."""
+        return bool(self._config.scope_pinned)
+
     def available(self) -> bool:
         """Local configuration check only — never touches the network."""
         return self._config.usable_url or bool(self._config.cli)
+
+    # -- scope resolution ----------------------------------------------------
+
+    def _write_scope(self, scope: Any) -> str:
+        """Resolve the single concrete scope for a mutation.
+
+        Writes never fan out: a wildcard (``"*"``) or a scope list is rejected
+        locally with ``invalid_request`` so the contract fails closed before a
+        request is sent (doc 20 §2 R5). Omitting ``scope`` keeps the existing
+        single-scope default (``scope`` → ``DEFAULT_SCOPE``).
+        """
+        if scope is not None and not isinstance(scope, str):
+            raise CortexError(
+                'writes take exactly one concrete scope; "*" and scope lists are read-only',
+                code="invalid_request",
+            )
+        requested = _clean(scope)
+        if requested:
+            if requested == ALL_SCOPES_WILDCARD:
+                raise CortexError(
+                    'writes require one concrete scope; "*" is a read-only wildcard',
+                    code="invalid_request",
+                )
+            return requested
+        configured = _clean(self._config.scope)
+        if not configured or configured == ALL_SCOPES_WILDCARD:
+            return DEFAULT_SCOPE
+        return configured
 
     # -- operations ----------------------------------------------------------
 
@@ -411,7 +523,7 @@ class CortexClient:
             "source_class": source_class,
             "source_uri": source_uri or "hermes://transcript",
             "recorded_by": recorded_by,
-            "scope": scope or self._config.scope,
+            "scope": self._write_scope(scope),
         }
         if idempotency_key:
             payload["idempotency_key"] = idempotency_key
@@ -429,11 +541,23 @@ class CortexClient:
         max_tokens: int = 2000,
         min_standing: str = "proposed",
         scope: Optional[str] = None,
+        scope_ids: Any = None,
         as_of: str = "",
         include_history: bool = False,
         use_decomposer: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Evidence-first recall.
+        """Evidence-first recall across one scope, a subset, or all of them.
+
+        Scope precedence (doc 20 §2 R1/R3):
+
+        1. ``scope_ids`` — a non-empty list of concrete scope ids or ``"*"``;
+           an empty list or a wildcard mixed with concrete ids raises
+           ``invalid_request`` locally. Sent as ``"scopeIds"`` (no ``"scope"``).
+        2. ``scope`` — one concrete id or ``"*"``; sent as ``"scope"``.
+        3. An operator-pinned ``scope`` (env/sidecar/override) — sent as
+           ``"scope"`` so a pinned profile keeps the exact old behaviour.
+        4. Otherwise **no scope field is sent**: the server searches every
+           scope the caller is authorized to read (clipped by the API key).
 
         ``use_decomposer`` is only sent when the caller states it: ``False``
         forces the fast single-pass path (ambient prefetch), ``True`` forces
@@ -445,9 +569,26 @@ class CortexClient:
             "k": max(1, int(k)),
             "max_tokens": max(1, int(max_tokens)),
             "min_standing": min_standing,
-            "scope": scope or self._config.scope,
             "include_history": bool(include_history),
         }
+        requested_scope = _clean(scope) if isinstance(scope, str) else scope
+        if requested_scope is not None and not isinstance(requested_scope, str):
+            raise CortexError(
+                "scope must be one scope id string ('*' allowed)", code="invalid_request"
+            )
+        requested_scope = requested_scope or ""
+        normalized_ids = _normalize_scope_ids(scope_ids)
+        if normalized_ids is not None and requested_scope not in {"", ALL_SCOPES_WILDCARD}:
+            raise CortexError(
+                "recall takes either one scope or a scope list, not both",
+                code="invalid_request",
+            )
+        if normalized_ids is not None:
+            payload["scopeIds"] = normalized_ids
+        elif requested_scope:
+            payload["scope"] = requested_scope
+        elif self._config.scope_pinned:
+            payload["scope"] = self._config.scope
         if as_of:
             payload["as_of"] = as_of
         if use_decomposer is not None:
@@ -472,7 +613,7 @@ class CortexClient:
             "content": content,
             "kind": kind,
             "operation": operation,
-            "scope": scope or self._config.scope,
+            "scope": self._write_scope(scope),
             "derived_from": list(derived_from or []),
             "quotes": list(quotes or []),
         }
@@ -500,7 +641,7 @@ class CortexClient:
             raise CortexError("forget requires evidence_id, belief_id or value", code="invalid_request")
         payload: Dict[str, Any] = {
             "reason": reason,
-            "scope": scope or self._config.scope,
+            "scope": self._write_scope(scope),
             "crypto_shred": bool(crypto_shred),
         }
         if evidence_id:
@@ -512,7 +653,8 @@ class CortexClient:
         return self._call("forget", "POST", self.ROUTE_FORGET, payload)
 
     def watch(self, *, since_seq: Optional[int] = None, scope: Optional[str] = None) -> Dict[str, Any]:
-        query: Dict[str, str] = {"scope": scope or self._config.scope}
+        # Watch is recall-time *governance* deltas: strictly single-scope.
+        query: Dict[str, str] = {"scope": self._write_scope(scope)}
         if since_seq is not None:
             query["since_seq"] = str(int(since_seq))
         path = f"{self.ROUTE_WATCH}?{urllib.parse.urlencode(query)}"

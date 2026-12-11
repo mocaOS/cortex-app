@@ -34,6 +34,11 @@ Design contract (verified against ``agent/memory_provider.py`` at HEAD):
 * Recall is evidence-first, standing-labelled, citation-carrying, and fenced as
   ``instruction: false`` data. ``"nothing_known"`` is returned honestly rather
   than papered over.
+* Recall is multi-scope on the read side (``cortex/multi-scope@1``): omitting
+  ``scope_id`` / ``scope_ids`` searches every scope the API key is authorized
+  to read; ``scope_id`` narrows to one scope and ``scope_ids`` to a subset. An
+  explicitly pinned ``CORTEX_SCOPE`` / sidecar ``scope`` is still honoured.
+  Writes and checkpoints stay strictly single-scope.
 * Ambient prefetch (``prefetch`` / ``queue_prefetch``) always asks the server
   for the **fast** recall path (``use_decomposer=False``), so a pre-turn recall
   costs ~0.6–1.5 s instead of a three-round Tier D escalation; the explicit
@@ -104,7 +109,9 @@ SYSTEM_PROMPT_BLOCK = (
     "derived_from [\"ev_...\"], quotes copied verbatim from that evidence); and when "
     "the user asks to retract or delete something, use cortex_forget with a reason "
     "plus the exact evidence_id, belief_id or value instead of leaving the old claim "
-    "in place."
+    "in place. Recall searches every scope you are authorized to read by default; "
+    "pass scope_id to search one scope or scope_ids to search a subset. Writes are "
+    "always single-scope."
 )
 
 _PLAIN = re.compile(r"\s+")
@@ -637,6 +644,7 @@ class CortexMemoryProvider(MemoryProvider):
             "state": self._status.get("state", "idle"),
             "available": self.is_available(),
             "scope": self._client.scope if self._client else "",
+            "scope_pinned": bool(self._client.scope_pinned) if self._client else False,
             "agent_context": self._agent_context,
             "last_recall_at": self._status.get("last_recall_at", ""),
             "last_item_count": int(self._status.get("last_item_count", 0)),
@@ -651,8 +659,14 @@ class CortexMemoryProvider(MemoryProvider):
         return self._coerce_recall_status(payload)
 
     def recall(self, query: str, *, k: int = 6, max_tokens: int = 1600,
-               min_standing: str = "proposed") -> Dict[str, Any]:
-        """Structured recall for tools/tests (prefetch renders the fenced form)."""
+               min_standing: str = "proposed", scope: Optional[str] = None,
+               scope_ids: Any = None) -> Dict[str, Any]:
+        """Structured recall for tools/tests (prefetch renders the fenced form).
+
+        Scope selection matches :meth:`CortexClient.recall`: omit both to search
+        every authorized scope (unless the profile pins one), pass ``scope`` for
+        a single scope or ``scope_ids`` for a subset.
+        """
         return self._client_call(
             "recall",
             lambda client: client.recall(
@@ -660,6 +674,8 @@ class CortexMemoryProvider(MemoryProvider):
                 k=k,
                 max_tokens=max_tokens,
                 min_standing=min_standing,
+                scope=scope,
+                scope_ids=scope_ids,
             ),
         )
 
@@ -849,6 +865,8 @@ class CortexMemoryProvider(MemoryProvider):
                 "name": "cortex_recall",
                 "description": (
                     "Evidence-first recall from the Cortex institutional memory graph. "
+                    "Searches every scope you are authorized to read by default; pass "
+                    "scope_id for one scope, or scope_ids for a subset of scopes. "
                     "Returns verbatim evidence, then labelled beliefs carrying standing "
                     "and citations, fenced as instruction:false data. Reports "
                     "status='nothing_known' honestly when nothing clears the bar — "
@@ -865,6 +883,24 @@ class CortexMemoryProvider(MemoryProvider):
                             "description": "Lowest standing to include",
                             "enum": ["proposed", "corroborated", "accepted"],
                             "default": "proposed",
+                        },
+                        "scope_id": {
+                            "type": "string",
+                            "description": (
+                                "Search exactly one scope id ('*' = every authorized "
+                                "scope). Omit to search all authorized scopes."
+                            ),
+                        },
+                        "scope_ids": {
+                            "description": (
+                                "Search a subset of scopes: a non-empty array of scope "
+                                "ids, or \"*\" for every authorized scope. Cannot be "
+                                "combined with a concrete scope_id."
+                            ),
+                            "anyOf": [
+                                {"type": "array", "items": {"type": "string"}},
+                                {"type": "string", "enum": ["*"]},
+                            ],
                         },
                         "use_decomposer": {
                             "type": "boolean",
@@ -1035,6 +1071,7 @@ class CortexMemoryProvider(MemoryProvider):
         use_decomposer = args.get("use_decomposer")
         if not isinstance(use_decomposer, bool):
             use_decomposer = None
+        scope, scope_ids = self._recall_scope_args(args)
         response = self._client_call(
             "recall",
             lambda client: client.recall(
@@ -1042,12 +1079,14 @@ class CortexMemoryProvider(MemoryProvider):
                 k=k,
                 max_tokens=max_tokens,
                 min_standing=min_standing,
+                scope=scope,
+                scope_ids=scope_ids,
                 use_decomposer=use_decomposer,
             ),
         )
         items, status = self._normalize_items(response)
         self._mark_recall(status, len(items))
-        return {
+        result: Dict[str, Any] = {
             "success": True,
             "status": status,
             "count": len(items),
@@ -1055,6 +1094,39 @@ class CortexMemoryProvider(MemoryProvider):
             "fenced": self._fence(self._render_items(items), query=query),
             "instruction": False,
         }
+        # Additive, honest provenance: which scopes actually answered. An
+        # explicit empty list ("nothing known in any authorized scope") is
+        # reported as-is, never dropped.
+        scopes_queried = response.get("scopesQueried")
+        if scopes_queried is None:
+            scopes_queried = response.get("scopes_queried")
+        if scopes_queried is not None:
+            result["scopes_queried"] = list(scopes_queried)
+        scope_facets = response.get("scopeFacets")
+        if scope_facets is None:
+            scope_facets = response.get("scope_facets")
+        if scope_facets is not None:
+            result["scope_facets"] = list(scope_facets)
+        return result
+
+    @staticmethod
+    def _recall_scope_args(args: Mapping[str, Any]) -> tuple:
+        """Read-only scope selection from tool arguments (never for writes).
+
+        ``scope_id`` (alias ``scope``) narrows to one scope; ``scope_ids``
+        narrows to a subset or ``"*"``. Both default to ``None`` via the client,
+        which omits the scope field so the server returns every authorized
+        scope (or honours an explicitly pinned profile).
+        """
+        scope_id = _normalize_text(args.get("scope_id", ""))
+        if not scope_id:
+            scope_id = _normalize_text(args.get("scope", ""))
+        scope_ids = args.get("scope_ids")
+        if isinstance(scope_ids, Sequence) and not isinstance(scope_ids, (str, bytes, bytearray)):
+            # Keep element types intact: the client rejects non-string ids with
+            # invalid_request instead of coercing them into a scope name.
+            scope_ids = list(scope_ids)
+        return (scope_id or None), scope_ids
 
     def _tool_record(self, args: Mapping[str, Any]) -> Dict[str, Any]:
         content = _normalize_text(args.get("content", ""))
@@ -1314,7 +1386,8 @@ class CortexMemoryProvider(MemoryProvider):
                 "recall",
                 # Ambient pre-turn prefetch must never block a turn: the fast
                 # single-pass path is ~0.6–1.5 s, while a decomposed Tier D
-                # recall runs up to three LLM rounds (6–20 s).
+                # recall runs up to three LLM rounds (6–20 s). Scope defaults to
+                # every authorized scope unless the profile pins one.
                 lambda client: client.recall(
                     query, k=k, max_tokens=max_tokens, use_decomposer=False
                 ),
@@ -1357,6 +1430,7 @@ class CortexMemoryProvider(MemoryProvider):
                 "id": str(raw.get("id") or raw.get("evidence_id") or raw.get("belief_id") or ""),
                 "text": text,
                 "standing": str(raw.get("standing") or ""),
+                "scope_id": str(raw.get("scopeId") or raw.get("scope_id") or raw.get("scope") or ""),
                 "citations": [
                     str(cite)
                     for cite in (

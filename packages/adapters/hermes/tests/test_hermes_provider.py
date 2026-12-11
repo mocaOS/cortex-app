@@ -1913,10 +1913,13 @@ class TestCli(ProviderTestBase):
         self.assertEqual(0, code)
         self.assertEqual("ok", payload["status"])
         self.assertEqual(2, payload["count"])
+        self.assertEqual("*", payload["scope"])
         body = self.state.ops("/v1/recall")[0]["body"]
         self.assertEqual(2, body["k"])
         self.assertEqual("release train", body["query"])
-        self.assertEqual("private", body["scope"])
+        # Multi-scope default: all authorized scopes, never one implicit scope.
+        self.assertEqual("*", body["scopeIds"])
+        self.assertNotIn("scope", body)
 
         human_code, human_out = _run_cli(self._argv("recall", "release train"))
         self.assertEqual(0, human_code)
