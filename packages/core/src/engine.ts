@@ -7671,9 +7671,12 @@ export class CortexEngine {
         `SELECT el.entity_id AS entity_id, el.subject_id AS subject_id
            FROM entity_links el
            JOIN entities e ON e.id = el.entity_id AND e.scope_id = el.scope_id
+           JOIN evidence ev ON ev.id = el.subject_id AND ev.scope_id = el.scope_id
           WHERE el.scope_id = ?
             AND el.subject_type = 'evidence'
             AND e.kind != 'auto'
+            AND ev.integrity != 'untrusted_external'
+            AND ev.status = 'active'
             AND el.entity_id IN (${allowedPlaceholders})
           ORDER BY el.entity_id ASC, el.subject_id ASC
           LIMIT ${BRIDGE_ENTITY_LINK_LIMIT}`,
@@ -10225,8 +10228,8 @@ export class CortexEngine {
     const k = Math.max(1, response.stats.k ?? request.k ?? 8);
     const verificationStartedAt = this.nowFn();
     try {
-      // Counted before the await so the call is counted on every exit path,
-      // including a throw: a verifier that fails is still a paid model call.
+      // Counted on every exit path, including a throwing verifier: a
+      // verification attempt is a paid model call whether it answers or fails.
       const order = await this.queryDecomposer.verifyOrder(request.query, verifyPassages);
       if (order.length === verifyIds.length) {
         const baseRankById = new Map<string, number>();
@@ -17874,7 +17877,9 @@ export class CortexEngine {
       fastEvidenceOnly &&
       isDeclarativeStatement(query) &&
       decomposition.kind === "simple" &&
-      !this.isGlobalQuery(query)
+      !this.isGlobalQuery(query) &&
+      !hasRelativeBridgeClause(query) &&
+      !hasPossessiveOrChainedBridge(query)
     ) {
       try {
         const verificationCandidates: RecallItem[] = [];

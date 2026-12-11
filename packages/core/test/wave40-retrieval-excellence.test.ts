@@ -115,6 +115,7 @@ function seedRawEvidence(
   fixture: Fixture,
   evidenceId: string,
   integrity: "verified_internal" | "untrusted_external" = "verified_internal",
+  status: "active" | "retracted" = "active",
 ): void {
   rawSeq += 1;
   fixture.engine.writeGateway.run(
@@ -122,7 +123,7 @@ function seedRawEvidence(
        (id, scope_id, content_hash, content, source_uri, source_class,
         recorded_by, asserted_by, retrieved_at, recorded_at, status, integrity,
         embedder_id, dim, crypto_shred, signature, seq)
-     VALUES (?, ?, ?, ?, ?, 'test', ?, ?, ?, ?, 'active', ?, 'test-embedder', 2, 0, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, 'test', ?, ?, ?, ?, ?, ?, 'test-embedder', 2, 0, ?, ?)`,
     [
       evidenceId,
       fixture.scopeId,
@@ -133,6 +134,7 @@ function seedRawEvidence(
       fixture.human.principalId,
       NOW,
       NOW,
+      status,
       integrity,
       `sig-${evidenceId}`,
       10_000_000 + rawSeq,
@@ -380,6 +382,56 @@ describe("Wave 40C-1b: PathRAG entity_links evidence", () => {
     }
   });
 
+  test("thousands of untrusted/retracted links never consume the row budget (P1-1)", async () => {
+    const fixture = setup("scope:w40-row-budget");
+    try {
+      addEntity(fixture, "ent_aaa_hub", "AAA Hub", "Person");
+      addEntity(fixture, "ent_zzz_rare", "ZZZ Rare", "Person");
+      const trustedHub: string[] = [];
+      for (let index = 0; index < 3; index += 1) {
+        const id = await record(fixture, `ev-w40-budget-hub-trusted-${index}`, `Trusted ${index}.`);
+        trustedHub.push(id);
+        linkEvidence(fixture, id, "ent_aaa_hub");
+      }
+      // 4,001 non-countable links: untrusted and retracted pages must not enter
+      // the row-fetch query, or they consume the entire 4,000-row LIMIT and
+      // starve the rare entity sorting after the hub.
+      for (let index = 0; index < 2_001; index += 1) {
+        const id = `ev-w40-budget-hub-untrusted-${index}`;
+        seedRawEvidence(fixture, id, "untrusted_external", "active");
+        linkEvidence(fixture, id, "ent_aaa_hub");
+      }
+      for (let index = 0; index < 2_000; index += 1) {
+        const id = `ev-w40-budget-hub-retracted-${index}`;
+        seedRawEvidence(fixture, id, "verified_internal", "retracted");
+        linkEvidence(fixture, id, "ent_aaa_hub");
+      }
+      const rareA = await record(fixture, "ev-w40-budget-rare-a", "Rare A.");
+      const rareB = await record(fixture, "ev-w40-budget-rare-b", "Rare B.");
+      linkEvidence(fixture, rareA, "ent_zzz_rare");
+      linkEvidence(fixture, rareB, "ent_zzz_rare");
+
+      const rows = bridgeProbe(fixture).collectEntityLinkEvidence(
+        fixture.scopeId,
+        ["ent_aaa_hub", "ent_zzz_rare"],
+        8,
+      );
+      const hubRows = rows
+        .filter((row) => row.entityId === "ent_aaa_hub")
+        .map((row) => row.evidenceId)
+        .sort();
+      expect(hubRows).toEqual([...trustedHub].sort());
+      expect(
+        rows
+          .filter((row) => row.entityId === "ent_zzz_rare")
+          .map((row) => row.evidenceId)
+          .sort(),
+      ).toEqual([rareA, rareB].sort());
+    } finally {
+      fixture.engine.close();
+    }
+  });
+
   test("untrusted links never inflate a rare entity past the hub ceiling (P2-9)", async () => {
     const fixture = setup("scope:w40-untrusted-inflate");
     try {
@@ -447,7 +499,7 @@ describe("Wave 40C-2: decomposeQuery structural fixes", () => {
       "Who composed the opera that the collector who bought the villa commissioned?",
     );
     expect(decomposition.kind).toBe("nested_multihop");
-    expect(decomposition.subQueries.length).toBeGreaterThanOrEqual(2);
+    expect(decomposition.subQueries.length).toBe(3);
     const joined = decomposition.subQueries.join("\n").toLowerCase();
     expect(joined).toContain("collector");
     expect(joined).toContain("opera");
@@ -458,10 +510,36 @@ describe("Wave 40C-2: decomposeQuery structural fixes", () => {
       "Who directed the film that the studio's founder produced?",
     );
     expect(decomposition.kind).toBe("nested_multihop");
-    expect(decomposition.subQueries.length).toBeGreaterThanOrEqual(2);
+    expect(decomposition.subQueries.length).toBe(2);
     const joined = decomposition.subQueries.join("\n").toLowerCase();
     expect(joined).toContain("directed");
     expect(joined).toContain("studio");
+  });
+
+  test("anchored `that` chains with a sentence-initial `who` stay nested", () => {
+    for (const [query, tokens] of [
+      ["Who directed the film that Verri scored?", ["directed", "verri"]],
+      ["Who founded the company that Bezos backed?", ["founded", "bezos"]],
+      ["Who wrote the opera that Verdi revised?", ["wrote", "verdi"]],
+    ] as const) {
+      const decomposition = decomposeQuery(query);
+      expect(decomposition.kind).toBe("nested_multihop");
+      expect(decomposition.subQueries.length).toBe(2);
+      const joined = decomposition.subQueries.join("\n").toLowerCase();
+      for (const token of tokens) expect(joined).toContain(token);
+    }
+  });
+
+  test("a plain `that` clause with no second hop stays simple", () => {
+    for (const query of [
+      "Is it true that the report was retracted?",
+      "What does it mean that the board approved the budget?",
+    ]) {
+      expect(decomposeQuery(query).kind).toBe("simple");
+    }
+    // A bare single-clause "Who …?" never reaches the strong-marker check:
+    // `splitNestedPieces` returns one piece.
+    expect(decomposeQuery("Who founded Acme?").kind).toBe("simple");
   });
 
   test("how-do … differ is a comparison with BOTH arms", () => {
