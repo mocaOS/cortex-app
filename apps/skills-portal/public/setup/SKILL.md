@@ -1,7 +1,7 @@
 ---
 name: setup
 version: "2.0.0"
-description: Use this skill to install Cortex in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, thirteen zero-dependency built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → unified Tier D LLM graph with wire-level enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.
+description: Use this skill to install Cortex in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the cortex service install|status|uninstall systemd user unit with CORTEX_HOST/CORTEX_PORT and the single-writer offline-import rule, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, thirteen zero-dependency built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → unified Tier D LLM graph with wire-level enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.
 category: core
 status: active
 license: Apache-2.0
@@ -150,6 +150,56 @@ Set `CORTEX_API_KEY` before binding to anything other than loopback. The daemon'
 bridges 12 core tools plus 9 operator/read tools (sources, pages, compiled skills, ontology,
 conflicts, entity timeline, evidence, deletion certificates, prune); the canonical eight-tool
 server is separate — see `/mcp/SKILL.md`.
+
+`serve` honours `CORTEX_HOST` and `CORTEX_PORT` (both already in `.env.example`) when
+`--host` / `--port` are omitted; a flag wins. An occupied port fails with a clear
+`EADDRINUSE` message naming the host and port.
+
+### Keep it running — `cortex service`
+
+```bash
+cortex service install     # ~/.config/systemd/user/cortex.service, systemctl --user enable --now
+cortex service status      # unit state + the GET /health snapshot
+cortex service uninstall   # stop, disable, remove the unit
+```
+
+`install` writes a systemd **user** unit whose `ExecStart` uses an **absolute** interpreter
+path (`process.execPath`) and the resolved `cortex` binary — a unit never sources your shell
+profile, so `node`/`bun` on `PATH` is not enough. It also sets
+`Environment="PATH=<interpreter dir>:/usr/local/bin:/usr/bin:/bin"`, reads optional
+non-secret settings from `EnvironmentFile=-%h/.config/cortex/cortex.env` (the `-` tolerates a
+missing file), uses `Restart=on-failure`, and is `WantedBy=default.target`. Runtime paths are
+validated at install time; without a user bus (container, SSH without `systemd --user`) it
+prints the manual `systemctl --user` commands instead of claiming it started.
+
+Put the bind and model roles in `~/.config/cortex/cortex.env` (mode `0600`, secrets included)
+so the unit, a manual `cortex serve` and an offline import all see one configuration:
+
+```bash
+# ~/.config/cortex/cortex.env
+CORTEX_HOST=127.0.0.1
+CORTEX_PORT=8787
+CORTEX_LLM_BASE_URL=http://127.0.0.1:4000/v1
+CORTEX_EMBEDDING_MODEL=Qwen/Qwen3-VL-Embedding-2B
+```
+
+### One writer per SQLite file
+
+The daemon is the only writer of its database. Stop it before any offline command that
+mutates the same file — an `import-v1`, a prune, a CLI backfill — and start it after:
+
+```bash
+systemctl --user stop cortex.service
+cortex import-v1 ~/backups/cortex-v1-export.zip --scope scope:team:docs \
+  --env-file ~/.config/cortex/cortex.env     # fail-closed embedder guard, streaming + resumable
+systemctl --user start cortex.service
+```
+
+`GET /health` stays readable while the daemon runs because it is a pure read-only probe
+(no usage write, no WAL write lock), but a concurrent writer is still `database is locked`
+waiting to happen. When the import and the daemon disagree about the embedding model, the
+import fails closed with `v1_import.embedder_mismatch`; `--env-file` is the remedy and
+`--allow-default-embedder` is the explicit opt-in.
 
 ## Cold start — the first sixty seconds, in order
 

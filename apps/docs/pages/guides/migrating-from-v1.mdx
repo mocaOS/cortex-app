@@ -1,6 +1,6 @@
 ---
 title: Migrating from v1
-description: Import a Cortex v1 library losslessly — record mapping, collections-to-scopes mapping and multi-scope recall, embeddings, guards, the operator runbook and what v1 never exported.
+description: Import a Cortex v1 library losslessly — streaming batched checkpointed import-v1, stopping the daemon for a single writer, --env-file and the fail-closed embedder guard, record mapping, collections-to-scopes mapping and multi-scope recall, guards, the operator runbook and what v1 never exported.
 ---
 
 Cortex keeps the mental model of v1 — collections, documents, chunks,
@@ -197,10 +197,71 @@ Implemented flags:
 
 | Flag | Behaviour |
 | --- | --- |
-| `--dry-run` | Plan and report: counts, mapping, warnings, sample rows. No writes |
+| `--dry-run` | Plan and report: counts, mapping, warnings, sample rows. No writes. Counts come from streaming the archive, not from materialising every record in memory |
 | `--include-collections` | Accepted; currently a no-op — the import writes the whole archive into the target `--scope` and does not create one v2 scope per v1 collection |
 | `--scope <id>` / `--dir` / `--db` | Target scope and data directory |
+| `--env-file <path>` | Load the embedder environment (`CORTEX_EMBEDDING_*`, the shared `CORTEX_LLM_*` pair) from a file before the import, so the offline CLI embeds in the same space as the daemon. A CLI flag only — it adds zero new `CORTEX_*` variables |
+| `--allow-default-embedder` | Explicit opt-in to the zero-config hash fallback when the archive or the target scope declares a real embedding model (see the fail-closed guard below) |
 | `--json` | Machine-readable summary |
+
+### Stop the daemon first — one writer per SQLite file
+
+An offline import writes the same `cortex.db` the daemon holds open. SQLite WAL
+allows many readers and exactly one writer, so stop any `cortex serve` process
+against that database before importing (or calling `prune`, a CLI backfill, or
+any other mutating offline command), then start it again:
+
+```bash
+systemctl --user stop cortex.service
+cortex import-v1 /backups/cortex-v1-export.zip --scope team:docs --env-file ~/.config/cortex/cortex.env
+systemctl --user start cortex.service
+```
+
+`import-v1` prints the active DB path, embedder id and dimension, and tier, and
+warns when a reachable daemon may be writing the same file. `GET /health` stays
+readable throughout because it is a pure read-only probe, but readability is not
+permission to write concurrently.
+
+### Streaming, batched and resumable
+
+The importer is built for libraries that do not fit comfortably in RAM:
+
+- **Streaming reader.** `manifest.json` and every NDJSON section are read from
+  the ZIP central directory and inflated one entry at a time, line by line.
+  Unused v1 `embedding` float arrays are dropped on parse unless the run keeps
+  them, so a multi-megabyte archive does not become a multi-gigabyte heap.
+- **Compact provenance.** A raw NDJSON stream is never stored as evidence
+  plaintext. Each stream records one compact provenance entry carrying its
+  `sha256`, `bytes`, `records` and `fileName`.
+- **Batched phases.** Phases run in order — documents, chunks, entities,
+  relationships, communities, retired — in bounded 500-row transaction batches,
+  with scope-degree recomputation deferred once to the end of the relations
+  phase.
+- **Checkpointed resume.** Progress is persisted per batch in
+  `import_checkpoints` (`import_id`, `scope_id`, `phase`, `cursor`, `rows_done`,
+  `updated_at`), so re-running the same command after an interruption resumes
+  from the last completed cursor instead of redoing finished work. Re-running a
+  finished archive stays idempotent (`already_imported: true`, no writes).
+
+### Fail-closed embedder guard
+
+Vectors are never mixed across spaces. Before writing anything, `import-v1`
+reads both `manifest.embedding_model` and `manifest.embedding_dimension` from the
+archive **and** inspects the vectors already present in the target scope. When
+either declares a non-hash embedding model or dimension and the active embedder
+is the default zero-config hash fallback (`cortex-ngram-hash-v2@256`), the import
+fails closed with `v1_import.embedder_mismatch` and names the fix:
+
+- pass `--env-file <path>` pointing at the same `CORTEX_EMBEDDING_*`
+  configuration the daemon uses, or export a matching `CORTEX_EMBEDDING_MODEL`
+  (and dimension) in the environment; or
+- pass `--allow-default-embedder` to accept the hash fallback deliberately, for
+  a scratch or comparison import; or
+- re-run with `--dry-run`, which reports the mismatch without writing.
+
+The guard exists because a hash-embedded import against a 768-d v1 corpus
+produces a dense arm that silently cannot answer the questions the archive was
+imported for. A hard stop with a named remedy beats a quiet quality loss.
 
 ## Record mapping
 
@@ -279,6 +340,18 @@ the 256-d n-gram space. Import re-embeds by default and stamps the new
 `embedder_id`. If you keep v1 vectors instead, the import is refused with an
 explicit dimension message rather than comparing incompatible vectors.
 
+The refusal is fail-closed in both directions. A manifest that declares a real
+embedding model — or a target scope that already holds vectors from one — is
+compared against the embedder the import will actually use. If that is the
+zero-config hash fallback (`cortex-ngram-hash-v2@256`), the import stops with
+`v1_import.embedder_mismatch` until you pass `--env-file <path>` with the
+daemon's `CORTEX_EMBEDDING_*` configuration, or opt in explicitly with
+`--allow-default-embedder`. `--dry-run` reports the same mismatch without
+writing.
+
+A later upgrade stays a backfill: changing the embedder is `POST /v1/reembed`,
+never a re-upload, and the v2 side never compares two spaces.
+
 ## Operator runbook
 
 ```bash
@@ -286,23 +359,30 @@ explicit dimension message rather than comparing incompatible vectors.
 docker compose -f cortex-v1.yml stop backend
 cp cortex-v1-export.zip /backups/
 
-# 1. plan — no writes
-cortex import-v1 /backups/cortex-v1-export.zip --scope team:scratch --dry-run --json > plan.json
+# 1. stop the v2 daemon so the import is the only writer on this SQLite file
+systemctl --user stop cortex.service     # or: pkill -f "cortex serve"
 
-# 2. import into a scratch scope
-cortex import-v1 /backups/cortex-v1-export.zip --scope team:scratch
+# 2. plan — no writes
+cortex import-v1 /backups/cortex-v1-export.zip --scope team:scratch --dry-run \
+  --env-file ~/.config/cortex/cortex.env --json > plan.json
 
-# 3. acceptance on the scratch scope
+# 3. import into a scratch scope (streaming, batched, resumable)
+cortex import-v1 /backups/cortex-v1-export.zip --scope team:scratch \
+  --env-file ~/.config/cortex/cortex.env
+
+# 4. acceptance on the scratch scope
 cortex recall "an exact phrase from a known chunk" --scope team:scratch --k 5
-cortex graph --scope team:scratch
+cortex graph --entity ent_known --depth 2 --scope team:scratch
 cortex verify --scope team:scratch
 
-# 4. promote — re-import into the real scope (idempotent)
-cortex import-v1 /backups/cortex-v1-export.zip --scope team:docs
+# 5. promote — re-import into the real scope (idempotent)
+cortex import-v1 /backups/cortex-v1-export.zip --scope team:docs \
+  --env-file ~/.config/cortex/cortex.env
 
-# 5. verify and cut over
+# 6. verify, restart the daemon and cut over
 cortex verify --scope team:docs
 cortex export-md ./v2-export-$(date -u +%F)
+systemctl --user start cortex.service
 ```
 
 The acceptance questions are exact: a phrase you know is in the archive must
@@ -338,7 +418,9 @@ evidence at Tier 2, or left missing.
 | Duplicate v1 ids | First wins, warning names the duplicate |
 | Archive traversal entry | Refused before writes |
 | Dimension mismatch with keep-vectors | Refused with an explicit message |
+| Archive or scope declares a real embedder, active embedder is the hash fallback | Fail closed: `v1_import.embedder_mismatch` with the `--env-file` / `CORTEX_EMBEDDING_*` remedy, unless `--allow-default-embedder` or `--dry-run` |
 | Re-run same archive | `already_imported: true`, no writes |
+| Interrupted mid-import | Re-run resumes from the last `import_checkpoints` cursor |
 
 For the normative mapping and the full phase order, see
 `docs/v2/07-MIGRATION-V1-TO-V2.md`. For the portable v2 export format, see

@@ -1,7 +1,7 @@
 ---
 name: hermes
 version: "2.0.0"
-description: Use this skill to install and operate the Cortex native MemoryProvider for Hermes — one-command `cortex install hermes` that honours `$HERMES_HOME`, correct plugin path and all six files, the `hermes cortex status|verify|recall|sync` CLI, fail-closed pre-compress checkpoint, fast ambient prefetch with a 20 s Tier D recall timeout, read-only key latching and curated-scope hygiene, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it over stdio or remote Streamable HTTP.
+description: Use this skill to install and operate the Cortex native MemoryProvider for Hermes — one-command `cortex install hermes` that honours `$HERMES_HOME`, correct plugin path and all six files, the `hermes cortex status|verify|recall|sync` CLI with structured transport/circuit diagnostics, fail-closed pre-compress checkpoint, HTTP-only bounded ambient prefetch with single-flight queueing, a per-instance 30s→60s→120s circuit breaker, a 20 s Tier D recall timeout, read-only key latching and curated-scope hygiene, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it over stdio or remote Streamable HTTP.
 category: harnesses
 status: active
 license: Apache-2.0
@@ -86,7 +86,9 @@ Precedence is explicit override → environment → `$HERMES_HOME/cortex.json` �
 `CORTEX_CLI` exist for slow or unusual installs. The local `cortex` CLI is used
 automatically as a fallback transport **only for loopback URLs** when HTTP is unreachable —
 disable it with `CORTEX_ALLOW_CLI=0` (a remote hub failure must never be answered from a
-stale local database).
+stale local database). Ambient `prefetch()` and `queue_prefetch()` opt out entirely
+(`allow_cli=False`), so a cold-start CLI subprocess never eats the prefetch budget; only
+explicit tools and writes keep the loopback fallback.
 
 Non-secret settings live in the provider-owned sidecar `$HERMES_HOME/cortex.json` (`url`,
 `scope`, `cli`, `timeout_s`, `read_only`, `sync_turns`, mode `0600`, atomic replace). Secrets live in
@@ -108,10 +110,24 @@ no `pip install`, no separate package — as soon as all six provider files are 
 
 | Command | What it does | Network |
 |---|---|---|
-| `hermes cortex status [--json] [--advice]` | Local configuration and availability probe: resolved `url`, `scope`, transport, provider state. `--advice` adds exactly one `GET /health` call and renders the three-light tier advice | offline unless `--advice` |
+| `hermes cortex status [--json] [--advice]` | Local configuration and availability probe: resolved `url`, `scope`, `transport`, `daemon_reachable`, `circuit_state`, `last_error`, provider state. `--advice` adds exactly one `GET /health` call and renders the three-light tier advice | offline unless `--advice` |
 | `hermes cortex verify [--query Q] [--json]` | `GET /health` plus a one-item recall probe on the read path; reports the server version, recall status and transport | yes |
 | `hermes cortex recall QUERY [--k N] [--max-tokens N] [--min-standing proposed\|corroborated\|accepted] [--json]` | Evidence-first recall rendered as fenced-free lines with standing and citations, or raw JSON | yes |
 | `hermes cortex sync [CONTENT] [--since-seq N] [--json]` | With `CONTENT`, records a note as `source_class="hermes_cli_sync"` evidence; without it, lists recall-time deltas since `--since-seq` | yes |
+
+`--json` answers for `status` and `recall` carry a stable diagnostics block, so a script
+can tell "daemon down" from "key wrong" without parsing prose:
+
+| Field | Meaning |
+|---|---|
+| `transport` | the transport that actually answered (`http`, or `cli` where the loopback fallback is allowed) |
+| `daemon_reachable` | `true` when the last HTTP attempt returned any response — including an HTTP error, which proves the daemon is up |
+| `circuit_state` | `closed` (sending), `open` (short-circuiting until `circuit_retry_in_s`), or `half_open` (one probe in flight) |
+| `circuit_open_until` / `circuit_retry_in_s` | when the breaker will probe again, when it is open |
+| `last_error` / `last_error_code` | the last recall-path failure, kept separate from background write failures |
+
+`hermes cortex status` answers offline from config; `recall_status()` inside the running
+provider exposes the same fields to the host's recall badge.
 
 `--hermes-home` belongs to the `cortex` command group, so it goes **before** the subcommand —
 `hermes cortex --hermes-home /path status`. Its default is `$HERMES_HOME`, else `~/.hermes`.
@@ -173,9 +189,9 @@ menu with every scope and route is in `/setup/SKILL.md` and `/mcp/SKILL.md`.
 | `is_available()` | Local config + endpoint + binary check. **No network calls.** |
 | `initialize(session_id, **kwargs)` | Captures `hermes_home`, `agent_context` (`primary`/`subagent`/`cron`/`flush`), `agent_identity`, `user_id`, `cwd` |
 | `system_prompt_block()` | Short static block: scope, standing vocabulary, citation rule, `instruction: false` fence. Cache-stable by design |
-| `prefetch(query, *, session_id)` | Fenced evidence-first recall with standing + citations, or empty string on `nothing_known` |
-| `queue_prefetch(query, *, session_id)` | Non-blocking warm via `spawn_context_thread` |
-| `recall_status()` | Structured indicator metadata for the host's recall badge (`provider`, `state`, `available`, `scope`, `agent_context`, `last_checkpoint_id`, `checkpoint_api_version`) |
+| `prefetch(query, *, session_id)` | Fenced evidence-first recall with standing + citations, or empty string on `nothing_known`. HTTP-only and bounded: `allow_cli=False`, `timeout_ceiling_s=2.0` |
+| `queue_prefetch(query, *, session_id)` | Non-blocking warm via `spawn_context_thread`; single-flight (`_prefetch_inflight`, max 1, 15 s negative-failure TTL, guaranteed release in `finally`) |
+| `recall_status()` | Structured indicator metadata for the host's recall badge (`provider`, `state`, `available`, `scope`, `agent_context`, `last_checkpoint_id`, `checkpoint_api_version`, `transport`, `daemon_reachable`, `circuit_state`, `circuit_open_until`, `circuit_retry_in_s`, `last_error`, `last_error_code`) |
 | `sync_turn(user, assistant, *, session_id, messages, turn_author)` | Non-blocking local evidence capture — **`primary` context only** |
 | `on_pre_compress(messages, *, require_checkpoint=False)` | Durable, idempotent archive of the normalized transcript, returns a checkpoint handle |
 | `on_session_switch`, `on_session_end`, `shutdown` | Cursor + buffered-write lifecycle |
@@ -205,11 +221,13 @@ one of those.
 
 **Ambient recall stays on the fast path.** `prefetch()` and `queue_prefetch()` send
 `use_decomposer: false`, so the pre-turn injection never blocks on multi-round Heavy Mode
-escalation — a turn starts in the same budget whether the corpus is Tier A or Tier D. An
-explicit `cortex_recall` tool call is different: unless the agent passes `use_decomposer`
-itself, it keeps the server default, full Tier D escalation, and a `20 s` client timeout
-(up from a 5 s default that produced socket timeouts on large corpora). `CORTEX_TIMEOUT_S`
-or the sidecar `timeout_s`, when set, still wins for every operation.
+escalation — a turn starts in the same budget whether the corpus is Tier A or Tier D. They
+are also HTTP-only and bounded: `allow_cli=False` and `timeout_ceiling_s=2.0`, so a dead
+daemon yields an empty prefetch inside Hermes's 8 s budget instead of spawning a cold-start
+CLI subprocess. An explicit `cortex_recall` tool call is different: unless the agent passes
+`use_decomposer` itself, it keeps the server default, full Tier D escalation, and a `20 s`
+client timeout (up from a 5 s default that produced socket timeouts on large corpora).
+`CORTEX_TIMEOUT_S` or the sidecar `timeout_s`, when set, still wins for every operation.
 
 **Read-only keys latch instead of retrying.** When a `cortex_ro_*` key is refused with
 `403 insufficient_role` on a record write — `sync_turn`, `on_session_end` or an explicit
@@ -244,6 +262,39 @@ full authorized set; an explicit scope outside the key fails closed with `scope_
 Everything the provider writes — `sync_turn`, `on_session_end`, `on_pre_compress`,
 `cortex_record`, `cortex_assert`, `cortex_forget` — stays strictly inside one scope, so a turn
 never leaks into another repo's graph.
+
+## Circuit breaker and bounded prefetch
+
+Each `CortexClient` owns a **per-instance HTTP circuit breaker**. It is not global and not
+shared across profiles, so one dead endpoint cannot silence a healthy profile.
+
+| State | Behaviour |
+|---|---|
+| `closed` | normal HTTP; a transport-level failure (connection refused, timeout, DNS) counts toward opening |
+| `open` | requests short-circuit immediately with the recorded `last_error`; ambient prefetch returns empty instead of waiting |
+| `half_open` | one `1.5 s` `GET /health` probe is allowed; success closes the breaker, failure re-opens it with the next backoff |
+
+Backoff is monotonic across consecutive failures — `30 s → 60 s → 120 s`, capped at
+`120 s` — and resets to `30 s` once a probe succeeds. Importantly, **an HTTP error response
+proves the daemon is reachable**: a `401`, `403` or `500` (any response with a status) does
+not trip the breaker, because the failure is auth or server logic, not transport. Only a
+request that never received a response opens it.
+
+`queue_prefetch` is **single-flight**. At most one prefetch is in flight per provider
+(`_prefetch_inflight`); a second call while one is running joins or skips rather than
+starting another thread, a failed attempt is remembered for `15 s` (negative-failure TTL) so
+a down daemon does not hammer it every turn, and release happens in a guaranteed `finally`
+so an exception can never leave the flag stuck. That is what keeps a down daemon from
+stacking stuck threads across a long session.
+
+Diagnostics are structured, not log lines: `recall_status()` and
+`hermes cortex status --json` expose `transport`, `daemon_reachable`, `circuit_state`,
+`circuit_open_until`, `circuit_retry_in_s`, `last_error` and `last_error_code`. Recall
+errors stay separate from background write errors, so "prefetch is empty because the
+breaker is open" is distinguishable from "the key cannot write".
+
+`on_pre_compress(require_checkpoint=True)` is still fail-closed: the breaker may make
+ambient recall empty, but it never makes a checkpoint that did not land look durable.
 
 ## Fail-closed checkpoint
 
@@ -526,6 +577,7 @@ Before opening a catalog PR for the provider:
 | `hermes cortex` is not a command | `cli.py` not copied | Copy all six files into `plugins/cortex/` |
 | Config panel is missing in the dashboard | `config_schema.py` not copied | Copy it next to `__init__.py` |
 | Prefetch always empty | Scope empty, wrong `hermes_home`, or non-`primary` context | `hermes memory status`, `hermes cortex status`, then check the scope |
+| Prefetch empty while writes still work | Circuit breaker `open` after transport failures | `hermes cortex status --json` → `circuit_state` / `circuit_retry_in_s`; fix `CORTEX_URL`, then wait or restart the session |
 | `belief.empty_claim_key` on assert | `cortex_assert` without `claim_key` | Pass `<entity>#<attribute>` |
 | Compaction blocked | `checkpoint_required: true` and the archive write failed | Fix `CORTEX_URL`/key, re-run |
 | Writes land in a surprising scope | `CORTEX_SCOPE` unset in that profile | Set it explicitly; the default is `private` → `scope:private` |

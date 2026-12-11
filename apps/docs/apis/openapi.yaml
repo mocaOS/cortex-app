@@ -126,6 +126,15 @@ paths:
         `subjectMentions`, `claimFacets`, `abstentions`; a missing table reads
         as `0` rather than failing the probe) and `uptimeMs`. Counters are
         numbers of rows, never content, so nothing leaves the daemon here.
+
+        **Pure read-only probe.** `/health` authenticates with usage recording
+        disabled, so a health probe never executes `UPDATE api_keys` and never
+        acquires a SQLite WAL write lock — it is safe to poll frequently, as an
+        orchestrator liveness check or a monitoring scrape, without contending
+        with writers. Store counts are memoized per engine and invalidated
+        automatically when the SQLite `PRAGMA data_version` or the write epoch
+        advances, so a probe returns current numbers without re-reading every
+        table.
       operationId: getHealth
       security: []
       responses:
@@ -7025,6 +7034,67 @@ components:
           $ref: "#/components/schemas/RecallRouterStats"
         traversal:
           $ref: "#/components/schemas/RecallTraversalStats"
+        phases:
+          $ref: "#/components/schemas/RecallPhaseStats"
+      additionalProperties: false
+    RecallPhaseStats:
+      type: object
+      description: |
+        Additive per-phase timings for one recall. Every field is optional, so a
+        phase that did not run is simply absent and existing consumers and
+        snapshots stay backwards-compatible. Millisecond fields measure
+        wall-clock time inside that phase only; cache flags say whether a
+        phase was answered from the query-embedding or rerank-score LRU.
+      properties:
+        visibilityMs:
+          type: number
+          minimum: 0
+        embedMs:
+          type: number
+          minimum: 0
+        ftsMs:
+          type: number
+          minimum: 0
+        vectorMs:
+          type: number
+          minimum: 0
+        contextMs:
+          type: number
+          minimum: 0
+        tripleMs:
+          type: number
+          minimum: 0
+        pprMs:
+          type: number
+          minimum: 0
+        propositionLiftMs:
+          type: number
+          minimum: 0
+        fusionMs:
+          type: number
+          minimum: 0
+        rerankHttpMs:
+          type: number
+          minimum: 0
+        chainScoringMs:
+          type: number
+          minimum: 0
+        excerptMs:
+          type: number
+          minimum: 0
+        decryptMs:
+          type: number
+          minimum: 0
+        dbMs:
+          type: number
+          minimum: 0
+        embedCacheHit:
+          type: boolean
+          description: True when the query embedding was served from the bounded LRU instead of the embedder.
+        rerankCacheHits:
+          type: integer
+          minimum: 0
+          description: Number of rerank scores reused from the bounded rerank-score LRU.
       additionalProperties: false
     RecallRouterStats:
       type: object

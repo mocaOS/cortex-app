@@ -1,6 +1,6 @@
 ---
 title: CLI reference
-description: Every cortex verb, its flags and exit codes — init, install, serve, record, multi-scope recall (--scope / --scopes / --all-scopes), assert, forget, governance, feeders, COGX/Mem0/Letta/OpenClaw/OKF importers, signed deletion certificates, conflict resolution, TTL pruning, the skill compiler and sync.
+description: Every cortex verb, its flags and exit codes — init, install, serve, service install|status|uninstall, record, multi-scope recall (--scope / --scopes / --all-scopes), assert, forget, governance, feeders, streaming resumable import-v1 with --env-file, COGX/Mem0/Letta/OpenClaw/OKF importers, signed deletion certificates, conflict resolution, TTL pruning, the skill compiler and sync.
 ---
 
 The `cortex` binary is the whole product in one executable: onboarding, the local
@@ -37,6 +37,7 @@ how harnesses hand Cortex a structured payload.
 | `install <agent\|all>` | Wire Cortex into a local agent harness, idempotently | `--home`, `--project`, `--cortex-url`, `--scope`, `--api-key`, `--dry-run` |
 | `uninstall <agent\|all>` | Remove only the Cortex-owned harness entries | `--home`, `--project`, `--dry-run` |
 | `serve` | Start the local HTTP + MCP daemon and the `/ui` Inspector | `--port`, `--host`, `--api-key`, `--curator-token`, `--curator-id` |
+| `service [install\|status\|uninstall]` | Write, inspect or remove the systemd **user** unit that keeps `cortex serve` running | — |
 | `showcase` | Seed a rich demo swarm and launch the Inspector | `--port`, `--host`, `--seed-only`, `--curator-token` |
 | `record <text>` | Record immutable, signed Evidence | `--source-uri`, `--source-class`, `--idempotency-key`, `--valid-at`, `--metadata`, `--integrity` |
 | `recall <query>` | Evidence-first, fenced recall across every authorized scope by default | `--k`, `--max-tokens`, `--min-standing`, `--as-of`, `--include-history`, `--scope`, `--scopes`, `--all-scopes` |
@@ -54,7 +55,7 @@ how harnesses hand Cortex a structured payload.
 | `ingest-dir <dirPath>` | Recursively import a document tree as evidence | `--chunk`, `--work-orders` |
 | `watch-dir <dirPath>` | Feed a directory once or continuously | `--once`, `--work-orders` |
 | `export-md <outDir>` | Export the scope as an OKF v0.2 Markdown vault | `--scope` |
-| `import-v1 <zipOrDir>` | Import a Cortex v1 library losslessly | `--dry-run`, `--include-collections` |
+| `import-v1 <zipOrDir>` | Import a Cortex v1 library losslessly — streaming, batched, checkpointed and resumable | `--dry-run`, `--include-collections`, `--env-file <path>`, `--allow-default-embedder` |
 | `import-cogx <dir>` | Import a COGX 0.1/0.2 archive as signed evidence, checksums validated first | `--scope`, `--dry-run`, `--no-verify-checksums`, `--require-checksums`, `--on-tamper abort\|skip` |
 | `import-mem0 <file>` | Import a Mem0 export or history log as signed evidence | `--scope`, `--dry-run`, `--json` |
 | `import-letta <dir>` | Import a Letta MemFS / Context Repository directory as signed evidence | `--scope`, `--dry-run`, `--json` |
@@ -112,6 +113,35 @@ cortex serve --dir ./.cortex --port 8787 --host 127.0.0.1
 route except the Inspector and the curator queue; without it, loopback requests
 are the implicit owner. The `--curator-token` credential protects only
 `POST /v1/approve` and the curator queue, never the agent write path.
+
+When `--host` and `--port` are omitted, `serve` honours `CORTEX_HOST` and
+`CORTEX_PORT` before falling back to `127.0.0.1:8787`; a flag always wins. A port
+already in use fails with a clear `EADDRINUSE` message naming the host and port
+rather than a bare stack trace.
+
+### `service`
+
+```bash
+cortex service install      # write ~/.config/systemd/user/cortex.service, enable --now
+cortex service status       # unit state plus the /health snapshot
+cortex service uninstall    # stop, disable and remove the unit
+```
+
+`service install` writes a systemd **user** unit whose `ExecStart` names an
+**absolute** interpreter path (`process.execPath`) and the resolved `cortex`
+binary, so it works from a login session that never sourced your shell profile.
+It sets `Environment="PATH=<interpreter dir>:/usr/local/bin:/usr/bin:/bin"`,
+reads optional non-secret settings from
+`EnvironmentFile=-%h/.config/cortex/cortex.env` (the `-` tolerates a missing
+file), uses `Restart=on-failure` and `WantedBy=default.target`, validates the
+runtime paths at install time, then runs `systemctl --user enable --now`. With no
+user bus (a container, an SSH session without `systemd --user`) it writes the
+unit and prints the exact manual activation commands instead of claiming it
+started. See [deployment](/guides/deployment#running-as-a-systemd-user-service)
+for the full unit and the single-writer rule.
+
+`cortex serve` is the only writer of its SQLite file; stop the service before an
+offline `import-v1` against the same database.
 
 ### `record`
 
@@ -273,6 +303,34 @@ cortex sync --peer http://127.0.0.1:8788 --direction both
 The feeders chunk structurally, diff by deterministic chunk id, and retract
 evidence for content that disappeared. See
 [git and folder feeding](/examples/git-and-folder-feeding).
+
+### v1 migration (`import-v1`)
+
+```bash
+# stop the daemon first: import-v1 is the only writer of this SQLite file
+systemctl --user stop cortex.service
+cortex import-v1 /backups/cortex-v1-export.zip --scope team:docs \
+  --env-file ~/.config/cortex/cortex.env
+systemctl --user start cortex.service
+```
+
+`import-v1` streams the archive's `manifest.json` and NDJSON sections from the
+ZIP (no full-archive heap load), writes in bounded 500-row batches, and persists
+a cursor in `import_checkpoints` per batch, so a re-run after an interruption
+resumes instead of repeating finished work. Re-running a finished archive stays
+idempotent (`already_imported: true`).
+
+`--env-file <path>` loads the embedder environment (`CORTEX_EMBEDDING_*` and the
+shared `CORTEX_LLM_*` pair) from a file before the import, so the offline CLI
+embeds in the same space as the daemon. It is a CLI flag, not a new environment
+variable. When the archive or the target scope declares a real embedding model
+and the active embedder is the default hash fallback
+(`cortex-ngram-hash-v2@256`), the import **fails closed**
+(`v1_import.embedder_mismatch`) with that remedy; `--allow-default-embedder`
+opts in to the hash fallback deliberately, and `--dry-run` reports the mismatch
+without writing. `--dry-run`, `--include-collections` and `--json` keep their
+existing meaning. See
+[migrating from v1](/guides/migrating-from-v1#offline-archive-import-cortex-import-v1).
 
 ### Importers: COGX, Mem0 and the ecosystem vaults
 
