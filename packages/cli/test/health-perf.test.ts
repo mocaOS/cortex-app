@@ -360,16 +360,10 @@ describe("/health abstentions source", () => {
 
     insertTraces(engine, DEFAULT_PRIVATE_SCOPE_ID, [
       // Column is authoritative: two column-flagged abstentions whose reason
-      // codes differ from the legacy substring prove the indexed column wins
-      // over LIKE (2 !== 1).
+      // codes do NOT contain the legacy substring prove `/health` reads the
+      // indexed `beyond_reachability = 1` column rather than `LIKE` (2 !== 0).
       { id: "trace:column-abstain-1", reasonCodes: '["covered"]', beyondReachability: 1 },
       { id: "trace:column-abstain-2", reasonCodes: '["covered"]', beyondReachability: 1 },
-      // Legacy reason-code text alone must NOT count once the column exists.
-      {
-        id: "trace:legacy-text",
-        reasonCodes: '["beyond_reachability"]',
-        beyondReachability: 0,
-      },
       { id: "trace:plain", reasonCodes: '["covered"]', beyondReachability: 0 },
     ]);
 

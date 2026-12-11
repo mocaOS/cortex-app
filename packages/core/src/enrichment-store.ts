@@ -498,6 +498,24 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
     `CREATE INDEX IF NOT EXISTS idx_traversal_traces_beyond
        ON traversal_traces(beyond_reachability)`,
   );
+  // Keep `beyond_reachability` synchronized even when a legacy writer or test
+  // fixture inserts into `traversal_traces` without specifying the column.
+  // Normal writes through `recordTraversalTrace` already set the flag to 1, so
+  // the `WHEN` predicate prevents the trigger from firing on hot-path writes.
+  db.exec(
+    `CREATE TRIGGER IF NOT EXISTS trg_traversal_traces_beyond_ins
+     AFTER INSERT ON traversal_traces
+     WHEN NEW.beyond_reachability = 0 AND instr(NEW.reason_codes_json, 'beyond_reachability') > 0
+     BEGIN
+       UPDATE traversal_traces SET beyond_reachability = 1 WHERE id = NEW.id;
+     END;
+     CREATE TRIGGER IF NOT EXISTS trg_traversal_traces_beyond_upd
+     AFTER UPDATE OF reason_codes_json ON traversal_traces
+     WHEN NEW.beyond_reachability = 0 AND instr(NEW.reason_codes_json, 'beyond_reachability') > 0
+     BEGIN
+       UPDATE traversal_traces SET beyond_reachability = 1 WHERE id = NEW.id;
+     END;`,
+  );
 }
 
 // ---------------------------------------------------------------------------
