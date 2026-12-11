@@ -8,19 +8,19 @@ All four tiers run the identical frozen slices. Composite (5-core) = 100 × mean
 
 | Tier | Lights | Composite (5-core) | Composite (all suites) | Δ vs A | Ingest | Enrich | Query p50 / p95 | Forbidden hits |
 |---|---|---|---|---|---|---|---|---|
-| **A** Basic (CPU Rerank, Zero Keys) | 🟢 Rerank (CPU) ⚪ Embeddings ⚪ LLM Graph | **72.62** | 67.54 | 0.00 pts | 21161 ms | 0 ms | 40.2 / 274.2 ms | 0 |
-| **B** Improved (+ Dedicated GPU Reranker) | 🟢 Rerank (GPU) ⚪ Embeddings ⚪ LLM Graph | **75.96** | 69.50 | +3.34 pts | 13586 ms | 0 ms | 798.2 / 2153.5 ms | 0 |
-| **C** Embeddings (+ Dense Neural Vectors + GPU Reranker) | 🟢 Rerank (GPU) 🟢 Embeddings ⚪ LLM Graph | **89.98** | 81.38 | +17.36 pts | 49834 ms | 0 ms | 613.6 / 1436.0 ms | 0 |
-| **D** Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment) | 🟢 Rerank (GPU) 🟢 Embeddings 🟢 LLM Graph (32x) | **93.66** | 88.28 | +21.04 pts | 13580 ms | 525724 ms | 1403.1 / 6068.4 ms | 0 |
+| **A** Basic (CPU Rerank, Zero Keys) | 🟢 Rerank (CPU) ⚪ Embeddings ⚪ LLM Graph | **72.62** | 67.53 | 0.00 pts | 118 ms | 0 ms | 65.5 / 491.3 ms | 0 |
+| **B** Improved (+ Dedicated GPU Reranker) | 🟢 Rerank (GPU) ⚪ Embeddings ⚪ LLM Graph | **76.59** | 70.26 | +3.97 pts | 77 ms | 0 ms | 863.4 / 2210.1 ms | 0 |
+| **C** Embeddings (+ Dense Neural Vectors + GPU Reranker) | 🟢 Rerank (GPU) 🟢 Embeddings ⚪ LLM Graph | **89.65** | 81.07 | +17.03 pts | 499 ms | 0 ms | 634.2 / 1544.3 ms | 0 |
+| **D** Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment) | 🟢 Rerank (GPU) 🟢 Embeddings 🟢 LLM Graph (32x) | **93.86** | 88.16 | +21.24 pts | 7963 ms | 140258 ms | 1352.7 / 6417.0 ms | 0 |
 
 ## Per-suite primary scores
 
 | Tier | musique_2wiki | beir_scifact | longmemeval | crosslingual_semantic | graphrag_governance | multihop_hidden_bridge | crossdoc_synthesis |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **A** | 0.765 | 0.737 | 0.764 | 0.428 | 0.936 | 0.252 | 0.845 |
-| **B** | 0.759 | 0.796 | 0.812 | 0.519 | 0.912 | 0.290 | 0.777 |
-| **C** | 0.835 | 0.863 | 0.890 | 0.975 | 0.936 | 0.356 | 0.841 |
-| **D** | 0.939 | 0.921 | 0.911 | 0.959 | 0.953 | 0.641 | 0.856 |
+| **A** | 0.765 | 0.737 | 0.764 | 0.428 | 0.936 | 0.252 | 0.844 |
+| **B** | 0.775 | 0.796 | 0.814 | 0.531 | 0.912 | 0.284 | 0.805 |
+| **C** | 0.818 | 0.856 | 0.897 | 0.975 | 0.936 | 0.343 | 0.849 |
+| **D** | 0.917 | 0.919 | 0.912 | 0.975 | 0.969 | 0.619 | 0.858 |
 
 `multihop_hidden_bridge` and `crossdoc_synthesis` are Cortex-authored Wave 28 separation suites (not external vendor claims).
 
@@ -48,7 +48,7 @@ Roles: embedder `cortex-ngram-hash-v2@256` · reranker `rerank:cpu-cross-v1` · 
 | crosslingual_semantic | nDCG@10 | 0.428 | ndcg10 42.8%, recall5 60.0%, mrr10 36.9% |
 | graphrag_governance | mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate) | 0.936 | themeCoverage8 100.0%, aliasResolution5 85.0%, communitySummaryQuality 0.0%, contestedSurfaced 91.7%, governanceGate 95.8% |
 | multihop_hidden_bridge | 0.5 * AllSupport@5 + 0.5 * nDCG@10 | 0.252 | allSupport5 0.0%, ndcg10 50.4%, supportRecall5 39.2% |
-| crossdoc_synthesis | mean(ThemeCoverage@8, EvidenceRecall@8, 1 - Redundancy@8) | 0.845 | themeCoverage8 85.2%, evidenceRecall8 85.2%, nonRedundancy8 83.1%, redundancy8 16.9% |
+| crossdoc_synthesis | mean(ThemeCoverage@8, EvidenceRecall@8, 1 - Redundancy@8) | 0.844 | themeCoverage8 85.2%, evidenceRecall8 85.2%, nonRedundancy8 82.8%, redundancy8 17.2% |
 
 ### Tier B — Improved (+ Dedicated GPU Reranker)
 
@@ -58,13 +58,13 @@ Roles: embedder `cortex-ngram-hash-v2@256` · reranker `local-rerank` · ingest 
 
 | Suite | Primary | Score | Detail |
 |---|---|---|---|
-| musique_2wiki | 0.5 * SupportRecall@5 + 0.5 * nDCG@10 | 0.759 | supportRecall5 73.8%, ndcg10 78.0%, allSupport5 47.5% |
-| beir_scifact | nDCG@10 | 0.796 | ndcg10 79.6%, recall10 92.9%, mrr10 77.0% |
-| longmemeval | nDCG@10 | 0.812 | sessionRecall5 89.4%, ndcg10 81.2%, abstentionAccuracy 100.0% |
-| crosslingual_semantic | nDCG@10 | 0.519 | ndcg10 51.9%, recall5 63.3%, mrr10 43.9% |
+| musique_2wiki | 0.5 * SupportRecall@5 + 0.5 * nDCG@10 | 0.775 | supportRecall5 75.6%, ndcg10 79.5%, allSupport5 50.0% |
+| beir_scifact | nDCG@10 | 0.796 | ndcg10 79.6%, recall10 90.8%, mrr10 77.5% |
+| longmemeval | nDCG@10 | 0.814 | sessionRecall5 89.4%, ndcg10 81.4%, abstentionAccuracy 100.0% |
+| crosslingual_semantic | nDCG@10 | 0.531 | ndcg10 53.1%, recall5 63.3%, mrr10 45.6% |
 | graphrag_governance | mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate) | 0.912 | themeCoverage8 90.0%, aliasResolution5 90.0%, communitySummaryQuality 0.0%, contestedSurfaced 87.5%, governanceGate 93.8% |
-| multihop_hidden_bridge | 0.5 * AllSupport@5 + 0.5 * nDCG@10 | 0.290 | allSupport5 0.0%, ndcg10 58.1%, supportRecall5 44.6% |
-| crossdoc_synthesis | mean(ThemeCoverage@8, EvidenceRecall@8, 1 - Redundancy@8) | 0.777 | themeCoverage8 76.9%, evidenceRecall8 75.2%, nonRedundancy8 80.9%, redundancy8 19.1% |
+| multihop_hidden_bridge | 0.5 * AllSupport@5 + 0.5 * nDCG@10 | 0.284 | allSupport5 0.0%, ndcg10 56.8%, supportRecall5 45.2% |
+| crossdoc_synthesis | mean(ThemeCoverage@8, EvidenceRecall@8, 1 - Redundancy@8) | 0.805 | themeCoverage8 80.2%, evidenceRecall8 79.4%, nonRedundancy8 81.9%, redundancy8 18.1% |
 
 ### Tier C — Embeddings (+ Dense Neural Vectors + GPU Reranker)
 
@@ -74,13 +74,13 @@ Roles: embedder `qwen3-vl-embedding-2b` · reranker `local-rerank` · ingest `of
 
 | Suite | Primary | Score | Detail |
 |---|---|---|---|
-| musique_2wiki | 0.5 * SupportRecall@5 + 0.5 * nDCG@10 | 0.835 | supportRecall5 83.8%, ndcg10 83.2%, allSupport5 67.5% |
-| beir_scifact | nDCG@10 | 0.863 | ndcg10 86.3%, recall10 98.3%, mrr10 83.0% |
-| longmemeval | nDCG@10 | 0.890 | sessionRecall5 95.4%, ndcg10 89.0%, abstentionAccuracy 100.0% |
+| musique_2wiki | 0.5 * SupportRecall@5 + 0.5 * nDCG@10 | 0.818 | supportRecall5 82.5%, ndcg10 81.1%, allSupport5 65.0% |
+| beir_scifact | nDCG@10 | 0.856 | ndcg10 85.6%, recall10 98.3%, mrr10 82.0% |
+| longmemeval | nDCG@10 | 0.897 | sessionRecall5 92.1%, ndcg10 89.7%, abstentionAccuracy 100.0% |
 | crosslingual_semantic | nDCG@10 | 0.975 | ndcg10 97.5%, recall5 100.0%, mrr10 96.7% |
 | graphrag_governance | mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate) | 0.936 | themeCoverage8 100.0%, aliasResolution5 85.0%, communitySummaryQuality 0.0%, contestedSurfaced 91.7%, governanceGate 95.8% |
-| multihop_hidden_bridge | 0.5 * AllSupport@5 + 0.5 * nDCG@10 | 0.356 | allSupport5 10.0%, ndcg10 61.3%, supportRecall5 51.9% |
-| crossdoc_synthesis | mean(ThemeCoverage@8, EvidenceRecall@8, 1 - Redundancy@8) | 0.841 | themeCoverage8 87.7%, evidenceRecall8 86.9%, nonRedundancy8 77.8%, redundancy8 22.2% |
+| multihop_hidden_bridge | 0.5 * AllSupport@5 + 0.5 * nDCG@10 | 0.343 | allSupport5 7.5%, ndcg10 61.2%, supportRecall5 50.2% |
+| crossdoc_synthesis | mean(ThemeCoverage@8, EvidenceRecall@8, 1 - Redundancy@8) | 0.849 | themeCoverage8 88.5%, evidenceRecall8 87.7%, nonRedundancy8 78.4%, redundancy8 21.6% |
 
 ### Tier D — Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment)
 
@@ -90,13 +90,13 @@ Roles: embedder `qwen3-vl-embedding-2b` · reranker `local-rerank` · ingest `lo
 
 | Suite | Primary | Score | Detail |
 |---|---|---|---|
-| musique_2wiki | 0.5 * SupportRecall@5 + 0.5 * nDCG@10 | 0.939 | supportRecall5 93.8%, ndcg10 94.0%, allSupport5 87.5% |
-| beir_scifact | nDCG@10 | 0.921 | ndcg10 92.1%, recall10 98.3%, mrr10 91.0% |
-| longmemeval | nDCG@10 | 0.911 | sessionRecall5 96.7%, ndcg10 91.1%, abstentionAccuracy 100.0% |
-| crosslingual_semantic | nDCG@10 | 0.959 | ndcg10 95.9%, recall5 100.0%, mrr10 94.4% |
-| graphrag_governance | mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate) | 0.953 | themeCoverage8 100.0%, aliasResolution5 90.0%, communitySummaryQuality 54.9%, contestedSurfaced 91.7%, governanceGate 95.8% |
-| multihop_hidden_bridge | 0.5 * AllSupport@5 + 0.5 * nDCG@10 | 0.641 | allSupport5 45.0%, ndcg10 83.1%, supportRecall5 79.0% |
-| crossdoc_synthesis | mean(ThemeCoverage@8, EvidenceRecall@8, 1 - Redundancy@8) | 0.856 | themeCoverage8 88.5%, evidenceRecall8 81.0%, nonRedundancy8 87.2%, redundancy8 12.8% |
+| musique_2wiki | 0.5 * SupportRecall@5 + 0.5 * nDCG@10 | 0.917 | supportRecall5 91.3%, ndcg10 92.2%, allSupport5 82.5% |
+| beir_scifact | nDCG@10 | 0.919 | ndcg10 91.9%, recall10 98.3%, mrr10 90.2% |
+| longmemeval | nDCG@10 | 0.912 | sessionRecall5 94.2%, ndcg10 91.2%, abstentionAccuracy 100.0% |
+| crosslingual_semantic | nDCG@10 | 0.975 | ndcg10 97.5%, recall5 100.0%, mrr10 96.7% |
+| graphrag_governance | mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate) | 0.969 | themeCoverage8 100.0%, aliasResolution5 95.0%, communitySummaryQuality 58.7%, contestedSurfaced 91.7%, governanceGate 95.8% |
+| multihop_hidden_bridge | 0.5 * AllSupport@5 + 0.5 * nDCG@10 | 0.619 | allSupport5 40.0%, ndcg10 83.9%, supportRecall5 75.8% |
+| crossdoc_synthesis | mean(ThemeCoverage@8, EvidenceRecall@8, 1 - Redundancy@8) | 0.858 | themeCoverage8 87.7%, evidenceRecall8 83.5%, nonRedundancy8 86.3%, redundancy8 13.8% |
 
 ## Multi-Hop & Synthesis Separation Block (D vs C)
 
@@ -104,10 +104,10 @@ Block composite = 100 × mean of whichever of `musique_2wiki`, `multihop_hidden_
 
 | Tier | Suites in block | Block composite | Δ vs C (pp) | Ratio vs C |
 |---|---|---|---|---|
-| **A** | musique_2wiki, multihop_hidden_bridge, crossdoc_synthesis | 62.07 | -5.67 pts | 0.916 |
-| **B** | musique_2wiki, multihop_hidden_bridge, crossdoc_synthesis | 60.87 | -6.86 pts | 0.899 |
-| **C** | musique_2wiki, multihop_hidden_bridge, crossdoc_synthesis | 67.74 | 0.00 pts | 1.000 |
-| **D** | musique_2wiki, multihop_hidden_bridge, crossdoc_synthesis | 81.17 | +13.43 pts | 1.198 |
+| **A** | musique_2wiki, multihop_hidden_bridge, crossdoc_synthesis | 62.04 | -4.98 pts | 0.926 |
+| **B** | musique_2wiki, multihop_hidden_bridge, crossdoc_synthesis | 62.14 | -4.87 pts | 0.927 |
+| **C** | musique_2wiki, multihop_hidden_bridge, crossdoc_synthesis | 67.01 | 0.00 pts | 1.000 |
+| **D** | musique_2wiki, multihop_hidden_bridge, crossdoc_synthesis | 79.84 | +12.82 pts | 1.191 |
 
 `multihop_hidden_bridge` and `crossdoc_synthesis` are Cortex-authored Wave 28 separation suites (not external vendor claims).
 
@@ -119,46 +119,46 @@ Block composite = 100 × mean of whichever of `musique_2wiki`, `multihop_hidden_
 | **A** | multihop_hidden_bridge | 4hop | 16 | 0.224 | 0.000 | 0.448 |
 | **A** | musique_2wiki | 2hop | 36 | 0.763 | 0.583 | 0.762 |
 | **A** | musique_2wiki | 4hop | 4 | 0.785 | 0.250 | 0.821 |
-| **B** | multihop_hidden_bridge | 3hop | 24 | 0.314 | 0.000 | 0.629 |
-| **B** | multihop_hidden_bridge | 4hop | 16 | 0.255 | 0.000 | 0.509 |
-| **B** | musique_2wiki | 2hop | 36 | 0.757 | 0.500 | 0.778 |
-| **B** | musique_2wiki | 4hop | 4 | 0.776 | 0.250 | 0.801 |
-| **C** | multihop_hidden_bridge | 3hop | 24 | 0.420 | 0.167 | 0.673 |
-| **C** | multihop_hidden_bridge | 4hop | 16 | 0.261 | 0.000 | 0.522 |
-| **C** | musique_2wiki | 2hop | 36 | 0.838 | 0.722 | 0.829 |
+| **B** | multihop_hidden_bridge | 3hop | 24 | 0.306 | 0.000 | 0.611 |
+| **B** | multihop_hidden_bridge | 4hop | 16 | 0.251 | 0.000 | 0.503 |
+| **B** | musique_2wiki | 2hop | 36 | 0.771 | 0.528 | 0.792 |
+| **B** | musique_2wiki | 4hop | 4 | 0.816 | 0.250 | 0.819 |
+| **C** | multihop_hidden_bridge | 3hop | 24 | 0.396 | 0.125 | 0.667 |
+| **C** | multihop_hidden_bridge | 4hop | 16 | 0.264 | 0.000 | 0.529 |
+| **C** | musique_2wiki | 2hop | 36 | 0.820 | 0.694 | 0.807 |
 | **C** | musique_2wiki | 4hop | 4 | 0.801 | 0.250 | 0.852 |
-| **D** | multihop_hidden_bridge | 3hop | 24 | 0.717 | 0.583 | 0.852 |
-| **D** | multihop_hidden_bridge | 4hop | 16 | 0.526 | 0.250 | 0.801 |
-| **D** | musique_2wiki | 2hop | 36 | 0.932 | 0.861 | 0.933 |
-| **D** | musique_2wiki | 4hop | 4 | 1.000 | 1.000 | 1.000 |
+| **D** | multihop_hidden_bridge | 3hop | 24 | 0.707 | 0.542 | 0.873 |
+| **D** | multihop_hidden_bridge | 4hop | 16 | 0.488 | 0.188 | 0.788 |
+| **D** | musique_2wiki | 2hop | 36 | 0.916 | 0.861 | 0.916 |
+| **D** | musique_2wiki | 4hop | 4 | 0.927 | 0.500 | 0.979 |
 
 ## Per-synthesis-type breakdown
 
 | Tier | Suite | Synthesis | Queries | Score | ThemeCoverage@8 | EvidenceRecall@8 | NonRedundancy@8 |
 |---|---|---|---|---|---|---|---|
 | **A** | crossdoc_synthesis | comparative | 10 | 0.814 | 0.808 | 0.808 | 0.825 |
-| **A** | crossdoc_synthesis | causal_chain | 10 | 0.919 | 0.967 | 0.967 | 0.825 |
+| **A** | crossdoc_synthesis | causal_chain | 10 | 0.915 | 0.967 | 0.967 | 0.813 |
 | **A** | crossdoc_synthesis | thematic_overview | 10 | 0.835 | 0.833 | 0.833 | 0.838 |
 | **A** | crossdoc_synthesis | temporal_evolution | 10 | 0.813 | 0.800 | 0.800 | 0.838 |
-| **B** | crossdoc_synthesis | comparative | 10 | 0.775 | 0.775 | 0.775 | 0.775 |
-| **B** | crossdoc_synthesis | causal_chain | 10 | 0.771 | 0.767 | 0.733 | 0.813 |
-| **B** | crossdoc_synthesis | thematic_overview | 10 | 0.824 | 0.833 | 0.800 | 0.838 |
-| **B** | crossdoc_synthesis | temporal_evolution | 10 | 0.738 | 0.700 | 0.700 | 0.813 |
+| **B** | crossdoc_synthesis | comparative | 10 | 0.806 | 0.808 | 0.808 | 0.800 |
+| **B** | crossdoc_synthesis | causal_chain | 10 | 0.831 | 0.833 | 0.833 | 0.825 |
+| **B** | crossdoc_synthesis | thematic_overview | 10 | 0.828 | 0.833 | 0.800 | 0.850 |
+| **B** | crossdoc_synthesis | temporal_evolution | 10 | 0.756 | 0.733 | 0.733 | 0.800 |
 | **C** | crossdoc_synthesis | comparative | 10 | 0.806 | 0.833 | 0.833 | 0.750 |
-| **C** | crossdoc_synthesis | causal_chain | 10 | 0.858 | 0.900 | 0.900 | 0.775 |
+| **C** | crossdoc_synthesis | causal_chain | 10 | 0.889 | 0.933 | 0.933 | 0.800 |
 | **C** | crossdoc_synthesis | thematic_overview | 10 | 0.842 | 0.867 | 0.833 | 0.825 |
 | **C** | crossdoc_synthesis | temporal_evolution | 10 | 0.860 | 0.908 | 0.908 | 0.762 |
-| **D** | crossdoc_synthesis | comparative | 10 | 0.817 | 0.867 | 0.733 | 0.850 |
-| **D** | crossdoc_synthesis | causal_chain | 10 | 0.846 | 0.867 | 0.733 | 0.938 |
-| **D** | crossdoc_synthesis | thematic_overview | 10 | 0.901 | 0.900 | 0.867 | 0.938 |
-| **D** | crossdoc_synthesis | temporal_evolution | 10 | 0.860 | 0.908 | 0.908 | 0.762 |
+| **D** | crossdoc_synthesis | comparative | 10 | 0.800 | 0.833 | 0.767 | 0.800 |
+| **D** | crossdoc_synthesis | causal_chain | 10 | 0.890 | 0.900 | 0.833 | 0.938 |
+| **D** | crossdoc_synthesis | thematic_overview | 10 | 0.875 | 0.867 | 0.833 | 0.925 |
+| **D** | crossdoc_synthesis | temporal_evolution | 10 | 0.868 | 0.908 | 0.908 | 0.787 |
 
 ## Router escalation, fast vs escalated latency & abstentions
 
 | Tier | Routed fast | Escalated | Escalation rate | Fast p50 | Matched C p50 | Fast / Matched C | Escalated p50 | Escalated p95 | Abstentions | Beyond-reachability abstentions |
 |---|---|---|---|---|---|---|---|---|---|---|
 | **A** | 0 | 0 | 0.0% | 0.0 ms | — | — | 0.0 ms | 0.0 ms | 4 | 0 |
-| **D** | 110 | 170 | 60.7% | 392.4 ms | 373.3 ms | 1.051 | 3243.5 ms | 6301.2 ms | 0 | 0 |
+| **D** | 113 | 167 | 59.6% | 449.4 ms | 407.8 ms | 1.102 | 3662.4 ms | 7092.1 ms | 0 | 0 |
 
 ## Tier D enrichment receipts (per tier, with numerators and denominators)
 
@@ -166,11 +166,11 @@ Block composite = 100 × mean of whichever of `musique_2wiki`, `multihop_hidden_
 
 | Tier | Pipeline | chunksPerCall | maxWindowChars | retire scaffolding | Enrich wall-clock | LLM calls | Output tokens / chunk | Chunks / minute | skippedLowSignal | graphComplete |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **D** | tier-d-unified | 12 | 14000 | on | 525.7 s | 579 | 245.1 | 201.2 | 13 | true (1763 enriched + 13 skipped / 1776) |
+| **D** | tier-d-unified | 12 | 14000 | on | 140.3 s | 165 | 213.4 | 252.0 | 0 | true (589 enriched + 0 skipped / 589) |
 
 | Tier | Chunks total | Processed | Skipped | Skipped low-signal | Skipped already-enriched | Failed | Input tokens | Output tokens |
 |---|---|---|---|---|---|---|---|---|
-| **D** | 1776 | 1763 | 13 | 13 | 0 | 0 | 1339990 | 432109 |
+| **D** | 589 | 589 | 0 | 0 | 0 | 0 | 308317 | 125697 |
 
 ### Per-phase call receipts (Wave 34)
 
@@ -178,7 +178,7 @@ Block composite = 100 × mean of whichever of `musique_2wiki`, `multihop_hidden_
 
 | Tier | Extraction calls | Bisections | Salvaged answers | SG²RAG LLM calls | SG²RAG deterministic pairs | Community calls |
 |---|---|---|---|---|---|---|
-| **D** | 538 | 2 | 0 | 5 | 6486 | 36 |
+| **D** | 150 | 1 | 0 | 1 | 2107 | 14 |
 
 ### Wave 36 efficiency ledger (zero-token levers + cache telemetry)
 
@@ -186,7 +186,7 @@ Block composite = 100 × mean of whichever of `musique_2wiki`, `multihop_hidden_
 
 | Tier | Wire answers | Legacy answers | Wire rejected | Quotes dropped | Claim-algebra links | Join-key links | Value claims added | Cached prompt tokens | Extract ms | Consolidate ms | Vectorize ms | SG²RAG ms | Communities ms |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| **D** | 524 | 11 | 3 | 6 | 1082 | 582 | 1016 | 578 | 379854.9 | 46218.4 | 36796.7 | 15292.5 | 46257.2 |
+| **D** | 149 | 0 | 1 | 1 | 318 | 154 | 227 | 157225 | 96019.2 | 14265.7 | 11130.5 | 1192.2 | 17298.6 |
 
 ## Enriched graph richness (all suites, per tier)
 
@@ -195,16 +195,16 @@ Block composite = 100 × mean of whichever of `musique_2wiki`, `multihop_hidden_
 | **A** | 3393 | 0 | 5913 | 0 | 0 | 0 | 33440 | 0 | 0 | 0 |
 | **B** | 3393 | 0 | 5913 | 0 | 0 | 0 | 33440 | 0 | 0 | 0 |
 | **C** | 3393 | 0 | 5913 | 0 | 0 | 0 | 33440 | 0 | 0 | 0 |
-| **D** | 6836 | 6186 | 8813 | 4196 | 6326 | 138 | 33440 | 6513 | 5598 | 6192 |
+| **D** | 6859 | 6211 | 8857 | 4155 | 6465 | 140 | 33440 | 6521 | 5514 | 6319 |
 
 ## Model / token usage
 
 | Tier | Embedded texts | Embed cache hits | Rerank calls | LLM calls | LLM in / out tokens | Decomposer calls | Heavy LLM calls | SG²RAG calls |
 |---|---|---|---|---|---|---|---|---|
-| **A** | 0 | 0 | 409 | 0 | 0 / 0 | 0 | 0 | 0 |
-| **B** | 0 | 0 | 397 | 0 | 0 / 0 | 0 | 0 | 0 |
-| **C** | 2058 | 4 | 409 | 0 | 0 / 0 | 0 | 0 | 0 |
-| **D** | 16721 | 3593 | 595 | 579 | 1339990 / 432109 | 466 | 466 | 5 |
+| **A** | 0 | 0 | 412 | 0 | 0 / 0 | 0 | 0 | 0 |
+| **B** | 0 | 0 | 408 | 0 | 0 / 0 | 0 | 0 | 0 |
+| **C** | 322 | 0 | 409 | 0 | 0 / 0 | 0 | 0 | 0 |
+| **D** | 6136 | 1764 | 534 | 165 | 308317 / 125697 | 465 | 465 | 1 |
 
 ## Provider errors
 
@@ -229,7 +229,7 @@ I5 zero-error tracking: every non-OK HTTP status a configured provider role retu
 | multihop_hidden_bridge | 457 | 40 | cache | `cf3fdbd8ba78e64c` |
 | crossdoc_synthesis | 96 | 40 | authored | `97ae5337b832623a` |
 
-Run embedding cache: 18760 unique vectors, 18779 texts embedded, 3597 cache hits.
+Run embedding cache: 6458 unique vectors, 6458 texts embedded, 1764 cache hits.
 
 ## Notes
 
