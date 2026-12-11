@@ -1,6 +1,6 @@
 ---
 title: Migrating from v1
-description: Import a Cortex v1 library losslessly — record mapping, embeddings, guards, the operator runbook and what v1 never exported.
+description: Import a Cortex v1 library losslessly — record mapping, collections-to-scopes mapping and multi-scope recall, embeddings, guards, the operator runbook and what v1 never exported.
 ---
 
 Cortex keeps the mental model of v1 — collections, documents, chunks,
@@ -119,10 +119,12 @@ curl -sS -X POST "$NEW_URL/v1/ingest/batch" \
 Migration conventions that prevent subtle issues:
 
 - **Preserve collection provenance without fragmenting search:** prefix the
-  logical filename with `<Collection>/` (and include a short metadata header)
-  inside one shared scope so cross-collection multi-hop retrieval works out of
-  the box. Split into separate scopes only when collections require strict
-  tenant isolation.
+  logical filename with `<Collection>/` (and include a short metadata header).
+  One shared scope keeps cross-collection multi-hop retrieval under a single
+  acceptance policy; one scope per repository is equally safe for recall because
+  reads default to every authorized scope — split when the units need separate
+  policies, tombstones or API-key grants (see
+  [Collections, repositories and scopes](#collections-repositories-and-scopes)).
 - **Disambiguate duplicate filenames:** if two v1 documents share the same
   filename, prepend the first 8 characters of the legacy document ID
   (`<id8>--<filename>.md`) so each document gets a unique `source_uri`.
@@ -196,7 +198,7 @@ Implemented flags:
 | Flag | Behaviour |
 | --- | --- |
 | `--dry-run` | Plan and report: counts, mapping, warnings, sample rows. No writes |
-| `--include-collections` | Import v1 collections as v2 scopes |
+| `--include-collections` | Accepted; currently a no-op — the import writes the whole archive into the target `--scope` and does not create one v2 scope per v1 collection |
 | `--scope <id>` / `--dir` / `--db` | Target scope and data directory |
 | `--json` | Machine-readable summary |
 
@@ -204,7 +206,7 @@ Implemented flags:
 
 | v1 record | v2 record |
 | --- | --- |
-| Collection | Scope + `ScopePolicy` |
+| Collection | A scope boundary: the import lands in the target `--scope`, so choose one scope per collection or repository |
 | Document root | Evidence with `source_uri` and the document hash |
 | Chunk | Evidence plus a strict derivation from the document root, then vectors |
 | Entity | Entity node plus an entity belief |
@@ -218,6 +220,57 @@ Implemented flags:
 Standing and integrity are mapped, not invented: a v1 record that was never
 accepted imports as `proposed`; a curated v1 fact keeps its support and can be
 accepted only through the ordinary v2 policy.
+
+## Collections, repositories and scopes
+
+v1 gave you one library plus collections: a query could be narrowed to a subset
+of collections or search the whole library. v2 keeps both capabilities with one
+boundary concept — the scope — and the boundary is chosen when content lands, not
+by rewriting the index later.
+
+`cortex import-v1` writes the whole archive into the `--scope` you name, so the
+per-repository split is a workflow, not an import flag: create one scope per
+repository or project, then import (or ingest) each repository into its own
+scope.
+
+```bash
+# 1. one scope per repository or project
+cortex scopes create "Repo auth" --kind team --id scope:repo-auth
+cortex scopes create "Repo billing" --kind team --id scope:repo-billing
+
+# 2. import or ingest each repository into its own scope
+cortex import-v1 /backups/cortex-auth-export.zip --scope scope:repo-auth
+cortex ingest-git /path/to/repo-billing --scope scope:repo-billing
+
+# 3. recall across every authorized scope by default, or narrow explicitly
+cortex recall "who approved the Q3 price change"
+cortex recall "who approved the Q3 price change" --scope scope:repo-auth
+cortex recall "who approved the Q3 price change" --scopes scope:repo-auth,scope:repo-billing
+```
+
+| v1 habit | v2 equivalent |
+| --- | --- |
+| Search the whole library | Omit the selector — recall reads every authorized scope |
+| Query a subset of collections | `scopeIds: ["scope:repo-auth", "scope:repo-billing"]` (CLI `--scopes scope:repo-auth,scope:repo-billing`) |
+| Query one collection | `scope: "scope:repo-auth"` (CLI `--scope scope:repo-auth`) |
+| A public library app | a scoped read key whose allowlist is exactly the published scopes |
+
+Why one repository per scope: each scope carries its own acceptance policy
+(distinct principals, distinct evidence roots, human approval), its own tombstone
+ledger and deletion cascade, and its own API-key grant. A per-repository split
+means forgetting one repository's documents can never tombstone a value in
+another repository, and a key minted for one repository cannot read its siblings.
+
+The change that matters for agents is that **nothing has to be pinned to get
+full-brain recall**: a v1 client that searched "all collections" maps to a v2
+recall with no scope selector, which searches every authorized scope and merges
+the hits with globally comparable scoring. Narrowing stays explicit and additive
+(`scope` or `scopeIds`), never a second index or a re-created collection list.
+
+Writes stay single-scope: `record`, `assert`, `forget`, `ingest-*` and every
+governance verb target exactly one scope, so choose the scope at ingest time. A
+multi-repository collection that really shares one acceptance policy can stay one
+scope — splitting is for isolation, not for organization.
 
 ## Embeddings: re-embed by default
 

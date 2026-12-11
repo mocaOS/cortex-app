@@ -1,6 +1,6 @@
 ---
 title: Security and erasure
-description: Origin binding, integrity monotonicity, instruction fencing, crypto-shredding and an offline-verifiable audit chain — with the residual risks named.
+description: Origin binding, integrity monotonicity, instruction fencing, multi-scope read authorization, crypto-shredding and an offline-verifiable audit chain — with the residual risks named.
 ---
 
 Cortex is designed to make erasure and correction **demonstrable**, not to make a promise about hardware you do not control. This page states the defences, the artefacts each one leaves, and where the guarantees stop.
@@ -63,6 +63,17 @@ The fence is a contract with the host, not enforcement inside its prompt. So the
 ## Scope below the query layer
 
 Scope is a schema key with a policy, enforced as a predicate on every base table — FTS compares it inside the match, the vector scan partitions on it, PPR builds only in-scope nodes and edges, and background jobs (cascade, rebuild, summaries) use the same predicate. A fused path that forgets one arm is a security bug, not a ranking bug, and is caught by fixtures whose records differ *only* in scope.
+
+### Multi-scope read authorization
+
+Reads may span scopes; authorization does not. Four rules apply identically over REST, the daemon's `/mcp` bridge, the standalone MCP server, the CLI and both SDKs:
+
+- **Default and wildcard are clipped.** Omitting the scope selector — or passing `"*"` — reads every existing scope the presenting API key allows. A scoped key for `[scope:repo-auth, scope:repo-billing]` never sees `scope:private`, and a key whose allowlisted scopes do not exist yet gets an honest empty answer (`status: "nothing_known"`, `scopesQueried: []`), never another scope as a fallback.
+- **Explicit unauthorized scope fails closed.** Requesting a concrete scope outside the key's allowlist (a key for `[scope:repo-auth]` asking for `scope: "scope:repo-billing"` or `scopeIds: ["scope:repo-auth", "scope:repo-billing"]`) is `403 scope_forbidden` before any existence check. The unauthorized scope is never silently dropped, and the error never discloses whether it exists, so a restricted key cannot probe tenant names by status code.
+- **Scope discovery is filtered too.** `GET /v1/scopes` and `GET /v1/scopes/stats` return only the scopes a scoped key may read, and `GET`/`PATCH /v1/scopes/:id` apply the same allowlist — a restricted key cannot enumerate counts or names for a scope it does not hold.
+- **Writes are strictly single-scope.** `record`, `assert`, `forget`, approvals, watches, work orders, ingest, enrichment, re-embedding, rebuilds, page writes and sync bundles target exactly one concrete scope. `scope: "*"` or a scope array on a mutation is `400 invalid_request`; omitting the scope keeps the existing single-scope default. There is no cross-scope write, so a tombstone, acceptance or cascade stays inside the scope that owns it.
+
+A merged graph read is a projection, not a new edge: every returned node, edge, match and hit carries its own `scopeId`, and the merge keeps **only intra-scope edges**, so multi-scope browsing never synthesizes an edge linking two scopes. Passing one concrete scope runs the unchanged single-scope pipeline, which is why `scope.cross_tenant_absent` keeps its original meaning.
 
 ## Work-order sandbox
 

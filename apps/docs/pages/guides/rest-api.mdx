@@ -1,6 +1,6 @@
 ---
 title: REST API
-description: The implemented /v1 route surface — records, recall, graph, multi-forge Git sources, thirteen built-in connector plugins, knowledge pages, compiled skills, scope ontology, signed deletion certificates, conflict resolution, bi-temporal entity timelines, TTL pruning and signed watch webhooks — plus request and response envelopes and status-code mapping.
+description: The implemented /v1 route surface — records, recall, graph, multi-forge Git sources, thirteen built-in connector plugins, knowledge pages, compiled skills, scope ontology, signed deletion certificates, conflict resolution, bi-temporal entity timelines, TTL pruning and signed watch webhooks — plus multi-scope reads, request and response envelopes and status-code mapping.
 ---
 
 Every MCP tool is also a plain HTTP route. The REST surface is the same engine
@@ -142,6 +142,28 @@ evidence by `source_uri` and returns real documents — `sourceUri`, `filename`,
 `format`, `chunkCount`, `totalBytes` and `recordedAt` — with `total`, `offset` and
 `limit` for paging. `limit` defaults to 50 and is capped at 200.
 
+The same read spans scopes on request. Omit the selector for every authorized
+scope, pass `?scope=scope:repo-auth` for one, `?scopes=scope:repo-auth,scope:repo-billing`
+for a subset (aliases `scopeIds` / `scope_ids`) or `?scope=*` for the explicit
+wildcard:
+
+```bash
+# every authorized scope, merged and paged
+curl -s 'http://127.0.0.1:8787/v1/documents?limit=20'
+
+# an explicit subset
+curl -s 'http://127.0.0.1:8787/v1/documents?scopes=scope:repo-auth,scope:repo-billing&limit=20'
+
+# one scope
+curl -s 'http://127.0.0.1:8787/v1/documents?scope=scope:repo-auth&q=handbook'
+```
+
+Each returned document carries its own `scopeId`, the response reports
+`scopesQueried`, and `total` plus the `coverage` block are aggregated across the
+queried scopes — documents are still grouped only inside one scope, never across
+scopes. `DELETE /v1/documents` remains a strictly single-scope write
+(`scope: "*"` or a scope list is `400 invalid_request`).
+
 Each row also carries its Tier D state: `embeddedChunks` (active chunks with a
 non-hash dense vector), `enrichedChunks` (active chunks with an up-to-date
 `enrichment_state` row at their current `content_hash`), `skippedLowSignalChunks`
@@ -201,7 +223,8 @@ the bare-filename fallback is capped at 500 chunks and says so with
 
 `POST /v1/recall` is the evidence-first read; the body is `RecallRequest` and the
 field-by-field schema is in the [API reference](/api). `query` is required
-(1–4096 characters). Optional fields: `scope`, `k` (1–100, default 8),
+(1–4096 characters). Optional fields: `scope` (one id or `"*"`), `scopes` /
+`scopeIds` / `scope_ids` (an array of ids or `"*"`), `k` (1–100, default 8),
 `maxTokens` (default 2000), `minStanding`, `includeHistory`, `asOf` /
 `asOfRecorded`, `embedderId`, `minRelevance`, `rerank` (default `false`),
 `useDecomposer`, `routerTau`, `evidenceBudget`, `conformalAlpha`, `recordTrace`
@@ -211,6 +234,50 @@ response carries `status` (`ok` | `nothing_known`), `items`, `fencedContext`,
 `watchDeltas` and `stats`, and every item is `instruction:
 false` — an empty scope answers `status: "nothing_known"` rather than a
 low-similarity guess.
+
+### Multi-scope recall
+
+One repository per scope (or one project, team or domain) keeps each unit's
+acceptance policy, tombstone ledger, audit chain, deletion cascade and key grant
+separate. `POST /v1/recall` reads one scope, a subset, or — by default — every
+scope the key may read, so full-brain recall needs no parameters at all:
+
+```bash
+# default: every authorized scope, clipped to the key allowlist
+curl -s -X POST http://127.0.0.1:8787/v1/recall \
+  -H 'content-type: application/json' \
+  -d '{"query":"who approved the Q3 price change","k":8}'
+
+# an explicit subset (scopeIds and scope_ids are aliases of scopes)
+curl -s -X POST http://127.0.0.1:8787/v1/recall \
+  -H 'content-type: application/json' \
+  -d '{"query":"who approved the Q3 price change",
+       "scopeIds":["scope:repo-auth","scope:repo-billing"],"k":8}'
+
+# the explicit wildcard: same authorized set as the default
+curl -s -X POST http://127.0.0.1:8787/v1/recall \
+  -H 'content-type: application/json' \
+  -d '{"query":"who approved the Q3 price change","scope":"*","k":8}'
+```
+
+`scope` (aliases `scopeId`, `scope_id`) takes one scope id or `"*"`. `scopes`,
+`scopeIds` and `scope_ids` take an array of ids or `"*"`. A concrete singular
+scope combined with a plural list, or an empty array, is `400 invalid_request`.
+An explicit scope outside a scoped key's allowlist is `403 scope_forbidden`, never
+a silent drop. Omitting the selector reads all authorized scopes.
+
+The response adds `scopesQueried` and `scopeFacets` (`[{ scopeId, count }]`,
+count descending), and `stats` adds `scopesQueried`, `scopesScreened` (how many
+scopes the zero-LLM pre-screen ranked when more than six were targeted) and
+`crossScopeScoring` (`reranker`, `dense_bm25` or `bm25_score`) — the globally
+comparable regime used to merge hits, so a weak rank-one hit in an irrelevant
+scope cannot outrank an exact hit in the right one. A single concrete scope runs
+the unchanged single-scope pipeline and keeps its existing `fencedContext`
+format, so a focused recall is byte-identical to before; a multi-scope answer
+lists `scopesQueried` and stamps `scope=<scopeId>` on each line of
+`fencedContext`, and every item keeps its own `scopeId`. Writes are unaffected:
+`record`, `assert`, `forget` and every other mutation reject `"*"` or a scope
+array with `400 invalid_request`.
 
 Recall is scope-wide, so a question that only one repository answers still returns
 every peer repository's matching chunk. `sourcePrefix` (`source_prefix`) narrows
@@ -576,6 +643,35 @@ The interactive graph is a handful of cheap reads instead of one huge one.
 so cross-edges to nodes already on the canvas are returned too. `POST /v1/graph/build`
 accepts optional `maxEntities`, `maxRelations` and `minCooccurrence`; omitted
 means promote all clean entities and pairs meeting the co-occurrence floor.
+
+The graph reads that browse or look up — `GET /v1/graph?mode=stats|entity`,
+`GET /v1/graph/core`, `GET|POST /v1/graph/entity` and
+`GET|POST /v1/graph/communities/search` — read one scope, a subset, or (by
+default) every authorized scope:
+
+```bash
+# every authorized scope: the merged core subgraph
+curl -s 'http://127.0.0.1:8787/v1/graph/core?limit=120'
+
+# an explicit subset, query form
+curl -s 'http://127.0.0.1:8787/v1/graph/core?scopes=scope:repo-auth,scope:repo-billing&limit=120'
+
+# a subset by JSON body, and the explicit wildcard
+curl -s -X POST http://127.0.0.1:8787/v1/graph/entity \
+  -H 'content-type: application/json' \
+  -d '{"query":"Weber","scopes":["scope:repo-auth","scope:repo-billing"],"limit":5}'
+curl -s -X POST http://127.0.0.1:8787/v1/graph \
+  -H 'content-type: application/json' \
+  -d '{"mode":"stats","scope":"*"}'
+```
+
+Every returned node, edge, entity match and community hit carries its own
+`scopeId`, and each response reports `scopesQueried`. A merged core subgraph
+selects the global top `limit` nodes, sums the counters and keeps **only
+intra-scope edges** — no synthetic edge ever links two scopes. An explicit scope
+outside the key's allowlist is `403 scope_forbidden`; the single-target modes
+(`why`, `neighborhood`, `contested`, `audit`, `full`) stay scope-bound, and
+`POST /v1/graph/build` remains a strictly single-scope write.
 
 `GET /v1/graph?mode=…&limit=…` (and `POST /v1/graph` with `mode`/`limit`/`offset` in the
 JSON body) is the bounded reader the MCP `cortex_graph` tool

@@ -1,6 +1,6 @@
 ---
 title: MCP server
-description: The Cortex MCP tool surface (graph, entity and community reads, background enrichment, source self-configuration, Living Knowledge Pages, compiled skills, ontology, conflict resolution, entity timelines, evidence reads, deletion certificates and TTL pruning), the stateless Streamable HTTP transport, stdio mode and backward-compatible 2025 handshakes.
+description: The Cortex MCP tool surface (graph, entity and community reads, multi-scope recall and graph selectors, background enrichment, source self-configuration, Living Knowledge Pages, compiled skills, ontology, conflict resolution, entity timelines, evidence reads, deletion certificates and TTL pruning), the stateless Streamable HTTP transport, stdio mode and backward-compatible 2025 handshakes.
 ---
 
 `cortex serve` exposes the engine as a Model Context Protocol server at
@@ -54,6 +54,10 @@ The HTTP daemon registers the tools above. The stdio package
 `cortex_watch`, `cortex_scopes` — and adds nothing that needs a live daemon. The
 table below covers both surfaces.
 
+Multi-scope search adds no tool: `cortex_recall` and `cortex_graph` take the
+scope selector as arguments (`scope_ids` / `scope_id`), so the stdio package still
+ships exactly eight canonical tools and the daemon's `/mcp` list is unchanged.
+
 | Tool | Purpose | Contract |
 | --- | --- | --- |
 | `cortex_assert` | Assert, corroborate, supersede or contest a belief | mutating · additive · non-idempotent |
@@ -92,13 +96,44 @@ takes effect when the daemon has a reranker configured; the result reports
 `stats.reranked` and `stats.rerankMs` either way.
 
 The daemon's `/mcp` bridge accepts the fuller argument set: `query`, `scope`,
-`scope_id`, `k`, `max_tokens`, `min_standing`, `include_history`, `as_of`,
-`as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `rerank`,
-`use_decomposer` and `sourcePrefix` (`source_prefix`). Setting
+`scope_id`, `scope_ids`, `k`, `max_tokens`, `min_standing`, `include_history`,
+`as_of`, `as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`,
+`rerank`, `use_decomposer` and `sourcePrefix` (`source_prefix`). Setting
 `include_evidence: false` or `include_beliefs: false` rebuilds `fencedContext`
 from the remaining item types and reports `status: "partial"`; when the filter
 empties the answer it is `status: "nothing_known"` with
 `stats.abstainReason: "filtered_by_type"`.
+
+**Scope selector.** One repository per scope keeps each unit's acceptance policy,
+tombstones, audit chain and key grant separate. `cortex_recall` reads one scope,
+a subset, or — by default — every scope the caller may read:
+
+- `scope_ids` (`string[]` or `"*"`) on the canonical stdio tool, and `scope_ids`
+  / `scope` / `scope_id` on the daemon bridge. Omitting them searches all
+  authorized scopes, clipped to the API-key allowlist; `scope_id: "*"` is the
+  explicit wildcard for the same set.
+- One concrete `scope` / `scope_id` runs the byte-identical single-scope recall.
+  A concrete id combined with `scope_ids`, or an empty list, is `invalid_request`;
+  an explicit scope outside the key's allowlist answers `scope_forbidden`, never a
+  silent drop.
+- A multi-scope answer returns `scopes_queried` (`scopesQueried` on the daemon
+  bridge) and `scope_facets` (`scopeFacets`, `[{ scope_id, count }]` in
+  snake_case), and every item still names its own `scope_id`. `stats` adds
+  `scopes_screened` and `cross_scope_scoring` when several scopes were merged.
+- Writes stay single-scope: `cortex_record`, `cortex_assert`, `cortex_forget`,
+  `cortex_work` and `cortex_watch` reject `scope_id: "*"` or a scope list with
+  `invalid_request`.
+
+```json
+{
+  "name": "cortex_recall",
+  "arguments": {
+    "query": "who approved the Q3 price change",
+    "scope_ids": ["scope:repo-auth", "scope:repo-billing"],
+    "k": 8
+  }
+}
+```
 
 `sourcePrefix` narrows a scope-wide answer to one document or repository before
 the page is rebuilt: a URI value (`gitlab://org/repo-a`) is a path-boundary
@@ -130,6 +165,14 @@ tree from a belief back to evidence roots. Pass `mode` (`why`, `neighborhood`, `
 50 and caps at 200, `offset` pages `contested`/`full`, and no mode returns an unbounded
 full-graph dump. `mode: "audit"` verifies the Ed25519 audit chain and requires the
 `admin` role.
+
+`mode: "entity"` and `mode: "stats"` also take the read-side scope selector:
+`scope_ids` (`string[]` or `"*"`), or `scope_id: "*"` on the daemon bridge, and
+they default to every authorized scope. A merged answer returns `scopes_queried`
+and stamps `scope_id` on every returned node; an explicit scope outside the key's
+allowlist is `scope_forbidden`. `mode: "neighborhood"` and the other
+single-target modes stay bound to one concrete scope, and
+`cortex_graph_build` is a strictly single-scope write.
 
 ### `cortex_graph_core`
 

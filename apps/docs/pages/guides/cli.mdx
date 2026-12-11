@@ -1,6 +1,6 @@
 ---
 title: CLI reference
-description: Every cortex verb, its flags and exit codes — init, install, serve, record, recall, assert, forget, governance, feeders, COGX/Mem0/Letta/OpenClaw/OKF importers, signed deletion certificates, conflict resolution, TTL pruning, the skill compiler and sync.
+description: Every cortex verb, its flags and exit codes — init, install, serve, record, multi-scope recall (--scope / --scopes / --all-scopes), assert, forget, governance, feeders, COGX/Mem0/Letta/OpenClaw/OKF importers, signed deletion certificates, conflict resolution, TTL pruning, the skill compiler and sync.
 ---
 
 The `cortex` binary is the whole product in one executable: onboarding, the local
@@ -21,7 +21,7 @@ cortex --version
 | `--json` | Machine-readable JSON on stdout |
 | `--dir <dataDir>` | Data directory (default `~/.cortex`, or `CORTEX_DATA_DIR`) |
 | `--db <path>` | Explicit SQLite database path (default `<dataDir>/cortex.db`) |
-| `--scope <id>` | Scope id (default `scope:private`) |
+| `--scope <id>` | Scope id for writes (default `scope:private`); read verbs default to every authorized scope unless `--scope` / `--scopes` narrows them |
 | `--principal <id>` | Principal id used on first `init` |
 | `-h`, `--help` | Usage |
 | `-V`, `--version` | Version |
@@ -39,7 +39,7 @@ how harnesses hand Cortex a structured payload.
 | `serve` | Start the local HTTP + MCP daemon and the `/ui` Inspector | `--port`, `--host`, `--api-key`, `--curator-token`, `--curator-id` |
 | `showcase` | Seed a rich demo swarm and launch the Inspector | `--port`, `--host`, `--seed-only`, `--curator-token` |
 | `record <text>` | Record immutable, signed Evidence | `--source-uri`, `--source-class`, `--idempotency-key`, `--valid-at`, `--metadata`, `--integrity` |
-| `recall <query>` | Evidence-first, fenced recall | `--k`, `--max-tokens`, `--min-standing`, `--as-of`, `--include-history` |
+| `recall <query>` | Evidence-first, fenced recall across every authorized scope by default | `--k`, `--max-tokens`, `--min-standing`, `--as-of`, `--include-history`, `--scope`, `--scopes`, `--all-scopes` |
 | `assert` | Assert, corroborate, supersede or contest a belief | `--claim-key`, `--content`, `--kind`, `--operation`, `--derived-from`, `--quote`, `--entity`, `--relation` |
 | `forget` | Retract with a value-keyed tombstone | `--evidence`, `--belief`, `--value`, `--reason`, `--shred` |
 | `graph [query]` | Inspect entities, contested beliefs and `why` lineage | positional query, `--entity`, `--belief-id`, `--depth`, `--scope` |
@@ -128,14 +128,35 @@ Repeating an `--idempotency-key` returns the stored response with
 ### `recall`
 
 ```bash
+# default: every authorized scope, clipped to the key allowlist
 cortex recall "when do deploys happen?" --k 8 --max-tokens 2000
+
+# narrow to one scope, or to an explicit subset
+cortex recall "deploy day" --scope scope:team-docs
+cortex recall "who approved the Q3 price" --scopes scope:repo-auth,scope:repo-billing
+
+# the explicit wildcard: the same authorized set as the default
+cortex recall "deploy day" --all-scopes
+
 cortex recall "deploy day" --as-of 2026-01-01T00:00:00Z --include-history
 ```
 
+`cortex recall` reads one scope, a subset, or — with no scope flag — every scope
+the calling principal may read; that is the same default as `POST /v1/recall`.
+`--scope` narrows to one id, `--scopes a,b` to an explicit list, and
+`--all-scopes` is the explicit `"*"` wildcard. An explicit scope the credentials
+do not allow fails with `403 scope_forbidden` (`scope.caller_cannot_widen`) rather
+than a silent drop. Multi-scope answers report `scopesQueried` and `scopeFacets`
+(and `stats.scopesScreened` / `stats.crossScopeScoring` when several scopes were
+merged); a single `--scope` keeps the byte-identical single-scope output.
+
 Recall is evidence-first: `items[]` lists evidence before beliefs, belief items
-carry `standing` and `citations`, every item has `score` and `instruction:
-false`, and the answer is fenced in `fencedContext`. When nothing clears the
-relevance floor the status is `nothing_known` rather than filler.
+carry `standing` and `citations`, every item has `score`, `scopeId` and
+`instruction: false`, and the answer is fenced in `fencedContext`. When nothing
+clears the relevance floor the status is `nothing_known` rather than filler.
+Writes (`record`, `assert`, `forget`, `ingest-*`, `approve`, `worker`, `export`,
+`sync`) stay strictly single-scope: `--all-scopes` or a comma list on a write is
+`400 invalid_request`.
 
 ### `assert`
 

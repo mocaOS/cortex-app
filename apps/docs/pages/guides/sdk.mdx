@@ -1,6 +1,6 @@
 ---
 title: TypeScript SDK
-description: One API, two modes — embedded createLocalCortex() and remote CortexHttpClient — for agents that remember, cite and correct.
+description: One API, two modes — embedded createLocalCortex() and remote CortexHttpClient — for agents that remember, cite and correct, with multi-scope recall (scopeIds / scope_ids) and a matching Python client.
 ---
 
 `@mocaos/cortex-client` is the v2 TypeScript SDK. Application code is written
@@ -94,6 +94,66 @@ async function ask(cortex: CortexClientInterface, question: string) {
   return answer.status === "nothing_known" ? [] : answer.items;
 }
 ```
+
+## Multi-scope recall
+
+One repository (or project, team or domain) per scope keeps each unit's
+acceptance policy, tombstones, audit chain, deletion cascade and key grant
+separate. Recall, document listing and the graph reads accept a scope selector
+and **default to every scope the caller may read** when none is given.
+
+```ts
+// unpinned client: omitting the selector searches every authorized scope
+const all = await cortex.recall({ query: "who approved the Q3 price change" });
+
+// an explicit subset, or the explicit wildcard
+const subset = await cortex.recall({
+  query: "who approved the Q3 price change",
+  scopeIds: ["scope:repo-auth", "scope:repo-billing"], // or "*"
+});
+
+const docs = await cortex.listDocuments({ scopeIds: ["scope:repo-auth"] });
+const core = await cortex.graphCore({ scopeIds: "*" });
+const hits = await cortex.lookupEntity("Weber", { scopeIds: ["scope:repo-auth"] });
+const themes = await cortex.searchCommunities("pricing", { scopeIds: ["scope:repo-auth"] });
+```
+
+The TypeScript surface is `RecallInput.scopeIds`, `ListDocumentsOptions.scopeIds`,
+`GraphCoreInput.scopeIds`, `LookupEntityOptions.scopeIds` and
+`CommunitySearchOptions.scopeIds`, each `string[] | "*"`. A client constructed
+without a pinned `scopeId` sends `"*"` by default, which the daemon clips to the
+presenting key's allowlist. A client constructed with a pinned `scopeId` — and a
+`CortexProfile`, which is pinned to `scope:profile:<slug>` — stays scoped to that
+single scope and never widens. Multi-scope answers add `scopesQueried` and
+`scopeFacets`, and `stats.scopesScreened` / `stats.crossScopeScoring` when more
+than one scope was merged. Writes are unchanged and strictly single-scope: a
+`"*"` or a scope array on `record()` / `assert()` / `forget()` is a
+`CortexHttpError` with status `400` and code `invalid_request`.
+
+The Python client takes the same selector under snake_case:
+
+```python
+from cortex_memory import CortexClient
+
+client = CortexClient()
+all_hits = client.recall("who approved the Q3 price change")        # full authorized scope
+subset = client.recall("who approved the Q3 price change",
+                       scope_ids=["scope:repo-auth", "scope:repo-billing"])
+wildcard = client.recall("who approved the Q3 price change", scope="*")
+docs = client.list_documents(scope_ids=["scope:repo-auth"])
+core = client.graph_core(scope_ids="*")
+lookup = client.lookup_entity("Weber", scope_ids=["scope:repo-auth"])
+themes = client.search_communities("pricing", scope_ids=["scope:repo-auth"])
+
+pinned = CortexClient(scope="scope:repo-auth")   # every call stays in that scope
+profile = client.profile("my-project")           # scope:profile:<slug>, never widens
+```
+
+`scope_ids: Sequence[str] | str | None` accepts a list of concrete ids or the
+string `"*"`; `scope="*"` is accepted too. Omitting both leaves the default to the
+server, which reads every authorized scope for that key. `CortexClient(scope=...)`
+pins every call to one scope, and `CortexProfile` stays strictly pinned to
+`scope:profile:<slug>`.
 
 ## Surface
 

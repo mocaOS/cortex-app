@@ -1,6 +1,6 @@
 ---
 title: Retrieval
-description: The five-arm hybrid — BM25, quantised vectors, HippoRAG-2 PPR, as-of window and scope — fused by RRF, then a bridge-aware rerank.
+description: The five-arm hybrid — BM25, quantised vectors, HippoRAG-2 PPR, as-of window and scope — fused by RRF, then a bridge-aware rerank, over one scope, a subset or every authorized scope.
 ---
 
 Recall is evidence-first and belief-augmented. Verbatim text is the default answer surface; compiled beliefs are appended, labelled and cited. The ordering is a measured decision: in a fixed retrieval→rerank→reason pipeline, storing verbatim chunks instead of LLM-extracted artifacts moved LoCoMo **28.0% → 43.9%** and LongMemEval-S **45.4% → 67.4%**.
@@ -84,7 +84,7 @@ PPR is off-switched, not asserted: with no entity links it contributes nothing a
 They are arms because a fused path that forgets either is a **bug**, not a ranking defect, and both are tested that way.
 
 - **`as_of` (two clocks).** `live(b, at)` requires `valid_at ≤ at.valid < invalid_at` *and* `recorded_at ≤ at.recorded < expired_at`. Both axes apply independently. This arm is a pure **filter**, not a ranking signal: items outside the window are absent, and a tombstone overrides every `as_of` — an erased value is absent at every point in time. Date-preferring questions are handled later by a bounded recency boost, never by admitting an out-of-window item.
-- **Scope.** Every leg takes `scope_id IN (…)` as a predicate on the base table — FTS compares it inside the match, the vector scan partitions on it, PPR builds only in-scope nodes and edges. A caller cannot widen by asking; widening needs a grant on the ancestor. The likely catastrophic bug in this category — a fused path that drops `WHERE scope` — is caught by fixtures whose records differ *only* in scope.
+- **Scope.** Every leg takes `scope_id IN (…)` as a predicate on the base table — FTS compares it inside the match, the vector scan partitions on it, PPR builds only in-scope nodes and edges. A caller cannot widen beyond its key's allowlist: an omitted scope or `"*"` is clipped to the authorized set, and an explicit scope the key does not hold fails closed with `403 scope_forbidden` (see [Multi-Scope Search](#multi-scope-search)). The likely catastrophic bug in this category — a fused path that drops `WHERE scope` — is caught by fixtures whose records differ *only* in scope.
 
 ## Fusion and boosts
 
@@ -115,6 +115,59 @@ Rerank is opt-in per call (`rerank: true`) and needs a configured reranker. When
 - the final order blends the cross-encoder rank, the pre-rerank RRF rank **and** the PPR rank;
 - bridge items may rise into slots 2–5 but never dethrone the direct evidence that round one ranked first;
 - a reranker outage sets `reranked: false` and leaves the RRF order untouched — correctness never depends on an optional model.
+
+## Multi-Scope Search
+
+One scope per unit of trust: a repository, a project, a team, a private brain.
+Each scope carries its own acceptance policy, tombstone ledger, audit chain,
+deletion cascade and API-key grant, so `scope:repo-auth` and `scope:repo-billing`
+can be read together without either one's policy leaking into the other. There is
+no second boundary concept — no collections table, no sub-scope array.
+
+Recall reads **one scope, a subset, or every authorized scope — and defaults to
+the whole authorized set.** Omitting `scope` / `scopeIds` (or passing `"*"`)
+searches every scope the caller is allowed to read, clipped to the API key's
+allowlist; a single concrete `scope` runs the byte-identical single-scope
+pipeline with zero cross-scope overhead.
+
+| Rule | Behavior |
+| --- | --- |
+| Narrow | `scope: "scope:repo-auth"` reads one scope; `scopeIds: ["scope:repo-auth", "scope:repo-billing"]` (aliases `scopes`, `scope_ids`) reads exactly those. A concrete singular scope plus a plural list, or an empty list, is `400 invalid_request`. |
+| Widen safely | `"*"` or an omitted selector resolves to every existing scope, filtered to the caller's allowlist. A scoped key for `[scope:repo-auth, scope:repo-billing]` never sees `scope:private`. |
+| Fail closed | An explicitly requested scope outside the key's allowlist is `403 scope_forbidden`, decided before any existence check — never silently dropped, and the error never reveals whether that scope exists. |
+| Writes stay single | `record`, `assert`, `forget`, approvals, watches, work orders, ingest, enrichment, rebuilds and sync target exactly one concrete scope. `"*"` or a scope array on a mutation is `400 invalid_request`. |
+
+**Zero-LLM scope pre-screening.** When a recall targets more than six scopes,
+Cortex ranks them with two cheap probes before any per-scope retrieval: one FTS5
+BM25 match across the shared lexical tables, and one embedding of the query
+scanned against each scope's vector partition. The scopes that carry signal — at
+most eight — go on to the per-scope five-arm pass; the rest are dropped without a
+model call. `stats.scopesScreened` reports how many candidates were screened, so
+searching a store with twenty scopes still resolves a needle in the seventeenth
+with bounded work.
+
+**Globally comparable cross-scope scoring.** A fused score is normalized inside
+one scope, so a mediocre rank-one hit in an irrelevant scope would otherwise
+outrank a dead-center exact hit in the right one. The merge therefore never
+trusts per-scope RRF alone:
+
+- with a cross-encoder, **one** rerank pass runs over a diverse merged window
+  (round-robin across contributing scopes) and orders items by the globally
+  comparable cross-encoder score — `stats.crossScopeScoring: "reranker"`;
+- without one, the merge combines **global FTS5 BM25** (one query over the
+  shared FTS tables, whose IDF is natively comparable because every scope lives
+  in the same virtual table) with **global dense cosine** (one query embedding,
+  exact cosine against each candidate's stored vector) —
+  `stats.crossScopeScoring: "dense_bm25"` when the embedder is calibrated,
+  `"bm25_score"` when it is not, so BM25 carries the larger weight.
+
+`items.length <= k` still holds across the merged pool, every item keeps its own
+`scopeId` and `instruction: false`, the fenced block names `scope=<scopeId>` on
+every line, `scopesQueried` lists the scopes actually read and `scopeFacets`
+(`[{ scopeId, count }]`, count descending) names the scopes that contributed. A
+scope that abstains contributes nothing; an empty authorized set is the honest
+`status: "nothing_known"` with `abstentionReason: "scope_empty"` rather than a
+fallback to some other scope.
 
 ## Abstention
 
@@ -161,6 +214,10 @@ interface RecallStats {
   fusedCandidates: number; returned: number;
   abstained: boolean; elapsedMs: number;
   reranked?: boolean; rerankMs?: number;
+  // multi-scope recall only
+  scopesQueried?: string[];
+  scopesScreened?: number;
+  crossScopeScoring?: "reranker" | "dense_bm25" | "bm25_score";
 }
 ```
 
