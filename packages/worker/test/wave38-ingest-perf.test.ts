@@ -15,10 +15,13 @@
  *     count —, `>= 2` distinct evidence mentions or `>= 2` provenance evidence
  *     ids); on a `<= 250`-entity scope every entity is still embedded, so small
  *     fixtures and governance/crosslingual scopes keep 100% of their vectors.
- *  3. **Slimmer wire preamble.** `EXTRACTION_WIRE_PREAMBLE` is at most 75% of
- *     its Wave 37 length while keeping every schema rule: `v: 1`, `e` for new
- *     `N1..` only, `t: [src, dst, PRED]`, the 5-slot verbatim claim, the
- *     0-based integer chunk, and no `source="` / `<<<CORTEX_CHUNK`.
+ *  3. **Explicit wire preamble (restored).** `EXTRACTION_WIRE_PREAMBLE` pins
+ *     the Wave 37 wording — `"answer in indexed wire form"`, the `Shape:`
+ *     line and the 5-slot verbatim quote rule — instead of a slimmer text:
+ *     live Wave 38 telemetry showed the shrunken preamble silently pushed
+ *     models back to legacy JSON (`523 → 14` wire answers for `local-agent`,
+ *     `0/33` for `qwen-4-35b-a3b` and `deepseek-v4-1-flash-1017-uncensored`,
+ *     beliefs `6,321 → 3,079`).
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
@@ -558,18 +561,31 @@ describe("Wave 38 — singleton entity embedding triage", () => {
   }, 60_000);
 });
 
-/* ------------------------------------------ 3. slimmer wire preamble */
+/* ---------------------------- 3. explicit wire-form preamble (restored) */
 
-describe("Wave 38 — slimmer extraction wire preamble", () => {
-  /** Byte length of the Wave 37 preamble (all ten schema rules spelled out). */
+describe("Wave 38 — explicit extraction wire preamble (restored in 38.1)", () => {
+  /** Byte length of the Wave 37 preamble — the text that achieved 523/535. */
   const WAVE_37_PREAMBLE_CHARS = 1288;
 
-  test("is at most 75% of the Wave 37 length while keeping every schema rule", () => {
-    expect(EXTRACTION_WIRE_PREAMBLE.length).toBeLessThanOrEqual(
-      Math.floor(WAVE_37_PREAMBLE_CHARS * 0.75),
-    );
-    // Structural invariants the prompt-fence tests already rely on.
+  /**
+   * Wave 38-2 cut the preamble to 75% by removing the explicit instruction
+   * (`"answer in indexed wire form"`) and the `Shape:` line. Live Wave 38 and
+   * Venice A/B telemetry proved the models then silently fell back to the
+   * legacy JSON answer: `local-agent` wire answers `523 → 14`,
+   * `qwen-4-35b-a3b` `0/33` wire, `deepseek-v4-1-flash-1017-uncensored` `0/33`
+   * wire — doubling output bloat and halving beliefs (`6,321 → 3,079`).
+   *
+   * So this test pins the **explicit wire-form contract** (the restored Wave
+   * 37 text, byte for byte) instead of minimising the length.
+   */
+  test("pins the explicit wire-form contract the models actually obey", () => {
+    // The restored Wave 37 text, exactly — not a re-shrunk variant.
+    expect(EXTRACTION_WIRE_PREAMBLE.length).toBe(WAVE_37_PREAMBLE_CHARS);
     expect(EXTRACTION_WIRE_PREAMBLE.startsWith("cortex/extract-wire@1")).toBe(true);
+    // The two lines Wave 38-2 dropped and the live telemetry proved load-bearing.
+    expect(EXTRACTION_WIRE_PREAMBLE).toContain("answer in indexed wire form");
+    expect(EXTRACTION_WIRE_PREAMBLE).toContain("Shape:");
+    // Structural invariants the prompt-fence tests already rely on.
     expect(EXTRACTION_WIRE_PREAMBLE).not.toContain('source="');
     expect(EXTRACTION_WIRE_PREAMBLE).not.toContain("<<<CORTEX_CHUNK");
     // `v: 1`, the E/N scaffold, relation shape and claim shape survive.
@@ -577,18 +593,21 @@ describe("Wave 38 — slimmer extraction wire preamble", () => {
     expect(EXTRACTION_WIRE_PREAMBLE).toContain('"e":[["N1","Exact Name","Type"');
     expect(EXTRACTION_WIRE_PREAMBLE).toContain('"t":[["E1","E2","PREDICATE",0]]');
     expect(EXTRACTION_WIRE_PREAMBLE).toContain('"c":[["E1","attribute"');
-    // The 5-slot verbatim-quote claim is still the default instruction.
+    // The 5-slot verbatim-quote claim is the explicit default instruction.
     expect(EXTRACTION_WIRE_PREAMBLE).toContain(
       '["E1","attribute","claim text","exact verbatim quote from chunk",chunk]',
     );
+    expect(EXTRACTION_WIRE_PREAMBLE).toContain("copied character-for-character");
+    expect(EXTRACTION_WIRE_PREAMBLE).toContain("never drop the quote");
     expect(EXTRACTION_WIRE_PREAMBLE).not.toContain("Prefer the compact 4-slot claim");
     // Every rule, not every word: new entities, closed schema, 0-based chunk,
     // one-chunk omission, no invented refs.
-    expect(EXTRACTION_WIRE_PREAMBLE).toContain("never redefine an E-ref");
-    expect(EXTRACTION_WIRE_PREAMBLE).toContain("max 16");
+    expect(EXTRACTION_WIRE_PREAMBLE).toContain("Never redefine an E-ref");
+    expect(EXTRACTION_WIRE_PREAMBLE).toContain("at most 16");
     expect(EXTRACTION_WIRE_PREAMBLE).toContain("closed Cortex relation schema");
     expect(EXTRACTION_WIRE_PREAMBLE).toContain("0-based chunk index");
+    expect(EXTRACTION_WIRE_PREAMBLE).toContain('0 or "0"');
     expect(EXTRACTION_WIRE_PREAMBLE).toContain("one-chunk pack");
-    expect(EXTRACTION_WIRE_PREAMBLE).toContain("lowest fitting ref");
+    expect(EXTRACTION_WIRE_PREAMBLE).toContain("lowest ref number that fits");
   });
 });

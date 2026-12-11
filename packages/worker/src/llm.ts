@@ -5,7 +5,9 @@
  * OpenAI-compatible `/chat/completions` endpoint (Ollama, vLLM, OpenRouter,
  * Venice, DeepSeek, …) that can return a JSON object. Everything in this file
  * is deliberately boring: zero hardcoded endpoints, zero hardcoded keys, no
- * retry policy (the worker owns retries and budgets).
+ * worker retry loop — only the transport-level exception a polite HTTP 429
+ * backoff needs, plus the one parameter-fallback retry each request shape
+ * carries (the worker still owns retries, bisection and budgets).
  */
 
 /** Structured failure from a compiler model endpoint. */
@@ -84,9 +86,112 @@ export interface OpenAICompatibleCompilerClientOptions {
    * thinking phase for structured extraction. Sent as
    * `chat_template_kwargs: { enable_thinking: false }`; an endpoint that
    * rejects the parameter is retried once without it and the client remembers
-   * the rejection. Default `true`.
+   * the rejection. Venice has no `chat_template_kwargs` and answers HTTP 400
+   * when it sees it, so a Venice endpoint gets `reasoning_effort: "none"`
+   * instead (see {@link isVeniceEndpointUrl}). Default `true`.
    */
   disableThinking?: boolean;
+  /**
+   * Wave 38.1 (P2) — upper bound for one polite HTTP 429 backoff wait, in ms.
+   * A provider hint is clamped to `[50, min(15_000, maxRateLimitWaitMs)]`; a
+   * value below `50` (including `0`) lets a caller — tests, a batch shutdown —
+   * cap the wait instead of blocking on a provider's long reset hint. Default
+   * `15_000`.
+   */
+  maxRateLimitWaitMs?: number;
+}
+
+/**
+ * Wave 38.1 (P2) — polite 429 retries per call. Two retries (three requests)
+ * is the whole budget: a provider that is still throttling after that is a
+ * caller-visible `llm.http_error`, never a worker-owned retry loop.
+ */
+export const MAX_RATE_LIMIT_RETRIES = 2;
+
+/** Backoff floor: a retry is never an instant hot loop. */
+const MIN_RATE_LIMIT_WAIT_MS = 50;
+/** Backoff ceiling: one call never blocks the ingest pipeline for longer. */
+const MAX_RATE_LIMIT_WAIT_MS = 15_000;
+
+/**
+ * True when `url` points at a Venice endpoint (`api.venice.ai` or any
+ * `*.venice.ai` host). Never throws: a malformed URL is simply not Venice, so
+ * the generic OpenAI-compatible request shape stays in charge.
+ */
+export function isVeniceEndpointUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === "api.venice.ai" || host.endsWith(".venice.ai");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Wave 38.1 (P2) — the wait before one polite 429 retry, in ms.
+ *
+ * Precedence, exactly as the live Venice/OpenAI-compatible probes showed it:
+ *
+ *  1. `x-ratelimit-reset-requests` as a Unix **millisecond timestamp**: only
+ *     used when it lies in the future, so a stale or duration-shaped value
+ *     cannot stretch the wait;
+ *  2. `retry-after` in **seconds** (the HTTP standard form providers send);
+ *  3. an exponential fallback, `1000 * (retryIndex + 1)` ms — 1 s, then 2 s.
+ *
+ * The result is clamped to `[50, 15_000]` ms, and further capped by
+ * `maxRateLimitWaitMs` so tests and operator aborts never block on a long
+ * provider hint.
+ */
+export function resolveRateLimitWaitMs(
+  headers: { get(name: string): string | null } | undefined,
+  retryIndex: number,
+  options: { maxRateLimitWaitMs?: number; now?: number } = {},
+): number {
+  const now = typeof options.now === "number" && Number.isFinite(options.now) ? options.now : Date.now();
+  const rawMaxWait = options.maxRateLimitWaitMs;
+  const maxWaitMs =
+    typeof rawMaxWait === "number" && Number.isFinite(rawMaxWait) && rawMaxWait >= 0
+      ? rawMaxWait
+      : MAX_RATE_LIMIT_WAIT_MS;
+  const ceiling = Math.max(0, Math.min(MAX_RATE_LIMIT_WAIT_MS, maxWaitMs));
+  const floor = Math.min(MIN_RATE_LIMIT_WAIT_MS, ceiling);
+  const clamp = (ms: number): number =>
+    Math.min(ceiling, Math.max(floor, Math.round(ms)));
+
+  const resetRaw = headers?.get("x-ratelimit-reset-requests")?.trim();
+  if (resetRaw !== undefined && resetRaw.length > 0) {
+    const resetAt = Number(resetRaw);
+    if (Number.isFinite(resetAt) && resetAt > now) return clamp(resetAt - now);
+  }
+  const retryAfterRaw = headers?.get("retry-after")?.trim();
+  if (retryAfterRaw !== undefined && retryAfterRaw.length > 0) {
+    const retryAfterSeconds = Number(retryAfterRaw);
+    if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0) {
+      return clamp(retryAfterSeconds * 1000);
+    }
+  }
+  const index = Number.isFinite(retryIndex) ? Math.max(0, Math.trunc(retryIndex)) : 0;
+  return clamp(1000 * (index + 1));
+}
+
+/**
+ * Abort-aware sleep: resolves `true` when the wait elapsed and `false` the
+ * moment `signal` aborts, so an operator abort during a 429 backoff is as
+ * instant as one during the request and the timer is always cleared.
+ */
+function waitForRetry(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    const finish = (elapsed: boolean): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(elapsed);
+    };
+    const onAbort = (): void => finish(false);
+    const timer = setTimeout(() => finish(true), ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**
@@ -105,6 +210,19 @@ function rejectsChatTemplateKwargs(status: number, body: string): boolean {
   if (status !== 400 && status !== 422) return false;
   const lower = body.toLowerCase();
   return lower.includes("chat_template_kwargs") || lower.includes("enable_thinking");
+}
+
+/**
+ * Wave 38.1 (P2) — true when a 400/422 body names `reasoning_effort`, the
+ * Venice thinking-off parameter. Venice never accepts `chat_template_kwargs`
+ * (HTTP 400 `Unrecognized key(s)`), and an older gateway may not know
+ * `reasoning_effort` either; one fallback retry keeps
+ * `venice_parameters: { include_venice_system_prompt: false }` in place.
+ */
+function rejectsReasoningEffort(status: number, body: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  const lower = body.toLowerCase();
+  return lower.includes("reasoning_effort") || lower.includes("reasoning effort");
 }
 
 /** Rough, deliberately conservative token estimate used for budget reservations. */
@@ -237,6 +355,9 @@ function normalizeUsage(
  *   - `temperature: 0`, `response_format: { type: "json_object" }`
  *   - bounded by an AbortController timeout
  *   - Bearer auth only when an API key is supplied
+ *   - Venice hosts get `venice_parameters.include_venice_system_prompt: false`
+ *     and `reasoning_effort: "none"` instead of `chat_template_kwargs`
+ *   - polite HTTP 429 backoff for at most {@link MAX_RATE_LIMIT_RETRIES} retries
  *   - JSON extraction tolerates markdown fences and small-model chatter
  */
 export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
@@ -249,9 +370,18 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
   private readonly fetchImpl: CompilerFetch;
   private readonly extraHeaders: Record<string, string>;
   private readonly disableThinking: boolean;
+  private readonly maxRateLimitWaitMs: number;
+  /**
+   * Wave 38.1 (P2) — true when the endpoint host is Venice. Venice rejects
+   * `chat_template_kwargs` outright and prepends ~1,103 tokens of default
+   * persona system prompt unless `venice_parameters.include_venice_system_prompt`
+   * is `false`, so it gets its own request shape.
+   */
+  private readonly veniceEndpoint: boolean;
   /**
    * `null` until the endpoint has answered once; `false` once it rejected
-   * `chat_template_kwargs`, so later calls skip the doomed parameter.
+   * `chat_template_kwargs` (generic endpoints) or `reasoning_effort` (Venice),
+   * so later calls skip the doomed parameter.
    */
   private thinkingFlagAccepted: boolean | null = null;
 
@@ -285,6 +415,13 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
     this.fetchImpl = options.fetch ?? globalThis.fetch;
     this.extraHeaders = options.headers ?? {};
     this.disableThinking = options.disableThinking !== false;
+    this.maxRateLimitWaitMs =
+      typeof options.maxRateLimitWaitMs === "number" &&
+      Number.isFinite(options.maxRateLimitWaitMs) &&
+      options.maxRateLimitWaitMs >= 0
+        ? options.maxRateLimitWaitMs
+        : MAX_RATE_LIMIT_WAIT_MS;
+    this.veniceEndpoint = isVeniceEndpointUrl(this.url);
 
     if (typeof this.fetchImpl !== "function") {
       throw new CompilerLlmError(
@@ -320,8 +457,10 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
     // First attempt carries the thinking-off flag unless this endpoint already
     // rejected it; the fallback retry runs exactly once.
     let includeThinkingFlag = this.disableThinking && this.thinkingFlagAccepted !== false;
+    let thinkingFallbackUsed = false;
+    let rateLimitRetries = 0;
 
-    for (let attempt = 0; ; attempt += 1) {
+    for (;;) {
       if (signal?.aborted) throw abortedError();
       const controller = new AbortController();
       let timedOut = false;
@@ -339,6 +478,7 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
       signal?.addEventListener("abort", onCallerAbort, { once: true });
       let text: string;
       let status: number;
+      let rateLimitHeaders: Headers | undefined;
       try {
         const response = await this.fetchImpl(this.url, {
           method: "POST",
@@ -349,9 +489,19 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
             temperature: this.temperature,
             max_tokens: Math.max(1, Math.floor(maxTokens)),
             response_format: { type: "json_object" },
-            ...(includeThinkingFlag
-              ? { chat_template_kwargs: { enable_thinking: false } }
-              : {}),
+            ...(this.veniceEndpoint
+              ? {
+                  // Venice answers HTTP 400 to `chat_template_kwargs` and, left
+                  // alone, prepends ~1,103 tokens of default persona system
+                  // prompt to every extraction call. `reasoning_effort: "none"`
+                  // is the documented thinking-off switch there (live probes:
+                  // HTTP 200, reasoning_tokens 0 on DeepSeek and Qwen).
+                  venice_parameters: { include_venice_system_prompt: false },
+                  ...(includeThinkingFlag ? { reasoning_effort: "none" } : {}),
+                }
+              : includeThinkingFlag
+                ? { chat_template_kwargs: { enable_thinking: false } }
+                : {}),
             messages: [
               { role: "system", content: systemPrompt },
               { role: "user", content: userPrompt },
@@ -359,6 +509,7 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
           }),
         });
         status = response.status;
+        rateLimitHeaders = response.headers;
         // Aborting `controller.signal` while the body streams is what makes
         // this line throw instead of waiting out a slow endpoint.
         text = await response.text();
@@ -385,11 +536,38 @@ export class OpenAICompatibleCompilerClient implements CompilerLlmClient {
         signal?.removeEventListener("abort", onCallerAbort);
       }
 
+      /**
+       * Wave 38.1 (P2) — polite 429 backoff. A provider that answers
+       * `Retry-After` / `x-ratelimit-reset-requests` is telling us exactly how
+       * long it needs; the wait honours that hint (clamped), and the caller's
+       * abort signal cuts it short so an operator abort is still instant.
+       */
+      if (status === 429 && rateLimitRetries < MAX_RATE_LIMIT_RETRIES) {
+        const waitMs = resolveRateLimitWaitMs(rateLimitHeaders, rateLimitRetries, {
+          maxRateLimitWaitMs: this.maxRateLimitWaitMs,
+        });
+        rateLimitRetries += 1;
+        const elapsed = await waitForRetry(waitMs, signal);
+        if (!elapsed || signal?.aborted) throw abortedError();
+        continue;
+      }
+
       if (status < 200 || status >= 300) {
-        if (includeThinkingFlag && attempt === 0 && rejectsChatTemplateKwargs(status, text)) {
-          this.thinkingFlagAccepted = false;
-          includeThinkingFlag = false;
-          continue;
+        if (includeThinkingFlag && !thinkingFallbackUsed) {
+          /**
+           * One fallback retry per call. Venice is only ever asked to drop
+           * `reasoning_effort` (its `venice_parameters` stay); a generic
+           * endpoint keeps its original `chat_template_kwargs` fallback.
+           */
+          const rejected = this.veniceEndpoint
+            ? rejectsReasoningEffort(status, text)
+            : rejectsChatTemplateKwargs(status, text);
+          if (rejected) {
+            this.thinkingFlagAccepted = false;
+            includeThinkingFlag = false;
+            thinkingFallbackUsed = true;
+            continue;
+          }
         }
         throw new CompilerLlmError(
           "llm.http_error",

@@ -25,12 +25,19 @@
  *    The same pack always yields the same refs.
  *  - **The preamble is a byte-constant prefix.** {@link EXTRACTION_WIRE_PREAMBLE}
  *    is placed *first* in the user prompt, before anything pack-specific. It is
- *    deliberately the shortest wording that still states every schema rule: the
- *    Wave 37 live telemetry showed no cross-request prefix cache hit
- *    (`cached_tokens = 1`), so each extra word is paid on every one of a run's
- *    extraction calls. It is also free of the two
- *    markers the prompt-fence tests scan for (`source="` and
+ *    free of the two markers the prompt-fence tests scan for (`source="` and
  *    `<<<CORTEX_CHUNK`), so a wire prompt still reads as one plain block.
+ *
+ *    **Wave 38-2 shrank it; Wave 38.1 restores the Wave 37 wording.** The
+ *    slimmer preamble dropped the explicit instruction ("answer in indexed wire
+ *    form:") and the `Shape:` line and relied on the schema lines alone. Live
+ *    Wave 38 + Venice A/B telemetry showed the models silently fell back to the
+ *    legacy JSON answer instead: `local-agent` answered in wire form `523 → 14`
+ *    times, `qwen-4-35b-a3b` `0/33`, and
+ *    `deepseek-v4-1-flash-1017-uncensored` `0/33`. The legacy answers doubled
+ *    output bloat and halved the beliefs written (`6,321 → 3,079`). The
+ *    explicit wire-form instruction is therefore load-bearing, and the restored
+ *    preamble is deliberately *not* re-shrunk.
  *  - **The decode is fail-closed and never throws.**
  *    {@link decodeExtractionWire} either returns the legacy payload untouched
  *    (`mode: "legacy"` — every pre-Wave-35 model and every mock transport keeps
@@ -72,14 +79,16 @@ const MIN_WIRE_NAME_CHARS = 3;
  *    so a regex that scans for them never sees a phantom chunk.
  */
 export const EXTRACTION_WIRE_PREAMBLE = [
-  "cortex/extract-wire@1 — one JSON object, no prose.",
-  '{"v":1,"e":[["N1","Exact Name","Type",["alias"],[0,2]]],"t":[["E1","E2","PREDICATE",0]],"c":[["E1","attribute","one-sentence content","exact verbatim quote from chunk",0]]}',
-  'e: only new entities — "N1", "N2", … from 1, max 16; never redefine an E-ref.',
-  't: [src, dst, PREDICATE, chunk]: E/N-refs, predicate from the closed Cortex relation schema, 0-based chunk index (0 or "0", never a name; omissible in a one-chunk pack).',
-  'c: [src, attr, claim, quote, chunk]: attr after "#", quote exact verbatim, chunk as above.',
-  'Always use the 5-slot claim ["E1","attribute","claim text","exact verbatim quote from chunk",chunk]; copy the quote character-for-character (claim text may paraphrase, quote never).',
-  "A 4-slot claim without a quote is accepted only if its content is verbatim in the cited chunk; otherwise dropped.",
-  "Use the lowest fitting ref; never invent a ref, index or value; omit what the evidence does not state.",
+  "cortex/extract-wire@1 — answer in indexed wire form: exactly one JSON object, no prose.",
+  'Shape: {"v":1,"e":[["N1","Exact Name","Type",["alias"],[0,2]]],"t":[["E1","E2","PREDICATE",0]],"c":[["E1","attribute","one-sentence content","exact verbatim quote from chunk",0]]}',
+  'e: only entities this pack has not indexed yet — "N1", "N2", … counting up from 1, at most 16. Never redefine an E-ref.',
+  "t: relations — the two endpoints are E-refs or N-refs, then a predicate from the closed Cortex relation schema, then the 0-based chunk index.",
+  'c: claims — subject ref, then the attribute after "#", then the content, then the exact verbatim quote, then the 0-based chunk index.',
+  'Always write the 5-slot claim ["E1","attribute","claim text","exact verbatim quote from chunk",chunk].',
+  "The quote is copied character-for-character from that chunk, so the claim text may paraphrase while the quote stays exact; never drop the quote.",
+  "A 4-slot claim without a quote is still accepted, but only when its content appears verbatim in the cited chunk — otherwise the claim is dropped.",
+  'The chunk slot accepts the plain index: 0 or "0", never a name. In a one-chunk pack the index may be omitted.',
+  "Use the lowest ref number that fits, never invent a ref, an index or a value, and omit what the evidence does not state.",
 ].join("\n");
 
 /** One curated scope entity offered to the scaffold. */
