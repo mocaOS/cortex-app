@@ -14,7 +14,128 @@ Import is the *content* half of the move. The *capability* half — what you gai
 by leaving a Neo4j + FastAPI + Next.js stack for one process, and the one suite
 v1 still wins — is measured on [v1 vs v2](/v1-vs-v2).
 
-## The archive
+## Live API migration (for agents and remote instances)
+
+If your v1 instance is still running and reachable over HTTP, an agent can
+migrate it end-to-end without SSH access or a manual ZIP upload — pulling clean
+extracted text from v1 and feeding it straight into the new daemon's structural
+chunker, embedder and enrichment pipeline.
+
+Point your agent at this section with the old v1 base URL + API key and the
+new Cortex base URL + admin API key:
+
+### 1. Audit the old instance before copying anything
+
+```bash
+# Check document count, collections and sources on v1
+curl -sS -H "X-API-Key: $OLD_KEY" "$OLD_URL/api/stats"
+curl -sS -H "X-API-Key: $OLD_KEY" "$OLD_URL/api/collections"
+curl -sS -H "X-API-Key: $OLD_KEY" "$OLD_URL/api/documents?limit=200&offset=0"
+```
+
+Inspect what is actually in the library before copying. If the old instance
+only indexed outdated v1 repository docs or Neo4j guides, seed the new
+instance from your current repository or docs instead of migrating stale
+material.
+
+### 2. Export documents and extracted text from v1
+
+Paginate `GET /api/documents?limit=500&offset=<n>` until `documents.length < 500`,
+then fetch each document's extracted text from
+`GET /api/documents/{id}/content` (`full_content`, falling back to ordered
+`chunks[].content` joined by `\n\n`).
+
+Because v1 has already extracted text from PDFs, office files and transcripts,
+fetching `/content` migrates the full corpus cleanly without needing OCR on the
+new host. Cache each `{ meta, content }` JSON file locally so an interrupted
+migration can resume without re-downloading.
+
+### 3. Batch-ingest with structural chunking
+
+Send documents to `POST /v1/ingest/batch` with `chunk: true` in smooth batches
+(up to ~20 files or ≤ 2.5 MB per request) and poll
+`GET /v1/ingest/status?jobId=<id>` until `status === "completed"`:
+
+```bash
+curl -sS -X POST "$NEW_URL/v1/ingest/batch" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: $NEW_ADMIN_KEY" \
+  -d '{
+    "chunk": true,
+    "files": [
+      {
+        "name": "Collective/article-title.md",
+        "text": "# article-title.md\n\n> Collection: Collective\n> Source: ...\n> Legacy-ID: ...\n\n---\n\n<full_content>"
+      }
+    ]
+  }'
+```
+
+Migration conventions that prevent subtle issues:
+
+- **Preserve collection provenance without fragmenting search:** prefix the
+  logical filename with `<Collection>/` (and include a short metadata header)
+  inside one shared scope so cross-collection multi-hop retrieval works out of
+  the box. Split into separate scopes only when collections require strict
+  tenant isolation.
+- **Disambiguate duplicate filenames:** if two v1 documents share the same
+  filename, prepend the first 8 characters of the legacy document ID
+  (`<id8>--<filename>.md`) so each document gets a unique `source_uri`.
+- **Keep `.md` / `.txt` extensions** when uploading already-extracted text so
+  the structural Markdown chunker splits on headings and coalesces short
+  fragments automatically.
+- **Record progress per document ID** in a local checkpoint file so reruns are
+  resumable and idempotent.
+
+### 4. Verify vectors and trigger Tier D enrichment
+
+If `CORTEX_EMBEDDING_MODEL` is already configured on the target daemon,
+`POST /v1/ingest/batch` embeds chunks as they land. Otherwise run an in-place
+backfill after configuring embeddings:
+
+```bash
+curl -sS -X POST "$NEW_URL/v1/reembed" -H "X-API-Key: $NEW_ADMIN_KEY" -d '{}'
+curl -sS -H "X-API-Key: $NEW_ADMIN_KEY" "$NEW_URL/v1/reembed/status"
+```
+
+Then kick off parallel LLM graph, belief and community enrichment in the
+background (if `CORTEX_INGEST_MODEL` is configured):
+
+```bash
+curl -sS -X POST "$NEW_URL/v1/enrich" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: $NEW_ADMIN_KEY" \
+  -d '{}'
+
+# Poll until status == "completed" and graphComplete == true
+curl -sS -H "X-API-Key: $NEW_ADMIN_KEY" "$NEW_URL/v1/enrich/status"
+```
+
+### 5. Mint least-privilege keys and verify before cutover
+
+Never hand a public website or chat proxy the admin key. Mint a dedicated
+`read` key for public search/chat apps and keep writes on a separate `ingest`
+or `admin` key:
+
+```bash
+# Verify document count, recall and audit chain
+curl -sS -H "X-API-Key: $NEW_ADMIN_KEY" "$NEW_URL/v1/documents?limit=5"
+curl -sS -X POST "$NEW_URL/v1/recall" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: $NEW_ADMIN_KEY" \
+  -d '{"query":"a known phrase from your archive","k":5,"rerank":true}'
+curl -sS -X POST "$NEW_URL/v1/verify" -H "X-API-Key: $NEW_ADMIN_KEY" -d '{}'
+
+# Mint a read-only key for public frontends
+curl -sS -X POST "$NEW_URL/v1/keys" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: $NEW_ADMIN_KEY" \
+  -d '{"name":"public-library-readonly","role":"read"}'
+```
+
+---
+
+## Offline archive import (`cortex import-v1`)
 
 A v1 export is a ZIP with a `manifest.json` and NDJSON sections. Import never
 trusts it: the archive is checked for zip-slip entries, traversal and
@@ -98,7 +219,7 @@ return the chunk that contains it, a forget must list the affected beliefs, and
 | `ENABLE_REMOTE_MCP` | always on via `cortex serve` |
 | `ENABLE_APPS`, `/apps/*` | dropped |
 | `EMBEDDING_MODEL`, `EMBEDDING_DIMENSION` | local preset via `CORTEX_EMBEDDING_ONNX_PRESET`, or a remote `CORTEX_EMBEDDING_*` endpoint |
-| `RERANKER_SERVICE_URL` | off by default; `CORTEX_RERANK=on` |
+| `RERANKER_SERVICE_URL` | built-in CPU reranker on by default (`CORTEX_RERANK_MODEL=cpu`); set a remote model for GPU rerank or `CORTEX_RERANK=off` |
 | `ASK_DEADLINE_SECONDS` | local recall deadline (`CORTEX_RECALL_DEADLINE_MS` in the spec) |
 | Shared admin `API_KEY` | per-principal keys plus the curator credential |
 | `COLLECTION_*` | scopes and policies |
