@@ -121,11 +121,6 @@ jobs:
   npm-packages:
     name: npm packages (@mocaos/*)
     needs: verify-gates
-    # The tag is immutable, so a release still completes when NPM_TOKEN has not
-    # been configured yet: npm is skipped (the registry keeps the last version)
-    # while the GitHub Release still lands. Once NPM_TOKEN exists, a re-run of
-    # the same tag publishes only what is still missing (npm view resumability).
-    if: ${{ secrets.NPM_TOKEN != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -170,15 +165,18 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "staged $version in $pack_root"
 
-      - name: Confirm NPM_TOKEN is configured
+      - name: Detect NPM_TOKEN (publishing is optional, the tag never blocks)
+        id: npm
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
           if [ -z "${NPM_TOKEN:-}" ]; then
-            echo "::error::tag $GITHUB_REF_NAME expects a publish, but NPM_TOKEN is not configured for this repository" >&2
-            exit 1
+            echo "has_npm=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::NPM_TOKEN is not configured; npm publishing is skipped for $GITHUB_REF_NAME (a re-run of the same tag later publishes only what is still missing)"
+          else
+            echo "has_npm=true" >> "$GITHUB_OUTPUT"
           fi
 
       # Publishes exactly the staged, smoke-tested directories — never the
@@ -187,7 +185,7 @@ jobs:
       # registry. The dist-tag comes from the packed version, so a prerelease can
       # never move `latest`. Strictly tag-gated: a manual dispatch never publishes.
       - name: Publish to npm
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && steps.npm.outputs.has_npm == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
@@ -221,7 +219,7 @@ jobs:
           done
 
       - name: Verify the registry serves what was published
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && steps.npm.outputs.has_npm == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
@@ -245,6 +243,9 @@ jobs:
     needs: verify-gates
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    # PyPI OIDC trusted publishing has to be configured once on pypi.org; until
+    # then the wheel still builds and imports, and the tag must not go red.
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
