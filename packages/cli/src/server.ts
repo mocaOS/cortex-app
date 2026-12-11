@@ -49,6 +49,7 @@ import {
   verifyDeletionCertificate,
   verifySignature,
   SKILL_CATEGORIES,
+  type ApiKeyRecord,
   type ApiKeyRole,
   type BeliefInput,
   type BeliefKind,
@@ -148,6 +149,7 @@ import {
 import {
   authenticateRequest,
   authorizeMcpCall,
+  crossSiteRequestViolation,
   isAuthEnforced,
   keyAllowsScopeId,
   presentedApiKey,
@@ -296,6 +298,17 @@ export interface CortexHttpServer {
   handle(request: Request): Promise<Response>;
   listen(port?: number, host?: string): Promise<{ url: string; host: string; port: number }>;
   close(): Promise<void>;
+}
+
+/**
+ * Transport facts the Web `Request` cannot carry.
+ *
+ * `peerAddress` is the socket peer, used to key the `/ui/login` brute-force
+ * limiter on something a client cannot spoof (forwarded headers are only
+ * trusted when this peer is a local/LAN proxy).
+ */
+export interface CortexHttpTransport {
+  peerAddress?: string;
 }
 
 const CORS_HEADERS: Record<string, string> = {
@@ -3457,6 +3470,42 @@ export function curatorPendingBody(engine: CortexEngine, scopeFilter?: string): 
     counts,
     total: pending.length,
     scopes: scopeIds.length,
+  };
+}
+
+/**
+ * Restrict one curator-queue payload to the scopes a scoped key may see.
+ *
+ * `/v1/curator/pending` is the single cross-scope read (an off-agent human
+ * reviews every scope at once), so a key allowlisted to one scope must get
+ * that scope's rows — and matching standing counters — or nothing at all.
+ */
+export function filterCuratorPendingByKey(body: JsonObject, record: ApiKeyRecord): JsonObject {
+  if (record.scopes.includes("*")) return body;
+  const rows = Array.isArray(body["pending"]) ? (body["pending"] as JsonObject[]) : [];
+  const allowed = rows.filter((row) =>
+    keyAllowsScopeId(record, typeof row["scopeId"] === "string" ? row["scopeId"] : undefined),
+  );
+  const counts: Record<"proposed" | "corroborated" | "contested", number> = {
+    proposed: 0,
+    corroborated: 0,
+    contested: 0,
+  };
+  for (const row of allowed) {
+    const standing = row["standing"];
+    if (standing === "proposed" || standing === "corroborated" || standing === "contested") {
+      counts[standing] += 1;
+    }
+  }
+  const scopes = new Set(allowed.map((row) => String(row["scopeId"] ?? "")));
+  return {
+    ...body,
+    pending: allowed,
+    items: allowed,
+    beliefs: allowed,
+    counts,
+    total: allowed.length,
+    scopes: scopes.size,
   };
 }
 
@@ -7619,7 +7668,11 @@ async function requestScopeHint(
   return undefined;
 }
 
-async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Response> {
+async function dispatch(
+  request: Request,
+  ctx: CortexHttpContext,
+  transport?: CortexHttpTransport,
+): Promise<Response> {
   STARTED_AT.set(ctx.engine, STARTED_AT.get(ctx.engine) ?? Date.now());
   const options = ctx.options ?? {};
   const limit = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
@@ -7637,24 +7690,43 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
 
   // `POST /ui/login` — password / key → signed `cortex_ui_session` cookie.
   // Mounted before agent auth for the same reason `/ui` is: the browser has no
-  // key yet, only a human at the keyboard.
+  // key yet, only a human at the keyboard. It still carries the same
+  // Origin / Sec-Fetch-Site veto as every cookie-authenticated mutation, so a
+  // hostile page cannot log the browser into an attacker's session (and a
+  // header-less curl/API call is still accepted).
   if (path === "/ui/login") {
     if (method !== "POST") return methodNotAllowed(path, method);
+    const veto = crossSiteRequestViolation(request);
+    if (veto) {
+      return jsonResponse(
+        { success: false, error: veto, code: "csrf_forbidden" },
+        403,
+      );
+    }
     return handleUiLogin({
       request,
       ...(options.apiKey ? { apiKey: options.apiKey } : {}),
       secret: uiSessionSecret(ctx),
       keyStore,
-      open: !authEnforced,
+      enforced: authEnforced,
+      ...(transport?.peerAddress ? { peerAddress: transport.peerAddress } : {}),
       url,
     });
   }
 
   // `POST /ui/logout` — the session is stateless, so clearing the cookie is
-  // the whole logout. Always succeeds, even with no cookie.
+  // the whole logout. Same origin veto as login: a hostile page must not be
+  // able to force a cross-site sign-out.
   if (path === "/ui/logout") {
     if (method !== "POST") return methodNotAllowed(path, method);
-    return handleUiLogout();
+    const veto = crossSiteRequestViolation(request);
+    if (veto) {
+      return jsonResponse(
+        { success: false, error: veto, code: "csrf_forbidden" },
+        403,
+      );
+    }
+    return handleUiLogout(request, url);
   }
 
   // The Inspector surface is mounted BEFORE agent auth so a browser can load
@@ -7695,8 +7767,18 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
     // The curator queue names who is allowed to approve, so it is not public
     // once the daemon enforces auth: a curator token, an API key or a `/ui`
     // session cookie must prove the caller.
+    const rawScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+    let curatorAuth: RequestAuth | undefined;
     if (authEnforced && !curatorOk) {
-      const gate = authenticateRequest(request, authOptions, keyStore, "read");
+      // The requested scope is the key's scope hint: asking for a scope the
+      // key does not own is `403 scope_forbidden`, exactly like `/v1/*`.
+      const gate = authenticateRequest(
+        request,
+        authOptions,
+        keyStore,
+        "read",
+        rawScope ?? undefined,
+      );
       if (!gate.ok) {
         return jsonResponse(
           {
@@ -7704,15 +7786,21 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
             error: "GET /v1/curator/pending requires a curator token, API key or /ui session",
             code: gate.code,
           },
-          401,
+          gate.status,
         );
       }
+      curatorAuth = gate.auth;
     }
-    const rawScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
     const scopeFilter = rawScope
       ? resolveScopeId(ctx.engine, rawScope, options.defaultScopeId)
       : undefined;
-    return jsonResponse(curatorPendingBody(ctx.engine, scopeFilter));
+    let body = curatorPendingBody(ctx.engine, scopeFilter);
+    if (!scopeFilter && curatorAuth?.mode === "scoped" && curatorAuth.record) {
+      // No explicit scope asked for: never leak another scope's beliefs to a
+      // scope-restricted key.
+      body = filterCuratorPendingByKey(body, curatorAuth.record);
+    }
+    return jsonResponse(body);
   }
 
   if (path === "/v1/approve") {
@@ -8766,11 +8854,12 @@ async function dispatch(request: Request, ctx: CortexHttpContext): Promise<Respo
 export async function handleHttpRequest(
   request: Request,
   ctx: CortexHttpContext,
+  transport?: CortexHttpTransport,
 ): Promise<Response> {
   const startedAt = Date.now();
   let response: Response;
   try {
-    response = await dispatch(request, ctx);
+    response = await dispatch(request, ctx, transport);
   } catch (error) {
     response = errorResponse(error);
   }
@@ -8854,7 +8943,9 @@ async function handleNodeRequest(
     }
     const init: RequestInit = { method, headers };
     if (body.length > 0) init.body = new Uint8Array(body);
-    const webResponse = await handleHttpRequest(new Request(url.toString(), init), ctx);
+    const webResponse = await handleHttpRequest(new Request(url.toString(), init), ctx, {
+      ...(request.socket?.remoteAddress ? { peerAddress: request.socket.remoteAddress } : {}),
+    });
     const payload = Buffer.from(await webResponse.arrayBuffer());
     const outHeaders: Record<string, string> = {};
     webResponse.headers.forEach((value, key) => {

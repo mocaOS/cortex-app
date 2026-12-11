@@ -163,6 +163,20 @@ export const SIGN_IN_JS = `
     if (errorBox.removeAttribute) errorBox.removeAttribute('hidden');
   }
 
+  /**
+   * A key saved by an older Inspector (or by a previous session) must never
+   * shadow the fresh HttpOnly session cookie: the client would send it as
+   * X-API-Key and a revoked key would break /health. Drop it before reloading.
+   */
+  function clearStaleKeys() {
+    try {
+      if (window.localStorage) window.localStorage.removeItem('cortex.apiKey');
+    } catch (err) {}
+    try {
+      if (window.sessionStorage) window.sessionStorage.removeItem('cortex.apiKey');
+    } catch (err) {}
+  }
+
   if (input && input.focus) input.focus();
   if (!form || !form.addEventListener || !window.fetch) return;
 
@@ -187,6 +201,7 @@ export const SIGN_IN_JS = `
       });
     }).then(function (result) {
       if (result && result.ok) {
+        clearStaleKeys();
         window.location.reload();
         return;
       }

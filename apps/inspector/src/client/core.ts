@@ -2093,11 +2093,26 @@ export const CLIENT_CORE = `
     });
   }
 
+  /**
+   * A key persisted by an older session can outlive its revocation and shadow
+   * the fresh HttpOnly cookie (it is sent as X-API-Key, so /health would 401).
+   * Signing out drops it from both web storages before the cookie is cleared.
+   */
+  function clearStaleKeys() {
+    try {
+      if (window.localStorage) window.localStorage.removeItem('cortex.apiKey');
+    } catch (err) {}
+    try {
+      if (window.sessionStorage) window.sessionStorage.removeItem('cortex.apiKey');
+    } catch (err) {}
+  }
+
   function bindSignOut() {
     var button = $('ui-signout-btn');
     if (!button || !button.addEventListener) return;
     button.addEventListener('click', function (event) {
       if (event && event.preventDefault) event.preventDefault();
+      clearStaleKeys();
       request('/ui/logout', { method: 'POST' }).then(function () {
         window.location.reload();
       }, function () {

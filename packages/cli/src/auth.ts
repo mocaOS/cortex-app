@@ -344,14 +344,23 @@ export function isAuthEnforced(options: AuthOptions, keyStore: ApiKeyStore): boo
   if (!enforced) return false;
   try {
     return keyStore.hasActiveKeys();
-  } catch {
-    // A pre-`api_keys` database answers `false` instead of taking the daemon down.
-    return false;
+  } catch (error) {
+    // A database from before `api_keys` existed answers `false`; every other
+    // failure (locked/busy/IO) must FAIL CLOSED so an outage cannot open the
+    // daemon.
+    const message = error instanceof Error ? error.message : String(error);
+    return !/no such table/iu.test(message);
   }
 }
 
 /** Methods where a cookie credential needs CSRF evidence. */
 const CSRF_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+/**
+ * `Sec-Fetch-Site` values a same-origin browser request may carry.
+ * `same-site` is rejected as well: a sibling subdomain is not this daemon.
+ */
+const SAFE_FETCH_SITES = new Set(["same-origin", "none"]);
 
 /**
  * The request's effective origin, honouring a TLS-terminating proxy, so a
@@ -367,17 +376,19 @@ function effectiveOrigin(request: Request): { protocol: string; host: string } {
 }
 
 /**
- * CSRF veto for cookie-authenticated mutations.
+ * Origin / Fetch-Metadata veto for one request.
  *
- * Browsers attach the session cookie to cross-site POSTs; a presented key is
- * never attached automatically and stays unaffected. A `cross-site`
- * `Sec-Fetch-Site` is rejected outright, and an `Origin` header must match the
- * origin this request effectively reached.
+ * Returns a message when the request PROVES it came from another origin, and
+ * `undefined` when it carries no evidence at all (curl, server-to-server API
+ * calls) or the evidence is same-origin. Browsers always attach `Origin` to a
+ * non-GET fetch/form POST and `Sec-Fetch-Site` to every request, so an
+ * attacker-forged mutation cannot slip through.
  */
-function cookieCsrfViolation(request: Request): string | undefined {
-  if (!CSRF_METHODS.has(request.method.toUpperCase())) return undefined;
+export function crossSiteRequestViolation(request: Request): string | undefined {
   const site = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
-  if (site === "cross-site") return "cross-site cookie request rejected";
+  if (typeof site === "string" && site.length > 0 && !SAFE_FETCH_SITES.has(site)) {
+    return `Sec-Fetch-Site ${site} is not same-origin`;
+  }
   const origin = request.headers.get("origin");
   if (origin === null) return undefined;
   let parsed: URL;
@@ -387,13 +398,25 @@ function cookieCsrfViolation(request: Request): string | undefined {
     return `origin ${JSON.stringify(origin)} is not a URL`;
   }
   const expected = effectiveOrigin(request);
+  const expectedLabel = `${expected.protocol}://${expected.host}`;
   if (parsed.protocol.replace(/:$/u, "").toLowerCase() !== expected.protocol) {
-    return `origin ${parsed.origin} does not match ${expected.protocol}://${expected.host}`;
+    return `origin ${parsed.origin} does not match ${expectedLabel}`;
   }
   if (parsed.host.toLowerCase() !== expected.host) {
-    return `origin ${parsed.origin} does not match ${expected.protocol}://${expected.host}`;
+    return `origin ${parsed.origin} does not match ${expectedLabel}`;
   }
   return undefined;
+}
+
+/**
+ * CSRF veto for cookie-authenticated mutations.
+ *
+ * Browsers attach the session cookie to cross-site POSTs; a presented key is
+ * never attached automatically and stays unaffected.
+ */
+function cookieCsrfViolation(request: Request): string | undefined {
+  if (!CSRF_METHODS.has(request.method.toUpperCase())) return undefined;
+  return crossSiteRequestViolation(request);
 }
 
 function enforceScoped(
@@ -456,7 +479,11 @@ export function authenticateRequest(
   // presented: a typed key always wins, and a cookie can never widen one.
   if (!presented && options.sessionSecret) {
     const token = presentedUiSession(request);
-    const payload = token ? verifyUiSession(token, options.sessionSecret, keyStore) : undefined;
+    const payload = token
+      ? verifyUiSession(token, options.sessionSecret, keyStore, {
+          ...(options.apiKey ? { apiKey: options.apiKey } : {}),
+        })
+      : undefined;
     if (payload) {
       const csrf = cookieCsrfViolation(request);
       if (csrf) {
