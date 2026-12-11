@@ -52,6 +52,12 @@ import {
   type ScopeDocumentsOptions,
   type ScopeDocumentsResult,
 } from "./graph-queries.ts";
+import {
+  listScopeDocumentsAcrossScopes,
+  mergeCommunitySearchesAcrossScopes,
+  mergeEntityLookupsAcrossScopes,
+  queryGraphCoreAcrossScopes,
+} from "./multi-scope-queries.ts";
 import { EnrichmentStore, type CommunitySummaryRecord } from "./enrichment-store.ts";
 import {
   reembedScopeVectors,
@@ -20012,6 +20018,26 @@ export class CortexEngine {
   }
 
   /**
+   * Read-only core subgraph merged across an ordered list of scopes.
+   *
+   * Every node and edge carries its owning `scopeId`, zero synthetic cross-scope
+   * edges are created, and every requested scope must exist (`scope.not_found`).
+   */
+  graphCoreAcrossScopes(
+    scopeIds: readonly string[],
+    options: GraphCoreOptions = {},
+  ): GraphCoreResult {
+    const validated: string[] = [];
+    const seen = new Set<string>();
+    for (const scopeId of scopeIds) {
+      if (seen.has(scopeId)) continue;
+      seen.add(scopeId);
+      validated.push(this.requireScope(scopeId).id);
+    }
+    return queryGraphCoreAcrossScopes(this.db, validated, options);
+  }
+
+  /**
    * Rebuilds the `entity_degrees` cache for one scope from `relations`.
    *
    * The enricher worker calls this after a bulk relation merge
@@ -20054,6 +20080,59 @@ export class CortexEngine {
   listDocuments(scopeId: string, options: ScopeDocumentsOptions = {}): ScopeDocumentsResult {
     const scope = this.requireScope(scopeId);
     return listScopeDocuments(this.db, scope.id, options);
+  }
+
+  /**
+   * Paginated, searchable list of distinct active source documents across an
+   * ordered list of scopes (`scopeId` stamped on every row, scope-wide `coverage`
+   * aggregated across all queried scopes).
+   */
+  listDocumentsAcrossScopes(
+    scopeIds: readonly string[],
+    options: ScopeDocumentsOptions = {},
+  ): ScopeDocumentsResult {
+    const validated: string[] = [];
+    const seen = new Set<string>();
+    for (const scopeId of scopeIds) {
+      if (seen.has(scopeId)) continue;
+      seen.add(scopeId);
+      validated.push(this.requireScope(scopeId).id);
+    }
+    return listScopeDocumentsAcrossScopes(this.db, validated, options);
+  }
+
+  /** Indexed entity lookup merged across an ordered list of scopes. */
+  lookupEntityAcrossScopes(
+    scopeIds: readonly string[],
+    query: string,
+    options: { limit?: number; neighborLimit?: number; evidenceLimit?: number } = {},
+  ): EntityLookupResult {
+    const perScope: Array<{ scopeId: string; result: EntityLookupResult }> = [];
+    const seen = new Set<string>();
+    for (const scopeId of scopeIds) {
+      if (seen.has(scopeId)) continue;
+      seen.add(scopeId);
+      const scope = this.requireScope(scopeId);
+      perScope.push({ scopeId: scope.id, result: this.lookupEntity(scope.id, query, options) });
+    }
+    return mergeEntityLookupsAcrossScopes(perScope, query, options.limit);
+  }
+
+  /** Memoized community search merged across an ordered list of scopes. */
+  searchCommunitiesAcrossScopes(
+    scopeIds: readonly string[],
+    query: string,
+    limit = 8,
+  ): CommunitySearchResult {
+    const perScope: Array<{ scopeId: string; result: CommunitySearchResult }> = [];
+    const seen = new Set<string>();
+    for (const scopeId of scopeIds) {
+      if (seen.has(scopeId)) continue;
+      seen.add(scopeId);
+      const scope = this.requireScope(scopeId);
+      perScope.push({ scopeId: scope.id, result: this.searchCommunities(scope.id, query, limit) });
+    }
+    return mergeCommunitySearchesAcrossScopes(perScope, query, limit);
   }
 
   graphInspect(scopeId: string, query?: string | GraphInspectQuery): GraphInspectResult {

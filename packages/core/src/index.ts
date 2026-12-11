@@ -75,6 +75,18 @@ export {
   type MultiScopeScopeSignal,
   type ResolvedCoreRecallScopes,
 } from "./multi-scope.ts";
+export {
+  listScopeDocumentsAcrossScopes,
+  mergeCommunitySearchesAcrossScopes,
+  mergeEntityLookupsAcrossScopes,
+  MULTI_SCOPE_WILDCARD,
+  queryGraphCoreAcrossScopes,
+  type PerScopeCommunitySearch,
+  type PerScopeEntityLookup,
+  type ScopedCommunitySearchHit,
+  type ScopedEntityLookupMatch,
+  type ScopedScopeDocumentSummary,
+} from "./multi-scope-queries.ts";
 
 // ---- Wave 27 high-signal retrieval modules ----
 export * from "./query-prefix.ts";
