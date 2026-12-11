@@ -116,25 +116,25 @@ change is an environment edit — never a migration, a re-upload or a re-index.
 suites, 0 forbidden hits, 0 provider errors**. `--cache-off` disables the durable **disk L2**
 cache, so no vectors survive from one run to the next; repeated texts inside one run are still
 answered from that run's in-memory **L1**, which is shared across tiers and counted as in-run
-dedupe (`3,597` L1 hits across the run, `3,593` of them in Tier D). Composite (5-core) = 100 ×
+dedupe (`1,764` L1 hits across the run, all in Tier D). Composite (5-core) = 100 ×
 mean of the five frozen 5-core suites; the all-suite composite adds the two Cortex-authored
 multi-hop & synthesis separation suites.
 
 | Tier | You add | 5-core composite | All suites | Δ vs A | Query p50 / p95 |
 |---|---|---|---|---|---|
-| **A** Basic | nothing — CPU rerank, 0 keys, 0 sockets | **72.62** | 67.54 | 0.00 pts | 40.2 / 274.2 ms |
-| **B** Improved | a GPU reranker | **75.96** | 69.50 | +3.34 pts | 798.2 / 2153.5 ms |
-| **C** Embeddings | + dense neural vectors | **89.98** | 81.38 | +17.36 pts | 613.6 / 1436.0 ms |
-| **D** Full stack | + 32× parallel LLM graph ingest | **93.66** | 88.28 | +21.04 pts | 1403.1 / 6068.4 ms |
+| **A** Basic | nothing — CPU rerank, 0 keys, 0 sockets | **72.62** | 67.53 | 0.00 pts | 65.5 / 491.3 ms |
+| **B** Improved | a GPU reranker | **76.59** | 70.26 | +3.97 pts | 863.4 / 2210.1 ms |
+| **C** Embeddings | + dense neural vectors | **89.65** | 81.07 | +17.03 pts | 634.2 / 1544.3 ms |
+| **D** Full stack | + 32× parallel LLM graph ingest | **93.86** | 88.16 | +21.24 pts | 1352.7 / 6417.0 ms |
 
 **The multi-hop separation is where Tier D earns its cost.** On `musique_2wiki`,
 `multihop_hidden_bridge` and `crossdoc_synthesis` — the suites that need traversal and
-cross-document synthesis — Tier D scores **81.17** against Tier C's **67.74**: **+13.43 pp**,
-**1.198× C**. The lift is specific: `musique_2wiki 0.835 → 0.939` (`allSupport5 67.5% → 87.5%`,
-4-hop `1.000`), `multihop_hidden_bridge 0.356 → 0.641` (3-hop `0.420 → 0.717`, 4-hop `0.261 →
-0.526`), `crossdoc_synthesis 0.841 → 0.856` (non-redundancy `77.8% → 87.2%`), `graphrag_governance
-0.936 → 0.953` (`90.0%` alias resolution), and community-summary quality `0 → 54.9%`. The 5-core
-headline moves **+3.68** points, so sell Tier D on multi-hop and graph structure, never on a
+cross-document synthesis — Tier D scores **79.84** against Tier C's **67.01**: **+12.82 pp**,
+**1.191× C**. The lift is specific: `musique_2wiki 0.818 → 0.917` (`allSupport5 65.0% → 82.5%`,
+4-hop `0.927`), `multihop_hidden_bridge 0.343 → 0.619` (3-hop `0.396 → 0.707`, 4-hop `0.264 →
+0.488`), `crossdoc_synthesis 0.849 → 0.858` (non-redundancy `78.4% → 86.3%`), `graphrag_governance
+0.936 → 0.969` (`95.0%` alias resolution), and community-summary quality `0 → 58.7%`. The 5-core
+headline moves **+4.21** points, so sell Tier D on multi-hop and graph structure, never on a
 headline. `multihop_hidden_bridge` and `crossdoc_synthesis` are Cortex-authored multi-hop &
 synthesis separation suites, not external vendor claims.
 
@@ -165,15 +165,16 @@ Full per-suite, per-hop, router and τ tables: `/cortex/SKILL.md` and
 The comparison against v1 runs the **same model identities on both sides** (`Qwen/Qwen3-VL-Embedding-2B`,
 `Qwen/Qwen3-VL-Reranker-2B` cross-encoder, `jcartu/WARMIND-1017-DUO-FLARE-gb202` graph model), with a **frozen** v1 build and a
 **replaceable** current snapshot. At `quick` scale (206 documents, 28 tier-ladder queries) v1's
-plain search arm scores **79.81** against Tier A **75.56** → Tier D **85.29** (`+5.48` on the
-six-suite composite, winning 3 of 6 suites — Cross-lingual, GraphRAG governance and Hidden
-bridge — while the three quick losses are 3–4-query slices). On the
+plain search arm scores **79.81** against Tier A **75.56** → Tier D **89.43** (`+9.62` on the
+six-suite composite, winning 5 of 6 suites — MuSiQue/2Wiki, Cross-lingual, GraphRAG governance,
+Hidden bridge and Cross-doc synthesis — while the one remaining quick loss is the 4-query BEIR
+slice). On the
 60-query bilingual institutional benchmark the pass rate goes naive **48.3%** → v1 **55.0%** →
 full **95.0%**, and the accountability slices are the step change: implicit contradiction
-0/10 → 10/10, poisoning 0/10 → 10/10, correct abstentions 0/5 → 5/5. v1 wins BEIR `quick` (`78.77`
-vs `76.77`) — the comparison prints that loss next to the wins — but the dedicated BEIR SciFact
-`standard` closure (**477 docs / 60 queries**, same model identities) has Tier C **86.34** and
-Tier D **92.15** against v1 `search` **82.80**: **+3.54 to +9.35 nDCG@10** and
+0/10 → 10/10, poisoning 0/10 → 10/10, correct abstentions 0/5 → 5/5. v1 still wins BEIR `quick`
+(`78.77` vs `76.77`) — the comparison prints that loss next to the wins — but the dedicated BEIR
+SciFact `standard` closure (**477 docs / 60 queries**, same model identities) has Tier C **86.34**
+and Tier D **92.15** against v1 `search` **82.80**: **+3.54 to +9.35 nDCG@10** and
 **+4.2 pp Recall@10**, closing the four-query artifact. Receipts: `evals/v1-comparison/`; the
 published page is `/v1-vs-v2` on the docs site.
 

@@ -531,30 +531,32 @@ errors**, measured clean and uncached (`--scale standard --cache-off --rerank-pr
 `Qwen/Qwen3-VL-Reranker-2B`, `Qwen/Qwen3-VL-Embedding-2B` and
 `jcartu/WARMIND-1017-DUO-FLARE-gb202` — is scored in full in
 `/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup` and in
-`evals/tier-ladder/results/tier-comparison.md`: 5-core composite A **72.62**, B **75.96**
-(+3.34), C **89.98** (+17.36), D **93.66** (+21.04); all-suite composite A 67.54 → D 88.28.
+`evals/tier-ladder/results/tier-comparison.md`: 5-core composite A **72.62**, B **76.59**
+(+3.97), C **89.65** (+17.03), D **93.86** (+21.24); all-suite composite A 67.53 → D 88.16.
 `--cache-off` disables the durable **disk L2** cache, so no vectors survive from one run to
 the next; repeated texts inside one run are still answered from that run's in-memory **L1**,
-shared across tiers and counted as in-run dedupe (`3,597` L1 hits across the run, `3,593` of
-them in Tier D).
+shared across tiers and counted as in-run dedupe (`1,764` L1 hits across the run, all in Tier D).
+This run was measured under shared background endpoint load and four of seven suites resumed
+from saved clean snapshots, so its latency and enrichment figures are an upper bound.
 
 On "optimize my Cortex config", read `/health` (`capabilities.*`) plus `GET /v1/reembed/status`
 and `GET /v1/enrich/status`, ask about the corpus (multilingual? long transcripts? multi-hop
 research? strict local latency?), then quote the measured tradeoff:
 
-- **A → B**: **+3.34 pts** 5-core (`longmemeval 0.764 → 0.812`, `scifact 0.737 → 0.796`),
-  zero ingest cost, query p50 `40.2 → 798.2 ms`.
-- **B → C**: **+14.02 pts** 5-core, most on cross-lingual `0.519 → 0.975`, via in-place
+- **A → B**: **+3.97 pts** 5-core (`longmemeval 0.764 → 0.814`, `scifact 0.737 → 0.796`),
+  zero ingest cost, query p50 `65.5 → 863.4 ms`.
+- **B → C**: **+13.06 pts** 5-core, most on cross-lingual `0.531 → 0.975`, via in-place
   `POST /v1/reembed` with zero re-uploads.
-- **C → D**: **+3.68 pts** on the 5-core headline, and **+13.43 pp** on the multi-hop/synthesis
-  block (`81.17` vs `67.74`, `1.198× C`): `multihop_hidden_bridge 0.356 → 0.641` (3-hop
-  `0.420 → 0.717`, 4-hop `0.261 → 0.526`), `musique_2wiki 0.835 → 0.939` (`allSupport5 67.5% →
-  87.5%`, 4-hop `1.000`), `crossdoc_synthesis 0.841 → 0.856`, `graphrag_governance 0.936 →
-  0.953` (`90.0%` alias resolution), community summaries `0 → 54.9%`. Paid for in background
-  ingest tokens (`579` LLM calls, ≈1.34M in / 432k out at `32×` concurrency on the unified
-  pipeline, `0` dropped quotes) and a heavier escalated tail (`p95 6301.2 ms`, escalation rate
-  `60.7%`) — the fast path still answers at p50 `392.4 ms` (`1.051×` matched Tier C).
-- **Stay at A** when zero keys, offline, or sub-300 ms p95 (`274.2 ms` measured) is the
+- **C → D**: **+4.21 pts** on the 5-core headline, and **+12.82 pp** on the multi-hop/synthesis
+  block (`79.84` vs `67.01`, `1.191× C`): `multihop_hidden_bridge 0.343 → 0.619` (3-hop
+  `0.396 → 0.707`, 4-hop `0.264 → 0.488`), `musique_2wiki 0.818 → 0.917` (`allSupport5 65.0% →
+  82.5%`, 4-hop `0.927`), `crossdoc_synthesis 0.849 → 0.858`, `graphrag_governance 0.936 →
+  0.969` (`95.0%` alias resolution), community summaries `0 → 58.7%`. Paid for in background
+  ingest tokens (`165` LLM calls, ≈308k in / 126k out at `32×` concurrency on the unified
+  pipeline, `1` dropped quote) and a heavier escalated tail (`p95 7092.1 ms`, escalation rate
+  `59.6%`) — the fast path still answers at p50 `449.4 ms` (`1.102×` matched Tier C, an upper
+  bound under shared endpoint load; the dedicated `quick` run measured `0.964×`).
+- **Stay at A** when zero keys, offline, or sub-500 ms p95 (`491.3 ms` measured) is the
   requirement.
 
 Every move is a variable change and a background job; none of them re-uploads a document or
@@ -562,9 +564,10 @@ drops a tombstone.
 
 **Is the upgrade worth it against what you already run?** The comparison against v1 uses
 the same model identities on both sides, a frozen v1 build and a replaceable current snapshot: at
-`quick` scale v1's plain search scores **79.81** against Tier A **75.56** → Tier D **85.29**
-(`+5.48` on the six-suite composite, winning 3 of 6 suites — Cross-lingual, GraphRAG governance
-and Hidden bridge — while the three quick losses are 3–4-query slices), and the 60-query
+`quick` scale v1's plain search scores **79.81** against Tier A **75.56** → Tier D **89.43**
+(`+9.62` on the six-suite composite, winning 5 of 6 suites — MuSiQue/2Wiki, Cross-lingual,
+GraphRAG governance, Hidden bridge and Cross-doc synthesis — while the one remaining quick loss
+is the 4-query BEIR slice), and the 60-query
 institutional benchmark goes **48.3% naive / 55.0% v1 → 95.0% full**. v1 still
 wins BEIR `quick` (`78.77` vs `76.77`); the published comparison prints that beside the wins.
 The dedicated BEIR SciFact `standard` closure (**477 docs / 60 queries**) closes
