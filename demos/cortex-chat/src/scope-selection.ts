@@ -6,14 +6,18 @@
  * so this module is only ever used on read/ask paths.
  *
  * R1 rules enforced here (the demo forwards, it never silently rewrites):
- *  - a concrete singular scope plus a plural list is `400 invalid_request`;
+ *  - any singular scope combined with any plural form is `400 invalid_request`;
  *  - an explicit empty list is `400 invalid_request`;
- *  - `"*"` anywhere in the plural form means "all scopes";
- *  - alias spellings (`scope`, `scopeId`, `scope_id`, `scopes`, `scopeIds`,
- *    `scope_ids`) normalize to the same selection.
+ *  - non-string or blank entries in a `scopeIds` array are `400 invalid_request`;
+ *  - a wildcard array must be exactly `["*"]`; mixed arrays are
+ *    `400 invalid_request`;
+ *  - JSON bodies accept only `"*"` or `string[]` for `scopeIds`; comma-separated
+ *    splitting is a query-parameter-only form.
  */
 
-export const ALL_SCOPES = "*" as const;
+import { ALL_SCOPES_WILDCARD } from "@mocaos/cortex-core";
+
+export const ALL_SCOPES = ALL_SCOPES_WILDCARD;
 
 export interface ScopeSelection {
   /** Singular scope id (concrete or `"*"`), absent when a plural list won. */
@@ -31,6 +35,9 @@ export class ScopeSelectionError extends Error {
   }
 }
 
+const SINGULAR_KEYS = ["scopeId", "scope_id", "scope"] as const;
+const PLURAL_KEYS = ["scopeIds", "scope_ids", "scopes"] as const;
+
 function firstString(body: Record<string, unknown>, keys: readonly string[]): string | undefined {
   for (const key of keys) {
     const value = body[key];
@@ -39,74 +46,99 @@ function firstString(body: Record<string, unknown>, keys: readonly string[]): st
   return undefined;
 }
 
-function readPlural(body: Record<string, unknown>): string[] | "*" | undefined {
-  const raw = body["scopeIds"] ?? body["scope_ids"] ?? body["scopes"];
-  if (raw === undefined || raw === null) return undefined;
-  if (raw === ALL_SCOPES) return ALL_SCOPES;
-  if (typeof raw === "string") {
-    // Comma-separated query-string form.
-    const entries = raw
-      .split(",")
-      .map((entry) => entry.trim())
-      .filter((entry) => entry.length > 0);
-    if (entries.length === 0) {
-      throw new ScopeSelectionError("scopeIds must not be an empty list");
+/**
+ * Normalize a plural scope payload.
+ *
+ * `commaSeparated` is only for query-string payloads (`?scopes=a,b`); a JSON
+ * body must send `"*"` or a real `string[]`.
+ */
+function readPlural(
+  body: Record<string, unknown>,
+  commaSeparated: boolean,
+): string[] | typeof ALL_SCOPES | undefined {
+  let raw: unknown;
+  let present = false;
+  for (const key of PLURAL_KEYS) {
+    if (body[key] !== undefined && body[key] !== null) {
+      raw = body[key];
+      present = true;
+      break;
     }
-    if (entries.includes(ALL_SCOPES)) return ALL_SCOPES;
-    return entries;
   }
-  if (!Array.isArray(raw)) {
+  if (!present) return undefined;
+
+  let entries: string[];
+  if (typeof raw === "string") {
+    if (raw.trim() === ALL_SCOPES) return ALL_SCOPES;
+    if (!commaSeparated) {
+      throw new ScopeSelectionError('scopeIds must be an array of scope ids or "*"');
+    }
+    entries = raw.split(",").map((entry) => entry.trim());
+  } else if (Array.isArray(raw)) {
+    entries = raw.map((entry) => {
+      if (typeof entry !== "string" || entry.trim().length === 0) {
+        throw new ScopeSelectionError(
+          "scopeIds entries must be non-empty scope id strings",
+        );
+      }
+      return entry.trim();
+    });
+  } else {
     throw new ScopeSelectionError('scopeIds must be an array of scope ids or "*"');
   }
-  const entries: string[] = [];
+
+  const deduped: string[] = [];
   const seen = new Set<string>();
-  for (const entry of raw) {
-    if (typeof entry !== "string" || entry.trim().length === 0) continue;
-    const scopeId = entry.trim();
-    if (scopeId === ALL_SCOPES) return ALL_SCOPES;
-    if (seen.has(scopeId)) continue;
-    seen.add(scopeId);
-    entries.push(scopeId);
+  for (const entry of entries) {
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    deduped.push(entry);
   }
-  if (entries.length === 0) {
-    throw new ScopeSelectionError("scopeIds must not be an empty array");
+  if (deduped.length === 0) {
+    throw new ScopeSelectionError("scopeIds must not be an empty list");
   }
-  return entries;
+  if (deduped.includes(ALL_SCOPES)) {
+    // `["*"]` is the only legal wildcard array; mixing it with concrete scopes
+    // would silently widen a focused request.
+    if (deduped.length !== 1) {
+      throw new ScopeSelectionError(
+        'scopeIds must be exactly ["*"] when the wildcard is used',
+      );
+    }
+    return ALL_SCOPES;
+  }
+  return deduped;
 }
 
 /**
  * Normalize a request body (or query payload) into a scope selection.
  *
  * `fallback` is used only when the caller supplied no scope parameter at all;
- * an explicit `"*"` always wins over the fallback.
+ * an explicit `"*"` always wins over the fallback. `options.commaSeparated`
+ * enables the query-string `?scopes=a,b` form (never a JSON body).
  */
 export function parseScopeSelection(
   body: Record<string, unknown>,
   fallback: string,
+  options: { commaSeparated?: boolean } = {},
 ): ScopeSelection {
-  const singular = firstString(body, ["scopeId", "scope_id", "scope"]);
-  const plural = readPlural(body);
+  const singular = firstString(body, SINGULAR_KEYS);
+  const plural = readPlural(body, options.commaSeparated === true);
 
-  if (plural === ALL_SCOPES) {
-    if (singular !== undefined && singular !== ALL_SCOPES) {
-      throw new ScopeSelectionError(
-        "scopeId cannot be combined with scopeIds on a read request",
-      );
-    }
-    return { scopeId: ALL_SCOPES };
+  if (singular !== undefined && plural !== undefined) {
+    throw new ScopeSelectionError(
+      "scopeId cannot be combined with scopeIds on a read request",
+    );
   }
-  if (Array.isArray(plural)) {
-    if (singular !== undefined && singular !== ALL_SCOPES) {
-      throw new ScopeSelectionError(
-        "scopeId cannot be combined with scopeIds on a read request",
-      );
-    }
-    return { scopeIds: plural };
-  }
+  if (plural === ALL_SCOPES) return { scopeId: ALL_SCOPES };
+  if (Array.isArray(plural)) return { scopeIds: plural };
   return { scopeId: singular ?? fallback };
 }
 
 /** True when the selection federates across more than one scope. */
 export function isMultiScope(selection: ScopeSelection): boolean {
-  return Boolean(selection.scopeIds && selection.scopeIds.length > 0) || selection.scopeId === ALL_SCOPES;
+  return (
+    Boolean(selection.scopeIds && selection.scopeIds.length > 0) ||
+    selection.scopeId === ALL_SCOPES
+  );
 }

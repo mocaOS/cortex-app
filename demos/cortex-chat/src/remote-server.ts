@@ -516,7 +516,9 @@ export function createRemoteChatHandler(
                 ? (graph.communities as Json[]).slice(0, 12)
                 : [],
               contested: Array.isArray(graph.contested) ? (graph.contested as Json[]) : [],
-              audit: { ok: true, auditEntries: 0, failures: [], multiScope: true },
+              // No single chain was verified: `ok: null` + `skipped` keeps the
+              // drawer honest instead of claiming CHAIN VERIFIED with 0 entries.
+              audit: { ok: null, skipped: true, auditEntries: 0, failures: [], multiScope: true },
             });
           }
           const entityById = new Map<string, Json>();
@@ -564,7 +566,9 @@ export function createRemoteChatHandler(
             entities: [...entityById.values()].slice(0, 60),
             communities: [...communityById.values()].slice(0, 12),
             contested,
-            audit: { ok: true, auditEntries: 0, failures: [], multiScope: true },
+            // No single chain was verified: `ok: null` + `skipped` keeps the
+              // drawer honest instead of claiming CHAIN VERIFIED with 0 entries.
+              audit: { ok: null, skipped: true, auditEntries: 0, failures: [], multiScope: true },
           });
         }
         const graph = await cortexFetch(options, `/v1/graph?scope=${encodeURIComponent(requested)}`);
@@ -854,6 +858,14 @@ export function createRemoteChatHandler(
 
     if (path === "/api/record" && req.method === "POST") {
       const body = await readJson(req);
+      const writeScope = body.scopeId ?? body.scope_id;
+      if (writeScope === ALL_SCOPES || body.scopeIds !== undefined || body.scope_ids !== undefined) {
+        return errorJson(
+          "invalid_request",
+          'writes must target exactly one concrete scope; scopeId "*" is read-only',
+          400,
+        );
+      }
       return json(
         await cortexFetch(options, "/v1/record", {
           method: "POST",
@@ -864,6 +876,14 @@ export function createRemoteChatHandler(
 
     if (path === "/api/assert" && req.method === "POST") {
       const body = await readJson(req);
+      const writeScope = body.scopeId ?? body.scope_id;
+      if (writeScope === ALL_SCOPES || body.scopeIds !== undefined || body.scope_ids !== undefined) {
+        return errorJson(
+          "invalid_request",
+          'writes must target exactly one concrete scope; scopeId "*" is read-only',
+          400,
+        );
+      }
       return json(
         await cortexFetch(options, "/v1/assert", {
           method: "POST",

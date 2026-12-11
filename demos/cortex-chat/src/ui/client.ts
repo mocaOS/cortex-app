@@ -139,6 +139,16 @@ export const CLIENT_JS = String.raw`
     }
     return id;
   }
+  // Writes stay strictly single-scope (R5): under "All scopes" the drawer
+  // targets the first concrete scope instead of sending "*" to /api/record.
+  function concreteWriteScopeId() {
+    if (state.scopeId && state.scopeId !== ALL_SCOPES_ID) return state.scopeId;
+    for (var i = 0; i < state.scopes.length; i += 1) {
+      var candidate = state.scopes[i] && state.scopes[i].id;
+      if (candidate && candidate !== ALL_SCOPES_ID) return candidate;
+    }
+    return "scope:private";
+  }
   function badge(standing) {
     var span = el("span", "badge", standingLabel(standing));
     span.setAttribute("data-standing", standing || "proposed");
@@ -1695,7 +1705,7 @@ export const CLIENT_JS = String.raw`
       var button = $("record-btn");
       button.disabled = true;
       var payload = {
-        scopeId: state.scopeId,
+        scopeId: concreteWriteScopeId(),
         title: $("evidence-title").value || (media ? "Image evidence" : "Pasted evidence"),
         sourceUri: $("evidence-uri").value || undefined,
         content: content,
@@ -1739,7 +1749,7 @@ export const CLIENT_JS = String.raw`
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          scopeId: state.scopeId,
+          scopeId: concreteWriteScopeId(),
           kind: "fact",
           claimKey: claimKey,
           content: content,
@@ -1964,13 +1974,18 @@ export const CLIENT_JS = String.raw`
     $("graph-title").textContent = (scope.name || "Scope") + " · graph";
 
     var audit = graph.audit || {};
+    var auditSkipped = audit.skipped === true;
+    var auditOk = audit.ok === true;
     var auditCard = el("div", "graph-audit");
     var auditHead = el("div", "claim__head");
     var auditDot = el("span", "dot");
-    auditDot.setAttribute("data-standing", audit.ok ? "accepted" : "retracted");
+    auditDot.setAttribute("data-standing", auditSkipped ? "proposed" : auditOk ? "accepted" : "retracted");
     auditHead.appendChild(auditDot);
     auditHead.appendChild(el("span", "eyebrow", "OFFLINE ED25519 AUDIT CHAIN"));
-    if (audit.ok) {
+    if (auditSkipped) {
+      // An All-scopes view has no single chain: never say "CHAIN VERIFIED".
+      auditHead.appendChild(el("span", "badge", "MULTI-SCOPE · PICK ONE SCOPE TO VERIFY"));
+    } else if (auditOk) {
       auditHead.appendChild(el("span", "verified", "CHAIN VERIFIED"));
     } else {
       var broken = el("span", "badge", "CHAIN BROKEN");
@@ -1978,8 +1993,12 @@ export const CLIENT_JS = String.raw`
       auditHead.appendChild(broken);
     }
     auditCard.appendChild(auditHead);
-    auditCard.appendChild(el("div", "graph-audit__meta", "audit " + (audit.auditEntries || 0) + " · evidence " + (audit.evidenceChecked || 0) + " · beliefs " + (audit.beliefChecked || 0) + " · tombstones " + (audit.tombstoneChecked || 0)));
-    auditCard.appendChild(el("div", "media-hash", "head " + shortHash(audit.headHash || "")));
+    auditCard.appendChild(el("div", "graph-audit__meta", auditSkipped
+      ? "verification skipped · audit " + (audit.auditEntries || 0) + " · evidence " + (audit.evidenceChecked || 0) + " · beliefs " + (audit.beliefChecked || 0) + " · tombstones " + (audit.tombstoneChecked || 0)
+      : "audit " + (audit.auditEntries || 0) + " · evidence " + (audit.evidenceChecked || 0) + " · beliefs " + (audit.beliefChecked || 0) + " · tombstones " + (audit.tombstoneChecked || 0)));
+    if (!auditSkipped) {
+      auditCard.appendChild(el("div", "media-hash", "head " + shortHash(audit.headHash || "")));
+    }
     if (audit.failures && audit.failures.length) {
       auditCard.appendChild(el("div", "notice notice--error", audit.failures.join(" · ")));
     }
@@ -2215,7 +2234,8 @@ export const CLIENT_JS = String.raw`
       renderEvidenceActions: renderEvidenceActions,
       renderEvidenceMedia: renderEvidenceMedia,
       markInHtml: markInHtml,
-      isSafeHttpUrl: isSafeHttpUrl
+      isSafeHttpUrl: isSafeHttpUrl,
+      concreteWriteScopeId: concreteWriteScopeId
     };
   }
 })();

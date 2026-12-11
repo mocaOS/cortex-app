@@ -11,6 +11,7 @@ The app's memory *is* Cortex. The chat shell is thin; every visible claim carrie
 ```
 demos/cortex-chat
 ├── src/server.ts        Web-Standard handler + Bun.serve on PORT || 3030
+├── src/scope-selection.ts  R1 scope parsing: one scope, "*" or a scopeIds subset
 ├── src/seed.ts          2 scopes, 8 signed evidence docs, 6 beliefs, 4 standings
 ├── src/pi-bridge.ts     answer engine + SSE frame contract (local & live Pi SDK)
 ├── src/remote-server.ts same UI over a live daemon's /v1/* (CORTEX_CHAT_CORTEX_URL)
@@ -28,7 +29,7 @@ demos/cortex-chat
 cd demos/cortex-chat
 bun install                 # workspace links only; no native addons
 bun run dev                 # http://localhost:3030
-bun test                    # 15 hermetic tests, no network, no keys
+bun test                    # hermetic tests, no network, no keys
 npx tsc --noEmit -p tsconfig.json
 ```
 
@@ -62,10 +63,13 @@ re-seeded on every boot; **Reset demo seed** in the sidebar re-seeds without a r
    entities, detected communities, contested beliefs (click one to open its `why()` inspector)
    and the offline Ed25519 audit-chain status.
 
-Switch **Scopes** in the sidebar to see the blast radius change. `scope:acme-eng` holds the
+The scope picker opens on **All scopes** (`*`): one question recalls across every scope the
+chat can read, and each citation keeps its own scope badge so clicking it opens the exact
+record. Switch **Scopes** in the sidebar to narrow the blast radius. `scope:acme-eng` holds the
 engineering documents; `scope:acme-exec` holds the signed MSA and an untrusted vendor press
 release. Ask the contract question in the team scope and it honestly says the contract is not
-there — recall cannot leak across scopes.
+there — a single-scope recall cannot leak across scopes. Writes (Record evidence / Assert
+belief) always target one concrete scope, even while reading All scopes.
 
 ## Live Pi SDK mode (optional, env-driven)
 
@@ -93,7 +97,7 @@ one variable and `src/server.ts` boots `src/remote-server.ts`:
 ```bash
 export CORTEX_CHAT_CORTEX_URL="http://your-cortex-host:8787"
 export CORTEX_CHAT_CORTEX_API_KEY="cortex_ro_…"   # cortex_rw_ if you record/assert/forget
-export CORTEX_CHAT_DEFAULT_SCOPE="scope:team"      # optional; defaults to scope:private
+export CORTEX_CHAT_DEFAULT_SCOPE="scope:team"      # optional; defaults to "*" (all scopes)
 bun run dev
 ```
 
@@ -101,13 +105,21 @@ bun run dev
 |---|---|---|
 | `CORTEX_CHAT_CORTEX_URL` | yes, to enter remote mode | daemon base URL; the chat reads its `/v1/*` API |
 | `CORTEX_CHAT_CORTEX_API_KEY` | no, unless the daemon requires it | sent as `X-API-Key` on every `/v1/*` call and the proxied `/mcp` |
-| `CORTEX_CHAT_DEFAULT_SCOPE` | no | scope the UI opens on (`scope:private` by default) |
+| `CORTEX_CHAT_DEFAULT_SCOPE` | no | scope the UI opens on (`*`, all readable scopes, by default); set a concrete `scope:id` to pin one |
 
 Remote mode keeps the same SSE frames and HTTP surface with three differences:
 `/health` reports `mode: "remote"`, **Reset demo seed** is disabled so a click
 can never wipe a real institution, and `/mcp` is proxied to the daemon, so an
 MCP client on the chat port reads the same graph the chat reads. Scope stats,
 documents and the audit badge come from live counters instead of the seed.
+
+Reads are multi-scope: `/api/ask` forwards `scopeId: "*"` or an explicit
+`scopeIds: […]` to `/v1/recall` and the graph read routes (`?scope=*` /
+`?scopes=a,b`), and `/api/graph?scope=*` merges the daemon's core subgraph (or
+per-scope graphs when the daemon has no multi-scope core read) with every row
+keeping its owning `scopeId`. Because a federated view has no single audit
+chain, the All-scopes graph drawer reports verification as skipped
+(`MULTI-SCOPE · PICK ONE SCOPE TO VERIFY`) instead of claiming `CHAIN VERIFIED`.
 
 ### Multi-turn research
 
@@ -145,10 +157,10 @@ still cited, still scope-fenced, still honest when nothing matches.
 | `GET` | `/api/scopes` | scopes, live evidence/belief/contested counts, active mode |
 | `GET` | `/api/evidence/:id?q=` | full evidence, matched quote, `quoteVerified`, citing beliefs, alternatives, encrypted image `media` |
 | `GET` | `/api/why/:beliefId` | recursive `why()` tree, depth, contested alternatives, cited evidence |
-| `GET` | `/api/graph?scope=` | entities, detected communities, contested beliefs and `verifyAuditChain()` status |
-| `POST` | `/api/ask` | SSE: `status` → `thinking`/`tool_call` → `cortex_trace` → `sources` → `evidence` → `content` → `done`; accepts `asOfValid` (ISO date or epoch ms) |
-| `POST` | `/api/record` | record signed evidence (`EvidenceDrawer`), optionally with `media: { mimeType, dataBase64, caption }` |
-| `POST` | `/api/assert` | assert a belief; verbatim quotes are verified or rejected with `quote_not_found` |
+| `GET` | `/api/graph?scope=` | entities, detected communities, contested beliefs and `verifyAuditChain()` status; `scope=*` merges every readable scope and marks the single-scope audit as skipped |
+| `POST` | `/api/ask` | SSE: `status` → `thinking`/`tool_call` → `cortex_trace` → `sources` → `evidence` → `content` → `done`; accepts `asOfValid` (ISO date or epoch ms) and the multi-scope read forms `scopeId` (concrete or `"*"`) / `scopeIds` (non-empty `string[]`) |
+| `POST` | `/api/record` | record signed evidence (`EvidenceDrawer`) into exactly one concrete scope, optionally with `media: { mimeType, dataBase64, caption }`; `scopeId: "*"` is `400 invalid_request` |
+| `POST` | `/api/assert` | assert a belief into exactly one concrete scope; verbatim quotes are verified or rejected with `quote_not_found`, `scopeId: "*"` is `400 invalid_request` |
 | `POST` | `/api/forget` | cascade + `cryptoShred: true`, returns the receipt |
 | `POST` | `/api/reset` | re-seed the demo graph |
 | `POST` | `/mcp` | the real `@mocaos/cortex-mcp` server on the same origin |

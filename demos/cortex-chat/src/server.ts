@@ -92,6 +92,37 @@ function stringField(body: Record<string, unknown>, key: string, fallback = ""):
   return typeof value === "string" ? value : fallback;
 }
 
+/**
+ * R5: mutations stay strictly single-scope. A wildcard `"*"` or any plural
+ * `scopeIds` on a write is `400 invalid_request`, never a guess.
+ */
+function singleScopeWrite(
+  body: Record<string, unknown>,
+  fallback: string,
+): { scopeId: string } | { error: Response } {
+  const plural = body["scopeIds"] ?? body["scope_ids"] ?? body["scopes"];
+  if (plural !== undefined && plural !== null) {
+    return {
+      error: errorJson(
+        "invalid_request",
+        "writes must target exactly one concrete scope; scopeIds is read-only",
+        400,
+      ),
+    };
+  }
+  const scopeId = stringField(body, "scopeId", stringField(body, "scope_id", fallback));
+  if (scopeId === ALL_SCOPES) {
+    return {
+      error: errorJson(
+        "invalid_request",
+        'scopeId "*" is read-only; writes must target one concrete scope',
+        400,
+      ),
+    };
+  }
+  return { scopeId };
+}
+
 /** Accept either an ISO date string or epoch milliseconds for bi-temporal asks. */
 function timestampField(body: Record<string, unknown>, key: string): number | undefined {
   const value = body[key];
@@ -254,7 +285,8 @@ export function buildScopesPayload(
   });
   return {
     mode,
-    defaultScopeId: TEAM_SCOPE,
+    // Reads default to All scopes (`*`); writes still name one concrete scope.
+    defaultScopeId: ALL_SCOPES,
     generatedAt: Date.now(),
     sessionPrincipalId: seed.sessionPrincipalId,
     allScopesSupported: true,
@@ -780,7 +812,7 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
         nonce,
         version: CHAT_VERSION,
         mode,
-        defaultScopeId: TEAM_SCOPE,
+        defaultScopeId: ALL_SCOPES,
         scopes: scopeViews,
         allScopesSupported: true,
         ...(payload ? { allScopes: payload.allScopes } : {}),
@@ -923,7 +955,7 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
       if (query.length === 0) return errorJson("ask.empty_query", "query is required", 400);
       let selection: ScopeSelection;
       try {
-        selection = parseScopeSelection(body, TEAM_SCOPE);
+        selection = parseScopeSelection(body, ALL_SCOPES);
       } catch (error) {
         if (error instanceof ScopeSelectionError) {
           return errorJson(error.code, error.message, 400);
@@ -1038,8 +1070,10 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
 
     if (path === "/api/record" && method === "POST") {
       const body = await readJson(req);
+      const writeScope = singleScopeWrite(body, TEAM_SCOPE);
+      if ("error" in writeScope) return writeScope.error;
+      const scopeId = writeScope.scopeId;
       let content = stringField(body, "content");
-      const scopeId = stringField(body, "scopeId", TEAM_SCOPE);
       let media: RecordedMedia | undefined;
       try {
         media = parseMedia(body);
@@ -1108,7 +1142,9 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
 
     if (path === "/api/assert" && method === "POST") {
       const body = await readJson(req);
-      const scopeId = stringField(body, "scopeId", TEAM_SCOPE);
+      const writeScope = singleScopeWrite(body, TEAM_SCOPE);
+      if ("error" in writeScope) return writeScope.error;
+      const scopeId = writeScope.scopeId;
       const claimKey = stringField(body, "claimKey").trim();
       const content = stringField(body, "content").trim();
       const derivedFrom = Array.isArray(body.derivedFrom)

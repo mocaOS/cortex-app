@@ -13,6 +13,7 @@ import { createChatApp, type ChatApp } from "../src/server.ts";
 import { TEAM_SCOPE, EXEC_SCOPE } from "../src/seed.ts";
 import { runRemoteResearch } from "../src/researcher.ts";
 import { createRemoteChatHandler, remoteOptionsFromEnv } from "../src/remote-server.ts";
+import { createFakeDom, type FakeNode } from "./helpers/fake-dom.ts";
 
 type Frame = Record<string, any>;
 type Json = Record<string, any>;
@@ -196,6 +197,131 @@ describe("local embedded chat answers across scopes", () => {
       expect(scopeIds).toContain(TEAM_SCOPE);
       expect(scopeIds).toContain(EXEC_SCOPE);
       expect(scopeIds).not.toContain("*");
+      // Local chat now opens on All scopes; a concrete scope stays selectable.
+      expect(body.defaultScopeId).toBe("*");
+    } finally {
+      app.close();
+    }
+  });
+
+  test("omitted /api/ask scope defaults to All scopes", async () => {
+    const app = await createChatApp({ env: {} });
+    try {
+      await app.ready;
+      const result = await localAsk(app, {
+        query: CROSS_SCOPE_QUESTION,
+        mode: "chat",
+      });
+      expect(result.status).toBe(200);
+      const trace = result.frames.find((frame) => frame.cortex_trace)?.cortex_trace;
+      expect(trace.scopeId).toBe("*");
+      const citedScopes = new Set(result.sources.map((source) => String(source.scopeId)));
+      expect(citedScopes.has(TEAM_SCOPE)).toBe(true);
+      expect(citedScopes.has(EXEC_SCOPE)).toBe(true);
+    } finally {
+      app.close();
+    }
+  });
+
+  test("R1 scope forms are rejected instead of silently widened", async () => {
+    const app = await createChatApp({ env: {} });
+    try {
+      await app.ready;
+      const askWith = async (body: Json): Promise<{ status: number; code?: string }> => {
+        const response = await app.handler(
+          new Request("http://chat.local/api/ask", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ query: "anything", ...body }),
+          }),
+        );
+        if (response.status === 200) {
+          await response.text();
+          return { status: 200 };
+        }
+        const payload = (await response.json()) as Json;
+        return { status: response.status, code: payload.error?.code };
+      };
+
+      // Mixed wildcard arrays are not wildcard: exactly ["*"] is.
+      expect(await askWith({ scopeIds: [TEAM_SCOPE, "*"] })).toEqual({
+        status: 400,
+        code: "invalid_request",
+      });
+      expect(await askWith({ scopeIds: ["*", TEAM_SCOPE] })).toEqual({
+        status: 400,
+        code: "invalid_request",
+      });
+      // Any singular + plural combination is rejected, including "*" + list.
+      expect(
+        await askWith({ scopeId: "*", scopeIds: [TEAM_SCOPE] }),
+      ).toEqual({ status: 400, code: "invalid_request" });
+      // Blank or non-string array entries are rejected, never skipped.
+      expect(await askWith({ scopeIds: [""] })).toEqual({
+        status: 400,
+        code: "invalid_request",
+      });
+      expect(await askWith({ scopeIds: [TEAM_SCOPE, 5] })).toEqual({
+        status: 400,
+        code: "invalid_request",
+      });
+      // A dotted/comma string is a query form, not a JSON plural payload.
+      expect(await askWith({ scopeIds: `${TEAM_SCOPE},${EXEC_SCOPE}` })).toEqual({
+        status: 400,
+        code: "invalid_request",
+      });
+      // The pure forms still work.
+      expect((await askWith({ scopeIds: ["*"] })).status).toBe(200);
+      expect((await askWith({ scopeId: TEAM_SCOPE })).status).toBe(200);
+    } finally {
+      app.close();
+    }
+  });
+
+  test('R5 writes reject scopeId "*" and plural scopeIds', async () => {
+    const app = await createChatApp({ env: {} });
+    try {
+      await app.ready;
+      const post = async (path: string, body: Json): Promise<{ status: number; code?: string }> => {
+        const response = await app.handler(
+          new Request(`http://chat.local${path}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+        );
+        const payload = (await response.json()) as Json;
+        return { status: response.status, code: payload.error?.code };
+      };
+
+      expect(
+        await post("/api/record", {
+          scopeId: "*",
+          content: "Evidence that must never be recorded into a wildcard scope.",
+        }),
+      ).toEqual({ status: 400, code: "invalid_request" });
+      expect(
+        await post("/api/record", {
+          scopeIds: [TEAM_SCOPE],
+          content: "Evidence that must never be recorded into a plural scope list.",
+        }),
+      ).toEqual({ status: 400, code: "invalid_request" });
+      expect(
+        await post("/api/assert", {
+          scopeId: "*",
+          claimKey: "wildcard.assert",
+          content: "A belief that must never be asserted across all scopes.",
+          derivedFrom: ["ev_missing"],
+        }),
+      ).toEqual({ status: 400, code: "invalid_request" });
+      expect(
+        await post("/api/assert", {
+          scopeIds: [TEAM_SCOPE],
+          claimKey: "plural.assert",
+          content: "A belief that must never be asserted into a plural scope list.",
+          derivedFrom: ["ev_missing"],
+        }),
+      ).toEqual({ status: 400, code: "invalid_request" });
     } finally {
       app.close();
     }
@@ -751,15 +877,56 @@ describe("remote chat forwards scope selections", () => {
       expect(body.scopeId).toBeUndefined();
     }
 
-    // R1: both forms together, and an empty list, are 400 invalid_request.
+    // R1: both forms together, mixed wildcard arrays, blank entries and an
+    // empty list are 400 invalid_request.
     const both = await remoteAsk(handler, {
       query: "anything",
       scopeId: "scope:a",
       scopeIds: ["scope:b"],
     });
     expect(both.status).toBe(400);
+    const wildcardPlusConcrete = await remoteAsk(handler, {
+      query: "anything",
+      scopeId: "*",
+      scopeIds: ["scope:a"],
+    });
+    expect(wildcardPlusConcrete.status).toBe(400);
+    for (const scopeIds of [["scope:a", "*"], ["*", "scope:b"], [""], [5]]) {
+      const rejected = await remoteAsk(handler, { query: "anything", scopeIds });
+      expect(rejected.status).toBe(400);
+      const response = await handler(
+        new Request("http://chat.local/api/ask", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ query: "anything", scopeIds }),
+        }),
+      );
+      const payload = (await response.json()) as Json;
+      expect(payload.error.code).toBe("invalid_request");
+    }
     const empty = await remoteAsk(handler, { query: "anything", scopeIds: [] });
     expect(empty.status).toBe(400);
+  });
+
+  test('R5 remote writes reject scopeId "*" before touching the daemon', async () => {
+    const cortex = await startMockCortex();
+    const handler = remoteHandler(cortex.url);
+    for (const path of ["/api/record", "/api/assert"]) {
+      const response = await handler(
+        new Request(`http://chat.local${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            scopeId: "*",
+            content: "A wildcard write must be rejected by the chat, not the daemon.",
+            claimKey: "wildcard.write",
+            derivedFrom: ["ev_missing"],
+          }),
+        }),
+      );
+      expect(response.status).toBe(400);
+      expect(((await response.json()) as Json).error.code).toBe("invalid_request");
+    }
   });
 
   test("/api/evidence/:id resolves citations from different scopes", async () => {
@@ -838,11 +1005,20 @@ describe("remote chat forwards scope selections", () => {
     ]);
     expect(cortex.graphCoreUrls.some((entry) => entry.includes("scope=*"))).toBe(true);
     expect(cortex.verifyCalls).toBe(0);
+    // No single chain was verified: the drawer must never claim CHAIN VERIFIED.
+    expect(body.audit.ok).not.toBe(true);
+    expect(body.audit.ok).toBeNull();
+    expect(body.audit.skipped).toBe(true);
+    expect(body.audit.auditEntries).toBe(0);
+    expect(body.audit.multiScope).toBe(true);
 
     // Omitted scope uses the same `*` default as the rest of the multi-scope reads.
     const omitted = await handler(new Request("http://chat.local/api/graph"));
     expect(omitted.status).toBe(200);
-    expect(((await omitted.json()) as Json).scope.id).toBe("*");
+    const omittedBody = (await omitted.json()) as Json;
+    expect(omittedBody.scope.id).toBe("*");
+    expect(omittedBody.audit.ok).not.toBe(true);
+    expect(omittedBody.audit.skipped).toBe(true);
     expect(cortex.verifyCalls).toBe(0);
   });
 
@@ -861,8 +1037,53 @@ describe("remote chat forwards scope selections", () => {
     expect((body.communities as Json[]).length).toBe(2);
     expect((body.contested as Json[]).length).toBe(1);
     expect(body.audit.multiScope).toBe(true);
+    expect(body.audit.ok).not.toBe(true);
+    expect(body.audit.skipped).toBe(true);
+    expect(body.audit.auditEntries).toBe(0);
     expect(cortex.verifyCalls).toBe(0);
     expect(cortex.graphUrls.filter((entry) => entry.includes("scope=scope%3Aa")).length).toBeGreaterThan(0);
     expect(cortex.graphUrls.filter((entry) => entry.includes("scope=scope%3Ab")).length).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Client behaviour under All scopes
+// ---------------------------------------------------------------------------
+
+function textOf(node: FakeNode): string {
+  return [node.textContent, ...node.children.map(textOf)].join(" ");
+}
+
+describe("client under All scopes", () => {
+  test("Record/Assert target the first concrete scope, never *", () => {
+    const dom = createFakeDom();
+    const state = dom.hooks.state;
+    state.scopeId = "*";
+    state.scopes = [
+      { id: "*", name: "All scopes", kind: "all", counts: {} },
+      { id: "scope:a", name: "Scope A", kind: "team", counts: {} },
+      { id: "scope:b", name: "Scope B", kind: "org", counts: {} },
+    ];
+    expect(dom.hooks.concreteWriteScopeId()).toBe("scope:a");
+    state.scopeId = "scope:b";
+    expect(dom.hooks.concreteWriteScopeId()).toBe("scope:b");
+  });
+
+  test("graph drawer renders the honest multi-scope audit state, never CHAIN VERIFIED", async () => {
+    const dom = createFakeDom();
+    dom.setFetch(() => ({
+      scope: { id: "*", name: "All scopes", kind: "all" },
+      audit: { ok: null, skipped: true, auditEntries: 0, evidenceChecked: 0, failures: [], multiScope: true },
+      stats: {},
+      entities: [],
+      communities: [],
+      contested: [],
+    }));
+    dom.nodeById("graph-btn").click();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const text = textOf(dom.nodeById("graph-body"));
+    expect(text).toContain("MULTI-SCOPE · PICK ONE SCOPE TO VERIFY");
+    expect(text).toContain("verification skipped");
+    expect(text).not.toContain("CHAIN VERIFIED");
   });
 });
