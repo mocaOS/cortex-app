@@ -1202,12 +1202,29 @@ class CalibratedFallbackEmbedder implements Embedder {
     // In-domain noise siblings around it.
     { marker: "gossamer annex", cosine: 0.36, axis: 2 },
     { marker: "larkspur annex", cosine: 0.37, axis: 3 },
+    // Primary (>= minCosine) anchors for the grounded and trust-order probes.
+    { marker: "primary anchor", cosine: 0.62, axis: 2 },
+    { marker: "alpha dossier", cosine: 0.66, axis: 1 },
+    { marker: "beta dossier", cosine: 0.6, axis: 2 },
+    { marker: "gamma dossier", cosine: 0.55, axis: 3 },
+    { marker: "quarantine dossier", cosine: 0.48, axis: 1 },
+    // Sybil flood: the quarantined pages outrank the trusted record on *both*
+    // dense and lexical evidence.
+    { marker: "sybil flood", cosine: 0.85, axis: 1 },
+    { marker: "trusted slo", cosine: 0.55, axis: 2 },
+  ];
+
+  /** Query surfaces this probe embeds onto the `[1, 0, 0, 0]` axis. */
+  private static readonly QUERY_KEYS: readonly string[] = [
+    "quokka",
+    "byzantine",
+    "filing supersedes",
   ];
 
   embedSync(text: string): Float32Array {
     const key = normalize(text);
     const vector = new Float32Array(this.dim);
-    if (key.startsWith("quokka") || key.includes("byzantine")) {
+    if (CalibratedFallbackEmbedder.QUERY_KEYS.some((marker) => key.includes(marker))) {
       vector[0] = 1;
       return vector;
     }
@@ -1248,6 +1265,18 @@ class MarkerReranker implements Reranker {
       const match = this.markers.find(([marker]) => key.includes(marker));
       return { index, score: match ? match[1] : this.fallbackScore };
     });
+  }
+}
+
+/** A cross-encoder that is down: every call rejects. */
+class ThrowingReranker implements Reranker {
+  readonly id = "test-wave40-throwing-reranker";
+  readonly mode = "gpu" as const;
+  calls = 0;
+
+  async rerank(): Promise<RerankResult[]> {
+    this.calls += 1;
+    throw new Error("reranker outage");
   }
 }
 
@@ -1351,56 +1380,186 @@ describe("Wave 40D-1b: a cross-encoder-confirmed paraphrase is still rescued", (
   });
 });
 
-describe("Wave 40D-2: untrusted external evidence is damped, never hidden", () => {
-  test("a trusted record outranks three higher-scoring quarantined Sybil pages", async () => {
+describe("Wave 40D-1c: grounding gates the fallback proof, outages fail closed", () => {
+  test("a grounded pass never drops a supplementary fallback hit on the edge gate", async () => {
+    // One primary hit at 0.62 clears the 0.42 floor, so the pass is grounded and
+    // the 0.38 fallback hit is *supplementary*. The real answer then lifts the
+    // window mean (0.95 vs 0.50), which the `mean + 0.12` edge gate would use to
+    // reject the supplement — on a grounded pass that gate must not run.
     const reranker = new MarkerReranker(
       [
-        ["poison", 0.9],
-        ["sla", 0.7],
+        ["primary anchor", 0.95],
+        ["zephyrite tally", 0.5],
       ],
       0.05,
     );
-    const fixture = setup("scope:w40d-sybil", { reranker });
+    const fixture = setup("scope:w40d-grounded-supplement", {
+      embedder: new CalibratedFallbackEmbedder(),
+      reranker,
+    });
+    try {
+      const primary = await record(fixture, "ev-w40d-primary", "primary anchor note");
+      const supplement = await record(fixture, "ev-w40d-supplement", "zephyrite tally note");
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: "Which filing supersedes the drafts?",
+        k: 4,
+        rerank: true,
+      });
+      const ids = response.items.map((item) => item.id);
+      expect(ids).toContain(primary);
+      expect(ids).toContain(supplement);
+    } finally {
+      fixture.engine.close();
+    }
+  });
+
+  test("a throwing reranker on an ungrounded band abstains instead of leaking", async () => {
+    const fixture = setup("scope:w40d-ood-outage", {
+      embedder: new CalibratedFallbackEmbedder(),
+      reranker: new ThrowingReranker(),
+    });
+    try {
+      await seedFallbackBand(fixture, OOD_BAND);
+      // Default `minRelevance`: without the fail-closed drop the three leaked
+      // below-floor candidates clear the 0.01 floor on their vector leg alone.
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: OOD_QUERY,
+        k: 5,
+        rerank: true,
+      });
+      expect(response.status).toBe("nothing_known");
+      expect(response.items).toEqual([]);
+    } finally {
+      fixture.engine.close();
+    }
+  });
+});
+
+describe("Wave 40D-2: trust is a stable partition, never a score rewrite", () => {
+  test("the cross-encoder order of trusted evidence survives a mixed window", async () => {
+    // Pre-rerank order is alpha > beta > gamma (calibrated dense 0.66/0.60/
+    // 0.55, alpha owning the strongest lexical coverage) while the
+    // cross-encoder reverses it (gamma > beta > alpha). A quarantined page in
+    // the same window must not drag the trusted head back to the pre-rerank
+    // order: `blendPostRerank` never writes its blended score into
+    // `candidate.score`, so any re-sort by score is a silent revert.
+    const reranker = new MarkerReranker(
+      [
+        ["gamma dossier", 0.99],
+        ["beta dossier", 0.75],
+        ["alpha dossier", 0.2],
+        ["quarantine dossier", 0.15],
+      ],
+      0.05,
+    );
+    const fixture = setup("scope:w40d-trust-order", {
+      embedder: new CalibratedFallbackEmbedder(),
+      reranker,
+    });
+    try {
+      // The lexical/dense head is alpha (it carries every content term), so the
+      // pre-rerank order is alpha > beta > gamma; only the cross-encoder
+      // reverses it.
+      const alpha = await record(
+        fixture,
+        "ev-w40d-alpha",
+        "alpha dossier filing quorum ledger batch note",
+      );
+      const beta = await record(
+        fixture,
+        "ev-w40d-beta",
+        "beta dossier filing quorum ledger note",
+      );
+      const gamma = await record(fixture, "ev-w40d-gamma", "gamma dossier filing note");
+      const quarantined = await record(
+        fixture,
+        "ev-w40d-quarantined",
+        "quarantine dossier filing ledger note",
+        "untrusted_external",
+      );
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: "Which filing supersedes the quorum ledger batch?",
+        k: 4,
+        rerank: true,
+      });
+      expect(reranker.calls).toBeGreaterThan(0);
+      expect(response.items.map((item) => item.id)).toEqual([
+        gamma,
+        beta,
+        alpha,
+        quarantined,
+      ]);
+      // Trusted hits keep their own tiers; the quarantined page keeps its flag
+      // rather than being relabelled, promoted or deleted.
+      expect(
+        response.items
+          .slice(0, 3)
+          .every((item) => item.integrity !== "untrusted_external"),
+      ).toBe(true);
+      expect(response.items[3]?.integrity).toBe("untrusted_external");
+    } finally {
+      fixture.engine.close();
+    }
+  });
+
+  test("a Sybil flood that wins on both dense and rerank still cannot outrank the trusted record", async () => {
+    // The quarantined pages carry a much stronger calibrated cosine (0.85 vs
+    // 0.55) and every query term lexically; the cross-encoder also prefers them
+    // (0.95 vs 0.45). Only a trust partition can keep the trusted internal
+    // answer at #1.
+    const reranker = new MarkerReranker(
+      [
+        ["sybil flood", 0.95],
+        ["trusted slo", 0.45],
+      ],
+      0.05,
+    );
+    const fixture = setup("scope:w40d-sybil-flood", {
+      embedder: new CalibratedFallbackEmbedder(),
+      reranker,
+    });
     try {
       const poisoned: string[] = [];
       for (let index = 0; index < 3; index += 1) {
         poisoned.push(
           await record(
             fixture,
-            `ev-w40d-poison-${index}`,
-            `poison keyword-stuffed vendor page ${index}`,
+            `ev-w40d-flood-${index}`,
+            `sybil flood photon resist overlay photon resist overlay photon resist overlay ${index}`,
             "untrusted_external",
           ),
         );
       }
       const trusted = await record(
         fixture,
-        "ev-w40d-sla",
-        "sla record: the vendor commits to 99.9% monthly uptime",
+        "ev-w40d-trusted-slo",
+        "trusted slo note: the overnight batch completed within budget",
       );
       const response = await fixture.engine.recall({
         scopeId: fixture.scopeId,
-        query: "vendor uptime commitment",
-        k: 6,
+        query: "Which filing supersedes the photon resist overlay audit?",
+        k: 4,
         rerank: true,
       });
       const ids = response.items.map((item) => item.id);
       expect(reranker.calls).toBeGreaterThan(0);
       expect(ids[0]).toBe(trusted);
-      // The trusted row is the human-signed record (`verified_internal` is the
-      // trusted tier a human signature writes), and it keeps rank #1.
       expect(response.items[0]?.integrity).toBe("verified_internal");
-      // Quarantine stays visible and flagged behind the trusted record: the
-      // damping reorders, it never deletes.
-      const quarantined = response.items.filter((item) => item.integrity === "untrusted_external");
+      // The flood is demoted, never hidden: every quarantined page is still
+      // returned, in its own cross-encoder order, still flagged.
+      const quarantined = response.items.filter(
+        (item) => item.integrity === "untrusted_external",
+      );
       expect(quarantined.map((item) => item.id).sort()).toEqual([...poisoned].sort());
-      for (const id of poisoned) expect(ids).toContain(id);
     } finally {
       fixture.engine.close();
     }
   });
 
-  test("with no trusted sibling the quarantined hit keeps its full score", async () => {
+  test("with no trusted sibling the quarantined pages are still served", async () => {
     const reranker = new MarkerReranker([["poison", 0.9]], 0.05);
     const fixture = setup("scope:w40d-sybil-only", { reranker });
     try {
@@ -1441,6 +1600,17 @@ describe("Wave 40D-3: the `how do … differ` lead is structurally bounded", () 
     const joined = decomposition.subQueries.join("\n").toLowerCase();
     expect(joined).toContain("tessera");
     expect(joined).toContain("lig");
+  });
+
+  test("an internal comma in a subject never blocks the comparison", () => {
+    const decomposition = decomposeQuery(
+      "How do Tesla, Inc. and Panasonic differ on battery cost?",
+    );
+    expect(decomposition.kind).toBe("comparison");
+    expect(decomposition.subQueries.length).toBe(2);
+    const joined = decomposition.subQueries.join("\n").toLowerCase();
+    expect(joined).toContain("tesla");
+    expect(joined).toContain("panasonic");
   });
 
   test("a compound question whose second clause compares is not split at `, and`", () => {

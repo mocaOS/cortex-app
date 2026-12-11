@@ -103,15 +103,45 @@ const COMPARISON_DIFFER_CUE =
 /**
  * `"How do X and Y differ?"` — the non-canonical comparison lead.
  *
- * Both compared subjects must be joined by `and` **before** the comparison cue
- * and with no intervening comma or question mark. Without that structural
- * bound a compound multi-clause question
+ * Two compared subjects joined by `and` **before** the comparison cue. The
+ * check is deliberately linear rather than a single regex: a compound
+ * multi-clause question
  * (`"How did A and B compare after qualification, and what did C show?"`)
- * matched the loose `how do/does/did` + cue pair and was split at the *second*
- * `and`, dropping a whole clause and halving `crossdoc_synthesis` recall.
+ * contains the cue in its *second* clause, so a trailing `, and <wh-word> …`
+ * tail is stripped first and the joining `and` may only sit inside the span
+ * before the cue. Internal commas ("Tesla, Inc. and Panasonic differ …") are
+ * untouched.
  */
-const COMPARISON_HOW_LEAD =
-  /^how\s+(?:do|does|did)\s+[^,?]+?\s+and\s+[^,?]+?\s+(?:differ(?:s|ed|ing)?|compare|contrast)\b/iu;
+const COMPARISON_HOW_LEAD = /^how\s+(?:do|does|did)\b/iu;
+/** A coordinate second wh-clause: a new question, never a compared pair. */
+const COMPARISON_COMPOUND_TAIL =
+  /\s*,\s*and\s+(?:what|which|how|why|where|when|who)\b[\s\S]*$/iu;
+/** The comparison verb that closes the compared pair. */
+const COMPARISON_VERB_CUE = /\b(?:differ(?:s|ed|ing)?|compare|contrast)\b/iu;
+
+/**
+ * Locate the `and` that joins the two compared subjects of a
+ * `"How do X and Y differ?"` question.
+ *
+ * Returns `null` unless the question (a) opens with `how do/does/did`, (b)
+ * still contains a comparison cue after the compound tail was stripped, and
+ * (c) has an `and` strictly before that cue. The returned `armText` is the
+ * tail-stripped question, so the second arm can never absorb a later clause.
+ */
+function comparisonHowLead(
+  text: string,
+): { armText: string; andIndex: number; andLength: number } | null {
+  const armText = clampText(text.replace(COMPARISON_COMPOUND_TAIL, "")).replace(
+    /[?\s]+$/u,
+    "",
+  );
+  if (!COMPARISON_HOW_LEAD.test(armText)) return null;
+  const cue = COMPARISON_VERB_CUE.exec(armText);
+  if (cue === null) return null;
+  const and = COMPARISON_AND_SEPARATOR.exec(armText.slice(0, cue.index));
+  if (and === null || and.index === 0) return null;
+  return { armText, andIndex: and.index, andLength: and[0].length };
+}
 
 /** Clauses that look like a chained relation rather than ordinary prose. */
 const NESTED_MARKER =
@@ -403,10 +433,11 @@ function findComparison(query: string): ComparisonParts | null {
   // "How do X and Y differ?" is a comparison even though its lead is not one of
   // the canonical `are both` / `compare` forms; `difference(s) between X and Y`
   // is one too, and the `between` frame only names the pair, never an arm.
-  // The lead is deliberately structural (see {@link COMPARISON_HOW_LEAD}) so a
+  // The lead is deliberately structural (see {@link comparisonHowLead}) so a
   // compound question whose second clause merely *contains* "compare" is never
   // split into a bogus two-arm comparison.
-  const howDoDiffer = differCue && COMPARISON_HOW_LEAD.test(text);
+  const howLead = differCue ? comparisonHowLead(text) : null;
+  const howDoDiffer = howLead !== null;
   const betweenCue =
     /\bbetween\b/iu.test(text) &&
     /\b(?:differ(?:ence|ences)?|compar(?:e|ison)|contrast)\b/iu.test(text);
@@ -418,11 +449,23 @@ function findComparison(query: string): ComparisonParts | null {
     const between = /\bbetween\b/iu.exec(text);
     if (between) armText = clampText(text.slice(between.index + between[0].length));
   }
+  // The `how do … differ` pair is split only on the `and` inside the span
+  // before the comparison cue, never on the one that follows `, and what …`.
+  const useHowLead = howLead !== null && !betweenCue;
   const separator = COMPARISON_SEPARATOR.exec(armText)
-    ?? (leadMatches ? COMPARISON_AND_SEPARATOR.exec(armText) : null);
-  if (!separator) return null;
-  const leftRaw = clampText(armText.slice(0, separator.index));
-  const rightRaw = clampText(armText.slice(separator.index + separator[0].length));
+    ?? (!useHowLead && leadMatches ? COMPARISON_AND_SEPARATOR.exec(armText) : null);
+  let leftRaw: string;
+  let rightRaw: string;
+  if (separator !== null) {
+    leftRaw = clampText(armText.slice(0, separator.index));
+    rightRaw = clampText(armText.slice(separator.index + separator[0].length));
+  } else if (useHowLead) {
+    armText = howLead.armText;
+    leftRaw = clampText(armText.slice(0, howLead.andIndex));
+    rightRaw = clampText(armText.slice(howLead.andIndex + howLead.andLength));
+  } else {
+    return null;
+  }
   if (leftRaw.length < 2 || rightRaw.length < 2) return null;
   const left = comparisonArmEntity(leftRaw, "last");
   const right = comparisonArmEntity(rightRaw, "first");
@@ -430,7 +473,10 @@ function findComparison(query: string): ComparisonParts | null {
   if (left.toLowerCase() === right.toLowerCase()) return null;
   if (clauseTokens(left).length === 0 || clauseTokens(right).length === 0) return null;
   const arms: [string, string] = [left, right];
-  return { arms, attributeTokens: comparisonAttributeTokens(text, arms) };
+  return {
+    arms,
+    attributeTokens: comparisonAttributeTokens(useHowLead ? armText : text, arms),
+  };
 }
 
 interface NestedPiece {
