@@ -191,8 +191,9 @@ that is a tier difference, not a same-model result.
 
 Honest limits on this check: single run per configuration; v1 `search` was scored after Phase A
 completed (477/477 documents, 0 failed) with per-chunk relationships only. Receipts:
-`evals/v1-comparison/snapshots/2026-12-10-v2-beir-standard.json` (frozen v1 baseline) and
-`evals/tier-ladder/results/tier-comparison.json` (current clean uncached `standard` tiers).
+`evals/v1-comparison/snapshots/2026-12-11-v2-702ebfe-beir-standard.json` (dedicated BEIR closure
+against the frozen v1 baseline) and `evals/tier-ladder/results/tier-comparison.json` (current
+`standard` full-matrix tiers, reproducing Tier D BEIR at `91.89`).
 
 ### Ingest economics
 
@@ -422,9 +423,9 @@ All-Support@5 on the 40-query standard slice).
 - `evals/v1-comparison/DIAGNOSTICS.md` — the BEIR `quick` diagnostic, per-query gold ranks,
   every experiment that was ruled out, and the `standard` resolution.
 - `evals/v1-comparison/snapshots/2026-12-11-v2-28a310d-quick.json` — the current `quick`
-  snapshot (v1 `search` pole + v2 Tiers A–D, 206 docs / 28 queries, split hashes, model
-  identities).
-- `evals/v1-comparison/snapshots/2026-12-10-v2-beir-standard.json` — the BEIR `standard`
+  snapshot (v2 Tiers A–D plus head-to-head notes against the frozen v1 `search` pole, 206 docs /
+  28 queries, split hashes, model identities).
+- `evals/v1-comparison/snapshots/2026-12-11-v2-702ebfe-beir-standard.json` — the BEIR `standard`
   closure receipt (v1 `search` + v2 Tiers A–D, split hash, model identities, honest limits).
 - `evals/tier-ladder/results/tier-comparison.md` — the standard-scale query-adaptive ladder, per-suite,
   per-hop and per-synthesis-type breakdowns, router and τ tables, frozen slice hashes.
