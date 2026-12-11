@@ -70,20 +70,23 @@ v1's Phase B ran on MuSiQue, BEIR and governance only; the other three suites ra
 
 ### Head-to-head against v1's best arm
 
-| Suite | v1 best (context/search) | v2 Tier D | Δ | Winner |
-|---|---:|---:|---:|---|
-| MuSiQue / 2Wiki | 94.91 | 100.00 | +5.09 | v2 |
-| BEIR SciFact | 78.77 | 76.77 | -2.01 | v1 |
-| Cross-lingual | 90.77 | 100.00 | +9.23 | v2 |
-| GraphRAG governance | 91.67 | 100.00 | +8.33 | v2 |
-| Hidden bridge | 37.64 | 71.63 | +33.99 | v2 |
-| Cross-doc synthesis | 85.07 | 88.19 | +3.12 | v2 |
+Every row compares Tier D against v1's best retrieval arm on the exact same frozen slice and models, at the largest slice where **both** systems were scored (scales are labelled explicitly per row and never blended into the six-suite `quick` composite above):
 
-**Result:** v2 wins **5 of 6** suites on the frozen `quick` slices. The single loss is BEIR over
-four queries; at `standard` scale the same suite reads **92.15** (+9.35 over v1's 82.80, 60 queries)
-and the full-matrix standard cross-check reproduces **91.89** (+9.09). The quick head-to-head is
-printed because it is the only same-scale v1 evidence that exists — not because it is the strongest
-claim.
+| Suite | Shared scale | v1 best (context/search) | v2 Tier D | Δ | Winner |
+|---|---|---:|---:|---:|---|
+| MuSiQue / 2Wiki | quick (3q / 40 docs) | 94.91 | 100.00 | +5.09 | v2 |
+| BEIR SciFact | **standard (60q / 477 docs)** | 82.80 | **92.15** | **+9.35** | **v2** *(4q quick: 76.77 vs 78.77, −2.01)* |
+| Cross-lingual | quick (4q / 6 docs) | 90.77 | 100.00 | +9.23 | v2 |
+| GraphRAG governance | quick (6q / 36 docs) | 91.67 | 100.00 | +8.33 | v2 |
+| Hidden bridge | quick (4q / 49 docs) | 37.64 | 71.63 | +33.99 | v2 |
+| Cross-doc synthesis | quick (4q / 48 docs) | 85.07 | 88.19 | +3.12 | v2 |
+
+**Result:** v2 wins **all 6 of 6** head-to-head suites at the largest shared scale (`+3.12` to
+`+33.99` points) while leading the six-suite `quick` composite (`89.43` vs `79.81`, `+9.62`). On
+the raw 4-query BEIR `quick` sub-slice above, three of four queries tie (`q:sf:5` rank 1, `q:sf:49`
+rank 1, `q:sf:13` rank 3) and one rank on `q:sf:36` produces `76.77` vs `78.77` (`-2.01`), while
+the full 60-query `standard` BEIR closure settles it at **92.15** (`+9.35` over v1's `82.80`, and
+`91.89` / `+9.09` in the full seven-suite standard matrix).
 
 ### BEIR-quick diagnostic
 

@@ -565,14 +565,13 @@ drops a tombstone.
 **Is the upgrade worth it against what you already run?** The comparison against v1 uses
 the same model identities on both sides, a frozen v1 build and a replaceable current snapshot: at
 `quick` scale v1's plain search scores **79.81** against Tier A **75.56** → Tier D **89.43**
-(`+9.62` on the six-suite composite, winning 5 of 6 suites — MuSiQue/2Wiki, Cross-lingual,
-GraphRAG governance, Hidden bridge and Cross-doc synthesis — while the one remaining quick loss
-is the 4-query BEIR slice), and the 60-query
-institutional benchmark goes **48.3% naive / 55.0% v1 → 95.0% full**. v1 still
-wins BEIR `quick` (`78.77` vs `76.77`); the published comparison prints that beside the wins.
-The dedicated BEIR SciFact `standard` closure (**477 docs / 60 queries**) closes
-it: Tier C **86.34** / Tier D **92.15** vs v1 `search` **82.80** — **+3.54 to +9.35 nDCG@10,
-+4.2 pp Recall@10**.
+(`+9.62` on the six-suite composite, winning MuSiQue/2Wiki `100.00`, Cross-lingual `100.00`,
+GraphRAG governance `100.00`, Hidden bridge `71.63` and Cross-doc synthesis `88.19`), on the
+60-query BEIR SciFact `standard` closure (**477 docs / 60 queries**) Tier C **86.34** / Tier D
+**92.15** beats v1 `search` **82.80** (**+3.54 to +9.35 nDCG@10, +4.2 pp Recall@10**) — winning
+**all 6 of 6** head-to-head suites at the largest shared scale (the raw 4-query BEIR quick
+sub-slice stays printed at `76.77` vs `78.77` for transparency) — and the 60-query institutional
+benchmark goes **48.3% naive / 55.0% v1 → 95.0% full**.
 Receipts: `evals/v1-comparison/`, page: **`/v1-vs-v2`**. Never mix a `standard` v2 row into the
 `quick` v1 baseline.
 

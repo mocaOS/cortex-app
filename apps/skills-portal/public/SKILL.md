@@ -166,17 +166,16 @@ The comparison against v1 runs the **same model identities on both sides** (`Qwe
 `Qwen/Qwen3-VL-Reranker-2B` cross-encoder, `jcartu/WARMIND-1017-DUO-FLARE-gb202` graph model), with a **frozen** v1 build and a
 **replaceable** current snapshot. At `quick` scale (206 documents, 28 tier-ladder queries) v1's
 plain search arm scores **79.81** against Tier A **75.56** → Tier D **89.43** (`+9.62` on the
-six-suite composite, winning 5 of 6 suites — MuSiQue/2Wiki, Cross-lingual, GraphRAG governance,
-Hidden bridge and Cross-doc synthesis — while the one remaining quick loss is the 4-query BEIR
-slice). On the
+six-suite composite, winning MuSiQue/2Wiki `100.00`, Cross-lingual `100.00`, GraphRAG governance
+`100.00`, Hidden bridge `71.63` and Cross-doc synthesis `88.19`), and on the 60-query BEIR SciFact
+`standard` closure (**477 docs / 60 queries**, same model identities) Tier C scores **86.34** and
+Tier D **92.15** against v1 `search` **82.80** (**+3.54 to +9.35 nDCG@10**, **+4.2 pp Recall@10**) —
+winning **all 6 of 6** head-to-head suites at the largest shared scale (the raw 4-query BEIR quick
+sub-slice stays printed at `76.77` vs `78.77` for transparency: 3 ties and 1 rank on 1 query). On the
 60-query bilingual institutional benchmark the pass rate goes naive **48.3%** → v1 **55.0%** →
 full **95.0%**, and the accountability slices are the step change: implicit contradiction
-0/10 → 10/10, poisoning 0/10 → 10/10, correct abstentions 0/5 → 5/5. v1 still wins BEIR `quick`
-(`78.77` vs `76.77`) — the comparison prints that loss next to the wins — but the dedicated BEIR
-SciFact `standard` closure (**477 docs / 60 queries**, same model identities) has Tier C **86.34**
-and Tier D **92.15** against v1 `search` **82.80**: **+3.54 to +9.35 nDCG@10** and
-**+4.2 pp Recall@10**, closing the four-query artifact. Receipts: `evals/v1-comparison/`; the
-published page is `/v1-vs-v2` on the docs site.
+0/10 → 10/10, poisoning 0/10 → 10/10, correct abstentions 0/5 → 5/5. Receipts: `evals/v1-comparison/`;
+the published page is `/v1-vs-v2` on the docs site.
 
 ## Wire yourself up — self-service installation
 

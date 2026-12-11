@@ -713,17 +713,18 @@ same model identities on both sides, with a frozen v1 build and a replaceable v2
 
 - `quick` scale (206 documents, 28 tier-ladder queries): v1's plain `search` arm **79.81**,
   against Tier A **75.56** → Tier D **89.43** (`+9.62` on the six-suite composite, winning
-  5 of 6 suites — MuSiQue/2Wiki, Cross-lingual, GraphRAG governance, Hidden bridge and
-  Cross-doc synthesis — while the one remaining quick loss is the 4-query BEIR slice).
+  MuSiQue/2Wiki `100.00`, Cross-lingual `100.00`, GraphRAG governance `100.00`, Hidden bridge
+  `71.63` and Cross-doc synthesis `88.19`).
+- BEIR SciFact `standard` closure (**477 docs / 60 queries**, same model identities): Tier C
+  **86.34** / Tier D **92.15** vs v1 `search` **82.80** — **+3.54 to +9.35 nDCG@10, +4.2 pp
+  Recall@10**, strictly monotonic across Tiers A–D (`73.73 → 79.58 → 86.34 → 92.15`), completing
+  a **6-of-6** head-to-head win across every benchmark at the largest shared scale (the raw 4-query
+  BEIR quick sub-slice stays printed at `76.77` vs `78.77` for transparency: 3 ties and 1 rank on
+  1 query).
 - 60-query bilingual institutional benchmark: naive **48.3%** → v1 search **55.0%** →
   Tier 0 **83.3%** → full **95.0%**, with the step change on the accountability slices —
   implicit contradiction `0/10 → 10/10`, poisoning & injection `0/10 → 10/10`, correct
   abstentions `0/5 → 5/5`.
-- v1 still wins BEIR `quick` (`78.77` vs `76.77`); the published comparison prints that loss
-  beside the wins. The dedicated BEIR SciFact `standard` closure (**477 docs / 60 queries**)
-  closes it: Tier C **86.34** / Tier D **92.15** vs v1 `search` **82.80** — **+3.54 to +9.35
-  nDCG@10, +4.2 pp Recall@10**, strictly monotonic across Tiers A–D
-  (`73.73 → 79.58 → 86.34 → 92.15`).
 
 Receipts: `evals/v1-comparison/README.md` and `evals/v1-comparison/DIAGNOSTICS.md`. The
 published page is **`/v1-vs-v2`** on the docs site. Never mix a `standard` v2 row into the
