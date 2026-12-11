@@ -246,11 +246,15 @@ class CortexBaseStore:
         query: str = "",
         *,
         limit: int = 5,
+        scope_ids: Optional[Any] = None,
     ) -> List[CortexStoreItem]:
         """Recall over one namespace and return one item per key.
 
         Results are deduplicated by ``(namespace, key)`` and always carry the
         newest active value for that key, so an overwritten key appears once.
+        ``scope_ids`` optionally widens the recall to several scopes (a list of
+        ids or ``"*"``); every hit is still filtered to this namespace prefix,
+        so a widened search never returns another prefix's keys.
         """
         parts = _namespace_parts(namespace_prefix, allow_empty=True)
         wanted = max(1, int(limit or 5))
@@ -261,12 +265,20 @@ class CortexBaseStore:
             else STORE_SOURCE_SCHEME
         )
         try:
-            payload = self.client.recall(
-                str(query or " ".join(parts)),
-                scope_id=scope_id,
-                k=max(wanted * _SEARCH_OVERFETCH, wanted),
-                max_tokens=MAX_LOOKUP_TOKENS,
-            )
+            if scope_ids is None:
+                payload = self.client.recall(
+                    str(query or " ".join(parts)),
+                    scope_id=scope_id,
+                    k=max(wanted * _SEARCH_OVERFETCH, wanted),
+                    max_tokens=MAX_LOOKUP_TOKENS,
+                )
+            else:
+                payload = self.client.recall(
+                    str(query or " ".join(parts)),
+                    scope_ids=scope_ids,
+                    k=max(wanted * _SEARCH_OVERFETCH, wanted),
+                    max_tokens=MAX_LOOKUP_TOKENS,
+                )
         except CortexError as error:
             if error.code == "scope.not_found":
                 return []

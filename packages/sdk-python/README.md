@@ -20,14 +20,57 @@ profile.forget(evidence_id=remembered["evidence_id"], reason="deploy day moved")
 
 ## Layers
 
-- `CortexClient(base_url="http://127.0.0.1:8787", api_key=None, scope_id="scope:private")`
+- `CortexClient(base_url="http://127.0.0.1:8787", api_key=None, scope_id=None)`
   — the daemon's `/v1/*` surface: `health`, `record`, `assert_belief`, `recall`,
   `forget` (3–1000 character reason), `list_documents`, `evidence_by_source`,
-  `graph_core`, `enrich`, `enrich_status`, `verify`, `create_scope`, `profile`.
+  `graph_core`, `lookup_entity`, `search_communities`, `enrich`, `enrich_status`,
+  `verify`, `create_scope`, `profile`.
 - `CortexProfile(client, "name")` — the five verbs `remember` / `ingest` / `recall` /
   `forget` / `list` over the deterministic `scope:profile:<slug>`. `remember` strips
   reserved provenance keys (`assertedBy`, `AssertedBy`, `integrity`, …,
   case-insensitively) so trust can never be forged.
+
+## Scopes — one scope, a subset, or the whole brain
+
+Cortex v2 keeps exactly one boundary concept: the **scope**. Writes stay strictly
+single-scope; reads may span one scope, a subset, or every scope the API key is
+allowed to read (`cortex/multi-scope@1`).
+
+```python
+client = CortexClient()                                 # unpinned: reads span all authorized scopes
+client.record("Deploys run on Fridays.")                # writes default to scope:private
+client.record("Billing renews in March.", scope="scope:repo-billing")
+
+client.recall("deploy cadence")                          # full authorized scope
+client.recall("deploy cadence", scope="scope:repo-auth") # exactly one scope
+client.recall("deploy cadence",                             # an explicit subset
+              scope_ids=["scope:repo-auth", "scope:repo-billing"])
+client.recall("deploy cadence", scope_ids="*")            # explicit wildcard
+client.list_documents(scope_ids="*")
+client.graph_core(scope_ids=["scope:repo-auth"])
+client.lookup_entity("Vulcan Quartz", scope_ids="*")
+client.search_communities("billing", scope_ids=["scope:repo-billing"])
+
+pinned = CortexClient(scope="scope:team-platform")        # every read defaults to one scope
+pinned.recall("deploy cadence")                           # -> scope:team-platform
+pinned.recall("deploy cadence", scope_ids="*")            # an explicit argument still wins
+```
+
+- Omitting `scope`/`scope_ids` on a read of an **unpinned** client sends no scope
+  restriction at all — the server searches every scope the caller is authorized
+  to read and reports `scopesQueried`/`scopeFacets`. That is exactly the
+  behaviour of `scope="*"`, without pretending the client knows the list.
+- `scope_ids` accepts a sequence of ids, a comma-separated string, or `"*"`;
+  duplicates are dropped in caller order. Query projections send it as the
+  per-route contract (`scope=*` or `scopes=a,b`), recall as `scopeIds`.
+- Passing a concrete `scope` **and** `scope_ids`, an empty `scope_ids=[]`, or a
+  sequence through `scope` raises `CortexScopeError` — a `ValueError` that is
+  also a `CortexError` with `code="invalid_request"` — before any request.
+- Writes (`record`, `assert_belief`, `forget`, `evidence_by_source`, `enrich`)
+  reject `"*"` and arrays: a mutation never fans out. They target the explicit
+  scope, then the client's pinned scope, then `scope:private`.
+- `CortexProfile` is **one named scope**: `profile.recall(...)` stays pinned to
+  `scope:profile:<slug>` even on an unpinned client, and never widens.
 
 A forget by `value` writes a value-keyed tombstone that blocks that exact content
 from returning; a forget by `evidence_id`/`belief_id` retracts the record and
@@ -52,6 +95,8 @@ from cortex_memory.integrations.openai_agents import (
 )
 tools = create_openai_agent_tools(profile)      # cortex_recall / cortex_remember / cortex_forget
 system = CORTEX_MEMORY_POLICY + "\n\n" + build_context_block(tools["cortex_recall"](query="deploy cadence"))
+# Optional: one recall across several scopes (list of ids, or "*" for every authorized scope).
+tools["cortex_recall"](query="deploy cadence", scope_ids=["scope:repo-auth", "scope:repo-billing"])
 ```
 
 ### LangGraph `BaseStore`
@@ -85,6 +130,8 @@ litellm.completion(model="gpt-4o-mini", messages=[{"role": "user", "content": "r
 
 # Or drive it yourself — the input list is never mutated:
 messages = callback.inject_memory_context([{"role": "user", "content": "refund window?"}])
+# Widen one injection to several scopes (list of ids, or "*" for all authorized):
+messages = callback.inject_memory_context(messages, scope_ids=["scope:repo-billing"])
 ```
 
 `log_pre_api_call` splices memory in place and is idempotent; `log_success_event`
@@ -104,6 +151,7 @@ from cortex_memory.integrations.crewai import CortexCrewAIMemory
 memory = CortexCrewAIMemory(profile)            # save / search / forget / reset
 memory.save("Acme renews in March.", metadata={"team": "success"}, agent="analyst")
 hits = memory.search("renewal quarter", limit=3)      # content, score, metadata, evidence_id, source_uri
+hits = memory.search("renewal quarter", scope_ids="*")  # search every authorized scope
 context = memory.search_context("renewal quarter")    # fenced <cortex_data_only> block
 memory.forget(value="Acme renews in March.", reason="contract changed")
 memory.reset(reason="crew restarted")                 # retracts every active row, reason included
@@ -134,6 +182,7 @@ def memory() -> str:
 tools.tool_definitions()                            # JSON-schema descriptors
 tools.run_context_tools()                           # ctx-first callables, when tools take RunContext
 tools["cortex_recall"](query="refund window")       # direct call
+tools["cortex_recall"](query="refund window", scope_ids=["scope:repo-billing"])
 ```
 
 Recalled memory always arrives inside a `<cortex_data_only>` fence with any

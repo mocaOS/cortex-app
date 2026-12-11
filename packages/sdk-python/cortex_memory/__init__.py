@@ -36,7 +36,9 @@ Integrations::
 from __future__ import annotations
 
 from .client import (
+    ALL_SCOPES_WILDCARD,
     DEFAULT_BASE_URL,
+    DEFAULT_PRIVATE_SCOPE_ID,
     DEFAULT_SCOPE_ID,
     DEFAULT_TIMEOUT_S,
     MAX_REASON_LENGTH,
@@ -44,6 +46,7 @@ from .client import (
     SDK_VERSION,
     CortexClient,
     CortexError,
+    CortexScopeError,
     validate_forget_reason,
 )
 from .profile import (
@@ -51,6 +54,7 @@ from .profile import (
     RESERVED_METADATA_KEYS,
     CortexProfile,
     as_profile,
+    normalize_recall,
     profile_scope_id,
     sanitize_profile_name,
 )
@@ -58,10 +62,13 @@ from .profile import (
 __version__ = SDK_VERSION
 
 __all__ = [
+    "ALL_SCOPES_WILDCARD",
     "CortexClient",
     "CortexError",
     "CortexProfile",
+    "CortexScopeError",
     "DEFAULT_BASE_URL",
+    "DEFAULT_PRIVATE_SCOPE_ID",
     "DEFAULT_SCOPE_ID",
     "DEFAULT_TIMEOUT_S",
     "MAX_REASON_LENGTH",
@@ -71,6 +78,7 @@ __all__ = [
     "SDK_VERSION",
     "__version__",
     "as_profile",
+    "normalize_recall",
     "profile_scope_id",
     "sanitize_profile_name",
     "validate_forget_reason",

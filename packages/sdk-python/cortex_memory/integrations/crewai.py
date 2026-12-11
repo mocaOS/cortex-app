@@ -41,7 +41,13 @@ import json
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ..client import CortexError, validate_forget_reason
-from ..profile import RESERVED_METADATA_KEYS, CortexProfile, as_profile, profile_scope_id
+from ..profile import (
+    RESERVED_METADATA_KEYS,
+    CortexProfile,
+    as_profile,
+    profile_scope_id,
+    recall_for_tool,
+)
 from .openai_agents import build_context_block
 
 __all__ = [
@@ -400,6 +406,8 @@ class CortexCrewAIMemory:
         query: str,
         limit: int = SEARCH_DEFAULT_LIMIT,
         score_threshold: Optional[float] = None,
+        *,
+        scope_ids: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
         """Recall memories as CrewAI-shaped hits.
 
@@ -407,10 +415,12 @@ class CortexCrewAIMemory:
         "source_uri"}`` (plus ``type``/``belief_id`` for a belief). With
         ``score_threshold`` a hit must prove its score: an item without a
         numeric score is filtered out rather than assumed to clear the bar.
+        ``scope_ids`` optionally searches several scopes at once (a list of ids
+        or ``"*"``); omitted, the search stays in this memory's own scope.
         """
         topic = self._topic(query, tool="search")
         threshold = _threshold(score_threshold)
-        recalled = self._recall(topic, limit)
+        recalled = self._recall(topic, limit, scope_ids=scope_ids)
         hits: List[Dict[str, Any]] = []
         for item in recalled["items"]:
             score = _score_of(item)
@@ -432,23 +442,38 @@ class CortexCrewAIMemory:
             hits.append(hit)
         return hits
 
-    def search_context(self, query: str, limit: int = SEARCH_DEFAULT_LIMIT) -> str:
+    def search_context(
+        self,
+        query: str,
+        limit: int = SEARCH_DEFAULT_LIMIT,
+        *,
+        scope_ids: Optional[Any] = None,
+    ) -> str:
         """The recalled items as one ``<cortex_data_only>`` fenced block.
 
         Returns ``""`` when memory abstains, so a system prompt never carries an
         empty or invented context. Recalled content is fenced and escaped by
-        ``build_context_block``.
+        ``build_context_block``. ``scope_ids`` widens the recall exactly as
+        :meth:`search` does.
         """
         topic = self._topic(query, tool="search_context")
-        return build_context_block(self._recall(topic, limit))
+        return build_context_block(self._recall(topic, limit, scope_ids=scope_ids))
 
     # -- internals -----------------------------------------------------------
 
-    def _recall(self, topic: str, limit: Any) -> Dict[str, Any]:
-        return self.profile.recall(
+    def _recall(
+        self,
+        topic: str,
+        limit: Any,
+        *,
+        scope_ids: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        return recall_for_tool(
+            self.profile,
             topic,
             k=self._limit(limit),
             max_tokens=self.max_tokens,
+            scope_ids=scope_ids,
         )
 
     def _document_uris(self) -> Tuple[List[str], int, bool]:
