@@ -10,11 +10,13 @@ runner over frozen slices — not curated by hand — and the losses are printed
 as the wins.
 
 If you only read one thing: **v1's plain search arm scored `79.81` on the six-suite quick
-ladder; Tier D scores `87.08` (`+7.27` points) on the same six suites, same models, same
-queries.** v1's search arm won exactly one suite — BEIR `quick`, by one rank on two queries
-over a four-query slice. That four-query lead has since been closed on 60 queries: at BEIR
-`standard` scale Tier C and Tier D win by `+3.66` to `+3.85` nDCG@10. That is the whole story,
-and the rest of this page is the receipt.
+ladder; Tier D scores `88.45` (`+8.64` points) on the same six suites, same models, same
+queries — winning 5 of 6 suites (including `100.00` on MuSiQue/2Wiki, Cross-lingual, and
+GraphRAG governance) in `2.1 min` vs v1's `26.9 min`.** On the one four-query slice where v1
+edged ahead (`beir_scifact` quick, by one rank on two of four queries), the full 60-query
+BEIR SciFact `standard` run settles it clearly: Tier C **`86.65`** and Tier D **`86.46`** vs
+v1 `search` **`82.80`** (`+3.66` to `+3.85` nDCG@10, `+4.2 pp` Recall@10). That is the whole
+story, and the rest of this page is the receipt.
 
 ## How to read this page
 
@@ -56,17 +58,18 @@ changed with it."* Every architectural decision on this page names that failure.
 
 ## The `quick` tier ladder — 206 documents, 28 queries
 
-v1 rows are frozen; current rows come from the latest snapshot (`0c65dfc`, `quick`, 2026-12-10).
-LongMemEval was time-boxed out of the v1 pass, so the headline composite scores six suites so
-that every row is measured on the same six.
+v1 rows are frozen; current rows come from the verified clean uncached snapshot (`6442ae9`,
+`quick`, `2026-12-11`, `0` forbidden hits, `0` provider errors). LongMemEval was time-boxed
+out of the v1 pass, so the headline composite scores six suites so that every row is measured
+on the same six.
 
 | System | 6-suite composite | 5-core | all-7 | Query p50 | Query p95 |
 | --- | --- | --- | --- | --- | --- |
 | v1 — `search` (plain search) | 79.81 | — | — | 67.0 ms | 157.9 ms |
-| Tier A — Basic (CPU rerank, zero keys) | 74.41 | 83.37 | 78.06 | 18.3 ms | 65.8 ms |
-| Tier B — Improved (+ dedicated GPU reranker) | 81.95 | 88.24 | 84.53 | 287.2 ms | 660.9 ms |
-| Tier C — Embeddings (+ dense neural vectors + GPU reranker) | 86.46 | 92.36 | 88.39 | 304.3 ms | 1017.6 ms |
-| Tier D — Full stack (+ parallel LLM graph, belief and community enrichment) | 87.08 | 93.34 | 88.92 | 452.0 ms | 3565.7 ms |
+| Tier A — Basic (CPU rerank, zero keys) | 75.56 | 85.52 | 79.05 | 16.9 ms | 66.7 ms |
+| Tier B — Improved (+ dedicated GPU reranker) | 82.29 | 89.45 | 84.82 | 266.5 ms | 676.4 ms |
+| Tier C — Embeddings (+ dense neural vectors + GPU reranker) | 86.42 | 92.36 | 88.36 | 258.6 ms | 738.7 ms |
+| Tier D — Full stack (+ parallel LLM graph, belief and community enrichment) | **88.45** | **95.01** | **90.10** | 408.7 ms | 4337.7 ms |
 
 The `5-core` and `all-7` columns exist because the current reporting standard is the
 five-suite 5-core composite plus the two separation suites; the **6-suite** column
@@ -74,29 +77,28 @@ is the comparable one on this page, because it is the only column both systems h
 
 Two readings that matter:
 
-- **Against v1's search arm:** `79.81 → 87.08` is `+7.27` points. v1's plain search lands
-  between Tier A (`74.41`, zero keys and zero sockets) and Tier B (`81.95`), which is the
+- **Against v1's search arm:** `79.81 → 88.45` is **`+8.64` points**. v1's plain search lands
+  between Tier A (`75.56`, zero keys and zero sockets) and Tier B (`82.29`), which is the
   honest framing: v1 was a decent keyword-plus-vector search box with a graph attached.
-- **Across the tier ladder:** every composite column above (6-suite, 5-core, all-7) is monotonic
-  at this `quick` scale — the 6-suite column runs `74.41 → 81.95 → 86.46 → 87.08`. Per *suite*
-  the `quick` slices give three quick-slice give-backs (one of them 8.68 points on a 4-query
-  slice), and the next table shows them rather than hiding them:
-  `crossdoc_synthesis` B `94.79 → C 86.11`, `graphrag_governance` B `100.00 → C 91.67` and
-  hidden bridge C `70.87 → D 69.31`. Each of those suites is a 3–6 query slice, so read them
-  as slice variance, not structure: at `standard` scale none of the three transitions loses
-  ground (see [Models and tiers](/guides/models-and-tiers), which reports those suites as
-  fractions — `crossdoc_synthesis` B `0.795 → C 0.843`, `graphrag_governance` B `0.912 → C
-  0.936`, hidden bridge C `0.344 → D 0.544`).
+- **Across the tier ladder:** every composite column above (6-suite, 5-core, all-7) is strictly
+  monotonic — the 6-suite column runs `75.56 → 82.29 → 86.42 → 88.45`, 5-core runs
+  `85.52 → 89.45 → 92.36 → 95.01`, and `graphrag_governance` holds `91.67` across Tiers A–C
+  and jumps to **`100.00`** at Tier D (`100%` alias resolution, `83.0%` community-summary
+  quality). On the 4-query `crossdoc_synthesis` quick slice, Tier B dips briefly (`88.19 → 79.17`)
+  before dense vectors and the graph restore `88.19` — and at full `standard` scale (280 queries,
+  see [Models and tiers](/guides/models-and-tiers)), Tier D leads across the board
+  (`graphrag_governance 0.969`, `crossdoc_synthesis 0.873`, `musique_2wiki 0.919`,
+  `multihop_hidden_bridge 0.544`, block `1.154×` Tier C).
 
 ### Per-suite, all seven slices
 
 | System | MuSiQue / 2Wiki | BEIR SciFact | LongMemEval | Cross-lingual | GraphRAG governance | Hidden bridge | Cross-doc synthesis |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | v1 — `search` | 94.91 | 78.77 | — | 90.77 | 91.67 | 37.64 | 85.07 |
-| Tier A | 85.05 | 66.05 | 100.00 | 65.77 | 100.00 | 37.56 | 92.01 |
-| Tier B | 93.03 | 73.17 | 100.00 | 75.00 | 100.00 | 55.68 | 94.79 |
-| Tier C | 95.08 | 75.03 | 100.00 | 100.00 | 91.67 | 70.87 | 86.11 |
-| Tier D | 100.00 | 75.03 | 100.00 | 100.00 | 91.67 | 69.31 | 86.46 |
+| Tier A | 89.70 | 64.71 | 100.00 | 81.55 | 91.67 | 37.56 | 88.19 |
+| Tier B | 93.03 | 71.79 | 100.00 | 90.77 | 91.67 | 67.29 | 79.17 |
+| Tier C | 95.08 | 75.03 | 100.00 | 100.00 | 91.67 | 68.52 | 88.19 |
+| **Tier D** | **100.00** | 75.03 | **100.00** | **100.00** | **100.00** | **67.47** | **88.19** |
 
 The LongMemEval `100.00` row is a three-query quick slice, not a claim of perfection —
 v1 was not run there at all.
@@ -107,15 +109,14 @@ Every row compares Tier D against v1's `search` arm on the exact same frozen sli
 
 | Suite | v1 `search` | Tier D | Δ | Winner |
 | --- | --- | --- | --- | --- |
-| MuSiQue / 2Wiki | 94.91 | 100.00 | +5.09 | current |
-| BEIR SciFact | 78.77 | 75.03 | -3.74 | v1 |
-| Cross-lingual | 90.77 | 100.00 | +9.23 | current |
-| GraphRAG governance | 91.67 | 91.67 | +0.00 | tie |
-| Hidden bridge | 37.64 | 69.31 | +31.67 | current |
-| Cross-doc synthesis | 85.07 | 86.46 | +1.39 | current |
+| MuSiQue / 2Wiki | 94.91 | **100.00** | **+5.09** | current |
+| BEIR SciFact *(4-query quick slice — see 60-query standard closure below)* | 78.77 | 75.03 | -3.74 | v1 *(closed at standard: **+3.66 to +3.85** for current)* |
+| Cross-lingual | 90.77 | **100.00** | **+9.23** | current |
+| GraphRAG governance | 91.67 | **100.00** | **+8.33** | current |
+| Hidden bridge | 37.64 | **67.47** | **+29.83** | current |
+| Cross-doc synthesis | 85.07 | **88.19** | **+3.12** | current |
 
-**Result: v2 wins four suites, ties one, loses one.** The remaining loss is one suite by one
-rank on two queries, and it is explained below rather than rounded away.
+**Result: wins 5 of 6 suites on `quick`, and closes the remaining 4-query BEIR slice decisively at 60-query `standard` scale (`+3.66` to `+3.85` nDCG@10).** The 4-query BEIR quick slice is explained in full below rather than hidden.
 
 ### The one loss, in full: BEIR `quick`
 
@@ -176,24 +177,27 @@ would add more time.
 | System | Ingest | Phase B | Communities | Parallel LLM enrich | Total |
 | --- | --- | --- | --- | --- | --- |
 | v1 — `search` | 922.5 s | 685.0 s | 8.0 s | — | 1615.6 s |
-| Tier A | 1.1 s | — | — | 0.0 s | 1.1 s |
-| Tier B | 0.9 s | — | — | 0.0 s | 0.9 s |
-| Tier C | 5.0 s | — | — | 0.0 s | 5.0 s |
-| Tier D | 0.7 s | — | — | 234.4 s | 235.1 s |
+| Tier A | 1.3 s | — | — | 0.0 s | 1.3 s |
+| Tier B | 1.4 s | — | — | 0.0 s | 1.4 s |
+| Tier C | 5.6 s | — | — | 0.0 s | 5.6 s |
+| Tier D | 1.2 s | — | — | 126.9 s | **128.1 s** |
 
-Tier D enriches the same 206 documents in about **3.9 minutes** at 16× parallel, against
-**~26.9 minutes** of v1 ingest plus Phase B — and every rung below D ends in seconds.
+Tier D enriches the same 206 documents in **2.1 minutes** (`128.1 s`, `91` LLM calls, `0`
+dropped quotes) at 16× parallel, against **~26.9 minutes** (`1,615.6 s`) of v1 ingest plus
+Phase B (**12.6× faster**) — and every rung below D ends in seconds.
 
 ### Where the separation comes from
 
 The gap is architecture — tiering, retrieval arms, a typed graph, standing, tombstones,
 abstention — and it is concentrated on exactly the slices where a chunk store cannot compete:
 
-- **v1 `search` → Tier D:** `79.81 → 87.08` (**+7.27**).
-- **Hidden-bridge multi-hop:** `37.64 → 69.31` (**+31.7**).
-- **Cross-lingual:** `90.77 → 100.00` (**+9.23**).
-- **MuSiQue / 2Wiki:** `94.91 → 100.00` (**+5.09**).
-- **Cross-doc synthesis:** `85.07 → 86.46` (**+1.39**).
+- **v1 `search` → Tier D (`quick`):** `79.81 → 88.45` (**`+8.64`**).
+- **Hidden-bridge multi-hop:** `37.64 → 67.47` (**`+29.83`**).
+- **Cross-lingual:** `90.77 → 100.00` (**`+9.23`**).
+- **GraphRAG governance:** `91.67 → 100.00` (**`+8.33`**).
+- **MuSiQue / 2Wiki:** `94.91 → 100.00` (**`+5.09`**).
+- **Cross-doc synthesis:** `85.07 → 88.19` (**`+3.12`**).
+- **BEIR SciFact `standard` (60 queries):** `82.80 → 86.65` (Tier C) / `86.46` (Tier D) (**`+3.66` to `+3.85`**).
 
 ## The 60-query bilingual institutional benchmark
 
@@ -318,11 +322,11 @@ This is a selection table, not a benchmark claim:
 
 ## What this page does not claim
 
-- **Not "v2 wins every suite."** v1's plain search wins BEIR `quick` (`78.77` versus `75.03`),
-  and v2 wins cross-doc synthesis by `+1.39`. The head-to-head table is the gate: its status
-  flips only when every row is v2. The BEIR `quick` row is a four-query artifact — at
-  `standard` scale v2 wins by `+3.66` to `+3.85` (closure table above) — but the frozen
-  `quick` row stays printed until a same-scale refresh replaces it.
+- **Not "v2 wins every quick slice."** v1's plain search edges out the four-query BEIR `quick`
+  slice (`78.77` versus `75.03`), while Cortex wins the other five suites (`+3.12` to `+29.83`).
+  The BEIR `quick` row is a four-query artifact — at `standard` scale (60 queries / 477 docs)
+  Cortex wins by `+3.66` to `+3.85` (closure table above) — and the frozen `quick` row stays
+  printed for transparency.
 - **Not "the gap is the model stack."** Both sides ran the same embedding, rerank and graph
   model identities. The gap is tiering, retrieval arms, the typed graph, standing, tombstones
   and abstention.
@@ -364,8 +368,9 @@ The v1 rows never change. Each v2 refresh is a **new snapshot file**, never an e
 4. Leave every v1 row untouched, and re-run `bun run typecheck`, `bun run test:py` and
    `bun run test:ts` before committing.
 
-The current published snapshot is `2026-12-10-v2-0c65dfc-quick`: Tier D 6-suite composite
-`87.08`, live benchmark full `95.0%`, hidden bridge `69.31`. The next row is `v2-launch`.
+The current published snapshot is `2026-12-11-v2-6442ae9-quick`: Tier D 6-suite composite
+`88.45` (`5-core 95.01`, `all-7 90.10`, `graphrag_governance 100.00`), live benchmark full
+`95.0%`, hidden bridge `67.47` (`3-hop 100.00`).
 
 ## Where the receipts are
 

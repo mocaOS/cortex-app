@@ -1,0 +1,112 @@
+{
+  "schema": 1,
+  "id": "2026-12-11-v2-6442ae9-quick",
+  "date": "2026-12-11",
+  "revision": "6442ae9",
+  "scale": "quick",
+  "status": "verified",
+  "note": "Clean uncached quick snapshot (--scale quick --cache-off --rerank-prefix); v1 rows stay frozen.",
+  "models": {
+    "embedder": "Qwen/Qwen3-VL-Embedding-2B",
+    "embeddingDim": 2048,
+    "reranker": "Qwen/Qwen3-VL-Reranker-2B",
+    "graphModel": "jcartu/WARMIND-1017-DUO-FLARE-gb202"
+  },
+  "tierLadder": {
+    "splitHashes": {},
+    "tiers": {
+      "A": {
+        "label": "Basic (CPU Rerank, Zero Keys)",
+        "scores": {
+          "musique_2wiki": 0.896976,
+          "beir_scifact": 0.647106,
+          "longmemeval": 1,
+          "crosslingual_semantic": 0.815465,
+          "graphrag_governance": 0.916667,
+          "multihop_hidden_bridge": 0.375619,
+          "crossdoc_synthesis": 0.881944
+        },
+        "five": 85.52,
+        "all": 79.05,
+        "six": 75.563,
+        "latency": {
+          "p50Ms": 16.888,
+          "p95Ms": 66.677,
+          "count": 28
+        },
+        "ingestMs": 1278.022,
+        "enrichMs": 0,
+        "forbidden": 0
+      },
+      "B": {
+        "label": "Improved (+ Dedicated GPU Reranker)",
+        "scores": {
+          "musique_2wiki": 0.930312,
+          "beir_scifact": 0.717918,
+          "longmemeval": 1,
+          "crosslingual_semantic": 0.907732,
+          "graphrag_governance": 0.916667,
+          "multihop_hidden_bridge": 0.672866,
+          "crossdoc_synthesis": 0.791667
+        },
+        "five": 89.45,
+        "all": 84.82,
+        "six": 82.286,
+        "latency": {
+          "p50Ms": 266.501,
+          "p95Ms": 676.403,
+          "count": 28
+        },
+        "ingestMs": 1378.646,
+        "enrichMs": 0,
+        "forbidden": 0
+      },
+      "C": {
+        "label": "Embeddings (+ Dense Neural Vectors + GPU Reranker)",
+        "scores": {
+          "musique_2wiki": 0.950837,
+          "beir_scifact": 0.75033,
+          "longmemeval": 1,
+          "crosslingual_semantic": 1,
+          "graphrag_governance": 0.916667,
+          "multihop_hidden_bridge": 0.685174,
+          "crossdoc_synthesis": 0.881944
+        },
+        "five": 92.36,
+        "all": 88.36,
+        "six": 86.4159,
+        "latency": {
+          "p50Ms": 258.632,
+          "p95Ms": 738.746,
+          "count": 28
+        },
+        "ingestMs": 5597.67,
+        "enrichMs": 0,
+        "forbidden": 0
+      },
+      "D": {
+        "label": "Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment)",
+        "scores": {
+          "musique_2wiki": 1,
+          "beir_scifact": 0.75033,
+          "longmemeval": 1,
+          "crosslingual_semantic": 1,
+          "graphrag_governance": 1,
+          "multihop_hidden_bridge": 0.674732,
+          "crossdoc_synthesis": 0.881944
+        },
+        "five": 95.01,
+        "all": 90.1,
+        "six": 88.4501,
+        "latency": {
+          "p50Ms": 408.735,
+          "p95Ms": 4337.665,
+          "count": 28
+        },
+        "ingestMs": 1247.482,
+        "enrichMs": 126898.961,
+        "forbidden": 0
+      }
+    }
+  }
+}

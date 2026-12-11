@@ -697,7 +697,8 @@ The ladder above is v2 only, at `standard` scale. The **v1 → v2 comparative pr
 same model identities on both sides, with a frozen v1 build and a replaceable v2 snapshot:
 
 - `quick` scale (206 documents, 28 tier-ladder queries): v1's plain `search` arm **79.81**,
-  against Tier A **74.41** → Tier D **87.08** (`+7.27`).
+  against Tier A **75.56** → Tier D **88.45** (`+8.64`, winning 5 of 6 suites including
+  `100.00` on MuSiQue/2Wiki, Cross-lingual, and GraphRAG governance).
 - 60-query bilingual institutional benchmark: naive **48.3%** → v1 search **55.0%** →
   Tier 0 **83.3%** → full **95.0%**, with the step change on the accountability slices —
   implicit contradiction `0/10 → 10/10`, poisoning & injection `0/10 → 10/10`, correct

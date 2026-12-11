@@ -165,7 +165,9 @@ Full per-suite, per-hop, router and τ tables: `/cortex/SKILL.md` and
 The comparison against v1 runs the **same model identities on both sides** (`Qwen/Qwen3-VL-Embedding-2B`,
 `Qwen/Qwen3-VL-Reranker-2B` cross-encoder, `jcartu/WARMIND-1017-DUO-FLARE-gb202` graph model), with a **frozen** v1 build and a
 **replaceable** current snapshot. At `quick` scale (206 documents, 28 tier-ladder queries) v1's
-plain search arm scores **79.81** against Tier A **74.41** → Tier D **87.08** (`+7.27`). On the
+plain search arm scores **79.81** against Tier A **75.56** → Tier D **88.45** (`+8.64`,
+winning 5 of 6 suites including `100.00` on MuSiQue/2Wiki, Cross-lingual, and GraphRAG
+governance). On the
 60-query bilingual institutional benchmark the pass rate goes naive **48.3%** → v1 **55.0%** →
 full **95.0%**, and the accountability slices are the step change: implicit contradiction
 0/10 → 10/10, poisoning 0/10 → 10/10, correct abstentions 0/5 → 5/5. v1 wins BEIR `quick` by one rank on two of four queries — the

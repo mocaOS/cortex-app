@@ -562,8 +562,8 @@ drops a tombstone.
 
 **Is the upgrade worth it against what you already run?** The comparison against v1 uses
 the same model identities on both sides, a frozen v1 build and a replaceable current snapshot: at
-`quick` scale v1's plain search scores **79.81** against Tier A **74.41** → Tier D **87.08**,
-and the 60-query institutional benchmark goes **48.3% naive / 55.0% v1 → 95.0% full**. v1 still
+`quick` scale v1's plain search scores **79.81** against Tier A **75.56** → Tier D **88.45**
+(`+8.64`, winning 5 of 6 suites), and the 60-query institutional benchmark goes **48.3% naive / 55.0% v1 → 95.0% full**. v1 still
 wins BEIR `quick` by one rank on two of four queries; the published comparison prints that beside
 the four wins. The dedicated BEIR SciFact `standard` closure (**477 docs / 60 queries**) closes
 it: Tier C **86.65** / Tier D **86.46** vs v1 `search` **82.80** — **+3.66 to +3.85 nDCG@10,
