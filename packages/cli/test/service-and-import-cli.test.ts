@@ -1002,7 +1002,17 @@ describe("cortex import-v1 diagnostics", () => {
     const dataDir = join(dir, "data");
     await cliJson(["init", "--dir", dataDir]);
 
-    const { result, data } = await cliJson(["import-v1", source, "--dir", dataDir]);
+    const blocked = await cliJson(["import-v1", source, "--dir", dataDir]);
+    expect(blocked.result.exitCode).not.toBe(0);
+    expect(blocked.data.code).toBe("v1_import.embedder_mismatch");
+
+    const { result, data } = await cliJson([
+      "import-v1",
+      source,
+      "--dir",
+      dataDir,
+      "--allow-default-embedder",
+    ]);
     expect(result.exitCode).toBe(0);
     expect(data.targetDb).toBe(join(dataDir, "cortex.db"));
     expect(data.embedderId).toBe("cortex-ngram-hash-v2@256");
@@ -1078,9 +1088,12 @@ describe("cortex import-v1 diagnostics", () => {
     const dataDir = join(dir, "data");
     await cliJson(["init", "--dir", dataDir]);
 
-    const result = await runCli(["import-v1", source, "--dir", dataDir], {
-      env: baseEnv(),
-    });
+    const result = await runCli(
+      ["import-v1", source, "--dir", dataDir, "--allow-default-embedder"],
+      {
+        env: baseEnv(),
+      },
+    );
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain(`database : ${join(dataDir, "cortex.db")}`);
     expect(result.stdout).toContain("embedder : cortex-ngram-hash-v2@256 (dim 256)");

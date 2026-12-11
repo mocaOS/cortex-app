@@ -57,6 +57,13 @@ export {
 export * from "./api-keys.ts";
 export * from "./okf.ts";
 export * from "./v1.ts";
+export {
+  runStreamingV1Import,
+  STREAMING_IMPORT_PHASES,
+  type StreamingImportPhase,
+  type StreamingV1ImportOptions,
+  type StreamingV1ImportProgressEvent,
+} from "./v1-importer.ts";
 
 // ---- Multi-scope reads (`cortex/multi-scope@1` §3) ----
 //

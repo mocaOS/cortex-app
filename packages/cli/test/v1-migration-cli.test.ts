@@ -344,8 +344,18 @@ describe("cortex import-v1 end-to-end", () => {
     expect(emptyRecall.result.exitCode).toBe(0);
     expect((emptyRecall.data.items as Json[]).length).toBe(0);
 
-    // --- real import -------------------------------------------------------
-    const real = await cliJson(["import-v1", zip, "--dir", dataDir]);
+    // --- real import (fails closed without --allow-default-embedder) -------
+    const blocked = await cliJson(["import-v1", zip, "--dir", dataDir]);
+    expect(blocked.result.exitCode).not.toBe(0);
+    expect(blocked.data.code).toBe("v1_import.embedder_mismatch");
+
+    const real = await cliJson([
+      "import-v1",
+      zip,
+      "--dir",
+      dataDir,
+      "--allow-default-embedder",
+    ]);
     expect(real.result.exitCode).toBe(0);
     expect(real.data.dryRun).toBe(false);
     expect(real.data.evidenceCreated).toBeGreaterThan(0);

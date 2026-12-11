@@ -10,7 +10,7 @@
 
 ### 1.1 Two-Stage Derived-Vector Scans
 `evidence_context`, `triple_vectors`, and `entity_vectors` MUST scan in two stages instead of projecting 8 KiB float BLOBs for every in-scope row:
-1. Scan `(id, binary)` over the scope/embedder/dim partition (backed by covering indexes `idx_evidence_context_scan`, `idx_triple_vectors_scan`, `idx_entity_vectors_scan`), shortlist by Hamming distance.
+1. Scan `(id, binary)` over the scope/embedder/dim partition (backed by `idx_evidence_context_scan`, `idx_triple_vectors_scope`, and `idx_entity_vectors_scan`), shortlist by Hamming distance.
 2. Fetch `float` BLOBs ONLY for the shortlisted IDs (`WHERE id IN (...)`) and rescore exact cosine.
 
 ### 1.2 Visibility Projections, Missing Indexes, Pragmas & Caches

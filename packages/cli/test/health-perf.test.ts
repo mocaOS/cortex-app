@@ -352,13 +352,18 @@ describe("/health counters are cached but never stale", () => {
 describe("/health abstentions source", () => {
   test("uses the indexed beyond_reachability column when the schema has it", async () => {
     const { engine, signer } = setup();
-    engine.db.exec(
-      "ALTER TABLE traversal_traces ADD COLUMN beyond_reachability INTEGER NOT NULL DEFAULT 0",
-    );
+    const columns = engine.db
+      .prepare("PRAGMA table_info(traversal_traces)")
+      .all<{ name: string }>()
+      .map((column) => column.name);
+    expect(columns).toContain("beyond_reachability");
+
     insertTraces(engine, DEFAULT_PRIVATE_SCOPE_ID, [
-      // Column is authoritative: a REAL abstention whose reason codes say
-      // something else still counts.
-      { id: "trace:column-abstain", reasonCodes: '["covered"]', beyondReachability: 1 },
+      // Column is authoritative: two column-flagged abstentions whose reason
+      // codes differ from the legacy substring prove the indexed column wins
+      // over LIKE (2 !== 1).
+      { id: "trace:column-abstain-1", reasonCodes: '["covered"]', beyondReachability: 1 },
+      { id: "trace:column-abstain-2", reasonCodes: '["covered"]', beyondReachability: 1 },
       // Legacy reason-code text alone must NOT count once the column exists.
       {
         id: "trace:legacy-text",
@@ -371,7 +376,7 @@ describe("/health abstentions source", () => {
     const server = startServer(engine, signer);
     const response = await probeHealth(server);
     expect(response.status).toBe(200);
-    expect(response.body.abstentions).toBe(1);
+    expect(response.body.abstentions).toBe(2);
     expect(response.body.abstentions).toBe(
       sqlCount(
         engine,
@@ -382,6 +387,23 @@ describe("/health abstentions source", () => {
 
   test("falls back to the reason-code scan on a legacy schema without the column", async () => {
     const { engine, signer } = setup();
+    // Simulate a legacy DB opened before `beyond_reachability` existed.
+    engine.db.exec(`
+      DROP TABLE traversal_traces;
+      CREATE TABLE traversal_traces (
+        id TEXT PRIMARY KEY,
+        scope_id TEXT NOT NULL,
+        query_hash TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        tau REAL NOT NULL,
+        policy_json TEXT NOT NULL,
+        reason_codes_json TEXT NOT NULL,
+        rounds INTEGER NOT NULL,
+        llm_calls INTEGER NOT NULL,
+        evidence_ids_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+    `);
     const columns = engine.db
       .prepare("PRAGMA table_info(traversal_traces)")
       .all<{ name: string }>()

@@ -513,7 +513,17 @@ describe("cli import-v1", () => {
     expect(dry.data.evidenceCreated).toBeGreaterThanOrEqual(1);
     expect(dry.data.evidenceIds).toHaveLength(0);
 
-    const real = await cliJson(["import-v1", source, "--dir", dataDir]);
+    const blocked = await cliJson(["import-v1", source, "--dir", dataDir]);
+    expect(blocked.result.exitCode).not.toBe(0);
+    expect(blocked.data.code).toBe("v1_import.embedder_mismatch");
+
+    const real = await cliJson([
+      "import-v1",
+      source,
+      "--dir",
+      dataDir,
+      "--allow-default-embedder",
+    ]);
     expect(real.result.exitCode).toBe(0);
     expect(real.data.dryRun).toBe(false);
     expect(real.data.documents).toBe(1);

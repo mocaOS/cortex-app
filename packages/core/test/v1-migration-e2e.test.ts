@@ -510,7 +510,12 @@ describe("v1.0 ZIP migration end-to-end", () => {
     const { engine, human, scopeId } = setup();
     try {
       const zip = writeV1Zip(tempDir());
-      const summary = await engine.importV1Library(zip, scopeId, human);
+      await expect(engine.importV1Library(zip, scopeId, human)).rejects.toThrow(
+        /embedder|v1_import\.embedder_mismatch/i,
+      );
+      const summary = await engine.importV1Library(zip, scopeId, human, {
+        allowDefaultEmbedder: true,
+      });
 
       expect(summary.dryRun).toBe(false);
       expect(summary.embeddingCompatible).toBe(false);
@@ -617,7 +622,7 @@ describe("v1.0 ZIP migration end-to-end", () => {
     const { engine, human, scopeId } = setup();
     try {
       const zip = writeV1Zip(tempDir());
-      await engine.importV1Library(zip, scopeId, human);
+      await engine.importV1Library(zip, scopeId, human, { allowDefaultEmbedder: true });
       const document = migratedDocumentEvidence(engine, scopeId);
 
       const cascade = engine.forget(

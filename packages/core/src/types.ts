@@ -1071,6 +1071,23 @@ export interface CommunitySearchResult {
 export interface V1ImportOptions {
   dryRun?: boolean;
   includeCollections?: boolean;
+  /**
+   * Allow falling back to the deterministic hash embedder when the archive
+   * manifest or target scope declares a real embedding model/dimension.
+   * Defaults to `false` (fail closed with `v1_import.embedder_mismatch`).
+   */
+  allowDefaultEmbedder?: boolean;
+  /** Batch size for `recordEvidenceBatch()` / `assertBeliefBatch()` (default 500). */
+  batchSize?: number;
+  /** Resume from persisted `import_checkpoints` rows (default `true`). */
+  resume?: boolean;
+  /** Optional progress callback fired per batch/phase. */
+  onProgress?: (event: {
+    phase: string;
+    done: number;
+    total?: number;
+    skipped?: boolean;
+  }) => void;
 }
 
 export interface V1ImportSummary {
