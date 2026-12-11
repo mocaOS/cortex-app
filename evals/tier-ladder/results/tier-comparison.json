@@ -257,8 +257,8 @@
           "queries": 40,
           "source": "cache",
           "splitHash": "d63233a31b5fd609dd40de4c5fa34b0c0931961561fe1837fdc6e6425984c724",
-          "ingestMs": 2800.757,
-          "autoGraphMs": 217.249,
+          "ingestMs": 2592.591,
+          "autoGraphMs": 128.316,
           "enrichMs": 0,
           "graph": {
             "entities": 800,
@@ -286,8 +286,8 @@
           "queries": 60,
           "source": "cache",
           "splitHash": "157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c",
-          "ingestMs": 4374.628,
-          "autoGraphMs": 246.621,
+          "ingestMs": 4977.742,
+          "autoGraphMs": 324.025,
           "enrichMs": 0,
           "graph": {
             "entities": 800,
@@ -315,8 +315,8 @@
           "queries": 40,
           "source": "cache",
           "splitHash": "7017bee83799ba75b820e54da8d90c771e46efae6b8bda045140c4db12f562ed",
-          "ingestMs": 9704.727,
-          "autoGraphMs": 125.726,
+          "ingestMs": 11042.148,
+          "autoGraphMs": 110.87,
           "enrichMs": 0,
           "graph": {
             "entities": 800,
@@ -344,8 +344,8 @@
           "queries": 30,
           "source": "authored",
           "splitHash": "251b7a424b57fc43e97e3708685df3576d90d39aecfbe352949a6ab13a3fa1c4",
-          "ingestMs": 69.741,
-          "autoGraphMs": 6.138,
+          "ingestMs": 37.874,
+          "autoGraphMs": 4.182,
           "enrichMs": 0,
           "graph": {
             "entities": 60,
@@ -373,8 +373,8 @@
           "queries": 30,
           "source": "authored",
           "splitHash": "25b2e9efe95bd2a92f558229065ec2649f3fc603d0af8e481c4b2bb4ab709175",
-          "ingestMs": 59.265,
-          "autoGraphMs": 4.492,
+          "ingestMs": 28.156,
+          "autoGraphMs": 2.291,
           "enrichMs": 0,
           "graph": {
             "entities": 25,
@@ -403,8 +403,8 @@
           "queries": 40,
           "source": "cache",
           "splitHash": "cf3fdbd8ba78e64cd764f003aca2131e80a2b035351f928e364b2817701b8bfe",
-          "ingestMs": 2689.899,
-          "autoGraphMs": 258.591,
+          "ingestMs": 1647.872,
+          "autoGraphMs": 127.643,
           "enrichMs": 0,
           "graph": {
             "entities": 800,
@@ -435,8 +435,8 @@
           "queries": 40,
           "source": "authored",
           "splitHash": "97ae5337b832623aefcaad45c4ca28834a9d68bcdb7e57c1572eeb809422c430",
-          "ingestMs": 115.015,
-          "autoGraphMs": 6.453,
+          "ingestMs": 129.658,
+          "autoGraphMs": 7.671,
           "enrichMs": 0,
           "graph": {
             "entities": 108,
@@ -473,11 +473,11 @@
         "beyondReachabilityAbstentions": 0
       },
       "deltaVsTierA": 0,
-      "ingestMs": 20679.302,
+      "ingestMs": 21161.039,
       "enrichMs": 0,
       "queryLatency": {
-        "p50Ms": 54.557,
-        "p95Ms": 314.956,
+        "p50Ms": 40.242,
+        "p95Ms": 274.227,
         "count": 280
       },
       "graph": {
@@ -515,8 +515,8 @@
           "crossdoc_synthesis"
         ],
         "score": 62.07,
-        "deltaVsC": -5.41,
-        "ratioVsC": 0.92
+        "deltaVsC": -5.67,
+        "ratioVsC": 0.916
       }
     },
     {
@@ -543,26 +543,26 @@
           "suite": "musique_2wiki",
           "label": "Multi-Hop KG Reasoning (MuSiQue + 2WikiMultiHopQA)",
           "primaryMetric": "0.5 * SupportRecall@5 + 0.5 * nDCG@10",
-          "score": 0.767422,
+          "score": 0.758997,
           "queries": 40,
           "documents": 600,
           "metrics": {
-            "supportRecall5": 0.75,
-            "ndcg10": 0.784844,
-            "allSupport5": 0.5
+            "supportRecall5": 0.7375,
+            "ndcg10": 0.780493,
+            "allSupport5": 0.475
           },
           "byHopDepth": {
             "2hop": {
               "queries": 36,
-              "score": 0.765423,
-              "allSupport5": 0.527778,
-              "ndcg10": 0.780846
+              "score": 0.757147,
+              "allSupport5": 0.5,
+              "ndcg10": 0.778183
             },
             "4hop": {
               "queries": 4,
-              "score": 0.785415,
+              "score": 0.775643,
               "allSupport5": 0.25,
-              "ndcg10": 0.82083
+              "ndcg10": 0.801286
             }
           }
         },
@@ -570,25 +570,25 @@
           "suite": "beir_scifact",
           "label": "Dense Scientific Retrieval (BEIR SciFact)",
           "primaryMetric": "nDCG@10",
-          "score": 0.787237,
+          "score": 0.795794,
           "queries": 60,
           "documents": 477,
           "metrics": {
-            "ndcg10": 0.787237,
-            "recall10": 0.907778,
-            "mrr10": 0.764881
+            "ndcg10": 0.795794,
+            "recall10": 0.929444,
+            "mrr10": 0.769511
           }
         },
         {
           "suite": "longmemeval",
           "label": "Long-Horizon Conversational Memory (LongMemEval oracle)",
           "primaryMetric": "nDCG@10",
-          "score": 0.816263,
+          "score": 0.811717,
           "queries": 40,
           "documents": 65,
           "metrics": {
             "sessionRecall5": 0.89375,
-            "ndcg10": 0.816263,
+            "ndcg10": 0.811717,
             "abstentionAccuracy": 1
           },
           "extra": {
@@ -599,13 +599,13 @@
           "suite": "crosslingual_semantic",
           "label": "Cross-Lingual & Conceptual Paraphrase",
           "primaryMetric": "nDCG@10",
-          "score": 0.520422,
+          "score": 0.518889,
           "queries": 30,
           "documents": 45,
           "metrics": {
-            "ndcg10": 0.520422,
+            "ndcg10": 0.518889,
             "recall5": 0.633333,
-            "mrr10": 0.441429
+            "mrr10": 0.439206
           }
         },
         {
@@ -631,26 +631,26 @@
           "suite": "multihop_hidden_bridge",
           "label": "Hidden-Bridge Multi-Hop Reasoning (3–4 hop MuSiQue chains)",
           "primaryMetric": "0.5 * AllSupport@5 + 0.5 * nDCG@10",
-          "score": 0.288483,
+          "score": 0.290478,
           "queries": 40,
           "documents": 457,
           "metrics": {
             "allSupport5": 0,
-            "ndcg10": 0.576966,
-            "supportRecall5": 0.452083
+            "ndcg10": 0.580956,
+            "supportRecall5": 0.445833
           },
           "byHopDepth": {
             "3hop": {
               "queries": 24,
-              "score": 0.314209,
+              "score": 0.314387,
               "allSupport5": 0,
-              "ndcg10": 0.628418
+              "ndcg10": 0.628775
             },
             "4hop": {
               "queries": 16,
-              "score": 0.249893,
+              "score": 0.254614,
               "allSupport5": 0,
-              "ndcg10": 0.499787
+              "ndcg10": 0.509228
             }
           }
         },
@@ -658,29 +658,29 @@
           "suite": "crossdoc_synthesis",
           "label": "Cross-Document Synthesis (theme coverage, evidence recall, non-redundancy)",
           "primaryMetric": "mean(ThemeCoverage@8, EvidenceRecall@8, 1 - Redundancy@8)",
-          "score": 0.795139,
+          "score": 0.776736,
           "queries": 40,
           "documents": 96,
           "metrics": {
-            "themeCoverage8": 0.79375,
-            "evidenceRecall8": 0.785417,
-            "nonRedundancy8": 0.80625,
-            "redundancy8": 0.19375
+            "themeCoverage8": 0.76875,
+            "evidenceRecall8": 0.752083,
+            "nonRedundancy8": 0.809375,
+            "redundancy8": 0.190625
           },
           "bySynthesisType": {
             "comparative": {
               "queries": 10,
-              "score": 0.801389,
-              "themeCoverage8": 0.808333,
-              "evidenceRecall8": 0.808333,
-              "nonRedundancy8": 0.7875
+              "score": 0.775,
+              "themeCoverage8": 0.775,
+              "evidenceRecall8": 0.775,
+              "nonRedundancy8": 0.775
             },
             "causal_chain": {
               "queries": 10,
-              "score": 0.777778,
+              "score": 0.770833,
               "themeCoverage8": 0.766667,
-              "evidenceRecall8": 0.766667,
-              "nonRedundancy8": 0.8
+              "evidenceRecall8": 0.733333,
+              "nonRedundancy8": 0.8125
             },
             "thematic_overview": {
               "queries": 10,
@@ -691,10 +691,10 @@
             },
             "temporal_evolution": {
               "queries": 10,
-              "score": 0.777778,
-              "themeCoverage8": 0.766667,
-              "evidenceRecall8": 0.766667,
-              "nonRedundancy8": 0.8
+              "score": 0.7375,
+              "themeCoverage8": 0.7,
+              "evidenceRecall8": 0.7,
+              "nonRedundancy8": 0.8125
             }
           }
         }
@@ -706,8 +706,8 @@
           "queries": 40,
           "source": "cache",
           "splitHash": "d63233a31b5fd609dd40de4c5fa34b0c0931961561fe1837fdc6e6425984c724",
-          "ingestMs": 2042.474,
-          "autoGraphMs": 139.002,
+          "ingestMs": 1770.827,
+          "autoGraphMs": 121.649,
           "enrichMs": 0,
           "graph": {
             "entities": 800,
@@ -735,8 +735,8 @@
           "queries": 60,
           "source": "cache",
           "splitHash": "157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c",
-          "ingestMs": 4408.031,
-          "autoGraphMs": 173.2,
+          "ingestMs": 3002.359,
+          "autoGraphMs": 155.091,
           "enrichMs": 0,
           "graph": {
             "entities": 800,
@@ -764,8 +764,8 @@
           "queries": 40,
           "source": "cache",
           "splitHash": "7017bee83799ba75b820e54da8d90c771e46efae6b8bda045140c4db12f562ed",
-          "ingestMs": 7691.577,
-          "autoGraphMs": 112.74,
+          "ingestMs": 6611.391,
+          "autoGraphMs": 70.771,
           "enrichMs": 0,
           "graph": {
             "entities": 800,
@@ -793,8 +793,8 @@
           "queries": 30,
           "source": "authored",
           "splitHash": "251b7a424b57fc43e97e3708685df3576d90d39aecfbe352949a6ab13a3fa1c4",
-          "ingestMs": 43.287,
-          "autoGraphMs": 3.343,
+          "ingestMs": 37.169,
+          "autoGraphMs": 3.388,
           "enrichMs": 0,
           "graph": {
             "entities": 60,
@@ -822,8 +822,8 @@
           "queries": 30,
           "source": "authored",
           "splitHash": "25b2e9efe95bd2a92f558229065ec2649f3fc603d0af8e481c4b2bb4ab709175",
-          "ingestMs": 30.868,
-          "autoGraphMs": 2.656,
+          "ingestMs": 53.37,
+          "autoGraphMs": 2.564,
           "enrichMs": 0,
           "graph": {
             "entities": 25,
@@ -852,8 +852,8 @@
           "queries": 40,
           "source": "cache",
           "splitHash": "cf3fdbd8ba78e64cd764f003aca2131e80a2b035351f928e364b2817701b8bfe",
-          "ingestMs": 1537.498,
-          "autoGraphMs": 164.133,
+          "ingestMs": 1447.91,
+          "autoGraphMs": 147.237,
           "enrichMs": 0,
           "graph": {
             "entities": 800,
@@ -884,8 +884,8 @@
           "queries": 40,
           "source": "authored",
           "splitHash": "97ae5337b832623aefcaad45c4ca28834a9d68bcdb7e57c1572eeb809422c430",
-          "ingestMs": 128.949,
-          "autoGraphMs": 7.141,
+          "ingestMs": 155.149,
+          "autoGraphMs": 7.1,
           "enrichMs": 0,
           "graph": {
             "entities": 108,
@@ -910,13 +910,13 @@
           ]
         }
       ],
-      "macroComposite": 76.08,
-      "deltaVsTierA": 3.46,
-      "ingestMs": 16484.899,
+      "macroComposite": 75.96,
+      "deltaVsTierA": 3.34,
+      "ingestMs": 13585.975,
       "enrichMs": 0,
       "queryLatency": {
-        "p50Ms": 796.259,
-        "p95Ms": 2213.743,
+        "p50Ms": 798.191,
+        "p95Ms": 2153.518,
         "count": 280
       },
       "graph": {
@@ -934,7 +934,7 @@
       "usage": {
         "embedTexts": 0,
         "embedCacheHits": 0,
-        "rerankCalls": 402,
+        "rerankCalls": 397,
         "llmCalls": 0,
         "llmInputTokens": 0,
         "llmOutputTokens": 0,
@@ -946,16 +946,16 @@
       "forbiddenHits": 0,
       "documents": 1776,
       "queries": 280,
-      "allSuitesComposite": 69.82,
+      "allSuitesComposite": 69.5,
       "multihopBlock": {
         "suites": [
           "musique_2wiki",
           "multihop_hidden_bridge",
           "crossdoc_synthesis"
         ],
-        "score": 61.7,
-        "deltaVsC": -5.78,
-        "ratioVsC": 0.914
+        "score": 60.87,
+        "deltaVsC": -6.86,
+        "ratioVsC": 0.899
       }
     },
     {
@@ -982,20 +982,20 @@
           "suite": "musique_2wiki",
           "label": "Multi-Hop KG Reasoning (MuSiQue + 2WikiMultiHopQA)",
           "primaryMetric": "0.5 * SupportRecall@5 + 0.5 * nDCG@10",
-          "score": 0.837538,
+          "score": 0.834505,
           "queries": 40,
           "documents": 600,
           "metrics": {
-            "supportRecall5": 0.85,
-            "ndcg10": 0.825075,
-            "allSupport5": 0.7
+            "supportRecall5": 0.8375,
+            "ndcg10": 0.831511,
+            "allSupport5": 0.675
           },
           "byHopDepth": {
             "2hop": {
               "queries": 36,
-              "score": 0.841619,
-              "allSupport5": 0.75,
-              "ndcg10": 0.822126
+              "score": 0.838249,
+              "allSupport5": 0.722222,
+              "ndcg10": 0.829277
             },
             "4hop": {
               "queries": 4,
@@ -1009,25 +1009,25 @@
           "suite": "beir_scifact",
           "label": "Dense Scientific Retrieval (BEIR SciFact)",
           "primaryMetric": "nDCG@10",
-          "score": 0.857067,
+          "score": 0.863417,
           "queries": 60,
           "documents": 477,
           "metrics": {
-            "ndcg10": 0.857067,
+            "ndcg10": 0.863417,
             "recall10": 0.983333,
-            "mrr10": 0.822282
+            "mrr10": 0.829623
           }
         },
         {
           "suite": "longmemeval",
           "label": "Long-Horizon Conversational Memory (LongMemEval oracle)",
           "primaryMetric": "nDCG@10",
-          "score": 0.89034,
+          "score": 0.889727,
           "queries": 40,
           "documents": 65,
           "metrics": {
-            "sessionRecall5": 0.920833,
-            "ndcg10": 0.89034,
+            "sessionRecall5": 0.954167,
+            "ndcg10": 0.889727,
             "abstentionAccuracy": 1
           },
           "extra": {
@@ -1038,13 +1038,13 @@
           "suite": "crosslingual_semantic",
           "label": "Cross-Lingual & Conceptual Paraphrase",
           "primaryMetric": "nDCG@10",
-          "score": 0.938488,
+          "score": 0.975395,
           "queries": 30,
           "documents": 45,
           "metrics": {
-            "ndcg10": 0.938488,
+            "ndcg10": 0.975395,
             "recall5": 1,
-            "mrr10": 0.916667
+            "mrr10": 0.966667
           }
         },
         {
@@ -1070,26 +1070,26 @@
           "suite": "multihop_hidden_bridge",
           "label": "Hidden-Bridge Multi-Hop Reasoning (3–4 hop MuSiQue chains)",
           "primaryMetric": "0.5 * AllSupport@5 + 0.5 * nDCG@10",
-          "score": 0.34364,
+          "score": 0.356308,
           "queries": 40,
           "documents": 457,
           "metrics": {
-            "allSupport5": 0.075,
-            "ndcg10": 0.612279,
-            "supportRecall5": 0.502083
+            "allSupport5": 0.1,
+            "ndcg10": 0.612616,
+            "supportRecall5": 0.51875
           },
           "byHopDepth": {
             "3hop": {
               "queries": 24,
-              "score": 0.39523,
-              "allSupport5": 0.125,
-              "ndcg10": 0.665461
+              "score": 0.419858,
+              "allSupport5": 0.166667,
+              "ndcg10": 0.673049
             },
             "4hop": {
               "queries": 16,
-              "score": 0.266254,
+              "score": 0.260984,
               "allSupport5": 0,
-              "ndcg10": 0.532507
+              "ndcg10": 0.521968
             }
           }
         },
@@ -1097,14 +1097,14 @@
           "suite": "crossdoc_synthesis",
           "label": "Cross-Document Synthesis (theme coverage, evidence recall, non-redundancy)",
           "primaryMetric": "mean(ThemeCoverage@8, EvidenceRecall@8, 1 - Redundancy@8)",
-          "score": 0.843403,
+          "score": 0.841319,
           "queries": 40,
           "documents": 96,
           "metrics": {
             "themeCoverage8": 0.877083,
             "evidenceRecall8": 0.86875,
-            "nonRedundancy8": 0.784375,
-            "redundancy8": 0.215625
+            "nonRedundancy8": 0.778125,
+            "redundancy8": 0.221875
           },
           "bySynthesisType": {
             "comparative": {
@@ -1116,9 +1116,9 @@
             },
             "causal_chain": {
               "queries": 10,
-              "score": 0.880556,
-              "themeCoverage8": 0.933333,
-              "evidenceRecall8": 0.933333,
+              "score": 0.858333,
+              "themeCoverage8": 0.9,
+              "evidenceRecall8": 0.9,
               "nonRedundancy8": 0.775
             },
             "thematic_overview": {
@@ -1130,10 +1130,10 @@
             },
             "temporal_evolution": {
               "queries": 10,
-              "score": 0.845833,
-              "themeCoverage8": 0.875,
-              "evidenceRecall8": 0.875,
-              "nonRedundancy8": 0.7875
+              "score": 0.859722,
+              "themeCoverage8": 0.908333,
+              "evidenceRecall8": 0.908333,
+              "nonRedundancy8": 0.7625
             }
           }
         }
@@ -1145,8 +1145,8 @@
           "queries": 40,
           "source": "cache",
           "splitHash": "d63233a31b5fd609dd40de4c5fa34b0c0931961561fe1837fdc6e6425984c724",
-          "ingestMs": 6538.239,
-          "autoGraphMs": 115.798,
+          "ingestMs": 8144.508,
+          "autoGraphMs": 117.076,
           "enrichMs": 0,
           "graph": {
             "entities": 800,
@@ -1174,8 +1174,8 @@
           "queries": 60,
           "source": "cache",
           "splitHash": "157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c",
-          "ingestMs": 13336.115,
-          "autoGraphMs": 183.728,
+          "ingestMs": 13051.075,
+          "autoGraphMs": 158.156,
           "enrichMs": 0,
           "graph": {
             "entities": 800,
@@ -1203,8 +1203,8 @@
           "queries": 40,
           "source": "cache",
           "splitHash": "7017bee83799ba75b820e54da8d90c771e46efae6b8bda045140c4db12f562ed",
-          "ingestMs": 20013.979,
-          "autoGraphMs": 65.752,
+          "ingestMs": 19713.124,
+          "autoGraphMs": 113.68,
           "enrichMs": 0,
           "graph": {
             "entities": 800,
@@ -1232,8 +1232,8 @@
           "queries": 30,
           "source": "authored",
           "splitHash": "251b7a424b57fc43e97e3708685df3576d90d39aecfbe352949a6ab13a3fa1c4",
-          "ingestMs": 487.762,
-          "autoGraphMs": 4.423,
+          "ingestMs": 421.895,
+          "autoGraphMs": 3.398,
           "enrichMs": 0,
           "graph": {
             "entities": 60,
@@ -1261,8 +1261,8 @@
           "queries": 30,
           "source": "authored",
           "splitHash": "25b2e9efe95bd2a92f558229065ec2649f3fc603d0af8e481c4b2bb4ab709175",
-          "ingestMs": 427.123,
-          "autoGraphMs": 2.619,
+          "ingestMs": 330.72,
+          "autoGraphMs": 3.692,
           "enrichMs": 0,
           "graph": {
             "entities": 25,
@@ -1291,8 +1291,8 @@
           "queries": 40,
           "source": "cache",
           "splitHash": "cf3fdbd8ba78e64cd764f003aca2131e80a2b035351f928e364b2817701b8bfe",
-          "ingestMs": 6415.052,
-          "autoGraphMs": 196.646,
+          "ingestMs": 6271.92,
+          "autoGraphMs": 221.086,
           "enrichMs": 0,
           "graph": {
             "entities": 800,
@@ -1323,8 +1323,8 @@
           "queries": 40,
           "source": "authored",
           "splitHash": "97ae5337b832623aefcaad45c4ca28834a9d68bcdb7e57c1572eeb809422c430",
-          "ingestMs": 873.764,
-          "autoGraphMs": 6.979,
+          "ingestMs": 1277.004,
+          "autoGraphMs": 7.113,
           "enrichMs": 0,
           "graph": {
             "entities": 108,
@@ -1349,13 +1349,13 @@
           ]
         }
       ],
-      "macroComposite": 89.19,
-      "deltaVsTierA": 16.57,
-      "ingestMs": 48667.979,
+      "macroComposite": 89.98,
+      "deltaVsTierA": 17.36,
+      "ingestMs": 49834.447,
       "enrichMs": 0,
       "queryLatency": {
-        "p50Ms": 611.365,
-        "p95Ms": 1441.19,
+        "p50Ms": 613.563,
+        "p95Ms": 1436.037,
         "count": 280
       },
       "graph": {
@@ -1372,8 +1372,8 @@
       },
       "usage": {
         "embedTexts": 2058,
-        "embedCacheHits": 7,
-        "rerankCalls": 406,
+        "embedCacheHits": 4,
+        "rerankCalls": 409,
         "llmCalls": 0,
         "llmInputTokens": 0,
         "llmOutputTokens": 0,
@@ -1385,14 +1385,14 @@
       "forbiddenHits": 0,
       "documents": 1776,
       "queries": 280,
-      "allSuitesComposite": 80.67,
+      "allSuitesComposite": 81.38,
       "multihopBlock": {
         "suites": [
           "musique_2wiki",
           "multihop_hidden_bridge",
           "crossdoc_synthesis"
         ],
-        "score": 67.49,
+        "score": 67.74,
         "deltaVsC": 0,
         "ratioVsC": 1
       }
@@ -1421,26 +1421,26 @@
           "suite": "musique_2wiki",
           "label": "Multi-Hop KG Reasoning (MuSiQue + 2WikiMultiHopQA)",
           "primaryMetric": "0.5 * SupportRecall@5 + 0.5 * nDCG@10",
-          "score": 0.919429,
+          "score": 0.938539,
           "queries": 40,
           "documents": 600,
           "metrics": {
-            "supportRecall5": 0.93125,
-            "ndcg10": 0.907609,
+            "supportRecall5": 0.9375,
+            "ndcg10": 0.939578,
             "allSupport5": 0.875
           },
           "byHopDepth": {
             "2hop": {
               "queries": 36,
-              "score": 0.914353,
-              "allSupport5": 0.888889,
-              "ndcg10": 0.898151
+              "score": 0.93171,
+              "allSupport5": 0.861111,
+              "ndcg10": 0.932865
             },
             "4hop": {
               "queries": 4,
-              "score": 0.965116,
-              "allSupport5": 0.75,
-              "ndcg10": 0.992732
+              "score": 1,
+              "allSupport5": 1,
+              "ndcg10": 1
             }
           }
         },
@@ -1448,25 +1448,25 @@
           "suite": "beir_scifact",
           "label": "Dense Scientific Retrieval (BEIR SciFact)",
           "primaryMetric": "nDCG@10",
-          "score": 0.863911,
+          "score": 0.921482,
           "queries": 60,
           "documents": 477,
           "metrics": {
-            "ndcg10": 0.863911,
+            "ndcg10": 0.921482,
             "recall10": 0.983333,
-            "mrr10": 0.831567
+            "mrr10": 0.909722
           }
         },
         {
           "suite": "longmemeval",
           "label": "Long-Horizon Conversational Memory (LongMemEval oracle)",
           "primaryMetric": "nDCG@10",
-          "score": 0.908735,
+          "score": 0.911399,
           "queries": 40,
           "documents": 65,
           "metrics": {
-            "sessionRecall5": 0.941667,
-            "ndcg10": 0.908735,
+            "sessionRecall5": 0.966667,
+            "ndcg10": 0.911399,
             "abstentionAccuracy": 1
           },
           "extra": {
@@ -1477,58 +1477,58 @@
           "suite": "crosslingual_semantic",
           "label": "Cross-Lingual & Conceptual Paraphrase",
           "primaryMetric": "nDCG@10",
-          "score": 0.919511,
+          "score": 0.958729,
           "queries": 30,
           "documents": 45,
           "metrics": {
-            "ndcg10": 0.919511,
+            "ndcg10": 0.958729,
             "recall5": 1,
-            "mrr10": 0.891667
+            "mrr10": 0.944444
           }
         },
         {
           "suite": "graphrag_governance",
           "label": "Global Sensemaking, Entity Graph & Governance (GraphRAG-Bench style)",
           "primaryMetric": "mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate)",
-          "score": 0.969444,
+          "score": 0.952778,
           "queries": 30,
           "documents": 36,
           "metrics": {
             "themeCoverage8": 1,
-            "aliasResolution5": 0.95,
-            "communitySummaryQuality": 0.553197,
+            "aliasResolution5": 0.9,
+            "communitySummaryQuality": 0.549258,
             "contestedSurfaced": 0.916667,
             "governanceGate": 0.958333
           },
           "extra": {
             "forbiddenHits": 0,
-            "summaryCount": 8
+            "summaryCount": 6
           }
         },
         {
           "suite": "multihop_hidden_bridge",
           "label": "Hidden-Bridge Multi-Hop Reasoning (3–4 hop MuSiQue chains)",
           "primaryMetric": "0.5 * AllSupport@5 + 0.5 * nDCG@10",
-          "score": 0.544406,
+          "score": 0.640723,
           "queries": 40,
           "documents": 457,
           "metrics": {
-            "allSupport5": 0.3,
-            "ndcg10": 0.788811,
-            "supportRecall5": 0.685417
+            "allSupport5": 0.45,
+            "ndcg10": 0.831445,
+            "supportRecall5": 0.789583
           },
           "byHopDepth": {
             "3hop": {
               "queries": 24,
-              "score": 0.621914,
-              "allSupport5": 0.416667,
-              "ndcg10": 0.827161
+              "score": 0.717473,
+              "allSupport5": 0.583333,
+              "ndcg10": 0.851612
             },
             "4hop": {
               "queries": 16,
-              "score": 0.428143,
-              "allSupport5": 0.125,
-              "ndcg10": 0.731287
+              "score": 0.525597,
+              "allSupport5": 0.25,
+              "ndcg10": 0.801194
             }
           }
         },
@@ -1536,43 +1536,43 @@
           "suite": "crossdoc_synthesis",
           "label": "Cross-Document Synthesis (theme coverage, evidence recall, non-redundancy)",
           "primaryMetric": "mean(ThemeCoverage@8, EvidenceRecall@8, 1 - Redundancy@8)",
-          "score": 0.872569,
+          "score": 0.855903,
           "queries": 40,
           "documents": 96,
           "metrics": {
             "themeCoverage8": 0.885417,
-            "evidenceRecall8": 0.860417,
+            "evidenceRecall8": 0.810417,
             "nonRedundancy8": 0.871875,
             "redundancy8": 0.128125
           },
           "bySynthesisType": {
             "comparative": {
               "queries": 10,
-              "score": 0.815278,
-              "themeCoverage8": 0.833333,
-              "evidenceRecall8": 0.8,
-              "nonRedundancy8": 0.8125
+              "score": 0.816667,
+              "themeCoverage8": 0.866667,
+              "evidenceRecall8": 0.733333,
+              "nonRedundancy8": 0.85
             },
             "causal_chain": {
               "queries": 10,
-              "score": 0.856944,
-              "themeCoverage8": 0.833333,
-              "evidenceRecall8": 0.8,
+              "score": 0.845833,
+              "themeCoverage8": 0.866667,
+              "evidenceRecall8": 0.733333,
               "nonRedundancy8": 0.9375
             },
             "thematic_overview": {
               "queries": 10,
-              "score": 0.945833,
-              "themeCoverage8": 0.966667,
-              "evidenceRecall8": 0.933333,
+              "score": 0.901389,
+              "themeCoverage8": 0.9,
+              "evidenceRecall8": 0.866667,
               "nonRedundancy8": 0.9375
             },
             "temporal_evolution": {
               "queries": 10,
-              "score": 0.872222,
+              "score": 0.859722,
               "themeCoverage8": 0.908333,
               "evidenceRecall8": 0.908333,
-              "nonRedundancy8": 0.8
+              "nonRedundancy8": 0.7625
             }
           }
         }
@@ -1584,27 +1584,27 @@
           "queries": 40,
           "source": "cache",
           "splitHash": "d63233a31b5fd609dd40de4c5fa34b0c0931961561fe1837fdc6e6425984c724",
-          "ingestMs": 1710.564,
-          "autoGraphMs": 137.498,
-          "enrichMs": 154385.881,
+          "ingestMs": 1536.089,
+          "autoGraphMs": 124.445,
+          "enrichMs": 154234.544,
           "graph": {
-            "entities": 2238,
-            "typedEntities": 2048,
-            "relations": 2994,
-            "typedRelations": 1529,
-            "beliefs": 2046,
+            "entities": 2247,
+            "typedEntities": 2058,
+            "relations": 3003,
+            "typedRelations": 1540,
+            "beliefs": 1937,
             "communitySummaries": 24,
             "subjectMentions": 6746,
             "semanticGainEdges": 2088,
-            "evidenceLinks": 1566,
-            "claimFacets": 2022
+            "evidenceLinks": 1590,
+            "claimFacets": 1914
           },
           "retractedEvidence": 0,
           "forbiddenHits": 0,
           "notes": [
             "MuSiQue-Ans: 20 frozen multi-hop questions (2–4 hop).",
             "2WikiMultiHopQA: 20 cross-document questions.",
-            "enrichment: 589/600 chunks, 2026 quote-verified beliefs, 24 community summaries",
+            "enrichment: 589/600 chunks, 1921 quote-verified beliefs, 24 community summaries",
             "tier-d pipeline: tier-d-unified (chunksPerCall 12, maxWindowChars 14000, retireAutoScaffolding on)",
             "graphComplete: true (589 enriched + 11 skipped / 600); skippedLowSignal 11",
             "ingest: 600 recorded, 0 blocked, 0 duplicate"
@@ -1616,27 +1616,27 @@
           "queries": 60,
           "source": "cache",
           "splitHash": "157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c",
-          "ingestMs": 2906.942,
-          "autoGraphMs": 261.717,
-          "enrichMs": 128056.376,
+          "ingestMs": 3964.305,
+          "autoGraphMs": 186.316,
+          "enrichMs": 118803.26,
           "graph": {
-            "entities": 1627,
-            "typedEntities": 1390,
-            "relations": 2053,
-            "typedRelations": 868,
-            "beliefs": 1889,
+            "entities": 1545,
+            "typedEntities": 1307,
+            "relations": 1936,
+            "typedRelations": 814,
+            "beliefs": 1812,
             "communitySummaries": 24,
             "subjectMentions": 10179,
-            "semanticGainEdges": 1945,
-            "evidenceLinks": 1704,
-            "claimFacets": 1863
+            "semanticGainEdges": 1946,
+            "evidenceLinks": 1708,
+            "claimFacets": 1787
           },
           "retractedEvidence": 0,
           "forbiddenHits": 0,
           "notes": [
             "477 abstracts (60 frozen test queries)",
             "gold abstracts + per-query hard-BM25 negative abstracts",
-            "enrichment: 477/477 chunks, 1865 quote-verified beliefs, 24 community summaries",
+            "enrichment: 477/477 chunks, 1788 quote-verified beliefs, 24 community summaries",
             "tier-d pipeline: tier-d-unified (chunksPerCall 12, maxWindowChars 14000, retireAutoScaffolding on)",
             "graphComplete: true (477 enriched + 0 skipped / 477); skippedLowSignal 0",
             "ingest: 477 recorded, 0 blocked, 0 duplicate"
@@ -1648,27 +1648,27 @@
           "queries": 40,
           "source": "cache",
           "splitHash": "7017bee83799ba75b820e54da8d90c771e46efae6b8bda045140c4db12f562ed",
-          "ingestMs": 6547.686,
-          "autoGraphMs": 70.294,
-          "enrichMs": 100386.044,
+          "ingestMs": 5819.46,
+          "autoGraphMs": 65.538,
+          "enrichMs": 84083.881,
           "graph": {
-            "entities": 937,
-            "typedEntities": 871,
-            "relations": 990,
-            "typedRelations": 389,
-            "beliefs": 712,
+            "entities": 923,
+            "typedEntities": 864,
+            "relations": 1071,
+            "typedRelations": 393,
+            "beliefs": 737,
             "communitySummaries": 24,
             "subjectMentions": 10107,
             "semanticGainEdges": 254,
-            "evidenceLinks": 314,
-            "claimFacets": 689
+            "evidenceLinks": 318,
+            "claimFacets": 715
           },
           "retractedEvidence": 0,
           "forbiddenHits": 0,
           "notes": [
             "40 frozen LongMemEval items over 65 dated sessions",
             "no unanswerable items exist in the oracle slice: abstention accuracy = 1 − spurious-abstention rate",
-            "enrichment: 65/65 chunks, 696 quote-verified beliefs, 24 community summaries",
+            "enrichment: 65/65 chunks, 724 quote-verified beliefs, 24 community summaries",
             "tier-d pipeline: tier-d-unified (chunksPerCall 12, maxWindowChars 14000, retireAutoScaffolding on)",
             "graphComplete: true (65 enriched + 0 skipped / 65); skippedLowSignal 0",
             "ingest: 65 recorded, 0 blocked, 0 duplicate"
@@ -1680,27 +1680,27 @@
           "queries": 30,
           "source": "authored",
           "splitHash": "251b7a424b57fc43e97e3708685df3576d90d39aecfbe352949a6ab13a3fa1c4",
-          "ingestMs": 43.663,
-          "autoGraphMs": 4.064,
-          "enrichMs": 9326.871,
+          "ingestMs": 47.385,
+          "autoGraphMs": 3.221,
+          "enrichMs": 10294.054,
           "graph": {
-            "entities": 68,
-            "typedEntities": 65,
-            "relations": 30,
-            "typedRelations": 27,
-            "beliefs": 56,
-            "communitySummaries": 12,
+            "entities": 69,
+            "typedEntities": 66,
+            "relations": 42,
+            "typedRelations": 39,
+            "beliefs": 52,
+            "communitySummaries": 15,
             "subjectMentions": 91,
             "semanticGainEdges": 124,
             "evidenceLinks": 188,
-            "claimFacets": 44
+            "claimFacets": 37
           },
           "retractedEvidence": 0,
           "forbiddenHits": 0,
           "notes": [
             "authored bilingual slice: every topic ships an EN fact, a DE distractor fact and an English near-miss",
             "lexical-only tiers retrieve the same-language distractor; neural embeddings + enriched aliases must reach the gold",
-            "enrichment: 43/45 chunks, 44 quote-verified beliefs, 12 community summaries",
+            "enrichment: 43/45 chunks, 37 quote-verified beliefs, 15 community summaries",
             "tier-d pipeline: tier-d-unified (chunksPerCall 12, maxWindowChars 14000, retireAutoScaffolding on)",
             "graphComplete: true (43 enriched + 2 skipped / 45); skippedLowSignal 2",
             "ingest: 45 recorded, 0 blocked, 0 duplicate"
@@ -1712,20 +1712,20 @@
           "queries": 30,
           "source": "authored",
           "splitHash": "25b2e9efe95bd2a92f558229065ec2649f3fc603d0af8e481c4b2bb4ab709175",
-          "ingestMs": 37.908,
-          "autoGraphMs": 2.438,
-          "enrichMs": 8303.669,
+          "ingestMs": 62.191,
+          "autoGraphMs": 4.367,
+          "enrichMs": 9405.766,
           "graph": {
-            "entities": 35,
-            "typedEntities": 31,
-            "relations": 23,
-            "typedRelations": 14,
-            "beliefs": 47,
-            "communitySummaries": 8,
+            "entities": 38,
+            "typedEntities": 34,
+            "relations": 26,
+            "typedRelations": 17,
+            "beliefs": 52,
+            "communitySummaries": 6,
             "subjectMentions": 52,
             "semanticGainEdges": 130,
             "evidenceLinks": 240,
-            "claimFacets": 39
+            "claimFacets": 46
           },
           "retractedEvidence": 1,
           "forbiddenHits": 0,
@@ -1733,7 +1733,7 @@
             "36 documents across 6 communities",
             "d35 is retracted through forget() before the post-retraction probes run",
             "community summary quality is 0 for tiers without LLM community summaries (A/B/C)",
-            "enrichment: 36/36 chunks, 40 quote-verified beliefs, 8 community summaries",
+            "enrichment: 36/36 chunks, 47 quote-verified beliefs, 6 community summaries",
             "tier-d pipeline: tier-d-unified (chunksPerCall 12, maxWindowChars 14000, retireAutoScaffolding on)",
             "graphComplete: true (36 enriched + 0 skipped / 36); skippedLowSignal 0",
             "ingest: 36 recorded, 0 blocked, 0 duplicate"
@@ -1745,20 +1745,20 @@
           "queries": 40,
           "source": "cache",
           "splitHash": "cf3fdbd8ba78e64cd764f003aca2131e80a2b035351f928e364b2817701b8bfe",
-          "ingestMs": 1717.719,
-          "autoGraphMs": 203.61,
-          "enrichMs": 136851.522,
+          "ingestMs": 1471.156,
+          "autoGraphMs": 159.845,
+          "enrichMs": 125916.829,
           "graph": {
-            "entities": 1864,
-            "typedEntities": 1711,
-            "relations": 2652,
-            "typedRelations": 1306,
-            "beliefs": 1566,
+            "entities": 1870,
+            "typedEntities": 1721,
+            "relations": 2646,
+            "typedRelations": 1321,
+            "beliefs": 1513,
             "communitySummaries": 24,
             "subjectMentions": 6084,
-            "semanticGainEdges": 1602,
-            "evidenceLinks": 1238,
-            "claimFacets": 1544
+            "semanticGainEdges": 1600,
+            "evidenceLinks": 1206,
+            "claimFacets": 1491
           },
           "retractedEvidence": 0,
           "forbiddenHits": 0,
@@ -1768,7 +1768,7 @@
             "hidden-bridge filter: at least one intermediate hop answer is absent from the question and backed by a supporting paragraph",
             "hop selection is disjoint from `musique_2wiki`, which draws its MuSiQue half from 2-hop rows only",
             "source: musique_ans_v1.0_dev.jsonl (shared benchmark cache)",
-            "enrichment: 457/457 chunks, 1544 quote-verified beliefs, 24 community summaries",
+            "enrichment: 457/457 chunks, 1491 quote-verified beliefs, 24 community summaries",
             "tier-d pipeline: tier-d-unified (chunksPerCall 12, maxWindowChars 14000, retireAutoScaffolding on)",
             "graphComplete: true (457 enriched + 0 skipped / 457); skippedLowSignal 0",
             "ingest: 457 recorded, 0 blocked, 0 duplicate"
@@ -1780,20 +1780,20 @@
           "queries": 40,
           "source": "authored",
           "splitHash": "97ae5337b832623aefcaad45c4ca28834a9d68bcdb7e57c1572eeb809422c430",
-          "ingestMs": 195.015,
-          "autoGraphMs": 7.613,
-          "enrichMs": 18646.39,
+          "ingestMs": 127.982,
+          "autoGraphMs": 7.891,
+          "enrichMs": 22986.084,
           "graph": {
-            "entities": 129,
-            "typedEntities": 121,
-            "relations": 93,
-            "typedRelations": 77,
-            "beliefs": 211,
-            "communitySummaries": 18,
+            "entities": 144,
+            "typedEntities": 136,
+            "relations": 89,
+            "typedRelations": 72,
+            "beliefs": 223,
+            "communitySummaries": 21,
             "subjectMentions": 181,
             "semanticGainEdges": 371,
-            "evidenceLinks": 340,
-            "claimFacets": 193
+            "evidenceLinks": 348,
+            "claimFacets": 202
           },
           "retractedEvidence": 0,
           "forbiddenHits": 0,
@@ -1802,37 +1802,37 @@
             "40 synthesis queries covering 4 synthesis families",
             "each domain ships nine complementary facet documents plus three near-duplicate paraphrase distractors",
             "Redundancy@8 counts a returned document whose theme already appeared earlier in the top-8",
-            "enrichment: 96/96 chunks, 193 quote-verified beliefs, 18 community summaries",
+            "enrichment: 96/96 chunks, 202 quote-verified beliefs, 21 community summaries",
             "tier-d pipeline: tier-d-unified (chunksPerCall 12, maxWindowChars 14000, retireAutoScaffolding on)",
             "graphComplete: true (96 enriched + 0 skipped / 96); skippedLowSignal 0",
             "ingest: 96 recorded, 0 blocked, 0 duplicate"
           ]
         }
       ],
-      "macroComposite": 91.62,
+      "macroComposite": 93.66,
       "routerStats": {
-        "routedFast": 162,
-        "escalated": 118,
-        "escalationRate": 0.4214,
-        "fastP50Ms": 578.584,
-        "escalatedP50Ms": 3607.833,
-        "escalatedP95Ms": 8103.43,
+        "routedFast": 110,
+        "escalated": 170,
+        "escalationRate": 0.6071,
+        "fastP50Ms": 392.399,
+        "escalatedP50Ms": 3243.477,
+        "escalatedP95Ms": 6301.156,
         "abstentions": 0,
         "beyondReachabilityAbstentions": 0,
-        "matchedFastCP50Ms": 600.992,
-        "fastVsMatchedCRatio": 0.963
+        "matchedFastCP50Ms": 373.287,
+        "fastVsMatchedCRatio": 1.051
       },
       "enrichment": {
         "pipeline": "tier-d-unified",
         "chunksPerCall": 12,
         "maxWindowChars": 14000,
         "retireAutoScaffolding": true,
-        "llmCalls": 589,
-        "inputTokens": 1358601,
-        "outputTokens": 445900,
-        "enrichMs": 555956.753,
-        "chunksPerMinute": 190.3,
-        "outputTokensPerChunk": 252.9,
+        "llmCalls": 579,
+        "inputTokens": 1339990,
+        "outputTokens": 432109,
+        "enrichMs": 525724.418,
+        "chunksPerMinute": 201.2,
+        "outputTokensPerChunk": 245.1,
         "totalChunks": 1776,
         "processedChunks": 1763,
         "skippedChunks": 13,
@@ -1843,86 +1843,86 @@
         "enrichedEvidence": 1763,
         "skippedLowSignalEvidence": 13,
         "phaseCalls": {
-          "extract": 545,
-          "bisections": 5,
+          "extract": 538,
+          "bisections": 2,
           "salvaged": 0,
-          "semanticGainLlm": 6,
-          "semanticGainDet": 6488,
-          "communities": 38
+          "semanticGainLlm": 5,
+          "semanticGainDet": 6486,
+          "communities": 36
         },
-        "cachedInputTokens": 7654,
+        "cachedInputTokens": 578,
         "efficiency": {
-          "wireAnswers": 531,
-          "legacyAnswers": 7,
-          "wireRejected": 7,
-          "quoteDropped": 0,
-          "claimAlgebraLinks": 1070,
+          "wireAnswers": 524,
+          "legacyAnswers": 11,
+          "wireRejected": 3,
+          "quoteDropped": 6,
+          "claimAlgebraLinks": 1082,
           "joinKeyLinks": 582,
-          "valueClaimsAdded": 1023
+          "valueClaimsAdded": 1016
         },
         "phaseWallMs": {
-          "extract": 393827.787,
-          "consolidate": 48831.276,
-          "vectorize": 36440.768,
-          "claimAlgebra": 270.327,
-          "joinKeys": 1022.749,
-          "semanticGain": 16079.407,
-          "communities": 59244.407
+          "extract": 379854.889,
+          "consolidate": 46218.382,
+          "vectorize": 36796.747,
+          "claimAlgebra": 304.521,
+          "joinKeys": 850.484,
+          "semanticGain": 15292.507,
+          "communities": 46257.219
         },
         "graphComplete": true
       },
-      "deltaVsTierA": 19,
-      "ingestMs": 13846.731,
-      "enrichMs": 555956.753,
+      "deltaVsTierA": 21.04,
+      "ingestMs": 13580.191,
+      "enrichMs": 525724.418,
       "queryLatency": {
-        "p50Ms": 1066.084,
-        "p95Ms": 6210.752,
+        "p50Ms": 1403.054,
+        "p95Ms": 6068.404,
         "count": 280
       },
       "graph": {
-        "entities": 6898,
-        "typedEntities": 6237,
-        "relations": 8835,
-        "typedRelations": 4210,
-        "beliefs": 6527,
-        "communitySummaries": 134,
+        "entities": 6836,
+        "typedEntities": 6186,
+        "relations": 8813,
+        "typedRelations": 4196,
+        "beliefs": 6326,
+        "communitySummaries": 138,
         "subjectMentions": 33440,
-        "semanticGainEdges": 6514,
-        "evidenceLinks": 5590,
-        "claimFacets": 6394
+        "semanticGainEdges": 6513,
+        "evidenceLinks": 5598,
+        "claimFacets": 6192
       },
       "usage": {
-        "embedTexts": 17016,
-        "embedCacheHits": 3609,
-        "rerankCalls": 534,
-        "llmCalls": 589,
-        "llmInputTokens": 1358601,
-        "llmOutputTokens": 445900,
-        "decomposerCalls": 346,
+        "embedTexts": 16721,
+        "embedCacheHits": 3593,
+        "rerankCalls": 595,
+        "llmCalls": 579,
+        "llmInputTokens": 1339990,
+        "llmOutputTokens": 432109,
+        "decomposerCalls": 466,
         "providerErrors": 0,
-        "heavyLlmCalls": 346,
-        "semanticGainCalls": 6
+        "heavyLlmCalls": 466,
+        "semanticGainCalls": 5
       },
       "forbiddenHits": 0,
       "documents": 1776,
       "queries": 280,
-      "allSuitesComposite": 85.69,
+      "allSuitesComposite": 88.28,
       "multihopBlock": {
         "suites": [
           "musique_2wiki",
           "multihop_hidden_bridge",
           "crossdoc_synthesis"
         ],
-        "score": 77.88,
-        "deltaVsC": 10.39,
-        "ratioVsC": 1.154
+        "score": 81.17,
+        "deltaVsC": 13.43,
+        "ratioVsC": 1.198
       }
     }
   ],
   "cache": {
-    "vectors": 19057,
-    "embedTexts": 19074,
-    "embedCacheHits": 3616
+    "vectors": 18760,
+    "embedTexts": 18779,
+    "embedCacheHits": 3597
   },
   "mockStats": null,
   "notes": [

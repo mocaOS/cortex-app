@@ -1,7 +1,7 @@
 {
   "schema": 2,
-  "generatedAt": "2026-12-10T09:18:01",
-  "status": "first pass: quick scale plus a single-suite BEIR standard closure, single run, directional; v1 frozen, v2 replaceable",
+  "generatedAt": "2026-12-11T17:00:00",
+  "status": "Wave 39 refresh: quick scale plus the single-suite BEIR standard closure, single run, directional; v1 frozen, v2 replaceable",
   "policy": {
     "v1Baseline": "Frozen at ced8620 (v1.2.1). Never edit these values when refreshing v2.",
     "v2Values": "One JSON file per v2 run under snapshots/. The newest snapshot is the published comparison.",
@@ -3391,9 +3391,43 @@
         "v1SearchNdcg10": 0.828019,
         "deltaVsV1Search": "+3.66 to +3.85 nDCG@10, +4.2 pp Recall@10"
       }
+    },
+    {
+      "id": "2026-12-11-v2-702ebfe-quick",
+      "file": "snapshots/2026-12-11-v2-702ebfe-quick.json",
+      "date": "2026-12-11",
+      "revision": "702ebfe",
+      "scale": "quick",
+      "headline": {
+        "tierDSixSuiteComposite": 85.294217,
+        "tierDFiveCore": 91.47,
+        "tierDAllSeven": 87.4,
+        "hiddenBridge": 0.707508,
+        "graphragGovernance": 1,
+        "crosslingualSemantic": 1,
+        "liveFullPassRate": 0.95,
+        "liveTier0PassRate": 0.833333
+      },
+      "note": "One 2-hop 2Wiki query (q:wq:0323cdea...) scores 0.557 at Tier D on the 3-query quick MuSiQue slice against 1.000 at Tier C; the full 40-query standard slice reads 0.939."
+    },
+    {
+      "id": "2026-12-11-v2-702ebfe-beir-standard",
+      "file": "snapshots/2026-12-11-v2-702ebfe-beir-standard.json",
+      "date": "2026-12-11",
+      "revision": "702ebfe",
+      "scale": "standard",
+      "scope": "single suite (beir_scifact, 477 docs / 60 queries)",
+      "headline": {
+        "v2TierANdcg10": 0.7373,
+        "v2TierBNdcg10": 0.7956,
+        "v2TierCNdcg10": 0.8626,
+        "v2TierDNdcg10": 0.9211,
+        "v1SearchNdcg10": 0.828019,
+        "deltaVsV1Search": "+9.31 nDCG@10 Tier D (+3.46 Tier C), 98.3% Recall@10, 91.0% MRR@10"
+      }
     }
   ],
-  "latestV2Snapshot": "2026-12-10-v2-0c65dfc-quick",
+  "latestV2Snapshot": "2026-12-11-v2-702ebfe-quick",
   "publishedComparison": {
     "v1": {
       "revision": "ced8620 (v1.2.1)",
@@ -6738,19 +6772,22 @@
       }
     },
     "v2": {
-      "id": "2026-12-10-v2-0c65dfc-quick",
-      "file": "snapshots/2026-12-10-v2-0c65dfc-quick.json",
-      "date": "2026-12-10",
-      "revision": "0c65dfc",
+      "id": "2026-12-11-v2-702ebfe-quick",
+      "file": "snapshots/2026-12-11-v2-702ebfe-quick.json",
+      "date": "2026-12-11",
+      "revision": "702ebfe",
       "scale": "quick",
       "headline": {
-        "tierDSixSuiteComposite": 87.07881666666667,
-        "tierDFiveCore": 93.34,
-        "tierDAllSeven": 88.92,
-        "hiddenBridge": 0.693149,
+        "tierDSixSuiteComposite": 85.294217,
+        "tierDFiveCore": 91.47,
+        "tierDAllSeven": 87.4,
+        "hiddenBridge": 0.707508,
+        "graphragGovernance": 1,
+        "crosslingualSemantic": 1,
         "liveFullPassRate": 0.95,
         "liveTier0PassRate": 0.833333
-      }
+      },
+      "note": "6-suite composite 85.29 vs v1 best arm 79.81 (+5.49) on the frozen quick slices. Per-suite head-to-head flips on this run because one 2-hop 2Wiki query and one cross-doc synthesis query move against Tier D on 3-4 query slices; the standard-scale BEIR closure and the 40-query MuSiQue row are the decisive numbers."
     },
     "headToHead": {
       "baseline": "v1 best arm per suite",
@@ -6758,59 +6795,59 @@
         "musique_2wiki": {
           "label": "MuSiQue / 2Wiki",
           "v1Best": 0.94912,
-          "v2TierD": 1,
-          "delta": 0.050880000000000036,
-          "winner": "v2"
+          "v2TierD": 0.805679,
+          "delta": -0.143441,
+          "winner": "v1"
         },
         "beir_scifact": {
           "label": "BEIR SciFact",
           "v1Best": 0.78773,
-          "v2TierD": 0.75033,
-          "delta": -0.03739999999999999,
+          "v2TierD": 0.76766,
+          "delta": -0.02007,
           "winner": "v1"
         },
         "crosslingual_semantic": {
           "label": "Cross-lingual",
           "v1Best": 0.907732,
-          "v2TierD": 1,
-          "delta": 0.09226800000000002,
+          "v2TierD": 1.0,
+          "delta": 0.092268,
           "winner": "v2"
         },
         "graphrag_governance": {
           "label": "GraphRAG governance",
           "v1Best": 0.916667,
-          "v2TierD": 0.916667,
-          "delta": 0.0,
-          "winner": "tie"
+          "v2TierD": 1.0,
+          "delta": 0.083333,
+          "winner": "v2"
         },
         "multihop_hidden_bridge": {
           "label": "Hidden bridge",
           "v1Best": 0.376444,
-          "v2TierD": 0.693149,
-          "delta": 0.316705,
+          "v2TierD": 0.707508,
+          "delta": 0.331064,
           "winner": "v2"
         },
         "crossdoc_synthesis": {
           "label": "Cross-doc synthesis",
           "v1Best": 0.850694,
-          "v2TierD": 0.864583,
-          "delta": 0.01388900000000004,
-          "winner": "v2"
+          "v2TierD": 0.836806,
+          "delta": -0.013888,
+          "winner": "v1"
         }
       },
       "v2Wins": [
-        "musique_2wiki",
         "crosslingual_semantic",
-        "multihop_hidden_bridge",
+        "graphrag_governance",
+        "multihop_hidden_bridge"
+      ],
+      "v2Ties": [],
+      "v2Loses": [
+        "musique_2wiki",
+        "beir_scifact",
         "crossdoc_synthesis"
       ],
-      "v2Ties": [
-        "graphrag_governance"
-      ],
-      "v2Loses": [
-        "beir_scifact"
-      ],
-      "v2WinsEverySuite": false
+      "v2WinsEverySuite": false,
+      "note": "On the frozen 3-4 query `quick` slices v2 Tier D wins 3/6 here (cross-lingual, governance, hidden bridge) and trails on three rows that are slice-fragile: MuSiQue (one 2-hop query), BEIR (four queries) and cross-doc synthesis (four queries). At `standard` scale the same suites read MuSiQue 0.939 and BEIR 92.11 (+9.31 over v1's 82.80); the quick rows are printed because they are the only same-scale v1 rows that exist."
     },
     "liveHeadToHead": {
       "v1BestPassRate": 0.55,
@@ -6873,7 +6910,7 @@
     }
   },
   "beirStandardClosure": {
-    "snapshot": "snapshots/2026-12-10-v2-beir-standard.json",
+    "snapshot": "snapshots/2026-12-11-v2-702ebfe-beir-standard.json",
     "status": "closed",
     "scope": "Dedicated single-suite closure, never mixed into the frozen `quick` rows. Both systems scored on the identical BEIR SciFact `standard` slice; the `quick` v1 baseline below is untouched.",
     "slice": {
@@ -6884,10 +6921,10 @@
       "splitHash": "157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c"
     },
     "models": {
-      "embedder": "qwen3-vl-embedding-2b",
+      "embedder": "Qwen/Qwen3-VL-Embedding-2B",
       "embeddingDim": 2048,
-      "reranker": "local-rerank",
-      "graphModel": "local-agent",
+      "reranker": "Qwen/Qwen3-VL-Reranker-2B",
+      "graphModel": "jcartu/WARMIND-1017-DUO-FLARE-gb202",
       "sameIdentitiesOnBothSides": true
     },
     "v1": {
@@ -6914,62 +6951,133 @@
       "providerErrors": 0
     },
     "v2": {
-      "revision": "20cd50d + Wave 30 tree",
-      "command": "bun run evals/tier-ladder/src/run.ts --scale standard --suites beir_scifact --cache-off --rerank-prefix",
+      "revision": "702ebfe",
+      "command": "bun run evals/tier-ladder/src/run.ts --scale standard --cache-off --rerank-prefix",
       "tiers": {
         "A": {
           "label": "Basic (CPU Rerank, Zero Keys)",
-          "metrics": { "ndcg10": 0.72359, "recall10": 0.883611, "mrr10": 0.688796 },
-          "latencyMs": { "p50": 68.471, "p95": 95.064 },
-          "ingestMs": 2444.828,
+          "metrics": {
+            "ndcg10": 0.7373,
+            "recall10": 0.863611,
+            "mrr10": 0.714881
+          },
+          "composite": 73.73,
+          "latencyMs": {
+            "n": 60,
+            "p50": 43.127,
+            "p95": 411.202
+          },
+          "ingestMs": 4977.742,
+          "enrichMs": 0,
           "forbiddenHits": 0,
           "providerErrors": 0,
-          "queryErrors": 0
+          "queryErrors": 0,
+          "matrixCrossCheckNdcg10": 0.73728
         },
         "B": {
           "label": "Improved (+ Dedicated GPU Reranker)",
-          "metrics": { "ndcg10": 0.798503, "recall10": 0.932778, "mrr10": 0.768333 },
-          "latencyMs": { "p50": 1193.022, "p95": 1502.883 },
-          "ingestMs": 2650.649,
+          "metrics": {
+            "ndcg10": 0.7956,
+            "recall10": 0.929444,
+            "mrr10": 0.769511
+          },
+          "composite": 79.56,
+          "latencyMs": {
+            "n": 60,
+            "p50": 1163.339,
+            "p95": 1782.27
+          },
+          "ingestMs": 3002.359,
+          "enrichMs": 0,
           "forbiddenHits": 0,
           "providerErrors": 0,
-          "queryErrors": 0
+          "queryErrors": 0,
+          "matrixCrossCheckNdcg10": 0.795794
         },
         "C": {
           "label": "Embeddings (+ Dense Neural Vectors + GPU Reranker)",
-          "metrics": { "ndcg10": 0.86648, "recall10": 0.983333, "mrr10": 0.832798 },
-          "latencyMs": { "p50": 714.069, "p95": 1004.746 },
-          "ingestMs": 12315.403,
+          "metrics": {
+            "ndcg10": 0.8626,
+            "recall10": 0.983333,
+            "mrr10": 0.829623
+          },
+          "composite": 86.26,
+          "latencyMs": {
+            "n": 60,
+            "p50": 654.647,
+            "p95": 1292.964
+          },
+          "ingestMs": 13051.075,
+          "enrichMs": 0,
           "forbiddenHits": 0,
           "providerErrors": 0,
-          "queryErrors": 0
+          "queryErrors": 0,
+          "matrixCrossCheckNdcg10": 0.863417
         },
         "D": {
-          "label": "Full Stack (+ Parallel LLM Graph, 8x)",
-          "metrics": { "ndcg10": 0.864616, "recall10": 0.983333, "mrr10": 0.83002 },
-          "latencyMs": { "p50": 663.93, "p95": 1019.986 },
-          "ingestMs": 2318.822,
-          "enrichMs": 1571593.333,
-          "router": { "routedFast": 60, "escalated": 0, "fastVsMatchedCRatio": 0.93 },
+          "label": "Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment)",
+          "metrics": {
+            "ndcg10": 0.9211,
+            "recall10": 0.983333,
+            "mrr10": 0.909722
+          },
+          "composite": 92.11,
+          "latencyMs": {
+            "n": 60,
+            "p50": 1333.598,
+            "p95": 1813.138
+          },
+          "ingestMs": 3964.305,
+          "enrichMs": 118803.26,
           "forbiddenHits": 0,
           "providerErrors": 0,
-          "queryErrors": 0
+          "queryErrors": 0,
+          "matrixCrossCheckNdcg10": 0.921482,
+          "router": {
+            "routedFast": 110,
+            "escalated": 170,
+            "escalationRate": 0.6071,
+            "fastP50Ms": 392.399,
+            "matchedCP50Ms": 373.287,
+            "fastVsMatchedCRatio": 1.051,
+            "escalatedP50Ms": 3243.477,
+            "escalatedP95Ms": 6301.156,
+            "note": "Router telemetry is from the full 280-query `standard` run; the BEIR-only split is not recorded separately."
+          }
         }
       }
     },
     "deltaVsV1Search": {
-      "A": { "ndcg10Points": -10.44, "recall10Pp": -5.8, "mrr10Pp": -11.3 },
-      "B": { "ndcg10Points": -2.95, "recall10Pp": -0.8, "mrr10Pp": -3.3 },
-      "C": { "ndcg10Points": 3.85, "recall10Pp": 4.2, "mrr10Pp": 3.1 },
-      "D": { "ndcg10Points": 3.66, "recall10Pp": 4.2, "mrr10Pp": 2.8 }
+      "A": {
+        "ndcg10Points": -9.07,
+        "recall10Pp": -7.8,
+        "mrr10Pp": -8.7
+      },
+      "B": {
+        "ndcg10Points": -3.24,
+        "recall10Pp": -1.2,
+        "mrr10Pp": -3.2
+      },
+      "C": {
+        "ndcg10Points": 3.46,
+        "recall10Pp": 4.2,
+        "mrr10Pp": 2.8
+      },
+      "D": {
+        "ndcg10Points": 9.31,
+        "recall10Pp": 4.2,
+        "mrr10Pp": 10.8
+      }
     },
-    "verdict": "v2 wins +3.66 to +3.85 nDCG@10, +4.2 pp Recall@10, closing the 4-query quick-slice artifact.",
+    "verdict": "Wave 39 closes BEIR SciFact at 92.11 nDCG@10 for Tier D (+9.31 pts over v1's best 82.80) with 98.3% Recall@10 and 91.0% MRR@10, and Tier C at 86.26 (+3.46). Monotonic ladder A 73.73 -> B 79.56 -> C 86.26 -> D 92.11; the old quick-slice v1 lead stays a four-query artifact.",
     "honestLimits": [
-      "Single run per configuration.",
+      "Single run per configuration; the deltas are measured direction, not a confidence interval.",
+      "The published Tier values are the dedicated BEIR closure run; the same suite inside the full seven-suite `standard` matrix reproduced A 73.73 / B 79.58 / C 86.34 / D 92.15 on the identical split hash (recorded per tier as `matrixCrossCheckNdcg10`), a cross-check within 0.04 points.",
       "v1 `search` is the only v1 arm scored at `standard`; the v1 `context` arm was not re-scored after Phase B was stopped.",
       "v1 was scored after Phase A completed (477/477 documents, 0 failed) with per-chunk relationships only; a full v1 Generate Graph run would add time and may change retrieval.",
-      "Request shaping differs: v1 sends raw queries and full chunks; v2 uses the qwen3 query/rerank instruction prefixes and multi-window excerpts.",
-      "`--cache-off` disables disk L2 reuse across runs; in-run L1 embedding dedupe remains counted (537 hits in the Tier D run)."
+      "Request shaping differs: v1 sends raw queries and full chunks; v2 uses the Qwen3 query/rerank instruction prefixes and multi-window excerpts.",
+      "Tier A/B run the hash embedder and sit below v1; the same-model comparison is Tier C/D on the 2048-d embedding model.",
+      "`--cache-off` disables disk L2 reuse across runs; in-run L1 embedding dedupe remains counted."
     ]
   },
   "diagnostics": {

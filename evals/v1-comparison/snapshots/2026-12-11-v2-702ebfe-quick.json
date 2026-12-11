@@ -1,0 +1,208 @@
+{
+  "schema": 1,
+  "id": "2026-12-11-v2-702ebfe-quick",
+  "date": "2026-12-11",
+  "revision": "702ebfe",
+  "scale": "quick",
+  "status": "verified",
+  "note": "Clean uncached quick snapshot (--scale quick --cache-off --rerank-prefix); one run, frozen v1 rows untouched. Tier D holds 5-core 91.47 and all-7 87.40, while the 6-suite composite (LongMemEval excluded, as for v1) reads 85.29 because one 2-hop 2Wiki query (`q:wq:0323cdea\u2026`) scores 0.557 on this 3-query MuSiQue slice against 1.000 at Tier C; the same suite on the full 40-query `standard` slice scores 0.939 (2-hop 0.932, 4-hop 1.000). Honest read: the quick MuSiQue row is slice noise, not a retrieval regression.",
+  "models": {
+    "embedder": "Qwen/Qwen3-VL-Embedding-2B",
+    "embeddingDim": 2048,
+    "reranker": "Qwen/Qwen3-VL-Reranker-2B",
+    "graphModel": "jcartu/WARMIND-1017-DUO-FLARE-gb202"
+  },
+  "tierLadder": {
+    "splitHashes": {
+      "musique_2wiki": "6dd4539b55502a816bad77786204edcc128f353622055bcea625e47e5c5045a4",
+      "beir_scifact": "8b3d01de68b22223a8c03dd66d7015f646b246152b0dc6242f90e909c76df74f",
+      "longmemeval": "45f7978f204f53ef7b436ffc8a94a85233ce8da76c5b925a931bdd8a679f054a",
+      "crosslingual_semantic": "5a876877b865bf23f1239336bfd53379540f4f5086676757e5bebfa6a03c790f",
+      "graphrag_governance": "526703058533fc521a608ae9c51c61cd447ba2588dbcf13db6e1c1122e9fa0dc",
+      "multihop_hidden_bridge": "e6dd19e48ff2d14f96f6c50473196a3b820b54b986c0013b2fb559155b3a8446",
+      "crossdoc_synthesis": "8c3c949900122e614e0745d7617232e9f5b23fb848093ece8381e5afeca2c4bb"
+    },
+    "tiers": {
+      "A": {
+        "label": "Basic (CPU Rerank, Zero Keys)",
+        "scores": {
+          "musique_2wiki": 0.896976,
+          "beir_scifact": 0.647106,
+          "longmemeval": 1,
+          "crosslingual_semantic": 0.815465,
+          "graphrag_governance": 0.916667,
+          "multihop_hidden_bridge": 0.375619,
+          "crossdoc_synthesis": 0.881944
+        },
+        "five": 85.52,
+        "all": 79.05,
+        "six": 75.56295,
+        "latency": {
+          "p50Ms": 22.704,
+          "p95Ms": 107.165,
+          "count": 28
+        },
+        "ingestMs": 2073.378,
+        "enrichMs": 0,
+        "forbidden": 0,
+        "mode": {
+          "embedder": "cortex-ngram-hash-v2@256",
+          "reranker": "rerank:cpu-cross-v1",
+          "ingestModel": null,
+          "decomposer": null,
+          "concurrency": 0
+        }
+      },
+      "B": {
+        "label": "Improved (+ Dedicated GPU Reranker)",
+        "scores": {
+          "musique_2wiki": 0.930312,
+          "beir_scifact": 0.717918,
+          "longmemeval": 1,
+          "crosslingual_semantic": 1,
+          "graphrag_governance": 0.916667,
+          "multihop_hidden_bridge": 0.546068,
+          "crossdoc_synthesis": 0.791667
+        },
+        "five": 91.3,
+        "all": 84.32,
+        "six": 81.710533,
+        "latency": {
+          "p50Ms": 288.862,
+          "p95Ms": 676.64,
+          "count": 28
+        },
+        "ingestMs": 1319.103,
+        "enrichMs": 0,
+        "forbidden": 0,
+        "mode": {
+          "embedder": "cortex-ngram-hash-v2@256",
+          "reranker": "Qwen/Qwen3-VL-Reranker-2B",
+          "ingestModel": null,
+          "decomposer": null,
+          "concurrency": 0
+        }
+      },
+      "C": {
+        "label": "Embeddings (+ Dense Neural Vectors + GPU Reranker)",
+        "scores": {
+          "musique_2wiki": 0.950837,
+          "beir_scifact": 0.75033,
+          "longmemeval": 1,
+          "crosslingual_semantic": 1,
+          "graphrag_governance": 0.916667,
+          "multihop_hidden_bridge": 0.682375,
+          "crossdoc_synthesis": 0.881944
+        },
+        "five": 92.36,
+        "all": 88.32,
+        "six": 86.369217,
+        "latency": {
+          "p50Ms": 285.496,
+          "p95Ms": 687.721,
+          "count": 28
+        },
+        "ingestMs": 5241.998,
+        "enrichMs": 0,
+        "forbidden": 0,
+        "mode": {
+          "embedder": "Qwen/Qwen3-VL-Embedding-2B",
+          "reranker": "Qwen/Qwen3-VL-Reranker-2B",
+          "ingestModel": null,
+          "decomposer": null,
+          "concurrency": 0
+        }
+      },
+      "D": {
+        "label": "Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment)",
+        "scores": {
+          "musique_2wiki": 0.805679,
+          "beir_scifact": 0.76766,
+          "longmemeval": 1,
+          "crosslingual_semantic": 1,
+          "graphrag_governance": 1,
+          "multihop_hidden_bridge": 0.707508,
+          "crossdoc_synthesis": 0.836806
+        },
+        "five": 91.47,
+        "all": 87.4,
+        "six": 85.294217,
+        "latency": {
+          "p50Ms": 771.746,
+          "p95Ms": 6315.76,
+          "count": 28
+        },
+        "ingestMs": 1149.156,
+        "enrichMs": 127493.923,
+        "forbidden": 0,
+        "mode": {
+          "embedder": "Qwen/Qwen3-VL-Embedding-2B",
+          "reranker": "Qwen/Qwen3-VL-Reranker-2B",
+          "ingestModel": "jcartu/WARMIND-1017-DUO-FLARE-gb202",
+          "decomposer": "jcartu/WARMIND-1017-DUO-FLARE-gb202",
+          "concurrency": 32
+        }
+      }
+    }
+  },
+  "tierDEnrichment": {
+    "pipeline": "tier-d-unified",
+    "llmCalls": 94,
+    "outputTokens": 52299,
+    "enrichMs": 127493.9,
+    "chunksPerMinute": 95.5,
+    "chunks": "203 enriched + 3 skipped / 206"
+  },
+  "headline": {
+    "tierDSixSuiteComposite": 85.294217,
+    "tierDFiveCore": 91.47,
+    "tierDAllSeven": 87.4,
+    "hiddenBridge": 0.707508,
+    "graphragGovernance": 1,
+    "crosslingualSemantic": 1,
+    "longmemeval": 1,
+    "beirScifact": 0.76766
+  },
+  "multihopBlock": {
+    "tierC": {
+      "suites": [
+        "musique_2wiki",
+        "multihop_hidden_bridge",
+        "crossdoc_synthesis"
+      ],
+      "score": 83.84,
+      "deltaVsC": 0,
+      "ratioVsC": 1
+    },
+    "tierD": {
+      "suites": [
+        "musique_2wiki",
+        "multihop_hidden_bridge",
+        "crossdoc_synthesis"
+      ],
+      "score": 78.33,
+      "deltaVsC": -5.51,
+      "ratioVsC": 0.934
+    }
+  },
+  "quickVsStandard": {
+    "musique_2wiki": {
+      "quick": 0.805679,
+      "quickQueries": 3,
+      "quick2hop": 0.777778,
+      "standard": 0.938539,
+      "standardQueries": 40,
+      "note": "One 2-hop 2Wiki query (`q:wq:0323cdea\u2026`, Tier D 0.557 / Tier C 1.000) moves the 3-query quick mean to 0.806; on the full 40-query standard slice Tier D scores 0.939 (2-hop 0.932, 4-hop 1.000, AllSupport@5 87.5%)."
+    },
+    "beir_scifact": {
+      "quick": 0.76766,
+      "standard": 0.921482,
+      "note": "The 4-query quick BEIR row is a slice artifact; the 60-query standard closure is the decisive number."
+    }
+  },
+  "honestLimits": [
+    "Quick scale, single run per configuration: 3-4 queries on most suites, 28 tier-ladder queries. Treat every delta as directional.",
+    "The 6-suite composite excludes LongMemEval (v1 never ran it) and is the only row comparable across tiers; the 5-core and all-7 composites are printed for continuity with the standard receipt.",
+    "Tier A/B run the deterministic hash embedder; only Tiers C and D use the same 2048-d embedding model as v1."
+  ]
+}
