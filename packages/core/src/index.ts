@@ -288,3 +288,18 @@ export * from "./join-keys.ts";
 // with a unit, technical codes) with zero model calls. The worker persists them
 // through the existing `assertClaims` / `WriteGateway` path.
 export * from "./value-claims.ts";
+
+// ---- Wave 36 pure retrieval helpers ----
+//
+// The 36-1 / 36-2 leaves: the zero-model Tier A/B bilingual anchor leg
+// (`bilingual-anchor.ts`), the EviReform residual-hop planner and one-step
+// shared-entity propagation (`residual-hop.ts`), GroundRAG typed anchor binding
+// (`anchor-binding.ts`), per-arm max-min comparative fairness
+// (`comparative-fairness.ts`) and GlobalRAG on-topic predicate/theme cluster
+// coverage (`predicate-scan.ts`). `export *` above already carries
+// `selectCoverageAwareHopWindow` from `hop-chain.ts`.
+export * from "./bilingual-anchor.ts";
+export * from "./residual-hop.ts";
+export * from "./anchor-binding.ts";
+export * from "./comparative-fairness.ts";
+export * from "./predicate-scan.ts";

@@ -11,6 +11,8 @@ import {
   WAVE28_LEVER_FLAG_MAP,
   WAVE35_LEVERS,
   WAVE35_LEVER_FLAG_MAP,
+  WAVE36_LEVERS,
+  WAVE36_LEVER_FLAG_MAP,
   DiskCachedEmbedder,
   DiskEmbeddingCache,
   diffQueryOutcomes,
@@ -28,6 +30,7 @@ import {
   type Wave28AblationRow,
   type Wave28LeverId,
   type Wave35LeverId,
+  type Wave36LeverId,
 } from "../src/ablation.ts";
 
 /* ------------------------------------------------------------- test utils */
@@ -660,6 +663,41 @@ describe("WAVE35_LEVERS", () => {
   });
 });
 
+describe("WAVE36_LEVERS", () => {
+  test("orders 36A1/36D1-36D5 with a total one-flag code map", () => {
+    const expectedIds: Wave36LeverId[] = ["36A1", "36D1", "36D2", "36D3", "36D4", "36D5"];
+    expect(WAVE36_LEVERS.map((lever) => lever.id)).toEqual(expectedIds);
+    expect(WAVE36_LEVERS.every((lever) => lever.name.trim().length > 0)).toBe(true);
+    expect(Object.keys(WAVE36_LEVER_FLAG_MAP).sort()).toEqual([...expectedIds].sort());
+
+    // Every Wave 36 code names exactly one flag, and that flag is its `flag`.
+    for (const lever of WAVE36_LEVERS) {
+      const flags = WAVE36_LEVER_FLAG_MAP[lever.id];
+      expect(flags).toEqual([lever.flag]);
+      expect(typeof lever.flag).toBe("string");
+    }
+    // Every Wave 36 flag is reachable through exactly one code, and none of
+    // them leaks into Wave 27's frozen grid or a Wave 35 code.
+    const mapped = WAVE36_LEVERS.flatMap((lever) => [...WAVE36_LEVER_FLAG_MAP[lever.id]]);
+    expect(new Set(mapped).size).toBe(mapped.length);
+    expect([...mapped].sort()).toEqual([
+      "anchorBinding",
+      "bilingualAnchor",
+      "comparativeFairness",
+      "coverageWindow",
+      "predicateScan",
+      "residualHop",
+    ]);
+    const wave35Mapped = WAVE35_LEVERS.flatMap(
+      (lever) => [...WAVE35_LEVER_FLAG_MAP[lever.id]],
+    );
+    for (const flag of mapped) {
+      expect(ABLATION_LEVERS).not.toContain(flag);
+      expect(wave35Mapped).not.toContain(flag);
+    }
+  });
+});
+
 describe("parseAblateArg", () => {
   test("accepts Wave 28 codes case-insensitively and disables them", () => {
     expect(parseAblateArg("L1")).toEqual({ subjectMentions: false });
@@ -736,6 +774,40 @@ describe("parseAblateArg", () => {
       setRisk: false,
       gbr: false,
     });
+  });
+
+  test("accepts Wave 36 codes and disables every flag the lever names", () => {
+    expect(parseAblateArg("36A1")).toEqual({ bilingualAnchor: false });
+    expect(parseAblateArg("36d3")).toEqual({ coverageWindow: false });
+    for (const lever of WAVE36_LEVERS) {
+      const flags = parseAblateArg(lever.id.toLowerCase());
+      expect(Object.keys(flags)).toEqual([lever.flag]);
+      expect(flags[lever.flag]).toBe(false);
+    }
+    // The codes mix with earlier waves in one grid without duplicating keys.
+    expect(parseAblateArg("36D1,36D5,L2")).toEqual({
+      residualHop: false,
+      comparativeFairness: false,
+      residualGating: false,
+    });
+  });
+
+  test("accepts the Wave 36 kebab-case levers as single flags", () => {
+    expect(parseAblateArg("bilingual-anchor")).toEqual({ bilingualAnchor: false });
+    expect(parseAblateArg("residual-hop")).toEqual({ residualHop: false });
+    expect(parseAblateArg("anchor-binding")).toEqual({ anchorBinding: false });
+    expect(parseAblateArg("coverage-window")).toEqual({ coverageWindow: false });
+    expect(parseAblateArg("comparative-fairness")).toEqual({
+      comparativeFairness: false,
+    });
+    expect(parseAblateArg("predicate-scan")).toEqual({ predicateScan: false });
+    // Underscores and mixed case fold to the same flag.
+    expect(parseAblateArg("ANCHOR-BINDING")).toEqual({ anchorBinding: false });
+    expect(parseAblateArg("comparative_fairness")).toEqual({
+      comparativeFairness: false,
+    });
+    // A code and its kebab alias name the same flag exactly once.
+    expect(parseAblateArg("36D2,anchor-binding")).toEqual({ anchorBinding: false });
   });
 
   test("mixes codes and flag names without duplicating keys", () => {

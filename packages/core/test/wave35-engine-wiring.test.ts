@@ -180,11 +180,14 @@ describe("Wave 35A-1: selective BM25 + gated RM3", () => {
       // passages join the leg and can crowd the head.
       expect(broad.some((hit) => hit.id.startsWith("ev-a1-noise"))).toBe(true);
 
-      // The wired recall reaches the discriminative passage on Tier C too.
+      // The wired recall reaches the discriminative passage on Tier C too —
+      // Wave 36 pruned the selective pass to opt-in, so the lever must be asked
+      // for explicitly (`ablation: { selectiveBm25: true }`).
       const response = await fixture.engine.recall({
         scopeId: fixture.scopeId,
         query: "xa xb xc xd delta zebra?",
         k: 5,
+        ablation: { selectiveBm25: true },
       });
       expect(response.status).toBe("ok");
       expect(ids(response)).toContain(gold);
@@ -217,11 +220,13 @@ describe("Wave 35A-1: selective BM25 + gated RM3", () => {
       // `minRelevance` is lowered so the additive PRF leg (weight 0.35) is
       // observable on its own: at the 0.01 default it would sit just below the
       // abstention floor, which is the correct production behaviour.
+      // Wave 36 pruned RM3 to opt-in: absent means the arm never runs.
       const withPrf = await fixture.engine.recall({
         scopeId: fixture.scopeId,
         query,
         k: 10,
         minRelevance: 0.004,
+        ablation: { rm3Prf: true },
       });
       expect(ids(withPrf)).toContain(expanded);
       const withoutPrf = await fixture.engine.recall({
@@ -273,6 +278,7 @@ describe("Wave 35A-1: selective BM25 + gated RM3", () => {
         query: anchoredQuery,
         k: 10,
         minRelevance: 0.004,
+        ablation: { rm3Prf: true },
       });
       expect(ids(anchored)).not.toContain(expanded);
     } finally {
@@ -355,10 +361,12 @@ describe("Wave 35A-2: eight-bucket temporal window coverage", () => {
       );
       const query = "What is the current vendor support cap?";
 
+      // Wave 36 pruned the temporal buckets to opt-in.
       const windowed = await fixture.engine.recall({
         scopeId: fixture.scopeId,
         query,
         k: 6,
+        ablation: { timeBuckets: true },
       });
       expect(windowed.status).toBe("ok");
       const windowedIds = ids(windowed);
@@ -1571,13 +1579,14 @@ describe("Wave 35B-4: change-point timeline", () => {
         fixture.human,
       );
       const query = "What is the current Argon reconciliation date?";
+      // Wave 36 pruned the change-point timeline to opt-in.
       const response = await fixture.engine.recall({
         scopeId: fixture.scopeId,
         query,
         k: 5,
         includeHistory: true,
         useDecomposer: true,
-        ablation: { confidenceRouter: false },
+        ablation: { confidenceRouter: false, timelineChangePoints: true },
       });
       const order = ids(response);
       expect(order).toContain(newer.id);
@@ -1694,13 +1703,15 @@ describe("Wave 35A-2: aspect-covered synthesis dedup", () => {
       }
       const query = "What are the main themes across all documents?";
 
+      // Wave 36 pruned the aspect-covered selector to opt-in: the two ON calls
+      // ask for it explicitly, the plain arm below does not.
       const organized = await fixture.engine.recall({
         scopeId: fixture.scopeId,
         query,
         k: 8,
         // The EvLink facet selector is a different rung; switching it off keeps
         // this test on the aspect-covered *dedup* path.
-        ablation: { corefSchema: false },
+        ablation: { corefSchema: false, aspectCoverage: true },
       });
       expect(organized.status).toBe("ok");
       expect(organized.items).toHaveLength(8);
@@ -1721,7 +1732,7 @@ describe("Wave 35A-2: aspect-covered synthesis dedup", () => {
         scopeId: fixture.scopeId,
         query,
         k: 8,
-        ablation: { corefSchema: false },
+        ablation: { corefSchema: false, aspectCoverage: true },
         dedupCosineThreshold: 0.9,
       });
       const loweredIds = ids(lowered);

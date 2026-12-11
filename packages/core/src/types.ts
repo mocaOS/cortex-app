@@ -448,11 +448,24 @@ export interface RecallAblationFlags {
   corefSchema?: boolean;
   conformalSizing?: boolean;
   /**
-   * Wave 35 levers. Same contract again: absent runs the lever as tuned,
-   * `false` disables it for one request. The Tier A/B/C levers are
-   * `selectiveBm25`, `rm3Prf`, `timeBuckets`, `aspectCoverage`, `densePrf` and
-   * `trigraph`; the Tier D separation levers are `paths`, `setRisk`, `gbr`,
-   * `aspectMatrix` and `timelineChangePoints`.
+   * Wave 35 levers. The live Wave 35 4-tier snapshot ablation proved five of
+   * them regress by default (`selectiveBm25`, `rm3Prf`, `timeBuckets`,
+   * `timelineChangePoints`, `aspectCoverage`): pruning them lifted Tier D 5-core
+   * `91.41 → 92.36`, `musique_2wiki 0.908 → 0.925`, `longmemeval 0.907 → 0.924`,
+   * 3-hop `0.563 → 0.708`, `crossdoc 0.838 → 0.866` and the `D / C` separation
+   * `1.107× → 1.174×`. They are therefore **opt-in** now: absent (or `false`)
+   * leaves the lever off, `true` runs it. The pure helpers stay exported and
+   * tested.
+   *
+   * The proven Wave 35 winners stay default-ON with the Wave 35 contract
+   * (absent runs the lever as tuned, `false` disables it for one request):
+   * `densePrf`, `trigraph` (LinearRAG), `paths` (`enumerateFlowPaths` into the
+   * chain leg), `setRisk` (`R_G` repair), `gbr`, `aspectMatrix`.
+   *
+   * `aspectCoverage` gates both the off-domain `noveltyWeight: 0.12` on
+   * `selectNoisyOrFacetSet` and `selectAspectCoveredWithDedup`; the proven
+   * `DEFAULT_DEDUP_COSINE_THRESHOLD = 0.93` on `isGlobalQuery` is *not* gated by
+   * it and keeps running on the default path.
    */
   selectiveBm25?: boolean;
   rm3Prf?: boolean;
@@ -465,6 +478,32 @@ export interface RecallAblationFlags {
   gbr?: boolean;
   aspectMatrix?: boolean;
   timelineChangePoints?: boolean;
+  /**
+   * Wave 36 levers. Unlike the Wave 35 A/B/C levers above (which the live
+   * Wave 35 snapshot ablations proved regress by default and which are now
+   * opt-in), these are default-ON: absent runs the lever as tuned, `false`
+   * disables it for one request.
+   *
+   * - `bilingualAnchor` — the Tier A/B (`minCosine === undefined`) zero-model
+   *   DE↔EN cognate/anchor leg. It never runs on Tier C/D, so the D/C ratio is
+   *   structurally untouched.
+   * - `residualHop` — EviReform residual-query planning + one-step shared-entity
+   *   propagation inside Heavy rounds 2+.
+   * - `anchorBinding` — GroundRAG typed anchor binding and the zero-LLM surface
+   *   containment repair inside Heavy rounds 2+.
+   * - `coverageWindow` — SetR/GroundRAG submodular coverage-aware 5-slot
+   *   completion (rank 0 pinned, verified deep hops promoted).
+   * - `comparativeFairness` — per-arm max-min (leximin) window for
+   *   `comparative_dual`.
+   * - `predicateScan` — GlobalRAG on-topic facet/theme cluster coverage for
+   *   `global_synthesis`.
+   */
+  bilingualAnchor?: boolean;
+  residualHop?: boolean;
+  anchorBinding?: boolean;
+  coverageWindow?: boolean;
+  comparativeFairness?: boolean;
+  predicateScan?: boolean;
 }
 
 export interface RecallRequest {
