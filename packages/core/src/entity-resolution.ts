@@ -652,7 +652,7 @@ const IDENTITY_ALNUM = /[^a-z0-9]+/g;
  * Canonical identity token.
  *
  * The overwhelming majority of identity values (`acme.example`,
- * `holdings-42`, `rene@qwellcode.de`) are already lowercase ASCII, so they take
+ * `holdings-42`, `alice@example.org`) are already lowercase ASCII, so they take
  * a four-regex path instead of `normalizeValueText`'s NFKC + NFKD + homoglyph
  * fold. That keeps the O(existing) index build cheap while never merging two
  * *different* values: non-ASCII input still goes through the full canonical

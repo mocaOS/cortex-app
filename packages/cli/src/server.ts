@@ -1011,7 +1011,7 @@ function fenceRecallItems(items: readonly RecallItem[]): string {
  *   boundary: `gitlab://org/repo-a` matches the repo itself and
  *   `gitlab://org/repo-a/CHANGELOG.md`, but never `gitlab://org/repo-ab/…`.
  * - A bare path (`org/repo`) matches on a path-segment boundary, so
- *   `tixu/tixu-agent` never matches `tixu/tixu-agent-old`.
+ *   `acme/agent-repo` never matches `acme/agent-repo-old`.
  *
  * Beliefs match through their citations: a belief is only as attributable as
  * the evidence under it, and an uncited belief cannot prove its source.
