@@ -11,6 +11,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 import {
+  ALL_SCOPES_WILDCARD,
   CortexEngine,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
@@ -102,8 +103,10 @@ import {
   type PagePatchInput,
   type ProfileOptions,
   type RecallInput,
+  type ReadScopeResolution,
   type RecordInput,
   type ReembedScopeOptions,
+  resolveReadScopes,
   type WatchInput,
 } from "./types.ts";
 import { CortexProfileFacade } from "./facade.ts";
@@ -190,8 +193,11 @@ export class LocalCortexClient implements CortexClientInterface {
   readonly engine: CortexEngine;
   readonly identity: PrincipalKeypair;
   readonly identityPath?: string;
+  /** Single-scope default (pinned scope, else `scope:private`). */
   readonly defaultScopeId: string;
 
+  private readonly pinnedScopeId?: string;
+  private readonly defaultWriteScopeId: string;
   private readonly dbPath: string;
   private readonly markdownDir: string;
   private closed = false;
@@ -218,7 +224,17 @@ export class LocalCortexClient implements CortexClientInterface {
         this.engine.registerPrincipal(principal);
       }
     }
-    this.defaultScopeId = options.scopeId ?? DEFAULT_PRIVATE_SCOPE_ID;
+    // A pin is an explicitly requested concrete scope. `"*"` is a read target,
+    // never a client default, so it does not pin the client.
+    const requestedScope = options.scopeId?.trim();
+    this.pinnedScopeId =
+      requestedScope !== undefined &&
+      requestedScope.length > 0 &&
+      requestedScope !== ALL_SCOPES_WILDCARD
+        ? requestedScope
+        : undefined;
+    this.defaultScopeId = this.pinnedScopeId ?? DEFAULT_PRIVATE_SCOPE_ID;
+    this.defaultWriteScopeId = this.defaultScopeId;
     this.markdownDir = options.markdownDir ?? DEFAULT_MARKDOWN_DIR;
     this.dbPath = options.dbPath ?? ":memory:";
   }
@@ -262,34 +278,50 @@ export class LocalCortexClient implements CortexClientInterface {
 
   async record(input: RecordInput, signer?: PrincipalKeypair): Promise<EvidenceRecord> {
     return this.engine.recordEvidence(
-      { ...input, scopeId: input.scopeId ?? this.defaultScopeId },
+      { ...input, scopeId: this.writeScope(input.scopeId, "record") },
       this.signer(signer),
     );
   }
 
   async assert(input: AssertInput, signer?: PrincipalKeypair): Promise<BeliefRecord> {
     return this.engine.assertBelief(
-      { ...input, scopeId: input.scopeId ?? this.defaultScopeId },
+      { ...input, scopeId: this.writeScope(input.scopeId, "assert") },
       this.signer(signer),
     );
   }
 
   async recall(request: RecallInput): Promise<RecallResponse> {
+    const resolved = resolveReadScopes(
+      request.scopeId,
+      request.scopeIds,
+      this.pinnedScopeId,
+    );
+    if (resolved.kind === "single") {
+      return this.engine.recall({
+        ...request,
+        scopeId: resolved.scopeId,
+        scopeIds: undefined,
+      });
+    }
     return this.engine.recall({
       ...request,
-      scopeId: request.scopeId ?? this.defaultScopeId,
+      scopeId: undefined,
+      scopeIds: resolved.kind === "wildcard" ? ALL_SCOPES_WILDCARD : resolved.scopeIds,
     });
   }
 
   async forget(input: ForgetRequest, signer?: PrincipalKeypair): Promise<ForgetResult> {
     return this.engine.forget(
-      { ...input, scopeId: input.scopeId ?? this.defaultScopeId },
+      { ...input, scopeId: this.writeScope(input.scopeId, "forget") },
       this.signer(signer),
     );
   }
 
   async rebuild(scopeId?: string, signer?: PrincipalKeypair): Promise<RebuildResult> {
-    return this.engine.rebuildFromEvidence(scopeId, this.signer(signer));
+    return this.engine.rebuildFromEvidence(
+      this.writeScope(scopeId, "rebuild"),
+      this.signer(signer),
+    );
   }
 
   // ---- graph ----
@@ -300,8 +332,13 @@ export class LocalCortexClient implements CortexClientInterface {
 
   /** Fast core subgraph: highest-degree connected entities plus their real edges. */
   async graphCore(options: GraphCoreInput = {}): Promise<GraphCoreResult> {
-    const { scope, ...rest } = options;
-    return this.engine.graphCore(scope ?? this.defaultScopeId, rest);
+    const { scope, scopeIds, ...rest } = options;
+    const resolved = resolveReadScopes(scope, scopeIds, this.pinnedScopeId);
+    return this.readAcross(
+      resolved,
+      (scopeId) => this.engine.graphCore(scopeId, rest),
+      (targets) => this.engine.graphCoreAcrossScopes(targets, rest),
+    );
   }
 
   /** One-hop expansion around an entity id or name, with cross-edges and documents. */
@@ -312,8 +349,13 @@ export class LocalCortexClient implements CortexClientInterface {
 
   /** Indexed entity lookup with neighbours and diverse evidence passages. */
   async lookupEntity(query: string, options: LookupEntityOptions = {}): Promise<EntityLookupResult> {
-    const { scope, ...rest } = options;
-    return this.engine.lookupEntity(scope ?? this.defaultScopeId, query, rest);
+    const { scope, scopeIds, ...rest } = options;
+    const resolved = resolveReadScopes(scope, scopeIds, this.pinnedScopeId);
+    return this.readAcross(
+      resolved,
+      (scopeId) => this.engine.lookupEntity(scopeId, query, rest),
+      (targets) => this.engine.lookupEntityAcrossScopes(targets, query, rest),
+    );
   }
 
   /** Search detected thematic communities by label or member name. */
@@ -321,16 +363,26 @@ export class LocalCortexClient implements CortexClientInterface {
     query: string,
     options: CommunitySearchOptions = {},
   ): Promise<CommunitySearchResult> {
-    const { scope, limit } = options;
-    return this.engine.searchCommunities(scope ?? this.defaultScopeId, query, limit);
+    const { scope, scopeIds, limit } = options;
+    const resolved = resolveReadScopes(scope, scopeIds, this.pinnedScopeId);
+    return this.readAcross(
+      resolved,
+      (scopeId) => this.engine.searchCommunities(scopeId, query, limit),
+      (targets) => this.engine.searchCommunitiesAcrossScopes(targets, query, limit),
+    );
   }
 
   // ---- documents ----
 
   /** Paginated list of distinct active source documents (one row per source). */
   async listDocuments(options: ListDocumentsOptions = {}): Promise<ScopeDocumentsResult> {
-    const { scope, ...rest } = options;
-    return this.engine.listDocuments(scope ?? this.defaultScopeId, rest);
+    const { scope, scopeIds, ...rest } = options;
+    const resolved = resolveReadScopes(scope, scopeIds, this.pinnedScopeId);
+    return this.readAcross(
+      resolved,
+      (scopeId) => this.engine.listDocuments(scopeId, rest),
+      (targets) => this.engine.listDocumentsAcrossScopes(targets, rest),
+    );
   }
 
   /** Retract every active chunk of one document through the normal forget cascade. */
@@ -340,7 +392,7 @@ export class LocalCortexClient implements CortexClientInterface {
   ): Promise<ForgetBySourceResult> {
     const { scope, reason } = options;
     return this.engine.forgetBySourcePrefix(
-      scope ?? this.defaultScopeId,
+      this.writeScope(scope, "deleteDocument"),
       sourceUri,
       this.identity,
       reason !== undefined ? { reason } : {},
@@ -387,7 +439,7 @@ export class LocalCortexClient implements CortexClientInterface {
     }
     return resolveScopeConflict(this.engine, curator ?? this.identity, {
       ...input,
-      scopeId: input.scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(input.scopeId, "resolveConflict"),
     });
   }
 
@@ -403,7 +455,7 @@ export class LocalCortexClient implements CortexClientInterface {
     const { scopeId, ...rest } = options;
     return pruneExpiredRecords(this.engine, this.identity, {
       ...rest,
-      scopeId: scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(scopeId, "pruneExpired"),
     });
   }
 
@@ -421,7 +473,7 @@ export class LocalCortexClient implements CortexClientInterface {
     return reembedScopeVectors({
       gateway: this.engine.writeGateway,
       embedder: this.engine.embedder,
-      scopeId: scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(scopeId, "reembedScope"),
       resolveEvidenceContent: (id, raw) => raw ?? this.engine.getEvidence(id)?.content ?? null,
       ...(concurrency !== undefined ? { concurrency } : {}),
       ...(batchSize !== undefined ? { batchSize } : {}),
@@ -448,7 +500,11 @@ export class LocalCortexClient implements CortexClientInterface {
     patch: UpdateScopeInput,
     signer?: PrincipalKeypair,
   ): Promise<ScopeRecord> {
-    return this.engine.updateScope(scopeId, patch, this.signer(signer));
+    return this.engine.updateScope(
+      this.writeScope(scopeId, "updateScope"),
+      patch,
+      this.signer(signer),
+    );
   }
 
   // ---- knowledge pages & skill compiler ----
@@ -463,7 +519,7 @@ export class LocalCortexClient implements CortexClientInterface {
     const { scopeId, ...rest } = input;
     const page = await createKnowledgePage(this.engine, this.identity, {
       ...rest,
-      scopeId: scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(scopeId, "createPage"),
     });
     return { page, markdown: renderKnowledgePageMarkdown(page) };
   }
@@ -485,7 +541,7 @@ export class LocalCortexClient implements CortexClientInterface {
     const page = await applyPageDelta(
       this.engine,
       this.identity,
-      input.scopeId ?? this.defaultScopeId,
+      this.writeScope(input.scopeId, "patchPage"),
       slug,
       input.ops,
       input.reason !== undefined ? { reason: input.reason } : {},
@@ -508,7 +564,7 @@ export class LocalCortexClient implements CortexClientInterface {
 
   async createWatch(input: WatchInput, signer?: PrincipalKeypair): Promise<WatchRecord> {
     return this.engine.createWatch(
-      { ...input, scopeId: input.scopeId ?? this.defaultScopeId },
+      { ...input, scopeId: this.writeScope(input.scopeId, "createWatch") },
       this.signer(signer),
     );
   }
@@ -566,7 +622,7 @@ export class LocalCortexClient implements CortexClientInterface {
     signer?: PrincipalKeypair,
   ): Promise<IntentRecord> {
     return this.engine.createIntent(
-      { ...input, scopeId: input.scopeId ?? this.defaultScopeId },
+      { ...input, scopeId: this.writeScope(input.scopeId, "createIntent") },
       this.signer(signer),
     );
   }
@@ -580,7 +636,7 @@ export class LocalCortexClient implements CortexClientInterface {
     signer?: PrincipalKeypair,
   ): Promise<HandoffRecord> {
     return this.engine.createHandoff(
-      { ...input, scopeId: input.scopeId ?? this.defaultScopeId },
+      { ...input, scopeId: this.writeScope(input.scopeId, "createHandoff") },
       this.signer(signer),
     );
   }
@@ -596,7 +652,7 @@ export class LocalCortexClient implements CortexClientInterface {
     signer?: PrincipalKeypair,
   ): Promise<WorkOrder> {
     return this.engine.createWorkOrder(
-      { ...input, scopeId: input.scopeId ?? this.defaultScopeId },
+      { ...input, scopeId: this.writeScope(input.scopeId, "createWorkOrder") },
       this.signer(signer),
     );
   }
@@ -666,7 +722,7 @@ export class LocalCortexClient implements CortexClientInterface {
   ): Promise<V1ImportSummary> {
     return this.engine.importV1Library(
       pathOrZip,
-      scopeId ?? this.defaultScopeId,
+      this.writeScope(scopeId, "importV1"),
       this.identity,
       options,
     );
@@ -680,6 +736,43 @@ export class LocalCortexClient implements CortexClientInterface {
 
   private signer(signer?: PrincipalKeypair): PrincipalKeypair {
     return signer ?? this.identity;
+  }
+
+  /**
+   * Run a multi-scope read: a concrete single scope (explicit or pinned) takes
+   * the byte-identical single-scope path, `"*"` expands to every scope in the
+   * store, and an explicit list runs the federated `*AcrossScopes` reader.
+   *
+   * A wildcard that resolves to exactly one existing scope also takes the
+   * single-scope path, so a single-scope store stays byte-identical.
+   */
+  private readAcross<T>(
+    resolved: ReadScopeResolution,
+    single: (scopeId: string) => T,
+    across: (scopeIds: readonly string[]) => T,
+  ): T {
+    if (resolved.kind === "single") return single(resolved.scopeId);
+    if (resolved.kind === "multi") return across(resolved.scopeIds);
+    const targets = this.engine.listScopes().map((scope) => scope.id);
+    if (targets.length === 1) return single(targets[0] as string);
+    return across(targets);
+  }
+
+  /**
+   * Resolve a write target: strictly one concrete scope, defaulting to the
+   * pinned scope (or `scope:private`). `"*"` is a read wildcard, never a write
+   * target, and is rejected locally before anything reaches the engine.
+   */
+  private writeScope(scopeId: string | undefined, operation: string): string {
+    const resolved = scopeId ?? this.defaultWriteScopeId;
+    if (resolved.trim() === ALL_SCOPES_WILDCARD) {
+      throw new CortexError(
+        "invalid_request",
+        `${operation}() is a write and cannot target scope "*"`,
+        { scopeId: resolved },
+      );
+    }
+    return resolved;
   }
 }
 
