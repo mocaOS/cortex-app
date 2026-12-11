@@ -73,7 +73,7 @@ export const CLIENT_GRAPH_BUILD = `
       strip.appendChild(stat);
     });
     host.appendChild(strip);
-    host.appendChild(kv([['SCOPE', scopeValue()], ['COUNTED', 'NET ROWS THIS BUILD']]));
+    host.appendChild(kv([['SCOPE', scopeLabel(writeScopeValue())], ['COUNTED', 'NET ROWS THIS BUILD']]));
     var note = el('p', 'small muted');
     note.textContent = 'REPEAT IS SAFE — ONLY MISSING ROWS ARE INSERTED; A SMALLER HEAD PRUNES THE REST.';
     host.appendChild(note);

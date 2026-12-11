@@ -158,12 +158,12 @@ export const CLIENT_CORE = `
   }
 
   /**
-   * A write target for one specific picker (upload / Git). The active scope
-   * wins while it is concrete; under All scopes the picker decides.
+   * A write target for one specific picker (upload / Git). An explicitly
+   * selected concrete value in that visible picker always wins; otherwise we
+   * fall back to the shared write-scope resolution (active concrete scope,
+   * then the shared picker, then the configured/first concrete scope).
    */
   function writeTargetScope(inputId) {
-    var active = concreteScope(scopeValue());
-    if (active) return active;
     var node = inputId ? $(inputId) : null;
     var picked = concreteScope(node && node.value);
     if (picked) return picked;
@@ -226,6 +226,16 @@ export const CLIENT_CORE = `
           if (other) other.value = value;
         });
       });
+    });
+  }
+
+  /** Point every target picker at one concrete scope (top-bar switch). */
+  function setTargetScopes(scope) {
+    var value = concreteScope(scope);
+    if (!value) return;
+    scopeTargetInputIds().forEach(function (inputId) {
+      var node = $(inputId);
+      if (node) node.value = value;
     });
   }
 
@@ -1097,7 +1107,9 @@ export const CLIENT_CORE = `
   function bindScope() {
     var input = $('scope-input');
     if (input) {
-      var initial = input.value || cfg.defaultScope || 'scope:private';
+      // A pinned defaultScope must beat the browser's first-option ("*")
+      // selection, so resolve the initial value before reading input.value.
+      var initial = cfg.defaultScope || '*';
       input.value = initial;
       state.scope = scopeValue();
       refreshScopeIndicator();
@@ -1107,6 +1119,7 @@ export const CLIENT_CORE = `
         loadScopes();
         refreshScopeIndicator();
         refreshTargetScopes();
+        setTargetScopes(state.scope);
         if (typeof resetRecallScopeSubset === 'function') resetRecallScopeSubset();
         activateView(state.view);
         if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
@@ -1122,7 +1135,11 @@ export const CLIENT_CORE = `
   function createScope() {
     var nameInput = document.querySelector('[id="scope-name-input"]');
     var raw = nameInput ? String(nameInput.value || '').trim() : '';
-    var name = raw || String(state.scope || 'scope:private').replace(/^scope:/, '') + ' copy';
+    var currentScope = scopeValue();
+    var fallbackName = isAllScopes(currentScope)
+      ? 'new'
+      : String(currentScope).replace(/^scope:/, '') + ' copy';
+    var name = raw || fallbackName;
     var id = name.indexOf('scope:') === 0 ? name : 'scope:' + name;
     settle('/v1/scopes', { method: 'POST', body: { id: id, name: name, kind: 'private' } }).then(function (result) {
       if (!result.ok) {
@@ -1137,6 +1154,7 @@ export const CLIENT_CORE = `
       refreshScopeIndicator();
       loadScopes();
       refreshTargetScopes();
+      setTargetScopes(id);
     });
   }
 

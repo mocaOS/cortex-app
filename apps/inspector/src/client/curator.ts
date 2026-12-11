@@ -205,9 +205,9 @@ export const CLIENT_CURATOR = `
     var host = $('curator-groups');
     if (!host) return;
     clear(host);
-    host.appendChild(loading('LOADING CURATOR QUEUE · ' + scopeValue()));
+    var scope = writeScopeValue();
+    host.appendChild(loading('LOADING CURATOR QUEUE · ' + scopeLabel(scope)));
     loadConflicts();
-    var scope = scopeValue();
     request('/v1/curator/pending').then(function (data) {
       renderCuratorGroups(curatedGroups(beliefsFromPayload(data)), 'SOURCE · GET /v1/curator/pending · all scopes');
     }).catch(function (error) {
@@ -255,17 +255,19 @@ export const CLIENT_CURATOR = `
     var note = $('conflicts-note');
     if (!host) return Promise.resolve();
     clear(host);
-    host.appendChild(loading('LOADING OPEN CONFLICTS · ' + scopeValue()));
+    var scope = writeScopeValue();
+    var label = scopeLabel(scope);
+    host.appendChild(loading('LOADING OPEN CONFLICTS · ' + label));
     if (note) {
       note.textContent = '';
       note.hidden = true;
       note.setAttribute('hidden', 'hidden');
     }
-    return settle('/v1/conflicts?scope=' + enc(scopeValue())).then(function (result) {
+    return settle('/v1/conflicts?scope=' + enc(scope)).then(function (result) {
       clear(host);
       if (!result.ok) {
         if (note) {
-          note.textContent = 'Open conflicts could not be read for ' + scopeValue() + '.';
+          note.textContent = 'Open conflicts could not be read for ' + label + '.';
           note.hidden = false;
           note.removeAttribute('hidden');
           note.setAttribute('data-state', 'error');
@@ -278,7 +280,7 @@ export const CLIENT_CURATOR = `
       if (!Array.isArray(groups)) groups = [];
       renderConflictReceipts(host);
       var summary = el('div', 'stats-strip');
-      [['OPEN CONFLICTS', groups.length], ['SCOPE', scopeValue()], ['ACTION MODEL', 'SIGNED ACT']].forEach(function (row) {
+      [['OPEN CONFLICTS', groups.length], ['SCOPE', label], ['ACTION MODEL', 'SIGNED ACT']].forEach(function (row) {
         var stat = el('div', 'stat');
         stat.appendChild(el('div', 'stat__label', row[0]));
         stat.appendChild(el('div', 'stat__value', row[1]));
@@ -286,10 +288,10 @@ export const CLIENT_CURATOR = `
       });
       host.appendChild(summary);
       if (!groups.length) {
-        host.appendChild(el('div', 'empty', 'NO OPEN CONTRADICTIONS IN ' + scopeValue().toUpperCase()));
+        host.appendChild(el('div', 'empty', 'NO OPEN CONTRADICTIONS IN ' + label.toUpperCase()));
         return;
       }
-      if (note) note.textContent = 'SOURCE · GET /v1/conflicts?scope=' + scopeValue() + ' · resolution is signed into the audit chain';
+      if (note) note.textContent = 'SOURCE · GET /v1/conflicts?scope=' + label + ' · resolution is signed into the audit chain';
       if (note) {
         note.hidden = false;
         note.removeAttribute('hidden');
@@ -342,7 +344,7 @@ export const CLIENT_CURATOR = `
     var left = el('div');
     left.appendChild(el('h2', 'view__title', group.claimKey || 'claim'));
     var candidates = group.candidates || [];
-    left.appendChild(el('p', 'small muted', candidates.length + ' competing sides · detected ' + formatTime(group.detectedAt) + ' · scope ' + (group.scopeId || scopeValue())));
+    left.appendChild(el('p', 'small muted', candidates.length + ' competing sides · detected ' + formatTime(group.detectedAt) + ' · scope ' + (group.scopeId || scopeLabel(writeScopeValue()))));
     head.appendChild(left);
     var flags = el('div', 'actions');
     flags.appendChild(el('span', 'badge', 'OPEN CONTRADICTION'));
@@ -392,7 +394,7 @@ export const CLIENT_CURATOR = `
       confirmLabel: isWinner ? 'ACCEPT THIS SIDE' : 'RETRACT BOTH',
       onConfirm: function (reason) {
         var payload = {
-          scopeId: writeScopeValue(),
+          scopeId: group.scopeId || writeScopeValue(),
           claimKey: group.claimKey,
           action: action,
           reason: reason
@@ -426,7 +428,7 @@ export const CLIENT_CURATOR = `
           state.conflictReceipts.unshift({
             claimKey: String(resolved.claimKey || group.claimKey || ''),
             action: String(resolved.action || action),
-            scopeId: String(resolved.scopeId || writeScopeValue()),
+            scopeId: String(resolved.scopeId || group.scopeId || writeScopeValue()),
             winnerBeliefId: resolved.winnerBeliefId ? String(resolved.winnerBeliefId) : '',
             approvedBeliefId: resolved.approvedBeliefId ? String(resolved.approvedBeliefId) : '',
             retractedBeliefIds: Array.isArray(resolved.retractedBeliefIds) ? resolved.retractedBeliefIds : [],
@@ -486,7 +488,7 @@ export const CLIENT_CURATOR = `
       confirmLabel: 'APPROVE',
       onConfirm: function () {
         request('/v1/approve', {
-          body: { scope: writeScopeValue(), beliefId: belief.id, payloadHash: belief.payloadHash },
+          body: { scope: belief.scopeId || belief.scope_id || writeScopeValue(), beliefId: belief.id, payloadHash: belief.payloadHash },
           curator: true
         }).then(function (data) {
           var approved = data && data.approvedBy ? data.approvedBy : 'curator';
@@ -517,7 +519,7 @@ export const CLIENT_CURATOR = `
       requireReason: true,
       confirmLabel: 'RETRACT',
       onConfirm: function (reason) {
-        request('/v1/forget', { body: { scope: writeScopeValue(), beliefId: belief.id, reason: reason } }).then(function (data) {
+        request('/v1/forget', { body: { scope: belief.scopeId || belief.scope_id || writeScopeValue(), beliefId: belief.id, reason: reason } }).then(function (data) {
           var retracted = data.retracted_belief_ids || data.retractedBeliefIds || [];
           var tombstones = data.tombstone_ids || data.tombstoneIds || [];
           if (typeof governanceRememberTombstones === 'function') governanceRememberTombstones(tombstones);

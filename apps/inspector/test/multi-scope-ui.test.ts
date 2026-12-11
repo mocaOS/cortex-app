@@ -10,9 +10,13 @@
 import { describe, expect, test } from "bun:test";
 
 import { INSPECTOR_CLIENT_JS } from "../src/client/index.ts";
+import { CLIENT_AUDIT } from "../src/client/audit.ts";
 import { CLIENT_CORE } from "../src/client/core.ts";
+import { CLIENT_CURATOR } from "../src/client/curator.ts";
 import { CLIENT_DOCUMENTS } from "../src/client/documents.ts";
+import { CLIENT_GOVERNANCE } from "../src/client/governance.ts";
 import { CLIENT_GRAPH } from "../src/client/graph.ts";
+import { CLIENT_PROVENANCE } from "../src/client/provenance.ts";
 import { CLIENT_RECALL } from "../src/client/recall.ts";
 import { inspectorContentSecurityPolicy, renderInspectorHtml } from "../src/index.ts";
 
@@ -348,7 +352,8 @@ async function flush(rounds = 6): Promise<void> {
 describe("multi-scope /ui surface", () => {
   test("always offers All scopes and the multi-scope controls", () => {
     const html = renderInspectorHtml({ nonce: "nonce-ms-ui" });
-    expect(html).toContain('<option value="*">All scopes</option>');
+    expect(html).toContain('<option value="*"');
+    expect(html).toContain(">All scopes</option>");
     expect(html).toContain('id="scope-indicator"');
     expect(html).toContain('id="recall-scope-chips"');
     expect(html).toContain('id="write-scope-input"');
@@ -356,7 +361,18 @@ describe("multi-scope /ui surface", () => {
     expect(html).toContain('id="git-target-scope"');
     expect(html).toContain('id="gh-create-scope"');
     expect(html).toContain('id="gh-create-scope-btn"');
-    expect(html).toContain("+ Create new scope for this repo");
+    expect(html).toContain("Auto-create scope on connect");
+    expect(html).toContain("Create scope now");
+  });
+
+  test("marks the pinned default scope selected in the active-scope select", () => {
+    const pinned = renderInspectorHtml({ nonce: "nonce-ms-pinned-selected", defaultScope: "scope:private" });
+    expect(pinned).toContain('<option value="scope:private" selected>scope:private</option>');
+    expect(pinned).toContain('<option value="*">All scopes</option>');
+    expect(pinned).not.toContain('<option value="*" selected>');
+
+    const all = renderInspectorHtml({ nonce: "nonce-ms-all-selected" });
+    expect(all).toContain('<option value="*" selected>All scopes</option>');
   });
 
   test("stays calm, monochrome and free of internal wave jargon", () => {
@@ -781,5 +797,233 @@ describe("Git repo one-click scope creation", () => {
     const gitIndex = calls.findIndex((call) => call.method === "POST" && call.url === "/v1/sources/git");
     expect(scopeIndex).toBeGreaterThanOrEqual(0);
     expect(gitIndex).toBeGreaterThan(scopeIndex);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. Strict single-scope routes in All scopes mode
+// ---------------------------------------------------------------------------
+
+function addStatusDom(dom: FakeDocument): void {
+  dom.add("toast", { className: "" });
+  dom.add("status-pill");
+  dom.add("status-label");
+  dom.add("connection-status");
+  dom.add("connection-text");
+  dom.add("offline-banner");
+}
+
+function addConfirmDom(dom: FakeDocument): void {
+  dom.add("confirm-dialog");
+  dom.add("confirm-title");
+  dom.add("confirm-eyebrow");
+  dom.add("confirm-body");
+  dom.add("confirm-ok");
+  dom.add("confirm-cancel");
+  dom.add("confirm-reason-label");
+  dom.add("confirm-reason-wrap");
+  dom.add("confirm-reason", { value: "because" });
+}
+
+const emptyFetch = makeFetch(() => jsonResponse({})).fetchImpl;
+
+describe("All scopes never reaches strictly single-scope routes", () => {
+  test("provenance why prefers the node scope and never sends scope=*", async () => {
+    const dom = new FakeDocument();
+    dom.add("scope-input", { value: "*" });
+    addStatusDom(dom);
+    const { fetchImpl, calls } = makeFetch(() => jsonResponse({ why: null }));
+    const api = evalClient<{ loadWhy: (node: unknown, host: FakeNode) => void }>(
+      dom,
+      fetchImpl,
+      [CLIENT_PROVENANCE],
+      ["loadWhy"],
+    );
+
+    api.loadWhy({ id: "bl_1", scopeId: "scope:repo-a" }, dom.createElement("div"));
+    await flush(3);
+    api.loadWhy({ id: "bl_2" }, dom.createElement("div"));
+    await flush(3);
+
+    const why = calls.filter((call) => call.url.includes("/v1/graph?"));
+    expect(why.length).toBe(2);
+    expect(why[0]?.url).toContain("scope=scope%3Arepo-a");
+    expect(why[1]?.url).toContain("scope=scope%3Aprivate");
+    for (const call of why) expect(call.url).not.toContain("scope=*");
+  });
+
+  test("sync export and webhooks use a concrete target and omit the wildcard", async () => {
+    const dom = new FakeDocument();
+    dom.add("scope-input", { value: "*" });
+    dom.add("sync-export-result");
+    dom.add("sync-since", { value: "0" });
+    dom.add("webhooks-list");
+    dom.add("webhooks-note");
+    addStatusDom(dom);
+    const { fetchImpl, calls } = makeFetch((url) => {
+      if (url.includes("/v1/sync/export")) return jsonResponse({ evidence: [], beliefs: [], tombstones: [] });
+      if (url === "/v1/webhooks") return jsonResponse({ webhooks: [] });
+      return jsonResponse({});
+    });
+
+    const audit = evalClient<{ previewSync: () => void }>(dom, fetchImpl, [CLIENT_AUDIT], ["previewSync"]);
+    audit.previewSync();
+    await flush(4);
+
+    const gov = evalClient<{ governanceLoadWebhooks: () => Promise<unknown> }>(
+      dom,
+      fetchImpl,
+      [CLIENT_GOVERNANCE],
+      ["governanceLoadWebhooks"],
+    );
+    await gov.governanceLoadWebhooks();
+    await flush(3);
+
+    const exportCall = calls.find((call) => call.url.includes("/v1/sync/export"));
+    expect(exportCall?.url).toContain("scope=scope%3Aprivate");
+    expect(exportCall?.url).not.toContain("scope=*");
+
+    const webhookCall = calls.find((call) => call.url === "/v1/webhooks");
+    expect(webhookCall).toBeDefined();
+    expect(webhookCall?.url).not.toContain("scope=*");
+    expect(calls.some((call) => call.url.includes("/v1/webhooks?scope="))).toBe(false);
+  });
+
+  test("conflicts and the curator graph fallback use writeScopeValue", async () => {
+    const dom = new FakeDocument();
+    dom.add("scope-input", { value: "*" });
+    dom.add("conflicts-list");
+    dom.add("conflicts-note");
+    dom.add("curator-groups");
+    addStatusDom(dom);
+    const { fetchImpl, calls } = makeFetch((url) => {
+      if (url === "/v1/curator/pending") {
+        return Promise.resolve({ ok: false, status: 404, text: async () => JSON.stringify({ error: "missing" }) });
+      }
+      if (url.includes("/v1/conflicts?")) return jsonResponse({ conflicts: [] });
+      if (url.includes("/v1/recall")) return jsonResponse({ items: [] });
+      if (url.includes("/v1/graph?")) return jsonResponse({ contested: [] });
+      return jsonResponse({});
+    });
+
+    const api = evalClient<{ loadConflicts: () => Promise<unknown>; loadCurator: () => void }>(
+      dom,
+      fetchImpl,
+      [CLIENT_CURATOR],
+      ["loadConflicts", "loadCurator"],
+    );
+    await api.loadConflicts();
+    api.loadCurator();
+    await flush(12);
+
+    const conflictCalls = calls.filter((call) => call.url.includes("/v1/conflicts?"));
+    expect(conflictCalls.length).toBeGreaterThanOrEqual(1);
+    for (const call of conflictCalls) {
+      expect(call.url).toContain("scope=scope%3Aprivate");
+      expect(call.url).not.toContain("scope=*");
+    }
+    const graphCall = calls.find((call) => call.url.includes("/v1/graph?"));
+    expect(graphCall?.url).toContain("scope=scope%3Aprivate");
+    expect(graphCall?.url).not.toContain("scope=*");
+  });
+
+  test("curator mutations target the item's own scope", async () => {
+    const dom = new FakeDocument();
+    dom.add("scope-input", { value: "*" });
+    dom.add("conflicts-list");
+    dom.add("conflicts-note");
+    dom.add("curator-groups");
+    addConfirmDom(dom);
+    addStatusDom(dom);
+    const { fetchImpl, calls } = makeFetch((url) => {
+      if (url === "/v1/curator/pending") return jsonResponse({ beliefs: [] });
+      if (url.includes("/v1/conflicts?")) return jsonResponse({ conflicts: [] });
+      if (url === "/v1/conflicts/resolve") return jsonResponse({ result: {} });
+      if (url === "/v1/approve") return jsonResponse({ approvedBy: "curator" });
+      if (url === "/v1/forget") return jsonResponse({ retracted_belief_ids: [] });
+      return jsonResponse({});
+    });
+
+    const api = evalClient<{
+      bindDialog: () => void;
+      resolveConflict: (group: unknown, action: string, winnerId: string) => void;
+      approveBelief: (belief: unknown) => void;
+      retractBeliefFromQueue: (belief: unknown) => void;
+    }>(dom, fetchImpl, [CLIENT_CURATOR], [
+      "bindDialog",
+      "resolveConflict",
+      "approveBelief",
+      "retractBeliefFromQueue",
+    ]);
+    api.bindDialog();
+    const confirmOk = dom.getElementById("confirm-ok") as FakeNode;
+    const reason = dom.getElementById("confirm-reason") as FakeNode;
+
+    api.resolveConflict(
+      { scopeId: "scope:repo-b", claimKey: "claim:orion", candidates: [], detectedAt: 0 },
+      "accept_winner",
+      "bl_1",
+    );
+    reason.value = "because";
+    confirmOk.click();
+    await flush(5);
+
+    api.approveBelief({ id: "bl_2", scopeId: "scope:repo-c", payloadHash: "hash", claimKey: "claim:x" });
+    reason.value = "because";
+    confirmOk.click();
+    await flush(5);
+
+    api.retractBeliefFromQueue({ id: "bl_3", scopeId: "scope:repo-d", claimKey: "claim:y" });
+    reason.value = "because";
+    confirmOk.click();
+    await flush(5);
+
+    const resolve = calls.find((call) => call.url === "/v1/conflicts/resolve");
+    expect(resolve?.body).toMatchObject({ scopeId: "scope:repo-b" });
+    const approve = calls.find((call) => call.url === "/v1/approve");
+    expect(approve?.body).toMatchObject({ scope: "scope:repo-c" });
+    const forget = calls.find((call) => call.url === "/v1/forget");
+    expect(forget?.body).toMatchObject({ scope: "scope:repo-d" });
+    for (const call of calls) expect(call.url).not.toContain("scope=*");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. Explicit target pickers and the pinned default
+// ---------------------------------------------------------------------------
+
+describe("write target precedence", () => {
+  test("an explicit upload/git target scope overrides a concrete top-bar scope", () => {
+    const dom = new FakeDocument();
+    dom.add("scope-input", { value: "scope:repo-a" });
+    dom.add("upload-target-scope", { value: "scope:repo-b" });
+    dom.add("git-target-scope", { value: "scope:repo-c" });
+    const api = evalClient<{ writeTargetScope: (id: string) => string }>(dom, emptyFetch, [], [
+      "writeTargetScope",
+    ]);
+
+    expect(api.writeTargetScope("upload-target-scope")).toBe("scope:repo-b");
+    expect(api.writeTargetScope("git-target-scope")).toBe("scope:repo-c");
+
+    (dom.getElementById("upload-target-scope") as FakeNode).value = "";
+    expect(api.writeTargetScope("upload-target-scope")).toBe("scope:repo-a");
+  });
+
+  test("createScope falls back to scope:new when All scopes is active", async () => {
+    const dom = new FakeDocument();
+    dom.add("scope-input", { value: "*" });
+    addStatusDom(dom);
+    const { fetchImpl, calls } = makeFetch((url) => {
+      if (url === "/v1/scopes") return jsonResponse({ scopes: [{ id: "scope:private" }] });
+      return jsonResponse({});
+    });
+    const api = evalClient<{ createScope: () => void }>(dom, fetchImpl, [], ["createScope"]);
+
+    api.createScope();
+    await flush(6);
+
+    const post = calls.find((call) => call.method === "POST" && call.url === "/v1/scopes");
+    expect(post?.body).toMatchObject({ id: "scope:new", kind: "private" });
+    expect(JSON.stringify(post?.body)).not.toContain("*");
   });
 });

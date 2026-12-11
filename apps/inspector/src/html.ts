@@ -134,6 +134,13 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     version: resolved.version,
   });
   const version = escapeHtml(resolved.version);
+  const defaultIsAll = resolved.defaultScope === "*";
+  const scopeOptions = [
+    `<option value="*"${defaultIsAll ? " selected" : ""}>All scopes</option>`,
+    defaultIsAll
+      ? ""
+      : `<option value="${escapeHtml(resolved.defaultScope)}" selected>${escapeHtml(resolved.defaultScope)}</option>`,
+  ].join("");
 
   return `<!doctype html>
 <html lang="en" data-surface="cortex-inspector">
@@ -396,9 +403,9 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
                 <label class="switch switch--sm">
                   <input id="gh-create-scope" type="checkbox" />
                   <span class="switch__track" aria-hidden="true"></span>
-                  <span class="switch__label">+ Create new scope for this repo</span>
+                  <span class="switch__label">Auto-create scope on connect</span>
                 </label>
-                <button class="btn btn--small" type="button" id="gh-create-scope-btn">+ Create new scope for this repo</button>
+                <button class="btn btn--small" type="button" id="gh-create-scope-btn">Create scope now</button>
               </div>
               <label class="field">
                 <span class="field__label">Glob filters</span>
@@ -731,8 +738,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       <label class="field">
         <span class="field__label">Scope</span>
         <select id="scope-input" class="input scope-select" aria-label="Active scope">
-          <option value="*">All scopes</option>
-          <option value="scope:private">scope:private</option>
+          ${scopeOptions}
         </select>
       </label>
       <label class="field">

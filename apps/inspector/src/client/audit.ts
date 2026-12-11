@@ -55,7 +55,7 @@ export const CLIENT_AUDIT = `
     host.appendChild(loading('EXPORTING SIGNED SYNC BUNDLE'));
     var sinceInput = $('sync-since');
     var since = Math.max(0, Math.trunc(Number((sinceInput && sinceInput.value) || 0) || 0));
-    var path = '/v1/sync/export?scope=' + enc(scopeValue()) + '&sinceSeq=' + since;
+    var path = '/v1/sync/export?scope=' + enc(writeScopeValue()) + '&sinceSeq=' + since;
     settle(path).then(function (result) {
       clear(host);
       if (!result.ok) {
@@ -173,7 +173,7 @@ export const CLIENT_AUDIT = `
     var submit = $('verify-btn');
     if (submit) submit.disabled = true;
     setStatus('busy', 'VERIFYING');
-    var scope = scopeValue();
+    var scope = writeScopeValue();
     Promise.all([
       settle('/v1/verify', { body: {} }),
       settle('/health'),
