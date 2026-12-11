@@ -104,6 +104,51 @@ when the operator really does share one store between the two.
 `hermes cortex status` prints the resolved transport plus
 `cli_fallback_permitted`, `cli_fallback_forced` and `url_is_loopback`.
 
+### Circuit breaker and HTTP-only ambient prefetch
+
+Every `CortexClient` carries its **own** HTTP circuit breaker (`closed →
+open → half_open`, monotonic backoff `30 s → 60 s → 120 s`, one `1.5 s`
+`GET /health` probe when the deadline passes) — never module-level state, so
+one agent's dead daemon never trips another's breaker on a multiplexed
+gateway.
+
+- An HTTP error answer (`status is not None`, any 4xx/5xx) proves the daemon
+  is reachable: it is surfaced unchanged and never trips the breaker.
+- A transport failure (connection refused, timeout) opens the breaker. While
+  it is open, ambient prefetch fails **fast** (`code="circuit_open"`, ~0 ms,
+  zero socket) and explicit tools/writes keep the existing loopback CLI
+  fallback (serialized, so a dead daemon cannot fork a storm of subprocesses).
+- Ambient `prefetch()` / `queue_prefetch()` are **HTTP-only**: they pass
+  `allow_cli=False` and `timeout_ceiling_s=2.0`, so a cold-start `cortex`
+  subprocess never eats Hermes's 8 s prefetch budget. `queue_prefetch` is
+  single-flight (max `1` in-flight per instance, `15 s` negative failure TTL,
+  guaranteed `finally` release); a down daemon spawns **0** threads.
+- `on_pre_compress(require_checkpoint=True)` still fails closed
+  (`BLOCKED_MISSING_PREREQUISITE`) when the daemon is down and the CLI is
+  disabled — the breaker never weakens the checkpoint gate.
+
+`recall_status()` (and `hermes cortex status --json`) expose the transport
+truth instead of only an empty prefetch string:
+
+```json
+{
+  "transport": "http",
+  "daemon_reachable": false,
+  "circuit_state": "open",
+  "circuit_open_until": "2026-12-11T12:00:30Z",
+  "circuit_retry_in_s": 27,
+  "last_error": "cortex unreachable at http://127.0.0.1:8787 …",
+  "last_error_code": "unreachable",
+  "last_recall_error": "…",
+  "last_write_error": "…",
+  "prefetch": {"cache_size": 2, "inflight": 0, "last_ms": 812.4, "failures": 1}
+}
+```
+
+Recall errors and background `sync_turn` write errors are reported in
+separate fields (`last_recall_error` / `last_write_error`), so a failed
+background write never clobbers a healthy recall status.
+
 ### Timeout precedence
 
 - `CORTEX_TIMEOUT_S` (or the sidecar `timeout_s`) **explicitly set** applies to

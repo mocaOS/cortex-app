@@ -1,0 +1,407 @@
+"""Circuit breaker, HTTP-only bounded prefetch and transport status (doc 21 §3).
+
+Stdlib ``unittest`` only. A live ``http.server`` (reused from
+``test_hermes_provider``) stands in for a reachable daemon; a closed loopback
+port stands in for a dead one. An executable fake ``cortex`` binary on PATH
+writes a marker file whenever it is spawned, so every test can prove exactly
+when the CLI fallback was (or was not) used.
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import socket
+import time
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+try:  # discovery from the tests directory (the frozen gate command)
+    from test_hermes_provider import ProviderTestBase  # type: ignore
+except ImportError:  # pragma: no cover - package-style import
+    from .test_hermes_provider import ProviderTestBase  # type: ignore
+
+client_module = importlib.import_module("hermes.client")
+plugin = importlib.import_module("hermes")
+
+CortexClient = client_module.CortexClient
+CortexConfig = client_module.CortexConfig
+CortexError = client_module.CortexError
+
+
+def _closed_port() -> int:
+    """A loopback port that is closed at call time (connection refused)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+    finally:
+        sock.close()
+
+
+class _DownDaemonBase(unittest.TestCase):
+    """A provider pointed at a closed port, with a fake CLI that leaves a trace."""
+
+    #: ``None`` leaves ``CORTEX_ALLOW_CLI`` unset (loopback fallback permitted);
+    #: ``"0"`` disables the CLI entirely.
+    allow_cli_env = None
+
+    _ENV_KEYS = (
+        "CORTEX_URL",
+        "CORTEX_SCOPE",
+        "CORTEX_TIMEOUT_S",
+        "CORTEX_CLI",
+        "CORTEX_ALLOW_CLI",
+        "CORTEX_API_KEY",
+    )
+
+    def setUp(self) -> None:
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / "hermes"
+        self.home.mkdir(parents=True)
+        self.url = f"http://127.0.0.1:{_closed_port()}"
+        self.marker = Path(self.tmp.name) / "cli-was-invoked"
+        self.cli = self._fake_cli()
+        (self.home / "cortex.json").write_text(
+            json.dumps({"url": self.url, "scope": "private", "cli": self.cli}),
+            encoding="utf-8",
+        )
+        self._saved = {key: os.environ.get(key) for key in self._ENV_KEYS}
+        os.environ.update(
+            {
+                "CORTEX_URL": self.url,
+                "CORTEX_SCOPE": "private",
+                "CORTEX_TIMEOUT_S": "0.5",
+                "CORTEX_CLI": self.cli,
+            }
+        )
+        os.environ.pop("CORTEX_API_KEY", None)
+        if self.allow_cli_env is None:
+            os.environ.pop("CORTEX_ALLOW_CLI", None)
+        else:
+            os.environ["CORTEX_ALLOW_CLI"] = self.allow_cli_env
+
+    def tearDown(self) -> None:
+        for key, value in self._saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def _fake_cli(self) -> str:
+        script = Path(self.tmp.name) / "fake-cortex"
+        script.write_text(
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            f': > "{self.marker}"\n'
+            "printf '{}'\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return str(script)
+
+    def provider(self):
+        instance = plugin.CortexMemoryProvider()
+        instance.initialize(
+            "sess-1",
+            hermes_home=str(self.home),
+            agent_context="primary",
+        )
+        return instance
+
+    @staticmethod
+    def _counting_client(provider):
+        """Wrap ``_http`` so a test can prove how many sockets were attempted."""
+        client = provider._bind_client()
+        attempts: list = []
+        real_http = client._http
+
+        def counting_http(method, path, body, timeout):
+            attempts.append((method, path))
+            return real_http(method, path, body, timeout)
+
+        client._http = counting_http  # type: ignore[assignment]
+        return client, attempts
+
+
+class TestAmbientPrefetchIsHttpOnly(_DownDaemonBase):
+    """Ambient prefetch never spawns the CLI and opens the breaker on failure."""
+
+    def test_prefetch_fails_without_spawning_cli_and_opens_the_breaker(self) -> None:
+        provider = self.provider()
+        client, attempts = self._counting_client(provider)
+
+        self.assertEqual("", provider.prefetch("when do releases train leave?"))
+        self.assertFalse(
+            self.marker.exists(),
+            "ambient prefetch must never spawn a cold-start CLI subprocess",
+        )
+        self.assertEqual(1, len(attempts))
+        self.assertEqual(("POST", client.ROUTE_RECALL), attempts[0])
+        self.assertTrue(client.is_circuit_open())
+
+        status = provider.recall_status()
+        self.assertEqual("open", status["circuit_state"])
+        self.assertIs(False, status["daemon_reachable"])
+        self.assertEqual("http", status["transport"])
+        self.assertEqual("unreachable", status["last_error_code"])
+        self.assertTrue(status["last_error"])
+        self.assertEqual(1, status["consecutive_failures"])
+        self.assertEqual(1, status["prefetch"]["failures"])
+        self.assertEqual(0, status["prefetch"]["inflight"])
+        self.assertTrue(status["circuit_open_until"].endswith("Z"))
+        self.assertGreaterEqual(status["circuit_retry_in_s"], 25)
+        self.assertLessEqual(status["circuit_retry_in_s"], 30)
+
+        # Second prefetch: negative cache hit — zero HTTP attempts, < 5 ms.
+        before = len(attempts)
+        started = time.monotonic()
+        self.assertEqual("", provider.prefetch("when do releases train leave?"))
+        elapsed = time.monotonic() - started
+        self.assertEqual(before, len(attempts), "a dead daemon was probed again")
+        self.assertLess(elapsed, 0.005)
+        self.assertFalse(self.marker.exists())
+
+    def test_explicit_recall_fails_fast_while_open(self) -> None:
+        provider = self.provider()
+        client, attempts = self._counting_client(provider)
+        provider.prefetch("when do releases train leave?")  # trips the breaker
+
+        before = len(attempts)
+        started = time.monotonic()
+        with self.assertRaises(CortexError) as caught:
+            client.recall("a different explicit question", allow_cli=False)
+        elapsed = time.monotonic() - started
+        error = caught.exception
+        self.assertEqual("circuit_open", error.code)
+        self.assertIsNone(error.status)
+        self.assertEqual("http", error.transport)
+        self.assertLess(elapsed, 0.005)
+        self.assertEqual(before, len(attempts), "the dead HTTP socket was hammered")
+        self.assertFalse(self.marker.exists())
+
+    def test_explicit_loopback_write_uses_the_serialized_cli_while_open(self) -> None:
+        provider = self.provider()
+        client, attempts = self._counting_client(provider)
+        provider.prefetch("when do releases train leave?")  # trips the breaker
+        self.assertEqual("open", client.circuit_status()["circuit_state"])
+        before = len(attempts)
+
+        # Explicit writes keep the loopback fallback; the CLI writes the marker.
+        response = client.record("an explicit durable note")
+        self.assertEqual({}, response)
+        self.assertTrue(self.marker.exists(), "the loopback CLI fallback was skipped")
+        self.assertEqual("cli", client.last_transport)
+        self.assertEqual(before, len(attempts), "the dead HTTP socket was retried")
+        status = client.circuit_status()
+        self.assertEqual("open", status["circuit_state"])
+        self.assertIs(False, status["daemon_reachable"])
+
+
+class TestCheckpointGateFailsClosed(_DownDaemonBase):
+    """The breaker never weakens the fail-closed checkpoint gate."""
+
+    allow_cli_env = "0"
+
+    def test_require_checkpoint_fails_closed_when_daemon_down_and_cli_disabled(self) -> None:
+        provider = self.provider()
+        messages = [{"role": "user", "content": "we must keep this transcript"}]
+        with self.assertRaises(RuntimeError) as caught:
+            provider.on_pre_compress(messages, require_checkpoint=True)
+        self.assertIn("BLOCKED_MISSING_PREREQUISITE", str(caught.exception))
+        self.assertFalse(self.marker.exists())
+        self.assertEqual("open", provider.recall_status()["circuit_state"])
+
+        # A second attempt hits the open breaker and still fails closed.
+        with self.assertRaises(RuntimeError) as caught:
+            provider.on_pre_compress(
+                [{"role": "user", "content": "a changed transcript"}],
+                require_checkpoint=True,
+            )
+        self.assertIn("BLOCKED_MISSING_PREREQUISITE", str(caught.exception))
+        self.assertFalse(self.marker.exists())
+
+    def test_explicit_call_raises_circuit_open_without_cli(self) -> None:
+        provider = self.provider()
+        client = provider._bind_client()
+        with self.assertRaises(CortexError) as first:
+            client.recall("release train")
+        self.assertEqual("unreachable", first.exception.code)
+        with self.assertRaises(CortexError) as second:
+            client.recall("release train")
+        self.assertEqual("circuit_open", second.exception.code)
+        self.assertFalse(self.marker.exists())
+
+
+class TestRecallAndWriteErrorsStaySeparated(_DownDaemonBase):
+    def test_recall_error_survives_a_background_write_error(self) -> None:
+        provider = self.provider()
+        self.assertEqual("", provider.prefetch("when do releases train leave?"))
+        status = provider.recall_status()
+        recall_error = status["last_recall_error"]
+        self.assertTrue(recall_error)
+        self.assertEqual("", status["last_write_error"])
+
+        provider._record_write_error(
+            CortexError("background write failed", code="unreachable")
+        )
+        status = provider.recall_status()
+        self.assertEqual("background write failed", status["last_write_error"])
+        self.assertEqual(recall_error, status["last_recall_error"])
+        self.assertEqual(recall_error, status["last_error"])
+        self.assertEqual("unreachable", status["last_error_code"])
+
+
+class TestHttpErrorsDoNotTripTheBreaker(ProviderTestBase):
+    def test_http_500_is_reachable_and_keeps_the_breaker_closed(self) -> None:
+        self.state.fail = True
+        client = CortexClient(
+            CortexConfig(url=self.url, timeout_s=0.5, allow_cli_fallback=False)
+        )
+        with self.assertRaises(CortexError) as caught:
+            client.recall("release train")
+        self.assertEqual(500, caught.exception.status)
+        status = client.circuit_status()
+        self.assertEqual("closed", status["circuit_state"])
+        self.assertIs(True, status["daemon_reachable"])
+        self.assertEqual(0, status["consecutive_failures"])
+        self.assertEqual("http", status["transport"])
+
+
+class TestBackoffAndHalfOpenProbe(ProviderTestBase):
+    def _client(self):
+        return CortexClient(
+            CortexConfig(url=self.url, timeout_s=0.5, allow_cli_fallback=False)
+        )
+
+    def test_backoff_progression_and_single_health_probe_recovery(self) -> None:
+        client = self._client()
+        client._record_transport_failure(
+            CortexError("boomboom", code="unreachable")
+        )
+        status = client.circuit_status()
+        self.assertEqual("open", status["circuit_state"])
+        self.assertIs(False, status["daemon_reachable"])
+        self.assertTrue(status["circuit_open_until"].endswith("Z"))
+        self.assertGreaterEqual(status["circuit_retry_in_s"], 25)
+        self.assertLessEqual(status["circuit_retry_in_s"], 30)
+
+        # Deadline passes: exactly ONE /health probe; a healthy daemon closes
+        # the breaker and the real write proceeds.
+        client._circuit_open_until = 0.0
+        client.record("recovered write")
+        self.assertEqual(1, len(self.state.ops("/health")))
+        self.assertEqual(1, len(self.state.ops("/v1/record")))
+        status = client.circuit_status()
+        self.assertEqual("closed", status["circuit_state"])
+        self.assertIs(True, status["daemon_reachable"])
+        self.assertEqual(0, status["consecutive_failures"])
+        self.assertEqual("", status["circuit_open_until"])
+        self.assertEqual(0, status["circuit_retry_in_s"])
+
+        # Daemon down again: the probe re-opens at 60 s, then 120 s, then caps.
+        self.state.fail = True
+        client._record_transport_failure(
+            CortexError("down again", code="unreachable")
+        )
+        expected_windows = ((59, 60), (119, 120), (119, 120))
+        for low, high in expected_windows:
+            before = len(self.state.ops("/health"))
+            client._circuit_open_until = 0.0
+            with self.assertRaises(CortexError) as caught:
+                client.record("write while down")
+            self.assertEqual("circuit_open", caught.exception.code)
+            self.assertEqual(
+                before + 1, len(self.state.ops("/health")), "expected one probe"
+            )
+            status = client.circuit_status()
+            self.assertEqual("open", status["circuit_state"])
+            self.assertIs(False, status["daemon_reachable"])
+            self.assertGreaterEqual(status["circuit_retry_in_s"], low)
+            self.assertLessEqual(status["circuit_retry_in_s"], high)
+
+        # Recovery: one healthy probe closes the breaker again.
+        self.state.fail = False
+        client._circuit_open_until = 0.0
+        client.record("final recovered write")
+        self.assertEqual("closed", client.circuit_status()["circuit_state"])
+
+    def test_open_breaker_reports_half_open_once_the_deadline_passes(self) -> None:
+        client = self._client()
+        client._record_transport_failure(CortexError("down", code="unreachable"))
+        self.assertTrue(client.is_circuit_open())
+        client._circuit_open_until = 0.0
+        self.assertFalse(client.is_circuit_open())
+        status = client.circuit_status()
+        self.assertEqual("half_open", status["circuit_state"])
+        self.assertEqual("", status["circuit_open_until"])
+        self.assertEqual(0, status["circuit_retry_in_s"])
+
+
+class TestSingleFlightQueuePrefetch(ProviderTestBase):
+    def _fake_spawn(self):
+        targets: list = []
+
+        class _Handle:
+            def start(self) -> None:
+                return None
+
+            def is_alive(self) -> bool:
+                return False
+
+            def join(self, timeout=None) -> None:
+                return None
+
+        def spawn(target, *, name=None):
+            targets.append((name, target))
+            return _Handle()
+
+        return spawn, targets
+
+    def _patch_spawn(self, spawn) -> None:
+        original = plugin.spawn_context_thread
+        plugin.spawn_context_thread = spawn
+        self.addCleanup(setattr, plugin, "spawn_context_thread", original)
+
+    def test_single_flight_and_guaranteed_release(self) -> None:
+        provider = self.provider()
+        spawn, targets = self._fake_spawn()
+        self._patch_spawn(spawn)
+
+        for index in range(5):
+            provider.queue_prefetch(f"release train question number {index}")
+
+        self.assertEqual(1, len(targets), "ambient recalls stacked past the limit")
+        self.assertEqual("cortex-prefetch", targets[0][0])
+        with provider._lock:
+            self.assertEqual(1, len(provider._prefetch_inflight))
+
+        # The in-flight warm fails: the key is released and negatively cached.
+        self.state.fail = True
+        _name, target = targets[0]
+        target()
+        key = provider._cache_key("release train question number 0", "")
+        with provider._lock:
+            self.assertEqual(set(), provider._prefetch_inflight)
+            self.assertIn(key, provider._prefetch_fail_until)
+        self.assertEqual(1, provider.recall_status()["prefetch"]["failures"])
+
+    def test_open_circuit_spawns_zero_threads(self) -> None:
+        provider = self.provider()
+        client = provider._bind_client()
+        client._circuit_state = "open"
+        client._circuit_open_until = time.monotonic() + 30.0
+
+        spawn, targets = self._fake_spawn()
+        self._patch_spawn(spawn)
+        provider.queue_prefetch("when do releases train leave?")
+        self.assertEqual(0, len(targets), "a doomed prefetch thread was spawned")
+        with provider._lock:
+            self.assertEqual(set(), provider._prefetch_inflight)
+
+
+if __name__ == "__main__":  # pragma: no cover - manual invocation
+    unittest.main()

@@ -46,6 +46,18 @@ read-only: skip automatic transcript writes) and ``"sync_turns": false``
 (retain automatic recall but stop writing turns). Both default to write-enabled
 so an untouched profile behaves exactly as before.
 
+Circuit breaker (doc 21 §3): each client instance keeps its own
+``closed | open | half_open`` state with a monotonic ``30 s → 60 s → 120 s``
+backoff and a single ``1.5 s`` ``GET /health`` probe when the deadline passes.
+An HTTP answer (``status is not None``) proves the daemon is reachable and never
+trips the breaker; a transport failure opens it. Ambient prefetch passes
+``allow_cli=False`` + ``timeout_ceiling_s`` so a dead daemon never spawns a
+cold-start CLI subprocess, while explicit loopback tools/writes keep the
+serialized CLI fallback. :meth:`CortexClient.circuit_status` reports the
+transport truth (``daemon_reachable``, ``circuit_state``,
+``circuit_open_until``, ``circuit_retry_in_s``, ``last_error``,
+``last_error_code``).
+
 Multi-scope reads (``cortex/multi-scope@1``, doc 20 §5)
 ======================================================
 
@@ -78,6 +90,8 @@ import json
 import os
 import shutil
 import subprocess
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -93,6 +107,8 @@ __all__ = [
     "CLIENT_VERSION",
     "ALL_SCOPES_WILDCARD",
     "LOOPBACK_HOSTS",
+    "CIRCUIT_BACKOFF_S",
+    "CIRCUIT_PROBE_TIMEOUT_S",
     "is_loopback_url",
     "format_tier_advice",
 ]
@@ -104,6 +120,15 @@ DEFAULT_SCOPE = "private"
 ALL_SCOPES_WILDCARD = "*"
 DEFAULT_TIMEOUT_S = 5.0
 MIN_TIMEOUT_S = 0.1
+
+#: Per-instance HTTP circuit breaker (doc 21 §3).
+#: Backoff steps after consecutive transport failures, in order; the last one
+#: repeats. All times are monotonic except ``_circuit_open_until_wall`` which
+#: exists only so ``circuit_status()`` can report an ISO-8601 deadline.
+CIRCUIT_BACKOFF_S = (30.0, 60.0, 120.0)
+#: A half-open probe uses the fast local ``GET /health``; 1.5 s is ample on
+#: loopback and keeps a flapping daemon from stalling a turn.
+CIRCUIT_PROBE_TIMEOUT_S = 1.5
 
 #: Hosts whose ``cortex`` CLI reads the *same* store as the HTTP server.
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"})
@@ -452,7 +477,195 @@ class CortexClient:
 
     def __init__(self, config: Optional[CortexConfig] = None, *, hermes_home: str = "") -> None:
         self._config = config or CortexConfig.resolve(hermes_home)
+        # Circuit-breaker state is strictly per instance (multiplexed gateways
+        # must never share a breaker). ``_circuit_lock`` guards the state
+        # machine; ``_cli_lock`` serialises the cold-start CLI subprocess so a
+        # failed daemon cannot fork one per caller.
+        self._circuit_lock = threading.Lock()
+        self._cli_lock = threading.Lock()
+        self._circuit_state = "closed"
+        self._consecutive_failures = 0
+        self._circuit_open_until = 0.0
+        self._circuit_open_until_wall = 0.0
+        self._circuit_probe_inflight = False
+        self._daemon_reachable: Optional[bool] = None
+        #: ``"http"``/``"cli"`` once a transport was attempted, ``""`` before.
+        self.last_transport = ""
+        self.last_error = ""
+        self.last_error_code = ""
+
+    # -- circuit breaker (doc 21 §3) ----------------------------------------
+
+    def is_circuit_open(self) -> bool:
+        """True while the breaker is open and its backoff has not elapsed."""
+        with self._circuit_lock:
+            return (
+                self._circuit_state == "open"
+                and time.monotonic() < self._circuit_open_until
+            )
+
+    def circuit_status(self) -> Dict[str, Any]:
+        """Structured transport/breaker snapshot for ``recall_status``/CLI.
+
+        Purely local (no network). ``circuit_open_until`` is an ISO-8601 UTC
+        string only while the breaker is genuinely open; an open breaker whose
+        deadline passed reports ``half_open`` because the next call probes.
+        """
+        with self._circuit_lock:
+            monotonic_now = time.monotonic()
+            state = self._circuit_state
+            open_until = self._circuit_open_until
+            open_until_wall = self._circuit_open_until_wall
+            if state == "open" and monotonic_now >= open_until:
+                state = "half_open"
+            failures = self._consecutive_failures
+        retry_in_s = 0
+        open_until_iso = ""
+        if state == "open":
+            retry_in_s = max(0, int(round(open_until - monotonic_now)))
+            if open_until_wall:
+                open_until_iso = time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime(open_until_wall)
+                )
+        return {
+            "transport": self.last_transport or "none",
+            "daemon_reachable": self._daemon_reachable,
+            "circuit_state": state,
+            "circuit_open_until": open_until_iso,
+            "circuit_retry_in_s": retry_in_s,
+            "consecutive_failures": int(failures),
+            "last_error": self.last_error,
+            "last_error_code": self.last_error_code,
+        }
+
+    def _circuit_gate(self) -> str:
+        """Classify what the next call may do, atomically.
+
+        Returns ``"closed"`` (call as usual), ``"probe"`` (this caller owns the
+        single half-open probe), ``"blocked_open"`` (still backing off) or
+        ``"blocked_probe"`` (another caller is already probing).
+        """
+        with self._circuit_lock:
+            now = time.monotonic()
+            if self._circuit_state == "open":
+                if now < self._circuit_open_until:
+                    return "blocked_open"
+                if self._circuit_probe_inflight:
+                    return "blocked_probe"
+                self._circuit_state = "half_open"
+                self._circuit_probe_inflight = True
+                return "probe"
+            if self._circuit_state == "half_open":
+                return "blocked_probe"
+            return "closed"
+
+    def _circuit_probe(self, timeout: float) -> bool:
+        """Run the single half-open ``GET /health`` probe; True on success."""
+        try:
+            self._http(
+                "GET",
+                self.ROUTE_HEALTH,
+                None,
+                max(float(timeout), MIN_TIMEOUT_S),
+            )
+        except CortexError as error:
+            with self._circuit_lock:
+                self._circuit_probe_inflight = False
+            # Probe failed: re-open at the next backoff step.
+            self._record_transport_failure(error)
+            return False
+        except Exception as exc:  # pragma: no cover - defensive
+            with self._circuit_lock:
+                self._circuit_probe_inflight = False
+            self._record_transport_failure(
+                CortexError(f"cortex health probe failed: {exc}", code="unreachable")
+            )
+            return False
+        with self._circuit_lock:
+            self._circuit_probe_inflight = False
+            self._circuit_state = "closed"
+            self._consecutive_failures = 0
+            self._circuit_open_until = 0.0
+            self._circuit_open_until_wall = 0.0
+            self._daemon_reachable = True
         self.last_transport = "http"
+        self.last_error = ""
+        self.last_error_code = ""
+        return True
+
+    def _record_transport_failure(self, error: CortexError) -> None:
+        """Open the breaker (or advance its backoff) after a transport failure."""
+        self.last_error = str(error)
+        self.last_error_code = error.code or "unreachable"
+        with self._circuit_lock:
+            self._daemon_reachable = False
+            self._consecutive_failures += 1
+            index = min(self._consecutive_failures - 1, len(CIRCUIT_BACKOFF_S) - 1)
+            backoff = CIRCUIT_BACKOFF_S[index]
+            self._circuit_open_until = time.monotonic() + backoff
+            self._circuit_open_until_wall = time.time() + backoff
+            self._circuit_state = "open"
+            self._circuit_probe_inflight = False
+
+    def _record_http_success(self) -> None:
+        self.last_transport = "http"
+        with self._circuit_lock:
+            self._circuit_state = "closed"
+            self._consecutive_failures = 0
+            self._circuit_open_until = 0.0
+            self._circuit_open_until_wall = 0.0
+            self._circuit_probe_inflight = False
+            self._daemon_reachable = True
+        self.last_error = ""
+        self.last_error_code = ""
+
+    def _circuit_open_error(self) -> CortexError:
+        with self._circuit_lock:
+            remaining = self._circuit_open_until - time.monotonic()
+        retry_in_s = max(0, int(round(remaining)))
+        return CortexError(
+            f"Cortex daemon circuit open (retry in {retry_in_s}s)",
+            code="circuit_open",
+            transport="http",
+        )
+
+    def _circuit_open_response(
+        self,
+        op: str,
+        body: Optional[Dict[str, Any]],
+        *,
+        allow_cli: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Answer while the breaker is open: CLI fallback or fail fast.
+
+        Ambient prefetch (``allow_cli=False``) and any profile whose CLI
+        fallback is not permitted raise ``circuit_open`` immediately — zero
+        socket, zero subprocess. An explicit loopback tool/write that *is*
+        permitted uses the serialized CLI instead of hammering the dead socket
+        on every call.
+        """
+        if allow_cli is not False and self._config.cli_fallback_permitted():
+            return self._cli_serialized(op, body)
+        raise self._circuit_open_error()
+
+    def _cli_serialized(
+        self, op: str, body: Optional[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Run the CLI fallback under ``_cli_lock``, preserving provenance."""
+        with self._cli_lock:
+            self.last_transport = "cli"
+            try:
+                payload = self._cli(op, body)
+            except CortexError as error:
+                # Keep ``last_transport == "cli"`` even on a failed fallback:
+                # that is where the attempt actually went.
+                self.last_error = str(error)
+                self.last_error_code = error.code
+                raise
+        # A successful CLI call proves the *store* is reachable, not the
+        # daemon: keep the transport error visible while the breaker is open.
+        self.last_transport = "cli"
+        return payload
 
     # -- introspection -------------------------------------------------------
 
@@ -547,6 +760,8 @@ class CortexClient:
         as_of: str = "",
         include_history: bool = False,
         use_decomposer: Optional[bool] = None,
+        allow_cli: Optional[bool] = None,
+        timeout_ceiling_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Evidence-first recall across one scope, a subset, or all of them.
 
@@ -567,6 +782,11 @@ class CortexClient:
         forces the fast single-pass path (ambient prefetch), ``True`` forces
         multi-round decomposition, ``None`` leaves the server default (Tier D
         escalation for an explicit tool call).
+
+        ``allow_cli`` / ``timeout_ceiling_s`` let the ambient prefetch path
+        forbid a cold-start CLI subprocess (``allow_cli=False``) and cap the
+        request below the per-op default (doc 21 §3). Explicit tools and
+        writes leave both unset, keeping the loopback fallback.
         """
         payload: Dict[str, Any] = {
             "query": query,
@@ -599,7 +819,14 @@ class CortexClient:
             payload["as_of"] = as_of
         if use_decomposer is not None:
             payload["use_decomposer"] = bool(use_decomposer)
-        return self._call("recall", "POST", self.ROUTE_RECALL, payload)
+        return self._call(
+            "recall",
+            "POST",
+            self.ROUTE_RECALL,
+            payload,
+            allow_cli=allow_cli,
+            timeout_ceiling_s=timeout_ceiling_s,
+        )
 
     def assert_belief(
         self,
@@ -677,23 +904,52 @@ class CortexClient:
         method: str,
         path: str,
         body: Optional[Dict[str, Any]],
+        *,
+        allow_cli: Optional[bool] = None,
+        timeout_ceiling_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         timeout = self._config.timeout_for(op)
+        if timeout_ceiling_s is not None:
+            timeout = min(
+                timeout, max(float(timeout_ceiling_s), MIN_TIMEOUT_S)
+            )
+
+        # --- circuit gate ---------------------------------------------------
+        gate = self._circuit_gate()
+        if gate == "probe":
+            if not self._circuit_probe(min(CIRCUIT_PROBE_TIMEOUT_S, timeout)):
+                return self._circuit_open_response(op, body, allow_cli=allow_cli)
+        elif gate in {"blocked_open", "blocked_probe"}:
+            return self._circuit_open_response(op, body, allow_cli=allow_cli)
+
+        # --- the real HTTP attempt -----------------------------------------
+        self.last_transport = "http"
         try:
             payload = self._http(method, path, body, timeout)
-            self.last_transport = "http"
-            return payload
         except CortexError as error:
             if error.status is not None:
-                # The server answered; a CLI cannot improve on that answer.
+                # Any HTTP answer (4xx/5xx) proves the daemon is reachable; an
+                # HTTP status is never a transport failure, so it never trips
+                # the breaker and a CLI cannot improve on the answer.
+                with self._circuit_lock:
+                    self._daemon_reachable = True
+                self.last_error = str(error)
+                self.last_error_code = error.code
                 raise
-            if not self._config.cli_fallback_permitted():
+            if error.code != "unreachable":
+                # Configuration/protocol errors (invalid_url, invalid_json…)
+                # are not a dead socket: record and re-raise without tripping.
+                self.last_error = str(error)
+                self.last_error_code = error.code
+                raise
+            self._record_transport_failure(error)
+            if allow_cli is False or not self._config.cli_fallback_permitted():
                 raise self._explain_no_fallback(error)
             # Transport-level failure against a loopback (or forced) store: the
-            # local CLI reaches the same database.
-            payload = self._cli(op, body)
-            self.last_transport = "cli"
-            return payload
+            # local CLI reaches the same database (serialized: no fork storm).
+            return self._cli_serialized(op, body)
+        self._record_http_success()
+        return payload
 
     def _explain_no_fallback(self, error: CortexError) -> CortexError:
         """Annotate an unreachable-store error when a CLI was refused."""
