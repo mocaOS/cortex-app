@@ -681,3 +681,191 @@ describe("multi-scope graph core", () => {
     expect(nodes.some((node) => String(node["scopeId"]) === seed.c)).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// F1 — non-string singular scope never falls back to the daemon default
+// ---------------------------------------------------------------------------
+
+describe("F1 non-string singular scope", () => {
+  test("restricted key POST /v1/record with an array scope is 400 and writes nothing", async () => {
+    const seed = await seedThreeScopes();
+    const headers = keyFor(seed.engine, "f1 record key", [seed.a]);
+    const response = await call(
+      seed.url,
+      "POST",
+      "/v1/record",
+      { scope: [seed.a], content: "f1-bypass" },
+      headers,
+    );
+    expect(response.status).toBe(400);
+    expect(response.json["code"]).toBe("invalid_request");
+
+    const leaked = seed.engine.db
+      .prepare("SELECT COUNT(*) AS n FROM evidence WHERE scope_id = ? AND content = ?")
+      .get<{ n: number }>(DEFAULT_PRIVATE_SCOPE_ID, "f1-bypass");
+    expect(leaked?.n ?? 0).toBe(0);
+  });
+
+  test("a numeric singular scope is rejected on a write", async () => {
+    const seed = await seedThreeScopes();
+    const response = await call(seed.url, "POST", "/v1/record", {
+      scope: 123,
+      content: "f1-number",
+    });
+    expect(response.status).toBe(400);
+    expect(response.json["code"]).toBe("invalid_request");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F2 — rebuilt multi-scope fencedContext keeps scope= on every line
+// ---------------------------------------------------------------------------
+
+describe("F2 rebuilt fence keeps scope", () => {
+  test("includeEvidence:false keeps scope= on a rebuilt belief line", async () => {
+    const seed = await seedThreeScopes();
+    const evidence = await seed.engine.recordEvidence(
+      {
+        scopeId: seed.a,
+        content: "Orchid protocol budget approval belief source document.",
+        sourceUri: "repo://repo-a/belief.md",
+        sourceClass: "test",
+        assertedBy: seed.signer.principalId,
+      },
+      seed.signer,
+    );
+    const belief = await seed.engine.assertBelief(
+      {
+        scopeId: seed.a,
+        kind: "fact",
+        claimKey: "f2-belief",
+        content: "Orchid protocol budget approval belief for repo-a.",
+        derivedFrom: [evidence.id],
+      },
+      seed.signer,
+    );
+
+    const response = await call(seed.url, "POST", "/v1/recall", {
+      query: "orchid protocol budget approval",
+      k: 10,
+      includeEvidence: false,
+      ...FTS_ONLY,
+    });
+    expect(response.status).toBe(200);
+    const fenced = String(response.json["fencedContext"]);
+    expect(fenced).toContain(`[belief ${belief.id} scope=${seed.a}`);
+    expect(fenced).not.toContain(`[belief ${belief.id} standing=`);
+  });
+
+  test("a sourcePrefix-narrowed rebuild keeps scope= on evidence lines", async () => {
+    const seed = await seedThreeScopes();
+    const response = await call(seed.url, "POST", "/v1/recall", {
+      query: "orchid protocol budget approval",
+      k: 10,
+      sourcePrefix: "repo://repo-a",
+      ...FTS_ONLY,
+    });
+    expect(response.status).toBe(200);
+    const fenced = String(response.json["fencedContext"]);
+    expect(fenced).toContain(`scope=${seed.a}`);
+    expect(fenced).not.toContain(`scope=${seed.b}`);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F3 — centralized R5 guard for every non-multi-scope /mcp tool
+// ---------------------------------------------------------------------------
+
+describe("F3 /mcp single-scope tool rejection", () => {
+  test("plural scopes and wildcard scope are invalid_request on non-multi tools", async () => {
+    const seed = await seedThreeScopes();
+    const cases: Array<{ name: string; args: Json }> = [
+      { name: "cortex_pages", args: { action: "create", scopes: [seed.a, seed.b], title: "x" } },
+      { name: "cortex_sources", args: { action: "git_connect", scopes: [seed.a, seed.b] } },
+      { name: "cortex_watch", args: { scopes: [seed.a, seed.b] } },
+      { name: "cortex_scope_ontology", args: { action: "get", scope: "*" } },
+    ];
+    for (const entry of cases) {
+      const result = await mcpCall(seed.url, entry.name, entry.args);
+      expect(result.isError).toBe(true);
+      expect(result.body["code"]).toBe("invalid_request");
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F4 — a blank ?scopes= on GET /v1/graph is rejected, never widened
+// ---------------------------------------------------------------------------
+
+describe("F4 blank plural query", () => {
+  test("GET /v1/graph?mode=stats&scopes= is 400", async () => {
+    const seed = await seedThreeScopes();
+    const response = await call(seed.url, "GET", "/v1/graph?mode=stats&scopes=");
+    expect(response.status).toBe(400);
+    expect(response.json["code"]).toBe("invalid_request");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F5 — a comma query mixing a wildcard and a concrete scope is 400
+// ---------------------------------------------------------------------------
+
+describe("F5 mixed wildcard comma list", () => {
+  test("GET /v1/documents?scopes=scope:repo-a,* is 400", async () => {
+    const seed = await seedThreeScopes();
+    const response = await call(
+      seed.url,
+      "GET",
+      `/v1/documents?scopes=${encodeURIComponent(`${seed.a},*`)}`,
+    );
+    expect(response.status).toBe(400);
+    expect(response.json["code"]).toBe("invalid_request");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F6 — POST /v1/recall forwards a query-string scope selector
+// ---------------------------------------------------------------------------
+
+describe("F6 recall query-string scope", () => {
+  test("?scopes=scope:repo-a narrows the recall to repo-a", async () => {
+    const seed = await seedThreeScopes();
+    const response = await call(
+      seed.url,
+      "POST",
+      `/v1/recall?scopes=${encodeURIComponent(seed.a)}`,
+      { query: "orchid protocol budget approval", k: 10, ...FTS_ONLY },
+    );
+    expect(response.status).toBe(200);
+    expect(response.json["scope"]).toBe(seed.a);
+    expect(response.json["scopesQueried"]).toEqual([seed.a]);
+    expect(itemScopes(response.json).every((scopeId) => scopeId === seed.a)).toBe(true);
+  });
+
+  test("a query selector combined with a body selector is 400", async () => {
+    const seed = await seedThreeScopes();
+    const response = await call(
+      seed.url,
+      "POST",
+      `/v1/recall?scopes=${encodeURIComponent(seed.a)}`,
+      { scope: seed.b, query: "orchid", ...FTS_ONLY },
+    );
+    expect(response.status).toBe(400);
+    expect(response.json["code"]).toBe("invalid_request");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F8 — unparameterized graph read never leaks the daemon default scope
+// ---------------------------------------------------------------------------
+
+describe("F8 unparameterized graph scope auth", () => {
+  test("restricted key [repo-a] GET /v1/graph without scope is 403", async () => {
+    const seed = await seedThreeScopes();
+    const headers = keyFor(seed.engine, "f8 graph key", [seed.a]);
+    const response = await call(seed.url, "GET", "/v1/graph", undefined, headers);
+    expect(response.status).toBe(403);
+    expect(response.json["code"]).toBe("scope_forbidden");
+    expect(response.json["entities"]).toBeUndefined();
+  });
+});
