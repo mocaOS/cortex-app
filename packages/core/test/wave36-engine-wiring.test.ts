@@ -1085,6 +1085,9 @@ describe("Wave 36D1: residual hop and one-step shared-entity propagation", () =>
       const withResidual = await on.fixture.engine.recall({
         ...HEAVY_BASE,
         scopeId: on.fixture.scopeId,
+        // Wave 37-2: the 36D1 residual hop is opt-in (it regressed the live
+        // Wave 36 mixed snapshot), so the lever itself is switched on here.
+        ablation: { residualHop: true },
       });
       expect(withResidual.stats.router?.policy).toBe("deep_mediated");
       expect(withResidual.stats.router?.rounds).toBeGreaterThanOrEqual(2);
@@ -1215,6 +1218,10 @@ describe("Wave 36D2: GroundRAG typed anchor binding", () => {
       const bound = await on.fixture.engine.recall({
         ...HEAVY_BASE,
         scopeId: on.fixture.scopeId,
+        // Wave 37-2: the 36D2 anchor binding is opt-in, so the lever is
+        // switched on for the bound run (the 36D1 residual prompt is opt-in as
+        // well and is exercised here independently of the binding gate).
+        ablation: { anchorBinding: true, residualHop: true },
       });
       expect(bound.stats.router?.policy).toBe("deep_mediated");
       expect(bound.stats.router?.rounds).toBeGreaterThanOrEqual(2);
@@ -1230,7 +1237,7 @@ describe("Wave 36D2: GroundRAG typed anchor binding", () => {
       const unbound = await off.fixture.engine.recall({
         ...HEAVY_BASE,
         scopeId: off.fixture.scopeId,
-        ablation: { confidenceRouter: false, anchorBinding: false },
+        ablation: { confidenceRouter: false, anchorBinding: false, residualHop: true },
       });
       // Zero-LLM repair: the gate spends no extra model call and no extra round.
       expect(unbound.stats.router?.llmCalls).toBe(bound.stats.router?.llmCalls);
@@ -1263,6 +1270,8 @@ describe("Wave 36D2: GroundRAG typed anchor binding", () => {
       const response = await on.fixture.engine.recall({
         ...HEAVY_BASE,
         scopeId: on.fixture.scopeId,
+        // Wave 37-2: 36D2 (binding) and 36D1 (residual prompt) are opt-in.
+        ablation: { anchorBinding: true, residualHop: true },
       });
       expect(response.stats.router?.policy).toBe("deep_mediated");
       // Rounds 2 and 3 ran, so the binding had a drifted head to test and the
@@ -1358,6 +1367,9 @@ describe("Wave 36D3: coverage-aware hop window", () => {
       const withWindow = await on.fixture.engine.recall({
         ...HEAVY_BASE,
         scopeId: on.fixture.scopeId,
+        // Wave 37-2: the 36D3 coverage-aware window is opt-in; the default is
+        // the proven `reserveHopLayerSlots` per-layer reservation.
+        ablation: { coverageWindow: true },
       });
       const withoutWindow = await off.fixture.engine.recall({
         ...HEAVY_BASE,
@@ -1465,7 +1477,8 @@ describe("Wave 36D5: per-arm max-min comparative fairness", () => {
         k: 8,
         maxTokens: 100_000,
         useDecomposer: true,
-        ablation: { confidenceRouter: false },
+        // Wave 37-2: the 36D5 leximin window is opt-in.
+        ablation: { confidenceRouter: false, comparativeFairness: true },
       };
       const fair = await fixture.engine.recall(base);
       expect(fair.stats.router?.policy).toBe("comparative_dual");
@@ -1597,7 +1610,8 @@ describe("Wave 36D4: on-topic cluster coverage", () => {
         k: 8,
         maxTokens: 100_000,
         useDecomposer: true,
-        ablation: { confidenceRouter: false },
+        // Wave 37-2: the 36D4 on-topic cluster coverage is opt-in.
+        ablation: { confidenceRouter: false, predicateScan: true },
       };
       const withScan = await fixture.engine.recall(base);
       expect(withScan.stats.router?.policy).toBe("global_synthesis");

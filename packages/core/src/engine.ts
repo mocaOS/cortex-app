@@ -155,6 +155,7 @@ import { blendQueryCentroid } from "./dense-prf.ts";
 import { activateMentionBridges } from "./mention-activation.ts";
 import {
   enumerateFlowPaths,
+  findCommonNeighborBridges,
   proposeFragmentationRepair,
   type AdjacencyNeighbor,
 } from "./path-flow.ts";
@@ -623,9 +624,51 @@ const PATH_FLOW_DEPTH = 3;
 const PATH_FLOW_ALPHA = 0.8;
 const PATH_FLOW_THETA = 0.02;
 const PATH_FLOW_MAX_PATHS = 12;
-const PATH_FLOW_MAX_PROMOTED = 6;
+/**
+ * Wave 37-2: the entity-id schism repair. The mention layer keys entities as
+ * `auto:<normalized_name>` while `relations` / `entities` use `ent_*`, so the
+ * seed resolution bridges the two id spaces by `entities.normalized_name`
+ * (bounded to 64 names) and by the typed relations whose provenance names a
+ * seed passage. A promoted path passage keeps its `chainedHits` slot (capped at
+ * eight unseen visible passages) but only stamps a hop layer when the flow is
+ * non-trivial (`>= 0.08`) *and* the path is a genuine multi-hop chain
+ * (`hops >= 2`) — a noisy hub passage never claims a deep slot.
+ */
+const PATH_FLOW_NAME_BRIDGE_LIMIT = 64;
+const PATH_FLOW_CHAINED_PROMOTION_LIMIT = 8;
+const PATH_FLOW_HOP_LAYER_MIN_FLOW = 0.08;
+const PATH_FLOW_HOP_LAYER_MIN_HOPS = 2;
 /** Wave 35B-1: typed predicates that carry no bridge information. */
 const PATH_FLOW_SKIP_PREDICATES = ["co_occurs", "CO_OCCURS", ""] as const;
+/**
+ * Wave 37-2: cross-document bridge adjacency bounds. The adjacency is built
+ * from at most twelve seed passages, one bounded typed-relation scan (`LIMIT
+ * 1200`) and one bounded rare-mention scan (`LIMIT 600`). The hub ceilings —
+ * `8` co-claiming passages for a relation entity, `4` for its 1-hop neighbour
+ * and `2..6` documents for a rare mention — are what keep `"United States"`
+ * (`df = 91`) or `"the"` from bridging every document in the scope.
+ */
+const BRIDGE_ADJACENCY_SEED_LIMIT = 12;
+const BRIDGE_RELATION_SCAN_LIMIT = 1200;
+const BRIDGE_HUB_DF_CEILING = 8;
+const BRIDGE_NEIGHBOR_DF_CEILING = 4;
+const BRIDGE_MENTION_CANDIDATE_LIMIT = 64;
+const BRIDGE_MENTION_SCAN_LIMIT = 600;
+const BRIDGE_MENTION_DF_MIN = 2;
+const BRIDGE_MENTION_DF_MAX = 6;
+const BRIDGE_MENTION_MIN_LENGTH = 4;
+const BRIDGE_PRE_RERANK_MAX = 6;
+const BRIDGE_RARE_SINGLE_ANCHOR_MAX = 4;
+/**
+ * Minimum undirected weight a single-anchor bridge needs to be pushed into the
+ * chain pre-rerank. The scaled weights are `1.0 / log2(df + 1)` (relation
+ * entity), `0.9 / log2(df + 1)` (mention) and `0.85 / log2(df + 1)` (1-hop
+ * relation neighbour), so `0.42` admits `df <= 3` on every source and rejects a
+ * `df = 12` hub (`0.24`).
+ */
+const BRIDGE_RARE_MIN_WEIGHT = 0.42;
+/** Place B precision floor for a common neighbor outside the candidate list. */
+const BRIDGE_REPAIR_MIN_TOTAL_WEIGHT = 0.7;
 /**
  * Wave 35B-2: the common-neighbor / `R_G` gap closer reads the undirected
  * evidence adjacency of the top-5 from `evidence_links` (trusted kinds) plus
@@ -1039,6 +1082,16 @@ const FTS_MULTILINGUAL_EXPANSION_MAX = 12;
  */
 const DEFAULT_DEDUP_COSINE_THRESHOLD = 0.93;
 const DEFAULT_DEDUP_MIN_K = 6;
+/**
+ * Wave 37-2: the escalated Tier D synthesis / comparative window dedups at
+ * `0.90`. Live `crossdoc_synthesis` forensics kept `dup1`/`dup2`/`dup3`
+ * paraphrases in the top-8 because `isGlobalQuery` said `false` for a
+ * `global_synthesis` or `comparative_dual` query that the router had escalated.
+ * The profile — not the query text — is the shape signal here, so Tier C and
+ * every `deep_mediated` / `targeted_bridge` / multi-hop pass keep their
+ * supporting passages untouched.
+ */
+const DEFAULT_SYNTHESIS_DEDUP_COSINE_THRESHOLD = 0.9;
 /** Extra pre-cut candidates the dedup selector may backfill from. */
 const DEDUP_BACKFILL_POOL_MAX = 40;
 /**
@@ -1766,6 +1819,24 @@ const FTS_PREFIX_MIN_CHARS = 5;
 const FTS_COVERAGE_DEPTH = 80;
 /** Weight of the coverage multiplier applied to BM25 scores within a leg. */
 const FTS_COVERAGE_WEIGHT = 0.8;
+
+/**
+ * Wave 37-2: parsed `relations.source_evidence_ids_json` provenance.
+ *
+ * The column stores a JSON array of evidence ids; a malformed or non-array
+ * value carries no provenance (never a partial guess) and every non-string
+ * entry is dropped, so callers can use the result directly.
+ */
+function parseEvidenceIdList(raw: unknown): string[] {
+  if (typeof raw !== "string" || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is string => typeof entry === "string");
+  } catch {
+    return [];
+  }
+}
 
 /**
  * Query tokenizer: keeps hyphenated parts *and* the joined alphanumeric code
@@ -9243,15 +9314,31 @@ export class CortexEngine {
           .slice(0, 5)
           .map((item) => item.id);
         if (topIds.length >= 3) {
-          const selected = new Set(topIds);
-          const edges: FragmentingEdge[] = [];
-          for (const link of this.enrichmentStore.listEvidenceLinksFrom(
+          // Wave 37-2: the R_G reading uses the full cross-document bridge
+          // adjacency (trusted links + typed-relation entities + rare mentions)
+          // instead of the single-row provenance loop that never produced a
+          // cross-document edge. Visibility is the scope's id/integrity view,
+          // so `untrusted_external` evidence still never connects the set.
+          const bridgeVisibility = new Map<string, { integrity: string }>();
+          for (const row of this.writeGateway.all<{ id: string; integrity: string }>(
+            `SELECT id, integrity FROM evidence WHERE scope_id = ?`,
+            [request.scopeId],
+          )) {
+            bridgeVisibility.set(row.id, { integrity: row.integrity });
+          }
+          const adjacency = this.buildCrossDocBridgeAdjacency(
             request.scopeId,
             topIds,
-            { excludeUntrusted: true, limit: EVIDENCE_ADJACENCY_LIMIT },
-          )) {
-            if (!selected.has(link.srcEvidenceId) || !selected.has(link.dstEvidenceId)) continue;
-            edges.push({ from: link.srcEvidenceId, to: link.dstEvidenceId });
+            bridgeVisibility,
+          );
+          const selected = new Set(topIds);
+          const edges: FragmentingEdge[] = [];
+          for (const [left, neighbours] of adjacency) {
+            if (!selected.has(left)) continue;
+            for (const neighbour of neighbours) {
+              if (!selected.has(neighbour.id)) continue;
+              edges.push({ from: left, to: neighbour.id });
+            }
           }
           fastSetFragmentation = computeSetFragmentation(topIds, edges).fragmentation;
         }
@@ -9437,6 +9524,264 @@ export class CortexEngine {
     } catch {
       // Telemetry is never allowed to fail a recall.
     }
+  }
+
+  /**
+   * Wave 37-2 — cross-document bridge adjacency for `deep_mediated` /
+   * `targeted_bridge` repair and pre-rerank promotion.
+   *
+   * Live forensics on the 16 four-hop queries: 9 of the 14 missed ones already
+   * held 3 of 4 gold documents in the top-5, and the missing fourth was a 1-hop
+   * typed-relation or rare `subject_mentions` (`df` in `[2, 6]`) neighbor. The
+   * old repair only read pairs inside one relation row's
+   * `source_evidence_ids_json` — length `1` on 99.9 % of rows, so it produced
+   * exactly `0` cross-document edges. This helper builds the undirected
+   * adjacency over `seedIds` (≤ 12) and their 1-hop visible trusted neighbors
+   * from the three structural sources the graph already stores:
+   *
+   *  1. trusted `evidence_links` (`relation_grounded`, `claim_algebra`,
+   *     `join_key`, `endpoint_alignment`),
+   *  2. typed-relation entity bridges: an entity whose provenance names
+   *     `2..8` visible trusted passages connects those passages, and its 1-hop
+   *     relation neighbor `e2` (`1..4` passages) connects the seed-side
+   *     passages to `e2`'s — weight `1.0 / log2(df + 1)` and
+   *     `0.85 / log2(df2 + 1)`,
+   *  3. rare `primary` / `explicit` mentions: a non-stopword surface carried by
+   *     `2..6` visible trusted passages connects them at
+   *     `0.9 / log2(df + 1)`.
+   *
+   * The hub ceilings (`8`, `4`, `2..6`) are what reject `"United States"`
+   * (`df = 91`) and `"India"` (`df = 46`) while admitting
+   * `"Montmorency County"` (`df = 2`). Everything is SQLite, strictly
+   * `scope_id = ?`, deterministically ordered, bounded and zero-LLM; I11-safe
+   * because `untrusted_external` evidence is never added to the map.
+   */
+  private buildCrossDocBridgeAdjacency(
+    scopeId: string,
+    seedIds: readonly string[],
+    evidenceVisible: ReadonlyMap<string, { integrity: string }>,
+  ): Map<string, AdjacencyNeighbor[]> {
+    const adjacency = new Map<string, AdjacencyNeighbor[]>();
+    const seeds: string[] = [];
+    const seenSeeds = new Set<string>();
+    for (const raw of seedIds ?? []) {
+      const id = String(raw ?? "").trim();
+      if (id.length === 0 || seenSeeds.has(id)) continue;
+      if (!evidenceVisible.has(id)) continue;
+      seenSeeds.add(id);
+      seeds.push(id);
+      if (seeds.length >= BRIDGE_ADJACENCY_SEED_LIMIT) break;
+    }
+    if (seeds.length === 0) return adjacency;
+    const seedSet = new Set(seeds);
+    const trustedVisible = (id: string): boolean => {
+      const row = evidenceVisible.get(id);
+      return row !== undefined && row.integrity !== "untrusted_external";
+    };
+    const addAdjacent = (left: string, right: string, weight: number): void => {
+      if (left === right || left.length === 0 || right.length === 0) return;
+      if (!Number.isFinite(weight) || weight <= 0) return;
+      if (!trustedVisible(left) || !trustedVisible(right)) return;
+      const forward = adjacency.get(left) ?? [];
+      const forwardHit = forward.find((entry) => entry.id === right);
+      if (forwardHit === undefined) forward.push({ id: right, weight });
+      else if (weight > forwardHit.weight) forwardHit.weight = weight;
+      adjacency.set(left, forward);
+      const backward = adjacency.get(right) ?? [];
+      const backwardHit = backward.find((entry) => entry.id === left);
+      if (backwardHit === undefined) backward.push({ id: left, weight });
+      else if (weight > backwardHit.weight) backwardHit.weight = weight;
+      adjacency.set(right, backward);
+    };
+
+    // 1) Trusted evidence links from the seeds (the proven Wave 35B-2 source).
+    try {
+      for (const link of this.enrichmentStore.listEvidenceLinksFrom(scopeId, seeds, {
+        excludeUntrusted: true,
+        limit: EVIDENCE_ADJACENCY_LIMIT,
+      })) {
+        if (!seedSet.has(link.srcEvidenceId) && !seedSet.has(link.dstEvidenceId)) continue;
+        const trusted =
+          link.kind === "relation_grounded" ||
+          link.kind === "claim_algebra" ||
+          link.kind === "join_key" ||
+          link.kind === "endpoint_alignment";
+        if (!trusted) continue;
+        addAdjacent(
+          link.srcEvidenceId,
+          link.dstEvidenceId,
+          typeof link.confidence === "number" && Number.isFinite(link.confidence)
+            ? link.confidence
+            : 1,
+        );
+      }
+    } catch {
+      // No evidence-link table: the relation and mention bridges still apply.
+    }
+
+    // 2) Cross-document typed-relation entity bridges.
+    const entityToEvidence = new Map<string, Set<string>>();
+    const entityAdj = new Map<string, Set<string>>();
+    try {
+      const relationRows = this.writeGateway.all<{
+        from_entity_id: string;
+        to_entity_id: string;
+        source_evidence_ids_json: string | null;
+      }>(
+        `SELECT from_entity_id, to_entity_id, source_evidence_ids_json
+           FROM relations
+          WHERE scope_id = ?
+            AND predicate NOT IN (${PATH_FLOW_SKIP_PREDICATES.map(() => "?").join(",")})
+          ORDER BY from_entity_id ASC, to_entity_id ASC, predicate ASC
+          LIMIT ${BRIDGE_RELATION_SCAN_LIMIT}`,
+        [scopeId, ...PATH_FLOW_SKIP_PREDICATES],
+      );
+      const evidenceOf = (entityId: string): Set<string> => {
+        const existing = entityToEvidence.get(entityId);
+        if (existing !== undefined) return existing;
+        const created = new Set<string>();
+        entityToEvidence.set(entityId, created);
+        return created;
+      };
+      const neighboursOf = (entityId: string): Set<string> => {
+        const existing = entityAdj.get(entityId);
+        if (existing !== undefined) return existing;
+        const created = new Set<string>();
+        entityAdj.set(entityId, created);
+        return created;
+      };
+      for (const row of relationRows) {
+        const from = String(row.from_entity_id ?? "").trim();
+        const to = String(row.to_entity_id ?? "").trim();
+        if (from.length === 0 || to.length === 0) continue;
+        if (from !== to) {
+          neighboursOf(from).add(to);
+          neighboursOf(to).add(from);
+        }
+        const provenance = parseEvidenceIdList(row.source_evidence_ids_json).filter(
+          (evidenceId) => trustedVisible(evidenceId),
+        );
+        if (provenance.length === 0) continue;
+        const fromEvidence = evidenceOf(from);
+        const toEvidence = evidenceOf(to);
+        for (const evidenceId of provenance) {
+          fromEvidence.add(evidenceId);
+          toEvidence.add(evidenceId);
+        }
+      }
+    } catch {
+      // No relations table: the mention bridges still apply.
+    }
+    const touchesSeed = (evidenceIds: ReadonlySet<string> | undefined): boolean => {
+      if (evidenceIds === undefined) return false;
+      for (const evidenceId of evidenceIds) {
+        if (seedSet.has(evidenceId)) return true;
+      }
+      return false;
+    };
+    const sortedIds = (ids: Iterable<string>): string[] =>
+      [...ids].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+    for (const [entityId, evidenceIds] of entityToEvidence) {
+      if (!touchesSeed(evidenceIds)) continue;
+      const df = evidenceIds.size;
+      if (df < 2 || df > BRIDGE_HUB_DF_CEILING) continue;
+      const weight = 1 / Math.log2(df + 1);
+      const ordered = sortedIds(evidenceIds);
+      for (const left of ordered) {
+        if (!seedSet.has(left)) continue;
+        for (const right of ordered) {
+          if (left === right) continue;
+          addAdjacent(left, right, weight);
+        }
+      }
+    }
+    for (const [entityId, evidenceIds] of entityToEvidence) {
+      if (!touchesSeed(evidenceIds)) continue;
+      const neighbours = entityAdj.get(entityId);
+      if (neighbours === undefined) continue;
+      const anchorEvidence = sortedIds(evidenceIds).filter((id) => seedSet.has(id));
+      if (anchorEvidence.length === 0) continue;
+      for (const neighbourId of sortedIds(neighbours)) {
+        const neighbourEvidence = entityToEvidence.get(neighbourId);
+        if (neighbourEvidence === undefined) continue;
+        const df = neighbourEvidence.size;
+        if (df < 1 || df > BRIDGE_NEIGHBOR_DF_CEILING) continue;
+        const weight = 0.85 / Math.log2(df + 1);
+        for (const right of sortedIds(neighbourEvidence)) {
+          for (const left of anchorEvidence) {
+            if (left === right) continue;
+            addAdjacent(left, right, weight);
+          }
+        }
+      }
+    }
+
+    // 3) Cross-document rare primary/explicit mention bridges.
+    try {
+      const mentionCandidates = new Map<string, string>();
+      for (const mention of this.enrichmentStore.listSubjectMentionsByEvidence(
+        scopeId,
+        seeds,
+      )) {
+        if (mention.mentionClass !== "primary" && mention.mentionClass !== "explicit") {
+          continue;
+        }
+        const surface = mention.normalizedSurface.trim();
+        if (surface.length < BRIDGE_MENTION_MIN_LENGTH) continue;
+        if (isRetrievalStopword(surface)) continue;
+        if (!/\p{L}/u.test(surface)) continue;
+        if (mention.entityId.length === 0) continue;
+        mentionCandidates.set(mention.entityId, surface);
+      }
+      const candidateIds = sortedIds(mentionCandidates.keys()).slice(
+        0,
+        BRIDGE_MENTION_CANDIDATE_LIMIT,
+      );
+      const evidenceByEntityId = new Map<string, Set<string>>();
+      for (let offset = 0; offset < candidateIds.length; offset += 16) {
+        const chunk = candidateIds.slice(offset, offset + 16);
+        const placeholders = chunk.map(() => "?").join(",");
+        const rows = this.writeGateway.all<{
+          entity_id: string;
+          evidence_id: string;
+        }>(
+          `SELECT entity_id, evidence_id FROM subject_mentions
+            WHERE scope_id = ?
+              AND mention_class IN ('primary', 'explicit')
+              AND entity_id IN (${placeholders})
+            ORDER BY entity_id ASC, evidence_id ASC
+            LIMIT ${BRIDGE_MENTION_SCAN_LIMIT}`,
+          [scopeId, ...chunk],
+        );
+        for (const row of rows) {
+          const evidenceId = String(row.evidence_id ?? "").trim();
+          if (!trustedVisible(evidenceId)) continue;
+          const set = evidenceByEntityId.get(row.entity_id) ?? new Set<string>();
+          // `BRIDGE_MENTION_DF_MAX + 1` documents already prove a hub, so the
+          // per-entity accumulation is capped rather than corpus-sized.
+          if (set.size <= BRIDGE_MENTION_DF_MAX) set.add(evidenceId);
+          evidenceByEntityId.set(row.entity_id, set);
+        }
+      }
+      for (const [entityId, evidenceIds] of evidenceByEntityId) {
+        if (!touchesSeed(evidenceIds)) continue;
+        const df = evidenceIds.size;
+        if (df < BRIDGE_MENTION_DF_MIN || df > BRIDGE_MENTION_DF_MAX) continue;
+        const weight = 0.9 / Math.log2(df + 1);
+        const ordered = sortedIds(evidenceIds);
+        for (const left of ordered) {
+          if (!seedSet.has(left)) continue;
+          for (const right of ordered) {
+            if (left === right) continue;
+            addAdjacent(left, right, weight);
+          }
+        }
+      }
+    } catch {
+      // No mention table: the relation and link bridges still apply.
+    }
+
+    return adjacency;
   }
 
   private async recallPipeline(
@@ -11480,7 +11825,7 @@ export class CortexEngine {
             // fact only* (bounded to two queries), so Round 2/3/4 walk forward
             // instead of re-reading Hop 1. The block is prompt text, not a
             // passage: it is prepended to the snippet list the planner reads.
-            if (ablation.residualHop !== false && separationProfile) {
+            if (ablation.residualHop === true && separationProfile) {
               try {
                 const verifiedSnippetTexts: string[] = [];
                 for (const id of [
@@ -11719,7 +12064,7 @@ export class CortexEngine {
             // query (`<anchor> <missing relation>`); one zero-LLM FTS follow-up
             // recovers the grounded passage without spending an LLM round.
             let anchorRepairedHits = 0;
-            if (ablation.anchorBinding !== false && separationProfile) {
+            if (ablation.anchorBinding === true && separationProfile) {
               try {
                 const anchorSurfaces: string[] = [];
                 for (const heavyQuery of distinctHeavyQueries) {
@@ -11816,6 +12161,104 @@ export class CortexEngine {
             }
             chainedHits.push(...roundHits);
             followUpHits.push(...roundHits);
+            // ---- Wave 37-2 bug #2: pre-rerank cross-document bridge injection ----
+            //
+            // Nine of the fourteen missed live 4-hop queries already held 3 of 4
+            // gold documents in the top-5; the missing fourth is a 1-hop typed
+            // relation / rare-mention neighbour of what the chain has already
+            // verified. The bridges are pushed into `chainedHits` — never to rank
+            // 1 — so the GPU cross-encoder reranks them against every other
+            // candidate on its own reading. Strictly `scope_id = ?`, SQLite,
+            // deterministic, I11-safe and zero-LLM.
+            if (
+              ablation.setRisk !== false &&
+              separationProfile &&
+              (pipeline.policy?.profile === "deep_mediated" ||
+                pipeline.policy?.profile === "targeted_bridge")
+            ) {
+              try {
+                const bridgeSeedIds = [
+                  ...new Set([
+                    ...(roundOneEvidence[0] !== undefined ? [roundOneEvidence[0]] : []),
+                    ...verifiedSubQueryIds,
+                    ...densePromoted.map((hit) => hit.id),
+                  ]),
+                ].filter((id) => evidenceVisible.has(id));
+                const bridgeSeeds = bridgeSeedIds.slice(0, HEAVY_LINK_SEED_LIMIT);
+                if (bridgeSeeds.length >= 2) {
+                  const adjacency = this.buildCrossDocBridgeAdjacency(
+                    scope.id,
+                    bridgeSeeds,
+                    evidenceVisible,
+                  );
+                  const knownBridgeIds = new Set(
+                    [...hopHits, ...chainedHits].map((hit) => hit.id),
+                  );
+                  const seedMembers = new Set(bridgeSeeds);
+                  const bridges = findCommonNeighborBridges({
+                    selectedIds: bridgeSeeds,
+                    adjacency,
+                    excludedIds: [...knownBridgeIds],
+                    maxBridges: BRIDGE_PRE_RERANK_MAX,
+                  });
+                  const pushedIds = new Set<string>();
+                  const inject = (id: string): boolean => {
+                    if (pushedIds.size >= BRIDGE_PRE_RERANK_MAX) return false;
+                    if (pushedIds.has(id) || knownBridgeIds.has(id)) return false;
+                    if (!evidenceVisible.has(id)) return false;
+                    if (evidenceVisible.get(id)?.integrity === "untrusted_external") {
+                      return false;
+                    }
+                    pushedIds.add(id);
+                    chainedHits.push({
+                      id,
+                      type: "evidence",
+                      score: Math.max(RRF_MIN_RELEVANCE * 2, 0.02),
+                    });
+                    return true;
+                  };
+                  for (const bridge of bridges) inject(bridge.id);
+                  // Ultra-rare single-anchor top-up: a `df <= 3` typed-relation
+                  // or mention neighbour of a *verified* round-2/3 passage still
+                  // carries the chain forward when it bridges only one discovered
+                  // hop, but never past `BRIDGE_RARE_SINGLE_ANCHOR_MAX`.
+                  if (pushedIds.size < BRIDGE_RARE_SINGLE_ANCHOR_MAX) {
+                    const verifiedAnchors = [
+                      ...new Set([...verifiedSubQueryIds, ...cumulativeVerifiedHopIds]),
+                    ].filter((id) => evidenceVisible.has(id));
+                    const rare: Array<{ id: string; weight: number }> = [];
+                    const rareSeen = new Set<string>();
+                    for (const anchor of verifiedAnchors) {
+                      for (const neighbour of adjacency.get(anchor) ?? []) {
+                        if (neighbour.weight < BRIDGE_RARE_MIN_WEIGHT) continue;
+                        if (seedMembers.has(neighbour.id)) continue;
+                        if (knownBridgeIds.has(neighbour.id) || pushedIds.has(neighbour.id)) continue;
+                        if (bridges.some((bridge) => bridge.id === neighbour.id)) continue;
+                        if (rareSeen.has(neighbour.id)) continue;
+                        rareSeen.add(neighbour.id);
+                        rare.push({ id: neighbour.id, weight: neighbour.weight });
+                      }
+                    }
+                    rare.sort((left, right) =>
+                      right.weight !== left.weight
+                        ? right.weight - left.weight
+                        : left.id < right.id
+                          ? -1
+                          : left.id > right.id
+                            ? 1
+                            : 0,
+                    );
+                    let rareAdded = 0;
+                    for (const entry of rare) {
+                      if (rareAdded >= BRIDGE_RARE_SINGLE_ANCHOR_MAX) break;
+                      if (inject(entry.id)) rareAdded += 1;
+                    }
+                  }
+                }
+              } catch {
+                // Bridge injection is additive: a failure keeps the chain intact.
+              }
+            }
             // ---- Wave 36D-1 + D6: residual fusion + one-step propagation ----
             //
             // The residual queries this round named have their own calibrated
@@ -11829,7 +12272,7 @@ export class CortexEngine {
             // hub ceiling keeps a topical co-occurrence entity from lifting the
             // corpus. Deterministic; no model call, no clock.
             if (
-              ablation.residualHop !== false &&
+              ablation.residualHop === true &&
               separationProfile &&
               denseRoundLists.length > 0
             ) {
@@ -11960,12 +12403,85 @@ export class CortexEngine {
             ]
               .filter((id) => evidenceVisible.has(id))
               .slice(0, HEAVY_LINK_SEED_LIMIT);
+            // ---- Wave 37-2 bug #1: the `auto:` / `ent_*` entity-id schism ----
+            //
+            // Live enrichment writes the mention layer under
+            // `subject_mentions.entity_id = "auto:<normalized_name>"` while
+            // `relations` / `entities.id` store `ent_auto_<hash>` or
+            // `ent_llm_<hash>`. The two id spaces have *exactly zero* overlap, so
+            // filtering the `auto:` mentions out left `pathSeedEntityIds`
+            // permanently empty and the flow enumeration never ran on a live
+            // query — while 1,445 exact `normalized_name === normalized_surface`
+            // matches and 100 % relation provenance were available. The seeds
+            // are therefore resolved from three live sources, each strictly
+            // `scope_id = ?`, deterministically ordered, bounded and zero-LLM:
+            //  1. the direct `ent_*` mention ids (unit fixtures seed these),
+            //  2. the name bridge `entities.normalized_name` against the
+            //     mentions' `normalized_surface` (resolves `auto:<name>` to the
+            //     real entity id),
+            //  3. the typed relations whose `source_evidence_ids_json` names a
+            //     seed passage (its endpoints are the evidenced entities).
             const seedMentions = this.enrichmentStore
               .listSubjectMentionsByEvidence(scope.id, pathSeedEvidence)
-              .filter((mention) => mention.mentionClass !== "incidental")
-              .filter((mention) => !mention.entityId.startsWith("auto:"));
+              .filter((mention) => mention.mentionClass !== "incidental");
+            const directSeedEntityIds = seedMentions
+              .filter((mention) => !mention.entityId.startsWith("auto:"))
+              .map((mention) => mention.entityId);
+            const bridgedNames = [
+              ...new Set(
+                seedMentions
+                  .map((mention) => mention.normalizedSurface.trim())
+                  .filter(
+                    (surface) =>
+                      surface.length >= 3 && !isRetrievalStopword(surface),
+                  ),
+              ),
+            ].slice(0, PATH_FLOW_NAME_BRIDGE_LIMIT);
+            const nameBridgedEntityIds =
+              bridgedNames.length > 0
+                ? this.queryIn<{ id: string; normalized_name: string }>(
+                    `SELECT id, normalized_name FROM entities
+                      WHERE scope_id = ? AND normalized_name IN (__IDS__)
+                      ORDER BY id ASC
+                      LIMIT ${PATH_FLOW_NAME_BRIDGE_LIMIT}`,
+                    bridgedNames,
+                    [scope.id],
+                  ).map((row) => row.id)
+                : [];
+            const provenanceSeedEntityIds: string[] = [];
+            try {
+              const seedEvidenceSet = new Set(pathSeedEvidence);
+              const relationRows = this.writeGateway.all<{
+                from_entity_id: string;
+                to_entity_id: string;
+                source_evidence_ids_json: string | null;
+              }>(
+                `SELECT from_entity_id, to_entity_id, source_evidence_ids_json
+                   FROM relations
+                  WHERE scope_id = ?
+                    AND predicate NOT IN (${PATH_FLOW_SKIP_PREDICATES.map(() => "?").join(",")})
+                  ORDER BY from_entity_id ASC, to_entity_id ASC, predicate ASC
+                  LIMIT ${PATH_FLOW_RELATION_LIMIT}`,
+                [scope.id, ...PATH_FLOW_SKIP_PREDICATES],
+              );
+              for (const row of relationRows) {
+                const provenance = parseEvidenceIdList(row.source_evidence_ids_json);
+                if (provenance.length === 0) continue;
+                if (!provenance.some((evidenceId) => seedEvidenceSet.has(evidenceId))) {
+                  continue;
+                }
+                if (row.from_entity_id) provenanceSeedEntityIds.push(row.from_entity_id);
+                if (row.to_entity_id) provenanceSeedEntityIds.push(row.to_entity_id);
+              }
+            } catch {
+              // No relations table: the mention/name bridges still seed.
+            }
             const pathSeedEntityIds = [
-              ...new Set(seedMentions.map((mention) => mention.entityId)),
+              ...new Set([
+                ...directSeedEntityIds,
+                ...nameBridgedEntityIds,
+                ...provenanceSeedEntityIds,
+              ]),
             ].slice(0, PPR_MAX_SEED_ENTITIES);
             if (pathSeedEntityIds.length > 0) {
               const edges: Array<{ from: string; to: string }> = [];
@@ -11973,6 +12489,10 @@ export class CortexEngine {
               const graphEntityIds = new Set<string>();
               const addEvidence = (entityId: string, evidenceId: string): void => {
                 if (!evidenceVisible.has(evidenceId)) return;
+                // I11: an untrusted external page never bridges a verified hop.
+                if (evidenceVisible.get(evidenceId)?.integrity === "untrusted_external") {
+                  return;
+                }
                 const list = evidenceByEntity.get(entityId) ?? [];
                 if (list.includes(evidenceId)) return;
                 list.push(evidenceId);
@@ -12042,14 +12562,60 @@ export class CortexEngine {
               // Subject-mention evidence per graph entity: the typed relation's
               // own provenance is sparse, the mention layer names the passages
               // each entity appears in.
+              //
+              // Wave 37-2 bug #1: the mention layer keys the graph entity as
+              // `auto:<normalized_name>`, so the direct `entity_id IN (...)`
+              // lookup alone found nothing on a live scope (exactly zero id
+              // overlap). The same entity is therefore also resolved by name:
+              // `entities.normalized_name` of the discovered ids compared
+              // against `subject_mentions.normalized_surface`, `primary` /
+              // `explicit` mentions only, stopwords dropped, bounded and
+              // deterministically ordered.
               if (graphEntityIds.size > 0) {
+                const graphIds = [...graphEntityIds].slice(0, PPR_MAX_SEED_ENTITIES * 4);
                 const mentionRows = this.enrichmentStore.listSubjectMentionsByEntity(
                   scope.id,
-                  [...graphEntityIds].slice(0, PPR_MAX_SEED_ENTITIES * 4),
+                  graphIds,
                   ["primary", "explicit"],
                 );
                 for (const mention of mentionRows) {
                   addEvidence(mention.entityId, mention.evidenceId);
+                }
+                const nameToEntityIds = new Map<string, string[]>();
+                for (const row of this.queryIn<{ id: string; normalized_name: string }>(
+                  `SELECT id, normalized_name FROM entities
+                    WHERE scope_id = ? AND id IN (__IDS__)`,
+                  graphIds,
+                  [scope.id],
+                )) {
+                  const name = row.normalized_name.trim();
+                  if (name.length < 3 || isRetrievalStopword(name)) continue;
+                  const list = nameToEntityIds.get(name) ?? [];
+                  if (!list.includes(row.id)) list.push(row.id);
+                  nameToEntityIds.set(name, list);
+                }
+                const bridgedEntityNames = [...nameToEntityIds.keys()]
+                  .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+                  .slice(0, PATH_FLOW_NAME_BRIDGE_LIMIT);
+                if (bridgedEntityNames.length > 0) {
+                  const surfacePlaceholders = bridgedEntityNames.map(() => "?").join(",");
+                  const surfaceRows = this.writeGateway.all<{
+                    evidence_id: string;
+                    normalized_surface: string;
+                  }>(
+                    `SELECT evidence_id, normalized_surface FROM subject_mentions
+                      WHERE scope_id = ?
+                        AND mention_class IN ('primary', 'explicit')
+                        AND normalized_surface IN (${surfacePlaceholders})
+                      ORDER BY normalized_surface ASC, evidence_id ASC
+                      LIMIT ${PATH_FLOW_NAME_BRIDGE_LIMIT * 8}`,
+                    [scope.id, ...bridgedEntityNames],
+                  );
+                  for (const row of surfaceRows) {
+                    for (const entityId of nameToEntityIds.get(row.normalized_surface) ?? []) {
+                      addEvidence(entityId, row.evidence_id);
+                    }
+                  }
                 }
               }
               const flow = enumerateFlowPaths({
@@ -12064,9 +12630,22 @@ export class CortexEngine {
               const chainedIds = new Set(chainedHits.map((hit) => hit.id));
               let promoted = 0;
               for (const path of flow.paths) {
+                // Wave 37-2 precision guard: a promoted path passage keeps its
+                // `chainedHits` slot so the GPU cross-encoder reranks it against
+                // every other candidate, but it only *stamps a hop layer* when
+                // the chain is a genuine multi-hop path with non-trivial flow —
+                // a noisy hub passage never claims a reserved deep slot.
+                const stampLayer =
+                  path.flow >= PATH_FLOW_HOP_LAYER_MIN_FLOW &&
+                  path.hops >= PATH_FLOW_HOP_LAYER_MIN_HOPS;
                 for (let hopIndex = 1; hopIndex < path.entities.length; hopIndex += 1) {
                   for (const evidenceId of path.evidenceByHop[hopIndex] ?? []) {
                     if (!evidenceVisible.has(evidenceId)) continue;
+                    if (
+                      evidenceVisible.get(evidenceId)?.integrity === "untrusted_external"
+                    ) {
+                      continue;
+                    }
                     if (chainedIds.has(evidenceId)) continue;
                     chainedIds.add(evidenceId);
                     chainedHits.push({
@@ -12076,15 +12655,15 @@ export class CortexEngine {
                     });
                     // A path hop is a verified structural hop: its layer is the
                     // edge distance from the seed (seeds are layer 1).
-                    if (!hopLayerById.has(evidenceId)) {
+                    if (stampLayer && !hopLayerById.has(evidenceId)) {
                       hopLayerById.set(evidenceId, Math.min(4, hopIndex + 1));
                     }
                     promoted += 1;
-                    if (promoted >= PATH_FLOW_MAX_PROMOTED) break;
+                    if (promoted >= PATH_FLOW_CHAINED_PROMOTION_LIMIT) break;
                   }
-                  if (promoted >= PATH_FLOW_MAX_PROMOTED) break;
+                  if (promoted >= PATH_FLOW_CHAINED_PROMOTION_LIMIT) break;
                 }
-                if (promoted >= PATH_FLOW_MAX_PROMOTED) break;
+                if (promoted >= PATH_FLOW_CHAINED_PROMOTION_LIMIT) break;
               }
             }
           } catch {
@@ -14543,7 +15122,7 @@ export class CortexEngine {
             slots,
           ).map((entry) => entry.candidate);
         const reserved = (() => {
-          if (ablation.coverageWindow === false) return layerReserved();
+          if (ablation.coverageWindow !== true) return layerReserved();
           try {
             // Rank-shaped score scale (see `coverageWindowScores`): a linear
             // `length - rank` collapses rank 6 of a narrow pool to ~0.14 and
@@ -14588,16 +15167,21 @@ export class CortexEngine {
     // Wave 35 ablation. `partitionSlotsByPathEndpoint` stays exported from
     // `path-flow.ts` and the barrel, reachable for a caller that wants it.
 
-    // ---- Wave 35B-2: common-neighbor gap closure + WikiSetRisk R_G repair ----
+    // ---- Wave 35B-2 / Wave 37-2: common-neighbor gap closure + R_G repair ----
     //
     // Live Wave 34 telemetry: 5 of 16 four-hop queries already had three of four
     // gold documents at ranks 1–3 — the window was missing only the one
     // intermediate passage that *connects* them. Such a passage is structurally
     // visible without a label: it is a common neighbor of two already-selected
-    // passages. The repair reads the undirected evidence adjacency of the top-5
-    // (trusted `evidence_links` kinds plus typed-relation co-evidence), and is
-    // accepted only when it strictly raises the set's internal edge count — so
-    // it can add connectivity, never remove it. Zero extra model calls.
+    // passages. Wave 37-2 forensics on the live 4-hop set: 9 of the 14 missed
+    // queries already held 3 of 4 gold documents in the top-5, and the missing
+    // fourth was a 1-hop typed-relation or rare `subject_mentions` (`df` in
+    // `[2, 6]`) neighbor — while the old single-row provenance loop found *zero*
+    // cross-document edges because 99.9 % of relation rows name exactly one
+    // evidence id. The adjacency is therefore the full cross-document bridge map
+    // (`buildCrossDocBridgeAdjacency`: trusted `evidence_links`, typed-relation
+    // entity bridges and rare mention bridges), and the repair is accepted only
+    // when it strictly raises the set's internal edge count. Zero model calls.
     if (
       ablation.setRisk !== false &&
       (pipeline.policy?.profile === "deep_mediated" ||
@@ -14608,79 +15192,43 @@ export class CortexEngine {
         const topIds = orderedCandidates
           .slice(0, FRAGMENTATION_REPAIR_TOP)
           .map((candidate) => candidate.id);
-        const topSet = new Set(topIds);
-        const adjacency = new Map<string, AdjacencyNeighbor[]>();
-        const addAdjacent = (left: string, right: string, weight: number): void => {
-          if (left === right || left.length === 0 || right.length === 0) return;
-          if (!evidenceVisible.has(left) || !evidenceVisible.has(right)) return;
-          const forward = adjacency.get(left) ?? [];
-          if (!forward.some((entry) => entry.id === right)) {
-            forward.push({ id: right, weight });
-            adjacency.set(left, forward);
-          }
-          const backward = adjacency.get(right) ?? [];
-          if (!backward.some((entry) => entry.id === left)) {
-            backward.push({ id: left, weight });
-            adjacency.set(right, backward);
-          }
-        };
-        for (const link of this.enrichmentStore.listEvidenceLinksFrom(scope.id, topIds, {
-          excludeUntrusted: true,
-          limit: EVIDENCE_ADJACENCY_LIMIT,
-        })) {
-          if (!topSet.has(link.srcEvidenceId) && !topSet.has(link.dstEvidenceId)) continue;
-          const trusted =
-            link.kind === "relation_grounded" ||
-            link.kind === "claim_algebra" ||
-            link.kind === "join_key" ||
-            link.kind === "endpoint_alignment";
-          if (!trusted) continue;
-          addAdjacent(
-            link.srcEvidenceId,
-            link.dstEvidenceId,
-            typeof link.confidence === "number" && Number.isFinite(link.confidence)
-              ? link.confidence
-              : 1,
-          );
-        }
-        // Typed relations whose provenance names two of the top-5 passages are
-        // co-evidence: the same relation asserts both, so they share a subject.
-        const relationRows = this.writeGateway.all<{
-          source_evidence_ids_json: string | null;
-        }>(
-          `SELECT source_evidence_ids_json FROM relations
-            WHERE scope_id = ?
-              AND predicate NOT IN (${PATH_FLOW_SKIP_PREDICATES.map(() => "?").join(",")})
-            ORDER BY from_entity_id ASC, to_entity_id ASC, predicate ASC
-            LIMIT ${PATH_FLOW_RELATION_LIMIT}`,
-          [scope.id, ...PATH_FLOW_SKIP_PREDICATES],
+        const adjacency = this.buildCrossDocBridgeAdjacency(
+          scope.id,
+          topIds,
+          evidenceVisible,
         );
-        for (const row of relationRows) {
-          let provenance: string[] = [];
-          try {
-            const parsed = row.source_evidence_ids_json
-              ? (JSON.parse(row.source_evidence_ids_json) as unknown)
-              : [];
-            if (Array.isArray(parsed)) {
-              provenance = parsed.filter((entry): entry is string => typeof entry === "string");
-            }
-          } catch {
-            provenance = [];
-          }
-          const selected = provenance.filter((id) => topSet.has(id));
-          for (let left = 0; left < selected.length; left += 1) {
-            for (let right = left + 1; right < selected.length; right += 1) {
-              addAdjacent(selected[left] as string, selected[right] as string, 1);
-            }
-          }
-        }
         const repair = proposeFragmentationRepair({
           selected: topIds,
           adjacency,
           k: Math.min(k, FRAGMENTATION_REPAIR_TOP),
           minFragmentation: FRAGMENTATION_REPAIR_MIN,
         });
-        if (repair.accepted && repair.added.length > 0) {
+        const repairBridgeId =
+          repair.accepted && repair.added.length > 0
+            ? (repair.added[0] as string)
+            : undefined;
+        // Place B precision floor: a repaired bridge the pass never retrieved
+        // must genuinely bridge two of the top-5 passages (≥2 distinct anchors)
+        // with real structural weight — never a single weak edge.
+        const acceptedBridgeProven =
+          repairBridgeId === undefined
+            ? false
+            : orderedCandidates.some((candidate) => candidate.id === repairBridgeId)
+              ? true
+              : (() => {
+                  const [addedBridge] = findCommonNeighborBridges({
+                    selectedIds: topIds,
+                    adjacency,
+                    maxBridges: 1,
+                  });
+                  return (
+                    addedBridge !== undefined &&
+                    addedBridge.id === repairBridgeId &&
+                    addedBridge.connectedCount >= 2 &&
+                    addedBridge.totalWeight >= BRIDGE_REPAIR_MIN_TOTAL_WEIGHT
+                  );
+                })();
+        if (repair.accepted && repair.added.length > 0 && acceptedBridgeProven) {
           const byId = new Map(orderedCandidates.map((candidate) => [candidate.id, candidate] as const));
           /**
            * The repair returns the *exact* repaired set in its repaired order:
@@ -14756,7 +15304,7 @@ export class CortexEngine {
     // aspect×entity organizer, so both arms already have their floor when the
     // organizer fills the remaining cells. Strictly permutation-only.
     if (
-      ablation.comparativeFairness !== false &&
+      ablation.comparativeFairness === true &&
       pipeline.escalates === true &&
       pipeline.policy?.profile === "comparative_dual" &&
       k >= 4 &&
@@ -15021,7 +15569,7 @@ export class CortexEngine {
     // the head's can never earn a slot by novelty, however novel its theme.
     // Rank 0 stays pinned; the output is a strict permutation.
     if (
-      ablation.predicateScan !== false &&
+      ablation.predicateScan === true &&
       pipeline.escalates === true &&
       pipeline.policy?.profile === "global_synthesis" &&
       k >= 6 &&
@@ -15508,15 +16056,29 @@ export class CortexEngine {
       // overview question is the only shape where a near-duplicate really is a
       // paraphrase of one passage rather than a second supporting fact.
       const multiResultQueryShape = this.isGlobalQuery(query);
+      // Wave 37-2 bug #3: a query the router *escalated* into
+      // `global_synthesis` or `comparative_dual` is a synthesis / comparison
+      // window even when `isGlobalQuery` says `false` (live `crossdoc_synthesis`:
+      // `q:cd:orbital:3`, `q:cd:orbital:1`, `q:cd:semiconductor:2`,
+      // `q:cd:coastal:3` kept `dup1`/`dup2`/`dup3` paraphrases in the top-8).
+      // The profile — never the query text, never a suite name — is the shape
+      // signal, and `0.90` still backfills the window to exact `k` from the
+      // pre-cut pool tail. Tier C and every `deep_mediated` /
+      // `targeted_bridge` / multi-hop pass keep their supporting passages.
+      const escalatedSynthesisProfile =
+        pipeline.policy?.profile === "global_synthesis" ||
+        pipeline.policy?.profile === "comparative_dual";
       const dedupThreshold: number | undefined =
         typeof explicitDedupThreshold === "number" && Number.isFinite(explicitDedupThreshold)
           ? explicitDedupThreshold > 0 && explicitDedupThreshold <= 1
             ? explicitDedupThreshold
             : undefined
-          : this.embedder.minCosine !== undefined &&
-              k >= DEFAULT_DEDUP_MIN_K &&
-              multiResultQueryShape
-            ? DEFAULT_DEDUP_COSINE_THRESHOLD
+          : this.embedder.minCosine !== undefined && k >= DEFAULT_DEDUP_MIN_K
+            ? escalatedSynthesisProfile
+              ? DEFAULT_SYNTHESIS_DEDUP_COSINE_THRESHOLD
+              : multiResultQueryShape
+                ? DEFAULT_DEDUP_COSINE_THRESHOLD
+                : undefined
             : undefined;
       // Dedup selects from the *pre-cut* ranked pool (`k`..`2k`, bounded) so it
       // can backfill from the tail and keep the full `k`; deduping the already
