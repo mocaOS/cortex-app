@@ -7,6 +7,8 @@
  */
 
 import {
+  ALL_SCOPES_WILDCARD,
+  CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
 } from "@mocaos/cortex-core";
 import type {
@@ -102,6 +104,7 @@ import {
   type ReembedScopeOptions,
   type ReembedStatusOptions,
   type ReembedStatusResponse,
+  resolveReadScopes,
   type UpdateConnectorSourceInput,
   type UpdateGitSourceInput,
   type UpdateWebhookInput,
@@ -440,7 +443,10 @@ export class CortexHttpClient implements CortexClientInterface {
   private readonly maxRetries: number;
   private readonly retryBaseDelayMs: number;
   private readonly extraHeaders: Record<string, string>;
+  /** Single-scope default (pinned scope, else `scope:private`). */
   private readonly defaultScopeId: string;
+  private readonly pinnedScopeId?: string;
+  private readonly defaultWriteScopeId: string;
 
   constructor(options: CortexHttpOptions) {
     if (!options || !options.baseUrl) {
@@ -466,7 +472,17 @@ export class CortexHttpClient implements CortexClientInterface {
     this.maxRetries = Math.max(0, options.maxRetries ?? DEFAULT_MAX_RETRIES);
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
     this.extraHeaders = options.headers ?? {};
-    this.defaultScopeId = options.scopeId ?? DEFAULT_PRIVATE_SCOPE_ID;
+    // A pin is an explicitly requested concrete scope. `"*"` is a read target,
+    // never a client default, so it does not pin the client.
+    const requestedScope = options.scopeId?.trim();
+    this.pinnedScopeId =
+      requestedScope !== undefined &&
+      requestedScope.length > 0 &&
+      requestedScope !== ALL_SCOPES_WILDCARD
+        ? requestedScope
+        : undefined;
+    this.defaultScopeId = this.pinnedScopeId ?? DEFAULT_PRIVATE_SCOPE_ID;
+    this.defaultWriteScopeId = this.defaultScopeId;
   }
 
   // ---- introspection ----
@@ -485,7 +501,7 @@ export class CortexHttpClient implements CortexClientInterface {
 
   async record(input: RecordInput, _signer?: PrincipalKeypair): Promise<EvidenceRecord> {
     const body = withoutUndefined({
-      scope: input.scopeId ?? this.defaultScopeId,
+      scope: this.writeScope(input.scopeId, "record"),
       content: input.content,
       source_uri: input.sourceUri,
       source_class: input.sourceClass,
@@ -505,7 +521,7 @@ export class CortexHttpClient implements CortexClientInterface {
 
   async recall(request: RecallInput): Promise<RecallResponse> {
     const body = withoutUndefined({
-      scope: request.scopeId ?? this.defaultScopeId,
+      ...this.recallScopeFields(request),
       query: request.query,
       k: request.k,
       max_tokens: request.maxTokens,
@@ -523,7 +539,7 @@ export class CortexHttpClient implements CortexClientInterface {
 
   async assert(input: AssertInput, _signer?: PrincipalKeypair): Promise<BeliefRecord> {
     const body = withoutUndefined({
-      scope: input.scopeId ?? this.defaultScopeId,
+      scope: this.writeScope(input.scopeId, "assert"),
       content: input.content,
       kind: input.kind,
       operation: input.operation,
@@ -546,7 +562,7 @@ export class CortexHttpClient implements CortexClientInterface {
 
   async forget(input: ForgetRequest, _signer?: PrincipalKeypair): Promise<ForgetResult> {
     const body = withoutUndefined({
-      scope: input.scopeId ?? this.defaultScopeId,
+      scope: this.writeScope(input.scopeId, "forget"),
       evidence_id: input.evidenceId,
       belief_id: input.beliefId,
       value: input.value,
@@ -590,7 +606,7 @@ export class CortexHttpClient implements CortexClientInterface {
   /** `GET /v1/graph/core` — highest-degree connected entities plus real edges. */
   async graphCore(options: GraphCoreInput = {}): Promise<GraphCoreResult> {
     const params: Record<string, string | number | boolean | undefined> = {
-      scope: options.scope ?? this.defaultScopeId,
+      ...this.readScopeQuery(options.scope, options.scopeIds),
       limit: options.limit,
       connectedOnly: options.connectedOnly,
     };
@@ -620,7 +636,7 @@ export class CortexHttpClient implements CortexClientInterface {
   /** `GET /v1/graph/entity?q=` — indexed entity lookup with evidence passages. */
   async lookupEntity(query: string, options: LookupEntityOptions = {}): Promise<EntityLookupResult> {
     const params: Record<string, string | number | boolean | undefined> = {
-      scope: options.scope ?? this.defaultScopeId,
+      ...this.readScopeQuery(options.scope, options.scopeIds),
       q: query,
       limit: options.limit,
       neighborLimit: options.neighborLimit,
@@ -636,7 +652,7 @@ export class CortexHttpClient implements CortexClientInterface {
     options: CommunitySearchOptions = {},
   ): Promise<CommunitySearchResult> {
     const params: Record<string, string | number | boolean | undefined> = {
-      scope: options.scope ?? this.defaultScopeId,
+      ...this.readScopeQuery(options.scope, options.scopeIds),
       q: query,
       limit: options.limit,
     };
@@ -652,7 +668,7 @@ export class CortexHttpClient implements CortexClientInterface {
   /** `GET /v1/documents` — one row per distinct active source document. */
   async listDocuments(options: ListDocumentsOptions = {}): Promise<ScopeDocumentsResult> {
     const params: Record<string, string | number | boolean | undefined> = {
-      scope: options.scope ?? this.defaultScopeId,
+      ...this.readScopeQuery(options.scope, options.scopeIds),
       q: options.query,
       sourceType: options.sourceType,
       enrichment: options.enrichment,
@@ -664,7 +680,9 @@ export class CortexHttpClient implements CortexClientInterface {
     if (obj && Array.isArray(obj.documents)) {
       const documents = obj.documents as ScopeDocumentsResult["documents"];
       return {
-        scopeId: typeof obj.scopeId === "string" ? obj.scopeId : (options.scope ?? this.defaultScopeId),
+        scopeId: typeof obj.scopeId === "string"
+          ? obj.scopeId
+          : this.readScopeLabel(options.scope, options.scopeIds),
         total: typeof obj.total === "number" ? obj.total : documents.length,
         offset: typeof obj.offset === "number" ? obj.offset : (options.offset ?? 0),
         limit: typeof obj.limit === "number" ? obj.limit : (options.limit ?? documents.length),
@@ -685,7 +703,7 @@ export class CortexHttpClient implements CortexClientInterface {
     options: DeleteDocumentOptions = {},
   ): Promise<ForgetBySourceResult> {
     const body = withoutUndefined({
-      scopeId: options.scope ?? this.defaultScopeId,
+      scopeId: this.writeScope(options.scope, "deleteDocument"),
       sourceUri,
       reason: options.reason,
     });
@@ -702,7 +720,7 @@ export class CortexHttpClient implements CortexClientInterface {
    */
   async enrichScope(options: EnrichScopeOptions = {}): Promise<EnrichJobResponse> {
     const body = withoutUndefined({
-      scopeId: options.scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(options.scopeId, "enrichScope"),
       concurrency: options.concurrency,
       chunksPerCall: options.chunksPerCall,
       mode: options.mode,
@@ -733,7 +751,7 @@ export class CortexHttpClient implements CortexClientInterface {
    */
   async reembedScope(options: ReembedScopeOptions = {}): Promise<ReembedJobResponse> {
     const body = withoutUndefined({
-      scopeId: options.scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(options.scopeId, "reembedScope"),
       concurrency: options.concurrency,
       batchSize: options.batchSize,
       force: options.force,
@@ -757,12 +775,12 @@ export class CortexHttpClient implements CortexClientInterface {
    */
   async abortEnrich(options: { scopeId?: string; jobId?: string } = {}): Promise<AbortJobResponse> {
     const body = withoutUndefined({
-      scopeId: options.scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(options.scopeId, "abortEnrich"),
       jobId: options.jobId,
     });
     const payload = await this.request<unknown>("POST", "/v1/enrich/abort", body);
     return abortJobResponse(payload, {
-      scopeId: options.scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(options.scopeId, "abortEnrich"),
       ...(options.jobId !== undefined ? { jobId: options.jobId } : {}),
     });
   }
@@ -775,12 +793,12 @@ export class CortexHttpClient implements CortexClientInterface {
     options: { scopeId?: string; jobId?: string } = {},
   ): Promise<AbortJobResponse> {
     const body = withoutUndefined({
-      scopeId: options.scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(options.scopeId, "abortReembed"),
       jobId: options.jobId,
     });
     const payload = await this.request<unknown>("POST", "/v1/reembed/abort", body);
     return abortJobResponse(payload, {
-      scopeId: options.scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(options.scopeId, "abortReembed"),
       ...(options.jobId !== undefined ? { jobId: options.jobId } : {}),
     });
   }
@@ -807,7 +825,7 @@ export class CortexHttpClient implements CortexClientInterface {
     curatorToken?: string,
   ): Promise<ResolveConflictResult> {
     const body = withoutUndefined({
-      scopeId: input.scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(input.scopeId, "resolveConflict"),
       claimKey: input.claimKey,
       action: input.action,
       winnerBeliefId: input.winnerBeliefId,
@@ -852,7 +870,7 @@ export class CortexHttpClient implements CortexClientInterface {
     options: Omit<PruneExpiredOptions, "scopeId"> & { scopeId?: string } = {},
   ): Promise<PruneExpiredReport> {
     const body = withoutUndefined({
-      scopeId: options.scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(options.scopeId, "pruneExpired"),
       now: options.now,
       dryRun: options.dryRun,
       taskTtlMs: options.taskTtlMs,
@@ -918,7 +936,7 @@ export class CortexHttpClient implements CortexClientInterface {
 
   async createWatch(input: WatchInput, _signer?: PrincipalKeypair): Promise<WatchRecord> {
     const body = withoutUndefined({
-      scope: input.scopeId ?? this.defaultScopeId,
+      scope: this.writeScope(input.scopeId, "createWatch"),
       query: input.query,
       active: input.active,
       watch_id: input.watchId,
@@ -988,7 +1006,7 @@ export class CortexHttpClient implements CortexClientInterface {
   async createWorkOrder(input: WorkOrderInput, _signer?: PrincipalKeypair): Promise<WorkOrder> {
     const body = withoutUndefined({
       action: "create",
-      scope: input.scopeId ?? this.defaultScopeId,
+      scope: this.writeScope(input.scopeId, "createWorkOrder"),
       kind: input.kind,
       operation: input.operation,
       work_order_id: input.workOrderId,
@@ -1039,7 +1057,7 @@ export class CortexHttpClient implements CortexClientInterface {
   /** `POST /v1/webhooks` — subscribe an endpoint to watch/conflict/sync events. */
   async createWebhook(input: CreateWebhookInput): Promise<WebhookRecord> {
     const body = withoutUndefined({
-      scopeId: input.scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(input.scopeId, "createWebhook"),
       url: input.url,
       name: input.name,
       events: input.events ? [...input.events] : undefined,
@@ -1157,7 +1175,7 @@ export class CortexHttpClient implements CortexClientInterface {
   /** `POST /v1/sources/github` — connect a repository for auto-ingest. */
   async connectGithubSource(input: ConnectGithubSourceInput): Promise<GithubSourceRecord> {
     const body = withoutUndefined({
-      scopeId: input.scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(input.scopeId, "connectGithubSource"),
       name: input.name,
       repoUrl: input.repoUrl,
       branch: input.branch,
@@ -1238,7 +1256,7 @@ export class CortexHttpClient implements CortexClientInterface {
   /** `POST /v1/sources/git` — connect a repository for auto-ingest. */
   async connectGitSource(input: ConnectGitSourceInput): Promise<GitSourceRecord> {
     const body = withoutUndefined({
-      scopeId: input.scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(input.scopeId, "connectGitSource"),
       name: input.name,
       repoUrl: input.repoUrl,
       vendor: input.vendor,
@@ -1357,7 +1375,7 @@ export class CortexHttpClient implements CortexClientInterface {
   /** `POST /v1/sources/connectors` — create a configured connector source. */
   async connectConnectorSource(input: CreateConnectorSourceInput): Promise<ConnectorSourceRecord> {
     const body = withoutUndefined({
-      scopeId: input.scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(input.scopeId, "connectConnectorSource"),
       pluginId: input.pluginId,
       name: input.name,
       config: input.config,
@@ -1440,7 +1458,7 @@ export class CortexHttpClient implements CortexClientInterface {
   /** `POST /v1/pages` — create one page and return its rendered Markdown. */
   async createPage(input: CreatePageInput): Promise<{ page: KnowledgePage; markdown: string }> {
     const body = withoutUndefined({
-      scopeId: input.scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(input.scopeId, "createPage"),
       slug: input.slug,
       title: input.title,
       sections: input.sections,
@@ -1468,7 +1486,7 @@ export class CortexHttpClient implements CortexClientInterface {
     input: PagePatchInput,
   ): Promise<{ page: KnowledgePage; markdown: string }> {
     const body = withoutUndefined({
-      scopeId: input.scopeId ?? this.defaultScopeId,
+      scopeId: this.writeScope(input.scopeId, "patchPage"),
       ops: input.ops,
       reason: input.reason,
     });
@@ -1577,6 +1595,82 @@ export class CortexHttpClient implements CortexClientInterface {
 
   close(): void {
     // Stateless HTTP client: nothing to release.
+  }
+
+  // ---- scope resolution ----
+
+  /**
+   * Resolve a write target: strictly one concrete scope, defaulting to the
+   * pinned scope (or `scope:private`). `"*"` is a read wildcard, never a write
+   * target, and is rejected locally before any request is sent.
+   */
+  private writeScope(scopeId: string | undefined, operation: string): string {
+    const resolved = scopeId ?? this.defaultWriteScopeId;
+    if (resolved.trim() === ALL_SCOPES_WILDCARD) {
+      throw new CortexError(
+        "invalid_request",
+        `${operation}() is a write and cannot target scope "*"`,
+        { scopeId: resolved },
+      );
+    }
+    return resolved;
+  }
+
+  /**
+   * Encode a multi-scope read target as a query string (`cortex/multi-scope@1`
+   * R1): `?scope=*` for a wildcard, `?scopes=a,b` for an explicit list,
+   * `?scope=<id>` for an explicit or pinned concrete scope, and no scope
+   * parameter at all for an unpinned default so the daemon clips the request to
+   * every authorized scope.
+   */
+  private readScopeQuery(
+    scope: string | undefined,
+    scopeIds: readonly string[] | "*" | undefined,
+  ): { scope?: string; scopes?: string } {
+    const resolved = resolveReadScopes(scope, scopeIds, this.pinnedScopeId);
+    if (scopeIds !== undefined) {
+      if (resolved.kind === "wildcard") return { scope: ALL_SCOPES_WILDCARD };
+      if (resolved.kind === "multi") return { scopes: resolved.scopeIds.join(",") };
+      return { scope: resolved.scopeId };
+    }
+    if (scope !== undefined) {
+      return { scope: scope === ALL_SCOPES_WILDCARD ? ALL_SCOPES_WILDCARD : scope };
+    }
+    if (this.pinnedScopeId !== undefined) return { scope: this.pinnedScopeId };
+    return {};
+  }
+
+  /**
+   * Encode a recall target in the JSON body: an explicit `scopeIds` is sent as
+   * `scopeIds` (never alongside `scope`), an explicit or pinned concrete scope
+   * as `scope`, and an unpinned default omits both so the daemon runs the full
+   * authorized-scope recall.
+   */
+  private recallScopeFields(
+    request: RecallInput,
+  ): { scope?: string; scopeIds?: readonly string[] | "*" } {
+    const resolved = resolveReadScopes(request.scopeId, request.scopeIds, this.pinnedScopeId);
+    if (request.scopeIds !== undefined) {
+      return {
+        scopeIds: resolved.kind === "multi" ? resolved.scopeIds : ALL_SCOPES_WILDCARD,
+      };
+    }
+    if (request.scopeId !== undefined) return { scope: request.scopeId };
+    if (this.pinnedScopeId !== undefined) return { scope: this.pinnedScopeId };
+    return {};
+  }
+
+  /**
+   * The `scopeId` label for a response that omits it: the concrete scope for an
+   * explicit/pinned single-scope read, and `"*"` for a wildcard, explicit list
+   * or unpinned default (which the daemon serves as a multi-scope projection).
+   */
+  private readScopeLabel(
+    scope: string | undefined,
+    scopeIds: readonly string[] | "*" | undefined,
+  ): string {
+    const resolved = resolveReadScopes(scope, scopeIds, this.pinnedScopeId);
+    return resolved.kind === "single" ? resolved.scopeId : ALL_SCOPES_WILDCARD;
   }
 
   // ---- transport ----

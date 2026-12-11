@@ -95,6 +95,7 @@ export type {
   ScopeDocumentSummary,
   ScopeDocumentsOptions,
   ScopeDocumentsResult,
+  ScopeFacet,
   ScopeKind,
   ScopeOntology,
   ScopePolicy,
@@ -118,6 +119,7 @@ export type {
 } from "@mocaos/cortex-core";
 
 export {
+  ALL_SCOPES_WILDCARD,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   DeterministicMultilingualEmbedder,
@@ -177,6 +179,7 @@ import type {
   WorkOrderListFilter,
 } from "@mocaos/cortex-core";
 import type { DatabaseHandle } from "@mocaos/cortex-core";
+import { ALL_SCOPES_WILDCARD, CortexError } from "@mocaos/cortex-core";
 
 /** Version reported by `health()` on both clients. */
 export const SDK_VERSION = "2.0.0";
@@ -215,7 +218,11 @@ export interface LocalCortexOptions {
   reranker?: Reranker;
   /** Clock injection. Defaults to `Date.now`. */
   now?: () => number;
-  /** Default scope for calls that omit one. Defaults to `"scope:private"`. */
+  /**
+   * Pins the client to one concrete scope: reads default to it and writes
+   * target it. `"*"` is a read wildcard, not a pin. Leave it unset to default
+   * writes to `"scope:private"` while reads span every authorized scope.
+   */
   scopeId?: string;
   /** Default output directory for `exportMarkdown()`. Defaults to `~/.cortex/export`. */
   markdownDir?: string;
@@ -239,7 +246,11 @@ export interface CortexHttpOptions {
   retryBaseDelayMs?: number;
   /** Extra headers merged into every request. */
   headers?: Record<string, string>;
-  /** Default scope for calls that omit one. Defaults to `"scope:private"`. */
+  /**
+   * Pins the client to one concrete scope: reads default to it and writes
+   * target it. `"*"` is a read wildcard, not a pin. Leave it unset to default
+   * writes to `"scope:private"` while reads span every authorized scope.
+   */
   scopeId?: string;
 }
 
@@ -417,7 +428,12 @@ export interface CortexHealth {
 
 /** Evidence input with an optional scope that falls back to the client default. */
 export type RecordInput = Omit<EvidenceInput, "scopeId"> & { scopeId?: string };
-/** Recall request with an optional scope that falls back to the client default. */
+/**
+ * Recall request. `scopeId`/`scopeIds` follow the multi-scope read rules: an
+ * explicit concrete `scopeId` (or a pinned client) stays strictly single-scope,
+ * `"*"` / an explicit list searches that set, and an unpinned client with
+ * neither searches every authorized scope.
+ */
 export type RecallInput = Omit<RecallRequest, "scopeId"> & { scopeId?: string };
 /** Belief input with an optional scope that falls back to the client default. */
 export type AssertInput = Omit<BeliefInput, "scopeId"> & { scopeId?: string };
@@ -429,12 +445,18 @@ export type WatchInput = Omit<CreateWatchInput, "scopeId"> & { scopeId?: string 
 export type WorkOrderInput = Omit<CreateWorkOrderInput, "scopeId"> & { scopeId?: string };
 
 /** Scope-aware options for `graphCore()`. */
-export type GraphCoreInput = GraphCoreOptions & { scope?: string };
+export type GraphCoreInput = GraphCoreOptions & {
+  scope?: string;
+  /** Explicit multi-scope list or `"*"`; cannot be combined with `scope`. */
+  scopeIds?: readonly string[] | "*";
+};
 /** Scope-aware options for `graphNeighborhood()`. */
 export type GraphNeighborhoodInput = GraphNeighborhoodOptions & { scope?: string };
 /** Scope-aware options for `lookupEntity()`. */
 export interface LookupEntityOptions {
   scope?: string;
+  /** Explicit multi-scope list or `"*"`; cannot be combined with `scope`. */
+  scopeIds?: readonly string[] | "*";
   limit?: number;
   neighborLimit?: number;
   evidenceLimit?: number;
@@ -442,14 +464,106 @@ export interface LookupEntityOptions {
 /** Scope-aware options for `searchCommunities()`. */
 export interface CommunitySearchOptions {
   scope?: string;
+  /** Explicit multi-scope list or `"*"`; cannot be combined with `scope`. */
+  scopeIds?: readonly string[] | "*";
   limit?: number;
 }
 /** Scope-aware options for `listDocuments()`. */
-export type ListDocumentsOptions = ScopeDocumentsOptions & { scope?: string };
+export type ListDocumentsOptions = ScopeDocumentsOptions & {
+  scope?: string;
+  /** Explicit multi-scope list or `"*"`; cannot be combined with `scope`. */
+  scopeIds?: readonly string[] | "*";
+};
 /** Scope-aware options for `deleteDocument()`. */
 export interface DeleteDocumentOptions {
   scope?: string;
   reason?: string;
+}
+
+/**
+ * The resolved read target of an SDK read call (`cortex/multi-scope@1` R1–R3).
+ *
+ * - `wildcard` — every scope the caller is authorized to read (`"*"`);
+ * - `single` — one concrete scope, the byte-identical single-scope pipeline;
+ * - `multi` — an explicit, deduplicated, caller-ordered scope list.
+ */
+export type ReadScopeResolution =
+  | { kind: "wildcard" }
+  | { kind: "single"; scopeId: string }
+  | { kind: "multi"; scopeIds: string[] };
+
+/**
+ * Validate and resolve a multi-scope read request (R1) for both SDK clients.
+ *
+ * Precedence: an explicit `scopeIds` wins, then an explicit `scopeId`, then the
+ * client's pinned scope, then the unpinned default (every authorized scope).
+ * A singular and a plural parameter can never be combined, an explicit empty
+ * list is rejected, concrete list entries are trimmed, and the only valid
+ * wildcard array form is `["*"]` — a mixed array such as
+ * `["scope:a", "*"]` is rejected as `invalid_request`.
+ */
+export function resolveReadScopes(
+  scopeId: string | undefined,
+  scopeIds: readonly string[] | "*" | undefined,
+  pinnedScopeId: string | undefined,
+): ReadScopeResolution {
+  const rawScopeId: unknown = scopeId;
+  const rawScopeIds: unknown = scopeIds;
+
+  if (rawScopeId !== undefined && typeof rawScopeId !== "string") {
+    throw new CortexError("invalid_request", "scopeId must be a string");
+  }
+  if (typeof rawScopeId === "string" && rawScopeId.trim().length === 0) {
+    throw new CortexError("invalid_request", "scopeId must be a non-empty string");
+  }
+  if (rawScopeIds !== undefined) {
+    if (typeof rawScopeIds === "string" && rawScopeIds !== ALL_SCOPES_WILDCARD) {
+      throw new CortexError("invalid_request", 'scopeIds must be an array or "*"');
+    }
+    if (!Array.isArray(rawScopeIds) && rawScopeIds !== ALL_SCOPES_WILDCARD) {
+      throw new CortexError("invalid_request", 'scopeIds must be an array or "*"');
+    }
+    if (Array.isArray(rawScopeIds) && rawScopeIds.length === 0) {
+      throw new CortexError("invalid_request", "scopeIds must not be an empty array");
+    }
+  }
+  if (rawScopeId !== undefined && rawScopeIds !== undefined) {
+    throw new CortexError(
+      "invalid_request",
+      "scopeId cannot be combined with scopeIds on a read request",
+      { scopeId: rawScopeId },
+    );
+  }
+
+  if (rawScopeIds === ALL_SCOPES_WILDCARD) return { kind: "wildcard" };
+  if (Array.isArray(rawScopeIds)) {
+    const wildcardEntries = rawScopeIds.filter((entry) => entry === ALL_SCOPES_WILDCARD);
+    if (wildcardEntries.length > 0) {
+      if (rawScopeIds.length > 1) {
+        throw new CortexError("invalid_request", 'a wildcard scopeIds array must be exactly ["*"]');
+      }
+      return { kind: "wildcard" };
+    }
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of rawScopeIds) {
+      const trimmed = typeof entry === "string" ? entry.trim() : "";
+      if (trimmed.length === 0) {
+        throw new CortexError("invalid_request", "scopeIds entries must be non-empty strings");
+      }
+      if (seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      deduped.push(trimmed);
+    }
+    return { kind: "multi", scopeIds: deduped };
+  }
+  if (typeof rawScopeId === "string") {
+    return rawScopeId === ALL_SCOPES_WILDCARD
+      ? { kind: "wildcard" }
+      : { kind: "single", scopeId: rawScopeId };
+  }
+  if (pinnedScopeId !== undefined) return { kind: "single", scopeId: pinnedScopeId };
+  return { kind: "wildcard" };
 }
 
 /** Options for `CortexHttpClient.listApiKeys()`. */
