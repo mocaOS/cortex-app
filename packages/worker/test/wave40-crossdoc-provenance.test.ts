@@ -36,10 +36,13 @@ import {
   type CompilerLlmClient,
 } from "../src/index.ts";
 import {
+  buildGroundingTextIndex,
   buildWireScaffold,
   decodeExtractionWire,
   findGroundedChunkIndexes,
   groundEntityChunkIndexes,
+  type WireScaffold,
+  type WireScaffoldEntry,
 } from "../src/wire-format.ts";
 
 /* --------------------------------------------------------------- fixtures */
@@ -199,6 +202,32 @@ describe("Wave 40B — groundEntityChunkIndexes", () => {
       }),
     ).toEqual([1]);
   });
+
+  test("single-doc grounding outranks a mis-indexed relation tuple (P1-1)", () => {
+    const sameDoc = [COASTAL_DOC, CONSENSUS_DOC];
+    expect(
+      groundEntityChunkIndexes([], ["Raft consensus"], sameDoc, {
+        isMultiDocument: false,
+        // The relation cited chunk 0, but the surface only lives in chunk 1.
+        claimOrRelationChunks: [0],
+      }),
+    ).toEqual([1]);
+  });
+
+  test("a precomputed grounding index is behavior-identical to raw chunk texts", () => {
+    const index = buildGroundingTextIndex(CROSS_DOC_CHUNKS);
+    for (const names of [
+      ["managed wetland"],
+      ["Velmociclib"],
+      ["CR"],
+      ["US"],
+      ["five replica quorum"],
+    ]) {
+      expect(findGroundedChunkIndexes(names, index)).toEqual(
+        findGroundedChunkIndexes(names, CROSS_DOC_CHUNKS),
+      );
+    }
+  });
 });
 
 /* ----------------------------------------------- 2. wire decoder */
@@ -307,6 +336,151 @@ describe("Wave 40B — decodeExtractionWire multi-document provenance", () => {
     expect(entityChunks(decoded, "Raft consensus")).toEqual([1]);
     // A same-document relation keeps the declared index untouched.
     expect(relationsOf(decoded)[0]?.chunks).toEqual([1]);
+  });
+
+  test("single-doc omitted `e[4]` keeps the grounded chunk over a miscited relation (P1-1)", () => {
+    const sameDocChunks = [COASTAL_DOC, CONSENSUS_DOC];
+    const decoded = decodeExtractionWire(
+      {
+        v: 1,
+        e: [["N1", "Raft consensus", "Concept", []]],
+        // The tuple miscites chunk 0, but the surface only lives in chunk 1.
+        t: [["N1", "N1", "PART_OF", 0]],
+      },
+      buildWireScaffold({
+        scopeId: "scope:wave40b-p1-1",
+        chunks: sameDocChunks.map((content, index) => ({ id: `ev_${index}`, content })),
+      }),
+      { chunkTexts: sameDocChunks, isMultiDocument: false },
+    );
+    expect(entityChunks(decoded, "Raft consensus")).toEqual([1]);
+    expect(entityChunks(decoded, "Raft consensus")).not.toContain(0);
+  });
+
+  test("a fabricated 5-slot quote credits no chunk (P1-2)", () => {
+    const decoded = decodeCrossDoc({
+      v: 1,
+      e: [["N1", "Ghost Entity", "Concept", []]],
+      c: [
+        [
+          "N1",
+          "status",
+          "Fabricated content.",
+          "this quote never appears in any chunk",
+          2,
+        ],
+      ],
+    });
+    expect(entityChunks(decoded, "Ghost Entity")).toEqual([]);
+    expect(entityChunks(decoded, "Ghost Entity")).not.toContain(2);
+    // Only provenance confirmation is guarded; the claim still reaches
+    // `assertClaims`, which owns verbatim rejection.
+    expect((decoded.payload.claims as unknown[]).length).toBe(1);
+  });
+
+  test("a miscited 5-slot quote credits the chunk that really contains it (P1-2)", () => {
+    const decoded = decodeCrossDoc({
+      v: 1,
+      e: [["N1", "Phantom Pharma", "Organization", []]],
+      c: [
+        [
+          "N1",
+          "status",
+          "The trial continues.",
+          "The Raft consensus protocol tolerates a single failure across five replicas.",
+          3,
+        ],
+      ],
+    });
+    // The quote is in the consensus chunk (1), not the cited pharma chunk (3).
+    expect(entityChunks(decoded, "Phantom Pharma")).toEqual([1]);
+    expect(entityChunks(decoded, "Phantom Pharma")).not.toContain(3);
+  });
+
+  test("short all-caps `US` never grounds on the lowercase word `us` (P2-2)", () => {
+    const docs = [
+      "The US federal reserve raised rates.",
+      "The split between us grew wider.",
+    ];
+    expect(findGroundedChunkIndexes(["US"], docs)).toEqual([0]);
+    expect(findGroundedChunkIndexes(["US"], ["The split between us grew wider."])).toEqual([]);
+    // A dotted acronym variant still grounds.
+    expect(findGroundedChunkIndexes(["US"], ["The U.S. fleet sailed."])).toEqual([0]);
+    // Mixed-case/lowercase short names keep the case-insensitive match.
+    expect(findGroundedChunkIndexes(["cr"], ["CR monitoring shows recovery."])).toEqual([0]);
+
+    const decoded = decodeExtractionWire(
+      { v: 1, e: [["N1", "US", "Organization", []]] },
+      buildWireScaffold({
+        scopeId: "scope:wave40b-us",
+        chunks: docs.map((content, index) => ({ id: `ev_${index}`, content })),
+      }),
+      { chunkTexts: docs, isMultiDocument: false },
+    );
+    expect(entityChunks(decoded, "US")).toEqual([0]);
+  });
+
+  test("scaffold E refs and grounding survive regex-special names (P2-4)", () => {
+    const chunk = "Sno*Drift rally costs $100 and uses C++ for (test) telemetry.";
+    // The curated scaffold path indexes metacharacter names safely.
+    const curated = [
+      { id: "ent_sno", name: "Sno*Drift", kind: "Event" },
+      { id: "ent_test", name: "(test)", kind: "Concept" },
+    ];
+    const curatedScaffold = buildWireScaffold({
+      scopeId: "scope:wave40b-regex-curated",
+      chunks: [{ id: "ev", content: chunk }],
+      curated,
+      mentionIndex: new Map([
+        [
+          0,
+          curated.map((entity) => ({
+            surface: entity.name,
+            normalizedSurface: normalizeAutoEntityName(entity.name),
+            mentionClass: "primary" as const,
+            entityId: entity.id,
+          })),
+        ],
+      ]),
+    });
+    expect(curatedScaffold.entries.map((entry) => entry.name)).toEqual(
+      expect.arrayContaining(["Sno*Drift", "(test)"]),
+    );
+
+    // A hand-built scaffold carries the four metacharacter surfaces as E refs;
+    // expansion and grounding must not interpret `*`, `+`, `$`, `(` or `)` as
+    // regex syntax.
+    const entries: WireScaffoldEntry[] = [
+      "Sno*Drift",
+      "C++",
+      "$100",
+      "(test)",
+    ].map((name, index) => ({
+      ref: `E${index + 1}`,
+      name,
+      normalizedName: normalizeAutoEntityName(name),
+      kind: "Concept",
+      aliases: [],
+      chunks: [0],
+      sourceRank: 0,
+      chunkCount: 1,
+    }));
+    const scaffold: WireScaffold = {
+      scopeId: "scope:wave40b-regex",
+      version: 1,
+      entries,
+      byRef: new Map(entries.map((entry) => [entry.ref, entry])),
+    };
+    const decoded = decodeExtractionWire(
+      { v: 1, t: [["E1", "E2", "PART_OF", 0]] },
+      scaffold,
+      { chunkTexts: [chunk], isMultiDocument: true },
+    );
+    expect(decoded.mode).toBe("wire");
+    expect(relationsOf(decoded)).toHaveLength(1);
+    expect(findGroundedChunkIndexes(["Sno*Drift", "C++", "$100", "(test)"], [chunk])).toEqual([
+      0,
+    ]);
   });
 });
 

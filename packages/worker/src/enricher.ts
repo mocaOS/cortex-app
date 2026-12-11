@@ -206,12 +206,14 @@ import type {
   GraphEnrichmentPhaseWallMs,
 } from "./types.ts";
 import {
+  buildGroundingTextIndex,
   buildWireScaffold,
   decodeExtractionWire,
   EXTRACTION_WIRE_PREAMBLE,
   findGroundedChunkIndexes,
   groundEntityChunkIndexes,
   renderWireScaffoldBlock,
+  type GroundingTextIndex,
   type WireDecodedExtraction,
   type WireScaffold,
 } from "./wire-format.ts";
@@ -2613,12 +2615,14 @@ export class GraphEnrichmentWorker {
     scaffold: WireScaffold | undefined,
     prompts: readonly string[],
     isMultiDocument = false,
+    chunkTextIndex?: GroundingTextIndex,
   ): WireDecodedExtraction {
     const effective: WireScaffold =
       scaffold ?? { scopeId: this.scopeId, version: 1, entries: [], byRef: new Map() };
     const decoded = decodeExtractionWire(payload, effective, {
       chunkTexts: prompts,
       isMultiDocument,
+      ...(chunkTextIndex !== undefined ? { chunkTextIndex } : {}),
     });
     if (decoded.mode === "wire") this.countEfficiency("wireAnswers");
     else if (decoded.mode === "wire-rejected") this.countEfficiency("wireRejected");
@@ -2643,6 +2647,9 @@ export class GraphEnrichmentWorker {
      * falling back to every chunk.
      */
     const multiDoc = this.isMultiDocumentBatch(batch);
+    // Wave 40B (perf): normalize this pack once; the decoder and the apply
+    // phase ground dozens of surfaces against the same chunks.
+    const groundingTextIndex = buildGroundingTextIndex(prompts);
     // Wave 28 L7: deterministic coref grounding for exactly the text this
     // call sees. `evidence.content` is never mutated — the bindings live only
     // in the user prompt, above the chat fence.
@@ -2729,7 +2736,13 @@ export class GraphEnrichmentWorker {
     // Wave 35 (W35-J1): translate the indexed wire back into the standard
     // `{entities, relations, claims}` shape. A legacy answer passes through
     // untouched, so every pre-Wave-35 model and mock transport keeps working.
-    const decoded = this.decodeExtractionAnswer(payload, wireScaffold, prompts, multiDoc);
+    const decoded = this.decodeExtractionAnswer(
+      payload,
+      wireScaffold,
+      prompts,
+      multiDoc,
+      groundingTextIndex,
+    );
     if (decoded.mode === "wire-rejected") {
       // Fail-closed: the answer was more ref/chunk noise than signal, so the
       // batch is retried exactly like an unparseable answer — bisect, and only
@@ -2924,7 +2937,7 @@ export class GraphEnrichmentWorker {
             ? groundEntityChunkIndexes(
                 declaredChunkIndexesFor(record.chunks),
                 [name, ...aliases],
-                prompts,
+                groundingTextIndex,
                 {
                   isMultiDocument: true,
                   claimOrRelationChunks: claimChunksForEntity(name, aliases),
@@ -3011,14 +3024,14 @@ export class GraphEnrichmentWorker {
                 source,
                 ...(entityAliasesByName.get(normalizeAutoEntityName(source)) ?? []),
               ],
-              prompts,
+              groundingTextIndex,
             );
             const dstGrounded = findGroundedChunkIndexes(
               [
                 target,
                 ...(entityAliasesByName.get(normalizeAutoEntityName(target)) ?? []),
               ],
-              prompts,
+              groundingTextIndex,
             );
             if (srcGrounded.length > 0 && dstGrounded.length > 0) {
               const shared = srcGrounded.filter((index) => dstGrounded.includes(index));
@@ -3412,6 +3425,7 @@ export class GraphEnrichmentWorker {
      * is grounded against the text first.
      */
     const multiDoc = this.isMultiDocumentBatch(batch);
+    const groundingTextIndex = buildGroundingTextIndex(prompts);
     const declaredChunkIndexesFor = (value: unknown): number[] => {
       const indexes = asArray(value)
         .map((entry) => (typeof entry === "number" ? Math.trunc(entry) : -1))
@@ -3421,7 +3435,9 @@ export class GraphEnrichmentWorker {
     const chunkIndexesFor = (value: unknown, names: readonly string[] = []): number[] => {
       const indexes = declaredChunkIndexesFor(value);
       if (!multiDoc) return indexes.length > 0 ? indexes : [0];
-      return groundEntityChunkIndexes(indexes, names, prompts, { isMultiDocument: true });
+      return groundEntityChunkIndexes(indexes, names, groundingTextIndex, {
+        isMultiDocument: true,
+      });
     };
 
     const entityEntries = asArray(payload.entities).slice(0, MAX_DETAIL_ENTITIES);
