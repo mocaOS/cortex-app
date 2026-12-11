@@ -72,10 +72,10 @@ const config: ZudokuConfig = {
       items: [
         "/introduction",
         "/why-cortex-v2",
-        "/v1-vs-v2",
         "/quickstart",
         "/installation",
         "/harness-wiring",
+        "/v1-vs-v2",
       ],
     },
     {
