@@ -536,6 +536,16 @@ export interface FragmentationRepairOptions {
   k: number;
   /** Fragmentation at or above which a repair is attempted; defaults to `0.65`. */
   minFragmentation?: number;
+  /**
+   * Weakest internal edge weight that protects a member from eviction.
+   *
+   * `0` (the default) keeps the historical rule: *any* internal edge protects a
+   * member. A caller that knows its adjacency carries weak hub edges (a
+   * `0.25` country-hub co-mention) raises it so a member connected only through
+   * those edges is still evictable, while a member with a real chain link
+   * (`>= minInternalEdgeWeight`) keeps its slot.
+   */
+  minInternalEdgeWeight?: number;
 }
 
 export interface FragmentationRepair {
@@ -629,10 +639,15 @@ export function proposeFragmentationRepair(
     next.push(bridge.id);
   } else {
     // Internal degree per member: a member with any internal edge keeps its slot.
+    // An edge weaker than `minInternalEdgeWeight` is a hub co-mention, not a
+    // chain link, so it does not shield its member: `0` keeps every edge
+    // protective, which is the historical behaviour.
+    const minInternalEdgeWeight = clamp01(options.minInternalEdgeWeight ?? 0);
     const degree = new Map<string, number>();
     for (const id of selected) degree.set(id, 0);
-    for (const { a, b } of edges.values()) {
+    for (const { a, b, weight } of edges.values()) {
       if (!seen.has(a) || !seen.has(b)) continue;
+      if (weight < minInternalEdgeWeight) continue;
       degree.set(a, (degree.get(a) ?? 0) + 1);
       degree.set(b, (degree.get(b) ?? 0) + 1);
     }
@@ -688,6 +703,16 @@ export interface CoherentSubgraphWindowOptions {
   minTailWeight?: number;
   /** Score ratio a chain-tail replacement must hold against its evictee; `0.55`. */
   minTailScoreRatio?: number;
+  /**
+   * Weakest internal edge weight that shields a rank `#4` / `#5` member from
+   * eviction; `0` (default) keeps the historical "any edge protects" rule.
+   *
+   * A `0.25`-weight country-hub co-mention is not a chain link, yet under the
+   * default rule it marked a top-5 distractor "connected" while the gold chain
+   * tail sat at `#6..#8`. A caller with hub-weighted adjacency raises this so a
+   * weakly connected member is still evictable for a strongly connected tail.
+   */
+  minInternalEdgeWeight?: number;
   /** Maximum substitutions; defaults to `2`. */
   maxSwaps?: number;
 }
@@ -732,6 +757,13 @@ export interface CoherentSubgraphWindowResult {
  *    evicted member's calibrated score. Order is deterministic:
  *    `(connectedCount desc, totalWeight desc, score desc, tailIndex asc, id asc)`.
  *
+ * Wave 39B adds `minInternalEdgeWeight` (default `0`): an edge weaker than it
+ * is a hub co-mention rather than a chain link, so a member connected *only*
+ * through such edges is treated exactly like an isolated one and stays
+ * evictable. The completion therefore never lets a `0.25` country-hub edge keep
+ * a distractor in slot `#4` while the gold chain tail waits at `#6..#12`.
+ * `0` is byte-identical to the previous behaviour.
+ *
  * Rank 0 (the anchor) and every member that already carries an internal edge
  * are never evicted, the input is never mutated, and nothing here reads a
  * clock, a random source, the environment or a dataset name.
@@ -775,6 +807,23 @@ export function completeCoherentSubgraphWindow(
     }
     return degree;
   };
+  /**
+   * Internal degree that counts only edges at or above the shielding weight.
+   *
+   * The eviction shield must see the *chain*, not a hub co-mention: an edge
+   * weaker than `minInternalEdgeWeight` (default `0` = every edge) does not
+   * keep a member in the window.
+   */
+  const shieldingDegree = (ids: readonly string[], id: string): number => {
+    const members = new Set(ids);
+    let degree = 0;
+    for (const [other, weight] of neighbourWeights.get(id) ?? []) {
+      if (!members.has(other)) continue;
+      if (weight < minInternalEdgeWeight) continue;
+      degree += 1;
+    }
+    return degree;
+  };
 
   const minFragmentation = clamp01(
     options.minFragmentation ?? DEFAULT_COHERENT_MIN_FRAGMENTATION,
@@ -783,6 +832,7 @@ export function completeCoherentSubgraphWindow(
   const minTailScoreRatio = clamp01(
     options.minTailScoreRatio ?? DEFAULT_COHERENT_MIN_TAIL_SCORE_RATIO,
   );
+  const minInternalEdgeWeight = clamp01(options.minInternalEdgeWeight ?? 0);
   const maxSwaps = clampCount(options.maxSwaps, DEFAULT_COHERENT_MAX_SWAPS);
 
   const tail: CoherentSubgraphTailCandidate[] = [];
@@ -817,6 +867,7 @@ export function completeCoherentSubgraphWindow(
       adjacency: options.adjacency,
       k: current.length,
       minFragmentation,
+      minInternalEdgeWeight,
     });
     const promoted = repair.added[0];
     if (!repair.accepted || promoted === undefined) break;
@@ -846,7 +897,11 @@ export function completeCoherentSubgraphWindow(
     for (let index = current.length - 1; index >= floorIndex; index -= 1) {
       const id = current[index];
       if (id === undefined) continue;
-      if (internalDegree(current, id) === 0) {
+      // Wave 39B: only a *real* chain link shields a top-5 member. An edge
+      // weaker than `minInternalEdgeWeight` is a hub co-mention, so the member
+      // stays evictable and the connected chain tail at `#6..#12` can complete
+      // the window instead of being blocked by a `0.25` country-hub edge.
+      if (internalDegree(current, id) === 0 || shieldingDegree(current, id) === 0) {
         evictIndex = index;
         break;
       }
@@ -875,6 +930,7 @@ export function completeCoherentSubgraphWindow(
       for (const [other, weight] of neighbourWeights.get(entry.id) ?? []) {
         if (!survivors.has(other)) continue;
         if (weight < minTailWeight) continue;
+        if (weight < minInternalEdgeWeight) continue;
         connectedCount += 1;
         totalWeight += weight;
       }

@@ -581,6 +581,17 @@ class CountingDecomposer implements QueryDecomposer {
     if (this.inner.followUp) return this.inner.followUp(query, hop1Snippets);
     return [];
   }
+
+  /**
+   * Wave 39A: declarative claim verification is one more model call, so the
+   * counter must see it. The wrapper forwards it only when the inner decomposer
+   * implements it: an older decomposer yields the caller's own order.
+   */
+  async verifyOrder(query: string, passages: readonly string[]): Promise<number[]> {
+    this.counters.decomposerCalls += 1;
+    if (this.inner.verifyOrder) return this.inner.verifyOrder(query, passages);
+    return [];
+  }
 }
 
 /* ------------------------------------------------------------ mock transport */
