@@ -101,8 +101,15 @@ database. `CORTEX_ALLOW_CLI=0` disables the fallback entirely; `CORTEX_ALLOW_CLI
 (or an explicit `allow_cli_fallback=True` override) forces it on for a remote hub
 when the operator really does share one store between the two.
 
-`hermes cortex status` prints the resolved transport plus
-`cli_fallback_permitted`, `cli_fallback_forced` and `url_is_loopback`.
+`hermes cortex status` distinguishes the two transport fields explicitly:
+
+- `configured_transport` — what the profile *allows* (`"http+cli"` when the
+  loopback/forced CLI fallback is permitted, otherwise `"http"`);
+- `transport` — what the last attempt actually used (`"http"`, `"cli"`, or
+  `"none"` before any attempt), matching `recall_status()`.
+
+It also prints `cli_fallback_permitted`, `cli_fallback_forced`,
+`url_is_loopback` and the circuit-breaker fields.
 
 ### Circuit breaker and HTTP-only ambient prefetch
 

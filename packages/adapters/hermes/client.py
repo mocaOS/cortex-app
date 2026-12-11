@@ -560,38 +560,49 @@ class CortexClient:
             return "closed"
 
     def _circuit_probe(self, timeout: float) -> bool:
-        """Run the single half-open ``GET /health`` probe; True on success."""
+        """Run the single half-open ``GET /health`` probe.
+
+        Returns ``True`` when the daemon answered — including HTTP 4xx/5xx
+        answers, which prove reachability (doc 21 §3) and close the breaker
+        exactly like a success — and ``False`` only for a transport-level
+        failure, which re-opens the breaker at the next backoff step.
+
+        The in-flight latch is ALWAYS released in ``finally``; an unexpected
+        ``BaseException`` (e.g. ``KeyboardInterrupt``) restores ``open`` so the
+        breaker can never wedge permanently in ``half_open``.
+        """
         try:
-            self._http(
-                "GET",
-                self.ROUTE_HEALTH,
-                None,
-                max(float(timeout), MIN_TIMEOUT_S),
-            )
-        except CortexError as error:
+            try:
+                self._http(
+                    "GET",
+                    self.ROUTE_HEALTH,
+                    None,
+                    max(float(timeout), MIN_TIMEOUT_S),
+                )
+            except CortexError as error:
+                if error.status is not None:
+                    # The daemon answered over HTTP: it is reachable. Close.
+                    self._record_http_success()
+                    return True
+                # Transport-level probe failure: re-open at the next step.
+                self._record_transport_failure(error)
+                return False
+            except Exception as exc:  # pragma: no cover - defensive
+                self._record_transport_failure(
+                    CortexError(
+                        f"cortex health probe failed: {exc}", code="unreachable"
+                    )
+                )
+                return False
+            self._record_http_success()
+            return True
+        finally:
             with self._circuit_lock:
                 self._circuit_probe_inflight = False
-            # Probe failed: re-open at the next backoff step.
-            self._record_transport_failure(error)
-            return False
-        except Exception as exc:  # pragma: no cover - defensive
-            with self._circuit_lock:
-                self._circuit_probe_inflight = False
-            self._record_transport_failure(
-                CortexError(f"cortex health probe failed: {exc}", code="unreachable")
-            )
-            return False
-        with self._circuit_lock:
-            self._circuit_probe_inflight = False
-            self._circuit_state = "closed"
-            self._consecutive_failures = 0
-            self._circuit_open_until = 0.0
-            self._circuit_open_until_wall = 0.0
-            self._daemon_reachable = True
-        self.last_transport = "http"
-        self.last_error = ""
-        self.last_error_code = ""
-        return True
+                if self._circuit_state == "half_open":
+                    # Unexpected exit while probing: reopen so the next caller
+                    # can probe instead of blocking forever.
+                    self._circuit_state = "open"
 
     def _record_transport_failure(self, error: CortexError) -> None:
         """Open the breaker (or advance its backoff) after a transport failure."""

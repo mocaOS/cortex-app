@@ -451,6 +451,7 @@ class CortexMemoryProvider(MemoryProvider):
         self._last_recall_error: str = ""
         self._last_recall_error_code: str = ""
         self._last_write_error: str = ""
+        self._last_write_error_code: str = ""
         self._checkpoints: Dict[str, Dict[str, Any]] = {}
         self._checkpoints_loaded = False
         self._turns_seen: set = set()
@@ -547,6 +548,7 @@ class CortexMemoryProvider(MemoryProvider):
         """
         with self._lock:
             self._last_write_error = str(exc)
+            self._last_write_error_code = str(getattr(exc, "code", "") or "")
         self._status["last_error"] = str(exc)
         self._note_write_refusal(exc)
 
@@ -702,6 +704,7 @@ class CortexMemoryProvider(MemoryProvider):
             recall_error = self._last_recall_error
             recall_error_code = self._last_recall_error_code
             write_error = self._last_write_error
+            write_error_code = self._last_write_error_code
             prefetch = {
                 "cache_size": len(self._prefetch_cache),
                 "inflight": len(self._prefetch_inflight),
@@ -740,6 +743,7 @@ class CortexMemoryProvider(MemoryProvider):
             # Recall and background-write failures stay in their own fields.
             "last_recall_error": recall_error,
             "last_write_error": write_error,
+            "last_write_error_code": write_error_code,
             "prefetch": prefetch,
         }
         if recall_error:
@@ -747,7 +751,7 @@ class CortexMemoryProvider(MemoryProvider):
             payload["last_error_code"] = recall_error_code
         elif write_error:
             payload["last_error"] = write_error
-            payload["last_error_code"] = client_status.get("last_error_code", "")
+            payload["last_error_code"] = write_error_code
         else:
             payload["last_error"] = client_status.get("last_error", "")
             payload["last_error_code"] = client_status.get("last_error_code", "")
@@ -849,6 +853,7 @@ class CortexMemoryProvider(MemoryProvider):
             except Exception as exc:
                 with self._lock:
                     self._last_write_error = str(exc)
+                    self._last_write_error_code = ""
                 self._status["last_error"] = str(exc)
                 logger.debug("cortex sync_turn failed: %s", exc)
 
@@ -888,6 +893,7 @@ class CortexMemoryProvider(MemoryProvider):
             except Exception as exc:
                 with self._lock:
                     self._last_write_error = str(exc)
+                    self._last_write_error_code = ""
                 self._status["last_error"] = str(exc)
                 logger.warning("cortex on_session_end archive failed: %s", exc)
         self._drain_threads(timeout=2.0)

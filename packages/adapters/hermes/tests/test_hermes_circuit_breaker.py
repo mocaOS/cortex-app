@@ -254,6 +254,18 @@ class TestRecallAndWriteErrorsStaySeparated(_DownDaemonBase):
         self.assertEqual(recall_error, status["last_error"])
         self.assertEqual("unreachable", status["last_error_code"])
 
+    def test_background_write_error_latches_its_own_error_code(self) -> None:
+        provider = self.provider()
+        provider._record_write_error(
+            CortexError("background write failed", code="unreachable")
+        )
+        status = provider.recall_status()
+        self.assertEqual("", status["last_recall_error"])
+        self.assertEqual("background write failed", status["last_write_error"])
+        self.assertEqual("unreachable", status["last_write_error_code"])
+        self.assertEqual("background write failed", status["last_error"])
+        self.assertEqual("unreachable", status["last_error_code"])
+
 
 class TestHttpErrorsDoNotTripTheBreaker(ProviderTestBase):
     def test_http_500_is_reachable_and_keeps_the_breaker_closed(self) -> None:
@@ -302,21 +314,30 @@ class TestBackoffAndHalfOpenProbe(ProviderTestBase):
         self.assertEqual("", status["circuit_open_until"])
         self.assertEqual(0, status["circuit_retry_in_s"])
 
-        # Daemon down again: the probe re-opens at 60 s, then 120 s, then caps.
-        self.state.fail = True
+        # Daemon down again at the *transport* level: the probe re-opens at
+        # 60 s, then 120 s, then caps at 120 s. (An HTTP status answer would
+        # instead close the breaker — covered by its own test below.)
         client._record_transport_failure(
             CortexError("down again", code="unreachable")
         )
+        real_http = client._http
+        probes: list = []
+
+        def probe_transport_down(method, path, body, timeout):
+            if method == "GET" and path == client.ROUTE_HEALTH:
+                probes.append(path)
+                raise CortexError("probe refused", code="unreachable")
+            return real_http(method, path, body, timeout)
+
+        client._http = probe_transport_down  # type: ignore[assignment]
         expected_windows = ((59, 60), (119, 120), (119, 120))
         for low, high in expected_windows:
-            before = len(self.state.ops("/health"))
+            before = len(probes)
             client._circuit_open_until = 0.0
             with self.assertRaises(CortexError) as caught:
                 client.record("write while down")
             self.assertEqual("circuit_open", caught.exception.code)
-            self.assertEqual(
-                before + 1, len(self.state.ops("/health")), "expected one probe"
-            )
+            self.assertEqual(before + 1, len(probes), "expected one probe")
             status = client.circuit_status()
             self.assertEqual("open", status["circuit_state"])
             self.assertIs(False, status["daemon_reachable"])
@@ -324,10 +345,64 @@ class TestBackoffAndHalfOpenProbe(ProviderTestBase):
             self.assertLessEqual(status["circuit_retry_in_s"], high)
 
         # Recovery: one healthy probe closes the breaker again.
+        client._http = real_http  # type: ignore[assignment]
         self.state.fail = False
         client._circuit_open_until = 0.0
         client.record("final recovered write")
         self.assertEqual("closed", client.circuit_status()["circuit_state"])
+
+    def test_http_status_answer_during_half_open_probe_closes_the_breaker(self) -> None:
+        for status_code, code in ((401, "unauthorized"), (500, "unavailable")):
+            with self.subTest(status=status_code):
+                self.state.requests.clear()
+                self.state.fail = True
+                self.state.error_status = status_code
+                self.state.error_code = code
+                self.state.error_message = "probe answered with an HTTP error"
+                client = self._client()
+                client._record_transport_failure(
+                    CortexError("down", code="unreachable")
+                )
+                self.assertEqual("open", client.circuit_status()["circuit_state"])
+
+                client._circuit_open_until = 0.0
+                with self.assertRaises(CortexError) as caught:
+                    client.record("write during probe")
+                # The probe's HTTP answer proves reachability: the breaker
+                # closes, and the real call surfaces the server's own answer.
+                self.assertEqual(status_code, caught.exception.status)
+                self.assertEqual(1, len(self.state.ops("/health")))
+                status = client.circuit_status()
+                self.assertEqual("closed", status["circuit_state"])
+                self.assertIs(True, status["daemon_reachable"])
+                self.assertEqual(0, status["consecutive_failures"])
+                self.assertFalse(client.is_circuit_open())
+        self.state.fail = False
+
+    def test_base_exception_during_probe_releases_the_half_open_latch(self) -> None:
+        client = self._client()
+        client._record_transport_failure(CortexError("down", code="unreachable"))
+        client._circuit_open_until = 0.0
+        real_http = client._http
+
+        def exploding_http(method, path, body, timeout):
+            raise KeyboardInterrupt("probe interrupted")
+
+        client._http = exploding_http  # type: ignore[assignment]
+        with self.assertRaises(KeyboardInterrupt):
+            client.record("write while interrupted")
+        self.assertFalse(client._circuit_probe_inflight)
+        self.assertEqual("open", client._circuit_state)
+
+        # Restore the real transport: the breaker probes again instead of
+        # wedging forever in half_open.
+        client._http = real_http  # type: ignore[assignment]
+        client._circuit_open_until = 0.0
+        client.record("recovered after interrupt")
+        self.assertEqual("closed", client.circuit_status()["circuit_state"])
+        self.assertFalse(client._circuit_probe_inflight)
+        self.assertEqual(1, len(self.state.ops("/health")))
+        self.assertEqual(1, len(self.state.ops("/v1/record")))
 
     def test_open_breaker_reports_half_open_once_the_deadline_passes(self) -> None:
         client = self._client()
