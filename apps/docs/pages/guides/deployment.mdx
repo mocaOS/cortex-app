@@ -1,6 +1,6 @@
 ---
 title: Deployment
-description: Run Cortex as a local daemon or a team replica — serve flags, state layout, backups, reverse proxy, and the hub and cortexd roadmap.
+description: Run Cortex as a local daemon, a systemd user service or a team replica — serve flags, CORTEX_HOST/CORTEX_PORT, state layout, single-writer imports, backups, reverse proxy, and the hub and cortexd roadmap.
 ---
 
 Cortex deploys as one process over one SQLite file. There is no external
@@ -17,13 +17,18 @@ cortex serve --dir /srv/cortex --host 127.0.0.1 --port 8787
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--host` | `127.0.0.1` | Bind address; loopback keeps the implicit-owner model |
-| `--port` | `8787` | HTTP and MCP port |
+| `--host` | `CORTEX_HOST`, else `127.0.0.1` | Bind address; loopback keeps the implicit-owner model |
+| `--port` | `CORTEX_PORT`, else `8787` | HTTP and MCP port |
 | `--dir` | `~/.cortex` | Data directory |
 | `--db` | `<dir>/cortex.db` | Explicit SQLite path |
 | `--api-key` | unset | Require `X-API-Key` on every `/v1/*` route |
 | `--curator-token` | unset | Separate credential for `POST /v1/approve` |
 | `--curator-id` | `human:curator` | Principal recorded as the approver |
+
+Flags win over `CORTEX_HOST` and `CORTEX_PORT` when both are present. Setting the
+two variables once in `~/.config/cortex/cortex.env` keeps a service unit and a
+manual `cortex serve` on the same bind, and an occupied port fails with a clear
+`EADDRINUSE` message naming the configured host and port.
 
 Data-directory layout:
 
@@ -39,6 +44,88 @@ Data-directory layout:
 Back up by copying the directory after a checkpoint, or use SQLite's online
 backup. Restoring the identity alongside the database preserves every signature
 and the audit head.
+
+## Running as a systemd user service
+
+For an always-on single-user daemon, a systemd **user** unit keeps `cortex serve`
+under the same login session and restarts it on failure without root:
+
+```bash
+cortex service install              # write the unit and enable it now
+cortex service status               # unit state plus the /health snapshot
+cortex service uninstall            # stop, disable and remove the unit
+```
+
+`cortex service install` writes `~/.config/systemd/user/cortex.service`,
+validates the runtime paths, and runs `systemctl --user enable --now`. When the
+user bus is absent (a container, an SSH session without `systemd --user`) it
+leaves the unit in place and prints the exact manual activation commands
+instead of pretending it started. An equivalent unit by hand:
+
+```ini
+[Unit]
+Description=Cortex local daemon
+After=network.target
+
+[Service]
+Type=simple
+# Absolute interpreter path: systemd does not inherit your shell PATH or nvm.
+ExecStart=/usr/bin/node /usr/local/bin/cortex serve --dir %h/.cortex
+Environment="PATH=/usr/bin:/usr/local/bin:/bin"
+EnvironmentFile=-%h/.config/cortex/cortex.env
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+Two details make the difference between a working unit and a silent
+`status=203/EXEC`:
+
+- **Use an absolute interpreter and absolute script path.** `ExecStart` must
+  name the interpreter (`/usr/bin/node`, `/usr/local/bin/bun`, or
+  `/home/you/.nvm/versions/node/v22/bin/node`) and the resolved `cortex`
+  binary — a unit does not source `~/.bashrc`.
+- **Pin `PATH` explicitly.** `Environment="PATH=..."` gives the daemon a
+  predictable PATH for child processes (git for repository ingestion, the
+  reranker helpers), independent of the login shell.
+
+`EnvironmentFile=-%h/.config/cortex/cortex.env` is optional — the `-` prefix
+means a missing file is not an error. Keep non-secret settings there, including
+the bind:
+
+```bash
+# ~/.config/cortex/cortex.env
+CORTEX_HOST=127.0.0.1
+CORTEX_PORT=8787
+CORTEX_EMBEDDING_MODEL=Qwen/Qwen3-VL-Embedding-2B
+CORTEX_LLM_BASE_URL=http://127.0.0.1:4000/v1
+```
+
+Secrets (`CORTEX_LLM_API_KEY` and any role-specific `_API_KEY` override) belong
+in the same `0600` file, not in the unit's `Environment=` lines, so the unit stays
+shareable while the key stays private.
+
+## One writer per SQLite file
+
+SQLite in WAL mode allows many readers but exactly **one writer**. The daemon is
+that writer. Before running an offline command that mutates the same database —
+`cortex import-v1`, `cortex prune`, a re-embed backfill via the CLI — stop the
+daemon first:
+
+```bash
+systemctl --user stop cortex.service
+cortex import-v1 /backups/cortex-v1-export.zip --scope team:docs
+systemctl --user start cortex.service
+```
+
+An import against a database a `cortex serve` process already has open either
+blocks on the write lock or interleaves its batches with live writes; the CLI
+prints the active DB path and warns when a reachable daemon may be writing the
+same file. `GET /health` stays readable throughout because it is a pure
+read-only probe that takes no WAL write lock, but readability is not permission
+to write concurrently.
 
 ## Loopback versus network
 

@@ -1,6 +1,6 @@
 ---
 title: Specifications
-description: The normative v2 specification index, the evidence-engineering and query-adaptive graph chapter, the multi-scope search contract (cortex/multi-scope@1), the six-pillar benchmark suite, the convergence stopping rule and the conformance suites.
+description: The normative v2 specification index, the evidence-engineering and query-adaptive graph chapter, the multi-scope search contract (cortex/multi-scope@1), the performance and operations contract (cortex/perf-ops@1), the six-pillar benchmark suite, the convergence stopping rule and the conformance suites.
 ---
 
 The specification is the authority for behaviour that cannot be inferred from a
@@ -30,6 +30,7 @@ fixed — the readers below name both.
 | `docs/v2/15-HIGH-SIGNAL-RETRIEVAL-AND-PROPOSITION-GRAPH.md` | The nine retrieval and indexing levers L1–L9, the additive index schema, provenance conservation and the 4-tier target gates |
 | `docs/v2/16-EVIDENCE-ENGINEERING-AND-QUERY-ADAPTIVE-GRAPH.md` | The eight evidence-engineering levers L1–L8, the additive evidence-engineering index schema, the frozen leaf-module interface contract, the zero-oracle confidence router with bounded Heavy Mode, the two separation suites and the acceptance matrix |
 | `docs/v2/20-MULTI-SCOPE-SEARCH.md` | `cortex/multi-scope@1` — one repo per scope; reads over one scope, a subset or every authorized scope by default; scope resolution rules R1–R5 (clipped wildcard, fail-closed `403 scope_forbidden`, strictly single-scope writes); the zero-LLM scope pre-screen; globally comparable cross-scope scoring; and the multi-scope read projections with no synthetic cross-scope edges |
+| `docs/v2/21-PERFORMANCE-AND-OPERATIONS.md` | `cortex/perf-ops@1` — production latency and operational hardening: two-stage derived-vector scans, watermark-memoized lightweight visibility loads, covering indexes, SQLite cache/mmap pragmas, query-embed and rerank LRUs, the additive `RecallStats.phases` (`RecallPhaseStats`), the pure read-only `GET /health`, streaming/batched/checkpointed `import-v1` with the fail-closed embedder guard and `--env-file`, the Hermes per-instance HTTP circuit breaker with HTTP-only bounded prefetch, and the `cortex service install\|status\|uninstall` systemd user unit lifecycle — with zero new `CORTEX_*` environment variables |
 
 Every chapter uses RFC 2119 keywords. A `MUST` in a chapter is a conformance
 obligation, not a preference.

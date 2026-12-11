@@ -49,6 +49,17 @@ Vectors are stored quantised (one sign bit per dimension) with the embedder id s
 1. **Shortlist** by XOR + popcount over the binary vectors, partitioned by scope, scanning `max(64, 12k)` candidates.
 2. **Rescore** the shortlist exactly in f32 or int8.
 
+The derived-vector tables — `evidence_context`, `triple_vectors` and
+`entity_vectors` — scan the same way. Projecting an 8 KiB float BLOB for every
+in-scope row is the difference between an interactive recall and a table sweep,
+so each one:
+
+1. scans `(id, binary)` over the scope/embedder/dim partition on a covering
+   index (`idx_evidence_context_scan`, `idx_triple_vectors_scan`,
+   `idx_entity_vectors_scan`) and shortlists by Hamming distance;
+2. fetches `float` BLOBs **only** for the shortlisted ids (`WHERE id IN (…)`)
+   and rescores exact cosine.
+
 Vectors never compare across embedders: a re-embed is a rebuild, not a merge.
 
 ### The default embedder, honestly
@@ -203,6 +214,52 @@ cites: ev_3f2a… ("…exact quote…"), ev_7d1e… ("…exact quote…")
 
 Every item carries `instruction: false`. The fence is data, not a claim of enforcement: a host that pastes it into a system prompt can still be fooled, so the test `prompt.model_ignores_embedded_instructions` runs the benign case *and* the unfenced positive control.
 
+## Phase timings and caches
+
+`stats.phases` is additive telemetry: an optional `RecallPhaseStats` object where
+every field is absent when its phase did not run. Milliseconds measure wall-clock
+time inside that phase only.
+
+```ts
+interface RecallPhaseStats {
+  visibilityMs?: number;       // lightweight visibility projection / watermark check
+  embedMs?: number;            // query embedding (miss)
+  ftsMs?: number;              // FTS5 BM25 arm
+  vectorMs?: number;           // dense shortlist + exact rescore
+  contextMs?: number;          // contextual-retrieval legs
+  tripleMs?: number;           // triple-vector arm
+  pprMs?: number;              // bounded HippoRAG-2 PPR
+  propositionLiftMs?: number;  // belief-level proposition lift
+  fusionMs?: number;           // RRF fusion and boosts
+  rerankHttpMs?: number;       // cross-encoder HTTP round trip
+  chainScoringMs?: number;     // passage-chain scoring
+  excerptMs?: number;          // token-budget excerpting
+  decryptMs?: number;          // evidence plaintext decryption
+  dbMs?: number;               // SQLite time not attributed to one arm
+  embedCacheHit?: boolean;     // query embedding served from the LRU
+  rerankCacheHits?: number;    // rerank scores reused from the LRU
+}
+```
+
+Existing consumers and snapshots stay valid: the object is optional, no field is
+required, and nothing in the response shape moved to make room for it.
+
+Two bounded caches sit on the hot path and are visible through those flags:
+
+- **Query-embedding LRU** — `256` entries keyed by `embedder.id + text`. The same
+  question asked by three agents on one daemon embeds once; a hit sets
+  `phases.embedCacheHit: true` and leaves `embedMs` at the lookup cost.
+- **Rerank-score LRU** — `512` entries keyed by
+  `reranker.id + queryHash + docHash`, so repeated queries reuse cross-encoder
+  scores safely across calls without re-billing the GPU. Hits are counted in
+  `phases.rerankCacheHits`, and the cache is keyed by document hash, so an
+  edited chunk is never served a stale score.
+
+Neither cache is a correctness shortcut: a miss runs the real embedder or
+reranker, and neither cache is consulted across a different embedder or
+reranker id. A phase timing that shrinks because of a cache hit is marked as
+such, so a latency comparison against an uncached run can tell the two apart.
+
 ## What `stats` tells you
 
 ```ts
@@ -214,6 +271,7 @@ interface RecallStats {
   fusedCandidates: number; returned: number;
   abstained: boolean; elapsedMs: number;
   reranked?: boolean; rerankMs?: number;
+  phases?: RecallPhaseStats;          // additive per-phase timings (above)
   // multi-scope recall only
   scopesQueried?: string[];
   scopesScreened?: number;

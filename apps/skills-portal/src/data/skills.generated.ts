@@ -50,7 +50,7 @@ export const skills: Skill[] = [
   {
     slug: "setup",
     name: "setup",
-    description: "Use this skill to install Cortex in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, thirteen zero-dependency built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → unified Tier D LLM graph with wire-level enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
+    description: "Use this skill to install Cortex in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the cortex service install|status|uninstall systemd user unit with CORTEX_HOST/CORTEX_PORT and the single-writer offline-import rule, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, thirteen zero-dependency built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → unified Tier D LLM graph with wire-level enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
     version: "2.0.0",
     category: "core",
     status: "active",
@@ -80,7 +80,7 @@ export const skills: Skill[] = [
   {
     slug: "migrate-v1",
     name: "migrate-v1",
-    description: "Use this skill to move a Cortex v1 corpus into v2 — prepare the Neo4j/FastAPI ZIP export, run cortex import-v1, resolve embedding and dimension mismatches, re-provision credentials, and verify the result.",
+    description: "Use this skill to move a Cortex v1 corpus into v2 — prepare the Neo4j/FastAPI ZIP export, stop the daemon for a single-writer import, pass --env-file with the daemon's embedding configuration, run the streaming batched checkpointed cortex import-v1, resolve the fail-closed embedder mismatch, re-provision credentials, and verify the result.",
     version: "2.0.0",
     category: "features",
     status: "active",
@@ -110,7 +110,7 @@ export const skills: Skill[] = [
   {
     slug: "hermes",
     name: "hermes",
-    description: "Use this skill to install and operate the Cortex native MemoryProvider for Hermes — one-command `cortex install hermes` that honours `$HERMES_HOME`, correct plugin path and all six files, the `hermes cortex status|verify|recall|sync` CLI, fail-closed pre-compress checkpoint, fast ambient prefetch with a 20 s Tier D recall timeout, read-only key latching and curated-scope hygiene, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it over stdio or remote Streamable HTTP.",
+    description: "Use this skill to install and operate the Cortex native MemoryProvider for Hermes — one-command `cortex install hermes` that honours `$HERMES_HOME`, correct plugin path and all six files, the `hermes cortex status|verify|recall|sync` CLI with structured transport/circuit diagnostics, fail-closed pre-compress checkpoint, HTTP-only bounded ambient prefetch with single-flight queueing, a per-instance 30s→60s→120s circuit breaker, a 20 s Tier D recall timeout, read-only key latching and curated-scope hygiene, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it over stdio or remote Streamable HTTP.",
     version: "2.0.0",
     category: "harnesses",
     status: "active",
@@ -174,7 +174,7 @@ export const catalogueMeta = {
   rootVersion: "2.0.0",
   active: 16,
   files: 17,
-  bytes: 339729,
+  bytes: 351749,
 } as const;
 
 export const skillCounts = {
