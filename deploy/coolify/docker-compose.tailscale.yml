@@ -1,0 +1,115 @@
+# Cortex v2 — Coolify Docker Compose deployment with optional Tailscale ingress.
+# Primary instance: https://cortex.<tailnet>.ts.net (Tailscale sidecar, tailnet-only)
+services:
+  cortex:
+    build:
+      context: .
+      dockerfile: deploy/coolify/Dockerfile.cortex
+    restart: unless-stopped
+    ports:
+      - "${CORTEX_PORT_MAPPING:-18788}:8787"
+    volumes:
+      - cortex-v2-data:/data
+      - ${CORTEX_IMPORT_DIR:-/data/cortex-imports}:/data/imports:ro
+    environment:
+      - CORTEX_HOST=0.0.0.0
+      - CORTEX_PORT=8787
+      - CORTEX_INGEST_DIR=/data/imports
+      - CORTEX_REQUIRE_API_KEY=${CORTEX_REQUIRE_API_KEY:-}
+      - CORTEX_HEALTH_KEY=${CORTEX_HEALTH_KEY:-}
+      - CORTEX_LLM_BASE_URL=${CORTEX_LLM_BASE_URL:-}
+      - CORTEX_LLM_API_KEY=${CORTEX_LLM_API_KEY:-}
+      - CORTEX_EMBEDDING_BASE_URL=${CORTEX_EMBEDDING_BASE_URL:-}
+      - CORTEX_EMBEDDING_MODEL=${CORTEX_EMBEDDING_MODEL:-}
+      - CORTEX_EMBEDDING_API_KEY=${CORTEX_EMBEDDING_API_KEY:-}
+      - CORTEX_EMBEDDING_DIM=${CORTEX_EMBEDDING_DIM:-}
+      - CORTEX_EMBEDDING_MULTIMODAL=${CORTEX_EMBEDDING_MULTIMODAL:-}
+      - CORTEX_EMBED_CONCURRENCY=${CORTEX_EMBED_CONCURRENCY:-}
+      - CORTEX_RERANK=${CORTEX_RERANK:-}
+      - CORTEX_RERANK_BASE_URL=${CORTEX_RERANK_BASE_URL:-}
+      - CORTEX_RERANK_MODEL=${CORTEX_RERANK_MODEL:-}
+      - CORTEX_RERANK_API_KEY=${CORTEX_RERANK_API_KEY:-}
+      - CORTEX_INGEST_BASE_URL=${CORTEX_INGEST_BASE_URL:-}
+      - CORTEX_INGEST_MODEL=${CORTEX_INGEST_MODEL:-}
+      - CORTEX_INGEST_API_KEY=${CORTEX_INGEST_API_KEY:-}
+      - CORTEX_INGEST_CONCURRENCY=${CORTEX_INGEST_CONCURRENCY:-}
+      - CORTEX_AUTO_ENRICH=${CORTEX_AUTO_ENRICH:-}
+      - CORTEX_DECISION_BASE_URL=${CORTEX_DECISION_BASE_URL:-}
+      - CORTEX_DECISION_MODEL=${CORTEX_DECISION_MODEL:-}
+      - CORTEX_DECISION_API_KEY=${CORTEX_DECISION_API_KEY:-}
+      - CORTEX_BUILDER_BASE_URL=${CORTEX_BUILDER_BASE_URL:-}
+      - CORTEX_BUILDER_MODEL=${CORTEX_BUILDER_MODEL:-}
+      - CORTEX_BUILDER_API_KEY=${CORTEX_BUILDER_API_KEY:-}
+      - DOCLING_SERVICE_URL=${DOCLING_SERVICE_URL:-http://docling:5001/v1/convert/file}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -H \"X-API-Key: $${CORTEX_HEALTH_KEY}\" http://127.0.0.1:8787/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # Official Docling document-conversion sidecar. CPU inference warms its model
+  # cache on first use; `cortex` deliberately does not wait for its healthcheck
+  # so the API still boots in seconds and requests retry Docling later.
+  docling:
+    image: quay.io/docling-project/docling-serve-cpu:latest
+    restart: unless-stopped
+    environment:
+      - DOCLING_SERVE_ENABLE_UI=0
+      - OMP_NUM_THREADS=${DOCLING_OMP_THREADS:-4}
+    volumes:
+      - docling-models:/root/.cache
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/health', timeout=5)\" || curl -fsS http://127.0.0.1:5001/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
+  # Tailscale sidecar: joins the tailnet as node "cortex" and serves
+  # https://cortex.<tailnet>.ts.net -> http://cortex:8787 (tailnet-private,
+  # MagicDNS + automatic HTTPS). TS_AUTHKEY is an app environment variable.
+  tailscale:
+    image: tailscale/tailscale:latest
+    restart: unless-stopped
+    hostname: cortex-tailscale
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY:-}
+      - TS_HOSTNAME=cortex
+      # Persist node identity/state so the hostname stays stable across redeploys.
+      - TS_STATE_DIR=/var/lib/tailscale
+      # Userspace networking: no NET_ADMIN cap or /dev/net/tun needed.
+      - TS_USERSPACE=true
+      # Declarative serve config: tailnet HTTPS :443 -> http://cortex:8787.
+      - TS_SERVE_CONFIG=/config/serve.json
+      # --reset clears any stale serve config from a previous container on boot.
+      - TS_EXTRA_ARGS=--reset
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+    configs:
+      - source: ts_serve
+        target: /config/serve.json
+    networks:
+      - default
+    depends_on:
+      - cortex
+
+# ${TS_CERT_DOMAIN} is escaped as $${TS_CERT_DOMAIN} so Compose does NOT
+# interpolate it here — Tailscale's containerboot substitutes it at runtime with
+# the node's cortex.<tailnet>.ts.net name.
+configs:
+  ts_serve:
+    content: |
+      {
+        "TCP": { "443": { "HTTPS": true } },
+        "Web": {
+          "$${TS_CERT_DOMAIN}:443": {
+            "Handlers": { "/": { "Proxy": "http://cortex:8787" } }
+          }
+        }
+      }
+
+volumes:
+  cortex-v2-data:
+  docling-models:
+  tailscale-state:
