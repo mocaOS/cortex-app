@@ -1,9 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="apps/docs/public/banner-dark.svg">
-  <img src="apps/docs/public/banner.svg" alt="Cortex — the organizational memory layer for AI agents" width="757">
-</picture>
+![Cortex — the organizational memory layer for AI agents](apps/docs/public/banner.jpg)
 
 # Cortex v2
 
