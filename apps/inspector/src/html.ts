@@ -20,7 +20,7 @@ export interface InspectorOptions {
   title?: string;
   /** Absolute or root-relative Cortex daemon base. Defaults to same origin. */
   apiBase?: string;
-  /** Scope preselected in the header. Defaults to `scope:private`. */
+  /** Scope preselected in the header. Defaults to `*` (All scopes). */
   defaultScope?: string;
   /** Optional curator token seeded into the governance header. */
   curatorToken?: string;
@@ -115,7 +115,7 @@ export function resolveInspectorOptions(options: InspectorOptions = {}): Require
   return {
     title: options.title?.trim() || INSPECTOR_TITLE,
     apiBase: normalizeApiBase(options.apiBase),
-    defaultScope: options.defaultScope?.trim() || "scope:private",
+    defaultScope: options.defaultScope?.trim() || "*",
     curatorToken: options.curatorToken ?? "",
     nonce,
     version: options.version?.trim() || INSPECTOR_VERSION,
@@ -192,6 +192,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       </div>
     </div>
   </div>
+  <span class="scope-indicator" id="scope-indicator" role="status" aria-live="polite" title="Showing the merged core graph across every scope" hidden>All scopes</span>
   <div class="topbar__side">
     <button class="btn btn--small btn--ghost" type="button" id="ui-signout-btn" hidden>Sign out</button>
     <button class="stack-lights" id="stack-lights" type="button" aria-expanded="false" aria-controls="stack-drawer" aria-label="Stack capabilities">
@@ -284,6 +285,12 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
           <button class="docs-source-tab" type="button" role="tab" id="docs-tab-git" aria-controls="docs-pane-git" aria-selected="false" data-source-tab="git">Git repos</button>
           <button class="docs-source-tab" type="button" role="tab" id="docs-tab-connectors" aria-controls="docs-pane-connectors" aria-selected="false" data-source-tab="connectors">Connectors</button>
         </div>
+        <label class="field field--inline docs-target-scope">
+          <span class="field__label">Target scope</span>
+          <select id="write-scope-input" class="input scope-select" aria-label="Target scope for uploads and connections">
+            <option value="scope:private">scope:private</option>
+          </select>
+        </label>
         <button class="btn btn--ghost btn--small" type="button" id="docs-sources-close" aria-label="Close add source panel">× Done</button>
       </div>
       <div class="docs-source-panes">
@@ -301,6 +308,12 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
                 <input id="doc-file-input" class="visually-hidden" type="file" multiple webkitdirectory aria-label="Choose files or a folder to upload" />
               </div>
               <p class="dropzone__summary" id="doc-selection" role="status" aria-live="polite">No files selected</p>
+              <label class="field">
+                <span class="field__label">Target scope</span>
+                <select id="upload-target-scope" class="input scope-select" aria-label="Scope to upload into">
+                  <option value="scope:private">scope:private</option>
+                </select>
+              </label>
               <label class="switch">
                 <input id="doc-chunk" type="checkbox" checked />
                 <span class="switch__track" aria-hidden="true"></span>
@@ -372,6 +385,20 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
                     <option value="1440">Every day</option>
                   </select>
                 </label>
+              </div>
+              <div class="toolbar gh-scope-target">
+                <label class="field" style="flex:1 1 220px">
+                  <span class="field__label">Target scope</span>
+                  <select id="git-target-scope" class="input scope-select" aria-label="Scope to connect this repository into">
+                    <option value="scope:private">scope:private</option>
+                  </select>
+                </label>
+                <label class="switch switch--sm">
+                  <input id="gh-create-scope" type="checkbox" />
+                  <span class="switch__track" aria-hidden="true"></span>
+                  <span class="switch__label">+ Create new scope for this repo</span>
+                </label>
+                <button class="btn btn--small" type="button" id="gh-create-scope-btn">+ Create new scope for this repo</button>
               </div>
               <label class="field">
                 <span class="field__label">Glob filters</span>
@@ -704,6 +731,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       <label class="field">
         <span class="field__label">Scope</span>
         <select id="scope-input" class="input scope-select" aria-label="Active scope">
+          <option value="*">All scopes</option>
           <option value="scope:private">scope:private</option>
         </select>
       </label>
@@ -739,6 +767,9 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
           <span class="badge badge--type">POST /v1/recall</span>
         </div>
         <div class="panel__body">
+          <div class="recall-scope-chips" id="recall-scope-chips" role="group" aria-label="Recall across all scopes or a subset">
+            <button class="recall-scope-chip is-active" type="button" data-scope="*" aria-pressed="true">All scopes</button>
+          </div>
           <div class="toolbar">
             <label class="field" style="flex:1 1 260px">
               <span class="field__label">Query</span>

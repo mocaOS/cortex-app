@@ -91,10 +91,142 @@ export const CLIENT_CORE = `
     try { window.sessionStorage.setItem(key, String(value || '')); } catch (err) {}
   }
 
+  /**
+   * True for the All scopes wildcard: an empty value and '*' both mean the
+   * operator is browsing every scope the daemon will answer for.
+   */
+  function isAllScopes(scope) {
+    var value = scope === undefined || scope === null ? '' : String(scope).trim();
+    return value === '' || value === '*';
+  }
+
   function scopeValue() {
     var input = $('scope-input');
     var value = input && input.value ? input.value.trim() : '';
-    return value || cfg.defaultScope || 'scope:private';
+    if (value) return value;
+    if (state && state.scope) return String(state.scope);
+    return cfg.defaultScope || 'scope:private';
+  }
+
+  /** Human label for a scope: the wildcard reads as "All scopes". */
+  function scopeLabel(scope) {
+    return isAllScopes(scope) ? 'All scopes' : String(scope);
+  }
+
+  /** A concrete scope string, or '' when the value is the wildcard. */
+  function concreteScope(value) {
+    var text = value === undefined || value === null ? '' : String(value).trim();
+    return isAllScopes(text) ? '' : text;
+  }
+
+  /** The concrete target-scope pickers rendered in the Add source panel. */
+  function scopeTargetInputIds() {
+    return ['write-scope-input', 'git-target-scope', 'upload-target-scope'];
+  }
+
+  function scopeTargetInput() {
+    var ids = scopeTargetInputIds();
+    for (var i = 0; i < ids.length; i += 1) {
+      var node = $(ids[i]);
+      if (node) return node;
+    }
+    return null;
+  }
+
+  /**
+   * The one scope every write may target: the active scope when it is
+   * concrete, else the concrete target picker, else the configured default,
+   * else the first concrete scope, else scope:private. NEVER '*'.
+   */
+  function writeScopeValue(preferred) {
+    var explicit = concreteScope(preferred);
+    if (explicit) return explicit;
+    var active = concreteScope(scopeValue());
+    if (active) return active;
+    var target = scopeTargetInput();
+    var picked = concreteScope(target && target.value);
+    if (picked) return picked;
+    var configured = concreteScope(cfg.defaultScope);
+    if (configured) return configured;
+    var scopes = state && Array.isArray(state.scopes) ? state.scopes : [];
+    for (var i = 0; i < scopes.length; i += 1) {
+      var id = scopes[i] && (scopes[i].id || scopes[i].name);
+      var concrete = concreteScope(id);
+      if (concrete) return concrete;
+    }
+    return 'scope:private';
+  }
+
+  /**
+   * A write target for one specific picker (upload / Git). The active scope
+   * wins while it is concrete; under All scopes the picker decides.
+   */
+  function writeTargetScope(inputId) {
+    var active = concreteScope(scopeValue());
+    if (active) return active;
+    var node = inputId ? $(inputId) : null;
+    var picked = concreteScope(node && node.value);
+    if (picked) return picked;
+    return writeScopeValue();
+  }
+
+  /** Surface the subtle All scopes indicator in the top bar. */
+  function refreshScopeIndicator() {
+    var node = $('scope-indicator');
+    if (!node) return;
+    if (isAllScopes(scopeValue())) {
+      node.textContent = 'All scopes';
+      node.hidden = false;
+      node.removeAttribute('hidden');
+    } else {
+      node.textContent = '';
+      node.hidden = true;
+      node.setAttribute('hidden', 'hidden');
+    }
+  }
+
+  /** Keep every concrete target-scope picker filled with real scopes only. */
+  function refreshTargetScopes() {
+    var ids = [];
+    function include(value) {
+      var concrete = concreteScope(value);
+      if (concrete && ids.indexOf(concrete) === -1) ids.push(concrete);
+    }
+    include(scopeValue());
+    include(cfg.defaultScope);
+    include('scope:private');
+    (state && Array.isArray(state.scopes) ? state.scopes : []).forEach(function (scope) {
+      if (!scope) return;
+      include(scope.id || scope.name);
+    });
+    scopeTargetInputIds().forEach(function (inputId) {
+      var node = $(inputId);
+      if (!node) return;
+      var previous = concreteScope(node.value);
+      clear(node);
+      ids.forEach(function (id) {
+        var option = el('option', null, id);
+        option.value = id;
+        node.appendChild(option);
+      });
+      node.value = previous && ids.indexOf(previous) !== -1 ? previous : (ids[0] || 'scope:private');
+    });
+  }
+
+  function bindScopeTargets() {
+    scopeTargetInputIds().forEach(function (inputId) {
+      var node = $(inputId);
+      if (!node || !node.addEventListener) return;
+      node.addEventListener('change', function () {
+        var value = concreteScope(node.value);
+        if (!value) return;
+        scopeTargetInputIds().forEach(function (otherId) {
+          if (otherId === inputId) return;
+          var other = $(otherId);
+          if (other) other.value = value;
+        });
+      });
+    });
   }
 
   function curatorToken() {
@@ -968,16 +1100,21 @@ export const CLIENT_CORE = `
       var initial = input.value || cfg.defaultScope || 'scope:private';
       input.value = initial;
       state.scope = scopeValue();
+      refreshScopeIndicator();
       input.addEventListener('change', function () {
         state.scope = scopeValue();
         resetScopeCaches();
         loadScopes();
+        refreshScopeIndicator();
+        refreshTargetScopes();
+        if (typeof resetRecallScopeSubset === 'function') resetRecallScopeSubset();
         activateView(state.view);
         if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
         if (typeof refreshGraphStatsSummary === 'function') refreshGraphStatsSummary();
         if (typeof stackResumeEnrichment === 'function') stackResumeEnrichment();
       });
     }
+    bindScopeTargets();
     var createBtn = document.querySelector('[id="scope-create-btn"]');
     if (createBtn) createBtn.addEventListener('click', createScope);
   }
@@ -997,7 +1134,9 @@ export const CLIENT_CORE = `
       if (input) input.value = id;
       state.scope = scopeValue();
       resetScopeCaches();
+      refreshScopeIndicator();
       loadScopes();
+      refreshTargetScopes();
     });
   }
 
@@ -1005,28 +1144,35 @@ export const CLIENT_CORE = `
     var input = $('scope-input');
     if (!input) return;
     var current = input.value || scopeValue();
-    request('/v1/scopes').then(function (data) {
+    var promise = request('/v1/scopes').then(function (data) {
       var scopes = (data && data.scopes) || [];
       if (!Array.isArray(scopes)) scopes = [];
       state.scopes = scopes;
       var ids = [];
-      if (current) ids.push(current);
       var fallback = cfg.defaultScope || 'scope:private';
-      if (ids.indexOf(fallback) === -1) ids.push(fallback);
+      if (current && !isAllScopes(current) && ids.indexOf(current) === -1) ids.push(current);
+      if (fallback && !isAllScopes(fallback) && ids.indexOf(fallback) === -1) ids.push(fallback);
       scopes.forEach(function (scope) {
         if (!scope) return;
         var id = scope.id || scope.name ? String(scope.id || scope.name) : '';
-        if (id && ids.indexOf(id) === -1) ids.push(id);
+        if (id && !isAllScopes(id) && ids.indexOf(id) === -1) ids.push(id);
       });
       clear(input);
+      var all = el('option', null, 'All scopes');
+      all.value = '*';
+      input.appendChild(all);
       ids.forEach(function (id) {
         var option = el('option', null, id);
         option.value = id;
         input.appendChild(option);
       });
-      input.value = current && ids.indexOf(current) !== -1 ? current : ids[0];
+      input.value = current === '*' ? '*' : (current && ids.indexOf(current) !== -1 ? current : ids[0]);
       state.scope = scopeValue();
+      refreshScopeIndicator();
+      refreshTargetScopes();
+      if (typeof renderRecallScopeChips === 'function') renderRecallScopeChips();
     }).catch(function () {});
+    return promise;
   }
 
   function bindAuthInputs() {
@@ -1828,7 +1974,7 @@ export const CLIENT_CORE = `
     if (typeof graphActivityHide === 'function') graphActivityHide();
     if (which === 'enrich' && typeof graphSetEnrichRunning === 'function') graphSetEnrichRunning(false);
     stackSetJobStatus('Stopping ' + (which === 'enrich' ? 'enrichment' : 'embedding backfill') + '…');
-    var body = { scopeId: scopeValue() };
+    var body = { scopeId: writeScopeValue() };
     if (jobId) body.jobId = jobId;
     var path = which === 'enrich' ? '/v1/enrich/abort' : '/v1/reembed/abort';
     return settle(path, { method: 'POST', body: body }).then(function (result) {
@@ -1914,7 +2060,7 @@ export const CLIENT_CORE = `
   function stackPollReembed(jobId) {
     var path = jobId
       ? '/v1/reembed/status?jobId=' + enc(jobId)
-      : '/v1/reembed/status?scope=' + enc(scopeValue());
+      : '/v1/reembed/status?scope=' + enc(writeScopeValue());
     request(path).then(function (data) {
       publishReembedProgress(data);
       if (stackJobFinished(data)) {
@@ -1982,7 +2128,7 @@ export const CLIENT_CORE = `
     if (typeof renderGraphActivityProgress === 'function') {
       renderGraphActivityProgress('reembed', { phase: 'starting' }, 'starting embedding backfill…');
     }
-    settle('/v1/reembed', { body: { scopeId: scopeValue() } }).then(function (result) {
+    settle('/v1/reembed', { body: { scopeId: writeScopeValue() } }).then(function (result) {
       if (!result.ok) {
         var message = result.error && result.error.message ? result.error.message : 'daemon did not answer';
         stackSetJobStatus('Backfill failed to start — ' + message);
@@ -2017,7 +2163,7 @@ export const CLIENT_CORE = `
     // retireAutoScaffolding prunes the noisy co_occurs edges and orphaned
     // ent_auto_* placeholders once typed LLM entities land.
     var body = {
-      scopeId: scopeValue(),
+      scopeId: writeScopeValue(options.scopeId),
       concurrency: concurrency,
       retireAutoScaffolding: true
     };
@@ -2045,7 +2191,7 @@ export const CLIENT_CORE = `
 
   /** Re-attach to a background enrichment job already running on the server. */
   function stackResumeEnrichment() {
-    settle('/v1/enrich/status?scope=' + enc(scopeValue())).then(function (result) {
+    settle('/v1/enrich/status?scope=' + enc(writeScopeValue())).then(function (result) {
       if (!result.ok) return;
       var data = result.data || {};
       var running = Boolean(data.state || data.phase || data.jobId || data.done !== undefined);
@@ -2056,7 +2202,7 @@ export const CLIENT_CORE = `
     });
     // A reload during a Tier C backfill must re-attach too, not silently drop
     // the progress bar the operator was watching.
-    settle('/v1/reembed/status?scope=' + enc(scopeValue())).then(function (result) {
+    settle('/v1/reembed/status?scope=' + enc(writeScopeValue())).then(function (result) {
       if (!result.ok) return;
       var data = result.data || {};
       var running = Boolean(data.state || data.phase || data.jobId || data.done !== undefined || data.running === true);

@@ -455,7 +455,7 @@ export const CLIENT_GOVERNANCE = `
     var secretNode = $('webhook-secret');
     var secret = secretNode ? String(secretNode.value || '').trim() : '';
     var events = webhookEventsSelected();
-    var payload = { scopeId: scopeValue(), url: url };
+    var payload = { scopeId: writeScopeValue(), url: url };
     if (name) payload.name = name;
     if (secret) payload.secret = secret;
     if (events.length) payload.events = events;
@@ -577,7 +577,7 @@ export const CLIENT_GOVERNANCE = `
     var reasonNode = $('prune-reason');
     var reason = reasonNode ? String(reasonNode.value || '').trim() : '';
     var options = {
-      scopeId: scopeValue(),
+      scopeId: writeScopeValue(),
       now: Date.now() + days * 86400000,
       dryRun: dryRun === true
     };
@@ -590,7 +590,7 @@ export const CLIENT_GOVERNANCE = `
 
   function governancePruneSignature() {
     return JSON.stringify([
-      scopeValue(),
+      writeScopeValue(),
       governancePruneNumber('prune-stale-days', 0),
       governancePruneNumber('prune-limit', 0),
       governancePruneNumber('prune-task-ttl-days', 0),

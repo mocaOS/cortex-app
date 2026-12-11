@@ -236,7 +236,7 @@ export const CLIENT_PROVENANCE = `
       requireReason: true,
       confirmLabel: 'RETRACT / FORGET',
       onConfirm: function (reason) {
-        var payload = { scope: scopeValue(), reason: reason };
+        var payload = { scope: writeScopeValue(), reason: reason };
         if (kind === 'evidence') payload.evidenceId = node.id; else payload.beliefId = node.id;
         request('/v1/forget', { body: payload }).then(function (data) {
           var retractedBeliefs = data.retracted_belief_ids || data.retractedBeliefIds || [];

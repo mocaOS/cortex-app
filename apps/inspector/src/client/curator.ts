@@ -26,7 +26,7 @@ export const CLIENT_CURATOR = `
     var citations = belief.citations || entry.citations || [];
     return {
       id: belief.id,
-      scopeId: belief.scopeId || belief.scope_id || scopeValue(),
+      scopeId: belief.scopeId || belief.scope_id || writeScopeValue(),
       claimKey: belief.claimKey || belief.claim_key || belief.normalizedClaim || ('claim:' + shortId(belief.id)),
       content: belief.content || '',
       standing: belief.standing || 'proposed',
@@ -392,7 +392,7 @@ export const CLIENT_CURATOR = `
       confirmLabel: isWinner ? 'ACCEPT THIS SIDE' : 'RETRACT BOTH',
       onConfirm: function (reason) {
         var payload = {
-          scopeId: scopeValue(),
+          scopeId: writeScopeValue(),
           claimKey: group.claimKey,
           action: action,
           reason: reason
@@ -426,7 +426,7 @@ export const CLIENT_CURATOR = `
           state.conflictReceipts.unshift({
             claimKey: String(resolved.claimKey || group.claimKey || ''),
             action: String(resolved.action || action),
-            scopeId: String(resolved.scopeId || scopeValue()),
+            scopeId: String(resolved.scopeId || writeScopeValue()),
             winnerBeliefId: resolved.winnerBeliefId ? String(resolved.winnerBeliefId) : '',
             approvedBeliefId: resolved.approvedBeliefId ? String(resolved.approvedBeliefId) : '',
             retractedBeliefIds: Array.isArray(resolved.retractedBeliefIds) ? resolved.retractedBeliefIds : [],
@@ -486,7 +486,7 @@ export const CLIENT_CURATOR = `
       confirmLabel: 'APPROVE',
       onConfirm: function () {
         request('/v1/approve', {
-          body: { scope: scopeValue(), beliefId: belief.id, payloadHash: belief.payloadHash },
+          body: { scope: writeScopeValue(), beliefId: belief.id, payloadHash: belief.payloadHash },
           curator: true
         }).then(function (data) {
           var approved = data && data.approvedBy ? data.approvedBy : 'curator';
@@ -517,7 +517,7 @@ export const CLIENT_CURATOR = `
       requireReason: true,
       confirmLabel: 'RETRACT',
       onConfirm: function (reason) {
-        request('/v1/forget', { body: { scope: scopeValue(), beliefId: belief.id, reason: reason } }).then(function (data) {
+        request('/v1/forget', { body: { scope: writeScopeValue(), beliefId: belief.id, reason: reason } }).then(function (data) {
           var retracted = data.retracted_belief_ids || data.retractedBeliefIds || [];
           var tombstones = data.tombstone_ids || data.tombstoneIds || [];
           if (typeof governanceRememberTombstones === 'function') governanceRememberTombstones(tombstones);

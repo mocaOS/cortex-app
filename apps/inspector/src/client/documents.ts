@@ -249,7 +249,7 @@ export const CLIENT_DOCUMENTS = `
       currentBytes += size;
     });
     if (current.length) batches.push(current);
-    var scopeId = scopeValue();
+    var scopeId = writeTargetScope('upload-target-scope');
     var start = $('doc-upload-start');
     var resultHost = $('doc-upload-result');
     if (start) start.disabled = true;
@@ -305,7 +305,7 @@ export const CLIENT_DOCUMENTS = `
       notify('error', 'ENTER AN ALLOWLISTED SERVER DIRECTORY');
       return;
     }
-    var body = { path: path, scopeId: scopeValue() };
+    var body = { path: path, scopeId: writeTargetScope('upload-target-scope') };
     var chunkBox = $('doc-chunk');
     if (chunkBox && chunkBox.checked) body.chunk = true;
     var start = $('doc-dir-start');
@@ -685,6 +685,65 @@ export const CLIENT_DOCUMENTS = `
     });
   }
 
+  /**
+   * Derive a clean canonical scope id from a repository reference:
+   * https://github.com/owner/my-repo.git → scope:repo-my-repo.
+   */
+  function docRepoScopeId(repoUrl) {
+    var raw = String(repoUrl || '').trim();
+    var path = raw;
+    if (/^[a-z]+:\\/\\//i.test(raw)) {
+      try { path = new URL(raw).pathname; } catch (err) { path = raw; }
+    }
+    path = path.replace(/[?#].*$/, '');
+    path = path.replace(/^\\/+|\\/+$/g, '').replace(/\\.git$/i, '');
+    var parts = path.split('/').filter(function (part) { return part.length > 0; });
+    var name = parts.length ? parts[parts.length - 1] : path;
+    var slug = String(name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    if (!slug) slug = 'repo';
+    return 'scope:repo-' + slug;
+  }
+
+  /** Create (or reuse) the private scope a repository should be ingested into. */
+  function docCreateScopeForRepo(repoUrl) {
+    var id = docRepoScopeId(repoUrl);
+    var name = id.indexOf('scope:') === 0 ? id.slice(6) : id;
+    return settle('/v1/scopes', { method: 'POST', body: { id: id, name: name, kind: 'private' } }).then(function (result) {
+      if (!result.ok) {
+        var status = result.error && result.error.status;
+        // A second connect into the same repository reuses its scope.
+        if (status !== 409) {
+          notify('error', 'SCOPE CREATE FAILED · ' + (result.error && result.error.message ? result.error.message : 'daemon did not answer'));
+          return '';
+        }
+      }
+      var refresher = typeof loadScopes === 'function' ? loadScopes() : null;
+      return Promise.resolve(refresher).then(function () {
+        var target = $('git-target-scope');
+        if (target) target.value = id;
+        var shared = $('write-scope-input');
+        if (shared) shared.value = id;
+        notify('ok', 'SCOPE CREATED · ' + id);
+        return id;
+      });
+    });
+  }
+
+  /** The quick create button: derive + create without connecting immediately. */
+  function docQuickCreateRepoScope() {
+    var repoInput = $('gh-repo-url');
+    var repoUrl = repoInput ? String(repoInput.value || '').trim() : '';
+    if (!repoUrl) {
+      notify('error', 'ENTER A REPOSITORY URL FIRST');
+      return;
+    }
+    docCreateScopeForRepo(repoUrl).then(function (id) {
+      if (!id) return;
+      var create = $('gh-create-scope');
+      if (create) create.checked = false;
+    });
+  }
+
   function docConnectGit() {
     var repoInput = $('gh-repo-url');
     var branchInput = $('gh-branch');
@@ -704,36 +763,53 @@ export const CLIENT_DOCUMENTS = `
       return;
     }
     if (isNaN(interval) || interval < 0) interval = 0;
-    var body = {
-      scopeId: scopeValue(),
-      vendor: vendor,
-      repoUrl: repoUrl,
-      globs: globs.length ? globs : ['**/*.md', '**/*.mdx', '**/*.txt', '**/*.pdf'],
-      autoSyncMinutes: interval,
-      wikiEnabled: wikiEnabled
-    };
-    // Blank branch lets the daemon resolve the repo's default branch.
-    if (branch) body.branch = branch;
-    var baseUrl = docGitBaseUrl();
-    if (baseUrl) body.baseUrl = baseUrl;
-    if (token) body.token = token;
     var connect = $('gh-connect-btn');
     if (connect) connect.disabled = true;
-    notify('info', 'CONNECTING REPOSITORY · ' + docGitVendorLabel(vendor).toUpperCase());
-    request('/v1/sources/git', { method: 'POST', body: body }).then(function (data) {
-      var connection = data && data.connection ? data.connection : data;
-      var id = connection && connection.id ? String(connection.id) : '';
-      if (connect) connect.disabled = false;
-      // Only a successful connect may consume the pasted token.
-      if (tokenInput) tokenInput.value = '';
-      notify('ok', 'REPOSITORY CONNECTED · ' + (connection && (connection.name || connection.repoUrl) ? (connection.name || connection.repoUrl) : repoUrl));
-      loadGitConnections();
-      if (id) docOfferFirstSync(id);
-    }).catch(function (error) {
-      if (connect) connect.disabled = false;
-      notify('error', 'CONNECT FAILED · ' + (error && error.message ? error.message : 'daemon did not answer'));
-      docRenderGitError(docGitExplained(error));
-    });
+    var createCheckbox = $('gh-create-scope');
+    var createNew = Boolean(createCheckbox && createCheckbox.checked);
+
+    function connectInto(targetScope) {
+      var body = {
+        scopeId: targetScope,
+        vendor: vendor,
+        repoUrl: repoUrl,
+        globs: globs.length ? globs : ['**/*.md', '**/*.mdx', '**/*.txt', '**/*.pdf'],
+        autoSyncMinutes: interval,
+        wikiEnabled: wikiEnabled
+      };
+      // Blank branch lets the daemon resolve the repo's default branch.
+      if (branch) body.branch = branch;
+      var baseUrl = docGitBaseUrl();
+      if (baseUrl) body.baseUrl = baseUrl;
+      if (token) body.token = token;
+      notify('info', 'CONNECTING REPOSITORY · ' + docGitVendorLabel(vendor).toUpperCase() + ' · ' + targetScope);
+      request('/v1/sources/git', { method: 'POST', body: body }).then(function (data) {
+        var connection = data && data.connection ? data.connection : data;
+        var id = connection && connection.id ? String(connection.id) : '';
+        if (connect) connect.disabled = false;
+        // Only a successful connect may consume the pasted token.
+        if (tokenInput) tokenInput.value = '';
+        notify('ok', 'REPOSITORY CONNECTED · ' + (connection && (connection.name || connection.repoUrl) ? (connection.name || connection.repoUrl) : repoUrl));
+        loadGitConnections();
+        if (id) docOfferFirstSync(id);
+      }).catch(function (error) {
+        if (connect) connect.disabled = false;
+        notify('error', 'CONNECT FAILED · ' + (error && error.message ? error.message : 'daemon did not answer'));
+        docRenderGitError(docGitExplained(error));
+      });
+    }
+
+    if (createNew) {
+      docCreateScopeForRepo(repoUrl).then(function (id) {
+        if (!id) {
+          if (connect) connect.disabled = false;
+          return;
+        }
+        connectInto(id);
+      });
+      return;
+    }
+    connectInto(writeTargetScope('git-target-scope'));
   }
 
   function docOfferFirstSync(id) {
@@ -889,7 +965,7 @@ export const CLIENT_DOCUMENTS = `
     if (!host) return;
     clear(host);
     host.appendChild(loading('LOADING REPOSITORIES'));
-    settle('/v1/sources/git?scope=' + enc(scopeValue())).then(function (result) {
+    settle('/v1/sources/git?scope=' + enc(writeScopeValue())).then(function (result) {
       if (result.ok) {
         docRenderGitConnections(result.data);
         return;
@@ -897,7 +973,7 @@ export const CLIENT_DOCUMENTS = `
       var status = result.error && result.error.status;
       // Older daemons only expose the backwards-compatible GitHub alias.
       if (status === 404 || status === 405 || status === 400) {
-        settle('/v1/sources/github?scope=' + enc(scopeValue())).then(function (legacy) {
+        settle('/v1/sources/github?scope=' + enc(writeScopeValue())).then(function (legacy) {
           docRenderGitConnections(legacy.ok ? legacy.data : null, legacy.ok ? null : legacy.error);
         });
         return;
@@ -1106,7 +1182,7 @@ export const CLIENT_DOCUMENTS = `
     var payload = connCollect();
     var body = {
       pluginId: String(plugin.id || ''),
-      scopeId: scopeValue(),
+      scopeId: writeScopeValue(),
       name: name || String(plugin.label || plugin.id || 'connector'),
       config: payload.config,
       autoSyncMinutes: interval
@@ -1262,7 +1338,7 @@ export const CLIENT_DOCUMENTS = `
     if (!host) return;
     clear(host);
     host.appendChild(loading('LOADING CONNECTORS'));
-    settle('/v1/sources/connectors?scope=' + enc(scopeValue())).then(function (result) {
+    settle('/v1/sources/connectors?scope=' + enc(writeScopeValue())).then(function (result) {
       clear(host);
       if (!result.ok) {
         // Older daemons: stay quiet instead of painting a red error panel.
@@ -1615,7 +1691,21 @@ export const CLIENT_DOCUMENTS = `
       notify('info', 'LLM graph is off — set CORTEX_INGEST_MODEL first.');
       return;
     }
-    startEnrichmentJob({ sourceUri: sourceUri });
+    startEnrichmentJob({ sourceUri: sourceUri, scopeId: docWriteScope(doc) });
+  }
+
+  /** The concrete scope a document belongs to; never the wildcard. */
+  function docWriteScope(doc) {
+    var scoped = doc && doc.scopeId ? String(doc.scopeId) : '';
+    if (!isAllScopes(scoped)) return scoped;
+    return writeScopeValue();
+  }
+
+  function docScopeBadge(doc) {
+    var scopeId = doc && doc.scopeId ? String(doc.scopeId) : '';
+    var node = el('span', 'badge badge--scope mono', scopeId || '—');
+    if (scopeId) node.title = 'Scope · ' + scopeId;
+    return node;
   }
 
   function docDocumentName(doc) {
@@ -1632,7 +1722,7 @@ export const CLIENT_DOCUMENTS = `
       'Tombstones and the audit trail are kept; derived graph artifacts are re-promoted on the next build.'
     ], 'Delete').then(function (yes) {
       if (!yes) return;
-      request('/v1/documents', { method: 'DELETE', body: { scopeId: scopeValue(), sourceUri: sourceUri, reason: 'deleted from UI' } }).then(function () {
+      request('/v1/documents', { method: 'DELETE', body: { scopeId: docWriteScope(doc), sourceUri: sourceUri, reason: 'deleted from UI' } }).then(function () {
         notify('ok', 'DOCUMENT DELETED · ' + name);
         state.coreGraph = null;
         loadDocuments(docOffset);
@@ -1712,7 +1802,11 @@ export const CLIENT_DOCUMENTS = `
       }
       var table = el('table', 'data-table');
       var head = el('tr');
-      ['DOCUMENT', 'TIER', 'SOURCE', 'CHUNKS', 'SIZE', 'UPDATED', ''].forEach(function (title) {
+      var allScopes = isAllScopes(scopeValue());
+      var headers = allScopes
+        ? ['DOCUMENT', 'SCOPE', 'TIER', 'SOURCE', 'CHUNKS', 'SIZE', 'UPDATED', '']
+        : ['DOCUMENT', 'TIER', 'SOURCE', 'CHUNKS', 'SIZE', 'UPDATED', ''];
+      headers.forEach(function (title) {
         head.appendChild(el('th', null, title));
       });
       table.appendChild(head);
@@ -1723,6 +1817,11 @@ export const CLIENT_DOCUMENTS = `
         var uri = doc.sourceUri ? String(doc.sourceUri) : '';
         if (uri) nameCell.appendChild(mono(shortId(uri), 'small muted'));
         row.appendChild(nameCell);
+        if (allScopes) {
+          var scopeCell = el('td');
+          scopeCell.appendChild(docScopeBadge(doc));
+          row.appendChild(scopeCell);
+        }
         var tierCell = el('td');
         tierCell.appendChild(docTierPill(doc));
         row.appendChild(tierCell);
@@ -1811,6 +1910,7 @@ export const CLIENT_DOCUMENTS = `
       panel.removeAttribute('hidden');
       if (toggle) toggle.setAttribute('aria-expanded', 'true');
       docSourcesAutoOpened = Boolean(auto);
+      if (typeof refreshTargetScopes === 'function') refreshTargetScopes();
     } else {
       panel.hidden = true;
       panel.setAttribute('hidden', 'hidden');
@@ -1921,6 +2021,8 @@ export const CLIENT_DOCUMENTS = `
     if (ghVerify) ghVerify.addEventListener('click', function () { docVerifyGitToken(); });
     if (ghBrowse) ghBrowse.addEventListener('click', function () { docBrowseGitRepos(); });
     if (ghConnect) ghConnect.addEventListener('click', function () { docConnectGit(); });
+    var ghCreateScope = $('gh-create-scope-btn');
+    if (ghCreateScope) ghCreateScope.addEventListener('click', function () { docQuickCreateRepoScope(); });
     if (connPlugin) connPlugin.addEventListener('change', function () {
       connRenderPlugin(connSelectedPlugin());
       connSetStatus('idle');

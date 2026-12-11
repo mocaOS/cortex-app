@@ -888,6 +888,58 @@ body.is-graph-view .graph-shell.has-inspector-open .graph-zoom {
 }
 .pill:hover { color: var(--ink-dim); border-color: var(--muted); }
 .pill.is-active { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+
+/* ---------- multi-scope explorer: All scopes indicator, chips & facets ---------- */
+.scope-indicator {
+  flex: 0 0 auto; display: inline-flex; align-items: center;
+  padding: 4px 9px; border: 1px solid var(--line-strong);
+  border-radius: 9999px; background: var(--surface);
+  color: var(--ink-dim); font: 500 10.5px/1 var(--sans);
+  letter-spacing: 0.05em; text-transform: uppercase;
+  white-space: nowrap;
+}
+.scope-indicator::before {
+  content: ""; width: 6px; height: 6px; margin-right: 6px;
+  border-radius: 9999px; background: var(--accent);
+}
+.badge--scope {
+  font-family: var(--mono); font-size: 10.5px; letter-spacing: 0;
+  color: var(--ink-dim); border-color: var(--line-strong);
+  background: transparent; white-space: nowrap;
+}
+.recall-scope-chips {
+  display: flex; flex-wrap: wrap; align-items: center;
+  gap: 6px; margin-bottom: 12px; min-width: 0;
+}
+.recall-scope-chip {
+  appearance: none; border: 1px solid var(--line-strong);
+  border-radius: 9999px; background: transparent; color: var(--muted);
+  font: 500 11px/1 var(--sans); padding: 5px 10px; cursor: pointer;
+  white-space: nowrap; transition: color 140ms ease, border-color 140ms ease, background 140ms ease;
+}
+.recall-scope-chip:hover { color: var(--ink-dim); border-color: var(--muted); }
+.recall-scope-chip.is-active {
+  color: var(--accent); border-color: var(--accent);
+  background: rgba(249, 115, 22, 0.08);
+}
+.recall-scope-chip[data-scope="*"].is-active {
+  background: var(--accent); border-color: var(--accent); color: var(--accent-ink);
+}
+.scope-facets {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  padding: 10px 14px; border: 1px solid var(--line);
+  border-radius: var(--radius-sm); background: var(--surface);
+}
+.scope-facets .eyebrow { margin: 0; }
+.scope-facets__row { display: flex; flex-wrap: wrap; gap: 6px; }
+.scope-facets__chip {
+  display: inline-flex; align-items: center;
+  padding: 3px 8px; border: 1px solid var(--line-strong);
+  border-radius: 9999px; background: var(--surface-2);
+  color: var(--ink-dim); font-size: 11px; white-space: nowrap;
+}
+.docs-target-scope { flex: 0 1 210px; }
+.gh-scope-target { align-items: flex-end; }
 .asof-badge { margin: 0; font-size: 11.5px; color: var(--muted); }
 .asof-badge[data-state="history"] { color: var(--ink-dim); }
 .asof-results { display: flex; flex-direction: column; gap: 10px; padding-left: 12px; border-left: 2px solid var(--accent); }

@@ -213,6 +213,7 @@ export const CLIENT_GRAPH = `
       if (docFreq > existing.docFreq) existing.docFreq = docFreq;
       if (spec.name && spec.name !== graphShortId(id)) existing.name = String(spec.name);
       if (spec.kind) existing.kind = String(spec.kind);
+      if (spec.scopeId) existing.scopeId = String(spec.scopeId);
       if (description && !existing.description) existing.description = description;
       graphMergeAliases(existing, spec.aliases !== undefined ? spec.aliases : spec.aliases_json);
       return existing;
@@ -225,6 +226,7 @@ export const CLIENT_GRAPH = `
       aliases: [],
       degree: degree,
       docFreq: docFreq,
+      scopeId: spec.scopeId ? String(spec.scopeId) : '',
       x: 0,
       y: 0,
       vx: 0,
@@ -787,7 +789,7 @@ export const CLIENT_GRAPH = `
       graphSelectNode(existing);
       graphCenterOn(existing);
     }
-    graphLoadNeighborhood({ entityId: graphFocusId, limit: 30, focus: true });
+    graphLoadNeighborhood({ entityId: graphFocusId, limit: 30, focus: true, scopeId: match.scopeId });
   }
 
   // ---- selection + inspector --------------------------------------------
@@ -812,14 +814,26 @@ export const CLIENT_GRAPH = `
       graphSelectNode(onCanvas);
       return;
     }
-    graphLoadNeighborhood({ entityId: node.id, limit: 25, focus: true });
+    graphLoadNeighborhood({ entityId: node.id, limit: 25, focus: true, scopeId: node.scopeId });
+  }
+
+  /**
+   * The concrete scope a node lives in. Under All scopes the node's own
+   * scopeId is authoritative for neighborhood, timeline and document reads;
+   * it never falls back to the wildcard, because those routes are
+   * strictly single-scope.
+   */
+  function graphNodeScope(node) {
+    var scope = node && node.scopeId ? String(node.scopeId) : '';
+    if (!isAllScopes(scope)) return scope;
+    return writeScopeValue();
   }
 
   function graphEnsureDocs(node) {
     if (!node || !node.id) return;
     if (graphDocCache[node.id] || graphDocPending[node.id]) return;
     graphDocPending[node.id] = true;
-    var scope = scopeValue();
+    var scope = graphNodeScope(node);
     request('/v1/graph/neighborhood?scope=' + enc(scope) + '&entityId=' + enc(node.id) + '&limit=1')
       .then(function (data) {
         graphDocPending[node.id] = false;
@@ -983,6 +997,11 @@ export const CLIENT_GRAPH = `
     var top = el('div', 'actions');
     var kind = graphKindPillText(node.kind);
     top.appendChild(el('span', kind ? 'badge badge--kind' : 'badge badge--type', kind || String(node.kind || 'entity')));
+    if (node.scopeId) {
+      var scopeBadge = el('span', 'badge badge--scope mono', String(node.scopeId));
+      scopeBadge.title = 'Scope · ' + String(node.scopeId);
+      top.appendChild(scopeBadge);
+    }
     if (graphFocusId === node.id) top.appendChild(el('span', 'badge', 'FOCUSED'));
     body.appendChild(top);
     body.appendChild(el('h2', 'view__title', node.name || shortId(node.id)));
@@ -1068,7 +1087,7 @@ export const CLIENT_GRAPH = `
       return;
     }
     host.appendChild(loading('LOADING BI-TEMPORAL TIMELINE · ' + (node.name || shortId(node.id))));
-    var scope = scopeValue();
+    var scope = graphNodeScope(node);
     return settle('/v1/graph/entity/' + enc(node.id) + '/timeline?scope=' + enc(scope)).then(function (result) {
       clear(host);
       if (!result.ok) {
@@ -1142,7 +1161,7 @@ export const CLIENT_GRAPH = `
     host.appendChild(head);
 
     if (!events.length) {
-      host.appendChild(el('div', 'empty', 'NO TIMELINE EVENTS RECORDED FOR THIS ENTITY IN ' + scopeValue().toUpperCase()));
+      host.appendChild(el('div', 'empty', 'NO TIMELINE EVENTS RECORDED FOR THIS ENTITY IN ' + scopeLabel(scopeValue()).toUpperCase()));
       return;
     }
 
@@ -1706,7 +1725,7 @@ export const CLIENT_GRAPH = `
     if (!hint) return;
     var graph = state.graph;
     if (!graph || !graph.nodes.length) {
-      hint.textContent = 'No connected entities in ' + scopeValue() + ' yet.';
+      hint.textContent = 'No connected entities in ' + scopeLabel(scopeValue()) + ' yet.';
       return;
     }
     hint.textContent = graphCountLabel(graph.nodes.length) + ' entities · ' +
@@ -1906,7 +1925,7 @@ export const CLIENT_GRAPH = `
     var connected = graphConnectedOnlyValue();
     var seq = ++graphLoadSeq;
     var hint = $('graph-hint');
-    if (hint) hint.textContent = 'Loading ' + scope + ' — top ' + graphCountLabel(limit) + (connected ? ' connected' : '') + ' entities...';
+    if (hint) hint.textContent = 'Loading ' + scopeLabel(scope) + ' — top ' + graphCountLabel(limit) + (connected ? ' connected' : '') + ' entities...';
     var path = '/v1/graph/core?scope=' + enc(scope) +
       '&limit=' + enc(limit) +
       '&connectedOnly=' + (connected ? 'true' : 'false');
@@ -1967,7 +1986,10 @@ export const CLIENT_GRAPH = `
   }
 
   function graphLoadNeighborhood(options) {
-    var scope = scopeValue();
+    var entity = options && options.entityId && state.graph ? state.graph.nodeById[options.entityId] : null;
+    var scope = !isAllScopes(options && options.scopeId)
+      ? String(options.scopeId)
+      : graphNodeScope(entity || state.selected);
     var ids = [];
     if (state.graph) {
       state.graph.nodes.forEach(function (node) {
@@ -2049,7 +2071,7 @@ export const CLIENT_GRAPH = `
     graphActivityShow('Rebuilding graph…', 'indeterminate');
     graphRebuildStopTimer();
     graphRebuildTimer = window.setInterval(function () { graphRebuildTick(rebuild, startedAt); }, 1000);
-    request('/v1/graph/build', { body: { scopeId: scopeValue() } }).then(function (data) {
+    request('/v1/graph/build', { body: { scopeId: writeScopeValue() } }).then(function (data) {
       var result = data || {};
       var elapsedMs = Math.max(0, Date.now() - startedAt);
       graphRebuildStop(rebuild);

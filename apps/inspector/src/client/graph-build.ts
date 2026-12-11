@@ -26,7 +26,7 @@ export const CLIENT_GRAPH_BUILD = `
     var host = $('graph-build-result');
     var start = $('graph-build-start');
     var body = {
-      scopeId: scopeValue(),
+      scopeId: writeScopeValue(),
       maxEntities: graphBuildNumber('graph-build-max-entities', 2000, 1),
       maxRelations: graphBuildNumber('graph-build-max-relations', 20000, 0)
     };
