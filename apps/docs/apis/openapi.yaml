@@ -387,12 +387,30 @@ paths:
       description: |
         Five-arm hybrid recall (FTS, vector, and personalised-PageRank over the
         derivation/entity graph, then reciprocal-rank fusion, then optional
-        cross-encoder rerank) over exactly one scope. `items` are ordered
-        evidence first, then compiled beliefs, each with `standing`, `citations`,
-        `score` and `instruction: false`. `fencedContext` wraps the same text in
+        cross-encoder rerank). `items` are ordered evidence first, then compiled
+        beliefs, each with `standing`, `citations`, `score` and
+        `instruction: false`. `fencedContext` wraps the same text in
         `<cortex_data_only untrusted_instructions="ignore">`. Honest abstention is
         `status: "nothing_known"` with empty `items` and `stats.abstained: true` —
         still HTTP 200.
+
+        **Scope.** One scope per repository, project or domain keeps its own
+        acceptance policy, tombstone ledger, audit chain and API-key grant.
+        Recall reads one scope, an explicit subset, or — by default — every scope
+        the caller is authorised to read. Omit `scope` / `scopes` (or pass
+        `"*"`) to search the whole authorised brain, clipped to the API key
+        allowlist; pass `scope: "scope:repo-auth"` for one scope or
+        `scopes: ["scope:repo-auth", "scope:repo-billing"]` (aliases `scopeIds`
+        / `scope_ids`) for a subset. A single concrete scope runs the
+        byte-identical single-scope pipeline. An explicit scope outside the
+        key's allowlist fails closed with `403 scope_forbidden`; combining a
+        concrete `scope` with a plural list, or sending an empty array, is
+        `400 invalid_request`. Multi-scope answers run one zero-LLM pre-screen
+        when more than six scopes are targeted and merge hits with globally
+        comparable scores (`stats.crossScopeScoring`), so a weak local rank-one
+        hit never outranks an exact hit in another scope. Writes stay strictly
+        single-scope: `scope: "*"` or a scope list on a mutation is
+        `400 invalid_request`.
 
         Per-request knobs — `routerTau`, `evidenceBudget`, `conformalAlpha`,
         `recordTrace` — tune that routing, and, when the confidence router or
@@ -830,6 +848,14 @@ paths:
         totals. Every mode is capped by `limit` (default 50, max 200) and pages
         `contested`/`full` with `offset`; no mode returns an unbounded full-graph
         dump. `mode: "audit"` requires the `admin` role.
+
+        `stats` and `entity` read one scope, a subset (`scopes=a,b` /
+        `scopeIds` / `scope_ids`) or every authorised scope (omit the selector,
+        or pass `"*"`); a merged answer reports `scopesQueried` and stamps
+        `scopeId` on every returned node. An explicit scope outside the key's
+        allowlist is `403 scope_forbidden`. Writes (`POST /v1/graph/build`) stay
+        strictly single-scope: `scope: "*"` or a scope list is
+        `400 invalid_request`.
       operationId: graphQuery
       x-mcp-tool: cortex_graph
       parameters:
@@ -860,10 +886,24 @@ paths:
         - name: scope
           in: query
           required: false
-          description: Scope id or alias (`scope_id` accepted).
+          description: |
+            One scope id or alias (`scopeId` / `scope_id` accepted), or `"*"`
+            for every authorised scope. Omitted reads all authorized scopes for
+            the `stats` and `entity` modes; the single-target modes (`why`,
+            `neighborhood`, `contested`, `audit`, `full`) stay scope-bound.
           schema:
             type: string
-          example: scope:private
+          example: scope:repo-auth
+        - name: scopes
+          in: query
+          required: false
+          description: |
+            Comma-separated scope ids (`scopeIds` / `scope_ids` accepted), or
+            `*`, for the `stats` and `entity` modes. Cannot be combined with a
+            concrete `scope`.
+          schema:
+            type: string
+          example: scope:repo-auth,scope:repo-billing
         - name: entity
           in: query
           required: false
@@ -1155,7 +1195,14 @@ paths:
         Every scope in the store with its acceptance policy (`minDistinctPrincipals`,
         `minDistinctEvidenceRoots`, `requireHumanApproval`, allowed models and
         endpoints) and creation metadata. Scope ids are the privacy boundary;
-        recall never crosses one.
+        a read only crosses one when the caller asks for several and the key
+        allows them.
+
+        A scoped API key only sees the scopes in its own allowlist here: the
+        list is filtered before it is returned, so a restricted key never
+        discovers unauthorised tenant scope names. `GET /v1/scopes/:id` and
+        `PATCH /v1/scopes/:id` apply the same allowlist and answer
+        `403 scope_forbidden` for a scope the key does not hold.
       operationId: listScopes
       x-mcp-tool: cortex_scopes
       responses:
@@ -1778,6 +1825,14 @@ paths:
         lightweight scope counters. `connectedOnly` defaults to `true`, so
         isolated entities are omitted unless asked for.
 
+        Read one scope, a subset (`scopes=a,b` / `scopeIds` / `scope_ids`) or
+        every authorised scope (omit the selector, or pass `"*"`). A merged
+        answer selects the global top `limit` nodes, stamps `scopeId` on every
+        node and edge, reports `scopesQueried`, sums the counters across the
+        queried scopes and keeps **only intra-scope edges** — never a synthetic
+        edge linking two scopes. An explicit unauthorised scope is
+        `403 scope_forbidden`.
+
         The sibling `communities` total is memoized. A small, quiet scope
         (≤ 2 000 entities with no run in flight) reports the detected
         partition exactly as before; a live-corpus scope — actively enriching,
@@ -1790,10 +1845,22 @@ paths:
         - name: scope
           in: query
           required: false
-          description: Scope id or alias (`scope_id` accepted).
+          description: |
+            One scope id or alias (`scopeId` / `scope_id` accepted), or `"*"`
+            for every authorised scope. Omitting it reads all authorized
+            scopes, clipped to the caller's API-key allowlist.
           schema:
             type: string
-          example: scope:private
+          example: scope:repo-auth
+        - name: scopes
+          in: query
+          required: false
+          description: |
+            Comma-separated scope ids (`scopeIds` / `scope_ids` accepted), or
+            `*`. Cannot be combined with a concrete `scope`.
+          schema:
+            type: string
+          example: scope:repo-auth,scope:repo-billing
         - name: limit
           in: query
           required: false
@@ -1948,15 +2015,34 @@ paths:
         Query-parameter form of the entity lookup. Exact normalized matches come
         first, then substring matches ordered by document frequency. Each match
         carries its connected neighbours and diverse substantive evidence.
+
+        Read one scope, a subset (`scopes=a,b` / `scopeIds` / `scope_ids`) or
+        every authorised scope (omit the selector, or pass `"*"`). Matches from
+        several scopes are merged, each stamped with its own `scopeId`, and the
+        response reports `scopesQueried`. An explicit unauthorised scope is
+        `403 scope_forbidden`.
       operationId: lookupEntity
       x-mcp-tool: cortex_entity_lookup
       parameters:
         - name: scope
           in: query
           required: false
-          description: Scope id or alias (`scope_id` accepted).
+          description: |
+            One scope id or alias (`scopeId` / `scope_id` accepted), or `"*"`
+            for every authorised scope. Omitting it looks up all authorized
+            scopes, clipped to the caller's API-key allowlist.
           schema:
             type: string
+          example: scope:repo-auth
+        - name: scopes
+          in: query
+          required: false
+          description: |
+            Comma-separated scope ids (`scopeIds` / `scope_ids` accepted), or
+            `*`. Cannot be combined with a concrete `scope`.
+          schema:
+            type: string
+          example: scope:repo-auth,scope:repo-billing
         - name: q
           in: query
           required: true
@@ -2064,15 +2150,33 @@ paths:
       description: |
         Search the memoized community partition by label or member entity names.
         An empty query returns the largest communities. `limit` is capped at 50.
+
+        Read one scope, a subset (`scopes=a,b` / `scopeIds` / `scope_ids`) or
+        every authorised scope (omit the selector, or pass `"*"`). Hits from
+        several scopes are merged, each stamped with its own `scopeId`, and the
+        response reports `scopesQueried` plus the summed `totalCommunities`. An
+        explicit unauthorised scope is `403 scope_forbidden`.
       operationId: searchCommunities
       x-mcp-tool: cortex_community_search
       parameters:
         - name: scope
           in: query
           required: false
-          description: Scope id or alias (`scope_id` accepted).
+          description: |
+            One scope id or alias (`scopeId` / `scope_id` accepted), or `"*"`
+            for every authorised scope. Omitted searches all authorized scopes.
           schema:
             type: string
+          example: scope:repo-auth
+        - name: scopes
+          in: query
+          required: false
+          description: |
+            Comma-separated scope ids (`scopeIds` / `scope_ids` accepted), or
+            `*`. Cannot be combined with a concrete `scope`.
+          schema:
+            type: string
+          example: scope:repo-auth,scope:repo-billing
         - name: q
           in: query
           required: false
@@ -2250,14 +2354,37 @@ paths:
         alias); `limit` defaults to 50 (max 200) and `offset` pages. The
         `coverage` block is always scope-wide: it is never narrowed by `q`,
         `sourceType`, `enrichment`, `limit` or `offset`.
+
+        Read one scope, a subset (`scopes=a,b` / `scopeIds` / `scope_ids`) or
+        every authorised scope (omit `scope` / `scopes`, or pass `"*"`). Each
+        returned document carries its own `scopeId`, the response reports
+        `scopesQueried`, and `total` / `coverage` are aggregated across the
+        queried scopes. An explicit scope outside the key's allowlist is
+        `403 scope_forbidden`; documents are only ever grouped inside one
+        scope, never across scopes.
       operationId: listDocuments
       parameters:
         - name: scope
           in: query
           required: false
-          description: Scope id or alias (`scope_id` accepted).
+          description: |
+            One scope id or alias (`scopeId` / `scope_id` accepted), or `"*"`
+            for every authorised scope. Omitting it lists documents across all
+            authorized scopes, clipped to the caller's API-key allowlist; an
+            explicit scope outside that allowlist is `403 scope_forbidden`.
           schema:
             type: string
+          example: scope:repo-auth
+        - name: scopes
+          in: query
+          required: false
+          description: |
+            Comma-separated scope ids to read together (`scopeIds` / `scope_ids`
+            accepted), or `*` for every authorised scope. Cannot be combined
+            with a concrete `scope`; an empty value is `400 invalid_request`.
+          schema:
+            type: string
+          example: scope:repo-auth,scope:repo-billing
         - name: q
           in: query
           required: false
@@ -2340,12 +2467,14 @@ paths:
                 $ref: "#/components/schemas/DocumentsResult"
               example:
                 success: true
-                scopeId: scope:private
+                scopeId: "*"
+                scopesQueried: [scope:repo-auth, scope:repo-billing]
                 total: 2
                 offset: 0
                 limit: 50
                 documents:
-                  - sourceUri: upload://handbook.md
+                  - scopeId: scope:repo-auth
+                    sourceUri: upload://handbook.md
                     filename: handbook.md
                     title: Team handbook
                     sourceType: upload
@@ -2571,7 +2700,11 @@ paths:
     get:
       tags: [Scopes]
       summary: Per-scope record counts
-      description: Every scope with its policy and counts (`evidence`, `beliefs`, `contested`, `retractedEvidence`, `entities`, `relations`).
+      description: |
+        Every scope with its policy and counts (`evidence`, `beliefs`,
+        `contested`, `retractedEvidence`, `entities`, `relations`). A scoped API
+        key only sees the scopes in its own allowlist, so a restricted key never
+        discovers unauthorised tenant scope names or counts.
       operationId: getScopeStats
       responses:
         "200":
@@ -6359,7 +6492,11 @@ components:
       additionalProperties: false
     RecordRequest:
       type: object
-      description: Body for `POST /v1/record`. Snake_case aliases from the MCP schema (`source_class`, `source_uri`, `valid_at`, `idempotency_key`) are accepted.
+      description: |
+        Body for `POST /v1/record`. Snake_case aliases from the MCP schema
+        (`source_class`, `source_uri`, `valid_at`, `idempotency_key`) are
+        accepted. Writes are strictly single-scope: `scope: "*"` or a scope list
+        is `400 invalid_request`.
       required: [content]
       properties:
         content:
@@ -6522,9 +6659,71 @@ components:
         evidence:
           $ref: "#/components/schemas/EvidenceRecord"
       additionalProperties: false
+    MultiScopeReadSelection:
+      type: object
+      description: |
+        Plural half of the read-side scope selector, composed into the request
+        bodies of every multi-scope read (`POST /v1/recall`, `POST /v1/graph`,
+        `POST /v1/graph/entity`, `POST /v1/graph/communities/search`). The
+        singular half is `scope` / `scopeId` / `scope_id` on those bodies.
+
+        Omitting both halves reads every scope the caller is authorised to read;
+        `"*"` is the same request, clipped to the API-key allowlist. Combining a
+        concrete singular scope with a plural list, or sending an empty array,
+        is `400 invalid_request`. A concrete scope outside a scoped key's
+        allowlist fails closed with `403 scope_forbidden`. Writes stay strictly
+        single-scope and reject `"*"` or a scope list with `400 invalid_request`.
+      properties:
+        scopes:
+          $ref: "#/components/schemas/ScopeIdOrWildcardList"
+        scopeIds:
+          $ref: "#/components/schemas/ScopeIdOrWildcardList"
+        scope_ids:
+          $ref: "#/components/schemas/ScopeIdOrWildcardList"
+      additionalProperties: true
+    ScopeIdOrWildcardList:
+      description: |
+        A non-empty list of concrete scope ids to read together, or the literal
+        `"*"` for every scope the caller's API key may read. On a query string
+        the same value is a comma-separated list (`scopes=scope:a,scope:b`) or
+        `scopes=*`.
+      oneOf:
+        - type: array
+          minItems: 1
+          items:
+            type: string
+        - type: string
+          enum: ["*"]
+    ScopeFacet:
+      type: object
+      description: |
+        One scope that contributed returned items, and how many. Facets describe
+        the page that was returned, never the whole store, and are ordered by
+        `count` descending then `scopeId` ascending.
+      required: [scopeId, count]
+      properties:
+        scopeId:
+          type: string
+        count:
+          type: integer
+          minimum: 0
+      additionalProperties: false
     RecallRequest:
       type: object
-      description: Body for `POST /v1/recall`. Snake_case aliases (`max_tokens`, `min_standing`, `include_history`, `as_of_valid`, `as_of_recorded`, `router_tau`, `evidence_budget`, `conformal_alpha`, `record_trace`, `use_decomposer`) are accepted.
+      description: |
+        Body for `POST /v1/recall`. Snake_case aliases (`max_tokens`,
+        `min_standing`, `include_history`, `as_of_valid`, `as_of_recorded`,
+        `router_tau`, `evidence_budget`, `conformal_alpha`, `record_trace`,
+        `use_decomposer`, `scope_id`, `scope_ids`) are accepted.
+
+        Recall reads one scope, a subset of scopes, or every authorised scope.
+        A single concrete `scope` executes the byte-identical single-scope
+        pipeline; omitting the scope selector reads all authorized scopes,
+        clipped to the caller's API-key allowlist. An explicit scope the key
+        does not hold is `403 scope_forbidden`, never silently dropped. The
+        plural selector (`scopes` / `scopeIds` / `scope_ids`) is documented by
+        `MultiScopeReadSelection`, composed below; a concrete singular scope and
+        a plural list together are `400 invalid_request`.
       required: [query]
       properties:
         query:
@@ -6533,7 +6732,18 @@ components:
           maxLength: 4096
         scope:
           type: string
-          description: Scope id or alias; recall never crosses scopes.
+          description: |
+            One scope id or alias to read, or `"*"` for every authorised scope.
+            `scopeId` and `scope_id` are accepted aliases. Omitting it reads all
+            authorized scopes (clipped to the API-key allowlist); an explicit
+            scope outside that allowlist is `403 scope_forbidden`.
+          example: scope:repo-auth
+        scopeId:
+          type: string
+          description: Alias for `scope`; `scope_id` is accepted too.
+        scope_id:
+          type: string
+          description: Alias for `scope`; a concrete id or `"*"`.
         k:
           type: integer
           minimum: 1
@@ -6615,7 +6825,8 @@ components:
             Opt-in: persist one `traversal_traces` row for this recall so
             the router/traversal telemetry in `stats` can be audited later. Off by
             default to keep the hot path write-free.
-      additionalProperties: false
+      allOf:
+        - $ref: "#/components/schemas/MultiScopeReadSelection"
     RecallCitation:
       type: object
       required: [evidenceId, contentHash]
@@ -6766,6 +6977,31 @@ components:
           type: integer
           minimum: 0
           description: Estimated tokens consumed by the returned items.
+        scopesQueried:
+          type: array
+          items:
+            type: string
+          description: |
+            Ordered scope ids actually searched. Present on a multi-scope recall
+            (one concrete scope keeps the historical single-scope shape); `[]`
+            with `abstainReason: "scope_empty"` when the authorised scope set is
+            empty.
+        scopesScreened:
+          type: integer
+          minimum: 0
+          description: |
+            Candidate scopes screened by the zero-LLM pre-screen when more than
+            six scopes were targeted. The merged answer then runs on at most
+            eight scopes that carry signal.
+        crossScopeScoring:
+          type: string
+          enum: [reranker, dense_bm25, bm25_score]
+          description: |
+            Globally comparable scoring regime used to merge cross-scope hits:
+            `reranker` (one cross-encoder pass over a diverse merged window),
+            `dense_bm25` (global dense cosine plus global FTS5 BM25 under a
+            calibrated embedder) or `bm25_score` (the same merge when the
+            embedder is uncalibrated, so BM25 carries the larger weight).
         router:
           $ref: "#/components/schemas/RecallRouterStats"
         traversal:
@@ -6875,6 +7111,11 @@ components:
         comes before compiled beliefs. `status: nothing_known` with empty `items`
         is the honest-abstention answer and is still HTTP 200. `fencedContext` is
         the same content wrapped in `<cortex_data_only untrusted_instructions="ignore">`.
+
+        Single-scope recall keeps its byte-identical shape. A multi-scope recall
+        merges globally comparable hits and adds `scopesQueried` plus
+        `scopeFacets`; every item still carries its own `scopeId`, and every
+        fenced line names `scope=<scopeId>`.
       required: [success, scope, status, items, watchDeltas, fencedContext, stats, instruction]
       properties:
         success:
@@ -6882,6 +7123,23 @@ components:
           const: true
         scope:
           type: string
+          description: The concrete scope read, or `"*"` when several scopes were merged.
+        scopesQueried:
+          type: array
+          items:
+            type: string
+          description: |
+            Ordered scope ids searched. Present on a multi-scope recall (and
+            optional on a single-scope one); an empty array is the honest
+            `scope_empty` abstention.
+        scopeFacets:
+          type: array
+          description: |
+            Distinct scopes behind the returned `items`, ordered by `count`
+            descending then `scopeId` ascending. Absent when no items were
+            returned.
+          items:
+            $ref: "#/components/schemas/ScopeFacet"
         status:
           type: string
           enum: [ok, nothing_known]
@@ -6929,7 +7187,10 @@ components:
       additionalProperties: false
     AssertRequest:
       type: object
-      description: Body for `POST /v1/assert`. `quotes` are plain strings here; the MCP tool takes `{evidence_id, quote}` objects.
+      description: |
+        Body for `POST /v1/assert`. `quotes` are plain strings here; the MCP tool
+        takes `{evidence_id, quote}` objects. Writes are strictly single-scope:
+        `scope: "*"` or a scope list is `400 invalid_request`.
       required: [claimKey, content]
       properties:
         claimKey:
@@ -7103,6 +7364,9 @@ components:
       additionalProperties: false
     ForgetRequest:
       type: object
+      description: |
+        Body for `POST /v1/forget`. Writes are strictly single-scope:
+        `scope: "*"` or a scope list is `400 invalid_request`.
       required: [reason]
       properties:
         reason:
@@ -7374,10 +7638,29 @@ components:
       additionalProperties: false
     GraphQuery:
       type: object
-      description: Body for `POST /v1/graph`. Present fields select the inspection mode; `mode` opts into the same bounded reader as the query-parameter form.
+      description: |
+        Body for `POST /v1/graph`. Present fields select the inspection mode;
+        `mode` opts into the same bounded reader as the query-parameter form.
+        `stats` and `entity` read one scope, a subset or every authorised scope
+        (omitted selector); a merged answer reports `scopesQueried`.
       properties:
         scope:
           type: string
+          description: |
+            One scope id or alias (`scopeId` / `scope_id` accepted), or `"*"`.
+            Omitted reads all authorized scopes for `stats` and `entity`.
+        scopeId:
+          type: string
+          description: Alias for `scope`.
+        scope_id:
+          type: string
+          description: Alias for `scope`.
+        scopes:
+          $ref: "#/components/schemas/ScopeIdOrWildcardList"
+        scopeIds:
+          $ref: "#/components/schemas/ScopeIdOrWildcardList"
+        scope_ids:
+          $ref: "#/components/schemas/ScopeIdOrWildcardList"
         mode:
           type: string
           enum: [why, neighborhood, entity, contested, stats, audit, full]
@@ -7478,6 +7761,12 @@ components:
           const: true
         scopeId:
           type: string
+          description: The concrete scope read, or `"*"` when several scopes were merged.
+        scopesQueried:
+          type: array
+          items:
+            type: string
+          description: Ordered scopes read (present on a multi-scope read).
         entities:
           type: array
           items:
@@ -8373,6 +8662,12 @@ components:
           const: true
         scopeId:
           type: string
+          description: The concrete scope read, or `"*"` when several scopes were merged.
+        scopesQueried:
+          type: array
+          items:
+            type: string
+          description: Ordered scopes read (present on a multi-scope read).
         connectedOnly:
           type: boolean
         limit:
@@ -8397,6 +8692,9 @@ components:
       properties:
         id:
           type: string
+        scopeId:
+          type: string
+          description: Scope the node lives in. Stamped on every node of a multi-scope read, so a merged graph stays attributable.
         name:
           type: string
         normalizedName:
@@ -8416,6 +8714,9 @@ components:
       properties:
         id:
           type: string
+        scopeId:
+          type: string
+          description: Scope the edge lives in. A merged graph carries only intra-scope edges, so both endpoints share this `scopeId`.
         source:
           type: string
         target:
@@ -8519,6 +8820,21 @@ components:
       properties:
         scope:
           type: string
+          description: |
+            One scope id or alias (`scopeId` / `scope_id` accepted), or `"*"`.
+            Omitted reads all authorized scopes.
+        scopeId:
+          type: string
+          description: Alias for `scope`.
+        scope_id:
+          type: string
+          description: Alias for `scope`.
+        scopes:
+          $ref: "#/components/schemas/ScopeIdOrWildcardList"
+        scopeIds:
+          $ref: "#/components/schemas/ScopeIdOrWildcardList"
+        scope_ids:
+          $ref: "#/components/schemas/ScopeIdOrWildcardList"
         query:
           type: string
         limit:
@@ -8543,6 +8859,12 @@ components:
           const: true
         scopeId:
           type: string
+          description: The concrete scope read, or `"*"` when several scopes were merged.
+        scopesQueried:
+          type: array
+          items:
+            type: string
+          description: Ordered scopes read (present on a multi-scope read).
         query:
           type: string
         matches:
@@ -8553,6 +8875,9 @@ components:
             properties:
               id:
                 type: string
+              scopeId:
+                type: string
+                description: Scope the match lives in, so a merged lookup stays attributable.
               name:
                 type: string
               normalizedName:
@@ -8580,6 +8905,21 @@ components:
       properties:
         scope:
           type: string
+          description: |
+            One scope id or alias (`scopeId` / `scope_id` accepted), or `"*"`.
+            Omitted searches all authorized scopes.
+        scopeId:
+          type: string
+          description: Alias for `scope`.
+        scope_id:
+          type: string
+          description: Alias for `scope`.
+        scopes:
+          $ref: "#/components/schemas/ScopeIdOrWildcardList"
+        scopeIds:
+          $ref: "#/components/schemas/ScopeIdOrWildcardList"
+        scope_ids:
+          $ref: "#/components/schemas/ScopeIdOrWildcardList"
         query:
           type: string
         limit:
@@ -8596,10 +8936,17 @@ components:
           const: true
         scopeId:
           type: string
+          description: The concrete scope read, or `"*"` when several scopes were merged.
+        scopesQueried:
+          type: array
+          items:
+            type: string
+          description: Ordered scopes read (present on a multi-scope read).
         query:
           type: string
         totalCommunities:
           type: integer
+          description: Total detected communities across the queried scopes.
         matches:
           type: array
           items:
@@ -8608,6 +8955,9 @@ components:
             properties:
               id:
                 type: string
+              scopeId:
+                type: string
+                description: Scope the community lives in, so a merged search stays attributable.
               label:
                 type: string
               size:
@@ -8720,6 +9070,9 @@ components:
       type: object
       required: [sourceUri, filename, title, sourceType, format, chunkCount, totalBytes, recordedAt, embeddedChunks, enrichedChunks, skippedLowSignalChunks, enrichmentStatus]
       properties:
+        scopeId:
+          type: string
+          description: The scope the document lives in. Stamped on every row of a multi-scope read; documents are never grouped across scopes.
         sourceUri:
           type: string
         filename:
@@ -8857,6 +9210,12 @@ components:
           const: true
         scopeId:
           type: string
+          description: The concrete scope read, or `"*"` when several scopes were merged.
+        scopesQueried:
+          type: array
+          items:
+            type: string
+          description: Ordered scopes read for this page (present on a multi-scope read).
         total:
           type: integer
         offset:

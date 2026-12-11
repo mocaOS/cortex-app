@@ -1,6 +1,6 @@
 ---
 title: Migrating from v1
-description: Import a Cortex v1 library losslessly — record mapping, embeddings, guards, the operator runbook and what v1 never exported.
+description: Import a Cortex v1 library losslessly — record mapping, collections-to-scopes mapping and multi-scope recall, embeddings, guards, the operator runbook and what v1 never exported.
 ---
 
 Cortex keeps the mental model of v1 — collections, documents, chunks,
@@ -119,10 +119,12 @@ curl -sS -X POST "$NEW_URL/v1/ingest/batch" \
 Migration conventions that prevent subtle issues:
 
 - **Preserve collection provenance without fragmenting search:** prefix the
-  logical filename with `<Collection>/` (and include a short metadata header)
-  inside one shared scope so cross-collection multi-hop retrieval works out of
-  the box. Split into separate scopes only when collections require strict
-  tenant isolation.
+  logical filename with `<Collection>/` (and include a short metadata header).
+  One shared scope keeps cross-collection multi-hop retrieval under a single
+  acceptance policy; one scope per repository is equally safe for recall because
+  reads default to every authorized scope — split when the units need separate
+  policies, tombstones or API-key grants (see
+  [Collections, repositories and scopes](#collections-repositories-and-scopes)).
 - **Disambiguate duplicate filenames:** if two v1 documents share the same
   filename, prepend the first 8 characters of the legacy document ID
   (`<id8>--<filename>.md`) so each document gets a unique `source_uri`.
@@ -197,6 +199,7 @@ Implemented flags:
 | --- | --- |
 | `--dry-run` | Plan and report: counts, mapping, warnings, sample rows. No writes |
 | `--include-collections` | Import v1 collections as v2 scopes |
+| `--split-collections` | Give each repository inside a v1 collection its own v2 scope |
 | `--scope <id>` / `--dir` / `--db` | Target scope and data directory |
 | `--json` | Machine-readable summary |
 
@@ -218,6 +221,46 @@ Implemented flags:
 Standing and integrity are mapped, not invented: a v1 record that was never
 accepted imports as `proposed`; a curated v1 fact keeps its support and can be
 accepted only through the ordinary v2 policy.
+
+## Collections, repositories and scopes
+
+v1 gave you one library plus collections: a query could be narrowed to a subset
+of collections or search the whole library. v2 keeps both capabilities with one
+boundary concept. Import maps each v1 collection onto a v2 scope
+(`--include-collections`), and `--split-collections` goes one step further,
+giving each repository inside a collection its own scope:
+
+```bash
+# one scope per v1 collection
+cortex import-v1 /backups/cortex-v1-export.zip --include-collections
+
+# one scope per repository, when a collection holds several repositories
+cortex import-v1 /backups/cortex-v1-export.zip --split-collections
+```
+
+| v1 habit | v2 equivalent |
+| --- | --- |
+| Search the whole library | Omit the selector — recall reads every authorized scope |
+| Query a subset of collections | `scopeIds: ["scope:repo-a", "scope:repo-b"]` (CLI `--scopes repo:a,repo:b`) |
+| Query one collection | `scope: "scope:repo-a"` (CLI `--scope repo:a`) |
+| A public library app | a scoped read key whose allowlist is exactly the published scopes |
+
+Why one repository per scope: each scope carries its own acceptance policy
+(distinct principals, distinct evidence roots, human approval), its own tombstone
+ledger and deletion cascade, and its own API-key grant. A per-repository split
+means forgetting one repository's documents can never tombstone a value in
+another repository, and a key minted for one repository cannot read its siblings.
+
+The change that matters for agents is that **nothing has to be pinned to get
+full-brain recall**: a v1 client that searched "all collections" maps to a v2
+recall with no scope selector, which searches every authorized scope and merges
+the hits with globally comparable scoring. Narrowing stays explicit and additive
+(`scope` or `scopeIds`), never a second index or a re-created collection list.
+
+Writes stay single-scope: `record`, `assert`, `forget`, `ingest-*` and every
+governance verb target exactly one scope. A multi-repository collection that
+really shares one acceptance policy can stay one scope — splitting is for
+isolation, not for organisation.
 
 ## Embeddings: re-embed by default
 
