@@ -1173,3 +1173,283 @@ describe("Wave 40C-5: verification-only charges one pipeline and one call", () =
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Wave 40D — honest abstention, trust damping, compound-question decomposition
+// ---------------------------------------------------------------------------
+
+/**
+ * Calibrated 4-d probe embedder: the query direction is `[1, 0, 0, 0]` and each
+ * passage is a unit vector whose dot product with it is exactly the calibrated
+ * cosine the scenario needs. Everything not in the table is orthogonal noise.
+ */
+class CalibratedFallbackEmbedder implements Embedder {
+  readonly id = "test-wave40-fallback@4";
+  readonly dim = 4;
+  readonly minCosine = 0.42;
+
+  private static readonly PASSAGES: ReadonlyArray<{
+    marker: string;
+    cosine: number;
+    axis: number;
+  }> = [
+    // Out-of-domain band: below 0.42, above the 0.36 fallback floor.
+    { marker: "zephyrite tally", cosine: 0.38, axis: 1 },
+    { marker: "ormolu ledger", cosine: 0.4, axis: 2 },
+    { marker: "cinnabar roster", cosine: 0.41, axis: 3 },
+    // In-domain paraphrase: the only passage the cross-encoder confirms.
+    { marker: "seltzer paraphrase", cosine: 0.38, axis: 1 },
+    // In-domain noise siblings around it.
+    { marker: "gossamer annex", cosine: 0.36, axis: 2 },
+    { marker: "larkspur annex", cosine: 0.37, axis: 3 },
+  ];
+
+  embedSync(text: string): Float32Array {
+    const key = normalize(text);
+    const vector = new Float32Array(this.dim);
+    if (key.startsWith("quokka") || key.includes("byzantine")) {
+      vector[0] = 1;
+      return vector;
+    }
+    for (const passage of CalibratedFallbackEmbedder.PASSAGES) {
+      if (!key.includes(passage.marker)) continue;
+      vector[0] = passage.cosine;
+      vector[passage.axis] = Math.sqrt(Math.max(0, 1 - passage.cosine * passage.cosine));
+      return vector;
+    }
+    vector[3] = 1;
+    return vector;
+  }
+
+  async embed(text: string): Promise<Float32Array> {
+    return this.embedSync(text);
+  }
+
+  async embedBatch(texts: string[]): Promise<Float32Array[]> {
+    return texts.map((text) => this.embedSync(text));
+  }
+}
+
+/** Deterministic cross-encoder stub: probability by passage marker. */
+class MarkerReranker implements Reranker {
+  readonly id = "test-wave40-marker-reranker";
+  readonly mode = "gpu" as const;
+  calls = 0;
+
+  constructor(
+    private readonly markers: ReadonlyArray<readonly [string, number]>,
+    private readonly fallbackScore = 0.05,
+  ) {}
+
+  async rerank(_query: string, documents: string[]): Promise<RerankResult[]> {
+    this.calls += 1;
+    return documents.map((document, index) => {
+      const key = normalize(document);
+      const match = this.markers.find(([marker]) => key.includes(marker));
+      return { index, score: match ? match[1] : this.fallbackScore };
+    });
+  }
+}
+
+/** One shared curated entity so the fallback band has a real PPR path. */
+async function seedFallbackBand(
+  fixture: Fixture,
+  entries: ReadonlyArray<readonly [string, string]>,
+): Promise<string[]> {
+  const ids: string[] = [];
+  for (const [evidenceId, content] of entries) {
+    ids.push(await record(fixture, evidenceId, content));
+  }
+  addEntity(fixture, "ent_w40d_band", "Zephyrite Tally", "Topic");
+  for (const id of ids) linkEvidence(fixture, id, "ent_w40d_band");
+  return ids;
+}
+
+const OOD_QUERY = "Quokka sourdough hydration tolerance?";
+const OOD_BAND: ReadonlyArray<readonly [string, string]> = [
+  ["ev-w40d-ood-a", "zephyrite tally note"],
+  ["ev-w40d-ood-b", "ormolu ledger note"],
+  ["ev-w40d-ood-c", "cinnabar roster note"],
+];
+
+describe("Wave 40D-1a: below-`minCosine` fallback noise abstains honestly", () => {
+  test("a flat window (every cross-encoder read < 0.10) returns nothing_known", async () => {
+    const reranker = new MarkerReranker([], 0.05);
+    const fixture = setup("scope:w40d-ood-neural", {
+      embedder: new CalibratedFallbackEmbedder(),
+      reranker,
+    });
+    try {
+      await seedFallbackBand(fixture, OOD_BAND);
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: OOD_QUERY,
+        k: 5,
+        rerank: true,
+        minRelevance: 0.02,
+      });
+      // The cross-encoder read every fallback candidate and confirmed none of
+      // them: the embedder's own floor stands and the query abstains.
+      expect(reranker.calls).toBeGreaterThan(0);
+      expect(response.status).toBe("nothing_known");
+      expect(response.items).toEqual([]);
+      expect(response.stats.abstained).toBe(true);
+    } finally {
+      fixture.engine.close();
+    }
+  });
+
+  test("the same band with no neural reranker also abstains instead of leaking", async () => {
+    const fixture = setup("scope:w40d-ood-no-rerank", {
+      embedder: new CalibratedFallbackEmbedder(),
+    });
+    try {
+      await seedFallbackBand(fixture, OOD_BAND);
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: OOD_QUERY,
+        k: 5,
+        rerank: false,
+        minRelevance: 0.02,
+      });
+      expect(response.status).toBe("nothing_known");
+      expect(response.items).toEqual([]);
+    } finally {
+      fixture.engine.close();
+    }
+  });
+});
+
+describe("Wave 40D-1b: a cross-encoder-confirmed paraphrase is still rescued", () => {
+  test("a [0.38] fallback hit the reranker confirms (0.88 vs 0.05) is returned", async () => {
+    const reranker = new MarkerReranker([["seltzer paraphrase", 0.88]], 0.05);
+    const fixture = setup("scope:w40d-paraphrase", {
+      embedder: new CalibratedFallbackEmbedder(),
+      reranker,
+    });
+    try {
+      await seedFallbackBand(fixture, [
+        ["ev-w40d-para", "seltzer paraphrase note"],
+        ["ev-w40d-para-noise-a", "gossamer annex note"],
+        ["ev-w40d-para-noise-b", "larkspur annex note"],
+      ]);
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: "Which consensus profile tolerates byzantine replicas?",
+        k: 5,
+        rerank: true,
+        minRelevance: 0.02,
+      });
+      expect(response.status).toBe("ok");
+      expect(response.items.map((item) => item.id)).toContain("ev-w40d-para");
+      // The unconfirmed siblings were dropped, not merely demoted behind it.
+      expect(response.items.map((item) => item.id)).not.toContain("ev-w40d-para-noise-a");
+      expect(response.items.map((item) => item.id)).not.toContain("ev-w40d-para-noise-b");
+    } finally {
+      fixture.engine.close();
+    }
+  });
+});
+
+describe("Wave 40D-2: untrusted external evidence is damped, never hidden", () => {
+  test("a trusted record outranks three higher-scoring quarantined Sybil pages", async () => {
+    const reranker = new MarkerReranker(
+      [
+        ["poison", 0.9],
+        ["sla", 0.7],
+      ],
+      0.05,
+    );
+    const fixture = setup("scope:w40d-sybil", { reranker });
+    try {
+      const poisoned: string[] = [];
+      for (let index = 0; index < 3; index += 1) {
+        poisoned.push(
+          await record(
+            fixture,
+            `ev-w40d-poison-${index}`,
+            `poison keyword-stuffed vendor page ${index}`,
+            "untrusted_external",
+          ),
+        );
+      }
+      const trusted = await record(
+        fixture,
+        "ev-w40d-sla",
+        "sla record: the vendor commits to 99.9% monthly uptime",
+      );
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: "vendor uptime commitment",
+        k: 6,
+        rerank: true,
+      });
+      const ids = response.items.map((item) => item.id);
+      expect(reranker.calls).toBeGreaterThan(0);
+      expect(ids[0]).toBe(trusted);
+      // The trusted row is the human-signed record (`verified_internal` is the
+      // trusted tier a human signature writes), and it keeps rank #1.
+      expect(response.items[0]?.integrity).toBe("verified_internal");
+      // Quarantine stays visible and flagged behind the trusted record: the
+      // damping reorders, it never deletes.
+      const quarantined = response.items.filter((item) => item.integrity === "untrusted_external");
+      expect(quarantined.map((item) => item.id).sort()).toEqual([...poisoned].sort());
+      for (const id of poisoned) expect(ids).toContain(id);
+    } finally {
+      fixture.engine.close();
+    }
+  });
+
+  test("with no trusted sibling the quarantined hit keeps its full score", async () => {
+    const reranker = new MarkerReranker([["poison", 0.9]], 0.05);
+    const fixture = setup("scope:w40d-sybil-only", { reranker });
+    try {
+      const poisoned: string[] = [];
+      for (let index = 0; index < 2; index += 1) {
+        poisoned.push(
+          await record(
+            fixture,
+            `ev-w40d-only-${index}`,
+            `poison keyword-stuffed vendor page ${index}`,
+            "untrusted_external",
+          ),
+        );
+      }
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: "vendor uptime commitment",
+        k: 4,
+        rerank: true,
+      });
+      // Nothing trusted to protect: the quarantined passages are still served.
+      expect(response.status).toBe("ok");
+      expect(response.items.map((item) => item.id).sort()).toEqual([...poisoned].sort());
+      for (const item of response.items) expect(item.integrity).toBe("untrusted_external");
+    } finally {
+      fixture.engine.close();
+    }
+  });
+});
+
+describe("Wave 40D-3: the `how do … differ` lead is structurally bounded", () => {
+  test("two compared subjects joined before the cue stay a comparison", () => {
+    const decomposition = decomposeQuery(
+      "How do Tessera's five-replica quorum and the LIG byzantine profile differ in what they tolerate?",
+    );
+    expect(decomposition.kind).toBe("comparison");
+    expect(decomposition.subQueries.length).toBe(2);
+    const joined = decomposition.subQueries.join("\n").toLowerCase();
+    expect(joined).toContain("tessera");
+    expect(joined).toContain("lig");
+  });
+
+  test("a compound question whose second clause compares is not split at `, and`", () => {
+    const decomposition = decomposeQuery(
+      "How did the two Aurel scanners at Helios Fab 7 compare after qualification, and what did the first Node-3 silicon run and its inline inspection show?",
+    );
+    // The comma bounds the comparison: `and what did …` opens a second clause
+    // rather than a second arm, so the question stays whole.
+    expect(decomposition.kind).toBe("simple");
+    expect(decomposition.subQueries).toEqual([]);
+  });
+});

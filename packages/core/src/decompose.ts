@@ -100,6 +100,18 @@ const COMPARISON_AND_SEPARATOR = /\s+and\s+/iu;
  */
 const COMPARISON_DIFFER_CUE =
   /\b(?:differ(?:s|ed|ing|ence|ences)?|compare|contrast)\b/iu;
+/**
+ * `"How do X and Y differ?"` — the non-canonical comparison lead.
+ *
+ * Both compared subjects must be joined by `and` **before** the comparison cue
+ * and with no intervening comma or question mark. Without that structural
+ * bound a compound multi-clause question
+ * (`"How did A and B compare after qualification, and what did C show?"`)
+ * matched the loose `how do/does/did` + cue pair and was split at the *second*
+ * `and`, dropping a whole clause and halving `crossdoc_synthesis` recall.
+ */
+const COMPARISON_HOW_LEAD =
+  /^how\s+(?:do|does|did)\s+[^,?]+?\s+and\s+[^,?]+?\s+(?:differ(?:s|ed|ing)?|compare|contrast)\b/iu;
 
 /** Clauses that look like a chained relation rather than ordinary prose. */
 const NESTED_MARKER =
@@ -391,7 +403,10 @@ function findComparison(query: string): ComparisonParts | null {
   // "How do X and Y differ?" is a comparison even though its lead is not one of
   // the canonical `are both` / `compare` forms; `difference(s) between X and Y`
   // is one too, and the `between` frame only names the pair, never an arm.
-  const howDoDiffer = differCue && /^how\s+(?:do|does|did)\b/iu.test(text);
+  // The lead is deliberately structural (see {@link COMPARISON_HOW_LEAD}) so a
+  // compound question whose second clause merely *contains* "compare" is never
+  // split into a bogus two-arm comparison.
+  const howDoDiffer = differCue && COMPARISON_HOW_LEAD.test(text);
   const betweenCue =
     /\bbetween\b/iu.test(text) &&
     /\b(?:differ(?:ence|ences)?|compar(?:e|ison)|contrast)\b/iu.test(text);

@@ -333,6 +333,23 @@ const RRF_WEIGHT_PPR_ECHO = 0.5;
 
 const VECTOR_MIN_COSINE = 0.15;
 /**
+ * Wave 40D — trust-tier damping inside the post-rerank fusion.
+ *
+ * `untrusted_external` content carries 0.1x weight in graph bridges and PPR
+ * (I11), but the final fusion used to weight it identically to trusted
+ * internal evidence. A Sybil flood of keyword-stuffed quarantine pages then
+ * outvoted a single trusted internal record on exactly the query it answered
+ * (measured: three untrusted pages crowded the trusted SLA record out of
+ * `top-k`). Quarantined content is *never* silently deleted — it stays
+ * retrievable and stays flagged `integrity: "untrusted_external"`, so an
+ * operator or an audit still sees it when it is relevant — but while at least
+ * one trusted candidate exists in the window it is damped by this factor, so a
+ * flood cannot displace a trusted answer. `0.55` keeps a genuinely strong
+ * quarantined hit (`0.55 * 0.90 = 0.495`) far above `minRelevance`, while a
+ * low-relevance poisoned page drops behind every trusted one.
+ */
+const UNTRUSTED_EXTERNAL_RANK_FACTOR = 0.55;
+/**
  * Wave 34 A1 — dense-only abstention floor for an *uncalibrated* embedder.
  *
  * An uncalibrated vector hit scores `RRF_WEIGHT_VECTOR / (RRF_K + 1) =
@@ -11106,10 +11123,55 @@ export class CortexEngine {
       return out;
     };
 
+    /**
+     * Which cross-encoder profile this pass can use.
+     *
+     * Declared *before* the dense scan because whether a neural reranker will
+     * read this pass's window decides whether evidence below the embedder's own
+     * calibrated floor may be admitted at all (Wave 40D).
+     */
+    const rerankerMode: RerankerMode =
+      ablation.convexFusion === false
+        ? "cpu"
+        : this.reranker?.mode !== undefined
+          ? this.reranker.mode
+          : this.reranker && isCpuRerankerId(this.reranker.id)
+            ? "cpu"
+            : "gpu";
+    /** A neural cross-encoder will score this pass's window. */
+    const neuralRerankerRuns =
+      request.rerank === true && this.reranker !== undefined && rerankerMode !== "cpu";
     const vectorEvidenceHits: Array<{ id: string; type: "evidence"; score: number }> = [];
     const vectorBeliefHits: Array<{ id: string; type: "belief"; score: number }> = [];
     let vectorHits: Array<{ id: string; type: "evidence" | "belief"; score: number }> = [];
     let queryVector: Float32Array | undefined;
+    /**
+     * Wave 40D — evidence passages the *primary* dense pass retrieved at or
+     * above the embedder's own `minCosine` floor.
+     *
+     * `minCosine` is a calibrated abstention floor, not a hint. Before this
+     * counter existed, an out-of-domain question found zero primary hits, the
+     * two-stage fallback still pulled unrelated documents out of the
+     * `[0.36, minCosine)` band, and those unconfirmed hits then seeded both the
+     * vector and the PPR leg — two legs on random documents cleared
+     * `minRelevance` and defeated the floor entirely (measured: 0/5 abstention
+     * on out-of-domain probes).
+     */
+    let primaryVectorEvidenceCount = 0;
+    /**
+     * Evidence ids that ONLY the below-floor `DENSE_FALLBACK_MIN_COSINE`
+     * re-scan admitted (no primary dense hit and no lexical ranking).
+     *
+     * They may remain *candidates* — a neural cross-encoder can still confirm a
+     * genuine paraphrase — but on a query with zero primary grounding they must
+     * never seed graph expansion: one unrelated document that earned a vector
+     * *and* a PPR leg cleared `minRelevance` without any real match. With no
+     * neural reranker to confirm them the embedder's floor decides (see the
+     * admission rule below).
+     */
+    const denseFallbackOnlyIds = new Set<string>();
+    /** No primary lexical and no primary dense evidence: fallback noise only. */
+    let noPrimaryGrounding = ftsEvidence.length === 0 && ftsBeliefs.length === 0;
     if (!request.embedderId || request.embedderId === this.embedder.id) {
       // The router's escalated pass reuses the fast pass's embedding: the query
       // string did not change, so a second `embedQueryOne()` HTTP round-trip
@@ -11122,6 +11184,13 @@ export class CortexEngine {
         denseScores.set(hit.id, hit.score);
         legVector.bestScore = Math.max(legVector.bestScore, hit.score);
       }
+      // The calibrated floor's own reading: everything below is the fallback
+      // band's problem (see {@link denseFallbackOnlyIds}).
+      primaryVectorEvidenceCount = vectorEvidenceHits.length;
+      noPrimaryGrounding =
+        ftsEvidence.length === 0 &&
+        ftsBeliefs.length === 0 &&
+        primaryVectorEvidenceCount === 0;
       // Two-stage sparse-dense fallback: the primary pass keeps the embedder's
       // calibrated floor (crisp precision), but a thematic/abstract query can
       // legitimately sit entirely in the [0.36, 0.49] band. When the crisp pass
@@ -11133,6 +11202,10 @@ export class CortexEngine {
         vectorMinCosine > DENSE_FALLBACK_MIN_COSINE
       ) {
         const seenDense = new Set(vectorEvidenceHits.map((hit) => hit.id));
+        const lexicallyRankedIds = new Set<string>([
+          ...ftsEvidence.map((hit) => hit.id),
+          ...ftsRareEvidence.map((hit) => hit.id),
+        ]);
         for (const hit of collectDensePool(
           queryVector,
           "evidence",
@@ -11145,8 +11218,43 @@ export class CortexEngine {
           vectorEvidenceHits.push({ id: hit.id, type: "evidence", score: hit.score });
           denseScores.set(hit.id, Math.max(denseScores.get(hit.id) ?? 0, hit.score));
           legVector.bestScore = Math.max(legVector.bestScore, hit.score);
+          // A hit no lexical leg ranked is *fallback-only*: it has no second
+          // supporting arm and therefore no confirmation of its own.
+          if (!lexicallyRankedIds.has(hit.id)) denseFallbackOnlyIds.add(hit.id);
         }
         vectorEvidenceHits.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+      }
+      // Honest abstention when nothing can verify the fallback band: with zero
+      // primary support and no neural cross-encoder, `minCosine` is the only
+      // calibrated authority. A *lone* below-floor neighbour is the calibrated
+      // space's own nearest opinion (the Wave 28 two-stage rescue) and may stay
+      // as one candidate, where its single vector leg still has to clear the
+      // caller's `minRelevance` alone — and it never seeds the graph. A band of
+      // two or more below-floor ids is flat, unanchored noise: none of it is
+      // evidence and the query abstains.
+      if (
+        noPrimaryGrounding &&
+        !neuralRerankerRuns &&
+        denseFallbackOnlyIds.size > 0
+      ) {
+        const keepId =
+          denseFallbackOnlyIds.size === 1
+            ? vectorEvidenceHits.find((hit) => denseFallbackOnlyIds.has(hit.id))?.id
+            : undefined;
+        const keptEvidence = vectorEvidenceHits.filter(
+          (hit) => !denseFallbackOnlyIds.has(hit.id) || hit.id === keepId,
+        );
+        for (const id of [...denseFallbackOnlyIds]) {
+          if (id === keepId) continue;
+          denseScores.delete(id);
+          denseFallbackOnlyIds.delete(id);
+        }
+        vectorEvidenceHits.length = 0;
+        vectorEvidenceHits.push(...keptEvidence);
+        legVector.bestScore = vectorEvidenceHits.reduce(
+          (best, hit) => Math.max(best, hit.score),
+          0,
+        );
       }
       if (!fastEvidenceOnly) {
         for (const hit of collectDensePool(
@@ -11413,9 +11521,18 @@ export class CortexEngine {
     }
     const seedItems: Array<{ id: string; type: "evidence" | "belief" }> = [];
     const seedSeen = new Set<string>();
+    /**
+     * Wave 40D: a below-`minCosine` fallback hit with no primary support has no
+     * confirmed relevance, so it is a candidate at most — never a PPR seed.
+     */
+    const unconfirmedFallbackSeedIds =
+      noPrimaryGrounding && denseFallbackOnlyIds.size > 0
+        ? denseFallbackOnlyIds
+        : new Set<string>();
     for (const hit of [...ftsEvidence, ...ftsBeliefs, ...vectorHits]) {
       if (seedItems.length >= PPR_MAX_SEED_ITEMS) break;
       if (seedSeen.has(hit.id)) continue;
+      if (unconfirmedFallbackSeedIds.has(hit.id)) continue;
       seedSeen.add(hit.id);
       seedItems.push({ id: hit.id, type: hit.type });
     }
@@ -11944,8 +12061,20 @@ export class CortexEngine {
       // support, an uncalibrated dense leg may still rank hits but must not
       // seed graph expansion; a calibrated embedder may.
       const lexicalSupport = ftsEvidence.length + ftsBeliefs.length > 0;
-      const pprDenseSeeds =
+      /**
+       * Wave 40D: an unconfirmed below-`minCosine` fallback hit must not seed
+       * graph expansion when the query has zero primary support — seeding it
+       * gave one unrelated document BOTH a vector and a PPR leg, which cleared
+       * `minRelevance` without any real match.
+       */
+      const unconfirmedFallbackSeeds = noPrimaryGrounding && denseFallbackOnlyIds.size > 0;
+      const baseDenseSeeds =
         lexicalSupport || this.embedder.minCosine !== undefined ? denseScores : new Map<string, number>();
+      const pprDenseSeeds = unconfirmedFallbackSeeds
+        ? new Map(
+            [...baseDenseSeeds].filter(([id]) => !denseFallbackOnlyIds.has(id)),
+          )
+        : baseDenseSeeds;
       // Per-leg normalised scores (0..1) anchor PPR mass on the passages the
       // query already matched, so diffusion reaches hop-2/3 instead of
       // drifting through the scope.
@@ -11967,8 +12096,16 @@ export class CortexEngine {
       normalizeLeg(ftsEvidence);
       normalizeLeg(ftsBeliefs);
       // Same calibration rule as `pprDenseSeeds`: an uncalibrated dense leg
-      // may rank hits but must not seed graph diffusion.
-      if (lexicalSupport || this.embedder.minCosine !== undefined) normalizeLeg(vectorHits);
+      // may rank hits but must not seed graph diffusion. Wave 40D: neither may
+      // an unconfirmed below-floor fallback hit on a query with no primary
+      // support.
+      if (lexicalSupport || this.embedder.minCosine !== undefined) {
+        normalizeLeg(
+          unconfirmedFallbackSeeds
+            ? vectorHits.filter((hit) => !denseFallbackOnlyIds.has(hit.id))
+            : vectorHits,
+        );
+      }
       const ego = this.buildEgoGraph(
         scope.id,
         seedItems,
@@ -14496,14 +14633,8 @@ export class CortexEngine {
           evidenceVisible.get(candidate.id)?.source_class ??
           candidate.id)
         : `belief:${beliefsVisible.get(candidate.id)?.claim_key ?? candidate.id}`;
-    const rerankerMode: RerankerMode =
-      ablation.convexFusion === false
-        ? "cpu"
-        : this.reranker?.mode !== undefined
-          ? this.reranker.mode
-          : this.reranker && isCpuRerankerId(this.reranker.id)
-            ? "cpu"
-            : "gpu";
+    // `rerankerMode` is resolved above the dense scan: the below-floor fallback
+    // band may only be admitted when a neural cross-encoder can verify it.
     // Tier B: a real multilingual cross-encoder on a compact scope whose
     // uncalibrated hash embedder may have produced no candidates at all.
     const compactNeuralFallbackEligible =
@@ -14648,6 +14779,20 @@ export class CortexEngine {
               rerankFallbackIds.add(id);
             }
           }
+        }
+        // ---- Wave 40D: the dense fallback band needs cross-encoder proof ----
+        //
+        // Evidence below the embedder's calibrated `minCosine` has no primary
+        // supporting arm by construction (it was admitted by the 0.36 re-scan
+        // alone). It may stay in the window as a *candidate*, but only the
+        // strict fallback admission below can confirm it: the cross-encoder has
+        // to assign a real probability with a genuine edge over the window
+        // mean, exactly like the compact-scope fallback. An out-of-domain
+        // question whose window reads flat (every document < 0.10) drops them
+        // all and abstains honestly. Ids outside the window are included too —
+        // they were never scored, so they are never confirmed.
+        if (neuralRerankerRuns && denseFallbackOnlyIds.size > 0) {
+          for (const id of denseFallbackOnlyIds) rerankFallbackIds.add(id);
         }
         const documents = window.map(
           (candidate) =>
@@ -16008,6 +16153,45 @@ export class CortexEngine {
         (candidate) =>
           !droppedRerankFallbackIds.has(candidate.id) || chainLiftedIds.has(candidate.id),
       );
+    }
+
+    // ---- Wave 40D: trust-tier damping after post-rerank fusion ----
+    //
+    // I11 caps `untrusted_external` at 0.1x in graph bridges and PPR, but the
+    // final fusion read every candidate at 1.0x, so keyword-stuffed external
+    // Sybil pages outvoted trusted internal records on their own queries.
+    // Quarantined content is still retrieved and still flagged — it is never
+    // deleted — but it is damped by {@link UNTRUSTED_EXTERNAL_RANK_FACTOR}
+    // whenever at least one trusted candidate is present, so a flood cannot
+    // crowd a trusted answer out of `top-k`. With no trusted candidate the
+    // untrusted evidence keeps its full score (an audit still sees it), and a
+    // genuine high-scoring quarantine hit stays well above `minRelevance`.
+    if (orderedCandidates.length > 1) {
+      const integrityOf = (candidate: FusedCandidate): IntegrityLevel =>
+        candidate.type === "evidence"
+          ? (evidenceVisible.get(candidate.id)?.integrity ?? "verified_internal")
+          : (beliefsVisible.get(candidate.id)?.integrity ?? "verified_internal");
+      let hasTrustedCandidate = false;
+      for (const candidate of orderedCandidates) {
+        if (integrityOf(candidate) !== "untrusted_external") {
+          hasTrustedCandidate = true;
+          break;
+        }
+      }
+      if (hasTrustedCandidate) {
+        let damped = false;
+        for (const candidate of orderedCandidates) {
+          if (integrityOf(candidate) !== "untrusted_external") continue;
+          candidate.score *= UNTRUSTED_EXTERNAL_RANK_FACTOR;
+          damped = true;
+        }
+        if (damped) {
+          // Deterministic re-sort: trust beats equal scoring, ids break ties.
+          orderedCandidates = [...orderedCandidates].sort(
+            (a, b) => b.score - a.score || (a.id < b.id ? -1 : 1),
+          );
+        }
+      }
     }
 
     // Active round-robin community selection (post-rerank): a global query must
