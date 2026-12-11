@@ -44,12 +44,14 @@ export type AuthFailureCode =
   | "invalid_api_key"
   | "insufficient_role"
   | "scope_forbidden"
+  /** Wildcard / plural scope on a strictly single-scope (write) operation. */
+  | "invalid_request"
   /** Cookie-authenticated mutating request whose Origin / Sec-Fetch-Site lied. */
   | "csrf_forbidden";
 
 export interface AuthFailure {
   ok: false;
-  status: 401 | 403;
+  status: 400 | 401 | 403;
   code: AuthFailureCode;
   message: string;
 }
@@ -317,11 +319,31 @@ export function requiredRoleForMcpTool(
  */
 export function keyAllowsScopeId(record: ApiKeyRecord, scopeId?: string): boolean {
   if (!scopeId) return true;
+  // `"*"` is a transport-level wildcard hint (R3), not a concrete scope: only an
+  // all-scope key literally lists it, so a restricted key clips it downstream.
+  if (scopeId === "*") return record.scopes.includes("*");
   if (record.scopes.includes("*")) return true;
   const candidates = scopeId.startsWith("scope:")
     ? [scopeId, scopeId.slice("scope:".length)]
     : [scopeId, `scope:${scopeId}`];
   return candidates.some((candidate) => record.scopes.includes(candidate));
+}
+
+/**
+ * R3 — the scope ids a caller may read when a query defaults to full scope.
+ *
+ * Open mode and a legacy key are scope-omnipotent (`[...allScopeIds]`); a
+ * scoped API key is clipped to its own allowlist so a `"*"` / omitted read can
+ * never widen beyond the grant. Alias forms (`team-a` ↔ `scope:team-a`) are
+ * honoured by {@link keyAllowsScopeId}.
+ */
+export function allowedScopesForAuth(
+  auth: RequestAuth | undefined,
+  allScopeIds: readonly string[],
+): string[] {
+  if (!auth || auth.mode !== "scoped" || !auth.record) return [...allScopeIds];
+  const record = auth.record;
+  return allScopeIds.filter((id) => keyAllowsScopeId(record, id));
 }
 
 function isEnforcedByEnv(): boolean {
@@ -429,6 +451,21 @@ function enforceScoped(
   const decision = authorizeApiKey(record, requiredRole, undefined);
   if (!decision.allowed) {
     return { ok: false, status: 403, code: decision.code, message: decision.message };
+  }
+  // A `"*"` scope hint is the R3 wildcard form: on a **read** it is clipped to
+  // the key's allowlist inside the handler, so the middleware must not reject a
+  // restricted key here. On a write (role above `read`) a wildcard is invalid
+  // (R5) and rejected as a caller error, never a 403.
+  if (scopeId === "*") {
+    if (requiredRole !== "read") {
+      return {
+        ok: false,
+        status: 400,
+        code: "invalid_request",
+        message: "wildcard scope '*' is not allowed for single-scope operations",
+      };
+    }
+    return { ok: true, auth: { mode: "scoped", record } };
   }
   if (!keyAllowsScopeId(record, scopeId)) {
     return {
@@ -564,11 +601,15 @@ export function authorizeMcpCall(
   if (auth.mode !== "scoped" || !auth.record) return;
   const required = requiredRoleForMcpTool(toolName, args);
   const decision = authorizeApiKey(auth.record, required, undefined);
+  // A `"*"` hint is clipped (reads) or rejected with `invalid_request` (writes)
+  // by the tool handler itself, so it must never be a premature middleware 403.
   const code = !decision.allowed
     ? decision.code
-    : keyAllowsScopeId(auth.record, scopeId)
+    : scopeId === "*"
       ? undefined
-      : "scope_forbidden";
+      : keyAllowsScopeId(auth.record, scopeId)
+        ? undefined
+        : "scope_forbidden";
   if (!code) return;
   const message = !decision.allowed
     ? decision.message
