@@ -14,7 +14,11 @@ Four commands are registered, all speaking to Cortex **only** through
 ``hermes cortex status``   local configuration/availability probe (no network;
                           ``--advice`` adds one live ``/health`` tier-advice probe)
 ``hermes cortex verify``   end-to-end health + read-path probe + tier advice
-``hermes cortex recall``   evidence-first recall (fenced items, citations)
+``hermes cortex recall``   evidence-first recall (fenced items, citations) over
+                          one scope (`--scope`), a subset (`--scopes a,b`) or
+                          every authorized scope (`--all-scopes`, which also
+                          overrides a pinned scope); with no flag the client
+                          default applies (pin, else all authorized scopes)
 ``hermes cortex sync``     recall-time deltas since a sequence, or record a note
 
 ``status``/``verify`` also render :func:`client.format_tier_advice`: the live
@@ -50,6 +54,8 @@ CORTEX_USAGE = (
     "  status   show local configuration/availability (--advice: one /health probe)\n"
     "  verify   probe server health and the read path\n"
     "  recall   evidence-first recall with standing and citations\n"
+    "           (pinned scope or all authorized scopes by default; --scope,\n"
+    "           --scopes, --all-scopes)\n"
     "  sync     show deltas since a sequence, or record a note as evidence\n"
 )
 
@@ -80,6 +86,7 @@ _client_module = _load_client_module()
 CortexClient = _client_module.CortexClient
 CortexError = _client_module.CortexError
 format_tier_advice = _client_module.format_tier_advice
+ALL_SCOPES_WILDCARD = getattr(_client_module, "ALL_SCOPES_WILDCARD", "*")
 
 
 # ---------------------------------------------------------------------------
@@ -191,6 +198,7 @@ def _config_summary(client: Any) -> Dict[str, Any]:
         "available": bool(client.available()),
         "url": config.url,
         "scope": config.scope,
+        "scope_pinned": bool(config.scope_pinned),
         "timeout_s": config.timeout_s,
         "timeout_explicit": bool(config.timeout_explicit),
         "cli": config.cli,
@@ -311,8 +319,38 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0 if payload["ok"] else 1
 
 
+def _recall_scope_selection(args: argparse.Namespace) -> tuple:
+    """Map ``--scope`` / ``--scopes`` / ``--all-scopes`` to recall kwargs.
+
+    Returns ``(kwargs, label)``. With no scope flag at all nothing is returned
+    (``({}, "")``) so the *client* applies its own default: an unpinned profile
+    sends no scope field (the server searches every authorized scope) while an
+    explicitly pinned ``CORTEX_SCOPE`` is honoured. ``--all-scopes`` is the
+    explicit override that sends ``"*"`` even on a pinned profile.
+    ``--scope`` and ``--scopes`` are mutually exclusive (doc 20 §2 R1); the
+    parser enforces that before this runs.
+    """
+    raw_scopes = getattr(args, "scopes", None)
+    scope_id = str(getattr(args, "scope", "") or "").strip()
+    if bool(getattr(args, "all_scopes", False)):
+        return {"scope_ids": ALL_SCOPES_WILDCARD}, ALL_SCOPES_WILDCARD
+    if raw_scopes is not None:
+        names = [part.strip() for part in str(raw_scopes).split(",") if part.strip()]
+        if not names:
+            raise ValueError("--scopes needs at least one scope id")
+        if ALL_SCOPES_WILDCARD in names:
+            if len(names) > 1:
+                raise ValueError("--scopes '*' cannot be combined with concrete scope ids")
+            return {"scope_ids": ALL_SCOPES_WILDCARD}, ALL_SCOPES_WILDCARD
+        return {"scope_ids": names}, ",".join(names)
+    if scope_id:
+        return {"scope": scope_id}, scope_id
+    # No explicit selection: let the client decide (pin or full authorized scope).
+    return {}, ""
+
+
 def cmd_recall(args: argparse.Namespace) -> int:
-    """Evidence-first recall, rendered as fenced-free CLI lines or raw JSON."""
+    """Evidence-first recall across one scope, a subset, or all authorized ones."""
     query = str(getattr(args, "query", "") or "").strip()
     payload: Dict[str, Any] = {"success": False, "provider": "cortex", "query": query}
     if not query:
@@ -320,13 +358,25 @@ def cmd_recall(args: argparse.Namespace) -> int:
         _emit(payload, as_json=bool(getattr(args, "json", False)),
               lines=["cortex: recall FAILED — query is required"])
         return 1
+    try:
+        scope_kwargs, scope_label = _recall_scope_selection(args)
+    except ValueError as exc:
+        payload.update({"error": str(exc), "code": "invalid_request"})
+        _emit(payload, as_json=bool(getattr(args, "json", False)),
+              lines=[f"cortex: recall FAILED — {payload['error']}"])
+        return 1
     client = _client(args)
+    if not scope_label:
+        # No explicit selection: report the effective scope the client applies
+        # (the pinned profile scope, or "*" for every authorized scope).
+        scope_label = client.scope if client.scope_pinned else ALL_SCOPES_WILDCARD
     try:
         response = client.recall(
             query,
             k=int(getattr(args, "k", 8)),
             max_tokens=int(getattr(args, "max_tokens", 2000)),
             min_standing=str(getattr(args, "min_standing", "proposed")),
+            **scope_kwargs,
         )
     except CortexError as exc:
         payload.update(_failure(exc))
@@ -340,11 +390,17 @@ def cmd_recall(args: argparse.Namespace) -> int:
             "status": str(response.get("status") or ("ok" if items else "nothing_known")),
             "count": len(items),
             "items": items,
+            "scope": scope_label,
         }
     )
+    scopes_queried = response.get("scopesQueried")
+    if scopes_queried is None:
+        scopes_queried = response.get("scopes_queried")
+    if scopes_queried is not None:
+        payload["scopes_queried"] = list(scopes_queried)
     lines: List[str] = [
         f"cortex: recall {payload['status']} ({payload['count']} item(s), "
-        f"scope={client.scope})"
+        f"scope={scope_label})"
     ]
     for item in items:
         if isinstance(item, dict):
@@ -437,7 +493,10 @@ def register_cli(subparser: Any) -> argparse.ArgumentParser:
     verify.add_argument("--json", action="store_true", help="machine-readable output")
     verify.set_defaults(handler=cmd_verify, func=cmd_verify, cortex_command="verify")
 
-    recall = commands.add_parser("recall", help="evidence-first recall")
+    recall = commands.add_parser(
+        "recall",
+        help="evidence-first recall (all authorized scopes unless a scope is pinned)",
+    )
     recall.add_argument("query", help="entity names and concrete keywords")
     recall.add_argument("--k", type=_positive_int, default=8, help="max items (default 8)")
     recall.add_argument(
@@ -448,6 +507,27 @@ def register_cli(subparser: Any) -> argparse.ArgumentParser:
         choices=["proposed", "corroborated", "accepted"],
         default="proposed",
         help="lowest standing to include",
+    )
+    scope_group = recall.add_mutually_exclusive_group()
+    scope_group.add_argument(
+        "--scope",
+        default=None,
+        metavar="ID",
+        help="search exactly one scope id ('*' = all authorized scopes)",
+    )
+    scope_group.add_argument(
+        "--scopes",
+        default=None,
+        metavar="A,B",
+        help="search a subset of scopes (comma-separated scope ids)",
+    )
+    scope_group.add_argument(
+        "--all-scopes",
+        action="store_true",
+        help=(
+            "search every authorized scope, overriding a pinned scope "
+            "(the default when no scope flag is given and nothing is pinned)"
+        ),
     )
     recall.add_argument("--json", action="store_true", help="machine-readable output")
     recall.set_defaults(handler=cmd_recall, func=cmd_recall, cortex_command="recall")
