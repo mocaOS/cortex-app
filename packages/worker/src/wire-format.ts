@@ -495,6 +495,188 @@ export interface DecodeExtractionWireOptions {
   /** The pack's chunk texts in fence order; `chunkTexts[i]` is chunk `i`. */
   chunkTexts: readonly string[];
   maxNewEntities?: number;
+  /**
+   * Wave 40B — true when the pack carries chunks from more than one document.
+   *
+   * A multi-document pack has no same-document implication: an empty or
+   * blanket chunk list must be resolved from the text itself, otherwise one
+   * entity is linked to every unrelated document of the call.
+   */
+  isMultiDocument?: boolean;
+}
+
+/** Names shorter than or equal to this need Unicode word boundaries. */
+const SHORT_GROUNDING_NAME_CHARS = 4;
+
+/** NFKC + lowercase + whitespace collapse; the one normalization both sides share. */
+function normalizeGroundingText(text: unknown): string {
+  if (typeof text !== "string") return "";
+  return text.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
+}
+
+/** Punctuation/hyphen variation fallback: every non-alphanumeric run → one space. */
+function foldedGroundingText(text: string): string {
+  return text.replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/gu, " ").trim();
+}
+
+function escapeGroundingRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+/**
+ * True when `name` appears as a grounded surface in `text`.
+ *
+ * Both inputs are already normalized. Short names (`<= 4` characters, e.g.
+ * `CR`, `EMI`, `EU`) require Unicode word boundaries so `CR` never matches
+ * `across` or `secret`, and `EMI` never matches `emission`. Longer names keep
+ * the case-folded substring match; a multi-word name that fails the literal
+ * match (hyphen/punctuation variance, `five-replica` vs `five replica`) is
+ * matched on punctuation-folded text with word boundaries.
+ */
+function isGroundedInText(name: string, text: string): boolean {
+  if (name.length === 0 || text.length === 0) return false;
+  if (name.length <= SHORT_GROUNDING_NAME_CHARS) {
+    const pattern = new RegExp(
+      `(?<![\\p{L}\\p{N}])${escapeGroundingRegExp(name)}(?![\\p{L}\\p{N}])`,
+      "u",
+    );
+    return pattern.test(text);
+  }
+  if (text.includes(name)) return true;
+  if (!name.includes(" ")) return false;
+  const foldedName = foldedGroundingText(name);
+  if (foldedName.length === 0) return false;
+  const foldedText = foldedGroundingText(text);
+  const pattern = new RegExp(
+    `(?<![\\p{L}\\p{N}])${escapeGroundingRegExp(foldedName)}(?![\\p{L}\\p{N}])`,
+    "u",
+  );
+  return pattern.test(foldedText);
+}
+
+/**
+ * Wave 40B — deterministic text grounding of one entity's surfaces.
+ *
+ * Returns the ascending chunk indexes of `chunkTexts` whose text contains the
+ * canonical `name` or one of its `aliases`, normalized (NFKC/lowercase/
+ * whitespace) and, for short names, matched on Unicode word boundaries. Pure,
+ * synchronous and Unicode-safe: no dataset name, corpus heuristic or clock is
+ * involved.
+ */
+export function findGroundedChunkIndexes(
+  names: readonly string[],
+  chunkTexts: readonly string[],
+): number[] {
+  const normalizedTexts = (Array.isArray(chunkTexts) ? chunkTexts : []).map((text) =>
+    normalizeGroundingText(text),
+  );
+  const normalizedNames: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of Array.isArray(names) ? names : []) {
+    const name = normalizeGroundingText(raw);
+    // A single character is never a trustworthy surface: it would ground on a
+    // pronoun or an initial in almost every chunk.
+    if (name.length < 2 || seen.has(name)) continue;
+    seen.add(name);
+    normalizedNames.push(name);
+  }
+  if (normalizedNames.length === 0) return [];
+  const grounded: number[] = [];
+  for (let index = 0; index < normalizedTexts.length; index += 1) {
+    const text = normalizedTexts[index] ?? "";
+    if (text.length === 0) continue;
+    for (const name of normalizedNames) {
+      if (isGroundedInText(name, text)) {
+        grounded.push(index);
+        break;
+      }
+    }
+  }
+  return grounded;
+}
+
+export interface GroundEntityProvenanceOptions {
+  /** True when the batch carries more than one document. */
+  isMultiDocument: boolean;
+  /**
+   * Chunk indexes of verbatim claims (or relation tuples) that referenced the
+   * entity. They are already verified by the caller, so they may confirm
+   * provenance the text itself cannot (a translated/canonicalized name).
+   */
+  claimOrRelationChunks?: readonly number[];
+}
+
+/**
+ * Wave 40B — the one provenance rule for entities and relations.
+ *
+ * Single-document packs keep the pre-Wave-40 behavior: declared indexes win,
+ * then verbatim claim/relation indexes, then text grounding, and only a pack
+ * with no signal at all credits every chunk (all chunks are the same document,
+ * so the credit is honest).
+ *
+ * Multi-document packs never fall back to every chunk. Declared indexes are
+ * intersected with the chunks the text actually grounds (or a verbatim claim
+ * confirms); a model that printed the wrong index falls back to the grounded
+ * chunk instead of poisoning another document, and an entity the text cannot
+ * ground *and* no verbatim claim confirms is left with no provenance rather
+ * than linking it to every unrelated document of the call.
+ */
+export function groundEntityChunkIndexes(
+  declaredChunks: readonly number[],
+  names: readonly string[],
+  chunkTexts: readonly string[],
+  options: GroundEntityProvenanceOptions,
+): number[] {
+  const chunkCount = Array.isArray(chunkTexts) ? chunkTexts.length : 0;
+  const validIndexes = (value: readonly number[] | undefined): number[] => {
+    const unique = new Set<number>();
+    for (const raw of Array.isArray(value) ? value : []) {
+      if (typeof raw !== "number" || !Number.isFinite(raw)) continue;
+      const index = Math.trunc(raw);
+      if (index < 0 || index >= chunkCount) continue;
+      unique.add(index);
+    }
+    return [...unique].sort((left, right) => left - right);
+  };
+  const declared = validIndexes(declaredChunks);
+  const verified = validIndexes(options.claimOrRelationChunks);
+  const allChunks = Array.from({ length: chunkCount }, (_, index) => index);
+
+  if (options.isMultiDocument !== true) {
+    if (declared.length > 0) return declared;
+    if (verified.length > 0) return verified;
+    const groundedSameDoc = findGroundedChunkIndexes(names, chunkTexts);
+    if (groundedSameDoc.length > 0) return groundedSameDoc;
+    return allChunks;
+  }
+
+  const grounded = findGroundedChunkIndexes(names, chunkTexts);
+  const verifiedSupport = [...new Set([...grounded, ...verified])].sort(
+    (left, right) => left - right,
+  );
+
+  if (declared.length > 0) {
+    if (grounded.length > 0) {
+      const confirmed = declared.filter(
+        (index) => grounded.includes(index) || verified.includes(index),
+      );
+      // A wrong declared index (e.g. `[0]` for an entity that only appears in
+      // chunk 2) is repaired onto the grounded chunk; it never keeps the wrong
+      // document.
+      return confirmed.length > 0 ? confirmed : grounded;
+    }
+    // A translated/canonicalized surface is not literally in the text. A
+    // narrow declaration is trusted; a blanket `[0..n-1]` needs a verbatim
+    // claim/relation to confirm it, otherwise it is phantom provenance.
+    if (declared.length < chunkCount) return declared;
+    if (verifiedSupport.length > 0) return verifiedSupport;
+    return [];
+  }
+
+  if (grounded.length > 0) return grounded;
+  if (verified.length > 0) return verified;
+  // Never `chunkTexts.map((_, index) => index)` on a multi-document pack.
+  return [];
 }
 
 function emptyCounters(): WireDecodeCounters {
@@ -630,6 +812,19 @@ export function decodeExtractionWire(
     typeof options.maxNewEntities === "number" && Number.isFinite(options.maxNewEntities)
       ? Math.max(0, Math.trunc(options.maxNewEntities))
       : MAX_WIRE_NEW_ENTITIES;
+  const isMultiDocument = options.isMultiDocument === true;
+
+  /**
+   * Ref → chunk indexes a verbatim claim or an accepted relation attributed to
+   * it. Used as confirmed provenance when the entity's own surface form is a
+   * translation/alias the literal text cannot ground.
+   */
+  const referencedChunksByRef = new Map<string, Set<number>>();
+  const addReferencedChunk = (ref: string, chunk: number): void => {
+    const existing = referencedChunksByRef.get(ref);
+    if (existing === undefined) referencedChunksByRef.set(ref, new Set<number>([chunk]));
+    else existing.add(chunk);
+  };
 
   const eEntries = asArray(record.e);
   const tEntries = asArray(record.t);
@@ -797,13 +992,67 @@ export function decodeExtractionWire(
       counters.wireBadChunk += 1;
       continue;
     }
+    let relationChunks: number[] = chunk !== undefined ? [chunk] : [];
+    if (isMultiDocument) {
+      /**
+       * Wave 40B — verify a multi-document relation against the text before it
+       * is credited. A relation whose two endpoints never co-occur in one
+       * chunk is a batch-boundary hallucination (an entity from document A
+       * joined to one from document B), so it is dropped cleanly as a
+       * `droppedItem` — not `wireBadChunk`, which would demote a healthy
+       * four-document answer.
+       */
+      const unionScaffold = (grounded: number[], ref: { fromScaffold: boolean; chunks: number[] }): number[] => {
+        if (!ref.fromScaffold) return grounded;
+        return [...new Set([...grounded, ...ref.chunks])].sort((left, right) => left - right);
+      };
+      const srcGrounded = unionScaffold(
+        findGroundedChunkIndexes(
+          [source.entry.name, ...source.entry.aliases],
+          chunkTexts,
+        ),
+        source.entry,
+      );
+      const dstGrounded = unionScaffold(
+        findGroundedChunkIndexes(
+          [target.entry.name, ...target.entry.aliases],
+          chunkTexts,
+        ),
+        target.entry,
+      );
+      if (srcGrounded.length > 0 && dstGrounded.length > 0) {
+        const shared = srcGrounded.filter((index) => dstGrounded.includes(index));
+        if (shared.length === 0) {
+          counters.droppedItems += 1;
+          continue;
+        }
+        if (chunk !== undefined && !shared.includes(chunk)) {
+          // The model typed the wrong index: point at the chunk both endpoints
+          // actually appear in.
+          relationChunks = [shared[0] as number];
+        } else if (chunk === undefined) {
+          relationChunks = [...shared];
+        }
+      } else if (chunk === undefined) {
+        const groundedSide = srcGrounded.length > 0 ? srcGrounded : dstGrounded;
+        if (groundedSide.length === 0) {
+          counters.droppedItems += 1;
+          continue;
+        }
+        relationChunks = [...groundedSide];
+      }
+    }
     if (source.entry.fromScaffold) usedScaffoldRefs.add(source.key);
     if (target.entry.fromScaffold) usedScaffoldRefs.add(target.key);
+    for (const index of relationChunks) {
+      addReferencedChunk(source.key, index);
+      addReferencedChunk(target.key, index);
+    }
     relations.push({
       source: source.entry.name,
       target: target.entry.name,
       predicate: predicate.toUpperCase().replace(/[^A-Z0-9]+/gu, "_").replace(/^_+|_+$/gu, ""),
-      chunks: chunk !== undefined ? [chunk] : [],
+      chunks: relationChunks,
     });
   }
 
@@ -873,6 +1122,9 @@ export function decodeExtractionWire(
       }
       quote = content;
     }
+    // Only a claim whose chunk and quote/content passed validation may confirm
+    // provenance for its subject.
+    addReferencedChunk(subject.key, chunk);
 
     const claimKey =
       buildEntityScopedClaimKey(subject.entry.name, attribute) ??
@@ -919,11 +1171,29 @@ export function decodeExtractionWire(
     const entry = refs.get(ref);
     if (entry === undefined) return;
     emitted.add(ref);
+    /**
+     * Wave 40B — a scaffold `E` entry already carries per-chunk provenance
+     * computed by `buildWireScaffold` scanning each individual chunk, so it is
+     * exact as-is. A new `N` entry's chunk slot is model-authored and may be
+     * omitted, wrong, or a blanket `[0..n-1]`; ground it against the text on a
+     * multi-document pack instead of trusting it.
+     */
+    const chunks = entry.fromScaffold
+      ? [...entry.chunks]
+      : groundEntityChunkIndexes(
+          entry.chunks,
+          [entry.name, ...entry.aliases],
+          chunkTexts,
+          {
+            isMultiDocument,
+            claimOrRelationChunks: [...(referencedChunksByRef.get(ref) ?? [])],
+          },
+        );
     entities.push({
       name: entry.name,
       type: entry.kind,
       aliases: [...entry.aliases],
-      chunks: [...entry.chunks],
+      chunks,
     });
   };
   const newRefs = [...refs.entries()]

@@ -209,6 +209,8 @@ import {
   buildWireScaffold,
   decodeExtractionWire,
   EXTRACTION_WIRE_PREAMBLE,
+  findGroundedChunkIndexes,
+  groundEntityChunkIndexes,
   renderWireScaffoldBlock,
   type WireDecodedExtraction,
   type WireScaffold,
@@ -2610,10 +2612,14 @@ export class GraphEnrichmentWorker {
     payload: Record<string, unknown>,
     scaffold: WireScaffold | undefined,
     prompts: readonly string[],
+    isMultiDocument = false,
   ): WireDecodedExtraction {
     const effective: WireScaffold =
       scaffold ?? { scopeId: this.scopeId, version: 1, entries: [], byRef: new Map() };
-    const decoded = decodeExtractionWire(payload, effective, { chunkTexts: prompts });
+    const decoded = decodeExtractionWire(payload, effective, {
+      chunkTexts: prompts,
+      isMultiDocument,
+    });
     if (decoded.mode === "wire") this.countEfficiency("wireAnswers");
     else if (decoded.mode === "wire-rejected") this.countEfficiency("wireRejected");
     else this.countEfficiency("legacyAnswers");
@@ -2631,6 +2637,12 @@ export class GraphEnrichmentWorker {
       batch.windowText !== undefined
         ? [batch.windowText]
         : batch.chunks.map((chunk) => chunk.content ?? "");
+    /**
+     * Wave 40B — a cross-document pack has no same-document implication, so
+     * empty/blanket provenance must be grounded against the text instead of
+     * falling back to every chunk.
+     */
+    const multiDoc = this.isMultiDocumentBatch(batch);
     // Wave 28 L7: deterministic coref grounding for exactly the text this
     // call sees. `evidence.content` is never mutated — the bindings live only
     // in the user prompt, above the chat fence.
@@ -2717,7 +2729,7 @@ export class GraphEnrichmentWorker {
     // Wave 35 (W35-J1): translate the indexed wire back into the standard
     // `{entities, relations, claims}` shape. A legacy answer passes through
     // untouched, so every pre-Wave-35 model and mock transport keeps working.
-    const decoded = this.decodeExtractionAnswer(payload, wireScaffold, prompts);
+    const decoded = this.decodeExtractionAnswer(payload, wireScaffold, prompts, multiDoc);
     if (decoded.mode === "wire-rejected") {
       // Fail-closed: the answer was more ref/chunk noise than signal, so the
       // batch is retried exactly like an unparseable answer — bisect, and only
@@ -2779,28 +2791,117 @@ export class GraphEnrichmentWorker {
     /** Chunks this answer actually attributed at least one item to. */
     const attributed = new Set<number>();
 
-    const chunkIndexesFor = (value: unknown): number[] => {
+    /** Only the declared indexes that exist in this pack; no fallback. */
+    const declaredChunkIndexesFor = (value: unknown): number[] => {
       const indexes = asArray(value)
         .map((entry) => (typeof entry === "number" ? Math.trunc(entry) : -1))
         .filter((index) => index >= 0 && index < batch.chunks.length);
+      return [...new Set(indexes)].sort((left, right) => left - right);
+    };
+
+    /**
+     * Same-document packs keep the pre-Wave-40 honest fallback: every chunk is
+     * the same document, so an empty slot may credit the pack. A multi-document
+     * pack must never take this branch (that is the 256-cloned-entity bug).
+     */
+    const chunkIndexesFor = (value: unknown): number[] => {
+      const indexes = declaredChunkIndexesFor(value);
       return indexes.length > 0
-        ? [...new Set(indexes)]
+        ? indexes
         : batch.chunks.map((_, index) => index);
     };
 
-    const evidenceIdsFor = (value: unknown): string[] => {
-      const ids = chunkIndexesFor(value)
+    const evidenceIdsForIndexes = (indexes: readonly number[]): string[] => {
+      const ids = indexes
         .map((index) => batch.chunks[index]?.id)
         .filter((id): id is string => typeof id === "string");
-      const unique = [...new Set(ids)];
-      return unique.length > 0
-        ? unique
+      return [...new Set(ids)];
+    };
+
+    const evidenceIdsFor = (value: unknown): string[] => {
+      const ids = evidenceIdsForIndexes(chunkIndexesFor(value));
+      return ids.length > 0
+        ? ids
         : batch.chunks.map((chunk) => chunk.id);
     };
 
     const entityEntries = asArray(payload.entities);
     const relationEntries = asArray(payload.relations);
     const claimEntries = asArray(payload.claims);
+
+    /**
+     * Wave 40B — verified claim provenance and batch aliases.
+     *
+     * A claim is only "verified" when its exact quote/content is literally in
+     * one of this pack's chunks; the chunk that actually contains it (not the
+     * cited index) is the one recorded. An entity referenced by such a verbatim
+     * claim inherits that chunk as confirmed provenance even when its own
+     * surface form is a translation/alias the text cannot ground.
+     */
+    const entityAliasesByName = new Map<string, string[]>();
+    for (const entry of entityEntries) {
+      const record = asRecord(entry);
+      if (!record) continue;
+      const name = cleanEntityName(asString(record.name) ?? "");
+      if (name.length < 2) continue;
+      const aliases = asArray(record.aliases)
+        .map((alias) => cleanEntityName(asString(alias) ?? ""))
+        .filter((alias) => alias.length >= 2);
+      entityAliasesByName.set(normalizeAutoEntityName(name), aliases);
+    }
+
+    const verifiedClaimChunks = new Map<string, number[]>();
+    for (const entry of claimEntries) {
+      const record = asRecord(entry);
+      if (!record) continue;
+      const quote = (asString(record.quote) ?? "").trim();
+      const content = (asString(record.content) ?? "").trim();
+      const probe = quote.length > 0 ? quote : content;
+      if (probe.length === 0) continue;
+      const cited = typeof record.chunk === "number" ? Math.trunc(record.chunk) : -1;
+      let actual = -1;
+      if (
+        cited >= 0 &&
+        cited < batch.chunks.length &&
+        (batch.chunks[cited]?.content ?? "").includes(probe)
+      ) {
+        actual = cited;
+      } else {
+        for (let index = 0; index < batch.chunks.length; index += 1) {
+          if ((batch.chunks[index]?.content ?? "").includes(probe)) {
+            actual = index;
+            break;
+          }
+        }
+      }
+      if (actual < 0) continue;
+      const claimKey = asString(record.claimKey) ?? "";
+      const hash = claimKey.indexOf("#");
+      const subject = normalizeClaimSegment(hash > 0 ? claimKey.slice(0, hash) : claimKey);
+      if (subject.length === 0) continue;
+      const existing = verifiedClaimChunks.get(subject);
+      if (existing === undefined) verifiedClaimChunks.set(subject, [actual]);
+      else if (!existing.includes(actual)) existing.push(actual);
+    }
+
+    const claimChunksForEntity = (name: string, aliases: readonly string[]): number[] => {
+      const chunks = new Set<number>();
+      for (const surface of [name, ...aliases]) {
+        const segment = normalizeClaimSegment(surface);
+        if (segment.length === 0) continue;
+        for (const index of verifiedClaimChunks.get(segment) ?? []) chunks.add(index);
+      }
+      return [...chunks].sort((left, right) => left - right);
+    };
+
+    /** Two chunk indexes belong to the same document (or are the same chunk). */
+    const sameDocumentChunk = (left: number, right: number): boolean => {
+      if (left === right) return true;
+      const leftChunk = batch.chunks[left];
+      const rightChunk = batch.chunks[right];
+      if (leftChunk === undefined || rightChunk === undefined) return false;
+      return evidenceDocKey(leftChunk) === evidenceDocKey(rightChunk);
+    };
 
     // Fast SQLite writes apply on the event loop in one micro-transaction.
     try {
@@ -2810,21 +2911,42 @@ export class GraphEnrichmentWorker {
           if (!record) continue;
           const name = cleanEntityName(asString(record.name) ?? "");
           if (name.length < 2) continue;
+          const aliases = asArray(record.aliases)
+            .map((alias) => cleanEntityName(asString(alias) ?? ""))
+            .filter((alias) => alias.length >= 2);
+          /**
+           * Wave 40B — multi-document provenance is grounded, never the old
+           * `chunkIndexesFor` fallback that credited every unrelated document.
+           * An entity the text cannot ground and no verbatim claim confirms is
+           * written with zero evidence links instead of phantom ones.
+           */
+          const entityChunkIndexes = multiDoc
+            ? groundEntityChunkIndexes(
+                declaredChunkIndexesFor(record.chunks),
+                [name, ...aliases],
+                prompts,
+                {
+                  isMultiDocument: true,
+                  claimOrRelationChunks: claimChunksForEntity(name, aliases),
+                },
+              )
+            : chunkIndexesFor(record.chunks);
+          const evidenceIds = multiDoc
+            ? evidenceIdsForIndexes(entityChunkIndexes)
+            : evidenceIdsFor(record.chunks);
           const id = this.upsertEntity(
             {
               name,
               kind: this.entityKindForOntology(record.type),
               description: asString(record.description),
-              aliases: asArray(record.aliases)
-                .map((alias) => cleanEntityName(asString(alias) ?? ""))
-                .filter((alias) => alias.length >= 2),
-              evidenceIds: evidenceIdsFor(record.chunks),
+              aliases,
+              evidenceIds,
             },
             entityIds,
           );
           if (id === undefined) continue;
           entities += 1;
-          for (const chunkIndex of chunkIndexesFor(record.chunks)) {
+          for (const chunkIndex of entityChunkIndexes) {
             const yieldForChunk = chunkYields[chunkIndex];
             if (yieldForChunk) yieldForChunk.entities += 1;
             attributed.add(chunkIndex);
@@ -2836,7 +2958,7 @@ export class GraphEnrichmentWorker {
           if (segment.length > 0 && !claimSubjectIds.has(segment)) {
             claimSubjectIds.set(segment, id);
           }
-          for (const chunkIndex of chunkIndexesFor(record.chunks)) {
+          for (const chunkIndex of entityChunkIndexes) {
             if (primaryEntities.has(chunkIndex)) continue;
             primaryEntities.set(chunkIndex, { normalizedName, entityId: id });
           }
@@ -2874,7 +2996,60 @@ export class GraphEnrichmentWorker {
             if (verdict.canonicalPredicate.length > 0) predicate = verdict.canonicalPredicate;
             isCanonical = !predicate.startsWith("OTHER:");
           }
-          const evidenceIds = evidenceIdsFor(record.chunks);
+          /**
+           * Wave 40B — verify a relation's two endpoints share a document on a
+           * multi-document pack. A model occasionally joins an entity from
+           * document A to an entity from document B (chunk 0 → chunk 2); that
+           * is a batch-boundary hallucination, not graph knowledge, so the
+           * tuple is dropped before it reaches `relations`/`evidence_links`.
+           */
+          let relationChunkIndexes = chunkIndexesFor(record.chunks);
+          if (multiDoc) {
+            const declared = declaredChunkIndexesFor(record.chunks);
+            const srcGrounded = findGroundedChunkIndexes(
+              [
+                source,
+                ...(entityAliasesByName.get(normalizeAutoEntityName(source)) ?? []),
+              ],
+              prompts,
+            );
+            const dstGrounded = findGroundedChunkIndexes(
+              [
+                target,
+                ...(entityAliasesByName.get(normalizeAutoEntityName(target)) ?? []),
+              ],
+              prompts,
+            );
+            if (srcGrounded.length > 0 && dstGrounded.length > 0) {
+              const shared = srcGrounded.filter((index) => dstGrounded.includes(index));
+              let groundedChunks = shared;
+              if (groundedChunks.length === 0) {
+                const docMatched = new Set<number>();
+                for (const left of srcGrounded) {
+                  for (const right of dstGrounded) {
+                    if (!sameDocumentChunk(left, right)) continue;
+                    docMatched.add(left);
+                    docMatched.add(right);
+                  }
+                }
+                groundedChunks = [...docMatched].sort((left, right) => left - right);
+              }
+              if (groundedChunks.length === 0) continue;
+              const confirmed = declared.filter((index) => groundedChunks.includes(index));
+              relationChunkIndexes = confirmed.length > 0 ? confirmed : groundedChunks;
+            } else if (declared.length > 0) {
+              relationChunkIndexes = declared;
+            } else if (srcGrounded.length > 0) {
+              relationChunkIndexes = srcGrounded;
+            } else if (dstGrounded.length > 0) {
+              relationChunkIndexes = dstGrounded;
+            } else {
+              relationChunkIndexes = [];
+            }
+          }
+          const evidenceIds = multiDoc
+            ? evidenceIdsForIndexes(relationChunkIndexes)
+            : evidenceIdsFor(record.chunks);
           const relationId = this.upsertRelation({
             source,
             target,
@@ -2886,7 +3061,7 @@ export class GraphEnrichmentWorker {
           });
           if (relationId === undefined) continue;
           relations += 1;
-          for (const chunkIndex of chunkIndexesFor(record.chunks)) {
+          for (const chunkIndex of relationChunkIndexes) {
             const yieldForChunk = chunkYields[chunkIndex];
             if (yieldForChunk) yieldForChunk.relations += 1;
             attributed.add(chunkIndex);
@@ -3231,11 +3406,22 @@ export class GraphEnrichmentWorker {
       return { beliefs: 0, byChunk: new Map() };
     }
 
-    const chunkIndexesFor = (value: unknown): number[] => {
+    /**
+     * Wave 40B — the detail pass keeps `[0]` as the single-document default but
+     * never blindly defaults a cross-document pack to chunk 0: an omitted slot
+     * is grounded against the text first.
+     */
+    const multiDoc = this.isMultiDocumentBatch(batch);
+    const declaredChunkIndexesFor = (value: unknown): number[] => {
       const indexes = asArray(value)
         .map((entry) => (typeof entry === "number" ? Math.trunc(entry) : -1))
         .filter((index) => index >= 0 && index < batch.chunks.length);
-      return indexes.length > 0 ? [...new Set(indexes)] : [0];
+      return [...new Set(indexes)].sort((left, right) => left - right);
+    };
+    const chunkIndexesFor = (value: unknown, names: readonly string[] = []): number[] => {
+      const indexes = declaredChunkIndexesFor(value);
+      if (!multiDoc) return indexes.length > 0 ? indexes : [0];
+      return groundEntityChunkIndexes(indexes, names, prompts, { isMultiDocument: true });
     };
 
     const entityEntries = asArray(payload.entities).slice(0, MAX_DETAIL_ENTITIES);
@@ -3247,7 +3433,10 @@ export class GraphEnrichmentWorker {
             if (!record) continue;
             const name = cleanEntityName(asString(record.name) ?? "");
             if (name.length < 2) continue;
-            const indexes = chunkIndexesFor(record.chunks);
+            const aliases = asArray(record.aliases)
+              .map((alias) => cleanEntityName(asString(alias) ?? ""))
+              .filter((alias) => alias.length >= 2);
+            const indexes = chunkIndexesFor(record.chunks, [name, ...aliases]);
             const evidenceIds = indexes
               .map((index) => batch.chunks[index]?.id)
               .filter((id): id is string => typeof id === "string");
@@ -3256,9 +3445,7 @@ export class GraphEnrichmentWorker {
                 name,
                 kind: this.entityKindForOntology(record.type),
                 description: asString(record.description),
-                aliases: asArray(record.aliases)
-                  .map((alias) => cleanEntityName(asString(alias) ?? ""))
-                  .filter((alias) => alias.length >= 2),
+                aliases,
                 evidenceIds,
               },
               context.entityIds,
