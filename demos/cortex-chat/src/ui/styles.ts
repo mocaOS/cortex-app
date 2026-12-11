@@ -423,6 +423,12 @@ a { color: var(--accent); text-decoration: underline dotted; text-underline-offs
 }
 .source-chip__index { font-family: var(--font-mono); font-size: 10px; color: var(--fg3); }
 .source-chip__title { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source-chip__scope {
+  max-width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--font-mono); font-size: 9px; letter-spacing: .05em;
+  text-transform: uppercase; color: var(--fg3);
+  border-left: 1px solid var(--border); padding-left: 6px;
+}
 .badge {
   display: inline-flex; align-items: center; gap: 4px;
   height: 17px; padding: 0 6px; border-radius: 999px;

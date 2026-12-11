@@ -44,6 +44,13 @@ import {
 import { renderChatHtml, chatContentSecurityPolicy, createChatNonce } from "./ui/html.ts";
 import { assembleSourceDoc, verbatimSlice } from "./source-doc.ts";
 import type { SourceDocChunk } from "./source-doc.ts";
+import {
+  ALL_SCOPES,
+  ScopeSelectionError,
+  isMultiScope,
+  parseScopeSelection,
+  type ScopeSelection,
+} from "./scope-selection.ts";
 
 export type { SourceDocAssembly, SourceDocChunk } from "./source-doc.ts";
 // Preserve the helpers' original import surface for downstream demo consumers.
@@ -83,6 +90,37 @@ async function readJson(req: Request): Promise<Record<string, unknown>> {
 function stringField(body: Record<string, unknown>, key: string, fallback = ""): string {
   const value = body[key];
   return typeof value === "string" ? value : fallback;
+}
+
+/**
+ * R5: mutations stay strictly single-scope. A wildcard `"*"` or any plural
+ * `scopeIds` on a write is `400 invalid_request`, never a guess.
+ */
+function singleScopeWrite(
+  body: Record<string, unknown>,
+  fallback: string,
+): { scopeId: string } | { error: Response } {
+  const plural = body["scopeIds"] ?? body["scope_ids"] ?? body["scopes"];
+  if (plural !== undefined && plural !== null) {
+    return {
+      error: errorJson(
+        "invalid_request",
+        "writes must target exactly one concrete scope; scopeIds is read-only",
+        400,
+      ),
+    };
+  }
+  const scopeId = stringField(body, "scopeId", stringField(body, "scope_id", fallback));
+  if (scopeId === ALL_SCOPES) {
+    return {
+      error: errorJson(
+        "invalid_request",
+        'scopeId "*" is read-only; writes must target one concrete scope',
+        400,
+      ),
+    };
+  }
+  return { scopeId };
 }
 
 /** Accept either an ISO date string or epoch milliseconds for bi-temporal asks. */
@@ -153,6 +191,25 @@ export interface ScopesPayload {
   defaultScopeId: string;
   generatedAt: number;
   sessionPrincipalId: string;
+  /** The selector offers `All scopes` (`*`) as its first option. */
+  allScopesSupported: boolean;
+  /**
+   * Aggregate summary behind the `All scopes` option. Kept OUT of `scopes` so
+   * existing scope-list expectations stay byte-identical.
+   */
+  allScopes: {
+    id: typeof ALL_SCOPES;
+    name: string;
+    kind: "all";
+    policy: {
+      minDistinctPrincipals: number;
+      minDistinctEvidenceRoots: number;
+      requireHumanApproval: boolean;
+    };
+    counts: ReturnType<typeof scopeCounts>;
+    policyHint: string;
+    scopeCount: number;
+  };
   scopes: Array<{
     id: string;
     name: string;
@@ -166,6 +223,40 @@ export interface ScopesPayload {
     policyHint: string;
   }>;
   demo: ChatSeed["handles"];
+}
+
+/** Aggregate counts behind the `All scopes` selector option. */
+export function allScopesSummary(
+  engine: CortexEngine,
+  scopes: ReadonlyArray<{ id: string; name?: string }> = engine.listScopes(),
+) {
+  const counts = {
+    evidence: 0,
+    beliefs: 0,
+    contested: 0,
+    retractedEvidence: 0,
+  };
+  for (const scope of scopes) {
+    const next = scopeCounts(engine, scope.id);
+    counts.evidence += next.evidence;
+    counts.beliefs += next.beliefs;
+    counts.contested += next.contested;
+    counts.retractedEvidence += next.retractedEvidence;
+  }
+  const scopeCount = scopes.length;
+  return {
+    id: ALL_SCOPES as typeof ALL_SCOPES,
+    name: "All scopes",
+    kind: "all" as const,
+    policy: {
+      minDistinctPrincipals: 1,
+      minDistinctEvidenceRoots: 1,
+      requireHumanApproval: false,
+    },
+    counts,
+    policyHint: `All ${scopeCount} scope${scopeCount === 1 ? "" : "s"} · ${counts.evidence.toLocaleString("en-US")} active evidence · ${counts.beliefs.toLocaleString("en-US")} beliefs · ${counts.contested.toLocaleString("en-US")} contested`,
+    scopeCount,
+  };
 }
 
 function scopeHint(scope: { kind: string; id: string }): string {
@@ -194,9 +285,12 @@ export function buildScopesPayload(
   });
   return {
     mode,
-    defaultScopeId: TEAM_SCOPE,
+    // Reads default to All scopes (`*`); writes still name one concrete scope.
+    defaultScopeId: ALL_SCOPES,
     generatedAt: Date.now(),
     sessionPrincipalId: seed.sessionPrincipalId,
+    allScopesSupported: true,
+    allScopes: allScopesSummary(engine, scopes),
     scopes: scopes.map((scope) => ({
       id: scope.id,
       name: scope.name,
@@ -697,8 +791,9 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
 
     if ((path === "/" || path === "/index.html") && (method === "GET" || method === "HEAD")) {
       const nonce = createChatNonce();
-      const scopeViews = seed
-        ? buildScopesPayload(engine, seed, mode).scopes
+      const payload = seed ? buildScopesPayload(engine, seed, mode) : undefined;
+      const scopeViews = payload
+        ? payload.scopes
         : [
             {
               id: TEAM_SCOPE,
@@ -717,8 +812,10 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
         nonce,
         version: CHAT_VERSION,
         mode,
-        defaultScopeId: TEAM_SCOPE,
+        defaultScopeId: ALL_SCOPES,
         scopes: scopeViews,
+        allScopesSupported: true,
+        ...(payload ? { allScopes: payload.allScopes } : {}),
       });
       return new Response(method === "HEAD" ? null : html, {
         status: 200,
@@ -747,12 +844,80 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
     }
 
     if (path === "/api/graph" && method === "GET") {
-      const scopeId = url.searchParams.get("scope") ?? TEAM_SCOPE;
-      const scope = currentEngine.getScope(scopeId);
-      if (!scope) return errorJson("scope.not_found", `unknown scope ${scopeId}`, 404);
-      const inspection = currentEngine.graphInspect(scopeId);
-      const communities = currentEngine.detectCommunities(scopeId);
+      const requested = url.searchParams.get("scope") ?? TEAM_SCOPE;
       const audit = currentEngine.verifyAuditChain();
+      const auditView = {
+        ok: audit.ok,
+        auditEntries: audit.auditEntries,
+        evidenceChecked: audit.evidenceChecked,
+        beliefChecked: audit.beliefChecked,
+        tombstoneChecked: audit.tombstoneChecked,
+        headHash: audit.headHash,
+        failures: audit.failures.slice(0, 5),
+      };
+      if (requested === ALL_SCOPES) {
+        // `All scopes`: merge every store scope's graph view. No cross-scope
+        // edges are invented; each row keeps its owning scopeId.
+        const allScopes = currentEngine.listScopes();
+        const entityById = new Map<string, { id: string; name: string; kind?: string; scopeId: string }>();
+        const communityById = new Map<string, Record<string, unknown>>();
+        const contested: Array<Record<string, unknown>> = [];
+        const stats: Record<string, number> = {};
+        for (const scope of allScopes) {
+          const inspection = currentEngine.graphInspect(scope.id);
+          for (const [key, value] of Object.entries(inspection.stats)) {
+            if (typeof value === "number" && Number.isFinite(value)) {
+              stats[key] = (stats[key] ?? 0) + value;
+            }
+          }
+          for (const entity of inspection.entities) {
+            if (!entityById.has(entity.id)) {
+              entityById.set(entity.id, {
+                id: entity.id,
+                name: entity.name,
+                ...(entity.kind ? { kind: entity.kind } : {}),
+                scopeId: scope.id,
+              });
+            }
+          }
+          for (const community of currentEngine.detectCommunities(scope.id)) {
+            if (!communityById.has(community.id)) {
+              communityById.set(community.id, {
+                id: community.id,
+                label: community.label,
+                size: community.size,
+                cohesion: community.cohesion,
+                entityNames: community.entityNames.slice(0, 8),
+                evidenceIds: community.evidenceIds.slice(0, 6),
+                scopeId: scope.id,
+              });
+            }
+          }
+          for (const belief of inspection.contested) {
+            contested.push({
+              id: belief.id,
+              claimKey: belief.claimKey,
+              content: belief.content,
+              standing: belief.standing,
+              authorPrincipalId: belief.authorPrincipalId,
+              scopeId: scope.id,
+            });
+          }
+        }
+        return json({
+          scope: { id: ALL_SCOPES, name: "All scopes", kind: "all" },
+          generatedAt: Date.now(),
+          stats,
+          entities: [...entityById.values()].slice(0, 60),
+          communities: [...communityById.values()].slice(0, 12),
+          contested,
+          audit: auditView,
+        });
+      }
+      const scope = currentEngine.getScope(requested);
+      if (!scope) return errorJson("scope.not_found", `unknown scope ${requested}`, 404);
+      const inspection = currentEngine.graphInspect(requested);
+      const communities = currentEngine.detectCommunities(requested);
       return json({
         scope: { id: scope.id, name: scope.name, kind: scope.kind },
         generatedAt: Date.now(),
@@ -776,29 +941,52 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
           content: belief.content,
           standing: belief.standing,
           authorPrincipalId: belief.authorPrincipalId,
+          scopeId: scope.id,
         })),
-        audit: {
-          ok: audit.ok,
-          auditEntries: audit.auditEntries,
-          evidenceChecked: audit.evidenceChecked,
-          beliefChecked: audit.beliefChecked,
-          tombstoneChecked: audit.tombstoneChecked,
-          headHash: audit.headHash,
-          failures: audit.failures.slice(0, 5),
-        },
+        audit: auditView,
       });
     }
 
     if (path === "/api/ask" && method === "POST") {
       const body = await readJson(req);
       const query = stringField(body, "query").trim();
-      const scopeId = stringField(body, "scopeId", TEAM_SCOPE);
       const askMode = stringField(body, "mode", "chat") === "deep" ? "deep" : "chat";
       const asOfValid = timestampField(body, "asOfValid");
       if (query.length === 0) return errorJson("ask.empty_query", "query is required", 400);
-      const scope = engine.getScope(scopeId);
-      if (!scope) return errorJson("scope.not_found", `unknown scope ${scopeId}`, 404);
+      let selection: ScopeSelection;
+      try {
+        selection = parseScopeSelection(body, ALL_SCOPES);
+      } catch (error) {
+        if (error instanceof ScopeSelectionError) {
+          return errorJson(error.code, error.message, 400);
+        }
+        throw error;
+      }
+      // Writes stay single-scope; reads validate every requested scope up front
+      // so an unknown id is a clean 404 instead of a mid-stream surprise.
+      const selectionScopeIds = selection.scopeIds;
+      if (selectionScopeIds) {
+        for (const scopeId of selectionScopeIds) {
+          if (!engine.getScope(scopeId)) {
+            return errorJson("scope.not_found", `unknown scope ${scopeId}`, 404);
+          }
+        }
+      } else if (selection.scopeId !== ALL_SCOPES) {
+        const scope = engine.getScope(selection.scopeId as string);
+        if (!scope) {
+          return errorJson("scope.not_found", `unknown scope ${selection.scopeId}`, 404);
+        }
+      }
+      const scopeName = selection.scopeId === ALL_SCOPES
+        ? "All scopes"
+        : selectionScopeIds
+          ? (selectionScopeIds
+              .map((scopeId) => engine.getScope(scopeId)?.name ?? scopeId)
+              .join(" · ") || "All scopes")
+          : (engine.getScope(selection.scopeId as string)?.name ?? String(selection.scopeId));
       const requestId = stringField(body, "requestId", `req_${randomBytes(8).toString("hex")}`);
+      const federated = isMultiScope(selection);
+      const displayScopeId = federated ? ALL_SCOPES : (selection.scopeId as string);
 
       const stream = new ReadableStream<Uint8Array>({
         async start(controller) {
@@ -819,8 +1007,9 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
             for await (const frame of askStream(
               {
                 engine,
-                scopeId,
-                scopeName: scope.name,
+                scopeId: displayScopeId,
+                ...(selectionScopeIds ? { scopeIds: selectionScopeIds } : {}),
+                scopeName,
                 requestId,
                 mode,
                 signal: req.signal,
@@ -881,8 +1070,10 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
 
     if (path === "/api/record" && method === "POST") {
       const body = await readJson(req);
+      const writeScope = singleScopeWrite(body, TEAM_SCOPE);
+      if ("error" in writeScope) return writeScope.error;
+      const scopeId = writeScope.scopeId;
       let content = stringField(body, "content");
-      const scopeId = stringField(body, "scopeId", TEAM_SCOPE);
       let media: RecordedMedia | undefined;
       try {
         media = parseMedia(body);
@@ -951,7 +1142,9 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
 
     if (path === "/api/assert" && method === "POST") {
       const body = await readJson(req);
-      const scopeId = stringField(body, "scopeId", TEAM_SCOPE);
+      const writeScope = singleScopeWrite(body, TEAM_SCOPE);
+      if ("error" in writeScope) return writeScope.error;
+      const scopeId = writeScope.scopeId;
       const claimKey = stringField(body, "claimKey").trim();
       const content = stringField(body, "content").trim();
       const derivedFrom = Array.isArray(body.derivedFrom)

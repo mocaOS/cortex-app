@@ -15,6 +15,7 @@
 import { randomBytes } from "node:crypto";
 
 import type { ChatFrame, SourceRef } from "./pi-bridge.ts";
+import { ALL_SCOPES } from "./scope-selection.ts";
 
 type Json = Record<string, unknown>;
 
@@ -26,7 +27,10 @@ export interface HistoryMessage {
 export interface ResearchInput {
   cortexUrl: string;
   cortexApiKey?: string;
+  /** Concrete scope id, or `"*"` when the research federates across scopes. */
   scopeId: string;
+  /** Explicit multi-scope subset; takes precedence over a concrete `scopeId`. */
+  scopeIds?: string[];
   scopeName: string;
   query: string;
   mode: "chat" | "deep";
@@ -47,6 +51,8 @@ export interface EvidenceEntry {
   integrity: string;
   contentHash: string;
   recordedAt: number;
+  /** Scope that owns this passage; citations carry it so the right record opens. */
+  scopeId?: string;
   sourceUri?: string;
   /** Recall can return LLM-enriched beliefs next to evidence. */
   type?: "evidence" | "belief";
@@ -191,6 +197,7 @@ class EvidenceBank {
     integrity?: string;
     contentHash?: string;
     recordedAt?: number;
+    scopeId?: string;
     type?: "evidence" | "belief";
     standing?: string;
     claimKey?: string;
@@ -206,6 +213,7 @@ class EvidenceBank {
         existing.score = Math.max(existing.score, score);
         existing.boost = Math.max(existing.boost, boost);
         if (content.length > existing.content.length) existing.content = content;
+        if (input.scopeId) existing.scopeId = input.scopeId;
         if (input.type === "belief") existing.type = "belief";
         if (input.standing) existing.standing = input.standing;
         if (input.claimKey) existing.claimKey = input.claimKey;
@@ -225,6 +233,7 @@ class EvidenceBank {
       integrity: input.integrity ?? "verified_internal",
       contentHash: input.contentHash ?? "",
       recordedAt: Number.isFinite(input.recordedAt) ? Number(input.recordedAt) : Date.now(),
+      ...(input.scopeId ? { scopeId: input.scopeId } : {}),
       ...(input.sourceUri ? { sourceUri: input.sourceUri } : {}),
       ...(input.type === "belief" ? { type: "belief" as const } : {}),
       ...(input.standing ? { standing: input.standing } : {}),
@@ -263,7 +272,9 @@ export function selectDiverseSources(
   const selected: EvidenceEntry[] = [];
   for (const entry of sorted) {
     if (selected.length >= maxSources) break;
-    const key = entry.sourceUri ?? entry.title ?? entry.id;
+    const key = entry.scopeId
+      ? `${entry.scopeId}\u0000${entry.sourceUri ?? entry.title ?? entry.id}`
+      : (entry.sourceUri ?? entry.title ?? entry.id);
     const count = perSource.get(key) ?? 0;
     if (count >= maxPerSource) continue;
     perSource.set(key, count + 1);
@@ -330,7 +341,7 @@ async function cortexJson(
 }
 
 function addRecallRow(
-  bank: EvidenceBank,
+  ctx: ToolContext,
   row: Json,
   boost: number,
   via: string,
@@ -338,9 +349,15 @@ function addRecallRow(
   const content = typeof row.content === "string" ? row.content : "";
   const id = typeof row.id === "string" && row.id.trim() ? row.id : undefined;
   const sourceUri = typeof row.sourceUri === "string" ? row.sourceUri : undefined;
-  return bank.add({
+  const scopeId = typeof row.scopeId === "string" && row.scopeId.trim() ? row.scopeId : undefined;
+  if (scopeId) {
+    ctx.knownScopeIds.add(scopeId);
+    if (sourceUri) ctx.scopeBySourceUri.set(sourceUri, scopeId);
+  }
+  return ctx.bank.add({
     ...(id ? { id } : {}),
     ...(sourceUri ? { sourceUri } : {}),
+    ...(scopeId ? { scopeId } : {}),
     content,
     score: numberOr(row.score, 0),
     boost,
@@ -360,7 +377,10 @@ function addRecallRow(
 
 interface ToolContext {
   access: CortexAccess;
+  /** Concrete scope id or `"*"`. */
   scopeId: string;
+  /** Explicit multi-scope subset; takes precedence over `scopeId`. */
+  scopeIds?: string[];
   query: string;
   asOfValid?: number;
   bank: EvidenceBank;
@@ -369,6 +389,10 @@ interface ToolContext {
   knowledge: Map<string, EntityView>;
   /** Matching thematic community summaries, keyed by community id/label. */
   communities: Map<string, CommunityView>;
+  /** Scopes observed on recalled rows; `read_document` narrows with them. */
+  knownScopeIds: Set<string>;
+  /** Source URI → owning scope, so a document read hits the right scope first. */
+  scopeBySourceUri: Map<string, string>;
 }
 
 interface ToolOutcome {
@@ -394,6 +418,7 @@ interface EntityView {
     evidenceCount: number;
     snippet?: string;
     evidenceId?: string;
+    scopeId?: string;
   }>;
   rows: Json[];
 }
@@ -548,6 +573,7 @@ function parseEntity(data: Json): EntityView {
         title,
         sourceUri,
         evidenceCount: numberOr(row.evidenceCount ?? row.count ?? row.chunkCount, 0),
+        ...(typeof row.scopeId === "string" && row.scopeId ? { scopeId: row.scopeId } : {}),
         ...(typeof row.snippet === "string" && row.snippet.trim()
           ? { snippet: row.snippet }
           : {}),
@@ -572,9 +598,32 @@ function parseEntity(data: Json): EntityView {
       ...(document.evidenceId ? { id: document.evidenceId } : {}),
       content: document.snippet,
       ...(document.sourceUri ? { sourceUri: document.sourceUri } : {}),
+      ...(document.scopeId ? { scopeId: document.scopeId } : {}),
     });
   }
   return { name, kind, description, aliases, neighbors, documents, rows: rowsRaw };
+}
+
+/**
+ * Scope parameters for `POST /v1/recall`: one concrete scope, the `"*"`
+ * wildcard, or an explicit plural subset. Multi-scope is a read-only concept.
+ */
+function recallScopeBody(ctx: ToolContext): Json {
+  if (ctx.scopeIds && ctx.scopeIds.length > 0) return { scopeIds: [...ctx.scopeIds] };
+  if (ctx.scopeId === ALL_SCOPES) return { scopeId: ALL_SCOPES };
+  return { scopeId: ctx.scopeId };
+}
+
+/** Scope parameters for graph read routes (`?scope=*` / `?scopes=a,b`). */
+function scopeQueryString(ctx: ToolContext): string {
+  if (ctx.scopeIds && ctx.scopeIds.length > 0) {
+    return `scopes=${encodeURIComponent(ctx.scopeIds.join(","))}`;
+  }
+  return `scope=${encodeURIComponent(ctx.scopeId)}`;
+}
+
+function isFederated(ctx: ToolContext): boolean {
+  return Boolean(ctx.scopeIds && ctx.scopeIds.length > 0) || ctx.scopeId === ALL_SCOPES;
 }
 
 async function knowledgeSearch(ctx: ToolContext, args: Json): Promise<ToolOutcome> {
@@ -586,7 +635,7 @@ async function knowledgeSearch(ctx: ToolContext, args: Json): Promise<ToolOutcom
       cortexJson(ctx.access, "/v1/recall", {
         method: "POST",
         body: JSON.stringify({
-          scopeId: ctx.scopeId,
+          ...recallScopeBody(ctx),
           query,
           k: 12,
           minRelevance: 0.02,
@@ -602,11 +651,12 @@ async function knowledgeSearch(ctx: ToolContext, args: Json): Promise<ToolOutcom
     if (result.status !== "fulfilled") continue;
     const items = Array.isArray(result.value.items) ? (result.value.items as Json[]) : [];
     for (const row of items) {
-      const entry = addRecallRow(ctx.bank, row, 1, "knowledge_search");
+      const entry = addRecallRow(ctx, row, 1, "knowledge_search");
       if (!entry) continue;
       added += 1;
-      const current = files.get(entry.title);
-      if (!current || entry.score > current.score) files.set(entry.title, entry);
+      const key = entry.scopeId ? `${entry.scopeId}\u0000${entry.title}` : entry.title;
+      const current = files.get(key);
+      if (!current || entry.score > current.score) files.set(key, entry);
     }
   }
   const lines = [
@@ -631,7 +681,7 @@ async function entityLookup(ctx: ToolContext, args: Json): Promise<ToolOutcome> 
     try {
       const data = await cortexJson(
         ctx.access,
-        `/v1/graph/entity?scope=${encodeURIComponent(ctx.scopeId)}&q=${encodeURIComponent(name)}&neighborLimit=25&evidenceLimit=6`,
+        `/v1/graph/entity?${scopeQueryString(ctx)}&q=${encodeURIComponent(name)}&neighborLimit=25&evidenceLimit=6`,
       );
       const view = parseEntity(data);
       const label = view.name || name;
@@ -654,7 +704,7 @@ async function entityLookup(ctx: ToolContext, args: Json): Promise<ToolOutcome> 
       for (const row of view.rows) {
         const content = typeof row.content === "string" ? row.content : "";
         const boost = content.trim().length >= 220 ? 2.6 : 1.8;
-        if (addRecallRow(ctx.bank, row, boost, "entity_lookup")) added += 1;
+        if (addRecallRow(ctx, row, boost, "entity_lookup")) added += 1;
       }
       const kindTag = view.kind ? ` [${view.kind}]` : "";
       const aliasTag =
@@ -705,15 +755,73 @@ async function entityLookup(ctx: ToolContext, args: Json): Promise<ToolOutcome> 
   return { summary: lines.join("\n") || "no entity matches" };
 }
 
+/**
+ * Scopes a document read may hit, most specific first: the recalled row's own
+ * scope, then the explicit subset, then the whole store for a wildcard. The
+ * `/v1/evidence/by-source` route is strictly single-scope by contract.
+ */
+async function documentScopeCandidates(
+  ctx: ToolContext,
+  sourceUri: string,
+): Promise<string[]> {
+  const ordered: string[] = [];
+  const push = (scopeId: string | undefined): void => {
+    if (!scopeId || scopeId === ALL_SCOPES || ordered.includes(scopeId)) return;
+    ordered.push(scopeId);
+  };
+  push(ctx.scopeBySourceUri.get(sourceUri));
+  if (ctx.scopeIds && ctx.scopeIds.length > 0) {
+    for (const scopeId of ctx.scopeIds) push(scopeId);
+  } else if (ctx.scopeId !== ALL_SCOPES) {
+    push(ctx.scopeId);
+  } else {
+    for (const scopeId of ctx.knownScopeIds) push(scopeId);
+    if (ordered.length === 0) {
+      try {
+        const data = await cortexJson(ctx.access, "/v1/scopes/stats");
+        const rows = Array.isArray(data.scopes) ? (data.scopes as Json[]) : [];
+        for (const row of rows) {
+          if (typeof row.id === "string") push(row.id);
+        }
+      } catch {
+        // An unreachable scope list leaves the read honest: no candidates.
+      }
+    }
+  }
+  return ordered;
+}
+
 async function readDocument(ctx: ToolContext, args: Json): Promise<ToolOutcome> {
   const sourceUri = String(args.source_uri ?? args.sourceUri ?? "").trim();
   const focus = typeof args.focus === "string" && args.focus.trim() ? args.focus : ctx.query;
   if (!sourceUri) return { summary: "read_document requires source_uri" };
-  const data = await cortexJson(
-    ctx.access,
-    `/v1/evidence/by-source?scope=${encodeURIComponent(ctx.scopeId)}&sourceUri=${encodeURIComponent(sourceUri)}&limit=200`,
-  );
-  const rows = Array.isArray(data.items) ? (data.items as Json[]) : [];
+  const scopes = await documentScopeCandidates(ctx, sourceUri);
+  let rows: Json[] = [];
+  let lastError: unknown;
+  for (const scopeId of scopes) {
+    try {
+      const data = await cortexJson(
+        ctx.access,
+        `/v1/evidence/by-source?scope=${encodeURIComponent(scopeId)}&sourceUri=${encodeURIComponent(sourceUri)}&limit=200`,
+      );
+      const items = Array.isArray(data.items) ? (data.items as Json[]) : [];
+      if (items.length > 0 || scopes.length === 1) {
+        rows = items;
+        break;
+      }
+    } catch (error) {
+      lastError = error;
+      if (scopes.length === 1) throw error;
+    }
+  }
+  if (rows.length === 0 && lastError !== undefined && scopes.length === 0) {
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  }
+  if (rows.length === 0 && scopes.length === 0) {
+    return {
+      summary: `read_document ${cleanSourceTitle(sourceUri)}: no readable scope resolved; recall the document first.`,
+    };
+  }
   const terms = termsOf(focus);
   const candidates = rows
     .map((row) => {
@@ -732,7 +840,7 @@ async function readDocument(ctx: ToolContext, args: Json): Promise<ToolOutcome> 
   ];
   for (const candidate of candidates) {
     const boost = candidate.content.length >= 220 ? 3 : 1.6;
-    addRecallRow(ctx.bank, candidate.row, boost, "read_document");
+    addRecallRow(ctx, candidate.row, boost, "read_document");
     lines.push(`- ${candidate.content.replace(/\s+/gu, " ").slice(0, 300)}`);
   }
   return { summary: lines.join("\n") };
@@ -752,7 +860,7 @@ async function communitySearch(ctx: ToolContext, args: Json): Promise<ToolOutcom
   try {
     const data = await cortexJson(
       ctx.access,
-      `/v1/graph/communities/search?scope=${encodeURIComponent(ctx.scopeId)}&q=${encodeURIComponent(query)}&limit=6`,
+      `/v1/graph/communities/search?${scopeQueryString(ctx)}&q=${encodeURIComponent(query)}&limit=6`,
     );
     const rows = Array.isArray(data.matches)
       ? (data.matches as Json[])
@@ -1003,7 +1111,8 @@ function extractiveAnswer(
   deep: boolean,
 ): string {
   if (sources.length === 0) {
-    return `**Nothing known.** The scope **${scopeName}** has no passage that grounds “${query}”. Cortex abstains instead of inventing an answer.`;
+    const where = scopeName && scopeName !== "All scopes" ? `The scope **${scopeName}**` : "No readable scope";
+    return `**Nothing known.** ${where} has no passage that grounds “${query}”. Cortex abstains instead of inventing an answer.`;
   }
   const lead = sources[0] as SourceRef;
   const lines: string[] = [
@@ -1023,9 +1132,14 @@ function extractiveAnswer(
   for (const source of sources) {
     lines.push(`- **${source.title}** — ${source.snippet} [${source.index}]`);
   }
+  const citedScopes = [...new Set(sources.map((source) => source.scopeId).filter(Boolean))];
+  const scopeNote =
+    citedScopes.length > 1
+      ? `scopes \`${citedScopes.join("`, `")}\``
+      : `scope \`${citedScopes[0] ?? ""}\``;
   lines.push(
     "",
-    `_${sources.length} cited passage${sources.length === 1 ? "" : "s"} · scope \`${sources[0]?.scopeId ?? ""}\` · no claim outside the evidence._`,
+    `_${sources.length} cited passage${sources.length === 1 ? "" : "s"} · ${scopeNote} · no claim outside the evidence._`,
   );
   return lines.join("\n");
 }
@@ -1051,7 +1165,7 @@ export function sourceQuote(entry: Pick<EvidenceEntry, "content">): string {
   return clipped.trim();
 }
 
-function sourceRef(entry: EvidenceEntry, index: number, scopeId: string): SourceRef {
+function sourceRef(entry: EvidenceEntry, index: number, fallbackScopeId: string): SourceRef {
   const type = entry.type === "belief" ? "belief" : "evidence";
   const quote = sourceQuote(entry);
   return {
@@ -1059,7 +1173,9 @@ function sourceRef(entry: EvidenceEntry, index: number, scopeId: string): Source
     id: entry.id,
     type,
     title: entry.title,
-    scopeId,
+    // Each citation carries the passage's OWN scope so the inspector opens the
+    // exact record, even when one answer federates across several scopes.
+    scopeId: entry.scopeId ?? fallbackScopeId,
     integrity: entry.integrity,
     score: Number((entry.score * entry.boost).toFixed(4)),
     contentHash: entry.contentHash,
@@ -1378,13 +1494,16 @@ export async function* runRemoteResearch(
   };
   const ctx: ToolContext = {
     access,
-    scopeId: input.scopeId,
+    scopeId: input.scopeIds && input.scopeIds.length > 0 ? ALL_SCOPES : input.scopeId,
+    ...(input.scopeIds && input.scopeIds.length > 0 ? { scopeIds: [...input.scopeIds] } : {}),
     query: input.query,
     ...(input.asOfValid !== undefined ? { asOfValid: input.asOfValid } : {}),
     bank,
     graph,
     knowledge,
     communities,
+    knownScopeIds: new Set<string>(),
+    scopeBySourceUri: new Map<string, string>(),
   };
 
   yield {
@@ -1395,7 +1514,9 @@ export async function* runRemoteResearch(
   };
   await tick();
   yield {
-    thinking: `Scope locked to ${input.scopeName} (${input.scopeId}); recall blast radius cannot leak across scopes.`,
+    thinking: isFederated(ctx)
+      ? `Scope set to ${input.scopeName}; recall federates across ${input.scopeIds ? input.scopeIds.length : "all"} scope(s).`
+      : `Scope locked to ${input.scopeName} (${input.scopeId}); recall blast radius cannot leak across scopes.`,
   };
 
   const config = llmConfig(input.env);

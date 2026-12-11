@@ -16,6 +16,7 @@
  */
 
 import type { CortexEngine, BeliefRecord, EvidenceRecord, RecallItem, RecallResponse } from "@mocaos/cortex-core";
+import { ALL_SCOPES } from "./scope-selection.ts";
 
 export type ChatMode = "zero-key-local" | "live-pi-sdk" | "remote";
 export type AskMode = "chat" | "deep";
@@ -80,7 +81,13 @@ export type ChatFrame =
 
 export interface AskContext {
   engine: CortexEngine;
+  /** Concrete scope id, or `"*"` when the answer federates across scopes. */
   scopeId: string;
+  /**
+   * Explicit multi-scope subset. When set, recall federates across exactly
+   * these scopes and `scopeId` is only the display/first-scope fallback.
+   */
+  scopeIds?: readonly string[];
   scopeName: string;
   requestId: string;
   mode: ChatMode;
@@ -301,8 +308,9 @@ function citation(source: SourceRef | undefined): string {
 
 function abstentionMarkdown(query: string, scopeName: string, hint?: string): string {
   void query;
+  const where = scopeName && scopeName !== "All scopes" ? `in **${scopeName}**` : "in any readable scope";
   return [
-    `**Nothing known.** No active evidence or belief in **${scopeName}** matches this question.`,
+    `**Nothing known.** No active evidence or belief ${where} matches this question.`,
     "",
     hint ??
       "Cortex abstains instead of guessing. Record a source in the Evidence drawer, or switch scope if the fact lives somewhere else.",
@@ -396,11 +404,16 @@ export function composeAnswer(input: {
 
   const items: RecallItem[] = selected.map(({ item }) => item);
   // One hop of why() expansion: a cited belief's direct parents are part of
-  // the answer surface, so the inspector can open them as chips too.
+  // the answer surface, so the inspector can open them as chips too. The tree
+  // is walked in the belief's OWN scope — never a federated wildcard.
   const topBelief = items.find((item) => item.type === "belief");
   if (topBelief && items.length < 8) {
-    const inspection = engine.graphInspect(input.scopeId, { beliefId: topBelief.id, depth: 2 });
-    for (const edge of inspection.why?.derivedFrom ?? []) {
+    const beliefScopeId = topBelief.scopeId || input.scopeId;
+    const inspection =
+      beliefScopeId && beliefScopeId !== ALL_SCOPES
+        ? engine.graphInspect(beliefScopeId, { beliefId: topBelief.id, depth: 2 })
+        : undefined;
+    for (const edge of inspection?.why?.derivedFrom ?? []) {
       if (items.length >= 8) break;
       if (items.some((item) => item.id === edge.parentId)) continue;
       if (edge.parentType === "evidence") {
@@ -588,6 +601,67 @@ function contestedBeliefsInScope(engine: CortexEngine, scopeId: string): number 
   return engine.listBeliefs(scopeId).filter((belief) => belief.standing === "contested").length;
 }
 
+/** Concrete scopes an ask federates over (`"*"` resolves to every store scope). */
+function askScopeIds(ctx: AskContext): string[] {
+  if (ctx.scopeIds && ctx.scopeIds.length > 0) return [...ctx.scopeIds];
+  if (ctx.scopeId !== ALL_SCOPES) return [ctx.scopeId];
+  try {
+    return ctx.engine.listScopes().map((scope) => scope.id);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Recall request scope parameters. A concrete single scope stays byte-identical
+ * (`{ scopeId }`); a wildcard or explicit subset federates through
+ * `engine.recall({ scopeIds })`.
+ */
+function recallScopeArgs(ctx: AskContext): { scopeId?: string; scopeIds?: readonly string[] | "*" } {
+  if (ctx.scopeIds && ctx.scopeIds.length > 0) return { scopeIds: ctx.scopeIds };
+  if (ctx.scopeId === ALL_SCOPES) return { scopeIds: ALL_SCOPES };
+  return { scopeId: ctx.scopeId };
+}
+
+/** Tool-call args mirrored into the thinking strip. */
+function recallToolArgs(ctx: AskContext): Record<string, unknown> {
+  if (ctx.scopeIds && ctx.scopeIds.length > 0) return { scope_ids: [...ctx.scopeIds] };
+  return { scope_id: ctx.scopeId };
+}
+
+/** Corpus used to pick grounding tokens: every federated scope, never one. */
+function selectionCorpus(ctx: AskContext): Array<{ content: string; claimKey?: string }> {
+  const corpus: Array<{ content: string; claimKey?: string }> = [];
+  for (const scopeId of askScopeIds(ctx)) corpus.push(...scopeCorpus(ctx.engine, scopeId));
+  return corpus;
+}
+
+function selectionContestedCount(ctx: AskContext): number {
+  let total = 0;
+  for (const scopeId of askScopeIds(ctx)) total += contestedBeliefsInScope(ctx.engine, scopeId);
+  return total;
+}
+
+/**
+ * Single concrete scope used for capture `createCortexExtension` writes:
+ * writes stay strictly single-scope, so a wildcard answer closes over the
+ * first scope it can read.
+ */
+function captureScopeId(ctx: AskContext): string {
+  if (ctx.scopeIds && ctx.scopeIds.length > 0) return ctx.scopeIds[0] as string;
+  if (ctx.scopeId !== ALL_SCOPES) return ctx.scopeId;
+  const first = ctx.engine.listScopes()[0];
+  return first?.id ?? "scope:private";
+}
+
+function scopeThinking(ctx: AskContext): string {
+  const ids = askScopeIds(ctx);
+  if (ids.length > 1 || ctx.scopeId === ALL_SCOPES) {
+    return `Scope set to ${ctx.scopeName}; recall federates across ${ids.length} scope(s): ${ids.join(", ")}.`;
+  }
+  return `Scope locked to ${ctx.scopeName} (${ctx.scopeId}); recall blast radius cannot leak across scopes.`;
+}
+
 async function* askLocal(
   ctx: AskContext,
   input: AskInput,
@@ -601,7 +675,7 @@ async function* askLocal(
   yield { status: { stage: "searching", message: "Searching memory (5-arm recall + HippoRAG-2 PPR)…" } };
   await tick();
   yield {
-    thinking: `Scope locked to ${ctx.scopeName} (${ctx.scopeId}); recall blast radius cannot leak across scopes.`,
+    thinking: scopeThinking(ctx),
   };
   if (input.asOfValid !== undefined) {
     yield {
@@ -611,7 +685,7 @@ async function* askLocal(
 
   const recallStart = performance.now();
   const recall = await ctx.engine.recall({
-    scopeId: ctx.scopeId,
+    ...recallScopeArgs(ctx),
     query: input.query,
     k,
     minRelevance: 0.02,
@@ -621,15 +695,15 @@ async function* askLocal(
 
   if (ctx.signal?.aborted) return;
 
-  const corpus = scopeCorpus(ctx.engine, ctx.scopeId);
+  const corpus = selectionCorpus(ctx);
   const evidenceCount = recall.items.filter((item) => item.type === "evidence").length;
   const beliefCount = recall.items.filter((item) => item.type === "belief").length;
-  const contestedCount = contestedBeliefsInScope(ctx.engine, ctx.scopeId);
+  const contestedCount = selectionContestedCount(ctx);
 
   yield {
     tool_call: {
       tool: "cortex_recall",
-      args: { scope_id: ctx.scopeId, query: input.query, k, min_relevance: 0.02 },
+      args: { ...recallToolArgs(ctx), query: input.query, k, min_relevance: 0.02 },
       summary: `${evidenceCount} evidence, ${beliefCount} beliefs`,
     },
   };
@@ -643,7 +717,7 @@ async function* askLocal(
     const distilled = input.query.replace(/^(what|which|who|how|why|when|where|is|are|does|do|did)\b/iu, "").trim();
     if (distilled.length > 0 && distilled !== input.query) {
       const second = await ctx.engine.recall({
-        scopeId: ctx.scopeId,
+        ...recallScopeArgs(ctx),
         query: distilled,
         k: 10,
         minRelevance: 0.02,
@@ -679,13 +753,15 @@ async function* askLocal(
   let depth = 0;
   if (topBelief) {
     const whyStart = performance.now();
-    const inspection = ctx.engine.graphInspect(ctx.scopeId, { beliefId: topBelief.id, depth: 3 });
+    const beliefScopeId =
+      topBelief.scopeId && topBelief.scopeId !== ALL_SCOPES ? topBelief.scopeId : captureScopeId(ctx);
+    const inspection = ctx.engine.graphInspect(beliefScopeId, { beliefId: topBelief.id, depth: 3 });
     whyMs = performance.now() - whyStart;
     depth = countDepth(inspection.why);
     yield {
       tool_call: {
         tool: "cortex_graph",
-        args: { scope_id: ctx.scopeId, belief_id: topBelief.id, depth: 3 },
+        args: { scope_id: beliefScopeId, belief_id: topBelief.id, depth: 3 },
         summary: `why() depth ${depth} · ${inspection.contested.length} contested in scope`,
       },
     };
@@ -919,14 +995,14 @@ async function* askLive(ctx: AskContext, input: AskInput): AsyncGenerator<ChatFr
     // against, so the UI citations always reflect the graph, not model prose.
     const recallStart = performance.now();
     const recall = await ctx.engine.recall({
-      scopeId: ctx.scopeId,
+      ...recallScopeArgs(ctx),
       query: input.query,
       k: 8,
       minRelevance: 0.02,
       ...(input.asOfValid !== undefined ? { asOfValid: input.asOfValid } : {}),
     });
     const recallMs = performance.now() - recallStart;
-    const corpus = scopeCorpus(ctx.engine, ctx.scopeId);
+    const corpus = selectionCorpus(ctx);
     const composed = composeAnswer({
       query: input.query,
       scopeName: ctx.scopeName,
@@ -942,7 +1018,7 @@ async function* askLive(ctx: AskContext, input: AskInput): AsyncGenerator<ChatFr
         ms: Number(recallMs.toFixed(1)),
         evidenceCount: composed.sources.filter((source) => source.type === "evidence").length,
         beliefCount: composed.sources.filter((source) => source.type === "belief").length,
-        contestedCount: contestedBeliefsInScope(ctx.engine, ctx.scopeId),
+        contestedCount: selectionContestedCount(ctx),
         scopeId: ctx.scopeId,
       },
     };
@@ -950,7 +1026,7 @@ async function* askLive(ctx: AskContext, input: AskInput): AsyncGenerator<ChatFr
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ compaction: { reserveTokens: 1, keepRecentTokens: 1 } }));
     const cortexFactory = createCortexExtension({
       engine: ctx.engine,
-      scopeId: ctx.scopeId,
+      scopeId: captureScopeId(ctx),
       ...(ctx.principal
         ? { principal: ctx.principal }
         : {

@@ -24,6 +24,13 @@ import type { RecallItem } from "@mocaos/cortex-core";
 import type { Preset, SuggestedQuestion } from "./ui/presets.ts";
 import { runRemoteResearch, type HistoryMessage } from "./researcher.ts";
 import { assembleSourceDoc, verbatimSlice, type SourceDocRecord } from "./source-doc.ts";
+import {
+  ALL_SCOPES,
+  ScopeSelectionError,
+  isMultiScope,
+  parseScopeSelection,
+  type ScopeSelection,
+} from "./scope-selection.ts";
 
 export const REMOTE_CHAT_VERSION = "2.0.0";
 
@@ -161,16 +168,23 @@ function timestampField(body: Json, key: string): number | undefined {
   return undefined;
 }
 
-function optionsFromEnv(): RemoteOptions {
-  const cortexUrl = (process.env.CORTEX_CHAT_CORTEX_URL ?? "").trim().replace(/\/+$/u, "");
+/**
+ * Remote chat options from the environment. `CORTEX_CHAT_DEFAULT_SCOPE` pins a
+ * concrete scope; with no pin the chat answers across **all** readable scopes
+ * (`"*"`), exactly like the other multi-scope read surfaces. No new env var.
+ */
+export function remoteOptionsFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): RemoteOptions {
+  const cortexUrl = (env.CORTEX_CHAT_CORTEX_URL ?? "").trim().replace(/\/+$/u, "");
   if (!cortexUrl) throw new Error("CORTEX_CHAT_CORTEX_URL is required");
   return {
     cortexUrl,
-    ...(process.env.CORTEX_CHAT_CORTEX_API_KEY
-      ? { cortexApiKey: process.env.CORTEX_CHAT_CORTEX_API_KEY }
+    ...(env.CORTEX_CHAT_CORTEX_API_KEY
+      ? { cortexApiKey: env.CORTEX_CHAT_CORTEX_API_KEY }
       : {}),
-    defaultScopeId: process.env.CORTEX_CHAT_DEFAULT_SCOPE?.trim() || "scope:private",
-    env: process.env,
+    defaultScopeId: env.CORTEX_CHAT_DEFAULT_SCOPE?.trim() || ALL_SCOPES,
+    env,
   };
 }
 
@@ -257,6 +271,43 @@ function scopeViews(scopes: RemoteScope[]): Array<{
     counts: scope.counts,
     policyHint: `${scope.kind} scope · ${scope.counts.evidence.toLocaleString("en-US")} active evidence · ${scope.counts.entities.toLocaleString("en-US")} entities`,
   }));
+}
+
+/**
+ * The `All scopes` (`*`) selector option: an aggregate summary of every scope
+ * the chat can read. It stays out of `scopes[]` so a consumer that counts
+ * concrete scopes keeps its exact expectations.
+ */
+function allScopesView(scopes: readonly RemoteScope[]) {
+  const counts = {
+    evidence: 0,
+    beliefs: 0,
+    contested: 0,
+    retractedEvidence: 0,
+    entities: 0,
+    relations: 0,
+  };
+  for (const scope of scopes) {
+    counts.evidence += scope.counts.evidence;
+    counts.beliefs += scope.counts.beliefs;
+    counts.contested += scope.counts.contested;
+    counts.retractedEvidence += scope.counts.retractedEvidence;
+    counts.entities += scope.counts.entities;
+    counts.relations += scope.counts.relations;
+  }
+  return {
+    id: ALL_SCOPES,
+    name: "All scopes",
+    kind: "all" as const,
+    policy: {
+      minDistinctPrincipals: 1,
+      minDistinctEvidenceRoots: 1,
+      requireHumanApproval: false,
+    },
+    counts,
+    policyHint: `All ${scopes.length} scope${scopes.length === 1 ? "" : "s"} · ${counts.evidence.toLocaleString("en-US")} active evidence · ${counts.beliefs.toLocaleString("en-US")} beliefs · ${counts.contested.toLocaleString("en-US")} contested`,
+    scopeCount: scopes.length,
+  };
 }
 
 function titleOf(item: RecallItem): string {
@@ -374,8 +425,11 @@ export function createRemoteChatHandler(
 
     if (path === "/" || path === "/index.html") {
       let views: ReturnType<typeof scopeViews> = [];
+      let allScopes: ReturnType<typeof allScopesView> | undefined;
       try {
-        views = scopeViews(await currentScopes());
+        const current = await currentScopes();
+        views = scopeViews(current);
+        allScopes = allScopesView(current);
       } catch {
         // The client retries /api/scopes and shows the connection error.
       }
@@ -386,6 +440,8 @@ export function createRemoteChatHandler(
         mode: "remote",
         defaultScopeId: options.defaultScopeId,
         scopes: views,
+        allScopesSupported: true,
+        ...(allScopes ? { allScopes } : {}),
         presets: REMOTE_PRESETS,
         suggestions: REMOTE_SUGGESTIONS,
       });
@@ -412,6 +468,8 @@ export function createRemoteChatHandler(
           defaultScopeId: options.defaultScopeId,
           generatedAt: Date.now(),
           sessionPrincipalId: "human:remote-chat",
+          allScopesSupported: true,
+          allScopes: allScopesView(current),
           scopes: scopeViews(current),
         });
       } catch (error) {
@@ -424,15 +482,102 @@ export function createRemoteChatHandler(
     }
 
     if (path === "/api/graph" && req.method === "GET") {
-      const scopeId = url.searchParams.get("scope") ?? options.defaultScopeId;
+      const requested = url.searchParams.get("scope") ?? options.defaultScopeId;
+      const multiScope = requested === ALL_SCOPES;
       try {
-        const graph = await cortexFetch(options, `/v1/graph?scope=${encodeURIComponent(scopeId)}`);
+        if (multiScope) {
+          // `All scopes`: prefer the daemon's fast multi-scope core subgraph.
+          // A daemon without multi-scope graph reads still answers: aggregate
+          // the per-scope graph here instead of failing the drawer.
+          let graph: Json | undefined;
+          try {
+            graph = await cortexFetch(options, `/v1/graph/core?scope=${encodeURIComponent(ALL_SCOPES)}`);
+          } catch {
+            graph = undefined;
+          }
+          const current = await currentScopes();
+          if (graph && (Array.isArray(graph.nodes) || Array.isArray(graph.entities))) {
+            const nodes = Array.isArray(graph.nodes)
+              ? (graph.nodes as Json[])
+              : Array.isArray(graph.entities)
+                ? (graph.entities as Json[])
+                : [];
+            return json({
+              scope: { id: ALL_SCOPES, name: "All scopes", kind: "all" },
+              generatedAt: Date.now(),
+              stats: (graph.stats as Json) ?? {},
+              entities: nodes.slice(0, 60).map((entity) => ({
+                id: entity.id,
+                name: entity.name,
+                ...(entity.kind ? { kind: entity.kind } : {}),
+                ...(entity.scopeId ? { scopeId: entity.scopeId } : {}),
+              })),
+              communities: Array.isArray(graph.communities)
+                ? (graph.communities as Json[]).slice(0, 12)
+                : [],
+              contested: Array.isArray(graph.contested) ? (graph.contested as Json[]) : [],
+              // No single chain was verified: `ok: null` + `skipped` keeps the
+              // drawer honest instead of claiming CHAIN VERIFIED with 0 entries.
+              audit: { ok: null, skipped: true, auditEntries: 0, failures: [], multiScope: true },
+            });
+          }
+          const entityById = new Map<string, Json>();
+          const communityById = new Map<string, Json>();
+          const contested: Json[] = [];
+          const stats: Record<string, number> = {};
+          for (const scope of current) {
+            let scoped: Json;
+            try {
+              scoped = await cortexFetch(
+                options,
+                `/v1/graph?scope=${encodeURIComponent(scope.id)}`,
+              );
+            } catch {
+              continue;
+            }
+            const scopedStats = (scoped.stats as Json) ?? {};
+            for (const [key, value] of Object.entries(scopedStats)) {
+              if (typeof value === "number" && Number.isFinite(value)) {
+                stats[key] = (stats[key] ?? 0) + value;
+              }
+            }
+            for (const entity of Array.isArray(scoped.entities) ? (scoped.entities as Json[]) : []) {
+              const id = String(entity.id ?? "");
+              if (id && !entityById.has(id)) entityById.set(id, { ...entity, scopeId: scope.id });
+            }
+            for (const community of Array.isArray(scoped.communities)
+              ? (scoped.communities as Json[])
+              : []) {
+              const id = String(community.id ?? "");
+              if (id && !communityById.has(id)) {
+                communityById.set(id, { ...community, scopeId: scope.id });
+              }
+            }
+            for (const belief of Array.isArray(scoped.contested)
+              ? (scoped.contested as Json[])
+              : []) {
+              contested.push({ ...belief, scopeId: scope.id });
+            }
+          }
+          return json({
+            scope: { id: ALL_SCOPES, name: "All scopes", kind: "all" },
+            generatedAt: Date.now(),
+            stats,
+            entities: [...entityById.values()].slice(0, 60),
+            communities: [...communityById.values()].slice(0, 12),
+            contested,
+            // No single chain was verified: `ok: null` + `skipped` keeps the
+              // drawer honest instead of claiming CHAIN VERIFIED with 0 entries.
+              audit: { ok: null, skipped: true, auditEntries: 0, failures: [], multiScope: true },
+          });
+        }
+        const graph = await cortexFetch(options, `/v1/graph?scope=${encodeURIComponent(requested)}`);
         const stats = (graph.stats as Json) ?? {};
         const communities = Array.isArray(graph.communities) ? (graph.communities as Json[]) : [];
         const entities = Array.isArray(graph.entities) ? (graph.entities as Json[]) : [];
         let audit: Json = { ok: true, auditEntries: 0, failures: [] };
         try {
-          const verified = await verify(scopeId);
+          const verified = await verify(requested);
           audit = {
             ok: Boolean(verified.ok),
             auditEntries: Number(verified.auditEntries ?? 0),
@@ -446,7 +591,7 @@ export function createRemoteChatHandler(
           audit = { ok: false, auditEntries: 0, failures: ["verify unavailable"] };
         }
         return json({
-          scope: { id: scopeId, name: scopeId, kind: "team" },
+          scope: { id: requested, name: requested, kind: "team" },
           generatedAt: Date.now(),
           stats,
           entities: entities.slice(0, 60).map((entity) => ({
@@ -469,6 +614,7 @@ export function createRemoteChatHandler(
                 content: belief.content,
                 standing: belief.standing,
                 authorPrincipalId: belief.authorPrincipalId,
+                scopeId: requested,
               }))
             : [],
           audit,
@@ -485,23 +631,39 @@ export function createRemoteChatHandler(
     if (path === "/api/ask" && req.method === "POST") {
       const body = await readJson(req);
       const query = stringField(body, "query").trim();
-      const scopeId = stringField(body, "scopeId", options.defaultScopeId);
       const deep = stringField(body, "mode", "chat") === "deep";
       const asOfValid = timestampField(body, "asOfValid");
       if (!query) return errorJson("ask.empty_query", "query is required", 400);
-      let scopeName = scopeId;
+      let selection: ScopeSelection;
       try {
-        const current = await currentScopes();
-        scopeName = current.find((scope) => scope.id === scopeId)?.name ?? scopeId;
+        selection = parseScopeSelection(body, options.defaultScopeId);
+      } catch (error) {
+        if (error instanceof ScopeSelectionError) {
+          return errorJson(error.code, error.message, 400);
+        }
+        throw error;
+      }
+      let current: RemoteScope[] = [];
+      try {
+        current = await currentScopes();
       } catch {
         // Recall below reports the real connectivity error.
       }
+      const scopeLabel = (scopeId: string): string =>
+        current.find((scope) => scope.id === scopeId)?.name ?? scopeId;
+      const federated = isMultiScope(selection);
+      const scopeName = selection.scopeId === ALL_SCOPES
+        ? "All scopes"
+        : selection.scopeIds
+          ? selection.scopeIds.map(scopeLabel).join(" · ") || "All scopes"
+          : scopeLabel(selection.scopeId as string);
       const history = parseHistory(body.history);
       return sse(
         runRemoteResearch({
           cortexUrl: options.cortexUrl,
           ...(options.cortexApiKey ? { cortexApiKey: options.cortexApiKey } : {}),
-          scopeId,
+          scopeId: federated ? ALL_SCOPES : (selection.scopeId as string),
+          ...(selection.scopeIds ? { scopeIds: selection.scopeIds } : {}),
           scopeName,
           query,
           mode: deep ? "deep" : "chat",
@@ -593,12 +755,40 @@ export function createRemoteChatHandler(
     if (path.startsWith("/api/why/") && req.method === "GET") {
       const beliefId = decodeURIComponent(path.slice("/api/why/".length));
       try {
-        const scopeId = url.searchParams.get("scope") ?? options.defaultScopeId;
-        const graph = await cortexFetch(
-          options,
-          `/v1/graph?scope=${encodeURIComponent(scopeId)}&belief_id=${encodeURIComponent(beliefId)}&depth=4`,
-        );
-        if (!graph.why) return errorJson("why.not_found", `no why() for ${beliefId}`, 404);
+        const requested = url.searchParams.get("scope");
+        // A multi-scope answer cites beliefs from different scopes. The client
+        // passes the source's own scopeId; a wildcard/omitted scope searches
+        // every readable scope and resolves the belief's real owner.
+        let candidates: string[];
+        if (requested && requested !== ALL_SCOPES) {
+          candidates = [requested];
+        } else {
+          let current: RemoteScope[] = [];
+          try {
+            current = await currentScopes();
+          } catch {
+            current = [];
+          }
+          candidates = current.map((scope) => scope.id);
+          if (candidates.length === 0 && options.defaultScopeId !== ALL_SCOPES) {
+            candidates = [options.defaultScopeId];
+          }
+        }
+        let resolvedScopeId = candidates[0] ?? options.defaultScopeId;
+        let graph: Json | undefined;
+        for (const candidate of candidates) {
+          const next = await cortexFetch(
+            options,
+            `/v1/graph?scope=${encodeURIComponent(candidate)}&belief_id=${encodeURIComponent(beliefId)}&depth=4`,
+          );
+          if (next.why) {
+            graph = next;
+            resolvedScopeId = candidate;
+            break;
+          }
+        }
+        if (!graph?.why) return errorJson("why.not_found", `no why() for ${beliefId}`, 404);
+        const scopeId = resolvedScopeId;
         // Hydrate the evidence the why() tree points at, exactly like the local
         // server's collectEvidenceNodes: the client renders titles, source URIs
         // and quote text from this map. Bounded so a deep tree cannot fan out
@@ -668,6 +858,14 @@ export function createRemoteChatHandler(
 
     if (path === "/api/record" && req.method === "POST") {
       const body = await readJson(req);
+      const writeScope = body.scopeId ?? body.scope_id;
+      if (writeScope === ALL_SCOPES || body.scopeIds !== undefined || body.scope_ids !== undefined) {
+        return errorJson(
+          "invalid_request",
+          'writes must target exactly one concrete scope; scopeId "*" is read-only',
+          400,
+        );
+      }
       return json(
         await cortexFetch(options, "/v1/record", {
           method: "POST",
@@ -678,6 +876,14 @@ export function createRemoteChatHandler(
 
     if (path === "/api/assert" && req.method === "POST") {
       const body = await readJson(req);
+      const writeScope = body.scopeId ?? body.scope_id;
+      if (writeScope === ALL_SCOPES || body.scopeIds !== undefined || body.scope_ids !== undefined) {
+        return errorJson(
+          "invalid_request",
+          'writes must target exactly one concrete scope; scopeId "*" is read-only',
+          400,
+        );
+      }
       return json(
         await cortexFetch(options, "/v1/assert", {
           method: "POST",
@@ -723,7 +929,7 @@ export function createRemoteChatHandler(
 }
 
 export async function startRemoteChatServer(): Promise<void> {
-  const options = optionsFromEnv();
+  const options = remoteOptionsFromEnv();
   const port = Number(process.env.PORT ?? 3030);
   const handler = createRemoteChatHandler(options);
 

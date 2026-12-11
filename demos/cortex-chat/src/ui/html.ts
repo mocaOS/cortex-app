@@ -35,6 +35,12 @@ export interface RenderChatOptions {
   mode?: "zero-key-local" | "live-pi-sdk" | "remote";
   defaultScopeId?: string;
   scopes?: ChatScopeView[];
+  /**
+   * When true the selector offers `All scopes` (`*`) as its first option.
+   * The summary counts come from `allScopes` when present.
+   */
+  allScopesSupported?: boolean;
+  allScopes?: ChatScopeView;
   presets?: typeof PRESETS;
   suggestions?: typeof SUGGESTED_QUESTIONS;
 }
@@ -101,11 +107,22 @@ export function renderChatHtml(options: RenderChatOptions = {}): string {
   const scopes = options.scopes ?? [
     { id: defaultScopeId, name: "Acme Engineering", kind: "team" },
   ];
+  const allScopesSupported = Boolean(options.allScopesSupported);
   const config = serializeChatConfig({
     version: options.version ?? CHAT_VERSION,
     mode,
     defaultScopeId,
     scopes,
+    ...(allScopesSupported
+      ? {
+          allScopesSupported: true,
+          allScopes: options.allScopes ?? {
+            id: "*",
+            name: "All scopes",
+            kind: "all",
+          },
+        }
+      : {}),
     presets: options.presets ?? PRESETS,
     suggestions: options.suggestions ?? SUGGESTED_QUESTIONS,
   });
