@@ -110,19 +110,25 @@ const SHORTLIST_MULTIPLIER = 8;
 
 interface TripleVectorDbRow {
   relation_id: string;
+  /** Present on the stage-2 PK fetch; re-checked so no cross-scope id leaks. */
+  scope_id?: string;
   from_entity_id: string;
   to_entity_id: string;
   predicate: string;
   triple_text: string;
   source_evidence_ids_json: string;
-  binary: Uint8Array | null;
+  /** Stage-1 projection only; absent on the stage-2 metadata fetch. */
+  binary?: Uint8Array | null;
   float: Uint8Array | null;
 }
 
 interface EntityVectorDbRow {
   entity_id: string;
+  /** Present on the stage-2 PK fetch; re-checked so no cross-scope id leaks. */
+  scope_id?: string;
   text_summary: string;
-  binary: Uint8Array | null;
+  /** Stage-1 projection only; absent on the stage-2 metadata fetch. */
+  binary?: Uint8Array | null;
   float: Uint8Array | null;
 }
 
@@ -211,44 +217,83 @@ export function searchTripleVectors(
   if (!tableExists(db, "triple_vectors")) return [];
 
   const dim = queryVector.length;
-  const rows = db
-    .prepare(
-      `SELECT relation_id, from_entity_id, to_entity_id, predicate, triple_text,
-              source_evidence_ids_json, binary, float
-       FROM triple_vectors
-       WHERE scope_id = ? AND embedder_id = ? AND dim = ?`,
-    )
-    .all<TripleVectorDbRow>(scopeId, embedderId, dim);
-  if (rows.length === 0) return [];
-
   const queryBinary = quantizeBinary(queryVector);
   const shortlistK = Math.max(SHORTLIST_FLOOR, topK * SHORTLIST_MULTIPLIER);
 
-  // Stage 1: Hamming distance over the binary codes (no float math yet).
-  const shortlist: Array<{ row: TripleVectorDbRow; distance: number }> = [];
+  // Stage 1 (doc 21 §1.1): Hamming distance over the binary codes only. The
+  // 8 KiB `float` blob of every in-scope row used to be projected just to be
+  // dropped for all but the shortlist; the projection is now
+  // `(relation_id, binary)` over the covering index, and the float blob is
+  // fetched by PK for the shortlisted ids only.
+  let rows: Array<{ relation_id: string; binary: Uint8Array | null }>;
+  try {
+    rows = db
+      .prepare(
+        `SELECT relation_id, binary
+         FROM triple_vectors
+         WHERE scope_id = ? AND embedder_id = ? AND dim = ?`,
+      )
+      .all<{ relation_id: string; binary: Uint8Array | null }>(scopeId, embedderId, dim);
+  } catch {
+    return [];
+  }
+  if (rows.length === 0) return [];
+
+  const shortlist: Array<{ relationId: string; distance: number }> = [];
   for (const row of rows) {
+    if (typeof row.relation_id !== "string" || row.relation_id.length === 0) continue;
     const binary = decodeBinary(row.binary);
     if (!binary) continue;
-    shortlist.push({ row, distance: hammingDistance(queryBinary, binary) });
+    shortlist.push({ relationId: row.relation_id, distance: hammingDistance(queryBinary, binary) });
   }
   if (shortlist.length === 0) return [];
   shortlist.sort((a, b) =>
     a.distance === b.distance
-      ? compareIds(a.row.relation_id, b.row.relation_id)
+      ? compareIds(a.relationId, b.relationId)
       : a.distance - b.distance,
   );
   if (shortlist.length > shortlistK) shortlist.length = shortlistK;
+
+  // Stage 2: one indexed PK read per chunk returns metadata + exact vector.
+  //
+  // The predicate is the PRIMARY KEY alone (`relation_id IN (...)`): adding
+  // `scope_id` lets SQLite prefer the scope index and re-scan the
+  // `(scope, embedder, dim)` partition once per chunk instead of seeking the
+  // PK. Scope is re-checked in JS, so a cross-scope id can never leak.
+  const byRelationId = new Map<string, TripleVectorDbRow>();
+  for (let offset = 0; offset < shortlist.length; offset += IN_CHUNK_SIZE) {
+    const batch = shortlist
+      .slice(offset, offset + IN_CHUNK_SIZE)
+      .map((candidate) => candidate.relationId);
+    if (batch.length === 0) continue;
+    const placeholders = batch.map(() => "?").join(", ");
+    const fetched = db
+      .prepare(
+        `SELECT relation_id, scope_id, from_entity_id, to_entity_id, predicate, triple_text,
+                source_evidence_ids_json, float
+         FROM triple_vectors
+         WHERE relation_id IN (${placeholders})`,
+      )
+      .all<TripleVectorDbRow>(...batch);
+    for (const row of fetched) {
+      if (typeof row.relation_id !== "string") continue;
+      if (row.scope_id !== scopeId) continue;
+      byRelationId.set(row.relation_id, row);
+    }
+  }
 
   const visible = options.visibleEvidenceIds;
   const hits: TripleSearchHit[] = [];
   // Stage 2: exact cosine rescore of the shortlist only.
   for (const candidate of shortlist) {
-    const vector = decodeFloat(candidate.row.float);
+    const row = byRelationId.get(candidate.relationId);
+    if (!row) continue;
+    const vector = decodeFloat(row.float);
     if (!vector) continue;
     const score = cosineFloat32(queryVector, vector);
     if (!Number.isFinite(score) || score < minCosine) continue;
 
-    let sourceEvidenceIds = parseStringArray(candidate.row.source_evidence_ids_json);
+    let sourceEvidenceIds = parseStringArray(row.source_evidence_ids_json);
     if (visible) {
       sourceEvidenceIds = sourceEvidenceIds.filter((id) => visible.has(id));
       // Every supporting chunk is retracted / invisible: the claim itself is
@@ -257,11 +302,11 @@ export function searchTripleVectors(
     }
 
     hits.push({
-      relationId: candidate.row.relation_id,
-      fromEntityId: candidate.row.from_entity_id,
-      toEntityId: candidate.row.to_entity_id,
-      predicate: candidate.row.predicate,
-      tripleText: candidate.row.triple_text,
+      relationId: row.relation_id,
+      fromEntityId: row.from_entity_id,
+      toEntityId: row.to_entity_id,
+      predicate: row.predicate,
+      tripleText: row.triple_text,
       sourceEvidenceIds,
       score,
     });
@@ -300,41 +345,74 @@ export function searchEntityVectors(
   if (!tableExists(db, "entity_vectors")) return [];
 
   const dim = queryVector.length;
-  const rows = db
-    .prepare(
-      `SELECT entity_id, text_summary, binary, float
-       FROM entity_vectors
-       WHERE scope_id = ? AND embedder_id = ? AND dim = ?`,
-    )
-    .all<EntityVectorDbRow>(scopeId, embedderId, dim);
-  if (rows.length === 0) return [];
-
   const queryBinary = quantizeBinary(queryVector);
   const shortlistK = Math.max(SHORTLIST_FLOOR, topK * SHORTLIST_MULTIPLIER);
 
-  const shortlist: Array<{ row: EntityVectorDbRow; distance: number }> = [];
+  // Stage 1 (doc 21 §1.1): `(entity_id, binary)` only, so the per-row
+  // `float` blob never leaves its overflow pages unless the entity survives
+  // the Hamming shortlist.
+  let rows: Array<{ entity_id: string; binary: Uint8Array | null }>;
+  try {
+    rows = db
+      .prepare(
+        `SELECT entity_id, binary
+         FROM entity_vectors
+         WHERE scope_id = ? AND embedder_id = ? AND dim = ?`,
+      )
+      .all<{ entity_id: string; binary: Uint8Array | null }>(scopeId, embedderId, dim);
+  } catch {
+    return [];
+  }
+  if (rows.length === 0) return [];
+
+  const shortlist: Array<{ entityId: string; distance: number }> = [];
   for (const row of rows) {
+    if (typeof row.entity_id !== "string" || row.entity_id.length === 0) continue;
     const binary = decodeBinary(row.binary);
     if (!binary) continue;
-    shortlist.push({ row, distance: hammingDistance(queryBinary, binary) });
+    shortlist.push({ entityId: row.entity_id, distance: hammingDistance(queryBinary, binary) });
   }
   if (shortlist.length === 0) return [];
   shortlist.sort((a, b) =>
     a.distance === b.distance
-      ? compareIds(a.row.entity_id, b.row.entity_id)
+      ? compareIds(a.entityId, b.entityId)
       : a.distance - b.distance,
   );
   if (shortlist.length > shortlistK) shortlist.length = shortlistK;
 
+  // Stage 2: exact vector + summary for the shortlisted entities only. Again a
+  // pure PRIMARY KEY seek (`entity_id IN (...)`), with the scope re-checked in
+  // JS so a cross-scope id can never leak.
+  const byEntityId = new Map<string, EntityVectorDbRow>();
+  for (let offset = 0; offset < shortlist.length; offset += IN_CHUNK_SIZE) {
+    const batch = shortlist.slice(offset, offset + IN_CHUNK_SIZE).map((c) => c.entityId);
+    if (batch.length === 0) continue;
+    const placeholders = batch.map(() => "?").join(", ");
+    const fetched = db
+      .prepare(
+        `SELECT entity_id, scope_id, text_summary, float
+         FROM entity_vectors
+         WHERE entity_id IN (${placeholders})`,
+      )
+      .all<EntityVectorDbRow>(...batch);
+    for (const row of fetched) {
+      if (typeof row.entity_id !== "string") continue;
+      if (row.scope_id !== scopeId) continue;
+      byEntityId.set(row.entity_id, row);
+    }
+  }
+
   const hits: EntityVectorHit[] = [];
   for (const candidate of shortlist) {
-    const vector = decodeFloat(candidate.row.float);
+    const row = byEntityId.get(candidate.entityId);
+    if (!row) continue;
+    const vector = decodeFloat(row.float);
     if (!vector) continue;
     const score = cosineFloat32(queryVector, vector);
     if (!Number.isFinite(score) || score < minCosine) continue;
     hits.push({
-      entityId: candidate.row.entity_id,
-      textSummary: candidate.row.text_summary,
+      entityId: row.entity_id,
+      textSummary: row.text_summary,
       score,
     });
   }

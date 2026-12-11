@@ -228,6 +228,13 @@ CREATE TABLE IF NOT EXISTS beliefs (
 CREATE INDEX IF NOT EXISTS idx_beliefs_scope_claim ON beliefs(scope_id, claim_key);
 CREATE INDEX IF NOT EXISTS idx_beliefs_scope_status ON beliefs(scope_id, standing);
 CREATE INDEX IF NOT EXISTS idx_beliefs_scope_seq ON beliefs(scope_id, seq);
+-- Wave 4 (perf, doc 21 §1.2/§2.1): the per-assertion idempotency and supersede
+-- lookups read "the live rows of one claim key, in seq order". Without the
+-- trailing seq column SQLite materializes and sorts every matching row; with
+-- it the ORDER BY seq is answered by the index and the standing/expiry
+-- filters read only that claim's handful of rows instead of the whole scope.
+CREATE INDEX IF NOT EXISTS idx_beliefs_scope_claim_seq ON beliefs(scope_id, claim_key, seq);
+CREATE INDEX IF NOT EXISTS idx_beliefs_scope_normclaim_seq ON beliefs(scope_id, normalized_claim, seq);
 
 ${ftsTableDDL("belief_fts", true)}
 
@@ -242,6 +249,11 @@ CREATE TABLE IF NOT EXISTS derivations (
 );
 CREATE INDEX IF NOT EXISTS idx_derivations_parent ON derivations(parent_type, parent_id);
 CREATE INDEX IF NOT EXISTS idx_derivations_child ON derivations(child_id);
+-- Wave 4 (perf, doc 21 §1.2): every provenance/derivation walk of one scope
+-- filters (scope_id, parent_id) — the child-of-a-parent expansion the recall
+-- chain and the forget cascade both issue. The pre-existing index leads with
+-- parent_type, so a scope-partitioned probe could not seek. Purely additive.
+CREATE INDEX IF NOT EXISTS idx_derivations_scope_parent ON derivations(scope_id, parent_id);
 
 CREATE TABLE IF NOT EXISTS entities (
   id TEXT PRIMARY KEY,
@@ -267,6 +279,11 @@ CREATE TABLE IF NOT EXISTS entity_links (
 );
 CREATE INDEX IF NOT EXISTS idx_entity_links_subject ON entity_links(subject_type, subject_id);
 CREATE INDEX IF NOT EXISTS idx_entity_links_entity ON entity_links(entity_id);
+-- Wave 4 (perf, doc 21 §1.2): the visible-evidence corroboration read is
+-- "all links of these subjects inside this scope" (scope_id = ? AND
+-- subject_id IN (...)). The legacy (subject_type, subject_id) index cannot
+-- seek a scope-partitioned probe, so it scanned the whole table. Additive.
+CREATE INDEX IF NOT EXISTS idx_entity_links_scope_subject ON entity_links(scope_id, subject_id);
 -- Wave 33 (perf): the pre-33 index is (entity_id) alone, so a
 -- scope-partitioned probe — the orphan-entity check and every entity_links
 -- reader filtered by scope_id and entity_id — could not seek on its leading

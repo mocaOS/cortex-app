@@ -225,7 +225,7 @@ import {
   type DecisionModel,
   type DecisionPolicy,
 } from "./decision.ts";
-import type { Reranker } from "./reranker.ts";
+import type { RerankCallOptions, Reranker } from "./reranker.ts";
 import { openDatabase, type DatabaseHandle } from "./sqlite.ts";
 import { InMemoryVectorIndex } from "./vector-index.ts";
 import {
@@ -274,6 +274,7 @@ import {
   type PromoteAutoGraphResult,
   type RebuildResult,
   type RecallItem,
+  type RecallPhaseStats,
   type RecallRequest,
   type RecallResponse,
   type RelationEdge,
@@ -973,8 +974,26 @@ const COMMUNITY_CALIBRATED_DENSE_SHARE = 0.85;
 const COMMUNITY_CALIBRATED_RERANK_SHARE = 0.45;
 /** Bulk ingest embeds this many texts per `embedBatch()` call. */
 const BATCH_EMBED_CHUNK = 32;
-/** Decrypted-plaintext cache bound (entries); cleared wholesale past this. */
+/**
+ * Decrypted-plaintext cache bound (entries). The cache is a true insertion
+ * order LRU (doc 21 §1.2): a hit re-inserts the entry so the oldest *unused*
+ * rows are evicted, instead of the pre-Wave-4 `clear()` that dropped every
+ * cached plaintext the moment the cap was reached.
+ */
 const MAX_EVIDENCE_PLAINTEXT_CACHE = 20_000;
+/** Fraction of the plaintext cache evicted when the cap is reached. */
+const EVIDENCE_PLAINTEXT_EVICT_FRACTION = 0.1;
+/** Query-embedding LRU bound (doc 21 §1.2). */
+const MAX_QUERY_EMBEDDING_CACHE = 256;
+/** Rerank-score LRU bound (doc 21 §1.2). */
+const MAX_RERANK_SCORE_CACHE = 512;
+/**
+ * Bounded number of per-scope visibility / dictionary memos (doc 21 §1.2).
+ *
+ * One entry per recalled scope keeps a multi-tenant daemon's projection cache
+ * from growing without bound; the least recently memoized scope is dropped.
+ */
+const MAX_SCOPE_MEMO_ENTRIES = 32;
 
 /**
  * Wave 27 additive retrieval legs.
@@ -1958,6 +1977,41 @@ interface BeliefRow {
   metadata_json: string | null;
 }
 
+/**
+ * Lightweight visibility projections (doc 21 §1.2).
+ *
+ * `recallPipeline` only needs the columns below to decide visibility, score a
+ * candidate and cite it. The heavy payload columns — decrypted `content`, the
+ * `media_json` base64 blob, `metadata_json` and the signature — are loaded by
+ * PK for the handful of items a pass actually returns.
+ */
+type LightEvidenceRow = Omit<EvidenceRow, "content" | "media_json" | "metadata_json" | "signature">;
+type LightBeliefRow = Omit<BeliefRow, "content" | "metadata_json" | "signature">;
+
+/**
+ * Prototype shared by every lazily hydrated visibility row.
+ *
+ * The four heavy payload columns resolve through the row's own `__load()`
+ * (one PK read per id, per recall). Sharing one prototype keeps the per-row
+ * cost to a single `Object.assign` — defining four accessors on each of 68k
+ * rows would cost more than the reads it saves.
+ */
+const LAZY_VISIBILITY_ROW_PROTO: object = (() => {
+  const proto = Object.create(null) as Record<string, unknown>;
+  for (const column of ["content", "media_json", "metadata_json", "signature"]) {
+    Object.defineProperty(proto, column, {
+      enumerable: true,
+      configurable: true,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      get(this: { __load?: () => Record<string, any> }) {
+        const load = this.__load;
+        return load === undefined ? undefined : load()[column];
+      },
+    });
+  }
+  return proto;
+})();
+
 interface DerivationRow {
   child_id: string;
   parent_type: "evidence" | "belief";
@@ -2719,7 +2773,7 @@ function tombstoneSigningBody(record: TombstoneRecord): Record<string, unknown> 
 }
 
 function temporalEvidenceOk(
-  row: EvidenceRow,
+  row: Pick<EvidenceRow, "recorded_at" | "expired_at" | "valid_at">,
   asOfValid?: number,
   asOfRecorded?: number,
 ): boolean {
@@ -2741,7 +2795,7 @@ function temporalEvidenceOk(
 }
 
 function temporalBeliefOk(
-  row: BeliefRow,
+  row: Pick<BeliefRow, "recorded_at" | "expired_at" | "valid_at" | "invalid_at">,
   asOfValid?: number,
   asOfRecorded?: number,
 ): boolean {
@@ -2907,6 +2961,75 @@ export class CortexEngine {
    */
   private readonly evidencePlaintextCache = new Map<string, string>();
   /**
+   * Query-embedding LRU (doc 21 §1.2), keyed by `embedder.id + "\0" + text`.
+   *
+   * A recall issues the same query string across the router's fast and
+   * escalated passes, every sub-query re-read and the alias-expanded surface;
+   * without a cache each of those is a fresh embedder round-trip. Keyed by the
+   * embedder id so a re-keyed engine can never read a stale space. Cleared when
+   * the embedder id changes.
+   */
+  private readonly queryEmbeddingCache = new Map<string, Float32Array>();
+  private queryEmbeddingCacheEmbedderId: string | undefined;
+  /** Cumulative query-embedding cache counters (deltas feed `stats.phases`). */
+  private readonly queryEmbeddingStats = { hits: 0, misses: 0 };
+  /**
+   * Retrieval shape of the recall currently executing (doc 21 §1.2).
+   *
+   * Both memos are scoped by it: a vector or cross-encoder score cached for one
+   * request shape is only reused by a request that kept the same window,
+   * ablations, temporal clock and routing threshold. A memo is scoped, never
+   * invalidated by this value — the embedder id in the key already guards
+   * correctness of the vector itself.
+   */
+  private activeRecallSignature = "";
+  /**
+   * Rerank-score LRU (doc 21 §1.2), keyed by
+   * `reranker.id + "\0" + sha256(query) + "\0" + sha256(doc + quotes)`.
+   *
+   * A cross-encoder is a pure function of `(query, document)`, so scoring an
+   * unchanged pair twice is pure latency. The key carries the reranker id and
+   * the excerpt anchors the remote reads, so a different model or a different
+   * quote set can never reuse a score.
+   */
+  private readonly rerankScoreCache = new Map<string, number>();
+  /**
+   * Per-scope lightweight visibility snapshots (doc 21 §1.2).
+   *
+   * `recallPipeline` used to read every `evidence` / `beliefs` row of the
+   * scope — including `content`, `media_json`, `metadata_json` and `signature`
+   * — on every call. The snapshot projects only the columns the visibility
+   * filter, scoring and citations read, memoized against a cheap
+   * `(COUNT(*), MAX(seq), …)` watermark, a `PRAGMA data_version` cross-check
+   * (external writers) and a per-scope local write generation. Full rows are
+   * loaded by PK lazily, only for the items a pass actually returns.
+   */
+  private readonly evidenceVisibilityCache = new Map<
+    string,
+    { watermark: string; rows: LightEvidenceRow[] }
+  >();
+  private readonly beliefVisibilityCache = new Map<
+    string,
+    { watermark: string; rows: LightBeliefRow[] }
+  >();
+  /**
+   * Per-scope known-entity dictionary memo (doc 21 §1.2). Building it costs a
+   * bounded scan of `entities` + `entity_aliases`; recall asks for it several
+   * times per pass (query index, mention compile, ego-graph anchors), so it is
+   * cached against the same watermark machinery and invalidated by every path
+   * that can add or rewrite a name.
+   */
+  private readonly knownEntityCache = new Map<
+    string,
+    { watermark: string; value: { entities: KnownEntity[]; aliases: Map<string, string> } }
+  >();
+  /** Per-scope local write generation; part of every visibility watermark. */
+  private readonly scopeWriteGeneration = new Map<string, number>();
+  /** Monotonic write epoch: bumps on every engine mutation that can change a memo. */
+  private recallWriteEpoch = 0;
+  /** Cumulative AES-GCM decrypt time (deltas feed `stats.phases.decryptMs`). */
+  private decryptTotalMs = 0;
+  /**
    * Per-scope normalized-name dictionary for the retrieval-grade mention
    * compiler (Wave 33 §1.1).
    *
@@ -3008,9 +3131,14 @@ export class CortexEngine {
       embedder_id: string;
       dim: number;
       binary: Uint8Array;
-      int8: Uint8Array;
     }>(
-      `SELECT v.owner_id, v.owner_type, v.scope_id, v.embedder_id, v.dim, v.binary, v.int8
+      // Doc 21 §1.2: the `int8` mirror exists purely for the Int8-cosine
+      // fallback used when no exact vector can be resolved. Recall always
+      // resolves exact Float32 vectors from `vectors`, so decoding the mirror
+      // at startup allocated 268–537 MB of never-read `Int8Array` payload on
+      // the live corpus. Omitted; `vector-index.ts` decodes `int8` lazily when
+      // a caller supplies it explicitly.
+      `SELECT v.owner_id, v.owner_type, v.scope_id, v.embedder_id, v.dim, v.binary
          FROM vectors v
          LEFT JOIN evidence e ON e.id = v.owner_id AND v.owner_type = 'evidence'
          LEFT JOIN beliefs b ON b.id = v.owner_id AND v.owner_type = 'belief'
@@ -3026,8 +3154,338 @@ export class CortexEngine {
         embedderId: row.embedder_id,
         dim: row.dim,
         binary: bytesToUint32(row.binary),
-        int8: row.int8,
       });
+    }
+  }
+
+  // ---- scope visibility memoization (doc 21 §1.2) ----
+
+  /**
+   * Marks every memoized scope view stale after a write/forget/rebuild/import.
+   *
+   * The memo keys combine this epoch with a `(COUNT(*), MAX(seq), …)` watermark
+   * and `PRAGMA data_version` (which advances when *another* connection
+   * commits), so a same-connection write, an external daemon write and a
+   * value-level update are each caught by at least one component.
+   */
+  private noteScopeWrite(scopeId?: string): void {
+    if (typeof scopeId === "string" && scopeId.length > 0) {
+      this.scopeWriteGeneration.set(
+        scopeId,
+        (this.scopeWriteGeneration.get(scopeId) ?? 0) + 1,
+      );
+    }
+    this.recallWriteEpoch += 1;
+    this.pruneScopeWriteGenerations();
+  }
+
+  /** Keeps the per-scope generation map bounded to the live scope count. */
+  private pruneScopeWriteGenerations(): void {
+    while (this.scopeWriteGeneration.size > MAX_SCOPE_MEMO_ENTRIES * 8) {
+      const oldest = this.scopeWriteGeneration.keys().next().value;
+      if (oldest === undefined) break;
+      this.scopeWriteGeneration.delete(oldest);
+    }
+  }
+
+  /** Stores one memoized scope view under the bounded per-scope memo cap. */
+  private setBoundedScopeMemo<T>(cache: Map<string, T>, key: string, value: T): T {
+    cache.delete(key);
+    cache.set(key, value);
+    while (cache.size > MAX_SCOPE_MEMO_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+    return value;
+  }
+
+  /** `PRAGMA data_version` — advances when another connection commits. */
+  private dbDataVersion(): number {
+    try {
+      const row = this.writeGateway.get<{ data_version: number | bigint }>(
+        "PRAGMA data_version",
+      );
+      return Number(row?.data_version ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Cheap visibility watermark for one scope's evidence rows. */
+  private evidenceVisibilityWatermark(scopeId: string): string {
+    const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
+    let counts = "cold";
+    try {
+      const row = this.writeGateway.get<{
+        n: number;
+        max_seq: number | null;
+        active_n: number | null;
+        retracted_n: number | null;
+        expired_n: number | null;
+        valid_n: number | null;
+      }>(
+        `SELECT COUNT(*) AS n,
+                MAX(seq) AS max_seq,
+                SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_n,
+                SUM(CASE WHEN status = 'retracted' THEN 1 ELSE 0 END) AS retracted_n,
+                SUM(CASE WHEN expired_at IS NOT NULL THEN 1 ELSE 0 END) AS expired_n,
+                SUM(CASE WHEN valid_at IS NOT NULL THEN 1 ELSE 0 END) AS valid_n
+           FROM evidence WHERE scope_id = ?`,
+        [scopeId],
+      );
+      counts = [
+        row?.n ?? 0,
+        row?.max_seq ?? 0,
+        row?.active_n ?? 0,
+        row?.retracted_n ?? 0,
+        row?.expired_n ?? 0,
+        row?.valid_n ?? 0,
+      ].join(":");
+    } catch {
+      counts = "cold";
+    }
+    return `${this.recallWriteEpoch}:${local}:${this.dbDataVersion()}:${counts}`;
+  }
+
+  /** Cheap visibility watermark for one scope's belief rows. */
+  private beliefVisibilityWatermark(scopeId: string): string {
+    const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
+    let counts = "cold";
+    try {
+      const row = this.writeGateway.get<{
+        n: number;
+        max_seq: number | null;
+        retracted_n: number | null;
+        superseded_n: number | null;
+        contested_n: number | null;
+        accepted_n: number | null;
+        expired_n: number | null;
+        invalid_n: number | null;
+      }>(
+        `SELECT COUNT(*) AS n,
+                MAX(seq) AS max_seq,
+                SUM(CASE WHEN standing = 'retracted' THEN 1 ELSE 0 END) AS retracted_n,
+                SUM(CASE WHEN standing = 'superseded' THEN 1 ELSE 0 END) AS superseded_n,
+                SUM(CASE WHEN standing = 'contested' THEN 1 ELSE 0 END) AS contested_n,
+                SUM(CASE WHEN standing = 'accepted' THEN 1 ELSE 0 END) AS accepted_n,
+                SUM(CASE WHEN expired_at IS NOT NULL THEN 1 ELSE 0 END) AS expired_n,
+                SUM(CASE WHEN invalid_at IS NOT NULL THEN 1 ELSE 0 END) AS invalid_n
+           FROM beliefs WHERE scope_id = ?`,
+        [scopeId],
+      );
+      counts = [
+        row?.n ?? 0,
+        row?.max_seq ?? 0,
+        row?.retracted_n ?? 0,
+        row?.superseded_n ?? 0,
+        row?.contested_n ?? 0,
+        row?.accepted_n ?? 0,
+        row?.expired_n ?? 0,
+        row?.invalid_n ?? 0,
+      ].join(":");
+    } catch {
+      counts = "cold";
+    }
+    return `${this.recallWriteEpoch}:${local}:${this.dbDataVersion()}:${counts}`;
+  }
+
+  /**
+   * O(1)-ish dictionary watermark for `loadScopeKnownEntities()`.
+   *
+   * Two indexed `COUNT(*)`s plus the write epoch: the sums of `LENGTH(...)`
+   * this used to carry scanned every entity's `aliases_json` blob on *every*
+   * recall, which is exactly the O(N) read the memo exists to avoid. An
+   * in-place rename is covered by the write epoch (`upsertEntityNode`,
+   * `promoteAutoGraph`, `linkAcronymAliases` and enrichment all route through
+   * `invalidateScopeDictionary` / the epoch bump).
+   */
+  private knownEntityWatermark(scopeId: string): string {
+    const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
+    let counts = "cold";
+    try {
+      const row = this.writeGateway.get<{ entity_n: number | null; alias_n: number | null }>(
+        `SELECT (SELECT COUNT(*) FROM entities WHERE scope_id = ?) AS entity_n,
+                (SELECT COUNT(*) FROM entity_aliases WHERE scope_id = ?) AS alias_n`,
+        [scopeId, scopeId],
+      );
+      counts = [row?.entity_n ?? 0, row?.alias_n ?? 0].join(":");
+    } catch {
+      counts = "cold";
+    }
+    return `${this.recallWriteEpoch}:${local}:${this.dbDataVersion()}:${counts}`;
+  }
+
+  /** Memoized lightweight evidence visibility projection for one scope. */
+  private scopeEvidenceVisibilityRows(scopeId: string): LightEvidenceRow[] {
+    const watermark = this.evidenceVisibilityWatermark(scopeId);
+    const cached = this.evidenceVisibilityCache.get(scopeId);
+    if (cached && cached.watermark === watermark) return cached.rows;
+    let rows: LightEvidenceRow[];
+    try {
+      rows = this.writeGateway.all<LightEvidenceRow>(
+        `SELECT id, scope_id, content_hash, source_uri, source_class, recorded_by, asserted_by,
+                retrieved_at, valid_at, recorded_at, expired_at, status, integrity, embedder_id,
+                dim, crypto_shred, key_id, seq
+           FROM evidence WHERE scope_id = ?`,
+        [scopeId],
+      );
+    } catch {
+      // A database that predates one projection column still recalls: fall
+      // back to the FULL row shape rather than to an empty visibility map.
+      // `materializeEvidenceVisibilityRow()` detects the own `content` column
+      // and hands the full row straight through — assigning it onto the
+      // getter-only lazy prototype would throw on the heavy accessors.
+      try {
+        rows = this.writeGateway.all<EvidenceRow>(
+          "SELECT * FROM evidence WHERE scope_id = ?",
+          [scopeId],
+        ) as unknown as LightEvidenceRow[];
+      } catch {
+        rows = [];
+      }
+    }
+    this.setBoundedScopeMemo(this.evidenceVisibilityCache, scopeId, { watermark, rows });
+    return rows;
+  }
+
+  /** Memoized lightweight belief visibility projection for one scope. */
+  private scopeBeliefVisibilityRows(scopeId: string): LightBeliefRow[] {
+    const watermark = this.beliefVisibilityWatermark(scopeId);
+    const cached = this.beliefVisibilityCache.get(scopeId);
+    if (cached && cached.watermark === watermark) return cached.rows;
+    let rows: LightBeliefRow[];
+    try {
+      rows = this.writeGateway.all<LightBeliefRow>(
+        `SELECT id, scope_id, kind, claim_key, content_hash, normalized_content,
+                normalized_claim, integrity, standing, author_principal_id, owner_principal_id,
+                builder_model, builder_endpoint, valid_at, invalid_at, recorded_at, expired_at,
+                superseded_by, supersedes_belief_id, payload_hash, seq
+           FROM beliefs WHERE scope_id = ?`,
+        [scopeId],
+      );
+    } catch {
+      try {
+        rows = this.writeGateway.all<BeliefRow>("SELECT * FROM beliefs WHERE scope_id = ?", [
+          scopeId,
+        ]) as unknown as LightBeliefRow[];
+      } catch {
+        rows = [];
+      }
+    }
+    this.setBoundedScopeMemo(this.beliefVisibilityCache, scopeId, { watermark, rows });
+    return rows;
+  }
+
+  /**
+   * Wraps a lightweight visibility row in the full row shape with the heavy
+   * payload columns loaded by PK *on first access*.
+   *
+   * Every existing call site (`readEvidenceText`, `candidateContent`,
+   * `evidenceFromRow`, integrity/source checks, the item builder) keeps reading
+   * `EvidenceRow` fields unchanged; only the rows a pass actually touches pay
+   * the full-row read, and the per-recall `fullRows` map keeps it to one read
+   * per id.
+   */
+  private materializeEvidenceVisibilityRow(light: LightEvidenceRow): EvidenceRow {
+    // Legacy fallback (`SELECT *`): the row already carries every heavy column,
+    // so hand it straight through. Mutating it onto the getter-only lazy
+    // prototype would throw on the accessor-only columns.
+    if (Object.prototype.hasOwnProperty.call(light, "content")) {
+      return light as unknown as EvidenceRow;
+    }
+    const row = Object.create(LAZY_VISIBILITY_ROW_PROTO) as EvidenceRow & {
+      __load(): EvidenceRow;
+    };
+    Object.assign(row, light);
+    // The closure caches the full row on first read, so a per-recall map would
+    // only duplicate it.
+    let full: EvidenceRow | undefined;
+    Object.defineProperty(row, "__load", {
+      enumerable: false,
+      configurable: true,
+      writable: true,
+      value: (): EvidenceRow => {
+        if (full !== undefined) return full;
+        full =
+          this.writeGateway.get<EvidenceRow>("SELECT * FROM evidence WHERE id = ?", [light.id]) ??
+          ({
+            ...light,
+            content: null,
+            media_json: null,
+            metadata_json: null,
+            signature: "",
+          } as EvidenceRow);
+        return full;
+      },
+    });
+    return row;
+  }
+
+  /** Belief counterpart of {@link materializeEvidenceVisibilityRow}. */
+  private materializeBeliefVisibilityRow(light: LightBeliefRow): BeliefRow {
+    if (Object.prototype.hasOwnProperty.call(light, "content")) {
+      return light as unknown as BeliefRow;
+    }
+    const row = Object.create(LAZY_VISIBILITY_ROW_PROTO) as BeliefRow & {
+      __load(): BeliefRow;
+    };
+    Object.assign(row, light);
+    let full: BeliefRow | undefined;
+    Object.defineProperty(row, "__load", {
+      enumerable: false,
+      configurable: true,
+      writable: true,
+      value: (): BeliefRow => {
+        if (full !== undefined) return full;
+        full =
+          this.writeGateway.get<BeliefRow>("SELECT * FROM beliefs WHERE id = ?", [light.id]) ??
+          ({ ...light, content: "", metadata_json: null, signature: "" } as BeliefRow);
+        return full;
+      },
+    });
+    return row;
+  }
+
+  /**
+   * Stable signature of one recall request's retrieval shape (doc 21 §1.2).
+   *
+   * The query-embedding and rerank-score memos are scoped by it, so a memo
+   * populated by one retrieval configuration is never reused by a request that
+   * changed its window size, token budget, ablation set, temporal clock or
+   * routing threshold. A repeated *identical* request keeps its signature and
+   * therefore its hits; the two passes of one routed recall (fast + escalated)
+   * share the same `request` object and therefore the same signature, which is
+   * what lets the escalated pass reuse the fast pass's embeddings and scores.
+   */
+  private recallRequestSignature(request: RecallRequest & { scopeId: string }): string {
+    try {
+      return sha256Hex(
+        canonicalize({
+          scopeId: request.scopeId,
+          k: request.k ?? null,
+          maxTokens: request.maxTokens ?? null,
+          minStanding: request.minStanding ?? null,
+          includeHistory: request.includeHistory ?? null,
+          asOfValid: request.asOfValid ?? null,
+          asOfRecorded: request.asOfRecorded ?? null,
+          embedderId: request.embedderId ?? null,
+          minRelevance: request.minRelevance ?? null,
+          rerank: request.rerank ?? null,
+          recognitionMemory: request.recognitionMemory ?? null,
+          useDecomposer: request.useDecomposer ?? null,
+          fullContent: request.fullContent ?? null,
+          useRecognitionFilter: request.useRecognitionFilter ?? null,
+          ablation: request.ablation ?? null,
+          routerTau: request.routerTau ?? null,
+          evidenceBudget: request.evidenceBudget ?? null,
+          conformalAlpha: request.conformalAlpha ?? null,
+          dedupCosineThreshold: request.dedupCosineThreshold ?? null,
+        }),
+      ).slice(0, 32);
+    } catch {
+      // A request shape that cannot be canonicalised simply gets no scope.
+      return "";
     }
   }
 
@@ -3171,6 +3629,7 @@ export class CortexEngine {
         });
       }
     });
+    this.noteScopeWrite(scopeId);
     // Wave 33 §1.1: a scope edit can change the curated ontology the mention
     // dictionary is built from, so drop the cached copy.
     this.invalidateScopeDictionary(scopeId);
@@ -3434,10 +3893,36 @@ export class CortexEngine {
    * `embedQuery` is symmetric and the raw query is embedded unchanged.
    */
   private async embedQueryOne(text: string): Promise<Float32Array> {
-    if (typeof this.embedder.embedQuery === "function") {
-      return this.embedder.embedQuery(text);
+    // Doc 21 §1.2: a 256-entry query-embedding LRU keyed by
+    // `embedder.id + "\0" + text`. The router's fast and escalated passes, the
+    // alias-expanded surface and every sub-query re-read embed the same string;
+    // the cache turns all but the first into a map lookup. A different embedder
+    // id (re-keyed engine) can never read the old space: the map is dropped.
+    if (this.queryEmbeddingCacheEmbedderId !== this.embedder.id) {
+      this.queryEmbeddingCache.clear();
+      this.queryEmbeddingCacheEmbedderId = this.embedder.id;
     }
-    return this.embedOne(text);
+    const key = `${this.embedder.id}\u0000${this.activeRecallSignature}\u0000${text}`;
+    const cached = this.queryEmbeddingCache.get(key);
+    if (cached !== undefined) {
+      // Refresh insertion order so eviction drops the least recently used key.
+      this.queryEmbeddingCache.delete(key);
+      this.queryEmbeddingCache.set(key, cached);
+      this.queryEmbeddingStats.hits += 1;
+      return new Float32Array(cached);
+    }
+    const vector =
+      typeof this.embedder.embedQuery === "function"
+        ? await this.embedder.embedQuery(text)
+        : await this.embedOne(text);
+    this.queryEmbeddingStats.misses += 1;
+    this.queryEmbeddingCache.set(key, vector);
+    while (this.queryEmbeddingCache.size > MAX_QUERY_EMBEDDING_CACHE) {
+      const oldest = this.queryEmbeddingCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.queryEmbeddingCache.delete(oldest);
+    }
+    return new Float32Array(vector);
   }
 
   private async embedEvidenceVector(
@@ -3505,6 +3990,23 @@ export class CortexEngine {
    * silently drops roughly half of the promoted entities after enrichment.
    */
   private loadScopeKnownEntities(
+    scopeId: string,
+    fastEvidenceOnly = false,
+  ): { entities: KnownEntity[]; aliases: Map<string, string> } {
+    // Doc 21 §1.2: memoized per `(scope, fastEvidenceOnly)` against a cheap
+    // dictionary watermark plus the write epoch. The same dictionary is read
+    // several times per recall (query index, mention compile, ego anchors) and
+    // was rebuilt from `entities` + `entity_aliases` each time.
+    const key = `${scopeId}\u0000${fastEvidenceOnly ? "fast" : "full"}`;
+    const watermark = this.knownEntityWatermark(scopeId);
+    const cached = this.knownEntityCache.get(key);
+    if (cached && cached.watermark === watermark) return cached.value;
+    const value = this.computeScopeKnownEntities(scopeId, fastEvidenceOnly);
+    this.setBoundedScopeMemo(this.knownEntityCache, key, { watermark, value });
+    return value;
+  }
+
+  private computeScopeKnownEntities(
     scopeId: string,
     fastEvidenceOnly = false,
   ): { entities: KnownEntity[]; aliases: Map<string, string> } {
@@ -3677,6 +4179,12 @@ export class CortexEngine {
   /** Drops one scope's cached dictionary after a mutation that can change it. */
   private invalidateScopeDictionary(scopeId: string): void {
     this.scopeDictionaryCache.delete(scopeId);
+    // Doc 21 §1.2: the curated entity/alias dictionary the recall legs read is
+    // memoized against the same write epoch, so a name mutation must drop it.
+    // Both variants are keyed `<scopeId>\u0000fast|full`.
+    this.knownEntityCache.delete(`${scopeId}\u0000fast`);
+    this.knownEntityCache.delete(`${scopeId}\u0000full`);
+    this.noteScopeWrite(scopeId);
   }
 
   /**
@@ -3889,6 +4397,7 @@ export class CortexEngine {
   async recordEvidence(input: EvidenceInput, signer: PrincipalKeypair): Promise<EvidenceRecord> {
     this.tokenDocFreqCache.clear();
     this.evidencePlaintextCache.clear();
+    this.noteScopeWrite(input.scopeId);
     const principal = this.requirePrincipal(signer);
     const scope = this.requireScope(input.scopeId);
     const content = String(input.content ?? "");
@@ -4068,6 +4577,7 @@ export class CortexEngine {
   ): Promise<EvidenceBatchResult> {
     this.tokenDocFreqCache.clear();
     this.evidencePlaintextCache.clear();
+    this.noteScopeWrite();
     const principal = this.requirePrincipal(signer);
     const result: EvidenceBatchResult = { records: [], blocked: [], duplicates: [], embedBatches: 0 };
 
@@ -4415,8 +4925,14 @@ export class CortexEngine {
     seq: number,
     createdAt: number,
   ): void {
+    // Doc 21 §2.1: tokenising the whole document is pure waste when no watch
+    // exists — the common case on a corpus that never configured one. Check
+    // the (indexed) watch list first; a scope with zero active watches stops
+    // before `tokenSet(content)`.
+    const watches = this.activeWatches(scopeId);
+    if (watches.length === 0) return;
     const contentTokens = tokenSet(content);
-    for (const watch of this.activeWatches(scopeId)) {
+    for (const watch of watches) {
       const watchTokens = tokenSet(watch.query);
       if (watchTokens.size > 0 && !intersects(watchTokens, contentTokens)) continue;
       this.writeGateway.insertWatchEvent({
@@ -4486,6 +5002,10 @@ export class CortexEngine {
   }
 
   private activeBeliefsByClaim(scopeId: string, claimKey: string): BeliefRecord[] {
+    // Doc 21 §2.1: seek `idx_beliefs_scope_claim_seq (scope_id, claim_key, seq)`,
+    // so both the row set and the `ORDER BY seq` come from the index. The
+    // standing/expiry predicates are applied to this claim's rows only — the
+    // scope's other beliefs are never scanned.
     return this.writeGateway
       .all<BeliefRow>(
         `SELECT * FROM beliefs
@@ -4509,15 +5029,32 @@ export class CortexEngine {
   private activeBeliefsByNormalizedClaim(scopeId: string, claimKey: string): BeliefRecord[] {
     const normalized = normalizeValueText(claimKey);
     if (normalized.length === 0) return [];
-    return this.writeGateway
-      .all<BeliefRow>(
-        `SELECT * FROM beliefs
-         WHERE scope_id = ? AND (claim_key = ? OR normalized_claim = ?)
-           AND standing NOT IN ('retracted','superseded')
-           AND expired_at IS NULL
-         ORDER BY seq`,
-        [scopeId, claimKey, normalized],
-      )
+    // Doc 21 §2.1: the legacy `claim_key = ? OR normalized_claim = ?` is a
+    // disjunction of two different index prefixes, so SQLite could only scan
+    // every belief of the scope and sort the matches. Two indexed arms — the
+    // exact-key arm on `idx_beliefs_scope_claim_seq` and the normalized arm on
+    // `idx_beliefs_scope_normclaim_seq` — merged and deduped by id, then sorted
+    // by `seq ASC`, answer the same set without touching another claim's rows.
+    const sql = `SELECT * FROM beliefs
+                  WHERE scope_id = ? AND %%COLUMN%% = ?
+                    AND standing NOT IN ('retracted','superseded')
+                    AND expired_at IS NULL
+                  ORDER BY seq`;
+    const merged = new Map<string, BeliefRow>();
+    for (const row of this.writeGateway.all<BeliefRow>(
+      sql.replace("%%COLUMN%%", "claim_key"),
+      [scopeId, claimKey],
+    )) {
+      merged.set(row.id, row);
+    }
+    for (const row of this.writeGateway.all<BeliefRow>(
+      sql.replace("%%COLUMN%%", "normalized_claim"),
+      [scopeId, normalized],
+    )) {
+      merged.set(row.id, row);
+    }
+    return [...merged.values()]
+      .sort((a, b) => a.seq - b.seq)
       .map((row) => this.beliefFromRow(row));
   }
 
@@ -5145,6 +5682,9 @@ export class CortexEngine {
     signer: PrincipalKeypair,
     vector: Float32Array | undefined,
   ): BeliefRecord {
+    // Doc 21 §1.2: this is the single belief write funnel of the engine, so the
+    // visibility/known-entity memos are invalidated here exactly once per write.
+    this.noteScopeWrite(prepared.scope.id);
     if (prepared.idempotentTarget) {
       return this.commitIdempotentBelief(prepared, prepared.idempotentTarget, signer);
     }
@@ -5453,6 +5993,7 @@ export class CortexEngine {
   ): Promise<BeliefBatchResult> {
     this.tokenDocFreqCache.clear();
     this.evidencePlaintextCache.clear();
+    this.noteScopeWrite();
     const principal = this.requirePrincipal(signer);
     const result: BeliefBatchResult = { beliefs: [], failed: [], embedBatches: 0 };
 
@@ -5608,6 +6149,7 @@ export class CortexEngine {
       throw new CortexError("approval.hash_mismatch", "approval is not bound to this payload");
     }
     const now = this.nowFn();
+    this.noteScopeWrite(belief.scopeId);
     const auditHash = this.writeGateway.transaction(() => {
       this.writeGateway.updateBelief(beliefId, { standing: "accepted" });
       const entry = this.writeGateway.appendAudit(curatorSigner, {
@@ -5698,6 +6240,7 @@ export class CortexEngine {
    * importing replicas so deletion follows every shared copy.
    */
   private cascadeUnsupportedBeliefs(scopeId: string, now: number): string[] {
+    this.noteScopeWrite(scopeId);
     const retracted: string[] = [];
     const retract = new Set<string>();
     const rows = () =>
@@ -5753,6 +6296,7 @@ export class CortexEngine {
   forget(input: ForgetInput, signer: PrincipalKeypair): ForgetResult {
     this.tokenDocFreqCache.clear();
     this.evidencePlaintextCache.clear();
+    this.noteScopeWrite(input.scopeId);
     this.requirePrincipal(signer);
     if (!input.evidenceId && !input.beliefId && !input.value) {
       throw new CortexError("forget.no_target", "evidenceId, beliefId or value is required");
@@ -5979,6 +6523,7 @@ export class CortexEngine {
   ): SupersedeEvidenceResult {
     this.tokenDocFreqCache.clear();
     this.evidencePlaintextCache.clear();
+    this.noteScopeWrite(input.scopeId);
     this.requirePrincipal(signer);
     if (!input.evidenceId) {
       throw new CortexError("supersede.no_target", "evidenceId is required");
@@ -6134,6 +6679,7 @@ export class CortexEngine {
   async rebuildFromEvidence(scopeId?: string, signer?: PrincipalKeypair): Promise<RebuildResult> {
     this.tokenDocFreqCache.clear();
     this.evidencePlaintextCache.clear();
+    this.noteScopeWrite(scopeId);
     const scopes = scopeId ? [this.requireScope(scopeId)] : this.listScopes();
     const auditSigner = signer ?? this.writeGateway.listPrincipals()[0];
     if (signer) this.requirePrincipal(signer);
@@ -6426,19 +6972,50 @@ export class CortexEngine {
     }
     const row = evidenceVisible.get(id);
     if (!row) return "";
-    const cachedPlaintext = row.content !== null ? row.content : this.evidencePlaintextCache.get(id);
-    const text =
-      cachedPlaintext !== undefined && cachedPlaintext !== null
-        ? cachedPlaintext
-        : (this.evidenceFromRow(row).content ?? "");
-    if (row.content === null && !this.evidencePlaintextCache.has(id)) {
-      if (this.evidencePlaintextCache.size >= MAX_EVIDENCE_PLAINTEXT_CACHE) {
-        this.evidencePlaintextCache.clear();
+    let text: string;
+    if (row.content !== null) {
+      text = row.content;
+    } else {
+      const cachedPlaintext = this.evidencePlaintextCache.get(id);
+      if (cachedPlaintext !== undefined) {
+        // True insertion-order LRU (doc 21 §1.2): a hit moves the entry to the
+        // tail, so the cap evicts the least recently *used* plaintext instead
+        // of the oldest *decrypted* one.
+        this.evidencePlaintextCache.delete(id);
+        this.evidencePlaintextCache.set(id, cachedPlaintext);
+        text = cachedPlaintext;
+      } else {
+        const decryptStartedAt = performance.now();
+        text = this.evidenceFromRow(row).content ?? "";
+        this.decryptTotalMs += performance.now() - decryptStartedAt;
+        if (this.evidencePlaintextCache.size >= MAX_EVIDENCE_PLAINTEXT_CACHE) {
+          this.evictEvidencePlaintextCache();
+        }
+        this.evidencePlaintextCache.set(id, text);
       }
-      this.evidencePlaintextCache.set(id, text);
     }
     if (cache) cache.set(id, text);
     return text;
+  }
+
+  /**
+   * Evicts only the oldest slice of the plaintext LRU when the cap is reached.
+   *
+   * The pre-Wave-4 behaviour cleared *every* cached plaintext at the cap, so
+   * the next recall after a bulk ingest re-decrypted the whole corpus. Evicting
+   * the oldest 10 % keeps the working set warm and bounds the memory.
+   */
+  private evictEvidencePlaintextCache(): void {
+    const evictCount = Math.max(
+      1,
+      Math.ceil(this.evidencePlaintextCache.size * EVIDENCE_PLAINTEXT_EVICT_FRACTION),
+    );
+    let removed = 0;
+    for (const key of this.evidencePlaintextCache.keys()) {
+      this.evidencePlaintextCache.delete(key);
+      removed += 1;
+      if (removed >= evictCount) break;
+    }
   }
 
   /**
@@ -9300,10 +9877,14 @@ export class CortexEngine {
                 .slice(0, MENTION_ACTIVATION_MAX_ENTITIES);
               if (unseenEntityIds.length > 0) {
                 const bridgeRows = this.enrichmentStore
-                  .listSubjectMentionsByEntity(scopeId, unseenEntityIds, [
-                    "primary",
-                    "explicit",
-                  ])
+                  .listSubjectMentionsByEntity(
+                    scopeId,
+                    unseenEntityIds,
+                    ["primary", "explicit"],
+                    // Doc 21 §1.2: the cap belongs in SQL, not in a JS slice
+                    // after materializing every mention row of every entity.
+                    Math.max(64, MENTION_ACTIVATION_MAX_EVIDENCE * 8),
+                  )
                   .filter(mentionVisible);
                 for (const row of bridgeRows) {
                   if (mentionBridgeEvidenceIds.length >= MENTION_ACTIVATION_MAX_EVIDENCE) {
@@ -9331,7 +9912,12 @@ export class CortexEngine {
         const entityIds = [...new Set([...bridgeEntityIds, ...matchedEntityIds])];
         if (entityIds.length > 0 && nodes.size < PPR_MAX_NODES) {
           const entityMentions = this.enrichmentStore
-            .listSubjectMentionsByEntity(scopeId, entityIds, ["primary", "explicit"])
+            .listSubjectMentionsByEntity(
+              scopeId,
+              entityIds,
+              ["primary", "explicit"],
+              Math.max(SUBJECT_MENTION_BRIDGE_ROW_LIMIT * 8, 256),
+            )
             .filter(mentionVisible)
             .slice(0, SUBJECT_MENTION_BRIDGE_ROW_LIMIT);
           mentionMatches(entityMentions, false);
@@ -9977,6 +10563,12 @@ export class CortexEngine {
             dim: this.embedder.dim,
             vector: queryVector,
             topK: 3,
+            // Doc 21 §1.2: `hydrateVectorIndex()` no longer loads the `int8`
+            // mirror, so a reopened engine has no Int8 fallback to score a
+            // shortlist with (it would score every hit 0 and the prescreen
+            // would read a real needle as "no dense signal"). Resolve the exact
+            // Float32 vectors like every other `vectorIndex.search` call site.
+            exactVectors: (candidates) => this.loadExactVectors(candidates),
           });
           const best = result.hits.reduce(
             (top, hit) => (Number.isFinite(hit.score) && hit.score > top ? hit.score : top),
@@ -10087,6 +10679,86 @@ export class CortexEngine {
       }
     }
     return scores;
+  }
+
+  /**
+   * One cross-encoder pass with a bounded `(reranker, query, document)` score
+   * cache (doc 21 §1.2).
+   *
+   * A cross-encoder is a pure function of `(query, document)`, and recall
+   * re-asks the same pairs constantly: the router's fast pass and its escalated
+   * pass over one window, a repeated identical query, and the alias-expanded
+   * surface that only differs on one document. Only the documents this call has
+   * never scored are sent to the remote `/rerank`; the cached and the fresh
+   * scores are merged by original document index.
+   *
+   * The key carries the reranker id and the per-document excerpt quotes the
+   * remote actually reads, so a different model or a different anchor set can
+   * never reuse a score. `counter.hits` counts the documents served from cache
+   * and feeds `stats.phases.rerankCacheHits`.
+   */
+  private async rerankWithScoreCache(
+    reranker: Reranker,
+    query: string,
+    documents: readonly string[],
+    quotes: ReadonlyArray<readonly string[] | undefined> | undefined,
+    counter: { hits: number },
+    signature = this.activeRecallSignature,
+  ): Promise<Array<{ index: number; score: number }>> {
+    const queryHash = sha256Hex(query).slice(0, 16);
+    const keys = documents.map((document, index) => {
+      const anchors = (quotes?.[index] ?? []).join("\u0001");
+      return [
+        reranker.id,
+        signature,
+        queryHash,
+        sha256Hex(`${document}\u0000${anchors}`).slice(0, 32),
+      ].join("\u0000");
+    });
+    const cachedScores = new Map<number, number>();
+    const missing: number[] = [];
+    for (let index = 0; index < keys.length; index += 1) {
+      const key = keys[index] as string;
+      const cached = this.rerankScoreCache.get(key);
+      if (cached === undefined) {
+        missing.push(index);
+        continue;
+      }
+      this.rerankScoreCache.delete(key);
+      this.rerankScoreCache.set(key, cached);
+      cachedScores.set(index, cached);
+      counter.hits += 1;
+    }
+    if (missing.length === 0) {
+      return [...cachedScores.entries()]
+        .map(([index, score]) => ({ index, score }))
+        .sort((a, b) => b.score - a.score || a.index - b.index);
+    }
+    const subset = missing.map((index) => documents[index] ?? "");
+    const options: RerankCallOptions | undefined =
+      quotes === undefined ? undefined : { quotes: missing.map((index) => quotes[index]) };
+    const fresh = await reranker.rerank(query, subset, undefined, options);
+    const rows: Array<{ index: number; score: number }> = [];
+    for (const row of fresh) {
+      const index = missing[row.index];
+      if (index === undefined) continue;
+      rows.push({ index, score: row.score });
+      const key = keys[index] as string;
+      this.rerankScoreCache.delete(key);
+      this.rerankScoreCache.set(key, row.score);
+      while (this.rerankScoreCache.size > MAX_RERANK_SCORE_CACHE) {
+        const oldest = this.rerankScoreCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.rerankScoreCache.delete(oldest);
+      }
+    }
+    // Cold cache: the remote's own row order is preserved byte-for-byte.
+    if (cachedScores.size === 0) return rows;
+    const merged = new Map<number, number>(cachedScores);
+    for (const row of rows) merged.set(row.index, row.score);
+    return [...merged.entries()]
+      .map(([index, score]) => ({ index, score }))
+      .sort((a, b) => b.score - a.score || a.index - b.index);
   }
 
   /** Exactly one cross-encoder pass over the merged, scope-diverse window. */
@@ -11171,14 +11843,36 @@ export class CortexEngine {
       matchedEntities: 0,
     };
 
+    // ---- recall phase timings (doc 21 §1.3) ----
+    //
+    // Every phase is measured with `performance.now()` and rounded to two
+    // decimals. The fields are additive on `RecallStats.phases`; `stats.rerankMs`
+    // keeps its historical meaning (the whole rerank block) while
+    // `phases.rerankHttpMs` (the cross-encoder call) and `phases.chainScoringMs`
+    // (hop-chain SQL + decrypts) separate the two costs inside it.
+    const phases: RecallPhaseStats = {};
+    const roundMs = (value: number): number => Math.round(Math.max(0, value) * 100) / 100;
+    // Scope of the query-embedding / rerank-score memos for this pass.
+    this.activeRecallSignature = this.recallRequestSignature(request);
+    const embedHitsAtStart = this.queryEmbeddingStats.hits;
+    const embedMissesAtStart = this.queryEmbeddingStats.misses;
+    const decryptAtStart = this.decryptTotalMs;
+    let embedElapsedMs = 0;
+    let rerankCacheHits = 0;
+
+    // ---- L0: visibility (memoized lightweight projection) ----
+    //
+    // Doc 21 §1.2: the projection omits `content`, `media_json`,
+    // `metadata_json` and `signature`; the maps are memoized per scope against
+    // the write epoch + watermark and the heavy columns are loaded by PK only
+    // for the items the pass returns.
+    const visibilityStartedAt = performance.now();
     const evidenceVisible = new Map<string, EvidenceRow>();
-    for (const row of this.writeGateway.all<EvidenceRow>("SELECT * FROM evidence WHERE scope_id = ?", [
-      scope.id,
-    ])) {
-      if (!includeHistory && row.status !== "active") continue;
-      if (!includeHistory && row.expired_at !== null) continue;
-      if (!temporalEvidenceOk(row, request.asOfValid, request.asOfRecorded)) continue;
-      evidenceVisible.set(row.id, row);
+    for (const light of this.scopeEvidenceVisibilityRows(scope.id)) {
+      if (!includeHistory && light.status !== "active") continue;
+      if (!includeHistory && light.expired_at !== null) continue;
+      if (!temporalEvidenceOk(light, request.asOfValid, request.asOfRecorded)) continue;
+      evidenceVisible.set(light.id, this.materializeEvidenceVisibilityRow(light));
     }
     const beliefsVisible = new Map<string, BeliefRow>();
     if (!fastEvidenceOnly) {
@@ -11191,22 +11885,26 @@ export class CortexEngine {
       // for `includeHistory`.
       const hasTemporalWindow =
         request.asOfValid !== undefined || request.asOfRecorded !== undefined;
-      for (const row of this.writeGateway.all<BeliefRow>("SELECT * FROM beliefs WHERE scope_id = ?", [
-        scope.id,
-      ])) {
+      for (const light of this.scopeBeliefVisibilityRows(scope.id)) {
         if (!includeHistory) {
-          if (row.standing === "retracted") continue;
-          if (row.standing === "superseded") {
+          if (light.standing === "retracted") continue;
+          if (light.standing === "superseded") {
             if (!hasTemporalWindow) continue;
-          } else if (row.expired_at !== null) {
+          } else if (light.expired_at !== null) {
             continue;
           }
         }
-        if (!this.standingAllowed(row.standing, request.minStanding)) continue;
-        if (!temporalBeliefOk(row, request.asOfValid, request.asOfRecorded)) continue;
-        beliefsVisible.set(row.id, row);
+        if (!this.standingAllowed(light.standing, request.minStanding)) continue;
+        if (!temporalBeliefOk(light, request.asOfValid, request.asOfRecorded)) continue;
+        beliefsVisible.set(light.id, this.materializeBeliefVisibilityRow(light));
       }
     }
+    phases.visibilityMs = roundMs(performance.now() - visibilityStartedAt);
+    // `dbMs` accumulates the SQL-bound phases of this pass (visibility +
+    // lexical + dense fallback + context + triple + proposition/eo-GPR SQL plus
+    // hop-chain SQL/decrypts), so an operator can see how much of the latency
+    // is the embedded store rather than model inference.
+    phases.dbMs = phases.visibilityMs;
 
     // With the default `cryptoShred: true` every `evidence.content` column is
     // NULL; plaintext lives encrypted and only `evidenceFromRow()` can decrypt
@@ -11234,6 +11932,7 @@ export class CortexEngine {
         ? this.idfTokenWeights(scope.id, tokens, evidenceVisible.size)
         : new Map<string, number>();
     const ftsRareEvidence: Array<{ id: string; type: "evidence"; score: number }> = [];
+    const ftsStartedAt = performance.now();
     if (tokens.length > 0) {
       // Wave 34 A2: German diacritic/compound foldings as extra FTS OR terms.
       // Pure and deterministic; returns `[]` for an English/no-umlaut query, so
@@ -11315,6 +12014,8 @@ export class CortexEngine {
       legFts.candidates =
         ftsEvidence.length + ftsBeliefs.length + claimKeyBeliefs.length + ftsRareEvidence.length;
     }
+    phases.ftsMs = roundMs(performance.now() - ftsStartedAt);
+    phases.dbMs = roundMs((phases.dbMs ?? 0) + phases.ftsMs);
 
     // Wave 27 request-level leg switches (declared above the lexical legs).
     const denseScores = new Map<string, number>();
@@ -11451,11 +12152,14 @@ export class CortexEngine {
       ftsEvidence.length === 0 &&
       ftsBeliefs.length === 0 &&
       ftsRareEvidence.length === 0;
+    const vectorStartedAt = performance.now();
     if (!request.embedderId || request.embedderId === this.embedder.id) {
       // The router's escalated pass reuses the fast pass's embedding: the query
       // string did not change, so a second `embedQueryOne()` HTTP round-trip
       // would be pure waste.
+      const embedStartedAt = performance.now();
       queryVector = pipeline.precomputedQueryVector ?? (await this.embedQueryOne(query));
+      embedElapsedMs += performance.now() - embedStartedAt;
       telemetry.queryVector = queryVector;
       for (const hit of collectDensePool(queryVector, "evidence", shortlistK)) {
         if (!evidenceVisible.has(hit.id)) continue;
@@ -11559,6 +12263,9 @@ export class CortexEngine {
       );
       legVector.candidates = vectorHits.length;
     }
+    phases.embedMs = roundMs(embedElapsedMs);
+    phases.vectorMs = roundMs(performance.now() - vectorStartedAt - embedElapsedMs);
+    phases.dbMs = roundMs((phases.dbMs ?? 0) + phases.vectorMs);
 
     // ---- Wave 35A-3: zero-call dense PRF centroid ----
     //
@@ -11685,6 +12392,7 @@ export class CortexEngine {
     // fusion as its own RRF leg, carrying the verbatim quotes that made it
     // relevant so the answer layer can highlight the source text.
     let propositionLifts: EvidencePropositionLift[] = [];
+    const propositionStartedAt = performance.now();
     if (
       !fastEvidenceOnly &&
       ablation.propositionLift !== false &&
@@ -11743,6 +12451,9 @@ export class CortexEngine {
         }
       }
     }
+    phases.propositionLiftMs = roundMs(performance.now() - propositionStartedAt);
+    phases.dbMs = roundMs((phases.dbMs ?? 0) + phases.propositionLiftMs);
+
     // Only evidence the direct legs did *not* already rank joins the lift leg
     // for an uncalibrated (Tier 0) embedder, so a single lexical belief never
     // double-counts an already-ranked passage. For a calibrated neural embedder
@@ -11775,6 +12486,7 @@ export class CortexEngine {
     // read or rewritten here.
     let contextFtsHits: ContextHit[] = [];
     let contextDenseHits: ContextHit[] = [];
+    const contextStartedAt = performance.now();
     if (!fastEvidenceOnly && ablation.contextualRetrieval !== false) {
       if (tokens.length > 0) {
         try {
@@ -11806,6 +12518,8 @@ export class CortexEngine {
         }
       }
     }
+    phases.contextMs = roundMs(performance.now() - contextStartedAt);
+    phases.dbMs = roundMs((phases.dbMs ?? 0) + phases.contextMs);
     const seedItems: Array<{ id: string; type: "evidence" | "belief" }> = [];
     const seedSeen = new Set<string>();
     /**
@@ -12067,6 +12781,7 @@ export class CortexEngine {
     const tripleEvidenceHits: Array<{ id: string; type: "evidence"; score: number }> = [];
     let triplesMatched = 0;
     let recognitionFilterKept: number | undefined;
+    const tripleStartedAt = performance.now();
     if (!fastEvidenceOnly && queryVector && ablation.tripleIndex !== false) {
       const qv = queryVector;
       try {
@@ -12159,6 +12874,8 @@ export class CortexEngine {
         // The triple leg is additive: a missing derived table loses nothing.
       }
     }
+    phases.tripleMs = roundMs(performance.now() - tripleStartedAt);
+    phases.dbMs = roundMs((phases.dbMs ?? 0) + phases.tripleMs);
 
     // ---- L6: LightRAG dual-level community summary index ----
     //
@@ -12393,6 +13110,7 @@ export class CortexEngine {
             : vectorHits,
         );
       }
+      const pprStartedAt = performance.now();
       const ego = this.buildEgoGraph(
         scope.id,
         seedItems,
@@ -12506,6 +13224,8 @@ export class CortexEngine {
         }
         legPpr.candidates = pprHits.length;
       }
+      phases.pprMs = roundMs(performance.now() - pprStartedAt);
+      phases.dbMs = roundMs((phases.dbMs ?? 0) + phases.pprMs);
     }
 
     // Round-2 compositional bridge chaining.
@@ -12810,6 +13530,7 @@ export class CortexEngine {
       }
     }
 
+    const fusionStartedAt = performance.now();
     const fused = new Map<string, FusedCandidate>();
     const addLeg = (
       hits: Array<{ id: string; type: "evidence" | "belief"; score: number }>,
@@ -13325,10 +14046,12 @@ export class CortexEngine {
                 ].slice(0, PPR_MAX_SEED_ENTITIES);
                 if (mentionEntityIds.length > 0) {
                   const bridgeMentions = this.enrichmentStore
-                    .listSubjectMentionsByEntity(scope.id, mentionEntityIds, [
-                      "primary",
-                      "explicit",
-                    ])
+                    .listSubjectMentionsByEntity(
+                      scope.id,
+                      mentionEntityIds,
+                      ["primary", "explicit"],
+                      Math.max(HEAVY_LINK_NEIGHBOR_LIMIT * 8, 128),
+                    )
                     .slice(0, HEAVY_LINK_NEIGHBOR_LIMIT * 2);
                   for (const mention of bridgeMentions) {
                     if (bridgeSeedIds.includes(mention.evidenceId)) continue;
@@ -13626,6 +14349,7 @@ export class CortexEngine {
                           scope.id,
                           [bridge.entityId],
                           ["primary", "explicit"],
+                          Math.max(GBR_MAX_EVIDENCE_PER_BRIDGE * 8, 32),
                         );
                       } catch {
                         rows = [];
@@ -14032,6 +14756,9 @@ export class CortexEngine {
                     scope.id,
                     seedEntityIds,
                     ["primary", "explicit"],
+                    // One bounded head of the deterministic mention order: the
+                    // propagation only needs a handful of passages per anchor.
+                    Math.max(RESIDUAL_HOP_MAX_SEED_ENTITIES * 8, 256),
                   )) {
                     if (!evidenceVisible.has(mention.evidenceId)) continue;
                     const list = entityToEvidence.get(mention.entityId) ?? [];
@@ -14442,6 +15169,7 @@ export class CortexEngine {
                   scope.id,
                   graphIds,
                   ["primary", "explicit"],
+                  Math.max(PPR_MAX_NODES * 4, 256),
                 );
                 for (const mention of mentionRows) {
                   addEvidence(mention.entityId, mention.evidenceId);
@@ -14783,6 +15511,7 @@ export class CortexEngine {
             denseCalibrated: true,
           })
         : new Map<string, number>();
+    phases.fusionMs = roundMs(performance.now() - fusionStartedAt);
     const candidates = [...fused.values()]
       .map((candidate) => {
         let factor = 1;
@@ -15123,12 +15852,32 @@ export class CortexEngine {
               ]
             : [];
         const subRerankQueries = rerankSubQueries.map((entry) => entry.query);
+        // Doc 21 §1.2: only `(query, document)` pairs this engine has never
+        // scored are sent to `/rerank`. The counter feeds
+        // `stats.phases.rerankCacheHits`; `phases.rerankHttpMs` measures the
+        // cross-encoder round-trip alone (chain scoring is timed separately).
+        const rerankHttpStartedAt = performance.now();
+        const rerankCacheCounter = { hits: 0 };
         const [primaryScored, ...subScoredList] = await Promise.all([
-          reranker.rerank(query, documents, undefined, rerankOpts),
+          this.rerankWithScoreCache(
+            reranker,
+            query,
+            documents,
+            rerankOpts.quotes,
+            rerankCacheCounter,
+          ),
           ...subRerankQueries.map((subQuery) =>
-            reranker.rerank(subQuery, documents, undefined, rerankOpts).catch(() => []),
+            this.rerankWithScoreCache(
+              reranker,
+              subQuery,
+              documents,
+              rerankOpts.quotes,
+              rerankCacheCounter,
+            ).catch(() => []),
           ),
         ]);
+        phases.rerankHttpMs = roundMs(performance.now() - rerankHttpStartedAt);
+        rerankCacheHits = rerankCacheCounter.hits;
         // Multi-hop sub-query cross-encoder max-pooling: a 2nd-hop bridge
         // passage often lacks the original question's surface terms, so scoring
         // the window in parallel against concrete IRCoT follow-up / sub-queries
@@ -15224,6 +15973,7 @@ export class CortexEngine {
         // gate keeps a crisp high-coverage single-hop lookup at zero extra
         // rerank calls.
         let chainsScored = 0;
+        const chainScoringStartedAt = performance.now();
         // A calibrated sub-query round-robin has already resolved the hops with
         // higher precision and zero extra `/rerank` cost, so Phase B's chain
         // pass (one more cross-encoder round-trip) is redundant there. Phase A
@@ -15418,10 +16168,12 @@ export class CortexEngine {
                 ].slice(0, PPR_MAX_SEED_ENTITIES);
                 if (mentionEntityIds.length > 0) {
                   const bridgeMentions = this.enrichmentStore
-                    .listSubjectMentionsByEntity(scope.id, mentionEntityIds, [
-                      "primary",
-                      "explicit",
-                    ])
+                    .listSubjectMentionsByEntity(
+                      scope.id,
+                      mentionEntityIds,
+                      ["primary", "explicit"],
+                      Math.max(SUBJECT_MENTION_BRIDGE_ROW_LIMIT * 8, 256),
+                    )
                     .filter(
                       (mention) => !fastEvidenceOnly || mention.entityId.startsWith("auto:"),
                     )
@@ -15702,6 +16454,8 @@ export class CortexEngine {
             }
           }
         }
+        phases.chainScoringMs = roundMs(performance.now() - chainScoringStartedAt);
+        phases.dbMs = roundMs((phases.dbMs ?? 0) + phases.chainScoringMs);
         telemetry.chainsScored = Math.max(telemetry.chainsScored, chainsScored);
 
         // ---- Tier B hybrid reranker stabiliser ----
@@ -18744,6 +19498,7 @@ export class CortexEngine {
       // 15k-char sessions returned one session and dropped nine. The packer
       // shares the budget fairly instead: short items stay 100 % verbatim and
       // long items keep a header plus query/quote-anchored windows.
+      const excerptStartedAt = performance.now();
       const packed = packRecallItems(builtItems, {
         query,
         k,
@@ -18751,6 +19506,7 @@ export class CortexEngine {
         quotesById,
         fullContent: request.fullContent === true || ablation.fairPacking === false,
       });
+      phases.excerptMs = roundMs(performance.now() - excerptStartedAt);
       items = packed.items;
       usedTokens = packed.usedTokens;
       excerptedItems = packed.excerptedCount;
@@ -18795,6 +19551,30 @@ export class CortexEngine {
           ...(recognitionFilterKept !== undefined ? { recognitionFilterKept } : {}),
           excerptedItems,
           usedTokens,
+          // Doc 21 §1.3: additive phase breakdown. Every timing field is a
+          // finite non-negative number of milliseconds rounded to 2 decimals,
+          // so a consumer can always render the breakdown; a leg that did not
+          // run reports `0`.
+          phases: {
+            visibilityMs: roundMs(phases.visibilityMs ?? 0),
+            embedMs: roundMs(phases.embedMs ?? embedElapsedMs),
+            ftsMs: roundMs(phases.ftsMs ?? 0),
+            vectorMs: roundMs(phases.vectorMs ?? 0),
+            contextMs: roundMs(phases.contextMs ?? 0),
+            tripleMs: roundMs(phases.tripleMs ?? 0),
+            pprMs: roundMs(phases.pprMs ?? 0),
+            propositionLiftMs: roundMs(phases.propositionLiftMs ?? 0),
+            fusionMs: roundMs(phases.fusionMs ?? 0),
+            rerankHttpMs: roundMs(phases.rerankHttpMs ?? 0),
+            chainScoringMs: roundMs(phases.chainScoringMs ?? 0),
+            excerptMs: roundMs(phases.excerptMs ?? 0),
+            decryptMs: roundMs(this.decryptTotalMs - decryptAtStart),
+            dbMs: roundMs(phases.dbMs ?? 0),
+            embedCacheHit:
+              this.queryEmbeddingStats.hits > embedHitsAtStart &&
+              this.queryEmbeddingStats.misses === embedMissesAtStart,
+            rerankCacheHits,
+          },
         },
         instruction: false,
       },
@@ -20067,6 +20847,7 @@ export class CortexEngine {
    */
   async reembedScope(scopeId: string, options: ReembedOptions = {}): Promise<ReembedProgress> {
     const scope = this.requireScope(scopeId);
+    this.noteScopeWrite(scope.id);
     return reembedScopeVectors({
       gateway: this.writeGateway,
       embedder: this.embedder,
@@ -20833,6 +21614,7 @@ export class CortexEngine {
   async importSyncBundle(bundle: SyncBundle, signer?: PrincipalKeypair): Promise<SyncImportResult> {
     this.tokenDocFreqCache.clear();
     this.evidencePlaintextCache.clear();
+    this.noteScopeWrite(bundle?.scopeId);
     if (!bundle || !bundle.scopeId) {
       throw new CortexError("sync.invalid_bundle", "bundle.scopeId is required");
     }

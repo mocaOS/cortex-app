@@ -73,17 +73,21 @@ interface ContextVectorRow {
   evidence_id: string;
   scope_id: string;
   context_text: string;
-  embedder_id: string | null;
-  dim: number | null;
-  binary: Uint8Array | null;
   float: Uint8Array | null;
 }
 
+/** Binary-code projection of one context row (stage 1 of the dense scan). */
+interface ContextBinaryRow {
+  evidence_id: string;
+  binary: Uint8Array | null;
+}
+
+/** SQLite's default is 999 bound variables; stay well under it. */
+const IN_CHUNK_SIZE = 200;
+
 interface DenseCandidate {
   evidenceId: string;
-  contextText: string;
   distance: number;
-  vector: Uint8Array;
 }
 
 function tableExists(db: DatabaseHandle, table: string): boolean {
@@ -235,57 +239,90 @@ export function searchEvidenceContextDense(
 
   if (!tableExists(db, "evidence_context")) return [];
 
-  let rows: ContextVectorRow[];
+  // ---- stage 1: binary Hamming shortlist over visible, in-scope rows ----
+  //
+  // Doc 21 §1.1: project only `(evidence_id, binary)` over the
+  // `(scope, embedder, dim)` partition. The 8 KiB `float` blob (and the
+  // `context_text`) of every in-scope row used to be read here just to be
+  // thrown away for all but the shortlist; now the blob is fetched by PK only
+  // for the candidates that survive the Hamming pass.
+  const queryBinary = quantizeBinary(queryVector);
+  const shortlistLimit = Math.max(topK * DENSE_SHORTLIST_FACTOR, DENSE_SHORTLIST_FLOOR);
+  let rows: ContextBinaryRow[];
   try {
     rows = db
       .prepare(
-        `SELECT evidence_id, scope_id, context_text, embedder_id, dim, binary, float
+        `SELECT evidence_id, binary
          FROM evidence_context
          WHERE scope_id = ? AND embedder_id = ? AND dim = ?
-           AND binary IS NOT NULL AND float IS NOT NULL`,
+           AND binary IS NOT NULL`,
       )
-      .all<ContextVectorRow>(scopeId, embedderId, queryVector.length);
+      .all<ContextBinaryRow>(scopeId, embedderId, queryVector.length);
   } catch {
     return [];
   }
 
-  // ---- stage 1: binary Hamming shortlist over visible, in-scope rows ----
-  const queryBinary = quantizeBinary(queryVector);
-  const shortlistLimit = Math.max(topK * DENSE_SHORTLIST_FACTOR, DENSE_SHORTLIST_FLOOR);
   const candidates: DenseCandidate[] = [];
   for (const row of rows) {
     if (!row) continue;
     if (typeof row.evidence_id !== "string" || row.evidence_id.length === 0) continue;
-    if (row.scope_id !== scopeId) continue;
-    if (row.embedder_id !== embedderId) continue;
-    if (row.dim !== queryVector.length) continue;
     if (!visible.has(row.evidence_id)) continue;
     const binary = row.binary;
-    const float = row.float;
-    if (!(binary instanceof Uint8Array) || !(float instanceof Uint8Array)) continue;
+    if (!(binary instanceof Uint8Array)) continue;
     candidates.push({
       evidenceId: row.evidence_id,
-      contextText: typeof row.context_text === "string" ? row.context_text : "",
       distance: hammingDistance(queryBinary, bytesToUint32(binary)),
-      vector: float,
     });
   }
   if (candidates.length === 0) return [];
   candidates.sort((a, b) =>
     a.distance === b.distance ? compareIds(a.evidenceId, b.evidenceId) : a.distance - b.distance,
   );
+  const shortlisted = candidates.slice(0, shortlistLimit);
 
   // ---- stage 2: exact Float32 cosine rescore of the shortlist ----
+  //
+  // One indexed PK read per 200 shortlisted ids returns exactly the columns
+  // the rescore needs (`context_text` for the hit, `float` for the cosine).
+  // The lookup is keyed on the PRIMARY KEY alone: adding `scope_id` to the
+  // WHERE clause lets the planner prefer the scope index and re-scan the
+  // partition per chunk instead of seeking. Scope is re-checked in JS instead,
+  // so a cross-scope id can never leak even if one was handed in.
+  const vectors = new Map<string, ContextVectorRow>();
+  for (let offset = 0; offset < shortlisted.length; offset += IN_CHUNK_SIZE) {
+    const batch = shortlisted
+      .slice(offset, offset + IN_CHUNK_SIZE)
+      .map((candidate) => candidate.evidenceId);
+    if (batch.length === 0) continue;
+    const placeholders = batch.map(() => "?").join(", ");
+    const fetched = db
+      .prepare(
+        `SELECT evidence_id, scope_id, context_text, float
+         FROM evidence_context
+         WHERE evidence_id IN (${placeholders})`,
+      )
+      .all<ContextVectorRow>(...batch);
+    for (const row of fetched) {
+      if (typeof row.evidence_id !== "string") continue;
+      if (row.scope_id !== scopeId) continue;
+      vectors.set(row.evidence_id, row);
+    }
+  }
+
   const hits: ContextHit[] = [];
-  for (const candidate of candidates.slice(0, shortlistLimit)) {
-    const cosine = cosineFloat32(queryVector, bytesToFloat32(candidate.vector));
+  for (const candidate of shortlisted) {
+    const row = vectors.get(candidate.evidenceId);
+    if (!row) continue;
+    const float = row.float;
+    if (!(float instanceof Uint8Array)) continue;
+    const cosine = cosineFloat32(queryVector, bytesToFloat32(float));
     if (!Number.isFinite(cosine)) continue;
     if (cosine < minCosine) continue;
     if (!visible.has(candidate.evidenceId)) continue;
     hits.push({
       evidenceId: candidate.evidenceId,
       score: cosine,
-      contextText: candidate.contextText,
+      contextText: typeof row.context_text === "string" ? row.context_text : "",
       source: "dense",
     });
   }
