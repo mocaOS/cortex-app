@@ -66,12 +66,7 @@ export interface StreamingV1ImportOptions extends V1ImportOptions {
   /** Resume from persisted `import_checkpoints` rows (default true). */
   resume?: boolean;
   /** Optional progress callback per batch/phase. */
-  onProgress?: (event: {
-    phase: string;
-    done: number;
-    total?: number;
-    skipped?: boolean;
-  }) => void;
+  onProgress?: (event: StreamingV1ImportProgressEvent) => void;
 }
 
 export interface StreamingV1ImportProgressEvent {
@@ -221,7 +216,7 @@ function checkEmbedderSafety(args: {
   const dimCompatible = manifestDim === undefined || manifestDim === engine.embedder.dim;
 
   const existing = engine.writeGateway.all<ScopeVectorRow>(
-    `SELECT DISTINCT embedder_id, dim FROM vectors WHERE scope_id = ? LIMIT 5`,
+    `SELECT DISTINCT embedder_id, dim FROM vectors WHERE scope_id = ?`,
     [scopeId],
   );
   const existingMismatch = existing.find(
@@ -444,7 +439,13 @@ async function recordStreamProvenance(
       sourceUri: `v1://${context.sourceName}/${name}.ndjson`,
       sourceClass: "v1_import",
       assertedBy: context.assertedBy,
-      metadata: { v1Stream: name, sha256: stat.sha256, bytes: stat.bytes, records: stat.records },
+      metadata: {
+        v1Stream: name,
+        fileName: `${name}.ndjson`,
+        sha256: stat.sha256,
+        bytes: stat.bytes,
+        records: stat.records,
+      },
     });
     sections.push(name);
   }
@@ -526,8 +527,16 @@ async function runEvidencePhase(
     // phases resolvable without re-reading documents or chunks.
     for (const record of [...result.records, ...result.duplicates]) {
       const raw = record.metadata?.[metaKey];
-      if (typeof raw === "string" && raw.length > 0) {
-        mappings.push({ v1Id: raw, v2Id: record.id });
+      if (typeof raw !== "string" || raw.length === 0) continue;
+      mappings.push({ v1Id: raw, v2Id: record.id });
+      if (phase === "chunks") {
+        // v1 exports sometimes reference chunks compositely (`<doc>#<chunk>`,
+        // the legacy importer's second `chunkEvidence` key). Persist that alias
+        // so provenance refs resolve without re-reading documents or chunks.
+        const documentId = record.metadata?.["documentId"];
+        if (typeof documentId === "string" && documentId.length > 0) {
+          mappings.push({ v1Id: `${documentId}#${raw}`, v2Id: record.id });
+        }
       }
     }
     context.engine.writeGateway.transaction(() => {
@@ -996,8 +1005,10 @@ export async function runStreamingV1Import(
   });
 
   // §2.3: incidence degrees are maintained incrementally by `insertRelation`;
-  // one authoritative rebuild at the end of the relations phase is enough.
-  if (summary.relationsCreated > 0) {
+  // one authoritative rebuild at the end of the relations phase is enough. It
+  // also runs on a resumed run that skipped the phase but whose scope already
+  // holds relations.
+  if (summary.relationsCreated > 0 || summary.relationships > 0) {
     engine.recomputeScopeDegrees(scopeId);
   }
 

@@ -21,7 +21,15 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { deflateRawSync } from "node:zlib";
@@ -717,6 +725,7 @@ describe("streaming import parity across ZIP (stored, deflated) and directory", 
         const metadata = row.metadata ?? {};
         expect(typeof metadata["records"]).toBe("number");
         expect(typeof metadata["bytes"]).toBe("number");
+        expect(metadata["fileName"]).toBe(`${String(metadata["v1Stream"])}.ndjson`);
         expect(String(metadata["sha256"])).toMatch(/^[0-9a-f]{64}$/);
         expect(row.sourceUri).toMatch(/^v1:\/\/.+\/[a-z_]+\.ndjson$/u);
       }
@@ -1087,4 +1096,215 @@ describe("scale and throughput sanity", () => {
       engine.close();
     }
   }, 60_000);
+});
+
+describe("zero partial writes and fail-closed manifests", () => {
+  test("malformed NDJSON fails before any evidence row is written", async () => {
+    const { engine, human, scopeId } = setup();
+    try {
+      const dir = tempDir();
+      const auditBefore = engine.verifyAuditChain().auditEntries;
+
+      // Scenario A: the FIRST section is malformed.
+      const firstSectionBad = join(dir, "malformed-documents.zip");
+      writeFileSync(
+        firstSectionBad,
+        buildZip([
+          { name: "manifest.json", data: manifest() },
+          {
+            name: "documents.ndjson",
+            data: `${JSON.stringify({ id: "doc_1", content: "Valid first document." })}\n{not valid json}\n`,
+          },
+          { name: "chunks.ndjson", data: ndjson([{ chunk: { id: "chunk_1", content: "Chunk text." }, document_id: "doc_1" }]) },
+        ]),
+      );
+      await expect(runStreamingV1Import(engine, firstSectionBad, scopeId, human)).rejects.toThrow(
+        /not valid JSON/,
+      );
+
+      // Scenario B: documents/chunks are valid, a LATER section is malformed —
+      // the streaming pre-flight must still fail before any write, including
+      // the compact stream-provenance evidence for the valid sections.
+      const laterSectionBad = join(dir, "malformed-entities.zip");
+      writeFileSync(
+        laterSectionBad,
+        buildZip([
+          { name: "manifest.json", data: manifest() },
+          { name: "documents.ndjson", data: ndjson([{ id: "doc_1", content: "Valid document." }]) },
+          {
+            name: "chunks.ndjson",
+            data: ndjson([{ chunk: { id: "chunk_1", content: "Valid chunk." }, document_id: "doc_1" }]),
+          },
+          { name: "entities.ndjson", data: `${JSON.stringify({ id: "ent_1", name: "Valid" })}\n{broken]\n` },
+        ]),
+      );
+      await expect(runStreamingV1Import(engine, laterSectionBad, scopeId, human)).rejects.toThrow(
+        /not valid JSON/,
+      );
+
+      // Fail BEFORE the first write: no stream provenance, no documents.
+      expect(engine.listEvidence(scopeId)).toHaveLength(0);
+      expect(engine.listBeliefs(scopeId, true)).toHaveLength(0);
+      expect(engine.verifyAuditChain().auditEntries).toBe(auditBefore);
+      expect(
+        engine.writeGateway.get(`SELECT name FROM sqlite_master WHERE name = 'import_checkpoints'`),
+      ).toBeFalsy();
+      expect(
+        engine.writeGateway.get(`SELECT name FROM sqlite_master WHERE name = 'import_v1_id_map'`),
+      ).toBeFalsy();
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("statV1Section is the pre-flight validator (malformed line, array form too)", async () => {
+    const dir = tempDir();
+    const root = writeDirectory(dir, [
+      { name: "manifest.json", data: manifest() },
+      { name: "documents.ndjson", data: `${JSON.stringify({ id: "doc_1" })}\n{oops}\n` },
+    ]);
+    await expect(statV1Section(root, "documents")).rejects.toThrow(/not valid JSON/u);
+
+    const rootArray = writeDirectory(tempDir(), [
+      { name: "manifest.json", data: manifest() },
+      { name: "documents.ndjson", data: '[{"id":"doc_1",},]' },
+    ]);
+    await expect(statV1Section(rootArray, "documents")).rejects.toThrow(/not valid JSON/u);
+  });
+
+  test("a whitespace-only manifest.json fails closed for ZIP and directory", async () => {
+    const dir = tempDir();
+    const zip = writeZip(dir, [
+      { name: "manifest.json", data: "  \n\t \n" },
+      { name: "documents.ndjson", data: ndjson([{ id: "doc_1", content: "Unreachable." }]) },
+    ]);
+    expect(() => readV1Manifest(zip)).toThrow("v1_import.missing_manifest");
+
+    const { engine, human, scopeId } = setup();
+    try {
+      const error = await runStreamingV1Import(engine, zip, scopeId, human).catch(
+        (reason: unknown) => reason,
+      );
+      expect((error as { code?: string }).code).toBe("v1_import.missing_manifest");
+      expect(engine.listEvidence(scopeId)).toHaveLength(0);
+    } finally {
+      engine.close();
+    }
+
+    const blankDir = writeDirectory(tempDir(), [
+      { name: "manifest.json", data: "\n" },
+      { name: "documents.ndjson", data: ndjson([{ id: "doc_1", content: "Unreachable." }]) },
+    ]);
+    expect(() => readV1Manifest(blankDir)).toThrow("v1_import.missing_manifest");
+  });
+});
+
+describe("archive file descriptors", () => {
+  function openDescriptorsFor(path: string): number {
+    let count = 0;
+    for (const fd of readdirSync("/proc/self/fd")) {
+      try {
+        if (readlinkSync(join("/proc/self/fd", fd)) === path) count += 1;
+      } catch {
+        // The directory entry can disappear between readdir and readlink.
+      }
+    }
+    return count;
+  }
+
+  async function settle(path: string, baseline: number): Promise<number> {
+    let open = openDescriptorsFor(path);
+    for (let attempt = 0; attempt < 20 && open !== baseline; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      open = openDescriptorsFor(path);
+    }
+    return open;
+  }
+
+  test("early break after row 5 of a deflated ZIP stream closes the fd", async () => {
+    if (!existsSync("/proc/self/fd")) return; // Linux-only probe
+    const dir = tempDir();
+    const rows: string[] = [];
+    for (let index = 0; index < 40; index += 1) {
+      rows.push(
+        JSON.stringify({ chunk: { id: `chunk_${index}`, content: `Chunk ${index} body.` }, document_id: "doc_1" }),
+      );
+    }
+    const zip = writeZip(dir, [
+      { name: "manifest.json", data: manifest() },
+      { name: "chunks.ndjson", data: `${rows.join("\n")}\n` },
+    ], { method: 8 });
+
+    // Establish the closed baseline after the manifest/stat passes.
+    readV1Manifest(zip);
+    await statV1Section(zip, "chunks");
+    const baseline = await settle(zip, 0);
+    expect(baseline).toBe(0);
+
+    const seen: number[] = [];
+    for await (const { index } of streamV1Section(zip, "chunks")) {
+      seen.push(index);
+      if (index >= 4) break;
+    }
+    expect(seen).toEqual([0, 1, 2, 3, 4]);
+    expect(await settle(zip, baseline)).toBe(baseline);
+
+    // The archive stays fully readable after the abandoned stream.
+    expect(await statV1Section(zip, "chunks")).toMatchObject({ records: 40 });
+  });
+});
+
+describe("composite provenance", () => {
+  test("docId#chunkId refs resolve to the chunk evidence", async () => {
+    const { engine, human, scopeId } = setup();
+    try {
+      const zip = writeZip(tempDir(), [
+        { name: "manifest.json", data: manifest() },
+        {
+          name: "documents.ndjson",
+          data: ndjson([{ id: "doc_1", content: "Composite provenance document body." }]),
+        },
+        {
+          name: "chunks.ndjson",
+          data: ndjson([
+            { chunk: { id: "chunk_1", content: "Composite provenance chunk body." }, document_id: "doc_1" },
+          ]),
+        },
+        {
+          name: "entities.ndjson",
+          data: ndjson([
+            {
+              id: "ent_composite",
+              name: "Composite Target",
+              description: "Resolved through a composite provenance ref.",
+              chunk_ids: ["doc_1#chunk_1"],
+            },
+          ]),
+        },
+      ]);
+
+      const summary = await runStreamingV1Import(engine, zip, scopeId, human);
+      expect(summary.entities).toBe(1);
+      expect(summary.beliefsCreated).toBe(1);
+
+      const chunkEvidence = engine
+        .listEvidence(scopeId)
+        .find((row) => row.metadata?.["v1ChunkId"] === "chunk_1");
+      expect(chunkEvidence).toBeDefined();
+      const belief = engine
+        .listBeliefs(scopeId)
+        .find((row) => row.claimKey === "entity:composite target");
+      expect(belief).toBeDefined();
+      const parents = engine.writeGateway
+        .all<{ parent_id: string }>(
+          `SELECT parent_id FROM derivations
+           WHERE scope_id = ? AND child_id = ? AND parent_type = 'evidence'`,
+          [scopeId, belief?.id ?? ""],
+        )
+        .map((row) => row.parent_id);
+      expect(parents).toContain(chunkEvidence?.id as string);
+    } finally {
+      engine.close();
+    }
+  });
 });

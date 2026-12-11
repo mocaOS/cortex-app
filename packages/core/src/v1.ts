@@ -431,11 +431,13 @@ export function readV1Library(sourcePath: string): V1Library {
 }
 
 export function zipEntries(sourcePath: string): ZipEntry[] {
-  return readZipDirectory(sourcePath).map((entry) =>
-    entry.name.endsWith("/")
-      ? { name: entry.name, data: new Uint8Array(0) }
-      : { name: entry.name, data: readEntryBytes(sourcePath, entry) },
-  );
+  const entries: ZipEntry[] = [];
+  for (const entry of readZipDirectory(sourcePath)) {
+    // Directory records carry no payload; the legacy reader never surfaced them.
+    if (entry.name.endsWith("/")) continue;
+    entries.push({ name: entry.name, data: readEntryBytes(sourcePath, entry) });
+  }
+  return entries;
 }
 
 // ---------------------------------------------------------------------------
@@ -501,7 +503,16 @@ function rawSectionStream(source: SectionSource): Readable {
   if (entry.method === 0) return bytes;
   if (entry.method === 8) {
     const inflate = createInflateRaw();
-    bytes.on("error", (error) => inflate.destroy(error));
+    // Early `break` / a thrown `onProgress` destroys the inflate stream only.
+    // Every terminal transition of `inflate` must also close the underlying
+    // `fs.ReadStream`, otherwise the archive's file descriptor leaks.
+    bytes.once("error", (error) => inflate.destroy(error));
+    inflate.once("error", () => {
+      if (!bytes.destroyed) bytes.destroy();
+    });
+    inflate.once("close", () => {
+      if (!bytes.destroyed) bytes.destroy();
+    });
     return bytes.pipe(inflate);
   }
   throw new Error(`readZip: unsupported compression method ${entry.method} for ${entry.name}`);
@@ -578,6 +589,12 @@ export function readV1Manifest(sourcePath: string): V1ManifestInfo {
       );
     }
     const manifestText = readFileSync(manifestPath, "utf8");
+    if (manifestText.trim().length === 0) {
+      throw new CortexError(
+        "v1_import.missing_manifest",
+        `v1.0 export directory ${sourcePath} has an empty manifest.json`,
+      );
+    }
     return {
       manifest: parseManifestObject(manifestText, manifestPath),
       availableStreams: availableDirectoryStreams(sourcePath),
@@ -598,6 +615,14 @@ export function readV1Manifest(sourcePath: string): V1ManifestInfo {
     );
   }
   const manifestText = Buffer.from(readEntryBytes(sourcePath, manifestEntry)).toString("utf8");
+  if (manifestText.trim().length === 0) {
+    // A truncated export must never bypass the fail-closed embedder check by
+    // presenting a present-but-blank manifest.
+    throw new CortexError(
+      "v1_import.missing_manifest",
+      `v1.0 ZIP export ${sourcePath} has an empty manifest.json`,
+    );
+  }
   return {
     manifest: parseManifestObject(manifestText, manifestEntry.name),
     availableStreams: availableZipStreams(entries),
@@ -620,15 +645,14 @@ async function* lineIterator(input: Readable): AsyncGenerator<string> {
   }
 }
 
-function parseRow(
+function parseJsonLine(
   line: string,
-  stripEmbeddings: boolean,
   sourceLabel: string,
   lineNumber: number,
-): Record<string, unknown> | undefined {
-  let parsed: unknown;
+  stripEmbeddings: boolean,
+): unknown {
   try {
-    parsed = stripEmbeddings ? JSON.parse(line, embeddingReviver) : JSON.parse(line);
+    return stripEmbeddings ? JSON.parse(line, embeddingReviver) : JSON.parse(line);
   } catch (error) {
     throw new Error(
       `readV1Section: ${sourceLabel} line ${lineNumber} is not valid JSON: ${
@@ -636,6 +660,15 @@ function parseRow(
       }`,
     );
   }
+}
+
+function parseRow(
+  line: string,
+  stripEmbeddings: boolean,
+  sourceLabel: string,
+  lineNumber: number,
+): Record<string, unknown> | undefined {
+  const parsed = parseJsonLine(line, sourceLabel, lineNumber, stripEmbeddings);
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
   return parsed as Record<string, unknown>;
 }
@@ -685,7 +718,7 @@ export async function* streamV1Section(
     }
   }
   if (mode === "array") {
-    const parsed = stripEmbeddings ? JSON.parse(buffered, embeddingReviver) : JSON.parse(buffered);
+    const parsed = parseJsonLine(buffered, label, 1, stripEmbeddings);
     if (!Array.isArray(parsed)) return;
     for (const entry of parsed) {
       if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
@@ -700,6 +733,11 @@ export async function* streamV1Section(
  *
  * Used by `--dry-run` (exact counts without materialising rows) and by the
  * compact stream-provenance evidence entry (`sha256`, `bytes`, `records`).
+ *
+ * It doubles as the streaming pre-flight validator: every non-empty NDJSON line
+ * (or the whole JSON-array document) is parsed with the embedding-stripping
+ * reviver, so a malformed archive throws from this pass BEFORE the importer
+ * writes a single evidence row — no partial import is ever observable.
  */
 export async function statV1Section(
   sourcePath: string,
@@ -710,9 +748,11 @@ export async function statV1Section(
   if (!source) {
     return { records: 0, bytes: 0, sha256: hash.digest("hex") };
   }
+  const label = source.kind === "file" ? source.path : `${source.path}!${source.entry.name}`;
   const decoder = new TextDecoder();
   let bytes = 0;
   let records = 0;
+  let lineNumber = 0;
   let mode: "unknown" | "lines" | "array" = "unknown";
   let carry = "";
   let arrayText = "";
@@ -738,12 +778,20 @@ export async function statV1Section(
     const parts = carry.split("\n");
     carry = parts.pop() ?? "";
     for (const part of parts) {
-      if (part.trim().length > 0) records += 1;
+      lineNumber += 1;
+      if (part.trim().length === 0) continue;
+      records += 1;
+      // Validate (and strip the unused embedding arrays) without keeping rows.
+      parseJsonLine(part, label, lineNumber, true);
     }
   }
-  if (mode === "lines" && carry.trim().length > 0) records += 1;
+  if (mode === "lines" && carry.trim().length > 0) {
+    lineNumber += 1;
+    records += 1;
+    parseJsonLine(carry, label, lineNumber, true);
+  }
   if (mode === "array" && arrayText.trim().length > 0) {
-    const parsed: unknown = JSON.parse(arrayText);
+    const parsed = parseJsonLine(arrayText, label, 1, true);
     records = Array.isArray(parsed) ? parsed.length : 0;
   }
   return { records, bytes, sha256: hash.digest("hex") };
