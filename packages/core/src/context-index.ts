@@ -71,6 +71,7 @@ interface ContextFtsRow {
 
 interface ContextVectorRow {
   evidence_id: string;
+  scope_id: string;
   context_text: string;
   float: Uint8Array | null;
 }
@@ -283,6 +284,10 @@ export function searchEvidenceContextDense(
   //
   // One indexed PK read per 200 shortlisted ids returns exactly the columns
   // the rescore needs (`context_text` for the hit, `float` for the cosine).
+  // The lookup is keyed on the PRIMARY KEY alone: adding `scope_id` to the
+  // WHERE clause lets the planner prefer the scope index and re-scan the
+  // partition per chunk instead of seeking. Scope is re-checked in JS instead,
+  // so a cross-scope id can never leak even if one was handed in.
   const vectors = new Map<string, ContextVectorRow>();
   for (let offset = 0; offset < shortlisted.length; offset += IN_CHUNK_SIZE) {
     const batch = shortlisted
@@ -292,13 +297,14 @@ export function searchEvidenceContextDense(
     const placeholders = batch.map(() => "?").join(", ");
     const fetched = db
       .prepare(
-        `SELECT evidence_id, context_text, float
+        `SELECT evidence_id, scope_id, context_text, float
          FROM evidence_context
-         WHERE scope_id = ? AND evidence_id IN (${placeholders})`,
+         WHERE evidence_id IN (${placeholders})`,
       )
-      .all<ContextVectorRow>(scopeId, ...batch);
+      .all<ContextVectorRow>(...batch);
     for (const row of fetched) {
       if (typeof row.evidence_id !== "string") continue;
+      if (row.scope_id !== scopeId) continue;
       vectors.set(row.evidence_id, row);
     }
   }

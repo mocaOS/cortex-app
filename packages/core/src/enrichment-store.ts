@@ -292,9 +292,10 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
       float BLOB NOT NULL,
       updated_at INTEGER NOT NULL
     );
+    -- No separate idx_triple_vectors_scan: relation_id is the PRIMARY KEY, so
+    -- the existing (scope_id, embedder_id, dim) index already seeks the
+    -- partition and supplies the id; a fourth column would duplicate it.
     CREATE INDEX IF NOT EXISTS idx_triple_vectors_scope ON triple_vectors(scope_id, embedder_id, dim);
-    CREATE INDEX IF NOT EXISTS idx_triple_vectors_scan
-      ON triple_vectors(scope_id, embedder_id, dim, relation_id);
 
     CREATE TABLE IF NOT EXISTS synonym_edges (
       scope_id TEXT NOT NULL,

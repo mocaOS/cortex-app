@@ -3291,37 +3291,25 @@ export class CortexEngine {
   }
 
   /**
-   * Cheap dictionary watermark for `loadScopeKnownEntities()`.
+   * O(1)-ish dictionary watermark for `loadScopeKnownEntities()`.
    *
-   * Counts plus the summed row lengths catch an insert, a delete and (almost
-   * every) in-place rename without decoding a single `aliases_json` blob.
+   * Two indexed `COUNT(*)`s plus the write epoch: the sums of `LENGTH(...)`
+   * this used to carry scanned every entity's `aliases_json` blob on *every*
+   * recall, which is exactly the O(N) read the memo exists to avoid. An
+   * in-place rename is covered by the write epoch (`upsertEntityNode`,
+   * `promoteAutoGraph`, `linkAcronymAliases` and enrichment all route through
+   * `invalidateScopeDictionary` / the epoch bump).
    */
   private knownEntityWatermark(scopeId: string): string {
     const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
     let counts = "cold";
     try {
-      const row = this.writeGateway.get<{
-        entity_n: number | null;
-        entity_len: number | null;
-        alias_n: number | null;
-        alias_len: number | null;
-      }>(
+      const row = this.writeGateway.get<{ entity_n: number | null; alias_n: number | null }>(
         `SELECT (SELECT COUNT(*) FROM entities WHERE scope_id = ?) AS entity_n,
-                (SELECT COALESCE(SUM(LENGTH(id) + LENGTH(name) + LENGTH(normalized_name)
-                                    + LENGTH(COALESCE(kind, ''))
-                                    + LENGTH(COALESCE(aliases_json, ''))), 0)
-                   FROM entities WHERE scope_id = ?) AS entity_len,
-                (SELECT COUNT(*) FROM entity_aliases WHERE scope_id = ?) AS alias_n,
-                (SELECT COALESCE(SUM(LENGTH(normalized_alias) + LENGTH(entity_id)), 0)
-                   FROM entity_aliases WHERE scope_id = ?) AS alias_len`,
-        [scopeId, scopeId, scopeId, scopeId],
+                (SELECT COUNT(*) FROM entity_aliases WHERE scope_id = ?) AS alias_n`,
+        [scopeId, scopeId],
       );
-      counts = [
-        row?.entity_n ?? 0,
-        row?.entity_len ?? 0,
-        row?.alias_n ?? 0,
-        row?.alias_len ?? 0,
-      ].join(":");
+      counts = [row?.entity_n ?? 0, row?.alias_n ?? 0].join(":");
     } catch {
       counts = "cold";
     }
@@ -3344,12 +3332,15 @@ export class CortexEngine {
       );
     } catch {
       // A database that predates one projection column still recalls: fall
-      // back to the full row shape rather than to an empty visibility map.
+      // back to the FULL row shape rather than to an empty visibility map.
+      // `materializeEvidenceVisibilityRow()` detects the own `content` column
+      // and hands the full row straight through — assigning it onto the
+      // getter-only lazy prototype would throw on the heavy accessors.
       try {
-        rows = this.writeGateway.all<LightEvidenceRow>(
+        rows = this.writeGateway.all<EvidenceRow>(
           "SELECT * FROM evidence WHERE scope_id = ?",
           [scopeId],
-        );
+        ) as unknown as LightEvidenceRow[];
       } catch {
         rows = [];
       }
@@ -3375,9 +3366,9 @@ export class CortexEngine {
       );
     } catch {
       try {
-        rows = this.writeGateway.all<LightBeliefRow>("SELECT * FROM beliefs WHERE scope_id = ?", [
+        rows = this.writeGateway.all<BeliefRow>("SELECT * FROM beliefs WHERE scope_id = ?", [
           scopeId,
-        ]);
+        ]) as unknown as LightBeliefRow[];
       } catch {
         rows = [];
       }
@@ -3396,14 +3387,19 @@ export class CortexEngine {
    * the full-row read, and the per-recall `fullRows` map keeps it to one read
    * per id.
    */
-  private materializeEvidenceVisibilityRow(
-    light: LightEvidenceRow,
-    fullRows: Map<string, EvidenceRow>,
-  ): EvidenceRow {
+  private materializeEvidenceVisibilityRow(light: LightEvidenceRow): EvidenceRow {
+    // Legacy fallback (`SELECT *`): the row already carries every heavy column,
+    // so hand it straight through. Mutating it onto the getter-only lazy
+    // prototype would throw on the accessor-only columns.
+    if (Object.prototype.hasOwnProperty.call(light, "content")) {
+      return light as unknown as EvidenceRow;
+    }
     const row = Object.create(LAZY_VISIBILITY_ROW_PROTO) as EvidenceRow & {
       __load(): EvidenceRow;
     };
     Object.assign(row, light);
+    // The closure caches the full row on first read, so a per-recall map would
+    // only duplicate it.
     let full: EvidenceRow | undefined;
     Object.defineProperty(row, "__load", {
       enumerable: false,
@@ -3420,7 +3416,6 @@ export class CortexEngine {
             metadata_json: null,
             signature: "",
           } as EvidenceRow);
-        fullRows.set(light.id, full);
         return full;
       },
     });
@@ -3428,10 +3423,10 @@ export class CortexEngine {
   }
 
   /** Belief counterpart of {@link materializeEvidenceVisibilityRow}. */
-  private materializeBeliefVisibilityRow(
-    light: LightBeliefRow,
-    fullRows: Map<string, BeliefRow>,
-  ): BeliefRow {
+  private materializeBeliefVisibilityRow(light: LightBeliefRow): BeliefRow {
+    if (Object.prototype.hasOwnProperty.call(light, "content")) {
+      return light as unknown as BeliefRow;
+    }
     const row = Object.create(LAZY_VISIBILITY_ROW_PROTO) as BeliefRow & {
       __load(): BeliefRow;
     };
@@ -3446,7 +3441,6 @@ export class CortexEngine {
         full =
           this.writeGateway.get<BeliefRow>("SELECT * FROM beliefs WHERE id = ?", [light.id]) ??
           ({ ...light, content: "", metadata_json: null, signature: "" } as BeliefRow);
-        fullRows.set(light.id, full);
         return full;
       },
     });
@@ -10569,6 +10563,12 @@ export class CortexEngine {
             dim: this.embedder.dim,
             vector: queryVector,
             topK: 3,
+            // Doc 21 §1.2: `hydrateVectorIndex()` no longer loads the `int8`
+            // mirror, so a reopened engine has no Int8 fallback to score a
+            // shortlist with (it would score every hit 0 and the prescreen
+            // would read a real needle as "no dense signal"). Resolve the exact
+            // Float32 vectors like every other `vectorIndex.search` call site.
+            exactVectors: (candidates) => this.loadExactVectors(candidates),
           });
           const best = result.hits.reduce(
             (top, hit) => (Number.isFinite(hit.score) && hit.score > top ? hit.score : top),
@@ -11868,12 +11868,11 @@ export class CortexEngine {
     // for the items the pass returns.
     const visibilityStartedAt = performance.now();
     const evidenceVisible = new Map<string, EvidenceRow>();
-    const evidenceFullRows = new Map<string, EvidenceRow>();
     for (const light of this.scopeEvidenceVisibilityRows(scope.id)) {
       if (!includeHistory && light.status !== "active") continue;
       if (!includeHistory && light.expired_at !== null) continue;
       if (!temporalEvidenceOk(light, request.asOfValid, request.asOfRecorded)) continue;
-      evidenceVisible.set(light.id, this.materializeEvidenceVisibilityRow(light, evidenceFullRows));
+      evidenceVisible.set(light.id, this.materializeEvidenceVisibilityRow(light));
     }
     const beliefsVisible = new Map<string, BeliefRow>();
     if (!fastEvidenceOnly) {
@@ -11886,7 +11885,6 @@ export class CortexEngine {
       // for `includeHistory`.
       const hasTemporalWindow =
         request.asOfValid !== undefined || request.asOfRecorded !== undefined;
-      const beliefFullRows = new Map<string, BeliefRow>();
       for (const light of this.scopeBeliefVisibilityRows(scope.id)) {
         if (!includeHistory) {
           if (light.standing === "retracted") continue;
@@ -11898,7 +11896,7 @@ export class CortexEngine {
         }
         if (!this.standingAllowed(light.standing, request.minStanding)) continue;
         if (!temporalBeliefOk(light, request.asOfValid, request.asOfRecorded)) continue;
-        beliefsVisible.set(light.id, this.materializeBeliefVisibilityRow(light, beliefFullRows));
+        beliefsVisible.set(light.id, this.materializeBeliefVisibilityRow(light));
       }
     }
     phases.visibilityMs = roundMs(performance.now() - visibilityStartedAt);

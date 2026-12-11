@@ -110,6 +110,8 @@ const SHORTLIST_MULTIPLIER = 8;
 
 interface TripleVectorDbRow {
   relation_id: string;
+  /** Present on the stage-2 PK fetch; re-checked so no cross-scope id leaks. */
+  scope_id?: string;
   from_entity_id: string;
   to_entity_id: string;
   predicate: string;
@@ -122,6 +124,8 @@ interface TripleVectorDbRow {
 
 interface EntityVectorDbRow {
   entity_id: string;
+  /** Present on the stage-2 PK fetch; re-checked so no cross-scope id leaks. */
+  scope_id?: string;
   text_summary: string;
   /** Stage-1 projection only; absent on the stage-2 metadata fetch. */
   binary?: Uint8Array | null;
@@ -251,6 +255,11 @@ export function searchTripleVectors(
   if (shortlist.length > shortlistK) shortlist.length = shortlistK;
 
   // Stage 2: one indexed PK read per chunk returns metadata + exact vector.
+  //
+  // The predicate is the PRIMARY KEY alone (`relation_id IN (...)`): adding
+  // `scope_id` lets SQLite prefer the scope index and re-scan the
+  // `(scope, embedder, dim)` partition once per chunk instead of seeking the
+  // PK. Scope is re-checked in JS, so a cross-scope id can never leak.
   const byRelationId = new Map<string, TripleVectorDbRow>();
   for (let offset = 0; offset < shortlist.length; offset += IN_CHUNK_SIZE) {
     const batch = shortlist
@@ -260,14 +269,15 @@ export function searchTripleVectors(
     const placeholders = batch.map(() => "?").join(", ");
     const fetched = db
       .prepare(
-        `SELECT relation_id, from_entity_id, to_entity_id, predicate, triple_text,
+        `SELECT relation_id, scope_id, from_entity_id, to_entity_id, predicate, triple_text,
                 source_evidence_ids_json, float
          FROM triple_vectors
-         WHERE scope_id = ? AND relation_id IN (${placeholders})`,
+         WHERE relation_id IN (${placeholders})`,
       )
-      .all<TripleVectorDbRow>(scopeId, ...batch);
+      .all<TripleVectorDbRow>(...batch);
     for (const row of fetched) {
       if (typeof row.relation_id !== "string") continue;
+      if (row.scope_id !== scopeId) continue;
       byRelationId.set(row.relation_id, row);
     }
   }
@@ -370,7 +380,9 @@ export function searchEntityVectors(
   );
   if (shortlist.length > shortlistK) shortlist.length = shortlistK;
 
-  // Stage 2: exact vector + summary for the shortlisted entities only.
+  // Stage 2: exact vector + summary for the shortlisted entities only. Again a
+  // pure PRIMARY KEY seek (`entity_id IN (...)`), with the scope re-checked in
+  // JS so a cross-scope id can never leak.
   const byEntityId = new Map<string, EntityVectorDbRow>();
   for (let offset = 0; offset < shortlist.length; offset += IN_CHUNK_SIZE) {
     const batch = shortlist.slice(offset, offset + IN_CHUNK_SIZE).map((c) => c.entityId);
@@ -378,13 +390,14 @@ export function searchEntityVectors(
     const placeholders = batch.map(() => "?").join(", ");
     const fetched = db
       .prepare(
-        `SELECT entity_id, text_summary, float
+        `SELECT entity_id, scope_id, text_summary, float
          FROM entity_vectors
-         WHERE scope_id = ? AND entity_id IN (${placeholders})`,
+         WHERE entity_id IN (${placeholders})`,
       )
-      .all<EntityVectorDbRow>(scopeId, ...batch);
+      .all<EntityVectorDbRow>(...batch);
     for (const row of fetched) {
       if (typeof row.entity_id !== "string") continue;
+      if (row.scope_id !== scopeId) continue;
       byEntityId.set(row.entity_id, row);
     }
   }

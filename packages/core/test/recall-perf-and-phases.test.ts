@@ -32,7 +32,8 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
@@ -198,14 +199,19 @@ function countingReranker(): CountingReranker {
 // 1 — covering indexes & query plans
 // ---------------------------------------------------------------------------
 
-/** The six additive indexes of doc 21 §1.1/§1.2. */
+/**
+ * The additive indexes of doc 21 §1.1/§1.2.
+ *
+ * `triple_vectors` needs no scan index of its own: `relation_id` is the
+ * PRIMARY KEY, so `idx_triple_vectors_scope (scope_id, embedder_id, dim)`
+ * already seeks the partition and supplies the id.
+ */
 const NEW_INDEXES = [
   "idx_entity_links_scope_subject",
   "idx_derivations_scope_parent",
   "idx_beliefs_scope_claim_seq",
   "idx_beliefs_scope_normclaim_seq",
   "idx_evidence_context_scan",
-  "idx_triple_vectors_scan",
   "idx_entity_vectors_scan",
   "idx_traversal_traces_beyond",
 ] as const;
@@ -256,6 +262,46 @@ const HOT_STATEMENTS: ReadonlyArray<{
   },
 ];
 
+/**
+ * Stage-2 statements of the two-stage dense scans (doc 21 §1.1), mirrored from
+ * the implementation. Each one must be a PRIMARY KEY seek: adding `scope_id`
+ * to the WHERE clause lets the planner prefer the scope index and re-scan the
+ * whole partition once per 200-id chunk.
+ */
+const STAGE_TWO_STATEMENTS: ReadonlyArray<{
+  name: string;
+  sql: string;
+  params: string[];
+  pkIndex: string;
+  scopeIndex: string;
+}> = [
+  {
+    name: "evidence_context stage 2 (context_text + float by PK)",
+    sql: `SELECT evidence_id, scope_id, context_text, float
+           FROM evidence_context WHERE evidence_id IN (?, ?)`,
+    params: ["ev_ctx_0", "ev_ctx_1"],
+    pkIndex: "sqlite_autoindex_evidence_context_1",
+    scopeIndex: "idx_evidence_context_scan",
+  },
+  {
+    name: "triple_vectors stage 2 (metadata + float by PK)",
+    sql: `SELECT relation_id, scope_id, from_entity_id, to_entity_id, predicate, triple_text,
+                 source_evidence_ids_json, float
+           FROM triple_vectors WHERE relation_id IN (?, ?)`,
+    params: ["rel_0", "rel_1"],
+    pkIndex: "sqlite_autoindex_triple_vectors_1",
+    scopeIndex: "idx_triple_vectors_scope",
+  },
+  {
+    name: "entity_vectors stage 2 (summary + float by PK)",
+    sql: `SELECT entity_id, scope_id, text_summary, float
+           FROM entity_vectors WHERE entity_id IN (?, ?)`,
+    params: ["ent_0", "ent_1"],
+    pkIndex: "sqlite_autoindex_entity_vectors_1",
+    scopeIndex: "idx_entity_vectors_scan",
+  },
+];
+
 describe("W4-P1 covering indexes (doc 21 §1.1/§1.2)", () => {
   test("a fresh engine creates every additive index and the trace column", () => {
     const { engine } = setup();
@@ -290,6 +336,27 @@ describe("W4-P1 covering indexes (doc 21 §1.1/§1.2)", () => {
         expect(plan).not.toContain("SCAN entity_links");
         expect(plan).not.toContain("SCAN derivations");
         expect(plan).not.toContain("SCAN traversal_traces");
+      }
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("every stage-2 dense fetch plans an instant PRIMARY KEY seek", () => {
+    const { engine } = setup();
+    try {
+      for (const statement of STAGE_TWO_STATEMENTS) {
+        const plan = queryPlan(engine.db, statement.sql, statement.params).join("\n");
+        expect({ name: statement.name, plan }).toEqual({
+          name: statement.name,
+          plan: expect.stringContaining(statement.pkIndex),
+        });
+        // The scope index would mean one partition re-scan per id chunk.
+        expect({ name: statement.name, plan }).toEqual({
+          name: statement.name,
+          plan: expect.not.stringContaining(statement.scopeIndex),
+        });
+        expect(plan).toContain("SEARCH");
       }
     } finally {
       engine.close();
@@ -402,13 +469,11 @@ describe("W4-P1 indexed belief lookups (doc 21 §2.1)", () => {
 
       const helper = engine as unknown as BeliefLookupEngine;
       const exact = helper.activeBeliefsByClaim(scopeId, "payments.vendor#sla");
+      // The exact arm sees both dotted assertions and neither of the other
+      // claim shapes; the forgotten row is gone.
+      expect(exact.map((row) => row.id)).toEqual([dotted.id]);
       expect(exact.map((row) => row.id)).not.toContain(retracted.id);
-      expect(exact.map((row) => row.id)).toEqual(
-        exact.map((row) => row.id).slice().sort((a, b) => (a === b ? 0 : a < b ? -1 : 1)).length ===
-          0
-          ? []
-          : exact.map((row) => row.id),
-      );
+      expect(exact.map((row) => row.id)).not.toContain(spaced.id);
       // `seq` order is ascending: the older belief first.
       const seqs = exact.map((row) => row.seq);
       expect([...seqs].sort((a, b) => a - b)).toEqual(seqs);
@@ -686,6 +751,47 @@ describe("W4-P1 visibility memo (doc 21 §1.2)", () => {
     }
   });
 
+  test("a legacy database without a projection column falls back without throwing", async () => {
+    const { engine, human, scopeId } = setup();
+    try {
+      const parent = await engine.recordEvidence(
+        {
+          scopeId,
+          content: "ECHO-VECTOR-4 ledger entry for the quarterly settlement.",
+          sourceClass: "test",
+          assertedBy: human.principalId,
+        },
+        human,
+      );
+      const belief = await engine.assertBelief(
+        {
+          scopeId,
+          kind: "fact",
+          claimKey: "echo.vector#settlement",
+          content: "ECHO-VECTOR-4 settles on the fourteenth day.",
+          derivedFrom: [parent.id],
+        },
+        human,
+      );
+      const warm = await engine.recall({ scopeId, query: "ECHO-VECTOR-4 settlement" });
+      expect(warm.items.map((item) => item.id)).toContain(parent.id);
+
+      // Pre-Wave-4 database: the projection column is missing, so the
+      // lightweight read throws and the engine must fall back to `SELECT *`
+      // (full rows) instead of assigning heavy columns onto the getter-only
+      // lazy prototype (which threw `TypeError: readonly property`).
+      engine.db.exec("ALTER TABLE beliefs DROP COLUMN supersedes_belief_id");
+      (engine as unknown as { noteScopeWrite(scopeId?: string): void }).noteScopeWrite(scopeId);
+      const after = await engine.recall({ scopeId, query: "ECHO-VECTOR-4 settlement" });
+      expect(after.items.map((item) => item.id)).toContain(parent.id);
+      expect(after.items.map((item) => item.id)).toContain(belief.id);
+      // The fallback carries the heavy columns through untouched.
+      expect(after.items.find((item) => item.id === parent.id)?.content).toContain("ECHO-VECTOR-4");
+    } finally {
+      engine.close();
+    }
+  });
+
   test("retracting a belief removes it from the next recall", async () => {
     const { engine, human, scopeId } = setup();
     try {
@@ -887,6 +993,122 @@ describe("W4-P1 bounded mention SQL (doc 21 §1.2)", () => {
       ).toEqual([]);
     } finally {
       engine.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8b — multi-scope dense prescreen after a database reopen
+// ---------------------------------------------------------------------------
+
+interface ScopeSignal {
+  scopeId: string;
+  lexical: number;
+  dense: number;
+  nonEmpty: boolean;
+}
+
+type PrescreenEngine = {
+  prescreenRecallScopes(
+    scopeIds: readonly string[],
+    query: string,
+    queryVector: Float32Array | undefined,
+  ): ScopeSignal[];
+};
+
+/**
+ * 32-dim embedder for the reopen probe: the needle passage and the query land
+ * on the same axis (cosine 1), every haystack passage on an orthogonal one
+ * (cosine 0). Lexically the query and the haystacks share no token, so only
+ * the dense probe can identify the needle scope.
+ */
+class PrescreenEmbedder implements Embedder {
+  readonly id = "test:w4p1-prescreen@32";
+  readonly dim = 32;
+
+  embedSync(text: string): Float32Array {
+    const vector = new Float32Array(this.dim);
+    const key = text.toLowerCase();
+    if (key.includes("needle")) {
+      vector[0] = 1;
+      return vector;
+    }
+    vector[1 + (key.length % 8)] = 1;
+    return vector;
+  }
+
+  async embed(text: string): Promise<Float32Array> {
+    return this.embedSync(text);
+  }
+
+  async embedBatch(texts: string[]): Promise<Float32Array[]> {
+    return texts.map((text) => this.embedSync(text));
+  }
+}
+
+describe("W4-P1 multi-scope dense prescreen after reopen (doc 21 §1.2)", () => {
+  test("a reopened engine still finds the semantic needle with a non-zero dense signal", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cortex-w4p1-prescreen-"));
+    const dbPath = join(dir, "cortex.sqlite");
+    const embedder = new PrescreenEmbedder();
+    const scopeIds = Array.from({ length: 8 }, (_, index) => `scope:w4p1-probe-${index}`);
+    const needleScope = scopeIds[5] as string;
+    const query = "needle horizon";
+    try {
+      const first = new CortexEngine({ dbPath, now: () => NOW, embedder });
+      const human = generateKeypair("human:w4p1-prescreen", "human");
+      first.registerPrincipal(human);
+      try {
+        for (const [index, scopeId] of scopeIds.entries()) {
+          first.createScope({ id: scopeId, name: `probe ${index}`, kind: "team" }, human);
+          await first.recordEvidence(
+            {
+              scopeId,
+              content:
+                scopeId === needleScope
+                  ? "The needle sits in this scope and nowhere else."
+                  : `Haystack ledger entry ${index} with unrelated filing notes.`,
+              sourceClass: "test",
+              assertedBy: human.principalId,
+            },
+            human,
+          );
+        }
+      } finally {
+        first.close();
+      }
+
+      // Reopen: `hydrateVectorIndex()` rebuilds the binary partitions from
+      // SQLite and (doc 21 §1.2) deliberately skips the `int8` mirror, so the
+      // prescreen's stage-2 rescore MUST resolve exact float vectors.
+      const reopened = new CortexEngine({ dbPath, now: () => NOW, embedder });
+      try {
+        const queryVector = embedder.embedSync(query);
+        const signals = (reopened as unknown as PrescreenEngine).prescreenRecallScopes(
+          scopeIds,
+          query,
+          queryVector,
+        );
+        expect(signals.length).toBe(scopeIds.length);
+        const needle = signals.find((signal) => signal.scopeId === needleScope);
+        expect(needle).toBeDefined();
+        // The regression this pins: without exact vectors every reopened score
+        // is 0 and the real needle reads as "no dense signal".
+        expect(needle?.dense).toBeGreaterThan(0.9);
+        expect(needle?.nonEmpty).toBe(true);
+        const haystacks = signals.filter((signal) => signal.scopeId !== needleScope);
+        expect(haystacks.length).toBe(scopeIds.length - 1);
+        for (const signal of haystacks) {
+          expect(signal.dense).toBeLessThanOrEqual(1e-6);
+        }
+        // The needle is also the single best dense scope of the federation.
+        const best = Math.max(...signals.map((signal) => signal.dense));
+        expect(best).toBe(needle?.dense ?? -1);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
