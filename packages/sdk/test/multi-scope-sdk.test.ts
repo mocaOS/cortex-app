@@ -308,6 +308,83 @@ describe("LocalCortexClient — multi-scope reads", () => {
     writeError(await caught(client.createWatch({ scopeId: "*", query: "ledger" })));
   });
 
+  test("a fresh one-scope store reports the multi-scope projection, matching HTTP", async () => {
+    const client = newLocal();
+
+    const documents = await client.listDocuments();
+    expect(documents.scopeId).toBe("*");
+    expect(documents.scopesQueried).toEqual([DEFAULT_PRIVATE_SCOPE_ID]);
+
+    const core = await client.graphCore();
+    expect(core.scopeId).toBe("*");
+    expect(core.scopesQueried).toEqual([DEFAULT_PRIVATE_SCOPE_ID]);
+
+    const lookup = await client.lookupEntity("Aurora Alpha");
+    expect(lookup.scopeId).toBe("*");
+    expect(lookup.scopesQueried).toEqual([DEFAULT_PRIVATE_SCOPE_ID]);
+
+    const communities = await client.searchCommunities("Aurora");
+    expect(communities.scopeId).toBe("*");
+    expect(communities.scopesQueried).toEqual([DEFAULT_PRIVATE_SCOPE_ID]);
+  });
+
+  test("scopeIds entries are trimmed/deduplicated and blank entries are rejected", async () => {
+    const client = newLocal();
+    await createScopes(client);
+    await seedRecall(client);
+
+    const trimmed = await client.recall({
+      scopeIds: [" scope:repo-a ", "scope:repo-a"],
+      query: "ledger invoice",
+      k: 10,
+    });
+    expect(trimmed.items.length).toBeGreaterThan(0);
+    expect(trimmed.items.every((item) => item.scopeId === SCOPE_A)).toBe(true);
+    expect(trimmed.scopesQueried).toEqual([SCOPE_A]);
+
+    writeError(await caught(client.recall({ scopeIds: ["   "], query: "ledger" })));
+    writeError(await caught(client.listDocuments({ scopeIds: ["\t"] })));
+    writeError(
+      await caught(client.recall({ scopeIds: ["scope:repo-a", "  "], query: "ledger" })),
+    );
+  });
+
+  test("local reads normalize bare scope aliases like the daemon", async () => {
+    const client = newLocal();
+    await createScopes(client);
+    await client.record({ content: "The private alias note lives here." });
+    await client.record({
+      scopeId: SCOPE_A,
+      content: "The repo alias note lives there.",
+      sourceUri: "repo://a/alias.md",
+    });
+
+    const barePrivate = await client.recall({ scopeId: "private", query: "alias note", k: 10 });
+    expect(barePrivate.items.length).toBeGreaterThan(0);
+    expect(barePrivate.items.every((item) => item.scopeId === DEFAULT_PRIVATE_SCOPE_ID)).toBe(
+      true,
+    );
+    expect(barePrivate.scopesQueried).toBeUndefined();
+
+    const barePrivateDocuments = await client.listDocuments({ scope: "private" });
+    expect(barePrivateDocuments.scopeId).toBe(DEFAULT_PRIVATE_SCOPE_ID);
+    expect(barePrivateDocuments.total).toBe(1);
+
+    const bareRepo = await client.recall({ scopeId: "repo-a", query: "alias note", k: 10 });
+    expect(bareRepo.items.length).toBeGreaterThan(0);
+    expect(bareRepo.items.every((item) => item.scopeId === SCOPE_A)).toBe(true);
+
+    const prefixedPrivate = await client.recall({
+      scopeIds: ["private"],
+      query: "alias note",
+      k: 10,
+    });
+    expect(prefixedPrivate.scopesQueried).toEqual([DEFAULT_PRIVATE_SCOPE_ID]);
+    expect(
+      prefixedPrivate.items.every((item) => item.scopeId === DEFAULT_PRIVATE_SCOPE_ID),
+    ).toBe(true);
+  });
+
   test("CortexProfile stays strictly pinned to its own scope", async () => {
     const client = newLocal();
     await createScopes(client);
@@ -797,6 +874,28 @@ describe("CortexHttpClient — multi-scope reads", () => {
     expect(lastCall(calls, "/v1/record").body?.scope).toBe(SCOPE_A);
   });
 
+  test("listDocuments fallback labels an omitted scopeId as '*' for wildcard reads", async () => {
+    const fetchImpl: HttpFetch = async () =>
+      json({ total: 0, offset: 0, limit: 50, documents: [] });
+    const client = new CortexHttpClient({
+      baseUrl: "http://cortex.test",
+      fetch: fetchImpl,
+      maxRetries: 0,
+    });
+
+    expect((await client.listDocuments()).scopeId).toBe("*");
+    expect((await client.listDocuments({ scope: SCOPE_A })).scopeId).toBe(SCOPE_A);
+    expect((await client.listDocuments({ scopeIds: [SCOPE_A, SCOPE_B] })).scopeId).toBe("*");
+
+    const pinned = new CortexHttpClient({
+      baseUrl: "http://cortex.test",
+      scopeId: SCOPE_B,
+      fetch: fetchImpl,
+      maxRetries: 0,
+    });
+    expect((await pinned.listDocuments()).scopeId).toBe(SCOPE_B);
+  });
+
   test("CortexProfile stays strictly pinned to its own scope over HTTP", async () => {
     const { client, calls } = newHttp();
     const profile = client.profile("remote-project");
@@ -811,5 +910,182 @@ describe("CortexHttpClient — multi-scope reads", () => {
     const documentCall = lastCall(calls, "/v1/documents");
     expect(documentCall.url.searchParams.get("scope")).toBe(profile.scopeId);
     expect(documentCall.url.searchParams.get("scopes")).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R5 — every write entry point stays strictly single-scope
+// ---------------------------------------------------------------------------
+
+describe("R5 — writes stay strictly single-scope", () => {
+  test("every LocalCortexClient write entry point rejects scope '*'", async () => {
+    const client = newLocal();
+    await createScopes(client);
+
+    const writes: Array<[string, () => Promise<unknown>]> = [
+      ["record", () => client.record({ scopeId: "*", content: "wildcard" })],
+      [
+        "assert",
+        () =>
+          client.assert({
+            scopeId: "*",
+            kind: "fact",
+            claimKey: "wildcard.claim",
+            content: "wildcard",
+            derivedFrom: ["ev_missing"],
+          }),
+      ],
+      ["forget", () => client.forget({ scopeId: "*", reason: "wildcard" })],
+      ["deleteDocument", () => client.deleteDocument("upload://x.md", { scope: "*" })],
+      ["createWatch", () => client.createWatch({ scopeId: "*", query: "wildcard" })],
+      [
+        "createWorkOrder",
+        () => client.createWorkOrder({ scopeId: "*", kind: "review", operation: {} }),
+      ],
+      [
+        "createIntent",
+        () =>
+          client.createIntent({
+            scopeId: "*",
+            subject: "wildcard",
+            content: "wildcard",
+            ttlMs: 1_000,
+          }),
+      ],
+      [
+        "createHandoff",
+        () =>
+          client.createHandoff({
+            scopeId: "*",
+            toPrincipal: "agent:on-call",
+            beliefIds: [],
+          }),
+      ],
+      ["reembedScope", () => client.reembedScope({ scopeId: "*" })],
+      ["pruneExpired", () => client.pruneExpired({ scopeId: "*", dryRun: true })],
+      [
+        "createPage",
+        () =>
+          client.createPage({
+            scopeId: "*",
+            slug: "wildcard",
+            title: "Wildcard",
+            sections: [],
+          }),
+      ],
+      ["patchPage", () => client.patchPage("wildcard", { scopeId: "*", ops: [] })],
+      [
+        "resolveConflict",
+        () =>
+          client.resolveConflict({
+            scopeId: "*",
+            claimKey: "wildcard.claim",
+            action: "retract_both",
+            reason: "wildcard",
+          }),
+      ],
+      ["updateScope", () => client.updateScope("*", { name: "Wildcard" })],
+      ["rebuild", () => client.rebuild("*")],
+    ];
+
+    for (const [operation, run] of writes) {
+      const error = await caught(run());
+      writeError(error);
+      expect((error as Error).message).toContain(`${operation}()`);
+    }
+  });
+
+  test("every CortexHttpClient write entry point rejects scope '*' before any request", async () => {
+    const { client, calls } = newHttp();
+    const before = calls.length;
+
+    const writes: Array<[string, () => Promise<unknown>]> = [
+      ["record", () => client.record({ scopeId: "*", content: "wildcard" })],
+      [
+        "assert",
+        () =>
+          client.assert({
+            scopeId: "*",
+            kind: "fact",
+            claimKey: "wildcard.claim",
+            content: "wildcard",
+            derivedFrom: ["ev_missing"],
+          }),
+      ],
+      ["forget", () => client.forget({ scopeId: "*", reason: "wildcard" })],
+      ["deleteDocument", () => client.deleteDocument("upload://x.md", { scope: "*" })],
+      ["createWatch", () => client.createWatch({ scopeId: "*", query: "wildcard" })],
+      [
+        "createWorkOrder",
+        () => client.createWorkOrder({ scopeId: "*", kind: "review", operation: {} }),
+      ],
+      ["enrichScope", () => client.enrichScope({ scopeId: "*" })],
+      ["reembedScope", () => client.reembedScope({ scopeId: "*" })],
+      ["pruneExpired", () => client.pruneExpired({ scopeId: "*", dryRun: true })],
+      [
+        "createPage",
+        () =>
+          client.createPage({
+            scopeId: "*",
+            slug: "wildcard",
+            title: "Wildcard",
+            sections: [],
+          }),
+      ],
+      ["patchPage", () => client.patchPage("wildcard", { scopeId: "*", ops: [] })],
+      [
+        "resolveConflict",
+        () =>
+          client.resolveConflict({
+            scopeId: "*",
+            claimKey: "wildcard.claim",
+            action: "retract_both",
+            reason: "wildcard",
+          }),
+      ],
+      [
+        "createWebhook",
+        () =>
+          client.createWebhook({
+            scopeId: "*",
+            url: "https://example.test/cortex-hook",
+          }),
+      ],
+      [
+        "connectGithubSource",
+        () =>
+          client.connectGithubSource({
+            scopeId: "*",
+            repoUrl: "https://github.com/acme/wildcard",
+          }),
+      ],
+      [
+        "connectGitSource",
+        () =>
+          client.connectGitSource({
+            scopeId: "*",
+            repoUrl: "https://github.com/acme/wildcard",
+          }),
+      ],
+      [
+        "connectConnectorSource",
+        () =>
+          client.connectConnectorSource({
+            scopeId: "*",
+            pluginId: "wildcard",
+            name: "wildcard",
+            config: {},
+          }),
+      ],
+      ["abortEnrich", () => client.abortEnrich({ scopeId: "*" })],
+      ["abortReembed", () => client.abortReembed({ scopeId: "*" })],
+    ];
+
+    for (const [operation, run] of writes) {
+      const error = await caught(run());
+      writeError(error);
+      expect((error as Error).message).toContain(`${operation}()`);
+    }
+    expect(calls.length).toBe(before);
   });
 });

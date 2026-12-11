@@ -73,7 +73,8 @@ describe("LocalCortexClient — graph, documents and lookup parity", () => {
     expect(promoted.relations).toBeGreaterThan(0);
 
     const core: GraphCoreResult = await client.graphCore({ limit: 50 });
-    expect(core.scopeId).toBe(scope);
+    expect(core.scopeId).toBe("*");
+    expect(core.scopesQueried).toEqual([scope]);
     expect(core.connectedOnly).toBe(true);
     expect(core.nodes.length).toBeGreaterThan(0);
     expect(core.edges.length).toBeGreaterThan(0);
@@ -99,17 +100,20 @@ describe("LocalCortexClient — graph, documents and lookup parity", () => {
     expect(byId.center?.id).toBe(neighborhood.center?.id);
 
     const lookup = await client.lookupEntity("Aurora Alpha", { limit: 3 });
-    expect(lookup.scopeId).toBe(scope);
+    expect(lookup.scopeId).toBe("*");
+    expect(lookup.scopesQueried).toEqual([scope]);
     expect(lookup.matches.length).toBeGreaterThan(0);
     expect(lookup.matches[0]?.name).toBe("Aurora Alpha");
 
     const communities = await client.searchCommunities("Aurora", { limit: 5 });
-    expect(communities.scopeId).toBe(scope);
+    expect(communities.scopeId).toBe("*");
+    expect(communities.scopesQueried).toEqual([scope]);
     expect(Array.isArray(communities.matches)).toBe(true);
     expect(typeof communities.totalCommunities).toBe("number");
 
     const docs = await client.listDocuments();
-    expect(docs.scopeId).toBe(scope);
+    expect(docs.scopeId).toBe("*");
+    expect(docs.scopesQueried).toEqual([scope]);
     expect(docs.total).toBe(6);
     expect(docs.limit).toBe(50);
     expect(docs.documents.length).toBe(6);

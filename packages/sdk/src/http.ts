@@ -680,7 +680,9 @@ export class CortexHttpClient implements CortexClientInterface {
     if (obj && Array.isArray(obj.documents)) {
       const documents = obj.documents as ScopeDocumentsResult["documents"];
       return {
-        scopeId: typeof obj.scopeId === "string" ? obj.scopeId : (options.scope ?? this.defaultScopeId),
+        scopeId: typeof obj.scopeId === "string"
+          ? obj.scopeId
+          : this.readScopeLabel(options.scope, options.scopeIds),
         total: typeof obj.total === "number" ? obj.total : documents.length,
         offset: typeof obj.offset === "number" ? obj.offset : (options.offset ?? 0),
         limit: typeof obj.limit === "number" ? obj.limit : (options.limit ?? documents.length),
@@ -1656,6 +1658,19 @@ export class CortexHttpClient implements CortexClientInterface {
     if (request.scopeId !== undefined) return { scope: request.scopeId };
     if (this.pinnedScopeId !== undefined) return { scope: this.pinnedScopeId };
     return {};
+  }
+
+  /**
+   * The `scopeId` label for a response that omits it: the concrete scope for an
+   * explicit/pinned single-scope read, and `"*"` for a wildcard, explicit list
+   * or unpinned default (which the daemon serves as a multi-scope projection).
+   */
+  private readScopeLabel(
+    scope: string | undefined,
+    scopeIds: readonly string[] | "*" | undefined,
+  ): string {
+    const resolved = resolveReadScopes(scope, scopeIds, this.pinnedScopeId);
+    return resolved.kind === "single" ? resolved.scopeId : ALL_SCOPES_WILDCARD;
   }
 
   // ---- transport ----

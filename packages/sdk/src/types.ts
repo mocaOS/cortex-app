@@ -498,8 +498,9 @@ export type ReadScopeResolution =
  * Precedence: an explicit `scopeIds` wins, then an explicit `scopeId`, then the
  * client's pinned scope, then the unpinned default (every authorized scope).
  * A singular and a plural parameter can never be combined, an explicit empty
- * list is rejected, and the only valid wildcard array form is `["*"]` — a
- * mixed array such as `["scope:a", "*"]` is rejected as `invalid_request`.
+ * list is rejected, concrete list entries are trimmed, and the only valid
+ * wildcard array form is `["*"]` — a mixed array such as
+ * `["scope:a", "*"]` is rejected as `invalid_request`.
  */
 export function resolveReadScopes(
   scopeId: string | undefined,
@@ -546,12 +547,13 @@ export function resolveReadScopes(
     const deduped: string[] = [];
     const seen = new Set<string>();
     for (const entry of rawScopeIds) {
-      if (typeof entry !== "string" || entry.trim().length === 0) {
+      const trimmed = typeof entry === "string" ? entry.trim() : "";
+      if (trimmed.length === 0) {
         throw new CortexError("invalid_request", "scopeIds entries must be non-empty strings");
       }
-      if (seen.has(entry)) continue;
-      seen.add(entry);
-      deduped.push(entry);
+      if (seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      deduped.push(trimmed);
     }
     return { kind: "multi", scopeIds: deduped };
   }

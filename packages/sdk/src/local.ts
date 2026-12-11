@@ -291,11 +291,7 @@ export class LocalCortexClient implements CortexClientInterface {
   }
 
   async recall(request: RecallInput): Promise<RecallResponse> {
-    const resolved = resolveReadScopes(
-      request.scopeId,
-      request.scopeIds,
-      this.pinnedScopeId,
-    );
+    const resolved = this.resolveReadTargets(request.scopeId, request.scopeIds);
     if (resolved.kind === "single") {
       return this.engine.recall({
         ...request,
@@ -333,7 +329,7 @@ export class LocalCortexClient implements CortexClientInterface {
   /** Fast core subgraph: highest-degree connected entities plus their real edges. */
   async graphCore(options: GraphCoreInput = {}): Promise<GraphCoreResult> {
     const { scope, scopeIds, ...rest } = options;
-    const resolved = resolveReadScopes(scope, scopeIds, this.pinnedScopeId);
+    const resolved = this.resolveReadTargets(scope, scopeIds);
     return this.readAcross(
       resolved,
       (scopeId) => this.engine.graphCore(scopeId, rest),
@@ -350,7 +346,7 @@ export class LocalCortexClient implements CortexClientInterface {
   /** Indexed entity lookup with neighbours and diverse evidence passages. */
   async lookupEntity(query: string, options: LookupEntityOptions = {}): Promise<EntityLookupResult> {
     const { scope, scopeIds, ...rest } = options;
-    const resolved = resolveReadScopes(scope, scopeIds, this.pinnedScopeId);
+    const resolved = this.resolveReadTargets(scope, scopeIds);
     return this.readAcross(
       resolved,
       (scopeId) => this.engine.lookupEntity(scopeId, query, rest),
@@ -364,7 +360,7 @@ export class LocalCortexClient implements CortexClientInterface {
     options: CommunitySearchOptions = {},
   ): Promise<CommunitySearchResult> {
     const { scope, scopeIds, limit } = options;
-    const resolved = resolveReadScopes(scope, scopeIds, this.pinnedScopeId);
+    const resolved = this.resolveReadTargets(scope, scopeIds);
     return this.readAcross(
       resolved,
       (scopeId) => this.engine.searchCommunities(scopeId, query, limit),
@@ -377,7 +373,7 @@ export class LocalCortexClient implements CortexClientInterface {
   /** Paginated list of distinct active source documents (one row per source). */
   async listDocuments(options: ListDocumentsOptions = {}): Promise<ScopeDocumentsResult> {
     const { scope, scopeIds, ...rest } = options;
-    const resolved = resolveReadScopes(scope, scopeIds, this.pinnedScopeId);
+    const resolved = this.resolveReadTargets(scope, scopeIds);
     return this.readAcross(
       resolved,
       (scopeId) => this.engine.listDocuments(scopeId, rest),
@@ -739,12 +735,55 @@ export class LocalCortexClient implements CortexClientInterface {
   }
 
   /**
+   * Validate and resolve a read target, then normalize explicit scope aliases
+   * against the store (`"private"` ↔ `"scope:private"`), exactly like the
+   * daemon's `resolveScopeId`. Multi-scope lists are deduplicated again after
+   * normalization, preserving caller order.
+   */
+  private resolveReadTargets(
+    scopeId: string | undefined,
+    scopeIds: readonly string[] | "*" | undefined,
+  ): ReadScopeResolution {
+    const resolved = resolveReadScopes(scopeId, scopeIds, this.pinnedScopeId);
+    if (resolved.kind === "wildcard") return resolved;
+    if (resolved.kind === "single") {
+      return { kind: "single", scopeId: this.normalizeReadScopeId(resolved.scopeId) };
+    }
+    const seen = new Set<string>();
+    const normalized: string[] = [];
+    for (const entry of resolved.scopeIds) {
+      const scope = this.normalizeReadScopeId(entry);
+      if (seen.has(scope)) continue;
+      seen.add(scope);
+      normalized.push(scope);
+    }
+    return { kind: "multi", scopeIds: normalized };
+  }
+
+  /**
+   * Mirror the daemon's alias resolution: exact id first, then `scope:<id>`,
+   * then the bare id for a `scope:`-prefixed request. An unknown id is returned
+   * unchanged so the engine raises its historical `scope.not_found`.
+   */
+  private normalizeReadScopeId(scopeId: string): string {
+    const candidate = scopeId.trim();
+    if (candidate.length === 0) return scopeId;
+    if (this.engine.getScope(candidate)) return candidate;
+    if (!candidate.startsWith("scope:") && this.engine.getScope(`scope:${candidate}`)) {
+      return `scope:${candidate}`;
+    }
+    if (candidate.startsWith("scope:") && this.engine.getScope(candidate.slice(6))) {
+      return candidate.slice(6);
+    }
+    return candidate;
+  }
+
+  /**
    * Run a multi-scope read: a concrete single scope (explicit or pinned) takes
-   * the byte-identical single-scope path, `"*"` expands to every scope in the
-   * store, and an explicit list runs the federated `*AcrossScopes` reader.
-   *
-   * A wildcard that resolves to exactly one existing scope also takes the
-   * single-scope path, so a single-scope store stays byte-identical.
+   * the byte-identical single-scope path, while `"*"` and an explicit list run
+   * the federated `*AcrossScopes` reader — matching the HTTP client and the W2A
+   * server, including on a fresh one-scope store
+   * (`{ scopeId: "*", scopesQueried: ["scope:private"] }`).
    */
   private readAcross<T>(
     resolved: ReadScopeResolution,
@@ -753,9 +792,7 @@ export class LocalCortexClient implements CortexClientInterface {
   ): T {
     if (resolved.kind === "single") return single(resolved.scopeId);
     if (resolved.kind === "multi") return across(resolved.scopeIds);
-    const targets = this.engine.listScopes().map((scope) => scope.id);
-    if (targets.length === 1) return single(targets[0] as string);
-    return across(targets);
+    return across(this.engine.listScopes().map((scope) => scope.id));
   }
 
   /**
