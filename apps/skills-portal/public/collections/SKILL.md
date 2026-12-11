@@ -31,7 +31,7 @@ cortex scopes create scope:repo-auth --kind team --min-principals 2 --min-eviden
    key can reach by default (full Cortex); narrow it with one `scope_id` or a `scope_ids`
    subset. Entity names can repeat across scopes without merging.
 2. **A document can produce evidence in one scope only.** Cross-scope derivation is
-   rejected (`derivation_scope_mismatch`). To promote knowledge, re-derive it in the
+   rejected (`cross_scope_parent`). To promote knowledge, re-derive it in the
    target scope.
 3. **`private` auto-accepts, `team` and `org` do not.** `private` is for a single
    principal's own work. `team` needs independent corroboration. `org` needs an
@@ -154,10 +154,10 @@ their single `--scope`.
 A workable default for a team of humans plus agents — one unit per scope:
 
 ```
-scope:private:<principal>   scratch, drafts, migrations
+scope:private               scratch, drafts, migrations
 scope:repo-<name>           one repository or project, minDistinctPrincipals 2
-scope:team-<project>        cross-repo project truth, minDistinctPrincipals 2
-scope:org-<company>         durable claims, requireHumanApproval true
+scope:team:<name>           cross-repo project truth, minDistinctPrincipals 2
+scope:org:<name>            durable claims, requireHumanApproval true
 ```
 
 Anti-patterns:

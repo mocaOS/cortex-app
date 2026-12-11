@@ -114,7 +114,9 @@ understand, and you can assert a belief whose evidence was recorded by another a
 ## Scope ids
 
 Scope ids are validated on the MCP surface against
-`^(sc_[A-Za-z0-9]{8,32}|scope[:A-Za-z0-9_:-]{1,64})$`.
+`^(sc_[A-Za-z0-9]{8,32}|scope[:A-Za-z0-9_:-]{1,64})$`. Concrete ids must match that regex;
+`"*"` and the `scope_ids` array are **read-only exceptions**, accepted on `cortex_recall` and
+`cortex_graph` `entity`/`stats` and rejected on every write.
 
 | Form | Example | Notes |
 |---|---|---|
@@ -142,8 +144,9 @@ ledger, audit chain and key grant. Reads then span the whole brain by default:
 
 - **Full Cortex (default).** `cortex_recall` (and `/v1/recall`, `/v1/documents`,
   `/v1/graph/core`, `/v1/graph/entity`) with no scope, or `scope_id: "*"`, searches **every
-  authorized scope**, automatically clipped to the API key's allowlist. The answer reports
-  `scopesQueried` and `scopeFacets` so you can see which repos answered.
+  authorized scope**, automatically clipped to the API key's allowlist. On the standalone 8-tool
+  MCP server the answer reports `scopes_queried` and `scope_facets`; REST and the core engine use
+  the camelCase `scopesQueried` / `scopeFacets`. Either way you can see which repos answered.
 - **One repo.** `scope_id: "scope:repo-auth"` runs the exact single-scope pipeline.
 - **A subset.** `scope_ids: ["scope:repo-auth", "scope:repo-billing"]` narrows to those scopes
   with a globally comparable ranking; it cannot be combined with a concrete `scope_id`.
@@ -371,8 +374,10 @@ Read it in this order:
 3. `citations[].verified_at` and `quote_digest` — a citation without a verified quote is
    unproven; treat the claim as unsupported rather than re-quoting it from memory.
 4. `contested_alternatives[]` — the other side; report it.
-5. `scopesQueried` / `scopeFacets` / each item's `scope_id` — a multi-scope read says which
-   scopes it searched and which contributed, so attribute the answer to the right repo.
+5. `scopes_queried` / `scope_facets` / each item's `scope_id` on the standalone 8-tool MCP
+   server — REST and the core engine spell them `scopesQueried` / `scopeFacets` / item
+   `scopeId`. A multi-scope read says which scopes it searched and which contributed, so
+   attribute the answer to the right repo.
 6. `stats.abstain_reason` when `status` is `nothing_known` (`scope_empty`,
    `no_candidates`, `below_threshold`, `filtered_by_as_of`, `filtered_by_standing`,
    `budget_exhausted`).

@@ -28,7 +28,7 @@ cortex_recall({ query, scope_id?, scope_ids?, k, rerank })
                  │
           global cross-scope scoring (reranker, or global dense + FTS5 BM25)
                  │
-          optional /v1/rerank of the fused head (≤ 30, opt-in)
+          optional /v1/rerank of the fused head (up to 40 candidates, opt-in)
                  │
       grounded items  ──or──  { abstained: true, reason: "nothing_known" }
 ```
@@ -183,7 +183,7 @@ Read in this order:
 2. `items[].standing` — `proposed` is a lead, `contested` needs both sides shown.
 3. `items[].citations[].cited` — `false` means the quote no longer verifies.
 4. `items[].valid_at` vs `recorded_at` — "true then, learned now".
-5. `items[].scope_id` / `scopeFacets` — which repo each item came from, when the recall spanned several.
+5. `items[].scopeId` / `scopeFacets` — which repo each item came from, when the recall spanned several. (The standalone MCP server spells these `items[].scope_id` / `scope_facets`.)
 6. `evidence[]` — the receipts you quote in your answer.
 
 ## The five arms in detail
@@ -246,8 +246,9 @@ Then bounded multiplicative boosts:
 
 Nothing else reorders results by default. No LLM reranker is required and none is applied
 unless you ask: with `CORTEX_RERANK=on` on the server, passing `rerank: true` sends the
-fused head (≤ 30 candidates) to `/v1/rerank`. That pass is a **cross-encoder**, not a
-sixth arm: up to 40 candidates enter, at most 2 chunks per source in the first pass, and a
+fused head (up to 40 candidates; single-scope and cross-scope alike) to `/v1/rerank`. That
+pass is a **cross-encoder**, not a sixth arm: up to 40 candidates enter, at most 2 chunks per
+source in the first pass, and a
 post-rerank source-diversity step on large corpora keeps one transcript from crowding out
 ten distinct articles. It reorders that head only, cannot add or drop a candidate or
 change `k`, and reports `stats.reranked` / `stats.rerankMs`. A reranker timeout or 429
@@ -280,8 +281,9 @@ changing which items qualify, and the merged set is still capped at `k`, budgete
 Recall returns the head. Three indexed reads answer the next question without re-running
 the same query. Like recall, `GET /v1/documents`, `GET /v1/graph/core` and
 `GET /v1/graph/entity` search every authorized scope by default (`?scope=*` or omitted,
-clipped to the key); pass `?scope=` / `?scopes=a,b` to narrow, and only `/v1/evidence/by-source`
-stays on one concrete scope:
+clipped to the key); pass `?scope=` / `?scopes=a,b` to narrow. Single-scope reads stay on one
+concrete scope: `/v1/evidence/by-source`, `/v1/graph/neighborhood`, and `/v1/graph` for
+`why` / `contested` / `audit` / `full`:
 
 | Need | Route | Returns |
 |---|---|---|

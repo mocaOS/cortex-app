@@ -50,8 +50,10 @@ front of the same database when you already run `cortex serve`.
 6. **`cortex_recall` can abstain.** `status: "nothing_known"` is a correct answer. Do not loop
    the same query hoping for a different result.
 7. **Scope ids are validated:** `sc_[A-Za-z0-9]{8,32}` or `scope[:A-Za-z0-9_:-]{1,64}`.
-   On a read, omit `scope_id` / `scope_ids` (or pass `"*"`) to search every authorized scope;
-   on a write, omitting `scope_id` uses the connection's bound default. Creating a scope
+   Concrete ids must match that regex; `"*"` and the `scope_ids` array are **read-only
+   exceptions**, accepted on `cortex_recall` / `cortex_graph` `entity`/`stats` and rejected on
+   writes. On a read, omit `scope_id` / `scope_ids` (or pass `"*"`) to search every authorized
+   scope; on a write, omitting `scope_id` uses the connection's bound default. Creating a scope
    without an explicit id yields `scope_<16 hex>`, which this validator rejects — pass `id` in
    a legal shape.
 8. **`cortex_forget` takes one target, not a `target` object.** Set exactly one of
