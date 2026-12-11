@@ -1175,7 +1175,7 @@ describe("Wave 40C-5: verification-only charges one pipeline and one call", () =
 });
 
 // ---------------------------------------------------------------------------
-// Wave 40D — honest abstention, trust damping, compound-question decomposition
+// Wave 40D — honest abstention, stable trust, compound-question decomposition
 // ---------------------------------------------------------------------------
 
 /**
@@ -1445,11 +1445,15 @@ describe("Wave 40D-2: trust is a stable partition, never a score rewrite", () =>
     // the same window must not drag the trusted head back to the pre-rerank
     // order: `blendPostRerank` never writes its blended score into
     // `candidate.score`, so any re-sort by score is a silent revert.
+    //
+    // Alpha's 0.3 read (calibrated ~0.29) is deliberately above the Wave 40E
+    // `TRUST_PARTITION_MIN_RERANK` floor: the probe pins *order* preservation,
+    // not the low-relevance demotion (see 40E-2 below).
     const reranker = new MarkerReranker(
       [
         ["gamma dossier", 0.99],
         ["beta dossier", 0.75],
-        ["alpha dossier", 0.2],
+        ["alpha dossier", 0.3],
         ["quarantine dossier", 0.15],
       ],
       0.05,
@@ -1621,5 +1625,230 @@ describe("Wave 40D-3: the `how do … differ` lead is structurally bounded", () 
     // rather than a second arm, so the question stays whole.
     expect(decomposition.kind).toBe("simple");
     expect(decomposition.subQueries).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Wave 40E — calibrated abstention and relevance-aware trust
+// ---------------------------------------------------------------------------
+
+describe("Wave 40E-1: an ungrounded calibrated fallback needs a confident read", () => {
+  test("raw OOD noise at 0.38 vs a 0.10 mean abstains; a real 0.85 match still rescues", async () => {
+    // Live probe shape: the out-of-domain band sits at cosines 0.38/0.40/0.41
+    // (all below the 0.42 `minCosine`), the cross-encoder emits one raw noise
+    // spike at 0.376 and 0.05 for the rest. `0.376 >= 0.25` plus a
+    // `mean (0.159) + 0.12` edge rescued it under the old gate; the calibrated
+    // 0.55 confirmation floor must abstain instead.
+    const noise = new MarkerReranker([["zephyrite tally", 0.376]], 0.05);
+    const noiseFixture = setup("scope:w40e-ood-noise", {
+      embedder: new CalibratedFallbackEmbedder(),
+      reranker: noise,
+    });
+    try {
+      await seedFallbackBand(noiseFixture, OOD_BAND);
+      const response = await noiseFixture.engine.recall({
+        scopeId: noiseFixture.scopeId,
+        query: OOD_QUERY,
+        k: 5,
+        rerank: true,
+        minRelevance: 0.02,
+      });
+      expect(noise.calls).toBeGreaterThan(0);
+      expect(response.status).toBe("nothing_known");
+      expect(response.items).toEqual([]);
+      expect(response.stats.abstained).toBe(true);
+    } finally {
+      noiseFixture.engine.close();
+    }
+
+    // Same band, but the cross-encoder genuinely reads one passage at 0.85:
+    // the calibrated floor still admits it (0.85 >= 0.55 and > mean + 0.12).
+    const confirmed = new MarkerReranker([["zephyrite tally", 0.85]], 0.05);
+    const confirmFixture = setup("scope:w40e-ood-confirmed", {
+      embedder: new CalibratedFallbackEmbedder(),
+      reranker: confirmed,
+    });
+    try {
+      const ids = await seedFallbackBand(confirmFixture, OOD_BAND);
+      const response = await confirmFixture.engine.recall({
+        scopeId: confirmFixture.scopeId,
+        query: OOD_QUERY,
+        k: 5,
+        rerank: true,
+        minRelevance: 0.02,
+      });
+      expect(confirmed.calls).toBeGreaterThan(0);
+      expect(response.status).toBe("ok");
+      expect(response.items.map((item) => item.id)).toContain(ids[0]!);
+    } finally {
+      confirmFixture.engine.close();
+    }
+  });
+});
+
+describe("Wave 40E-2: trust is relevance-aware and never reserves a quarantined belief", () => {
+  test("an untrusted-only belief never displaces trusted evidence out of the k slots", async () => {
+    // The untrusted belief derives from an untrusted evidence row, so it
+    // inherits `untrusted_external`. With `k` trusted evidence rows present the
+    // belief reservation drops to 0: all `k` slots go to trusted evidence.
+    const fixture = setup("scope:w40e-reserve", { embedder: new OrthogonalEmbedder() });
+    try {
+      const trusted: string[] = [];
+      for (const suffix of ["alpha", "beta", "gamma"]) {
+        trusted.push(
+          await record(
+            fixture,
+            `ev-w40e-reserve-${suffix}`,
+            `zephyrite tally ledger audit approved ${suffix} filing`,
+          ),
+        );
+      }
+      const rumorEvidence = await record(
+        fixture,
+        "ev-w40e-reserve-rumor",
+        "zephyrite tally ledger audit rumor filing",
+        "untrusted_external",
+      );
+      const belief = await fixture.engine.assertBelief(
+        {
+          scopeId: fixture.scopeId,
+          kind: "fact",
+          claimKey: "w40e.reserve.audit",
+          content: "The zephyrite tally ledger audit was approved by rumor.",
+          derivedFrom: [rumorEvidence],
+        },
+        fixture.human,
+      );
+      expect(belief.integrity).toBe("untrusted_external");
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: "Which zephyrite tally ledger audit was approved?",
+        k: 3,
+      });
+      const ids = response.items.map((item) => item.id);
+      // Every reserved slot went to trusted evidence; the quarantined belief
+      // (like the rumor evidence behind it) stays out of the k-slot answer.
+      expect(ids.sort()).toEqual([...trusted].sort());
+      for (const item of response.items) {
+        expect(item.type).toBe("evidence");
+        expect(item.integrity).not.toBe("untrusted_external");
+      }
+      expect(ids).not.toContain(belief.id);
+      // Sanity: the quarantined belief *is* a candidate — it is served once the
+      // window is wide enough, ranking behind every evidence row rather than
+      // taking a reserved slot.
+      const wide = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: "Which zephyrite tally ledger audit was approved?",
+        k: 6,
+      });
+      const wideIds = wide.items.map((item) => item.id);
+      expect(wideIds).toContain(belief.id);
+      expect(wideIds.indexOf(belief.id)).toBeGreaterThanOrEqual(trusted.length);
+    } finally {
+      fixture.engine.close();
+    }
+  });
+
+  test("irrelevant trusted filler no longer evicts a high-relevance quarantined page", async () => {
+    // Four trusted documents the cross-encoder scored 0.05 are pure filler;
+    // the quarantined page is the only genuine 0.92 read. The old 2-tier
+    // partition put all four trusted items ahead of it and pushed it out of
+    // top-2; the relevance-aware partition keeps it in.
+    const filler = new MarkerReranker([["quarantine dossier", 0.92]], 0.05);
+    const fillerFixture = setup("scope:w40e-partition-filler", {
+      embedder: new CalibratedFallbackEmbedder(),
+      reranker: filler,
+    });
+    try {
+      const trusted: string[] = [];
+      for (const [marker, suffix] of [
+        ["alpha dossier", "alpha"],
+        ["beta dossier", "beta"],
+        ["gamma dossier", "gamma"],
+        ["primary anchor", "anchor"],
+      ] as const) {
+        trusted.push(
+          await record(
+            fillerFixture,
+            `ev-w40e-filler-${suffix}`,
+            `${marker} filing quorum ledger batch note`,
+          ),
+        );
+      }
+      const quarantined = await record(
+        fillerFixture,
+        "ev-w40e-filler-quarantined",
+        "quarantine dossier filing quorum ledger batch note",
+        "untrusted_external",
+      );
+      const response = await fillerFixture.engine.recall({
+        scopeId: fillerFixture.scopeId,
+        query: "Which filing supersedes the quorum ledger batch?",
+        k: 2,
+        rerank: true,
+      });
+      expect(filler.calls).toBeGreaterThan(0);
+      const ids = response.items.map((item) => item.id);
+      expect(ids).toHaveLength(2);
+      expect(ids[0]).toBe(quarantined);
+      expect(response.items[0]?.integrity).toBe("untrusted_external");
+      // The 0.05 filler still fills the remaining slot, flagged trusted.
+      expect(trusted).toContain(ids[1]!);
+      expect(response.items[1]?.integrity).not.toBe("untrusted_external");
+    } finally {
+      fillerFixture.engine.close();
+    }
+
+    // A trusted document the cross-encoder actually read as relevant (0.45)
+    // still beats the 0.92 quarantined page to #1.
+    const relevant = new MarkerReranker(
+      [
+        ["quarantine dossier", 0.92],
+        ["primary anchor", 0.45],
+      ],
+      0.05,
+    );
+    const relevantFixture = setup("scope:w40e-partition-relevant", {
+      embedder: new CalibratedFallbackEmbedder(),
+      reranker: relevant,
+    });
+    try {
+      for (const [marker, suffix] of [
+        ["alpha dossier", "alpha"],
+        ["beta dossier", "beta"],
+        ["gamma dossier", "gamma"],
+      ] as const) {
+        await record(
+          relevantFixture,
+          `ev-w40e-relevant-${suffix}`,
+          `${marker} filing quorum ledger batch note`,
+        );
+      }
+      const anchor = await record(
+        relevantFixture,
+        "ev-w40e-relevant-anchor",
+        "primary anchor filing quorum ledger batch note",
+      );
+      const quarantined = await record(
+        relevantFixture,
+        "ev-w40e-relevant-quarantined",
+        "quarantine dossier filing quorum ledger batch note",
+        "untrusted_external",
+      );
+      const response = await relevantFixture.engine.recall({
+        scopeId: relevantFixture.scopeId,
+        query: "Which filing supersedes the quorum ledger batch?",
+        k: 2,
+        rerank: true,
+      });
+      const ids = response.items.map((item) => item.id);
+      expect(relevant.calls).toBeGreaterThan(0);
+      expect(ids[0]).toBe(anchor);
+      expect(response.items[0]?.integrity).not.toBe("untrusted_external");
+      expect(ids[1]).toBe(quarantined);
+    } finally {
+      relevantFixture.engine.close();
+    }
   });
 });

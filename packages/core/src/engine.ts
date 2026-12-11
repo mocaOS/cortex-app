@@ -1466,6 +1466,29 @@ const RERANK_FALLBACK_MIN_PROBABILITY = 0.25;
 const RERANK_FALLBACK_FUSED_SCORE = 0.025;
 /** Minimum margin over the window's mean probability a fallback must show. */
 const RERANK_FALLBACK_MIN_EDGE = 0.12;
+/**
+ * Confirmation floor for a candidate that ONLY the below-`minCosine` calibrated
+ * dense fallback admitted on an ungrounded pass (zero FTS, zero primary dense
+ * and zero belief grounding).
+ *
+ * The generic `RERANK_FALLBACK_MIN_PROBABILITY` (0.25) is calibrated for the
+ * Tier B hash-embedder compact-scope fallback. A live probe on a real
+ * multilingual reranker showed out-of-domain queries emit raw noise
+ * probabilities up to 0.376 against unrelated documents (short/foreign docs sit
+ * at 0.05–0.12), so `0.376 >= 0.25` plus a `mean + 0.12` edge falsely rescued
+ * one or two unrelated passages instead of abstaining. A fallback-only id on a
+ * pass with no supporting arm at all therefore needs a genuinely confident
+ * cross-encoder read (0.55) before it may answer.
+ */
+const CALIBRATED_DENSE_FALLBACK_MIN_PROBABILITY = 0.55;
+/**
+ * Calibrated cross-encoder relevance below which a *trusted* evidence candidate
+ * counts as filler for the final trust partition (Wave 40E). Irrelevant trusted
+ * documents sit near 0.05 while a genuine relevant answer (even a modest 0.45
+ * raw read) calibrates well above 0.25, so this floor only demotes documents
+ * the cross-encoder itself rejected.
+ */
+const TRUST_PARTITION_MIN_RERANK = 0.25;
 /** A fallback query must be a real multi-word question, not a token probe. */
 const RERANK_FALLBACK_MIN_QUERY_TOKENS = 4;
 /**
@@ -11153,7 +11176,14 @@ export class CortexEngine {
      * admission rule below).
      */
     const denseFallbackOnlyIds = new Set<string>();
-    /** No primary lexical and no primary dense evidence: fallback noise only. */
+    /**
+     * Initial zero-lexical guess: no exact, rare-term or belief-key FTS match.
+     * Refined once the query vector is known into the calibrated
+     * `noPrimaryGrounding` below, which is true only when *all* grounding arms
+     * are empty — `ftsEvidence`, `ftsRareEvidence`, `ftsBeliefs`,
+     * `primaryVectorEvidenceCount` and `vectorBeliefHits`. Only then is the
+     * below-floor fallback band ungrounded (see {@link denseFallbackOnlyIds}).
+     */
     let noPrimaryGrounding =
       ftsEvidence.length === 0 &&
       ftsBeliefs.length === 0 &&
@@ -14885,12 +14915,22 @@ export class CortexEngine {
           const meanProbability = probabilityCount > 0 ? probabilitySum / probabilityCount : 0;
           for (const id of rerankFallbackIds) {
             const probability = probabilityOf(rawByFallbackId.get(id));
+            // A calibrated dense fallback id carried no supporting arm at all
+            // (no lexical, primary dense or belief grounding) before the
+            // below-`minCosine` re-scan, so it needs the calibrated OOD floor —
+            // the generic 0.25 lets raw OOD noise (up to 0.376 on a live
+            // probe) through. The Tier B uncalibrated compact-scope fallback
+            // (`minCosine === undefined`, triggered by
+            // `compactNeuralFallbackEligible`) keeps 0.25.
+            const minProbability = denseFallbackOnlyIds.has(id)
+              ? CALIBRATED_DENSE_FALLBACK_MIN_PROBABILITY
+              : RERANK_FALLBACK_MIN_PROBABILITY;
             // Both gates must hold: an absolute confidence floor AND a real
             // edge over the window's average read. A model that scores every
             // document identically has not found an answer, so a flat window
             // still abstains even when the flat value is above the floor.
             if (
-              probability >= RERANK_FALLBACK_MIN_PROBABILITY &&
+              probability >= minProbability &&
               probability > meanProbability + RERANK_FALLBACK_MIN_EDGE
             ) {
               const candidate = window.find((entry) => entry.id === id);
@@ -18072,33 +18112,86 @@ export class CortexEngine {
     let items: RecallItem[] = [];
     if (!abstained) {
       /**
-       * Wave 40D — stable trust partition for the final selection.
+       * Wave 40D/40E — stable, relevance-aware trust partition for the final
+       * selection.
        *
        * `blendPostRerank` deliberately never writes its blended score back into
        * `candidate.score` (that keeps the pre-rerank fused value); the
        * cross-encoder order lives in the candidate *array*. Trust can only be
        * honoured without destroying that order, so it is applied here — after
        * `passesRelevanceFloor`, `blendPostRerank`, the round-robin heads and
-       * the contested-sibling protection: a stable two-way partition keeps
-       * each tier's existing order byte-identical while guaranteeing that no
-       * flood of `untrusted_external` pages can displace a trusted internal
-       * answer out of `top-k`. No score is mutated and nothing is deleted, so
-       * a quarantined hit that clears `minRelevance` on its own merit is still
-       * returned (flag intact) in the remaining slots — or as the whole answer
-       * when no trusted hit exists.
+       * the contested-sibling protection: a stable partition keeps each tier's
+       * existing order byte-identical while guaranteeing that no flood of
+       * `untrusted_external` pages can displace a trusted internal answer out of
+       * `top-k`. No score is mutated and nothing is deleted, so a quarantined
+       * hit that clears `minRelevance` on its own merit is still returned (flag
+       * intact) in the remaining slots — or as the whole answer when no trusted
+       * hit exists.
+       *
+       * Wave 40E: a neural cross-encoder running over the window gives trust a
+       * *relevance* dimension. Putting every trusted item ahead of every
+       * quarantined one let four trusted documents the cross-encoder scored as
+       * completely irrelevant (`0.05`) evict a genuine `0.92`-relevance
+       * quarantined passage. The partition therefore becomes three stable tiers
+       * — relevant trusted, then untrusted, then low-relevance trusted — so a
+       * relevant trusted answer still outranks a Sybil flood while irrelevant
+       * trusted filler no longer displaces real evidence. An unscored id (e.g.
+       * a non-reranked tail) counts as relevant: absence of a cross-encoder
+       * verdict is not evidence of irrelevance. The three tiers are only applied
+       * when a quarantined candidate actually competes; a fully trusted window
+       * keeps its exact order because the product's own relevance passes
+       * (round-robin coverage, global diversity, the semantic sharp-dense lead)
+       * already decided it.
        */
+      const neuralRerankActive =
+        reranked && rerankerMode !== "cpu" && routerRerankScores.size > 0;
+      const integrityOfCandidate = (candidate: FusedCandidate): string | undefined =>
+        candidate.type === "evidence"
+          ? evidenceVisible.get(candidate.id)?.integrity
+          : beliefsVisible.get(candidate.id)?.integrity;
       const trustPartition = <T extends FusedCandidate>(candidates: readonly T[]): T[] => {
-        const trusted: T[] = [];
-        const untrusted: T[] = [];
-        for (const candidate of candidates) {
-          const integrity =
-            candidate.type === "evidence"
-              ? evidenceVisible.get(candidate.id)?.integrity
-              : beliefsVisible.get(candidate.id)?.integrity;
-          if (integrity === "untrusted_external") untrusted.push(candidate);
-          else trusted.push(candidate);
+        if (!neuralRerankActive) {
+          const trusted: T[] = [];
+          const untrusted: T[] = [];
+          for (const candidate of candidates) {
+            if (integrityOfCandidate(candidate) === "untrusted_external") {
+              untrusted.push(candidate);
+            } else {
+              trusted.push(candidate);
+            }
+          }
+          return [...trusted, ...untrusted];
         }
-        return [...trusted, ...untrusted];
+        // The low-relevance tier exists for exactly one job: keeping trusted
+        // filler from pushing a genuine quarantined hit out of `top-k`. When no
+        // `untrusted_external` candidate competes, the array order is already
+        // the product's own relevance decision (round-robin community coverage,
+        // a global-diversity pass, or the Wave 28 semantic sharp-dense lead that
+        // deliberately outranks a same-language reranker), so the partition
+        // must not reorder anything.
+        if (
+          !candidates.some(
+            (candidate) => integrityOfCandidate(candidate) === "untrusted_external",
+          )
+        ) {
+          return [...candidates];
+        }
+        const relevantTrusted: T[] = [];
+        const untrusted: T[] = [];
+        const lowRelevanceTrusted: T[] = [];
+        for (const candidate of candidates) {
+          if (integrityOfCandidate(candidate) === "untrusted_external") {
+            untrusted.push(candidate);
+            continue;
+          }
+          const rr = routerRerankScores.get(candidate.id);
+          if (rr === undefined || rr >= TRUST_PARTITION_MIN_RERANK) {
+            relevantTrusted.push(candidate);
+          } else {
+            lowRelevanceTrusted.push(candidate);
+          }
+        }
+        return [...relevantTrusted, ...untrusted, ...lowRelevanceTrusted];
       };
       const evidenceCandidates = windowedRelevant.filter(
         (candidate) => candidate.type === "evidence",
@@ -18126,16 +18219,6 @@ export class CortexEngine {
       // among trusted beliefs) and the trust partition then keeps quarantined
       // beliefs behind every trusted one.
       orderedBeliefs = trustPartition(orderedBeliefs);
-      // Evidence-first on BOTH the fast and escalated Tier D passes: verbatim
-      // evidence may fill up to `k - 1` slots at k >= 2, and at most one slot is
-      // reserved for the highest-signal belief (preferring an active contested
-      // belief so visible dissent is never buried). The legacy escalated cap of
-      // five evidence slots starved a 6-document synthesis / theme-coverage /
-      // 4-hop nDCG@10 answer of the very passages it had just verified, so the
-      // escalation-specific cap is gone; the single belief reservation is what
-      // keeps evidence first without evicting dissent.
-      const beliefReserve =
-        k >= 2 && evidenceCandidates.length > 0 && orderedBeliefs.length > 0 ? 1 : 0;
       // For uncalibrated Tier 0 single-slot recalls (`k === 1`) where only a
       // belief matched directly, keep the belief ahead of its lifted parent;
       // otherwise all evidence (including proposition-lifted parents) ranks
@@ -18152,6 +18235,33 @@ export class CortexEngine {
         liftedOnlyIds.size === 0
           ? []
           : evidenceCandidates.filter((candidate) => liftedOnlyIds.has(candidate.id));
+      // Evidence-first on BOTH the fast and escalated Tier D passes: verbatim
+      // evidence may fill up to `k - 1` slots at k >= 2, and at most one slot is
+      // reserved for the highest-signal belief (preferring an active contested
+      // belief so visible dissent is never buried). The legacy escalated cap of
+      // five evidence slots starved a 6-document synthesis / theme-coverage /
+      // 4-hop nDCG@10 answer of the very passages it had just verified, so the
+      // escalation-specific cap is gone; the single belief reservation is what
+      // keeps evidence first without evicting dissent.
+      //
+      // Wave 40E (40D reviewer residual #1): a *single quarantined* belief must
+      // never displace a trusted evidence item out of slot `k`. The one-slot
+      // reservation is only granted when the leading belief is trusted, or when
+      // no trusted evidence remains for it to displace (an untrusted-only scope
+      // still reserves so visible dissent is not buried).
+      const leadingBeliefUntrusted =
+        orderedBeliefs.length > 0 &&
+        beliefsVisible.get(orderedBeliefs[0]!.id)?.integrity === "untrusted_external";
+      const hasTrustedDirectEvidence = directEvidenceCandidates.some(
+        (candidate) => integrityOfCandidate(candidate) !== "untrusted_external",
+      );
+      const beliefReserve =
+        k >= 2 &&
+        evidenceCandidates.length > 0 &&
+        orderedBeliefs.length > 0 &&
+        !(leadingBeliefUntrusted && hasTrustedDirectEvidence)
+          ? 1
+          : 0;
       const primaryEvidence = directEvidenceCandidates.slice(
         0,
         Math.max(0, k - beliefReserve),
