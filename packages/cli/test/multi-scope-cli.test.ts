@@ -87,7 +87,12 @@ async function createScope(dir: string, id: string): Promise<void> {
   expect(result.exitCode).toBe(0);
 }
 
-async function record(dir: string, scope: string, text: string): Promise<string> {
+async function recordWithUri(
+  dir: string,
+  scope: string,
+  text: string,
+  sourceUri: string,
+): Promise<string> {
   const { result, data } = await cliJson([
     "record",
     text,
@@ -96,10 +101,19 @@ async function record(dir: string, scope: string, text: string): Promise<string>
     "--scope",
     scope,
     "--source-uri",
-    `file://${scope.replace(/[^a-z0-9]+/gu, "-")}.md`,
+    sourceUri,
   ]);
   expect(result.exitCode).toBe(0);
   return data.evidenceId as string;
+}
+
+async function record(dir: string, scope: string, text: string): Promise<string> {
+  return recordWithUri(
+    dir,
+    scope,
+    text,
+    `file://${scope.replace(/[^a-z0-9]+/gu, "-")}.md`,
+  );
 }
 
 function itemScopes(data: Json): string[] {
@@ -344,6 +358,8 @@ describe("cortex recall multi-scope flags", () => {
       ["--scopes", ","],
       ["--scopes", "scope:repo-a,"],
       ["--scopes", "scope:repo-a,*"],
+      ["--scope", ""],
+      ["--scope", "   "],
     ];
     for (const flags of malformed) {
       const { result, data } = await cliJson(["recall", QUERY, "--dir", dir, ...flags]);
@@ -351,6 +367,94 @@ describe("cortex recall multi-scope flags", () => {
       expect(data.success).toBe(false);
       expect(data.code).toBe("invalid_request");
     }
+  });
+
+  test("--as-of accepts epoch milliseconds as well as ISO timestamps", async () => {
+    const dir = tempDir();
+    await initStore(dir);
+    await record(dir, DEFAULT_PRIVATE_SCOPE_ID, "Release train leaves Friday from platform nine");
+
+    const epoch = await cliJson(["recall", QUERY, "--dir", dir, "--as-of", "1700000000000"]);
+    expect(epoch.result.exitCode).toBe(0);
+    expect(epoch.data.success).toBe(true);
+
+    const iso = await cliJson([
+      "recall",
+      QUERY,
+      "--dir",
+      dir,
+      "--as-of",
+      "2023-11-14T22:13:20.000Z",
+    ]);
+    expect(iso.result.exitCode).toBe(0);
+
+    const recorded = await cliJson([
+      "recall",
+      QUERY,
+      "--dir",
+      dir,
+      "--as-of-recorded",
+      "1700000000000",
+    ]);
+    expect(recorded.result.exitCode).toBe(0);
+
+    const invalid = await cliJson(["recall", QUERY, "--dir", dir, "--as-of", "not-a-time"]);
+    expect(invalid.result.exitCode).not.toBe(0);
+    expect(invalid.data.code).toBe("invalid_request");
+  });
+
+  test("stdin recall options pass through on a multi-scope default read", async () => {
+    const dir = tempDir();
+    await initStore(dir);
+    await createScope(dir, "scope:repo-a");
+    await recordWithUri(
+      dir,
+      DEFAULT_PRIVATE_SCOPE_ID,
+      "Release train checklist for repo-a Friday",
+      "file://org/repo-a/doc.md",
+    );
+    await recordWithUri(
+      dir,
+      "scope:repo-a",
+      "Release train checklist for repo-b Friday",
+      "file://org/repo-b/doc.md",
+    );
+
+    // `minRelevance` reaches the engine: a permissive floor keeps the hits, an
+    // impossible floor abstains honestly.
+    const permissive = await cliJson(["recall", "--dir", dir], {
+      stdin: JSON.stringify({ query: QUERY, minRelevance: 0.000001 }),
+    });
+    expect(permissive.result.exitCode).toBe(0);
+    expect((permissive.data.items as Json[]).length).toBeGreaterThan(0);
+
+    const impossible = await cliJson(["recall", "--dir", dir], {
+      stdin: JSON.stringify({ query: QUERY, minRelevance: 2 }),
+    });
+    expect(impossible.result.exitCode).toBe(0);
+    expect(impossible.data.status).toBe("nothing_known");
+    expect((impossible.data.items as Json[]).length).toBe(0);
+
+    // `sourcePrefix` narrows every queried scope, not just one.
+    const narrowed = await cliJson(["recall", "--dir", dir], {
+      stdin: JSON.stringify({ query: QUERY, sourcePrefix: "file://org/repo-a/" }),
+    });
+    expect(narrowed.result.exitCode).toBe(0);
+    expect(narrowed.data.sourcePrefix).toBe("file://org/repo-a/");
+    expect(narrowed.data.itemsFiltered).toBe(true);
+    const narrowedItems = narrowed.data.items as Json[];
+    expect(narrowedItems).toHaveLength(1);
+    expect(narrowedItems[0]?.sourceUri).toBe("file://org/repo-a/doc.md");
+    expect(facetScopes(narrowed.data)).toEqual([DEFAULT_PRIVATE_SCOPE_ID]);
+
+    // Type view filters survive too: beliefs-only drops the evidence hits.
+    const evidenceOnly = await cliJson(["recall", "--dir", dir], {
+      stdin: JSON.stringify({ query: QUERY, includeBeliefs: false }),
+    });
+    expect(evidenceOnly.result.exitCode).toBe(0);
+    expect(
+      (evidenceOnly.data.items as Json[]).every((item) => item.type === "evidence"),
+    ).toBe(true);
   });
 });
 
@@ -372,7 +476,7 @@ describe("R5 single-scope write guard", () => {
     expect(data.success).toBe(false);
     expect(data.code).toBe("invalid_request");
     expect(String(data.error)).toContain(
-      "wildcard or multi-scope selectors are not allowed for write commands",
+      "wildcard or multi-scope selectors are only allowed on recall",
     );
   });
 
@@ -420,3 +524,91 @@ describe("R5 single-scope write guard", () => {
     }
   });
 });
+
+describe("central wildcard choke point outside recall", () => {
+  test("CORTEX_SCOPE=\"*\" fails a write closed and never falls back to scope:private", async () => {
+    const dir = tempDir();
+    await initStore(dir);
+
+    const { result, data } = await cliJson(["record", "wildcard ambient write", "--dir", dir], {
+      env: { CORTEX_SCOPE: "*" },
+    });
+
+    expect(result.exitCode).not.toBe(0);
+    expect(data.success).toBe(false);
+    expect(data.code).toBe("invalid_request");
+    expect(String(data.error)).toContain(
+      "wildcard or multi-scope selectors are only allowed on recall",
+    );
+
+    // Nothing was silently written to the default scope.
+    const after = await cliJson(["recall", "wildcard ambient write", "--dir", dir]);
+    expect(after.result.exitCode).toBe(0);
+    expect(after.data.status).toBe("nothing_known");
+    expect(after.data.items as Json[]).toHaveLength(0);
+  });
+
+  test("a concrete --scope still overrides an ambient wildcard", async () => {
+    const dir = tempDir();
+    await initStore(dir);
+
+    const { result, data } = await cliJson(
+      ["record", "concrete ambient write", "--dir", dir, "--scope", "scope:private"],
+      { env: { CORTEX_SCOPE: "*" } },
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(data.success).toBe(true);
+  });
+
+  test("non-recall commands reject every wildcard/multi-scope selector", async () => {
+    const dir = tempDir();
+    await initStore(dir);
+    await createScope(dir, "scope:repo-a");
+    await createScope(dir, "scope:repo-b");
+
+    const invocations: string[][] = [
+      ["prune", "--all-scopes"],
+      ["prune", "--scope", "*"],
+      ["approve", "blf_anything", "--all-scopes"],
+      ["worker", "--all-scopes"],
+      ["assert", "--claim-key", "k", "--content", "c", "--scope", "*"],
+      ["export", "--scopes", "scope:repo-a,scope:repo-b"],
+      ["sync", "--all-scopes"],
+      ["conflicts", "--all-scopes"],
+      ["graph", "--all-scopes"],
+      ["watch", "--scope", "*"],
+      ["ingest-dir", ".", "--all-scopes"],
+      ["worker", "--scopes", "scope:repo-a"],
+    ];
+
+    for (const argv of invocations) {
+      const { result, data } = await cliJson([...argv, "--dir", dir]);
+      expect(result.exitCode).not.toBe(0);
+      expect(data.success).toBe(false);
+      expect(data.code).toBe("invalid_request");
+      expect(String(data.error)).toContain(
+        "wildcard or multi-scope selectors are only allowed on recall",
+      );
+    }
+  });
+
+  test("--all-scopes still parses as a boolean on write commands (query untouched)", async () => {
+    const dir = tempDir();
+    await initStore(dir);
+    await createScope(dir, "scope:repo-a");
+
+    // `--all-scopes` between positionals must not swallow the record text.
+    const { result, data } = await cliJson([
+      "record",
+      "--all-scopes",
+      "swallowed text check",
+      "--dir",
+      dir,
+    ]);
+
+    expect(result.exitCode).not.toBe(0);
+    expect(data.code).toBe("invalid_request");
+  });
+});
+
