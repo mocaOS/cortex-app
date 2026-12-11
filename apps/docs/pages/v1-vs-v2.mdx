@@ -65,7 +65,7 @@ on the same six.
 
 | System | 6-suite composite | 5-core | all-7 | Query p50 | Query p95 |
 | --- | --- | --- | --- | --- | --- |
-| v1 — `search` (plain search) | 79.81 | — | — | 67.0 ms | 157.9 ms |
+| v1 — `/api/search` *(vector + Lucene, no LLM/rerank)* | 79.81 | — | — | 67.0 ms | 157.9 ms |
 | Tier A — Basic (CPU rerank, zero keys) | 75.56 | 85.52 | 79.05 | 16.9 ms | 66.7 ms |
 | Tier B — Improved (+ dedicated GPU reranker) | 82.29 | 89.45 | 84.82 | 266.5 ms | 676.4 ms |
 | Tier C — Embeddings (+ dense neural vectors + GPU reranker) | 86.42 | 92.36 | 88.36 | 258.6 ms | 738.7 ms |
