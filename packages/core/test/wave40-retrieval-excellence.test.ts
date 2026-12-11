@@ -1,0 +1,847 @@
+/**
+ * Wave 40C — retrieval excellence.
+ *
+ * Seven contracts, each pinned at the seam a silent regression would reopen:
+ *
+ *  1. 40C-1a — `buildCrossDocBridgeAdjacency` bridges two passages that share a
+ *     low-degree **LLM-typed** entity in `entity_links` (the live Wave 39 miss),
+ *     and still rejects `kind = 'auto'`, a `df`-hub and `untrusted_external`
+ *     evidence (I11).
+ *  2. 40C-1b — PathRAG's `entity_links` mapping (`collectEntityLinkEvidence`)
+ *     returns LLM-typed, non-hub, trusted evidence only.
+ *  3. 40C-2 — `decomposeQuery`: an indirect wh-complement stays `"simple"`, a
+ *     genuine relative clause stays `"nested_multihop"`, and a `how do … differ`
+ *     comparison wins *before* possessive decomposition with both arms present.
+ *  4. 40C-3a — `choosePolicy` with `setFragmented: true` never returns
+ *     `fast_single` even when `confidence >= tau`.
+ *  5. 40C-3b — the `comparative_dual` redundancy rule and the synthesis window
+ *     order keep on-topic/redundant passages ahead of off-domain noise.
+ *  6. 40C-4 — `selectWithCosineDedupAndBackfill` swaps a shorter paraphrase for
+ *     a richer canonical candidate (`preferReplacement`) and gates tail backfill
+ *     (`canBackfill`).
+ *  7. 40C-5 — a verification-only claim calls the reranker **exactly once** (not
+ *     twice), still invokes `verifyOrder`, counts `llmCalls: 1` before the await,
+ *     excludes `untrusted_external`, and falls back to `routed_fast` with fewer
+ *     than two trusted passages.
+ */
+
+import { describe, expect, test } from "bun:test";
+
+import {
+  choosePolicy,
+  decomposeQuery,
+  orderSynthesisCandidates,
+  selectWithCosineDedupAndBackfill,
+  shouldMarkFacetRedundant,
+  CortexEngine,
+  generateKeypair,
+  type AdjacencyNeighbor,
+  type Embedder,
+  type PrincipalKeypair,
+  type QueryDecomposer,
+  type Reranker,
+  type RerankResult,
+} from "../src/index.ts";
+
+const NOW = 1_700_000_000_000;
+
+function normalize(text: string): string {
+  return String(text ?? "").toLowerCase().replace(/\s+/gu, " ").trim();
+}
+
+interface Fixture {
+  engine: CortexEngine;
+  human: PrincipalKeypair;
+  scopeId: string;
+}
+
+function setup(
+  scopeId: string,
+  engineOptions: ConstructorParameters<typeof CortexEngine>[0] = {},
+): Fixture {
+  const engine = new CortexEngine({ now: () => NOW, ...engineOptions });
+  const human = generateKeypair(`human:${scopeId}`, "human");
+  engine.registerPrincipal(human);
+  engine.createScope({ id: scopeId, name: `wave40 ${scopeId}`, kind: "team" }, human);
+  return { engine, human, scopeId };
+}
+
+async function record(
+  fixture: Fixture,
+  evidenceId: string,
+  content: string,
+  integrity?: "untrusted_external",
+): Promise<string> {
+  const evidence = await fixture.engine.recordEvidence(
+    {
+      scopeId: fixture.scopeId,
+      evidenceId,
+      content,
+      sourceUri: `doc://${evidenceId}`,
+      cryptoShred: false,
+      ...(integrity !== undefined ? { integrity } : {}),
+    },
+    fixture.human,
+  );
+  return evidence.id;
+}
+
+function addEntity(fixture: Fixture, id: string, name: string, kind: string): void {
+  fixture.engine.writeGateway.upsertEntity({
+    id,
+    scopeId: fixture.scopeId,
+    name,
+    normalizedName: normalize(name),
+    kind,
+    createdAt: NOW,
+    createdBy: fixture.human.principalId,
+  });
+}
+
+let linkSeq = 0;
+function linkEvidence(fixture: Fixture, evidenceId: string, entityId: string): void {
+  linkSeq += 1;
+  fixture.engine.writeGateway.run(
+    `INSERT OR IGNORE INTO entity_links
+       (id, scope_id, subject_type, subject_id, entity_id, relation, created_at)
+     VALUES (?, ?, 'evidence', ?, ?, 'mentions', ?)`,
+    [`el_w40_${linkSeq}`, fixture.scopeId, evidenceId, entityId, NOW],
+  );
+}
+
+/** Uncalibrated embedder: no dense lane, so only the graph/lexical legs answer. */
+class OrthogonalEmbedder implements Embedder {
+  readonly id = "test-wave40-orthogonal@2";
+  readonly dim = 2;
+
+  embedSync(text: string): Float32Array {
+    const key = normalize(text);
+    const vector = new Float32Array(this.dim);
+    if (key.endsWith("?")) vector[0] = 1;
+    else vector[1] = 1;
+    return vector;
+  }
+
+  async embed(text: string): Promise<Float32Array> {
+    return this.embedSync(text);
+  }
+
+  async embedBatch(texts: string[]): Promise<Float32Array[]> {
+    return texts.map((text) => this.embedSync(text));
+  }
+}
+
+interface BridgeProbe {
+  buildCrossDocBridgeAdjacency(
+    scopeId: string,
+    seedIds: readonly string[],
+    evidenceVisible: ReadonlyMap<string, { integrity: string }>,
+  ): Map<string, AdjacencyNeighbor[]>;
+  collectEntityLinkEvidence(
+    scopeId: string,
+    entityIds: readonly string[],
+    maxEvidencePerEntity: number,
+    isTrusted?: (evidenceId: string) => boolean,
+  ): Array<{ entityId: string; evidenceId: string }>;
+}
+
+function bridgeProbe(fixture: Fixture): BridgeProbe {
+  return fixture.engine as unknown as BridgeProbe;
+}
+
+function visibleOf(
+  entries: Array<{ id: string; integrity?: "untrusted_external" }>,
+): Map<string, { integrity: string }> {
+  const map = new Map<string, { integrity: string }>();
+  for (const entry of entries) {
+    map.set(entry.id, { integrity: entry.integrity ?? "verified_internal" });
+  }
+  return map;
+}
+
+// ---------------------------------------------------------------------------
+// 1a. buildCrossDocBridgeAdjacency reads clean typed entity_links
+// ---------------------------------------------------------------------------
+
+describe("Wave 40C-1a: typed entity_links bridge the adjacency", () => {
+  test("a low-degree LLM-typed entity connects two seed passages", async () => {
+    const fixture = setup("scope:w40-bridge-typed");
+    try {
+      const seedA = await record(fixture, "ev-w40-a", "Alpha record of the northern survey.");
+      const seedB = await record(fixture, "ev-w40-b", "Beta record of the northern survey.");
+      addEntity(fixture, "ent_person_bridge", "Surveyor", "Person");
+      // One relation row with length-1 provenance (the live shape): `df = 1` for
+      // the relation half, while `entity_links` names both passages.
+      fixture.engine.writeGateway.run(
+        `INSERT INTO relations
+           (id, scope_id, from_entity_id, to_entity_id, predicate, source_evidence_ids_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          "rel_w40_bridge",
+          fixture.scopeId,
+          "ent_person_bridge",
+          "ent_other",
+          "surveyed",
+          JSON.stringify([seedA]),
+          NOW,
+        ],
+      );
+      linkEvidence(fixture, seedA, "ent_person_bridge");
+      linkEvidence(fixture, seedB, "ent_person_bridge");
+
+      const adjacency = bridgeProbe(fixture).buildCrossDocBridgeAdjacency(
+        fixture.scopeId,
+        [seedA],
+        visibleOf([{ id: seedA }, { id: seedB }]),
+      );
+      const neighbours = (adjacency.get(seedA) ?? []).map((entry) => entry.id);
+      expect(neighbours).toContain(seedB);
+      const weight = (adjacency.get(seedA) ?? []).find((entry) => entry.id === seedB)?.weight;
+      expect(weight).toBeGreaterThan(0);
+    } finally {
+      fixture.engine.close();
+    }
+  });
+
+  test("an untyped `auto` entity, a df-hub and untrusted evidence never bridge", async () => {
+    const fixture = setup("scope:w40-bridge-filters");
+    try {
+      const seedA = await record(fixture, "ev-w40-auto-a", "Alpha auto record.");
+      const seedB = await record(fixture, "ev-w40-auto-b", "Beta auto record.");
+      // `auto` kind is the untyped mention layer, not a typed bridge.
+      addEntity(fixture, "ent_auto_noise", "Noise", "auto");
+      linkEvidence(fixture, seedA, "ent_auto_noise");
+      linkEvidence(fixture, seedB, "ent_auto_noise");
+      expect(
+        (bridgeProbe(fixture).buildCrossDocBridgeAdjacency(
+          fixture.scopeId,
+          [seedA],
+          visibleOf([{ id: seedA }, { id: seedB }]),
+        ).get(seedA) ?? []).map((entry) => entry.id),
+      ).not.toContain(seedB);
+
+      // A typed hub whose linked-evidence count exceeds the `df` ceiling.
+      const hubSeed = await record(fixture, "ev-w40-hub-seed", "Hub seed record.");
+      const hubFillers: string[] = [];
+      for (let index = 0; index < 10; index += 1) {
+        hubFillers.push(await record(fixture, `ev-w40-hub-${index}`, `Hub filler ${index}.`));
+      }
+      addEntity(fixture, "ent_person_hub", "Generic Hub", "Person");
+      linkEvidence(fixture, hubSeed, "ent_person_hub");
+      for (const filler of hubFillers) linkEvidence(fixture, filler, "ent_person_hub");
+      const hubAdjacency = bridgeProbe(fixture).buildCrossDocBridgeAdjacency(
+        fixture.scopeId,
+        [hubSeed],
+        visibleOf([
+          { id: hubSeed },
+          ...hubFillers.map((id) => ({ id })),
+        ]),
+      );
+      const hubNeighbours = (hubAdjacency.get(hubSeed) ?? []).map((entry) => entry.id);
+      for (const filler of hubFillers) expect(hubNeighbours).not.toContain(filler);
+
+      // I11: an untrusted external page never joins the bridge adjacency.
+      const trustedSeed = await record(fixture, "ev-w40-trust-seed", "Trusted seed record.");
+      const untrusted = await record(
+        fixture,
+        "ev-w40-untrusted",
+        "Untrusted record.",
+        "untrusted_external",
+      );
+      addEntity(fixture, "ent_person_i11", "Bunker", "Person");
+      linkEvidence(fixture, trustedSeed, "ent_person_i11");
+      linkEvidence(fixture, untrusted, "ent_person_i11");
+      const i11Adjacency = bridgeProbe(fixture).buildCrossDocBridgeAdjacency(
+        fixture.scopeId,
+        [trustedSeed],
+        visibleOf([
+          { id: trustedSeed },
+          { id: untrusted, integrity: "untrusted_external" },
+        ]),
+      );
+      expect((i11Adjacency.get(trustedSeed) ?? []).map((entry) => entry.id)).not.toContain(
+        untrusted,
+      );
+    } finally {
+      fixture.engine.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 1b. PathRAG entity_links evidence mapping
+// ---------------------------------------------------------------------------
+
+describe("Wave 40C-1b: PathRAG entity_links evidence", () => {
+  test("maps LLM-typed entities only, rejects hubs and untrusted evidence", async () => {
+    const fixture = setup("scope:w40-path-links");
+    try {
+      const typed: string[] = [];
+      for (let index = 0; index < 3; index += 1) {
+        typed.push(await record(fixture, `ev-w40-typed-${index}`, `Typed passage ${index}.`));
+      }
+      const untrusted = await record(
+        fixture,
+        "ev-w40-typed-untrusted",
+        "Untrusted typed passage.",
+        "untrusted_external",
+      );
+      const autoA = await record(fixture, "ev-w40-auto-only-a", "Auto passage A.");
+      const autoB = await record(fixture, "ev-w40-auto-only-b", "Auto passage B.");
+      const hubEvidence: string[] = [];
+      for (let index = 0; index < 12; index += 1) {
+        hubEvidence.push(await record(fixture, `ev-w40-path-hub-${index}`, `Hub passage ${index}.`));
+      }
+      addEntity(fixture, "ent_person_path", "Path", "Person");
+      addEntity(fixture, "ent_auto_path", "Auto Path", "auto");
+      addEntity(fixture, "ent_person_pathhub", "Path Hub", "Person");
+      for (const id of [...typed, untrusted]) linkEvidence(fixture, id, "ent_person_path");
+      linkEvidence(fixture, autoA, "ent_auto_path");
+      linkEvidence(fixture, autoB, "ent_auto_path");
+      for (const id of hubEvidence) linkEvidence(fixture, id, "ent_person_pathhub");
+
+      const rows = bridgeProbe(fixture).collectEntityLinkEvidence(
+        fixture.scopeId,
+        ["ent_person_path", "ent_auto_path", "ent_person_pathhub"],
+        8,
+        (evidenceId) => evidenceId !== untrusted,
+      );
+      const entityIds = new Set(rows.map((row) => row.entityId));
+      expect(entityIds).toEqual(new Set(["ent_person_path"]));
+      expect(rows.map((row) => row.evidenceId).sort()).toEqual([...typed].sort());
+      expect(rows.map((row) => row.evidenceId)).not.toContain(untrusted);
+      expect(rows.map((row) => row.evidenceId)).not.toContain(autoA);
+      for (const id of hubEvidence) {
+        expect(rows.map((row) => row.evidenceId)).not.toContain(id);
+      }
+    } finally {
+      fixture.engine.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. decomposeQuery structural fixes
+// ---------------------------------------------------------------------------
+
+describe("Wave 40C-2: decomposeQuery structural fixes", () => {
+  test("an indirect wh-complement stays simple", () => {
+    const decomposition = decomposeQuery(
+      "What disagreement arose about who owns the artwork?",
+    );
+    expect(decomposition.kind).toBe("simple");
+  });
+
+  test("a genuine relative-clause chain stays nested_multihop", () => {
+    const decomposition = decomposeQuery(
+      "Who is the father of the artist who painted Head I?",
+    );
+    expect(decomposition.kind).toBe("nested_multihop");
+    expect(decomposition.subQueries.length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("how-do … differ is a comparison with BOTH arms", () => {
+    const decomposition = decomposeQuery(
+      "How do Tessera's five-replica quorum and the LIG byzantine profile differ in what they tolerate?",
+    );
+    expect(decomposition.kind).toBe("comparison");
+    expect(decomposition.subQueries.length).toBe(2);
+    const joined = decomposition.subQueries.join("\n").toLowerCase();
+    expect(joined).toContain("tessera");
+    expect(joined).toContain("quorum");
+    expect(joined).toContain("lig");
+    expect(joined).toContain("byzantine");
+    // The first arm never carries the second arm's identity and vice versa.
+    expect(decomposition.subQueries[0]?.toLowerCase()).not.toContain("lig");
+    expect(decomposition.subQueries[1]?.toLowerCase()).not.toContain("tessera");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3a. choosePolicy ↔ setFragmented consistency
+// ---------------------------------------------------------------------------
+
+describe("Wave 40C-3a: setFragmented outranks the flat rung", () => {
+  test("a confident but fragmented window never takes fast_single", () => {
+    const policy = choosePolicy({
+      query: "What is the mascot of William J. Ripple's university?",
+      decomposition: {
+        kind: "nested_multihop",
+        subQueries: ["mascot william ripple", "university of william ripple"],
+        anchorEntities: ["William J. Ripple"],
+      },
+      confidence: 0.92,
+      tau: 0.55,
+      setFragmented: true,
+    });
+    expect(policy.profile).not.toBe("fast_single");
+    expect(policy.maxDepth).toBeGreaterThanOrEqual(2);
+  });
+
+  test("the same confident window without fragmentation stays fast_single", () => {
+    const policy = choosePolicy({
+      query: "What is the mascot of William J. Ripple's university?",
+      confidence: 0.92,
+      tau: 0.55,
+    });
+    expect(policy.profile).toBe("fast_single");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3b. comparative_dual / global_synthesis demotion
+// ---------------------------------------------------------------------------
+
+interface ScoredItem {
+  id: string;
+  score: number;
+}
+
+describe("Wave 40C-3b: synthesis windows keep on-topic passages ahead of noise", () => {
+  test("comparative_dual never treats a Minor/Minor edge as redundancy", () => {
+    const edge = { labelForward: "Minor", labelBackward: "Minor", gain: 0.25 };
+    expect(
+      shouldMarkFacetRedundant({
+        profile: "comparative_dual",
+        ...edge,
+        redundantMaxGain: 0.3,
+      }),
+    ).toBe(false);
+    // A true Redundant/Redundant pair is still a duplicate.
+    expect(
+      shouldMarkFacetRedundant({
+        profile: "comparative_dual",
+        labelForward: "Redundant",
+        labelBackward: "Redundant",
+        gain: 1,
+        redundantMaxGain: 0.3,
+      }),
+    ).toBe(true);
+    // Every other profile keeps the historical low-gain rule.
+    expect(
+      shouldMarkFacetRedundant({
+        profile: "global_synthesis",
+        ...edge,
+        redundantMaxGain: 0.3,
+      }),
+    ).toBe(true);
+  });
+
+  test("a redundant vetted tail never falls behind unvetted off-domain passages", () => {
+    const head: ScoredItem[] = [{ id: "head", score: 1 }];
+    const rest: ScoredItem[] = [
+      { id: "distinct-vetted", score: 0.8 },
+      { id: "redundant-vetted", score: 0.7 },
+      { id: "off-domain", score: 0.2 },
+    ];
+    const ordered = orderSynthesisCandidates<ScoredItem>({
+      head,
+      rest,
+      isRedundant: (item) => item.id === "redundant-vetted",
+      isVetted: (item) => item.id !== "off-domain",
+      calibrated: true,
+      protectVetted: true,
+    });
+    expect(ordered.map((item) => item.id)).toEqual([
+      "head",
+      "distinct-vetted",
+      "redundant-vetted",
+      "off-domain",
+    ]);
+    // An uncalibrated window keeps the historical order (no vetted protection).
+    const legacy = orderSynthesisCandidates<ScoredItem>({
+      head,
+      rest,
+      isRedundant: (item) => item.id === "redundant-vetted",
+      isVetted: (item) => item.id !== "off-domain",
+      calibrated: false,
+      protectVetted: true,
+    });
+    expect(legacy.map((item) => item.id)).toEqual([
+      "head",
+      "distinct-vetted",
+      "off-domain",
+      "redundant-vetted",
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. selectWithCosineDedupAndBackfill preferReplacement / canBackfill
+// ---------------------------------------------------------------------------
+
+interface DedupItem {
+  id: string;
+  content: string;
+  score: number;
+}
+
+function vec(x: number, y: number): Float32Array {
+  return new Float32Array([x, y]);
+}
+
+describe("Wave 40C-4: canonical-over-paraphrase dedup", () => {
+  const shortParaphrase: DedupItem = { id: "dup", content: "short", score: 0.9 };
+  const canonical: DedupItem = { id: "canonical", content: "a much richer canonical document", score: 0.88 };
+  const vectors = new Map<string, Float32Array>([
+    ["dup", vec(1, 0)],
+    ["canonical", vec(1, 0)],
+  ]);
+
+  test("default keeps the first (shorter) duplicate", () => {
+    const selection = selectWithCosineDedupAndBackfill(
+      [shortParaphrase, canonical],
+      2,
+      (item) => vectors.get(item.id),
+      0.9,
+    );
+    expect(selection.selected.map((item) => item.id)).toEqual(["dup"]);
+    expect(selection.dropped).toBe(1);
+  });
+
+  test("preferReplacement swaps in the richer canonical candidate", () => {
+    const selection = selectWithCosineDedupAndBackfill(
+      [shortParaphrase, canonical],
+      2,
+      (item) => vectors.get(item.id),
+      0.9,
+      {
+        preferReplacement: (incumbent, candidate) =>
+          candidate.content.length > incumbent.content.length * 1.15,
+      },
+    );
+    expect(selection.selected.map((item) => item.id)).toEqual(["canonical"]);
+    expect(selection.dropped).toBe(0);
+  });
+
+  test("canBackfill keeps an off-domain tail passage out of a freed slot", () => {
+    const first: DedupItem = { id: "first", content: "first", score: 0.9 };
+    const duplicate: DedupItem = { id: "first-dup", content: "first", score: 0.89 };
+    const offDomain: DedupItem = { id: "off-domain", content: "off", score: 0.1 };
+    const onTopic: DedupItem = { id: "on-topic", content: "on", score: 0.8 };
+    const pool = [first, duplicate, offDomain, onTopic];
+    const allVectors = new Map<string, Float32Array>([
+      ["first", vec(1, 0)],
+      ["first-dup", vec(1, 0)],
+      ["off-domain", vec(0, 1)],
+      ["on-topic", vec(0.5, Math.sqrt(1 - 0.25))],
+    ]);
+    const gated = selectWithCosineDedupAndBackfill(
+      pool,
+      2,
+      (item) => allVectors.get(item.id),
+      0.9,
+      { canBackfill: (candidate) => candidate.id !== "off-domain" },
+    );
+    expect(gated.selected.map((item) => item.id)).toEqual(["first", "on-topic"]);
+    const ungated = selectWithCosineDedupAndBackfill(
+      pool,
+      2,
+      (item) => allVectors.get(item.id),
+      0.9,
+    );
+    expect(ungated.selected.map((item) => item.id)).toEqual(["first", "off-domain"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. verificationOnly: one reranker call, honest call count, I11
+// ---------------------------------------------------------------------------
+
+class ClaimEmbedder implements Embedder {
+  readonly id = "test-wave40-claim@4";
+  readonly dim = 4;
+  readonly minCosine = 0.3;
+
+  embedSync(text: string): Float32Array {
+    const key = normalize(text);
+    const vector = new Float32Array(this.dim);
+    if (key.startsWith("colchicine inhibits tubulin polymerization")) {
+      vector[0] = 1;
+      return vector;
+    }
+    if (key.includes("background")) {
+      vector[0] = 0.55;
+      vector[1] = Math.sqrt(1 - 0.55 * 0.55);
+      return vector;
+    }
+    if (key.includes("murine")) {
+      vector[0] = 0.52;
+      vector[2] = Math.sqrt(1 - 0.52 * 0.52);
+      return vector;
+    }
+    if (key.includes("unrelated")) {
+      vector[0] = 0.2;
+      vector[3] = Math.sqrt(1 - 0.04);
+      return vector;
+    }
+    vector[0] = 0.5;
+    vector[1] = Math.sqrt(1 - 0.25);
+    return vector;
+  }
+
+  async embed(text: string): Promise<Float32Array> {
+    return this.embedSync(text);
+  }
+
+  async embedBatch(texts: string[]): Promise<Float32Array[]> {
+    return texts.map((text) => this.embedSync(text));
+  }
+}
+
+class CountingReranker implements Reranker {
+  readonly id = "test-wave40-reranker";
+  readonly mode = "gpu" as const;
+  calls = 0;
+
+  async rerank(
+    _query: string,
+    documents: string[],
+    _topN?: number,
+  ): Promise<RerankResult[]> {
+    this.calls += 1;
+    return documents.map((_document, index) => ({
+      index,
+      score: Math.max(0.1, 0.5 - index * 0.02),
+    }));
+  }
+}
+
+class VerifyingDecomposer implements QueryDecomposer {
+  readonly id = "decomposer:wave40-verify";
+  readonly calls: Array<{ query: string; passages: readonly string[] }> = [];
+
+  async decompose(): Promise<string[]> {
+    return [];
+  }
+
+  async verifyOrder(query: string, passages: readonly string[]): Promise<number[]> {
+    this.calls.push({ query, passages: [...passages] });
+    return passages.map((_unused, index) => index).reverse();
+  }
+}
+
+class ThrowingDecomposer implements QueryDecomposer {
+  readonly id = "decomposer:wave40-throw";
+  calls = 0;
+
+  async decompose(): Promise<string[]> {
+    return [];
+  }
+
+  async verifyOrder(): Promise<number[]> {
+    this.calls += 1;
+    throw new Error("verifier outage");
+  }
+}
+
+const CLAIM = "Colchicine inhibits tubulin polymerization in the liver of mice.";
+
+async function recordClaimCorpus(fixture: Fixture): Promise<void> {
+  const records: Array<{ id: string; content: string }> = [
+    {
+      id: "ev-background",
+      content: normalize(
+        "Background: colchicine inhibits tubulin polymerization and is used for gout flares in mice models.",
+      ),
+    },
+    {
+      id: "ev-murine",
+      content: normalize(
+        "In a murine liver model the hepatic tubulin polymer mass fell 41 percent after one colchicine dose.",
+      ),
+    },
+    {
+      id: "ev-unrelated",
+      content: normalize("Unrelated review of dietary guidelines and appointment notes."),
+    },
+  ];
+  for (const entry of records) {
+    await fixture.engine.recordEvidence(
+      {
+        scopeId: fixture.scopeId,
+        evidenceId: entry.id,
+        content: entry.content,
+        sourceUri: `doc://${entry.id}`,
+        cryptoShred: false,
+      },
+      fixture.human,
+    );
+  }
+}
+
+describe("Wave 40C-5: verification-only charges one pipeline and one call", () => {
+  test("the reranker runs exactly once and verifyOrder is still invoked", async () => {
+    const decomposer = new VerifyingDecomposer();
+    const reranker = new CountingReranker();
+    const fixture = setup("scope:w40-verify-once", {
+      embedder: new ClaimEmbedder(),
+      queryDecomposer: decomposer,
+      reranker,
+    });
+    try {
+      await recordClaimCorpus(fixture);
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: CLAIM,
+        k: 3,
+        useDecomposer: true,
+        rerank: true,
+      });
+      // The old verification-only path re-ran the pipeline and its GPU
+      // reranker; the fast pass plus the verification now share one run.
+      expect(reranker.calls).toBe(1);
+      expect(decomposer.calls).toHaveLength(1);
+      expect(response.stats.router?.route).toBe("escalated");
+      expect(response.stats.router?.reasonCodes).toContain("claim_verification");
+      expect(response.stats.router?.llmCalls).toBe(1);
+      // The verification order leads: the murine evidence is promoted.
+      const evidenceIds = response.items
+        .filter((item) => item.type === "evidence")
+        .map((item) => item.id);
+      expect(evidenceIds[0]).toBe("ev-murine");
+    } finally {
+      fixture.engine.close();
+    }
+  });
+
+  test("I11: an untrusted external passage never reaches verifyOrder", async () => {
+    const decomposer = new VerifyingDecomposer();
+    const fixture = setup("scope:w40-verify-i11", {
+      embedder: new ClaimEmbedder(),
+      queryDecomposer: decomposer,
+    });
+    try {
+      await recordClaimCorpus(fixture);
+      await record(
+        fixture,
+        "ev-rumor",
+        normalize(
+          "Rumor: colchicine inhibits tubulin polymerization in the liver of mice better than anything.",
+        ),
+        "untrusted_external",
+      );
+      await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: CLAIM,
+        k: 3,
+        useDecomposer: true,
+      });
+      expect(decomposer.calls.length).toBeGreaterThanOrEqual(1);
+      expect((decomposer.calls[0]?.passages ?? []).join("\n").toLowerCase()).not.toContain(
+        "rumor",
+      );
+    } finally {
+      fixture.engine.close();
+    }
+  });
+
+  test("a throwing verifier is still counted as one call", async () => {
+    const decomposer = new ThrowingDecomposer();
+    const fixture = setup("scope:w40-verify-throw", {
+      embedder: new ClaimEmbedder(),
+      queryDecomposer: decomposer,
+    });
+    try {
+      await recordClaimCorpus(fixture);
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: CLAIM,
+        k: 3,
+        useDecomposer: true,
+      });
+      expect(decomposer.calls).toBe(1);
+      expect(response.stats.router?.route).toBe("escalated");
+      expect(response.stats.router?.llmCalls).toBe(1);
+    } finally {
+      fixture.engine.close();
+    }
+  });
+
+  test("fewer than two trusted passages falls back to routed_fast", async () => {
+    const decomposer = new VerifyingDecomposer();
+    const engine = new CortexEngine({
+      now: () => NOW,
+      embedder: new ClaimEmbedder(),
+      queryDecomposer: decomposer,
+    });
+    try {
+      const fakeResponse = {
+        status: "ok",
+        items: [],
+        watchDeltas: [],
+        fencedContext: "",
+        stats: {
+          scopeId: "scope:x",
+          query: CLAIM,
+          k: 3,
+          fts: { candidates: 0, bestScore: 0 },
+          vector: { candidates: 0, bestScore: 0 },
+          ppr: { candidates: 0, bestScore: 0 },
+          fusedCandidates: 0,
+          returned: 0,
+          abstained: false,
+          elapsedMs: 0,
+          reranked: false,
+          rerankMs: 0,
+          recognitionMemory: false,
+          recognitionFiltered: false,
+          propositionsLifted: 0,
+          triplesMatched: 0,
+          contextHits: 0,
+          communitiesMatched: 0,
+          excerptedItems: 0,
+          usedTokens: 0,
+        },
+        instruction: false,
+      } as unknown;
+      const fast = {
+        response: fakeResponse,
+        telemetry: {
+          claimVerificationCandidates: [
+            {
+              id: "only",
+              type: "evidence",
+              scopeId: "scope:x",
+              score: 0.5,
+              content: "Only one trusted passage.",
+              instruction: false,
+              contentHash: "hash",
+              integrity: "verified_internal",
+              recordedAt: NOW,
+            },
+          ],
+        },
+      } as unknown;
+      const fallback = { items: [], stats: { router: { route: "routed_fast", llmCalls: 0 } } };
+      const routedFast = (): unknown => fallback;
+      const policy = choosePolicy({ query: CLAIM, confidence: 0.9, tau: 0.55 });
+      const result = await (
+        engine as unknown as {
+          applyClaimVerificationToFastResult(
+            request: unknown,
+            fast: unknown,
+            confidence: number,
+            tau: number,
+            policy: unknown,
+            routedFastResponse: () => unknown,
+          ): Promise<unknown>;
+        }
+      ).applyClaimVerificationToFastResult(
+        { scopeId: "scope:x", query: CLAIM, k: 3 },
+        fast,
+        0.9,
+        0.55,
+        policy,
+        routedFast,
+      );
+      expect(result).toBe(fallback);
+      expect(decomposer.calls).toHaveLength(0);
+      expect(
+        (fallback.stats.router as { route: string }).route,
+      ).toBe("routed_fast");
+    } finally {
+      engine.close();
+    }
+  });
+});

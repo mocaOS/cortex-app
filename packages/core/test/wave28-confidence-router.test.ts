@@ -852,9 +852,12 @@ describe("phase 4 calibration", () => {
     expect(decision.reasonCodes).toEqual(["routed_fast"]);
   });
 
-  test("a crisp single-document dense hit overrides a tentative nested decomposition, but a 3-hop chain still escalates", () => {
-    // The decomposer does flag a "who" clause, but one passage answers whole.
-    expect(decomposeQuery(PARAPHRASE_QUERY).kind).toBe("nested_multihop");
+  test("a crisp single-document dense hit keeps a wh-complement question fast, but a 3-hop chain still escalates", () => {
+    // Wave 40C: a bare `who` after an indirect-question preposition ("about who
+    // owns …") with zero anchors is a wh-complement, not a relative-clause hop,
+    // so the decomposer now correctly leaves it `"simple"`; the crisp dense hit
+    // still routes fast.
+    expect(decomposeQuery(PARAPHRASE_QUERY).kind).toBe("simple");
     expect(PARAPHRASE_WINDOW[0]?.denseScore).toBe(0.84);
     expect(PARAPHRASE_WINDOW[1]?.denseScore).toBe(0.68);
 

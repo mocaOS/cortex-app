@@ -154,6 +154,13 @@ export interface ChoosePolicyInput {
   tau?: number;
   isGlobal?: boolean;
   /**
+   * Wave 40C: the fast pass's own window is structurally fragmented
+   * (`assessment.components.setFragmented`), so the router escalated even when
+   * `confidence >= tau`. The flat single-hop rung must yield to a multi-hop
+   * policy here: a confident single hit is one fragment of a chain.
+   */
+  setFragmented?: boolean;
+  /**
    * Caller-asserted comparison intent (the router's comparative route).
    *
    * It only preempts {@link ChoosePolicyInput.isGlobal} when the query names
@@ -504,7 +511,10 @@ export function choosePolicy(input: ChoosePolicyInput): TraversalPolicy {
   const facetCount = Math.max(0, Math.floor(finiteOr(input.facetCount, 0)));
 
   // 1. Confident enough for a single flat pass: no bridging, no model call.
-  if (confidence >= tau) {
+  // A fragmented window is the exception: `routeQuery` escalated it precisely
+  // because a confident single hit is one disconnected fragment of a chain, so
+  // the flat rung must fall through to the multi-hop policy below.
+  if (confidence >= tau && input.setFragmented !== true) {
     return makePolicy(
       "fast_single",
       "named_entity",
