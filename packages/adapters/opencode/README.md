@@ -21,7 +21,8 @@ opencode mcp add cortex-local --env CORTEX_URL={env:CORTEX_URL} \
   -- npx -y @mocaos/cortex-mcp
 
 # 2. Add the skills
-npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a opencode
+npx skills add https://cortexskills.org/cortex -a opencode
+npx skills add https://cortexskills.org/mcp -a opencode
 
 # 3. Confirm
 opencode mcp list

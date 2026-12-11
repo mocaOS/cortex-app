@@ -147,7 +147,10 @@ export interface ClaudeHooksOptions {
 export interface ClaudeInstallCommandsOptions extends ClaudeMcpOptions {
   /** Scope written into the `claude mcp add` lines. Defaults to `"local"`. */
   scope?: ClaudeMcpScope;
-  /** Skills repository. Defaults to `mocaOS/cortex-skills`. */
+  /**
+   * Skills source base: a site base URL (`https://cortexskills.org`, the default) or a
+   * repository reference (`owner/repo`). Each skill installs from `<base>/<skill>`.
+   */
   skillsRepo?: string;
   /** Skills to install. Defaults to `["cortex", "mcp"]`. */
   skills?: string[];
@@ -173,7 +176,7 @@ export const CORTEX_CLAUDE_MCP_ARGS = ["-y", "@mocaos/cortex-mcp"] as const;
 export const CORTEX_CLAUDE_ENV_API_KEY = "CORTEX_API_KEY";
 export const CORTEX_CLAUDE_ENV_URL = "CORTEX_URL";
 export const CORTEX_CLAUDE_ENV_SCOPE = "CORTEX_SCOPE";
-export const CORTEX_CLAUDE_DEFAULT_SKILLS_REPO = "mocaOS/cortex-skills";
+export const CORTEX_CLAUDE_DEFAULT_SKILLS_REPO = "https://cortexskills.org";
 export const CORTEX_CLAUDE_DEFAULT_SKILLS = ["cortex", "mcp"] as const;
 export const CORTEX_CLAUDE_DEFAULT_BRIEF_QUERY = "project standing brief";
 export const CORTEX_CLAUDE_DEFAULT_CHECKPOINT_SOURCE_CLASS =
@@ -408,8 +411,9 @@ export function serializeClaudeHooksSettings(
  * `claude mcp add --transport http` writes the typed remote entry directly;
  * the header keeps the `${CORTEX_API_KEY}` placeholder inside single quotes so
  * the shell does not expand it (Claude Code expands it at connect time). The
- * stdio line mirrors the committed `cortex-local` entry, and `npx skills add`
- * is the only truthful one-liner for the skill.
+ * stdio line mirrors the committed `cortex-local` entry, and the `npx skills add`
+ * lines are the canonical per-skill source URLs (`https://cortexskills.org/<skill>`)
+ * chained with `&&` so the whole block stays copy-pasteable.
  */
 export function buildClaudeInstallCommands(
   options: ClaudeInstallCommandsOptions = {},
@@ -466,10 +470,13 @@ export function buildClaudeInstallCommands(
     options.skillsRepo ?? CORTEX_CLAUDE_DEFAULT_SKILLS_REPO,
   );
   const skills = normalizeSkills(options.skills ?? [...CORTEX_CLAUDE_DEFAULT_SKILLS]);
-  const skillFlags = skills.map((skill) => `--skill ${shellQuote(skill)}`).join(" ");
-  const skillsAdd =
-    `npx skills add ${shellQuote(skillsRepo)} ${skillFlags} -a claude-code` +
-    (options.global ? " -g" : "");
+  const skillsAdd = skills
+    .map(
+      (skill) =>
+        `npx skills add ${shellQuote(`${skillsRepo}/${skill}`)} -a claude-code` +
+        (options.global ? " -g" : ""),
+    )
+    .join(" && ");
 
   return {
     addHttp,
@@ -793,9 +800,9 @@ function normalizeIncludedEvents(value: ClaudeHookEvent[] | undefined): ClaudeHo
 }
 
 function normalizeSkillsRepo(value: string): string {
-  const repo = value.trim();
+  const repo = value.trim().replace(/\/+$/, "");
   if (repo === "" || /[\r\n]/.test(repo)) {
-    throw new Error("skillsRepo must be a non-empty single-line repository reference");
+    throw new Error("skillsRepo must be a non-empty single-line skills source");
   }
   return repo;
 }

@@ -31,6 +31,9 @@ export const CORTEX_ENV_API_KEY = "CORTEX_API_KEY";
 /** Skills directories OpenCode reads without extra wiring. */
 export const CORTEX_DEFAULT_SKILLS_DIRS = [".opencode/skills"] as const;
 
+/** Skills source base; every skill installs from `<base>/<skill>`. */
+export const CORTEX_DEFAULT_SKILLS_REPO = "https://cortexskills.org";
+
 const SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -126,7 +129,10 @@ export interface OpenCodeInstallCommandsOptions {
   scopeId?: string;
   urlEnv?: string;
   scopeEnv?: string;
-  /** `mocaOS/cortex-skills` by default. */
+  /**
+   * Skills source base: a site base URL (`https://cortexskills.org`, the default) or a
+   * repository reference (`owner/repo`). Each skill installs from `<base>/<skill>`.
+   */
   skillsRepo?: string;
   /** Skills to install. Defaults to `["cortex", "mcp"]`. */
   skills?: string[];
@@ -268,7 +274,9 @@ export function buildOpenCodeInstallCommands(
   const apiKey = normalizeApiKey(options.apiKey);
   const baseUrl = toMcpUrl(options.baseUrl ?? CORTEX_MCP_DEFAULT_BASE_URL);
   const scopeId = normalizeScope(options.scopeId);
-  const skillsRepo = (options.skillsRepo ?? "mocaOS/cortex-skills").trim();
+  const skillsRepo = (options.skillsRepo ?? CORTEX_DEFAULT_SKILLS_REPO)
+    .trim()
+    .replace(/\/+$/, "");
   if (!skillsRepo) throw new Error("buildOpenCodeInstallCommands: skillsRepo is required");
   const skills = (options.skills ?? ["cortex", "mcp"]).map((skill) => skill.trim()).filter(Boolean);
   if (skills.length === 0) throw new Error("buildOpenCodeInstallCommands: at least one skill is required");
@@ -289,9 +297,13 @@ export function buildOpenCodeInstallCommands(
     ` -- ${options.command ?? CORTEX_MCP_DEFAULT_COMMAND} ` +
     (options.args ?? [...CORTEX_MCP_DEFAULT_ARGS]).map(shellQuote).join(" ");
 
-  const skillFlags = skills.map((skill) => `--skill ${skill}`).join(" ");
-  const skillsAdd =
-    `npx skills add ${skillsRepo} ${skillFlags} -a opencode` + (options.global ? " -g" : "");
+  const skillsAdd = skills
+    .map(
+      (skill) =>
+        `npx skills add ${shellQuote(`${skillsRepo}/${skill}`)} -a opencode` +
+        (options.global ? " -g" : ""),
+    )
+    .join(" && ");
 
   const commands = [remoteAdd, localAdd, "opencode mcp list", skillsAdd];
   return { remoteAdd, localAdd, list: "opencode mcp list", skillsAdd, commands };

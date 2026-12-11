@@ -168,7 +168,8 @@ describe("OpenCode V2 config generation", () => {
     );
     expect(commands.localAdd.endsWith("-- npx -y @mocaos/cortex-mcp")).toBe(true);
     expect(commands.skillsAdd).toBe(
-      "npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a opencode",
+      "npx skills add https://cortexskills.org/cortex -a opencode && " +
+        "npx skills add https://cortexskills.org/mcp -a opencode",
     );
     expect(commands.list).toBe("opencode mcp list");
     expect(commands.commands).toHaveLength(4);
@@ -183,7 +184,7 @@ describe("OpenCode V2 config generation", () => {
     expect(global.remoteAdd).toContain("--url https://cortex.example.com/mcp");
     expect(global.localAdd).toContain("--env CORTEX_SCOPE=scope:team");
     expect(global.skillsAdd).toBe(
-      "npx skills add mocaOS/cortex-skills --skill cortex -a opencode -g",
+      "npx skills add https://cortexskills.org/cortex -a opencode -g",
     );
   });
 });

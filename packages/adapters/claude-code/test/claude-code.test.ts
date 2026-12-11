@@ -403,7 +403,8 @@ describe("buildClaudeInstallCommands — exact CLI strings", () => {
     );
     expect(commands.list).toBe("claude mcp list");
     expect(commands.skillsAdd).toBe(
-      "npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a claude-code",
+      "npx skills add https://cortexskills.org/cortex -a claude-code && " +
+        "npx skills add https://cortexskills.org/mcp -a claude-code",
     );
     expect(commands.commands).toEqual([
       commands.addHttp,
@@ -428,8 +429,8 @@ describe("buildClaudeInstallCommands — exact CLI strings", () => {
     expect(commands.addStdio).toContain("--scope project");
     expect(commands.addStdio).toContain("CORTEX_SCOPE=team_pricing");
     expect(commands.addStdio).toContain("CORTEX_API_KEY=cortex_rw_test");
-    expect(commands.skillsAdd).toContain("--skill cortex");
-    expect(commands.skillsAdd).not.toContain("--skill mcp");
+    expect(commands.skillsAdd).toContain("https://cortexskills.org/cortex");
+    expect(commands.skillsAdd).not.toContain("https://cortexskills.org/mcp");
     expect(commands.skillsAdd.endsWith(" -g")).toBe(true);
   });
 

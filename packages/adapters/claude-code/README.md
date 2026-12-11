@@ -114,7 +114,8 @@ claude mcp add cortex-local \
   --env 'CORTEX_API_KEY=${CORTEX_API_KEY}' \
   -- npx -y @mocaos/cortex-mcp
 claude mcp list
-npx skills add mocaOS/cortex-skills --skill cortex --skill mcp -a claude-code
+npx skills add https://cortexskills.org/cortex -a claude-code
+npx skills add https://cortexskills.org/mcp -a claude-code
 ```
 
 The header and key env value are single-quoted so the shell does **not** expand
