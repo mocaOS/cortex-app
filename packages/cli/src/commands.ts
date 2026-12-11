@@ -13,12 +13,20 @@ import { homedir } from "node:os";
 import { basename, join, relative, resolve, sep } from "node:path";
 
 import {
+  ALL_SCOPES_WILDCARD,
   CortexEngine,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
+  STANDING_ORDER,
   SystemOneDecisionsClient,
+  computeScopeFacets,
+  fenceMultiScopeItems,
   type EvidenceInput,
   type PrincipalKind,
+  type RecallItem,
+  type RecallRequest,
+  type RecallResponse,
+  type Standing,
   type SyncBundle,
   type SyncImportResult,
 } from "@mocaos/cortex-core";
@@ -68,6 +76,7 @@ import {
   resolveScopeId,
   assertFromPayload,
   syncExporterDescriptor,
+  toEpochMs,
   workFromPayload,
   type CortexHttpContext,
   type CortexHttpOptions,
@@ -135,6 +144,7 @@ const BOOLEAN_FLAGS = new Set([
   "require-checksums",
   "include-contested",
   "hard-forget",
+  "all-scopes",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -324,9 +334,16 @@ export function openCliContext(options: CliContextOptions = {}): CliContext {
     embedConcurrency: models.summary.capabilities.embeddings.concurrency,
   });
   engine.registerPrincipal(identity);
+  /**
+   * A wildcard (`--scope "*"` / `CORTEX_SCOPE="*"`) is a *read* selector, not a
+   * concrete write target: resolve the usual single-scope default instead of
+   * failing scope resolution, so `cortex recall --all-scopes` and the R5 write
+   * guard (not `scope.not_found`) decide what happens next.
+   */
+  const requestedScope = options.scopeId ?? env.CORTEX_SCOPE;
   const scopeId = resolveScopeId(
     engine,
-    options.scopeId ?? env.CORTEX_SCOPE,
+    requestedScope?.trim() === ALL_SCOPES_WILDCARD ? undefined : requestedScope,
     DEFAULT_PRIVATE_SCOPE_ID,
   );
   return {
@@ -527,7 +544,7 @@ Global options:
   --json                      Machine-readable JSON output
   --dir <dataDir>             Data directory (default ~/.cortex)
   --db <path>                 Explicit SQLite database path
-  --scope <id>                Scope id (default scope:private)
+  --scope <id>                Concrete scope id (default scope:private or CORTEX_SCOPE)
   --principal <id>            Principal id used on first init
   -h, --help                  Show this help
   -V, --version               Print the version
@@ -537,8 +554,14 @@ Record options:
   --valid-at <iso> --metadata <json> --integrity <level>
 
 Recall options:
-  --k <n> --max-tokens <n> --min-standing <standing> --as-of <iso>
+  --k <n> --max-tokens <n> --min-standing <standing>
+  --as-of <iso|ms> --as-of-recorded <iso|ms> --source-prefix <uri>
   --include-history
+  --scope <id>                Search exactly one concrete scope
+  --scopes <a,b>              Search a comma-separated list (alias "private" ok)
+  --all-scopes                Search every scope in the store
+  Recall defaults to every scope; CORTEX_SCOPE pins one scope unless
+  --all-scopes or --scope "*" is passed. Writes stay strictly single-scope.
 
 Assert options:
   --claim-key <key> --content <text> --derived-from <id> (repeatable)
@@ -674,11 +697,418 @@ function relationFlag(value: string): JsonObject {
   return { from, predicate, to };
 }
 
+// ---------------------------------------------------------------------------
+// multi-scope selectors (`cortex/multi-scope@1` R1–R5)
+// ---------------------------------------------------------------------------
+
+/**
+ * True when the invocation carries a read-only scope selector: a wildcard
+ * `--scope "*"`, any `--scopes` list, `--all-scopes`, or an ambient
+ * `CORTEX_SCOPE="*"` that no explicit concrete `--scope` overrides.
+ */
+function hasReadOnlyScopeSelector(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+): boolean {
+  if (bool(args, "all-scopes")) return true;
+  if (args.flags.has("scopes")) return true;
+  const scope = flag(args, "scope");
+  if (scope !== undefined && scope.trim() === ALL_SCOPES_WILDCARD) return true;
+  const hasConcreteScope =
+    scope !== undefined && scope.trim().length > 0 && scope.trim() !== ALL_SCOPES_WILDCARD;
+  return !hasConcreteScope && env.CORTEX_SCOPE?.trim() === ALL_SCOPES_WILDCARD;
+}
+
+/**
+ * One central choke point for every command except `recall`: a wildcard or
+ * plural scope selector is a read-only recall concept (R5), so
+ * `approve`, `worker`, `watch-dir`, `sync`, `import-*`, `conflicts`, `prune`,
+ * `compile-skill`, `graph` and every write fail closed here — including when
+ * the wildcard arrives through `CORTEX_SCOPE="*"` instead of `--scope`.
+ */
+function assertWildcardScopesAllowed(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+): void {
+  if (!hasReadOnlyScopeSelector(args, env)) return;
+  throw new CortexError(
+    "invalid_request",
+    "wildcard or multi-scope selectors are only allowed on recall (not single-scope or write commands)",
+  );
+}
+
+/** R5: writes target exactly one concrete scope, never a wildcard or a list. */
+function assertSingleScopeWrite(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+): void {
+  if (hasReadOnlyScopeSelector(args, env)) {
+    throw new CortexError(
+      "invalid_request",
+      "wildcard or multi-scope selectors are not allowed for write commands",
+    );
+  }
+}
+
+type RecallScopeSelection =
+  | { kind: "single"; scopeId: string }
+  | { kind: "multi"; scopeIds: readonly string[] | "*" };
+
+/**
+ * Resolve one explicit scope selector against existing scopes.
+ *
+ * Mirrors `resolveScopeId` alias normalization (`"private"` ↔
+ * `"scope:private"`) but fails with `invalid_request` on an empty entry and
+ * `scope.not_found` on an unknown one, so a typo never silently narrows a
+ * multi-scope read.
+ */
+function resolveExplicitScope(engine: CortexEngine, raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new CortexError("invalid_request", "--scopes entries must be non-empty scope ids");
+  }
+  if (engine.getScope(trimmed)) return trimmed;
+  if (!trimmed.startsWith("scope:") && engine.getScope(`scope:${trimmed}`)) {
+    return `scope:${trimmed}`;
+  }
+  if (trimmed.startsWith("scope:") && engine.getScope(trimmed.slice(6))) {
+    return trimmed.slice(6);
+  }
+  throw new CortexError("scope.not_found", `scope ${trimmed} does not exist`, {
+    scopeId: trimmed,
+  });
+}
+
+/**
+ * Parse `--scopes a,b`. Empty entries, `[]` and a wildcard mixed with concrete
+ * scopes are caller errors (R1); duplicates collapse while preserving order.
+ */
+function parseScopeList(engine: CortexEngine, raw: string): readonly string[] | "*" {
+  const entries = raw.split(",").map((entry) => entry.trim());
+  if (entries.some((entry) => entry.length === 0)) {
+    throw new CortexError(
+      "invalid_request",
+      "--scopes must be a comma-separated list of non-empty scope ids",
+    );
+  }
+  if (entries.includes(ALL_SCOPES_WILDCARD)) {
+    if (entries.length > 1) {
+      throw new CortexError(
+        "invalid_request",
+        '--scopes cannot mix the wildcard "*" with concrete scope ids',
+      );
+    }
+    return ALL_SCOPES_WILDCARD;
+  }
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const scopeId = resolveExplicitScope(engine, entry);
+    if (seen.has(scopeId)) continue;
+    seen.add(scopeId);
+    resolved.push(scopeId);
+  }
+  return resolved;
+}
+
+/**
+ * R1 precedence for `cortex recall`:
+ * `--all-scopes` / `--scope "*"` → `"*"`; `--scopes a,b` → that list;
+ * `--scope <id>` → one concrete scope (strict single-scope pipeline);
+ * otherwise `CORTEX_SCOPE` pins one scope and an unpinned caller gets `"*"`.
+ * Conflicting combinations are rejected before any recall runs.
+ */
+function recallScopeSelection(args: ParsedInvocation, ctx: CliContext): RecallScopeSelection {
+  const rawScope = flag(args, "scope");
+  const rawScopes = flag(args, "scopes");
+  const wantsAll = bool(args, "all-scopes");
+  const scopeIsWildcard =
+    rawScope !== undefined && rawScope.trim() === ALL_SCOPES_WILDCARD;
+
+  if (rawScope !== undefined && rawScope.trim().length === 0) {
+    throw new CortexError("invalid_request", "--scope must not be empty");
+  }
+  if (rawScope !== undefined && rawScopes !== undefined) {
+    throw new CortexError("invalid_request", "--scope cannot be combined with --scopes");
+  }
+  if (wantsAll && rawScopes !== undefined) {
+    throw new CortexError("invalid_request", "--all-scopes cannot be combined with --scopes");
+  }
+  if (wantsAll && rawScope !== undefined && !scopeIsWildcard) {
+    throw new CortexError(
+      "invalid_request",
+      "--all-scopes cannot be combined with a concrete --scope",
+    );
+  }
+
+  if (wantsAll || scopeIsWildcard) {
+    return { kind: "multi", scopeIds: ALL_SCOPES_WILDCARD };
+  }
+  if (rawScopes !== undefined) {
+    return { kind: "multi", scopeIds: parseScopeList(ctx.engine, rawScopes) };
+  }
+  if (rawScope !== undefined) {
+    return { kind: "single", scopeId: resolveScopeId(ctx.engine, rawScope) };
+  }
+
+  const envScope = ctx.env.CORTEX_SCOPE?.trim();
+  if (envScope !== undefined && envScope.length > 0 && envScope !== ALL_SCOPES_WILDCARD) {
+    return { kind: "single", scopeId: resolveScopeId(ctx.engine, envScope) };
+  }
+  return { kind: "multi", scopeIds: ALL_SCOPES_WILDCARD };
+}
+
+function stdinValue(stdin: JsonObject, ...keys: string[]): unknown {
+  for (const key of keys) {
+    const value = stdin[key];
+    if (value !== undefined && value !== null) return value;
+  }
+  return undefined;
+}
+
+function stdinNumber(stdin: JsonObject, ...keys: string[]): number | undefined {
+  const raw = stdinValue(stdin, ...keys);
+  if (raw === undefined) return undefined;
+  const value = typeof raw === "number" ? raw : Number(String(raw));
+  return Number.isFinite(value) ? value : undefined;
+}
+
+function stdinBoolean(stdin: JsonObject, ...keys: string[]): boolean | undefined {
+  const raw = stdinValue(stdin, ...keys);
+  if (typeof raw === "boolean") return raw;
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  return undefined;
+}
+
+function stdinString(stdin: JsonObject, ...keys: string[]): string | undefined {
+  const raw = stdinValue(stdin, ...keys);
+  return typeof raw === "string" && raw.trim().length > 0 ? raw : undefined;
+}
+
+/**
+ * `--as-of` / `--as-of-recorded` accept epoch milliseconds (number or numeric
+ * string) *and* ISO timestamps, exactly like the daemon's `toEpochMs`.
+ */
+function timestampSelector(
+  args: ParsedInvocation,
+  flagName: string,
+  stdin: JsonObject,
+  stdinKeys: string[],
+): number | undefined {
+  const fromFlag = flag(args, flagName);
+  if (fromFlag !== undefined) {
+    const parsed = toEpochMs(fromFlag);
+    if (parsed === undefined) {
+      throw new UsageError(`--${flagName} must be an ISO timestamp or epoch milliseconds`);
+    }
+    return parsed;
+  }
+  return toEpochMs(stdinValue(stdin, ...stdinKeys));
+}
+
+/**
+ * The federated multi-scope read goes straight to `engine.recall`; every
+ * recall flag / stdin knob the single-scope payload accepts is forwarded so
+ * nothing silently disappears just because the request spans more than one
+ * scope.
+ */
+function multiScopeRecallRequest(
+  args: ParsedInvocation,
+  stdin: JsonObject,
+  query: string,
+  scopeIds: readonly string[] | "*",
+): RecallRequest {
+  const k = Math.max(
+    1,
+    Math.min(100, Math.trunc(integerFlag(args, "k") ?? stdinNumber(stdin, "k", "limit") ?? 8)),
+  );
+  const maxTokens = Math.max(
+    1,
+    Math.trunc(
+      integerFlag(args, "max-tokens") ?? stdinNumber(stdin, "maxTokens", "max_tokens") ?? 2000,
+    ),
+  );
+  const minStandingRaw =
+    flag(args, "min-standing") ?? stdinString(stdin, "minStanding", "min_standing");
+  if (minStandingRaw !== undefined && !STANDING_ORDER.includes(minStandingRaw as Standing)) {
+    throw new UsageError(`--min-standing must be one of ${STANDING_ORDER.join(", ")}`);
+  }
+  const asOfValid = timestampSelector(args, "as-of", stdin, [
+    "asOfValid",
+    "as_of_valid",
+    "as_of",
+  ]);
+  const asOfRecorded = timestampSelector(args, "as-of-recorded", stdin, [
+    "asOfRecorded",
+    "as_of_recorded",
+  ]);
+  const minRelevance = stdinNumber(stdin, "minRelevance", "min_relevance");
+  const routerTau = stdinNumber(stdin, "routerTau", "router_tau");
+  const evidenceBudget = stdinNumber(stdin, "evidenceBudget", "evidence_budget");
+  const conformalAlpha = stdinNumber(stdin, "conformalAlpha", "conformal_alpha");
+  const dedupCosineThreshold = stdinNumber(stdin, "dedupCosineThreshold", "dedup_cosine_threshold");
+  const embedderId = stdinString(stdin, "embedderId", "embedder_id");
+  return {
+    scopeIds,
+    query,
+    k,
+    maxTokens,
+    ...(minStandingRaw !== undefined ? { minStanding: minStandingRaw as Standing } : {}),
+    includeHistory:
+      bool(args, "include-history") ||
+      stdinBoolean(stdin, "includeHistory", "include_history") === true,
+    ...(asOfValid !== undefined ? { asOfValid } : {}),
+    ...(asOfRecorded !== undefined ? { asOfRecorded } : {}),
+    ...(minRelevance !== undefined ? { minRelevance } : {}),
+    ...(routerTau !== undefined && routerTau >= 0 ? { routerTau } : {}),
+    ...(evidenceBudget !== undefined && Number.isInteger(evidenceBudget) && evidenceBudget > 0
+      ? { evidenceBudget }
+      : {}),
+    ...(conformalAlpha !== undefined && conformalAlpha > 0 && conformalAlpha < 1
+      ? { conformalAlpha }
+      : {}),
+    ...(dedupCosineThreshold !== undefined ? { dedupCosineThreshold } : {}),
+    ...(embedderId !== undefined ? { embedderId } : {}),
+    ...(stdinBoolean(stdin, "fullContent", "full_content") !== undefined
+      ? { fullContent: stdinBoolean(stdin, "fullContent", "full_content") === true }
+      : {}),
+    ...(stdinBoolean(stdin, "recognitionMemory", "recognition_memory") !== undefined
+      ? { recognitionMemory: stdinBoolean(stdin, "recognitionMemory", "recognition_memory") === true }
+      : {}),
+    ...(stdinBoolean(stdin, "useDecomposer", "use_decomposer") !== undefined
+      ? { useDecomposer: stdinBoolean(stdin, "useDecomposer", "use_decomposer") === true }
+      : {}),
+    ...(stdinBoolean(stdin, "recordTrace", "record_trace") !== undefined
+      ? { recordTrace: stdinBoolean(stdin, "recordTrace", "record_trace") === true }
+      : {}),
+    rerank: stdinBoolean(stdin, "rerank") === true,
+  };
+}
+
+/** Honest view filters the single-scope projection also honors. */
+interface RecallView {
+  includeEvidence: boolean;
+  includeBeliefs: boolean;
+  sourcePrefix: string;
+  k: number;
+}
+
+function recallViewFrom(args: ParsedInvocation, stdin: JsonObject, k: number): RecallView {
+  return {
+    includeEvidence: stdinBoolean(stdin, "includeEvidence", "include_evidence") !== false,
+    includeBeliefs: stdinBoolean(stdin, "includeBeliefs", "include_beliefs") !== false,
+    sourcePrefix: (
+      flag(args, "source-prefix") ??
+      stdinString(stdin, "sourcePrefix", "source_prefix") ??
+      ""
+    ).trim(),
+    k,
+  };
+}
+
+/** Path-boundary matcher shared with the daemon's `sourcePrefix` narrowing. */
+function matchesSourcePrefix(uri: string, sourcePrefix: string): boolean {
+  if (sourcePrefix.includes("://")) {
+    if (sourcePrefix.endsWith("/")) return uri.startsWith(sourcePrefix);
+    return uri === sourcePrefix || uri.startsWith(`${sourcePrefix}/`);
+  }
+  if (sourcePrefix.endsWith("/")) return uri.includes(sourcePrefix);
+  const escaped = sourcePrefix.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  return new RegExp(`(^|[/:])${escaped}($|[/?#])`, "u").test(uri);
+}
+
+function recallItemMatchesSourcePrefix(item: RecallItem, sourcePrefix: string): boolean {
+  const matches = (candidate: string | undefined): boolean =>
+    candidate !== undefined && matchesSourcePrefix(candidate, sourcePrefix);
+  if (matches(item.sourceUri)) return true;
+  if (item.type === "belief" && item.citations) {
+    return item.citations.some((citation) => matches(citation.sourceUri));
+  }
+  return false;
+}
+
+/**
+ * Apply the same type/source view filters the single-scope payload applies,
+ * then rebuild the multi-scope fence, facets and counters over the survivors
+ * so a withheld item never lingers in the fenced block.
+ */
+function applyMultiScopeView(response: RecallResponse, view: RecallView): JsonObject {
+  let items: RecallItem[] = [...response.items];
+  let status: string = response.status;
+  let abstentionReason: string | undefined = response.abstentionReason;
+  const stats: JsonObject = { ...response.stats };
+  let itemsFiltered = false;
+
+  if (view.includeEvidence === false || view.includeBeliefs === false) {
+    const filtered = items.filter((item) => {
+      if (view.includeEvidence === false && item.type === "evidence") return false;
+      if (view.includeBeliefs === false && item.type === "belief") return false;
+      return true;
+    });
+    if (filtered.length !== items.length) {
+      items = filtered;
+      itemsFiltered = true;
+      const empty = items.length === 0;
+      status = empty ? "nothing_known" : "partial";
+      stats["returned"] = items.length;
+      stats["abstained"] = empty;
+      if (empty) {
+        stats["abstainReason"] = "filtered_by_type";
+        abstentionReason = "filtered_by_type";
+      }
+    }
+  }
+
+  if (view.sourcePrefix.length > 0) {
+    const before = items.length;
+    items = items
+      .filter((item) => recallItemMatchesSourcePrefix(item, view.sourcePrefix))
+      .slice(0, view.k);
+    itemsFiltered = true;
+    stats["k"] = view.k;
+    if (items.length === 0) {
+      status = "nothing_known";
+      stats["abstained"] = true;
+      if (before > 0) {
+        stats["abstainReason"] = "filtered_by_source";
+        abstentionReason = "filtered_by_source";
+      } else if (abstentionReason !== undefined) {
+        delete stats["abstainReason"];
+        abstentionReason = undefined;
+      }
+    } else {
+      status = "partial";
+      stats["abstained"] = false;
+      delete stats["abstainReason"];
+      abstentionReason = undefined;
+    }
+  }
+
+  stats["returned"] = items.length;
+  return {
+    success: true,
+    scope: ALL_SCOPES_WILDCARD,
+    status,
+    items,
+    watchDeltas: response.watchDeltas,
+    fencedContext: fenceMultiScopeItems(items),
+    instruction: false,
+    stats,
+    scopesQueried: [...(response.scopesQueried ?? [])],
+    scopeFacets: computeScopeFacets(items),
+    ...(abstentionReason !== undefined ? { abstentionReason } : {}),
+    ...(view.sourcePrefix.length > 0 ? { sourcePrefix: view.sourcePrefix } : {}),
+    ...(itemsFiltered ? { itemsFiltered: true, itemsReturned: items.length } : {}),
+  };
+}
+
 async function commandRecord(
   args: ParsedInvocation,
   ctx: CliContext,
   stdin: JsonObject,
 ): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, ctx.env);
   const text = args.positionals.join(" ").trim() || flag(args, "content", "text");
   const payload = payloadFromFlags(stdin, {
     content: text,
@@ -710,13 +1140,25 @@ async function commandRecall(
     args.positionals.join(" ").trim() ||
     flag(args, "query", "q") ||
     stringField(stdin, "query");
+  const selection = recallScopeSelection(args, ctx);
+  if (selection.kind === "multi") {
+    const request = multiScopeRecallRequest(args, stdin, query, selection.scopeIds);
+    const response = await ctx.engine.recall(request);
+    const body = applyMultiScopeView(response, recallViewFrom(args, stdin, request.k ?? 8));
+    return {
+      data: { command: "recall", ...body },
+      text: formatMultiScopeRecall(body),
+    };
+  }
   const payload = payloadFromFlags(stdin, {
     query,
-    scope: flag(args, "scope"),
+    scope: selection.scopeId,
     k: integerFlag(args, "k"),
     max_tokens: integerFlag(args, "max-tokens"),
     min_standing: flag(args, "min-standing"),
     as_of: flag(args, "as-of"),
+    as_of_recorded: flag(args, "as-of-recorded"),
+    source_prefix: flag(args, "source-prefix"),
     include_history: bool(args, "include-history") ? true : undefined,
   });
   const body = await recallFromPayload(payload, httpContext(ctx));
@@ -725,7 +1167,7 @@ async function commandRecall(
   const status = stringField(body, "status");
   const text =
     status === "nothing_known" || items.length === 0
-      ? `Nothing known in ${ctx.scopeId}.`
+      ? `Nothing known in ${selection.scopeId}.`
       : `${stringField(body, "fencedContext")}\n(${items.length} items, ${String(
           stats["returned"] ?? items.length,
         )}/${String(stats["fusedCandidates"] ?? items.length)} candidates, ${String(
@@ -734,11 +1176,70 @@ async function commandRecall(
   return { data: { command: "recall", ...body }, text };
 }
 
+/** One human line per multi-scope hit, always naming the contributing scope. */
+function formatMultiScopeRecallItem(item: JsonObject): string {
+  const content = String(item["content"] ?? "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  const excerpt = content.length > 120 ? `${content.slice(0, 117)}…` : content;
+  return `- [${String(item["scopeId"] ?? ALL_SCOPES_WILDCARD)}] ${String(
+    item["type"] ?? "item",
+  )} ${String(item["id"] ?? "")}: ${excerpt}`;
+}
+
+/**
+ * Multi-scope human output: the fenced block keeps `scope=<id>` per line, the
+ * item lines repeat `[scopeId]` so a reader can attribute every hit, and one
+ * compact `Scopes:` line carries the per-scope facet counts.
+ */
+function formatMultiScopeRecall(body: JsonObject): string {
+  const items = Array.isArray(body["items"]) ? (body["items"] as JsonObject[]) : [];
+  const stats = (body["stats"] ?? {}) as JsonObject;
+  const scopesQueried = Array.isArray(body["scopesQueried"])
+    ? (body["scopesQueried"] as unknown[]).map((scope) => String(scope))
+    : [];
+  const scopeFacets = Array.isArray(body["scopeFacets"])
+    ? (body["scopeFacets"] as JsonObject[])
+    : [];
+  const isMulti =
+    scopesQueried.length > 1 || stringField(stats, "scopeId") === ALL_SCOPES_WILDCARD;
+  const scopeLabel =
+    scopesQueried.length > 0 ? scopesQueried.join(", ") : "all scopes";
+  const status = stringField(body, "status");
+  if (status === "nothing_known" || items.length === 0) {
+    return isMulti
+      ? `Nothing known across ${scopeLabel}.`
+      : `Nothing known in ${scopeLabel}.`;
+  }
+  const lines: string[] = [];
+  const fenced = stringField(body, "fencedContext");
+  if (fenced.length > 0) lines.push(fenced);
+  if (isMulti) {
+    lines.push(...items.map(formatMultiScopeRecallItem));
+    if (scopeFacets.length > 0) {
+      lines.push(
+        `Scopes: ${scopeFacets
+          .map((facet) => `${String(facet["scopeId"])}=${String(facet["count"])}`)
+          .join(", ")}`,
+      );
+    }
+  }
+  lines.push(
+    `(${items.length} items, ${String(
+      stats["returned"] ?? items.length,
+    )}/${String(stats["fusedCandidates"] ?? items.length)} candidates, ${String(
+      stats["elapsedMs"] ?? 0,
+    )}ms)`,
+  );
+  return lines.join("\n");
+}
+
 async function commandAssert(
   args: ParsedInvocation,
   ctx: CliContext,
   stdin: JsonObject,
 ): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, ctx.env);
   const claimKey =
     flag(args, "claim-key", "claimKey") ||
     textFrom(stdin["claimKey"]) ||
@@ -781,6 +1282,7 @@ async function commandForget(
   ctx: CliContext,
   stdin: JsonObject,
 ): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, ctx.env);
   const payload = payloadFromFlags(stdin, {
     evidence_id: flag(args, "evidence", "evidence-id"),
     belief_id: flag(args, "belief", "belief-id"),
@@ -846,6 +1348,7 @@ async function commandWork(
   ctx: CliContext,
   stdin: JsonObject,
 ): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, ctx.env);
   const action = (args.positionals[0] ?? flag(args, "action") ?? "list").toLowerCase();
   const id = args.positionals[1] ?? flag(args, "id", "work-order-id");
   if (action === "list") {
@@ -907,6 +1410,7 @@ async function commandWatch(
   ctx: CliContext,
   stdin: JsonObject,
 ): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, ctx.env);
   const action = (args.positionals[0] ?? flag(args, "action") ?? "list").toLowerCase();
   if (action === "list") {
     // Parity with `GET /v1/watch`: the scope and the `since_seq` cursor come
@@ -1020,6 +1524,7 @@ function commandExport(
   args: ParsedInvocation,
   ctx: CliContext,
 ): CommandOutcome {
+  assertSingleScopeWrite(args, ctx.env);
   const outDir = args.positionals.join(" ").trim() || flag(args, "out", "out-dir");
   if (!outDir) throw new UsageError("export-md requires <outDir>");
   const resolved = resolve(outDir);
@@ -1708,6 +2213,7 @@ async function commandIngestFile(
   args: ParsedInvocation,
   ctx: CliContext,
 ): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, ctx.env);
   const fileArg = args.positionals[0] ?? flag(args, "file", "file-path", "path");
   if (!fileArg) throw new UsageError("ingest-file requires <filePath>");
   const filePath = resolve(fileArg);
@@ -1901,6 +2407,7 @@ export async function commandIngestDir(
   args: ParsedInvocation,
   ctx: CliContext,
 ): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, ctx.env);
   const dirArg =
     args.positionals[0] ??
     flag(args, "path", "dir-path") ??
@@ -2056,6 +2563,7 @@ async function commandIngestGit(
   args: ParsedInvocation,
   ctx: CliContext,
 ): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, ctx.env);
   const repoPath = args.positionals[0] ?? flag(args, "repo", "path", "repo-path");
   if (!repoPath) throw new UsageError("ingest-git requires <repoPath>");
   const feeder = new GitFeeder({
@@ -2381,6 +2889,23 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
     const data = { success: true, name: "cortex", version: CORTEX_VERSION, usage: HELP_TEXT };
     writeOut(wantsJson ? `${JSON.stringify(data)}\n` : HELP_TEXT);
     return { exitCode: 0, stdout, stderr, result: data };
+  }
+
+  /**
+   * Single choke point for every command except `recall` (help/version already
+   * returned above): a wildcard or plural scope selector is a read-only recall
+   * concept, so no single-scope or write command may accept one — not from a
+   * flag and not from `CORTEX_SCOPE="*"`.
+   */
+  if (args.command !== "recall") {
+    try {
+      assertWildcardScopesAllowed(args, env);
+    } catch (error) {
+      const envelope = toErrorEnvelope(error);
+      if (wantsJson) writeOut(`${JSON.stringify(envelope)}\n`);
+      else writeErr(`cortex: ${envelope.error}\n`);
+      return { exitCode: 1, stdout, stderr, result: envelope };
+    }
   }
 
   const stdin = jsonPayloadFromStdin(io.stdin);
