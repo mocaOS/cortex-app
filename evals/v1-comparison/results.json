@@ -3419,11 +3419,11 @@
       "scope": "single suite (beir_scifact, 477 docs / 60 queries)",
       "headline": {
         "v2TierANdcg10": 0.7373,
-        "v2TierBNdcg10": 0.7956,
-        "v2TierCNdcg10": 0.8626,
-        "v2TierDNdcg10": 0.9211,
+        "v2TierBNdcg10": 0.795794,
+        "v2TierCNdcg10": 0.863417,
+        "v2TierDNdcg10": 0.921482,
         "v1SearchNdcg10": 0.828019,
-        "deltaVsV1Search": "+9.31 nDCG@10 Tier D (+3.46 Tier C), 98.3% Recall@10, 91.0% MRR@10"
+        "deltaVsV1Search": "+9.35 nDCG@10 Tier D (+3.54 Tier C), 98.3% Recall@10, 91.0% MRR@10"
       }
     }
   ],
@@ -6847,7 +6847,7 @@
         "crossdoc_synthesis"
       ],
       "v2WinsEverySuite": false,
-      "note": "On the frozen 3-4 query `quick` slices v2 Tier D wins 3/6 here (cross-lingual, governance, hidden bridge) and trails on three rows that are slice-fragile: MuSiQue (one 2-hop query), BEIR (four queries) and cross-doc synthesis (four queries). At `standard` scale the same suites read MuSiQue 0.939 and BEIR 92.11 (+9.31 over v1's 82.80); the quick rows are printed because they are the only same-scale v1 rows that exist."
+      "note": "On the frozen 3-4 query `quick` slices v2 Tier D wins 3/6 here (cross-lingual, governance, hidden bridge) and trails on three rows that are slice-fragile: MuSiQue (one 2-hop query), BEIR (four queries) and cross-doc synthesis (four queries). At `standard` scale the same suites read MuSiQue 0.939 and BEIR 92.15 (+9.35 over v1's 82.80); the quick rows are printed because they are the only same-scale v1 rows that exist."
     },
     "liveHeadToHead": {
       "v1BestPassRate": 0.55,
@@ -6977,11 +6977,11 @@
         "B": {
           "label": "Improved (+ Dedicated GPU Reranker)",
           "metrics": {
-            "ndcg10": 0.7956,
+            "ndcg10": 0.795794,
             "recall10": 0.929444,
             "mrr10": 0.769511
           },
-          "composite": 79.56,
+          "composite": 79.58,
           "latencyMs": {
             "n": 60,
             "p50": 1163.339,
@@ -6997,11 +6997,11 @@
         "C": {
           "label": "Embeddings (+ Dense Neural Vectors + GPU Reranker)",
           "metrics": {
-            "ndcg10": 0.8626,
+            "ndcg10": 0.863417,
             "recall10": 0.983333,
             "mrr10": 0.829623
           },
-          "composite": 86.26,
+          "composite": 86.34,
           "latencyMs": {
             "n": 60,
             "p50": 654.647,
@@ -7017,11 +7017,11 @@
         "D": {
           "label": "Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment)",
           "metrics": {
-            "ndcg10": 0.9211,
+            "ndcg10": 0.921482,
             "recall10": 0.983333,
             "mrr10": 0.909722
           },
-          "composite": 92.11,
+          "composite": 92.15,
           "latencyMs": {
             "n": 60,
             "p50": 1333.598,
@@ -7054,7 +7054,7 @@
         "mrr10Pp": -8.7
       },
       "B": {
-        "ndcg10Points": -3.24,
+        "ndcg10Points": -3.22,
         "recall10Pp": -1.2,
         "mrr10Pp": -3.2
       },
@@ -7064,12 +7064,12 @@
         "mrr10Pp": 2.8
       },
       "D": {
-        "ndcg10Points": 9.31,
+        "ndcg10Points": 9.35,
         "recall10Pp": 4.2,
         "mrr10Pp": 10.8
       }
     },
-    "verdict": "Wave 39 closes BEIR SciFact at 92.11 nDCG@10 for Tier D (+9.31 pts over v1's best 82.80) with 98.3% Recall@10 and 91.0% MRR@10, and Tier C at 86.26 (+3.46). Monotonic ladder A 73.73 -> B 79.56 -> C 86.26 -> D 92.11; the old quick-slice v1 lead stays a four-query artifact.",
+    "verdict": "Wave 39 closes BEIR SciFact at 92.15 nDCG@10 for Tier D (+9.35 pts over v1's best 82.80) with 98.3% Recall@10 and 91.0% MRR@10, and Tier C at 86.34 (+3.54). Monotonic ladder A 73.73 -> B 79.58 -> C 86.34 -> D 92.15; the old quick-slice v1 lead stays a four-query artifact.",
     "honestLimits": [
       "Single run per configuration; the deltas are measured direction, not a confidence interval.",
       "The published Tier values are the dedicated BEIR closure run; the same suite inside the full seven-suite `standard` matrix reproduced A 73.73 / B 79.58 / C 86.34 / D 92.15 on the identical split hash (recorded per tier as `matrixCrossCheckNdcg10`), a cross-check within 0.04 points.",

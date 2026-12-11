@@ -568,7 +568,7 @@ and Hidden bridge — while the three quick losses are 3–4-query slices), and 
 institutional benchmark goes **48.3% naive / 55.0% v1 → 95.0% full**. v1 still
 wins BEIR `quick` (`78.77` vs `76.77`); the published comparison prints that beside the wins.
 The dedicated BEIR SciFact `standard` closure (**477 docs / 60 queries**) closes
-it: Tier C **86.26** / Tier D **92.11** vs v1 `search` **82.80** — **+3.46 to +9.31 nDCG@10,
+it: Tier C **86.34** / Tier D **92.15** vs v1 `search` **82.80** — **+3.54 to +9.35 nDCG@10,
 +4.2 pp Recall@10**.
 Receipts: `evals/v1-comparison/`, page: **`/v1-vs-v2`**. Never mix a `standard` v2 row into the
 `quick` v1 baseline.

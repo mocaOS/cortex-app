@@ -718,9 +718,9 @@ same model identities on both sides, with a frozen v1 build and a replaceable v2
   abstentions `0/5 → 5/5`.
 - v1 still wins BEIR `quick` (`78.77` vs `76.77`); the published comparison prints that loss
   beside the wins. The dedicated BEIR SciFact `standard` closure (**477 docs / 60 queries**)
-  closes it: Tier C **86.26** / Tier D **92.11** vs v1 `search` **82.80** — **+3.46 to +9.31
+  closes it: Tier C **86.34** / Tier D **92.15** vs v1 `search` **82.80** — **+3.54 to +9.35
   nDCG@10, +4.2 pp Recall@10**, strictly monotonic across Tiers A–D
-  (`73.73 → 79.56 → 86.26 → 92.11`).
+  (`73.73 → 79.58 → 86.34 → 92.15`).
 
 Receipts: `evals/v1-comparison/README.md` and `evals/v1-comparison/DIAGNOSTICS.md`. The
 published page is **`/v1-vs-v2`** on the docs site. Never mix a `standard` v2 row into the

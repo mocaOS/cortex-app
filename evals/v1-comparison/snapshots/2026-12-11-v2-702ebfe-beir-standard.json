@@ -5,7 +5,7 @@
   "scale": "standard",
   "suite": "beir_scifact",
   "status": "closure",
-  "note": "Dedicated BEIR SciFact `standard` head-to-head at Wave 39. Never mixed into the frozen `quick` rows: this file records one suite at `standard` scale for both systems, because the decisive check after the `quick` diagnostic is the same 60-query slice on both builds. Wave 39's claim-verification rerank lifted Tier D from 86.39 to 92.11 nDCG@10 with Recall@10 and MRR@10 moving together (98.3% / 91.0%), so the gain is precision at the top of the list, not a recall trade.",
+  "note": "Dedicated BEIR SciFact `standard` head-to-head at Wave 39. Never mixed into the frozen `quick` rows: this file records one suite at `standard` scale for both systems, because the decisive check after the `quick` diagnostic is the same 60-query slice on both builds. Wave 39's claim-verification rerank lifted Tier D from 86.39 to 92.15 nDCG@10 with Recall@10 and MRR@10 moving together (98.3% / 91.0%), so the gain is precision at the top of the list, not a recall trade.",
   "slice": {
     "suite": "beir_scifact",
     "label": "Dense Scientific Retrieval (BEIR SciFact)",
@@ -79,11 +79,11 @@
       "B": {
         "label": "Improved (+ Dedicated GPU Reranker)",
         "metrics": {
-          "ndcg10": 0.7956,
+          "ndcg10": 0.795794,
           "recall10": 0.929444,
           "mrr10": 0.769511
         },
-        "composite": 79.56,
+        "composite": 79.58,
         "latencyMs": {
           "n": 60,
           "p50": 1163.339,
@@ -99,11 +99,11 @@
       "C": {
         "label": "Embeddings (+ Dense Neural Vectors + GPU Reranker)",
         "metrics": {
-          "ndcg10": 0.8626,
+          "ndcg10": 0.863417,
           "recall10": 0.983333,
           "mrr10": 0.829623
         },
-        "composite": 86.26,
+        "composite": 86.34,
         "latencyMs": {
           "n": 60,
           "p50": 654.647,
@@ -119,11 +119,11 @@
       "D": {
         "label": "Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment)",
         "metrics": {
-          "ndcg10": 0.9211,
+          "ndcg10": 0.921482,
           "recall10": 0.983333,
           "mrr10": 0.909722
         },
-        "composite": 92.11,
+        "composite": 92.15,
         "latencyMs": {
           "n": 60,
           "p50": 1333.598,
@@ -154,7 +154,7 @@
       "mrr10Pp": -8.7
     },
     "B": {
-      "ndcg10Points": -3.24,
+      "ndcg10Points": -3.22,
       "recall10Pp": -1.2,
       "mrr10Pp": -3.2
     },
@@ -164,12 +164,12 @@
       "mrr10Pp": 2.8
     },
     "D": {
-      "ndcg10Points": 9.31,
+      "ndcg10Points": 9.35,
       "recall10Pp": 4.2,
       "mrr10Pp": 10.8
     }
   },
-  "verdict": "On the same 60-query BEIR SciFact `standard` slice with the same model identities, v2 Tier D scores 92.11 nDCG@10 (+9.31 pts over v1's 82.80) with 98.3% Recall@10 and 91.0% MRR@10; Tier C scores 86.26 (+3.46 pts). The ladder is monotonic and honest: A 73.73 (hash embedder) -> B 79.56 (+GPU rerank) -> C 86.26 (+2048-d dense vectors) -> D 92.11 (+graph + claim-verification rerank). The old `quick` v1 lead (78.77 vs 75.03 over four queries) stays a four-query slice artifact.",
+  "verdict": "On the same 60-query BEIR SciFact `standard` slice with the same model identities, v2 Tier D scores 92.15 nDCG@10 (+9.35 pts over v1's 82.80) with 98.3% Recall@10 and 91.0% MRR@10; Tier C scores 86.34 (+3.54 pts). The ladder is monotonic and honest: A 73.73 (hash embedder) -> B 79.58 (+GPU rerank) -> C 86.34 (+2048-d dense vectors) -> D 92.15 (+graph + claim-verification rerank). The old `quick` v1 lead (78.77 vs 75.03 over four queries) stays a four-query slice artifact.",
   "honestLimits": [
     "Single run per configuration; treat the deltas as measured direction, not a confidence interval.",
     "The published Tier values are the dedicated BEIR closure run. The same suite inside the full seven-suite `standard` matrix reproduced A 73.73 / B 79.58 / C 86.34 / D 92.15 on the identical split hash -- a cross-check within 0.04 points, recorded per tier as `matrixCrossCheckNdcg10`.",

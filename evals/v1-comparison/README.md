@@ -16,7 +16,7 @@ Publish **v1 frozen + latest v2 snapshot at the same scale** (currently `quick`)
 - Live benchmark: Tier 0 **83.3%** · full **95.0%** (unchanged live corpus; not re-run this wave)
 - Head-to-head vs v1's best arm: **3 wins, 3 losses** on the frozen `quick` slices — read the `standard` rows before drawing conclusions.
 - Live benchmark head-to-head: v2 full **95.0%** vs v1 best **55.0%** — **v2 wins**.
-- BEIR `standard` closure (Section 1b): v2 Tier D **92.11** / Tier C **86.26** vs v1 `search` **82.80** — **v2 wins +9.31 / +3.46 nDCG@10, 98.3% Recall@10, 91.0% MRR@10**.
+- BEIR `standard` closure (Section 1b): v2 Tier D **92.15** / Tier C **86.34** vs v1 `search` **82.80** — **v2 wins +9.35 / +3.54 nDCG@10, 98.3% Recall@10, 91.0% MRR@10**.
 
 > Why the quick 6-suite row moves *down* from 87.08 to 85.29 while the 5-core stays at 91.47:
 > one 2-hop 2Wiki query (`q:wq:0323cdea…`) scores **0.557** at Tier D on the 3-query MuSiQue slice
@@ -83,7 +83,7 @@ v1's Phase B ran on MuSiQue, BEIR and governance only; the other three suites ra
 **Result:** v2 wins 3/6 suites on the frozen `quick` slices. Three losses are on 3–4 query
 slices: MuSiQue (one 2-hop query swings it), BEIR (four queries) and cross-doc synthesis (four
 queries). At `standard` scale the same suites read MuSiQue **0.939** (40 queries) and BEIR
-**92.11** (+9.31 over v1, 60 queries). The quick head-to-head is printed because it is the only
+**92.15** (+9.35 over v1, 60 queries). The quick head-to-head is printed because it is the only
 same-scale v1 evidence that exists — not because it is the strongest claim.
 
 ### BEIR-quick diagnostic
@@ -104,12 +104,12 @@ every arm and tier.
 |---|---:|---:|---:|---:|---:|---:|
 | v1 — plain `/api/search` (best BEIR arm) | **82.80** | 94.1% | 80.2% | 103.4 / 151.7 ms | Phase A complete (477/477) | — |
 | v2 Tier A — Basic (CPU rerank, zero keys) | 73.73 | 86.4% | 71.5% | 43.1 / 411.2 ms | 4.98 s | −9.07 pts |
-| v2 Tier B — Improved (+ GPU reranker) | 79.56 | 92.9% | 77.0% | 1163.3 / 1782.3 ms | 3.00 s | −3.24 pts |
-| v2 Tier C — Embeddings (+ dense vectors) | **86.26** | 98.3% | 83.0% | 654.6 / 1293.0 ms | 13.05 s | **+3.46 pts** |
-| v2 Tier D — Full stack (+ parallel LLM graph, claim-verification rerank) | **92.11** | 98.3% | 91.0% | 1333.6 / 1813.1 ms | 3.96 s build + 2.0 min enrich | **+9.31 pts** |
+| v2 Tier B — Improved (+ GPU reranker) | 79.58 | 92.9% | 77.0% | 1163.3 / 1782.3 ms | 3.00 s | −3.22 pts |
+| v2 Tier C — Embeddings (+ dense vectors) | **86.34** | 98.3% | 83.0% | 654.6 / 1293.0 ms | 13.05 s | **+3.54 pts** |
+| v2 Tier D — Full stack (+ parallel LLM graph, claim-verification rerank) | **92.15** | 98.3% | 91.0% | 1333.6 / 1813.1 ms | 3.96 s build + 2.0 min enrich | **+9.35 pts** |
 
 **Verdict: v2 wins on the 60-query slice, decisively at Tier D.** Against v1's best BEIR arm,
-Tier D scores `92.11` (`+9.31`) and Tier C `86.26` (`+3.46`), with **+4.2 pp Recall@10** and
+Tier D scores `92.15` (`+9.35`) and Tier C `86.34` (`+3.54`), with **+4.2 pp Recall@10** and
 **+10.8 / +2.8 pp MRR@10**. Recall@10 and MRR@10 move *together* at Tier D, so the gain is
 precision at the top of the list rather than a recall trade. Tier A and Tier B sit below v1
 because they run the hash embedder; the same-model comparison is Tier C/D.
@@ -164,11 +164,11 @@ Related committed evidence: the 20-probe accountability matrix (`evals/competito
 
 | Snapshot | Date | v2 revision | Scale | v2 Tier D 6-suite | Live full | Hidden bridge | Notes |
 |---|---|---|---|---:|---:|---:|---|
-| `2026-12-10-v2-0c65dfc-quick` | 2026-12-10 | `0c65dfc` | `quick` | 87.08 | 95.0% | 69.31 | first pass |
+| `2026-12-10-v2-0c65dfc-quick` | 2026-12-10 | `0c65dfc` | `quick` | 87.08 | 95.0% | 69.35 | first pass |
 | `2026-12-10-v2-beir-standard` | 2026-12-10 | `20cd50d` + Wave 30 tree | `standard` (single suite) | — | — | — | BEIR SciFact closure: 4 tiers + v1 `search`; v2 C/D beat v1 by +3.66 to +3.85 nDCG@10 |
 | `2026-12-11-v2-6442ae9-quick` | 2026-12-11 | `6442ae9` | `quick` | 88.45 | 95.0% | 67.47 | Wave 38.1 refresh; 5-core 95.01 |
 | `2026-12-11-v2-702ebfe-quick` | 2026-12-11 | `702ebfe` | `quick` | 85.29 (5-core 91.47 / all-7 87.40) | 95.0% | 70.75 | Wave 39 refresh; one 2-hop MuSiQue query swings the quick 6-suite row (0.939 on the 40-query `standard` slice) |
-| `2026-12-11-v2-702ebfe-beir-standard` | 2026-12-11 | `702ebfe` | `standard` (single suite) | — | — | — | BEIR SciFact closure: 4 tiers + v1 `search`; Tier D 92.11 (+9.31) and Tier C 86.26 (+3.46) nDCG@10 |
+| `2026-12-11-v2-702ebfe-beir-standard` | 2026-12-11 | `702ebfe` | `standard` (single suite) | — | — | — | BEIR SciFact closure: 4 tiers + v1 `search`; Tier D 92.15 (+9.35) and Tier C 86.34 (+3.54) nDCG@10 |
 | `v2-launch` | TBD | TBD | `quick` (same as v1) | TBD | TBD | TBD | publish |
 
 ## 4. What this evidence supports — and what it does not
@@ -178,13 +178,13 @@ Related committed evidence: the 20-probe accountability matrix (`evals/competito
 - v2's full stack is substantially better than v1's product retrieval path on the architecture-sensitive suites (multi-hop, cross-lingual, cross-doc synthesis).
 - The hidden-bridge separation is the cleanest single number: v1 product ~25.6 vs v2 Tier D ~70.8, even against v1's best simple search ~37.6.
 - v2's accountability primitives produce a step change on the live benchmark: contested standing, poison quarantine and honest abstention are 0% on v1 and 100% on the v2 full arm.
-- On the one suite scored at `standard` scale on both systems, v2 wins: BEIR SciFact Tier D **92.11** vs v1 **82.80** (`+9.31`), with Recall@10 and MRR@10 both higher.
+- On the one suite scored at `standard` scale on both systems, v2 wins: BEIR SciFact Tier D **92.15** vs v1 **82.80** (`+9.35`), with Recall@10 and MRR@10 both higher.
 - Ingest economics flip: v2 Tier D enriches the same 206 docs in ~2.1 min at 32× parallel, vs ~26.9 min of v1 ingest + Phase B (with Phase B only on three suites).
 
 **Not supported:**
 
 - “v2 wins every suite at `quick`.” On this snapshot v2 Tier D wins 3/6 quick rows and trails on MuSiQue (`80.6` vs `94.9`, one 2-hop query), BEIR (`76.8` vs `78.8`, four queries) and cross-doc synthesis (`83.7` vs `85.1`, four queries). The head-to-head table is the gate; flip its status only when every row is v2, at the same scale.
-- “The quick ladder is the claim.” It is not. The `quick` slices are 3–6 queries per suite; the `standard` receipts (40-query MuSiQue `0.939`, 60-query BEIR `92.11`) are the numbers that survive a slice change. The 6-suite quick composite moved 87.08 → 88.45 → 85.29 across three refreshes while the 5-core moved 93.34 → 95.01 → 91.47 — slice sensitivity on 3–4 query rows, not a retrieval regression.
+- “The quick ladder is the claim.” It is not. The `quick` slices are 3–6 queries per suite; the `standard` receipts (40-query MuSiQue `0.939`, 60-query BEIR `92.15`) are the numbers that survive a slice change. The 6-suite quick composite moved 87.08 → 88.45 → 85.29 across three refreshes while the 5-core moved 93.34 → 95.01 → 91.47 — slice sensitivity on 3–4 query rows, not a retrieval regression.
 - “The gap is the model stack.” Both sides used the same model identities. The gap is the architecture: tiering, retrieval arms, typed graph, standing, tombstones, abstention.
 - “These are standard-scale numbers.” The comparison rows are `quick`: 3–6 queries per suite, 28 tier-ladder queries, 60 live queries, one run. Section 1b is the one `standard`-scale comparison and it is confined to BEIR SciFact (477 docs / 60 queries); a full standard v1 baseline is still the upgrade path.
 

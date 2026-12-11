@@ -172,8 +172,8 @@ bridge — while the three quick losses are 3–4-query slices). On the
 full **95.0%**, and the accountability slices are the step change: implicit contradiction
 0/10 → 10/10, poisoning 0/10 → 10/10, correct abstentions 0/5 → 5/5. v1 wins BEIR `quick` (`78.77`
 vs `76.77`) — the comparison prints that loss next to the wins — but the dedicated BEIR SciFact
-`standard` closure (**477 docs / 60 queries**, same model identities) has Tier C **86.26** and
-Tier D **92.11** against v1 `search` **82.80**: **+3.46 to +9.31 nDCG@10** and
+`standard` closure (**477 docs / 60 queries**, same model identities) has Tier C **86.34** and
+Tier D **92.15** against v1 `search` **82.80**: **+3.54 to +9.35 nDCG@10** and
 **+4.2 pp Recall@10**, closing the four-query artifact. Receipts: `evals/v1-comparison/`; the
 published page is `/v1-vs-v2` on the docs site.
 

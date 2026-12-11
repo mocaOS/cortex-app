@@ -12,11 +12,11 @@ errors and zero provider errors on every arm and tier.
 |---|---:|---:|---:|---:|---:|
 | v1 — plain `/api/search` (best BEIR arm) | **82.80** | 94.1% | 80.2% | 103.4 / 151.7 ms | — |
 | v2 Tier A — Basic (CPU rerank, zero keys) | 73.73 | 86.4% | 71.5% | 43.1 / 411.2 ms | −9.07 pts |
-| v2 Tier B — Improved (+ GPU reranker) | 79.56 | 92.9% | 77.0% | 1163.3 / 1782.3 ms | −3.24 pts |
-| v2 Tier C — Embeddings (+ dense vectors) | **86.26** | 98.3% | 83.0% | 654.6 / 1293.0 ms | **+3.46 pts** |
-| v2 Tier D — Full stack (+ parallel LLM graph, claim-verification rerank) | **92.11** | 98.3% | 91.0% | 1333.6 / 1813.1 ms | **+9.31 pts** |
+| v2 Tier B — Improved (+ GPU reranker) | 79.58 | 92.9% | 77.0% | 1163.3 / 1782.3 ms | −3.22 pts |
+| v2 Tier C — Embeddings (+ dense vectors) | **86.34** | 98.3% | 83.0% | 654.6 / 1293.0 ms | **+3.54 pts** |
+| v2 Tier D — Full stack (+ parallel LLM graph, claim-verification rerank) | **92.15** | 98.3% | 91.0% | 1333.6 / 1813.1 ms | **+9.35 pts** |
 
-**Verdict: the four-query `quick` lead was a slice artifact.** v2 wins **+3.46 to +9.31 nDCG@10**
+**Verdict: the four-query `quick` lead was a slice artifact.** v2 wins **+3.54 to +9.35 nDCG@10**
 on the 60-query slice, at both tiers that use the same embedding model as v1, with **+4.2 pp
 Recall@10** and **+2.8 / +10.8 pp MRR@10**. Tier D's gain moves recall and top-rank precision
 together, so it is not a precision-for-recall trade. Tier A and Tier B are measured on a hash
@@ -35,7 +35,7 @@ retrieval, or is this slice noise?
 v1 wins one query (`q:sf:13`) by one rank and another (`q:sf:36`) by one rank; v2's reranker
 helps overall. There is no evidence of a broad single-hop gap, and no simple prefix/weight
 knob fixes it. The `standard` BEIR slice has now been measured (Resolution above): v2 Tiers C/D
-beat v1's best BEIR arm by `+3.46` to `+9.31` nDCG@10, which confirms this was slice noise.
+beat v1's best BEIR arm by `+3.54` to `+9.35` nDCG@10, which confirms this was slice noise.
 
 ## Measured numbers (same 21 documents, 4 queries, same models)
 

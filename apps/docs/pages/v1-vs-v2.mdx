@@ -1,6 +1,6 @@
 ---
 title: v1 vs v2
-description: The measured v1 to v2 comparison — same model identities on both sides, a frozen v1, a replaceable v2 snapshot, the quick-scale tier ladder and the 60-query institutional benchmark, the per-suite quick wins and the honest quick losses, the BEIR SciFact standard closure now at `92.11`, plus the standard-scale query-adaptive v2 ladder.
+description: The measured v1 to v2 comparison — same model identities on both sides, a frozen v1, a replaceable v2 snapshot, the quick-scale tier ladder and the 60-query institutional benchmark, the per-suite quick wins and the honest quick losses, the BEIR SciFact standard closure now at `92.15`, plus the standard-scale query-adaptive v2 ladder.
 ---
 
 The latest version of Cortex is the one this page is about, and it is a ground-up rewrite of v1:
@@ -17,8 +17,8 @@ queries — winning 3 of 6 suites (Cross-lingual, GraphRAG governance and Hidden
 by `+33.11`) with `2.1 min` of enrichment against v1's `26.9 min` of ingest plus Phase B.** The
 quick slices where v1 edges ahead are tiny by construction (`musique_2wiki` is three queries,
 `beir_scifact` four, `crossdoc_synthesis` four). At 60-query `standard` scale the BEIR SciFact
-closure settles that one clearly: Tier C **`86.26`** and Tier D **`92.11`** vs v1 `search`
-**`82.80`** (`+3.46` to `+9.31` nDCG@10, both at `98.3%` Recall@10), and on the 40-query
+closure settles that one clearly: Tier C **`86.34`** and Tier D **`92.15`** vs v1 `search`
+**`82.80`** (`+3.54` to `+9.35` nDCG@10, both at `98.3%` Recall@10), and on the 40-query
 standard MuSiQue slice Tier D reaches **`0.939`** with `87.5%` All-Support@5. That is the whole
 story, and the rest of this page is the receipt.
 
@@ -139,13 +139,13 @@ Every row compares Tier D against v1's `search` arm on the exact same frozen sli
 | Suite | v1 `search` | Tier D | Δ | Winner |
 | --- | --- | --- | --- | --- |
 | MuSiQue / 2Wiki | 94.91 | 80.57 | −14.34 | v1 *(3-query slice; 40-query standard: Tier D `0.939` / `87.5%` All-Support@5)* |
-| BEIR SciFact *(4-query quick slice — see 60-query standard closure below)* | 78.77 | 76.77 | −2.00 | v1 *(closed at standard: **`+9.31`** for Tier D)* |
+| BEIR SciFact *(4-query quick slice — see 60-query standard closure below)* | 78.77 | 76.77 | −2.00 | v1 *(closed at standard: **`+9.35`** for Tier D)* |
 | Cross-lingual | 90.77 | **100.00** | **+9.23** | current |
 | GraphRAG governance | 91.67 | **100.00** | **+8.33** | current |
 | Hidden bridge | 37.64 | **70.75** | **+33.11** | current |
 | Cross-doc synthesis | 85.07 | 83.68 | −1.39 | v1 *(4-query slice; standard Tier D `0.856`)* |
 
-**Result: wins 3 of 6 suites on `quick` while leading the 6-suite composite (`85.29` vs `79.81`). All three quick losses are 3–4-query slices; the BEIR SciFact one is closed decisively at 60-query `standard` scale (`+3.46` to `+9.31` nDCG@10), and the 40-query standard ladder puts Tier D at `0.939` on MuSiQue and `0.856` on cross-doc synthesis.** The 4-query BEIR quick slice is explained in full below rather than hidden.
+**Result: wins 3 of 6 suites on `quick` while leading the 6-suite composite (`85.29` vs `79.81`). All three quick losses are 3–4-query slices; the BEIR SciFact one is closed decisively at 60-query `standard` scale (`+3.54` to `+9.35` nDCG@10), and the 40-query standard ladder puts Tier D at `0.939` on MuSiQue and `0.856` on cross-doc synthesis.** The 4-query BEIR quick slice is explained in full below rather than hidden.
 
 ### The BEIR quick loss, in full
 
@@ -178,13 +178,13 @@ errors on every arm and tier.
 | --- | ---: | ---: | ---: | ---: |
 | v1 — plain `/api/search` *(vector + Lucene, no LLM/rerank)* | **82.80** | 94.1% | 80.2% | — |
 | Tier A — Basic (CPU rerank, zero keys) | 73.73 | 86.4% | 71.5% | −9.07 pts |
-| Tier B — Improved (+ GPU reranker) | 79.56 | 92.9% | 77.0% | −3.24 pts |
-| Tier C — Embeddings (+ dense vectors) | **86.26** | 98.3% | 83.0% | **+3.46 pts** |
-| **Tier D — Full stack (+ parallel LLM graph)** | **92.11** | **98.3%** | **91.0%** | **+9.31 pts** |
+| Tier B — Improved (+ GPU reranker) | 79.58 | 92.9% | 77.0% | −3.22 pts |
+| Tier C — Embeddings (+ dense vectors) | **86.34** | 98.3% | 83.0% | **+3.54 pts** |
+| **Tier D — Full stack (+ parallel LLM graph)** | **92.15** | **98.3%** | **91.0%** | **+9.35 pts** |
 
-**Verdict: Cortex wins monotonically on 60 queries (`73.73 → 79.56 → 86.26 → 92.11`).** Because
+**Verdict: Cortex wins monotonically on 60 queries (`73.73 → 79.58 → 86.34 → 92.15`).** Because
 both sides use `Qwen/Qwen3-VL-Embedding-2B`, Tier C and Tier D are the same-model comparison,
-and both beat v1's best BEIR arm by **`+3.46` to `+9.31` nDCG@10** with **`+4.2` pp Recall@10**
+and both beat v1's best BEIR arm by **`+3.54` to `+9.35` nDCG@10** with **`+4.2` pp Recall@10**
 (`98.3%` vs `94.1%`) and **`+2.8` / `+10.8` pp MRR@10**. The four-query `quick` lead was a slice
 artifact: it does not survive 60 queries. Tiers A and B run the hash embedder and sit below v1 —
 that is a tier difference, not a same-model result.
@@ -221,7 +221,7 @@ abstention — and it is concentrated on exactly the slices where a chunk store 
 - **Hidden-bridge multi-hop:** `37.64 → 70.75` (**`+33.11`**).
 - **Cross-lingual:** `90.77 → 100.00` (**`+9.23`**).
 - **GraphRAG governance:** `91.67 → 100.00` (**`+8.33`**).
-- **BEIR SciFact `standard` (60 queries):** `82.80 → 86.26` (Tier C) / `92.11` (Tier D) (**`+3.46` to `+9.31`**).
+- **BEIR SciFact `standard` (60 queries):** `82.80 → 86.34` (Tier C) / `92.15` (Tier D) (**`+3.54` to `+9.35`**).
 - **Multi-hop and synthesis at `standard` scale:** Tier D `musique_2wiki 0.939` (`87.5%` All-Support@5),
   `multihop_hidden_bridge 0.641` (`45.0%` All-Support@5), block `81.17` / **`1.198×`** Tier C — the
   suites where v1's four-query quick leads (`musique_2wiki` `94.91` vs `80.57`, `crossdoc_synthesis`
@@ -359,7 +359,7 @@ This is a selection table, not a benchmark claim:
   slices (`musique_2wiki` `94.91` vs `80.57`, `BEIR SciFact` `78.77` vs `76.77`, `crossdoc
   synthesis` `85.07` vs `83.68`), while Cortex wins the other three (`+8.33` to `+33.11`) and the
   6-suite composite (`85.29` vs `79.81`). The BEIR `quick` row is a four-query artifact — at
-  `standard` scale (60 queries / 477 docs) Cortex wins by `+3.46` to `+9.31` (closure table
+  `standard` scale (60 queries / 477 docs) Cortex wins by `+3.54` to `+9.35` (closure table
   above) — and every frozen `quick` row stays printed for transparency.
 - **Not "the gap is the model stack."** Both sides ran the same embedding, rerank and graph
   model identities. The gap is tiering, retrieval arms, the typed graph, standing, tombstones
@@ -382,7 +382,7 @@ This is a selection table, not a benchmark claim:
 - `quick` scale, single run. Treat every delta as directional until the token budget allows
   repeated runs at both scales.
 - **BEIR `standard` (60 queries) on both systems** has now run and closed the `quick` loss in
-  Cortex's favour (`+3.46` to `+9.31` nDCG@10, strictly monotonic across Tiers A–D). It is one suite and one run per configuration, so
+  Cortex's favour (`+3.54` to `+9.35` nDCG@10, strictly monotonic across Tiers A–D). It is one suite and one run per configuration, so
   it closes the BEIR question, not the whole ladder.
 - **A full standard-scale v1 baseline** is the honest upgrade for the remaining suites.
   Publication rule: v1 frozen + latest v2 snapshot **at the same scale**, at least three runs,

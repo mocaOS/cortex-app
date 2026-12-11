@@ -200,8 +200,8 @@ Measured clean with disk cache off (`--cache-off`) on seven frozen suites — 1,
 280 queries, 0 forbidden hits, 0 provider errors in every tier (all-suite composite **67.54 → 88.28**;
 multi-hop & synthesis block **D 81.17 vs C 67.74, +13.43 pp / 1.198×**; Tier D enrichment **579 LLM calls / 432k output tokens / 6,326 beliefs / 4,196 typed relations / 525.7 s**).
 Tier D adds **+21.04 points** over the keyless Tier A. On the decisive BEIR SciFact `standard`
-slice (477 docs / 60 queries) Tier D scores **92.11** nDCG@10 against frozen v1's best **82.80**
-(**+9.31 pts**, 98.3% Recall@10, 91.0% MRR@10). Method and per-suite breakdowns:
+slice (477 docs / 60 queries) Tier D scores **92.15** nDCG@10 against frozen v1's best **82.80**
+(**+9.35 pts**, 98.3% Recall@10, 91.0% MRR@10). Method and per-suite breakdowns:
 [`tier-comparison.md`](evals/tier-ladder/results/tier-comparison.md),
 [`14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`](docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md).
 

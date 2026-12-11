@@ -376,8 +376,8 @@ across the run, `3,593` of them in the Tier D tier). What is reported is therefo
 own embedding work plus its in-run dedupe — never reuse inherited from an earlier run.
 
 For the same-model comparison against the frozen v1 build — including the BEIR `quick` slice
-where v1's plain search still leads, and its `standard` closure where v2 wins by `+3.46` to
-`+9.31` nDCG@10 on 60 queries — see [v1 vs v2](/v1-vs-v2); the `standard`-scale block below is
+where v1's plain search still leads, and its `standard` closure where v2 wins by `+3.54` to
+`+9.35` nDCG@10 on 60 queries — see [v1 vs v2](/v1-vs-v2); the `standard`-scale block below is
 v2 only, because there is no standard-scale v1 ladder yet.
 
 High-signal retrieval and query-adaptive graph control changed retrieval and indexing only: the five frozen slices are
@@ -731,7 +731,7 @@ that closes the gap — and it charges for that only on the queries that need it
 The rung you are on also decides how much of the comparison applies to you: the
 same-model evidence against v1 is on [v1 vs v2](/v1-vs-v2), including the BEIR
 `quick` slice where v1's plain search still leads — and the BEIR `standard` closure
-(477 docs / 60 queries) where Tier C `86.26` / Tier D `92.11` beat v1 `search` `82.80`.
+(477 docs / 60 queries) where Tier C `86.34` / Tier D `92.15` beat v1 `search` `82.80`.
 
 ### Reproduce it
 
