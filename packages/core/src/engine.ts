@@ -641,11 +641,17 @@ const MENTION_ACTIVATION_MAX_ENTITIES = 8;
 const MENTION_ACTIVATION_MAX_EVIDENCE = 6;
 /**
  * Wave 35B-1: PathRAG flow-path bounds. Typed relations touching the seed /
- * discovered entities are read in one bounded pass (`LIMIT 400`), flow depth is
+ * discovered entities are read in one bounded pass (`LIMIT 800`), flow depth is
  * three hops (`alpha 0.8`, `theta 0.02`) and at most twelve ranked paths are
  * promoted into the chain leg.
+ *
+ * Wave 39B raised the per-hop cap from `400`: the pass is now *incident-only*
+ * (seed / frontier entities on either endpoint) and degree-pruned, so 800
+ * specific edges cover a dense enriched scope without admitting hub spam — the
+ * old whole-scope `LIMIT 400` ordered alphabetically and dropped 69 % of the
+ * typed bridges.
  */
-const PATH_FLOW_RELATION_LIMIT = 400;
+const PATH_FLOW_RELATION_LIMIT = 800;
 const PATH_FLOW_DEPTH = 3;
 const PATH_FLOW_ALPHA = 0.8;
 const PATH_FLOW_THETA = 0.02;
@@ -680,7 +686,22 @@ const PATH_FLOW_SKIP_PREDICATES = ["co_occurs", "CO_OCCURS", ""] as const;
  * ceiling widened.
  */
 const BRIDGE_ADJACENCY_SEED_LIMIT = 12;
-const BRIDGE_RELATION_SCAN_LIMIT = 1200;
+/**
+ * Wave 39B: incident typed-relation read bound.
+ *
+ * The relation half of the adjacency no longer scans the whole scope
+ * alphabetically (`ORDER BY from_entity_id LIMIT 1200`, which truncated a dense
+ * `1,306`-relation scope at the row where the alphabet stopped). It reads the
+ * relations incident to the seed passages' own typed entities plus their 1-hop
+ * neighbours, which is both complete around the seeds and bounded on a
+ * 100k-relation production graph. The whole-scope scan survives only as the
+ * fallback for a scope whose passage-side seed resolution finds no typed entity
+ * at all, and it uses the incident cap so the fallback is not a second
+ * truncation.
+ */
+const BRIDGE_RELATION_INCIDENT_LIMIT = 4_000;
+/** Entities one incident read may expand from (seeds, then 1-hop). */
+const BRIDGE_INCIDENT_ENTITY_LIMIT = 160;
 const BRIDGE_HUB_DF_CEILING = 8;
 const BRIDGE_NEIGHBOR_DF_CEILING = 4;
 const BRIDGE_MENTION_CANDIDATE_LIMIT = 64;
@@ -718,8 +739,86 @@ const BRIDGE_RARE_MIN_WEIGHT = 0.42;
  * `path-flow.ts` alongside it.
  */
 const FRAGMENTATION_REPAIR_TOP = 5;
-/** Wave 38-1: the completion reads the chain tail at ranks `#6..#10`. */
-const FRAGMENTATION_REPAIR_TAIL = 10;
+/**
+ * Wave 39B: weakest internal edge that shields a top-5 member from eviction.
+ *
+ * The bridge adjacency carries both real chain links (`evidence_links` at
+ * their confidence, a rare typed entity at `1/(log2(df+1)·log2(typedDeg))`,
+ * i.e. `>= 0.3` for a genuinely rare bridge) and weak hub co-mentions
+ * (`~0.07–0.25` for a `df >= 8` / `typedDeg >= 8` entity). Under the old
+ * "any edge protects" rule the weak hub edge kept an isolated distractor in
+ * slots `#4`/`#5` while the gold chain tail waited at `#6..#8`. `0.3` shields
+ * every real link and lets the completion evict a hub-only member.
+ */
+const FRAGMENTATION_REPAIR_MIN_INTERNAL_EDGE_WEIGHT = 0.3;
+/**
+ * Wave 39B: the `deep_mediated` completion is one swap deeper and one score
+ * ratio looser.
+ *
+ * A 4-hop window needs four members inside five slots, so a single distractor
+ * at `#4` / `#5` costs the whole set. The default `0.55` evictee-relative floor
+ * refused the third swap when the chain tail's calibrated reading sat between
+ * `0.45` and `0.55` of the displaced member — the exact shape of the remaining
+ * live near-misses (`[1, 3, 2, 8]`, `[1, -1, 3, 2]`). The relaxation is
+ * `deep_mediated`-only: a `targeted_bridge` paraphrase keeps the conservative
+ * defaults, so the looser eviction cannot touch the cross-lingual window.
+ */
+const FRAGMENTATION_REPAIR_MIN_TAIL_SCORE_RATIO_DEEP = 0.45;
+const FRAGMENTATION_REPAIR_MAX_SWAPS_DEEP = 3;
+/**
+ * Wave 39B: the completion reads the chain tail at ranks `#6..#12`.
+ *
+ * Wave 38-1 stopped at `#10`. On an enriched scope the `deep_mediated` packer
+ * interleaves belief candidates, so a belief could occupy slot `#10` and hide
+ * the tenth *evidence* passage the chain tail needed. Two extra slots of tail
+ * make the tenth evidence passage reachable without widening the top window.
+ */
+const FRAGMENTATION_REPAIR_TAIL = 12;
+/**
+ * Wave 39A: strongest evidence candidates one claim-verification call reads.
+ *
+ * Mirrors the decomposer's own passage bound: the deciding passage and its
+ * refutations sit inside the fused top-8, and a ninth passage only dilutes the
+ * ranking.
+ */
+const CLAIM_VERIFY_MAX_EVIDENCE = 8;
+/**
+ * Wave 39A: share of the verification order in the blended score.
+ *
+ * `0.75 / (2 + llmRank) + 0.25 / (2 + baseRank)` — the model's order leads
+ * (0.375 vs 0.125 at the head) while the base fusion rank still breaks ties and
+ * keeps a passage the model ranked 3rd but the retriever ranked 1st inside the
+ * window. Live ablation on the frozen `beir_scifact` snapshot: `0.8623 ->
+ * 0.9319` with the full order, `0.9314` at 80/20 and `0.9297` at 70/30.
+ */
+const CLAIM_VERIFY_LLM_SHARE = 0.75;
+/**
+ * Wave 39A: a declarative head at or above this calibrated reading is already
+ * certain, so the claim stays on the zero-LLM fast path.
+ *
+ * The gate is *selective*: only an uncertain head is worth a verification call,
+ * so an easy high-confidence claim keeps `routed_fast` byte-identical to Tier C
+ * (and `routed_fast` stays 100 % LLM-free for the G7 latency gate).
+ */
+const CLAIM_VERIFY_HEAD_CERTAIN = 0.92;
+/**
+ * Wave 39A: dense top1/top2 spread at or above this margin is a decisive dense
+ * head, so the claim needs no verification either.
+ */
+const CLAIM_VERIFY_DENSE_MARGIN_CERTAIN = 0.12;
+/**
+ * Wave 39B: strongest trusted evidence candidates the multi-hop chain verifier
+ * reads, and its blend of the verified chain order against the base rank.
+ *
+ * `0.85/(1.5+llmRank) + 0.15/(1.5+baseRank)`: the verified 2-4 hop chain leads
+ * `#1..#4` (0.567 vs 0.19 at the head) while the retriever's own order still
+ * decides inside the chain. Twenty candidates is the window a `deep_mediated`
+ * pass actually holds, which is what lets a hidden bridge ranked `#11..#20` be
+ * rescued into the top slots.
+ */
+const CHAIN_VERIFY_MAX_EVIDENCE = 20;
+const CHAIN_VERIFY_LLM_SHARE = 0.85;
+const CHAIN_VERIFY_RANK_OFFSET = 1.5;
 const EVIDENCE_ADJACENCY_LIMIT = 80;
 /** Wave 35B-3: GBR grounding band and bounds. */
 const GBR_MIN_DOC_FREQ = 1;
@@ -1066,6 +1165,54 @@ const SEMANTIC_PARAPHRASE_MIN_TOP1 = 0.65;
 const SEMANTIC_PARAPHRASE_MIN_MARGIN = 0.035;
 const SEMANTIC_PARAPHRASE_MAX_COVERAGE = 0.25;
 /**
+ * Wave 39C: the *runner-up-beaten* semantic lead.
+ *
+ * A cross-lingual question can lead its sibling by only `0.015–0.035`, so the
+ * margin above is not reachable while the head is still the right answer. The
+ * general mathematical signature of that case is not the margin but the
+ * *direction of the surface evidence*: the dense head shares **less** of the
+ * query's tokens than the runner-up does (`head + 0.05 < runner-up`), because
+ * meaning, not wording, selected it. Only when the head's own overlap is low
+ * (`< 0.35`) and the head still leads the dense window
+ * (`top1 >= 0.60`, margin `>= 0.015`) does the echo profile activate: the
+ * margin floor is deliberately tiny because the *runner-up comparison* carries
+ * the decision, not the size of the gap. A lexical query (head overlap
+ * `>= 0.35`) and a flat dense window (margin `< 0.015`) both keep the ordinary
+ * profile.
+ */
+const SEMANTIC_PARAPHRASE_MIN_TOP1_SOFT = 0.6;
+const SEMANTIC_PARAPHRASE_MIN_MARGIN_SOFT = 0.015;
+const SEMANTIC_PARAPHRASE_MAX_HEAD_COVERAGE = 0.35;
+const SEMANTIC_PARAPHRASE_HEAD_COVERAGE_GAP = 0.05;
+/**
+ * Wave 39C: near-total dense authority for a head the surface arms cannot see.
+ *
+ * When the dense head's own lexical overlap with the query is **not greater**
+ * than its runner-up's, the FTS / rerank / PPR arms carry no evidence *for* the
+ * head — and a same-language passage that talks about the same entity but a
+ * different fact outranks it on wording alone. The `echo` profile (dense 0.86)
+ * leaves enough surface weight for that distractor to keep slot `#1` on the
+ * live cross-lingual set; `0.96` keeps the calibrated cosine as the only
+ * authority while the remaining 4 % still breaks a dense tie.
+ *
+ * Only `0 / 0`-type shapes qualify (`headCov <= runnerCov`, head overlap
+ * `< 0.5`), the query must be a simple, non-global, non-bridge, non-declarative
+ * question, and the dense head must be real (`top1 >= 0.60`). A lexical query
+ * has a head overlap above its runner-up's and keeps the ordinary profile.
+ */
+const TIER_C_DENSE_SHARE_SEMANTIC = 0.96;
+const TIER_C_SEMANTIC_RERANK_WEIGHT = 0.08;
+const TIER_C_SEMANTIC_PRE_WEIGHT = 0.86;
+const TIER_C_SEMANTIC_HOP_WEIGHT = 0.1;
+/** Guard: a dense head this well covered lexically is not the semantic case. */
+const SEMANTIC_HEAD_MAX_OWN_COVERAGE = 0.5;
+/**
+ * Smallest dense top1/top2 lead the `"semantic"` profile accepts. An exact tie
+ * (`0.60` vs `0.60`) means the calibrated cosine did *not* pick the head, so
+ * handing it 0.96 of the weight would decide the window by id order.
+ */
+const SEMANTIC_HEAD_MIN_DENSE_MARGIN = 0.005;
+/**
  * Crowded-dense / decisive-rerank balance. When several same-topic passages sit
  * inside a 0.12 dense-cosine band the calibrated embedding cannot separate
  * them, but a cross-encoder that spreads its top-5 by >= 0.25 sees the subtle
@@ -1194,7 +1341,7 @@ const CALIBRATED_DENSE_CPU_GRAPH_PPR_SUPPORT_WEIGHT = 0.06;
 const CALIBRATED_DENSE_CPU_GRAPH_HOP_WEIGHT = 0.12;
 
 /** How sharply the window head separates: see the Tier C constants above. */
-export type SharpDenseProfile = "none" | "damped" | "echo";
+export type SharpDenseProfile = "none" | "damped" | "echo" | "semantic";
 
 /** The `profileOverride` weight set a Tier C calibrated pass hands to fusion. */
 export interface TierCFusionWeights {
@@ -1218,6 +1365,9 @@ export interface TierCFusionWeights {
  * - `sharpDenseProfile` — `"echo"` collapses the PPR echo *and* dampens the
  *   cross-encoder, because on a cross-lingual / paraphrase query the
  *   cross-encoder's same-language surface tokens are exactly the distractor;
+ *   `"semantic"` is the stronger case where the dense head carries *no more*
+ *   surface support than its runner-up (the surface arms have no evidence for
+ *   it at all) and the calibrated cosine takes near-total authority;
  *   `"damped"` keeps every graph arm at its calibrated weight.
  * - `pprTieBreaker` — a single-sentence declarative claim: the Auto-KG
  *   `co_occurs` walk is entity/multi-hop signal, so it collapses to a
@@ -1229,21 +1379,26 @@ export function tierCFusionWeights(input: {
   pprTieBreaker: boolean;
 }): TierCFusionWeights {
   const { crowdedDenseRerankBalance, sharpDenseProfile, pprTieBreaker } = input;
+  const semantic = sharpDenseProfile === "semantic";
   const rerankWeight = crowdedDenseRerankBalance
     ? TIER_C_CROWDED_RERANK_WEIGHT
-    : sharpDenseProfile === "echo"
-      ? TIER_C_SHARP_SIMPLE_RERANK_WEIGHT
-      : sharpDenseProfile === "damped"
-        ? TIER_C_SHARP_RERANK_WEIGHT
-        : TIER_C_RERANK_WEIGHT;
+    : semantic
+      ? TIER_C_SEMANTIC_RERANK_WEIGHT
+      : sharpDenseProfile === "echo"
+        ? TIER_C_SHARP_SIMPLE_RERANK_WEIGHT
+        : sharpDenseProfile === "damped"
+          ? TIER_C_SHARP_RERANK_WEIGHT
+          : TIER_C_RERANK_WEIGHT;
   const preWeight = crowdedDenseRerankBalance
     ? TIER_C_CROWDED_PRE_WEIGHT
-    : sharpDenseProfile === "echo"
-      ? TIER_C_SHARP_SIMPLE_PRE_WEIGHT
-      : sharpDenseProfile === "damped"
-        ? TIER_C_SHARP_PRE_WEIGHT
-        : TIER_C_PRE_WEIGHT;
-  const pprCollapsed = sharpDenseProfile === "echo" || pprTieBreaker;
+    : semantic
+      ? TIER_C_SEMANTIC_PRE_WEIGHT
+      : sharpDenseProfile === "echo"
+        ? TIER_C_SHARP_SIMPLE_PRE_WEIGHT
+        : sharpDenseProfile === "damped"
+          ? TIER_C_SHARP_PRE_WEIGHT
+          : TIER_C_PRE_WEIGHT;
+  const pprCollapsed = semantic || sharpDenseProfile === "echo" || pprTieBreaker;
   return {
     rerankWeight,
     preWeight,
@@ -1251,8 +1406,11 @@ export function tierCFusionWeights(input: {
     // Only the collapsed PPR profiles lower the support band; every other
     // profile inherits the calibrated base.
     ...(pprCollapsed ? { pprSupportWeight: TIER_C_SHARP_SIMPLE_PPR_SUPPORT_WEIGHT } : {}),
-    hopWeight:
-      sharpDenseProfile === "echo" ? TIER_C_SHARP_SIMPLE_HOP_WEIGHT : TIER_C_HOP_WEIGHT,
+    hopWeight: semantic
+      ? TIER_C_SEMANTIC_HOP_WEIGHT
+      : sharpDenseProfile === "echo"
+        ? TIER_C_SHARP_SIMPLE_HOP_WEIGHT
+        : TIER_C_HOP_WEIGHT,
   };
 }
 /**
@@ -1380,6 +1538,15 @@ const HEAVY_SNIPPET_COUNT = 8;
 const HEAVY_SNIPPET_CHARS = 420;
 const HEAVY_TYPED_SUBGRAPH_CHARS = 1_800;
 const HEAVY_TYPED_EDGE_LIMIT = 12;
+/**
+ * Wave 39B: candidate typed edges read before the specificity sort.
+ *
+ * The serialization keeps twelve edges, so the read has to see enough of the
+ * seed neighbourhood to find the rare bridge after the seeds' own generic edges
+ * (`Iran`, `United States`) are sorted behind it. Eight seed entities touch a few
+ * dozen rows on a dense scope, so this bound is a safety cap, not a truncation.
+ */
+const HEAVY_TYPED_EDGE_SCAN_LIMIT = 240;
 const HEAVY_FOLLOWUP_QUERY_LIMIT = 3;
 /** Verified sub-query hop passages that may claim a Heavy Mode snippet slot. */
 const HEAVY_HOP_SNIPPET_LIMIT = 4;
@@ -1808,6 +1975,17 @@ interface RecallPipelineOptions {
    * for the *same* query string.
    */
   precomputedQueryVector?: Float32Array;
+  /**
+   * Wave 39A: this escalated pass may spend one call on declarative claim
+   * verification. The router sets it only for a claim whose fast-pass head was
+   * uncertain, so `routed_fast` never carries a model call.
+   */
+  claimVerification?: boolean;
+  /**
+   * Wave 39B: shared typed-relation degree memo. One `GROUP BY` per recall
+   * instead of one per consumer (PathRAG, bridge adjacency, Heavy edge list).
+   */
+  typedRelDegrees?: () => Map<string, number>;
 }
 
 /** Wave 28 telemetry one pipeline run reports back to the router. */
@@ -1843,6 +2021,18 @@ interface RecallPipelineTelemetry {
   fragmentationRepair?: number;
   /** The query embedding this run used, so escalation can reuse it. */
   queryVector?: Float32Array;
+  /**
+   * Wave 39A: a claim-verification call reordered this window. The router
+   * reports the query as `escalated` with a `claim_verification` cause, so the
+   * fast-path latency gate never covers a call the user actually paid for.
+   */
+  claimVerification?: boolean;
+  /**
+   * Wave 39B: a multi-hop chain-verification call reordered this
+   * `deep_mediated` window. The query is already `escalated`, so the call is
+   * reported in `llmCalls` and named in the reason codes.
+   */
+  chainVerification?: boolean;
 }
 
 interface RecallPipelineResult {
@@ -7251,11 +7441,50 @@ export class CortexEngine {
    * `co_occurs` edge carries no relation semantics), and to a small number of
    * rows so the serialized edge list stays inside its character budget.
    */
+  /**
+   * Typed-relation degree per entity across one scope (Wave 39B).
+   *
+   * `typedDeg(v)` is the number of typed relations touching `v` on either
+   * endpoint. It is the *specificity* scale every Wave 39B selection uses: a
+   * country / generic topic hub reaches everywhere and distinguishes nothing,
+   * a 4-hop bridge has degree 2-4. The read is one aggregate pair, so a caller
+   * memoizes it once per recall (see `getTypedRelDegrees`) instead of paying it
+   * again in PathRAG, the bridge adjacency and the Heavy edge list.
+   */
+  private loadTypedRelationDegrees(scopeId: string): Map<string, number> {
+    const typedDegree = new Map<string, number>();
+    try {
+      const skipPlaceholders = PATH_FLOW_SKIP_PREDICATES.map(() => "?").join(",");
+      for (const row of this.writeGateway.all<{ entity_id: string; deg: number }>(
+        `SELECT from_entity_id AS entity_id, COUNT(*) AS deg
+           FROM relations
+          WHERE scope_id = ? AND predicate NOT IN (${skipPlaceholders})
+            AND from_entity_id <> to_entity_id
+          GROUP BY from_entity_id
+         UNION ALL
+         SELECT to_entity_id AS entity_id, COUNT(*) AS deg
+           FROM relations
+          WHERE scope_id = ? AND predicate NOT IN (${skipPlaceholders})
+            AND from_entity_id <> to_entity_id
+          GROUP BY to_entity_id`,
+        [scopeId, ...PATH_FLOW_SKIP_PREDICATES, scopeId, ...PATH_FLOW_SKIP_PREDICATES],
+      )) {
+        const id = String(row.entity_id ?? "").trim();
+        if (id.length === 0) continue;
+        typedDegree.set(id, (typedDegree.get(id) ?? 0) + Number(row.deg ?? 0));
+      }
+    } catch {
+      // No relations table: no degree reading, so nothing is pruned.
+    }
+    return typedDegree;
+  }
+
   private collectTypedSubgraphEdges(
     scopeId: string,
     evidenceIds: readonly string[],
     evidenceVisible: Map<string, EvidenceRow>,
     evidenceTextCache?: Map<string, string>,
+    typedDegreeLookup?: () => Map<string, number>,
   ): TypedSubgraphEdge[] {
     const ids = [...new Set(evidenceIds)].filter((id) => evidenceVisible.has(id));
     if (ids.length === 0) return [];
@@ -7348,13 +7577,49 @@ export class CortexEngine {
           WHERE scope_id = ?
             AND (from_entity_id IN (${placeholders}) OR to_entity_id IN (${placeholders}))
           ORDER BY predicate ASC, from_entity_id ASC, to_entity_id ASC
-          LIMIT ${HEAVY_TYPED_EDGE_LIMIT * 4}`,
+          LIMIT ${HEAVY_TYPED_EDGE_SCAN_LIMIT}`,
         [scopeId, ...entityIds, ...entityIds],
       );
     } catch {
       return [];
     }
     if (rows.length === 0) return [];
+    /**
+     * Wave 39B: specificity order for the serialized typed edge list.
+     *
+     * Heavy Mode shows the model {@link HEAVY_TYPED_EDGE_LIMIT} edges and stops
+     * at the first twelve that pass the provenance gate. The read was ordered
+     * by `predicate, from_entity_id`, so on an enriched scope the twelve slots
+     * filled with the alphabetically first edges — in practice the generic
+     * `Iran` / `United States` neighbourhood — and the rare third/fourth-hop
+     * bridge the chain needed never reached the prompt.
+     *
+     * The order is structural and dataset-free: an edge that touches a seed
+     * entity first, then the edge whose endpoints carry the lowest summed
+     * typed-relation degree (a `Belgrade`-`Serbia` edge before a
+     * `United States`-`Iran` edge), then predicate and ids as the deterministic
+     * tie-breaks.
+     */
+    const typedDegree =
+      typedDegreeLookup !== undefined
+        ? typedDegreeLookup()
+        : this.loadTypedRelationDegrees(scopeId);
+    const typedDegreeOf = (entityId: string): number => typedDegree.get(entityId) ?? 1;
+    rows = [...rows].sort((left, right) => {
+      const leftSeed =
+        seedEntityIds.has(left.from_entity_id) || seedEntityIds.has(left.to_entity_id) ? 0 : 1;
+      const rightSeed =
+        seedEntityIds.has(right.from_entity_id) || seedEntityIds.has(right.to_entity_id) ? 0 : 1;
+      if (leftSeed !== rightSeed) return leftSeed - rightSeed;
+      const leftCost = typedDegreeOf(left.from_entity_id) + typedDegreeOf(left.to_entity_id);
+      const rightCost = typedDegreeOf(right.from_entity_id) + typedDegreeOf(right.to_entity_id);
+      if (leftCost !== rightCost) return leftCost - rightCost;
+      if (left.predicate !== right.predicate) return left.predicate < right.predicate ? -1 : 1;
+      if (left.from_entity_id !== right.from_entity_id) {
+        return left.from_entity_id < right.from_entity_id ? -1 : 1;
+      }
+      return left.to_entity_id < right.to_entity_id ? -1 : left.to_entity_id > right.to_entity_id ? 1 : 0;
+    });
     const names = this.entityNamesByIds(
       scopeId,
       rows.flatMap((row) => [row.from_entity_id, row.to_entity_id]),
@@ -9356,6 +9621,17 @@ export class CortexEngine {
   async recall(request: RecallRequest): Promise<RecallResponse> {
     const ablation = request.ablation ?? {};
     const tierDRequested = Boolean(this.queryDecomposer && request.useDecomposer === true);
+    /**
+     * Wave 39B: the router's fast pass and (when it escalates) the Tier D pass
+     * read the typed-relation degree map once between them.
+     */
+    let recalledTypedDegrees: Map<string, number> | undefined;
+    const getTypedRelDegrees = (): Map<string, number> => {
+      if (recalledTypedDegrees === undefined) {
+        recalledTypedDegrees = this.loadTypedRelationDegrees(request.scopeId);
+      }
+      return recalledTypedDegrees;
+    };
     if (!tierDRequested) {
       const result = await this.recallPipeline(request, { escalates: false });
       return this.stampFastTraversalStats(result.response, result.telemetry, request.k);
@@ -9452,6 +9728,7 @@ export class CortexEngine {
             request.scopeId,
             topIds,
             bridgeVisibility,
+            getTypedRelDegrees,
           );
           const selected = new Set(topIds);
           const edges: FragmentingEdge[] = [];
@@ -9490,6 +9767,19 @@ export class CortexEngine {
       ...(fastSetFragmentation !== undefined ? { fragmentation: fastSetFragmentation } : {}),
     });
     const decision = routeQuery(assessment, effectiveTau);
+    /**
+     * Wave 39A: a declarative claim whose fast-pass head is *uncertain* is the
+     * one shape worth a single verification call. A claim is a verification
+     * query, not a graph walk: the passage that decides it may be lexically
+     * distant (or contradict it), so the fusion head is only a candidate list.
+     *
+     * The gate is deliberately selective. A claim whose head is already certain
+     * stays on the zero-LLM fast path, so `routed_fast` remains byte-identical
+     * to Tier C and the G7 latency gate keeps comparing like with like. A claim
+     * that does escalate is labelled `escalated` with a `claim_verification`
+     * cause, so no model call is ever hidden inside `routed_fast`.
+     */
+    const verifyClaim = routerActive && this.shouldVerifyClaim(request.query, fast.telemetry);
     const facets = extractQueryFacets(request.query, fast.telemetry.decomposition);
     const policy = choosePolicy({
       query: request.query,
@@ -9505,7 +9795,24 @@ export class CortexEngine {
       ambiguousSeedRatio: assessment.components.ambiguousSeedRatio,
     });
 
-    if (routerActive && decision.route === "routed_fast") {
+    /**
+     * Wave 39A: a claim the router kept fast but the verification gate flagged
+     * runs the *claim-verification pass*: the byte-identical Tier C pipeline
+     * (evidence-only legs, no decomposer, no Heavy round) plus one verification
+     * call. Escalating such a claim into the full graph pass would change its
+     * ranking before the verifier ever saw it — and a declarative claim is not a
+     * graph walk — so the verification stands on Tier C's window, which is
+     * exactly what the frozen `beir_scifact` ablation measured.
+     */
+    const verificationOnly = routerActive && decision.route === "routed_fast" && verifyClaim;
+
+    /**
+     * The fast answer, labelled honestly: `routed_fast`, zero rounds, zero model
+     * calls. Shared by the plain fast path and by the fallback below (a
+     * verification pass that never spent a call because fewer than two trusted
+     * passages had text — then the query is not `escalated` at all).
+     */
+    const routedFastResponse = (): RecallResponse => {
       const response = fast.response;
       response.stats.router = {
         route: "routed_fast",
@@ -9537,25 +9844,65 @@ export class CortexEngine {
         });
       }
       return response;
+    };
+
+    if (routerActive && decision.route === "routed_fast" && !verificationOnly) {
+      return routedFastResponse();
     }
 
     // Phase B — bounded escalated Tier D pass under the chosen MOSAIC policy.
     // The fast pass already embedded the query, so escalation reuses that vector
     // instead of paying a second embedding round-trip.
-    const escalated = await this.recallPipeline(request, {
-      escalates: true,
-      policy,
-      ...(fast.telemetry.queryVector !== undefined
-        ? { precomputedQueryVector: fast.telemetry.queryVector }
-        : {}),
-    });
+    const escalated = await this.recallPipeline(
+      request,
+      verificationOnly
+        ? {
+            escalates: false,
+            disableDecomposer: true,
+            fastEvidenceOnly: true,
+            claimVerification: true,
+            typedRelDegrees: getTypedRelDegrees,
+            ...(fast.telemetry.queryVector !== undefined
+              ? { precomputedQueryVector: fast.telemetry.queryVector }
+              : {}),
+          }
+        : {
+            escalates: true,
+            policy,
+            typedRelDegrees: getTypedRelDegrees,
+            ...(verifyClaim ? { claimVerification: true } : {}),
+            ...(fast.telemetry.queryVector !== undefined
+              ? { precomputedQueryVector: fast.telemetry.queryVector }
+              : {}),
+          },
+    );
     const response = escalated.response;
+    /**
+     * A verification-only pass that never spent its call (fewer than two
+     * trusted passages with text) has nothing to label `escalated`: no model was
+     * invoked, so the fast answer stands and the route stays `routed_fast`.
+     * This keeps `escalated` free of empty reason lists.
+     */
+    if (verificationOnly && escalated.telemetry.claimVerification !== true) {
+      return routedFastResponse();
+    }
+    // A verification call is a real model call: the query is `escalated` and
+    // carries an explicit cause, never a `routed_fast` label with hidden work.
+    const verificationReasons = [
+      ...(escalated.telemetry.claimVerification ? ["claim_verification"] : []),
+      ...(escalated.telemetry.chainVerification ? ["chain_verification"] : []),
+    ];
+    const reasonCodes = [
+      ...verificationReasons,
+      ...(decision.route === "routed_fast" ? [] : [policy.reasonCode]),
+      ...escalated.telemetry.heavyRoundCodes,
+    ];
     response.stats.router = {
       route: "escalated",
       confidence: assessment.confidence,
       tau: effectiveTau,
       policy: policy.profile,
-      reasonCodes: [policy.reasonCode, ...escalated.telemetry.heavyRoundCodes],
+      reasonCodes: reasonCodes.length > 0 ? reasonCodes : ["escalated"],
       rounds: escalated.telemetry.rounds,
       llmCalls: escalated.telemetry.llmCalls,
     };
@@ -9585,7 +9932,7 @@ export class CortexEngine {
         confidence: assessment.confidence,
         tau: effectiveTau,
         policy,
-        reasonCodes: [policy.reasonCode, ...escalated.telemetry.heavyRoundCodes],
+        reasonCodes: reasonCodes.length > 0 ? reasonCodes : ["escalated"],
         rounds: escalated.telemetry.rounds,
         llmCalls: escalated.telemetry.llmCalls,
         evidenceIds: response.items.filter((item) => item.type === "evidence").map((item) => item.id),
@@ -9679,11 +10026,16 @@ export class CortexEngine {
    * `"Montmorency County"` (`df = 2`). Everything is SQLite, strictly
    * `scope_id = ?`, deterministically ordered, bounded and zero-LLM; I11-safe
    * because `untrusted_external` evidence is never added to the map.
+   *
+   * Wave 39B adds `typedDegreeLookup`: the typed-relation degree map is read
+   * once per recall and reused here, in PathRAG and in the Heavy edge list
+   * instead of paying the same `GROUP BY` up to seven times per query.
    */
   private buildCrossDocBridgeAdjacency(
     scopeId: string,
     seedIds: readonly string[],
     evidenceVisible: ReadonlyMap<string, { integrity: string }>,
+    typedDegreeLookup?: () => Map<string, number>,
   ): Map<string, AdjacencyNeighbor[]> {
     const adjacency = new Map<string, AdjacencyNeighbor[]>();
     const seeds: string[] = [];
@@ -9761,20 +10113,143 @@ export class CortexEngine {
     // 2) Cross-document typed-relation entity bridges.
     const entityToEvidence = new Map<string, Set<string>>();
     const entityAdj = new Map<string, Set<string>>();
+    /**
+     * Wave 39B: typed-relation degree per entity across the scope.
+     *
+     * A relation that touches a degree-20 country hub is not a bridge: it is the
+     * same generic co-occurrence every passage in the scope carries. Reading the
+     * degree once lets every weight below be *jointly* specific — rare entity
+     * (`df`) *and* rare relation endpoint (`typedDeg`).
+     */
+    const typedRelDeg =
+      typedDegreeLookup !== undefined
+        ? typedDegreeLookup()
+        : this.loadTypedRelationDegrees(scopeId);
+    /**
+     * Hub ceiling: `max(8, min(14, ceil(0.022 * |visible evidence|)))`.
+     *
+     * Relative to the corpus, and capped so a large scope still rejects its most
+     * generic relation endpoints. Exceeding it removes an entity's relations
+     * from the bridge graph entirely.
+     */
+    const hubRelDegCeiling = Math.max(
+      8,
+      Math.min(14, Math.ceil(0.022 * Math.max(1, evidenceVisible.size))),
+    );
+    const typedDegreeOf = (entityId: string): number => typedRelDeg.get(entityId) ?? 1;
+    const isRelationHub = (entityId: string): boolean =>
+      typedDegreeOf(entityId) > hubRelDegCeiling;
+    /** Joint specificity: rare entity *and* rare relation endpoint. */
+    const jointWeight = (df: number, typedDeg: number, scale: number): number =>
+      scale / (Math.log2(df + 1) * Math.log2(Math.max(2, typedDeg)));
     try {
-      const relationRows = this.writeGateway.all<{
+      const seedEntityIds = new Set<string>();
+      // The passage-side provenance: `entity_links` stores exactly the typed
+      // subjects each seed passage states.
+      if (seeds.length > 0) {
+        try {
+          const seedPlaceholders = seeds.map(() => "?").join(",");
+          for (const row of this.writeGateway.all<{ entity_id: string }>(
+            `SELECT DISTINCT entity_id FROM entity_links
+              WHERE scope_id = ? AND subject_type = 'evidence'
+                AND subject_id IN (${seedPlaceholders})
+              ORDER BY entity_id ASC
+              LIMIT ${BRIDGE_INCIDENT_ENTITY_LIMIT}`,
+            [scopeId, ...seeds],
+          )) {
+            const id = String(row.entity_id ?? "").trim();
+            if (id.length > 0) seedEntityIds.add(id);
+          }
+        } catch {
+          // No entity_links table: the mention layer still names the entities.
+        }
+        try {
+          for (const mention of this.enrichmentStore.listSubjectMentionsByEvidence(
+            scopeId,
+            seeds,
+          )) {
+            if (mention.mentionClass !== "primary" && mention.mentionClass !== "explicit") {
+              continue;
+            }
+            const id = String(mention.entityId ?? "").trim();
+            if (id.length > 0) seedEntityIds.add(id);
+          }
+        } catch {
+          // No mention table: the fallback scan still applies.
+        }
+      }
+      const sortedEntityIds = (ids: Iterable<string>): string[] =>
+        [...ids].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+      const readIncidentRelations = (
+        entityIds: readonly string[],
+      ): Array<{
         from_entity_id: string;
         to_entity_id: string;
         source_evidence_ids_json: string | null;
-      }>(
-        `SELECT from_entity_id, to_entity_id, source_evidence_ids_json
-           FROM relations
-          WHERE scope_id = ?
-            AND predicate NOT IN (${PATH_FLOW_SKIP_PREDICATES.map(() => "?").join(",")})
-          ORDER BY from_entity_id ASC, to_entity_id ASC, predicate ASC
-          LIMIT ${BRIDGE_RELATION_SCAN_LIMIT}`,
-        [scopeId, ...PATH_FLOW_SKIP_PREDICATES],
-      );
+      }> => {
+        if (entityIds.length === 0) return [];
+        const placeholders = entityIds.map(() => "?").join(",");
+        return this.writeGateway.all<{
+          from_entity_id: string;
+          to_entity_id: string;
+          source_evidence_ids_json: string | null;
+        }>(
+          `SELECT from_entity_id, to_entity_id, source_evidence_ids_json
+             FROM relations
+            WHERE scope_id = ?
+              AND predicate NOT IN (${PATH_FLOW_SKIP_PREDICATES.map(() => "?").join(",")})
+              AND (from_entity_id IN (${placeholders}) OR to_entity_id IN (${placeholders}))
+            ORDER BY from_entity_id ASC, to_entity_id ASC, predicate ASC
+            LIMIT ${BRIDGE_RELATION_INCIDENT_LIMIT}`,
+          [
+            scopeId,
+            ...PATH_FLOW_SKIP_PREDICATES,
+            ...entityIds,
+            ...entityIds,
+          ],
+        );
+      };
+      const seedEntitiesForRead = sortedEntityIds(seedEntityIds)
+        .filter((id) => !isRelationHub(id))
+        .slice(0, BRIDGE_INCIDENT_ENTITY_LIMIT);
+      let relationRows = readIncidentRelations(seedEntitiesForRead);
+      // One hop out: the neighbours' own provenance fills their evidence sets,
+      // so a bridge whose relation row sits on the neighbour side still connects
+      // two seed passages. Hubs never join the expansion.
+      const neighbours = new Set<string>();
+      const seedEntitySet = new Set(seedEntitiesForRead);
+      for (const row of relationRows) {
+        for (const id of [row.from_entity_id, row.to_entity_id]) {
+          if (!id || seedEntitySet.has(id)) continue;
+          if (isRelationHub(id)) continue;
+          neighbours.add(id);
+        }
+      }
+      if (relationRows.length > 0) {
+        relationRows = relationRows.concat(
+          readIncidentRelations(
+            sortedEntityIds(neighbours).slice(0, BRIDGE_INCIDENT_ENTITY_LIMIT),
+          ),
+        );
+      }
+      // Fallback: a scope whose passage-side seed resolution found no typed
+      // entity at all keeps the bounded whole-scope scan (raised to the incident
+      // cap so the fallback is not a second truncation).
+      if (relationRows.length === 0) {
+        relationRows = this.writeGateway.all<{
+          from_entity_id: string;
+          to_entity_id: string;
+          source_evidence_ids_json: string | null;
+        }>(
+          `SELECT from_entity_id, to_entity_id, source_evidence_ids_json
+             FROM relations
+            WHERE scope_id = ?
+              AND predicate NOT IN (${PATH_FLOW_SKIP_PREDICATES.map(() => "?").join(",")})
+            ORDER BY from_entity_id ASC, to_entity_id ASC, predicate ASC
+            LIMIT ${BRIDGE_RELATION_INCIDENT_LIMIT}`,
+          [scopeId, ...PATH_FLOW_SKIP_PREDICATES],
+        );
+      }
       const evidenceOf = (entityId: string): Set<string> => {
         const existing = entityToEvidence.get(entityId);
         if (existing !== undefined) return existing;
@@ -9793,6 +10268,7 @@ export class CortexEngine {
         const from = String(row.from_entity_id ?? "").trim();
         const to = String(row.to_entity_id ?? "").trim();
         if (from.length === 0 || to.length === 0) continue;
+        if (isRelationHub(from) || isRelationHub(to)) continue;
         if (from !== to) {
           neighboursOf(from).add(to);
           neighboursOf(to).add(from);
@@ -9824,7 +10300,12 @@ export class CortexEngine {
       if (!touchesSeed(evidenceIds)) continue;
       const df = evidenceIds.size;
       if (df < 2 || df > hubDfCeiling) continue;
-      const weight = 1 / Math.log2(df + 1);
+      if (isRelationHub(entityId)) continue;
+      // Wave 39B: joint specificity — a rare entity that is *also* a rare
+      // relation endpoint carries the specific bridge (`Belgrade`,
+      // `Aleksandar Petrović`, `WWNQ`), while a generic country/topic hub loses
+      // on both factors.
+      const weight = jointWeight(df, typedDegreeOf(entityId), 1);
       const ordered = sortedIds(evidenceIds);
       for (const left of ordered) {
         if (!seedSet.has(left)) continue;
@@ -9841,11 +10322,12 @@ export class CortexEngine {
       const anchorEvidence = sortedIds(evidenceIds).filter((id) => seedSet.has(id));
       if (anchorEvidence.length === 0) continue;
       for (const neighbourId of sortedIds(neighbours)) {
+        if (isRelationHub(neighbourId)) continue;
         const neighbourEvidence = entityToEvidence.get(neighbourId);
         if (neighbourEvidence === undefined) continue;
         const df = neighbourEvidence.size;
         if (df < 1 || df > BRIDGE_NEIGHBOR_DF_CEILING) continue;
-        const weight = 0.85 / Math.log2(df + 1);
+        const weight = jointWeight(df, typedDegreeOf(neighbourId), 0.85);
         for (const right of sortedIds(neighbourEvidence)) {
           for (const left of anchorEvidence) {
             if (left === right) continue;
@@ -9906,7 +10388,8 @@ export class CortexEngine {
         if (!touchesSeed(evidenceIds)) continue;
         const df = evidenceIds.size;
         if (df < BRIDGE_MENTION_DF_MIN || df > adaptiveMaxDf) continue;
-        const weight = 0.9 / Math.log2(df + 1);
+        if (isRelationHub(entityId)) continue;
+        const weight = jointWeight(df, typedDegreeOf(entityId), 0.9);
         const ordered = sortedIds(evidenceIds);
         for (const left of ordered) {
           if (!seedSet.has(left)) continue;
@@ -9941,6 +10424,22 @@ export class CortexEngine {
     // Evidence-only fast pass (Tier D router Phase A): no belief, triple,
     // contextual-header, community, semantic-gain or evidence-link leg runs.
     const fastEvidenceOnly = pipeline.fastEvidenceOnly === true;
+    /**
+     * Wave 39B: one typed-relation degree read per pipeline invocation.
+     *
+     * The same `GROUP BY` feeds PathRAG hub pruning, the cross-document bridge
+     * adjacency and the Heavy Mode edge order; on a 100k-relation scope that is
+     * the most expensive repeated read of an escalated pass. A caller (the
+     * router's fast pass plus its escalated pass) can share one memo.
+     */
+    let typedRelDegreeCache: Map<string, number> | undefined;
+    const getTypedRelDegrees = (): Map<string, number> => {
+      if (pipeline.typedRelDegrees !== undefined) return pipeline.typedRelDegrees();
+      if (typedRelDegreeCache === undefined) {
+        typedRelDegreeCache = this.loadTypedRelationDegrees(scope.id);
+      }
+      return typedRelDegreeCache;
+    };
     const telemetry: RecallPipelineTelemetry = {
       chainsScored: 0,
       subjectMentionsUsed: 0,
@@ -12022,6 +12521,7 @@ export class CortexEngine {
                     heavyEvidenceIds,
                     evidenceVisible,
                     evidenceTextCache,
+                    getTypedRelDegrees,
                   ),
                   HEAVY_TYPED_SUBGRAPH_CHARS,
                 )
@@ -12452,6 +12952,7 @@ export class CortexEngine {
                     scope.id,
                     bridgeSeeds,
                     evidenceVisible,
+                    getTypedRelDegrees,
                   );
                   const knownBridgeIds = new Set(
                     [...hopHits, ...chainedHits].map((hit) => hit.id),
@@ -12728,39 +13229,160 @@ export class CortexEngine {
                 : [];
             const provenanceSeedEntityIds: string[] = [];
             try {
-              const seedEvidenceSet = new Set(pathSeedEvidence);
-              const relationRows = this.writeGateway.all<{
-                from_entity_id: string;
-                to_entity_id: string;
-                source_evidence_ids_json: string | null;
-              }>(
-                `SELECT from_entity_id, to_entity_id, source_evidence_ids_json
-                   FROM relations
-                  WHERE scope_id = ?
-                    AND predicate NOT IN (${PATH_FLOW_SKIP_PREDICATES.map(() => "?").join(",")})
-                  ORDER BY from_entity_id ASC, to_entity_id ASC, predicate ASC
-                  LIMIT ${PATH_FLOW_RELATION_LIMIT}`,
-                [scope.id, ...PATH_FLOW_SKIP_PREDICATES],
-              );
-              for (const row of relationRows) {
-                const provenance = parseEvidenceIdList(row.source_evidence_ids_json);
-                if (provenance.length === 0) continue;
-                if (!provenance.some((evidenceId) => seedEvidenceSet.has(evidenceId))) {
-                  continue;
+              /**
+               * Wave 39B: provenance seeds from the passage side, not a blind
+               * whole-scope relation scan.
+               *
+               * The old scan read `LIMIT 400` relations in `from_entity_id`
+               * order and kept the ones whose provenance named a seed passage.
+               * On the enriched `final-r1` scope the typed-relation count is
+               * `1,306`, so the alphabetical cap silently dropped 69 % of them —
+               * including every bridge alphabetically after the first 400 rows.
+               * `entity_links` already stores exactly the `passage -> typed
+               * subject` links the enrichment pass wrote for these passages, so
+               * the seed entities come from the seeds themselves.
+               */
+              if (pathSeedEvidence.length > 0) {
+                const evidencePlaceholders = pathSeedEvidence.map(() => "?").join(",");
+                for (const row of this.writeGateway.all<{ entity_id: string }>(
+                  `SELECT DISTINCT entity_id FROM entity_links
+                    WHERE scope_id = ? AND subject_type = 'evidence'
+                      AND subject_id IN (${evidencePlaceholders})
+                    ORDER BY entity_id ASC
+                    LIMIT ${PATH_FLOW_RELATION_LIMIT}`,
+                  [scope.id, ...pathSeedEvidence],
+                )) {
+                  if (row.entity_id) provenanceSeedEntityIds.push(row.entity_id);
                 }
-                if (row.from_entity_id) provenanceSeedEntityIds.push(row.from_entity_id);
-                if (row.to_entity_id) provenanceSeedEntityIds.push(row.to_entity_id);
               }
             } catch {
-              // No relations table: the mention/name bridges still seed.
+              // No entity_links table: the mention/name bridges still seed.
             }
-            const pathSeedEntityIds = [
+            /**
+             * Wave 39B: typed-relation degree per entity.
+             *
+             * `typedDeg(v)` is the number of typed relations that touch `v`
+             * (either endpoint). It is the *specificity* scale: a country or
+             * generic topic hub (`India: 26`, `Iran: 21`, `United States: 18`)
+             * reaches everywhere and therefore distinguishes nothing, while a
+             * 4-hop bridge (`Belgrade`, `WWNQ`, `Croatia`) has degree 2–4.
+             */
+            const typedDegree = getTypedRelDegrees();
+            /**
+             * Hub ceiling: `max(10, min(18, ceil(0.025 * |visible evidence|)))`.
+             *
+             * The bound is relative to the corpus (a degree-12 entity is a hub in
+             * a 40-document scope and a rare bridge in a 1,200-document one) and
+             * is capped so a huge scope still rejects its top generic entities.
+             */
+            const hubDegCeiling = Math.max(
+              10,
+              Math.min(18, Math.ceil(0.025 * Math.max(1, evidenceVisible.size))),
+            );
+            const hubSet = new Set<string>();
+            for (const [id, degree] of typedDegree) {
+              if (degree > hubDegCeiling) hubSet.add(id);
+            }
+            const isHub = (id: string): boolean => hubSet.has(id);
+            // Provenance extension: relations incident to the preliminary seeds
+            // whose own provenance names a seed passage contribute their other
+            // endpoint. This is the "PLUS querying relations only for
+            // `from_entity_id IN (seeds) OR to_entity_id IN (seeds)`" half of the
+            // seed computation — bounded by the seed set, never by a whole-scope
+            // alphabetical cap.
+            const preliminarySeedIds = [
               ...new Set([
                 ...directSeedEntityIds,
                 ...nameBridgedEntityIds,
                 ...provenanceSeedEntityIds,
               ]),
             ].slice(0, PPR_MAX_SEED_ENTITIES);
+            if (preliminarySeedIds.length > 0) {
+              try {
+                const seedEvidenceSet = new Set(pathSeedEvidence);
+                const seedPlaceholders = preliminarySeedIds.map(() => "?").join(",");
+                const rows = this.writeGateway.all<{
+                  from_entity_id: string;
+                  to_entity_id: string;
+                  source_evidence_ids_json: string | null;
+                }>(
+                  `SELECT from_entity_id, to_entity_id, source_evidence_ids_json
+                     FROM relations
+                    WHERE scope_id = ?
+                      AND predicate NOT IN (${PATH_FLOW_SKIP_PREDICATES.map(() => "?").join(",")})
+                      AND (from_entity_id IN (${seedPlaceholders})
+                        OR to_entity_id IN (${seedPlaceholders}))
+                    ORDER BY from_entity_id ASC, to_entity_id ASC, predicate ASC
+                    LIMIT ${PATH_FLOW_RELATION_LIMIT}`,
+                  [
+                    scope.id,
+                    ...PATH_FLOW_SKIP_PREDICATES,
+                    ...preliminarySeedIds,
+                    ...preliminarySeedIds,
+                  ],
+                );
+                for (const row of rows) {
+                  const provenance = parseEvidenceIdList(row.source_evidence_ids_json);
+                  if (provenance.length === 0) continue;
+                  if (!provenance.some((evidenceId) => seedEvidenceSet.has(evidenceId))) {
+                    continue;
+                  }
+                  if (row.from_entity_id) provenanceSeedEntityIds.push(row.from_entity_id);
+                  if (row.to_entity_id) provenanceSeedEntityIds.push(row.to_entity_id);
+                }
+              } catch {
+                // No relations table: the passage-side links still seed.
+              }
+            } else {
+              /**
+               * Legacy fallback: a scope with *no* passage-side entity link at all
+               * (no `entity_links`, no mention layer) can only be seeded by the
+               * relation provenance itself. The bounded whole-scope scan stays for
+               * exactly that shape; every scope the enrichment pass touched takes
+               * the incident read above.
+               */
+              try {
+                const seedEvidenceSet = new Set(pathSeedEvidence);
+                const rows = this.writeGateway.all<{
+                  from_entity_id: string;
+                  to_entity_id: string;
+                  source_evidence_ids_json: string | null;
+                }>(
+                  `SELECT from_entity_id, to_entity_id, source_evidence_ids_json
+                     FROM relations
+                    WHERE scope_id = ?
+                      AND predicate NOT IN (${PATH_FLOW_SKIP_PREDICATES.map(() => "?").join(",")})
+                    ORDER BY from_entity_id ASC, to_entity_id ASC, predicate ASC
+                    LIMIT ${PATH_FLOW_RELATION_LIMIT}`,
+                  [scope.id, ...PATH_FLOW_SKIP_PREDICATES],
+                );
+                for (const row of rows) {
+                  const provenance = parseEvidenceIdList(row.source_evidence_ids_json);
+                  if (provenance.length === 0) continue;
+                  if (!provenance.some((evidenceId) => seedEvidenceSet.has(evidenceId))) {
+                    continue;
+                  }
+                  if (row.from_entity_id) provenanceSeedEntityIds.push(row.from_entity_id);
+                  if (row.to_entity_id) provenanceSeedEntityIds.push(row.to_entity_id);
+                }
+              } catch {
+                // No relations table: no seed can be derived.
+              }
+            }
+            const candidateSeedIds = [
+              ...new Set([
+                ...directSeedEntityIds,
+                ...nameBridgedEntityIds,
+                ...provenanceSeedEntityIds,
+              ]),
+            ];
+            // A hub seed floods the frontier with generic neighbours, so it never
+            // seeds the walk — unless every candidate is a hub, in which case the
+            // degree reading has nothing more specific to offer.
+            const specificSeedIds = candidateSeedIds.filter((id) => !isHub(id));
+            const pathSeedEntityIds = (
+              specificSeedIds.length > 0 ? specificSeedIds : candidateSeedIds
+            ).slice(0, PPR_MAX_SEED_ENTITIES);
             if (pathSeedEntityIds.length > 0) {
               const edges: Array<{ from: string; to: string }> = [];
               const evidenceByEntity = new Map<string, string[]>();
@@ -12784,7 +13406,12 @@ export class CortexEngine {
               let frontier = [...pathSeedEntityIds];
               const seenEntityIds = new Set<string>(frontier);
               for (let depth = 0; depth < PATH_FLOW_DEPTH && frontier.length > 0; depth += 1) {
-                const placeholders = frontier.map(() => "?").join(",");
+                // Degree-pruned frontier: a hub entity never expands, so it can
+                // never consume the per-hop relation budget with generic
+                // neighbours. Every seed already survived the same filter.
+                const expanding = frontier.filter((id) => !isHub(id));
+                if (expanding.length === 0) break;
+                const placeholders = expanding.map(() => "?").join(",");
                 const relationRows = this.writeGateway.all<{
                   from_entity_id: string;
                   to_entity_id: string;
@@ -12801,14 +13428,43 @@ export class CortexEngine {
                   [
                     scope.id,
                     ...PATH_FLOW_SKIP_PREDICATES,
-                    ...frontier,
-                    ...frontier,
+                    ...expanding,
+                    ...expanding,
                   ],
                 );
                 if (relationRows.length === 0) break;
+                /**
+                 * Specificity order: lowest summed endpoint degree first.
+                 *
+                 * The SQL cap has to pick *some* rows, and `ORDER BY
+                 * from_entity_id` picked them alphabetically — the exact
+                 * truncation that dropped 69 % of the typed bridges on an
+                 * enriched scope. Walking the rarest / most specific bridges
+                 * first means a capped hop still reaches the 3rd/4th-hop
+                 * passages instead of a generic country/topic neighbourhood.
+                 */
+                const degreeOf = (id: string): number => typedDegree.get(id) ?? 1;
+                relationRows.sort((left, right) => {
+                  const leftCost = degreeOf(left.from_entity_id) + degreeOf(left.to_entity_id);
+                  const rightCost = degreeOf(right.from_entity_id) + degreeOf(right.to_entity_id);
+                  if (leftCost !== rightCost) return leftCost - rightCost;
+                  if (left.from_entity_id !== right.from_entity_id) {
+                    return left.from_entity_id < right.from_entity_id ? -1 : 1;
+                  }
+                  if (left.to_entity_id !== right.to_entity_id) {
+                    return left.to_entity_id < right.to_entity_id ? -1 : 1;
+                  }
+                  const leftPredicate = String(left.predicate ?? "");
+                  const rightPredicate = String(right.predicate ?? "");
+                  return leftPredicate < rightPredicate ? -1 : leftPredicate > rightPredicate ? 1 : 0;
+                });
                 const next: string[] = [];
                 for (const row of relationRows) {
                   if (!row.from_entity_id || !row.to_entity_id) continue;
+                  // Edge admission: an edge that touches a hub never enters the
+                  // flow graph. The hub is degree-pruned precisely because its
+                  // generic relations would otherwise dominate every path.
+                  if (isHub(row.from_entity_id) || isHub(row.to_entity_id)) continue;
                   edges.push({ from: row.from_entity_id, to: row.to_entity_id });
                   graphEntityIds.add(row.from_entity_id);
                   graphEntityIds.add(row.to_entity_id);
@@ -12835,7 +13491,7 @@ export class CortexEngine {
                     addEvidence(row.to_entity_id, evidenceId);
                   }
                 }
-                frontier = next.slice(0, PPR_MAX_SEED_ENTITIES);
+                frontier = next.filter((id) => !isHub(id)).slice(0, PPR_MAX_SEED_ENTITIES);
               }
               // Subject-mention evidence per graph entity: the typed relation's
               // own provenance is sparse, the mention layer names the passages
@@ -14297,8 +14953,8 @@ export class CortexEngine {
              * and only once per pass.
              */
             let top1DenseCoverage: number | undefined;
-            const calibratedHeadCoverage = (): number => {
-              if (top1DenseCoverage !== undefined) return top1DenseCoverage;
+            /** Evidence id of the window's highest calibrated dense reading. */
+            const denseHeadId = (): string | undefined => {
               let headId: string | undefined;
               let headDense = Number.NEGATIVE_INFINITY;
               for (const candidate of window) {
@@ -14308,6 +14964,11 @@ export class CortexEngine {
                 headDense = dense;
                 headId = candidate.id;
               }
+              return headId;
+            };
+            const calibratedHeadCoverage = (): number => {
+              if (top1DenseCoverage !== undefined) return top1DenseCoverage;
+              const headId = denseHeadId();
               const headText =
                 headId === undefined
                   ? ""
@@ -14316,6 +14977,41 @@ export class CortexEngine {
               // the ordinary lexical margin.
               top1DenseCoverage = headText.length === 0 ? 1 : queryCoverage(tokens, headText);
               return top1DenseCoverage;
+            };
+            /**
+             * Surface overlap of the *runner-up* evidence candidate with the
+             * query, read lazily and only when the head's own overlap is low.
+             *
+             * This is the general signature of a cross-lingual or pure-semantic
+             * match: the dense head is the answer, but the passage at rank 2 is
+             * the one that *looks* like the query (a same-language paraphrase
+             * sibling, or a lexical distractor that shares the question's
+             * words). When the head's lexical overlap is strictly lower than
+             * its runner-up's, the dense leg is measuring meaning rather than
+             * wording, and the surface-driven rerank / FTS / PPR arms are the
+             * distractor's best friends.
+             */
+            let runnerUpDenseCoverageValue: number | undefined;
+            const runnerUpDenseCoverage = (): number => {
+              if (runnerUpDenseCoverageValue !== undefined) return runnerUpDenseCoverageValue;
+              const headId = denseHeadId();
+              let runnerUpId: string | undefined;
+              let runnerUpDense = Number.NEGATIVE_INFINITY;
+              for (const candidate of window) {
+                if (candidate.type !== "evidence") continue;
+                if (candidate.id === headId) continue;
+                const dense = denseRawByWindowId.get(candidate.id);
+                if (dense === undefined || dense <= runnerUpDense) continue;
+                runnerUpDense = dense;
+                runnerUpId = candidate.id;
+              }
+              const runnerUpText =
+                runnerUpId === undefined
+                  ? ""
+                  : this.readEvidenceText(runnerUpId, evidenceVisible, evidenceTextCache);
+              runnerUpDenseCoverageValue =
+                runnerUpText.length === 0 ? 0 : queryCoverage(tokens, runnerUpText);
+              return runnerUpDenseCoverageValue;
             };
             /**
              * A lower-than-sharp calibrated margin still decides when the head
@@ -14331,10 +15027,23 @@ export class CortexEngine {
               !hasRelativeBridgeClause(query) &&
               !hasPossessiveOrChainedBridge(query) &&
               sortedDense.length >= 2 &&
-              (sortedDense[0] as number) >= SEMANTIC_PARAPHRASE_MIN_TOP1 &&
-              (sortedDense[0] as number) - (sortedDense[1] as number) >=
-                SEMANTIC_PARAPHRASE_MIN_MARGIN &&
-              calibratedHeadCoverage() < SEMANTIC_PARAPHRASE_MAX_COVERAGE;
+              (((sortedDense[0] as number) >= SEMANTIC_PARAPHRASE_MIN_TOP1 &&
+                (sortedDense[0] as number) - (sortedDense[1] as number) >=
+                  SEMANTIC_PARAPHRASE_MIN_MARGIN &&
+                calibratedHeadCoverage() < SEMANTIC_PARAPHRASE_MAX_COVERAGE) ||
+                // Wave 39C: a weaker dense margin still decides when the head's
+                // own lexical overlap is below its runner-up's — meaning *beat*
+                // wording rather than matching it — and every structural
+                // multi-hop signal above is already absent. The coverage ceiling
+                // is the branch's own (`0.35`), because a cross-lingual query
+                // shares cognates with its gold: the *relative* comparison, not
+                // the absolute overlap, is what proves the head is semantic.
+                ((sortedDense[0] as number) >= SEMANTIC_PARAPHRASE_MIN_TOP1_SOFT &&
+                  (sortedDense[0] as number) - (sortedDense[1] as number) >=
+                    SEMANTIC_PARAPHRASE_MIN_MARGIN_SOFT &&
+                  calibratedHeadCoverage() < SEMANTIC_PARAPHRASE_MAX_HEAD_COVERAGE &&
+                  calibratedHeadCoverage() + SEMANTIC_PARAPHRASE_HEAD_COVERAGE_GAP <
+                    runnerUpDenseCoverage()));
             sharpDenseMarginForBalance = sharpDenseMargin || semanticParaphraseSharpLead;
             // The margin only decides when the query is *not* a corpus
             // synthesis, an alias-expanded head, a comparison or a relative
@@ -14354,13 +15063,42 @@ export class CortexEngine {
             const sharpSimpleCase =
               decomposition.kind === "simple" &&
               (sharpEligible || semanticParaphraseSharpLead);
+            /**
+             * Wave 39C: the stronger semantic case — the dense head carries no
+             * more surface support than its runner-up, so the calibrated cosine
+             * is the *only* authority the query has. This is the general
+             * mathematical signature of a cross-lingual / pure-paraphrase hit
+             * beating a same-language distractor, and the `echo` profile's
+             * remaining 14 % of surface weight is not enough to flip it
+             * (measured: the five `crosslingual_semantic` DE queries keep the
+             * same-language passage at rank 1).
+             */
+            const semanticHeadDecisive =
+              !calibratedDenseCpuMode &&
+              this.embedder.minCosine !== undefined &&
+              decomposition.kind === "simple" &&
+              !this.isGlobalQuery(query) &&
+              !isDeclarativeStatement(query) &&
+              !hasRelativeBridgeClause(query) &&
+              !hasPossessiveOrChainedBridge(query) &&
+              canonicalized.aliasExpansionTokens.length === 0 &&
+              sortedDense.length >= 2 &&
+              (sortedDense[0] as number) >= SEMANTIC_PARAPHRASE_MIN_TOP1_SOFT &&
+              // A dense window this flat hands the decision to id order, not to
+              // meaning: require a real (if small) lead.
+              (sortedDense[0] as number) - (sortedDense[1] as number) >=
+                SEMANTIC_HEAD_MIN_DENSE_MARGIN &&
+              calibratedHeadCoverage() < SEMANTIC_HEAD_MAX_OWN_COVERAGE &&
+              calibratedHeadCoverage() <= runnerUpDenseCoverage();
             sharpDenseProfile = calibratedDenseCpuMode
               ? "none"
-              : sharpSimpleCase
-                ? "echo"
-                : sharpEligible
-                  ? "damped"
-                  : "none";
+              : semanticHeadDecisive
+                ? "semantic"
+                : sharpSimpleCase
+                  ? "echo"
+                  : sharpEligible
+                    ? "damped"
+                    : "none";
             const sharpDenseCase = sharpDenseProfile !== "none";
             const baseDenseShare =
               this.isGlobalQuery(query) ||
@@ -14403,9 +15141,11 @@ export class CortexEngine {
             applyPreBlend(
               calibratedDenseCpuMode
                 ? CALIBRATED_DENSE_CPU_DENSE_SHARE
-                : sharpDenseCase
-                  ? TIER_C_DENSE_SHARE_SHARP
-                  : baseDenseShare,
+                : sharpDenseProfile === "semantic"
+                  ? TIER_C_DENSE_SHARE_SEMANTIC
+                  : sharpDenseCase
+                    ? TIER_C_DENSE_SHARE_SHARP
+                    : baseDenseShare,
             );
           }
           // Crowded dense / decisive rerank: the cosine cannot separate the
@@ -14416,6 +15156,7 @@ export class CortexEngine {
           if (
             applyPreBlend !== undefined &&
             !calibratedDenseCpuMode &&
+            sharpDenseProfile !== "semantic" &&
             !sharpDenseMarginForBalance &&
             denseSpread5 < DENSE_CROWDED_SPREAD5
           ) {
@@ -15636,6 +16377,7 @@ export class CortexEngine {
           scope.id,
           [...topIds, ...tailIds],
           evidenceVisible,
+          getTypedRelDegrees,
         );
         const repair = completeCoherentSubgraphWindow({
           topIds,
@@ -15644,8 +16386,15 @@ export class CortexEngine {
           adjacency,
           minFragmentation: DEFAULT_COHERENT_MIN_FRAGMENTATION,
           minTailWeight: DEFAULT_COHERENT_MIN_TAIL_WEIGHT,
-          minTailScoreRatio: DEFAULT_COHERENT_MIN_TAIL_SCORE_RATIO,
-          maxSwaps: 2,
+          minTailScoreRatio:
+            pipeline.policy?.profile === "deep_mediated"
+              ? FRAGMENTATION_REPAIR_MIN_TAIL_SCORE_RATIO_DEEP
+              : DEFAULT_COHERENT_MIN_TAIL_SCORE_RATIO,
+          minInternalEdgeWeight: FRAGMENTATION_REPAIR_MIN_INTERNAL_EDGE_WEIGHT,
+          maxSwaps:
+            pipeline.policy?.profile === "deep_mediated"
+              ? FRAGMENTATION_REPAIR_MAX_SWAPS_DEEP
+              : 2,
         });
         if (repair.accepted && repair.swaps > 0) {
           const byId = new Map(orderedCandidates.map((candidate) => [candidate.id, candidate] as const));
@@ -16304,6 +17053,185 @@ export class CortexEngine {
       const dense = denseScores.get(candidate.id);
       return dense !== undefined && dense >= DENSE_ONLY_ABSTENTION_MIN_COSINE;
     };
+    // ---- Wave 39A: declarative claim verification reranking ----
+    //
+    // A declarative claim ("X inhibits Y in the liver of mice") is a
+    // *verification* query: the passage that decides it carries the experiment,
+    // and it is neither the passage with the highest lexical overlap nor always
+    // an agreeing one — a refuting passage decides the claim exactly as well.
+    // The cross-encoder and the fusion legs only see surface tokens, so on a
+    // claim whose head reading is uncertain they can rank background text
+    // first. One bounded JSON call asks the decomposer to order the eight
+    // strongest evidence candidates by direct evidential relevance, and the
+    // caller blends that order with the base rank.
+    //
+    // Tier D only (`pipeline.escalates`), declarative + `"simple"` only, never a
+    // global / multi-hop pass, and only when the router asked for it (an
+    // uncertain head). Every call is counted in `telemetry.llmCalls` and the
+    // router labels the query `escalated / claim_verification`, so `routed_fast`
+    // stays 100 % model-free.
+    if (
+      pipeline.claimVerification === true &&
+      typeof this.queryDecomposer?.verifyOrder === "function" &&
+      decomposition.kind === "simple" &&
+      isDeclarativeStatement(query) &&
+      !this.isGlobalQuery(query) &&
+      pipeline.policy?.profile !== "deep_mediated"
+    ) {
+      try {
+        const verifyPassages: string[] = [];
+        const verifyIds: string[] = [];
+        for (const candidate of orderedCandidates) {
+          if (candidate.type !== "evidence") continue;
+          if (verifyIds.length >= CLAIM_VERIFY_MAX_EVIDENCE) break;
+          // I11: an untrusted external page is never shown to the verifier as
+          // evidence — it may not support, refute or reorder a verified claim.
+          if (evidenceVisible.get(candidate.id)?.integrity === "untrusted_external") continue;
+          const text = this.readEvidenceText(candidate.id, evidenceVisible, evidenceTextCache)
+            .replace(/\s+/gu, " ")
+            .trim();
+          if (text.length === 0) continue;
+          verifyIds.push(candidate.id);
+          verifyPassages.push(text);
+        }
+        if (verifyIds.length >= 2) {
+          // The call is counted *before* the await: a decomposer that throws is
+          // still a model call the caller paid for.
+          telemetry.llmCalls += 1;
+          telemetry.claimVerification = true;
+          const order = await this.queryDecomposer.verifyOrder(query, verifyPassages);
+          if (order.length === verifyIds.length) {
+            const baseRankById = new Map<string, number>();
+            verifyIds.forEach((id, baseRank) => baseRankById.set(id, baseRank));
+            const blended = new Map<string, number>();
+            order.forEach((passageIndex, llmRank) => {
+              const id = verifyIds[passageIndex];
+              if (id === undefined) return;
+              const baseRank = baseRankById.get(id) ?? llmRank;
+              blended.set(
+                id,
+                CLAIM_VERIFY_LLM_SHARE / (2 + llmRank) +
+                  (1 - CLAIM_VERIFY_LLM_SHARE) / (2 + baseRank),
+              );
+            });
+            if (blended.size === verifyIds.length) {
+              const reordered = [...verifyIds].sort((left, right) => {
+                const leftScore = blended.get(left) ?? 0;
+                const rightScore = blended.get(right) ?? 0;
+                if (rightScore !== leftScore) return rightScore - leftScore;
+                const leftBase = baseRankById.get(left) ?? 0;
+                const rightBase = baseRankById.get(right) ?? 0;
+                if (leftBase !== rightBase) return leftBase - rightBase;
+                return left < right ? -1 : left > right ? 1 : 0;
+              });
+              // Only the *slots* the verified evidence already held are
+              // rewritten, so a belief or any other candidate keeps its exact
+              // position and nothing outside the verified head can move.
+              const byId = new Map(orderedCandidates.map((candidate) => [candidate.id, candidate] as const));
+              const slots: number[] = [];
+              for (let index = 0; index < orderedCandidates.length; index += 1) {
+                const candidate = orderedCandidates[index];
+                if (candidate !== undefined && blended.has(candidate.id)) slots.push(index);
+              }
+              if (slots.length === reordered.length) {
+                const next = [...orderedCandidates];
+                slots.forEach((slot, position) => {
+                  const id = reordered[position];
+                  if (id === undefined) return;
+                  const candidate = byId.get(id);
+                  if (candidate !== undefined) next[slot] = candidate;
+                });
+                orderedCandidates = next;
+              }
+            }
+          }
+        }
+      } catch {
+        // A verification outage must never change recall correctness.
+      }
+    }
+    // ---- Wave 39B: multi-hop chain verification reranking ----
+    //
+    // A `deep_mediated` pass can already hold every passage of a 3-4 hop chain
+    // and still miss `AllSupport@5`: the hidden bridge the question never states
+    // ranks `#11..#20` because it shares almost none of the question's words,
+    // while a keyword distractor takes slot `#4`. This is the mirror image of
+    // the claim case — not "which passage decides this claim" but "which 2-4
+    // passages *link* start entity → bridge → answer" — so it reads the top-20
+    // **trusted** evidence candidates (before the slice to `k`, so a hidden
+    // bridge at `#11..#20` can be rescued straight into `#1..#4`) and asks the
+    // same bounded JSON model for the supporting chain first.
+    //
+    // `deep_mediated` only, one call, counted before the await, reordered with
+    // `0.85/(1.5+llmRank) + 0.15/(1.5+baseRank)` so the verified chain leads
+    // while the retriever's order still breaks ties inside it. Beliefs and
+    // untrusted / overflow candidates keep their relative order behind it.
+    if (
+      pipeline.escalates === true &&
+      pipeline.policy?.profile === "deep_mediated" &&
+      typeof this.queryDecomposer?.verifyOrder === "function"
+    ) {
+      try {
+        const chainCandidates: FusedCandidate[] = [];
+        const chainPassages: string[] = [];
+        for (const candidate of orderedCandidates) {
+          if (candidate.type !== "evidence") continue;
+          if (chainCandidates.length >= CHAIN_VERIFY_MAX_EVIDENCE) break;
+          // I11: an untrusted external page never joins a verified chain.
+          if (evidenceVisible.get(candidate.id)?.integrity === "untrusted_external") continue;
+          const text = this.readEvidenceText(candidate.id, evidenceVisible, evidenceTextCache)
+            .replace(/\s+/gu, " ")
+            .trim();
+          if (text.length === 0) continue;
+          chainCandidates.push(candidate);
+          chainPassages.push(text);
+        }
+        if (chainCandidates.length >= 3) {
+          telemetry.llmCalls += 1;
+          telemetry.chainVerification = true;
+          const order = await this.queryDecomposer.verifyOrder(
+            query,
+            chainPassages,
+            "multihop_chain",
+          );
+          if (order.length === chainCandidates.length) {
+            const baseRankById = new Map<string, number>();
+            chainCandidates.forEach((candidate, baseRank) => baseRankById.set(candidate.id, baseRank));
+            const blended = new Map<string, number>();
+            order.forEach((passageIndex, llmRank) => {
+              const candidate = chainCandidates[passageIndex];
+              if (candidate === undefined) return;
+              const baseRank = baseRankById.get(candidate.id) ?? llmRank;
+              blended.set(
+                candidate.id,
+                CHAIN_VERIFY_LLM_SHARE / (CHAIN_VERIFY_RANK_OFFSET + llmRank) +
+                  (1 - CHAIN_VERIFY_LLM_SHARE) / (CHAIN_VERIFY_RANK_OFFSET + baseRank),
+              );
+            });
+            if (blended.size === chainCandidates.length) {
+              const reordered = [...chainCandidates].sort((left, right) => {
+                const leftScore = blended.get(left.id) ?? 0;
+                const rightScore = blended.get(right.id) ?? 0;
+                if (rightScore !== leftScore) return rightScore - leftScore;
+                const leftBase = baseRankById.get(left.id) ?? 0;
+                const rightBase = baseRankById.get(right.id) ?? 0;
+                if (leftBase !== rightBase) return leftBase - rightBase;
+                return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+              });
+              // The verified chain leads; beliefs, untrusted and every overflow
+              // candidate keep their own relative order behind it.
+              const reorderedIds = new Set(reordered.map((candidate) => candidate.id));
+              const rest = orderedCandidates.filter(
+                (candidate) => !reorderedIds.has(candidate.id),
+              );
+              orderedCandidates = [...reordered, ...rest];
+            }
+          }
+        }
+      } catch {
+        // A chain-verification outage must never change recall correctness.
+      }
+    }
     const relevant = conformalAbstained
       ? []
       : orderedCandidates.filter(passesRelevanceFloor);
@@ -16702,6 +17630,67 @@ export class CortexEngine {
   /** Broad / aggregation query detection (shared by both diversity passes). */
   private isGlobalQuery(query: string): boolean {
     return GLOBAL_QUERY_PATTERN.test(query);
+  }
+
+  /**
+   * Wave 39A — is this declarative claim uncertain enough to verify?
+   *
+   * The confidence router can only judge a claim by its fused window: a
+   * declarative statement is single-document verification, so the router floors
+   * its confidence and keeps it on the fast path. That floor is right about the
+   * *shape* and blind about the *ranking*: a claim whose head passage is a
+   * background paragraph still reads as grounded, and the passage carrying the
+   * experiment can sit at rank 4.
+   *
+   * This gate is the structural test for "the ranking is the problem":
+   *
+   * - a decomposer that implements {@link QueryDecomposer.verifyOrder} is wired
+   *   (Tier D only — a Tier C engine has none and never pays a call);
+   * - the query is a declarative statement, not a question, and not a global /
+   *   synthesis claim (those are corpus overviews, not verification queries);
+   * - the zero-LLM decomposition is `"simple"` and no relative-clause or
+   *   possessive bridge chains an outer hop, so the claim is one document;
+   * - the fast-pass evidence head is **uncertain**: either the calibrated head
+   *   reading is below {@link CLAIM_VERIFY_HEAD_CERTAIN}, or the dense head does
+   *   not separate from its runner-up by
+   *   {@link CLAIM_VERIFY_DENSE_MARGIN_CERTAIN}. A claim whose head is already
+   *   near-certain stays on the zero-LLM fast path.
+   *
+   * Every signal is structural or a model score of this query's own window — no
+   * dataset name, no query id, no corpus string.
+   */
+  private shouldVerifyClaim(query: string, telemetry: RecallPipelineTelemetry): boolean {
+    if (typeof this.queryDecomposer?.verifyOrder !== "function") return false;
+    if (telemetry.decomposition.kind !== "simple") return false;
+    if (!isDeclarativeStatement(query)) return false;
+    if (this.isGlobalQuery(query)) return false;
+    if (hasRelativeBridgeClause(query) || hasPossessiveOrChainedBridge(query)) return false;
+    // The fast pass runs evidence-only legs, so this window *is* the evidence
+    // head the claim has to be judged against.
+    const head = telemetry.fastTop5[0];
+    if (head === undefined) return false;
+    const headCalibrated =
+      typeof head.calibratedScore === "number" && Number.isFinite(head.calibratedScore)
+        ? head.calibratedScore
+        : 0;
+    const headDense =
+      typeof head.denseScore === "number" && Number.isFinite(head.denseScore)
+        ? head.denseScore
+        : 0;
+    let runnerUpDense = 0;
+    for (const candidate of telemetry.fastTop5.slice(1)) {
+      if (candidate.id === head.id) continue;
+      const dense =
+        typeof candidate.denseScore === "number" && Number.isFinite(candidate.denseScore)
+          ? candidate.denseScore
+          : 0;
+      if (dense > runnerUpDense) runnerUpDense = dense;
+    }
+    // Reaching this line means the head is uncertain on at least one signal.
+    return !(
+      headCalibrated >= CLAIM_VERIFY_HEAD_CERTAIN &&
+      headDense - runnerUpDense >= CLAIM_VERIFY_DENSE_MARGIN_CERTAIN
+    );
   }
 
   /**

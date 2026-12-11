@@ -937,14 +937,27 @@ describe("wave 28 F9 calibration", () => {
     expect(confirmed.confidence).toBeCloseTo(0.62, 10);
     expect(routeQuery(confirmed).route).toBe("routed_fast");
 
-    // Same window, unconfirmed rerank (0.60 < 0.70): a 0.56 dense hit alone is
-    // not grounded enough, so the question escalates.
+    // Wave 39C: the same *non-overlapping* window with an unconfirmed rerank
+    // (0.60) and a `0.06` dense margin is now the paraphrase single-hop shape
+    // itself — the dense head, not the reranker, is the grounding signal when
+    // `cov2 = 0`. It takes the same floor instead of escalating into
+    // sub-query drift.
     const unconfirmed = assessConfidence({
       query: XL_PARAPHRASE_QUERY,
       fusedTop5: XL_PARAPHRASE_SOFT_UNCONFIRMED_WINDOW,
     });
-    expect(unconfirmed.confidence).toBeLessThan(DEFAULT_ROUTER_TAU);
-    expect(routeQuery(unconfirmed).route).toBe("escalated");
+    expect(unconfirmed.components.cov2).toBe(0);
+    expect(unconfirmed.confidence).toBeCloseTo(0.62, 10);
+    expect(routeQuery(unconfirmed).route).toBe("routed_fast");
+
+    // A faint dense window is still not grounded: the paraphrase floor needs a
+    // real head (`denseTop1 >= 0.48`), and `0.35` is a Hop-1 fragment.
+    const faint = assessConfidence({
+      query: XL_PARAPHRASE_QUERY,
+      fusedTop5: XL_PARAPHRASE_WEAK_WINDOW,
+    });
+    expect(faint.confidence).toBeLessThan(DEFAULT_ROUTER_TAU);
+    expect(routeQuery(faint).route).toBe("escalated");
   });
 
   test("an ambiguous seed surface cancels the dense single-hop floor", () => {

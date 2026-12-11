@@ -961,6 +961,33 @@ const DENSE_SINGLE_HOP_TOP1_MIN = 0.58;
 const DENSE_SINGLE_HOP_TOP1_SOFT_MIN = 0.55;
 /** Reranker trust that confirms a soft dense hit as the answer itself. */
 const DENSE_SINGLE_HOP_CAL_MIN = 0.7;
+/**
+ * Dense cosine above which a *zero-lexical-overlap* single-hop question is
+ * grounded even when the hit is not sharp.
+ *
+ * A cross-lingual or paraphrase question has no other grounding signal: its
+ * lexical arms are structurally zero (`cov2 = cov5 = 0`), so the calibrated
+ * cosine is the only evidence that the passage answers it. Below the soft dense
+ * floor (`0.55`) the window is a plausible Hop-1 fragment; at `0.48` the dense
+ * head is already the same fact in another language or another wording. Live
+ * Wave 39 telemetry: `q:xl:growth-factor:paraphrase` sits at `denseTop1 = 0.521`
+ * with a `0.058` margin over its sibling and `cov2 = 0`, and escalating it into
+ * multi-hop sub-query drift destroyed the answer the fast pass already had.
+ */
+const DENSE_PARAPHRASE_TOP1_MIN = 0.48;
+/**
+ * Dense top1/top2 margin a paraphrase floor needs. A bilingual corpus ships the
+ * same statement in two languages, so the sibling sits close; `0.045` is the
+ * point where the head still won the window instead of tying with it.
+ */
+const DENSE_PARAPHRASE_MARGIN_MIN = 0.045;
+/**
+ * Lexical coverage below which the query is *structurally* non-overlapping with
+ * its own answer. A paraphrase or cross-lingual question keeps `cov2` at zero or
+ * near it; a lexically matched question with zero coverage would be a retrieval
+ * failure, not a grounding case.
+ */
+const DENSE_PARAPHRASE_MAX_COV2 = 0.15;
 
 /**
  * Institutional / alias relation cues: a question that asks *how* an
@@ -1072,7 +1099,9 @@ const FRAGMENTED_SET_THRESHOLD = 0.75;
  * `calTop1 >= 0.70`) is floored at `0.62` when no global / bridge / ambiguous
  * seed signal fired — a paraphrase or cross-lingual hit keeps its lexical arms
  * at zero and its rank-2 sibling close, and those are query-form properties, not
- * a second hop.
+ * a second hop. Wave 39C extends that floor to the weaker paraphrase head
+ * (`denseTop1 >= 0.48`, margin `>= 0.045`) when lexical coverage is structurally
+ * absent (`cov2 < 0.15`), which is exactly the cross-lingual single-hop shape.
  *
  * Wave-35 adds the WikiSetRisk veto: a caller-supplied
  * {@link AssessConfidenceInput.fragmentation} at or above `0.75` on a
@@ -1275,6 +1304,36 @@ export function assessConfidence(input: AssessConfidenceInput): ConfidenceAssess
     (denseTop1 >= DENSE_SINGLE_HOP_TOP1_MIN ||
       (denseTop1 >= DENSE_SINGLE_HOP_TOP1_SOFT_MIN && calTop1 >= DENSE_SINGLE_HOP_CAL_MIN));
 
+  /**
+   * Wave 39C: the same single-hop shape, grounded by a *paraphrase* dense head.
+   *
+   * A cross-lingual or pure-semantic question shares no content token with the
+   * passage that answers it, so `cov2` — the only lexical grounding signal — is
+   * structurally zero and the head cannot reach the sharp dense floor. What
+   * distinguishes it from a genuine second hop is that the query and the
+   * passage are still the *same fact*: the calibrated cosine of the head is the
+   * window's best reading and it leads its sibling by a real margin, while the
+   * lexical coverage that would confirm a same-language match is absent.
+   *
+   * The floor only applies when every structural multi-hop signal is already
+   * absent (the identical guard set as {@link denseSingleHopGrounded}) and the
+   * question is genuinely non-overlapping (`cov2 < 0.15`), so a lexically
+   * matched window and every chain / synthesis / bridge / ambiguous-seed shape
+   * keep their raw score and still escalate.
+   */
+  const denseParaphraseGrounded =
+    hasDense &&
+    decomposition.kind === "simple" &&
+    !input.isGlobal &&
+    !isGlobalSynthesis &&
+    !hasBridge &&
+    !setFragmented &&
+    ambiguousSeedRatio === 0 &&
+    !aliasMultiSupport &&
+    cov2 < DENSE_PARAPHRASE_MAX_COV2 &&
+    denseTop1 >= DENSE_PARAPHRASE_TOP1_MIN &&
+    denseTop1 - denseRank2 >= DENSE_PARAPHRASE_MARGIN_MIN;
+
   let confidence =
     candidates.length === 0
       ? 0
@@ -1286,7 +1345,9 @@ export function assessConfidence(input: AssessConfidenceInput): ConfidenceAssess
             CONF_AMBIGUOUS_SEED_PENALTY * ambiguousSeedRatio,
         );
   if (singleEpisodeGrounded) confidence = Math.max(confidence, SINGLE_EPISODE_FLOOR);
-  if (denseSingleHopGrounded) confidence = Math.max(confidence, DENSE_SINGLE_HOP_FLOOR);
+  if (denseSingleHopGrounded || denseParaphraseGrounded) {
+    confidence = Math.max(confidence, DENSE_SINGLE_HOP_FLOOR);
+  }
 
   return {
     confidence,
