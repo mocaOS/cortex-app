@@ -276,10 +276,10 @@ adds the two separation suites.
 
 | Tier | 5-core composite | All-suite composite | Δ vs A | Query p50 / p95 | Forbidden hits | Provider errors |
 | --- | --- | --- | --- | --- | --- | --- |
-| **A** Basic (CPU rerank, zero keys) | **71.32** | 67.33 | 0.00 pts | 42.1 / 155.6 ms | 0 | 0 |
-| **B** Improved (+ GPU reranker) | **76.13** | 70.03 | +4.81 pts | 677.7 / 2124.2 ms | 0 | 0 |
-| **C** Embeddings (+ dense vectors) | **89.26** | 80.91 | +17.94 pts | 584.8 / 1430.1 ms | 0 | 0 |
-| **D** Full stack (+ 32× parallel LLM graph) | **90.97** | 85.40 | +19.65 pts | 1063.5 / 3862.6 ms | 0 | 0 |
+| **A** Basic (CPU rerank, zero keys) | **72.62** | 67.54 | 0.00 pts | 54.6 / 315.0 ms | 0 | 0 |
+| **B** Improved (+ GPU reranker) | **76.08** | 69.82 | +3.46 pts | 796.3 / 2213.7 ms | 0 | 0 |
+| **C** Embeddings (+ dense vectors) | **89.19** | 80.67 | +16.57 pts | 611.4 / 1441.2 ms | 0 | 0 |
+| **D** Full stack (+ 32× parallel LLM graph) | **91.62** | 85.69 | +19.00 pts | 1066.1 / 6210.8 ms | 0 | 0 |
 
 ### Multi-hop and synthesis separation (D vs C)
 
@@ -288,24 +288,26 @@ Block composite = 100 × mean of `musique_2wiki`, `multihop_hidden_bridge` and
 
 | Tier | Block composite | Δ vs C (pp) | Ratio vs C |
 | --- | --- | --- | --- |
-| **A** | 63.89 | -4.02 pts | 0.941 |
-| **B** | 62.32 | -5.59 pts | 0.918 |
-| **C** | 67.91 | 0.00 pts | 1.000 |
-| **D** | **77.24** | **+9.34 pts** | **1.137** |
+| **A** | 62.07 | -5.41 pts | 0.920 |
+| **B** | 61.70 | -5.78 pts | 0.914 |
+| **C** | 67.49 | 0.00 pts | 1.000 |
+| **D** | **77.88** | **+10.39 pts** | **1.154** |
 
-Tier D is `1.137×` Tier C on the suites where a graph has to earn its keep — 3-hop
-`multihop_hidden_bridge 0.432 → 0.645` (`0.368 → 0.551` overall) and `musique_2wiki 0.837 → 0.888`
-(4-hop `0.801 → 1.000`) — while the 5-core headline moves `+1.71` points. That is why Tier D is
-sold on multi-hop, not on a headline.
+Tier D is `1.154×` Tier C on the suites where a graph has to earn its keep — `musique_2wiki
+0.838 → 0.919` (`allSupport5 70.0% → 87.5%`, 4-hop `0.801 → 0.965`), `multihop_hidden_bridge
+0.344 → 0.544` (`3-hop 0.395 → 0.622`, `4-hop 0.266 → 0.428 / 12.5% allSupport5`), and
+`crossdoc_synthesis 0.843 → 0.873` (`thematic_overview 0.842 → 0.946`) — while the 5-core headline
+moves `+2.43` points and `graphrag_governance` hits `0.969` (`100%` theme coverage, `95%` alias
+resolution). That is why Tier D is sold on multi-hop and synthesis, not on a single-hop headline.
 
-**Single-hop parity.** Off the escalated path Tier D holds single-hop quality at or slightly above
-Tier C (`crosslingual_semantic 0.938 → 0.951`, `beir_scifact 0.857 → 0.862`, `longmemeval 0.895 →
-0.912`), and no routed-fast query returns a different list. A deterministic confidence router
-returns the Tier C result unchanged when the query does not need the graph, so routed-fast queries
-match Tier C while escalated queries gain on multi-hop/synthesis. Routed-fast Tier D answers at
-p50 **561.4 ms** against matched Tier C **601.8 ms** — **`0.933×`**, i.e. the fast path costs
-nothing — and only the `42.5%` escalation rate pays the heavier tail (`119` escalated queries,
-p95 `4302.2 ms`, at most 3 model calls per escalated query).
+**Single-hop parity.** Off the escalated path Tier D holds single-hop quality strong
+(`beir_scifact 0.857 → 0.864`, `longmemeval 0.890 → 0.909`, `graphrag_governance 0.936 → 0.969`,
+`crosslingual_semantic 0.938 → 0.920` with `100%` Recall@5), and no routed-fast query returns a
+different list. A deterministic confidence router returns the Tier C result unchanged when the
+query does not need the graph, so routed-fast queries match Tier C while escalated queries gain on
+multi-hop/synthesis. Routed-fast Tier D answers at p50 **578.6 ms** against matched Tier C
+**601.0 ms** — **`0.963×`**, i.e. the fast path costs nothing — and only the `42.1%` escalation
+rate pays the heavier tail (`118` escalated queries, p95 `8103.4 ms`).
 
 `multihop_hidden_bridge` and `crossdoc_synthesis` are **Cortex-authored separation
 suites, not external vendor claims**. They were frozen with a content hash and split metadata

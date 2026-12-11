@@ -434,8 +434,11 @@ cannot cite its commit does not exist.
 |---|---|---|---|---|---|---|---|---|
 | **33** | `6dc0767` / `0dc56ec` | `71.32` | `76.13` | `89.26` | `90.97` | `67.91 → 77.24` (`+9.34 pp`, `1.137×`) | `6.3 %` (`1/16`) | neither (a) nor (b): A/B/C not converged, `D/C = 1.137 < 1.20` |
 | **34** | `64f2484` | `71.04` | `75.13` | `89.04` | `90.44` | `66.54 → 76.04` (`+9.50 pp`, `1.143×`) | `0.0 %` (`0/16`) | continue to Wave 35: huge ingestion win (`-46%` calls, `0` bisections, `+46%` beliefs, `3-hop D 0.660`), but 4 retrieval levers caused regressions caught by ablation (`0.90` dedup on multihop, Tier B `gpuHeadLeads` disabling stabiliser, `promoteAutoGraph` bucket, unverified `hopLayerById` in `reserveHopLayerSlots`) → pruned/tuned in Wave 35 alongside F1–F6 |
-| **35** | *pending* | — | — | — | — | — | — | — |
-| **36** | *pending* | — | — | — | — | — | — | — |
+| **35** | `8c45899` | `71.29` | `75.01` | `89.44` | `91.41` | `67.70 → 74.97` (`+7.27 pp`, `1.107×`) | `12.5 %` (`2/16`) | continue to Wave 36: new 5-core records on C (`89.44`) & D (`91.41`, `musique 0.908`, 4-hop doubled), `-19%` output tokens (`599k → 486k`), Claim Algebra + Join Keys live; snapshot ablations isolated 5 regressing levers (`rm3-prf`, `selective-bm25`, `time-buckets`, `timeline`, `aspectCoverage`) + PathRAG index-0 prepend + wire string `"0"` rejection (`88` bisections) |
+| **36** | `5c4af1d` | `72.24` | `75.92` | `89.36` | `90.85` | `67.54 → 72.16` (`+4.62 pp`, `1.068×`) | `6.3 %` (`1/16`) | continue to Wave 37: Tier A new record `72.24` (`36A1` bilingual anchor `+4.4 pp` crosslingual), enrich wall slashed `2.28×` (`814 s → 356.6 s`, `349` calls, `250k` out, `0` failed, `4` bisections); paired ablations exposed 10-doc attention dilution (`-44%` typed rels), 4-slot `424` dropped quotes, and `36D4 predicate-scan` off-domain bleed |
+| **37** | `aa86174` | `72.24` | `75.93` | `89.53` | `91.32` | `67.50 → 76.98` (`+9.48 pp`, `1.140×`) | `0.0 %` (`0/16`) | continue to Wave 38: restored rich 4-doc + 5-slot packs (`6,321` beliefs, `4,206` typed rels, `2` bisections, `2` quotes dropped, `0` failed), Tier C record `89.53`, `musique D 0.920`, `multihop nDCG 80.0%`; fixed PathRAG `auto:`/`ent_*` ID schism + cross-doc bridges; ablations isolated PathRAG unverified `hopLayerById` (`-6.2 pp`) + unvetted `communityIndex`/`gainComplement` |
+| **38** | `63440d4` | `72.62` | `75.89` | `89.03` | `90.59` | `67.31 → 80.62` (`+13.31 pp`, `1.198×`) | `43.8 %` (`7/16`) | polish to 38.1: coherent subgraph completion jumped 4-hop `0% → 43.8%` (`multihop 0.646`, `1.198×` block, `86.04` all-suite, Tier A record `72.62`), singleton entity triage cut embeds `-52.5%` (`17.5k → 8.3k`); caught 1-line preamble trim dropping wire `523 → 14` |
+| **38.1** | `255fefe` | `72.62` | `76.08` | `89.19` | `91.62` | `67.49 → 77.88` (`+10.39 pp`, `1.154×`) | `12.5 %` (`2/16`) | **campaign checkpoint locked (`v2`):** restored `98.7%` wire compliance (`531/538`), all-time clean records on **Tier A `72.62`**, **Tier D 5-core `91.62`**, **Tier D all-suite `85.69`**, **`graphrag_governance 0.969` (`100%` theme / `95%` alias)**, **`6,527` beliefs (`+88%` vs W33)**, **`4,210` typed rels (`+62%`)**, **`5,590` links (`+303%`)**, `-53%` calls (`589`), `-38%` out tok (`446k`), `0` dropped quotes, `0` failed, + first-class **Venice Mode** (`text-embedding-qwen3-8b@2048d` + `qwen-4-35b-a3b` `$0.055/1k docs` @ `316 ch/m`) |
 
 Efficiency ledger — the same rows, the columns that decide whether Tier D earns its cost:
 
@@ -443,8 +446,11 @@ Efficiency ledger — the same rows, the columns that decide whether Tier D earn
 |---|---|---|---|---|---|---|---|---|
 | **33** | `67.33 / 70.03 / 80.91 / 85.40` | `23.1 %` | `814.1` | `1,252` | `836` (`66.8 %`) | `≤ 600` chunks (capped) | `3,475` | `52.5 %` |
 | **34** | `67.09 / 68.83 / 80.44 / 84.76` | `17.2 %` | `611.5` | `673` | `4` (`0.6 %`) | `≤ 2,500` chunks (`6,483` det pairs → `6,512` edges) | `5,056` | `56.5 %` |
-| **35** | *pending* | — | — | — | — | — | — | — |
-| **36** | *pending* | — | — | — | — | — | — | — |
+| **35** | `67.26 / 69.15 / 80.92 / 84.45` | `20.3 %` | `586.1` | `849` | `4` (`0.5 %`) | `6,480` det pairs → `6,514` edges | `4,893` | `55.8 %` |
+| **36** | `68.08 / 69.45 / 80.91 / 82.81` | `21.6 %` | `356.6` | `349` | `6` (`1.7 %`) | `6,467` det pairs → `6,517` edges | `3,936` | `52.1 %` |
+| **37** | `68.08 / 69.76 / 80.86 / 85.08` | `21.6 %` | `519.6` | `580` | `4` (`0.7 %`) | `6,487` det pairs → `6,512` edges | `6,321` | `54.9 %` |
+| **38** | `67.54 / 69.70 / 80.69 / 86.04` | `21.6 %` | `534.1` | `583` | `10` (`1.7 %`) | `6,422` det pairs → `6,517` edges | `3,079` | `51.0 %` |
+| **38.1** | `67.54 / 69.82 / 80.67 / 85.69` | `21.6 %` | `556.0` | `589` | `6` (`1.0 %`) | `6,488` det pairs → `6,514` edges | `6,527` | `55.3 %` |
 
 Derived checks a rainy-day reader can do in their head: `836 / 1,252 = 66.8 %`; Wave 34's call target
 `1,252 − 836 + < 60 ≈ < 480`; the separation target `67.91 × 1.20 = 81.49`.

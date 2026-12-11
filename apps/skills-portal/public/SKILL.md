@@ -122,20 +122,21 @@ multi-hop & synthesis separation suites.
 
 | Tier | You add | 5-core composite | All suites | Δ vs A | Query p50 / p95 |
 |---|---|---|---|---|---|
-| **A** Basic | nothing — CPU rerank, 0 keys, 0 sockets | **71.32** | 67.33 | 0.00 pts | 42.1 / 155.6 ms |
-| **B** Improved | a GPU reranker | **76.13** | 70.03 | +4.81 pts | 677.7 / 2124.2 ms |
-| **C** Embeddings | + dense neural vectors | **89.26** | 80.91 | +17.94 pts | 584.8 / 1430.1 ms |
-| **D** Full stack | + 32× parallel LLM graph ingest | **90.97** | 85.40 | +19.65 pts | 1063.5 / 3862.6 ms |
+| **A** Basic | nothing — CPU rerank, 0 keys, 0 sockets | **72.62** | 67.54 | 0.00 pts | 54.6 / 315.0 ms |
+| **B** Improved | a GPU reranker | **76.08** | 69.82 | +3.46 pts | 796.3 / 2213.7 ms |
+| **C** Embeddings | + dense neural vectors | **89.19** | 80.67 | +16.57 pts | 611.4 / 1441.2 ms |
+| **D** Full stack | + 32× parallel LLM graph ingest | **91.62** | 85.69 | +19.00 pts | 1066.1 / 6210.8 ms |
 
 **The multi-hop separation is where Tier D earns its cost.** On `musique_2wiki`,
 `multihop_hidden_bridge` and `crossdoc_synthesis` — the suites that need traversal and
-cross-document synthesis — Tier D scores **77.24** against Tier C's **67.91**: **+9.34 pp**,
-**1.137× C**. The lift is specific: `musique_2wiki 0.837 → 0.888` (`allSupport5 67.5% → 82.5%`,
-4-hop `1.000`), `multihop_hidden_bridge 0.368 → 0.551` (3-hop `0.432 → 0.645`),
-`crossdoc_synthesis 0.833 → 0.878` (non-redundancy `76.9% → 90.6%`) and community-summary
-quality `0 → 52.5%`. The 5-core headline moves **+1.71** points, so sell Tier D on multi-hop
-and graph structure, never on a headline. `multihop_hidden_bridge` and `crossdoc_synthesis` are
-Cortex-authored multi-hop & synthesis separation suites, not external vendor claims.
+cross-document synthesis — Tier D scores **77.88** against Tier C's **67.49**: **+10.39 pp**,
+**1.154× C**. The lift is specific: `musique_2wiki 0.838 → 0.919` (`allSupport5 70.0% → 87.5%`,
+4-hop `0.965`), `multihop_hidden_bridge 0.344 → 0.544` (3-hop `0.395 → 0.622`, 4-hop `0.266 →
+0.428`), `crossdoc_synthesis 0.843 → 0.873` (non-redundancy `78.4% → 87.2%`), `graphrag_governance
+0.936 → 0.969` (`95%` alias resolution), and community-summary quality `0 → 55.3%`. The 5-core
+headline moves **+2.43** points, so sell Tier D on multi-hop and graph structure, never on a
+headline. `multihop_hidden_bridge` and `crossdoc_synthesis` are Cortex-authored multi-hop &
+synthesis separation suites, not external vendor claims.
 
 **Progressive onboarding — "set up Cortex the best way you can".** Never block the first
 upload on a model:
