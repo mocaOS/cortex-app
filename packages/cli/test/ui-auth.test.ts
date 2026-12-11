@@ -755,6 +755,43 @@ describe("brute-force limiter keying and eviction (review fix 2)", () => {
     expect(loginRetryAfterSeconds(blocked, 1_000)).toBeGreaterThan(0);
     clearLoginFailures();
   });
+
+  test("a saturated, fully blocked map still throttles fresh addresses", () => {
+    clearLoginFailures();
+    const now = 1_000;
+    const blocked: string[] = [];
+    for (let index = 0; index < UI_LOGIN_MAX_TRACKED; index += 1) {
+      const ip = `10.20.${Math.floor(index / 256)}.${index % 256}`;
+      blocked.push(ip);
+      for (let attempt = 0; attempt < UI_LOGIN_MAX_FAILURES; attempt += 1) {
+        recordLoginFailure(ip, now);
+      }
+    }
+    expect(blocked).toHaveLength(UI_LOGIN_MAX_TRACKED);
+    expect(trackedLoginAttempts()).toBe(UI_LOGIN_MAX_TRACKED);
+    expect(loginRetryAfterSeconds(blocked[0] as string, now)).toBeGreaterThan(0);
+
+    // A brand-new address is not blocked yet …
+    const fresh = "198.51.100.123";
+    expect(loginRetryAfterSeconds(fresh, now)).toBe(0);
+
+    // … but its consecutive failures land in the shared overflow bucket, so it
+    // still trips the limiter even though every ordinary slot is blocked.
+    for (let attempt = 0; attempt < UI_LOGIN_MAX_FAILURES; attempt += 1) {
+      expect(recordLoginFailure(fresh, now)).toBe(attempt + 1);
+    }
+    expect(loginRetryAfterSeconds(fresh, now)).toBeGreaterThan(0);
+
+    // No original blocked entry was evicted, and the map stayed bounded.
+    for (const ip of [blocked[0], blocked[1234], blocked[blocked.length - 1]]) {
+      expect(loginRetryAfterSeconds(ip as string, now)).toBeGreaterThan(0);
+    }
+    expect(trackedLoginAttempts()).toBeLessThanOrEqual(UI_LOGIN_MAX_TRACKED + 1);
+
+    // A second fresh address inherits the same block instead of a free pass.
+    expect(loginRetryAfterSeconds("198.51.100.124", now)).toBeGreaterThan(0);
+    clearLoginFailures();
+  });
 });
 
 describe("login body cap (review fix 3)", () => {

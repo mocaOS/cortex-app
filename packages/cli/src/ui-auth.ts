@@ -390,47 +390,73 @@ export function isPrivateAddress(ip: string): boolean {
 }
 
 /**
- * Seconds a client must wait before trying again, or `0` when it may try now.
- * Only consecutive failures are counted; a success resets the window.
+ * Single shared bucket that keeps fresh addresses throttled once every one of
+ * the `UI_LOGIN_MAX_TRACKED` ordinary slots is actively blocked. It is exempt
+ * from eviction, so the map stays bounded at `MAX_TRACKED + 1` and a saturated
+ * limiter can never leave a new client unthrottled.
  */
-export function loginRetryAfterSeconds(ip: string, now: number = Date.now()): number {
-  const attempt = LOGIN_ATTEMPTS.get(ip);
-  if (!attempt) return 0;
-  if (attemptExpired(attempt, now)) {
-    LOGIN_ATTEMPTS.delete(ip);
-    return 0;
-  }
+const OVERFLOW_BUCKET = "__overflow__";
+
+/** Seconds inside an attempt's block window, or `0` when it may try now. */
+function retryAfterOf(attempt: LoginAttempt, now: number): number {
   if (attempt.blockedUntil <= now) return 0;
   return Math.max(1, Math.ceil((attempt.blockedUntil - now) / 1000));
+}
+
+/**
+ * Seconds a client must wait before trying again, or `0` when it may try now.
+ * Only consecutive failures are counted; a success resets the window. While the
+ * map is saturated a fresh (or expired) address inherits the shared overflow
+ * block — otherwise a flood that filled every slot would buy unlimited tries.
+ */
+export function loginRetryAfterSeconds(ip: string, now: number = Date.now()): number {
+  const own = LOGIN_ATTEMPTS.get(ip);
+  if (own) {
+    if (!attemptExpired(own, now)) return retryAfterOf(own, now);
+    LOGIN_ATTEMPTS.delete(ip);
+  }
+  if (LOGIN_ATTEMPTS.size >= UI_LOGIN_MAX_TRACKED) {
+    const overflow = LOGIN_ATTEMPTS.get(OVERFLOW_BUCKET);
+    if (overflow) {
+      if (attemptExpired(overflow, now)) {
+        LOGIN_ATTEMPTS.delete(OVERFLOW_BUCKET);
+        return 0;
+      }
+      return retryAfterOf(overflow, now);
+    }
+  }
+  return 0;
+}
+
+/** Add one failure to an existing attempt and re-insert it (touch order). */
+function bumpLoginAttempt(key: string, attempt: LoginAttempt, now: number): number {
+  attempt.fails += 1;
+  if (attempt.fails >= UI_LOGIN_MAX_FAILURES) {
+    attempt.blockedUntil = now + UI_LOGIN_WINDOW_MS;
+  }
+  LOGIN_ATTEMPTS.delete(key);
+  LOGIN_ATTEMPTS.set(key, attempt);
+  return attempt.fails;
 }
 
 /** Record one failed attempt and return the new failure count for that IP. */
 export function recordLoginFailure(ip: string, now: number = Date.now()): number {
   const existing = LOGIN_ATTEMPTS.get(ip);
   if (existing) {
-    if (attemptExpired(existing, now)) {
-      LOGIN_ATTEMPTS.delete(ip);
-    } else {
-      existing.fails += 1;
-      if (existing.fails >= UI_LOGIN_MAX_FAILURES) {
-        existing.blockedUntil = now + UI_LOGIN_WINDOW_MS;
-      }
-      // Re-insert so the map keeps its least-recently-touched order useful.
-      LOGIN_ATTEMPTS.delete(ip);
-      LOGIN_ATTEMPTS.set(ip, existing);
-      return existing.fails;
-    }
+    if (!attemptExpired(existing, now)) return bumpLoginAttempt(ip, existing, now);
+    LOGIN_ATTEMPTS.delete(ip);
   }
 
   if (LOGIN_ATTEMPTS.size >= UI_LOGIN_MAX_TRACKED) {
     pruneLoginAttempts(now);
     // Evict only entries that are NOT currently blocked, lowest failure count
     // first, so a hostile flood of fresh addresses can never free a
-    // rate-limited attacker early.
+    // rate-limited attacker early. The overflow bucket is never a victim.
     while (LOGIN_ATTEMPTS.size >= UI_LOGIN_MAX_TRACKED) {
       let victim: string | undefined;
       let victimFails = Number.POSITIVE_INFINITY;
       for (const [key, attempt] of LOGIN_ATTEMPTS) {
+        if (key === OVERFLOW_BUCKET) continue;
         if (attempt.blockedUntil > now) continue;
         if (attempt.fails < victimFails) {
           victimFails = attempt.fails;
@@ -440,8 +466,17 @@ export function recordLoginFailure(ip: string, now: number = Date.now()): number
       if (victim === undefined) break; // every slot is actively blocked
       LOGIN_ATTEMPTS.delete(victim);
     }
-    // Still full: keep the memory bound and let this attempt stay untracked.
-    if (LOGIN_ATTEMPTS.size >= UI_LOGIN_MAX_TRACKED) return 1;
+    if (LOGIN_ATTEMPTS.size >= UI_LOGIN_MAX_TRACKED) {
+      // Every slot is actively blocked: throttle this and every other fresh
+      // address through the single shared overflow bucket (cap `MAX + 1`).
+      const overflow = LOGIN_ATTEMPTS.get(OVERFLOW_BUCKET);
+      if (overflow) {
+        if (!attemptExpired(overflow, now)) return bumpLoginAttempt(OVERFLOW_BUCKET, overflow, now);
+        LOGIN_ATTEMPTS.delete(OVERFLOW_BUCKET);
+      }
+      LOGIN_ATTEMPTS.set(OVERFLOW_BUCKET, { fails: 1, windowStart: now, blockedUntil: 0 });
+      return 1;
+    }
   }
 
   LOGIN_ATTEMPTS.delete(ip);
@@ -449,8 +484,13 @@ export function recordLoginFailure(ip: string, now: number = Date.now()): number
   return 1;
 }
 
-/** Successful login clears the streak for that client. */
+/**
+ * Successful login clears the streak for that client only — the shared
+ * overflow bucket is left untouched so one lucky address cannot re-open the
+ * door for everyone else while the map is saturated.
+ */
 export function resetLoginFailures(ip: string): void {
+  if (ip === OVERFLOW_BUCKET) return;
   LOGIN_ATTEMPTS.delete(ip);
 }
 
