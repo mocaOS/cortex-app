@@ -895,7 +895,7 @@ class CortexMemoryProvider(MemoryProvider):
                             "description": (
                                 "Search a subset of scopes: a non-empty array of scope "
                                 "ids, or \"*\" for every authorized scope. Cannot be "
-                                "combined with a concrete scope_id."
+                                "combined with scope_id ('*' included)."
                             ),
                             "anyOf": [
                                 {"type": "array", "items": {"type": "string"}},

@@ -129,6 +129,9 @@ class TestScopeSelectionOnTheClient(unittest.TestCase):
         client, seen = _capturing_client()
         client.recall("release train", scope_ids=["scope:b", "scope:a", "scope:b"])
         self.assertEqual(["scope:b", "scope:a"], seen[-1]["body"]["scopeIds"])
+        # An ordered tuple is accepted and keeps the caller's order.
+        client.recall("release train", scope_ids=("scope:a", "scope:b"))
+        self.assertEqual(["scope:a", "scope:b"], seen[-1]["body"]["scopeIds"])
 
     def test_empty_scope_ids_fails_closed_before_the_call(self) -> None:
         client, seen = _capturing_client()
@@ -156,6 +159,21 @@ class TestScopeSelectionOnTheClient(unittest.TestCase):
         client, seen = _capturing_client()
         with self.assertRaises(CortexError) as caught:
             client.recall("release train", scope_ids=[1, 2])
+        self.assertEqual("invalid_request", caught.exception.code)
+        self.assertEqual([], seen)
+
+    def test_unordered_scope_ids_fail_closed(self) -> None:
+        client, seen = _capturing_client()
+        for unordered in ({"scope:a", "scope:b"}, frozenset({"scope:a"})):
+            with self.assertRaises(CortexError) as caught:
+                client.recall("release train", scope_ids=unordered)
+            self.assertEqual("invalid_request", caught.exception.code)
+        self.assertEqual([], seen, "a set has no caller order and must be rejected")
+
+    def test_wildcard_scope_and_scope_ids_conflict_fails_closed(self) -> None:
+        client, seen = _capturing_client()
+        with self.assertRaises(CortexError) as caught:
+            client.recall("release train", scope="*", scope_ids=["scope:a"])
         self.assertEqual("invalid_request", caught.exception.code)
         self.assertEqual([], seen)
 
@@ -511,25 +529,55 @@ class TestCliMultiScope(ProviderTestBase):
     def _body(self) -> dict:
         return self.state.ops("/v1/recall")[0]["body"]
 
-    def test_default_searches_all_authorized_scopes(self) -> None:
+    def _unpin(self) -> None:
+        """Remove the profile's scope pin: the multi-scope default state."""
+        os.environ.pop("CORTEX_SCOPE", None)
+        (self.home / "cortex.json").write_text(
+            json.dumps({"url": self.url}), encoding="utf-8"
+        )
+
+    def test_unpinned_default_searches_all_authorized_scopes(self) -> None:
+        self._unpin()
         code, out = _run_cli(self._argv("recall", "release train", "--json"))
+        payload = json.loads(out)
+        self.assertEqual(0, code)
+        self.assertEqual("*", payload["scope"])
+        body = self._body()
+        # No explicit CLI selection: the client sends no scope at all, so the
+        # server searches every authorized scope.
+        self.assertNotIn("scope", body)
+        self.assertNotIn("scopeIds", body)
+
+        human_code, human_out = _run_cli(self._argv("recall", "release train"))
+        self.assertEqual(0, human_code)
+        self.assertIn("scope=*", human_out)
+
+    def test_pinned_default_respects_the_scope_pin(self) -> None:
+        # Base fixture pins scope=private (env + sidecar): the CLI default must
+        # not override an operator's deliberate pin.
+        code, out = _run_cli(self._argv("recall", "release train", "--json"))
+        payload = json.loads(out)
+        self.assertEqual(0, code)
+        self.assertEqual("private", payload["scope"])
+        body = self._body()
+        self.assertEqual("private", body["scope"])
+        self.assertNotIn("scopeIds", body)
+
+        human_code, human_out = _run_cli(self._argv("recall", "release train"))
+        self.assertEqual(0, human_code)
+        self.assertIn("scope=private", human_out)
+        self.assertNotIn("scope=*", human_out)
+
+    def test_all_scopes_flag_overrides_a_pinned_profile(self) -> None:
+        code, out = _run_cli(
+            self._argv("recall", "release train", "--all-scopes", "--json")
+        )
         payload = json.loads(out)
         self.assertEqual(0, code)
         self.assertEqual("*", payload["scope"])
         body = self._body()
         self.assertEqual("*", body["scopeIds"])
         self.assertNotIn("scope", body)
-
-        human_code, human_out = _run_cli(self._argv("recall", "release train"))
-        self.assertEqual(0, human_code)
-        self.assertIn("scope=*", human_out)
-
-    def test_all_scopes_flag_is_explicit_wildcard(self) -> None:
-        code, out = _run_cli(self._argv("recall", "release train", "--all-scopes", "--json"))
-        payload = json.loads(out)
-        self.assertEqual(0, code)
-        self.assertEqual("*", payload["scope"])
-        self.assertEqual("*", self._body()["scopeIds"])
 
     def test_scope_flag_narrows_to_one_scope(self) -> None:
         code, out = _run_cli(

@@ -1913,13 +1913,15 @@ class TestCli(ProviderTestBase):
         self.assertEqual(0, code)
         self.assertEqual("ok", payload["status"])
         self.assertEqual(2, payload["count"])
-        self.assertEqual("*", payload["scope"])
+        # This fixture pins scope=private (env + sidecar): the CLI default keeps
+        # the operator's pin. Unpinned and --all-scopes cases live in
+        # test_multi_scope_hermes.TestCliMultiScope.
+        self.assertEqual("private", payload["scope"])
         body = self.state.ops("/v1/recall")[0]["body"]
         self.assertEqual(2, body["k"])
         self.assertEqual("release train", body["query"])
-        # Multi-scope default: all authorized scopes, never one implicit scope.
-        self.assertEqual("*", body["scopeIds"])
-        self.assertNotIn("scope", body)
+        self.assertEqual("private", body["scope"])
+        self.assertNotIn("scopeIds", body)
 
         human_code, human_out = _run_cli(self._argv("recall", "release train"))
         self.assertEqual(0, human_code)

@@ -16,7 +16,9 @@ Four commands are registered, all speaking to Cortex **only** through
 ``hermes cortex verify``   end-to-end health + read-path probe + tier advice
 ``hermes cortex recall``   evidence-first recall (fenced items, citations) over
                           one scope (`--scope`), a subset (`--scopes a,b`) or
-                          every authorized scope (default / `--all-scopes`)
+                          every authorized scope (`--all-scopes`, which also
+                          overrides a pinned scope); with no flag the client
+                          default applies (pin, else all authorized scopes)
 ``hermes cortex sync``     recall-time deltas since a sequence, or record a note
 
 ``status``/``verify`` also render :func:`client.format_tier_advice`: the live
@@ -52,7 +54,8 @@ CORTEX_USAGE = (
     "  status   show local configuration/availability (--advice: one /health probe)\n"
     "  verify   probe server health and the read path\n"
     "  recall   evidence-first recall with standing and citations\n"
-    "           (all authorized scopes by default; --scope, --scopes, --all-scopes)\n"
+    "           (pinned scope or all authorized scopes by default; --scope,\n"
+    "           --scopes, --all-scopes)\n"
     "  sync     show deltas since a sequence, or record a note as evidence\n"
 )
 
@@ -319,10 +322,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
 def _recall_scope_selection(args: argparse.Namespace) -> tuple:
     """Map ``--scope`` / ``--scopes`` / ``--all-scopes`` to recall kwargs.
 
-    Returns ``(kwargs, label)``. With no scope flag the CLI explicitly asks for
-    every authorized scope (``*``) — the same default the server applies when a
-    request omits the field — so an operator-pinned ``CORTEX_SCOPE`` narrows
-    agent recall but never silently narrows a deliberate CLI query.
+    Returns ``(kwargs, label)``. With no scope flag at all nothing is returned
+    (``({}, "")``) so the *client* applies its own default: an unpinned profile
+    sends no scope field (the server searches every authorized scope) while an
+    explicitly pinned ``CORTEX_SCOPE`` is honoured. ``--all-scopes`` is the
+    explicit override that sends ``"*"`` even on a pinned profile.
     ``--scope`` and ``--scopes`` are mutually exclusive (doc 20 §2 R1); the
     parser enforces that before this runs.
     """
@@ -341,7 +345,8 @@ def _recall_scope_selection(args: argparse.Namespace) -> tuple:
         return {"scope_ids": names}, ",".join(names)
     if scope_id:
         return {"scope": scope_id}, scope_id
-    return {"scope_ids": ALL_SCOPES_WILDCARD}, ALL_SCOPES_WILDCARD
+    # No explicit selection: let the client decide (pin or full authorized scope).
+    return {}, ""
 
 
 def cmd_recall(args: argparse.Namespace) -> int:
@@ -361,6 +366,10 @@ def cmd_recall(args: argparse.Namespace) -> int:
               lines=[f"cortex: recall FAILED — {payload['error']}"])
         return 1
     client = _client(args)
+    if not scope_label:
+        # No explicit selection: report the effective scope the client applies
+        # (the pinned profile scope, or "*" for every authorized scope).
+        scope_label = client.scope if client.scope_pinned else ALL_SCOPES_WILDCARD
     try:
         response = client.recall(
             query,
@@ -486,7 +495,7 @@ def register_cli(subparser: Any) -> argparse.ArgumentParser:
 
     recall = commands.add_parser(
         "recall",
-        help="evidence-first recall (all authorized scopes by default)",
+        help="evidence-first recall (all authorized scopes unless a scope is pinned)",
     )
     recall.add_argument("query", help="entity names and concrete keywords")
     recall.add_argument("--k", type=_positive_int, default=8, help="max items (default 8)")
@@ -515,7 +524,10 @@ def register_cli(subparser: Any) -> argparse.ArgumentParser:
     scope_group.add_argument(
         "--all-scopes",
         action="store_true",
-        help="search every authorized scope (the default when no scope flag is given)",
+        help=(
+            "search every authorized scope, overriding a pinned scope "
+            "(the default when no scope flag is given and nothing is pinned)"
+        ),
     )
     recall.add_argument("--json", action="store_true", help="machine-readable output")
     recall.set_defaults(handler=cmd_recall, func=cmd_recall, cortex_command="recall")

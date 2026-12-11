@@ -80,15 +80,17 @@ a dependency:
 
 | Operation | Scope behaviour |
 |---|---|
-| `cortex_recall` / `prefetch` / `hermes cortex recall` | **all authorized scopes by default** (server clips to the API-key allowlist) |
+| `cortex_recall` / `prefetch` / `hermes cortex recall` | **all authorized scopes by default** (server clips to the API-key allowlist); a pinned `CORTEX_SCOPE` narrows this to that one scope |
 | explicit `scope_id` (alias `scope`) / `--scope` | exactly that one scope (`"*"` allowed) |
-| explicit `scope_ids` / `--scopes a,b` / `--all-scopes` | a non-empty subset, or `"*"` |
+| explicit `scope_ids` / `--scopes a,b` / `--all-scopes` | a non-empty subset, or `"*"` (`--all-scopes` overrides a pin) |
 | `cortex_record` / `cortex_assert` / `cortex_forget` / `cortex_watch` / checkpoints | strictly **one** concrete scope (`private` unless pinned); `"*"` and scope lists are rejected locally with `invalid_request` |
 
-An explicit `CORTEX_SCOPE` / sidecar `scope` is a deliberate pin: recall and
-prefetch keep sending that one scope until the caller overrides it per call.
-Omitting every scope field sends **no** scope at all, so a scoped API key can
-never be widened by the adapter — the server resolves and clips the set.
+An explicit `CORTEX_SCOPE` / sidecar `scope` is a deliberate pin: recall,
+prefetch and the CLI keep sending that one scope until the caller overrides it
+per call (`cortex_recall` `scope_id`/`scope_ids`, `--scope`, `--scopes`, or
+`--all-scopes`). Omitting every scope field sends **no** scope at all, so a
+scoped API key can never be widened by the adapter — the server resolves and
+clips the set.
 
 ### Transport and the split-brain rule
 
@@ -299,7 +301,7 @@ automatically; `register_cli(subparser)` is the entry point):
 | `hermes cortex status` | Local config/availability probe (URL, scope, CLI, transport) | none |
 | `hermes cortex status --advice` | the same, plus one `/health` probe and live tier advice | yes |
 | `hermes cortex verify` | `/health` + one-item recall probe + tier advice | yes |
-| `hermes cortex recall <query>` | Evidence-first recall; all authorized scopes by default (`--scope ID`, `--scopes A,B`, `--all-scopes`) | yes |
+| `hermes cortex recall <query>` | Evidence-first recall; all authorized scopes unless `CORTEX_SCOPE` pins one (`--scope ID`, `--scopes A,B`, `--all-scopes` overrides a pin) | yes |
 | `hermes cortex sync [note]` | Deltas since `--since-seq`, or record `note` as evidence | yes |
 
 ```bash
@@ -307,7 +309,7 @@ hermes cortex status
 hermes cortex status --advice
 hermes cortex verify --query "release train"
 hermes cortex recall "release train" --k 5 --min-standing corroborated
-hermes cortex recall "release train" --all-scopes          # explicit full authorized scope (default)
+hermes cortex recall "release train" --all-scopes          # every authorized scope (overrides a pin)
 hermes cortex recall "release train" --scope scope:repo-auth
 hermes cortex recall "release train" --scopes scope:repo-auth,scope:repo-billing
 hermes cortex sync --since-seq 42

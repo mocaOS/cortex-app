@@ -178,6 +178,8 @@ def _normalize_scope_ids(value: Any) -> Any:
     A comma-separated string is accepted so a CLI/query-string form forwards
     unchanged; ``["*"]`` collapses to the wildcard, and a wildcard mixed with
     concrete ids is rejected because it would make the request ambiguous.
+    Ordered containers only (``list``/``tuple``): a ``set`` has no caller order
+    and is rejected instead of being silently re-ordered.
     """
     if value is None:
         return None
@@ -186,7 +188,7 @@ def _normalize_scope_ids(value: Any) -> Any:
         if raw == ALL_SCOPES_WILDCARD:
             return ALL_SCOPES_WILDCARD
         parts = [part.strip() for part in raw.split(",") if part.strip()]
-    elif isinstance(value, (list, tuple, set, frozenset)):
+    elif isinstance(value, (list, tuple)):
         parts = []
         for item in value:
             if not isinstance(item, str):
@@ -550,9 +552,11 @@ class CortexClient:
 
         Scope precedence (doc 20 §2 R1/R3):
 
-        1. ``scope_ids`` — a non-empty list of concrete scope ids or ``"*"``;
-           an empty list or a wildcard mixed with concrete ids raises
-           ``invalid_request`` locally. Sent as ``"scopeIds"`` (no ``"scope"``).
+        1. ``scope_ids`` — a non-empty ordered list of concrete scope ids or
+           ``"*"``; an empty list, a set, or a wildcard mixed with concrete ids
+           raises ``invalid_request`` locally, and so does combining it with any
+           singular ``scope`` (``"*"`` included). Sent as ``"scopeIds"`` (no
+           ``"scope"``).
         2. ``scope`` — one concrete id or ``"*"``; sent as ``"scope"``.
         3. An operator-pinned ``scope`` (env/sidecar/override) — sent as
            ``"scope"`` so a pinned profile keeps the exact old behaviour.
@@ -578,7 +582,9 @@ class CortexClient:
             )
         requested_scope = requested_scope or ""
         normalized_ids = _normalize_scope_ids(scope_ids)
-        if normalized_ids is not None and requested_scope not in {"", ALL_SCOPES_WILDCARD}:
+        # R1: a singular scope (concrete or "*") never rides along with a
+        # plural list — pick one shape and fail closed on the ambiguity.
+        if normalized_ids is not None and requested_scope:
             raise CortexError(
                 "recall takes either one scope or a scope list, not both",
                 code="invalid_request",
