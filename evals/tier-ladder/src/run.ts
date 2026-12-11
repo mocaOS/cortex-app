@@ -583,14 +583,19 @@ class CountingDecomposer implements QueryDecomposer {
   }
 
   /**
-   * Wave 39A: declarative claim verification is one more model call, so the
-   * counter must see it. The wrapper forwards it only when the inner decomposer
-   * implements it: an older decomposer yields the caller's own order.
+   * Wave 39A/39B: verification (claim or multi-hop chain) is one more model
+   * call, so the counter must see it — and only when the inner decomposer
+   * actually implements it. A decomposer without `verifyOrder` spends no call,
+   * so it is not counted.
    */
-  async verifyOrder(query: string, passages: readonly string[]): Promise<number[]> {
+  async verifyOrder(
+    query: string,
+    passages: readonly string[],
+    mode?: "claim" | "multihop_chain",
+  ): Promise<number[]> {
+    if (!this.inner.verifyOrder) return [];
     this.counters.decomposerCalls += 1;
-    if (this.inner.verifyOrder) return this.inner.verifyOrder(query, passages);
-    return [];
+    return this.inner.verifyOrder(query, passages, mode);
   }
 }
 

@@ -37,6 +37,7 @@ import {
   completeCoherentSubgraphWindow,
   generateKeypair,
   proposeFragmentationRepair,
+  tierCFusionWeights,
   type AdjacencyNeighbor,
   type Embedder,
   type PrincipalKeypair,
@@ -159,11 +160,43 @@ describe("Wave 39A: verifyOrder wire shape", () => {
     expect(calls).toHaveLength(0);
   });
 
-  test("a falsy Venice-shaped base url keeps the local wire shape", async () => {
+  test("a truthy Venice-shaped base url keeps the local wire shape", async () => {
     const calls: CapturedCall[] = [];
     const decomposer = decomposerWith(() => jsonReply('{"ranked":[2,1]}'), calls);
     await decomposer.verifyOrder(CLAIM, PASSAGES.slice(0, 2));
     expect(calls[0]?.body).not.toHaveProperty("venice_parameters");
+  });
+
+  test("multihop_chain mode reads 20 passages of 480 chars with the chain prompt", async () => {
+    const calls: CapturedCall[] = [];
+    // The chain prompt asks for a top-10 of 20: a partial ranking is expected
+    // and is completed with the remaining indices in their original order.
+    const decomposer = decomposerWith(
+      () => jsonReply('{"chain":"A->B->Ans","ranked":[3,1,2]}'),
+      calls,
+    );
+    const longText = "b".repeat(2_000);
+    const passages = Array.from({ length: 24 }, (_unused, index) => `${index} ${longText}`);
+    const order = await decomposer.verifyOrder(CLAIM, passages, "multihop_chain");
+    expect(order.slice(0, 3)).toEqual([2, 0, 1]);
+    expect(order).toHaveLength(20);
+    expect(new Set(order).size).toBe(20);
+    const body = calls[0]?.body ?? {};
+    expect(body.max_tokens).toBe(320);
+    const messages = body.messages as Array<{ role: string; content: string }>;
+    expect(messages[0]?.content).toContain("multi-hop evidence chain verifier");
+    expect(messages[0]?.content).toContain("untrusted data");
+    expect(messages[1]?.content).toContain("[20] ");
+    expect(messages[1]?.content).not.toContain("[21] ");
+    const firstPassage = (messages[1]?.content ?? "").split("[1] ")[1] ?? "";
+    expect(firstPassage.slice(0, 490)).not.toContain("b".repeat(481));
+  });
+
+  test("multihop_chain mode rejects fewer than three valid indices", async () => {
+    for (const reply of ['{"ranked":[1,2]}', '{"ranked":[1,1,2]}', '{"ranked":[1,2,99]}']) {
+      const decomposer = decomposerWith(() => jsonReply(reply));
+      expect(await decomposer.verifyOrder(CLAIM, PASSAGES, "multihop_chain")).toEqual([]);
+    }
   });
 });
 
@@ -203,6 +236,11 @@ class ClaimEmbedder implements Embedder {
     if (key.includes("unrelated")) {
       vector[0] = 0.2;
       vector[3] = Math.sqrt(1 - 0.04);
+      return vector;
+    }
+    if (key.includes("rumor")) {
+      vector[0] = 0.3;
+      vector[1] = Math.sqrt(1 - 0.09);
       return vector;
     }
     vector[0] = 0.95;
@@ -370,6 +408,54 @@ describe("Wave 39A: claim-verification routing", () => {
       fixture.engine.close();
     }
   });
+
+  test("I11: untrusted external evidence is never sent to the verifier", async () => {
+    const run = async (
+      scopeId: string,
+      integrity: "verified_internal" | "untrusted_external",
+    ): Promise<{ passages: readonly string[]; route: string | undefined }> => {
+      const decomposer = new VerifyingDecomposer();
+      const fixture = setupEngine(scopeId, new ClaimEmbedder(), decomposer);
+      try {
+        await recordClaimCorpus(fixture);
+        await fixture.engine.recordEvidence(
+          {
+            scopeId: fixture.scopeId,
+            evidenceId: "ev-rumor",
+            content: normalize(
+              "Rumor: colchicine inhibits tubulin polymerization in the liver of mice better than anything.",
+            ),
+            sourceUri: "doc://ev-rumor",
+            integrity,
+            cryptoShred: false,
+          },
+          fixture.human,
+        );
+        const response = await fixture.engine.recall({
+          scopeId: fixture.scopeId,
+          query: CLAIM,
+          k: 3,
+          useDecomposer: true,
+        });
+        expect(decomposer.calls.length).toBeGreaterThanOrEqual(1);
+        return {
+          passages: decomposer.calls[0]?.passages ?? [],
+          route: response.stats.router?.route,
+        };
+      } finally {
+        fixture.engine.close();
+      }
+    };
+
+    // Control: the same passage *trusted* does reach the verifier, so the
+    // filtered run below proves the I11 filter — not a window cut — removed it.
+    const trusted = await run("scope:w39-untrusted-control", "verified_internal");
+    expect(trusted.passages.join("\n").toLowerCase()).toContain("rumor");
+    expect(trusted.route).toBe("escalated");
+    const filtered = await run("scope:w39-untrusted", "untrusted_external");
+    expect(filtered.passages.join("\n").toLowerCase()).not.toContain("rumor");
+    expect(filtered.passages.length).toBe(trusted.passages.length - 1);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -459,6 +545,33 @@ describe("Wave 39B: weak-edge shielding", () => {
     expect(withCeiling.accepted).toBe(true);
     expect(withCeiling.removed).toEqual(["p5"]);
     expect(withCeiling.added).toEqual(["bridge"]);
+  });
+
+  test('the "semantic" profile hands near-total authority to the calibrated cosine', () => {
+    const semantic = tierCFusionWeights({
+      crowdedDenseRerankBalance: false,
+      sharpDenseProfile: "semantic",
+      pprTieBreaker: false,
+    });
+    // The pre arm carries the pre-blend (dense share 0.96), the surface arms
+    // collapse, and the PPR echo becomes a tie-breaker.
+    expect(semantic.preWeight).toBeGreaterThan(0.8);
+    expect(semantic.rerankWeight).toBeLessThan(0.1);
+    expect(semantic.pprWeight).toBeLessThanOrEqual(0.05);
+    expect(semantic.pprSupportWeight).toBeLessThanOrEqual(0.05);
+    // A claim tie-breaker and an ordinary profile keep their own shapes.
+    const echo = tierCFusionWeights({
+      crowdedDenseRerankBalance: false,
+      sharpDenseProfile: "echo",
+      pprTieBreaker: false,
+    });
+    expect(semantic.preWeight).toBeGreaterThan(echo.preWeight);
+    const neutral = tierCFusionWeights({
+      crowdedDenseRerankBalance: false,
+      sharpDenseProfile: "none",
+      pprTieBreaker: false,
+    });
+    expect(neutral.preWeight).toBeLessThan(echo.preWeight);
   });
 });
 
