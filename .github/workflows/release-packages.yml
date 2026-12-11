@@ -11,10 +11,17 @@ name: release-packages
 #
 # Least privilege: `contents: read` plus the OIDC token. npm publishes with an
 # automation token (NPM_TOKEN, scope `@mocaos`) and `--provenance` over OIDC;
-# PyPI publishes with OIDC Trusted Publishing and no stored credential at all.
+# PyPI publishes with OIDC Trusted Publishing (or a `PYPI_API_TOKEN` fallback)
+# and never stores a credential in the tree.
 # Publishing only ever happens on a tag push. A manual dispatch — the only other
 # trigger — is ALWAYS a dry run (build + pack + smoke) and never publishes, so
 # the `dry_run` input is informational and defaults to `true`.
+#
+# Publishing is optional, verifying is not. If neither NPM_TOKEN nor a PyPI
+# publishing mode is configured, the tag still goes green: the publication step
+# is skipped with a warning while the build, the `--no-deps` install, the import
+# check and the test suites still run and fail hard. A re-run of the same tag
+# later publishes only what is still missing.
 
 "on":
   push:
@@ -243,9 +250,6 @@ jobs:
     needs: verify-gates
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    # PyPI OIDC trusted publishing has to be configured once on pypi.org; until
-    # then the wheel still builds and imports, and the tag must not go red.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -352,13 +356,47 @@ jobs:
           print(f"tag {tag} -> PEP 440 {expected}: pyproject.toml, SDK_VERSION and {wheels[0].name} agree")
           PY
 
-      # PyPI trusted publishing (OIDC). Strictly tag-gated: a manual dispatch is
-      # a dry run, and re-publishing an existing version is always a new tag.
-      - name: Publish to PyPI
+      # Publishing is optional, building and verifying are not. This job carries
+      # no `continue-on-error`: a broken wheel, a failed `--no-deps` install, an
+      # import error, a failing SDK test or a tag/version mismatch must turn the
+      # tag red. Only the publish step itself is conditional.
+      - name: Detect PyPI publishing config (optional, tag never blocks)
+        id: pypi
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+          PYPI_TRUSTED_PUBLISHING: ${{ vars.PYPI_TRUSTED_PUBLISHING }}
+        run: |
+          set -euo pipefail
+          if [ "${PYPI_TRUSTED_PUBLISHING:-}" = "true" ]; then
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+            echo "PyPI publishing: OIDC Trusted Publishing"
+          elif [ -n "${PYPI_API_TOKEN:-}" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+            echo "PyPI publishing: API token"
+          else
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "::warning::PyPI publishing is not enabled (set repo variable PYPI_TRUSTED_PUBLISHING=true after registering Trusted Publishing on pypi.org, or configure secrets.PYPI_API_TOKEN); wheel built and verified, publish skipped for $GITHUB_REF_NAME"
+          fi
+
+      # PyPI trusted publishing (OIDC). Strictly tag-gated and resumable: a
+      # re-run of the same tag skips a version that already made it to the
+      # registry instead of failing on "file already exists".
+      - name: Publish to PyPI (OIDC Trusted Publishing)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && steps.pypi.outputs.mode == 'oidc'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: ${{ runner.temp }}/dist
+          skip-existing: true
+
+      # Fallback for repositories that cannot register a Trusted Publisher yet.
+      - name: Publish to PyPI (API token)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && steps.pypi.outputs.mode == 'token'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: ${{ runner.temp }}/dist
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
 
   github-release:
     name: GitHub Release (tag)

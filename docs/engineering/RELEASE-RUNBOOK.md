@@ -301,15 +301,25 @@ The tag push starts `.github/workflows/release-packages.yml`:
 3. `pypi-package` — builds the wheel in a clean venv, installs it into a second clean venv with
    `--no-deps`, import-checks all six modules, runs the SDK suite, asserts that `${GITHUB_REF_NAME#v}`
    (rendered in PEP 440) equals `pyproject.toml`, `SDK_VERSION` and the built wheel filename, and only then
-   publishes with `pypa/gh-action-pypi-publish@release/v1` (trusted publishing over OIDC).
+   publishes with `pypa/gh-action-pypi-publish@release/v1`. The job itself is **not** `continue-on-error`:
+   a broken wheel, a failed install, an import error, a failing SDK test or a tag/version mismatch turns the
+   tag red. Only the publish step is conditional: a `Detect PyPI publishing config (optional, tag never
+   blocks)` step resolves `mode=oidc` (`PYPI_TRUSTED_PUBLISHING=true`), `mode=token` (`secrets.PYPI_API_TOKEN`)
+   or `mode=skip`, and the matching publish step runs — with `skip-existing: true`, so re-running the same
+   tag uploads only the files still missing.
 
 Repository configuration required once:
 
-- `NPM_TOKEN` — a granular npm automation token with publish rights on the `@mocaos` scope. Without it, a
-  tag-triggered run fails loudly ("tag <ref> expects a publish, but NPM_TOKEN is not configured") instead of
-  silently skipping the publish.
-- PyPI trusted publisher — owner `mocaOS`, repository `cortex-app`, workflow `release-packages.yml` (no
-  stored PyPI credential). A manual dispatch never publishes to npm or PyPI; only a tag push does.
+- `NPM_TOKEN` — a granular npm automation token with publish rights on the `@mocaos` scope. Optional on a
+  tag: without it the job emits a warning and skips npm publish, while the pack-and-smoke still runs and
+  fails hard. Re-running the tag later publishes only the packages still missing from the registry.
+- PyPI — register the Trusted Publisher on pypi.org (owner `mocaOS`, repository `cortex-app`, workflow
+  `release-packages.yml`, no environment) and set the repository variable
+  `PYPI_TRUSTED_PUBLISHING=true`; alternatively configure `secrets.PYPI_API_TOKEN` as a fallback. When
+  neither is set, the wheel is still built, `--no-deps` import-checked and unit-tested, and the publish step
+  is skipped with a warning so the tag stays green.
+
+A manual dispatch never publishes to npm or PyPI; only a tag push does.
 
 ### 3.4 Verify the registries actually serve the tarballs
 
@@ -333,7 +343,7 @@ python3 -m venv /tmp/opencode/cortex-py-check
 `dist-tags` must read `latest=2.0.0` (or `alpha=2.0.0` with `latest` untouched). PyPI versions are
 immutable: a bad wheel means a new version and a new tag, never `--force`/delete-and-reupload as a habit.
 
-### 3.5 Partial publish (npm only)
+### 3.5 Partial publish (npm, and a re-run of PyPI)
 
 If npm failed after `core` landed, publishing is genuinely resumable: the publish loop skips any package
 whose exact version already resolves on the registry (`npm view "$name@$version" version`), so re-running the
@@ -341,8 +351,9 @@ same tag's `npm-packages` job from the Actions UI (or `gh run rerun <run-id> --f
 still missing instead of failing on `E409`. The `Verify the registry serves what was published` step then
 proves every package resolves before the job is green.
 
-PyPI is different: a version is immutable, so a partially published PyPI release cannot be resumed. Fix the
-wheel, bump the version, and cut the next tag.
+PyPI is different in one respect: a version is immutable, so a bad wheel cannot be replaced — fix the wheel,
+bump the version and cut the next tag. A transient failure mid-upload does not wedge the tag, though:
+`skip-existing: true` makes a re-run of the same tag upload only the files still missing.
 
 ---
 
