@@ -58,6 +58,25 @@ export * from "./api-keys.ts";
 export * from "./okf.ts";
 export * from "./v1.ts";
 
+// ---- Multi-scope reads (`cortex/multi-scope@1` §3) ----
+//
+// `export *` from `types.ts` already carries `ALL_SCOPES_WILDCARD` and
+// `ScopeFacet`; this block documents the federated recall surface as a public
+// entry point rather than an incidental side effect of the star re-exports.
+export * from "./multi-scope.ts";
+export { ALL_SCOPES_WILDCARD, type ScopeFacet } from "./types.ts";
+export {
+  computeScopeFacets,
+  fenceMultiScopeItems,
+  MULTI_SCOPE_MAX_ACTIVE,
+  MULTI_SCOPE_PRESCREEN_THRESHOLD,
+  recallAcrossScopes,
+  resolveCoreRecallScopes,
+  type MultiScopeRecallAdapter,
+  type MultiScopeScopeSignal,
+  type ResolvedCoreRecallScopes,
+} from "./multi-scope.ts";
+
 // ---- Wave 27 high-signal retrieval modules ----
 export * from "./query-prefix.ts";
 export * from "./fusion.ts";
