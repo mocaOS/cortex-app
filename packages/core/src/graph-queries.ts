@@ -29,6 +29,12 @@ export interface GraphCoreNode {
   aliases?: string[];
   degree: number;
   docFreq: number;
+  /**
+   * Owning scope of this node. Stamped by the multi-scope projection
+   * (`multi-scope-queries.ts`); omitted on the single-scope `queryGraphCore`
+   * result, which already names its scope on the envelope.
+   */
+  scopeId?: string;
 }
 
 export interface GraphCoreEdge {
@@ -39,6 +45,12 @@ export interface GraphCoreEdge {
   weight: number;
   /** Human-readable relation description, when enriched. */
   description?: string;
+  /**
+   * Owning scope of this edge. Stamped by the multi-scope projection; always
+   * equal for `source` and `target` — multi-scope reads never create synthetic
+   * cross-scope edges.
+   */
+  scopeId?: string;
 }
 
 export interface GraphCoreStats {
@@ -71,6 +83,11 @@ export interface GraphCoreResult {
   nodes: GraphCoreNode[];
   edges: GraphCoreEdge[];
   stats: GraphCoreStats;
+  /**
+   * Ordered, deduplicated scope ids merged into this result. Present on the
+   * multi-scope projection (`scopeId: "*"`); omitted on single-scope results.
+   */
+  scopesQueried?: string[];
 }
 
 export interface GraphCoreOptions {
@@ -181,6 +198,11 @@ export interface ScopeDocumentSummary {
   lastEnrichedAt?: number;
   /** Model that produced the latest enrichment of this document. */
   enrichmentModel?: string;
+  /**
+   * Owning scope of this document. Stamped by the multi-scope projection
+   * (`listScopeDocumentsAcrossScopes`); omitted on single-scope results.
+   */
+  scopeId?: string;
 }
 
 /**
@@ -218,6 +240,11 @@ export interface ScopeDocumentsResult {
   documents: ScopeDocumentSummary[];
   /** Full-scope coverage, independent of search, paging and the enrichment filter. */
   coverage: ScopeDocumentsCoverage;
+  /**
+   * Ordered, deduplicated scope ids merged into this result. Present on the
+   * multi-scope projection (`scopeId: "*"`); omitted on single-scope results.
+   */
+  scopesQueried?: string[];
 }
 
 export interface ScopeDocumentsOptions {
