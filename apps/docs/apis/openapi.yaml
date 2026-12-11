@@ -6833,8 +6833,19 @@ components:
             Opt-in: persist one `traversal_traces` row for this recall so
             the router/traversal telemetry in `stats` can be audited later. Off by
             default to keep the hot path write-free.
-      allOf:
-        - $ref: "#/components/schemas/MultiScopeReadSelection"
+        scopes:
+          $ref: "#/components/schemas/ScopeIdOrWildcardList"
+          description: |
+            Explicit multi-scope read list or `"*"`. Cannot be combined with a
+            singular `scope`/`scopeId`/`scope_id`, and an empty array is `400 invalid_request`.
+            Omit all scope fields to search all authorized scopes.
+        scopeIds:
+          $ref: "#/components/schemas/ScopeIdOrWildcardList"
+          description: camelCase alias of `scopes`.
+        scope_ids:
+          $ref: "#/components/schemas/ScopeIdOrWildcardList"
+          description: snake_case alias of `scopes`.
+      additionalProperties: false
     RecallCitation:
       type: object
       required: [evidenceId, contentHash]

@@ -345,10 +345,22 @@ function functionBody(source, name) {
 
 /** Payload field names the recall handler accepts (canonical plus aliases). */
 function deriveRecallAcceptedFields(serverSource) {
-  const body = functionBody(serverSource, "recallFromPayload");
+  const recallBody = functionBody(serverSource, "recallFromPayload");
+  const bodies = [recallBody];
+  if (recallBody.includes("resolveReadableScopesForCaller(")) {
+    bodies.push(functionBody(serverSource, "resolveReadableScopesForCaller"));
+  }
   const accepted = new Set();
-  for (const match of body.matchAll(/(?:pick[A-Za-z]*|firstDefined)\(\s*payload\s*,\s*\[([^\]]*)\]/gu)) {
-    for (const alias of match[1].matchAll(/"([^"]+)"/gu)) accepted.add(alias[1]);
+  for (const body of bodies) {
+    for (const match of body.matchAll(/(?:pick[A-Za-z]*|firstDefined)\(\s*payload\s*,\s*\[([^\]]*)\]/gu)) {
+      for (const alias of match[1].matchAll(/"([^"]+)"/gu)) accepted.add(alias[1]);
+    }
+    for (const match of body.matchAll(/\b(?:SINGULAR_SCOPE_KEYS|PLURAL_SCOPE_KEYS)\b/gu)) {
+      const constMatch = new RegExp(`const\\s+${match[0]}\\s*(?::[^=]+)?=\\s*\\[([^\\]]*)\\]`, "u").exec(serverSource);
+      if (constMatch) {
+        for (const alias of constMatch[1].matchAll(/"([^"]+)"/gu)) accepted.add(alias[1]);
+      }
+    }
   }
   return accepted;
 }
