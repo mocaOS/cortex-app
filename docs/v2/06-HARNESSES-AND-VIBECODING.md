@@ -502,7 +502,6 @@ apps/skills-portal/
   scripts/build-manifest.mjs
   src/                             # portal app; src/data/skills.generated.ts from public/
   vercel.json, next.config.ts
-skills/archive/{apps,x402,trainings,videogen}/SKILL.md
 packages/cortex-client/            # @mocaos/cortex-client
 packages/cortex-mcp/               # @mocaos/cortex-mcp, depends on workspace:^
 ```
@@ -526,7 +525,7 @@ Break any of these and every fetch-based install fails silently. Treat them as a
 
 1. Requires every active `public/*/SKILL.md` to parse `name`, `version`, `description`; missing → exit non-zero.
 2. Hashes every non-image file (`png/ico/svg` excluded; `index.json`/`llms.txt`/`robots.txt`/`AGENTS.md`/`CLAUDE.md` excluded) with SHA-256 + byte count.
-3. Emits `public/index.json` with `manifest_version: 2`, `$schema: https://cortexskills.org/index.json`, a root record, per-skill `files[]`, nested `sub_skills[]`, and `status: "active" | "archived"` including archived entries pointing into `skills/archive/`.
+3. Emits `public/index.json` with `manifest_version: 2`, `$schema: https://cortexskills.org/index.json`, a root record, per-skill `files[]`, nested `sub_skills[]`, and `status: "active"` for every one of the 16 shipped skills (`totals.archived` stays `0`: the four v1-only skills were dropped, so no entry advertises a repository path).
 4. Emits `src/data/skills.generated.ts` from the same walk, so the portal catalogue can never drift from `public/` (v1's `src/data/skills.ts` was a hand-maintained duplicate — that class of bug is deleted, not tested).
 5. Is **byte-identical on a second run** (CI runs it twice and `git diff --exit-code`s).
 
@@ -534,10 +533,10 @@ CI jobs: `manifest` idempotency, TypeScript typecheck + workspace tests, Python 
 
 ### 9.4 Skill classification for v2
 
-- **Keep & upgrade:** root, `cortex`, `mcp`, `graph`, `search`, `collections`, `auth`, `admin`, `setup`, `upload`, `git-integration`, `integration`, `memory-hygiene`.
-- **New in v2:** `pi`, `opencode`, `claude-code`, `vibecode`, `migrate-v1`.
-- **Upgraded for v2:** `hermes` (fixed install path + checkpoint), `openclaw`, `cortex-design`.
-- **Archive with a "v1 only" banner:** `apps`, `x402`, `trainings`, `videogen` — still in the manifest as `archived` so v1 operators can fetch them.
+- **Core:** root entry plus `cortex`, `mcp`, `graph`, `search`, `collections`, `auth`, `setup`, `memory-hygiene`.
+- **Harnesses:** `pi`, `opencode`, `claude-code`, `hermes` (fixed install path + checkpoint), `openclaw`.
+- **Build and migrate:** `vibecode`, `cortex-design`, `migrate-v1`.
+- **Dropped (v1 only):** `apps`, `x402`, `trainings`, `videogen` — removed from the catalogue, so the manifest ships strictly the 16 active skills, `totals.archived` stays `0` and there is no `skills/archive/` directory.
 
 Every active skill carries `name`, `version: "2.0.0"`, `description`, `category`, `status: "active"` — no exceptions; the manifest gate enforces it.
 

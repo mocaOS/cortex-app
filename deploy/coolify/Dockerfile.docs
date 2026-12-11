@@ -11,11 +11,13 @@
 #              + llms.txt / llms-full.txt / sitemap.xml) into apps/docs/dist.
 #   runtime  — nginx:1.27-alpine serving exactly that dist directory.
 #
-# DOCS_URL is a build argument because apps/docs/zudoku.config.tsx reads it at
-# build time: the nav's absolute `llms.txt` / `llms-full.txt` links — and the
-# client bundle that renders them — are built from it, falling back to
-# http://localhost:3000 when it is unset. The build therefore refuses a
-# localhost/127.0.0.1 value instead of shipping dead links. The sitemap host is a
+# DOCS_URL is the public docs origin, kept as a build/deploy variable only:
+# apps/docs/zudoku.config.tsx no longer reads it (the nav's absolute `llms.txt` /
+# `llms-full.txt` links left with the removed Resources menu), so it influences no
+# emitted HTML, JS or asset. It stays because the deploy records its own origin and
+# the same value drives `node apps/docs/scripts/validate-docs.mjs --live`, which
+# fails closed when it is unset. The build still refuses a localhost/127.0.0.1
+# value instead of tagging an image for the wrong host. The sitemap host is a
 # separate, hardcoded `sitemap.siteUrl` in the same config file.
 #
 # Note on reproducibility: apps/docs pins `zudoku` exactly (0.94.1) but follows

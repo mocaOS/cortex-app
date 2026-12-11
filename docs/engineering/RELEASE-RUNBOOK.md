@@ -368,11 +368,13 @@ curl -fsS https://docs.cortex.eco/sitemap.xml | grep -o 'https://docs.cortex.eco
 ```
 
 No artefact may carry a `http://localhost:3000` / loopback **site** origin (`http://127.0.0.1:8787` daemon
-calls inside quickstart examples are legitimate and expected). `DOCS_URL` is what the nav's absolute
-`llms.txt` / `llms-full.txt` links and the client bundle are built from (`http://localhost:3000` if it is
-unset), while the sitemap host is the hardcoded `sitemap.siteUrl` in `apps/docs/zudoku.config.tsx`. Check
-both: the delivered HTML/JS contains no loopback site origin, and every sitemap `<loc>` uses the production
-host. `llms.txt` / `llms-full.txt` themselves are regenerated from the page sources on every build.
+calls inside quickstart examples are legitimate and expected). `DOCS_URL` is now only the deploy origin:
+`apps/docs/zudoku.config.tsx` no longer reads it (the nav's `llms.txt` / `llms-full.txt` links left with the
+removed Resources menu), so it is a build/deploy variable and the base URL that `validate-docs.mjs --live`
+probes — unset there is itself a failed check. The sitemap host is the hardcoded `sitemap.siteUrl` in the
+same config file. Check both: the delivered HTML/JS contains no loopback site origin, and every sitemap
+`<loc>` uses the production host. `llms.txt` / `llms-full.txt` themselves are regenerated from the page
+sources on every build.
 
 4. **Run the live validator against the deployed site:**
 
@@ -427,9 +429,9 @@ sha256sum apps/skills-portal/public/index.json
 curl -fsS https://cortexskills.org/index.json | sha256sum
 ```
 
-Both digests must be identical. Then verify every file the manifest advertises is served byte-for-byte.
-Archived skills carry repository-relative paths (`skills/archive/...`) as catalogue metadata, so the check
-covers the root entry plus every **active** skill:
+Both digests must be identical. Then verify every file the manifest advertises is served byte-for-byte. The
+v2 catalogue is active-only — the 16 shipped skills, `totals.archived: 0`, no `skills/archive/` tree — so the
+check covers the root entry plus every active skill:
 
 ```bash
 node --input-type=module - <<'JS'
