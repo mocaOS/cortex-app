@@ -49,6 +49,7 @@ Status vocabulary: `accepted` (a promise this version must honour), `observed`
 | OB-14 | Retrieval is deterministic and bounded: fixed damping `d = 0.5`, iteration cap, tolerance `1e-6`, deterministic tie-breaking. | Reproducible ranking is a testability requirement. | `RetrievalPPR` | accepted |
 | OB-15 | The MCP surface is exactly eight tools on a stable protocol version with fallbacks, and unknown capabilities degrade in typed fashion rather than failing open. | Harnesses must integrate without negotiating internals. | `packages/mcp` | accepted |
 | OB-16 | Sync and import preserve identity, provenance and tombstones; both are idempotent and resumable. | Replication that duplicates or resurrects data is corruption. | `Sync`, v1 importer | proposed |
+| OB-17 | Multi-scope reads default to the caller's full authorized scope set, accept explicit scope subsets or `"*"`, clip wildcards strictly to the API-key allowlist, fail closed (`403 scope_forbidden`) on any unauthorized explicit scope, rank across scopes on globally comparable signals, and keep all writes and graph derivations strictly single-scope. | Operators organize repos one per scope and need both focused subset search and full-Cortex search without reintroducing leaky collections. | `multi-scope.ts`, `auth.ts`, `docs/v2/20-MULTI-SCOPE-SEARCH.md` | accepted |
 
 ## 3. Units and boundaries
 
