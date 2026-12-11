@@ -527,6 +527,15 @@ const MAX_SEMANTIC_GAIN_CHUNKS = 2_500;
 const MAX_RESOLUTION_ENTITIES = 5_000;
 /** Bound on the resolver's O(n²) cosine channel (embeddings loaded below it). */
 const MAX_RESOLUTION_EMBEDDINGS = 1_000;
+/**
+ * Wave 38 (38-2) — below this scope entity count the singleton-entity
+ * embedding triage is inert: every entity is embedded exactly as before, so
+ * small fixtures, governance scopes and the crosslingual set keep 100% of
+ * their vectors. Above it, an entity is embedded only when the graph proves it
+ * can participate in resolution, relations, claims or cross-doc retrieval
+ * (see `graphActiveEntityRows`).
+ */
+const SINGLETON_TRIAGE_MIN_SCOPE_ENTITIES = 250;
 /** Ids per `IN (...)` list, keeping SQLite's parameter count far below its cap. */
 const SQL_IN_CHUNK = 400;
 /** Merger pairs applied inside one micro-transaction before yielding. */
@@ -1824,6 +1833,8 @@ interface EntityVectorSourceRow {
   kind: string | null;
   aliases_json: string | null;
   description: string | null;
+  /** Wave 38: the evidence ids the entity was last written from (triage input). */
+  source_evidence_ids_json: string | null;
 }
 
 interface TripleVectorSourceRow {
@@ -1938,6 +1949,20 @@ export class GraphEnrichmentWorker {
   private readonly communitiesPerCall: number;
   private readonly onProgress?: (progress: GraphEnrichmentProgress) => void;
   private readonly signal?: AbortSignal;
+  /**
+   * Wave 38 (38-2) — one per-scope preload of the live community beliefs,
+   * keyed by `claim_key`, so `assertCommunityBelief` stops calling
+   * `listBeliefs(scope)` inside every community's write loop.
+   *
+   * Wave 37's corpus has 143 communities over 6,321 live beliefs: the old read
+   * path materialised ~900k `BeliefRecord`s to answer 143 lookups. The map
+   * holds exactly the standings the old filter accepted (kind `community`,
+   * not retracted/superseded) and is updated by the writes themselves.
+   *
+   * `undefined` means "not preloaded" (a direct/test call), which keeps the
+   * original `listBeliefs` semantics byte-identically.
+   */
+  private communityBeliefCache?: Map<string, BeliefRecord[]>;
 
   private progress: GraphEnrichmentProgress;
   private startedAt = 0;
@@ -5337,10 +5362,11 @@ export class GraphEnrichmentWorker {
              WHERE v.entity_id = e.id
            )`
         : "";
-    const rows = this.engine.db
+    const candidates = this.engine.db
       .prepare(
         `SELECT e.id AS id, e.name AS name, e.kind AS kind,
-                e.aliases_json AS aliases_json, e.description AS description
+                e.aliases_json AS aliases_json, e.description AS description,
+                e.source_evidence_ids_json AS source_evidence_ids_json
          FROM entities e
          WHERE e.scope_id = ?
            AND (e.created_by LIKE 'llm:%' OR e.description IS NOT NULL)
@@ -5351,6 +5377,10 @@ export class GraphEnrichmentWorker {
            )`,
       )
       .all<EntityVectorSourceRow>(this.scopeId, embedder.id);
+    // Wave 38 (38-2): the singleton triage decides *which* candidates are
+    // worth an embedding call; both the pre-resolution pass and the graph pass
+    // route through here, so neither can re-introduce the 6,857-entity cost.
+    const rows = this.graphActiveEntityRows(candidates);
     if (rows.length === 0) return;
     const texts = rows.map((row) =>
       buildEntitySummaryText(
@@ -5383,6 +5413,102 @@ export class GraphEnrichmentWorker {
         });
       }
     });
+  }
+
+  /**
+   * Wave 38 (38-2) — singleton entity embedding triage.
+   *
+   * Wave 37 embedded 6,857 entities (17,509 texts, ~52 s + 39 s across
+   * consolidate and vectorize), of which ~30–40% were isolated `degree = 0`
+   * single-chunk entities that appear in no typed relation, no claim/belief
+   * subject and exactly one evidence row. Their vector can never enter
+   * resolution, a relation, a claim or cross-doc retrieval, so it is pure
+   * embedding spend.
+   *
+   * The triage keeps 100% of the entities that can participate:
+   *  - any relation endpoint (`from_entity_id` or `to_entity_id`),
+   *  - any claim/belief subject (`claim_facets.subject_entity_id`),
+   *  - a **genuine secondary alias** (`entity_aliases` row whose
+   *    `normalized_alias` differs from the entity's own `normalized_name` — the
+   *    canonical own-name alias row every extraction registers does **not**
+   *    count, or the arm would match 100% of entities),
+   *  - `>= 2` distinct evidence rows (`subject_mentions`),
+   *  - `>= 2` evidence ids in its own write provenance
+   *    (`entities.source_evidence_ids_json`),
+   * and it is **inert** on a scope of `<= SINGLETON_TRIAGE_MIN_SCOPE_ENTITIES`
+   * entities, so small fixtures and governance/crosslingual scopes still embed
+   * every entity unchanged.
+   *
+   * Fail-open: any read failure embeds every candidate, i.e. the exact Wave 37
+   * behaviour.
+   */
+  private graphActiveEntityRows(
+    candidates: readonly EntityVectorSourceRow[],
+  ): EntityVectorSourceRow[] {
+    if (candidates.length === 0) return [];
+    let scopeEntities = 0;
+    try {
+      const row = this.engine.db
+        .prepare(`SELECT COUNT(*) AS total FROM entities WHERE scope_id = ?`)
+        .get<{ total: number }>(this.scopeId);
+      scopeEntities = typeof row?.total === "number" ? row.total : 0;
+    } catch {
+      return [...candidates];
+    }
+    if (scopeEntities <= SINGLETON_TRIAGE_MIN_SCOPE_ENTITIES) return [...candidates];
+    let active: Set<string>;
+    try {
+      active = this.loadGraphActiveEntityIds();
+    } catch {
+      return [...candidates];
+    }
+    return candidates.filter(
+      (candidate) =>
+        active.has(candidate.id) ||
+        parseStringArray(candidate.source_evidence_ids_json, MAX_SOURCE_IDS).length >= 2,
+    );
+  }
+
+  /**
+   * The graph-active half of the triage: ids that already carry a relation,
+   * a claim subject, a genuine secondary alias or `>= 2` distinct evidence
+   * mentions. Every probe is an index seek on `(scope_id, <entity>)`.
+   *
+   * The alias arm requires `normalized_alias <> e.normalized_name`: every
+   * extracted entity registers its own normalized name in `entity_aliases`, so
+   * an unfiltered `EXISTS` matched **every** entity in production and the whole
+   * triage became a no-op.
+   */
+  private loadGraphActiveEntityIds(): Set<string> {
+    const rows = this.engine.db
+      .prepare(
+        `SELECT e.id AS id FROM entities e
+         WHERE e.scope_id = ?
+           AND (
+             EXISTS (
+               SELECT 1 FROM relations r
+               WHERE r.scope_id = e.scope_id
+                 AND (r.from_entity_id = e.id OR r.to_entity_id = e.id)
+             )
+             OR EXISTS (
+               SELECT 1 FROM claim_facets cf
+               WHERE cf.scope_id = e.scope_id AND cf.subject_entity_id = e.id
+             )
+             OR EXISTS (
+               SELECT 1 FROM entity_aliases ea
+               WHERE ea.scope_id = e.scope_id AND ea.entity_id = e.id
+                 AND ea.normalized_alias <> e.normalized_name
+             )
+             OR (
+               SELECT COUNT(DISTINCT sm.evidence_id) FROM subject_mentions sm
+               WHERE sm.scope_id = e.scope_id AND sm.entity_id = e.id
+             ) >= 2
+           )`,
+      )
+      .all<{ id: string }>(this.scopeId);
+    const ids = new Set<string>();
+    for (const row of rows) if (row.id.length > 0) ids.add(row.id);
+    return ids;
   }
 
   /**
@@ -6112,6 +6238,52 @@ export class GraphEnrichmentWorker {
 
   /* --------------------------------------------------- phase 3: communities */
 
+  /**
+   * Wave 38 (38-2) — the single full-scope belief read of the communities
+   * phase.
+   *
+   * `assertCommunityBelief` is called once per community and used to run
+   * `listBeliefs(scope)` inside that loop: on the Wave 37 corpus (143
+   * communities, 6,321 live beliefs) that materialised ~900k `BeliefRecord`s
+   * for at most 143 lookups. This preload reads the scope once, keeps exactly
+   * the standings the old per-community filter accepted (kind `community`, not
+   * retracted/superseded) and buckets them by `claim_key`; the write path
+   * updates its own bucket, so the lookup stays exact.
+   *
+   * Fail-open: any failure leaves the cache `undefined`, which restores the
+   * Wave 34 per-community read verbatim.
+   */
+  private preloadCommunityBeliefCache(): void {
+    try {
+      const byClaim = new Map<string, BeliefRecord[]>();
+      for (const belief of this.engine.listBeliefs(this.scopeId)) {
+        if (belief.kind !== "community") continue;
+        if (belief.standing === "retracted" || belief.standing === "superseded") continue;
+        const bucket = byClaim.get(belief.claimKey);
+        if (bucket === undefined) byClaim.set(belief.claimKey, [belief]);
+        else bucket.push(belief);
+      }
+      this.communityBeliefCache = byClaim;
+    } catch {
+      this.communityBeliefCache = undefined;
+    }
+  }
+
+  /**
+   * Records one written community belief in the preloaded cache, keeping the
+   * bucket set-identical to what `listBeliefs(scope)` would return next: an
+   * insert appends, a supersede replaces the (now superseded) priors.
+   */
+  private rememberCommunityBelief(
+    claimKey: string,
+    belief: BeliefRecord,
+    supersedes: boolean,
+  ): void {
+    const cache = this.communityBeliefCache;
+    if (cache === undefined) return;
+    cache.set(claimKey, supersedes ? [belief] : [...(cache.get(claimKey) ?? []), belief]);
+  }
+
   private async communitiesPhase(): Promise<void> {
     this.emit("communities");
     let communities: GraphCommunity[];
@@ -6123,7 +6295,11 @@ export class GraphEnrichmentWorker {
     const selected = communities
       .filter((community) => community.size >= this.minCommunitySize)
       .slice(0, this.maxCommunities);
+    // Wave 38 (38-2): one belief preload for the whole phase instead of one
+    // full-scope `listBeliefs` per community.
+    this.communityBeliefCache = undefined;
     if (selected.length > 0) {
+      this.preloadCommunityBeliefCache();
       /**
        * Wave 36 (L6) — template-first, batched community digests.
        *
@@ -6797,15 +6973,20 @@ export class GraphEnrichmentWorker {
     if (evidenceIds.length === 0) return undefined;
     const citations = evidenceIds.slice(0, MAX_COMMUNITY_EVIDENCE);
     const claimKey = `community.${community.id}`;
-    const prior = this.engine
-      .listBeliefs(this.scopeId)
-      .filter(
-        (belief) =>
-          belief.kind === "community" &&
-          belief.claimKey === claimKey &&
-          belief.standing !== "retracted" &&
-          belief.standing !== "superseded",
-      );
+    // Wave 38 (38-2): O(1) lookup from the phase preload; `undefined` (no
+    // preload, e.g. a direct call) keeps the Wave 34 full-scope read.
+    const prior =
+      this.communityBeliefCache !== undefined
+        ? [...(this.communityBeliefCache.get(claimKey) ?? [])]
+        : this.engine
+            .listBeliefs(this.scopeId)
+            .filter(
+              (belief) =>
+                belief.kind === "community" &&
+                belief.claimKey === claimKey &&
+                belief.standing !== "retracted" &&
+                belief.standing !== "superseded",
+            );
     if (prior.some((belief) => belief.content.trim() === content.trim())) {
       return prior[0]?.id;
     }
@@ -6821,6 +7002,7 @@ export class GraphEnrichmentWorker {
     };
     if (prior.length === 0) {
       const belief = await this.engine.assertBelief(base, this.signer);
+      this.rememberCommunityBelief(claimKey, belief, false);
       return belief.id;
     }
     const latest = Math.max(
@@ -6832,9 +7014,11 @@ export class GraphEnrichmentWorker {
         { ...base, operation: "supersede", validAt: latest + 1 },
         this.signer,
       );
+      this.rememberCommunityBelief(claimKey, belief, true);
       return belief.id;
     } catch {
       const belief = await this.engine.assertBelief(base, this.signer);
+      this.rememberCommunityBelief(claimKey, belief, false);
       return belief.id;
     }
   }
