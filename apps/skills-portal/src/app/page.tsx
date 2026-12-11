@@ -8,7 +8,7 @@ export default function Home() {
     name: "Cortex Skills",
     url: "https://cortexskills.org",
     description:
-      "Markdown skill files that teach AI agents to build on Cortex v2 — accountable institutional memory for agent swarms and human teams.",
+      "Markdown skill files that teach AI agents to build on Cortex — accountable institutional memory for agent swarms and human teams.",
     publisher: {
       "@type": "Organization",
       name: "mocaOS",
@@ -24,7 +24,7 @@ export default function Home() {
     operatingSystem: "Any",
     url: "https://cortexskills.org",
     description:
-      "Curated knowledge files for AI agents building on Cortex v2. Covers signed evidence, belief standing, evidence-first recall, knowledge graphs, installation for five harnesses, and migration from Cortex v1.",
+      "Curated knowledge files for AI agents building on Cortex. Covers signed evidence, belief standing, evidence-first recall, knowledge graphs, installation for five harnesses, and migration from Cortex v1.",
     offers: {
       "@type": "Offer",
       price: "0",
@@ -53,7 +53,7 @@ export default function Home() {
         <p className="lede">
           Markdown skill files that teach AI agents to <strong>record</strong>,{" "}
           <strong>recall</strong>, <strong>assert</strong>, and <strong>correct</strong>{" "}
-          institutional knowledge on Cortex v2 — an accountable knowledge graph where every
+          institutional knowledge on Cortex — an accountable knowledge graph where every
           belief traces to signed evidence and every deletion cascades deterministically.
         </p>
         <p className="lede">
@@ -106,7 +106,7 @@ export default function Home() {
       <div className="sr-only">
         <h1>Cortex Skills — Institutional Memory Skills for AI Agents</h1>
         <p>
-          Cortex v2 is an accountable institutional knowledge graph for swarms of agents and
+          Cortex is an accountable institutional knowledge graph for swarms of agents and
           human teams. Every belief traces to Ed25519-signed immutable evidence, every
           acceptance names who allowed it under explicit team policies, and every correction
           cascades through derived facts, summaries, vectors, and synced copies.

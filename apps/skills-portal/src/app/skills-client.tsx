@@ -74,7 +74,7 @@ export function SkillsClient() {
             Root skill
           </h2>
           <p className="skill-desc">
-            One file that orients any agent: what Cortex v2 is, the five harness installs, the
+            One file that orients any agent: what Cortex is, the five harness installs, the
             eight MCP tools, and which sub-skill to fetch next.
           </p>
           <div className="card-actions">

@@ -4,7 +4,7 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "Cortex Skills — Institutional Memory Skills for AI Agents",
   description:
-    "Markdown skill files that teach AI agents to record, recall, assert, and correct institutional knowledge on Cortex v2. Fetch via HTTP — one skill per harness or capability, with signed evidence, standing, and honest abstention.",
+    "Markdown skill files that teach AI agents to record, recall, assert, and correct institutional knowledge on Cortex. Fetch via HTTP — one skill per harness or capability, with signed evidence, standing, and honest abstention.",
   metadataBase: new URL("https://cortexskills.org"),
   alternates: {
     canonical: "/",
@@ -12,7 +12,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "Cortex Skills — Institutional Memory Skills for AI Agents",
     description:
-      "Skill files for Cortex v2: accountable memory for agent swarms and human teams. Evidence-first recall, signed records, cascading correction, and exact installs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.",
+      "Skill files for Cortex: accountable memory for agent swarms and human teams. Evidence-first recall, signed records, cascading correction, and exact installs for Pi, Hermes, OpenClaw, OpenCode, and Claude Code.",
     url: "https://cortexskills.org",
     siteName: "Cortex Skills",
     type: "website",
@@ -30,7 +30,7 @@ export const metadata: Metadata = {
     card: "summary_large_image",
     title: "Cortex Skills — Institutional Memory Skills for AI Agents",
     description:
-      "Markdown skill files that teach agents to build on Cortex v2 — accountable institutional memory for swarms and teams.",
+      "Markdown skill files that teach agents to build on Cortex — accountable institutional memory for swarms and teams.",
     images: ["/og.png"],
   },
   icons: {
