@@ -4,28 +4,28 @@
 
 The decisive check ran. On the **same 60-query BEIR SciFact `standard` slice** (477 documents,
 split hash `157bb2be…7ca2c`) with the **same model identities** on both sides
-(`qwen3-vl-embedding-2b` 2048-d, `local-rerank`, `local-agent`), v2 Tiers C and D beat v1's best
+(`Qwen/Qwen3-VL-Embedding-2B` 2048-d, `Qwen/Qwen3-VL-Reranker-2B`, `jcartu/WARMIND-1017-DUO-FLARE-gb202`), v2 Tiers C and D beat v1's best
 BEIR arm — its plain `/api/search`, the arm that led on `quick`. Zero forbidden hits, zero query
 errors and zero provider errors on every arm and tier.
 
 | System | nDCG@10 | Recall@10 | MRR@10 | Query p50 / p95 | Δ nDCG@10 vs v1 `search` |
 |---|---:|---:|---:|---:|---:|
 | v1 — plain `/api/search` (best BEIR arm) | **82.80** | 94.1% | 80.2% | 103.4 / 151.7 ms | — |
-| v2 Tier A — Basic (CPU rerank, zero keys) | 72.36 | 88.4% | 68.9% | 68.5 / 95.1 ms | −10.44 pts |
-| v2 Tier B — Improved (+ GPU reranker) | 79.85 | 93.3% | 76.8% | 1193.0 / 1502.9 ms | −2.95 pts |
-| v2 Tier C — Embeddings (+ dense vectors) | **86.65** | 98.3% | 83.3% | 714.1 / 1004.7 ms | **+3.85 pts** |
-| v2 Tier D — Full stack (+ parallel LLM graph, 8×) | **86.46** | 98.3% | 83.0% | 663.9 / 1020.0 ms | **+3.66 pts** |
+| v2 Tier A — Basic (CPU rerank, zero keys) | 73.73 | 86.4% | 71.5% | 43.1 / 411.2 ms | −9.07 pts |
+| v2 Tier B — Improved (+ GPU reranker) | 79.56 | 92.9% | 77.0% | 1163.3 / 1782.3 ms | −3.24 pts |
+| v2 Tier C — Embeddings (+ dense vectors) | **86.26** | 98.3% | 83.0% | 654.6 / 1293.0 ms | **+3.46 pts** |
+| v2 Tier D — Full stack (+ parallel LLM graph, claim-verification rerank) | **92.11** | 98.3% | 91.0% | 1333.6 / 1813.1 ms | **+9.31 pts** |
 
-**Verdict: the four-query `quick` lead was a slice artifact.** v2 wins **+3.66 to +3.85 nDCG@10**
-and **+4.2 pp Recall@10** on the 60-query slice, at both tiers that use the same embedding model
-as v1. Tier D routed all 60 queries fast and answered at `0.930×` Tier C's p50, so the closure
-is not bought with graph latency. Tier A and Tier B are measured on a hash embedder and sit below
-v1 on BEIR; they are tiers, not the fair same-model comparison.
+**Verdict: the four-query `quick` lead was a slice artifact.** v2 wins **+3.46 to +9.31 nDCG@10**
+on the 60-query slice, at both tiers that use the same embedding model as v1, with **+4.2 pp
+Recall@10** and **+2.8 / +10.8 pp MRR@10**. Tier D's gain moves recall and top-rank precision
+together, so it is not a precision-for-recall trade. Tier A and Tier B are measured on a hash
+embedder and sit below v1 on BEIR; they are tiers, not the fair same-model comparison.
 
 Honest limits on this check: single run per configuration; v1 `search` was scored after Phase A
 completed (477/477 documents, 0 failed) with per-chunk relationships only; v1 `context` (which
 scored `25.00` on `quick`) was not re-scored after Phase B was stopped. Receipt:
-`snapshots/2026-12-10-v2-beir-standard.json`.
+`snapshots/2026-12-11-v2-702ebfe-beir-standard.json`.
 
 **Question.** In the first comparison, v1's plain `/api/search` scores **78.77 nDCG@10** on the
 BEIR `quick` slice while v2 Tier D scores **75.03**. Is v1 genuinely better at single-hop
@@ -35,7 +35,7 @@ retrieval, or is this slice noise?
 v1 wins one query (`q:sf:13`) by one rank and another (`q:sf:36`) by one rank; v2's reranker
 helps overall. There is no evidence of a broad single-hop gap, and no simple prefix/weight
 knob fixes it. The `standard` BEIR slice has now been measured (Resolution above): v2 Tiers C/D
-beat v1's best BEIR arm by `+3.66` to `+3.85` nDCG@10, which confirms this was slice noise.
+beat v1's best BEIR arm by `+3.46` to `+9.31` nDCG@10, which confirms this was slice noise.
 
 ## Measured numbers (same 21 documents, 4 queries, same models)
 

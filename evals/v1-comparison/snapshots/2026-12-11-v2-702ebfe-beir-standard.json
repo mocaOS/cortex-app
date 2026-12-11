@@ -1,0 +1,187 @@
+{
+  "schema": 1,
+  "id": "2026-12-11-v2-702ebfe-beir-standard",
+  "date": "2026-12-11",
+  "scale": "standard",
+  "suite": "beir_scifact",
+  "status": "closure",
+  "note": "Dedicated BEIR SciFact `standard` head-to-head at Wave 39. Never mixed into the frozen `quick` rows: this file records one suite at `standard` scale for both systems, because the decisive check after the `quick` diagnostic is the same 60-query slice on both builds. Wave 39's claim-verification rerank lifted Tier D from 86.39 to 92.11 nDCG@10 with Recall@10 and MRR@10 moving together (98.3% / 91.0%), so the gain is precision at the top of the list, not a recall trade.",
+  "slice": {
+    "suite": "beir_scifact",
+    "label": "Dense Scientific Retrieval (BEIR SciFact)",
+    "primaryMetric": "nDCG@10",
+    "documents": 477,
+    "queries": 60,
+    "splitHash": "157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c",
+    "sameSliceOnBothSides": true
+  },
+  "models": {
+    "embedder": "Qwen/Qwen3-VL-Embedding-2B",
+    "embeddingDim": 2048,
+    "reranker": "Qwen/Qwen3-VL-Reranker-2B",
+    "graphModel": "jcartu/WARMIND-1017-DUO-FLARE-gb202",
+    "sameIdentitiesOnBothSides": true
+  },
+  "v1": {
+    "build": "ced8620 (v1.2.1)",
+    "arm": "plain /api/search",
+    "armNote": "v1's best arm on BEIR (it led on the `quick` slice and is re-scored here at the same scale); the v1 `context` product path was not re-scored at `standard`.",
+    "revision": "ced8620",
+    "metrics": {
+      "ndcg10": 0.828019,
+      "recall10": 0.941111,
+      "mrr10": 0.801548
+    },
+    "latencyMs": {
+      "n": 60,
+      "p50": 103.448,
+      "p95": 151.703,
+      "mean": 111.042733
+    },
+    "ingest": {
+      "documents": 477,
+      "documentsFailed": 0,
+      "chunks": 1215,
+      "entities": 4284,
+      "relationships": 9177,
+      "perChunkRelationships": 8591,
+      "communities": 0,
+      "note": "Scored after Phase A completed: 477/477 documents ingested, 0 failed. Phase B was stopped, so this is the plain search arm, not a full Generate Graph run."
+    },
+    "forbiddenHits": 0,
+    "queryErrors": 0,
+    "providerErrors": 0
+  },
+  "v2": {
+    "build": "702ebfe (v2)",
+    "command": "bun run evals/tier-ladder/src/run.ts --scale standard --cache-off --rerank-prefix",
+    "tiers": {
+      "A": {
+        "label": "Basic (CPU Rerank, Zero Keys)",
+        "metrics": {
+          "ndcg10": 0.7373,
+          "recall10": 0.863611,
+          "mrr10": 0.714881
+        },
+        "composite": 73.73,
+        "latencyMs": {
+          "n": 60,
+          "p50": 43.127,
+          "p95": 411.202
+        },
+        "ingestMs": 4977.742,
+        "enrichMs": 0,
+        "forbiddenHits": 0,
+        "providerErrors": 0,
+        "queryErrors": 0,
+        "matrixCrossCheckNdcg10": 0.73728
+      },
+      "B": {
+        "label": "Improved (+ Dedicated GPU Reranker)",
+        "metrics": {
+          "ndcg10": 0.7956,
+          "recall10": 0.929444,
+          "mrr10": 0.769511
+        },
+        "composite": 79.56,
+        "latencyMs": {
+          "n": 60,
+          "p50": 1163.339,
+          "p95": 1782.27
+        },
+        "ingestMs": 3002.359,
+        "enrichMs": 0,
+        "forbiddenHits": 0,
+        "providerErrors": 0,
+        "queryErrors": 0,
+        "matrixCrossCheckNdcg10": 0.795794
+      },
+      "C": {
+        "label": "Embeddings (+ Dense Neural Vectors + GPU Reranker)",
+        "metrics": {
+          "ndcg10": 0.8626,
+          "recall10": 0.983333,
+          "mrr10": 0.829623
+        },
+        "composite": 86.26,
+        "latencyMs": {
+          "n": 60,
+          "p50": 654.647,
+          "p95": 1292.964
+        },
+        "ingestMs": 13051.075,
+        "enrichMs": 0,
+        "forbiddenHits": 0,
+        "providerErrors": 0,
+        "queryErrors": 0,
+        "matrixCrossCheckNdcg10": 0.863417
+      },
+      "D": {
+        "label": "Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment)",
+        "metrics": {
+          "ndcg10": 0.9211,
+          "recall10": 0.983333,
+          "mrr10": 0.909722
+        },
+        "composite": 92.11,
+        "latencyMs": {
+          "n": 60,
+          "p50": 1333.598,
+          "p95": 1813.138
+        },
+        "ingestMs": 3964.305,
+        "enrichMs": 118803.26,
+        "forbiddenHits": 0,
+        "providerErrors": 0,
+        "queryErrors": 0,
+        "matrixCrossCheckNdcg10": 0.921482,
+        "router": {
+          "routedFast": 110,
+          "escalated": 170,
+          "escalationRate": 0.6071,
+          "escalatedP50Ms": 3243.477,
+          "escalatedP95Ms": 6301.156,
+          "fastVsMatchedCRatio": 1.051,
+          "note": "Router telemetry from the full 280-query `standard` run (110 fast / 170 escalated, 60.7%); the BEIR-only fast/escalated split is not recorded separately. Fast p50 392.4 ms vs matched Tier C 373.3 ms (1.051x)."
+        }
+      }
+    }
+  },
+  "deltaVsV1Search": {
+    "A": {
+      "ndcg10Points": -9.07,
+      "recall10Pp": -7.8,
+      "mrr10Pp": -8.7
+    },
+    "B": {
+      "ndcg10Points": -3.24,
+      "recall10Pp": -1.2,
+      "mrr10Pp": -3.2
+    },
+    "C": {
+      "ndcg10Points": 3.46,
+      "recall10Pp": 4.2,
+      "mrr10Pp": 2.8
+    },
+    "D": {
+      "ndcg10Points": 9.31,
+      "recall10Pp": 4.2,
+      "mrr10Pp": 10.8
+    }
+  },
+  "verdict": "On the same 60-query BEIR SciFact `standard` slice with the same model identities, v2 Tier D scores 92.11 nDCG@10 (+9.31 pts over v1's 82.80) with 98.3% Recall@10 and 91.0% MRR@10; Tier C scores 86.26 (+3.46 pts). The ladder is monotonic and honest: A 73.73 (hash embedder) -> B 79.56 (+GPU rerank) -> C 86.26 (+2048-d dense vectors) -> D 92.11 (+graph + claim-verification rerank). The old `quick` v1 lead (78.77 vs 75.03 over four queries) stays a four-query slice artifact.",
+  "honestLimits": [
+    "Single run per configuration; treat the deltas as measured direction, not a confidence interval.",
+    "The published Tier values are the dedicated BEIR closure run. The same suite inside the full seven-suite `standard` matrix reproduced A 73.73 / B 79.58 / C 86.34 / D 92.15 on the identical split hash -- a cross-check within 0.04 points, recorded per tier as `matrixCrossCheckNdcg10`.",
+    "v1's `search` arm is the only v1 arm scored here; it was v1's best arm on BEIR and led on the `quick` slice. The v1 `context` product path (25.00 nDCG@10 on `quick`) was not re-scored after Phase B was stopped.",
+    "The v1 arm was scored after Phase A completed (477/477 documents, 0 failed) and ran per-chunk relationships only; a full v1 Generate Graph run would add time and may change retrieval.",
+    "Request shaping differs: v1 sends raw queries and full chunks; v2 uses the Qwen3 query/rerank instruction prefixes and multi-window excerpts.",
+    "Tier A and Tier B are measured on a hash embedder, so they are below v1 on BEIR; the parity and above-parity rows are Tier C and Tier D, which use the same 2048-d embedding model as v1.",
+    "`--cache-off` disables disk L2 reuse across runs; in-run L1 embedding dedupe inside a single tier run remains counted."
+  ],
+  "receipts": {
+    "v1": "durable archive `cortex-v1-bench/results-standard-beir/v1-beir-standard-search.json`",
+    "v2": "Wave 39 clean uncached `standard` tier-ladder receipt (`evals/tier-ladder/results/tier-comparison.{md,json}`, `evals/v1-comparison/snapshots/2026-12-11-v2-702ebfe-quick.json` for the `quick` row)",
+    "splitHashMatchesV2TierLadderReceipt": true
+  }
+}

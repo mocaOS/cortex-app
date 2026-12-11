@@ -189,16 +189,19 @@ environment edit, never a re-index; leaving a tier off costs nothing.
 
 <!-- BENCHMARK_TABLE -->
 
-| Tier | What turns on | Keys | Composite (5-core) |
-|---|---|---|---|
-| **A** Basic | Deterministic embedder + CPU reranker | none | **72.62** |
-| **B** Improved | + GPU reranker | 1 endpoint | **76.08** |
-| **C** Embeddings | + neural embeddings (`/v1/reembed`) | 1 endpoint | **89.19** |
-| **D** Full stack | + 32× parallel typed KG, beliefs, communities (`/v1/enrich`) | 1 endpoint | **91.62** |
+| Tier | What turns on | Keys | Composite (5-core) | All-suite | Query p50 / p95 |
+|---|---|---|---|---|---|
+| **A** Basic | Deterministic embedder + CPU reranker | none | **72.62** | 67.54 | 40.2 / 274.2 ms |
+| **B** Improved | + GPU reranker | 1 endpoint | **75.96** | 69.50 | 798.2 / 2153.5 ms |
+| **C** Embeddings | + neural embeddings (`/v1/reembed`) | 1 endpoint | **89.98** | 81.38 | 613.6 / 1436.0 ms |
+| **D** Full stack | + 32× parallel typed KG, beliefs, communities (`/v1/enrich`) | 1 endpoint | **93.66** | 88.28 | 1403.1 / 6068.4 ms |
 
 Measured clean with disk cache off (`--cache-off`) on seven frozen suites — 1,776 documents,
-280 queries, 0 forbidden hits, 0 provider errors in every tier (all-suite composite **67.54 → 85.69**;
-multi-hop & synthesis block **D 77.88 vs C 67.49, +10.39 pp / 1.154×**; Tier D enrichment **589 LLM calls / 446k output tokens / 6,527 beliefs / 4,210 typed relations**). Method and per-suite breakdowns:
+280 queries, 0 forbidden hits, 0 provider errors in every tier (all-suite composite **67.54 → 88.28**;
+multi-hop & synthesis block **D 81.17 vs C 67.74, +13.43 pp / 1.198×**; Tier D enrichment **579 LLM calls / 432k output tokens / 6,326 beliefs / 4,196 typed relations / 525.7 s**).
+Tier D adds **+21.04 points** over the keyless Tier A. On the decisive BEIR SciFact `standard`
+slice (477 docs / 60 queries) Tier D scores **92.11** nDCG@10 against frozen v1's best **82.80**
+(**+9.31 pts**, 98.3% Recall@10, 91.0% MRR@10). Method and per-suite breakdowns:
 [`tier-comparison.md`](evals/tier-ladder/results/tier-comparison.md),
 [`14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`](docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md).
 
