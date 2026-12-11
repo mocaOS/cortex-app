@@ -513,8 +513,33 @@ export interface RecallAblationFlags {
   predicateScan?: boolean;
 }
 
-export interface RecallRequest {
+/**
+ * Multi-scope read wildcard (`cortex/multi-scope@1` §2).
+ *
+ * `scopeId: "*"` (or `scopeIds: "*"` / omitted scope parameters on a read)
+ * resolves to every scope in the store; writes stay strictly single-scope.
+ */
+export const ALL_SCOPES_WILDCARD = "*" as const;
+
+/** Distinct scopes contributing to a multi-scope recall's returned items. */
+export interface ScopeFacet {
   scopeId: string;
+  count: number;
+}
+
+export interface RecallRequest {
+  /**
+   * Target scope id, or `"*"` for all scopes in the store.
+   * When both `scopeId` and `scopeIds` are omitted, core recall searches `"*"`
+   * (every existing scope). A single concrete `scopeId` executes the
+   * byte-identical single-scope pipeline.
+   */
+  scopeId?: string;
+  /**
+   * Explicit multi-scope list or `"*"`. Cannot be combined with a concrete
+   * `scopeId` (`invalid_request`). An explicit empty array is also rejected.
+   */
+  scopeIds?: readonly string[] | "*";
   query: string;
   k?: number;
   maxTokens?: number;
@@ -689,6 +714,12 @@ export interface RecallStats {
   router?: RecallRouterStats;
   /** Wave 28 traversal-policy telemetry, when bounded traversal ran. */
   traversal?: RecallTraversalStats;
+  /** Ordered scope ids searched on a multi-scope recall. */
+  scopesQueried?: string[];
+  /** Total candidate scopes screened when pre-screening narrowed a large scope set. */
+  scopesScreened?: number;
+  /** Globally comparable scoring regime used to merge cross-scope hits. */
+  crossScopeScoring?: "reranker" | "dense_bm25" | "bm25_score";
 }
 
 export interface RecallResponse {
@@ -704,6 +735,10 @@ export interface RecallResponse {
    * `"below_min_relevance"`), so callers never have to parse prose.
    */
   abstentionReason?: string;
+  /** Present on multi-scope recall (and optional on single-scope): ordered scopes searched. */
+  scopesQueried?: string[];
+  /** Distinct scopes contributing to `items`, ordered by count desc then scopeId asc. */
+  scopeFacets?: ScopeFacet[];
 }
 
 export interface ForgetInput {
@@ -954,6 +989,8 @@ export interface EntityLookupEvidence {
 
 export interface EntityLookupMatch {
   id: string;
+  /** Scope that owns this match on a multi-scope lookup. */
+  scopeId?: string;
   name: string;
   normalizedName: string;
   kind?: string;
@@ -969,12 +1006,16 @@ export interface EntityLookupMatch {
 
 export interface EntityLookupResult {
   scopeId: string;
+  /** Ordered scope ids searched on a multi-scope entity lookup. */
+  scopesQueried?: string[];
   query: string;
   matches: EntityLookupMatch[];
 }
 
 export interface CommunitySearchHit {
   id: string;
+  /** Scope that owns this community hit on a multi-scope search. */
+  scopeId?: string;
   label: string;
   size: number;
   cohesion: number;
@@ -987,6 +1028,8 @@ export interface CommunitySearchHit {
 
 export interface CommunitySearchResult {
   scopeId: string;
+  /** Ordered scope ids searched on a multi-scope community search. */
+  scopesQueried?: string[];
   query: string;
   totalCommunities: number;
   matches: CommunitySearchHit[];

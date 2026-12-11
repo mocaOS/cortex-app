@@ -20,6 +20,13 @@ import {
 } from "./crypto.ts";
 import { beliefFtsText, ZERO_HASH, WriteGateway } from "./gateway.ts";
 import {
+  computeScopeFacets,
+  recallAcrossScopes,
+  resolveCoreRecallScopes,
+  type MultiScopeRecallAdapter,
+  type MultiScopeScopeSignal,
+} from "./multi-scope.ts";
+import {
   extractAutoEntities,
   isContractionAutoEntity,
   normalizeAutoEntityName,
@@ -216,6 +223,7 @@ import type { Reranker } from "./reranker.ts";
 import { openDatabase, type DatabaseHandle } from "./sqlite.ts";
 import { InMemoryVectorIndex } from "./vector-index.ts";
 import {
+  ALL_SCOPES_WILDCARD,
   CortexError,
   integrityRank,
   lowestIntegrity,
@@ -3037,6 +3045,12 @@ export class CortexEngine {
   createScope(input: CreateScopeInput, signer?: PrincipalKeypair): ScopeRecord {
     if (!input.name || input.name.trim().length === 0) {
       throw new CortexError("scope.invalid_name", "scope name is required");
+    }
+    if (input.id === ALL_SCOPES_WILDCARD) {
+      throw new CortexError(
+        "scope.invalid_name",
+        '"*" is reserved as the all-scopes read wildcard',
+      );
     }
     if (signer) this.requirePrincipal(signer);
     const kind = input.kind ?? "private";
@@ -9843,6 +9857,244 @@ export class CortexEngine {
   }
 
   /**
+   * Multi-scope read entry (`cortex/multi-scope@1` §3.2).
+   *
+   * Scope resolution (R1) happens here, once:
+   *
+   *  - a plain concrete `scopeId` runs the exact pre-multi-scope pipeline,
+   *    byte-identical (no multi-scope projections attached);
+   *  - an explicit multi-scope request that resolves to one scope runs that
+   *    same pipeline and only *attaches* `scopesQueried` / `scopeFacets`;
+   *  - everything else federates through {@link recallAcrossScopes}.
+   */
+  async recall(request: RecallRequest): Promise<RecallResponse> {
+    const resolved = resolveCoreRecallScopes(
+      () => this.listScopes().map((scope) => scope.id),
+      (scopeId) => this.writeGateway.getScope(scopeId) !== undefined,
+      request,
+    );
+    if (resolved.scopeIds.length === 0) {
+      return recallAcrossScopes(this.multiScopeRecallAdapter(), request, []);
+    }
+    const single = resolved.scopeIds[0] as string;
+    if (resolved.scopeIds.length === 1 && !resolved.wasMultiRequest) {
+      return this.recallSingleScope({ ...request, scopeId: single });
+    }
+    if (resolved.scopeIds.length === 1) {
+      const response = await this.recallSingleScope({ ...request, scopeId: single });
+      return {
+        ...response,
+        scopesQueried: [single],
+        scopeFacets: computeScopeFacets(response.items),
+        stats: { ...response.stats, scopesQueried: [single] },
+      };
+    }
+    return recallAcrossScopes(this.multiScopeRecallAdapter(), request, resolved.scopeIds);
+  }
+
+  /** The impure edges of the federated multi-scope recall, backed by this engine. */
+  private multiScopeRecallAdapter(): MultiScopeRecallAdapter {
+    return {
+      recallSingleScope: (request) => this.recallSingleScope(request),
+      hasReranker: () => Boolean(this.reranker),
+      isCalibratedEmbedder: () => this.embedder.minCosine !== undefined,
+      embedQueryVector: async (query) => {
+        try {
+          return this.embedder.embedQuery
+            ? await this.embedder.embedQuery(query)
+            : await this.embedder.embed(query);
+        } catch {
+          return undefined;
+        }
+      },
+      prescreenScopes: async (scopeIds, query, queryVector) =>
+        this.prescreenRecallScopes(scopeIds, query, queryVector),
+      rerankCandidates: (query, items) => this.rerankMultiScopeCandidates(query, items),
+      lexicalScores: async (query, items) => this.multiScopeLexicalScores(query, items),
+      denseScores: async (items, queryVector) => this.multiScopeDenseScores(items, queryVector),
+      now: () => this.now(),
+    };
+  }
+
+  /**
+   * §3.2 step 2 — bounded zero-LLM scope probe.
+   *
+   * One FTS5 match over both lexical tables (`scope_id IN (...), LIMIT 120`)
+   * plus one `top-3` vector probe per scope using the single query vector. No
+   * model call, no per-scope pipeline run.
+   */
+  private prescreenRecallScopes(
+    scopeIds: readonly string[],
+    query: string,
+    queryVector: Float32Array | undefined,
+  ): MultiScopeScopeSignal[] {
+    const signals = new Map<string, MultiScopeScopeSignal>();
+    for (const scopeId of scopeIds) {
+      signals.set(scopeId, { scopeId, lexical: 0, dense: 0, nonEmpty: false });
+    }
+    const ids = [...scopeIds];
+    if (ids.length === 0) return [];
+
+    const expression = ftsExpression(normalizeQueryTokens(query));
+    if (expression.length > 0) {
+      for (let offset = 0; offset < ids.length; offset += 100) {
+        const chunk = ids.slice(offset, offset + 100);
+        const placeholders = chunk.map(() => "?").join(",");
+        for (const table of ["evidence_fts", "belief_fts"] as const) {
+          try {
+            const rows = this.writeGateway.all<{ scope_id: string; rank: number }>(
+              `SELECT scope_id, bm25(${table}, 0.0, 0.0, 1.0) AS rank FROM ${table}
+                WHERE ${table} MATCH ? AND scope_id IN (${placeholders})
+                ORDER BY rank LIMIT 120`,
+              [expression, ...chunk],
+            );
+            for (const row of rows) {
+              const signal = signals.get(row.scope_id);
+              if (!signal) continue;
+              const raw = Math.max(0, -row.rank);
+              const normalized = raw / (raw + 2.5);
+              if (normalized > signal.lexical) signal.lexical = normalized;
+            }
+          } catch {
+            // A malformed expression contributes no lexical signal.
+          }
+        }
+      }
+    }
+
+    if (queryVector !== undefined) {
+      for (const scopeId of ids) {
+        try {
+          const result = this.vectorIndex.search({
+            scopeId,
+            embedderId: this.embedder.id,
+            dim: this.embedder.dim,
+            vector: queryVector,
+            topK: 3,
+          });
+          const best = result.hits.reduce(
+            (top, hit) => (Number.isFinite(hit.score) && hit.score > top ? hit.score : top),
+            0,
+          );
+          const signal = signals.get(scopeId);
+          if (signal && best > signal.dense) signal.dense = Math.min(1, Math.max(0, best));
+        } catch {
+          // No partition (or a missing dim): dense signal stays 0.
+        }
+      }
+    }
+
+    try {
+      for (let offset = 0; offset < ids.length; offset += 100) {
+        const chunk = ids.slice(offset, offset + 100);
+        const placeholders = chunk.map(() => "?").join(",");
+        for (const table of ["evidence", "beliefs"] as const) {
+          const rows = this.writeGateway.all<{ scope_id: string; n: number }>(
+            `SELECT scope_id, COUNT(*) AS n FROM ${table}
+              WHERE scope_id IN (${placeholders})
+              GROUP BY scope_id`,
+            [...chunk],
+          );
+          for (const row of rows) {
+            const signal = signals.get(row.scope_id);
+            if (signal && Number(row.n) > 0) signal.nonEmpty = true;
+          }
+        }
+      }
+    } catch {
+      // Presence is only a fallback for an all-zero probe.
+    }
+
+    return ids.map(
+      (scopeId) =>
+        signals.get(scopeId) ?? { scopeId, lexical: 0, dense: 0, nonEmpty: false },
+    );
+  }
+
+  /** One bounded FTS5 BM25 lookup per candidate pool, normalized to `[0, 1]`. */
+  private multiScopeLexicalScores(
+    query: string,
+    items: readonly RecallItem[],
+  ): Map<string, number> {
+    const scores = new Map<string, number>();
+    const expression = ftsExpression(normalizeQueryTokens(query));
+    if (expression.length === 0 || items.length === 0) return scores;
+    const idsByType = new Map<"evidence" | "belief", string[]>();
+    for (const item of items) {
+      const bucket = idsByType.get(item.type) ?? [];
+      bucket.push(item.id);
+      idsByType.set(item.type, bucket);
+    }
+    for (const [type, ids] of idsByType) {
+      const table = type === "evidence" ? "evidence_fts" : "belief_fts";
+      for (let offset = 0; offset < ids.length; offset += 100) {
+        const chunk = ids.slice(offset, offset + 100);
+        const placeholders = chunk.map(() => "?").join(",");
+        try {
+          const rows = this.writeGateway.all<{ id: string; rank: number }>(
+            `SELECT id, bm25(${table}, 0.0, 0.0, 1.0) AS rank FROM ${table}
+              WHERE ${table} MATCH ? AND id IN (${placeholders})`,
+            [expression, ...chunk],
+          );
+          for (const row of rows) {
+            const raw = Math.max(0, -row.rank);
+            const normalized = raw / (raw + 2.5);
+            const key = `${type}:${row.id}`;
+            if (normalized > (scores.get(key) ?? 0)) scores.set(key, normalized);
+          }
+        } catch {
+          // No FTS row for this pool: lexical signal stays 0.
+        }
+      }
+    }
+    return scores;
+  }
+
+  /** Exact raw cosine against the stored vectors for the engine embedder. */
+  private multiScopeDenseScores(
+    items: readonly RecallItem[],
+    queryVector: Float32Array | undefined,
+  ): Map<string, number> {
+    const scores = new Map<string, number>();
+    if (queryVector === undefined || items.length === 0) return scores;
+    const ids = items.map((item) => item.id);
+    for (let offset = 0; offset < ids.length; offset += 100) {
+      const chunk = ids.slice(offset, offset + 100);
+      const placeholders = chunk.map(() => "?").join(",");
+      try {
+        const rows = this.writeGateway.all<{
+          owner_id: string;
+          owner_type: "evidence" | "belief";
+          float: Uint8Array;
+        }>(
+          `SELECT owner_id, owner_type, float FROM vectors
+            WHERE embedder_id = ? AND owner_id IN (${placeholders})`,
+          [this.embedder.id, ...chunk],
+        );
+        for (const row of rows) {
+          const vector = bytesToFloat32(row.float);
+          if (vector.length !== queryVector.length) continue;
+          scores.set(`${row.owner_type}:${row.owner_id}`, cosineFloat32(queryVector, vector));
+        }
+      } catch {
+        // No stored vectors: dense signal stays 0.
+      }
+    }
+    return scores;
+  }
+
+  /** Exactly one cross-encoder pass over the merged, scope-diverse window. */
+  private async rerankMultiScopeCandidates(
+    query: string,
+    items: readonly RecallItem[],
+  ): Promise<Array<{ index: number; score: number }>> {
+    if (!this.reranker || items.length === 0) return [];
+    const documents = items.map((item) => item.content ?? "");
+    // Raw, unbounded scores: `recallAcrossScopes` normalizes them monotonically.
+    return this.reranker.rerank(query, documents);
+  }
+
+  /**
    * Wave 28 recall orchestration: the L5 zero-oracle confidence router over the
    * Tier A/B/C fast pipeline and the escalated Tier D pass.
    *
@@ -9857,8 +10109,13 @@ export class CortexEngine {
    *    (`routed_fast`) or a bounded MOSAIC policy + Heavy Mode escalation;
    *  - `ablation.confidenceRouter === false` → the escalated pass runs
    *    unconditionally (the `--ablate L5` switch).
+   *
+   * Multi-scope recall calls this exactly as pre-multi-scope Cortex did, one
+   * concrete scope at a time, so the pipeline stays byte-identical.
    */
-  async recall(request: RecallRequest): Promise<RecallResponse> {
+  private async recallSingleScope(
+    request: RecallRequest & { scopeId: string },
+  ): Promise<RecallResponse> {
     const ablation = request.ablation ?? {};
     const tierDRequested = Boolean(this.queryDecomposer && request.useDecomposer === true);
     /**
@@ -10216,7 +10473,7 @@ export class CortexEngine {
    * counted before the `await`, so a throwing verifier is still a paid call).
    */
   private async applyClaimVerificationToFastResult(
-    request: RecallRequest,
+    request: RecallRequest & { scopeId: string },
     fast: RecallPipelineResult,
     assessmentConfidence: number,
     effectiveTau: number,
@@ -10387,7 +10644,7 @@ export class CortexEngine {
 
   /** Persists one `traversal_traces` row for an opted-in recall (fail-open). */
   private recordRecallTrace(
-    request: RecallRequest,
+    request: RecallRequest & { scopeId: string },
     trace: {
       confidence: number;
       tau: number;
@@ -10861,7 +11118,7 @@ export class CortexEngine {
   }
 
   private async recallPipeline(
-    request: RecallRequest,
+    request: RecallRequest & { scopeId: string },
     pipeline: RecallPipelineOptions,
   ): Promise<RecallPipelineResult> {
 
