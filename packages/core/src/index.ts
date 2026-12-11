@@ -228,6 +228,12 @@ export {
   type SentenceMention,
 } from "./mention-activation.ts";
 export {
+  COHERENT_BRIDGE_MIN_TOTAL_WEIGHT,
+  completeCoherentSubgraphWindow,
+  DEFAULT_COHERENT_MAX_SWAPS,
+  DEFAULT_COHERENT_MIN_FRAGMENTATION,
+  DEFAULT_COHERENT_MIN_TAIL_SCORE_RATIO,
+  DEFAULT_COHERENT_MIN_TAIL_WEIGHT,
   DEFAULT_FLOW_ALPHA,
   DEFAULT_FLOW_THETA,
   DEFAULT_MAX_BRIDGES,
@@ -240,6 +246,9 @@ export {
   partitionSlotsByPathEndpoint,
   proposeFragmentationRepair,
   type AdjacencyNeighbor,
+  type CoherentSubgraphTailCandidate,
+  type CoherentSubgraphWindowOptions,
+  type CoherentSubgraphWindowResult,
   type CommonNeighborBridge,
   type CommonNeighborBridgeOptions,
   type FlowEdge,

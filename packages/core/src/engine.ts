@@ -154,9 +154,12 @@ import {
 import { blendQueryCentroid } from "./dense-prf.ts";
 import { activateMentionBridges } from "./mention-activation.ts";
 import {
+  completeCoherentSubgraphWindow,
+  DEFAULT_COHERENT_MIN_FRAGMENTATION,
+  DEFAULT_COHERENT_MIN_TAIL_SCORE_RATIO,
+  DEFAULT_COHERENT_MIN_TAIL_WEIGHT,
   enumerateFlowPaths,
   findCommonNeighborBridges,
-  proposeFragmentationRepair,
   type AdjacencyNeighbor,
 } from "./path-flow.ts";
 import { groundBridgeNames } from "./bridge-grounding.ts";
@@ -562,13 +565,22 @@ const RRF_WEIGHT_DENSE_PRF = 0.3;
  * Tiers A and B run without a calibrated dense embedder (`minCosine ===
  * undefined`), so a German query over an English passage collapses to near-zero
  * lexical recall. The zero-model cognate/anchor scan is a *peer* lexical arm
- * there: `1.2` sits between the plain FTS leg (`2`) and the supporting
- * expansion legs (`0.2`–`0.35`), so a DE↔EN cognate hit enters the fused pool
- * (and the Tier A/B reranker) without outvoting an exact lexical head. On Tier
- * C/D (`minCosine !== undefined`) the leg never runs, so the D/C ratio is
- * structurally untouched.
+ * there: `1.4` (Wave 38-1, raised from `1.2`) sits between the plain FTS leg
+ * (`2`) and the supporting expansion legs (`0.2`–`0.35`), so a DE↔EN cognate
+ * hit enters the fused pool (and the Tier A/B reranker shortlist) without
+ * outvoting an exact lexical head. On Tier C/D (`minCosine !== undefined`) the
+ * leg never runs, so the D/C ratio is structurally untouched.
  */
-const RRF_WEIGHT_BILINGUAL = 1.2;
+const RRF_WEIGHT_BILINGUAL = 1.4;
+/**
+ * Wave 38-1: the weight the cognate arm keeps when the lexical head already
+ * covers the query (`>= 0.5` of its content tokens).
+ *
+ * A starved-but-covered English lexical pass gets nothing from a cognate scan,
+ * so the arm keeps the historical `1.2` there; only the genuinely cross-lingual
+ * case spends the raised `1.4`.
+ */
+const RRF_WEIGHT_BILINGUAL_LEXICAL_HEAD = 1.2;
 /**
  * Wave 36D-1: residual-hop / one-step shared-entity propagation leg.
  *
@@ -588,6 +600,20 @@ const MAX_BILINGUAL_SCAN_EVIDENCE = 2_000;
  */
 const BILINGUAL_TRIGGER_MIN_FTS = 3;
 const BILINGUAL_TRIGGER_MAX_HEAD_COVERAGE = 0.5;
+/**
+ * Wave 38-1: Tier A (`cpu` reranker, uncalibrated embedder) bilingual blend.
+ *
+ * The English-trained CPU cross-feature reranker cannot read a German question
+ * against an English passage, so it demoted a cognate gold hit from rank 1 to
+ * ranks 4–8 on the live Tier A set. When the query's own lexical overlap with
+ * the head is low (`< 0.25`), a cognate candidate's ordering score becomes
+ * `0.55 * bilingualScore + 0.45 * cpuRerankScore` — the cognate arm keeps the
+ * majority share because it is the only arm that actually reads the language
+ * pair. Zero effect on Tier C/D (`minCosine !== undefined`) and zero effect on
+ * the fused RRF score the relevance floor reads.
+ */
+const TIER_A_BILINGUAL_MAX_HEAD_OVERLAP = 0.25;
+const TIER_A_BILINGUAL_BLEND_SHARE = 0.55;
 /**
  * Wave 36D-1: bounded residual-hop registration.
  *
@@ -629,15 +655,13 @@ const PATH_FLOW_MAX_PATHS = 12;
  * `auto:<normalized_name>` while `relations` / `entities` use `ent_*`, so the
  * seed resolution bridges the two id spaces by `entities.normalized_name`
  * (bounded to 64 names) and by the typed relations whose provenance names a
- * seed passage. A promoted path passage keeps its `chainedHits` slot (capped at
- * eight unseen visible passages) but only stamps a hop layer when the flow is
- * non-trivial (`>= 0.08`) *and* the path is a genuine multi-hop chain
- * (`hops >= 2`) — a noisy hub passage never claims a deep slot.
+ * seed passage. A promoted path passage joins `chainedHits` (capped at eight
+ * unseen visible passages) so the GPU cross-encoder reads it — and it never
+ * stamps a hop layer: Wave 38-1 removed the Wave 37-2 stamping after the live
+ * ablation showed it hijacking `reserveHopLayerSlots` (`multihop -6.2 pp`).
  */
 const PATH_FLOW_NAME_BRIDGE_LIMIT = 64;
 const PATH_FLOW_CHAINED_PROMOTION_LIMIT = 8;
-const PATH_FLOW_HOP_LAYER_MIN_FLOW = 0.08;
-const PATH_FLOW_HOP_LAYER_MIN_HOPS = 2;
 /** Wave 35B-1: typed predicates that carry no bridge information. */
 const PATH_FLOW_SKIP_PREDICATES = ["co_occurs", "CO_OCCURS", ""] as const;
 /**
@@ -645,8 +669,15 @@ const PATH_FLOW_SKIP_PREDICATES = ["co_occurs", "CO_OCCURS", ""] as const;
  * from at most twelve seed passages, one bounded typed-relation scan (`LIMIT
  * 1200`) and one bounded rare-mention scan (`LIMIT 600`). The hub ceilings —
  * `8` co-claiming passages for a relation entity, `4` for its 1-hop neighbour
- * and `2..6` documents for a rare mention — are what keep `"United States"`
+ * and the adaptive rare-mention ceiling — are what keep `"United States"`
  * (`df = 91`) or `"the"` from bridging every document in the scope.
+ *
+ * Wave 38-1 makes the rare-entity ceiling *adaptive* to the visible scope
+ * (`min(14, max(6, ceil(0.032 * |visible|)))`): a 45-document scope keeps the
+ * historical `6`, while a 1 200-document scope admits `df <= 14` (the corpus
+ * IDF of a genuinely rare entity scales with the corpus). The typed-relation
+ * hub ceiling is `max(8, adaptiveMaxDf)`, so it only widens where the mention
+ * ceiling widened.
  */
 const BRIDGE_ADJACENCY_SEED_LIMIT = 12;
 const BRIDGE_RELATION_SCAN_LIMIT = 1200;
@@ -656,9 +687,19 @@ const BRIDGE_MENTION_CANDIDATE_LIMIT = 64;
 const BRIDGE_MENTION_SCAN_LIMIT = 600;
 const BRIDGE_MENTION_DF_MIN = 2;
 const BRIDGE_MENTION_DF_MAX = 6;
+/** Wave 38-1: hard ceiling of the adaptive rare-entity `df` bound. */
+const BRIDGE_MENTION_ADAPTIVE_DF_MAX = 14;
 const BRIDGE_MENTION_MIN_LENGTH = 4;
 const BRIDGE_PRE_RERANK_MAX = 6;
-const BRIDGE_RARE_SINGLE_ANCHOR_MAX = 4;
+const BRIDGE_RARE_SINGLE_ANCHOR_MAX = 8;
+/** Wave 38-1: seeds the pre-rerank bridge adjacency may be built from. */
+const BRIDGE_PRE_RERANK_SEED_LIMIT = 10;
+/**
+ * Wave 38-1 (Wave 37-2 reviewer finding #3): the fast-pass `R_G` reading reads
+ * the scope's evidence id/integrity view in one deterministically ordered,
+ * capped scan instead of an unbounded `WHERE scope_id = ?` load.
+ */
+const FAST_SET_RISK_VISIBILITY_LIMIT = 5_000;
 /**
  * Minimum undirected weight a single-anchor bridge needs to be pushed into the
  * chain pre-rerank. The scaled weights are `1.0 / log2(df + 1)` (relation
@@ -667,16 +708,18 @@ const BRIDGE_RARE_SINGLE_ANCHOR_MAX = 4;
  * `df = 12` hub (`0.24`).
  */
 const BRIDGE_RARE_MIN_WEIGHT = 0.42;
-/** Place B precision floor for a common neighbor outside the candidate list. */
-const BRIDGE_REPAIR_MIN_TOTAL_WEIGHT = 0.7;
 /**
  * Wave 35B-2: the common-neighbor / `R_G` gap closer reads the undirected
  * evidence adjacency of the top-5 from `evidence_links` (trusted kinds) plus
- * typed-relation co-evidence, and repairs only when the set is genuinely
- * fragmented (`>= 0.65`).
+ * typed-relation co-evidence. Wave 38-1: the window now runs
+ * `completeCoherentSubgraphWindow`, whose common-neighbor pass uses the lower
+ * `DEFAULT_COHERENT_MIN_FRAGMENTATION` (`0.25`) floor; the `0.65` reference
+ * reading of a fully disconnected five-slot window therefore lives in
+ * `path-flow.ts` alongside it.
  */
-const FRAGMENTATION_REPAIR_MIN = 0.65;
 const FRAGMENTATION_REPAIR_TOP = 5;
+/** Wave 38-1: the completion reads the chain tail at ranks `#6..#10`. */
+const FRAGMENTATION_REPAIR_TAIL = 10;
 const EVIDENCE_ADJACENCY_LIMIT = 80;
 /** Wave 35B-3: GBR grounding band and bounds. */
 const GBR_MIN_DOC_FREQ = 1;
@@ -1424,13 +1467,18 @@ const SUB_QUERY_SYNTHESIS_VETTING_WINDOW = 16;
  * question; on a calibrated embedder a passage the dense leg scored far below
  * the head is not a facet, however "fresh" its own facet looks. Without this
  * the Novel/Significant gain neighbours and the community heads can pull a
- * cross-domain passage into slots #2–#8 of a synthesis answer. The pool falls
- * back to the relevance-vetted set when fewer than `min(k, 4)` passages clear
- * the bar, so a genuinely orthogonal multi-hop facet is never lost.
+ * cross-domain passage into slots #2–#8 of a synthesis answer.
+ *
+ * Wave 38-1: the acceptance floor is `min(k, 2)` (two passages the whole
+ * question can read are enough to establish the pool's topic), and a pool that
+ * clears it is then backfilled to `k` strictly in descending
+ * `exactFullQueryCosine` order. The old `min(k, 4)` floor silently kept the
+ * *unvetted* pool — including the `0.25`-cosine off-domain fallback — whenever
+ * only two or three passages cleared the bar.
  */
 const SUB_QUERY_SYNTHESIS_FACET_DENSE_FLOOR = 0.48;
 const SUB_QUERY_SYNTHESIS_FACET_DENSE_SHARE = 0.7;
-const SUB_QUERY_SYNTHESIS_FACET_MIN_POOL = 4;
+const SUB_QUERY_SYNTHESIS_FACET_MIN_POOL = 2;
 
 /**
  * Rerank window fairness: beliefs may fill at most this many of the
@@ -8030,6 +8078,13 @@ export class CortexEngine {
          * graph is exactly the one Tier C builds.
          */
         fastEvidenceOnly?: boolean;
+        /**
+         * Wave 38-1: relevance gate for an SG²RAG complement neighbour that is
+         * not already in the graph. A `Novel` gain edge is a *low-cosine*
+         * pairing by definition, so on a calibrated embedder the neighbour is
+         * only admitted when the whole question can actually read it.
+         */
+        gainNeighbourVetted?: (evidenceId: string) => boolean;
       };
     } = {},
   ): {
@@ -8774,6 +8829,15 @@ export class CortexEngine {
             if (!srcRow || !dstRow) continue;
             if (srcRow.content_hash !== row.src_content_hash) continue;
             if (dstRow.content_hash !== row.dst_content_hash) continue;
+            // Wave 38-1: a complement endpoint that is not already in the graph
+            // must pass the caller's full-query relevance gate, so an
+            // off-domain `Novel` neighbour cannot ride the gain label into a
+            // synthesis window.
+            const gate = wave27.wave28?.gainNeighbourVetted;
+            if (gate !== undefined) {
+              if (!nodes.has(row.src_evidence_id) && !gate(row.src_evidence_id)) continue;
+              if (!nodes.has(row.dst_evidence_id) && !gate(row.dst_evidence_id)) continue;
+            }
             if (!addItem(row.src_evidence_id, "evidence")) continue;
             if (!addItem(row.dst_evidence_id, "evidence")) continue;
             addEdge(
@@ -9303,11 +9367,20 @@ export class CortexEngine {
     // every passage looks relevant on its own. Reading the fast pass's own
     // top-5 inside the typed evidence graph is label-free and costs one bounded
     // link query, and the router uses it as a "never route this fast" signal.
+    //
+    // Wave 38-1 gate: only a *multi-hop chain* may escalate on `R_G`. The live
+    // Wave 37 ablation proved the reading over-escalated clean synthesis
+    // questions (`--ablate setRisk` lifted `crossdoc 0.852 -> 0.874`, `+2.2 pp`),
+    // so a comparative / simple / global shape never escalates on it.
     let fastSetFragmentation: number | undefined;
-    if (
-      ablation.setRisk !== false &&
-      fast.telemetry.decomposition.kind !== "simple"
-    ) {
+    // A `conjunction_multihop` decomposition does not exist in this code
+    // revision yet; the string form keeps a future kind on the chain side of the
+    // gate instead of silently reverting to "every non-simple shape".
+    const fastDecompositionKind = String(fast.telemetry.decomposition.kind);
+    const fastSetRiskChainShape =
+      fastDecompositionKind === "nested_multihop" ||
+      fastDecompositionKind === "conjunction_multihop";
+    if (ablation.setRisk !== false && fastSetRiskChainShape) {
       try {
         const topIds = fast.response.items
           .filter((item) => item.type === "evidence")
@@ -9319,12 +9392,32 @@ export class CortexEngine {
           // instead of the single-row provenance loop that never produced a
           // cross-document edge. Visibility is the scope's id/integrity view,
           // so `untrusted_external` evidence still never connects the set.
+          //
+          // Wave 38-1 bound (Wave 37-2 reviewer finding #3): the visibility map
+          // is read in two bounded queries — the seeds by id, then one
+          // deterministically ordered scan capped at
+          // `FAST_SET_RISK_VISIBILITY_LIMIT` rows — never an unbounded
+          // `WHERE scope_id = ?` load of the whole scope.
           const bridgeVisibility = new Map<string, { integrity: string }>();
+          const seedPlaceholders = topIds.map(() => "?").join(",");
           for (const row of this.writeGateway.all<{ id: string; integrity: string }>(
-            `SELECT id, integrity FROM evidence WHERE scope_id = ?`,
-            [request.scopeId],
+            `SELECT id, integrity FROM evidence
+              WHERE scope_id = ? AND id IN (${seedPlaceholders})
+              ORDER BY id ASC`,
+            [request.scopeId, ...topIds],
           )) {
             bridgeVisibility.set(row.id, { integrity: row.integrity });
+          }
+          for (const row of this.writeGateway.all<{ id: string; integrity: string }>(
+            `SELECT id, integrity FROM evidence
+              WHERE scope_id = ?
+              ORDER BY id ASC
+              LIMIT ${FAST_SET_RISK_VISIBILITY_LIMIT}`,
+            [request.scopeId],
+          )) {
+            if (!bridgeVisibility.has(row.id)) {
+              bridgeVisibility.set(row.id, { integrity: row.integrity });
+            }
           }
           const adjacency = this.buildCrossDocBridgeAdjacency(
             request.scopeId,
@@ -9542,16 +9635,18 @@ export class CortexEngine {
    *  1. trusted `evidence_links` (`relation_grounded`, `claim_algebra`,
    *     `join_key`, `endpoint_alignment`),
    *  2. typed-relation entity bridges: an entity whose provenance names
-   *     `2..8` visible trusted passages connects those passages, and its 1-hop
-   *     relation neighbor `e2` (`1..4` passages) connects the seed-side
-   *     passages to `e2`'s — weight `1.0 / log2(df + 1)` and
-   *     `0.85 / log2(df2 + 1)`,
+   *     `2..max(8, adaptiveMaxDf)` visible trusted passages connects those
+   *     passages, and its 1-hop relation neighbor `e2` (`1..4` passages)
+   *     connects the seed-side passages to `e2`'s — weight `1.0 / log2(df + 1)`
+   *     and `0.85 / log2(df2 + 1)`,
    *  3. rare `primary` / `explicit` mentions: a non-stopword surface carried by
-   *     `2..6` visible trusted passages connects them at
+   *     `2..adaptiveMaxDf` visible trusted passages connects them at
    *     `0.9 / log2(df + 1)`.
    *
-   * The hub ceilings (`8`, `4`, `2..6`) are what reject `"United States"`
-   * (`df = 91`) and `"India"` (`df = 46`) while admitting
+   * `adaptiveMaxDf = min(14, max(6, ceil(0.032 * |visible|)))` (Wave 38-1): the
+   * historical `6` for a compact scope, `14` for a large one, so a `df` bound
+   * stays a *relative* rarity test. The hub ceilings are what reject
+   * `"United States"` (`df = 91`) and `"India"` (`df = 46`) while admitting
    * `"Montmorency County"` (`df = 2`). Everything is SQLite, strictly
    * `scope_id = ?`, deterministically ordered, bounded and zero-LLM; I11-safe
    * because `untrusted_external` evidence is never added to the map.
@@ -9574,6 +9669,21 @@ export class CortexEngine {
     }
     if (seeds.length === 0) return adjacency;
     const seedSet = new Set(seeds);
+    /**
+     * Adaptive rare-entity ceiling (Wave 38-1).
+     *
+     * `df` is only meaningful relative to the corpus: `df = 6` is a hub in a
+     * 40-document scope and a genuinely rare entity in a 1 200-document one.
+     * `0.032` of the visible evidence, floored at the historical `6` and
+     * capped at `14`, keeps the rejection of `"United States"` (`df = 91`) and
+     * `"India"` (`df = 46`) intact while admitting the rare entities a large
+     * scope actually carries.
+     */
+    const adaptiveMaxDf = Math.min(
+      BRIDGE_MENTION_ADAPTIVE_DF_MAX,
+      Math.max(BRIDGE_MENTION_DF_MAX, Math.ceil(0.032 * Math.max(1, evidenceVisible.size))),
+    );
+    const hubDfCeiling = Math.max(BRIDGE_HUB_DF_CEILING, adaptiveMaxDf);
     const trustedVisible = (id: string): boolean => {
       const row = evidenceVisible.get(id);
       return row !== undefined && row.integrity !== "untrusted_external";
@@ -9684,7 +9794,7 @@ export class CortexEngine {
     for (const [entityId, evidenceIds] of entityToEvidence) {
       if (!touchesSeed(evidenceIds)) continue;
       const df = evidenceIds.size;
-      if (df < 2 || df > BRIDGE_HUB_DF_CEILING) continue;
+      if (df < 2 || df > hubDfCeiling) continue;
       const weight = 1 / Math.log2(df + 1);
       const ordered = sortedIds(evidenceIds);
       for (const left of ordered) {
@@ -9757,16 +9867,16 @@ export class CortexEngine {
           const evidenceId = String(row.evidence_id ?? "").trim();
           if (!trustedVisible(evidenceId)) continue;
           const set = evidenceByEntityId.get(row.entity_id) ?? new Set<string>();
-          // `BRIDGE_MENTION_DF_MAX + 1` documents already prove a hub, so the
+          // `adaptiveMaxDf + 1` documents already prove a hub, so the
           // per-entity accumulation is capped rather than corpus-sized.
-          if (set.size <= BRIDGE_MENTION_DF_MAX) set.add(evidenceId);
+          if (set.size <= adaptiveMaxDf) set.add(evidenceId);
           evidenceByEntityId.set(row.entity_id, set);
         }
       }
       for (const [entityId, evidenceIds] of evidenceByEntityId) {
         if (!touchesSeed(evidenceIds)) continue;
         const df = evidenceIds.size;
-        if (df < BRIDGE_MENTION_DF_MIN || df > BRIDGE_MENTION_DF_MAX) continue;
+        if (df < BRIDGE_MENTION_DF_MIN || df > adaptiveMaxDf) continue;
         const weight = 0.9 / Math.log2(df + 1);
         const ordered = sortedIds(evidenceIds);
         for (const left of ordered) {
@@ -10692,6 +10802,15 @@ export class CortexEngine {
     // Global/aggregation questions are answered from community summaries (the
     // high-level half of LightRAG), whereas local point-lookup questions rely
     // on direct passages, triples and entities without community noise.
+    //
+    // Wave 38-1 precision gate: the community index is a *synthesis* leg. The
+    // live Wave 37 ablation proved every non-synthesis route it touched lost
+    // precision — `multihop 0.538 -> 0.596` (`+5.8 pp`), `graphrag_governance
+    // 0.936 -> 0.969` (100 % themeCoverage8) and `crossdoc 0.852 -> 0.865` when
+    // the leg was switched off entirely. `this.isGlobalQuery(query)` alone used
+    // to leak community hits into a `deep_mediated` chain and into Tier C, so
+    // the leg now demands all three: an escalated pass, a policy that asked for
+    // the community index, *and* the `global_synthesis` profile.
     let communitiesMatched = 0;
     const communityEvidenceHits: Array<{ id: string; type: "evidence"; score: number }> = [];
     const communityEnabled =
@@ -10700,7 +10819,8 @@ export class CortexEngine {
       !fastEvidenceOnly &&
       ablation.communityIndex !== false &&
       hasSignal &&
-      (this.isGlobalQuery(query) || communityEnabled)
+      communityEnabled &&
+      pipeline.policy?.profile === "global_synthesis"
     ) {
       try {
         const communityHits = searchCommunityIndex(this.db, {
@@ -10710,12 +10830,28 @@ export class CortexEngine {
           ...(queryVector
             ? { embedderId: this.embedder.id, queryVector }
             : {}),
-          topK: 8,
-          minCosine: Math.max(0.38, vectorMinCosine - 0.1),
+          // Four clusters / six lifted passages: a wide community net is what
+          // pulled the third and fourth cluster chunk of one theme into a
+          // five-slot window.
+          topK: 4,
+          minCosine: Math.max(0.54, vectorMinCosine),
         });
         communitiesMatched = communityHits.length;
-        for (const lift of liftCommunityEvidenceRoundRobin(communityHits, { maxEvidence: 12 })) {
+        const top1CommunityDense = vectorEvidenceHits[0]?.score ?? 0;
+        // On a calibrated embedder every lifted passage is re-read against the
+        // *whole* question, so an off-domain community member (a neighbouring
+        // community's summary chunk) can never enter the top-8 on summary
+        // similarity alone.
+        const communityDenseFloor =
+          this.embedder.minCosine !== undefined
+            ? Math.max(0.46, top1CommunityDense * 0.68)
+            : 0;
+        for (const lift of liftCommunityEvidenceRoundRobin(communityHits, { maxEvidence: 6 })) {
           if (!visibleEvidenceIds.has(lift.evidenceId)) continue;
+          if (this.embedder.minCosine !== undefined) {
+            const cosine = exactFullQueryCosine(lift.evidenceId);
+            if (cosine === undefined || cosine < communityDenseFloor) continue;
+          }
           communityEvidenceHits.push({
             id: lift.evidenceId,
             type: "evidence",
@@ -10734,11 +10870,20 @@ export class CortexEngine {
     // neighbors are hash-validated against the live evidence rows, and an
     // `untrusted_external` neighbor is excluded outright (I11) rather than
     // entering at a tenth of its weight.
+    //
+    // Wave 38-1 precision gate (live Wave 37 ablation): a `Novel` edge is a
+    // *low-cosine off-domain* pair by definition, so injecting its `gain = 1.0`
+    // neighbor into the pre-rerank RRF bled unrelated passages into every
+    // non-synthesis route — `--ablate semanticGain` lifted `graphrag_governance
+    // 0.936 -> 0.969`, `crossdoc 0.852 -> 0.871` and `multihop 0.538 -> 0.579`.
+    // The complement leg is therefore `global_synthesis`-only, and on a
+    // calibrated embedder every neighbor is re-read against the whole question.
     const gainComplementHits: Array<{ id: string; type: "evidence"; score: number }> = [];
     if (
       !fastEvidenceOnly &&
       pipeline.escalates === true &&
       pipeline.policy?.useSemanticGain === true &&
+      pipeline.policy?.profile === "global_synthesis" &&
       ablation.semanticGain !== false &&
       hasSignal
     ) {
@@ -10765,6 +10910,21 @@ export class CortexEngine {
               LIMIT 8`,
             [scope.id, ...gainSeedIds, ...gainSeedIds],
           );
+          // One batched exact-cosine read over the bounded complement pool, so
+          // an off-domain `Novel` neighbor is decided by the whole question and
+          // not by its own gain label.
+          const calibratedGainFloor =
+            this.embedder.minCosine !== undefined
+              ? Math.max(0.5, (vectorEvidenceHits[0]?.score ?? 0) * 0.72)
+              : 0;
+          const gainTargets: string[] = [];
+          for (const row of rows) {
+            const target = gainSeedIds.includes(row.src_evidence_id)
+              ? row.dst_evidence_id
+              : row.src_evidence_id;
+            if (target.length > 0 && !gainTargets.includes(target)) gainTargets.push(target);
+          }
+          if (this.embedder.minCosine !== undefined) ensureExactFullQueryCosines(gainTargets);
           const seenComplement = new Set<string>();
           for (const row of rows) {
             const srcRow = evidenceVisible.get(row.src_evidence_id);
@@ -10777,6 +10937,10 @@ export class CortexEngine {
               ? row.dst_evidence_id
               : row.src_evidence_id;
             if (seenComplement.has(target)) continue;
+            if (this.embedder.minCosine !== undefined) {
+              const cosine = exactFullQueryCosine(target);
+              if (cosine === undefined || cosine < calibratedGainFloor) continue;
+            }
             seenComplement.add(target);
             gainComplementHits.push({
               id: target,
@@ -10865,12 +11029,34 @@ export class CortexEngine {
             semanticGain:
               !fastEvidenceOnly &&
               pipeline.escalates === true &&
+              // Wave 38-1: an SG²RAG complement edge is a *synthesis* signal
+              // (the live Wave 37 ablation measured `--ablate semanticGain`
+              // lifting `deep_mediated`/`targeted_bridge` recall), so the PPR
+              // gain expansion is `global_synthesis`-only like the complement
+              // leg it feeds.
+              pipeline.policy?.profile === "global_synthesis" &&
               ablation.semanticGain !== false,
             evidenceLinks:
               !fastEvidenceOnly &&
               pipeline.escalates === true &&
               ablation.corefSchema !== false,
             fastEvidenceOnly,
+            // Wave 38-1: on a calibrated embedder an SG²RAG complement
+            // neighbour the whole question cannot read (a low-cosine `Novel`
+            // pair) is rejected before it joins the ego graph. The floor is the
+            // same `max(0.50, 0.72 * top1)` the complement leg applies.
+            ...(this.embedder.minCosine !== undefined
+              ? {
+                  gainNeighbourVetted: (evidenceId: string): boolean => {
+                    const cosine = exactFullQueryCosine(evidenceId);
+                    return (
+                      cosine !== undefined &&
+                      cosine >=
+                        Math.max(0.5, (vectorEvidenceHits[0]?.score ?? 0) * 0.72)
+                    );
+                  },
+                }
+              : {}),
             // Wave 34 D1: depth 3 is strictly a `deep_mediated` (4-hop) bound;
             // every other escalated profile — including `global_synthesis`
             // (`maxDepth: 3`) — keeps the historical depth 2.
@@ -11172,7 +11358,22 @@ export class CortexEngine {
     // pays zero extra scan cost. The leg is gated on
     // `this.embedder.minCosine === undefined`, which makes it structurally
     // impossible on Tier C/D: the D/C ratio cannot move.
+    //
+    // Wave 38-1: the per-candidate cognate score is *retained* (not just the
+    // RRF rank) in `bilingualScores`, because the Tier A ordering below blends
+    // it against the CPU reranker, which cannot read the language pair.
     const bilingualHits: Array<{ id: string; type: "evidence"; score: number }> = [];
+    const bilingualScores = new Map<string, number>();
+    /**
+     * Wave 38-1: weight the cognate arm is fused at.
+     *
+     * `1.4` where the leg is the actual cross-lingual bridge (the query's own
+     * lexical head covers `< 0.5` of its content tokens, i.e. the question and
+     * the corpus are in different languages). A starved-but-covered English
+     * lexical pass gains nothing from a cognate arm, so it keeps the historical
+     * `1.2` and cannot lift an unrelated passage over the fused floor.
+     */
+    let bilingualLegWeight = RRF_WEIGHT_BILINGUAL_LEXICAL_HEAD;
     if (
       ablation.bilingualAnchor !== false &&
       this.embedder.minCosine === undefined &&
@@ -11193,6 +11394,10 @@ export class CortexEngine {
         ftsEvidence.length < BILINGUAL_TRIGGER_MIN_FTS ||
         lexicalHeadCoverage < BILINGUAL_TRIGGER_MAX_HEAD_COVERAGE
       ) {
+        bilingualLegWeight =
+          lexicalHeadCoverage < BILINGUAL_TRIGGER_MAX_HEAD_COVERAGE
+            ? RRF_WEIGHT_BILINGUAL
+            : RRF_WEIGHT_BILINGUAL_LEXICAL_HEAD;
         try {
           const scanIds = [...evidenceVisible.keys()].sort();
           const scanItems: Array<{ id: string; content: string }> = [];
@@ -11210,6 +11415,10 @@ export class CortexEngine {
             for (const hit of scored) {
               if (!evidenceVisible.has(hit.id)) continue;
               bilingualHits.push({ id: hit.id, type: "evidence", score: hit.score });
+              bilingualScores.set(
+                hit.id,
+                Math.max(bilingualScores.get(hit.id) ?? 0, hit.score),
+              );
             }
           }
         } catch {
@@ -11273,7 +11482,7 @@ export class CortexEngine {
     addLeg(ftsRareEvidence, IDF_RARE_LEG_WEIGHT);
     // Wave 36A-1: the Tier A/B bilingual anchor/cognate leg (never on Tier C/D).
     if (bilingualHits.length > 0) {
-      addLeg(bilingualHits, RRF_WEIGHT_BILINGUAL);
+      addLeg(bilingualHits, bilingualLegWeight);
     }
     // Wave 35A-1: gated RM3 expansion terms over the pass-1 lexical head. A
     // supporting, recall-only leg: it can lift a low-coverage paraphrase into
@@ -11681,13 +11890,29 @@ export class CortexEngine {
                   // No evidence-link table: the graph bridge contributes none.
                 }
               }
-              if (ablation.semanticGain !== false) {
+              if (
+                ablation.semanticGain !== false &&
+                // Wave 38-1: a gain edge is a *synthesis* complement signal. On
+                // a calibrated embedder the neighbour must also read as relevant
+                // to the whole question (`max(0.50, 0.72 * top1)`), so a
+                // low-cosine `Novel` pair cannot hand a deep round an off-domain
+                // passage to read.
+                pipeline.policy?.profile === "global_synthesis"
+              ) {
                 try {
+                  const gainFloor =
+                    this.embedder.minCosine !== undefined
+                      ? Math.max(0.5, (vectorEvidenceHits[0]?.score ?? 0) * 0.72)
+                      : 0;
                   for (const edge of this.enrichmentStore.listSemanticGainNeighbors(
                     scope.id,
                     bridgeSeedIds,
                     { excludeUntrusted: true, limit: HEAVY_LINK_NEIGHBOR_LIMIT },
                   )) {
+                    if (this.embedder.minCosine !== undefined) {
+                      const cosine = exactFullQueryCosine(edge.dstEvidenceId);
+                      if (cosine === undefined || cosine < gainFloor) continue;
+                    }
                     addLinkedNeighbor(edge.dstEvidenceId);
                   }
                 } catch {
@@ -12161,7 +12386,7 @@ export class CortexEngine {
             }
             chainedHits.push(...roundHits);
             followUpHits.push(...roundHits);
-            // ---- Wave 37-2 bug #2: pre-rerank cross-document bridge injection ----
+            // ---- Wave 37-2 bug #2 / Wave 38-1: pre-rerank cross-document bridge injection ----
             //
             // Nine of the fourteen missed live 4-hop queries already held 3 of 4
             // gold documents in the top-5; the missing fourth is a 1-hop typed
@@ -12170,6 +12395,13 @@ export class CortexEngine {
             // 1 — so the GPU cross-encoder reranks them against every other
             // candidate on its own reading. Strictly `scope_id = ?`, SQLite,
             // deterministic, I11-safe and zero-LLM.
+            //
+            // Wave 38-1: the seed set now includes the round's own verified hops
+            // (`cumulativeVerifiedHopIds`), so round 3/4 can bridge off hop 3
+            // instead of only off the round-1 head, and the ultra-rare single
+            // anchor top-up is allowed a real eight-passage budget
+            // (`BRIDGE_RARE_SINGLE_ANCHOR_MAX`): a 4-hop chain tail is a `df <= 3`
+            // neighbour of a verified hop, and four slots were truncating it.
             if (
               ablation.setRisk !== false &&
               separationProfile &&
@@ -12181,10 +12413,11 @@ export class CortexEngine {
                   ...new Set([
                     ...(roundOneEvidence[0] !== undefined ? [roundOneEvidence[0]] : []),
                     ...verifiedSubQueryIds,
+                    ...cumulativeVerifiedHopIds,
                     ...densePromoted.map((hit) => hit.id),
                   ]),
                 ].filter((id) => evidenceVisible.has(id));
-                const bridgeSeeds = bridgeSeedIds.slice(0, HEAVY_LINK_SEED_LIMIT);
+                const bridgeSeeds = bridgeSeedIds.slice(0, BRIDGE_PRE_RERANK_SEED_LIMIT);
                 if (bridgeSeeds.length >= 2) {
                   const adjacency = this.buildCrossDocBridgeAdjacency(
                     scope.id,
@@ -12202,8 +12435,15 @@ export class CortexEngine {
                     maxBridges: BRIDGE_PRE_RERANK_MAX,
                   });
                   const pushedIds = new Set<string>();
-                  const inject = (id: string): boolean => {
-                    if (pushedIds.size >= BRIDGE_PRE_RERANK_MAX) return false;
+                  /**
+                   * Pushes one id into `chainedHits` if the pass has not already
+                   * seen it. `ceiling` is the *total* number of injected ids the
+                   * caller's stage may hold, so the bridge stage stops at
+                   * `BRIDGE_PRE_RERANK_MAX` and the chain-tail stage at
+                   * `BRIDGE_PRE_RERANK_MAX + BRIDGE_RARE_SINGLE_ANCHOR_MAX`.
+                   */
+                  const inject = (id: string, ceiling: number): boolean => {
+                    if (pushedIds.size >= ceiling) return false;
                     if (pushedIds.has(id) || knownBridgeIds.has(id)) return false;
                     if (!evidenceVisible.has(id)) return false;
                     if (evidenceVisible.get(id)?.integrity === "untrusted_external") {
@@ -12217,12 +12457,19 @@ export class CortexEngine {
                     });
                     return true;
                   };
-                  for (const bridge of bridges) inject(bridge.id);
-                  // Ultra-rare single-anchor top-up: a `df <= 3` typed-relation
-                  // or mention neighbour of a *verified* round-2/3 passage still
-                  // carries the chain forward when it bridges only one discovered
-                  // hop, but never past `BRIDGE_RARE_SINGLE_ANCHOR_MAX`.
-                  if (pushedIds.size < BRIDGE_RARE_SINGLE_ANCHOR_MAX) {
+                  // Up to six common-neighbor bridges (`connectedCount >= 2`):
+                  // the passage that *jointly* connects passages the chain has
+                  // already verified.
+                  for (const bridge of bridges) {
+                    if (bridge.connectedCount < 2) continue;
+                    inject(bridge.id, BRIDGE_PRE_RERANK_MAX);
+                  }
+                  // Up to eight ultra-rare chain-tail neighbours: a
+                  // `weight >= 0.42` (`df <= 3`) typed-relation or mention
+                  // neighbour of a verified round-2/3/4 passage. It may bridge
+                  // only one discovered hop, so it is bounded separately and
+                  // never displaces a verified passage.
+                  {
                     const verifiedAnchors = [
                       ...new Set([...verifiedSubQueryIds, ...cumulativeVerifiedHopIds]),
                     ].filter((id) => evidenceVisible.has(id));
@@ -12251,7 +12498,9 @@ export class CortexEngine {
                     let rareAdded = 0;
                     for (const entry of rare) {
                       if (rareAdded >= BRIDGE_RARE_SINGLE_ANCHOR_MAX) break;
-                      if (inject(entry.id)) rareAdded += 1;
+                      if (inject(entry.id, BRIDGE_PRE_RERANK_MAX + BRIDGE_RARE_SINGLE_ANCHOR_MAX)) {
+                        rareAdded += 1;
+                      }
                     }
                   }
                 }
@@ -12630,14 +12879,15 @@ export class CortexEngine {
               const chainedIds = new Set(chainedHits.map((hit) => hit.id));
               let promoted = 0;
               for (const path of flow.paths) {
-                // Wave 37-2 precision guard: a promoted path passage keeps its
-                // `chainedHits` slot so the GPU cross-encoder reranks it against
-                // every other candidate, but it only *stamps a hop layer* when
-                // the chain is a genuine multi-hop path with non-trivial flow —
-                // a noisy hub passage never claims a reserved deep slot.
-                const stampLayer =
-                  path.flow >= PATH_FLOW_HOP_LAYER_MIN_FLOW &&
-                  path.hops >= PATH_FLOW_HOP_LAYER_MIN_HOPS;
+                // Wave 38-1 precision guard: a promoted path passage joins
+                // `chainedHits` so the GPU cross-encoder reads it against every
+                // other candidate — and it *never* stamps a hop layer. Live
+                // Wave 37 ablation: `paths` lifted `musique_2wiki` `+2.2 pp`
+                // (`0.898 -> 0.920`) through `chainedHits`, while the Wave 37-2
+                // `hopLayerById` stamping hijacked `reserveHopLayerSlots` with
+                // unverified flow-path passages and crashed `multihop`
+                // `-6.2 pp` (`0.600 -> 0.538`). A hop layer is a *verified*
+                // distance and only the decomposed sub-query rounds mint one.
                 for (let hopIndex = 1; hopIndex < path.entities.length; hopIndex += 1) {
                   for (const evidenceId of path.evidenceByHop[hopIndex] ?? []) {
                     if (!evidenceVisible.has(evidenceId)) continue;
@@ -12653,11 +12903,6 @@ export class CortexEngine {
                       type: "evidence",
                       score: Math.max(RRF_MIN_RELEVANCE * 2, 0.02),
                     });
-                    // A path hop is a verified structural hop: its layer is the
-                    // edge distance from the seed (seeds are layer 1).
-                    if (stampLayer && !hopLayerById.has(evidenceId)) {
-                      hopLayerById.set(evidenceId, Math.min(4, hopIndex + 1));
-                    }
                     promoted += 1;
                     if (promoted >= PATH_FLOW_CHAINED_PROMOTION_LIMIT) break;
                   }
@@ -14257,6 +14502,67 @@ export class CortexEngine {
                 .filter((candidate): candidate is FusedCandidate => candidate !== undefined)
             : blended;
           orderedCandidates = [...reordered, ...tail];
+          // ---- Wave 38-1: Tier A bilingual re-blend ----
+          //
+          // Tier A (`rerankerMode === "cpu"`, uncalibrated embedder) has exactly
+          // one relevance arm and it is English-trained: on a German question
+          // over an English passage it demoted the cognate gold hit from rank 1
+          // to ranks 4–8. When the query's own overlap with the head is low
+          // (`< 0.25`) a cognate candidate's ordering score becomes
+          // `0.55 * bilingualScore + 0.45 * cpuRerankScore`; every other
+          // candidate keeps its min–max normalised post-rerank score, so the
+          // blend only ever *lifts* a passage the cognate scan actually read.
+          // Tier C/D never reach here (`bilingualScores` is empty there), and
+          // the pinned-hop protection below still runs on top.
+          if (
+            rerankerMode === "cpu" &&
+            this.embedder.minCosine === undefined &&
+            bilingualScores.size > 0 &&
+            orderedCandidates.length > 0
+          ) {
+            const tierAHeadId = orderedCandidates[0]?.id;
+            const tierAHeadText =
+              tierAHeadId !== undefined
+                ? this.readEvidenceText(tierAHeadId, evidenceVisible, evidenceTextCache)
+                : "";
+            const tierAHeadOverlap =
+              tierAHeadText.length > 0 ? queryCoverage(tokens, tierAHeadText) : 0;
+            if (tierAHeadOverlap < TIER_A_BILINGUAL_MAX_HEAD_OVERLAP) {
+              const baseScores = minMaxNormalize(
+                new Map(orderedCandidates.map((candidate) => [candidate.id, candidate.score])),
+              );
+              const indexById = new Map(
+                orderedCandidates.map((candidate, index) => [candidate.id, index] as const),
+              );
+              const orderScores = new Map<string, number>();
+              let lifted = false;
+              for (const candidate of orderedCandidates) {
+                const base = baseScores.get(candidate.id) ?? 0;
+                const bilingual = bilingualScores.get(candidate.id);
+                if (bilingual === undefined) {
+                  orderScores.set(candidate.id, base);
+                  continue;
+                }
+                const cpu = routerRerankScores.get(candidate.id) ?? base;
+                const blend =
+                  TIER_A_BILINGUAL_BLEND_SHARE * bilingual +
+                  (1 - TIER_A_BILINGUAL_BLEND_SHARE) * cpu;
+                if (blend > base) lifted = true;
+                orderScores.set(candidate.id, Math.max(base, blend));
+              }
+              if (lifted) {
+                orderedCandidates = [...orderedCandidates].sort((left, right) => {
+                  const leftScore = orderScores.get(left.id) ?? 0;
+                  const rightScore = orderScores.get(right.id) ?? 0;
+                  if (rightScore !== leftScore) return rightScore - leftScore;
+                  // Stable on the pass's own order for equal scores.
+                  return (
+                    (indexById.get(left.id) ?? 0) - (indexById.get(right.id) ?? 0)
+                  );
+                });
+              }
+            }
+          }
           // Hard protection: a single-passage cross-encoder is structurally
           // blind to the 2nd/3rd-hop path, so genuine hop discoveries are
           // pinned inside the head (rank 0, the direct answer, is never
@@ -14567,9 +14873,15 @@ export class CortexEngine {
         // selector must not hand a slot to a passage the *whole* question cannot
         // see: a pharma or grid passage whose own facet is merely "fresh" was
         // reachable through the SG²RAG Novel/Significant neighbours and the
-        // community heads. The pool falls back to the relevance-vetted set when
-        // fewer than `min(k, 4)` passages clear the bar, so a genuinely
-        // orthogonal multi-hop facet is never lost.
+        // community heads.
+        //
+        // Wave 38-1: the `global_synthesis` pool is on-topic *by construction*.
+        // The acceptance floor drops from `min(k, 4)` to `min(k, 2)`, and once
+        // two passages clear the full-query bar the pool is backfilled to `k`
+        // strictly from the relevance-vetted set in descending
+        // `exactFullQueryCosine` order — never by returning the unvetted
+        // `vettedPool` wholesale (the 0.25-cosine off-domain fallback that let
+        // the facet selector promote an unrelated document).
         if (
           pipeline.policy.profile === "global_synthesis" &&
           this.embedder.minCosine !== undefined
@@ -14593,7 +14905,28 @@ export class CortexEngine {
               (candidate) => (exactFullQueryCosine(candidate.id) ?? 0) >= facetDenseFloor,
             );
             if (denseVettedPool.length >= Math.min(k, SUB_QUERY_SYNTHESIS_FACET_MIN_POOL)) {
-              vettedPool = denseVettedPool;
+              if (denseVettedPool.length >= k) {
+                vettedPool = denseVettedPool;
+              } else {
+                const chosenIds = new Set(denseVettedPool.map((candidate) => candidate.id));
+                const backfill = vettedPool
+                  .filter((candidate) => !chosenIds.has(candidate.id))
+                  .map((candidate) => ({
+                    candidate,
+                    cosine: exactFullQueryCosine(candidate.id) ?? 0,
+                  }))
+                  .sort((left, right) => {
+                    if (right.cosine !== left.cosine) return right.cosine - left.cosine;
+                    return left.candidate.id < right.candidate.id
+                      ? -1
+                      : left.candidate.id > right.candidate.id
+                        ? 1
+                        : 0;
+                  })
+                  .slice(0, Math.max(0, k - denseVettedPool.length))
+                  .map((entry) => entry.candidate);
+                vettedPool = [...denseVettedPool, ...backfill];
+              }
             }
           }
         }
@@ -15159,15 +15492,20 @@ export class CortexEngine {
     // ---- Wave 36 prune: path-endpoint index-0 partition removed ----
     //
     // `enumerateFlowPaths` still discovers the depth-3 flow paths and promotes
-    // every path passage into `chainedHits` with a verified hop layer (the
-    // proven 4-hop `0.0% -> 12.5%` lift). What is *gone* is the Wave 35B-1
-    // index-0 prepend of `partitionSlotsByPathEndpoint`: it prepended the path
-    // terminal ahead of the pass's own order, which shifted a 3-hop window from
-    // `[1,2,3]` to `[2,3,4]` and cost `-14.1 pp` (`0.704 -> 0.563`) in the live
-    // Wave 35 ablation. `partitionSlotsByPathEndpoint` stays exported from
+    // every path passage into `chainedHits` (the proven 4-hop
+    // `0.0% -> 12.5%` lift). What is *gone* is the Wave 35B-1 index-0 prepend of
+    // `partitionSlotsByPathEndpoint`: it prepended the path terminal ahead of
+    // the pass's own order, which shifted a 3-hop window from `[1,2,3]` to
+    // `[2,3,4]` and cost `-14.1 pp` (`0.704 -> 0.563`) in the live Wave 35
+    // ablation. `partitionSlotsByPathEndpoint` stays exported from
     // `path-flow.ts` and the barrel, reachable for a caller that wants it.
+    //
+    // Wave 38-1 also removed the Wave 37-2 unverified `hopLayerById` stamping on
+    // those promoted passages (live ablation: `multihop -6.2 pp`), so a path
+    // passage is now purely a `chainedHits` candidate the GPU cross-encoder
+    // scores on its own reading.
 
-    // ---- Wave 35B-2 / Wave 37-2: common-neighbor gap closure + R_G repair ----
+    // ---- Wave 35B-2 / Wave 37-2 / Wave 38-1: coherent subgraph window completion ----
     //
     // Live Wave 34 telemetry: 5 of 16 four-hop queries already had three of four
     // gold documents at ranks 1–3 — the window was missing only the one
@@ -15175,13 +15513,22 @@ export class CortexEngine {
     // visible without a label: it is a common neighbor of two already-selected
     // passages. Wave 37-2 forensics on the live 4-hop set: 9 of the 14 missed
     // queries already held 3 of 4 gold documents in the top-5, and the missing
-    // fourth was a 1-hop typed-relation or rare `subject_mentions` (`df` in
-    // `[2, 6]`) neighbor — while the old single-row provenance loop found *zero*
-    // cross-document edges because 99.9 % of relation rows name exactly one
-    // evidence id. The adjacency is therefore the full cross-document bridge map
-    // (`buildCrossDocBridgeAdjacency`: trusted `evidence_links`, typed-relation
-    // entity bridges and rare mention bridges), and the repair is accepted only
-    // when it strictly raises the set's internal edge count. Zero model calls.
+    // fourth was a 1-hop typed-relation or rare `subject_mentions` neighbor —
+    // while the old single-row provenance loop found *zero* cross-document edges
+    // because 99.9 % of relation rows name exactly one evidence id.
+    //
+    // Wave 38-1 forensics: 4-hop `nDCG@10` hit an all-time high (`0.738`) while
+    // `AllSupport@5` stayed `0/16`, because isolated (`degree === 0`)
+    // distractors held ranks `#4` / `#5` with the graph-connected gold passage
+    // right at `#6` (`[3, 1, 2, 6]`, `[2, 6, 1]`). The set's fragmentation was
+    // `0.50`, below the `0.65` repair floor, so the `R_G` repair never fired.
+    // The window is therefore completed by
+    // {@link completeCoherentSubgraphWindow}: pass 1 runs the common-neighbor
+    // repair at a `0.25` floor, pass 2 swaps an isolated rank-`#4` / `#5`
+    // member for the best structurally connected `#6..#10` candidate that also
+    // holds `55 %` of its calibrated score. Every acceptance strictly raises the
+    // set's internal edge count, and rank 0 plus every connected member keep
+    // their slot. Zero model calls.
     if (
       ablation.setRisk !== false &&
       (pipeline.policy?.profile === "deep_mediated" ||
@@ -15189,60 +15536,52 @@ export class CortexEngine {
       orderedCandidates.length >= 3
     ) {
       try {
-        const topIds = orderedCandidates
-          .slice(0, FRAGMENTATION_REPAIR_TOP)
-          .map((candidate) => candidate.id);
+        const scoreOfCandidate = (candidate: { id: string; score: number }): number =>
+          routerRerankScores.get(candidate.id) ?? candidate.score;
+        const topWindow = orderedCandidates.slice(0, FRAGMENTATION_REPAIR_TOP);
+        const tailWindow = orderedCandidates.slice(
+          FRAGMENTATION_REPAIR_TOP,
+          FRAGMENTATION_REPAIR_TAIL,
+        );
+        const topIds = topWindow.map((candidate) => candidate.id);
+        const tailIds = tailWindow.map((candidate) => candidate.id);
+        const topScores = new Map<string, number>();
+        for (const candidate of topWindow) topScores.set(candidate.id, scoreOfCandidate(candidate));
+        const tailCandidates = tailWindow
+          .filter((candidate) => candidate.type === "evidence")
+          .map((candidate) => ({ id: candidate.id, score: scoreOfCandidate(candidate) }));
+        // The adjacency is built over the whole ten-passage window, so a chain
+        // tail that connects only to another tail passage is still visible.
         const adjacency = this.buildCrossDocBridgeAdjacency(
           scope.id,
-          topIds,
+          [...topIds, ...tailIds],
           evidenceVisible,
         );
-        const repair = proposeFragmentationRepair({
-          selected: topIds,
+        const repair = completeCoherentSubgraphWindow({
+          topIds,
+          tailCandidates,
+          topScores,
           adjacency,
-          k: Math.min(k, FRAGMENTATION_REPAIR_TOP),
-          minFragmentation: FRAGMENTATION_REPAIR_MIN,
+          minFragmentation: DEFAULT_COHERENT_MIN_FRAGMENTATION,
+          minTailWeight: DEFAULT_COHERENT_MIN_TAIL_WEIGHT,
+          minTailScoreRatio: DEFAULT_COHERENT_MIN_TAIL_SCORE_RATIO,
+          maxSwaps: 2,
         });
-        const repairBridgeId =
-          repair.accepted && repair.added.length > 0
-            ? (repair.added[0] as string)
-            : undefined;
-        // Place B precision floor: a repaired bridge the pass never retrieved
-        // must genuinely bridge two of the top-5 passages (≥2 distinct anchors)
-        // with real structural weight — never a single weak edge.
-        const acceptedBridgeProven =
-          repairBridgeId === undefined
-            ? false
-            : orderedCandidates.some((candidate) => candidate.id === repairBridgeId)
-              ? true
-              : (() => {
-                  const [addedBridge] = findCommonNeighborBridges({
-                    selectedIds: topIds,
-                    adjacency,
-                    maxBridges: 1,
-                  });
-                  return (
-                    addedBridge !== undefined &&
-                    addedBridge.id === repairBridgeId &&
-                    addedBridge.connectedCount >= 2 &&
-                    addedBridge.totalWeight >= BRIDGE_REPAIR_MIN_TOTAL_WEIGHT
-                  );
-                })();
-        if (repair.accepted && repair.added.length > 0 && acceptedBridgeProven) {
+        if (repair.accepted && repair.swaps > 0) {
           const byId = new Map(orderedCandidates.map((candidate) => [candidate.id, candidate] as const));
           /**
-           * The repair returns the *exact* repaired set in its repaired order:
-           * the accepted bridge sits at the position the evicted 0-degree
-           * member held, and every member that carries an internal edge keeps
-           * its slot. Applying `proposed` verbatim (instead of only promoting
-           * `added`) is what keeps a connected rank-4 hop out of the eviction:
-           * the 0-degree distractor can sit at rank 2 or 3, and pushing the
-           * bridge to the front would otherwise displace the connected hop at
-           * rank 4 out of the top-5.
+           * The completion returns the *exact* completed set in its rank order:
+           * a promoted bridge sits at the position the evicted 0-degree member
+           * held, and every member that carries an internal edge keeps its slot.
+           * Applying `proposed` verbatim (instead of only promoting `added`) is
+           * what keeps a connected rank-4 hop out of the eviction: the 0-degree
+           * distractor can sit at rank 2 or 3, and pushing the bridge to the
+           * front would otherwise displace the connected hop at rank 4 out of
+           * the top-5.
            */
           const repairedPrefix: FusedCandidate[] = [];
           for (const id of repair.proposed) {
-            if (!evidenceVisible.has(id)) continue;
+            if (!evidenceVisible.has(id) && !topIds.includes(id)) continue;
             const existing = byId.get(id);
             if (existing) {
               // A repaired member never earns a lexical rank, so it must not
@@ -15280,7 +15619,21 @@ export class CortexEngine {
                   !prefixIds.has(candidate.id) && !evictedIds.has(candidate.id),
               ),
             ];
-            telemetry.fragmentationRepair = repair.fragmentationAfter;
+            // The telemetry reading stays the window's own `R_G`, measured on
+            // the completed set over the same adjacency the repair read.
+            const repairedSet = new Set(repair.proposed);
+            const repairedEdges: FragmentingEdge[] = [];
+            for (const [left, neighbours] of adjacency) {
+              if (!repairedSet.has(left)) continue;
+              for (const neighbour of neighbours) {
+                if (!repairedSet.has(neighbour.id)) continue;
+                repairedEdges.push({ from: left, to: neighbour.id });
+              }
+            }
+            telemetry.fragmentationRepair = computeSetFragmentation(
+              repair.proposed,
+              repairedEdges,
+            ).fragmentation;
           }
         }
       } catch {

@@ -923,13 +923,17 @@ describe("Wave 28 L6: semantic-gain bridges and I11", () => {
       integrity: "untrusted_external",
     });
 
-    const query = "Aurora Reactor board decision total amount";
+    // Wave 38-1: the SG²RAG gain leg is `global_synthesis`-only (the live Wave
+    // 37 ablation measured it bleeding off-domain `Novel` neighbours into every
+    // chain route), so the fixture drives a synthesis pass explicitly.
+    const query = "Aurora Reactor board decision total amount overview across all sources";
     const withGain = await fixture.engine.recall({
       scopeId: fixture.scopeId,
       query,
       k: 5,
       useDecomposer: true,
     });
+    expect(withGain.stats.router?.policy).toBe("global_synthesis");
     expect(withGain.stats.traversal?.gainEdgesUsed ?? 0).toBeGreaterThanOrEqual(1);
     expect(withGain.items.some((item) => item.id === complement.id)).toBe(true);
     const complementIndex = withGain.items.findIndex((item) => item.id === complement.id);

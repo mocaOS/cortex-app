@@ -22,6 +22,13 @@
  *    common neighbor is missing exactly one bridge passage; promoting that
  *    neighbor is the only repair that *strictly* increases the set's internal
  *    connectivity (WikiSetRisk, arXiv:2612.09466), and it is accepted only then.
+ * 4. {@link completeCoherentSubgraphWindow} — the two-pass window completion.
+ *    Pass 1 runs the common-neighbor repair at a lower fragmentation floor
+ *    (`0.25`), which is what the live Wave 37 4-hop window needed: the set sat
+ *    at `0.50` with the bridging passage right at rank `#6`, so the `0.65`
+ *    repair never fired. Pass 2 completes a chain tail: an isolated rank `#4`
+ *    / `#5` member is swapped for the best structurally connected tail
+ *    candidate (`#6..#10`) that also keeps its calibrated score.
  *
  * Everything here is pure and deterministic: no clock, no randomness, no I/O, no
  * model call, no dataset name, no environment variable. Every ordering is either
@@ -53,6 +60,27 @@ export const MAX_ENUMERATED_PATHS = 2_000;
 export const DEFAULT_MAX_BRIDGES = 3;
 /** Default fragmentation above which a set is worth repairing. */
 export const DEFAULT_MIN_FRAGMENTATION = 0.65;
+/**
+ * Window-completion fragmentation floor for the common-neighbor pass.
+ *
+ * Lower than {@link DEFAULT_MIN_FRAGMENTATION} on purpose: the live Wave 37
+ * 4-hop window sat at `0.50` (three of five members connected) with the one
+ * bridging passage at rank `#6`, so a `0.65` floor never fired. `0.25` admits
+ * exactly those "one bridge short" windows while a fully connected set
+ * (`0.0`) is never touched.
+ */
+export const DEFAULT_COHERENT_MIN_FRAGMENTATION = 0.25;
+/** Default minimum undirected edge weight that counts as a chain-tail link. */
+export const DEFAULT_COHERENT_MIN_TAIL_WEIGHT = 0.3;
+/** Default tail-vs-evicted score ratio a chain-tail replacement must hold. */
+export const DEFAULT_COHERENT_MIN_TAIL_SCORE_RATIO = 0.55;
+/** Default cap on substitutions one window completion may make. */
+export const DEFAULT_COHERENT_MAX_SWAPS = 2;
+/**
+ * Bridge weight a common-neighbor promotion needs when the bridge is *not* one
+ * of the caller's tail candidates (two rare anchors, never a `df = 12` hub).
+ */
+export const COHERENT_BRIDGE_MIN_TOTAL_WEIGHT = 0.7;
 
 // ---------------------------------------------------------------------------
 // Deterministic coercion helpers
@@ -631,5 +659,269 @@ export function proposeFragmentationRepair(
     fragmentationAfter: after.fragmentation,
     internalBefore: before.internalEdges,
     internalAfter: after.internalEdges,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Coherent subgraph window completion (the rank-#6 chain tail)
+// ---------------------------------------------------------------------------
+
+/** One unselected tail candidate with the score the caller ranked it by. */
+export interface CoherentSubgraphTailCandidate {
+  id: string;
+  /** Score the candidate is ranked by (calibrated reranker probability). */
+  score: number;
+}
+
+export interface CoherentSubgraphWindowOptions {
+  /** Currently selected evidence ids in rank order (rank 0 is the anchor). */
+  topIds: readonly string[];
+  /** Unselected candidates below the window, best first (`#6..#10`). */
+  tailCandidates: ReadonlyArray<CoherentSubgraphTailCandidate>;
+  /** Score per selected id (calibrated reranker probability, else fusion). */
+  topScores: ReadonlyMap<string, number>;
+  /** Undirected evidence-neighbour map. */
+  adjacency: ReadonlyMap<string, ReadonlyArray<AdjacencyNeighbor>>;
+  /** Fragmentation floor for the common-neighbor pass; defaults to `0.25`. */
+  minFragmentation?: number;
+  /** Minimum undirected weight that counts as a chain-tail link; `0.30`. */
+  minTailWeight?: number;
+  /** Score ratio a chain-tail replacement must hold against its evictee; `0.55`. */
+  minTailScoreRatio?: number;
+  /** Maximum substitutions; defaults to `2`. */
+  maxSwaps?: number;
+}
+
+export interface CoherentSubgraphWindowResult {
+  /** The completed set in rank order (a copy of `topIds` when nothing moved). */
+  proposed: string[];
+  /** Ids substituted into the set, in substitution order. */
+  added: string[];
+  /** Ids evicted by those substitutions, in substitution order. */
+  removed: string[];
+  /** Substitutions actually made. */
+  swaps: number;
+  /** Internal (induced) undirected edge count before / after. */
+  internalBefore: number;
+  internalAfter: number;
+  /** True only when at least one swap strictly raised the internal edge count. */
+  accepted: boolean;
+}
+
+/**
+ * Completes a fragmented answer window with structurally connected evidence.
+ *
+ * Live Wave 37 forensics: 4-hop `nDCG@10` reached an all-time high (`0.738`)
+ * while `AllSupport@5` stayed `0/16`, because isolated (`degree === 0`)
+ * distractors sat at ranks `#4` / `#5` while graph-connected gold passages sat
+ * right at `#6` (`[3, 1, 2, 6]`, `[2, 6, 1]`). The set's fragmentation was
+ * `0.50`, below {@link DEFAULT_MIN_FRAGMENTATION}, so the `R_G` repair never
+ * fired. Completion therefore runs two passes, each accepting *only* a
+ * substitution that strictly increases the induced internal edge count:
+ *
+ * 1. **Common-neighbor repair** at `minFragmentation` (`0.25` default): up to
+ *    `maxSwaps` rounds of {@link proposeFragmentationRepair}. The promoted
+ *    bridge must connect `>= 2` selected passages and must either be one of the
+ *    caller's own tail candidates or carry `totalWeight >= 0.70`; an id this
+ *    completion already evicted is never re-added.
+ * 2. **Top-10 chain-tail completion**: while a *non-anchor* member at rank
+ *    `#4` / `#5` (the last two slots of a five-slot window) still has zero
+ *    internal edges, the lowest-ranked such member is swapped for the best
+ *    tail candidate that (a) links at least one remaining member at
+ *    `weight >= minTailWeight` and (b) holds `minTailScoreRatio` of the
+ *    evicted member's calibrated score. Order is deterministic:
+ *    `(connectedCount desc, totalWeight desc, score desc, tailIndex asc, id asc)`.
+ *
+ * Rank 0 (the anchor) and every member that already carries an internal edge
+ * are never evicted, the input is never mutated, and nothing here reads a
+ * clock, a random source, the environment or a dataset name.
+ */
+export function completeCoherentSubgraphWindow(
+  options: CoherentSubgraphWindowOptions,
+): CoherentSubgraphWindowResult {
+  let current: string[] = [];
+  const seen = new Set<string>();
+  for (const id of options.topIds ?? []) {
+    const value = normalizeId(id);
+    if (value.length === 0 || seen.has(value)) continue;
+    seen.add(value);
+    current.push(value);
+  }
+
+  const edges = undirectedEdges(options.adjacency);
+  /** Undirected neighbour weights per id (max weight per unordered pair). */
+  const neighbourWeights = new Map<string, Map<string, number>>();
+  for (const { a, b, weight } of edges.values()) {
+    const forward = neighbourWeights.get(a) ?? new Map<string, number>();
+    forward.set(b, weight);
+    neighbourWeights.set(a, forward);
+    const backward = neighbourWeights.get(b) ?? new Map<string, number>();
+    backward.set(a, weight);
+    neighbourWeights.set(b, backward);
+  }
+  const internalCount = (ids: readonly string[]): number => {
+    const members = new Set(ids);
+    let count = 0;
+    for (const { a, b } of edges.values()) {
+      if (members.has(a) && members.has(b)) count += 1;
+    }
+    return count;
+  };
+  const internalDegree = (ids: readonly string[], id: string): number => {
+    const members = new Set(ids);
+    let degree = 0;
+    for (const other of neighbourWeights.get(id)?.keys() ?? []) {
+      if (members.has(other)) degree += 1;
+    }
+    return degree;
+  };
+
+  const minFragmentation = clamp01(
+    options.minFragmentation ?? DEFAULT_COHERENT_MIN_FRAGMENTATION,
+  );
+  const minTailWeight = clamp01(options.minTailWeight ?? DEFAULT_COHERENT_MIN_TAIL_WEIGHT);
+  const minTailScoreRatio = clamp01(
+    options.minTailScoreRatio ?? DEFAULT_COHERENT_MIN_TAIL_SCORE_RATIO,
+  );
+  const maxSwaps = clampCount(options.maxSwaps, DEFAULT_COHERENT_MAX_SWAPS);
+
+  const tail: CoherentSubgraphTailCandidate[] = [];
+  const tailSeen = new Set<string>(current);
+  for (const entry of options.tailCandidates ?? []) {
+    if (entry === null || typeof entry !== "object") continue;
+    const id = normalizeId(entry.id);
+    if (id.length === 0 || tailSeen.has(id)) continue;
+    tailSeen.add(id);
+    tail.push({ id, score: finiteOr(entry.score, 0) });
+  }
+  const tailIds = new Set(tail.map((entry) => entry.id));
+  const scoreOf = (id: string): number => finiteOr(options.topScores?.get(id), 0);
+
+  const internalBefore = internalCount(current);
+  const added: string[] = [];
+  const removed: string[] = [];
+  const evicted = new Set<string>();
+  let swapsUsed = 0;
+
+  // ---- Pass 1: common-neighbor repair at the lowered fragmentation floor ----
+  while (swapsUsed < maxSwaps && current.length >= 3) {
+    const [bridge] = findCommonNeighborBridges({
+      selectedIds: current,
+      adjacency: options.adjacency,
+      maxBridges: DEFAULT_MAX_BRIDGES,
+    });
+    if (bridge === undefined || bridge.connectedCount < 2) break;
+    if (evicted.has(bridge.id)) break;
+    const repair = proposeFragmentationRepair({
+      selected: current,
+      adjacency: options.adjacency,
+      k: current.length,
+      minFragmentation,
+    });
+    const promoted = repair.added[0];
+    if (!repair.accepted || promoted === undefined) break;
+    // The repair only ever proposes the top common-neighbor bridge; a mismatch
+    // means the two helpers disagree, so the round makes no progress.
+    if (promoted !== bridge.id) break;
+    if (repair.internalAfter <= internalCount(current)) break;
+    if (!tailIds.has(promoted) && bridge.totalWeight < COHERENT_BRIDGE_MIN_TOTAL_WEIGHT) break;
+    current = [...repair.proposed];
+    added.push(promoted);
+    for (const id of repair.removed) {
+      removed.push(id);
+      evicted.add(id);
+    }
+    swapsUsed += 1;
+  }
+
+  // ---- Pass 2: chain-tail completion of an isolated rank #4 / #5 member ----
+  //
+  // The window is `current`; only the last two slots of a five-slot window are
+  // candidates for eviction, and only while they carry no internal edge. A
+  // tail passage that links the surviving members at a real weight is the
+  // missing hop; an isolated distractor at #4 / #5 is exactly what blocked it.
+  while (swapsUsed < maxSwaps && current.length >= 3) {
+    const floorIndex = Math.max(1, current.length - 2);
+    let evictIndex = -1;
+    for (let index = current.length - 1; index >= floorIndex; index -= 1) {
+      const id = current[index];
+      if (id === undefined) continue;
+      if (internalDegree(current, id) === 0) {
+        evictIndex = index;
+        break;
+      }
+    }
+    if (evictIndex === -1) break;
+    const evictId = current[evictIndex] as string;
+    const evictScore = scoreOf(evictId);
+    // A member with no calibrated reading (`<= 0`) imposes no score floor: the
+    // structural link is the only evidence available for it.
+    const scoreFloor = evictScore > 0 ? minTailScoreRatio * evictScore : 0;
+    const survivors = new Set(current);
+    survivors.delete(evictId);
+
+    const qualifying: Array<{
+      id: string;
+      score: number;
+      connectedCount: number;
+      totalWeight: number;
+      tailIndex: number;
+    }> = [];
+    tail.forEach((entry, tailIndex) => {
+      if (survivors.has(entry.id) || evicted.has(entry.id)) return;
+      if (!(entry.score >= scoreFloor)) return;
+      let connectedCount = 0;
+      let totalWeight = 0;
+      for (const [other, weight] of neighbourWeights.get(entry.id) ?? []) {
+        if (!survivors.has(other)) continue;
+        if (weight < minTailWeight) continue;
+        connectedCount += 1;
+        totalWeight += weight;
+      }
+      if (connectedCount < 1) return;
+      qualifying.push({
+        id: entry.id,
+        score: entry.score,
+        connectedCount,
+        totalWeight,
+        tailIndex,
+      });
+    });
+    qualifying.sort((left, right) => {
+      if (right.connectedCount !== left.connectedCount) {
+        return right.connectedCount - left.connectedCount;
+      }
+      if (right.totalWeight !== left.totalWeight) return right.totalWeight - left.totalWeight;
+      if (right.score !== left.score) return right.score - left.score;
+      if (left.tailIndex !== right.tailIndex) return left.tailIndex - right.tailIndex;
+      return compareCodeUnits(left.id, right.id);
+    });
+
+    let swapped = false;
+    const beforeInternal = internalCount(current);
+    for (const candidate of qualifying) {
+      const next = [...current];
+      next[evictIndex] = candidate.id;
+      if (internalCount(next) <= beforeInternal) continue;
+      current = next;
+      added.push(candidate.id);
+      removed.push(evictId);
+      evicted.add(evictId);
+      swapsUsed += 1;
+      swapped = true;
+      break;
+    }
+    if (!swapped) break;
+  }
+
+  const internalAfter = internalCount(current);
+  return {
+    proposed: current,
+    added,
+    removed,
+    swaps: swapsUsed,
+    internalBefore,
+    internalAfter,
+    accepted: swapsUsed > 0 && internalAfter > internalBefore,
   };
 }

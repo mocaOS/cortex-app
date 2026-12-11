@@ -586,7 +586,17 @@ describe("Wave 27 L5: calibrated neural fusion vs CPU rank-only fusion", () => {
 
 describe("Wave 27 L6: community summaries and contested siblings", () => {
   test("the community index surfaces thematic evidence and both sides of a contested claim appear in top-5 while a forgotten sibling never does", async () => {
-    const { engine, human, scopeId } = setup();
+    // Wave 38-1: the community index is a `global_synthesis`-only leg (the live
+    // Wave 37 ablation proved it bleeding off-domain communities into
+    // `deep_mediated`, `crossdoc` and plain `isGlobalQuery` Tier C passes), so
+    // this fixture drives the escalated pass explicitly: one decomposer +
+    // unconditional escalation. The lever itself is unchanged.
+    const { engine, human, scopeId } = setup({
+      queryDecomposer: {
+        id: "decomposer:wave27-community",
+        decompose: async (query: string) => [query],
+      },
+    });
 
     // ---- community summary index ------------------------------------------
     const overview = await engine.recordEvidence(
@@ -630,6 +640,9 @@ describe("Wave 27 L6: community summaries and contested siblings", () => {
       scopeId,
       query: "Summarize all themes across the Argon projects",
       k: 5,
+      // Wave 38-1: escalate into `global_synthesis` so the community leg runs.
+      useDecomposer: true,
+      ablation: { confidenceRouter: false },
     });
     expect(global.status).toBe("ok");
     expect(global.stats.communitiesMatched ?? 0).toBeGreaterThanOrEqual(1);

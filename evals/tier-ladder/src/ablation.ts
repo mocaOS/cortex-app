@@ -310,6 +310,14 @@ export interface Wave36LeverSpec {
  *
  * Every Wave 36 code names exactly one flag, so a code and its kebab alias
  * (`36D2` / `anchor-binding`) disable the same mechanism.
+ *
+ * Defaults differ per lever (the live Wave 37 snapshot ablations):
+ * `36A1` `bilingualAnchor` is default-ON (absent runs it, `false` disables it
+ * for one request), while `36D1..36D5` (`residualHop`, `anchorBinding`,
+ * `coverageWindow`, `predicateScan`, `comparativeFairness`) are **opt-in**
+ * (`=== true`): absent *and* `false` both leave them off, so `--ablate 36D1`
+ * is a no-op unless the variant opted the lever in. The pruned Wave 35 levers
+ * above follow the same opt-in rule.
  */
 export const WAVE36_LEVERS: readonly Wave36LeverSpec[] = [
   { id: "36A1", flag: "bilingualAnchor", name: "Tier A/B bilingual anchor leg" },

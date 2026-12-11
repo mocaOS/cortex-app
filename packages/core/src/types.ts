@@ -479,10 +479,17 @@ export interface RecallAblationFlags {
   aspectMatrix?: boolean;
   timelineChangePoints?: boolean;
   /**
-   * Wave 36 levers. Unlike the Wave 35 A/B/C levers above (which the live
-   * Wave 35 snapshot ablations proved regress by default and which are now
-   * opt-in), these are default-ON: absent runs the lever as tuned, `false`
-   * disables it for one request.
+   * Wave 36 levers. The live Wave 37 snapshot ablations split them in two, so
+   * the earlier "every Wave 36 lever is default-ON" rule no longer holds:
+   * `bilingualAnchor` stays **default-ON** (absent runs the lever as tuned,
+   * `false` disables it for one request), while `residualHop`, `anchorBinding`,
+   * `coverageWindow`, `predicateScan` and `comparativeFairness` are **opt-in**
+   * (`=== true`): absent *and* `false` both leave them off, `true` runs the
+   * lever. The live Wave 37 ablations proved every one of those five regress by
+   * default, so — exactly like the pruned Wave 35 levers above (`selectiveBm25`,
+   * `rm3Prf`, `timeBuckets`, `aspectCoverage`, `timelineChangePoints`) — they
+   * only run when a caller opts in explicitly. Their pure helpers stay exported
+   * and tested.
    *
    * - `bilingualAnchor` — the Tier A/B (`minCosine === undefined`) zero-model
    *   DE↔EN cognate/anchor leg. It never runs on Tier C/D, so the D/C ratio is
