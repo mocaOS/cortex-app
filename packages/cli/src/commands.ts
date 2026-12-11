@@ -303,18 +303,68 @@ function unescapeEnvValue(value: string): string {
 }
 
 /**
+ * Join systemd `\`-continued lines: a line ending in an odd number of
+ * backslashes continues onto the next one (the backslash-newline pair is
+ * dropped), exactly like `EnvironmentFile=` parsing.
+ */
+function joinLineContinuations(raw: string): string[] {
+  const lines: string[] = [];
+  let current = "";
+  for (const rawLine of raw.split(/\r?\n/u)) {
+    current += rawLine;
+    let trailing = 0;
+    while (
+      trailing < current.length &&
+      current[current.length - 1 - trailing] === "\\"
+    ) {
+      trailing += 1;
+    }
+    if (trailing % 2 === 1) {
+      current = current.slice(0, -1);
+      continue;
+    }
+    lines.push(current);
+    current = "";
+  }
+  if (current.length > 0) lines.push(current);
+  return lines;
+}
+
+/** `~` / `~/…` expansion shared by `--env-file`, `--unit-dir` and `--dir`. */
+export function expandHomePath(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed === "~") return homedir();
+  if (trimmed.startsWith("~/")) return join(homedir(), trimmed.slice(2));
+  return trimmed;
+}
+
+/**
+ * `--env-file` value for a rendered unit.
+ *
+ * A systemd specifier (`%h/…`, `%t/…`) is kept verbatim; anything else is made
+ * absolute (after `~` expansion) because systemd silently ignores a relative
+ * `EnvironmentFile=` path.
+ */
+export function resolveUnitEnvFilePath(raw: string): string {
+  const expanded = expandHomePath(raw);
+  if (expanded.startsWith("%")) return expanded;
+  return resolve(expanded);
+}
+
+/**
  * Parse a systemd-style `KEY=VALUE` environment file.
  *
  * Accepted: blank lines, `#` comment lines, optional `export ` prefixes,
- * `KEY=VALUE`, single/double quoted values (quotes stripped, simple `\n`/`\r`/
- * `\t`/`\"`/`\\` escapes honored inside double quotes) and trailing ` # …`
- * comments after unquoted values. Lines without an `=` or with a non-identifier
- * key (e.g. a stray paragraph) are ignored rather than rejected, so an operator's
- * hand-maintained daemon env file never blocks the CLI.
+ * `KEY=VALUE`, `\`-continued lines, single/double quoted values (quotes
+ * stripped, simple `\n`/`\r`/`\t`/`\"`/`\\` escapes honored inside double
+ * quotes) and trailing ` # …` comments after unquoted values. Lines without an
+ * `=` or with a non-identifier key (e.g. a stray paragraph) are ignored rather
+ * than rejected, so an operator's hand-maintained daemon env file never blocks
+ * the CLI.
  */
 export function parseEnvFileContent(raw: string): Record<string, string> {
   const values: Record<string, string> = {};
-  for (const rawLine of raw.split(/\r?\n/u)) {
+  for (const rawLine of joinLineContinuations(raw)) {
     let line = rawLine.trim();
     if (line.length === 0 || line.startsWith("#")) continue;
     if (line.startsWith("export ")) line = line.slice("export ".length).trim();
@@ -3074,7 +3124,11 @@ async function commandService(
 ): Promise<CommandOutcome> {
   const action = serviceAction(args.positionals[0]);
   const serviceName = flag(args, "name", "service-name");
-  const unitDir = flag(args, "unit-dir");
+  const unitDirFlag = flag(args, "unit-dir");
+  // `--unit-dir` follows the same `~` expansion as `--dir`; a relative value is
+  // resolved against the cwd once here, never by systemd.
+  const unitDir =
+    unitDirFlag !== undefined ? resolve(expandHomePath(unitDirFlag)) : undefined;
   const dryRun = bool(args, "dry-run");
   const dataDir = resolveDataDir(flag(args, "dir", "data-dir"), env);
   const hostFlag = flag(args, "host");
@@ -3086,7 +3140,11 @@ async function commandService(
     ...(hostFlag !== undefined ? { host: hostFlag } : {}),
     ...(portFlag !== undefined ? { port: portFlag } : {}),
   });
-  const envFilePath = flag(args, "env-file");
+  const envFileFlag = flag(args, "env-file");
+  // A unit `EnvironmentFile=` must be absolute (or a `%`-specifier): systemd
+  // ignores relative paths without a word, so `./daemon.env` is resolved here.
+  const envFilePath =
+    envFileFlag !== undefined ? resolveUnitEnvFilePath(envFileFlag) : undefined;
   const manage = {
     ...(serviceName !== undefined ? { serviceName } : {}),
     ...(unitDir !== undefined ? { unitDir } : {}),
@@ -3196,18 +3254,10 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
    * (`import-v1`, `serve`, `recall`, …) sees the same values through the normal
    * env lookup. `cortex service` is the exception: there `--env-file` names the
    * `EnvironmentFile=` written into the unit and is not read here.
+   *
+   * `--help` / `--version` return above, so `cortex --help --env-file /missing`
+   * still prints the help text instead of failing on a file it never needs.
    */
-  const envFileFlag = flag(args, "env-file", "envFile");
-  if (envFileFlag !== undefined && args.command !== "service") {
-    try {
-      env = { ...env, ...parseEnvFile(envFileFlag) };
-    } catch (error) {
-      const envelope = toErrorEnvelope(error);
-      if (wantsJson) writeOut(`${JSON.stringify(envelope)}\n`);
-      else writeErr(`cortex: ${envelope.error}\n`);
-      return { exitCode: 1, stdout, stderr, result: envelope };
-    }
-  }
 
   if (bool(args, "version") || args.command === "version") {
     const data = { success: true, name: "cortex", version: CORTEX_VERSION };
@@ -3219,6 +3269,18 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
     const data = { success: true, name: "cortex", version: CORTEX_VERSION, usage: HELP_TEXT };
     writeOut(wantsJson ? `${JSON.stringify(data)}\n` : HELP_TEXT);
     return { exitCode: 0, stdout, stderr, result: data };
+  }
+
+  const envFileFlag = flag(args, "env-file", "envFile");
+  if (envFileFlag !== undefined && args.command !== "service") {
+    try {
+      env = { ...env, ...parseEnvFile(envFileFlag) };
+    } catch (error) {
+      const envelope = toErrorEnvelope(error);
+      if (wantsJson) writeOut(`${JSON.stringify(envelope)}\n`);
+      else writeErr(`cortex: ${envelope.error}\n`);
+      return { exitCode: 1, stdout, stderr, result: envelope };
+    }
   }
 
   /**

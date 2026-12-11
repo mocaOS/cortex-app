@@ -25,7 +25,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 import { runCli, type CliRunResult } from "../src/index.ts";
@@ -34,6 +34,7 @@ import {
   defaultCliEntrypoint,
   installUserService,
   manualServiceCommand,
+  normalizeServiceName,
   parsePositivePort,
   renderSystemdUserUnit,
   resolveRuntimeBinary,
@@ -43,7 +44,12 @@ import {
   type RunSystemctl,
   type SystemctlOutcome,
 } from "../src/service.ts";
-import { parseEnvFile, parseEnvFileContent } from "../src/commands.ts";
+import {
+  expandHomePath,
+  parseEnvFile,
+  parseEnvFileContent,
+  resolveUnitEnvFilePath,
+} from "../src/commands.ts";
 
 type Json = Record<string, any>;
 
@@ -72,6 +78,16 @@ function parseJson(result: CliRunResult): Json {
   const line = result.stdout.trim().split("\n").filter(Boolean).pop();
   if (!line) throw new Error(`no JSON output (exit ${result.exitCode}): ${result.stderr}`);
   return JSON.parse(line) as Json;
+}
+
+/** Run a synchronous helper and return its `CortexError.code`, if it throws one. */
+function codeOfError(fn: () => unknown): string | undefined {
+  try {
+    fn();
+  } catch (error) {
+    return (error as { code?: string }).code;
+  }
+  return undefined;
 }
 
 async function cli(
@@ -116,6 +132,17 @@ describe("resolveRuntimeBinary", () => {
     const resolution = resolveRuntimeBinary(file);
     expect(resolution.valid).toBe(false);
     expect(resolution.reason).toContain("not executable");
+  });
+
+  test("rejects a directory: X_OK alone would accept /tmp", () => {
+    const resolution = resolveRuntimeBinary("/tmp");
+    expect(resolution.valid).toBe(false);
+    expect(resolution.reason).toContain("not a regular file");
+  });
+
+  test("rejects control characters in the interpreter path", () => {
+    expect(codeOfError(() => resolveRuntimeBinary("/opt/bun\u0000"))).toBe("invalid_request");
+    expect(codeOfError(() => resolveRuntimeBinary("/opt/bun\n/bin"))).toBe("invalid_request");
   });
 });
 
@@ -200,6 +227,98 @@ describe("renderSystemdUserUnit", () => {
       port: 8787,
     };
     expect(renderSystemdUserUnit(options)).toBe(renderSystemdUserUnit(options));
+  });
+
+  test("rejects control-character injection in every unit field", () => {
+    const base = () => ({
+      runtimePath: process.execPath,
+      cliEntrypoint: defaultCliEntrypoint(),
+      dataDir: tempDir(),
+      host: "127.0.0.1",
+      port: 8787,
+    });
+
+    // A newline would start a new directive (`EnvironmentFile=/etc/shadow`).
+    expect(
+      codeOfError(() =>
+        renderSystemdUserUnit({
+          ...base(),
+          dataDir: "/tmp/cortex\nEnvironmentFile=/etc/shadow",
+        }),
+      ),
+    ).toBe("invalid_request");
+    expect(
+      codeOfError(() =>
+        renderSystemdUserUnit({
+          ...base(),
+          cliEntrypoint: "/opt/cortex/bin.ts\nExecStartPre=/bin/sh -c bad",
+        }),
+      ),
+    ).toBe("invalid_request");
+    expect(
+      codeOfError(() => renderSystemdUserUnit({ ...base(), runtimePath: "/opt/bun\u0001" })),
+    ).toBe("invalid_request");
+    expect(
+      codeOfError(() => renderSystemdUserUnit({ ...base(), host: "127.0.0.1\r" })),
+    ).toBe("invalid_request");
+    expect(
+      codeOfError(() =>
+        renderSystemdUserUnit({ ...base(), envFilePath: "/etc/cortex.env\nRootDirectory=/" }),
+      ),
+    ).toBe("invalid_request");
+    expect(
+      codeOfError(() => renderSystemdUserUnit({ ...base(), serviceName: "cortex\nHack" })),
+    ).toBe("invalid_request");
+    expect(
+      codeOfError(() => renderSystemdUserUnit({ ...base(), serviceName: "cortex\u007f" })),
+    ).toBe("invalid_request");
+  });
+
+  test("escapes %, quotes and backslashes in ExecStart and Environment=PATH", () => {
+    const weird = '/opt/we"ird\\path%H/bin';
+    const unit = renderSystemdUserUnit({
+      runtimePath: weird,
+      cliEntrypoint: '/opt/we"ird\\path%H/bin.ts',
+      dataDir: "/tmp/%n data",
+      host: "127.0.0.1",
+      port: 8787,
+    });
+
+    // `%H` and `%n` are systemd specifiers: literal percents must be doubled.
+    expect(unit).toContain('ExecStart="/opt/we\\"ird\\\\path%%H/bin" "/opt/we\\"ird\\\\path%%H/bin.ts" serve');
+    expect(unit).toContain(
+      'Environment="PATH=/opt/we\\"ird\\\\path%%H:/usr/local/bin:/usr/bin:/bin"',
+    );
+    expect(unit).toContain('--dir "/tmp/%%n data"');
+    expect(unit.includes("/tmp/%n data")).toBe(false);
+    expect(unit.includes("%H/bin:/usr/local")).toBe(false);
+  });
+
+  test("normalizeServiceName rejects a leading dash and control characters", () => {
+    expect(codeOfError(() => normalizeServiceName("-H"))).toBe("invalid_request");
+    expect(codeOfError(() => normalizeServiceName("--now"))).toBe("invalid_request");
+    expect(codeOfError(() => normalizeServiceName("cortex\nbad"))).toBe("invalid_request");
+    expect(normalizeServiceName("cortex@work")).toBe("cortex@work");
+    expect(normalizeServiceName("cortex.service")).toBe("cortex");
+  });
+
+  test("rejects a relative EnvironmentFile path that systemd would silently ignore", () => {
+    const base = {
+      runtimePath: process.execPath,
+      cliEntrypoint: defaultCliEntrypoint(),
+      dataDir: tempDir(),
+      host: "127.0.0.1",
+      port: 8787,
+    };
+    expect(
+      codeOfError(() => renderSystemdUserUnit({ ...base, envFilePath: "./daemon.env" })),
+    ).toBe("invalid_request");
+    expect(
+      renderSystemdUserUnit({ ...base, envFilePath: "/etc/cortex/daemon.env" }),
+    ).toContain("EnvironmentFile=-/etc/cortex/daemon.env");
+    expect(renderSystemdUserUnit({ ...base, envFilePath: "%h/.config/cortex/cortex.env" })).toContain(
+      "EnvironmentFile=-%h/.config/cortex/cortex.env",
+    );
   });
 });
 
@@ -547,11 +666,68 @@ describe("cortex service CLI", () => {
     expect(data.unit).toContain("EnvironmentFile=-/definitely/missing/daemon.env");
   });
 
+  test("a relative --env-file is resolved to an absolute EnvironmentFile", async () => {
+    const unitDir = tempDir();
+    const { data } = await cliJson([
+      "service",
+      "install",
+      "--unit-dir",
+      unitDir,
+      "--env-file",
+      "./daemon.env",
+      "--dry-run",
+    ]);
+    const absolute = resolve("./daemon.env");
+    expect(absolute.startsWith("/")).toBe(true);
+    expect(data.unit).toContain(`EnvironmentFile=-${absolute}`);
+    expect(data.unit).not.toContain("EnvironmentFile=-./daemon.env");
+
+    // The default stays a systemd specifier, never made absolute.
+    const defaulted = await cliJson(["service", "install", "--unit-dir", unitDir, "--dry-run"]);
+    expect(defaulted.data.unit).toContain(`EnvironmentFile=-${DEFAULT_ENV_FILE}`);
+    expect(DEFAULT_ENV_FILE.startsWith("%")).toBe(true);
+  });
+
+  test("`--unit-dir` expands ~ like --dir does", async () => {
+    const { data } = await cliJson(["service", "install", "--unit-dir", "~/units", "--dry-run"]);
+    expect(data.unitPath).toBe(join(homedir(), "units", "cortex.service"));
+    expect(data.unitPath.includes("~")).toBe(false);
+  });
+
+  test("expandHomePath and resolveUnitEnvFilePath keep specifiers, absolutize paths", () => {
+    const home = homedir();
+    expect(expandHomePath("~")).toBe(home);
+    expect(expandHomePath("~/cortex.env")).toBe(join(home, "cortex.env"));
+    expect(expandHomePath(" /srv/cortex.env ")).toBe("/srv/cortex.env");
+    expect(resolveUnitEnvFilePath("%h/.config/cortex/cortex.env")).toBe(
+      "%h/.config/cortex/cortex.env",
+    );
+    expect(resolveUnitEnvFilePath("%t/cortex.env")).toBe("%t/cortex.env");
+    expect(resolveUnitEnvFilePath("./daemon.env")).toBe(resolve("./daemon.env"));
+    expect(resolveUnitEnvFilePath("~/daemon.env")).toBe(join(home, "daemon.env"));
+    expect(resolveUnitEnvFilePath("/etc/cortex/daemon.env")).toBe("/etc/cortex/daemon.env");
+  });
+
   test("the help text documents the service command and --env-file", async () => {
     const help = await runCli(["--help"], { env: baseEnv() });
     expect(help.stdout).toContain("service [install|status|uninstall]");
     expect(help.stdout).toContain("--env-file <path>");
     expect(help.stdout).toContain("--allow-default-embedder");
+  });
+
+  test("--help and --version win over a missing --env-file", async () => {
+    const missing = join(tempDir(), "missing.env");
+
+    const help = await runCli(["--help", "--env-file", missing], { env: baseEnv() });
+    expect(help.exitCode).toBe(0);
+    expect(help.stdout).toContain("Usage: cortex <command> [options]");
+    expect(help.stderr).toBe("");
+    expect(help.result).toMatchObject({ success: true, name: "cortex" });
+
+    const version = await runCli(["--version", "--env-file", missing], { env: baseEnv() });
+    expect(version.exitCode).toBe(0);
+    expect(version.stdout).toContain("cortex 2.0.0");
+    expect(version.stderr).toBe("");
   });
 });
 
@@ -692,6 +868,16 @@ describe("parseEnvFileContent", () => {
     expect(parsed.QUOTED).toBe('line1\nline2 with "quotes"');
     expect(parsed["1INVALID"]).toBeUndefined();
     expect(Object.keys(parsed)).not.toContain("not a key value line");
+  });
+
+  test("joins trailing-backslash continuation lines like EnvironmentFile=", () => {
+    const parsed = parseEnvFileContent(
+      "CONTINUED=abc\\\ndef\nTWO=tail\\\\\nNEXT=ok\n",
+    );
+    expect(parsed.CONTINUED).toBe("abcdef");
+    // An even number of trailing backslashes is a literal, not a continuation.
+    expect(parsed.TWO).toBe("tail\\\\");
+    expect(parsed.NEXT).toBe("ok");
   });
 });
 

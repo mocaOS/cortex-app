@@ -26,10 +26,11 @@ import {
   existsSync,
   mkdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { CortexError } from "@mocaos/cortex-core";
@@ -52,6 +53,43 @@ export const DEFAULT_ENV_FILE = "%h/.config/cortex/cortex.env";
 export function manualServiceCommand(serviceName: string = DEFAULT_SERVICE_NAME): string {
   const unit = `${normalizeServiceName(serviceName)}.service`;
   return `systemctl --user daemon-reload && systemctl --user enable --now ${unit}`;
+}
+
+// ---------------------------------------------------------------------------
+// unit-value hygiene
+// ---------------------------------------------------------------------------
+
+/** C0 controls plus DEL: a raw newline in a unit value starts a new directive. */
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/u;
+
+/** Reject unit injection: no field that lands in the file may carry controls. */
+function assertNoControlCharacters(value: string, field: string): void {
+  if (CONTROL_CHARACTERS.test(value)) {
+    throw new CortexError(
+      "invalid_request",
+      `invalid ${field}: control characters (newlines, tabs, DEL) are not allowed in a systemd unit`,
+    );
+  }
+}
+
+/**
+ * `%` starts a systemd specifier (`%h`, `%n`, `%t`, …). Anywhere a specifier is
+ * not intended, a literal percent must be written `%%` or systemd expands it.
+ */
+function escapeSystemdSpecifiers(value: string): string {
+  return value.replace(/%/gu, "%%");
+}
+
+/** Specifier + double-quote/backslash escaping for one quoted unit value. */
+function escapeSystemdQuoted(value: string): string {
+  return escapeSystemdSpecifiers(value)
+    .replace(/\\/gu, "\\\\")
+    .replace(/"/gu, '\\"');
+}
+
+/** systemd double-quote escaping for one `ExecStart=` argument. */
+function quoteSystemdArg(value: string): string {
+  return `"${escapeSystemdQuoted(value)}"`;
 }
 
 // ---------------------------------------------------------------------------
@@ -79,15 +117,30 @@ export interface RuntimeBinaryResolution {
  */
 export function resolveRuntimeBinary(execPath?: string): RuntimeBinaryResolution {
   const raw = execPath?.trim() ? execPath.trim() : process.execPath;
+  assertNoControlCharacters(raw, "interpreter path");
   const runtimePath = resolve(raw);
+  assertNoControlCharacters(runtimePath, "interpreter path");
   const runtimeDir = dirname(runtimePath);
 
-  if (!existsSync(runtimePath)) {
+  let stats;
+  try {
+    stats = statSync(runtimePath);
+  } catch {
     return {
       runtimePath,
       runtimeDir,
       valid: false,
       reason: `interpreter ${runtimePath} does not exist`,
+    };
+  }
+  // `existsSync` + `X_OK` also "passes" for a directory such as /tmp; a unit
+  // whose ExecStart names a directory dies with EACCES instead of starting.
+  if (!stats.isFile()) {
+    return {
+      runtimePath,
+      runtimeDir,
+      valid: false,
+      reason: `interpreter ${runtimePath} is not a regular file`,
     };
   }
   try {
@@ -196,25 +249,30 @@ export function defaultUserUnitDir(): string {
   return join(homedir(), ".config", "systemd", "user");
 }
 
+/** Unit directory with control-character screening (a newline would escape the path). */
+function resolveUnitDir(unitDir?: string): string {
+  if (unitDir !== undefined) assertNoControlCharacters(unitDir, "unitDir");
+  return resolve(unitDir ?? defaultUserUnitDir());
+}
+
 /** `<name>.service`, rejecting names systemd cannot address on a command line. */
 export function normalizeServiceName(serviceName?: string): string {
   const trimmed = serviceName?.trim();
+  assertNoControlCharacters(trimmed ?? "", "serviceName");
   const base = (trimmed && trimmed.length > 0 ? trimmed : DEFAULT_SERVICE_NAME).replace(
     /\.service$/u,
     "",
   );
-  if (!/^[A-Za-z0-9_.@-]+$/u.test(base)) {
+  // The leading character may not be `-`: `systemctl … --now -H` would be read
+  // as an option, not a unit name.
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.@-]*$/u.test(base)) {
     throw new CortexError(
       "invalid_request",
-      `invalid service name "${base}": use letters, digits, ".", "_", "@" or "-"`,
+      `invalid service name "${base}": use letters, digits, ".", "_", "@" or "-", ` +
+        `starting with a letter or digit (never "-")`,
     );
   }
   return base;
-}
-
-/** systemd double-quote escaping for one `ExecStart=` argument. */
-function quoteSystemdArg(value: string): string {
-  return `"${value.replace(/\\/gu, "\\\\").replace(/"/gu, '\\"')}"`;
 }
 
 /**
@@ -223,9 +281,21 @@ function quoteSystemdArg(value: string): string {
  * The content is deterministic (no timestamps, no host paths beyond the inputs)
  * so a re-install is a byte-for-byte idempotent write, and `--dry-run` output
  * can be diffed against the installed file.
+ *
+ * Every caller-supplied string is screened for control characters (a raw
+ * newline would inject a new directive) and every value that lands in the unit
+ * is escaped for systemd specifiers, double quotes and backslashes.
  */
 export function renderSystemdUserUnit(options: ServiceUnitOptions): string {
   const serviceName = normalizeServiceName(options.serviceName);
+  assertNoControlCharacters(options.runtimePath, "runtimePath");
+  assertNoControlCharacters(options.cliEntrypoint, "cliEntrypoint");
+  assertNoControlCharacters(options.dataDir, "dataDir");
+  assertNoControlCharacters(options.host, "host");
+  if (options.envFilePath !== undefined) {
+    assertNoControlCharacters(options.envFilePath, "envFilePath");
+  }
+
   const runtimePath = resolve(options.runtimePath);
   const runtimeDir = dirname(runtimePath);
   const cliEntrypoint = resolve(options.cliEntrypoint);
@@ -248,6 +318,15 @@ export function renderSystemdUserUnit(options: ServiceUnitOptions): string {
       `invalid --env-file "${envFilePath}": no whitespace allowed in a systemd EnvironmentFile path`,
     );
   }
+  // systemd silently ignores a relative EnvironmentFile= path, so a relative
+  // value is a caller bug, not an operator choice; specifiers (`%h/…`) are fine.
+  if (!envFilePath.startsWith("%") && !isAbsolute(envFilePath)) {
+    throw new CortexError(
+      "invalid_request",
+      `invalid --env-file "${envFilePath}": must be an absolute path or start with a ` +
+        `systemd specifier such as %h/ (systemd ignores relative EnvironmentFile= paths)`,
+    );
+  }
 
   return [
     "[Unit]",
@@ -259,10 +338,13 @@ export function renderSystemdUserUnit(options: ServiceUnitOptions): string {
     // The user manager starts units with an almost empty PATH; make the pinned
     // interpreter directory (and the usual system bins) resolvable for child
     // processes such as `git` and any package-manager shims the daemon shells out to.
-    `Environment="PATH=${runtimeDir}:/usr/local/bin:/usr/bin:/bin"`,
+    `Environment="PATH=${escapeSystemdQuoted(runtimeDir)}:/usr/local/bin:/usr/bin:/bin"`,
+    // `%h` (and any other specifier) is intentional here, so the path is not
+    // percent-escaped; a relative path would be silently ignored by systemd,
+    // which is why the CLI resolves it to an absolute one before rendering.
     `EnvironmentFile=-${envFilePath}`,
     `ExecStart=${quoteSystemdArg(runtimePath)} ${quoteSystemdArg(cliEntrypoint)} serve ` +
-      `--dir ${quoteSystemdArg(dataDir)} --host ${host} --port ${options.port}`,
+      `--dir ${quoteSystemdArg(dataDir)} --host ${escapeSystemdSpecifiers(host)} --port ${options.port}`,
     "Restart=on-failure",
     "RestartSec=3",
     "",
@@ -381,7 +463,7 @@ export async function installUserService(
   }
 
   const serviceName = normalizeServiceName(options.serviceName);
-  const unitDir = resolve(options.unitDir ?? defaultUserUnitDir());
+  const unitDir = resolveUnitDir(options.unitDir);
   const unitPath = join(unitDir, `${serviceName}.service`);
   const manualCommand = manualServiceCommand(serviceName);
   const unit = renderSystemdUserUnit({
@@ -508,7 +590,7 @@ export async function uninstallUserService(
   options: ServiceManageOptions = {},
 ): Promise<ServiceUninstallResult> {
   const serviceName = normalizeServiceName(options.serviceName);
-  const unitDir = resolve(options.unitDir ?? defaultUserUnitDir());
+  const unitDir = resolveUnitDir(options.unitDir);
   const unitPath = join(unitDir, `${serviceName}.service`);
   const manualCommand = manualServiceCommand(serviceName);
   const warnings: string[] = [];
@@ -601,7 +683,7 @@ export async function userServiceStatus(
   options: ServiceStatusOptions = {},
 ): Promise<ServiceStatusResult> {
   const serviceName = normalizeServiceName(options.serviceName);
-  const unitDir = resolve(options.unitDir ?? defaultUserUnitDir());
+  const unitDir = resolveUnitDir(options.unitDir);
   const unitPath = join(unitDir, `${serviceName}.service`);
   const unitFilePresent = existsSync(unitPath);
   const manualCommand = manualServiceCommand(serviceName);
