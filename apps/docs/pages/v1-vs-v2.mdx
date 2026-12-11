@@ -51,10 +51,33 @@ The comparison is mechanical because the architectures are not the same kind of 
 | Deploy | Docker Compose, image pulls, service wiring | `npx @mocaos/cortex init` then `cortex serve`; under 60 MB, cold start under 300 ms |
 | Surface | 157 route decorators in a ~9.9k-line `main.py`, 13 MCP tools including `ask_question` and `upload_document` | 8 composable tools, one governed write gateway |
 
-The uncomfortable v1 lesson is written down in [Why Cortex](/why-cortex-v2): v1 had more
-features than any competitor and less defensibility than a git repository of Markdown files,
-because it had no mechanism for *"this belief is wrong now, and here is everything that
-changed with it."* Every architectural decision on this page names that failure.
+## The honest state of v1
+
+Cortex v1 worked, and it is the reason this rewrite exists. The post-mortem has to be specific
+or the same mistakes come back under new names.
+
+v1 was a mandatory multi-service stack: Neo4j (~9 GB amd64 image), Next.js, nginx, an
+in-instance apps platform, a chat harness, and a server-side extraction bill that grew with
+every document. One `main.py` held roughly 9.9k lines and 157 route decorators. The graph and
+provenance were real; the packaging was a product to adopt instead of a memory to embed.
+
+The uncomfortable lesson, written down because it drives every architectural decision below:
+**v1 had more features than any competitor and less defensibility than a git repository of
+Markdown files — because it had no mechanism for *"this belief is wrong now, and here is
+everything that changed with it."***
+
+### Every change is a named failure
+
+| v1 failure | Evidence from v1 | Current architecture |
+| --- | --- | --- |
+| Wrong layer: an app host, not a memory slice | 13 route decorators for apps, app storage, grants, a bundled chat harness | Delete the app host and chat UI. Own records, retrieval and sync; builders vibecode around MCP/SDK/HTTP/CLI. |
+| Wrong cost structure | LLM extraction on the write path, agent loops inside the server | Zero mandatory generative model on write. Tier A runs offline with zero keys; optional parallel enrichment is opt-in and stamped as `builder.model` + `builder.endpoint`. |
+| Wrong truth model | Document → Chunk → Entity → Community, no belief lifecycle, no per-claim retraction | Evidence + Belief, six standings, two clocks, `derived_from[]`, verbatim quotes. |
+| Wrong correction model | Re-processing reset curation; deleting a document dropped derived links but could not rebuild a summary | Barrier-first cascade: withdraw → rebuild from retained support → republish predecessor-closed, with counterfactual survival. |
+| Wrong tenancy | `collection_id` was a filter; graph legs still leaked global metadata | Scope is a schema key with an acceptance policy, enforced before `k` on every arm including PPR and background jobs. |
+| No authorship | API-key identity plus client-set `source:`/`harness:` tags | Ed25519 per principal, `recorded_by` × `asserted_by` kept distinct, approval bound to a payload hash. |
+| Wrong export | A knowledge-only ZIP with no manifest and no dry run | Lossless signed record export + OKF v0.2 Markdown projection + a `v1-import` that verifies dimensions and refuses rather than corrupts. |
+| Wrong surface | 13 tools including `ask_question` and `upload_document` — the server did the thinking | 8 composable tools: recall, record, assert, forget, graph, work, watch, scopes. |
 
 ## The `quick` tier ladder — 206 documents, 28 queries
 

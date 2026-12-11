@@ -1,0 +1,54 @@
+---
+title: Why Cortex
+description: Why agent swarms need accountable institutional memory — the eight-element wedge with the tests that prove it, what is not the moat, and who Cortex is built for.
+---
+
+Intelligence is commoditized. Frontier models converge every quarter, and teams now run persistent agents across engineering, research, support, and operations. The moment you live with agents every day, you hit the same wall: **retrieval finds passages, but it cannot tell an organization what it actually knows, who vouched for it, or what changed when a fact turned out to be wrong.**
+
+A vector store or Markdown folder can store what an agent said. It cannot answer *"this belief is wrong now — show me every summary, edge, vector, and synced copy that depended on it, and prove it is gone."* Cortex exists to close that gap in one embedded SQLite file you own, with zero mandatory server-side LLM bill.
+
+## The eight-element wedge
+
+Each element names its nearest occupant in the field and the automated proof we ship. This is the claim ledger: it is meant to be attacked.
+
+| # | Element | Nearest occupant | Our proof |
+| --- | --- | --- | --- |
+| 1 | **One governed write gateway** for every mutation | Eleven systems carry all seven epistemic marks; zero have one door | `gateway.no_bypass_path` + an in-process module-graph scan and an out-of-band-insert detection test |
+| 2 | **Value-keyed rejection ledger** — scoped, normalised, consulted on write and ingest | 74 systems have some tombstone; none document normalisation or ledger durability | Five tombstone tests including a Unicode look-alike attack and a reject → supersede → restate laundering sequence |
+| 3 | **Dependency edges on every derived artifact** — fact, relation, entity, summary, community, vector, projection, replicated copy | Zep stops at one hop; RisuAI stores one message-id set per summary | `evidence.source_delete_reaches_derived` + rebuild equality + a cascade trace from summary back to quote |
+| 4 | **Cascading correction that survives reindex and re-ingestion** (A→B→A in five shapes) and retraction without replacement | Multi-hop selective forgetting sits at 28% or less for every measured method | The conformance matrix, which names exactly these two cases |
+| 5 | **Contested as stored state**, with visible dissent, never a silent overwrite | Hindsight merges contradictions into one narrative; Lore flags conflicts read-only | `recall` returns the accepted view, the dissent, both authors and both quotes |
+| 6 | **Sybil-resistant acceptance** — distinct principals, evidence roots, machines | Nobody: a quorum of agents is not a quorum of principals | Five agents under one human stay `proposed` in a team scope |
+| 7 | **Deletion that follows a share** — monotonic signed tombstones ahead of content, hash denylist, per-replica receipts | No measured system passes "0 have deletion that follows a share" | `deletion.absent_from_shared_copies` on a real second replica, then re-feed the source |
+| 8 | **Offline-verifiable audit trail** — content-free, hash-chained, signed | Lethe proves one deletion in one store; 0/6 audited products export with provenance | `cortex verify --db ... --keys ...` prints PASS/FAIL and the first divergence index |
+
+Plus the cost structure that makes 1–8 adoptable on day one: **zero mandatory server LLM bill**. Tier A runs completely offline and keyless in milliseconds over FTS5, Auto-KG, HippoRAG-2 PPR, and a built-in CPU reranker; higher tiers (B/C/D) are opt-in environment variables over the exact same SQLite file, so your cost falls every time open models get cheaper and faster.
+
+## What is not the wedge
+
+Stated plainly, because over-claiming is how this category loses credibility.
+
+| Illusion | Why it dies |
+| --- | --- |
+| "Our file format is the moat" | SQLite's format is public domain; MCP and Agent Skills were both donated to foundations |
+| "Accumulated memory creates data gravity" | Records export cleanly and buyers price portability in; the switching cost is re-deriving trust, not moving bytes |
+| "Benchmark leadership" | The same dataset name has spread 30–45 points between runs; vendor numbers are vendor-run |
+| "A marketplace of knowledge, paid per query" | Organic paid-agent volume is a rounding error and 87% of it sits in ten wallets |
+| "MCP distribution" | 37,000+ servers, 95% free, no ranking by installs — being entrant 37,620 is not distribution |
+| "Feature parity with the leaders" | 796 catalogued systems; parity is the definition of a commodity |
+
+So we lead with the three claims a team can test in an afternoon: **correct once, corrected everywhere**, **delete the source and the derivatives are gone**, and **an acceptance an auditor can re-verify without us**.
+
+## What we do not claim
+
+- Not "GDPR compliant" — Cortex is software; it is designed to make Art. 17/16/5(1)(e) *demonstrable*.
+- Not "erasure guaranteed on every replica" — a hostile or offline device can withhold acknowledgement; we ship signed per-replica receipts and a hub-only compliance mode.
+- Not "embeddings are anonymous" — embeddings are derived personal data and are deleted and rebuilt with the payload.
+- Not "more accurate answers by magic" — conflict-preserving memory keeps dissent visible instead of collapsing it; we publish every judge-free retrieval suite and every trade-off in [Models and tiers](/guides/models-and-tiers).
+- Not "no model involved" — the core engine runs offline with zero keys at Tier A, and optional embedding, reranking, and parallel graph-enrichment models plug in whenever your workload needs them.
+
+## Who Cortex is built for
+
+Not a hobbyist who only wants a static search box. Cortex is built for teams and builders running persistent agents against real institutional knowledge — where multiple agents and humans write into a shared store, contradictions must stay visible, deletions must cascade provably, and every answer has to trace back to signed evidence.
+
+Ready to test the claims? Start with the [quickstart](/quickstart), walk through the [record model](/concepts/record-model), or inspect the measured retrieval ladder in [Models and tiers](/guides/models-and-tiers). Upgrading from v1 or curious about the architectural history? See [v1 vs v2](/v1-vs-v2) and [Migrating from v1](/guides/migrating-from-v1).

@@ -71,7 +71,7 @@ const config: ZudokuConfig = {
       icon: "sparkles",
       items: [
         "/introduction",
-        "/why-cortex-v2",
+        "/why-cortex",
         "/quickstart",
         "/installation",
         "/harness-wiring",
