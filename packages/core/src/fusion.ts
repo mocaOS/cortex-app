@@ -641,7 +641,16 @@ export function selectWithCosineDedupAndBackfill<T>(
     }
     if (duplicateIndex >= 0) {
       const incumbent = selected[duplicateIndex] as T;
-      if (options.preferReplacement?.(incumbent, item) === true) {
+      // The replacement must stay pairwise-distinct from every *other*
+      // already-selected item: a candidate that is also a near-duplicate of a
+      // different incumbent cannot take this slot without breaking the
+      // dedup invariant.
+      const duplicatesOther =
+        vectors.some((reference, index) => {
+          if (index === duplicateIndex || reference === undefined) return false;
+          return cosineOfVectors(vector, reference) >= similarityThreshold;
+        });
+      if (!duplicatesOther && options.preferReplacement?.(incumbent, item) === true) {
         // Canonical-over-paraphrase: the richer candidate takes the slot the
         // shorter near-duplicate incumbent held; nothing is dropped.
         selected[duplicateIndex] = item;

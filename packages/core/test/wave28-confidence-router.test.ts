@@ -881,6 +881,24 @@ describe("phase 4 calibration", () => {
     expect(decision.route).toBe("escalated");
     expect(decision.reasonCodes).toContain("multihop_or_global_cue");
   });
+
+  test("a genuine two-sub-query nested chain still takes the crisp dense floor", () => {
+    // Positive coverage of `CRISP_DENSE_MAX_SUBQUERIES = 2`: a question the
+    // decomposer genuinely splits into two micro-queries ("archive record" /
+    // "which year") is still answerable by one crisp passage when no relative
+    // clause or possessive bridge names a second hop.
+    const query = "What did the archive record in which year?";
+    const decomposition = decomposeQuery(query);
+    expect(decomposition.kind).toBe("nested_multihop");
+    expect(decomposition.subQueries.length).toBe(2);
+    expect(hasRelativeBridgeClause(query)).toBe(false);
+    expect(hasPossessiveOrChainedBridge(query)).toBe(false);
+
+    const assessment = assessConfidence({ query, fusedTop5: PARAPHRASE_WINDOW });
+    expect(assessment.components.isMultihopOrGlobal).toBe(false);
+    expect(assessment.confidence).toBeGreaterThanOrEqual(DEFAULT_ROUTER_TAU);
+    expect(routeQuery(assessment).route).toBe("routed_fast");
+  });
 });
 
 // ---------------------------------------------------------------------------

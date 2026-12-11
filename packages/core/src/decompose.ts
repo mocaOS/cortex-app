@@ -446,10 +446,12 @@ function splitNestedPieces(query: string): NestedPiece[] {
 const INDIRECT_WHO_COMPLEMENT =
   /\b(?:about|over|regarding|concerning|on|whether)\s+who\b/iu;
 /**
- * Every strong nested marker *except* bare `who`. `who` is structurally
- * ambiguous (relative clause vs. wh-complement), so it only counts as a strong
- * hop when the question otherwise anchors an entity or carries one of these
- * unambiguous relation markers.
+ * Every strong nested marker *except* bare `who`. A later relative `who`
+ * ("the collector who bought …") is handled separately by
+ * {@link hasStrongRelativeWho} because its structural meaning depends on where
+ * it sits: a sentence-initial `who` is the interrogative head, an indirect
+ * wh-complement is not a hop, and only a mid-sentence relative `who` names a
+ * second entity.
  */
 const STRONG_NESTED_MARKER_NO_WHO =
   /\b(scored\s+by|directed\s+by|written\s+by|produced\s+by|performed\s+by|in\s+which|located\s+in|born\s+in|of\s+the|from\s+the|by\s+the)\b/iu;
@@ -460,24 +462,47 @@ const STRONG_NESTED_MARKER_NO_WHO =
  * clauses ask for two different facts.
  */
 const COORDINATE_WH_CLAUSE = /(?:\band\b|,)\s+(?:where|when|which|who)\b/iu;
+/**
+ * A relative `that`/`which` clause that introduces a determiner + noun
+ * ("the film that the studio produced") is a second fact by syntax. It is the
+ * residual strong marker for a chain whose only `who` is the sentence head.
+ */
+const RELATIVE_THAT_CLAUSE =
+  /\b(?:that|which)\s+(?:the|a|an|my|your|his|her|their|our|its)\s+\p{L}/iu;
+
+/**
+ * Does the question contain a *relative* `who` — one that sits mid-sentence and
+ * is not the object of an indirect-question preposition?
+ *
+ * "Who composed the opera that the collector who bought the villa commissioned?"
+ * has two `who`s: the sentence-initial interrogative head and the relative
+ * `collector who`. The second is a genuine bridge clause even with zero proper
+ * nouns, while "… about who owns …" and a lone `"Who …?"` are not.
+ */
+function hasStrongRelativeWho(text: string): boolean {
+  for (const match of text.matchAll(/\bwho\b/giu)) {
+    const index = match.index ?? 0;
+    if (index === 0) continue;
+    const before = text.slice(0, index);
+    if (INDIRECT_WHO_COMPLEMENT.test(`${before.slice(-24)}who`)) continue;
+    return true;
+  }
+  return false;
+}
 
 function decomposeNested(query: string): QueryDecomposition | null {
   const pieces = splitNestedPieces(query);
   if (pieces.length < 2) return null;
-  const anchors = extractAnchorEntities(query);
   const hasUnambiguousMarker =
     STRONG_NESTED_MARKER_NO_WHO.test(query) ||
     /\b(?:of|by|in|from|for)\s+\p{Lu}/u.test(query) ||
-    COORDINATE_WH_CLAUSE.test(query);
-  const hasWho = /\bwho\b/iu.test(query);
-  // A bare `who` is only a hop when it is not an indirect wh-complement and the
-  // question either anchors an entity or carries an unambiguous relation marker.
-  // "What disagreement arose about who owns the artwork?" (zero anchors, `about
-  // who`) therefore stays `"simple"`, while "… the artist who painted Head I"
-  // keeps its `of the` + `Head I` anchor and stays a nested chain.
-  const whoIsStrong =
-    hasWho && !INDIRECT_WHO_COMPLEMENT.test(query) && (anchors.length > 0 || hasUnambiguousMarker);
-  if (!hasUnambiguousMarker && !whoIsStrong) return null;
+    COORDINATE_WH_CLAUSE.test(query) ||
+    RELATIVE_THAT_CLAUSE.test(query);
+  // A relative `who` is a hop whenever it is mid-sentence and not an indirect
+  // wh-complement; zero-anchor chains like "… the collector who bought …" still
+  // decompose. "What disagreement arose about who owns the artwork?" (`about
+  // who`) and a lone sentence-initial "Who …?" stay `"simple"`.
+  if (!hasUnambiguousMarker && !hasStrongRelativeWho(query)) return null;
   const cleaned = pieces.map((piece) => cleanClause(piece.clause));
   const reversed = [...cleaned].reverse();
   const inner = clauseQuery(reversed[0] ?? "");

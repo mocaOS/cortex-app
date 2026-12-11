@@ -109,6 +109,37 @@ function linkEvidence(fixture: Fixture, evidenceId: string, entityId: string): v
   );
 }
 
+let rawSeq = 0;
+/** Minimal raw evidence row (no FTS/crypto) for high-cardinality fixtures. */
+function seedRawEvidence(
+  fixture: Fixture,
+  evidenceId: string,
+  integrity: "verified_internal" | "untrusted_external" = "verified_internal",
+): void {
+  rawSeq += 1;
+  fixture.engine.writeGateway.run(
+    `INSERT OR IGNORE INTO evidence
+       (id, scope_id, content_hash, content, source_uri, source_class,
+        recorded_by, asserted_by, retrieved_at, recorded_at, status, integrity,
+        embedder_id, dim, crypto_shred, signature, seq)
+     VALUES (?, ?, ?, ?, ?, 'test', ?, ?, ?, ?, 'active', ?, 'test-embedder', 2, 0, ?, ?)`,
+    [
+      evidenceId,
+      fixture.scopeId,
+      `hash-${evidenceId}`,
+      `content ${evidenceId}`,
+      `doc://${evidenceId}`,
+      fixture.human.principalId,
+      fixture.human.principalId,
+      NOW,
+      NOW,
+      integrity,
+      `sig-${evidenceId}`,
+      10_000_000 + rawSeq,
+    ],
+  );
+}
+
 /** Uncalibrated embedder: no dense lane, so only the graph/lexical legs answer. */
 class OrthogonalEmbedder implements Embedder {
   readonly id = "test-wave40-orthogonal@2";
@@ -318,6 +349,75 @@ describe("Wave 40C-1b: PathRAG entity_links evidence", () => {
       fixture.engine.close();
     }
   });
+
+  test("a high-df entity sorting first never starves a rare entity after it (P1-1)", async () => {
+    const fixture = setup("scope:w40-starve");
+    try {
+      // The hub sorts before the rare entity and has one more link than the
+      // historical 4,000-row read cap, so a raw ordered LIMIT would return only
+      // hub rows and starve the rare entity entirely.
+      addEntity(fixture, "ent_aaa_hub", "AAA Hub", "Person");
+      addEntity(fixture, "ent_zzz_rare", "ZZZ Rare", "Person");
+      const rareA = await record(fixture, "ev-w40-starve-rare-a", "Rare A record.");
+      const rareB = await record(fixture, "ev-w40-starve-rare-b", "Rare B record.");
+      linkEvidence(fixture, rareA, "ent_zzz_rare");
+      linkEvidence(fixture, rareB, "ent_zzz_rare");
+      for (let index = 0; index < 4_001; index += 1) {
+        const id = `ev-w40-starve-hub-${index}`;
+        seedRawEvidence(fixture, id);
+        linkEvidence(fixture, id, "ent_aaa_hub");
+      }
+      const rows = bridgeProbe(fixture).collectEntityLinkEvidence(
+        fixture.scopeId,
+        ["ent_aaa_hub", "ent_zzz_rare"],
+        8,
+      );
+      expect(rows.some((row) => row.entityId === "ent_aaa_hub")).toBe(false);
+      expect(rows.map((row) => row.entityId)).toContain("ent_zzz_rare");
+      expect(rows.map((row) => row.evidenceId).sort()).toEqual([rareA, rareB].sort());
+    } finally {
+      fixture.engine.close();
+    }
+  });
+
+  test("untrusted links never inflate a rare entity past the hub ceiling (P2-9)", async () => {
+    const fixture = setup("scope:w40-untrusted-inflate");
+    try {
+      addEntity(fixture, "ent_person_rare", "Rare", "Person");
+      const trusted: string[] = [];
+      for (let index = 0; index < 2; index += 1) {
+        const id = await record(fixture, `ev-w40-inflate-trusted-${index}`, `Trusted ${index}.`);
+        trusted.push(id);
+        linkEvidence(fixture, id, "ent_person_rare");
+      }
+      const untrusted: string[] = [];
+      for (let index = 0; index < 6; index += 1) {
+        const id = await record(
+          fixture,
+          `ev-w40-inflate-untrusted-${index}`,
+          `Untrusted ${index}.`,
+          "untrusted_external",
+        );
+        untrusted.push(id);
+        linkEvidence(fixture, id, "ent_person_rare");
+      }
+      // 8 raw links would exceed a ceiling of 4; only the 2 trusted, active
+      // links may count, so the rare entity is admitted and only trusted rows
+      // are returned.
+      const rows = bridgeProbe(fixture).collectEntityLinkEvidence(
+        fixture.scopeId,
+        ["ent_person_rare"],
+        4,
+        (evidenceId) => !untrusted.includes(evidenceId),
+      );
+      expect(rows.map((row) => row.evidenceId).sort()).toEqual([...trusted].sort());
+      for (const id of untrusted) {
+        expect(rows.map((row) => row.evidenceId)).not.toContain(id);
+      }
+    } finally {
+      fixture.engine.close();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -338,6 +438,30 @@ describe("Wave 40C-2: decomposeQuery structural fixes", () => {
     );
     expect(decomposition.kind).toBe("nested_multihop");
     expect(decomposition.subQueries.length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("a zero-anchor mid-sentence relative `who` still decomposes", () => {
+    // "collector who" is a relative clause, not the indirect wh-complement
+    // "about who", so a chain with no proper nouns still decomposes.
+    const decomposition = decomposeQuery(
+      "Who composed the opera that the collector who bought the villa commissioned?",
+    );
+    expect(decomposition.kind).toBe("nested_multihop");
+    expect(decomposition.subQueries.length).toBeGreaterThanOrEqual(2);
+    const joined = decomposition.subQueries.join("\n").toLowerCase();
+    expect(joined).toContain("collector");
+    expect(joined).toContain("opera");
+  });
+
+  test("a sentence-initial `who` with a relative `that` chain still decomposes", () => {
+    const decomposition = decomposeQuery(
+      "Who directed the film that the studio's founder produced?",
+    );
+    expect(decomposition.kind).toBe("nested_multihop");
+    expect(decomposition.subQueries.length).toBeGreaterThanOrEqual(2);
+    const joined = decomposition.subQueries.join("\n").toLowerCase();
+    expect(joined).toContain("directed");
+    expect(joined).toContain("studio");
   });
 
   test("how-do … differ is a comparison with BOTH arms", () => {
@@ -541,6 +665,30 @@ describe("Wave 40C-4: canonical-over-paraphrase dedup", () => {
       0.9,
     );
     expect(ungated.selected.map((item) => item.id)).toEqual(["first", "off-domain"]);
+  });
+
+  test("preferReplacement never swaps in a candidate that duplicates another selected item (P2-11)", () => {
+    // `candidate` is a near-duplicate of BOTH `a` and `b`, while `a` and `b`
+    // are pairwise distinct. Replacing `a` would leave `candidate` >= threshold
+    // to `b`, breaking the pairwise-distinctness invariant, so it must be
+    // dropped instead.
+    const a: DedupItem = { id: "a", content: "a", score: 0.9 };
+    const b: DedupItem = { id: "b", content: "b", score: 0.89 };
+    const candidate: DedupItem = { id: "candidate", content: "a much richer candidate", score: 0.88 };
+    const vectors3 = new Map<string, Float32Array>([
+      ["a", new Float32Array([1, 0, 0])],
+      ["b", new Float32Array([0, 1, 0])],
+      ["candidate", new Float32Array([Math.SQRT1_2, Math.SQRT1_2, 0])],
+    ]);
+    const selection = selectWithCosineDedupAndBackfill(
+      [a, b, candidate],
+      3,
+      (item) => vectors3.get(item.id),
+      0.6,
+      { preferReplacement: () => true },
+    );
+    expect(selection.selected.map((item) => item.id)).toEqual(["a", "b"]);
+    expect(selection.dropped).toBe(1);
   });
 });
 
@@ -755,6 +903,108 @@ describe("Wave 40C-5: verification-only charges one pipeline and one call", () =
       expect(response.stats.router?.llmCalls).toBe(1);
     } finally {
       fixture.engine.close();
+    }
+  });
+
+  test("verification rewrites only evidence slots and keeps a reserved belief in place (P2-14)", async () => {
+    const decomposer = new VerifyingDecomposer();
+    const engine = new CortexEngine({
+      now: () => NOW,
+      embedder: new ClaimEmbedder(),
+      queryDecomposer: decomposer,
+    });
+    try {
+      const evidence = (id: string, score: number) => ({
+        id,
+        type: "evidence" as const,
+        scopeId: "scope:x",
+        score,
+        content: `Evidence ${id}.`,
+        instruction: false,
+        contentHash: `hash-${id}`,
+        integrity: "verified_internal" as const,
+        recordedAt: NOW,
+      });
+      const belief = {
+        id: "belief-reserved",
+        type: "belief" as const,
+        scopeId: "scope:x",
+        score: 0.5,
+        content: "Reserved belief body.",
+        instruction: false,
+        contentHash: "hash-belief",
+        integrity: "verified_internal" as const,
+        recordedAt: NOW,
+        kind: "claim",
+        claimKey: "claim",
+        standing: "active",
+        citations: [],
+        derivedFrom: [],
+      };
+      const evA = evidence("ev-a", 0.9);
+      const evC = evidence("ev-c", 0.8);
+      const response = {
+        status: "ok",
+        items: [evA, belief, evC],
+        watchDeltas: [],
+        fencedContext: "",
+        stats: {
+          scopeId: "scope:x",
+          query: CLAIM,
+          k: 3,
+          fts: { candidates: 0, bestScore: 0 },
+          vector: { candidates: 0, bestScore: 0 },
+          ppr: { candidates: 0, bestScore: 0 },
+          fusedCandidates: 0,
+          returned: 3,
+          abstained: false,
+          elapsedMs: 0,
+          reranked: false,
+          rerankMs: 0,
+          recognitionMemory: false,
+          recognitionFiltered: false,
+          propositionsLifted: 0,
+          triplesMatched: 0,
+          contextHits: 0,
+          communitiesMatched: 0,
+          excerptedItems: 0,
+          usedTokens: 0,
+        },
+        instruction: false,
+      };
+      const fast = {
+        response,
+        telemetry: { claimVerificationCandidates: [evA, evC] },
+      };
+      const policy = choosePolicy({ query: CLAIM, confidence: 0.9, tau: 0.55 });
+      const result = (await (
+        engine as unknown as {
+          applyClaimVerificationToFastResult(
+            request: unknown,
+            fast: unknown,
+            confidence: number,
+            tau: number,
+            policy: unknown,
+            routedFastResponse: () => unknown,
+          ): Promise<typeof response>;
+        }
+      ).applyClaimVerificationToFastResult(
+        { scopeId: "scope:x", query: CLAIM, k: 3 },
+        fast,
+        0.9,
+        0.55,
+        policy,
+        () => response,
+      )) as typeof response;
+      // The verified order reverses the two evidence candidates; the belief
+      // keeps its exact slot.
+      expect(result.items).toHaveLength(3);
+      expect(result.items[1]?.id).toBe("belief-reserved");
+      expect(result.items[1]?.type).toBe("belief");
+      expect(result.items[0]?.id).toBe("ev-c");
+      expect(result.items[2]?.id).toBe("ev-a");
+    } finally {
+      engine.close();
     }
   });
 
