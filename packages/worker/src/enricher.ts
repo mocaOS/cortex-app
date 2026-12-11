@@ -93,6 +93,28 @@
  *    `listDeterministicContextTargets` and `ensureDeterministicContext(s)`
  *    serve the Track 35-4 bridge and context work without a schema change.
  *
+ * Wave 36 wiring (LLM ingestion efficiency phase 3, zero new env vars):
+ *  - **Wire-shape tolerance.** `decodeExtractionWire` accepts the chunk slot as
+ *    a number, an integer string (`"0"`) or a one-element array (`[0]`,
+ *    `["0"]`), defaults an omitted slot on a 1-chunk pack to `0`, ignores a
+ *    harmless `E`-scaffold echo, resolves a literal entity name onto the
+ *    scaffold and strips a duplicated `<subject>#` attribute prefix. A
+ *    single-chunk wire rejection retries once in the legacy JSON form before a
+ *    chunk is ever booked failed, so `graphComplete` stays 100%.
+ *  - **L1 coherent packs.** Ten coherent cross-document chunks / 11,000 chars
+ *    per call (from four / 7,500), still clustered by shared Auto-KG entities.
+ *  - **L7 content-proportional budget.** A pack's output budget also scales
+ *    with its content length, so one 14,000-char window is not starved.
+ *  - **L3 deterministic value claims.** `extractDeterministicValueClaims`
+ *    emits verbatim, entity-scoped claims for dates, percentages, quantities
+ *    with a unit and technical codes at zero model calls, asserted through the
+ *    existing `assertClaims` / `WriteGateway` path.
+ *  - **L6 template-first, batched community digests.** A tiny cluster carrying
+ *    one or two grounded claims is templated at zero calls; the rest are
+ *    summarized four per call with a per-community fallback.
+ *  - **P0 telemetry.** `cachedInputTokens` (prefix-cache) and `phaseWallMs`
+ *    (per-phase wall clock) are forwarded into the ladder receipt.
+ *
  * The worker owns no schema of its own: `ensureGraphEnrichmentSchema()` is
  * idempotent and compatible with `EnrichmentStore` (`packages/core`).
  */
@@ -113,6 +135,7 @@ import {
   cosineFloat32,
   ensureEnrichmentSchema,
   extractAutoEntities,
+  extractDeterministicValueClaims,
   extractJoinKeys,
   float32ToBytes,
   isEligibleForCommunitySummary,
@@ -161,6 +184,7 @@ import {
   type PrincipalKeypair,
   type ResolvedMention,
   type ScopeOntology,
+  type SubjectMention,
   type SurfaceResolutionIndex,
   type SystemOneDecisionsClient,
 } from "@mocaos/cortex-core";
@@ -178,6 +202,7 @@ import { resolveWriteTemporalBounds } from "@mocaos/cortex-core";
 import type {
   GraphEnrichmentEfficiencyCounters,
   GraphEnrichmentPhaseCalls,
+  GraphEnrichmentPhaseWallMs,
 } from "./types.ts";
 import {
   buildWireScaffold,
@@ -246,6 +271,19 @@ export interface GraphEnrichmentProgress {
    * the cross-document bridge links this run wrote). Additive and optional.
    */
   efficiency?: GraphEnrichmentEfficiencyCounters;
+  /**
+   * Wave 36 (P0): prompt tokens the provider served from its prefix/KV cache,
+   * aggregated over every call of the run. Additive and optional — the field is
+   * absent when no endpoint reported cache telemetry, so a reader can tell
+   * "not reported" from "no cache hits".
+   */
+  cachedInputTokens?: number;
+  /**
+   * Wave 36 (P0): observed wall-clock milliseconds per phase, timed with
+   * `performance.now()` in `run()`. Additive and optional; a phase a run did
+   * not execute is absent.
+   */
+  phaseWallMs?: GraphEnrichmentPhaseWallMs;
   inputTokens: number;
   outputTokens: number;
   elapsedMs: number;
@@ -269,11 +307,12 @@ export interface GraphEnrichmentOptions {
   chunksPerCall?: number;
   /**
    * Wave 34: short chunks from *different* documents packed into one
-   * extraction call (default 4, clamped 1..12) and `7,500` characters per
-   * cross-document pack. Candidates are clustered by shared Auto-KG entities
-   * before packing, so a pack carries topically related documents rather than
-   * random ones. Same-document packs keep the full {@link chunksPerCall}
-   * budget; this cap applies to cross-document packs only.
+   * extraction call (default 10 since Wave 36, clamped 1..12) and `11,000`
+   * characters per cross-document pack. Candidates are clustered by shared
+   * Auto-KG entities before packing, so a pack carries topically related
+   * documents rather than random ones. Same-document packs keep the full
+   * {@link chunksPerCall} budget; this cap applies to cross-document packs
+   * only.
    */
   maxCrossDocChunks?: number;
   /**
@@ -366,6 +405,20 @@ export interface GraphEnrichmentOptions {
    * Default `true`, zero LLM calls, idempotent by content hash.
    */
   joinKeys?: boolean;
+  /**
+   * Wave 36 (L3): run the zero-LLM deterministic value-claim pre-pass for
+   * verbatim sentences that name a known entity and carry a date, percentage,
+   * quantity with a unit or a technical code. Default `true`; the claims still
+   * go through the existing `assertClaims` / `WriteGateway` verbatim path, so
+   * I11 integrity and the `forget()` cascade are unchanged.
+   */
+  deterministicValueClaims?: boolean;
+  /**
+   * Wave 36 (L6): communities summarized per LLM call (default 4, clamped
+   * 1..8). A missing community in a batch answer falls back to its own call,
+   * so a smaller batch never loses a digest.
+   */
+  communitiesPerCall?: number;
   onProgress?: (progress: GraphEnrichmentProgress) => void;
   signal?: AbortSignal;
 }
@@ -381,18 +434,20 @@ const MAX_BATCH_CHARS = 14_000;
 /**
  * Wave 34 — cross-document short-chunk packing.
  *
- * Twelve *random* one-chunk documents in one window give every document ~340
- * output tokens, which is exactly the budget that truncated their JSON and lost
- * the Wave 33 `-54%` beliefs / `-48%` typed relations. Four *coherent* documents
- * (~`1,000+` output tokens each), clustered by shared Auto-KG entities, recover
- * the lost graph density while still cutting calls 4x versus one chunk per call.
- * Same-document packs keep the full {@link MAX_CHUNKS_PER_CALL} budget.
+ * Wave 36 (L1) raises the default from four to ten *coherent* documents and the
+ * pack ceiling from `7,500` to `11,000` characters (~2,750 content tokens):
+ * one pack now pays the prompt overhead once for a real topical cluster
+ * instead of four times, which cut short-document extract calls from ~533 to
+ * ~240 on the ladder corpus. Coherent clustering is unchanged — ten *random*
+ * documents would truncate every answer, ten *related* documents give each one
+ * ~500–1,000 output tokens. Same-document packs keep the full
+ * {@link MAX_CHUNKS_PER_CALL} budget.
  */
-const DEFAULT_MAX_CROSS_DOC_CHUNKS = 4;
+const DEFAULT_MAX_CROSS_DOC_CHUNKS = 10;
 /** Hard ceiling on a cross-document pack size (a caller may lower it, never raise past this). */
 const MAX_CROSS_DOC_CHUNKS_CEILING = 12;
 /** Characters of fenced evidence per *cross-document* call. */
-const MAX_CROSS_DOC_PACK_CHARS = 7_500;
+const MAX_CROSS_DOC_PACK_CHARS = 11_000;
 /** Neighbour candidates kept per chunk before `selectGainNeighbors` runs. */
 const MAX_GAIN_CANDIDATE_BUFFER = 32;
 /** Stale auto scaffolding entities retired per run (a bounded cleanup pass). */
@@ -424,8 +479,23 @@ const MAX_SNIPPET_CHARS = 320;
 const MAX_COMMUNITY_GROUNDING_ROWS = 4_000;
 /** Member relation rows read for the grounded footer (deterministic cap). */
 const MAX_COMMUNITY_GROUNDING_RELATION_ROWS = 4_000;
+/** Wave 36: member claim contents a template digest may state (bounded). */
+const MAX_COMMUNITY_GROUNDING_CLAIMS = 24;
 /** Curated entities loaded once per run for the deterministic coref pass. */
 const MAX_COREF_ENTITIES = 2_000;
+/**
+ * Wave 36 (L6) — communities summarized per LLM call.
+ *
+ * A bounded scope carries hundreds of small communities; one digest per call
+ * paid the prompt overhead hundreds of times. Four per call (with a per-community
+ * fail-safe fallback) cuts community calls ~75% with no quality loss, and the
+ * deterministic template covers the tiny clusters at zero calls.
+ */
+const COMMUNITY_BATCH_SIZE = 4;
+/** Communities whose digest is synthesized deterministically (no LLM call). */
+const TEMPLATE_COMMUNITY_MAX_MEMBERS = 3;
+/** Grounded claims a template community may carry and still be templated. */
+const TEMPLATE_COMMUNITY_MAX_CLAIMS = 2;
 /** Bound on the scope's alias table read for coref (fail-closed past it). */
 const MAX_COREF_ALIASES = 5_000;
 /** Evidence ids per relation considered for `relation_grounded` links. */
@@ -895,6 +965,12 @@ const EXTRACTION_OUTPUT_TOKENS_PER_CHUNK = 420;
 const MAX_SALVAGED_ITEMS = 2_000;
 
 /**
+ * Output tokens a chunk's *content* is allowed to ask for: `768 + (chars/4)·1.1`.
+ * A dense 14,000-char window asks for roughly `768 + 3,850 ≈ 4,618`.
+ */
+const EXTRACTION_OUTPUT_TOKENS_PER_CONTENT_TOKEN = 1.1;
+
+/**
  * Wave 34 — dynamic output-token budget of one extraction call.
  *
  * The fixed `4,096` cap silently truncated an 8–12 chunk pack mid-JSON, and a
@@ -903,19 +979,37 @@ const MAX_SALVAGED_ITEMS = 2_000;
  * fenced chunks — `min(8,192, max(1,536, 768 + 420·chunks))` — gives a 12-chunk
  * pack 5,808 tokens, an 8-chunk pack 4,128 and a single chunk 1,536, while a
  * 24-chunk pack is still bounded at 8,192.
+ *
+ * Wave 36 (L7) adds the optional `contentChars` argument: a *few* long chunks
+ * (one 14,000-char LongMemEval window) carry far more belief density than the
+ * chunk count suggests, and the chunk-count budget starved them ~10x. When the
+ * caller passes the pack's content length the budget becomes
+ * `min(8,192, max(chunkBased, ceil(768 + (contentChars / 4) · 1.1)))`, so the
+ * 1-argument call — and every test and caller that predates Wave 36 — is
+ * byte-identical.
  */
-export function extractionOutputTokenBudget(chunkCount: number): number {
+export function extractionOutputTokenBudget(chunkCount: number, contentChars?: number): number {
   const count =
     typeof chunkCount === "number" && Number.isFinite(chunkCount)
       ? Math.max(0, Math.trunc(chunkCount))
       : 0;
-  return Math.min(
+  const chunkBased = Math.min(
     EXTRACTION_OUTPUT_TOKEN_CEILING,
     Math.max(
       EXTRACTION_OUTPUT_TOKEN_FLOOR,
       EXTRACTION_OUTPUT_TOKENS_BASE + count * EXTRACTION_OUTPUT_TOKENS_PER_CHUNK,
     ),
   );
+  const chars =
+    typeof contentChars === "number" && Number.isFinite(contentChars) && contentChars > 0
+      ? contentChars
+      : undefined;
+  if (chars === undefined) return chunkBased;
+  const contentBased = Math.ceil(
+    EXTRACTION_OUTPUT_TOKENS_BASE +
+      (chars / 4) * EXTRACTION_OUTPUT_TOKENS_PER_CONTENT_TOKEN,
+  );
+  return Math.min(EXTRACTION_OUTPUT_TOKEN_CEILING, Math.max(chunkBased, contentBased));
 }
 
 /** The closing brackets of `stack`, innermost first. */
@@ -1189,9 +1283,10 @@ function coherenceScore(
  * carry no embedding yet) second — while the pack stays inside `maxPerPack`
  * chunks and `maxChars` characters.
  *
- * Coherence is the point: four topically related documents put their bridge
- * passages side by side in the same window, which is what recovers the graph
- * density that twelve random documents lost.
+ * Coherence is the point: topically related documents put their bridge passages
+ * side by side in the same window, which is what recovers the graph density that
+ * twelve random documents lost. Wave 36 raises the default pack from four to
+ * ten coherent documents (same clustering, same coherence order).
  */
 export function clusterCoherentChunks<T extends { id: string }>(
   chunks: readonly T[],
@@ -1366,6 +1461,35 @@ function asString(value: unknown): string | undefined {
 
 function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
+}
+
+/**
+ * Wave 36 (L6) — the per-community answers of one batched summary call.
+ *
+ * Strict: an entry must name an id this batch actually sent, and the first
+ * answer per id wins. A `summaries` array that is missing, malformed or names
+ * only foreign ids yields `undefined`, which makes the caller fall back to one
+ * call per community — a batching model can never lose a digest.
+ */
+function parseCommunityBatchSummaries(
+  payload: unknown,
+  tasks: readonly CommunityDigestTask[],
+): Map<string, { title: string; summary: string }> | undefined {
+  const record = asRecord(payload);
+  if (record === undefined) return undefined;
+  const requested = new Set(tasks.map((task) => task.community.id));
+  const out = new Map<string, { title: string; summary: string }>();
+  for (const raw of asArray(record.summaries)) {
+    const entry = asRecord(raw);
+    if (entry === undefined) continue;
+    const id = asString(entry.id)?.trim() ?? "";
+    if (id.length === 0 || !requested.has(id) || out.has(id)) continue;
+    out.set(id, {
+      title: asString(entry.title) ?? "",
+      summary: asString(entry.summary) ?? "",
+    });
+  }
+  return out.size === 0 ? undefined : out;
 }
 
 function parseStringArray(raw: unknown, limit: number): string[] {
@@ -1650,6 +1774,30 @@ interface ExtractionBatch {
    * salvage that keeps attributing nothing can never loop.
    */
   attributionRetried?: boolean;
+  /**
+   * Wave 36 — this batch already retried the wire form and answers the legacy
+   * prompt now. Set once, so a single-chunk window that cannot be bisected
+   * gets exactly one legacy attempt before it is booked failed.
+   */
+  wireDisabled?: boolean;
+}
+
+/**
+ * Wave 36 (L6) — one community's prepared digest inputs.
+ *
+ * Produced by the Wave 34 prologue (eligible evidence, I11-filtered grounding,
+ * delta skip) and consumed by either the zero-call template or the batched
+ * LLM path.
+ */
+interface CommunityDigestTask {
+  community: GraphCommunity;
+  eligibleIds: string[];
+  entityNames: string[];
+  predicates: string[];
+  snippets: string[];
+  /** I11-filtered member claim contents (template input, never a model hint). */
+  claims: string[];
+  hub: string;
 }
 
 interface WindowTotals {
@@ -1780,6 +1928,8 @@ export class GraphEnrichmentWorker {
   private readonly wireEncoding: boolean;
   private readonly claimAlgebra: boolean;
   private readonly joinKeys: boolean;
+  private readonly deterministicValueClaims: boolean;
+  private readonly communitiesPerCall: number;
   private readonly onProgress?: (progress: GraphEnrichmentProgress) => void;
   private readonly signal?: AbortSignal;
 
@@ -1872,6 +2022,10 @@ export class GraphEnrichmentWorker {
     this.wireEncoding = options.wireEncoding !== false;
     this.claimAlgebra = options.claimAlgebra !== false;
     this.joinKeys = options.joinKeys !== false;
+    // Wave 36: the deterministic value-claim pre-pass is on by default and
+    // never lists a model call; a caller may still opt out.
+    this.deterministicValueClaims = options.deterministicValueClaims !== false;
+    this.communitiesPerCall = clamp(options.communitiesPerCall, 1, 8, COMMUNITY_BATCH_SIZE);
     this.onProgress = options.onProgress;
     this.signal = options.signal;
     this.progress = this.freshProgress("extracting");
@@ -1908,7 +2062,9 @@ export class GraphEnrichmentWorker {
         claimAlgebraLinks: 0,
         joinKeyLinks: 0,
         joinKeyMentions: 0,
+        valueClaimsAdded: 0,
       },
+      phaseWallMs: {},
       inputTokens: 0,
       outputTokens: 0,
       elapsedMs: 0,
@@ -1929,6 +2085,9 @@ export class GraphEnrichmentWorker {
           : {}),
         ...(this.progress.efficiency !== undefined
           ? { efficiency: { ...this.progress.efficiency } }
+          : {}),
+        ...(this.progress.phaseWallMs !== undefined
+          ? { phaseWallMs: { ...this.progress.phaseWallMs } }
           : {}),
       });
     } catch {
@@ -1969,28 +2128,61 @@ export class GraphEnrichmentWorker {
     this.emit();
 
     if (this.mode === "full") {
-      await this.extractPhase();
+      await this.timedPhase("extract", () => this.extractPhase());
       if (this.cancelled()) return this.finish("cancelled");
-      await this.consolidatePhase();
+      // Wave 36: the entities this run just wrote are vectorized *before*
+      // entity resolution. `entityResolutionPhase` uses the stored
+      // `entity_vectors` cosine channel, which was always empty on a first
+      // ingest (vectors were only written later in `vectorizeGraphPhase`), so
+      // the resolver ran blind on exactly the run that created the duplicates.
+      // Belief/triple/context/community vectors stay in `vectorizeGraphPhase`.
+      await this.timedPhase("consolidate", async () => {
+        await this.vectorizePendingEntitiesPhase();
+        await this.consolidatePhase();
+      });
       if (this.cancelled()) return this.finish("cancelled");
       // Wave 32: once Tier D typed entities/relations exist in the scope, the
       // stale Tier A (`ent_auto_*` / `co_occurs`) scaffolding is retired.
       await this.retireAutoScaffoldingPhase();
       if (this.cancelled()) return this.finish("cancelled");
-      await this.vectorizeGraphPhase();
+      await this.timedPhase("vectorize", () => this.vectorizeGraphPhase());
       if (this.cancelled()) return this.finish("cancelled");
-      await this.semanticGainPhase();
+      await this.timedPhase("semanticGain", () => this.semanticGainPhase());
       if (this.cancelled()) return this.finish("cancelled");
       // Wave 35: two zero-socket bridge passes over what the run already
       // wrote — claim-key algebra first (beliefs), then the rare join-key
       // index (evidence text). Neither spends a model call.
-      await this.claimAlgebraPhase();
+      await this.timedPhase("claimAlgebra", () => this.claimAlgebraPhase());
       if (this.cancelled()) return this.finish("cancelled");
-      await this.joinKeyPhase();
+      await this.timedPhase("joinKeys", () => this.joinKeyPhase());
       if (this.cancelled()) return this.finish("cancelled");
     }
-    await this.communitiesPhase();
+    await this.timedPhase("communities", () => this.communitiesPhase());
     return this.finish(this.cancelled() ? "cancelled" : "completed");
+  }
+
+  /**
+   * Wave 36 (P0) — runs one phase and books its observed wall-clock time.
+   *
+   * `try/finally` guarantees a phase that threw (every phase is fail-open
+   * internally, but a bug must still be visible) and a cancelled phase both
+   * leave a truthful timing instead of dropping the measurement.
+   */
+  private async timedPhase(
+    key: keyof GraphEnrichmentPhaseWallMs,
+    work: () => Promise<void>,
+  ): Promise<void> {
+    const started = performance.now();
+    try {
+      await work();
+    } finally {
+      const elapsed = performance.now() - started;
+      const previous = this.progress.phaseWallMs?.[key] ?? 0;
+      this.progress.phaseWallMs = {
+        ...(this.progress.phaseWallMs ?? {}),
+        [key]: Number((previous + elapsed).toFixed(3)),
+      };
+    }
   }
 
   private finish(phase: GraphEnrichmentPhase): GraphEnrichmentResult {
@@ -2223,11 +2415,10 @@ export class GraphEnrichmentWorker {
    *     twelve chunks are one call.
    *  3. Documents that contribute a single short chunk are clustered by
    *     {@link clusterCoherentChunks} (shared Auto-KG entities first) and packed
-   *     up to `maxCrossDocChunks` (4) / `7,500` characters. Four *coherent*
-   *     documents per call give each one ~1,000+ output tokens instead of the
-   *     ~340 that twelve random documents got, which is what recovers the graph
-   *     density lost to truncated 12-document packs, while still cutting calls
-   *     4x versus one chunk per call.
+   *     up to `maxCrossDocChunks` (10 by default since Wave 36) / `11,000`
+   *     characters. Ten *coherent* documents per call give each one a real
+   *     output budget instead of the ~340 tokens twelve random documents got,
+   *     while still cutting calls ~2.2x versus four per call.
    *
    * Provenance stays exact in every shape: each chunk keeps its own fence index
    * and, in a cross-document batch, its own sanitized `source` attribute.
@@ -2351,6 +2542,7 @@ export class GraphEnrichmentWorker {
   private wireScaffoldFor(
     prompts: readonly string[],
     batch: ExtractionBatch,
+    mentionIndex?: ReadonlyMap<number, readonly SubjectMention[]>,
   ): WireScaffold {
     const curated = this.corefScope.entities.map((entity) => ({
       id: entity.id,
@@ -2370,6 +2562,9 @@ export class GraphEnrichmentWorker {
       })),
       curated,
       aliases: this.corefScope.aliases,
+      // Wave 36: one mention pass per chunk serves the scaffold *and* the
+      // coref preamble, instead of scanning every chunk twice per call.
+      ...(mentionIndex !== undefined ? { mentionIndex } : {}),
     });
   }
 
@@ -2408,10 +2603,17 @@ export class GraphEnrichmentWorker {
     // Wave 28 L7: deterministic coref grounding for exactly the text this
     // call sees. `evidence.content` is never mutated — the bindings live only
     // in the user prompt, above the chat fence.
-    const preamble = this.corefPreamble(prompts, batch);
+    //
+    // Wave 36: one mention pass per chunk serves both the coref preamble and
+    // the wire scaffold, instead of scanning every chunk twice per call.
+    const mentionIndex = this.compileBatchMentions(prompts, batch);
+    const preamble = this.corefPreamble(prompts, batch, mentionIndex);
     // Wave 35 (W35-J1): the deterministic `E1..Ek` index of this pack. Built
     // from the pack itself, so the prompt and the decoder always agree.
-    const wireScaffold = this.wireEncoding ? this.wireScaffoldFor(prompts, batch) : undefined;
+    const useWire = this.wireEncoding && batch.wireDisabled !== true;
+    const wireScaffold = useWire
+      ? this.wireScaffoldFor(prompts, batch, mentionIndex)
+      : undefined;
     /**
      * Wave 35 prompt order — prefix-cache optimal:
      *
@@ -2436,7 +2638,13 @@ export class GraphEnrichmentWorker {
 
     // Wave 34: the output budget scales with the pack, so a dense 8–12 chunk
     // call never truncates at the old fixed 4,096 tokens.
-    const maxOutputTokens = extractionOutputTokenBudget(batch.chunks.length);
+    // Wave 36 (L7): a few very long chunks ask for a content-proportional
+    // budget, so one 14,000-char window is not starved at 1,536 tokens.
+    const contentChars = prompts.reduce(
+      (total, text) => total + (typeof text === "string" ? text.length : 0),
+      0,
+    );
+    const maxOutputTokens = extractionOutputTokenBudget(batch.chunks.length, contentChars);
     let payload: Record<string, unknown>;
     let salvaged = false;
     try {
@@ -2486,6 +2694,24 @@ export class GraphEnrichmentWorker {
       if (this.cancelled()) return;
       const halves = this.bisectFailedBatch(batch);
       if (halves === undefined) {
+        /**
+         * Wave 36 — single-chunk legacy fallback.
+         *
+         * A one-chunk batch (or a one-window document) cannot be bisected, and
+         * the observed Wave 35 failures were wire-*shape* misses (a quoted
+         * chunk index, an empty `e[4]`), not unextractable text. Retrying the
+         * same chunk in the legacy `{entities, relations, claims}` JSON form
+         * gives the model a format its training data actually covers, so
+         * `graphComplete` reaches 100% instead of booking the chunk failed.
+         */
+        if (useWire) {
+          await this.extractBatch({
+            ...batch,
+            key: `${batch.key}\u0000legacy`,
+            wireDisabled: true,
+          });
+          return;
+        }
         this.completeFailedBatch(batch);
         return;
       }
@@ -2682,6 +2908,28 @@ export class GraphEnrichmentWorker {
           // A failed detail pass never fails the primary batch.
         }
       }
+      // Wave 36 (L3): the zero-LLM deterministic value-claim pre-pass. Verbatim
+      // sentences that name a known entity and carry a date, a percentage, a
+      // quantity with a unit or a technical code are asserted through exactly
+      // the same `assertClaims` gateway path, so I11 integrity and the
+      // `forget()` cascade are unchanged and no model call is spent.
+      if (this.deterministicValueClaims) {
+        try {
+          const deterministic = await this.deterministicValueClaimPass(batch, prompts, {
+            entityIds,
+            primaryEntities,
+            claimSubjectIds,
+          });
+          beliefs += deterministic.beliefs;
+          for (const [chunkIndex, count] of deterministic.byChunk) {
+            const yieldForChunk = chunkYields[chunkIndex];
+            if (yieldForChunk) yieldForChunk.beliefs += count;
+            attributed.add(chunkIndex);
+          }
+        } catch {
+          // Zero-socket pass: a failure never fails the primary batch.
+        }
+      }
     }
 
     /**
@@ -2748,6 +2996,7 @@ export class GraphEnrichmentWorker {
         this.signal,
       );
       this.progress.inputTokens += completion.usage.inputTokens;
+      this.countCachedInputTokens(completion.usage);
       this.progress.outputTokens += completion.usage.outputTokens;
       const direct = parseJsonObjectText(completion.text);
       if (direct !== undefined) return { payload: direct, salvaged: false };
@@ -2762,6 +3011,7 @@ export class GraphEnrichmentWorker {
       this.signal,
     );
     this.progress.inputTokens += completion.usage.inputTokens;
+    this.countCachedInputTokens(completion.usage);
     this.progress.outputTokens += completion.usage.outputTokens;
     return { payload: asRecord(completion.json) ?? {}, salvaged: false };
   }
@@ -2811,9 +3061,24 @@ export class GraphEnrichmentWorker {
         claimAlgebraLinks: 0,
         joinKeyLinks: 0,
         joinKeyMentions: 0,
+        valueClaimsAdded: 0,
       };
     }
     this.progress.efficiency[key] += by;
+  }
+
+  /**
+   * Wave 36 (P0) — book one completion's prefix-cache telemetry.
+   *
+   * The field stays **absent** until an endpoint actually reports it, so a
+   * reader can distinguish "the provider reported zero cache hits" from "the
+   * provider reports no cache telemetry at all".
+   */
+  private countCachedInputTokens(usage: CompilerLlmUsage): void {
+    const cached = usage.cachedInputTokens;
+    if (typeof cached !== "number" || !Number.isFinite(cached)) return;
+    this.progress.cachedInputTokens =
+      (this.progress.cachedInputTokens ?? 0) + Math.max(0, Math.round(cached));
   }
 
   /**
@@ -2825,6 +3090,84 @@ export class GraphEnrichmentWorker {
    * `claim_facets` all stay exactly the same, so zero ungrounded claims are
    * possible from this pass.
    */
+  /**
+   * Wave 36 (L3) — the known entity surfaces that may bind a value sentence.
+   *
+   * Two sources, both already in memory for the call: the curated scope
+   * universe loaded once per run and the entities this batch just upserted
+   * (`entityIds` is keyed by normalized name). Names are pre-filtered by a
+   * case-insensitive substring test so the extractor never scans 2,000 names.
+   */
+  private valueClaimEntityNames(
+    text: string,
+    entityIds: ReadonlyMap<string, string>,
+  ): string[] {
+    const lowered = text.toLowerCase();
+    const names: string[] = [];
+    const seen = new Set<string>();
+    const consider = (display: string): boolean => {
+      const name = typeof display === "string" ? display.replace(/\s+/gu, " ").trim() : "";
+      if (name.length < 2) return false;
+      const key = name.toLowerCase();
+      if (seen.has(key) || !lowered.includes(key)) return false;
+      seen.add(key);
+      names.push(name);
+      return names.length >= 64;
+    };
+    for (const entity of this.corefScope.entities) {
+      if (consider(entity.name)) return names;
+    }
+    for (const normalized of entityIds.keys()) {
+      if (consider(normalized.replace(/_+/gu, " ").trim())) return names;
+    }
+    return names;
+  }
+
+  /**
+   * Wave 36 (L3) — the zero-LLM deterministic value-claim pre-pass of one batch.
+   *
+   * Pure extraction (`extractDeterministicValueClaims`) followed by the
+   * *existing* `assertClaims` path: the quote is the sentence the extractor
+   * returned, which is a verbatim substring of the chunk by construction, so
+   * `WriteGateway` grounding, verbatim verification, `claim_facets`, I11
+   * weakest-endpoint integrity and the `forget()` cascade all behave exactly as
+   * they do for a model-emitted claim. Every asserted belief is counted in
+   * `efficiency.valueClaimsAdded`.
+   */
+  private async deterministicValueClaimPass(
+    batch: ExtractionBatch,
+    prompts: readonly string[],
+    context: {
+      entityIds: Map<string, string>;
+      primaryEntities: Map<number, { normalizedName: string; entityId: string }>;
+      claimSubjectIds: Map<string, string>;
+    },
+  ): Promise<{ beliefs: number; byChunk: Map<number, number> }> {
+    const entries: Array<Record<string, unknown>> = [];
+    for (let index = 0; index < prompts.length; index += 1) {
+      const text = typeof prompts[index] === "string" ? (prompts[index] as string) : "";
+      if (text.trim().length === 0) continue;
+      const entities = this.valueClaimEntityNames(text, context.entityIds).map((name) => ({ name }));
+      if (entities.length === 0) continue;
+      for (const claim of extractDeterministicValueClaims({ content: text, entities })) {
+        entries.push({
+          claimKey: claim.claimKey,
+          kind: claim.kind,
+          content: claim.content,
+          quote: claim.quote,
+          chunk: index,
+        });
+      }
+    }
+    if (entries.length === 0) return { beliefs: 0, byChunk: new Map() };
+    const result = await this.assertClaims(entries, batch, {
+      primaryEntities: context.primaryEntities,
+      claimSubjectIds: context.claimSubjectIds,
+    });
+    if (result.beliefs > 0) this.countEfficiency("valueClaimsAdded", result.beliefs);
+    return result;
+  }
+
   private async detailExtractClaims(
     batch: ExtractionBatch,
     prompts: readonly string[],
@@ -2850,6 +3193,7 @@ export class GraphEnrichmentWorker {
         this.signal,
       );
       this.progress.inputTokens += completion.usage.inputTokens;
+      this.countCachedInputTokens(completion.usage);
       this.progress.outputTokens += completion.usage.outputTokens;
       payload = asRecord(completion.json) ?? {};
     } catch {
@@ -2962,6 +3306,12 @@ export class GraphEnrichmentWorker {
    * `SurfaceResolutionIndex` is built exactly once here and reused by every
    * chunk of the run — building it per chunk was the 15,589 ms `corefPreamble`
    * of a 12-chunk batch on the live corpus.
+   *
+   * Wave 36: the row order is **newest first** (`created_at DESC, id DESC`).
+   * `LIMIT 2,000` on a 92k-entity scope used to keep only the *oldest*
+   * entities, so the entities a current ingest writes could never be grounded
+   * by the coref pass. The `entities` table has no `updated_at` column, so
+   * `created_at` is the recency signal.
    */
   private loadCorefScope(): CorefScope {
     const scope: CorefScope = {
@@ -2974,7 +3324,7 @@ export class GraphEnrichmentWorker {
       const rows = this.engine.db
         .prepare(
           `SELECT id, name, normalized_name, kind, aliases_json FROM entities
-           WHERE scope_id = ? ORDER BY created_at ASC, id ASC LIMIT ?`,
+           WHERE scope_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
         )
         .all<{
           id: string;
@@ -3059,23 +3409,23 @@ export class GraphEnrichmentWorker {
   }
 
   /**
-   * The deterministic coreference grounding block for one batch.
+   * Wave 36 — one mention pass per chunk of a batch.
    *
-   * `compileSubjectMentions` + `resolveCoref` run on the exact window text the
-   * model is about to read; only `resolved` bindings survive, so an ambiguous
-   * "John met David. He left." contributes nothing instead of a guess.
-   *
-   * Wave 33 (perf): exactly **one** `SurfaceResolutionIndex` serves the whole
-   * batch. When the batch's auto-entity universe adds nothing to the curated
-   * scope (every scope with `>= MAX_COREF_ENTITIES` curated entities, i.e. the
-   * live corpus), the index built once per run is passed straight through; when
-   * a chunk does add auto names, one extended universe — and therefore one
-   * index — is built per batch instead of per chunk.
+   * `compileSubjectMentions` is pure CPU work over the chunk text; Wave 35 ran
+   * it twice for every chunk (once for the wire scaffold, once for the coref
+   * preamble). The batch-wide universe — curated scope entities plus the
+   * Auto-KG names of every chunk — is built once, exactly like the Wave 33
+   * preamble, and the resulting mentions are handed to both consumers. Nothing
+   * about the mentions changes: same entity universe, same surface index,
+   * same offsets.
    */
-  private corefPreamble(prompts: readonly string[], batch: ExtractionBatch): string {
+  private compileBatchMentions(
+    prompts: readonly string[],
+    batch: ExtractionBatch,
+  ): Map<number, SubjectMention[]> {
+    const out = new Map<number, SubjectMention[]>();
     const curated = this.corefScope.entities;
-    if (curated.length === 0) return "";
-    const resolved: ResolvedMention[] = [];
+    if (curated.length === 0) return out;
     try {
       const universes: KnownEntity[][] = [];
       let pureUniverse = true;
@@ -3106,9 +3456,9 @@ export class GraphEnrichmentWorker {
       }
       for (let index = 0; index < prompts.length; index += 1) {
         const text = prompts[index] ?? "";
-        const universe = universes[index] ?? [];
-        if (universe.length === 0) continue;
-        const entities = batchEntities ?? universe;
+        if (text.trim().length < 2) continue;
+        const entities = batchEntities ?? universes[index] ?? [];
+        if (entities.length === 0) continue;
         const surfaceIndex = batchIndex ?? this.corefScope.index;
         const evidenceId = batch.chunks[index]?.id;
         const mentions = compileSubjectMentions({
@@ -3118,6 +3468,44 @@ export class GraphEnrichmentWorker {
           ...(surfaceIndex !== undefined ? { index: surfaceIndex } : {}),
           ...(evidenceId !== undefined ? { evidenceId } : {}),
         });
+        if (mentions.length > 0) out.set(index, mentions);
+      }
+    } catch {
+      // Mention compilation is prompt scaffolding only: no mentions, no failure.
+    }
+    return out;
+  }
+
+  /**
+   * The deterministic coreference grounding block for one batch.
+   *
+   * `compileSubjectMentions` + `resolveCoref` run on the exact window text the
+   * model is about to read; only `resolved` bindings survive, so an ambiguous
+   * "John met David. He left." contributes nothing instead of a guess.
+   *
+   * Wave 33 (perf): exactly **one** `SurfaceResolutionIndex` serves the whole
+   * batch.
+   *
+   * Wave 36: when the caller already compiled the batch's mentions for the wire
+   * scaffold (`mentions`), they are reused instead of recomputed.
+   */
+  private corefPreamble(
+    prompts: readonly string[],
+    batch: ExtractionBatch,
+    mentionsIndex?: ReadonlyMap<number, readonly SubjectMention[]>,
+  ): string {
+    const curated = this.corefScope.entities;
+    if (curated.length === 0) return "";
+    const resolved: ResolvedMention[] = [];
+    try {
+      const compiled =
+        mentionsIndex !== undefined ? undefined : this.compileBatchMentions(prompts, batch);
+      for (let index = 0; index < prompts.length; index += 1) {
+        const text = prompts[index] ?? "";
+        const mentions =
+          mentionsIndex !== undefined
+            ? (mentionsIndex.get(index) ?? [])
+            : (compiled?.get(index) ?? []);
         if (mentions.length === 0) continue;
         const antecedents: CorefAntecedent[] = [];
         for (const mention of mentions) {
@@ -4834,6 +5222,30 @@ export class GraphEnrichmentWorker {
    * minimum cosine never breaks enrichment — the indices are rebuildable and
    * the next run fills in whatever is missing.
    */
+  /**
+   * Wave 36 (L1) — vectorize the entities this run just wrote, before entity
+   * resolution runs.
+   *
+   * `entityResolutionPhase` reads `entity_vectors` as one of its three blocking
+   * channels; because the vectors used to be written only in
+   * `vectorizeGraphPhase` (after resolution), a first ingest resolved with an
+   * empty cosine channel. Running the same bounded `vectorizeEntities` pass
+   * earlier makes the resolver see the graph it is resolving. Fail-open: an
+   * embedder failure leaves the name/MinHash channels exactly as before.
+   */
+  private async vectorizePendingEntitiesPhase(): Promise<void> {
+    const embedder = this.engine.embedder;
+    if (!(await this.ensureEmbedderReady(embedder))) return;
+    try {
+      // Only entities with **no** vector at all: an entity an earlier run
+      // already embedded stays exactly as it is, so the resolver's stored
+      // cosine channel is never silently replaced mid-resolution.
+      await this.vectorizeEntities(embedder, { onlyUnvectorized: true });
+    } catch {
+      // Fail-open: derived index; resolution keeps its deterministic channels.
+    }
+  }
+
   private async vectorizeGraphPhase(): Promise<void> {
     const embedder = this.engine.embedder;
     if (!(await this.ensureEmbedderReady(embedder))) return;
@@ -4908,7 +5320,17 @@ export class GraphEnrichmentWorker {
     });
   }
 
-  private async vectorizeEntities(embedder: Embedder): Promise<void> {
+  private async vectorizeEntities(
+    embedder: Embedder,
+    options?: { onlyUnvectorized?: boolean },
+  ): Promise<void> {
+    const opaque =
+      options?.onlyUnvectorized === true
+        ? `AND NOT EXISTS (
+             SELECT 1 FROM entity_vectors v
+             WHERE v.entity_id = e.id
+           )`
+        : "";
     const rows = this.engine.db
       .prepare(
         `SELECT e.id AS id, e.name AS name, e.kind AS kind,
@@ -4916,6 +5338,7 @@ export class GraphEnrichmentWorker {
          FROM entities e
          WHERE e.scope_id = ?
            AND (e.created_by LIKE 'llm:%' OR e.description IS NOT NULL)
+           ${opaque}
            AND NOT EXISTS (
              SELECT 1 FROM entity_vectors v
              WHERE v.entity_id = e.id AND v.embedder_id = ?
@@ -5309,6 +5732,7 @@ export class GraphEnrichmentWorker {
           this.signal,
         );
         this.progress.inputTokens += completion.usage.inputTokens;
+        this.countCachedInputTokens(completion.usage);
         this.progress.outputTokens += completion.usage.outputTokens;
         return JSON.stringify(completion.json);
       },
@@ -5694,15 +6118,53 @@ export class GraphEnrichmentWorker {
       .filter((community) => community.size >= this.minCommunitySize)
       .slice(0, this.maxCommunities);
     if (selected.length > 0) {
-      await this.runPool(selected, async (community) => {
+      /**
+       * Wave 36 (L6) — template-first, batched community digests.
+       *
+       * The preparation pass keeps every Wave 34/35 guarantee (I11 eligibility
+       * filter, delta-only skip, grounded inputs). What changes is only how the
+       * prose is produced:
+       *
+       *  - a tiny cluster carrying one or two concrete grounded claims is
+       *    synthesized deterministically at **zero LLM calls** from its member
+       *    entity names, predicates and verbatim claim contents;
+       *  - every other cluster is summarized in batches of up to
+       *    `communitiesPerCall` (default {@link COMMUNITY_BATCH_SIZE}) per
+       *    call, with a per-community fallback call for any id the batch answer
+       *    omits — so a batching model can never silently lose a digest.
+       */
+      const tasks: CommunityDigestTask[] = [];
+      for (const community of selected) {
+        if (this.cancelled()) break;
+        const task = this.prepareCommunityDigest(community);
+        if (task !== undefined) tasks.push(task);
+      }
+      const templateTasks = tasks.filter((task) => this.communityIsTemplate(task));
+      const llmTasks = tasks.filter((task) => !this.communityIsTemplate(task));
+      for (const task of templateTasks) {
         if (this.cancelled()) return;
-        await this.summarizeCommunity(community);
+        await this.writeTemplateCommunityDigest(task);
+      }
+      const groups: CommunityDigestTask[][] = [];
+      for (let index = 0; index < llmTasks.length; index += this.communitiesPerCall) {
+        groups.push(llmTasks.slice(index, index + this.communitiesPerCall));
+      }
+      await this.runPool(groups, async (group) => {
+        if (this.cancelled()) return;
+        await this.summarizeCommunityBatch(group);
       });
     }
     await this.vectorizeCommunitySummaries();
   }
 
-  private async summarizeCommunity(community: GraphCommunity): Promise<void> {
+  /**
+   * Wave 36 (L6) — everything one community needs before its digest is written.
+   *
+   * This is the Wave 34 `summarizeCommunity` prologue, factored out unchanged:
+   * active eligible evidence only (I11), the integrity-filtered grounding
+   * inputs, the delta-only skip and the untrusted-hub fallback.
+   */
+  private prepareCommunityDigest(community: GraphCommunity): CommunityDigestTask | undefined {
     const evidenceIds = this.communityEvidenceIds(community);
     // I11 (Wave 28): a schema-level digest must never launder
     // `untrusted_external` content, so only eligible evidence feeds it.
@@ -5720,7 +6182,7 @@ export class GraphEnrichmentWorker {
     }
     // A community built only from untrusted external content is skipped rather
     // than summarised: an untrusted page must not become shared understanding.
-    if (eligibleIds.length === 0) return;
+    if (eligibleIds.length === 0) return undefined;
     // Wave 34 + I11: the community's own entity names and predicate vocabulary,
     // filtered so a name/relation supported ONLY by `untrusted_external`
     // evidence can never enter the prompt, the footer or the stored row.
@@ -5738,7 +6200,7 @@ export class GraphEnrichmentWorker {
       this.mode === "full" &&
       this.communitySummaryIsCurrent(community, entityNames, eligibleIds)
     ) {
-      return;
+      return undefined;
     }
     // If the detected hub itself is untrusted-only, label the digest by its
     // first eligible member instead of laundering the poisoned name.
@@ -5746,7 +6208,128 @@ export class GraphEnrichmentWorker {
       entityNames.length === 0 || entityNames.includes(community.label)
         ? community.label
         : entityNames[0]!;
+    return {
+      community,
+      eligibleIds,
+      entityNames,
+      predicates,
+      snippets,
+      claims: grounding.claims,
+      hub,
+    };
+  }
+
+  /**
+   * Wave 36 (L6) — is this a cluster the deterministic template can state?
+   *
+   * Tiny (at most three members) **and** carrying one or two concrete grounded
+   * claims: exactly the shape a template can state verbatim, and exactly the
+   * shape a model adds nothing to (every token it would write already exists in
+   * the member evidence). A claimless cluster still gets the model's prose —
+   * there is nothing grounded to template from — so no digest is lost.
+   */
+  private communityIsTemplate(task: CommunityDigestTask): boolean {
+    if (task.community.size > TEMPLATE_COMMUNITY_MAX_MEMBERS) return false;
+    if (task.claims.length === 0) return false;
+    return task.claims.length <= TEMPLATE_COMMUNITY_MAX_CLAIMS;
+  }
+
+  /**
+   * Wave 36 (L6) — the zero-call digest of a tiny community.
+   *
+   * Every token is derived from `communityGroundingInputs`: the top member
+   * entity names, the concrete predicate vocabulary and the member claims'
+   * own `value_summary` text (I11-filtered). The Wave 34
+   * {@link groundCommunitySummary} footer is applied exactly as for an LLM
+   * answer, so the stored digest is retrievable by the same vocabulary.
+   */
+  private async writeTemplateCommunityDigest(task: CommunityDigestTask): Promise<void> {
+    const { entityNames, predicates, claims, hub } = task;
+    const title = cleanText(hub.length > 0 ? hub : entityNames.slice(0, 3).join(", "), 80);
+    const parts: string[] = [];
+    if (entityNames.length > 0) {
+      parts.push(`Cluster around ${entityNames.slice(0, 4).join(", ")}.`);
+    }
+    if (predicates.length > 0) {
+      parts.push(`Member relations: ${predicates.join(", ")}.`);
+    }
+    for (const claim of claims.slice(0, TEMPLATE_COMMUNITY_MAX_CLAIMS)) {
+      const text = claim.replace(/\s+/gu, " ").trim();
+      if (text.length > 0) parts.push(text);
+    }
+    let summary = cleanText(parts.join(" "), 800);
+    if (summary.length === 0) summary = cleanText(entityNames.slice(0, 6).join(", "), 400);
+    summary = groundCommunitySummary({ summary, entityNames, predicates });
+    if (summary.length === 0) return;
+    await this.writeCommunityDigest(task, title, summary);
+  }
+
+  /**
+   * Wave 36 (L6) — one batched summary call for up to `communitiesPerCall`
+   * communities, with a fail-safe individual call for every community the
+   * answer omits.
+   *
+   * The system prompt is the unchanged single-community identity, so every mock
+   * transport and every prompt-identity test keeps matching; the batch shape
+   * lives in the user prompt, which is what the model actually follows.
+   */
+  private async summarizeCommunityBatch(
+    tasks: readonly CommunityDigestTask[],
+  ): Promise<void> {
+    if (tasks.length === 0) return;
+    const first = tasks[0];
+    if (first === undefined) return;
+    if (tasks.length === 1) {
+      await this.summarizeCommunityWithLlm(first);
+      return;
+    }
     const userPrompt = [
+      `communities: ${tasks.map((task) => task.community.id).join(", ")}`,
+      'Batched mode: answer every community below in one JSON object {"summaries":[{"id":"...","title":"...","summary":"..."}, ...]}.',
+      ...tasks.map((task) => this.communityPromptBlock(task)),
+      'Return {"summaries":[{"id":"...","title":"...","summary":"..."}, ...]}.',
+    ].join("\n\n");
+    let answers: Map<string, { title: string; summary: string }> | undefined;
+    try {
+      this.countPhase("communities");
+      const completion = await this.llm.completeJson(
+        COMMUNITY_SUMMARY_SYSTEM_PROMPT,
+        userPrompt,
+        1_024 + 512 * tasks.length,
+        this.signal,
+      );
+      this.progress.inputTokens += completion.usage.inputTokens;
+      this.countCachedInputTokens(completion.usage);
+      this.progress.outputTokens += completion.usage.outputTokens;
+      answers = parseCommunityBatchSummaries(completion.json, tasks);
+    } catch {
+      answers = undefined;
+    }
+    const handled = new Set<string>();
+    if (answers !== undefined) {
+      for (const task of tasks) {
+        const answer = answers.get(task.community.id);
+        if (answer === undefined) continue;
+        handled.add(task.community.id);
+        await this.writeCommunityDigest(
+          task,
+          cleanText(answer.title, 80),
+          cleanText(answer.summary, 800),
+        );
+        if (this.cancelled()) return;
+      }
+    }
+    for (const task of tasks) {
+      if (handled.has(task.community.id)) continue;
+      if (this.cancelled()) return;
+      await this.summarizeCommunityWithLlm(task);
+    }
+  }
+
+  /** The per-community block of a single or batched community prompt. */
+  private communityPromptBlock(task: CommunityDigestTask): string {
+    const { community, entityNames, predicates, snippets, hub } = task;
+    return [
       `community: ${community.id}`,
       `hub: ${hub}`,
       `size: ${community.size} · cohesion: ${community.cohesion}`,
@@ -5755,9 +6338,15 @@ export class GraphEnrichmentWorker {
       snippets.length > 0
         ? `<<<CORTEX_COMMUNITY>>>\n${snippets.join("\n---\n")}\n<<<END_COMMUNITY>>>`
         : "no evidence snippets",
+    ].join("\n");
+  }
+
+  /** Wave 34 single-community LLM digest, unchanged prompt and parsing. */
+  private async summarizeCommunityWithLlm(task: CommunityDigestTask): Promise<void> {
+    const userPrompt = [
+      this.communityPromptBlock(task),
       'Return {"title":"...","summary":"..."}.',
     ].join("\n");
-
     let title = "";
     let summary = "";
     try {
@@ -5769,6 +6358,7 @@ export class GraphEnrichmentWorker {
         this.signal,
       );
       this.progress.inputTokens += completion.usage.inputTokens;
+      this.countCachedInputTokens(completion.usage);
       this.progress.outputTokens += completion.usage.outputTokens;
       const payload = asRecord(completion.json) ?? {};
       title = cleanText(asString(payload.title) ?? "", 80);
@@ -5776,23 +6366,34 @@ export class GraphEnrichmentWorker {
     } catch {
       return;
     }
-    if (title.length === 0) title = cleanText(hub, 80);
-    if (summary.length === 0) summary = cleanText(entityNames.slice(0, 6).join(", "), 400);
+    await this.writeCommunityDigest(task, title, summary);
+  }
+
+  /**
+   * Wave 36 (L6) — write one community digest (belief + curated row).
+   *
+   * The Wave 34 grounding footer is applied here, once, so the template path
+   * and the LLM path produce the identical stored shape.
+   */
+  private async writeCommunityDigest(
+    task: CommunityDigestTask,
+    titleRaw: string,
+    summaryRaw: string,
+  ): Promise<void> {
+    const { community, entityNames, predicates, eligibleIds, hub } = task;
+    const title = titleRaw.length > 0 ? titleRaw : cleanText(hub, 80);
+    let summary =
+      summaryRaw.length > 0 ? summaryRaw : cleanText(entityNames.slice(0, 6).join(", "), 400);
     // Wave 34: deterministic grounding footer. The prose keeps its narrative,
     // but the top member entity names and key predicates are appended (only the
     // ones the prose omitted) so a paraphrase can no longer delete the
     // vocabulary the digest is retrieved by. I11-filtered inputs only.
-    summary = groundCommunitySummary({
-      summary,
-      entityNames,
-      predicates,
-    });
+    summary = groundCommunitySummary({ summary, entityNames, predicates });
     if (summary.length === 0) return;
 
-    const content = summary;
     let beliefId: string | undefined;
     try {
-      beliefId = await this.assertCommunityBelief(community, title, content, eligibleIds);
+      beliefId = await this.assertCommunityBelief(community, title, summary, eligibleIds);
     } catch {
       beliefId = undefined;
     }
@@ -5998,6 +6599,7 @@ export class GraphEnrichmentWorker {
   private communityGroundingInputs(community: GraphCommunity): {
     entityNames: string[];
     predicates: string[];
+    claims: string[];
   } {
     const displayByNormalized = new Map<string, string>();
     for (const name of community.entityNames) {
@@ -6047,9 +6649,50 @@ export class GraphEnrichmentWorker {
         if (linked.has(normalized) && !eligible.has(normalized)) continue;
         entityNames.push(display);
       }
-      if (normalizedNames.length === 0) return { entityNames, predicates: [] };
+      if (normalizedNames.length === 0) return { entityNames, predicates: [], claims: [] };
 
       const placeholders = normalizedNames.map(() => "?").join(", ");
+      /**
+       * Wave 36 (L6): the member claims a template digest may state verbatim.
+       * Bounded and I11-filtered exactly like the name/predicate lists: a claim
+       * whose only supporting evidence is `untrusted_external` never enters the
+       * template, the prompt or the stored row.
+       */
+      const claims: string[] = [];
+      const claimRows = this.engine.db
+        .prepare(
+          `SELECT f.value_summary AS value_summary, f.evidence_id AS evidence_id
+           FROM claim_facets f
+           JOIN entities e ON e.id = f.subject_entity_id
+           WHERE f.scope_id = ? AND e.normalized_name IN (${placeholders})
+           ORDER BY f.created_at DESC, f.id ASC
+           LIMIT ?`,
+        )
+        .all<{ value_summary: string | null; evidence_id: string }>(
+          this.scopeId,
+          ...normalizedNames,
+          MAX_COMMUNITY_GROUNDING_CLAIMS * 4,
+        );
+      if (claimRows.length > 0) {
+        const claimIntegrity = this.evidenceIntegrity([
+          ...new Set(claimRows.map((row) => row.evidence_id).filter((id) => typeof id === "string")),
+        ]);
+        const seenClaims = new Set<string>();
+        for (const row of claimRows) {
+          if (claims.length >= MAX_COMMUNITY_GROUNDING_CLAIMS) break;
+          const text =
+            typeof row.value_summary === "string"
+              ? row.value_summary.replace(/\s+/gu, " ").trim()
+              : "";
+          if (text.length === 0) continue;
+          // Unknown support (a deleted evidence row) is not untrusted: keep it.
+          const integrity = claimIntegrity.get(row.evidence_id) ?? "agent_derived";
+          if (!isEligibleForCommunitySummary(integrity)) continue;
+          if (seenClaims.has(text)) continue;
+          seenClaims.add(text);
+          claims.push(text);
+        }
+      }
       const relationRows = this.engine.db
         .prepare(
           `SELECT r.predicate AS predicate, r.source_evidence_ids_json AS evidence_json
@@ -6096,9 +6739,9 @@ export class GraphEnrichmentWorker {
         if (right.eligible !== left.eligible) return right.eligible - left.eligible;
         return left.predicate < right.predicate ? -1 : left.predicate > right.predicate ? 1 : 0;
       });
-      return { entityNames, predicates: scored.slice(0, 3).map((entry) => entry.predicate) };
+      return { entityNames, predicates: scored.slice(0, 3).map((entry) => entry.predicate), claims };
     } catch {
-      return { entityNames: [], predicates: [] };
+      return { entityNames: [], predicates: [], claims: [] };
     }
   }
 

@@ -1312,10 +1312,71 @@ interface SuiteEnrichmentReceipt {
     semanticGainDet: number;
     communities: number;
   };
+  /**
+   * Wave 36 (P0): prompt tokens the providers served from a prefix/KV cache,
+   * summed over the run. Absent when no endpoint reported cache telemetry.
+   */
+  cachedInputTokens?: number;
+  /**
+   * Wave 36: the zero-token efficiency ledger, forwarded from
+   * `GraphEnrichmentResult.efficiency`. Additive and optional — a payload that
+   * predates the counters renders "—" instead of a fabricated zero.
+   */
+  efficiency?: {
+    wireAnswers: number;
+    legacyAnswers: number;
+    wireRejected: number;
+    quoteDropped: number;
+    claimAlgebraLinks: number;
+    joinKeyLinks: number;
+    valueClaimsAdded: number;
+  };
+  /**
+   * Wave 36 (P0): observed wall-clock milliseconds per enrichment phase. Only
+   * the phases at least one run actually timed are present.
+   */
+  phaseWallMs?: {
+    extract?: number;
+    consolidate?: number;
+    vectorize?: number;
+    claimAlgebra?: number;
+    joinKeys?: number;
+    semanticGain?: number;
+    communities?: number;
+  };
 }
 
-/** Stored Tier D coverage of one scope, read after the run (never throws). */
-function safeEnrichmentProgress(
+const PHASE_WALL_KEYS = [
+  "extract",
+  "consolidate",
+  "vectorize",
+  "claimAlgebra",
+  "joinKeys",
+  "semanticGain",
+  "communities",
+] as const;
+
+/**
+ * Wave 36 (P0) — the per-phase wall-clock slice of a receipt.
+ *
+ * Only phases the run actually timed are kept, so a phase a `communities`
+ * refresh never executes is absent instead of a misleading `0`. Returns
+ * `undefined` when nothing was timed at all.
+ */
+function phaseWallReceipt(
+  value: GraphEnrichmentResult["phaseWallMs"],
+): Record<string, number> | undefined {
+  if (value === undefined || value === null) return undefined;
+  const out: Record<string, number> = {};
+  for (const key of PHASE_WALL_KEYS) {
+    const ms = value[key];
+    if (typeof ms !== "number" || !Number.isFinite(ms)) continue;
+    out[key] = Math.max(0, Number(ms.toFixed(3)));
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Stored Tier D coverage of one scope, read after the run (never throws). */function safeEnrichmentProgress(
   engine: CortexEngine,
   scopeId: string,
 ): { activeEvidence: number; enrichedEvidence: number; skippedLowSignalEvidence: number } {
@@ -1342,6 +1403,7 @@ function enrichmentReceiptFrom(input: {
   legacyProfileFlag?: "full" | "fast";
   progress: { activeEvidence: number; enrichedEvidence: number; skippedLowSignalEvidence: number };
 }): SuiteEnrichmentReceipt {
+  const wallMs = phaseWallReceipt(input.result.phaseWallMs);
   return {
     pipeline: "tier-d-unified",
     ...(input.legacyProfileFlag ? { legacyProfileFlag: input.legacyProfileFlag } : {}),
@@ -1377,6 +1439,31 @@ function enrichmentReceiptFrom(input: {
           },
         }
       : {}),
+    // Wave 36 (P0): prefix-cache telemetry, forwarded only when the endpoint
+    // actually reported it.
+    ...(typeof input.result.cachedInputTokens === "number" &&
+    Number.isFinite(input.result.cachedInputTokens)
+      ? { cachedInputTokens: Math.max(0, Math.round(input.result.cachedInputTokens)) }
+      : {}),
+    // Wave 36: the zero-token efficiency ledger (wire answers, quote drops,
+    // cross-document bridge links, deterministic value claims). Every field is
+    // normalised so a partial counter can never reach the report as `NaN`.
+    ...(input.result.efficiency !== undefined
+      ? {
+          efficiency: {
+            wireAnswers: Number(input.result.efficiency.wireAnswers) || 0,
+            legacyAnswers: Number(input.result.efficiency.legacyAnswers) || 0,
+            wireRejected: Number(input.result.efficiency.wireRejected) || 0,
+            quoteDropped: Number(input.result.efficiency.quoteDropped) || 0,
+            claimAlgebraLinks: Number(input.result.efficiency.claimAlgebraLinks) || 0,
+            joinKeyLinks: Number(input.result.efficiency.joinKeyLinks) || 0,
+            valueClaimsAdded: Number(input.result.efficiency.valueClaimsAdded) || 0,
+          },
+        }
+      : {}),
+    // Wave 36 (P0): per-phase wall-clock, forwarded only for the phases the
+    // run actually timed (a `communities` refresh has no extract phase).
+    ...(wallMs !== undefined ? { phaseWallMs: wallMs } : {}),
   };
 }
 
@@ -2210,6 +2297,70 @@ export function summarizeTierEnrichment(
           semanticGainDet: sumPhase((phase) => phase.semanticGainDet),
           communities: sumPhase((phase) => phase.communities),
         };
+  /**
+   * Wave 36 (P0): prefix-cache telemetry, summed only over the runs that
+   * reported it. Undefined when no endpoint reported a cache, so the report can
+   * print "—" instead of claiming zero hits.
+   */
+  const cachedReceipts = receipts.filter(
+    (receipt) => typeof receipt.cachedInputTokens === "number",
+  );
+  const cachedInputTokens =
+    cachedReceipts.length === 0
+      ? undefined
+      : cachedReceipts.reduce(
+          (total, receipt) => total + (Number(receipt.cachedInputTokens) || 0),
+          0,
+        );
+  /** Wave 36: the efficiency ledger, summed over the reporting runs. */
+  const efficiencyReceipts = receipts.filter(
+    (receipt): receipt is SuiteEnrichmentReceipt & {
+      efficiency: NonNullable<SuiteEnrichmentReceipt["efficiency"]>;
+    } => receipt.efficiency !== undefined,
+  );
+  const sumEfficiency = (
+    pick: (entry: NonNullable<SuiteEnrichmentReceipt["efficiency"]>) => number,
+  ): number =>
+    efficiencyReceipts.reduce(
+      (total, receipt) => total + (Number(pick(receipt.efficiency)) || 0),
+      0,
+    );
+  const efficiency =
+    efficiencyReceipts.length === 0
+      ? undefined
+      : {
+          wireAnswers: sumEfficiency((entry) => entry.wireAnswers),
+          legacyAnswers: sumEfficiency((entry) => entry.legacyAnswers),
+          wireRejected: sumEfficiency((entry) => entry.wireRejected),
+          quoteDropped: sumEfficiency((entry) => entry.quoteDropped),
+          claimAlgebraLinks: sumEfficiency((entry) => entry.claimAlgebraLinks),
+          joinKeyLinks: sumEfficiency((entry) => entry.joinKeyLinks),
+          valueClaimsAdded: sumEfficiency((entry) => entry.valueClaimsAdded),
+        };
+  /**
+   * Wave 36 (P0): per-phase wall clock, summed per key over the runs that timed
+   * it. A key no run measured is omitted (never a fabricated zero).
+   */
+  const wallReceipts = receipts.filter(
+    (receipt) => receipt.phaseWallMs !== undefined,
+  );
+  const phaseWallMs: Record<string, number> | undefined =
+    wallReceipts.length === 0
+      ? undefined
+      : (() => {
+          const out: Record<string, number> = {};
+          for (const key of PHASE_WALL_KEYS) {
+            const total = wallReceipts.reduce((sum, receipt) => {
+              const ms = receipt.phaseWallMs?.[key];
+              return sum + (typeof ms === "number" && Number.isFinite(ms) ? ms : 0);
+            }, 0);
+            const measured = wallReceipts.some(
+              (receipt) => typeof receipt.phaseWallMs?.[key] === "number",
+            );
+            if (measured) out[key] = Number(total.toFixed(3));
+          }
+          return Object.keys(out).length > 0 ? out : undefined;
+        })();
   return {
     pipeline: receipts[0]?.pipeline ?? "tier-d-unified",
     ...(legacyProfileFlag ? { legacyProfileFlag } : {}),
@@ -2233,6 +2384,9 @@ export function summarizeTierEnrichment(
     enrichedEvidence,
     skippedLowSignalEvidence,
     ...(phaseCalls ? { phaseCalls } : {}),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(efficiency ? { efficiency } : {}),
+    ...(phaseWallMs !== undefined ? { phaseWallMs } : {}),
     graphComplete: activeEvidence > 0 && enrichedEvidence + skippedLowSignalEvidence >= activeEvidence,
   };
 }

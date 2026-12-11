@@ -48,6 +48,7 @@ import {
   compileSubjectMentions,
   extractAutoEntities,
   normalizeAutoEntityName,
+  normalizeClaimSegment,
   type KnownEntity,
   type SurfaceResolutionIndex,
 } from "@mocaos/cortex-core";
@@ -75,7 +76,9 @@ export const EXTRACTION_WIRE_PREAMBLE = [
   "t: relations — the two endpoints are E-refs or N-refs, then a predicate from the closed Cortex relation schema, then the 0-based chunk index.",
   'c: claims — subject ref, then the attribute after "#", then the content, then the 0-based chunk index.',
   'A 5-slot claim adds the quote before the index: ["E1","attribute","content","exact verbatim quote","chunk"].',
+  "Prefer the compact 4-slot claim whenever the content appears verbatim in the chunk; use the 5-slot form only when the content paraphrases the quote.",
   "The quote is copied character-for-character from that chunk. A 4-slot claim is filled in only when its content appears verbatim in the cited chunk, otherwise the claim is dropped.",
+  'The chunk slot accepts the plain index: 0 or "0", never a name. In a one-chunk pack the index may be omitted.',
   "Use the lowest ref number that fits, never invent a ref, an index or a value, and omit what the evidence does not state.",
 ].join("\n");
 
@@ -514,9 +517,45 @@ function asArray(value: unknown): unknown[] {
 }
 
 function chunkIndexOf(value: unknown, chunkCount: number): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
-  const index = Math.trunc(value);
-  return index >= 0 && index < chunkCount ? index : undefined;
+  /**
+   * Wave 36 — the chunk slot is *tolerant of the shapes a small model writes*,
+   * because a rejected index demoted the whole answer and cost a bisection:
+   *
+   *  - a finite number (`0`),
+   *  - an integer string (`"0"`),
+   *  - a one-element array (`[0]` / `["0"]`) — the model copied the `e[4]`
+   *    shape it was shown into `t[3]` / `c[3|4]`.
+   *
+   * Every accepted value still has to land inside `[0, chunkCount)`.
+   */
+  const coerce = (raw: unknown, depth: number): number | undefined => {
+    if (typeof raw === "number" && Number.isFinite(raw)) {
+      const index = Math.trunc(raw);
+      return index >= 0 && index < chunkCount ? index : undefined;
+    }
+    if (typeof raw === "string" && /^\s*\d+\s*$/u.test(raw)) {
+      const index = Number.parseInt(raw.trim(), 10);
+      return Number.isFinite(index) && index >= 0 && index < chunkCount ? index : undefined;
+    }
+    if (Array.isArray(raw) && depth < 2) {
+      for (const item of raw) {
+        const index = coerce(item, depth + 1);
+        if (index !== undefined) return index;
+      }
+    }
+    return undefined;
+  };
+  const index = coerce(value, 0);
+  if (index !== undefined) return index;
+  /**
+   * A one-chunk pack has exactly one possible provenance, so an omitted slot
+   * (`undefined`, `null`, `[]`) is unambiguous: the only observable failure of
+   * a 1-chunk window was this empty slot, and rejecting it booked the chunk
+   * failed for no information gain.
+   */
+  if (chunkCount === 1 && (value === undefined || value === null)) return 0;
+  if (chunkCount === 1 && Array.isArray(value) && value.length === 0) return 0;
+  return undefined;
 }
 
 /**
@@ -592,6 +631,12 @@ export function decodeExtractionWire(
     string,
     { name: string; kind: string; aliases: string[]; chunks: number[]; fromScaffold: boolean; key: string }
   >();
+  /**
+   * Normalized display name → canonical ref, used only as a *fallback* when the
+   * model wrote a literal entity name instead of its ref. The scaffold is
+   * seeded first, so a canonical name always outranks a new `N` definition.
+   */
+  const refsByName = new Map<string, string>();
   for (const [ref, entry] of scaffold.byRef) {
     refs.set(ref, {
       name: entry.name,
@@ -601,6 +646,8 @@ export function decodeExtractionWire(
       fromScaffold: true,
       key: entry.ref,
     });
+    const normalized = normalizeAutoEntityName(entry.name);
+    if (normalized.length >= 2 && !refsByName.has(normalized)) refsByName.set(normalized, ref);
   }
 
   // ---- e: new entities -------------------------------------------------
@@ -618,7 +665,20 @@ export function decodeExtractionWire(
       continue;
     }
     // A scaffold ref is canonical: an answer may use E1, never redefine it.
+    // A *harmless echo* (`["E1","Meridian Vault",…]` re-declaring the exact
+    // scaffold name) carries no information: the canonical entry stays
+    // authoritative and it is not ref noise, so it is ignored silently. A
+    // different name under an `E` ref is still a redefinition (droppedRefs).
     if (/^e\d+$/iu.test(refRaw)) {
+      const ref = refRaw.toUpperCase();
+      const canonical = refs.get(ref);
+      if (
+        canonical !== undefined &&
+        canonical.fromScaffold === true &&
+        normalizeAutoEntityName(name) === normalizeAutoEntityName(canonical.name)
+      ) {
+        continue;
+      }
       counters.droppedRefs += 1;
       continue;
     }
@@ -640,7 +700,15 @@ export function decodeExtractionWire(
     }
     const chunks: number[] = [];
     let badChunk = false;
-    for (const value of asArray(entry[4])) {
+    const chunkValues = asArray(entry[4]);
+    if (chunkValues.length === 0) {
+      // Wave 36: an omitted chunk slot (`[]`/`null`/`undefined`) is unambiguous
+      // when the pack carries exactly one chunk, so it defaults to `0` instead
+      // of leaving the new entity with no provenance at all.
+      const index = chunkIndexOf(entry[4], chunkCount);
+      if (index !== undefined) chunks.push(index);
+    }
+    for (const value of chunkValues) {
       const index = chunkIndexOf(value, chunkCount);
       if (index === undefined) {
         badChunk = true;
@@ -662,19 +730,38 @@ export function decodeExtractionWire(
       fromScaffold: false,
       key: ref,
     });
+    const normalizedNewName = normalizeAutoEntityName(name);
+    if (normalizedNewName.length >= 2 && !refsByName.has(normalizedNewName)) {
+      refsByName.set(normalizedNewName, ref);
+    }
     newEntities += 1;
     counters.newEntities += 1;
   }
 
+  /**
+   * Resolves one endpoint/subject to a ref entry.
+   *
+   * Order: the canonical ref (case-insensitive) first; then, only when the
+   * value is **not** ref-shaped, a literal entity name normalised onto the
+   * scaffold/`N` name index. Small models routinely write `"Katherine
+   * Mansfield"` where the answer shape asked for `"N1"`; dropping those tuples
+   * lost valid graph edges, while the name is unambiguous inside one answer.
+   */
   const resolveRef = (
     value: unknown,
-  ): { name: string; kind: string; aliases: string[]; chunks: number[] } | undefined => {
+  ): { entry: { name: string; kind: string; aliases: string[]; chunks: number[]; fromScaffold: boolean; key: string }; key: string } | undefined => {
     const refRaw = asString(value)?.trim() ?? "";
     if (refRaw.length === 0) return undefined;
     const ref = refRaw.toUpperCase();
-    const entry = refs.get(ref);
-    if (entry === undefined) return undefined;
-    return entry;
+    const direct = refs.get(ref);
+    if (direct !== undefined) return { entry: direct, key: direct.key };
+    if (/^[en]\d+$/iu.test(refRaw)) return undefined;
+    const normalized = normalizeAutoEntityName(refRaw);
+    if (normalized.length < 2) return undefined;
+    const named = refsByName.get(normalized);
+    if (named === undefined) return undefined;
+    const entry = refs.get(named);
+    return entry === undefined ? undefined : { entry, key: entry.key };
   };
 
   const usedScaffoldRefs = new Set<string>();
@@ -701,13 +788,11 @@ export function decodeExtractionWire(
       counters.wireBadChunk += 1;
       continue;
     }
-    const srcRef = (asString(entry[0]) ?? "").toUpperCase();
-    const dstRef = (asString(entry[1]) ?? "").toUpperCase();
-    if (refs.get(srcRef)?.fromScaffold === true) usedScaffoldRefs.add(srcRef);
-    if (refs.get(dstRef)?.fromScaffold === true) usedScaffoldRefs.add(dstRef);
+    if (source.entry.fromScaffold) usedScaffoldRefs.add(source.key);
+    if (target.entry.fromScaffold) usedScaffoldRefs.add(target.key);
     relations.push({
-      source: source.name,
-      target: target.name,
+      source: source.entry.name,
+      target: target.entry.name,
       predicate: predicate.toUpperCase().replace(/[^A-Z0-9]+/gu, "_").replace(/^_+|_+$/gu, ""),
       chunks: chunk !== undefined ? [chunk] : [],
     });
@@ -728,11 +813,26 @@ export function decodeExtractionWire(
       continue;
     }
     const subject = resolveRef(entry[0]);
-    const attribute = cleanName(entry[1], 120);
+    let attribute = cleanName(entry[1], 120);
     const content = cleanName(entry[2], 600);
     if (subject === undefined) {
       counters.droppedRefs += 1;
       continue;
+    }
+    /**
+     * Wave 36 — the model sometimes copies the claim key into the attribute
+     * slot (`["N2","gochujang#scoville_range",…]`). The subject is already the
+     * claim's subject, so one leading `<subject>#` is stripped and the stored
+     * key becomes `gochujang#scoville_range` instead of a double-prefixed key.
+     */
+    const subjectSegment = normalizeClaimSegment(subject.entry.name);
+    const attributeHash = attribute.indexOf("#");
+    if (
+      subjectSegment.length > 0 &&
+      attributeHash > 0 &&
+      normalizeClaimSegment(attribute.slice(0, attributeHash)) === subjectSegment
+    ) {
+      attribute = cleanName(attribute.slice(attributeHash + 1), 120);
     }
     if (attribute.length === 0 || content.length === 0) {
       counters.droppedItems += 1;
@@ -745,8 +845,7 @@ export function decodeExtractionWire(
       counters.wireBadChunk += 1;
       continue;
     }
-    const srcRef = (asString(entry[0]) ?? "").toUpperCase();
-    if (refs.get(srcRef)?.fromScaffold === true) usedScaffoldRefs.add(srcRef);
+    if (subject.entry.fromScaffold) usedScaffoldRefs.add(subject.key);
 
     let quote: string;
     if (fiveSlot) {
@@ -767,8 +866,8 @@ export function decodeExtractionWire(
     }
 
     const claimKey =
-      buildEntityScopedClaimKey(subject.name, attribute) ??
-      `${normalizeAutoEntityName(subject.name).replace(/\s+/gu, "_")}#${attribute
+      buildEntityScopedClaimKey(subject.entry.name, attribute) ??
+      `${normalizeAutoEntityName(subject.entry.name).replace(/\s+/gu, "_")}#${attribute
         .toLowerCase()
         .replace(/[^\p{L}\p{N}]+/gu, "_")
         .replace(/^_+|_+$/gu, "")}`;

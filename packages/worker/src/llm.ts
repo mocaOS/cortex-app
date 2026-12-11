@@ -24,6 +24,14 @@ export class CompilerLlmError extends Error {
 export interface CompilerLlmUsage {
   inputTokens: number;
   outputTokens: number;
+  /**
+   * Wave 36 (P0) — prompt tokens the provider served from its prefix/KV cache
+   * (`usage.prompt_tokens_details.cached_tokens`, or Anthropic's
+   * `cache_read_input_tokens`). Optional: an endpoint that reports no cache
+   * telemetry simply omits it, and every reader treats `undefined` as "not
+   * reported" rather than zero.
+   */
+  cachedInputTokens?: number;
 }
 
 /** Minimal fetch surface so tests and custom runtimes can inject a dispatcher. */
@@ -199,9 +207,26 @@ function normalizeUsage(
     asFiniteNumber(record?.completion_tokens) ??
     asFiniteNumber(record?.output_tokens) ??
     estimateTokenCount(completionText);
+  /**
+   * Wave 36 (P0): prefix-cache telemetry. OpenAI-compatible endpoints report
+   * `prompt_tokens_details.cached_tokens`; Anthropic-shaped ones report
+   * `cache_read_input_tokens`. A cached token is *part of* the prompt token
+   * count, so this is an overlap, not an addition, and it is clamped to the
+   * observed input so a broken provider cannot report more cache than prompt.
+   */
+  const details =
+    record?.prompt_tokens_details && typeof record.prompt_tokens_details === "object"
+      ? (record.prompt_tokens_details as Record<string, unknown>)
+      : undefined;
+  const cachedRaw =
+    asFiniteNumber(details?.cached_tokens) ?? asFiniteNumber(record?.cache_read_input_tokens);
+  const roundedInput = Math.max(0, Math.round(input));
+  const cached =
+    cachedRaw === undefined ? undefined : Math.min(roundedInput, Math.max(0, Math.round(cachedRaw)));
   return {
-    inputTokens: Math.max(0, Math.round(input)),
+    inputTokens: roundedInput,
     outputTokens: Math.max(0, Math.round(output)),
+    ...(cached !== undefined ? { cachedInputTokens: cached } : {}),
   };
 }
 

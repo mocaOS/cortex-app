@@ -87,6 +87,31 @@ export interface GraphEnrichmentEfficiencyCounters {
   claimAlgebraLinks: number;
   joinKeyLinks: number;
   joinKeyMentions: number;
+  /**
+   * Wave 36 (L3) — beliefs asserted by the zero-LLM deterministic value-claim
+   * pre-pass (verbatim sentences naming a known entity and carrying a date, a
+   * percentage, a quantity with a unit or a technical code). `0` on a fully
+   * cached re-run: the `content_hash` short-circuit skips the chunk.
+   */
+  valueClaimsAdded: number;
+}
+
+/**
+ * Wave 36 (P0) — wall-clock milliseconds per enrichment phase of one run.
+ *
+ * Observed with `performance.now()` around each phase in `run()`, never an
+ * estimate. Every field is optional so a phase a run did not execute (a
+ * `mode: "communities"` refresh, an aborted run) is simply absent instead of a
+ * fabricated `0`.
+ */
+export interface GraphEnrichmentPhaseWallMs {
+  extract?: number;
+  consolidate?: number;
+  vectorize?: number;
+  claimAlgebra?: number;
+  joinKeys?: number;
+  semanticGain?: number;
+  communities?: number;
 }
 
 export interface OperationRejection {

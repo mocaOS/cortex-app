@@ -280,3 +280,11 @@ export {
 // identifiers). Both are pure planners; the worker writes their links.
 export * from "./claim-algebra.ts";
 export * from "./join-keys.ts";
+
+// ---- Wave 36 zero-token deterministic value claims ----
+//
+// `value-claims.ts` is the pure L3 pre-pass: it emits verbatim, entity-scoped
+// claims for high-precision structured values (dates, percentages, quantities
+// with a unit, technical codes) with zero model calls. The worker persists them
+// through the existing `assertClaims` / `WriteGateway` path.
+export * from "./value-claims.ts";

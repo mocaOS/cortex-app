@@ -208,6 +208,10 @@ describe("Wave 33B — cross-document short-chunk packing", () => {
       llm: llm.client,
       scopeId,
       concurrency: 1,
+      // Wave 36 raises the cross-document default to ten coherent documents;
+      // this fixture pins the four-document pack shape (and its 4 -> 2 -> 1
+      // bisection) it was written for, so it states the cap explicitly.
+      maxCrossDocChunks: 4,
     }).run();
 
     const extraction = llm.extractionCalls();
@@ -299,6 +303,8 @@ describe("Wave 33B — cross-document short-chunk packing", () => {
       llm: llm.client,
       scopeId,
       concurrency: 1,
+      // Wave 36: this fixture pins the four-document bisection (4 -> 2 -> 1).
+      maxCrossDocChunks: 4,
     }).run();
 
     // Exactly one document fails; its eleven neighbours are enriched.
@@ -502,6 +508,9 @@ describe("Wave 33B — unified Tier D", () => {
         llm: llm.client,
         scopeId,
         concurrency: 1,
+        // Wave 36: pinned four-document packs (three calls for twelve docs), so
+        // the deprecated-profile no-op comparison stays about the flag.
+        maxCrossDocChunks: 4,
         ...(profile ? { profile } : {}),
       }).run();
       const extraction = llm.extractionCalls();

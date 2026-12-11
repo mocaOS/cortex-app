@@ -133,6 +133,31 @@ export interface TierEnrichmentStats {
     semanticGainDet: number;
     communities: number;
   };
+  /**
+   * Wave 36 (P0): prompt tokens served from a prefix/KV cache, summed over the
+   * runs that reported it. Absent when no endpoint reported cache telemetry.
+   */
+  cachedInputTokens?: number;
+  /** Wave 36: the zero-token efficiency ledger of the tier's enrichment runs. */
+  efficiency?: {
+    wireAnswers: number;
+    legacyAnswers: number;
+    wireRejected: number;
+    quoteDropped: number;
+    claimAlgebraLinks: number;
+    joinKeyLinks: number;
+    valueClaimsAdded: number;
+  };
+  /** Wave 36 (P0): observed wall-clock milliseconds per enrichment phase. */
+  phaseWallMs?: {
+    extract?: number;
+    consolidate?: number;
+    vectorize?: number;
+    claimAlgebra?: number;
+    joinKeys?: number;
+    semanticGain?: number;
+    communities?: number;
+  };
 }
 
 export interface GraphRichness {
@@ -812,6 +837,48 @@ export function renderComparisonMarkdown(report: TierLadderReport): string {
         if (phaseCalls === undefined) continue;
         lines.push(
           `| **${tier.tier}** | ${phaseCalls.extract} | ${phaseCalls.bisections} | ${phaseCalls.salvaged} | ${phaseCalls.semanticGainLlm} | ${phaseCalls.semanticGainDet} | ${phaseCalls.communities} |`,
+        );
+      }
+      lines.push("");
+    }
+
+    /**
+     * Wave 36 — the efficiency ledger row. Every number carries an explicit
+     * "—" when the payload predates the counter, so a zero is only ever a
+     * measured zero: `cached prompt tokens` is the provider's own
+     * prefix-cache report, the link/claim counters are zero-socket work, and
+     * the phase timings are `performance.now()` observations.
+     */
+    const efficiencyTiers = enrichmentTiers.filter(
+      (tier) =>
+        tier.enrichment?.efficiency !== undefined ||
+        typeof tier.enrichment?.cachedInputTokens === "number" ||
+        tier.enrichment?.phaseWallMs !== undefined,
+    );
+    if (efficiencyTiers.length > 0) {
+      lines.push("### Wave 36 efficiency ledger (zero-token levers + cache telemetry)");
+      lines.push("");
+      lines.push(
+        "`wire` answers use the indexed `cortex/extract-wire@1` form; `wire rejected` were demoted and retried; " +
+          "`claim-algebra` / `join-key` links and `value claims` are zero-LLM work; `cached prompt tokens` is what the provider " +
+          "served from its prefix cache (— when unreported). Phase timings are `performance.now()` observations.",
+      );
+      lines.push("");
+      lines.push(
+        "| Tier | Wire answers | Legacy answers | Wire rejected | Quotes dropped | Claim-algebra links | Join-key links | Value claims added | Cached prompt tokens | Extract ms | Consolidate ms | Vectorize ms | SG²RAG ms | Communities ms |",
+      );
+      lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+      for (const tier of efficiencyTiers) {
+        const stats = tier.enrichment;
+        if (stats === undefined) continue;
+        const efficiency = stats.efficiency;
+        const wall = stats.phaseWallMs;
+        const opt = (value: number | undefined): string =>
+          value === undefined ? "—" : String(Number(value.toFixed(1)));
+        const optCount = (value: number | undefined): string =>
+          value === undefined ? "—" : String(value);
+        lines.push(
+          `| **${tier.tier}** | ${optCount(efficiency?.wireAnswers)} | ${optCount(efficiency?.legacyAnswers)} | ${optCount(efficiency?.wireRejected)} | ${optCount(efficiency?.quoteDropped)} | ${optCount(efficiency?.claimAlgebraLinks)} | ${optCount(efficiency?.joinKeyLinks)} | ${optCount(efficiency?.valueClaimsAdded)} | ${optCount(stats.cachedInputTokens)} | ${opt(wall?.extract)} | ${opt(wall?.consolidate)} | ${opt(wall?.vectorize)} | ${opt(wall?.semanticGain)} | ${opt(wall?.communities)} |`,
         );
       }
       lines.push("");

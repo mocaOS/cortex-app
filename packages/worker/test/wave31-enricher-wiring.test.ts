@@ -466,6 +466,10 @@ describe("Wave 31D — optional two-pass detail extraction", () => {
       scopeId,
       concurrency: 1,
       detailPass: true,
+      // Wave 36: this proof pins the *detail pass* belief count; the
+      // independent zero-LLM L3 value-claim pass is covered by
+      // `wave36-ingest-phase3.test.ts` and is opted out here.
+      deterministicValueClaims: false,
     }).run();
 
     const detailCalls = llm.calls.filter(
@@ -498,6 +502,9 @@ describe("Wave 31D — optional two-pass detail extraction", () => {
       llm: llm.client,
       scopeId,
       concurrency: 1,
+      // Wave 36: with the detail pass off this proof expects the primary pass
+      // to assert nothing; the zero-LLM L3 value-claim pass has its own proof.
+      deterministicValueClaims: false,
     }).run();
 
     expect(llm.calls.length).toBe(1);
