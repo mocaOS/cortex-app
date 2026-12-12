@@ -3772,14 +3772,25 @@ export function deriveCapabilities(ctx: CortexHttpContext): StackCapabilities {
  * Expensive store-wide counters reported by `GET /health`.
  *
  * Load balancers and the systemd watchdog poll this route, so the `COUNT(*)`
- * table walks are memoized per engine behind a short TTL **and** an O(1)
- * write watermark: `PRAGMA data_version`, `MAX(seq)` on `audit_log`,
- * `MAX(rowid)` on `traversal_traces` and `COUNT(*)` on the tiny `scopes`
- * table. All four are rightmost-leaf / small-table seeks (< 0.05 ms), so a
- * cached answer costs microseconds while any write, forget, scope change or
- * new traversal trace moves the watermark and the next probe is exact.
+ * table walks are memoized per engine behind a short TTL **and** O(1) write
+ * watermarks. The counters are cached as two independently invalidated parts,
+ * because they move for unrelated reasons:
+ *
+ * - **Store counts** (`scopes`, `evidenceCount`, `beliefCount`, `gainEdges`,
+ *   `evidenceLinks`, `subjectMentions`, `claimFacets`) are invalidated only by
+ *   `PRAGMA data_version`, `MAX(seq)` on `audit_log` and `COUNT(*)` on the tiny
+ *   `scopes` table — the writes that can actually change them.
+ * - **Abstentions** (`abstentions`) is invalidated only by `PRAGMA
+ *   data_version` and `MAX(rowid)` on `traversal_traces`, and its refresh reads
+ *   nothing but that single indexed scalar. A recall that records a trace must
+ *   never force a ~37 MB recount of `evidence`, `beliefs`, `subject_mentions`,
+ *   `semantic_gain_edges`, `evidence_links`, `claim_facets` or `scopes`.
+ *
+ * All watermark reads are rightmost-leaf / small-table seeks (< 0.05 ms), so a
+ * cached answer costs microseconds while any relevant write moves its own
+ * watermark and the next probe of that part is exact.
  */
-interface HealthCounts {
+interface StoreHealthCounts {
   scopes: number;
   evidenceCount: number;
   beliefCount: number;
@@ -3787,22 +3798,55 @@ interface HealthCounts {
   evidenceLinks: number;
   subjectMentions: number;
   claimFacets: number;
+}
+
+interface HealthCounts extends StoreHealthCounts {
   abstentions: number;
 }
 
-interface HealthWatermark {
+/** Writes that can move the store-wide table counts. */
+interface StoreHealthWatermark {
   dataVersion: number;
   auditMaxSeq: number;
-  traceMaxRowid: number;
   scopeCount: number;
 }
 
-interface CachedHealthCounts extends HealthWatermark {
-  counts: HealthCounts;
+/** Writes that can move the abstention count. */
+interface TraceHealthWatermark {
+  dataVersion: number;
+  traceMaxRowid: number;
+}
+
+interface CachedStoreCounts {
+  watermark: StoreHealthWatermark;
+  counts: StoreHealthCounts;
   cachedAt: number;
 }
 
+interface CachedTraceCounts {
+  watermark: TraceHealthWatermark;
+  abstentions: number;
+  cachedAt: number;
+}
+
+/** Two independent cache entries per engine — never one shared watermark. */
+interface CachedHealthCounts {
+  store: CachedStoreCounts;
+  trace: CachedTraceCounts;
+}
+
 const HEALTH_COUNTS_TTL_MS = 5_000;
+
+const SQL_DATA_VERSION = "PRAGMA data_version";
+const SQL_AUDIT_MAX_SEQ = "SELECT COALESCE(MAX(seq), 0) AS n FROM audit_log";
+const SQL_SCOPE_COUNT = "SELECT COUNT(*) AS n FROM scopes";
+const SQL_TRACE_MAX_ROWID = "SELECT COALESCE(MAX(rowid), 0) AS n FROM traversal_traces";
+/** Indexed column when the schema has it (fast index scan). */
+const SQL_ABSTENTIONS_INDEXED =
+  "SELECT COUNT(*) AS n FROM traversal_traces WHERE beyond_reachability = 1";
+/** Legacy unindexed `LIKE` table scan — pre-migration DBs only. */
+const SQL_ABSTENTIONS_LEGACY =
+  "SELECT COUNT(*) AS n FROM traversal_traces WHERE reason_codes_json LIKE '%beyond_reachability%'";
 
 const HEALTH_COUNTS_CACHE = new WeakMap<CortexEngine, CachedHealthCounts>();
 
@@ -3822,18 +3866,22 @@ function healthScalar(engine: CortexEngine, sql: string): number {
   }
 }
 
-/** O(1) write epoch: every reported count moves at least one of these. */
-function healthWatermark(engine: CortexEngine): HealthWatermark {
+/** O(1) write epoch for the store-wide table counts. */
+function storeHealthWatermark(engine: CortexEngine, dataVersion: number): StoreHealthWatermark {
   return {
     // Bumped by any OTHER connection's commit; own writes are covered by the
-    // two B-tree rightmost-leaf seeks and the tiny `scopes` count below.
-    dataVersion: healthScalar(engine, "PRAGMA data_version"),
-    auditMaxSeq: healthScalar(engine, "SELECT COALESCE(MAX(seq), 0) AS n FROM audit_log"),
-    traceMaxRowid: healthScalar(
-      engine,
-      "SELECT COALESCE(MAX(rowid), 0) AS n FROM traversal_traces",
-    ),
-    scopeCount: healthScalar(engine, "SELECT COUNT(*) AS n FROM scopes"),
+    // audit-log rightmost-leaf seek and the tiny `scopes` count below.
+    dataVersion,
+    auditMaxSeq: healthScalar(engine, SQL_AUDIT_MAX_SEQ),
+    scopeCount: healthScalar(engine, SQL_SCOPE_COUNT),
+  };
+}
+
+/** O(1) write epoch for the abstention count alone. */
+function traceHealthWatermark(engine: CortexEngine, dataVersion: number): TraceHealthWatermark {
+  return {
+    dataVersion,
+    traceMaxRowid: healthScalar(engine, SQL_TRACE_MAX_ROWID),
   };
 }
 
@@ -3858,10 +3906,7 @@ function traversalTracesHaveBeyondReachability(engine: CortexEngine): boolean {
   return present;
 }
 
-function computeHealthCounts(
-  engine: CortexEngine,
-  hasBeyondReachability: boolean,
-): HealthCounts {
+function computeStoreHealthCounts(engine: CortexEngine): StoreHealthCounts {
   const count = (table: string): number =>
     engine.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get<{ n: number }>()?.n ?? 0;
   /**
@@ -3884,35 +3929,76 @@ function computeHealthCounts(
     evidenceLinks: safeCount("SELECT COUNT(*) AS n FROM evidence_links"),
     subjectMentions: safeCount("SELECT COUNT(*) AS n FROM subject_mentions"),
     claimFacets: safeCount("SELECT COUNT(*) AS n FROM claim_facets"),
-    // Indexed column when the schema has it (fast index scan); the legacy
-    // unindexed `LIKE` table scan is the fallback for pre-migration DBs only.
-    abstentions: hasBeyondReachability
-      ? safeCount("SELECT COUNT(*) AS n FROM traversal_traces WHERE beyond_reachability = 1")
-      : safeCount(
-          "SELECT COUNT(*) AS n FROM traversal_traces WHERE reason_codes_json LIKE '%beyond_reachability%'",
-        ),
   };
 }
 
-/** Memoized counts, or a fresh exact read when the watermark moved / TTL lapsed. */
-function healthCounts(engine: CortexEngine): HealthCounts {
-  const hasBeyondReachability = traversalTracesHaveBeyondReachability(engine);
-  const now = Date.now();
-  const watermark = healthWatermark(engine);
-  const cached = HEALTH_COUNTS_CACHE.get(engine);
-  if (
-    cached !== undefined &&
-    now - cached.cachedAt < HEALTH_COUNTS_TTL_MS &&
-    cached.dataVersion === watermark.dataVersion &&
-    cached.auditMaxSeq === watermark.auditMaxSeq &&
-    cached.traceMaxRowid === watermark.traceMaxRowid &&
-    cached.scopeCount === watermark.scopeCount
-  ) {
-    return cached.counts;
+/**
+ * Refresh ONLY the abstention counter: one indexed scalar (or its legacy
+ * fallback), never a store-wide table walk.
+ */
+function computeAbstentions(engine: CortexEngine): number {
+  try {
+    const sql = traversalTracesHaveBeyondReachability(engine)
+      ? SQL_ABSTENTIONS_INDEXED
+      : SQL_ABSTENTIONS_LEGACY;
+    return engine.db.prepare(sql).get<{ n: number }>()?.n ?? 0;
+  } catch {
+    /* a pre-enrichment database answers `0`, never a 500 */
+    return 0;
   }
-  const counts = computeHealthCounts(engine, hasBeyondReachability);
-  HEALTH_COUNTS_CACHE.set(engine, { counts, cachedAt: now, ...watermark });
-  return counts;
+}
+
+/** Memoized counts, or a fresh exact read of only the parts that moved / lapsed. */
+function healthCounts(engine: CortexEngine): HealthCounts {
+  const now = Date.now();
+  const cached = HEALTH_COUNTS_CACHE.get(engine);
+  // Read the shared epoch once; each part keeps its own watermark on top of it.
+  // Watermarks are always sampled BEFORE their counts, so a write racing this
+  // read can only cause a redundant refresh, never a stale answer.
+  const dataVersion = healthScalar(engine, SQL_DATA_VERSION);
+
+  // --- store-wide counts: invalidated by data_version / audit_log / scopes ---
+  const storeWatermark = storeHealthWatermark(engine, dataVersion);
+  let store: StoreHealthCounts;
+  let storeCachedAt: number;
+  const cachedStore = cached?.store;
+  if (
+    cachedStore !== undefined &&
+    now - cachedStore.cachedAt < HEALTH_COUNTS_TTL_MS &&
+    cachedStore.watermark.dataVersion === storeWatermark.dataVersion &&
+    cachedStore.watermark.auditMaxSeq === storeWatermark.auditMaxSeq &&
+    cachedStore.watermark.scopeCount === storeWatermark.scopeCount
+  ) {
+    store = cachedStore.counts;
+    storeCachedAt = cachedStore.cachedAt; // keep the TTL window anchored at the refresh
+  } else {
+    store = computeStoreHealthCounts(engine);
+    storeCachedAt = now;
+  }
+
+  // --- abstentions: invalidated by data_version / traversal_traces rowid only ---
+  const traceWatermark = traceHealthWatermark(engine, dataVersion);
+  let abstentions: number;
+  let traceCachedAt: number;
+  const cachedTrace = cached?.trace;
+  if (
+    cachedTrace !== undefined &&
+    now - cachedTrace.cachedAt < HEALTH_COUNTS_TTL_MS &&
+    cachedTrace.watermark.dataVersion === traceWatermark.dataVersion &&
+    cachedTrace.watermark.traceMaxRowid === traceWatermark.traceMaxRowid
+  ) {
+    abstentions = cachedTrace.abstentions;
+    traceCachedAt = cachedTrace.cachedAt;
+  } else {
+    abstentions = computeAbstentions(engine);
+    traceCachedAt = now;
+  }
+
+  HEALTH_COUNTS_CACHE.set(engine, {
+    store: { watermark: storeWatermark, counts: store, cachedAt: storeCachedAt },
+    trace: { watermark: traceWatermark, abstentions, cachedAt: traceCachedAt },
+  });
+  return { ...store, abstentions };
 }
 
 export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObject {
