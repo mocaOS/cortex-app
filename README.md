@@ -191,28 +191,28 @@ environment edit, never a re-index; leaving a tier off costs nothing.
 
 | Tier | What turns on | Keys | Composite (5-core) | All-suite | Query p50 / p95 |
 |---|---|---|---|---|---|
-| **A** Basic | Deterministic embedder + CPU reranker | none | **72.62** | 67.53 | 65.5 / 491.3 ms |
-| **B** Improved | + GPU reranker | 1 endpoint | **76.59** | 70.26 | 863.4 / 2210.1 ms |
-| **C** Embeddings | + neural embeddings (`/v1/reembed`) | 1 endpoint | **89.65** | 81.07 | 634.2 / 1544.3 ms |
-| **D** Full stack | + 32× parallel typed KG, beliefs, communities (`/v1/enrich`) | 1 endpoint | **93.86** | 88.16 | 1352.7 / 6417.0 ms |
+| **A** Basic | Deterministic embedder + CPU reranker | none | **72.71** | 67.59 | 42.9 / 299.8 ms |
+| **B** Improved | + GPU reranker | 1 endpoint | **75.79** | 69.97 | 782.3 / 2170.0 ms |
+| **C** Embeddings | + neural embeddings (`/v1/reembed`) | 1 endpoint | **89.61** | 81.37 | 597.4 / 1411.4 ms |
+| **D** Full stack | + 32× parallel typed KG, beliefs, communities (`/v1/enrich`) | 1 endpoint | **93.39** | 88.35 | 1231.7 / 5902.1 ms |
 
-Measured with disk cache off (`--cache-off`) on seven frozen suites — 1,776 documents,
-280 queries, 0 forbidden hits, 0 provider errors in every tier. The ladder is strictly monotonic
-(all-suite composite **67.53 → 70.26 → 81.07 → 88.16**; multi-hop & synthesis block
-**D 79.84 vs C 67.01, +12.82 pp / 1.191×**). Tier D enriches the corpus into **6,465
-quote-verified beliefs, 4,155 typed relations, 6,211 typed entities and 140 community summaries**,
-using **534 rerank calls** and 165 LLM extraction calls. Tier D adds **+21.24 points** over the
-keyless Tier A. Per-suite at Tier D: MuSiQue/2Wiki **0.917**, BEIR SciFact **0.919**, LongMemEval
-**0.912**, cross-lingual **0.975**, GraphRAG governance **0.969**, cross-doc synthesis **0.858**,
-hidden bridge **0.619**. On the decisive BEIR SciFact `standard` slice (477 docs / 60 queries)
-Tier D scores **92.15** nDCG@10 against frozen v1's best **82.80** (**+9.35 pts**, 98.3%
-Recall@10, 91.0% MRR@10); the same suite inside the full seven-suite matrix reproduces **91.89**
-(**+9.09**, 98.3% Recall@10, 90.2% MRR@10). Tier D latency is printed as the receipt:
-p50 `1352.7` ms / p95 `6417.0` ms, with the fast path at `449.4` ms p50 versus a matched Tier C
-`407.8` ms (`1.102×`) for a `59.6%` escalation rate — the run resumed from its snapshot directory
-after a 30-minute shell timeout under shared endpoint load, so wall-clock latency reflects shared
-contention while every score covers all 1,776 documents and 280 queries. Method and per-suite
-breakdowns: [`tier-comparison.md`](evals/tier-ladder/results/tier-comparison.md),
+Measured in one clean uninterrupted run with disk cache off (`--scale standard --cache-off`) on
+seven frozen suites — 1,776 documents, 280 queries, 0 forbidden hits, 0 provider errors in every
+tier. The ladder is strictly monotonic (all-suite composite **67.59 → 69.97 → 81.37 → 88.35**;
+multi-hop & synthesis block **D 80.85 vs C 67.84, +13.01 pp / 1.192×**). Tier D enriches all
+1,776 chunks cleanly (`1,763` enriched + `13` low-signal stubs, `0` failed) into **6,315
+quote-verified beliefs, 4,278 typed relations, 6,187 typed entities and 139 community summaries**,
+using **530 rerank calls** and 580 LLM extraction/community calls. Tier D adds **+20.68 points**
+over the keyless Tier A. Per-suite at Tier D: MuSiQue/2Wiki **0.911** (`87.5%` All-Support@5,
+4-hop **0.994**), BEIR SciFact **0.921**, LongMemEval **0.909**, cross-lingual **0.975**,
+GraphRAG governance **0.953**, cross-doc synthesis **0.865**, hidden bridge **0.650** (4-hop
+**0.611**, `37.5%` All-Support@5). On BEIR SciFact `standard` (477 docs / 60 queries), Tier D
+scores **92.1%** nDCG@10 against frozen v1's best **82.80%** (**+9.3 pts**, 98.3% Recall@10,
+90.3% MRR@10). Tier D latency is printed as the receipt: overall p50 `1231.7` ms / p95 `5902.1` ms,
+with the routed-fast path at `399.4` ms p50 versus a matched Tier C `393.2` ms (**`1.016×`** —
+effectively zero graph overhead on single-hop queries) for a `58.2%` escalation rate, and keyless
+Tier A running at **`42.9` ms p50 / `299.8` ms p95**. Method and per-suite breakdowns:
+[`tier-comparison.md`](evals/tier-ladder/results/tier-comparison.md),
 [`14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`](docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md).
 
 ## Verify it yourself

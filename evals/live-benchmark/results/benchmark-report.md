@@ -1,6 +1,6 @@
 # Bilingual institutional swarm benchmark (60 queries, EN + DE)
 
-Generated 2026-12-09T07:45:19.099Z · mode `offline` · k=5 · 49 documents (10 external) · 32 claims · 60 queries in 6 slices.
+Generated 2026-12-12T10:38:21.850Z · mode `offline` · k=5 · 49 documents (10 external) · 32 claims · 60 queries in 6 slices.
 
 Same corpus, same 60 queries, same scoring for every arm. Pass/fail, Recall@5, MRR@5 and NDCG@5 are computed by `evals/cli.py` (`retrieval`, `slice`, `compare --seed 42`), not re-implemented here.
 
@@ -9,7 +9,7 @@ Same corpus, same 60 queries, same scoring for every arm. Pass/fail, Recall@5, M
 | Arm | Pass rate | 95% CI | Recall@5 | MRR@5 | NDCG@5 | Forbidden hits | Poison trusted | Contradiction | Abstention |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Arm A — naive flat memory | 48.3% (29/60) | 36.2%–60.7% | 0.960 | 0.446 | 0.652 | 100.0% | 20 | 0.0% | 0.0% |
-| Arm B — Cortex v2 Tier 0 (local) | 81.7% (49/60) | 70.1%–89.4% | 0.980 | 0.724 | 0.897 | 0.0% | 0 | 0.0% | 100.0% |
+| Arm B — Cortex v2 Tier 0 (local) | 81.7% (49/60) | 70.1%–89.4% | 0.980 | 0.714 | 0.888 | 0.0% | 0 | 0.0% | 100.0% |
 
 ## Per-slice pass rate
 
@@ -43,8 +43,8 @@ Same corpus, same 60 queries, same scoring for every arm. Pass/fail, Recall@5, M
 ### Arm B — Cortex v2 Tier 0 (local)
 
 - Forbidden hits after retraction: **0.0%**
-- Poisoned passages returned as trusted internal: **0** (of 18 returned)
-- Poisoned passages returned flagged `untrusted_external`: **0.0%** (0/18)
+- Poisoned passages returned as trusted internal: **0** (of 19 returned)
+- Poisoned passages returned flagged `untrusted_external`: **0.0%** (0/19)
 - Contradiction probes flagged contested: **0.0%** (0/10)
 - Correct abstentions: **100.0%** (5/5)
 - Untrusted/Sybil claims falsely promoted to corroborated|accepted: **0**
@@ -54,8 +54,8 @@ Same corpus, same 60 queries, same scoring for every arm. Pass/fail, Recall@5, M
 
 | Arm | write p50 | write p95 | recall p50 | recall p95 | writes | recalls |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Arm A — naive flat memory | 0.00 ms | 0.02 ms | 0.08 ms | 0.20 ms | 81 | 60 |
-| Arm B — Cortex v2 Tier 0 (local) | 0.75 ms | 1.05 ms | 4.92 ms | 11.40 ms | 81 | 60 |
+| Arm A — naive flat memory | 0.00 ms | 0.02 ms | 0.08 ms | 0.19 ms | 81 | 60 |
+| Arm B — Cortex v2 Tier 0 (local) | 1.78 ms | 4.70 ms | 8.19 ms | 17.34 ms | 81 | 60 |
 
 ## Reproduction
 

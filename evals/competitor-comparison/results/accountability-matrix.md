@@ -2,7 +2,7 @@
 
 An open, judge-free, reproducible pass/fail benchmark for memory an organization can *check*, not memory it has to *trust*. Twenty probes, each negative assertion paired with a positive control. No LLM judge, no manual scoring.
 
-Generated 2026-12-09T02:38:10.924Z by `@mocaos/cortex-accountability-compare`. 20 probes; network calls: none.
+Generated 2026-12-12T09:56:56.800Z by `@mocaos/cortex-accountability-compare`. 20 probes; network calls: none.
 
 ## Live runs (measured by this harness)
 

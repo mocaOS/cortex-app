@@ -485,6 +485,8 @@ class Sandbox:
                 "model:",
                 "  provider: custom:eval_llm",
                 f"  default: {json.dumps(model['model'])}",
+                "agent:",
+                "  reasoning_effort: low",
             ]
         lines += [
             "memory:",

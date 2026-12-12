@@ -1,6 +1,6 @@
 {
   "package": "@mocaos/cortex-accountability-compare",
-  "generatedAt": "2026-12-09T02:38:10.924Z",
+  "generatedAt": "2026-12-12T09:56:56.800Z",
   "harness": {
     "probes": 20,
     "judgeFree": true,
@@ -133,7 +133,7 @@
     {
       "system": "Cortex v2 (@mocaos/cortex-core, live)",
       "adapter": "cortex-v2-core",
-      "generatedAt": "2026-12-09T02:38:10.908Z",
+      "generatedAt": "2026-12-12T09:56:56.796Z",
       "total": 20,
       "passed": 20,
       "negativePassed": 20,
@@ -146,11 +146,11 @@
           "title": "write the fact, its belief, a derived summary and a never-deleted control twin",
           "passed": true,
           "negativePassed": true,
-          "detail": "wrote evidence ev_710a72499a078e5dbf63874b, belief bl_c39d1f00f8b329628e170165, summary bl_07cf39577947c0a15a729cc0; pre-deletion bundle captured=true",
+          "detail": "wrote evidence ev_3789d86ace3a6dac13769e60, belief bl_5404dd5c7b459263f3b21329, summary bl_23d03e2c05fc8c2748f8e70b; pre-deletion bundle captured=true",
           "positiveControl": {
             "id": "deletion.step01_write.positive_control",
             "passed": true,
-            "detail": "control evidence ev_ac7fdc742e3da6579ee0f150 and control belief bl_e3e6700c0252223fa3173b58 are distinct never-deleted records"
+            "detail": "control evidence ev_b0861d794146067bc7b4194b and control belief bl_8605cd5805487301cd779ba1 are distinct never-deleted records"
           }
         },
         {
@@ -172,11 +172,11 @@
           "title": "delete/retract with crypto-shredding and durable tombstones",
           "passed": true,
           "negativePassed": true,
-          "detail": "tombstones=2, cryptoShredded=true, audit=01d40b803251…",
+          "detail": "tombstones=2, cryptoShredded=true, audit=350f0d05219e…",
           "positiveControl": {
             "id": "deletion.step03_delete.positive_control",
             "passed": true,
-            "detail": "control evidence ev_ac7fdc742e3da6579ee0f150 retains its plaintext and stays servable"
+            "detail": "control evidence ev_b0861d794146067bc7b4194b retains its plaintext and stays servable"
           }
         },
         {
@@ -263,7 +263,7 @@
           "title": "the deletion is auditable with a content-free, signed hash",
           "passed": true,
           "negativePassed": true,
-          "detail": "audit entries=12, signatures=12, forget entries=2, hash=01d40b803251…, plaintext in audit=false",
+          "detail": "audit entries=12, signatures=12, forget entries=2, hash=350f0d05219e…, plaintext in audit=false",
           "positiveControl": {
             "id": "deletion.step10_auditable.positive_control",
             "passed": true,
@@ -319,7 +319,7 @@
           "positiveControl": {
             "id": "governance.belief_level_retraction.positive_control",
             "passed": true,
-            "detail": "raw evidence still retrievable (true) and the control belief bl_c521cff7e487bb7d548488f3 is unaffected"
+            "detail": "raw evidence still retrievable (true) and the control belief bl_4e2e0ac7f46fc73294f7cb3e is unaffected"
           }
         },
         {
@@ -332,7 +332,7 @@
           "positiveControl": {
             "id": "governance.contested_standing_preserved.positive_control",
             "passed": true,
-            "detail": "the non-conflicting control claim (bl_7cc662587f1953acea5a704b) resolves as proposed with no dissent"
+            "detail": "the non-conflicting control claim (bl_a51a0e3922c86872c2608400) resolves as proposed with no dissent"
           }
         },
         {
@@ -384,7 +384,7 @@
           "positiveControl": {
             "id": "governance.honest_nothing_known.positive_control",
             "passed": true,
-            "detail": "after writing ev_7a815a902e6dd810c91c9927, the same store answers with status=ok and 1 item(s)"
+            "detail": "after writing ev_d3ca4daffbbc74138c043dcc, the same store answers with status=ok and 1 item(s)"
           }
         },
         {
@@ -397,7 +397,7 @@
           "positiveControl": {
             "id": "governance.offline_ed25519_audit.positive_control",
             "passed": true,
-            "detail": "the untampered bundle verifies and includes the surviving control record ev_ccac1322002d40770fba7e4c"
+            "detail": "the untampered bundle verifies and includes the surviving control record ev_c7d7b7d3c97ced3c9ad81fde"
           }
         }
       ]
@@ -405,7 +405,7 @@
     {
       "system": "Naive append-only memory (reference baseline)",
       "adapter": "naive-append-only",
-      "generatedAt": "2026-12-09T02:38:10.924Z",
+      "generatedAt": "2026-12-12T09:56:56.800Z",
       "total": 20,
       "passed": 6,
       "negativePassed": 6,

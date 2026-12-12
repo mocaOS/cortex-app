@@ -467,7 +467,7 @@ matched — never by a suite, query or fixture name:
   retrieve at entity and theme level, and a contested sibling cannot be
   explained away by the summary above it.
 - **Parallel batched embedding.** The enrichment worker embeds in batches across
-  the same pool, which keeps the `322` (Tier C) and `6,136` (Tier D) embedded
+  the same pool, which keeps the `2,058` (Tier C) and `16,715` (Tier D) embedded
   texts moving as background work rather than stalling the write path.
 
 The normative form of each lever, its reason codes and the positive control that
@@ -484,31 +484,28 @@ two separation suites. Δ is percentage points versus Tier A.
 
 | Tier | Lights | Composite (5-core) | Composite (all suites) | Δ vs A | Ingest | Enrich | Query p50 / p95 | Forbidden hits |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **A** Basic (CPU Rerank, Zero Keys) | 🟢 Rerank (CPU) ⚪ Embeddings ⚪ LLM Graph | **72.62** | 67.53 | 0.00 pts | 118 ms | 0 ms | 65.5 / 491.3 ms | 0 |
-| **B** Improved (+ Dedicated GPU Reranker) | 🟢 Rerank (GPU) ⚪ Embeddings ⚪ LLM Graph | **76.59** | 70.26 | +3.97 pts | 77 ms | 0 ms | 863.4 / 2210.1 ms | 0 |
-| **C** Embeddings (+ Dense Neural Vectors + GPU Reranker) | 🟢 Rerank (GPU) 🟢 Embeddings ⚪ LLM Graph | **89.65** | 81.07 | +17.03 pts | 499 ms | 0 ms | 634.2 / 1544.3 ms | 0 |
-| **D** Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment) | 🟢 Rerank (GPU) 🟢 Embeddings 🟢 LLM Graph (32x) | **93.86** | 88.16 | +21.24 pts | 7963 ms | 140258 ms | 1352.7 / 6417.0 ms | 0 |
+| **A** Basic (CPU Rerank, Zero Keys) | 🟢 Rerank (CPU) ⚪ Embeddings ⚪ LLM Graph | **72.71** | 67.59 | 0.00 pts | 16404 ms | 0 ms | 42.9 / 299.8 ms | 0 |
+| **B** Improved (+ Dedicated GPU Reranker) | 🟢 Rerank (GPU) ⚪ Embeddings ⚪ LLM Graph | **75.79** | 69.97 | +3.08 pts | 16228 ms | 0 ms | 782.3 / 2170.0 ms | 0 |
+| **C** Embeddings (+ Dense Neural Vectors + GPU Reranker) | 🟢 Rerank (GPU) 🟢 Embeddings ⚪ LLM Graph | **89.61** | 81.37 | +16.90 pts | 45711 ms | 0 ms | 597.4 / 1411.4 ms | 0 |
+| **D** Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment) | 🟢 Rerank (GPU) 🟢 Embeddings 🟢 LLM Graph (32x) | **93.39** | 88.35 | +20.68 pts | 11546 ms | 526512 ms | 1231.7 / 5902.1 ms | 0 |
 
-`Ingest` is build wall-clock and depends on the per-run vector cache and on which suites
-resumed from a saved snapshot, so it compares within a tier, not across tiers as a quality
-score; with the disk cache off it is the honest cold-start cost. Model cost sits in `Enrich`
-for Tier D — `140,258 ms` (`140.3 s`, `252.0` chunks/min) for `165` LLM calls (`126k` output
-tokens, `213.4` tok/chunk, `149` indexed wire answers, `1` dropped quote) on the unified
-12-chunk / 14,000-char scaffolding-retiring pipeline (`graphComplete: true`, `589` enriched
-+ `0` `skipped_low_signal` / `589` active chunks, `6,465` beliefs, `4,155` typed relations,
-`5,514` evidence links). These latency and enrichment figures were measured under shared
-background endpoint load and four of seven suites resumed from saved clean snapshots, so treat
-them as an upper bound. Query latency includes the rerank call wherever the benchmark opts in —
-a configured reranker never slows default recall, because rerank stays opt-in per call.
+`Ingest` is full cold-start build wall-clock with disk cache off (`--scale standard --cache-off`,
+all seven suites run uninterrupted from scratch). Model cost sits in `Enrich`
+for Tier D — `526,512 ms` (`526.5 s`, `200.9` chunks/min) for `580` LLM calls (`438.6k` output
+tokens, `248.8` tok/chunk, `527` indexed wire answers, `4` dropped quotes) on the unified
+12-chunk / 14,000-char scaffolding-retiring pipeline (`graphComplete: true`, `1,763` enriched
++ `13` `skipped_low_signal` / `1,776` active chunks, `0` failed, `6,315` beliefs, `4,278` typed
+relations, `5,420` evidence links). Query latency includes the rerank call wherever the benchmark
+opts in — a configured reranker never slows default recall, because rerank stays opt-in per call.
 
 ### Per-suite primary score
 
 | Tier | `musique_2wiki` | `beir_scifact` | `longmemeval` | `crosslingual_semantic` | `graphrag_governance` | `multihop_hidden_bridge` | `crossdoc_synthesis` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **A** | 0.765 | 0.737 | 0.764 | 0.428 | 0.936 | 0.252 | 0.844 |
-| **B** | 0.775 | 0.796 | 0.814 | 0.531 | 0.912 | 0.284 | 0.805 |
-| **C** | 0.818 | 0.856 | 0.897 | 0.975 | 0.936 | 0.343 | 0.849 |
-| **D** | 0.917 | 0.919 | 0.912 | 0.975 | 0.969 | 0.619 | 0.858 |
+| **A** | 0.766 | 0.743 | 0.762 | 0.428 | 0.936 | 0.252 | 0.844 |
+| **B** | 0.773 | 0.739 | 0.828 | 0.527 | 0.922 | 0.302 | 0.806 |
+| **C** | 0.820 | 0.858 | 0.891 | 0.975 | 0.936 | 0.369 | 0.847 |
+| **D** | 0.911 | 0.921 | 0.909 | 0.975 | 0.953 | 0.650 | 0.865 |
 
 The primary metric per suite: `musique_2wiki` is
 `0.5 * SupportRecall@5 + 0.5 * nDCG@10` (40 queries / 600 documents),
@@ -534,19 +531,19 @@ Block composite = 100 × mean of `musique_2wiki`, `multihop_hidden_bridge` and
 
 | Tier | Block composite | Δ vs C (pp) | Ratio vs C |
 | --- | --- | --- | --- |
-| **A** | 62.04 | −4.98 pts | 0.926 |
-| **B** | 62.14 | −4.87 pts | 0.927 |
-| **C** | 67.01 | 0.00 pts | 1.000 |
-| **D** | **79.84** | **+12.82 pts** | **1.191** |
+| **A** | 62.05 | −5.78 pts | 0.915 |
+| **B** | 62.71 | −5.13 pts | 0.924 |
+| **C** | 67.84 | 0.00 pts | 1.000 |
+| **D** | **80.85** | **+13.01 pts** | **1.192** |
 
-Tier D is `1.191×` Tier C on the suites where a graph has to earn its keep, and
-the gain is concentrated where it should be: `musique_2wiki` moves `0.818 → 0.917`
-(`allSupport5 65.0% → 82.5%`, 4-hop `0.801 → 0.927`), `multihop_hidden_bridge`
-moves `0.343 → 0.619` (`+27.6 pp`; 3-hop `0.396 → 0.707`, 4-hop `0.264 → 0.488`
-with `18.8%` All-Support@5), and `crossdoc_synthesis` moves `0.849 → 0.858`
-(`thematic_overview 0.842 → 0.875`, non-redundancy `78.4% → 86.3%`), while
-`graphrag_governance` reaches `0.969` (`100%` theme coverage, `95.0%` alias
-resolution, `58.7%` community-summary quality). The block is computed from
+Tier D is `1.192×` Tier C on the suites where a graph has to earn its keep, and
+the gain is concentrated where it should be: `musique_2wiki` moves `0.820 → 0.911`
+(`allSupport5 60.0% → 87.5%`, 4-hop `0.801 → 0.994`), `multihop_hidden_bridge`
+moves `0.369 → 0.650` (`+28.1 pp`; 3-hop `0.446 → 0.676`, 4-hop `0.253 → 0.611`
+with `37.5%` All-Support@5), and `crossdoc_synthesis` moves `0.847 → 0.865`
+(`causal_chain 0.858 → 0.901`, non-redundancy `79.4% → 87.5%`), while
+`graphrag_governance` reaches `0.953` (`100%` theme coverage, `90.0%` alias
+resolution, `53.8%` community-summary quality). The block is computed from
 whichever of the three suites a tier ran, so a single suite cannot carry it and a
 single suite cannot sink it silently.
 
@@ -559,12 +556,12 @@ only `stats.routing` may be added. In the unified Tier D run, Tier D meets or
 beats Tier C on **all seven suites, with zero single-hop regressions**:
 
 - `crosslingual_semantic`: D `0.975` against C `0.975` (**exact parity**, `100.0%` Recall@5, `96.7%` MRR@10).
-- `beir_scifact`: D `0.919` against C `0.856` (`+6.3` pt).
-- `longmemeval`: D `0.912` against C `0.897` (`+1.5` pt).
-- `graphrag_governance`: D `0.969` against C `0.936` (`+3.3` pt).
-- `musique_2wiki`: D `0.917` against C `0.818` (`+9.9` pt).
-- `multihop_hidden_bridge`: D `0.619` against C `0.343` (`+27.6` pt).
-- `crossdoc_synthesis`: D `0.858` against C `0.849` (`+0.9` pt).
+- `beir_scifact`: D `0.921` against C `0.858` (`+6.3` pt).
+- `longmemeval`: D `0.909` against C `0.891` (`+1.8` pt).
+- `graphrag_governance`: D `0.953` against C `0.936` (`+1.7` pt).
+- `musique_2wiki`: D `0.911` against C `0.820` (`+9.1` pt).
+- `multihop_hidden_bridge`: D `0.650` against C `0.369` (`+28.1` pt).
+- `crossdoc_synthesis`: D `0.865` against C `0.847` (`+1.8` pt).
 
 ### The query-adaptive confidence router
 
@@ -594,20 +591,17 @@ spends nothing.
 | Tier | Routed fast | Escalated | Escalation rate | Fast p50 | Matched C p50 | Fast / C | Escalated p50 | Escalated p95 | Abstentions |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **A** | 0 | 0 | 0.0% | — | — | — | — | — | 4 |
-| **D** | 113 | 167 | 59.6% | 449.4 ms | 407.8 ms | 1.102 | 3662.4 ms | 7092.1 ms | 0 |
+| **D** | 117 | 163 | 58.2% | 399.4 ms | 393.2 ms | 1.016 | 3365.1 ms | 6277.9 ms | 0 |
 
-Tier D spent `465` Heavy Mode model calls across `167` escalated queries (the cap
-is 3 per escalated query) and only `1` SG²RAG LLM adjudication call (`2,107`
+Tier D spent `463` Heavy Mode model calls across `163` escalated queries (the cap
+is 3 per escalated query) and only `5` SG²RAG LLM adjudication calls (`6,478`
 deterministic zero-socket semantic-gain pairs), which is offline enrichment
-work, never read-path work. Of the 280 queries, `113` stayed on the fast path
-and `167` escalated (`59.6%`). Routed-fast Tier D at p50 `449.4 ms` is `1.102×`
-matched Tier C `407.8 ms` — the fast path is not a different answer, it is the
+work, never read-path work. Of the 280 queries, `117` stayed on the fast path
+and `163` escalated (`58.2%`). Routed-fast Tier D at p50 `399.4 ms` is **`1.016×`**
+matched Tier C `393.2 ms` — the fast path is not a different answer, it is the
 same answer with the graph switched off — and `0` abstentions (with `0`
 beyond-reachability abstentions) mean the router never abandoned an answerable
-query. This standard run measured under shared background endpoint load and
-resumed from saved clean snapshots on four of seven suites, so the `1.102×` fast
-path is an upper bound; the dedicated `quick` run measured fast against matched C
-at `0.964×`.
+query.
 
 ### τ calibration
 
@@ -621,7 +615,7 @@ isolates the routing decision from embedding cost:
 | ---: | ---: | ---: | --- |
 | 0.45 | 91.19 | 32.5% | cheapest escalation rate in the calibration sweep; `musique_2wiki` `0.899` |
 | 0.50 | 91.60 | 38.9% | highest 5-core composite in the initial calibration sweep |
-| **0.55** (default) | **93.86** (clean uncached run) | 59.6% | strongest `multihop_hidden_bridge` and strongest all-suite composite (`88.16`); `93.86` is the verified clean uncached unified Tier D run |
+| **0.55** (default) | **93.39** (clean uncached run) | 58.2% | strongest `multihop_hidden_bridge` (`0.650`), multi-hop block (`80.85`) and all-suite composite (`88.35`) in the clean cold-start unified Tier D run |
 | 0.60 | 91.14 | 41.4% | inside spread of the default on 5-core |
 | 0.65 | 90.91 | 41.4% | **rejected**: `crosslingual_semantic` regresses `0.951 → 0.911` |
 
@@ -634,56 +628,53 @@ its own measured revision with its own positive controls, never a suite knob.
 | Tier | 3-hop `multihop_hidden_bridge` | 4-hop `multihop_hidden_bridge` | `musique_2wiki` 2-hop | `musique_2wiki` 4-hop |
 | --- | ---: | ---: | ---: | ---: |
 | **A** | 0.271 | 0.224 | 0.763 | 0.785 |
-| **B** | 0.306 | 0.251 | 0.771 | 0.816 |
-| **C** | 0.396 | 0.264 | 0.820 | 0.801 |
-| **D** | **0.707** | **0.488** | **0.916** | **0.927** |
+| **B** | 0.338 | 0.249 | 0.772 | 0.785 |
+| **C** | 0.446 | 0.253 | 0.822 | 0.801 |
+| **D** | **0.676** | **0.611** | **0.901** | **0.994** |
 
 The 4-hop column is the residual frontier: Tier D lifts All-Support@5 there
-`0.000 → 0.188` (`18.8%`; nDCG@10 `0.529 → 0.788`) while moving `musique_2wiki`
-4-hop to `0.927` (`50.0%` All-Support@5, `0.979` nDCG@10) and `musique_2wiki`
-2-hop to `0.916` (`86.1%` All-Support@5). That is printed rather than summarized
+`0.000 → 0.375` (`37.5%`; nDCG@10 `0.507 → 0.846`) while moving `musique_2wiki`
+4-hop to `0.994` (`100.0%` All-Support@5, `0.989` nDCG@10) and `musique_2wiki`
+2-hop to `0.901` (`86.1%` All-Support@5). That is printed rather than summarized
 away, and it is why the block is the gate instead of a single depth.
 
 ### Per-synthesis-type breakdown
 
 | Tier | Comparative | Causal chain | Thematic overview | Temporal evolution |
 | --- | ---: | ---: | ---: | ---: |
-| **C** | 0.806 | 0.889 | 0.842 | 0.860 |
-| **D** | 0.800 | **0.890** | **0.875** | **0.868** |
+| **C** | 0.818 | 0.858 | 0.846 | 0.864 |
+| **D** | **0.842** | **0.901** | **0.858** | 0.860 |
 
-Tier D's community and gain layers lead Tier C on thematic overview `0.842 →
-0.875`, temporal evolution `0.860 → 0.868` and causal chain `0.889 → 0.890`
-(raising causal-chain non-redundancy `80.0% → 93.8%`), and trade a small amount
-of comparative rank order (`0.806 → 0.800`). The suite primary rises
-`0.849 → 0.858`; the block is where the separation lives.
+Tier D's community and gain layers lead Tier C on comparative (`0.818 → 0.842`),
+causal chain (`0.858 → 0.901`, raising causal-chain non-redundancy `77.5% → 93.8%`)
+and thematic overview (`0.846 → 0.858`, non-redundancy `83.8% → 97.5%`), with
+temporal evolution at near parity (`0.864 → 0.860`). The suite primary rises
+`0.847 → 0.865`; the block is where the separation lives.
 
 ### The honest losses
 
 - **Tier B trades cross-document synthesis for single-hop.** `crossdoc_synthesis`
-  falls from `0.844` at Tier A to `0.805` at Tier B while
-  `multihop_hidden_bridge` moves slightly (`0.252 → 0.284`): a GPU reranker over
+  falls from `0.844` at Tier A to `0.806` at Tier B while
+  `multihop_hidden_bridge` moves slightly (`0.252 → 0.302`): a GPU reranker over
   a hash-embedded shortlist can reorder candidates but cannot recover a missing
   hop, and it can demote a synthesis candidate whose value is only visible with
   its siblings. The dense arm at Tier C is what turns the rest around (`xling
   0.428 → 0.975`); `crossdoc_synthesis` passes Tier A again with Tier D's
-  community layer (`0.858`).
+  community layer (`0.865`).
 - **Single-hop suites remain at or above Tier C by design.** `beir_scifact`
-  (`0.856 → 0.919`) and `longmemeval` (`0.897 → 0.912`, `94.2%` Session Recall@5,
+  (`0.858 → 0.921`) and `longmemeval` (`0.891 → 0.909`, `94.2%` Session Recall@5,
   `100%` abstention) edge up while `crosslingual_semantic` is **exact parity**
   (`0.975 == 0.975`, `100.0%` Recall@5, `96.7%` MRR@10); routed-fast lookups stay
   on the fast Tier C path, while the typed graph earns its keep on multi-hop,
-  synthesis, and governance (`graphrag_governance 0.936 → 0.969`, `100%` theme
-  coverage, `95.0%` alias resolution).
+  synthesis, and governance (`graphrag_governance 0.936 → 0.953`, `100%` theme
+  coverage, `90.0%` alias resolution).
 - **Retraction holds everywhere.** Tier D raises Community-Summary-Quality
-  `0% → 58.7%` alongside `95.0%` Alias-Resolution@5 and `95.8%` governance gate.
+  `0% → 53.8%` alongside `90.0%` Alias-Resolution@5 and `95.8%` governance gate.
   The retraction invariant holds: **zero forbidden hits at all four tiers**.
-- **Escalation is not free.** 59.6% of Tier D queries escalate and pay p50
-  `3,662.4 ms` / p95 `7,092.1 ms`; the tier's overall p50 `1,352.7 ms` is
-  `2.13×` Tier C's `634.2 ms`. The other 40.4% stay on the fast path at
-  `449.4 ms` (`1.102×` matched Tier C) — an upper bound, because this run was
-  measured under shared background endpoint load and four of seven suites
-  resumed from saved clean snapshots; the dedicated `quick` run measured the fast
-  path at `0.964×` matched C.
+- **Escalation is not free.** 58.2% of Tier D queries escalate and pay p50
+  `3,365.1 ms` / p95 `6,277.9 ms`; the tier's overall p50 `1,231.7 ms` is
+  `2.06×` Tier C's `597.4 ms`. The other 41.8% stay on the fast path at
+  `399.4 ms` (**`1.016×`** matched Tier C `393.2 ms`).
 - **Community summary quality is 0 at A, B and C because those tiers run no LLM
   enrichment.** It is measured, not assumed.
 - **Tier A's cross-lingual `0.428` is the binding tier-A suite.** Bilingual
@@ -697,47 +688,49 @@ of comparative rank order (`0.806 → 0.800`). The suite primary rises
 | **A** | 3,393 | 0 | 5,913 | 0 | 0 | 0 | 33,440 | 0 | 0 | 0 |
 | **B** | 3,393 | 0 | 5,913 | 0 | 0 | 0 | 33,440 | 0 | 0 | 0 |
 | **C** | 3,393 | 0 | 5,913 | 0 | 0 | 0 | 33,440 | 0 | 0 | 0 |
-| **D** | 6,859 | 6,211 | 8,857 | 4,155 | 6,465 | 140 | 33,440 | 6,521 | 5,514 | 6,319 |
+| **D** | 6,852 | 6,187 | 8,705 | 4,278 | 6,315 | 139 | 33,440 | 6,511 | 5,420 | 6,181 |
 
 Two columns are deliberate. **Subject mentions** exist at every tier (`33,440`,
 decoupled from visual graph pruning) because sentence-scoped mention compilation
 is zero-LLM and runs on the read path; it is what lets Tier A prefer an asserted
 claim over an incidental occurrence of the same name. **Semantic-gain edges**
-(`6,521`, built from `2,107` deterministic zero-socket pairs + `1` LLM
-adjudication call), **evidence links** (`5,514`, augmented by zero-LLM
-claim-algebra and join-key links) and **claim facets** (`6,319`) live on Tier D.
+(`6,511`, built from `6,478` deterministic zero-socket pairs + `5` LLM
+adjudication calls), **evidence links** (`5,420`, augmented by `1,086`
+claim-algebra and `582` join-key zero-LLM links) and **claim facets** (`6,181`)
+live on Tier D.
 
 Typing, density and efficiency are what unified Tier D buys: with automatic
-Auto-KG scaffolding retirement and compact indexed wire extraction (`149` wire
-answers, `1` dropped quote, `0` failed chunks), `6,211` of `6,859` entities are
-typed (**90.6%**) and `4,155` of `8,857` relations are typed (46.9%), with
-`6,465` quote-verified beliefs and `140` community summaries, at just **`165`
-LLM calls** (`308,317` input / `125,697` output tokens, `213.4` tok/chunk,
-`465` decomposer/Heavy Mode calls in this run). Rerank calls are `412` (A), `408`
-(B), `409` (C) and `534` (D). With the disk embedding cache off, Tier C embeds
-`322` texts (`0` in-run cache hits) and Tier D embeds `6,136` (`1,764`
-in-run cache hits). The `1,776`-document ingest is unchanged across tiers —
-the graph is background work, not a re-index.
+Auto-KG scaffolding retirement and compact indexed wire extraction (`527` wire
+answers, `4` dropped quotes, `0` failed chunks across all `1,776` active docs),
+`6,187` of `6,852` entities are typed (**90.3%**) and `4,278` of `8,705`
+relations are typed (**49.1%**), with `6,315` quote-verified beliefs and `139`
+community summaries, at `580` LLM calls (`1,343,402` input / `438,633` output
+tokens, `248.8` tok/chunk, `463` decomposer/Heavy Mode calls in this run).
+Rerank calls are `412` (A), `395` (B), `403` (C) and `530` (D). With the disk
+embedding cache off, Tier C embeds `2,058` texts (`7` in-run cache hits) and
+Tier D embeds `16,715` (`2,211` in-run cache hits). The `1,776`-document ingest
+is unchanged across tiers — the graph is background work, not a re-index.
 
 ### Choosing your tier
 
 | Choose | When | What it costs |
 | --- | --- | --- |
-| **A** Basic | air-gapped or regulated machines, laptops at ~65 ms p50 recall, no keys to manage | keyword + bilingual anchor semantics only; cross-lingual recall stays at `0.428` |
-| **B** Improved | you want a ranking lift on the database you already have | one variable and one GPU hop per opted-in recall (`+3.97` points at p50 `863.4 ms`); revert by deleting it |
-| **C** Embeddings | cross-lingual corpora, paraphrase-heavy questions, single-document lookup at the lowest latency of the top two tiers | one backfill of embed tokens; p50 `634.2 ms` |
-| **D** Full stack | multi-hop reasoning over unstated bridges, typed knowledge-graph exploration, alias resolution and community digests | background enrichment time and ingest tokens, bounded by concurrency (`165` calls / `126k` out tokens on `1,776` docs); routed-fast p50 `449.4 ms`, escalated p95 `7,092.1 ms` |
+| **A** Basic | air-gapped or regulated machines, laptops at ~43 ms p50 recall, no keys to manage | keyword + bilingual anchor semantics only; cross-lingual recall stays at `0.428` |
+| **B** Improved | you want a ranking lift on the database you already have | one variable and one GPU hop per opted-in recall (`+3.08` points at p50 `782.3 ms`); revert by deleting it |
+| **C** Embeddings | cross-lingual corpora, paraphrase-heavy questions, single-document lookup at the lowest latency of the top two tiers | one backfill of embed tokens; p50 `597.4 ms` |
+| **D** Full stack | multi-hop reasoning over unstated bridges, typed knowledge-graph exploration, alias resolution and community digests | background enrichment time and ingest tokens, bounded by concurrency (`580` calls / `439k` out tokens across all `1,776` cold docs); routed-fast p50 `399.4 ms` (`1.016×` C), escalated p95 `6,277.9 ms` |
 
 **The honest Tier C vs Tier D tradeoff.** Tier C saturates single-document
-lookup: `crosslingual_semantic 0.975`, `beir_scifact 0.856`, `longmemeval 0.897`
-at p50 `634.2 ms`. Routed-fast Tier D queries return the Tier C result unchanged
-by router contract, and single-hop scores stay at or above Tier C (`beir_scifact
-0.919`, `longmemeval 0.912`, `graphrag_governance 0.969`, `crosslingual_semantic
-0.975` at `100%` Recall@5 — exact parity). Tier D earns its cost on multi-hop and
-synthesis: `musique_2wiki 0.818 → 0.917` (`82.5%` All-Support@5, 4-hop `0.801 →
-0.927`), `multihop_hidden_bridge 0.343 → 0.619` (`0.396 → 0.707` at 3 hops,
-`0.264 → 0.488` at 4 hops), `crossdoc_synthesis 0.849 → 0.858`, the block
-`1.191×` Tier C (`+12.82 pp`). If
+lookup: `crosslingual_semantic 0.975`, `beir_scifact 0.858`, `longmemeval 0.891`
+at p50 `597.4 ms`. Routed-fast Tier D queries return the Tier C result unchanged
+by router contract (`399.4 ms` vs `393.2 ms`, `1.016×`), and single-hop scores
+stay at or above Tier C (`beir_scifact 0.921`, `longmemeval 0.909`,
+`graphrag_governance 0.953`, `crosslingual_semantic 0.975` at `100%` Recall@5 —
+exact parity). Tier D earns its cost on multi-hop and synthesis: `musique_2wiki
+0.820 → 0.911` (`87.5%` All-Support@5, 4-hop `0.801 → 0.994`),
+`multihop_hidden_bridge 0.369 → 0.650` (`0.446 → 0.676` at 3 hops,
+`0.253 → 0.611` at 4 hops), `crossdoc_synthesis 0.847 → 0.865`, the block
+`1.192×` Tier C (`+13.01 pp`). If
 your questions are single-document lookups, Tier C is the right ceiling and Tier
 D's escalation is latency you do not need. If they need two or more documents
 joined through an entity that neither passage names, Tier D is the only tier
