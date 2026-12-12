@@ -21,6 +21,7 @@ pub mod gateway;
 pub mod http;
 pub mod mcp;
 pub mod model;
+pub mod ngram;
 pub mod ppr;
 pub mod schema;
 pub mod vector;

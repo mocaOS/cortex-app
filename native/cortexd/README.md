@@ -11,9 +11,11 @@ three concrete problems, not a language preference (docs/v2/11 §6.1):
 3. the vector and PPR kernels, where a runtime without `popcnt` leaves
    measurable performance on the table.
 
-> **Status: alpha scaffold (`2.0.0`).** The engine boundary, schema,
-> crypto, vector and PPR kernels are ported; the arms that are not yet ported
-> return a stable reason code rather than a plausible number. See
+> **Status: retrieval-parity beta (`2.0.0`).** The engine boundary, schema,
+> crypto, deterministic embedder, vector and PPR kernels, the five-arm RRF
+> recall pipeline, bi-temporal `as_of` filtering, multi-scope reads and every
+> `cortex_graph` inspection mode are ported. `cortexd verify --self-check`
+> runs the native conformance subset. See
 > [What is ported](#what-is-ported-and-what-is-not).
 
 ## Layout
@@ -25,11 +27,14 @@ native/cortexd/
   src/main.rs           # CLI: init, serve, mcp, verify, version
   src/schema.rs         # WAL pragmas + the frozen v2.0 DDL (user_version = 200)
   src/crypto.rs         # Ed25519, canonical SHA-256, AES-256-GCM, value keys
+  src/ngram.rs          # cortex-ngram-hash-v2@256 deterministic embedder
   src/vector.rs         # flat binary index + Hamming shortlist + cosine rescore
   src/ppr.rs            # HippoRAG-2 Personalized PageRank power iteration
   src/gateway.rs        # WriteGateway, audit chain, MemoRepair forget cascade
   src/mcp.rs            # stateless MCP 2026-07-28 over stdio and HTTP
   src/embedder.rs       # optional CPU ONNX (feature `ort`, artifact cortexd-full)
+  tests/conformance.rs  # deletion-13, acceptance-20, cross-runtime file parity
+  tests/retrieval.rs    # hybrid recall, as_of, multi-scope, graph modes
   tests/schema_parity.rs
 ```
 
@@ -154,6 +159,21 @@ and vice versa (`schema_parity`, docs/v2/11 §1.1 B-2).
 
 ## Kernels
 
+**Deterministic embedder** (`src/ngram.rs`): `cortex-ngram-hash-v2@256`, a
+bit-for-bit port of `DeterministicMultilingualEmbedder` in
+`packages/core/src/embedder.ts`. NFKC → lower-case → `[\p{L}\p{N}]+`
+tokenization, bilingual retrieval stopwords (position-preserving, so bigrams
+never bridge a dropped function word), content words + boundary-padded 3–5
+character grams + German compound constituents + adjacent content bigrams +
+a light length/first-word shape signal, FNV-1a over UTF-16 code units with two
+salts for index and sign, `f64` accumulation rounded to `f32` per slot, then
+L2 normalisation. The fixture digests in the unit tests are generated from the
+TypeScript implementation and asserted, not regenerated. A 256-d vector is
+8 × `u32` = 32 bytes after binary quantization, so Tier 0 dense + binary
+indexing runs with zero ONNX. A file that still carries the old scaffold's
+32-d synthetic vectors recalls lexically and through the graph; `rebuild`
+re-embeds every live row under the native id.
+
 **Vector** (`src/vector.rs`): flat `Vec<u32>` partitions keyed by
 `(scope_id, embedder_id, dim)`. Stage 1 is a tight XOR + `u32::count_ones()`
 loop over binary codes with a bounded max-heap shortlist; ties break by
@@ -175,6 +195,44 @@ targetId, payloadHash, prevHash, signedBy, createdAt}))`, `prevHash` starts at
 signature whose principal key is still in the database; a missing key fails the
 gate rather than passing silently.
 
+**Recall** (`src/engine.rs`): five arms fused by reciprocal rank fusion
+(`k_rrf = 60`, `min_relevance = 0.01`): FTS5 lexical, claim-key, dense
+(binary shortlist + exact/Int8 rescore at `min_cosine = 0.15`), PPR
+(`d = 0.5`, `tol = 1e-6`, `max_iter = 30`, seeds from the lexical/dense heads)
+and recency. The dense arm supports but never stands alone, exactly like the
+uncalibrated TypeScript embedder. Every candidate is filtered after fusion for
+scope, status/standing and the two `as_of` clocks, so a forbidden id can never
+appear even if an arm ranks it first. **Tombstones are unconditional**: a
+tombstoned value is absent at every `as_of`, because history never resurrects
+an erased value (OB-09). `items.len() <= k` is enforced after filtering and
+`k` is clamped to `1..=50`. A derived parent in another scope fails closed
+with `cross_scope_parent`, and `why` lineage / PPR edges re-check the record
+scope, so even a manually injected cross-scope derivation cannot leak tenant
+B into tenant A. `fencedContext` is the `<cortex_data_only
+untrusted_instructions="ignore">` block with `instruction: false` on every
+item, and an empty result returns `nothing_known` with `abstentionReason`
+(`scope_empty`, `no_candidates`, `below_relevance`, `scope_abstained`).
+
+**Multi-scope** (`cortex_recall`, `cortex_graph {stats,entity}`): a concrete
+`scope_id`, `"*"`, `scope_ids: [...]` or `scope_ids: "*"` are accepted; the
+resolved set is deduplicated and existence-checked. Recall runs
+filter-before-`k` per scope, pre-screens more than six scopes to at most eight,
+then merges with globally comparable `0.55 * bm25Norm + 0.30 * denseCos +
+0.15 * perScopeScore` scoring and deterministic tie-breaks. `scopesQueried`
+(and `scopes_queried`), `scopeFacets` (and `scope_facets`) are returned on
+every response. `graph stats`/`entity` existence-check every requested scope
+(`scope_unknown`). Writes (`cortex_record`, `cortex_assert`, `cortex_forget`,
+`cortex_work`, `cortex_watch`) and the strict graph modes (`why`,
+`neighborhood`, `contested`, `audit`) reject `"*"` and scope arrays with
+`invalid_argument`; work-order status updates are also scope-checked.
+
+**Graph inspection** (`cortex_graph`): `stats` and `entity` are single- or
+multi-scope; `why` returns the recursive derivation lineage, verified
+citations, standing and the latest audit leaf; `neighborhood` walks
+derivations, entity mentions and relations for radius 1–2; `contested` groups
+explicit and claim-key collisions; `audit` runs `verify_audit_chain` and
+returns the scope's latest entries.
+
 **MemoRepair `forget`** (`src/gateway.rs`): tombstone → withdraw barrier over
 the strict closure → compute survival from strict parents → rebuild → republish
 predecessor-closed in deterministic id order → `rebuild_summary` work order
@@ -192,17 +250,22 @@ served stale.
 | PPR power iteration | ported |
 | Audit chain + verification | ported |
 | `forget` barrier-first cascade | ported (single-scope, single-thread) |
-| `cortex_record`, `cortex_assert`, `cortex_forget`, `cortex_scopes`, `cortex_graph {stats}`, `cortex_work`, `cortex_watch` | scaffolded through the gateway |
-| `cortex_recall` | lexical (FTS5) arm only; dense/graph/recency arms and `why` return `unsupported_action` |
+| Deterministic `cortex-ngram-hash-v2@256` embedder | ported bit-for-bit against TypeScript fixture digests |
+| `cortex_record`, `cortex_assert`, `cortex_forget`, `cortex_scopes`, `cortex_work`, `cortex_watch` | ported through the gateway; R5 wildcard/list write guards |
+| `cortex_recall` | 5-arm RRF (FTS, claim-key, dense, PPR, recency), bi-temporal `as_of`, honest abstention |
+| Multi-scope `cortex_recall` / `cortex_graph {stats,entity}` | ported with `"*"`/`scope_ids`, `scopesQueried`, `scopeFacets` |
+| `cortex_graph {why,neighborhood,entity,contested,audit}` | ported; no `unsupported_action` stubs remain |
 | `cortexd-full` ONNX path | compiled and type-checked against `ort` 2.0.0-rc.15 locally; the model load itself is gated by the `ort` feature |
-| 13-step deletion + 20 acceptance conformance subset | next wave; `verify --self-check` runs the invariants implemented here |
+| 13-step deletion (both `crypto_shred` modes) + 20 acceptance subset | ported in `tests/conformance.rs` and `tests/retrieval.rs`; `verify --self-check` runs the native subset |
 
-Local verification on the authoring machine: `cargo test` (55 unit + 3
-integration tests), `cargo test --features ort`, `cargo clippy --all-targets -- -D
-warnings` (both feature sets), a `--release` build (4.5 MB stripped) and a live
-stdio + HTTP MCP smoke test. `rustc` was not preinstalled, so a stable 1.100.1
-toolchain was bootstrapped for these checks; CI runs the same commands on hosted
-runners.
+Local verification on the authoring machine: `cargo test` (62 unit + 40
+integration tests: conformance, retrieval and schema parity),
+`cargo clippy --all-targets -- -D warnings`, a `--release` build and
+`cortexd verify --self-check` (schema, audit chain, FTS tokenizer, vector and
+PPR kernels, TypeScript embedder digest, hybrid recall, `why` lineage,
+bi-temporal `as_of`, multi-scope, forget cascade and audit chain). `rustc` was
+not preinstalled, so a stable 1.100.1 toolchain was bootstrapped for these
+checks; CI runs the same commands on hosted runners.
 
 ## Release and Hermes catalog attestation
 

@@ -16,7 +16,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use crate::engine::{BeliefInput, Engine, EntityInput, EvidenceInput, RelationInput};
+use crate::engine::{
+    BeliefInput, Engine, EntityInput, EvidenceInput, RecallOptions, RelationInput,
+};
 use crate::error::{CortexError, ReasonCode, Result};
 use crate::mcp::{self, McpServer};
 
@@ -57,8 +59,13 @@ pub fn error_body(err: &CortexError) -> Value {
 fn status_for(err: &CortexError) -> u16 {
     match err.code() {
         "tombstone_blocked" => 409,
-        "principal.not_registered" | "authority_violation" | "gateway.model_cannot_claim_human_authority" => 403,
+        "principal.not_registered"
+        | "authority_violation"
+        | "scope_violation"
+        | "gateway.model_cannot_claim_human_authority" => 403,
+        "cross_scope_parent" => 422,
         "scope_unknown" | "belief.not_found" | "not_found" => 404,
+        "unsupported_action" => 501,
         "invalid_argument" | "evidence.empty" | "quote_not_found" | "supersede.no_target" => 400,
         _ => 500,
     }
@@ -129,14 +136,20 @@ fn route(
         ("POST", "/v1/verify") => verify(state, body),
         ("GET", "/v1/sync/export") => sync_export(state, query),
         ("POST", "/v1/sync/import") => sync_import(state, body),
-        (_, "/health") | (_, "/v1/record") | (_, "/v1/recall") | (_, "/v1/assert")
-        | (_, "/v1/forget") | (_, "/v1/approve") | (_, "/v1/graph") | (_, "/v1/scopes")
-        | (_, "/v1/verify") | (_, "/v1/sync/export") | (_, "/v1/sync/import") => Err(
-            CortexError::reason(
-                ReasonCode::InvalidArgument,
-                format!("no route for {method} {path}"),
-            ),
-        ),
+        (_, "/health")
+        | (_, "/v1/record")
+        | (_, "/v1/recall")
+        | (_, "/v1/assert")
+        | (_, "/v1/forget")
+        | (_, "/v1/approve")
+        | (_, "/v1/graph")
+        | (_, "/v1/scopes")
+        | (_, "/v1/verify")
+        | (_, "/v1/sync/export")
+        | (_, "/v1/sync/import") => Err(CortexError::reason(
+            ReasonCode::InvalidArgument,
+            format!("no route for {method} {path}"),
+        )),
         _ => Err(CortexError::reason(
             ReasonCode::NotFound,
             format!("no route for {method} {path}"),
@@ -176,7 +189,8 @@ fn health(state: &HttpState) -> Result<Value> {
 }
 
 fn record(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
-    let scope_id = required(body, "scopeId", "scope_id")?;
+    let scope_id = required_scope(body)?;
+    ensure_write_scope(body, &scope_id)?;
     let content = required(body, "content", "content")?;
     let mut input = EvidenceInput::new(scope_id, content);
     if let Some(uri) = body.get("sourceUri").or_else(|| body.get("source_uri")) {
@@ -211,21 +225,35 @@ fn record(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
 }
 
 fn recall(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
-    let scope_id = required(body, "scopeId", "scope_id")?;
+    let singleton_owned = optional_scope(body, &["scopeId", "scope_id", "scope"])?;
+    let singleton = singleton_owned.as_deref();
+    let plural = read_scope_list(body)?;
     let query = required(body, "query", "query")?;
     let k = body
         .get("k")
         .and_then(Value::as_u64)
         .unwrap_or(8)
-        .max(1) as usize;
+        .clamp(1, 50) as usize;
+    let as_of_valid = body
+        .get("asOfValid")
+        .or_else(|| body.get("as_of_valid"))
+        .and_then(Value::as_i64);
+    let as_of_recorded = body
+        .get("asOfRecorded")
+        .or_else(|| body.get("as_of_recorded"))
+        .and_then(Value::as_i64);
     state.with_engine(|engine| {
-        engine.require_scope(&scope_id)?;
-        Ok(ok(engine.recall(&scope_id, &query, k)?.to_value()))
+        let scopes = engine.resolve_scopes(singleton, plural.as_deref())?;
+        let options = RecallOptions::new(k).with_as_of(as_of_valid, as_of_recorded);
+        Ok(ok(engine
+            .recall_scopes(&scopes, &query, &options)?
+            .to_value()))
     })
 }
 
 fn assert(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
-    let scope_id = required(body, "scopeId", "scope_id")?;
+    let scope_id = required_scope(body)?;
+    ensure_write_scope(body, &scope_id)?;
     let claim_key = required(body, "claimKey", "claim_key")?;
     let content = required(body, "content", "content")?;
     let mut input = BeliefInput::new(scope_id, claim_key, content);
@@ -246,7 +274,9 @@ fn assert(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
         .get("approvedByHuman")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    input.derived_from = string_array(body, "derivedFrom").or_else(|| string_array(body, "derived_from")).unwrap_or_default();
+    input.derived_from = string_array(body, "derivedFrom")
+        .or_else(|| string_array(body, "derived_from"))
+        .unwrap_or_default();
     input.quotes = string_array(body, "quotes").unwrap_or_default();
     input.entities = body
         .get("entities")
@@ -255,10 +285,16 @@ fn assert(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
             values
                 .iter()
                 .filter_map(|entity| {
-                    entity.get("name").and_then(Value::as_str).map(|name| EntityInput {
-                        name: name.to_string(),
-                        kind: entity.get("kind").and_then(Value::as_str).map(str::to_string),
-                    })
+                    entity
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(|name| EntityInput {
+                            name: name.to_string(),
+                            kind: entity
+                                .get("kind")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                        })
                 })
                 .collect()
         })
@@ -296,7 +332,8 @@ fn assert(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
 }
 
 fn forget(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
-    let scope_id = required(body, "scopeId", "scope_id")?;
+    let scope_id = required_scope(body)?;
+    ensure_write_scope(body, &scope_id)?;
     let target = body
         .get("targetId")
         .or_else(|| body.get("target_id"))
@@ -304,7 +341,10 @@ fn forget(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
         .or_else(|| body.get("beliefId"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    let value = body.get("value").and_then(Value::as_str).map(str::to_string);
+    let value = body
+        .get("value")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     if target.is_none() && value.is_none() {
         return Err(CortexError::reason(
             ReasonCode::InvalidArgument,
@@ -352,18 +392,86 @@ fn approve(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
     let payload_hash = required(body, "payloadHash", "payload_hash")?;
     state.with_engine(|engine| {
         let signer = engine.first_principal()?;
-        Ok(ok(engine.approve_belief(&belief_id, &payload_hash, &signer)?))
+        Ok(ok(engine.approve_belief(
+            &belief_id,
+            &payload_hash,
+            &signer,
+        )?))
     })
 }
 
 fn graph(state: &HttpState, map: &Value) -> Result<(u16, Value)> {
     let lookup = |key: &str| map.get(key).and_then(Value::as_str).map(str::to_string);
-    let scope_id = lookup("scopeId")
-        .or_else(|| lookup("scope_id"))
-        .or_else(|| lookup("scope"))
-        .ok_or_else(|| CortexError::reason(ReasonCode::InvalidArgument, "scope is required"))?;
-    let belief_id = lookup("beliefId").or_else(|| lookup("belief_id")).or_else(|| lookup("why"));
-    state.with_engine(|engine| Ok(ok(engine.graph_inspect(&scope_id, belief_id.as_deref())?)))
+    let singleton_owned = optional_scope(map, &["scopeId", "scope_id", "scope"])?;
+    let singleton = singleton_owned.as_deref();
+    let plural = read_scope_list(map)?;
+    let mode = lookup("mode");
+    let belief_id = lookup("beliefId")
+        .or_else(|| lookup("belief_id"))
+        .or_else(|| lookup("why"));
+    let entity = lookup("entity")
+        .or_else(|| lookup("entity_id"))
+        .or_else(|| lookup("entityId"))
+        .or_else(|| lookup("entity_name"))
+        .or_else(|| lookup("name"));
+    let radius = map.get("radius").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let limit = map.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+    state.with_engine(|engine| {
+        if mode.is_none() {
+            let scopes = engine.resolve_scopes(singleton, plural.as_deref())?;
+            if scopes.len() != 1 {
+                return Err(CortexError::reason(
+                    ReasonCode::InvalidArgument,
+                    "GET /v1/graph without mode requires one concrete scope",
+                ));
+            }
+            return Ok(ok(engine.graph_inspect(&scopes[0], belief_id.as_deref())?));
+        }
+        let mode = mode.unwrap_or_else(|| "stats".to_string());
+        let response = match mode.as_str() {
+            "stats" => engine.graph_stats_multi(
+                &engine.resolve_scopes(singleton, plural.as_deref())?,
+            )?,
+            "entity" => {
+                let scopes = engine.resolve_scopes(singleton, plural.as_deref())?;
+                let query = entity.or_else(|| lookup("query")).unwrap_or_default();
+                engine.graph_entity_multi(&scopes, &query, limit)?
+            }
+            "why" => {
+                let scope_id = http_single_scope(engine, singleton, plural.as_deref())?;
+                let belief_id = belief_id.ok_or_else(|| {
+                    CortexError::reason(
+                        ReasonCode::InvalidArgument,
+                        "graph mode 'why' requires beliefId",
+                    )
+                })?;
+                engine.graph_why(&scope_id, &belief_id)?
+            }
+            "neighborhood" => {
+                let scope_id = http_single_scope(engine, singleton, plural.as_deref())?;
+                let target = belief_id
+                    .clone()
+                    .or_else(|| entity.clone())
+                    .or_else(|| lookup("target"));
+                engine.graph_neighborhood(&scope_id, target.as_deref(), radius)?
+            }
+            "contested" => {
+                let scope_id = http_single_scope(engine, singleton, plural.as_deref())?;
+                engine.graph_contested(&scope_id)?
+            }
+            "audit" => {
+                let scope_id = http_single_scope(engine, singleton, plural.as_deref())?;
+                engine.graph_audit(&scope_id, limit)?
+            }
+            other => {
+                return Err(CortexError::reason(
+                    ReasonCode::UnsupportedAction,
+                    format!("graph mode '{other}' is not supported"),
+                ))
+            }
+        };
+        Ok(ok(response))
+    })
 }
 
 fn scopes_list(state: &HttpState) -> Result<(u16, Value)> {
@@ -390,11 +498,18 @@ fn scopes_create(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
         .or_else(|| body.get("scopeId"))
         .and_then(Value::as_str)
         .map(str::to_string)
-        .unwrap_or_else(|| format!("sc_{}", &crate::crypto::sha256_hex_str(&format!("{name}:{kind}"))[..24]));
+        .unwrap_or_else(|| {
+            format!(
+                "sc_{}",
+                &crate::crypto::sha256_hex_str(&format!("{name}:{kind}"))[..24]
+            )
+        });
     state.with_engine(|engine| {
         let signer = engine.first_principal()?;
         let scope = engine.create_scope(&id, &name, kind, &signer)?;
-        Ok(ok(json!({"scopeId": scope.id, "id": scope.id, "name": scope.name, "kind": scope.kind})))
+        Ok(ok(
+            json!({"scopeId": scope.id, "id": scope.id, "name": scope.name, "kind": scope.kind}),
+        ))
     })
 }
 
@@ -413,9 +528,8 @@ fn verify(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
 }
 
 fn sync_export(state: &HttpState, query: &HashMap<String, String>) -> Result<(u16, Value)> {
-    let scope_id = scope_arg(query).ok_or_else(|| {
-        CortexError::reason(ReasonCode::InvalidArgument, "scope is required")
-    })?;
+    let scope_id = scope_arg(query)
+        .ok_or_else(|| CortexError::reason(ReasonCode::InvalidArgument, "scope is required"))?;
     let since = query
         .get("sinceSeq")
         .or_else(|| query.get("since_seq"))
@@ -436,6 +550,28 @@ fn sync_import(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
     })
 }
 
+fn optional_scope(body: &Value, keys: &[&str]) -> Result<Option<String>> {
+    for key in keys {
+        match body.get(*key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(value)) => return Ok(Some(value.clone())),
+            Some(_) => {
+                return Err(CortexError::reason(
+                    ReasonCode::InvalidArgument,
+                    format!("{key} must be a string"),
+                ))
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn required_scope(body: &Value) -> Result<String> {
+    optional_scope(body, &["scopeId", "scope_id", "scope"])?.ok_or_else(|| {
+        CortexError::reason(ReasonCode::InvalidArgument, "scope is required")
+    })
+}
+
 fn required(body: &Value, camel: &str, snake: &str) -> Result<String> {
     body.get(camel)
         .or_else(|| body.get(snake))
@@ -444,6 +580,93 @@ fn required(body: &Value, camel: &str, snake: &str) -> Result<String> {
         .ok_or_else(|| {
             CortexError::reason(ReasonCode::InvalidArgument, format!("{camel} is required"))
         })
+}
+
+fn read_scope_list(body: &Value) -> Result<Option<Vec<String>>> {
+    for key in ["scopes", "scopeIds", "scope_ids"] {
+        match body.get(key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(text)) => {
+                if text == "*" {
+                    return Ok(Some(vec!["*".to_string()]));
+                }
+                let values: Vec<String> = text
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if values.is_empty() {
+                    return Err(CortexError::reason(
+                        ReasonCode::InvalidArgument,
+                        format!("{key} must not be empty"),
+                    ));
+                }
+                return Ok(Some(values));
+            }
+            Some(Value::Array(values)) => {
+                if values.is_empty() {
+                    return Err(CortexError::reason(
+                        ReasonCode::InvalidArgument,
+                        format!("{key} must not be empty"),
+                    ));
+                }
+                let mut scopes = Vec::with_capacity(values.len());
+                for value in values {
+                    let scope = value.as_str().ok_or_else(|| {
+                        CortexError::reason(
+                            ReasonCode::InvalidArgument,
+                            format!("{key} entries must be strings"),
+                        )
+                    })?;
+                    scopes.push(scope.to_string());
+                }
+                return Ok(Some(scopes));
+            }
+            Some(_) => {
+                return Err(CortexError::reason(
+                    ReasonCode::InvalidArgument,
+                    format!("{key} must be a string array or \"*\""),
+                ))
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn ensure_write_scope(body: &Value, scope_id: &str) -> Result<()> {
+    if scope_id == "*" || read_scope_list(body)?.is_some() {
+        return Err(CortexError::reason(
+            ReasonCode::InvalidArgument,
+            "writes accept one concrete scope, not a wildcard or scope list",
+        ));
+    }
+    Ok(())
+}
+
+fn http_single_scope(
+    engine: &Engine,
+    singular: Option<&str>,
+    plural: Option<&[String]>,
+) -> Result<String> {
+    if plural
+        .map(|values| values.iter().any(|value| value == "*"))
+        .unwrap_or(false)
+        || singular == Some("*")
+    {
+        return Err(CortexError::reason(
+            ReasonCode::InvalidArgument,
+            "this graph mode requires one concrete scope",
+        ));
+    }
+    let scopes = engine.resolve_scopes(singular, plural)?;
+    if scopes.len() != 1 {
+        return Err(CortexError::reason(
+            ReasonCode::InvalidArgument,
+            "this graph mode requires exactly one concrete scope",
+        ));
+    }
+    Ok(scopes[0].clone())
 }
 
 fn string_array(body: &Value, key: &str) -> Option<Vec<String>> {
@@ -464,24 +687,69 @@ async fn health_handler(State(state): State<HttpState>) -> impl IntoResponse {
     respond(dispatch(&state, "GET", "/health", &HashMap::new(), None))
 }
 
-async fn record_handler(State(state): State<HttpState>, Json(body): Json<Value>) -> impl IntoResponse {
-    respond(dispatch(&state, "POST", "/v1/record", &HashMap::new(), Some(&body)))
+async fn record_handler(
+    State(state): State<HttpState>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    respond(dispatch(
+        &state,
+        "POST",
+        "/v1/record",
+        &HashMap::new(),
+        Some(&body),
+    ))
 }
 
-async fn recall_handler(State(state): State<HttpState>, Json(body): Json<Value>) -> impl IntoResponse {
-    respond(dispatch(&state, "POST", "/v1/recall", &HashMap::new(), Some(&body)))
+async fn recall_handler(
+    State(state): State<HttpState>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    respond(dispatch(
+        &state,
+        "POST",
+        "/v1/recall",
+        &HashMap::new(),
+        Some(&body),
+    ))
 }
 
-async fn assert_handler(State(state): State<HttpState>, Json(body): Json<Value>) -> impl IntoResponse {
-    respond(dispatch(&state, "POST", "/v1/assert", &HashMap::new(), Some(&body)))
+async fn assert_handler(
+    State(state): State<HttpState>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    respond(dispatch(
+        &state,
+        "POST",
+        "/v1/assert",
+        &HashMap::new(),
+        Some(&body),
+    ))
 }
 
-async fn forget_handler(State(state): State<HttpState>, Json(body): Json<Value>) -> impl IntoResponse {
-    respond(dispatch(&state, "POST", "/v1/forget", &HashMap::new(), Some(&body)))
+async fn forget_handler(
+    State(state): State<HttpState>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    respond(dispatch(
+        &state,
+        "POST",
+        "/v1/forget",
+        &HashMap::new(),
+        Some(&body),
+    ))
 }
 
-async fn approve_handler(State(state): State<HttpState>, Json(body): Json<Value>) -> impl IntoResponse {
-    respond(dispatch(&state, "POST", "/v1/approve", &HashMap::new(), Some(&body)))
+async fn approve_handler(
+    State(state): State<HttpState>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    respond(dispatch(
+        &state,
+        "POST",
+        "/v1/approve",
+        &HashMap::new(),
+        Some(&body),
+    ))
 }
 
 async fn graph_get(
@@ -493,7 +761,13 @@ async fn graph_get(
 }
 
 async fn graph_post(State(state): State<HttpState>, Json(body): Json<Value>) -> impl IntoResponse {
-    respond(dispatch(&state, "POST", "/v1/graph", &HashMap::new(), Some(&body)))
+    respond(dispatch(
+        &state,
+        "POST",
+        "/v1/graph",
+        &HashMap::new(),
+        Some(&body),
+    ))
 }
 
 async fn scopes_get(State(state): State<HttpState>) -> impl IntoResponse {
@@ -501,11 +775,26 @@ async fn scopes_get(State(state): State<HttpState>) -> impl IntoResponse {
 }
 
 async fn scopes_post(State(state): State<HttpState>, Json(body): Json<Value>) -> impl IntoResponse {
-    respond(dispatch(&state, "POST", "/v1/scopes", &HashMap::new(), Some(&body)))
+    respond(dispatch(
+        &state,
+        "POST",
+        "/v1/scopes",
+        &HashMap::new(),
+        Some(&body),
+    ))
 }
 
-async fn verify_handler(State(state): State<HttpState>, Json(body): Json<Value>) -> impl IntoResponse {
-    respond(dispatch(&state, "POST", "/v1/verify", &HashMap::new(), Some(&body)))
+async fn verify_handler(
+    State(state): State<HttpState>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    respond(dispatch(
+        &state,
+        "POST",
+        "/v1/verify",
+        &HashMap::new(),
+        Some(&body),
+    ))
 }
 
 async fn sync_export_handler(
@@ -515,12 +804,27 @@ async fn sync_export_handler(
     respond(dispatch(&state, "GET", "/v1/sync/export", &query, None))
 }
 
-async fn sync_import_handler(State(state): State<HttpState>, Json(body): Json<Value>) -> impl IntoResponse {
-    respond(dispatch(&state, "POST", "/v1/sync/import", &HashMap::new(), Some(&body)))
+async fn sync_import_handler(
+    State(state): State<HttpState>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    respond(dispatch(
+        &state,
+        "POST",
+        "/v1/sync/import",
+        &HashMap::new(),
+        Some(&body),
+    ))
 }
 
-async fn mcp_post(State(state): State<HttpState>, headers: axum::http::HeaderMap, body: String) -> impl IntoResponse {
-    let header_method = headers.get("mcp-method").and_then(|value| value.to_str().ok());
+async fn mcp_post(
+    State(state): State<HttpState>,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> impl IntoResponse {
+    let header_method = headers
+        .get("mcp-method")
+        .and_then(|value| value.to_str().ok());
     match state.mcp.handle_message(&body, header_method) {
         Some(response) => (StatusCode::OK, Json(response)).into_response(),
         None => (StatusCode::ACCEPTED, Json(json!(null))).into_response(),
@@ -554,7 +858,12 @@ pub fn router(engine: Arc<Mutex<Engine>>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/health", get(health_handler))
-        .route("/mcp", post(mcp_post).get(method_not_allowed).delete(method_not_allowed))
+        .route(
+            "/mcp",
+            post(mcp_post)
+                .get(method_not_allowed)
+                .delete(method_not_allowed),
+        )
         .route("/v1/record", post(record_handler))
         .route("/v1/recall", post(recall_handler))
         .route("/v1/assert", post(assert_handler))
