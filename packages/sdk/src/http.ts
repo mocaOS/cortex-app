@@ -14,6 +14,7 @@ import {
 import type {
   ApiKeyRecord,
   ApprovalResult,
+  ArchiveEvidenceResult,
   BeliefRecord,
   CommunitySearchResult,
   CompiledSkillArtifact,
@@ -41,6 +42,7 @@ import type {
   ScopeDocumentsResult,
   ScopeRecord,
   SignedDeletionCertificate,
+  UnarchiveEvidenceResult,
   UpdateApiKeyInput,
   UpdateScopeInput,
   VerifyAuditResult,
@@ -53,6 +55,8 @@ import type {
 import {
   SDK_VERSION,
   type AbortJobResponse,
+  type ArchiveBySourceInput,
+  type ArchiveEvidenceOptions,
   type AssertInput,
   type CommunitySearchOptions,
   type CompileSkillRequest,
@@ -75,10 +79,15 @@ import {
   type DeleteDocumentOptions,
   type DeleteSourceResponse,
   type EnrichJobResponse,
+  type EnrichInput,
   type EnrichScopeOptions,
   type EnrichStatusOptions,
   type EnrichStatusResponse,
+  type ForgetBySourceInput,
+  type ForgetBySourceResponse,
+  type ForgetJobOptions,
   type ForgetRequest,
+  type ForgetStatusResponse,
   type GitBrowseInput,
   type GitBrowseResult,
   type GitForgeVendor,
@@ -105,6 +114,9 @@ import {
   type ReembedStatusOptions,
   type ReembedStatusResponse,
   resolveReadScopes,
+  type StatsOptions,
+  type StatsResult,
+  type UnarchiveOptions,
   type UpdateConnectorSourceInput,
   type UpdateGitSourceInput,
   type UpdateWebhookInput,
@@ -363,6 +375,60 @@ function firstString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
+/** Trim one optional id, or `""` when absent. */
+function cleanId(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * One optional `sourceUri` prefix: omitted stays `undefined`, a non-string
+ * (an array, a number) is a caller error, and a blank value is omitted so the
+ * request body stays identical to an older client's.
+ */
+function optionalSourcePrefix(value: unknown, field = "sourcePrefix"): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new CortexError("invalid_request", `${field} must be a single string`);
+  }
+  const text = value.trim();
+  return text.length === 0 ? undefined : text;
+}
+
+/**
+ * The concrete prefix a mutation targets, or a local rejection.
+ *
+ * An empty prefix is a missing target and a bare `"*"` would match every
+ * document: both fail before a request is sent, so a write never fans out
+ * beyond the prefix the caller actually named. A scope array in the same
+ * position is rejected for the same reason.
+ */
+function writeSourcePrefix(value: unknown, field = "sourcePrefix"): string {
+  const text = optionalSourcePrefix(value, field);
+  if (text === undefined) {
+    throw new CortexError("invalid_request", `${field} is required`);
+  }
+  if (text === ALL_SCOPES_WILDCARD) {
+    throw new CortexError(
+      "invalid_request",
+      `${field} "*" is a wildcard; pass a concrete prefix for a write`,
+      { sourcePrefix: text },
+    );
+  }
+  return text;
+}
+
+/** Trim one optional reason; a blank reason is omitted, never invented. */
+function optionalReason(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  return text.length === 0 ? undefined : text;
+}
+
+/** One request body field for an include/exclude prefix list. */
+function sourcePrefixList(value: readonly string[] | undefined): string[] | undefined {
+  return value === undefined || value.length === 0 ? undefined : [...value];
+}
+
 /**
  * Normalise a job-abort response from either a flat or a nested envelope.
  *
@@ -532,6 +598,9 @@ export class CortexHttpClient implements CortexClientInterface {
       embedder_id: request.embedderId,
       min_relevance: request.minRelevance,
       rerank: request.rerank,
+      sourcePrefix: request.sourcePrefix,
+      includeSourcePrefixes: sourcePrefixList(request.includeSourcePrefixes),
+      excludeSourcePrefixes: sourcePrefixList(request.excludeSourcePrefixes),
     });
     const payload = await this.request<unknown>("POST", "/v1/recall", body);
     return unwrapOne<RecallResponse>(payload, ["recall", "result"]);
@@ -571,6 +640,71 @@ export class CortexHttpClient implements CortexClientInterface {
     });
     const payload = await this.request<unknown>("POST", "/v1/forget", body);
     return unwrapOne<ForgetResult>(payload, ["forget", "result"]);
+  }
+
+  /**
+   * `POST /v1/forget/by-source` — retract every active row under one concrete
+   * `sourceUri` prefix.
+   *
+   * The scope is strictly single (`"*"` and scope arrays are rejected before
+   * the request) and the prefix may not be `"*"`, so one call can never retract
+   * a scope it did not name. `async: true` asks for the durable background
+   * path: the daemon answers `202` with a job id, and `forgetStatus()` /
+   * `forgetAbort()` supervise it. The decoded payload is returned unchanged
+   * either way, so a caller branches on `jobId`, not on a status code.
+   */
+  async forgetBySource(input: ForgetBySourceInput): Promise<ForgetBySourceResponse> {
+    const body = withoutUndefined({
+      scope: this.writeScope(input.scopeId, "forgetBySource"),
+      sourcePrefix: writeSourcePrefix(input.sourcePrefix),
+      reason: optionalReason(input.reason),
+      limit: input.limit,
+      cryptoShred: input.cryptoShred,
+      async: input.async === true ? true : undefined,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/forget/by-source", body);
+    return unwrapOne<ForgetBySourceResponse>(payload, ["forget", "result"]);
+  }
+
+  /**
+   * `GET /v1/forget/status?jobId=&scope=` — the named job, or the newest
+   * source-prefix forget job of the (single) write scope, as the daemon's FLAT
+   * view (`success`, `status`, `jobId`, counters, timestamps). An idle scope
+   * answers `status: "idle"`; `aborted` and `interrupted` are terminal.
+   */
+  async forgetStatus(options: ForgetJobOptions = {}): Promise<ForgetStatusResponse> {
+    const jobId = cleanId(options.jobId);
+    const params: Record<string, string | undefined> = {
+      jobId: jobId.length > 0 ? jobId : undefined,
+      scope:
+        options.scopeId !== undefined || jobId.length === 0
+          ? this.writeScope(options.scopeId, "forgetStatus")
+          : undefined,
+    };
+    return this.request<ForgetStatusResponse>("GET", `/v1/forget/status${queryString(params)}`);
+  }
+
+  /**
+   * `POST /v1/forget/abort` — stop the named job, or whatever source-prefix
+   * forget is running in the write scope. Idempotent on an idle daemon:
+   * `aborted: false` means nothing was in flight.
+   */
+  async forgetAbort(options: ForgetJobOptions = {}): Promise<AbortJobResponse> {
+    const jobId = cleanId(options.jobId);
+    const body = withoutUndefined({
+      jobId: jobId.length > 0 ? jobId : undefined,
+      scope:
+        options.scopeId !== undefined || jobId.length === 0
+          ? this.writeScope(options.scopeId, "forgetAbort")
+          : undefined,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/forget/abort", body);
+    return abortJobResponse(payload, {
+      ...(jobId.length > 0 ? { jobId } : {}),
+      ...(options.scopeId !== undefined
+        ? { scopeId: this.writeScope(options.scopeId, "forgetAbort") }
+        : {}),
+    });
   }
 
   // ---- graph ----
@@ -711,16 +845,118 @@ export class CortexHttpClient implements CortexClientInterface {
     return unwrapOne<ForgetBySourceResult>(payload, ["forget", "result"]);
   }
 
+  // ---- archive / unarchive ----
+
+  /**
+   * Park evidence without forgetting it: hidden from recall, FTS, vectors and
+   * document listings, but still a valid citation anchor and an independent
+   * support root for the beliefs derived from it.
+   *
+   * Exactly one target is required: `evidenceId` posts `POST /v1/archive`,
+   * `sourcePrefix` posts `POST /v1/archive/by-source`. Both, or neither, fail
+   * locally before a request is sent.
+   */
+  async archive(input: ArchiveEvidenceOptions = {}): Promise<ArchiveEvidenceResult> {
+    const evidenceId = cleanId(input.evidenceId);
+    const sourcePrefix = optionalSourcePrefix(input.sourcePrefix);
+    if (evidenceId.length > 0 && sourcePrefix !== undefined) {
+      throw new CortexError("invalid_request", "pass evidenceId or sourcePrefix, not both");
+    }
+    if (evidenceId.length === 0 && sourcePrefix === undefined) {
+      throw new CortexError("archive.no_target", "archive requires evidenceId or sourcePrefix");
+    }
+    if (evidenceId.length > 0) {
+      const body = withoutUndefined({
+        scope: this.writeScope(input.scopeId, "archive"),
+        evidenceId,
+        reason: optionalReason(input.reason),
+        limit: input.limit,
+      });
+      const payload = await this.request<unknown>("POST", "/v1/archive", body);
+      return unwrapOne<ArchiveEvidenceResult>(payload, ["archive", "result"]);
+    }
+    return this.archiveBySource({
+      ...(input.scopeId !== undefined ? { scopeId: input.scopeId } : {}),
+      sourcePrefix: sourcePrefix as string,
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+    });
+  }
+
+  /** `POST /v1/archive/by-source` — archive every active row under one prefix. */
+  async archiveBySource(input: ArchiveBySourceInput): Promise<ArchiveEvidenceResult> {
+    const body = withoutUndefined({
+      scope: this.writeScope(input.scopeId, "archiveBySource"),
+      sourcePrefix: writeSourcePrefix(input.sourcePrefix),
+      reason: optionalReason(input.reason),
+      limit: input.limit,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/archive/by-source", body);
+    return unwrapOne<ArchiveEvidenceResult>(payload, ["archive", "result"]);
+  }
+
+  /**
+   * `POST /v1/unarchive` — return archived evidence to the active set.
+   *
+   * Exactly one target is required, exactly like `archive()`. A retracted row
+   * is never resurrected, and a value-tombstoned row fails closed.
+   */
+  async unarchive(input: UnarchiveOptions = {}): Promise<UnarchiveEvidenceResult> {
+    const evidenceId = cleanId(input.evidenceId);
+    const sourcePrefix = optionalSourcePrefix(input.sourcePrefix);
+    if (evidenceId.length > 0 && sourcePrefix !== undefined) {
+      throw new CortexError("invalid_request", "pass evidenceId or sourcePrefix, not both");
+    }
+    if (evidenceId.length === 0 && sourcePrefix === undefined) {
+      throw new CortexError("archive.no_target", "unarchive requires evidenceId or sourcePrefix");
+    }
+    const body = withoutUndefined({
+      scope: this.writeScope(input.scopeId, "unarchive"),
+      evidenceId: evidenceId.length > 0 ? evidenceId : undefined,
+      sourcePrefix: evidenceId.length > 0 ? undefined : writeSourcePrefix(sourcePrefix),
+      limit: input.limit,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/unarchive", body);
+    return unwrapOne<UnarchiveEvidenceResult>(payload, ["archive", "unarchive", "result"]);
+  }
+
+  /**
+   * `GET /v1/stats?scope=&scopes=` — the daemon's read-only operational
+   * counters: a whole-read `store` block, one `byScope` row per resolved
+   * scope, the bounded `bySourcePrefix` breakdown and `scopesQueried`.
+   *
+   * The scope projection is the one every other read uses: one concrete
+   * scope, an explicit `scopeIds` subset, or — on an unpinned client with
+   * neither — every scope the caller may read. `evidence` is every row, so
+   * `evidence === evidenceActive + evidenceArchived + evidenceRetracted`.
+   */
+  async stats(options: StatsOptions = {}): Promise<StatsResult> {
+    const params: Record<string, string | undefined> = {
+      ...this.readScopeQuery(options.scopeId, options.scopeIds),
+    };
+    const payload = await this.request<unknown>("GET", `/v1/stats${queryString(params)}`);
+    return unwrapOne<StatsResult>(payload, ["stats", "result"]);
+  }
+
   // ---- tiers & backfills ----
 
   /**
    * `POST /v1/enrich` — start (or re-attach to) background LLM graph
    * enrichment for one scope. Returns the job id immediately; poll
    * `enrichStatus()` for progress.
+   *
+   * `dryRun: true` asks for the decision set and cost estimate without
+   * mutating anything; `enrichPlan()` is the typed shorthand for that call.
+   * The batching knobs (`chunksPerCall`, `maxBatchChars`,
+   * `maxCrossDocPackChars`, `longDocumentTriggerChars`,
+   * `packWindowedDocs`) tune one large-document pass, and
+   * `includeSourcePrefixes` / `excludeSourcePrefixes` bound the run to a slice
+   * of the scope. Every knob is optional, so omitting them all sends exactly
+   * the body an older client sent.
    */
-  async enrichScope(options: EnrichScopeOptions = {}): Promise<EnrichJobResponse> {
+  async enrich(options: EnrichInput = {}): Promise<EnrichJobResponse> {
     const body = withoutUndefined({
-      scopeId: this.writeScope(options.scopeId, "enrichScope"),
+      scopeId: this.writeScope(options.scopeId, "enrich"),
       concurrency: options.concurrency,
       chunksPerCall: options.chunksPerCall,
       mode: options.mode,
@@ -731,9 +967,29 @@ export class CortexHttpClient implements CortexClientInterface {
       profile: options.profile,
       retireAutoScaffolding: options.retireAutoScaffolding,
       detailPass: options.detailPass,
+      dryRun: options.dryRun === true ? true : undefined,
+      maxBatchChars: options.maxBatchChars,
+      maxCrossDocPackChars: options.maxCrossDocPackChars,
+      longDocumentTriggerChars: options.longDocumentTriggerChars,
+      packWindowedDocs: options.packWindowedDocs,
+      includeSourcePrefixes: sourcePrefixList(options.includeSourcePrefixes),
+      excludeSourcePrefixes: sourcePrefixList(options.excludeSourcePrefixes),
+      force: options.force,
     });
     const payload = await this.request<unknown>("POST", "/v1/enrich", body);
     return unwrapOne<EnrichJobResponse>(payload, ["enrich", "result"]);
+  }
+
+  /** `POST /v1/enrich { dryRun: true }` — the plan, never a mutation. */
+  async enrichPlan(options: EnrichInput = {}): Promise<EnrichJobResponse> {
+    return this.enrich({ ...options, dryRun: true });
+  }
+
+  /** `POST /v1/enrich` — the historical name of `enrich()`; same wire body. */
+  async enrichScope(options: EnrichScopeOptions = {}): Promise<EnrichJobResponse> {
+    // Keep the historical operation name in the local rejection message.
+    this.writeScope(options.scopeId, "enrichScope");
+    return this.enrich(options);
   }
 
   /** `GET /v1/enrich/status?jobId=&scope=` — job state plus artifact counts. */
@@ -1606,6 +1862,12 @@ export class CortexHttpClient implements CortexClientInterface {
    */
   private writeScope(scopeId: string | undefined, operation: string): string {
     const resolved = scopeId ?? this.defaultWriteScopeId;
+    if (typeof resolved !== "string") {
+      throw new CortexError(
+        "invalid_request",
+        `${operation}() targets exactly one concrete scope; pass a single scope id`,
+      );
+    }
     if (resolved.trim() === ALL_SCOPES_WILDCARD) {
       throw new CortexError(
         "invalid_request",

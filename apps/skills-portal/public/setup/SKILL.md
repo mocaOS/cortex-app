@@ -201,6 +201,30 @@ waiting to happen. When the import and the daemon disagree about the embedding m
 import fails closed with `v1_import.embedder_mismatch`; `--env-file` is the remedy and
 `--allow-default-embedder` is the explicit opt-in.
 
+### CLI auto-proxy, `--local` and non-loopback binds
+
+`cortex serve` publishes `<dataDir>/daemon.json` with its bound address, PID, database
+path and principal. Every local write-first verb probes that advisory lock first. When a
+live daemon serves the same store and principal, the CLI **auto-proxies** the call over
+`/v1/*`, so `cortex record` and `cortex serve` never become two writers of one SQLite
+file. A missing or stale lock simply means "no daemon to proxy to".
+
+- `--local` opens SQLite directly; use it after stopping the daemon, or for imports,
+  backfills and pruning where this process must be the single writer.
+- `--daemon <url>` names a daemon explicitly (`http://` or `https://`). An unreachable
+  URL is `daemon.unreachable`, a different principal/store is `daemon.mismatch`, and a
+  keyed daemon reached without a key is `daemon.auth_required` — none falls back to a
+  silent local write.
+- **Bind safety.** A non-loopback `--host` (`0.0.0.0`, `::`, a LAN address) with no auth
+  configured refuses to start before a socket exists. Either configure a key
+  (`--api-key` or a scoped key under require-API-key mode) or accept the exposure
+  explicitly with `--insecure-bind`. Loopback keeps the implicit-owner model.
+
+```bash
+cortex serve --host 0.0.0.0 --api-key "$CORTEX_API_KEY"   # keyed and proxied
+cortex serve --host 0.0.0.0 --insecure-bind               # deliberate keyless exposure
+```
+
 ## Cold start — the first sixty seconds, in order
 
 The one rule: **never block the first upload on a model.** The shipped engine is already

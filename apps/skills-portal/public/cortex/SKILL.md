@@ -636,6 +636,38 @@ portable content-free receipt that `verify` checks offline; `cortex_prune` expir
 `metadata.staleAfter` / `ttlMs` evidence, forgets expired beliefs, exempts pinned records, and
 under `dryRun` reports the exact decision set without mutating.
 
+### Archive, bulk forget and counters
+
+- **`cortex_archive` (daemon surface; `POST /v1/archive/by-source`) is the quiet
+  middle state.** It hides every active chunk under a `sourcePrefix` from recall,
+  FTS, vectors and `cortex_documents`, but keeps the signed row, its plaintext and
+  its standing as a citation anchor and independent support root. Zero tombstone,
+  zero cascade, reversible with `POST /v1/unarchive` (`skippedTombstoned` lists a
+  value-tombstoned row instead of resurrecting it). Use it for "stop answering
+  from this"; use `cortex_forget` for "the value is banned".
+- **Bulk forget has a durable mode.** `POST /v1/forget/by-source { async: true }`
+  answers `202` with a `jobId` and `matched` / `processed` / `retracted` /
+  `failed` / `evidenceIds`; poll `GET /v1/forget/status?jobId=` and stop with
+  `POST /v1/forget/abort`. `aborted: false` means nothing was in flight. `/health`
+  reports `jobs: { busy, running, queued, interrupted }` plus `operational`,
+  `tombstoneCount` and `storePath`.
+- **`cortex_stats` (daemon surface; `GET /v1/stats`) is the only honest count.**
+  It returns a whole-read `store` block (`evidence`, `evidenceActive`,
+  `evidenceArchived`, `evidenceRetracted`, `beliefs`, `contested`, `tombstones`,
+  `entities`, `relations`, `communitySummaries`, `factsCount`, `factsBucket`), a
+  `byScope` row per scope, a bounded `bySourcePrefix` split and `scopesQueried`.
+  Quote `evidenceArchived` separately from `evidenceActive`.
+- **Price enrichment first.** `POST /v1/enrich { dryRun: true }` returns the
+  decision set and cost estimate without mutating. `chunksPerCall`,
+  `maxBatchChars`, `maxCrossDocPackChars`, `longDocumentTriggerChars`,
+  `packWindowedDocs`, `includeSourcePrefixes`, `excludeSourcePrefixes` and `force`
+  tune the real run; all are optional and an omitted knob changes nothing.
+- **Narrow by source, not by copying.** `cortex_recall` also accepts
+  `includeSourcePrefixes` / `excludeSourcePrefixes`. Exclude wins, the same
+  prefix on both sides conflicts, and beliefs survive only when a cited row
+  matches. Archives, forgets and stats are single-scope writes (`"*"` and arrays
+  rejected); `sourcePrefix: "*"` is rejected too.
+
 Both background backfills cancel on the wire, not between batches: `POST /v1/enrich/abort` and
 `POST /v1/reembed/abort` tear down an in-flight request immediately, leave already-committed
 batches committed (evidence-first, no rollback), never double-count usage for a cancelled body,

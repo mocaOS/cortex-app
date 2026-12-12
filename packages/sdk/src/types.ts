@@ -11,6 +11,8 @@ export type {
   ApiKeyRecord,
   ApiKeyRole,
   ApprovalResult,
+  ArchiveEvidenceInput,
+  ArchiveEvidenceResult,
   AuditEntry,
   AuditEntryType,
   BeliefInput,
@@ -105,6 +107,8 @@ export type {
   SyncBundle,
   SyncImportResult,
   TombstoneRecord,
+  UnarchiveEvidenceInput,
+  UnarchiveEvidenceResult,
   UpdateApiKeyInput,
   UpdateScopeInput,
   V1ImportOptions,
@@ -135,6 +139,7 @@ export type { Embedder } from "@mocaos/cortex-core";
 
 import type {
   ApprovalResult,
+  ArchiveEvidenceResult,
   BeliefInput,
   BeliefRecord,
   CommunitySearchResult,
@@ -171,6 +176,7 @@ import type {
   ScopeDocumentsOptions,
   ScopeDocumentsResult,
   ScopeRecord,
+  UnarchiveEvidenceResult,
   UpdateScopeInput,
   VerifyAuditResult,
   WatchRecord,
@@ -433,8 +439,22 @@ export type RecordInput = Omit<EvidenceInput, "scopeId"> & { scopeId?: string };
  * explicit concrete `scopeId` (or a pinned client) stays strictly single-scope,
  * `"*"` / an explicit list searches that set, and an unpinned client with
  * neither searches every authorized scope.
+ *
+ * Source narrowing is a second, independent axis: `sourcePrefix` restricts the
+ * answer to one `sourceUri` prefix, while `includeSourcePrefixes` /
+ * `excludeSourcePrefixes` accept a bounded list. Exclude always wins, and the
+ * same prefix on both sides is rejected (`source_filter.conflict`) before a
+ * request is sent.
  */
-export type RecallInput = Omit<RecallRequest, "scopeId"> & { scopeId?: string };
+export type RecallInput = Omit<RecallRequest, "scopeId"> & {
+  scopeId?: string;
+  /** One `sourceUri` prefix, e.g. `"gitlab://org/repo-a/"`. */
+  sourcePrefix?: string;
+  /** Include only `sourceUri` values under one of these prefixes. */
+  includeSourcePrefixes?: readonly string[];
+  /** Exclude every `sourceUri` value under one of these prefixes (wins over include). */
+  excludeSourcePrefixes?: readonly string[];
+};
 /** Belief input with an optional scope that falls back to the client default. */
 export type AssertInput = Omit<BeliefInput, "scopeId"> & { scopeId?: string };
 /** Forget request with an optional scope that falls back to the client default. */
@@ -478,6 +498,255 @@ export type ListDocumentsOptions = ScopeDocumentsOptions & {
 export interface DeleteDocumentOptions {
   scope?: string;
   reason?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Source lifecycle: archive / unarchive, source-prefix forget, stats
+// ---------------------------------------------------------------------------
+
+/**
+ * Target for `archive()`: exactly one of `evidenceId` (one row) or
+ * `sourcePrefix` (every active row under that prefix).
+ *
+ * Archive is the reversible middle state between active and retracted: the row
+ * stays a valid citation anchor and an independent support root, but recall,
+ * FTS, vectors and document listings stop returning it. `"*"` and scope arrays
+ * are rejected locally, because a write never fans out past the caller.
+ */
+export interface ArchiveEvidenceOptions {
+  scopeId?: string;
+  evidenceId?: string;
+  sourcePrefix?: string;
+  reason?: string;
+  limit?: number;
+}
+
+/** Target for `archiveBySource()`: every active row under one concrete prefix. */
+export interface ArchiveBySourceInput {
+  scopeId?: string;
+  sourcePrefix: string;
+  reason?: string;
+  limit?: number;
+}
+
+/** Target for `unarchive()`: exactly one of `evidenceId` or `sourcePrefix`. */
+export interface UnarchiveOptions {
+  scopeId?: string;
+  evidenceId?: string;
+  sourcePrefix?: string;
+  limit?: number;
+}
+
+/**
+ * Body for `forgetBySource()`.
+ *
+ * `sourcePrefix` is mandatory and concrete (`"*"` is rejected locally).
+ * `async: true` asks the daemon for the durable background path: it answers
+ * `202` with a job id instead of running the sweep inside the request.
+ */
+export interface ForgetBySourceInput {
+  scopeId?: string;
+  sourcePrefix: string;
+  reason?: string;
+  limit?: number;
+  cryptoShred?: boolean;
+  async?: boolean;
+}
+
+/**
+ * `202` answer of an async `POST /v1/forget/by-source`: a durable job id plus
+ * the live counters, supervised through `forgetStatus()` / `forgetAbort()`.
+ */
+export interface ForgetBySourceJobResult {
+  success: boolean;
+  jobId: string;
+  scopeId: string;
+  sourcePrefix: string;
+  /** `running` | `queued` | `completed` | `failed` | `aborted` | `interrupted`. */
+  status: "queued" | "running" | "completed" | "failed" | "aborted" | "interrupted" | (string & {});
+  matched: number;
+  processed: number;
+  retracted: number;
+  failed: number;
+  evidenceIds: string[];
+  /** The daemon's ledger spelling of `evidenceIds`. */
+  retractedEvidenceIds?: string[];
+  phase?: string;
+  createdAt?: number;
+  startedAt?: number;
+  finishedAt?: number;
+  code?: string;
+  error?: string;
+}
+
+/**
+ * Answer of `POST /v1/forget/by-source`: the sync `ForgetBySourceResult` or,
+ * with `async: true`, a `ForgetBySourceJobResult`. Branch on `jobId`, not on
+ * the HTTP status the client never exposes.
+ */
+export type ForgetBySourceResponse = ForgetBySourceResult | ForgetBySourceJobResult;
+
+/** Options for `forgetStatus()` / `forgetAbort()`. */
+export interface ForgetJobOptions {
+  jobId?: string;
+  scopeId?: string;
+}
+
+/**
+ * Lifecycle status of a source-prefix forget job.
+ *
+ * `idle` is the honest answer when no job has ever run in the scope; `aborted`
+ * and `interrupted` are terminal and must stop any client-side polling.
+ */
+export type ForgetJobStatus =
+  | "idle"
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "aborted"
+  | "interrupted"
+  | (string & {});
+
+/**
+ * `GET /v1/forget/status` — the named job, or the newest source-prefix forget
+ * job of one scope, as a FLAT view (the daemon does not nest a `job` object).
+ *
+ * An idle scope answers `{ success: true, jobId: null, status: "idle", matched:
+ * 0, processed: 0, retracted: 0, failed: 0, evidenceIds: [] }`.
+ */
+export interface ForgetStatusResponse {
+  success: boolean;
+  status: ForgetJobStatus;
+  jobId?: string | null;
+  scopeId?: string;
+  sourcePrefix?: string;
+  phase?: string;
+  /** Terminal reason reported alongside `status`, when the daemon has one. */
+  lastStatus?: string;
+  matched?: number;
+  processed?: number;
+  retracted?: number;
+  failed?: number;
+  evidenceIds?: string[];
+  /** The daemon's ledger spelling of `evidenceIds`. */
+  retractedEvidenceIds?: string[];
+  createdAt?: number;
+  startedAt?: number;
+  heartbeatAt?: number;
+  finishedAt?: number;
+  abortRequested?: boolean;
+  /** True when the answer came from the durable ledger after a restart. */
+  durable?: boolean;
+  error?: string;
+  /** Compatibility shape for a daemon that nests the job under `job`. */
+  job?: ForgetJobSnapshot;
+  jobs?: ForgetJobSnapshot[];
+  code?: string;
+}
+
+/** Legacy nested job view, kept for older daemons that wrapped the status. */
+export interface ForgetJobSnapshot {
+  jobId: string;
+  scopeId: string;
+  sourcePrefix?: string;
+  status: string;
+  matched?: number;
+  processed?: number;
+  retracted?: number;
+  failed?: number;
+  evidenceIds?: string[];
+  startedAt?: number;
+  finishedAt?: number;
+  error?: string;
+}
+
+/** Options for `stats()`: one concrete scope, an explicit subset, or `"*"`. */
+export interface StatsOptions {
+  scopeId?: string;
+  scopeIds?: readonly string[] | "*";
+}
+
+/** Size bucket for the "facts" counter (evidence + beliefs + tombstones). */
+export type FactsPerScopeBucket = "<1k" | "1k-10k" | "10k-100k" | "100k-1M" | ">=1M";
+
+/**
+ * Whole-read counters for `GET /v1/stats`.
+ *
+ * `evidence` is every row in the resolved scopes, so
+ * `evidence === evidenceActive + evidenceArchived + evidenceRetracted`.
+ * `archivedEvidence` is never folded into loss.
+ */
+export interface StatsStoreCounts {
+  scopes: number;
+  evidence: number;
+  evidenceActive: number;
+  evidenceArchived: number;
+  evidenceRetracted: number;
+  beliefs: number;
+  contested: number;
+  tombstones: number;
+  entities: number;
+  relations: number;
+  communitySummaries: number;
+  factsCount: number;
+  factsBucket: FactsPerScopeBucket;
+}
+
+/** One scope's row of the `/v1/stats` `byScope` array. */
+export interface StatsScopeCounts {
+  scopeId: string;
+  name: string;
+  kind: string;
+  evidence: number;
+  evidenceActive: number;
+  evidenceArchived: number;
+  evidenceRetracted: number;
+  beliefs: number;
+  contested: number;
+  entities: number;
+  relations: number;
+  tombstones: number;
+  factsCount: number;
+  factsBucket: FactsPerScopeBucket;
+}
+
+/** One bounded source-prefix row of the `/v1/stats` `bySourcePrefix` array. */
+export interface StatsSourcePrefixCount {
+  scopeId: string;
+  sourcePrefix: string;
+  evidence: number;
+}
+
+/** `/health`-shaped job summary echoed by `GET /v1/stats`. */
+export interface StatsJobsSummary {
+  /** Boolean by contract: true when anything is running or queued. */
+  busy: boolean;
+  /** One summary per active job (an array, never a count). */
+  running: Array<Record<string, unknown>>;
+  queued: number;
+  interrupted: number;
+  recent?: Array<Record<string, unknown>>;
+}
+
+/**
+ * `GET /v1/stats` — the daemon's read-only operational counters.
+ *
+ * The remote client returns the payload unchanged; the embedded client emits
+ * the same `store`, `byScope`, `bySourcePrefix` and `scopesQueried` structure
+ * from its real engine, so the two clients stay shape-identical.
+ */
+export interface StatsResult {
+  success: boolean;
+  version?: string;
+  uptimeMs?: number;
+  /** Ordered scopes the read actually covered. */
+  scopesQueried: string[];
+  store: StatsStoreCounts;
+  operational?: Record<string, unknown>;
+  jobs?: StatsJobsSummary;
+  byScope: StatsScopeCounts[];
+  bySourcePrefix?: StatsSourcePrefixCount[];
 }
 
 /**
@@ -877,7 +1146,30 @@ export interface EnrichScopeOptions {
   retireAutoScaffolding?: boolean;
   /** Emit the detail pass (per-entity/relationship detail) after extraction. */
   detailPass?: boolean;
+  /**
+   * Ask for the decision set and the cost estimate without mutating anything:
+   * the daemon answers `200` with `{ success, scopeId, dryRun: true, plan }`.
+   * `enrichPlan()` is the typed shorthand for exactly this call.
+   */
+  dryRun?: boolean;
+  /** Chunks packed into one LLM request (per-document batching window). */
+  maxBatchChars?: number;
+  /** Character budget of one cross-document pack. */
+  maxCrossDocPackChars?: number;
+  /** Documents above this many characters are windowed instead of batched whole. */
+  longDocumentTriggerChars?: number;
+  /** Pack long documents into consecutive windows instead of one giant request. */
+  packWindowedDocs?: boolean;
+  /** Bound the run to `sourceUri` values under one of these prefixes. */
+  includeSourcePrefixes?: readonly string[];
+  /** Exclude every `sourceUri` under one of these prefixes (wins over include). */
+  excludeSourcePrefixes?: readonly string[];
+  /** Re-run a scope the daemon would otherwise consider already enriched. */
+  force?: boolean;
 }
+
+/** Alias for the `POST /v1/enrich` input (`enrich()` / `enrichPlan()`). */
+export type EnrichInput = EnrichScopeOptions;
 
 /** Options for `CortexHttpClient.enrichStatus()`. */
 export interface EnrichStatusOptions {
@@ -919,6 +1211,10 @@ export interface EnrichProgress {
   communitySummariesReused?: number;
   /** Community summaries newly generated during this run (delta enrichment). */
   communitySummariesGenerated?: number;
+  /** Citations the extractor verified against their evidence quotes. */
+  verifyOk?: number;
+  /** Citations the extractor could not verify (quote mismatch / missing evidence). */
+  verifyFailures?: number;
   inputTokens: number;
   outputTokens: number;
   elapsedMs: number;
@@ -927,15 +1223,21 @@ export interface EnrichProgress {
 /** `POST /v1/enrich` — the job started (or already running) for a scope. */
 export interface EnrichJobResponse {
   success: boolean;
-  jobId: string;
+  /** Present on a started (or re-attached) job; absent on a dry-run plan. */
+  jobId?: string;
   scopeId: string;
-  status: BackgroundJobStatus;
+  /** Absent on a dry-run plan. */
+  status?: BackgroundJobStatus;
   concurrency?: number;
   mode?: EnrichMode;
   /** Present when the job (or the still-running job it re-attached to) is targeted. */
   sourceUris?: string[];
   alreadyRunning?: boolean;
   startedAt?: number;
+  /** True when the response is the dry-run decision set (`dryRun: true`). */
+  dryRun?: boolean;
+  /** Dry-run plan: the chunks/documents the real run would process. */
+  plan?: Record<string, unknown> | null;
   code?: string;
   error?: string;
 }
@@ -1033,8 +1335,11 @@ export interface AbortJobResponse {
   jobId?: string;
   /** The scope the job was sweeping. */
   scopeId?: string;
-  /** Lifecycle state after the abort (`cancelled` on a real cancellation). */
-  status?: BackgroundJobStatus;
+  /**
+   * Lifecycle state after the abort: `aborted` on a real stop, `idle` when
+   * nothing was in flight, `cancelled` on the legacy enrichment/backfill paths.
+   */
+  status?: BackgroundJobStatus | "idle" | "aborted" | "interrupted" | (string & {});
   /** Human-readable outcome, e.g. why there was nothing to abort. */
   message?: string;
 }
@@ -1141,6 +1446,23 @@ export interface CortexClientInterface {
   listDocuments(options?: ListDocumentsOptions): Promise<ScopeDocumentsResult>;
   /** Retract every active chunk of one source document through the `forget` cascade. */
   deleteDocument(sourceUri: string, options?: DeleteDocumentOptions): Promise<ForgetBySourceResult>;
+
+  // ---- source lifecycle (optional on the shared surface) ----
+
+  /** Park evidence without deleting it: hidden from reads, still a citation anchor. */
+  archive?(input: ArchiveEvidenceOptions): Promise<ArchiveEvidenceResult>;
+  /** Archive every active row under one concrete `sourceUri` prefix. */
+  archiveBySource?(input: ArchiveBySourceInput): Promise<ArchiveEvidenceResult>;
+  /** Restore archived evidence to the active set (never resurrects retracted rows). */
+  unarchive?(input: UnarchiveOptions): Promise<UnarchiveEvidenceResult>;
+  /** Retract every active row under one prefix — sync, or async with `async: true`. */
+  forgetBySource?(input: ForgetBySourceInput): Promise<ForgetBySourceResponse>;
+  /** Supervise a durable source-prefix forget job. */
+  forgetStatus?(options?: ForgetJobOptions): Promise<ForgetStatusResponse>;
+  /** Stop an in-flight source-prefix forget job (idempotent when idle). */
+  forgetAbort?(options?: ForgetJobOptions): Promise<AbortJobResponse>;
+  /** Evidence/belief/entity counters for one scope, a subset, or every authorized scope. */
+  stats?(options?: StatsOptions): Promise<StatsResult>;
 
   listScopes(): Promise<ScopeRecord[]>;
   createScope(input: CreateScopeInput, signer?: PrincipalKeypair): Promise<ScopeRecord>;

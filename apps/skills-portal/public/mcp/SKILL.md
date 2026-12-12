@@ -315,6 +315,24 @@ Markdown rendering) that `verify` checks offline; `cortex_prune` expires evidenc
 `metadata.staleAfter`/`ttlMs`, forgets expired beliefs, exempts pinned records, and reports the
 exact decision set under `dryRun` without mutating.
 
+**Source lifecycle, jobs and counters.** `cortex_archive` (daemon surface,
+`POST /v1/archive/by-source`) hides every chunk under a `sourcePrefix` from recall, FTS,
+vectors and document listings while the signed rows stay citation anchors; it is
+reversible with `POST /v1/unarchive` and never cascades. `POST /v1/forget/by-source
+{ async: true }` answers `202` with a durable `jobId` plus live `matched` / `processed` /
+`retracted` / `failed` / `evidenceIds`; poll `GET /v1/forget/status?jobId=` and stop with
+`POST /v1/forget/abort`, where `aborted: false` means nothing was in flight. `/health`
+reports `jobs: { busy, running, queued, interrupted }` (`busy` a boolean, `running` an
+array of active jobs, `queued` a count), plus `operational`, `tombstoneCount` and
+`storePath`. `POST /v1/enrich { dryRun: true }` returns the decision set and cost
+estimate without mutating, and the batching knobs (`chunksPerCall`, `maxBatchChars`,
+`maxCrossDocPackChars`, `longDocumentTriggerChars`, `packWindowedDocs`) plus `force`
+tune the real run. `cortex_stats` / `GET /v1/stats?scope=&scopes=` returns a whole-read
+`store` block, a `byScope` row per scope and a bounded `bySourcePrefix` split, with
+`evidenceArchived` kept separate from `evidenceActive`. On `cortex_recall`, `includeSourcePrefixes` /
+`excludeSourcePrefixes` narrow by source and exclude wins; a belief survives only when
+a cited row matches.
+
 **Field names differ by surface.** The daemon — both REST and its `/mcp` bridge — returns
 camelCase (`content`, `stats.elapsedMs`, `scopeId`, `fencedContext`). The canonical
 `@mocaos/cortex-mcp` server returns snake_case (`text`, `latency_ms`, `scope_id`,
