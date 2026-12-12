@@ -235,6 +235,21 @@ CREATE INDEX IF NOT EXISTS idx_beliefs_scope_seq ON beliefs(scope_id, seq);
 -- filters read only that claim's handful of rows instead of the whole scope.
 CREATE INDEX IF NOT EXISTS idx_beliefs_scope_claim_seq ON beliefs(scope_id, claim_key, seq);
 CREATE INDEX IF NOT EXISTS idx_beliefs_scope_normclaim_seq ON beliefs(scope_id, normalized_claim, seq);
+-- Wave 7 (perf): contested-surface dispute discovery reads two tiny slices of a
+-- scope — its live contested beliefs and its live beliefs that carry an
+-- explicit contradictsBeliefIds reference. Both are partial indexes so the
+-- read is proportional to the dispute rows, never to every belief in the
+-- scope. instr(...) > 0 is deterministic, so SQLite's partial-index planner
+-- always recognises the predicate. Purely additive; no schema version bump.
+CREATE INDEX IF NOT EXISTS idx_beliefs_scope_contested
+  ON beliefs(scope_id, id)
+  WHERE standing = 'contested' AND expired_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_beliefs_scope_contradicts
+  ON beliefs(scope_id, id)
+  WHERE metadata_json IS NOT NULL
+    AND instr(metadata_json, 'contradictsBeliefIds') > 0
+    AND standing NOT IN ('retracted', 'superseded')
+    AND expired_at IS NULL;
 
 ${ftsTableDDL("belief_fts", true)}
 
@@ -586,7 +601,33 @@ export class WriteGateway {
     // Additive, migration-safe columns for databases created before v2.
     this.ensureColumn("evidence", "media_json", "TEXT");
     this.ensureFtsTokenizer();
+    // Additive, migration-safe indexes for databases created before Wave 7.
+    this.ensureContestedSurfaceIndexes();
     this.schemaReady = true;
+  }
+
+  /**
+   * The two contested-surface partial indexes, applied on every open.
+   *
+   * `SCHEMA` already carries them, so a fresh database gets them from the
+   * `CREATE TABLE` pass. A database file written by an older build keeps its
+   * tables and rows, so the same idempotent `CREATE INDEX IF NOT EXISTS`
+   * statements run here as an additive migration: opening the file through the
+   * gateway backfills the indexes once, and every later open is a no-op. No
+   * schema version bump and no table rewrite.
+   */
+  private ensureContestedSurfaceIndexes(): void {
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_beliefs_scope_contested
+        ON beliefs(scope_id, id)
+        WHERE standing = 'contested' AND expired_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_beliefs_scope_contradicts
+        ON beliefs(scope_id, id)
+        WHERE metadata_json IS NOT NULL
+          AND instr(metadata_json, 'contradictsBeliefIds') > 0
+          AND standing NOT IN ('retracted', 'superseded')
+          AND expired_at IS NULL;
+    `);
   }
 
   /**
