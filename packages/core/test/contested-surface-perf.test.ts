@@ -836,6 +836,14 @@ describe("wave 8 — entity_links seek parity", () => {
       const beliefSeekPlan = queryPlan(fixture.db, beliefSeekShape, evidenceSeeds).join("\n");
       expect(beliefSeekPlan).toContain("idx_entity_links_scope_subject (scope_id=? AND subject_id=?)");
       expect(beliefSeekPlan).not.toContain("idx_entity_links_scope_entity");
+
+      // Source guard: no hot-path subject-keyed `entity_links` read in engine.ts
+      // or contested-surface.ts may reintroduce `SELECT DISTINCT ... entity_id`.
+      const coreSrcDir = new URL("../src/", import.meta.url);
+      for (const file of ["engine.ts", "contested-surface.ts"]) {
+        const src = require("node:fs").readFileSync(new URL(file, coreSrcDir), "utf8") as string;
+        expect(src).not.toMatch(/SELECT\s+DISTINCT\s+(?:\w+\.)?entity_id\b[\s\S]{0,120}\bFROM\s+entity_links\b/i);
+      }
     } finally {
       fixture.db.close();
     }

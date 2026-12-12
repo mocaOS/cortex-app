@@ -8734,10 +8734,9 @@ export class CortexEngine {
     // neighbourhood into the prompt.
     const seedEntityIds = new Set<string>(anchoredEntityIds);
     try {
-      // The subject-keyed seek returns links in index order, so the dedupe,
-      // the lexicographic order and the seed cut are applied in RAM instead of
-      // through `DISTINCT` / `ORDER BY`, which forced the read through the
-      // scope-wide `(scope_id, entity_id)` index.
+      // The subject-keyed seek returns links in index order, so deduping in
+      // RAM replaces `SELECT DISTINCT entity_id`, which forced the read
+      // through the scope-wide `(scope_id, entity_id)` index.
       const linkedEntityIds = new Set<string>();
       for (const row of this.queryIn<{ entity_id: string }>(
         `SELECT entity_id FROM entity_links
