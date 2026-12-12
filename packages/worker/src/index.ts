@@ -22,10 +22,13 @@ export {
 } from "./worker.ts";
 
 export {
+  COMMUNITY_FINGERPRINT_PROMPT_HASH,
+  COMMUNITY_FINGERPRINT_VERSION,
   COMMUNITY_SUMMARY_SYSTEM_PROMPT,
   FAST_GRAPH_EXTRACT_SYSTEM_PROMPT,
   GRAPH_EXTRACT_SYSTEM_PROMPT,
   GraphEnrichmentWorker,
+  communityFingerprint,
   ensureGraphEnrichmentSchema,
   type GraphEnrichmentOptions,
   type GraphEnrichmentPhase,
