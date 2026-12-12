@@ -7,6 +7,37 @@ All notable changes to Cortex are documented here, organized by date.
 
 ---
 
+## Multi-Scope Search, Recall Speed, Streaming v1 Import & Service Lifecycle
+
+**December 12, 2026**
+
+### Multi-scope search — one repo per scope, query a subset or everything at once
+
+- **One boundary concept, full-Cortex recall by default.** Organize repositories, projects or domains one per scope (`scope:repo-auth`, `scope:repo-billing`, `scope:team:platform`) without reintroducing separate collection tables. Omitting `scope` / `scopeIds` (or passing `"*"`) on reads searches **every scope the caller is authorized to see**, while explicit `scope` or `scopeIds: [...]` narrows to one or a chosen subset. See [Retrieval](/concepts/retrieval) and [REST API](/guides/rest-api).
+- **Fail-closed authorization and strict single-scope writes.** Scoped API keys automatically clip wildcard and default reads to their allowlist and filter `GET /v1/scopes*` to visible scopes; explicitly requesting an unauthorized scope fails closed with `403 scope_forbidden` before any existence check. All writes, retractions, approvals and graph derivations remain strictly single-scope (`"*"` and scope arrays return `400 invalid_request`). See [Security and erasure](/concepts/security-and-erasure).
+- **Globally comparable cross-scope ranking & pre-screening.** Stores with more than six targeted scopes run a zero-LLM lexical + binary-vector pre-screen (bounded to at most eight active scopes), abstain silently on irrelevant scopes, and rank merged hits on globally comparable signals — a single cross-encoder rerank pass (monotone logit normalization) or global calibrated dense cosine + shared FTS5 BM25 — stamping `scope=<id>` inside `fencedContext` and reporting `scopesQueried` and `scopeFacets`.
+- **Full surface parity.** Multi-scope reads landed across Core, REST (`/v1/recall`, `/v1/documents`, `/v1/graph/core`, `/v1/graph/entity`, `/v1/graph/communities/search`, `/v1/graph?mode=stats|entity`), built-in daemon `/mcp`, the standalone 8-tool MCP server (`scope_ids` / `"*"`), TypeScript SDK, zero-dependency Python SDK, Hermes adapter, CLI (`cortex recall --scope` / `--scopes` / `--all-scopes`), `/ui` Inspector (**All scopes** default, Recall multi-scope chips, and 1-click **Create new scope for this repo** in Git connect), and Cortex Chat. Merged graph views carry `scopeId` on every node and edge and never synthesize cross-scope edges.
+
+### Production recall speed, phase timings & pure read-only `/health`
+
+- **Two-stage derived-vector scans (32× less BLOB I/O).** `evidence_context`, `triple_vectors` and `entity_vectors` now shortlist by compact binary Hamming distance first and fetch 8 KiB float vectors by primary key only for shortlisted candidates.
+- **Covering indexes, SQLite pragmas & caches.** Added covering indexes for belief lookups (`idx_beliefs_scope_claim_seq`, `idx_beliefs_scope_normclaim_seq`), PPR traversal (`idx_entity_links_scope_subject`, `idx_derivations_scope_parent`), and SQL `LIMIT` on mention queries; configured 64 MiB page cache / 256 MiB mmap pragmas; dropped the unused hydrated `int8` vector mirror; replaced unconditional `SELECT *` visibility scans with watermark-memoized lightweight projections; and added true-LRU plaintext, 256-entry query-embedding and 512-entry rerank-score caches.
+- **Per-phase recall telemetry.** `RecallStats.phases` (`RecallPhaseStats`) reports additive millisecond timings (`visibilityMs`, `embedMs`, `ftsMs`, `vectorMs`, `contextMs`, `tripleMs`, `pprMs`, `propositionLiftMs`, `fusionMs`, `rerankHttpMs`, `chainScoringMs`, `excerptMs`, `decryptMs`, `dbMs`) plus `embedCacheHit` and `rerankCacheHits`.
+- **Fast, pure read-only `GET /health`.** Health probes authenticate with `recordUsage: false` (zero `UPDATE api_keys` WAL write locks), read an indexed `traversal_traces.beyond_reachability` column instead of a full-table `LIKE` scan, and serve O(1) watermark-invalidated cached counts.
+
+### Streaming, batched, resumable `import-v1`
+
+- **Memory-bounded streaming archive reader.** `cortex import-v1` now streams ZIP (including Zip64) and NDJSON directories line-by-line, strips unused v1 float `embedding` arrays during parse, validates JSON pre-flight in O(1) memory so malformed archives leave zero partial writes, and records compact stream provenance metadata instead of raw multi-megabyte NDJSON blobs.
+- **500-row batched transactions & resumable checkpoints.** Phases (`documents → chunks → entities → relationships → communities → retired`) commit in 500-row batches through `recordEvidenceBatch`/`assertBeliefBatch` with indexed belief lookups and persistent `import_checkpoints` + `import_v1_id_map` tables so interrupted imports resume cleanly.
+- **Fail-closed embedder protection & `--env-file`.** `import-v1` checks both the archive manifest model/dimension and existing scope vectors, failing closed (`v1_import.embedder_mismatch`) when run under the zero-config hash fallback unless `--allow-default-embedder` is explicitly passed. Pass `--env-file <path>` to reuse the daemon's environment file cleanly. See [Migrating from v1](/guides/migrating-from-v1).
+
+### Hermes resilience & systemd user service lifecycle
+
+- **Hermes per-instance HTTP circuit breaker & HTTP-only prefetch.** `CortexMemoryProvider` now tracks reachability per instance (`30s → 60s → 120s` backoff with a 1.5 s `/health` half-open probe), keeps ambient `prefetch` / `queue_prefetch` strictly HTTP-only with a 2 s ceiling and single-flight deduplication so a down daemon never spawns cold-start CLI subprocesses, and surfaces `transport`, `daemon_reachable`, `circuit_state`, `circuit_open_until` and separated recall/write error codes in `recall_status` and `hermes cortex status`.
+- **`cortex service install | status | uninstall`.** Generates and enables `~/.config/systemd/user/cortex.service` with an absolute interpreter `ExecStart`, escaped `Environment="PATH=..."`, and `EnvironmentFile=-%h/.config/cortex/cortex.env` so non-login systemd units never hit missing `node`/`bun` PATH errors. `cortex serve` now also honors `CORTEX_HOST` and `CORTEX_PORT` and prints an actionable message on `EADDRINUSE`. See [Deployment](/guides/deployment) and [CLI](/guides/cli).
+
+---
+
 ## Cortex v2 Launch
 
 **December 11, 2026**

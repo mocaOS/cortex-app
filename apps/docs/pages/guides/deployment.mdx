@@ -71,7 +71,7 @@ After=network.target
 Type=simple
 # Absolute interpreter path: systemd does not inherit your shell PATH or nvm.
 ExecStart=/usr/bin/node /usr/local/bin/cortex serve --dir %h/.cortex
-Environment="PATH=/usr/bin:/usr/local/bin:/bin"
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
 EnvironmentFile=-%h/.config/cortex/cortex.env
 Restart=on-failure
 RestartSec=3

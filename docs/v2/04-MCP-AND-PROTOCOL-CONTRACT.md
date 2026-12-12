@@ -433,7 +433,7 @@ Semantics:
 
 - Ordering: evidence items first (verbatim, `type:"evidence"`), then beliefs (`type:"belief"`, labelled with `standing`). A recall response never contains a `beliefless summary` with no citations.
 - `min_standing: "accepted"` hides `proposed`/`corroborated`; `include_history` becomes the only way to see `superseded`/`retracted`.
-- `scope_id` omitted → the connection's bound scope; if the connection binds several, `scope_unknown` is returned rather than a union (no implicit cross-scope merge).
+- `scope_id` / `scope_ids` omitted → searches every scope authorized for the caller (`docs/v2/20-MULTI-SCOPE-SEARCH.md` R1–R3, clipped to `allowedScopes` / key allowlist); passing a concrete `scope_id` runs strictly single-scope (`scope.cross_tenant_absent`), and requesting an unauthorized explicit scope fails closed (`scope_violation` / `scope_forbidden`).
 - `status: "nothing_known"` requires `items: []`, a non-empty `stats.abstain_reason`, and still returns `fenced_context` (empty string).
 - `status: "partial"` means some requested arms were skipped (e.g. no embedder configured) or the token budget cut beliefs; `stats.arms[*].skipped` names why. It is not an error, and it is never silent.
 - `next_watch_cursor` is an opaque `w:<seq>` token; passing it back returns deltas since that sequence, and the cursor is scope-bound.
