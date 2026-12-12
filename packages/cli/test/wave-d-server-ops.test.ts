@@ -608,7 +608,7 @@ describe("archive / unarchive", () => {
     const archived = await call(server, "POST", "/v1/archive", {
       scope: DEFAULT_PRIVATE_SCOPE_ID,
       evidenceId,
-      reason: "superseded runbook",
+      reason: "superseded runbook v7",
     });
     expect(archived.status).toBe(200);
     expect(archived.json["success"]).toBe(true);
@@ -616,6 +616,16 @@ describe("archive / unarchive", () => {
     expect(archived.json["evidenceIds"]).toEqual([evidenceId]);
     expect(archived.json["archivedEvidenceIds"]).toEqual([evidenceId]);
     expect(String(archived.json["auditHash"]).length).toBeGreaterThan(0);
+
+    // The operator reason reaches the signed `evidence.archive` audit row.
+    const archivedAudit = engine.writeGateway.get<{ metadata_json: string | null }>(
+      `SELECT metadata_json FROM audit_log
+       WHERE scope_id = ? AND entry_type = 'evidence.archive' AND target_id = ?`,
+      [DEFAULT_PRIVATE_SCOPE_ID, evidenceId],
+    );
+    expect(
+      (JSON.parse(archivedAudit?.metadata_json ?? "{}") as Json)["reason"],
+    ).toBe("superseded runbook v7");
 
     // Hidden from recall…
     const after = await call(server, "POST", "/v1/recall", {
@@ -632,14 +642,23 @@ describe("archive / unarchive", () => {
     expect(byId.status).toBe(200);
     expect(byId.json["evidence"]["status"]).toBe("archived");
 
-    // The prefix form archives the sibling in one call.
+    // The prefix form archives the sibling in one call and forwards the reason too.
     const byPrefix = await call(server, "POST", "/v1/archive/by-source", {
       scope: DEFAULT_PRIVATE_SCOPE_ID,
       sourcePrefix: DOC_PREFIX,
+      reason: "prefix superseded",
     });
     expect(byPrefix.status).toBe(200);
     expect(byPrefix.json["archived"]).toBe(1);
     expect(byPrefix.json["archivedEvidenceIds"]).toEqual([sibling]);
+    const prefixAudit = engine.writeGateway.get<{ metadata_json: string | null }>(
+      `SELECT metadata_json FROM audit_log
+       WHERE scope_id = ? AND entry_type = 'evidence.archive' AND target_id = ?`,
+      [DEFAULT_PRIVATE_SCOPE_ID, sibling],
+    );
+    expect((JSON.parse(prefixAudit?.metadata_json ?? "{}") as Json)["reason"]).toBe(
+      "prefix superseded",
+    );
 
     // Unarchive restores the exact row and recall finds it again.
     const restored = await call(server, "POST", "/v1/unarchive", {

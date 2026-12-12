@@ -632,9 +632,20 @@ describe("LocalCortexClient — source filters, archive, forget and stats", () =
     expect(before.items.some((item) => item.id === evidence.id)).toBe(true);
     expect((await client.listDocuments({ scope: SCOPE })).documents).toHaveLength(1);
 
-    const archived = await client.archive({ evidenceId: evidence.id });
+    const archived = await client.archive({
+      evidenceId: evidence.id,
+      reason: "superseded ledger v2",
+    });
     expect(archived.archived).toBe(1);
     expect(archived.evidenceIds).toEqual([evidence.id]);
+    const auditRow = client.engine.writeGateway.get<{ metadata_json: string | null }>(
+      `SELECT metadata_json FROM audit_log
+       WHERE scope_id = ? AND entry_type = 'evidence.archive' AND target_id = ?`,
+      [SCOPE, evidence.id],
+    );
+    expect(
+      (JSON.parse(auditRow?.metadata_json ?? "{}") as Record<string, unknown>)["reason"],
+    ).toBe("superseded ledger v2");
 
     const hidden = await client.recall({ query: "quarterly ledger" });
     expect(hidden.items.some((item) => item.id === evidence.id)).toBe(false);
@@ -668,8 +679,22 @@ describe("LocalCortexClient — source filters, archive, forget and stats", () =
       sourceUri: "upload://other/c.md",
     });
 
-    const result = await client.archiveBySource({ sourcePrefix: "upload://d5b/" });
+    const result = await client.archiveBySource({
+      sourcePrefix: "upload://d5b/",
+      reason: "retire d5b imports",
+    });
     expect(result.archived).toBe(2);
+    const auditReasons = client.engine.writeGateway.all<{ metadata_json: string | null }>(
+      `SELECT metadata_json FROM audit_log
+       WHERE scope_id = ? AND entry_type = 'evidence.archive'`,
+      [SCOPE],
+    );
+    expect(auditReasons).toHaveLength(2);
+    for (const row of auditReasons) {
+      expect((JSON.parse(row.metadata_json ?? "{}") as Record<string, unknown>)["reason"]).toBe(
+        "retire d5b imports",
+      );
+    }
 
     const stats = await client.stats();
     expect(stats.store.evidenceArchived).toBe(2);
