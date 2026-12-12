@@ -10,10 +10,13 @@ const GitHubIcon = () => (
   </svg>
 );
 
-// One component, two slots: the desktop header (`head-navigation-end`, next to
-// the theme switch) and the mobile top bar (`mobile-top-bar-end`, the sticky
-// bar with the Menu button) so GitHub stays reachable on small screens now that
-// the Resources menu is gone.
+// One component, two placements, never both visible at once. Below `lg` it
+// renders in `head-navigation-start`, i.e. inside the top `<header>` row next
+// to the search trigger (and left of the mobile menu button); from `lg` up the
+// same control sits in `head-navigation-end` beside search and the theme
+// switch. It deliberately stays out of `mobile-top-bar-end`: that sticky
+// sub-bar is the Menu row where MdxPage appends the "On this page" popover, so
+// a GitHub icon there crowds the table-of-contents trigger on a phone.
 const GitHubLink = () => (
   <Button variant="ghost" size="icon" asChild>
     <a
@@ -41,12 +44,19 @@ const config: ZudokuConfig = {
     // content. The two header slots below are the only GitHub affordances.
   },
   slots: {
-    // Rendered by Zudoku's Header immediately before the theme switch in the
-    // top-right group, so the GitHub icon sits next to the dark/light toggle.
+    // Mobile (< lg): Zudoku's Header renders this slot in the first column of
+    // the top row, directly after the logo and immediately before the search
+    // trigger. `lg:hidden` removes it at the desktop breakpoint, where the
+    // `head-navigation-end` copy below takes over, so exactly one GitHub icon
+    // is visible at every viewport.
+    "head-navigation-start": (
+      <span className="flex lg:hidden">
+        <GitHubLink />
+      </span>
+    ),
+    // Desktop (>= lg): rendered by Zudoku's Header immediately before the theme
+    // switch in the top-right group, next to search.
     "head-navigation-end": <GitHubLink />,
-    // Zudoku's mobile top bar (Main.tsx) renders this at the end of the sticky
-    // Menu bar; `mobile-top-bar-end` is a predefined slot in Slot.d.ts.
-    "mobile-top-bar-end": <GitHubLink />,
   },
   metadata: {
     title: "Cortex Docs",
@@ -72,6 +82,19 @@ const config: ZudokuConfig = {
       sans: "Geist",
       mono: "Geist Mono",
     },
+    // Below `md` Zudoku's header search trigger still reserves `pr-14` (56px) for
+    // the ⌘K/CTRL+K hint, but that hint is `hidden md:flex`, so on a phone the
+    // gutter is dead space. Reclaiming it is what lets the mobile row fit the
+    // logo, the GitHub icon, the search trigger and the menu button on one line
+    // at 375px without the icon box touching the search border. From `md` up the
+    // hint is back, so the reserved padding stays.
+    customCss: `
+@media (max-width: 767px) {
+  header button[class*="pr-14"] {
+    padding-right: 0.75rem;
+  }
+}
+`,
   },
   // Pagefind is indexed during `zudoku build`; no postbuild `npx pagefind` step.
   search: {

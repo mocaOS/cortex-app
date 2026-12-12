@@ -9,7 +9,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -775,4 +775,51 @@ test("validator is executable through the documented CLI shape", () => {
     encoding: "utf8",
   });
   assert.match(stdout, /PASS:/u);
+});
+
+// The two cases below read the real docs sources instead of a fixture. They pin
+// the two rules that regressed before: the GitHub icon must live in the top
+// header on every viewport (never in the sticky `mobile-top-bar-end` row that
+// also carries "On this page"), and the tier ladder caveat must quote the
+// committed `evals/tier-ladder/results/tier-comparison.json` receipt.
+
+const DOCS_ROOT = join(HERE, "..");
+
+function grepFile(path, pattern) {
+  const text = readFileSync(join(DOCS_ROOT, path), "utf8");
+  return { text, matches: text.match(pattern) ?? [] };
+}
+
+test("GitHub icon is placed once per viewport and never in the mobile sub-bar", () => {
+  const { text } = grepFile("zudoku.config.tsx", /slots:/u);
+  const slots = text.slice(text.indexOf("slots: {"), text.indexOf("metadata:"));
+
+  // `mobile-top-bar-end` is the Menu row; MdxPage appends the "On this page"
+  // popover there, so a second icon crowds it on a phone.
+  assert.doesNotMatch(slots, /"mobile-top-bar-end"/u);
+
+  // Mobile placement: first column of the top header, hidden from `lg` up.
+  assert.match(
+    slots,
+    /"head-navigation-start":\s*\(\s*<span className="flex lg:hidden">\s*<GitHubLink \/>\s*<\/span>\s*\)/u,
+  );
+  // Desktop placement: top-right group, already `hidden lg:flex` in Zudoku.
+  assert.match(slots, /"head-navigation-end":\s*<GitHubLink \/>/u);
+
+  // Exactly one icon per breakpoint — the two placements are disjoint.
+  assert.equal(slots.match(/<GitHubLink \/>/gu)?.length, 2);
+});
+
+test("tier ladder caveat quotes the committed receipt, not the stale run", () => {
+  const { text } = grepFile("pages/guides/models-and-tiers.mdx", /L1 hits/u);
+
+  assert.match(text, /`2,218` in-run\s+cache hits \(`7` in Tier C, `2,211` in Tier D\)/u);
+  assert.match(text, /none resumed from a saved snapshot/u);
+  assert.match(text, /`399\.4` ms p50 against matched Tier C `393\.2` ms/u);
+  assert.match(text, /`1\.016×`/u);
+
+  // The superseded numbers must not survive anywhere in the page.
+  assert.doesNotMatch(text, /1,764/u);
+  assert.doesNotMatch(text, /0\.964×/u);
+  assert.doesNotMatch(text, /upper bound/u);
 });

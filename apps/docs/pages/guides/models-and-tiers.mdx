@@ -371,13 +371,15 @@ hand-edited, and the table is replaced wholesale when the harness re-measures
 rather than blended with an older run. `--cache-off` disables the
 durable **disk L2** cache, so no vectors survive from one run to the next; repeated texts
 inside a single run are still answered from that run's in-memory **L1**, which is shared
-across tiers within the invocation and remains counted as in-run dedupe (`1,764` L1 hits
-across the run, all in the Tier D tier). What is reported is therefore the run's
+across tiers within the invocation and remains counted as in-run dedupe — the run's shared
+embedding cache reports `18,756` unique vectors, `18,773` embedded texts and `2,218` in-run
+cache hits (`7` in Tier C, `2,211` in Tier D). What is reported is therefore the run's
 own embedding work plus its in-run dedupe — never reuse inherited from an earlier run.
-This run was measured under shared background endpoint load, and four of the seven suites
-resumed from saved clean snapshots rather than re-running cold, so its latency and enrichment
-figures are an upper bound; the dedicated `quick` run measured the fast path against matched
-Tier C at `0.964×`.
+This was one clean, uninterrupted cold run: all seven suites ran end-to-end from scratch
+with zero provider errors and zero forbidden hits, and none resumed from a saved snapshot,
+so the latency and enrichment figures are the receipt itself, not an estimate;
+the routed fast path measured `399.4` ms p50 against matched Tier C `393.2` ms —
+**`1.016×`**.
 
 For the same-model comparison against the frozen v1 build — including the BEIR `quick` slice
 where v1's plain search still leads, and its `standard` closure where v2 wins by `+3.54` to
