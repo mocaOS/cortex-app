@@ -3011,6 +3011,30 @@ export class CortexEngine {
     { watermark: string; rows: LightBeliefRow[] }
   >();
   /**
+   * Per-scope *materialized live* visibility maps (Wave 5 perf).
+   *
+   * The lightweight projection above still costs one `Map.set` +
+   * `Object.create(LAZY_VISIBILITY_ROW_PROTO)` per row (~218k lazy rows on the
+   * live corpus), which dominated `phases.visibilityMs` on a warm recall even
+   * when every SQL read was already memoized. These two caches hold the
+   * already-filtered, already-wrapped `id -> row` maps themselves, keyed by the
+   * O(1) watermark, so a warm default live recall reuses the exact same Map in
+   * O(1): zero row iteration, zero allocations, zero row scans.
+   *
+   * Every consumer is read-only (`get`/`has`/`size`/iteration), and the map is
+   * dropped by `noteScopeWrite()` (any engine write) as well as by the
+   * watermark itself (raw SQL on this connection via `total_changes()`, an
+   * external commit via `PRAGMA data_version`).
+   */
+  private readonly liveEvidenceMapCache = new Map<
+    string,
+    { watermark: string; map: Map<string, EvidenceRow> }
+  >();
+  private readonly liveBeliefMapCache = new Map<
+    string,
+    { watermark: string; map: Map<string, BeliefRow> }
+  >();
+  /**
    * Per-scope known-entity dictionary memo (doc 21 §1.2). Building it costs a
    * bounded scan of `entities` + `entity_aliases`; recall asks for it several
    * times per pass (query index, mention compile, ego-graph anchors), so it is
@@ -3172,6 +3196,22 @@ export class CortexEngine {
         scopeId,
         (this.scopeWriteGeneration.get(scopeId) ?? 0) + 1,
       );
+      // A known-scope write drops the cached views of exactly that scope, so a
+      // single-document `recordEvidence` never forces every other scope's
+      // materialized map to be rebuilt. The watermark would catch it anyway;
+      // dropping eagerly keeps the memory of a large stale map out of the heap
+      // between the write and the next recall.
+      this.evidenceVisibilityCache.delete(scopeId);
+      this.beliefVisibilityCache.delete(scopeId);
+      this.liveEvidenceMapCache.delete(scopeId);
+      this.liveBeliefMapCache.delete(scopeId);
+    } else {
+      // An unscoped write (`forget` without a scope, a rebuild, an import)
+      // cannot tell which scope it touched, so every cached scope view goes.
+      this.evidenceVisibilityCache.clear();
+      this.beliefVisibilityCache.clear();
+      this.liveEvidenceMapCache.clear();
+      this.liveBeliefMapCache.clear();
     }
     this.recallWriteEpoch += 1;
     this.pruneScopeWriteGenerations();
@@ -3210,113 +3250,65 @@ export class CortexEngine {
     }
   }
 
-  /** Cheap visibility watermark for one scope's evidence rows. */
-  private evidenceVisibilityWatermark(scopeId: string): string {
-    const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
-    let counts = "cold";
+  /**
+   * `sqlite3_total_changes()` — an O(1) in-memory counter.
+   *
+   * It advances for *every* `INSERT`/`UPDATE`/`DELETE` this connection has
+   * performed since it opened, including raw SQL that bypasses `WriteGateway`,
+   * and it costs zero page reads. Together with `PRAGMA data_version` (external
+   * commits) and the write epoch (engine mutations, which also bump this), it
+   * replaces the full-table `SUM(CASE …)` scans the visibility watermarks used
+   * to run on every recall (~870 MB of `rchar` on the live corpus).
+   */
+  private dbTotalChanges(): number {
     try {
-      const row = this.writeGateway.get<{
-        n: number;
-        max_seq: number | null;
-        active_n: number | null;
-        retracted_n: number | null;
-        expired_n: number | null;
-        valid_n: number | null;
-      }>(
-        `SELECT COUNT(*) AS n,
-                MAX(seq) AS max_seq,
-                SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_n,
-                SUM(CASE WHEN status = 'retracted' THEN 1 ELSE 0 END) AS retracted_n,
-                SUM(CASE WHEN expired_at IS NOT NULL THEN 1 ELSE 0 END) AS expired_n,
-                SUM(CASE WHEN valid_at IS NOT NULL THEN 1 ELSE 0 END) AS valid_n
-           FROM evidence WHERE scope_id = ?`,
-        [scopeId],
+      const row = this.writeGateway.get<{ n: number | bigint }>(
+        "SELECT total_changes() AS n",
       );
-      counts = [
-        row?.n ?? 0,
-        row?.max_seq ?? 0,
-        row?.active_n ?? 0,
-        row?.retracted_n ?? 0,
-        row?.expired_n ?? 0,
-        row?.valid_n ?? 0,
-      ].join(":");
+      return Number(row?.n ?? 0);
     } catch {
-      counts = "cold";
+      return 0;
     }
-    return `${this.recallWriteEpoch}:${local}:${this.dbDataVersion()}:${counts}`;
-  }
-
-  /** Cheap visibility watermark for one scope's belief rows. */
-  private beliefVisibilityWatermark(scopeId: string): string {
-    const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
-    let counts = "cold";
-    try {
-      const row = this.writeGateway.get<{
-        n: number;
-        max_seq: number | null;
-        retracted_n: number | null;
-        superseded_n: number | null;
-        contested_n: number | null;
-        accepted_n: number | null;
-        expired_n: number | null;
-        invalid_n: number | null;
-      }>(
-        `SELECT COUNT(*) AS n,
-                MAX(seq) AS max_seq,
-                SUM(CASE WHEN standing = 'retracted' THEN 1 ELSE 0 END) AS retracted_n,
-                SUM(CASE WHEN standing = 'superseded' THEN 1 ELSE 0 END) AS superseded_n,
-                SUM(CASE WHEN standing = 'contested' THEN 1 ELSE 0 END) AS contested_n,
-                SUM(CASE WHEN standing = 'accepted' THEN 1 ELSE 0 END) AS accepted_n,
-                SUM(CASE WHEN expired_at IS NOT NULL THEN 1 ELSE 0 END) AS expired_n,
-                SUM(CASE WHEN invalid_at IS NOT NULL THEN 1 ELSE 0 END) AS invalid_n
-           FROM beliefs WHERE scope_id = ?`,
-        [scopeId],
-      );
-      counts = [
-        row?.n ?? 0,
-        row?.max_seq ?? 0,
-        row?.retracted_n ?? 0,
-        row?.superseded_n ?? 0,
-        row?.contested_n ?? 0,
-        row?.accepted_n ?? 0,
-        row?.expired_n ?? 0,
-        row?.invalid_n ?? 0,
-      ].join(":");
-    } catch {
-      counts = "cold";
-    }
-    return `${this.recallWriteEpoch}:${local}:${this.dbDataVersion()}:${counts}`;
   }
 
   /**
-   * O(1)-ish dictionary watermark for `loadScopeKnownEntities()`.
+   * O(1) visibility watermark for one scope's evidence rows.
    *
-   * Two indexed `COUNT(*)`s plus the write epoch: the sums of `LENGTH(...)`
-   * this used to carry scanned every entity's `aliases_json` blob on *every*
-   * recall, which is exactly the O(N) read the memo exists to avoid. An
-   * in-place rename is covered by the write epoch (`upsertEntityNode`,
-   * `promoteAutoGraph`, `linkAcronymAliases` and enrichment all route through
-   * `invalidateScopeDictionary` / the epoch bump).
+   * The write epoch covers engine mutations, `PRAGMA data_version` covers an
+   * external connection's commit and `total_changes()` covers raw SQL and
+   * value-level updates on this connection — so no page of `evidence` is read
+   * to decide whether the memo is still valid.
+   */
+  private evidenceVisibilityWatermark(scopeId: string): string {
+    const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
+    return `${this.recallWriteEpoch}:${local}:${this.dbDataVersion()}:${this.dbTotalChanges()}`;
+  }
+
+  /** O(1) visibility watermark for one scope's belief rows. */
+  private beliefVisibilityWatermark(scopeId: string): string {
+    const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
+    return `${this.recallWriteEpoch}:${local}:${this.dbDataVersion()}:${this.dbTotalChanges()}`;
+  }
+
+  /**
+   * O(1) dictionary watermark for `loadScopeKnownEntities()`.
+   *
+   * Same three-part key as the visibility watermarks: the write epoch covers
+   * `upsertEntityNode` / `promoteAutoGraph` / `linkAcronymAliases` / enrichment,
+   * `total_changes()` covers raw SQL and `data_version` covers an external
+   * commit. The two `COUNT(*)`s this used to carry were already index probes,
+   * but they ran on every recall even when the dictionary was hot.
    */
   private knownEntityWatermark(scopeId: string): string {
     const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
-    let counts = "cold";
-    try {
-      const row = this.writeGateway.get<{ entity_n: number | null; alias_n: number | null }>(
-        `SELECT (SELECT COUNT(*) FROM entities WHERE scope_id = ?) AS entity_n,
-                (SELECT COUNT(*) FROM entity_aliases WHERE scope_id = ?) AS alias_n`,
-        [scopeId, scopeId],
-      );
-      counts = [row?.entity_n ?? 0, row?.alias_n ?? 0].join(":");
-    } catch {
-      counts = "cold";
-    }
-    return `${this.recallWriteEpoch}:${local}:${this.dbDataVersion()}:${counts}`;
+    return `${this.recallWriteEpoch}:${local}:${this.dbDataVersion()}:${this.dbTotalChanges()}`;
   }
 
   /** Memoized lightweight evidence visibility projection for one scope. */
-  private scopeEvidenceVisibilityRows(scopeId: string): LightEvidenceRow[] {
-    const watermark = this.evidenceVisibilityWatermark(scopeId);
+  private scopeEvidenceVisibilityRows(
+    scopeId: string,
+    watermark = this.evidenceVisibilityWatermark(scopeId),
+  ): LightEvidenceRow[] {
     const cached = this.evidenceVisibilityCache.get(scopeId);
     if (cached && cached.watermark === watermark) return cached.rows;
     let rows: LightEvidenceRow[];
@@ -3348,8 +3340,10 @@ export class CortexEngine {
   }
 
   /** Memoized lightweight belief visibility projection for one scope. */
-  private scopeBeliefVisibilityRows(scopeId: string): LightBeliefRow[] {
-    const watermark = this.beliefVisibilityWatermark(scopeId);
+  private scopeBeliefVisibilityRows(
+    scopeId: string,
+    watermark = this.beliefVisibilityWatermark(scopeId),
+  ): LightBeliefRow[] {
     const cached = this.beliefVisibilityCache.get(scopeId);
     if (cached && cached.watermark === watermark) return cached.rows;
     let rows: LightBeliefRow[];
@@ -3373,6 +3367,61 @@ export class CortexEngine {
     }
     this.setBoundedScopeMemo(this.beliefVisibilityCache, scopeId, { watermark, rows });
     return rows;
+  }
+
+  /**
+   * Wave 5 perf: the materialized **live** evidence visibility map of a scope.
+   *
+   * A default live recall (`!includeHistory`, no `asOf*` window) always filters
+   * the projection to exactly `status = 'active' && expired_at IS NULL`, so the
+   * filtered map is a pure function of the projection + watermark. It is built
+   * once per watermark and the *same Map instance* is returned in O(1) on every
+   * later recall: zero row iteration, zero allocations, zero row SQL.
+   *
+   * The map is only ever read (`get`/`has`/`size`/iteration) by
+   * `recallPipeline` and its legs, so sharing one instance is safe; it is
+   * dropped by `noteScopeWrite()` and re-keyed by `total_changes()` /
+   * `PRAGMA data_version` for everything else.
+   */
+  private scopeLiveEvidenceMap(scopeId: string): Map<string, EvidenceRow> {
+    const watermark = this.evidenceVisibilityWatermark(scopeId);
+    const cached = this.liveEvidenceMapCache.get(scopeId);
+    if (cached && cached.watermark === watermark) return cached.map;
+    const map = new Map<string, EvidenceRow>();
+    for (const light of this.scopeEvidenceVisibilityRows(scopeId, watermark)) {
+      if (light.status !== "active") continue;
+      if (light.expired_at !== null) continue;
+      if (!temporalEvidenceOk(light, undefined, undefined)) continue;
+      map.set(light.id, this.materializeEvidenceVisibilityRow(light));
+    }
+    this.setBoundedScopeMemo(this.liveEvidenceMapCache, scopeId, { watermark, map });
+    return map;
+  }
+
+  /**
+   * Wave 5 perf: the materialized **live** belief visibility map of a scope.
+   *
+   * Mirrors the default live belief filter of `recallPipeline` exactly:
+   * `retracted` and `superseded` rows are invisible (no temporal window asked
+   * for them), as is an `expired_at` row, and `minStanding` is unset so
+   * `standingAllowed()` is a no-op. Built once per watermark, shared read-only
+   * afterwards.
+   */
+  private scopeLiveBeliefMap(scopeId: string): Map<string, BeliefRow> {
+    const watermark = this.beliefVisibilityWatermark(scopeId);
+    const cached = this.liveBeliefMapCache.get(scopeId);
+    if (cached && cached.watermark === watermark) return cached.map;
+    const map = new Map<string, BeliefRow>();
+    for (const light of this.scopeBeliefVisibilityRows(scopeId, watermark)) {
+      if (light.standing === "retracted") continue;
+      if (light.standing === "superseded") continue;
+      if (light.expired_at !== null) continue;
+      if (!this.standingAllowed(light.standing, undefined)) continue;
+      if (!temporalBeliefOk(light, undefined, undefined)) continue;
+      map.set(light.id, this.materializeBeliefVisibilityRow(light));
+    }
+    this.setBoundedScopeMemo(this.liveBeliefMapCache, scopeId, { watermark, map });
+    return map;
   }
 
   /**
@@ -9271,8 +9320,18 @@ export class CortexEngine {
       predicate: string | null;
       weight: number | null;
     };
-    const linkSelect =
-      "SELECT id, subject_type, subject_id, entity_id FROM entity_links WHERE scope_id = ?";
+    // Wave 5 perf: the SQL `LIMIT` keeps a hub's fan-out (1,000+ links on a
+    // dense scope) from materializing every matching row before `applyLink`
+    // stops at `PPR_MAX_LINK_ROWS`. The fourfold oversample leaves room for
+    // rows whose subject is invisible or filtered by the fast-pass rule, so the
+    // first `PPR_MAX_LINK_ROWS` applied links are the same ones the unbounded
+    // read produced. In the evidence-only fast pass the `el_auto_*` filter is
+    // pushed into SQL so `el_llm_*` rows never burn the LIMIT budget.
+    const linkRowLimit = PPR_MAX_LINK_ROWS * 4;
+    const fastLinkFilter =
+      wave27.wave28?.fastEvidenceOnly === true ? " AND id GLOB 'el_auto_*'" : "";
+    const linkSelect = `SELECT id, subject_type, subject_id, entity_id FROM entity_links WHERE scope_id = ?${fastLinkFilter}`;
+    const linkLimitClause = ` LIMIT ${linkRowLimit}`;
 
     const applyLink = (row: LinkRow, budget: { rows: number }): void => {
       if (nodes.size >= PPR_MAX_NODES || budget.rows >= PPR_MAX_LINK_ROWS) return;
@@ -9321,14 +9380,14 @@ export class CortexEngine {
     // 1 hop: links from the seed items and links about query-matched entities.
     const linkBudget = { rows: 0 };
     for (const row of this.queryIn<LinkRow>(
-      `${linkSelect} AND subject_id IN (__IDS__)`,
+      `${linkSelect} AND subject_id IN (__IDS__)${linkLimitClause}`,
       seedItems.map((seed) => seed.id),
       [scopeId],
     )) {
       applyLink(row, linkBudget);
     }
     for (const row of this.queryIn<LinkRow>(
-      `${linkSelect} AND entity_id IN (__IDS__)`,
+      `${linkSelect} AND entity_id IN (__IDS__)${linkLimitClause}`,
       matchedEntities.map((entity) => entity.id),
       [scopeId],
     )) {
@@ -9342,13 +9401,29 @@ export class CortexEngine {
       .slice(0, PPR_MAX_EXPAND_ENTITIES);
     if (seedEntityIds.length > 0) {
       const placeholders = seedEntityIds.map(() => "?").join(",");
-      const rows = this.writeGateway.all<RelationRow>(
+      // Wave 5 perf: the legacy `from IN (...) OR to IN (...)` is an unindexed
+      // disjunction — SQLite cannot seek two different composite indexes in one
+      // scan, so it materialized the whole scope's relation table. Two indexed
+      // arms (`idx_relations_scope_from` / `idx_relations_scope_to`), each
+      // bounded by SQL, union to exactly the same rows; the `from|to` dedupe
+      // keeps the result identical. The `rel_auto_*` fast-pass filter is pushed
+      // into SQL so `rel_llm_*` rows never consume an arm's budget.
+      const relationAutoFilter =
+        wave27.wave28?.fastEvidenceOnly === true ? " AND id GLOB 'rel_auto_*'" : "";
+      const forward = this.writeGateway.all<RelationRow>(
         `SELECT id, from_entity_id, to_entity_id, predicate, weight FROM relations
-          WHERE scope_id = ? AND (from_entity_id IN (${placeholders}) OR to_entity_id IN (${placeholders}))`,
-        [scopeId, ...seedEntityIds, ...seedEntityIds],
+          WHERE scope_id = ? AND from_entity_id IN (${placeholders})${relationAutoFilter}
+          LIMIT ${PPR_MAX_EDGES}`,
+        [scopeId, ...seedEntityIds],
+      );
+      const backward = this.writeGateway.all<RelationRow>(
+        `SELECT id, from_entity_id, to_entity_id, predicate, weight FROM relations
+          WHERE scope_id = ? AND to_entity_id IN (${placeholders})${relationAutoFilter}
+          LIMIT ${PPR_MAX_EDGES}`,
+        [scopeId, ...seedEntityIds],
       );
       const relationSeen = new Set<string>();
-      for (const row of rows) {
+      for (const row of [...forward, ...backward]) {
         const key = `${row.from_entity_id}|${row.to_entity_id}`;
         if (relationSeen.has(key)) continue;
         relationSeen.add(key);
@@ -9365,7 +9440,7 @@ export class CortexEngine {
       const hopTwoLinkBudget = { rows: 0 };
       if (grew && nodes.size < PPR_MAX_NODES) {
         for (const row of this.queryIn<LinkRow>(
-          `${linkSelect} AND entity_id IN (__IDS__)`,
+          `${linkSelect} AND entity_id IN (__IDS__)${linkLimitClause}`,
           expandedEntityIds,
           [scopeId],
         )) {
@@ -9409,7 +9484,7 @@ export class CortexEngine {
           if (synonymReached.length > 0 && nodes.size < PPR_MAX_NODES) {
             const synonymLinkBudget = { rows: 0 };
             for (const row of this.queryIn<LinkRow>(
-              `${linkSelect} AND entity_id IN (__IDS__)`,
+              `${linkSelect} AND entity_id IN (__IDS__)${linkLimitClause}`,
               synonymReached,
               [scopeId],
             )) {
@@ -9430,14 +9505,14 @@ export class CortexEngine {
     const itemIds = [...nodes.values()].filter((node) => node.type !== "entity").map((node) => node.id);
     if (beliefItemIds.length > 0) {
       for (const row of this.queryIn<DerivationRow>(
-        "SELECT child_id, parent_type, parent_id, edge_strength, scope_id, created_at FROM derivations WHERE scope_id = ? AND child_id IN (__IDS__)",
+        `SELECT child_id, parent_type, parent_id, edge_strength, scope_id, created_at FROM derivations WHERE scope_id = ? AND child_id IN (__IDS__) LIMIT ${PPR_MAX_EDGES}`,
         beliefItemIds,
         [scopeId],
       )) {
         applyDerivation(row);
       }
       for (const row of this.queryIn<DerivationRow>(
-        "SELECT child_id, parent_type, parent_id, edge_strength, scope_id, created_at FROM derivations WHERE scope_id = ? AND parent_id IN (__IDS__)",
+        `SELECT child_id, parent_type, parent_id, edge_strength, scope_id, created_at FROM derivations WHERE scope_id = ? AND parent_id IN (__IDS__) LIMIT ${PPR_MAX_EDGES}`,
         itemIds,
         [scopeId],
       )) {
@@ -9944,23 +10019,59 @@ export class CortexEngine {
           // each edge is validated against the *live* row (content hash + active
           // status) before it may carry weight.
           const placeholders = gainSeeds.map(() => "?").join(",");
-          const rows = this.writeGateway.all<{
+          // Wave 5 perf: the `src IN (...) OR dst IN (...)` disjunction is
+          // unindexed for the same reason as the relation arm above. Two
+          // indexed arms (`idx_semantic_gain_src` / `idx_semantic_gain_dst`),
+          // each ordered and bounded in SQL, are merged, deduped by
+          // `src|dst` and re-sorted by the documented order, then trimmed to
+          // the same total bound — the answer is byte-identical.
+          type GainRow = {
             src_evidence_id: string;
             dst_evidence_id: string;
             gain: number;
             integrity: string;
             src_content_hash: string;
             dst_content_hash: string;
-          }>(
-            `SELECT src_evidence_id, dst_evidence_id, gain, integrity,
-                    src_content_hash, dst_content_hash
-               FROM semantic_gain_edges
-              WHERE scope_id = ?
-                AND (src_evidence_id IN (${placeholders}) OR dst_evidence_id IN (${placeholders}))
-              ORDER BY gain DESC, src_evidence_id ASC, dst_evidence_id ASC
-              LIMIT ${PPR_MAX_EXPAND_ENTITIES * 4}`,
-            [scopeId, ...gainSeeds, ...gainSeeds],
+          };
+          const gainLimit = PPR_MAX_EXPAND_ENTITIES * 4;
+          const gainColumns = `src_evidence_id, dst_evidence_id, gain, integrity,
+                    src_content_hash, dst_content_hash`;
+          const gainOrder = "ORDER BY gain DESC, src_evidence_id ASC, dst_evidence_id ASC";
+          const gainBySrc = this.writeGateway.all<GainRow>(
+            `SELECT ${gainColumns} FROM semantic_gain_edges
+              WHERE scope_id = ? AND src_evidence_id IN (${placeholders})
+              ${gainOrder} LIMIT ${gainLimit}`,
+            [scopeId, ...gainSeeds],
           );
+          const gainByDst = this.writeGateway.all<GainRow>(
+            `SELECT ${gainColumns} FROM semantic_gain_edges
+              WHERE scope_id = ? AND dst_evidence_id IN (${placeholders})
+              ${gainOrder} LIMIT ${gainLimit}`,
+            [scopeId, ...gainSeeds],
+          );
+          const gainSeen = new Set<string>();
+          const rows = [...gainBySrc, ...gainByDst]
+            .filter((row) => {
+              const key = `${row.src_evidence_id}|${row.dst_evidence_id}`;
+              if (gainSeen.has(key)) return false;
+              gainSeen.add(key);
+              return true;
+            })
+            .sort(
+              (a, b) =>
+                b.gain - a.gain ||
+                (a.src_evidence_id < b.src_evidence_id
+                  ? -1
+                  : a.src_evidence_id > b.src_evidence_id
+                    ? 1
+                    : 0) ||
+                (a.dst_evidence_id < b.dst_evidence_id
+                  ? -1
+                  : a.dst_evidence_id > b.dst_evidence_id
+                    ? 1
+                    : 0),
+            )
+            .slice(0, gainLimit);
           for (const row of rows) {
             const srcRow = evidenceVisible.get(row.src_evidence_id);
             const dstRow = evidenceVisible.get(row.dst_evidence_id);
@@ -11858,22 +11969,47 @@ export class CortexEngine {
     let embedElapsedMs = 0;
     let rerankCacheHits = 0;
 
-    // ---- L0: visibility (memoized lightweight projection) ----
+    // ---- L0: visibility (materialized live maps, memoized projection) ----
     //
     // Doc 21 §1.2: the projection omits `content`, `media_json`,
-    // `metadata_json` and `signature`; the maps are memoized per scope against
-    // the write epoch + watermark and the heavy columns are loaded by PK only
+    // `metadata_json` and `signature`; the heavy columns are loaded by PK only
     // for the items the pass returns.
+    //
+    // Wave 5 perf: the *default live* case (`!includeHistory`, no `asOf*`
+    // window, no `minStanding`) reuses a materialized `id -> row` map built
+    // once per O(1) watermark, so a warm recall does zero row iteration and
+    // zero allocations here. Temporal / history / `minStanding` queries still
+    // build their filtered map from the memoized projection (which itself no
+    // longer pays the full-table `SUM(CASE)` watermark scan).
     const visibilityStartedAt = performance.now();
-    const evidenceVisible = new Map<string, EvidenceRow>();
-    for (const light of this.scopeEvidenceVisibilityRows(scope.id)) {
-      if (!includeHistory && light.status !== "active") continue;
-      if (!includeHistory && light.expired_at !== null) continue;
-      if (!temporalEvidenceOk(light, request.asOfValid, request.asOfRecorded)) continue;
-      evidenceVisible.set(light.id, this.materializeEvidenceVisibilityRow(light));
+    const isDefaultLiveEvidence =
+      !includeHistory && request.asOfValid === undefined && request.asOfRecorded === undefined;
+    let evidenceVisible: Map<string, EvidenceRow>;
+    if (isDefaultLiveEvidence) {
+      // Shared, read-only (only `.get` / `.has` / `.size` / iteration below).
+      evidenceVisible = this.scopeLiveEvidenceMap(scope.id);
+    } else {
+      evidenceVisible = new Map<string, EvidenceRow>();
+      for (const light of this.scopeEvidenceVisibilityRows(scope.id)) {
+        if (!includeHistory && light.status !== "active") continue;
+        if (!includeHistory && light.expired_at !== null) continue;
+        if (!temporalEvidenceOk(light, request.asOfValid, request.asOfRecorded)) continue;
+        evidenceVisible.set(light.id, this.materializeEvidenceVisibilityRow(light));
+      }
     }
-    const beliefsVisible = new Map<string, BeliefRow>();
-    if (!fastEvidenceOnly) {
+    const isDefaultLiveBeliefs =
+      !includeHistory &&
+      request.asOfValid === undefined &&
+      request.asOfRecorded === undefined &&
+      request.minStanding === undefined;
+    let beliefsVisible: Map<string, BeliefRow>;
+    if (fastEvidenceOnly) {
+      beliefsVisible = new Map<string, BeliefRow>();
+    } else if (isDefaultLiveBeliefs) {
+      // Shared, read-only (only `.get` / `.has` / `.size` / iteration below).
+      beliefsVisible = this.scopeLiveBeliefMap(scope.id);
+    } else {
+      beliefsVisible = new Map<string, BeliefRow>();
       // A point-in-time query (`asOfValid` / `asOfRecorded`) is asking about
       // the past, so a *superseded* row must reach the temporal window check:
       // it is precisely the row that held the value at the requested instant,

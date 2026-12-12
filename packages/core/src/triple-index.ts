@@ -101,6 +101,12 @@ const DEFAULT_ENTITY_TOP_K = 12;
 const DEFAULT_ENTITY_MIN_COSINE = 0.45;
 const DEFAULT_SYNONYM_MIN_COSINE = 0.82;
 const DEFAULT_SYNONYM_NEIGHBORS = 4;
+/**
+ * Wave 5 perf: per-arm SQL cap of `loadSynonymNeighbors`. 256 is far above any
+ * real synonym set (the builder keeps at most four neighbours per entity) while
+ * still bounding a pathological hub's fan-out.
+ */
+const DEFAULT_SYNONYM_ARM_LIMIT = 256;
 const DEFAULT_MAX_ENTITIES = 2_000;
 /** Hamming prefilter width (as a fraction of `dim`) for the synonym builder. */
 const SYNONYM_HAMMING_FRACTION = 0.32;
@@ -575,35 +581,55 @@ export function buildEntitySynonymEdges(
 /**
  * Reads the synonym neighbourhood of `entityIds` from `synonym_edges`.
  *
- * The query is indexed on both endpoints and chunked at 200 ids to stay under
- * SQLite's variable limit; an edge that matches several requested ids is
+ * Indexed on both endpoints; an edge that matches several requested ids is
  * returned once. A missing table (unmigrated DB) yields an empty list.
+ *
+ * Wave 5 perf: the legacy `(entity_a IN (…) OR entity_b IN (…))` disjunction
+ * was a full scan of the scope's `synonym_edges` — a hub entity's 50k+ edges
+ * were materialized before the caller's own cap applied. The read is now two
+ * index seeks (`idx_synonym_edges_a` / `idx_synonym_edges_b`), each ordered and
+ * capped at `limitPerArm` (256 by default: generous enough that no real
+ * synonym set truncates, small enough that pathological hub fan-out stays
+ * bounded). The merged result keeps the exact deterministic
+ * `(entity_a, entity_b)` order of the old read.
  */
 export function loadSynonymNeighbors(
   db: DatabaseHandle,
   scopeId: string,
   entityIds: readonly string[],
   minCosine = DEFAULT_SYNONYM_MIN_COSINE,
+  limitPerArm = DEFAULT_SYNONYM_ARM_LIMIT,
 ): SynonymEdgeRecord[] {
   if (typeof scopeId !== "string" || scopeId.length === 0) return [];
   const ids = [...new Set(entityIds.filter((id) => typeof id === "string" && id.length > 0))];
   if (ids.length === 0) return [];
   const cosineFloor = Number.isFinite(minCosine) ? minCosine : DEFAULT_SYNONYM_MIN_COSINE;
+  const perArm =
+    Number.isFinite(limitPerArm) && limitPerArm > 0
+      ? Math.floor(limitPerArm)
+      : DEFAULT_SYNONYM_ARM_LIMIT;
 
   if (!tableExists(db, "synonym_edges")) return [];
+
+  const armSelect = (column: "entity_a" | "entity_b"): string =>
+    `SELECT entity_a, entity_b, cosine FROM synonym_edges
+      WHERE scope_id = ? AND ${column} IN (__IDS__) AND cosine >= ?
+      ORDER BY cosine DESC, entity_a ASC, entity_b ASC
+      LIMIT ?`;
 
   const found = new Map<string, SynonymEdgeRecord>();
   for (let offset = 0; offset < ids.length; offset += IN_CHUNK_SIZE) {
     const batch = ids.slice(offset, offset + IN_CHUNK_SIZE);
     if (batch.length === 0) continue;
     const placeholders = batch.map(() => "?").join(", ");
-    const rows = db
-      .prepare(
-        `SELECT entity_a, entity_b, cosine FROM synonym_edges
-         WHERE scope_id = ? AND cosine >= ?
-           AND (entity_a IN (${placeholders}) OR entity_b IN (${placeholders}))`,
-      )
-      .all<SynonymEdgeDbRow>(scopeId, cosineFloor, ...batch, ...batch);
+    const rows = [
+      ...db
+        .prepare(armSelect("entity_a").replace("__IDS__", placeholders))
+        .all<SynonymEdgeDbRow>(scopeId, ...batch, cosineFloor, perArm),
+      ...db
+        .prepare(armSelect("entity_b").replace("__IDS__", placeholders))
+        .all<SynonymEdgeDbRow>(scopeId, ...batch, cosineFloor, perArm),
+    ];
     for (const row of rows) {
       if (typeof row.entity_a !== "string" || typeof row.entity_b !== "string") continue;
       const key = `${row.entity_a}\u0000${row.entity_b}`;

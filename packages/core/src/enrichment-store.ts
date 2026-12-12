@@ -348,6 +348,13 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
     );
     CREATE INDEX IF NOT EXISTS idx_subject_mentions_scope_entity ON subject_mentions(scope_id, entity_id, mention_class);
     CREATE INDEX IF NOT EXISTS idx_subject_mentions_scope_evidence ON subject_mentions(scope_id, evidence_id, sentence_index);
+    -- Wave 5 (PPR perf): listSubjectMentionsByEntity orders by
+    -- entity_id, sentence_index, start_offset, id. Without the sort columns in
+    -- the index every bounded mention read built a temp B-tree over all of the
+    -- entity's mentions. The trailing mention_class from the old index is kept
+    -- between the seek key and the order columns so a class filter still seeks.
+    CREATE INDEX IF NOT EXISTS idx_subject_mentions_entity_order
+      ON subject_mentions(scope_id, entity_id, mention_class, sentence_index, start_offset, id);
 
     -- Wave 35 (W35-J3): the rare cross-document join-key index. One row per
     -- (evidence, family, normalized key, offset); the content_hash column is
@@ -2655,7 +2662,13 @@ export class EnrichmentStore {
     const limitClause = bounded === undefined ? "" : " LIMIT ?";
     if (bounded !== undefined) params.push(bounded);
     return this.all<SubjectMentionDbRow>(
-      `SELECT * FROM subject_mentions
+      // Wave 5 perf: the deterministic order is `entity_id, sentence_index,
+      // start_offset, id`; without an index carrying those columns SQLite
+      // sorts every mention of every requested entity before applying the
+      // LIMIT. `idx_subject_mentions_entity_order` is the covering seek and is
+      // pinned with `INDEXED BY` so the plan does not depend on whether the
+      // database happens to have `sqlite_stat1` rows yet.
+      `SELECT * FROM subject_mentions INDEXED BY idx_subject_mentions_entity_order
        WHERE ${conditions.join(" AND ")}
        ORDER BY entity_id ASC, sentence_index ASC, start_offset ASC, id ASC${limitClause}`,
       params,

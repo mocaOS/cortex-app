@@ -302,6 +302,17 @@ CREATE TABLE IF NOT EXISTS auto_entity_links (
 );
 CREATE INDEX IF NOT EXISTS idx_auto_ent_name ON auto_entity_links(scope_id, normalized_name);
 CREATE INDEX IF NOT EXISTS idx_auto_ent_owner ON auto_entity_links(scope_id, owner_id);
+-- Wave 5 (PPR perf): the bipartite PPR leg reads "the strongest passages that
+-- mention these names" — WHERE scope_id = ? AND normalized_name IN (...)
+-- ORDER BY weight DESC, owner_id ASC LIMIT n. Without weight in the index
+-- SQLite built a temp B-tree over every row of the name(s), which on a
+-- 60k-evidence scope meant sorting tens of thousands of rows per query. The
+-- covering index serves the declared order directly, and is also the exact
+-- order of the owner-seeded arm below.
+CREATE INDEX IF NOT EXISTS idx_auto_ent_name_weight
+  ON auto_entity_links(scope_id, normalized_name, weight DESC, owner_id ASC);
+CREATE INDEX IF NOT EXISTS idx_auto_ent_owner_weight
+  ON auto_entity_links(scope_id, owner_id, weight DESC, normalized_name ASC);
 
 CREATE TABLE IF NOT EXISTS auto_entity_stats (
   scope_id TEXT NOT NULL,
