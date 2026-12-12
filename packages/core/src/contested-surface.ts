@@ -232,7 +232,10 @@ function isLiveBelief(row: HydratedBeliefRow, scopeId: string): boolean {
  *  2b. Explicit `contradictsBeliefIds` peers, forward and reverse, come from
  *     bounded primary-key seeks; reverse referrers are the partial-index rows
  *     filtered in RAM, so no `metadata_json LIKE` scan ever runs.
- *  2c. The contested subject-entity family reuses the partial-index rows.
+ *  2c. The contested subject-entity family reuses the partial-index rows and
+ *     reads `entity_links` by `(scope_id, subject_id)`, from the bounded
+ *     contested + anchor belief set rather than outward from an anchor entity,
+ *     so a hub entity's link fanout is never traversed.
  *  3. Opponent derivations and candidate evidence states are primary-key /
  *     `idx_derivations_child` seeks, chunked at `SQL_IN_CHUNK`.
  *
@@ -566,40 +569,50 @@ export function findContestedSiblingEvidence(
     }
 
     // Belief-level entity links (`entity_links.subject_type = 'belief'`).
-    const anchorEntityIds = new Set<string>();
-    for (const chunk of chunked(contestedAnchorIds)) {
-      const anchorEntityRows = db
-        .prepare(
-          `SELECT DISTINCT entity_id
-             FROM entity_links
-            WHERE scope_id = ?
-              AND subject_type = 'belief'
-              AND subject_id IN (${placeholders(chunk.length)})`,
-        )
-        .all<{ entity_id: string }>(scopeId, ...chunk);
-      for (const row of anchorEntityRows) anchorEntityIds.add(row.entity_id);
-    }
-    const sortedAnchorEntityIds = [...anchorEntityIds].sort();
-    if (sortedAnchorEntityIds.length > 0) {
-      const beliefsByEntity = new Map<string, Set<string>>();
-      for (const chunk of chunked(sortedAnchorEntityIds)) {
-        const links = db
+    //
+    // Only two link sets can ever matter: the anchor beliefs' own links, which
+    // identify the shared entities, and the `contested` beliefs read in Step 0a,
+    // which are the only rows that can join a family. Reading both in one pass
+    // keyed by `subject_id` yields exactly the rows the entity-keyed fanout
+    // produced *inside* the anchor entity set, while a hub entity linked to
+    // thousands of ordinary beliefs is never traversed. The anchor beliefs are
+    // unioned in explicitly, so an anchor whose `standing` is `contested` still
+    // contributes its own links even when the Step 0a partial-index cap did not
+    // admit it.
+    const contestedAnchorSet = new Set(contestedAnchorIds);
+    const inspectedBeliefIds = [
+      ...new Set([...contestedById.keys(), ...contestedAnchorIds]),
+    ].sort();
+    const beliefEntityLinks: Array<{ belief_id: string; entity_id: string }> = [];
+    for (const chunk of chunked(inspectedBeliefIds)) {
+      beliefEntityLinks.push(
+        ...db
           .prepare(
             `SELECT subject_id AS belief_id, entity_id
                FROM entity_links
               WHERE scope_id = ?
                 AND subject_type = 'belief'
-                AND entity_id IN (${placeholders(chunk.length)})`,
+                AND subject_id IN (${placeholders(chunk.length)})`,
           )
-          .all<{ belief_id: string; entity_id: string }>(scopeId, ...chunk);
-        for (const link of links) {
-          let ids = beliefsByEntity.get(link.entity_id);
-          if (!ids) {
-            ids = new Set<string>();
-            beliefsByEntity.set(link.entity_id, ids);
-          }
-          ids.add(link.belief_id);
+          .all<{ belief_id: string; entity_id: string }>(scopeId, ...chunk),
+      );
+    }
+    const anchorEntityIds = new Set<string>();
+    for (const link of beliefEntityLinks) {
+      if (contestedAnchorSet.has(link.belief_id)) anchorEntityIds.add(link.entity_id);
+    }
+    if (anchorEntityIds.size > 0) {
+      // The exact same rows, re-keyed in RAM: entity -> the beliefs whose links
+      // that entity carries inside the bounded inspected set.
+      const beliefsByEntity = new Map<string, Set<string>>();
+      for (const link of beliefEntityLinks) {
+        if (!anchorEntityIds.has(link.entity_id)) continue;
+        let ids = beliefsByEntity.get(link.entity_id);
+        if (!ids) {
+          ids = new Set<string>();
+          beliefsByEntity.set(link.entity_id, ids);
         }
+        ids.add(link.belief_id);
       }
       for (const linkedBeliefIds of beliefsByEntity.values()) {
         const family = new Set<string>();
