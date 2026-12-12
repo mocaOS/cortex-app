@@ -3772,23 +3772,41 @@ export function deriveCapabilities(ctx: CortexHttpContext): StackCapabilities {
  * Expensive store-wide counters reported by `GET /health`.
  *
  * Load balancers and the systemd watchdog poll this route, so the `COUNT(*)`
- * table walks are memoized per engine behind a short TTL **and** O(1) write
- * watermarks. The counters are cached as two independently invalidated parts,
- * because they move for unrelated reasons:
+ * table walks are memoized per engine behind **exact O(1) write watermarks**
+ * plus one coarse safety net. The counters are cached as two independently
+ * invalidated parts, because they move for unrelated reasons:
  *
  * - **Store counts** (`scopes`, `evidenceCount`, `beliefCount`, `gainEdges`,
- *   `evidenceLinks`, `subjectMentions`, `claimFacets`) are invalidated only by
- *   `PRAGMA data_version`, `MAX(seq)` on `audit_log` and `COUNT(*)` on the tiny
- *   `scopes` table — the writes that can actually change them.
- * - **Abstentions** (`abstentions`) is invalidated only by `PRAGMA
- *   data_version` and `MAX(rowid)` on `traversal_traces`, and its refresh reads
- *   nothing but that single indexed scalar. A recall that records a trace must
- *   never force a ~37 MB recount of `evidence`, `beliefs`, `subject_mentions`,
- *   `semantic_gain_edges`, `evidence_links`, `claim_facets` or `scopes`.
+ *   `evidenceLinks`, `subjectMentions`, `claimFacets`) are invalidated by the
+ *   complete write epoch: `PRAGMA data_version` (any other connection's
+ *   commit), `MAX(seq)` on `audit_log` (every WriteGateway write, forget or
+ *   retraction), `COUNT(*)` on the tiny `scopes` table, and one `MAX(rowid)`
+ *   rightmost-leaf seek per enrichment table (`semantic_gain_edges`,
+ *   `evidence_links`, `subject_mentions`, `claim_facets`, `enrichment_state`)
+ *   so same-connection enrichment inserts — which write no audit row — are
+ *   still counted on the very next probe.
+ * - **Abstentions** (`abstentions`) is invalidated by `PRAGMA data_version`,
+ *   `MAX(seq)` on `audit_log` and `MAX(rowid)` on `traversal_traces`. Both
+ *   `forget()` and `supersede()` scrub the traces that touched a retracted
+ *   evidence id through `scrubEvidenceProvenance` (and a
+ *   `rebuildFromEvidence` drops the whole scope's traces through
+ *   `clearAdditiveIndices`), while both always append to `audit_log`, so the
+ *   audit watermark closes that delete edge case; a plain recall that only
+ *   records a trace moves just `traceMaxRowid`. Its refresh reads nothing but
+ *   that single indexed scalar.
  *
- * All watermark reads are rightmost-leaf / small-table seeks (< 0.05 ms), so a
- * cached answer costs microseconds while any relevant write moves its own
- * watermark and the next probe of that part is exact.
+ * The watermarks are exact for every append, trailing delete, audited write and
+ * external commit, so an idle database never pays the ~39 MB periodic recount:
+ * at 5 s or 60 s — 12× the retired TTL — `/health` runs zero table walks. The
+ * only blind spot is a *mid-table shrink without an audit row* (a same-
+ * connection `upsertSubjectMentions(scope, oldEvidenceId, [], now)` style
+ * delete of non-trailing rows leaves `MAX(rowid)` unchanged);
+ * {@link HEALTH_COUNTS_SAFETY_TTL_MS} bounds that rare case at 5 minutes
+ * instead of the old 5 seconds.
+ *
+ * All watermark reads are rightmost-leaf / small-table seeks (< 0.05 ms, zero
+ * table walks), so a cached answer costs microseconds while any relevant write
+ * moves its own watermark and the next probe of that part is exact.
  */
 interface StoreHealthCounts {
   scopes: number;
@@ -3804,29 +3822,35 @@ interface HealthCounts extends StoreHealthCounts {
   abstentions: number;
 }
 
-/** Writes that can move the store-wide table counts. */
+/** Complete O(1) write epoch for the store-wide table counts. */
 interface StoreHealthWatermark {
   dataVersion: number;
   auditMaxSeq: number;
   scopeCount: number;
+  gainMaxRowid: number;
+  linkMaxRowid: number;
+  mentionMaxRowid: number;
+  facetMaxRowid: number;
+  enrichmentMaxRowid: number;
 }
 
-/** Writes that can move the abstention count. */
+/** Complete O(1) write epoch for the abstention count. */
 interface TraceHealthWatermark {
   dataVersion: number;
+  auditMaxSeq: number;
   traceMaxRowid: number;
 }
 
 interface CachedStoreCounts {
   watermark: StoreHealthWatermark;
   counts: StoreHealthCounts;
+  /** Anchors {@link HEALTH_COUNTS_SAFETY_TTL_MS}, not a cache lifetime. */
   cachedAt: number;
 }
 
 interface CachedTraceCounts {
   watermark: TraceHealthWatermark;
   abstentions: number;
-  cachedAt: number;
 }
 
 /** Two independent cache entries per engine — never one shared watermark. */
@@ -3835,12 +3859,33 @@ interface CachedHealthCounts {
   trace: CachedTraceCounts;
 }
 
-const HEALTH_COUNTS_TTL_MS = 5_000;
+/**
+ * Coarse safety net for the store counts only — 60× longer than the retired 5 s
+ * cache window, so an idle daemon still never recounts on a poll interval.
+ *
+ * Watermarks already cover every append, trailing delete, audited write and
+ * external commit immediately. What they cannot see is a same-connection
+ * *mid-table* shrink that writes no audit row: deleting a non-trailing row
+ * leaves `MAX(rowid)` untouched. This bound caps how long such a rare stale
+ * count can survive — at most 12 recounts/hour instead of 720.
+ */
+const HEALTH_COUNTS_SAFETY_TTL_MS = 300_000;
 
 const SQL_DATA_VERSION = "PRAGMA data_version";
 const SQL_AUDIT_MAX_SEQ = "SELECT COALESCE(MAX(seq), 0) AS n FROM audit_log";
 const SQL_SCOPE_COUNT = "SELECT COUNT(*) AS n FROM scopes";
 const SQL_TRACE_MAX_ROWID = "SELECT COALESCE(MAX(rowid), 0) AS n FROM traversal_traces";
+/**
+ * One rightmost-leaf seek per enrichment table. These rows are written by the
+ * enrichment pipeline on the same connection and may append without touching
+ * `audit_log`, so each table carries its own O(1) rowid watermark; a database
+ * created before the table exists answers `0` through {@link healthScalar}.
+ */
+const SQL_GAIN_MAX_ROWID = "SELECT COALESCE(MAX(rowid), 0) AS n FROM semantic_gain_edges";
+const SQL_LINK_MAX_ROWID = "SELECT COALESCE(MAX(rowid), 0) AS n FROM evidence_links";
+const SQL_MENTION_MAX_ROWID = "SELECT COALESCE(MAX(rowid), 0) AS n FROM subject_mentions";
+const SQL_FACET_MAX_ROWID = "SELECT COALESCE(MAX(rowid), 0) AS n FROM claim_facets";
+const SQL_ENRICHMENT_MAX_ROWID = "SELECT COALESCE(MAX(rowid), 0) AS n FROM enrichment_state";
 /** Indexed column when the schema has it (fast index scan). */
 const SQL_ABSTENTIONS_INDEXED =
   "SELECT COUNT(*) AS n FROM traversal_traces WHERE beyond_reachability = 1";
@@ -3867,20 +3912,38 @@ function healthScalar(engine: CortexEngine, sql: string): number {
 }
 
 /** O(1) write epoch for the store-wide table counts. */
-function storeHealthWatermark(engine: CortexEngine, dataVersion: number): StoreHealthWatermark {
+function storeHealthWatermark(
+  engine: CortexEngine,
+  dataVersion: number,
+  auditMaxSeq: number,
+): StoreHealthWatermark {
   return {
     // Bumped by any OTHER connection's commit; own writes are covered by the
-    // audit-log rightmost-leaf seek and the tiny `scopes` count below.
+    // audit-log rightmost-leaf seek and the per-table rowid seeks below.
     dataVersion,
-    auditMaxSeq: healthScalar(engine, SQL_AUDIT_MAX_SEQ),
+    auditMaxSeq,
     scopeCount: healthScalar(engine, SQL_SCOPE_COUNT),
+    gainMaxRowid: healthScalar(engine, SQL_GAIN_MAX_ROWID),
+    linkMaxRowid: healthScalar(engine, SQL_LINK_MAX_ROWID),
+    mentionMaxRowid: healthScalar(engine, SQL_MENTION_MAX_ROWID),
+    facetMaxRowid: healthScalar(engine, SQL_FACET_MAX_ROWID),
+    enrichmentMaxRowid: healthScalar(engine, SQL_ENRICHMENT_MAX_ROWID),
   };
 }
 
 /** O(1) write epoch for the abstention count alone. */
-function traceHealthWatermark(engine: CortexEngine, dataVersion: number): TraceHealthWatermark {
+function traceHealthWatermark(
+  engine: CortexEngine,
+  dataVersion: number,
+  auditMaxSeq: number,
+): TraceHealthWatermark {
   return {
     dataVersion,
+    // `forget()` / `supersede()` scrub the traces that touched a retracted
+    // evidence id via `scrubEvidenceProvenance` while always appending to
+    // `audit_log`; the seq seek is already read once per probe and only ever
+    // costs one indexed scalar, never a store recount.
+    auditMaxSeq,
     traceMaxRowid: healthScalar(engine, SQL_TRACE_MAX_ROWID),
   };
 }
@@ -3948,55 +4011,60 @@ function computeAbstentions(engine: CortexEngine): number {
   }
 }
 
-/** Memoized counts, or a fresh exact read of only the parts that moved / lapsed. */
+/** Memoized counts, or a fresh exact read of only the part that moved. */
 function healthCounts(engine: CortexEngine): HealthCounts {
   const now = Date.now();
   const cached = HEALTH_COUNTS_CACHE.get(engine);
-  // Read the shared epoch once; each part keeps its own watermark on top of it.
-  // Watermarks are always sampled BEFORE their counts, so a write racing this
-  // read can only cause a redundant refresh, never a stale answer.
+  // Sample the shared epoch once; each part keeps its own watermark on top of
+  // it. Watermarks are always sampled BEFORE their counts, so a write racing
+  // this read can only cause a redundant refresh, never a stale answer.
   const dataVersion = healthScalar(engine, SQL_DATA_VERSION);
+  const auditMaxSeq = healthScalar(engine, SQL_AUDIT_MAX_SEQ);
 
-  // --- store-wide counts: invalidated by data_version / audit_log / scopes ---
-  const storeWatermark = storeHealthWatermark(engine, dataVersion);
+  // --- store-wide counts: complete write epoch of every counted table ---
+  const storeWatermark = storeHealthWatermark(engine, dataVersion, auditMaxSeq);
   let store: StoreHealthCounts;
   let storeCachedAt: number;
   const cachedStore = cached?.store;
   if (
     cachedStore !== undefined &&
-    now - cachedStore.cachedAt < HEALTH_COUNTS_TTL_MS &&
+    // Safety net only: an idle DB stays O(1) for 60× the retired 5 s window;
+    // this bounds a rare non-audited mid-table shrink that no watermark sees.
+    now - cachedStore.cachedAt < HEALTH_COUNTS_SAFETY_TTL_MS &&
     cachedStore.watermark.dataVersion === storeWatermark.dataVersion &&
     cachedStore.watermark.auditMaxSeq === storeWatermark.auditMaxSeq &&
-    cachedStore.watermark.scopeCount === storeWatermark.scopeCount
+    cachedStore.watermark.scopeCount === storeWatermark.scopeCount &&
+    cachedStore.watermark.gainMaxRowid === storeWatermark.gainMaxRowid &&
+    cachedStore.watermark.linkMaxRowid === storeWatermark.linkMaxRowid &&
+    cachedStore.watermark.mentionMaxRowid === storeWatermark.mentionMaxRowid &&
+    cachedStore.watermark.facetMaxRowid === storeWatermark.facetMaxRowid &&
+    cachedStore.watermark.enrichmentMaxRowid === storeWatermark.enrichmentMaxRowid
   ) {
     store = cachedStore.counts;
-    storeCachedAt = cachedStore.cachedAt; // keep the TTL window anchored at the refresh
+    storeCachedAt = cachedStore.cachedAt; // anchor the safety net at the refresh
   } else {
     store = computeStoreHealthCounts(engine);
     storeCachedAt = now;
   }
 
-  // --- abstentions: invalidated by data_version / traversal_traces rowid only ---
-  const traceWatermark = traceHealthWatermark(engine, dataVersion);
+  // --- abstentions: data_version / audit_log / traversal_traces rowid only ---
+  const traceWatermark = traceHealthWatermark(engine, dataVersion, auditMaxSeq);
   let abstentions: number;
-  let traceCachedAt: number;
   const cachedTrace = cached?.trace;
   if (
     cachedTrace !== undefined &&
-    now - cachedTrace.cachedAt < HEALTH_COUNTS_TTL_MS &&
     cachedTrace.watermark.dataVersion === traceWatermark.dataVersion &&
+    cachedTrace.watermark.auditMaxSeq === traceWatermark.auditMaxSeq &&
     cachedTrace.watermark.traceMaxRowid === traceWatermark.traceMaxRowid
   ) {
     abstentions = cachedTrace.abstentions;
-    traceCachedAt = cachedTrace.cachedAt;
   } else {
     abstentions = computeAbstentions(engine);
-    traceCachedAt = now;
   }
 
   HEALTH_COUNTS_CACHE.set(engine, {
     store: { watermark: storeWatermark, counts: store, cachedAt: storeCachedAt },
-    trace: { watermark: traceWatermark, abstentions, cachedAt: traceCachedAt },
+    trace: { watermark: traceWatermark, abstentions },
   });
   return { ...store, abstentions };
 }
