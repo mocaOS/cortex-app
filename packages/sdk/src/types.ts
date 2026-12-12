@@ -915,6 +915,10 @@ export interface EnrichProgress {
   beliefsAsserted: number;
   aliasesMerged: number;
   communitiesSummarized: number;
+  /** Community summaries reused from the previous run (delta enrichment). */
+  communitySummariesReused?: number;
+  /** Community summaries newly generated during this run (delta enrichment). */
+  communitySummariesGenerated?: number;
   inputTokens: number;
   outputTokens: number;
   elapsedMs: number;

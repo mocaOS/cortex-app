@@ -1655,6 +1655,40 @@ function workOrderView(order: WorkOrder): Record<string, unknown> {
   };
 }
 
+/**
+ * Defence in depth for by-id work-order actions.
+ *
+ * `scopeOf` authorizes the *requested* scope, but a work-order id is global.
+ * A concrete `scope_id` must therefore match the order's own scope, and a
+ * caller with an allowlist may only reach orders inside it — so a decoy
+ * `scope_id` on `get`/`claim`/`release`/`submit` cannot read or mutate another
+ * scope's order. Omitting `scope_id` keeps the historical default-scope
+ * behaviour, minus anything outside the caller's allowlist.
+ */
+function assertWorkOrderScope(
+  ctx: ToolContext,
+  order: WorkOrder,
+  scopeId: string,
+  args: Args,
+): void {
+  const concreteScope = typeof args.scope_id === "string" && args.scope_id.length > 0;
+  const allowed =
+    concreteScope ? order.scopeId === scopeId : callerAllowsScope(ctx, order.scopeId);
+  if (allowed) return;
+  throw new ToolError(
+    "scope_violation",
+    `work order ${order.id} belongs to scope ${order.scopeId}, not ${scopeId}`,
+    {
+      details: {
+        work_order_id: order.id,
+        scope_id: order.scopeId,
+        requested_scope_id: scopeId,
+        ...(ctx.allowedScopes === undefined ? {} : { allowed_scopes: [...ctx.allowedScopes] }),
+      },
+    },
+  );
+}
+
 function work(ctx: ToolContext, args: Args): ToolOutcome {
   const scopeId = scopeOf(ctx, args);
   const replayed = findReplay(ctx, "cortex_work", scopeId, args);
@@ -1706,6 +1740,7 @@ function workAction(ctx: ToolContext, args: Args, scopeId: string): ToolOutcome 
   if (action === "get") {
     const order = ctx.engine.getWorkOrder(requireString(args, "id"));
     if (!order) throw new ToolError("not_found", "work order not found");
+    assertWorkOrderScope(ctx, order, scopeId, args);
     return {
       structuredContent: { work_orders: [workOrderView(order)], claimed: null, submission: null },
     };
@@ -1713,11 +1748,11 @@ function workAction(ctx: ToolContext, args: Args, scopeId: string): ToolOutcome 
 
   if (action === "claim") {
     const seconds = (args.lease_seconds as number | undefined) ?? 900;
-    const order = ctx.engine.claimWorkOrder(
-      requireString(args, "id"),
-      ctx.signer,
-      Math.max(30, seconds) * 1000,
-    );
+    const id = requireString(args, "id");
+    const existing = ctx.engine.getWorkOrder(id);
+    if (!existing) throw new ToolError("not_found", "work order not found");
+    assertWorkOrderScope(ctx, existing, scopeId, args);
+    const order = ctx.engine.claimWorkOrder(id, ctx.signer, Math.max(30, seconds) * 1000);
     return {
       structuredContent: {
         work_orders: [workOrderView(order)],
@@ -1735,6 +1770,7 @@ function workAction(ctx: ToolContext, args: Args, scopeId: string): ToolOutcome 
     const id = requireString(args, "id");
     const order = ctx.engine.getWorkOrder(id);
     if (!order) throw new ToolError("not_found", "work order not found");
+    assertWorkOrderScope(ctx, order, scopeId, args);
     if (order.leaseOwner && order.leaseOwner !== ctx.signer.principalId) {
       throw new ToolError("lease_expired", "only the lease owner may release", {
         details: { lease_owner: order.leaseOwner },
@@ -1753,6 +1789,9 @@ function workAction(ctx: ToolContext, args: Args, scopeId: string): ToolOutcome 
 
   const id = requireString(args, "id");
   const result = (args.result as Record<string, unknown> | undefined) ?? {};
+  const existing = ctx.engine.getWorkOrder(id);
+  if (!existing) throw new ToolError("not_found", "work order not found");
+  assertWorkOrderScope(ctx, existing, scopeId, args);
   const order = ctx.engine.submitWorkOrder(id, ctx.signer, result);
   const beliefIds = Array.isArray(result.belief_ids) ? (result.belief_ids as string[]) : [];
   return {

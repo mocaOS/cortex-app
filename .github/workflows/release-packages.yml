@@ -439,10 +439,10 @@ jobs:
 
             | Tier | 5-Core | All-Suite | Multi-Hop & Synthesis | Query p50 |
             | :--- | ---: | ---: | ---: | ---: |
-            | **Tier A** (Zero keys) | 72.62 | 67.53 | 62.04 | 65.5 ms |
-            | **Tier B** (+ GPU reranker) | 76.59 | 70.26 | 62.14 | 863.4 ms |
-            | **Tier C** (+ 2048-d embeddings) | 89.65 | 81.07 | 67.01 (`1.000×`) | 634.2 ms |
-            | **Tier D** (+ Parallel LLM graph) | **93.86** | **88.16** | **79.84 (`1.191×`)** | 449.4 ms fast / 1352.7 ms all |
+            | **Tier A** (Zero keys) | 72.71 | 67.59 | 62.05 | 42.9 ms |
+            | **Tier B** (+ GPU reranker) | 75.79 | 69.97 | 62.71 | 782.3 ms |
+            | **Tier C** (+ 2048-d embeddings) | 89.61 | 81.37 | 67.84 (`1.000×`) | 597.4 ms |
+            | **Tier D** (+ Parallel LLM graph) | **93.39** | **88.35** | **80.85 (`1.192×`)** | 399.4 ms fast / 1231.7 ms all |
 
             Full [methodology and per-suite tables](https://github.com/mocaOS/cortex-app#one-agent-its-own-stack-tier-a-to-d) · [v1 vs v2](https://docs.cortex.eco/v1-vs-v2) · [docs.cortex.eco](https://docs.cortex.eco)
 
