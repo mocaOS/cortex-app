@@ -116,6 +116,24 @@
  *  - **P0 telemetry.** `cachedInputTokens` (prefix-cache) and `phaseWallMs`
  *    (per-phase wall clock) are forwarded into the ladder receipt.
  *
+ * Wave 36 (E-12) wiring (delta-only community summaries, zero new env vars):
+ *  - **Community fingerprint.** Every generated `kind: "community"` belief
+ *    carries `metadata.communityId` and `metadata.communityFingerprint`, a
+ *    canonical `sha256` over the cluster level, its sorted member entity ids,
+ *    the sorted `id:content_hash` of its LIVE I11-eligible evidence, the sorted
+ *    `id:payload_hash` of the live non-community beliefs derived from that
+ *    evidence and the digest prompt hash.
+ *  - **Fingerprint reuse.** A `mode: "full"` run reuses the stored digest at
+ *    zero LLM calls when a live community belief carries the exact fingerprint
+ *    *and* every one of its `derived_from` parents is still active. A
+ *    `forget()` in another cluster no longer forces a scope-wide refresh.
+ *    `communitySummariesReused` / `communitySummariesGenerated` report both
+ *    outcomes; `communitiesSummarized` keeps its Wave 34 meaning.
+ *  - **Prompt-aware extraction cache.** `enrichment_state.prompt_hash` records
+ *    the extraction prompt each chunk was enriched with; with
+ *    `recomputeOnOntologyChange` a changed prompt re-opens exactly those
+ *    chunks, and `forget()` still scrubs the row so nothing is resurrected.
+ *
  * The worker owns no schema of its own: `ensureGraphEnrichmentSchema()` is
  * idempotent and compatible with `EnrichmentStore` (`packages/core`).
  */
@@ -129,6 +147,7 @@ import {
   buildHybridSemanticGain,
   buildSemanticGainPrompt,
   buildSurfaceResolutionIndex,
+  canonicalize,
   DETERMINISTIC_SEMANTIC_GAIN_MODEL_ID,
   type HybridSemanticGainItem,
   bytesToFloat32,
@@ -237,6 +256,21 @@ export interface GraphEnrichmentProgress {
   beliefsAsserted: number;
   aliasesMerged: number;
   communitiesSummarized: number;
+  /**
+   * Wave 36 (E-12) — community digests this run reused at **zero LLM calls**
+   * because a live `kind: "community"` belief carried the exact
+   * `metadata.communityFingerprint` of the cluster and every one of its
+   * `derived_from` parents was still active. A re-ingest with no graph change
+   * reports `communitySummariesReused === communitySummariesGenerated` of the
+   * run that wrote the digests and spends nothing.
+   */
+  communitySummariesReused: number;
+  /**
+   * Wave 36 (E-12) — community digests this run actually produced (an LLM call
+   * or the deterministic template). Superseding an outdated digest counts
+   * here, never in {@link communitySummariesReused}.
+   */
+  communitySummariesGenerated: number;
   /** Wave 28 SG²RAG gain edges written by this run (0 on a fully cached run). */
   semanticGainEdgesUpserted: number;
   /** Wave 31: deterministic identity/LSH auto-merges performed in phase 2. */
@@ -421,6 +455,16 @@ export interface GraphEnrichmentOptions {
    */
   deterministicValueClaims?: boolean;
   /**
+   * Wave 36 (E-12): re-extract a chunk when the run's extraction prompt (the
+   * compact Tier D prompt plus the active scope ontology block) differs from
+   * the one its `enrichment_state` row was written with. Default `false`, so a
+   * scope ontology added *after* an ingest does not silently re-spend the
+   * extraction budget; set it to `true` when a new ontology must be applied to
+   * the stored corpus. Unchanged chunks stay cached, and a community whose
+   * membership and evidence did not change still reuses its digest.
+   */
+  recomputeOnOntologyChange?: boolean;
+  /**
    * Wave 36 (L6): communities summarized per LLM call (default 4, clamped
    * 1..8). A missing community in a batch answer falls back to its own call,
    * so a smaller batch never loses a digest.
@@ -490,6 +534,14 @@ const MAX_COMMUNITY_GROUNDING_ROWS = 4_000;
 const MAX_COMMUNITY_GROUNDING_RELATION_ROWS = 4_000;
 /** Wave 36: member claim contents a template digest may state (bounded). */
 const MAX_COMMUNITY_GROUNDING_CLAIMS = 24;
+/**
+ * Wave 36 (E-12): live beliefs whose `payload_hash` feeds a community
+ * fingerprint (a bounded, deterministic slice — a 68k-chunk scope cannot turn
+ * one fingerprint into a full belief scan).
+ */
+const MAX_COMMUNITY_SUPPORTING_BELIEFS = 2_000;
+/** Entity ids per fingerprint read (`IN (...)` below SQLite's parameter cap). */
+const MAX_COMMUNITY_FINGERPRINT_ENTITY_IDS = 400;
 /** Curated entities loaded once per run for the deterministic coref pass. */
 const MAX_COREF_ENTITIES = 2_000;
 /**
@@ -954,6 +1006,13 @@ export function ensureGraphEnrichmentSchema(db: DatabaseHandle): void {
   if (!stateColumns.has("status")) {
     db.exec(`ALTER TABLE enrichment_state ADD COLUMN status TEXT NOT NULL DEFAULT 'enriched'`);
   }
+  // Wave 36 (E-12): the digest of the extraction prompt a row was written
+  // under. Additive and nullable — a legacy row reads as "unknown prompt", and
+  // only a run that opts into `recomputeOnOntologyChange` treats that as a
+  // reason to re-extract.
+  if (!stateColumns.has("prompt_hash")) {
+    db.exec(`ALTER TABLE enrichment_state ADD COLUMN prompt_hash TEXT`);
+  }
   // Strictly after the column exists: a pre-33B database has no `status` yet,
   // so creating this index in the block above would abort the whole migration
   // with `no such column: status`.
@@ -1029,6 +1088,70 @@ export function extractionOutputTokenBudget(chunkCount: number, contentChars?: n
   );
   return Math.min(EXTRACTION_OUTPUT_TOKEN_CEILING, Math.max(chunkBased, contentBased));
 }
+
+/**
+ * Wave 36 (E-12) — the version tag of the community fingerprint shape.
+ *
+ * Bumping it changes every fingerprint, so an incompatible future shape forces
+ * one clean regeneration instead of silently reusing a digest computed from a
+ * different input set.
+ */
+export const COMMUNITY_FINGERPRINT_VERSION = "cortex/community-fingerprint@1";
+
+/**
+ * Wave 36 (E-12) — the deterministic identity of one community's inputs.
+ *
+ * A community digest is only reusable while the *evidence and membership* that
+ * produced it are unchanged. This fingerprint captures exactly that:
+ *
+ *  - `level` — the detection level ("community");
+ *  - `memberEntityIds` — sorted curated entity ids of the detected cluster;
+ *  - `supportingEvidenceHashes` — sorted `id:contentSha256` of every LIVE,
+ *    I11-eligible member chunk (a retracted or untrusted chunk is absent, so a
+ *    `forget()` changes the fingerprint);
+ *  - `supportingBeliefHashes` — sorted `id:payloadHash` of the live, non
+ *    community beliefs derived from those chunks (an edited claim belief
+ *    changes it);
+ *  - `promptHash` — the digest prompt identity, so a prompt version change
+ *    regenerates every digest rather than reusing prose written for another
+ *    prompt.
+ *
+ * The input is canonicalized (sorted keys) before hashing, so the fingerprint
+ * is stable across process restarts and row insertion order.
+ */
+export function communityFingerprint(input: {
+  level: string;
+  memberEntityIds: readonly string[];
+  supportingEvidence: ReadonlyArray<{ id: string; contentSha256: string }>;
+  supportingBeliefs: ReadonlyArray<{ id: string; payloadHash: string }>;
+  promptHash: string;
+}): string {
+  const unique = (values: readonly string[]): string[] => [...new Set(values)].sort();
+  const evidence = unique(
+    input.supportingEvidence.map((entry) => `${entry.id}:${entry.contentSha256}`),
+  );
+  const beliefs = unique(
+    input.supportingBeliefs.map((entry) => `${entry.id}:${entry.payloadHash}`),
+  );
+  return sha256Hex(
+    canonicalize({
+      version: COMMUNITY_FINGERPRINT_VERSION,
+      level: input.level,
+      memberEntityIds: unique(input.memberEntityIds),
+      supportingEvidenceHashes: evidence,
+      supportingBeliefHashes: beliefs,
+      promptHash: input.promptHash,
+    }),
+  );
+}
+
+/** The prompt identity a community fingerprint is bound to. */
+export const COMMUNITY_FINGERPRINT_PROMPT_HASH = sha256Hex(
+  canonicalize({
+    version: COMMUNITY_FINGERPRINT_VERSION,
+    system: COMMUNITY_SUMMARY_SYSTEM_PROMPT,
+  }),
+);
 
 /** The closing brackets of `stack`, innermost first. */
 function closingBracketsFor(stack: readonly string[]): string {
@@ -1817,6 +1940,12 @@ interface CommunityDigestTask {
   /** I11-filtered member claim contents (template input, never a model hint). */
   claims: string[];
   hub: string;
+  /**
+   * Wave 36 (E-12): the deterministic identity of the inputs this digest is
+   * generated from, stamped onto the `kind: "community"` belief's metadata so
+   * a later run can reuse it byte-for-byte at zero LLM calls.
+   */
+  fingerprint: string;
 }
 
 interface WindowTotals {
@@ -1950,6 +2079,7 @@ export class GraphEnrichmentWorker {
   private readonly claimAlgebra: boolean;
   private readonly joinKeys: boolean;
   private readonly deterministicValueClaims: boolean;
+  private readonly recomputeOnOntologyChange: boolean;
   private readonly communitiesPerCall: number;
   private readonly onProgress?: (progress: GraphEnrichmentProgress) => void;
   private readonly signal?: AbortSignal;
@@ -1985,6 +2115,12 @@ export class GraphEnrichmentWorker {
   };
   /** Wave 31: ontology active for this run (options first, then the scope). */
   private activeOntology?: ScopeOntology;
+  /**
+   * Wave 36 (E-12): digest of the extraction prompt this run uses, so an
+   * `enrichment_state` row written under a different prompt can be detected
+   * when `recomputeOnOntologyChange` is set.
+   */
+  private extractionPromptHashCache?: string;
 
   constructor(options: GraphEnrichmentOptions) {
     if (!options || !options.engine) throw new Error("GraphEnrichmentWorker: engine is required");
@@ -2060,6 +2196,7 @@ export class GraphEnrichmentWorker {
     // Wave 36: the deterministic value-claim pre-pass is on by default and
     // never lists a model call; a caller may still opt out.
     this.deterministicValueClaims = options.deterministicValueClaims !== false;
+    this.recomputeOnOntologyChange = options.recomputeOnOntologyChange === true;
     this.communitiesPerCall = clamp(options.communitiesPerCall, 1, 8, COMMUNITY_BATCH_SIZE);
     this.onProgress = options.onProgress;
     this.signal = options.signal;
@@ -2079,6 +2216,8 @@ export class GraphEnrichmentWorker {
       beliefsAsserted: 0,
       aliasesMerged: 0,
       communitiesSummarized: 0,
+      communitySummariesReused: 0,
+      communitySummariesGenerated: 0,
       semanticGainEdgesUpserted: 0,
       phaseCalls: {
         extract: 0,
@@ -2159,6 +2298,7 @@ export class GraphEnrichmentWorker {
     this.windowTotals = new Map();
     this.windowFailures = new Set();
     this.activeOntology = this.resolveActiveOntology();
+    this.extractionPromptHashCache = undefined;
     ensureGraphEnrichmentSchema(this.engine.db);
     this.emit();
 
@@ -2295,6 +2435,24 @@ export class GraphEnrichmentWorker {
     }
   }
 
+  /**
+   * Wave 36 (E-12) — identity of the extraction prompt this run sends.
+   *
+   * Covers the compact Tier D system prompt (with the active ontology block)
+   * and the wire-encoding choice, because both change the answer shape a chunk
+   * was enriched with. Cached per run: one `sha256` for thousands of chunks.
+   */
+  private extractionPromptHash(): string {
+    if (this.extractionPromptHashCache !== undefined) return this.extractionPromptHashCache;
+    this.extractionPromptHashCache = sha256Hex(
+      canonicalize({
+        system: this.extractSystemPrompt(),
+        wireEncoding: this.wireEncoding,
+      }),
+    );
+    return this.extractionPromptHashCache;
+  }
+
   /* ------------------------------------------------------- phase 1: extract */
 
   private async extractPhase(): Promise<void> {
@@ -2302,6 +2460,13 @@ export class GraphEnrichmentWorker {
     const all = this.engine.listEvidence(this.scopeId);
     const states = this.enrichmentState();
     const targeted = this.targetedEvidenceIds();
+    /**
+     * Wave 36 (E-12): when the caller asks for ontology-aware recomputation,
+     * a chunk whose stored prompt hash differs from this run's is a candidate
+     * again; otherwise the content-hash short-circuit is byte-identical to
+     * every earlier wave.
+     */
+    const promptHash = this.recomputeOnOntologyChange ? this.extractionPromptHash() : undefined;
     const candidates: EvidenceRecord[] = [];
     /** Stubs to stamp `skipped_low_signal`, written in one micro-transaction below. */
     const lowSignalStamps: EvidenceRecord[] = [];
@@ -2350,9 +2515,15 @@ export class GraphEnrichmentWorker {
         continue;
       }
       if (recorded !== undefined && recorded.contentHash === evidence.contentHash) {
-        skipped += 1;
-        skippedAlreadyEnriched += 1;
-        continue;
+        // A prompt/ontology change only re-opens a chunk when the caller opted
+        // in; a row written under an unknown prompt (a legacy row) counts as
+        // changed so the new prompt is applied exactly once.
+        const promptUnchanged = promptHash === undefined || recorded.promptHash === promptHash;
+        if (promptUnchanged) {
+          skipped += 1;
+          skippedAlreadyEnriched += 1;
+          continue;
+        }
       }
       candidates.push(evidence);
     }
@@ -2406,12 +2577,16 @@ export class GraphEnrichmentWorker {
     this.emit();
   }
 
-  private enrichmentState(): Map<string, { contentHash: string; status: string }> {
+  private enrichmentState(): Map<string, { contentHash: string; status: string; promptHash: string | null }> {
     const rows = this.engine.db
-      .prepare("SELECT evidence_id, content_hash, COALESCE(status, 'enriched') AS status FROM enrichment_state WHERE scope_id = ?")
-      .all<{ evidence_id: string; content_hash: string; status: string }>(this.scopeId);
+      .prepare("SELECT evidence_id, content_hash, COALESCE(status, 'enriched') AS status, prompt_hash FROM enrichment_state WHERE scope_id = ?")
+      .all<{ evidence_id: string; content_hash: string; status: string; prompt_hash: string | null }>(this.scopeId);
     return new Map(
-      rows.map((row) => [row.evidence_id, { contentHash: row.content_hash, status: row.status }]),
+      rows.map((row) => [row.evidence_id, {
+        contentHash: row.content_hash,
+        status: row.status,
+        promptHash: row.prompt_hash,
+      }]),
     );
   }
 
@@ -4504,8 +4679,8 @@ export class GraphEnrichmentWorker {
       .prepare(
         `INSERT INTO enrichment_state
          (evidence_id, scope_id, content_hash, model_id, status, entities_extracted,
-          relations_extracted, beliefs_extracted, enriched_at)
-         VALUES (?, ?, ?, ?, 'enriched', ?, ?, ?, ?)
+          relations_extracted, beliefs_extracted, enriched_at, prompt_hash)
+         VALUES (?, ?, ?, ?, 'enriched', ?, ?, ?, ?, ?)
          ON CONFLICT(evidence_id) DO UPDATE SET
            scope_id = excluded.scope_id,
            content_hash = excluded.content_hash,
@@ -4514,7 +4689,8 @@ export class GraphEnrichmentWorker {
            entities_extracted = excluded.entities_extracted,
            relations_extracted = excluded.relations_extracted,
            beliefs_extracted = excluded.beliefs_extracted,
-           enriched_at = excluded.enriched_at`,
+           enriched_at = excluded.enriched_at,
+           prompt_hash = excluded.prompt_hash`,
       )
       .run(
         evidence.id,
@@ -4525,6 +4701,7 @@ export class GraphEnrichmentWorker {
         relations,
         beliefs,
         Date.now(),
+        this.extractionPromptHash(),
       );
   }
 
@@ -6521,6 +6698,14 @@ export class GraphEnrichmentWorker {
     const selected = communities
       .filter((community) => community.size >= this.minCommunitySize)
       .slice(0, this.maxCommunities);
+    // Wave 36 (E-12): a `forget()` scrubs provenance but cannot rewrite the
+    // prose of the digest that paraphrased the forgotten document, and a
+    // re-partitioned cluster leaves the old row behind. Before the delta pass
+    // runs, delete every stored digest of this scope that is no longer backed by
+    // a live community belief (or cites no live eligible evidence) and whose
+    // community id is gone from the detected partition — so a forgotten token
+    // can never be retrieved from an orphaned summary.
+    this.pruneOrphanedCommunitySummaries(new Set(communities.map((community) => community.id)));
     // Wave 38 (38-2): one belief preload for the whole phase instead of one
     // full-scope `listBeliefs` per community.
     this.communityBeliefCache = undefined;
@@ -6566,6 +6751,100 @@ export class GraphEnrichmentWorker {
   }
 
   /**
+   * Wave 36 (E-12) — delete stored digests whose partition vanished and whose
+   * backing belief is no longer live.
+   *
+   * `forget()` trims a retracted evidence id out of `community_summaries` but
+   * leaves the prose untouched, so a digest that paraphrased a forgotten
+   * document can outlive its own partition (a re-partition even renames the
+   * community id). Keeping only the rows that are still a detected community
+   * *and* still backed by a live belief (or, for a legacy row without a belief
+   * id, a live eligible evidence set) makes "zero forgotten tokens in any
+   * summary" true for retrieval without a scope-wide re-summarize.
+   *
+   * Conservative by construction: a row whose community is still detected, or
+   * whose belief is still live, is never touched; a read failure leaves the
+   * rows alone (fail-open, the next run retries).
+   */
+  private pruneOrphanedCommunitySummaries(detectedIds: ReadonlySet<string>): void {
+    let rows: Array<{ community_id: string; belief_id: string | null; evidence_ids_json: string | null }>;
+    try {
+      rows = this.engine.db
+        .prepare(
+          `SELECT community_id, belief_id, evidence_ids_json
+           FROM community_summaries WHERE scope_id = ?`,
+        )
+        .all<{ community_id: string; belief_id: string | null; evidence_ids_json: string | null }>(
+          this.scopeId,
+        );
+    } catch {
+      return;
+    }
+    const orphans: string[] = [];
+    for (const row of rows) {
+      if (typeof row.community_id !== "string") continue;
+      if (detectedIds.has(row.community_id)) continue;
+      if (this.communityRowBackedByLiveBelief(row.belief_id, row.evidence_ids_json)) continue;
+      orphans.push(row.community_id);
+    }
+    if (orphans.length === 0) return;
+    try {
+      this.engine.db.transaction(() => {
+        for (const communityId of orphans) {
+          this.engine.db
+            .prepare(`DELETE FROM community_summaries WHERE scope_id = ? AND community_id = ?`)
+            .run(this.scopeId, communityId);
+          this.engine.db
+            .prepare(`DELETE FROM community_summaries_fts WHERE scope_id = ? AND community_id = ?`)
+            .run(this.scopeId, communityId);
+          this.engine.db
+            .prepare(`DELETE FROM community_summary_vectors WHERE scope_id = ? AND community_id = ?`)
+            .run(this.scopeId, communityId);
+        }
+      });
+    } catch {
+      // A failed prune only means the orphan survives one more run.
+    }
+  }
+
+  /** Is a stored digest row still backed by live evidence or a live belief? */
+  private communityRowBackedByLiveBelief(
+    beliefId: string | null,
+    evidenceIdsJson: string | null,
+  ): boolean {
+    if (typeof beliefId === "string" && beliefId.length > 0) {
+      try {
+        const belief = this.engine.getBelief(beliefId);
+        if (belief !== undefined) {
+          if (belief.standing === "retracted" || belief.standing === "superseded") return false;
+          if (typeof belief.expiredAt === "number" && belief.expiredAt <= Date.now()) return false;
+          return true;
+        }
+      } catch {
+        // Unreadable belief: treat the row as orphaned and re-summarize later.
+      }
+      return false;
+    }
+    // A legacy row without a belief id is kept while it still cites live
+    // eligible evidence; an empty provenance list is a hole, not a digest.
+    const ids = parseStoredCommunityIds(evidenceIdsJson);
+    if (ids === null || ids.length === 0) return false;
+    for (const id of ids) {
+      try {
+        const evidence = this.engine.getEvidence(id);
+        if (evidence === undefined) continue;
+        if (evidence.status !== "active") continue;
+        if (typeof evidence.expiredAt === "number" && evidence.expiredAt <= Date.now()) continue;
+        if (!isEligibleForCommunitySummary(evidence.integrity)) continue;
+        return true;
+      } catch {
+        // Skip an unreadable chunk; another id may keep the row alive.
+      }
+    }
+    return false;
+  }
+
+  /**
    * Wave 36 (L6) — everything one community needs before its digest is written.
    *
    * This is the Wave 34 `summarizeCommunity` prologue, factored out unchanged:
@@ -6597,17 +6876,19 @@ export class GraphEnrichmentWorker {
     const grounding = this.communityGroundingInputs(community);
     const entityNames = grounding.entityNames;
     const predicates = grounding.predicates;
-    // Wave 34-6 — delta-only community summaries. A `full` run whose inputs for
-    // this community are byte-for-byte the ones the stored row was built from
-    // would rewrite the identical digest, so the row is reused and the model is
-    // never called: an idempotent re-ingest costs zero community calls, and an
-    // incremental ingest of one document pays only for the clusters it touched.
-    // An explicit `mode: "communities"` run is an operator refresh and always
-    // re-summarizes.
+    // Wave 36 (E-12) — delta-only community summaries keyed by an explicit
+    // input fingerprint. A `mode: "full"` run whose member entities, live
+    // eligible evidence, supporting belief payloads and digest prompt are
+    // byte-identical to the ones a live `kind: "community"` belief was written
+    // from reuses that belief and its stored digest at **zero LLM calls** —
+    // including after a `forget()` in a *different* community, which the old
+    // scope-wide retraction watermark used to punish with a full re-summarize.
+    const fingerprint = this.computeCommunityFingerprint(community, eligibleIds);
     if (
       this.mode === "full" &&
-      this.communitySummaryIsCurrent(community, entityNames, eligibleIds)
+      this.communityDigestReusable(community, entityNames, eligibleIds, fingerprint)
     ) {
+      this.progress.communitySummariesReused += 1;
       return undefined;
     }
     // If the detected hub itself is untrusted-only, label the digest by its
@@ -6624,7 +6905,309 @@ export class GraphEnrichmentWorker {
       snippets,
       claims: grounding.claims,
       hub,
+      fingerprint,
     };
+  }
+
+  /**
+   * Wave 36 (E-12) — the deterministic identity of one cluster's digest inputs.
+   *
+   * Membership is the detected entity set mapped to curated entity ids (a
+   * renamed or merged entity id changes it), evidence is the live I11-eligible
+   * member chunk set hashed by `content_hash` (an edit or a `forget()` changes
+   * it), beliefs are the live non-community beliefs derived from those chunks
+   * hashed by `payload_hash`, and the prompt hash covers the digest prompt.
+   *
+   * Fail-open: a read error yields a fingerprint without that component, which
+   * can only make the fingerprint *differ* from the stored one, so a broken
+   * read costs one regeneration rather than a stale reuse.
+   */
+  private computeCommunityFingerprint(
+    community: GraphCommunity,
+    eligibleIds: readonly string[],
+  ): string {
+    const memberEntityIds = this.communityMemberEntityIds(community);
+    const supportingEvidence: Array<{ id: string; contentSha256: string }> = [];
+    for (const id of eligibleIds) {
+      try {
+        const evidence = this.engine.getEvidence(id);
+        if (evidence === undefined) continue;
+        if (evidence.status !== "active") continue;
+        supportingEvidence.push({ id, contentSha256: evidence.contentHash });
+      } catch {
+        // A single unreadable chunk is left out; the fingerprint then differs.
+      }
+    }
+    return communityFingerprint({
+      level: "community",
+      memberEntityIds,
+      supportingEvidence,
+      supportingBeliefs: this.communitySupportingBeliefs(eligibleIds),
+      promptHash: COMMUNITY_FINGERPRINT_PROMPT_HASH,
+    });
+  }
+
+  /** Curated entity ids of the cluster's member names (sorted, bounded). */
+  private communityMemberEntityIds(community: GraphCommunity): string[] {
+    const normalized: string[] = [];
+    const seen = new Set<string>();
+    for (const name of community.entityNames) {
+      if (typeof name !== "string") continue;
+      const value = normalizeAutoEntityName(name);
+      if (value.length < 2 || seen.has(value)) continue;
+      seen.add(value);
+      normalized.push(value);
+      if (normalized.length >= MAX_COMMUNITY_FINGERPRINT_ENTITY_IDS) break;
+    }
+    if (normalized.length === 0) return [];
+    const placeholders = normalized.map(() => "?").join(", ");
+    try {
+      const rows = this.engine.db
+        .prepare(
+          `SELECT id, normalized_name AS normalized_name FROM entities
+           WHERE scope_id = ? AND normalized_name IN (${placeholders})
+           ORDER BY id ASC`,
+        )
+        .all<{ id: string; normalized_name: string }>(this.scopeId, ...normalized);
+      const byName = new Map<string, string[]>();
+      for (const row of rows) {
+        if (typeof row.id !== "string" || typeof row.normalized_name !== "string") continue;
+        const bucket = byName.get(row.normalized_name);
+        if (bucket === undefined) byName.set(row.normalized_name, [row.id]);
+        else bucket.push(row.id);
+      }
+      // A member without a curated row (a pure auto-KG label) is still identity:
+      // its normalized name joins the fingerprint so a membership change can
+      // never hide behind an absent entity id.
+      return normalized.flatMap((name) => byName.get(name) ?? [`name:${name}`]);
+    } catch {
+      // Unreadable entities: fall back to the normalized names so the
+      // fingerprint is still deterministic and still changes with membership.
+      return normalized.map((name) => `name:${name}`);
+    }
+  }
+
+  /**
+   * Live, non-community beliefs derived from the cluster's eligible chunks.
+   *
+   * The digest belief itself is `kind: "community"` and is excluded: including
+   * it would make the fingerprint depend on the digest it is meant to validate,
+   * so every run would mismatch the one before it.
+   */
+  private communitySupportingBeliefs(
+    eligibleIds: readonly string[],
+  ): Array<{ id: string; payloadHash: string }> {
+    if (eligibleIds.length === 0) return [];
+    const out: Array<{ id: string; payloadHash: string }> = [];
+    try {
+      for (let start = 0; start < eligibleIds.length; start += SQL_IN_CHUNK) {
+        const slice = eligibleIds.slice(start, start + SQL_IN_CHUNK);
+        if (slice.length === 0) continue;
+        const placeholders = slice.map(() => "?").join(", ");
+        const rows = this.engine.db
+          .prepare(
+            `SELECT DISTINCT b.id AS id, b.payload_hash AS payload_hash
+             FROM derivations d
+             JOIN beliefs b ON b.id = d.child_id
+             WHERE d.scope_id = ? AND d.parent_type = 'evidence'
+               AND d.parent_id IN (${placeholders})
+               AND b.scope_id = ? AND b.kind <> 'community'
+               AND b.standing NOT IN ('retracted','superseded')
+               AND b.expired_at IS NULL
+             ORDER BY b.id ASC
+             LIMIT ?`,
+          )
+          .all<{ id: string; payload_hash: string }>(
+            this.scopeId,
+            ...slice,
+            this.scopeId,
+            MAX_COMMUNITY_SUPPORTING_BELIEFS,
+          );
+        for (const row of rows) {
+          if (typeof row.id !== "string" || typeof row.payload_hash !== "string") continue;
+          out.push({ id: row.id, payloadHash: row.payload_hash });
+        }
+      }
+    } catch {
+      // Unreadable provenance: an empty belief set only changes the digest.
+    }
+    return out;
+  }
+
+  /**
+   * Wave 36 (E-12) — can this cluster's digest be reused at zero LLM calls?
+   *
+   * All of these must hold:
+   *  - a live `kind: "community"` belief exists for `community.<id>` whose
+   *    `metadata.communityFingerprint` equals this run's fingerprint;
+   *  - every `derived_from` parent of that belief is still active (an evidence
+   *    parent active and not expired, a belief parent not
+   *    retracted/superseded) — so a `forget()` cascade that retracts the digest
+   *    belief, its chunk or a supporting claim can never be papered over;
+   *  - the stored `community_summaries` row still belongs to that belief, has
+   *    a non-empty summary and stores exactly the eligible evidence ids and
+   *    grounding entity names this run computed;
+   *  - no relation touching a member entity was added after the digest was
+   *    written (new predicate vocabulary must reach the prose/footer);
+   *  - no cluster fell back to the pre-fingerprint row check by accident: a
+   *    window without a fingerprint belief uses the Wave 34-6
+   *    {@link communitySummaryIsCurrent} path, so a legacy database still
+   *    reuses its digests instead of re-spending the whole community budget.
+   */
+  private communityDigestReusable(
+    community: GraphCommunity,
+    entityNames: readonly string[],
+    eligibleIds: readonly string[],
+    fingerprint: string,
+  ): boolean {
+    const belief = this.findFingerprintCommunityBelief(community.id, fingerprint);
+    if (belief === undefined) {
+      // A fingerprinted digest that no longer matches is stale, never a
+      // fallback: only a pre-fingerprint (legacy) row may use the Wave 34-6
+      // row check, so a changed supporting belief cannot slip past.
+      if (this.hasFingerprintCommunityBelief(community.id)) return false;
+      return this.communitySummaryIsCurrent(community, entityNames, eligibleIds);
+    }
+    if (!this.beliefParentsActive(belief.id)) return false;
+    const row = this.communitySummaryRow(community.id);
+    if (row === undefined) return false;
+    if (typeof row.summary !== "string" || row.summary.trim().length === 0) return false;
+    if (row.belief_id !== belief.id) return false;
+    const updatedAt = row.updated_at;
+    if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt) || updatedAt <= 0) {
+      return false;
+    }
+    if (this.communityRelationAddedSince(entityNames, updatedAt)) return false;
+    return storedCommunityInputsMatch(
+      row.entity_names_json,
+      row.evidence_ids_json,
+      entityNames.slice(0, MAX_COMMUNITY_ENTITY_NAMES),
+      eligibleIds,
+    );
+  }
+
+  /** Live community belief of this cluster carrying `fingerprint`, if any. */
+  private findFingerprintCommunityBelief(
+    communityId: string,
+    fingerprint: string,
+  ): BeliefRecord | undefined {
+    for (const belief of this.liveCommunityBeliefs(communityId)) {
+      const metadata = belief.metadata;
+      if (metadata === undefined) continue;
+      if (metadata.communityId !== communityId) continue;
+      if (metadata.communityFingerprint !== fingerprint) continue;
+      return belief;
+    }
+    return undefined;
+  }
+
+  /** Does any live community belief of this cluster carry a fingerprint? */
+  private hasFingerprintCommunityBelief(communityId: string): boolean {
+    for (const belief of this.liveCommunityBeliefs(communityId)) {
+      const value = belief.metadata?.communityFingerprint;
+      if (typeof value === "string" && value.length > 0) return true;
+    }
+    return false;
+  }
+
+  /** Live `community.<id>` beliefs, from the phase preload when available. */
+  private liveCommunityBeliefs(communityId: string): BeliefRecord[] {
+    const claimKey = `community.${communityId}`;
+    const candidates: BeliefRecord[] =
+      this.communityBeliefCache !== undefined
+        ? [...(this.communityBeliefCache.get(claimKey) ?? [])]
+        : this.engine
+            .listBeliefs(this.scopeId)
+            .filter(
+              (belief) =>
+                belief.kind === "community" &&
+                belief.claimKey === claimKey &&
+                belief.standing !== "retracted" &&
+                belief.standing !== "superseded",
+            );
+    return candidates.filter(
+      (belief) =>
+        belief.standing !== "retracted" &&
+        belief.standing !== "superseded" &&
+        !(typeof belief.expiredAt === "number" && belief.expiredAt <= Date.now()),
+    );
+  }
+
+  /**
+   * True when every parent of `beliefId` is still a usable source.
+   *
+   * Evidence parents must be `active` and unexpired; belief parents must not be
+   * retracted or superseded. A missing parent is inactive. A read failure
+   * reports `false` (regenerate) rather than reusing a digest whose support may
+   * be gone.
+   */
+  private beliefParentsActive(beliefId: string): boolean {
+    let parents: Array<{ parent_type: string; parent_id: string }>;
+    try {
+      parents = this.engine.db
+        .prepare(
+          `SELECT parent_type, parent_id FROM derivations
+           WHERE child_id = ? ORDER BY parent_type ASC, parent_id ASC`,
+        )
+        .all<{ parent_type: string; parent_id: string }>(beliefId);
+    } catch {
+      return false;
+    }
+    if (parents.length === 0) return false;
+    for (const parent of parents) {
+      if (parent.parent_type === "evidence") {
+        const evidence = this.engine.getEvidence(parent.parent_id);
+        if (evidence === undefined) return false;
+        if (evidence.status !== "active") return false;
+        if (typeof evidence.expiredAt === "number" && evidence.expiredAt <= Date.now()) {
+          return false;
+        }
+        continue;
+      }
+      if (parent.parent_type === "belief") {
+        const belief = this.engine.getBelief(parent.parent_id);
+        if (belief === undefined) return false;
+        if (belief.standing === "retracted" || belief.standing === "superseded") return false;
+        if (typeof belief.expiredAt === "number" && belief.expiredAt <= Date.now()) return false;
+        continue;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  /** The stored `community_summaries` row of one cluster, if it exists. */
+  private communitySummaryRow(communityId: string):
+    | {
+        entity_names_json: string | null;
+        evidence_ids_json: string | null;
+        summary: string | null;
+        updated_at: number | null;
+        belief_id: string | null;
+      }
+    | undefined {
+    try {
+      const row = this.engine.db
+        .prepare(
+          `SELECT entity_names_json AS entity_names_json,
+                  evidence_ids_json AS evidence_ids_json,
+                  summary AS summary,
+                  updated_at AS updated_at,
+                  belief_id AS belief_id
+           FROM community_summaries
+           WHERE scope_id = ? AND community_id = ?`,
+        )
+        .get<{
+          entity_names_json: string | null;
+          evidence_ids_json: string | null;
+          summary: string | null;
+          updated_at: number | null;
+          belief_id: string | null;
+        }>(this.scopeId, communityId);
+      return row ?? undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -6801,7 +7384,13 @@ export class GraphEnrichmentWorker {
 
     let beliefId: string | undefined;
     try {
-      beliefId = await this.assertCommunityBelief(community, title, summary, eligibleIds);
+      beliefId = await this.assertCommunityBelief(
+        community,
+        title,
+        summary,
+        eligibleIds,
+        task.fingerprint,
+      );
     } catch {
       beliefId = undefined;
     }
@@ -6822,6 +7411,7 @@ export class GraphEnrichmentWorker {
         modelId: this.llm.model,
       });
       this.progress.communitiesSummarized += 1;
+      this.progress.communitySummariesGenerated += 1;
       this.emit();
     } catch {
       // A summary write failure is per-community, never fatal.
@@ -7195,6 +7785,7 @@ export class GraphEnrichmentWorker {
     title: string,
     content: string,
     evidenceIds: string[],
+    fingerprint: string,
   ): Promise<string | undefined> {
     if (evidenceIds.length === 0) return undefined;
     const citations = evidenceIds.slice(0, MAX_COMMUNITY_EVIDENCE);
@@ -7213,8 +7804,18 @@ export class GraphEnrichmentWorker {
                 belief.standing !== "retracted" &&
                 belief.standing !== "superseded",
             );
-    if (prior.some((belief) => belief.content.trim() === content.trim())) {
-      return prior[0]?.id;
+    /**
+     * Wave 36 (E-12): an identical digest backed by the *same* fingerprint is
+     * already the belief this run would write, so it is returned as-is. The
+     * fingerprint check matters: identical prose generated from different
+     * inputs must be superseded with the new fingerprint, otherwise the next
+     * run would regenerate it forever.
+     */
+    const sameInputs = prior.find(
+      (belief) => belief.metadata?.communityFingerprint === fingerprint,
+    );
+    if (sameInputs !== undefined && sameInputs.content.trim() === content.trim()) {
+      return sameInputs.id;
     }
 
     const base = {
@@ -7225,6 +7826,10 @@ export class GraphEnrichmentWorker {
       derivedFrom: citations,
       builderModel: this.llm.model,
       builderEndpoint: this.llm.endpointLabel,
+      metadata: {
+        communityId: community.id,
+        communityFingerprint: fingerprint,
+      },
     };
     if (prior.length === 0) {
       const belief = await this.engine.assertBelief(base, this.signer);
