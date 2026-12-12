@@ -111,6 +111,9 @@ function launchdOptions(
     unitDir,
     uid: 501,
     platform: "darwin",
+    // Per-test nonexistent env file: never read the developer's real
+    // ~/.config/cortex/cortex.env, even when HOME has one.
+    envFilePath: join(tempDir(), "missing.env"),
     ...extra,
   };
 }
@@ -255,6 +258,12 @@ describe("renderLaunchdPlist", () => {
     });
     // A multiline PEM/JSON value round-trips through the <string> unescaped.
     expect(plist).toContain(`<string>${pem}</string>`);
+    // A literal CR is a numeric reference so XML normalization cannot drop it.
+    const crlf = renderLaunchdPlist({
+      ...PLIST_BASE(),
+      envVars: { CRLF: "a\r\nb" },
+    });
+    expect(crlf).toContain("<string>a&#13;\nb</string>");
     expect(
       codeOfError(() =>
         renderLaunchdPlist({ ...PLIST_BASE(), envVars: { BAD: "bell\u0007" } }),
@@ -1102,6 +1111,28 @@ describe("cortex service CLI on macOS", () => {
     expect(status.stdout).toContain("Cortex service cortex.service:");
     expect(status.stdout).toContain("unit file missing");
     expect(status.stdout).toContain("  unit file:");
+  });
+
+  test("status --env-file warns when the env file is newer than the plist", async () => {
+    const unitDir = tempDir();
+    const unitPath = join(unitDir, "eco.cortex.cortex.plist");
+    writeFileSync(unitPath, "<plist/>");
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(unitPath, old, old);
+
+    const envFile = join(tempDir(), "cortex.env");
+    writeFileSync(envFile, "CORTEX_API_KEY=fresh\n");
+
+    const result = await onDarwin(() =>
+      runCli(
+        ["service", "status", "--unit-dir", unitDir, "--env-file", envFile],
+        { env: {} },
+      ),
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("newer than");
+    expect(result.stdout).toContain("cortex service install");
+    expect(result.stdout).toContain(envFile);
   });
 
   test("default launchd unit dir is used when --unit-dir is omitted", async () => {

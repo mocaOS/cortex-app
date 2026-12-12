@@ -3169,7 +3169,8 @@ async function commandService(
       ...manage,
     });
     // `launchctl` has no optional EnvironmentFile=: the values are loaded into
-    // the plist at install time, so name the absolute file that was read.
+    // the plist at install time. Dry-run/JSON print `result.unit`, whose env
+    // values are `[REDACTED]`; the real ones live only in the 0600 plist.
     const launchdEnvFile = launchd ? resolveLaunchdEnvFilePath(envFileFlag) : undefined;
     const unitLabel = launchd
       ? (result.label ?? `${result.serviceName}.plist`)
@@ -3193,6 +3194,8 @@ async function commandService(
         ? []
         : [`  manual  : ${result.manualCommand}`]),
       ...result.warnings.map((warning) => `  warning: ${warning}`),
+      // The dry-run body is the redacted render (env values shown as
+      // [REDACTED]); real values never appear in stdout or --json.
       ...(result.dryRun ? ["", result.unit.trimEnd()] : []),
     ].join("\n");
     return {
@@ -3221,6 +3224,7 @@ async function commandService(
 
   const result: ServiceStatusResult = await userServiceStatus({
     ...manage,
+    ...(envFilePath !== undefined ? { envFilePath } : {}),
     runtimePath: process.execPath,
   });
   const unitLabel = launchd

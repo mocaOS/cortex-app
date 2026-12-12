@@ -447,6 +447,8 @@ export function renderSystemdUserUnit(options: ServiceUnitOptions): string {
  * XML text escaping for a property list string value. `&` is replaced first so
  * the escapes introduced afterwards are not double-escaped; `"` and `'` are
  * escaped too, so a value can never terminate an attribute or a string early.
+ * A literal CR is emitted as `&#13;`: XML parsers normalize a raw CR to LF, so
+ * an env-file value with `\r\n` would otherwise lose the carriage return.
  */
 function escapeXml(value: string): string {
   return value
@@ -454,7 +456,8 @@ function escapeXml(value: string): string {
     .replace(/</gu, "&lt;")
     .replace(/>/gu, "&gt;")
     .replace(/"/gu, "&quot;")
-    .replace(/'/gu, "&apos;");
+    .replace(/'/gu, "&apos;")
+    .replace(/\r/gu, "&#13;");
 }
 
 /** Marker shown instead of a secret env value in user-visible plist output. */
@@ -909,8 +912,11 @@ export async function installLaunchdService(
       : unit;
 
   if (dryRun) {
+    // `displayUnit` is the redacted render: env-file values never leave the
+    // process in dry-run/JSON output; only the 0600 plist holds the real ones.
     warnings.push(
-      `dry run: no plist written to ${unitPath} and no launchctl call made (remove --dry-run to install)`,
+      `dry run: no plist written to ${unitPath} and no launchctl call made ` +
+        `(env-file values are shown as [REDACTED]; remove --dry-run to install)`,
     );
     return {
       serviceName,
