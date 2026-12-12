@@ -264,10 +264,29 @@ def _fallback_line(summary: Dict[str, Any]) -> str:
     return f"cli: {summary['cli'] or '(none)'}; fallback={state}{note}"
 
 
+def _transport_line(summary: Dict[str, Any]) -> str:
+    """One human line for transport truth.
+
+    ``transport`` is the *runtime* value from ``circuit_status()`` (``"none"``
+    before any request in this process), so a config-only ``status`` must not
+    render a bare ``transport: none`` — an operator with a healthy daemon reads
+    that as "no transport configured". Until a probe runs, the configured
+    transport is the honest answer.
+    """
+    runtime = summary.get("transport")
+    configured = str(summary.get("configured_transport") or "http")
+    if runtime in (None, "", "none"):
+        return f"transport: {configured} (not probed; config-only)"
+    return f"transport: {runtime}"
+
+
 def _circuit_line(summary: Dict[str, Any]) -> str:
     """One human line for the per-instance HTTP circuit breaker."""
     reachable = summary.get("daemon_reachable")
-    reachable_text = "unknown" if reachable is None else ("yes" if reachable else "no")
+    if reachable is None:
+        reachable_text = "not probed (run 'hermes cortex verify' to probe)"
+    else:
+        reachable_text = "yes" if reachable else "no"
     line = (
         f"circuit: {summary.get('circuit_state', 'closed')} "
         f"(daemon_reachable={reachable_text}"
@@ -288,6 +307,13 @@ def cmd_status(args: argparse.Namespace) -> int:
     3-light tier, what already works and which environment edit buys the next
     tier. Plain ``status`` stays offline and therefore stays safe in a panel.
     Both modes report the per-instance circuit breaker state (doc 21 §3).
+
+    Config-only mode has not probed anything, so it says so: the human lines
+    render ``transport: <configured_transport> (not probed; config-only)`` and
+    ``daemon_reachable=not probed (run 'hermes cortex verify' to probe)``
+    instead of a misleading ``transport: none`` / ``daemon_reachable=unknown``.
+    JSON stays machine-stable: ``transport: "none"`` and
+    ``daemon_reachable: null`` before a probe, plus ``reachability_probed``.
     """
     client = _client(args)
     summary = _config_summary(client)
@@ -306,10 +332,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         advice = None
     # Refresh after any probe so transport/daemon_reachable are truthful.
     summary.update(_circuit_summary(client))
+    summary["reachability_probed"] = summary["daemon_reachable"] is not None
     state = "available" if summary["available"] else "unavailable"
     lines = [
-        f"cortex: {state} (url={summary['url']}, scope={summary['scope']}, "
-        f"transport={summary['transport']})",
+        f"cortex: {state} (url={summary['url']}, scope={summary['scope']})",
+        _transport_line(summary),
         _fallback_line(summary),
         _circuit_line(summary),
     ]

@@ -19,9 +19,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 try:  # discovery from the tests directory (the frozen gate command)
-    from test_hermes_provider import ProviderTestBase  # type: ignore
+    from test_hermes_provider import ProviderTestBase, _run_cli  # type: ignore
 except ImportError:  # pragma: no cover - package-style import
-    from .test_hermes_provider import ProviderTestBase  # type: ignore
+    from .test_hermes_provider import ProviderTestBase, _run_cli  # type: ignore
 
 client_module = importlib.import_module("hermes.client")
 plugin = importlib.import_module("hermes")
@@ -281,6 +281,77 @@ class TestHttpErrorsDoNotTripTheBreaker(ProviderTestBase):
         self.assertIs(True, status["daemon_reachable"])
         self.assertEqual(0, status["consecutive_failures"])
         self.assertEqual("http", status["transport"])
+
+
+class TestStatusReachabilityClarity(ProviderTestBase):
+    """`hermes cortex status` says *not probed*, never ``none``/``unknown``.
+
+    A config-only status opens no socket, so it cannot honestly claim the
+    daemon is unreachable or that no transport is configured. The live daemon
+    here is exactly the operator situation that used to read as broken.
+    """
+
+    def _argv(self, *parts: str) -> list:
+        return ["cortex", "--hermes-home", str(self.home), *parts]
+
+    def test_config_only_human_status_reports_not_probed(self) -> None:
+        before = len(self.state.requests)
+        code, out = _run_cli(self._argv("status"))
+        self.assertEqual(0, code)
+        self.assertEqual(
+            before, len(self.state.requests), "plain status must stay offline"
+        )
+        self.assertEqual(0, len(self.state.ops("/health")))
+        self.assertIn("transport: http (not probed; config-only)", out)
+        self.assertIn(
+            "daemon_reachable=not probed (run 'hermes cortex verify' to probe)",
+            out,
+        )
+        self.assertNotIn("daemon_reachable=unknown", out)
+        self.assertNotIn("transport: none", out)
+        self.assertNotIn("transport=none", out)
+
+    def test_json_keeps_stable_machine_fields(self) -> None:
+        code, out = _run_cli(self._argv("status", "--json"))
+        payload = json.loads(out)
+        self.assertEqual(0, code)
+        self.assertEqual("none", payload["transport"])
+        self.assertIsNone(payload["daemon_reachable"])
+        self.assertEqual("http", payload["configured_transport"])
+        self.assertIs(False, payload["reachability_probed"])
+
+    def test_human_status_reports_real_values_after_a_probe(self) -> None:
+        code, out = _run_cli(self._argv("status", "--advice"))
+        self.assertEqual(0, code)
+        self.assertIn("transport: http\n", out)
+        self.assertIn("daemon_reachable=yes", out)
+        self.assertNotIn("not probed", out)
+        self.assertEqual(1, len(self.state.ops("/health")))
+
+        code, out = _run_cli(self._argv("status", "--advice", "--json"))
+        payload = json.loads(out)
+        self.assertEqual(0, code)
+        self.assertEqual("http", payload["transport"])
+        self.assertIs(True, payload["daemon_reachable"])
+        self.assertIs(True, payload["reachability_probed"])
+
+
+class TestStatusReachabilityClarityDaemonDown(_DownDaemonBase):
+    """The same clarity holds when the daemon is down: *not probed* is not *no*."""
+
+    def test_config_only_human_status_stays_not_probed(self) -> None:
+        code, out = _run_cli(
+            ["cortex", "--hermes-home", str(self.home), "status"]
+        )
+        self.assertEqual(0, code)
+        self.assertFalse(self.marker.exists(), "plain status spawned the CLI")
+        self.assertIn("(not probed; config-only)", out)
+        self.assertIn(
+            "daemon_reachable=not probed (run 'hermes cortex verify' to probe)",
+            out,
+        )
+        self.assertNotIn("daemon_reachable=unknown", out)
+        self.assertNotRegex(out, r"daemon_reachable=(yes|no)\b")
 
 
 class TestBackoffAndHalfOpenProbe(ProviderTestBase):
