@@ -25,6 +25,19 @@
  *    anchor claim keys cost a query.
  *  * Every `IN (...)` stays inside `SQL_IN_CHUNK`, so SQLite's variable limit
  *    can never be hit.
+ *
+ * Wave 8 — `entity_links` seek parity:
+ *
+ *  * No `entity_links` read issued by the survey carries `DISTINCT entity_id`
+ *    or `ORDER BY entity_id`; both forced the scope-wide
+ *    `idx_entity_links_scope_entity (scope_id=?)` walk, where the same rows
+ *    seek `idx_entity_links_scope_subject (scope_id=? AND subject_id=?)`.
+ *  * Step 2c reads the bounded contested + anchor belief set by `subject_id`
+ *    instead of fanning out from the anchor entities, so a hub entity linked
+ *    to thousands of undisputed beliefs is never traversed.
+ *  * The engine's seed-entity lookups (`seedEntityIds`, the bridge seeds, the
+ *    typed seed entities and the provenance seeds) keep the same dedupe /
+ *    lexicographic order / cap in RAM on top of the same seek shape.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -191,12 +204,72 @@ function seedDistinctClaimHub(fixture: Fixture, anchorEvidenceId: string, count:
   });
 }
 
+/**
+ * Attach one belief to one entity (`entity_links.subject_type = 'belief'`).
+ */
+function addBeliefEntityLink(fixture: Fixture, beliefId: string, entityId: string): void {
+  fixture.gateway.insertEntityLink({
+    id: `link:${beliefId}:${entityId}`,
+    scopeId: fixture.scopeId,
+    subjectType: "belief",
+    subjectId: beliefId,
+    entityId,
+    relation: "mentions",
+    createdAt: NOW,
+  });
+}
+
+/**
+ * Bulk-link `count` ordinary beliefs to one shared entity — the hub shape a
+ * heavily mentioned subject produces. Raw inserts keep the fixture cheap; the
+ * survey must never read these links, because none of the beliefs is disputed.
+ */
+function seedEntityHub(fixture: Fixture, entityId: string, count: number): void {
+  const insertBelief = fixture.db.prepare(
+    `INSERT INTO beliefs (
+       id, scope_id, kind, claim_key, content, content_hash, normalized_content,
+       normalized_claim, integrity, standing, author_principal_id,
+       owner_principal_id, recorded_at, payload_hash, signature, seq
+     ) VALUES (?, ?, 'fact', ?, ?, ?, ?, ?, 'verified_internal', 'accepted',
+               'human:wave7', 'human:wave7', ?, ?, 'sig', ?)`,
+  );
+  const insertLink = fixture.db.prepare(
+    `INSERT INTO entity_links
+       (id, scope_id, subject_type, subject_id, entity_id, relation, created_at)
+     VALUES (?, ?, 'belief', ?, ?, 'mentions', ?)`,
+  );
+  fixture.db.transaction(() => {
+    for (let index = 0; index < count; index += 1) {
+      const id = `b_entity_hub_${index}`;
+      const claimKey = `entity.hub.${index}`;
+      const content = `hub belief ${index} reports an unrelated value`;
+      insertBelief.run(
+        id,
+        fixture.scopeId,
+        claimKey,
+        content,
+        `hash:${id}`,
+        content,
+        claimKey,
+        NOW,
+        `payload:${id}`,
+        200_000 + index,
+      );
+      insertLink.run(`link:${id}:${entityId}`, fixture.scopeId, id, entityId, NOW);
+    }
+  });
+}
+
 interface QueryStats {
   statements: number;
   metadataLike: number;
   claimKeyLookups: number;
   beliefRowsRead: number;
   maxInParams: number;
+  /** Every statement the survey prepared against `entity_links`. */
+  entityLinkSql: string[];
+  /** Rows those `entity_links` statements returned. */
+  entityLinkRowsRead: number;
 }
 
 /**
@@ -211,6 +284,8 @@ function instrument(db: DatabaseHandle): { db: DatabaseHandle; stats: QueryStats
     claimKeyLookups: 0,
     beliefRowsRead: 0,
     maxInParams: 0,
+    entityLinkSql: [],
+    entityLinkRowsRead: 0,
   };
   const wrapped: DatabaseHandle = {
     driver: db.driver,
@@ -222,6 +297,8 @@ function instrument(db: DatabaseHandle): { db: DatabaseHandle; stats: QueryStats
       stats.statements += 1;
       if (/metadata_json\s+LIKE/i.test(sql)) stats.metadataLike += 1;
       if (/claim_key\s*=\s*\?/.test(sql)) stats.claimKeyLookups += 1;
+      const readsEntityLinks = /\bentity_links\b/i.test(sql);
+      if (readsEntityLinks) stats.entityLinkSql.push(sql);
       const inGroups = [...sql.matchAll(/IN\s*\(([^)]*)\)/gi)];
       for (const match of inGroups) {
         const params = (match[1] ?? "").split(",").filter((part) => part.trim() === "?").length;
@@ -235,6 +312,7 @@ function instrument(db: DatabaseHandle): { db: DatabaseHandle; stats: QueryStats
         all: <T = Record<string, unknown>>(...params: SqlValue[]) => {
           const rows = statement.all<T>(...params);
           if (countsBeliefs) stats.beliefRowsRead += rows.length;
+          if (readsEntityLinks) stats.entityLinkRowsRead += rows.length;
           return rows;
         },
         finalize: () => statement.finalize(),
@@ -601,6 +679,163 @@ describe("wave 7a — bounded contested-surface red-proof", () => {
       expect(map.get("ev_chunk_anchor")).toEqual([...expectedSiblings].sort());
       expect(stats.maxInParams).toBeLessThanOrEqual(SQL_IN_CHUNK);
       expect(stats.metadataLike).toBe(0);
+    } finally {
+      fixture.db.close();
+    }
+  });
+});
+
+describe("wave 8 — entity_links seek parity", () => {
+  test("every emitted entity_links read seeks (scope_id, subject_id) with no DISTINCT or entity order", () => {
+    const fixture = setup();
+    try {
+      addEvidence(fixture, "ev_anchor");
+      addEvidence(fixture, "ev_sibling");
+      // Distinct claim-key prefixes, so the cross-attribute family can only be
+      // built from the shared belief-level entity link.
+      addBelief(fixture, {
+        id: "b_anchor",
+        claimKey: "acme#revenue",
+        normalizedContent: "acme revenue is 100",
+        standing: "contested",
+      });
+      addBelief(fixture, {
+        id: "b_sibling",
+        claimKey: "globex#headcount",
+        normalizedContent: "globex headcount is 200",
+        standing: "contested",
+      });
+      addDerivation(fixture, "b_anchor", "ev_anchor");
+      addDerivation(fixture, "b_sibling", "ev_sibling");
+      addBeliefEntityLink(fixture, "b_anchor", "ent_shared");
+      addBeliefEntityLink(fixture, "b_sibling", "ent_shared");
+
+      const visible = new Set(["ev_anchor", "ev_sibling"]);
+      const { db: instrumented, stats } = instrument(fixture.db);
+      const map = findContestedSiblingEvidence(instrumented, fixture.scopeId, ["ev_anchor"], visible);
+
+      expect(map.get("ev_anchor")).toEqual(["ev_sibling"]);
+      expect(stats.entityLinkSql.length).toBeGreaterThan(0);
+      for (const sql of stats.entityLinkSql) {
+        // A `DISTINCT entity_id` (or an `ORDER BY entity_id`) makes SQLite
+        // answer through the scope-wide `(scope_id, entity_id)` index.
+        expect(sql).not.toMatch(/\bDISTINCT\b/i);
+        expect(sql).not.toMatch(/ORDER\s+BY\s+entity_id/i);
+        const params = Array.from(
+          { length: (sql.match(/\?/g) ?? []).length },
+          (): SqlValue => null,
+        );
+        const plan = queryPlan(fixture.db, sql, params).join("\n");
+        expect(plan).toContain("idx_entity_links_scope_subject (scope_id=? AND subject_id=?)");
+        expect(plan).not.toContain("idx_entity_links_scope_entity");
+        expect(plan).not.toMatch(/SCAN entity_links/);
+      }
+    } finally {
+      fixture.db.close();
+    }
+  });
+
+  test("a hub entity carrying thousands of ordinary beliefs is never fanned out", () => {
+    const fixture = setup();
+    try {
+      addEvidence(fixture, "ev_anchor");
+      addEvidence(fixture, "ev_sibling");
+      addBelief(fixture, {
+        id: "b_anchor",
+        claimKey: "acme#revenue",
+        normalizedContent: "acme revenue is 100",
+        standing: "contested",
+      });
+      addBelief(fixture, {
+        id: "b_sibling",
+        claimKey: "globex#headcount",
+        normalizedContent: "globex headcount is 200",
+        standing: "contested",
+      });
+      addDerivation(fixture, "b_anchor", "ev_anchor");
+      addDerivation(fixture, "b_sibling", "ev_sibling");
+      addBeliefEntityLink(fixture, "b_anchor", "ent_hub");
+      addBeliefEntityLink(fixture, "b_sibling", "ent_hub");
+
+      // The hub itself: thousands of undisputed beliefs pointing at the same
+      // entity. Walking outward from `ent_hub` would read every one of them.
+      const hubSize = 2_000;
+      seedEntityHub(fixture, "ent_hub", hubSize);
+
+      const visible = new Set(["ev_anchor", "ev_sibling"]);
+      const { db: instrumented, stats } = instrument(fixture.db);
+      const map = findContestedSiblingEvidence(instrumented, fixture.scopeId, ["ev_anchor"], visible);
+
+      // The contested sibling is still found through the shared entity …
+      expect(map.get("ev_anchor")).toEqual(["ev_sibling"]);
+      expect(map.size).toBe(1);
+      // … while only the inspected beliefs' own links are read, never the hub.
+      expect(stats.entityLinkRowsRead).toBeLessThanOrEqual(4);
+      expect(stats.entityLinkRowsRead).toBeLessThan(hubSize);
+    } finally {
+      fixture.db.close();
+    }
+  });
+
+  test("the engine seed lookups seek (scope_id, subject_id) once DISTINCT and entity order are dropped", () => {
+    const fixture = setup();
+    try {
+      const evidenceSeeds = [SCOPE_ID, "ev_a", "ev_b"];
+      const distinctShape = `SELECT DISTINCT entity_id FROM entity_links
+          WHERE scope_id = ? AND subject_type = 'evidence'
+            AND subject_id IN (?, ?)
+          ORDER BY entity_id ASC
+          LIMIT 160`;
+      const distinctPlan = queryPlan(fixture.db, distinctShape, evidenceSeeds).join("\n");
+      // Red proof: the legacy shape walks the whole scope's links.
+      expect(distinctPlan).toContain("idx_entity_links_scope_entity (scope_id=?)");
+      expect(distinctPlan).not.toContain("idx_entity_links_scope_subject");
+
+      const seekShape = `SELECT entity_id FROM entity_links
+          WHERE scope_id = ? AND subject_type = 'evidence'
+            AND subject_id IN (?, ?)`;
+      const seekPlan = queryPlan(fixture.db, seekShape, evidenceSeeds).join("\n");
+      expect(seekPlan).toContain("idx_entity_links_scope_subject (scope_id=? AND subject_id=?)");
+      expect(seekPlan).not.toContain("idx_entity_links_scope_entity");
+      expect(seekPlan).toContain("SEARCH");
+      expect(seekPlan).not.toMatch(/SCAN entity_links/);
+
+      // The typed-entity join shape answers the same way: the join back into
+      // `entities` by primary key never turns the `entity_links` leg into a
+      // scope walk.
+      const joinedDistinctShape = `SELECT DISTINCT el.entity_id AS entity_id
+          FROM entity_links el
+          JOIN entities e ON e.id = el.entity_id AND e.scope_id = el.scope_id
+         WHERE el.scope_id = ?
+           AND el.subject_type = 'evidence'
+           AND e.kind != 'auto'
+           AND el.subject_id IN (?, ?)
+         ORDER BY el.entity_id ASC
+         LIMIT 160`;
+      const joinedDistinctPlan = queryPlan(fixture.db, joinedDistinctShape, evidenceSeeds).join("\n");
+      expect(joinedDistinctPlan).toContain("idx_entity_links_scope_entity (scope_id=?)");
+      expect(joinedDistinctPlan).not.toContain("idx_entity_links_scope_subject");
+
+      const joinedSeekShape = `SELECT el.entity_id AS entity_id
+          FROM entity_links el
+          JOIN entities e ON e.id = el.entity_id AND e.scope_id = el.scope_id
+         WHERE el.scope_id = ?
+           AND el.subject_type = 'evidence'
+           AND e.kind != 'auto'
+           AND el.subject_id IN (?, ?)`;
+      const joinedSeekPlan = queryPlan(fixture.db, joinedSeekShape, evidenceSeeds).join("\n");
+      expect(joinedSeekPlan).toContain("idx_entity_links_scope_subject (scope_id=? AND subject_id=?)");
+      expect(joinedSeekPlan).not.toContain("idx_entity_links_scope_entity");
+      expect(joinedSeekPlan).toContain("SEARCH");
+
+      // Belief-subject twice: the survey's own link read and the old anchor
+      // entity fanout, which is what the hub test above bounds in rows.
+      const beliefSeekShape = `SELECT subject_id AS belief_id, entity_id FROM entity_links
+          WHERE scope_id = ? AND subject_type = 'belief'
+            AND subject_id IN (?, ?)`;
+      const beliefSeekPlan = queryPlan(fixture.db, beliefSeekShape, evidenceSeeds).join("\n");
+      expect(beliefSeekPlan).toContain("idx_entity_links_scope_subject (scope_id=? AND subject_id=?)");
+      expect(beliefSeekPlan).not.toContain("idx_entity_links_scope_entity");
     } finally {
       fixture.db.close();
     }

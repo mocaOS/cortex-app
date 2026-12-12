@@ -8734,14 +8734,20 @@ export class CortexEngine {
     // neighbourhood into the prompt.
     const seedEntityIds = new Set<string>(anchoredEntityIds);
     try {
+      // The subject-keyed seek returns links in index order, so the dedupe,
+      // the lexicographic order and the seed cut are applied in RAM instead of
+      // through `DISTINCT` / `ORDER BY`, which forced the read through the
+      // scope-wide `(scope_id, entity_id)` index.
+      const linkedEntityIds = new Set<string>();
       for (const row of this.queryIn<{ entity_id: string }>(
-        `SELECT DISTINCT entity_id FROM entity_links
+        `SELECT entity_id FROM entity_links
           WHERE scope_id = ? AND subject_type = 'evidence' AND subject_id IN (__IDS__)`,
         ids,
         [scopeId],
       )) {
-        if (row.entity_id.length > 0) seedEntityIds.add(row.entity_id);
+        if (row.entity_id.length > 0) linkedEntityIds.add(row.entity_id);
       }
+      for (const entityId of [...linkedEntityIds].sort()) seedEntityIds.add(entityId);
     } catch {
       // No entity_links table: the mention anchors stand on their own.
     }
@@ -11979,16 +11985,23 @@ export class CortexEngine {
       if (seeds.length > 0) {
         try {
           const seedPlaceholders = seeds.map(() => "?").join(",");
+          // Sorted, deduped and cut in RAM: the `subject_id IN (...)` seek
+          // replaces the old `DISTINCT ... ORDER BY entity_id` read, which the
+          // planner answered by walking the whole scope's `entity_links`.
+          const incidentEntityIds = new Set<string>();
           for (const row of this.writeGateway.all<{ entity_id: string }>(
-            `SELECT DISTINCT entity_id FROM entity_links
+            `SELECT entity_id FROM entity_links
               WHERE scope_id = ? AND subject_type = 'evidence'
-                AND subject_id IN (${seedPlaceholders})
-              ORDER BY entity_id ASC
-              LIMIT ${BRIDGE_INCIDENT_ENTITY_LIMIT}`,
+                AND subject_id IN (${seedPlaceholders})`,
             [scopeId, ...seeds],
           )) {
             const id = String(row.entity_id ?? "").trim();
-            if (id.length > 0) seedEntityIds.add(id);
+            if (id.length > 0) incidentEntityIds.add(id);
+          }
+          for (const entityId of [...incidentEntityIds]
+            .sort()
+            .slice(0, BRIDGE_INCIDENT_ENTITY_LIMIT)) {
+            seedEntityIds.add(entityId);
           }
         } catch {
           // No entity_links table: the mention layer still names the entities.
@@ -14605,21 +14618,27 @@ export class CortexEngine {
                   .map(() => "?")
                   .join(",");
                 if (seedPlaceholders.length > 0) {
-                  const typedSeedEntities = this.writeGateway
-                    .all<{ entity_id: string }>(
-                      `SELECT DISTINCT el.entity_id AS entity_id
-                         FROM entity_links el
-                         JOIN entities e ON e.id = el.entity_id AND e.scope_id = el.scope_id
-                        WHERE el.scope_id = ?
-                          AND el.subject_type = 'evidence'
-                          AND e.kind != 'auto'
-                          AND el.subject_id IN (${seedPlaceholders})
-                        ORDER BY el.entity_id ASC
-                        LIMIT ${BRIDGE_INCIDENT_ENTITY_LIMIT}`,
-                      [scope.id, ...bridgeSeedIds.slice(0, HEAVY_LINK_SEED_LIMIT)],
-                    )
-                    .map((row) => String(row.entity_id ?? "").trim())
-                    .filter((id) => id.length > 0 && !isHeavyRelationHub(id))
+                  // Sorted, deduped and cut in RAM against the `entities` join
+                  // filter; `DISTINCT` / `ORDER BY el.entity_id` would have
+                  // forced the read through the scope-wide entity index.
+                  const typedLinkedEntityIds = new Set<string>();
+                  for (const row of this.writeGateway.all<{ entity_id: string }>(
+                    `SELECT el.entity_id AS entity_id
+                       FROM entity_links el
+                       JOIN entities e ON e.id = el.entity_id AND e.scope_id = el.scope_id
+                      WHERE el.scope_id = ?
+                        AND el.subject_type = 'evidence'
+                        AND e.kind != 'auto'
+                        AND el.subject_id IN (${seedPlaceholders})`,
+                    [scope.id, ...bridgeSeedIds.slice(0, HEAVY_LINK_SEED_LIMIT)],
+                  )) {
+                    const id = String(row.entity_id ?? "").trim();
+                    if (id.length > 0) typedLinkedEntityIds.add(id);
+                  }
+                  const typedSeedEntities = [...typedLinkedEntityIds]
+                    .sort()
+                    .slice(0, BRIDGE_INCIDENT_ENTITY_LIMIT)
+                    .filter((id) => !isHeavyRelationHub(id))
                     .slice(0, PPR_MAX_SEED_ENTITIES);
                   if (typedSeedEntities.length > 0) {
                     const typedNeighbourRows = this.collectEntityLinkEvidence(
@@ -15409,16 +15428,22 @@ export class CortexEngine {
                */
               if (pathSeedEvidence.length > 0) {
                 const evidencePlaceholders = pathSeedEvidence.map(() => "?").join(",");
+                // Sorted, deduped and cut in RAM: the `subject_id IN (...)`
+                // seek reads only the seed passages' own links, where
+                // `DISTINCT ... ORDER BY entity_id` walked the whole scope.
+                const provenanceEntityIds = new Set<string>();
                 for (const row of this.writeGateway.all<{ entity_id: string }>(
-                  `SELECT DISTINCT entity_id FROM entity_links
+                  `SELECT entity_id FROM entity_links
                     WHERE scope_id = ? AND subject_type = 'evidence'
-                      AND subject_id IN (${evidencePlaceholders})
-                    ORDER BY entity_id ASC
-                    LIMIT ${PATH_FLOW_RELATION_LIMIT}`,
+                      AND subject_id IN (${evidencePlaceholders})`,
                   [scope.id, ...pathSeedEvidence],
                 )) {
-                  if (row.entity_id) provenanceSeedEntityIds.push(row.entity_id);
+                  const id = String(row.entity_id ?? "");
+                  if (id.length > 0) provenanceEntityIds.add(id);
                 }
+                provenanceSeedEntityIds.push(
+                  ...[...provenanceEntityIds].sort().slice(0, PATH_FLOW_RELATION_LIMIT),
+                );
               }
             } catch {
               // No entity_links table: the mention/name bridges still seed.
