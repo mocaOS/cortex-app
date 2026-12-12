@@ -8522,11 +8522,17 @@ export class CortexEngine {
     const unique = [...new Set(ids)].filter((id) => id.length > 0 && !id.startsWith("auto:"));
     if (unique.length === 0) return names;
     try {
-      for (const row of this.queryIn<{ id: string; name: string }>(
-        "SELECT id, name FROM entities WHERE scope_id = ? AND id IN (__IDS__)",
+      // Wave 7B: the id list *is* the primary key, so the read must not carry
+      // a `scope_id = ?` predicate — that shape invites the planner onto a
+      // scope index. The PK seek returns one row per id and the cross-scope
+      // filter happens in JS, which is exact and costs nothing for a bounded
+      // id set.
+      for (const row of this.queryIn<{ id: string; scope_id: string; name: string }>(
+        "SELECT id, scope_id, name FROM entities WHERE id IN (__IDS__)",
         unique,
-        [scopeId],
+        [],
       )) {
+        if (row.scope_id !== scopeId) continue;
         names.set(row.id, row.name);
       }
     } catch {
@@ -10806,12 +10812,21 @@ export class CortexEngine {
         const form = searchTokens.join(separator);
         if (form.length > 0) forms.add(form);
       }
+      // Wave 7B: both equality limbs deliberately omit `ORDER BY seq`. With
+      // that clause SQLite abandons the `(scope_id, claim_key, seq)` /
+      // `(scope_id, normalized_claim, seq)` seeks and walks
+      // `idx_beliefs_scope_seq (scope_id=?)` — every belief in the scope, on
+      // every recall, just to serve <= 64 rows. Without it the planner seeks
+      // the two composite indexes directly; the rows are re-ordered in RAM
+      // below (bounded by `CLAIM_KEY_LOOKUP_LIMIT * 4` per limb), so the
+      // scoring pass and its deterministic score/seq/id tie-break are
+      // unchanged.
       const claimForms = [...forms];
       if (claimForms.length > 0) {
         collect(
           `SELECT id, claim_key, normalized_claim, seq FROM beliefs
             WHERE scope_id = ? AND claim_key IN (${claimForms.map(() => "?").join(", ")})
-            ORDER BY seq LIMIT ${CLAIM_KEY_LOOKUP_LIMIT}`,
+            LIMIT ${CLAIM_KEY_LOOKUP_LIMIT * 4}`,
           [scopeId, ...claimForms],
         );
       }
@@ -10822,7 +10837,7 @@ export class CortexEngine {
         collect(
           `SELECT id, claim_key, normalized_claim, seq FROM beliefs
             WHERE scope_id = ? AND normalized_claim IN (${normalizedForms.map(() => "?").join(", ")})
-            ORDER BY seq LIMIT ${CLAIM_KEY_LOOKUP_LIMIT}`,
+            LIMIT ${CLAIM_KEY_LOOKUP_LIMIT * 4}`,
           [scopeId, ...normalizedForms],
         );
       }
@@ -10881,6 +10896,11 @@ export class CortexEngine {
       // A malformed lookup contributes nothing; every other leg still ranks.
       return [];
     }
+    // Wave 7B: the equality limbs no longer ask SQL to order by `seq`, so the
+    // candidates are ordered here before scoring. This keeps the merge over
+    // duplicate ids and the final score/seq/id sort deterministic regardless
+    // of the order SQLite returned the composite-index seeks in.
+    rows.sort((a, b) => a.seq - b.seq);
     const best = new Map<string, { id: string; score: number; seq: number }>();
     for (const row of rows) {
       if (!beliefsVisible.has(row.id)) continue;
@@ -11342,12 +11362,22 @@ export class CortexEngine {
           // `WHERE scope_id = ?` load of the whole scope.
           const bridgeVisibility = new Map<string, { integrity: string }>();
           const seedPlaceholders = topIds.map(() => "?").join(",");
-          for (const row of this.writeGateway.all<{ id: string; integrity: string }>(
-            `SELECT id, integrity FROM evidence
-              WHERE scope_id = ? AND id IN (${seedPlaceholders})
-              ORDER BY id ASC`,
-            [request.scopeId, ...topIds],
-          )) {
+          // Wave 7B: the seed ids are primary keys, so the read drops the
+          // `scope_id = ?` predicate (which invited a scope-index plan) and
+          // filters + orders in JS instead. The bounded seed set makes the
+          // in-RAM sort indistinguishable from the old `ORDER BY id ASC`.
+          const seedRows = this.writeGateway.all<{
+            id: string;
+            scope_id: string;
+            integrity: string;
+          }>(
+            `SELECT id, scope_id, integrity FROM evidence
+              WHERE id IN (${seedPlaceholders})`,
+            [...topIds],
+          );
+          seedRows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+          for (const row of seedRows) {
+            if (row.scope_id !== request.scopeId) continue;
             bridgeVisibility.set(row.id, { integrity: row.integrity });
           }
           for (const row of this.writeGateway.all<{ id: string; integrity: string }>(
@@ -13348,13 +13378,17 @@ export class CortexEngine {
         }
         if (entityVecSeeds.size > 0) {
           // Only entities that still exist in this scope may seed the ego
-          // graph (a stale vector must not resurrect a deleted node).
+          // graph (a stale vector must not resurrect a deleted node). Wave 7B:
+          // the bounded ids are primary keys, so the seek carries no
+          // `scope_id = ?` predicate; the scope check runs in JS.
           const known = new Set(
-            this.queryIn<{ id: string }>(
-              "SELECT id FROM entities WHERE scope_id = ? AND id IN (__IDS__)",
+            this.queryIn<{ id: string; scope_id: string }>(
+              "SELECT id, scope_id FROM entities WHERE id IN (__IDS__)",
               [...entityVecSeeds.keys()],
-              [scope.id],
-            ).map((row) => row.id),
+              [],
+            )
+              .filter((row) => row.scope_id === scope.id)
+              .map((row) => row.id),
           );
           for (const entityId of [...entityVecSeeds.keys()]) {
             if (!known.has(entityId)) entityVecSeeds.delete(entityId);
@@ -15669,12 +15703,20 @@ export class CortexEngine {
                   addEvidence(mention.entityId, mention.evidenceId);
                 }
                 const nameToEntityIds = new Map<string, string[]>();
-                for (const row of this.queryIn<{ id: string; normalized_name: string }>(
-                  `SELECT id, normalized_name FROM entities
-                    WHERE scope_id = ? AND id IN (__IDS__)`,
+                // Wave 7B: bounded primary-key seek — no `scope_id = ?`
+                // predicate (it invited a scope-index plan); the scope filter
+                // runs in JS over the returned rows.
+                for (const row of this.queryIn<{
+                  id: string;
+                  scope_id: string;
+                  normalized_name: string;
+                }>(
+                  `SELECT id, scope_id, normalized_name FROM entities
+                    WHERE id IN (__IDS__)`,
                   graphIds,
-                  [scope.id],
+                  [],
                 )) {
+                  if (row.scope_id !== scope.id) continue;
                   const name = row.normalized_name.trim();
                   if (name.length < 3 || isRetrievalStopword(name)) continue;
                   const list = nameToEntityIds.get(name) ?? [];
@@ -17828,6 +17870,12 @@ export class CortexEngine {
         .filter((candidate) => candidate.type === "evidence")
         .map((candidate) => candidate.id);
       if (topIds.length > 0) {
+        // Wave 7B: the contested-surface survey is SQL work, so it is timed
+        // and charged to the named phases — `chainScoringMs` (the graph read
+        // that finds the opposing sibling) and `dbMs` (the additive SQL leg).
+        // Leaving it untimed was the last gap between `elapsedMs` and the sum
+        // of `phases.*`.
+        const contestedStartedAt = performance.now();
         try {
           const siblingMap = findContestedSiblingEvidence(
             this.db,
@@ -17845,6 +17893,9 @@ export class CortexEngine {
         } catch {
           // Contested surface is a ranking nicety, never a recall error.
         }
+        const contestedMs = roundMs(performance.now() - contestedStartedAt);
+        phases.chainScoringMs = roundMs((phases.chainScoringMs ?? 0) + contestedMs);
+        phases.dbMs = roundMs((phases.dbMs ?? 0) + contestedMs);
       }
     }
 
