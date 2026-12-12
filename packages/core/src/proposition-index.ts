@@ -41,11 +41,24 @@ export interface EvidencePropositionLift {
   matchedQuotes: string[];
 }
 
+/**
+ * Minimal read-only membership interface for an id set.
+ *
+ * Deliberately structural: a `ReadonlySet<string>` and a `ReadonlyMap<string,
+ * unknown>` both satisfy it (`size` + `has`), so the recall pipeline can pass
+ * its materialized `id -> row` visibility maps straight in with **zero** copy —
+ * no `new Set(map.keys())` allocation of two 218k-key sets per recall.
+ */
+export interface IdVisibilitySet {
+  readonly size: number;
+  has(id: string): boolean;
+}
+
 export interface PropagatePropositionsOptions {
   scopeId: string;
   beliefHits: readonly PropositionHit[];
-  visibleEvidenceIds: ReadonlySet<string>;
-  visibleBeliefIds: ReadonlySet<string>;
+  visibleEvidenceIds: IdVisibilitySet;
+  visibleBeliefIds: IdVisibilitySet;
   /** Damping factor for secondary matched beliefs on the same evidence (default 0.25). */
   damping?: number;
   /** Cap secondary belief contributions per evidence item (default 2). */
@@ -77,10 +90,13 @@ interface ScoredBelief {
 interface DerivationRow {
   child_id: string;
   parent_id: string;
+  scope_id: string;
+  parent_type: string;
 }
 
 interface BeliefRow {
   id: string;
+  scope_id: string;
   kind: string;
   content: string | null;
   metadata_json: string | null;
@@ -112,7 +128,7 @@ function placeholders(count: number): string {
  */
 function dedupeBeliefHits(
   hits: readonly PropositionHit[],
-  visibleBeliefIds: ReadonlySet<string>,
+  visibleBeliefIds: IdVisibilitySet,
 ): Map<string, number> {
   const legsByBelief = new Map<string, Map<PropositionLeg, number>>();
   for (const hit of hits) {
@@ -218,32 +234,50 @@ export function propagatePropositionsToEvidence(
   if (topBeliefs.length === 0) return [];
 
   // ---- derivations: belief child -> evidence parent, same scope only ----
+  //
+  // Wave 6 perf: `WHERE scope_id = ? AND … child_id IN (…)` made the planner
+  // drive the `(scope_id, …)` index and scan every derivation in the scope
+  // (~200k rows on the live corpus, ~320 MB read) because a composite index
+  // cannot serve an `IN` on its *third* column efficiently. `child_id` leads
+  // `idx_derivations_child`, so the PK-style `child_id IN (…)` seek reads only
+  // the handful of rows the chunk names; `scope_id` / `parent_type` are checked
+  // in JS instead. Same result set, a fraction of the I/O.
   const edges: DerivationRow[] = [];
   for (const batch of chunk(topBeliefs.map((belief) => belief.beliefId), IN_CHUNK_SIZE)) {
     if (batch.length === 0) continue;
     const rows = db
       .prepare(
-        `SELECT child_id, parent_id FROM derivations
-         WHERE scope_id = ? AND parent_type = 'evidence'
-           AND child_id IN (${placeholders(batch.length)})`,
+        `SELECT child_id, parent_id, scope_id, parent_type FROM derivations
+         WHERE child_id IN (${placeholders(batch.length)})`,
       )
-      .all<DerivationRow>(scopeId, ...batch);
-    edges.push(...rows);
+      .all<DerivationRow>(...batch);
+    for (const row of rows) {
+      if (row.scope_id !== scopeId) continue;
+      if (row.parent_type !== "evidence") continue;
+      edges.push(row);
+    }
   }
   if (edges.length === 0) return [];
 
   // ---- beliefs: kind + metadata for every belief that actually has an edge ----
+  //
+  // Same fix: `id` is the `beliefs` PRIMARY KEY, so the bare `id IN (…)` seek
+  // (`sqlite_autoindex_beliefs_1`) replaces a whole-scope scan on
+  // `idx_beliefs_scope_normclaim_seq`. A cross-scope id is filtered in JS.
   const neededBeliefIds = [...new Set(edges.map((edge) => edge.child_id))];
   const beliefs = new Map<string, BeliefRow>();
   for (const batch of chunk(neededBeliefIds, IN_CHUNK_SIZE)) {
     if (batch.length === 0) continue;
     const rows = db
       .prepare(
-        `SELECT id, kind, content, metadata_json FROM beliefs
-         WHERE scope_id = ? AND id IN (${placeholders(batch.length)})`,
+        `SELECT id, scope_id, kind, content, metadata_json FROM beliefs
+         WHERE id IN (${placeholders(batch.length)})`,
       )
-      .all<BeliefRow>(scopeId, ...batch);
-    for (const row of rows) beliefs.set(row.id, row);
+      .all<BeliefRow>(...batch);
+    for (const row of rows) {
+      if (row.scope_id !== scopeId) continue;
+      beliefs.set(row.id, row);
+    }
   }
   if (beliefs.size === 0) return [];
 

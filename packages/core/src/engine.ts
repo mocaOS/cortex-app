@@ -338,6 +338,21 @@ const RRF_WEIGHT_CLAIM_KEY = 2.2;
  */
 const CLAIM_KEY_MAX_TOKENS = 8;
 const CLAIM_KEY_LOOKUP_LIMIT = 64;
+/**
+ * Wave 6 perf: scopes at or below this many visible beliefs additionally scan
+ * the in-RAM `beliefsVisible` map when resolving a claim-key token pass. Large
+ * scopes rely on the FTS-indexed `belief_fts` lookup only, so a 158k-belief
+ * scope never runs a `LIKE '%tok%'` scan over `beliefs` again.
+ */
+const CLAIM_KEY_INSCOPE_SCAN_MAX = 2000;
+/**
+ * Wave 6 perf: hard cap on the number of BFS rounds the batched belief-support
+ * walk issues. Each round is exactly one PK-indexed `derivations` read for the
+ * whole frontier; a real provenance chain is a handful of hops deep.
+ */
+const BATCH_SUPPORT_MAX_ROUNDS = 8;
+/** Upper bound on cached per-(scope, token) document-frequency entries. */
+const MAX_TOKEN_DOC_FREQ_ENTRIES = 8192;
 const RRF_WEIGHT_VECTOR = 0.2;
 const RRF_WEIGHT_VECTOR_CALIBRATED = 1;
 const RRF_WEIGHT_PPR = 1.4;
@@ -2019,6 +2034,44 @@ interface DerivationRow {
   created_at: number;
 }
 
+/**
+ * Wave 6 perf: the bounded query-side entity index built once per
+ * `knownEntityWatermark` instead of on every recall.
+ */
+interface QueryEntityIndex {
+  known: { entities: KnownEntity[]; aliases: Map<string, string> };
+  exact: Map<string, string[]>;
+  multiWord: KnownEntity[];
+  singleWord: KnownEntity[];
+  acronyms: KnownEntity[];
+  byId: Map<string, KnownEntity>;
+}
+
+/** One `entities` row the in-RAM `matchQueryEntities` search index keeps. */
+interface EntitySearchRow {
+  id: string;
+  name: string;
+  normalized_name: string;
+  kind: string | null;
+}
+
+/** One `entity_aliases ⋈ entities` row of the in-RAM search index. */
+interface EntityAliasSearchRow extends EntitySearchRow {
+  normalized_alias: string;
+}
+
+/**
+ * Wave 6 perf: zero-copy read-only id view of a materialized `id -> row` map.
+ *
+ * The additive index legs (`context-index`, `triple-index`, `community-index`)
+ * only ever read `size` and `has(id)` from their `visibleEvidenceIds` argument,
+ * so the recall pipeline passes the live visibility Map through instead of
+ * allocating `new Set(map.keys())` (218k keys) on every recall.
+ */
+function idViewOfMap<T>(map: Map<string, T>): ReadonlySet<string> {
+  return map as unknown as ReadonlySet<string>;
+}
+
 interface ResolvedParent {
   type: "evidence" | "belief";
   id: string;
@@ -2942,11 +2995,17 @@ export class CortexEngine {
   private readonly defaultConformalCalibration?: ConformalCalibration;
   /**
    * Per-(scope, token) document frequency cache for the IDF rare-term leg.
+   *
    * One indexed FTS5 `COUNT` per token is cheap, but a long-lived engine serves
-   * many recalls over the same corpus; the map is dropped on every write that
-   * can change a posting list.
+   * many recalls over the same corpus. Wave 6 perf: each entry carries the
+   * `evidenceVisibilityWatermark(scopeId)` it was computed under, so a write in
+   * another scope (or an `api_keys`/`traversal_traces` write) no longer wipes
+   * the whole cache — only the affected scope's entries miss.
    */
-  private readonly tokenDocFreqCache = new Map<string, number>();
+  private readonly tokenDocFreqCache = new Map<
+    string,
+    { watermark: string; value: number }
+  >();
   /**
    * Decrypted evidence plaintext per evidence id.
    *
@@ -3045,6 +3104,43 @@ export class CortexEngine {
     string,
     { watermark: string; value: { entities: KnownEntity[]; aliases: Map<string, string> } }
   >();
+  /**
+   * Wave 6 perf: the derived query-side entity index (`exact` / `multiWord` /
+   * `singleWord` / `acronyms` / `byId`) built from the known-entity dictionary.
+   * It is a pure function of that dictionary, so it is memoized under the same
+   * O(1) `knownEntityWatermark` and never rebuilt on a warm recall.
+   */
+  private readonly queryEntityIndexCache = new Map<
+    string,
+    { watermark: string; value: QueryEntityIndex }
+  >();
+  /**
+   * Wave 6 perf: the in-RAM entity/alias search index behind
+   * `matchQueryEntities`. Holds the scope's `entities` + `entity_aliases` rows
+   * and their exact-form maps so the exact, alias and partial passes are Map
+   * lookups / a bounded substring scan in RAM (zero SQL, no `LIKE '%tok%'` full
+   * scan). Re-keyed by `knownEntityWatermark(scopeId)`, which already covers
+   * both tables' `scope_change_epochs` triggers, an external commit and every
+   * engine write.
+   */
+  private readonly entitySearchCache = new Map<
+    string,
+    {
+      watermark: string;
+      entities: EntitySearchRow[];
+      aliases: EntityAliasSearchRow[];
+      byName: Map<string, EntitySearchRow[]>;
+      byAlias: Map<string, EntityAliasSearchRow[]>;
+    }
+  >();
+  /**
+   * Wave 6 perf: memoized `principal_id -> owner_principal_id` resolution.
+   *
+   * `ownerOf` is read once per evidence/belief parent during a recall; the
+   * mapping is immutable for a principal row, so it is cached and dropped by
+   * every principal registration and every engine write (`noteScopeWrite`).
+   */
+  private readonly principalOwnerCache = new Map<string, string>();
   /** Per-scope local write generation; part of every visibility watermark. */
   private readonly scopeWriteGeneration = new Map<string, number>();
   /**
@@ -3227,6 +3323,9 @@ export class CortexEngine {
       this.liveEvidenceMapCache.clear();
       this.liveBeliefMapCache.clear();
     }
+    // Owner resolution is derived from the `principals` table; a write can
+    // register/re-key a principal, so it is re-read after any write.
+    this.principalOwnerCache.clear();
     this.pruneScopeWriteGenerations();
   }
 
@@ -3815,6 +3914,7 @@ export class CortexEngine {
     }
     const record: PrincipalRecord = { ...principal, createdAt: this.nowFn() };
     this.writeGateway.insertPrincipal(record);
+    this.principalOwnerCache.clear();
     return record;
   }
 
@@ -3841,8 +3941,12 @@ export class CortexEngine {
   }
 
   private ownerOf(principalId: string): string {
+    const cached = this.principalOwnerCache.get(principalId);
+    if (cached !== undefined) return cached;
     const principal = this.writeGateway.getPrincipal(principalId);
-    return principal?.ownerPrincipalId ?? principalId;
+    const owner = principal?.ownerPrincipalId ?? principalId;
+    this.principalOwnerCache.set(principalId, owner);
+    return owner;
   }
 
   private isModelKind(kind: PrincipalKeypair["kind"]): boolean {
@@ -4482,7 +4586,6 @@ export class CortexEngine {
   }
 
   async recordEvidence(input: EvidenceInput, signer: PrincipalKeypair): Promise<EvidenceRecord> {
-    this.tokenDocFreqCache.clear();
     this.evidencePlaintextCache.clear();
     this.noteScopeWrite(input.scopeId);
     const principal = this.requirePrincipal(signer);
@@ -4662,7 +4765,6 @@ export class CortexEngine {
     inputs: readonly EvidenceInput[],
     signer: PrincipalKeypair,
   ): Promise<EvidenceBatchResult> {
-    this.tokenDocFreqCache.clear();
     this.evidencePlaintextCache.clear();
     this.noteScopeWrite();
     const principal = this.requirePrincipal(signer);
@@ -5285,6 +5387,97 @@ export class CortexEngine {
       }
     }
     return { owners, roots };
+  }
+
+  /**
+   * Batched multi-owner check used by the recall fusion boost.
+   *
+   * Wave 6 perf: the boost used to call `collectBeliefSupport(belief.id)` once
+   * per belief candidate (~250 on a warm recall). Each call ran a
+   * `getBeliefRow`, a `derivationsForChild` and one `getEvidenceRow` /
+   * `ownerOf` (another `getPrincipal`) per parent — 1,500+ N+1 SQL round-trips
+   * in the previously untimed fusion tail. This walks the *same*
+   * belief→evidence / belief→belief graph with **one batched, PK-indexed**
+   * `child_id IN (…)` read per BFS round, resolves belief and evidence owners
+   * from the already-materialized visibility maps in O(1) RAM, and falls back
+   * to a single PK read only for a parent missing from those maps.
+   *
+   * Returns the subset of `beliefIds` whose reachable owner set holds at least
+   * two distinct principals — the only thing the boost reads (`owners.size >=
+   * 2`). The per-seed `seen` set matches the recursive walk exactly, so a
+   * belief→belief diamond counts each path like the original.
+   */
+  private batchBeliefMultiOwnerSupport(
+    scopeId: string,
+    beliefIds: readonly string[],
+    evidenceVisible: Map<string, EvidenceRow>,
+    beliefsVisible: Map<string, BeliefRow>,
+  ): Set<string> {
+    const seeds = [...new Set(beliefIds)];
+    const ownersBySeed = new Map<string, Set<string>>();
+    const visitedBySeed = new Map<string, Set<string>>();
+    /** belief id -> seeds whose walk currently sits at that belief. */
+    let frontier = new Map<string, Set<string>>();
+    for (const id of seeds) {
+      const belief = beliefsVisible.get(id) ?? this.getBeliefRow(id);
+      if (!belief) continue;
+      const owners = new Set<string>([belief.owner_principal_id]);
+      ownersBySeed.set(id, owners);
+      visitedBySeed.set(id, new Set<string>([id]));
+      const waiting = frontier.get(id);
+      if (waiting) waiting.add(id);
+      else frontier.set(id, new Set<string>([id]));
+    }
+    let rounds = 0;
+    while (frontier.size > 0 && rounds < BATCH_SUPPORT_MAX_ROUNDS) {
+      rounds += 1;
+      const rowsByChild = new Map<string, DerivationRow[]>();
+      for (const row of this.queryIn<DerivationRow>(
+        `SELECT child_id, parent_type, parent_id, edge_strength, scope_id, created_at
+           FROM derivations WHERE child_id IN (__IDS__)`,
+        [...frontier.keys()],
+      )) {
+        if (row.scope_id !== scopeId) continue;
+        const list = rowsByChild.get(row.child_id);
+        if (list) list.push(row);
+        else rowsByChild.set(row.child_id, [row]);
+      }
+      const next = new Map<string, Set<string>>();
+      for (const [childId, waitingSeeds] of frontier) {
+        const edges = rowsByChild.get(childId);
+        if (edges === undefined || edges.length === 0) continue;
+        for (const row of edges) {
+          for (const seed of waitingSeeds) {
+            const owners = ownersBySeed.get(seed);
+            if (owners === undefined) continue;
+            if (row.parent_type === "evidence") {
+              const evidence =
+                evidenceVisible.get(row.parent_id) ?? this.getEvidenceRow(row.parent_id);
+              if (evidence === undefined || evidence.scope_id !== scopeId) continue;
+              if (evidence.status !== "active") continue;
+              owners.add(this.ownerOf(evidence.recorded_by));
+              continue;
+            }
+            const visited = visitedBySeed.get(seed);
+            if (visited === undefined || visited.has(row.parent_id)) continue;
+            const parentBelief =
+              beliefsVisible.get(row.parent_id) ?? this.getBeliefRow(row.parent_id);
+            if (parentBelief === undefined || parentBelief.scope_id !== scopeId) continue;
+            visited.add(row.parent_id);
+            owners.add(parentBelief.owner_principal_id);
+            const pending = next.get(row.parent_id);
+            if (pending) pending.add(seed);
+            else next.set(row.parent_id, new Set<string>([seed]));
+          }
+        }
+      }
+      frontier = next;
+    }
+    const multi = new Set<string>();
+    for (const [seed, owners] of ownersBySeed) {
+      if (owners.size >= 2) multi.add(seed);
+    }
+    return multi;
   }
 
   /**
@@ -6078,7 +6271,6 @@ export class CortexEngine {
     inputs: readonly BeliefInput[],
     signer: PrincipalKeypair,
   ): Promise<BeliefBatchResult> {
-    this.tokenDocFreqCache.clear();
     this.evidencePlaintextCache.clear();
     this.noteScopeWrite();
     const principal = this.requirePrincipal(signer);
@@ -6381,7 +6573,6 @@ export class CortexEngine {
   }
 
   forget(input: ForgetInput, signer: PrincipalKeypair): ForgetResult {
-    this.tokenDocFreqCache.clear();
     this.evidencePlaintextCache.clear();
     this.noteScopeWrite(input.scopeId);
     this.requirePrincipal(signer);
@@ -6608,7 +6799,6 @@ export class CortexEngine {
     input: SupersedeEvidenceInput,
     signer: PrincipalKeypair,
   ): SupersedeEvidenceResult {
-    this.tokenDocFreqCache.clear();
     this.evidencePlaintextCache.clear();
     this.noteScopeWrite(input.scopeId);
     this.requirePrincipal(signer);
@@ -6764,7 +6954,6 @@ export class CortexEngine {
   }
 
   async rebuildFromEvidence(scopeId?: string, signer?: PrincipalKeypair): Promise<RebuildResult> {
-    this.tokenDocFreqCache.clear();
     this.evidencePlaintextCache.clear();
     this.noteScopeWrite(scopeId);
     const scopes = scopeId ? [this.requireScope(scopeId)] : this.listScopes();
@@ -7206,20 +7395,14 @@ export class CortexEngine {
     fastEvidenceOnly = false,
   ): Array<{ id: string; name: string; normalized_name: string }> {
     if (tokens.length === 0 || normalizedQuery.length === 0) return [];
-    type EntityRow = { id: string; name: string; normalized_name: string };
-    type AliasRow = EntityRow & { normalized_alias: string };
     const queryTerms = entityNameTerms(normalizedQuery);
     if (queryTerms.length === 0) return [];
     // The fast pass mirrors the promoted Auto-KG layer an unenriched Tier C
     // engine owns. It must key on the immutable `ent_auto_*` id because
     // enrichment upgrades `kind` in place; `kind = 'auto'` alone drops every
     // upgraded entity.
-    const fastAutoEntityFilter = fastEvidenceOnly
-      ? " AND (kind = 'auto' OR id GLOB 'ent_auto_*')"
-      : "";
-    const fastAutoAliasFilter = fastEvidenceOnly
-      ? " AND (e.kind = 'auto' OR e.id GLOB 'ent_auto_*')"
-      : "";
+    const autoEntityAllowed = (row: EntitySearchRow): boolean =>
+      !fastEvidenceOnly || row.kind === "auto" || row.id.startsWith("ent_auto_");
     /**
      * Tier C parity for the fast pass: promotion writes only acronym aliases
      * (`linkAcronymAliases()`), while Tier D enrichment adds thousands of
@@ -7227,18 +7410,24 @@ export class CortexEngine {
      * abbreviates its entity's own name may participate, so a `routed_fast`
      * query cannot resolve an LLM-only surface Tier C never had.
      */
-    const fastAliasParity = (row: AliasRow): boolean =>
+    const fastAliasParity = (row: EntityAliasSearchRow): boolean =>
       !fastEvidenceOnly ||
       (row.id.startsWith("ent_auto_") && matchesAcronym(row.normalized_alias, row.name));
     const termSet = new Set(queryTerms);
-    const best = new Map<string, { row: EntityRow; score: number }>();
-    const consider = (row: EntityRow, surface = row.normalized_name): void => {
+    const best = new Map<string, { row: EntitySearchRow; score: number }>();
+    const consider = (row: EntitySearchRow, surface = row.normalized_name): void => {
       if (surface.length < 2 || row.normalized_name.length < 2) return;
       const score = entityNameMentionScore(normalizedQuery, termSet, surface);
       if (score <= 0) return;
       const existing = best.get(row.id);
       if (!existing || existing.score < score) best.set(row.id, { row, score });
     };
+
+    // Wave 6 perf: every pass below reads the per-scope in-RAM search index
+    // (re-keyed by `knownEntityWatermark`), so a warm recall issues **zero**
+    // `LIKE '%tok%'` scans over `entities` / `entity_aliases` and rebuilds no
+    // exact-form maps.
+    const index = this.scopeEntitySearchIndex(scopeId);
 
     // 1) Exact phrase mentions of any contiguous query-term run.
     const phrases = new Set<string>();
@@ -7248,13 +7437,11 @@ export class CortexEngine {
         phrases.add(queryTerms.slice(start, start + size).join(" "));
       }
     }
-    for (const row of this.queryIn<EntityRow>(
-      `SELECT id, name, normalized_name FROM entities
-        WHERE scope_id = ? AND normalized_name IN (__IDS__)${fastAutoEntityFilter}`,
-      [...phrases],
-      [scopeId],
-    )) {
-      consider(row);
+    for (const phrase of phrases) {
+      for (const row of index.byName.get(phrase) ?? []) {
+        if (!autoEntityAllowed(row)) continue;
+        consider(row);
+      }
     }
 
     // 1b) Exact alias phrases: "MOCA" must seed "Museum of Crypto Art" so its
@@ -7262,18 +7449,12 @@ export class CortexEngine {
     //     canonical-name hit. Empty alias tables leave recall unchanged. The
     //     evidence-only fast pass still reads the aliases promotion writes for
     //     the promoted graph, but only when the alias points at an auto-origin
-    //     entity (Tier C has no LLM alias layer), matching its SQLite work.
-    for (const row of this.queryIn<AliasRow>(
-      `SELECT e.id AS id, e.name AS name, e.normalized_name AS normalized_name,
-              a.normalized_alias AS normalized_alias
-         FROM entity_aliases a
-         JOIN entities e ON e.id = a.entity_id AND e.scope_id = a.scope_id
-        WHERE a.scope_id = ? AND a.normalized_alias IN (__IDS__)${fastAutoAliasFilter}`,
-      [...phrases],
-      [scopeId],
-    )) {
-      if (!fastAliasParity(row)) continue;
-      consider(row, row.normalized_alias);
+    //     entity (Tier C has no LLM alias layer).
+    for (const phrase of phrases) {
+      for (const row of index.byAlias.get(phrase) ?? []) {
+        if (!fastAliasParity(row)) continue;
+        consider(row, row.normalized_alias);
+      }
     }
 
     // 2) Bounded partial/stem-tolerant scan over the most distinctive terms.
@@ -7285,32 +7466,41 @@ export class CortexEngine {
       .sort((a, b) => b.length - a.length || (a < b ? -1 : 1))
       .slice(0, ENTITY_MATCH_QUERY_TERMS);
     if (scannedTerms.length > 0) {
-      const likeClauses = scannedTerms.map(() => "normalized_name LIKE ?").join(" OR ");
-      const rows = this.writeGateway.all<EntityRow>(
-        `SELECT id, name, normalized_name FROM entities
-          WHERE scope_id = ? AND (${likeClauses})${fastAutoEntityFilter}
-          ORDER BY length(normalized_name) ASC
-          LIMIT ${ENTITY_MATCH_SCAN_LIMIT}`,
-        [scopeId, ...scannedTerms.map((term) => `%${term}%`)],
+      // Reproduces `normalized_name LIKE '%term%' ... ORDER BY length(...)
+      // LIMIT 200` over the in-RAM rows: same candidate set, same length-first
+      // truncation, no SQLite scan or sort.
+      const nameMatches: EntitySearchRow[] = [];
+      for (const [normalizedName, rows] of index.byName) {
+        if (!scannedTerms.some((term) => normalizedName.includes(term))) continue;
+        for (const row of rows) {
+          if (!autoEntityAllowed(row)) continue;
+          nameMatches.push(row);
+        }
+      }
+      nameMatches.sort(
+        (a, b) =>
+          a.normalized_name.length - b.normalized_name.length ||
+          (a.id < b.id ? -1 : 1),
       );
-      for (const row of rows) consider(row);
+      for (const row of nameMatches.slice(0, ENTITY_MATCH_SCAN_LIMIT)) consider(row);
     }
 
     // 2b) Bounded alias scan for stem-inflected / partial alias mentions.
     if (scannedTerms.length > 0) {
-      const aliasLikeClauses = scannedTerms.map(() => "a.normalized_alias LIKE ?").join(" OR ");
-      const aliasRows = this.writeGateway.all<AliasRow>(
-        `SELECT e.id AS id, e.name AS name, e.normalized_name AS normalized_name,
-                a.normalized_alias AS normalized_alias
-           FROM entity_aliases a
-           JOIN entities e ON e.id = a.entity_id AND e.scope_id = a.scope_id
-          WHERE a.scope_id = ? AND (${aliasLikeClauses})${fastAutoAliasFilter}
-          ORDER BY length(a.normalized_alias) ASC
-          LIMIT ${ENTITY_MATCH_SCAN_LIMIT}`,
-        [scopeId, ...scannedTerms.map((term) => `%${term}%`)],
+      const aliasMatches: EntityAliasSearchRow[] = [];
+      for (const [alias, rows] of index.byAlias) {
+        if (!scannedTerms.some((term) => alias.includes(term))) continue;
+        for (const row of rows) {
+          if (!fastAliasParity(row)) continue;
+          aliasMatches.push(row);
+        }
+      }
+      aliasMatches.sort(
+        (a, b) =>
+          a.normalized_alias.length - b.normalized_alias.length ||
+          (a.id < b.id ? -1 : 1),
       );
-      for (const row of aliasRows) {
-        if (!fastAliasParity(row)) continue;
+      for (const row of aliasMatches.slice(0, ENTITY_MATCH_SCAN_LIMIT)) {
         consider(row, row.normalized_alias);
       }
     }
@@ -7325,6 +7515,66 @@ export class CortexEngine {
       )
       .slice(0, PPR_MAX_SEED_ENTITIES)
       .map((entry) => entry.row);
+  }
+
+  /**
+   * Wave 6 perf: per-scope in-RAM entity/alias search index.
+   *
+   * `matchQueryEntities` used to run two `LIKE '%tok%'` full scans (over every
+   * `entities` row and every `entity_aliases` row, 39k+ on the live corpus)
+   * plus two `ORDER BY length(…)` sorts on every recall, all outside any timed
+   * phase. This reads the scope's rows once per `knownEntityWatermark` and
+   * keeps the exact-form maps alongside, so the exact/alias/partial passes are
+   * Map lookups or a bounded RAM substring scan. The watermark already covers
+   * both tables' `scope_change_epochs` triggers, external commits
+   * (`PRAGMA data_version`) and every `noteScopeWrite`.
+   */
+  private scopeEntitySearchIndex(scopeId: string): {
+    entities: EntitySearchRow[];
+    aliases: EntityAliasSearchRow[];
+    byName: Map<string, EntitySearchRow[]>;
+    byAlias: Map<string, EntityAliasSearchRow[]>;
+  } {
+    const watermark = this.knownEntityWatermark(scopeId);
+    const cached = this.entitySearchCache.get(scopeId);
+    if (cached !== undefined && cached.watermark === watermark) return cached;
+    let entities: EntitySearchRow[] = [];
+    try {
+      entities = this.writeGateway.all<EntitySearchRow>(
+        `SELECT id, name, normalized_name, kind FROM entities WHERE scope_id = ?`,
+        [scopeId],
+      );
+    } catch {
+      entities = [];
+    }
+    let aliases: EntityAliasSearchRow[] = [];
+    try {
+      aliases = this.writeGateway.all<EntityAliasSearchRow>(
+        `SELECT e.id AS id, e.name AS name, e.normalized_name AS normalized_name,
+                e.kind AS kind, a.normalized_alias AS normalized_alias
+           FROM entity_aliases a
+           JOIN entities e ON e.id = a.entity_id AND e.scope_id = a.scope_id
+          WHERE a.scope_id = ?`,
+        [scopeId],
+      );
+    } catch {
+      aliases = [];
+    }
+    const byName = new Map<string, EntitySearchRow[]>();
+    for (const row of entities) {
+      const list = byName.get(row.normalized_name);
+      if (list) list.push(row);
+      else byName.set(row.normalized_name, [row]);
+    }
+    const byAlias = new Map<string, EntityAliasSearchRow[]>();
+    for (const row of aliases) {
+      const list = byAlias.get(row.normalized_alias);
+      if (list) list.push(row);
+      else byAlias.set(row.normalized_alias, [row]);
+    }
+    const value = { watermark, entities, aliases, byName, byAlias };
+    this.setBoundedScopeMemo(this.entitySearchCache, scopeId, value);
+    return value;
   }
 
   /**
@@ -7990,13 +8240,15 @@ export class CortexEngine {
    * because only the former can own an acronym and only the latter can own a
    * demonym.
    */
-  private buildQueryEntityIndex(scopeId: string, fastEvidenceOnly = false): {
-    known: { entities: KnownEntity[]; aliases: Map<string, string> };
-    exact: Map<string, string[]>;
-    multiWord: KnownEntity[];
-    singleWord: KnownEntity[];
-    acronyms: KnownEntity[];
-  } {
+  private buildQueryEntityIndex(scopeId: string, fastEvidenceOnly = false): QueryEntityIndex {
+    // Wave 6 perf: the derived index is a pure function of the known-entity
+    // dictionary, so the per-recall rebuild of `exact` / `multiWord` /
+    // `singleWord` / `acronyms` / `byId` is memoized under the same O(1)
+    // `knownEntityWatermark` the dictionary itself uses.
+    const key = `${scopeId}\u0000${fastEvidenceOnly ? "fast" : "full"}`;
+    const watermark = this.knownEntityWatermark(scopeId);
+    const cached = this.queryEntityIndexCache.get(key);
+    if (cached !== undefined && cached.watermark === watermark) return cached.value;
     const known = this.loadScopeKnownEntities(scopeId, fastEvidenceOnly);
     const exact = new Map<string, string[]>();
     const multiWord: KnownEntity[] = [];
@@ -8030,13 +8282,16 @@ export class CortexEngine {
       }
     }
     for (const [alias, id] of known.aliases) addForm(alias, id);
-    return {
+    const value: QueryEntityIndex = {
       known,
       exact,
       multiWord: multiWord.slice(0, 600),
       singleWord: singleWord.slice(0, 600),
       acronyms: acronyms.slice(0, 600),
+      byId: new Map(known.entities.map((entity) => [entity.id, entity])),
     };
+    this.setBoundedScopeMemo(this.queryEntityIndexCache, key, { watermark, value });
+    return value;
   }
 
   /**
@@ -8183,7 +8438,8 @@ export class CortexEngine {
       return { matched, seedStats: [], aliasExpansionTokens: [] };
     }
     const ids = new Set(matched.map((entity) => entity.id));
-    const byId = new Map(index.known.entities.map((entity) => [entity.id, entity]));
+    // Wave 6 perf: `byId` is built once with the memoized query entity index.
+    const byId = index.byId;
     const surfaces = this.queryAnchorSurfaces(query);
     const seedStats: SeedResolutionStat[] = [];
     const aliasExpansionTokens: string[] = [];
@@ -9544,11 +9800,15 @@ export class CortexEngine {
       .map((node) => node.id);
     const itemIds = [...nodes.values()].filter((node) => node.type !== "entity").map((node) => node.id);
     if (beliefItemIds.length > 0) {
+      // Wave 6 perf: `child_id` leads `idx_derivations_child`, so the bare
+      // `child_id IN (…)` seek replaces a whole-scope scan of the
+      // `(scope_id, …)` index (~200k rows). The scope filter is applied in JS;
+      // `applyDerivation` re-checks visibility through the scope's own maps.
       for (const row of this.queryIn<DerivationRow>(
-        `SELECT child_id, parent_type, parent_id, edge_strength, scope_id, created_at FROM derivations WHERE scope_id = ? AND child_id IN (__IDS__) LIMIT ${PPR_MAX_EDGES}`,
+        `SELECT child_id, parent_type, parent_id, edge_strength, scope_id, created_at FROM derivations WHERE child_id IN (__IDS__) LIMIT ${PPR_MAX_EDGES}`,
         beliefItemIds,
-        [scopeId],
       )) {
+        if (row.scope_id !== scopeId) continue;
         applyDerivation(row);
       }
       for (const row of this.queryIn<DerivationRow>(
@@ -10309,8 +10569,9 @@ export class CortexEngine {
    */
   private tokenDocFreq(scopeId: string, token: string): number {
     const key = `${scopeId}\u0000${token}`;
+    const watermark = this.evidenceVisibilityWatermark(scopeId);
     const cached = this.tokenDocFreqCache.get(key);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined && cached.watermark === watermark) return cached.value;
     let docFreq = 0;
     try {
       const row = this.writeGateway.get<{ n: number }>(
@@ -10322,7 +10583,12 @@ export class CortexEngine {
     } catch {
       docFreq = 0;
     }
-    this.tokenDocFreqCache.set(key, docFreq);
+    this.tokenDocFreqCache.set(key, { watermark, value: docFreq });
+    while (this.tokenDocFreqCache.size > MAX_TOKEN_DOC_FREQ_ENTRIES) {
+      const oldest = this.tokenDocFreqCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.tokenDocFreqCache.delete(oldest);
+    }
     return docFreq;
   }
 
@@ -10551,19 +10817,57 @@ export class CortexEngine {
         );
       }
       // (2) Token-presence pass: every query token must occur in the key.
-      const like = searchTokens
-        .map(() => "(lower(claim_key) LIKE ? ESCAPE '\\' OR normalized_claim LIKE ? ESCAPE '\\')")
+      //
+      // Wave 6 perf: the old unindexed `lower(claim_key) LIKE '%tok%'`
+      // disjunction was a full scan of every belief in the scope (~300 MB on a
+      // 158k-belief scope) on every recall, and it sat *outside*
+      // `phases.ftsMs`. `belief_fts` already indexes the claim key (twice, per
+      // `beliefFtsText`), so one FTS match yields the same token-presence
+      // candidates; each is re-verified in JS against the visible belief's own
+      // key text, preserving the arm's "every token must occur in the key"
+      // semantics exactly.
+      const ftsMatch = searchTokens
+        .map((token) => `"${token.replace(/"/gu, "")}"`)
         .join(" AND ");
-      const likeParams = searchTokens.flatMap((token) => {
-        const escaped = token.replace(/[\\%_]/gu, (char) => `\\${char}`);
-        return [`%${escaped.toLowerCase()}%`, `%${escaped}%`];
-      });
-      collect(
-        `SELECT id, claim_key, normalized_claim, seq FROM beliefs
-          WHERE scope_id = ? AND ${like}
-          ORDER BY seq LIMIT ${CLAIM_KEY_LOOKUP_LIMIT}`,
-        [scopeId, ...likeParams],
-      );
+      const candidateIds = new Set<string>();
+      if (ftsMatch.length > 0) {
+        try {
+          const found = this.writeGateway.all<{ id: string }>(
+            `SELECT id FROM belief_fts
+              WHERE belief_fts MATCH ? AND scope_id = ?
+              LIMIT ${CLAIM_KEY_LOOKUP_LIMIT * 4}`,
+            [ftsMatch, scopeId],
+          );
+          for (const row of found) candidateIds.add(row.id);
+        } catch {
+          // A malformed FTS expression contributes nothing here.
+        }
+      }
+      // Small scopes: FTS tokenisation can miss a punctuation-split key token
+      // the old substring `LIKE` reached. Scanning the already-in-RAM
+      // visibility map is < 0.2 ms at this size and never touches SQL; large
+      // scopes rely on the FTS index alone and never run a `beliefs` scan.
+      if (beliefsVisible.size <= CLAIM_KEY_INSCOPE_SCAN_MAX) {
+        for (const belief of beliefsVisible.values()) {
+          if (candidateIds.has(belief.id)) continue;
+          const haystack =
+            `${belief.claim_key}\u0000${belief.normalized_claim}`.toLowerCase();
+          if (searchTokens.every((token) => haystack.includes(token.toLowerCase()))) {
+            candidateIds.add(belief.id);
+          }
+        }
+      }
+      for (const id of candidateIds) {
+        if (seen.has(id)) continue;
+        const belief = beliefsVisible.get(id);
+        if (!belief) continue;
+        const claimKey = belief.claim_key ?? "";
+        const normalizedClaim = belief.normalized_claim ?? "";
+        const haystack = `${claimKey}\u0000${normalizedClaim}`.toLowerCase();
+        if (!searchTokens.every((token) => haystack.includes(token.toLowerCase()))) continue;
+        seen.add(id);
+        rows.push({ id, claim_key: claimKey, normalized_claim: normalizedClaim, seq: belief.seq });
+      }
     } catch {
       // A malformed lookup contributes nothing; every other leg still ranks.
       return [];
@@ -12098,6 +12402,11 @@ export class CortexEngine {
     // set to `false` disables exactly one leg for this request. Declared before
     // the lexical legs because the Wave 35 query-side levers gate them.
     const ablation = request.ablation ?? {};
+    const ftsRareEvidence: Array<{ id: string; type: "evidence"; score: number }> = [];
+    // Wave 6 perf: `idfTokenWeights` issues one FTS5 posting-list COUNT per
+    // token, so it is lexical (SQL) work and belongs inside `phases.ftsMs`
+    // rather than in the untimed gap before it.
+    const ftsStartedAt = performance.now();
     // IDF weights steer both the coverage rescore and the rare-term leg. They
     // are only worth the per-token posting-list COUNT for a real multi-term
     // query; a two-word lookup gains nothing.
@@ -12105,8 +12414,6 @@ export class CortexEngine {
       tokens.length >= IDF_RARE_MIN_TOKENS
         ? this.idfTokenWeights(scope.id, tokens, evidenceVisible.size)
         : new Map<string, number>();
-    const ftsRareEvidence: Array<{ id: string; type: "evidence"; score: number }> = [];
-    const ftsStartedAt = performance.now();
     if (tokens.length > 0) {
       // Wave 34 A2: German diacritic/compound foldings as extra FTS OR terms.
       // Pure and deterministic; returns `[]` for an English/no-umlaut query, so
@@ -12554,8 +12861,12 @@ export class CortexEngine {
       return exactFullQueryCosines.get(id);
     };
 
-    const visibleEvidenceIds = new Set(evidenceVisible.keys());
-    const visibleBeliefIds = new Set(beliefsVisible.keys());
+    // Wave 6 perf: zero-copy id views. The lift takes the materialized
+    // visibility Maps straight (they satisfy `{ size, has }` structurally), and
+    // the additive index legs below only read `size`/`has` from their
+    // `visibleEvidenceIds` argument, so neither a 218k-key evidence Set nor a
+    // 218k-key belief Set is allocated per recall.
+    const visibleEvidenceIds = idViewOfMap(evidenceVisible);
     /** Verbatim belief quotes per evidence id, used to anchor rerank excerpts. */
     const quotesById = new Map<string, string[]>();
 
@@ -12593,8 +12904,8 @@ export class CortexEngine {
               leg: "fts" as const,
             })),
           ],
-          visibleEvidenceIds,
-          visibleBeliefIds,
+          visibleEvidenceIds: evidenceVisible,
+          visibleBeliefIds: beliefsVisible,
         });
       } catch {
         // The lift is an additive leg; an index outage loses nothing else.
@@ -15630,7 +15941,6 @@ export class CortexEngine {
       if (!pprRankById.has(hit.id)) pprRankById.set(hit.id, rank);
     });
 
-    const supportCache = new Map<string, { owners: Set<string>; roots: Set<string> }>();
     const now = this.nowFn();
     // Temporal intent only when the caller did not pin an as-of view: an
     // explicit `asOfValid` is an authority, a query cue is only a hint.
@@ -15685,7 +15995,23 @@ export class CortexEngine {
             denseCalibrated: true,
           })
         : new Map<string, number>();
-    phases.fusionMs = roundMs(performance.now() - fusionStartedAt);
+    // Wave 6 perf: resolve multi-owner support for every belief candidate with
+    // ONE batched derivation walk instead of a `collectBeliefSupport` N+1
+    // cascade per candidate inside the boost `.map`.
+    const beliefCandidateIds = fastEvidenceOnly
+      ? []
+      : [...fused.values()]
+          .filter((candidate) => candidate.type === "belief")
+          .map((candidate) => candidate.id);
+    const multiOwnerSupportedBeliefs =
+      beliefCandidateIds.length > 0
+        ? this.batchBeliefMultiOwnerSupport(
+            scope.id,
+            beliefCandidateIds,
+            evidenceVisible,
+            beliefsVisible,
+          )
+        : new Set<string>();
     const candidates = [...fused.values()]
       .map((candidate) => {
         let factor = 1;
@@ -15724,12 +16050,9 @@ export class CortexEngine {
           const belief = beliefsVisible.get(candidate.id);
           if (belief) {
             if (belief.standing === "contested") factor -= 0.05;
-            let support = supportCache.get(belief.id);
-            if (!support) {
-              support = this.collectBeliefSupport(belief.id);
-              supportCache.set(belief.id, support);
-            }
-            if (support.owners.size >= 2) factor += 0.05;
+            // Batched above: zero per-candidate `getBeliefRow` /
+            // `derivationsForChild` / `getEvidenceRow` / `ownerOf` round-trips.
+            if (multiOwnerSupportedBeliefs.has(belief.id)) factor += 0.05;
           }
         }
         const titleAnchorBonus = titleAnchorBoosts.get(candidate.id) ?? 0;
@@ -15799,6 +16122,11 @@ export class CortexEngine {
         if (capped) candidates.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
       }
     }
+    // Wave 6 perf: `fusionMs` now closes *after* the recency/temporal/quality
+    // boost, the batched belief-support pass and the final sort, so all of that
+    // previously untimed work is honestly accounted for instead of hiding in
+    // the gap between `fusionMs` and the next named phase.
+    phases.fusionMs = roundMs(performance.now() - fusionStartedAt);
     // Global sensemaking: broad / aggregation questions must cover themes, not
     // return the third chunk of the document already ranked #1. Chunks beyond
     // the second from one source drop below distinct high-scoring sources.
@@ -21786,7 +22114,6 @@ export class CortexEngine {
   }
 
   async importSyncBundle(bundle: SyncBundle, signer?: PrincipalKeypair): Promise<SyncImportResult> {
-    this.tokenDocFreqCache.clear();
     this.evidencePlaintextCache.clear();
     this.noteScopeWrite(bundle?.scopeId);
     if (!bundle || !bundle.scopeId) {
