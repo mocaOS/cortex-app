@@ -258,7 +258,7 @@ served stale.
 | `cortexd-full` ONNX path | compiled and type-checked against `ort` 2.0.0-rc.15 locally; the model load itself is gated by the `ort` feature |
 | 13-step deletion (both `crypto_shred` modes) + 20 acceptance subset | ported in `tests/conformance.rs` and `tests/retrieval.rs`; `verify --self-check` runs the native subset |
 
-Local verification on the authoring machine: `cargo test` (62 unit + 40
+Local verification on the authoring machine: `cargo test` (62 unit + 43
 integration tests: conformance, retrieval and schema parity),
 `cargo clippy --all-targets -- -D warnings`, a `--release` build and
 `cortexd verify --self-check` (schema, audit chain, FTS tokenizer, vector and

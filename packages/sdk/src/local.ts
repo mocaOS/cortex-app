@@ -571,6 +571,7 @@ export class LocalCortexClient implements CortexClientInterface {
           scopeId,
           evidenceId,
           ...(input.limit !== undefined ? { limit: input.limit } : {}),
+          ...(input.reason ? { reason: input.reason } : {}),
         },
         this.identity,
       );
@@ -579,7 +580,10 @@ export class LocalCortexClient implements CortexClientInterface {
       scopeId,
       sourcePrefix as string,
       this.identity,
-      input.limit !== undefined ? { limit: input.limit } : {},
+      {
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        ...(input.reason ? { reason: input.reason } : {}),
+      },
     );
   }
 
@@ -590,7 +594,10 @@ export class LocalCortexClient implements CortexClientInterface {
       scopeId,
       this.writeSourcePrefix(input.sourcePrefix),
       this.identity,
-      input.limit !== undefined ? { limit: input.limit } : {},
+      {
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        ...(input.reason ? { reason: input.reason } : {}),
+      },
     );
   }
 

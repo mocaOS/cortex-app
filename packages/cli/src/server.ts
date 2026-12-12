@@ -2100,12 +2100,14 @@ export function archiveFromPayload(
 ): JsonObject {
   const target = resolveArchiveTarget(payload, ctx, auth);
   const limit = archiveLimit(payload);
+  const reason = pickString(payload, ["reason"]);
   const result = ctx.engine.archiveEvidence(
     {
       scopeId: target.scopeId,
       ...(target.evidenceId ? { evidenceId: target.evidenceId } : {}),
       ...(target.sourcePrefix ? { sourcePrefix: target.sourcePrefix } : {}),
       ...(limit !== undefined ? { limit } : {}),
+      ...(reason ? { reason } : {}),
     },
     ctx.signer,
   );
@@ -7708,7 +7710,10 @@ export function coerceSyncBundle(value: unknown): SyncBundle {
             .filter((entry) => typeof entry?.["beliefId"] === "string")
             .map((entry) => ({
               beliefId: entry["beliefId"] as string,
-              invalidAt: typeof entry["invalidAt"] === "number" ? entry["invalidAt"] : null,
+              invalidAt:
+                typeof entry["invalidAt"] === "number" && Number.isFinite(entry["invalidAt"])
+                  ? entry["invalidAt"]
+                  : null,
             })),
         }
       : {}),

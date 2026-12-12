@@ -2237,7 +2237,7 @@ export const CLIENT_CORE = `
         } else if (aborted) {
           notify('info', 'BULK FORGET ABORTED · committed batches kept');
         } else if (interrupted) {
-          notify('info', 'BULK FORGET INTERRUPTED · the daemon will resume the durable job');
+          notify('info', 'BULK FORGET INTERRUPTED · remaining rows stay unretracted — re-run forget to continue');
         } else {
           notify('ok', 'BULK FORGET COMPLETE · documents refreshed');
         }
