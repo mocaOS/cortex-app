@@ -23,6 +23,7 @@ import { normalizeClaimValueKey, normalizeValueKey } from "./crypto.ts";
 import type { CortexEngine } from "./engine.ts";
 import {
   CortexError,
+  isEvidenceStatusAlive,
   type BeliefRecord,
   type IntegrityLevel,
   type Standing,
@@ -499,7 +500,7 @@ export function compileSkillFromGraph(
       }
       if (!record) {
         warnings.push(`cited evidence ${evidenceId} for ${belief.id} is missing`);
-      } else if (record.status !== "active") {
+      } else if (!isEvidenceStatusAlive(record.status)) {
         warnings.push(`cited evidence ${evidenceId} for ${belief.id} is ${record.status}`);
       }
     }
@@ -652,7 +653,7 @@ export function checkCompiledSkillFreshness(
       reasons.push(`evidence ${cited.evidenceId} moved out of scope ${scopeId}`);
       continue;
     }
-    if (record.status !== "active") {
+    if (!isEvidenceStatusAlive(record.status)) {
       staleEvidenceIds.add(cited.evidenceId);
       reasons.push(`evidence ${cited.evidenceId} is ${record.status}`);
       continue;

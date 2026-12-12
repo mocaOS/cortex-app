@@ -38,6 +38,8 @@ export interface ScopeStatsRecord extends ScopeRecord {
     beliefs: number;
     contested: number;
     retractedEvidence: number;
+    /** Evidence rows parked by `archiveEvidence()` (hidden from recall, still citable). */
+    archivedEvidence: number;
     entities: number;
     relations: number;
   };
@@ -128,6 +130,27 @@ export interface EvidenceMedia {
   sha256?: string;
 }
 
+export type EvidenceStatus = "active" | "archived" | "retracted";
+
+/**
+ * Visibility predicate: only `active` evidence is recalled, indexed and listed
+ * by default. Archived evidence stays a valid citation anchor but is not a
+ * recall candidate; retracted evidence is not even alive.
+ */
+export function isEvidenceStatusVisible(status: EvidenceStatus | string): boolean {
+  return status === "active";
+}
+
+/**
+ * Liveness predicate: archived evidence still supports the beliefs derived
+ * from it (a citation anchor and an independent support root), so every
+ * cascade / support / provenance check must use this instead of an `active`
+ * comparison.
+ */
+export function isEvidenceStatusAlive(status: EvidenceStatus | string): boolean {
+  return status === "active" || status === "archived";
+}
+
 export interface EvidenceInput {
   scopeId: string;
   content: string;
@@ -160,6 +183,15 @@ export interface EvidenceRecord {
   validAt?: number;
   recordedAt: number;
   expiredAt?: number;
+  /**
+   * `active`, `retracted`, and — at runtime — `archived`.
+   *
+   * The field stays typed as the pre-archive two-state union so existing
+   * downstream consumers (`portable sync bundles`, adapters) keep compiling;
+   * `EvidenceStatus` is the exhaustive public union and
+   * `isEvidenceStatusVisible()` / `isEvidenceStatusAlive()` are the supported
+   * predicates. `getEvidence()` reports the exact archived status.
+   */
   status: "active" | "retracted";
   integrity: IntegrityLevel;
   embedderId: string;
@@ -311,6 +343,13 @@ export interface DerivationEdge {
   edgeStrength: "strict" | "weak";
   scopeId: string;
   createdAt: number;
+  /**
+   * `true` when this edge was attached to an already-signed belief by an
+   * idempotent corroboration / paraphrase replay. Such an edge is support, not
+   * part of the signed `payload_hash` preimage, so `verifyAuditChain()` only
+   * hashes edges with `attached_after_sign = 0`.
+   */
+  attachedAfterSign?: boolean;
 }
 
 export interface TombstoneRecord {
@@ -335,6 +374,8 @@ export type AuditEntryType =
   | "belief.retract"
   | "forget"
   | "evidence.supersede"
+  | "evidence.archive"
+  | "evidence.unarchive"
   | "tombstone"
   | "work_order.create"
   | "work_order.claim"
@@ -797,6 +838,67 @@ export interface ForgetResult {
 }
 
 /**
+ * Bulk forget: retract many evidence rows with ONE transaction, ONE derivation
+ * expansion and ONE provenance scrub / degree rebuild.
+ *
+ * Semantics are exactly N sequential `forget({ evidenceId })` calls: one
+ * value-keyed tombstone set per retracted evidence (OB-09), one `forget` audit
+ * entry per evidence, the same memo-repair cascade for dependent beliefs and
+ * the same `rebuild_summary` work orders for stale `summary` / `community`
+ * rows. The only difference is the cost, which no longer scales with
+ * `recomputeScopeDegrees()` per row.
+ */
+export interface ForgetBatchInput {
+  scopeId: string;
+  evidenceIds: readonly string[];
+  reason: string;
+  cryptoShred?: boolean;
+}
+
+export interface ForgetBatchResult {
+  scopeId: string;
+  tombstoneIds: string[];
+  retractedEvidenceIds: string[];
+  /** Input ids that do not exist in the scope (or were already retracted). */
+  failedEvidenceIds: string[];
+  retractedBeliefIds: string[];
+  survivingIndependentIds: string[];
+  rebuildWorkOrderIds: string[];
+  cryptoShredded: boolean;
+  auditHash: string;
+  signature: string;
+}
+
+/** Archive one evidence id, or every active id under a `source_uri` prefix. */
+export interface ArchiveEvidenceInput {
+  scopeId?: string;
+  evidenceId?: string;
+  sourcePrefix?: string;
+  limit?: number;
+}
+
+export interface ArchiveEvidenceResult {
+  scopeId: string;
+  archived: number;
+  evidenceIds: string[];
+  auditHash: string;
+}
+
+export interface UnarchiveEvidenceInput {
+  scopeId?: string;
+  evidenceId?: string;
+  sourcePrefix?: string;
+  limit?: number;
+}
+
+export interface UnarchiveEvidenceResult {
+  scopeId: string;
+  restored: number;
+  evidenceIds: string[];
+  auditHash: string;
+}
+
+/**
  * Retract ONE evidence row because a newer version of the same source replaced
  * it (an edited file, a rewritten wiki page) — never because the value is
  * banned.
@@ -1081,6 +1183,13 @@ export interface V1ImportOptions {
   batchSize?: number;
   /** Resume from persisted `import_checkpoints` rows (default `true`). */
   resume?: boolean;
+  /**
+   * Keep the per-stream `v1://…/<stream>.ndjson` provenance evidence rows in
+   * the active recall pool. Default `false`: they are archived immediately
+   * after creation, so they remain valid citation anchors for the imported
+   * beliefs without polluting recall, FTS, vectors or document listings.
+   */
+  keepStreamAnchors?: boolean;
   /** Optional progress callback fired per batch/phase. */
   onProgress?: (event: {
     phase: string;

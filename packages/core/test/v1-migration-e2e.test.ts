@@ -526,7 +526,7 @@ describe("v1.0 ZIP migration end-to-end", () => {
       expect(summary.evidenceIds).toHaveLength(10);
       expect(summary.beliefIds).toHaveLength(7);
 
-      const evidence = engine.listEvidence(scopeId);
+      const evidence = engine.listEvidence(scopeId, false, true);
       expect(evidence).toHaveLength(10);
       expect(evidence.filter((row) => row.sourceClass === "v1_import")).toHaveLength(7);
       expect(evidence.filter((row) => row.sourceClass === "v1_document")).toHaveLength(1);
@@ -678,7 +678,7 @@ describe("v1.0 ZIP migration end-to-end", () => {
       // that archive artifact is independent of the document. Retiring it too
       // leaves zero recalled occurrences of the forgotten claim at any level.
       const rawRelationships = engine
-        .listEvidence(scopeId)
+        .listEvidence(scopeId, false, true)
         .find((row) => row.sourceUri?.endsWith("/relationships.ndjson"));
       expect(rawRelationships).toBeDefined();
       engine.forget(

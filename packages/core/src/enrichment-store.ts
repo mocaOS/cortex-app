@@ -38,7 +38,7 @@
  */
 
 import { normalizeValueText, sha256Hex } from "./crypto.ts";
-import { WriteGateway } from "./gateway.ts";
+import { ensureCoreOpsIndexes, WriteGateway } from "./gateway.ts";
 import { bindParams, type DatabaseHandle } from "./sqlite.ts";
 import { isRetrievalStopword } from "./stopwords.ts";
 
@@ -195,6 +195,9 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
   // produced it, and a belief can point at the belief it replaced.
   ensureColumn(db, "relations", "schema_version", "TEXT");
   ensureColumn(db, "beliefs", "supersedes_belief_id", "TEXT");
+  // Wave D: the derived-column indexes become available together with the
+  // columns they cover, and are a no-op on every later open.
+  ensureCoreOpsIndexes(db);
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS entity_aliases (
@@ -1448,7 +1451,13 @@ export class EnrichmentStore {
     const conditions = ["e.scope_id = ?", "e.status = 'active'", "e.expired_at IS NULL"];
     const params: unknown[] = [scopeId];
     if (typeof options.minChars === "number" && options.minChars > 0) {
-      conditions.push("e.content IS NOT NULL", "length(e.content) >= ?");
+      // Crypto-shredded chunks have `content = NULL`; their true size is the
+      // `metadata.contentBytes` stamp written before encryption. Filtering on
+      // `content IS NOT NULL` silently dropped every shredded chunk from the
+      // enrichment queue.
+      conditions.push(
+        "COALESCE(LENGTH(e.content), CAST(json_extract(e.metadata_json, '$.contentBytes') AS INTEGER), 0) >= ?",
+      );
       params.push(options.minChars);
     }
     const modelId = options.modelId?.trim();
@@ -1935,6 +1944,7 @@ export class EnrichmentStore {
   scrubEvidenceProvenance(
     scopeId: string,
     retractedEvidenceIds: string[],
+    options: { deferDegrees?: boolean } = {},
   ): ScrubProvenanceResult {
     const retracted = new Set(uniqueExact(retractedEvidenceIds, Number.MAX_SAFE_INTEGER));
     const result: ScrubProvenanceResult = {
@@ -2160,8 +2170,11 @@ export class EnrichmentStore {
       }
 
       // Wave 31: rebuild (never patch) the incidence-degree cache once the
-      // relation/entity deletions above are final for this transaction.
-      if (degreesDirty) this.writeGateway.recomputeScopeDegrees(scopeId);
+      // relation/entity deletions above are final for this transaction. A
+      // batch forget defers it so N evidence rows pay one rebuild, not N.
+      if (degreesDirty && options.deferDegrees !== true) {
+        this.writeGateway.recomputeScopeDegrees(scopeId);
+      }
 
       return result;
     });

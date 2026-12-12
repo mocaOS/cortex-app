@@ -250,7 +250,7 @@ export function normalizeGainLabel(raw: unknown): SemanticGainLabel {
  * Base document URI: fragments (`#chunk-7`) and part markers (`?part=3`) are
  * chunk addressing, not document identity.
  */
-function baseDocumentUri(uri: string | undefined): string | undefined {
+export function baseDocumentUri(uri: string | undefined): string | undefined {
   if (typeof uri !== "string") return undefined;
   const trimmed = uri.trim();
   if (trimmed.length === 0) return undefined;

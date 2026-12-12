@@ -131,6 +131,32 @@ CREATE INDEX IF NOT EXISTS idx_beliefs_scope_contradicts
 `;
 
 /**
+ * Wave D (perf): covering indexes for bulk provenance maintenance.
+ *
+ * Both read paths — the `forget` cascade's provenance scrub and the
+ * case-insensitive `co_occurs` exclusion — scan one scope filtered by a
+ * derived column. `source_evidence_ids_json` is added by
+ * `ensureEnrichmentSchema()`, so these statements run from there once the
+ * columns exist; `CREATE INDEX IF NOT EXISTS` makes every later open a no-op.
+ * Purely additive, no schema version bump.
+ */
+export const CORE_OPS_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_relations_scope_predicate_ci
+  ON relations(scope_id, LOWER(predicate));
+CREATE INDEX IF NOT EXISTS idx_entities_scope_provenance
+  ON entities(scope_id, id) WHERE source_evidence_ids_json IS NOT NULL;
+`;
+
+/** Idempotently backfills the Wave D covering indexes on an open database. */
+export function ensureCoreOpsIndexes(db: DatabaseHandle): void {
+  try {
+    db.exec(CORE_OPS_INDEXES_SQL);
+  } catch {
+    // Read-only or pre-enrichment handles keep the identical query semantics.
+  }
+}
+
+/**
  * Full schema. `auto_entity_links` holds the automatically extracted entity
  * mentions (see `auto-graph.ts`); it is deliberately separate from the curated
  * `entities` / `entity_links` graph so curation stats, v1 imports and deletion
@@ -242,6 +268,11 @@ CREATE TABLE IF NOT EXISTS beliefs (
   payload_hash TEXT NOT NULL,
   signature TEXT NOT NULL,
   seq INTEGER NOT NULL,
+  -- Signed temporal boundary: supersede mutates invalid_at as an edit marker,
+  -- so the exact value the author signed must survive in its own column or
+  -- every superseded belief fails verifyAuditChain().
+  signed_invalid_at INTEGER,
+  signed_invalid_at_set INTEGER NOT NULL DEFAULT 0,
   metadata_json TEXT,
   UNIQUE(scope_id, seq)
 );
@@ -266,6 +297,10 @@ CREATE TABLE IF NOT EXISTS derivations (
   edge_strength TEXT NOT NULL,
   scope_id TEXT NOT NULL,
   created_at INTEGER NOT NULL,
+  -- 1 only for support edges attached to an already-signed belief by an
+  -- idempotent corroboration/paraphrase replay. Original creation edges keep
+  -- 0, so verifyAuditChain() can hash exactly the signed preimage.
+  attached_after_sign INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(child_id, parent_id)
 );
 CREATE INDEX IF NOT EXISTS idx_derivations_parent ON derivations(parent_type, parent_id);
@@ -655,6 +690,15 @@ export class WriteGateway {
     this.db.exec(SCHEMA);
     // Additive, migration-safe columns for databases created before v2.
     this.ensureColumn("evidence", "media_json", "TEXT");
+    // Wave D: the signed payload preimage columns. `attached_after_sign` marks
+    // support edges added after a belief was signed; `signed_invalid_at*`
+    // preserves the temporal boundary the author signed even after a later
+    // `supersede` mutates `invalid_at` as an edit marker. Existing rows keep
+    // the defaults (0 / NULL / 0) and are handled by the legacy compatibility
+    // path in `verifyAuditChain()`.
+    this.ensureColumn("derivations", "attached_after_sign", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("beliefs", "signed_invalid_at", "INTEGER");
+    this.ensureColumn("beliefs", "signed_invalid_at_set", "INTEGER NOT NULL DEFAULT 0");
     this.ensureFtsTokenizer();
     // Additive, migration-safe indexes for databases created before Wave 7.
     this.ensureContestedSurfaceIndexes();
@@ -1185,6 +1229,23 @@ export class WriteGateway {
     ]);
   }
 
+  /**
+   * Parks one evidence row: it stops being a recall/index/listing candidate
+   * but stays a valid citation anchor. Never touches `expired_at` or `content`
+   * — archive is not deletion, and a later `setEvidenceActive()` restores the
+   * exact row without re-ingesting.
+   */
+  setEvidenceArchived(evidenceId: string): void {
+    this.run("UPDATE evidence SET status = 'archived' WHERE id = ?", [evidenceId]);
+  }
+
+  /** Restores an archived row. A retracted row is never resurrected here. */
+  setEvidenceActive(evidenceId: string): void {
+    this.run("UPDATE evidence SET status = 'active' WHERE id = ? AND status = 'archived'", [
+      evidenceId,
+    ]);
+  }
+
   wipeEvidencePayload(evidenceId: string): void {
     this.run(
       "UPDATE evidence SET content = NULL, media_json = NULL, expired_at = COALESCE(expired_at, ?) WHERE id = ?",
@@ -1202,8 +1263,9 @@ export class WriteGateway {
       `INSERT INTO beliefs
        (id, scope_id, kind, claim_key, content, content_hash, normalized_content, normalized_claim,
         integrity, standing, author_principal_id, owner_principal_id, builder_model, builder_endpoint,
-        valid_at, invalid_at, recorded_at, expired_at, superseded_by, payload_hash, signature, seq, metadata_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        valid_at, invalid_at, recorded_at, expired_at, superseded_by, payload_hash, signature, seq,
+        signed_invalid_at, signed_invalid_at_set, metadata_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         record.id,
         record.scopeId,
@@ -1227,6 +1289,8 @@ export class WriteGateway {
         record.payloadHash,
         record.signature,
         record.seq,
+        record.invalidAt ?? null,
+        1,
         record.metadata ? JSON.stringify(record.metadata) : null,
       ],
     );
@@ -1331,11 +1395,24 @@ export class WriteGateway {
   }
 
   insertDerivation(edge: DerivationEdge): void {
+    // A repeated idempotent replay of the same parent must never promote an
+    // original creation edge to "attached": the signed payload preimage has to
+    // stay exactly what the author signed. `MIN` keeps an existing 0 sticky.
     this.run(
-      `INSERT OR REPLACE INTO derivations
-       (child_id, parent_type, parent_id, edge_strength, scope_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [edge.childId, edge.parentType, edge.parentId, edge.edgeStrength, edge.scopeId, edge.createdAt],
+      `INSERT INTO derivations
+       (child_id, parent_type, parent_id, edge_strength, scope_id, created_at, attached_after_sign)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(child_id, parent_id) DO UPDATE SET
+         attached_after_sign = MIN(derivations.attached_after_sign, excluded.attached_after_sign)`,
+      [
+        edge.childId,
+        edge.parentType,
+        edge.parentId,
+        edge.edgeStrength,
+        edge.scopeId,
+        edge.createdAt,
+        edge.attachedAfterSign ? 1 : 0,
+      ],
     );
   }
 

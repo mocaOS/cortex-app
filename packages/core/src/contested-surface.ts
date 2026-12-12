@@ -18,6 +18,7 @@
  */
 
 import type { DatabaseHandle } from "./sqlite.ts";
+import { isEvidenceStatusAlive } from "./types.ts";
 
 /** One anchor evidence id and the visible opposing evidence ids behind it. */
 export interface ContestedSiblingMatch {
@@ -712,7 +713,7 @@ export function findContestedSiblingEvidence(
     const rows = db.prepare(evidenceByIdSql(chunk.length)).all<EvidenceStateRow>(...chunk);
     for (const row of rows) {
       if (row.scope_id !== scopeId) continue;
-      if (row.status !== "active" || row.expired_at !== null) continue;
+      if (!isEvidenceStatusAlive(row.status) || row.expired_at !== null) continue;
       activeEvidence.add(row.id);
     }
   }
