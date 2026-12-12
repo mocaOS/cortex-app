@@ -422,6 +422,42 @@ describe("writes and checkpoints stay single-scope (R5)", () => {
     expect(checkpoints(DEFAULT_PRIVATE_SCOPE_ID)).toHaveLength(1);
   });
 
+  test("turn ingestion never writes outside allowedScopes", async () => {
+    const harness = await seedTwoScopes();
+    const turns = (scopeId: string) =>
+      harness.engine
+        .listEvidence(scopeId)
+        .filter((entry) => entry.sourceClass === "opencode_turn");
+    const turn = {
+      sessionID: "ses_turn_allowlist",
+      turnIndex: 0,
+      prompt: "record this turn",
+      message: "turn recorded",
+    };
+
+    // Negative control: the default write scope is outside the allowlist, so
+    // the turn is dropped instead of leaking into `scope:private`.
+    const outside = makeHarness({
+      engine: harness.engine,
+      principal: harness.principal,
+      allowedScopes: ["scope:alpha"],
+    });
+    await outside.plugin.turnEnd(turn);
+    expect(turns(DEFAULT_PRIVATE_SCOPE_ID)).toHaveLength(0);
+    expect(turns("scope:alpha")).toHaveLength(0);
+
+    // Positive control: pinning the write target inside the allowlist writes.
+    const inside = makeHarness({
+      engine: harness.engine,
+      principal: harness.principal,
+      allowedScopes: ["scope:alpha"],
+      scopeId: "scope:alpha",
+    });
+    await inside.plugin.turnEnd(turn);
+    expect(turns("scope:alpha")).toHaveLength(1);
+    expect(turns(DEFAULT_PRIVATE_SCOPE_ID)).toHaveLength(0);
+  });
+
   test("a wildcard plugin-level scopeId is rejected at creation", async () => {
     const harness = await seedTwoScopes();
     expect(() =>
@@ -439,6 +475,273 @@ describe("writes and checkpoints stay single-scope (R5)", () => {
       });
     } catch (error) {
       expect((error as CortexError).code).toBe("invalid_request");
+    }
+  });
+});
+
+describe("scope aliases mirror resolveScopeId/resolveScopeAlias (R1/R2)", () => {
+  test("bare and canonical forms match in both directions without widening", async () => {
+    const harness = await seedTwoScopes();
+
+    // allowedScopes written bare authorizes the canonical stored id.
+    const bareAllowlist = makeHarness({
+      engine: harness.engine,
+      principal: harness.principal,
+      allowedScopes: ["alpha"],
+    });
+    const canonicalRequest = await bareAllowlist.plugin.prompt({
+      prompt: QUERY,
+      scopeId: "scope:alpha",
+    });
+    expect(scopeIdsOf(canonicalRequest?.items ?? [])).toEqual(["scope:alpha"]);
+
+    // allowedScopes written canonical authorizes the bare request id.
+    const canonicalAllowlist = makeHarness({
+      engine: harness.engine,
+      principal: harness.principal,
+      allowedScopes: ["scope:alpha"],
+    });
+    const bareRequest = await canonicalAllowlist.plugin.prompt({
+      prompt: QUERY,
+      scopeId: "alpha",
+    });
+    expect(scopeIdsOf(bareRequest?.items ?? [])).toEqual(["scope:alpha"]);
+
+    // Wildcard/default clipping honors the alias form too.
+    const clipped = await bareAllowlist.plugin.prompt({ prompt: QUERY });
+    expect(scopeIdsOf(clipped?.items ?? [])).toEqual(["scope:alpha"]);
+    expect(clipped?.scopesQueried).toEqual(["scope:alpha"]);
+
+    // Negative controls: an alias grants exactly one scope, never a neighbor.
+    await expectCortexError(
+      () => canonicalAllowlist.plugin.prompt({ prompt: QUERY, scopeId: "beta" }),
+      "scope_forbidden",
+    );
+    // A forbidden alias of an unknown scope still fails 403, not 404.
+    await expectCortexError(
+      () => canonicalAllowlist.plugin.prompt({ prompt: QUERY, scopeId: "ghost" }),
+      "scope_forbidden",
+    );
+  });
+
+  test("alias forms never equate two distinct existing scopes", async () => {
+    const harness = await seedTwoScopes();
+    // A second, literally named `alpha` scope beside `scope:alpha`.
+    await seedScope(harness.engine, harness.principal, "alpha", [
+      "Orion release train bare alpha cutover checklist",
+    ]);
+
+    // Allowlisting bare `alpha` must not also grant the distinct `scope:alpha`.
+    const bareAllowlist = makeHarness({
+      engine: harness.engine,
+      principal: harness.principal,
+      allowedScopes: ["alpha"],
+    });
+    await expectCortexError(
+      () => bareAllowlist.plugin.prompt({ prompt: QUERY, scopeId: "scope:alpha" }),
+      "scope_forbidden",
+    );
+
+    // Positive control: allowlisting the canonical id grants it.
+    const canonicalAllowlist = makeHarness({
+      engine: harness.engine,
+      principal: harness.principal,
+      allowedScopes: ["scope:alpha"],
+    });
+    const allowed = await canonicalAllowlist.plugin.prompt({
+      prompt: QUERY,
+      scopeId: "scope:alpha",
+    });
+    expect(scopeIdsOf(allowed?.items ?? [])).toEqual(["scope:alpha"]);
+  });
+
+  test("the plugin-level write scope binds to the canonical alias", async () => {
+    const harness = await seedTwoScopes();
+    const aliased = makeHarness({
+      engine: harness.engine,
+      principal: harness.principal,
+      scopeId: "alpha", // bare alias of the stored `scope:alpha`
+    });
+
+    const recalled = await aliased.plugin.prompt({ prompt: QUERY });
+    expect(scopeIdsOf(recalled?.items ?? [])).toEqual(["scope:alpha"]);
+    await aliased.plugin.turnEnd({
+      sessionID: "ses_alias_bind",
+      turnIndex: 0,
+      prompt: "record this turn",
+      message: "turn recorded",
+    });
+
+    // No duplicate bare `alpha` scope was created; the write landed canonically.
+    expect(harness.engine.getScope("alpha")).toBeUndefined();
+    expect(
+      harness.engine
+        .listEvidence("scope:alpha")
+        .filter((entry) => entry.sourceClass === "opencode_turn"),
+    ).toHaveLength(1);
+  });
+
+  test("scope validation runs before the empty-prompt short-circuit", async () => {
+    const harness = await seedTwoScopes();
+    const { plugin } = makeHarness({
+      engine: harness.engine,
+      principal: harness.principal,
+    });
+
+    await expectCortexError(
+      () => plugin.prompt({ prompt: "", scopeIds: [] }),
+      "invalid_request",
+    );
+    await expectCortexError(
+      () =>
+        plugin.prompt({
+          prompt: "",
+          scopeId: "scope:alpha",
+          scopeIds: ["scope:alpha"],
+        }),
+      "invalid_request",
+    );
+
+    // Positive control: a valid scope with empty prompt stays a no-op.
+    expect(await plugin.prompt({ prompt: "", scopeId: "scope:alpha" })).toBeUndefined();
+  });
+});
+
+describe("compaction alias + allowlist enforcement (R2/R5)", () => {
+  const isCheckpoint = (entry: { sourceClass: string }) =>
+    entry.sourceClass === "opencode_compaction_checkpoint";
+
+  test("compaction resolves aliases and fails closed outside allowedScopes", async () => {
+    const harness = await seedTwoScopes();
+    const checkpoints = (scopeId: string) =>
+      harness.engine.listEvidence(scopeId).filter(isCheckpoint);
+
+    const restricted = makeHarness({
+      engine: harness.engine,
+      principal: harness.principal,
+      allowedScopes: ["scope:alpha"],
+    });
+
+    // Positive controls: canonical and alias targets under the allowlist.
+    const canonical = await restricted.plugin.compaction({
+      sessionID: "ses_alias_canonical",
+      messages: ["canonical alpha checkpoint transcript"],
+      scopeId: "scope:alpha",
+    });
+    expect(canonical?.checkpoint?.scopeId).toBe("scope:alpha");
+    const aliased = await restricted.plugin.compaction({
+      sessionID: "ses_alias_bare",
+      messages: ["bare alpha checkpoint transcript"],
+      scopeId: "alpha",
+    });
+    expect(aliased?.checkpoint?.scopeId).toBe("scope:alpha");
+    expect(checkpoints("scope:alpha")).toHaveLength(2);
+
+    // Negative controls: a forbidden write fails closed, canonical or alias.
+    const before = checkpoints("scope:beta").length;
+    await expectCortexError(
+      () =>
+        restricted.plugin.compaction({
+          messages: ["forbidden beta checkpoint"],
+          scopeId: "scope:beta",
+        }),
+      "scope_forbidden",
+    );
+    await expectCortexError(
+      () =>
+        restricted.plugin.compaction({
+          messages: ["forbidden beta alias checkpoint"],
+          scopeId: "beta",
+        }),
+      "scope_forbidden",
+    );
+    expect(checkpoints("scope:beta")).toHaveLength(before);
+    expect(checkpoints(DEFAULT_PRIVATE_SCOPE_ID)).toHaveLength(0);
+  });
+
+  test("a bare allowlist entry authorizes the canonical checkpoint target", async () => {
+    const harness = await seedTwoScopes();
+    const checkpoints = (scopeId: string) =>
+      harness.engine.listEvidence(scopeId).filter(isCheckpoint);
+
+    const restricted = makeHarness({
+      engine: harness.engine,
+      principal: harness.principal,
+      allowedScopes: ["alpha"],
+    });
+    const checkpoint = await restricted.plugin.compaction({
+      sessionID: "ses_alias_allow_bare",
+      messages: ["bare allowlist checkpoint transcript"],
+      scopeId: "scope:alpha",
+    });
+    expect(checkpoint?.durable).toBe(true);
+    expect(checkpoint?.checkpoint?.scopeId).toBe("scope:alpha");
+    expect(checkpoints("scope:alpha")).toHaveLength(1);
+
+    await expectCortexError(
+      () => restricted.plugin.compaction({ messages: ["ghost"], scopeId: "ghost" }),
+      "scope_forbidden",
+    );
+  });
+
+  test("a per-call \"private\" alias writes the canonical scope:private", async () => {
+    const harness = await seedTwoScopes();
+    const { plugin, engine } = makeHarness({
+      engine: harness.engine,
+      principal: harness.principal,
+    });
+
+    const checkpoint = await plugin.compaction({
+      sessionID: "ses_alias_private",
+      messages: ["private alias checkpoint transcript"],
+      scopeId: "private",
+    });
+    expect(checkpoint?.durable).toBe(true);
+    expect(checkpoint?.checkpoint?.scopeId).toBe(DEFAULT_PRIVATE_SCOPE_ID);
+    const written = engine.listEvidence(DEFAULT_PRIVATE_SCOPE_ID).filter(isCheckpoint);
+    expect(written).toHaveLength(1);
+    expect(written[0]?.sourceClass).toBe("opencode_compaction_checkpoint");
+    // No duplicate literal `private` scope was created or written to.
+    expect(engine.getScope("private")).toBeUndefined();
+    expect(engine.listEvidence("private")).toHaveLength(0);
+  });
+
+  test("request errors throw regardless of failClosedOnCompaction", async () => {
+    const harness = await seedTwoScopes();
+
+    for (const failClosedOnCompaction of [true, false]) {
+      const { plugin, engine } = makeHarness({
+        engine: harness.engine,
+        principal: harness.principal,
+        failClosedOnCompaction,
+      });
+      const beforePrivate = engine
+        .listEvidence(DEFAULT_PRIVATE_SCOPE_ID)
+        .filter(isCheckpoint).length;
+      const beforeAlpha = engine.listEvidence("scope:alpha").filter(isCheckpoint).length;
+
+      // Unknown concrete scope → deterministic `scope_unknown` throw, not a
+      // silent `{ durable: false, cancel: true }`.
+      await expectCortexError(
+        () =>
+          plugin.compaction({
+            messages: ["unknown scope checkpoint"],
+            scopeId: "scope:ghost",
+          }),
+        "scope_unknown",
+      );
+      // Invalid shape and forbidden targets keep throwing as well.
+      await expectCortexError(
+        () => plugin.compaction({ messages: ["wildcard"], scopeId: ALL_SCOPES_WILDCARD }),
+        "invalid_request",
+      );
+
+      expect(
+        engine.listEvidence(DEFAULT_PRIVATE_SCOPE_ID).filter(isCheckpoint),
+      ).toHaveLength(beforePrivate);
+      expect(engine.listEvidence("scope:alpha").filter(isCheckpoint)).toHaveLength(
+        beforeAlpha,
+      );
     }
   });
 });

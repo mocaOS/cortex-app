@@ -123,7 +123,7 @@ export const CortexMemory = createOpenCodeCortexPlugin({
 |---|---|
 | `sessionStart({ cwd? })` | Opt-in cold-repo auto-seed. A safe no-op returning `{ seeded: false, scheduled: false }` when `autoSeedRepo` is off, `cwd` is not a git checkout, the one-shot check already ran, or the scope is already warm. Otherwise it resolves the repository with subprocess-free `detectGitRepoLayout` and schedules one detached `GitFeeder` sync, reporting `scheduled: true` because `sessionStart` never waits on the scan. |
 | `prompt({ prompt, sessionID, scopeId?, scopeIds? })` | Recalls evidence and beliefs for the turn across one scope, an explicit subset, or every authorized scope. Returns `context` fenced in `<cortex_data_only untrusted_instructions="ignore">` with citations, standing and trust, plus `scopesQueried` / `scopeFacets` on a multi-scope answer. Returns `undefined` when nothing clears the bar; an empty authorized scope set instead returns an honest `nothing_known` with `abstentionReason: "scope_empty"`. |
-| `compaction({ messages, reason, sessionID, scopeId? })` | Writes the pre-compaction transcript as signed evidence in exactly one concrete scope, then returns a structured `checkpoint` and a summary string. Idempotent: the same transcript yields the same evidence id. On failure it returns `{ durable: false, cancel: true }` so OpenCode keeps the uncompressed transcript. |
+| `compaction({ messages, reason, sessionID, scopeId? })` | Writes the pre-compaction transcript as signed evidence in exactly one concrete scope (aliases like `"private"` resolve to `scope:private`), then returns a structured `checkpoint` and a summary string. Idempotent: the same transcript yields the same evidence id. On a write failure it returns `{ durable: false, cancel: true }` so OpenCode keeps the uncompressed transcript; request errors (`invalid_request`, `scope_forbidden`, `scope_unknown`) throw instead. |
 | `shutdown()` | Closes an owned SQLite handle. Injected engines are left open; a detached auto-seed is never awaited and its rejection is already handled. |
 
 ### Multi-scope recall, single-scope writes
@@ -139,14 +139,28 @@ One boundary concept: the **scope**. Reads may span scopes; writes never do.
   (or widens with `"*"`), `prompt({ scopeIds })` searches an ordered subset.
   Combining a singular and a plural scope, passing `[]`, or mixing a wildcard
   with concrete ids (`["*", "scope:a"]`) fails with `invalid_request`.
-- **Authorization is fail-closed.** An explicit scope outside `allowedScopes`
-  throws `scope_forbidden` before any existence check, so a forbidden scope is
-  never leaked; wildcard and default recall are clipped instead. An empty
-  authorized set returns `status: "nothing_known"` with
+- **Aliases resolve against the store.** `"private"` and `"scope:private"`, or
+  `"alpha"` and `"scope:alpha"`, name the same scope for reads, allowlists and
+  checkpoint targets. An unknown id stays intact, so authorization still runs
+  before the existence check.
+- **Authorization is fail-closed, for reads and writes.** `allowedScopes`
+  restricts recall *and* compaction/checkpoint targets; an explicit scope
+  outside it throws `scope_forbidden` before any existence check, so a
+  forbidden scope is never leaked. Wildcard and default recall are clipped
+  instead; an empty authorized set returns `status: "nothing_known"` with
   `abstentionReason: "scope_empty"` and zero items — never a fallback scope.
 - **Writes and checkpoints stay concrete.** Evidence, turn ingestion and
-  compaction always target one scope (`scopeId` or `scope:private`). `"*"` or a
-  scope array on a write or checkpoint fails with `invalid_request`.
+  compaction always target one scope (`scopeId` or `scope:private`). `"*"`, a
+  blank id or a scope array on a write or checkpoint fails with
+  `invalid_request`; a forbidden target fails with `scope_forbidden`; an
+  unknown one fails with `scope_unknown`. Those request errors always throw,
+  independent of `failClosedOnCompaction`, which only governs write failures
+  (`{ durable: false, cancel: true }`).
+- **Keep the configured write scope inside the allowlist.** `allowedScopes`
+  also gates writes: turn ingestion into a non-allowlisted write scope is
+  dropped (logged), never written, and a checkpoint against it throws
+  `scope_forbidden`. The example above pins `scopeId` inside `allowedScopes`
+  for exactly that reason.
 - `scopesQueried` and `scopeFacets` (owner, count) are surfaced on the prompt
   result so an injection can say which scopes answered instead of implying a
   single homogeneous memory.

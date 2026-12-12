@@ -126,6 +126,8 @@ export interface OpenCodeCortexPluginOptions {
    * `"*"` is a read wildcard and never a write target: passing it here is
    * rejected with `invalid_request`. Pin `recallScopeIds: "*"` instead when
    * writes should stay private while recall spans every authorized scope.
+   * Aliases resolve against the store at bind time (`"private"` binds to the
+   * existing `scope:private` instead of creating a duplicate scope).
    */
   scopeId?: string;
   /**
@@ -139,13 +141,17 @@ export interface OpenCodeCortexPluginOptions {
    */
   recallScopeIds?: readonly string[] | "*";
   /**
-   * Scope allowlist for recall (`cortex/multi-scope@1` R2/R3). Unset means
-   * unrestricted; `"*"` grants every scope; a list grants exactly those ids.
+   * Scope allowlist for recall **and** writes (`cortex/multi-scope@1` R2/R5).
    *
-   * An explicit out-of-allowlist scope fails closed with `scope_forbidden`
-   * before any existence check, and wildcard/default recall is clipped to the
-   * allowlist. An empty authorized set answers honestly with
-   * `status: "nothing_known"` and `abstentionReason: "scope_empty"`.
+   * Unset means unrestricted; `"*"` grants every scope; a list grants exactly
+   * those ids. Aliases are resolved against the store, so `"alpha"` and
+   * `"scope:alpha"` authorize the same scope.
+   *
+   * An explicit out-of-allowlist scope — on `prompt()` or on a compaction /
+   * checkpoint target — fails closed with `scope_forbidden` before any
+   * existence check, and wildcard/default recall is clipped to the allowlist.
+   * An empty authorized set answers honestly with `status: "nothing_known"`
+   * and `abstentionReason: "scope_empty"`.
    */
   allowedScopes?: readonly string[];
   /** Injected identity. Defaults to a persisted `.cortex/principals/opencode-ed25519.json`. */
@@ -279,8 +285,16 @@ export interface OpenCodeCompactionInput {
   firstKeptEntryId?: string;
   /**
    * Concrete checkpoint scope for this call. Defaults to the plugin
-   * `scopeId`. Writes stay strictly single-scope, so `"*"` (and an empty id)
-   * is rejected with `invalid_request`.
+   * `scopeId`, and aliases resolve against the store (`"private"` writes
+   * `scope:private`).
+   *
+   * Failure contract — request errors always throw, independent of
+   * {@link OpenCodeCortexPluginOptions.failClosedOnCompaction} (which governs
+   * write failures only):
+   * - `"*"` / a blank id / any `scopeIds` → `invalid_request` (`R5`);
+   * - a scope outside `allowedScopes` → `scope_forbidden` (before any
+   *   existence probe);
+   * - an unknown concrete scope → `scope_unknown`.
    */
   scopeId?: string;
   /**
@@ -458,11 +472,12 @@ export function createOpenCodeCortexPlugin(
   return {
     async prompt(input: OpenCodePromptInput): Promise<OpenCodePromptResult | undefined> {
       if (state.closed) return undefined;
+      // R1 shape validation is pure and fails closed before any database work,
+      // and before the empty-prompt short-circuit: an invalid scope selector is
+      // a caller error even when the turn carries no text.
+      const requestedScopes = normalizePromptScopeRequest(input);
       const prompt = extractPrompt(input);
       if (prompt.length === 0) return undefined;
-
-      // R1 shape validation is pure and fails closed before any database work.
-      const requestedScopes = normalizePromptScopeRequest(input);
 
       // A host that never calls `sessionStart` still gets its one cold-repo
       // check on the first real turn; the seed itself stays detached.
@@ -573,9 +588,10 @@ export function createOpenCodeCortexPlugin(
       input: OpenCodeCompactionInput = {},
     ): Promise<OpenCodeCompactionResult | undefined> {
       if (state.closed) return undefined;
-      // R5: writes stay strictly single-scope. Validate the target before any
-      // turn is flushed or any checkpoint is written.
-      const checkpointScopeId = resolveCheckpointScope(input, config);
+      // R5: writes stay strictly single-scope. The request shape is pure and
+      // fails (`invalid_request`) before any turn is flushed or a checkpoint
+      // is written.
+      const requestedScopeId = normalizeCheckpointScope(input, config);
       // Commit debounced turns before OpenCode rewrites the conversation.
       await flushBufferedTurns(state, config);
 
@@ -588,13 +604,15 @@ export function createOpenCodeCortexPlugin(
           ? { durable: false, cancel: true }
           : undefined;
       }
-      if (!bound.engine.getScope(checkpointScopeId)) {
-        throw new CortexError(
-          "scope_unknown",
-          `scope ${checkpointScopeId} does not exist`,
-          { scopeId: checkpointScopeId },
-        );
-      }
+      // Alias resolution (private ↔ scope:private), then authorization before
+      // existence so a forbidden scope never leaks whether it exists. These
+      // are request errors and always throw, independent of
+      // `failClosedOnCompaction` (which governs write failures only).
+      const checkpointScopeId = resolveCheckpointTarget(
+        requestedScopeId,
+        bound.engine,
+        config,
+      );
 
       const transcript = serializeTranscript(input);
       if (transcript.entryCount === 0 || transcript.text.length === 0) {
@@ -822,14 +840,18 @@ function bindCortex(state: PluginState, config: BoundOptions): BoundCortex {
       );
     }
 
-    if (!engine.getScope(config.scopeId)) {
+    // Alias normalization (`private` ↔ `scope:private`) happens once, so the
+    // configured write scope binds to the canonical stored id instead of
+    // creating a duplicate scope beside it.
+    const writeScopeId = resolveScopeAlias(engine, config.scopeId);
+    if (!engine.getScope(writeScopeId)) {
       engine.createScope(
         {
-          id: config.scopeId,
+          id: writeScopeId,
           name:
-            config.scopeId === DEFAULT_PRIVATE_SCOPE_ID
+            writeScopeId === DEFAULT_PRIVATE_SCOPE_ID
               ? "Private"
-              : `OpenCode ${config.scopeId}`,
+              : `OpenCode ${writeScopeId}`,
           kind: "private",
         },
         principal,
@@ -839,9 +861,9 @@ function bindCortex(state: PluginState, config: BoundOptions): BoundCortex {
     state.engine = engine;
     state.ownsEngine = ownsEngine;
     state.principal = principal;
-    state.scopeId = config.scopeId;
+    state.scopeId = writeScopeId;
     state.bound = true;
-    return { engine, principal, scopeId: config.scopeId };
+    return { engine, principal, scopeId: writeScopeId };
   } catch (error) {
     if (ownsEngine) {
       try {
@@ -1086,11 +1108,72 @@ function normalizePromptScopeRequest(input: OpenCodePromptInput): RequestedRecal
   return { kind: "default" };
 }
 
-/** True when the plugin's allowlist (unset = unrestricted) covers `scopeId`. */
-function scopeIsAllowed(config: BoundOptions, scopeId: string): boolean {
+/**
+ * Resolve a caller-supplied scope alias against the store (R1).
+ *
+ * Mirrors `resolveScopeId` / `resolveScopeAlias` in the CLI and REST server:
+ * bare `private` / `alpha` map onto the canonical `scope:private` /
+ * `scope:alpha` when that is what the store holds, and the reverse form also
+ * resolves. An unknown id stays intact so authorization (`scope_forbidden`)
+ * can still run *before* the existence check (`scope_unknown`).
+ */
+function resolveScopeAlias(engine: CortexEngine, raw: string): string {
+  const candidate = raw.trim();
+  if (engine.getScope(candidate)) return candidate;
+  if (!candidate.startsWith("scope:") && engine.getScope(`scope:${candidate}`)) {
+    return `scope:${candidate}`;
+  }
+  if (
+    candidate.startsWith("scope:") &&
+    engine.getScope(candidate.slice("scope:".length))
+  ) {
+    return candidate.slice("scope:".length);
+  }
+  return candidate;
+}
+
+function stripScopePrefix(scopeId: string): string {
+  return scopeId.startsWith("scope:") ? scopeId.slice("scope:".length) : scopeId;
+}
+
+/**
+ * True when `allowedEntry` grants `requested` (both already trimmed with any
+ * store-backed alias applied to `requested`).
+ *
+ * Exact ids win. When neither form exists in the store, the bare and
+ * `scope:`-prefixed spellings are treated as the same id — an allowlist
+ * written before the scope exists still authorizes it, and the request then
+ * fails `scope_unknown` instead of leaking `scope_forbidden`. Two *distinct*
+ * existing scopes are never equated.
+ */
+function scopeAliasGrants(
+  engine: CortexEngine,
+  requested: string,
+  allowedEntry: string,
+): boolean {
+  if (allowedEntry === ALL_SCOPES_WILDCARD) return true;
+  const allowed = resolveScopeAlias(engine, allowedEntry);
+  if (requested === allowed) return true;
+  if (engine.getScope(requested) || engine.getScope(allowed)) return false;
+  return stripScopePrefix(requested) === stripScopePrefix(allowed);
+}
+
+/**
+ * True when the plugin's allowlist (unset = unrestricted) covers `scopeId`.
+ *
+ * The request id is alias-resolved first, and allowlist entries are resolved
+ * per comparison, so `allowedScopes: ["alpha"]` and `["scope:alpha"]` both
+ * authorize the stored `scope:alpha` (and vice versa) with no bypass.
+ */
+function scopeIsAllowed(
+  engine: CortexEngine,
+  config: BoundOptions,
+  scopeId: string,
+): boolean {
   const allowed = config.allowedScopes;
   if (allowed === undefined) return true;
-  return allowed.includes(ALL_SCOPES_WILDCARD) || allowed.includes(scopeId);
+  const requested = resolveScopeAlias(engine, scopeId);
+  return allowed.some((entry) => scopeAliasGrants(engine, requested, entry));
 }
 
 function dedupeScopeIds(ids: readonly string[]): string[] {
@@ -1118,12 +1201,14 @@ function resolveRecallScopeTarget(
   engine: CortexEngine,
 ): RecallScopeTarget {
   const wildcardTarget = (): RecallScopeTarget => {
-    const existing = dedupeScopeIds(engine.listScopes().map((scope) => scope.id));
-    const allowed = config.allowedScopes;
-    const authorized =
-      allowed === undefined || allowed.includes(ALL_SCOPES_WILDCARD)
-        ? existing
-        : existing.filter((scopeId) => allowed.includes(scopeId));
+    // Existing ids are canonical, so alias-aware clipping matches an allowlist
+    // written either as `alpha` or `scope:alpha`.
+    const authorized = dedupeScopeIds(
+      engine
+        .listScopes()
+        .map((scope) => scope.id)
+        .filter((scopeId) => scopeIsAllowed(engine, config, scopeId)),
+    );
     return authorized.length === 0
       ? { kind: "empty" }
       : { kind: "multi", scopeIds: authorized };
@@ -1133,9 +1218,18 @@ function resolveRecallScopeTarget(
     scopeIds: readonly string[],
     asMulti: boolean,
   ): RecallScopeTarget => {
-    const requested = dedupeScopeIds(scopeIds);
+    // Alias-resolve first, then dedupe (so ["alpha", "scope:alpha"] collapses),
+    // then authorize — forbidden always beats unknown.
+    const requested: string[] = [];
+    const seen = new Set<string>();
+    for (const rawScopeId of scopeIds) {
+      const scopeId = resolveScopeAlias(engine, rawScopeId);
+      if (seen.has(scopeId)) continue;
+      seen.add(scopeId);
+      requested.push(scopeId);
+    }
     for (const scopeId of requested) {
-      if (!scopeIsAllowed(config, scopeId)) {
+      if (!scopeIsAllowed(engine, config, scopeId)) {
         throw new CortexError(
           "scope_forbidden",
           `scope ${scopeId} is outside the plugin's allowed scopes`,
@@ -1174,8 +1268,14 @@ function resolveRecallScopeTarget(
   }
 }
 
-/** R5 — compaction targets exactly one concrete scope. */
-function resolveCheckpointScope(
+/**
+ * R5 — pure shape validation for a checkpoint target.
+ *
+ * `scopeIds` and `"*"` are request errors (`invalid_request`) raised before any
+ * turn is flushed. The returned id may still be a bare alias; it is resolved
+ * against the store by {@link resolveCheckpointTarget} once the engine binds.
+ */
+function normalizeCheckpointScope(
   input: OpenCodeCompactionInput,
   config: BoundOptions,
 ): string {
@@ -1187,6 +1287,35 @@ function resolveCheckpointScope(
   }
   if (input.scopeId === undefined) return config.scopeId;
   return requireConcreteWriteScope(input.scopeId, "compaction.scopeId");
+}
+
+/**
+ * R2/R5 — resolve and authorize one concrete checkpoint target.
+ *
+ * Order is deliberate: alias resolution (`private` → `scope:private`), then the
+ * `allowedScopes` check (`scope_forbidden`, fail closed, before any existence
+ * probe), then existence (`scope_unknown`). `allowedScopes` restricts writes as
+ * well as reads, so a recall allowlist can never be widened by a checkpoint.
+ */
+function resolveCheckpointTarget(
+  requestedScopeId: string,
+  engine: CortexEngine,
+  config: BoundOptions,
+): string {
+  const scopeId = resolveScopeAlias(engine, requestedScopeId);
+  if (!scopeIsAllowed(engine, config, scopeId)) {
+    throw new CortexError(
+      "scope_forbidden",
+      `scope ${scopeId} is outside the plugin's allowed scopes`,
+      { scopeId, allowedScopes: [...(config.allowedScopes ?? [])] },
+    );
+  }
+  if (!engine.getScope(scopeId)) {
+    throw new CortexError("scope_unknown", `scope ${scopeId} does not exist`, {
+      scopeId,
+    });
+  }
+  return scopeId;
 }
 
 /** R3 — honest empty answer for an empty authorized scope set. */
@@ -1253,6 +1382,20 @@ async function recordTurn(
   config: BoundOptions,
   turn: BufferedTurn,
 ): Promise<void> {
+  // R2/R5: a write target outside the allowlist is a forbidden write, so the
+  // turn is dropped instead of leaking evidence into an unauthorized scope.
+  // Turn ingestion is best-effort (like every other turn write failure), so
+  // this fails closed via the logger rather than throwing into the host hook.
+  if (!scopeIsAllowed(bound.engine, config, bound.scopeId)) {
+    config.logger(
+      `cortex-opencode: turn evidence skipped, scope ${bound.scopeId} is outside allowedScopes`,
+      new CortexError("scope_forbidden", `scope ${bound.scopeId} is outside the plugin's allowed scopes`, {
+        scopeId: bound.scopeId,
+        allowedScopes: [...(config.allowedScopes ?? [])],
+      }),
+    );
+    return;
+  }
   try {
     await bound.engine.recordEvidence(
       {
