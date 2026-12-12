@@ -167,10 +167,12 @@ function u24le(value: number): number[] {
   return [value & 0xff, (value >>> 8) & 0xff, (value >>> 16) & 0xff];
 }
 
-function buildWebp(options: { withMetadata: boolean }): Uint8Array {
+function buildWebp(options: { withMetadata: boolean; flags?: number }): Uint8Array {
   const width = 300;
   const height = 200;
-  const vp8x = bytes([0x00, 0, 0, 0], u24le(width - 1), u24le(height - 1));
+  // EXIF 0x08 + XMP 0x04 are the bits a stripped VP8X header must clear.
+  const flags = options.flags ?? (options.withMetadata ? 0x0c : 0x00);
+  const vp8x = bytes([flags, 0, 0, 0], u24le(width - 1), u24le(height - 1));
   const lossless = bytes([0x2f, 0x01, 0x00, 0x00, 0x00]);
   const parts: Uint8Array[] = [
     text("RIFF"),
@@ -349,6 +351,18 @@ describe("stripImageMetadata — WebP", () => {
     expect(result.sha256).toBe(sha(result.cleanBytes));
     expect(result.sha256).not.toBe(sha(original));
   });
+
+  test("clears the VP8X EXIF/XMP flag bits but keeps every other flag", () => {
+    const original = buildWebp({ withMetadata: true, flags: 0x1c }); // alpha + EXIF + XMP
+    const result = stripImageMetadata(original, "image/webp");
+    const cleaned = Buffer.from(result.cleanBytes);
+    const vp8xPayload = cleaned.indexOf(Buffer.from("VP8X")) + 8;
+    expect(vp8xPayload).toBe(20);
+    expect(cleaned[vp8xPayload]).toBe(0x10); // alpha survives, 0x0c cleared
+    expect((cleaned[vp8xPayload] as number) & 0x0c).toBe(0);
+    // RIFF size still describes the stripped file.
+    expect(cleaned.readUInt32LE(4)).toBe(cleaned.byteLength - 8);
+  });
 });
 
 describe("stripImageMetadata — GIF", () => {
@@ -419,5 +433,62 @@ describe("parseImageMedia / parseDocument", () => {
         maxBytes: 8,
       }),
     ).toThrow("ingestion cap");
+  });
+
+  test("rejects an SVG renamed .png instead of trusting the extension", () => {
+    const svg = text('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>');
+    let thrown: unknown;
+    try {
+      parseImageMedia(svg, "evil.png");
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toContain("not a recognised");
+    expect((thrown as Error & { code?: string }).code).toBe("invalid_image");
+  });
+
+  test("rejects a raster whose magic bytes contradict its extension", () => {
+    const png = buildPng({ width: 1, height: 1, withMetadata: false });
+    expect(() => parseImageMedia(png, "actually-a-jpeg.jpg")).toThrow(
+      "declares image/jpeg but its magic bytes are image/png",
+    );
+  });
+
+  test("truncated or adversarial buffers never throw or hang", () => {
+    const pngSignature = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const cases: Array<[string, string, Uint8Array]> = [
+      ["image/png", "tiny.png", pngSignature],
+      [
+        "image/png",
+        "truncated-chunk.png",
+        bytes(pngSignature, Uint8Array.from([0x00, 0x00, 0x00, 0x0d]), text("IHDR")),
+      ],
+      ["image/jpeg", "soi.jpg", Uint8Array.from([0xff, 0xd8, 0xff])],
+      ["image/jpeg", "truncated-app1.jpg", Uint8Array.from([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x40])],
+      ["image/webp", "riff-only.webp", bytes(text("RIFF"), [0, 0, 0, 0], text("WEBP"))],
+      [
+        "image/webp",
+        "truncated-webp.webp",
+        bytes(text("RIFF"), [0, 0, 0, 0], text("WEBP"), text("VP8X"), [0x0c, 0, 0, 0]),
+      ],
+      ["image/gif", "header-only.gif", text("GIF89a")],
+      ["image/gif", "truncated-lsd.gif", bytes(text("GIF89a"), [0x02, 0x00])],
+    ];
+    for (const [mime, filename, buffer] of cases) {
+      let stripped: ReturnType<typeof stripImageMetadata> | undefined;
+      expect(() => {
+        stripped = stripImageMetadata(buffer, mime);
+      }).not.toThrow();
+      expect(stripped?.sha256).toBe(sha(stripped?.cleanBytes as Uint8Array));
+      expect(() => parseImageMedia(buffer, filename)).not.toThrow();
+    }
+    // A pile of random bytes carrying a valid signature is still bounded.
+    const adversarial = bytes(
+      pngSignature,
+      Uint8Array.from(Array.from({ length: 64 }, (_, index) => (index * 37) & 0xff)),
+    );
+    expect(() => stripImageMetadata(adversarial, "image/png")).not.toThrow();
+    expect(() => parseImageMedia(adversarial, "random.png")).not.toThrow();
   });
 });

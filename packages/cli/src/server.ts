@@ -46,6 +46,7 @@ import {
   renderKnowledgePageMarkdown,
   resolveScopeConflict,
   roleSatisfies,
+  sha256Hex,
   SystemOneDecisionsClient,
   verifyDeletionCertificate,
   verifySignature,
@@ -128,6 +129,7 @@ import {
   normalizeImageMimeType,
   parseDocument,
   parseImageMedia,
+  sniffMimeType,
   type SupportedImageMimeType,
 } from "@mocaos/cortex-parsers";
 
@@ -6792,6 +6794,30 @@ function assertImageUploadSize(name: string, bytes: Uint8Array, declared?: strin
   }
 }
 
+/**
+ * Reject a renamed non-raster (e.g. `<svg onload=…>` saved as `evil.png`)
+ * before an image record exists. `sniffMimeType` reads magic bytes only.
+ */
+function assertImageUploadMagic(name: string, bytes: Uint8Array, declared?: string): void {
+  const mime = uploadImageMimeType(name, declared);
+  if (mime === undefined) return;
+  const sniffed = sniffMimeType(bytes);
+  if (sniffed === undefined) {
+    throw new CortexError(
+      "invalid_image",
+      `${name} is not a valid PNG/JPEG/WebP/GIF raster`,
+      { declared: mime },
+    );
+  }
+  if (sniffed !== mime) {
+    throw new CortexError(
+      "invalid_image",
+      `${name} declares ${mime} but its magic bytes are ${sniffed}`,
+      { declared: mime, detected: sniffed },
+    );
+  }
+}
+
 interface ParsedIngestUpload {
   scopeId?: string;
   chunk: boolean;
@@ -6808,16 +6834,28 @@ async function parseIngestUpload(
     const uploads = form.getAll("files").filter((entry): entry is File => entry instanceof File);
     const files: IngestUploadFile[] = [];
     for (const file of uploads) {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      if (bytes.byteLength > INGEST_MAX_FILE_BYTES) {
+      const uploadName = file.name || "upload.bin";
+      // O(1) rejection before buffering a multi-megabyte File into memory.
+      if (
+        uploadImageMimeType(uploadName, file.type) !== undefined &&
+        file.size > INGEST_MAX_IMAGE_BYTES
+      ) {
         throw new CortexError(
           "payload_too_large",
-          `${file.name} exceeds the ${INGEST_MAX_FILE_BYTES} byte per-file cap`,
+          `${uploadName} is ${file.size} bytes; images are capped at ${INGEST_MAX_IMAGE_BYTES} bytes`,
         );
       }
-      assertImageUploadSize(file.name || "upload.bin", bytes, file.type);
+      if (file.size > INGEST_MAX_FILE_BYTES) {
+        throw new CortexError(
+          "payload_too_large",
+          `${uploadName} exceeds the ${INGEST_MAX_FILE_BYTES} byte per-file cap`,
+        );
+      }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      assertImageUploadSize(uploadName, bytes, file.type);
+      assertImageUploadMagic(uploadName, bytes, file.type);
       files.push({
-        name: file.name || "upload.bin",
+        name: uploadName,
         bytes,
         ...(file.type ? { mimeType: file.type } : {}),
       });
@@ -6842,6 +6880,24 @@ async function parseIngestUpload(
     const name = pickString(record, ["name", "filename", "fileName"]);
     if (!name) throw new CortexError("invalid_request", "each file needs a name");
     const contentBase64 = pickString(record, ["contentBase64", "content_base64", "base64"]);
+    const declaredMimeType = pickString(record, ["mimeType", "mime_type", "contentType", "type"]);
+    if (
+      contentBase64 !== undefined &&
+      uploadImageMimeType(name, declaredMimeType) !== undefined
+    ) {
+      // Estimate decoded length before allocating the Buffer: base64 is 4
+      // chars → 3 bytes, so a >10 MiB image is rejected with O(1) memory.
+      const base64Body = contentBase64
+        .replace(/^data:[^,]*;base64,/u, "")
+        .replace(/\s+/gu, "");
+      const estimatedBytes = Math.floor((base64Body.length * 3) / 4);
+      if (estimatedBytes > INGEST_MAX_IMAGE_BYTES) {
+        throw new CortexError(
+          "payload_too_large",
+          `${name} is about ${estimatedBytes} bytes; images are capped at ${INGEST_MAX_IMAGE_BYTES} bytes`,
+        );
+      }
+    }
     const text = typeof record["text"] === "string" ? (record["text"] as string) : undefined;
     const bytes =
       contentBase64 !== undefined
@@ -6853,8 +6909,8 @@ async function parseIngestUpload(
         `${name} exceeds the ${INGEST_MAX_FILE_BYTES} byte per-file cap`,
       );
     }
-    const declaredMimeType = pickString(record, ["mimeType", "mime_type", "contentType", "type"]);
     assertImageUploadSize(name, bytes, declaredMimeType);
+    assertImageUploadMagic(name, bytes, declaredMimeType);
     files.push({
       name,
       bytes,
@@ -6915,9 +6971,21 @@ function preparedImageInput(
     ...(parsed.height !== undefined ? { height: parsed.height } : {}),
     strippedSegments: parsed.strippedSegments,
   };
+  // Media-aware identity. The caption alone collides for two different images
+  // with the same filename and dimensions; the stripped media hash makes them
+  // distinct while a byte-identical re-upload stays idempotent.
+  const evidenceId = `ev_${sha256Hex(
+    canonicalize({
+      scopeId,
+      sourceUri,
+      contentHash: sha256Hex(caption),
+      mediaSha256: parsed.sha256,
+    }),
+  ).slice(0, 24)}`;
   return {
     input: {
       scopeId,
+      evidenceId,
       // Caption/title is the text stand-in a text-only embedder sees; a VL
       // embedder sees the image plus this caption.
       content: caption,
@@ -7065,30 +7133,36 @@ async function runIngestJob(
         job.evidenceCount += result.records.length;
         job.duplicateFiles += result.duplicates.length;
         job.blockedFiles += result.blocked.length;
+        // Bind each file's *actual* written/duplicate record id from the write
+        // result. No source-URI tail scans, and duplicate filenames inside one
+        // batch can never cross-wire their receipts.
+        const written = [...result.records, ...result.duplicates];
+        const byId = new Map(written.map((record) => [record.id, record]));
+        for (const entry of slice) {
+          const input = entry.input;
+          let record = input.evidenceId ? byId.get(input.evidenceId) : undefined;
+          if (record === undefined) {
+            const contentHash = sha256Hex(input.content);
+            record = written.find(
+              (candidate) =>
+                candidate.contentHash === contentHash &&
+                (candidate.sourceUri ?? null) === (input.sourceUri ?? null),
+            );
+          }
+          if (record === undefined) continue;
+          if (!entry.receipt.evidenceIds.includes(record.id)) {
+            entry.receipt.evidenceIds.push(record.id);
+          }
+          entry.receipt.evidenceCount = entry.receipt.evidenceIds.length;
+        }
       }
     };
-    /**
-     * Fill each receipt with the ids the gateway actually wrote for its source.
-     * Doing it once at the end (by exact source URI + filename) stays correct
-     * when a chunked document spans several batches and when a duplicate
-     * re-ingest returns the existing record instead of a new one.
-     */
-    const reconcileReceipts = (): void => {
-      for (const receipt of job.items) {
-        if (!receipt.sourceUri) continue;
-        const rows = ctx.engine.listEvidenceBySource(job.scopeId, receipt.sourceUri, 500);
-        const ids = rows
-          .filter((row) => {
-            const filename = row.metadata?.["filename"];
-            return typeof filename !== "string" || filename === receipt.filename;
-          })
-          .map((row) => row.id);
-        if (ids.length === 0) continue;
-        receipt.evidenceIds = ids;
-        receipt.evidenceCount = ids.length;
-      }
-    };
-    const consume = async (name: string, bytes: Uint8Array, mimeType?: string): Promise<void> => {
+    const consume = async (
+      name: string,
+      bytes: Uint8Array,
+      receiptIndex: number,
+      mimeType?: string,
+    ): Promise<void> => {
       const sourceUri = spec.sourceUri(name);
       const inputs = await evidenceInputsForFile(
         name,
@@ -7098,32 +7172,42 @@ async function runIngestJob(
         spec.chunk,
         mimeType,
       );
-      pending.push(...inputs);
-      const seeded = job.items.find(
-        (receipt) => receipt.filename === name && receipt.sourceUri === sourceUri,
-      );
-      const fresh = inputs[0]?.receipt;
-      if (seeded && fresh) {
-        // Keep the acceptance-time object (it is already in the 202 body) and
-        // enrich it with the post-strip facts.
-        seeded.hasMedia = fresh.hasMedia;
-        if (fresh.mediaType !== undefined) seeded.mediaType = fresh.mediaType;
-        if (fresh.mediaSha256 !== undefined) seeded.mediaSha256 = fresh.mediaSha256;
-        if (fresh.width !== undefined) seeded.width = fresh.width;
-        if (fresh.height !== undefined) seeded.height = fresh.height;
-        if (fresh.caption !== undefined) seeded.caption = fresh.caption;
-        if (fresh.strippedSegments !== undefined) {
-          seeded.strippedSegments = fresh.strippedSegments;
-        }
-      } else if (job.items.length < INGEST_MAX_UPLOAD_FILES) {
-        job.items.push(...inputs.map((entry) => entry.receipt));
+      // Exact positional mapping (upload/directory order == job.items order),
+      // so two files with the same name never share one receipt object.
+      let receipt = job.items[receiptIndex];
+      if (receipt === undefined) {
+        receipt = {
+          filename: name,
+          sourceUri,
+          evidenceIds: [],
+          evidenceCount: 0,
+          hasMedia: false,
+        };
+        job.items[receiptIndex] = receipt;
       }
+      const fresh = inputs[0]?.receipt;
+      if (fresh !== undefined) {
+        // Keep the acceptance-time object (already in the 202 body) and enrich
+        // it with the post-strip facts of this exact file.
+        receipt.hasMedia = fresh.hasMedia;
+        if (fresh.mediaType !== undefined) receipt.mediaType = fresh.mediaType;
+        if (fresh.mediaSha256 !== undefined) receipt.mediaSha256 = fresh.mediaSha256;
+        if (fresh.width !== undefined) receipt.width = fresh.width;
+        if (fresh.height !== undefined) receipt.height = fresh.height;
+        if (fresh.caption !== undefined) receipt.caption = fresh.caption;
+        if (fresh.strippedSegments !== undefined) {
+          receipt.strippedSegments = fresh.strippedSegments;
+        }
+      }
+      for (const entry of inputs) entry.receipt = receipt;
+      pending.push(...inputs);
     };
 
     if (spec.files) {
-      for (const file of spec.files) {
+      for (let index = 0; index < spec.files.length; index += 1) {
+        const file = spec.files[index] as IngestUploadFile;
         try {
-          await consume(file.name, file.bytes, file.mimeType);
+          await consume(file.name, file.bytes, index, file.mimeType);
           job.processedFiles += 1;
         } catch (error) {
           recordIngestError(job, file.name, error);
@@ -7133,10 +7217,11 @@ async function runIngestJob(
       }
     }
     if (spec.entries) {
-      for (const entry of spec.entries) {
+      for (let index = 0; index < spec.entries.length; index += 1) {
+        const entry = spec.entries[index] as IngestDirEntry;
         try {
           const bytes = new Uint8Array(readFileSync(entry.path));
-          await consume(entry.name, bytes);
+          await consume(entry.name, bytes, index);
           job.processedFiles += 1;
         } catch (error) {
           recordIngestError(job, entry.name, error);
@@ -7146,7 +7231,6 @@ async function runIngestJob(
       }
     }
     await flush();
-    reconcileReceipts();
     // Ingest ends at the visible graph, not at raw evidence: promote the head of
     // the freshly written Auto-KG layer so `/ui` and `/v1/graph` show entities
     // and relations without a separate manual step. Idempotent and bounded; a

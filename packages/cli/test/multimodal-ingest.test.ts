@@ -160,18 +160,21 @@ function jpegSegment(marker: number, payload: Uint8Array): Uint8Array {
 }
 
 /** A minimal JPEG with APP1 EXIF/GPS, APP13 IPTC and a COM comment. */
-function buildJpegWithExif(): Uint8Array {
+function buildJpegWithExif(variant = 0): Uint8Array {
   const app0 = jpegSegment(0xe0, bytes(text("JFIF\0"), [1, 1, 0, 0, 1, 0, 1, 0, 0]));
   const sof0 = jpegSegment(0xc0, bytes([8], [0x00, 0x40], [0x00, 0x50], [1, 1, 0x11, 0]));
   return bytes(
     Uint8Array.from([0xff, 0xd8]),
     app0,
     sof0,
-    jpegSegment(0xe1, bytes(text("Exif\0\0"), text("GPSLatitude=52.5163;GPSLongitude=13.3777"))),
+    jpegSegment(
+      0xe1,
+      bytes(text("Exif\0\0"), text(`GPSLatitude=52.5163;GPSLongitude=13.3777;variant=${variant}`)),
+    ),
     jpegSegment(0xed, text("Photoshop 3.0\0IPTC byline secret")),
-    jpegSegment(0xfe, text("Berlin HQ rooftop camera note")),
+    jpegSegment(0xfe, text(`Berlin HQ rooftop camera note ${variant}`)),
     Uint8Array.from([0xff, 0xda, 0x00, 0x08, 1, 1, 0, 0, 63, 0]),
-    Uint8Array.from([0x12, 0x34, 0xff, 0x00, 0x56, 0x78]),
+    Uint8Array.from([0x12 ^ variant, 0x34, 0xff, 0x00, 0x56, 0x78]),
     Uint8Array.from([0xff, 0xd9]),
   );
 }
@@ -290,6 +293,127 @@ describe("multimodal ingest — POST /v1/ingest/batch → GET /v1/evidence/:id/m
     }
   });
 
+  test("two different images with the same filename and dimensions both persist", async () => {
+    const runtime = await startServer();
+    const first = buildJpegWithExif(0);
+    const second = buildJpegWithExif(1);
+    const cleanFirst = stripImageMetadata(first, "image/jpeg").cleanBytes;
+    const cleanSecond = stripImageMetadata(second, "image/jpeg").cleanBytes;
+    expect(sha(cleanFirst)).not.toBe(sha(cleanSecond));
+
+    const form = new FormData();
+    // Same filename, same 80×64 dimensions, different pixels/EXIF.
+    form.append("files", new File([first], "IMG_0001.jpg", { type: "image/jpeg" }));
+    form.append("files", new File([second], "IMG_0001.jpg", { type: "image/jpeg" }));
+    form.append("scopeId", DEFAULT_PRIVATE_SCOPE_ID);
+    const accepted = await fetch(`${runtime.url}/v1/ingest/batch`, {
+      method: "POST",
+      body: form,
+    });
+    expect(accepted.status).toBe(202);
+    const job = await waitForJob(
+      runtime.url,
+      ((await accepted.json()) as Json).jobId as string,
+    );
+    expect(job.status).toBe("completed");
+    expect(job.failedFiles).toBe(0);
+    expect(job.evidenceCount).toBe(2);
+
+    const receipts = mediaItems(job);
+    expect(receipts).toHaveLength(2);
+    expect(receipts[0]?.filename).toBe("IMG_0001.jpg");
+    expect(receipts[1]?.filename).toBe("IMG_0001.jpg");
+    const firstId = receipts[0]?.evidenceIds[0] as string;
+    const secondId = receipts[1]?.evidenceIds[0] as string;
+    expect(typeof firstId).toBe("string");
+    expect(typeof secondId).toBe("string");
+    expect(firstId).not.toBe(secondId);
+    // Each receipt carries the hash of its own stripped bytes, not the other's.
+    expect(receipts[0]?.mediaSha256).toBe(sha(cleanFirst));
+    expect(receipts[1]?.mediaSha256).toBe(sha(cleanSecond));
+
+    for (const [id, expected] of [
+      [firstId, cleanFirst],
+      [secondId, cleanSecond],
+    ] as const) {
+      const served = await fetch(`${runtime.url}/v1/evidence/${encodeURIComponent(id)}/media`);
+      expect(served.status).toBe(200);
+      expectSameBytes(new Uint8Array(await served.arrayBuffer()), expected);
+    }
+    const firstRecord = runtime.engine.getEvidence(firstId);
+    const secondRecord = runtime.engine.getEvidence(secondId);
+    expect(Buffer.from(firstRecord?.media?.dataBase64 ?? "", "base64").equals(Buffer.from(cleanFirst))).toBe(
+      true,
+    );
+    expect(Buffer.from(secondRecord?.media?.dataBase64 ?? "", "base64").equals(Buffer.from(cleanSecond))).toBe(
+      true,
+    );
+
+    // Re-uploading byte-identical bytes stays idempotent: same evidence id,
+    // counted as a duplicate, never a third record.
+    const replayForm = new FormData();
+    replayForm.append("files", new File([first], "IMG_0001.jpg", { type: "image/jpeg" }));
+    replayForm.append("scopeId", DEFAULT_PRIVATE_SCOPE_ID);
+    const replayAccepted = await fetch(`${runtime.url}/v1/ingest/batch`, {
+      method: "POST",
+      body: replayForm,
+    });
+    expect(replayAccepted.status).toBe(202);
+    const replay = await waitForJob(
+      runtime.url,
+      ((await replayAccepted.json()) as Json).jobId as string,
+    );
+    expect(replay.status).toBe("completed");
+    expect(replay.evidenceCount).toBe(0);
+    expect(replay.duplicateFiles).toBe(1);
+    expect(mediaItems(replay)[0]?.evidenceIds).toEqual([firstId]);
+  });
+
+  test("rejects an SVG renamed .png instead of storing it as an image", async () => {
+    const runtime = await startServer();
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>';
+    const form = new FormData();
+    form.append("files", new File([svg], "evil.png", { type: "image/png" }));
+    const response = await fetch(`${runtime.url}/v1/ingest/batch`, {
+      method: "POST",
+      body: form,
+    });
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as Json;
+    expect(body.code).toBe("invalid_image");
+
+    const json = await call(runtime.url, "POST", "/v1/ingest/batch", {
+      files: [
+        {
+          name: "evil.gif",
+          contentBase64: Buffer.from("<svg><script>alert(1)</script></svg>").toString("base64"),
+          mimeType: "image/gif",
+        },
+      ],
+    });
+    expect(json.status).toBe(400);
+    expect(json.json.code).toBe("invalid_image");
+    expect(
+      runtime.engine.listEvidenceBySource(DEFAULT_PRIVATE_SCOPE_ID, "upload://evil.png", 10),
+    ).toHaveLength(0);
+  });
+
+  test("accepts truncated but valid-magic rasters without hanging", async () => {
+    const runtime = await startServer();
+    const pngSignature = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const form = new FormData();
+    form.append("files", new File([pngSignature], "tiny.png", { type: "image/png" }));
+    const response = await fetch(`${runtime.url}/v1/ingest/batch`, {
+      method: "POST",
+      body: form,
+    });
+    expect(response.status).toBe(202);
+    const job = await waitForJob(runtime.url, ((await response.json()) as Json).jobId as string);
+    expect(job.status).toBe("completed");
+    expect(job.failedFiles).toBe(0);
+    expect(mediaItems(job)[0]?.hasMedia).toBe(true);
+  });
+
   test("accepts JSON base64 image uploads", async () => {
     const runtime = await startServer();
     const jpeg = buildJpegWithExif();
@@ -406,7 +530,7 @@ describe("multimodal ingest — POST /v1/ingest/batch → GET /v1/evidence/:id/m
     );
     expect(after.status).toBe(404);
     const body = (await after.json()) as Json;
-    expect(["evidence.media.not_found", "evidence.not_found"]).toContain(body.code);
+    expect(body.code).toBe("evidence.media.not_found");
 
     const record = runtime.engine.getEvidence(evidenceId);
     expect(record?.content).toBeNull();

@@ -2735,15 +2735,26 @@ paths:
                 error: key scopes do not include scope:other
                 code: scope_forbidden
         "404":
-          description: Unknown evidence, retracted/shredded record, or no inline raster media.
+          description: |
+            Unknown evidence is `evidence.not_found`; a retracted/crypto-shredded
+            record or one without an inline raster is `evidence.media.not_found`.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
-              example:
-                success: false
-                error: evidence ev_01H8ZQ4C7V9M2K3P has no inline media
-                code: evidence.media.not_found
+              examples:
+                unknownEvidence:
+                  summary: Unknown evidence id
+                  value:
+                    success: false
+                    error: evidence ev_unknown not found
+                    code: evidence.not_found
+                noInlineMedia:
+                  summary: Retracted, shredded or no inline raster
+                  value:
+                    success: false
+                    error: evidence ev_01H8ZQ4C7V9M2K3P has no inline media
+                    code: evidence.media.not_found
         "422":
           description: The decrypted bytes do not match the record's signed `media.sha256` (`evidence.media.hash_mismatch`).
           content:

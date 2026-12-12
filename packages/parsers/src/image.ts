@@ -482,12 +482,37 @@ function stripWebp(bytes: Uint8Array): {
   const cleanBytes = concatBytes(parts);
   // RIFF size = file length − 8; metadata chunks changed that length.
   writeUInt32LE(cleanBytes, 4, cleanBytes.byteLength - 8);
+  // A VP8X header advertises which optional chunks follow. Clearing the EXIF
+  // (0x08) and XMP (0x04) bits keeps the stripped file spec-compliant; every
+  // other flag (alpha, animation, ICC) is left exactly as authored.
+  if (strippedSegments.length > 0) {
+    const cleared =
+      (strippedSegments.includes("EXIF") ? 0x08 : 0) |
+      (strippedSegments.includes("XMP") ? 0x04 : 0);
+    if (cleared !== 0) clearVp8xFlags(cleanBytes, cleared);
+  }
   return {
     cleanBytes,
     strippedSegments,
     ...(width !== undefined && width > 0 ? { width } : {}),
     ...(height !== undefined && height > 0 ? { height } : {}),
   };
+}
+
+/** Clear bits in the first VP8X chunk's flags byte of an already-clean WebP. */
+function clearVp8xFlags(cleanBytes: Uint8Array, flags: number): void {
+  let offset = 12;
+  while (offset + 8 <= cleanBytes.byteLength) {
+    const fourcc = ascii(cleanBytes, offset, offset + 4);
+    const size = readUInt32LE(cleanBytes, offset + 4);
+    const dataStart = offset + 8;
+    if (dataStart + size > cleanBytes.byteLength) return;
+    if (fourcc === "VP8X" && size >= 10) {
+      cleanBytes[dataStart] = (cleanBytes[dataStart] as number) & ~flags & 0xff;
+      return;
+    }
+    offset = dataStart + size + (size % 2);
+  }
 }
 
 function webpDimensions(bytes: Uint8Array): { width?: number; height?: number } {
@@ -562,6 +587,14 @@ function stripGif(bytes: Uint8Array): {
 } {
   const parts: Uint8Array[] = [];
   const strippedSegments: string[] = [];
+  const hasGifSignature =
+    bytes.byteLength >= 6 &&
+    (ascii(bytes, 0, 6) === "GIF87a" || ascii(bytes, 0, 6) === "GIF89a");
+  if (!hasGifSignature || bytes.byteLength < 10) {
+    // Truncated/adversarial input: never read width/height out of bounds and
+    // never throw in a batch — the bytes simply pass through unstripped.
+    return { cleanBytes: bytes, strippedSegments };
+  }
   const width = readUInt16LE(bytes, 6);
   const height = readUInt16LE(bytes, 8);
   const packed = bytes[10] as number;
@@ -683,6 +716,13 @@ function humanizeFilename(filename: string): string {
   return base && base.length > 0 ? base : "Untitled image";
 }
 
+/** Error shape server routes map to `400 invalid_image`. */
+function invalidImage(message: string): Error {
+  const error = new Error(message);
+  (error as Error & { code?: string }).code = "invalid_image";
+  return error;
+}
+
 function formatBytes(value: number): string {
   if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(2)} MiB`;
   if (value >= 1024) return `${(value / 1024).toFixed(1)} KiB`;
@@ -700,11 +740,18 @@ export function parseImageMedia(
 ): ParsedImageMedia {
   const declared =
     normalizeImageMimeType(options.mimeType) ?? inferImageMimeType(filename);
-  const stripped = stripImageMetadata(
-    bytes,
-    declared ?? (sniffMimeType(bytes) as string),
-    options,
-  );
+  // Never trust an extension or content type: an `<svg><script>` renamed to
+  // `.png` must fail here, not be stored as `image/png`.
+  const sniffed = sniffMimeType(bytes);
+  if (sniffed === undefined) {
+    throw invalidImage(`${filename} is not a recognised PNG/JPEG/WebP/GIF raster`);
+  }
+  if (declared !== undefined && declared !== sniffed) {
+    throw invalidImage(
+      `${filename} declares ${declared} but its magic bytes are ${sniffed}`,
+    );
+  }
+  const stripped = stripImageMetadata(bytes, sniffed, options);
   const title = humanizeFilename(filename);
   const dimensions =
     stripped.width !== undefined && stripped.height !== undefined
