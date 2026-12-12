@@ -875,6 +875,19 @@ export interface ArchiveEvidenceInput {
   evidenceId?: string;
   sourcePrefix?: string;
   limit?: number;
+  /**
+   * Why the rows are parked. Trimmed and, when non-empty, folded into the
+   * signed `evidence.archive` audit payload preimage and metadata so the
+   * archive decision has the same provenance as `forget`/`supersede`.
+   */
+  reason?: string;
+}
+
+/** Options for `CortexEngine.archiveBySourcePrefix()`. */
+export interface ArchiveBySourceInput {
+  limit?: number;
+  /** Forwarded to {@link ArchiveEvidenceInput.reason}. */
+  reason?: string;
 }
 
 export interface ArchiveEvidenceResult {

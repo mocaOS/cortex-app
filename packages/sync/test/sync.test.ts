@@ -7,7 +7,9 @@ import {
   CortexEngine,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
+  canonicalize,
   generateKeypair,
+  verifySignature,
   type PrincipalKeypair,
   type SyncBundle,
   type SyncImportResult,
@@ -487,6 +489,56 @@ describe("ReplicaSyncCoordinator", () => {
     await sleep(40);
     expect(pushes).toBe(seen);
   });
+});
+
+describe("coerceSyncBundle", () => {
+  test("keeps D1 signed temporal boundaries so the exporter signature verifies", async () => {
+    const { engine, signer } = replica("coerce");
+    const evidenceId = await seed(engine, signer, "coercion keeps the signed boundary");
+    const belief = await engine.assertBelief(
+      {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        kind: "fact",
+        claimKey: "coerce.claim",
+        content: "coercion keeps the signed boundary",
+        derivedFrom: [evidenceId],
+      },
+      signer,
+    );
+    // A superseded row carries a numeric signed boundary: exactly the value a
+    // transport must not drop, because the exporter's signature covers it.
+    const boundary = 1_700_000_000_000;
+    engine.db
+      .prepare("UPDATE beliefs SET signed_invalid_at = ?, signed_invalid_at_set = 1 WHERE id = ?")
+      .run(boundary, belief.id);
+
+    const bundle = engine.exportSyncBundle(DEFAULT_PRIVATE_SCOPE_ID, 0, signer);
+    expect(bundle.signedTemporalBoundaries).toEqual([{ beliefId: belief.id, invalidAt: boundary }]);
+
+    // Coercion runs on the wire JSON, never on the in-memory object.
+    const coerced = coerceSyncBundle(JSON.parse(JSON.stringify(bundle)) as unknown);
+    expect(coerced.signedTemporalBoundaries).toEqual(bundle.signedTemporalBoundaries);
+    const { signature, ...body } = coerced;
+    expect(typeof signature).toBe("string");
+    expect(verifySignature(canonicalize(body), signature as string, signer.publicKeyPem)).toBe(
+      true,
+    );
+
+    // The import path agrees, and the boundary lands on the replica.
+    const peer = new CortexEngine();
+    cleanups.push(() => peer.close());
+    const peerSigner = generateKeypair("human:coerce-peer", "human");
+    peer.registerPrincipal(peerSigner);
+    peer.registerPrincipal({ ...signer, privateKeyPem: "" });
+    const imported = await peer.importSyncBundle(coerced, peerSigner);
+    expect(imported.signatureValid).toBe(true);
+    expect(imported.beliefsImported).toBe(1);
+    const row = peer.db
+      .prepare("SELECT signed_invalid_at, signed_invalid_at_set FROM beliefs WHERE id = ?")
+      .get(belief.id) as { signed_invalid_at: number | null; signed_invalid_at_set: number };
+    expect(row.signed_invalid_at).toBe(boundary);
+    expect(row.signed_invalid_at_set).toBe(1);
+  }, 30_000);
 });
 
 function headersOf(headers: RequestInit["headers"]): Record<string, string> {
