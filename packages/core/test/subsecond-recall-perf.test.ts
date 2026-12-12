@@ -32,18 +32,22 @@
  * Wave 7B additions:
  *
  *  7. **Equality limbs seek, they never scan.** `claimKeyHits` Step 1 issues
- *     its `claim_key IN (…)` / `normalized_claim IN (…)` reads *without*
- *     `ORDER BY seq`, so SQLite seeks `idx_beliefs_scope_claim_seq` /
- *     `idx_beliefs_scope_normclaim_seq`; the inference-time sort happens in
- *     RAM. The old `ORDER BY seq` shape is kept as the red proof — it drives
- *     `idx_beliefs_scope_seq (scope_id=?)`, a full walk of the scope.
+ *     one exact `claim_key = ?` (and `normalized_claim = ?`) seek per form,
+ *     each with its `ORDER BY seq`, so SQLite seeks
+ *     `idx_beliefs_scope_claim_seq` / `idx_beliefs_scope_normclaim_seq` with
+ *     zero temp B-tree and full seq-order parity. The old
+ *     `claim_key IN (…) ORDER BY seq` shape is kept as the red proof — it
+ *     drives `idx_beliefs_scope_seq (scope_id=?)`, a full walk of the scope.
+ *     A `prepare` spy over a real recall proves the engine emits no
+ *     `IN (…) ORDER BY seq` limb and that every emitted equality limb plans
+ *     on its composite index.
  *  8. **Entity/evidence id lists seek the primary key.** The bounded
- *     `WHERE id IN (…)` reads carry no `scope_id = ?` predicate (a planner
- *     trap onto a scope index); the scope filter runs in JS afterwards, so a
- *     cross-scope id drops cleanly.
- *  9. **The contested-surface survey is timed.** Its SQL is charged to
- *     `phases.chainScoringMs` (and `phases.dbMs`), so the contested path adds
- *     no untimed gap to the recall phase ledger.
+ *     `WHERE scope_id = ? AND id IN (…)` reads already plan as
+ *     `sqlite_autoindex_entities_1` / `sqlite_autoindex_evidence_1`, never as
+ *     a scope-index scan, so the cross-scope-safe scope predicate stays.
+ *  9. **The contested-surface survey is timed.** Its duration is charged into
+ *     `phases.chainScoringMs` (and `phases.dbMs`), so the contested path
+ *     cannot sit untimed in the recall phase ledger.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -94,6 +98,18 @@ function queryPlan(db: DatabaseHandle, sql: string, params: readonly (string | n
     .all<{ detail: string }>(...(params as never[]))
     .map((row) => row.detail)
     .join("\n");
+}
+
+/**
+ * Plans a statement exactly as the engine prepared it, recovering the
+ * `EXPLAIN QUERY PLAN` for the spy-captured SQL text. The spy sees the SQL but
+ * not its bound parameters; the plan depends only on the statement shape, so
+ * each placeholder is bound to a neutral text value.
+ */
+function planForPreparedSql(db: DatabaseHandle, sql: string): string {
+  const placeholders = sql.split("?").length - 1;
+  const params = Array.from({ length: placeholders }, () => "w7b-probe");
+  return queryPlan(db, sql, params);
 }
 
 /** Records every SQL string the engine prepares while `fn` runs. */
@@ -667,22 +683,22 @@ describe("W6-A multi-owner belief support", () => {
 // ---------------------------------------------------------------------------
 
 describe("W7-B claimKeyHits equality limbs seek the composite indexes", () => {
-  test("claim_key IN (...) without ORDER BY seq seeks idx_beliefs_scope_claim_seq", () => {
+  test("claim_key = ? ORDER BY seq seeks idx_beliefs_scope_claim_seq with no temp B-tree", () => {
     const { engine } = setup();
     try {
       const plan = queryPlan(
         engine.db,
         `SELECT id, claim_key, normalized_claim, seq FROM beliefs
-          WHERE scope_id = ? AND claim_key IN (?, ?)
-          LIMIT 256`,
-        [SCOPE, "payments.vendor#sla", "billing.deploy_day"],
+          WHERE scope_id = ? AND claim_key = ?
+          ORDER BY seq LIMIT 64`,
+        [SCOPE, "payments.vendor#sla"],
       );
       expect(plan).toContain("idx_beliefs_scope_claim_seq (scope_id=? AND claim_key=?)");
       expect(plan).not.toContain("idx_beliefs_scope_seq");
       expect(plan).not.toContain("SCAN beliefs");
       expect(plan).not.toContain("USE TEMP B-TREE");
 
-      // Red proof: the pre-Wave-7B `ORDER BY seq` shape abandons the
+      // Red proof: the pre-Wave-7B `IN (...) ORDER BY seq` shape abandons the
       // composite seek and walks every belief in the scope through the
       // scope-seq index — the exact full-scope scan the change removes.
       const oldPlan = queryPlan(
@@ -698,15 +714,15 @@ describe("W7-B claimKeyHits equality limbs seek the composite indexes", () => {
     }
   });
 
-  test("normalized_claim IN (...) without ORDER BY seq seeks idx_beliefs_scope_normclaim_seq", () => {
+  test("normalized_claim = ? ORDER BY seq seeks idx_beliefs_scope_normclaim_seq", () => {
     const { engine } = setup();
     try {
       const plan = queryPlan(
         engine.db,
         `SELECT id, claim_key, normalized_claim, seq FROM beliefs
-          WHERE scope_id = ? AND normalized_claim IN (?, ?)
-          LIMIT 256`,
-        [SCOPE, "quasar ledger closes on the fourteenth day", "weather station calibration"],
+          WHERE scope_id = ? AND normalized_claim = ?
+          ORDER BY seq LIMIT 64`,
+        [SCOPE, "quasar ledger closes on the fourteenth day"],
       );
       expect(plan).toContain("idx_beliefs_scope_normclaim_seq (scope_id=? AND normalized_claim=?)");
       expect(plan).not.toContain("idx_beliefs_scope_seq");
@@ -716,16 +732,72 @@ describe("W7-B claimKeyHits equality limbs seek the composite indexes", () => {
       engine.close();
     }
   });
+
+  test("the emitted recall SQL never uses IN (...) + ORDER BY seq on beliefs", async () => {
+    const fixture = setup();
+    const { engine, scopeId } = fixture;
+    try {
+      await seedWarmCorpus(fixture);
+      const request = {
+        scopeId,
+        query: "payments vendor sla atlas gateway QUASAR-LEDGER settlement window",
+        k: 8,
+      };
+      await engine.recall(request);
+      const { sqls } = await capturePrepare(engine, () => engine.recall(request));
+
+      // Red proof against the engine's real statements: the old
+      // `claim_key IN (…) ORDER BY seq` / `normalized_claim IN (…)
+      // ORDER BY seq` limbs were the full-scope `idx_beliefs_scope_seq` walk.
+      const inWithOrder = sqls.filter((sql) =>
+        /(?:claim_key|normalized_claim)\s+IN\s*\([^)]*\)\s*ORDER\s+BY\s+seq/iu.test(sql),
+      );
+      expect(inWithOrder).toEqual([]);
+
+      // Every equality limb the claim-key arm actually prepared is a
+      // per-form seek on its composite index — no scope-seq walk and no
+      // temp B-tree for the mandated `ORDER BY seq`. The contested-surface
+      // cluster read shares the `claim_key = ?` shape but projects other
+      // columns and intentionally sorts by id, so the limb is identified by
+      // its own projection.
+      const limb = (pattern: RegExp): string[] =>
+        sqls.filter(
+          (sql) =>
+            pattern.test(sql) &&
+            /SELECT\s+id,\s*claim_key,\s*normalized_claim,\s*seq\s+FROM\s+beliefs/iu.test(sql),
+        );
+      const claimLimbs = limb(/claim_key\s*=\s*\?/iu);
+      const normalizedLimbs = limb(/normalized_claim\s*=\s*\?/iu);
+      expect(claimLimbs.length).toBeGreaterThan(0);
+      expect(normalizedLimbs.length).toBeGreaterThan(0);
+      for (const sql of claimLimbs) {
+        const plan = planForPreparedSql(engine.db, sql);
+        expect(plan).toContain("idx_beliefs_scope_claim_seq (scope_id=? AND claim_key=?)");
+        expect(plan).not.toContain("idx_beliefs_scope_seq");
+        expect(plan).not.toContain("TEMP B-TREE");
+      }
+      for (const sql of normalizedLimbs) {
+        const plan = planForPreparedSql(engine.db, sql);
+        expect(plan).toContain(
+          "idx_beliefs_scope_normclaim_seq (scope_id=? AND normalized_claim=?)",
+        );
+        expect(plan).not.toContain("idx_beliefs_scope_seq");
+        expect(plan).not.toContain("TEMP B-TREE");
+      }
+    } finally {
+      engine.close();
+    }
+  });
 });
 
 describe("W7-B entity/evidence id lists seek the primary key", () => {
-  test("entities WHERE id IN (...) seeks sqlite_autoindex_entities_1", () => {
+  test("entities WHERE scope_id = ? AND id IN (...) seeks sqlite_autoindex_entities_1", () => {
     const { engine } = setup();
     try {
       const plan = queryPlan(
         engine.db,
-        `SELECT id, scope_id, name FROM entities WHERE id IN (?, ?)`,
-        ["ent_w7b_atlas", "ent_w7b_museum"],
+        `SELECT id, name FROM entities WHERE scope_id = ? AND id IN (?, ?)`,
+        [SCOPE, "ent_w7b_atlas", "ent_w7b_museum"],
       );
       expect(plan).toContain("sqlite_autoindex_entities_1 (id=?)");
       expect(plan).not.toContain("idx_entities_scope_name");
@@ -735,13 +807,15 @@ describe("W7-B entity/evidence id lists seek the primary key", () => {
     }
   });
 
-  test("evidence WHERE id IN (...) seeks sqlite_autoindex_evidence_1", () => {
+  test("evidence WHERE scope_id = ? AND id IN (...) seeks sqlite_autoindex_evidence_1", () => {
     const { engine } = setup();
     try {
       const plan = queryPlan(
         engine.db,
-        `SELECT id, scope_id, integrity FROM evidence WHERE id IN (?, ?)`,
-        ["ev_w7b_a", "ev_w7b_b"],
+        `SELECT id, integrity FROM evidence
+          WHERE scope_id = ? AND id IN (?, ?)
+          ORDER BY id ASC`,
+        [SCOPE, "ev_w7b_a", "ev_w7b_b"],
       );
       expect(plan).toContain("sqlite_autoindex_evidence_1 (id=?)");
       expect(plan).not.toContain("idx_evidence_scope_seq");
