@@ -22,13 +22,16 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 
 import { canonicalize, CortexError, sha256Hex, type SyncBundle } from "@mocaos/cortex-core";
 
+import { EncryptedSegmentExchange } from "./encrypted-store.ts";
+import { syncScopeHash, type SyncEncryptionOptions, type SyncSegmentEnvelope } from "./segment.ts";
 import {
   bundleContentHash,
   bundleWatermark,
@@ -50,6 +53,13 @@ export interface FilesystemSyncTransportOptions {
   /** Human-readable transport name used in `SyncRunResult.transport`. */
   name?: string;
   now?: () => number;
+  /**
+   * Opt-in `cortex/sync-segment@1` encryption. When set, the transport writes
+   * hashed paths under `<dir>/segments/<scopeHash>/` and stores only sealed
+   * segments, opaque heads and sealed receipts — no plaintext scope id,
+   * title or evidence body. Omit for the legacy plaintext layout.
+   */
+  encryption?: SyncEncryptionOptions;
 }
 
 interface PeerPointer {
@@ -78,6 +88,7 @@ export class FilesystemSyncTransport implements SyncTransport {
   private readonly peersDir: string;
   private readonly receiptsDir: string;
   private readonly now: () => number;
+  private readonly exchange?: EncryptedSegmentExchange;
   private readonly peerState = new Map<string, { seq: number; hash: string }>();
   private readonly seenReceipts = new Set<string>();
 
@@ -94,8 +105,47 @@ export class FilesystemSyncTransport implements SyncTransport {
     this.objectsDir = join(this.root, "objects");
     this.peersDir = join(this.root, "peers");
     this.receiptsDir = join(this.root, "receipts", safeName(this.scopeId));
-    for (const dir of [this.objectsDir, this.peersDir, this.receiptsDir]) {
-      mkdirSync(dir, { recursive: true });
+    if (options.encryption) {
+      const segmentsDir = join(this.root, "segments", syncScopeHash(this.scopeId));
+      for (const dir of ["heads", "tombstones", "authors", "receipts"]) {
+        mkdirSync(join(segmentsDir, dir), { recursive: true });
+      }
+      this.exchange = new EncryptedSegmentExchange({
+        scopeId: this.scopeId,
+        replicaId: this.replicaId,
+        region: this.region,
+        encryption: options.encryption,
+        now: this.now,
+        store: {
+          list: async (prefix) => listRelativeFiles(segmentsDir, prefix),
+          read: async (key) => {
+            const path = join(segmentsDir, key);
+            return existsSync(path) ? readFileSync(path, "utf8") : undefined;
+          },
+          write: async (key, body, writeOptions) => {
+            const path = join(segmentsDir, key);
+            mkdirSync(dirname(path), { recursive: true });
+            // Segments are immutable: re-writing the same bytes is an
+            // idempotent retry, a different body at the same name is
+            // equivocation and must never overwrite the sealed original.
+            const immutable = writeOptions?.ifNoneMatch ?? key.endsWith(".seg");
+            if (immutable && existsSync(path)) {
+              const existing = readFileSync(path, "utf8");
+              if (existing === body) return;
+              throw new CortexError(
+                "equivocation",
+                `segment ${key} already exists with different content; refused to overwrite`,
+                { key },
+              );
+            }
+            writeAtomic(path, body);
+          },
+        },
+      });
+    } else {
+      for (const dir of [this.objectsDir, this.peersDir, this.receiptsDir]) {
+        mkdirSync(dir, { recursive: true });
+      }
     }
   }
 
@@ -111,6 +161,7 @@ export class FilesystemSyncTransport implements SyncTransport {
         `bundle scope ${bundle.scopeId} does not match transport scope ${this.scopeId}`,
       );
     }
+    if (this.exchange) return this.exchange.push(bundle);
     const body = canonicalize(bundle);
     const objectHash = sha256Hex(body);
     const hash = bundleContentHash(bundle);
@@ -140,6 +191,7 @@ export class FilesystemSyncTransport implements SyncTransport {
   }
 
   async pull(): Promise<SyncPullOutcome> {
+    if (this.exchange) return this.exchange.pull();
     const bundles: PeerBundle[] = [];
     let watermark = 0;
     for (const entry of readdirSync(this.peersDir)) {
@@ -188,9 +240,15 @@ export class FilesystemSyncTransport implements SyncTransport {
         `receipt scope ${receipt.scopeId} does not match ${this.scopeId}`,
       );
     }
+    if (this.exchange) return this.exchange.publishReceipt(receipt);
     const path = this.receiptPath(receipt);
     if (!existsSync(path)) writeAtomic(path, JSON.stringify(receipt, null, 2));
     return true;
+  }
+
+  /** Segments quarantined for equivocation in encrypted mode (never applied). */
+  quarantinedSegments(): SyncSegmentEnvelope[] {
+    return this.exchange?.quarantinedSegments() ?? [];
   }
 
   /** Receipts this replica has not observed yet (newest drop-ins). */
@@ -240,6 +298,28 @@ export function writeAtomic(path: string, contents: string): void {
   const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   writeFileSync(tmp, contents, { encoding: "utf8", mode: 0o644 });
   renameSync(tmp, path);
+}
+
+/** Relative POSIX paths under `root` (used by the encrypted object store). */
+function listRelativeFiles(root: string, prefix: string): string[] {
+  if (!existsSync(root)) return [];
+  const out: string[] = [];
+  const walk = (rel: string): void => {
+    for (const entry of readdirSync(join(root, rel))) {
+      const relPath = rel ? `${rel}/${entry}` : entry;
+      const full = join(root, relPath);
+      let directory: boolean;
+      try {
+        directory = statSync(full).isDirectory();
+      } catch {
+        continue; // a concurrent atomic replace removed it between readdir and stat
+      }
+      if (directory) walk(relPath);
+      else if (relPath.startsWith(prefix)) out.push(relPath);
+    }
+  };
+  walk("");
+  return out.sort();
 }
 
 /** Filesystem-safe segment; keeps ids readable in shared folders. */
