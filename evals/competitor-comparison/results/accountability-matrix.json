@@ -1,6 +1,6 @@
 {
   "package": "@mocaos/cortex-accountability-compare",
-  "generatedAt": "2026-12-12T09:56:56.800Z",
+  "generatedAt": "2026-12-12T12:02:05.220Z",
   "harness": {
     "probes": 20,
     "judgeFree": true,
@@ -133,7 +133,7 @@
     {
       "system": "Cortex v2 (@mocaos/cortex-core, live)",
       "adapter": "cortex-v2-core",
-      "generatedAt": "2026-12-12T09:56:56.796Z",
+      "generatedAt": "2026-12-12T12:02:05.212Z",
       "total": 20,
       "passed": 20,
       "negativePassed": 20,
@@ -146,11 +146,11 @@
           "title": "write the fact, its belief, a derived summary and a never-deleted control twin",
           "passed": true,
           "negativePassed": true,
-          "detail": "wrote evidence ev_3789d86ace3a6dac13769e60, belief bl_5404dd5c7b459263f3b21329, summary bl_23d03e2c05fc8c2748f8e70b; pre-deletion bundle captured=true",
+          "detail": "wrote evidence ev_c0b4e90a9f74d5c6ce23f377, belief bl_5ac04a5b9ef6c3d4204edcf6, summary bl_5bbcf92acde6ef89565a0c02; pre-deletion bundle captured=true",
           "positiveControl": {
             "id": "deletion.step01_write.positive_control",
             "passed": true,
-            "detail": "control evidence ev_b0861d794146067bc7b4194b and control belief bl_8605cd5805487301cd779ba1 are distinct never-deleted records"
+            "detail": "control evidence ev_1b036c469567e039f217fe9a and control belief bl_44154e4c6c5664e6e1d1c903 are distinct never-deleted records"
           }
         },
         {
@@ -172,11 +172,11 @@
           "title": "delete/retract with crypto-shredding and durable tombstones",
           "passed": true,
           "negativePassed": true,
-          "detail": "tombstones=2, cryptoShredded=true, audit=350f0d05219e…",
+          "detail": "tombstones=2, cryptoShredded=true, audit=de5f0c77f4f6…",
           "positiveControl": {
             "id": "deletion.step03_delete.positive_control",
             "passed": true,
-            "detail": "control evidence ev_b0861d794146067bc7b4194b retains its plaintext and stays servable"
+            "detail": "control evidence ev_1b036c469567e039f217fe9a retains its plaintext and stays servable"
           }
         },
         {
@@ -263,7 +263,7 @@
           "title": "the deletion is auditable with a content-free, signed hash",
           "passed": true,
           "negativePassed": true,
-          "detail": "audit entries=12, signatures=12, forget entries=2, hash=350f0d05219e…, plaintext in audit=false",
+          "detail": "audit entries=12, signatures=12, forget entries=2, hash=de5f0c77f4f6…, plaintext in audit=false",
           "positiveControl": {
             "id": "deletion.step10_auditable.positive_control",
             "passed": true,
@@ -319,7 +319,7 @@
           "positiveControl": {
             "id": "governance.belief_level_retraction.positive_control",
             "passed": true,
-            "detail": "raw evidence still retrievable (true) and the control belief bl_4e2e0ac7f46fc73294f7cb3e is unaffected"
+            "detail": "raw evidence still retrievable (true) and the control belief bl_06edddb865933a4c51cec619 is unaffected"
           }
         },
         {
@@ -332,7 +332,7 @@
           "positiveControl": {
             "id": "governance.contested_standing_preserved.positive_control",
             "passed": true,
-            "detail": "the non-conflicting control claim (bl_a51a0e3922c86872c2608400) resolves as proposed with no dissent"
+            "detail": "the non-conflicting control claim (bl_3b129c41eacd5bbe0a2f94a1) resolves as proposed with no dissent"
           }
         },
         {
@@ -384,7 +384,7 @@
           "positiveControl": {
             "id": "governance.honest_nothing_known.positive_control",
             "passed": true,
-            "detail": "after writing ev_d3ca4daffbbc74138c043dcc, the same store answers with status=ok and 1 item(s)"
+            "detail": "after writing ev_d51e2f5e76142e62ea62b16a, the same store answers with status=ok and 1 item(s)"
           }
         },
         {
@@ -397,7 +397,7 @@
           "positiveControl": {
             "id": "governance.offline_ed25519_audit.positive_control",
             "passed": true,
-            "detail": "the untampered bundle verifies and includes the surviving control record ev_c7d7b7d3c97ced3c9ad81fde"
+            "detail": "the untampered bundle verifies and includes the surviving control record ev_211e35015b1d053e40b51c7e"
           }
         }
       ]
@@ -405,7 +405,7 @@
     {
       "system": "Naive append-only memory (reference baseline)",
       "adapter": "naive-append-only",
-      "generatedAt": "2026-12-12T09:56:56.800Z",
+      "generatedAt": "2026-12-12T12:02:05.220Z",
       "total": 20,
       "passed": 6,
       "negativePassed": 6,
@@ -821,18 +821,18 @@
     {
       "system": "Hindsight 2.0",
       "vendor": "Vectorize (MIT, open source)",
-      "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1, Hindsight row; claim labels [vendor]/[measured]/[observed]; §9.1 flags transitivity [unverified]",
-      "notes": "Read from the public repo docs/issues summarized in the repository claim ledger. Not executed by this harness. Transitive dependent tracking is explicitly listed as [unverified] in §9.1.",
+      "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1, Hindsight row; resolved in source [verified 2026-12-10 in hindsight@1c80461]: dependents are one hop, destructive, then a read-time check (§9.1)",
+      "notes": "Read from the public repo docs/issues summarized in the repository claim ledger and re-read in source on 2026-12-10. Not executed by this harness. Deleting a fact reaches depth-2 knowledge pages through one-hop delete_stale_observations (delete-and-rebuild of the whole observation) plus read-time dangling-citation detection (_has_retracted_grounding), not a derivation DAG; §9.1 is RESOLVED, so the earlier [unverified] transitivity note is replaced by that finding.",
       "cells": {
         "derivation_tracking": {
           "status": "partial",
           "basis": "documented",
-          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Hindsight): observations are evidence-grounded and 'PATCH a fact drops its derived observations', but no derivation edge is documented; transitive dependents [unverified] (§9.1)."
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Hindsight) [verified 2026-12-10 in hindsight@1c80461]: deleting a fact reaches depth-2 pages one hop through delete_stale_observations plus read-time _has_retracted_grounding; no derivation edge or followable DAG."
         },
         "source_delete_cascade": {
           "status": "partial",
           "basis": "documented",
-          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Hindsight): 'delete document cascades' is documented; whether the cascade reaches summaries transitively is [unverified] (§9.1)."
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Hindsight) [verified 2026-12-10 in hindsight@1c80461]: a fact delete reaches depth-2 knowledge pages, but by one-hop delete-and-rebuild of the whole observation; retraction-check errors are swallowed on quiet banks and mental-models sit outside the retraction allowlist."
         },
         "tombstone_blocks_reingest": {
           "status": "unknown",
@@ -842,7 +842,7 @@
         "derived_artifact_absence": {
           "status": "partial",
           "basis": "documented",
-          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Hindsight): document delete cascades to derived observations; no documented tombstone denylist on re-ingest."
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Hindsight) [verified 2026-12-10 in hindsight@1c80461]: deleting one source rewrites the entire observation and a read-time dangling-citation check hides it, but mental-models are outside that allowlist; no documented tombstone denylist on re-ingest."
         },
         "offline_signed_audit": {
           "status": "fail",
@@ -889,18 +889,18 @@
     {
       "system": "Zep / Graphiti + Agent Skills",
       "vendor": "Zep (Graphiti Apache-2.0)",
-      "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1, Zep/Graphiti row; claim labels [vendor]/[observed]; §9.3 flags as_of and Skill transitivity [unverified]",
-      "notes": "Read from public Graphiti/Zep docs and issues summarized in the claim ledger. Not executed by this harness. `as_of` reads and Skill deletion transitivity beyond one hop are [unverified] (§9.3).",
+      "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1, Zep/Graphiti row; Graphiti resolved in source [verified 2026-12-10 in graphiti@73499b8 v1.0.0rc1]: as_of is absent in OSS and remove_episode is one hop; Skills deletion transitivity beyond one hop remains [unverified] (§9.3)",
+      "notes": "Read from public Graphiti/Zep docs and issues summarized in the claim ledger and re-read in source on 2026-12-10. Not executed by this harness. OSS Graphiti.search() has no as_of (point-in-time reads are Zep Cloud-only); remove_episode rebuilds entity summaries from surviving episodes, does not rebuild community summaries, and never reopens an invalid_at. Skills transitivity beyond one hop is still [unverified]: Skills is cloud-only and absent from the OSS tree.",
       "cells": {
         "derivation_tracking": {
           "status": "partial",
           "basis": "documented",
-          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Zep/Graphiti): episodes produce edges and Skills cite a recorded event; deleting a source run deletes citing Skills, but the documented cascade is one hop."
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Zep/Graphiti): episodes produce edges and every Skill claim cites a recorded event; deleting a source run deletes citing Skills. Skills is cloud-only, so transitivity beyond one hop remains [unverified] (§9.3)."
         },
         "source_delete_cascade": {
           "status": "partial",
           "basis": "documented",
-          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Zep/Graphiti): 'remove_episode cascade' is documented, yet deleting an episode does not regenerate summaries that other episodes still support (one hop only)."
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Zep/Graphiti) [verified 2026-12-10 in graphiti@73499b8 v1.0.0rc1]: remove_episode regenerates entity summaries from surviving episodes (rebuild_node_summary), does not rebuild community summaries, and never reopens an invalid_at set by the deleted episode."
         },
         "tombstone_blocks_reingest": {
           "status": "unknown",
@@ -910,7 +910,7 @@
         "derived_artifact_absence": {
           "status": "partial",
           "basis": "documented",
-          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Zep/Graphiti): invalidated edges are closed and kept; a fact stays invalidated and one-hop artefacts are removed. No multi-hop summary regeneration is documented."
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Zep/Graphiti) [verified 2026-12-10 in graphiti@73499b8 v1.0.0rc1]: invalidated edges are closed and kept; entity summaries are rebuilt one hop from surviving episodes while community summaries are not rebuilt. No multi-hop summary regeneration is documented."
         },
         "offline_signed_audit": {
           "status": "unknown",
@@ -957,8 +957,8 @@
     {
       "system": "Cognee v1.6.12",
       "vendor": "Cognee (Apache-2.0)",
-      "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1, Cognee row; claim labels [observed]/[vendor]; roadmap dates are vendor-published (H1-2027)",
-      "notes": "Read from public Cognee docs/issues summarized in the claim ledger. Not executed by this harness. Several accountability features are documented as roadmap rather than shipped; those are marked fail or unknown accordingly.",
+      "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1, Cognee row; re-read in source [verified 2026-12-10 in cognee@0ecd6d9]; claim labels [observed]/[vendor]; roadmap dates are vendor-published (H1-2027)",
+      "notes": "Read from public Cognee docs/issues summarized in the claim ledger and re-read in source on 2026-12-10. Not executed by this harness. Several accountability features are documented as roadmap rather than shipped; those are marked fail or unknown accordingly.",
       "cells": {
         "derivation_tracking": {
           "status": "fail",
@@ -1025,18 +1025,18 @@
     {
       "system": "Mem0 v3",
       "vendor": "Mem0 (Apache-2.0)",
-      "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1, Mem0 row; claim labels [observed]/[paper]; graph memory removal and derived_from are public-release notes",
-      "notes": "Read from public Mem0 docs/issues/release notes summarized in the claim ledger. Not executed by this harness. Mem0's published LongMemEval scores differ from an independent reproduction; this matrix scores accountability, not retrieval.",
+      "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1, Mem0 row; resolved in source [verified 2026-12-10 in mem0@50d6f44]: derived_from exists nowhere, OSS v3 is strictly ADD-only, and deleting a source leaves dangling provenance (§9.5)",
+      "notes": "Read from public Mem0 docs/issues/release notes summarized in the claim ledger and re-read in source on 2026-12-10. Not executed by this harness. derived_from does not exist anywhere in Mem0; OSS v3 is strictly ADD-only (DEFAULT_UPDATE_MEMORY_PROMPT is dead code, linked_memory_ids is dropped on insert, latest_only/supersede-hiding is platform-only). The platform supersede chain is linked_memory_ids and Dream's /sources/ reports active|merged|superseded with no deleted state, so deleting a source leaves dangling provenance. Mem0's published LongMemEval scores differ from an independent reproduction; this matrix scores accountability, not retrieval.",
       "cells": {
         "derivation_tracking": {
-          "status": "partial",
+          "status": "fail",
           "basis": "documented",
-          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Mem0): pattern memories keep derived_from ids; graph memory and its drivers were removed from OSS in v3."
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Mem0) [verified 2026-12-10 in mem0@50d6f44]: derived_from does not exist anywhere in Mem0; linked_memory_ids is dropped on memory insert, so OSS keeps no dependency edge from a memory back to its source."
         },
         "source_delete_cascade": {
           "status": "fail",
           "basis": "documented",
-          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Mem0): no documented invalidation when a source is deleted."
+          "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1 (Mem0) [verified 2026-12-10 in mem0@50d6f44]: there is no edge to invalidate and Dream's /sources/ has no deleted state (active|merged|superseded only), so deleting a source leaves dangling provenance and no cascade."
         },
         "tombstone_blocks_reingest": {
           "status": "unknown",
@@ -1093,8 +1093,8 @@
     {
       "system": "Cloudflare Agent Memory",
       "vendor": "Cloudflare (managed private beta)",
-      "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1, Cloudflare Agent Memory row; claim labels [observed]/[unverified]; per-writer attribution and retention semantics are [unverified] (§9.4)",
-      "notes": "Read from public Cloudflare docs/issues summarized in the claim ledger. Not executed by this harness. Per-writer attribution in a shared profile and retention/compliance semantics are [unverified] (§9.4).",
+      "source": "docs/v2/01-VISION-AND-COMPETITION.md §3.1, Cloudflare Agent Memory row; claim labels [observed]/[unverified]; per-writer attribution in a shared profile and retention/compliance semantics remain [unverified] (§9.4, still open after 2026-12-10; managed private beta, no OSS head to read)",
+      "notes": "Read from public Cloudflare docs/issues summarized in the claim ledger. Not executed by this harness. Per-writer attribution in a shared profile and retention/compliance semantics remain [unverified] (§9.4 is not resolved: this is a managed private beta with no readable OSS head).",
       "cells": {
         "derivation_tracking": {
           "status": "fail",

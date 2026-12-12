@@ -309,7 +309,11 @@ async function runScale(records: number, queryCount: number, k: number, seed: nu
       );
       let served = false;
       for (let attempt = 0; attempt < 5 && !served; attempt += 1) {
-        const response = await engine.recall({ scopeId, query: `${token} readback probe`, k: 5 });
+        // The probe token is unique per probe, so querying it alone cannot be
+        // crowded out by earlier probes that share the "readback probe" words.
+        // k stays well above the fused shortlist so a fresh, low-vector-score
+        // probe is still served on the same sweep.
+        const response = await engine.recall({ scopeId, query: token, k: 32 });
         served = response.items.some((item) => item.content.includes(token));
       }
       writeToReadable.push(performance.now() - startedAt);
