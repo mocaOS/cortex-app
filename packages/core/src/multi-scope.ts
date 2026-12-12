@@ -25,6 +25,7 @@ import {
   CortexError,
   type RecallItem,
   type RecallLegStats,
+  type RecallPhaseStats,
   type RecallRequest,
   type RecallResponse,
   type RecallStats,
@@ -301,6 +302,115 @@ function baseStats(query: string, k: number): RecallStats {
   };
 }
 
+/** The 14 millisecond fields of {@link RecallPhaseStats}, in report order. */
+const RECALL_PHASE_MS_FIELDS = [
+  "visibilityMs",
+  "embedMs",
+  "ftsMs",
+  "vectorMs",
+  "contextMs",
+  "tripleMs",
+  "pprMs",
+  "propositionLiftMs",
+  "fusionMs",
+  "rerankHttpMs",
+  "chainScoringMs",
+  "excerptMs",
+  "decryptMs",
+  "dbMs",
+] as const;
+
+/** Round a phase duration to two decimals, clamped to a finite non-negative number. */
+function roundPhaseMs(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(Math.max(0, value) * 100) / 100;
+}
+
+/**
+ * Zeroed `stats.phases` (doc 21 §1.3) — the breakdown a pass that did no work
+ * honestly reports, so every multi-scope response carries the same 16 fields.
+ */
+export function emptyRecallPhases(): RecallPhaseStats {
+  return {
+    visibilityMs: 0,
+    embedMs: 0,
+    ftsMs: 0,
+    vectorMs: 0,
+    contextMs: 0,
+    tripleMs: 0,
+    pprMs: 0,
+    propositionLiftMs: 0,
+    fusionMs: 0,
+    rerankHttpMs: 0,
+    chainScoringMs: 0,
+    excerptMs: 0,
+    decryptMs: 0,
+    dbMs: 0,
+    embedCacheHit: false,
+    rerankCacheHits: 0,
+  };
+}
+
+/**
+ * The multi-scope coordinator's *own* measured work, i.e. everything outside
+ * the per-scope `recallSingleScope` passes. The coordinator folds these into
+ * the aggregated breakdown so cross-scope latency is never opaque.
+ */
+export interface MultiScopeCoordinatorPhases {
+  /** Query-embedding time (pre-screen probe vector and / or Regime-2 dense). */
+  queryEmbedMs?: number;
+  /** Zero-LLM pre-screen probe (FTS5 + per-scope vector shortlist), excluding the embed. */
+  prescreenProbeMs?: number;
+  /** One cross-scope cross-encoder pass over the merged window. */
+  rerankHttpMs?: number;
+  /** Regime-2 global BM25 + dense scoring over the merged pool. */
+  globalScoringMs?: number;
+  /** `packRecallItems` fair token packing / excerpting. */
+  excerptMs?: number;
+}
+
+/**
+ * Aggregate `stats.phases` with the same symmetry single-scope recall has.
+ *
+ * Sums all 14 millisecond fields across every per-scope response that ran,
+ * adds the coordinator's own measured work (`embed` → `embedMs`, pre-screen
+ * probe → `vectorMs` + `dbMs`, cross-encoder → `rerankHttpMs`, global scoring
+ * → `fusionMs` + `dbMs`, packing → `excerptMs`), and reports a cache hit only
+ * when every contributing pass reported one.
+ */
+export function mergeRecallPhases(
+  perScopeResponses: ReadonlyArray<Pick<RecallResponse, "stats">>,
+  extra: MultiScopeCoordinatorPhases = {},
+): RecallPhaseStats {
+  const merged = emptyRecallPhases();
+  let rerankCacheHits = 0;
+  for (const response of perScopeResponses) {
+    const phases = response.stats.phases;
+    if (phases === undefined) continue;
+    for (const field of RECALL_PHASE_MS_FIELDS) {
+      merged[field] = (merged[field] ?? 0) + (phases[field] ?? 0);
+    }
+    rerankCacheHits += phases.rerankCacheHits ?? 0;
+  }
+
+  merged.embedMs = (merged.embedMs ?? 0) + (extra.queryEmbedMs ?? 0);
+  merged.vectorMs = (merged.vectorMs ?? 0) + (extra.prescreenProbeMs ?? 0);
+  merged.dbMs = (merged.dbMs ?? 0) + (extra.prescreenProbeMs ?? 0);
+  merged.rerankHttpMs = (merged.rerankHttpMs ?? 0) + (extra.rerankHttpMs ?? 0);
+  merged.fusionMs = (merged.fusionMs ?? 0) + (extra.globalScoringMs ?? 0);
+  merged.dbMs = (merged.dbMs ?? 0) + (extra.globalScoringMs ?? 0);
+  merged.excerptMs = (merged.excerptMs ?? 0) + (extra.excerptMs ?? 0);
+
+  for (const field of RECALL_PHASE_MS_FIELDS) {
+    merged[field] = roundPhaseMs(merged[field] ?? 0);
+  }
+  merged.embedCacheHit =
+    perScopeResponses.length > 0 &&
+    perScopeResponses.every((response) => response.stats.phases?.embedCacheHit === true);
+  merged.rerankCacheHits = rerankCacheHits;
+  return merged;
+}
+
 function abstainedResponse(
   query: string,
   k: number,
@@ -309,6 +419,7 @@ function abstainedResponse(
   scopesQueried: string[],
   scopeFacets: ScopeFacet[],
   scopesScreened?: number,
+  phases: RecallPhaseStats = emptyRecallPhases(),
 ): RecallResponse {
   return {
     status: "nothing_known",
@@ -324,6 +435,7 @@ function abstainedResponse(
       abstained: true,
       elapsedMs,
       scopesQueried: [...scopesQueried],
+      phases,
       ...(scopesScreened !== undefined ? { scopesScreened } : {}),
     },
   };
@@ -391,7 +503,11 @@ export async function recallAcrossScopes(
       ...response,
       scopesQueried: [scopeId],
       scopeFacets: computeScopeFacets(response.items),
-      stats: { ...response.stats, scopesQueried: [scopeId] },
+      stats: {
+        ...response.stats,
+        scopesQueried: [scopeId],
+        phases: response.stats.phases ?? emptyRecallPhases(),
+      },
     };
   }
 
@@ -399,9 +515,30 @@ export async function recallAcrossScopes(
   let activeScopeIds: string[] = [...targetScopeIds];
   let scopesScreened: number | undefined;
   let queryVectorPromise: Promise<Float32Array | undefined> | undefined;
+  // Coordinator-owned phase timing (doc 21 §1.3): the query embed, the probe,
+  // the single cross-encoder pass, Regime-2 global scoring and the packer all
+  // sit *outside* the per-scope passes and would otherwise be invisible.
+  let queryEmbedMs = 0;
+  let prescreenProbeMs = 0;
+  let rerankHttpMs = 0;
+  let globalScoringMs = 0;
+  let excerptMs = 0;
+  const coordinatorPhases = (): MultiScopeCoordinatorPhases => ({
+    queryEmbedMs,
+    prescreenProbeMs,
+    rerankHttpMs,
+    globalScoringMs,
+    excerptMs,
+  });
   const getQueryVector = (): Promise<Float32Array | undefined> => {
     if (queryVectorPromise === undefined) {
-      queryVectorPromise = adapter.embedQueryVector(query).catch(() => undefined);
+      const embedStartedAt = adapter.now();
+      queryVectorPromise = adapter
+        .embedQueryVector(query)
+        .catch(() => undefined)
+        .finally(() => {
+          queryEmbedMs += Math.max(0, adapter.now() - embedStartedAt);
+        });
     }
     return queryVectorPromise;
   };
@@ -410,11 +547,13 @@ export async function recallAcrossScopes(
     scopesScreened = targetScopeIds.length;
     const queryVector = await getQueryVector();
     let signals: MultiScopeScopeSignal[] = [];
+    const prescreenStartedAt = adapter.now();
     try {
       signals = await adapter.prescreenScopes(targetScopeIds, query, queryVector);
     } catch {
       signals = [];
     }
+    prescreenProbeMs += Math.max(0, adapter.now() - prescreenStartedAt);
     const byScope = new Map<string, MultiScopeScopeSignal>();
     for (const signal of signals) byScope.set(signal.scopeId, signal);
     const rankedScopes = targetScopeIds
@@ -439,14 +578,17 @@ export async function recallAcrossScopes(
         [],
         [],
         scopesScreened,
+        mergeRecallPhases([], coordinatorPhases()),
       );
     }
     activeScopeIds = chosen.map((signal) => signal.scopeId);
   }
 
-  // (d) Filter-before-`k` per-scope recall.
+  // (d) Filter-before-`k` per-scope recall. Every response that ran feeds the
+  // aggregated `stats.phases`, including honest per-scope abstentions.
   const willGlobalRerank = request.rerank === true && adapter.hasReranker();
   const groups: ScopedRecallGroup[] = [];
+  const perScopeResponses: RecallResponse[] = [];
   for (const scopeId of activeScopeIds) {
     let response: RecallResponse;
     try {
@@ -462,6 +604,7 @@ export async function recallAcrossScopes(
     } catch {
       continue;
     }
+    perScopeResponses.push(response);
     if (response.status === "nothing_known" || response.items.length === 0) continue;
     groups.push({ scopeId, items: response.items, response });
   }
@@ -486,6 +629,7 @@ export async function recallAcrossScopes(
       [...activeScopeIds],
       [],
       scopesScreened,
+      mergeRecallPhases(perScopeResponses, coordinatorPhases()),
     );
   }
 
@@ -518,6 +662,7 @@ export async function recallAcrossScopes(
       rawScores = undefined;
     }
     const rerankElapsed = Math.max(0, adapter.now() - rerankStartedAt);
+    rerankHttpMs += rerankElapsed;
     // A cross-encoder emits unbounded logits (`6.2`, `2.1`, `-0.5`); clamping
     // would flatten `6.2` and `2.1` to `1.0`. `normalizeRerankScores` maps any
     // score set to a strictly monotone `[0, 1]` scale instead.
@@ -548,10 +693,12 @@ export async function recallAcrossScopes(
   if (ranked === undefined) {
     // Regime 2 — global FTS5 BM25 + global dense cosine.
     const queryVector = await getQueryVector();
+    const globalScoringStartedAt = adapter.now();
     const [lexical, dense] = await Promise.all([
       adapter.lexicalScores(query, candidates).catch(() => new Map<string, number>()),
       adapter.denseScores(candidates, queryVector).catch(() => new Map<string, number>()),
     ]);
+    globalScoringMs += Math.max(0, adapter.now() - globalScoringStartedAt);
     const calibrated = adapter.isCalibratedEmbedder();
     crossScopeScoring = calibrated ? "dense_bm25" : "bm25_score";
     ranked = candidates
@@ -578,6 +725,7 @@ export async function recallAcrossScopes(
   }
 
   // (f) `k` upper bound + the exact fair token packer single-scope recall uses.
+  const excerptStartedAt = adapter.now();
   const packed = packRecallItems(
     ranked.map((entry) => entry.item),
     {
@@ -587,6 +735,7 @@ export async function recallAcrossScopes(
       fullContent: request.fullContent === true,
     },
   );
+  excerptMs += Math.max(0, adapter.now() - excerptStartedAt);
   const selected = packed.items;
 
   // (g) Fencing, facets and aggregated stats.
@@ -625,6 +774,10 @@ export async function recallAcrossScopes(
       scopesQueried: [...activeScopeIds],
       ...(scopesScreened !== undefined ? { scopesScreened } : {}),
       crossScopeScoring,
+      // Doc 21 §1.3 symmetry: cross-scope recall reports the same aggregated
+      // breakdown a single-scope pass does, including the coordinator's own
+      // pre-screen, rerank, global-scoring and packing work.
+      phases: mergeRecallPhases(perScopeResponses, coordinatorPhases()),
     },
   };
   return response;
