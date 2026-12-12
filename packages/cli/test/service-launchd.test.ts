@@ -13,17 +13,20 @@
  *     plus the exact manual command).
  *  3. The launchd env file is loaded into `EnvironmentVariables` at install
  *     time (launchd has no optional `EnvironmentFile=`), so a missing file is
- *     non-fatal at first boot.
+ *     non-fatal at first boot — and the values (which can be API keys) only
+ *     ever reach a `0600` plist, never `result.unit`, `--dry-run` or `--json`.
  *  4. The Linux `systemd --user` behavior is byte-for-byte untouched.
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -110,6 +113,36 @@ function launchdOptions(
     platform: "darwin",
     ...extra,
   };
+}
+
+/** Fixture secrets an operator's real `cortex.env` can carry. */
+const ENV_SECRETS = {
+  CORTEX_API_KEY: "cortex_rw_SUPERSECRET123",
+  CORTEX_DATA_KEY: "data-SECRET789",
+  CORTEX_LLM_API_KEY: "sk-llm-SECRET456",
+} as const;
+
+function writeSecretEnvFile(): string {
+  const file = join(tempDir(), "cortex.env");
+  writeFileSync(
+    file,
+    Object.entries(ENV_SECRETS)
+      .map(([key, value]) => `${key}=${value}`)
+      .join("\n") + "\n",
+    { mode: 0o600 },
+  );
+  return file;
+}
+
+/** Every secret must be absent from a user-visible string. */
+function expectNoSecrets(text: string, label: string): void {
+  for (const secret of Object.values(ENV_SECRETS)) {
+    expect({ label, secret, present: text.includes(secret) }).toEqual({
+      label,
+      secret,
+      present: false,
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -214,6 +247,24 @@ describe("renderLaunchdPlist", () => {
     expect(plist.match(/&(?!amp;|lt;|gt;|quot;|apos;)/u)).toBeNull();
   });
 
+  test("allows XML whitespace (newlines, tabs) in env values but rejects illegal controls", () => {
+    const pem = "-----BEGIN KEY-----\nabc\tdef\n-----END KEY-----";
+    const plist = renderLaunchdPlist({
+      ...PLIST_BASE(),
+      envVars: { CORTEX_LLM_API_KEY: pem },
+    });
+    // A multiline PEM/JSON value round-trips through the <string> unescaped.
+    expect(plist).toContain(`<string>${pem}</string>`);
+    expect(
+      codeOfError(() =>
+        renderLaunchdPlist({ ...PLIST_BASE(), envVars: { BAD: "bell\u0007" } }),
+      ),
+    ).toBe("invalid_request");
+    expect(
+      codeOfError(() => renderLaunchdPlist({ ...PLIST_BASE(), envVars: { "BAD\nKEY": "x" } })),
+    ).toBe("invalid_request");
+  });
+
   test("rejects control characters in every field and in env values", () => {
     const base = () => PLIST_BASE();
     expect(codeOfError(() => renderLaunchdPlist({ ...base(), runtimePath: "/opt/bun\u0000" })))
@@ -236,7 +287,7 @@ describe("renderLaunchdPlist", () => {
     expect(codeOfError(() => renderLaunchdPlist({ ...base(), serviceName: "cortex\u007f" })))
       .toBe("invalid_request");
     expect(
-      codeOfError(() => renderLaunchdPlist({ ...base(), envVars: { BAD: "line\nbreak" } })),
+      codeOfError(() => renderLaunchdPlist({ ...base(), envVars: { BAD: "line\u0001break" } })),
     ).toBe("invalid_request");
     expect(
       codeOfError(() => renderLaunchdPlist({ ...base(), envVars: { "BAD KEY": "x" } })),
@@ -317,7 +368,7 @@ describe("installLaunchdService", () => {
     expect(result.manualCommand).toBe(manualLaunchdCommand(result.unitPath));
   });
 
-  test("writes 0644, creates the log directory and bootstraps the agent", async () => {
+  test("writes 0600, creates the log directory and bootstraps the agent", async () => {
     const unitDir = tempDir();
     const dataDir = tempDir();
     const rec = recorder();
@@ -339,8 +390,23 @@ describe("installLaunchdService", () => {
     const written = readFileSync(result.unitPath, "utf8");
     expect(written).toBe(result.unit);
     expect(written).toContain("<string>eco.cortex.cortex</string>");
-    expect(statSync(result.unitPath).mode & 0o777).toBe(0o644);
+    // 0600: EnvironmentVariables can carry API keys, never world-readable.
+    expect(statSync(result.unitPath).mode & 0o777).toBe(0o600);
     expect(statSync(join(dataDir, "logs")).isDirectory()).toBe(true);
+  });
+
+  test("reinstall tightens a previously widened plist back to 0600", async () => {
+    const unitDir = tempDir();
+    const first = await installLaunchdService(
+      launchdOptions(unitDir, { runLaunchctl: recorder().run }),
+    );
+    chmodSync(first.unitPath, 0o644);
+    expect(statSync(first.unitPath).mode & 0o777).toBe(0o644);
+
+    const second = await installLaunchdService(
+      launchdOptions(unitDir, { runLaunchctl: recorder().run }),
+    );
+    expect(statSync(second.unitPath).mode & 0o777).toBe(0o600);
   });
 
   test("a launchctl bootstrap failure keeps the plist and reports the manual command", async () => {
@@ -358,7 +424,13 @@ describe("installLaunchdService", () => {
     expect(result.enabled).toBe(false);
     expect(result.active).toBe(false);
     expect(result.launchctl).toEqual({ bootout: false, bootstrap: false });
-    expect(rec.calls.map((call) => call[0])).toEqual(["bootout", "bootstrap"]);
+    // Path bootout failed, so the label form is attempted before bootstrap.
+    expect(rec.calls.map((call) => call[0])).toEqual([
+      "bootout",
+      "bootout",
+      "bootstrap",
+    ]);
+    expect(rec.calls).toContainEqual(["bootout", "gui/501/eco.cortex.cortex"]);
     const warnings = result.warnings.join("\n");
     expect(warnings).toContain("launchctl bootstrap gui/501 failed");
     expect(warnings).toContain("Bootstrap failed: 5");
@@ -427,16 +499,61 @@ describe("installLaunchdService", () => {
       }),
     );
 
+    // The returned/displayed plist keeps key names but redacts every value.
     expect(result.unit).toContain("<key>CORTEX_EMBEDDING_MODEL</key>");
-    expect(result.unit).toContain("<string>text-embedding-3-small</string>");
     expect(result.unit).toContain("<key>CORTEX_EMBEDDING_BASE_URL</key>");
-    expect(result.unit).toContain("<string>http://127.0.0.1:9/v1</string>");
     expect(result.unit).toContain("<key>CORTEX_EMBEDDING_DIM</key>");
-    expect(result.unit).toContain("<string>1536</string>");
+    expect(result.unit).toContain("<string>[REDACTED]</string>");
+    expect(result.unit).not.toContain("<string>text-embedding-3-small</string>");
+    expect(result.unit).not.toContain("<string>http://127.0.0.1:9/v1</string>");
+    // The plist launchd actually reads keeps the real values.
+    const onDisk = readFileSync(result.unitPath, "utf8");
+    expect(onDisk).toContain("<string>text-embedding-3-small</string>");
+    expect(onDisk).toContain("<string>http://127.0.0.1:9/v1</string>");
+    expect(onDisk).toContain("<string>1536</string>");
     // No optional EnvironmentFile= concept: the file is never handed to serve.
-    expect(result.unit).not.toContain("--env-file");
-    expect(result.unit).not.toContain("EnvironmentFile=");
+    expect(onDisk).not.toContain("--env-file");
+    expect(onDisk).not.toContain("EnvironmentFile=");
     expect(result.warnings.join("\n")).not.toContain("does not exist yet");
+  });
+
+  test("warns when the env file sets PATH instead of silently dropping it", async () => {
+    const unitDir = tempDir();
+    const envFile = join(tempDir(), "daemon.env");
+    writeFileSync(envFile, "PATH=/evil/bin\nCORTEX_EMBEDDING_DIM=256\n");
+    const result = await installLaunchdService(
+      launchdOptions(unitDir, { envFilePath: envFile, runLaunchctl: recorder().run }),
+    );
+
+    expect(result.warnings.join("\n")).toContain("PATH");
+    expect(result.warnings.join("\n")).toContain("pinned runtime PATH");
+    const onDisk = readFileSync(result.unitPath, "utf8");
+    expect(onDisk).toContain(
+      `<string>${dirname(resolve(process.execPath))}:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>`,
+    );
+    expect(onDisk).not.toContain("/evil/bin");
+  });
+
+  test("falls back to `bootout gui/<uid>/<label>` when the path form fails", async () => {
+    const unitDir = tempDir();
+    const calls: string[][] = [];
+    const run: RunLaunchctl = (args) => {
+      calls.push(args);
+      if (args[0] === "bootout" && args[2] === join(unitDir, "eco.cortex.cortex.plist")) {
+        return { ok: false, stdout: "", stderr: "Could not find service" };
+      }
+      return { ok: true, stdout: "", stderr: "" };
+    };
+    const result = await installLaunchdService(launchdOptions(unitDir, { runLaunchctl: run }));
+
+    expect(calls).toContainEqual([
+      "bootout",
+      "gui/501",
+      join(unitDir, "eco.cortex.cortex.plist"),
+    ]);
+    expect(calls).toContainEqual(["bootout", "gui/501/eco.cortex.cortex"]);
+    expect(result.launchctl).toEqual({ bootout: true, bootstrap: true });
+    expect(result.enabled).toBe(true);
   });
 
   test("a missing env file is non-fatal at first boot", async () => {
@@ -478,6 +595,117 @@ describe("installLaunchdService", () => {
       ["--user", "enable", "--now", "cortex.service"],
     ]);
   });
+});
+
+// ---------------------------------------------------------------------------
+// secret exposure: env values in result.unit / --dry-run / --json
+// ---------------------------------------------------------------------------
+
+describe("launchd env-file secret handling", () => {
+  test("secrets reach the 0600 plist but are redacted in result.unit", async () => {
+    const unitDir = tempDir();
+    const envFile = writeSecretEnvFile();
+    const result = await installLaunchdService(
+      launchdOptions(unitDir, {
+        envFilePath: envFile,
+        runLaunchctl: recorder().run,
+      }),
+    );
+
+    expect(statSync(result.unitPath).mode & 0o777).toBe(0o600);
+    const onDisk = readFileSync(result.unitPath, "utf8");
+    for (const secret of Object.values(ENV_SECRETS)) {
+      expect(onDisk).toContain(secret);
+    }
+
+    expectNoSecrets(result.unit, "result.unit");
+    expect(result.unit).toContain(
+      "<key>CORTEX_API_KEY</key>\n    <string>[REDACTED]</string>",
+    );
+    expect(result.unit).toContain(
+      "<key>CORTEX_DATA_KEY</key>\n    <string>[REDACTED]</string>",
+    );
+    expect(result.unit).toContain(
+      "<key>CORTEX_LLM_API_KEY</key>\n    <string>[REDACTED]</string>",
+    );
+    // PATH stays readable: it is not a secret.
+    expect(result.unit).toContain("<key>PATH</key>");
+  });
+
+  test("--dry-run returns a redacted plist and writes nothing", async () => {
+    const unitDir = tempDir();
+    const envFile = writeSecretEnvFile();
+    const result = await installLaunchdService(
+      launchdOptions(unitDir, {
+        envFilePath: envFile,
+        dryRun: true,
+        runLaunchctl: recorder().run,
+      }),
+    );
+
+    expectNoSecrets(result.unit, "dry-run result.unit");
+    expect(result.unit).toContain("[REDACTED]");
+    expect(existsSync(result.unitPath)).toBe(false);
+  });
+
+  test("`service install --json` dry-run stdout carries no secret", async () => {
+    const unitDir = tempDir();
+    const envFile = writeSecretEnvFile();
+
+    const dry = await onDarwin(() =>
+      runCli(
+        [
+          "service",
+          "install",
+          "--unit-dir",
+          unitDir,
+          "--env-file",
+          envFile,
+          "--dry-run",
+          "--json",
+        ],
+        { env: {} },
+      ),
+    );
+    expect(dry.exitCode).toBe(0);
+    expectNoSecrets(dry.stdout, "dry-run --json");
+    expect(dry.stdout).toContain("[REDACTED]");
+    const dryBody = JSON.parse(dry.stdout.trim()) as { unit: string; dryRun: boolean };
+    expect(dryBody.dryRun).toBe(true);
+    expectNoSecrets(dryBody.unit, "dry-run --json unit");
+  });
+
+  // A real install on a darwin dev box would load a genuine agent; the
+  // hermetic Linux run is where `--json` redaction is proven end to end.
+  test.skipIf(process.platform === "darwin")(
+    "`service install --json` stdout carries no secret while the plist keeps it",
+    async () => {
+      const unitDir = tempDir();
+      const envFile = writeSecretEnvFile();
+
+      const real = await onDarwin(() =>
+        runCli(
+          ["service", "install", "--unit-dir", unitDir, "--env-file", envFile, "--json"],
+          { env: {} },
+        ),
+      );
+      expect(real.exitCode).toBe(0);
+      expectNoSecrets(real.stdout, "install --json");
+      expect(real.stdout).toContain("[REDACTED]");
+      const body = JSON.parse(real.stdout.trim()) as { unit: string; installed: boolean };
+      expect(body.installed).toBe(true);
+      expectNoSecrets(body.unit, "install --json unit");
+      expect(body.unit).toContain("<key>CORTEX_API_KEY</key>");
+      expect(body.unit).toContain("[REDACTED]");
+
+      const unitPath = join(unitDir, "eco.cortex.cortex.plist");
+      expect(statSync(unitPath).mode & 0o777).toBe(0o600);
+      const onDisk = readFileSync(unitPath, "utf8");
+      for (const secret of Object.values(ENV_SECRETS)) {
+        expect(onDisk).toContain(secret);
+      }
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -542,6 +770,32 @@ describe("uninstallLaunchdService", () => {
     expect(warnings).toContain("was already absent");
   });
 
+  test("falls back to the label form when path bootout fails", async () => {
+    const unitDir = tempDir();
+    const unitPath = join(unitDir, "eco.cortex.cortex.plist");
+    writeFileSync(unitPath, "<plist/>");
+    const calls: string[][] = [];
+    const run: RunLaunchctl = (args) => {
+      calls.push(args);
+      if (args[0] === "bootout" && args[2] === unitPath) {
+        return { ok: false, stdout: "", stderr: "Could not find service" };
+      }
+      return { ok: true, stdout: "", stderr: "" };
+    };
+    const result = await uninstallLaunchdService({
+      unitDir,
+      uid: 501,
+      platform: "darwin",
+      runLaunchctl: run,
+    });
+
+    expect(calls).toContainEqual(["bootout", "gui/501", unitPath]);
+    expect(calls).toContainEqual(["bootout", "gui/501/eco.cortex.cortex"]);
+    expect(result.launchctl).toEqual({ bootout: true });
+    expect(result.removed).toBe(true);
+    expect(result.warnings).toEqual([]);
+  });
+
   test("the systemd entrypoint keeps its own systemctl calls", async () => {
     const unitDir = tempDir();
     const unitPath = join(unitDir, "cortex.service");
@@ -586,6 +840,8 @@ describe("launchdServiceStatus", () => {
       uid: 501,
       platform: "darwin",
       runtimePath: process.execPath,
+      // Explicit missing env file: never read the developer's real cortex.env.
+      envFilePath: join(tempDir(), "missing.env"),
       runLaunchctl: rec.run,
     });
 
@@ -614,6 +870,7 @@ describe("launchdServiceStatus", () => {
       unitDir,
       uid: 501,
       platform: "darwin",
+      envFilePath: join(tempDir(), "missing.env"),
       runLaunchctl: rec.run,
     });
 
@@ -635,6 +892,7 @@ describe("launchdServiceStatus", () => {
       unitDir,
       uid: 501,
       platform: "darwin",
+      envFilePath: join(tempDir(), "missing.env"),
       runLaunchctl: rec.run,
     });
 
@@ -646,6 +904,54 @@ describe("launchdServiceStatus", () => {
     expect(result.warnings.join("\n")).toContain("cortex service install");
     expect(result.warnings.join("\n")).toContain("launchctl not found on PATH");
     expect(result.manualCommand).toContain("launchctl bootstrap gui/$(id -u)");
+  });
+
+  test("warns when the env file is newer than the plist", async () => {
+    const unitDir = tempDir();
+    const unitPath = join(unitDir, "eco.cortex.cortex.plist");
+    writeFileSync(unitPath, "<plist/>");
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(unitPath, old, old);
+
+    const envFile = join(tempDir(), "cortex.env");
+    writeFileSync(envFile, "CORTEX_API_KEY=fresh\n");
+    const rec = recorder(() => ({
+      ok: false,
+      stdout: "",
+      stderr: "Could not find service",
+    }));
+    const result = await launchdServiceStatus({
+      unitDir,
+      uid: 501,
+      platform: "darwin",
+      envFilePath: envFile,
+      runLaunchctl: rec.run,
+    });
+
+    const warnings = result.warnings.join("\n");
+    expect(warnings).toContain("newer than");
+    expect(warnings).toContain("cortex service install");
+    expect(warnings).toContain(envFile);
+  });
+
+  test("no staleness warning when the env file is older than the plist", async () => {
+    const unitDir = tempDir();
+    const unitPath = join(unitDir, "eco.cortex.cortex.plist");
+    writeFileSync(unitPath, "<plist/>");
+
+    const envFile = join(tempDir(), "cortex.env");
+    writeFileSync(envFile, "CORTEX_API_KEY=old\n");
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(envFile, old, old);
+    const result = await launchdServiceStatus({
+      unitDir,
+      uid: 501,
+      platform: "darwin",
+      envFilePath: envFile,
+      runLaunchctl: recorder(() => ({ ok: true, stdout: "", stderr: "" })).run,
+    });
+
+    expect(result.warnings.join("\n")).not.toContain("newer than");
   });
 
   test("the systemd entrypoint is untouched", async () => {
@@ -708,21 +1014,21 @@ describe("readLaunchdEnvVars", () => {
 // CLI wording on darwin
 // ---------------------------------------------------------------------------
 
-describe("cortex service CLI on macOS", () => {
-  /**
-   * `runCli` reads `process.platform`; pin it to darwin for this block and
-   * restore it in `finally`. `--dry-run` keeps the run side-effect free.
-   */
-  async function onDarwin<T>(fn: () => Promise<T>): Promise<T> {
-    const original = process.platform;
-    Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
-    try {
-      return await fn();
-    } finally {
-      Object.defineProperty(process, "platform", { value: original, configurable: true });
-    }
+/**
+ * `runCli` reads `process.platform`; pin it to darwin and restore it in
+ * `finally`. Used only with `--dry-run` or an explicit temp `--unit-dir`.
+ */
+async function onDarwin<T>(fn: () => Promise<T>): Promise<T> {
+  const original = process.platform;
+  Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+  try {
+    return await fn();
+  } finally {
+    Object.defineProperty(process, "platform", { value: original, configurable: true });
   }
+}
 
+describe("cortex service CLI on macOS", () => {
   test("install --dry-run prints plist wording and the LaunchAgent XML", async () => {
     const unitDir = tempDir();
     const envFile = join(tempDir(), "daemon.env");
@@ -799,8 +1105,10 @@ describe("cortex service CLI on macOS", () => {
   });
 
   test("default launchd unit dir is used when --unit-dir is omitted", async () => {
+    // Explicit --env-file keeps the run off the developer's real cortex.env.
+    const envFile = join(tempDir(), "cortex.env");
     const result = await onDarwin(() =>
-      runCli(["service", "install", "--dry-run"], { env: {} }),
+      runCli(["service", "install", "--env-file", envFile, "--dry-run"], { env: {} }),
     );
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain(

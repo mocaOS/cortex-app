@@ -457,6 +457,27 @@ function escapeXml(value: string): string {
     .replace(/'/gu, "&apos;");
 }
 
+/** Marker shown instead of a secret env value in user-visible plist output. */
+const REDACTED_ENV_VALUE = "[REDACTED]";
+
+/**
+ * XML 1.0 forbids these controls even when escaped. Tab (0x09), newline (0x0A)
+ * and carriage return (0x0D) are *legal* XML whitespace and must survive: a
+ * PEM or JSON value in `cortex.env` is a first-class plist string.
+ */
+const ILLEGAL_XML_CONTROL_CHARACTERS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u;
+
+/** Screen one `<string>` env value for XML-illegal controls only. */
+function assertXmlSafeEnvValue(value: string, field: string): void {
+  if (ILLEGAL_XML_CONTROL_CHARACTERS.test(value)) {
+    throw new CortexError(
+      "invalid_request",
+      `invalid ${field}: control characters other than tab/newline/CR are not allowed ` +
+        `in a launchd property list`,
+    );
+  }
+}
+
 export interface LaunchdPlistOptions extends ServiceUnitOptions {
   /**
    * Operator `KEY=VALUE` pairs loaded from the env file at install time
@@ -464,6 +485,12 @@ export interface LaunchdPlistOptions extends ServiceUnitOptions {
    * the plist and any caller-supplied `PATH` is dropped.
    */
   envVars?: Record<string, string>;
+  /**
+   * Replace every `envVars` value with `[REDACTED]` for display/`--json`/
+   * `--dry-run` output. The on-disk plist is rendered without this flag, so
+   * launchd still receives the real secrets from a `0600` file.
+   */
+  redactEnvValues?: boolean;
 }
 
 /**
@@ -510,8 +537,8 @@ export function renderLaunchdPlist(options: LaunchdPlistOptions): string {
       );
     }
     const value = options.envVars?.[key] ?? "";
-    assertNoControlCharacters(value, `environment variable ${key}`, "a launchd property list");
-    environment.push([key, value]);
+    assertXmlSafeEnvValue(value, `environment variable ${key}`);
+    environment.push([key, options.redactEnvValues === true ? REDACTED_ENV_VALUE : value]);
   }
 
   return [
@@ -654,7 +681,11 @@ export interface ServiceInstallResult {
   enabled: boolean;
   active: boolean;
   manualCommand: string;
-  /** Rendered unit content, so `--dry-run` can print exactly what would land. */
+  /**
+   * Rendered definition for display, so `--dry-run` and `--json` can print it.
+   * On launchd, every value loaded from `envFilePath` is redacted here (the
+   * `0600` plist on disk keeps the real values).
+   */
   unit: string;
   warnings: string[];
   systemctl: { daemonReload: boolean; enableNow: boolean };
@@ -781,6 +812,26 @@ function parseLaunchdEnvFile(raw: string): Record<string, string> {
 
 
 /**
+ * `launchctl bootout` for one agent, tolerant of how it was loaded.
+ *
+ * The path form fails when the agent was bootstrapped from another
+ * `--unit-dir`; the label form (`gui/<uid>/<label>`) then unloads that prior
+ * instance best-effort. The path failure is returned when both fail, so its
+ * message stays the reported reason.
+ */
+async function bootoutLaunchdAgent(
+  run: CommandRunner,
+  uid: number,
+  label: string,
+  unitPath: string,
+): Promise<SystemctlOutcome> {
+  const byPath = await runSafely(run, ["bootout", `gui/${uid}`, unitPath]);
+  if (byPath.ok) return byPath;
+  const byLabel = await runSafely(run, ["bootout", `gui/${uid}/${label}`]);
+  return byLabel.ok ? byLabel : byPath;
+}
+
+/**
  * macOS path of `cortex service install`: write `~/Library/LaunchAgents/
  * eco.cortex.<name>.plist`, then `launchctl bootout` (best-effort, so an
  * already-loaded agent is replaced) followed by `launchctl bootstrap`.
@@ -789,6 +840,10 @@ function parseLaunchdEnvFile(raw: string): Record<string, string> {
  * executable. When `launchctl` is absent or refuses the bootstrap (a headless
  * CI box, a non-GUI session) the plist still lands and the result honestly
  * reports `enabled: false, active: false` plus the exact manual command.
+ *
+ * `EnvironmentVariables` can embed `CORTEX_API_KEY`/`CORTEX_DATA_KEY`/
+ * `CORTEX_LLM_API_KEY`, so the plist is written `0600` and the returned
+ * `unit` (printed by `--dry-run` and `--json`) redacts every env-file value.
  */
 export async function installLaunchdService(
   options: ServiceInstallOptions,
@@ -829,17 +884,29 @@ export async function installLaunchdService(
         `so the LaunchAgent starts without it — write the file and re-run ` +
         `\`cortex service install\` to load it`,
     );
+  } else if (Object.hasOwn(envVars, "PATH")) {
+    warnings.push(
+      `env file ${envFilePath} sets PATH; the LaunchAgent keeps the pinned runtime PATH ` +
+        `so the interpreter and system bins stay resolvable`,
+    );
   }
 
-  const unit = renderLaunchdPlist({
+  const renderOptions = {
     runtimePath: resolution.runtimePath,
     cliEntrypoint: options.cliEntrypoint,
     dataDir,
     host: options.host,
     port: options.port,
-    ...(envVars !== undefined ? { envVars } : {}),
     serviceName,
-  });
+    ...(envVars !== undefined ? { envVars } : {}),
+  };
+  // The plist launchd reads keeps the secrets (0600); the display/JSON copy
+  // never does. Both are rendered from the same deterministic inputs.
+  const unit = renderLaunchdPlist(renderOptions);
+  const displayUnit =
+    envVars !== undefined
+      ? renderLaunchdPlist({ ...renderOptions, redactEnvValues: true })
+      : unit;
 
   if (dryRun) {
     warnings.push(
@@ -856,7 +923,7 @@ export async function installLaunchdService(
       enabled: false,
       active: false,
       manualCommand,
-      unit,
+      unit: displayUnit,
       warnings,
       systemctl: { daemonReload: false, enableNow: false },
       backend: "launchd",
@@ -868,13 +935,15 @@ export async function installLaunchdService(
   mkdirSync(unitDir, { recursive: true, mode: 0o755 });
   // StandardOutPath/StandardErrorPath must exist before launchd redirects.
   mkdirSync(join(dataDir, "logs"), { recursive: true, mode: 0o755 });
-  writeFileSync(unitPath, unit, { encoding: "utf8", mode: 0o644 });
-  chmodSync(unitPath, 0o644);
+  // 0600: the plist can carry API/data keys; `chmodSync` also tightens a
+  // reinstall over a file this CLI previously wrote world-readable.
+  writeFileSync(unitPath, unit, { encoding: "utf8", mode: 0o600 });
+  chmodSync(unitPath, 0o600);
 
   const run = options.runLaunchctl ?? defaultRunLaunchctl;
   // Best-effort: "not loaded" is the normal state for a fresh install, and a
   // real launchctl problem surfaces on the bootstrap below.
-  const bootout = await runSafely(run, ["bootout", `gui/${uid}`, unitPath]);
+  const bootout = await bootoutLaunchdAgent(run, uid, label, unitPath);
   const bootstrap = await runSafely(run, ["bootstrap", `gui/${uid}`, unitPath]);
 
   if (!bootstrap.ok) {
@@ -893,7 +962,7 @@ export async function installLaunchdService(
       enabled: false,
       active: false,
       manualCommand,
-      unit,
+      unit: displayUnit,
       warnings,
       systemctl: { daemonReload: false, enableNow: false },
       backend: "launchd",
@@ -913,7 +982,7 @@ export async function installLaunchdService(
     enabled: true,
     active: true,
     manualCommand,
-    unit,
+    unit: displayUnit,
     warnings,
     systemctl: { daemonReload: false, enableNow: false },
     backend: "launchd",
@@ -1117,7 +1186,7 @@ export async function uninstallLaunchdService(
   }
 
   const run = options.runLaunchctl ?? defaultRunLaunchctl;
-  const bootout = await runSafely(run, ["bootout", `gui/${uid}`, unitPath]);
+  const bootout = await bootoutLaunchdAgent(run, uid, label, unitPath);
   if (!bootout.ok) {
     warnings.push(
       `launchctl bootout gui/${uid} failed (${commandFailureDetail(bootout)}); ` +
@@ -1229,6 +1298,12 @@ export async function uninstallUserService(
 export interface ServiceStatusOptions extends ServiceManageOptions {
   /** When supplied, the interpreter is validated and reported (never fatal). */
   runtimePath?: string;
+  /**
+   * Operator env file whose mtime is compared with the plist. The plist embeds
+   * the env values read at install time, so a newer file means the agent runs
+   * stale configuration.
+   */
+  envFilePath?: string;
 }
 
 export interface ServiceStatusResult {
@@ -1319,6 +1394,29 @@ export async function launchdServiceStatus(
     warnings.push(
       `launchctl print gui/${uid}/${label} failed (${commandFailureDetail(probe)})`,
     );
+  }
+
+  // launchd never re-reads cortex.env: the plist embeds the values loaded at
+  // install time, so a newer env file means the running agent is stale.
+  let envFilePath: string | undefined;
+  try {
+    envFilePath = resolveLaunchdEnvFilePath(options.envFilePath);
+  } catch {
+    // A systemd-only specifier such as %t is not fatal for a read-only status.
+    envFilePath = undefined;
+  }
+  if (unitFilePresent && envFilePath !== undefined && existsSync(envFilePath)) {
+    try {
+      if (statSync(envFilePath).mtimeMs > statSync(unitPath).mtimeMs) {
+        warnings.push(
+          `env file ${envFilePath} is newer than the LaunchAgent plist ${unitPath}; ` +
+            `the plist embeds the values read at install time — re-run ` +
+            `\`cortex service install\` to load the updated values`,
+        );
+      }
+    } catch {
+      // Vanished between existsSync and statSync: nothing to compare.
+    }
   }
 
   let runtimePath: string | null = null;
