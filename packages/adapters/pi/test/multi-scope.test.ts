@@ -518,3 +518,343 @@ describe("before_agent_start follows the recall default", () => {
     expect(block).not.toContain("moved to Thursday");
   });
 });
+
+describe("scope aliases and key aliases (R1)", () => {
+  test("recall resolves bare and canonical alias forms both ways", async () => {
+    const harness = await makeHarness();
+    await seed(harness.engine, harness.principal, "scope:alpha", "Orion deploy freeze starts Friday");
+    await seed(harness.engine, harness.principal, "team-bare", "Orion deploy freeze in a bare scope");
+
+    const aliasCalls: Array<Record<string, unknown>> = [
+      { scope_id: "alpha" },
+      { scope: "alpha" },
+      { scopeId: "alpha" },
+      { scope_ids: ["alpha"] },
+      { scopes: ["alpha"] },
+      { scopeIds: ["alpha"] },
+    ];
+    for (const call of aliasCalls) {
+      const result = await harness.pi.callTool("cortex_recall", {
+        query: "Orion deploy freeze",
+        ...call,
+      });
+      expect(result.isError).not.toBe(true);
+      expect(result.details.scopeId).toBe("scope:alpha");
+      expect(itemScopes(result)).toEqual(["scope:alpha"]);
+    }
+
+    // Canonical request against a scope stored under its bare id.
+    const canonical = await harness.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+      scope_id: "scope:team-bare",
+    });
+    expect(canonical.isError).not.toBe(true);
+    expect(canonical.details.scopeId).toBe("team-bare");
+    expect(itemScopes(canonical)).toEqual(["team-bare"]);
+  });
+
+  test("plural aliases and the wildcard resolve identically", async () => {
+    const harness = await makeHarness();
+    await seed(harness.engine, harness.principal, "scope:alpha", "Orion deploy freeze starts Friday");
+    await seed(harness.engine, harness.principal, "scope:beta", "Orion deploy freeze moved to Thursday");
+
+    const subset = await harness.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+      scopes: ["alpha"],
+    });
+    expect(subset.isError).not.toBe(true);
+    expect(itemScopes(subset)).toEqual(["scope:alpha"]);
+
+    const camel = await harness.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+      scopeIds: ["alpha", "beta"],
+    });
+    expect(camel.isError).not.toBe(true);
+    expect(itemScopes(camel)).toEqual(["scope:alpha", "scope:beta"]);
+
+    const wildcard = await harness.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+      scopes: "*",
+    });
+    expect(wildcard.isError).not.toBe(true);
+    expect(itemScopes(wildcard)).toEqual(["scope:alpha", "scope:beta"]);
+  });
+
+  test("singular and plural alias keys never combine silently", async () => {
+    const harness = await makeHarness();
+    await seed(harness.engine, harness.principal, "scope:alpha", "Orion deploy freeze starts Friday");
+
+    const conflicts: Array<Record<string, unknown>> = [
+      { scope: "scope:alpha", scope_ids: ["scope:alpha"] },
+      { scopeId: "scope:alpha", scopes: ["scope:alpha"] },
+      { scope: "scope:alpha", scopeIds: ["scope:alpha"] },
+      { scopes: ["*", "scope:alpha"] },
+    ];
+    for (const conflict of conflicts) {
+      const result = await harness.pi.callTool("cortex_recall", {
+        query: "Orion deploy freeze",
+        ...conflict,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.details.code).toBe("invalid_request");
+    }
+  });
+
+  test("write tools resolve aliases to the stored scope", async () => {
+    const harness = await makeHarness();
+    ensureScope(harness.engine, harness.principal, "scope:beta");
+
+    const snake = await harness.pi.callTool("cortex_record", {
+      content: "Alias write via scope",
+      scope: "beta",
+    });
+    expect(snake.isError).not.toBe(true);
+    expect(snake.details.scopeId).toBe("scope:beta");
+
+    const camel = await harness.pi.callTool("cortex_record", {
+      content: "Alias write via scopeId",
+      scopeId: "beta",
+    });
+    expect(camel.isError).not.toBe(true);
+    expect(camel.details.scopeId).toBe("scope:beta");
+
+    const written = harness.engine
+      .listEvidence("scope:beta")
+      .filter((evidence) => evidence.sourceClass === "pi_note");
+    expect(written).toHaveLength(2);
+
+    // A plural alias on a write is still rejected, never widened.
+    const pluralAlias = await harness.pi.callTool("cortex_record", {
+      content: "must not be written",
+      scopes: ["scope:alpha"],
+    });
+    expect(pluralAlias.isError).toBe(true);
+    expect(pluralAlias.details.code).toBe("invalid_request");
+
+    const watch = await harness.pi.callTool("cortex_watch", {
+      action: "create",
+      query: "Orion deploy freeze",
+      scope: "beta",
+    });
+    expect(watch.isError).not.toBe(true);
+    expect((watch.details.watch as { scopeId: string }).scopeId).toBe("scope:beta");
+  });
+
+  test("cortex_graph resolves aliases on stats and single-scope modes", async () => {
+    const harness = await makeHarness();
+    await seed(harness.engine, harness.principal, "scope:alpha", "Orion deploy freeze starts Friday");
+    await seed(harness.engine, harness.principal, "scope:beta", "Orion deploy freeze moved to Thursday");
+
+    const stats = await harness.pi.callTool("cortex_graph", { scope: "alpha" });
+    expect(stats.isError).not.toBe(true);
+    expect(stats.details.scopeId).toBe("scope:alpha");
+    expect(stats.details.scopesQueried).toEqual(["scope:alpha"]);
+
+    const plural = await harness.pi.callTool("cortex_graph", { scopes: ["alpha"] });
+    expect(plural.isError).not.toBe(true);
+    expect(plural.details.scopesQueried).toEqual(["scope:alpha"]);
+
+    const neighborhood = await harness.pi.callTool("cortex_graph", {
+      entity: "Orion",
+      scopeId: "alpha",
+    });
+    expect(neighborhood.isError).not.toBe(true);
+    expect(neighborhood.details.scopeId).toBe("scope:alpha");
+  });
+
+  test("allowedScopes matches alias forms with zero bypass", async () => {
+    const bareAllowlist = await makeHarness({ allowedScopes: ["alpha"] });
+    await seed(bareAllowlist.engine, bareAllowlist.principal, "scope:alpha", "Orion deploy freeze starts Friday");
+    await seed(bareAllowlist.engine, bareAllowlist.principal, "scope:beta", "Orion deploy freeze moved to Thursday");
+
+    const allowedBare = await bareAllowlist.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+      scope_id: "scope:alpha",
+    });
+    expect(allowedBare.isError).not.toBe(true);
+    expect(itemScopes(allowedBare)).toEqual(["scope:alpha"]);
+
+    const forbidden = await bareAllowlist.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+      scope_id: "scope:beta",
+    });
+    expect(forbidden.isError).toBe(true);
+    expect(forbidden.details.code).toBe("scope_forbidden");
+
+    // Inverse direction: a canonical allowlist entry admits the bare request.
+    const canonicalAllowlist = await makeHarness({ allowedScopes: ["scope:alpha"] });
+    await seed(canonicalAllowlist.engine, canonicalAllowlist.principal, "scope:alpha", "Orion deploy freeze starts Friday");
+    await seed(canonicalAllowlist.engine, canonicalAllowlist.principal, "scope:beta", "Orion deploy freeze moved to Thursday");
+
+    const allowedCanonical = await canonicalAllowlist.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+      scope_id: "alpha",
+    });
+    expect(allowedCanonical.isError).not.toBe(true);
+    expect(allowedCanonical.details.scopeId).toBe("scope:alpha");
+
+    const forbiddenBare = await canonicalAllowlist.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+      scope_id: "beta",
+    });
+    expect(forbiddenBare.isError).toBe(true);
+    expect(forbiddenBare.details.code).toBe("scope_forbidden");
+  });
+});
+
+describe("null scope parameters are omitted", () => {
+  test("recall treats null singular and plural scope keys as absent", async () => {
+    const harness = await makeHarness({ scopeId: "scope:alpha" });
+    await seed(harness.engine, harness.principal, "scope:alpha", "Orion deploy freeze starts Friday");
+    await seed(harness.engine, harness.principal, "scope:beta", "Orion deploy freeze moved to Thursday");
+
+    const bothNull = await harness.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+      scope_id: null,
+      scope_ids: null,
+    });
+    expect(bothNull.isError).not.toBe(true);
+    expect(bothNull.details.scopeId).toBe("scope:alpha");
+    expect(itemScopes(bothNull)).toEqual(["scope:alpha"]);
+
+    const aliasNull = await harness.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+      scope: null,
+      scopes: null,
+    });
+    expect(aliasNull.isError).not.toBe(true);
+    expect(aliasNull.details.scopeId).toBe("scope:alpha");
+  });
+
+  test("writes treat a null scope key as the concrete default", async () => {
+    const harness = await makeHarness({ scopeId: "scope:alpha" });
+
+    const recorded = await harness.pi.callTool("cortex_record", {
+      content: "Null scope write",
+      scope_id: null,
+    });
+    expect(recorded.isError).not.toBe(true);
+    expect(recorded.details.scopeId).toBe("scope:alpha");
+  });
+});
+
+describe("R2 fail-closed indistinguishability", () => {
+  test("a forbidden scope and a forbidden missing scope look identical", async () => {
+    const harness = await makeHarness({ allowedScopes: ["scope:alpha"] });
+    await seed(harness.engine, harness.principal, "scope:beta", "Orion deploy freeze moved to Thursday");
+
+    const forbiddenExisting = await harness.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+      scope_id: "scope:beta",
+    });
+    const forbiddenMissing = await harness.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+      scope_id: "scope:missing",
+    });
+    const forbiddenMissingAlias = await harness.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+      scope_id: "missing",
+    });
+
+    for (const result of [forbiddenExisting, forbiddenMissing, forbiddenMissingAlias]) {
+      expect(result.isError).toBe(true);
+      expect(result.details.code).toBe("scope_forbidden");
+      expect(result.details.items).toBeUndefined();
+    }
+    expect(forbiddenMissing.details.code).toBe(forbiddenExisting.details.code);
+
+    // Authorization always runs first: a denied scope never leaks existence.
+    const plural = await harness.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+      scope_ids: ["scope:alpha", "scope:missing"],
+    });
+    expect(plural.isError).toBe(true);
+    expect(plural.details.code).toBe("scope_forbidden");
+
+    // Positive control: an authorized but missing scope is scope.not_found.
+    const open = await makeHarness();
+    const unknown = await open.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+      scope_id: "scope:missing",
+    });
+    expect(unknown.isError).toBe(true);
+    expect(unknown.details.code).toBe("scope.not_found");
+  });
+});
+
+describe("multi-scope graph and prefetch allowlist coverage", () => {
+  test("graph stats clips the wildcard to the allowed scopes", async () => {
+    const harness = await makeHarness({ allowedScopes: ["scope:alpha"] });
+    await seed(harness.engine, harness.principal, "scope:alpha", "Orion deploy freeze starts Friday");
+    await seed(harness.engine, harness.principal, "scope:beta", "Orion deploy freeze moved to Thursday");
+
+    const clipped = await harness.pi.callTool("cortex_graph", { mode: "stats" });
+    expect(clipped.isError).not.toBe(true);
+    expect(clipped.details.scopesQueried).toEqual(["scope:alpha"]);
+    expect((clipped.details.stats as { evidence: number }).evidence).toBe(1);
+
+    const forbidden = await harness.pi.callTool("cortex_graph", {
+      mode: "stats",
+      scope_id: "scope:beta",
+    });
+    expect(forbidden.isError).toBe(true);
+    expect(forbidden.details.code).toBe("scope_forbidden");
+  });
+
+  test("an empty authorized set injects nothing on before_agent_start", async () => {
+    const harness = await makeHarness({ allowedScopes: ["scope:gamma"] });
+    await seed(harness.engine, harness.principal, "scope:alpha", "Orion deploy freeze starts Friday");
+
+    const injected = await harness.pi.emit("before_agent_start", {
+      messageType: "user",
+      prompt: "When is the Orion deploy freeze?",
+      systemPrompt: "system",
+    });
+    expect(injected).toBeUndefined();
+
+    // The same empty authorized set is an honest scope_empty abstention.
+    const recall = await harness.pi.callTool("cortex_recall", {
+      query: "Orion deploy freeze",
+    });
+    expect(recall.isError).not.toBe(true);
+    expect(recall.details.abstentionReason).toBe("scope_empty");
+    expect(recall.details.items).toEqual([]);
+  });
+});
+
+describe("plural scope keys are rejected on every write surface", () => {
+  test("cortex_assert, cortex_forget and cortex_watch reject scope_ids/scopes", async () => {
+    const harness = await makeHarness();
+    const { id: evidenceId } = await seed(
+      harness.engine,
+      harness.principal,
+      "scope:alpha",
+      "Cited evidence for assertion",
+    );
+
+    const calls: Array<[string, Record<string, unknown>]> = [
+      [
+        "cortex_assert",
+        { content: "Assertion", derived_from: [evidenceId], scope_ids: ["scope:alpha"] },
+      ],
+      ["cortex_forget", { evidence_id: evidenceId, reason: "retracted", scope_ids: ["scope:alpha"] }],
+      ["cortex_watch", { action: "create", query: "Orion", scope_ids: ["scope:alpha"] }],
+      ["cortex_assert", { content: "Assertion", derived_from: [evidenceId], scopes: ["scope:alpha"] }],
+      ["cortex_watch", { action: "list", scopes: "scope:alpha" }],
+    ];
+    for (const [tool, params] of calls) {
+      const result = await harness.pi.callTool(tool, params);
+      expect(result.isError).toBe(true);
+      expect(result.details.code).toBe("invalid_request");
+    }
+
+    // Nothing was asserted, forgotten or watched by the rejected calls.
+    expect(harness.engine.listBeliefs("scope:alpha")).toHaveLength(0);
+    expect(
+      harness.engine
+        .listEvidence("scope:alpha")
+        .some((evidence) => evidence.id === evidenceId),
+    ).toBe(true);
+    expect(harness.engine.listWatches("scope:alpha")).toHaveLength(0);
+  });
+});

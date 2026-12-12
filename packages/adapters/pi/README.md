@@ -122,12 +122,18 @@ authorized scope; writes stay single-scope.
 | `scopeId: "scope:a"` pinned | `scope:a` until a call overrides it |
 
 `cortex_recall` accepts `scope_id` (one scope or `"*"`) and `scope_ids` (a
-subset or `"*"`). The two are mutually exclusive; an empty list, non-string
-entries and a mixed `["*", "scope:a"]` list are rejected with
+subset or `"*"`). The singular alias names `scope` / `scopeId` and the plural
+`scopes` / `scopeIds` resolve identically, so an alternate key can never be
+ignored and silently widen to every scope; `null` counts as omitted. A
+singular and a plural parameter are mutually exclusive; an empty list,
+non-string entries and a mixed `["*", "scope:a"]` list are rejected with
 `invalid_request`. An explicitly requested scope outside `allowedScopes` fails
 closed with `scope_forbidden` before anything is read, while `"*"` / omitted
-reads are clipped to the allowlist. An authorized set that ends up empty
-answers honestly with `status: "nothing_known"` and
+reads are clipped to the allowlist. Bare ids alias onto their stored form
+(`private` ↔ `scope:private`) both in requests and in `allowedScopes`, and the
+authorization check runs before the existence check — so a forbidden scope
+never leaks whether it exists. An authorized set that ends up empty answers
+honestly with `status: "nothing_known"` and
 `abstentionReason: "scope_empty"`.
 
 Results carry `scopesQueried` and `scopeFacets` (`{ scopeId, count }`, ordered

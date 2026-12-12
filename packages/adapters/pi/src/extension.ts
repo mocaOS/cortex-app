@@ -47,6 +47,7 @@ import type {
   BeforeAgentStartResult,
   ExtensionAPI,
   ExtensionFactory,
+  JsonSchema,
   SessionBeforeCompactEvent,
   SessionBeforeCompactResult,
   SessionShutdownEvent,
@@ -818,11 +819,96 @@ interface ResolvedReadScopes {
   wildcard: boolean;
 }
 
-/** True when the caller's allowlist (unset = unrestricted) covers `scopeId`. */
+/** The singular and plural scope parameter names every surface accepts (R1). */
+const SINGULAR_SCOPE_KEYS = ["scope", "scopeId", "scope_id"] as const;
+const PLURAL_SCOPE_KEYS = ["scopes", "scopeIds", "scope_ids"] as const;
+
+interface ScopeParamPresence {
+  /** Present (non-null) singular value, if any. */
+  singular?: unknown;
+  /** Present (non-null) plural value, if any. */
+  plural?: unknown;
+}
+
+function hasParam(params: Record<string, unknown>, key: string): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(params, key) &&
+    params[key] !== undefined &&
+    params[key] !== null
+  );
+}
+
+function firstPresentParam(
+  params: Record<string, unknown>,
+  keys: readonly string[],
+): { present: boolean; value?: unknown } {
+  for (const key of keys) {
+    if (hasParam(params, key)) return { present: true, value: params[key] };
+  }
+  return { present: false };
+}
+
+/**
+ * R1 — read the singular / plural scope aliases off a tool call.
+ *
+ * `null` / `undefined` count as omitted, so `scope_id: null` never rejects.
+ * `scope` / `scopeId` / `scope_id` are interchangeable singular names and
+ * `scopes` / `scopeIds` / `scope_ids` the plural ones, so an alternate key can
+ * never be ignored and silently widen a read to `"*"`.
+ */
+function scopeParamPresence(params: Record<string, unknown>): ScopeParamPresence {
+  const singular = firstPresentParam(params, SINGULAR_SCOPE_KEYS);
+  const plural = firstPresentParam(params, PLURAL_SCOPE_KEYS);
+  return {
+    ...(singular.present ? { singular: singular.value } : {}),
+    ...(plural.present ? { plural: plural.value } : {}),
+  };
+}
+
+/** Alias forms of one scope id: `private` ↔ `scope:private`. */
+function scopeAliasForms(scopeId: string): string[] {
+  const candidate = scopeId.trim();
+  if (candidate.startsWith("scope:")) {
+    return [candidate, candidate.slice("scope:".length)];
+  }
+  return [candidate, `scope:${candidate}`];
+}
+
+/**
+ * Resolve a caller alias to the canonical stored id without throwing.
+ *
+ * Mirrors the daemon's `resolveScopeAlias` (`private` ↔ `scope:private`) but
+ * keeps an unknown id intact, so authorization can run *before* an existence
+ * check (R2: a forbidden scope is `scope_forbidden`, never a `scope.not_found`
+ * that leaks whether it exists).
+ */
+function resolveScopeAlias(engine: CortexEngine, raw: string): string {
+  const candidate = raw.trim();
+  if (engine.getScope(candidate)) return candidate;
+  if (!candidate.startsWith("scope:") && engine.getScope(`scope:${candidate}`)) {
+    return `scope:${candidate}`;
+  }
+  if (
+    candidate.startsWith("scope:") &&
+    engine.getScope(candidate.slice("scope:".length))
+  ) {
+    return candidate.slice("scope:".length);
+  }
+  return candidate;
+}
+
+/**
+ * True when the caller's allowlist (unset = unrestricted) covers `scopeId`.
+ *
+ * Both alias forms match (`allowedScopes: ["private"]` admits `scope:private`
+ * and vice versa) with no bypass: a concrete entry never admits an unrelated
+ * scope.
+ */
 function callerAllowsScope(config: BoundOptions, scopeId: string): boolean {
   const allowed = config.allowedScopes;
   if (allowed === undefined) return true;
-  return allowed.includes(ALL_SCOPES_WILDCARD) || allowed.includes(scopeId);
+  if (allowed.includes(ALL_SCOPES_WILDCARD)) return true;
+  return scopeAliasForms(scopeId).some((form) => allowed.includes(form));
 }
 
 function invalidRequest(message: string, details?: Record<string, unknown>): CortexError {
@@ -857,20 +943,20 @@ function dedupeScopeIds(ids: readonly string[]): string[] {
 
 /** Every existing scope, clipped to the caller's allowlist. */
 function authorizedExistingScopes(config: BoundOptions, engine: CortexEngine): string[] {
-  const existing = engine.listScopes().map((scope) => scope.id);
-  const allowed = config.allowedScopes;
-  if (allowed === undefined || allowed.includes(ALL_SCOPES_WILDCARD)) return existing;
-  return existing.filter((id) => allowed.includes(id));
+  return engine.listScopes().map((scope) => scope.id).filter((id) => callerAllowsScope(config, id));
 }
 
 /**
  * R1–R3 — resolve a read request to its authorized target scopes.
  *
- * - `scope_id` and `scope_ids` are mutually exclusive, an empty plural list,
- *   non-string entries and mixed wildcards are rejected (`invalid_request`);
+ * - the singular (`scope` / `scopeId` / `scope_id`) and plural (`scopes` /
+ *   `scopeIds` / `scope_ids`) forms are mutually exclusive, an empty plural
+ *   list, non-string entries and mixed wildcards are rejected
+ *   (`invalid_request`); `null` values count as omitted;
+ * - aliases (`private` ↔ `scope:private`) resolve against existing scopes;
  * - explicit concrete scopes are checked against the allowlist first, fail
  *   closed (`scope_forbidden`) and never leak whether a forbidden scope exists,
- *   then against the store (`scope.not_found`);
+ *   then alias-resolved and checked against the store (`scope.not_found`);
  * - omitted parameters follow the extension default: the pinned scope when one
  *   was configured, every authorized scope otherwise;
  * - `"*"` / `["*"]` resolve to every existing scope clipped to the allowlist.
@@ -880,10 +966,9 @@ function resolveReadScopes(
   engine: CortexEngine,
   params: Record<string, unknown>,
 ): ResolvedReadScopes {
-  const rawScopeId = params.scope_id;
-  const rawScopeIds = params.scope_ids;
+  const { singular, plural } = scopeParamPresence(params);
 
-  if (rawScopeId !== undefined && rawScopeIds !== undefined) {
+  if (singular !== undefined && plural !== undefined) {
     throw invalidRequest("scope_id cannot be combined with scope_ids");
   }
 
@@ -893,39 +978,40 @@ function resolveReadScopes(
     wildcard: true,
   });
 
-  if (rawScopeId !== undefined) {
-    if (typeof rawScopeId !== "string" || rawScopeId.trim().length === 0) {
+  if (singular !== undefined) {
+    if (typeof singular !== "string" || singular.trim().length === 0) {
       throw invalidRequest("scope_id must be a non-empty string");
     }
-    const scopeId = rawScopeId.trim();
-    if (scopeId === ALL_SCOPES_WILDCARD) return wildcard();
-    if (!callerAllowsScope(config, scopeId)) {
-      throw scopeForbiddenError(config, scopeId);
-    }
+    const raw = singular.trim();
+    if (raw === ALL_SCOPES_WILDCARD) return wildcard();
+    if (!callerAllowsScope(config, raw)) throw scopeForbiddenError(config, raw);
+    const scopeId = resolveScopeAlias(engine, raw);
     if (!engine.getScope(scopeId)) throw scopeUnknownError(scopeId);
     return { scopeIds: [scopeId], isExplicitSingle: true, wildcard: false };
   }
 
-  if (rawScopeIds !== undefined) {
-    if (rawScopeIds === ALL_SCOPES_WILDCARD) return wildcard();
-    if (!Array.isArray(rawScopeIds)) {
+  if (plural !== undefined) {
+    if (plural === ALL_SCOPES_WILDCARD) return wildcard();
+    if (!Array.isArray(plural)) {
       throw invalidRequest('scope_ids must be an array of scope ids or "*"');
     }
-    if (rawScopeIds.length === 0) {
+    if (plural.length === 0) {
       throw invalidRequest("scope_ids must not be an empty array");
     }
-    if (!rawScopeIds.every((entry) => typeof entry === "string" && entry.trim().length > 0)) {
+    if (!plural.every((entry) => typeof entry === "string" && entry.trim().length > 0)) {
       throw invalidRequest("scope_ids entries must be non-empty strings");
     }
-    const entries = rawScopeIds.map((entry) => (entry as string).trim());
+    const entries = plural.map((entry) => (entry as string).trim());
     if (entries.includes(ALL_SCOPES_WILDCARD) && entries.length > 1) {
       throw invalidRequest('a wildcard scope_ids array must be exactly ["*"]');
     }
     if (entries.length === 1 && entries[0] === ALL_SCOPES_WILDCARD) return wildcard();
-    const requested = dedupeScopeIds(entries);
-    for (const id of requested) {
-      if (!callerAllowsScope(config, id)) throw scopeForbiddenError(config, id);
+    // R2 — authorize the raw entries first (alias-aware), before any existence
+    // check, so a forbidden scope never reveals whether it exists.
+    for (const raw of entries) {
+      if (!callerAllowsScope(config, raw)) throw scopeForbiddenError(config, raw);
     }
+    const requested = dedupeScopeIds(entries.map((entry) => resolveScopeAlias(engine, entry)));
     for (const id of requested) {
       if (!engine.getScope(id)) throw scopeUnknownError(id);
     }
@@ -937,8 +1023,9 @@ function resolveReadScopes(
     if (!callerAllowsScope(config, config.scopeId)) {
       throw scopeForbiddenError(config, config.scopeId);
     }
-    if (!engine.getScope(config.scopeId)) throw scopeUnknownError(config.scopeId);
-    return { scopeIds: [config.scopeId], isExplicitSingle: true, wildcard: false };
+    const scopeId = resolveScopeAlias(engine, config.scopeId);
+    if (!engine.getScope(scopeId)) throw scopeUnknownError(scopeId);
+    return { scopeIds: [scopeId], isExplicitSingle: true, wildcard: false };
   }
   return wildcard();
 }
@@ -946,39 +1033,39 @@ function resolveReadScopes(
 /**
  * R5 — strictly single-scope resolution for writes and single-scope reads.
  *
- * `scope_id: "*"`, a plural `scope_ids`, an empty id, a scope outside the
- * allowlist and an unknown scope are all rejected; omitting the parameter
- * keeps the extension's concrete scope.
+ * `scope_id: "*"`, any plural scope key, an empty id, a scope outside the
+ * allowlist and an unknown scope are all rejected; aliases resolve against
+ * existing scopes and omitting the parameter keeps the extension's concrete
+ * scope. `null` counts as omitted.
  */
 function resolveSingleScope(
   config: BoundOptions,
   engine: CortexEngine,
   params: Record<string, unknown>,
 ): string {
-  if (params.scope_ids !== undefined) {
+  const { singular, plural } = scopeParamPresence(params);
+  if (plural !== undefined) {
     throw invalidRequest("scope_ids is a read-only parameter; a write targets exactly one scope");
   }
-  const rawScopeId = params.scope_id;
-  if (rawScopeId !== undefined) {
-    if (typeof rawScopeId !== "string" || rawScopeId.trim().length === 0) {
+  if (singular !== undefined) {
+    if (typeof singular !== "string" || singular.trim().length === 0) {
       throw invalidRequest("scope_id must be a non-empty string");
     }
-    const scopeId = rawScopeId.trim();
-    if (scopeId === ALL_SCOPES_WILDCARD) {
+    const raw = singular.trim();
+    if (raw === ALL_SCOPES_WILDCARD) {
       throw invalidRequest('scope_id "*" is a read wildcard and is not valid on a write');
     }
-    if (!callerAllowsScope(config, scopeId)) {
-      throw scopeForbiddenError(config, scopeId);
-    }
-    if (scopeId !== DEFAULT_PRIVATE_SCOPE_ID && !engine.getScope(scopeId)) {
-      throw scopeUnknownError(scopeId);
-    }
+    if (!callerAllowsScope(config, raw)) throw scopeForbiddenError(config, raw);
+    const scopeId = resolveScopeAlias(engine, raw);
+    if (!engine.getScope(scopeId)) throw scopeUnknownError(scopeId);
     return scopeId;
   }
   if (!callerAllowsScope(config, config.writeScopeId)) {
     throw scopeForbiddenError(config, config.writeScopeId);
   }
-  return config.writeScopeId;
+  const scopeId = resolveScopeAlias(engine, config.writeScopeId);
+  if (!engine.getScope(scopeId)) throw scopeUnknownError(scopeId);
+  return scopeId;
 }
 
 /** True when the response covers more than one scope (scope-attributed lines). */
@@ -1418,6 +1505,46 @@ class ToolInputError extends Error {
   readonly code = "pi.invalid_input";
 }
 
+/**
+ * R1 scope parameters shared by the multi-scope read tools.
+ *
+ * `scope` / `scopeId` / `scope_id` are interchangeable singular names, as are
+ * `scopes` / `scopeIds` / `scope_ids` for the plural form. `null` counts as
+ * omitted (see {@link scopeParamPresence}).
+ */
+function readScopeParameterProperties(): Record<string, JsonSchema> {
+  const singular = (name: string): JsonSchema => ({
+    type: "string",
+    description: `${name}: one scope, or "*" for every scope you are authorized to read. Alias of scope_id; defaults to every authorized scope unless the extension pinned one.`,
+  });
+  const plural = (name: string): JsonSchema => ({
+    type: ["array", "string"],
+    items: { type: "string" },
+    description: `${name}: a subset of scopes, or "*" for every scope you are authorized to read. Alias of scope_ids; cannot be combined with a singular scope.`,
+  });
+  return {
+    scope: singular("scope"),
+    scopeId: singular("scopeId"),
+    scope_id: singular("scope_id"),
+    scopes: plural("scopes"),
+    scopeIds: plural("scopeIds"),
+    scope_ids: plural("scope_ids"),
+  };
+}
+
+/** Strictly single-scope write parameters; plural scope keys are rejected. */
+function writeScopeParameterProperties(): Record<string, JsonSchema> {
+  const singular = (name: string): JsonSchema => ({
+    type: "string",
+    description: `${name}: concrete scope to target (never "*"). Alias of scope_id; defaults to the extension's write scope.`,
+  });
+  return {
+    scope: singular("scope"),
+    scopeId: singular("scopeId"),
+    scope_id: singular("scope_id"),
+  };
+}
+
 function toolDefinitions(
   state: ExtensionState,
   config: BoundOptions,
@@ -1455,17 +1582,7 @@ function recallTool(
           type: "string",
           description: "Entity names and concrete keywords, not a full question",
         },
-        scope_id: {
-          type: "string",
-          description:
-            'One scope to search, or "*" for every scope you are authorized to read. Defaults to every authorized scope unless the extension pinned a scope.',
-        },
-        scope_ids: {
-          type: ["array", "string"],
-          items: { type: "string" },
-          description:
-            'A subset of scopes to search, or "*" for every scope you are authorized to read. Cannot be combined with scope_id.',
-        },
+        ...readScopeParameterProperties(),
         k: {
           type: "integer",
           description: "Maximum number of items",
@@ -1559,10 +1676,7 @@ function recordTool(
       type: "object",
       properties: {
         content: { type: "string", description: "Evidence text" },
-        scope_id: {
-          type: "string",
-          description: "Concrete scope to write into (never \"*\")",
-        },
+        ...writeScopeParameterProperties(),
         source_class: {
           type: "string",
           description: "Provenance class",
@@ -1640,10 +1754,7 @@ function assertTool(
       type: "object",
       properties: {
         content: { type: "string", description: "The claim" },
-        scope_id: {
-          type: "string",
-          description: "Concrete scope to assert into (never \"*\")",
-        },
+        ...writeScopeParameterProperties(),
         kind: {
           type: "string",
           enum: [
@@ -1752,10 +1863,7 @@ function forgetTool(
     parameters: {
       type: "object",
       properties: {
-        scope_id: {
-          type: "string",
-          description: "Concrete scope to retract from (never \"*\")",
-        },
+        ...writeScopeParameterProperties(),
         evidence_id: { type: "string" },
         belief_id: { type: "string" },
         value: { type: "string", description: "Value-keyed tombstone target" },
@@ -1850,17 +1958,7 @@ function graphTool(
             "What to inspect. Defaults from entity / belief_id. stats and entity accept multiple scopes.",
           enum: [...GRAPH_MODES],
         },
-        scope_id: {
-          type: "string",
-          description:
-            'One scope, or "*" for every authorized scope on mode stats / entity. Append to mode neighborhood / why.',
-        },
-        scope_ids: {
-          type: ["array", "string"],
-          items: { type: "string" },
-          description:
-            'A subset of scopes, or "*" for every authorized scope, on mode stats / entity. Rejected elsewhere.',
-        },
+        ...readScopeParameterProperties(),
         entity: { type: "string", description: "Entity name to centre the neighbourhood" },
         belief_id: { type: "string", description: "Belief to explain with its derivation tree" },
         depth: {
@@ -1896,12 +1994,13 @@ function graphTool(
           });
         }
 
-        if (params.scope_ids !== undefined) {
+        const scopeParams = scopeParamPresence(params);
+        if (scopeParams.plural !== undefined) {
           throw invalidRequest(
             `scope_ids is only supported for mode stats and mode entity, not mode ${mode}`,
           );
         }
-        if (params.scope_id === ALL_SCOPES_WILDCARD) {
+        if (scopeParams.singular === ALL_SCOPES_WILDCARD) {
           throw invalidRequest(
             `mode ${mode} is strictly single-scope; scope_id "*" is not allowed`,
           );
@@ -2075,10 +2174,7 @@ function watchTool(
           enum: ["list", "create", "deltas"],
           default: "list",
         },
-        scope_id: {
-          type: "string",
-          description: "Concrete scope for the watch (never \"*\")",
-        },
+        ...writeScopeParameterProperties(),
         query: { type: "string", description: "Subject to watch or recall" },
         since_seq: {
           type: "integer",
