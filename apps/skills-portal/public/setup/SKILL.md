@@ -603,32 +603,33 @@ errors**, measured clean and uncached (`--scale standard --cache-off --rerank-pr
 `Qwen/Qwen3-VL-Reranker-2B`, `Qwen/Qwen3-VL-Embedding-2B` and
 `jcartu/WARMIND-1017-DUO-FLARE-gb202` — is scored in full in
 `/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup` and in
-`evals/tier-ladder/results/tier-comparison.md`: 5-core composite A **72.62**, B **76.59**
-(+3.97), C **89.65** (+17.03), D **93.86** (+21.24); all-suite composite A 67.53 → D 88.16.
+`evals/tier-ladder/results/tier-comparison.md`: 5-core composite A **72.71**, B **75.79**
+(+3.08), C **89.61** (+16.90), D **93.39** (+20.68); all-suite composite A 67.59 → D 88.35.
 `--cache-off` disables the durable **disk L2** cache, so no vectors survive from one run to
 the next; repeated texts inside one run are still answered from that run's in-memory **L1**,
-shared across tiers and counted as in-run dedupe (`1,764` L1 hits across the run, all in Tier D).
-This run was measured under shared background endpoint load and four of seven suites resumed
-from saved clean snapshots, so its latency and enrichment figures are an upper bound.
+shared across tiers and counted as in-run dedupe (`2,218` L1 hits across the run: `7` in Tier C
+and `2,211` in Tier D).
+This is one uninterrupted 100% cold run — every suite ingested from scratch with no snapshot
+resumed — so the ingest and enrichment figures are direct measurements, not bounds.
 
 On "optimize my Cortex config", read `/health` (`capabilities.*`) plus `GET /v1/reembed/status`
 and `GET /v1/enrich/status`, ask about the corpus (multilingual? long transcripts? multi-hop
 research? strict local latency?), then quote the measured tradeoff:
 
-- **A → B**: **+3.97 pts** 5-core (`longmemeval 0.764 → 0.814`, `scifact 0.737 → 0.796`),
-  zero ingest cost, query p50 `65.5 → 863.4 ms`.
-- **B → C**: **+13.06 pts** 5-core, most on cross-lingual `0.531 → 0.975`, via in-place
+- **A → B**: **+3.08 pts** 5-core (`longmemeval 0.762 → 0.828`, `xling 0.428 → 0.527`),
+  zero ingest cost, query p50 `42.9 → 782.3 ms`.
+- **B → C**: **+13.82 pts** 5-core, most on cross-lingual `0.527 → 0.975`, via in-place
   `POST /v1/reembed` with zero re-uploads.
-- **C → D**: **+4.21 pts** on the 5-core headline, and **+12.82 pp** on the multi-hop/synthesis
-  block (`79.84` vs `67.01`, `1.191× C`): `multihop_hidden_bridge 0.343 → 0.619` (3-hop
-  `0.396 → 0.707`, 4-hop `0.264 → 0.488`), `musique_2wiki 0.818 → 0.917` (`allSupport5 65.0% →
-  82.5%`, 4-hop `0.927`), `crossdoc_synthesis 0.849 → 0.858`, `graphrag_governance 0.936 →
-  0.969` (`95.0%` alias resolution), community summaries `0 → 58.7%`. Paid for in background
-  ingest tokens (`165` LLM calls, ≈308k in / 126k out at `32×` concurrency on the unified
-  pipeline, `1` dropped quote) and a heavier escalated tail (`p95 7092.1 ms`, escalation rate
-  `59.6%`) — the fast path still answers at p50 `449.4 ms` (`1.102×` matched Tier C, an upper
-  bound under shared endpoint load; the dedicated `quick` run measured `0.964×`).
-- **Stay at A** when zero keys, offline, or sub-500 ms p95 (`491.3 ms` measured) is the
+- **C → D**: **+3.78 pts** on the 5-core headline, and **+13.01 pp** on the multi-hop/synthesis
+  block (`80.85` vs `67.84`, `1.192× C`): `multihop_hidden_bridge 0.369 → 0.650` (3-hop
+  `0.446 → 0.676`, 4-hop `0.253 → 0.611`), `musique_2wiki 0.820 → 0.911` (`allSupport5 60.0% →
+  87.5%`, 4-hop `0.994`), `crossdoc_synthesis 0.847 → 0.865`, `graphrag_governance 0.936 →
+  0.953` (`90.0%` alias resolution), community summaries `0 → 53.8%`. Paid for in background
+  ingest tokens (`580` LLM calls, `1,343,402` in / `438,633` out at `32×` concurrency on the
+  unified pipeline, `4` dropped quotes) and a heavier escalated tail (`p95 6277.9 ms`,
+  escalation rate `58.2%`) — the fast path still answers at p50 `399.4 ms` (`1.016×` matched
+  Tier C).
+- **Stay at A** when zero keys, offline, or sub-300 ms p95 (`299.8 ms` measured) is the
   requirement.
 
 Every move is a variable change and a background job; none of them re-uploads a document or
