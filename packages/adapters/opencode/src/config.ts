@@ -13,9 +13,20 @@
  * `codemode` defaults to `true` in OpenCode. Cortex wants its tools directly on
  * the provider tool list, so this module emits `codemode: false` unless the
  * caller opts in.
+ *
+ * Scope (`cortex/multi-scope@1`): a concrete `scopeId` pins the generated
+ * server to one scope. Omitting it — or passing the read wildcard `"*"` —
+ * leaves reads at every scope the API key is authorized to see (the MCP tools
+ * clip to the key allowlist) while writes keep the server's single-scope
+ * default (`scope:private`). No new `CORTEX_*` variable is introduced; the
+ * generated document only references `CORTEX_URL`, `CORTEX_SCOPE` and
+ * `CORTEX_API_KEY`.
  */
 
 export const OPENCODE_SCHEMA_URL = "https://opencode.ai/config.json";
+
+/** `cortex/multi-scope@1` read wildcard: every authorized scope. */
+const ALL_SCOPES_WILDCARD = "*" as const;
 
 export const CORTEX_MCP_DEFAULT_BASE_URL = "http://127.0.0.1:8787";
 export const CORTEX_MCP_DEFAULT_COMMAND = "npx";
@@ -103,7 +114,12 @@ export interface OpenCodeConfigOptions {
   command?: string;
   /** stdio arguments. Defaults to `["-y", "@mocaos/cortex-mcp"]`. */
   args?: string[];
-  /** Scope written into the stdio environment, or referenced through `scopeEnv`. */
+  /**
+   * Concrete scope written into the stdio environment, or referenced through
+   * `scopeEnv`. Omit it (or pass the read wildcard `"*"`) to leave recall at
+   * every authorized scope: the generated `CORTEX_SCOPE` value then stays a
+   * `{env:CORTEX_SCOPE}` reference, so an operator can still pin one scope.
+   */
   scopeId?: string;
   /** Environment variable that carries the scope. Defaults to `CORTEX_SCOPE`. */
   scopeEnv?: string;
@@ -288,7 +304,7 @@ export function buildOpenCodeInstallCommands(
 
   const environment = [
     `${urlEnv}=${envRef(urlEnv)}`,
-    `${scopeEnv}=${scopeId ?? envRef(scopeEnv)}`,
+    `${scopeEnv}=${scopeEnvValue(scopeId, scopeEnv)}`,
     `${apiKeyEnv}=${apiKey ?? envRef(apiKeyEnv)}`,
   ];
   const localAdd =
@@ -353,7 +369,7 @@ function buildLocalServer(input: {
     command: [input.command, ...input.args],
     environment: {
       [input.urlEnv]: envRef(input.urlEnv),
-      [input.scopeEnv]: input.scopeId ?? envRef(input.scopeEnv),
+      [input.scopeEnv]: scopeEnvValue(input.scopeId, input.scopeEnv),
       [input.apiKeyEnv]: input.apiKey ?? envRef(input.apiKeyEnv),
     },
     codemode: input.codemode,
@@ -363,6 +379,22 @@ function buildLocalServer(input: {
 
 function envRef(name: string): string {
   return `{env:${name}}`;
+}
+
+/**
+ * `CORTEX_SCOPE` value for a generated config.
+ *
+ * A concrete scope pins writes and recall; an omitted scope or the read
+ * wildcard `"*"` keeps the `{env:CORTEX_SCOPE}` reference so reads span every
+ * authorized scope while writes fall back to the server's single-scope
+ * default (`scope:private`). A literal `"*"` is never written: the MCP server
+ * would treat it as a write target.
+ */
+function scopeEnvValue(scopeId: string | undefined, scopeEnv: string): string {
+  if (scopeId === undefined || scopeId === ALL_SCOPES_WILDCARD) {
+    return envRef(scopeEnv);
+  }
+  return scopeId;
 }
 
 function normalizeTransport(value: OpenCodeTransport | undefined): OpenCodeTransport {
