@@ -5,7 +5,10 @@
  * `documented` and carries the public-docs/issues source trail recorded in the
  * repository's claim ledger (`docs/v2/01-VISION-AND-COMPETITION.md §3.1`), which
  * itself labels each assertion `[measured]`, `[vendor]`, `[paper]`,
- * `[observed]` or `[unverified]`.
+ * `[observed]`, `[unverified]` or `[verified <date> in <repo@sha>]`. Items
+ * resolved by reading a vendor's OSS head on 2026-12-10 (§9) cite the verified
+ * form; items with no readable OSS head (Cloudflare) and Skills transitivity
+ * stay honestly `[unverified]`.
  *
  * A vendor or independent researcher can replace any `documented` cell with a
  * live run by supplying a `MemorySystemAdapter` for their service — see
@@ -130,22 +133,22 @@ export const DOCUMENTED_COMPETITORS: DocumentedCapabilityRow[] = [
   {
     system: "Hindsight 2.0",
     vendor: "Vectorize (MIT, open source)",
-    source: `${LEDGER}, Hindsight row; claim labels [vendor]/[measured]/[observed]; §9.1 flags transitivity [unverified]`,
+    source: `${LEDGER}, Hindsight row; resolved in source [verified 2026-12-10 in hindsight@1c80461]: dependents are one hop, destructive, then a read-time check (§9.1)`,
     notes:
-      "Read from the public repo docs/issues summarized in the repository claim ledger. Not executed by this harness. Transitive dependent tracking is explicitly listed as [unverified] in §9.1.",
+      "Read from the public repo docs/issues summarized in the repository claim ledger and re-read in source on 2026-12-10. Not executed by this harness. Deleting a fact reaches depth-2 knowledge pages through one-hop delete_stale_observations (delete-and-rebuild of the whole observation) plus read-time dangling-citation detection (_has_retracted_grounding), not a derivation DAG; §9.1 is RESOLVED, so the earlier [unverified] transitivity note is replaced by that finding.",
     cells: {
       derivation_tracking: documented(
         "partial",
-        `${LEDGER} (Hindsight): observations are evidence-grounded and 'PATCH a fact drops its derived observations', but no derivation edge is documented; transitive dependents [unverified] (§9.1).`,
+        `${LEDGER} (Hindsight) [verified 2026-12-10 in hindsight@1c80461]: deleting a fact reaches depth-2 pages one hop through delete_stale_observations plus read-time _has_retracted_grounding; no derivation edge or followable DAG.`,
       ),
       source_delete_cascade: documented(
         "partial",
-        `${LEDGER} (Hindsight): 'delete document cascades' is documented; whether the cascade reaches summaries transitively is [unverified] (§9.1).`,
+        `${LEDGER} (Hindsight) [verified 2026-12-10 in hindsight@1c80461]: a fact delete reaches depth-2 knowledge pages, but by one-hop delete-and-rebuild of the whole observation; retraction-check errors are swallowed on quiet banks and mental-models sit outside the retraction allowlist.`,
       ),
       tombstone_blocks_reingest: unknown(),
       derived_artifact_absence: documented(
         "partial",
-        `${LEDGER} (Hindsight): document delete cascades to derived observations; no documented tombstone denylist on re-ingest.`,
+        `${LEDGER} (Hindsight) [verified 2026-12-10 in hindsight@1c80461]: deleting one source rewrites the entire observation and a read-time dangling-citation check hides it, but mental-models are outside that allowlist; no documented tombstone denylist on re-ingest.`,
       ),
       offline_signed_audit: documented(
         "fail",
@@ -178,22 +181,22 @@ export const DOCUMENTED_COMPETITORS: DocumentedCapabilityRow[] = [
   {
     system: "Zep / Graphiti + Agent Skills",
     vendor: "Zep (Graphiti Apache-2.0)",
-    source: `${LEDGER}, Zep/Graphiti row; claim labels [vendor]/[observed]; §9.3 flags as_of and Skill transitivity [unverified]`,
+    source: `${LEDGER}, Zep/Graphiti row; Graphiti resolved in source [verified 2026-12-10 in graphiti@73499b8 v1.0.0rc1]: as_of is absent in OSS and remove_episode is one hop; Skills deletion transitivity beyond one hop remains [unverified] (§9.3)`,
     notes:
-      "Read from public Graphiti/Zep docs and issues summarized in the claim ledger. Not executed by this harness. `as_of` reads and Skill deletion transitivity beyond one hop are [unverified] (§9.3).",
+      "Read from public Graphiti/Zep docs and issues summarized in the claim ledger and re-read in source on 2026-12-10. Not executed by this harness. OSS Graphiti.search() has no as_of (point-in-time reads are Zep Cloud-only); remove_episode rebuilds entity summaries from surviving episodes, does not rebuild community summaries, and never reopens an invalid_at. Skills transitivity beyond one hop is still [unverified]: Skills is cloud-only and absent from the OSS tree.",
     cells: {
       derivation_tracking: documented(
         "partial",
-        `${LEDGER} (Zep/Graphiti): episodes produce edges and Skills cite a recorded event; deleting a source run deletes citing Skills, but the documented cascade is one hop.`,
+        `${LEDGER} (Zep/Graphiti): episodes produce edges and every Skill claim cites a recorded event; deleting a source run deletes citing Skills. Skills is cloud-only, so transitivity beyond one hop remains [unverified] (§9.3).`,
       ),
       source_delete_cascade: documented(
         "partial",
-        `${LEDGER} (Zep/Graphiti): 'remove_episode cascade' is documented, yet deleting an episode does not regenerate summaries that other episodes still support (one hop only).`,
+        `${LEDGER} (Zep/Graphiti) [verified 2026-12-10 in graphiti@73499b8 v1.0.0rc1]: remove_episode regenerates entity summaries from surviving episodes (rebuild_node_summary), does not rebuild community summaries, and never reopens an invalid_at set by the deleted episode.`,
       ),
       tombstone_blocks_reingest: unknown(),
       derived_artifact_absence: documented(
         "partial",
-        `${LEDGER} (Zep/Graphiti): invalidated edges are closed and kept; a fact stays invalidated and one-hop artefacts are removed. No multi-hop summary regeneration is documented.`,
+        `${LEDGER} (Zep/Graphiti) [verified 2026-12-10 in graphiti@73499b8 v1.0.0rc1]: invalidated edges are closed and kept; entity summaries are rebuilt one hop from surviving episodes while community summaries are not rebuilt. No multi-hop summary regeneration is documented.`,
       ),
       offline_signed_audit: unknown(),
       belief_level_retraction: documented(
@@ -217,9 +220,9 @@ export const DOCUMENTED_COMPETITORS: DocumentedCapabilityRow[] = [
   {
     system: "Cognee v1.6.12",
     vendor: "Cognee (Apache-2.0)",
-    source: `${LEDGER}, Cognee row; claim labels [observed]/[vendor]; roadmap dates are vendor-published (H1-2027)`,
+    source: `${LEDGER}, Cognee row; re-read in source [verified 2026-12-10 in cognee@0ecd6d9]; claim labels [observed]/[vendor]; roadmap dates are vendor-published (H1-2027)`,
     notes:
-      "Read from public Cognee docs/issues summarized in the claim ledger. Not executed by this harness. Several accountability features are documented as roadmap rather than shipped; those are marked fail or unknown accordingly.",
+      "Read from public Cognee docs/issues summarized in the claim ledger and re-read in source on 2026-12-10. Not executed by this harness. Several accountability features are documented as roadmap rather than shipped; those are marked fail or unknown accordingly.",
     cells: {
       derivation_tracking: documented(
         "fail",
@@ -250,17 +253,17 @@ export const DOCUMENTED_COMPETITORS: DocumentedCapabilityRow[] = [
   {
     system: "Mem0 v3",
     vendor: "Mem0 (Apache-2.0)",
-    source: `${LEDGER}, Mem0 row; claim labels [observed]/[paper]; graph memory removal and derived_from are public-release notes`,
+    source: `${LEDGER}, Mem0 row; resolved in source [verified 2026-12-10 in mem0@50d6f44]: derived_from exists nowhere, OSS v3 is strictly ADD-only, and deleting a source leaves dangling provenance (§9.5)`,
     notes:
-      "Read from public Mem0 docs/issues/release notes summarized in the claim ledger. Not executed by this harness. Mem0's published LongMemEval scores differ from an independent reproduction; this matrix scores accountability, not retrieval.",
+      "Read from public Mem0 docs/issues/release notes summarized in the claim ledger and re-read in source on 2026-12-10. Not executed by this harness. derived_from does not exist anywhere in Mem0; OSS v3 is strictly ADD-only (DEFAULT_UPDATE_MEMORY_PROMPT is dead code, linked_memory_ids is dropped on insert, latest_only/supersede-hiding is platform-only). The platform supersede chain is linked_memory_ids and Dream's /sources/ reports active|merged|superseded with no deleted state, so deleting a source leaves dangling provenance. Mem0's published LongMemEval scores differ from an independent reproduction; this matrix scores accountability, not retrieval.",
     cells: {
       derivation_tracking: documented(
-        "partial",
-        `${LEDGER} (Mem0): pattern memories keep derived_from ids; graph memory and its drivers were removed from OSS in v3.`,
+        "fail",
+        `${LEDGER} (Mem0) [verified 2026-12-10 in mem0@50d6f44]: derived_from does not exist anywhere in Mem0; linked_memory_ids is dropped on memory insert, so OSS keeps no dependency edge from a memory back to its source.`,
       ),
       source_delete_cascade: documented(
         "fail",
-        `${LEDGER} (Mem0): no documented invalidation when a source is deleted.`,
+        `${LEDGER} (Mem0) [verified 2026-12-10 in mem0@50d6f44]: there is no edge to invalidate and Dream's /sources/ has no deleted state (active|merged|superseded only), so deleting a source leaves dangling provenance and no cascade.`,
       ),
       tombstone_blocks_reingest: unknown(),
       derived_artifact_absence: unknown(),
@@ -277,9 +280,9 @@ export const DOCUMENTED_COMPETITORS: DocumentedCapabilityRow[] = [
   {
     system: "Cloudflare Agent Memory",
     vendor: "Cloudflare (managed private beta)",
-    source: `${LEDGER}, Cloudflare Agent Memory row; claim labels [observed]/[unverified]; per-writer attribution and retention semantics are [unverified] (§9.4)`,
+    source: `${LEDGER}, Cloudflare Agent Memory row; claim labels [observed]/[unverified]; per-writer attribution in a shared profile and retention/compliance semantics remain [unverified] (§9.4, still open after 2026-12-10; managed private beta, no OSS head to read)`,
     notes:
-      "Read from public Cloudflare docs/issues summarized in the claim ledger. Not executed by this harness. Per-writer attribution in a shared profile and retention/compliance semantics are [unverified] (§9.4).",
+      "Read from public Cloudflare docs/issues summarized in the claim ledger. Not executed by this harness. Per-writer attribution in a shared profile and retention/compliance semantics remain [unverified] (§9.4 is not resolved: this is a managed private beta with no readable OSS head).",
     cells: {
       derivation_tracking: documented(
         "fail",

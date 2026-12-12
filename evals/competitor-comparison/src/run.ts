@@ -236,7 +236,7 @@ function renderMarkdown(result: ComparisonResult): string {
   }
   lines.push("");
   lines.push(
-    "The claim ledger itself labels each competitive assertion `[measured]`, `[vendor]`, `[paper]`, `[observed]` or `[unverified]`; `unknown()` cells are the ones the public material leaves open.",
+    "The claim ledger itself labels each competitive assertion `[measured]`, `[vendor]`, `[paper]`, `[observed]`, `[unverified]` or `[verified <date> in <repo@sha>]`; `unknown()` cells are the ones the public material leaves open. Items resolved by reading an OSS head on 2026-12-10 cite `[verified …]`; Skills transitivity and the managed-only Cloudflare row remain `[unverified]`.",
   );
   lines.push("");
 
