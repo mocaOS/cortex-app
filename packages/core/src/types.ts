@@ -1189,6 +1189,51 @@ export interface CortexEngineOptions {
   conformalCalibration?: import("./evidence-set.ts").ConformalCalibration;
 }
 
+/**
+ * `facts_per_scope` bucket (doc 11 §8.1 H1).
+ *
+ * The trigger is arithmetic, so the ladder is not a display nicety: `>=1M` in a
+ * scope sustained for 14 days is H1 itself. Thresholds are the documented
+ * ones, upper bound exclusive.
+ */
+export type FactsPerScopeBucket = "<1k" | "1k-10k" | "10k-100k" | "100k-1M" | ">=1M";
+
+/**
+ * Additive `facts_per_scope` reading of one scope or of a scope set: the raw
+ * count (`evidence + beliefs + tombstones`, doc 11 §8.1) plus the bucket it
+ * falls into. Derived from counts the reporting route already read, so it adds
+ * no query to `GET /v1/graph?mode=stats` or `GET /v1/scopes/stats`.
+ */
+export interface FactsPerScopeBuckets {
+  factsCount: number;
+  factsBucket: FactsPerScopeBucket;
+}
+
+/**
+ * Additive zero-syscall operational telemetry (`GET /health`).
+ *
+ * Every field is an in-process counter read through a getter: no SQL, no
+ * syscall, no schema change and no new `CORTEX_*` environment variable
+ * (doc 08 §12, doc 11 §8.5). Optional as a whole so a caller that only knows
+ * the older `/health` shape keeps type-checking.
+ */
+export interface OperationalMetrics {
+  /** Audit appends this process performed (write-gateway counter). */
+  writes: number;
+  /** The subset that corrected rather than added (doc 08 §12.1). */
+  corrections: number;
+  /** `corrections / writes * 100`, two decimals. */
+  correctionsPer100Writes: number;
+  /** Share of statements that lost the journal race, in percent (doc 11 §8.1 H2). */
+  journalBusyRate: number;
+  /** `SQLITE_BUSY` / `database is locked` errors observed after `busy_timeout`. */
+  busyErrors: number;
+  /** Statements this process executed (denominator of `journalBusyRate`). */
+  totalStatements: number;
+  /** Watermarked `evidenceCount + beliefCount` — no extra store walk. */
+  totalFacts: number;
+}
+
 /** Structured, machine-readable engine failure. */
 export class CortexError extends Error {
   readonly code: string;
