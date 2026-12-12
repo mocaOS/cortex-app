@@ -34,6 +34,7 @@ import { normalizeValueText } from "./crypto.ts";
 import type { CortexEngine } from "./engine.ts";
 import {
   CortexError,
+  isEvidenceStatusAlive,
   type BeliefKind,
   type BeliefRecord,
   type PrincipalKeypair,
@@ -831,7 +832,7 @@ export function getEntityTimeline(
   for (const evidenceId of linkedEvidenceIds) {
     const evidence = engine.getEvidence(evidenceId);
     if (!evidence || evidence.scopeId !== scope.id) continue;
-    if (!includeRetracted && evidence.status !== "active") continue;
+    if (!includeRetracted && !isEvidenceStatusAlive(evidence.status)) continue;
     const content = typeof evidence.content === "string" ? evidence.content : "";
     events.push({
       kind: "evidence",

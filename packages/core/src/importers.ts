@@ -29,6 +29,7 @@ import { canonicalize, normalizeValueText, sha256Hex } from "./crypto.ts";
 import type { CortexEngine } from "./engine.ts";
 import {
   CortexError,
+  isEvidenceStatusAlive,
   type BeliefRecord,
   type EvidenceRecord,
   type PrincipalKeypair,
@@ -1500,7 +1501,7 @@ export async function importMem0Export(
   for (const plan of deletePlans) {
     for (const evidenceId of plan.activeEvidenceIds) {
       const record = engine.getEvidence(evidenceId);
-      if (!record || record.status !== "active") continue;
+      if (!record || !isEvidenceStatusAlive(record.status)) continue;
       engine.forget({ scopeId: scope.scopeId, evidenceId, reason: "mem0:DELETE" }, signer);
     }
   }

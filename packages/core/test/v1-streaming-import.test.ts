@@ -418,7 +418,7 @@ function stubEmbedder(id: string, dim: number, seed = 3): Embedder {
 
 function streamProvenance(engine: CortexEngine, scopeId: string) {
   return engine
-    .listEvidence(scopeId)
+    .listEvidence(scopeId, false, true)
     .filter((row) => row.sourceClass === "v1_import");
 }
 
@@ -461,7 +461,9 @@ function expectImported(
   expect(summary.relationsCreated).toBe(3);
   expect(summary.errors).toEqual([]);
 
-  const evidence = engine.listEvidence(scopeId);
+  // Archived stream anchors are still signed evidence rows; the default lists
+  // only active rows, so the accounting reads every status.
+  const evidence = engine.listEvidence(scopeId, false, true);
   expect(evidence.filter((row) => row.sourceClass === "v1_import")).toHaveLength(7);
   expect(evidence.filter((row) => row.sourceClass === "v1_document")).toHaveLength(2);
   expect(evidence.filter((row) => row.sourceClass === "v1_chunk")).toHaveLength(3);
@@ -928,7 +930,7 @@ describe("resumable checkpoints", () => {
       expect(checkpoints.find((row) => row.phase === "documents")?.completed).toBe(1);
       expect(checkpoints.find((row) => row.phase === "chunks")?.completed).toBe(1);
       expect(checkpoints.find((row) => row.phase === "entities")?.completed).toBe(0);
-      const evidenceAfterCrash = engine.listEvidence(scopeId).length;
+      const evidenceAfterCrash = engine.listEvidence(scopeId, false, true).length;
       expect(evidenceAfterCrash).toBe(7 + 2 + 3);
 
       const resumeEvents: Array<{ phase: string; skipped?: boolean }> = [];
@@ -944,7 +946,7 @@ describe("resumable checkpoints", () => {
         true,
       );
       // Stream provenance duplicates were not re-written.
-      expect(engine.listEvidence(scopeId)).toHaveLength(evidenceAfterCrash);
+      expect(engine.listEvidence(scopeId, false, true)).toHaveLength(evidenceAfterCrash);
       // Only the phases after the crash ran: stream provenance was deduplicated
       // and documents/chunks were skipped, so the resumed phase count is the
       // remainder (2 entities + 3 relations + 1 community = 6 beliefs).
@@ -953,7 +955,7 @@ describe("resumable checkpoints", () => {
       expectImported(engine, scopeId, summary, { evidenceCreated: 0, beliefsCreated: 6 });
 
       // A third run on a fully completed import is a pure skip: zero new rows.
-      const finalEvidence = engine.listEvidence(scopeId).length;
+      const finalEvidence = engine.listEvidence(scopeId, false, true).length;
       const finalBeliefs = engine.listBeliefs(scopeId, true).length;
       const skipEvents: Array<{ phase: string; skipped?: boolean }> = [];
       const replay = await runStreamingV1Import(engine, zip, scopeId, human, {
@@ -970,7 +972,7 @@ describe("resumable checkpoints", () => {
       expect(replay.evidenceCreated).toBe(0);
       expect(replay.beliefsCreated).toBe(0);
       expect(replay.relationsCreated).toBe(0);
-      expect(engine.listEvidence(scopeId)).toHaveLength(finalEvidence);
+      expect(engine.listEvidence(scopeId, false, true)).toHaveLength(finalEvidence);
       expect(engine.listBeliefs(scopeId, true)).toHaveLength(finalBeliefs);
     } finally {
       engine.close();
@@ -983,7 +985,7 @@ describe("resumable checkpoints", () => {
       const zip = writeZip(tempDir(), v1ArchiveFiles());
       const first = await runStreamingV1Import(engine, zip, scopeId, human);
       expectImported(engine, scopeId, first);
-      const evidence = engine.listEvidence(scopeId).length;
+      const evidence = engine.listEvidence(scopeId, false, true).length;
       const beliefs = engine.listBeliefs(scopeId, true).length;
 
       const second = await runStreamingV1Import(engine, zip, scopeId, human, { resume: false });
@@ -994,7 +996,7 @@ describe("resumable checkpoints", () => {
         second.errors.every((message) => message.includes("tombstone_blocked")),
       ).toBe(true);
       // Re-running merges into the existing rows: no duplicate evidence/beliefs.
-      expect(engine.listEvidence(scopeId)).toHaveLength(evidence);
+      expect(engine.listEvidence(scopeId, false, true)).toHaveLength(evidence);
       expect(engine.listBeliefs(scopeId, true)).toHaveLength(beliefs);
       expect(engine.graphInspect(scopeId).stats.relations).toBe(3);
     } finally {

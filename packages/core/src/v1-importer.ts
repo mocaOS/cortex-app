@@ -32,6 +32,7 @@ import type { CortexEngine } from "./engine.ts";
 import {
   CortexError,
   type BeliefInput,
+  type BeliefRecord,
   type EvidenceInput,
   type PrincipalKeypair,
   type V1ImportOptions,
@@ -377,6 +378,8 @@ interface PhaseContext {
   assertedBy: string;
   batchSize: number;
   resume: boolean;
+  /** Keep `v1://…/<stream>.ndjson` anchors in the active recall pool. */
+  keepStreamAnchors: boolean;
   now: () => number;
   summary: V1ImportSummary;
   onProgress?: StreamingV1ImportOptions["onProgress"];
@@ -468,6 +471,20 @@ async function recordStreamProvenance(
     persistIdMap(context.engine, context.importId, context.scopeId, "stream", [
       { v1Id: name, v2Id: evidenceId },
     ]);
+  }
+  // Stream anchors stay valid citation anchors for every imported belief, but
+  // they are bookkeeping rows, not knowledge: archive them immediately so
+  // recall, FTS, vectors and document listings stay free of `v1_import` noise.
+  if (!context.keepStreamAnchors) {
+    for (const name of sectionByEvidence.values()) {
+      await context.engine.archiveEvidence(
+        {
+          scopeId: context.scopeId,
+          sourcePrefix: `v1://${context.sourceName}/${name}.ndjson`,
+        },
+        context.signer,
+      );
+    }
   }
   // Sections whose batch entry was reported as blocked have no evidence row;
   // a fallback derived-from is then unavailable for that stream.
@@ -591,6 +608,7 @@ async function runBeliefPhase(
   stats: Map<V1StreamName, V1SectionStat>,
   build: (row: Record<string, unknown>, derivedFrom: string[]) => BeliefInput | undefined,
   onCreated?: (created: number) => void,
+  onCommitted?: (entries: Array<{ input: BeliefInput; belief: BeliefRecord }>) => void,
 ): Promise<void> {
   const section = PHASE_SECTION[phase];
   const total = stats.get(section)?.records ?? 0;
@@ -621,6 +639,18 @@ async function runBeliefPhase(
     context.summary.beliefsCreated += result.beliefs.length;
     onCreated?.(result.beliefs.length);
     for (const belief of result.beliefs) context.summary.beliefIds.push(belief.id);
+    if (onCommitted) {
+      const inputByKey = new Map<string, BeliefInput>();
+      for (const input of inputs) {
+        inputByKey.set(`${input.claimKey}\u0000${input.content}`, input);
+      }
+      const committed: Array<{ input: BeliefInput; belief: BeliefRecord }> = [];
+      for (const belief of result.beliefs) {
+        const input = inputByKey.get(`${belief.claimKey}\u0000${belief.content}`);
+        if (input) committed.push({ input, belief });
+      }
+      if (committed.length > 0) onCommitted(committed);
+    }
     for (const failure of result.failed) {
       context.summary.skipped += 1;
       reportError(context.summary, `v1 ${phase} ${failure.claimKey}: ${failure.error}`);
@@ -873,6 +903,7 @@ export async function runStreamingV1Import(
     assertedBy: principal.principalId,
     batchSize,
     resume,
+    keepStreamAnchors: options.keepStreamAnchors === true,
     now: () => Date.now(),
     summary,
     onProgress: options.onProgress,
@@ -987,22 +1018,59 @@ export async function runStreamingV1Import(
     },
   );
 
-  await runBeliefPhase(context, "communities", stats, (row, derivedFrom) => {
-    if (derivedFrom.length === 0) return undefined;
-    const name =
-      stringField(row, ["name", "title", "id", "community_id"]) ?? "community";
-    const content =
-      stringField(row, ["summary", "description", "content", "text"]) ?? JSON.stringify(row);
-    return {
-      scopeId,
-      kind: "community",
-      claimKey: `community:${normalizeValueText(name)}`,
-      content,
-      derivedFrom,
-      builderModel: "v1-import",
-      builderEndpoint: "cortex-v1",
-    };
-  });
+  const communityMeta = new Map<string, { name: string; entityNames: string[] }>();
+  await runBeliefPhase(
+    context,
+    "communities",
+    stats,
+    (row, derivedFrom) => {
+      if (derivedFrom.length === 0) return undefined;
+      const name =
+        stringField(row, ["name", "title", "id", "community_id"]) ?? "community";
+      const content =
+        stringField(row, ["summary", "description", "content", "text"]) ?? JSON.stringify(row);
+      const entityNames = stringArrayField(row, [
+        "entities",
+        "members",
+        "entity_names",
+        "entityNames",
+      ]);
+      const claimKey = `community:${normalizeValueText(name)}`;
+      communityMeta.set(`${claimKey}\u0000${content}`, { name, entityNames });
+      return {
+        scopeId,
+        kind: "community",
+        claimKey,
+        content,
+        derivedFrom,
+        builderModel: "v1-import",
+        builderEndpoint: "cortex-v1",
+      };
+    },
+    undefined,
+    (entries) => {
+      // `community_summaries` (and its FTS mirror) are populated immediately on
+      // import, so the review UI and `searchCommunitySummaries()` have content
+      // the moment the phase commits, and `pruneOrphanedCommunitySummaries()`
+      // keeps them because they carry the imported belief id.
+      for (const { input, belief } of entries) {
+        const meta = communityMeta.get(`${input.claimKey}\u0000${input.content}`);
+        const name = meta?.name ?? input.claimKey.replace(/^community:/u, "");
+        engine.enrichmentStore.upsertCommunitySummary({
+          scopeId,
+          communityId: `v1:${normalizeValueText(name)}`,
+          title: name,
+          summary: input.content,
+          entityNames: meta?.entityNames ?? [],
+          evidenceIds: [...(input.derivedFrom ?? [])],
+          size: input.derivedFrom?.length ?? 0,
+          cohesion: 0,
+          beliefId: belief.id,
+          modelId: "v1-import",
+        });
+      }
+    },
+  );
 
   // §2.3: incidence degrees are maintained incrementally by `insertRelation`;
   // one authoritative rebuild at the end of the relations phase is enough. It

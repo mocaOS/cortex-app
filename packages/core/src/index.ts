@@ -158,6 +158,7 @@ export {
   SEMANTIC_GAIN_MIN_COSINE,
   SEMANTIC_GAIN_WEIGHTS,
   UNTRUSTED_BRIDGE_WEIGHT_CAP,
+  baseDocumentUri,
   type BuildSemanticGainInput,
   type DeterministicGainBand,
   type DeterministicGainClassification,
@@ -349,3 +350,9 @@ export * from "./residual-hop.ts";
 export * from "./anchor-binding.ts";
 export * from "./comparative-fairness.ts";
 export * from "./predicate-scan.ts";
+
+// ---- Shared source-prefix filter ----
+//
+// Include/exclude source filtering is one contract across CLI, MCP and SDK;
+// the matcher lives here so no surface can drift from the path-boundary rule.
+export * from "./source-filter.ts";

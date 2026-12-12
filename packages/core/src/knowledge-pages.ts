@@ -55,6 +55,7 @@ import { canonicalize, normalizeClaimValueKey, normalizeValueText, sha256Hex } f
 import type { CortexEngine } from "./engine.ts";
 import {
   CortexError,
+  isEvidenceStatusAlive,
   type BeliefRecord,
   type PrincipalKeypair,
   type WhyNode,
@@ -342,7 +343,7 @@ function collectSupport(
 
   const evidence = engine.getEvidence(parentId);
   if (evidence) {
-    if (evidence.status !== "active") return;
+    if (!isEvidenceStatusAlive(evidence.status)) return;
     accumulator.principals.add(ownerOf(engine, evidence.recordedBy));
     accumulator.roots.add(evidenceRootOf(evidence));
     if (evidence.sourceUri) accumulator.sources.add(evidence.sourceUri);
@@ -624,7 +625,7 @@ function validateParents(
           { sectionKey, parentId, scopeId, parentScopeId: evidence.scopeId },
         );
       }
-      if (evidence.status !== "active") {
+      if (!isEvidenceStatusAlive(evidence.status)) {
         throw new CortexError(
           "page.parent_inactive",
           `section '${sectionKey}' cites ${evidence.status} evidence ${parentId}`,
@@ -768,7 +769,7 @@ function normalizeSection(
       );
     }
     const evidence = engine.getEvidence(raw.evidenceId);
-    if (!evidence || evidence.scopeId !== scopeId || evidence.status !== "active") {
+    if (!evidence || evidence.scopeId !== scopeId || !isEvidenceStatusAlive(evidence.status)) {
       throw new CortexError(
         "page.quote_evidence_inactive",
         `quote in section '${sectionKey}' cites ${raw.evidenceId}, which is not active in scope ${scopeId}`,
@@ -916,7 +917,7 @@ function manifestParents(
     for (const parentId of sectionParentIds(row)) {
       const parentEvidence = engine.getEvidence(parentId);
       if (parentEvidence) {
-        if (parentEvidence.status === "active") evidence.add(parentId);
+        if (isEvidenceStatusAlive(parentEvidence.status)) evidence.add(parentId);
         continue;
       }
       const parentBelief = engine.getBelief(parentId);
@@ -1498,7 +1499,7 @@ function walkWhy(
         reasons.push(`derivation parent ${edge.parentId} is inactive (evidence retracted)`);
         continue;
       }
-      if (edge.evidence && edge.evidence.status !== "active") {
+      if (edge.evidence && !isEvidenceStatusAlive(edge.evidence.status)) {
         affected.add(edge.parentId);
         reasons.push(`derivation parent ${edge.parentId} is ${edge.evidence.status}`);
       }
@@ -1612,7 +1613,7 @@ export function inspectPageFreshness(
       const evidence = engine.getEvidence(parentId);
       if (evidence) {
         counters.evidence.add(parentId);
-        if (evidence.status !== "active") {
+        if (!isEvidenceStatusAlive(evidence.status)) {
           affected.add(parentId);
           sectionReasons.push(`evidence ${parentId} is ${evidence.status}`);
         }

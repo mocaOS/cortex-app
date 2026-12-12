@@ -230,6 +230,7 @@ import {
   ALL_SCOPES_WILDCARD,
   CortexError,
   integrityRank,
+  isEvidenceStatusAlive,
   lowestIntegrity,
   type ApprovalResult,
   type AuditEntryType,
@@ -261,6 +262,12 @@ import {
   type ForgetInput,
   type ForgetBySourceResult,
   type ForgetResult,
+  type ForgetBatchInput,
+  type ForgetBatchResult,
+  type ArchiveEvidenceInput,
+  type ArchiveEvidenceResult,
+  type UnarchiveEvidenceInput,
+  type UnarchiveEvidenceResult,
   type GraphInspectResult,
   type HandoffRecord,
   type IntegrityLevel,
@@ -2228,6 +2235,8 @@ interface BeliefRow {
   payload_hash: string;
   signature: string;
   seq: number;
+  signed_invalid_at?: number | null;
+  signed_invalid_at_set?: number;
   metadata_json: string | null;
 }
 
@@ -2273,6 +2282,9 @@ interface DerivationRow {
   edge_strength: "strict" | "weak";
   scope_id: string;
   created_at: number;
+  attached_after_sign?: number;
+  /** SQLite rowid, used only to reconstruct legacy insertion order. */
+  rowid?: number;
 }
 
 /**
@@ -4152,6 +4164,7 @@ export class CortexEngine {
       const row = this.writeGateway.get<{
         evidence: number;
         retracted: number;
+        archived: number;
         beliefs: number;
         contested: number;
         entities: number;
@@ -4159,12 +4172,13 @@ export class CortexEngine {
       }>(
         `SELECT
            (SELECT COUNT(*) FROM evidence WHERE scope_id = ? AND status = 'active') AS evidence,
-           (SELECT COUNT(*) FROM evidence WHERE scope_id = ? AND status <> 'active') AS retracted,
+           (SELECT COUNT(*) FROM evidence WHERE scope_id = ? AND status = 'retracted') AS retracted,
+           (SELECT COUNT(*) FROM evidence WHERE scope_id = ? AND status = 'archived') AS archived,
            (SELECT COUNT(*) FROM beliefs WHERE scope_id = ?) AS beliefs,
            (SELECT COUNT(*) FROM beliefs WHERE scope_id = ? AND standing = 'contested') AS contested,
            (SELECT COUNT(*) FROM entities WHERE scope_id = ?) AS entities,
            (SELECT COUNT(*) FROM relations WHERE scope_id = ?) AS relations`,
-        [scope.id, scope.id, scope.id, scope.id, scope.id, scope.id],
+        [scope.id, scope.id, scope.id, scope.id, scope.id, scope.id, scope.id],
       );
       return {
         ...scope,
@@ -4173,6 +4187,7 @@ export class CortexEngine {
           beliefs: row?.beliefs ?? 0,
           contested: row?.contested ?? 0,
           retractedEvidence: row?.retracted ?? 0,
+          archivedEvidence: row?.archived ?? 0,
           entities: row?.entities ?? 0,
           relations: row?.relations ?? 0,
         },
@@ -4283,7 +4298,11 @@ export class CortexEngine {
       ...(row.valid_at !== null ? { validAt: row.valid_at } : {}),
       recordedAt: row.recorded_at,
       ...(row.expired_at !== null ? { expiredAt: row.expired_at } : {}),
-      status: row.status === "retracted" ? "retracted" : "active",
+      status: (row.status === "retracted"
+        ? "retracted"
+        : row.status === "archived"
+          ? "archived"
+          : "active") as EvidenceRecord["status"],
       integrity: row.integrity,
       embedderId: row.embedder_id,
       dim: row.dim,
@@ -4307,15 +4326,22 @@ export class CortexEngine {
     return row ? this.evidenceFromRow(row) : undefined;
   }
 
-  listEvidence(scopeId: string, includeRetracted = false): EvidenceRecord[] {
-    const rows = includeRetracted
-      ? this.writeGateway.all<EvidenceRow>("SELECT * FROM evidence WHERE scope_id = ? ORDER BY seq", [
-          scopeId,
-        ])
-      : this.writeGateway.all<EvidenceRow>(
-          "SELECT * FROM evidence WHERE scope_id = ? AND status = 'active' ORDER BY seq",
-          [scopeId],
-        );
+  /**
+   * Evidence rows of a scope, in `seq` order.
+   *
+   * Default lists exactly the `active` rows. `includeRetracted` adds retracted
+   * rows, `includeArchived` adds the archived (support-only) rows; passing both
+   * lists every row of the scope.
+   */
+  listEvidence(scopeId: string, includeRetracted = false, includeArchived = false): EvidenceRecord[] {
+    const statuses: string[] = ["active"];
+    if (includeRetracted) statuses.push("retracted");
+    if (includeArchived) statuses.push("archived");
+    const rows = this.writeGateway.all<EvidenceRow>(
+      `SELECT * FROM evidence WHERE scope_id = ? AND status IN (${statuses.map(() => "?").join(", ")})
+       ORDER BY seq`,
+      [scopeId, ...statuses],
+    );
     return rows.map((row) => this.evidenceFromRow(row));
   }
 
@@ -5527,7 +5553,7 @@ export class CortexEngine {
 
   private derivationsForChild(childId: string): DerivationRow[] {
     return this.writeGateway.all<DerivationRow>(
-      "SELECT * FROM derivations WHERE child_id = ? ORDER BY parent_type, parent_id",
+      "SELECT rowid AS rowid, * FROM derivations WHERE child_id = ? ORDER BY parent_type, parent_id",
       [childId],
     );
   }
@@ -5582,7 +5608,7 @@ export class CortexEngine {
         if (evidence.scope_id !== scopeId) {
           throw new CortexError("derivation.cross_scope", `parent ${parentId} is in another scope`);
         }
-        if (evidence.status !== "active") {
+        if (evidence.status === "retracted") {
           throw new CortexError("derivation.parent_retracted", `parent evidence ${parentId} is retracted`);
         }
         const mapped = this.evidenceFromRow(evidence);
@@ -5657,7 +5683,7 @@ export class CortexEngine {
     for (const edge of this.derivationsForChild(beliefId)) {
       if (edge.parent_type === "evidence") {
         const evidence = this.getEvidenceRow(edge.parent_id);
-        if (!evidence || evidence.status !== "active") continue;
+        if (!evidence || !isEvidenceStatusAlive(evidence.status)) continue;
         owners.add(this.ownerOf(evidence.recorded_by));
         roots.add(domainRoot(evidence.source_uri, evidence.source_class));
       } else {
@@ -5732,7 +5758,7 @@ export class CortexEngine {
               const evidence =
                 evidenceVisible.get(row.parent_id) ?? this.getEvidenceRow(row.parent_id);
               if (evidence === undefined || evidence.scope_id !== scopeId) continue;
-              if (evidence.status !== "active") continue;
+              if (!isEvidenceStatusAlive(evidence.status)) continue;
               owners.add(this.ownerOf(evidence.recorded_by));
               continue;
             }
@@ -6440,6 +6466,25 @@ export class CortexEngine {
     const quotes = (input.quotes ?? [])
       .map((quote) => quote.trim())
       .filter((quote) => quote.length > 0);
+    /**
+     * Every support parent this replay attaches, sorted and deduplicated.
+     *
+     * The list is stored in the audit metadata AND folded into the signed
+     * `payloadHash`, so `verifyAuditChain()` can bind each
+     * `attached_after_sign = 1` edge to a signed replay and a DB-injected
+     * forged edge can never ride along as "idempotent support".
+     */
+    const attachedParentIds = [...new Set(parents.map((parent) => parent.id))].sort();
+    const idempotentAuditPayloadHash =
+      attachedParentIds.length > 0
+        ? sha256Hex(
+            canonicalize({
+              idempotent: true,
+              beliefPayloadHash: target.payloadHash,
+              attachedParentIds,
+            }),
+          )
+        : target.payloadHash;
     this.writeGateway.transaction(() => {
       for (const parent of parents) {
         this.writeGateway.insertDerivation({
@@ -6449,6 +6494,9 @@ export class CortexEngine {
           edgeStrength: "strict",
           scopeId: scope.id,
           createdAt: now,
+          // Support attached to an already-signed belief: outside the signed
+          // payload preimage, never hashed by `verifyAuditChain()`.
+          attachedAfterSign: true,
         });
       }
       this.applyEntitiesAndRelations(
@@ -6487,8 +6535,8 @@ export class CortexEngine {
         scopeId: scope.id,
         entryType: "belief.assert",
         targetId: target.id,
-        payloadHash: target.payloadHash,
-        metadata: { operation, claimKey, idempotent: true },
+        payloadHash: idempotentAuditPayloadHash,
+        metadata: { operation, claimKey, idempotent: true, attachedParentIds },
       });
       this.recordWatchEvents(scope.id, content, "belief.asserted", target.id, target.seq, now);
     });
@@ -6783,7 +6831,7 @@ export class CortexEngine {
       for (const edge of this.derivationsForChild(current)) {
         if (edge.parent_type === "evidence") {
           const evidence = this.getEvidenceRow(edge.parent_id);
-          if (evidence && evidence.status === "active") found.add(edge.parent_id);
+          if (evidence && isEvidenceStatusAlive(evidence.status)) found.add(edge.parent_id);
         } else {
           queue.push(edge.parent_id);
         }
@@ -6817,7 +6865,7 @@ export class CortexEngine {
         const activeParents = parents.filter((edge) => {
           if (edge.parent_type === "evidence") {
             const evidence = this.getEvidenceRow(edge.parent_id);
-            return Boolean(evidence && evidence.status === "active");
+            return Boolean(evidence && isEvidenceStatusAlive(evidence.status));
           }
           if (retract.has(edge.parent_id)) return false;
           const parent = this.getBeliefRow(edge.parent_id);
@@ -6848,6 +6896,187 @@ export class CortexEngine {
       retracted.push(beliefId);
     }
     return retracted;
+  }
+
+  /**
+   * Resolves the evidence ids one archive/unarchive call targets: either one
+   * exact id (its own scope, when `scopeId` is omitted) or every row of
+   * `scopeId` whose `source_uri` sits under `sourcePrefix`.
+   */
+  private archiveTargetIds(
+    input: { scopeId?: string; evidenceId?: string; sourcePrefix?: string; limit?: number },
+    requiredStatus: "active" | "archived",
+  ): { scopeId: string; ids: string[] } {
+    if (input.evidenceId) {
+      const row = this.getEvidenceRow(input.evidenceId);
+      if (!row) {
+        throw new CortexError("archive.evidence_not_found", `evidence ${input.evidenceId} not found`);
+      }
+      const scopeId = input.scopeId ?? row.scope_id;
+      if (row.scope_id !== scopeId) {
+        throw new CortexError("archive.scope_mismatch", "evidence belongs to another scope");
+      }
+      return { scopeId, ids: row.status === requiredStatus ? [row.id] : [] };
+    }
+    const scopeId = input.scopeId;
+    if (!scopeId) throw new CortexError("archive.no_scope", "scopeId or evidenceId is required");
+    const prefix = input.sourcePrefix;
+    if (typeof prefix !== "string" || prefix.length === 0) {
+      throw new CortexError("archive.no_target", "evidenceId or sourcePrefix is required");
+    }
+    const limit = Math.max(1, Math.min(input.limit ?? 10_000, 50_000));
+    const rows = this.writeGateway.all<{ id: string }>(
+      `SELECT id FROM evidence
+       WHERE scope_id = ? AND status = ? AND source_uri IS NOT NULL
+         AND source_uri >= ? AND source_uri < ?
+       ORDER BY seq ASC
+       LIMIT ?`,
+      [scopeId, requiredStatus, prefix, `${prefix}${String.fromCodePoint(0x10FFFF)}`, limit],
+    );
+    return { scopeId, ids: rows.map((row) => row.id) };
+  }
+
+  /**
+   * Parks evidence without deleting it: hidden from recall, FTS, vectors and
+   * document listings, but still a valid citation anchor and an independent
+   * support root for the beliefs derived from it.
+   *
+   * Zero tombstone, zero payload wipe, zero belief cascade — archive is the
+   * reversible middle state between active and retracted. A later
+   * `unarchiveEvidence()` restores the exact row from its preserved plaintext.
+   */
+  archiveEvidence(
+    input: ArchiveEvidenceInput,
+    signer: PrincipalKeypair,
+  ): ArchiveEvidenceResult {
+    const principal = this.requirePrincipal(signer);
+    const { scopeId, ids } = this.archiveTargetIds(input, "active");
+    const scope = this.requireScope(scopeId);
+    const result: ArchiveEvidenceResult = { scopeId: scope.id, archived: 0, evidenceIds: [], auditHash: "" };
+    if (ids.length === 0) return result;
+    this.evidencePlaintextCache.clear();
+    this.noteScopeWrite(scope.id);
+    result.auditHash = this.writeGateway.transaction(() => {
+      let lastAudit = "";
+      for (const evidenceId of ids) {
+        this.writeGateway.setEvidenceArchived(evidenceId);
+        this.writeGateway.deleteEvidenceFts(evidenceId);
+        this.writeGateway.deleteVector(evidenceId);
+        const entry = this.writeGateway.appendAudit(signer, {
+          scopeId: scope.id,
+          entryType: "evidence.archive",
+          targetId: evidenceId,
+          payloadHash: sha256Hex(canonicalize({ scopeId: scope.id, evidenceId, action: "archive" })),
+          metadata: {
+            sourcePrefix: input.sourcePrefix ?? null,
+            archivedBy: principal.principalId,
+          },
+        });
+        lastAudit = entry.entryHash;
+        result.evidenceIds.push(evidenceId);
+      }
+      result.archived = result.evidenceIds.length;
+      return lastAudit;
+    });
+    return result;
+  }
+
+  /** Convenience wrapper for `archiveEvidence({ sourcePrefix })`. */
+  archiveBySourcePrefix(
+    scopeId: string,
+    sourcePrefix: string,
+    signer: PrincipalKeypair,
+    options: { limit?: number } = {},
+  ): ArchiveEvidenceResult {
+    return this.archiveEvidence(
+      { scopeId, sourcePrefix, ...(options.limit !== undefined ? { limit: options.limit } : {}) },
+      signer,
+    );
+  }
+
+  /**
+   * Restores archived evidence to `active` and rebuilds the lexical + dense
+   * indices from the plaintext the archive never touched. A retracted row is
+   * never resurrected here.
+   */
+  async unarchiveEvidence(
+    input: UnarchiveEvidenceInput,
+    signer: PrincipalKeypair,
+  ): Promise<UnarchiveEvidenceResult> {
+    const principal = this.requirePrincipal(signer);
+    const { scopeId, ids } = this.archiveTargetIds(input, "archived");
+    const scope = this.requireScope(scopeId);
+    const result: UnarchiveEvidenceResult = {
+      scopeId: scope.id,
+      restored: 0,
+      evidenceIds: [],
+      skippedTombstoned: [],
+      auditHash: "",
+    };
+    if (ids.length === 0) return result;
+    this.evidencePlaintextCache.clear();
+    this.noteScopeWrite(scope.id);
+    const decodedRows: Array<{ id: string; content: string | null; media?: EvidenceMedia }> = [];
+    result.auditHash = this.writeGateway.transaction(() => {
+      let lastAudit = "";
+      for (const evidenceId of ids) {
+        const row = this.getEvidenceRow(evidenceId);
+        if (!row) continue;
+        const decoded = this.evidenceFromRow(row);
+        // OB-09: never resurrect a tombstoned value (or target). A prefix
+        // restore skips and reports it; a single-id restore fails closed.
+        const valueTombstone =
+          decoded.content !== null
+            ? this.writeGateway.findTombstone(scope.id, normalizeValueKey(decoded.content))
+            : undefined;
+        const targetTombstone = this.writeGateway.tombstoneForTarget(scope.id, evidenceId);
+        const tombstone = valueTombstone ?? targetTombstone;
+        if (tombstone) {
+          if (input.evidenceId !== undefined) {
+            throw new CortexError(
+              "tombstone_blocked",
+              `evidence ${evidenceId} is value-tombstoned; unarchive refused`,
+              { tombstoneId: tombstone.id, evidenceId, reason: tombstone.reason },
+            );
+          }
+          result.skippedTombstoned.push(evidenceId);
+          continue;
+        }
+        decodedRows.push({
+          id: evidenceId,
+          content: decoded.content,
+          ...(decoded.media ? { media: decoded.media } : {}),
+        });
+        this.writeGateway.setEvidenceActive(evidenceId);
+        this.writeGateway.deleteEvidenceFts(evidenceId);
+        if (decoded.content !== null) {
+          this.writeGateway.run("INSERT INTO evidence_fts (id, scope_id, content) VALUES (?, ?, ?)", [
+            evidenceId,
+            scope.id,
+            decoded.content,
+          ]);
+        }
+        const entry = this.writeGateway.appendAudit(signer, {
+          scopeId: scope.id,
+          entryType: "evidence.unarchive",
+          targetId: evidenceId,
+          payloadHash: sha256Hex(canonicalize({ scopeId: scope.id, evidenceId, action: "unarchive" })),
+          metadata: {
+            sourcePrefix: input.sourcePrefix ?? null,
+            restoredBy: principal.principalId,
+          },
+        });
+        lastAudit = entry.entryHash;
+        result.evidenceIds.push(evidenceId);
+      }
+      result.restored = result.evidenceIds.length;
+      return lastAudit;
+    });
+    for (const row of decodedRows) {
+      if (row.content === null) continue;
+      await this.storeVector("evidence", row.id, scope.id, row.content, row.media);
+    }
+    return result;
   }
 
   forget(input: ForgetInput, signer: PrincipalKeypair): ForgetResult {
@@ -6971,7 +7200,7 @@ export class CortexEngine {
           const activeParents = parents.filter((edge) => {
             if (edge.parent_type === "evidence") {
               const evidence = this.getEvidenceRow(edge.parent_id);
-              return Boolean(evidence && evidence.status === "active");
+              return Boolean(evidence && isEvidenceStatusAlive(evidence.status));
             }
             if (retract.has(edge.parent_id)) return false;
             const parent = this.getBeliefRow(edge.parent_id);
@@ -7058,6 +7287,218 @@ export class CortexEngine {
   }
 
   /**
+   * Bulk forget: ONE transaction, ONE derivation expansion, ONE provenance
+   * scrub and ONE degree rebuild for any number of evidence ids.
+   *
+   * Per-row semantics are exactly `forget({ evidenceId })`: a value-keyed
+   * tombstone set for each evidence (OB-09), the same memo-repair cascade for
+   * dependent beliefs, one `forget` audit entry per retracted evidence and the
+   * same `rebuild_summary` work orders for stale `summary` / `community` rows.
+   * Only the shared work is deduplicated — which is what turns a 19-minute
+   * 200-row stall into one bounded pass.
+   */
+  forgetEvidenceBatch(input: ForgetBatchInput, signer: PrincipalKeypair): ForgetBatchResult {
+    const principal = this.requirePrincipal(signer);
+    const scope = this.requireScope(input.scopeId);
+    const requested = [
+      ...new Set(input.evidenceIds.map((id) => String(id)).filter((id) => id.length > 0)),
+    ];
+    if (typeof input.reason !== "string" || input.reason.trim().length === 0) {
+      throw new CortexError("forget.no_reason", "reason is required");
+    }
+    const result: ForgetBatchResult = {
+      scopeId: scope.id,
+      tombstoneIds: [],
+      retractedEvidenceIds: [],
+      failedEvidenceIds: [],
+      retractedBeliefIds: [],
+      survivingIndependentIds: [],
+      rebuildWorkOrderIds: [],
+      cryptoShredded: false,
+      auditHash: "",
+      signature: "",
+    };
+    const targets: EvidenceRow[] = [];
+    for (const evidenceId of requested) {
+      const row = this.getEvidenceRow(evidenceId);
+      if (!row || row.scope_id !== scope.id || row.status === "retracted") {
+        result.failedEvidenceIds.push(evidenceId);
+        continue;
+      }
+      targets.push(row);
+    }
+    if (targets.length === 0) return result;
+
+    this.evidencePlaintextCache.clear();
+    this.noteScopeWrite(scope.id);
+    this.invalidateScopeDictionary(scope.id);
+    const now = this.nowFn();
+    const tombstoneIdsByEvidence = new Map<string, string[]>();
+    const targetByEvidence = new Map(targets.map((row) => [row.id, row]));
+
+    const auditHash = this.writeGateway.transaction(() => {
+      // One expansion for the whole batch — the old per-row loop paid a full
+      // `derivations` scope scan for every evidence id.
+      const children = this.childrenByParent(scope.id);
+      for (const target of targets) {
+        const tombstoneIds: string[] = [];
+        const decoded = this.evidenceFromRow(target);
+        if (decoded.content) {
+          const record = this.writeGateway.insertTombstone(signer, {
+            scopeId: scope.id,
+            valueText: decoded.content,
+            targetId: target.id,
+            reason: input.reason,
+            createdAt: now,
+          });
+          tombstoneIds.push(record.id);
+        }
+        tombstoneIdsByEvidence.set(target.id, tombstoneIds);
+        result.tombstoneIds.push(...tombstoneIds);
+        const shred = input.cryptoShred ?? target.crypto_shred === 1;
+        if (shred) {
+          this.writeGateway.wipeEvidencePayload(target.id);
+          result.cryptoShredded = true;
+        }
+        this.writeGateway.setEvidenceRetracted(target.id, now);
+        this.writeGateway.deleteEvidenceFts(target.id);
+        this.writeGateway.deleteVector(target.id);
+        this.writeGateway.deleteAutoEntityLinksForOwner(target.id);
+        result.retractedEvidenceIds.push(target.id);
+      }
+
+      // Union of descendants reachable from any retracted evidence, expanded
+      // once through the shared parent→children map.
+      const descendants: string[] = [];
+      const seen = new Set<string>();
+      const queue = targets.map((row) => row.id);
+      while (queue.length > 0) {
+        const current = queue.shift() as string;
+        for (const childId of children.get(current) ?? []) {
+          if (seen.has(childId)) continue;
+          seen.add(childId);
+          descendants.push(childId);
+          queue.push(childId);
+        }
+      }
+
+      // ONE fixpoint pass over the union (not one per evidence id).
+      const retract = new Set<string>();
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const beliefId of descendants) {
+          if (retract.has(beliefId)) continue;
+          const row = this.getBeliefRow(beliefId);
+          if (!row) continue;
+          const parents = this.derivationsForChild(beliefId);
+          const activeParents = parents.filter((edge) => {
+            if (edge.parent_type === "evidence") {
+              const evidence = this.getEvidenceRow(edge.parent_id);
+              return Boolean(evidence && isEvidenceStatusAlive(evidence.status));
+            }
+            if (retract.has(edge.parent_id)) return false;
+            const parent = this.getBeliefRow(edge.parent_id);
+            return Boolean(
+              parent &&
+                parent.standing !== "retracted" &&
+                parent.standing !== "superseded" &&
+                parent.expired_at === null,
+            );
+          });
+          const anyInvalidParent = activeParents.length !== parents.length;
+          const mustWithdrawSummary =
+            (row.kind === "summary" || row.kind === "community") && anyInvalidParent;
+          if (parents.length === 0 || activeParents.length === 0 || mustWithdrawSummary) {
+            retract.add(beliefId);
+            changed = true;
+          }
+        }
+      }
+
+      for (const beliefId of descendants) {
+        if (!retract.has(beliefId)) {
+          result.survivingIndependentIds.push(beliefId);
+          continue;
+        }
+        const row = this.getBeliefRow(beliefId);
+        if (!row) continue;
+        this.writeGateway.updateBelief(beliefId, { standing: "retracted", expiredAt: now });
+        this.writeGateway.deleteBeliefFts(beliefId);
+        this.writeGateway.deleteVector(beliefId);
+        this.writeGateway.deleteEntityLinksBySubject(scope.id, "belief", beliefId);
+        this.writeGateway.deleteRelationsByBelief(beliefId);
+        this.writeGateway.deleteAutoEntityLinksForOwner(beliefId);
+        result.retractedBeliefIds.push(beliefId);
+        if (row.kind === "summary" || row.kind === "community") {
+          const evidenceIds = this.ancestorEvidenceIds(beliefId);
+          const order = this.insertWorkOrderInternal(
+            scope.id,
+            "rebuild_summary",
+            { beliefId, kind: row.kind, evidenceIds },
+            signer,
+          );
+          result.rebuildWorkOrderIds.push(order.id);
+        }
+      }
+
+      // Provenance conservation ONCE for the whole batch; degrees rebuilt once
+      // after every relation/entity deletion is final.
+      if (result.retractedEvidenceIds.length > 0) {
+        this.enrichmentStore.scrubEvidenceProvenance(scope.id, result.retractedEvidenceIds, {
+          deferDegrees: true,
+        });
+        this.writeGateway.recomputeScopeDegrees(scope.id);
+      }
+
+      // One `forget` audit entry per retracted evidence, exactly like N
+      // sequential `forget()` calls.
+      let lastAudit = "";
+      let index = 0;
+      for (const evidenceId of result.retractedEvidenceIds) {
+        const body = {
+          scopeId: scope.id,
+          evidenceId,
+          valueHashes: tombstoneIdsByEvidence.get(evidenceId) ?? [],
+          retractedBeliefIds: result.retractedBeliefIds,
+          reason: input.reason,
+          batchIndex: index,
+        };
+        const entry = this.writeGateway.appendAudit(signer, {
+          scopeId: scope.id,
+          entryType: "forget",
+          targetId: evidenceId,
+          payloadHash: sha256Hex(canonicalize(body)),
+          metadata: {
+            retractedEvidence: 1,
+            retractedBeliefs: result.retractedBeliefIds.length,
+            tombstones: (tombstoneIdsByEvidence.get(evidenceId) ?? []).length,
+            cryptoShredded:
+              input.cryptoShred ?? targetByEvidence.get(evidenceId)?.crypto_shred === 1,
+            batch: true,
+          },
+        });
+        lastAudit = entry.entryHash;
+        index += 1;
+      }
+      result.signature = signPayload(
+        canonicalize({
+          scopeId: scope.id,
+          evidenceIds: result.retractedEvidenceIds,
+          retainedBeliefIds: result.survivingIndependentIds,
+          reason: input.reason,
+          actor: principal.principalId,
+        }),
+        signer.privateKeyPem,
+      );
+      return lastAudit;
+    });
+
+    result.auditHash = auditHash;
+    return result;
+  }
+
+  /**
    * Retract ONE evidence row because a newer version of the same source
    * replaced it — the *edit supersession* counterpart of {@link forget}.
    *
@@ -7115,7 +7556,7 @@ export class CortexEngine {
     const auditHash = this.writeGateway.transaction(() => {
       // Retract the replaced row exactly like `forget()` — but WITHOUT a value
       // tombstone: supersession marks an edit, it does not ban the value.
-      if (targetEvidence.status === "active") {
+      if (isEvidenceStatusAlive(targetEvidence.status)) {
         this.writeGateway.setEvidenceRetracted(targetEvidence.id, now);
         this.writeGateway.deleteEvidenceFts(targetEvidence.id);
         this.writeGateway.deleteVector(targetEvidence.id);
@@ -7151,7 +7592,7 @@ export class CortexEngine {
           const activeParents = parents.filter((edge) => {
             if (edge.parent_type === "evidence") {
               const evidence = this.getEvidenceRow(edge.parent_id);
-              return Boolean(evidence && evidence.status === "active");
+              return Boolean(evidence && isEvidenceStatusAlive(evidence.status));
             }
             if (retract.has(edge.parent_id)) return false;
             const parent = this.getBeliefRow(edge.parent_id);
@@ -12705,6 +13146,9 @@ export class CortexEngine {
     } else {
       evidenceVisible = new Map<string, EvidenceRow>();
       for (const light of this.scopeEvidenceVisibilityRows(scope.id)) {
+        // Archived evidence is alive support but never a recall candidate —
+        // not even for `includeHistory`, which reaches into retracted rows.
+        if (light.status === "archived") continue;
         if (!includeHistory && light.status !== "active") continue;
         if (!includeHistory && light.expired_at !== null) continue;
         if (!temporalEvidenceOk(light, request.asOfValid, request.asOfRecorded)) continue;
@@ -21818,7 +22262,7 @@ export class CortexEngine {
           parentType: "evidence" as const,
           parentId: edge.parent_id,
           edgeStrength: edge.edge_strength,
-          active: Boolean(evidence && evidence.status === "active"),
+          active: Boolean(evidence && isEvidenceStatusAlive(evidence.status)),
           evidence: {
             contentHash: evidence?.content_hash ?? "",
             ...(evidence?.source_uri ? { sourceUri: evidence.source_uri } : {}),
@@ -21854,7 +22298,7 @@ export class CortexEngine {
     scopeId: string,
     sourcePrefix: string,
     signer: PrincipalKeypair,
-    options: { reason?: string; limit?: number } = {},
+    options: { reason?: string; limit?: number; cryptoShred?: boolean } = {},
   ): ForgetBySourceResult {
     const scope = this.requireScope(scopeId);
     this.requirePrincipal(signer);
@@ -21862,30 +22306,38 @@ export class CortexEngine {
       throw new CortexError("invalid_request", "sourcePrefix is required");
     }
     const limit = Math.max(1, Math.min(options.limit ?? 10_000, 50_000));
+    // A range predicate (`prefix <= source_uri < prefix + U+10FFFF`) is exactly
+    // the old `substr(source_uri, 1, length) = prefix` match, but can seek the
+    // (scope_id, source_uri, content_hash) index instead of scanning every
+    // evidence row of the scope. U+10FFFF is the highest Unicode code point,
+    // so non-BMP suffixes (emoji paths) sort below the bound.
     const rows = this.writeGateway.all<{ id: string }>(
       `SELECT id FROM evidence
-       WHERE scope_id = ? AND status = 'active'
-         AND substr(source_uri, 1, ?) = ?
-       ORDER BY recorded_at ASC
+       WHERE scope_id = ? AND status = 'active' AND source_uri IS NOT NULL
+         AND source_uri >= ? AND source_uri < ?
+       ORDER BY recorded_at ASC, seq ASC
        LIMIT ?`,
-      [scope.id, sourcePrefix.length, sourcePrefix, limit],
+      [scope.id, sourcePrefix, `${sourcePrefix}${String.fromCodePoint(0x10FFFF)}`, limit],
     );
-    const evidenceIds: string[] = [];
+    const evidenceIds = rows.map((row) => row.id);
     let failed = 0;
-    for (const row of rows) {
+    if (evidenceIds.length > 0) {
       try {
-        this.forget(
+        const batch = this.forgetEvidenceBatch(
           {
             scopeId: scope.id,
-            evidenceId: row.id,
+            evidenceIds,
             reason: options.reason ?? `forget by source prefix ${sourcePrefix}`,
-            cryptoShred: false,
+            cryptoShred: options.cryptoShred ?? false,
           },
           signer,
         );
-        evidenceIds.push(row.id);
+        evidenceIds.length = 0;
+        evidenceIds.push(...batch.retractedEvidenceIds);
+        failed = batch.failedEvidenceIds.length;
       } catch {
-        failed += 1;
+        failed = evidenceIds.length;
+        evidenceIds.length = 0;
       }
     }
     return {
@@ -22319,8 +22771,140 @@ export class CortexEngine {
     let previousHash = ZERO_HASH;
     let headHash = ZERO_HASH;
     let auditEntries = 0;
+    const beliefRows = this.writeGateway.all<BeliefRow>("SELECT * FROM beliefs ORDER BY seq");
+    const beliefRowsById = new Map(beliefRows.map((row) => [row.id, row]));
+    /**
+     * Signed replay evidence per re-asserted belief: how many `idempotent: true`
+     * `belief.assert` entries exist, and (for entries written since the
+     * `attachedParentIds` binding) exactly which derivation parents each replay
+     * attached.
+     */
+    const idempotentAudits = new Map<
+      string,
+      {
+        replays: number;
+        attachedParentIds: Set<string>;
+        hasAttachedParentIds: boolean;
+        /** At least one replay predates the `attachedParentIds` binding. */
+        hasLegacyReplay: boolean;
+      }
+    >();
+    /** Beliefs whose original `belief.assert` entry exists on this replica. */
+    const locallyAssertedBeliefIds = new Set<string>();
+    /** Supersede provenance: a signed `belief.retract` reason=superseded. */
+    const supersededRetractIds = new Set<string>();
+    /**
+     * Replica sync provenance. A belief imported through a signed `sync.import`
+     * carries neither the original `belief.assert` nor the original
+     * `belief.retract`; the signed sync entry is its local provenance.
+     */
+    const syncImportedBeliefIds = new Set<string>();
+    const syncAttachedByBelief = new Map<string, Set<string>>();
+    const syncImportedScopes = new Set<string>();
+    /** Scopes whose `sync.import` entries predate the attached-edge binding. */
+    const legacySyncScopes = new Set<string>();
     for (const entry of this.writeGateway.auditEntries()) {
       auditEntries += 1;
+      const metadata = entry.metadata ?? {};
+      if (entry.entryType === "belief.assert" && entry.targetId !== undefined) {
+        locallyAssertedBeliefIds.add(entry.targetId);
+        if (metadata.idempotent === true) {
+          const info = idempotentAudits.get(entry.targetId) ?? {
+            replays: 0,
+            attachedParentIds: new Set<string>(),
+            hasAttachedParentIds: false,
+            hasLegacyReplay: false,
+          };
+          info.replays += 1;
+          if (Array.isArray(metadata.attachedParentIds)) {
+            info.hasAttachedParentIds = true;
+            for (const parentId of metadata.attachedParentIds) {
+              if (typeof parentId === "string") info.attachedParentIds.add(parentId);
+            }
+          } else {
+            // Pre-migration replay: its support edges were inserted without the
+            // `attached_after_sign` marker, so the legacy subset reconstruction
+            // is the only way to recover the signed preimage.
+            info.hasLegacyReplay = true;
+          }
+          idempotentAudits.set(entry.targetId, info);
+        }
+      }
+      if (
+        entry.entryType === "belief.retract" &&
+        entry.targetId !== undefined &&
+        metadata.reason === "superseded"
+      ) {
+        supersededRetractIds.add(entry.targetId);
+      }
+      if (entry.entryType === "sync.import") {
+        syncImportedScopes.add(entry.scopeId);
+        let hasBinding = false;
+        if (Array.isArray(metadata.importedBeliefIds)) {
+          hasBinding = true;
+          for (const beliefId of metadata.importedBeliefIds) {
+            if (typeof beliefId === "string") syncImportedBeliefIds.add(beliefId);
+          }
+        }
+        if (Array.isArray(metadata.attachedDerivations)) {
+          hasBinding = true;
+          for (const edge of metadata.attachedDerivations) {
+            if (!edge || typeof edge !== "object") continue;
+            const childId = (edge as { childId?: unknown }).childId;
+            const parentId = (edge as { parentId?: unknown }).parentId;
+            if (typeof childId !== "string" || typeof parentId !== "string") continue;
+            let parents = syncAttachedByBelief.get(childId);
+            if (!parents) {
+              parents = new Set<string>();
+              syncAttachedByBelief.set(childId, parents);
+            }
+            parents.add(parentId);
+          }
+        }
+        if (!hasBinding) legacySyncScopes.add(entry.scopeId);
+        // Cryptographically bind the imported id sets: the entry payload hash
+        // covers them, so a metadata-only tamper is detectable.
+        if (hasBinding) {
+          const expectedSyncPayload = sha256Hex(
+            canonicalize({
+              evidence: metadata.evidence ?? null,
+              beliefs: metadata.beliefs ?? null,
+              tombstones: metadata.tombstones ?? null,
+              skipped: metadata.skipped ?? null,
+              importedBeliefIds: metadata.importedBeliefIds ?? [],
+              attachedDerivations: metadata.attachedDerivations ?? [],
+            }),
+          );
+          if (entry.payloadHash !== expectedSyncPayload) {
+            failures.push(`audit ${entry.seq}: payload_hash mismatch`);
+          }
+        }
+      }
+      if (
+        entry.entryType === "belief.assert" &&
+        entry.targetId !== undefined &&
+        metadata.idempotent === true &&
+        Array.isArray(metadata.attachedParentIds)
+      ) {
+        const row = beliefRowsById.get(entry.targetId);
+        if (row) {
+          const attachedParentIds = [...new Set(
+            metadata.attachedParentIds.filter(
+              (parentId): parentId is string => typeof parentId === "string",
+            ),
+          )].sort();
+          const expectedReplayPayload = sha256Hex(
+            canonicalize({
+              idempotent: true,
+              beliefPayloadHash: row.payload_hash,
+              attachedParentIds,
+            }),
+          );
+          if (entry.payloadHash !== expectedReplayPayload) {
+            failures.push(`audit ${entry.seq}: payload_hash mismatch`);
+          }
+        }
+      }
       const principal = this.writeGateway.getPrincipal(entry.signedBy);
       const body = {
         seq: entry.seq,
@@ -22363,26 +22947,141 @@ export class CortexEngine {
     }
 
     let beliefChecked = 0;
-    for (const row of this.writeGateway.all<BeliefRow>("SELECT * FROM beliefs ORDER BY seq")) {
+    for (const row of beliefRows) {
       beliefChecked += 1;
       const principal = this.writeGateway.getPrincipal(row.author_principal_id);
       if (!principal) {
         failures.push(`belief ${row.id}: signer missing`);
         continue;
       }
-      const derivedFrom = this.derivationsForChild(row.id).map((edge) => edge.parent_id);
-      const expectedPayload = beliefPayloadHash({
-        scopeId: row.scope_id,
-        kind: row.kind,
-        claimKey: row.claim_key,
-        content: row.content,
-        derivedFrom,
-        ...(row.valid_at !== null ? { validAt: row.valid_at } : {}),
-        ...(row.invalid_at !== null ? { invalidAt: row.invalid_at } : {}),
-        ...(row.builder_model ? { builderModel: row.builder_model } : {}),
-        ...(row.builder_endpoint ? { builderEndpoint: row.builder_endpoint } : {}),
-      });
-      if (row.payload_hash !== expectedPayload) {
+      const edges = this.derivationsForChild(row.id);
+      // Only edges present when the row was signed belong to the payload hash
+      // preimage. Idempotent corroboration/paraphrase replays attach support
+      // edges afterwards (`attached_after_sign = 1`); hashing those made every
+      // enriched belief report a `payload_hash mismatch`.
+      const attachedEdges = edges.filter((edge) => Number(edge.attached_after_sign ?? 0) === 1);
+      const signedEdges = edges.filter((edge) => Number(edge.attached_after_sign ?? 0) === 0);
+      /**
+       * Every `attached_after_sign = 1` edge must be backed by a signed replay:
+       * an `idempotent: true` belief.assert entry whose `attachedParentIds`
+       * names that exact parent, or (on a replica) a signed `sync.import`
+       * entry carrying the imported edge. A DB-injected forged edge therefore
+       * still fails the chain.
+       */
+      let attachedEdgesValid = true;
+      if (attachedEdges.length > 0) {
+        const replay = idempotentAudits.get(row.id);
+        if (replay) {
+          attachedEdgesValid = replay.hasAttachedParentIds
+            ? attachedEdges.every((edge) => replay.attachedParentIds.has(edge.parent_id))
+            : attachedEdges.length <= replay.replays;
+        } else {
+          const syncedParents = syncAttachedByBelief.get(row.id);
+          if (syncedParents) {
+            attachedEdgesValid = attachedEdges.every((edge) => syncedParents.has(edge.parent_id));
+          } else if (syncImportedBeliefIds.has(row.id)) {
+            // The sync entry names the belief but no attached derivation: any
+            // attached edge is unbacked.
+            attachedEdgesValid = false;
+          } else if (
+            legacySyncScopes.has(row.scope_id) &&
+            !locallyAssertedBeliefIds.has(row.id)
+          ) {
+            // Replica written before the attached-edge binding existed: the
+            // signed `sync.import` entry is the belief's only provenance.
+            attachedEdgesValid = true;
+          } else {
+            attachedEdgesValid = false;
+          }
+        }
+      }
+      const hashFor = (parentIds: readonly string[], invalidAt: number | undefined): string =>
+        beliefPayloadHash({
+          scopeId: row.scope_id,
+          kind: row.kind,
+          claimKey: row.claim_key,
+          content: row.content,
+          derivedFrom: [...parentIds],
+          ...(row.valid_at !== null ? { validAt: row.valid_at } : {}),
+          ...(invalidAt !== undefined ? { invalidAt } : {}),
+          ...(row.builder_model ? { builderModel: row.builder_model } : {}),
+          ...(row.builder_endpoint ? { builderEndpoint: row.builder_endpoint } : {}),
+        });
+
+      // The signed temporal boundary lives in `signed_invalid_at*`; a later
+      // `supersede` mutates `invalid_at` as an edit marker. The two may only
+      // differ when the row is genuinely superseded AND that supersession is
+      // backed by a signed `belief.retract` (or, on a replica, the signed
+      // `sync.import` that carried it). A live row must match its signed
+      // `invalid_at` exactly, so `UPDATE beliefs SET invalid_at = …` fails.
+      const isSuperseded = row.standing === "superseded" && row.superseded_by !== null;
+      const syncedBelief =
+        syncImportedBeliefIds.has(row.id) ||
+        (legacySyncScopes.has(row.scope_id) && !locallyAssertedBeliefIds.has(row.id));
+      const hasSupersedeBacking =
+        supersededRetractIds.has(row.id) ||
+        (isSuperseded && syncedBelief && syncImportedScopes.has(row.scope_id));
+      const invalidAtCandidates: Array<number | undefined> = [];
+      let invalidAtLiveMismatch = false;
+      if (Number(row.signed_invalid_at_set ?? 0) === 1) {
+        const signedInvalidAt = row.signed_invalid_at ?? undefined;
+        if (!isSuperseded || !hasSupersedeBacking) {
+          const liveInvalidAt = row.invalid_at ?? undefined;
+          if ((liveInvalidAt ?? null) !== (signedInvalidAt ?? null)) {
+            invalidAtLiveMismatch = true;
+          }
+        }
+        invalidAtCandidates.push(signedInvalidAt);
+      } else if (isSuperseded && hasSupersedeBacking) {
+        // Pre-migration superseded row: the signed preimage carried the
+        // pre-supersede boundary (usually no `invalidAt` at all).
+        if (row.invalid_at !== null) invalidAtCandidates.push(row.invalid_at);
+        invalidAtCandidates.push(undefined);
+      } else {
+        invalidAtCandidates.push(row.invalid_at ?? undefined);
+      }
+      const signedDerivedFrom = signedEdges.map((edge) => edge.parent_id);
+      let matches =
+        attachedEdgesValid &&
+        !invalidAtLiveMismatch &&
+        invalidAtCandidates.some(
+          (invalidAt) => row.payload_hash === hashFor(signedDerivedFrom, invalidAt),
+        );
+
+      // Pre-migration B-1 corroboration: the added support edges were not
+      // marked yet, so every edge still reports `attached_after_sign = 0`.
+      // Reconstruct the signed subset (earliest `created_at`, then insertion
+      // prefix) and accept it ONLY when the hash and signature agree.
+      if (
+        !matches &&
+        attachedEdgesValid &&
+        !invalidAtLiveMismatch &&
+        signedEdges.length >= 2 &&
+        idempotentAudits.get(row.id)?.hasLegacyReplay === true
+      ) {
+        const legacyEdges = [...signedEdges].sort(
+          (left, right) =>
+            left.created_at - right.created_at ||
+            Number(left.rowid ?? 0) - Number(right.rowid ?? 0),
+        );
+        const candidateSets: string[][] = [];
+        const earliest = legacyEdges
+          .filter((edge) => edge.created_at === row.recorded_at)
+          .map((edge) => edge.parent_id);
+        if (earliest.length > 0) candidateSets.push(earliest);
+        const insertionOrdered = [...legacyEdges].sort(
+          (left, right) => Number(left.rowid ?? 0) - Number(right.rowid ?? 0),
+        );
+        for (let count = 1; count < insertionOrdered.length && count <= 16; count += 1) {
+          candidateSets.push(insertionOrdered.slice(0, count).map((edge) => edge.parent_id));
+        }
+        matches = candidateSets.some(
+          (parents) =>
+            invalidAtCandidates.some((invalidAt) => row.payload_hash === hashFor(parents, invalidAt)) &&
+            verifySignature(row.payload_hash, row.signature, principal.publicKeyPem),
+        );
+      }
+      if (!matches) {
         failures.push(`belief ${row.id}: payload_hash mismatch`);
       }
       if (!verifySignature(row.payload_hash, row.signature, principal.publicKeyPem)) {
@@ -22773,7 +23472,18 @@ export class CortexEngine {
         edgeStrength: row.edge_strength,
         scopeId: row.scope_id,
         createdAt: row.created_at,
+        // Replica parity: an attached support edge must stay attached, and a
+        // signed creation edge must stay signed, across export → import.
+        ...(Number(row.attached_after_sign ?? 0) === 1 ? { attachedAfterSign: true } : {}),
       }));
+    const signedTemporalBoundaries = this.writeGateway
+      .all<{ id: string; signed_invalid_at: number | null }>(
+        `SELECT id, signed_invalid_at FROM beliefs
+         WHERE scope_id = ? AND seq > ? AND signed_invalid_at_set = 1
+         ORDER BY seq`,
+        [scope.id, sinceSeq],
+      )
+      .map((row) => ({ beliefId: row.id, invalidAt: row.signed_invalid_at }));
     const entities = this.writeGateway
       .all<{
         id: string;
@@ -22829,6 +23539,7 @@ export class CortexEngine {
       entityLinks,
       relations,
       tombstones,
+      ...(signedTemporalBoundaries.length > 0 ? { signedTemporalBoundaries } : {}),
     };
     if (signer) {
       bundle.signature = signPayload(canonicalize(bundle), signer.privateKeyPem);
@@ -22871,6 +23582,11 @@ export class CortexEngine {
       skipped: 0,
       signatureValid,
     };
+    const signedBoundaries = new Map(
+      (bundle.signedTemporalBoundaries ?? []).map((entry) => [entry.beliefId, entry.invalidAt]),
+    );
+    const importedBeliefIds: string[] = [];
+    const importedAttachedDerivations: Array<{ childId: string; parentId: string }> = [];
     let maxSeq = 0;
     for (const tombstone of bundle.tombstones) {
       if (this.writeGateway.upsertImportedTombstone({ ...tombstone, scopeId: scope.id })) {
@@ -22971,6 +23687,11 @@ export class CortexEngine {
         seq,
       };
       this.writeGateway.insertEvidence(imported, content, !record.cryptoShred);
+      // Archived is a support-only state: no lexical row and no dense vector,
+      // exactly like `archiveEvidence()`. The row stays a valid citation anchor.
+      if ((record.status as string) === "archived") {
+        this.writeGateway.deleteEvidenceFts(record.id);
+      }
       if (encrypted && keyId) {
         this.writeGateway.run(
           `INSERT INTO encryption_keys
@@ -22988,7 +23709,9 @@ export class CortexEngine {
           ],
         );
       }
-      await this.storeVector("evidence", record.id, scope.id, content, record.media);
+      if ((record.status as string) !== "archived") {
+        await this.storeVector("evidence", record.id, scope.id, content, record.media);
+      }
       this.writeGateway.insertAutoEntityLinks(
         scope.id,
         record.id,
@@ -23028,9 +23751,26 @@ export class CortexEngine {
       // into a fresh engine stays lexically recallable without a dense vector —
       // the same FTS-only contract the assert path enforces.
       this.writeGateway.insertBelief(imported);
+      const signedInvalidAt = signedBoundaries.get(record.id);
+      if (signedBoundaries.has(record.id)) {
+        this.writeGateway.run(
+          "UPDATE beliefs SET signed_invalid_at = ?, signed_invalid_at_set = 1 WHERE id = ?",
+          [signedInvalidAt ?? null, record.id],
+        );
+      } else if (record.standing === "superseded") {
+        // Pre-D1 bundle (or a bundle without this belief's boundary): the
+        // exporter mutated `invalid_at` without carrying the signed
+        // pre-supersede value. Clear the insert-time stamp so verification
+        // can fall back to the signed `undefined` boundary.
+        this.writeGateway.run(
+          "UPDATE beliefs SET signed_invalid_at = NULL, signed_invalid_at_set = 0 WHERE id = ?",
+          [record.id],
+        );
+      }
       if (imported.kind !== "task") {
         await this.storeVector("belief", record.id, scope.id, record.content);
       }
+      importedBeliefIds.push(record.id);
       result.beliefsImported += 1;
       maxSeq = Math.max(maxSeq, seq);
     }
@@ -23044,6 +23784,9 @@ export class CortexEngine {
           : Boolean(this.getBeliefRow(edge.parentId));
       if (!parentExists) continue;
       this.writeGateway.insertDerivation({ ...edge, scopeId: scope.id });
+      if (edge.attachedAfterSign === true) {
+        importedAttachedDerivations.push({ childId: edge.childId, parentId: edge.parentId });
+      }
       result.derivationsImported += 1;
     }
 
@@ -23076,6 +23819,13 @@ export class CortexEngine {
       (bundle.exportedBy ? this.writeGateway.getPrincipal(bundle.exportedBy) : undefined) ??
       this.writeGateway.listPrincipals()[0];
     if (auditSigner) {
+      const importedBeliefIdsSorted = [...new Set(importedBeliefIds)].sort();
+      const attachedDerivations = [...importedAttachedDerivations]
+        .sort(
+          (left, right) =>
+            left.childId.localeCompare(right.childId) ||
+            left.parentId.localeCompare(right.parentId),
+        );
       this.writeGateway.appendAudit(auditSigner, {
         scopeId: scope.id,
         entryType: "sync.import",
@@ -23086,8 +23836,18 @@ export class CortexEngine {
             beliefs: result.beliefsImported,
             tombstones: result.tombstonesImported,
             skipped: result.skipped,
+            importedBeliefIds: importedBeliefIdsSorted,
+            attachedDerivations,
           }),
         ),
+        metadata: {
+          evidence: result.evidenceImported,
+          beliefs: result.beliefsImported,
+          tombstones: result.tombstonesImported,
+          skipped: result.skipped,
+          importedBeliefIds: importedBeliefIdsSorted,
+          attachedDerivations,
+        },
       });
     }
     this.writeGateway.setReplicaHead(scope.id, maxSeq, this.nowFn());
