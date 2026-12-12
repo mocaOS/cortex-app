@@ -1456,7 +1456,10 @@ export class EnrichmentStore {
       // `content IS NOT NULL` silently dropped every shredded chunk from the
       // enrichment queue.
       conditions.push(
-        "COALESCE(LENGTH(e.content), CAST(json_extract(e.metadata_json, '$.contentBytes') AS INTEGER), 0) >= ?",
+        `COALESCE(LENGTH(e.content),
+           CASE WHEN json_valid(e.metadata_json)
+             THEN CAST(json_extract(e.metadata_json, '$.contentBytes') AS INTEGER)
+             ELSE 0 END, 0) >= ?`,
       );
       params.push(options.minChars);
     }

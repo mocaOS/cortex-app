@@ -1121,6 +1121,19 @@ export class WriteGateway {
     return this.findTombstone(scopeId, normalizeValueKey(value));
   }
 
+  /**
+   * Finds a tombstone that explicitly targets one record id. `forget()`
+   * writes `target_id` alongside the value key, so an archived row must check
+   * both before it is ever reactivated (OB-09).
+   */
+  tombstoneForTarget(scopeId: string, targetId: string): TombstoneRecord | undefined {
+    const row = this.get<{ value_hash: string }>(
+      "SELECT value_hash FROM tombstones WHERE scope_id = ? AND target_id = ? ORDER BY seq DESC LIMIT 1",
+      [scopeId, targetId],
+    );
+    return row ? this.findTombstone(scopeId, row.value_hash) : undefined;
+  }
+
   listTombstones(scopeId: string): TombstoneRecord[] {
     return this.all<{
       id: string;

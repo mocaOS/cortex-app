@@ -895,6 +895,8 @@ export interface UnarchiveEvidenceResult {
   scopeId: string;
   restored: number;
   evidenceIds: string[];
+  /** Archived ids skipped because their value (or target) is tombstoned. */
+  skippedTombstoned: string[];
   auditHash: string;
 }
 
@@ -993,6 +995,12 @@ export interface SyncBundle {
   entityLinks: EntityLink[];
   relations: RelationEdge[];
   tombstones: TombstoneRecord[];
+  /**
+   * The exact temporal boundary each exported belief was signed with. A
+   * replica has no original `belief.assert` entry, so carrying the signed
+   * `invalidAt` is what keeps `verifyAuditChain()` exact after a supersede.
+   */
+  signedTemporalBoundaries?: Array<{ beliefId: string; invalidAt: number | null }>;
   signature?: string;
 }
 

@@ -48,6 +48,7 @@ import type { CortexEngine } from "./engine.ts";
 import { importEvidenceId } from "./importers.ts";
 import {
   CortexError,
+  isEvidenceStatusAlive,
   type BeliefRecord,
   type EvidenceRecord,
   type IntegrityLevel,
@@ -1175,7 +1176,7 @@ export async function importOpenClawWikiDirectory(
   // ---- execute: quote-verified beliefs ----
   for (const page of pages) {
     const evidence = engine.getEvidence(page.evidenceId);
-    if (!evidence || evidence.status !== "active") continue;
+    if (!evidence || !isEvidenceStatusAlive(evidence.status)) continue;
     for (const claim of page.claims) {
       if (claim.retracted || claim.blockedByRetraction || claim.quote === undefined) continue;
       if (!claim.pageEvidenceUsable) continue;
@@ -1243,10 +1244,10 @@ function findVerbatimQuote(claim: WikiClaim, pageBody: string): string | undefin
  */
 function pageEvidenceUsable(engine: CortexEngine, page: WikiPagePlan): boolean {
   if (page.evidenceBlocked) {
-    return engine.getEvidence(page.evidenceId)?.status === "active";
+    return isEvidenceStatusAlive(engine.getEvidence(page.evidenceId)?.status ?? "");
   }
   if (page.evidenceExists) {
-    return engine.getEvidence(page.evidenceId)?.status === "active";
+    return isEvidenceStatusAlive(engine.getEvidence(page.evidenceId)?.status ?? "");
   }
   return true;
 }

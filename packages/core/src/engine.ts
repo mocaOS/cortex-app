@@ -6466,6 +6466,25 @@ export class CortexEngine {
     const quotes = (input.quotes ?? [])
       .map((quote) => quote.trim())
       .filter((quote) => quote.length > 0);
+    /**
+     * Every support parent this replay attaches, sorted and deduplicated.
+     *
+     * The list is stored in the audit metadata AND folded into the signed
+     * `payloadHash`, so `verifyAuditChain()` can bind each
+     * `attached_after_sign = 1` edge to a signed replay and a DB-injected
+     * forged edge can never ride along as "idempotent support".
+     */
+    const attachedParentIds = [...new Set(parents.map((parent) => parent.id))].sort();
+    const idempotentAuditPayloadHash =
+      attachedParentIds.length > 0
+        ? sha256Hex(
+            canonicalize({
+              idempotent: true,
+              beliefPayloadHash: target.payloadHash,
+              attachedParentIds,
+            }),
+          )
+        : target.payloadHash;
     this.writeGateway.transaction(() => {
       for (const parent of parents) {
         this.writeGateway.insertDerivation({
@@ -6516,8 +6535,8 @@ export class CortexEngine {
         scopeId: scope.id,
         entryType: "belief.assert",
         targetId: target.id,
-        payloadHash: target.payloadHash,
-        metadata: { operation, claimKey, idempotent: true },
+        payloadHash: idempotentAuditPayloadHash,
+        metadata: { operation, claimKey, idempotent: true, attachedParentIds },
       });
       this.recordWatchEvents(scope.id, content, "belief.asserted", target.id, target.seq, now);
     });
@@ -6912,7 +6931,7 @@ export class CortexEngine {
          AND source_uri >= ? AND source_uri < ?
        ORDER BY seq ASC
        LIMIT ?`,
-      [scopeId, requiredStatus, prefix, `${prefix}\uffff`, limit],
+      [scopeId, requiredStatus, prefix, `${prefix}${String.fromCodePoint(0x10FFFF)}`, limit],
     );
     return { scopeId, ids: rows.map((row) => row.id) };
   }
@@ -6991,6 +7010,7 @@ export class CortexEngine {
       scopeId: scope.id,
       restored: 0,
       evidenceIds: [],
+      skippedTombstoned: [],
       auditHash: "",
     };
     if (ids.length === 0) return result;
@@ -7003,6 +7023,25 @@ export class CortexEngine {
         const row = this.getEvidenceRow(evidenceId);
         if (!row) continue;
         const decoded = this.evidenceFromRow(row);
+        // OB-09: never resurrect a tombstoned value (or target). A prefix
+        // restore skips and reports it; a single-id restore fails closed.
+        const valueTombstone =
+          decoded.content !== null
+            ? this.writeGateway.findTombstone(scope.id, normalizeValueKey(decoded.content))
+            : undefined;
+        const targetTombstone = this.writeGateway.tombstoneForTarget(scope.id, evidenceId);
+        const tombstone = valueTombstone ?? targetTombstone;
+        if (tombstone) {
+          if (input.evidenceId !== undefined) {
+            throw new CortexError(
+              "tombstone_blocked",
+              `evidence ${evidenceId} is value-tombstoned; unarchive refused`,
+              { tombstoneId: tombstone.id, evidenceId, reason: tombstone.reason },
+            );
+          }
+          result.skippedTombstoned.push(evidenceId);
+          continue;
+        }
         decodedRows.push({
           id: evidenceId,
           content: decoded.content,
@@ -7295,6 +7334,7 @@ export class CortexEngine {
     this.invalidateScopeDictionary(scope.id);
     const now = this.nowFn();
     const tombstoneIdsByEvidence = new Map<string, string[]>();
+    const targetByEvidence = new Map(targets.map((row) => [row.id, row]));
 
     const auditHash = this.writeGateway.transaction(() => {
       // One expansion for the whole batch — the old per-row loop paid a full
@@ -7433,6 +7473,8 @@ export class CortexEngine {
             retractedEvidence: 1,
             retractedBeliefs: result.retractedBeliefIds.length,
             tombstones: (tombstoneIdsByEvidence.get(evidenceId) ?? []).length,
+            cryptoShredded:
+              input.cryptoShred ?? targetByEvidence.get(evidenceId)?.crypto_shred === 1,
             batch: true,
           },
         });
@@ -7514,7 +7556,7 @@ export class CortexEngine {
     const auditHash = this.writeGateway.transaction(() => {
       // Retract the replaced row exactly like `forget()` — but WITHOUT a value
       // tombstone: supersession marks an edit, it does not ban the value.
-      if (targetEvidence.status === "active") {
+      if (isEvidenceStatusAlive(targetEvidence.status)) {
         this.writeGateway.setEvidenceRetracted(targetEvidence.id, now);
         this.writeGateway.deleteEvidenceFts(targetEvidence.id);
         this.writeGateway.deleteVector(targetEvidence.id);
@@ -22256,7 +22298,7 @@ export class CortexEngine {
     scopeId: string,
     sourcePrefix: string,
     signer: PrincipalKeypair,
-    options: { reason?: string; limit?: number } = {},
+    options: { reason?: string; limit?: number; cryptoShred?: boolean } = {},
   ): ForgetBySourceResult {
     const scope = this.requireScope(scopeId);
     this.requirePrincipal(signer);
@@ -22264,17 +22306,18 @@ export class CortexEngine {
       throw new CortexError("invalid_request", "sourcePrefix is required");
     }
     const limit = Math.max(1, Math.min(options.limit ?? 10_000, 50_000));
-    // A range predicate (`prefix <= source_uri < prefix + U+FFFF`) is exactly
+    // A range predicate (`prefix <= source_uri < prefix + U+10FFFF`) is exactly
     // the old `substr(source_uri, 1, length) = prefix` match, but can seek the
     // (scope_id, source_uri, content_hash) index instead of scanning every
-    // evidence row of the scope.
+    // evidence row of the scope. U+10FFFF is the highest Unicode code point,
+    // so non-BMP suffixes (emoji paths) sort below the bound.
     const rows = this.writeGateway.all<{ id: string }>(
       `SELECT id FROM evidence
        WHERE scope_id = ? AND status = 'active' AND source_uri IS NOT NULL
          AND source_uri >= ? AND source_uri < ?
        ORDER BY recorded_at ASC, seq ASC
        LIMIT ?`,
-      [scope.id, sourcePrefix, `${sourcePrefix}\uffff`, limit],
+      [scope.id, sourcePrefix, `${sourcePrefix}${String.fromCodePoint(0x10FFFF)}`, limit],
     );
     const evidenceIds = rows.map((row) => row.id);
     let failed = 0;
@@ -22285,7 +22328,7 @@ export class CortexEngine {
             scopeId: scope.id,
             evidenceIds,
             reason: options.reason ?? `forget by source prefix ${sourcePrefix}`,
-            cryptoShred: false,
+            cryptoShred: options.cryptoShred ?? false,
           },
           signer,
         );
@@ -22728,21 +22771,127 @@ export class CortexEngine {
     let previousHash = ZERO_HASH;
     let headHash = ZERO_HASH;
     let auditEntries = 0;
+    const beliefRows = this.writeGateway.all<BeliefRow>("SELECT * FROM beliefs ORDER BY seq");
+    const beliefRowsById = new Map(beliefRows.map((row) => [row.id, row]));
     /**
-     * Beliefs that carry an `idempotent: true` re-assertion entry. Only these
-     * can be a pre-migration B-1 corroboration target, so the legacy
-     * compatibility path is gated on this set instead of scanning the log per
-     * belief row.
+     * Signed replay evidence per re-asserted belief: how many `idempotent: true`
+     * `belief.assert` entries exist, and (for entries written since the
+     * `attachedParentIds` binding) exactly which derivation parents each replay
+     * attached.
      */
-    const idempotentBeliefIds = new Set<string>();
+    const idempotentAudits = new Map<
+      string,
+      { replays: number; attachedParentIds: Set<string>; hasAttachedParentIds: boolean }
+    >();
+    /** Beliefs whose original `belief.assert` entry exists on this replica. */
+    const locallyAssertedBeliefIds = new Set<string>();
+    /** Supersede provenance: a signed `belief.retract` reason=superseded. */
+    const supersededRetractIds = new Set<string>();
+    /**
+     * Replica sync provenance. A belief imported through a signed `sync.import`
+     * carries neither the original `belief.assert` nor the original
+     * `belief.retract`; the signed sync entry is its local provenance.
+     */
+    const syncImportedBeliefIds = new Set<string>();
+    const syncAttachedByBelief = new Map<string, Set<string>>();
+    const syncImportedScopes = new Set<string>();
+    /** Scopes whose `sync.import` entries predate the attached-edge binding. */
+    const legacySyncScopes = new Set<string>();
     for (const entry of this.writeGateway.auditEntries()) {
       auditEntries += 1;
+      const metadata = entry.metadata ?? {};
+      if (entry.entryType === "belief.assert" && entry.targetId !== undefined) {
+        locallyAssertedBeliefIds.add(entry.targetId);
+        if (metadata.idempotent === true) {
+          const info = idempotentAudits.get(entry.targetId) ?? {
+            replays: 0,
+            attachedParentIds: new Set<string>(),
+            hasAttachedParentIds: false,
+          };
+          info.replays += 1;
+          if (Array.isArray(metadata.attachedParentIds)) {
+            info.hasAttachedParentIds = true;
+            for (const parentId of metadata.attachedParentIds) {
+              if (typeof parentId === "string") info.attachedParentIds.add(parentId);
+            }
+          }
+          idempotentAudits.set(entry.targetId, info);
+        }
+      }
+      if (
+        entry.entryType === "belief.retract" &&
+        entry.targetId !== undefined &&
+        metadata.reason === "superseded"
+      ) {
+        supersededRetractIds.add(entry.targetId);
+      }
+      if (entry.entryType === "sync.import") {
+        syncImportedScopes.add(entry.scopeId);
+        let hasBinding = false;
+        if (Array.isArray(metadata.importedBeliefIds)) {
+          hasBinding = true;
+          for (const beliefId of metadata.importedBeliefIds) {
+            if (typeof beliefId === "string") syncImportedBeliefIds.add(beliefId);
+          }
+        }
+        if (Array.isArray(metadata.attachedDerivations)) {
+          hasBinding = true;
+          for (const edge of metadata.attachedDerivations) {
+            if (!edge || typeof edge !== "object") continue;
+            const childId = (edge as { childId?: unknown }).childId;
+            const parentId = (edge as { parentId?: unknown }).parentId;
+            if (typeof childId !== "string" || typeof parentId !== "string") continue;
+            let parents = syncAttachedByBelief.get(childId);
+            if (!parents) {
+              parents = new Set<string>();
+              syncAttachedByBelief.set(childId, parents);
+            }
+            parents.add(parentId);
+          }
+        }
+        if (!hasBinding) legacySyncScopes.add(entry.scopeId);
+        // Cryptographically bind the imported id sets: the entry payload hash
+        // covers them, so a metadata-only tamper is detectable.
+        if (hasBinding) {
+          const expectedSyncPayload = sha256Hex(
+            canonicalize({
+              evidence: metadata.evidence ?? null,
+              beliefs: metadata.beliefs ?? null,
+              tombstones: metadata.tombstones ?? null,
+              skipped: metadata.skipped ?? null,
+              importedBeliefIds: metadata.importedBeliefIds ?? [],
+              attachedDerivations: metadata.attachedDerivations ?? [],
+            }),
+          );
+          if (entry.payloadHash !== expectedSyncPayload) {
+            failures.push(`audit ${entry.seq}: payload_hash mismatch`);
+          }
+        }
+      }
       if (
         entry.entryType === "belief.assert" &&
         entry.targetId !== undefined &&
-        entry.metadata?.idempotent === true
+        metadata.idempotent === true &&
+        Array.isArray(metadata.attachedParentIds)
       ) {
-        idempotentBeliefIds.add(entry.targetId);
+        const row = beliefRowsById.get(entry.targetId);
+        if (row) {
+          const attachedParentIds = [...new Set(
+            metadata.attachedParentIds.filter(
+              (parentId): parentId is string => typeof parentId === "string",
+            ),
+          )].sort();
+          const expectedReplayPayload = sha256Hex(
+            canonicalize({
+              idempotent: true,
+              beliefPayloadHash: row.payload_hash,
+              attachedParentIds,
+            }),
+          );
+          if (entry.payloadHash !== expectedReplayPayload) {
+            failures.push(`audit ${entry.seq}: payload_hash mismatch`);
+          }
+        }
       }
       const principal = this.writeGateway.getPrincipal(entry.signedBy);
       const body = {
@@ -22786,7 +22935,7 @@ export class CortexEngine {
     }
 
     let beliefChecked = 0;
-    for (const row of this.writeGateway.all<BeliefRow>("SELECT * FROM beliefs ORDER BY seq")) {
+    for (const row of beliefRows) {
       beliefChecked += 1;
       const principal = this.writeGateway.getPrincipal(row.author_principal_id);
       if (!principal) {
@@ -22798,7 +22947,42 @@ export class CortexEngine {
       // preimage. Idempotent corroboration/paraphrase replays attach support
       // edges afterwards (`attached_after_sign = 1`); hashing those made every
       // enriched belief report a `payload_hash mismatch`.
+      const attachedEdges = edges.filter((edge) => Number(edge.attached_after_sign ?? 0) === 1);
       const signedEdges = edges.filter((edge) => Number(edge.attached_after_sign ?? 0) === 0);
+      /**
+       * Every `attached_after_sign = 1` edge must be backed by a signed replay:
+       * an `idempotent: true` belief.assert entry whose `attachedParentIds`
+       * names that exact parent, or (on a replica) a signed `sync.import`
+       * entry carrying the imported edge. A DB-injected forged edge therefore
+       * still fails the chain.
+       */
+      let attachedEdgesValid = true;
+      if (attachedEdges.length > 0) {
+        const replay = idempotentAudits.get(row.id);
+        if (replay) {
+          attachedEdgesValid = replay.hasAttachedParentIds
+            ? attachedEdges.every((edge) => replay.attachedParentIds.has(edge.parent_id))
+            : attachedEdges.length <= replay.replays;
+        } else {
+          const syncedParents = syncAttachedByBelief.get(row.id);
+          if (syncedParents) {
+            attachedEdgesValid = attachedEdges.every((edge) => syncedParents.has(edge.parent_id));
+          } else if (syncImportedBeliefIds.has(row.id)) {
+            // The sync entry names the belief but no attached derivation: any
+            // attached edge is unbacked.
+            attachedEdgesValid = false;
+          } else if (
+            legacySyncScopes.has(row.scope_id) &&
+            !locallyAssertedBeliefIds.has(row.id)
+          ) {
+            // Replica written before the attached-edge binding existed: the
+            // signed `sync.import` entry is the belief's only provenance.
+            attachedEdgesValid = true;
+          } else {
+            attachedEdgesValid = false;
+          }
+        }
+      }
       const hashFor = (parentIds: readonly string[], invalidAt: number | undefined): string =>
         beliefPayloadHash({
           scopeId: row.scope_id,
@@ -22813,33 +22997,56 @@ export class CortexEngine {
         });
 
       // The signed temporal boundary lives in `signed_invalid_at*`; a later
-      // `supersede` mutates `invalid_at` as an edit marker. Rows written before
-      // that column existed (`signed_invalid_at_set = 0`) fall back to the
-      // current `invalid_at`, plus the pre-migration superseded case where the
-      // signed preimage carried no `invalidAt` at all.
+      // `supersede` mutates `invalid_at` as an edit marker. The two may only
+      // differ when the row is genuinely superseded AND that supersession is
+      // backed by a signed `belief.retract` (or, on a replica, the signed
+      // `sync.import` that carried it). A live row must match its signed
+      // `invalid_at` exactly, so `UPDATE beliefs SET invalid_at = …` fails.
+      const isSuperseded = row.standing === "superseded" && row.superseded_by !== null;
+      const syncedBelief =
+        syncImportedBeliefIds.has(row.id) ||
+        (legacySyncScopes.has(row.scope_id) && !locallyAssertedBeliefIds.has(row.id));
+      const hasSupersedeBacking =
+        supersededRetractIds.has(row.id) ||
+        (isSuperseded && syncedBelief && syncImportedScopes.has(row.scope_id));
       const invalidAtCandidates: Array<number | undefined> = [];
+      let invalidAtLiveMismatch = false;
       if (Number(row.signed_invalid_at_set ?? 0) === 1) {
-        invalidAtCandidates.push(row.signed_invalid_at ?? undefined);
-      } else {
-        if (row.invalid_at !== null) invalidAtCandidates.push(row.invalid_at);
-        else invalidAtCandidates.push(undefined);
-        if (
-          (row.standing === "superseded" || row.superseded_by !== null) &&
-          row.invalid_at !== null
-        ) {
-          invalidAtCandidates.push(undefined);
+        const signedInvalidAt = row.signed_invalid_at ?? undefined;
+        if (!isSuperseded || !hasSupersedeBacking) {
+          const liveInvalidAt = row.invalid_at ?? undefined;
+          if ((liveInvalidAt ?? null) !== (signedInvalidAt ?? null)) {
+            invalidAtLiveMismatch = true;
+          }
         }
+        invalidAtCandidates.push(signedInvalidAt);
+      } else if (isSuperseded && hasSupersedeBacking) {
+        // Pre-migration superseded row: the signed preimage carried the
+        // pre-supersede boundary (usually no `invalidAt` at all).
+        if (row.invalid_at !== null) invalidAtCandidates.push(row.invalid_at);
+        invalidAtCandidates.push(undefined);
+      } else {
+        invalidAtCandidates.push(row.invalid_at ?? undefined);
       }
       const signedDerivedFrom = signedEdges.map((edge) => edge.parent_id);
-      let matches = invalidAtCandidates.some(
-        (invalidAt) => row.payload_hash === hashFor(signedDerivedFrom, invalidAt),
-      );
+      let matches =
+        attachedEdgesValid &&
+        !invalidAtLiveMismatch &&
+        invalidAtCandidates.some(
+          (invalidAt) => row.payload_hash === hashFor(signedDerivedFrom, invalidAt),
+        );
 
       // Pre-migration B-1 corroboration: the added support edges were not
       // marked yet, so every edge still reports `attached_after_sign = 0`.
       // Reconstruct the signed subset (earliest `created_at`, then insertion
       // prefix) and accept it ONLY when the hash and signature agree.
-      if (!matches && signedEdges.length >= 2 && idempotentBeliefIds.has(row.id)) {
+      if (
+        !matches &&
+        attachedEdgesValid &&
+        !invalidAtLiveMismatch &&
+        signedEdges.length >= 2 &&
+        idempotentAudits.has(row.id)
+      ) {
         const legacyEdges = [...signedEdges].sort(
           (left, right) =>
             left.created_at - right.created_at ||
@@ -23253,7 +23460,18 @@ export class CortexEngine {
         edgeStrength: row.edge_strength,
         scopeId: row.scope_id,
         createdAt: row.created_at,
+        // Replica parity: an attached support edge must stay attached, and a
+        // signed creation edge must stay signed, across export → import.
+        ...(Number(row.attached_after_sign ?? 0) === 1 ? { attachedAfterSign: true } : {}),
       }));
+    const signedTemporalBoundaries = this.writeGateway
+      .all<{ id: string; signed_invalid_at: number | null }>(
+        `SELECT id, signed_invalid_at FROM beliefs
+         WHERE scope_id = ? AND seq > ? AND signed_invalid_at_set = 1
+         ORDER BY seq`,
+        [scope.id, sinceSeq],
+      )
+      .map((row) => ({ beliefId: row.id, invalidAt: row.signed_invalid_at }));
     const entities = this.writeGateway
       .all<{
         id: string;
@@ -23309,6 +23527,7 @@ export class CortexEngine {
       entityLinks,
       relations,
       tombstones,
+      ...(signedTemporalBoundaries.length > 0 ? { signedTemporalBoundaries } : {}),
     };
     if (signer) {
       bundle.signature = signPayload(canonicalize(bundle), signer.privateKeyPem);
@@ -23351,6 +23570,11 @@ export class CortexEngine {
       skipped: 0,
       signatureValid,
     };
+    const signedBoundaries = new Map(
+      (bundle.signedTemporalBoundaries ?? []).map((entry) => [entry.beliefId, entry.invalidAt]),
+    );
+    const importedBeliefIds: string[] = [];
+    const importedAttachedDerivations: Array<{ childId: string; parentId: string }> = [];
     let maxSeq = 0;
     for (const tombstone of bundle.tombstones) {
       if (this.writeGateway.upsertImportedTombstone({ ...tombstone, scopeId: scope.id })) {
@@ -23451,6 +23675,11 @@ export class CortexEngine {
         seq,
       };
       this.writeGateway.insertEvidence(imported, content, !record.cryptoShred);
+      // Archived is a support-only state: no lexical row and no dense vector,
+      // exactly like `archiveEvidence()`. The row stays a valid citation anchor.
+      if ((record.status as string) === "archived") {
+        this.writeGateway.deleteEvidenceFts(record.id);
+      }
       if (encrypted && keyId) {
         this.writeGateway.run(
           `INSERT INTO encryption_keys
@@ -23468,7 +23697,9 @@ export class CortexEngine {
           ],
         );
       }
-      await this.storeVector("evidence", record.id, scope.id, content, record.media);
+      if ((record.status as string) !== "archived") {
+        await this.storeVector("evidence", record.id, scope.id, content, record.media);
+      }
       this.writeGateway.insertAutoEntityLinks(
         scope.id,
         record.id,
@@ -23508,9 +23739,17 @@ export class CortexEngine {
       // into a fresh engine stays lexically recallable without a dense vector —
       // the same FTS-only contract the assert path enforces.
       this.writeGateway.insertBelief(imported);
+      const signedInvalidAt = signedBoundaries.get(record.id);
+      if (signedBoundaries.has(record.id)) {
+        this.writeGateway.run(
+          "UPDATE beliefs SET signed_invalid_at = ?, signed_invalid_at_set = 1 WHERE id = ?",
+          [signedInvalidAt ?? null, record.id],
+        );
+      }
       if (imported.kind !== "task") {
         await this.storeVector("belief", record.id, scope.id, record.content);
       }
+      importedBeliefIds.push(record.id);
       result.beliefsImported += 1;
       maxSeq = Math.max(maxSeq, seq);
     }
@@ -23524,6 +23763,9 @@ export class CortexEngine {
           : Boolean(this.getBeliefRow(edge.parentId));
       if (!parentExists) continue;
       this.writeGateway.insertDerivation({ ...edge, scopeId: scope.id });
+      if (edge.attachedAfterSign === true) {
+        importedAttachedDerivations.push({ childId: edge.childId, parentId: edge.parentId });
+      }
       result.derivationsImported += 1;
     }
 
@@ -23556,6 +23798,13 @@ export class CortexEngine {
       (bundle.exportedBy ? this.writeGateway.getPrincipal(bundle.exportedBy) : undefined) ??
       this.writeGateway.listPrincipals()[0];
     if (auditSigner) {
+      const importedBeliefIdsSorted = [...new Set(importedBeliefIds)].sort();
+      const attachedDerivations = [...importedAttachedDerivations]
+        .sort(
+          (left, right) =>
+            left.childId.localeCompare(right.childId) ||
+            left.parentId.localeCompare(right.parentId),
+        );
       this.writeGateway.appendAudit(auditSigner, {
         scopeId: scope.id,
         entryType: "sync.import",
@@ -23566,8 +23815,18 @@ export class CortexEngine {
             beliefs: result.beliefsImported,
             tombstones: result.tombstonesImported,
             skipped: result.skipped,
+            importedBeliefIds: importedBeliefIdsSorted,
+            attachedDerivations,
           }),
         ),
+        metadata: {
+          evidence: result.evidenceImported,
+          beliefs: result.beliefsImported,
+          tombstones: result.tombstonesImported,
+          skipped: result.skipped,
+          importedBeliefIds: importedBeliefIdsSorted,
+          attachedDerivations,
+        },
       });
     }
     this.writeGateway.setReplicaHead(scope.id, maxSeq, this.nowFn());

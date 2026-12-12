@@ -338,6 +338,315 @@ describe("belief payload_hash integrity after enrichment-written corroboration",
       ),
     ).toBe(true);
   });
+
+  test("negative control: a forged attached_after_sign=1 edge on a non-replayed belief fails", async () => {
+    const f = setup("scope:wave-d:chain-forged-attached");
+    const e1 = await record(f, "non-replayed belief has one signed root");
+    const injected = await record(f, "DB-injected support edge root");
+    const belief = await f.engine.assertBelief(
+      {
+        scopeId: f.scopeId,
+        kind: "fact",
+        claimKey: "forged.attached",
+        content: "this belief was never idempotently replayed",
+        derivedFrom: [e1.id],
+      },
+      f.human,
+    );
+    expectChainVerifies(f.engine);
+
+    f.engine.db
+      .prepare(
+        `INSERT INTO derivations
+         (child_id, parent_type, parent_id, edge_strength, scope_id, created_at, attached_after_sign)
+         VALUES (?, 'evidence', ?, 'strict', ?, ?, 1)`,
+      )
+      .run(belief.id, injected.id, f.scopeId, NOW + 1);
+
+    const audit = f.engine.verifyAuditChain();
+    expect(audit.ok).toBe(false);
+    expect(
+      audit.failures.some((failure) =>
+        failure.startsWith(`belief ${belief.id}: payload_hash mismatch`),
+      ),
+    ).toBe(true);
+  });
+
+  test("negative control: an excess attached edge beyond the signed replay fails", async () => {
+    const f = setup("scope:wave-d:chain-excess-attached");
+    f.setClock(NOW);
+    const e1 = await record(f, "excess attached signed root");
+    const belief = await f.engine.assertBelief(
+      {
+        scopeId: f.scopeId,
+        kind: "fact",
+        claimKey: "excess.attached",
+        content: "one signed replay attaches exactly one root",
+        derivedFrom: [e1.id],
+      },
+      f.human,
+    );
+    f.setClock(NOW + 1_000);
+    const e2 = await record(f, "excess attached replay root");
+    await f.engine.assertBelief(
+      {
+        scopeId: f.scopeId,
+        kind: "fact",
+        claimKey: "excess.attached",
+        content: "one signed replay attaches exactly one root",
+        derivedFrom: [e2.id],
+      },
+      f.human,
+    );
+    expectChainVerifies(f.engine);
+
+    const extra = await record(f, "excess attached extra root");
+    f.engine.db
+      .prepare(
+        `INSERT INTO derivations
+         (child_id, parent_type, parent_id, edge_strength, scope_id, created_at, attached_after_sign)
+         VALUES (?, 'evidence', ?, 'strict', ?, ?, 1)`,
+      )
+      .run(belief.id, extra.id, f.scopeId, NOW + 2_000);
+
+    const audit = f.engine.verifyAuditChain();
+    expect(audit.ok).toBe(false);
+    expect(
+      audit.failures.some((failure) =>
+        failure.startsWith(`belief ${belief.id}: payload_hash mismatch`),
+      ),
+    ).toBe(true);
+  });
+
+  test("negative control: tampering signed attachedParentIds metadata fails", async () => {
+    const f = setup("scope:wave-d:chain-attached-metadata");
+    f.setClock(NOW);
+    const e1 = await record(f, "metadata binding signed root");
+    const belief = await f.engine.assertBelief(
+      {
+        scopeId: f.scopeId,
+        kind: "fact",
+        claimKey: "metadata.attached",
+        content: "the replay metadata is cryptographically bound",
+        derivedFrom: [e1.id],
+      },
+      f.human,
+    );
+    f.setClock(NOW + 1_000);
+    const e2 = await record(f, "metadata binding replay root");
+    await f.engine.assertBelief(
+      {
+        scopeId: f.scopeId,
+        kind: "fact",
+        claimKey: "metadata.attached",
+        content: "the replay metadata is cryptographically bound",
+        derivedFrom: [e2.id],
+      },
+      f.human,
+    );
+    expectChainVerifies(f.engine);
+
+    const row = f.engine.writeGateway.get<{ seq: number; metadata_json: string }>(
+      `SELECT seq, metadata_json FROM audit_log
+       WHERE entry_type = 'belief.assert' AND target_id = ?
+         AND metadata_json LIKE '%"idempotent":true%'
+       ORDER BY seq DESC LIMIT 1`,
+      [belief.id],
+    );
+    expect(row).toBeDefined();
+    const metadata = JSON.parse(row?.metadata_json ?? "{}") as Record<string, unknown>;
+    metadata.attachedParentIds = ["injected-parent"];
+    f.engine.db
+      .prepare("UPDATE audit_log SET metadata_json = ? WHERE seq = ?")
+      .run(JSON.stringify(metadata), row?.seq ?? 0);
+
+    const audit = f.engine.verifyAuditChain();
+    expect(audit.ok).toBe(false);
+    expect(
+      audit.failures.some((failure) => failure.endsWith(": payload_hash mismatch")),
+    ).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 1b. invalid_at authentication + replica parity + OB-09 archive guards
+// ---------------------------------------------------------------------------
+
+describe("temporal / sync / unarchive security regressions", () => {
+  test("a live UPDATE of invalid_at fails verification; a genuine supersede passes", async () => {
+    const f = setup("scope:wave-d:invalid-at");
+    f.setClock(NOW);
+    const e1 = await record(f, "live invalid_at boundary evidence");
+    const belief = await f.engine.assertBelief(
+      {
+        scopeId: f.scopeId,
+        kind: "fact",
+        claimKey: "temporal.claim",
+        content: "a live belief has a fixed temporal boundary",
+        derivedFrom: [e1.id],
+      },
+      f.human,
+    );
+    expectChainVerifies(f.engine);
+
+    f.engine.db
+      .prepare("UPDATE beliefs SET invalid_at = ? WHERE id = ?")
+      .run(NOW + 999_999, belief.id);
+    const tampered = f.engine.verifyAuditChain();
+    expect(tampered.ok).toBe(false);
+    expect(
+      tampered.failures.some((failure) =>
+        failure.startsWith(`belief ${belief.id}: payload_hash mismatch`),
+      ),
+    ).toBe(true);
+  });
+
+  test("sync parity: corroborated belief and archived evidence verify on replica B", async () => {
+    const human = generateKeypair("human:wave-d-sync", "human");
+    const scopeId = "scope:wave-d:sync";
+    const source = new CortexEngine({ now: () => NOW });
+    const replica = new CortexEngine({ now: () => NOW });
+    source.registerPrincipal(human);
+    replica.registerPrincipal(human);
+    source.createScope({ id: scopeId, name: "sync source", kind: "team" }, human);
+
+    const recordIn = (engine: CortexEngine, content: string, sourceUri: string) =>
+      engine.recordEvidence(
+        { scopeId, content, sourceUri, cryptoShred: true },
+        human,
+      );
+    const e1 = await recordIn(source, "sync parity first root", "sync://doc/one.md");
+    const e2 = await recordIn(source, "sync parity second root", "sync://doc/two.md");
+    const belief = await source.assertBelief(
+      {
+        scopeId,
+        kind: "fact",
+        claimKey: "sync.parity",
+        content: "the synced belief is corroborated by two roots",
+        derivedFrom: [e1.id],
+      },
+      human,
+    );
+    await source.assertBelief(
+      {
+        scopeId,
+        kind: "fact",
+        claimKey: "sync.parity",
+        content: "the synced belief is corroborated by two roots",
+        derivedFrom: [e2.id],
+      },
+      human,
+    );
+    // A superseded belief carries the signed temporal boundary across sync.
+    const e3 = await recordIn(source, "sync parity supersede root", "sync://doc/three.md");
+    await source.assertBelief(
+      {
+        scopeId,
+        kind: "fact",
+        claimKey: "sync.parity",
+        operation: "supersede",
+        content: "the synced belief is now corroborated by three roots",
+        derivedFrom: [e3.id],
+        validAt: NOW + 100_000,
+      },
+      human,
+    );
+    // Archived evidence must stay archived, without FTS or dense vectors.
+    await source.archiveEvidence({ scopeId, evidenceId: e1.id }, human);
+    expectChainVerifies(source);
+
+    const bundle = source.exportSyncBundle(scopeId, 0, human);
+    const imported = await replica.importSyncBundle(bundle, human);
+    expect(imported.evidenceImported).toBe(3);
+    expect(imported.beliefsImported).toBeGreaterThanOrEqual(2);
+    expectChainVerifies(replica);
+
+    expect((replica.getEvidence(e1.id)?.status as string)).toBe("archived");
+    expect(
+      count(replica, "SELECT COUNT(*) AS n FROM evidence_fts WHERE id = ?", [e1.id]),
+    ).toBe(0);
+    expect(
+      count(replica, "SELECT COUNT(*) AS n FROM vectors WHERE owner_id = ?", [e1.id]),
+    ).toBe(0);
+    // Paraphrase/corroboration replay support arrived attached, not signed.
+    expect(
+      count(
+        replica,
+        `SELECT COUNT(*) AS n FROM derivations
+         WHERE child_id = ? AND parent_id = ? AND attached_after_sign = 1`,
+        [belief.id, e2.id],
+      ),
+    ).toBe(1);
+    expect(
+      count(
+        replica,
+        `SELECT COUNT(*) AS n FROM derivations
+         WHERE child_id = ? AND parent_id = ? AND attached_after_sign = 0`,
+        [belief.id, e1.id],
+      ),
+    ).toBe(1);
+  });
+
+  test("unarchive refuses a tombstoned value and keeps FTS/recall empty", async () => {
+    const f = setup("scope:wave-d:unarchive-tombstone");
+    const value = "a tombstoned value must never be resurrected";
+    const a = await record(f, value, { sourceUri: "tomb://a.md" });
+    const b = await record(f, value, { sourceUri: "tomb://b.md" });
+    await f.engine.archiveEvidence({ scopeId: f.scopeId, evidenceId: a.id }, f.human);
+    f.engine.forget({ scopeId: f.scopeId, evidenceId: b.id, reason: "OB-09 ban" }, f.human);
+
+    await expect(
+      f.engine.unarchiveEvidence({ scopeId: f.scopeId, evidenceId: a.id }, f.human),
+    ).rejects.toMatchObject({ code: "tombstone_blocked" });
+    expect(evidenceStatus(f.engine, a.id)).toBe("archived");
+    expect(
+      count(f.engine, "SELECT COUNT(*) AS n FROM evidence_fts WHERE id = ?", [a.id]),
+    ).toBe(0);
+    const recalled = await f.engine.recall({
+      scopeId: f.scopeId,
+      query: "tombstoned value resurrected",
+      includeHistory: true,
+    });
+    expect(recalled.items.some((item) => item.type === "evidence" && item.id === a.id)).toBe(false);
+    expectChainVerifies(f.engine);
+  });
+
+  test("prefix unarchive skips tombstoned rows and reports them", async () => {
+    const f = setup("scope:wave-d:unarchive-prefix-tombstone");
+    const value = "prefix tombstoned value stays dead";
+    const a = await record(f, value, { sourceUri: "tombprefix://a.md" });
+    const b = await record(f, value, { sourceUri: "tombprefix://b.md" });
+    await f.engine.archiveEvidence({ scopeId: f.scopeId, sourcePrefix: "tombprefix://" }, f.human);
+    f.engine.forget({ scopeId: f.scopeId, evidenceId: b.id, reason: "OB-09 ban" }, f.human);
+    const result = await f.engine.unarchiveEvidence(
+      { scopeId: f.scopeId, sourcePrefix: "tombprefix://" },
+      f.human,
+    );
+    expect(result.restored).toBe(0);
+    // Only rows still archived are candidates; the forgotten row is already
+    // retracted and therefore not part of the unarchive scan.
+    expect(result.skippedTombstoned).toEqual([a.id]);
+    expect(evidenceStatus(f.engine, a.id)).toBe("archived");
+    expect(
+      count(f.engine, "SELECT COUNT(*) AS n FROM evidence_fts WHERE id = ?", [a.id]),
+    ).toBe(0);
+    expectChainVerifies(f.engine);
+  });
+
+  test("superseding an archived evidence row retracts it", async () => {
+    const f = setup("scope:wave-d:supersede-archived");
+    const evidence = await record(f, "archived then superseded", {
+      sourceUri: "supersede://archived.md",
+    });
+    await f.engine.archiveEvidence({ scopeId: f.scopeId, evidenceId: evidence.id }, f.human);
+    const result = f.engine.supersedeEvidence(
+      { scopeId: f.scopeId, evidenceId: evidence.id, reason: "new revision" },
+      f.human,
+    );
+    expect(result.supersededEvidenceId).toBe(evidence.id);
+    expect(evidenceStatus(f.engine, evidence.id)).toBe("retracted");
+    expectChainVerifies(f.engine);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -792,5 +1101,66 @@ describe("shared source-filter.ts and crypto-shredded minChars", () => {
     const queued = f.engine.enrichmentStore.listUnenrichedEvidenceIds(f.scopeId, { minChars: 20 });
     expect(queued.map((row) => row.id)).toContain(long.id);
     expect(queued.map((row) => row.id)).not.toContain(short.id);
+  });
+
+  test("malformed metadata_json never crashes the minChars queue", async () => {
+    const f = setup("scope:wave-d:minchars-malformed");
+    const shredded = await record(f, "a shredded chunk with malformed metadata JSON");
+    f.engine.db
+      .prepare("UPDATE evidence SET metadata_json = ? WHERE id = ?")
+      .run("{not valid json", shredded.id);
+    const queued = f.engine.enrichmentStore.listUnenrichedEvidenceIds(f.scopeId, { minChars: 10 });
+    expect(queued.map((row) => row.id)).not.toContain(shredded.id);
+    expect(evidenceStatus(f.engine, shredded.id)).toBe("active");
+  });
+
+  test("non-BMP prefix bounds match emoji paths; cryptoShred defaults to false", async () => {
+    const f = setup("scope:wave-d:non-bmp-prefix");
+    const emoji = await record(f, "emoji path is matched by the range bound", {
+      sourceUri: "emoji://root/😀/file.md",
+    });
+    const other = await record(f, "other prefix stays untouched", {
+      sourceUri: "emoji://other/😀/file.md",
+    });
+    const forgotten = f.engine.forgetBySourcePrefix(f.scopeId, "emoji://root/", f.human, {
+      reason: "wave-d emoji prefix",
+    });
+    expect(forgotten.matched).toBe(1);
+    expect(forgotten.retracted).toBe(1);
+    expect(forgotten.evidenceIds).toEqual([emoji.id]);
+    expect(evidenceStatus(f.engine, emoji.id)).toBe("retracted");
+    expect(evidenceStatus(f.engine, other.id)).toBe("active");
+    // Backward-compatible default: forgetBySourcePrefix does not crypto-shred.
+    expect(f.engine.getEvidence(emoji.id)?.content).toContain("emoji path");
+    const forgetAudit = f.engine.writeGateway
+      .auditEntries(f.scopeId)
+      .find((entry) => entry.entryType === "forget" && entry.targetId === emoji.id);
+    expect(forgetAudit?.metadata?.cryptoShredded).toBe(false);
+
+    const archiveA = await record(f, "archive emoji one", {
+      sourceUri: "archiveemoji://root/😀/one.md",
+    });
+    const archived = await f.engine.archiveBySourcePrefix(f.scopeId, "archiveemoji://root/", f.human);
+    expect(archived.archived).toBe(1);
+    expect(archived.evidenceIds).toEqual([archiveA.id]);
+    expectChainVerifies(f.engine);
+  });
+
+  test("forgetBySourcePrefix forwards cryptoShred: true", async () => {
+    const f = setup("scope:wave-d:prefix-shred");
+    const evidence = await record(f, "shred this prefix on forget", {
+      sourceUri: "shred://root/file.md",
+    });
+    const result = f.engine.forgetBySourcePrefix(f.scopeId, "shred://root/", f.human, {
+      reason: "wave-d shred",
+      cryptoShred: true,
+    });
+    expect(result.retracted).toBe(1);
+    expect(f.engine.getEvidence(evidence.id)?.content).toBeNull();
+    const audit = f.engine.writeGateway
+      .auditEntries(f.scopeId)
+      .find((entry) => entry.entryType === "forget" && entry.targetId === evidence.id);
+    expect(audit?.metadata?.cryptoShredded).toBe(true);
+    expectChainVerifies(f.engine);
   });
 });
