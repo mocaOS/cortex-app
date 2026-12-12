@@ -15,6 +15,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 
 import {
+  ALL_SCOPES_WILDCARD,
+  computeScopeFacets,
   CortexEngine,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
@@ -28,6 +30,8 @@ import {
   type PrincipalKeypair,
   type RecallResponse,
   type RecallItem,
+  type RecallRequest,
+  type RecallStats,
   type Standing,
   type WatchDelta,
 } from "@mocaos/cortex-core";
@@ -43,6 +47,7 @@ import type {
   BeforeAgentStartResult,
   ExtensionAPI,
   ExtensionFactory,
+  JsonSchema,
   SessionBeforeCompactEvent,
   SessionBeforeCompactResult,
   SessionShutdownEvent,
@@ -145,8 +150,25 @@ export interface CortexPiExtensionOptions {
   engine?: CortexEngine;
   /** Local SQLite file. Defaults to `CORTEX_DB_PATH` or `.cortex/scope.db` under `cwd`. */
   dbPath?: string;
-  /** Scope used for recall and writes. Defaults to the private scope. */
+  /**
+   * Scope used for writes and, when pinned to one concrete scope, for recall.
+   *
+   * A concrete id pins the extension: writes go to that scope and recall
+   * defaults to it until a call overrides `scope_id` / `scope_ids`. `"*"` (or
+   * omitting the option) leaves recall on the full authorized scope while
+   * writes stay in {@link DEFAULT_PRIVATE_SCOPE_ID}. Defaults to
+   * `CORTEX_SCOPE_ID` or the private scope.
+   */
   scopeId?: string;
+  /**
+   * Read-scope allowlist for this extension (R2/R3).
+   *
+   * Unset means every scope is readable. When set, it is the only set of
+   * scopes recall may search: `"*"` grants every scope, a concrete list grants
+   * exactly those ids. An explicit request outside the list fails closed with
+   * `scope_forbidden`; wildcard / omitted reads are clipped to it.
+   */
+  allowedScopes?: readonly string[];
   /** Injected identity. Defaults to a persisted `.cortex/principals/pi-ed25519.json`. */
   principal?: PrincipalKeypair;
   /** Principal id for a newly generated identity. Defaults to `"pi:agent"`. */
@@ -220,7 +242,7 @@ interface ExtensionState {
   engine?: CortexEngine;
   ownsEngine: boolean;
   principal?: PrincipalKeypair;
-  scopeId: string;
+  writeScopeId: string;
   sessionKey: string;
   currentPrompt?: string;
   pending: Set<PendingWrite>;
@@ -243,13 +265,21 @@ interface ExtensionState {
 interface BoundCortex {
   engine: CortexEngine;
   principal: PrincipalKeypair;
-  scopeId: string;
+  /** Concrete scope every write and checkpoint targets. Never `"*"`. */
+  writeScopeId: string;
 }
 
 interface BoundOptions {
   engine?: CortexEngine;
   dbPath: string;
+  /** Resolved configured scope; `"*"` when recall defaults to every scope. */
   scopeId: string;
+  /** True when the caller pinned one concrete scope (not `"*"` / the default). */
+  scopePinned: boolean;
+  /** Concrete scope for writes; `DEFAULT_PRIVATE_SCOPE_ID` when unpinned. */
+  writeScopeId: string;
+  /** Optional read-scope allowlist; unset means unrestricted. */
+  allowedScopes?: readonly string[];
   cwd: string;
   principal?: PrincipalKeypair;
   principalId: string;
@@ -288,7 +318,7 @@ export function createCortexExtension(
   const config = normalizeOptions(options);
   const state: ExtensionState = {
     ownsEngine: false,
-    scopeId: config.scopeId,
+    writeScopeId: config.writeScopeId,
     sessionKey: "unknown",
     pending: new Set(),
     deliveredDeltas: new Set(),
@@ -336,7 +366,7 @@ async function onSessionStart(
     // Never discard a debounce buffer left by the previous session: flush it
     // before the new session key replaces the old one.
     await flushBufferedTurns(state, config);
-    const { engine, principal, scopeId } = bindCortex(state, config);
+    const { engine, principal, writeScopeId } = bindCortex(state, config);
     state.sessionKey = event.previousSessionFile ?? `pi:${event.reason}:${engine.now()}`;
     state.currentPrompt = undefined;
     state.deliveredDeltas.clear();
@@ -344,7 +374,7 @@ async function onSessionStart(
 
     // Opt-in, detached: the layout probe and the feeder sync both run off the
     // `session_start` path, so a cold repository never delays a run.
-    startBackgroundAutoSeed(state, config, { engine, principal, scopeId });
+    startBackgroundAutoSeed(state, config, { engine, principal, writeScopeId });
 
     if (config.sessionTelemetry) {
       const digest = sha256Hex(
@@ -352,7 +382,7 @@ async function onSessionStart(
       );
       await engine.recordEvidence(
         {
-          scopeId,
+          scopeId: writeScopeId,
           content: digest,
           sourceClass: "pi_session_start",
           sourceUri: `pi:session:${state.sessionKey}`,
@@ -419,7 +449,7 @@ async function seedColdRepo(config: BoundOptions, bound: BoundCortex): Promise<v
   // worktree must not re-ingest the main checkout's files.
   const prefix = `git://${repoName}/`;
   const warm = bound.engine
-    .listEvidence(bound.scopeId)
+    .listEvidence(bound.writeScopeId)
     .some(
       (evidence) =>
         typeof evidence.sourceUri === "string" && evidence.sourceUri.startsWith(prefix),
@@ -430,7 +460,7 @@ async function seedColdRepo(config: BoundOptions, bound: BoundCortex): Promise<v
     repoDir: layout.repoRoot,
     engine: bound.engine,
     signer: bound.principal,
-    scopeId: bound.scopeId,
+    scopeId: bound.writeScopeId,
     repoName,
     ...(config.autoSeedInclude ? { include: config.autoSeedInclude } : {}),
     ...(config.autoSeedExclude ? { exclude: config.autoSeedExclude } : {}),
@@ -458,16 +488,29 @@ function onBeforeAgentStart(
     return Promise.resolve(undefined);
   }
 
-  const { engine, scopeId } = bound;
-  return engine
-    .recall({
-      scopeId,
-      query: prompt,
-      k: config.recallK,
-      maxTokens: config.recallMaxTokens,
-      minStanding: config.minStanding,
-      ...(config.minRelevance !== undefined ? { minRelevance: config.minRelevance } : {}),
-    })
+  const { engine } = bound;
+  let readScopes: ResolvedReadScopes;
+  try {
+    // R3 — prefetch follows the recall default: the pinned scope when the
+    // operator pinned one, every authorized scope otherwise.
+    readScopes = resolveReadScopes(config, engine, {});
+  } catch (error) {
+    config.logger("cortex-pi: before_agent_start scope resolution failed", error);
+    return Promise.resolve(undefined);
+  }
+  // An empty authorized set is an honest empty recall: inject nothing.
+  if (readScopes.scopeIds.length === 0) return Promise.resolve(undefined);
+
+  const request = {
+    query: prompt,
+    k: config.recallK,
+    maxTokens: config.recallMaxTokens,
+    minStanding: config.minStanding,
+    ...(config.minRelevance !== undefined ? { minRelevance: config.minRelevance } : {}),
+  };
+  const recall = recallForScopes(engine, config, request, readScopes);
+
+  return recall
     .then((response) => {
       state.lastRecall = {
         status: response.status,
@@ -482,7 +525,9 @@ function onBeforeAgentStart(
       }
 
       const deltas = freshDeltas(state, response.watchDeltas);
-      const block = renderFencedBlock(response.items, deltas);
+      const block = renderFencedBlock(response.items, deltas, {
+        withScope: isMultiScopeResponse(response),
+      });
       if (!block) return undefined;
 
       // Cache split: the static policy (+ host prompt) is the cacheable
@@ -565,7 +610,7 @@ function recordTurn(
     promise: bound.engine
       .recordEvidence(
         {
-          scopeId: bound.scopeId,
+          scopeId: bound.writeScopeId,
           content: turn.content,
           sourceClass: "pi_turn",
           sourceUri: turn.sourceUri,
@@ -608,12 +653,12 @@ async function onSessionBeforeCompact(
 
   const digest = sha256Hex(transcript.text);
   const evidenceId = `ev_pi_checkpoint_${sha256Hex(`${state.sessionKey}:${digest}`).slice(0, 24)}`;
-  const { engine, principal, scopeId } = bound;
+  const { engine, principal, writeScopeId } = bound;
 
   try {
     const evidence = await engine.recordEvidence(
       {
-        scopeId,
+        scopeId: writeScopeId,
         content: transcript.text,
         sourceClass: "pi_compaction_checkpoint",
         sourceUri: `pi:session:${state.sessionKey}`,
@@ -681,12 +726,25 @@ async function onSessionShutdown(
 
 function normalizeOptions(options: CortexPiExtensionOptions): BoundOptions {
   const cwd = resolve(options.cwd ?? process.cwd());
+  // `scopeId` / `CORTEX_SCOPE_ID` may pin one concrete scope or ask for every
+  // scope with `"*"`. Only a concrete pin changes the recall default; writes
+  // always need a concrete target, so an unpinned extension writes privately.
+  const configuredScope = (options.scopeId ?? process.env.CORTEX_SCOPE_ID ?? "").trim();
+  // Only an explicit concrete scope is a pin. The implicit private default and
+  // `"*"` both leave recall on the full authorized scope.
+  const scopePinned =
+    configuredScope.length > 0 && configuredScope !== ALL_SCOPES_WILDCARD;
+  const scopeId = configuredScope.length > 0 ? configuredScope : DEFAULT_PRIVATE_SCOPE_ID;
+  const allowedScopes = normalizeAllowedScopes(options.allowedScopes);
   return {
     ...(options.engine ? { engine: options.engine } : {}),
     dbPath: resolve(
       options.dbPath ?? process.env.CORTEX_DB_PATH ?? resolve(cwd, ".cortex/scope.db"),
     ),
-    scopeId: options.scopeId ?? process.env.CORTEX_SCOPE_ID ?? DEFAULT_PRIVATE_SCOPE_ID,
+    scopeId,
+    scopePinned,
+    writeScopeId: scopePinned ? scopeId : DEFAULT_PRIVATE_SCOPE_ID,
+    ...(allowedScopes !== undefined ? { allowedScopes } : {}),
     cwd,
     ...(options.principal ? { principal: options.principal } : {}),
     principalId: options.principalId ?? "pi:agent",
@@ -725,9 +783,368 @@ function resolveIngestDelayMs(options: CortexPiExtensionOptions): number {
   return options.debounceIngest === true ? DEFAULT_MEMORY_INGEST_DELAY_MS : 0;
 }
 
+function normalizeAllowedScopes(value?: readonly string[]): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw new CortexError("pi.invalid_options", "allowedScopes must be an array of scope ids");
+  }
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== "string" || entry.trim().length === 0) {
+      throw new CortexError(
+        "pi.invalid_options",
+        "allowedScopes entries must be non-empty scope ids",
+      );
+    }
+    const id = entry.trim();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
+// ---------------------------------------------------------------------------
+// scope resolution (`cortex/multi-scope@1` R1–R5)
+// ---------------------------------------------------------------------------
+
+/** Resolved target scopes for one read (`cortex_recall` / `cortex_graph`). */
+interface ResolvedReadScopes {
+  /** Deduplicated, authorization-clipped target scopes. May be empty. */
+  scopeIds: string[];
+  /** True when the caller asked for exactly one concrete scope. */
+  isExplicitSingle: boolean;
+  /** True when the request was a wildcard (`"*"`, omitted, or `["*"]`). */
+  wildcard: boolean;
+}
+
+/** The singular and plural scope parameter names every surface accepts (R1). */
+const SINGULAR_SCOPE_KEYS = ["scope", "scopeId", "scope_id"] as const;
+const PLURAL_SCOPE_KEYS = ["scopes", "scopeIds", "scope_ids"] as const;
+
+interface ScopeParamPresence {
+  /** Present (non-null) singular value, if any. */
+  singular?: unknown;
+  /** Present (non-null) plural value, if any. */
+  plural?: unknown;
+}
+
+function hasParam(params: Record<string, unknown>, key: string): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(params, key) &&
+    params[key] !== undefined &&
+    params[key] !== null
+  );
+}
+
+function firstPresentParam(
+  params: Record<string, unknown>,
+  keys: readonly string[],
+): { present: boolean; value?: unknown } {
+  for (const key of keys) {
+    if (hasParam(params, key)) return { present: true, value: params[key] };
+  }
+  return { present: false };
+}
+
+/**
+ * R1 — read the singular / plural scope aliases off a tool call.
+ *
+ * `null` / `undefined` count as omitted, so `scope_id: null` never rejects.
+ * `scope` / `scopeId` / `scope_id` are interchangeable singular names and
+ * `scopes` / `scopeIds` / `scope_ids` the plural ones, so an alternate key can
+ * never be ignored and silently widen a read to `"*"`.
+ */
+function scopeParamPresence(params: Record<string, unknown>): ScopeParamPresence {
+  const singular = firstPresentParam(params, SINGULAR_SCOPE_KEYS);
+  const plural = firstPresentParam(params, PLURAL_SCOPE_KEYS);
+  return {
+    ...(singular.present ? { singular: singular.value } : {}),
+    ...(plural.present ? { plural: plural.value } : {}),
+  };
+}
+
+/** Alias forms of one scope id: `private` ↔ `scope:private`. */
+function scopeAliasForms(scopeId: string): string[] {
+  const candidate = scopeId.trim();
+  if (candidate.startsWith("scope:")) {
+    return [candidate, candidate.slice("scope:".length)];
+  }
+  return [candidate, `scope:${candidate}`];
+}
+
+/**
+ * Resolve a caller alias to the canonical stored id without throwing.
+ *
+ * Mirrors the daemon's `resolveScopeAlias` (`private` ↔ `scope:private`) but
+ * keeps an unknown id intact, so authorization can run *before* an existence
+ * check (R2: a forbidden scope is `scope_forbidden`, never a `scope.not_found`
+ * that leaks whether it exists).
+ */
+function resolveScopeAlias(engine: CortexEngine, raw: string): string {
+  const candidate = raw.trim();
+  if (engine.getScope(candidate)) return candidate;
+  if (!candidate.startsWith("scope:") && engine.getScope(`scope:${candidate}`)) {
+    return `scope:${candidate}`;
+  }
+  if (
+    candidate.startsWith("scope:") &&
+    engine.getScope(candidate.slice("scope:".length))
+  ) {
+    return candidate.slice("scope:".length);
+  }
+  return candidate;
+}
+
+/**
+ * True when the caller's allowlist (unset = unrestricted) covers `scopeId`.
+ *
+ * Both alias forms match (`allowedScopes: ["private"]` admits `scope:private`
+ * and vice versa) with no bypass: a concrete entry never admits an unrelated
+ * scope.
+ */
+function callerAllowsScope(config: BoundOptions, scopeId: string): boolean {
+  const allowed = config.allowedScopes;
+  if (allowed === undefined) return true;
+  if (allowed.includes(ALL_SCOPES_WILDCARD)) return true;
+  return scopeAliasForms(scopeId).some((form) => allowed.includes(form));
+}
+
+function invalidRequest(message: string, details?: Record<string, unknown>): CortexError {
+  return new CortexError("invalid_request", message, details);
+}
+
+function scopeForbiddenError(config: BoundOptions, scopeId: string): CortexError {
+  return new CortexError(
+    "scope_forbidden",
+    `scope ${scopeId} is outside the caller's allowed scopes`,
+    {
+      scopeId,
+      allowedScopes: [...(config.allowedScopes ?? [])],
+    },
+  );
+}
+
+function scopeUnknownError(scopeId: string): CortexError {
+  return new CortexError("scope.not_found", `scope ${scopeId} does not exist`, { scopeId });
+}
+
+function dedupeScopeIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of ids) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+/** Every existing scope, clipped to the caller's allowlist. */
+function authorizedExistingScopes(config: BoundOptions, engine: CortexEngine): string[] {
+  return engine.listScopes().map((scope) => scope.id).filter((id) => callerAllowsScope(config, id));
+}
+
+/**
+ * R1–R3 — resolve a read request to its authorized target scopes.
+ *
+ * - the singular (`scope` / `scopeId` / `scope_id`) and plural (`scopes` /
+ *   `scopeIds` / `scope_ids`) forms are mutually exclusive, an empty plural
+ *   list, non-string entries and mixed wildcards are rejected
+ *   (`invalid_request`); `null` values count as omitted;
+ * - aliases (`private` ↔ `scope:private`) resolve against existing scopes;
+ * - explicit concrete scopes are checked against the allowlist first, fail
+ *   closed (`scope_forbidden`) and never leak whether a forbidden scope exists,
+ *   then alias-resolved and checked against the store (`scope.not_found`);
+ * - omitted parameters follow the extension default: the pinned scope when one
+ *   was configured, every authorized scope otherwise;
+ * - `"*"` / `["*"]` resolve to every existing scope clipped to the allowlist.
+ */
+function resolveReadScopes(
+  config: BoundOptions,
+  engine: CortexEngine,
+  params: Record<string, unknown>,
+): ResolvedReadScopes {
+  const { singular, plural } = scopeParamPresence(params);
+
+  if (singular !== undefined && plural !== undefined) {
+    throw invalidRequest("scope_id cannot be combined with scope_ids");
+  }
+
+  const wildcard = (): ResolvedReadScopes => ({
+    scopeIds: authorizedExistingScopes(config, engine),
+    isExplicitSingle: false,
+    wildcard: true,
+  });
+
+  if (singular !== undefined) {
+    if (typeof singular !== "string" || singular.trim().length === 0) {
+      throw invalidRequest("scope_id must be a non-empty string");
+    }
+    const raw = singular.trim();
+    if (raw === ALL_SCOPES_WILDCARD) return wildcard();
+    if (!callerAllowsScope(config, raw)) throw scopeForbiddenError(config, raw);
+    const scopeId = resolveScopeAlias(engine, raw);
+    if (!engine.getScope(scopeId)) throw scopeUnknownError(scopeId);
+    return { scopeIds: [scopeId], isExplicitSingle: true, wildcard: false };
+  }
+
+  if (plural !== undefined) {
+    if (plural === ALL_SCOPES_WILDCARD) return wildcard();
+    if (!Array.isArray(plural)) {
+      throw invalidRequest('scope_ids must be an array of scope ids or "*"');
+    }
+    if (plural.length === 0) {
+      throw invalidRequest("scope_ids must not be an empty array");
+    }
+    if (!plural.every((entry) => typeof entry === "string" && entry.trim().length > 0)) {
+      throw invalidRequest("scope_ids entries must be non-empty strings");
+    }
+    const entries = plural.map((entry) => (entry as string).trim());
+    if (entries.includes(ALL_SCOPES_WILDCARD) && entries.length > 1) {
+      throw invalidRequest('a wildcard scope_ids array must be exactly ["*"]');
+    }
+    if (entries.length === 1 && entries[0] === ALL_SCOPES_WILDCARD) return wildcard();
+    // R2 — authorize the raw entries first (alias-aware), before any existence
+    // check, so a forbidden scope never reveals whether it exists.
+    for (const raw of entries) {
+      if (!callerAllowsScope(config, raw)) throw scopeForbiddenError(config, raw);
+    }
+    const requested = dedupeScopeIds(entries.map((entry) => resolveScopeAlias(engine, entry)));
+    for (const id of requested) {
+      if (!engine.getScope(id)) throw scopeUnknownError(id);
+    }
+    return { scopeIds: requested, isExplicitSingle: false, wildcard: false };
+  }
+
+  // Omitted: a deliberate pin wins; otherwise full authorized scope.
+  if (config.scopePinned) {
+    if (!callerAllowsScope(config, config.scopeId)) {
+      throw scopeForbiddenError(config, config.scopeId);
+    }
+    const scopeId = resolveScopeAlias(engine, config.scopeId);
+    if (!engine.getScope(scopeId)) throw scopeUnknownError(scopeId);
+    return { scopeIds: [scopeId], isExplicitSingle: true, wildcard: false };
+  }
+  return wildcard();
+}
+
+/**
+ * R5 — strictly single-scope resolution for writes and single-scope reads.
+ *
+ * `scope_id: "*"`, any plural scope key, an empty id, a scope outside the
+ * allowlist and an unknown scope are all rejected; aliases resolve against
+ * existing scopes and omitting the parameter keeps the extension's concrete
+ * scope. `null` counts as omitted.
+ */
+function resolveSingleScope(
+  config: BoundOptions,
+  engine: CortexEngine,
+  params: Record<string, unknown>,
+): string {
+  const { singular, plural } = scopeParamPresence(params);
+  if (plural !== undefined) {
+    throw invalidRequest("scope_ids is a read-only parameter; a write targets exactly one scope");
+  }
+  if (singular !== undefined) {
+    if (typeof singular !== "string" || singular.trim().length === 0) {
+      throw invalidRequest("scope_id must be a non-empty string");
+    }
+    const raw = singular.trim();
+    if (raw === ALL_SCOPES_WILDCARD) {
+      throw invalidRequest('scope_id "*" is a read wildcard and is not valid on a write');
+    }
+    if (!callerAllowsScope(config, raw)) throw scopeForbiddenError(config, raw);
+    const scopeId = resolveScopeAlias(engine, raw);
+    if (!engine.getScope(scopeId)) throw scopeUnknownError(scopeId);
+    return scopeId;
+  }
+  if (!callerAllowsScope(config, config.writeScopeId)) {
+    throw scopeForbiddenError(config, config.writeScopeId);
+  }
+  const scopeId = resolveScopeAlias(engine, config.writeScopeId);
+  if (!engine.getScope(scopeId)) throw scopeUnknownError(scopeId);
+  return scopeId;
+}
+
+/** True when the response covers more than one scope (scope-attributed lines). */
+function isMultiScopeResponse(response: RecallResponse): boolean {
+  if (response.stats.scopeId === ALL_SCOPES_WILDCARD) return true;
+  if ((response.scopesQueried?.length ?? 0) > 1) return true;
+  return (response.scopeFacets?.length ?? 0) > 1;
+}
+
+/**
+ * R3 — an authorized set that is empty is answered honestly, never widened.
+ * Mirrors the engine's `scope_empty` abstention without calling it.
+ */
+function emptyScopeRecall(query: string, k: number): RecallResponse {
+  const stats: RecallStats = {
+    scopeId: ALL_SCOPES_WILDCARD,
+    query,
+    k,
+    fts: { candidates: 0, bestScore: 0 },
+    vector: { candidates: 0, bestScore: 0 },
+    ppr: { candidates: 0, bestScore: 0 },
+    fusedCandidates: 0,
+    returned: 0,
+    abstained: true,
+    elapsedMs: 0,
+    scopesQueried: [],
+  };
+  return {
+    status: "nothing_known",
+    items: [],
+    watchDeltas: [],
+    fencedContext: "",
+    instruction: false,
+    abstentionReason: "scope_empty",
+    scopesQueried: [],
+    scopeFacets: [],
+    stats,
+  };
+}
+
+/** True when the allowlist cannot narrow a wildcard read. */
+function unrestrictedWildcard(config: BoundOptions): boolean {
+  const allowed = config.allowedScopes;
+  return allowed === undefined || allowed.includes(ALL_SCOPES_WILDCARD);
+}
+
+/**
+ * Execute one resolved read.
+ *
+ * A concrete singular scope keeps the byte-identical single-scope pipeline; a
+ * wildcard is handed to the engine verbatim when the allowlist cannot narrow
+ * it (so the response reports `scopeId: "*"`), and as the clipped list
+ * otherwise. An empty authorized set is answered honestly without a call.
+ */
+function recallForScopes(
+  engine: CortexEngine,
+  config: BoundOptions,
+  request: RecallRequest,
+  scopes: ResolvedReadScopes,
+): Promise<RecallResponse> {
+  if (scopes.scopeIds.length === 0) {
+    return Promise.resolve(emptyScopeRecall(request.query, request.k ?? DEFAULT_RECALL_K));
+  }
+  if (scopes.isExplicitSingle) {
+    return engine.recall({ ...request, scopeId: scopes.scopeIds[0] as string });
+  }
+  if (scopes.wildcard && unrestrictedWildcard(config)) {
+    return engine.recall({ ...request, scopeIds: ALL_SCOPES_WILDCARD });
+  }
+  return engine.recall({ ...request, scopeIds: scopes.scopeIds });
+}
+
 function bindCortex(state: ExtensionState, config: BoundOptions): BoundCortex {
   if (state.engine && state.principal) {
-    return { engine: state.engine, principal: state.principal, scopeId: state.scopeId };
+    return {
+      engine: state.engine,
+      principal: state.principal,
+      writeScopeId: state.writeScopeId,
+    };
   }
 
   const engine =
@@ -755,11 +1172,14 @@ function bindCortex(state: ExtensionState, config: BoundOptions): BoundCortex {
       );
     }
 
-    if (!engine.getScope(config.scopeId)) {
+    if (!engine.getScope(config.writeScopeId)) {
       engine.createScope(
         {
-          id: config.scopeId,
-          name: config.scopeId === DEFAULT_PRIVATE_SCOPE_ID ? "Private" : `Pi ${config.scopeId}`,
+          id: config.writeScopeId,
+          name:
+            config.writeScopeId === DEFAULT_PRIVATE_SCOPE_ID
+              ? "Private"
+              : `Pi ${config.writeScopeId}`,
           kind: "private",
         },
         principal,
@@ -769,9 +1189,9 @@ function bindCortex(state: ExtensionState, config: BoundOptions): BoundCortex {
     state.engine = engine;
     state.ownsEngine = ownsEngine;
     state.principal = principal;
-    state.scopeId = config.scopeId;
+    state.writeScopeId = config.writeScopeId;
     state.identityError = undefined;
-    return { engine, principal, scopeId: config.scopeId };
+    return { engine, principal, writeScopeId: config.writeScopeId };
   } catch (error) {
     if (ownsEngine) {
       try {
@@ -927,7 +1347,7 @@ function emitCompactionWorkOrder(
   try {
     bound.engine.createWorkOrder(
       {
-        scopeId: bound.scopeId,
+        scopeId: bound.writeScopeId,
         kind: "extract_graph",
         operation: {
           evidenceId,
@@ -960,11 +1380,16 @@ function freshDeltas(state: ExtensionState, deltas: WatchDelta[]): WatchDelta[] 
   return fresh;
 }
 
-function renderFencedBlock(items: RecallItem[], deltas: WatchDelta[]): string | undefined {
+function renderFencedBlock(
+  items: RecallItem[],
+  deltas: WatchDelta[],
+  options: { withScope?: boolean } = {},
+): string | undefined {
   if (items.length === 0 && deltas.length === 0) return undefined;
+  const withScope = options.withScope === true;
   const lines: string[] = [FENCE_OPEN];
   for (const item of items) {
-    lines.push(renderItem(item));
+    lines.push(renderItem(item, withScope));
   }
   for (const delta of deltas) {
     lines.push(
@@ -975,16 +1400,22 @@ function renderFencedBlock(items: RecallItem[], deltas: WatchDelta[]): string | 
   return lines.join("\n");
 }
 
-function renderItem(item: RecallItem): string {
+function renderItem(item: RecallItem, withScope = false): string {
   const content = oneLine(item.content);
+  const scope = withScope ? ` scope=${sanitizeScopeAttribute(item.scopeId)}` : "";
   if (item.type === "belief") {
     const citations = (item.citations ?? [])
       .map((citation) => `${citation.evidenceId}#${citation.contentHash.slice(0, 8)}`)
       .join(",");
     const standing = item.standing ?? "proposed";
-    return `[belief ${item.id} standing=${standing} trust=${item.integrity}${citations ? ` citations=${citations}` : ""}] ${content}`;
+    return `[belief ${item.id}${scope} standing=${standing} trust=${item.integrity}${citations ? ` citations=${citations}` : ""}] ${content}`;
   }
-  return `[evidence ${item.id} trust=${item.integrity} hash=${item.contentHash.slice(0, 8)}] ${content}`;
+  return `[evidence ${item.id}${scope} trust=${item.integrity} hash=${item.contentHash.slice(0, 8)}] ${content}`;
+}
+
+/** Keep a scope id from breaking out of the fence attribute. */
+function sanitizeScopeAttribute(value: string): string {
+  return String(value ?? "").replace(/[\r\n\]]/gu, " ").trim();
 }
 
 function oneLine(value: string): string {
@@ -1074,6 +1505,46 @@ class ToolInputError extends Error {
   readonly code = "pi.invalid_input";
 }
 
+/**
+ * R1 scope parameters shared by the multi-scope read tools.
+ *
+ * `scope` / `scopeId` / `scope_id` are interchangeable singular names, as are
+ * `scopes` / `scopeIds` / `scope_ids` for the plural form. `null` counts as
+ * omitted (see {@link scopeParamPresence}).
+ */
+function readScopeParameterProperties(): Record<string, JsonSchema> {
+  const singular = (name: string): JsonSchema => ({
+    type: "string",
+    description: `${name}: one scope, or "*" for every scope you are authorized to read. Alias of scope_id; defaults to every authorized scope unless the extension pinned one.`,
+  });
+  const plural = (name: string): JsonSchema => ({
+    type: ["array", "string"],
+    items: { type: "string" },
+    description: `${name}: a subset of scopes, or "*" for every scope you are authorized to read. Alias of scope_ids; cannot be combined with a singular scope.`,
+  });
+  return {
+    scope: singular("scope"),
+    scopeId: singular("scopeId"),
+    scope_id: singular("scope_id"),
+    scopes: plural("scopes"),
+    scopeIds: plural("scopeIds"),
+    scope_ids: plural("scope_ids"),
+  };
+}
+
+/** Strictly single-scope write parameters; plural scope keys are rejected. */
+function writeScopeParameterProperties(): Record<string, JsonSchema> {
+  const singular = (name: string): JsonSchema => ({
+    type: "string",
+    description: `${name}: concrete scope to target (never "*"). Alias of scope_id; defaults to the extension's write scope.`,
+  });
+  return {
+    scope: singular("scope"),
+    scopeId: singular("scopeId"),
+    scope_id: singular("scope_id"),
+  };
+}
+
 function toolDefinitions(
   state: ExtensionState,
   config: BoundOptions,
@@ -1111,6 +1582,7 @@ function recallTool(
           type: "string",
           description: "Entity names and concrete keywords, not a full question",
         },
+        ...readScopeParameterProperties(),
         k: {
           type: "integer",
           description: "Maximum number of items",
@@ -1145,17 +1617,22 @@ function recallTool(
         const k = optionalInteger(params, "k", config.recallK);
         const maxTokens = optionalInteger(params, "max_tokens", config.recallMaxTokens);
         const minStanding = optionalStanding(params, "min_standing", config.minStanding);
+        const scopes = resolveReadScopes(config, bound.engine, params);
 
-        const response = await bound.engine.recall({
-          scopeId: bound.scopeId,
+        const request = {
           query,
           k,
           maxTokens,
           minStanding,
           ...(config.minRelevance !== undefined ? { minRelevance: config.minRelevance } : {}),
-        });
+        };
+        // R1: an empty authorized set is an honest abstention, never a fallback.
+        // A plain concrete scope keeps the byte-identical single-scope pipeline.
+        const response = await recallForScopes(bound.engine, config, request, scopes);
         freshDeltas(state, response.watchDeltas);
 
+        const scopesQueried = [...(response.scopesQueried ?? scopes.scopeIds)];
+        const scopeFacets = response.scopeFacets ?? computeScopeFacets(response.items);
         const text =
           response.status === "nothing_known"
             ? `Cortex: nothing known for "${query}" — retry with entity names or synonyms before claiming absence.`
@@ -1163,11 +1640,16 @@ function recallTool(
 
         return textResult(text, {
           status: response.status,
-          scopeId: bound.scopeId,
+          scopeId: response.stats.scopeId,
+          scopesQueried,
+          scopeFacets,
           items: response.items,
           watchDeltas: response.watchDeltas,
           stats: response.stats,
           instruction: false,
+          ...(response.abstentionReason !== undefined
+            ? { abstentionReason: response.abstentionReason }
+            : {}),
         });
       } catch (error) {
         return errorResult(error);
@@ -1194,6 +1676,7 @@ function recordTool(
       type: "object",
       properties: {
         content: { type: "string", description: "Evidence text" },
+        ...writeScopeParameterProperties(),
         source_class: {
           type: "string",
           description: "Provenance class",
@@ -1219,10 +1702,11 @@ function recordTool(
         const sourceClass = optionalString(params, "source_class") ?? "pi_note";
         const sourceUri = optionalString(params, "source_uri");
         const cryptoShred = optionalBoolean(params, "crypto_shred") ?? config.cryptoShred;
+        const scopeId = resolveSingleScope(config, bound.engine, params);
 
         const evidence = await bound.engine.recordEvidence(
           {
-            scopeId: bound.scopeId,
+            scopeId,
             content,
             sourceClass,
             ...(sourceUri ? { sourceUri } : {}),
@@ -1233,8 +1717,9 @@ function recordTool(
         );
 
         return textResult(
-          `Recorded evidence ${evidence.id} (${evidence.contentHash.slice(0, 12)}).`,
+          `Recorded evidence ${evidence.id} (${evidence.contentHash.slice(0, 12)}) in ${evidence.scopeId}.`,
           {
+            scopeId: evidence.scopeId,
             evidenceId: evidence.id,
             contentHash: evidence.contentHash,
             sourceClass: evidence.sourceClass,
@@ -1269,6 +1754,7 @@ function assertTool(
       type: "object",
       properties: {
         content: { type: "string", description: "The claim" },
+        ...writeScopeParameterProperties(),
         kind: {
           type: "string",
           enum: [
@@ -1326,10 +1812,11 @@ function assertTool(
         }
         const quotes = optionalStringArray(params, "quotes");
         const validAt = optionalIntegerOrUndefined(params, "valid_at");
+        const scopeId = resolveSingleScope(config, bound.engine, params);
 
         const belief = await bound.engine.assertBelief(
           {
-            scopeId: bound.scopeId,
+            scopeId,
             kind,
             claimKey,
             content,
@@ -1376,6 +1863,7 @@ function forgetTool(
     parameters: {
       type: "object",
       properties: {
+        ...writeScopeParameterProperties(),
         evidence_id: { type: "string" },
         belief_id: { type: "string" },
         value: { type: "string", description: "Value-keyed tombstone target" },
@@ -1408,10 +1896,11 @@ function forgetTool(
           );
         }
         const cryptoShred = optionalBoolean(params, "crypto_shred") ?? true;
+        const scopeId = resolveSingleScope(config, bound.engine, params);
 
         const result = bound.engine.forget(
           {
-            scopeId: bound.scopeId,
+            scopeId,
             ...(evidenceId ? { evidenceId } : {}),
             ...(beliefId ? { beliefId } : {}),
             ...(value ? { value } : {}),
@@ -1441,6 +1930,10 @@ function forgetTool(
   };
 }
 
+type GraphMode = "stats" | "entity" | "neighborhood" | "why";
+
+const GRAPH_MODES = ["stats", "entity", "neighborhood", "why"] as const;
+
 function graphTool(
   state: ExtensionState,
   config: BoundOptions,
@@ -1449,15 +1942,23 @@ function graphTool(
     name: "cortex_graph",
     label: "Cortex Graph",
     description:
-      "Inspect the scope graph: entity neighbourhood, belief provenance (why), contested claims and counts.",
+      "Inspect the scope graph: entity neighbourhood, belief provenance (why), contested claims and counts. stats and entity accept every authorized scope; neighborhood and why stay single-scope.",
     promptSnippet: "Inspect Cortex entities, relations, provenance and contested beliefs",
     promptGuidelines: [
       "Use cortex_graph to inspect entities, relations or the provenance chain behind a belief.",
       "Use cortex_graph with belief_id to audit why a belief is trusted before acting on it.",
+      "Use cortex_graph mode='stats' or mode='entity' with scope_ids to compare several scopes at once.",
     ],
     parameters: {
       type: "object",
       properties: {
+        mode: {
+          type: "string",
+          description:
+            "What to inspect. Defaults from entity / belief_id. stats and entity accept multiple scopes.",
+          enum: [...GRAPH_MODES],
+        },
+        ...readScopeParameterProperties(),
         entity: { type: "string", description: "Entity name to centre the neighbourhood" },
         belief_id: { type: "string", description: "Belief to explain with its derivation tree" },
         depth: {
@@ -1479,13 +1980,39 @@ function graphTool(
         const entity = optionalString(params, "entity");
         const beliefId = optionalString(params, "belief_id");
         const depth = optionalInteger(params, "depth", 2);
+        const mode = resolveGraphMode(params, { entity, beliefId });
+
+        // Only the read-only `stats` / `entity` projections federate; the
+        // per-belief and neighbourhood views stay strictly single-scope (R5).
+        if (mode === "stats" || mode === "entity") {
+          const scopes = resolveReadScopes(config, bound.engine, params);
+          return graphMultiScopeResult(bound.engine, config, scopes, {
+            mode,
+            entity,
+            beliefId,
+            depth,
+          });
+        }
+
+        const scopeParams = scopeParamPresence(params);
+        if (scopeParams.plural !== undefined) {
+          throw invalidRequest(
+            `scope_ids is only supported for mode stats and mode entity, not mode ${mode}`,
+          );
+        }
+        if (scopeParams.singular === ALL_SCOPES_WILDCARD) {
+          throw invalidRequest(
+            `mode ${mode} is strictly single-scope; scope_id "*" is not allowed`,
+          );
+        }
+        const scopeId = resolveSingleScope(config, bound.engine, params);
         const query: GraphInspectQuery = {
           depth,
           ...(entity ? { entity } : {}),
           ...(beliefId ? { beliefId } : {}),
         };
 
-        const graph = bound.engine.graphInspect(bound.scopeId, query);
+        const graph = bound.engine.graphInspect(scopeId, query);
         const summary = [
           `Cortex graph ${graph.scopeId}: ${graph.stats.evidence} evidence, ${graph.stats.beliefs} beliefs, ${graph.stats.entities} entities, ${graph.stats.relations} relations, ${graph.stats.tombstones} tombstone(s).`,
           graph.contested.length > 0
@@ -1498,6 +2025,7 @@ function graphTool(
 
         return textResult(summary, {
           scopeId: graph.scopeId,
+          scopesQueried: [graph.scopeId],
           entities: graph.entities,
           neighborhood: graph.neighborhood,
           why: graph.why,
@@ -1509,6 +2037,118 @@ function graphTool(
       }
     },
   };
+}
+
+function resolveGraphMode(
+  params: Record<string, unknown>,
+  inferred: { entity?: string; beliefId?: string },
+): GraphMode {
+  const raw = params.mode;
+  if (raw === undefined || raw === null) {
+    if (inferred.beliefId) return "why";
+    if (inferred.entity) return "neighborhood";
+    return "stats";
+  }
+  if (typeof raw !== "string" || !(GRAPH_MODES as readonly string[]).includes(raw)) {
+    throw invalidRequest(`mode must be one of: ${GRAPH_MODES.join(", ")}`);
+  }
+  return raw as GraphMode;
+}
+
+interface GraphMultiScopeRequest {
+  mode: "stats" | "entity";
+  entity?: string;
+  beliefId?: string;
+  depth: number;
+}
+
+/** Multi-scope `stats` / `entity` merge — zero synthetic cross-scope edges. */
+function graphMultiScopeResult(
+  engine: CortexEngine,
+  config: BoundOptions,
+  scopes: ResolvedReadScopes,
+  request: GraphMultiScopeRequest,
+): AgentToolResult<Record<string, unknown>> {
+  const scopesQueried = scopes.scopeIds;
+  if (scopesQueried.length === 0) {
+    return textResult("Cortex graph *: no authorized scope.", {
+      scopeId: ALL_SCOPES_WILDCARD,
+      scopesQueried: [],
+      stats: aggregateGraphStats(engine, []).stats,
+      ...(request.mode === "entity" ? { matches: [] } : { entities: [], contested: [] }),
+    });
+  }
+
+  if (request.mode === "entity") {
+    const query = (request.entity ?? "").trim();
+    if (query.length === 0) {
+      throw invalidRequest("entity is required for mode='entity'");
+    }
+    const lookup =
+      scopesQueried.length === 1
+        ? engine.lookupEntity(scopesQueried[0] as string, query)
+        : engine.lookupEntityAcrossScopes(scopesQueried, query);
+    const matches = lookup.matches;
+    return textResult(
+      `Cortex entity "${query}" in ${scopesQueried.join(", ")}: ${matches.length} match(es).`,
+      {
+        scopeId: scopesQueried.length === 1 ? (scopesQueried[0] as string) : ALL_SCOPES_WILDCARD,
+        scopesQueried,
+        query,
+        matches,
+        stats: aggregateGraphStats(engine, scopesQueried).stats,
+      },
+    );
+  }
+
+  const aggregate = aggregateGraphStats(engine, scopesQueried);
+  const entities =
+    scopesQueried.length === 1
+      ? engine.graphInspect(scopesQueried[0] as string).entities
+      : [];
+  const summary = [
+    `Cortex graph ${scopesQueried.length === 1 ? scopesQueried[0] : ALL_SCOPES_WILDCARD}: ${aggregate.stats.evidence} evidence, ${aggregate.stats.beliefs} beliefs, ${aggregate.stats.entities} entities, ${aggregate.stats.relations} relations, ${aggregate.stats.tombstones} tombstone(s) across ${scopesQueried.length} scope(s).`,
+    aggregate.contested.length > 0
+      ? `Contested: ${aggregate.contested.map((belief) => belief.id).join(", ")}`
+      : "Contested: none",
+  ].join("\n");
+  return textResult(summary, {
+    scopeId: scopesQueried.length === 1 ? (scopesQueried[0] as string) : ALL_SCOPES_WILDCARD,
+    scopesQueried,
+    entities,
+    contested: aggregate.contested,
+    stats: aggregate.stats,
+  });
+}
+
+function aggregateGraphStats(
+  engine: CortexEngine,
+  scopeIds: readonly string[],
+): {
+  stats: ReturnType<CortexEngine["graphInspect"]>["stats"];
+  contested: ReturnType<CortexEngine["graphInspect"]>["contested"];
+} {
+  const stats: ReturnType<CortexEngine["graphInspect"]>["stats"] = {
+    evidence: 0,
+    documents: 0,
+    beliefs: 0,
+    entities: 0,
+    relations: 0,
+    autoEntities: 0,
+    autoEntityLinks: 0,
+    tombstones: 0,
+    derivations: 0,
+    communities: 0,
+  };
+  const contested: ReturnType<CortexEngine["graphInspect"]>["contested"] = [];
+  for (const scopeId of scopeIds) {
+    const view = engine.graphInspect(scopeId);
+    for (const key of Object.keys(stats) as Array<keyof typeof stats>) {
+      stats[key] += view.stats[key] ?? 0;
+    }
+    contested.push(...view.contested);
+  }
+  return { stats, contested };
 }
 
 function watchTool(
@@ -1534,6 +2174,7 @@ function watchTool(
           enum: ["list", "create", "deltas"],
           default: "list",
         },
+        ...writeScopeParameterProperties(),
         query: { type: "string", description: "Subject to watch or recall" },
         since_seq: {
           type: "integer",
@@ -1552,13 +2193,12 @@ function watchTool(
         const bound = bindCortex(state, config);
         const action = optionalEnum(params, "action", ["list", "create", "deltas"] as const, "list");
         const query = optionalString(params, "query");
+        // Watches are strictly single-scope, on every action.
+        const scopeId = resolveSingleScope(config, bound.engine, params);
 
         if (action === "create") {
           if (!query) throw new ToolInputError("query is required for action='create'");
-          const watch = bound.engine.createWatch(
-            { scopeId: bound.scopeId, query },
-            bound.principal,
-          );
+          const watch = bound.engine.createWatch({ scopeId, query }, bound.principal);
           return textResult(
             `Watching ${watch.query} in ${watch.scopeId} (${watch.id}).`,
             { action, watch },
@@ -1566,18 +2206,18 @@ function watchTool(
         }
 
         if (action === "list") {
-          const watches = bound.engine.listWatches(bound.scopeId);
+          const watches = bound.engine.listWatches(scopeId);
           return textResult(
             watches.length === 0
-              ? `No active watches in ${bound.scopeId}.`
+              ? `No active watches in ${scopeId}.`
               : `Active watches: ${watches.map((watch) => `${watch.id} (${watch.query})`).join(", ")}`,
-            { action, scopeId: bound.scopeId, watches },
+            { action, scopeId, watches },
           );
         }
 
         const sinceSeq = optionalInteger(params, "since_seq", 0);
         const response = await bound.engine.recall({
-          scopeId: bound.scopeId,
+          scopeId,
           query: query ?? "",
           k: 1,
           maxTokens: 64,
@@ -1593,7 +2233,7 @@ function watchTool(
                     `${delta.watchId} seq=${delta.seq} ${delta.eventType} ${delta.targetId}: ${delta.summary}`,
                 )
                 .join("\n"),
-          { action, scopeId: bound.scopeId, sinceSeq, deltas },
+          { action, scopeId, sinceSeq, deltas },
         );
       } catch (error) {
         return errorResult(error);
