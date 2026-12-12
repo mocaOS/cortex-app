@@ -27,19 +27,26 @@ import {
   verify as cryptoVerify,
 } from "node:crypto";
 
-import { sha256Hex } from "@mocaos/cortex-core";
+import { sha256Hex, type DatabaseHandle } from "@mocaos/cortex-core";
 
-export type HubRole = "reader" | "writer" | "curator" | "admin";
+export type HubRole = "reader" | "writer" | "curator" | "admin" | "auditor";
 export type HubPrincipalKind = "human" | "agent" | "service";
 
+/**
+ * Role ranks. `auditor` deliberately sits *below* `reader`: an auditor may read
+ * hashes, receipts, manifests and the SIEM export, but every payload route
+ * (`recall`, `graph`, ...) still demands `reader`, so `auditor` can never read
+ * evidence or belief plaintext (doc 11 §4.2).
+ */
 const ROLE_RANK: Record<HubRole, number> = {
+  auditor: 0,
   reader: 1,
   writer: 2,
   curator: 3,
   admin: 4,
 };
 
-const ROLES: readonly HubRole[] = ["reader", "writer", "curator", "admin"];
+const ROLES: readonly HubRole[] = ["auditor", "reader", "writer", "curator", "admin"];
 const KINDS: readonly HubPrincipalKind[] = ["human", "agent", "service"];
 
 export const DEFAULT_QPM = 600;
@@ -56,6 +63,8 @@ export interface HubAuthContext {
   kind: HubPrincipalKind;
   /** Principal that owns an agent/service token (doc 05 §4.2 binding rule 4). */
   ownerPrincipalId?: string;
+  /** Replica this credential is bound to, if the key was minted that way. */
+  replicaId?: string;
   /** Token bucket identity — never a plaintext credential. */
   bucketId: string;
   /** Per-minute quota for this bucket (0 = unlimited). */
@@ -76,6 +85,8 @@ export interface ApiKeyRecord {
   keyHash: string;
   createdAt: string;
   createdBy: string;
+  /** Replica identity this key speaks for (`hub.erasure_receipt` attribution). */
+  replicaId?: string;
   revokedAt?: string;
   lastUsedAt?: string;
 }
@@ -90,6 +101,8 @@ export interface MintKeyInput {
   kind?: HubPrincipalKind;
   createdBy?: string;
   notAfter?: number;
+  /** Bind the key to one registered replica id. */
+  replicaId?: string;
 }
 
 /** Mint result: the plaintext secret appears here and nowhere else. */
@@ -126,6 +139,12 @@ export interface HubAuthOptions {
   keys?: MintKeyInput[];
   jwt?: JwtVerifierOptions;
   now?: () => number;
+  /**
+   * Hub SQLite handle. When present, key metadata (hash, scopes, revocation,
+   * `lastUsedAt`) survives a hub restart in the additive `hub_api_keys` table.
+   * Omitted ⇒ the registry stays in-memory only.
+   */
+  db?: DatabaseHandle;
 }
 
 /** Typed auth failure carrying the HTTP status the router should emit. */
@@ -422,10 +441,16 @@ export function verifyJwt(token: string, options: JwtVerifierOptions): JwtVerifi
   }
   mappedScopes.push(...stringList(claims.scopes));
 
-  const role = mappedRoles.reduce<HubRole>(
-    (best, current) => (ROLE_RANK[current] > ROLE_RANK[best] ? current : best),
-    "reader",
-  );
+  // No mapped role keeps the historical `reader` default; a mapped role takes
+  // the highest rank actually granted (so an auditor-only token is an auditor,
+  // never silently promoted to reader).
+  const role: HubRole =
+    mappedRoles.length === 0
+      ? "reader"
+      : mappedRoles.reduce<HubRole>(
+          (best, current) => (ROLE_RANK[current] > ROLE_RANK[best] ? current : best),
+          mappedRoles[0] as HubRole,
+        );
 
   if (kind !== "human" && (role === "curator" || role === "admin")) {
     throw new HubAuthError(
@@ -465,17 +490,98 @@ export function verifyJwt(token: string, options: JwtVerifierOptions): JwtVerifi
 // authenticator
 // ---------------------------------------------------------------------------
 
-/** In-memory key registry (a hub may persist the same records verbatim). */
+/**
+ * Additive, hub-owned key metadata table. Created with
+ * `CREATE TABLE IF NOT EXISTS`, so it never touches a core table, never bumps
+ * `user_version`, and an older hub opening the same file keeps working.
+ * **Only `key_hash` is stored — never a plaintext secret.**
+ */
+const HUB_KEY_STORE_SQL = `
+CREATE TABLE IF NOT EXISTS hub_api_keys (
+  key_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL,
+  allowed_scopes_json TEXT NOT NULL,
+  qpm INTEGER NOT NULL,
+  principal_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  key_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  replica_id TEXT,
+  revoked_at TEXT,
+  last_used_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_hub_api_keys_hash ON hub_api_keys(key_hash);
+`;
+
+interface ApiKeyRow {
+  key_id: string;
+  name: string;
+  role: string;
+  allowed_scopes_json: string;
+  qpm: number;
+  principal_id: string;
+  kind: string;
+  key_hash: string;
+  created_at: string;
+  created_by: string;
+  replica_id: string | null;
+  revoked_at: string | null;
+  last_used_at: string | null;
+}
+
+function recordFromRow(row: ApiKeyRow): ApiKeyRecord {
+  let allowedScopes: string[] = [];
+  try {
+    const parsed = JSON.parse(row.allowed_scopes_json) as unknown;
+    if (Array.isArray(parsed)) {
+      allowedScopes = parsed.filter((scope): scope is string => typeof scope === "string");
+    }
+  } catch {
+    allowedScopes = [];
+  }
+  return {
+    keyId: row.key_id,
+    name: row.name,
+    role: (ROLES as readonly string[]).includes(row.role) ? (row.role as HubRole) : "reader",
+    allowedScopes,
+    qpm: Number(row.qpm),
+    principalId: row.principal_id,
+    kind: (KINDS as readonly string[]).includes(row.kind)
+      ? (row.kind as HubPrincipalKind)
+      : "human",
+    keyHash: row.key_hash,
+    createdAt: row.created_at,
+    createdBy: row.created_by,
+    ...(row.replica_id ? { replicaId: row.replica_id } : {}),
+    ...(row.revoked_at ? { revokedAt: row.revoked_at } : {}),
+    ...(row.last_used_at ? { lastUsedAt: row.last_used_at } : {}),
+  };
+}
+
+/**
+ * Key registry. In-memory by default; when a hub `DatabaseHandle` is supplied
+ * every mint, revocation and `lastUsedAt` touch is mirrored into
+ * `hub_api_keys`, so a restart authenticates the same keys and still rejects
+ * revoked ones.
+ */
 export class HubAuth {
   private readonly keys = new Map<string, ApiKeyRecord>();
   private readonly limiter: RateLimiter;
   private readonly jwt?: JwtVerifierOptions;
   private readonly now: () => number;
+  private readonly db?: DatabaseHandle;
 
   constructor(options: HubAuthOptions = {}) {
     this.now = options.now ?? Date.now;
     this.limiter = new RateLimiter(this.now);
     if (options.jwt) this.jwt = options.jwt;
+    if (options.db) {
+      this.db = options.db;
+      this.db.exec(HUB_KEY_STORE_SQL);
+      for (const record of this.loadPersistedKeys()) this.keys.set(record.keyId, record);
+    }
     for (const key of options.keys ?? []) this.mintKey(key);
   }
 
@@ -483,9 +589,52 @@ export class HubAuth {
     return this.limiter;
   }
 
+  private loadPersistedKeys(): ApiKeyRecord[] {
+    if (!this.db) return [];
+    const rows = this.db
+      .prepare("SELECT * FROM hub_api_keys")
+      .all<ApiKeyRow>();
+    return rows.map(recordFromRow);
+  }
+
+  private recordByHash(keyHash: string): ApiKeyRecord | undefined {
+    for (const record of this.keys.values()) {
+      if (record.keyHash === keyHash) return record;
+    }
+    return undefined;
+  }
+
+  private persistRecord(record: ApiKeyRecord): void {
+    if (!this.db) return;
+    this.db
+      .prepare(
+        `INSERT INTO hub_api_keys
+         (key_id, name, role, allowed_scopes_json, qpm, principal_id, kind, key_hash,
+          created_at, created_by, replica_id, revoked_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.keyId,
+        record.name,
+        record.role,
+        JSON.stringify(record.allowedScopes),
+        record.qpm,
+        record.principalId,
+        record.kind,
+        record.keyHash,
+        record.createdAt,
+        record.createdBy,
+        record.replicaId ?? null,
+        record.revokedAt ?? null,
+        record.lastUsedAt ?? null,
+      );
+  }
+
   /**
    * Mint a key. The returned `key` is the only time the secret is visible.
-   * `secretOverride` exists for bootstrap keys supplied via the environment.
+   * `secretOverride` exists for bootstrap keys supplied via the environment;
+   * re-minting the same secret after a restart reuses the stored record (so a
+   * revoked bootstrap key stays revoked).
    */
   mintKey(input: MintKeyInput, createdBy = "system", secretOverride?: string): MintedKey {
     if (!input.name || input.name.trim().length === 0) {
@@ -519,8 +668,13 @@ export class HubAuth {
 
     const secret = secretOverride ?? `cxk_${randomBytes(32).toString("base64url")}`;
     const keyHash = sha256Hex(secret);
+    const existing = this.recordByHash(keyHash);
+    if (existing) {
+      return { key: secret, keyId: existing.keyId, record: existing };
+    }
     let keyId = `key_${randomBytes(8).toString("hex")}`;
     while (this.keys.has(keyId)) keyId = `key_${randomBytes(8).toString("hex")}`;
+    const replicaId = input.replicaId?.trim();
     const record: ApiKeyRecord = {
       keyId,
       name: input.name.trim(),
@@ -532,8 +686,10 @@ export class HubAuth {
       keyHash,
       createdAt: new Date(this.now()).toISOString(),
       createdBy: input.createdBy ?? createdBy,
+      ...(replicaId ? { replicaId } : {}),
     };
     this.keys.set(keyId, record);
+    this.persistRecord(record);
     return { key: secret, keyId, record };
   }
 
@@ -553,6 +709,9 @@ export class HubAuth {
     const record = this.keys.get(keyId);
     if (!record || record.revokedAt) return false;
     record.revokedAt = new Date(this.now()).toISOString();
+    this.db
+      ?.prepare("UPDATE hub_api_keys SET revoked_at = ? WHERE key_id = ?")
+      .run(record.revokedAt, keyId);
     return true;
   }
 
@@ -595,6 +754,9 @@ export class HubAuth {
       throw new HubAuthError(401, "invalid_api_key", "invalid or revoked API key");
     }
     record.lastUsedAt = new Date(this.now()).toISOString();
+    this.db
+      ?.prepare("UPDATE hub_api_keys SET last_used_at = ? WHERE key_id = ?")
+      .run(record.lastUsedAt, record.keyId);
     return {
       source: "api_key",
       keyId: record.keyId,
@@ -602,6 +764,7 @@ export class HubAuth {
       role: record.role,
       allowedScopes: [...record.allowedScopes],
       kind: record.kind,
+      ...(record.replicaId ? { replicaId: record.replicaId } : {}),
       bucketId: `key:${record.keyId}`,
       qpm: record.qpm,
     };

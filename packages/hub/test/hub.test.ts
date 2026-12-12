@@ -327,6 +327,16 @@ describe("hub GDPR erasure", () => {
       replicaSigner,
     );
 
+    // Compliance mode counts receipts per *registered* replica, so register the
+    // EU replica before sealing — provenance binds it to replicaSigner.
+    const registeredReplica = await http("POST", "/v1/hub/replicas", {
+      replicaId: "replica_eu",
+      principalId: replicaSigner.principalId,
+      scopeIds: ["dept:finance"],
+      region: "eu",
+    }, auth(curatorKey));
+    expect(registeredReplica.status).toBe(201);
+
     const sealed = await http("POST", "/v1/hub/erasure-certificate", {
       scope: "dept:finance",
       evidenceId,
