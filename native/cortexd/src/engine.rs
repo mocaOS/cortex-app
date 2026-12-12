@@ -2704,6 +2704,17 @@ impl Engine {
         });
         if let Some(belief_id) = belief_id {
             let belief = self.gateway.get_belief(belief_id)?;
+            // Legacy `GET /v1/graph?scope=<a>&beliefId=<b>` must fail closed:
+            // inspecting a belief from another scope would otherwise expose
+            // that scope's derivation metadata to a caller who cannot read it.
+            if let Some(belief) = belief.as_ref() {
+                if belief.scope_id != scope_id {
+                    return Err(CortexError::reason(
+                        ReasonCode::ScopeViolation,
+                        format!("belief {belief_id} is not in scope {scope_id}"),
+                    ));
+                }
+            }
             let quotes: Vec<String> = belief
                 .as_ref()
                 .and_then(|belief| belief.metadata.as_ref())
@@ -2719,15 +2730,21 @@ impl Engine {
                 .unwrap_or_default();
             let mut derived_from: Vec<Value> = Vec::new();
             let mut statement = self.gateway.conn().prepare(
-                "SELECT parent_type, parent_id FROM derivations WHERE child_id = ?1 ORDER BY parent_type, parent_id",
+                "SELECT parent_type, parent_id FROM derivations WHERE child_id = ?1 AND scope_id = ?2 ORDER BY parent_type, parent_id",
             )?;
-            let rows = statement.query_map([belief_id], |row| {
+            let rows = statement.query_map(params![belief_id, scope_id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
             for row in rows {
                 let (parent_type, parent_id) = row?;
                 if parent_type == "evidence" {
                     if let Some(evidence) = self.get_evidence(&parent_id)? {
+                        // A manually injected derivation row can name a parent
+                        // in another scope; the parent record itself is the
+                        // authority, so drop it rather than leak its hash/URI.
+                        if evidence.scope_id != scope_id {
+                            continue;
+                        }
                         let quote_verified = quotes.iter().all(|quote| {
                             evidence
                                 .content
@@ -2748,14 +2765,14 @@ impl Engine {
                         }));
                     }
                 } else {
-                    let active = self
-                        .gateway
-                        .get_belief(&parent_id)?
-                        .map(|parent| {
-                            Standing::parse(&parent.standing)
-                                .map(Standing::is_live)
-                                .unwrap_or(false)
-                        })
+                    let Some(parent) = self.gateway.get_belief(&parent_id)? else {
+                        continue;
+                    };
+                    if parent.scope_id != scope_id {
+                        continue;
+                    }
+                    let active = Standing::parse(&parent.standing)
+                        .map(Standing::is_live)
                         .unwrap_or(false);
                     derived_from.push(json!({
                         "parentType": "belief",
@@ -3714,6 +3731,11 @@ fn fuse_arms(arms: &[(&str, f64, &[ArmHit])]) -> Vec<FusedCandidate> {
 
 fn render_fenced(items: &[Value], multi: bool) -> String {
     let mut lines: Vec<String> = Vec::with_capacity(items.len());
+    if items.is_empty() {
+        // doc 03 §7.4: an abstention is an honest empty state that "says so in
+        // words" — the fence must never render as a dangling empty envelope.
+        lines.push("Nothing known.".to_string());
+    }
     for item in items {
         let id = item["id"].as_str().unwrap_or("");
         let scope = item["scopeId"].as_str().unwrap_or("");
