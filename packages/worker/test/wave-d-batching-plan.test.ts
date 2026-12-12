@@ -1021,6 +1021,84 @@ describe("Wave D2 — migrated corroboration edges", () => {
       expect(outcome.verifyFailures).toBe(1);
     }
   }, 60_000);
+
+  test("a forged 0 marker on a post-D1 replay is not recovered as a legacy subset", async () => {
+    // Distinguishes the legacy gate: the replay's signed `belief.assert`
+    // metadata *does* carry `attachedParentIds` (so `hasLegacyReplay` is
+    // false), yet the attached edge's marker is forged back to 0. The direct
+    // signed-set hash cannot match, and only the old "any replay" gate would
+    // reconstruct a subset and wrongly pass.
+    const { engine, human, agent, scopeId } = setup();
+    const alpha = await engine.recordEvidence(
+      {
+        scopeId,
+        content: chunkContent("alpha"),
+        sourceUri: "https://docs.example.com/d2/forged-alpha.md",
+      },
+      human,
+    );
+    const beta = await engine.recordEvidence(
+      {
+        scopeId,
+        content: chunkContent("beta"),
+        sourceUri: "https://docs.example.com/d2/forged-beta.md",
+      },
+      human,
+    );
+    const payload = () => ({
+      entities: [{ name: "Ledger Twelve", type: "Technology", chunks: [0] }],
+      relations: [],
+      claims: [
+        { claimKey: CLAIM_KEY, kind: "fact", content: SHARED_QUOTE, quote: SHARED_QUOTE, chunk: 0 },
+      ],
+    });
+
+    let assertionCalls = 0;
+    const original = engine.assertBeliefBatch.bind(engine);
+    engine.assertBeliefBatch = (async (...args: Parameters<CortexEngine["assertBeliefBatch"]>) => {
+      const batch = await original(...args);
+      assertionCalls += 1;
+      const belief = batch.beliefs[0];
+      if (belief === undefined) return batch;
+      // Post-D1 replay wrote `attached_after_sign = 1`; forge it back to the
+      // legacy default while leaving the `attachedParentIds` metadata intact.
+      engine.db
+        .prepare(`UPDATE derivations SET attached_after_sign = 0 WHERE child_id = ? AND parent_id = ?`)
+        .run(belief.id, beta.id);
+      return batch;
+    }) as CortexEngine["assertBeliefBatch"];
+
+    const llm = mockLlm(payload);
+    const run = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      maxCrossDocChunks: 1,
+      sourceUris: [alpha.sourceUri ?? "", beta.sourceUri ?? ""],
+    }).run();
+
+    expect(assertionCalls).toBeGreaterThanOrEqual(1);
+    const edges = engine.db
+      .prepare(`SELECT parent_id, attached_after_sign FROM derivations`)
+      .all<{ parent_id: string; attached_after_sign: number }>();
+    expect(edges).toHaveLength(2);
+    expect(edges.every((edge) => edge.attached_after_sign === 0)).toBe(true);
+    const replay = engine.db
+      .prepare(
+        `SELECT metadata_json FROM audit_log
+         WHERE entry_type = 'belief.assert'
+           AND metadata_json LIKE '%"attachedParentIds"%'`,
+      )
+      .get<{ metadata_json: string | null }>();
+    // The gate is genuinely exercised: the replay is post-D1 (binding present).
+    const metadata = JSON.parse(replay?.metadata_json ?? "{}") as { attachedParentIds?: unknown };
+    expect(metadata.attachedParentIds).toEqual([beta.id]);
+
+    expect(run.verifyOk).toBe(false);
+    expect(run.verifyFailures).toBe(1);
+  }, 30_000);
 });
 
 /* ------------------- 10. the idempotent audit probe is indexed */
