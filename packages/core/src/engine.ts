@@ -3047,8 +3047,16 @@ export class CortexEngine {
   >();
   /** Per-scope local write generation; part of every visibility watermark. */
   private readonly scopeWriteGeneration = new Map<string, number>();
-  /** Monotonic write epoch: bumps on every engine mutation that can change a memo. */
-  private recallWriteEpoch = 0;
+  /**
+   * Global (cross-scope) write epoch.
+   *
+   * Bumped **only** when an unscoped `noteScopeWrite(undefined)` runs — a
+   * rebuild, an import, a scope-less forget — i.e. when the engine cannot tell
+   * which scope it touched. A scoped write bumps only
+   * `scopeWriteGeneration.get(scopeId)` (plus the DB table epoch trigger), so
+   * writing to `scope:repo-b` never invalidates `scope:repo-a`'s warm maps.
+   */
+  private globalWriteEpoch = 0;
   /** Cumulative AES-GCM decrypt time (deltas feed `stats.phases.decryptMs`). */
   private decryptTotalMs = 0;
   /**
@@ -3183,12 +3191,17 @@ export class CortexEngine {
   // ---- scope visibility memoization (doc 21 §1.2) ----
 
   /**
-   * Marks every memoized scope view stale after a write/forget/rebuild/import.
+   * Marks memoized scope views stale after a write/forget/rebuild/import.
    *
-   * The memo keys combine this epoch with a `(COUNT(*), MAX(seq), …)` watermark
-   * and `PRAGMA data_version` (which advances when *another* connection
-   * commits), so a same-connection write, an external daemon write and a
-   * value-level update are each caught by at least one component.
+   * A scoped write bumps only that scope's generation (and the DB table-epoch
+   * trigger for the rows it actually changed), so unrelated scopes keep their
+   * warm maps. An unscoped write bumps `globalWriteEpoch`, which is part of
+   * every scope's watermark, and drops every cached view.
+   *
+   * Cross-connection commits are caught by `PRAGMA data_version`, raw SQL on
+   * this connection by the `scope_change_epochs` triggers, and writes to tables
+   * the memos do not read (api_keys, traversal_traces, …) by neither — which is
+   * exactly what keeps a warm recall warm on an authenticated daemon.
    */
   private noteScopeWrite(scopeId?: string): void {
     if (typeof scopeId === "string" && scopeId.length > 0) {
@@ -3208,12 +3221,12 @@ export class CortexEngine {
     } else {
       // An unscoped write (`forget` without a scope, a rebuild, an import)
       // cannot tell which scope it touched, so every cached scope view goes.
+      this.globalWriteEpoch += 1;
       this.evidenceVisibilityCache.clear();
       this.beliefVisibilityCache.clear();
       this.liveEvidenceMapCache.clear();
       this.liveBeliefMapCache.clear();
     }
-    this.recallWriteEpoch += 1;
     this.pruneScopeWriteGenerations();
   }
 
@@ -3253,12 +3266,13 @@ export class CortexEngine {
   /**
    * `sqlite3_total_changes()` — an O(1) in-memory counter.
    *
-   * It advances for *every* `INSERT`/`UPDATE`/`DELETE` this connection has
-   * performed since it opened, including raw SQL that bypasses `WriteGateway`,
-   * and it costs zero page reads. Together with `PRAGMA data_version` (external
-   * commits) and the write epoch (engine mutations, which also bump this), it
-   * replaces the full-table `SUM(CASE …)` scans the visibility watermarks used
-   * to run on every recall (~870 MB of `rchar` on the live corpus).
+   * Kept as the *fail-open* watermark component for a legacy / read-only
+   * database that predates `scope_change_epochs`: it advances for every
+   * `INSERT`/`UPDATE`/`DELETE` this connection performed (including raw SQL)
+   * and costs zero page reads, at the price of being connection-wide. The
+   * normal path never reads it, precisely because unrelated writes (the
+   * daemon's `api_keys` usage update, `traversal_traces` inserts) would bust a
+   * warm recall.
    */
   private dbTotalChanges(): number {
     try {
@@ -3272,36 +3286,62 @@ export class CortexEngine {
   }
 
   /**
+   * O(1) per-(scope, table) change epoch written by the SQLite triggers.
+   *
+   * One PRIMARY KEY seek on `scope_change_epochs`. The counter advances only
+   * for the four tables the visibility/dictionary memos read (`evidence`,
+   * `beliefs`, `entities`, `entity_aliases`), from *any* connection and for raw
+   * SQL — so `api_keys` / `traversal_traces` writes never invalidate, and a
+   * write to one scope never invalidates another.
+   *
+   * A legacy database without the metadata table falls back to the
+   * connection-wide `total_changes()` counter (conservative, still correct).
+   */
+  private scopeTableEpoch(
+    scopeId: string,
+    tableName: "evidence" | "beliefs" | "entities" | "entity_aliases",
+  ): number {
+    try {
+      const row = this.writeGateway.get<{ epoch: number | bigint }>(
+        "SELECT epoch FROM scope_change_epochs WHERE scope_id = ? AND table_name = ?",
+        [scopeId, tableName],
+      );
+      return Number(row?.epoch ?? 0);
+    } catch {
+      return this.dbTotalChanges();
+    }
+  }
+
+  /**
    * O(1) visibility watermark for one scope's evidence rows.
    *
-   * The write epoch covers engine mutations, `PRAGMA data_version` covers an
-   * external connection's commit and `total_changes()` covers raw SQL and
-   * value-level updates on this connection — so no page of `evidence` is read
-   * to decide whether the memo is still valid.
+   * `globalWriteEpoch` covers unscoped engine mutations, the per-scope
+   * generation covers scoped engine mutations, `PRAGMA data_version` covers an
+   * external connection's commit and `scopeTableEpoch('evidence')` covers raw
+   * SQL and value-level updates to the exact rows the memo projects.
    */
   private evidenceVisibilityWatermark(scopeId: string): string {
     const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
-    return `${this.recallWriteEpoch}:${local}:${this.dbDataVersion()}:${this.dbTotalChanges()}`;
+    return `${this.globalWriteEpoch}:${local}:${this.dbDataVersion()}:${this.scopeTableEpoch(scopeId, "evidence")}`;
   }
 
   /** O(1) visibility watermark for one scope's belief rows. */
   private beliefVisibilityWatermark(scopeId: string): string {
     const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
-    return `${this.recallWriteEpoch}:${local}:${this.dbDataVersion()}:${this.dbTotalChanges()}`;
+    return `${this.globalWriteEpoch}:${local}:${this.dbDataVersion()}:${this.scopeTableEpoch(scopeId, "beliefs")}`;
   }
 
   /**
    * O(1) dictionary watermark for `loadScopeKnownEntities()`.
    *
-   * Same three-part key as the visibility watermarks: the write epoch covers
-   * `upsertEntityNode` / `promoteAutoGraph` / `linkAcronymAliases` / enrichment,
-   * `total_changes()` covers raw SQL and `data_version` covers an external
-   * commit. The two `COUNT(*)`s this used to carry were already index probes,
-   * but they ran on every recall even when the dictionary was hot.
+   * The dictionary reads `entities` and `entity_aliases`, so both table epochs
+   * are part of the key; `upsertEntityNode` / `promoteAutoGraph` /
+   * `linkAcronymAliases` / enrichment and raw SQL all move at least one of
+   * them, and an external commit moves `data_version`.
    */
   private knownEntityWatermark(scopeId: string): string {
     const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
-    return `${this.recallWriteEpoch}:${local}:${this.dbDataVersion()}:${this.dbTotalChanges()}`;
+    return `${this.globalWriteEpoch}:${local}:${this.dbDataVersion()}:${this.scopeTableEpoch(scopeId, "entities")}:${this.scopeTableEpoch(scopeId, "entity_aliases")}`;
   }
 
   /** Memoized lightweight evidence visibility projection for one scope. */

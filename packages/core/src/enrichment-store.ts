@@ -206,6 +206,36 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
     );
     CREATE INDEX IF NOT EXISTS idx_entity_aliases_entity ON entity_aliases(entity_id);
 
+    -- Wave 5 (perf): the known-entity dictionary memo reads entity_aliases, so
+    -- an alias write must bump this scope's table epoch (the table itself is
+    -- created here, after the gateway schema, so the triggers live here).
+    -- The epoch table is created here too so a bare enrichment-only database
+    -- (tests, tooling) can still install the triggers.
+    CREATE TABLE IF NOT EXISTS scope_change_epochs (
+      scope_id TEXT NOT NULL,
+      table_name TEXT NOT NULL,
+      epoch INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (scope_id, table_name)
+    );
+    CREATE TRIGGER IF NOT EXISTS trg_scope_epoch_aliases_ins
+    AFTER INSERT ON entity_aliases BEGIN
+      INSERT INTO scope_change_epochs (scope_id, table_name, epoch)
+      VALUES (NEW.scope_id, 'entity_aliases', 1)
+      ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_scope_epoch_aliases_upd
+    AFTER UPDATE ON entity_aliases BEGIN
+      INSERT INTO scope_change_epochs (scope_id, table_name, epoch)
+      VALUES (NEW.scope_id, 'entity_aliases', 1)
+      ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_scope_epoch_aliases_del
+    AFTER DELETE ON entity_aliases BEGIN
+      INSERT INTO scope_change_epochs (scope_id, table_name, epoch)
+      VALUES (OLD.scope_id, 'entity_aliases', 1)
+      ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
+    END;
+
     CREATE TABLE IF NOT EXISTS enrichment_state (
       evidence_id TEXT PRIMARY KEY,
       scope_id TEXT NOT NULL,
@@ -308,6 +338,16 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
     );
     CREATE INDEX IF NOT EXISTS idx_synonym_edges_a ON synonym_edges(scope_id, entity_a);
     CREATE INDEX IF NOT EXISTS idx_synonym_edges_b ON synonym_edges(scope_id, entity_b);
+    -- Wave 5 (perf): the PPR synonym arms read
+    -- "WHERE scope_id = ? AND entity_a IN (...) AND cosine >= ?
+    --  ORDER BY cosine DESC, entity_a ASC, entity_b ASC LIMIT n".
+    -- These covering indexes carry the exact sort after the seek key, so the
+    -- bounded arm stops after n rows instead of sorting every edge of the
+    -- matching entities in a temp B-tree.
+    CREATE INDEX IF NOT EXISTS idx_synonym_edges_a_cos
+      ON synonym_edges(scope_id, entity_a, cosine DESC, entity_b ASC);
+    CREATE INDEX IF NOT EXISTS idx_synonym_edges_b_cos
+      ON synonym_edges(scope_id, entity_b, cosine DESC, entity_a ASC);
 
     CREATE TABLE IF NOT EXISTS community_summary_vectors (
       scope_id TEXT NOT NULL,
@@ -349,12 +389,15 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
     CREATE INDEX IF NOT EXISTS idx_subject_mentions_scope_entity ON subject_mentions(scope_id, entity_id, mention_class);
     CREATE INDEX IF NOT EXISTS idx_subject_mentions_scope_evidence ON subject_mentions(scope_id, evidence_id, sentence_index);
     -- Wave 5 (PPR perf): listSubjectMentionsByEntity orders by
-    -- entity_id, sentence_index, start_offset, id. Without the sort columns in
-    -- the index every bounded mention read built a temp B-tree over all of the
-    -- entity's mentions. The trailing mention_class from the old index is kept
-    -- between the seek key and the order columns so a class filter still seeks.
-    CREATE INDEX IF NOT EXISTS idx_subject_mentions_entity_order
-      ON subject_mentions(scope_id, entity_id, mention_class, sentence_index, start_offset, id);
+    -- entity_id, sentence_index, start_offset, id. The sort columns sit between
+    -- the seek key and the class column, so a two-class filter still reads the
+    -- deterministic order straight off the index instead of sorting every
+    -- mention of the requested entities in a temp B-tree. The v1 layout put
+    -- mention_class before the sort columns, which broke that order; it is
+    -- dropped so only one ordered index remains.
+    DROP INDEX IF EXISTS idx_subject_mentions_entity_order;
+    CREATE INDEX IF NOT EXISTS idx_subject_mentions_entity_order_v2
+      ON subject_mentions(scope_id, entity_id, sentence_index, start_offset, id, mention_class);
 
     -- Wave 35 (W35-J3): the rare cross-document join-key index. One row per
     -- (evidence, family, normalized key, offset); the content_hash column is
@@ -392,6 +435,13 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
     );
     CREATE INDEX IF NOT EXISTS idx_semantic_gain_src ON semantic_gain_edges(scope_id, src_evidence_id);
     CREATE INDEX IF NOT EXISTS idx_semantic_gain_dst ON semantic_gain_edges(scope_id, dst_evidence_id);
+    -- Wave 5 (perf): the split PPR gain arms order by
+    -- "gain DESC, src_evidence_id ASC, dst_evidence_id ASC"; these covering
+    -- indexes supply that order directly after the endpoint seek.
+    CREATE INDEX IF NOT EXISTS idx_semantic_gain_src_gain
+      ON semantic_gain_edges(scope_id, src_evidence_id, gain DESC, dst_evidence_id ASC);
+    CREATE INDEX IF NOT EXISTS idx_semantic_gain_dst_gain
+      ON semantic_gain_edges(scope_id, dst_evidence_id, gain DESC, src_evidence_id ASC);
 
     CREATE TABLE IF NOT EXISTS evidence_links (
       id TEXT PRIMARY KEY,
@@ -2663,12 +2713,12 @@ export class EnrichmentStore {
     if (bounded !== undefined) params.push(bounded);
     return this.all<SubjectMentionDbRow>(
       // Wave 5 perf: the deterministic order is `entity_id, sentence_index,
-      // start_offset, id`; without an index carrying those columns SQLite
-      // sorts every mention of every requested entity before applying the
-      // LIMIT. `idx_subject_mentions_entity_order` is the covering seek and is
-      // pinned with `INDEXED BY` so the plan does not depend on whether the
-      // database happens to have `sqlite_stat1` rows yet.
-      `SELECT * FROM subject_mentions INDEXED BY idx_subject_mentions_entity_order
+      // start_offset, id`; `idx_subject_mentions_entity_order_v2` carries those
+      // columns directly after the seek key, so a bounded read stops early
+      // instead of sorting every mention of the requested entities. The plan is
+      // left to SQLite (no INDEXED BY) so a database where the index was
+      // dropped still answers instead of throwing "no such index".
+      `SELECT * FROM subject_mentions
        WHERE ${conditions.join(" AND ")}
        ORDER BY entity_id ASC, sentence_index ASC, start_offset ASC, id ASC${limitClause}`,
       params,

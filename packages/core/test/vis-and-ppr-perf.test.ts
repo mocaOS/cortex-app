@@ -9,17 +9,25 @@
  *     scope_id = ?` projection and no `SUM(CASE …)` watermark scan at all, and
  *     reuses the *same* materialized `id -> row` Map instance in O(1)
  *     (`phases.visibilityMs` far below 5 ms even on a seeded corpus).
+ *  1b. **Unrelated writes never bust a warm recall.** The daemon's
+ *     authenticated-path `UPDATE api_keys SET request_count = …` and its
+ *     `traversal_traces` insert move `total_changes()` yet leave the scope's
+ *     `scope_change_epochs` counters untouched, so recall #2 still does zero
+ *     projection reads; a write into `scope:repo-b` likewise leaves
+ *     `scope:repo-a` warm.
  *  2. **Full invalidation.** The materialized live maps are dropped by every
  *     mutation channel: `recordEvidence`, `assertBelief`, `forget`, raw SQL on
- *     this connection (`total_changes()`) and a commit from an external SQLite
- *     connection (`PRAGMA data_version`).
+ *     this connection (the `scope_change_epochs` triggers) and a commit from an
+ *     external SQLite connection (`PRAGMA data_version` + the same triggers).
  *  3. **Covering indexes.** `EXPLAIN QUERY PLAN` proves each split PPR arm
- *     seeks its intended index (`idx_synonym_edges_a`/`_b`,
+ *     seeks its intended index (`idx_synonym_edges_a_cos`/`_b_cos`,
  *     `idx_relations_scope_from`/`_to`, `idx_semantic_gain_src`/`_dst`), that
- *     the bipartite link order is served by `idx_auto_ent_name_weight` /
- *     `idx_auto_ent_owner_weight` with no temp B-tree, and that
- *     `listSubjectMentionsByEntity` is planned through
- *     `idx_subject_mentions_entity_order`.
+ *     single-seed arms are served in index order with no temp B-tree
+ *     (`idx_auto_ent_name_weight`, `idx_auto_ent_owner_weight`,
+ *     `idx_semantic_gain_src_gain`/`_dst_gain`), and that
+ *     `listSubjectMentionsByEntity` — planned without `INDEXED BY` — reads
+ *     through `idx_subject_mentions_entity_order_v2` and still works after that
+ *     index is dropped.
  *  4. **Bounded synonym fan-out.** `loadSynonymNeighbors` caps each indexed arm
  *     at `limitPerArm` (256 by default) while preserving the exact
  *     deterministic `(entity_a, entity_b)` order and the strongest cosines.
@@ -36,6 +44,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  ApiKeyStore,
   CortexEngine,
   ensureEnrichmentSchema,
   generateKeypair,
@@ -79,6 +88,10 @@ function queryPlan(db: DatabaseHandle, sql: string, params: readonly (string | n
 type PerfInternals = {
   dbTotalChanges(): number;
   dbDataVersion(): number;
+  scopeTableEpoch(
+    scopeId: string,
+    tableName: "evidence" | "beliefs" | "entities" | "entity_aliases",
+  ): number;
   scopeLiveEvidenceMap(scopeId: string): Map<string, { id: string }>;
   scopeLiveBeliefMap(scopeId: string): Map<string, { id: string }>;
   buildEgoGraph(
@@ -102,6 +115,20 @@ type PerfInternals = {
 
 function internals(engine: CortexEngine): PerfInternals {
   return engine as unknown as PerfInternals;
+}
+
+/**
+ * The lightweight visibility projections are the only statements whose SELECT
+ * list carries the projection-only columns; these predicates identify them
+ * without matching the many other `FROM evidence` / `FROM beliefs` reads a
+ * recall legitimately issues.
+ */
+function isEvidenceProjection(sql: string): boolean {
+  return sql.includes("crypto_shred") && /FROM\s+evidence/iu.test(sql);
+}
+
+function isBeliefProjection(sql: string): boolean {
+  return sql.includes("supersedes_belief_id") && /FROM\s+beliefs/iu.test(sql);
 }
 
 /** Records every SQL string the engine prepares while `fn` runs. */
@@ -180,16 +207,13 @@ describe("W5-A zero-scan warm visibility", () => {
 
       // The lightweight visibility projections are the only statements whose
       // SELECT list carries the projection-only columns.
-      const evidenceProjection = (sql: string): boolean =>
-        sql.includes("crypto_shred") && /FROM\s+evidence/iu.test(sql);
-      const beliefProjection = (sql: string): boolean =>
-        sql.includes("supersedes_belief_id") && /FROM\s+beliefs/iu.test(sql);
-      expect(sqls.filter(evidenceProjection)).toEqual([]);
-      expect(sqls.filter(beliefProjection)).toEqual([]);
+      expect(sqls.filter(isEvidenceProjection)).toEqual([]);
+      expect(sqls.filter(isBeliefProjection)).toEqual([]);
       // The old full-table `SUM(CASE …)` watermark scan is gone entirely.
       expect(sqls.filter((sql) => sql.includes("SUM(CASE"))).toEqual([]);
-      // The watermark itself is the O(1) pair only.
-      expect(sqls.some((sql) => /total_changes\(\)/u.test(sql))).toBe(true);
+      // The watermark itself is the O(1) per-(scope, table) epoch seek plus
+      // `PRAGMA data_version`; no connection-wide counter is read.
+      expect(sqls.some((sql) => sql.includes("scope_change_epochs"))).toBe(true);
       expect(sqls.some((sql) => /PRAGMA\s+data_version/iu.test(sql))).toBe(true);
 
       // Same materialized Map instance: O(1), zero allocations.
@@ -200,7 +224,7 @@ describe("W5-A zero-scan warm visibility", () => {
       expect(second.items.map((item) => item.id)).toEqual(warm.items.map((item) => item.id));
       expect(second.stats.phases?.visibilityMs).toBeLessThan(5);
 
-      // The watermark counters themselves are cheap numbers.
+      // The watermark counter is a cheap number.
       expect(typeof internals(engine).dbTotalChanges()).toBe("number");
       expect(Number.isFinite(internals(engine).dbTotalChanges())).toBe(true);
     } finally {
@@ -238,6 +262,115 @@ describe("W5-A zero-scan warm visibility", () => {
       expect(asOf.items.map((item) => item.id)).toContain(beliefId);
       const before = await engine.recall({ ...request, asOfRecorded: NOW - 1 });
       expect(before.items.map((item) => item.id)).not.toContain(beliefId);
+    } finally {
+      engine.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 1b — writes the memos do not read must not bust a warm recall
+// ---------------------------------------------------------------------------
+
+describe("W5-A unrelated-write cache survival", () => {
+  test("an authenticated request's api_keys usage update and traversal trace keep the warm maps", async () => {
+    const fixture = setup();
+    const { engine, human, scopeId } = fixture;
+    try {
+      const { evidenceId } = await seedCorpus(fixture);
+      const request = { scopeId, query: "W5A-ALPHA-7 settlement window" };
+      const warm = await engine.recall(request);
+      expect(warm.items.map((item) => item.id)).toContain(evidenceId);
+      const evidenceMapBefore = internals(engine).scopeLiveEvidenceMap(scopeId);
+      const beliefMapBefore = internals(engine).scopeLiveBeliefMap(scopeId);
+      const changesBefore = internals(engine).dbTotalChanges();
+
+      // Exactly what the daemon does on an authenticated POST /v1/recall: the
+      // key store bumps request_count on the SAME connection, then a trace row
+      // is written. Both move `total_changes()`, neither touches the scope's
+      // visibility tables.
+      const keyStore = new ApiKeyStore(engine.db, () => NOW);
+      const created = keyStore.create({ name: "w5a-agent", role: "read", scopes: [scopeId] });
+      const first = keyStore.verify(created.key);
+      expect(first.ok).toBe(true);
+      const second = keyStore.verify(created.key);
+      expect(second.ok).toBe(true);
+      expect(second.ok ? second.record.requestCount : -1).toBe(2);
+
+      engine.enrichmentStore.recordTraversalTrace({
+        scopeId,
+        queryHash: "w5a-auth-path",
+        confidence: 0.9,
+        tau: 0.55,
+        policyJson: "{}",
+        reasonCodes: ["tau_high"],
+        rounds: 1,
+        llmCalls: 0,
+        evidenceIds: [evidenceId],
+      });
+
+      // The adversary's premise: a connection-wide counter really did move.
+      expect(internals(engine).dbTotalChanges()).toBeGreaterThan(changesBefore);
+
+      const { result: third, sqls } = await capturePrepare(engine, () => engine.recall(request));
+      expect(sqls.filter(isEvidenceProjection)).toEqual([]);
+      expect(sqls.filter(isBeliefProjection)).toEqual([]);
+      expect(internals(engine).scopeLiveEvidenceMap(scopeId)).toBe(evidenceMapBefore);
+      expect(internals(engine).scopeLiveBeliefMap(scopeId)).toBe(beliefMapBefore);
+      expect(third.items.map((item) => item.id)).toEqual(warm.items.map((item) => item.id));
+      expect(third.stats.phases?.visibilityMs).toBeLessThan(5);
+
+      // And the original human is still the untouched sibling case: an
+      // evidence write does invalidate (the trigger is not a no-op).
+      const epochBefore = internals(engine).scopeTableEpoch(scopeId, "evidence");
+      engine.db.exec(`UPDATE evidence SET status = 'active' WHERE id = '${evidenceId}'`);
+      expect(internals(engine).scopeTableEpoch(scopeId, "evidence")).toBeGreaterThan(epochBefore);
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("a write into scope:repo-b keeps scope:repo-a's warm maps", async () => {
+    const fixture = setup();
+    const { engine, human, scopeId } = fixture;
+    const scopeB = engine.createScope(
+      { id: "scope:w5a-repo-b", name: "repo b", kind: "team" },
+      human,
+    ).id;
+    try {
+      const { evidenceId } = await seedCorpus(fixture);
+      const request = { scopeId, query: "W5A-ALPHA-7 settlement window" };
+      const warm = await engine.recall(request);
+      expect(warm.items.map((item) => item.id)).toContain(evidenceId);
+      const evidenceMapBefore = internals(engine).scopeLiveEvidenceMap(scopeId);
+      const epochBefore = internals(engine).scopeTableEpoch(scopeId, "evidence");
+
+      // A real engine write into another scope: bumps only repo-b.
+      const other = await engine.recordEvidence(
+        {
+          scopeId: scopeB,
+          content: "W5A-SIERRA-5 belongs to the second repository only.",
+          sourceClass: "test",
+          assertedBy: human.principalId,
+        },
+        human,
+      );
+      expect(internals(engine).scopeTableEpoch(scopeId, "evidence")).toBe(epochBefore);
+      expect(internals(engine).scopeTableEpoch(scopeB, "evidence")).toBeGreaterThan(0);
+
+      const { result: second, sqls } = await capturePrepare(engine, () => engine.recall(request));
+      expect(sqls.filter(isEvidenceProjection)).toEqual([]);
+      expect(sqls.filter(isBeliefProjection)).toEqual([]);
+      expect(internals(engine).scopeLiveEvidenceMap(scopeId)).toBe(evidenceMapBefore);
+      expect(second.items.map((item) => item.id)).toEqual(warm.items.map((item) => item.id));
+      expect(second.stats.phases?.visibilityMs).toBeLessThan(5);
+
+      // The other scope sees its own write on the very next recall.
+      const otherRecall = await engine.recall({
+        scopeId: scopeB,
+        query: "W5A-SIERRA-5 second repository",
+      });
+      expect(otherRecall.items.map((item) => item.id)).toContain(other.id);
     } finally {
       engine.close();
     }
@@ -312,7 +445,7 @@ describe("W5-A materialized map invalidation", () => {
     }
   });
 
-  test("raw SQL on the same connection is caught by total_changes()", async () => {
+  test("raw SQL on the same connection is caught by the scope_change_epochs trigger", async () => {
     const fixture = setup();
     const { engine, scopeId } = fixture;
     try {
@@ -320,11 +453,11 @@ describe("W5-A materialized map invalidation", () => {
       await engine.recall({ scopeId, query: "W5A-ALPHA-7 settlement" });
       const before = internals(engine).scopeLiveEvidenceMap(scopeId);
       expect(before.has(evidenceId)).toBe(true);
-      const changesBefore = internals(engine).dbTotalChanges();
+      const epochBefore = internals(engine).scopeTableEpoch(scopeId, "evidence");
 
-      // Bypasses WriteGateway AND noteScopeWrite: only `total_changes()` moves.
+      // Bypasses WriteGateway AND noteScopeWrite: only the SQL trigger moves.
       engine.db.exec(`UPDATE evidence SET status = 'retracted' WHERE id = '${evidenceId}'`);
-      expect(internals(engine).dbTotalChanges()).toBeGreaterThan(changesBefore);
+      expect(internals(engine).scopeTableEpoch(scopeId, "evidence")).toBeGreaterThan(epochBefore);
 
       const after = internals(engine).scopeLiveEvidenceMap(scopeId);
       expect(after).not.toBe(before);
@@ -360,6 +493,7 @@ describe("W5-A materialized map invalidation", () => {
       expect(warm.items.map((item) => item.id)).toContain(doc.id);
       const mapBefore = internals(engine).scopeLiveEvidenceMap(scope.id);
       const versionBefore = internals(engine).dbDataVersion();
+      const epochBefore = internals(engine).scopeTableEpoch(scope.id, "evidence");
 
       const external = openDatabase(dbPath);
       try {
@@ -371,6 +505,9 @@ describe("W5-A materialized map invalidation", () => {
       }
 
       expect(internals(engine).dbDataVersion()).not.toBe(versionBefore);
+      // The trigger is part of the schema, so it fires for the external
+      // writer too: both watermark components move.
+      expect(internals(engine).scopeTableEpoch(scope.id, "evidence")).toBeGreaterThan(epochBefore);
       const mapAfter = internals(engine).scopeLiveEvidenceMap(scope.id);
       expect(mapAfter).not.toBe(mapBefore);
       expect(mapAfter.has(doc.id)).toBe(false);
@@ -390,8 +527,8 @@ describe("W5-A materialized map invalidation", () => {
 
 /**
  * The exact statements the PPR ego-graph issues, mirrored from the
- * implementation. Each must be an index seek (`SEARCH … USING INDEX`), never a
- * whole-table scan.
+ * implementation (production shape: an `IN` list of several seeds). Each must be
+ * an index seek (`SEARCH … USING INDEX`), never a whole-table scan.
  */
 const PPR_ARM_STATEMENTS: ReadonlyArray<{
   name: string;
@@ -406,7 +543,7 @@ const PPR_ARM_STATEMENTS: ReadonlyArray<{
            WHERE scope_id = ? AND entity_a IN (?, ?) AND cosine >= ?
            ORDER BY cosine DESC, entity_a ASC, entity_b ASC LIMIT ?`,
     params: [SCOPE, "ent_a", "ent_b", 0.82, 256],
-    index: "idx_synonym_edges_a",
+    index: "idx_synonym_edges_a_cos",
     forbiddenScan: "SCAN synonym_edges",
   },
   {
@@ -415,7 +552,7 @@ const PPR_ARM_STATEMENTS: ReadonlyArray<{
            WHERE scope_id = ? AND entity_b IN (?, ?) AND cosine >= ?
            ORDER BY cosine DESC, entity_a ASC, entity_b ASC LIMIT ?`,
     params: [SCOPE, "ent_a", "ent_b", 0.82, 256],
-    index: "idx_synonym_edges_b",
+    index: "idx_synonym_edges_b_cos",
     forbiddenScan: "SCAN synonym_edges",
   },
   {
@@ -435,6 +572,9 @@ const PPR_ARM_STATEMENTS: ReadonlyArray<{
     forbiddenScan: "SCAN relations",
   },
   {
+    // Multi-seed arms sort in a temp B-tree (the ORDER BY starts with `gain`,
+    // not the endpoint), but the covering `_gain` index keeps the scan
+    // index-only; SQLite prefers the narrower endpoint index here.
     name: "semantic_gain_edges arm A (src)",
     sql: `SELECT src_evidence_id, dst_evidence_id, gain, integrity,
                  src_content_hash, dst_content_hash
@@ -475,13 +615,61 @@ const PPR_ARM_STATEMENTS: ReadonlyArray<{
     forbiddenScan: "SCAN auto_entity_links",
   },
   {
+    // No INDEXED BY: the planner picks the ordered covering index on its own.
     name: "subject_mentions by entity (deterministic order prefix)",
-    sql: `SELECT * FROM subject_mentions INDEXED BY idx_subject_mentions_entity_order
+    sql: `SELECT * FROM subject_mentions
            WHERE scope_id = ? AND entity_id IN (?, ?) AND mention_class IN (?, ?)
            ORDER BY entity_id ASC, sentence_index ASC, start_offset ASC, id ASC LIMIT ?`,
     params: [SCOPE, "ent_a", "ent_b", "primary", "explicit", 256],
-    index: "idx_subject_mentions_entity_order",
+    index: "idx_subject_mentions_entity_order_v2",
     forbiddenScan: "SCAN subject_mentions",
+  },
+];
+
+/**
+ * The same arms with one seed. With a single `IN (?)` SQLite treats the value
+ * as an equality and the covering sort index serves the ORDER BY directly, so
+ * these must show no temp B-tree.
+ */
+const SINGLE_SEED_SORTED_ARMS: ReadonlyArray<{
+  name: string;
+  sql: string;
+  params: Array<string | number>;
+  index: string;
+}> = [
+  {
+    name: "synonym_edges arm A (single seed)",
+    sql: `SELECT entity_a, entity_b, cosine FROM synonym_edges
+           WHERE scope_id = ? AND entity_a IN (?) AND cosine >= ?
+           ORDER BY cosine DESC, entity_a ASC, entity_b ASC LIMIT ?`,
+    params: [SCOPE, "ent_a", 0.82, 256],
+    index: "idx_synonym_edges_a_cos",
+  },
+  {
+    name: "synonym_edges arm B (single seed)",
+    sql: `SELECT entity_a, entity_b, cosine FROM synonym_edges
+           WHERE scope_id = ? AND entity_b IN (?) AND cosine >= ?
+           ORDER BY cosine DESC, entity_a ASC, entity_b ASC LIMIT ?`,
+    params: [SCOPE, "ent_a", 0.82, 256],
+    index: "idx_synonym_edges_b_cos",
+  },
+  {
+    name: "semantic_gain_edges arm A (single seed)",
+    sql: `SELECT src_evidence_id, dst_evidence_id, gain, integrity,
+                 src_content_hash, dst_content_hash
+            FROM semantic_gain_edges WHERE scope_id = ? AND src_evidence_id IN (?)
+           ORDER BY gain DESC, src_evidence_id ASC, dst_evidence_id ASC LIMIT 96`,
+    params: [SCOPE, "ev_a"],
+    index: "idx_semantic_gain_src_gain",
+  },
+  {
+    name: "semantic_gain_edges arm B (single seed)",
+    sql: `SELECT src_evidence_id, dst_evidence_id, gain, integrity,
+                 src_content_hash, dst_content_hash
+            FROM semantic_gain_edges WHERE scope_id = ? AND dst_evidence_id IN (?)
+           ORDER BY gain DESC, src_evidence_id ASC, dst_evidence_id ASC LIMIT 96`,
+    params: [SCOPE, "ev_a"],
+    index: "idx_semantic_gain_dst_gain",
   },
 ];
 
@@ -492,7 +680,11 @@ describe("W5-A PPR covering indexes", () => {
       const names = [
         "idx_auto_ent_name_weight",
         "idx_auto_ent_owner_weight",
-        "idx_subject_mentions_entity_order",
+        "idx_subject_mentions_entity_order_v2",
+        "idx_synonym_edges_a_cos",
+        "idx_synonym_edges_b_cos",
+        "idx_semantic_gain_src_gain",
+        "idx_semantic_gain_dst_gain",
       ] as const;
       const found = engine.db
         .prepare(
@@ -502,6 +694,12 @@ describe("W5-A PPR covering indexes", () => {
         .all<{ name: string }>(...names)
         .map((row) => row.name);
       expect(found).toEqual([...names].sort());
+      // The superseded v1 mention index is gone, so only one ordered index
+      // exists per table.
+      const superseded = engine.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
+        .all<{ name: string }>("idx_subject_mentions_entity_order");
+      expect(superseded).toEqual([]);
     } finally {
       engine.close();
     }
@@ -526,11 +724,25 @@ describe("W5-A PPR covering indexes", () => {
     }
   });
 
-  test("the auto_entity_links single-seed order needs no temp B-tree sort", () => {
+  test("single-seed arms are served in index order (no temp B-tree sort)", () => {
     const { engine } = setup();
     try {
-      for (const statement of PPR_ARM_STATEMENTS.filter((entry) =>
-        entry.name.startsWith("auto_entity_links"),
+      for (const statement of SINGLE_SEED_SORTED_ARMS) {
+        const plan = queryPlan(engine.db, statement.sql, statement.params).join("\n");
+        expect({ name: statement.name, plan }).toEqual({
+          name: statement.name,
+          plan: expect.stringContaining(statement.index),
+        });
+        expect({ name: statement.name, plan }).toEqual({
+          name: statement.name,
+          plan: expect.not.stringContaining("TEMP B-TREE"),
+        });
+      }
+      // The auto_entity_links and subject_mentions single-seed plans too.
+      for (const statement of PPR_ARM_STATEMENTS.filter(
+        (entry) =>
+          entry.name.startsWith("auto_entity_links") ||
+          entry.name.startsWith("subject_mentions"),
       )) {
         const plan = queryPlan(engine.db, statement.sql, statement.params).join("\n");
         expect({ name: statement.name, plan }).toEqual({
@@ -543,7 +755,7 @@ describe("W5-A PPR covering indexes", () => {
     }
   });
 
-  test("listSubjectMentionsByEntity issues the ordered covering-index read", () => {
+  test("listSubjectMentionsByEntity issues the ordered read with no INDEXED BY", () => {
     const { engine, scopeId } = setup();
     try {
       engine.enrichmentStore.upsertSubjectMentions(
@@ -583,15 +795,71 @@ describe("W5-A PPR covering indexes", () => {
       }
       const statement = sqls.find((sql) => /FROM\s+subject_mentions/iu.test(sql));
       expect(statement).toBeDefined();
-      expect(statement).toContain("INDEXED BY idx_subject_mentions_entity_order");
+      // No INDEXED BY: a missing index can never throw "no such index".
+      expect(statement).not.toContain("INDEXED BY");
       const plan = queryPlan(engine.db, statement as string, [
         scopeId,
         "ent_a",
         "primary",
         16,
       ]).join("\n");
-      expect(plan).toContain("idx_subject_mentions_entity_order");
+      expect(plan).toContain("idx_subject_mentions_entity_order_v2");
       expect(plan).not.toContain("SCAN subject_mentions");
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("listSubjectMentionsByEntity survives the ordered index being dropped", () => {
+    const { engine, scopeId } = setup();
+    try {
+      engine.enrichmentStore.upsertSubjectMentions(
+        scopeId,
+        "ev_dropped_index",
+        [
+          {
+            sentenceIndex: 0,
+            startOffset: 0,
+            endOffset: 6,
+            entityId: "ent_a",
+            surface: "Aurora",
+            normalizedSurface: "aurora",
+            mentionClass: "primary",
+            sentenceText: "Aurora sentence.",
+          },
+          {
+            sentenceIndex: 1,
+            startOffset: 20,
+            endOffset: 26,
+            entityId: "ent_a",
+            surface: "Aurora",
+            normalizedSurface: "aurora",
+            mentionClass: "explicit",
+            sentenceText: "Another Aurora sentence.",
+          },
+        ],
+        NOW,
+      );
+      // Simulate an operator / legacy database that dropped the index. The
+      // read must still answer (no "SQLiteError: no such index").
+      engine.db.exec("DROP INDEX IF EXISTS idx_subject_mentions_entity_order_v2");
+      const rows = engine.enrichmentStore.listSubjectMentionsByEntity(
+        scopeId,
+        ["ent_a"],
+        ["primary", "explicit"],
+        16,
+      );
+      expect(rows.map((row) => row.sentenceIndex)).toEqual([0, 1]);
+      // And the plan is still an index-backed seek, just a different one.
+      const plan = queryPlan(
+        engine.db,
+        `SELECT * FROM subject_mentions
+          WHERE scope_id = ? AND entity_id IN (?) AND mention_class IN (?, ?)
+          ORDER BY entity_id ASC, sentence_index ASC, start_offset ASC, id ASC LIMIT ?`,
+        [scopeId, "ent_a", "primary", "explicit", 16],
+      ).join("\n");
+      expect(plan).not.toContain("no such index");
+      expect(plan).toContain("SEARCH subject_mentions");
     } finally {
       engine.close();
     }
