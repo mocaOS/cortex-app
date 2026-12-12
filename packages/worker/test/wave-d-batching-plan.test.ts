@@ -792,13 +792,36 @@ describe("Wave D2 — migrated corroboration edges", () => {
     "The ledger keeps its audit status and owner for every settlement.";
   const CLAIM_KEY = "ledger_twelve#audit_status";
 
-  /** Adds D1's additive columns to a database created before the merge. */
+  /**
+   * Adds D1's additive columns to a database created before the merge.
+   *
+   * On merged `main` a fresh engine already creates them, so each `ALTER` is
+   * gated on `PRAGMA table_info`: the helper is a no-op on the D1 schema and a
+   * real migration only on a pre-D1 database. Either way the semantics the
+   * tests rely on hold, because both the `ALTER TABLE` default and D1's
+   * `CREATE TABLE` default are `attached_after_sign = 0` / `signed_invalid_at_set
+   * = 0`.
+   */
   function migrateToD1Schema(engine: CortexEngine): void {
-    engine.db.exec(`
-      ALTER TABLE derivations ADD COLUMN attached_after_sign INTEGER NOT NULL DEFAULT 0;
-      ALTER TABLE beliefs ADD COLUMN signed_invalid_at INTEGER;
-      ALTER TABLE beliefs ADD COLUMN signed_invalid_at_set INTEGER NOT NULL DEFAULT 0;
-    `);
+    const hasColumn = (table: string, column: string): boolean =>
+      engine.db
+        .prepare(`PRAGMA table_info(${table})`)
+        .all<{ name: string }>()
+        .some((row) => row.name === column);
+    const addColumn = (table: string, column: string, ddl: string): void => {
+      if (!hasColumn(table, column)) engine.db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+    };
+    addColumn(
+      "derivations",
+      "attached_after_sign",
+      "attached_after_sign INTEGER NOT NULL DEFAULT 0",
+    );
+    addColumn("beliefs", "signed_invalid_at", "signed_invalid_at INTEGER");
+    addColumn(
+      "beliefs",
+      "signed_invalid_at_set",
+      "signed_invalid_at_set INTEGER NOT NULL DEFAULT 0",
+    );
   }
 
   function chunkContent(marker: string): string {
@@ -857,13 +880,50 @@ describe("Wave D2 — migrated corroboration edges", () => {
       sourceUris: [alpha.sourceUri ?? "", beta.sourceUri ?? ""],
     }).run();
 
-    // The baseline the real migration produces: two flag-0 derivations, one
-    // idempotent replay, and the original author-signed payload hash.
+    // Real D1 writes: the corroboration replay (second chunk) marks its edge
+    // `attached_after_sign = 1` and records the attached parent in the signed
+    // `belief.assert` metadata. A database that was corroborated *before* D1,
+    // then migrated, instead shows the `ALTER TABLE … DEFAULT 0` marker on
+    // both edges and a replay without the `attachedParentIds` binding. Rewind
+    // exactly those two facts — never the author-signed `payload_hash` — so the
+    // tests exercise the real legacy state on the merged schema.
     const firstDerivations = engine.db
-      .prepare(`SELECT parent_id, attached_after_sign FROM derivations`)
-      .all<{ parent_id: string; attached_after_sign: number }>();
+      .prepare(`SELECT child_id, parent_id, attached_after_sign FROM derivations`)
+      .all<{ child_id: string; parent_id: string; attached_after_sign: number }>();
     expect(firstDerivations).toHaveLength(2);
-    expect(firstDerivations.every((edge) => edge.attached_after_sign === 0)).toBe(true);
+    const corroboratedBeliefId = firstDerivations[0]?.child_id ?? "";
+    expect(corroboratedBeliefId).not.toBe("");
+    engine.db
+      .prepare(`UPDATE derivations SET attached_after_sign = 0 WHERE child_id = ?`)
+      .run(corroboratedBeliefId);
+    for (const replay of engine.db
+      .prepare(
+        `SELECT seq, metadata_json FROM audit_log
+         WHERE entry_type = 'belief.assert' AND target_id = ?`,
+      )
+      .all<{ seq: number; metadata_json: string | null }>(corroboratedBeliefId)) {
+      const metadata = JSON.parse(replay.metadata_json ?? "{}") as Record<string, unknown>;
+      if (metadata["idempotent"] !== true || !("attachedParentIds" in metadata)) continue;
+      delete metadata["attachedParentIds"];
+      engine.db
+        .prepare(`UPDATE audit_log SET metadata_json = ? WHERE seq = ?`)
+        .run(JSON.stringify(metadata), replay.seq);
+    }
+    const legacyDerivations = engine.db
+      .prepare(`SELECT attached_after_sign FROM derivations WHERE child_id = ?`)
+      .all<{ attached_after_sign: number }>(corroboratedBeliefId);
+    expect(legacyDerivations).toHaveLength(2);
+    expect(legacyDerivations.every((edge) => edge.attached_after_sign === 0)).toBe(true);
+    const legacyReplays = engine.db
+      .prepare(
+        `SELECT metadata_json FROM audit_log
+         WHERE entry_type = 'belief.assert' AND target_id = ?`,
+      )
+      .all<{ metadata_json: string | null }>(corroboratedBeliefId)
+      .map((row) => JSON.parse(row.metadata_json ?? "{}") as Record<string, unknown>)
+      .filter((metadata) => metadata["idempotent"] === true);
+    expect(legacyReplays).toHaveLength(1);
+    expect("attachedParentIds" in (legacyReplays[0] ?? {})).toBe(false);
 
     let assertionCalls = 0;
     const original = engine.assertBeliefBatch.bind(engine);
