@@ -427,9 +427,9 @@ Rules:
 
 Shipped HTTP surface (`packages/cli/src/server.ts`):
 
-- `POST /v1/ingest/batch` accepts raster uploads (`png`, `jpeg`, `webp`, `tiff`; also `gif`/`svg` as servable types). Each image is stripped of EXIF/metadata **before** `media.sha256` is computed, so the signed hash and the stored `dataBase64` describe the same clean bytes. One upload yields one signed Evidence record with a `cryptoShred`-capable key.
-- `GET /v1/evidence/{id}/media` (and `HEAD`) returns the decrypted inline raster with its recorded `content-type`, re-hashing the bytes against `media.sha256` first; headers are `nosniff`, `default-src 'none'; sandbox`, `private, no-store`. A caller whose key does not own the record's scope gets `403 scope_forbidden`.
-- Error codes: `evidence.media.hash_mismatch` when the decrypted bytes no longer match the signed hash (a swapped or corrupted blob is never served under the original record), and `evidence.media.not_found` for a retracted record, a record without inline media, a non-raster MIME type, or invalid/empty base64 — a shredded blob is a `404`, never stale bytes.
+- `POST /v1/ingest/batch` accepts raster uploads `png`, `jpeg`, `webp` and `gif` (10 MiB cap). Magic bytes are checked first, so a renamed non-raster is rejected as `invalid_image`. Each image is stripped of EXIF/metadata **before** `media.sha256` is computed, so the signed hash and the stored `dataBase64` describe the same clean bytes. One upload yields one signed Evidence record with a `cryptoShred`-capable key. `image/svg+xml` is never treated as a raster (SVG is executable markup), and `image/tiff` is not in the shipped raster stripper/media allowlist.
+- `GET /v1/evidence/{id}/media` (and `HEAD`) returns the decrypted inline raster — `image/png`, `image/jpeg`, `image/webp` or `image/gif` only — with its recorded `content-type`, re-hashing the bytes against `media.sha256` first; headers are `nosniff`, `default-src 'none'; sandbox`, `private, no-store`. A caller whose key does not own the record's scope gets `403 scope_forbidden`.
+- Error codes: `evidence.media.hash_mismatch` when the decrypted bytes no longer match the signed hash (a swapped or corrupted blob is never served under the original record), and `evidence.media.not_found` for a retracted record, a record without inline media, a non-raster MIME type (including `image/svg+xml` and `image/tiff`), or invalid/empty base64 — a shredded blob is a `404`, never stale bytes.
 
 ### 5.2 Embedding and reranking media
 

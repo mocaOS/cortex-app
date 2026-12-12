@@ -577,6 +577,8 @@ describe("cortex_work — by-id actions stay inside the resolved scope", () => {
     const denied = await h.rawTool("cortex_work", { action: "get", id: orderId });
     expect(denied.result.isError).toBe(true);
     expect(errorCode(denied)).toBe("scope_violation");
+    // the refusal must not disclose the order's scope through message or details
+    expect(JSON.stringify(denied)).not.toContain(REPO_B);
 
     // naming an allowed-but-wrong scope is still rejected: the order's scope
     // decides, not the caller's decoy
@@ -587,6 +589,7 @@ describe("cortex_work — by-id actions stay inside the resolved scope", () => {
     });
     expect(decoy.result.isError).toBe(true);
     expect(errorCode(decoy)).toBe("scope_violation");
+    expect(JSON.stringify(decoy)).not.toContain(REPO_B);
   });
 });
 

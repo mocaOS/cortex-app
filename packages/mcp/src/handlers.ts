@@ -1671,10 +1671,15 @@ function assertWorkOrderScope(
   scopeId: string,
   args: Args,
 ): void {
+  // Fail closed before naming anything: an order outside the caller's
+  // allowlist must not leak its scope through the message or details.
+  if (!callerAllowsScope(ctx, order.scopeId)) {
+    throw new ToolError("scope_violation", "work order is outside the caller's allowed scopes", {
+      details: { work_order_id: order.id },
+    });
+  }
   const concreteScope = typeof args.scope_id === "string" && args.scope_id.length > 0;
-  const allowed =
-    concreteScope ? order.scopeId === scopeId : callerAllowsScope(ctx, order.scopeId);
-  if (allowed) return;
+  if (!concreteScope || order.scopeId === scopeId) return;
   throw new ToolError(
     "scope_violation",
     `work order ${order.id} belongs to scope ${order.scopeId}, not ${scopeId}`,
@@ -1683,7 +1688,6 @@ function assertWorkOrderScope(
         work_order_id: order.id,
         scope_id: order.scopeId,
         requested_scope_id: scopeId,
-        ...(ctx.allowedScopes === undefined ? {} : { allowed_scopes: [...ctx.allowedScopes] }),
       },
     },
   );
