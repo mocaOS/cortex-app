@@ -500,9 +500,10 @@ export interface LaunchdPlistOptions extends ServiceUnitOptions {
  * Render a complete macOS LaunchAgent property list for one Cortex daemon.
  *
  * Deterministic like the systemd unit: re-installing is a byte-for-byte
- * idempotent write, `--dry-run` output diffs against the installed plist, and
- * every caller-supplied value is screened for control characters and XML
- * escaped before it lands in a `<string>`.
+ * idempotent write, `--dry-run` output diffs against the installed plist except
+ * for env-file values, which are shown as [REDACTED] on display, and every
+ * caller-supplied value is screened for control characters and XML escaped
+ * before it lands in a `<string>`.
  *
  * The plist starts `cortex serve` with the same absolute interpreter, data
  * directory and validated host/port the systemd unit names. The env file is
