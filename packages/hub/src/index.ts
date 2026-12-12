@@ -38,11 +38,30 @@ export {
 } from "./metrics.ts";
 
 export {
+  HubComplianceStore,
+  RECEIPT_DEADLINE_HOURS_DEFAULT,
+  createNegativeErasureReceipt,
+  negativeErasureReceiptId,
+  verifyNegativeErasureReceipt,
+  type ErasureReceiptKind,
+  type ErasureReplicaState,
+  type ErasureReplicaStatus,
+  type ErasureRequestManifest,
+  type ErasureRequestRecord,
+  type NegativeErasureReceipt,
+  type NewNegativeErasureReceipt,
+  type RegisteredReplica,
+  type RegisterReplicaInput,
+  type ReplicaStatus,
+} from "./compliance.ts";
+
+export {
   createTeamHub,
   verifyErasureCertificate,
   type ErasureCertificate,
   type ErasureCertificateBody,
   type ErasureManifestEntry,
+  type ErasureReplicaSummaryEntry,
   type ErasureVerification,
   type TeamHub,
   type TeamHubOptions,

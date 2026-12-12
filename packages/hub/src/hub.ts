@@ -8,6 +8,15 @@
  * (`role === "curator"`), `/metrics` is admin-only, and
  * `/v1/hub/erasure-certificate` seals crypto-shredding plus signed per-replica
  * `DeletionReceipt`s into one verifiable JSON certificate.
+ *
+ * Hardening layers on top of that frozen surface:
+ * - `hub_api_keys` persists key metadata (hash only) so keys survive restarts.
+ * - `hub_replicas` / `hub_erasure_requests` make erasure deadlines
+ *   hub-authoritative: an overdue replica is `non_compliant` and its reads of
+ *   the scope are `403 replica_non_compliant` until a verified receipt lands.
+ * - `hub_scope_residency` enforces `hub.residency` on replica sync pulls.
+ * - `GET /v1/audit/siem` streams content-free, hash-chained audit entries with
+ *   a signed checkpoint.
  */
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -60,6 +69,16 @@ import {
   type MintedKey,
 } from "./auth.ts";
 import {
+  HubComplianceStore,
+  RECEIPT_DEADLINE_HOURS_DEFAULT,
+  negativeErasureReceiptId,
+  verifyNegativeErasureReceipt,
+  type ErasureRequestManifest,
+  type ErasureReplicaStatus,
+  type NegativeErasureReceipt,
+  type RegisteredReplica,
+} from "./compliance.ts";
+import {
   HubMetrics,
   PROMETHEUS_CONTENT_TYPE,
   parsePrometheus,
@@ -109,11 +128,14 @@ const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
   "access-control-allow-headers":
-    "content-type, x-api-key, authorization, x-curator-token, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id",
-  "access-control-expose-headers": "mcp-session-id, retry-after",
+    "content-type, x-api-key, authorization, x-curator-token, x-cortex-replica-id, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id",
+  "access-control-expose-headers": "mcp-session-id, retry-after, x-cortex-next-seq",
   "access-control-max-age": "86400",
 };
 const DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024;
+const GENESIS_HASH = "0".repeat(64);
+const SIEM_DEFAULT_LIMIT = 100;
+const SIEM_MAX_LIMIT = 1000;
 
 // ---------------------------------------------------------------------------
 // payload helpers
@@ -266,6 +288,17 @@ export interface ErasureManifestEntry {
   verified: boolean;
   tombstoneId: string;
   valueHash: string;
+  /** `negative` receipts explicitly state `targets: []`, `reason: "never_held"`. */
+  kind?: "positive" | "negative";
+  reason?: string;
+}
+
+export interface ErasureReplicaSummaryEntry {
+  replicaId: string;
+  region: string;
+  status: "verified" | "pending" | "non_compliant";
+  deadlineAt: number;
+  receiptKind?: "positive" | "negative";
 }
 
 export interface ErasureCertificateBody {
@@ -297,6 +330,15 @@ export interface ErasureCertificateBody {
     registered: number;
     verified: number;
     nonCompliant: string[];
+    /** Replicas that have not answered yet (deadline still open). */
+    pending?: string[];
+    /** Replicas that answered with a verified negative `never_held` receipt. */
+    neverHeld?: string[];
+    /** Full per-replica compliance status behind the counts above. */
+    statuses?: ErasureReplicaSummaryEntry[];
+    /** Hub-authoritative deadline for every registered replica holding the scope. */
+    receiptDeadlineHours?: number;
+    deadlineAt?: number;
   };
 }
 
@@ -536,7 +578,11 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
   const auth = new HubAuth({
     ...(options.jwt ? { jwt: options.jwt } : {}),
     now,
+    // Durable key metadata lives in the hub's own additive `hub_api_keys`
+    // table inside `engine.db`; core tables and `user_version` are untouched.
+    db: engine.db,
   });
+  const compliance = new HubComplianceStore(engine.db, now);
   const receipts = new ReceiptStore(options.receiptStoreDir);
   const limit = bodyLimit(options);
   const replicaId = options.replicaId ?? signer.machineId ?? `hub_${signer.principalId}`;
@@ -587,6 +633,94 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
     return engine.db
       .prepare("SELECT scope_id FROM work_orders WHERE id = ?")
       .get<{ scope_id: string }>(workOrderId)?.scope_id;
+  }
+
+  /** `curator` or `admin` — the hub-governance credential class. */
+  function requireCuratorOrAdmin(authCtx: HubAuthContext, action: string): void {
+    if (authCtx.role !== "curator" && authCtx.role !== "admin") {
+      throw new HubAuthError(403, "curator_required", `${action} requires a curator or admin role`);
+    }
+  }
+
+  /** Hashes/receipts/audit only: auditor, curator and admin. */
+  function requireAuditReader(authCtx: HubAuthContext): void {
+    if (
+      authCtx.role !== "auditor" &&
+      authCtx.role !== "curator" &&
+      authCtx.role !== "admin"
+    ) {
+      throw new HubAuthError(
+        403,
+        "siem_required",
+        "SIEM export requires the auditor, curator or admin role",
+        { required: "auditor", actual: authCtx.role },
+      );
+    }
+  }
+
+  /** Receipt/manifest reads: readers plus auditors (never writers-only). */
+  function requireReceiptReader(authCtx: HubAuthContext): void {
+    if (authCtx.role === "auditor") return;
+    requireRole(authCtx, "reader");
+  }
+
+  /**
+   * Resolve which registered replica a request is attributed to. The explicit
+   * `X-Cortex-Replica-Id` header wins; otherwise a key minted with a bound
+   * replica id speaks for that replica. An unknown explicitly claimed replica
+   * fails closed.
+   */
+  function replicaFor(request: Request, authCtx: HubAuthContext): RegisteredReplica | undefined {
+    const header = request.headers.get("x-cortex-replica-id")?.trim();
+    const claimed = header && header.length > 0 ? header : authCtx.replicaId;
+    if (!claimed) return undefined;
+    const registered = compliance.getReplica(claimed);
+    if (!registered && header) {
+      throw new HubAuthError(403, "replica_unknown", `replica ${claimed} is not registered`, {
+        replicaId: claimed,
+      });
+    }
+    return registered;
+  }
+
+  /**
+   * `hub.erasure_receipt` + `hub.residency` data-plane enforcement. A
+   * non-compliant replica is refused the scope; a replica outside the scope's
+   * declared residency is refused a sync pull.
+   */
+  function enforceReplicaAccess(
+    replica: RegisteredReplica | undefined,
+    scopeId: string,
+    options: { residency?: boolean } = {},
+  ): void {
+    if (!replica) return;
+    const violation = compliance.erasureViolation(replica.replicaId, scopeId);
+    if (violation) {
+      throw new HubAuthError(
+        403,
+        "replica_non_compliant",
+        `replica ${replica.replicaId} is non_compliant on scope ${scopeId}`,
+        {
+          replicaId: replica.replicaId,
+          scopeId,
+          requestId: violation.requestId,
+          deadlineAt: violation.deadlineAt,
+        },
+      );
+    }
+    if (options.residency && compliance.residencyViolation(replica, scopeId)) {
+      throw new HubAuthError(
+        403,
+        "residency_violation",
+        `scope ${scopeId} does not allow replica region ${replica.region}`,
+        {
+          replicaId: replica.replicaId,
+          scopeId,
+          region: replica.region,
+          allowedRegions: compliance.residencyFor(scopeId) ?? [],
+        },
+      );
+    }
   }
 
   function verifyReplicaReceipt(
@@ -650,6 +784,87 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         verified: true,
         tombstoneId: normalized.tombstoneId,
         valueHash: normalized.valueHash,
+        kind: "positive",
+      },
+    };
+  }
+
+  /**
+   * Verify an explicit negative receipt (`targets: []`, `reason: "never_held"`).
+   * Silence is never a receipt, so the document must carry a real content
+   * address and a real Ed25519 signature from a registered principal.
+   */
+  function verifyNegativeReceipt(
+    raw: unknown,
+    scopeId: string,
+    tombstoneIds: Set<string>,
+    valueHashes: Map<string, string>,
+  ): { receipt: NegativeErasureReceipt; entry: ErasureManifestEntry } {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      throw new CortexError("erasure.invalid_receipt", "negative receipt must be a JSON object");
+    }
+    const source = raw as JsonObject;
+    if (source["reason"] !== "never_held") {
+      throw new CortexError(
+        "erasure.invalid_receipt",
+        'negative receipt must carry reason "never_held"',
+      );
+    }
+    if (!Array.isArray(source["targets"]) || source["targets"].length !== 0) {
+      throw new CortexError("erasure.invalid_receipt", "negative receipt must carry targets: []");
+    }
+    for (const field of [
+      "receiptId",
+      "replicaId",
+      "scopeId",
+      "tombstoneId",
+      "signedBy",
+      "signature",
+    ] as const) {
+      if (typeof source[field] !== "string" || (source[field] as string).length === 0) {
+        throw new CortexError("erasure.invalid_receipt", `negative receipt.${field} is required`);
+      }
+    }
+    if (typeof source["signedAt"] !== "number") {
+      throw new CortexError("erasure.invalid_receipt", "negative receipt.signedAt is required");
+    }
+    const receipt = source as unknown as NegativeErasureReceipt;
+    if (receipt.scopeId !== scopeId) {
+      throw new CortexError("erasure.invalid_receipt", "negative receipt belongs to another scope");
+    }
+    if (!tombstoneIds.has(receipt.tombstoneId)) {
+      throw new CortexError("erasure.invalid_receipt", "negative receipt names a foreign tombstone");
+    }
+    if (negativeErasureReceiptId(receipt) !== receipt.receiptId) {
+      throw new CortexError(
+        "erasure.invalid_receipt",
+        "negative receiptId is not its content address",
+      );
+    }
+    const principal = engine.getPrincipal(receipt.signedBy);
+    if (!principal) {
+      throw new CortexError(
+        "erasure.invalid_receipt",
+        `unknown negative receipt signer ${receipt.signedBy}`,
+      );
+    }
+    if (!verifyNegativeErasureReceipt(receipt, principal.publicKeyPem)) {
+      throw new CortexError(
+        "erasure.invalid_receipt",
+        `negative receipt signature invalid for ${receipt.signedBy}`,
+      );
+    }
+    return {
+      receipt,
+      entry: {
+        replicaId: receipt.replicaId,
+        receiptId: receipt.receiptId,
+        signedBy: receipt.signedBy,
+        verified: true,
+        tombstoneId: receipt.tombstoneId,
+        valueHash: valueHashes.get(receipt.tombstoneId) ?? "",
+        kind: "negative",
+        reason: "never_held",
       },
     };
   }
@@ -715,6 +930,10 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
             "GET /v1/curator/pending",
             "POST /v1/approve",
             "POST /v1/hub/erasure-certificate",
+            "GET /v1/hub/erasure-requests",
+            "GET|POST /v1/hub/replicas",
+            "GET|POST /v1/hub/residency",
+            "GET /v1/audit/siem",
             "GET /metrics",
             "GET|POST|DELETE /v1/admin/keys",
             "POST /mcp",
@@ -746,19 +965,27 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         }
         if (method === "POST") {
           const payload = await readJson(request, limit);
+          const roleInput = oneOf(
+            str(payload, ["role"]),
+            ["auditor", "reader", "writer", "curator", "admin"] as const,
+            "role",
+          );
+          const kindInput = oneOf(
+            str(payload, ["kind"]),
+            ["human", "agent", "service"] as const,
+            "kind",
+          );
+          const principalInput = str(payload, ["principalId", "principal_id"]);
+          const replicaInput = str(payload, ["replicaId", "replica_id"]);
           const minted: MintedKey = auth.mintKey(
             {
               name: str(payload, ["name"]) ?? "unnamed",
-              role: (oneOf(str(payload, ["role"]), ["reader", "writer", "curator", "admin"] as const, "role") ??
-                "reader") as HubRole,
+              role: (roleInput ?? "reader") as HubRole,
               allowedScopes: strArray(payload, ["allowedScopes", "allowed_scopes", "scopes"]),
               qpm: Math.trunc(num(payload, ["qpm", "rateLimit", "rate_limit"]) ?? DEFAULT_QPM),
-              ...(str(payload, ["principalId", "principal_id"])
-                ? { principalId: str(payload, ["principalId", "principal_id"]) as string }
-                : {}),
-              ...(oneOf(str(payload, ["kind"]), ["human", "agent", "service"] as const, "kind")
-                ? { kind: oneOf(str(payload, ["kind"]), ["human", "agent", "service"] as const, "kind") as "human" | "agent" | "service" }
-                : {}),
+              ...(principalInput ? { principalId: principalInput } : {}),
+              ...(kindInput ? { kind: kindInput } : {}),
+              ...(replicaInput ? { replicaId: replicaInput } : {}),
               createdBy: authCtx.principalId,
             },
             authCtx.principalId,
@@ -861,9 +1088,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
       // ---- hub-only GDPR erasure -------------------------------------------
       if (path === "/v1/hub/erasure-certificate") {
         if (method !== "POST") return methodNotAllowed(path, method);
-        if (authCtx.role !== "curator" && authCtx.role !== "admin") {
-          throw new HubAuthError(403, "curator_required", "erasure requires a curator or admin role");
-        }
+        requireCuratorOrAdmin(authCtx, "erasure");
         const payload = await readJson(request, limit);
         const scopeId = scopeFrom(payload, authCtx, options);
         const evidenceId = str(payload, ["evidenceId", "evidence_id"]);
@@ -883,6 +1108,20 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           evidenceId ??
           beliefId ??
           `value:${value ?? "unknown"}`;
+        const receiptDeadlineHours = Math.trunc(
+          num(payload, ["receiptDeadlineHours", "receipt_deadline_hours"]) ??
+            RECEIPT_DEADLINE_HOURS_DEFAULT,
+        );
+        if (
+          !Number.isFinite(receiptDeadlineHours) ||
+          receiptDeadlineHours < 0 ||
+          receiptDeadlineHours > 24 * 365
+        ) {
+          throw new CortexError(
+            "erasure.invalid_deadline",
+            "receiptDeadlineHours must be an integer between 0 and 8760",
+          );
+        }
 
         const input: ForgetInput = {
           scopeId,
@@ -908,6 +1147,9 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           throw new CortexError("erasure.no_tombstone", "forget produced no tombstone to certify");
         }
         const tombstoneIds = new Set(tombstones.map((tombstone) => tombstone.id));
+        const tombstoneValueHashes = new Map(
+          tombstones.map((tombstone) => [tombstone.id, tombstone.valueHash] as const),
+        );
         const hubReceipt = createDeletionReceipt(
           {
             tombstoneId: tombstones[0]!.id,
@@ -921,30 +1163,95 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           signer,
         );
 
+        // Classify submitted replica documents: a positive `DeletionReceipt`
+        // or the explicit negative `targets: []` / `never_held` form.
         const replicaReceipts: DeletionReceipt[] = [];
+        const negativeReceipts: NegativeErasureReceipt[] = [];
         const manifest: ErasureManifestEntry[] = [];
         const rawReceipts = payload["replicaReceipts"] ?? payload["replica_receipts"] ?? [];
         if (!Array.isArray(rawReceipts)) {
           throw new CortexError("erasure.invalid_receipt", "replicaReceipts must be an array");
         }
-        for (const raw of rawReceipts) {
-          const verified = verifyReplicaReceipt(raw, scopeId, tombstoneIds);
-          replicaReceipts.push(verified.receipt);
-          manifest.push(verified.entry);
+        const rawNegatives = payload["negativeReceipts"] ?? payload["negative_receipts"] ?? [];
+        if (!Array.isArray(rawNegatives)) {
+          throw new CortexError("erasure.invalid_receipt", "negativeReceipts must be an array");
+        }
+        for (const raw of [...rawReceipts, ...rawNegatives]) {
+          const isNegative =
+            typeof raw === "object" &&
+            raw !== null &&
+            (raw as JsonObject)["reason"] === "never_held";
+          if (isNegative) {
+            const verified = verifyNegativeReceipt(raw, scopeId, tombstoneIds, tombstoneValueHashes);
+            negativeReceipts.push(verified.receipt);
+            manifest.push(verified.entry);
+          } else {
+            const verified = verifyReplicaReceipt(raw, scopeId, tombstoneIds);
+            replicaReceipts.push(verified.receipt);
+            manifest.push(verified.entry);
+          }
         }
 
+        // Hub-authoritative deadline for every registered replica holding the
+        // scope. Receipts already on file (submitted through
+        // `POST /v1/sync/receipts` before this certificate call) count too.
+        const holders = compliance.replicasForScope(scopeId);
+        const erasureRequest = compliance.createErasureRequest({
+          ...(str(payload, ["requestId", "request_id"])
+            ? { requestId: str(payload, ["requestId", "request_id"]) as string }
+            : {}),
+          scopeId,
+          tombstoneId: tombstones[0]!.id,
+          subject,
+          receiptDeadlineHours,
+          createdBy: authCtx.principalId,
+          replicaIds: holders.map((holder) => holder.replicaId),
+        });
+        const knownReceipts = receipts.list(scopeId);
+        for (const holder of holders) {
+          const existing = knownReceipts.find(
+            (stored) =>
+              stored.replicaId === holder.replicaId &&
+              stored.tombstoneId === erasureRequest.tombstoneId,
+          );
+          if (existing) {
+            compliance.recordReceipt({
+              scopeId,
+              tombstoneId: existing.tombstoneId,
+              replicaId: existing.replicaId,
+              receiptId: existing.receiptId,
+              kind: "positive",
+            });
+          }
+        }
+        for (const receipt of replicaReceipts) {
+          compliance.recordReceipt({
+            scopeId,
+            tombstoneId: receipt.tombstoneId,
+            replicaId: receipt.replicaId,
+            receiptId: receipt.receiptId,
+            kind: "positive",
+          });
+        }
+        for (const receipt of negativeReceipts) {
+          compliance.recordReceipt({
+            scopeId,
+            tombstoneId: receipt.tombstoneId,
+            replicaId: receipt.replicaId,
+            receiptId: receipt.receiptId,
+            kind: "negative",
+          });
+        }
+        const requestManifest = compliance.manifestFor(erasureRequest);
+        const replicaStatuses: ErasureReplicaStatus[] = requestManifest.replicas;
+
         const audit = engine.verifyAuditChain();
-        const registeredReplicas = engine
-          .listPrincipals()
-          .filter((principal) => principal.principalId !== signer.principalId).length;
         const draft: Omit<ErasureCertificateBody, "certificateId"> = {
           version: "cortex/erasure-certificate@1",
           issuedAt: new Date(now()).toISOString(),
           scopeId,
           subject,
-          ...(str(payload, ["requestId", "request_id"])
-            ? { requestId: str(payload, ["requestId", "request_id"]) as string }
-            : {}),
+          requestId: erasureRequest.requestId,
           target: {
             ...(evidenceId ? { evidenceId } : {}),
             ...(beliefId ? { beliefId } : {}),
@@ -964,9 +1271,20 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
             checkedAt: new Date(now()).toISOString(),
           },
           replicas: {
-            registered: registeredReplicas,
-            verified: replicaReceipts.length,
-            nonCompliant: [],
+            registered: holders.length,
+            verified: replicaReceipts.length + negativeReceipts.length,
+            nonCompliant: requestManifest.nonCompliant,
+            pending: requestManifest.pending,
+            neverHeld: requestManifest.neverHeld,
+            statuses: replicaStatuses.map((entry) => ({
+              replicaId: entry.replicaId,
+              region: entry.region,
+              status: entry.status,
+              deadlineAt: entry.deadlineAt,
+              ...(entry.receiptKind ? { receiptKind: entry.receiptKind } : {}),
+            })),
+            receiptDeadlineHours: erasureRequest.receiptDeadlineHours,
+            deadlineAt: erasureRequest.deadlineAt,
           },
         };
         const certificateId = sha256Hex(canonicalize(draft));
@@ -991,6 +1309,19 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
             cryptoShredded: erasure.cryptoShredded,
             auditValid: audit.ok,
             verifiedReceipts: replicaReceipts.length,
+            negativeReceipts: negativeReceipts.length,
+            erasureRequest: {
+              requestId: erasureRequest.requestId,
+              scopeId: erasureRequest.scopeId,
+              tombstoneId: erasureRequest.tombstoneId,
+              subject: erasureRequest.subject,
+              deadlineAt: erasureRequest.deadlineAt,
+              receiptDeadlineHours: erasureRequest.receiptDeadlineHours,
+              registered: holders.length,
+              verified: requestManifest.verified,
+              pending: requestManifest.pending,
+              nonCompliant: requestManifest.nonCompliant,
+            },
             verification: verifyErasureCertificate(
               certificate,
               signer.publicKeyPem,
@@ -1004,6 +1335,203 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           },
           201,
         );
+      }
+
+      // ---- hub-only compliance administration ------------------------------
+      if (path === "/v1/hub/replicas") {
+        requireCuratorOrAdmin(authCtx, "replica registry");
+        if (method === "GET" || method === "HEAD") {
+          const requested = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+          let replicas: RegisteredReplica[];
+          if (requested) {
+            assertScopeAccess(authCtx, requested);
+            replicas = compliance.replicasForScope(requested);
+          } else {
+            replicas = compliance.listReplicas();
+          }
+          status = 200;
+          return json({ success: true, replicas, count: replicas.length });
+        }
+        if (method !== "POST") return methodNotAllowed(path, method);
+        const payload = await readJson(request, limit);
+        const replicaId = str(payload, ["replicaId", "replica_id", "id"]);
+        if (!replicaId) throw new CortexError("replica.invalid", "replicaId is required");
+        const principalId = str(payload, ["principalId", "principal_id"]);
+        if (!principalId) throw new CortexError("replica.invalid", "principalId is required");
+        if (!engine.getPrincipal(principalId)) {
+          throw new CortexError(
+            "replica.unknown_principal",
+            `principal ${principalId} is not registered on this hub`,
+          );
+        }
+        const scopeIds = strArray(payload, ["scopeIds", "scope_ids", "scopes"]);
+        if (scopeIds.length === 0) {
+          throw new CortexError("replica.invalid", "scopeIds must name at least one scope");
+        }
+        for (const scopeId of scopeIds) {
+          if (scopeId !== "*") assertScopeAccess(authCtx, scopeId);
+        }
+        const region = str(payload, ["region"]);
+        if (!region) throw new CortexError("replica.invalid", "region is required");
+        const replica = compliance.registerReplica({ replicaId, principalId, scopeIds, region });
+        status = 201;
+        return json({ success: true, replica, replicas: [replica] }, 201);
+      }
+
+      if (path === "/v1/hub/residency") {
+        requireCuratorOrAdmin(authCtx, "scope residency");
+        if (method === "GET" || method === "HEAD") {
+          const requested = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+          if (requested) {
+            assertScopeAccess(authCtx, requested);
+            const regions = compliance.residencyFor(requested) ?? [];
+            status = 200;
+            return json({
+              success: true,
+              scopeId: requested,
+              regions,
+              restricted: regions.length > 0,
+            });
+          }
+          const callerScopes = authCtx.allowedScopes;
+          const declarations = compliance
+            .listResidency()
+            .filter((entry) => scopeMatches(callerScopes, entry.scopeId));
+          status = 200;
+          return json({ success: true, declarations, count: declarations.length });
+        }
+        if (method !== "POST") return methodNotAllowed(path, method);
+        const payload = await readJson(request, limit);
+        const scopeId = str(payload, ["scope", "scopeId", "scope_id"]);
+        if (!scopeId) throw new CortexError("invalid_request", "scope is required");
+        assertScopeAccess(authCtx, scopeId);
+        const rawRegions =
+          payload["regions"] ?? payload["allowedRegions"] ?? payload["allowed_regions"];
+        const regions = Array.isArray(rawRegions)
+          ? rawRegions.filter((entry): entry is string => typeof entry === "string")
+          : typeof rawRegions === "string"
+            ? [rawRegions]
+            : strArray(payload, ["region"]);
+        if (regions.length === 0 && rawRegions === undefined) {
+          throw new CortexError(
+            "invalid_request",
+            "regions is required (an array of allowed region tokens)",
+          );
+        }
+        const normalized = compliance.declareResidency(scopeId, regions, authCtx.principalId);
+        status = 200;
+        return json({
+          success: true,
+          scopeId,
+          regions: normalized,
+          restricted: normalized.length > 0,
+        });
+      }
+
+      if (path === "/v1/hub/erasure-requests") {
+        requireCuratorOrAdmin(authCtx, "erasure manifest");
+        if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+        const requested = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+        let requests: ErasureRequestManifest[];
+        if (requested) {
+          assertScopeAccess(authCtx, requested);
+          requests = compliance.listErasureRequests(requested);
+        } else {
+          const callerScopes = authCtx.allowedScopes;
+          requests = engine
+            .listScopes()
+            .map((scope) => scope.id)
+            .filter((scopeId) => scopeMatches(callerScopes, scopeId))
+            .flatMap((scopeId) => compliance.listErasureRequests(scopeId));
+        }
+        status = 200;
+        return json({ success: true, requests, count: requests.length });
+      }
+
+      // ---- content-free SIEM audit export -----------------------------------
+      if (path === "/v1/audit/siem") {
+        if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+        requireAuditReader(authCtx);
+        const scopeId = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+        if (!scopeId) throw new CortexError("invalid_request", "scope is required");
+        assertScopeAccess(authCtx, scopeId);
+        const afterSeq = Math.max(
+          0,
+          Math.trunc(
+            Number(url.searchParams.get("afterSeq") ?? url.searchParams.get("after_seq") ?? 0) || 0,
+          ),
+        );
+        const rawLimit = Math.trunc(
+          Number(url.searchParams.get("limit") ?? SIEM_DEFAULT_LIMIT) || SIEM_DEFAULT_LIMIT,
+        );
+        const limit = Math.min(SIEM_MAX_LIMIT, Math.max(1, rawLimit));
+        const rows = engine.db
+          .prepare(
+            `SELECT seq, scope_id, entry_type, target_id, payload_hash, prev_hash,
+                    entry_hash, signed_by, signature, created_at
+               FROM audit_log
+              WHERE scope_id = ? AND seq > ?
+              ORDER BY seq ASC
+              LIMIT ?`,
+          )
+          .all<{
+            seq: number;
+            scope_id: string;
+            entry_type: string;
+            target_id: string | null;
+            payload_hash: string;
+            prev_hash: string;
+            entry_hash: string;
+            signed_by: string;
+            signature: string;
+            created_at: number;
+          }>(scopeId, afterSeq, limit);
+        const lines = rows.map((row) =>
+          JSON.stringify({
+            seq: Number(row.seq),
+            scopeId: row.scope_id,
+            entryType: row.entry_type,
+            targetId: row.target_id ?? undefined,
+            payloadHash: row.payload_hash,
+            prevHash: row.prev_hash,
+            entryHash: row.entry_hash,
+            signedBy: row.signed_by,
+            signature: row.signature,
+            createdAt: Number(row.created_at),
+          }),
+        );
+        const last = rows[rows.length - 1];
+        const previousHead =
+          engine.db
+            .prepare(
+              "SELECT entry_hash FROM audit_log WHERE scope_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
+            )
+            .get<{ entry_hash: string }>(scopeId, afterSeq)?.entry_hash ?? GENESIS_HASH;
+        const checkpointBody = {
+          version: "cortex/audit-siem-checkpoint@1",
+          scopeId,
+          entries: rows.length,
+          afterSeq,
+          lastSeq: last ? Number(last.seq) : afterSeq,
+          headHash: last?.entry_hash ?? previousHead,
+          issuedAt: new Date(now()).toISOString(),
+          signedBy: signer.principalId,
+        };
+        const checkpointLine = JSON.stringify({
+          type: "checkpoint",
+          checkpoint: checkpointBody,
+          signature: signPayload(canonicalize(checkpointBody), signer.privateKeyPem),
+        });
+        const bodyText = `${[...lines, checkpointLine].join("\n")}\n`;
+        status = 200;
+        return new Response(method === "HEAD" ? null : bodyText, {
+          status,
+          headers: corsHeaders({
+            "content-type": "application/x-ndjson; charset=utf-8",
+            "cache-control": "no-store",
+            "x-cortex-next-seq": String(checkpointBody.lastSeq),
+          }),
+        });
       }
 
       // ---- knowledge verbs --------------------------------------------------
@@ -1057,6 +1585,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         if (method !== "POST") return methodNotAllowed(path, method);
         const payload = await readJson(request, limit);
         const requested = scopeFrom(payload, authCtx, options);
+        enforceReplicaAccess(replicaFor(request, authCtx), requested);
         const requestBody: RecallRequest = {
           scopeId: requested,
           query: str(payload, ["query", "q"]) ?? "",
@@ -1168,6 +1697,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
               : undefined;
         if (!payload) return methodNotAllowed(path, method);
         const requested = scopeFrom(payload, authCtx, options);
+        enforceReplicaAccess(replicaFor(request, authCtx), requested);
         const beliefId = str(payload, ["beliefId", "belief_id", "why"]);
         if (beliefId) {
           const belief = engine.getBelief(beliefId);
@@ -1373,6 +1903,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           authCtx,
           options,
         );
+        enforceReplicaAccess(replicaFor(request, authCtx), requested, { residency: true });
         const since = Math.max(0, Math.trunc(Number(url.searchParams.get("sinceSeq") ?? 0) || 0));
         const bundle = engine.exportSyncBundle(requested, since, signer);
         status = 200;
@@ -1395,6 +1926,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         const raw = payload["bundle"] ?? payload;
         const bundle = coerceSyncBundle(raw);
         assertScopeAccess(authCtx, bundle.scopeId);
+        enforceReplicaAccess(replicaFor(request, authCtx), bundle.scopeId, { residency: true });
         const exporter = obj(payload, ["exporter"]);
         let peerRegistered = false;
         if (exporter) {
@@ -1432,7 +1964,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
 
       if (path === "/v1/sync/receipts") {
         if (method === "GET" || method === "HEAD") {
-          requireRole(authCtx, "reader");
+          requireReceiptReader(authCtx);
           const requested = scopeFrom(
             { scope: url.searchParams.get("scope") ?? url.searchParams.get("scope_id") ?? undefined },
             authCtx,
@@ -1475,6 +2007,16 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           }
           receipts.add(receipt);
           metrics.setSyncReceipts(receipts.size);
+          // `hub.erasure_receipt`: a verified receipt from a registered replica
+          // satisfies every outstanding deadline for that tombstone, and
+          // restores `compliant` once nothing is overdue any more.
+          const erasureRequestsSatisfied = compliance.recordReceipt({
+            scopeId: receipt.scopeId,
+            tombstoneId: receipt.tombstoneId,
+            replicaId: receipt.replicaId,
+            receiptId: receipt.receiptId,
+            kind: "positive",
+          });
           status = 201;
           return json(
             {
@@ -1484,6 +2026,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
               scopeId: receipt.scopeId,
               receiptId: receipt.receiptId,
               signedBy: receipt.signedBy,
+              erasureRequestsSatisfied,
             },
             201,
           );
@@ -1492,7 +2035,11 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
       }
 
       if (path === "/v1/verify") {
-        if (authCtx.role !== "curator" && authCtx.role !== "admin") {
+        if (
+          authCtx.role !== "curator" &&
+          authCtx.role !== "admin" &&
+          authCtx.role !== "auditor"
+        ) {
           throw new HubAuthError(403, "curator_required", "audit verification requires curator or admin");
         }
         if (method !== "POST" && method !== "GET") return methodNotAllowed(path, method);

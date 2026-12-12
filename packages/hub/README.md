@@ -19,7 +19,10 @@ CORTEX_HUB_ADMIN_KEY="$(openssl rand -hex 32)" \
 
 `GET /health` is public; everything else needs `X-API-Key` or a bearer token.
 The admin key can mint scoped keys at `POST /v1/admin/keys`; the plaintext
-secret is returned exactly once and only `sha256(secret)` is retained.
+secret is returned exactly once and only `sha256(secret)` is retained. Key
+metadata (hash, scopes, revocation, `lastUsedAt`) is persisted in the hub's own
+additive `hub_api_keys` table inside `--db`, so a restart keeps minted keys
+working and revoked keys rejected — no plaintext secret is ever written.
 
 ```bash
 curl -s localhost:7420/v1/admin/keys \
@@ -40,6 +43,8 @@ curl -s localhost:7420/v1/admin/keys \
   nor an agent-kind JWT may be minted with (or mapped to) `curator`/`admin`.
 - Per-key token bucket (`qpm`); exhaustion is `429 rate_limited` with
   `Retry-After`.
+- `role: "auditor"` sits *below* `reader` on purpose: it may read receipts,
+  manifests and the SIEM export, never evidence or belief plaintext.
 
 ## OIDC / JWT
 
@@ -58,12 +63,16 @@ and scopes. `sub` binds to the token's `principal_id` claim or a stable derived
 | `POST /v1/recall` | reader | records `cortex_hub_recall_latency_ms` |
 | `GET\|POST /v1/graph`, `/v1/work`, `/v1/watch` | reader/writer | direct ids scope-checked |
 | `GET\|POST /v1/scopes` | reader/writer | filtered inventory |
-| `GET /v1/sync/export`, `POST /v1/sync/import` | reader/writer | signed bundles |
-| `GET\|POST /v1/sync/receipts` | reader/writer | verified `DeletionReceipt`s |
+| `GET /v1/sync/export`, `POST /v1/sync/import` | reader/writer | signed bundles; replica residency enforced |
+| `GET\|POST /v1/sync/receipts` | reader/writer (auditor may read) | verified `DeletionReceipt`s; a verified receipt satisfies erasure deadlines |
 | `GET /v1/curator/pending`, `POST /v1/approve` | curator | off-agent human approval |
-| `POST /v1/hub/erasure-certificate` | curator/admin | crypto-shred + sealed certificate |
+| `POST /v1/hub/erasure-certificate` | curator/admin | crypto-shred + sealed certificate + per-replica deadlines |
+| `GET /v1/hub/erasure-requests` | curator/admin | erasure manifest: verified vs pending vs `non_compliant` |
+| `GET\|POST /v1/hub/replicas` | curator/admin | registered replicas, region and held scopes |
+| `GET\|POST /v1/hub/residency` | curator/admin | declare/read `scope.policy.residency` |
+| `GET /v1/audit/siem` | auditor/curator/admin | content-free NDJSON audit export |
 | `GET /metrics` | admin | Prometheus text exposition 0.0.4 |
-| `GET\|POST\|DELETE /v1/admin/keys[/:keyId]` | admin | mint / list / revoke |
+| `GET\|POST\|DELETE /v1/admin/keys[/:keyId]` | admin | mint / list / revoke (durable) |
 | `POST /mcp` | reader/writer | tool args scope-checked |
 | `GET /ui` | public | Inspector workbench |
 
@@ -76,6 +85,57 @@ principal + this scope's tombstone), then seals `cortex/erasure-certificate@1`
 with the audit-chain result and a hub signature. `verifyErasureCertificate()`
 re-verifies the certificate, hub receipt and every replica receipt **offline**
 with public keys only.
+
+## Replica registry and `hub.erasure_receipt`
+
+Register every replica that holds a scope before compliance mode is used:
+
+```bash
+curl -s localhost:7420/v1/hub/replicas \
+  -H "x-api-key: $CURATOR" -H 'content-type: application/json' \
+  -d '{"replicaId":"rep-eu-1","principalId":"pr_replica_eu","scopeIds":["org:finance"],"region":"eu-west-1"}'
+```
+
+Each erasure certificate then records a hub-authoritative deadline
+(`receiptDeadlineHours`, default `72`) for **every registered replica holding
+the scope** and reports per replica:
+
+- `verified` — a signed positive `DeletionReceipt`, or an explicit negative
+  receipt (`targets: []`, `reason: "never_held"`); silence is never a receipt.
+- `pending` — the deadline is still open.
+- `non_compliant` — the deadline was missed. Reads of that scope attributed to
+  the replica (`X-Cortex-Replica-Id` header, or a key minted with `replicaId`)
+  are refused on `POST /v1/recall`, `GET|POST /v1/graph` and
+  `GET /v1/sync/export` with **403 `replica_non_compliant`** until a verified
+  receipt lands via `POST /v1/sync/receipts`; then the replica returns to
+  `compliant` and reads succeed again.
+
+`GET /v1/hub/erasure-requests?scope=…` prints the same manifest at any time.
+
+## Residency (`hub.residency`)
+
+Declare the regions a scope may land in:
+
+```bash
+curl -s localhost:7420/v1/hub/residency \
+  -H "x-api-key: $CURATOR" -H 'content-type: application/json' \
+  -d '{"scope":"org:finance","regions":["eu"]}'
+```
+
+`"eu"` matches `eu` and `eu-west-1`-style regions; `"any"` disables the
+restriction. A registered replica whose region is not allowed is refused a
+`GET /v1/sync/export` on that scope with **403 `residency_violation`**;
+unattributed hub reads are unaffected.
+
+## SIEM audit export
+
+`GET /v1/audit/siem?scope=<id>&afterSeq=<n>&limit=<1..1000>` (auditor, curator
+or admin) returns `application/x-ndjson`: one content-free hash-chain entry per
+line (`seq`, `scopeId`, `entryType`, `targetId`, `payloadHash`, `prevHash`,
+`entryHash`, `signedBy`, `signature`, `createdAt`) followed by a final
+hub-signed `cortex/audit-siem-checkpoint@1` line. No evidence or belief
+plaintext and no `metadata_json` — hashes and audit rows only. Paginate with
+`afterSeq` (also returned as `x-cortex-next-seq`).
 
 ## Metrics
 
@@ -94,9 +154,11 @@ npx tsc --noEmit -p packages/hub/tsconfig.json
 
 ## Operational notes
 
-- The key registry is in-memory in this package; pass `bootstrapKeys` at
-  start-up and mint with `adminKey`, or persist `HubAuth.listKeys()` metadata in
-  a deployment-specific store (hashes only, never plaintext).
+- The key registry persists in the hub's own additive tables
+  (`hub_api_keys`, `hub_replicas`, `hub_erasure_requests`,
+  `hub_erasure_replicas`, `hub_scope_residency`) inside `--db`. Core tables and
+  `user_version` are untouched; only `sha256(secret)` is ever stored. A
+  `HubAuth` constructed without a `db` stays in-memory.
 - TLS terminates in front of the hub (reverse proxy / service mesh). The hub
   speaks plain HTTP/1.1 and never trusts `X-Forwarded-*` for identity.
 - Residency and blind-hub operation are sync-time properties (doc 11 §4.3,
