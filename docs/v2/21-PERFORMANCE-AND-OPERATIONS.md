@@ -14,12 +14,14 @@
 2. Fetch `float` BLOBs ONLY for the shortlisted IDs (`WHERE id IN (...)`) and rescore exact cosine.
 
 ### 1.2 Visibility Projections, Missing Indexes, Pragmas & Caches
-- **Visibility maps:** `recallPipeline` MUST project lightweight visibility columns (omitting `content`, `media_json`, `metadata_json`, `signature`) and memoize per-scope visibility maps keyed by a cheap `(MAX(seq), COUNT(*))` watermark invalidated on writes/retractions. Full rows are loaded by PK only for returned items.
-- **Missing indexes:**
+- **Visibility maps:** `recallPipeline` MUST project lightweight visibility columns (omitting `content`, `media_json`, `metadata_json`, `signature`) and cache already-materialized default live visibility maps per scope behind a 1-row PK `scope_change_epochs` trigger table (tracking only `evidence`, `beliefs`, `entities`, `entity_aliases` so `api_keys` usage updates and `traversal_traces` writes never bust warm recall caches) plus `PRAGMA data_version` for cross-connection commits. Full rows are loaded by PK only for returned items.
+- **Missing indexes & bounded PPR arms:**
   - `idx_entity_links_scope_subject ON entity_links(scope_id, subject_id)`
   - `idx_derivations_scope_parent ON derivations(scope_id, parent_id)`
   - `idx_beliefs_scope_claim_seq ON beliefs(scope_id, claim_key, seq)`
   - `idx_beliefs_scope_normclaim_seq ON beliefs(scope_id, normalized_claim, seq)`
+  - `idx_auto_ent_name_weight`, `idx_auto_ent_owner_weight`, `idx_subject_mentions_entity_order_v2`, `idx_synonym_edges_a_cos`/`_b_cos`, `idx_semantic_gain_src_gain`/`_dst_gain`
+  - SQL `LIMIT`s on `entity_links`, `derivations` and `subject_mentions`; `relations`, `synonym_edges` and `semantic_gain_edges` `OR` queries split into bounded indexed arms.
 - **Bounded mention SQL:** `listSubjectMentionsByEntity` MUST enforce a SQL `LIMIT` rather than materializing every mention row and slicing in JS.
 - **Lazy `int8` partition:** `hydrateVectorIndex()` MUST NOT load or allocate `Int8Array` mirrors when exact float vectors are available from SQLite.
 - **SQLite pragmas (`sqlite.ts`):** `PRAGMA cache_size = -65536` (64 MiB), `PRAGMA mmap_size = 268435456` (256 MiB), `PRAGMA wal_autocheckpoint = 2000`.
@@ -55,7 +57,7 @@ All fields are optional and additive on `RecallStats.phases?: RecallPhaseStats` 
 ### 1.4 Pure Read-Only, Fast `GET /health`
 - `traversal_traces` adds an indexed `beyond_reachability INTEGER NOT NULL DEFAULT 0` column (safely migrated on legacy DBs), replacing the unindexed `LIKE '%beyond_reachability%'` table scan.
 - `GET /health` authenticates with `recordUsage: false` so health probes NEVER execute `UPDATE api_keys` or acquire a SQLite WAL write lock.
-- `/health` store counts are memoized per engine with a short TTL (`5 s`) and invalidated automatically when SQLite `PRAGMA data_version` or write epoch advances.
+- `/health` splits store counts (`scopes`, `evidence`, `beliefs`, `gainEdges`, `evidenceLinks`, `subjectMentions`, `claimFacets` on `(dataVersion, auditMaxSeq, scopeCount)`) from `abstentions` (on `(dataVersion, traceMaxRowid)`), each with a 5 s TTL so a recall writing to `traversal_traces` never forces a recount of the store tables.
 
 ---
 
@@ -85,7 +87,7 @@ All fields are optional and additive on `RecallStats.phases?: RecallPhaseStats` 
 - Per-instance HTTP circuit breaker on `CortexClient` (`closed | open | half_open`, monotonic backoff `30s → 60s → 120s`, `1.5s` `/health` half-open probe). HTTP error responses (`status is not None`) prove the daemon is reachable and do NOT trip the breaker.
 - Ambient `prefetch()` / `queue_prefetch()` pass `allow_cli=False` and `timeout_ceiling_s=2.0` — NEVER spawning a cold-start CLI subprocess during Hermes's 8 s prefetch budget. Explicit tools and writes retain existing loopback fallback; `on_pre_compress(require_checkpoint=True)` still fails closed.
 - `queue_prefetch` enforces single-flight deduplication (`_prefetch_inflight`, max `1` in-flight, `15s` negative failure TTL, guaranteed `finally` release) so down daemons never stack stuck threads.
-- `recall_status()` and `hermes cortex status --json` expose `transport`, `daemon_reachable`, `circuit_state`, `circuit_open_until`, `circuit_retry_in_s`, `last_error`, and `last_error_code`, keeping recall errors separate from background write errors.
+- `recall_status()` and `hermes cortex status --json` expose `transport`, `daemon_reachable`, `circuit_state`, `circuit_open_until`, `circuit_retry_in_s`, `reachability_probed`, `last_error`, and `last_error_code`, keeping recall errors separate from background write errors; config-only human status labels unprobed fields clearly as `not probed`.
 
 ---
 

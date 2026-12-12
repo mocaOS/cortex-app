@@ -99,6 +99,17 @@ class UniversalDatabase implements DatabaseHandle {
   readonly path: string;
   private readonly db: InstanceType<DatabaseCtor>;
   private readonly cache = new Map<string, Statement>();
+  /**
+   * Cached `SELECT changes() AS c` for `bun:sqlite`.
+   *
+   * `bun:sqlite`'s `Statement.run().changes` reports the `total_changes()`
+   * delta (including rows written by `AFTER INSERT/UPDATE/DELETE` triggers),
+   * whereas `node:sqlite` and SQLite's `sqlite3_changes()` report only the
+   * rows directly modified by the statement. Reading `SELECT changes()` keeps
+   * both drivers identical whenever schema triggers (`scope_change_epochs`,
+   * `traversal_traces` sync triggers) fire.
+   */
+  private readonly directChangesStmt?: { get(): unknown; finalize?(): void };
   private depth = 0;
   private closed = false;
 
@@ -110,6 +121,9 @@ class UniversalDatabase implements DatabaseHandle {
     this.driver = driver;
     this.path = path;
     this.db = new ctor(path);
+    if (driver === "bun:sqlite") {
+      this.directChangesStmt = this.db.prepare("SELECT changes() AS c");
+    }
     this.exec("PRAGMA journal_mode = WAL");
     this.exec("PRAGMA foreign_keys = ON");
     this.exec("PRAGMA busy_timeout = 5000");
@@ -139,7 +153,14 @@ class UniversalDatabase implements DatabaseHandle {
     const stmt: Statement = {
       run: (...params: SqlValue[]) => {
         const result = raw.run(...params);
-        return { changes: Number(result.changes), lastInsertRowid: result.lastInsertRowid };
+        let changes = Number(result.changes);
+        if (this.directChangesStmt && changes > 0) {
+          const direct = (this.directChangesStmt.get() as { c?: number } | undefined)?.c;
+          if (typeof direct === "number" && Number.isFinite(direct)) {
+            changes = direct;
+          }
+        }
+        return { changes, lastInsertRowid: result.lastInsertRowid };
       },
       get: <T = Record<string, unknown>>(...params: SqlValue[]) => {
         return raw.get(...params) as T | undefined;
@@ -195,6 +216,7 @@ class UniversalDatabase implements DatabaseHandle {
     this.closed = true;
     for (const stmt of this.cache.values()) stmt.finalize();
     this.cache.clear();
+    this.directChangesStmt?.finalize?.();
     this.db.close();
   }
 }
