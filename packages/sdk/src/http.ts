@@ -668,7 +668,9 @@ export class CortexHttpClient implements CortexClientInterface {
 
   /**
    * `GET /v1/forget/status?jobId=&scope=` — the named job, or the newest
-   * source-prefix forget job of the (single) write scope.
+   * source-prefix forget job of the (single) write scope, as the daemon's FLAT
+   * view (`success`, `status`, `jobId`, counters, timestamps). An idle scope
+   * answers `status: "idle"`; `aborted` and `interrupted` are terminal.
    */
   async forgetStatus(options: ForgetJobOptions = {}): Promise<ForgetStatusResponse> {
     const jobId = cleanId(options.jobId);
@@ -919,13 +921,14 @@ export class CortexHttpClient implements CortexClientInterface {
   }
 
   /**
-   * `GET /v1/stats?scope=&scopes=` — evidence, belief, entity and relation
-   * counters for a scope read.
+   * `GET /v1/stats?scope=&scopes=` — the daemon's read-only operational
+   * counters: a whole-read `store` block, one `byScope` row per resolved
+   * scope, the bounded `bySourcePrefix` breakdown and `scopesQueried`.
    *
    * The scope projection is the one every other read uses: one concrete
    * scope, an explicit `scopeIds` subset, or — on an unpinned client with
-   * neither — every scope the caller may read. `archivedEvidence` is reported
-   * separately from `evidence`, so parked rows never read as data loss.
+   * neither — every scope the caller may read. `evidence` is every row, so
+   * `evidence === evidenceActive + evidenceArchived + evidenceRetracted`.
    */
   async stats(options: StatsOptions = {}): Promise<StatsResult> {
     const params: Record<string, string | undefined> = {

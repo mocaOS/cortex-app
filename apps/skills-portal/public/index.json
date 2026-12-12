@@ -8,8 +8,8 @@
     "entry": "/SKILL.md",
     "url": "https://cortexskills.org/SKILL.md",
     "path": "/SKILL.md",
-    "sha256": "531a659015c42342230ce9621647802e7d53f46ead1e33655fa69b25fde397b9",
-    "bytes": 28540
+    "sha256": "7bb59727ccb022c9e94ed415c966718e9f1302da192dc7f51b616999a376d729",
+    "bytes": 28663
   },
   "skills": [
     {
@@ -75,8 +75,8 @@
       "files": [
         {
           "path": "/cortex/SKILL.md",
-          "sha256": "80c9ce04a866270875c9730dda547c9fbed13312efa1fd3b32dd0148a606a3cb",
-          "bytes": 54888
+          "sha256": "80351986a957c832a2c39354a77be3e29ac404771fd96d9c8d3d115dc247999e",
+          "bytes": 55029
         }
       ]
     },
@@ -143,8 +143,8 @@
       "files": [
         {
           "path": "/mcp/SKILL.md",
-          "sha256": "0d0bfa582fb3a8301daa1976c7f9b7382fad2df734f80475e7d78cc2ac04635a",
-          "bytes": 49341
+          "sha256": "59ecdcefbf8061d352653858d93e55fe41f60e5090364285f480578980fca04f",
+          "bytes": 49452
         }
       ]
     },
@@ -289,6 +289,6 @@
     "active": 16,
     "archived": 0,
     "files": 17,
-    "bytes": 358541
+    "bytes": 358916
   }
 }

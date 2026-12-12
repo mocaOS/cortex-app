@@ -1144,11 +1144,11 @@ describe("source lifecycle controls", () => {
       failed: 0,
       evidenceIds: [],
     };
-    let answer: Record<string, unknown> = job;
     const { fetchImpl, calls } = makeFetch((url) => {
-      if (url.startsWith("/v1/forget/status")) return jsonResponse({ success: true, job });
-      if (url === "/v1/forget/abort") return jsonResponse({ success: true, aborted: true, status: "cancelled" });
-      return jsonResponse(answer);
+      // D4b returns the flat view, never nested under `job`.
+      if (url.startsWith("/v1/forget/status")) return jsonResponse(job);
+      if (url === "/v1/forget/abort") return jsonResponse({ success: true, aborted: true, status: "aborted" });
+      return jsonResponse({});
     });
 
     const api = evalClient<{
@@ -1156,7 +1156,12 @@ describe("source lifecycle controls", () => {
       abortActiveJob: (kind?: string) => Promise<{ ok: boolean; aborted?: boolean; jobId?: string }>;
     }>(dom, fetchImpl, [], ["stackResumeForget", "abortActiveJob"]);
 
-    api.stackResumeForget({ busy: 1 });
+    api.stackResumeForget({
+      busy: true,
+      running: [{ id: "fjob_1", jobId: "fjob_1", kind: "forget", scopeId: "scope:repo-a" }],
+      queued: 0,
+      interrupted: 0,
+    });
     await flush(4);
 
     expect(dom.getElementById("global-job-bar")?.hidden).toBe(false);
@@ -1190,7 +1195,12 @@ describe("source lifecycle controls", () => {
       ["stackResumeForget"],
     );
 
-    api.stackResumeForget({ busy: 2, running: 2, queued: 0, interrupted: 0 });
+    api.stackResumeForget({
+      busy: true,
+      running: [{ id: "job_1" }, { id: "job_2" }],
+      queued: 0,
+      interrupted: 0,
+    });
     await flush(4);
 
     expect(dom.getElementById("global-job-bar")?.hidden).toBe(false);
@@ -1209,7 +1219,13 @@ describe("source lifecycle controls", () => {
       if (url.startsWith("/v1/forget/status")) {
         return jsonResponse({
           success: true,
-          job: { jobId: "fjob_ro", status: "running", matched: 10, processed: 4, retracted: 4 },
+          jobId: "fjob_ro",
+          status: "running",
+          matched: 10,
+          processed: 4,
+          retracted: 4,
+          failed: 0,
+          evidenceIds: [],
         });
       }
       return jsonResponse({});
@@ -1220,7 +1236,7 @@ describe("source lifecycle controls", () => {
       abortActiveJob: (kind?: string) => Promise<{ ok: boolean; reason?: string }>;
     }>(dom, fetchImpl, [], ["stackResumeForget", "abortActiveJob"]);
 
-    api.stackResumeForget({ busy: 1 });
+    api.stackResumeForget({ busy: true, running: [{ id: "fjob_ro" }], queued: 0, interrupted: 0 });
     await flush(4);
 
     expect(dom.getElementById("global-job-bar")?.hidden).toBe(false);
@@ -1231,6 +1247,64 @@ describe("source lifecycle controls", () => {
     expect(result.ok).toBe(false);
     expect(result.reason).toBe("read-only");
     expect(calls.some((call) => call.url === "/v1/forget/abort")).toBe(false);
+  });
+
+  test("aborted and interrupted forget jobs stop polling immediately", async () => {
+    const dom = buildDocumentsDom();
+    let state = "aborted";
+    const { fetchImpl, calls } = makeFetch((url) => {
+      if (url.startsWith("/v1/forget/status")) {
+        return jsonResponse({
+          success: true,
+          jobId: "fjob_terminal",
+          scopeId: "scope:repo-a",
+          sourcePrefix: "upload://retired/",
+          status: state,
+          matched: 10,
+          processed: 4,
+          retracted: 4,
+          failed: 0,
+          evidenceIds: ["ev_1"],
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const api = evalClient<{
+      stackJobFinished: (data: unknown) => boolean;
+      stackPollForget: (jobId?: string) => void;
+      stackResumeForget: (report?: unknown) => void;
+      stackJobs: { forget: { id: string; timer: number } };
+    }>(dom, fetchImpl, [], [
+      "stackJobFinished",
+      "stackPollForget",
+      "stackResumeForget",
+      "stackJobs",
+    ]);
+
+    // Both terminal states are finished, so neither can schedule another poll.
+    expect(api.stackJobFinished({ status: "aborted" })).toBe(true);
+    expect(api.stackJobFinished({ status: "interrupted" })).toBe(true);
+
+    api.stackPollForget("fjob_terminal");
+    await flush(4);
+    expect(calls.filter((call) => call.url.startsWith("/v1/forget/status"))).toHaveLength(1);
+    expect(api.stackJobs.forget.timer).toBe(0);
+    expect(api.stackJobs.forget.id).toBe("");
+    expect(dom.getElementById("global-job-bar")?.hidden).toBe(true);
+    expect(dom.getElementById("toast")?.textContent).toContain("ABORTED");
+
+    // An interrupted job must never be resumed into the poll loop.
+    state = "interrupted";
+    calls.length = 0;
+    api.stackResumeForget({ busy: true, running: [{ id: "fjob_terminal" }], queued: 0, interrupted: 1 });
+    await flush(4);
+    const statusCalls = calls.filter((call) => call.url.startsWith("/v1/forget/status"));
+    expect(statusCalls).toHaveLength(1);
+    expect(statusCalls[0]?.url).toBe("/v1/forget/status?scope=scope%3Arepo-a");
+    expect(calls.some((call) => call.url.includes("/v1/forget/status?jobId="))).toBe(false);
+    expect(api.stackJobs.forget.timer).toBe(0);
+    expect(api.stackJobs.forget.id).toBe("");
   });
 
   test("the shipped client owns the archive and forget routes with no internal jargon", () => {

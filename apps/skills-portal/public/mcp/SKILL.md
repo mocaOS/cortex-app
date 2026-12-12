@@ -322,13 +322,14 @@ reversible with `POST /v1/unarchive` and never cascades. `POST /v1/forget/by-sou
 { async: true }` answers `202` with a durable `jobId` plus live `matched` / `processed` /
 `retracted` / `failed` / `evidenceIds`; poll `GET /v1/forget/status?jobId=` and stop with
 `POST /v1/forget/abort`, where `aborted: false` means nothing was in flight. `/health`
-reports `jobs: { busy, running, queued, interrupted }`, `operational`, `tombstoneCount`
-and `storePath`. `POST /v1/enrich { dryRun: true }` returns the decision set and cost
+reports `jobs: { busy, running, queued, interrupted }` (`busy` a boolean, `running` an
+array of active jobs, `queued` a count), plus `operational`, `tombstoneCount` and
+`storePath`. `POST /v1/enrich { dryRun: true }` returns the decision set and cost
 estimate without mutating, and the batching knobs (`chunksPerCall`, `maxBatchChars`,
 `maxCrossDocPackChars`, `longDocumentTriggerChars`, `packWindowedDocs`) plus `force`
-tune the real run. `cortex_stats` / `GET /v1/stats?scope=&scopes=` returns the graph's
-own evidence, belief, entity and relation counters, with `archivedEvidence` kept
-separate from `evidence`. On `cortex_recall`, `includeSourcePrefixes` /
+tune the real run. `cortex_stats` / `GET /v1/stats?scope=&scopes=` returns a whole-read
+`store` block, a `byScope` row per scope and a bounded `bySourcePrefix` split, with
+`evidenceArchived` kept separate from `evidenceActive`. On `cortex_recall`, `includeSourcePrefixes` /
 `excludeSourcePrefixes` narrow by source and exclude wins; a belief survives only when
 a cited row matches.
 

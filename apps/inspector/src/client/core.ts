@@ -1491,7 +1491,8 @@ export const CLIENT_CORE = `
     var stateName = stackJobState(data);
     return stateName === 'done' || stateName === 'complete' || stateName === 'completed' ||
       stateName === 'success' || stateName === 'failed' || stateName === 'error' ||
-      stateName === 'cancelled' || stateName === 'canceled';
+      stateName === 'cancelled' || stateName === 'canceled' ||
+      stateName === 'aborted' || stateName === 'interrupted';
   }
 
   function stackJobFailed(data) {
@@ -2223,10 +2224,20 @@ export const CLIENT_CORE = `
       if (stackJobFinished(job)) {
         stackStopPolling('forget');
         stackJobs.forget.id = '';
-        var failed = stackJobFailed(job);
-        stackSetJobStatus(formatForgetProgress(data) + (failed ? ' · failed' : ' · complete'));
+        var state = stackJobState(job);
+        var failed = state === 'failed' || state === 'error';
+        var aborted = state === 'aborted' || state === 'cancelled' || state === 'canceled';
+        var interrupted = state === 'interrupted';
+        var outcome = failed
+          ? ' · failed'
+          : (aborted ? ' · aborted' : (interrupted ? ' · interrupted' : ' · complete'));
+        stackSetJobStatus(formatForgetProgress(data) + outcome);
         if (failed) {
           notify('error', 'BULK FORGET FAILED');
+        } else if (aborted) {
+          notify('info', 'BULK FORGET ABORTED · committed batches kept');
+        } else if (interrupted) {
+          notify('info', 'BULK FORGET INTERRUPTED · the daemon will resume the durable job');
         } else {
           notify('ok', 'BULK FORGET COMPLETE · documents refreshed');
         }
@@ -2245,27 +2256,57 @@ export const CLIENT_CORE = `
   }
 
   /**
+   * Count the jobs /health says are active.
+   *
+   * jobs.busy is a boolean by contract, jobs.running is an array of job
+   * summaries and jobs.queued is a count, so the honest total is
+   * running.length + queued, never Number(busy).
+   */
+  function jobsActiveCount(report) {
+    if (!report || typeof report !== 'object') return 0;
+    var runningRaw = report.running;
+    var running = Array.isArray(runningRaw)
+      ? runningRaw.length
+      : Number(runningRaw);
+    var queued = Number(report.queued);
+    var total = (isFinite(running) ? Math.max(0, Math.trunc(running)) : 0) +
+      (isFinite(queued) ? Math.max(0, Math.trunc(queued)) : 0);
+    return total;
+  }
+
+  /** /health jobs.busy is a boolean, with the count derived from running + queued. */
+  function jobsBusy(report) {
+    if (!report || typeof report !== 'object') return false;
+    if (report.busy === true) return true;
+    return jobsActiveCount(report) > 0;
+  }
+
+  /**
    * Re-attach to a background job already running on the daemon.
    *
-   * /health reports jobs.busy as a count, never a job kind, so the count is
-   * only a hint: the forget status route is what says whether a bulk retraction
-   * is actually running. An anonymous busy count still surfaces as an
-   * indeterminate bar (no Stop, because the daemon never named the job).
+   * /health reports jobs.busy as a boolean plus a running array and a
+   * queued count, never a job kind, so it is only a hint: the forget status
+   * route is what says whether a bulk retraction is actually running. Only
+   * running and queued are active — aborted and interrupted are
+   * terminal and must never restart the poll loop. An anonymous busy report
+   * still surfaces as an indeterminate bar (no Stop, because the daemon never
+   * named the job).
    */
   function stackResumeForget(report) {
-    var busy = stackFirstNumber(report || {}, ['busy', 'running', 'queued'], 0);
+    var busy = jobsBusy(report);
+    var activeCount = jobsActiveCount(report);
     settle('/v1/forget/status?scope=' + enc(writeScopeValue())).then(function (result) {
       if (!result.ok) {
-        if (busy > 0 && !globalJobKind) showAnonymousBusyJob(busy);
+        if (busy && !globalJobKind) showAnonymousBusyJob(activeCount);
         return;
       }
       var data = result.data || {};
       var job = forgetJobPayload(data);
       var state = stackJobState(job);
-      var running = state === 'running' || state === 'queued' || state === 'pending' || state === 'interrupted';
+      var running = state === 'running' || state === 'queued';
       if (!running) {
         if (globalJobKind === 'busy') hideGlobalJobBar();
-        if (busy > 0 && !globalJobKind) showAnonymousBusyJob(busy);
+        if (busy && !globalJobKind) showAnonymousBusyJob(activeCount);
         return;
       }
       stackJobs.forget = { id: String(job.jobId || job.id || ''), timer: 0 };
@@ -2274,14 +2315,17 @@ export const CLIENT_CORE = `
     });
   }
 
-  /** A busy count with no named job: honest, indeterminate, and not stoppable. */
-  function showAnonymousBusyJob(busy) {
+  /** A busy report with no named job: honest, indeterminate, and not stoppable. */
+  function showAnonymousBusyJob(activeCount) {
+    var copy = activeCount > 0
+      ? stackCount(activeCount) + ' job' + (activeCount === 1 ? '' : 's') + ' busy'
+      : 'a durable job is busy';
     showGlobalJobBar({
       kind: 'busy',
       mode: 'indeterminate',
       label: 'Background job',
       details: [
-        ['global-job-detail-chunks', stackCount(busy) + ' job' + (busy === 1 ? '' : 's') + ' busy'],
+        ['global-job-detail-chunks', copy],
         ['global-job-detail-entities', '—'],
         ['global-job-detail-relations', '—'],
         ['global-job-detail-beliefs', '—'],
@@ -2291,7 +2335,8 @@ export const CLIENT_CORE = `
     });
   }
 
-  function stackStartReembed() {    if (!state.capabilities || !state.capabilities.embeddings || !state.capabilities.embeddings.active) {
+  function stackStartReembed() {
+    if (!state.capabilities || !state.capabilities.embeddings || !state.capabilities.embeddings.active) {
       notify('info', 'Embeddings are off — set CORTEX_EMBEDDING_MODEL or CORTEX_EMBEDDER first.');
       return;
     }

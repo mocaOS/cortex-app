@@ -94,6 +94,50 @@ const FORGET_JOB: ForgetBySourceJobResult = {
   startedAt: 1_700_000_000_000,
 };
 
+/** Exactly the `GET /v1/stats` shape D4b emits. */
+const STATS_PAYLOAD = {
+  success: true,
+  version: "2.0.0",
+  uptimeMs: 1_234,
+  scopesQueried: [SCOPE],
+  store: {
+    scopes: 1,
+    evidence: 3,
+    evidenceActive: 2,
+    evidenceArchived: 1,
+    evidenceRetracted: 0,
+    beliefs: 1,
+    contested: 0,
+    tombstones: 0,
+    entities: 2,
+    relations: 1,
+    communitySummaries: 0,
+    factsCount: 4,
+    factsBucket: "<1k",
+  },
+  operational: { ok: true },
+  jobs: { busy: false, running: [], queued: 0, interrupted: 0 },
+  byScope: [
+    {
+      scopeId: SCOPE,
+      name: "D5B",
+      kind: "team",
+      evidence: 3,
+      evidenceActive: 2,
+      evidenceArchived: 1,
+      evidenceRetracted: 0,
+      beliefs: 1,
+      contested: 0,
+      entities: 2,
+      relations: 1,
+      tombstones: 0,
+      factsCount: 4,
+      factsBucket: "<1k",
+    },
+  ],
+  bySourcePrefix: [{ scopeId: SCOPE, sourcePrefix: "upload://d5b/", evidence: 2 }],
+} as const;
+
 function httpClient(answer: (call: {
   method: string;
   url: URL;
@@ -234,20 +278,42 @@ describe("CortexHttpClient.forgetBySource — sync and async", () => {
     expect(calls).toHaveLength(0);
   });
 
-  test("forgetStatus and forgetAbort target the named job and the scope", async () => {
+  test("forgetStatus reads the daemon's flat job view and forgetAbort stops it", async () => {
     const { client, calls } = httpClient((call) => {
       if (call.url.pathname === "/v1/forget/status") {
-        return { payload: { success: true, job: { ...FORGET_JOB, status: "running" } } };
+        return {
+          payload: {
+            success: true,
+            jobId: "fjob_1",
+            scopeId: SCOPE,
+            sourcePrefix: "upload://notes/",
+            status: "running",
+            phase: "forget",
+            matched: 120,
+            processed: 40,
+            retracted: 40,
+            failed: 0,
+            evidenceIds: ["ev_1"],
+            retractedEvidenceIds: ["ev_1"],
+            createdAt: 1_700_000_000_000,
+            startedAt: 1_700_000_000_100,
+          },
+        };
       }
-      return { payload: { success: true, aborted: true, status: "cancelled", jobId: "fjob_1" } };
+      return { payload: { success: true, aborted: true, status: "aborted", jobId: "fjob_1" } };
     });
 
     const status = await client.forgetStatus({ jobId: "fjob_1" });
-    expect(status.job?.jobId).toBe("fjob_1");
+    // Flat, never nested under `job`.
+    expect(status.job).toBeUndefined();
+    expect(status.status).toBe("running");
+    expect(status.jobId).toBe("fjob_1");
+    expect(status.retracted).toBe(40);
+    expect(status.retractedEvidenceIds).toEqual(["ev_1"]);
 
     const abort = await client.forgetAbort({ jobId: "fjob_1", scopeId: SCOPE });
     expect(abort.aborted).toBe(true);
-    expect(abort.status).toBe("cancelled");
+    expect(abort.status).toBe("aborted");
 
     const statusCall = calls[0] as RecordedCall;
     expect(statusCall.method).toBe("GET");
@@ -261,10 +327,26 @@ describe("CortexHttpClient.forgetBySource — sync and async", () => {
     expect(abortCall.body).toEqual({ jobId: "fjob_1", scope: SCOPE });
   });
 
-  test("forgetStatus without a jobId reports the newest job of the write scope", async () => {
-    const { client, calls } = httpClient(() => ({ payload: { success: true } }));
+  test("forgetStatus without a jobId reports the newest job, or an honest idle view", async () => {
+    const { client, calls } = httpClient(() => ({
+      payload: {
+        success: true,
+        jobId: null,
+        scopeId: SCOPE,
+        status: "idle",
+        matched: 0,
+        processed: 0,
+        retracted: 0,
+        failed: 0,
+        evidenceIds: [],
+      },
+    }));
 
-    await client.forgetStatus();
+    const idle = await client.forgetStatus();
+    expect(idle.status).toBe("idle");
+    expect(idle.jobId).toBeNull();
+    expect(idle.matched).toBe(0);
+
     await client.forgetAbort();
 
     expect(calls[0]?.url.searchParams.get("scope")).toBe(SCOPE);
@@ -383,10 +465,15 @@ describe("CortexHttpClient.enrich / enrichPlan / stats", () => {
     expect(calls[0]?.body).toEqual({ scopeId: SCOPE });
   });
 
-  test("dryRun and every batching knob are forwarded", async () => {
+  test("dryRun answers 200 with the plan and every batching knob is forwarded", async () => {
     const { client, calls } = httpClient(() => ({
-      status: 202,
-      payload: { success: true, jobId: "job_plan", scopeId: SCOPE, status: "running", dryRun: true },
+      status: 200,
+      payload: {
+        success: true,
+        scopeId: SCOPE,
+        dryRun: true,
+        plan: { documents: 2, chunks: 8 },
+      },
     }));
 
     const result = await client.enrichPlan({
@@ -403,6 +490,8 @@ describe("CortexHttpClient.enrich / enrichPlan / stats", () => {
     });
 
     expect(result.dryRun).toBe(true);
+    expect(result.jobId).toBeUndefined();
+    expect(result.plan).toEqual({ documents: 2, chunks: 8 });
     expect(calls[0]?.body).toEqual({
       scopeId: SCOPE,
       chunksPerCall: 8,
@@ -433,22 +522,23 @@ describe("CortexHttpClient.enrich / enrichPlan / stats", () => {
   });
 
   test("stats reads one scope, an explicit list and the wildcard", async () => {
-    const { client, calls } = httpClient(() => ({
-      payload: {
-        success: true,
-        scopeId: SCOPE,
-        scopesQueried: [SCOPE],
-        counts: { evidence: 3, beliefs: 1, entities: 2 },
-      },
-    }));
+    const { client, calls } = httpClient(() => ({ payload: STATS_PAYLOAD }));
 
-    await client.stats();
+    const single = await client.stats();
     await client.stats({ scopeIds: ["scope:a", "scope:b"] });
     await client.stats({ scopeIds: "*" });
 
-    const [single, multi, wildcard] = calls as [RecordedCall, RecordedCall, RecordedCall];
-    expect(single.url.pathname).toBe("/v1/stats");
-    expect(single.url.searchParams.get("scope")).toBe(SCOPE);
+    // The daemon shape passes through untouched: store/byScope/bySourcePrefix.
+    expect(single.store.evidence).toBe(3);
+    expect(single.store.evidenceArchived).toBe(1);
+    expect(single.store.factsBucket).toBe("<1k");
+    expect(single.byScope[0]?.scopeId).toBe(SCOPE);
+    expect(single.bySourcePrefix?.[0]?.sourcePrefix).toBe("upload://d5b/");
+    expect(single.jobs?.busy).toBe(false);
+
+    const [singleCall, multi, wildcard] = calls as [RecordedCall, RecordedCall, RecordedCall];
+    expect(singleCall.url.pathname).toBe("/v1/stats");
+    expect(singleCall.url.searchParams.get("scope")).toBe(SCOPE);
     expect(multi.url.searchParams.get("scopes")).toBe("scope:a,scope:b");
     expect(multi.url.searchParams.get("scope")).toBeNull();
     expect(wildcard.url.searchParams.get("scope")).toBe("*");
@@ -490,6 +580,26 @@ describe("LocalCortexClient — source filters, archive, forget and stats", () =
     expect(narrowed.fencedContext).toContain("Frankfurt");
     expect(narrowed.fencedContext).not.toContain("Oslo");
     expect(narrowed.fencedContext).not.toContain("Lima");
+    // A concrete single scope keeps the single-scope line shape (no scope=).
+    expect(narrowed.fencedContext).toContain("source=gitlab://org/repo-a/README.md");
+    expect(narrowed.fencedContext).not.toContain(" scope=");
+
+    // An explicit list stamps scope=<id> so sibling scopes stay distinguishable.
+    const multi = await client.recall({
+      query: "ledger reconcile",
+      includeSourcePrefixes: ["gitlab://org"],
+      scopeIds: "*",
+    });
+    expect(multi.fencedContext).toContain(`scope=${SCOPE}`);
+
+    // The widened candidate window still honours the caller's page size.
+    const paged = await client.recall({
+      query: "ledger reconcile",
+      includeSourcePrefixes: ["gitlab://org", "upload://"],
+      k: 2,
+    });
+    expect(paged.items).toHaveLength(2);
+    expect(paged.stats.k).toBe(2);
 
     const excluded = await client.recall({
       query: "ledger reconcile",
@@ -504,8 +614,8 @@ describe("LocalCortexClient — source filters, archive, forget and stats", () =
     });
     expect(nothing.items).toEqual([]);
     expect(nothing.status).toBe("nothing_known");
-    expect(nothing.abstentionReason).toBe("source_filter");
-    expect(nothing.fencedContext).not.toContain("Frankfurt");
+    expect(nothing.abstentionReason).toBe("filtered_by_source");
+    expect(nothing.fencedContext).toBe("");
     expect(nothing.stats.returned).toBe(0);
   });
 
@@ -530,13 +640,13 @@ describe("LocalCortexClient — source filters, archive, forget and stats", () =
     expect(hidden.items.some((item) => item.id === evidence.id)).toBe(false);
     expect((await client.listDocuments({ scope: SCOPE })).documents).toHaveLength(0);
     const parked = await client.stats();
-    expect(parked.counts.archivedEvidence).toBe(1);
+    expect(parked.store.evidenceArchived).toBe(1);
 
     const restored = await client.unarchive({ evidenceId: evidence.id });
     expect(restored.restored).toBe(1);
     const back = await client.recall({ query: "quarterly ledger" });
     expect(back.items.some((item) => item.id === evidence.id)).toBe(true);
-    expect((await client.stats()).counts.archivedEvidence).toBe(0);
+    expect((await client.stats()).store.evidenceArchived).toBe(0);
   });
 
   test("archiveBySource parks exactly the named prefix and rejects '*'", async () => {
@@ -562,8 +672,10 @@ describe("LocalCortexClient — source filters, archive, forget and stats", () =
     expect(result.archived).toBe(2);
 
     const stats = await client.stats();
-    expect(stats.counts.archivedEvidence).toBe(2);
-    expect(stats.counts.evidence).toBe(1);
+    expect(stats.store.evidenceArchived).toBe(2);
+    expect(stats.store.evidenceActive).toBe(1);
+    expect(stats.store.evidence).toBe(3);
+    expect(stats.byScope[0]?.evidenceArchived).toBe(2);
 
     const wildcard = await caught(client.archiveBySource({ sourcePrefix: "*" }));
     expect((wildcard as CortexError).code).toBe("invalid_request");
@@ -612,25 +724,48 @@ describe("LocalCortexClient — source filters, archive, forget and stats", () =
     expect((arrayScope as CortexError).code).toBe("invalid_request");
   });
 
-  test("stats sums every authorized scope on a wildcard read and names the scopes", async () => {
+  test("stats emits the daemon store/byScope shape and sums every authorized scope", async () => {
     const client = newLocal();
     await client.createScope({ id: SCOPE, name: "D5B", kind: "team" });
     await client.record({ scopeId: DEFAULT_SCOPE, content: "Private ledger row." });
-    await client.record({ scopeId: SCOPE, content: "Team ledger row." });
+    await client.record({
+      scopeId: SCOPE,
+      content: "Team ledger row.",
+      sourceUri: "ledger://team",
+    });
 
     const single = await client.stats({ scopeId: SCOPE });
-    expect(single.scopeId).toBe(SCOPE);
     expect(single.scopesQueried).toEqual([SCOPE]);
-    expect(single.counts.evidence).toBe(1);
+    expect(single.store.evidence).toBe(1);
+    expect(single.store.evidenceActive).toBe(1);
+    expect(single.store.scopes).toBe(1);
+    expect(single.byScope[0]?.scopeId).toBe(SCOPE);
+    expect(single.byScope[0]?.evidence).toBe(1);
+    expect(single.bySourcePrefix?.[0]?.sourcePrefix).toBe("ledger://team");
+    expect(single.store.factsCount).toBe(
+      single.store.evidence + single.store.beliefs + single.store.tombstones,
+    );
+    // Shape-identical to the daemon payload: the same store/byScope keys.
+    expect(Object.keys(single.store).sort()).toEqual(Object.keys(STATS_PAYLOAD.store).sort());
+    expect(Object.keys(single.byScope[0] ?? {}).sort()).toEqual(
+      Object.keys(STATS_PAYLOAD.byScope[0]).sort(),
+    );
+    expect(single.bySourcePrefix?.[0]).toEqual({
+      scopeId: SCOPE,
+      sourcePrefix: "ledger://team",
+      evidence: 1,
+    });
 
     const all = await client.stats();
-    expect(all.scopeId).toBe("*");
     expect([...all.scopesQueried].sort()).toEqual([DEFAULT_SCOPE, SCOPE].sort());
-    expect(all.counts.evidence).toBe(2);
+    expect(all.store.evidence).toBe(2);
+    expect(all.store.evidenceActive).toBe(2);
+    expect(all.store.scopes).toBe(2);
+    expect(all.byScope).toHaveLength(2);
 
     const subset = await client.stats({ scopeIds: [SCOPE] });
-    expect(subset.scopeId).toBe("*");
     expect(subset.scopesQueried).toEqual([SCOPE]);
+    expect(subset.store.scopes).toBe(1);
 
     const missing = await caught(client.stats({ scopeId: "scope:missing" }));
     expect((missing as CortexError).code).toBe("scope.not_found");

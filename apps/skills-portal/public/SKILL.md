@@ -127,10 +127,12 @@ schemas, transports, scoped `X-API-Key` headers, and per-harness configs:
   fully reversible with `POST /v1/unarchive`. Delete only when the user wants the
   value gone, not merely quiet.
 - **Know the counters before you promise a number.** `cortex_stats` (daemon
-  surface) or `GET /v1/stats?scope=` returns `evidence`, `beliefs`, `contested`,
-  `retractedEvidence`, `archivedEvidence`, `entities` and `relations` for one
-  scope, an explicit subset or every authorized scope. Report `archivedEvidence`
-  separately from `evidence`, never as loss.
+  surface) or `GET /v1/stats?scope=` returns a whole-read `store` block
+  (`evidence`, `evidenceActive`, `evidenceArchived`, `evidenceRetracted`,
+  `beliefs`, `contested`, `tombstones`, `entities`, `relations`,
+  `communitySummaries`, `factsCount`, `factsBucket`), a `byScope` row per scope
+  and a bounded `bySourcePrefix` split. Report `evidenceArchived` separately
+  from `evidenceActive`, never as loss.
 - **Bulk forget can be a durable job.** `POST /v1/forget/by-source { async: true }`
   answers `202` with a `jobId` and live counters; poll
   `GET /v1/forget/status?jobId=` and stop it with `POST /v1/forget/abort`. Treat

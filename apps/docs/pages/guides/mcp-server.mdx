@@ -173,14 +173,16 @@ with a `jobId` and live counters (`matched`, `processed`, `retracted`, `failed`,
 `GET /v1/forget/status?jobId=&scope=` and stop it with
 `POST /v1/forget/abort { jobId?, scope? }`; abort is idempotent and reports
 `aborted: false` when nothing was in flight. `/health` reports the aggregate
-`jobs: { busy, running, queued, interrupted }` block for operators.
+`jobs: { busy, running, queued, interrupted }` block for operators (`busy` is a
+boolean, `running` an array of active job summaries, `queued` a count).
 
 Archive is the reversible middle state and, like counters, reached over REST and
 the SDK: `POST /v1/archive/by-source` hides every chunk under a prefix from
 recall, FTS, vectors and document listings while the signed rows remain citation
 anchors for the beliefs built on them, and `POST /v1/unarchive` restores them.
-`GET /v1/stats?scope=&scopes=` returns the same evidence, belief, entity and
-relation counters the graph reports, including `archivedEvidence` separately.
+`GET /v1/stats?scope=&scopes=` returns a whole-read `store` block, a `byScope`
+row per resolved scope and a bounded `bySourcePrefix` split, with
+`evidenceArchived` kept separate from `evidenceActive`.
 
 ### `cortex_graph`
 

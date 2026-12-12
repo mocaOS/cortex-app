@@ -186,8 +186,8 @@ if ("jobId" in job) {
 
 // the enrichment plan costs nothing; the counters are the graph's own
 const plan = await cortex.enrichPlan({ includeSourcePrefixes: ["gitlab://org/repo-a"] });
-const counts = await cortex.stats({ scopeIds: "*" });
-console.log(counts.counts.evidence, counts.counts.archivedEvidence);
+const stats = await cortex.stats({ scopeIds: "*" });
+console.log(stats.store.evidence, stats.store.evidenceArchived, stats.byScope.length);
 ```
 
 Every source-prefix write is strictly concrete: `"*"`, a blank prefix and a
@@ -198,7 +198,12 @@ returns; `async: true` is accepted for parity, and the durable job control
 (`forgetStatus` / `forgetAbort`) is remote-only. `archive()` hides evidence from
 recall, FTS, vectors and `listDocuments()` while it stays a citation anchor;
 `unarchive()` restores the exact row, and a value-tombstoned row is never
-resurrected.
+resurrected. `stats()` returns the daemon’s own shape — a whole-read `store`
+block (`evidence`, `evidenceActive`, `evidenceArchived`, `evidenceRetracted`,
+`beliefs`, `contested`, `tombstones`, `entities`, `relations`,
+`communitySummaries`, `factsCount`, `factsBucket`), one `byScope` row per
+resolved scope, the bounded `bySourcePrefix` breakdown and `scopesQueried` — so
+the embedded and remote clients are shape-identical.
 
 ## Surface
 

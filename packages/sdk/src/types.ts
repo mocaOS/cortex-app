@@ -562,13 +562,17 @@ export interface ForgetBySourceJobResult {
   jobId: string;
   scopeId: string;
   sourcePrefix: string;
-  /** `queued` | `running` | `completed` | `failed` | `cancelled` | `interrupted`. */
-  status: string;
+  /** `running` | `queued` | `completed` | `failed` | `aborted` | `interrupted`. */
+  status: "queued" | "running" | "completed" | "failed" | "aborted" | "interrupted" | (string & {});
   matched: number;
   processed: number;
   retracted: number;
   failed: number;
   evidenceIds: string[];
+  /** The daemon's ledger spelling of `evidenceIds`. */
+  retractedEvidenceIds?: string[];
+  phase?: string;
+  createdAt?: number;
   startedAt?: number;
   finishedAt?: number;
   code?: string;
@@ -588,7 +592,60 @@ export interface ForgetJobOptions {
   scopeId?: string;
 }
 
-/** One source-prefix forget job as reported by `GET /v1/forget/status`. */
+/**
+ * Lifecycle status of a source-prefix forget job.
+ *
+ * `idle` is the honest answer when no job has ever run in the scope; `aborted`
+ * and `interrupted` are terminal and must stop any client-side polling.
+ */
+export type ForgetJobStatus =
+  | "idle"
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "aborted"
+  | "interrupted"
+  | (string & {});
+
+/**
+ * `GET /v1/forget/status` — the named job, or the newest source-prefix forget
+ * job of one scope, as a FLAT view (the daemon does not nest a `job` object).
+ *
+ * An idle scope answers `{ success: true, jobId: null, status: "idle", matched:
+ * 0, processed: 0, retracted: 0, failed: 0, evidenceIds: [] }`.
+ */
+export interface ForgetStatusResponse {
+  success: boolean;
+  status: ForgetJobStatus;
+  jobId?: string | null;
+  scopeId?: string;
+  sourcePrefix?: string;
+  phase?: string;
+  /** Terminal reason reported alongside `status`, when the daemon has one. */
+  lastStatus?: string;
+  matched?: number;
+  processed?: number;
+  retracted?: number;
+  failed?: number;
+  evidenceIds?: string[];
+  /** The daemon's ledger spelling of `evidenceIds`. */
+  retractedEvidenceIds?: string[];
+  createdAt?: number;
+  startedAt?: number;
+  heartbeatAt?: number;
+  finishedAt?: number;
+  abortRequested?: boolean;
+  /** True when the answer came from the durable ledger after a restart. */
+  durable?: boolean;
+  error?: string;
+  /** Compatibility shape for a daemon that nests the job under `job`. */
+  job?: ForgetJobSnapshot;
+  jobs?: ForgetJobSnapshot[];
+  code?: string;
+}
+
+/** Legacy nested job view, kept for older daemons that wrapped the status. */
 export interface ForgetJobSnapshot {
   jobId: string;
   scopeId: string;
@@ -604,46 +661,92 @@ export interface ForgetJobSnapshot {
   error?: string;
 }
 
-/** `GET /v1/forget/status` — the newest source-prefix forget job of a scope. */
-export interface ForgetStatusResponse {
-  success: boolean;
-  scopeId?: string;
-  job?: ForgetJobSnapshot;
-  jobs?: ForgetJobSnapshot[];
-  code?: string;
-  error?: string;
-}
-
 /** Options for `stats()`: one concrete scope, an explicit subset, or `"*"`. */
 export interface StatsOptions {
   scopeId?: string;
   scopeIds?: readonly string[] | "*";
 }
 
+/** Size bucket for the "facts" counter (evidence + beliefs + tombstones). */
+export type FactsPerScopeBucket = "<1k" | "1k-10k" | "10k-100k" | "100k-1M" | ">=1M";
+
 /**
- * Record counts for one scope read (`GET /v1/stats`).
+ * Whole-read counters for `GET /v1/stats`.
  *
- * `archivedEvidence` is reported separately from `evidence` so an operator can
- * see what archive parked without it looking like data loss.
+ * `evidence` is every row in the resolved scopes, so
+ * `evidence === evidenceActive + evidenceArchived + evidenceRetracted`.
+ * `archivedEvidence` is never folded into loss.
  */
-export interface StatsCounts {
+export interface StatsStoreCounts {
+  scopes: number;
   evidence: number;
+  evidenceActive: number;
+  evidenceArchived: number;
+  evidenceRetracted: number;
   beliefs: number;
   contested: number;
-  retractedEvidence: number;
-  archivedEvidence: number;
+  tombstones: number;
   entities: number;
   relations: number;
+  communitySummaries: number;
+  factsCount: number;
+  factsBucket: FactsPerScopeBucket;
 }
 
-/** `GET /v1/stats` — the same counters `/v1/graph` reports per scope. */
+/** One scope's row of the `/v1/stats` `byScope` array. */
+export interface StatsScopeCounts {
+  scopeId: string;
+  name: string;
+  kind: string;
+  evidence: number;
+  evidenceActive: number;
+  evidenceArchived: number;
+  evidenceRetracted: number;
+  beliefs: number;
+  contested: number;
+  entities: number;
+  relations: number;
+  tombstones: number;
+  factsCount: number;
+  factsBucket: FactsPerScopeBucket;
+}
+
+/** One bounded source-prefix row of the `/v1/stats` `bySourcePrefix` array. */
+export interface StatsSourcePrefixCount {
+  scopeId: string;
+  sourcePrefix: string;
+  evidence: number;
+}
+
+/** `/health`-shaped job summary echoed by `GET /v1/stats`. */
+export interface StatsJobsSummary {
+  /** Boolean by contract: true when anything is running or queued. */
+  busy: boolean;
+  /** One summary per active job (an array, never a count). */
+  running: Array<Record<string, unknown>>;
+  queued: number;
+  interrupted: number;
+  recent?: Array<Record<string, unknown>>;
+}
+
+/**
+ * `GET /v1/stats` — the daemon's read-only operational counters.
+ *
+ * The remote client returns the payload unchanged; the embedded client emits
+ * the same `store`, `byScope`, `bySourcePrefix` and `scopesQueried` structure
+ * from its real engine, so the two clients stay shape-identical.
+ */
 export interface StatsResult {
   success: boolean;
-  /** Concrete scope id, or `"*"` for a wildcard/list read. */
-  scopeId: string;
-  /** Ordered scopes the read actually summed. */
+  version?: string;
+  uptimeMs?: number;
+  /** Ordered scopes the read actually covered. */
   scopesQueried: string[];
-  counts: StatsCounts;
+  store: StatsStoreCounts;
+  operational?: Record<string, unknown>;
+  jobs?: StatsJobsSummary;
+  byScope: StatsScopeCounts[];
+  bySourcePrefix?: StatsSourcePrefixCount[];
 }
 
 /**
@@ -1045,8 +1148,8 @@ export interface EnrichScopeOptions {
   detailPass?: boolean;
   /**
    * Ask for the decision set and the cost estimate without mutating anything:
-   * the daemon answers `202` with `dryRun: true`. `enrichPlan()` is the typed
-   * shorthand for exactly this call.
+   * the daemon answers `200` with `{ success, scopeId, dryRun: true, plan }`.
+   * `enrichPlan()` is the typed shorthand for exactly this call.
    */
   dryRun?: boolean;
   /** Chunks packed into one LLM request (per-document batching window). */
@@ -1120,9 +1223,11 @@ export interface EnrichProgress {
 /** `POST /v1/enrich` — the job started (or already running) for a scope. */
 export interface EnrichJobResponse {
   success: boolean;
-  jobId: string;
+  /** Present on a started (or re-attached) job; absent on a dry-run plan. */
+  jobId?: string;
   scopeId: string;
-  status: BackgroundJobStatus;
+  /** Absent on a dry-run plan. */
+  status?: BackgroundJobStatus;
   concurrency?: number;
   mode?: EnrichMode;
   /** Present when the job (or the still-running job it re-attached to) is targeted. */
@@ -1230,8 +1335,11 @@ export interface AbortJobResponse {
   jobId?: string;
   /** The scope the job was sweeping. */
   scopeId?: string;
-  /** Lifecycle state after the abort (`cancelled` on a real cancellation). */
-  status?: BackgroundJobStatus;
+  /**
+   * Lifecycle state after the abort: `aborted` on a real stop, `idle` when
+   * nothing was in flight, `cancelled` on the legacy enrichment/backfill paths.
+   */
+  status?: BackgroundJobStatus | "idle" | "aborted" | "interrupted" | (string & {});
   /** Human-readable outcome, e.g. why there was nothing to abort. */
   message?: string;
 }

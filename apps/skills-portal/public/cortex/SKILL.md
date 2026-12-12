@@ -652,9 +652,11 @@ under `dryRun` reports the exact decision set without mutating.
   reports `jobs: { busy, running, queued, interrupted }` plus `operational`,
   `tombstoneCount` and `storePath`.
 - **`cortex_stats` (daemon surface; `GET /v1/stats`) is the only honest count.**
-  It returns `evidence`, `beliefs`, `contested`, `retractedEvidence`,
-  `archivedEvidence`, `entities` and `relations` for one scope, a `scopes` subset
-  or every authorized scope. Quote `archivedEvidence` separately from `evidence`.
+  It returns a whole-read `store` block (`evidence`, `evidenceActive`,
+  `evidenceArchived`, `evidenceRetracted`, `beliefs`, `contested`, `tombstones`,
+  `entities`, `relations`, `communitySummaries`, `factsCount`, `factsBucket`), a
+  `byScope` row per scope, a bounded `bySourcePrefix` split and `scopesQueried`.
+  Quote `evidenceArchived` separately from `evidenceActive`.
 - **Price enrichment first.** `POST /v1/enrich { dryRun: true }` returns the
   decision set and cost estimate without mutating. `chunksPerCall`,
   `maxBatchChars`, `maxCrossDocPackChars`, `longDocumentTriggerChars`,

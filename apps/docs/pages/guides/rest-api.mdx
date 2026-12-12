@@ -91,7 +91,7 @@ separate `X-Curator-Token` credential.
 | `POST` | `/v1/ingest/dir` | Ingest an allowlisted server directory (`202`) |
 | `GET` | `/v1/ingest/status` | One ingest job by id |
 | `GET` | `/v1/ingest/jobs` | Recent ingest jobs |
-| `POST` | `/v1/enrich` | Start background LLM graph enrichment for a scope (`202`; `dryRun: true` returns the plan) |
+| `POST` | `/v1/enrich` | Start background LLM graph enrichment for a scope (`202`; `dryRun: true` returns the plan with `200`) |
 | `GET` | `/v1/enrich/status` | One enrichment job by id, or the latest for a scope |
 | `POST` | `/v1/reembed` | Start an asynchronous vector backfill for a scope (`202`) |
 | `GET` | `/v1/reembed/status` | One re-embed job by id, or the latest for a scope |
@@ -145,12 +145,18 @@ SDK and the Inspector wrap the same bodies.
   and never blocks the request. Supervise it with
   `GET /v1/forget/status?jobId=&scope=` (the named job, or the newest one in the
   scope) and stop it with `POST /v1/forget/abort { jobId?, scope? }`; abort is
-  idempotent and answers `aborted: false` when nothing was in flight.
+  idempotent and answers `aborted: false` when nothing was in flight. The status
+  view is flat (`success`, `status`, `jobId`, `scopeId`, `sourcePrefix`, `phase`,
+  `matched`, `processed`, `retracted`, `failed`, `evidenceIds`, timestamps) and
+  answers `status: "idle"` before the first job. `aborted` and `interrupted` are
+  terminal: a client stops polling on either.
 - **Durable jobs and `/health`.** The health payload now reports an operational
   block: `jobs: { busy, running, queued, interrupted }`, `operational`,
-  `tombstoneCount` and `storePath`. `jobs.busy` is a count, not a job kind —
-  use the status route to learn what is running. A daemon that restarts mid-job
-  reports the orphaned run as `interrupted` rather than silently forgetting it.
+  `tombstoneCount` and `storePath`. `jobs.busy` is a boolean, `jobs.running` is
+  an array of active job summaries and `jobs.queued` is a count — the active
+  total is `running.length + queued`. Use the status route to learn what is
+  running. A daemon that restarts mid-job reports the orphaned run as
+  `interrupted` rather than silently forgetting it.
 - **Archive instead of delete.** `POST /v1/archive { scope, evidenceId }` parks
   one row and `POST /v1/archive/by-source { scope, sourcePrefix, reason?, limit? }`
   parks every active row under a prefix. Archived evidence is hidden from recall,
@@ -166,20 +172,26 @@ SDK and the Inspector wrap the same bodies.
   `gitlab://org/repo-ab/…`), a bare path matches on a path segment, and a prefix
   ending in `/` is a plain prefix. Exclude always wins; the same prefix on both
   sides is `source_filter.conflict`. Beliefs survive only when a cited evidence
-  row matches, and the rebuilt `fencedContext` never leaks an excluded source.
+  row matches, and the rebuilt `fencedContext` never leaks an excluded source;
+  when nothing survives it is the empty string and the answer abstains with
+  `abstentionReason: "filtered_by_source"`.
 - **Enrichment plans and batching.** `POST /v1/enrich { dryRun: true }` answers
-  `202` with the decision set and cost estimate without mutating anything. The
+  `200` with `{ success, scopeId, dryRun: true, plan }` — the decision set and
+  cost estimate — without mutating anything or touching a job map. The
   batching knobs — `chunksPerCall`, `maxBatchChars`, `maxCrossDocPackChars`,
   `longDocumentTriggerChars`, `packWindowedDocs` — tune one large-document pass,
   `includeSourcePrefixes` / `excludeSourcePrefixes` bound it to a slice of the
   scope, and `force: true` re-runs a scope the daemon would otherwise consider
   already enriched.
-- **Counters.** `GET /v1/stats?scope=&scopes=` returns the same per-scope counters
-  `/v1/graph` reports: `evidence`, `beliefs`, `contested`, `retractedEvidence`,
-  `archivedEvidence`, `entities` and `relations`. The scope projection follows the
-  multi-scope read rules — one concrete scope, an explicit `scopes=a,b` subset, or
-  every authorized scope on an unpinned default. `archivedEvidence` is separate
-  from `evidence`, so parked rows never read as data loss.
+- **Counters.** `GET /v1/stats?scope=&scopes=` returns the daemon’s whole-read
+  `store` block — `scopes`, `evidence`, `evidenceActive`, `evidenceArchived`,
+  `evidenceRetracted`, `beliefs`, `contested`, `tombstones`, `entities`,
+  `relations`, `communitySummaries`, `factsCount`, `factsBucket` — plus one
+  `byScope` row per resolved scope, the bounded `bySourcePrefix` split and the
+  ordered `scopesQueried` list. The scope projection follows the multi-scope
+  read rules: one concrete scope, an explicit `scopes=a,b` subset, or every
+  authorized scope on an unpinned default. `evidence` is every row, so
+  `evidence === evidenceActive + evidenceArchived + evidenceRetracted`.
 
 ## Documents
 
