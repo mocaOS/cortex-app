@@ -1384,6 +1384,7 @@ describe("MCP multi-scope, wildcard and omitted-scope enforcement", () => {
   let otherScopeKey: string;
   let probeEvidenceId: string;
   let probeBeliefId: string;
+  let probeWorkOrderId: string;
 
   beforeAll(async () => {
     const started = await startHub({});
@@ -1409,7 +1410,7 @@ describe("MCP multi-scope, wildcard and omitted-scope enforcement", () => {
     }).key;
     goodKey = running.hub.auth.mintKey({
       name: "mcp-good",
-      role: "reader",
+      role: "writer",
       allowedScopes: [PROBE_SCOPE],
       kind: "agent",
       principalId: goodSigner.principalId,
@@ -1418,14 +1419,14 @@ describe("MCP multi-scope, wildcard and omitted-scope enforcement", () => {
     badKey = running.hub.auth.mintKey({
       name: "mcp-bad",
       role: "writer",
-      allowedScopes: [PROBE_SCOPE],
+      allowedScopes: [PROBE_SCOPE, "scope:other"],
       kind: "agent",
       principalId: badSigner.principalId,
       replicaId: "rep-mcp-bad",
     }).key;
     otherScopeKey = running.hub.auth.mintKey({
       name: "mcp-other-scope",
-      role: "reader",
+      role: "writer",
       allowedScopes: ["scope:other"],
       kind: "agent",
     }).key;
@@ -1442,6 +1443,16 @@ describe("MCP multi-scope, wildcard and omitted-scope enforcement", () => {
       }, auth(curatorKey));
       expect(registered.status).toBe(201);
     }
+
+    // A real work order in scope:probe for the by-id decoy tests.
+    const createdWork = await http(running.baseUrl, "POST", "/v1/work", {
+      scope: PROBE_SCOPE,
+      action: "create",
+      kind: "compile",
+      operation: { title: "probe work order payload" },
+    }, auth(curatorKey));
+    expect(createdWork.status).toBe(201);
+    probeWorkOrderId = (createdWork.json?.["workOrder"] as { id: string }).id;
 
     // Record a payload and drive rep-mcp-bad past its receipt deadline while
     // rep-mcp-good files a valid receipt.
@@ -1728,5 +1739,57 @@ describe("MCP multi-scope, wildcard and omitted-scope enforcement", () => {
       auth(curatorKey),
     );
     expect(auditAllowed.status).toBe(200);
+  });
+
+  test("cortex_work by-id targets cannot be read through a decoy scope_id", async () => {
+    const decoyArgs = {
+      action: "get",
+      id: probeWorkOrderId,
+      scope_id: "scope:other",
+    };
+    expect(probeWorkOrderId.startsWith("wo_")).toBe(true);
+
+    // (a) Non-compliant replica allowed on the decoy scope: the real work-order
+    // scope is enforced, not the declared one.
+    const nonCompliant = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpCall("cortex_work", decoyArgs),
+      auth(badKey),
+    );
+    expect(nonCompliant.status).toBe(403);
+    expect(nonCompliant.json?.["code"]).toBe("replica_non_compliant");
+    expect(nonCompliant.text).not.toContain(probeWorkOrderId);
+    expect(nonCompliant.text).not.toContain("probe work order payload");
+
+    // (b) Scoped key restricted to the decoy scope: the real scope is outside
+    // its allowlist, and the conflicting scope_id fails closed.
+    const scopedKey = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpCall("cortex_work", decoyArgs),
+      auth(otherScopeKey),
+    );
+    expect(scopedKey.status).toBe(403);
+    expect(scopedKey.json?.["code"]).toBe("scope_violation");
+    expect(scopedKey.text).not.toContain(probeWorkOrderId);
+    expect(scopedKey.text).not.toContain("probe work order payload");
+
+    // Positive control: the compliant, probe-authorized key reads the order.
+    const allowed = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpCall("cortex_work", {
+        action: "get",
+        id: probeWorkOrderId,
+        scope_id: PROBE_SCOPE,
+      }),
+      auth(goodKey),
+    );
+    expect(allowed.status).toBe(200);
+    expect(allowed.text).toContain(probeWorkOrderId);
   });
 });

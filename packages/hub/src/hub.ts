@@ -785,6 +785,45 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
       .get<{ scope_id: string }>(workOrderId)?.scope_id;
   }
 
+  function watchScope(watchId: string): string | undefined {
+    return engine.db
+      .prepare("SELECT scope_id FROM watches WHERE id = ?")
+      .get<{ scope_id: string }>(watchId)?.scope_id;
+  }
+
+  /**
+   * By-id MCP tool targets. `cortex_work get/claim/release/submit` resolves the
+   * order by id and ignores `scope_id`, so a caller could pair a foreign id with
+   * a decoy `scope_id` inside its allowlist. Every id that has a resolvable
+   * owner scope is returned so the pre-check can authorize and enforce the
+   * **real** scope (and reject a conflicting decoy).
+   */
+  function mcpByIdTargets(
+    name: string | undefined,
+    args: JsonObject | undefined,
+  ): Array<{ field: string; id: string; scopeId: string }> {
+    if (!name || !args) return [];
+    const targets: Array<{ field: string; id: string; scopeId: string }> = [];
+    const push = (field: string, id: string, scopeId: string | undefined): void => {
+      if (id.length > 0 && scopeId) targets.push({ field, id, scopeId });
+    };
+    if (name === "cortex_work") {
+      const id = str(args, ["id", "work_order_id", "workOrderId"]);
+      if (id) push("work_order_id", id, workOrderScope(id));
+    }
+    if (name === "cortex_graph" || name === "cortex_forget") {
+      const beliefId = str(args, ["belief_id", "beliefId"]);
+      if (beliefId) push("belief_id", beliefId, engine.getBelief(beliefId)?.scopeId);
+      const evidenceId = str(args, ["evidence_id", "evidenceId"]);
+      if (evidenceId) push("evidence_id", evidenceId, engine.getEvidence(evidenceId)?.scopeId);
+    }
+    if (name === "cortex_watch") {
+      const id = str(args, ["watch_id", "watchId", "id"]);
+      if (id) push("watch_id", id, watchScope(id));
+    }
+    return targets;
+  }
+
   /**
    * `hub.erasure_receipt` for the MCP resource surface: a `resources/read` (or
    * subscribe) URI names a scope or belief directly, so it must be authorized
@@ -2386,6 +2425,32 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
                 for (const scopeId of authorizedScopeIds) {
                   enforceReplicaAccess(callerReplica, scopeId);
                 }
+              }
+            }
+            // By-id targets resolve their own scope: `cortex_work id=…`,
+            // `cortex_graph`/`cortex_forget` belief_id/evidence_id and
+            // `cortex_watch` watch ids must be authorized and enforced on the
+            // real scope, never the declared one.
+            const declaredScope = str(args ?? {}, ["scope_id", "scopeId", "scope"]);
+            for (const target of mcpByIdTargets(name, args)) {
+              assertScopeAccess(authCtx, target.scopeId);
+              enforceReplicaAccess(callerReplica, target.scopeId);
+              if (
+                declaredScope !== undefined &&
+                declaredScope !== "*" &&
+                declaredScope !== target.scopeId
+              ) {
+                throw new HubAuthError(
+                  403,
+                  "scope_violation",
+                  `scope_id ${declaredScope} does not match ${target.field} scope ${target.scopeId}`,
+                  {
+                    scopeId: declaredScope,
+                    realScopeId: target.scopeId,
+                    idField: target.field,
+                    id: target.id,
+                  },
+                );
               }
             }
           }

@@ -55,7 +55,11 @@ curl -s localhost:7420/v1/admin/keys \
   `cortex://scope/<scope>/…` and `cortex://belief/<id>/why` are scope-checked
   and replica-checked, `cortex://scopes` / `cortex://stats` stay readable,
   `cortex://audit/verify` requires auditor/curator/admin, and unknown or
-  malformed (traversal, encoded separators) URIs fail closed.
+  malformed (traversal, encoded separators) URIs fail closed. By-id tool
+  targets (`cortex_work` `id`, `cortex_graph`/`cortex_forget`
+  `belief_id`/`evidence_id`, `cortex_watch` ids) are resolved to their real
+  scope, authorized and replica-enforced; a conflicting decoy `scope_id` is
+  `403 scope_violation`.
 
 ## OIDC / JWT
 
