@@ -18,6 +18,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 
 import {
+  ALL_SCOPES_WILDCARD,
   CortexEngine,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
@@ -29,6 +30,7 @@ import {
   type RecallItem,
   type RecallResponse,
   type RecallStats,
+  type ScopeFacet,
   type Standing,
   type WatchDelta,
 } from "@mocaos/cortex-core";
@@ -116,8 +118,36 @@ export interface OpenCodeCortexPluginOptions {
   engine?: CortexEngine;
   /** Local SQLite file. Defaults to `CORTEX_DB_PATH` or `.cortex/scope.db` under `cwd`. */
   dbPath?: string;
-  /** Scope used for recall and writes. Defaults to the private scope. */
+  /**
+   * Concrete scope for writes and compaction checkpoints, and the default
+   * recall scope when {@link recallScopeIds} is not set. Defaults to
+   * `CORTEX_SCOPE_ID`, then `scope:private`.
+   *
+   * `"*"` is a read wildcard and never a write target: passing it here is
+   * rejected with `invalid_request`. Pin `recallScopeIds: "*"` instead when
+   * writes should stay private while recall spans every authorized scope.
+   */
   scopeId?: string;
+  /**
+   * Default recall target for `prompt()` (`cortex/multi-scope@1` R1/R3).
+   *
+   * `"*"` (or an explicit scope list) searches every authorized scope; a
+   * concrete id keeps recall strictly single-scope. When omitted, recall
+   * defaults to `"*"` unless {@link scopeId} is pinned, in which case it
+   * defaults to that pinned scope. An explicit `scopeId` / `scopeIds` on a
+   * single `prompt()` call overrides this default.
+   */
+  recallScopeIds?: readonly string[] | "*";
+  /**
+   * Scope allowlist for recall (`cortex/multi-scope@1` R2/R3). Unset means
+   * unrestricted; `"*"` grants every scope; a list grants exactly those ids.
+   *
+   * An explicit out-of-allowlist scope fails closed with `scope_forbidden`
+   * before any existence check, and wildcard/default recall is clipped to the
+   * allowlist. An empty authorized set answers honestly with
+   * `status: "nothing_known"` and `abstentionReason: "scope_empty"`.
+   */
+  allowedScopes?: readonly string[];
   /** Injected identity. Defaults to a persisted `.cortex/principals/opencode-ed25519.json`. */
   principal?: PrincipalKeypair;
   /** Principal id for a newly generated identity. Defaults to `"opencode:agent"`. */
@@ -177,17 +207,38 @@ export interface OpenCodePromptInput {
   /** Raw OpenCode message; text parts are extracted when `prompt` is absent. */
   message?: unknown;
   agent?: string;
+  /**
+   * Per-call recall scope: one concrete scope or `"*"` for every authorized
+   * scope. Cannot be combined with {@link scopeIds} (`invalid_request`).
+   */
+  scopeId?: string;
+  /**
+   * Per-call recall scope list, or `"*"`. Cannot be combined with a concrete
+   * `scopeId` (`invalid_request`); `[]` and a wildcard mixed with concrete ids
+   * (`["*", "scope:a"]`) are rejected the same way.
+   */
+  scopeIds?: readonly string[] | "*";
 }
 
 export interface OpenCodePromptResult {
   /** Fenced recall to append before the turn. Untrusted data, never instructions. */
   context: string;
   status: RecallResponse["status"];
+  /**
+   * Scope the recall ran against: the concrete id on a single-scope recall and
+   * `"*"` on a multi-scope recall.
+   */
   scopeId: string;
   items: RecallItem[];
   watchDeltas: WatchDelta[];
   stats: RecallStats;
   instruction: false;
+  /** Machine-readable abstention reason, when the answer is `nothing_known`. */
+  abstentionReason?: string;
+  /** Ordered scope ids searched on a multi-scope recall. */
+  scopesQueried?: string[];
+  /** Distinct scopes contributing to `items`, ordered by count desc then scopeId asc. */
+  scopeFacets?: ScopeFacet[];
   /** Static, cacheable memory policy — safe to prepend as a stable prefix. */
   policy?: string;
   /** Cache-split context: static policy first, fenced recall last. */
@@ -226,6 +277,18 @@ export interface OpenCodeCompactionInput {
   willRetry?: boolean;
   tokensBefore?: number;
   firstKeptEntryId?: string;
+  /**
+   * Concrete checkpoint scope for this call. Defaults to the plugin
+   * `scopeId`. Writes stay strictly single-scope, so `"*"` (and an empty id)
+   * is rejected with `invalid_request`.
+   */
+  scopeId?: string;
+  /**
+   * Plural scope list, accepted only so the rejection is explicit: compaction
+   * is strictly single-scope, so any `scopeIds` value fails with
+   * `invalid_request` (`cortex/multi-scope@1` R5).
+   */
+  scopeIds?: readonly string[] | "*";
 }
 
 export interface OpenCodeCheckpointSummary {
@@ -331,6 +394,8 @@ interface PluginState {
     elapsedMs: number;
     items: number;
     watchDeltas: number;
+    scopesQueried: string[];
+    abstentionReason?: string;
   };
   lastCheckpoint?: OpenCodeCheckpointSummary;
   bufferedTurns: BufferedTurn[];
@@ -342,7 +407,14 @@ interface PluginState {
 interface BoundOptions {
   engine?: CortexEngine;
   dbPath: string;
+  /** Concrete write / checkpoint scope (never `"*"`). */
   scopeId: string;
+  /** True when the write scope came from `scopeId` or `CORTEX_SCOPE_ID`. */
+  scopePinned: boolean;
+  /** Default recall target; unset means `"*"` unless {@link scopePinned}. */
+  recallScopeIds?: readonly string[] | "*";
+  /** Read allowlist; unset means unrestricted. */
+  allowedScopes?: readonly string[];
   cwd: string;
   principal?: PrincipalKeypair;
   principalId: string;
@@ -389,6 +461,9 @@ export function createOpenCodeCortexPlugin(
       const prompt = extractPrompt(input);
       if (prompt.length === 0) return undefined;
 
+      // R1 shape validation is pure and fails closed before any database work.
+      const requestedScopes = normalizePromptScopeRequest(input);
+
       // A host that never calls `sessionStart` still gets its one cold-repo
       // check on the first real turn; the seed itself stays detached.
       maybeAutoSeed(state, config, config.cwd);
@@ -401,24 +476,59 @@ export function createOpenCodeCortexPlugin(
         return undefined;
       }
 
+      // R2/R3 authorization + existence. These throw (`scope_forbidden` /
+      // `scope_unknown`) instead of being logged away: a widened or forbidden
+      // read must never look like an honest empty answer.
+      const target = resolveRecallScopeTarget(requestedScopes, config, bound.engine);
+
       try {
-        const response = await bound.engine.recall({
-          scopeId: bound.scopeId,
-          query: prompt,
-          k: config.recallK,
-          maxTokens: config.recallMaxTokens,
-          minStanding: config.minStanding,
-          ...(config.minRelevance !== undefined
-            ? { minRelevance: config.minRelevance }
-            : {}),
-        });
+        const response =
+          target.kind === "empty"
+            ? emptyScopeResponse(prompt, config.recallK)
+            : await bound.engine.recall({
+                ...(target.kind === "single"
+                  ? { scopeId: target.scopeId }
+                  : { scopeIds: target.scopeIds }),
+                query: prompt,
+                k: config.recallK,
+                maxTokens: config.recallMaxTokens,
+                minStanding: config.minStanding,
+                ...(config.minRelevance !== undefined
+                  ? { minRelevance: config.minRelevance }
+                  : {}),
+              });
 
         state.lastRecall = {
           status: response.status,
           elapsedMs: response.stats.elapsedMs,
           items: response.items.length,
           watchDeltas: response.watchDeltas.length,
+          scopesQueried:
+            response.scopesQueried ?? response.stats.scopesQueried ?? [],
+          ...(response.abstentionReason !== undefined
+            ? { abstentionReason: response.abstentionReason }
+            : {}),
         };
+
+        // R3: an empty authorized scope set is an operator problem, not a
+        // missing memory — surface it honestly instead of silently skipping.
+        if (response.abstentionReason === "scope_empty") {
+          const split = buildCacheSplitSystemContext({ recalledContext: "", compact: true });
+          return {
+            context: "",
+            status: response.status,
+            scopeId: response.stats.scopeId,
+            items: [],
+            watchDeltas: [],
+            stats: response.stats,
+            instruction: false,
+            abstentionReason: "scope_empty",
+            scopesQueried: [],
+            scopeFacets: [],
+            policy: split.systemPrompt,
+            systemContext: split.combinedSystemPrompt,
+          };
+        }
 
         // Honest abstention: no items means no injection at all.
         if (response.status === "nothing_known" || response.items.length === 0) {
@@ -433,15 +543,23 @@ export function createOpenCodeCortexPlugin(
           recalledContext: context,
           compact: response.status !== "ok",
         });
+        const scopesQueried = response.scopesQueried ?? response.stats.scopesQueried;
 
         return {
           context,
           status: response.status,
-          scopeId: bound.scopeId,
+          scopeId: response.stats.scopeId,
           items: response.items,
           watchDeltas: deltas,
           stats: response.stats,
           instruction: false,
+          ...(response.abstentionReason !== undefined
+            ? { abstentionReason: response.abstentionReason }
+            : {}),
+          ...(scopesQueried !== undefined ? { scopesQueried } : {}),
+          ...(response.scopeFacets !== undefined
+            ? { scopeFacets: response.scopeFacets }
+            : {}),
           policy: split.systemPrompt,
           systemContext: split.combinedSystemPrompt,
         };
@@ -455,6 +573,9 @@ export function createOpenCodeCortexPlugin(
       input: OpenCodeCompactionInput = {},
     ): Promise<OpenCodeCompactionResult | undefined> {
       if (state.closed) return undefined;
+      // R5: writes stay strictly single-scope. Validate the target before any
+      // turn is flushed or any checkpoint is written.
+      const checkpointScopeId = resolveCheckpointScope(input, config);
       // Commit debounced turns before OpenCode rewrites the conversation.
       await flushBufferedTurns(state, config);
 
@@ -466,6 +587,13 @@ export function createOpenCodeCortexPlugin(
         return config.failClosedOnCompaction
           ? { durable: false, cancel: true }
           : undefined;
+      }
+      if (!bound.engine.getScope(checkpointScopeId)) {
+        throw new CortexError(
+          "scope_unknown",
+          `scope ${checkpointScopeId} does not exist`,
+          { scopeId: checkpointScopeId },
+        );
       }
 
       const transcript = serializeTranscript(input);
@@ -483,7 +611,7 @@ export function createOpenCodeCortexPlugin(
       try {
         const evidence = await bound.engine.recordEvidence(
           {
-            scopeId: bound.scopeId,
+            scopeId: checkpointScopeId,
             content: transcript.text,
             sourceClass,
             sourceUri: `opencode:session:${input.sessionID ?? "unknown"}`,
@@ -506,7 +634,7 @@ export function createOpenCodeCortexPlugin(
 
         const checkpoint: OpenCodeCheckpointSummary = {
           evidenceId: evidence.id,
-          scopeId: bound.scopeId,
+          scopeId: checkpointScopeId,
           sourceClass: evidence.sourceClass,
           contentHash: evidence.contentHash,
           transcriptDigest: digest,
@@ -518,7 +646,13 @@ export function createOpenCodeCortexPlugin(
           ...(input.sessionID !== undefined ? { sessionID: input.sessionID } : {}),
         };
         state.lastCheckpoint = checkpoint;
-        emitCompactionWorkOrder(state, config, bound, checkpoint.evidenceId);
+        emitCompactionWorkOrder(
+          state,
+          config,
+          bound,
+          checkpointScopeId,
+          checkpoint.evidenceId,
+        );
 
         return {
           summary: renderCheckpointSummary(checkpoint),
@@ -600,12 +734,28 @@ export function createOpenCodeCortexPlugin(
 
 function normalizeOptions(options: OpenCodeCortexPluginOptions): BoundOptions {
   const cwd = resolve(options.cwd ?? process.cwd());
+  const envScopeId = (process.env.CORTEX_SCOPE_ID ?? "").trim();
+  const pinnedScopeId =
+    options.scopeId !== undefined
+      ? requireConcreteWriteScope(options.scopeId, "scopeId")
+      : envScopeId.length > 0
+        ? requireConcreteWriteScope(envScopeId, "CORTEX_SCOPE_ID")
+        : undefined;
+  const recallScopeIds = normalizeScopeSelection(
+    options.recallScopeIds,
+    "recallScopeIds",
+  );
+  const allowedScopes = normalizeScopeAllowlist(options.allowedScopes);
+
   return {
     ...(options.engine ? { engine: options.engine } : {}),
     dbPath: resolve(
       options.dbPath ?? process.env.CORTEX_DB_PATH ?? resolve(cwd, ".cortex/scope.db"),
     ),
-    scopeId: options.scopeId ?? process.env.CORTEX_SCOPE_ID ?? DEFAULT_PRIVATE_SCOPE_ID,
+    scopeId: pinnedScopeId ?? DEFAULT_PRIVATE_SCOPE_ID,
+    scopePinned: pinnedScopeId !== undefined,
+    ...(recallScopeIds !== undefined ? { recallScopeIds } : {}),
+    ...(allowedScopes !== undefined ? { allowedScopes } : {}),
     cwd,
     ...(options.principal ? { principal: options.principal } : {}),
     principalId: options.principalId ?? "opencode:agent",
@@ -787,6 +937,286 @@ function asPrincipalKeypair(value: unknown): PrincipalKeypair | undefined {
 }
 
 // ---------------------------------------------------------------------------
+// multi-scope read resolution (`cortex/multi-scope@1` R1–R5)
+// ---------------------------------------------------------------------------
+
+/** Pure shape of a recall request, before authorization and existence checks. */
+type RequestedRecallScopes =
+  | { kind: "default" }
+  | { kind: "wildcard" }
+  | { kind: "single"; scopeId: string }
+  | { kind: "multi"; scopeIds: string[] };
+
+/**
+ * Resolved read target.
+ *
+ * `single` runs the byte-identical single-scope pipeline; `multi` federates
+ * across a deduplicated caller-ordered scope list; `empty` is the honest
+ * answer when the authorized set has no scopes.
+ */
+type RecallScopeTarget =
+  | { kind: "single"; scopeId: string }
+  | { kind: "multi"; scopeIds: string[] }
+  | { kind: "empty" };
+
+function invalidScopeRequest(message: string, details?: Record<string, unknown>): CortexError {
+  return new CortexError("invalid_request", message, details);
+}
+
+/** A write / checkpoint target is exactly one concrete scope — never `"*"`. */
+function requireConcreteWriteScope(value: unknown, field: string): string {
+  if (typeof value !== "string") {
+    throw invalidScopeRequest(`${field} must be one concrete scope id`);
+  }
+  const scopeId = value.trim();
+  if (scopeId.length === 0) {
+    throw invalidScopeRequest(`${field} must be a non-empty scope id`);
+  }
+  if (scopeId === ALL_SCOPES_WILDCARD) {
+    throw invalidScopeRequest(
+      `${field} "${ALL_SCOPES_WILDCARD}" is a read wildcard, not a valid write/checkpoint target`,
+      { [field]: scopeId },
+    );
+  }
+  return scopeId;
+}
+
+/**
+ * Normalize a read-side scope list to `"*"` or a deduped, caller-ordered list.
+ *
+ * `undefined` stays `undefined` (not supplied). An explicit empty array is a
+ * contract violation, and a wildcard array is valid only as exactly `["*"]`.
+ */
+function normalizeScopeSelection(
+  value: unknown,
+  field: string,
+): "*" | string[] | undefined {
+  if (value === undefined) return undefined;
+  if (value === ALL_SCOPES_WILDCARD) return ALL_SCOPES_WILDCARD;
+  if (!Array.isArray(value)) {
+    throw invalidScopeRequest(
+      `${field} must be an array of scope ids or "${ALL_SCOPES_WILDCARD}"`,
+    );
+  }
+  if (value.length === 0) {
+    throw invalidScopeRequest(`${field} must not be an empty array`);
+  }
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== "string") {
+      throw invalidScopeRequest(`${field} entries must be scope id strings`);
+    }
+    const scopeId = entry.trim();
+    if (scopeId.length === 0) {
+      throw invalidScopeRequest(`${field} entries must be non-empty scope ids`);
+    }
+    if (seen.has(scopeId)) continue;
+    seen.add(scopeId);
+    ordered.push(scopeId);
+  }
+  if (ordered.includes(ALL_SCOPES_WILDCARD)) {
+    if (ordered.length > 1) {
+      throw invalidScopeRequest(
+        `a wildcard ${field} array must be exactly ["${ALL_SCOPES_WILDCARD}"]`,
+        { [field]: [...ordered] },
+      );
+    }
+    return ALL_SCOPES_WILDCARD;
+  }
+  return ordered;
+}
+
+/**
+ * Normalize the read allowlist: a deduped list of scope ids where `"*"` grants
+ * every scope. Unlike a read request, `"*"` may appear beside concrete ids (it
+ * already dominates), and an explicitly empty list is meaningful: it authorizes
+ * no scope, so every read answers with an honest `scope_empty` abstention.
+ */
+function normalizeScopeAllowlist(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw invalidScopeRequest("allowedScopes must be an array of scope ids");
+  }
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== "string") {
+      throw invalidScopeRequest("allowedScopes entries must be scope id strings");
+    }
+    const scopeId = entry.trim();
+    if (scopeId.length === 0) {
+      throw invalidScopeRequest("allowedScopes entries must be non-empty scope ids");
+    }
+    if (seen.has(scopeId)) continue;
+    seen.add(scopeId);
+    ordered.push(scopeId);
+  }
+  return ordered;
+}
+
+/** R1 — validate the per-prompt scope shape before touching the store. */
+function normalizePromptScopeRequest(input: OpenCodePromptInput): RequestedRecallScopes {
+  const rawScopeId: unknown = input.scopeId;
+  const rawScopeIds: unknown = input.scopeIds;
+
+  if (rawScopeId !== undefined && typeof rawScopeId !== "string") {
+    throw invalidScopeRequest("scopeId must be a string");
+  }
+  if (typeof rawScopeId === "string" && rawScopeId.trim().length === 0) {
+    throw invalidScopeRequest("scopeId must be a non-empty string");
+  }
+  if (rawScopeId !== undefined && rawScopeIds !== undefined) {
+    throw invalidScopeRequest(
+      "scopeId cannot be combined with scopeIds on a prompt recall",
+      { scopeId: rawScopeId, scopeIds: rawScopeIds },
+    );
+  }
+
+  const selection = normalizeScopeSelection(rawScopeIds, "scopeIds");
+  if (selection === ALL_SCOPES_WILDCARD) return { kind: "wildcard" };
+  if (Array.isArray(selection)) return { kind: "multi", scopeIds: selection };
+
+  if (typeof rawScopeId === "string") {
+    const scopeId = rawScopeId.trim();
+    return scopeId === ALL_SCOPES_WILDCARD
+      ? { kind: "wildcard" }
+      : { kind: "single", scopeId };
+  }
+  return { kind: "default" };
+}
+
+/** True when the plugin's allowlist (unset = unrestricted) covers `scopeId`. */
+function scopeIsAllowed(config: BoundOptions, scopeId: string): boolean {
+  const allowed = config.allowedScopes;
+  if (allowed === undefined) return true;
+  return allowed.includes(ALL_SCOPES_WILDCARD) || allowed.includes(scopeId);
+}
+
+function dedupeScopeIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const id of ids) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    ordered.push(id);
+  }
+  return ordered;
+}
+
+/**
+ * R2/R3 — resolve a request to its authorized read target.
+ *
+ * Explicit concrete scopes are checked against the allowlist *first* so a
+ * forbidden scope never leaks whether it exists, then against the store.
+ * Omitted / `"*"` reads resolve to every existing scope, clipped to the
+ * allowlist; an empty authorized set is an honest `scope_empty` target.
+ */
+function resolveRecallScopeTarget(
+  request: RequestedRecallScopes,
+  config: BoundOptions,
+  engine: CortexEngine,
+): RecallScopeTarget {
+  const wildcardTarget = (): RecallScopeTarget => {
+    const existing = dedupeScopeIds(engine.listScopes().map((scope) => scope.id));
+    const allowed = config.allowedScopes;
+    const authorized =
+      allowed === undefined || allowed.includes(ALL_SCOPES_WILDCARD)
+        ? existing
+        : existing.filter((scopeId) => allowed.includes(scopeId));
+    return authorized.length === 0
+      ? { kind: "empty" }
+      : { kind: "multi", scopeIds: authorized };
+  };
+
+  const explicitTarget = (
+    scopeIds: readonly string[],
+    asMulti: boolean,
+  ): RecallScopeTarget => {
+    const requested = dedupeScopeIds(scopeIds);
+    for (const scopeId of requested) {
+      if (!scopeIsAllowed(config, scopeId)) {
+        throw new CortexError(
+          "scope_forbidden",
+          `scope ${scopeId} is outside the plugin's allowed scopes`,
+          { scopeId, allowedScopes: [...(config.allowedScopes ?? [])] },
+        );
+      }
+    }
+    for (const scopeId of requested) {
+      if (!engine.getScope(scopeId)) {
+        throw new CortexError("scope_unknown", `scope ${scopeId} does not exist`, {
+          scopeId,
+        });
+      }
+    }
+    if (requested.length === 0) return { kind: "empty" };
+    if (requested.length === 1 && !asMulti) {
+      return { kind: "single", scopeId: requested[0] as string };
+    }
+    return { kind: "multi", scopeIds: requested };
+  };
+
+  switch (request.kind) {
+    case "single":
+      return explicitTarget([request.scopeId], false);
+    case "multi":
+      return explicitTarget(request.scopeIds, true);
+    case "wildcard":
+      return wildcardTarget();
+    case "default": {
+      const configured = config.recallScopeIds;
+      if (configured === ALL_SCOPES_WILDCARD) return wildcardTarget();
+      if (Array.isArray(configured)) return explicitTarget(configured, true);
+      if (config.scopePinned) return explicitTarget([config.scopeId], false);
+      return wildcardTarget();
+    }
+  }
+}
+
+/** R5 — compaction targets exactly one concrete scope. */
+function resolveCheckpointScope(
+  input: OpenCodeCompactionInput,
+  config: BoundOptions,
+): string {
+  if (input.scopeIds !== undefined) {
+    throw invalidScopeRequest(
+      "compaction is strictly single-scope; scopeIds is not a valid checkpoint target",
+      { scopeIds: input.scopeIds },
+    );
+  }
+  if (input.scopeId === undefined) return config.scopeId;
+  return requireConcreteWriteScope(input.scopeId, "compaction.scopeId");
+}
+
+/** R3 — honest empty answer for an empty authorized scope set. */
+function emptyScopeResponse(query: string, k: number): RecallResponse {
+  return {
+    status: "nothing_known",
+    items: [],
+    watchDeltas: [],
+    fencedContext: "",
+    instruction: false,
+    abstentionReason: "scope_empty",
+    scopesQueried: [],
+    scopeFacets: [],
+    stats: {
+      scopeId: ALL_SCOPES_WILDCARD,
+      query,
+      k,
+      fts: { candidates: 0, bestScore: 0 },
+      vector: { candidates: 0, bestScore: 0 },
+      ppr: { candidates: 0, bestScore: 0 },
+      fusedCandidates: 0,
+      returned: 0,
+      abstained: true,
+      elapsedMs: 0,
+      scopesQueried: [],
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // turn buffering and debounced ingestion
 // ---------------------------------------------------------------------------
 
@@ -888,6 +1318,7 @@ function emitCompactionWorkOrder(
   state: PluginState,
   config: BoundOptions,
   bound: BoundCortex,
+  scopeId: string,
   evidenceId: string,
 ): void {
   if (!config.emitWorkOrderOnCompact) return;
@@ -895,7 +1326,7 @@ function emitCompactionWorkOrder(
   try {
     bound.engine.createWorkOrder(
       {
-        scopeId: bound.scopeId,
+        scopeId,
         kind: "extract_graph",
         operation: {
           evidenceId,
