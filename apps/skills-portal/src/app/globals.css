@@ -85,15 +85,114 @@ a:hover {
   color: var(--dim);
 }
 
-.lede {
-  color: var(--dim);
-  max-width: 48rem;
-  margin-bottom: 0.75rem;
+/* The hero owns the first viewport: logo, headline, one sentence, one button. */
+.hero {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: min(70vh, 40rem);
+  padding: clamp(1.5rem, 5vh, 3.5rem) 0 clamp(2rem, 6vh, 4rem);
+  margin-bottom: clamp(1.5rem, 4vh, 2.5rem);
+  border-bottom: 1px solid var(--border);
 }
 
-.lede strong {
-  color: var(--fg);
+.hero h1 {
+  font-size: clamp(2.4rem, 7vw, 4rem);
+  margin: 0.4rem 0 0;
+}
+
+.hero-lede {
+  max-width: 42rem;
+  margin-top: 1rem;
+  font-size: clamp(1rem, 1.4vw, 1.15rem);
+  color: var(--dim);
+}
+
+.hero-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.9rem;
+  margin-top: 1.75rem;
+}
+
+.hero-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.9rem 1.5rem;
+  font-family: inherit;
+  font-size: 0.95rem;
   font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--bg);
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  cursor: pointer;
+  transition:
+    background 0.15s,
+    color 0.15s,
+    border-color 0.15s;
+}
+
+.hero-cta:hover {
+  background: #ffa726;
+  border-color: #ffa726;
+}
+
+.hero-cta:active {
+  transform: translateY(1px);
+}
+
+.hero-cta:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 3px;
+}
+
+.hero-cta[data-state="copied"] {
+  color: var(--bg);
+  background: var(--fg);
+  border-color: var(--fg);
+}
+
+.hero-cta[data-state="error"] {
+  color: var(--accent);
+  background: transparent;
+  border-color: var(--accent);
+}
+
+.hero-cta-check {
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.hero-status {
+  min-height: 1.5rem;
+  max-width: 40rem;
+  font-size: 0.82rem;
+  color: var(--dim);
+}
+
+.hero-status[data-state="copied"] {
+  color: var(--fg);
+}
+
+.hero-status[data-state="error"] {
+  color: #f87171;
+}
+
+.hero-fallback-prompt {
+  display: block;
+  max-width: 40rem;
+  padding: 0.75rem;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--fg);
+  background: var(--card);
+  border: 1px solid var(--border);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: all;
 }
 
 .meta-line {
@@ -110,42 +209,89 @@ a:hover {
   display: block;
 }
 
-.hero-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 1.25rem;
+/* Catalogue disclosure — everything below the fold lives in here. */
+.catalogue {
   margin-bottom: 2.5rem;
 }
 
-.skill-card {
-  border: 1px solid var(--border);
-  background: var(--card);
-  padding: 1.25rem;
+.catalogue-summary {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.35rem 1rem;
+  padding: 0.9rem 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.72rem;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--dim);
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  list-style: none;
+}
+
+.catalogue-summary::-webkit-details-marker {
+  display: none;
+}
+
+.catalogue-summary:hover {
+  color: var(--fg);
+}
+
+.catalogue-title {
+  display: inline-flex;
+  align-items: baseline;
   gap: 0.6rem;
 }
 
-.hero-card {
-  border-color: var(--accent);
+.catalogue-marker {
+  display: inline-block;
+  color: var(--accent);
+  transition: transform 0.15s;
 }
 
-.hero-card-alt {
+.catalogue[open] .catalogue-marker {
+  transform: rotate(45deg);
+}
+
+.catalogue[open] .catalogue-summary {
+  color: var(--fg);
   border-color: var(--border-hover);
 }
 
-.card-label {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.65rem;
-  letter-spacing: 0.2em;
-  color: var(--dim);
+.catalogue-meta {
+  font-size: 0.7rem;
+  letter-spacing: 0.06em;
+  text-transform: none;
 }
 
-.card-title {
+.catalogue-body {
+  padding-top: 0.25rem;
+}
+
+.catalogue-entry {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
-  font-size: 1.25rem;
+  padding: 1.25rem 0;
+  margin-bottom: 1.5rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.catalogue-link {
+  padding: 0.4rem 0.65rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.72rem;
+  letter-spacing: 0.04em;
+  color: var(--dim);
+  border: 1px solid var(--border-hover);
+}
+
+.catalogue-link:hover {
+  color: var(--fg);
+  text-decoration: none;
 }
 
 .skill-desc {
@@ -429,8 +575,23 @@ a:hover {
     padding: 1.25rem 1rem 3rem;
   }
 
-  .hero-row {
-    grid-template-columns: 1fr;
+  .hero {
+    min-height: 0;
+    padding: 1.5rem 0 2rem;
+  }
+
+  .hero h1 {
+    gap: 0.6rem;
+  }
+
+  .hero-cta {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .catalogue-summary {
+    flex-direction: column;
+    align-items: flex-start;
   }
 
   .section-heading {
