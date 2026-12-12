@@ -25,6 +25,37 @@ export interface Statement {
 
 export type SqliteDriver = "bun:sqlite" | "node:sqlite";
 
+/**
+ * In-process storage telemetry of one database handle (doc 11 §8.5).
+ *
+ * `journalBusyRate` is H2's `journal_busy_rate`: the share of **write**
+ * statements that raised `SQLITE_BUSY` / `database is locked` after the
+ * configured `busy_timeout` expired, in percent. The denominator is
+ * `totalWrites` (`.run()` calls plus mutating `.exec()` batches), never
+ * `totalStatements`, so a read-heavy process cannot dilute the trigger below
+ * the documented `> 0.5 %` threshold. `totalStatements` stays available as the
+ * denominator-free activity counter. Every number here is an in-process integer
+ * incremented on the statement path; reading it costs zero syscalls.
+ */
+export interface BusyMetrics {
+  /** Every `run`/`get`/`all`/`exec` this handle issued. */
+  totalStatements: number;
+  /** The subset that can contend for the journal: `.run()` + mutating `exec`. */
+  totalWrites: number;
+  /** Statements that lost the journal race (`SQLITE_BUSY` / `database is locked`). */
+  busyErrors: number;
+  /** `busyErrors / totalWrites * 100` — percent, not a 0–1 fraction. */
+  journalBusyRate: number;
+}
+
+/** All-zero {@link BusyMetrics} for a handle that does not track them. */
+export const ZERO_BUSY_METRICS: Readonly<BusyMetrics> = Object.freeze({
+  totalStatements: 0,
+  totalWrites: 0,
+  busyErrors: 0,
+  journalBusyRate: 0,
+});
+
 export interface DatabaseHandle {
   readonly driver: SqliteDriver;
   readonly path: string;
@@ -32,6 +63,8 @@ export interface DatabaseHandle {
   prepare(sql: string): Statement;
   transaction<T>(fn: () => T): T;
   close(): void;
+  /** Zero-syscall statement/busy counters; see {@link BusyMetrics}. */
+  busyMetrics?(): BusyMetrics;
 }
 
 type DatabaseCtor = new (path: string) => {
@@ -46,6 +79,75 @@ type DatabaseCtor = new (path: string) => {
 };
 
 const requireFromHere = createRequire(import.meta.url);
+
+/**
+ * Keywords whose statement can contend for the write lock: DML, DDL, VACUUM and
+ * transaction control. A leading `SELECT` (or a read-only `PRAGMA`) never
+ * enters the H2 write denominator.
+ */
+const WRITE_KEYWORDS: ReadonlySet<string> = new Set([
+  "ALTER",
+  "ANALYZE",
+  "ATTACH",
+  "BEGIN",
+  "COMMIT",
+  "CREATE",
+  "DELETE",
+  "DETACH",
+  "DROP",
+  "END",
+  "INSERT",
+  "REINDEX",
+  "RELEASE",
+  "REPLACE",
+  "ROLLBACK",
+  "SAVEPOINT",
+  "UPDATE",
+  "VACUUM",
+]);
+
+/**
+ * Strip leading whitespace, `--` line comments and `/* … *&#47;` block comments
+ * so the first keyword of a statement is reachable with a plain regex. Bounded
+ * (20 strips) so a pathological input can never loop.
+ */
+function stripSqlLead(sql: string): string {
+  let rest = sql;
+  for (let guard = 0; guard < 20; guard += 1) {
+    rest = rest.replace(/^\s+/u, "");
+    if (rest.startsWith("--")) {
+      const newline = rest.indexOf("\n");
+      if (newline < 0) return "";
+      rest = rest.slice(newline + 1);
+      continue;
+    }
+    if (rest.startsWith("/*")) {
+      const close = rest.indexOf("*/", 2);
+      if (close < 0) return "";
+      rest = rest.slice(close + 2);
+      continue;
+    }
+    break;
+  }
+  return rest;
+}
+
+/**
+ * Whether one SQL string can take the write lock (H2's denominator).
+ *
+ * `.run()` is a write call by construction on every driver this wrapper
+ * supports, so only `exec()` needs classification: its first keyword decides,
+ * with `PRAGMA … = …` assignments counted (they change database or connection
+ * state) and read-only pragmas (`PRAGMA data_version`) excluded. A multi-
+ * statement `exec()` batch (the schema DDL) counts once, as one write call.
+ */
+function isWriteStatement(sql: string): boolean {
+  const code = stripSqlLead(sql);
+  const keyword = /^([A-Za-z]+)/u.exec(code)?.[1]?.toUpperCase();
+  if (!keyword) return false;
+  if (keyword === "PRAGMA") return code.includes("=");
+  return WRITE_KEYWORDS.has(keyword);
+}
 
 function isBunRuntime(): boolean {
   return typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
@@ -112,6 +214,22 @@ class UniversalDatabase implements DatabaseHandle {
   private readonly directChangesStmt?: { get(): unknown; finalize?(): void };
   private depth = 0;
   private closed = false;
+  /**
+   * Zero-syscall `journal_busy_rate` (doc 11 §8.1 H2 / §8.5).
+   *
+   * `totalStatements` counts every `run`/`get`/`all`/`exec` this handle issued;
+   * `totalWrites` narrows that to the calls that can contend for the journal
+   * (every `.run()` plus a mutating `exec()`, see {@link isWriteStatement}) so
+   * H2's "`SQLITE_BUSY` share of writes" is never diluted by read traffic;
+   * `busyErrors` counts the statements that threw `SQLITE_BUSY` (or the
+   * `database is locked` message). All three are plain in-process integers —
+   * the success path pays one `++` and no syscall — and the error path only
+   * pattern-matches the message before rethrowing the original error object
+   * unchanged.
+   */
+  private totalStatements = 0;
+  private totalWrites = 0;
+  private busyErrors = 0;
 
   constructor(path: string) {
     const { ctor, driver } = loadDatabaseCtor();
@@ -143,7 +261,37 @@ class UniversalDatabase implements DatabaseHandle {
   }
 
   exec(sql: string): void {
-    this.db.exec(sql);
+    this.totalStatements += 1;
+    if (isWriteStatement(sql)) this.totalWrites += 1;
+    try {
+      this.db.exec(sql);
+    } catch (err) {
+      this.noteStatementError(err);
+      throw err;
+    }
+  }
+
+  /**
+   * Counts one failed statement against `busyErrors` when SQLite says the write
+   * lost the journal race. Pure string inspection of an error already in hand:
+   * zero syscalls, and the caller rethrows the *same* object.
+   */
+  private noteStatementError(err: unknown): void {
+    if (err instanceof Error && /SQLITE_BUSY|database is locked/iu.test(err.message)) {
+      this.busyErrors += 1;
+    }
+  }
+
+  busyMetrics(): BusyMetrics {
+    return {
+      totalStatements: this.totalStatements,
+      totalWrites: this.totalWrites,
+      busyErrors: this.busyErrors,
+      journalBusyRate:
+        this.totalWrites > 0
+          ? Number(((this.busyErrors / this.totalWrites) * 100).toFixed(4))
+          : 0,
+    };
   }
 
   prepare(sql: string): Statement {
@@ -152,21 +300,40 @@ class UniversalDatabase implements DatabaseHandle {
     const raw = this.db.prepare(sql);
     const stmt: Statement = {
       run: (...params: SqlValue[]) => {
-        const result = raw.run(...params);
-        let changes = Number(result.changes);
-        if (this.directChangesStmt && changes > 0) {
-          const direct = (this.directChangesStmt.get() as { c?: number } | undefined)?.c;
-          if (typeof direct === "number" && Number.isFinite(direct)) {
-            changes = direct;
+        this.totalStatements += 1;
+        this.totalWrites += 1;
+        try {
+          const result = raw.run(...params);
+          let changes = Number(result.changes);
+          if (this.directChangesStmt && changes > 0) {
+            const direct = (this.directChangesStmt.get() as { c?: number } | undefined)?.c;
+            if (typeof direct === "number" && Number.isFinite(direct)) {
+              changes = direct;
+            }
           }
+          return { changes, lastInsertRowid: result.lastInsertRowid };
+        } catch (err) {
+          this.noteStatementError(err);
+          throw err;
         }
-        return { changes, lastInsertRowid: result.lastInsertRowid };
       },
       get: <T = Record<string, unknown>>(...params: SqlValue[]) => {
-        return raw.get(...params) as T | undefined;
+        this.totalStatements += 1;
+        try {
+          return raw.get(...params) as T | undefined;
+        } catch (err) {
+          this.noteStatementError(err);
+          throw err;
+        }
       },
       all: <T = Record<string, unknown>>(...params: SqlValue[]) => {
-        return raw.all(...params) as T[];
+        this.totalStatements += 1;
+        try {
+          return raw.all(...params) as T[];
+        } catch (err) {
+          this.noteStatementError(err);
+          throw err;
+        }
       },
       finalize: () => {
         raw.finalize?.();

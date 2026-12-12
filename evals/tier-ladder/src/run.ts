@@ -92,7 +92,8 @@ import {
   type AnySuiteId,
   type GraphRichness,
   type QueryLatencySample,
-  type RouterTierStats,
+  type RouterSuiteAttribution,
+  type RouterTierAttribution,
   type SuiteScore,
   type TierEnrichmentStats,
   type TierReport,
@@ -101,6 +102,10 @@ import {
 } from "./report.ts";
 
 export type {
+  RouterAttribution,
+  RouterSuiteAttribution,
+  RouterTierAttribution,
+  RouterTierStats,
   TierLadderReport,
   TierReport,
   SuiteScore,
@@ -1214,6 +1219,13 @@ interface QueryOutcome {
     /** Chosen traversal policy (e.g. `fast_single`); opaque to the ladder. */
     policy?: string;
     llmCalls?: number;
+    /**
+     * Exact reason codes the router stamped on this decision
+     * (`routed_fast`, `low_confidence`, `beyond_reachability`, …), verbatim
+     * from `stats.router.reasonCodes`. This is the escalation attribution the
+     * receipt reports per suite and per reason.
+     */
+    reasonCodes?: string[];
   };
   /** Machine-readable abstention reason (`beyond_reachability`, …). */
   abstentionReason?: string;
@@ -1261,6 +1273,13 @@ export interface QueryTelemetry extends QueryLatencySample {
   policy?: string;
   /** Online Heavy Mode LLM calls this query consumed. */
   llmCalls?: number;
+  /**
+   * Exact router reason codes for this query, when the engine reported them.
+   * Kept on the always-recorded telemetry (not only under `--dump-queries`) so
+   * `summarizeRouter()` can attribute escalation per suite and per reason
+   * without a second pass over the engine.
+   */
+  reasonCodes?: string[];
 }
 
 export interface SuiteRunResult {
@@ -1494,6 +1513,8 @@ export interface QueryScoreDump extends QueryScoreRecord {
   route?: "routed_fast" | "escalated";
   confidence?: number;
   policy?: string;
+  /** Exact router reason codes for this query, when the engine reported them. */
+  reasonCodes?: string[];
 }
 
 function round(value: number): number {
@@ -1559,6 +1580,11 @@ function queryScoreRecord(
   if (outcome?.router?.route !== undefined) record.route = outcome.router.route;
   if (typeof outcome?.router?.confidence === "number") record.confidence = outcome.router.confidence;
   if (typeof outcome?.router?.policy === "string") record.policy = outcome.router.policy;
+  // Verbatim router attribution: the diff tool ignores the field, while a
+  // receipt reader can see *why* this query escalated (or stayed fast).
+  if ((outcome?.router?.reasonCodes ?? []).length > 0) {
+    record.reasonCodes = [...(outcome?.router?.reasonCodes ?? [])];
+  }
   return record;
 }
 
@@ -1675,6 +1701,11 @@ async function recallFor(
   // The response-level reason wins; the bounded-traversal telemetry carries the
   // same fact when a pipeline stamped it there instead.
   const abstentionReason = response.abstentionReason ?? stats?.traversal?.abstentionReason;
+  // Exact router attribution, copied verbatim (never re-derived): the receipt's
+  // per-suite and per-reason escalation breakdown reads this array.
+  const reasonCodes = Array.isArray(stats?.router?.reasonCodes)
+    ? stats.router.reasonCodes.filter((code): code is string => typeof code === "string")
+    : [];
   return {
     id: query.id,
     latencyMs: Number(latencyMs.toFixed(3)),
@@ -1692,6 +1723,7 @@ async function recallFor(
             ...(typeof stats.router.llmCalls === "number"
               ? { llmCalls: stats.router.llmCalls }
               : {}),
+            ...(reasonCodes.length > 0 ? { reasonCodes: [...reasonCodes] } : {}),
           },
         }
       : {}),
@@ -1886,6 +1918,9 @@ async function runSuiteOnTier(
         ...(typeof outcome?.router?.policy === "string" ? { policy: outcome.router.policy } : {}),
         ...(typeof outcome?.router?.llmCalls === "number"
           ? { llmCalls: outcome.router.llmCalls }
+          : {}),
+        ...((outcome?.router?.reasonCodes ?? []).length > 0
+          ? { reasonCodes: [...(outcome?.router?.reasonCodes ?? [])] }
           : {}),
       };
     });
@@ -2415,19 +2450,45 @@ function percentile(values: number[], p: number): number {
 }
 
 /**
+ * Reason codes in descending count order, ties broken alphabetically.
+ *
+ * Deterministic on purpose: a receipt is committed and diffed, so the key order
+ * must not depend on insertion order.
+ */
+function sortedReasonCounts(counts: Map<string, number>): Record<string, number> {
+  const ordered: Record<string, number> = {};
+  for (const [reason, count] of [...counts.entries()].sort(
+    ([leftReason, leftCount], [rightReason, rightCount]) =>
+      rightCount - leftCount || leftReason.localeCompare(rightReason),
+  )) {
+    ordered[reason] = count;
+  }
+  return ordered;
+}
+
+/**
  * Fold per-suite router accumulators into the tier report.
  *
  * Returns `undefined` when the router made no decision and nothing abstained,
  * so a schema that predates the router renders "no telemetry" instead of a
  * fabricated zero-escalation row.
+ *
+ * The result additionally carries the additive `bySuite` / `byReason`
+ * attribution: the exact per-suite and per-reason escalation breakdown of this
+ * tier, derived from the same telemetry the headline fields already fold.
  */
-export function summarizeRouter(results: readonly SuiteRunResult[]): RouterTierStats | undefined {
+export function summarizeRouter(
+  results: readonly SuiteRunResult[],
+): RouterTierAttribution | undefined {
   let routedFast = 0;
   let escalated = 0;
   let abstentions = 0;
   let beyondReachabilityAbstentions = 0;
+  let attributedDecisions = 0;
   const fastLatencies: number[] = [];
   const escalatedLatencies: number[] = [];
+  const bySuite: RouterSuiteAttribution[] = [];
+  const tierReasons = new Map<string, number>();
   for (const result of results) {
     const router = result.router;
     routedFast += router.routedFast;
@@ -2436,10 +2497,41 @@ export function summarizeRouter(results: readonly SuiteRunResult[]): RouterTierS
     beyondReachabilityAbstentions += router.beyondReachabilityAbstentions;
     fastLatencies.push(...router.fastLatencies);
     escalatedLatencies.push(...router.escalatedLatencies);
+
+    // Attribution pass: the reason codes live on the per-query telemetry (the
+    // accumulator only carries latencies), so this is the single place the
+    // ladder reads them.
+    const suiteReasons = new Map<string, number>();
+    let suiteAttributed = 0;
+    for (const sample of result.queryTelemetry) {
+      const codes = sample.reasonCodes ?? [];
+      if (codes.length === 0) continue;
+      suiteAttributed += 1;
+      attributedDecisions += 1;
+      for (const code of codes) {
+        suiteReasons.set(code, (suiteReasons.get(code) ?? 0) + 1);
+        tierReasons.set(code, (tierReasons.get(code) ?? 0) + 1);
+      }
+    }
+    const suiteDecisions = router.routedFast + router.escalated;
+    if (suiteDecisions === 0 && suiteAttributed === 0) continue;
+    bySuite.push({
+      suite: result.suite,
+      routedFast: router.routedFast,
+      escalated: router.escalated,
+      escalationRate:
+        suiteDecisions === 0 ? 0 : Number((router.escalated / suiteDecisions).toFixed(4)),
+      abstentions: router.abstentions,
+      decisions: suiteDecisions,
+      byReason: sortedReasonCounts(suiteReasons),
+    });
   }
   const decisions = routedFast + escalated;
   if (decisions === 0 && abstentions === 0) return undefined;
-  return {
+  // Built as the wider type first: a fresh literal typed as `RouterTierStats`
+  // would reject the additive keys, while the returned value stays readable by
+  // every consumer that only knows `RouterTierStats`.
+  const attribution: RouterTierAttribution = {
     routedFast,
     escalated,
     escalationRate: decisions === 0 ? 0 : Number((escalated / decisions).toFixed(4)),
@@ -2448,7 +2540,11 @@ export function summarizeRouter(results: readonly SuiteRunResult[]): RouterTierS
     escalatedP95Ms: percentile(escalatedLatencies, 95),
     abstentions,
     beyondReachabilityAbstentions,
+    bySuite,
+    byReason: sortedReasonCounts(tierReasons),
+    attributedDecisions,
   };
+  return attribution;
 }
 
 /**

@@ -977,6 +977,8 @@ paths:
                   relations: 2104
                   tombstones: 3
                   derivations: 511
+                  factsCount: 1629
+                  factsBucket: 1k-10k
         "400":
           $ref: "#/components/responses/Error"
         "401":
@@ -1040,6 +1042,8 @@ paths:
                   relations: 2104
                   tombstones: 3
                   derivations: 511
+                  factsCount: 1629
+                  factsBucket: 1k-10k
         "400":
           $ref: "#/components/responses/Error"
         "401":
@@ -2845,6 +2849,8 @@ paths:
                       retractedEvidence: 11
                       entities: 917
                       relations: 2104
+                    factsCount: 1637
+                    factsBucket: 1k-10k
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
@@ -8035,10 +8041,11 @@ components:
             additionalProperties: false
         stats:
           type: object
-          required: [evidence, beliefs, entities, relations, tombstones, derivations]
+          required: [evidence, beliefs, entities, relations, tombstones, derivations, factsCount, factsBucket]
           properties:
             evidence:
               type: integer
+              description: Total rows in `evidence` for the scope(s) (active and retracted).
             beliefs:
               type: integer
             entities:
@@ -8049,6 +8056,20 @@ components:
               type: integer
             derivations:
               type: integer
+            factsCount:
+              type: integer
+              minimum: 0
+              description: |
+                The one `facts` definition (doc 11 §3):
+                `count(evidence) + count(beliefs) + count(tombstones)`, total
+                rows. A multi-scope read sums the scopes and classifies the sum.
+                Identical to `GET /v1/scopes/stats`'s `factsCount` and to
+                `/health`'s `operational.totalFacts` for the same store.
+            factsBucket:
+              type: string
+              enum: ["<1k", "1k-10k", "10k-100k", "100k-1M", ">=1M"]
+              description: |
+                H1 bucket of `factsCount` (doc 11 §8.1), upper bound exclusive.
           additionalProperties: false
       additionalProperties: false
     WorkOrder:
@@ -8690,7 +8711,7 @@ components:
       additionalProperties: false
     Health:
       type: object
-      required: [status, version, engine, driver, scopes, evidenceCount, beliefCount, principalId, scope, apiKeyRequired, curatorTokenRequired, models, capabilities, uptimeMs]
+      required: [status, version, engine, driver, scopes, evidenceCount, beliefCount, tombstoneCount, principalId, scope, apiKeyRequired, curatorTokenRequired, models, capabilities, operational, uptimeMs]
       properties:
         status:
           type: string
@@ -8707,8 +8728,13 @@ components:
           type: integer
         evidenceCount:
           type: integer
+          description: Total rows in `evidence` (active and retracted).
         beliefCount:
           type: integer
+        tombstoneCount:
+          type: integer
+          minimum: 0
+          description: Total rows in `tombstones`. With `evidenceCount` and `beliefCount` it is the `facts` definition of doc 11 §3, reported as `operational.totalFacts`.
         principalId:
           type: string
         scope:
@@ -8773,6 +8799,62 @@ components:
           type: integer
           minimum: 0
           description: Recorded traversal traces that abstained on `beyond_reachability`. `0` when the table is absent.
+        operational:
+          type: object
+          description: |
+            Zero-syscall operational trigger telemetry (doc 08 §12, doc 11 §8.5).
+            Every field is read from an in-process counter getter plus the
+            watermarked store counts this probe already read, so reporting it
+            costs zero SQL statements and zero syscalls — the O(1)
+            `/health` watermark contract is unchanged. Counters are
+            per-process and reset when the daemon restarts.
+          required: [writes, corrections, correctionsPer100Writes, journalBusyRate, busyErrors, totalStatements, totalWrites, totalFacts]
+          properties:
+            writes:
+              type: integer
+              minimum: 0
+              description: Audit appends this process performed (every `WriteGateway` write).
+            corrections:
+              type: integer
+              minimum: 0
+              description: |
+                The subset of `writes` that corrected rather than added:
+                `evidence.supersede`, `belief.retract`, `forget`, and
+                `belief.assert` with `operation` `supersede` / `contest` / `retract`.
+            correctionsPer100Writes:
+              type: number
+              minimum: 0
+              description: |
+                `corrections / writes * 100`, two decimals — doc 08 §12's
+                `corrections_per_100_writes`. `0` when no write happened yet.
+            journalBusyRate:
+              type: number
+              minimum: 0
+              description: |
+                H2's `journal_busy_rate` as a **percentage of writes**:
+                `busyErrors / totalWrites * 100`, four decimals (`0.5` means
+                0.5 %). Read-heavy traffic never dilutes the denominator.
+            busyErrors:
+              type: integer
+              minimum: 0
+              description: Statements that raised `SQLITE_BUSY` / `database is locked` after `busy_timeout`.
+            totalStatements:
+              type: integer
+              minimum: 0
+              description: Every statement this process executed (activity counter, not the H2 denominator).
+            totalWrites:
+              type: integer
+              minimum: 0
+              description: Statements that can contend for the journal — `.run()` calls plus mutating `.exec()` batches.
+            totalFacts:
+              type: integer
+              minimum: 0
+              description: |
+                The one `facts` definition (doc 11 §3): `evidenceCount +
+                beliefCount + tombstoneCount`. Identical to the
+                `factsCount` that `GET /v1/graph?mode=stats` and
+                `GET /v1/scopes/stats` report for the same store.
+          additionalProperties: false
         uptimeMs:
           type: number
           minimum: 0
@@ -9527,7 +9609,7 @@ components:
           type: array
           items:
             type: object
-            required: [id, name, kind, counts]
+            required: [id, name, kind, counts, factsCount, factsBucket]
             properties:
               id:
                 type: string
@@ -9552,6 +9634,21 @@ components:
                   relations:
                     type: integer
                 additionalProperties: false
+              factsCount:
+                type: integer
+                minimum: 0
+                description: |
+                  The one `facts` definition (doc 11 §3):
+                  `count(evidence) + count(beliefs) + count(tombstones)`, total
+                  rows. Identical to `/v1/graph?mode=stats`'s `factsCount` for
+                  the same scope and to the store-wide
+                  `operational.totalFacts` on `GET /health`.
+              factsBucket:
+                type: string
+                enum: ["<1k", "1k-10k", "10k-100k", "100k-1M", ">=1M"]
+                description: |
+                  H1 bucket of `factsCount` (doc 11 §8.1), upper bound exclusive;
+                  `>=1M` sustained for 14 days is the hub trigger itself.
             additionalProperties: true
       additionalProperties: true
     ApiKeyRecord:

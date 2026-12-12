@@ -585,11 +585,60 @@ AFTER DELETE ON entities BEGIN
 END;
 `;
 
+/** Audit entry types that always express a correction, never a fresh claim. */
+const CORRECTION_ENTRY_TYPES: ReadonlySet<AuditEntryType> = new Set<AuditEntryType>([
+  "evidence.supersede",
+  "belief.retract",
+  "forget",
+]);
+
+/**
+ * `belief.assert` operations that correct an existing belief instead of adding
+ * one. `retract` is listed even though `BeliefOperation` does not carry it
+ * today: a caller that spells a retraction this way must still be counted.
+ */
+const CORRECTION_BELIEF_OPERATIONS: ReadonlySet<string> = new Set(["supersede", "contest", "retract"]);
+
+/**
+ * Whether one audit append is a *correction* rather than an ordinary write.
+ *
+ * Pure predicate over the already-built `AuditInput` — no SQL, no read of the
+ * database, so it costs nothing on the write path.
+ */
+export function isCorrectionAudit(input: AuditInput): boolean {
+  if (CORRECTION_ENTRY_TYPES.has(input.entryType)) return true;
+  if (input.entryType !== "belief.assert") return false;
+  const operation = input.metadata?.operation;
+  return typeof operation === "string" && CORRECTION_BELIEF_OPERATIONS.has(operation);
+}
+
+/** In-process operational counters, read straight from the gateway (no SQL). */
+export interface GatewayOperationalCounters {
+  /** Every audit append this gateway performed since the process started. */
+  writes: number;
+  /** The subset that corrected (superseded / contested / retracted / forgot). */
+  corrections: number;
+  /** `corrections / writes * 100`, two decimals (doc 08 §12.1). */
+  correctionsPer100Writes: number;
+}
+
 export class WriteGateway {
   readonly db: DatabaseHandle;
   private readonly nowFn: () => number;
   private readonly vectorIndex?: InMemoryVectorIndex;
   private schemaReady = false;
+  /**
+   * Zero-syscall `corrections_per_100_writes` (doc 08 §12.1, the single most
+   * important instrumented number, and doc 11 §8.5's "no counter may be added
+   * to the write path if it costs a syscall").
+   *
+   * Both are plain in-process integers bumped inside {@link appendAudit}:
+   * zero SQL, zero syscalls, zero schema change, zero extra `CORTEX_*` env var.
+   * They are per-gateway (per-process) counters, not persisted state, exactly
+   * like the doc's "in-process counters flushed with the audit checkpoint".
+   */
+  private auditWrites = 0;
+  private auditCorrections = 0;
 
   constructor(options: GatewayOptions) {
     this.db = options.db;
@@ -872,6 +921,10 @@ export class WriteGateway {
         input.metadata ? JSON.stringify(input.metadata) : null,
       ],
     );
+    // Zero-syscall operational telemetry (doc 08 §12.1): the counters move only
+    // after the row landed, so a failed append never inflates the rate.
+    this.auditWrites += 1;
+    if (isCorrectionAudit(input)) this.auditCorrections += 1;
     return {
       seq: nextSeq,
       scopeId: input.scopeId,
@@ -884,6 +937,24 @@ export class WriteGateway {
       signedBy: signer.principalId,
       createdAt,
       ...(input.metadata ? { metadata: input.metadata } : {}),
+    };
+  }
+
+  /**
+   * The zero-syscall operational counters of this gateway.
+   *
+   * Reads two in-process integers — no SQL, no syscall, no schema — so
+   * `GET /health` can report `corrections_per_100_writes` on every probe
+   * without moving the store watermark contract (`health-perf.test.ts`).
+   */
+  operationalCounters(): GatewayOperationalCounters {
+    const writes = this.auditWrites;
+    const corrections = this.auditCorrections;
+    return {
+      writes,
+      corrections,
+      correctionsPer100Writes:
+        writes > 0 ? Math.round((corrections / writes) * 10_000) / 100 : 0,
     };
   }
 

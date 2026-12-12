@@ -51,6 +51,7 @@ import {
   verifyDeletionCertificate,
   verifySignature,
   SKILL_CATEGORIES,
+  ZERO_BUSY_METRICS,
   type ApiKeyRecord,
   type ApiKeyRole,
   type BeliefInput,
@@ -68,12 +69,15 @@ import {
   type EvidenceInput,
   type EvidenceMedia,
   type EvidenceRecord,
+  type FactsPerScopeBucket,
+  type FactsPerScopeBuckets,
   type ForgetInput,
   type IntegrityLevel,
   type KnowledgePageSectionInput,
   type PageDeltaOp,
   type PrincipalKeypair,
   type PrincipalKind,
+  type OperationalMetrics,
   type RecallRequest,
   type RecallItem,
   type ReembedProgress,
@@ -1686,6 +1690,40 @@ function scopeCount(engine: CortexEngine, table: string, scopeId: string): numbe
   );
 }
 
+/**
+ * `facts_per_scope` bucket for one scope or one scope set (doc 11 §8.1 H1).
+ *
+ * The document's own thresholds, upper bound exclusive; `>=1M` sustained for
+ * 14 days *is* the hub trigger, so the bucket compares directly against it.
+ */
+export function factsPerScopeBucket(facts: number): FactsPerScopeBucket {
+  if (facts >= 1_000_000) return ">=1M";
+  if (facts >= 100_000) return "100k-1M";
+  if (facts >= 10_000) return "10k-100k";
+  if (facts >= 1_000) return "1k-10k";
+  return "<1k";
+}
+
+/**
+ * The one `facts` definition, everywhere (doc 11 §3, §8.1 H1).
+ *
+ * > "Facts" is defined once, so the numbers mean something:
+ * > **`facts = count(evidence) + count(belief[s]) + count(tombstone[s])`**
+ *
+ * Total rows, never a status-filtered subset: a retracted evidence row and its
+ * tombstone both count, because the store still has to scan them. Every
+ * surface (`/v1/graph?mode=stats`, `/v1/scopes/stats`, `/health`) derives its
+ * figure through this helper, so the three can never drift.
+ */
+export function factsPerScopeCounts(
+  evidenceCount: number,
+  beliefCount: number,
+  tombstoneCount: number,
+): FactsPerScopeBuckets {
+  const factsCount = evidenceCount + beliefCount + tombstoneCount;
+  return { factsCount, factsBucket: factsPerScopeBucket(factsCount) };
+}
+
 /** Cheap SQL counters only — never materializes an entity or belief array. */
 function graphScopeStats(engine: CortexEngine, scopeId: string): JsonObject {
   const documents =
@@ -1708,17 +1746,24 @@ function graphScopeStats(engine: CortexEngine, scopeId: string): JsonObject {
   } catch {
     // A database without the enrichment tables has no curated summaries.
   }
+  // Read each counted table exactly once: the H1 `facts_per_scope` figure is
+  // derived from these same three counts (`evidence` here is every row, active
+  // or retracted, exactly like `count(evidence)`), so it adds no query.
+  const evidence = scopeCount(engine, "evidence", scopeId);
+  const beliefs = scopeCount(engine, "beliefs", scopeId);
+  const tombstones = scopeCount(engine, "tombstones", scopeId);
   return {
-    evidence: scopeCount(engine, "evidence", scopeId),
+    evidence,
     documents,
-    beliefs: scopeCount(engine, "beliefs", scopeId),
+    beliefs,
     entities: scopeCount(engine, "entities", scopeId),
     relations: scopeCount(engine, "relations", scopeId),
     autoEntities,
     autoEntityLinks: scopeCount(engine, "auto_entity_links", scopeId),
-    tombstones: scopeCount(engine, "tombstones", scopeId),
+    tombstones,
     derivations: scopeCount(engine, "derivations", scopeId),
     communities,
+    ...factsPerScopeCounts(evidence, beliefs, tombstones),
   };
 }
 
@@ -2287,6 +2332,11 @@ function sumGraphScopeStats(engine: CortexEngine, scopeIds: readonly string[]): 
         total[key] = value;
       }
     }
+  }
+  // The bucket is a *class*, not a counter: after summing the scopes' facts the
+  // bucket must classify the sum, not keep whichever scope happened to be last.
+  if (typeof total.factsCount === "number") {
+    total.factsBucket = factsPerScopeBucket(total.factsCount);
   }
   return total;
 }
@@ -3861,8 +3911,9 @@ export function deriveCapabilities(ctx: CortexHttpContext): StackCapabilities {
  * plus one coarse safety net. The counters are cached as two independently
  * invalidated parts, because they move for unrelated reasons:
  *
- * - **Store counts** (`scopes`, `evidenceCount`, `beliefCount`, `gainEdges`,
- *   `evidenceLinks`, `subjectMentions`, `claimFacets`) are invalidated by the
+ * - **Store counts** (`scopes`, `evidenceCount`, `beliefCount`,
+ *   `tombstoneCount`, `gainEdges`, `evidenceLinks`, `subjectMentions`,
+ *   `claimFacets`) are invalidated by the
  *   complete write epoch: `PRAGMA data_version` (any other connection's
  *   commit), `MAX(seq)` on `audit_log` (every WriteGateway write, forget or
  *   retraction), `COUNT(*)` on the tiny `scopes` table, and one `MAX(rowid)`
@@ -3897,6 +3948,8 @@ interface StoreHealthCounts {
   scopes: number;
   evidenceCount: number;
   beliefCount: number;
+  /** Feeds the one `facts` definition (doc 11 §3) as `operational.totalFacts`. */
+  tombstoneCount: number;
   gainEdges: number;
   evidenceLinks: number;
   subjectMentions: number;
@@ -4073,6 +4126,7 @@ function computeStoreHealthCounts(engine: CortexEngine): StoreHealthCounts {
     scopes: engine.listScopes().length,
     evidenceCount: count("evidence"),
     beliefCount: count("beliefs"),
+    tombstoneCount: count("tombstones"),
     gainEdges: safeCount("SELECT COUNT(*) AS n FROM semantic_gain_edges"),
     evidenceLinks: safeCount("SELECT COUNT(*) AS n FROM evidence_links"),
     subjectMentions: safeCount("SELECT COUNT(*) AS n FROM subject_mentions"),
@@ -4154,6 +4208,36 @@ function healthCounts(engine: CortexEngine): HealthCounts {
   return { ...store, abstentions };
 }
 
+/**
+ * Zero-syscall operational block of `GET /health` (doc 08 §12, doc 11 §8.5).
+ *
+ * Every number is read from an in-process counter getter — the write gateway's
+ * audit counters and the storage handle's statement/busy counters — plus the
+ * `totalFacts` sum of the watermarked store counts `healthCounts()` already
+ * read. No SQL statement, no syscall and no schema change is introduced, so
+ * `health-perf.test.ts`'s O(1) watermark contract (zero `COUNT(*)` walks on a
+ * warm probe) is untouched.
+ */
+function operationalHealthTelemetry(
+  engine: CortexEngine,
+  counts: HealthCounts,
+): OperationalMetrics {
+  const gateway = engine.writeGateway.operationalCounters();
+  const storage = engine.db.busyMetrics?.() ?? ZERO_BUSY_METRICS;
+  return {
+    writes: gateway.writes,
+    corrections: gateway.corrections,
+    correctionsPer100Writes: gateway.correctionsPer100Writes,
+    journalBusyRate: storage.journalBusyRate,
+    busyErrors: storage.busyErrors,
+    totalStatements: storage.totalStatements,
+    totalWrites: storage.totalWrites,
+    // The one `facts` definition the graph and scope-stats routes use too.
+    totalFacts: factsPerScopeCounts(counts.evidenceCount, counts.beliefCount, counts.tombstoneCount)
+      .factsCount,
+  };
+}
+
 export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObject {
   const engine = ctx.engine;
   const counts = healthCounts(engine);
@@ -4186,6 +4270,7 @@ export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObje
     scopes: counts.scopes,
     evidenceCount: counts.evidenceCount,
     beliefCount: counts.beliefCount,
+    tombstoneCount: counts.tombstoneCount,
     principalId: ctx.signer.principalId,
     scope: ctx.options?.defaultScopeId ?? DEFAULT_PRIVATE_SCOPE_ID,
     apiKeyRequired,
@@ -4212,6 +4297,11 @@ export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObje
     subjectMentions: counts.subjectMentions,
     claimFacets: counts.claimFacets,
     abstentions: counts.abstentions,
+    // Additive zero-syscall operational telemetry (doc 08 §12, doc 11 §8.5).
+    // Every field is an in-process getter or a count this probe already read, so
+    // a warm `/health` still runs no table walk; the block is documented in
+    // `apps/docs/apis/openapi.yaml` under `components.schemas.Health.operational`.
+    operational: operationalHealthTelemetry(engine, counts),
     uptimeMs: Math.max(0, Date.now() - startedAt),
   };
 }
@@ -10158,7 +10248,30 @@ async function dispatch(
 
   if (path === "/v1/scopes/stats") {
     if (method !== "GET") return methodNotAllowed(path, method);
-    const stats = ctx.engine.scopeStats();
+    // Additive H1 telemetry (doc 11 §3, §8.1): `facts_per_scope` is
+    // `count(evidence) + count(beliefs) + count(tombstones)` — total rows, the
+    // exact same figure `graphScopeStats` and `/health` report. `scopeStats()`
+    // already reads the total evidence count (active `evidence` plus
+    // `retractedEvidence`) and the beliefs, so one grouped tombstone count per
+    // request closes the formula without a per-scope query.
+    const tombstoneCounts = new Map<string, number>();
+    try {
+      for (const row of ctx.engine.db
+        .prepare("SELECT scope_id, COUNT(*) AS n FROM tombstones GROUP BY scope_id")
+        .all<{ scope_id: string; n: number }>()) {
+        tombstoneCounts.set(row.scope_id, row.n);
+      }
+    } catch {
+      /* a database created before `tombstones` existed has none */
+    }
+    const stats = ctx.engine.scopeStats().map((entry) => ({
+      ...entry,
+      ...factsPerScopeCounts(
+        entry.counts.evidence + entry.counts.retractedEvidence,
+        entry.counts.beliefs,
+        tombstoneCounts.get(entry.id) ?? 0,
+      ),
+    }));
     if (requestAuth?.mode === "scoped" && requestAuth.record) {
       const record = requestAuth.record;
       return jsonResponse({

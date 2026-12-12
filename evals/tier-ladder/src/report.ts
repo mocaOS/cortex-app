@@ -207,6 +207,45 @@ export interface RouterTierStats {
 }
 
 /**
+ * One suite's router attribution inside one tier.
+ *
+ * The counts come from the suite's `RouterRunAccumulator` (the same numbers the
+ * tier-level fields are folded from, so the breakdown always sums to the
+ * headline); `byReason` comes from the per-query `reasonCodes` the engine
+ * stamped, which is the only place the *why* exists.
+ */
+export interface RouterSuiteAttribution {
+  suite: string;
+  routedFast: number;
+  escalated: number;
+  escalationRate: number;
+  abstentions: number;
+  /** Decision count this suite contributed (`routedFast + escalated`). */
+  decisions: number;
+  /** Reason code → number of this suite's queries the router stamped it on. */
+  byReason: Record<string, number>;
+}
+
+/**
+ * Additive router attribution carried beside the tier's `RouterTierStats`.
+ *
+ * Backwards-compatible by construction: `RouterTierStats` keeps every existing
+ * field with the same meaning, and this only adds the breakdowns a receipt
+ * reader needs to attribute escalation to a suite and to a reason code.
+ */
+export interface RouterAttribution {
+  /** Per-suite breakdown, in suite execution order. */
+  bySuite: RouterSuiteAttribution[];
+  /** Union of every reason code, strongest first (deterministic tie-break). */
+  byReason: Record<string, number>;
+  /** Queries whose decision carried at least one reason code. */
+  attributedDecisions: number;
+}
+
+/** `RouterTierStats` plus the additive attribution block. */
+export type RouterTierAttribution = RouterTierStats & RouterAttribution;
+
+/**
  * One query's latency sample, keyed by the identical `(suite, queryId)` pair the
  * ladder executes on every tier. Router telemetry may extend this shape; the
  * matched-baseline join only needs the identity and the latency.
@@ -338,8 +377,12 @@ export interface TierReport {
   allSuitesComposite?: number;
   /** Tier C → Tier D separation block over the multi-hop & synthesis suites. */
   multihopBlock?: MultihopBlockStats;
-  /** Wave 28 router escalation and abstention telemetry. */
-  routerStats?: RouterTierStats;
+  /**
+   * Wave 28 router escalation and abstention telemetry, plus the additive
+   * per-suite / per-reason attribution. A run that predates the attribution
+   * block still satisfies the narrower `RouterTierStats` arm.
+   */
+  routerStats?: RouterTierStats | RouterTierAttribution;
   /** Wave 33B: Tier D enrichment receipt (absent on tiers A–C). */
   enrichment?: TierEnrichmentStats;
   deltaVsTierA: number;

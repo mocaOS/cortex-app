@@ -1189,6 +1189,59 @@ export interface CortexEngineOptions {
   conformalCalibration?: import("./evidence-set.ts").ConformalCalibration;
 }
 
+/**
+ * `facts_per_scope` bucket (doc 11 §8.1 H1).
+ *
+ * The trigger is arithmetic, so the ladder is not a display nicety: `>=1M` in a
+ * scope sustained for 14 days is H1 itself. Thresholds are the documented
+ * ones, upper bound exclusive.
+ */
+export type FactsPerScopeBucket = "<1k" | "1k-10k" | "10k-100k" | "100k-1M" | ">=1M";
+
+/**
+ * Additive `facts_per_scope` reading of one scope or of a scope set: the raw
+ * count (`evidence + beliefs + tombstones`, doc 11 §3 and §8.1) plus the bucket
+ * it falls into. Derived from counts the reporting route already read, so it
+ * adds no query to `GET /v1/graph?mode=stats`.
+ */
+export interface FactsPerScopeBuckets {
+  /** `count(evidence) + count(beliefs) + count(tombstones)` — never a subset. */
+  factsCount: number;
+  factsBucket: FactsPerScopeBucket;
+}
+
+/**
+ * Additive zero-syscall operational telemetry (`GET /health`).
+ *
+ * Every field is an in-process counter read through a getter: no SQL, no
+ * syscall, no schema change and no new `CORTEX_*` environment variable
+ * (doc 08 §12, doc 11 §8.5). Optional as a whole so a caller that only knows
+ * the older `/health` shape keeps type-checking.
+ */
+export interface OperationalMetrics {
+  /** Audit appends this process performed (write-gateway counter). */
+  writes: number;
+  /** The subset that corrected rather than added (doc 08 §12.1). */
+  corrections: number;
+  /** `corrections / writes * 100`, two decimals. */
+  correctionsPer100Writes: number;
+  /**
+   * H2's `journal_busy_rate` in **percent of writes**: `busyErrors /
+   * totalWrites * 100`. The denominator is write statements only, so a
+   * read-heavy process cannot dilute the trigger below the documented
+   * `> 0.5 %` threshold.
+   */
+  journalBusyRate: number;
+  /** `SQLITE_BUSY` / `database is locked` errors observed after `busy_timeout`. */
+  busyErrors: number;
+  /** Statements this process executed (activity, not the H2 denominator). */
+  totalStatements: number;
+  /** The subset that can contend for the journal (`.run()` + mutating `exec`). */
+  totalWrites: number;
+  /** `evidenceCount + beliefCount + tombstoneCount` — no extra store walk. */
+  totalFacts: number;
+}
+
 /** Structured, machine-readable engine failure. */
 export class CortexError extends Error {
   readonly code: string;
