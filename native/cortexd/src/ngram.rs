@@ -574,8 +574,8 @@ pub fn is_retrieval_stopword(token: &str) -> bool {
     if stopwords().contains(token) {
         return true;
     }
-    let mut chars = token.chars();
-    matches!((chars.next(), chars.next()), (Some(ch), None) if is_letter(ch))
+    token.encode_utf16().count() == 1
+        && token.chars().next().map(is_letter).unwrap_or(false)
 }
 
 /// `[\p{L}\p{N}]+` tokenization over an already NFKC/lower-cased string.
@@ -639,19 +639,21 @@ pub fn split_german_compound(token: &str) -> Vec<String> {
     let normalized: String = token.nfkc().collect();
     let normalized = normalized.to_lowercase();
     let folded = fold_german(&normalized);
-    let char_len = normalized.chars().count();
-    if char_len < 10 || !normalized.chars().all(is_letter) {
+    if normalized.encode_utf16().count() < 10 || !normalized.chars().all(is_letter) {
         return Vec::new();
     }
-    // German morphemes are BMP, so char and UTF-16 offsets agree here.
-    let folded_chars: Vec<char> = folded.chars().collect();
-    let at = |cursor: usize| -> String { folded_chars[cursor..].iter().collect() };
+    // TS indexes and slices UTF-16 code units. Operate on the same units so a
+    // non-ASCII/astral token cannot take a different branch here.
+    let folded_units: Vec<u16> = folded.encode_utf16().collect();
+    let morphemes: Vec<(&str, Vec<u16>)> = folded_morphemes()
+        .iter()
+        .map(|(canonical, folded)| (canonical.as_str(), folded.encode_utf16().collect()))
+        .collect();
 
-    let morphemes = folded_morphemes();
     let mut parts: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut push = |part: &str| {
-        if part.chars().count() < 3 || seen.contains(part) {
+        if part.encode_utf16().count() < 3 || seen.contains(part) {
             return;
         }
         seen.insert(part.to_string());
@@ -660,33 +662,34 @@ pub fn split_german_compound(token: &str) -> Vec<String> {
 
     let mut cursor = 0usize;
     let mut hit_count = 0usize;
-    while folded_chars.len().saturating_sub(cursor) >= 4 {
-        let rest = at(cursor);
+    while folded_units.len().saturating_sub(cursor) >= 4 {
+        let rest = &folded_units[cursor..];
         let hit = morphemes.iter().find(|(_, folded)| {
-            rest.starts_with(folded.as_str()) && rest.len() - folded.len() >= 4
+            rest.starts_with(folded) && rest.len() - folded.len() >= 4
         });
         let Some((canonical, folded_hit)) = hit else {
             break;
         };
         push(canonical);
-        cursor += folded_hit.chars().count();
+        cursor += folded_hit.len();
         hit_count += 1;
         for interfix in GERMAN_INTERFIXES {
-            let rest_after = at(cursor);
-            if !rest_after.starts_with(interfix) {
+            let rest_after = &folded_units[cursor..];
+            let interfix_units: Vec<u16> = interfix.encode_utf16().collect();
+            if !rest_after.starts_with(&interfix_units) {
                 continue;
             }
-            let after = cursor + interfix.chars().count();
-            if folded_chars.len().saturating_sub(after) < 3 {
+            let after = cursor + interfix_units.len();
+            if folded_units.len().saturating_sub(after) < 3 {
                 continue;
             }
             let without_hit = morphemes
                 .iter()
-                .any(|(_, folded)| rest_after.starts_with(folded.as_str()));
-            let after_text = at(after);
+                .any(|(_, folded)| rest_after.starts_with(folded));
+            let after_text = &folded_units[after..];
             let after_hit = morphemes
                 .iter()
-                .any(|(_, folded)| after_text.starts_with(folded.as_str()));
+                .any(|(_, folded)| after_text.starts_with(folded));
             // "kostenstelle" must not lose the `s` of "stelle".
             if without_hit && !after_hit {
                 break;
@@ -696,11 +699,15 @@ pub fn split_german_compound(token: &str) -> Vec<String> {
         }
     }
 
-    let tail: String = at(cursor);
-    let tail_len = tail.chars().count();
-    let tail_is_morpheme = morphemes.iter().any(|(_, folded)| *folded == tail);
-    if tail_len >= 4 && (tail_is_morpheme || (tail_len >= 6 && !non_german_tail(&tail))) {
-        push(&tail);
+    let tail = &folded_units[cursor..];
+    let tail_text = String::from_utf16_lossy(tail);
+    let tail_is_morpheme = morphemes
+        .iter()
+        .any(|(_, folded)| folded.as_slice() == tail);
+    if tail.len() >= 4
+        && (tail_is_morpheme || (tail.len() >= 6 && !non_german_tail(&tail_text)))
+    {
+        push(&tail_text);
     }
 
     if hit_count >= 1 && parts.len() >= 2 {
@@ -963,6 +970,9 @@ mod tests {
         assert!(is_retrieval_stopword("x"));
         assert!(!is_retrieval_stopword("5"));
         assert!(!is_retrieval_stopword("zephyrquill"));
+        // U+10400 is one char but two UTF-16 code units; JS `length === 1`
+        // is false, so the astral letter is not a lone-letter stopword.
+        assert!(!is_retrieval_stopword("\u{10400}"));
     }
 
     #[test]
@@ -981,6 +991,13 @@ mod tests {
         );
         assert!(split_german_compound("systematically").is_empty());
         assert!(split_german_compound("informativeness").is_empty());
+        // An astral tail is two UTF-16 code units in TypeScript; the splitter
+        // must not truncate it at a char boundary or panic.
+        let astral = split_german_compound("kündigungsfrist\u{10400}");
+        assert_eq!(astral.len(), 2, "{astral:?}");
+        assert_eq!(astral[0], "kündigung");
+        // U+10400 lower-cases to U+10428 (Deseret small letter) in both engines.
+        assert!(astral[1].ends_with("\u{10428}"), "{astral:?}");
     }
 
     #[test]

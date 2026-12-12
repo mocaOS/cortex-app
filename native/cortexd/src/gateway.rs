@@ -1065,15 +1065,23 @@ impl WriteGateway {
     pub fn update_work_order_status(
         &mut self,
         work_order_id: &str,
+        scope_id: &str,
         status: &str,
         result: Option<serde_json::Value>,
     ) -> Result<()> {
         let now = self.now();
         let result_json = result.as_ref().map(serde_json::to_string).transpose()?;
-        self.conn.execute(
-            "UPDATE work_orders SET status = ?1, result_json = ?2, updated_at = ?3 WHERE id = ?4",
-            params![status, result_json, now, work_order_id],
+        let changes = self.conn.execute(
+            "UPDATE work_orders SET status = ?1, result_json = ?2, updated_at = ?3
+             WHERE id = ?4 AND scope_id = ?5",
+            params![status, result_json, now, work_order_id, scope_id],
         )?;
+        if changes == 0 {
+            return Err(CortexError::reason(
+                ReasonCode::NotFound,
+                format!("work order {work_order_id} does not exist in scope {scope_id}"),
+            ));
+        }
         Ok(())
     }
 

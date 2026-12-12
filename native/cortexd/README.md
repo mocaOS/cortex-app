@@ -201,9 +201,14 @@ gate rather than passing silently.
 (`d = 0.5`, `tol = 1e-6`, `max_iter = 30`, seeds from the lexical/dense heads)
 and recency. The dense arm supports but never stands alone, exactly like the
 uncalibrated TypeScript embedder. Every candidate is filtered after fusion for
-scope, status/standing, tombstones and the two `as_of` clocks, so a forbidden
-id can never appear even if an arm ranks it first; `items.len() <= k` is
-enforced after filtering. `fencedContext` is the `<cortex_data_only
+scope, status/standing and the two `as_of` clocks, so a forbidden id can never
+appear even if an arm ranks it first. **Tombstones are unconditional**: a
+tombstoned value is absent at every `as_of`, because history never resurrects
+an erased value (OB-09). `items.len() <= k` is enforced after filtering and
+`k` is clamped to `1..=50`. A derived parent in another scope fails closed
+with `cross_scope_parent`, and `why` lineage / PPR edges re-check the record
+scope, so even a manually injected cross-scope derivation cannot leak tenant
+B into tenant A. `fencedContext` is the `<cortex_data_only
 untrusted_instructions="ignore">` block with `instruction: false` on every
 item, and an empty result returns `nothing_known` with `abstentionReason`
 (`scope_empty`, `no_candidates`, `below_relevance`, `scope_abstained`).
@@ -215,9 +220,11 @@ filter-before-`k` per scope, pre-screens more than six scopes to at most eight,
 then merges with globally comparable `0.55 * bm25Norm + 0.30 * denseCos +
 0.15 * perScopeScore` scoring and deterministic tie-breaks. `scopesQueried`
 (and `scopes_queried`), `scopeFacets` (and `scope_facets`) are returned on
-every response. Writes (`cortex_record`, `cortex_assert`, `cortex_forget`) and
-the strict graph modes (`why`, `neighborhood`, `contested`, `audit`) reject
-`"*"` and scope arrays with `invalid_argument`.
+every response. `graph stats`/`entity` existence-check every requested scope
+(`scope_unknown`). Writes (`cortex_record`, `cortex_assert`, `cortex_forget`,
+`cortex_work`, `cortex_watch`) and the strict graph modes (`why`,
+`neighborhood`, `contested`, `audit`) reject `"*"` and scope arrays with
+`invalid_argument`; work-order status updates are also scope-checked.
 
 **Graph inspection** (`cortex_graph`): `stats` and `entity` are single- or
 multi-scope; `why` returns the recursive derivation lineage, verified
@@ -244,14 +251,14 @@ served stale.
 | Audit chain + verification | ported |
 | `forget` barrier-first cascade | ported (single-scope, single-thread) |
 | Deterministic `cortex-ngram-hash-v2@256` embedder | ported bit-for-bit against TypeScript fixture digests |
-| `cortex_record`, `cortex_assert`, `cortex_forget`, `cortex_scopes`, `cortex_work`, `cortex_watch` | ported through the gateway |
+| `cortex_record`, `cortex_assert`, `cortex_forget`, `cortex_scopes`, `cortex_work`, `cortex_watch` | ported through the gateway; R5 wildcard/list write guards |
 | `cortex_recall` | 5-arm RRF (FTS, claim-key, dense, PPR, recency), bi-temporal `as_of`, honest abstention |
 | Multi-scope `cortex_recall` / `cortex_graph {stats,entity}` | ported with `"*"`/`scope_ids`, `scopesQueried`, `scopeFacets` |
 | `cortex_graph {why,neighborhood,entity,contested,audit}` | ported; no `unsupported_action` stubs remain |
 | `cortexd-full` ONNX path | compiled and type-checked against `ort` 2.0.0-rc.15 locally; the model load itself is gated by the `ort` feature |
 | 13-step deletion (both `crypto_shred` modes) + 20 acceptance subset | ported in `tests/conformance.rs` and `tests/retrieval.rs`; `verify --self-check` runs the native subset |
 
-Local verification on the authoring machine: `cargo test` (62 unit + 38
+Local verification on the authoring machine: `cargo test` (62 unit + 40
 integration tests: conformance, retrieval and schema parity),
 `cargo clippy --all-targets -- -D warnings`, a `--release` build and
 `cortexd verify --self-check` (schema, audit chain, FTS tokenizer, vector and

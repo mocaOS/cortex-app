@@ -61,8 +61,11 @@ fn status_for(err: &CortexError) -> u16 {
         "tombstone_blocked" => 409,
         "principal.not_registered"
         | "authority_violation"
+        | "scope_violation"
         | "gateway.model_cannot_claim_human_authority" => 403,
+        "cross_scope_parent" => 422,
         "scope_unknown" | "belief.not_found" | "not_found" => 404,
+        "unsupported_action" => 501,
         "invalid_argument" | "evidence.empty" | "quote_not_found" | "supersede.no_target" => 400,
         _ => 500,
     }
@@ -222,14 +225,15 @@ fn record(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
 }
 
 fn recall(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
-    let singleton = body
-        .get("scopeId")
-        .or_else(|| body.get("scope_id"))
-        .or_else(|| body.get("scope"))
-        .and_then(Value::as_str);
+    let singleton_owned = optional_scope(body, &["scopeId", "scope_id", "scope"])?;
+    let singleton = singleton_owned.as_deref();
     let plural = read_scope_list(body)?;
     let query = required(body, "query", "query")?;
-    let k = body.get("k").and_then(Value::as_u64).unwrap_or(8).max(1) as usize;
+    let k = body
+        .get("k")
+        .and_then(Value::as_u64)
+        .unwrap_or(8)
+        .clamp(1, 50) as usize;
     let as_of_valid = body
         .get("asOfValid")
         .or_else(|| body.get("as_of_valid"))
@@ -398,9 +402,8 @@ fn approve(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
 
 fn graph(state: &HttpState, map: &Value) -> Result<(u16, Value)> {
     let lookup = |key: &str| map.get(key).and_then(Value::as_str).map(str::to_string);
-    let singleton = lookup("scopeId")
-        .or_else(|| lookup("scope_id"))
-        .or_else(|| lookup("scope"));
+    let singleton_owned = optional_scope(map, &["scopeId", "scope_id", "scope"])?;
+    let singleton = singleton_owned.as_deref();
     let plural = read_scope_list(map)?;
     let mode = lookup("mode");
     let belief_id = lookup("beliefId")
@@ -415,7 +418,7 @@ fn graph(state: &HttpState, map: &Value) -> Result<(u16, Value)> {
     let limit = map.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
     state.with_engine(|engine| {
         if mode.is_none() {
-            let scopes = engine.resolve_scopes(singleton.as_deref(), plural.as_deref())?;
+            let scopes = engine.resolve_scopes(singleton, plural.as_deref())?;
             if scopes.len() != 1 {
                 return Err(CortexError::reason(
                     ReasonCode::InvalidArgument,
@@ -427,15 +430,15 @@ fn graph(state: &HttpState, map: &Value) -> Result<(u16, Value)> {
         let mode = mode.unwrap_or_else(|| "stats".to_string());
         let response = match mode.as_str() {
             "stats" => engine.graph_stats_multi(
-                &engine.resolve_scopes(singleton.as_deref(), plural.as_deref())?,
+                &engine.resolve_scopes(singleton, plural.as_deref())?,
             )?,
             "entity" => {
-                let scopes = engine.resolve_scopes(singleton.as_deref(), plural.as_deref())?;
+                let scopes = engine.resolve_scopes(singleton, plural.as_deref())?;
                 let query = entity.or_else(|| lookup("query")).unwrap_or_default();
                 engine.graph_entity_multi(&scopes, &query, limit)?
             }
             "why" => {
-                let scope_id = http_single_scope(engine, singleton.as_deref(), plural.as_deref())?;
+                let scope_id = http_single_scope(engine, singleton, plural.as_deref())?;
                 let belief_id = belief_id.ok_or_else(|| {
                     CortexError::reason(
                         ReasonCode::InvalidArgument,
@@ -445,7 +448,7 @@ fn graph(state: &HttpState, map: &Value) -> Result<(u16, Value)> {
                 engine.graph_why(&scope_id, &belief_id)?
             }
             "neighborhood" => {
-                let scope_id = http_single_scope(engine, singleton.as_deref(), plural.as_deref())?;
+                let scope_id = http_single_scope(engine, singleton, plural.as_deref())?;
                 let target = belief_id
                     .clone()
                     .or_else(|| entity.clone())
@@ -453,11 +456,11 @@ fn graph(state: &HttpState, map: &Value) -> Result<(u16, Value)> {
                 engine.graph_neighborhood(&scope_id, target.as_deref(), radius)?
             }
             "contested" => {
-                let scope_id = http_single_scope(engine, singleton.as_deref(), plural.as_deref())?;
+                let scope_id = http_single_scope(engine, singleton, plural.as_deref())?;
                 engine.graph_contested(&scope_id)?
             }
             "audit" => {
-                let scope_id = http_single_scope(engine, singleton.as_deref(), plural.as_deref())?;
+                let scope_id = http_single_scope(engine, singleton, plural.as_deref())?;
                 engine.graph_audit(&scope_id, limit)?
             }
             other => {
@@ -547,15 +550,26 @@ fn sync_import(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
     })
 }
 
+fn optional_scope(body: &Value, keys: &[&str]) -> Result<Option<String>> {
+    for key in keys {
+        match body.get(*key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(value)) => return Ok(Some(value.clone())),
+            Some(_) => {
+                return Err(CortexError::reason(
+                    ReasonCode::InvalidArgument,
+                    format!("{key} must be a string"),
+                ))
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn required_scope(body: &Value) -> Result<String> {
-    body.get("scopeId")
-        .or_else(|| body.get("scope_id"))
-        .or_else(|| body.get("scope"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| {
-            CortexError::reason(ReasonCode::InvalidArgument, "scope is required")
-        })
+    optional_scope(body, &["scopeId", "scope_id", "scope"])?.ok_or_else(|| {
+        CortexError::reason(ReasonCode::InvalidArgument, "scope is required")
+    })
 }
 
 fn required(body: &Value, camel: &str, snake: &str) -> Result<String> {

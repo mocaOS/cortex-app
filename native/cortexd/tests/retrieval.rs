@@ -5,14 +5,16 @@
 //! negative assertion below is paired with a positive control that must still
 //! retrieve, so an over-aggressive filter cannot pass by returning nothing.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cortexd::crypto::generate_keypair;
 use cortexd::engine::{
     BeliefInput, Engine, EntityInput, EvidenceInput, RecallOptions, RRF_MIN_RELEVANCE,
 };
 use cortexd::gateway::{TombstoneInput, WriteGateway};
+use cortexd::http::{self, HttpState};
 use cortexd::mcp::McpServer;
 use cortexd::model::{PrincipalKeypair, PrincipalKind};
 use cortexd::schema::Durability;
@@ -212,6 +214,12 @@ fn bi_temporal_as_of_filters_validity_and_knowledge_clocks() {
         .record_evidence(input, &f.human)
         .expect("record")
         .id;
+    let sibling = record(
+        &mut f.engine,
+        &f.alpha,
+        &f.human,
+        "The copperquill key rotates on 2027-02-02.",
+    );
     let recorded_at = f.clock.now();
 
     let before_valid = f
@@ -246,8 +254,9 @@ fn bi_temporal_as_of_filters_validity_and_knowledge_clocks() {
         .expect("recall");
     assert!(before_recorded.items.is_empty());
 
-    // A tombstone recorded later must not hide the record from an earlier
-    // knowledge clock, and must hide it from a later one.
+    // OB-09: a tombstone is absent at EVERY as_of. A tombstone recorded later
+    // still hides the value from an earlier knowledge clock; history never
+    // resurrects an erased value.
     f.clock.set(recorded_at + 1_000);
     f.engine
         .gateway_mut()
@@ -271,7 +280,31 @@ fn bi_temporal_as_of_filters_validity_and_knowledge_clocks() {
             &RecallOptions::new(5).with_as_of(Some(recorded_at), Some(recorded_at + 500)),
         )
         .expect("recall");
-    assert!(item_has(&before_tombstone.items, &evidence));
+    assert!(
+        !item_has(&before_tombstone.items, &evidence),
+        "as_of earlier than the tombstone must still hide the erased value"
+    );
+    let before_tombstone_valid = f
+        .engine
+        .recall_scopes(
+            &[f.alpha.clone()],
+            "obsidianvault",
+            &RecallOptions::new(5).with_as_of(Some(1_500), Some(recorded_at + 500)),
+        )
+        .expect("recall");
+    assert!(!item_has(&before_tombstone_valid.items, &evidence));
+    let sibling_before_tombstone = f
+        .engine
+        .recall_scopes(
+            &[f.alpha.clone()],
+            "copperquill",
+            &RecallOptions::new(5).with_as_of(Some(recorded_at), Some(recorded_at + 500)),
+        )
+        .expect("recall");
+    assert!(
+        item_has(&sibling_before_tombstone.items, &sibling),
+        "positive control: the non-tombstoned sibling is visible at the earlier as_of"
+    );
     let after_tombstone = f
         .engine
         .recall_scopes(
@@ -402,6 +435,11 @@ fn multi_scope_recall_scope_ids_wildcard_and_write_refusal() {
             "cortex_forget",
             json!({"scope_id": "*", "value": "wildcard forget"}),
         ),
+        ("cortex_work", json!({"scope_id": "*", "action": "list"})),
+        (
+            "cortex_watch",
+            json!({"scope_ids": [f.alpha.clone()], "action": "list"}),
+        ),
     ] {
         let response = call(&server, tool, arguments);
         assert_eq!(response["result"]["isError"], json!(true), "{tool}");
@@ -422,6 +460,27 @@ fn multi_scope_recall_scope_ids_wildcard_and_write_refusal() {
     assert_eq!(
         stats_content["scopeFacets"].as_array().map(Vec::len),
         Some(2)
+    );
+
+    let missing = call(
+        &server,
+        "cortex_graph",
+        json!({"scope_id": "scope:missing", "mode": "stats"}),
+    );
+    assert_eq!(missing["result"]["isError"], json!(true));
+    assert_eq!(
+        missing["result"]["structuredContent"]["code"],
+        json!("scope_unknown")
+    );
+    let missing_entity = call(
+        &server,
+        "cortex_graph",
+        json!({"scope_ids": ["scope:missing"], "mode": "entity", "query": "x"}),
+    );
+    assert_eq!(missing_entity["result"]["isError"], json!(true));
+    assert_eq!(
+        missing_entity["result"]["structuredContent"]["code"],
+        json!("scope_unknown")
     );
 }
 
@@ -505,6 +564,138 @@ fn graph_why_neighborhood_contested_and_audit_modes() {
     assert_eq!(audit["report"]["ok"], json!(true));
     assert!(audit["report"]["auditEntries"].as_u64().unwrap_or(0) >= 1);
     assert!(!audit["entries"].as_array().expect("entries").is_empty());
+}
+
+#[test]
+fn cross_scope_parents_and_injected_derivations_never_leak() {
+    let mut f = fixture();
+    let evidence_a = record(
+        &mut f.engine,
+        &f.alpha,
+        &f.human,
+        "The alphawick ledger closes on Friday.",
+    );
+    let evidence_b = record(
+        &mut f.engine,
+        &f.beta,
+        &f.human,
+        "The betawick secret is 4242.",
+    );
+    let belief_b = f
+        .engine
+        .assert_belief(
+            belief_input(
+                &f.beta,
+                "secret.betawick",
+                "The betawick secret is 4242.",
+                &[&evidence_b],
+            ),
+            &f.human,
+        )
+        .expect("beta belief");
+
+    let evidence_cross = f
+        .engine
+        .assert_belief(
+            belief_input(
+                &f.alpha,
+                "ledger.alphawick.evidence-cross",
+                "Alpha cites beta evidence.",
+                &[&evidence_b],
+            ),
+            &f.human,
+        )
+        .expect_err("cross-scope evidence parent must fail");
+    assert_eq!(evidence_cross.code(), "cross_scope_parent");
+    let belief_cross = f
+        .engine
+        .assert_belief(
+            belief_input(
+                &f.alpha,
+                "ledger.alphawick.belief-cross",
+                "Alpha cites beta belief.",
+                &[&belief_b.id],
+            ),
+            &f.human,
+        )
+        .expect_err("cross-scope belief parent must fail");
+    assert_eq!(belief_cross.code(), "cross_scope_parent");
+
+    let belief_a = f
+        .engine
+        .assert_belief(
+            belief_input(
+                &f.alpha,
+                "ledger.alphawick",
+                "The alphawick ledger closes on Friday.",
+                &[&evidence_a],
+            ),
+            &f.human,
+        )
+        .expect("same-scope parent succeeds");
+
+    // Simulate a manually injected cross-scope derivation row: the child and
+    // the derivation row claim scope:a, but the parent record lives in scope:b.
+    f.engine
+        .gateway()
+        .conn()
+        .execute(
+            "INSERT OR REPLACE INTO derivations
+             (child_id, parent_type, parent_id, edge_strength, scope_id, created_at)
+             VALUES (?1, 'evidence', ?2, 'strict', ?3, ?4)",
+            rusqlite::params![belief_a.id, evidence_b, f.alpha, f.clock.now()],
+        )
+        .expect("inject cross-scope derivation");
+
+    let recall = f
+        .engine
+        .recall(&f.alpha, "alphawick ledger", 10)
+        .expect("recall");
+    assert_eq!(recall.status, "ok");
+    assert!(recall
+        .items
+        .iter()
+        .all(|item| item["scopeId"] == json!(f.alpha)));
+    let recall_text = serde_json::to_string(&recall.items).expect("json");
+    assert!(!recall_text.contains("betawick"));
+    assert!(!recall_text.contains("4242"));
+
+    let why = f
+        .engine
+        .graph_why(&f.alpha, &belief_a.id)
+        .expect("why");
+    let why_text = serde_json::to_string(&why).expect("json");
+    assert!(!why_text.contains("betawick"));
+    assert!(!why_text.contains("4242"));
+    assert!(
+        why["citations"]
+            .as_array()
+            .expect("citations")
+            .iter()
+            .all(|citation| citation["evidenceId"] != json!(evidence_b)),
+        "out-of-scope citations are dropped"
+    );
+    assert!(why["lineage"]["parents"]
+        .as_array()
+        .expect("parents")
+        .iter()
+        .all(|parent| parent["outOfScope"] == json!(true)
+            || parent["id"] == json!(evidence_a)));
+
+    let neighborhood = f
+        .engine
+        .graph_neighborhood(&f.alpha, Some(&belief_a.id), 1)
+        .expect("neighborhood");
+    let neighborhood_text = serde_json::to_string(&neighborhood).expect("json");
+    assert!(!neighborhood_text.contains("betawick"));
+    assert!(!neighborhood_text.contains("4242"));
+
+    // Positive control: scope:b still serves its own content.
+    assert!(f
+        .engine
+        .recall(&f.beta, "betawick secret", 5)
+        .expect("beta recall")
+        .has_token("betawick"));
 }
 
 #[test]
@@ -784,6 +975,82 @@ fn deletion_13_with_crypto_shred_true_and_false() {
         );
         assert_eq!(checks.len(), 13);
     }
+}
+
+#[test]
+fn http_scope_guards_and_status_codes() {
+    let mut f = fixture();
+    let alpha = f.alpha.clone();
+    let beta = f.beta.clone();
+    let evidence_b = record(
+        &mut f.engine,
+        &beta,
+        &f.human,
+        "The betawick secret is 4242.",
+    );
+    let belief_b = f
+        .engine
+        .assert_belief(
+            belief_input(&beta, "secret.betawick", "The betawick secret is 4242.", &[&evidence_b]),
+            &f.human,
+        )
+        .expect("beta belief");
+    let state = HttpState::new(Arc::new(Mutex::new(f.engine)));
+    let empty = HashMap::new();
+
+    // Non-string scope must fail closed, never widen to "*".
+    let (status, body) = http::dispatch(
+        &state,
+        "POST",
+        "/v1/recall",
+        &empty,
+        Some(&json!({"scopeId": 42, "query": "betawick"})),
+    );
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = http::dispatch(
+        &state,
+        "POST",
+        "/v1/graph",
+        &empty,
+        Some(&json!({"scopeId": 42, "mode": "stats"})),
+    );
+    assert_eq!(status, 400, "{body}");
+
+    // doc 04 status mapping.
+    let (status, body) = http::dispatch(
+        &state,
+        "POST",
+        "/v1/graph",
+        &empty,
+        Some(&json!({"scopeId": alpha, "mode": "bogus"})),
+    );
+    assert_eq!(status, 501, "{body}");
+    assert_eq!(body["code"], json!("unsupported_action"));
+
+    let (status, body) = http::dispatch(
+        &state,
+        "POST",
+        "/v1/graph",
+        &empty,
+        Some(&json!({"scopeId": alpha, "mode": "why", "beliefId": belief_b.id})),
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["code"], json!("scope_violation"));
+
+    let (status, body) = http::dispatch(
+        &state,
+        "POST",
+        "/v1/assert",
+        &empty,
+        Some(&json!({
+            "scopeId": alpha,
+            "claimKey": "cross.scope",
+            "content": "Cross-scope citation",
+            "derivedFrom": [evidence_b],
+        })),
+    );
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["code"], json!("cross_scope_parent"));
 }
 
 #[test]

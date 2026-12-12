@@ -442,7 +442,11 @@ impl McpServer {
 
     fn recall(&self, args: &Value) -> Result<Value> {
         let query = required_str(args, "query")?.to_string();
-        let k = args.get("k").and_then(Value::as_u64).unwrap_or(8) as usize;
+        let k = args
+            .get("k")
+            .and_then(Value::as_u64)
+            .unwrap_or(8)
+            .clamp(1, 50) as usize;
         let singular = scope_singular(args)?;
         let plural = scope_plural(args)?;
         let as_of_valid = args
@@ -700,7 +704,7 @@ impl McpServer {
     }
 
     fn work(&self, args: &Value) -> Result<Value> {
-        let scope_id = required_str(args, "scope_id")?.to_string();
+        let scope_id = write_scope(args)?;
         let action = args
             .get("action")
             .and_then(Value::as_str)
@@ -744,9 +748,12 @@ impl McpServer {
             "submit" => {
                 let work_order_id = required_str(args, "work_order_id")?.to_string();
                 let result = args.get("result").cloned();
-                engine
-                    .gateway_mut()
-                    .update_work_order_status(&work_order_id, "done", result)?;
+                engine.gateway_mut().update_work_order_status(
+                    &work_order_id,
+                    &scope_id,
+                    "done",
+                    result,
+                )?;
                 Ok(json!({"scopeId": scope_id, "workOrderId": work_order_id, "status": "done"}))
             }
             other => Err(CortexError::reason(
@@ -757,7 +764,7 @@ impl McpServer {
     }
 
     fn watch(&self, args: &Value) -> Result<Value> {
-        let scope_id = required_str(args, "scope_id")?.to_string();
+        let scope_id = write_scope(args)?;
         let action = args
             .get("action")
             .and_then(Value::as_str)
