@@ -86,6 +86,12 @@ export interface ProxyCallOptions {
 }
 
 const DEFAULT_HEALTH_TIMEOUT_MS = 500;
+/**
+ * Lock-file probe budget. Longer than an explicit `--daemon` probe: a busy
+ * daemon (one finishing a heavy ingest) must not be mistaken for "no daemon",
+ * which would send this process into a second competing SQLite writer.
+ */
+const DEFAULT_LOCK_HEALTH_TIMEOUT_MS = 1500;
 const DEFAULT_PROXY_TIMEOUT_MS = 30_000;
 
 function nonEmpty(value: unknown): string | undefined {
@@ -95,15 +101,39 @@ function nonEmpty(value: unknown): string | undefined {
 /**
  * Normalize `--daemon` input into a base URL.
  *
- * `http://host:port`, `host:port` and `http://host:port/` all land on the same
- * string; no path is kept (the client appends `/health` and `/v1/...`).
+ * Only `http://` and `https://` are proxied: any other scheme (`unix:`,
+ * `file:`, `ftp:`, `javascript:`, …) and a protocol-relative `//host` are
+ * rejected before a single `fetch`, so a typo can never turn into a request to
+ * something that is not this Cortex daemon (nor a silent local fallback).
+ * A bare `host:port` / `host` still gets `http://` prepended.
  */
 export function normalizeDaemonUrl(raw: string): string {
   const value = nonEmpty(raw);
   if (!value) {
     throw new CortexError("invalid_request", "--daemon requires a URL (e.g. http://127.0.0.1:8787)");
   }
-  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//iu.test(value) ? value : `http://${value}`;
+  let withScheme: string;
+  if (value.startsWith("//")) {
+    // Protocol-relative: ambiguous (a browser would inherit http/https).
+    throw new CortexError(
+      "invalid_request",
+      `--daemon ${value} must be an explicit http:// or https:// URL`,
+    );
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(value)) {
+    withScheme = value;
+  } else if (/^[^/?#\s]+:\d+(?:[/?#].*)?$/u.test(value)) {
+    // Bare `host:port` (IPv4, hostname or `[::1]:8787`): a port, not a scheme.
+    withScheme = `http://${value}`;
+  } else if (/^[a-z][a-z0-9+.-]*:/iu.test(value)) {
+    const scheme = value.slice(0, value.indexOf(":"));
+    throw new CortexError(
+      "invalid_request",
+      `--daemon ${value} uses the "${scheme}:" scheme; only http:// and https:// daemons are proxied`,
+    );
+  } else {
+    withScheme = `http://${value}`;
+  }
   let parsed: URL;
   try {
     parsed = new URL(withScheme);
@@ -115,6 +145,12 @@ export function normalizeDaemonUrl(raw: string): string {
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new CortexError("invalid_request", `--daemon ${value} must be http:// or https://`);
+  }
+  if (parsed.hostname.length === 0) {
+    throw new CortexError(
+      "invalid_request",
+      `--daemon ${value} is not a URL (expected http://<host>:<port>)`,
+    );
   }
   return `${parsed.protocol}//${parsed.host}`;
 }
@@ -269,11 +305,12 @@ export async function resolveRunningDaemon(
 ): Promise<DaemonTarget | undefined> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const apiKey = nonEmpty(options.apiKey) ?? nonEmpty(options.env?.CORTEX_API_KEY);
-  const timeoutMs = options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
+  const flagTimeoutMs = options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
+  const lockTimeoutMs = options.healthTimeoutMs ?? DEFAULT_LOCK_HEALTH_TIMEOUT_MS;
 
   if (options.daemonUrl !== undefined) {
     const url = normalizeDaemonUrl(options.daemonUrl);
-    const probe = await probeHealth(url, apiKey, fetchImpl, timeoutMs);
+    const probe = await probeHealth(url, apiKey, fetchImpl, flagTimeoutMs);
     if (probe.kind === "auth") throw authRequiredError(url);
     if (probe.kind === "unreachable") {
       throw new CortexError(
@@ -322,7 +359,7 @@ export async function resolveRunningDaemon(
   }
 
   const url = daemonBaseUrl(lock.host, lock.port);
-  const probe = await probeHealth(url, apiKey, fetchImpl, timeoutMs);
+  const probe = await probeHealth(url, apiKey, fetchImpl, lockTimeoutMs);
   if (probe.kind === "auth") throw authRequiredError(url);
   // Alive but not (yet) answering /health: the daemon is still booting, or the
   // socket is half-open. Opening SQLite now would recreate the busy contention

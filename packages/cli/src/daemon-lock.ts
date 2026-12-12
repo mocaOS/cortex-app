@@ -113,9 +113,11 @@ export function writeDaemonLock(dataDir: string, lock: DaemonLock): string {
 /**
  * Read the lock tolerantly.
  *
- * A missing file is "no daemon"; an unparseable or malformed file is treated as
- * stale and removed (the write is atomic, so a corrupt file cannot belong to a
- * healthy daemon and keeping it would poison every later invocation).
+ * A missing file is "no daemon"; JSON that does not parse is stale garbage and
+ * is removed (the write is atomic, so a corrupt file cannot belong to a healthy
+ * daemon). Valid JSON with an unknown/future shape is *ignored*, never deleted:
+ * a newer daemon may write fields this version does not know, and its live lock
+ * must survive an older CLI probing it.
  */
 export function readDaemonLock(dataDir: string): DaemonLock | undefined {
   const path = daemonLockPath(dataDir);
@@ -132,12 +134,7 @@ export function readDaemonLock(dataDir: string): DaemonLock | undefined {
     removeLockFile(path);
     return undefined;
   }
-  const lock = coerceDaemonLock(parsed);
-  if (!lock) {
-    removeLockFile(path);
-    return undefined;
-  }
-  return lock;
+  return coerceDaemonLock(parsed);
 }
 
 function removeLockFile(path: string): boolean {

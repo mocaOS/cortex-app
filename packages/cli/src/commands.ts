@@ -1516,12 +1516,36 @@ async function commandRecallOverDaemon(
 ): Promise<CommandOutcome> {
   const { payload, multi } = proxyRecallPayload(args, stdin, env);
   const body = await proxyDaemonJson(target, "POST", "/v1/recall", payload);
-  if (multi) {
-    return { data: { command: "recall", ...body }, text: formatMultiScopeRecall(body) };
-  }
+  if (multi) return multiScopeRecallOutcome(body);
   const scopeLabel =
     stringField(body, "scope") || proxyScopeLabel(args, env, target);
   return singleScopeRecallOutcome(body, scopeLabel === ALL_SCOPES_WILDCARD ? "all scopes" : scopeLabel);
+}
+
+/**
+ * Multi-scope output for one proxied `/v1/recall` body.
+ *
+ * The fence is rebuilt from `items` with the same `fenceMultiScopeItems` the
+ * `--local` view uses, and the facets are recomputed from the same survivors,
+ * so `scope=`/`source=`/`standing=` annotations and the `Scopes:` line match
+ * the direct-SQLite path byte-for-byte — even when `"*"` resolves to exactly
+ * one scope (the daemon would otherwise fence with its own predicate).
+ */
+function multiScopeRecallOutcome(body: JsonObject): CommandOutcome {
+  const items = Array.isArray(body["items"]) ? (body["items"] as RecallItem[]) : [];
+  const normalized: JsonObject = {
+    ...body,
+    success: true,
+    scope: ALL_SCOPES_WILDCARD,
+    items,
+    fencedContext: fenceMultiScopeItems(items),
+    instruction: false,
+    scopeFacets: computeScopeFacets(items),
+  };
+  return {
+    data: { command: "recall", ...normalized },
+    text: formatMultiScopeRecall(normalized),
+  };
 }
 
 /** One human line per multi-scope hit, always naming the contributing scope. */
@@ -2520,6 +2544,29 @@ async function commandShowcase(
   const port = integerFlag(args, "port") ?? 8787;
   const host = flag(args, "host") ?? "127.0.0.1";
   const apiKey = flag(args, "api-key", "apiKey") ?? env.CORTEX_API_KEY;
+  /**
+   * `cortex showcase` runs a real HTTP daemon too, so it must not silently bind
+   * a non-loopback address keyless: same guard, same `--insecure-bind` opt-in.
+   */
+  const bindSafety = (() => {
+    try {
+      return assertSafeBind({
+        host,
+        authEnforced: bindAuthEnforced({
+          ...(apiKey ? { apiKey } : {}),
+          env,
+          keyStore: new ApiKeyStore(ctx.engine.db),
+        }),
+        ...(bool(args, "insecure-bind") ? { insecureBind: true } : {}),
+      });
+    } catch (error) {
+      ctx.close();
+      throw error;
+    }
+  })();
+  if (bindSafety.warning !== undefined) {
+    io.stderr?.(`cortex: warning: ${bindSafety.warning}\n`);
+  }
   const server = createCortexHttpServer(ctx.engine, ctx.identity, {
     ...(apiKey ? { apiKey } : {}),
     curatorToken,
