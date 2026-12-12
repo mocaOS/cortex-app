@@ -302,6 +302,17 @@ CREATE TABLE IF NOT EXISTS auto_entity_links (
 );
 CREATE INDEX IF NOT EXISTS idx_auto_ent_name ON auto_entity_links(scope_id, normalized_name);
 CREATE INDEX IF NOT EXISTS idx_auto_ent_owner ON auto_entity_links(scope_id, owner_id);
+-- Wave 5 (PPR perf): the bipartite PPR leg reads "the strongest passages that
+-- mention these names" — WHERE scope_id = ? AND normalized_name IN (...)
+-- ORDER BY weight DESC, owner_id ASC LIMIT n. Without weight in the index
+-- SQLite built a temp B-tree over every row of the name(s), which on a
+-- 60k-evidence scope meant sorting tens of thousands of rows per query. The
+-- covering index serves the declared order directly, and is also the exact
+-- order of the owner-seeded arm below.
+CREATE INDEX IF NOT EXISTS idx_auto_ent_name_weight
+  ON auto_entity_links(scope_id, normalized_name, weight DESC, owner_id ASC);
+CREATE INDEX IF NOT EXISTS idx_auto_ent_owner_weight
+  ON auto_entity_links(scope_id, owner_id, weight DESC, normalized_name ASC);
 
 CREATE TABLE IF NOT EXISTS auto_entity_stats (
   scope_id TEXT NOT NULL,
@@ -475,6 +486,82 @@ CREATE TABLE IF NOT EXISTS git_connections (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_git_connections_scope ON git_connections(scope_id, created_at);
+
+-- Wave 5 (perf): per-(scope, table) change epochs.
+--
+-- The scoped live-visibility maps and the known-entity dictionary are keyed by
+-- a watermark. A connection-wide counter (total_changes) would be busted by
+-- unrelated writes on the same connection — most importantly the
+-- "UPDATE api_keys SET request_count = request_count + 1" the daemon runs on
+-- every authenticated request right before recall, and the per-request
+-- traversal_traces insert. These triggers bump a per-scope counter only for the
+-- four tables the visibility/dictionary memos actually read, so an api_keys or
+-- traversal_traces write cannot invalidate a warm recall, and a write to
+-- scope A cannot invalidate scope B. Triggers also fire for raw SQL and for
+-- external connections, so every mutation channel is still covered.
+CREATE TABLE IF NOT EXISTS scope_change_epochs (
+  scope_id TEXT NOT NULL,
+  table_name TEXT NOT NULL,
+  epoch INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (scope_id, table_name)
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_scope_epoch_evidence_ins
+AFTER INSERT ON evidence BEGIN
+  INSERT INTO scope_change_epochs (scope_id, table_name, epoch)
+  VALUES (NEW.scope_id, 'evidence', 1)
+  ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_scope_epoch_evidence_upd
+AFTER UPDATE ON evidence BEGIN
+  INSERT INTO scope_change_epochs (scope_id, table_name, epoch)
+  VALUES (NEW.scope_id, 'evidence', 1)
+  ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_scope_epoch_evidence_del
+AFTER DELETE ON evidence BEGIN
+  INSERT INTO scope_change_epochs (scope_id, table_name, epoch)
+  VALUES (OLD.scope_id, 'evidence', 1)
+  ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_scope_epoch_beliefs_ins
+AFTER INSERT ON beliefs BEGIN
+  INSERT INTO scope_change_epochs (scope_id, table_name, epoch)
+  VALUES (NEW.scope_id, 'beliefs', 1)
+  ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_scope_epoch_beliefs_upd
+AFTER UPDATE ON beliefs BEGIN
+  INSERT INTO scope_change_epochs (scope_id, table_name, epoch)
+  VALUES (NEW.scope_id, 'beliefs', 1)
+  ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_scope_epoch_beliefs_del
+AFTER DELETE ON beliefs BEGIN
+  INSERT INTO scope_change_epochs (scope_id, table_name, epoch)
+  VALUES (OLD.scope_id, 'beliefs', 1)
+  ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_scope_epoch_entities_ins
+AFTER INSERT ON entities BEGIN
+  INSERT INTO scope_change_epochs (scope_id, table_name, epoch)
+  VALUES (NEW.scope_id, 'entities', 1)
+  ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_scope_epoch_entities_upd
+AFTER UPDATE ON entities BEGIN
+  INSERT INTO scope_change_epochs (scope_id, table_name, epoch)
+  VALUES (NEW.scope_id, 'entities', 1)
+  ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_scope_epoch_entities_del
+AFTER DELETE ON entities BEGIN
+  INSERT INTO scope_change_epochs (scope_id, table_name, epoch)
+  VALUES (OLD.scope_id, 'entities', 1)
+  ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
+END;
 `;
 
 export class WriteGateway {
