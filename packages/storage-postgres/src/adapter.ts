@@ -13,8 +13,10 @@
 
 import {
   type BeliefRecord,
+  type DatabaseHandle,
   type EvidenceRecord,
   type VerifyAuditResult,
+  CortexError,
   ZERO_HASH,
   canonicalize,
   normalizeClaimValueKey,
@@ -154,7 +156,13 @@ export interface DeletionReceiptWriteResult {
 }
 
 export interface HybridSearchRequest {
-  scopeId: string;
+  /** Exactly one concrete scope id (byte-compatible single-scope pipeline). */
+  scopeId?: string;
+  /**
+   * Explicit multi-scope list (`cortex/multi-scope@1` R1). Mutually exclusive
+   * with `scopeId`; an empty array fails closed with `invalid_request`.
+   */
+  scopeIds?: readonly string[];
   query: string;
   k?: number;
   /** Float query vector; requires `embedderId`. */
@@ -169,12 +177,459 @@ export interface HybridSearchSql {
   params: unknown[];
 }
 
+/**
+ * Canonical scope guard for a read query (`docs/v2/20` R1).
+ *
+ * A concrete `scopeId` keeps the pre-multi-scope `scope_id = $1` predicate
+ * byte-for-byte; `scopeIds` switches every arm to `scope_id = ANY($1::text[])`.
+ * Both forms are parameterised, so the guard is applied before `LIMIT` and no
+ * caller-supplied scope id ever reaches the SQL text.
+ *
+ * The tombstone exclusion is always **row-correlated** (`t.scope_id = e.scope_id`)
+ * even in multi-scope mode: a tombstone in scope B must never suppress a live
+ * record in scope A that happens to share a `value_hash` (tombstones are
+ * scope-local policy, not a global value blacklist).
+ */
+interface ScopeFilter {
+  readonly value: string | string[];
+  predicate(alias: string): string;
+  /** Tombstone exclusion: the tombstone must live in the same scope as the row. */
+  tombstonePredicate(ownerAlias: string, tombstoneAlias: string): string;
+}
+
+function compareStrings(left: string, right: string): number {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
+function invalidRequest(message: string): CortexError {
+  return new CortexError("invalid_request", message);
+}
+
+function tombstonePredicate(ownerAlias: string, tombstoneAlias: string): string {
+  return `${tombstoneAlias}.scope_id = ${ownerAlias}.scope_id`;
+}
+
+function assertConcreteScope(candidate: string): string {
+  if (candidate === "*") {
+    // SQL callers expand the authorized wildcard before invoking the adapter,
+    // so a literal "*" here would silently match zero scopes.
+    throw invalidRequest(
+      'scope "*" must be expanded to concrete scope ids before calling the adapter',
+    );
+  }
+  return candidate;
+}
+
+function resolveScopeFilter(request: {
+  scopeId?: string;
+  scopeIds?: readonly string[];
+}): ScopeFilter {
+  const hasSingle = request.scopeId !== undefined;
+  const hasPlural = request.scopeIds !== undefined;
+  if (hasSingle && hasPlural) {
+    throw invalidRequest("scopeId and scopeIds are mutually exclusive");
+  }
+  if (hasPlural) {
+    const raw = request.scopeIds;
+    if (!Array.isArray(raw)) {
+      throw invalidRequest("scopeIds must be an array of scope ids");
+    }
+    if (raw.length === 0) {
+      throw invalidRequest("scopeIds must not be empty");
+    }
+    const deduped: string[] = [];
+    for (const candidate of raw) {
+      if (typeof candidate !== "string" || candidate.length === 0) {
+        throw invalidRequest("scopeIds must contain non-empty strings");
+      }
+      assertConcreteScope(candidate);
+      if (!deduped.includes(candidate)) deduped.push(candidate);
+    }
+    return {
+      value: deduped,
+      predicate: (alias) => `${alias}.scope_id = ANY($1::text[])`,
+      tombstonePredicate,
+    };
+  }
+  if (hasSingle) {
+    const scopeId = request.scopeId as string;
+    if (typeof scopeId !== "string" || scopeId.length === 0) {
+      throw invalidRequest("scopeId must be a non-empty string");
+    }
+    assertConcreteScope(scopeId);
+    return {
+      value: scopeId,
+      predicate: (alias) => `${alias}.scope_id = $1`,
+      tombstonePredicate,
+    };
+  }
+  throw invalidRequest("one of scopeId or scopeIds is required");
+}
+
+/** Exact-string dedupe that preserves caller order. */
+function uniqueExact(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const value of values) {
+    if (seen.has(value)) continue;
+    seen.add(value);
+    ordered.push(value);
+  }
+  return ordered;
+}
+
 export interface VerifyAuditChainOptions {
   scopeId?: string;
   /** Default true; set false for a hash-only structural check. */
   verifySignatures?: boolean;
   /** Optional key resolver; defaults to the `principals` table. */
   resolvePublicKey?: (principalId: string) => Promise<string | undefined> | string | undefined;
+}
+
+/**
+ * Stage-1 bit-vector shortlist + stage-2 exact cosine rescore
+ * (`docs/v2/11` §3.4, gate `adapter.vector_shortlist_parity`).
+ */
+export interface BinaryShortlistRequest {
+  /** One concrete scope id, or an explicit multi-scope list (never both). */
+  scopeId?: string;
+  scopeIds?: readonly string[];
+  embedderId: string;
+  /** Canonical one-bit-per-dimension shortlist key (`qbinary`). */
+  queryBits: Uint8Array;
+  /**
+   * Float query vector. When present the shortlist is rescored with exact
+   * cosine; when absent the exact Hamming distance is returned as-is.
+   */
+  queryVector?: Float32Array | readonly number[];
+  k?: number;
+  /** Stage-1 window; defaults to `max(64, 8 * k)` per doc 11 §3.4. */
+  shortlist?: number;
+  /** Vector dimension; defaults to the adapter dimension. */
+  dim?: number;
+}
+
+export interface ForgetInput {
+  scopeId: string;
+  /** Evidence ids whose derived rows must be scrubbed in one transaction. */
+  evidenceIds: readonly string[];
+  /**
+   * `statement_timeout` for the cascade transaction, in ms (doc 11 §3.2).
+   * Defaults to 60 s; a larger scope may raise it explicitly.
+   */
+  statementTimeoutMs?: number;
+}
+
+export interface DerivedScrubResult {
+  scopeId: string;
+  evidenceIds: string[];
+  /** Deleted row count per derived table (0 when the driver reports none). */
+  deleted: Record<string, number>;
+}
+
+export interface ForgetResult extends DerivedScrubResult {
+  /** True when the transaction held `pg_advisory_xact_lock(hashtext(scope_id))`. */
+  advisoryLocked: boolean;
+}
+
+// ---- hub -> embedded logical export (`hub.export_roundtrip`) ---------------
+
+export const LOGICAL_EXPORT_SCHEMA_VERSION = "cortex/hub-export@1" as const;
+
+/** Default `statement_timeout` guard for one `forget` cascade transaction. */
+export const DEFAULT_FORGET_STATEMENT_TIMEOUT_MS = 60_000;
+
+export type LogicalTable =
+  | "scopes"
+  | "principals"
+  | "evidence"
+  | "beliefs"
+  | "derivations"
+  | "tombstones"
+  | "audit_log";
+
+/** One canonical logical record: the digest is computed over exactly these. */
+export interface ScopeLogicalRecord {
+  table: LogicalTable;
+  id: string;
+  /** Logical fields only (never a derived `tsv`/vector column), canonical JSON. */
+  data: Record<string, unknown>;
+}
+
+export interface LogicalScopeRow {
+  scopeId: string;
+  name: string;
+  kind: string;
+  parentScopeId: string | null;
+  policyJson: string;
+  createdAt: number;
+  createdBy: string;
+}
+
+export interface LogicalPrincipalRow {
+  principalId: string;
+  kind: string;
+  publicKeyPem: string;
+  keyId: string;
+  machineId: string | null;
+  ownerPrincipalId: string | null;
+  revokedAt: number | null;
+  createdAt: number;
+}
+
+export interface LogicalEvidenceRow {
+  evidenceId: string;
+  scopeId: string;
+  contentSha256: string;
+  content: string | null;
+  sourceUri: string | null;
+  sourceClass: string;
+  recordedBy: string;
+  assertedBy: string;
+  retrievedAt: number;
+  validAt: number | null;
+  recordedAt: number;
+  expiredAt: number | null;
+  status: string;
+  integrityLevel: string;
+  embedderId: string;
+  dim: number;
+  cryptoShred: boolean;
+  keyId: string | null;
+  signature: string;
+  seq: number;
+  valueHash: string | null;
+  metadataJson: string | null;
+  mediaJson: string | null;
+}
+
+export interface LogicalBeliefRow {
+  beliefId: string;
+  scopeId: string;
+  kind: string;
+  claimKey: string;
+  content: string;
+  contentHash: string;
+  normalizedContent: string;
+  normalizedClaim: string;
+  integrityLevel: string;
+  standing: string;
+  authorPrincipalId: string;
+  ownerPrincipalId: string;
+  builderModel: string | null;
+  builderEndpoint: string | null;
+  validAt: number | null;
+  invalidAt: number | null;
+  recordedAt: number;
+  expiredAt: number | null;
+  supersededBy: string | null;
+  payloadHash: string;
+  signature: string;
+  seq: number;
+  valueHash: string | null;
+  claimValueHash: string | null;
+  metadataJson: string | null;
+}
+
+export interface LogicalDerivationRow {
+  childId: string;
+  parentType: string;
+  parentId: string;
+  edgeStrength: string;
+  scopeId: string;
+  createdAt: number;
+}
+
+export interface LogicalTombstoneRow {
+  tombstoneId: string;
+  scopeId: string;
+  valueHash: string;
+  targetId: string | null;
+  reason: string;
+  signedBy: string;
+  signature: string;
+  createdAt: number;
+  seq: number;
+}
+
+export interface LogicalAuditRow {
+  seq: number;
+  scopeId: string;
+  entryType: string;
+  targetId: string | null;
+  payloadHash: string;
+  prevHash: string;
+  entryHash: string;
+  signature: string;
+  signedBy: string;
+  createdAt: number;
+  metadataJson: string | null;
+}
+
+/**
+ * Canonical, ordered export of one scope's logical content. Derived rows
+ * (`tsv`, vectors, derived tables) are excluded by construction: they are
+ * rebuildable, and the export must be comparable to an embedded file's.
+ */
+export interface ScopeLogicalSnapshot {
+  schemaVersion: typeof LOGICAL_EXPORT_SCHEMA_VERSION;
+  scopeId: string;
+  exportedAt: number;
+  scope: LogicalScopeRow | null;
+  principals: LogicalPrincipalRow[];
+  evidence: LogicalEvidenceRow[];
+  beliefs: LogicalBeliefRow[];
+  derivations: LogicalDerivationRow[];
+  tombstones: LogicalTombstoneRow[];
+  auditLog: LogicalAuditRow[];
+  /**
+   * Evidence/belief ids dropped because a scoped tombstone already covered
+   * their value key — the export can therefore never leak a forgotten value.
+   */
+  tombstoneFiltered: string[];
+  /** SHA-256 over the canonical sorted logical records. */
+  logicalDigest: string;
+}
+
+export interface LogicalDigestVerification {
+  ok: boolean;
+  expected: string;
+  actual: string;
+  recordCount: number;
+  failures: string[];
+  /** Ids present in the snapshot whose value key a tombstone already covers. */
+  tombstoneLeaks: string[];
+}
+
+/**
+ * Minimal SQLite-shaped sink for `importScopeIntoSqlite`.
+ *
+ * The target is per-scope: one SQLite database may hold the exports of several
+ * hub scopes side by side, so every write and read is keyed by `scopeId` and
+ * the logical digest stays comparable per scope.
+ */
+export interface SqliteLogicalTarget {
+  /** Persist one record for `scopeId` (idempotent on `(scope, table, id)`). */
+  write(scopeId: string, record: ScopeLogicalRecord): void;
+  /** Read back `scopeId`'s logical records, in any order. */
+  readAll(scopeId: string): ScopeLogicalRecord[];
+}
+
+export interface ScopeImportResult {
+  ok: boolean;
+  imported: number;
+  expectedDigest: string;
+  readBackDigest: string;
+  tombstoneLeaks: string[];
+  failures: string[];
+}
+
+const LOGICAL_TABLE_ORDER: readonly LogicalTable[] = [
+  "scopes",
+  "principals",
+  "evidence",
+  "beliefs",
+  "derivations",
+  "tombstones",
+  "audit_log",
+];
+
+function logicalTableRank(table: LogicalTable): number {
+  const rank = LOGICAL_TABLE_ORDER.indexOf(table);
+  return rank === -1 ? LOGICAL_TABLE_ORDER.length : rank;
+}
+
+/**
+ * Build the canonical record set for a snapshot. Records are sorted by
+ * `(table order, id)` only for the digest, so the digest is independent of
+ * physical row order, driver column order and array ordering.
+ */
+export function logicalSnapshotRecords(
+  snapshot: Pick<
+    ScopeLogicalSnapshot,
+    | "scopeId"
+    | "scope"
+    | "principals"
+    | "evidence"
+    | "beliefs"
+    | "derivations"
+    | "tombstones"
+    | "auditLog"
+  >,
+): ScopeLogicalRecord[] {
+  const records: ScopeLogicalRecord[] = [];
+  // The top-level scope label is part of the logical identity: relabelling an
+  // export must change the digest even when the scope row is absent.
+  records.push({
+    table: "scopes",
+    id: snapshot.scopeId,
+    data: snapshot.scope ? { ...snapshot.scope } : { scopeId: snapshot.scopeId },
+  });
+  if (snapshot.scope && snapshot.scope.scopeId !== snapshot.scopeId) {
+    records.push({
+      table: "scopes",
+      id: snapshot.scope.scopeId,
+      data: { ...snapshot.scope },
+    });
+  }
+  for (const row of snapshot.principals) {
+    records.push({ table: "principals", id: row.principalId, data: { ...row } });
+  }
+  for (const row of snapshot.evidence) {
+    records.push({ table: "evidence", id: row.evidenceId, data: { ...row } });
+  }
+  for (const row of snapshot.beliefs) {
+    records.push({ table: "beliefs", id: row.beliefId, data: { ...row } });
+  }
+  for (const row of snapshot.derivations) {
+    records.push({
+      table: "derivations",
+      id: `${row.parentType}:${row.parentId}->${row.childId}`,
+      data: { ...row },
+    });
+  }
+  for (const row of snapshot.tombstones) {
+    records.push({ table: "tombstones", id: row.tombstoneId, data: { ...row } });
+  }
+  for (const row of snapshot.auditLog) {
+    records.push({ table: "audit_log", id: String(row.seq), data: { ...row } });
+  }
+  return records;
+}
+
+/** SHA-256 over canonical, sorted logical records (`hub.export_roundtrip`). */
+export function logicalRecordsDigest(records: readonly ScopeLogicalRecord[]): string {
+  const canonical = records
+    .map((record) => ({ table: record.table, id: record.id, data: record.data }))
+    .sort(
+      (left, right) =>
+        logicalTableRank(left.table) - logicalTableRank(right.table) ||
+        compareStrings(left.id, right.id),
+    );
+  return sha256Hex(canonicalize(canonical));
+}
+
+function tombstoneValueHashes(tombstones: readonly LogicalTombstoneRow[]): Set<string> {
+  return new Set(tombstones.map((row) => row.valueHash));
+}
+
+function findTombstoneLeaks(
+  evidence: readonly LogicalEvidenceRow[],
+  beliefs: readonly LogicalBeliefRow[],
+  tombstones: readonly LogicalTombstoneRow[],
+): string[] {
+  const hashes = tombstoneValueHashes(tombstones);
+  const leaks: string[] = [];
+  for (const row of evidence) {
+    if (row.valueHash !== null && hashes.has(row.valueHash)) leaks.push(row.evidenceId);
+  }
+  for (const row of beliefs) {
+    if (row.valueHash !== null && hashes.has(row.valueHash)) leaks.push(row.beliefId);
+    if (row.claimValueHash !== null && hashes.has(row.claimValueHash)) leaks.push(row.beliefId);
+  }
+  return [...new Set(leaks)].sort(compareStrings);
 }
 
 export class PostgresAdapterError extends Error {
@@ -684,6 +1139,12 @@ export class PostgresHubAdapter {
    * tombstone exclusion are applied *before* either arm's `LIMIT`, so a hub
    * query never ranks rows from another scope or a forgotten value.
    *
+   * `scopeIds` (`cortex/multi-scope@1`) switches every arm — lexical evidence,
+   * lexical belief, vector and both tombstone exclusions — to
+   * `scope_id = ANY($1::text[])`; a single concrete `scopeId` keeps the
+   * pre-multi-scope `scope_id = $1` predicate byte-for-byte. Every row carries
+   * `scope_id`, so a cross-scope hit stays attributable.
+   *
    * Returns SQL + params; execution is the caller's (pool/pgbouncer) choice.
    */
   hybridSearchSql(request: HybridSearchRequest): HybridSearchSql {
@@ -696,45 +1157,53 @@ export class PostgresHubAdapter {
         "hybridSearchSql: queryVector requires an embedderId (never compare across spaces)",
       );
     }
+    const scope = resolveScopeFilter(request);
     const ftsLimit = request.ftsLimit ?? Math.max(k * 4, 32);
     const vectorLiteral =
       request.queryVector === undefined ? null : toPgVectorLiteral(request.queryVector);
     const params: unknown[] = [
-      request.scopeId, // $1
+      scope.value, // $1 (string, or string[] for multi-scope)
       request.query, // $2
       ftsLimit, // $3
       vectorLiteral, // $4
       request.embedderId ?? null, // $5
       k, // $6
     ];
+    const lexEvidenceScope = scope.predicate("e");
+    const lexBeliefScope = scope.predicate("b");
+    const vectorScope = scope.predicate("v");
+    const evidenceTombstoneScope = scope.tombstonePredicate("e", "t");
+    const beliefTombstoneScope = scope.tombstonePredicate("b", "t");
     const sql = `WITH lex AS (
-  SELECT arm.id, arm.record_type, arm.score
+  SELECT arm.id, arm.record_type, arm.scope_id, arm.score
   FROM (
     SELECT e.evidence_id AS id,
            'evidence'::text AS record_type,
+           e.scope_id AS scope_id,
            ts_rank_cd(e.tsv, websearch_to_tsquery('simple'::regconfig, cortex_fold($2))) AS score
     FROM evidence AS e
-    WHERE e.scope_id = $1
+    WHERE ${lexEvidenceScope}
       AND e.status = 'active'
       AND e.content IS NOT NULL
       AND e.tsv @@ websearch_to_tsquery('simple'::regconfig, cortex_fold($2))
       AND NOT EXISTS (
         SELECT 1 FROM tombstones AS t
-        WHERE t.scope_id = e.scope_id
+        WHERE ${evidenceTombstoneScope}
           AND e.value_hash IS NOT NULL
           AND t.value_hash = e.value_hash
       )
     UNION ALL
     SELECT b.belief_id AS id,
            'belief'::text AS record_type,
+           b.scope_id AS scope_id,
            ts_rank_cd(b.tsv, websearch_to_tsquery('simple'::regconfig, cortex_fold($2))) AS score
     FROM beliefs AS b
-    WHERE b.scope_id = $1
+    WHERE ${lexBeliefScope}
       AND b.standing NOT IN ('retracted', 'superseded')
       AND b.tsv @@ websearch_to_tsquery('simple'::regconfig, cortex_fold($2))
       AND NOT EXISTS (
         SELECT 1 FROM tombstones AS t
-        WHERE t.scope_id = b.scope_id
+        WHERE ${beliefTombstoneScope}
           AND t.value_hash IN (b.value_hash, b.claim_value_hash)
       )
   ) AS arm
@@ -744,9 +1213,10 @@ export class PostgresHubAdapter {
 vec AS (
   SELECT v.owner_id AS id,
          v.owner_type AS record_type,
+         v.scope_id AS scope_id,
          1 - (v.vec <=> $4::vector) AS score
   FROM vectors AS v
-  WHERE v.scope_id = $1
+  WHERE ${vectorScope}
     AND v.embedder_id = $5
     AND $4::vector IS NOT NULL
     AND v.vec IS NOT NULL
@@ -756,12 +1226,14 @@ vec AS (
 )
 SELECT fused.id,
        fused.record_type,
+       fused.scope_id,
        fused.score,
        fused.lex_score,
        fused.vec_score
 FROM (
   SELECT COALESCE(l.id, v.id) AS id,
          COALESCE(l.record_type, v.record_type) AS record_type,
+         COALESCE(l.scope_id, v.scope_id) AS scope_id,
          l.score AS lex_score,
          v.score AS vec_score,
          GREATEST(COALESCE(l.score, 0), COALESCE(v.score, 0)) AS score
@@ -769,8 +1241,839 @@ FROM (
   FULL OUTER JOIN vec AS v
     ON v.id = l.id AND v.record_type = l.record_type
 ) AS fused
-ORDER BY fused.score DESC, fused.id ASC
+ORDER BY fused.score DESC, fused.id ASC, fused.scope_id ASC
 LIMIT $6`;
     return { sql, params };
   }
+
+  /**
+   * Exact bit-vector shortlist (`bit_count(qbinary # binary_bits)`) followed by
+   * an exact cosine rescore over that shortlist — the two-stage dense arm of
+   * `docs/v2/11` §3.4 and the shape `adapter.vector_shortlist_parity` freezes.
+   *
+   * Stage 1 is an exact integer ordering, so the id sequence is reproducible
+   * and identical to the JS engine's at `shortlist = max(64, 8 * k)`. Postgres
+   * 16 has no `bytea -> bit` cast, so the XOR is taken byte-by-byte
+   * (`get_byte(a, i) # get_byte(b, i)`) and each byte's `bit_count(bit(8))` is
+   * summed: still an exact popcount of the XOR, never a float. Scope, embedder,
+   * dimension, key bytes, limits and vector are all bound as `$n`; the explicit
+   * `v.dim = $4` is what stops a 380-d row (also 48 bytes) from entering a
+   * 384-d shortlist.
+   */
+  binaryShortlistSql(request: BinaryShortlistRequest): HybridSearchSql {
+    if (!request.embedderId) {
+      throw new PostgresAdapterError("binaryShortlistSql: embedderId is required");
+    }
+    if (!(request.queryBits instanceof Uint8Array) || request.queryBits.length === 0) {
+      throw new PostgresAdapterError(
+        "binaryShortlistSql: queryBits must be a non-empty Uint8Array",
+      );
+    }
+    const k = request.k ?? 10;
+    if (!Number.isInteger(k) || k < 1) {
+      throw new PostgresAdapterError("binaryShortlistSql: k must be a positive integer");
+    }
+    const shortlist = request.shortlist ?? Math.max(64, 8 * k);
+    if (!Number.isInteger(shortlist) || shortlist < 1) {
+      throw new PostgresAdapterError("binaryShortlistSql: shortlist must be a positive integer");
+    }
+    const dim = assertEmbeddingDim(request.dim ?? this.dim);
+    const bytes = Math.ceil(dim / 8);
+    if (request.queryBits.length !== bytes) {
+      throw new PostgresAdapterError(
+        `binaryShortlistSql: queryBits must be ${bytes} bytes for dim ${dim}`,
+      );
+    }
+    const scope = resolveScopeFilter(request);
+    const vectorLiteral =
+      request.queryVector === undefined ? null : toPgVectorLiteral(request.queryVector);
+    const params: unknown[] = [
+      scope.value, // $1
+      request.embedderId, // $2
+      bytes, // $3
+      dim, // $4
+      request.queryBits, // $5
+      shortlist, // $6
+    ];
+    if (vectorLiteral !== null) params.push(vectorLiteral); // $7 (stage-2 only)
+    params.push(k); // $7 (shortlist-only) or $8 (rescored)
+    const shortlistSql = `shortlist AS (
+  SELECT v.owner_id AS id,
+         v.owner_type AS record_type,
+         v.scope_id AS scope_id,
+         (SELECT COALESCE(sum(bit_count((get_byte(v.binary_bits, gs.pos) # get_byte($5::bytea, gs.pos))::bit(8))), 0)
+          FROM generate_series(0, octet_length(v.binary_bits) - 1) AS gs(pos)) AS distance
+  FROM vectors AS v
+  WHERE ${scope.predicate("v")}
+    AND v.embedder_id = $2
+    AND v.dim = $4
+    AND v.binary_bits IS NOT NULL
+    AND octet_length(v.binary_bits) = $3
+  ORDER BY distance ASC, v.owner_type ASC, v.owner_id ASC
+  LIMIT $6
+)`;
+    const rescoreSql = `WITH ${shortlistSql}
+SELECT s.id,
+       s.record_type,
+       s.scope_id,
+       s.distance,
+       1 - (v.vec <=> $7::vector) AS cosine
+FROM shortlist AS s
+JOIN vectors AS v ON v.owner_id = s.id
+WHERE v.vec IS NOT NULL
+  AND vector_dims($7::vector) = v.dim
+ORDER BY cosine DESC, s.id ASC
+LIMIT $8`;
+    const shortlistOnlySql = `WITH ${shortlistSql}
+SELECT s.id,
+       s.record_type,
+       s.scope_id,
+       s.distance,
+       NULL::double precision AS cosine
+FROM shortlist AS s
+ORDER BY s.distance ASC, s.id ASC
+LIMIT $7`;
+    return { sql: vectorLiteral === null ? shortlistOnlySql : rescoreSql, params };
+  }
+
+  // ---- cascade: forget / derived scrub --------------------------------
+
+  /**
+   * Atomic `forget` cascade for one scope (`docs/v2/11` §3.2).
+   *
+   * One transaction, one `pg_advisory_xact_lock(hashtext(scope_id))` (the
+   * withdraw → compute → rebuild order is not composable across concurrent
+   * deletes), then `SET LOCAL statement_timeout` (via the transaction-local
+   * `set_config`, so the value is bound, never spliced), then a parameterised
+   * `DELETE` from every derived table that carries an evidence id. Nothing is
+   * interpolated: the scope is `$1` and the id list is `$2::text[]`.
+   */
+  async forget(input: ForgetInput): Promise<ForgetResult> {
+    const scopeId = input.scopeId;
+    if (!scopeId || typeof scopeId !== "string") {
+      throw invalidRequest("forget: scopeId is required");
+    }
+    if (scopeId === "*" || Array.isArray(scopeId)) {
+      throw invalidRequest("forget: wildcards and scope arrays are not allowed on a write");
+    }
+    const statementTimeoutMs = input.statementTimeoutMs ?? DEFAULT_FORGET_STATEMENT_TIMEOUT_MS;
+    if (!Number.isInteger(statementTimeoutMs) || statementTimeoutMs < 1) {
+      throw invalidRequest("forget: statementTimeoutMs must be a positive integer");
+    }
+    const evidenceIds = uniqueExact(input.evidenceIds ?? []);
+    return await this.withTransaction(async (tx) => {
+      await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [scopeId]);
+      // `SET LOCAL statement_timeout` cannot take a bind parameter; the
+      // transaction-local `set_config` can, and it is the same guard.
+      await tx.query("SELECT set_config('statement_timeout', $1, true)", [
+        String(statementTimeoutMs),
+      ]);
+      const scrubbed = await this.scrubDerivedForEvidence(tx, scopeId, evidenceIds);
+      return { ...scrubbed, advisoryLocked: true };
+    });
+  }
+
+  /**
+   * Scrub every derived row that belongs to `evidenceIds` inside one scope,
+   * using the caller's transaction. Both the scope and the id list are bound,
+   * and every table is reachable from `scope_id` first.
+   */
+  async scrubDerivedForEvidence(
+    tx: PgQueryable,
+    scopeId: string,
+    evidenceIds: readonly string[],
+  ): Promise<DerivedScrubResult> {
+    if (!scopeId || typeof scopeId !== "string") {
+      throw invalidRequest("scrubDerivedForEvidence: scopeId is required");
+    }
+    const ids = uniqueExact(evidenceIds);
+    const deleted: Record<string, number> = {};
+    if (ids.length === 0) return { scopeId, evidenceIds: ids, deleted };
+    // `entity_vectors`, `synonym_edges` and `entity_degrees` are keyed by
+    // entity, not evidence, so they follow the entity cascade (the embedded
+    // `scrubEvidenceProvenance` deletes them only when the entity itself is
+    // removed). Every table below is evidence-keyed, evidence-provenance-keyed,
+    // or derived from the entity links of the retracted evidence. Order matters
+    // in three places: community vectors before the summaries they reference,
+    // entity aliases before the links they count, and links last among the
+    // entity-keyed arms.
+    const statements: ReadonlyArray<readonly [string, string]> = [
+      [
+        "enrichment_state",
+        "DELETE FROM enrichment_state WHERE scope_id = $1 AND evidence_id = ANY($2::text[])",
+      ],
+      [
+        "evidence_context",
+        "DELETE FROM evidence_context WHERE scope_id = $1 AND evidence_id = ANY($2::text[])",
+      ],
+      [
+        "subject_mentions",
+        "DELETE FROM subject_mentions WHERE scope_id = $1 AND evidence_id = ANY($2::text[])",
+      ],
+      [
+        "join_key_mentions",
+        "DELETE FROM join_key_mentions WHERE scope_id = $1 AND evidence_id = ANY($2::text[])",
+      ],
+      [
+        "claim_facets",
+        "DELETE FROM claim_facets WHERE scope_id = $1 AND evidence_id = ANY($2::text[])",
+      ],
+      [
+        "semantic_gain_edges",
+        `DELETE FROM semantic_gain_edges
+         WHERE scope_id = $1
+           AND (src_evidence_id = ANY($2::text[]) OR dst_evidence_id = ANY($2::text[]))`,
+      ],
+      [
+        "evidence_links",
+        `DELETE FROM evidence_links
+         WHERE scope_id = $1
+           AND (src_evidence_id = ANY($2::text[]) OR dst_evidence_id = ANY($2::text[]))`,
+      ],
+      [
+        "traversal_traces",
+        `DELETE FROM traversal_traces AS tt
+         WHERE tt.scope_id = $1
+           AND CASE WHEN jsonb_typeof(tt.evidence_ids_json::jsonb) = 'array'
+                    THEN EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements_text(tt.evidence_ids_json::jsonb) AS touched(id)
+                      WHERE touched.id = ANY($2::text[])
+                    )
+                    ELSE false END`,
+      ],
+      [
+        "triple_vectors",
+        `DELETE FROM triple_vectors AS tv
+         WHERE tv.scope_id = $1
+           AND CASE WHEN jsonb_typeof(tv.source_evidence_ids_json::jsonb) = 'array'
+                    THEN EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements_text(tv.source_evidence_ids_json::jsonb) AS source(id)
+                      WHERE source.id = ANY($2::text[])
+                    )
+                    ELSE false END`,
+      ],
+      [
+        "vectors",
+        `DELETE FROM vectors
+         WHERE scope_id = $1 AND owner_type = 'evidence' AND owner_id = ANY($2::text[])`,
+      ],
+      [
+        "community_summary_vectors",
+        `DELETE FROM community_summary_vectors AS cv
+         WHERE cv.scope_id = $1
+           AND EXISTS (
+             SELECT 1
+             FROM community_summaries AS cs
+             WHERE cs.scope_id = cv.scope_id
+               AND cs.community_id = cv.community_id
+               AND CASE WHEN jsonb_typeof(cs.evidence_ids_json::jsonb) = 'array'
+                        THEN EXISTS (
+                          SELECT 1
+                          FROM jsonb_array_elements_text(cs.evidence_ids_json::jsonb) AS evidence(id)
+                          WHERE evidence.id = ANY($2::text[])
+                        )
+                        ELSE false END
+           )`,
+      ],
+      [
+        "community_summaries",
+        `DELETE FROM community_summaries AS cs
+         WHERE cs.scope_id = $1
+           AND CASE WHEN jsonb_typeof(cs.evidence_ids_json::jsonb) = 'array'
+                    THEN EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements_text(cs.evidence_ids_json::jsonb) AS evidence(id)
+                      WHERE evidence.id = ANY($2::text[])
+                    )
+                    ELSE false END`,
+      ],
+      [
+        "entity_aliases",
+        `DELETE FROM entity_aliases AS ea
+         WHERE ea.scope_id = $1
+           AND EXISTS (
+             SELECT 1 FROM entity_links AS el
+             WHERE el.scope_id = ea.scope_id
+               AND el.entity_id = ea.entity_id
+               AND el.subject_type = 'evidence'
+               AND el.subject_id = ANY($2::text[])
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM entity_links AS survivor
+             WHERE survivor.scope_id = ea.scope_id
+               AND survivor.entity_id = ea.entity_id
+               AND NOT (
+                 survivor.subject_type = 'evidence'
+                 AND survivor.subject_id = ANY($2::text[])
+               )
+           )`,
+      ],
+      [
+        "entity_links",
+        `DELETE FROM entity_links
+         WHERE scope_id = $1 AND subject_type = 'evidence' AND subject_id = ANY($2::text[])`,
+      ],
+      [
+        "derivations",
+        `DELETE FROM derivations
+         WHERE scope_id = $1 AND parent_type = 'evidence' AND parent_id = ANY($2::text[])`,
+      ],
+    ];
+    for (const [table, sql] of statements) {
+      const result = await tx.query(sql, [scopeId, ids]);
+      deleted[table] = Number(result.rowCount ?? result.rows.length ?? 0);
+    }
+    return { scopeId, evidenceIds: ids, deleted };
+  }
+
+  // ---- hub -> embedded logical export ---------------------------------
+
+  /**
+   * Export one scope's logical content in canonical order and digest it
+   * (`hub.export_roundtrip`, `docs/v2/11` §1.1 B-2 / §9).
+   *
+   * Only logical columns are read: derived `tsv`/vector/degree rows are
+   * rebuildable, so they must not make a hub export differ from an embedded
+   * file. Evidence and beliefs already covered by a scoped tombstone are
+   * dropped and reported in `tombstoneFiltered`, which is what makes
+   * "zero tombstoned leaks" provable rather than asserted.
+   */
+  async exportScopeLogicalSnapshot(
+    scopeId: string,
+    options: { exportedAt?: number } = {},
+  ): Promise<ScopeLogicalSnapshot> {
+    if (!scopeId || typeof scopeId !== "string" || scopeId === "*") {
+      throw invalidRequest("exportScopeLogicalSnapshot: one concrete scopeId is required");
+    }
+    const scopeResult = await this.run(
+      `SELECT scope_id, name, kind, parent_scope_id, policy_json, created_at, created_by
+       FROM scopes WHERE scope_id = $1`,
+      [scopeId],
+    );
+    const evidenceResult = await this.run(
+      `SELECT evidence_id, scope_id, content_sha256, content, source_uri, source_class,
+              recorded_by, asserted_by, retrieved_at, valid_at, recorded_at, expired_at,
+              status, integrity_level, embedder_id, dim, crypto_shred, key_id, signature,
+              seq, value_hash, metadata_json, media_json
+       FROM evidence
+       WHERE scope_id = $1
+       ORDER BY seq ASC, evidence_id ASC`,
+      [scopeId],
+    );
+    const beliefResult = await this.run(
+      `SELECT belief_id, scope_id, kind, claim_key, content, content_hash,
+              normalized_content, normalized_claim, integrity_level, standing,
+              author_principal_id, owner_principal_id, builder_model, builder_endpoint,
+              valid_at, invalid_at, recorded_at, expired_at, superseded_by, payload_hash,
+              signature, seq, value_hash, claim_value_hash, metadata_json
+       FROM beliefs
+       WHERE scope_id = $1
+       ORDER BY seq ASC, belief_id ASC`,
+      [scopeId],
+    );
+    const derivationResult = await this.run(
+      `SELECT child_id, parent_type, parent_id, edge_strength, scope_id, created_at
+       FROM derivations
+       WHERE scope_id = $1
+       ORDER BY parent_type ASC, parent_id ASC, child_id ASC`,
+      [scopeId],
+    );
+    const tombstoneResult = await this.run(
+      `SELECT tombstone_id, scope_id, value_hash, target_id, reason, signed_by,
+              signature, created_at, seq
+       FROM tombstones
+       WHERE scope_id = $1
+       ORDER BY seq ASC, tombstone_id ASC`,
+      [scopeId],
+    );
+    const auditResult = await this.run(
+      `SELECT seq, scope_id, entry_type, target_id, payload_hash, prev_hash, entry_hash,
+              signature, signed_by, created_at, metadata_json
+       FROM audit_log
+       WHERE scope_id = $1
+       ORDER BY seq ASC`,
+      [scopeId],
+    );
+
+    const tombstones = tombstoneResult.rows
+      .map(mapLogicalTombstone)
+      .sort(
+        (left, right) =>
+          left.seq - right.seq || compareStrings(left.tombstoneId, right.tombstoneId),
+      );
+    const tombstoneHashes = tombstoneValueHashes(tombstones);
+    const tombstoneFiltered: string[] = [];
+    const evidence: LogicalEvidenceRow[] = [];
+    for (const row of evidenceResult.rows
+      .map(mapLogicalEvidence)
+      .sort(
+        (left, right) => left.seq - right.seq || compareStrings(left.evidenceId, right.evidenceId),
+      )) {
+      if (row.valueHash !== null && tombstoneHashes.has(row.valueHash)) {
+        tombstoneFiltered.push(row.evidenceId);
+        continue;
+      }
+      evidence.push(row);
+    }
+    const beliefs: LogicalBeliefRow[] = [];
+    for (const row of beliefResult.rows
+      .map(mapLogicalBelief)
+      .sort(
+        (left, right) => left.seq - right.seq || compareStrings(left.beliefId, right.beliefId),
+      )) {
+      if (
+        (row.valueHash !== null && tombstoneHashes.has(row.valueHash)) ||
+        (row.claimValueHash !== null && tombstoneHashes.has(row.claimValueHash))
+      ) {
+        tombstoneFiltered.push(row.beliefId);
+        continue;
+      }
+      beliefs.push(row);
+    }
+    const derivations = derivationResult.rows
+      .map(mapLogicalDerivation)
+      .sort((left, right) =>
+        compareStrings(
+          `${left.parentType}:${left.parentId}->${left.childId}`,
+          `${right.parentType}:${right.parentId}->${right.childId}`,
+        ),
+      );
+    const auditLog = auditResult.rows
+      .map(mapLogicalAudit)
+      .sort((left, right) => left.seq - right.seq);
+
+    const referenced = new Set<string>();
+    // The scope's creator is a logical participant even when no record's
+    // signed_by/owner column names it (a freshly created, still-empty scope).
+    if (scopeResult.rows[0]) referenced.add(asString(scopeResult.rows[0].created_by));
+    for (const row of evidence) {
+      referenced.add(row.recordedBy);
+      referenced.add(row.assertedBy);
+    }
+    for (const row of beliefs) {
+      referenced.add(row.authorPrincipalId);
+      referenced.add(row.ownerPrincipalId);
+    }
+    for (const row of tombstones) referenced.add(row.signedBy);
+    for (const row of auditLog) referenced.add(row.signedBy);
+    const principalIds = [...referenced].filter((id) => id.length > 0).sort(compareStrings);
+    let principals: LogicalPrincipalRow[] = [];
+    if (principalIds.length > 0) {
+      const principalResult = await this.run(
+        `SELECT principal_id, kind, public_key_pem, key_id, machine_id,
+                owner_principal_id, revoked_at, created_at
+         FROM principals
+         WHERE principal_id = ANY($1::text[])
+         ORDER BY principal_id ASC`,
+        [principalIds],
+      );
+      principals = principalResult.rows.map(mapLogicalPrincipal);
+    }
+
+    const scopeRow = scopeResult.rows[0];
+    const snapshot: Omit<ScopeLogicalSnapshot, "logicalDigest"> = {
+      schemaVersion: LOGICAL_EXPORT_SCHEMA_VERSION,
+      scopeId,
+      exportedAt: options.exportedAt ?? Date.now(),
+      scope: scopeRow ? mapLogicalScope(scopeRow) : null,
+      principals,
+      evidence,
+      beliefs,
+      derivations,
+      tombstones,
+      auditLog,
+      tombstoneFiltered: tombstoneFiltered.sort(compareStrings),
+    };
+    return { ...snapshot, logicalDigest: logicalRecordsDigest(logicalSnapshotRecords(snapshot)) };
+  }
+}
+
+// ---- logical row mapping (physical column -> logical field) ---------------
+
+function asString(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  return String(value);
+}
+
+function asNullableString(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  return String(value);
+}
+
+function asNumber(value: unknown): number {
+  const numeric = Number(value ?? 0);
+  return Number.isFinite(numeric) ? numeric : 0;
+}
+
+function asNullableNumber(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric : null;
+}
+
+function asBoolean(value: unknown): boolean {
+  return (
+    value === true ||
+    value === 1 ||
+    value === "1" ||
+    value === "t" ||
+    value === "true"
+  );
+}
+
+function mapLogicalScope(row: PgRow): LogicalScopeRow {
+  return {
+    scopeId: asString(row.scope_id),
+    name: asString(row.name),
+    kind: asString(row.kind),
+    parentScopeId: asNullableString(row.parent_scope_id),
+    policyJson: asString(row.policy_json),
+    createdAt: asNumber(row.created_at),
+    createdBy: asString(row.created_by),
+  };
+}
+
+function mapLogicalPrincipal(row: PgRow): LogicalPrincipalRow {
+  return {
+    principalId: asString(row.principal_id),
+    kind: asString(row.kind),
+    publicKeyPem: asString(row.public_key_pem),
+    keyId: asString(row.key_id),
+    machineId: asNullableString(row.machine_id),
+    ownerPrincipalId: asNullableString(row.owner_principal_id),
+    revokedAt: asNullableNumber(row.revoked_at),
+    createdAt: asNumber(row.created_at),
+  };
+}
+
+function mapLogicalEvidence(row: PgRow): LogicalEvidenceRow {
+  return {
+    evidenceId: asString(row.evidence_id),
+    scopeId: asString(row.scope_id),
+    contentSha256: asString(row.content_sha256),
+    content: asNullableString(row.content),
+    sourceUri: asNullableString(row.source_uri),
+    sourceClass: asString(row.source_class),
+    recordedBy: asString(row.recorded_by),
+    assertedBy: asString(row.asserted_by),
+    retrievedAt: asNumber(row.retrieved_at),
+    validAt: asNullableNumber(row.valid_at),
+    recordedAt: asNumber(row.recorded_at),
+    expiredAt: asNullableNumber(row.expired_at),
+    status: asString(row.status),
+    integrityLevel: asString(row.integrity_level),
+    embedderId: asString(row.embedder_id),
+    dim: asNumber(row.dim),
+    cryptoShred: asBoolean(row.crypto_shred),
+    keyId: asNullableString(row.key_id),
+    signature: asString(row.signature),
+    seq: asNumber(row.seq),
+    valueHash: asNullableString(row.value_hash),
+    metadataJson: asNullableString(row.metadata_json),
+    mediaJson: asNullableString(row.media_json),
+  };
+}
+
+function mapLogicalBelief(row: PgRow): LogicalBeliefRow {
+  return {
+    beliefId: asString(row.belief_id),
+    scopeId: asString(row.scope_id),
+    kind: asString(row.kind),
+    claimKey: asString(row.claim_key),
+    content: asString(row.content),
+    contentHash: asString(row.content_hash),
+    normalizedContent: asString(row.normalized_content),
+    normalizedClaim: asString(row.normalized_claim),
+    integrityLevel: asString(row.integrity_level),
+    standing: asString(row.standing),
+    authorPrincipalId: asString(row.author_principal_id),
+    ownerPrincipalId: asString(row.owner_principal_id),
+    builderModel: asNullableString(row.builder_model),
+    builderEndpoint: asNullableString(row.builder_endpoint),
+    validAt: asNullableNumber(row.valid_at),
+    invalidAt: asNullableNumber(row.invalid_at),
+    recordedAt: asNumber(row.recorded_at),
+    expiredAt: asNullableNumber(row.expired_at),
+    supersededBy: asNullableString(row.superseded_by),
+    payloadHash: asString(row.payload_hash),
+    signature: asString(row.signature),
+    seq: asNumber(row.seq),
+    valueHash: asNullableString(row.value_hash),
+    claimValueHash: asNullableString(row.claim_value_hash),
+    metadataJson: asNullableString(row.metadata_json),
+  };
+}
+
+function mapLogicalDerivation(row: PgRow): LogicalDerivationRow {
+  return {
+    childId: asString(row.child_id),
+    parentType: asString(row.parent_type),
+    parentId: asString(row.parent_id),
+    edgeStrength: asString(row.edge_strength),
+    scopeId: asString(row.scope_id),
+    createdAt: asNumber(row.created_at),
+  };
+}
+
+function mapLogicalTombstone(row: PgRow): LogicalTombstoneRow {
+  return {
+    tombstoneId: asString(row.tombstone_id),
+    scopeId: asString(row.scope_id),
+    valueHash: asString(row.value_hash),
+    targetId: asNullableString(row.target_id),
+    reason: asString(row.reason),
+    signedBy: asString(row.signed_by),
+    signature: asString(row.signature),
+    createdAt: asNumber(row.created_at),
+    seq: asNumber(row.seq),
+  };
+}
+
+function mapLogicalAudit(row: PgRow): LogicalAuditRow {
+  return {
+    seq: asNumber(row.seq),
+    scopeId: asString(row.scope_id),
+    entryType: asString(row.entry_type),
+    targetId: asNullableString(row.target_id),
+    payloadHash: asString(row.payload_hash),
+    prevHash: asString(row.prev_hash),
+    entryHash: asString(row.entry_hash),
+    signature: asString(row.signature),
+    signedBy: asString(row.signed_by),
+    createdAt: asNumber(row.created_at),
+    metadataJson: asNullableString(row.metadata_json),
+  };
+}
+
+/** Recompute a snapshot's digest from its own records and check for leaks. */
+export function verifyLogicalDigest(
+  snapshot: ScopeLogicalSnapshot,
+): LogicalDigestVerification {
+  const actual = logicalRecordsDigest(logicalSnapshotRecords(snapshot));
+  const failures: string[] = [];
+  if (snapshot.schemaVersion !== LOGICAL_EXPORT_SCHEMA_VERSION) {
+    failures.push(
+      `schemaVersion mismatch: expected ${LOGICAL_EXPORT_SCHEMA_VERSION}, got ${String(snapshot.schemaVersion)}`,
+    );
+  }
+  if (actual !== snapshot.logicalDigest) {
+    failures.push(`logical digest mismatch: expected ${snapshot.logicalDigest}, computed ${actual}`);
+  }
+  const tombstoneLeaks = findTombstoneLeaks(
+    snapshot.evidence,
+    snapshot.beliefs,
+    snapshot.tombstones,
+  );
+  for (const id of tombstoneLeaks) {
+    failures.push(`tombstoned value leaked into export: ${id}`);
+  }
+  const unsorted = canonicalOrderFailures(snapshot);
+  failures.push(...unsorted);
+  return {
+    ok: failures.length === 0,
+    expected: snapshot.logicalDigest,
+    actual,
+    recordCount: logicalSnapshotRecords(snapshot).length,
+    failures,
+    tombstoneLeaks,
+  };
+}
+
+function isCanonicalOrder<T>(
+  rows: readonly T[],
+  compare: (left: T, right: T) => number,
+): boolean {
+  for (let index = 1; index < rows.length; index += 1) {
+    const previous = rows[index - 1] as T;
+    const current = rows[index] as T;
+    if (compare(previous, current) > 0) return false;
+  }
+  return true;
+}
+
+function seqThenId<T>(
+  seq: (row: T) => number,
+  id: (row: T) => string,
+): (left: T, right: T) => number {
+  return (left, right) => seq(left) - seq(right) || compareStrings(id(left), id(right));
+}
+
+function canonicalOrderFailures(snapshot: ScopeLogicalSnapshot): string[] {
+  const failures: string[] = [];
+  if (
+    !isCanonicalOrder(
+      snapshot.evidence,
+      seqThenId<LogicalEvidenceRow>((row) => row.seq, (row) => row.evidenceId),
+    )
+  ) {
+    failures.push("evidence is not in canonical (seq, id) order");
+  }
+  if (
+    !isCanonicalOrder(
+      snapshot.beliefs,
+      seqThenId<LogicalBeliefRow>((row) => row.seq, (row) => row.beliefId),
+    )
+  ) {
+    failures.push("beliefs is not in canonical (seq, id) order");
+  }
+  if (
+    !isCanonicalOrder(
+      snapshot.tombstones,
+      seqThenId<LogicalTombstoneRow>((row) => row.seq, (row) => row.tombstoneId),
+    )
+  ) {
+    failures.push("tombstones is not in canonical (seq, id) order");
+  }
+  if (
+    !isCanonicalOrder(
+      snapshot.auditLog,
+      seqThenId<LogicalAuditRow>((row) => row.seq, (row) => String(row.seq)),
+    )
+  ) {
+    failures.push("auditLog is not in canonical seq order");
+  }
+  if (
+    !isCanonicalOrder(snapshot.principals, (left, right) =>
+      compareStrings(left.principalId, right.principalId),
+    )
+  ) {
+    failures.push("principals is not in canonical id order");
+  }
+  if (
+    !isCanonicalOrder(snapshot.derivations, (left, right) =>
+      compareStrings(
+        `${left.parentType}:${left.parentId}->${left.childId}`,
+        `${right.parentType}:${right.parentId}->${right.childId}`,
+      ),
+    )
+  ) {
+    failures.push("derivations is not in canonical (parent, child) order");
+  }
+  return failures;
+}
+
+/**
+ * Import a logical snapshot into a SQLite-shaped target, tombstones first, and
+ * prove the round trip: the target's logical digest must equal the hub's and
+ * no tombstoned value may survive the import.
+ *
+ * The import fails closed: a snapshot whose own digest does not verify writes
+ * nothing.
+ */
+export function importScopeIntoSqlite(
+  snapshot: ScopeLogicalSnapshot,
+  target: SqliteLogicalTarget,
+): ScopeImportResult {
+  const verification = verifyLogicalDigest(snapshot);
+  if (!verification.ok) {
+    return {
+      ok: false,
+      imported: 0,
+      expectedDigest: snapshot.logicalDigest,
+      readBackDigest: "",
+      tombstoneLeaks: verification.tombstoneLeaks,
+      failures: verification.failures,
+    };
+  }
+  const hashes = tombstoneValueHashes(snapshot.tombstones);
+  const records = logicalSnapshotRecords(snapshot)
+    .filter((record) => {
+      // The tombstone rows themselves carry a value hash; only the rows a
+      // tombstone is meant to suppress are filtered.
+      if (record.table !== "evidence" && record.table !== "beliefs") return true;
+      const data = record.data;
+      const valueHash = asNullableString(data.valueHash);
+      const claimValueHash = asNullableString(data.claimValueHash);
+      if (valueHash !== null && hashes.has(valueHash)) return false;
+      if (claimValueHash !== null && hashes.has(claimValueHash)) return false;
+      return true;
+    })
+    .sort((left, right) => {
+      const leftRank = left.table === "tombstones" ? -1 : logicalTableRank(left.table);
+      const rightRank = right.table === "tombstones" ? -1 : logicalTableRank(right.table);
+      return leftRank - rightRank || compareStrings(left.id, right.id);
+    });
+  for (const record of records) target.write(snapshot.scopeId, record);
+
+  const readBack = target.readAll(snapshot.scopeId);
+  const readBackDigest = logicalRecordsDigest(readBack);
+  const readBackLeaks = findTombstoneLeaks(
+    readBack.filter((r) => r.table === "evidence").map((r) => r.data as unknown as LogicalEvidenceRow),
+    readBack.filter((r) => r.table === "beliefs").map((r) => r.data as unknown as LogicalBeliefRow),
+    readBack.filter((r) => r.table === "tombstones").map((r) => r.data as unknown as LogicalTombstoneRow),
+  );
+  const failures: string[] = [];
+  if (readBackDigest !== snapshot.logicalDigest) {
+    failures.push(
+      `round-trip digest mismatch: hub ${snapshot.logicalDigest}, sqlite ${readBackDigest}`,
+    );
+  }
+  for (const id of readBackLeaks) {
+    failures.push(`tombstoned value survived import: ${id}`);
+  }
+  return {
+    ok: failures.length === 0,
+    imported: records.length,
+    expectedDigest: snapshot.logicalDigest,
+    readBackDigest,
+    tombstoneLeaks: readBackLeaks,
+    failures,
+  };
+}
+
+/**
+ * Concrete SQLite sink for `importScopeIntoSqlite`.
+ *
+ * It stages the canonical logical records in `hub_export_records` — the export
+ * is a *logical* transport, so the embedded domain tables are written by the
+ * embedded gateway from these records, not guessed here. The table is
+ * idempotent on `(table_name, record_id)`, so a repeated import converges.
+ */
+export function createSqliteLogicalTarget(db: DatabaseHandle): SqliteLogicalTarget {
+  // The staging table is per scope: importing scope A then scope B into the
+  // same embedded database must not collide on `(table, id)` (ids are only
+  // unique inside a scope), and `readAll(scope)` must never return a foreign
+  // scope's rows.
+  db.exec(
+    `CREATE TABLE IF NOT EXISTS hub_export_records (
+       scope_id text NOT NULL,
+       table_name text NOT NULL,
+       record_id text NOT NULL,
+       canonical_json text NOT NULL,
+       PRIMARY KEY (scope_id, table_name, record_id)
+     )`,
+  );
+  db.exec(
+    `CREATE INDEX IF NOT EXISTS hub_export_records_scope_idx
+       ON hub_export_records(scope_id)`,
+  );
+  const insert = db.prepare(
+    `INSERT INTO hub_export_records (scope_id, table_name, record_id, canonical_json)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT (scope_id, table_name, record_id) DO NOTHING`,
+  );
+  const selectAll = db.prepare(
+    `SELECT table_name, record_id, canonical_json
+     FROM hub_export_records
+     WHERE scope_id = ?`,
+  );
+  return {
+    write(scopeId: string, record: ScopeLogicalRecord): void {
+      insert.run(scopeId, record.table, record.id, canonicalize(record.data));
+    },
+    readAll(scopeId: string): ScopeLogicalRecord[] {
+      const rows = selectAll.all<{
+        table_name: string;
+        record_id: string;
+        canonical_json: string;
+      }>(scopeId);
+      return rows.map((row) => ({
+        table: row.table_name as LogicalTable,
+        id: String(row.record_id),
+        data: JSON.parse(String(row.canonical_json)) as Record<string, unknown>,
+      }));
+    },
+  };
 }

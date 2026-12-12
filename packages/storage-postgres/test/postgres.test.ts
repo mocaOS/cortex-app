@@ -170,6 +170,23 @@ const EXPECTED_TABLES = [
   "handoffs",
   "replica_heads",
   "deletion_receipts",
+  // Wave 27-38 additive derived surfaces (full v2 parity, not a subset).
+  "enrichment_state",
+  "evidence_context",
+  "entity_vectors",
+  "triple_vectors",
+  "synonym_edges",
+  "subject_mentions",
+  "semantic_gain_edges",
+  "evidence_links",
+  "claim_facets",
+  "traversal_traces",
+  "entity_degrees",
+  "community_summaries",
+  "community_summary_vectors",
+  "join_key_mentions",
+  "entity_aliases",
+  "import_checkpoints",
 ] as const;
 
 describe("schema DDL", () => {
