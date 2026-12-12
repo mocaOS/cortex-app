@@ -23,15 +23,20 @@ import {
   canonicalize,
   generateKeypair,
   normalizeValueKey,
+  openDatabase,
   sha256Hex,
   signPayload,
   verifySignature,
 } from "@mocaos/cortex-core";
 
 import {
+  ADDITIVE_DERIVED_TABLES,
   BunSqlPgClient,
   PostgresHubAdapter,
+  createSqliteLogicalTarget,
+  importScopeIntoSqlite,
   toPgVectorLiteral,
+  verifyLogicalDigest,
   type PgRow,
 } from "../src/index.ts";
 
@@ -151,6 +156,98 @@ describe.skipIf(!PG_URL)("live postgres 16 + pgvector", () => {
 
   function ids(rows: PgRow[]): string[] {
     return rows.map((row) => String(row.id));
+  }
+
+  /** Seed one evidence-keyed derived cluster so forget() has something to scrub. */
+  async function seedDerived(scopeId: string, evidenceId: string, suffix: string): Promise<void> {
+    await client.query(
+      `INSERT INTO enrichment_state (
+         evidence_id, scope_id, content_hash, model_id, status,
+         entities_extracted, relations_extracted, beliefs_extracted, enriched_at
+       ) VALUES ($1, $2, $3, $4, 'enriched', 1, 1, 1, 1)`,
+      [evidenceId, scopeId, `hash-${suffix}`, `model-${RUN}`],
+    );
+    await client.query(
+      `INSERT INTO evidence_context (
+         evidence_id, scope_id, context_text, model_id, embedder_id, dim,
+         binary_bits, float_bits, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1)`,
+      [
+        evidenceId,
+        scopeId,
+        `ctx-${suffix}`,
+        `model-${RUN}`,
+        EMBEDDER,
+        DIM,
+        new Uint8Array(DIM / 8),
+        new Uint8Array(DIM * 4),
+      ],
+    );
+    await client.query(
+      `INSERT INTO subject_mentions (
+         id, scope_id, evidence_id, sentence_index, start_offset, end_offset,
+         entity_id, surface, normalized_surface, mention_class, sentence_text, created_at
+       ) VALUES ($1, $2, $3, 0, 0, 1, $4, $5, $6, 'subject', 'sentence', 1)`,
+      [`sm_${suffix}`, scopeId, evidenceId, `ent_${suffix}`, "Surface", "surface"],
+    );
+    await client.query(
+      `INSERT INTO claim_facets (
+         id, scope_id, evidence_id, subject_entity_id, claim_key, attribute,
+         content_hash, created_at
+       ) VALUES ($1, $2, $3, $4, 'claim.key', 'attr', $5, 1)`,
+      [`cf_${suffix}`, scopeId, evidenceId, `ent_${suffix}`, `hash-${suffix}`],
+    );
+    await client.query(
+      `INSERT INTO semantic_gain_edges (
+         scope_id, src_evidence_id, dst_evidence_id, gain, label_forward,
+         label_backward, model_id, src_content_hash, dst_content_hash,
+         integrity, created_at
+       ) VALUES ($1, $2, $3, 0.5, 'f', 'b', $4, $5, $6, 'verified_internal', 1)`,
+      [scopeId, evidenceId, `ev_dst_${suffix}`, `model-${RUN}`, `hash-${suffix}`, `hash2-${suffix}`],
+    );
+    await client.query(
+      `INSERT INTO evidence_links (
+         id, scope_id, src_evidence_id, dst_evidence_id, kind, confidence,
+         integrity, created_at
+       ) VALUES ($1, $2, $3, $4, 'relation_grounded', 0.5, 'verified_internal', 1)`,
+      [`el_${suffix}`, scopeId, evidenceId, `ev_dst_${suffix}`],
+    );
+    await client.query(
+      `INSERT INTO traversal_traces (
+         id, scope_id, query_hash, confidence, tau, policy_json, reason_codes_json,
+         rounds, llm_calls, evidence_ids_json, beyond_reachability, created_at
+       ) VALUES ($1, $2, $3, 0.5, 0.5, '{}', '["beyond_reachability"]', 1, 0, $4, 1, 1)`,
+      [`tt_${suffix}`, scopeId, `qh-${suffix}`, JSON.stringify([evidenceId])],
+    );
+    await client.query(
+      `INSERT INTO triple_vectors (
+         relation_id, scope_id, from_entity_id, to_entity_id, predicate, triple_text,
+         source_evidence_ids_json, embedder_id, dim, binary_bits, float_bits, updated_at
+       ) VALUES ($1, $2, $3, $4, 'rel', 'triple', $5, $6, $7, $8, $9, 1)`,
+      [
+        `tv_${suffix}`,
+        scopeId,
+        `ent_${suffix}`,
+        `ent2_${suffix}`,
+        JSON.stringify([evidenceId]),
+        EMBEDDER,
+        DIM,
+        new Uint8Array(DIM / 8),
+        new Uint8Array(DIM * 4),
+      ],
+    );
+    await client.query(
+      `INSERT INTO entity_links (
+         link_id, scope_id, subject_type, subject_id, entity_id, relation, created_at
+       ) VALUES ($1, $2, 'evidence', $3, $4, 'about', 1)`,
+      [`elnk_${suffix}`, scopeId, evidenceId, `ent_${suffix}`],
+    );
+    await client.query(
+      `INSERT INTO derivations (
+         child_id, parent_type, parent_id, edge_strength, scope_id, created_at
+       ) VALUES ($1, 'evidence', $2, 'strict', $3, 1)`,
+      [`bl_derived_${suffix}`, evidenceId, scopeId],
+    );
   }
 
   beforeAll(async () => {
@@ -521,6 +618,242 @@ describe.skipIf(!PG_URL)("live postgres 16 + pgvector", () => {
       appendOnly = String(error).includes("append-only");
     }
     expect(appendOnly).toBe(true);
+  });
+
+  test("all 12 additive Wave 27-38 tables and their indexes exist after migrate", async () => {
+    const tables = await client.query(
+      `SELECT tablename FROM pg_tables
+       WHERE schemaname = 'public' AND tablename = ANY($1::text[])`,
+      [[...ADDITIVE_DERIVED_TABLES]],
+    );
+    expect(tables.rows.map((row) => String(row.tablename)).sort()).toEqual(
+      [...ADDITIVE_DERIVED_TABLES].sort(),
+    );
+
+    const indexes = await client.query(
+      `SELECT indexname FROM pg_indexes
+       WHERE schemaname = 'public' AND tablename = ANY($1::text[])`,
+      [[...ADDITIVE_DERIVED_TABLES]],
+    );
+    const names = indexes.rows.map((row) => String(row.indexname));
+    for (const required of [
+      "idx_enrichment_state_status",
+      "idx_evidence_context_scan",
+      "idx_entity_vectors_scan",
+      "idx_triple_vectors_scope",
+      "idx_synonym_edges_a_cos",
+      "idx_subject_mentions_entity_order_v2",
+      "idx_semantic_gain_src_gain",
+      "idx_evidence_links_src",
+      "idx_claim_facets_scope_subject",
+      "idx_traversal_traces_beyond",
+      "idx_entity_degrees_rank",
+      "import_checkpoints_scope_idx",
+    ]) {
+      expect(names).toContain(required);
+    }
+
+    const beliefIndexes = await client.query(
+      `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'beliefs'`,
+    );
+    const beliefNames = beliefIndexes.rows.map((row) => String(row.indexname));
+    for (const required of [
+      "idx_beliefs_scope_contested",
+      "idx_beliefs_scope_contradicts",
+      "idx_beliefs_scope_claim_seq",
+      "idx_beliefs_scope_normclaim_seq",
+    ]) {
+      expect(beliefNames).toContain(required);
+    }
+  });
+
+  test("multi-scope hybrid returns both tenants with attributable scope_id", async () => {
+    const multi = adapter.hybridSearchSql({
+      scopeIds: [SCOPE_ALPHA, SCOPE_BETA],
+      query: TERM,
+      k: 10,
+    });
+    const rows = (await client.query(multi.sql, multi.params)).rows;
+    const returnedScopes = new Set(rows.map((row) => String(row.scope_id)));
+    expect(returnedScopes).toEqual(new Set([SCOPE_ALPHA, SCOPE_BETA]));
+    for (const id of ids(rows)) {
+      expect(alphaIds.has(id) || betaIds.has(id)).toBe(true);
+    }
+
+    const alphaOnly = adapter.hybridSearchSql({
+      scopeIds: [SCOPE_ALPHA],
+      query: TERM,
+      k: 10,
+    });
+    const alphaRows = (await client.query(alphaOnly.sql, alphaOnly.params)).rows;
+    expect(alphaRows.length).toBeGreaterThan(0);
+    for (const row of alphaRows) expect(String(row.scope_id)).toBe(SCOPE_ALPHA);
+    for (const id of ids(alphaRows)) expect(betaIds.has(id)).toBe(false);
+  });
+
+  test("binary shortlist is exact, embedder-keyed and scope-first", async () => {
+    const zeroBits = new Uint8Array(DIM / 8);
+    const multi = adapter.binaryShortlistSql({
+      scopeIds: [SCOPE_ALPHA, SCOPE_BETA],
+      embedderId: EMBEDDER,
+      queryBits: zeroBits,
+      queryVector: unitVector(0),
+      k: 5,
+    });
+    const rows = (await client.query(multi.sql, multi.params)).rows;
+    expect(rows).toHaveLength(4);
+    for (const id of [...alphaIds, ...betaIds]) expect(ids(rows)).toContain(id);
+    for (const row of rows) {
+      expect(Number(row.distance)).toBe(0); // identical shortlist keys
+      expect([SCOPE_ALPHA, SCOPE_BETA]).toContain(String(row.scope_id));
+    }
+    // Stage 2 rescoring orders by the exact cosine (evidence direction first).
+    expect(String(rows[0]?.id)).toBe(alphaEvidence.id);
+    expect(Number(rows[0]?.cosine)).toBeGreaterThan(0.99);
+
+    const alphaOnly = adapter.binaryShortlistSql({
+      scopeId: SCOPE_ALPHA,
+      embedderId: EMBEDDER,
+      queryBits: zeroBits,
+      k: 5,
+    });
+    const alphaRows = (await client.query(alphaOnly.sql, alphaOnly.params)).rows;
+    expect(alphaRows).toHaveLength(2);
+    for (const id of ids(alphaRows)) expect(betaIds.has(id)).toBe(false);
+  });
+
+  test("hub export round-trips into SQLite with an equal logical digest", async () => {
+    const first = await adapter.exportScopeLogicalSnapshot(SCOPE_ALPHA, { exportedAt: 1 });
+    const second = await adapter.exportScopeLogicalSnapshot(SCOPE_ALPHA, { exportedAt: 2 });
+    expect(first.logicalDigest).toBe(second.logicalDigest);
+    expect(first.evidence.map((row) => row.evidenceId)).toContain(alphaEvidence.id);
+    expect(first.beliefs.map((row) => row.beliefId)).toContain(alphaBelief.id);
+    expect(first.tombstoneFiltered).toEqual([]);
+    expect(verifyLogicalDigest(first).failures).toEqual([]);
+
+    const sqlite = openDatabase(":memory:");
+    try {
+      const target = createSqliteLogicalTarget(sqlite);
+      const imported = importScopeIntoSqlite(first, target);
+      expect(imported.failures).toEqual([]);
+      expect(imported.ok).toBe(true);
+      expect(imported.readBackDigest).toBe(first.logicalDigest);
+      expect(imported.tombstoneLeaks).toEqual([]);
+    } finally {
+      sqlite.close();
+    }
+
+    const beta = await adapter.exportScopeLogicalSnapshot(SCOPE_BETA);
+    expect(beta.logicalDigest).not.toBe(first.logicalDigest);
+    expect(beta.evidence.map((row) => row.evidenceId)).not.toContain(alphaEvidence.id);
+  });
+
+  test("forget scrubs every derived row for one scope and leaves the other tenant", async () => {
+    await seedDerived(SCOPE_ALPHA, alphaEvidence.id, `alpha_${RUN}`);
+    await seedDerived(SCOPE_BETA, betaEvidence.id, `beta_${RUN}`);
+
+    const result = await adapter.forget({
+      scopeId: SCOPE_ALPHA,
+      evidenceIds: [alphaEvidence.id],
+    });
+    expect(result.advisoryLocked).toBe(true);
+    for (const table of [
+      "enrichment_state",
+      "evidence_context",
+      "subject_mentions",
+      "claim_facets",
+      "semantic_gain_edges",
+      "evidence_links",
+      "traversal_traces",
+      "triple_vectors",
+      "vectors",
+      "entity_links",
+      "derivations",
+    ]) {
+      expect(Number(result.deleted[table] ?? 0)).toBeGreaterThanOrEqual(1);
+    }
+
+    const alphaCounts = await client.query(
+      `SELECT
+         (SELECT count(*)::int FROM enrichment_state
+           WHERE scope_id = $1 AND evidence_id = $2) AS enrichment_state,
+         (SELECT count(*)::int FROM evidence_context
+           WHERE scope_id = $1 AND evidence_id = $2) AS evidence_context,
+         (SELECT count(*)::int FROM subject_mentions
+           WHERE scope_id = $1 AND evidence_id = $2) AS subject_mentions,
+         (SELECT count(*)::int FROM claim_facets
+           WHERE scope_id = $1 AND evidence_id = $2) AS claim_facets,
+         (SELECT count(*)::int FROM semantic_gain_edges
+           WHERE scope_id = $1
+             AND (src_evidence_id = $2 OR dst_evidence_id = $2)) AS semantic_gain_edges,
+         (SELECT count(*)::int FROM evidence_links
+           WHERE scope_id = $1
+             AND (src_evidence_id = $2 OR dst_evidence_id = $2)) AS evidence_links,
+         (SELECT count(*)::int FROM traversal_traces
+           WHERE scope_id = $1 AND evidence_ids_json LIKE '%' || $2 || '%') AS traversal_traces,
+         (SELECT count(*)::int FROM triple_vectors
+           WHERE scope_id = $1 AND source_evidence_ids_json LIKE '%' || $2 || '%') AS triple_vectors,
+         (SELECT count(*)::int FROM vectors
+           WHERE scope_id = $1 AND owner_id = $2) AS vectors,
+         (SELECT count(*)::int FROM entity_links
+           WHERE scope_id = $1 AND subject_id = $2) AS entity_links,
+         (SELECT count(*)::int FROM derivations
+           WHERE scope_id = $1 AND parent_id = $2) AS derivations`,
+      [SCOPE_ALPHA, alphaEvidence.id],
+    );
+    expect(alphaCounts.rows[0]).toMatchObject({
+      enrichment_state: 0,
+      evidence_context: 0,
+      subject_mentions: 0,
+      claim_facets: 0,
+      semantic_gain_edges: 0,
+      evidence_links: 0,
+      traversal_traces: 0,
+      triple_vectors: 0,
+      vectors: 0,
+      entity_links: 0,
+      derivations: 0,
+    });
+
+    const betaCounts = await client.query(
+      `SELECT
+         (SELECT count(*)::int FROM enrichment_state
+           WHERE scope_id = $1 AND evidence_id = $2) AS enrichment_state,
+         (SELECT count(*)::int FROM evidence_context
+           WHERE scope_id = $1 AND evidence_id = $2) AS evidence_context,
+         (SELECT count(*)::int FROM subject_mentions
+           WHERE scope_id = $1 AND evidence_id = $2) AS subject_mentions,
+         (SELECT count(*)::int FROM claim_facets
+           WHERE scope_id = $1 AND evidence_id = $2) AS claim_facets,
+         (SELECT count(*)::int FROM semantic_gain_edges
+           WHERE scope_id = $1 AND src_evidence_id = $2) AS semantic_gain_edges,
+         (SELECT count(*)::int FROM evidence_links
+           WHERE scope_id = $1 AND src_evidence_id = $2) AS evidence_links,
+         (SELECT count(*)::int FROM traversal_traces
+           WHERE scope_id = $1 AND id = $3) AS traversal_traces,
+         (SELECT count(*)::int FROM triple_vectors
+           WHERE scope_id = $1 AND relation_id = $4) AS triple_vectors,
+         (SELECT count(*)::int FROM vectors
+           WHERE scope_id = $1 AND owner_id = $2) AS vectors,
+         (SELECT count(*)::int FROM entity_links
+           WHERE scope_id = $1 AND subject_id = $2) AS entity_links,
+         (SELECT count(*)::int FROM derivations
+           WHERE scope_id = $1 AND parent_id = $2) AS derivations`,
+      [SCOPE_BETA, betaEvidence.id, `tt_beta_${RUN}`, `tv_beta_${RUN}`],
+    );
+    expect(betaCounts.rows[0]).toMatchObject({
+      enrichment_state: 1,
+      evidence_context: 1,
+      subject_mentions: 1,
+      claim_facets: 1,
+      semantic_gain_edges: 1,
+      evidence_links: 1,
+      traversal_traces: 1,
+      triple_vectors: 1,
+      vectors: 1,
+      entity_links: 1,
+      derivations: 1,
+    });
   });
 });
 

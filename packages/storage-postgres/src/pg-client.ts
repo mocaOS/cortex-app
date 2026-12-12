@@ -8,6 +8,12 @@
  * transactions are reserved connections (`sql.begin`) so `FOR UPDATE SKIP
  * LOCKED` concurrency is real.
  *
+ * One transport adaptation is required: Bun's `unsafe` stringifies a JS array
+ * as `a,b`, which Postgres rejects as a malformed array literal. Bound arrays
+ * are therefore encoded as explicit `text[]` literals (the only arrays the
+ * adapter binds are scope lists and evidence-id lists); every scalar is passed
+ * through byte-for-byte.
+ *
  * Tests and embedders may pass any other `PgQueryable` (a PgBouncer proxy, a
  * `pg` Pool wrapper) — this file is a convenience, not a requirement.
  */
@@ -36,12 +42,37 @@ export interface BunSqlPgClientOptions {
   bigint?: boolean;
 }
 
+/**
+ * Postgres text-array literal for one bound JS array.
+ *
+ * `pg` encodes a JS array into an array literal itself, but Bun's
+ * `SQL.unsafe` stringifies it comma-separated (`a,b`), which Postgres rejects
+ * as `malformed array literal`. Every array this package binds is a `text[]`
+ * scope list or evidence-id list, so the Bun client encodes those explicitly
+ * and leaves every scalar (`string`, `number`, `boolean`, `Uint8Array`) exactly
+ * as the adapter bound it.
+ */
+export function toPgTextArrayLiteral(values: readonly unknown[]): string {
+  const parts = values.map((value) => {
+    if (value === null || value === undefined) return "NULL";
+    const text = typeof value === "string" ? value : String(value);
+    return `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  });
+  return `{${parts.join(",")}}`;
+}
+
+function encodePgParams(params: readonly unknown[]): unknown[] {
+  return params.map((value) =>
+    Array.isArray(value) ? toPgTextArrayLiteral(value as readonly unknown[]) : value,
+  );
+}
+
 /** One reserved connection / savepoint, exposed as a `PgQueryable`. */
 class BunSqlPgTransaction implements PgQueryable {
   constructor(private readonly tx: TransactionSQL) {}
 
   async query(sql: string, params: readonly unknown[] = []): Promise<PgQueryResult> {
-    const rows = await this.tx.unsafe<PgRow[]>(sql, [...params]);
+    const rows = await this.tx.unsafe<PgRow[]>(sql, encodePgParams(params));
     return { rows, rowCount: rows.count ?? rows.length };
   }
 
@@ -78,7 +109,7 @@ export class BunSqlPgClient implements PgQueryable {
   }
 
   async query(sql: string, params: readonly unknown[] = []): Promise<PgQueryResult> {
-    const rows = await this.sql.unsafe<PgRow[]>(sql, [...params]);
+    const rows = await this.sql.unsafe<PgRow[]>(sql, encodePgParams(params));
     return { rows, rowCount: rows.count ?? rows.length };
   }
 
