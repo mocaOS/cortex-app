@@ -112,6 +112,8 @@ export interface GraphEnrichmentPhaseWallMs {
   joinKeys?: number;
   semanticGain?: number;
   communities?: number;
+  /** Wave D2: the post-run belief `payload_hash` verification pass. */
+  verify?: number;
 }
 
 export interface OperationRejection {

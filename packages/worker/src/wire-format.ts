@@ -117,6 +117,13 @@ export interface BuildWireScaffoldInput {
   aliases?: ReadonlyMap<string, string>;
   /** Optional pre-computed mentions per chunk index (skips the compile pass). */
   mentionIndex?: ReadonlyMap<number, readonly WireScaffoldMention[]>;
+  /**
+   * Wave D2 — pre-built surface index of `curated` + `aliases`, reused across
+   * every call of one enrichment run instead of rebuilding the 2,000-entity /
+   * 5,000-alias index per LLM call. {@link buildCuratedSurfaceIndex} produces
+   * exactly the index this builder would have built internally.
+   */
+  surfaceIndex?: SurfaceResolutionIndex;
   maxEntries?: number;
 }
 
@@ -243,6 +250,71 @@ interface ScaffoldCandidate {
 }
 
 /**
+ * Compiles the curated scope entities into the `KnownEntity` universe the wire
+ * scaffold grounds against, plus the id → entity map its mention path needs.
+ * Pure and deterministic; exported (via {@link buildCuratedSurfaceIndex}) so the
+ * worker can build the surface index **once per run** instead of per call.
+ */
+function compileCuratedUniverse(curated: readonly WireScaffoldEntity[]): {
+  universe: KnownEntity[];
+  curatedById: Map<string, WireScaffoldEntity>;
+} {
+  const universe: KnownEntity[] = [];
+  const curatedById = new Map<string, WireScaffoldEntity>();
+  for (const entity of curated) {
+    const id = typeof entity.id === "string" && entity.id.length > 0 ? entity.id : "";
+    const name = cleanName(entity.name);
+    if (id.length === 0 || name.length === 0) continue;
+    curatedById.set(id, entity);
+    const known: KnownEntity = {
+      id,
+      name,
+      normalizedName: normalizeAutoEntityName(name),
+      ...(Array.isArray(entity.aliases) && entity.aliases.length > 0
+        ? {
+            aliases: entity.aliases
+              .map((alias) => cleanName(alias))
+              .filter((alias) => alias.length > 0),
+          }
+        : {}),
+    };
+    universe.push(known);
+  }
+  return { universe, curatedById };
+}
+
+function buildSurfaceIndexFor(
+  universe: readonly KnownEntity[],
+  aliases: ReadonlyMap<string, string>,
+): SurfaceResolutionIndex | undefined {
+  if (universe.length === 0) return undefined;
+  try {
+    return buildSurfaceResolutionIndex(universe, aliases);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Wave D2 — the surface index of one curated universe, built exactly as
+ * {@link buildWireScaffold} would build it internally.
+ *
+ * `GraphEnrichmentWorker` caches this per run: a 60k-chunk corpus used to rebuild
+ * an index over up to 2,000 entities + 5,000 aliases on **every** extraction
+ * call. The index is pure in `(curated, aliases)`, so one build per run (and one
+ * rebuild after a merge/alias write) is byte-identical to 60k builds.
+ */
+export function buildCuratedSurfaceIndex(
+  curated: readonly WireScaffoldEntity[],
+  aliases?: ReadonlyMap<string, string>,
+): SurfaceResolutionIndex | undefined {
+  const { universe } = compileCuratedUniverse(
+    curated.filter((entity) => typeof entity?.name === "string" && entity.name.trim().length > 0),
+  );
+  return buildSurfaceIndexFor(universe, aliases ?? new Map<string, string>());
+}
+
+/**
  * Builds the deterministic `E1..Ek` index of one pack.
  *
  * Pure: no I/O, no clock. The result depends only on the pack, the curated
@@ -311,38 +383,10 @@ export function buildWireScaffold(input: BuildWireScaffoldInput): WireScaffold {
   };
 
   // ---- 1. curated universe (one index for the whole pack) --------------
-  const universe: KnownEntity[] = [];
-  const curatedById = new Map<string, WireScaffoldEntity>();
-  for (const entity of curated) {
-    const id = typeof entity.id === "string" && entity.id.length > 0 ? entity.id : "";
-    const name = cleanName(entity.name);
-    if (id.length === 0 || name.length === 0) continue;
-    curatedById.set(id, entity);
-    const known: KnownEntity = {
-      id,
-      name,
-      normalizedName: normalizeAutoEntityName(name),
-      ...(Array.isArray(entity.aliases) && entity.aliases.length > 0
-        ? {
-            aliases: entity.aliases
-              .map((alias) => cleanName(alias))
-              .filter((alias) => alias.length > 0),
-          }
-        : {}),
-    };
-    universe.push(known);
-  }
+  const { universe, curatedById } = compileCuratedUniverse(curated);
 
   const index: SurfaceResolutionIndex | undefined =
-    universe.length > 0
-      ? (() => {
-          try {
-            return buildSurfaceResolutionIndex(universe, aliases);
-          } catch {
-            return undefined;
-          }
-        })()
-      : undefined;
+    input.surfaceIndex ?? buildSurfaceIndexFor(universe, aliases);
 
   for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
     const chunk = chunks[chunkIndex];

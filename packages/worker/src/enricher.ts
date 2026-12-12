@@ -134,9 +134,64 @@
  *    `recomputeOnOntologyChange` a changed prompt re-opens exactly those
  *    chunks, and `forget()` still scrubs the row so nothing is resurrected.
  *
+ * Wave D2 wiring (operator P1 batching collapse, zero new env vars):
+ *  - **Base-document grouping.** Chunks are grouped by their *base* document
+ *    (`doc.md#chunk-3` is `doc.md`), so the fragments of one document pack into
+ *    one same-document call instead of looking like N single-chunk documents.
+ *  - **One pure batch planner.** `planEnrichmentBatches()` (in
+ *    `enrichment-plan.ts`) owns the packing math for both `batchChunks()` and
+ *    the zero-LLM `planEnrichment()` dry run, so an estimate can never drift
+ *    from the calls a run spends.
+ *  - **Configurable packing budgets.** `maxBatchChars`,
+ *    `maxCrossDocPackChars`, `longDocumentTriggerChars` and
+ *    `packWindowedDocs` are additive options; their defaults are the Wave 37
+ *    budgets, so an unconfigured run is byte-identical.
+ *  - **O(n²)-free cross-document packing.** Above 256 single-chunk documents
+ *    `clusterCoherentChunks()` buckets by the rarest signature term instead of
+ *    scanning every unvisited chunk per seed: 60k documents pack in
+ *    milliseconds, small fixtures keep their exact packs.
+ *  - **One surface index per run.** `wireScaffoldFor()` reuses one curated
+ *    `SurfaceResolutionIndex` (invalidated by a coref refresh or an alias
+ *    merge) instead of rebuilding it on every LLM call.
+ *  - **Path-boundary source filters.** `includeSourcePrefixes` /
+ *    `excludeSourcePrefixes` narrow a run with the CLI's `sourcePrefix` matcher;
+ *    exclude wins over include.
+ *  - **Post-run belief integrity.** `verifyWrittenBeliefs` (default `true`)
+ *    recomputes the `payload_hash` of every belief the run wrote and reports
+ *    `verifyOk` / `verifyFailures` — any future payload-hash drift is caught at
+ *    the end of the run that caused it.
+ *
  * The worker owns no schema of its own: `ensureGraphEnrichmentSchema()` is
  * idempotent and compatible with `EnrichmentStore` (`packages/core`).
  */
+
+import {
+  clusterCoherentChunks,
+  documentKeyForEvidence,
+  extractionOutputTokenBudget,
+  isLowSignalContent,
+  LOW_SIGNAL_WORDS,
+  normalizeSourcePrefixes,
+  normalizeSourceUris,
+  planEnrichmentBatches,
+  resolveBatchBudgets,
+  sourceFilterAllows,
+  type PlanChunkInput,
+} from "./enrichment-plan.ts";
+import {
+  buildCuratedSurfaceIndex,
+  buildGroundingTextIndex,
+  buildWireScaffold,
+  decodeExtractionWire,
+  EXTRACTION_WIRE_PREAMBLE,
+  findGroundedChunkIndexes,
+  groundEntityChunkIndexes,
+  renderWireScaffoldBlock,
+  type GroundingTextIndex,
+  type WireDecodedExtraction,
+  type WireScaffold,
+  type WireScaffoldEntity,
+} from "./wire-format.ts";
 
 import {
   bidirectionalClaimAlgebraLinks,
@@ -216,6 +271,7 @@ import {
   extractContextualHeaderFromPayload,
   splitEvidenceIntoWindows,
   WORKER_MAX_WINDOW_CHARS,
+  type ExtractionWindow,
 } from "./enricher-windows.ts";
 import type { CompilerLlmClient, CompilerLlmUsage } from "./llm.ts";
 import { resolveWriteTemporalBounds } from "@mocaos/cortex-core";
@@ -224,18 +280,12 @@ import type {
   GraphEnrichmentPhaseCalls,
   GraphEnrichmentPhaseWallMs,
 } from "./types.ts";
-import {
-  buildGroundingTextIndex,
-  buildWireScaffold,
-  decodeExtractionWire,
-  EXTRACTION_WIRE_PREAMBLE,
-  findGroundedChunkIndexes,
-  groundEntityChunkIndexes,
-  renderWireScaffoldBlock,
-  type GroundingTextIndex,
-  type WireDecodedExtraction,
-  type WireScaffold,
-} from "./wire-format.ts";
+
+/**
+ * Wave D2 — the historical `enricher.ts` export site of the pure packing helpers
+ * (tests and callers import them from here) now re-exported from the planner.
+ */
+export { clusterCoherentChunks, extractionOutputTokenBudget };
 
 export type GraphEnrichmentPhase =
   | "extracting"
@@ -323,6 +373,14 @@ export interface GraphEnrichmentProgress {
    * not execute is absent.
    */
   phaseWallMs?: GraphEnrichmentPhaseWallMs;
+  /**
+   * Wave D2 — result of the post-run belief integrity pass over exactly the
+   * beliefs this run wrote. `true` means every recomputed `payload_hash` matched
+   * the stored one. Absent when the caller set `verifyWrittenBeliefs: false`.
+   */
+  verifyOk?: boolean;
+  /** Wave D2 — beliefs whose stored `payload_hash` did not match. */
+  verifyFailures?: number;
   inputTokens: number;
   outputTokens: number;
   elapsedMs: number;
@@ -341,7 +399,7 @@ export interface GraphEnrichmentOptions {
    * Chunks packed into one extraction call, clamped 1..24. Short chunks pack
    * across documents (a 1-chunk-per-document corpus still pays roughly one call
    * per twelve documents); a chunk longer than
-   * {@link LONG_DOCUMENT_TRIGGER_CHARS} is windowed alone. Default 12.
+   * `longDocumentTriggerChars` is windowed alone. Default 12.
    */
   chunksPerCall?: number;
   /**
@@ -384,6 +442,48 @@ export interface GraphEnrichmentOptions {
    * scope, processed incrementally exactly as before.
    */
   sourceUris?: readonly string[];
+  /**
+   * Wave D2 — only chunks whose `sourceUri` matches one of these path-boundary
+   * prefixes (`gitlab://org/repo`, `acme/repo`, a trailing `/`). Same matcher as
+   * the CLI recall view; empty/omitted means "no include filter".
+   */
+  includeSourcePrefixes?: readonly string[];
+  /**
+   * Wave D2 — drop chunks whose `sourceUri` matches one of these path-boundary
+   * prefixes. **Exclude wins over include**, exactly like the CLI.
+   */
+  excludeSourcePrefixes?: readonly string[];
+  /**
+   * Wave D2 — characters of fenced evidence per *same-document* extraction call
+   * (default 14 000, clamped 2 000..100 000). Raising it lets a dense runbook
+   * pack more of one document into a single call.
+   */
+  maxBatchChars?: number;
+  /**
+   * Wave D2 — characters per *cross-document* pack (default 7 500, clamped
+   * 1 000..maxBatchChars). When `maxBatchChars` is raised without this option
+   * the cross-document budget scales with it.
+   */
+  maxCrossDocPackChars?: number;
+  /**
+   * Wave D2 — a document longer than this is split into overlapping extraction
+   * windows (default 3 200, clamped 1 000..100 000). Raising it keeps more of a
+   * long document in one call (and windowing it later).
+   */
+  longDocumentTriggerChars?: number;
+  /**
+   * Wave D2 — pack the windows of *one* long document into shared calls up to
+   * `chunksPerCall` / `maxBatchChars` (default `false`). Windows of different
+   * documents are still never mixed, so the "a windowed document never shares a
+   * call with another document" invariant holds.
+   */
+  packWindowedDocs?: boolean;
+  /**
+   * Wave D2 — recompute the `payload_hash` of every belief this run wrote and
+   * report `verifyOk` / `verifyFailures` (default `true`). Zero LLM calls: one
+   * bounded read of the beliefs the run touched plus their derivations.
+   */
+  verifyWrittenBeliefs?: boolean;
   /**
    * Long-document window budget in characters (default 5 000, clamped
    * 200..100 000). Larger windows mean fewer LLM calls for the same document.
@@ -475,48 +575,20 @@ export interface GraphEnrichmentOptions {
 }
 
 const DEFAULT_CONCURRENCY = 2;
-/** Chunks packed into one extraction call (both same-document and cross-doc). */
-const DEFAULT_CHUNKS_PER_CALL = 12;
 const DEFAULT_EMBED_CONCURRENCY = 16;
-/** The hard ceiling on chunks per extraction call (was 4 before Wave 32). */
-const MAX_CHUNKS_PER_CALL = 24;
-/** Characters of fenced evidence per extraction call (~12 chunks of prose). */
-const MAX_BATCH_CHARS = 14_000;
 /**
- * Wave 34 — cross-document short-chunk packing.
+ * Wave 34 — cross-document short-chunk packing defaults (restored by Wave 37).
  *
- * Wave 37 (W37-1) restores the Wave 34 defaults after live forensics on the
- * Wave 36 ten-document packs: raising the default from four to ten *coherent*
- * documents diluted the `local-agent` attention window and cost typed relations
- * `4,244 → 2,361` (`-44%`) and LLM beliefs `4,893 → 2,938` (`-40%`), which
- * showed up as `-3.5 pp` `crossdoc_synthesis` and `-3.0 pp` `multihop`. Four
- * coherent documents / `7,500` characters keep each document a real output
- * budget while still paying the prompt overhead once per topical cluster.
- * Ten-document packs stay available: a caller passes `maxCrossDocChunks`
- * explicitly (up to {@link MAX_CROSS_DOC_CHUNKS_CEILING}) and owns the trade.
- * Same-document packs keep the full {@link MAX_CHUNKS_PER_CALL} budget.
+ * Four coherent documents / `7,500` characters keep each document a real output
+ * budget while paying the prompt overhead once per topical cluster. Wave D2
+ * moved the constants (and the packing math) into `enrichment-plan.ts` so the
+ * dry-run estimator shares them; `MAX_CROSS_DOC_CHUNKS_CEILING` stays the
+ * explicit ceiling a caller may raise a pack to.
  */
-const DEFAULT_MAX_CROSS_DOC_CHUNKS = 4;
-/** Hard ceiling on a cross-document pack size (a caller may lower it, never raise past this). */
-const MAX_CROSS_DOC_CHUNKS_CEILING = 12;
-/** Characters of fenced evidence per *cross-document* call. */
-const MAX_CROSS_DOC_PACK_CHARS = 7_500;
 /** Neighbour candidates kept per chunk before `selectGainNeighbors` runs. */
 const MAX_GAIN_CANDIDATE_BUFFER = 32;
 /** Stale auto scaffolding entities retired per run (a bounded cleanup pass). */
 const MAX_RETIRED_AUTO_ENTITIES = 5_000;
-/** Documents longer than this are split into overlapping extraction windows. */
-const LONG_DOCUMENT_TRIGGER_CHARS = 3_200;
-const MIN_CHUNK_CHARS = 80;
-const MIN_LETTER_RATIO = 0.3;
-/**
- * Letters of word-like prose a chunk must keep outside markdown-table rows and
- * fence markers before it is treated as a real document rather than a stub.
- * Pure separator / numeric-code stubs carry fewer than 40, while real prose —
- * and fenced code whose docstrings, comments or identifiers spell words —
- * clears it comfortably.
- */
-const MIN_PROSE_CHARS = 40;
 const MAX_ENTITY_NAME_CHARS = 120;
 const MAX_DESCRIPTION_CHARS = 600;
 const MAX_ALIASES = 16;
@@ -842,44 +914,6 @@ const JUNK_ENTITY_NAMES = new Set([
   "table",
 ]);
 
-const LOW_SIGNAL_WORDS = new Set([
-  "the",
-  "a",
-  "an",
-  "and",
-  "or",
-  "of",
-  "in",
-  "on",
-  "at",
-  "to",
-  "for",
-  "with",
-  "by",
-  "from",
-  "is",
-  "are",
-  "was",
-  "were",
-  "be",
-  "been",
-  "this",
-  "that",
-  "these",
-  "those",
-  "it",
-  "its",
-  "as",
-  "also",
-  "new",
-  "some",
-  "many",
-  "very",
-  "more",
-  "most",
-  "such",
-]);
-
 const ALLOWED_CLAIM_KINDS = new Set(["fact", "entity", "relation", "procedure", "summary"]);
 
 /* ------------------------------------------------------------------ schema */
@@ -1030,64 +1064,8 @@ function clamp(value: number | undefined, min: number, max: number, fallback: nu
 
 /* ------------------------------------------------ Wave 34: pure helpers */
 
-/** Floor of an extraction call's output budget (a 1–2 chunk batch). */
-const EXTRACTION_OUTPUT_TOKEN_FLOOR = 1_536;
-/** Ceiling of an extraction call's output budget (a dense 18+ chunk batch). */
-const EXTRACTION_OUTPUT_TOKEN_CEILING = 8_192;
-/** Budget of a call that carries no chunk at all (`768 + 420·0` is below it). */
-const EXTRACTION_OUTPUT_TOKENS_BASE = 768;
-/** Output tokens a single fenced chunk is allowed to ask for. */
-const EXTRACTION_OUTPUT_TOKENS_PER_CHUNK = 420;
 /** Entries one salvaged array may contribute (a truncated answer is bounded). */
 const MAX_SALVAGED_ITEMS = 2_000;
-
-/**
- * Output tokens a chunk's *content* is allowed to ask for: `768 + (chars/4)·1.1`.
- * A dense 14,000-char window asks for roughly `768 + 3,850 ≈ 4,618`.
- */
-const EXTRACTION_OUTPUT_TOKENS_PER_CONTENT_TOKEN = 1.1;
-
-/**
- * Wave 34 — dynamic output-token budget of one extraction call.
- *
- * The fixed `4,096` cap silently truncated an 8–12 chunk pack mid-JSON, and a
- * truncated completion threw the *whole* batch away (or forced a bisection that
- * cost more than the wider budget). Scaling the budget with the number of
- * fenced chunks — `min(8,192, max(1,536, 768 + 420·chunks))` — gives a 12-chunk
- * pack 5,808 tokens, an 8-chunk pack 4,128 and a single chunk 1,536, while a
- * 24-chunk pack is still bounded at 8,192.
- *
- * Wave 36 (L7) adds the optional `contentChars` argument: a *few* long chunks
- * (one 14,000-char LongMemEval window) carry far more belief density than the
- * chunk count suggests, and the chunk-count budget starved them ~10x. When the
- * caller passes the pack's content length the budget becomes
- * `min(8,192, max(chunkBased, ceil(768 + (contentChars / 4) · 1.1)))`, so the
- * 1-argument call — and every test and caller that predates Wave 36 — is
- * byte-identical.
- */
-export function extractionOutputTokenBudget(chunkCount: number, contentChars?: number): number {
-  const count =
-    typeof chunkCount === "number" && Number.isFinite(chunkCount)
-      ? Math.max(0, Math.trunc(chunkCount))
-      : 0;
-  const chunkBased = Math.min(
-    EXTRACTION_OUTPUT_TOKEN_CEILING,
-    Math.max(
-      EXTRACTION_OUTPUT_TOKEN_FLOOR,
-      EXTRACTION_OUTPUT_TOKENS_BASE + count * EXTRACTION_OUTPUT_TOKENS_PER_CHUNK,
-    ),
-  );
-  const chars =
-    typeof contentChars === "number" && Number.isFinite(contentChars) && contentChars > 0
-      ? contentChars
-      : undefined;
-  if (chars === undefined) return chunkBased;
-  const contentBased = Math.ceil(
-    EXTRACTION_OUTPUT_TOKENS_BASE +
-      (chars / 4) * EXTRACTION_OUTPUT_TOKENS_PER_CONTENT_TOKEN,
-  );
-  return Math.min(EXTRACTION_OUTPUT_TOKEN_CEILING, Math.max(chunkBased, contentBased));
-}
 
 /**
  * Wave 36 (E-12) — the version tag of the community fingerprint shape.
@@ -1372,126 +1350,6 @@ export function endpointAlignmentLinkBudget(activeEvidenceCount: number): number
   );
 }
 
-/** Entity/token signature of one short chunk, used for coherent packing. */
-interface CoherenceSignature {
-  entities: Set<string>;
-  tokens: Set<string>;
-}
-
-function coherenceSignature(content: string): CoherenceSignature {
-  const entities = new Set<string>();
-  try {
-    for (const mention of extractAutoEntities(content)) {
-      if (mention.normalizedName.length < 3) continue;
-      entities.add(mention.normalizedName);
-      if (entities.size >= 40) break;
-    }
-  } catch {
-    // A signature is an optimisation: packing still works with tokens only.
-  }
-  const tokens = new Set<string>();
-  for (const raw of content.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? []) {
-    if (LOW_SIGNAL_WORDS.has(raw)) continue;
-    tokens.add(raw);
-    if (tokens.size >= 64) break;
-  }
-  return { entities, tokens };
-}
-
-/** `shared entities (weighted) + token Jaccard` of one candidate vs a pack. */
-function coherenceScore(
-  packEntities: ReadonlySet<string>,
-  candidateEntities: ReadonlySet<string>,
-  packTokens: ReadonlySet<string>,
-  candidateTokens: ReadonlySet<string>,
-): number {
-  let sharedEntities = 0;
-  for (const entity of candidateEntities) if (packEntities.has(entity)) sharedEntities += 1;
-  let overlap = 0;
-  for (const token of candidateTokens) if (packTokens.has(token)) overlap += 1;
-  const union = packTokens.size + candidateTokens.size - overlap;
-  const jaccard = union === 0 ? 0 : overlap / union;
-  return sharedEntities * 10 + jaccard;
-}
-
-/**
- * Wave 34 — cluster short chunks from *different* documents before packing.
- *
- * The greedy pass is deterministic (input order, lowest index wins every tie):
- * it seeds a pack with the first unused chunk and then repeatedly adds the
- * unused chunk with the highest coherence score — shared Auto-KG entities
- * first, lexical token overlap (a vector-cosine stand-in for short chunks that
- * carry no embedding yet) second — while the pack stays inside `maxPerPack`
- * chunks and `maxChars` characters.
- *
- * Coherence is the point: topically related documents put their bridge passages
- * side by side in the same window, which is what recovers the graph density that
- * twelve random documents lost. Wave 37 restores the four-document default
- * (same clustering, same coherence order) after live forensics showed ten
- * documents per pack diluted extraction attention.
- */
-export function clusterCoherentChunks<T extends { id: string }>(
-  chunks: readonly T[],
-  options?: { maxPerPack?: number; maxChars?: number },
-): T[][] {
-  const cap = clamp(
-    options?.maxPerPack,
-    1,
-    MAX_CROSS_DOC_CHUNKS_CEILING,
-    DEFAULT_MAX_CROSS_DOC_CHUNKS,
-  );
-  const maxChars = clamp(options?.maxChars, 500, MAX_BATCH_CHARS, MAX_CROSS_DOC_PACK_CHARS);
-  if (chunks.length === 0) return [];
-  const contentOf = (chunk: T): string =>
-    typeof (chunk as { content?: unknown }).content === "string"
-      ? (chunk as unknown as { content: string }).content
-      : "";
-  const signatures = chunks.map((chunk) => coherenceSignature(contentOf(chunk)));
-  const used = new Array<boolean>(chunks.length).fill(false);
-  const packs: T[][] = [];
-
-  for (let seed = 0; seed < chunks.length; seed += 1) {
-    if (used[seed]) continue;
-    const first = chunks[seed];
-    if (first === undefined) continue;
-    used[seed] = true;
-    const pack: T[] = [first];
-    const packEntities = new Set(signatures[seed]?.entities ?? []);
-    const packTokens = new Set(signatures[seed]?.tokens ?? []);
-    let chars = contentOf(first).length;
-
-    while (pack.length < cap) {
-      let bestIndex = -1;
-      let bestScore = -1;
-      for (let index = 0; index < chunks.length; index += 1) {
-        if (used[index]) continue;
-        const candidate = chunks[index];
-        const signature = signatures[index];
-        if (candidate === undefined || signature === undefined) continue;
-        const candidateChars = contentOf(candidate).length;
-        if (chars + candidateChars > maxChars) continue;
-        const score = coherenceScore(packEntities, signature.entities, packTokens, signature.tokens);
-        // Strictly greater: the lowest index wins every tie.
-        if (score > bestScore) {
-          bestScore = score;
-          bestIndex = index;
-        }
-      }
-      if (bestIndex === -1) break;
-      const chosen = chunks[bestIndex];
-      const signature = signatures[bestIndex];
-      if (chosen === undefined || signature === undefined) break;
-      used[bestIndex] = true;
-      pack.push(chosen);
-      chars += contentOf(chosen).length;
-      for (const entity of signature.entities) packEntities.add(entity);
-      for (const token of signature.tokens) packTokens.add(token);
-    }
-    packs.push(pack);
-  }
-  return packs;
-}
-
 /**
  * Wave 34 — deterministically ground a community summary.
  *
@@ -1570,25 +1428,6 @@ function sanitizeModelValidAt(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
   const at = Math.trunc(value);
   return at >= MIN_MODEL_VALID_AT && at <= MAX_MODEL_VALID_AT ? at : undefined;
-}
-
-/** Bound on a targeted (`sourceUris`) run; a CLI payload never fans out wider. */
-const MAX_SOURCE_URI_FILTERS = 200;
-
-/** Trims, dedupes and bounds the optional targeted-document filter. */
-function normalizeSourceUris(values: readonly string[] | undefined): readonly string[] | undefined {
-  if (!Array.isArray(values) || values.length === 0) return undefined;
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const value of values) {
-    if (typeof value !== "string") continue;
-    const trimmed = value.trim();
-    if (trimmed.length === 0 || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    out.push(trimmed);
-    if (out.length >= MAX_SOURCE_URI_FILTERS) break;
-  }
-  return out.length > 0 ? out : undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -1757,70 +1596,19 @@ function normalizeEntityKind(raw: unknown): EntityKind {
   return KIND_ALIASES[key] ?? "Concept";
 }
 
-function isGarbledContent(content: string): boolean {
-  const trimmed = content.trim();
-  if (trimmed.length < MIN_CHUNK_CHARS) return true;
-  let letters = 0;
-  for (const char of trimmed) if (/\p{L}/u.test(char)) letters += 1;
-  return letters / trimmed.length < MIN_LETTER_RATIO;
-}
-
 /**
- * Prose characters left once fenced code and markdown-table rows are removed.
+ * The stable document identity of one evidence chunk (`evidence://<id>`
+ * fallback).
  *
- * A pure table-separator block (`|---|---|`), a code-fence-only chunk or a
- * punctuation stub carries almost none; a document that merely *contains* a
- * table or a snippet keeps its prose lines and therefore its characters. The
- * check is intentionally conservative: only an obvious non-prose stub is
- * skipped, never real prose and never a benchmark document.
+ * Wave D2: built on `baseDocumentKey()` (the core SG²RAG rule), so
+ * `doc://report.md#chunk-0` and
+ * `doc://report.md#chunk-1` are *one* document — the same base-document rule the
+ * core SG²RAG pass uses. A same-document pack of addressable fragments therefore
+ * keeps its plain single-source header instead of masquerading as a
+ * cross-document pack.
  */
-function proseCharCount(content: string): number {
-  const withoutTables = content
-    .split(/\r?\n/u)
-    .filter((line) => {
-      const trimmed = line.trim();
-      if (trimmed.length === 0) return false;
-      // A markdown table row is either a separator (`|---|:--:|`) or a row that
-      // starts and ends with a pipe: pipes and dashes are structure, not prose.
-      if (/^\|?[\s:|-]+\|?$/u.test(trimmed)) return false;
-      if (/^\|.*\|$/u.test(trimmed)) return false;
-      return true;
-    })
-    .join("\n");
-  // Fence markers are structure; their *contents* still count, because a fenced
-  // code block often carries the only natural language in the chunk (docstrings,
-  // comments, log messages). Stripping whole fences used to throw a 266-char
-  // Python/TS chunk with real docstrings away as "low signal".
-  const withoutFenceMarkers = withoutTables.replace(/^[ \t]*```.*$/gmu, " ");
-  // Count letters inside word-like runs (runs of >= 2 letters): sentences,
-  // docstrings, comments and identifiers qualify; `{|}`, `=>`, `);`, `1.2.3`
-  // and separator tables do not.
-  let letters = 0;
-  for (const word of withoutFenceMarkers.match(/\p{L}{2,}/gu) ?? []) letters += word.length;
-  return letters;
-}
-
-/**
- * `skipped_low_signal` predicate: content the extractor would only burn tokens
- * on. It keeps the historic `isGarbledContent` gate (< 80 chars or < 30% letter
- * ratio) and adds obvious non-prose stubs — pure markdown separators, numeric
- * tables and symbol soup — that keep a high letter ratio but carry fewer than
- * {@link MIN_PROSE_CHARS} letters of word-like prose outside table rows and
- * fence markers.
- *
- * Fenced code is never dropped wholesale: a code chunk whose docstrings,
- * comments or identifiers spell real words clears the threshold and is
- * enriched, while a chunk of pure syntax (`{`, `}`, `=>`, `);`) does not.
- */
-function isLowSignalContent(content: string): boolean {
-  if (isGarbledContent(content)) return true;
-  return proseCharCount(content) < MIN_PROSE_CHARS;
-}
-
-/** The stable document identity of one evidence chunk (`evidence://<id>` fallback). */
 function evidenceDocKey(evidence: { id: string; sourceUri?: string | null }): string {
-  const uri = evidence.sourceUri;
-  return typeof uri === "string" && uri.length > 0 ? uri : `evidence://${evidence.id}`;
+  return documentKeyForEvidence(evidence);
 }
 
 /**
@@ -1909,6 +1697,13 @@ interface ExtractionBatch {
   evidence?: EvidenceRecord;
   /** Prompt text for this window (verbatim slice plus optional context header). */
   windowText?: string;
+  /**
+   * Wave D2 (`packWindowedDocs`): prompt texts of several windows of ONE
+   * long document, packed into a single call.
+   */
+  windowTexts?: string[];
+  /** Window index of every `chunks` slot (windowed packs only). */
+  windowIndexes?: number[];
   windowIndex?: number;
   totalWindows?: number;
   /**
@@ -2061,6 +1856,12 @@ export class GraphEnrichmentWorker {
   private readonly chunksPerCall: number;
   private readonly maxCrossDocChunks: number;
   private readonly maxBatchChars: number;
+  private readonly maxCrossDocPackChars: number;
+  private readonly longDocumentTriggerChars: number;
+  private readonly packWindowedDocs: boolean;
+  private readonly includeSourcePrefixes?: readonly string[];
+  private readonly excludeSourcePrefixes?: readonly string[];
+  private readonly verifyWrittenBeliefs: boolean;
   private readonly embedConcurrency: number;
   private readonly mode: "full" | "communities";
   private readonly retireAutoScaffolding: boolean;
@@ -2113,6 +1914,26 @@ export class GraphEnrichmentWorker {
     byId: new Map(),
     kinds: new Map(),
   };
+  /**
+   * Wave D2 — curated `E1..Ek` scaffold inputs + their surface index, built
+   * **once per run** instead of once per LLM call.
+   *
+   * Before this cache, `wireScaffoldFor()` rebuilt
+   * `buildSurfaceResolutionIndex()` over up to 2,000 entities + 5,000 aliases on
+   * every extraction call: 60k calls meant 60k rebuilds of the same pure index.
+   * The cached value is invalidated exactly when the curated universe it was
+   * built from changes — a Phase 1 coref refresh, or a Phase 2 merge/alias write
+   * — and is byte-identical to a fresh build otherwise.
+   */
+  private wireSurface?: {
+    epoch: number;
+    curated: WireScaffoldEntity[];
+    index?: SurfaceResolutionIndex;
+  };
+  /** Bumped on every curated-universe change; the cache key of `wireSurface`. */
+  private corefEpoch = 0;
+  /** Diagnostic receipt: curated surface indices this worker actually built. */
+  private surfaceIndexBuilds = 0;
   /** Wave 31: ontology active for this run (options first, then the scope). */
   private activeOntology?: ScopeOntology;
   /**
@@ -2121,6 +1942,9 @@ export class GraphEnrichmentWorker {
    * when `recomputeOnOntologyChange` is set.
    */
   private extractionPromptHashCache?: string;
+
+  /** Wave D2: ids of every belief this run wrote (claim, value-claim, community). */
+  private writtenBeliefIds = new Set<string>();
 
   constructor(options: GraphEnrichmentOptions) {
     if (!options || !options.engine) throw new Error("GraphEnrichmentWorker: engine is required");
@@ -2134,22 +1958,22 @@ export class GraphEnrichmentWorker {
     this.llm = options.llm;
     this.scopeId = options.scopeId;
     this.concurrency = clamp(options.concurrency, 1, 64, DEFAULT_CONCURRENCY);
-    this.chunksPerCall = clamp(
-      options.chunksPerCall,
-      1,
-      MAX_CHUNKS_PER_CALL,
-      DEFAULT_CHUNKS_PER_CALL,
-    );
-    this.maxCrossDocChunks = Math.min(
-      this.chunksPerCall,
-      clamp(
-        options.maxCrossDocChunks,
-        1,
-        MAX_CROSS_DOC_CHUNKS_CEILING,
-        DEFAULT_MAX_CROSS_DOC_CHUNKS,
-      ),
-    );
-    this.maxBatchChars = MAX_BATCH_CHARS;
+    // Wave D2: every packing budget resolves through the one planner so a real
+    // run and `planEnrichment()` can never drift.
+    const budgets = resolveBatchBudgets({
+      chunksPerCall: options.chunksPerCall,
+      maxCrossDocChunks: options.maxCrossDocChunks,
+      maxBatchChars: options.maxBatchChars,
+      maxCrossDocPackChars: options.maxCrossDocPackChars,
+      longDocumentTriggerChars: options.longDocumentTriggerChars,
+      packWindowedDocs: options.packWindowedDocs,
+    });
+    this.chunksPerCall = budgets.chunksPerCall;
+    this.maxCrossDocChunks = budgets.maxCrossDocChunks;
+    this.maxBatchChars = budgets.maxBatchChars;
+    this.maxCrossDocPackChars = budgets.maxCrossDocPackChars;
+    this.longDocumentTriggerChars = budgets.longDocumentTriggerChars;
+    this.packWindowedDocs = budgets.packWindowedDocs;
     // One unified Tier D: scaffolding is retired unless explicitly disabled.
     this.retireAutoScaffolding = options.retireAutoScaffolding !== false;
     this.embedConcurrency = clamp(
@@ -2164,6 +1988,9 @@ export class GraphEnrichmentWorker {
         ? Math.max(0, Math.trunc(options.maxChunks))
         : undefined;
     this.sourceUris = normalizeSourceUris(options.sourceUris);
+    this.includeSourcePrefixes = normalizeSourcePrefixes(options.includeSourcePrefixes);
+    this.excludeSourcePrefixes = normalizeSourcePrefixes(options.excludeSourcePrefixes);
+    this.verifyWrittenBeliefs = options.verifyWrittenBeliefs !== false;
     this.maxWindowChars = clamp(
       options.maxWindowChars,
       200,
@@ -2273,6 +2100,49 @@ export class GraphEnrichmentWorker {
     return this.signal?.aborted === true;
   }
 
+  /**
+   * Wave D2 — one curated surface index per run.
+   *
+   * The curated list and the index are rebuilt only when {@link corefEpoch}
+   * changed; otherwise the exact same pure index serves every extraction call.
+   */
+  private invalidateWireSurface(): void {
+    this.corefEpoch += 1;
+    this.wireSurface = undefined;
+  }
+
+  /** Diagnostic: curated surface indices this worker built (1 on a clean run). */
+  get surfaceIndexBuildCount(): number {
+    return this.surfaceIndexBuilds;
+  }
+
+  private wireSurfaceFor(): {
+    curated: WireScaffoldEntity[];
+    index?: SurfaceResolutionIndex;
+  } {
+    const cached = this.wireSurface;
+    if (cached !== undefined && cached.epoch === this.corefEpoch) return cached;
+    const curated: WireScaffoldEntity[] = this.corefScope.entities.map((entity) => ({
+      id: entity.id,
+      name: entity.name,
+      ...(this.corefScope.kinds.has(entity.id)
+        ? { kind: this.corefScope.kinds.get(entity.id) as string }
+        : {}),
+      ...(Array.isArray(entity.aliases) && entity.aliases.length > 0
+        ? { aliases: entity.aliases }
+        : {}),
+    }));
+    let index: SurfaceResolutionIndex | undefined;
+    try {
+      index = buildCuratedSurfaceIndex(curated, this.corefScope.aliases);
+    } catch {
+      index = undefined;
+    }
+    if (index !== undefined) this.surfaceIndexBuilds += 1;
+    this.wireSurface = { epoch: this.corefEpoch, curated, index };
+    return this.wireSurface;
+  }
+
   private async runPool<T>(
     items: readonly T[],
     handle: (item: T, index: number) => Promise<void>,
@@ -2297,6 +2167,7 @@ export class GraphEnrichmentWorker {
     this.windowRemaining = new Map();
     this.windowTotals = new Map();
     this.windowFailures = new Set();
+    this.writtenBeliefIds = new Set();
     this.activeOntology = this.resolveActiveOntology();
     this.extractionPromptHashCache = undefined;
     ensureGraphEnrichmentSchema(this.engine.db);
@@ -2333,6 +2204,13 @@ export class GraphEnrichmentWorker {
       if (this.cancelled()) return this.finish("cancelled");
     }
     await this.timedPhase("communities", () => this.communitiesPhase());
+    // Wave D2 — lightweight post-run integrity check over exactly the beliefs
+    // this run wrote. Zero sockets; a mismatch is reported, never thrown.
+    if (this.verifyWrittenBeliefs) {
+      await this.timedPhase("verify", async () => {
+        this.verifyBeliefPayloadHashes();
+      });
+    }
     return this.finish(this.cancelled() ? "cancelled" : "completed");
   }
 
@@ -2363,6 +2241,111 @@ export class GraphEnrichmentWorker {
   private finish(phase: GraphEnrichmentPhase): GraphEnrichmentResult {
     this.emit(phase);
     return { ...this.progress };
+  }
+
+  /**
+   * Wave D2 — one belief's canonical payload hash, recomputed exactly as
+   * `WriteGateway` does (`beliefPayloadHash` in `packages/core/src/engine.ts`).
+   *
+   * The stored `payload_hash` is the signature body of every belief, so any
+   * future drift (a merge that rewrites `derivedFrom`, a migrated row, a
+   * hand-edited database) is caught here at the end of the run that touched it.
+   */
+  private beliefPayloadHash(
+    row: {
+      scope_id: string;
+      kind: string;
+      claim_key: string;
+      content: string;
+      valid_at: number | null;
+      invalid_at: number | null;
+      builder_model: string | null;
+      builder_endpoint: string | null;
+    },
+    derivedFrom: readonly string[],
+  ): string {
+    return sha256Hex(
+      canonicalize({
+        scopeId: row.scope_id,
+        kind: row.kind,
+        claimKey: row.claim_key,
+        content: row.content,
+        derivedFrom: [...derivedFrom].sort(),
+        validAt: row.valid_at ?? null,
+        invalidAt: row.invalid_at ?? null,
+        builderModel: row.builder_model ?? null,
+        builderEndpoint: row.builder_endpoint ?? null,
+      }),
+    );
+  }
+
+  /**
+   * Wave D2 — verify the `payload_hash` of every belief **this run wrote**.
+   *
+   * Bounded: only the ids the run tracked are read (in `SQL_IN_CHUNK` slices),
+   * plus their derivations. Records `verifyOk` / `verifyFailures` on the
+   * progress payload and never throws — an integrity check must not fail a run.
+   */
+  private verifyBeliefPayloadHashes(): void {
+    const ids = [...this.writtenBeliefIds];
+    if (ids.length === 0) {
+      this.progress.verifyOk = true;
+      this.progress.verifyFailures = 0;
+      this.emit();
+      return;
+    }
+    let failures = 0;
+    try {
+      for (let start = 0; start < ids.length; start += SQL_IN_CHUNK) {
+        const slice = ids.slice(start, start + SQL_IN_CHUNK);
+        const placeholders = slice.map(() => "?").join(", ");
+        const rows = this.engine.db
+          .prepare(
+            `SELECT id, scope_id, kind, claim_key, content, valid_at, invalid_at,
+                    builder_model, builder_endpoint, payload_hash
+             FROM beliefs WHERE id IN (${placeholders})`,
+          )
+          .all<{
+            id: string;
+            scope_id: string;
+            kind: string;
+            claim_key: string;
+            content: string;
+            valid_at: number | null;
+            invalid_at: number | null;
+            builder_model: string | null;
+            builder_endpoint: string | null;
+            payload_hash: string;
+          }>(...slice);
+        const byId = new Map(rows.map((row) => [row.id, row]));
+        const parents = new Map<string, string[]>();
+        const derivations = this.engine.db
+          .prepare(
+            `SELECT child_id, parent_id FROM derivations WHERE child_id IN (${placeholders})`,
+          )
+          .all<{ child_id: string; parent_id: string }>(...slice);
+        for (const edge of derivations) {
+          const list = parents.get(edge.child_id);
+          if (list === undefined) parents.set(edge.child_id, [edge.parent_id]);
+          else list.push(edge.parent_id);
+        }
+        for (const id of slice) {
+          const row = byId.get(id);
+          if (row === undefined) {
+            failures += 1;
+            continue;
+          }
+          const expected = this.beliefPayloadHash(row, parents.get(id) ?? []);
+          if (expected !== row.payload_hash) failures += 1;
+        }
+      }
+    } catch {
+      // An unreadable belief table means "not verifiable", not "broken".
+      return;
+    }
+    this.progress.verifyOk = failures === 0;
+    this.progress.verifyFailures = failures;
+    this.emit();
   }
 
   /**
@@ -2476,6 +2459,20 @@ export class GraphEnrichmentWorker {
 
     for (const evidence of all) {
       if (targeted && !targeted.has(evidence.id)) continue;
+      /**
+       * Wave D2 — path-boundary include/exclude narrowing, the same matcher the
+       * CLI recall view uses. Exclude wins over include; a filtered document is
+       * not "skipped", it is simply out of this run's scope.
+       */
+      if (
+        !sourceFilterAllows(
+          evidence.sourceUri,
+          this.includeSourcePrefixes,
+          this.excludeSourcePrefixes,
+        )
+      ) {
+        continue;
+      }
       const content = evidence.content ?? "";
       if (evidence.status !== "active") {
         skipped += 1;
@@ -2612,17 +2609,19 @@ export class GraphEnrichmentWorker {
   }
 
   /**
-   * Plans extraction batches (Wave 34: coherent cross-document packing).
+   * Plans extraction batches — a thin adapter over the pure
+   * `planEnrichmentBatches()` planner (Wave D2), which groups by **base
+   * document** and mirrors the Wave 34 packing order exactly:
    *
-   * Three deterministic passes:
-   *
-   *  1. A document longer than {@link LONG_DOCUMENT_TRIGGER_CHARS} is split into
+   *  1. A document longer than `longDocumentTriggerChars` is split into
    *     overlapping windows and emits one single-window batch per window, so the
    *     tail of a 22k-char session is never truncated away and the windows run
-   *     in parallel across the pool. A windowed document never shares a call.
-   *  2. The short chunks of *one* document pack up to `chunksPerCall` (12 by
-   *     default) and `maxBatchChars` (14,000) exactly as before — a runbook's
-   *     twelve chunks are one call.
+   *     in parallel across the pool. A windowed document never shares a call
+   *     (unless the caller opts into `packWindowedDocs`, which packs that one
+   *     document's own windows and still never mixes documents).
+   *  2. The short chunks of *one* base document pack up to `chunksPerCall` (12 by
+   *     default) and `maxBatchChars` (14,000) — a runbook's twelve chunks are one
+   *     call, and so are six `#chunk-N` fragments of one file.
    *  3. Documents that contribute a single short chunk are clustered by
    *     {@link clusterCoherentChunks} (shared Auto-KG entities first) and packed
    *     up to `maxCrossDocChunks` (4 by default, 12 as the explicit ceiling) /
@@ -2637,90 +2636,122 @@ export class GraphEnrichmentWorker {
     batches: ExtractionBatch[];
     windowCounts: Map<string, number>;
   } {
-    const batches: ExtractionBatch[] = [];
-    const windowCounts = new Map<string, number>();
-    const shortByDocument = new Map<string, EvidenceRecord[]>();
-
-    for (const evidence of candidates) {
-      const sourceUri = evidence.sourceUri ?? null;
-      const key = sourceUri ?? `\u0000evidence:${evidence.id}`;
+    /**
+     * Wave D2 — the packing math lives in `planEnrichmentBatches()` (pure, shared
+     * with `planEnrichment()`), and it groups by **base document**: six chunks
+     * addressed as `doc://report.md#chunk-0..5` are one document and pack into
+     * one same-document call instead of six single-chunk documents.
+     */
+    const windows = new Map<string, ExtractionWindow[]>();
+    const planInput: PlanChunkInput[] = candidates.map((evidence) => {
       const content = evidence.content ?? "";
-      if (content.length > LONG_DOCUMENT_TRIGGER_CHARS) {
-        const windows = splitEvidenceIntoWindows(
+      const documentKey = evidenceDocKey(evidence);
+      if (content.length > this.longDocumentTriggerChars) {
+        const split = splitEvidenceIntoWindows(
+          { id: evidence.id, content, sourceUri: evidence.sourceUri ?? null },
           {
-            id: evidence.id,
-            content,
-            sourceUri,
+            maxWindowChars: this.maxWindowChars,
+            triggerChars: this.longDocumentTriggerChars,
           },
-          { maxWindowChars: this.maxWindowChars },
         );
-        windowCounts.set(evidence.id, windows.length);
-        for (const window of windows) {
+        windows.set(evidence.id, split);
+        return {
+          id: evidence.id,
+          documentKey,
+          chars: content.length,
+          content,
+          windowCount: split.length,
+          windowChars: split.map((window) => window.text.length),
+        };
+      }
+      return { id: evidence.id, documentKey, chars: content.length, content };
+    });
+
+    const plan = planEnrichmentBatches(planInput, {
+      chunksPerCall: this.chunksPerCall,
+      maxCrossDocChunks: this.maxCrossDocChunks,
+      maxBatchChars: this.maxBatchChars,
+      maxCrossDocPackChars: this.maxCrossDocPackChars,
+      longDocumentTriggerChars: this.longDocumentTriggerChars,
+      packWindowedDocs: this.packWindowedDocs,
+    });
+
+    const batches: ExtractionBatch[] = [];
+    for (const planned of plan.batches) {
+      const firstIndex = planned.chunkIndexes[0];
+      const first = firstIndex === undefined ? undefined : candidates[firstIndex];
+      if (first === undefined) continue;
+      if (planned.windowed) {
+        const windowIndexes: number[] = [];
+        const windowTexts: string[] = [];
+        const chunks: EvidenceRecord[] = [];
+        for (let slot = 0; slot < planned.chunkIndexes.length; slot += 1) {
+          const index = planned.chunkIndexes[slot];
+          const windowIndex = planned.windowIndexes?.[slot] ?? 0;
+          const evidence = index === undefined ? undefined : candidates[index];
+          if (evidence === undefined) continue;
+          const window = windows.get(evidence.id)?.[windowIndex];
+          if (window === undefined) continue;
+          chunks.push(evidence);
+          windowTexts.push(window.text);
+          windowIndexes.push(windowIndex);
+        }
+        if (windowTexts.length === 0) continue;
+        if (windowTexts.length === 1) {
+          const evidence = chunks[0] as EvidenceRecord;
+          const windowIndex = windowIndexes[0] ?? 0;
           batches.push({
-            key: `${key}\u0000window:${window.windowIndex}`,
-            sourceUri,
+            key: `${planned.documentKey}\u0000window:${windowIndex}`,
+            sourceUri: evidence.sourceUri ?? null,
             chunks: [evidence],
             evidence,
-            windowText: window.text,
-            windowIndex: window.windowIndex,
-            totalWindows: window.totalWindows,
+            windowText: windowTexts[0] as string,
+            windowIndex,
+            totalWindows: windows.get(evidence.id)?.length ?? 1,
           });
-        }
-        continue;
-      }
-      const list = shortByDocument.get(key);
-      if (list === undefined) shortByDocument.set(key, [evidence]);
-      else list.push(evidence);
-    }
-
-    const singleChunkDocuments: EvidenceRecord[] = [];
-    for (const [key, list] of shortByDocument) {
-      const first = list[0];
-      if (first === undefined) continue;
-      if (list.length === 1) {
-        singleChunkDocuments.push(first);
-        continue;
-      }
-      // Same-document packs keep the full budget: one chunk, then append while
-      // the pack stays inside `chunksPerCall` and `maxBatchChars`.
-      let current: ExtractionBatch | undefined;
-      let currentChars = 0;
-      for (const evidence of list) {
-        const content = evidence.content ?? "";
-        const fits =
-          current !== undefined &&
-          current.chunks.length < this.chunksPerCall &&
-          currentChars + content.length <= this.maxBatchChars;
-        if (fits && current !== undefined) {
-          current.chunks.push(evidence);
-          currentChars += content.length;
           continue;
         }
-        current = { key, sourceUri: evidence.sourceUri ?? null, chunks: [evidence] };
-        currentChars = content.length;
-        batches.push(current);
+        // Wave D2 (`packWindowedDocs`): several windows of ONE document share a
+        // call. The evidence repeats slot-wise so fence index ↔ window and fence
+        // index ↔ evidence stay aligned; another document is never mixed in.
+        const evidence = chunks[0] as EvidenceRecord;
+        const firstWindow = windowIndexes[0] ?? 0;
+        batches.push({
+          key: `${planned.documentKey}\u0000window-pack`,
+          sourceUri: evidence.sourceUri ?? null,
+          chunks: windowTexts.map(() => evidence),
+          evidence,
+          windowTexts,
+          windowIndexes,
+          windowIndex: firstWindow,
+          totalWindows: windows.get(evidence.id)?.length ?? windowTexts.length,
+        });
+        continue;
       }
-    }
-
-    const crossDocPacks = clusterCoherentChunks(singleChunkDocuments, {
-      maxPerPack: this.maxCrossDocChunks,
-      maxChars: MAX_CROSS_DOC_PACK_CHARS,
-    });
-    for (const pack of crossDocPacks) {
-      const first = pack[0];
-      if (first === undefined) continue;
+      const packChunks: EvidenceRecord[] = [];
+      for (const index of planned.chunkIndexes) {
+        const evidence = candidates[index];
+        if (evidence !== undefined) packChunks.push(evidence);
+      }
+      if (packChunks.length === 0) continue;
       batches.push({
-        key: evidenceDocKey(first),
+        key: planned.documentKey,
         sourceUri: first.sourceUri ?? null,
-        chunks: [...pack],
+        chunks: packChunks,
       });
     }
-    return { batches, windowCounts };
+    return { batches, windowCounts: plan.windowCounts };
   }
 
   /** True when this batch carries chunks from more than one document. */
   private isMultiDocumentBatch(batch: ExtractionBatch): boolean {
-    if (batch.windowText !== undefined || batch.chunks.length <= 1) return false;
+    if (
+      batch.windowText !== undefined ||
+      batch.windowTexts !== undefined ||
+      batch.chunks.length <= 1
+    ) {
+      return false;
+    }
     const keys = new Set(batch.chunks.map((chunk) => evidenceDocKey(chunk)));
     return keys.size > 1;
   }
@@ -2754,24 +2785,17 @@ export class GraphEnrichmentWorker {
     batch: ExtractionBatch,
     mentionIndex?: ReadonlyMap<number, readonly SubjectMention[]>,
   ): WireScaffold {
-    const curated = this.corefScope.entities.map((entity) => ({
-      id: entity.id,
-      name: entity.name,
-      ...(this.corefScope.kinds.has(entity.id)
-        ? { kind: this.corefScope.kinds.get(entity.id) as string }
-        : {}),
-      ...(Array.isArray(entity.aliases) && entity.aliases.length > 0
-        ? { aliases: entity.aliases }
-        : {}),
-    }));
+    const surface = this.wireSurfaceFor();
     return buildWireScaffold({
       scopeId: this.scopeId,
       chunks: prompts.map((text, index) => ({
         id: batch.chunks[index]?.id ?? `window:${index}`,
         content: text ?? "",
       })),
-      curated,
+      curated: surface.curated,
       aliases: this.corefScope.aliases,
+      // Wave D2: one curated surface index per run, never one per call.
+      ...(surface.index !== undefined ? { surfaceIndex: surface.index } : {}),
       // Wave 36: one mention pass per chunk serves the scaffold *and* the
       // coref preamble, instead of scanning every chunk twice per call.
       ...(mentionIndex !== undefined ? { mentionIndex } : {}),
@@ -2813,9 +2837,11 @@ export class GraphEnrichmentWorker {
 
   private async extractBatch(batch: ExtractionBatch): Promise<void> {
     const prompts =
-      batch.windowText !== undefined
-        ? [batch.windowText]
-        : batch.chunks.map((chunk) => chunk.content ?? "");
+      batch.windowTexts !== undefined
+        ? batch.windowTexts
+        : batch.windowText !== undefined
+          ? [batch.windowText]
+          : batch.chunks.map((chunk) => chunk.content ?? "");
     /**
      * Wave 40B — a cross-document pack has no same-document implication, so
      * empty/blanket provenance must be grounded against the text instead of
@@ -3786,6 +3812,9 @@ export class GraphEnrichmentWorker {
         // Index build is an optimisation: extraction still grounds linearly.
       }
     }
+    // Wave D2: a refreshed curated universe invalidates the cached wire
+    // scaffold surface index (one refresh per Phase 1 start, never per call).
+    this.invalidateWireSurface();
     return scope;
   }
 
@@ -4099,7 +4128,10 @@ export class GraphEnrichmentWorker {
     windowTotals.beliefs += totals.beliefs;
     this.windowTotals.set(evidence.id, windowTotals);
 
-    const remaining = (this.windowRemaining.get(evidence.id) ?? 1) - 1;
+    // Wave D2: a `packWindowedDocs` call carries several windows of one
+    // document, so it retires exactly that many credits in one step.
+    const windowsInBatch = Math.max(1, batch.windowIndexes?.length ?? 1);
+    const remaining = (this.windowRemaining.get(evidence.id) ?? 1) - windowsInBatch;
     if (remaining > 0) {
       this.windowRemaining.set(evidence.id, remaining);
       this.emit();
@@ -4143,7 +4175,7 @@ export class GraphEnrichmentWorker {
   private bisectFailedBatch(
     batch: ExtractionBatch,
   ): [ExtractionBatch, ExtractionBatch] | undefined {
-    if (batch.evidence !== undefined) return undefined;
+    if (batch.evidence !== undefined || batch.windowTexts !== undefined) return undefined;
     if (batch.chunks.length <= 1) return undefined;
     if (this.cancelled()) return undefined;
     const mid = Math.floor(batch.chunks.length / 2);
@@ -4180,7 +4212,8 @@ export class GraphEnrichmentWorker {
       return;
     }
     this.windowFailures.add(evidence.id);
-    const remaining = (this.windowRemaining.get(evidence.id) ?? 1) - 1;
+    const remaining =
+      (this.windowRemaining.get(evidence.id) ?? 1) - Math.max(1, batch.windowIndexes?.length ?? 1);
     if (remaining > 0) {
       this.windowRemaining.set(evidence.id, remaining);
       this.emit();
@@ -4323,6 +4356,8 @@ export class GraphEnrichmentWorker {
       const beliefIds = new Map<string, string>();
       for (const belief of result.beliefs) {
         beliefIds.set(`${belief.claimKey}\u0000${belief.content}`, belief.id);
+        // Wave D2: this belief is part of the run's post-run integrity check.
+        this.writtenBeliefIds.add(belief.id);
       }
       for (const draft of drafts) {
         this.writeClaimFacet(draft, beliefIds.get(draft.matchKey));
@@ -5625,6 +5660,9 @@ export class GraphEnrichmentWorker {
       // No synonym_edges table: nothing to clean.
     }
     db.prepare("DELETE FROM entities WHERE id = ?").run(duplicateId);
+    // Wave D2: the alias table and the curated universe just changed, so the
+    // cached wire scaffold surface index is stale for any later call.
+    this.invalidateWireSurface();
     return true;
   }
 
@@ -7833,6 +7871,7 @@ export class GraphEnrichmentWorker {
     };
     if (prior.length === 0) {
       const belief = await this.engine.assertBelief(base, this.signer);
+      this.writtenBeliefIds.add(belief.id);
       this.rememberCommunityBelief(claimKey, belief, false);
       return belief.id;
     }
@@ -7845,10 +7884,12 @@ export class GraphEnrichmentWorker {
         { ...base, operation: "supersede", validAt: latest + 1 },
         this.signer,
       );
+      this.writtenBeliefIds.add(belief.id);
       this.rememberCommunityBelief(claimKey, belief, true);
       return belief.id;
     } catch {
       const belief = await this.engine.assertBelief(base, this.signer);
+      this.writtenBeliefIds.add(belief.id);
       this.rememberCommunityBelief(claimKey, belief, false);
       return belief.id;
     }
