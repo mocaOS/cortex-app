@@ -6,6 +6,15 @@
  * `bigint`, `BLOB` → `bytea`, `0/1` → `boolean`, FTS5 → generated `tsvector`)
  * exactly as `docs/v2/11-HUB-SCALE-AND-RUST-CORE.md` §3.1 prescribes.
  *
+ * That parity is not only the doc 02 core tables: the additive Wave 27-38
+ * derived surfaces (`subject_mentions`, `semantic_gain_edges`, `evidence_links`,
+ * `claim_facets`, `traversal_traces`, `enrichment_state`, `entity_degrees`,
+ * `evidence_context`, `triple_vectors`, `entity_vectors`, `synonym_edges`,
+ * `import_checkpoints`) and the Wave 4/Wave 7 covering and partial belief
+ * indexes are part of the same 1:1 mapping, because a hub scope that cannot
+ * scrub them is not an erasure-complete hub (`hub.export_roundtrip`,
+ * `adapter.deletion_13`).
+ *
  * Every statement is idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so
  * `migrate()` may run on every boot. The only interpolated value is a
  * validated integer embedding dimension (`vector(dim)` cannot be bound as a
@@ -16,6 +25,28 @@ import { normalizeValueKey } from "@mocaos/cortex-core";
 
 /** Default embedding dimension for the canonical 384-d institutional store. */
 export const DEFAULT_EMBEDDING_DIM = 384;
+
+/**
+ * Additive Wave 27-38 derived tables the hub must create, scrub and export in
+ * lockstep with the embedded store. Enumerated once so `forget()` and the
+ * parity tests cannot drift from the DDL below.
+ */
+export const ADDITIVE_DERIVED_TABLES = [
+  "enrichment_state",
+  "evidence_context",
+  "entity_vectors",
+  "triple_vectors",
+  "synonym_edges",
+  "subject_mentions",
+  "semantic_gain_edges",
+  "evidence_links",
+  "claim_facets",
+  "traversal_traces",
+  "entity_degrees",
+  "import_checkpoints",
+] as const;
+
+export type AdditiveDerivedTable = (typeof ADDITIVE_DERIVED_TABLES)[number];
 
 /**
  * pgvector refuses HNSW indexes above 2,000 dimensions; dimensions above that
@@ -194,6 +225,25 @@ CREATE INDEX IF NOT EXISTS beliefs_scope_claim_idx ON beliefs(scope_id, claim_ke
 CREATE INDEX IF NOT EXISTS beliefs_scope_standing_idx ON beliefs(scope_id, standing);
 CREATE INDEX IF NOT EXISTS beliefs_scope_seq_idx ON beliefs(scope_id, seq);
 CREATE INDEX IF NOT EXISTS beliefs_scope_value_idx ON beliefs(scope_id, value_hash, claim_value_hash);
+-- Wave 4 (perf): the per-assertion idempotency and supersede lookups read the
+-- live rows of one claim key in seq order. The covering trailing seq keeps
+-- that ORDER BY an index scan instead of a per-claim sort.
+CREATE INDEX IF NOT EXISTS idx_beliefs_scope_claim_seq ON beliefs(scope_id, claim_key, seq);
+CREATE INDEX IF NOT EXISTS idx_beliefs_scope_normclaim_seq
+  ON beliefs(scope_id, normalized_claim, seq);
+-- Wave 7 (perf): partial indexes for contested-surface dispute discovery,
+-- mirroring the embedded SQLite predicates verbatim. strpos() is immutable,
+-- so Postgres accepts it in a partial-index predicate just as SQLite accepts
+-- instr(); the planner can therefore prove the predicate on every probe.
+CREATE INDEX IF NOT EXISTS idx_beliefs_scope_contested
+  ON beliefs(scope_id, belief_id)
+  WHERE standing = 'contested' AND expired_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_beliefs_scope_contradicts
+  ON beliefs(scope_id, belief_id)
+  WHERE metadata_json IS NOT NULL
+    AND strpos(metadata_json, 'contradictsBeliefIds') > 0
+    AND standing NOT IN ('retracted', 'superseded')
+    AND expired_at IS NULL;
 CREATE INDEX IF NOT EXISTS beliefs_tsv_gin ON beliefs USING gin (tsv);
 CREATE INDEX IF NOT EXISTS beliefs_tsv_live_gin
   ON beliefs USING gin (tsv) WHERE standing NOT IN ('retracted', 'superseded');
@@ -403,6 +453,242 @@ CREATE TABLE IF NOT EXISTS deletion_receipts (
 );
 CREATE INDEX IF NOT EXISTS deletion_receipts_subject_idx
   ON deletion_receipts(scope_id, subject, replica);
+
+-- ---------------------------------------------------------------------------
+-- Wave 27-38 additive tables.
+--
+-- These are derived, rebuildable rows (proposition layer, vector indices,
+-- provenance edges, traversal traces, degree cache, import checkpoints). They
+-- mirror the embedded SQLite schema column-for-column and keep the same
+-- physical guard: scope_id leads every index, so one database stays one
+-- tenant-safe scope predicate, and a forget transaction can scrub every
+-- derived row for one scope without a cross-tenant scan.
+-- ---------------------------------------------------------------------------
+
+-- Wave 33: status ('enriched' | 'skipped_low_signal') makes completion
+-- accounting honest; legacy rows default to enriched.
+CREATE TABLE IF NOT EXISTS enrichment_state (
+  evidence_id text PRIMARY KEY,
+  scope_id text NOT NULL,
+  content_hash text NOT NULL,
+  model_id text NOT NULL,
+  status text NOT NULL DEFAULT 'enriched',
+  entities_extracted integer NOT NULL DEFAULT 0,
+  relations_extracted integer NOT NULL DEFAULT 0,
+  beliefs_extracted integer NOT NULL DEFAULT 0,
+  enriched_at bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_enrichment_state_scope
+  ON enrichment_state(scope_id, enriched_at);
+CREATE INDEX IF NOT EXISTS idx_enrichment_state_status
+  ON enrichment_state(scope_id, status);
+
+-- Wave 27: per-chunk context window + its two-stage dense index.
+CREATE TABLE IF NOT EXISTS evidence_context (
+  evidence_id text PRIMARY KEY,
+  scope_id text NOT NULL,
+  context_text text NOT NULL,
+  model_id text NOT NULL,
+  embedder_id text,
+  dim integer,
+  -- binary/float are reserved words in Postgres, so the two blobs carry the
+  -- same physical names as vectors: same bytes, same semantics.
+  binary_bits bytea,
+  float_bits bytea,
+  updated_at bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_context_scope ON evidence_context(scope_id);
+-- Wave 4 (perf): stage 1 reads only (evidence_id, binary) across the
+-- scope/embedder/dim partition; this covering index answers it without
+-- touching the 8 KiB float blob in the row heap.
+CREATE INDEX IF NOT EXISTS idx_evidence_context_scan
+  ON evidence_context(scope_id, embedder_id, dim, evidence_id);
+
+CREATE TABLE IF NOT EXISTS entity_vectors (
+  entity_id text PRIMARY KEY,
+  scope_id text NOT NULL,
+  embedder_id text NOT NULL,
+  dim integer NOT NULL,
+  text_summary text NOT NULL,
+  binary_bits bytea NOT NULL,
+  float_bits bytea NOT NULL,
+  updated_at bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_entity_vectors_scope
+  ON entity_vectors(scope_id, embedder_id, dim);
+CREATE INDEX IF NOT EXISTS idx_entity_vectors_scan
+  ON entity_vectors(scope_id, embedder_id, dim, entity_id);
+
+-- source_evidence_ids_json is the provenance list a forget trims; it is
+-- stored as canonical text (never jsonb) so a survivor's bytes stay verifiable.
+CREATE TABLE IF NOT EXISTS triple_vectors (
+  relation_id text PRIMARY KEY,
+  scope_id text NOT NULL,
+  from_entity_id text NOT NULL,
+  to_entity_id text NOT NULL,
+  predicate text NOT NULL,
+  triple_text text NOT NULL,
+  source_evidence_ids_json text NOT NULL,
+  embedder_id text NOT NULL,
+  dim integer NOT NULL,
+  binary_bits bytea NOT NULL,
+  float_bits bytea NOT NULL,
+  updated_at bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_triple_vectors_scope
+  ON triple_vectors(scope_id, embedder_id, dim);
+
+CREATE TABLE IF NOT EXISTS synonym_edges (
+  scope_id text NOT NULL,
+  entity_a text NOT NULL,
+  entity_b text NOT NULL,
+  cosine real NOT NULL,
+  embedder_id text NOT NULL,
+  updated_at bigint NOT NULL,
+  PRIMARY KEY (scope_id, entity_a, entity_b)
+);
+CREATE INDEX IF NOT EXISTS idx_synonym_edges_a ON synonym_edges(scope_id, entity_a);
+CREATE INDEX IF NOT EXISTS idx_synonym_edges_b ON synonym_edges(scope_id, entity_b);
+-- Wave 5 (perf): the PPR synonym arms sort by (cosine DESC, endpoint ASC)
+-- after the endpoint seek, so the covering index carries the exact order.
+CREATE INDEX IF NOT EXISTS idx_synonym_edges_a_cos
+  ON synonym_edges(scope_id, entity_a, cosine DESC, entity_b ASC);
+CREATE INDEX IF NOT EXISTS idx_synonym_edges_b_cos
+  ON synonym_edges(scope_id, entity_b, cosine DESC, entity_a ASC);
+
+-- Wave 28: proposition layer. Evidence-keyed, therefore scrubbed by forget.
+CREATE TABLE IF NOT EXISTS subject_mentions (
+  id text PRIMARY KEY,
+  scope_id text NOT NULL,
+  evidence_id text NOT NULL,
+  sentence_index integer NOT NULL,
+  start_offset integer NOT NULL,
+  end_offset integer NOT NULL,
+  entity_id text NOT NULL,
+  surface text NOT NULL,
+  normalized_surface text NOT NULL,
+  mention_class text NOT NULL,
+  sentence_text text NOT NULL,
+  created_at bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subject_mentions_scope_entity
+  ON subject_mentions(scope_id, entity_id, mention_class);
+CREATE INDEX IF NOT EXISTS idx_subject_mentions_scope_evidence
+  ON subject_mentions(scope_id, evidence_id, sentence_index);
+-- Wave 5 (PPR perf): the deterministic mention order sits between the seek
+-- key and mention_class, so an ordered, class-filtered read is one index scan.
+CREATE INDEX IF NOT EXISTS idx_subject_mentions_entity_order_v2
+  ON subject_mentions(scope_id, entity_id, sentence_index, start_offset, id, mention_class);
+
+CREATE TABLE IF NOT EXISTS semantic_gain_edges (
+  scope_id text NOT NULL,
+  src_evidence_id text NOT NULL,
+  dst_evidence_id text NOT NULL,
+  gain real NOT NULL,
+  label_forward text NOT NULL,
+  label_backward text NOT NULL,
+  model_id text NOT NULL,
+  src_content_hash text NOT NULL,
+  dst_content_hash text NOT NULL,
+  integrity text NOT NULL DEFAULT 'verified_internal',
+  created_at bigint NOT NULL,
+  PRIMARY KEY (scope_id, src_evidence_id, dst_evidence_id)
+);
+CREATE INDEX IF NOT EXISTS idx_semantic_gain_src
+  ON semantic_gain_edges(scope_id, src_evidence_id);
+CREATE INDEX IF NOT EXISTS idx_semantic_gain_dst
+  ON semantic_gain_edges(scope_id, dst_evidence_id);
+CREATE INDEX IF NOT EXISTS idx_semantic_gain_src_gain
+  ON semantic_gain_edges(scope_id, src_evidence_id, gain DESC, dst_evidence_id ASC);
+CREATE INDEX IF NOT EXISTS idx_semantic_gain_dst_gain
+  ON semantic_gain_edges(scope_id, dst_evidence_id, gain DESC, src_evidence_id ASC);
+
+CREATE TABLE IF NOT EXISTS evidence_links (
+  id text PRIMARY KEY,
+  scope_id text NOT NULL,
+  src_evidence_id text NOT NULL,
+  dst_evidence_id text NOT NULL,
+  kind text NOT NULL,
+  relation_id text,
+  entity_id text,
+  predicate text,
+  sentence_offset integer,
+  confidence real NOT NULL,
+  integrity text NOT NULL DEFAULT 'verified_internal',
+  created_at bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_links_src
+  ON evidence_links(scope_id, src_evidence_id);
+CREATE INDEX IF NOT EXISTS idx_evidence_links_dst
+  ON evidence_links(scope_id, dst_evidence_id);
+CREATE INDEX IF NOT EXISTS idx_evidence_links_entity
+  ON evidence_links(scope_id, entity_id);
+
+CREATE TABLE IF NOT EXISTS claim_facets (
+  id text PRIMARY KEY,
+  scope_id text NOT NULL,
+  evidence_id text NOT NULL,
+  belief_id text,
+  subject_entity_id text NOT NULL,
+  claim_key text NOT NULL,
+  attribute text NOT NULL,
+  value_summary text,
+  supersedes_claim_id text,
+  content_hash text NOT NULL,
+  created_at bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_claim_facets_scope_subject
+  ON claim_facets(scope_id, subject_entity_id, claim_key);
+CREATE INDEX IF NOT EXISTS idx_claim_facets_scope_evidence
+  ON claim_facets(scope_id, evidence_id);
+
+-- beyond_reachability is the indexed column Wave 4 introduced so /health
+-- counts a reason code with an index seek instead of a LIKE over every trace;
+-- reason_codes_json stays the source of truth for the full list.
+CREATE TABLE IF NOT EXISTS traversal_traces (
+  id text PRIMARY KEY,
+  scope_id text NOT NULL,
+  query_hash text NOT NULL,
+  confidence real NOT NULL,
+  tau real NOT NULL,
+  policy_json text NOT NULL,
+  reason_codes_json text NOT NULL,
+  rounds integer NOT NULL DEFAULT 0,
+  llm_calls integer NOT NULL DEFAULT 0,
+  evidence_ids_json text NOT NULL,
+  beyond_reachability integer NOT NULL DEFAULT 0,
+  created_at bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_traversal_traces_scope_created
+  ON traversal_traces(scope_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_traversal_traces_beyond
+  ON traversal_traces(beyond_reachability);
+
+-- Wave 31: additive incidence-degree cache. The gateway is its only owner, so
+-- the hub stores it, never derives it a second way.
+CREATE TABLE IF NOT EXISTS entity_degrees (
+  scope_id text NOT NULL,
+  entity_id text NOT NULL,
+  degree integer NOT NULL DEFAULT 0,
+  PRIMARY KEY (scope_id, entity_id)
+);
+CREATE INDEX IF NOT EXISTS idx_entity_degrees_rank
+  ON entity_degrees(scope_id, degree DESC, entity_id);
+
+-- Resumable v1 import checkpoints (cortex/v1-import@1). Scope-first so a
+-- checkpoint probe never scans another tenant's import.
+CREATE TABLE IF NOT EXISTS import_checkpoints (
+  import_id text NOT NULL,
+  scope_id text NOT NULL,
+  phase text NOT NULL,
+  cursor bigint NOT NULL,
+  rows_done bigint NOT NULL,
+  completed boolean NOT NULL DEFAULT false,
+  updated_at bigint NOT NULL,
+  PRIMARY KEY (import_id, scope_id, phase)
+);
+CREATE INDEX IF NOT EXISTS import_checkpoints_scope_idx
+  ON import_checkpoints(scope_id, import_id, phase);
 
 -- Append-only enforcement (hub-policy@1). REVOKE grants for the application
 -- role are the primary control; the trigger is the backstop for every role.
