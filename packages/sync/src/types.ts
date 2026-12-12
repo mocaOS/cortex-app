@@ -209,6 +209,11 @@ export function coerceSyncBundle(value: unknown): SyncBundle {
   const num = (v: unknown, fallback: number): number =>
     typeof v === "number" && Number.isFinite(v) ? v : fallback;
   const rows = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+  // D1 signs the exact temporal boundary each belief was signed with; dropping
+  // it here invalidated every signed bundle whose exporter carried one.
+  const signedTemporalBoundaries = coerceSignedTemporalBoundaries(
+    record["signedTemporalBoundaries"],
+  );
   return {
     scopeId,
     sinceSeq: Math.max(0, Math.trunc(num(record["sinceSeq"], 0))),
@@ -221,8 +226,36 @@ export function coerceSyncBundle(value: unknown): SyncBundle {
     entityLinks: rows(record["entityLinks"]),
     relations: rows(record["relations"]),
     tombstones: rows(record["tombstones"]),
+    ...(signedTemporalBoundaries !== undefined ? { signedTemporalBoundaries } : {}),
     ...(signature ? { signature } : {}),
   } as SyncBundle;
+}
+
+/**
+ * Project the signed `signedTemporalBoundaries` list onto its documented shape.
+ *
+ * `undefined` when the exporter omitted the field (pre-D1 bundle); an array
+ * (possibly empty) is preserved exactly, because the exporter signed whichever
+ * form it sent. Malformed entries are dropped — the signature check then fails
+ * closed instead of importing an unauthenticated boundary.
+ */
+function coerceSignedTemporalBoundaries(
+  value: unknown,
+): Array<{ beliefId: string; invalidAt: number | null }> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: Array<{ beliefId: string; invalidAt: number | null }> = [];
+  for (const entry of value) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const beliefId = record["beliefId"];
+    if (typeof beliefId !== "string") continue;
+    const invalidAt = record["invalidAt"];
+    out.push({
+      beliefId,
+      invalidAt: typeof invalidAt === "number" && Number.isFinite(invalidAt) ? invalidAt : null,
+    });
+  }
+  return out;
 }
 
 /** Public-only descriptor for bundle-signing principals. */

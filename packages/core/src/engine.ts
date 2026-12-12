@@ -266,6 +266,7 @@ import {
   type ForgetBatchResult,
   type ArchiveEvidenceInput,
   type ArchiveEvidenceResult,
+  type ArchiveBySourceInput,
   type UnarchiveEvidenceInput,
   type UnarchiveEvidenceResult,
   type GraphInspectResult,
@@ -6952,6 +6953,7 @@ export class CortexEngine {
     const principal = this.requirePrincipal(signer);
     const { scopeId, ids } = this.archiveTargetIds(input, "active");
     const scope = this.requireScope(scopeId);
+    const reason = typeof input.reason === "string" ? input.reason.trim() : "";
     const result: ArchiveEvidenceResult = { scopeId: scope.id, archived: 0, evidenceIds: [], auditHash: "" };
     if (ids.length === 0) return result;
     this.evidencePlaintextCache.clear();
@@ -6962,14 +6964,21 @@ export class CortexEngine {
         this.writeGateway.setEvidenceArchived(evidenceId);
         this.writeGateway.deleteEvidenceFts(evidenceId);
         this.writeGateway.deleteVector(evidenceId);
+        const body = {
+          scopeId: scope.id,
+          evidenceId,
+          action: "archive",
+          ...(reason ? { reason } : {}),
+        };
         const entry = this.writeGateway.appendAudit(signer, {
           scopeId: scope.id,
           entryType: "evidence.archive",
           targetId: evidenceId,
-          payloadHash: sha256Hex(canonicalize({ scopeId: scope.id, evidenceId, action: "archive" })),
+          payloadHash: sha256Hex(canonicalize(body)),
           metadata: {
             sourcePrefix: input.sourcePrefix ?? null,
             archivedBy: principal.principalId,
+            ...(reason ? { reason } : {}),
           },
         });
         lastAudit = entry.entryHash;
@@ -6986,10 +6995,15 @@ export class CortexEngine {
     scopeId: string,
     sourcePrefix: string,
     signer: PrincipalKeypair,
-    options: { limit?: number } = {},
+    options: ArchiveBySourceInput = {},
   ): ArchiveEvidenceResult {
     return this.archiveEvidence(
-      { scopeId, sourcePrefix, ...(options.limit !== undefined ? { limit: options.limit } : {}) },
+      {
+        scopeId,
+        sourcePrefix,
+        ...(options.limit !== undefined ? { limit: options.limit } : {}),
+        ...(options.reason !== undefined ? { reason: options.reason } : {}),
+      },
       signer,
     );
   }

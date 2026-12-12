@@ -31,6 +31,7 @@ import {
   matchesSourcePrefix,
   parseSourceFilter,
   runStreamingV1Import,
+  sha256Hex,
   signPayload,
   type BeliefRecord,
   type EvidenceRecord,
@@ -973,6 +974,83 @@ describe("archived evidence is support-only and reversible", () => {
     );
     expect(auditTypeCount(f.engine, f.scopeId, "evidence.archive")).toBe(1);
     expect(auditTypeCount(f.engine, f.scopeId, "evidence.unarchive")).toBe(1);
+    expectChainVerifies(f.engine);
+  });
+
+  test("archiveEvidence records a trimmed reason in the signed audit provenance", async () => {
+    const f = setup("scope:wave-d:archive-reason");
+    const row = await record(f, "archivestation runbook v6 body", {
+      sourceUri: "archive://runbooks/v6.md",
+    });
+
+    const result = f.engine.archiveEvidence(
+      { scopeId: f.scopeId, evidenceId: row.id, reason: "  superseded runbook v7  " },
+      f.human,
+    );
+    expect(result.archived).toBe(1);
+    expect(evidenceStatus(f.engine, row.id)).toBe("archived");
+
+    const entry = f.engine.writeGateway.get<{
+      payload_hash: string;
+      metadata_json: string | null;
+    }>(
+      `SELECT payload_hash, metadata_json FROM audit_log
+       WHERE scope_id = ? AND entry_type = 'evidence.archive' AND target_id = ?`,
+      [f.scopeId, row.id],
+    );
+    const metadata = JSON.parse(entry?.metadata_json ?? "{}") as Record<string, unknown>;
+    // Trimmed, and part of the signed payload preimage — not just metadata.
+    expect(metadata.reason).toBe("superseded runbook v7");
+    expect(metadata.archivedBy).toBe(f.human.principalId);
+    expect(entry?.payload_hash).toBe(
+      sha256Hex(
+        canonicalize({
+          scopeId: f.scopeId,
+          evidenceId: row.id,
+          action: "archive",
+          reason: "superseded runbook v7",
+        }),
+      ),
+    );
+    // Without a reason the preimage stays byte-identical to the pre-D4 entry.
+    const other = await record(f, "archivestation runbook v5 body", {
+      sourceUri: "archive://runbooks/v5.md",
+    });
+    const untyped = f.engine.archiveEvidence(
+      { scopeId: f.scopeId, evidenceId: other.id },
+      f.human,
+    );
+    expect(untyped.archived).toBe(1);
+    const otherEntry = f.engine.writeGateway.get<{
+      payload_hash: string;
+      metadata_json: string | null;
+    }>(
+      `SELECT payload_hash, metadata_json FROM audit_log
+       WHERE scope_id = ? AND entry_type = 'evidence.archive' AND target_id = ?`,
+      [f.scopeId, other.id],
+    );
+    expect(
+      JSON.parse(otherEntry?.metadata_json ?? "{}") as Record<string, unknown>,
+    ).not.toHaveProperty("reason");
+    expect(otherEntry?.payload_hash).toBe(
+      sha256Hex(canonicalize({ scopeId: f.scopeId, evidenceId: other.id, action: "archive" })),
+    );
+    // The prefix wrapper forwards the reason through the same trim + preimage.
+    const ranged = await record(f, "archivestation ranged runbook", {
+      sourceUri: "archive://range/v1.md",
+    });
+    const prefixed = f.engine.archiveBySourcePrefix(f.scopeId, "archive://range/", f.human, {
+      reason: "  rotate runbooks  ",
+    });
+    expect(prefixed.archived).toBe(1);
+    const prefixedEntry = f.engine.writeGateway.get<{ metadata_json: string | null }>(
+      `SELECT metadata_json FROM audit_log
+       WHERE scope_id = ? AND entry_type = 'evidence.archive' AND target_id = ?`,
+      [f.scopeId, ranged.id],
+    );
+    expect(
+      (JSON.parse(prefixedEntry?.metadata_json ?? "{}") as Record<string, unknown>)["reason"],
+    ).toBe("rotate runbooks");
     expectChainVerifies(f.engine);
   });
 

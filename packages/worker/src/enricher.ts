@@ -1881,6 +1881,13 @@ interface IdempotentReplayProof {
    * attached edge that is not listed is unproved.
    */
   attachedParentIds?: Set<string>;
+  /**
+   * At least one replay predates D1's `attachedParentIds` binding. Only then
+   * were support edges inserted without the `attached_after_sign` marker, so
+   * only then may the signed subset be reconstructed (parity with D1's
+   * `idempotentAudits.get(id)?.hasLegacyReplay === true`).
+   */
+  hasLegacyReplay?: boolean;
 }
 
 /** One `beliefs` row as the post-run `payload_hash` verification reads it. */
@@ -2422,6 +2429,11 @@ export class GraphEnrichmentWorker {
               if (typeof parentId === "string") set.add(parentId);
             }
             if (set.size > 0) proof.attachedParentIds = set;
+          } else {
+            // Pre-migration replay: its support edges carry no
+            // `attached_after_sign` marker, so the legacy subset recovery is
+            // the only way to reconstruct the signed preimage.
+            proof.hasLegacyReplay = true;
           }
           out.set(row.target_id, proof);
         } catch {
@@ -2523,7 +2535,7 @@ export class GraphEnrichmentWorker {
              * re-asserts the belief. When an idempotent replay is on record,
              * recover the signed subset exactly like the pre-D1 path.
              */
-            if (!matched && proof !== undefined && signed.length >= 2) {
+            if (!matched && proof?.hasLegacyReplay === true && signed.length >= 2) {
               matched = this.signedDerivationCandidates(
                 signedEdges,
                 row.recorded_at,
