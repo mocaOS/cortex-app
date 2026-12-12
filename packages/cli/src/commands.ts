@@ -14,6 +14,7 @@ import { basename, join, relative, resolve, sep } from "node:path";
 
 import {
   ALL_SCOPES_WILDCARD,
+  ApiKeyStore,
   CortexEngine,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
@@ -51,10 +52,14 @@ import {
   ensureDataDir,
   loadOrCreateCuratorKeypair,
   loadOrCreateIdentity,
+  readIdentity,
   resolveDataDir,
   resolveDbPath,
   type CortexIdentity,
 } from "./identity.ts";
+import { assertSafeBind, bindAuthEnforced } from "./bind-guard.ts";
+import { proxyDaemonJson, resolveRunningDaemon, type DaemonTarget } from "./daemon-client.ts";
+import { clearDaemonLock, writeDaemonLock, type DaemonLock } from "./daemon-lock.ts";
 import {
   createModelsFromEnv,
   loadModelStackFromEnv,
@@ -66,6 +71,7 @@ import {
   createScopeFromPayload,
   createWatchFromPayload,
   forgetFromPayload,
+  forgetBySourceFromPayload,
   graphFromPayload,
   healthBody,
   listScopesFromPayload,
@@ -161,6 +167,8 @@ const BOOLEAN_FLAGS = new Set([
   "hard-forget",
   "all-scopes",
   "allow-default-embedder",
+  "local",
+  "insecure-bind",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -355,6 +363,26 @@ export function resolveUnitEnvFilePath(raw: string): string {
 }
 
 /**
+ * Expand the one specifier the default `EnvironmentFile=` uses (`%h` = home),
+ * so the bind guard can read the values the unit will actually boot with.
+ * Other specifiers are left verbatim (the file is then simply "not readable").
+ */
+function expandUnitEnvFileSpecifier(path: string): string {
+  if (path === "%h") return homedir();
+  if (path.startsWith("%h/")) return join(homedir(), path.slice(3));
+  return path;
+}
+
+/** Read an optional unit env file; missing/unreadable means "no values". */
+function readEnvFileVarsQuiet(path: string): Record<string, string> {
+  try {
+    return parseEnvFileContent(readFileSync(path, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+/**
  * Parse a systemd-style `KEY=VALUE` environment file.
  *
  * Accepted: blank lines, `#` comment lines, optional `export ` prefixes,
@@ -474,6 +502,14 @@ export function openCliContext(options: CliContextOptions = {}): CliContext {
     embedConcurrency: models.summary.capabilities.embeddings.concurrency,
   });
   engine.registerPrincipal(identity);
+  /**
+   * Safety belt against a second writer this CLI could not detect (a daemon
+   * from another data dir, a stale lock, a script): wait up to 30s for the
+   * journal instead of failing the command on a momentary `SQLITE_BUSY`.
+   * `cortex serve` is preferred (and auto-proxied); this only softens the
+   * direct-SQLite path.
+   */
+  engine.db.exec("PRAGMA busy_timeout = 30000");
   /**
    * A wildcard (`--scope "*"` / `CORTEX_SCOPE="*"`) is a *read* selector, not a
    * concrete write target: resolve the usual single-scope default instead of
@@ -688,6 +724,8 @@ Global options:
   --scope <id>                Concrete scope id (default scope:private or CORTEX_SCOPE)
   --principal <id>            Principal id used on first init
   --env-file <path>           Load KEY=VALUE operator env for this invocation only
+  --local                     Ignore a running daemon and open SQLite directly
+  --daemon <url>              Proxy record/recall/assert/forget to that daemon
   -h, --help                  Show this help
   -V, --version               Print the version
 
@@ -712,10 +750,11 @@ Assert options:
   --relation <from:predicate:to> (repeatable)
 
 Forget options:
-  --evidence <id> | --belief <id> | --value <text> --reason <text> --shred
+  --evidence <id> | --belief <id> | --value <text> | --source-prefix <uri>
+  --reason <text> --shred
 
 Serve options:
-  --port <n> --host <addr> --api-key <key>
+  --port <n> --host <addr> --api-key <key> --insecure-bind
   --curator-token <token> --curator-id <principal>   (off-agent approval)
   Defaults come from the existing daemon host/port env vars, then
   127.0.0.1:8787; explicit flags always win.
@@ -1260,14 +1299,10 @@ function applyMultiScopeView(response: RecallResponse, view: RecallView): JsonOb
   };
 }
 
-async function commandRecord(
-  args: ParsedInvocation,
-  ctx: CliContext,
-  stdin: JsonObject,
-): Promise<CommandOutcome> {
-  assertSingleScopeWrite(args, ctx.env);
+/** `cortex record` payload from flags/stdin — shared by the local and proxy paths. */
+function recordPayloadFrom(args: ParsedInvocation, stdin: JsonObject): JsonObject {
   const text = args.positionals.join(" ").trim() || flag(args, "content", "text");
-  const payload = payloadFromFlags(stdin, {
+  return payloadFromFlags(stdin, {
     content: text,
     scope: flag(args, "scope"),
     source_uri: flag(args, "source-uri"),
@@ -1278,14 +1313,62 @@ async function commandRecord(
     integrity: flag(args, "integrity"),
     metadata: jsonFlag(args, "metadata"),
   });
-  if (!stringField(payload, "content")) throw new UsageError("record requires <text>");
-  const body = await recordFromPayload(payload, httpContext(ctx));
+}
+
+/** `cortex record` output for one `/v1/record` (or in-process) body. */
+function recordOutcome(body: JsonObject, scopeLabel: string): CommandOutcome {
   const evidenceId = stringField(body, "evidenceId");
   const deduplicated = body["deduplicated"] === true;
   return {
     data: { command: "record", ...body },
-    text: `Recorded ${evidenceId} in ${ctx.scopeId}${deduplicated ? " (deduplicated)" : ""}`,
+    text: `Recorded ${evidenceId} in ${scopeLabel}${deduplicated ? " (deduplicated)" : ""}`,
   };
+}
+
+async function commandRecord(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  stdin: JsonObject,
+): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, ctx.env);
+  const payload = recordPayloadFrom(args, stdin);
+  if (!stringField(payload, "content")) throw new UsageError("record requires <text>");
+  const body = await recordFromPayload(payload, httpContext(ctx));
+  return recordOutcome(body, ctx.scopeId);
+}
+
+/** `cortex record` against the running daemon — never opens SQLite. */
+async function commandRecordOverDaemon(
+  args: ParsedInvocation,
+  target: DaemonTarget,
+  stdin: JsonObject,
+  env: Record<string, string | undefined>,
+): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, env);
+  const payload = recordPayloadFrom(args, stdin);
+  if (!stringField(payload, "content")) throw new UsageError("record requires <text>");
+  const body = await proxyDaemonJson(target, "POST", "/v1/record", payload);
+  return recordOutcome(body, stringField(body, "scopeId") || proxyScopeLabel(args, env, target));
+}
+
+/**
+ * Single-scope `cortex recall` output for one `/v1/recall` (or in-process)
+ * body. `scopeLabel` is the scope the LOCAL invocation resolved; the human
+ * "Nothing known" line names it exactly as before.
+ */
+function singleScopeRecallOutcome(body: JsonObject, scopeLabel: string): CommandOutcome {
+  const items = Array.isArray(body["items"]) ? (body["items"] as unknown[]) : [];
+  const stats = (body["stats"] ?? {}) as JsonObject;
+  const status = stringField(body, "status");
+  const text =
+    status === "nothing_known" || items.length === 0
+      ? `Nothing known in ${scopeLabel}.`
+      : `${stringField(body, "fencedContext")}\n(${items.length} items, ${String(
+          stats["returned"] ?? items.length,
+        )}/${String(stats["fusedCandidates"] ?? items.length)} candidates, ${String(
+          stats["elapsedMs"] ?? 0,
+        )}ms)`;
+  return { data: { command: "recall", ...body }, text };
 }
 
 async function commandRecall(
@@ -1307,9 +1390,24 @@ async function commandRecall(
       text: formatMultiScopeRecall(body),
     };
   }
-  const payload = payloadFromFlags(stdin, {
+  const payload = recallPayloadFrom(args, stdin, selection.scopeId);
+  const body = await recallFromPayload(payload, httpContext(ctx));
+  return singleScopeRecallOutcome(body, selection.scopeId);
+}
+
+/** Single-scope recall payload from flags/stdin. */
+function recallPayloadFrom(
+  args: ParsedInvocation,
+  stdin: JsonObject,
+  scope: string | undefined,
+): JsonObject {
+  const query =
+    args.positionals.join(" ").trim() ||
+    flag(args, "query", "q") ||
+    stringField(stdin, "query");
+  return payloadFromFlags(stdin, {
     query,
-    scope: selection.scopeId,
+    ...(scope !== undefined ? { scope } : {}),
     k: integerFlag(args, "k"),
     max_tokens: integerFlag(args, "max-tokens"),
     min_standing: flag(args, "min-standing"),
@@ -1318,19 +1416,136 @@ async function commandRecall(
     source_prefix: flag(args, "source-prefix"),
     include_history: bool(args, "include-history") ? true : undefined,
   });
-  const body = await recallFromPayload(payload, httpContext(ctx));
-  const items = Array.isArray(body["items"]) ? (body["items"] as unknown[]) : [];
-  const stats = (body["stats"] ?? {}) as JsonObject;
-  const status = stringField(body, "status");
-  const text =
-    status === "nothing_known" || items.length === 0
-      ? `Nothing known in ${selection.scopeId}.`
-      : `${stringField(body, "fencedContext")}\n(${items.length} items, ${String(
-          stats["returned"] ?? items.length,
-        )}/${String(stats["fusedCandidates"] ?? items.length)} candidates, ${String(
-          stats["elapsedMs"] ?? 0,
-        )}ms)`;
-  return { data: { command: "recall", ...body }, text };
+}
+
+/**
+ * R1 scope selection for the proxy path, without an engine.
+ *
+ * The local path resolves aliases (`private` ↔ `scope:private`) and existence
+ * against SQLite. The daemon runs the very same resolver, so the raw selector
+ * is forwarded and its answer is authoritative — no local open, no second
+ * writer. Conflict validation mirrors `recallScopeSelection` so the operator
+ * sees the same `invalid_request` before any request is made.
+ */
+function proxyRecallPayload(
+  args: ParsedInvocation,
+  stdin: JsonObject,
+  env: Record<string, string | undefined>,
+): { payload: JsonObject; multi: boolean } {
+  const rawScope = flag(args, "scope");
+  const rawScopes = flag(args, "scopes");
+  const wantsAll = bool(args, "all-scopes");
+  const scopeIsWildcard = rawScope !== undefined && rawScope.trim() === ALL_SCOPES_WILDCARD;
+
+  if (rawScope !== undefined && rawScope.trim().length === 0) {
+    throw new CortexError("invalid_request", "--scope must not be empty");
+  }
+  if (rawScope !== undefined && rawScopes !== undefined) {
+    throw new CortexError("invalid_request", "--scope cannot be combined with --scopes");
+  }
+  if (wantsAll && rawScopes !== undefined) {
+    throw new CortexError("invalid_request", "--all-scopes cannot be combined with --scopes");
+  }
+  if (wantsAll && rawScope !== undefined && !scopeIsWildcard) {
+    throw new CortexError(
+      "invalid_request",
+      "--all-scopes cannot be combined with a concrete --scope",
+    );
+  }
+
+  const query =
+    args.positionals.join(" ").trim() ||
+    flag(args, "query", "q") ||
+    stringField(stdin, "query");
+  const view = recallViewFrom(args, stdin, integerFlag(args, "k") ?? 8);
+
+  if (wantsAll || scopeIsWildcard) {
+    return {
+      multi: true,
+      payload: withMultiScopeViewFilters(
+        multiScopeRecallRequest(args, stdin, query, ALL_SCOPES_WILDCARD),
+        view,
+      ),
+    };
+  }
+  if (rawScopes !== undefined) {
+    const entries = rawScopes.split(",").map((entry) => entry.trim());
+    return {
+      multi: true,
+      payload: withMultiScopeViewFilters(
+        multiScopeRecallRequest(args, stdin, query, entries),
+        view,
+      ),
+    };
+  }
+  if (rawScope !== undefined) {
+    return { multi: false, payload: recallPayloadFrom(args, stdin, rawScope) };
+  }
+  const envScope = env.CORTEX_SCOPE?.trim();
+  if (envScope !== undefined && envScope.length > 0 && envScope !== ALL_SCOPES_WILDCARD) {
+    return { multi: false, payload: recallPayloadFrom(args, stdin, envScope) };
+  }
+  return {
+    multi: true,
+    payload: withMultiScopeViewFilters(
+      multiScopeRecallRequest(args, stdin, query, ALL_SCOPES_WILDCARD),
+      view,
+    ),
+  };
+}
+
+/**
+ * The daemon applies `includeEvidence` / `includeBeliefs` / `sourcePrefix`
+ * itself (same predicate the local view uses), so the proxy sends them instead
+ * of filtering a second time.
+ */
+function withMultiScopeViewFilters(payload: RecallRequest, view: RecallView): JsonObject {
+  const next = { ...payload } as JsonObject;
+  if (view.includeEvidence === false) next["include_evidence"] = false;
+  if (view.includeBeliefs === false) next["include_beliefs"] = false;
+  if (view.sourcePrefix.length > 0) next["source_prefix"] = view.sourcePrefix;
+  return next;
+}
+
+/** `cortex recall` against the running daemon — never opens SQLite. */
+async function commandRecallOverDaemon(
+  args: ParsedInvocation,
+  target: DaemonTarget,
+  stdin: JsonObject,
+  env: Record<string, string | undefined>,
+): Promise<CommandOutcome> {
+  const { payload, multi } = proxyRecallPayload(args, stdin, env);
+  const body = await proxyDaemonJson(target, "POST", "/v1/recall", payload);
+  if (multi) return multiScopeRecallOutcome(body);
+  const scopeLabel =
+    stringField(body, "scope") || proxyScopeLabel(args, env, target);
+  return singleScopeRecallOutcome(body, scopeLabel === ALL_SCOPES_WILDCARD ? "all scopes" : scopeLabel);
+}
+
+/**
+ * Multi-scope output for one proxied `/v1/recall` body.
+ *
+ * The fence is rebuilt from `items` with the same `fenceMultiScopeItems` the
+ * `--local` view uses, and the facets are recomputed from the same survivors,
+ * so `scope=`/`source=`/`standing=` annotations and the `Scopes:` line match
+ * the direct-SQLite path byte-for-byte — even when `"*"` resolves to exactly
+ * one scope (the daemon would otherwise fence with its own predicate).
+ */
+function multiScopeRecallOutcome(body: JsonObject): CommandOutcome {
+  const items = Array.isArray(body["items"]) ? (body["items"] as RecallItem[]) : [];
+  const normalized: JsonObject = {
+    ...body,
+    success: true,
+    scope: ALL_SCOPES_WILDCARD,
+    items,
+    fencedContext: fenceMultiScopeItems(items),
+    instruction: false,
+    scopeFacets: computeScopeFacets(items),
+  };
+  return {
+    data: { command: "recall", ...normalized },
+    text: formatMultiScopeRecall(normalized),
+  };
 }
 
 /** One human line per multi-scope hit, always naming the contributing scope. */
@@ -1391,12 +1606,8 @@ function formatMultiScopeRecall(body: JsonObject): string {
   return lines.join("\n");
 }
 
-async function commandAssert(
-  args: ParsedInvocation,
-  ctx: CliContext,
-  stdin: JsonObject,
-): Promise<CommandOutcome> {
-  assertSingleScopeWrite(args, ctx.env);
+/** `cortex assert` payload from flags/stdin — shared by the local and proxy paths. */
+function assertPayloadFrom(args: ParsedInvocation, stdin: JsonObject): JsonObject {
   const claimKey =
     flag(args, "claim-key", "claimKey") ||
     textFrom(stdin["claimKey"]) ||
@@ -1409,7 +1620,7 @@ async function commandAssert(
   if (!content) throw new UsageError("assert requires --content <text>");
   const derivedFrom = flagAll(args, "derived-from", "derivedFrom");
   const relations = flagAll(args, "relation").map(relationFlag);
-  const payload = payloadFromFlags(stdin, {
+  return payloadFromFlags(stdin, {
     claim_key: claimKey,
     content,
     scope: flag(args, "scope"),
@@ -1424,22 +1635,57 @@ async function commandAssert(
     builder_endpoint: flag(args, "builder-endpoint"),
     metadata: jsonFlag(args, "metadata"),
   });
-  const body = await assertFromPayload(payload, httpContext(ctx));
+}
+
+function assertOutcome(body: JsonObject, scopeLabel: string): CommandOutcome {
   return {
     data: { command: "assert", ...body },
     text: `Asserted ${stringField(body, "beliefId")} standing=${stringField(
       body,
       "standing",
-    )} in ${ctx.scopeId}`,
+    )} in ${scopeLabel}`,
   };
 }
 
-async function commandForget(
+async function commandAssert(
   args: ParsedInvocation,
   ctx: CliContext,
   stdin: JsonObject,
 ): Promise<CommandOutcome> {
   assertSingleScopeWrite(args, ctx.env);
+  const payload = assertPayloadFrom(args, stdin);
+  const body = await assertFromPayload(payload, httpContext(ctx));
+  return assertOutcome(body, ctx.scopeId);
+}
+
+/** `cortex assert` against the running daemon — never opens SQLite. */
+async function commandAssertOverDaemon(
+  args: ParsedInvocation,
+  target: DaemonTarget,
+  stdin: JsonObject,
+  env: Record<string, string | undefined>,
+): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, env);
+  const payload = assertPayloadFrom(args, stdin);
+  const body = await proxyDaemonJson(target, "POST", "/v1/assert", payload);
+  return assertOutcome(body, stringField(body, "scopeId") || proxyScopeLabel(args, env, target));
+}
+
+/**
+ * `cortex forget` payload from flags/stdin, plus which daemon route it targets.
+ *
+ * `--source-prefix` is the bulk form (`POST /v1/forget/by-source`); it needs a
+ * concrete scope because there is no single evidence/belief row to derive one
+ * from, so the invocation's own scope is filled in exactly like the
+ * target-less case.
+ */
+function forgetPayloadFrom(
+  args: ParsedInvocation,
+  stdin: JsonObject,
+  defaultScope: string | undefined,
+): { payload: JsonObject; bySource: boolean } {
+  const sourcePrefix = flag(args, "source-prefix")?.trim();
+  const bySource = sourcePrefix !== undefined && sourcePrefix.length > 0;
   const payload = payloadFromFlags(stdin, {
     evidence_id: flag(args, "evidence", "evidence-id"),
     belief_id: flag(args, "belief", "belief-id"),
@@ -1447,15 +1693,35 @@ async function commandForget(
     reason: flag(args, "reason"),
     scope: flag(args, "scope"),
     crypto_shred: bool(args, "shred") ? true : undefined,
+    ...(bySource ? { source_prefix: sourcePrefix } : {}),
   });
-  if (
-    payload["scope"] === undefined &&
-    payload["evidence_id"] === undefined &&
-    payload["belief_id"] === undefined
-  ) {
-    payload["scope"] = ctx.scopeId;
+  // Original semantics preserved: an evidence/belief id owns its own scope, a
+  // bare `--value` forget and the bulk `--source-prefix` form target this
+  // invocation's scope when no `--scope` was given.
+  const hasRowTarget =
+    payload["evidence_id"] !== undefined || payload["belief_id"] !== undefined;
+  if (!hasRowTarget || bySource) {
+    if (payload["scope"] === undefined && defaultScope !== undefined) {
+      payload["scope"] = defaultScope;
+    }
   }
-  const body = await forgetFromPayload(payload, httpContext(ctx));
+  return { payload, bySource };
+}
+
+function forgetOutcome(body: JsonObject, scopeLabel: string): CommandOutcome {
+  // `--source-prefix` (`POST /v1/forget/by-source`) answers with a different,
+  // also honest shape: how many rows matched and how many were retracted.
+  if (typeof body["sourcePrefix"] === "string" && Array.isArray(body["evidenceIds"])) {
+    const retracted = typeof body["retracted"] === "number" ? body["retracted"] : 0;
+    const matched = typeof body["matched"] === "number" ? body["matched"] : retracted;
+    const failed = typeof body["failed"] === "number" ? body["failed"] : 0;
+    return {
+      data: { command: "forget", ...body },
+      text:
+        `Forgot ${retracted} evidence under ${body["sourcePrefix"]} ` +
+        `(${matched} matched, ${failed} failed) in ${scopeLabel}`,
+    };
+  }
   const evidence = Array.isArray(body["retractedEvidenceIds"])
     ? (body["retractedEvidenceIds"] as unknown[]).length
     : 0;
@@ -1467,8 +1733,39 @@ async function commandForget(
     : 0;
   return {
     data: { command: "forget", ...body },
-    text: `Forgot ${evidence} evidence and ${beliefs} beliefs (${tombstones} tombstones) in ${ctx.scopeId}`,
+    text: `Forgot ${evidence} evidence and ${beliefs} beliefs (${tombstones} tombstones) in ${scopeLabel}`,
   };
+}
+
+async function commandForget(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  stdin: JsonObject,
+): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, ctx.env);
+  const { payload, bySource } = forgetPayloadFrom(args, stdin, ctx.scopeId);
+  const body = bySource
+    ? forgetBySourceFromPayload(payload, httpContext(ctx))
+    : await forgetFromPayload(payload, httpContext(ctx));
+  return forgetOutcome(body, ctx.scopeId);
+}
+
+/** `cortex forget` against the running daemon — never opens SQLite. */
+async function commandForgetOverDaemon(
+  args: ParsedInvocation,
+  target: DaemonTarget,
+  stdin: JsonObject,
+  env: Record<string, string | undefined>,
+): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, env);
+  const { payload, bySource } = forgetPayloadFrom(args, stdin, proxyScopeLabel(args, env, target));
+  const body = await proxyDaemonJson(
+    target,
+    "POST",
+    bySource ? "/v1/forget/by-source" : "/v1/forget",
+    payload,
+  );
+  return forgetOutcome(body, stringField(body, "scopeId") || proxyScopeLabel(args, env, target));
 }
 
 async function commandGraph(
@@ -2247,6 +2544,29 @@ async function commandShowcase(
   const port = integerFlag(args, "port") ?? 8787;
   const host = flag(args, "host") ?? "127.0.0.1";
   const apiKey = flag(args, "api-key", "apiKey") ?? env.CORTEX_API_KEY;
+  /**
+   * `cortex showcase` runs a real HTTP daemon too, so it must not silently bind
+   * a non-loopback address keyless: same guard, same `--insecure-bind` opt-in.
+   */
+  const bindSafety = (() => {
+    try {
+      return assertSafeBind({
+        host,
+        authEnforced: bindAuthEnforced({
+          ...(apiKey ? { apiKey } : {}),
+          env,
+          keyStore: new ApiKeyStore(ctx.engine.db),
+        }),
+        ...(bool(args, "insecure-bind") ? { insecureBind: true } : {}),
+      });
+    } catch (error) {
+      ctx.close();
+      throw error;
+    }
+  })();
+  if (bindSafety.warning !== undefined) {
+    io.stderr?.(`cortex: warning: ${bindSafety.warning}\n`);
+  }
   const server = createCortexHttpServer(ctx.engine, ctx.identity, {
     ...(apiKey ? { apiKey } : {}),
     curatorToken,
@@ -2959,6 +3279,77 @@ function contextOptionsFromArgs(
   };
 }
 
+/** Commands that a running daemon can execute with identical output. */
+const DAEMON_PROXY_COMMANDS = new Set(["record", "recall", "assert", "forget"]);
+
+/**
+ * Human scope label for the proxy path's `… in <scope>` lines.
+ *
+ * The local path renders the scope `openCliContext` resolved; without opening
+ * SQLite the closest honest label is the operator's explicit selector (alias
+ * normalized like `resolveScopeId`: `private` → `scope:private`), then
+ * `CORTEX_SCOPE`, then the daemon's own default scope from `/health`.
+ */
+function proxyScopeLabel(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+  target: DaemonTarget,
+): string {
+  const normalize = (value: string): string =>
+    value.includes(":") ? value : `scope:${value}`;
+  const explicit = flag(args, "scope")?.trim();
+  if (explicit !== undefined && explicit.length > 0 && explicit !== ALL_SCOPES_WILDCARD) {
+    return normalize(explicit);
+  }
+  const fromEnv = env.CORTEX_SCOPE?.trim();
+  if (fromEnv !== undefined && fromEnv.length > 0 && fromEnv !== ALL_SCOPES_WILDCARD) {
+    return normalize(fromEnv);
+  }
+  const daemonScope =
+    typeof target.health.scope === "string" ? target.health.scope.trim() : "";
+  return daemonScope.length > 0 ? daemonScope : DEFAULT_PRIVATE_SCOPE_ID;
+}
+
+/**
+ * Resolve the daemon this invocation should proxy to, or `undefined` for the
+ * ordinary direct-SQLite path.
+ *
+ * `--local` skips the probe entirely. Otherwise the lock under the invocation's
+ * data dir is preferred; an explicit `--daemon <url>` is probed directly and is
+ * trusted to name its own store/principal (the operator asked for it).
+ */
+async function resolveProxyTarget(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+): Promise<DaemonTarget | undefined> {
+  if (bool(args, "local")) return undefined;
+  const dataDir = resolveDataDir(flag(args, "dir", "data-dir"), env);
+  const dbPath = resolveDbPath(dataDir, flag(args, "db"), env);
+  const apiKey = flag(args, "api-key", "apiKey") ?? env.CORTEX_API_KEY;
+  const daemonUrl = flag(args, "daemon");
+  if (daemonUrl !== undefined) {
+    return resolveRunningDaemon({
+      dataDir,
+      env,
+      ...(apiKey ? { apiKey } : {}),
+      daemonUrl,
+    });
+  }
+  let expectedPrincipalId: string | undefined;
+  try {
+    expectedPrincipalId = readIdentity(dataDir)?.principalId;
+  } catch {
+    /* a corrupt identity is reported by the local open path, not the probe */
+  }
+  return resolveRunningDaemon({
+    dataDir,
+    env,
+    expectedDbPath: dbPath,
+    ...(apiKey ? { apiKey } : {}),
+    ...(expectedPrincipalId !== undefined ? { expectedPrincipalId } : {}),
+  });
+}
+
 function redactIdentity(identity: CortexIdentity): JsonObject {
   return {
     principalId: identity.principalId,
@@ -3013,6 +3404,33 @@ async function commandServe(
   const port = binding.port;
   const host = binding.host;
   const apiKey = flag(args, "api-key", "apiKey") ?? env.CORTEX_API_KEY;
+  /**
+   * Non-loopback bind safety: before a single socket exists, refuse to expose
+   * the store on `0.0.0.0`/`::`/a LAN address unless the daemon enforces auth
+   * (legacy key, or the require-API-key mode with an active scoped key) or the
+   * operator explicitly accepts the exposure with `--insecure-bind`.
+   */
+  const bindSafety = (() => {
+    try {
+      return assertSafeBind({
+        host,
+        authEnforced: bindAuthEnforced({
+          ...(apiKey ? { apiKey } : {}),
+          env,
+          keyStore: new ApiKeyStore(ctx.engine.db),
+        }),
+        ...(bool(args, "insecure-bind") ? { insecureBind: true } : {}),
+      });
+    } catch (error) {
+      // Refused before listening: release the store so the CLI process (and a
+      // test runner) is not left holding an open SQLite handle.
+      ctx.close();
+      throw error;
+    }
+  })();
+  if (bindSafety.warning !== undefined) {
+    io.stderr?.(`cortex: warning: ${bindSafety.warning}\n`);
+  }
   // Off-agent human governance: a separate curator keypair + separate token.
   // The agent X-API-Key is never accepted on POST /v1/approve.
   const curatorId = flag(args, "curator-id") ?? env.CORTEX_CURATOR_ID ?? "human:curator";
@@ -3070,6 +3488,7 @@ async function commandServe(
     principalId: ctx.identity.principalId,
     curatorId: curator.principalId,
     curatorTokenRequired: Boolean(curatorToken),
+    bindLevel: bindSafety.level,
     models: ctx.models.summary,
     health: healthBody(
       httpContext(ctx, {
@@ -3078,6 +3497,34 @@ async function commandServe(
         defaultRerank: Boolean(models.reranker),
       }),
     ),
+  };
+  /**
+   * Publish `daemon.json` only once the socket is actually up: the port in it
+   * is the bound one (`server.address().port`), so a `--port 0` daemon still
+   * advertises the real address every CLI will probe.
+   */
+  const daemonLock: DaemonLock = {
+    pid: process.pid,
+    host: info.host,
+    port: info.port,
+    dbPath: ctx.dbPath,
+    principalId: ctx.identity.principalId,
+    version: CORTEX_VERSION,
+    startedAt: Date.now(),
+  };
+  try {
+    writeDaemonLock(ctx.dataDir, daemonLock);
+  } catch (error) {
+    // A lock this process cannot write only disables auto-proxy; the daemon
+    // itself must still run.
+    io.stderr?.(
+      `cortex: warning: could not write ${ctx.dataDir}/daemon.json ` +
+        `(${(error as Error).message}); local commands will open SQLite directly\n`,
+    );
+  }
+  /** PID-checked: a successor that already wrote its own lock is never clobbered. */
+  const releaseDaemonLock = (): void => {
+    clearDaemonLock(ctx.dataDir, daemonLock.pid);
   };
   io.stdout?.(
     wantsJson
@@ -3089,6 +3536,7 @@ async function commandServe(
       process.off("SIGINT", shutdown);
       process.off("SIGTERM", shutdown);
       void server.close().finally(() => {
+        releaseDaemonLock();
         ctx.close();
         resolvePromise();
       });
@@ -3096,6 +3544,7 @@ async function commandServe(
     process.once("SIGINT", shutdown);
     process.once("SIGTERM", shutdown);
   });
+  releaseDaemonLock();
   return { data: { ...body }, text: "", silent: true };
 }
 
@@ -3159,6 +3608,26 @@ async function commandService(
   };
 
   if (action === "install") {
+    /**
+     * The unit's own environment is what the daemon boots with: `--env-file`
+     * (or the default `~/.config/cortex/cortex.env`) for systemd, and the same
+     * file loaded into the LaunchAgent. An auth env var there (or an auth flag
+     * on this invocation) is what makes a non-loopback bind safe; otherwise the
+     * guard fails closed exactly like `cortex serve` would on boot.
+     */
+    const unitEnvFile = launchd
+      ? resolveLaunchdEnvFilePath(envFileFlag)
+      : expandUnitEnvFileSpecifier(envFilePath ?? DEFAULT_ENV_FILE);
+    const apiKeyFlag = flag(args, "api-key", "apiKey");
+    const bindSafety = assertSafeBind({
+      host: binding.host,
+      authEnforced: bindAuthEnforced({
+        ...(apiKeyFlag !== undefined ? { apiKey: apiKeyFlag } : {}),
+        env,
+        envFileVars: readEnvFileVarsQuiet(unitEnvFile),
+      }),
+      ...(bool(args, "insecure-bind") ? { insecureBind: true } : {}),
+    });
     const result: ServiceInstallResult = await installUserService({
       runtimePath: process.execPath,
       cliEntrypoint: defaultCliEntrypoint(),
@@ -3168,6 +3637,7 @@ async function commandService(
       ...(envFilePath !== undefined ? { envFilePath } : {}),
       ...manage,
     });
+    if (bindSafety.warning !== undefined) result.warnings.push(bindSafety.warning);
     // `launchctl` has no optional EnvironmentFile=: the values are loaded into
     // the plist at install time. Dry-run/JSON print `result.unit`, whose env
     // values are `[REDACTED]`; the real ones live only in the 0600 plist.
@@ -3350,6 +3820,22 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
   let ctx: CliContext | undefined;
   try {
     const contextOptions = contextOptionsFromArgs(args, env);
+    /**
+     * One probe per invocation, only for the four operations a daemon can
+     * execute identically. A live matching daemon means the CLI proxies over
+     * HTTP and never opens SQLite (a second writer is the `SQLITE_BUSY`
+     * footgun); no daemon (or `--local`) keeps the existing local path.
+     */
+    let daemonProbed = false;
+    let daemonTarget: DaemonTarget | undefined;
+    const proxyTarget = async (): Promise<DaemonTarget | undefined> => {
+      if (!DAEMON_PROXY_COMMANDS.has(args.command)) return undefined;
+      if (!daemonProbed) {
+        daemonProbed = true;
+        daemonTarget = await resolveProxyTarget(args, env);
+      }
+      return daemonTarget;
+    };
     switch (args.command) {
       case "init":
         return output(await commandInit(args, env));
@@ -3358,18 +3844,26 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       case "service":
         return output(await commandService(args, env));
       case "record": {
+        const target = await proxyTarget();
+        if (target) return output(await commandRecordOverDaemon(args, target, stdin, env));
         ctx = openCliContext(contextOptions);
         return output(await commandRecord(args, ctx, stdin));
       }
       case "recall": {
+        const target = await proxyTarget();
+        if (target) return output(await commandRecallOverDaemon(args, target, stdin, env));
         ctx = openCliContext(contextOptions);
         return output(await commandRecall(args, ctx, stdin));
       }
       case "assert": {
+        const target = await proxyTarget();
+        if (target) return output(await commandAssertOverDaemon(args, target, stdin, env));
         ctx = openCliContext(contextOptions);
         return output(await commandAssert(args, ctx, stdin));
       }
       case "forget": {
+        const target = await proxyTarget();
+        if (target) return output(await commandForgetOverDaemon(args, target, stdin, env));
         ctx = openCliContext(contextOptions);
         return output(await commandForget(args, ctx, stdin));
       }
