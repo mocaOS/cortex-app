@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::crypto::sha256_hex_str;
-use crate::engine::{BeliefInput, Engine, EvidenceInput};
+use crate::engine::{BeliefInput, Engine, EvidenceInput, RecallOptions};
 use crate::error::{CortexError, ReasonCode, Result};
 use crate::model::{ScopeRecord, Standing};
 
@@ -59,15 +59,18 @@ pub fn tool_catalog() -> Vec<ToolDescriptor> {
         ToolDescriptor {
             name: "cortex_recall",
             description:
-                "Evidence-first hybrid recall. Returns ranked hits with a fenced text rendering.",
+                "Evidence-first hybrid recall (FTS + claim-key + dense + PPR + recency, RRF-fused). Returns ranked hits with a fenced text rendering.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "scope_id": {"type": "string"},
+                    "scope_id": {"type": "string", "description": "Concrete scope id or \"*\" for all scopes"},
+                    "scope_ids": {"type": ["array", "string"], "items": {"type": "string"}, "description": "Explicit scope list or \"*\""},
                     "query": {"type": "string"},
-                    "k": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8}
+                    "k": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8},
+                    "as_of_valid": {"type": "integer", "description": "Validity clock (what was true)"},
+                    "as_of_recorded": {"type": "integer", "description": "Knowledge clock (what had been recorded)"}
                 },
-                "required": ["scope_id", "query"],
+                "required": ["query"],
                 "additionalProperties": false
             }),
         },
@@ -122,14 +125,21 @@ pub fn tool_catalog() -> Vec<ToolDescriptor> {
         },
         ToolDescriptor {
             name: "cortex_graph",
-            description: "Graph read: stats, neighbourhood or why-trace.",
+            description:
+                "Graph read: stats/entity (single or multi-scope), why lineage, neighborhood, contested groups, or audit-chain verification.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "scope_id": {"type": "string"},
-                    "mode": {"type": "string", "enum": ["stats", "neighborhood", "why"], "default": "stats"}
+                    "scope_id": {"type": "string", "description": "Concrete scope id or \"*\" (stats/entity only)"},
+                    "scope_ids": {"type": ["array", "string"], "items": {"type": "string"}, "description": "Explicit scope list or \"*\" (stats/entity only)"},
+                    "mode": {"type": "string", "enum": ["stats", "entity", "why", "neighborhood", "contested", "audit"], "default": "stats"},
+                    "belief_id": {"type": "string"},
+                    "entity": {"type": "string"},
+                    "name": {"type": "string"},
+                    "radius": {"type": "integer", "minimum": 1, "maximum": 2, "default": 1},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50}
                 },
-                "required": ["scope_id"],
+                "required": [],
                 "additionalProperties": false
             }),
         },
@@ -431,12 +441,22 @@ impl McpServer {
     // ---- the eight verbs -------------------------------------------------
 
     fn recall(&self, args: &Value) -> Result<Value> {
-        let scope_id = required_str(args, "scope_id")?.to_string();
         let query = required_str(args, "query")?.to_string();
         let k = args.get("k").and_then(Value::as_u64).unwrap_or(8) as usize;
+        let singular = scope_singular(args)?;
+        let plural = scope_plural(args)?;
+        let as_of_valid = args
+            .get("as_of_valid")
+            .or_else(|| args.get("asOfValid"))
+            .and_then(Value::as_i64);
+        let as_of_recorded = args
+            .get("as_of_recorded")
+            .or_else(|| args.get("asOfRecorded"))
+            .and_then(Value::as_i64);
         self.with_gateway(|engine| {
-            engine.require_scope(&scope_id)?;
-            let response = engine.recall(&scope_id, &query, k)?;
+            let scopes = engine.resolve_scopes(singular.as_deref(), plural.as_deref())?;
+            let options = RecallOptions::new(k).with_as_of(as_of_valid, as_of_recorded);
+            let response = engine.recall_scopes(&scopes, &query, &options)?;
             let hits: Vec<Value> = response
                 .items
                 .iter()
@@ -444,24 +464,41 @@ impl McpServer {
                     json!({
                         "itemType": item["type"],
                         "itemId": item["id"],
+                        "scopeId": item["scopeId"],
                         "score": item["score"],
                         "content": item["content"],
                         "standing": item["standing"],
+                        "integrity": item["integrity"],
+                        "historical": item["historical"],
+                        "instruction": false,
                     })
                 })
                 .collect();
+            let facets: Vec<Value> = response
+                .scope_facets
+                .iter()
+                .map(|facet| facet.to_value())
+                .collect();
             Ok(json!({
                 "hits": hits,
+                "items": response.items,
                 "fencedContext": response.fenced_context,
+                "fenced_context": response.fenced_context,
                 "status": response.status,
                 "instruction": false,
-                "stats": {"arms": {"lexical": {"scanned": response.items.len()}}, "k": k},
+                "abstentionReason": response.abstention_reason,
+                "abstention_reason": response.abstention_reason,
+                "scopesQueried": response.scopes_queried,
+                "scopes_queried": response.scopes_queried,
+                "scopeFacets": facets,
+                "scope_facets": facets,
+                "stats": response.stats,
             }))
         })
     }
 
     fn record(&self, args: &Value) -> Result<Value> {
-        let scope_id = required_str(args, "scope_id")?.to_string();
+        let scope_id = write_scope(args)?;
         let content = required_str(args, "content")?.to_string();
         let source_class = args
             .get("source_class")
@@ -489,7 +526,7 @@ impl McpServer {
     }
 
     fn assert_belief(&self, args: &Value) -> Result<Value> {
-        let scope_id = required_str(args, "scope_id")?.to_string();
+        let scope_id = write_scope(args)?;
         let claim_key = required_str(args, "claim_key")?.to_string();
         let content = required_str(args, "content")?.to_string();
         let kind = args
@@ -538,7 +575,7 @@ impl McpServer {
     }
 
     fn forget(&self, args: &Value) -> Result<Value> {
-        let scope_id = required_str(args, "scope_id")?.to_string();
+        let scope_id = write_scope(args)?;
         let target_id = args
             .get("target_id")
             .and_then(Value::as_str)
@@ -590,25 +627,70 @@ impl McpServer {
     }
 
     fn graph(&self, args: &Value) -> Result<Value> {
-        let scope_id = required_str(args, "scope_id")?.to_string();
         let mode = args
             .get("mode")
             .and_then(Value::as_str)
             .unwrap_or("stats")
             .to_string();
+        let singular = scope_singular(args)?;
+        let plural = scope_plural(args)?;
         let belief_id = args
             .get("belief_id")
             .or_else(|| args.get("beliefId"))
+            .or_else(|| args.get("why"))
             .and_then(Value::as_str)
             .map(str::to_string);
+        let entity = args
+            .get("entity")
+            .or_else(|| args.get("entity_id"))
+            .or_else(|| args.get("entityId"))
+            .or_else(|| args.get("entity_name"))
+            .or_else(|| args.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let radius = args.get("radius").and_then(Value::as_u64).unwrap_or(1) as usize;
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
         self.with_gateway(|engine| match mode.as_str() {
             "stats" => {
-                let stats = engine.gateway().scope_stats(&scope_id)?;
-                Ok(json!({"mode": "stats", "scopeId": scope_id, "stats": stats}))
+                let scopes = engine.resolve_scopes(singular.as_deref(), plural.as_deref())?;
+                engine.graph_stats_multi(&scopes)
             }
-            "why" | "neighborhood" => {
-                let inspect = engine.graph_inspect(&scope_id, belief_id.as_deref())?;
-                Ok(json!({"mode": mode, "scopeId": scope_id, "graph": inspect}))
+            "entity" => {
+                let scopes = engine.resolve_scopes(singular.as_deref(), plural.as_deref())?;
+                let query = entity
+                    .or_else(|| {
+                        args.get("query")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                engine.graph_entity_multi(&scopes, &query, limit)
+            }
+            "why" => {
+                let scope_id = strict_single_scope(engine, singular.as_deref(), plural.as_deref())?;
+                let belief_id = belief_id.ok_or_else(|| {
+                    CortexError::reason(
+                        ReasonCode::InvalidArgument,
+                        "cortex_graph mode 'why' requires belief_id",
+                    )
+                })?;
+                engine.graph_why(&scope_id, &belief_id)
+            }
+            "neighborhood" => {
+                let scope_id = strict_single_scope(engine, singular.as_deref(), plural.as_deref())?;
+                let target = belief_id
+                    .as_deref()
+                    .or(entity.as_deref())
+                    .or_else(|| args.get("target").and_then(Value::as_str));
+                engine.graph_neighborhood(&scope_id, target, radius)
+            }
+            "contested" => {
+                let scope_id = strict_single_scope(engine, singular.as_deref(), plural.as_deref())?;
+                engine.graph_contested(&scope_id)
+            }
+            "audit" => {
+                let scope_id = strict_single_scope(engine, singular.as_deref(), plural.as_deref())?;
+                engine.graph_audit(&scope_id, limit)
             }
             other => Err(CortexError::reason(
                 ReasonCode::UnsupportedAction,
@@ -766,6 +848,120 @@ fn required_str<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
     args.get(name).and_then(Value::as_str).ok_or_else(|| {
         CortexError::reason(ReasonCode::InvalidArgument, format!("{name} is required"))
     })
+}
+
+fn scope_singular(args: &Value) -> Result<Option<String>> {
+    for key in ["scope_id", "scopeId", "scope"] {
+        match args.get(key) {
+            None | Some(Value::Null) => continue,
+            Some(value) => {
+                let scope = value.as_str().ok_or_else(|| {
+                    CortexError::reason(
+                        ReasonCode::InvalidArgument,
+                        format!("{key} must be a string"),
+                    )
+                })?;
+                return Ok(Some(scope.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn scope_plural(args: &Value) -> Result<Option<Vec<String>>> {
+    for key in ["scope_ids", "scopeIds", "scopes"] {
+        match args.get(key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(text)) => {
+                if text == "*" {
+                    return Ok(Some(vec!["*".to_string()]));
+                }
+                let values: Vec<String> = text
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if values.is_empty() {
+                    return Err(CortexError::reason(
+                        ReasonCode::InvalidArgument,
+                        format!("{key} must not be empty"),
+                    ));
+                }
+                return Ok(Some(values));
+            }
+            Some(Value::Array(values)) => {
+                if values.is_empty() {
+                    return Err(CortexError::reason(
+                        ReasonCode::InvalidArgument,
+                        format!("{key} must not be empty"),
+                    ));
+                }
+                let mut scopes = Vec::with_capacity(values.len());
+                for value in values {
+                    let scope = value.as_str().ok_or_else(|| {
+                        CortexError::reason(
+                            ReasonCode::InvalidArgument,
+                            format!("{key} entries must be strings"),
+                        )
+                    })?;
+                    scopes.push(scope.to_string());
+                }
+                return Ok(Some(scopes));
+            }
+            Some(_) => {
+                return Err(CortexError::reason(
+                    ReasonCode::InvalidArgument,
+                    format!("{key} must be a string array or \"*\""),
+                ))
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Mutations accept exactly one concrete scope (doc 20 R5).
+fn write_scope(args: &Value) -> Result<String> {
+    if scope_plural(args)?.is_some() {
+        return Err(CortexError::reason(
+            ReasonCode::InvalidArgument,
+            "writes accept one concrete scope, not a scope list",
+        ));
+    }
+    let scope = scope_singular(args)?
+        .ok_or_else(|| CortexError::reason(ReasonCode::InvalidArgument, "scope_id is required"))?;
+    if scope == "*" {
+        return Err(CortexError::reason(
+            ReasonCode::InvalidArgument,
+            "wildcard scope is read-only",
+        ));
+    }
+    Ok(scope)
+}
+
+fn strict_single_scope(
+    engine: &Engine,
+    singular: Option<&str>,
+    plural: Option<&[String]>,
+) -> Result<String> {
+    if plural
+        .map(|values| values.iter().any(|value| value == "*"))
+        .unwrap_or(false)
+        || singular == Some("*")
+    {
+        return Err(CortexError::reason(
+            ReasonCode::InvalidArgument,
+            "this cortex_graph mode requires one concrete scope",
+        ));
+    }
+    let scopes = engine.resolve_scopes(singular, plural)?;
+    if scopes.len() != 1 {
+        return Err(CortexError::reason(
+            ReasonCode::InvalidArgument,
+            "this cortex_graph mode requires exactly one concrete scope",
+        ));
+    }
+    Ok(scopes[0].clone())
 }
 
 // ---------------------------------------------------------------------------

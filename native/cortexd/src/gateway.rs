@@ -455,6 +455,23 @@ impl WriteGateway {
         self.find_tombstone(scope_id, &normalize_value_key(value))
     }
 
+    /// Tombstone that lists `target_id` explicitly (a record-level erasure).
+    pub fn tombstone_for_target(
+        &self,
+        scope_id: &str,
+        target_id: &str,
+    ) -> Result<Option<TombstoneRecord>> {
+        let record = self
+            .conn
+            .query_row(
+                "SELECT * FROM tombstones WHERE scope_id = ?1 AND target_id = ?2 ORDER BY seq DESC LIMIT 1",
+                params![scope_id, target_id],
+                tombstone_from_row,
+            )
+            .optional()?;
+        Ok(record)
+    }
+
     /// Every tombstone, across scopes, ordered by scope then seq.
     pub fn list_tombstones_all(&self) -> Result<Vec<TombstoneRecord>> {
         let mut statement = self
@@ -2004,8 +2021,10 @@ impl WriteGateway {
         if let Some(signer) = signer {
             bundle["exportedBy"] = json!(signer.principal_id);
             let body = bundle.clone();
-            bundle["signature"] =
-                json!(sign_payload(canonicalize(&body)?.as_bytes(), &signer.private_key_pem)?);
+            bundle["signature"] = json!(sign_payload(
+                canonicalize(&body)?.as_bytes(),
+                &signer.private_key_pem
+            )?);
         }
         Ok(bundle)
     }
@@ -2083,9 +2102,10 @@ impl WriteGateway {
 
         // 1. Tombstones first, monotonic seq precedence.
         for raw in array_field(bundle, "tombstones") {
-            let mut record: TombstoneRecord = serde_json::from_value(raw.clone()).map_err(|err| {
-                CortexError::reason(ReasonCode::SyncInvalidBundle, format!("tombstone: {err}"))
-            })?;
+            let mut record: TombstoneRecord =
+                serde_json::from_value(raw.clone()).map_err(|err| {
+                    CortexError::reason(ReasonCode::SyncInvalidBundle, format!("tombstone: {err}"))
+                })?;
             record.scope_id = scope_id.clone();
             if self.upsert_imported_tombstone(&record)? {
                 bump(&mut result, "tombstonesImported", 1);
@@ -2147,8 +2167,14 @@ impl WriteGateway {
 
         // 3. Entities then records then edges.
         for raw in array_field(bundle, "entities") {
-            let id = raw.get("id").and_then(serde_json::Value::as_str).unwrap_or("");
-            let name = raw.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+            let id = raw
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let name = raw
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
             let normalized = raw
                 .get("normalizedName")
                 .and_then(serde_json::Value::as_str)
@@ -2214,11 +2240,10 @@ impl WriteGateway {
                 )?);
             }
             self.insert_evidence(&imported, &content, true)?;
-            self.insert_vector(&synthetic_vector(
+            self.insert_vector(&crate::ngram::vector_for_content(
                 OwnerType::Evidence,
                 &imported.id,
                 &imported.scope_id,
-                &imported.embedder_id,
                 &content,
             ))?;
             bump(&mut result, "evidenceImported", 1);
@@ -2262,11 +2287,10 @@ impl WriteGateway {
             imported.scope_id = scope_id.clone();
             imported.seq = seq;
             self.insert_belief(&imported)?;
-            self.insert_vector(&synthetic_vector(
+            self.insert_vector(&crate::ngram::vector_for_content(
                 OwnerType::Belief,
                 &imported.id,
                 &imported.scope_id,
-                "deterministic@32:d",
                 &imported.content,
             ))?;
             bump(&mut result, "beliefsImported", 1);
@@ -2312,7 +2336,10 @@ impl WriteGateway {
         }
 
         for raw in array_field(bundle, "relations") {
-            let id = raw.get("id").and_then(serde_json::Value::as_str).unwrap_or("");
+            let id = raw
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
             let from = raw
                 .get("fromEntityId")
                 .and_then(serde_json::Value::as_str)
@@ -2407,8 +2434,10 @@ impl WriteGateway {
                     )?;
                     self.conn
                         .execute("DELETE FROM belief_fts WHERE id = ?1", [belief_id.as_str()])?;
-                    self.conn
-                        .execute("DELETE FROM vectors WHERE owner_id = ?1", [belief_id.as_str()])?;
+                    self.conn.execute(
+                        "DELETE FROM vectors WHERE owner_id = ?1",
+                        [belief_id.as_str()],
+                    )?;
                     retracted += 1;
                     changed = true;
                 }
@@ -2430,7 +2459,10 @@ fn array_field<'a>(bundle: &'a serde_json::Value, field: &str) -> Vec<&'a serde_
 }
 
 fn bump(result: &mut serde_json::Value, field: &str, delta: i64) {
-    let current = result.get(field).and_then(serde_json::Value::as_i64).unwrap_or(0);
+    let current = result
+        .get(field)
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
     result[field] = json!(current + delta);
 }
 
@@ -2449,7 +2481,9 @@ fn query_rows(conn: &Connection, sql: &str, scope: &str) -> Result<Vec<Vec<serde
                 Ok(rusqlite::types::ValueRef::Text(value)) => {
                     values.push(json!(String::from_utf8_lossy(value)))
                 }
-                Ok(rusqlite::types::ValueRef::Blob(value)) => values.push(json!(crypto::to_hex(value))),
+                Ok(rusqlite::types::ValueRef::Blob(value)) => {
+                    values.push(json!(crypto::to_hex(value)))
+                }
                 Err(_) => break,
             }
             index += 1;
@@ -2470,10 +2504,8 @@ pub fn synthetic_vector(
     content: &str,
 ) -> VectorInput {
     let mut floats = Vec::with_capacity(32);
-    let digest = crypto::from_hex(&sha256_hex_str(&format!(
-        "{scope_id}:{owner_id}:{content}"
-    )))
-    .unwrap_or_default();
+    let digest = crypto::from_hex(&sha256_hex_str(&format!("{scope_id}:{owner_id}:{content}")))
+        .unwrap_or_default();
     for byte in digest.iter().take(32) {
         floats.push((f32::from(*byte) / 127.5) - 1.0);
     }

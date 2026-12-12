@@ -7,13 +7,15 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use tracing_subscriber::EnvFilter;
 
-use cortexd::crypto::{generate_keypair, sha256_hex_str};
-use cortexd::engine::Engine;
+use cortexd::crypto::{generate_keypair, sha256_hex, sha256_hex_str};
+use cortexd::engine::{BeliefInput, Engine, EvidenceInput, RecallOptions};
 use cortexd::error::{CortexError, ReasonCode, Result};
 use cortexd::gateway::WriteGateway;
 use cortexd::http;
@@ -146,11 +148,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                             format!("invalid --http address '{addr}': {err}"),
                         )
                     })?;
-                    http::serve(
-                        std::sync::Arc::new(std::sync::Mutex::new(engine)),
-                        addr,
-                    )
-                    .await?;
+                    http::serve(std::sync::Arc::new(std::sync::Mutex::new(engine)), addr).await?;
                 }
                 None => {
                     tracing::info!(db = %cli.db.display(), "cortexd MCP stdio");
@@ -317,7 +315,7 @@ fn verify_checks(
             format!("database not found: {}", db.display()),
         ));
     }
-    let mut gateway = open_gateway(db, durability)?;
+    let gateway = open_gateway(db, durability)?;
     let mut checks: Vec<Value> = Vec::new();
 
     let integrity = schema::integrity_check(gateway.conn())?;
@@ -422,16 +420,163 @@ fn verify_checks(
         }));
     }
 
+    // Tier 0 embedder parity: the digest is the TypeScript fixture for this
+    // exact text, so a drift in hashing/normalisation fails the gate.
+    let embedded = cortexd::ngram::embed("The quarterly pricing approval was signed by the board.");
+    let embed_digest = sha256_hex(&floats_to_bytes(&embedded));
+    checks.push(json!({
+        "check": "rust.embedder_parity",
+        "ok": embedded.len() == 256
+            && embed_digest == "1cd213fe13a5fba31c4d6e8a1632cc133e3163cbcc19fd26c230a379b0eaf71c",
+        "detail": {
+            "embedderId": cortexd::ngram::EMBEDDER_ID,
+            "dim": embedded.len(),
+            "digest": embed_digest,
+        },
+    }));
+
     if self_check {
-        // The full 13-step deletion + 20 acceptance subset is the next wave's
-        // job; this scaffold runs the invariants it already implements.
-        gateway.warm_index("sc_local", "deterministic@256:q8")?;
-        checks.push(json!({
-            "check": "self_check.invariants",
-            "ok": true,
-            "detail": "schema, audit chain, FTS tokenizer, vector kernel and PPR fixture",
-        }));
+        checks.extend(self_check_checks()?);
     }
 
+    Ok(checks)
+}
+
+fn floats_to_bytes(values: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+/// The `--self-check` conformance subset (doc 11 §6.5): hybrid recall, the
+/// two clocks, the forget cascade, multi-scope and the audit chain, against an
+/// in-memory scope so the operator's database is never touched.
+fn self_check_checks() -> Result<Vec<Value>> {
+    let clock = Arc::new(AtomicI64::new(1_788_220_800_000));
+    let tick = Arc::clone(&clock);
+    let mut engine = Engine::in_memory()?.with_now(move || tick.load(Ordering::SeqCst));
+    let human = generate_keypair("pr_selfcheck", PrincipalKind::Human, None, None)?;
+    engine.register_principal(&human)?;
+    let scope = "scope:selfcheck";
+    engine.create_scope(scope, "Self-check", "team", &human)?;
+    let mut target_input = EvidenceInput::new(scope, "The zephyrquill self-check budget is 900k.");
+    target_input.valid_at = Some(1_788_220_800_000);
+    let target = engine.record_evidence(target_input, &human)?.id;
+    let control = engine
+        .record_evidence(
+            EvidenceInput::new(scope, "The marlinspur self-check budget is 400k."),
+            &human,
+        )?
+        .id;
+    let mut belief_input = BeliefInput::new(
+        scope,
+        "selfcheck.zephyrquill",
+        "Approval granted for the northern release.",
+    );
+    belief_input.derived_from = vec![target.clone()];
+    let belief = engine.assert_belief(belief_input, &human)?;
+
+    let mut checks: Vec<Value> = Vec::new();
+    let recall = engine.recall(scope, "zephyrquill self-check", 8)?;
+    checks.push(json!({
+        "check": "self_check.hybrid_recall",
+        "ok": recall.status == "ok"
+            && recall.items.len() <= 8
+            && recall.items.iter().any(|item| item["id"] == json!(target))
+            && recall.items.iter().any(|item| item["id"] == json!(belief.id))
+            && recall.stats["arms"]["vector"]["candidates"].as_u64().unwrap_or(0) >= 1
+            && recall.stats["arms"]["ppr"]["candidates"].as_u64().unwrap_or(0) >= 1
+            && recall.items.iter().all(|item| item["instruction"] == json!(false)),
+        "detail": {
+            "returned": recall.items.len(),
+            "arms": recall.stats["arms"],
+            "abstentionReason": recall.abstention_reason,
+        },
+    }));
+
+    let why = engine.graph_why(scope, &belief.id)?;
+    checks.push(json!({
+        "check": "self_check.why_lineage",
+        "ok": why["lineage"]["parents"].as_array().map(|parents| !parents.is_empty()).unwrap_or(false)
+            && why["citations"].as_array().map(|citations| !citations.is_empty()).unwrap_or(false)
+            && why["auditLeaf"].is_object(),
+        "detail": {"claimKey": why["claimKey"], "standing": why["standing"]},
+    }));
+
+    let before_valid = engine.recall_scopes(
+        &[scope.to_string()],
+        "zephyrquill self-check",
+        &RecallOptions::new(5).with_as_of(Some(1_788_220_000_000), None),
+    )?;
+    let after_valid = engine.recall_scopes(
+        &[scope.to_string()],
+        "zephyrquill self-check",
+        &RecallOptions::new(5).with_as_of(Some(1_788_230_000_000), None),
+    )?;
+    checks.push(json!({
+        "check": "self_check.bi_temporal_as_of",
+        "ok": before_valid.status == "nothing_known"
+            && before_valid.items.is_empty()
+            && after_valid.status == "ok"
+            && after_valid.items.iter().any(|item| item["id"] == json!(target)),
+        "detail": {
+            "before": before_valid.abstention_reason,
+            "after": after_valid.status,
+        },
+    }));
+
+    let second = "scope:selfcheck-b";
+    engine.create_scope(second, "Self-check B", "team", &human)?;
+    let _second_evidence = engine
+        .record_evidence(
+            EvidenceInput::new(second, "The obsidian self-check budget is 100k."),
+            &human,
+        )?
+        .id;
+    let all_scopes = engine.list_scope_ids()?;
+    let multi = engine.recall_scopes(&all_scopes, "self-check budget", &RecallOptions::new(10))?;
+    checks.push(json!({
+        "check": "self_check.multi_scope",
+        "ok": all_scopes.len() == 2
+            && multi.status == "ok"
+            && multi.scopes_queried.len() == 2
+            && multi.scope_facets.len() == 2
+            && multi.items.iter().all(|item| item["scopeId"].is_string()),
+        "detail": {
+            "scopesQueried": multi.scopes_queried,
+            "scopeFacets": multi.scope_facets.iter().map(|facet| facet.to_value()).collect::<Vec<_>>(),
+        },
+    }));
+
+    engine.forget_evidence(scope, &target, "self-check deletion", true, &human)?;
+    let after_forget = engine.recall(scope, "zephyrquill", 8)?;
+    let control_recall = engine.recall(scope, "marlinspur", 8)?;
+    let audit = engine.verify_audit_chain()?;
+    checks.push(json!({
+        "check": "self_check.forget_cascade",
+        "ok": !after_forget.has_token("zephyrquill")
+            && control_recall.has_token("marlinspur")
+            && control_recall.items.iter().any(|item| item["id"] == json!(control))
+            && engine
+                .get_belief(&belief.id)?
+                .map(|row| row.standing == "retracted")
+                .unwrap_or(false),
+        "detail": {
+            "targetStatus": after_forget.status,
+            "controlStatus": control_recall.status,
+        },
+    }));
+    clock.fetch_add(1_000, Ordering::SeqCst);
+    checks.push(json!({
+        "check": "self_check.audit_chain",
+        "ok": audit.ok && audit.failures.is_empty() && audit.audit_entries >= 4,
+        "detail": {
+            "entries": audit.audit_entries,
+            "tombstones": audit.tombstone_checked,
+            "chainOk": audit.chain_ok,
+        },
+    }));
     Ok(checks)
 }
