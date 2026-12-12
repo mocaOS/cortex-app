@@ -18,7 +18,8 @@ export type DocumentFormat =
   | "pdf"
   | "json"
   | "jsonl"
-  | "yaml";
+  | "yaml"
+  | "image";
 
 export interface ParsedDocument {
   /** Human-readable title, derived from the document when possible. */

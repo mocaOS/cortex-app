@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 
 import { csvToMarkdown } from "./csv.ts";
 import { htmlToMarkdown } from "./html.ts";
+import { inferImageMimeType, parseImageMedia, sniffMimeType } from "./image.ts";
 import { jsonlToMarkdown, jsonToMarkdown, yamlToMarkdown } from "./json-yaml.ts";
 import { docxToMarkdown, epubToMarkdown, pptxToMarkdown, readZipArchive } from "./office.ts";
 import { pdfToMarkdown } from "./pdf.ts";
@@ -21,6 +22,7 @@ export * from "./csv.ts";
 export * from "./office.ts";
 export * from "./pdf.ts";
 export * from "./json-yaml.ts";
+export * from "./image.ts";
 export * from "./code-graph.ts";
 export * from "./loader-registry.ts";
 
@@ -48,6 +50,11 @@ const EXTENSION_FORMATS: Record<string, DocumentFormat> = {
   ndjson: "jsonl",
   yaml: "yaml",
   yml: "yaml",
+  png: "image",
+  jpg: "image",
+  jpeg: "image",
+  webp: "image",
+  gif: "image",
 };
 
 function decodeUtf8(bytes: Uint8Array): string {
@@ -78,6 +85,7 @@ export function detectFormat(filename: string, bytes?: Uint8Array): DocumentForm
   if (declared !== undefined) return declared;
   if (bytes !== undefined) {
     if (startsWith(bytes, [0x25, 0x50, 0x44, 0x46, 0x2d])) return "pdf";
+    if (sniffMimeType(bytes) !== undefined) return "image";
     const zip = zipKind(bytes);
     if (zip !== undefined) return zip;
     const head = decodeUtf8(bytes.subarray(0, 512)).trimStart();
@@ -203,6 +211,33 @@ export async function parseDocument(
     case "yaml": {
       const parsed = yamlToMarkdown(text, filename);
       return finalize("yaml", { ...parsed, warnings: [...truncationWarnings, ...parsed.warnings] }, filename, originalBytes);
+    }
+    case "image": {
+      const declaredMime = inferImageMimeType(filename);
+      const parsed = parseImageMedia(bytes, filename, {
+        maxBytes,
+        ...(declaredMime ? { mimeType: declaredMime } : {}),
+      });
+      return finalize(
+        "image",
+        {
+          title: parsed.title,
+          markdown: parsed.markdown,
+          warnings: [...truncationWarnings, ...parsed.warnings],
+          metadata: {
+            mimeType: parsed.mimeType,
+            hasMedia: true,
+            mediaSha256: parsed.sha256,
+            ...(parsed.width !== undefined ? { width: parsed.width } : {}),
+            ...(parsed.height !== undefined ? { height: parsed.height } : {}),
+            strippedSegments: parsed.strippedSegments,
+            cleanByteLength: parsed.cleanBytes.byteLength,
+          },
+        },
+        filename,
+        // L1.5: the document hash is computed over the stripped bytes.
+        parsed.cleanBytes,
+      );
     }
     default:
       return finalize("text", { title: filename, markdown: text, warnings: truncationWarnings }, filename, originalBytes);

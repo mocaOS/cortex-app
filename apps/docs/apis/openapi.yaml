@@ -2653,6 +2653,116 @@ paths:
                 code: evidence.not_found
         "500":
           $ref: "#/components/responses/Error"
+  /v1/evidence/{id}/media:
+    get:
+      tags: [Documents]
+      summary: Read one evidence record's inline image
+      description: |
+        Returns the decrypted inline raster bytes of an evidence record that was
+        ingested with an `EvidenceMedia` payload. EXIF/metadata is stripped
+        **before** `media.sha256` is computed (`docs/v2/10` L1.5), so these are
+        exactly the bytes the signed hash describes.
+
+        Only allowlisted rasters are served — `image/png`, `image/jpeg`,
+        `image/webp` and `image/gif`. `image/svg+xml` is never served (SVG is
+        executable markup). The response is hardened with
+        `X-Content-Type-Options: nosniff`,
+        `Content-Security-Policy: default-src 'none'; sandbox` and
+        `Cache-Control: private, no-store`.
+
+        A `read` role is required. A scoped key may only read evidence inside its
+        allowlist (`403 scope_forbidden`). Unknown, retracted, crypto-shredded,
+        externally-referenced (`uri`-only) and non-raster records are all
+        `404 evidence.media.not_found`, never a `200` with stale bytes.
+      operationId: getEvidenceMedia
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Evidence id (`ev_…`), URL-encoded.
+          schema:
+            type: string
+          example: ev_01H8ZQ4C7V9M2K3P
+      responses:
+        "200":
+          description: The stripped, decrypted image bytes.
+          headers:
+            X-Content-Type-Options:
+              schema:
+                type: string
+                const: nosniff
+            Content-Security-Policy:
+              schema:
+                type: string
+                const: "default-src 'none'; sandbox"
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/webp:
+              schema:
+                type: string
+                format: binary
+            image/gif:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: A malformed evidence id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: The key's scope allowlist does not include the record's scope (`scope_forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: key scopes do not include scope:other
+                code: scope_forbidden
+        "404":
+          description: |
+            Unknown evidence is `evidence.not_found`; a retracted/crypto-shredded
+            record or one without an inline raster is `evidence.media.not_found`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                unknownEvidence:
+                  summary: Unknown evidence id
+                  value:
+                    success: false
+                    error: evidence ev_unknown not found
+                    code: evidence.not_found
+                noInlineMedia:
+                  summary: Retracted, shredded or no inline raster
+                  value:
+                    success: false
+                    error: evidence ev_01H8ZQ4C7V9M2K3P has no inline media
+                    code: evidence.media.not_found
+        "422":
+          description: The decrypted bytes do not match the record's signed `media.sha256` (`evidence.media.hash_mismatch`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "500":
+          $ref: "#/components/responses/Error"
   /v1/evidence/by-source:
     get:
       tags: [Documents]
@@ -3156,9 +3266,21 @@ paths:
       summary: Upload a batch of files
       description: |
         Accepts `multipart/form-data` with one or more `files` fields, or JSON
-        `{ files: [{ name, text | contentBase64 }] }`. Returns `202` with a
-        `jobId`; parsing, chunking and promotion run in the background. Per-file
-        cap 20 MB, batch cap 2,000 files and 250 MB total.
+        `{ files: [{ name, text | contentBase64, mimeType? }] }`. Returns `202`
+        with a `jobId`; parsing, chunking and promotion run in the background.
+        Per-file cap 20 MB, batch cap 2,000 files and 250 MB total.
+
+        **Images.** `.png`, `.jpg`, `.jpeg`, `.webp` and `.gif` (or an
+        `image/*` content type on one of those rasters) are recorded as
+        `EvidenceMedia`: EXIF/XMP/comments are stripped **before** SHA-256 is
+        computed (`docs/v2/10` L1.5), the clean bytes are encrypted under the
+        record's per-record AES-256-GCM key (`cryptoShred: true`), and the
+        caption becomes the record's text so text-only embedders still see it.
+        Images are capped at 10 MiB each (`413 payload_too_large`). The `202`
+        `items` receipt list names each file with `hasMedia` and `mediaType`;
+        the completed job status adds the written `evidenceIds`, dimensions and
+        the stripped metadata labels. Fetch the pixels from
+        `GET /v1/evidence/{id}/media`.
       operationId: ingestBatch
       requestBody:
         required: true
@@ -9723,6 +9845,10 @@ components:
                 type: string
               contentBase64:
                 type: string
+              mimeType:
+                type: string
+                description: Declared content type; `image/png`, `image/jpeg`, `image/webp` and `image/gif` are recorded as `EvidenceMedia`.
+                example: image/png
             additionalProperties: false
       additionalProperties: false
     IngestDirRequest:
@@ -9757,6 +9883,53 @@ components:
         path:
           type: string
           description: Canonical directory path (directory ingest only).
+        hasMedia:
+          type: boolean
+          description: True when at least one uploaded file was recognised as a raster image.
+        items:
+          type: array
+          description: Acceptance-time receipt per uploaded file; image facts are filled once parsed.
+          items:
+            $ref: "#/components/schemas/IngestItemReceipt"
+      additionalProperties: false
+    IngestItemReceipt:
+      type: object
+      description: One accepted ingest file, with the ids the gateway actually wrote.
+      required: [filename, evidenceIds, evidenceCount, hasMedia]
+      properties:
+        filename:
+          type: string
+        sourceUri:
+          type: string
+          description: Canonical source uri (`upload://…` or `file://…`).
+        evidenceIds:
+          type: array
+          description: Evidence records written for this file (one per chunk for a split document).
+          items:
+            type: string
+        evidenceCount:
+          type: integer
+        hasMedia:
+          type: boolean
+          description: True when the record carries an inline `EvidenceMedia` raster.
+        mediaType:
+          type: string
+          enum: [image/png, image/jpeg, image/webp, image/gif]
+        mediaSha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: SHA-256 over the EXIF-stripped bytes (docs/v2/10 L1.5).
+        width:
+          type: integer
+        height:
+          type: integer
+        caption:
+          type: string
+        strippedSegments:
+          type: array
+          description: Metadata containers removed before hashing (`APP1(EXIF/XMP)`, `eXIf`, `EXIF`, `CommentExtension`, …).
+          items:
+            type: string
       additionalProperties: false
     IngestJob:
       type: object
@@ -9807,6 +9980,11 @@ components:
               message:
                 type: string
             additionalProperties: false
+        items:
+          type: array
+          description: One receipt per accepted file, including image facts and written evidence ids.
+          items:
+            $ref: "#/components/schemas/IngestItemReceipt"
         graphEntities:
           type: integer
         graphRelations:

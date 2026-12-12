@@ -144,6 +144,14 @@ describe("documents view markup", () => {
       expect(html).toContain(`id="${id}"`);
     }
     expect(html).toContain("Git repositories (GitHub · GitLab · Gitea)");
+    // Raster images are first-class uploads: the picker accepts them and the
+    // dropzone copy names them, so an operator never has to guess.
+    const fileInput = /<input id="doc-file-input"[^>]*>/u.exec(html)?.[0] ?? "";
+    expect(fileInput).toContain('accept="');
+    for (const extension of [".png", ".jpg", ".jpeg", ".webp", ".gif"]) {
+      expect(fileInput).toContain(extension);
+    }
+    expect(html).toContain("PNG · JPEG · WebP · GIF");
     // The instance URL stays available for GitHub Enterprise too.
     expect(html).not.toContain('id="gh-base-url-wrap" style="flex:1 1 220px" hidden');
     expect(html).toContain(
