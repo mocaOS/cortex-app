@@ -22,6 +22,8 @@ cortex --version
 | `--dir <dataDir>` | Data directory (default `~/.cortex`, or `CORTEX_DATA_DIR`) |
 | `--db <path>` | Explicit SQLite database path (default `<dataDir>/cortex.db`) |
 | `--scope <id>` | Scope id for writes (default `scope:private`); read verbs default to every authorized scope unless `--scope` / `--scopes` narrows them |
+| `--local` | Ignore a running daemon and open SQLite directly (needed when the daemon owns the store) |
+| `--daemon <url>` | Proxy this invocation to that daemon (`http://` or `https://`); an unreachable URL fails instead of silently writing locally |
 | `--principal <id>` | Principal id used on first `init` |
 | `-h`, `--help` | Usage |
 | `-V`, `--version` | Version |
@@ -43,6 +45,8 @@ how harnesses hand Cortex a structured payload.
 | `recall <query>` | Evidence-first, fenced recall across every authorized scope by default | `--k`, `--max-tokens`, `--min-standing`, `--as-of`, `--include-history`, `--scope`, `--scopes`, `--all-scopes` |
 | `assert` | Assert, corroborate, supersede or contest a belief | `--claim-key`, `--content`, `--kind`, `--operation`, `--derived-from`, `--quote`, `--entity`, `--relation` |
 | `forget` | Retract with a value-keyed tombstone | `--evidence`, `--belief`, `--value`, `--reason`, `--shred` |
+| `archive <sourceUri>` | Hide a document (or one `--evidence` row) from recall while it stays a citation anchor; reversible, zero cascade | `--evidence`, `--scope`, `--reason`, `--limit` |
+| `unarchive <sourceUri>` | Return archived evidence to the active set; a value-tombstoned row is never resurrected | `--evidence`, `--scope`, `--limit` |
 | `graph [query]` | Inspect entities, contested beliefs and `why` lineage | positional query, `--entity`, `--belief-id`, `--depth`, `--scope` |
 | `work [list\|add\|claim\|submit]` | Coordinate work orders and knowledge leases | `--status`, `--kind`, `--lease-owner`, `--operation`, `--ttl-ms`, `--result` |
 | `watch [list\|add\|intent\|handoff]` | Local watches, intents and handoffs | `--since-seq`, `--query`, `--subject`, `--content`, `--ttl-ms`, `--to`, `--note`, `--belief` |
@@ -70,6 +74,51 @@ how harnesses hand Cortex a structured payload.
 | `health` | One-shot daemon health check | `--json` |
 
 `export` is accepted as an alias for `export-md` by the dispatcher.
+
+## Local, proxied or explicit daemon
+
+A local command opens SQLite directly, but only when that is safe. Before it
+opens anything, every write-first verb probes `<dataDir>/daemon.json` — the
+advisory lock `cortex serve` publishes with its bound address, PID, database path
+and principal. When a live daemon serves the same store and principal, the CLI
+**auto-proxies** the call over the daemon's own `/v1/*` routes and prints the
+same output it would have produced locally, so `cortex record` can never become
+a second SQLite writer beside `cortex serve`.
+
+- **A missing, stale or dead lock is never fatal.** It only means "no daemon to
+  proxy to", and the command takes the direct-SQLite path.
+- **`--local` opts out explicitly.** Use it after stopping the daemon, or when
+  you deliberately want this process to be the single writer (imports,
+  backfills, pruning).
+- **`--daemon <url>` names the daemon.** The URL must be `http://` or
+  `https://`; a daemon that does not answer `/health` fails with
+  `daemon.unreachable` rather than falling back to a local write.
+- **Mismatches fail closed.** When the daemon reports a different principal or
+  store than this invocation targets, the command stops with `daemon.mismatch`
+  and the hint to pass `--daemon <url>`, stop the daemon, or pass `--local`.
+  A daemon that requires a key and a caller without one is
+  `daemon.auth_required`.
+
+## Non-loopback bind auth safety
+
+`cortex serve` refuses to expose the store on a non-loopback address without
+authentication. Binding `0.0.0.0`, `::` or a LAN address with no key configured
+exits before a socket exists, unless the daemon enforces auth (a legacy
+`--api-key`, a scoped key under require-API-key mode) or the operator accepts the
+exposure explicitly:
+
+```bash
+# Keyed and safe: the agent must send X-API-Key.
+CORTEX_API_KEY=$(openssl rand -hex 32) \
+cortex serve --host 0.0.0.0 --api-key "$CORTEX_API_KEY"
+
+# Deliberate keyless exposure on a trusted network (prints a warning).
+cortex serve --host 0.0.0.0 --insecure-bind
+```
+
+Loopback (`127.0.0.1`, `::1`, `localhost`) keeps the implicit-owner model with no
+key. Scope `--insecure-bind` to a network you actually trust: it disables the
+pre-listen guard, it does not add TLS or a key.
 
 ### install and uninstall
 

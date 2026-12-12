@@ -1259,7 +1259,8 @@ export const CLIENT_CORE = `
 
   var stackJobs = {
     reembed: { id: '', timer: 0 },
-    enrich: { id: '', timer: 0 }
+    enrich: { id: '', timer: 0 },
+    forget: { id: '', timer: 0 }
   };
   var stackDrawerPinned = false;
   var stackHideTimer = 0;
@@ -1673,6 +1674,40 @@ export const CLIENT_CORE = `
     return label;
   }
 
+  // ---- source-prefix forget jobs (durable bulk retractions) --------------
+
+  /** The job block of a forget status answer, or the payload itself. */
+  function forgetJobPayload(data) {
+    if (data && data.job && typeof data.job === 'object') return data.job;
+    return data || {};
+  }
+
+  /** One honest line for a running bulk forget: rows scanned and retracted. */
+  function formatForgetProgress(data) {
+    var job = forgetJobPayload(data);
+    var label = 'Forgetting';
+    var processed = stackFirstNumber(job, ['processed', 'done'], NaN);
+    var matched = stackFirstNumber(job, ['matched', 'total'], NaN);
+    if (isFinite(processed) && isFinite(matched) && matched > 0) {
+      label += ' · ' + stackCount(processed) + '/' + stackCount(matched) + ' rows';
+    }
+    var retracted = stackFirstNumber(job, ['retracted'], 0);
+    if (retracted > 0) label += ' · ' + stackCount(retracted) + ' retracted';
+    var failed = stackFirstNumber(job, ['failed', 'errors'], 0);
+    if (failed > 0) label += ' · failed ' + stackCount(failed);
+    return label;
+  }
+
+  /** Publish a forget job to the one global bar, with its Stop control. */
+  function publishForgetProgress(data) {
+    var label = formatForgetProgress(data);
+    var job = forgetJobPayload(data);
+    stackSetJobStatus(label);
+    setJobStopButtons(stackJobFinished(job) ? '' : 'forget');
+    renderGlobalJobBar('forget', data, label);
+    return label;
+  }
+
   // ---- the one global job bar (docked under the top bar) -----------------
 
   var globalJobKind = '';
@@ -1732,7 +1767,8 @@ export const CLIENT_CORE = `
     }
     var stop = $('global-job-stop');
     if (stop) {
-      var stoppable = kind === 'enrich' || kind === 'reembed';
+      var stoppable = (kind === 'enrich' || kind === 'reembed' || kind === 'forget') &&
+        (typeof hasWriteCapability === 'function' ? hasWriteCapability() : true);
       stop.hidden = !stoppable;
       if (stoppable) {
         stop.removeAttribute('hidden');
@@ -1856,6 +1892,26 @@ export const CLIENT_CORE = `
       var skippedReembed = stackFirstNumber(payload, ['skipped', 'skippedChunks'], 0);
       if (skippedReembed > 0) skipped = 'already-embedded skipped · ' + stackCount(skippedReembed);
       errors = stackFirstNumber(payload, ['failed', 'errors', 'failedChunks'], 0);
+    } else if (kind === 'forget') {
+      var forgetJob = forgetJobPayload(payload);
+      var processedRows = stackFirstNumber(forgetJob, ['processed', 'done'], NaN);
+      var matchedRows = stackFirstNumber(forgetJob, ['matched', 'total'], NaN);
+      if (isFinite(processedRows) && isFinite(matchedRows) && matchedRows > 0) {
+        percent = Math.min(100, (processedRows / matchedRows) * 100);
+      }
+      shortLabel = 'Forgetting';
+      chunks = isFinite(processedRows) && isFinite(matchedRows)
+        ? stackCount(processedRows) + ' / ' + stackCount(matchedRows) + ' rows scanned'
+        : (label || 'retracting…');
+      var retractedRows = stackFirstNumber(forgetJob, ['retracted'], 0);
+      beliefs = stackCount(retractedRows) + ' retracted';
+      var forgetPrefix = forgetJob && forgetJob.sourcePrefix ? String(forgetJob.sourcePrefix) : '';
+      if (forgetPrefix) skipped = 'under ' + forgetPrefix;
+      errors = stackFirstNumber(forgetJob, ['failed', 'errors'], 0);
+    } else if (kind === 'busy') {
+      mode = 'indeterminate';
+      shortLabel = 'Background job';
+      chunks = label || 'a durable job is running';
     } else {
       var progress = typeof enrichActionableProgress === 'function'
         ? enrichActionableProgress(payload)
@@ -1944,7 +2000,7 @@ export const CLIENT_CORE = `
    * the synchronous graph Rebuild) hides both controls again.
    */
   function setJobStopButtons(kind) {
-    var wanted = kind === 'enrich' || kind === 'reembed' ? kind : '';
+    var wanted = kind === 'enrich' || kind === 'reembed' || kind === 'forget' ? kind : '';
     var nodes = jobStopNodes();
     for (var i = 0; i < nodes.length; i += 1) {
       var node = nodes[i];
@@ -1963,9 +2019,10 @@ export const CLIENT_CORE = `
 
   /** Which background job a Stop click should address, if any. */
   function activeJobKind(preferred) {
-    if (preferred === 'enrich' || preferred === 'reembed') return preferred;
+    if (preferred === 'enrich' || preferred === 'reembed' || preferred === 'forget') return preferred;
     if (stackJobs.enrich.id || stackJobs.enrich.timer) return 'enrich';
     if (stackJobs.reembed.id || stackJobs.reembed.timer) return 'reembed';
+    if (stackJobs.forget.id || stackJobs.forget.timer) return 'forget';
     return '';
   }
 
@@ -1979,27 +2036,40 @@ export const CLIENT_CORE = `
     var which = activeJobKind(kind);
     if (!which) {
       setJobStopButtons('');
-      notify('info', 'Nothing to stop — no enrichment or backfill job is running.');
+      notify('info', 'Nothing to stop — no enrichment, backfill or bulk forget job is running.');
       return Promise.resolve({ ok: false, reason: 'idle' });
+    }
+    if (typeof hasWriteCapability === 'function' && !hasWriteCapability()) {
+      setJobStopButtons('');
+      notify('info', 'Read-only key — stopping a background job needs a write or admin key.');
+      return Promise.resolve({ ok: false, reason: 'read-only' });
     }
     var job = stackJobs[which];
     var jobId = job && job.id ? String(job.id) : '';
-    var stoppedLabel = which === 'enrich' ? 'Enrichment stopped' : 'Embedding backfill stopped';
-    var finishedLabel = which === 'enrich' ? 'Enrichment already finished' : 'Embedding backfill already finished';
+    var stoppedLabel = which === 'enrich'
+      ? 'Enrichment stopped'
+      : (which === 'reembed' ? 'Embedding backfill stopped' : 'Forget stopped');
+    var finishedLabel = which === 'enrich'
+      ? 'Enrichment already finished'
+      : (which === 'reembed' ? 'Embedding backfill already finished' : 'Forget already finished');
     stackStopPolling(which);
     if (job) job.id = '';
     setJobStopButtons('');
     if (typeof graphActivityHide === 'function') graphActivityHide();
     if (which === 'enrich' && typeof graphSetEnrichRunning === 'function') graphSetEnrichRunning(false);
-    stackSetJobStatus('Stopping ' + (which === 'enrich' ? 'enrichment' : 'embedding backfill') + '…');
+    stackSetJobStatus(
+      'Stopping ' +
+        (which === 'enrich' ? 'enrichment' : (which === 'reembed' ? 'embedding backfill' : 'the bulk forget')) +
+        '…'
+    );
     var body = { scopeId: writeScopeValue() };
     if (jobId) body.jobId = jobId;
-    var path = which === 'enrich' ? '/v1/enrich/abort' : '/v1/reembed/abort';
+    var path = which === 'enrich' ? '/v1/enrich/abort' : (which === 'reembed' ? '/v1/reembed/abort' : '/v1/forget/abort');
     return settle(path, { method: 'POST', body: body }).then(function (result) {
       if (!result.ok) {
         var message = result.error && result.error.message ? result.error.message : 'daemon did not answer';
         stackSetJobStatus(stoppedLabel + ' failed — ' + message);
-        notify('error', (which === 'enrich' ? 'ENRICHMENT' : 'BACKFILL') + ' STOP FAILED');
+        notify('error', (which === 'enrich' ? 'ENRICHMENT' : (which === 'reembed' ? 'BACKFILL' : 'FORGET')) + ' STOP FAILED');
         refreshAfterEnrichment();
         return { ok: false, reason: message };
       }
@@ -2071,6 +2141,7 @@ export const CLIENT_CORE = `
     job.timer = window.setTimeout(function () {
       job.timer = 0;
       if (kind === 'reembed') stackPollReembed(job.id);
+      else if (kind === 'forget') stackPollForget(job.id);
       else stackPollEnrich(job.id);
     }, 1500);
   }
@@ -2137,8 +2208,90 @@ export const CLIENT_CORE = `
     });
   }
 
-  function stackStartReembed() {
-    if (!state.capabilities || !state.capabilities.embeddings || !state.capabilities.embeddings.active) {
+  /**
+   * Poll one durable source-prefix forget job. The label, the percent and the
+   * Stop control all come from /v1/forget/status, so the bar reports the
+   * daemon's real counters, not a guess.
+   */
+  function stackPollForget(jobId) {
+    var path = jobId
+      ? '/v1/forget/status?jobId=' + enc(jobId)
+      : '/v1/forget/status?scope=' + enc(writeScopeValue());
+    request(path).then(function (data) {
+      var job = forgetJobPayload(data);
+      publishForgetProgress(data);
+      if (stackJobFinished(job)) {
+        stackStopPolling('forget');
+        stackJobs.forget.id = '';
+        var failed = stackJobFailed(job);
+        stackSetJobStatus(formatForgetProgress(data) + (failed ? ' · failed' : ' · complete'));
+        if (failed) {
+          notify('error', 'BULK FORGET FAILED');
+        } else {
+          notify('ok', 'BULK FORGET COMPLETE · documents refreshed');
+        }
+        refreshAfterEnrichment();
+        stackScheduleHide();
+        return;
+      }
+      stackSchedulePoll('forget');
+    }).catch(function (error) {
+      stackStopPolling('forget');
+      stackJobs.forget.id = '';
+      setJobStopButtons('');
+      stackSetJobStatus('Forget status failed — ' + (error && error.message ? error.message : 'daemon did not answer'));
+      notify('error', 'BULK FORGET STATUS FAILED');
+    });
+  }
+
+  /**
+   * Re-attach to a background job already running on the daemon.
+   *
+   * /health reports jobs.busy as a count, never a job kind, so the count is
+   * only a hint: the forget status route is what says whether a bulk retraction
+   * is actually running. An anonymous busy count still surfaces as an
+   * indeterminate bar (no Stop, because the daemon never named the job).
+   */
+  function stackResumeForget(report) {
+    var busy = stackFirstNumber(report || {}, ['busy', 'running', 'queued'], 0);
+    settle('/v1/forget/status?scope=' + enc(writeScopeValue())).then(function (result) {
+      if (!result.ok) {
+        if (busy > 0 && !globalJobKind) showAnonymousBusyJob(busy);
+        return;
+      }
+      var data = result.data || {};
+      var job = forgetJobPayload(data);
+      var state = stackJobState(job);
+      var running = state === 'running' || state === 'queued' || state === 'pending' || state === 'interrupted';
+      if (!running) {
+        if (globalJobKind === 'busy') hideGlobalJobBar();
+        if (busy > 0 && !globalJobKind) showAnonymousBusyJob(busy);
+        return;
+      }
+      stackJobs.forget = { id: String(job.jobId || job.id || ''), timer: 0 };
+      publishForgetProgress(data);
+      stackPollForget(stackJobs.forget.id);
+    });
+  }
+
+  /** A busy count with no named job: honest, indeterminate, and not stoppable. */
+  function showAnonymousBusyJob(busy) {
+    showGlobalJobBar({
+      kind: 'busy',
+      mode: 'indeterminate',
+      label: 'Background job',
+      details: [
+        ['global-job-detail-chunks', stackCount(busy) + ' job' + (busy === 1 ? '' : 's') + ' busy'],
+        ['global-job-detail-entities', '—'],
+        ['global-job-detail-relations', '—'],
+        ['global-job-detail-beliefs', '—'],
+        ['global-job-detail-skipped', '—'],
+        ['global-job-detail-errors', '—']
+      ]
+    });
+  }
+
+  function stackStartReembed() {    if (!state.capabilities || !state.capabilities.embeddings || !state.capabilities.embeddings.active) {
       notify('info', 'Embeddings are off — set CORTEX_EMBEDDING_MODEL or CORTEX_EMBEDDER first.');
       return;
     }
@@ -2325,6 +2478,7 @@ export const CLIENT_CORE = `
       refreshSignOut();
       applyWriteCapability();
       stackResumeEnrichment();
+      stackResumeForget(data.jobs);
     }).catch(function (error) {
       setStatus('offline', error && error.status ? 'HTTP ' + error.status : 'OFFLINE');
       // A reconnect must clear the strip on its own.

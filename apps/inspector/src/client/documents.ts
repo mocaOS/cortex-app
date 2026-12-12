@@ -1732,6 +1732,34 @@ export const CLIENT_DOCUMENTS = `
     });
   }
 
+  /**
+   * Archive a whole document: hidden from recall, search, vectors and this
+   * table, but kept as a signed row so beliefs can still cite it. Reversible,
+   * zero cascade — the plain-language middle state between active and deleted.
+   */
+  function docArchiveDocument(doc) {
+    var sourceUri = doc && doc.sourceUri ? String(doc.sourceUri) : '';
+    if (!sourceUri) return;
+    var name = docDocumentName(doc);
+    docConfirm('Archive document?', [
+      'Hide ' + name + ' from recall, search and this document list.',
+      'Nothing is deleted: every chunk stays a valid citation anchor for the beliefs built on it, and Archive is reversible with Unarchive.'
+    ], 'Archive').then(function (yes) {
+      if (!yes) return;
+      request('/v1/archive/by-source', {
+        method: 'POST',
+        body: { scope: docWriteScope(doc), sourcePrefix: sourceUri, reason: 'archived from UI' }
+      }).then(function () {
+        notify('ok', 'DOCUMENT ARCHIVED · ' + name + ' · still a citation anchor');
+        state.coreGraph = null;
+        if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
+        loadDocuments(docOffset);
+      }).catch(function (error) {
+        notify('error', 'ARCHIVE FAILED · ' + (error && error.message ? error.message : 'daemon did not answer'));
+      });
+    });
+  }
+
   function docRenderPagination(total, offset, count) {
     var host = $('docs-pagination');
     if (!host) return;
@@ -1840,6 +1868,7 @@ export const CLIENT_DOCUMENTS = `
           enrichBtn.title = 'Run Tier D LLM extraction for this document only.';
           actionCell.appendChild(enrichBtn);
         }
+        actionCell.appendChild(gateWriteControl(button('Archive', 'btn--sm', function () { docArchiveDocument(doc); })));
         actionCell.appendChild(gateWriteControl(button('Delete', 'btn--danger btn--sm', function () { docDeleteDocument(doc); })));
         row.appendChild(actionCell);
         table.appendChild(row);

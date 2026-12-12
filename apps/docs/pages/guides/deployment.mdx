@@ -137,6 +137,23 @@ same file. `GET /health` stays readable throughout because it is a pure
 read-only probe that takes no WAL write lock, but readability is not permission
 to write concurrently.
 
+The CLI also refuses to become that second writer by accident. `cortex serve`
+publishes `<dataDir>/daemon.json` — an advisory lock with its bound address, PID,
+database path and principal — and every local write-first verb probes it before
+opening SQLite. A live daemon serving the same store and principal receives the
+call through its own `/v1/*` routes (**auto-proxy**), so `cortex record`,
+`cortex assert` and `cortex forget` keep working beside the daemon with the same
+output and one writer. The lock is advisory: a missing, stale or dead entry means
+"no daemon to proxy to" and the command opens SQLite as usual.
+
+- `--local` opts out and opens SQLite directly; use it after stopping the daemon
+  or when this process must be the single writer (imports, backfills, pruning).
+- `--daemon <url>` proxies to an explicitly named daemon. The URL must be
+  `http://` or `https://`; a daemon that does not answer `/health` fails with
+  `daemon.unreachable` instead of silently writing locally.
+- A different principal or store is `daemon.mismatch`, a keyed daemon reached
+  without a key is `daemon.auth_required`; neither falls back to a local write.
+
 ## Loopback versus network
 
 With no `--api-key`, requests from loopback are the implicit owner. Exposing the
@@ -151,6 +168,19 @@ A keyed daemon returns `401` for a missing key and `403` for a wrong one. The
 curator token is separate, so an agent key can never approve its own belief.
 `/ui` is mounted before key enforcement for browser access; the approval action
 inside it still requires the curator credential.
+
+The guard runs **before a socket exists**: binding `0.0.0.0`, `::` or a LAN
+address with no auth configured (no legacy key, no scoped key under
+require-API-key mode) refuses to start. An operator who really wants keyless
+exposure on a trusted network accepts it explicitly:
+
+```bash
+cortex serve --host 0.0.0.0 --insecure-bind
+```
+
+That flag disables the pre-listen check only — it adds neither TLS nor a key.
+Loopback binds (`127.0.0.1`, `::1`, `localhost`) keep the implicit-owner model
+and need no flag. `cortex showcase` applies the same guard.
 
 ## Reverse proxy
 

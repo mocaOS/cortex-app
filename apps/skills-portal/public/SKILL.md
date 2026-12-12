@@ -118,6 +118,38 @@ curator-only REST routes. Full
 schemas, transports, scoped `X-API-Key` headers, and per-harness configs:
 `cortexskills.org/mcp/SKILL.md`.
 
+## Operator habits you should adopt
+
+- **Archive before you delete.** `cortex_archive` (daemon surface) or
+  `POST /v1/archive/by-source { scope, sourcePrefix }` hides every chunk of a
+  document from recall, FTS, vectors and document listings while the signed rows
+  stay citation anchors for the beliefs built on them. No tombstone, no cascade,
+  fully reversible with `POST /v1/unarchive`. Delete only when the user wants the
+  value gone, not merely quiet.
+- **Know the counters before you promise a number.** `cortex_stats` (daemon
+  surface) or `GET /v1/stats?scope=` returns `evidence`, `beliefs`, `contested`,
+  `retractedEvidence`, `archivedEvidence`, `entities` and `relations` for one
+  scope, an explicit subset or every authorized scope. Report `archivedEvidence`
+  separately from `evidence`, never as loss.
+- **Bulk forget can be a durable job.** `POST /v1/forget/by-source { async: true }`
+  answers `202` with a `jobId` and live counters; poll
+  `GET /v1/forget/status?jobId=` and stop it with `POST /v1/forget/abort`. Treat
+  `aborted: false` as "nothing was running", not as a successful stop.
+- **Price enrichment before paying for it.** `POST /v1/enrich { dryRun: true }`
+  returns the decision set and cost estimate without mutating anything. The
+  batching knobs (`chunksPerCall`, `maxBatchChars`, `maxCrossDocPackChars`,
+  `longDocumentTriggerChars`, `packWindowedDocs`) and `force` tune the real run.
+- **Narrow a read by source, not by copying.** `cortex_recall` accepts
+  `includeSourcePrefixes` / `excludeSourcePrefixes` (and `sourcePrefix` for one
+  document or repository). Exclude wins, URI prefixes match on a path boundary
+  (`gitlab://org/repo-a` never matches `repo-ab`), and beliefs survive only when a
+  cited row matches.
+- **The CLI will not fight the daemon.** A local write-first verb probes
+  `<dataDir>/daemon.json` and auto-proxies to a live daemon serving the same store
+  and principal; pass `--local` to open SQLite yourself, or `--daemon <url>` to
+  name one. `cortex serve` refuses a non-loopback bind without auth unless
+  `--insecure-bind` is explicit.
+
 ## Tiers and the measured ladder
 
 Four tiers, one engine, one SQLite schema, five retrieval arms, one `WriteGateway`. A tier

@@ -1027,3 +1027,217 @@ describe("write target precedence", () => {
     expect(JSON.stringify(post?.body)).not.toContain("*");
   });
 });
+
+// ---------------------------------------------------------------------------
+// 8. Document archive, durable bulk forget and /health jobs telemetry
+// ---------------------------------------------------------------------------
+
+describe("source lifecycle controls", () => {
+  const document = {
+    sourceUri: "file:///repo-a/readme.md",
+    filename: "readme.md",
+    scopeId: "scope:repo-a",
+    sourceType: "upload",
+    chunkCount: 2,
+    totalBytes: 128,
+    recordedAt: 1_700_000_000_000,
+    enrichment: "basic",
+  };
+
+  test("archive hides the document through /v1/archive/by-source with a reversible confirmation", async () => {
+    const dom = buildDocumentsDom();
+    const { fetchImpl, calls } = makeFetch((url) => {
+      if (url.includes("/v1/documents")) {
+        return jsonResponse({ documents: [document], total: 1, offset: 0, limit: 50 });
+      }
+      if (url === "/v1/archive/by-source") {
+        return jsonResponse({ success: true, archived: 2, evidenceIds: ["ev_1", "ev_2"] });
+      }
+      return jsonResponse({});
+    });
+
+    const api = evalClient<{
+      bindDialog: () => void;
+      docArchiveDocument: (doc: unknown) => void;
+    }>(dom, fetchImpl, [CLIENT_DOCUMENTS], ["bindDialog", "docArchiveDocument"]);
+
+    api.bindDialog();
+    api.docArchiveDocument(document);
+
+    // Plain language: reversible, still a citation anchor, zero deletion.
+    const copy = textOf(dom.getElementById("confirm-body"));
+    expect(copy).toContain("recall, search and this document list");
+    expect(copy).toContain("citation anchor");
+    expect(copy).toContain("reversible");
+    expect((dom.getElementById("confirm-ok") as FakeNode).textContent).toBe("Archive");
+
+    (dom.getElementById("confirm-ok") as FakeNode).click();
+    await flush(3);
+
+    const posts = calls.filter((call) => call.method === "POST" && call.url === "/v1/archive/by-source");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]?.body).toEqual({
+      scope: "scope:repo-a",
+      sourcePrefix: document.sourceUri,
+      reason: "archived from UI",
+    });
+    expect(calls.some((call) => call.method === "DELETE")).toBe(false);
+    expect(dom.getElementById("toast")?.textContent).toContain("DOCUMENT ARCHIVED");
+    expect(dom.getElementById("toast")?.textContent).toContain("citation anchor");
+  });
+
+  test("a read-only key never sees the Archive or Delete control live", async () => {
+    const dom = buildDocumentsDom();
+    dom.add("api-key-input", { value: "cortex_ro_demo" });
+    dom.add("write-capability-note");
+    const { fetchImpl } = makeFetch((url) => {
+      if (url.includes("/v1/documents")) {
+        return jsonResponse({ documents: [document], total: 1, offset: 0, limit: 50 });
+      }
+      return jsonResponse({});
+    });
+
+    const api = evalClient<{
+      applyWriteCapability: () => boolean;
+      loadDocuments: (offset: number) => Promise<unknown>;
+    }>(dom, fetchImpl, [CLIENT_DOCUMENTS], ["applyWriteCapability", "loadDocuments"]);
+
+    expect(api.applyWriteCapability()).toBe(false);
+    await api.loadDocuments(0);
+
+    const host = dom.getElementById("docs-table-host") as FakeNode;
+    const mutations = host
+      .querySelectorAll("button")
+      .filter((node) => /^(Archive|Delete)$/u.test(node.textContent));
+    expect(mutations.map((node) => node.textContent).sort()).toEqual(["Archive", "Delete"]);
+    for (const node of mutations) {
+      expect(node.getAttribute("data-requires-write")).not.toBeNull();
+      expect(node.hidden).toBe(true);
+      expect(node.disabled).toBe(true);
+    }
+
+    // Positive control: an admin key sees the same controls live on the next render.
+    (dom.getElementById("api-key-input") as FakeNode).value = "cortex_ad_demo";
+    expect(api.applyWriteCapability()).toBe(true);
+    await api.loadDocuments(0);
+    const adminMutations = (dom.getElementById("docs-table-host") as FakeNode)
+      .querySelectorAll("button")
+      .filter((node) => /^(Archive|Delete)$/u.test(node.textContent));
+    expect(adminMutations).toHaveLength(2);
+    for (const node of adminMutations) {
+      expect(node.hidden).toBe(false);
+      expect(node.disabled).toBe(false);
+    }
+  });
+
+  test("a running bulk forget takes the global bar and stops through /v1/forget/abort", async () => {
+    const dom = buildDocumentsDom();
+    const job = {
+      success: true,
+      jobId: "fjob_1",
+      scopeId: "scope:repo-a",
+      sourcePrefix: "upload://retired/",
+      status: "running",
+      matched: 100,
+      processed: 20,
+      retracted: 20,
+      failed: 0,
+      evidenceIds: [],
+    };
+    let answer: Record<string, unknown> = job;
+    const { fetchImpl, calls } = makeFetch((url) => {
+      if (url.startsWith("/v1/forget/status")) return jsonResponse({ success: true, job });
+      if (url === "/v1/forget/abort") return jsonResponse({ success: true, aborted: true, status: "cancelled" });
+      return jsonResponse(answer);
+    });
+
+    const api = evalClient<{
+      stackResumeForget: (report?: unknown) => void;
+      abortActiveJob: (kind?: string) => Promise<{ ok: boolean; aborted?: boolean; jobId?: string }>;
+    }>(dom, fetchImpl, [], ["stackResumeForget", "abortActiveJob"]);
+
+    api.stackResumeForget({ busy: 1 });
+    await flush(4);
+
+    expect(dom.getElementById("global-job-bar")?.hidden).toBe(false);
+    expect(dom.getElementById("global-job-label")?.textContent).toBe("Forgetting");
+    expect(dom.getElementById("global-job-percent")?.textContent).toBe("20%");
+    expect(dom.getElementById("global-job-stop")?.hidden).toBe(false);
+    expect(dom.getElementById("global-job-stop")?.getAttribute("data-job")).toBe("forget");
+    expect(dom.getElementById("global-job-detail-chunks")?.textContent).toContain("20 / 100 rows scanned");
+    expect(dom.getElementById("global-job-detail-beliefs")?.textContent).toContain("20 retracted");
+
+    const result = await api.abortActiveJob("forget");
+    expect(result).toEqual({ ok: true, aborted: true, jobId: "fjob_1" });
+    const abort = calls.find((call) => call.url === "/v1/forget/abort");
+    expect(abort?.method).toBe("POST");
+    expect(abort?.body).toEqual({ scopeId: "scope:repo-a", jobId: "fjob_1" });
+    expect(dom.getElementById("global-job-bar")?.hidden).toBe(true);
+    expect(dom.getElementById("toast")?.textContent).toBe("Forget stopped");
+  });
+
+  test("health.jobs.busy without a named job is an honest indeterminate bar with no Stop", async () => {
+    const dom = buildDocumentsDom();
+    const { fetchImpl } = makeFetch((url) => {
+      if (url.startsWith("/v1/forget/status")) return jsonResponse({ success: true });
+      return jsonResponse({});
+    });
+
+    const api = evalClient<{ stackResumeForget: (report?: unknown) => void }>(
+      dom,
+      fetchImpl,
+      [],
+      ["stackResumeForget"],
+    );
+
+    api.stackResumeForget({ busy: 2, running: 2, queued: 0, interrupted: 0 });
+    await flush(4);
+
+    expect(dom.getElementById("global-job-bar")?.hidden).toBe(false);
+    expect(dom.getElementById("global-job-bar")?.getAttribute("data-mode")).toBe("indeterminate");
+    expect(dom.getElementById("global-job-label")?.textContent).toBe("Background job");
+    expect(dom.getElementById("global-job-percent")?.textContent).toBe("LIVE");
+    expect(dom.getElementById("global-job-stop")?.hidden).toBe(true);
+    expect(dom.getElementById("global-job-detail-chunks")?.textContent).toBe("2 jobs busy");
+  });
+
+  test("the Stop control honours hasWriteCapability, so a read-only key cannot abort", async () => {
+    const dom = buildDocumentsDom();
+    dom.add("api-key-input", { value: "cortex_ro_demo" });
+    dom.add("write-capability-note");
+    const { fetchImpl, calls } = makeFetch((url) => {
+      if (url.startsWith("/v1/forget/status")) {
+        return jsonResponse({
+          success: true,
+          job: { jobId: "fjob_ro", status: "running", matched: 10, processed: 4, retracted: 4 },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const api = evalClient<{
+      stackResumeForget: (report?: unknown) => void;
+      abortActiveJob: (kind?: string) => Promise<{ ok: boolean; reason?: string }>;
+    }>(dom, fetchImpl, [], ["stackResumeForget", "abortActiveJob"]);
+
+    api.stackResumeForget({ busy: 1 });
+    await flush(4);
+
+    expect(dom.getElementById("global-job-bar")?.hidden).toBe(false);
+    expect(dom.getElementById("global-job-stop")?.hidden).toBe(true);
+    expect(dom.getElementById("global-job-stop")?.getAttribute("data-job")).toBeNull();
+
+    const result = await api.abortActiveJob("forget");
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe("read-only");
+    expect(calls.some((call) => call.url === "/v1/forget/abort")).toBe(false);
+  });
+
+  test("the shipped client owns the archive and forget routes with no internal jargon", () => {
+    expect(INSPECTOR_CLIENT_JS).toContain("/v1/archive/by-source");
+    expect(INSPECTOR_CLIENT_JS).toContain("/v1/forget/status");
+    expect(INSPECTOR_CLIENT_JS).toContain("/v1/forget/abort");
+    expect(INSPECTOR_CLIENT_JS).toContain("docArchiveDocument");
+    expect(INSPECTOR_CLIENT_JS).not.toContain("Wave ");
+  });
+});

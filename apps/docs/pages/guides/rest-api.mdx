@@ -34,7 +34,7 @@ separate `X-Curator-Token` credential.
 | `POST` | `/v1/recall` | Evidence-first hybrid recall |
 | `POST` | `/v1/assert` | Assert, corroborate, supersede or contest a belief |
 | `POST` | `/v1/forget` | Retract with a value-keyed tombstone |
-| `POST` | `/v1/forget/by-source` | Retract every active chunk under one source prefix |
+| `POST` | `/v1/forget/by-source` | Retract every active chunk under one source prefix (`202` job with `async: true`) |
 | `POST` | `/v1/watch` | Create a watch, intent or handoff |
 | `POST` | `/v1/graph` | The same graph query as the `GET` form |
 | `GET` | `/v1/graph/core` | Fast core subgraph: highest-degree entities and real edges |
@@ -91,7 +91,7 @@ separate `X-Curator-Token` credential.
 | `POST` | `/v1/ingest/dir` | Ingest an allowlisted server directory (`202`) |
 | `GET` | `/v1/ingest/status` | One ingest job by id |
 | `GET` | `/v1/ingest/jobs` | Recent ingest jobs |
-| `POST` | `/v1/enrich` | Start background LLM graph enrichment for a scope (`202`) |
+| `POST` | `/v1/enrich` | Start background LLM graph enrichment for a scope (`202`; `dryRun: true` returns the plan) |
 | `GET` | `/v1/enrich/status` | One enrichment job by id, or the latest for a scope |
 | `POST` | `/v1/reembed` | Start an asynchronous vector backfill for a scope (`202`) |
 | `GET` | `/v1/reembed/status` | One re-embed job by id, or the latest for a scope |
@@ -131,6 +131,55 @@ Scoped-key roles for these routes are graded per action: enrichment and re-embed
 abort are `ingest`, deletion certificates and timelines are `read`, conflict
 resolution and pruning are `write`, and webhook mutation and the test ping are
 `admin`.
+
+## Source lifecycle, filters and operational telemetry
+
+These calls complete the operator surface. They are ordinary `/v1/*` routes; the
+SDK and the Inspector wrap the same bodies.
+
+- **Async bulk forget.** `POST /v1/forget/by-source` runs synchronously by default
+  and answers `200` with `matched`, `retracted`, `failed` and `evidenceIds`. Send
+  `async: true` and it answers `202` with `{ success, jobId, scopeId, sourcePrefix,
+  status, matched, processed, retracted, failed, evidenceIds }` instead: the sweep
+  becomes a durable background job that survives a restart, streams its counters,
+  and never blocks the request. Supervise it with
+  `GET /v1/forget/status?jobId=&scope=` (the named job, or the newest one in the
+  scope) and stop it with `POST /v1/forget/abort { jobId?, scope? }`; abort is
+  idempotent and answers `aborted: false` when nothing was in flight.
+- **Durable jobs and `/health`.** The health payload now reports an operational
+  block: `jobs: { busy, running, queued, interrupted }`, `operational`,
+  `tombstoneCount` and `storePath`. `jobs.busy` is a count, not a job kind —
+  use the status route to learn what is running. A daemon that restarts mid-job
+  reports the orphaned run as `interrupted` rather than silently forgetting it.
+- **Archive instead of delete.** `POST /v1/archive { scope, evidenceId }` parks
+  one row and `POST /v1/archive/by-source { scope, sourcePrefix, reason?, limit? }`
+  parks every active row under a prefix. Archived evidence is hidden from recall,
+  FTS, vectors and `GET /v1/documents`, but it keeps its signature, its plaintext
+  and its role as a citation anchor and independent support root — zero tombstone,
+  zero payload wipe, zero belief cascade. `POST /v1/unarchive { scope, evidenceId?,
+  sourcePrefix?, limit? }` restores it from the preserved plaintext; a retracted
+  row is never resurrected, and a value-tombstoned row fails closed for one id
+  (`tombstone_blocked`) or is reported in `skippedTombstoned` for a prefix.
+- **Source filters on recall.** `POST /v1/recall` accepts `sourcePrefix` (one
+  prefix) plus `includeSourcePrefixes` / `excludeSourcePrefixes` (bounded lists).
+  A URI prefix matches on a path boundary (`gitlab://org/repo-a` never matches
+  `gitlab://org/repo-ab/…`), a bare path matches on a path segment, and a prefix
+  ending in `/` is a plain prefix. Exclude always wins; the same prefix on both
+  sides is `source_filter.conflict`. Beliefs survive only when a cited evidence
+  row matches, and the rebuilt `fencedContext` never leaks an excluded source.
+- **Enrichment plans and batching.** `POST /v1/enrich { dryRun: true }` answers
+  `202` with the decision set and cost estimate without mutating anything. The
+  batching knobs — `chunksPerCall`, `maxBatchChars`, `maxCrossDocPackChars`,
+  `longDocumentTriggerChars`, `packWindowedDocs` — tune one large-document pass,
+  `includeSourcePrefixes` / `excludeSourcePrefixes` bound it to a slice of the
+  scope, and `force: true` re-runs a scope the daemon would otherwise consider
+  already enriched.
+- **Counters.** `GET /v1/stats?scope=&scopes=` returns the same per-scope counters
+  `/v1/graph` reports: `evidence`, `beliefs`, `contested`, `retractedEvidence`,
+  `archivedEvidence`, `entities` and `relations`. The scope projection follows the
+  multi-scope read rules — one concrete scope, an explicit `scopes=a,b` subset, or
+  every authorized scope on an unpinned default. `archivedEvidence` is separate
+  from `evidence`, so parked rows never read as data loss.
 
 ## Documents
 

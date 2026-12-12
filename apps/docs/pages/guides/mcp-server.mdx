@@ -146,6 +146,14 @@ answer reports `sourcePrefix`, `itemsFiltered`, `itemsReturned`, rebuilt
 `sourceFacets` array (`[{ sourceUri, count }]`) naming every distinct source
 behind the returned items so sibling repositories stay distinguishable.
 
+Two more arguments bound a read to a slice of a scope without naming each
+document: `includeSourcePrefixes` (`include_source_prefixes`) keeps only sources
+under the listed prefixes, and `excludeSourcePrefixes`
+(`exclude_source_prefixes`) drops them. Exclude always wins, and the same prefix
+on both sides is rejected as a conflict instead of silently making the include
+unreachable. Omitting all three prefix arguments sends exactly the request an
+older client sent.
+
 ### `cortex_assert`
 
 Write a belief, corroborate it from a second principal, supersede it with a later
@@ -156,6 +164,23 @@ Write a belief, corroborate it from a second principal, supersede it with a late
 Retract evidence or a belief, or every record carrying a normalised `value`.
 Cascades through derived beliefs and summaries, and leaves a value-keyed tombstone
 that blocks re-extraction. `cryptoShred` destroys the content key.
+
+A whole source prefix is one route: `POST /v1/forget/by-source { scope,
+sourcePrefix, reason?, limit?, cryptoShred? }` retracts every active row under
+it. Add `async: true` for the durable background path: the daemon answers `202`
+with a `jobId` and live counters (`matched`, `processed`, `retracted`, `failed`,
+`evidenceIds`) instead of blocking the request. Supervise the run through
+`GET /v1/forget/status?jobId=&scope=` and stop it with
+`POST /v1/forget/abort { jobId?, scope? }`; abort is idempotent and reports
+`aborted: false` when nothing was in flight. `/health` reports the aggregate
+`jobs: { busy, running, queued, interrupted }` block for operators.
+
+Archive is the reversible middle state and, like counters, reached over REST and
+the SDK: `POST /v1/archive/by-source` hides every chunk under a prefix from
+recall, FTS, vectors and document listings while the signed rows remain citation
+anchors for the beliefs built on them, and `POST /v1/unarchive` restores them.
+`GET /v1/stats?scope=&scopes=` returns the same evidence, belief, entity and
+relation counters the graph reports, including `archivedEvidence` separately.
 
 ### `cortex_graph`
 
@@ -217,6 +242,15 @@ summaries; `"communities"` re-summarises communities only) and `concurrency`
 ingest model configured the tool answers
 `{ "code": "llm_ingestion_not_configured" }` and names the missing variables.
 The minimum role is `ingest`.
+
+`POST /v1/enrich { dryRun: true }` returns the decision set and cost estimate
+without starting a job, which is the safe way to price a large run before paying
+for it. The batching knobs `chunksPerCall`, `maxBatchChars`,
+`maxCrossDocPackChars`, `longDocumentTriggerChars` and `packWindowedDocs` tune
+one large-document pass; `includeSourcePrefixes` / `excludeSourcePrefixes` bound
+the run to a slice of the scope, and `force: true` re-runs a scope the daemon
+would otherwise consider already enriched. All of them are optional, so an
+omitted knob sends the same body as before.
 
 ### `cortex_work`
 

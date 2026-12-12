@@ -155,6 +155,51 @@ server, which reads every authorized scope for that key. `CortexClient(scope=...
 pins every call to one scope, and `CortexProfile` stays strictly pinned to
 `scope:profile:<slug>`.
 
+## Source lifecycle, plans and counters
+
+Scope selects *where* a fact lives; a source prefix selects *which document*
+inside it. Both axes travel on the same call.
+
+```ts
+// recall: one prefix, plus bounded include/exclude lists (exclude wins)
+const scoped = await cortex.recall({
+  query: "deploy cadence",
+  sourcePrefix: "gitlab://org/repo-a",
+  excludeSourcePrefixes: ["gitlab://org/repo-a/drafts/"],
+});
+
+// archive hides a document from recall and streams, but keeps it citable
+await cortex.archive({ sourcePrefix: "upload://notes/" });
+await cortex.archiveBySource({ sourcePrefix: "upload://notes/", reason: "quiet" });
+await cortex.unarchive({ evidenceId: ev.id });
+
+// bulk forget: sync by default, durable background job with async: true
+const job = await cortex.forgetBySource({
+  sourcePrefix: "upload://retired/",
+  reason: "bucket retired",
+  async: true,
+});
+if ("jobId" in job) {
+  const status = await cortex.forgetStatus({ jobId: job.jobId });
+  await cortex.forgetAbort({ jobId: job.jobId });
+}
+
+// the enrichment plan costs nothing; the counters are the graph's own
+const plan = await cortex.enrichPlan({ includeSourcePrefixes: ["gitlab://org/repo-a"] });
+const counts = await cortex.stats({ scopeIds: "*" });
+console.log(counts.counts.evidence, counts.counts.archivedEvidence);
+```
+
+Every source-prefix write is strictly concrete: `"*"`, a blank prefix and a
+scope array are rejected locally, before a request is sent, so a write never
+fans out past the prefix the caller named. The embedded client runs the forget
+sweep synchronously and returns the same `ForgetBySourceResult` the daemon
+returns; `async: true` is accepted for parity, and the durable job control
+(`forgetStatus` / `forgetAbort`) is remote-only. `archive()` hides evidence from
+recall, FTS, vectors and `listDocuments()` while it stays a citation anchor;
+`unarchive()` restores the exact row, and a value-tombstoned row is never
+resurrected.
+
 ## Surface
 
 | Method | Embedded | Remote route |
@@ -167,10 +212,14 @@ pins every call to one scope, and `CortexProfile` stays strictly pinned to
 | `graph()` / `why()` | in-process | `GET /v1/graph`, `POST /v1/graph` |
 | `graphCore()` / `graphNeighborhood()` / `lookupEntity()` / `searchCommunities()` | in-process | `GET /v1/graph/core`, `GET /v1/graph/neighborhood`, `GET\|POST /v1/graph/entity`, `GET\|POST /v1/graph/communities/search` |
 | `listDocuments()` / `deleteDocument()` | in-process | `GET /v1/documents`, `DELETE /v1/documents` |
+| `archive()` / `archiveBySource()` / `unarchive()` | in-process | `POST /v1/archive`, `POST /v1/archive/by-source`, `POST /v1/unarchive` |
+| `forgetBySource()` | in-process (sync) | `POST /v1/forget/by-source` (`async: true` → `202` job) |
+| `forgetStatus()` / `forgetAbort()` | remote only | `GET /v1/forget/status`, `POST /v1/forget/abort` |
+| `stats()` | in-process | `GET /v1/stats` |
 | `verifyGitSource()` / `browseGitRepos()` / `listGitSources()` / `connectGitSource()` / `updateGitSource()` / `syncGitSource()` / `abortGitSource()` / `deleteGitSource()` | in-process | `POST /v1/sources/git/verify`, `POST /v1/sources/git/browse`, `GET\|POST /v1/sources/git`, `PATCH\|DELETE /v1/sources/git/{id}`, `POST /v1/sources/git/{id}/sync`, `POST /v1/sources/git/{id}/abort` |
 | `listConnectors()` / `verifyConnector()` / `listConnectorSources()` / `connectConnectorSource()` / `updateConnectorSource()` / `syncConnectorSource()` / `abortConnectorSource()` / `deleteConnectorSource()` | in-process | `GET /v1/connectors`, `POST /v1/connectors/{pluginId}/verify`, `GET\|POST /v1/sources/connectors`, `PATCH\|DELETE /v1/sources/connectors/{id}`, `POST /v1/sources/connectors/{id}/sync`, `POST /v1/sources/connectors/{id}/abort` |
 | `listPages()` / `createPage()` / `getPage()` / `patchPage()` / `pageFreshness()` | in-process | `GET\|POST /v1/pages`, `GET\|PATCH /v1/pages/{slug}`, `GET /v1/pages/{slug}/freshness` |
-| `enrichScope()` / `enrichStatus()` / `abortEnrich()` / `reembedStatus()` / `abortReembed()` | remote only | `POST\|GET /v1/enrich`, `POST /v1/enrich/abort`, `GET /v1/reembed/status`, `POST /v1/reembed/abort` |
+| `enrich()` / `enrichPlan()` / `enrichScope()` / `enrichStatus()` / `abortEnrich()` / `reembedStatus()` / `abortReembed()` | remote only | `POST\|GET /v1/enrich`, `POST /v1/enrich/abort`, `GET /v1/reembed/status`, `POST /v1/reembed/abort` |
 | `reembedScope()` | in-process | `POST /v1/reembed` |
 | `listConflicts()` / `resolveConflict()` / `entityTimeline()` / `pruneExpired()` | in-process | `GET /v1/conflicts`, `POST /v1/conflicts/resolve`, `GET /v1/graph/entity/{id}/timeline`, `POST /v1/prune` |
 | `issueDeletionCertificate()` / `verifyDeletionCertificate()` | in-process | `GET /v1/audit/deletion-certificate/{tombstoneId}`, `POST /v1/audit/deletion-certificate/verify` |
@@ -321,7 +370,9 @@ injecting an empty block. The tools never expose `assertedBy` or `integrity`, an
 `packages/sdk-python` publishes as `mocaos-cortex`: a Python 3.10+ client with
 zero runtime dependencies (stdlib `urllib` only) over the same daemon `/v1/*`
 surface. `CortexClient` covers `health`, `record`, `assert_belief`, `recall`,
-`forget`, `list_documents`, `graph_core`, `enrich`, `verify` and `profile`;
+`forget`, `forget_by_source`, `forget_status`, `forget_abort`, `archive`,
+`unarchive`, `list_documents`, `graph_core`, `enrich`, `stats`, `verify` and
+`profile`;
 `CortexProfile` is the five-verb facade over `scope:profile:<slug>`.
 `cortex_memory.integrations.openai_agents` ships `CORTEX_MEMORY_POLICY`,
 `build_context_block` and `create_openai_agent_tools`, and
