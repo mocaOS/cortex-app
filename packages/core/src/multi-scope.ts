@@ -390,7 +390,10 @@ export function mergeRecallPhases(
     for (const field of RECALL_PHASE_MS_FIELDS) {
       merged[field] = (merged[field] ?? 0) + (phases[field] ?? 0);
     }
-    rerankCacheHits += phases.rerankCacheHits ?? 0;
+    const hits = phases.rerankCacheHits ?? 0;
+    if (Number.isFinite(hits) && hits > 0) {
+      rerankCacheHits += Math.trunc(hits);
+    }
   }
 
   merged.embedMs = (merged.embedMs ?? 0) + (extra.queryEmbedMs ?? 0);

@@ -341,8 +341,8 @@ const CLAIM_KEY_LOOKUP_LIMIT = 64;
 /**
  * Wave 6 perf: scopes at or below this many visible beliefs additionally scan
  * the in-RAM `beliefsVisible` map when resolving a claim-key token pass. Large
- * scopes rely on the FTS-indexed `belief_fts` lookup only, so a 158k-belief
- * scope never runs a `LIKE '%tok%'` scan over `beliefs` again.
+ * scopes rely on the FTS-indexed `belief_fts` lookup only, so large belief
+ * scopes never run a `LIKE '%tok%'` scan over `beliefs` again.
  */
 const CLAIM_KEY_INSCOPE_SCAN_MAX = 2000;
 /**
@@ -2066,7 +2066,7 @@ interface EntityAliasSearchRow extends EntitySearchRow {
  * The additive index legs (`context-index`, `triple-index`, `community-index`)
  * only ever read `size` and `has(id)` from their `visibleEvidenceIds` argument,
  * so the recall pipeline passes the live visibility Map through instead of
- * allocating `new Set(map.keys())` (218k keys) on every recall.
+ * allocating a fresh `new Set(map.keys())` copy on every recall.
  */
 function idViewOfMap<T>(map: Map<string, T>): ReadonlySet<string> {
   return map as unknown as ReadonlySet<string>;
@@ -3073,8 +3073,9 @@ export class CortexEngine {
    * Per-scope *materialized live* visibility maps (Wave 5 perf).
    *
    * The lightweight projection above still costs one `Map.set` +
-   * `Object.create(LAZY_VISIBILITY_ROW_PROTO)` per row (~218k lazy rows on the
-   * live corpus), which dominated `phases.visibilityMs` on a warm recall even
+   * `Object.create(LAZY_VISIBILITY_ROW_PROTO)` per row (hundreds of thousands
+   * of lazy rows on large corpora), which dominated `phases.visibilityMs` on a
+   * warm recall even
    * when every SQL read was already memoized. These two caches hold the
    * already-filtered, already-wrapped `id -> row` maps themselves, keyed by the
    * O(1) watermark, so a warm default live recall reuses the exact same Map in
@@ -3314,6 +3315,7 @@ export class CortexEngine {
       this.beliefVisibilityCache.delete(scopeId);
       this.liveEvidenceMapCache.delete(scopeId);
       this.liveBeliefMapCache.delete(scopeId);
+      this.entitySearchCache.delete(scopeId);
     } else {
       // An unscoped write (`forget` without a scope, a rebuild, an import)
       // cannot tell which scope it touched, so every cached scope view goes.
@@ -3322,6 +3324,7 @@ export class CortexEngine {
       this.beliefVisibilityCache.clear();
       this.liveEvidenceMapCache.clear();
       this.liveBeliefMapCache.clear();
+      this.entitySearchCache.clear();
     }
     // Owner resolution is derived from the `principals` table; a write can
     // register/re-key a principal, so it is re-read after any write.
@@ -7521,7 +7524,7 @@ export class CortexEngine {
    * Wave 6 perf: per-scope in-RAM entity/alias search index.
    *
    * `matchQueryEntities` used to run two `LIKE '%tok%'` full scans (over every
-   * `entities` row and every `entity_aliases` row, 39k+ on the live corpus)
+   * `entities` row and every `entity_aliases` row in the scope)
    * plus two `ORDER BY length(…)` sorts on every recall, all outside any timed
    * phase. This reads the scope's rows once per `knownEntityWatermark` and
    * keeps the exact-form maps alongside, so the exact/alias/partial passes are
@@ -7539,6 +7542,7 @@ export class CortexEngine {
     const cached = this.entitySearchCache.get(scopeId);
     if (cached !== undefined && cached.watermark === watermark) return cached;
     let entities: EntitySearchRow[] = [];
+    let readFailed = false;
     try {
       entities = this.writeGateway.all<EntitySearchRow>(
         `SELECT id, name, normalized_name, kind FROM entities WHERE scope_id = ?`,
@@ -7546,6 +7550,7 @@ export class CortexEngine {
       );
     } catch {
       entities = [];
+      readFailed = true;
     }
     let aliases: EntityAliasSearchRow[] = [];
     try {
@@ -7559,6 +7564,8 @@ export class CortexEngine {
       );
     } catch {
       aliases = [];
+      // `entity_aliases` may legitimately be absent on a pre-enrichment DB;
+      // only skip caching when the primary `entities` query failed.
     }
     const byName = new Map<string, EntitySearchRow[]>();
     for (const row of entities) {
@@ -7573,7 +7580,9 @@ export class CortexEngine {
       else byAlias.set(row.normalized_alias, [row]);
     }
     const value = { watermark, entities, aliases, byName, byAlias };
-    this.setBoundedScopeMemo(this.entitySearchCache, scopeId, value);
+    if (!readFailed) {
+      this.setBoundedScopeMemo(this.entitySearchCache, scopeId, value);
+    }
     return value;
   }
 
@@ -10748,14 +10757,15 @@ export class CortexEngine {
    * spells the key out is therefore an exact address lookup, not a bag-of-words
    * BM25 match, which is why this arm carries `RRF_WEIGHT_CLAIM_KEY`.
    *
-   * Two bounded lookups run, both restricted by `scope_id` so
-   * `idx_beliefs_scope_claim` is the access path:
+   * Two bounded lookups run, both restricted by `scope_id`:
    *
    *  1. whole-query equality against `claim_key` / `normalized_claim`
-   *     (`payments.vendor#sla`, `payments vendor sla`, `payments-vendor-sla`);
-   *  2. a token-presence pass that requires *every* query token to appear in
-   *     the key, then re-verifies real token membership in JS so a substring
-   *     hit ("pay" inside "payments") is never mistaken for a match.
+   *     (`payments.vendor#sla`, `payments vendor sla`, `payments-vendor-sla`)
+   *     via `idx_beliefs_scope_claim` / `idx_beliefs_scope_normclaim_seq`;
+   *  2. an indexed `belief_fts` token-presence pass (with an in-RAM fallback
+   *     over `beliefsVisible` on small scopes) that requires *every* query token
+   *     to appear in the key, then re-verifies real token membership in JS so a
+   *     substring hit ("pay" inside "payments") is never mistaken for a match.
    *
    * The caller passes its already scope-, standing- and as-of-filtered
    * `beliefsVisible` map; only ids present there may enter the arm, so it can
@@ -10819,9 +10829,8 @@ export class CortexEngine {
       // (2) Token-presence pass: every query token must occur in the key.
       //
       // Wave 6 perf: the old unindexed `lower(claim_key) LIKE '%tok%'`
-      // disjunction was a full scan of every belief in the scope (~300 MB on a
-      // 158k-belief scope) on every recall, and it sat *outside*
-      // `phases.ftsMs`. `belief_fts` already indexes the claim key (twice, per
+      // disjunction was a full scan of every belief in the scope on every
+      // recall. `belief_fts` already indexes the claim key (twice, per
       // `beliefFtsText`), so one FTS match yields the same token-presence
       // candidates; each is re-verified in JS against the visible belief's own
       // key text, preserving the arm's "every token must occur in the key"
@@ -12864,8 +12873,8 @@ export class CortexEngine {
     // Wave 6 perf: zero-copy id views. The lift takes the materialized
     // visibility Maps straight (they satisfy `{ size, has }` structurally), and
     // the additive index legs below only read `size`/`has` from their
-    // `visibleEvidenceIds` argument, so neither a 218k-key evidence Set nor a
-    // 218k-key belief Set is allocated per recall.
+    // `visibleEvidenceIds` argument, so neither a full-scope evidence Set nor a
+    // full-scope belief Set is allocated per recall.
     const visibleEvidenceIds = idViewOfMap(evidenceVisible);
     /** Verbatim belief quotes per evidence id, used to anchor rerank excerpts. */
     const quotesById = new Map<string, string[]>();

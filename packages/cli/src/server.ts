@@ -3796,7 +3796,7 @@ export function deriveCapabilities(ctx: CortexHttpContext): StackCapabilities {
  *   that single indexed scalar.
  *
  * The watermarks are exact for every append, trailing delete, audited write and
- * external commit, so an idle database never pays the ~39 MB periodic recount:
+ * external commit, so an idle database never pays periodic table recounts:
  * at 5 s or 60 s — 12× the retired TTL — `/health` runs zero table walks. The
  * only blind spot is a *mid-table shrink without an audit row* (a same-
  * connection `upsertSubjectMentions(scope, oldEvidenceId, [], now)` style

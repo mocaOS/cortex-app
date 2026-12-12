@@ -52,12 +52,12 @@ export interface RecallPhaseStats {
   rerankCacheHits?: number;
 }
 ```
-All fields are optional and additive on `RecallStats.phases?: RecallPhaseStats` so existing consumers and snapshots stay backwards-compatible.
+All fields are optional and additive on `RecallStats.phases?: RecallPhaseStats` so existing consumers and snapshots stay backwards-compatible, and MUST be emitted consistently on both single-scope and multi-scope (`"*"` / `scopeIds`) recall.
 
 ### 1.4 Pure Read-Only, Fast `GET /health`
 - `traversal_traces` adds an indexed `beyond_reachability INTEGER NOT NULL DEFAULT 0` column (safely migrated on legacy DBs), replacing the unindexed `LIKE '%beyond_reachability%'` table scan.
 - `GET /health` authenticates with `recordUsage: false` so health probes NEVER execute `UPDATE api_keys` or acquire a SQLite WAL write lock.
-- `/health` splits store counts (`scopes`, `evidence`, `beliefs`, `gainEdges`, `evidenceLinks`, `subjectMentions`, `claimFacets` on `(dataVersion, auditMaxSeq, scopeCount)`) from `abstentions` (on `(dataVersion, traceMaxRowid)`), each with a 5 s TTL so a recall writing to `traversal_traces` never forces a recount of the store tables.
+- `/health` splits store counts (`scopes`, `evidence`, `beliefs`, `gainEdges`, `evidenceLinks`, `subjectMentions`, `claimFacets` on O(1) `(dataVersion, auditMaxSeq, scopeCount, enrichment MAX(rowid))` watermarks with a coarse 5-minute safety net for non-audited mid-table shrinks — zero 5 s periodic recounts) from `abstentions` (on `(dataVersion, auditMaxSeq, traceMaxRowid)`), so a recall writing to `traversal_traces` never forces a store-wide recount.
 
 ---
 

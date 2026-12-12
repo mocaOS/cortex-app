@@ -47,7 +47,7 @@ export interface EvidencePropositionLift {
  * Deliberately structural: a `ReadonlySet<string>` and a `ReadonlyMap<string,
  * unknown>` both satisfy it (`size` + `has`), so the recall pipeline can pass
  * its materialized `id -> row` visibility maps straight in with **zero** copy —
- * no `new Set(map.keys())` allocation of two 218k-key sets per recall.
+ * no `new Set(map.keys())` full-scope Set allocations per recall.
  */
 export interface IdVisibilitySet {
   readonly size: number;
@@ -237,8 +237,8 @@ export function propagatePropositionsToEvidence(
   //
   // Wave 6 perf: `WHERE scope_id = ? AND … child_id IN (…)` made the planner
   // drive the `(scope_id, …)` index and scan every derivation in the scope
-  // (~200k rows on the live corpus, ~320 MB read) because a composite index
-  // cannot serve an `IN` on its *third* column efficiently. `child_id` leads
+  // (tens or hundreds of thousands of rows on large scopes) because a composite
+  // index cannot serve an `IN` on its *third* column efficiently. `child_id` leads
   // `idx_derivations_child`, so the PK-style `child_id IN (…)` seek reads only
   // the handful of rows the chunk names; `scope_id` / `parent_type` are checked
   // in JS instead. Same result set, a fraction of the I/O.

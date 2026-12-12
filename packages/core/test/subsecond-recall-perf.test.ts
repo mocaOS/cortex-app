@@ -1,5 +1,5 @@
 /**
- * W6-A — sub-second local recall: eliminate the 625 MB belief/derivation full
+ * W6-A — sub-second local recall: eliminate full-scope belief/derivation table
  * scans, the untimed N+1 support cascade and the entity `LIKE '%tok%'` scans.
  *
  * The contracts proven here, one describe block each:
@@ -8,7 +8,7 @@
  *     `beliefs` through its PRIMARY KEY (`sqlite_autoindex_beliefs_1`) and
  *     `derivations` through `idx_derivations_child`, and that `buildEgoGraph`'s
  *     `child_id IN (…)` arm does the same — never the `(scope_id, …)` indexes
- *     that used to full-scan a 158k-belief / 200k-derivation scope. The old
+ *     that used to full-scan large belief/derivation scopes. The old
  *     derivation SQL is kept as the red proof: it *does* scan
  *     `idx_derivations_scope_parent`.
  *  2. **Zero full-table `LIKE` scans on a warm recall.** A `prepare` spy shows
