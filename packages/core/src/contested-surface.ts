@@ -25,12 +25,33 @@ export interface ContestedSiblingMatch {
   siblingEvidenceIds: string[];
 }
 
+/**
+ * Hard bounds that keep dispute discovery proportional to the visible window
+ * instead of the size of the scope. They are exported so the perf tests can
+ * pin them and so callers can reason about the worst case.
+ */
+
+/** Maximum anchor-derived derivation rows scanned in Step 1. */
+export const MAX_ANCHOR_DERIVATION_ROWS = 512;
+/** Maximum distinct same-`claim_key` clusters queried in Step 2a. */
+export const MAX_CONTESTED_CLAIM_KEYS = 64;
+/** Safety cap on every partial-index read (contested / contradicts beliefs). */
+export const MAX_PARTIAL_INDEX_ROWS = 512;
+/** Bound of every `IN (...)` clause so SQLite's variable limit is never hit. */
+export const SQL_IN_CHUNK = 200;
+
 interface BeliefRow {
   id: string;
   claim_key: string;
   normalized_content: string;
   standing: string;
   metadata_json: string | null;
+}
+
+/** A belief row hydrated by primary key, carrying the JS-side filter columns. */
+interface HydratedBeliefRow extends BeliefRow {
+  scope_id: string;
+  expired_at: number | null;
 }
 
 /** A belief row joined to the anchor evidence id that derived it. */
@@ -41,10 +62,15 @@ interface AnchorBeliefRow extends BeliefRow {
 interface DerivationRow {
   belief_id: string;
   evidence_id: string;
+  scope_id: string;
+  parent_type: string;
 }
 
-interface IdRow {
+interface EvidenceStateRow {
   id: string;
+  scope_id: string;
+  status: string;
+  expired_at: number | null;
 }
 
 interface ActiveBelief {
@@ -71,6 +97,15 @@ function placeholders(count: number): string {
   return Array.from({ length: count }, () => "?").join(", ");
 }
 
+/** Split a list into `SQL_IN_CHUNK`-sized pieces for safe `IN (...)` binds. */
+function chunked<T>(items: readonly T[]): T[][] {
+  const chunks: T[][] = [];
+  for (let start = 0; start < items.length; start += SQL_IN_CHUNK) {
+    chunks.push(items.slice(start, start + SQL_IN_CHUNK));
+  }
+  return chunks;
+}
+
 /**
  * Subject entity prefix of a claim key (`acme#headcount` -> `acme`).
  *
@@ -84,9 +119,87 @@ function subjectEntityPrefix(claimKey: string): string | null {
   return claimKey.slice(0, hash);
 }
 
-/** Escape `LIKE` metacharacters so a belief id is matched literally. */
-function escapeLike(value: string): string {
-  return value.replace(/[\\%_]/g, (char) => `\\${char}`);
+/** Live contested beliefs of one scope — rides `idx_beliefs_scope_contested`. */
+const CONTESTED_BELIEFS_SQL = `SELECT id, claim_key, normalized_content, standing, metadata_json
+   FROM beliefs
+  WHERE scope_id = ?
+    AND standing = 'contested'
+    AND expired_at IS NULL
+  ORDER BY id ASC
+  LIMIT ?`;
+
+/**
+ * Live beliefs carrying an explicit `contradictsBeliefIds` reference — rides
+ * `idx_beliefs_scope_contradicts`. The trailing predicate (a filter over the
+ * partial-index rows) is appended by the caller.
+ */
+const CONTRADICTS_BELIEFS_BASE = `SELECT id, claim_key, normalized_content, standing, metadata_json
+   FROM beliefs
+  WHERE scope_id = ?
+    AND metadata_json IS NOT NULL
+    AND instr(metadata_json, 'contradictsBeliefIds') > 0
+    AND standing NOT IN ('retracted', 'superseded')
+    AND expired_at IS NULL`;
+
+/**
+ * Anchor-derived belief rows in one bounded scan. The join keeps the
+ * `(scope_id, parent_id)` derivation seek and the `beliefs` primary key seek,
+ * and the `LIMIT` means a hub of thousands of derivation rows can never
+ * hydrate the whole graph.
+ */
+const anchorBeliefsSql = (anchorCount: number): string =>
+  `SELECT b.id AS id,
+          b.claim_key AS claim_key,
+          b.normalized_content AS normalized_content,
+          b.standing AS standing,
+          b.metadata_json AS metadata_json,
+          d.parent_id AS evidence_id
+     FROM derivations d
+     JOIN beliefs b ON b.id = d.child_id
+    WHERE d.parent_type = 'evidence'
+      AND d.scope_id = ?
+      AND d.parent_id IN (${placeholders(anchorCount)})
+      AND b.scope_id = ?
+      AND b.standing NOT IN ('retracted', 'superseded')
+      AND b.expired_at IS NULL
+    LIMIT ?`;
+
+/** One bounded same-`claim_key` cluster, in index order (zero temp B-tree). */
+const CLAIM_CLUSTER_SQL = `SELECT id, claim_key, normalized_content, standing, metadata_json
+   FROM beliefs
+  WHERE scope_id = ?
+    AND claim_key = ?
+    AND standing NOT IN ('retracted', 'superseded')
+    AND expired_at IS NULL
+  ORDER BY seq ASC
+  LIMIT ?`;
+
+/** PK-only belief hydration for explicitly referenced belief ids. */
+const beliefByIdSql = (count: number): string =>
+  `SELECT id, scope_id, claim_key, normalized_content, standing, expired_at, metadata_json
+     FROM beliefs
+    WHERE id IN (${placeholders(count)})`;
+
+/** Derivations of one belief set — rides `idx_derivations_child`. */
+const derivationsByChildSql = (count: number): string =>
+  `SELECT child_id AS belief_id, parent_id AS evidence_id, scope_id, parent_type
+     FROM derivations
+    WHERE child_id IN (${placeholders(count)})`;
+
+/** Evidence state of one candidate set — rides the `evidence` primary key. */
+const evidenceByIdSql = (count: number): string =>
+  `SELECT id, scope_id, status, expired_at
+     FROM evidence
+    WHERE id IN (${placeholders(count)})`;
+
+/** A hydrated belief is a live dispute participant in this scope. */
+function isLiveBelief(row: HydratedBeliefRow, scopeId: string): boolean {
+  return (
+    row.scope_id === scopeId &&
+    row.standing !== "retracted" &&
+    row.standing !== "superseded" &&
+    row.expired_at === null
+  );
 }
 
 /**
@@ -103,6 +216,25 @@ function escapeLike(value: string): string {
  *  (d) another `contested` belief in the same scope belongs to the same
  *      subject-entity family — the same `claim_key` prefix before `#`, or a
  *      shared belief-level entity link.
+ *
+ * Every read is bounded and index-backed:
+ *
+ *  0. Dispute discovery starts from two tiny partial indexes — the scope's
+ *     live `contested` beliefs and its live beliefs that carry an explicit
+ *     `contradictsBeliefIds` reference. A belief found there that derives from
+ *     an anchor is attached *before* any bulk anchor scan can crowd it out.
+ *  1. Normal anchor-local discovery is one `(scope_id, parent_id)` derivation
+ *     seek capped at `MAX_ANCHOR_DERIVATION_ROWS` rows.
+ *  2a. Same-claim clusters are looked up only for anchor claim keys that pass
+ *     the query-token gate, capped at `MAX_CONTESTED_CLAIM_KEYS` keys and read
+ *     as `ORDER BY seq` so `idx_beliefs_scope_claim_seq` answers the order
+ *     with no temp B-tree.
+ *  2b. Explicit `contradictsBeliefIds` peers, forward and reverse, come from
+ *     bounded primary-key seeks; reverse referrers are the partial-index rows
+ *     filtered in RAM, so no `metadata_json LIKE` scan ever runs.
+ *  2c. The contested subject-entity family reuses the partial-index rows.
+ *  3. Opponent derivations and candidate evidence states are primary-key /
+ *     `idx_derivations_child` seeks, chunked at `SQL_IN_CHUNK`.
  *
  * Candidate peers are gathered *from the anchors outward*: the derivations
  * join is the only anchor-scoped entry point, so a scope with no belief derived
@@ -151,32 +283,30 @@ export function findContestedSiblingEvidence(
     .map((token) => token.trim().toLowerCase())
     .filter((token) => token.length >= 3);
 
-  // ---- 1. Anchor-local belief discovery -----------------------------------
+  // ---- 1. Bounded anchor-local belief discovery ---------------------------
   //
   // Only beliefs actually derived from the requested anchors can start a
-  // dispute for this recall. The lookup rides `idx_derivations_parent` plus the
-  // `beliefs` primary key, so it is proportional to the anchor count rather
-  // than the number of active beliefs in the scope. When nothing is derived
-  // from the anchors this returns before any scope-wide belief query runs.
-  const anchorRows = db
-    .prepare(
-      `SELECT DISTINCT b.id AS id,
-              b.claim_key AS claim_key,
-              b.normalized_content AS normalized_content,
-              b.standing AS standing,
-              b.metadata_json AS metadata_json,
-              d.parent_id AS evidence_id
-         FROM derivations d
-         JOIN beliefs b ON b.id = d.child_id
-        WHERE d.parent_type = 'evidence'
-          AND d.scope_id = ?
-          AND d.parent_id IN (${placeholders(anchors.length)})
-          AND b.scope_id = ?
-          AND b.standing NOT IN ('retracted', 'superseded')
-          AND b.expired_at IS NULL
-        ORDER BY id ASC`,
-    )
-    .all<AnchorBeliefRow>(scopeId, ...anchors, scopeId);
+  // dispute for this recall. The lookup rides `idx_derivations_scope_parent`
+  // plus the `beliefs` primary key and is capped at
+  // `MAX_ANCHOR_DERIVATION_ROWS` rows, so a mega-hub of derivation-linked
+  // relation beliefs cannot hydrate the whole scope or build a large sort.
+  // When nothing live derives from the anchors this returns before any
+  // scope-wide belief query runs.
+  const anchorRows: AnchorBeliefRow[] = [];
+  let truncated = false;
+  for (const anchorChunk of chunked(anchors)) {
+    const remaining = MAX_ANCHOR_DERIVATION_ROWS - anchorRows.length;
+    if (remaining <= 0) {
+      truncated = true;
+      break;
+    }
+    const rows = db
+      .prepare(anchorBeliefsSql(anchorChunk.length))
+      .all<AnchorBeliefRow>(scopeId, ...anchorChunk, scopeId, remaining);
+    if (rows.length >= remaining) truncated = true;
+    anchorRows.push(...rows);
+    if (truncated) break;
+  }
   if (anchorRows.length === 0) return result;
 
   // The active-belief map starts as the anchor set and grows only with the
@@ -196,41 +326,139 @@ export function findContestedSiblingEvidence(
       });
     }
   };
-
-  for (const row of anchorRows) {
-    hydrate([row]);
-    let anchorSet = beliefAnchors.get(row.id);
+  const attachAnchor = (beliefId: string, evidenceId: string): void => {
+    let anchorSet = beliefAnchors.get(beliefId);
     if (!anchorSet) {
       anchorSet = new Set<string>();
-      beliefAnchors.set(row.id, anchorSet);
+      beliefAnchors.set(beliefId, anchorSet);
     }
-    anchorSet.add(row.evidence_id);
+    anchorSet.add(evidenceId);
+  };
+
+  const anchorEvidenceSet = new Set(anchors);
+  for (const row of anchorRows) {
+    hydrate([row]);
+    attachAnchor(row.id, row.evidence_id);
   }
+
+  // ---- 0a. Live contested beliefs of the scope ----------------------------
+  //
+  // One partial-index read, reused by Step 2c. A contested belief derived from
+  // an anchor is a dispute by definition, so it is attached to its anchors
+  // regardless of how many normal beliefs the Step 1 cap admitted.
+  const contestedRows = db
+    .prepare(CONTESTED_BELIEFS_SQL)
+    .all<BeliefRow>(scopeId, MAX_PARTIAL_INDEX_ROWS);
+  const contestedById = new Map<string, BeliefRow>();
+  for (const row of contestedRows) contestedById.set(row.id, row);
+
+  // ---- 0b. Live explicit `contradictsBeliefIds` beliefs -------------------
+  //
+  // These rows are both explicit-contradiction anchor candidates and the
+  // complete reverse-contradiction referrer pool. When Step 1 truncated, the
+  // pool must be read unfiltered so a dispute cannot hide behind the cap;
+  // otherwise it is narrowed to the beliefs that actually reference an anchor
+  // belief id. Either way the partial index answers `scope_id` and no
+  // `metadata_json LIKE` scan runs.
+  const contradictionRows: BeliefRow[] = [];
+  if (truncated) {
+    contradictionRows.push(
+      ...db
+        .prepare(`${CONTRADICTS_BELIEFS_BASE} ORDER BY id ASC LIMIT ?`)
+        .all<BeliefRow>(scopeId, MAX_PARTIAL_INDEX_ROWS),
+    );
+  } else {
+    const referrerTargets = [...beliefAnchors.keys()].sort();
+    for (const chunk of chunked(referrerTargets)) {
+      const matches = chunk.map(() => "instr(metadata_json, ?) > 0").join(" OR ");
+      contradictionRows.push(
+        ...db
+          .prepare(`${CONTRADICTS_BELIEFS_BASE} AND (${matches}) ORDER BY id ASC LIMIT ?`)
+          .all<BeliefRow>(scopeId, ...chunk, MAX_PARTIAL_INDEX_ROWS),
+      );
+    }
+  }
+  for (const row of contradictionRows) {
+    if (row.standing === "contested" && !contestedById.has(row.id)) {
+      contestedById.set(row.id, row);
+    }
+  }
+
+  // Attach the disputes discovered above to the anchors they derive from. One
+  // chunked `idx_derivations_child` read resolves both partial-index slices,
+  // and the scope / parent-type / anchor checks run in RAM.
+  if (truncated) {
+    const disputeRowsById = new Map<string, BeliefRow>();
+    for (const row of contestedRows) disputeRowsById.set(row.id, row);
+    for (const row of contradictionRows) disputeRowsById.set(row.id, row);
+    for (const chunk of chunked([...disputeRowsById.keys()].sort())) {
+      const edges = db
+        .prepare(derivationsByChildSql(chunk.length))
+        .all<DerivationRow>(...chunk);
+      for (const edge of edges) {
+        if (edge.scope_id !== scopeId || edge.parent_type !== "evidence") continue;
+        if (!anchorEvidenceSet.has(edge.evidence_id)) continue;
+        const row = disputeRowsById.get(edge.belief_id);
+        if (!row) continue;
+        hydrate([row]);
+        attachAnchor(edge.belief_id, edge.evidence_id);
+      }
+    }
+  }
+
   const anchorBeliefIds = [...beliefAnchors.keys()].sort();
+  const anchorBeliefIdSet = new Set(anchorBeliefIds);
+
+  const matchesQuery = (belief: ActiveBelief): boolean => {
+    if (queryTokens.length === 0) return true;
+    const haystack = `${belief.claimKey} ${belief.normalizedContent}`.toLowerCase();
+    return queryTokens.some((token) => haystack.includes(token));
+  };
 
   // ---- 2a. Same-claim clusters --------------------------------------------
   //
-  // One bounded indexed lookup per anchor claim key. A generic key spanning
-  // thousands of unrelated documents costs a short `LIMIT`ed scan and is then
-  // rejected as "not one two-sided dispute" without hydrating its rows.
-  const clusterIds = new Map<string, readonly string[] | null>();
-  const anchorClaimKeys = new Set<string>();
+  // One bounded indexed lookup per anchor claim key that passes the query
+  // gate. The keys are prioritised — contested first, then higher query-token
+  // overlap, then lexicographic — and capped at `MAX_CONTESTED_CLAIM_KEYS`, so
+  // a hub of thousands of distinct claim keys costs at most 64 short seeks. A
+  // generic key spanning thousands of unrelated documents is then rejected as
+  // "not one two-sided dispute" without hydrating its rows.
+  const claimKeyCandidates = new Map<
+    string,
+    { claimKey: string; contested: boolean; overlap: number }
+  >();
   for (const beliefId of anchorBeliefIds) {
     const belief = beliefs.get(beliefId);
-    if (belief && belief.claimKey.length > 0) anchorClaimKeys.add(belief.claimKey);
+    if (!belief || belief.claimKey.length === 0 || !matchesQuery(belief)) continue;
+    const haystack = `${belief.claimKey} ${belief.normalizedContent}`.toLowerCase();
+    const candidate = {
+      claimKey: belief.claimKey,
+      contested: belief.standing === "contested",
+      overlap: queryTokens.filter((token) => haystack.includes(token)).length,
+    };
+    const existing = claimKeyCandidates.get(candidate.claimKey);
+    if (
+      !existing ||
+      (candidate.contested && !existing.contested) ||
+      (candidate.contested === existing.contested && candidate.overlap > existing.overlap)
+    ) {
+      claimKeyCandidates.set(candidate.claimKey, candidate);
+    }
   }
+  const anchorClaimKeys = [...claimKeyCandidates.values()]
+    .sort((left, right) => {
+      if (left.contested !== right.contested) return left.contested ? -1 : 1;
+      if (left.overlap !== right.overlap) return right.overlap - left.overlap;
+      if (left.claimKey === right.claimKey) return 0;
+      return left.claimKey < right.claimKey ? -1 : 1;
+    })
+    .slice(0, MAX_CONTESTED_CLAIM_KEYS)
+    .map((candidate) => candidate.claimKey);
+
+  const clusterIds = new Map<string, readonly string[] | null>();
   for (const claimKey of anchorClaimKeys) {
     const rows = db
-      .prepare(
-        `SELECT id, claim_key, normalized_content, standing, metadata_json
-           FROM beliefs
-          WHERE scope_id = ?
-            AND claim_key = ?
-            AND standing NOT IN ('retracted', 'superseded')
-            AND expired_at IS NULL
-          ORDER BY id ASC
-          LIMIT ?`,
-      )
+      .prepare(CLAIM_CLUSTER_SQL)
       .all<BeliefRow>(scopeId, claimKey, maxClusterSize + 1);
     if (rows.length > maxClusterSize) {
       clusterIds.set(claimKey, null);
@@ -238,16 +466,18 @@ export function findContestedSiblingEvidence(
     }
     clusterIds.set(
       claimKey,
-      rows.map((row) => row.id),
+      rows.map((row) => row.id).sort(),
     );
     hydrate(rows);
   }
 
   // ---- 2b. Explicit `contradictsBeliefIds` peers --------------------------
   //
-  // Forward references come from the anchor beliefs themselves. Reverse
-  // references need one metadata probe bounded to the anchor belief ids and to
-  // this scope (no JSON parsing happens unless the id really occurs).
+  // Forward references come from the anchor beliefs themselves and hydrate
+  // through primary-key seeks. Reverse references are the `0b` partial-index
+  // rows whose targets intersect the anchor set — the referrer pool is built
+  // entirely in RAM, so the old full-scope `metadata_json LIKE ?` probe is
+  // gone and no variable limit can ever be hit.
   const forwardIds = new Set<string>();
   for (const beliefId of anchorBeliefIds) {
     const belief = beliefs.get(beliefId);
@@ -257,42 +487,17 @@ export function findContestedSiblingEvidence(
       forwardIds.add(targetId);
     }
   }
-  if (forwardIds.size > 0) {
-    const ids = [...forwardIds].sort();
-    hydrate(
-      db
-        .prepare(
-          `SELECT id, claim_key, normalized_content, standing, metadata_json
-             FROM beliefs
-            WHERE scope_id = ?
-              AND id IN (${placeholders(ids.length)})
-              AND standing NOT IN ('retracted', 'superseded')
-              AND expired_at IS NULL
-            ORDER BY id ASC`,
-        )
-        .all<BeliefRow>(scopeId, ...ids),
-    );
+  for (const chunk of chunked([...forwardIds].sort())) {
+    const rows = db.prepare(beliefByIdSql(chunk.length)).all<HydratedBeliefRow>(...chunk);
+    hydrate(rows.filter((row) => isLiveBelief(row, scopeId)));
   }
 
   const referrersByTarget = new Map<string, Set<string>>();
-  const reversePatterns = anchorBeliefIds.map((id) => `%"${escapeLike(id)}"%`);
-  const referrerRows = db
-    .prepare(
-      `SELECT id, claim_key, normalized_content, standing, metadata_json
-         FROM beliefs
-        WHERE scope_id = ?
-          AND standing NOT IN ('retracted', 'superseded')
-          AND expired_at IS NULL
-          AND metadata_json IS NOT NULL
-          AND (${reversePatterns.map(() => "metadata_json LIKE ? ESCAPE '\\'").join(" OR ")})
-        ORDER BY id ASC`,
-    )
-    .all<BeliefRow>(scopeId, ...reversePatterns);
-  hydrate(referrerRows);
-  for (const row of referrerRows) {
-    const referrer = beliefs.get(row.id);
-    if (!referrer) continue;
-    for (const targetId of referrer.contradicts) {
+  for (const row of contradictionRows) {
+    const targets = parseContradicts(row.metadata_json);
+    let referencesAnchor = false;
+    for (const targetId of targets) {
+      if (anchorBeliefIdSet.has(targetId)) referencesAnchor = true;
       if (targetId === row.id) continue;
       let referrers = referrersByTarget.get(targetId);
       if (!referrers) {
@@ -301,6 +506,8 @@ export function findContestedSiblingEvidence(
       }
       referrers.add(row.id);
     }
+    // Hydrate only the referrers that actually oppose an anchor belief.
+    if (referencesAnchor) hydrate([row]);
   }
 
   // ---- 2c. Contested family on the same subject entity --------------------
@@ -309,7 +516,8 @@ export function findContestedSiblingEvidence(
   // different attribute keys (`acme#revenue` vs `acme#headcount`). Only
   // `contested` beliefs join a family, the family is capped at
   // `maxClusterSize` so an entity hub cannot leak every dispute, and the
-  // query-token relevance gate is applied per anchor in `opponentsOf`.
+  // query-token relevance gate is applied per anchor in `opponentsOf`. The
+  // `0a` partial-index rows are reused directly — no duplicate query.
   const familyPeers = new Map<string, Set<string>>();
   const contestedAnchorIds = anchorBeliefIds.filter(
     (beliefId) => beliefs.get(beliefId)?.standing === "contested",
@@ -320,19 +528,6 @@ export function findContestedSiblingEvidence(
       const prefix = subjectEntityPrefix(beliefs.get(beliefId)?.claimKey ?? "");
       if (prefix) prefixesByAnchor.set(beliefId, prefix);
     }
-
-    const contestedRows = db
-      .prepare(
-        `SELECT id, claim_key, normalized_content, standing, metadata_json
-           FROM beliefs
-          WHERE scope_id = ?
-            AND standing = 'contested'
-            AND expired_at IS NULL
-          ORDER BY id ASC`,
-      )
-      .all<BeliefRow>(scopeId);
-    const contestedById = new Map<string, BeliefRow>();
-    for (const row of contestedRows) contestedById.set(row.id, row);
 
     const addFamilyPeers = (anchorId: string, peerIds: ReadonlySet<string>): void => {
       for (const peerId of peerIds) {
@@ -353,7 +548,7 @@ export function findContestedSiblingEvidence(
 
     if (prefixesByAnchor.size > 0) {
       const byPrefix = new Map<string, Set<string>>();
-      for (const row of contestedRows) {
+      for (const row of contestedById.values()) {
         const prefix = subjectEntityPrefix(row.claim_key);
         if (!prefix) continue;
         let ids = byPrefix.get(prefix);
@@ -371,34 +566,40 @@ export function findContestedSiblingEvidence(
     }
 
     // Belief-level entity links (`entity_links.subject_type = 'belief'`).
-    const anchorEntityRows = db
-      .prepare(
-        `SELECT DISTINCT entity_id
-           FROM entity_links
-          WHERE scope_id = ?
-            AND subject_type = 'belief'
-            AND subject_id IN (${placeholders(contestedAnchorIds.length)})`,
-      )
-      .all<{ entity_id: string }>(scopeId, ...contestedAnchorIds);
-    const anchorEntityIds = [...new Set(anchorEntityRows.map((row) => row.entity_id))].sort();
-    if (anchorEntityIds.length > 0) {
-      const links = db
+    const anchorEntityIds = new Set<string>();
+    for (const chunk of chunked(contestedAnchorIds)) {
+      const anchorEntityRows = db
         .prepare(
-          `SELECT subject_id AS belief_id, entity_id
+          `SELECT DISTINCT entity_id
              FROM entity_links
             WHERE scope_id = ?
               AND subject_type = 'belief'
-              AND entity_id IN (${placeholders(anchorEntityIds.length)})`,
+              AND subject_id IN (${placeholders(chunk.length)})`,
         )
-        .all<{ belief_id: string; entity_id: string }>(scopeId, ...anchorEntityIds);
+        .all<{ entity_id: string }>(scopeId, ...chunk);
+      for (const row of anchorEntityRows) anchorEntityIds.add(row.entity_id);
+    }
+    const sortedAnchorEntityIds = [...anchorEntityIds].sort();
+    if (sortedAnchorEntityIds.length > 0) {
       const beliefsByEntity = new Map<string, Set<string>>();
-      for (const link of links) {
-        let ids = beliefsByEntity.get(link.entity_id);
-        if (!ids) {
-          ids = new Set<string>();
-          beliefsByEntity.set(link.entity_id, ids);
+      for (const chunk of chunked(sortedAnchorEntityIds)) {
+        const links = db
+          .prepare(
+            `SELECT subject_id AS belief_id, entity_id
+               FROM entity_links
+              WHERE scope_id = ?
+                AND subject_type = 'belief'
+                AND entity_id IN (${placeholders(chunk.length)})`,
+          )
+          .all<{ belief_id: string; entity_id: string }>(scopeId, ...chunk);
+        for (const link of links) {
+          let ids = beliefsByEntity.get(link.entity_id);
+          if (!ids) {
+            ids = new Set<string>();
+            beliefsByEntity.set(link.entity_id, ids);
+          }
+          ids.add(link.belief_id);
         }
-        ids.add(link.belief_id);
       }
       for (const linkedBeliefIds of beliefsByEntity.values()) {
         const family = new Set<string>();
@@ -413,12 +614,6 @@ export function findContestedSiblingEvidence(
       }
     }
   }
-
-  const matchesQuery = (belief: ActiveBelief): boolean => {
-    if (queryTokens.length === 0) return true;
-    const haystack = `${belief.claimKey} ${belief.normalizedContent}`.toLowerCase();
-    return queryTokens.some((token) => haystack.includes(token));
-  };
 
   // Opposing active beliefs for one anchor belief id: the bounded same-claim
   // cluster with differing normalized content, explicit contradiction
@@ -472,44 +667,41 @@ export function findContestedSiblingEvidence(
   }
   if (opponentIds.size === 0) return result;
 
-  const opponentList = [...opponentIds].sort();
-  const opponentEdges = db
-    .prepare(
-      `SELECT DISTINCT d.child_id AS belief_id, d.parent_id AS evidence_id
-         FROM derivations d
-        WHERE d.parent_type = 'evidence'
-          AND d.scope_id = ?
-          AND d.child_id IN (${placeholders(opponentList.length)})`,
-    )
-    .all<DerivationRow>(scopeId, ...opponentList);
-
+  // ---- 3. Opponent evidence and candidate state ---------------------------
+  //
+  // Both reads are seeks, never scope scans: `idx_derivations_child` for the
+  // opponent derivations and the `evidence` primary key for the candidate
+  // state, with the scope / status / expiry checks in RAM.
   const evidenceByOpponent = new Map<string, Set<string>>();
-  for (const edge of opponentEdges) {
-    let evidenceIds = evidenceByOpponent.get(edge.belief_id);
-    if (!evidenceIds) {
-      evidenceIds = new Set<string>();
-      evidenceByOpponent.set(edge.belief_id, evidenceIds);
+  for (const chunk of chunked([...opponentIds].sort())) {
+    const opponentEdges = db
+      .prepare(derivationsByChildSql(chunk.length))
+      .all<DerivationRow>(...chunk);
+    for (const edge of opponentEdges) {
+      if (edge.scope_id !== scopeId || edge.parent_type !== "evidence") continue;
+      let evidenceIds = evidenceByOpponent.get(edge.belief_id);
+      if (!evidenceIds) {
+        evidenceIds = new Set<string>();
+        evidenceByOpponent.set(edge.belief_id, evidenceIds);
+      }
+      evidenceIds.add(edge.evidence_id);
     }
-    evidenceIds.add(edge.evidence_id);
   }
 
   // HARD INVARIANT guard: candidate sibling evidence must still be active in
   // this scope. Retracted, expired or cross-scope rows are dropped here even if
   // the caller's visible set is stale.
-  const candidateEvidenceIds = [...new Set([...evidenceByOpponent.values()].flatMap((s) => [...s]))].sort();
+  const candidateEvidenceIds = [
+    ...new Set([...evidenceByOpponent.values()].flatMap((set) => [...set])),
+  ].sort();
   const activeEvidence = new Set<string>();
-  if (candidateEvidenceIds.length > 0) {
-    const rows = db
-      .prepare(
-        `SELECT id
-           FROM evidence
-          WHERE scope_id = ?
-            AND status = 'active'
-            AND expired_at IS NULL
-            AND id IN (${placeholders(candidateEvidenceIds.length)})`,
-      )
-      .all<IdRow>(scopeId, ...candidateEvidenceIds);
-    for (const row of rows) activeEvidence.add(row.id);
+  for (const chunk of chunked(candidateEvidenceIds)) {
+    const rows = db.prepare(evidenceByIdSql(chunk.length)).all<EvidenceStateRow>(...chunk);
+    for (const row of rows) {
+      if (row.scope_id !== scopeId) continue;
+      if (row.status !== "active" || row.expired_at !== null) continue;
+      activeEvidence.add(row.id);
+    }
   }
 
   const collected = new Map<string, Set<string>>();
