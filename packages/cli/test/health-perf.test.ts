@@ -1,16 +1,17 @@
 /**
  * Wave 4 P1 — pure read-only, fast `GET /health` (doc 21 §1.4 and §4).
  *
- * Four product-visible promises are pinned here:
+ * Five product-visible promises are pinned here:
  *
  * 1. An authenticated `GET /health` proves the key (hash, active, revocation)
  *    but NEVER touches the credential: no `request_count`, no `last_used_at`,
  *    no SQLite write lock — while a business route (`POST /v1/recall`) with the
  *    same key still counts its use.
- * 2. The expensive store-wide counters are memoized per engine behind a 5 s TTL
- *    and an O(1) write watermark, so back-to-back probes run zero `COUNT(*)`
- *    walks while `recordEvidence`, `forget` and `createScope` are reflected on
- *    the very next probe (no stale `/health`).
+ * 2. The expensive store-wide counters are memoized per engine behind a
+ *    complete O(1) write watermark and **no TTL**, so back-to-back probes run
+ *    zero `COUNT(*)` walks while `recordEvidence`, `forget`, `createScope` and
+ *    same-connection enrichment inserts are reflected on the very next probe
+ *    (no stale `/health`).
  * 3. `abstentions` reads the indexed `beyond_reachability` column when the
  *    schema carries it, and only falls back to the legacy reason-code scan on
  *    pre-migration databases.
@@ -21,6 +22,9 @@
  *    the very next probe while not one `COUNT(*)` runs against `evidence`,
  *    `beliefs`, `subject_mentions`, `semantic_gain_edges`, `evidence_links` or
  *    `claim_facets`.
+ *
+ * Wave 6C additionally pins that the old 5 s recount window is gone: an idle
+ * database probed 60 s later (12× the retired TTL) still pays zero table walks.
  */
 
 import { mkdtempSync, rmSync } from "node:fs";
@@ -272,8 +276,8 @@ describe("/health counters are cached but never stale", () => {
     expect(coldWalks.length).toBeGreaterThan(0);
     expectCountsMatchStore(engine, cold.body);
 
-    // Second probe within the TTL and with an unchanged watermark: no table
-    // walks at all, only the O(1) watermark seeks.
+    // Second probe with an unchanged watermark: no table walks at all, only
+    // the O(1) watermark seeks — not even a clock check, because there is no TTL.
     seen.length = 0;
     const warm = await probeHealth(server);
     // Snapshot before any test-side SQL joins the same spy.
@@ -328,7 +332,7 @@ describe("/health counters are cached but never stale", () => {
     expectCountsMatchStore(engine, scoped.body);
   });
 
-  test("recordEvidence is reflected on the next probe without waiting out the TTL", async () => {
+  test("recordEvidence is reflected on the next probe without waiting out any TTL", async () => {
     const { engine, signer } = setup();
     const server = startServer(engine, signer);
     expect((await probeHealth(server)).body.evidenceCount).toBe(0);
@@ -354,10 +358,133 @@ describe("/health counters are cached but never stale", () => {
     expect(after.body.evidenceCount).toBe(3);
     expectCountsMatchStore(engine, after.body);
   });
+
+  // -------------------------------------------------------------------------
+  // 2a. No periodic recount: an idle database stays O(1) forever (Wave 6C)
+  // -------------------------------------------------------------------------
+
+  test("an idle database never pays a periodic recount, even 60 s later", async () => {
+    const { engine, signer } = setup();
+    for (let index = 0; index < 2; index += 1) {
+      await engine.recordEvidence(
+        {
+          scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+          content: `Orchid protocol memo ${index}.`,
+          sourceUri: `test://orchid/memo-${index}.md`,
+          sourceClass: "test",
+          assertedBy: signer.principalId,
+        },
+        signer,
+      );
+    }
+    const server = startServer(engine, signer);
+    // Prime every cache entry: from here on the store is unchanged.
+    const primed = await probeHealth(server);
+    expect(primed.status).toBe(200);
+    expect(primed.body.evidenceCount).toBe(2);
+    expectCountsMatchStore(engine, primed.body);
+
+    const realNow = Date.now;
+    const seen = recordPrepared(engine);
+    let statements: string[] = [];
+    try {
+      // 60 s = 12× the retired 5 s TTL: the old cache would have recounted here.
+      Date.now = () => realNow() + 60_000;
+      const later = await probeHealth(server);
+      // Snapshot before any test-side SQL joins the same spy.
+      statements = [...seen];
+      expect(later.status).toBe(200);
+      expect(later.body.evidenceCount).toBe(2);
+      expectCountsMatchStore(engine, later.body);
+    } finally {
+      Date.now = realNow;
+    }
+
+    // Not one table walk against any of the seven counted tables, nor traces.
+    expect(statements.filter((sql) => COUNT_WALK.test(sql))).toEqual([]);
+    // The answer is still an exact watermark probe, not a frozen snapshot.
+    expect(statements.filter((sql) => /MAX\(seq\)|MAX\(rowid\)/u.test(sql)).length)
+      .toBeGreaterThanOrEqual(2);
+  });
+
+  // -------------------------------------------------------------------------
+  // 2a′. Same-connection enrichment inserts are exact on the next probe
+  // -------------------------------------------------------------------------
+
+  test("an enrichment insert with no audit row is counted on the next probe", async () => {
+    const { engine, signer } = setup();
+    const server = startServer(engine, signer);
+    const primed = await probeHealth(server);
+    expect(primed.status).toBe(200);
+    expect(primed.body.gainEdges).toBe(0);
+    expect(primed.body.claimFacets).toBe(0);
+    const auditBefore = sqlCount(engine, "SELECT COALESCE(MAX(seq), 0) AS n FROM audit_log");
+
+    // Write the enrichment tables directly, bypassing the WriteGateway: no
+    // `audit_log` row and no `data_version` bump — only the rowid moves.
+    const now = Date.now();
+    engine.db
+      .prepare(
+        `INSERT INTO semantic_gain_edges
+           (scope_id, src_evidence_id, dst_evidence_id, gain, label_forward, label_backward,
+            model_id, src_content_hash, dst_content_hash, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        DEFAULT_PRIVATE_SCOPE_ID,
+        "ev:health-gain-src",
+        "ev:health-gain-dst",
+        0.7,
+        "supports",
+        "supported_by",
+        "model:test",
+        "hash:src",
+        "hash:dst",
+        now,
+      );
+    engine.db
+      .prepare(
+        `INSERT INTO claim_facets
+           (id, scope_id, evidence_id, belief_id, subject_entity_id, claim_key, attribute,
+            value_summary, supersedes_claim_id, content_hash, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "facet:health-1",
+        DEFAULT_PRIVATE_SCOPE_ID,
+        "ev:health-gain-src",
+        null,
+        "entity:orchid",
+        "budget",
+        "amount",
+        "40k EUR",
+        null,
+        "hash:src",
+        now,
+      );
+
+    expect(sqlCount(engine, "SELECT COALESCE(MAX(seq), 0) AS n FROM audit_log")).toBe(auditBefore);
+
+    const response = await probeHealth(server);
+    expect(response.status).toBe(200);
+    // Exact immediately: the per-table rowid watermarks caught the insert.
+    expect(response.body.gainEdges).toBe(1);
+    expect(response.body.claimFacets).toBe(1);
+    expect(response.body.gainEdges).toBe(
+      sqlCount(engine, "SELECT COUNT(*) AS n FROM semantic_gain_edges"),
+    );
+    expect(response.body.claimFacets).toBe(
+      sqlCount(engine, "SELECT COUNT(*) AS n FROM claim_facets"),
+    );
+    expectCountsMatchStore(engine, response.body);
+  });
 });
 
 // ---------------------------------------------------------------------------
 // 2b. Store counts and abstentions are cached independently (Wave 5B)
+//
+// The trace epoch also carries `auditMaxSeq` so a `forget` that scrubs traces
+// is caught; that costs one indexed scalar, never a store recount.
 // ---------------------------------------------------------------------------
 
 describe("/health trace and store counts are cached independently", () => {
@@ -420,7 +547,7 @@ describe("/health trace and store counts are cached independently", () => {
     expectCountsMatchStore(engine, response.body);
   });
 
-  test("a store write refreshes the store counts without counting traces", async () => {
+  test("a store write refreshes the store counts and costs abstentions one indexed scalar", async () => {
     const { engine, signer } = setup();
     insertTraces(engine, DEFAULT_PRIVATE_SCOPE_ID, [
       { id: "trace:before-store-write", reasonCodes: '["covered"]', beyondReachability: 0 },
@@ -448,10 +575,14 @@ describe("/health trace and store counts are cached independently", () => {
     // The store part is exact immediately (audit watermark moved) …
     expect(response.body.evidenceCount).toBe(1);
     expect(statements.filter((sql) => STORE_COUNT_WALK.test(sql)).length).toBeGreaterThan(0);
-    // … while the trace part stays cached: no `traversal_traces` walk at all.
-    expect(
-      statements.filter((sql) => /COUNT\(\*\) AS n FROM traversal_traces\b/u.test(sql)),
-    ).toEqual([]);
+    // … and the trace part re-reads one indexed scalar at most: `auditMaxSeq` is
+    // part of the trace epoch (so `forget`'s trace scrub is caught), but that
+    // refresh is a single indexed scalar, never a recount of the store.
+    const traceWalks = statements.filter((sql) =>
+      /COUNT\(\*\) AS n FROM traversal_traces\b/u.test(sql),
+    );
+    expect(traceWalks).toHaveLength(1);
+    expect(traceWalks[0]).toContain("beyond_reachability = 1");
     expect(response.body.abstentions).toBe(0);
     expectCountsMatchStore(engine, response.body);
   });
