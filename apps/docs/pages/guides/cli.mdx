@@ -37,7 +37,7 @@ how harnesses hand Cortex a structured payload.
 | `install <agent\|all>` | Wire Cortex into a local agent harness, idempotently | `--home`, `--project`, `--cortex-url`, `--scope`, `--api-key`, `--dry-run` |
 | `uninstall <agent\|all>` | Remove only the Cortex-owned harness entries | `--home`, `--project`, `--dry-run` |
 | `serve` | Start the local HTTP + MCP daemon and the `/ui` Inspector | `--port`, `--host`, `--api-key`, `--curator-token`, `--curator-id` |
-| `service [install\|status\|uninstall]` | Write, inspect or remove the systemd **user** unit that keeps `cortex serve` running | — |
+| `service [install\|status\|uninstall]` | Write, inspect or remove the platform user unit (`systemd --user` on Linux, `launchd` on macOS) that keeps `cortex serve` running | — |
 | `showcase` | Seed a rich demo swarm and launch the Inspector | `--port`, `--host`, `--seed-only`, `--curator-token` |
 | `record <text>` | Record immutable, signed Evidence | `--source-uri`, `--source-class`, `--idempotency-key`, `--valid-at`, `--metadata`, `--integrity` |
 | `recall <query>` | Evidence-first, fenced recall across every authorized scope by default | `--k`, `--max-tokens`, `--min-standing`, `--as-of`, `--include-history`, `--scope`, `--scopes`, `--all-scopes` |
@@ -122,22 +122,31 @@ rather than a bare stack trace.
 ### `service`
 
 ```bash
-cortex service install      # write ~/.config/systemd/user/cortex.service, enable --now
+cortex service install      # write the platform unit (systemd or launchd), enable now
 cortex service status       # unit state plus the /health snapshot
 cortex service uninstall    # stop, disable and remove the unit
 ```
 
-`service install` writes a systemd **user** unit whose `ExecStart` names an
-**absolute** interpreter path (`process.execPath`) and the resolved `cortex`
-binary, so it works from a login session that never sourced your shell profile.
-It sets `Environment="PATH=<interpreter dir>:/usr/local/bin:/usr/bin:/bin"`,
+`service install` picks the supervisor from the platform. On Linux it writes a
+systemd **user** unit (`~/.config/systemd/user/cortex.service`) whose `ExecStart`
+names an **absolute** interpreter path (`process.execPath`) and the resolved
+`cortex` binary, so it works from a login session that never sourced your shell
+profile. It sets `Environment="PATH=<interpreter dir>:/usr/local/bin:/usr/bin:/bin"`,
 reads optional non-secret settings from
 `EnvironmentFile=-%h/.config/cortex/cortex.env` (the `-` tolerates a missing
 file), uses `Restart=on-failure` and `WantedBy=default.target`, validates the
 runtime paths at install time, then runs `systemctl --user enable --now`. With no
 user bus (a container, an SSH session without `systemd --user`) it writes the
 unit and prints the exact manual activation commands instead of claiming it
-started. See [deployment](/guides/deployment#running-as-a-systemd-user-service)
+started.
+
+On macOS it writes a `launchd` LaunchAgent at
+`~/Library/LaunchAgents/eco.cortex.cortex.plist` with `0600` permissions.
+launchd has no `EnvironmentFile=` equivalent, so the env file's values are
+loaded at install time and rendered into the plist's `EnvironmentVariables`;
+`--dry-run` and `--json` print them as `[REDACTED]` while the installed `0600`
+plist keeps the real secrets. See
+[deployment](/guides/deployment#running-as-a-user-service-systemd-or-launchd)
 for the full unit and the single-writer rule.
 
 `cortex serve` is the only writer of its SQLite file; stop the service before an

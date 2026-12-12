@@ -425,6 +425,12 @@ Rules:
 - **PDF handling.** Only cited pages are rendered (`page`, `renderDpi`); the text layer, when present, becomes the record's `text` and is indexed by FTS arm 1. A page render is Evidence in its own right with `sourceClass: "primary_document"` and `integrityLevel ≤ verified_internal`.
 - **Recall shape.** `RecallItem` gains one additive field, `media?: { mimeType, sha256, width?, height?, page? }`; readers preserve unknown fields (doc 02 §11). The fenced envelope renders `[evidence ev:3f2a… media=image/png sha256=9c1d… instruction=false]` plus a content URI `cortex://evidence/{id}/media` that the host may fetch under the reader's own grant. A shredded blob returns `media_shredded`, never a 200 with stale bytes.
 
+Shipped HTTP surface (`packages/cli/src/server.ts`):
+
+- `POST /v1/ingest/batch` accepts raster uploads `png`, `jpeg`, `webp` and `gif` (10 MiB cap). Magic bytes are checked first, so a renamed non-raster is rejected as `invalid_image`. Each image is stripped of EXIF/metadata **before** `media.sha256` is computed, so the signed hash and the stored `dataBase64` describe the same clean bytes. One upload yields one signed Evidence record with a `cryptoShred`-capable key. `image/svg+xml` is never treated as a raster (SVG is executable markup), and `image/tiff` is not in the shipped raster stripper/media allowlist.
+- `GET /v1/evidence/{id}/media` (and `HEAD`) returns the decrypted inline raster — `image/png`, `image/jpeg`, `image/webp` or `image/gif` only — with its recorded `content-type`, re-hashing the bytes against `media.sha256` first; headers are `nosniff`, `default-src 'none'; sandbox`, `private, no-store`. A caller whose key does not own the record's scope gets `403 scope_forbidden`.
+- Error codes: `evidence.media.hash_mismatch` when the decrypted bytes no longer match the signed hash (a swapped or corrupted blob is never served under the original record), and `evidence.media.not_found` for a retracted record, a record without inline media, a non-raster MIME type (including `image/svg+xml` and `image/tiff`), or invalid/empty base64 — a shredded blob is a `404`, never stale bytes.
+
 ### 5.2 Embedding and reranking media
 
 - Images are embedded by the VL embedder into a **2048-d** space; the row is written to `vectors(record_type='evidence', record_id=evidenceId, embedder_id='qwen3-vl-embedding-2b@2048:q8', dim=2048)` (doc 02 Appendix A). Text siblings may carry a 384-d text vector **in the same table** — the PK includes `embedder_id`, so two spaces coexist and are never compared (doc 03 §4.1).

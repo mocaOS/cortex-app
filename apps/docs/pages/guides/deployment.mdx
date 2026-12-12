@@ -1,6 +1,6 @@
 ---
 title: Deployment
-description: Run Cortex as a local daemon, a systemd user service or a team replica — serve flags, CORTEX_HOST/CORTEX_PORT, state layout, single-writer imports, backups, reverse proxy, and the hub and cortexd roadmap.
+description: Run Cortex as a local daemon, a systemd or launchd user service, or a team replica — serve flags, CORTEX_HOST/CORTEX_PORT, state layout, single-writer imports, backups, reverse proxy, and the hub and cortexd roadmap.
 ---
 
 Cortex deploys as one process over one SQLite file. There is no external
@@ -45,10 +45,11 @@ Back up by copying the directory after a checkpoint, or use SQLite's online
 backup. Restoring the identity alongside the database preserves every signature
 and the audit head.
 
-## Running as a systemd user service
+## Running as a user service (systemd or launchd)
 
-For an always-on single-user daemon, a systemd **user** unit keeps `cortex serve`
-under the same login session and restarts it on failure without root:
+For an always-on single-user daemon, `cortex service` keeps `cortex serve`
+under the same login session and restarts it on failure without root. The same
+three verbs work on both supported supervisors:
 
 ```bash
 cortex service install              # write the unit and enable it now
@@ -56,11 +57,20 @@ cortex service status               # unit state plus the /health snapshot
 cortex service uninstall            # stop, disable and remove the unit
 ```
 
-`cortex service install` writes `~/.config/systemd/user/cortex.service`,
-validates the runtime paths, and runs `systemctl --user enable --now`. When the
-user bus is absent (a container, an SSH session without `systemd --user`) it
-leaves the unit in place and prints the exact manual activation commands
-instead of pretending it started. An equivalent unit by hand:
+On Linux the backend is `systemd --user` and `cortex service install` writes
+`~/.config/systemd/user/cortex.service`, validates the runtime paths, and runs
+`systemctl --user enable --now`. When the user bus is absent (a container, an
+SSH session without `systemd --user`) it leaves the unit in place and prints the
+exact manual activation commands instead of pretending it started.
+
+On macOS the backend is `launchd` and `cortex service install` writes a
+LaunchAgent at `~/Library/LaunchAgents/eco.cortex.cortex.plist` with `0600`
+permissions, then loads it with `launchctl`. launchd has no
+`EnvironmentFile=` equivalent, so `~/.config/cortex/cortex.env` is read at
+install time and its values are rendered into the plist's
+`EnvironmentVariables`; `--dry-run` and `--json` print those values as
+`[REDACTED]` while the on-disk `0600` plist keeps the real secrets. An
+equivalent systemd unit by hand:
 
 ```ini
 [Unit]

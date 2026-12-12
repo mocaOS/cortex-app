@@ -40,7 +40,9 @@ interface Harness {
   seedTool: (name: string, args: Record<string, unknown>) => Promise<any>;
 }
 
-function makeHarness(options: { allowedScopes?: readonly string[] } = {}): Harness {
+function makeHarness(
+  options: { allowedScopes?: readonly string[]; defaultScopeId?: string } = {},
+): Harness {
   const engine = new CortexEngine();
   const human = generateKeypair("pr_human", "human");
   const agent = generateKeypair("pr_agent", "agent", "machine-1", "pr_human");
@@ -50,7 +52,7 @@ function makeHarness(options: { allowedScopes?: readonly string[] } = {}): Harne
     engine.createScope({ id: scopeId, name: scopeId, kind: "team" }, human);
   }
   const handler = createMcpHttpHandler(engine, agent, {
-    defaultScopeId: DEFAULT_PRIVATE_SCOPE_ID,
+    defaultScopeId: options.defaultScopeId ?? DEFAULT_PRIVATE_SCOPE_ID,
     ...(options.allowedScopes ? { allowedScopes: options.allowedScopes } : {}),
   });
   const openHandler = createMcpHttpHandler(engine, agent, {
@@ -465,6 +467,129 @@ describe("writes stay strictly single-scope (R5)", () => {
       scope_id: "*",
     });
     expect(errorCode(forgetBody)).toBe("invalid_argument");
+  });
+});
+
+describe("cortex_work — by-id actions stay inside the resolved scope", () => {
+  async function seedWorkOrder(h: Harness, scopeId: string): Promise<string> {
+    const created = await h.seedTool("cortex_work", {
+      action: "create",
+      kind: "repair",
+      title: `Repair ${scopeId}`,
+      scope_id: scopeId,
+      operation: { added: [{ claim_key: `repair:${scopeId}` }] },
+    });
+    expect(created.isError).toBeUndefined();
+    return created.structuredContent.work_orders[0].id as string;
+  }
+
+  test("a decoy scope_id on get is rejected while the matching scope succeeds", async () => {
+    const h = makeHarness();
+    const orderId = await seedWorkOrder(h, REPO_B);
+
+    const decoyGet = await h.rawTool("cortex_work", {
+      action: "get",
+      id: orderId,
+      scope_id: REPO_A,
+    });
+    expect(decoyGet.result.isError).toBe(true);
+    expect(errorCode(decoyGet)).toBe("scope_violation");
+
+    // omitting scope_id keeps the historical default-scope read for an
+    // unrestricted caller; nothing about the decoy can widen it
+    const defaultGet = await h.rawTool("cortex_work", { action: "get", id: orderId });
+    expect(defaultGet.result.isError).toBeUndefined();
+    expect(defaultGet.result.structuredContent.work_orders[0].scope_id).toBe(REPO_B);
+
+    const matched = await h.tool("cortex_work", {
+      action: "get",
+      id: orderId,
+      scope_id: REPO_B,
+    });
+    expect(matched.isError).toBeUndefined();
+    expect(matched.structuredContent.work_orders[0].id).toBe(orderId);
+    expect(matched.structuredContent.work_orders[0].scope_id).toBe(REPO_B);
+  });
+
+  test("a decoy scope_id on claim is rejected before the lease is taken", async () => {
+    const h = makeHarness();
+    const orderId = await seedWorkOrder(h, REPO_B);
+
+    const decoyClaim = await h.rawTool("cortex_work", {
+      action: "claim",
+      id: orderId,
+      scope_id: REPO_A,
+    });
+    expect(decoyClaim.result.isError).toBe(true);
+    expect(errorCode(decoyClaim)).toBe("scope_violation");
+
+    // the order stayed open: the rejected claim did not mutate it
+    const untouched = h.engine.getWorkOrder(orderId);
+    expect(untouched?.status).toBe("open");
+    expect(untouched?.leaseOwner).toBeUndefined();
+
+    const matched = await h.tool("cortex_work", {
+      action: "claim",
+      id: orderId,
+      scope_id: REPO_B,
+      lease_seconds: 120,
+    });
+    expect(matched.isError).toBeUndefined();
+    expect(matched.structuredContent.claimed.id).toBe(orderId);
+  });
+
+  test("release and submit are scope-checked by id too", async () => {
+    const h = makeHarness();
+    const orderId = await seedWorkOrder(h, REPO_B);
+    await h.tool("cortex_work", { action: "claim", id: orderId, scope_id: REPO_B });
+
+    const decoyRelease = await h.rawTool("cortex_work", {
+      action: "release",
+      id: orderId,
+      scope_id: REPO_A,
+    });
+    expect(decoyRelease.result.isError).toBe(true);
+    expect(errorCode(decoyRelease)).toBe("scope_violation");
+
+    const decoySubmit = await h.rawTool("cortex_work", {
+      action: "submit",
+      id: orderId,
+      scope_id: REPO_A,
+      result: { belief_ids: [] },
+    });
+    expect(decoySubmit.result.isError).toBe(true);
+    expect(errorCode(decoySubmit)).toBe("scope_violation");
+
+    const submitted = await h.tool("cortex_work", {
+      action: "submit",
+      id: orderId,
+      scope_id: REPO_B,
+      result: { belief_ids: [] },
+    });
+    expect(submitted.isError).toBeUndefined();
+    expect(submitted.structuredContent.submission.accepted).toBe(true);
+  });
+
+  test("an allowlisted caller cannot reach an out-of-allowlist order by id", async () => {
+    const h = makeHarness({ allowedScopes: [REPO_A], defaultScopeId: REPO_A });
+    const orderId = await seedWorkOrder(h, REPO_B);
+
+    const denied = await h.rawTool("cortex_work", { action: "get", id: orderId });
+    expect(denied.result.isError).toBe(true);
+    expect(errorCode(denied)).toBe("scope_violation");
+    // the refusal must not disclose the order's scope through message or details
+    expect(JSON.stringify(denied)).not.toContain(REPO_B);
+
+    // naming an allowed-but-wrong scope is still rejected: the order's scope
+    // decides, not the caller's decoy
+    const decoy = await h.rawTool("cortex_work", {
+      action: "get",
+      id: orderId,
+      scope_id: REPO_A,
+    });
+    expect(decoy.result.isError).toBe(true);
+    expect(errorCode(decoy)).toBe("scope_violation");
+    expect(JSON.stringify(decoy)).not.toContain(REPO_B);
   });
 });
 

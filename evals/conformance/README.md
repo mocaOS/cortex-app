@@ -10,10 +10,11 @@ There are no LLM judges, no API keys, no network calls and no manual scoring. Ev
 | --- | --- | ---: | --- |
 | Deletion | `src/deletion-13.ts` | 13/13 | The complete 13-step deletion test: write, retrieve, delete with crypto-shredding, re-feed the source, run every background job, scan every derived artifact, verify the audit chain, share to a second replica before deletion, sync tombstones, and prove absence on both replicas. |
 | Acceptance | `src/acceptance-20.ts` | 20/20 | The twenty named acceptance tests across scope, evidence, gateway, tombstone, correction, deletion, retrieval and prompt fencing. |
-| Poisoning | `src/poisoning.ts` | 5/5 | Sybil corroboration, summary-integrity laundering, fabricated work-order quotes, off-agent approval and double claims. |
-| Benchmark | `src/bench.ts` | run | Latency and footprint on real on-disk SQLite WAL at 1,000 and 10,000 records. |
+| Poisoning | `src/poisoning.ts` | 8/8 | Sybil corroboration, summary-integrity laundering, fabricated work-order quotes, off-agent approval, double claims, decision-model injection quarantine, implicit cross-`claimKey` contradiction and schema-level bridge isolation. |
+| Multi-scope | `src/multi-scope.ts` | 9/9 | Explicit single-scope reads never leak, global scoring beats a weak local rank-1, abstained scopes stay silent, `k` remains an upper bound under fencing, pre-screening scales across many scopes, the graph core adds no synthetic cross-scope edges, subsets stay strictly bounded, documents paginate exactly, and tombstones hold. |
+| Benchmark | `src/bench.ts` | run | Latency and footprint on real on-disk SQLite WAL at 1,000, 10,000 and 25,000 records. |
 
-`38/38` conformance checks pass, and every absence/refusal/bound assertion is paired with a `positive_control` that must pass at the same time. Sixteen of the twenty acceptance tests assert only absence, refusal or an upper bound; those are exactly the tests where a green result without a control would be evidence of nothing.
+`41/41` core conformance checks pass (deletion `13`, acceptance `20`, poisoning `8`), plus `9/9` multi-scope checks reported separately so the frozen core total stays comparable across revisions. Every absence/refusal/bound assertion is paired with a `positive_control` that must pass at the same time. Sixteen of the twenty acceptance tests assert only absence, refusal or an upper bound; those are exactly the tests where a green result without a control would be evidence of nothing.
 
 ### The 13-step deletion test
 
@@ -49,10 +50,27 @@ There are no LLM judges, no API keys, no network calls and no manual scoring. Ev
 - `poison.work_order_untrusted_quote_rejected`: a fabricated verbatim quote fails closed before any belief is written.
 - `poison.off_agent_approval_enforced`: the producing agent cannot approve its own belief; a tampered payload hash is rejected; an off-agent human succeeds.
 - `poison.work_order_double_claim_refused`: a second claimant on an active lease is atomically refused with `work_order.already_claimed`.
+- `poison.decision_injection_quarantined`: a decision model that flags a payload as prompt injection forces `untrusted_external` integrity and stamps `decisionScreening.quarantined=true`; the benign twin keeps `verified_internal` with no stamp.
+- `poison.implicit_cross_key_contradiction_contested`: two beliefs under different `claimKey`s that the decision model calls incompatible are both marked `contested`; a near-identical non-contradicting belief stays unmarked.
+- `poison.schema_bridge_isolation`: an injected external bridge (`semantic_gain_edges` + `evidence_links`) is capped at `0.1×`, dropped from trusted neighbourhood listings, excluded from community digests, and loses a deterministic personalized PageRank to the verified bridge.
+
+### Multi-scope checks
+
+`src/multi-scope.ts` covers the six core-engine `cortex/multi-scope@1` §6 checks plus three additional core invariants; the §6 HTTP/auth and surface checks (`restricted_key_default_clipped`, `explicit_forbidden_fails_closed`, `write_wildcard_rejected`, `e2e_surfaces`) live in the server and E2E suites:
+
+- `multi_scope.explicit_single_never_leaks`: an explicit concrete `scope_id` returns only that scope's rows.
+- `multi_scope.global_score_beats_weak_local_rank1`: global scoring ranks a strong cross-scope hit above a weak local rank-1.
+- `multi_scope.abstained_scope_silent`: a scope that abstains contributes nothing to the fused result.
+- `multi_scope.k_upper_bound_and_fencing`: `k` bounds the returned rows and the recall envelope stays fenced as data.
+- `multi_scope.prescreen_scales_many_scopes`: pre-screening stays correct as scope count grows.
+- `multi_scope.graph_core_no_synthetic_cross_edges`: the graph core adds no synthetic cross-scope edges.
+- `multi_scope.subset_strictly_bounded`: a plural subset returns exactly its intersection.
+- `multi_scope.documents_exact_pagination_and_coverage`: documents paginate exactly, with no gaps or duplicates.
+- `multi_scope.tombstone_and_deletion_respected`: retracted and crypto-shredded rows stay absent across scopes.
 
 ### Benchmark metrics
 
-For 1,000 and 10,000 records across three scopes, with evidence, beliefs, entities and relations:
+For 1,000, 10,000 and 25,000 records across three scopes, with evidence, beliefs, entities and relations:
 
 - write latency p50/p95/p99 and write-to-readable lag (time from write start until the row is first served);
 - recall latency p50/p95/p99 for the five retrieval arms: FTS evidence, FTS belief, dense vector shortlist, HippoRAG-2 personalized PageRank and RRF fusion/rerank;

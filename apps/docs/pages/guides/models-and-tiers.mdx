@@ -61,7 +61,7 @@ correction, tombstones and audit.
 Honest limit: no semantics past character overlap, so a pure paraphrase loses.
 `health` reports `capabilities.embeddings.mode: "hash"` and the built-in embedder
 id rather than pretending otherwise. At standard scale this tier still recalls
-at p50 `65.5 ms` / p95 `491.3 ms` with zero sockets — the envelope the
+at p50 `42.9 ms` / p95 `299.8 ms` with zero sockets — the envelope the
 multi-window CPU reranker has to stay inside.
 
 ## Tier B — Improved: dedicated GPU reranker
@@ -71,8 +71,8 @@ the shared provider. It is the cheapest quality step because it costs **zero
 ingest latency and zero ingest cost**: nothing is embedded, extracted or
 rewritten, so an existing Tier A database upgrades instantly and in place, and
 reverting is deleting one variable. The light flips to `Rerank (GPU)`. The
-measured price is that one hop per opted-in recall: query p50 `65.5 → 863.4 ms`
-and p95 `491.3 → 2210.1 ms` at standard scale, while default recall is
+measured price is that one hop per opted-in recall: query p50 `42.9 → 782.3 ms`
+and p95 `299.8 → 2170.0 ms` at standard scale, while default recall is
 untouched.
 
 - `CORTEX_RERANK_MODEL=cpu` pins the built-in CPU reranker even when a shared
